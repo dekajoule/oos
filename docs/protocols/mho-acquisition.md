@@ -875,8 +875,15 @@ once, to that lane alone. From mho-dev-52 on the plan's delays go to every lane 
 compensation signal while its 0 V level lay on the screen's centre line (offset 0), and 1 kHz once the trace was moved
 so that the centre line crossed the square's edges. The counter's comparator switches at the screen's centre with no
 hysteresis that OOS sets (0x2200 = 0x2204 = 0x8080, counter.md); noise on a flat level right there counts as edges.
-On hp197's MHO98 the signal crossed the centre at its edges only, and the counter counted 1000. Whether the stock
-system sets the threshold elsewhere (the trigger level) is not yet known.
+On hp197's MHO98 the signal crossed the centre at its edges only, and the counter counted 1000.
+
+**Seen on the unit** (the same MHO934 under the stock system): the counter's threshold follows the trigger level. With
+offset 0 and the trigger level at 0 V the counter did not count the probe compensation signal; with the trigger
+level inside the square it did, and its readings were a little off near the square's top and bottom, as the trigger
+is. 0x2200 and 0x2204 read 0 there at every trigger level from -2.5 V to 2.5 V; whether they read back what was
+written is not known. From mho-dev-54 on, OOS writes the trigger level's comparator code (the level word's [15:0])
+to both while the trigger is on the counter's channel, and 0x8080 otherwise: **assumed** that the two words take the
+trigger's code. A file `/oos/mho-counter-centre` keeps 0x8080, as before.
 
 **Verified on the unit** (hp197's MHO98 under the stock system, 10 k points, CH1 alone): the LA samples at a quarter of
 the analog rate at every time base. Its rate block 0x12a4 / 0x12a8 / 0x12ac read 0 / 0 / 5000 at 5 ms/div (200 kSa/s),

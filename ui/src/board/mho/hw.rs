@@ -23,7 +23,7 @@ use crate::board::{lock, BasicStats, Frame, HwShared, Shared};
 use oos_hal::mho::afe_bus::{AfeBus, GpioAfe, Line};
 use oos_hal::mho::bus::{Bar1, Bus, DmaBuf};
 use oos_hal::mho::settings::{self, Plan, Settings};
-use oos_hal::mho::{acq, la, record, snapshot, sweep, tpu, vertical};
+use oos_hal::mho::{acq, counter, la, record, snapshot, sweep, tpu, vertical};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -47,6 +47,9 @@ const ALIGN_FILE: &str = "/oos/mho-adc-align";
 /// With this file there, a plan's read-out delays go to the recorded lane only, as up to mho-dev-51
 /// (`settings::delays_every_lane`): to compare on a unit.
 const DELAY_ONE_LANE: &str = "/oos/mho-delay-one-lane";
+/// With this file the counter's comparator stays at the screen's centre (0x8080, up to mho-dev-53) instead of the
+/// trigger level.
+const COUNTER_CENTRE: &str = "/oos/mho-counter-centre";
 /// How long one acquisition may take to complete at least (`Now::done_ms` adds twice the record's span: a 1 s limit
 /// left 50 and 100 ms/div broken on an MHO98, issue #4), the frames dropped after a change while the board settles (the
 /// first two after the set-up came with spikes on an MHO98, issue #491), and the pause between frames.
@@ -364,7 +367,9 @@ fn run(out: &HwShared) {
             }
             if let Some(c) = now.trigger_on(w.trig.ch) {
                 if trig_set != Some((w.trig, c)) {
-                    trigger(&mut bar, &mut tsh, c, w.trig, keep_1004);
+                    let code = trigger(&mut bar, &mut tsh, c, w.trig, keep_1004);
+                    let centre = std::path::Path::new(COUNTER_CENTRE).exists();
+                    units.trigger_level = code.filter(|_| !centre).map(|k| (c.ch - 1, k));
                     trig_set = Some((w.trig, c));
                 }
             }
@@ -837,21 +842,27 @@ fn edge_near(v: &[f32], pre: usize, level: f32, h: f32, slope: tpu::Slope) -> Op
 /// stock system does it (with 1.0 the comparator sat 17 mV above a 0.15 V level at 100 mV/div, an MHO98, issue #4),
 /// hysteresis by the scale as there, holdoff the shortest. The auto trigger's timeout stays the stock system's. The
 /// SPU's 0x1004 bit 14 (`s1004`, the plan's word) follows the slope as the stock system sets it: 1 rising, 0 falling
-/// (an MHO98, issue #4).
-fn trigger(bar: &mut Bar1, sh: &mut tpu::Shadows, c: Shown, t: super::Trig, s1004: Option<u32>) {
+/// (an MHO98, issue #4). Returns the level's comparator code (`counter::level_code` of its level A word).
+fn trigger(bar: &mut Bar1, sh: &mut tpu::Shadows, c: Shown, t: super::Trig, s1004: Option<u32>) -> Option<u32> {
     if let Some(v) = s1004 {
         bar.wr(0x1004, if t.slope == tpu::Slope::Falling { v & !SLOPE_1004 } else { v | SLOPE_1004 });
     }
     let nv = |v: f64| v * 1e9;
     let level = t.level / c.probe;
     let noise = tpu::noise_hysteresis(nv(c.scale), false);
+    let level_a = tpu::level_regs(c.ch as u32).0;
+    let mut code = None;
     for (a, v) in tpu::edge(sh, c.ch as u32, t.slope, nv(level), nv(c.offset), nv(c.scale), c.gain, noise, 8_000_000) {
+        if a == level_a {
+            code = Some(counter::level_code(v));
+        }
         // the MHO900's stock system holds 0x2034 at 0 for the edge trigger, both slopes, where the DHO800/DHO900's
         // sequence writes its source B (0x6060): an event B taking part would trigger on the other edge (an MHO98,
         // issue #4: frames triggered half a period away at 50 to 200 us/div)
         bar.wr(a, if a == TPU_SOURCE_B { 0 } else { v });
     }
     eprintln!("oos-ui mho: trigger: CH{} {:?} at {} V ({} V at the BNC)", c.ch, t.slope, t.level, level);
+    code
 }
 
 /// Every `k`-th point of a record whose trigger is at `pre`, the trigger among them: the points and the trigger's index

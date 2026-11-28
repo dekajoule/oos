@@ -36,7 +36,7 @@ pub mod record {
 /// from the unit's recordings: the MHO900's stock 0x201c is the DHO's word for an edge on CH1 (0x00aa4100) and its
 /// level words have the DHO's layout around 0x8000 (section 11).
 pub mod tpu {
-    pub use crate::dho::tpu::{edge, noise_hysteresis, Shadows, Slope};
+    pub use crate::dho::tpu::{edge, level_regs, noise_hysteresis, Shadows, Slope};
 }
 pub mod board;
 pub mod bringup;

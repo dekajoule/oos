@@ -59,17 +59,22 @@ fn ctrl(c: &Config) -> u32 {
     (src << 5) | (src << 10) | if c.mode == Mode::Totalize { TOTALIZE } else { 0 }
 }
 
+/// The value of `THRESHOLD_A` and `THRESHOLD_B` while counting (its meaning is not known; the comparator switches
+/// near the screen's centre with it).
+pub const THRESHOLD: u32 = 0x8080;
+
 /// The writes that start the counter on `c` from zero: source, gate, a clear, then run.
 pub fn start(c: &Config) -> Vec<(u32, u32)> {
-    start_ticked(c, GATE_TICK)
+    start_ticked(c, GATE_TICK, THRESHOLD)
 }
 
-/// `start` for a board whose gate register counts in `gate_tick` seconds (the MHO900: 4 ns).
-pub fn start_ticked(c: &Config, gate_tick: f64) -> Vec<(u32, u32)> {
+/// `start` for a board whose gate register counts in `gate_tick` seconds (the MHO900: 4 ns), with `threshold` in
+/// `THRESHOLD_A` and `THRESHOLD_B`.
+pub fn start_ticked(c: &Config, gate_tick: f64, threshold: u32) -> Vec<(u32, u32)> {
     let w = ctrl(c);
     vec![
-        (THRESHOLD_A, 0x8080),
-        (THRESHOLD_B, 0x8080),
+        (THRESHOLD_A, threshold),
+        (THRESHOLD_B, threshold),
         (ANALOG, 1),
         (CH_MASK, 1 << c.ch),
         (CTRL, w),
