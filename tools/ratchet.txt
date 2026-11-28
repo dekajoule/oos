@@ -1,6 +1,6 @@
 0 allow dsp
 5 allow fpgad
-1 allow hal
+0 allow hal
 5 allow ui
 0 unsafe dsp
 4 unsafe fpgad
