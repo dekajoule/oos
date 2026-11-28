@@ -157,6 +157,13 @@ class Scope:
             out.append(e)
         return out
 
+    def has_generator(self):
+        """Whether this unit has its generator fitted: OOS answers `:SOURce` with -241 "Hardware missing" when the
+        model has none or `afg = no` in its limits. Turns the output off where there is one, as `base` does."""
+        self.errors()
+        self.w(":SOUR:OUTP OFF")
+        return not any(e.startswith("-241") for e in self.errors())
+
     def stat(self):
         t = self.q(":SYST:STAT?")
         m = re.search(r"records (\d+) run (\w+) status (\w+)", t)
@@ -768,7 +775,7 @@ def frame_rate_by_graphics_and_monitor(s, o):
 def generator_reaches(s, o):
     """Which channels see the generator: everything after this depends on it."""
     if not PROFILE["generator"]:
-        raise Skip("the board family has no generator")
+        raise Skip("no generator on this unit")
     for c in CH:
         s.w(f":CHAN{c}:DISP 1")
         s.w(f":CHAN{c}:SCAL 1")
@@ -2730,6 +2737,10 @@ def main():
             o.board = family_of(idn)
         use_profile(o.board, idn)
         log(f"scope: {idn}, board family {o.board}")
+        # the profile says which models may have a generator; the unit says whether it is fitted
+        if PROFILE["generator"] and not s.has_generator():
+            PROFILE["generator"] = False
+            log("no generator fitted: its steps and the tiers a1 and a2 are skipped")
         for tier, name, f, need in TESTS:
             always = name in ("generator_reaches", "protected_areas_before", "protected_areas_after")
             if o.tier and tier != o.tier and not always:

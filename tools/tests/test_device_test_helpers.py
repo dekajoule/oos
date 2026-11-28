@@ -68,5 +68,38 @@ class GeneratorOfTheModel(unittest.TestCase):
             self.assertEqual(device_test.profile("dho")["generator"], rule)
 
 
+class GeneratorOfTheUnit(unittest.TestCase):
+    """A DHO924S may have its generator left out (`afg = no`): the unit's answer to `:SOURce` decides, not the name."""
+
+    class Link:
+        """The scope's side: `:SYST:ERR?` gives what the commands before it queued, then 0."""
+
+        def __init__(self, fitted):
+            self.fitted, self.queue, self.sent = fitted, [], []
+
+        def send(self, cmd):
+            self.sent.append(cmd)
+            if cmd.startswith(":SOUR") and not self.fitted:
+                self.queue.append('-241,"Hardware missing" no generator on the DHO924S')
+
+        def text_reply(self, timeout):
+            return self.queue.pop(0) if self.queue else '0,"No error"'
+
+    def scope(self, fitted):
+        s = object.__new__(device_test.Scope)
+        s.s = self.Link(fitted)
+        return s
+
+    def test_a_fitted_generator_is_found_and_left_off(self):
+        s = self.scope(True)
+        self.assertTrue(s.has_generator())
+        self.assertIn(":SOUR:OUTP OFF", s.s.sent)
+
+    def test_a_missing_one_is_found_and_leaves_no_error_behind(self):
+        s = self.scope(False)
+        self.assertFalse(s.has_generator())
+        self.assertEqual(s.errors(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
