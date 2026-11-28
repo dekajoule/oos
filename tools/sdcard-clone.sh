@@ -71,6 +71,7 @@ if [ "$os" = Darwin ]; then
 	}
 
 	raw_dev() { echo "/dev/r$1"; }
+	drop_cache() { :; } # /dev/rdiskN reads the card itself
 	unmount_disk() { diskutil unmountDisk "/dev/$1" >/dev/null; }
 	eject_disk() { diskutil eject "/dev/$1" >/dev/null && echo "ejected $1"; }
 	file_bytes() { stat -f %z "$1"; }
@@ -139,6 +140,8 @@ else
 	}
 
 	eject_disk() { sync; echo "$1 can be taken out"; }
+	# what was just written is still in the page cache of /dev/sdX: a read for the check would see it, not the card
+	drop_cache() { sync; sudo blockdev --flushbufs "/dev/$1" || die "cannot drop the cache of $1"; }
 	file_bytes() { stat -c %s "$1"; }
 fi
 
@@ -213,7 +216,9 @@ verify)
 	check_disk "$d"
 	[ -f "$img" ] || die "no image $img"
 	ib=$(file_bytes "$img")
-	unmount_disk "$d" 2>/dev/null || true
+	# a card still mounted stops the check: a file system on it could change it while it is read
+	unmount_disk "$d"
+	drop_cache "$d"
 	if [ -f "$img.sha256" ] && [ "${IMAGE_VERIFIED:-0}" = 1 ]; then h_img=$(cut -d' ' -f1 "$img.sha256"); else h_img=$(sha256 "$img"); fi
 	h_dev=$(sudo dd if="$(raw_dev "$d")" bs=4194304 count=$(( (ib + 4194303) / 4194304 )) 2>/dev/null | head -c "$ib" | sha256)
 	[ "$h_img" = "$h_dev" ] && echo "verify ok: $h_img" || die "verify FAILED: image $h_img, card $h_dev"
