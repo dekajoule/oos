@@ -23,7 +23,7 @@ use crate::board::{lock, BasicStats, Frame, HwShared, Shared};
 use oos_hal::mho::afe_bus::{AfeBus, GpioAfe, Line};
 use oos_hal::mho::bus::{Bar1, Bus, DmaBuf};
 use oos_hal::mho::settings::{self, Plan, Settings};
-use oos_hal::mho::{acq, la, record, snapshot, sweep, tpu, vertical};
+use oos_hal::mho::{acq, datalines, la, record, snapshot, sweep, tpu, vertical};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -47,6 +47,9 @@ const ALIGN_FILE: &str = "/oos/mho-adc-align";
 /// With this file there, a plan's read-out delays go to the recorded lane only, as up to mho-dev-51
 /// (`settings::delays_every_lane`): to compare on a unit.
 const DELAY_ONE_LANE: &str = "/oos/mho-delay-one-lane";
+/// With this file the ADCs' data lines are calibrated once at the start (`datalines::calibrate`): opt-in, not yet
+/// verified on hardware.
+const ADC_LINES: &str = "/oos/mho-adc-lines";
 /// How long one acquisition may take to complete at least (`Now::done_ms` adds twice the record's span: a 1 s limit
 /// left 50 and 100 ms/div broken on an MHO98, issue #4), the frames dropped after a change while the board settles (the
 /// first two after the set-up came with spikes on an MHO98, issue #491), and the pause between frames.
@@ -264,6 +267,27 @@ fn open(status: &dyn Fn(String)) -> Option<(snapshot::Snapshot, Option<Settings>
     }
 }
 
+/// Calibrates the ADCs' data lines against their test pattern (`datalines`), with the recording's 0x1014 and ADC mode
+/// registers; the scan and the taps go to the log.
+fn adc_lines(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
+    let base = s.fpga.get(&datalines::SELECT).copied();
+    let mode = [0, 1].map(|n| s.adc[n].get(&(datalines::ADC_MODE as u8)).copied());
+    let (Some(base), [Some(m0), Some(m1)]) = (base, mode) else {
+        status("MHO900: ADC data lines: 0x1014 or the ADC mode register not in the snapshot; not calibrated".into());
+        return;
+    };
+    match datalines::calibrate(bar, base, [m0, m1], &mut |us| std::thread::sleep(Duration::from_micros(us))) {
+        Ok(o) => {
+            for l in o.lines() {
+                eprintln!("oos-ui mho: {}", l);
+            }
+            let set = o.taps.iter().flatten().filter(|t| t.is_some()).count();
+            status(format!("MHO900: ADC data lines calibrated, {} of 56 lines set", set));
+        }
+        Err(e) => status(format!("MHO900: ADC data lines: {}", e)),
+    }
+}
+
 /// The recording with the front ends' bus it needs: without the bus a setting would set the FPGA and the ADCs but not
 /// the front ends, so then the keys set nothing (the board stays at the snapshot's setting) and the status says why.
 fn with_afe(settings: Option<Settings>, status: &dyn Fn(String)) -> (Option<Settings>, Option<GpioAfe>) {
@@ -284,6 +308,9 @@ fn run(out: &HwShared) {
     };
     let Some((s, settings, mut bar, mut c2h)) = open(&status) else { return };
     let (settings, mut afe) = with_afe(settings, &status);
+    if std::path::Path::new(ADC_LINES).exists() {
+        adc_lines(&mut bar, &s, &status);
+    }
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
     let mut now = Now {
