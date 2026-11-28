@@ -96,13 +96,15 @@ jobs:
             exit 1
           fi
           cat /tmp/privacy
-      # a number the pull request raised in tools/ratchet.txt is a notice for the reviewer; the layer fails when the
-      # tree is over a number
+      # a number the pull request raised in tools/ratchet.txt, or a file it added to tools/unsafe-files.txt, is a
+      # notice for the reviewer; the layer fails when the tree is over a number
       - name: Numbers that only go down, against the base (tools/ratchet.sh)
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: tools/ratchet.sh --base "$BASE" | sed 's/^/::notice::tools\/ratchet.txt, /'
+        run: |
+          tools/ratchet.sh --base "$BASE" | sed -e '/unsafe may stand in/s/^/::notice::tools\/unsafe-files.txt, /' \
+            -e '/^::notice::/!s/^/::notice::tools\/ratchet.txt, /'
       - name: Files, script syntax, the tests of the host tools, the numbers that only go down
         run: tools/check.sh text syntax test:tools ratchet
   # The layers with a compiler, next to each other: the parts tools/ci-parts.sh chose. Together with `files` they are

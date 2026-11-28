@@ -1,7 +1,8 @@
 # ADR 0037: Numbers that only go down: large files, switched-off lints, `unsafe`
 
 - Status: accepted (2026-11-17, by the maintainer, with the pipeline as a whole and without the waiting time of
-  ADR 0031; an objection is an issue and can still change it)
+  ADR 0031; an objection is an issue and can still change it), amended by ADR 0086 (where `unsafe` may
+  stand)
 - Date: 2026-11-17
 - Category: process
 
