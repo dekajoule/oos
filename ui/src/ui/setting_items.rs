@@ -8,7 +8,7 @@ use super::*;
 use crate::settings::Setting;
 
 /// The items the table answers for, by setup key.
-const ITEMS: [(Item, &str); 89] = [
+const ITEMS: [(Item, &str); 97] = [
     (Item::Persist, "persist"),
     (Item::Intensity, "intensity"),
     (Item::GridStyle, "grid"),
@@ -98,6 +98,14 @@ const ITEMS: [(Item, &str); 89] = [
     (Item::BusOn, "bus_on"),
     (Item::BusPos, "bus_pos"),
     (Item::BusRw, "bus_rw"),
+    (Item::TinySaStart, "tinysa_start"),
+    (Item::TinySaStop, "tinysa_stop"),
+    (Item::TinySaPoints, "tinysa_points"),
+    (Item::TinySaRbw, "tinysa_rbw"),
+    (Item::TinySaAtten, "tinysa_atten"),
+    (Item::TinySaLna, "tinysa_lna"),
+    (Item::TinySaMirror, "tinysa_mirror"),
+    (Item::TinySaRun, "tinysa_run"),
 ];
 
 /// The item of instance n of a numbered family.
@@ -264,6 +272,19 @@ impl Ui {
             | Item::BodeSyncEdge
             | Item::BodeSyncLvl
             | Item::BodeRef => return true,
+            // the TinySA page asks its instrument on its own time: a new sweep range or mode is taken at the next
+            // refresh, and the last answer is of the old one (no `settings_changed`)
+            Item::TinySaStart
+            | Item::TinySaStop
+            | Item::TinySaPoints
+            | Item::TinySaRbw
+            | Item::TinySaAtten
+            | Item::TinySaLna
+            | Item::TinySaMirror
+            | Item::TinySaRun => {
+                self.tinysa_changed();
+                return true;
+            }
             // the bus on the plot is drawn from the record as it is (no `settings_changed`), as before the table
             Item::BusOn | Item::BusPos | Item::BusRw => return true,
             Item::AcqSegHw => {
@@ -305,6 +326,7 @@ mod tests {
                 MenuId::Bus,
                 MenuId::Spectrum,
                 MenuId::Eye,
+                MenuId::TinySa,
             ]
             .into_iter()
             .chain(channels)

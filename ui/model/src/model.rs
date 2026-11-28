@@ -570,6 +570,16 @@ pub struct Model {
     pub mag_rcu: f64,
     pub mag_plot: MagPlot,
     pub mag_cur: usize,
+    /// TinySA page: sweep start/stop (Hz), points, the screen mirrored instead of the trace, continuous refresh
+    pub tinysa_start: f64,
+    pub tinysa_stop: f64,
+    pub tinysa_points: usize,
+    pub tinysa_mirror: bool,
+    pub tinysa_run: bool,
+    /// TinySA front end: resolution bandwidth (Hz, 0 = auto), attenuation (dB 0..=31, below 0 = auto), LNA
+    pub tinysa_rbw: f64,
+    pub tinysa_atten: i32,
+    pub tinysa_lna: bool,
     /// inverter: page, phases, angle source, pole pairs, analog angle (channel or ref), voltage trio (else current)
     pub inv_page: InvPage,
     pub inv_a: WaveId,

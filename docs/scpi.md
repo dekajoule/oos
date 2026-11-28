@@ -277,7 +277,7 @@ The example deliberately stops acquisition and retains that state. It reads one 
 | `:MEASure:STRip?` | Configured standard/pair/catalog rows, then enabled DVM/counter rows. |
 | `:MEASure:READout?` | Strip rows plus Eye figures when that analysis page is active. |
 | `:EYE:ITEM? <figure>` | Current configured Eye result; does not itself run one-click Auto Eye. |
-| `:VIEW[?]` | `SCOPE|SPECTRUM|EYE|POWER|BODE|MAGNETIC|INVERTER|DPT`. |
+| `:VIEW[?]` | `SCOPE|SPECTRUM|EYE|POWER|BODE|MAGNETIC|INVERTER|DPT|TINYSA`. |
 
 Values use base units, phase in degrees and duty/overshoot in percent. Unavailable or pending numeric values use `9.9E37`, not a real measurement. Poll pending analysis without counting it as another capture. `*OPC?` does not wait for these calculations. Long standard/reference analysis uses bounded workers; some one-off advanced fact queries remain synchronous and should not be polled at high frequency.
 
@@ -309,6 +309,7 @@ Additional OOS families accept item names defined by their analysis page/source 
 | Inverter | `:INVerter:ITEM? <item>[,sources...]`: configured inverter result, numeric or text. |
 | Double pulse | `:DPT:ITEM? <item>[,V,I[,G]]`: e.g. `VPEAK`, `IPEAK`, `EON`, `EOFF`, `TDON`, `TR`, `TDOFF`, `TF`, `QRR`. |
 | Bandwidth | `:BANDwidth:ITEM? <item>[,source]`: `RISE`, `BW`, `OVER`. Estimator limits apply. |
+| TinySA | `:TINYsa:STARt[?] <Hz>`, `:TINYsa:STOP[?] <Hz>`, `:TINYsa:POINts[?] 2..450`, `:TINYsa:RBW[?] <Hz>` (0 = auto), `:TINYsa:ATTenuation[?] -1..31` (-1 = auto), `:TINYsa:LNA[?] ON|OFF`, `:TINYsa:MIRRor[?] ON|OFF`, `:TINYsa:RUN[?] ON|OFF`. The page is `:VIEW TINYsa`; its figures come from a TinySA on a USB serial port. |
 | Bode | `:BODE:MODE[?] LOOP|PSRR|IMPedance`, `:BODE:UNIT[?] DB|RATio`, `:BODE:AMPLitude[?] <Vpp>`, `:BODE:RUN ON|OFF`, `:BODE:DATA?`, `:BODE:GENerator[?] "ip:port"`. RUN can control the configured generator/acquisition. |
 
 See [reference analysis](reference-analysis.md) for sampling, model-derived jitter, physical alignment and C-PHY limits. These extensions are not stock Rigol/DPOJET compatibility claims.
@@ -604,6 +605,25 @@ declared once, in `ui/model/src/settings/bus.rs`; this table is written from the
 | none | a trace of the screen, not of the decoders | `bus_pos` | Position | Where the bus is drawn, in divisions above the centre; the menu steps by a tenth of a division. |
 | none | a trace of the screen, not of the decoders | `bus_rw` | R/W bit | Whether the address byte shows the read/write bit or only the seven bits of the address. |
 <!-- settings:bus:end -->
+
+### The TinySA page
+
+The TinySA page (the TinySA menu, `:VIEW TINYsa`): its settings, their keys in a setup file and their remote commands
+are declared once, in `ui/model/src/settings/tinysa.rs`; this table is written from there
+(`OOS_BLESS=1 cargo test --locked -q settings::tests` in `ui/model/`), and a test fails when the two differ.
+
+<!-- settings:tinysa:begin -->
+| Command | Takes | Setup key | TinySA menu | What it does |
+| --- | --- | --- | --- | --- |
+| `:TINYsa:STARt[?]` | a number | `tinysa_start` | Start freq | The first frequency of the sweep the TinySA takes. The menu steps 1-2-5 from 0 and keeps it below the stop. |
+| `:TINYsa:STOP[?]` | a number | `tinysa_stop` | Stop freq | The last frequency of the sweep the TinySA takes. The menu steps 1-2-5 and keeps it above the start. |
+| `:TINYsa:POINts[?]` | a whole number from 2 to 450 | `tinysa_points` | Points | The number of points of the sweep, 2 to 450; the menu steps by 10. |
+| `:TINYsa:RBW[?]` | a number | `tinysa_rbw` | RBW | The resolution bandwidth the TinySA sweeps with, in Hz; 0 leaves it to the TinySA (auto). It is sent before every sweep (`rbw`, 0.2 to 850 kHz). The menu steps 1-2-5 from auto, then 200 Hz to 850 kHz. |
+| `:TINYsa:ATTenuation[?]` | a whole number from -1 to 31 (-1 is auto) | `tinysa_atten` | Atten | The input attenuation of the TinySA in dB, 0 to 31; below 0 (-1) leaves it to the TinySA (auto). It is sent before every sweep (`attenuate`). The menu steps through auto and 0 to 31. |
+| `:TINYsa:LNA[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `tinysa_lna` | LNA | The low-noise amplifier of the TinySA. It is sent before every sweep (`lna on` or `lna off`); it is off after a start. |
+| `:TINYsa:MIRRor[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `tinysa_mirror` | Mirror | Shows the screen of the TinySA (a 480 x 320 capture) instead of the trace OOS draws from its levels. |
+| `:TINYsa:RUN[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `tinysa_run` | Run | Asks the TinySA for a new sweep (or capture) again and again while the page is shown; off takes one only when Refresh is pressed. It is off after a start, so no port is opened before the page is used. |
+<!-- settings:tinysa:end -->
 
 ### Measurement settings and statistics
 

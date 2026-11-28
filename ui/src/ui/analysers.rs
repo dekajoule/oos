@@ -65,6 +65,7 @@ pub(super) static ANALYSERS: &[&dyn Analyser] = &[
     &magnetic::MagneticPage,
     &motor::InverterPage,
     &dpt::DoublePulsePage,
+    &tinysa::TinySaPage,
 ];
 
 /// The page of view `v` (none for the waveform).
@@ -169,7 +170,7 @@ mod tests {
     /// Every page with what is stored of it: its feature id (`features.off` in system.conf), the word a setup keeps
     /// its view as (`view = <word>`, the variant's name) and its keyword of `:VIEW`. What was released never changes:
     /// system.conf, setups and scripts hold it. A new page gets its row here.
-    const PAGES: [(&str, AView, &str, Option<&str>); 8] = [
+    const PAGES: [(&str, AView, &str, Option<&str>); 9] = [
         ("spectrum", AView::Spectrum, "Spectrum", Some("SPECtrum")),
         ("eye", AView::Eye, "Eye", Some("EYE")),
         ("power", AView::Power, "Power", Some("POWer")),
@@ -178,6 +179,7 @@ mod tests {
         ("magnetic", AView::Magnetic, "Magnetic", Some("MAGnetic")),
         ("inverter", AView::Inverter, "Inverter", Some("INVerter")),
         ("dpt", AView::Dpt, "Dpt", Some("DPT")),
+        ("tinysa", AView::TinySa, "TinySa", Some("TINYsa")),
     ];
 
     /// What a page needs besides its `Analyser`, each failure with its name and the part that is missing: its row

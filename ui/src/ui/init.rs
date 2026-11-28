@@ -69,6 +69,7 @@ impl Ui {
             start_up: Default::default(),
             greeting: Default::default(),
             bode: Default::default(),
+            tinysa: Default::default(),
             workspace: workspace::Workspace::default(),
             sim_play: false,
             sim_gen: Default::default(),

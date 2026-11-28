@@ -17,12 +17,14 @@ pub enum AView {
     Magnetic,
     Inverter,
     Dpt,
+    /// TinySA Ultra spectrum analyser over USB serial (ui/tinysa.rs)
+    TinySa,
 }
 
 impl AView {
     /// Every view (the tests check each analyser page against it).
     #[cfg(any(test, feature = "testkit"))]
-    pub const ALL: [AView; 9] = [
+    pub const ALL: [AView; 10] = [
         AView::Scope,
         AView::Spectrum,
         AView::Eye,
@@ -32,11 +34,12 @@ impl AView {
         AView::Magnetic,
         AView::Inverter,
         AView::Dpt,
+        AView::TinySa,
     ];
 
     /// The views a setup keeps (`view = <word>`): every one but the bandwidth test, a procedure and not a page to come
     /// back to. A new analyser page goes here too (ui/analysers.rs checks it).
-    pub const STORED: [AView; 8] = [
+    pub const STORED: [AView; 9] = [
         AView::Scope,
         AView::Spectrum,
         AView::Eye,
@@ -45,6 +48,7 @@ impl AView {
         AView::Magnetic,
         AView::Inverter,
         AView::Dpt,
+        AView::TinySa,
     ];
 }
 

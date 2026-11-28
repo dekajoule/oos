@@ -1636,6 +1636,85 @@ scpi :TIMebase:XY:Z "NONE" -> query: NONE; errors: none
 scpi :TIMebase:XY:Z "OFF" -> query: NONE; errors: none
 scpi :TIMebase:XY:Z "x" -> query: NONE; errors: -224,"Illegal parameter value" x
 scpi :TIMebase:XY:Z default -> query: NONE; errors: none
+scpi :TINYsa:ATTenuation "" -> query: -1; errors: -224,"Illegal parameter value"
+scpi :TINYsa:ATTenuation "-1" -> query: -1; errors: none
+scpi :TINYsa:ATTenuation "-2" -> query: -1; errors: -224,"Illegal parameter value" -2
+scpi :TINYsa:ATTenuation "0" -> query: 0; errors: none
+scpi :TINYsa:ATTenuation "1.5" -> query: -1; errors: -224,"Illegal parameter value" 1.5
+scpi :TINYsa:ATTenuation "10" -> query: 10; errors: none
+scpi :TINYsa:ATTenuation "1e9" -> query: -1; errors: -224,"Illegal parameter value" 1e9
+scpi :TINYsa:ATTenuation "31" -> query: 31; errors: none
+scpi :TINYsa:ATTenuation "32" -> query: -1; errors: -224,"Illegal parameter value" 32
+scpi :TINYsa:ATTenuation "x" -> query: -1; errors: -224,"Illegal parameter value" x
+scpi :TINYsa:ATTenuation default -> query: -1; errors: none
+scpi :TINYsa:LNA "" -> query: 1; errors: -224,"Illegal parameter value"
+scpi :TINYsa:LNA "-1" -> query: 1; errors: -224,"Illegal parameter value" -1
+scpi :TINYsa:LNA "0" -> query: 0; errors: none
+scpi :TINYsa:LNA "1" -> query: 1; errors: none
+scpi :TINYsa:LNA "1e9" -> query: 1; errors: -224,"Illegal parameter value" 1e9
+scpi :TINYsa:LNA "OFF" -> query: 0; errors: none
+scpi :TINYsa:LNA "ON" -> query: 1; errors: none
+scpi :TINYsa:LNA "on" -> query: 1; errors: none
+scpi :TINYsa:LNA "x" -> query: 1; errors: -224,"Illegal parameter value" x
+scpi :TINYsa:LNA default -> query: 1; errors: none
+scpi :TINYsa:MIRRor "" -> query: 0; errors: -224,"Illegal parameter value"
+scpi :TINYsa:MIRRor "-1" -> query: 0; errors: -224,"Illegal parameter value" -1
+scpi :TINYsa:MIRRor "0" -> query: 0; errors: none
+scpi :TINYsa:MIRRor "1" -> query: 1; errors: none
+scpi :TINYsa:MIRRor "1e9" -> query: 0; errors: -224,"Illegal parameter value" 1e9
+scpi :TINYsa:MIRRor "OFF" -> query: 0; errors: none
+scpi :TINYsa:MIRRor "ON" -> query: 1; errors: none
+scpi :TINYsa:MIRRor "on" -> query: 1; errors: none
+scpi :TINYsa:MIRRor "x" -> query: 0; errors: -224,"Illegal parameter value" x
+scpi :TINYsa:MIRRor default -> query: 0; errors: none
+scpi :TINYsa:POINts "" -> query: 201; errors: -224,"Illegal parameter value"
+scpi :TINYsa:POINts "-1" -> query: 201; errors: -224,"Illegal parameter value" -1
+scpi :TINYsa:POINts "1" -> query: 201; errors: -224,"Illegal parameter value" 1
+scpi :TINYsa:POINts "1.5" -> query: 201; errors: -224,"Illegal parameter value" 1.5
+scpi :TINYsa:POINts "1e9" -> query: 201; errors: -224,"Illegal parameter value" 1e9
+scpi :TINYsa:POINts "2" -> query: 2; errors: none
+scpi :TINYsa:POINts "450" -> query: 450; errors: none
+scpi :TINYsa:POINts "451" -> query: 201; errors: -224,"Illegal parameter value" 451
+scpi :TINYsa:POINts "x" -> query: 201; errors: -224,"Illegal parameter value" x
+scpi :TINYsa:POINts default -> query: 201; errors: none
+scpi :TINYsa:RBW "" -> query: 1.000000E+05; errors: -224,"Illegal parameter value"
+scpi :TINYsa:RBW "-1" -> query: 0.000000E+00; errors: none
+scpi :TINYsa:RBW "0" -> query: 0.000000E+00; errors: none
+scpi :TINYsa:RBW "1e5" -> query: 1.000000E+05; errors: none
+scpi :TINYsa:RBW "1e6" -> query: 8.500000E+05; errors: none
+scpi :TINYsa:RBW "1e9" -> query: 8.500000E+05; errors: none
+scpi :TINYsa:RBW "200" -> query: 2.000000E+02; errors: none
+scpi :TINYsa:RBW "850e3" -> query: 8.500000E+05; errors: none
+scpi :TINYsa:RBW "x" -> query: 1.000000E+05; errors: -224,"Illegal parameter value" x
+scpi :TINYsa:RBW default -> query: 1.000000E+05; errors: none
+scpi :TINYsa:RUN "" -> query: 0; errors: -224,"Illegal parameter value"
+scpi :TINYsa:RUN "-1" -> query: 0; errors: -224,"Illegal parameter value" -1
+scpi :TINYsa:RUN "0" -> query: 0; errors: none
+scpi :TINYsa:RUN "1" -> query: 1; errors: none
+scpi :TINYsa:RUN "1e9" -> query: 0; errors: -224,"Illegal parameter value" 1e9
+scpi :TINYsa:RUN "OFF" -> query: 0; errors: none
+scpi :TINYsa:RUN "ON" -> query: 1; errors: none
+scpi :TINYsa:RUN "on" -> query: 1; errors: none
+scpi :TINYsa:RUN "x" -> query: 0; errors: -224,"Illegal parameter value" x
+scpi :TINYsa:RUN default -> query: 0; errors: none
+scpi :TINYsa:STARt "" -> query: 8.750000E+07; errors: -224,"Illegal parameter value"
+scpi :TINYsa:STARt "-1" -> query: 0.000000E+00; errors: none
+scpi :TINYsa:STARt "0" -> query: 0.000000E+00; errors: none
+scpi :TINYsa:STARt "1e11" -> query: 1.000000E+10; errors: none
+scpi :TINYsa:STARt "1e6" -> query: 1.000000E+06; errors: none
+scpi :TINYsa:STARt "1e9" -> query: 1.000000E+09; errors: none
+scpi :TINYsa:STARt "9e8" -> query: 9.000000E+08; errors: none
+scpi :TINYsa:STARt "x" -> query: 8.750000E+07; errors: -224,"Illegal parameter value" x
+scpi :TINYsa:STARt default -> query: 8.750000E+07; errors: none
+scpi :TINYsa:STOP "" -> query: 1.080000E+08; errors: -224,"Illegal parameter value"
+scpi :TINYsa:STOP "-1" -> query: 0.000000E+00; errors: none
+scpi :TINYsa:STOP "1e11" -> query: 1.000000E+10; errors: none
+scpi :TINYsa:STOP "1e6" -> query: 1.000000E+06; errors: none
+scpi :TINYsa:STOP "1e9" -> query: 1.000000E+09; errors: none
+scpi :TINYsa:STOP "5e9" -> query: 5.000000E+09; errors: none
+scpi :TINYsa:STOP "9e8" -> query: 9.000000E+08; errors: none
+scpi :TINYsa:STOP "x" -> query: 1.080000E+08; errors: -224,"Illegal parameter value" x
+scpi :TINYsa:STOP default -> query: 1.080000E+08; errors: none
 scpi :TRIGger:COUPling "" -> query: DC; errors: -224,"Illegal parameter value"
 scpi :TRIGger:COUPling "-1" -> query: DC; errors: -224,"Illegal parameter value" -1
 scpi :TRIGger:COUPling "1e9" -> query: DC; errors: -224,"Illegal parameter value" 1e9
@@ -5127,6 +5206,121 @@ setup tfine "NaN" -> (absent); error: line 2: tfine: not a number: NaN
 setup tfine "inf" -> (absent); error: line 2: tfine: not a number: inf
 setup tfine "x" -> (absent); error: line 2: tfine: not a number: x
 setup tfine default -> (absent)
+setup tinysa_atten "" -> -1; error: line 2: tinysa_atten: cannot parse integer from empty string
+setup tinysa_atten "-1" -> -1
+setup tinysa_atten "-2" -> -1
+setup tinysa_atten "-2.25" -> -1; error: line 2: tinysa_atten: invalid digit found in string
+setup tinysa_atten "0" -> 0
+setup tinysa_atten "1.5" -> -1; error: line 2: tinysa_atten: invalid digit found in string
+setup tinysa_atten "10" -> 10
+setup tinysa_atten "1e39" -> -1; error: line 2: tinysa_atten: invalid digit found in string
+setup tinysa_atten "1e9" -> -1; error: line 2: tinysa_atten: invalid digit found in string
+setup tinysa_atten "31" -> 31
+setup tinysa_atten "32" -> 31
+setup tinysa_atten "3e38" -> -1; error: line 2: tinysa_atten: invalid digit found in string
+setup tinysa_atten "NaN" -> -1; error: line 2: tinysa_atten: invalid digit found in string
+setup tinysa_atten "inf" -> -1; error: line 2: tinysa_atten: invalid digit found in string
+setup tinysa_atten "x" -> -1; error: line 2: tinysa_atten: invalid digit found in string
+setup tinysa_atten default -> -1
+setup tinysa_lna "" -> true; error: "line 2: tinysa_lna: not a boolean: "
+setup tinysa_lna "-1" -> true; error: line 2: tinysa_lna: not a boolean: -1
+setup tinysa_lna "0" -> false
+setup tinysa_lna "1" -> true
+setup tinysa_lna "1e9" -> true; error: line 2: tinysa_lna: not a boolean: 1e9
+setup tinysa_lna "TRUE" -> true; error: line 2: tinysa_lna: not a boolean: TRUE
+setup tinysa_lna "false" -> false
+setup tinysa_lna "off" -> false
+setup tinysa_lna "on" -> true
+setup tinysa_lna "true" -> true
+setup tinysa_lna "x" -> true; error: line 2: tinysa_lna: not a boolean: x
+setup tinysa_lna "yes" -> true; error: line 2: tinysa_lna: not a boolean: yes
+setup tinysa_lna default -> true
+setup tinysa_mirror "" -> false; error: "line 2: tinysa_mirror: not a boolean: "
+setup tinysa_mirror "-1" -> false; error: line 2: tinysa_mirror: not a boolean: -1
+setup tinysa_mirror "0" -> false
+setup tinysa_mirror "1" -> true
+setup tinysa_mirror "1e9" -> false; error: line 2: tinysa_mirror: not a boolean: 1e9
+setup tinysa_mirror "TRUE" -> false; error: line 2: tinysa_mirror: not a boolean: TRUE
+setup tinysa_mirror "false" -> false
+setup tinysa_mirror "off" -> false
+setup tinysa_mirror "on" -> true
+setup tinysa_mirror "true" -> true
+setup tinysa_mirror "x" -> false; error: line 2: tinysa_mirror: not a boolean: x
+setup tinysa_mirror "yes" -> false; error: line 2: tinysa_mirror: not a boolean: yes
+setup tinysa_mirror default -> false
+setup tinysa_points "" -> 201; error: "line 2: tinysa_points: not an integer: "
+setup tinysa_points "-1" -> 201; error: line 2: tinysa_points: not an integer: -1
+setup tinysa_points "-2.25" -> 201; error: line 2: tinysa_points: not an integer: -2.25
+setup tinysa_points "0" -> 2
+setup tinysa_points "1" -> 2
+setup tinysa_points "1.5" -> 201; error: line 2: tinysa_points: not an integer: 1.5
+setup tinysa_points "1e39" -> 201; error: line 2: tinysa_points: not an integer: 1e39
+setup tinysa_points "1e9" -> 201; error: line 2: tinysa_points: not an integer: 1e9
+setup tinysa_points "2" -> 2
+setup tinysa_points "3e38" -> 201; error: line 2: tinysa_points: not an integer: 3e38
+setup tinysa_points "450" -> 450
+setup tinysa_points "451" -> 450
+setup tinysa_points "NaN" -> 201; error: line 2: tinysa_points: not an integer: NaN
+setup tinysa_points "inf" -> 201; error: line 2: tinysa_points: not an integer: inf
+setup tinysa_points "x" -> 201; error: line 2: tinysa_points: not an integer: x
+setup tinysa_points default -> 201
+setup tinysa_rbw "" -> 100000; error: line 2: tinysa_rbw: cannot parse float from empty string
+setup tinysa_rbw "-1" -> 0
+setup tinysa_rbw "-2.25" -> 0
+setup tinysa_rbw "0" -> 0
+setup tinysa_rbw "1.5" -> 1.5
+setup tinysa_rbw "1e39" -> 850000
+setup tinysa_rbw "1e5" -> 100000
+setup tinysa_rbw "1e6" -> 850000
+setup tinysa_rbw "1e9" -> 850000
+setup tinysa_rbw "200" -> 200
+setup tinysa_rbw "3e38" -> 850000
+setup tinysa_rbw "850e3" -> 850000
+setup tinysa_rbw "NaN" -> NaN
+setup tinysa_rbw "inf" -> 850000
+setup tinysa_rbw "x" -> 100000; error: line 2: tinysa_rbw: invalid float literal
+setup tinysa_rbw default -> 100000
+setup tinysa_run "" -> false; error: "line 2: tinysa_run: not a boolean: "
+setup tinysa_run "-1" -> false; error: line 2: tinysa_run: not a boolean: -1
+setup tinysa_run "0" -> false
+setup tinysa_run "1" -> true
+setup tinysa_run "1e9" -> false; error: line 2: tinysa_run: not a boolean: 1e9
+setup tinysa_run "TRUE" -> false; error: line 2: tinysa_run: not a boolean: TRUE
+setup tinysa_run "false" -> false
+setup tinysa_run "off" -> false
+setup tinysa_run "on" -> true
+setup tinysa_run "true" -> true
+setup tinysa_run "x" -> false; error: line 2: tinysa_run: not a boolean: x
+setup tinysa_run "yes" -> false; error: line 2: tinysa_run: not a boolean: yes
+setup tinysa_run default -> false
+setup tinysa_start "" -> 87500000; error: line 2: tinysa_start: cannot parse float from empty string
+setup tinysa_start "-1" -> 0
+setup tinysa_start "-2.25" -> 0
+setup tinysa_start "0" -> 0
+setup tinysa_start "1.5" -> 1.5
+setup tinysa_start "1e39" -> 10000000000
+setup tinysa_start "1e9" -> 1000000000
+setup tinysa_start "2e10" -> 10000000000
+setup tinysa_start "3e38" -> 10000000000
+setup tinysa_start "NaN" -> NaN
+setup tinysa_start "inf" -> 10000000000
+setup tinysa_start "x" -> 87500000; error: line 2: tinysa_start: invalid float literal
+setup tinysa_start default -> 87500000
+setup tinysa_stop "" -> 108000000; error: line 2: tinysa_stop: cannot parse float from empty string
+setup tinysa_stop "-1" -> 0
+setup tinysa_stop "-2.25" -> 0
+setup tinysa_stop "0" -> 0
+setup tinysa_stop "1.5" -> 1.5
+setup tinysa_stop "1e3" -> 1000
+setup tinysa_stop "1e39" -> 10000000000
+setup tinysa_stop "1e9" -> 1000000000
+setup tinysa_stop "2e10" -> 10000000000
+setup tinysa_stop "3e38" -> 10000000000
+setup tinysa_stop "9e8" -> 900000000
+setup tinysa_stop "NaN" -> NaN
+setup tinysa_stop "inf" -> 10000000000
+setup tinysa_stop "x" -> 108000000; error: line 2: tinysa_stop: invalid float literal
+setup tinysa_stop default -> 108000000
 setup touch_lock "" -> false; error: "line 2: touch_lock: not a boolean: "
 setup touch_lock "-1" -> false; error: line 2: touch_lock: not a boolean: -1
 setup touch_lock "0" -> false
@@ -5421,6 +5615,7 @@ setup view "Magnetic" -> Magnetic
 setup view "Power" -> Power
 setup view "Scope" -> Scope
 setup view "Spectrum" -> Spectrum
+setup view "TinySa" -> TinySa
 setup view "scope" -> Scope; error: line 2: view: unknown value: scope
 setup view "x" -> Scope; error: line 2: view: unknown value: x
 setup view default -> Scope

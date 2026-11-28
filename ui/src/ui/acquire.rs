@@ -289,6 +289,8 @@ impl Ui {
         for (_, poll) in POLLS {
             poll(self);
         }
+        // the TinySA page takes what its worker has and asks for the next sweep, whether or not a channel is on
+        self.tinysa_update();
         self.log_tick();
         self.m.clamp_offsets();
     }

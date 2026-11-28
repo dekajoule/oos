@@ -315,7 +315,7 @@ Values are in base units, phase in degrees, duty and overshoot in percent. `*OPC
 
 | Command | What it does |
 |---|---|
-| `:VIEW[?]` | the page: `SCOPE\|SPECTRUM\|EYE\|POWER\|BODE\|MAGNETIC\|INVERTER\|DPT` |
+| `:VIEW[?]` | the page: `SCOPE\|SPECTRUM\|EYE\|POWER\|BODE\|MAGNETIC\|INVERTER\|DPT\|TINYSA` |
 | `:EYE:ITEM? <figure>` | eye figures: `ONE`, `ZERO`, `AMPLITUDE`, `CROSSING`, `RISE`, `FALL`, `HEIGHT`, `WIDTH`, `Q`, `HBER`, `UI`, `TJ`, `RJ`, `DJ`, `DCD`, `DDJ`, `TPP`, `TRMS`, `J2`, `J9`, `OPENING`, ... (all in [docs/scpi.md](https://github.com/dekajoule/oos/blob/main/docs/scpi.md#eye-figures)) |
 | `:SPECtrum:ITEM? <item>[,src]` | `F1`, `THD`, `THDPCT`, `THDN`, `SNR`, `SINAD`, `SFDR`, `ENOB`, `ACPR`, `ACPRLO`, `ACPRHI`, `FLOOR`; `F1` to `ENOB` are `9.9E37` when there is only noise |
 | `:POWer:ITEM? <item>[,V,I]` | `VRMS`, `IRMS`, `REAL`, `APP`, `REAC`, `PF`, `PHAS`, `FREQ`, `EON`, `EOFF`, `ECOND`, `RDSON`, ripple items |
@@ -324,6 +324,7 @@ Values are in base units, phase in degrees, duty and overshoot in percent. `*OPC
 | `:INVerter:ITEM? <item>[,src...]` | the inverter page's results |
 | `:DPT:ITEM? <item>[,V,I[,G]]` | double pulse: `VPEAK`, `IPEAK`, `EON`, `EOFF`, `TDON`, `TR`, `TDOFF`, `TF`, `QRR` |
 | `:BANDwidth:ITEM? <item>[,src]` | `RISE`, `BW`, `OVER` |
+| `:TINYsa:STARt[?] <Hz>`, `:TINYsa:STOP[?] <Hz>`, `:TINYsa:POINts[?] 2..450`, `:TINYsa:RBW[?] <Hz>` (0 = auto), `:TINYsa:ATTenuation[?] -1..31` (-1 = auto), `:TINYsa:LNA[?] ON\|OFF`, `:TINYsa:MIRRor[?] ON\|OFF`, `:TINYsa:RUN[?] ON\|OFF` | TinySA page: sweep range, points, RBW, attenuator, LNA, screen mirror and continuous refresh |
 | `:BODE:MODE[?] LOOP\|PSRR\|IMPedance`, `:BODE:UNIT[?] DB\|RATio`, `:BODE:AMPLitude[?] <Vpp>`, `:BODE:RUN ON\|OFF`, `:BODE:DATA?`, `:BODE:GENerator[?] "ip:port"` | Bode plot; RUN drives the generator |
 | `:IDENtify?` | what Identify recognises in the signal |
 

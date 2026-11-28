@@ -545,7 +545,7 @@ impl Scpi {
         None
     }
 
-    /// `:REFerence`, `:SIM`, `:DISPlay`, `:VIEW`, `:IDENtify?`, `:CALibrate` and `:BODE`. None when no branch takes the
+    /// `:REFerence`, `:SIM`, `:DISPlay`, `:VIEW`, `:IDENtify?`, `:CALibrate`, `:TINYsa` and `:BODE`. None when no branch takes the
     /// nodes (`exec_cmd` goes on), else the answer.
     fn view_cmd(
         &mut self,
@@ -639,6 +639,11 @@ impl Scpi {
                 ui.selfcal_remote("cancel", false);
                 return Some(None);
             }
+        }
+        // the rows of the TinySA page (settings/tinysa.rs)
+        if kw(n0, "TINYsa") && nodes.len() == 2 {
+            let row = crate::settings::command(&crate::settings::tinysa::SLICES, &nodes[1..])?;
+            return Some(self.setting_cmd(ui, row, query, arg));
         }
         if kw(n0, "BODE") && nodes.len() == 2 {
             if kw(nodes[1], "RUN") && !query {

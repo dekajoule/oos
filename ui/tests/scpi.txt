@@ -238,6 +238,14 @@ scpi $S/scpi-answers.txt :BODE:UNIT?
 scpi $S/scpi-answers.txt :BODE:AMPLitude?
 scpi $S/scpi-answers.txt :BODE:DATA?
 scpi $S/scpi-answers.txt :BODE:GENerator?
+scpi $S/scpi-answers.txt :TINYsa:STARt?
+scpi $S/scpi-answers.txt :TINYsa:STOP?
+scpi $S/scpi-answers.txt :TINYsa:POINts?
+scpi $S/scpi-answers.txt :TINYsa:RBW?
+scpi $S/scpi-answers.txt :TINYsa:ATTenuation?
+scpi $S/scpi-answers.txt :TINYsa:LNA?
+scpi $S/scpi-answers.txt :TINYsa:MIRRor?
+scpi $S/scpi-answers.txt :TINYsa:RUN?
 scpi $S/scpi-answers.txt :LA:STATe?
 scpi $S/scpi-answers.txt :LA:DIGital0:DISPlay?
 scpi $S/scpi-answers.txt :LA:POD1:THReshold?

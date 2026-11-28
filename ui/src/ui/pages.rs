@@ -101,7 +101,7 @@ macro_rules! page {
     };
 }
 
-pub(super) const PAGES: [Page; 47] = [
+pub(super) const PAGES: [Page; 48] = [
     Page {
         id: MenuId::Network,
         title: |_, _| "Network".into(),
@@ -181,6 +181,7 @@ pub(super) const PAGES: [Page; 47] = [
         })
     ),
     page!(MenuId::Magnetic, "Magnetic", |u, _| u.magnetic_items(), Some(|u| vec![u.m.mag_v, u.m.mag_i])),
+    page!(MenuId::TinySa, "TinySA", |u, _| u.tinysa_items(), None),
     page!(
         MenuId::Inverter,
         "Inverter",
@@ -505,6 +506,7 @@ pub(super) fn every_kind() -> Vec<MenuId> {
         Eye,
         Power,
         Magnetic,
+        TinySa,
         Inverter,
         Dpt,
         Identify,
@@ -532,9 +534,9 @@ pub(super) fn every_kind() -> Vec<MenuId> {
         match m {
             Main | Channel(_) | ChMore(_) | Logger | Horizontal | Trigger | Acquire | Measure | MeasAdd | MeasPair
             | Dvm | Cursor | Display | Utility | Math | Ref | Decode | Bus | Storage | Mask | Zone | Spectrum | Eye
-            | Power | Magnetic | Inverter | Dpt | Identify | SelfCal | Network | Features | Decoders(_) | Remote
-            | Ssh | Bluetooth | Time | Bode | Sim | SimAdvanced | Afg | BwTest | ViewMore | La | LaLines | LaPat
-            | Windows | MeasSelected => {}
+            | Power | Magnetic | TinySa | Inverter | Dpt | Identify | SelfCal | Network | Features | Decoders(_)
+            | Remote | Ssh | Bluetooth | Time | Bode | Sim | SimAdvanced | Afg | BwTest | ViewMore | La | LaLines
+            | LaPat | Windows | MeasSelected => {}
             Pick => unreachable!("Pick is no page"),
         }
     }

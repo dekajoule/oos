@@ -60,7 +60,7 @@ use oos_remote::{announce, hislip, http, vxi11};
 use oos_model::{decode, logic, math, model, settings, words, zone};
 use oos_system::{
     base64, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, sntp, ssh, sysconf,
-    system, usbtmc,
+    system, tinysa, usbtmc,
 };
 
 use gfx::Canvas;

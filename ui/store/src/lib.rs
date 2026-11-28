@@ -415,6 +415,9 @@ fn analysis_more_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
             m.mag_cur
         ),
     );
+    for slice in crate::settings::tinysa::SLICES {
+        crate::settings::write(slice, m, 0, kv);
+    }
 }
 
 /// The inverter, the double pulse test and the signal simulator.

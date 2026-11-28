@@ -25,6 +25,7 @@ pub mod sntp;
 pub mod ssh;
 pub mod sysconf;
 pub mod system;
+pub mod tinysa;
 pub mod usbtmc;
 
 #[cfg(any(test, feature = "testkit"))]

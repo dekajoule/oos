@@ -14,7 +14,7 @@
 //! (settings/mask.rs), the histogram (settings/histogram.rs), the Bode page (settings/bode.rs), the
 //! switch of the logic analyser (settings/la.rs), the spectrum page (settings/spectrum.rs), the eye page
 //! (settings/eye.rs), the power analysis (settings/power.rs), the time base (settings/timebase.rs), how the
-//! measurements show (settings/measure.rs) and the bus on the plot (settings/bus.rs) have tables; the other settings
+//! measurements show (settings/measure.rs), the bus on the plot (settings/bus.rs) and the TinySA page (settings/tinysa.rs) have tables; the other settings
 //! are still written out by hand in each of those places. The numbers of the analyser pages are `Ty::Real` rows (f64
 //! fields as they are stored) with a step of their own (docs/adr/code/0044). A numbered family is one row for all its instances: `<n>` in its key
 //! stands for the instance's number, and the getter and setter take the instance's index (0 for a row that is not
@@ -40,6 +40,7 @@ pub mod meters;
 pub mod power;
 pub mod spectrum;
 pub mod timebase;
+pub mod tinysa;
 pub mod trigger;
 
 /// A setting's value between the model and the codecs below; each `Ty` uses one kind.
@@ -219,6 +220,7 @@ pub fn all() -> impl Iterator<Item = &'static Setting> {
         .chain(timebase::SLICES)
         .chain(measure::SLICES)
         .chain(bus::SLICES)
+        .chain(tinysa::SLICES)
         .flat_map(|g| g.iter())
 }
 

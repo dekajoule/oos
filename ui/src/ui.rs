@@ -74,6 +74,7 @@ pub mod startup;
 mod strip;
 mod sysinfo;
 mod tables;
+mod tinysa;
 mod tools;
 mod trigger_controls;
 mod update;
@@ -471,6 +472,7 @@ pub enum MenuId {
     Eye,
     Power,
     Magnetic,
+    TinySa,
     Inverter,
     Dpt,
     Identify,
@@ -794,6 +796,8 @@ pub struct Ui {
     cal: selfcal::State,
     /// Bode sweep (bode.rs)
     bode: bode::State,
+    /// TinySA page: its worker, its last sweep and capture (tinysa.rs)
+    tinysa: tinysa::State,
     workspace: workspace::Workspace,
     /// SIM: Play is moving the timebase window through the selected record
     sim_play: bool,

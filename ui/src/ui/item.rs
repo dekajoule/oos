@@ -454,6 +454,16 @@ pub(super) enum Item {
     MagRcu,
     MagPlot,
     MagCur,
+    TinySaOn,
+    TinySaRun,
+    TinySaStart,
+    TinySaStop,
+    TinySaPoints,
+    TinySaRbw,
+    TinySaAtten,
+    TinySaLna,
+    TinySaMirror,
+    TinySaRefresh,
     InvOn,
     InvPage,
     InvA,
@@ -543,7 +553,7 @@ const NO_PART: Part =
 
 /// The parts of the menus, asked by `kind`, `label`, `value`, `adjust`, `activate`, `options` and `ctl` before the
 /// items `ui.rs` keeps itself. `remote` answers for `ssh` too, except the actions.
-pub(super) const PARTS: [Part; 25] = [
+pub(super) const PARTS: [Part; 26] = [
     Part {
         kind: Some(Ui::meas_kind),
         label: Some(Ui::meas_cfg_label),
@@ -567,6 +577,15 @@ pub(super) const PARTS: [Part; 25] = [
         value: Some(Ui::magnetic_value),
         adjust: Some(Ui::magnetic_adjust),
         options: Some(Ui::magnetic_options),
+        ..NO_PART
+    },
+    Part {
+        kind: Some(Ui::tinysa_kind),
+        label: Some(Ui::tinysa_label),
+        value: Some(Ui::tinysa_value),
+        adjust: Some(Ui::tinysa_adjust),
+        activate: Some(Ui::tinysa_activate),
+        options: Some(Ui::tinysa_options),
         ..NO_PART
     },
     Part {
@@ -775,6 +794,7 @@ mod part_tests {
             Eye,
             Power,
             Magnetic,
+            TinySa,
             Inverter,
             Dpt,
             Identify,

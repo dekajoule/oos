@@ -74,6 +74,8 @@ in the README. How to use it: the guides listed on [[Home]].
   the loop of current over flux
 - Inverter: the DQ0 transform of three phases, and speed, direction and angle from a shaft source
 - Double pulse: one turn-off and one turn-on of a switch, with peak voltage and current, switching times and energies
+- TinySA: the trace of a TinySA Ultra spectrum analyser on a USB port, or a mirror of its screen, with a start and
+  stop frequency, a number of points, RBW, attenuator, LNA and a continuous refresh
   and the reverse recovery charge
 
 **Logic analyser** (models with an LA port, PLA2216 probe)
