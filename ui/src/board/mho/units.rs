@@ -23,10 +23,7 @@ const DAC_LINE: &str = ":AFG:DAC:VAL 0x02,0x2082\n";
 
 #[derive(Default)]
 pub(super) struct Units {
-    /// the counter's set-up and its comparator's threshold, and when its last gate began
-    counting: Option<(CounterWant, u32, Instant)>,
-    /// the trigger's channel (0..=3) and its level's comparator code (`counter::level_code`)
-    pub(super) trigger_level: Option<(usize, u32)>,
+    counting: Option<(CounterWant, Instant)>,
     counter_n: u64,
     /// what each generator was last set to
     gen: [Option<super::Gen>; GENERATORS],
@@ -66,24 +63,14 @@ impl Units {
     /// Started when the UI wants another set-up, read once a gate (and 0.1 s) has passed, as on the DHO800/DHO900.
     fn counter(&mut self, bar: &mut Bar1, out: &HwShared) {
         let want = lock(out).counter_want;
-        // the comparator at the trigger level while the trigger is on the counter's channel, as the stock system has it
-        // (else at the screen's centre)
-        let threshold =
-            |w: &CounterWant| self.trigger_level.filter(|l| l.0 == w.ch).map_or(counter::THRESHOLD, |l| l.1);
-        if want.map(|w| (w, threshold(&w))) != self.counting.map(|c| (c.0, c.1)) {
+        if want != self.counting.map(|c| c.0) {
             match want {
                 Some(w) => {
                     let mode =
                         [counter::Mode::Frequency, counter::Mode::Period, counter::Mode::Totalize][w.mode.min(2)];
-                    let t = threshold(&w);
-                    bar.apply(&counter::start(&counter::Config { ch: w.ch, mode, digits: w.digits }, t));
-                    eprintln!(
-                        "oos-ui mho: counter on CH{}, gate {} s, threshold {:#06x}",
-                        w.ch + 1,
-                        counter::gate_s(w.digits),
-                        t
-                    );
-                    self.counting = Some((w, t, Instant::now()));
+                    bar.apply(&counter::start(&counter::Config { ch: w.ch, mode, digits: w.digits }));
+                    eprintln!("oos-ui mho: counter on CH{}, gate {} s", w.ch + 1, counter::gate_s(w.digits));
+                    self.counting = Some((w, Instant::now()));
                 }
                 None => {
                     bar.apply(&counter::stop());
@@ -93,7 +80,7 @@ impl Units {
             lock(out).counter = None;
             return;
         }
-        if let Some((w, threshold, t)) = self.counting {
+        if let Some((w, t)) = self.counting {
             let gate = counter::gate_s(w.digits);
             if t.elapsed().as_secs_f64() >= gate + 0.1 {
                 let r = counter::read(bar);
@@ -113,7 +100,7 @@ impl Units {
                     );
                 }
                 lock(out).counter = Some(CounterRead { period, total: r.total, n: self.counter_n });
-                self.counting = Some((w, threshold, Instant::now()));
+                self.counting = Some((w, Instant::now()));
             }
         }
     }
