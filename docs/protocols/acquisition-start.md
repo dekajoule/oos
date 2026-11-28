@@ -384,6 +384,22 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     the trigger point to it (`hw::plan::edge_check`); the frames of issue #5 have a full step there. With that, at
     1 ms/div 33 to 34 of 35 records a second reached the picture at 250 Hz and 17 to 31 of 30 to 33 at 50 Hz (two
     runs each, Auto and Normal); the square and noise stayed as they were.
+  - A slower slope still is not armed within those 16,384 samples: the signal takes longer than that to come up
+    from the lower edge of the hysteresis band. Verified on the unit (DHO804, 2026-11-28, an external generator's
+    5 Hz sine of 2 Vpp on CH1, 0.5 V/div, edge rising at 0 V, Auto, #656):
+    - In Auto at 0.2 ms/div (31.25 MSa/s) and 0.5 ms/div (12.5 MSa/s), every batch held two frames: one of the auto
+      timeout, at about −0.6 V, and the triggered one, about 20 mV below the level at the trigger point. The SCU
+      status said triggered.
+    - Both were left out: 10 frames a second taken, none drawn, and the state box said WAIT.
+    - From 4.8 Hz down, and at 5.2 Hz and up, the batches held one frame, which is not checked. At 1 and 2 ms/div
+      it did not show.
+
+    Such a frame therefore counts when the whole 16,384 samples on each side of the trigger point stay within 1.5
+    times the hysteresis of the level, and the mean of their last quarter lies past that of their first quarter in
+    the trigger's direction by a fiftieth of that band (`hw::plan::slow_slope`). The crossing itself may lie past the
+    span. With that, 4.9 to 5.1 Hz at 0.2 and 0.5 ms/div took 5 records a second (Triggered); the frame of the
+    auto timeout is still left out. A frame of issue #5 has a full step in the span, the other slope moves the other
+    way, and a flat signal does not move.
   - On the unit, every frame found was frame 1, and each was left out:
     - standard path (the frames path, removed since: ADR 0059): 22 in 270,000 frames;
     - batch path: 85 in 300,000 frames, none of them reaching a deposit worker.
