@@ -465,6 +465,26 @@ fn busy_follows_the_lock() {
     assert!(!busy(&f.state()));
 }
 
+/// A copy of the lock file's descriptor that outlives the lock (what a process started by another thread holds until
+/// its exec) keeps no lock: `Lock` and `busy` unlock, they do not only close. No timing: the copy is held on purpose.
+#[test]
+fn a_copy_of_the_descriptor_keeps_no_lock() {
+    let f = Fake::new("lockcopy", Some(1));
+    let held = lock(&f.state()).unwrap();
+    let copy = held.0.try_clone().unwrap();
+    assert!(busy(&f.state()));
+    drop(held);
+    assert!(!busy(&f.state()), "the lock is given back although a copy of its descriptor is open");
+    drop(copy);
+    // the same for the probe of `busy` itself
+    let probe = std::fs::OpenOptions::new().write(true).open(f.state().with_extension("lock")).unwrap();
+    let copy = probe.try_clone().unwrap();
+    assert!(free(&probe));
+    drop(probe);
+    assert!(!busy(&f.state()), "the probe's lock is given back although a copy of its descriptor is open");
+    drop(copy);
+}
+
 // ---- first install from the stock system
 
 /// The model check has its own test, `only_verified_models_by_default`.

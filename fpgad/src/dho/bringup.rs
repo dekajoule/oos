@@ -14,6 +14,11 @@ use oos_hal::dho::afe;
 pub(super) fn xdma_params(v: Option<&str>) -> Result<String, String> {
     crate::pcie::xdma_params(v, true)
 }
+/// `crate::pcie::xdma_params_or_default` with the DHO's C2H timeout.
+#[cfg(test)]
+pub(super) fn xdma_params_or_default(v: Option<&str>) -> String {
+    crate::pcie::xdma_params_or_default(v, true)
+}
 #[cfg(target_os = "linux")]
 pub(super) use crate::pcie::pcie_down;
 

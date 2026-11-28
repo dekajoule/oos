@@ -44,6 +44,17 @@ pub(crate) fn xdma_params(v: Option<&str>, c2h_timeout: bool) -> Result<String, 
     Ok(words.join(" "))
 }
 
+/// `xdma_params`, or, for a value that is not allowed, the parameters without `xdma.params` (said on stderr): the C2H
+/// timeout stays either way when `c2h_timeout`, as in the shell's loader (`oos-fpga-up`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn xdma_params_or_default(v: Option<&str>, c2h_timeout: bool) -> String {
+    xdma_params(v, c2h_timeout).unwrap_or_else(|e| {
+        let d = xdma_params(None, c2h_timeout).unwrap_or_else(|_| XDMA_DEFAULT.into());
+        eprintln!("oos-fpgad: {}; loading xdma with {}", e, d);
+        d
+    })
+}
+
 /// PCIe host + xdma bring-up with retries (the loop of oos-fpga-up, without the FPGA boot), then BAR1. The device and
 /// the xdma nodes are polled every 20 ms instead of the fixed 2 s / 1 s sleeps of oos-fpga-up (`insmod` returns once
 /// the driver probed, so a link that is up shows at once).
@@ -79,10 +90,7 @@ pub(crate) fn pcie_up(c2h_timeout: bool) -> std::io::Result<oos_hal::dho::bus::B
             .output()
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let params = xdma_params(conf.as_deref(), c2h_timeout).unwrap_or_else(|e| {
-            eprintln!("oos-fpgad: {}; loading xdma with {}", e, XDMA_DEFAULT);
-            XDMA_DEFAULT.into()
-        });
+        let params = xdma_params_or_default(conf.as_deref(), c2h_timeout);
         eprintln!("oos-fpgad: insmod xdma.ko {}", params);
         if !sh(&format!("insmod {}/updates/xdma.ko {}", m, params)) {
             return Err(std::io::Error::other("insmod xdma failed"));
@@ -121,12 +129,13 @@ pub(crate) fn pcie_down() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::xdma_params;
+    use super::{xdma_params, xdma_params_or_default};
 
     // Break it catches: the DHO's C2H timeout reaching the MHO900, whose acquisition has not run with it.
     #[test]
     fn the_mho_loads_xdma_without_the_dhos_c2h_timeout() {
         assert_eq!(xdma_params(None, false).unwrap(), "poll_mode=1");
         assert_eq!(xdma_params(Some("poll_mode=0 c2h_timeout=3"), false).unwrap(), "poll_mode=0 c2h_timeout=3");
+        assert_eq!(xdma_params_or_default(Some("poll_mode=7"), false), "poll_mode=1");
     }
 }

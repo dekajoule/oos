@@ -52,8 +52,10 @@ pwm-fan driver (`board.md`), so pwm3 never takes it.
   `rockchip_pmx_gpio_request_enable`, which **forces the mux to GPIO**. The gpio range is registered with
   `base = pin_base` (CONFIG_GPIO_SYSFS=y), so line N of gpiochip0 really is GPIO0 pin N. Unlike 4.4, the direction set
   does not touch the mux, but the request already did.
-- IO domains: same supplies (`pmu1830-supply` = `vcc_3v0` LDO8, 3.0 V) and same regulator flags as stock. All RK808 rails are
-  `always-on`/`boot-on` in both DTs, with identical voltages (the only difference is `vcc_lcd` `enable-active-high`).
+- IO domains: same supplies (`pmu1830-supply` = `vcc_3v0` LDO8, 3.0 V; OOS names that rail as the fixed regulator
+  `pmu1830_early`, so the domain is set before the PMIC, `../boot.md`) and same regulator flags as stock. All RK808
+  rails are `always-on`/`boot-on` in both DTs, with identical voltages (the only difference is `vcc_lcd`
+  `enable-active-high`).
 
 **Verdict:** no difference in function, pull, drive or IO voltage for GPIO0_A2/A3/A6 (assumed for the pad state, E4
 checks it).
@@ -159,7 +161,8 @@ A re-run of the init list without a sync does not stop an already running output
 - Stock OS boot: 0x1210 reads 0 before `spi2pll_lxm2582` and 62 497 about a second later, with the scope application
   already started (verified on the unit). The FPGA boot is about 12 s earlier.
 - The stock GRF io-domain driver logs "Setting to 3000000" twice. The PMU io-domain (ff320000) logs nothing in stock.
-  OOS (6.12) sets PMUGRF_SOC_CON0 bit 8 and writes the bit-9 voltage select from `vcc_3v0`. Same voltage, so no effect
+  OOS (6.12) sets PMUGRF_SOC_CON0 bit 8 and writes the bit-9 voltage select from its supply `pmu1830_early`, the fixed
+  regulator that names the rail `vcc_3v0` (RK808 LDO8) for this domain alone (`../boot.md`). Same voltage, so no effect
   expected (assumed).
 - A warm reboot from OOS (FPGA re-initialised by OOS) into the stock OS hung the stock application (`adc-spu-init.md`). Some
   state that OOS leaves behind upsets its start.

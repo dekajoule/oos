@@ -184,7 +184,18 @@ fn io(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
 
 /// Exclusive lock on the update state: rcS, the watcher, the GUI job and a shell call never interleave their
 /// read-modify-write of the state and the card (held until dropped).
-pub struct Lock(#[allow(dead_code)] std::fs::File);
+pub struct Lock(std::fs::File);
+
+/// The lock ends here, not when the last copy of the descriptor closes: a process another thread starts at this
+/// moment holds a copy until its exec, and a lock only closed would stay held that long, so the next `busy` or
+/// `try_lock` would see a lock nobody holds. Dropping the file alone unlocks too, later.
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            eprintln!("unlocking the update state: {}", e);
+        }
+    }
+}
 
 /// `State::event` while the rollback slot is being written.
 const SLOT_WRITING: &str = "writing the rollback slot";
@@ -592,12 +603,20 @@ pub fn arm_by_hand(card: &mut Card, state_path: &Path) -> Result<bool, String> {
 /// An install or rollback holds the update lock right now (also one of another process: the start-up watcher).
 pub fn busy(state_path: &Path) -> bool {
     let Ok(f) = std::fs::OpenOptions::new().write(true).open(state_path.with_extension("lock")) else { return false };
-    // flock(LOCK_EX | LOCK_NB)
+    !free(&f)
+}
+
+/// Nobody holds the lock of the open lock file `f`: taken without waiting (flock(LOCK_EX | LOCK_NB)) and given back
+/// at once, by unlocking and not only by closing, for the reason `Lock` says.
+fn free(f: &std::fs::File) -> bool {
     if f.try_lock().is_err() {
-        return true;
+        return false;
     }
-    drop(f);
-    false
+    if let Err(e) = f.unlock() {
+        // Still free: closing `f` gives the lock back too, only later if a child holds a copy.
+        eprintln!("unlocking the update state: {}", e);
+    }
+    true
 }
 
 /// What `boot_started` found.
