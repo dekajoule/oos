@@ -3,11 +3,13 @@
 
 //! The DHO800/DHO900 behind `Board`: the acquisition thread (`hw`), the read-out debug source (`fpga`), the generator
 //! (`oos_hal::dho::afg`), the front ends (`oos_hal::dho::afe`), the panel MCU (`oos_hal::dho::panel`) and the board
-//! readings (`oos_hal::dho::board`, `oos_hal::dho::bus`). The only part of the UI that uses `oos_hal::dho`.
+//! readings (`oos_hal::dho::board`, `oos_hal::dho::bus`), and its kernels for the hot paths (`kernels`, ADR 0083).
+//! The only part of the UI that uses `oos_hal::dho`.
 
 pub mod cores;
 pub mod fpga;
 pub mod hw;
+pub mod kernels;
 
 use super::{Board, PanelCmd, Slow, Zone};
 use crate::model::{Coupling, GenCh, Model};
@@ -57,6 +59,10 @@ impl Board for Dho {
 
     fn name(&self) -> &'static str {
         "DHO800/DHO900"
+    }
+
+    fn kernels(&self) -> &'static oos_dsp::kernels::Kernels {
+        &kernels::KERNELS
     }
 
     fn want(&self, m: &Model) -> Self::Want {

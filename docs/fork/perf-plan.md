@@ -165,11 +165,13 @@ spans: one read-modify-write per pixel, each a row (1940 bytes) from the last.
   and, uqadd.8h, eight pixels per step; checked in the release asm). Threshold `sweep_cost`: pixels > rows x
   columns / 8 (host-tuned; on the A53, where a scattered pixel costs more against a vector step, the sweep would pay
   off earlier).
-- Column min/max: `fastdraw::min_max`, NEON with four min and four max accumulators (fminnm/fmaxnm .4s, 16 samples
-  per step) instead of one compare chain per sample.
+- Column min/max: `fastdraw::min_max` through the board's kernel table (ADR 0083); the DHO800/DHO900 kernel in
+  `ui/src/board/dho/kernels.rs` is NEON with four min and four max accumulators (fminnm/fmaxnm .4s, 16 samples per
+  step) instead of one compare chain per sample.
 - Output bit-identical: `deposit_is_bit_identical_to_the_scattered_writes` compares with the old function
   (`deposit_reference`) over 9 signals (incl. NaN gaps, clipping, flat), 3 lengths, 6 mappings, 4 vertical scales and
-  saturation; both ways of adding occur in the corpus. `min_max_equals_the_chain`.
+  saturation; both ways of adding occur in the corpus. `min_max_equals_its_reference` holds the NEON kernel to
+  `oos_dsp::kernels::min_max`.
 
 Host results: deposit per channel 0.37-0.98 of the old (sine 0.49, noise 0.37, square 0.87, clipped full-height
 0.98; `perf_guard_deposit_spans`, guard <= 1.25). Worker frame decode + draw at 10 us/div: 1 ch 114 -> 72 us, 2 ch
