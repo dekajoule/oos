@@ -195,7 +195,14 @@ struct tex {
 	uint32_t from;
 	/* drawn from commands: a hash of them and their images (0: not), the same again needs no drawing */
 	uint64_t drawn;
+	/* uploads that wrote the whole texture (up to WHOLE_UPLOADS) */
+	int whole;
 };
+
+/* Uploads from the arena: the first ones of a texture write all of it. Panfrost stores a texture written whole this
+ * often in linear memory (its streaming rule, LAYOUT_CONVERT_THRESHOLD = 8 in Mesa's pan_resource.h); tiled, every
+ * band upload is tiled on the CPU (four 1024 x 480 maps: 12 to 24 ms a frame on the unit, linear 0.3 to 2.2 ms). */
+#define WHOLE_UPLOADS 8
 #define SETS 2
 static struct tex layer_tex[SETS][MAX_QUADS][2], map_tex[SETS][MAX_JOBS][NCH], lut_tex[SETS][MAX_JOBS];
 /* each job's LUT indices at the size of its maps, worked out from them (FS_INDEX, FS_GRADE_PRE) */
@@ -411,6 +418,7 @@ static void tex_ensure(struct tex *t, int w, int h, GLenum ifmt) {
 		return;
 	t->from = NONE;
 	t->drawn = 0;
+	t->whole = 0;
 	if (t->fb)
 		glDeleteFramebuffers(1, &t->fb);
 	t->fb = 0;
@@ -432,15 +440,17 @@ static int in_arena(uint64_t off, uint64_t len) {
 	return off != NONE && off <= arena_size && len <= arena_size - off;
 }
 
-/* Rows y0..y1 of arena bytes at `off` (rows of `row` bytes) into a texture: all of it when it holds other bytes. */
+/* Rows y0..y1 of arena bytes at `off` (rows of `row` bytes) into a texture: all of it when it holds other bytes, or
+ * while it is new (WHOLE_UPLOADS). */
 static void upload_rows(struct tex *t, uint32_t off, int w, int h, GLenum ifmt, GLenum fmt, GLenum type, int row, int y0, int y1) {
 	tex_ensure(t, w, h, ifmt);
 	t->drawn = 0;
 	glBindTexture(GL_TEXTURE_2D, t->id);
-	if (t->from != off) {
+	if (t->from != off || t->whole < WHOLE_UPLOADS) {
 		y0 = 0;
 		y1 = h;
 		t->from = off;
+		t->whole += t->whole < WHOLE_UPLOADS;
 	}
 	y0 = y0 < 0 ? 0 : y0;
 	y1 = y1 > h ? h : y1;
