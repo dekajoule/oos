@@ -27,10 +27,12 @@ decoded record; merge is spread over the records of its hand-overs.
 
 ## Hardware figures of the DHO800/DHO900
 
-From the SoC's documentation: 64-byte lines, 32 KiB L1 data cache per core, 512 KiB L2 shared by the four A53s,
-1 MiB L2 shared by the two A72s, 128-bit vectors. The kernel's sysfs on this board reports no cache sizes and lists
-the L2 of both clusters as shared by all six cores, so the figures come from the board. Defaults for a family
-without figures: 64-byte lines, 32 KiB L1 data, 256 KiB L2 per cluster, 128-bit vectors.
+- Not yet verified on hardware, from the SoC's documentation: 64-byte lines, 32 KiB L1 data cache per core, 512 KiB
+  L2 shared by the four A53s, 1 MiB L2 shared by the two A72s, 128-bit vectors.
+- Verified on the unit (DHO804): the kernel's sysfs reports no cache sizes and lists the L2 of both
+  clusters as shared by all six cores. So sysfs cannot confirm the figures above, and the board's profile
+  (ADR 0088, rule 9) states them itself.
+- Assumed, for a family without figures: 64-byte lines, 32 KiB L1 data, 256 KiB L2 per cluster, 128-bit vectors.
 
 ## Current thinking
 
