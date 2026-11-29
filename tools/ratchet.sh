@@ -64,7 +64,8 @@ code() {
 			}
 			# a line comment ends the code of the line; a block comment opens here, outside any string
 			if (d == "//") break
-			if (d == "/*") { depth = 1; i += 2; continue }
+			# a block comment stands for a space where it is taken out: `unsafe/* x */fn` is two words
+			if (d == "/*") { depth = 1; i += 2; out = out " "; continue }
 			# a raw string opens with r, any number of `#` and a quote, where no name runs into the r (`br` and `cr`
 			# are the byte and the C string forms)
 			if (c == "r" && match(substr($0, i), /^r#*"/) && (i == 1 || substr($0, i - 1, 1) !~ /[A-Za-z0-9_]/ ||
@@ -73,11 +74,11 @@ code() {
 			}
 			if (c == "\"") { str = 1; i++; continue }
 			# a character literal, with or without an escape; a lifetime has no closing quote and stays code
-			if (c == "\x27") {
+			if (c == "\047") {
 				if (substr($0, i + 1, 1) == "\\") {
-					j = index(substr($0, i + 3), "\x27")
+					j = index(substr($0, i + 3), "\047")
 					if (j > 0) { i += j + 3; continue }
-				} else if (substr($0, i + 2, 1) == "\x27") { i += 3; continue }
+				} else if (substr($0, i + 2, 1) == "\047") { i += 3; continue }
 			}
 			out = out c; i++
 		}

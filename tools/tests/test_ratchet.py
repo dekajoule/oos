@@ -170,11 +170,12 @@ class Ratchet(unittest.TestCase):
         lib = self.repo / "dsp" / "src" / "lib.rs"
         up = "up: unsafe in dsp/src/lib.rs, which tools/unsafe-files.txt does not name"
         # code, each with one unsafe: a product rustfmt broke before its `*`, code behind the end of a block
-        # comment, and code behind a string that holds `/*`
+        # comment, code behind a string that holds `/*`, and a block comment between two words
         for text in ("pub fn f(a: usize) -> usize {\n    a\n        * unsafe { g() }\n}\n",
                      "/* a\n * b\n */ pub fn f() { unsafe { g() } }\n",
                      'pub fn f() -> &\'static str {\n    let s = "/* no comment";\n    unsafe { g() };\n    s\n}\n',
-                     "/* a /* nested */ still a comment */ pub fn f() { unsafe { g() } }\n"):
+                     "/* a /* nested */ still a comment */ pub fn f() { unsafe { g() } }\n",
+                     "unsafe/* x */fn f() {}\n"):
             lib.write_text(text)
             code, out = self.ratchet()
             self.assertEqual(code, 1, text)
