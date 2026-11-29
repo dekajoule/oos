@@ -351,7 +351,11 @@ connection at once and refuses its next update. There is no SCPI command for it:
 (`oos-board mac`; on the DHO800/DHO900 `oos-fpgad model`, which needs the keys of vendor.bin, docs/models.md 1); without
 them it falls back to `cid` as well.
 
-Not verified on hardware: all of this section. Verified on the host: the ruleset loads into a Linux kernel with the
+Verified on the unit (DHO924S, 2026-11-29, the script run from `/tmp` with an empty list): the ruleset of this
+network loaded, `onlink4` and `onlink6` holding exactly the unit's networks, on-link addresses members and outside
+ones not, the web remote and SCPI answering from the LAN, `watch` following a route added and removed, and the
+unit's explicit list giving the ruleset it gave before. Not verified on hardware otherwise. Verified on the host:
+the ruleset loads into a Linux kernel with the
 static `nft` (arm64 container), `oos-conf` and `oos-mac` under busybox, the address lists of oos-ui (`netacl` tests),
 the Allowed row: shown, refused, written and read back (`ui::remote::tests`, `sysconf::tests`); a change followed by
 the web server and SCPI without a restart, an SCPI connection from outside the new list closed (`http::tests`,
@@ -501,7 +505,10 @@ RDNSS in them is not used. For the time zone the DHCPv4 server sends option 100 
 "option-data": [ { "name": "pcode", "data": "CET-1CEST,M3.5.0,M10.5.0/3" } ]
 ```
 
-Not verified on hardware. Verified on the host: the prefixes taken from a route list, the ruleset, the set loaded into
+Verified on the unit (DHO924S, 2026-11-29, `oos-net6 off` run on a running unit with eth0 and wlan0 up):
+`disable_ipv6` set on `default` and every interface but `lo`, the link-local addresses, the two global SLAAC
+addresses of wlan0 and the IPv6 routes gone, `::1` kept, IPv4 and the services unaffected. Not verified on hardware
+otherwise. Verified on the host: the prefixes taken from a route list, the ruleset, the set loaded into
 a Linux kernel and kept up to date by `watch`, membership of on-link, routed and internet addresses, the lease's time
 zone file, a DHCP lease that keeps the IPv6 addresses, a hostile option string that runs nothing, the secret,
 `oos-net6 off` (`disable_ipv6` on `default` and the interfaces there, none on `lo`, no address on an interface that

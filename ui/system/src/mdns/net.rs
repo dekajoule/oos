@@ -105,21 +105,28 @@ pub struct Net {
     joined6: Vec<u32>,
 }
 
+/// The IPv6 socket, only with `net.ipv6 = on`: off, the interfaces have none (oos-net6 off) and no socket waits on
+/// `[::]`. `open` is not called at all when off.
+fn v6_socket(enabled: bool, open: impl FnOnce() -> io::Result<UdpSocket>) -> Option<UdpSocket> {
+    if !enabled {
+        return None;
+    }
+    match open() {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("oos-ui: mDNS: no IPv6 ({})", e);
+            None
+        }
+    }
+}
+
 /// A received packet: length, sender, interface index, whether it went to the group.
 type Got = (usize, SocketAddr, u32, bool);
 
 impl Net {
     pub fn open() -> io::Result<Net> {
         let s4 = open(false)?;
-        // IPv6 only with `net.ipv6 = on`: off, the interfaces have none (oos-net6 off), and no socket waits on [::]
-        let s6 = match crate::net6::enabled().then(|| open(true)) {
-            Some(Ok(s)) => Some(s),
-            Some(Err(e)) => {
-                eprintln!("oos-ui: mDNS: no IPv6 ({})", e);
-                None
-            }
-            None => None,
-        };
+        let s6 = v6_socket(crate::net6::enabled(), || open(true));
         Ok(Net { s4, s6, joined4: Vec::new(), joined6: Vec::new() })
     }
 
@@ -253,5 +260,24 @@ fn recv_on(s: &UdpSocket, buf: &mut [u8]) -> Option<Got> {
             }
         }
         Some((n as usize, src, index, group))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::v6_socket;
+    use std::io;
+    use std::net::UdpSocket;
+
+    #[test]
+    fn no_ipv6_socket_is_opened_while_ipv6_is_off() {
+        assert!(v6_socket(false, || panic!("opened an IPv6 socket with net.ipv6 off")).is_none());
+    }
+
+    #[test]
+    fn the_ipv6_socket_is_opened_while_ipv6_is_on_and_a_failure_is_not_fatal() {
+        let s = v6_socket(true, || UdpSocket::bind("127.0.0.1:0"));
+        assert!(s.is_some());
+        assert!(v6_socket(true, || Err(io::Error::other("no IPv6"))).is_none());
     }
 }
