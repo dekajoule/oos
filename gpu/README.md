@@ -55,6 +55,15 @@ The helper's GPU time per frame there: the panel 8 to 10 ms, the monitor 12 to 1
 - **Two sets of textures**: the panel's frames and the monitor's keep their own layers, maps and indices in the
   helper (`set` in the frame), so each uploads only the rows that changed since its own last frame. Mirror takes the
   panel's set (`reuse`).
+- **Map uploads stay linear**: Panfrost stores a sampled texture tiled, and then tiles every band of changed rows on
+  the CPU when it is uploaded. A texture written whole often enough is moved to linear storage for good (Mesa's rule
+  for streaming textures: `LAYOUT_CONVERT_THRESHOLD` = 8 in `pan_resource.h`, applied in
+  `panfrost_should_linear_convert`); band uploads do not count toward it. So the first eight uploads of a texture
+  write all of it (`WHOLE_UPLOADS`), and after that a band upload is a plain copy. Measured on a DHO924S (four
+  channels, a 1 MHz square, Normal, minimum persistence, 500 ns/div and 1 us/div, three runs, pull request #673): the
+  helper's upload went from 12 to 24 ms to 1.7 to 2.0 ms a frame, the GPU time of a panel picture from 22 to 47 ms to
+  10.6 to 12.2 ms, and the draw time stayed the same. A new texture costs eight whole uploads (24.6 ms once at
+  start). If a later Mesa drops the rule, the uploads are slow again; the pictures are the same either way.
 - **oos-gpu** (`gpu/oos-gpu.c`): a separate process, because oos-ui is one static musl binary and Mesa needs glibc.
   It draws each layer from its commands into a texture: one indexed draw, two triangles per command (Panfrost on
   this Mali took 14 us per instance of an instanced draw, 30 ms for one layer). A layer whose commands and images
