@@ -14,8 +14,9 @@ has other registers. The stock writes can put the image or the front end in a st
 Four things are needed before OOS starts any image other than the stock one:
 
 - It must know which image it is talking to before it writes anything.
-- A failed read must not look like an answer. An absent or half-up PCIe endpoint reads as all ones or as stale data.
-  The board's register access has an infallible `rd` only.
+- A failed read must not look like an answer. An absent or half-up PCIe endpoint may read as all ones or as stale
+  data (assumed: what a root complex usually returns for a read without a completion; not yet verified on hardware
+  for this board). The board's register access has an infallible `rd` only.
 - A unit whose own slot is empty, broken or holds an unknown image must still end up as a working oscilloscope.
 - A slot that is not the stock one must only be booted if it holds an image OOS knows.
 
@@ -59,7 +60,8 @@ Invariants:
 - With the stock image, the state after the start equals the state before this change: the comparison of the
   register sequences, and the unit's start trace.
 - A unit always ends on the stock image and the stock backend when the image in its own slot is empty, broken or
-  unknown. An unknown ID on the stock slot stops the start with nothing written.
+  unknown, as long as the boot monitor of that image still takes a `BOOT` (`fpga-image.md`, section 2). An unknown ID
+  on the stock slot stops the start with nothing written.
 - OOS never boots a slot it cannot identify.
 
 ## Alternatives
@@ -79,6 +81,9 @@ Invariants:
   stock image, cold and warm, is the gate.
 - The board's register access has two reads. New start code uses the fallible one until the image is identified.
 - A unit with a broken own image starts more slowly, by the start bound, and then runs as a stock unit.
+- The fallback is a `BOOT`, and `BOOT` is carried out by the boot monitor of the running image. An own image that hangs
+  before its monitor runs cannot take it. Such a unit needs a reset that does not go through the monitor, or a power
+  cycle. This record does not provide one; the step that builds the fallback says which reset it uses.
 - Every new own image needs an entry in the family's list before OOS boots it from another slot.
 - Worth a second look if an image needs a write before it can answer its ID. Today none does.
 
