@@ -13,8 +13,8 @@ change them.
 | MAC | GMAC of the RK3399 (`fe300000`), RMII, 50 MHz reference clock into the MAC (`clock_in_out = "input"`) |
 | PHY | Motorcomm YT8512 at MDIO address 0, 10/100 Mbit/s, reset line GPIO3_B7 (`snps,reset-gpio`, 10 ms low, then 50 ms) |
 | PHY ID | 0x0128, the YT8512B. Verified on the unit (DHO924S, OOS 0.1.12, 2026-11-15): read from the PHY's `phy_id` in sysfs, and the kernel binds its `YT8512B Ethernet` driver, which matches that ID only |
-| Kernel | `dwmac-rk` + `stmmac`, PHY driver `motorcomm` (both built in), no PHY interrupt: phylib reads the PHY once a second |
-| MAC address | fixed per SD card: `02:` and 5 bytes of the MD5 of the card's CID (rcS, step 2, `oos-mac`); `eth.mac` (section 6) names another |
+| Kernel | `stmmac` and the PHY driver `motorcomm` built in, the Rockchip glue `dwmac-rockchip` a module that rcS loads with the MAC address (`oos-board ethernet`, section 8); no PHY interrupt: phylib reads the PHY once a second |
+| MAC address | `eth.mac` in `/oos/system.conf` (section 6). Without the key: `02:` and 5 bytes of the MD5 of the SD card's CID, which `oos-mac` writes there as `eth.mac` at the first start (rcS, step 2), so it stays the same across updates |
 | Address | none without a cable; with one DHCP (`udhcpc`, 5 tries), else a link-local address 169.254.x.y/16 (RFC 3927: from the MAC, checked with `arping -D`, another one if it is taken; the top bar says `LAN · local`). A computer on the same cable without DHCP takes such an address itself, so it reaches the scope without any set-up (with `net.allow` only if 169.254.0.0/16 is listed, section 6). A server that comes later still gives DHCP |
 
 System > Network shows the address of eth0 and the speed of the link (`192.168.1.20 · 100 Mbit/s`).
@@ -287,7 +287,7 @@ setting on the scope.
 |---|---|---|
 | `net.allow` | (none): this network only | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI and VXI-11 only from them. Without a list the firewall lets in link-local and the IPv4 and IPv6 prefixes on the link; `0.0.0.0/0 ::/0` lets in every address |
 | `net.ipv6` | `off` | `on`: stable IPv6 addresses, the services and mDNS on IPv6 too; any other value: no IPv6 on any interface but `lo` (section 8) |
-| `eth.mac` | `cid` | `cid`: from the card's CID as before; `vendor`: the LAN MAC in vendor.bin, as the stock system uses it; or an address `02:00:00:00:00:01` |
+| `eth.mac` | `cid` | `cid`: from the card's CID as before; `vendor`: the LAN MAC in vendor.bin, as the stock system uses it; or an address `02:00:00:00:00:01`. Without the key the first start writes the address from the CID as the key's value |
 
 **Firewall** (`oos-firewall`, nftables, table `inet oos_fw`, before SSH and oos-ui start). Inbound passes: loopback,
 answers to what the scope sent (DHCP, DNS, NTP; connection tracking), IPv6 neighbour discovery, DHCP replies, and
@@ -354,7 +354,10 @@ changes, and without a list it admits the computer's own networks: a browser or 
 (loopback, or one of its own addresses) and the computers of its LAN, IPv6 only link-local (no prefix file there). Leave the computer that should reach the scope inside the list: a change that leaves it out closes its SCPI
 connection at once and refuses its next update. There is no SCPI command for it: SCPI has no login.
 
-**MAC**: an address that is not unicast or not six colon-separated bytes falls back to `cid` (logged). `vendor` asks the board
+**MAC**: the address is the permanent one of eth0 (section 8). Without `eth.mac` in either file, `oos-mac` appends
+`eth.mac = <the address from the CID>` to `/oos/system.conf` at the first start with the data partition, synced to the
+card at once, and not while `/oos` is read only (`oos-data-close`); a key that is there, `cid` and `vendor` included,
+is never rewritten. An address that is not unicast or not six colon-separated bytes falls back to `cid` (logged). `vendor` asks the board
 (`oos-board mac`; on the DHO800/DHO900 `oos-fpgad model`, which needs the keys of vendor.bin, docs/models.md 1); without
 them it falls back to `cid` as well.
 
@@ -471,22 +474,35 @@ in). With `net.ipv6 = on`, `oos-net6` sets before eth0 comes up: stable-privacy 
 `addr_gen_mode = 2`) from a 128-bit secret made once and kept in `/oos/net/ipv6.secret`, no temporary addresses
 (`use_tempaddr = 0`), and `bindv6only = 0`. The address for a prefix is the same at every start and does not carry the
 MAC, so it can go into DNS. A new card or `rm /oos/net/ipv6.secret` gives a new one. The secret is synced to the card
-as soon as it is made: `/oos` is ext2 without a journal, and the first version left it in the page cache, so a reboot
-soon after the first start lost it and every start made new addresses. `/tmp/oos-net.log` says `secret made` or
-`secret kept`.
-The other input of the hash is the interface's permanent MAC address (`dev->perm_addr` in the kernel's addrconf), not
-the one `oos-mac` sets later with `ip link`. The RK3399 GMAC driver makes a random one at probe when the vendor storage
-has none (`rk_vendor_read eth mac address failed`), so the addresses still changed at every start. A unit image whose
-`eth.mac` is a fixed address therefore carries it in its DTB as `local-mac-address` of the Ethernet node
-(`boot/unit-hook-dtb.sh`, checked by `tools/unit-dtb-check.sh`); the driver takes that at probe and it becomes the
-permanent address. With `eth.mac = cid` or `vendor` (known only on the scope) the DTB stays as it is, and the IPv6
-addresses change per start. A WLAN stick gets the same mode.
+as soon as it is made, the file and the folders whose entries changed: `/oos` is ext2 without a journal, and the first
+version left it in the page cache, so a reboot soon after the first start lost it and every start made new addresses.
+Nothing is written while `/oos` is read only (`oos-data-close`); that start uses a secret of its own. `/tmp/oos-net.log`
+says `secret made`, `secret kept` or `secret not kept`.
+The other input of the hash is the interface's permanent MAC address (`dev->perm_addr` in the kernel's addrconf), which
+`ip link set address` does not change. The RK3399 GMAC driver makes a random one at probe when neither the device tree
+nor the vendor storage has one, and a generic image carries no unit's address. So `dwmac-rockchip` is a module with
+the parameter `macaddr` (kernel patch 0014): rcS loads it through `oos-board ethernet` with the address `oos-mac` gives
+(`eth.mac`, section 6), the driver hands it to stmmac before the device is registered, and the board script checks
+that eth0 has it. The addresses stay the same across starts and updates on any image, and are not made from the MAC
+(never EUI-64). A driver that refuses the address is loaded again without it (a random address, logged) rather than
+leaving the scope off the LAN. A WLAN stick gets the same mode.
+
+**A copy of the card.** The secret and `eth.mac` live in `/oos`, so a card copied byte for byte gives a second scope
+the same MAC address and the same IPv6 addresses. On the copy, delete `/oos/net/ipv6.secret` and the `eth.mac` line of
+`/oos/system.conf` and restart it, while the first scope is off the network (over SSH, for example); the next start
+makes new ones.
 There is no DHCPv6. `udhcpc.script` flushes only the IPv4 addresses of an interface: it used to flush all, which took
 the IPv6 link-local address with it (the kernel makes that one only when the link comes up), so the scope had no IPv6
 at all after its first DHCP lease.
 
-**DNS.** The name servers stay those of the IPv4 lease. The kernel hands RDNSS (RFC 8106) from a router advertisement
-only to a program that listens for it, and the image has none; on a network with IPv4 that changes nothing.
+**DNS.** The name servers of the IPv4 lease come first in `/etc/resolv.conf`; after them oos-ui adds those of the
+router advertisements (RDNSS, RFC 8106; `rdnss.rs`), so names resolve on a network without IPv4. The kernel checks an
+advertisement and passes its RDNSS option to oos-ui over netlink; oos-ui keeps each server for its lifetime (0 ends it
+at once), at most 8, and a link-local one with its interface (`fe80::1%eth0`). The resolver reads the first three
+lines. At its start oos-ui sends one router solicitation on each interface with IPv6, because it does not see an
+advertisement that came before it. `udhcpc.script` keeps the IPv6 lines when a lease writes the file. There is no
+DHCPv6 and no static IPv6 address: a network that hands out addresses only by DHCPv6 leaves the scope with its
+link-local address.
 
 **Services.** The web remote (8080), SCPI (5555) and VXI-11 (111, 9009) listen on `[::]`, which takes IPv4 too
 (`net6.rs`; an IPv4 peer appears as `::ffff:a.b.c.d`, which `net.allow` maps back). Dropbear (22) listens on both
@@ -505,8 +521,8 @@ rcS, busybox `ip` has no monitor) checks them every 10 s, replaces the set when 
 (`/tmp/oos-net.log`) and writes them to `/tmp/oos-net6.prefixes`, from which oos-ui's second check (section 6) reads them
 per connection. Until the first advertisement only link-local is allowed.
 
-**The router** must send router advertisements with the LAN prefix (on-link and autonomous flags set) for addresses;
-RDNSS in them is not used. For the time zone the DHCPv4 server sends option 100 with a POSIX string, on Kea option
+**The router** must send router advertisements with the LAN prefix (on-link and autonomous flags set) for addresses,
+and RDNSS for names on a network without IPv4. For the time zone the DHCPv4 server sends option 100 with a POSIX string, on Kea option
 `pcode`:
 
 ```json
@@ -518,8 +534,13 @@ Verified on the unit (DHO924S, 2026-11-29, `oos-net6 off` run on a running unit 
 addresses of wlan0 and the IPv6 routes gone, `::1` kept, IPv4 and the services unaffected. Not verified on hardware
 otherwise. Verified on the host: the prefixes taken from a route list, the ruleset, the set loaded into
 a Linux kernel and kept up to date by `watch`, membership of on-link, routed and internet addresses, the lease's time
-zone file, a DHCP lease that keeps the IPv6 addresses, a hostile option string that runs nothing, the secret,
-`oos-net6 off` (`disable_ipv6` on `default` and the interfaces there, none on `lo`, no address on an interface that
-was there or came later, `::1` kept) and `oos-net6` leaving IPv6 on
-(`tools/fw-sim.sh`, arm64 container with the image's busybox and `nft`); the zone's validation and source on the page,
-`onlink6` in oos-ui, AAAA records, dual-stack sockets and the web guard in `ui` tests.
+zone file, a DHCP lease that keeps the IPv6 addresses and the IPv6 name servers, a hostile option string that runs
+nothing, the secret and `eth.mac` written once, kept, and not written while `/oos` is read only, `oos-net6 off`
+(`disable_ipv6` on `default` and the interfaces there, none on `lo`, no address on an interface that was there or
+came later, `::1` kept) and `oos-net6` leaving IPv6 on (`tools/fw-sim.sh`, arm64 container with the image's busybox
+and `nft`); the probe parameter of patch 0014 compiled around the patch's own code, and `oos-board ethernet` with a
+stand-in for modprobe (`tools/tests/test_permanent_mac.py`); the kernel and `dwmac-rockchip.ko` built with the patch;
+the RDNSS options, their lifetimes and `/etc/resolv.conf` (`rdnss::tests`, with hostile input); the zone's validation
+and source on the page, `onlink6` in oos-ui, AAAA records, dual-stack sockets and the web guard in `ui` tests. Not yet
+verified on hardware: the driver loaded with `macaddr`, the addresses after a restart, the router solicitation and the
+RDNSS servers on a unit.

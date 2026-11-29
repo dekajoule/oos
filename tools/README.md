@@ -52,7 +52,6 @@ takes the family as `--board`, by default the one whose models match the scope's
 | `usb-sim.sh` | no; Docker, QEMU | `/bin/oos-usb` in a virtual machine with simulated disks, pulled while mounted |
 | `wlan-sim.sh` | no; Docker, QEMU | the WLAN path in a virtual machine with simulated radios and access points |
 | `gel-sim.sh [do_update.sh]` | no; Docker | the USB install file through the steps of the stock update, on a file laid out like a stock card; the file's name, the stock partition table and the places of boot, recovery and backup are those of the family `OOS_BOARD` (its `etc/oos-board`) |
-| `unit-dtb-check.sh` | no; Docker | the DTB step of a unit profile (`eth.mac` as `local-mac-address`, [models.md 4.2](../docs/models.md)) |
 | `image-manifest.py IMAGE DTB INITRAMFS` | no | what an image build put into the image, one line per file, to compare two builds; the DTB is `boot/out/<OOS_IMAGE_NAME>.dtb` of the family |
 | `deps-check.sh` | no; network | the pinned sources of `rootfs/deps.lock` against their upstream release listings |
 | `release-sources.sh list / check TAG` | no | the source files a release carries next to its image, from `rootfs/deps.lock` and `kernel/base.sha256`; `check` compares a release on GitHub with the list ([THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md)) |

@@ -1,20 +1,23 @@
 #!/bin/sh
 # Copyright (C) 2026 OOS contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
-# oos-mac: prints the MAC address rcS gives eth0 (docs/network.md 1), from `eth.mac` in the system settings (oos-conf):
+# oos-mac: prints the MAC address rcS gives the Ethernet driver at probe (docs/network.md 1), from `eth.mac` in the
+# system settings (oos-conf):
 #   cid (default)       locally administered, fixed per SD card: `02:` and 5 bytes of the MD5 of the card's CID
 #   vendor              the unit's own LAN MAC (`oos-board mac`: vendor.bin), the one the stock system uses; cid if unreadable
 #   02:00:00:00:00:01   this address (unicast, not all zero); cid if it is not one
-# Nothing printed: no CID either, the kernel's random address stays.
+# Without the key the address it gives is written to /oos/system.conf as `eth.mac`, once: the scope keeps it across
+# starts and updates, whatever a later image takes as its default. A key that is there, also `cid` or `vendor`, is
+# never rewritten. Nothing printed: no CID either, the kernel's random address stays.
 here=$(dirname "$0")
 log() { echo "oos-mac: $*" >&2; [ -w /dev/kmsg ] && echo "oos-mac: $*" > /dev/kmsg; }
 ok() {
 	echo "$1" | grep -Eq '^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$' || return 1
 	[ $((0x${1%%:*} & 1)) -eq 0 ] && [ "$(echo "$1" | tr -d ':0')" != "" ]
 }
-want=$("$here/oos-conf" eth.mac cid)
+want=$("$here/oos-conf" eth.mac -)
 case "$want" in
-cid|'') ;;
+cid|-|'') ;;
 vendor)
 	m=$("$here/oos-board" mac 2>/dev/null)
 	if ok "$m"; then echo "$m"; exit 0; fi
@@ -26,4 +29,18 @@ esac
 cid=$(cat "${OOS_CID_FILE:-/sys/block/mmcblk0/device/cid}" 2>/dev/null)
 [ -n "$cid" ] || exit 0
 h=$(echo "$cid" | md5sum | cut -c1-10)
-echo "02:$(echo "$h" | sed 's/../&:/g; s/:$//')"
+mac="02:$(echo "$h" | sed 's/../&:/g; s/:$//')"
+# the first start with the data partition: the address goes into its system.conf and reaches the card at once (ext2
+# without a journal), the file and its folder synced. Not while /oos is read only (oos-data-close)
+f=/oos/system.conf
+if [ "$want" = - ] && [ -d /oos/setups ] &&
+	awk '$2 == "/oos" && $4 ~ /^rw(,|$)/ { w = 1 } END { exit !w }' "${OOS_MOUNTS:-/proc/mounts}"; then
+	if { awk 1 "$f" 2>/dev/null; echo "eth.mac = $mac"; } > "$f.new" && sync "$f.new" && mv "$f.new" "$f" &&
+		sync /oos; then
+		log "eth.mac = $mac kept in $f"
+	else
+		rm -f "$f.new"
+		log "eth.mac not kept in $f"
+	fi
+fi
+echo "$mac"

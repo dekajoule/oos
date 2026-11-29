@@ -741,6 +741,8 @@ struct Device {
     scope: bool,
     eth_t: Option<std::time::Instant>,
     eth_t0: std::time::Instant,
+    /// name servers from router advertisements, on the scope with `net.ipv6 = on` (rdnss.rs)
+    rdnss: Option<oos_system::rdnss::Listener>,
     net_t: Option<std::time::Instant>,
     led_t: std::time::Instant,
     led_mask: u32,
@@ -868,6 +870,13 @@ impl Device {
             scope,
             eth_t,
             eth_t0,
+            rdnss: (scope && net6::enabled())
+                .then(|| {
+                    oos_system::rdnss::Listener::open(oos_system::rdnss::RESOLV)
+                        .map_err(|e| eprintln!("oos-ui: RDNSS: {}", e))
+                        .ok()
+                })
+                .flatten(),
             net_t,
             led_t,
             led_mask,
@@ -1361,6 +1370,9 @@ impl Device {
         if self.eth_t.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             self.eth_t = Some(Instant::now());
             eth_watch(&mut self.ui, self.eth_t0.elapsed().as_secs_f64());
+            if let Some(r) = &mut self.rdnss {
+                r.poll(self.eth_t0.elapsed().as_secs_f64());
+            }
         }
         self.fps_n += 1;
         if self.fps_t.elapsed().as_secs_f64() >= 1.0 {
