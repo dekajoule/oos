@@ -165,6 +165,26 @@ At a cold start the application pulses 0x2003c (1, 5 ms, 0; assumed: the link re
 link takes the place of the DHO's lane alignment (adc-spu-init.md); the ADC bit slip words 0x101c and 0x102c point to a
 remaining alignment step.
 
+**ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
+taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
+14 to 27 (both bits and mask 0xffff: every line). A write with bit 28 or 29 loads the tap into the masked lines of the
+ADC that 0x1014 bits 19:12 select (1: ADC 0, 2: ADC 1), and a second write without them ends the load. A pulse of
+0x1014 bit 2 (1, then 0) latches a check of every line against the ADC's test pattern: 0x1024 bits 13:0 hold one bit
+per line for lines 0 to 13, 0x1028 bits 13:0 for lines 14 to 27. The test pattern is on while ADC register 0x0d bits
+11:8 are 0x5 (0x2 in normal operation), with 0x1014 bit 3 (gray coding) at 0. All **assumed**, except: **seen on the
+unit** (the stock start traced with `mho-poll`, an MHO98), 0x1018 walks the taps 0 to 31 on all lines of each ADC,
+then loads one tap per line (between 2 and 11 on that unit). The recording keeps only the last of these writes, which
+loads nothing, so under OOS the lines keep the delays the FPGA image starts with: **assumed** the cause of single
+samples far off the signal, down to the bottom of the screen at a low level and past the top at a high one, at
+500 MSa/s and in peak detect (an MHO934, mho-dev-55, issue #248).
+
+From mho-dev-56 on, a file `/oos/mho-adc-lines` makes OOS calibrate the lines once at the start of the acquisition
+(`hal/src/mho/datalines.rs`): with the test pattern on, it loads each tap 0 to 31 into every line of an ADC, latches the
+check and reads the 28 bits; the bit of most runs of at least 9 equal taps bounded by a change on both sides is taken
+as the passing one, and each line gets the middle of its widest such run of it (a line without one keeps its delay).
+Then the ADC mode register and 0x1014 go back to the recording's values. The log holds every line's 32 bits and its
+tap. Not yet verified on hardware.
+
 ## 5. Read-out and sample format
 
 A read-out is requested and read as on the DHO800/DHO900 (record-play.md): set the window, request, then one `read()`
