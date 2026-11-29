@@ -301,7 +301,7 @@ Without SCPI: `http://<scope>:8080/screen.png` (or `.bmp`) gives the same pictur
 
 **Pairs:** `RRDELAY`, `FFDELAY`, `RFDELAY`, `FRDELAY`, `RRPHASE`, `FFPHASE`, `RFPHASE`, `FRPHASE`, `RRSKEW`, `FFSKEW`, `RFSKEW`, `FRSKEW`, `SETUP`, `HOLD`, `SETHOLD`, `FSETUP`, `FHOLD`.
 
-Values are in base units, phase in degrees, duty and overshoot in percent. `*OPC?` does not wait for measurements: poll until the value is not `9.9E37`.
+Values are in base units, phase in degrees from -180 to 180, duty and overshoot in percent. `*OPC?` does not wait for measurements: poll until the value is not `9.9E37`.
 
 ```text
 :MEAS:GAT NONE
