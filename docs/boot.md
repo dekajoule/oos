@@ -109,8 +109,8 @@ times lie before `/init`. Since the switch comes earlier, the backlight comes on
 panel, and the logo shows for a moment before the kernel takes the panel over (seen on the unit at power-on; the cause
 is assumed: the backlight's enable line is GPIO1_C2, and the TRM names the GPIO1 pads after this domain). The kernel
 shows no logo of its own: the loader gives it the panel's mode without a pixel clock, so no mode matches ("can't find
-any logo display"). It then gives the logo's 428 KiB back, about 1 s later ("Freeing drm_logo memory: 432K", kernel
-patch 0013; verified on the unit).
+any logo display"). About 1 s later it gives the logo's area back (0x6b208 bytes, 432 KiB in whole pages: "Freeing
+drm_logo memory: 432K", kernel patch 0013; verified on the unit).
 
 ## Image format the stock loader accepts in `recovery`
 
