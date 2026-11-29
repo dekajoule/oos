@@ -111,12 +111,14 @@ type Got = (usize, SocketAddr, u32, bool);
 impl Net {
     pub fn open() -> io::Result<Net> {
         let s4 = open(false)?;
-        let s6 = match open(true) {
-            Ok(s) => Some(s),
-            Err(e) => {
+        // IPv6 only with `net.ipv6 = on`: off, the interfaces have none (oos-net6 off), and no socket waits on [::]
+        let s6 = match crate::net6::enabled().then(|| open(true)) {
+            Some(Ok(s)) => Some(s),
+            Some(Err(e)) => {
                 eprintln!("oos-ui: mDNS: no IPv6 ({})", e);
                 None
             }
+            None => None,
         };
         Ok(Net { s4, s6, joined4: Vec::new(), joined6: Vec::new() })
     }

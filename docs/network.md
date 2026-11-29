@@ -191,13 +191,13 @@ rcS uses `oos`. An SD card moved to another scope keeps its name: choose the one
 
 **What it answers.** oos-ui has its own responder (`ui/system/src/mdns.rs`, RFC 6762 and RFC 6763), in a thread of its
 own that sleeps in `poll` between packets; there is no avahi on the image. It listens on UDP port 5353 at 224.0.0.251
-and, where the kernel has IPv6, at ff02::fb, on every interface that is up, has an address and takes multicast (eth0,
-wlan0), and looks at the interfaces every 2 s: a cable plugged in later, DHCP after the link-local address, a WLAN
-stick.
+and, with `net.ipv6 = on` (section 8), at ff02::fb, on every interface that is up, has an address and takes
+multicast (eth0, wlan0), and looks at the interfaces every 2 s: a cable plugged in later, DHCP after the link-local
+address, a WLAN stick.
 
 | name | type | data |
 |---|---|---|
-| `<name>.local` | A | the address of the interface the question came in on (no AAAA: the web remote, SCPI and VXI-11 listen on IPv4 only, and a computer would try the IPv6 address first) |
+| `<name>.local` | A | the address of the interface the question came in on (no AAAA unless `net.ipv6 = on`: off, the scope has no IPv6 address, section 8) |
 | `y.x.254.169.in-addr.arpa` (the IPv4 address reversed) | PTR | `<name>.local` |
 | `_services._dns-sd._udp.local` | PTR | each service type below that is switched on |
 | `_http._tcp.local` | PTR, SRV, TXT | web remote: port 8080, `path=/` |
@@ -236,9 +236,9 @@ forward 224.0.0.251 and ff02::fb, and it sends nothing but the answers, the prob
 sends the goodbye when it ends.
 
 **With the firewall** (section 6): mDNS questions come in from the asking computer's own address, so a
-computer inside `net.allow` reaches the responder and one outside does not, like every other service. Questions over
-IPv6 (from fe80:: addresses) are dropped unless `fe80::/10` is listed; computers ask over IPv4 as well, and the
-responder has no AAAA anyway. With mDNS the web remote is at `http://<name>.local:8080` (the web server's
+computer inside `net.allow` reaches the responder and one outside does not, like every other service. With
+`net.ipv6 = on`, questions over IPv6 (from fe80:: addresses) are dropped unless `fe80::/10` is listed; computers ask
+over IPv4 as well. With mDNS the web remote is at `http://<name>.local:8080` (the web server's
 rebinding guard takes `.local` host names); the unit's name is `dho924s-<last six digits of the serial>`.
 
 **Verified on the host only** (macOS): the packets, compression, probing, conflicts, the answers (unit tests), and the
@@ -286,7 +286,7 @@ setting on the scope.
 | Key | Default | What |
 |---|---|---|
 | `net.allow` | (none): this network only | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI and VXI-11 only from them. Without a list the firewall lets in link-local and the IPv4 and IPv6 prefixes on the link; `0.0.0.0/0 ::/0` lets in every address |
-| `net.ipv6` | `off` | `on`: stable IPv6 addresses, the services and mDNS on IPv6 too (section 8) |
+| `net.ipv6` | `off` | `on`: stable IPv6 addresses, the services and mDNS on IPv6 too; any other value: no IPv6 on any interface but `lo` (section 8) |
 | `eth.mac` | `cid` | `cid`: from the card's CID as before; `vendor`: the LAN MAC in vendor.bin, as the stock system uses it; or an address `02:00:00:00:00:01` |
 
 **Firewall** (`oos-firewall`, nftables, table `inet oos_fw`, before SSH and oos-ui start). Inbound passes: loopback,
@@ -436,9 +436,19 @@ them. The rules and the page in `ui` tests (`ssh::tests`, `ui::ssh::tests`).
 
 ## 8. IPv6
 
-Off by default (`net.ipv6`, section 6): then the services listen on IPv4 only, as upstream, and the kernel makes its
-usual SLAAC addresses. SSH too: `oos-ssh` starts Dropbear on `0.0.0.0:22`, and on port 22 of both families only with
-`net.ipv6 = on` (up to 0.1.14 it listened on both whatever the setting, #330). Whatever listens, the firewall
+Off by default (`net.ipv6`, section 6; only the value `on` switches it on). Off means off: `oos-net6 off`, run by rcS
+before eth0 comes up, writes `disable_ipv6 = 1` to `default` and to every interface there but `lo`, so neither eth0 nor
+an interface that comes later (wlan0 when its module loads, usb0 of the USB network) gets an IPv6 address, link-local
+included, and the scope sends no IPv6 at all. `lo` keeps `::1`. Not `all`: the kernel writes that one to every
+interface, `lo` too, and `::1` goes with it. Up to 0.2.3 off only kept the services on IPv4, and the kernel still made
+its usual link-local and SLAAC addresses with the MAC in them (EUI-64); the default MAC comes from the SD card's CID
+(section 1), so every global address carried an identifier of the card. The services listen on IPv4 only, as
+upstream, and mDNS opens no IPv6 socket. SSH too: `oos-ssh` starts Dropbear on `0.0.0.0:22`, and on port 22 of both
+families only with `net.ipv6 = on` (up to 0.1.14 it listened on both whatever the setting, #330). Nothing in the
+image needs IPv6 with off: the USB network and DHCP are IPv4, the name servers and NTP servers come from the IPv4
+lease (an NTP server's IPv4 addresses are asked first), and the firewall's `onlink6` stays empty. The setting is read
+at the start, by rcS, oos-ui and `oos-ssh`, and has no menu row: a change in `/oos/system.conf` counts from the next
+start. Whatever listens, the firewall
 (`inet oos_fw`, section 6) filters IPv6 by the same `net.allow` as IPv4: a list of IPv4 prefixes only lets no new IPv6
 connection in, to no port; without a list only link-local and the prefixes on the link come in (`onlink6`, below), so
 the scope's global address is not reachable from outside the LAN. The DHO804 unit image sets `net.ipv6 = on` and
@@ -469,7 +479,7 @@ only to a program that listens for it, and the image has none; on a network with
 **Services.** The web remote (8080), SCPI (5555) and VXI-11 (111, 9009) listen on `[::]`, which takes IPv4 too
 (`net6.rs`; an IPv4 peer appears as `::ffff:a.b.c.d`, which `net.allow` maps back). Dropbear (22) listens on both
 too (`oos-ssh`). mDNS publishes an AAAA record for each IPv6 address of the interface asked on, link-local included, and
-answers questions over IPv6 as before. Without `net.ipv6` it publishes none (a computer tries IPv6 first). The web
+answers questions over IPv6. Without `net.ipv6 = on` it has no IPv6 socket and no AAAA record. The web
 remote's guard against DNS rebinding takes an IPv6 literal, `http://[2001:db8::5]:8080`.
 
 **Firewall.** IPv6 follows the IPv4 policy: with `fe80::/10 onlink6` in the list, or without a list, inbound only from
@@ -493,6 +503,8 @@ RDNSS in them is not used. For the time zone the DHCPv4 server sends option 100 
 
 Not verified on hardware. Verified on the host: the prefixes taken from a route list, the ruleset, the set loaded into
 a Linux kernel and kept up to date by `watch`, membership of on-link, routed and internet addresses, the lease's time
-zone file, a DHCP lease that keeps the IPv6 addresses, a hostile option string that runs nothing, the secret
+zone file, a DHCP lease that keeps the IPv6 addresses, a hostile option string that runs nothing, the secret,
+`oos-net6 off` (`disable_ipv6` on `default` and the interfaces there, none on `lo`, no address on an interface that
+was there or came later, `::1` kept) and `oos-net6` leaving IPv6 on
 (`tools/fw-sim.sh`, arm64 container with the image's busybox and `nft`); the zone's validation and source on the page,
 `onlink6` in oos-ui, AAAA records, dual-stack sockets and the web guard in `ui` tests.

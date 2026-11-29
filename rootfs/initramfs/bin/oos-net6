@@ -1,12 +1,16 @@
 #!/bin/sh
 # Copyright (C) 2026 OOS contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
-# oos-net6: IPv6 addresses for `net.ipv6 = on` (docs/network.md 8), run by rcS before eth0 comes up. The kernel makes
-# the addresses itself from the router's advertisements (SLAAC). This sets how: stable-privacy interface identifiers
-# (RFC 7217, addr_gen_mode 2) from a secret made once and kept in /oos/net, so an address stays the same for a prefix
-# across starts (it can go into DNS) without carrying the MAC; no temporary addresses (use_tempaddr 0); sockets on
-# [::] take IPv4 too (bindv6only 0, net6.rs). Without the data partition the secret lives in /tmp, new each start.
-#   oos-net6              apply
+# oos-net6: IPv6 on the interfaces as `net.ipv6` says (docs/network.md 8), run by rcS before eth0 comes up.
+# `on`: the kernel makes the addresses itself from the router's advertisements (SLAAC). This sets how: stable-privacy
+# interface identifiers (RFC 7217, addr_gen_mode 2) from a secret made once and kept in /oos/net, so an address stays
+# the same for a prefix across starts (it can go into DNS) without carrying the MAC; no temporary addresses
+# (use_tempaddr 0); sockets on [::] take IPv4 too (bindv6only 0, net6.rs). Without the data partition the secret lives
+# in /tmp, new each start.
+# `off` (the default): no IPv6 on any interface but lo, so no link-local and no SLAAC address, both of which the kernel
+# would make from the MAC (EUI-64), and the default MAC carries the SD card's identifier (oos-mac).
+#   oos-net6              apply `on`
+#   oos-net6 off          apply `off`
 #   oos-net6 --secret F   print the secret in F, making it first (host tests)
 log() { echo "oos-net6: $*" >&2; [ ! -w /dev/kmsg ] || echo "oos-net6: $*" > /dev/kmsg; }
 # eight groups of four hex digits, as the kernel takes stable_secret
@@ -31,10 +35,23 @@ secret() {
 	echo "$s"
 }
 if [ "${1:-}" = --secret ]; then secret "$2"; exit; fi
+P=/proc/sys/net/ipv6
+if [ "${1:-}" = off ]; then
+	[ -d $P ] || exit 0
+	# default first, so an interface that comes later (wlan0 when its module loads, usb0) starts without IPv6, then
+	# each one that is there (eth0, still down). Not `all`: the kernel writes that to every interface, lo too, and
+	# ::1 goes away with it
+	echo 1 > $P/conf/default/disable_ipv6 || log "default: disable_ipv6 not taken"
+	for c in $P/conf/*; do
+		case ${c##*/} in all|default|lo) continue;; esac
+		echo 1 > "$c/disable_ipv6" || log "${c##*/}: disable_ipv6 not taken"
+	done
+	log "off: IPv6 on lo only"
+	exit 0
+fi
 dir=/tmp/oos-net
 [ -d /oos/setups ] && dir=/oos/net
 s=$(secret "$dir/ipv6.secret") || exit 1
-P=/proc/sys/net/ipv6
 [ -d $P ] || { log "no IPv6 in this kernel"; exit 1; }
 echo 0 > $P/bindv6only
 # default first (interfaces that come later, a WLAN stick), then eth0, which exists already and is still down

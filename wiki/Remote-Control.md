@@ -66,6 +66,13 @@ Tap the network box at the top right: it shows the addresses of Ethernet and WLA
 
 The scope takes an address by DHCP. Without a DHCP answer it takes a link-local address, 169.254.x.y (from 0.1.9; before, 192.168.177.64), and without a cable none at all. **System > Network** shows the speed of the link. From 0.1.6, a link that comes up at 10 Mbit/s gets one more negotiation by itself (**10 Mbit retry**, on by default). If your scope still ends at 10 Mbit/s after a cold start, please report it with `/tmp/oos-ui.log`.
 
+**IPv6** is off unless `/oos/system.conf` says `net.ipv6 = on` (read at the start: a change counts from the next one).
+Off, the scope has no IPv6 address on Ethernet, WLAN or the USB cable and speaks IPv4 only. Up to 0.2.3 off only kept
+the web remote, SCPI, VXI-11 and SSH on IPv4: the scope still took IPv6 addresses from the router, made from its MAC
+address, which comes from the SD card, so the card could be told apart by them. With `on` its IPv6 addresses do not
+carry the MAC, and the services listen on IPv6 too. Details:
+[docs/network.md](https://github.com/dekajoule/oos/blob/main/docs/network.md#8-ipv6) 8.
+
 ## WLAN
 
 Put a TP-Link Archer TX10UB Nano (RTL8851BU, 2.4 and 5 GHz), a TP-Link Archer T2U Nano (RTL8811AU, 2.4 and 5 GHz)

@@ -7,8 +7,9 @@
 # the USB prefix, and loaded without one), the sets `onlink4` and `onlink6` loaded in the kernel and kept up to date
 # by `watch`, `reload` after a change of net.allow (the new list, the watcher stopped and started, without a list
 # this network as at a start without one),
-# the lease's time zone and that a DHCP lease leaves the IPv6 addresses alone. Needs Docker, one finished image build
-# (its busybox) and rootfs/out/nft (rootfs/build-nft.sh; OOS_OUT names another rootfs/out).
+# the lease's time zone and that a DHCP lease leaves the IPv6 addresses alone; in a second container, `oos-net6` and
+# `oos-net6 off` on the kernel's interfaces (net.ipv6 on and off). Needs Docker, one finished image build (its busybox)
+# and rootfs/out/nft (rootfs/build-nft.sh; OOS_OUT names another rootfs/out).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -347,6 +348,52 @@ mv /bin/oos-gadget.off /bin/oos-gadget
 [ $ok = 1 ] && echo "fw-sim: all passed" || { echo "fw-sim: FAILED"; exit 1; }
 TEST
 
+# net.ipv6 on and off on the kernel's interfaces: a container without a network of its own, with dummy interfaces as
+# eth0 and the others, as on the scope when rcS runs (eth0 there and down, lo up)
+cat > "$w/test6" <<'TEST'
+set -u
+ok=1
+fail() { echo "FAIL: $*"; ok=0; }
+P=/proc/sys/net/ipv6/conf
+dis() { cat $P/$1/disable_ipv6; }
+has6() { ip -6 addr show dev "$1" | grep -q inet6; }
+# the kernel makes the link-local address when the link comes up, a moment later
+link_local() {
+	n=0
+	until ip -6 addr show dev "$1" | grep -q 'inet6 fe80' || [ $n -ge 5 ]; do sleep 1; n=$((n + 1)); done
+	ip -6 addr show dev "$1" | grep -q 'inet6 fe80'
+}
+ip link set lo up
+
+echo "== net.ipv6 = on: IPv6 stays on"
+ip link add eth0 type dummy
+/bin/oos-net6 2> /c/net6.log || fail "on: $(cat /c/net6.log)"
+ip link set eth0 up
+ip link add d1 type dummy && ip link set d1 up
+for c in default eth0 d1 lo; do [ "$(dis $c)" = 0 ] || fail "on: disable_ipv6 on $c"; done
+[ "$(cat $P/d1/addr_gen_mode)" = 2 ] || fail "on: a later interface without stable-privacy addresses"
+link_local eth0 || fail "on: no link-local address on eth0"
+link_local d1 || fail "on: no link-local address on d1"
+# what SLAAC gives on a LAN, for the off below to take away
+ip -6 addr add 2001:db8:5:7::9/64 dev d1
+
+echo "== net.ipv6 = off: IPv6 on lo only, on the interfaces there and on those that come later"
+ip link add d2 type dummy
+/bin/oos-net6 off 2> /c/net6.log || fail "off: $(cat /c/net6.log)"
+grep -q 'off: IPv6 on lo only' /c/net6.log || fail "off: no log: $(cat /c/net6.log)"
+ip link set d2 up
+ip link add d3 type dummy && ip link set d3 up
+for c in default eth0 d1 d2 d3; do [ "$(dis $c)" = 1 ] || fail "off: disable_ipv6 on $c = $(dis $c)"; done
+# `all` would have switched lo off as well
+[ "$(dis lo)" = 0 ] || fail "off: IPv6 off on lo"
+[ "$(dis all)" = 0 ] || fail "off: all written"
+sleep 2
+for d in eth0 d1 d2 d3; do has6 $d && fail "off: an IPv6 address on $d: $(ip -6 addr show dev $d)"; done
+ip -6 addr show dev lo | grep -q 'inet6 ::1/128' || fail "off: ::1 gone"
+
+[ $ok = 1 ] && echo "fw-sim: IPv6 on and off passed" || { echo "fw-sim: IPv6 on and off FAILED"; exit 1; }
+TEST
+
 docker run --rm --platform linux/arm64 --cap-add NET_ADMIN --sysctl net.ipv6.conf.all.disable_ipv6=0 \
 	--sysctl net.ipv6.conf.default.disable_ipv6=0 \
 	-v "$w:/w:ro" -v "$root/rootfs/initramfs:/src:ro" -v "$out:/out:ro" "$OOS_ALPINE" sh -euc '
@@ -359,4 +406,15 @@ docker run --rm --platform linux/arm64 --cap-add NET_ADMIN --sysctl net.ipv6.con
 	cp /out/nft /bin/
 	mkdir -p /c
 	sh /w/test
+'
+
+# the sysctls of the container's own network namespace are written here, so /proc/sys is not mounted read-only
+docker run --rm --platform linux/arm64 --network none --cap-add NET_ADMIN --security-opt systempaths=unconfined \
+	--sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 \
+	-v "$w:/w:ro" -v "$root/rootfs/initramfs:/src:ro" "$OOS_ALPINE" sh -euc '
+	cp /w/busybox /bin/busybox
+	for a in sh ip sed grep cat od tr mv mkdir chmod dirname sleep sync; do ln -sf busybox /bin/$a; done
+	cp /src/bin/oos-net6 /bin/
+	mkdir -p /c
+	sh /w/test6
 '
