@@ -325,8 +325,14 @@ The link-local fallback address (169.254.x.y) is reachable without a list; with 
 as the request head is in (the body is not read; each request is checked, so a change counts from the next one), SCPI,
 VXI-11 and HiSLIP (on a computer) close the connection. After a change they also close the connections they hold from
 an address the new list leaves out. The page, the live picture, `/cmd`, the downloads and `POST /waveform` (a
-reference upload, nothing written to storage) stay open to the firewall's prefixes. Loopback is always allowed.
-Without a list oos-ui's own check lets every address in: on the scope the firewall alone keeps it to this network.
+reference upload, nothing written to storage) stay open to the firewall's prefixes. Loopback is always allowed, and so
+is the computer on the USB cable. Without a list oos-ui's own check admits this network only, as the firewall, so the
+services that change the scope stay closed to other addresses when the firewall failed to load: link-local
+(`169.254.0.0/16`, `fe80::/10`), the IPv4 networks of the addresses of the interfaces that are up (address and netmask,
+by the length rule above; the USB cable's interfaces have the scope's address alone) and the IPv6 prefixes in
+`/tmp/oos-net6.prefixes` (section 8; the firewall writes it, so without that file IPv6 is link-local only). Both
+are read at each check that needs them, no cache. Up to 0.2.3 oos-ui's own check let every
+address in without a list.
 
 **On the scope**: System > Network > Remote services > **Allowed** shows the list in use (`this network` without
 one). Its picker offers that list, every network the scope is on (each IPv4 address with its netmask, e.g.
@@ -344,7 +350,8 @@ start with the new list would leave it. The toast says `Allowed: <list>, in forc
 only, in force`), or names what failed, with the log (`/tmp/oos-net.log`, `/tmp/oos-ssh.log`, and oos-ui's own); the
 **Firewall** row says `applying` until then, `failed: see the log` after a failure, else `on` or `on: this network`. A
 save that fails changes nothing. On a computer (`--serve`) there is no firewall: only oos-ui's list
-changes. Leave the computer that should reach the scope inside the list: a change that leaves it out closes its SCPI
+changes, and without a list it admits the computer's own networks: a browser or SCPI client on the computer itself
+(loopback, or one of its own addresses) and the computers of its LAN, IPv6 only link-local (no prefix file there). Leave the computer that should reach the scope inside the list: a change that leaves it out closes its SCPI
 connection at once and refuses its next update. There is no SCPI command for it: SCPI has no login.
 
 **MAC**: an address that is not unicast or not six colon-separated bytes falls back to `cid` (logged). `vendor` asks the board
@@ -356,7 +363,8 @@ network loaded, `onlink4` and `onlink6` holding exactly the unit's networks, on-
 ones not, the web remote and SCPI answering from the LAN, `watch` following a route added and removed, and the
 unit's explicit list giving the ruleset it gave before. Not verified on hardware otherwise. Verified on the host:
 the ruleset loads into a Linux kernel with the
-static `nft` (arm64 container), `oos-conf` and `oos-mac` under busybox, the address lists of oos-ui (`netacl` tests),
+static `nft` (arm64 container), `oos-conf` and `oos-mac` under busybox, the address lists of oos-ui and its check
+without a list against a list of interfaces given by the test (`netacl` tests),
 the Allowed row: shown, refused, written and read back (`ui::remote::tests`, `sysconf::tests`); a change followed by
 the web server and SCPI without a restart, an SCPI connection from outside the new list closed (`http::tests`,
 `scpi::tests`); the steps a change runs, the toast and the row (`ui::remote::tests`, with a stand-in for the scripts);

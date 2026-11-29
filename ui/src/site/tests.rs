@@ -764,23 +764,27 @@ fn a_large_body_at_a_time_and_net_allow_before_the_body() {
 fn net_allow_follows_a_change_without_a_restart() {
     let mut h = Web::open(0);
     let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
-    // the list the screen sets, shared with the server; the test's connections come from 198.51.100.7
+    // the list the screen sets, shared with the server; the test's connections come from 169.254.7.7 (link-local, this
+    // network without a list), then from 198.51.100.7 (not)
     let acl = crate::netacl::Shared::default();
     h.acl = acl.clone();
-    acl.peers_as(Some("198.51.100.7".parse().unwrap()));
+    acl.peers_as(Some("169.254.7.7".parse().unwrap()));
     let update = b"POST /update HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\njunk".to_vec();
     let taken = |r: &str| r.starts_with("HTTP/1.1 409") && r.contains("REFUSED: not an OOS update package");
     let r = request(&mut h, &mut ui, &cv, &mut scpi, update.clone());
-    assert!(taken(&r), "no list: everyone: {r}");
+    assert!(taken(&r), "no list: this network: {r}");
     acl.set(crate::netacl::Acl::parse("192.0.2.0/24").0);
     let r = request(&mut h, &mut ui, &cv, &mut scpi, update.clone());
     assert!(r.starts_with("HTTP/1.1 403") && r.ends_with("refused"), "outside the new list: {r}");
-    acl.set(crate::netacl::Acl::parse("192.0.2.0/24 198.51.100.0/24").0);
+    acl.set(crate::netacl::Acl::parse("192.0.2.0/24 169.254.0.0/16").0);
     let r = request(&mut h, &mut ui, &cv, &mut scpi, update.clone());
     assert!(taken(&r), "inside the next one: {r}");
     acl.set(crate::netacl::Acl::from_value("").0);
-    let r = request(&mut h, &mut ui, &cv, &mut scpi, update);
+    let r = request(&mut h, &mut ui, &cv, &mut scpi, update.clone());
     assert!(taken(&r), "the list removed: {r}");
+    acl.peers_as(Some("198.51.100.7".parse().unwrap()));
+    let r = request(&mut h, &mut ui, &cv, &mut scpi, update);
+    assert!(r.starts_with("HTTP/1.1 403"), "no list, not this network: {r}");
 }
 
 #[test]

@@ -266,8 +266,8 @@ fn net_allow_follows_a_change_without_a_restart() {
     let (mut s, mut ui, cv) = session();
     let acl = crate::netacl::Shared::default();
     s.acl = acl.clone();
-    // the test's connections come from 198.51.100.7
-    acl.peers_as(Some("198.51.100.7".parse().unwrap()));
+    // the test's connections come from 169.254.7.7: link-local, this network without a list
+    acl.peers_as(Some("169.254.7.7".parse().unwrap()));
     let port = s.port().unwrap();
     // what the client reads until it has a line (Some) or the server closed it (None)
     let mut read = |s: &mut Scpi, c: &mut TcpStream| -> Option<String> {
@@ -290,7 +290,7 @@ fn net_allow_follows_a_change_without_a_restart() {
     };
     let mut held = TcpStream::connect(("127.0.0.1", port)).unwrap();
     held.write_all(b"*IDN?\n").unwrap();
-    assert!(read(&mut s, &mut held).is_some_and(|a| a.starts_with("OOS,")), "no list: everyone");
+    assert!(read(&mut s, &mut held).is_some_and(|a| a.starts_with("OOS,")), "no list: this network");
     // a list without the client: the connection held is closed, a new one refused
     acl.set(crate::netacl::Acl::parse("192.0.2.0/24").0);
     assert_eq!(read(&mut s, &mut held), None, "the connection held is closed");
@@ -298,7 +298,7 @@ fn net_allow_follows_a_change_without_a_restart() {
     assert_eq!(read(&mut s, &mut new), None, "a new connection is refused");
     assert!(s.clients.is_empty());
     // a list with it: in again, without a restart
-    acl.set(crate::netacl::Acl::parse("192.0.2.0/24 198.51.100.0/24").0);
+    acl.set(crate::netacl::Acl::parse("192.0.2.0/24 169.254.0.0/16").0);
     let mut again = TcpStream::connect(("127.0.0.1", port)).unwrap();
     again.write_all(b"*IDN?\n").unwrap();
     assert!(read(&mut s, &mut again).is_some_and(|a| a.starts_with("OOS,")), "inside the new list");
