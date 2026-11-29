@@ -1,11 +1,12 @@
 #!/bin/sh
 # Copyright (C) 2026 OOS contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
-# fw-sim.sh - tests oos-firewall's IPv6 part, udhcpc.script and oos-net6 (docs/network.md 6, 8) without a scope: an
-# arm64 container with the image's busybox, oos-conf, oos-firewall, oos-gadget and nft. Checks which routes count as
-# prefixes on the link, the ruleset (with the USB prefix, and loaded without one), the set `onlink6` loaded in the
-# kernel and kept up to date by `watch`, `reload` after a change of net.allow (the new list, the watcher stopped and
-# started, without a list nothing left as at a start without one),
+# fw-sim.sh - tests oos-firewall, udhcpc.script and oos-net6 (docs/network.md 6, 8) without a scope: an arm64
+# container with the image's busybox, oos-conf, oos-firewall, oos-gadget and nft. Checks which routes count as
+# prefixes on the link (IPv4 and IPv6), the ruleset (an explicit list as before, no list: this network only, with
+# the USB prefix, and loaded without one), the sets `onlink4` and `onlink6` loaded in the kernel and kept up to date
+# by `watch`, `reload` after a change of net.allow (the new list, the watcher stopped and started, without a list
+# this network as at a start without one),
 # the lease's time zone and that a DHCP lease leaves the IPv6 addresses alone. Needs Docker, one finished image build
 # (its busybox) and rootfs/out/nft (rootfs/build-nft.sh; OOS_OUT names another rootfs/out).
 set -eu
@@ -32,6 +33,80 @@ ff00::/8 dev eth0  metric 256
 unreachable ::/96 dev lo  metric 1024
 R
 
+# IPv4: a mask shorter than /16 only inside 10.0.0.0/8 or 172.16.0.0/12 (a rogue DHCP server's 0.0.0.0/1 must not
+# open the scope), no route through a gateway, nothing on lo or the USB cable (its prefix passes there only), no host
+# route
+cat > "$w/routes4" <<'R'
+default via 192.168.1.1 dev eth0  metric 202
+192.168.1.0/24 dev eth0 scope link  src 192.168.1.5
+10.0.0.0/8 dev wlan0 scope link  src 10.1.2.3
+10.20.0.0/16 dev eth0 scope link  src 10.20.0.9
+172.16.0.0/12 dev eth0 scope link
+172.0.0.0/8 dev eth0 scope link
+1.0.0.0/8 dev eth0 scope link
+0.0.0.0/1 dev eth0 scope link
+128.0.0.0/1 dev eth0 scope link
+198.51.100.0/24 via 192.168.1.1 dev eth0
+127.0.0.0/8 dev lo scope link
+169.254.0.0/16 dev eth0 scope link  metric 1000
+203.0.113.7 dev eth0 scope link
+192.168.235.0/29 dev usb0 scope link  src 192.168.235.1
+R
+
+cat > "$w/rules-list" <<'R'
+table inet oos_fw
+delete table inet oos_fw
+table inet oos_fw {
+	set onlink6 {
+		type ipv6_addr; flags interval; auto-merge
+		elements = { 2001:db8:5:7::/64, 2001:db8:77::/64, fd12:3456::/48 }
+	}
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iif lo accept
+		ct state established,related accept
+		ct state invalid drop
+		icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } ip6 hoplimit 255 accept
+		udp sport 67 udp dport 68 accept
+		iifname "usb*" udp sport 68 udp dport 67 accept
+		iifname "usb*" ip saddr 192.168.235.0/29 accept
+		ip saddr { 192.0.2.0/24 } accept
+		ip6 saddr { fe80::/10 } accept
+		ip6 saddr @onlink6 accept
+	}
+}
+R
+
+# no list: link-local and the prefixes on the link, nothing else
+cat > "$w/rules-empty" <<'R'
+table inet oos_fw
+delete table inet oos_fw
+table inet oos_fw {
+	set onlink4 {
+		type ipv4_addr; flags interval; auto-merge
+		elements = { 10.0.0.0/8, 10.20.0.0/16, 169.254.0.0/16, 172.16.0.0/12, 192.168.1.0/24 }
+	}
+	set onlink6 {
+		type ipv6_addr; flags interval; auto-merge
+		elements = { 2001:db8:5:7::/64, 2001:db8:77::/64, fd12:3456::/48 }
+	}
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iif lo accept
+		ct state established,related accept
+		ct state invalid drop
+		icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } ip6 hoplimit 255 accept
+		udp sport 67 udp dport 68 accept
+		iifname "usb*" udp sport 68 udp dport 67 accept
+		iifname "usb*" ip saddr 192.168.235.0/29 accept
+		ip saddr { 169.254.0.0/16 } accept
+		ip6 saddr { fe80::/10 } accept
+		ip saddr @onlink4 accept
+		ip6 saddr @onlink6 accept
+	}
+}
+R
+
 cat > "$w/test" <<'TEST'
 set -u
 ok=1
@@ -39,19 +114,28 @@ fail() { echo "FAIL: $*"; ok=0; }
 conf() { printf '%s\n' "$@" > /oos/system.conf; }
 mkdir -p /oos/setups /etc/oos
 : > /etc/oos/system.conf
-export OOS_ROUTES6=/c/routes
+export OOS_ROUTES6=/c/routes OOS_ROUTES4=/c/routes4
 cp /w/routes /c/routes
+cp /w/routes4 /c/routes4
 
 echo "== prefixes on the link"
+want4="10.0.0.0/8
+10.20.0.0/16
+169.254.0.0/16
+172.16.0.0/12
+192.168.1.0/24"
 want="2001:db8:5:7::/64
 2001:db8:77::/64
 fd12:3456::/48"
 got=$(/bin/oos-firewall --prefixes)
-[ "$got" = "$want" ] || fail "prefixes: $got"
+[ "$got" = "$want4
+$want" ] || fail "prefixes: $got"
 
 echo "== ruleset"
+# an explicit list: the same ruleset as before an empty one meant this network only
 conf "net.allow = 192.0.2.0/24 fe80::/10 onlink6"
 r=$(/bin/oos-firewall --print)
+[ "$r" = "$(cat /w/rules-list)" ] || fail "an explicit list: $r"
 echo "$r" | grep -q 'elements = { 2001:db8:5:7::/64, 2001:db8:77::/64, fd12:3456::/48 }' || fail "set elements"
 echo "$r" | grep -q 'ip6 saddr @onlink6 accept' || fail "set rule"
 echo "$r" | grep -q 'ip6 saddr { fe80::/10 } accept' || fail "link-local"
@@ -61,10 +145,34 @@ conf "net.allow = 192.0.2.0/24"
 /bin/oos-firewall --print | grep -q onlink6 && fail "set without onlink6"
 conf "net.allow = onlink6"
 /bin/oos-firewall --print | grep -q '@onlink6' || fail "onlink6 alone"
+/bin/oos-firewall --print | grep -q onlink4 && fail "onlink4 with a list"
+# no list, or an empty line: this network only, not everyone
 conf "ntp = on"
-[ -z "$(/bin/oos-firewall --print)" ] || fail "a firewall without net.allow"
+r=$(/bin/oos-firewall --print)
+[ "$r" = "$(cat /w/rules-empty)" ] || fail "no net.allow: $r"
+conf "net.allow ="
+[ "$(/bin/oos-firewall --print)" = "$r" ] || fail "an empty net.allow"
+# everyone, when asked for
+conf "net.allow = 0.0.0.0/0,::/0"
+r=$(/bin/oos-firewall --print 2> /c/all.log)
+echo "$r" | grep -q 'ip saddr { 0.0.0.0/0 } accept' || fail "0.0.0.0/0: $r"
+echo "$r" | grep -q 'ip6 saddr { ::/0 } accept' || fail "::/0: $r"
+[ -s /c/all.log ] && fail "0.0.0.0/0,::/0 left out: $(cat /c/all.log)"
 
 echo "== loaded"
+member4() { nft get element inet oos_fw onlink4 "{ $1 }" >/dev/null 2>&1; }
+conf "ntp = on"
+/bin/oos-firewall 2> /c/lan.log || fail "apply without a list: $(cat /c/lan.log)"
+for a in 192.168.1.9 10.9.9.1 10.20.0.9 172.16.0.9 169.254.9.9; do member4 $a || fail "$a not in onlink4"; done
+for a in 1.2.3.4 8.8.8.8 172.1.1.1 198.51.100.5 203.0.113.7 127.0.0.1 192.168.235.2; do
+	member4 $a && fail "$a in onlink4"
+done
+grep -q 'inbound only from this network: 169.254.0.0/16, fe80::/10, the IPv4 prefixes on the link' /c/lan.log ||
+	fail "log without a list: $(cat /c/lan.log)"
+conf "net.allow = 0.0.0.0/0,::/0"
+/bin/oos-firewall 2> /c/all.log || fail "apply 0.0.0.0/0,::/0: $(cat /c/all.log)"
+t=$(nft list chain inet oos_fw input)
+echo "$t" | grep -q 'ip saddr 0.0.0.0/0 accept' && echo "$t" | grep -q 'ip6 saddr ::/0 accept' || fail "everyone: $t"
 conf "net.allow = 192.0.2.0/24 fe80::/10 onlink6"
 /bin/oos-firewall || fail "apply"
 member() { nft get element inet oos_fw onlink6 "{ $1 }" >/dev/null 2>&1; }
@@ -91,6 +199,24 @@ kill $wp
 grep -q 'IPv6 prefixes on the link: 2001:db8:6:1::/64' /c/watch.log || fail "watch log: $(cat /c/watch.log)"
 conf "net.allow = 192.0.2.0/24"
 timeout 3 /bin/oos-firewall watch || fail "watch without onlink6 does not end"
+# no list: the watcher follows the IPv4 prefixes on the link too
+cp /w/routes /c/routes
+conf "ntp = on"
+/bin/oos-firewall 2> /dev/null || fail "apply without a list"
+OOS_FW6_PERIOD=1 /bin/oos-firewall watch 2> /c/watch4.log &
+wp=$!
+sed -i 's/^192.168.1.0/192.168.50.0/' /c/routes4
+echo "2001:db8:abc::/64 dev eth0  metric 256" >> /c/routes
+n=0; until member4 192.168.50.1 && member 2001:db8:abc::1 || [ $n -ge 10 ]; do sleep 1; n=$((n + 1)); done
+member4 192.168.50.1 || fail "watch: new IPv4 prefix not in the set"
+member4 192.168.1.9 && fail "watch: old IPv4 prefix still in the set"
+member4 10.20.0.9 || fail "watch: an IPv4 prefix that stayed is gone"
+member 2001:db8:abc::1 || fail "watch without a list: new IPv6 prefix not in the set"
+kill $wp
+grep -q 'IPv4 prefixes on the link: 10.0.0.0/8, 10.20.0.0/16, 169.254.0.0/16, 172.16.0.0/12, 192.168.50.0/24' \
+	/c/watch4.log || fail "watch log without a list: $(cat /c/watch4.log)"
+cp /w/routes /c/routes
+cp /w/routes4 /c/routes4
 
 echo "== a typo in net.allow"
 # each of these made nft refuse the whole ruleset, which left the scope without a firewall
@@ -107,13 +233,16 @@ mv /bin/nft /bin/nft.real
 # stays in the closed one, as loopback does
 printf '#!/bin/sh\ngrep -v "iifname \\"usb" "$2" | grep -q saddr && exit 1\nexec /bin/nft.real "$@"\n' > /bin/nft
 chmod +x /bin/nft
-conf "net.allow = 192.0.2.0/24"
-/bin/oos-firewall 2> /c/refused.log && fail "a refused ruleset reported as applied"
+# a list, and none (this network only)
+for c in "net.allow = 192.0.2.0/24" "ntp = on"; do
+	conf "$c"
+	/bin/oos-firewall 2> /c/refused.log && fail "$c: a refused ruleset reported as applied"
+	t=$(nft.real list table inet oos_fw)
+	echo "$t" | grep -q 'policy drop' || fail "$c: closed: no drop policy: $t"
+	echo "$t" | grep -v 'iifname "usb' | grep -q 'saddr' && fail "$c: closed: a prefix is let in: $t"
+	grep -q 'inbound closed except loopback' /c/refused.log || fail "$c: closed log: $(cat /c/refused.log)"
+done
 mv /bin/nft.real /bin/nft
-t=$(nft list table inet oos_fw)
-echo "$t" | grep -q 'policy drop' || fail "closed: no drop policy: $t"
-echo "$t" | grep -v 'iifname "usb' | grep -q 'saddr' && fail "closed: a prefix is let in: $t"
-grep -q 'inbound closed except loopback' /c/refused.log || fail "closed log: $(cat /c/refused.log)"
 
 echo "== reload: net.allow changed while the scope runs (Remote services > Allowed)"
 alive() { s=$(awk '{ print $3 }' /proc/"$1"/stat 2>/dev/null); [ -n "$s" ] && [ "$s" != Z ]; }
@@ -138,25 +267,35 @@ alive "$w1" && fail "reload: the watcher of the old list still runs"
 [ -n "$(watcher)" ] && fail "reload: a watcher without onlink6"
 [ -e /tmp/oos-net6.prefixes ] && fail "reload: the prefix file kept without onlink6"
 
-echo "== reload: net.allow removed: as a start without it"
+echo "== reload: net.allow removed: this network only, as a start without it"
 conf "net.allow = 192.0.2.0/24 onlink6"
-/bin/oos-firewall reload 2>> /c/reload.log || fail "reload: $(cat /c/reload.log)"
+OOS_FW6_PERIOD=1 /bin/oos-firewall reload 2>> /c/reload.log || fail "reload: $(cat /c/reload.log)"
 w1=; n=0; until w1=$(watcher) || [ $n -ge 10 ]; do sleep 1; n=$((n + 1)); done
 conf "ntp = on"
-/bin/oos-firewall reload 2>> /c/reload.log || fail "reload without net.allow: $(cat /c/reload.log)"
-[ -z "$(nft list ruleset)" ] || fail "reload without net.allow: a ruleset is left: $(nft list ruleset)"
-grep -q 'no net.allow: firewall removed, inbound open' /c/reload.log || fail "removal log: $(cat /c/reload.log)"
+OOS_FW6_PERIOD=1 /bin/oos-firewall reload 2>> /c/reload.log || fail "reload without net.allow: $(cat /c/reload.log)"
+t=$(nft list table inet oos_fw)
+echo "$t" | grep -q 'ip saddr @onlink4 accept' || fail "reload without net.allow: no onlink4: $t"
+echo "$t" | grep -q 'ip6 saddr @onlink6 accept' || fail "reload without net.allow: no onlink6: $t"
+echo "$t" | grep -q 192.0.2.0 && fail "reload without net.allow: the old list kept: $t"
+member4 192.168.1.9 || fail "reload without net.allow: the network is not let in"
+member4 8.8.8.8 && fail "reload without net.allow: the internet is let in"
 n=0; while [ -n "$w1" ] && alive "$w1" && [ $n -lt 10 ]; do sleep 1; n=$((n + 1)); done
-[ -n "$w1" ] && alive "$w1" && fail "reload without net.allow: the watcher still runs"
-[ -e /tmp/oos-net6.prefixes ] && fail "reload without net.allow: the prefix file kept"
-/bin/oos-firewall 2> /c/start.log || fail "a start without net.allow: $(cat /c/start.log)"
-[ -s /c/start.log ] && fail "a start without net.allow logs: $(cat /c/start.log)"
+[ -n "$w1" ] && alive "$w1" && fail "reload without net.allow: the watcher of the old list still runs"
+w2=; n=0; until w2=$(watcher) || [ $n -ge 10 ]; do sleep 1; n=$((n + 1)); done
+[ -n "$w2" ] || fail "reload without net.allow: no watcher"
+[ -s /tmp/oos-net6.prefixes ] || fail "reload without net.allow: no prefix file"
+sed -i 's/^192.168.1.0/192.168.78.0/' /c/routes4
+n=0; until member4 192.168.78.1 || [ $n -ge 10 ]; do sleep 1; n=$((n + 1)); done
+member4 192.168.78.1 || fail "reload without net.allow: the watcher does not follow the IPv4 prefixes"
+cp /w/routes4 /c/routes4
 # an empty line in the settings is no list either (it switches an image default off)
 conf "net.allow = 192.0.2.0/24"
 /bin/oos-firewall reload 2>> /c/reload.log || fail "reload: $(cat /c/reload.log)"
 conf "net.allow ="
 /bin/oos-firewall reload 2>> /c/reload.log || fail "reload with an empty line: $(cat /c/reload.log)"
-[ -z "$(nft list ruleset)" ] || fail "reload with an empty line: a ruleset is left: $(nft list ruleset)"
+t=$(nft list table inet oos_fw)
+echo "$t" | grep -q 'ip saddr @onlink4 accept' || fail "reload with an empty line: no onlink4: $t"
+echo "$t" | grep -q 192.0.2.0 && fail "reload with an empty line: the old list kept: $t"
 
 echo "== DHCP lease: time zone, IPv6 kept"
 ip link add d0 type dummy && ip link set d0 up

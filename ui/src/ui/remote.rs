@@ -289,7 +289,7 @@ impl Ui {
             return;
         }
         let now = self.sys.net_allow();
-        let shown = if now.is_empty() { "(none): everyone" } else { &now };
+        let shown = if now.is_empty() { "(none): this network only" } else { &now };
         eprintln!("oos-ui: net.allow = {} (Remote services > Allowed)", shown);
         self.remote.acl.set(netacl::Acl::from_value(&now).0);
         match self.remote.runner.clone() {
@@ -384,7 +384,8 @@ impl Ui {
     fn allow_done(&mut self, r: Result<(), String>) {
         self.remote.failed = r.is_err();
         let now = self.sys.net_allow();
-        let what = if now.is_empty() { "No address list: everyone".to_string() } else { format!("Allowed: {}", now) };
+        let what =
+            if now.is_empty() { "No address list: this network only".to_string() } else { format!("Allowed: {}", now) };
         match r {
             Ok(()) => self.toast(&format!("{}, in force", what)),
             Err(e) => self.toast(&format!("{}: {}", what, e)),
@@ -395,7 +396,7 @@ impl Ui {
     fn allow_value(&self) -> String {
         let now = self.sys.net_allow();
         if now.is_empty() {
-            return "everyone".into();
+            return "this network".into();
         }
         let room = self
             .dlg_layout()
@@ -419,7 +420,7 @@ impl Ui {
         } else if self.remote.failed {
             "failed: see the log".into()
         } else if self.sys.net_allow().is_empty() {
-            "off: everyone".into()
+            "on: this network".into()
         } else {
             "on".into()
         }
@@ -624,11 +625,11 @@ mod tests {
         let servers = u.acl();
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         u.open_menu(MenuId::Remote);
-        // the row is there, with no list: everyone, no firewall
+        // the row is there, with no list: this network only (the firewall; the servers themselves let everyone in)
         assert!(u.dlg_layout().unwrap().rows.iter().any(|r| r.it == Item::RemAllow));
         assert_eq!(
             (u.value(Item::RemAllow).as_str(), u.value(Item::RemFirewall).as_str()),
-            ("everyone", "off: everyone")
+            ("this network", "on: this network")
         );
         // the network the scope is on is offered and starts the keyboard
         u.remote.lans = vec!["192.0.2.0/24".into()];
@@ -678,13 +679,13 @@ mod tests {
         // the knob does not change it
         u.adjust(Item::RemAllow, 1);
         assert_eq!(u.sys.net_allow(), "198.51.100.0/24");
-        // an empty entry removes the line: no list (no image default on the host), everyone again
+        // an empty entry removes the line: no list (no image default on the host), this network again
         u.allow_pick(u.options(Item::RemAllow).len() - 1);
         u.wlan.osk.as_mut().unwrap().text.clear();
         u.osk_ok();
         assert!(u.wlan.osk.is_none());
-        assert_eq!(u.toast.as_ref().unwrap().0, "No address list: everyone, in force");
-        assert_eq!(u.value(Item::RemFirewall), "off: everyone");
+        assert_eq!(u.toast.as_ref().unwrap().0, "No address list: this network only, in force");
+        assert_eq!(u.value(Item::RemFirewall), "on: this network");
         assert_eq!(crate::sysconf::value(&std::fs::read_to_string(&p).unwrap(), "net.allow"), None);
         assert!(servers.permits(ip("203.0.113.5")));
         // a save that fails changes nothing: neither the setting nor the servers' list
@@ -743,8 +744,8 @@ mod tests {
         assert!(u.allow_osk_done(""));
         u.allow_wait();
         assert_eq!(*ran.lock().unwrap(), vec![fw.to_string(), ssh("stop"), ssh("start")]);
-        assert_eq!(u.toast.as_ref().unwrap().0, "No address list: everyone, in force");
-        assert_eq!(u.value(Item::RemFirewall), "off: everyone");
+        assert_eq!(u.toast.as_ref().unwrap().0, "No address list: this network only, in force");
+        assert_eq!(u.value(Item::RemFirewall), "on: this network");
         // the answer also comes through the frame loop's poll
         assert!(u.allow_osk_done("192.0.2.0/24"));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -808,7 +809,7 @@ mod tests {
         let fw = "/bin/oos-firewall reload".to_string();
         let ssh = |a: &str| format!("/bin/oos-ssh {}", a);
         assert_eq!(*ran.lock().unwrap(), vec![fw.clone(), fw, ssh("stop"), ssh("start")]);
-        assert_eq!(u.toast.as_ref().unwrap().0, "No address list: everyone, in force");
+        assert_eq!(u.toast.as_ref().unwrap().0, "No address list: this network only, in force");
         assert!(!u.allow_applying());
     }
 

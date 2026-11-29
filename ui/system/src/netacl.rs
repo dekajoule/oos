@@ -3,9 +3,9 @@
 
 //! Who may control the scope over the network: `net.allow` in `/oos/system.conf`, with the image default from
 //! `/etc/oos/system.conf` (docs/network.md 6). A list of address prefixes, `192.0.2.0/24 fd00::/8`. Empty or
-//! absent: everyone, as before. rcS builds the firewall from the same key (`oos-firewall`); this list is the second
-//! line behind it, for what can change the scope: `POST /update`, `/mcp`, SCPI, VXI-11 and HiSLIP. The scope itself
-//! (loopback) is always allowed, and so is the computer on the rear USB port while the network over the cable is up
+//! absent: everyone here, and on the scope the firewall, which rcS builds from the same key (`oos-firewall`), lets in
+//! this network only (link-local and the prefixes on the link). With a list, this one is the second line behind it,
+//! for what can change the scope: `POST /update`, `/mcp`, SCPI, VXI-11 and HiSLIP. The scope itself (loopback) is always allowed, and so is the computer on the rear USB port while the network over the cable is up
 //! (`gadget::on_usb_link`, ADR 0079). `onlink6` stands for the IPv6 prefixes on the link (from the router's advertisements,
 //! `net6::PREFIX_FILE`), which change with the provider.
 //!

@@ -41,8 +41,9 @@ ip link set lo up
 # date while it runs
 name=$(/bin/oos-conf net.name | sed -n 's/^\([A-Za-z0-9-]*\).*/\1/p')
 echo "${name:-oos}" > /proc/sys/kernel/hostname
-# inbound only from `net.allow` (system settings, docs/network.md 6), before anything listens; none without the key.
-# With `onlink6` in it a watcher keeps the IPv6 prefixes on the link in the firewall (they change with the provider)
+# inbound only from `net.allow` (system settings, docs/network.md 6), before anything listens; without the key from
+# this network only (link-local and the prefixes on the link). Then, and with `onlink6` in the list, a watcher keeps
+# the prefixes on the link in the firewall (they change with the network)
 /bin/oos-firewall >> /tmp/oos-net.log 2>&1
 (setsid sh -c '/bin/oos-firewall watch >> /tmp/oos-net.log 2>&1' < /dev/null > /dev/null 2>&1 &)
 # `net.ipv6 = on`: stable SLAAC addresses and the services on IPv6 too (oos-net6, docs/network.md 8), before eth0 is up

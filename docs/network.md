@@ -170,8 +170,8 @@ and the image's busybox has no `telnetd` (ADR 0078); a `remote.telnet` line that
 without a complaint and left out when the file is written again. The serial console (UART2) keeps its shell without a login.
 
 The last row: **Allowed**, the addresses that may reach the scope (`net.allow`, section 6), and **Firewall** beside it,
-which shows the state in force: `on`, `off: everyone`, `applying` while a change is being put in force, `failed: see
-the log` when the firewall or SSH could not follow it.
+which shows the state in force: `on`, `on: this network` (no list), `applying` while a change is being put in force,
+`failed: see the log` when the firewall or SSH could not follow it.
 
 ### 4.1 The scope by name: mDNS and DNS-SD
 
@@ -285,7 +285,7 @@ setting on the scope.
 
 | Key | Default | What |
 |---|---|---|
-| `net.allow` | (none) | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI and VXI-11 only from them |
+| `net.allow` | (none): this network only | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI and VXI-11 only from them. Without a list the firewall lets in link-local and the IPv4 and IPv6 prefixes on the link; `0.0.0.0/0 ::/0` lets in every address |
 | `net.ipv6` | `off` | `on`: stable IPv6 addresses, the services and mDNS on IPv6 too (section 8) |
 | `eth.mac` | `cid` | `cid`: from the card's CID as before; `vendor`: the LAN MAC in vendor.bin, as the stock system uses it; or an address `02:00:00:00:00:01` |
 
@@ -295,13 +295,29 @@ anything from a listed prefix. The rest is dropped, on Ethernet and WLAN alike. 
 does not parse is left out and logged (`/tmp/oos-net.log`, kernel log): an IPv4 address of four numbers up to 255, an
 IPv6 address of up to eight groups of 1 to 4 hex digits with at most one `::`, each with an optional `/length`. A
 list of which nothing parses closes everything but loopback rather than opening it, and so does a ruleset nft refuses
-anyway. `oos-firewall reload` (oos-ui, after a change of Allowed) stops the `onlink6` watcher of the old list, applies
-the new one in one step (nft replaces the table whole) and starts a watcher as rcS does; it ends at once without
-`onlink6`. Without a list it removes the table and the prefix file, which leaves the scope as a start without the key.
+anyway.
+
+**Without a list** (no `net.allow`, or an empty one) the firewall admits this network only, not every address:
+link-local (`169.254.0.0/16`, `fe80::/10`) and the prefixes on the link, which the scope learns from its networks.
+IPv6: the set `onlink6` (section 8). IPv4: the set `onlink4`, the routes without a gateway that `ip -4 route show`
+lists (the networks of the addresses DHCP gave, Ethernet and WLAN), not those on `lo` or the USB cable (its prefix
+passes on the gadget's interfaces only, [usb-device.md](usb-device.md)). A rogue DHCP server could hand out a huge
+netmask, so an IPv4 prefix counts only when it is /16 or longer, or lies inside a private range of RFC 1918 with at
+least that range's length (`10.0.0.0/8` from /8, `172.16.0.0/12` from /12; `192.168.0.0/16` is /16 anyway):
+`0.0.0.0/1` or `1.0.0.0/8` on the link is left out. Up to 0.2.3 an empty list loaded no firewall; with
+`net.ipv6 = on` the scope's global IPv6 addresses then answered on the web server (8080, `/update` included), SCPI and
+VXI-11 from wherever the prefix is routed. Every address, as before, takes an explicit `net.allow = 0.0.0.0/0 ::/0`.
+Link-local is the only address range fixed in the ruleset; the watcher (`oos-firewall watch`, rcS) runs without a list
+too and keeps both sets up to date every 10 s, so until it first looks after a DHCP lease (at most 10 s) only
+link-local and the USB cable pass. SSH still needs a list (section 7).
+
+`oos-firewall reload` (oos-ui, after a change of Allowed) stops the watcher of the old list, applies the new one in one
+step (nft replaces the table whole) and starts a watcher as rcS does; it ends at once for a list without `onlink6`.
+Without a list it applies the ruleset of this network, which leaves the scope as a start without the key.
 A connection that is open already keeps passing (connection tracking): a list without its address refuses only new
 ones; an SSH session from there stays until it ends, unless the list is removed, which ends SSH (section 7).
 `nft` is a static build in the image (`rootfs/build-nft.sh`, nftables 1.1.3).
-The link-local fallback address (169.254.x.y) is only reachable from a listed prefix: add `169.254.0.0/16` to
+The link-local fallback address (169.254.x.y) is reachable without a list; with one, add `169.254.0.0/16` to
 `net.allow` for a computer on a direct cable.
 
 **oos-ui** reads `net.allow` at the start; its servers share that list with Allowed, which sets it after a change
@@ -310,22 +326,23 @@ as the request head is in (the body is not read; each request is checked, so a c
 VXI-11 and HiSLIP (on a computer) close the connection. After a change they also close the connections they hold from
 an address the new list leaves out. The page, the live picture, `/cmd`, the downloads and `POST /waveform` (a
 reference upload, nothing written to storage) stay open to the firewall's prefixes. Loopback is always allowed.
+Without a list oos-ui's own check lets every address in: on the scope the firewall alone keeps it to this network.
 
-**On the scope**: System > Network > Remote services > **Allowed** shows the list in use (`everyone` without one). Its
-picker offers that list, every network the scope is on (each IPv4 address with its netmask, e.g. `192.168.1.0/24`
-for Ethernet and one for the WLAN; the link-local `169.254.0.0/16` only when there is no other) and Other on the
-keyboard, which starts with the list or, without one, with the first network. An entry is checked as oos-ui reads the
-key (`netacl`): every word must be an address prefix as above or `onlink6`, IPv6 without dotted IPv4. Anything else
+**On the scope**: System > Network > Remote services > **Allowed** shows the list in use (`this network` without
+one). Its picker offers that list, every network the scope is on (each IPv4 address with its netmask, e.g.
+`192.168.1.0/24` for Ethernet and one for the WLAN; the link-local `169.254.0.0/16` only when there is no other) and
+Other on the keyboard, which starts with the list or, without one, with the first network. An entry is checked as
+oos-ui reads the key (`netacl`): every word must be an address prefix as above or `onlink6`, IPv6 without dotted IPv4. Anything else
 is refused with a message on the keyboard and nothing is written. What is taken goes to `/oos/system.conf` in its
 plain form (`192.168.1.7/24` becomes `192.168.1.0/24`, a single address `/32` or `/128`); an empty entry removes the
-line, so the image default applies again (none on most images: everyone, no firewall, SSH stays off).
+line, so the image default applies again (none on most images: this network only, SSH stays off).
 
 A change takes effect at once. When it is saved, oos-ui's own list changes (connections from outside it are closed, as
 above); then a thread of its own runs `oos-firewall reload`, and with the SSH switch on `oos-ssh restart` (a list) or
 `oos-ssh stop` and `start` (no list: SSH ends with its sessions and shows `off: needs net.allow`), so the scope is as a
-start with the new list would leave it. The toast says `Allowed: <list>, in force` (`No address list: everyone, in
-force`), or names what failed, with the log (`/tmp/oos-net.log`, `/tmp/oos-ssh.log`, and oos-ui's own); the
-**Firewall** row says `applying` until then, `failed: see the log` after a failure, else `on` or `off: everyone`. A
+start with the new list would leave it. The toast says `Allowed: <list>, in force` (`No address list: this network
+only, in force`), or names what failed, with the log (`/tmp/oos-net.log`, `/tmp/oos-ssh.log`, and oos-ui's own); the
+**Firewall** row says `applying` until then, `failed: see the log` after a failure, else `on` or `on: this network`. A
 save that fails changes nothing. On a computer (`--serve`) there is no firewall: only oos-ui's list
 changes. Leave the computer that should reach the scope inside the list: a change that leaves it out closes its SCPI
 connection at once and refuses its next update. There is no SCPI command for it: SCPI has no login.
@@ -339,7 +356,10 @@ static `nft` (arm64 container), `oos-conf` and `oos-mac` under busybox, the addr
 the Allowed row: shown, refused, written and read back (`ui::remote::tests`, `sysconf::tests`); a change followed by
 the web server and SCPI without a restart, an SCPI connection from outside the new list closed (`http::tests`,
 `scpi::tests`); the steps a change runs, the toast and the row (`ui::remote::tests`, with a stand-in for the scripts);
-`oos-firewall reload` with and without `onlink6` and without a list (`tools/fw-sim.sh`).
+`oos-firewall reload` with and without `onlink6` and without a list; without a list: the ruleset of this network, the
+IPv4 prefixes taken from a route list (a private /24, `10.0.0.0/8` and `172.16.0.0/12` taken; `1.0.0.0/8`,
+`0.0.0.0/1`, a route through a gateway and `lo` left out), the set `onlink4` loaded and followed by `watch`; an explicit
+list giving the ruleset it gave before, and `0.0.0.0/0 ::/0` loaded (`tools/fw-sim.sh`).
 
 ## 7. SSH
 
@@ -420,8 +440,9 @@ Off by default (`net.ipv6`, section 6): then the services listen on IPv4 only, a
 usual SLAAC addresses. SSH too: `oos-ssh` starts Dropbear on `0.0.0.0:22`, and on port 22 of both families only with
 `net.ipv6 = on` (up to 0.1.14 it listened on both whatever the setting, #330). Whatever listens, the firewall
 (`inet oos_fw`, section 6) filters IPv6 by the same `net.allow` as IPv4: a list of IPv4 prefixes only lets no new IPv6
-connection in, to no port. The DHO804 unit image sets `net.ipv6 = on` and `net.allow = 192.0.2.0/24 169.254.0.0/16
-fe80::/10 onlink6`.
+connection in, to no port; without a list only link-local and the prefixes on the link come in (`onlink6`, below), so
+the scope's global address is not reachable from outside the LAN. The DHO804 unit image sets `net.ipv6 = on` and
+`net.allow = 192.0.2.0/24 169.254.0.0/16 fe80::/10 onlink6`.
 
 **Addresses.** The kernel takes them from the router's advertisements (SLAAC; the firewall lets router advertisements
 in). With `net.ipv6 = on`, `oos-net6` sets before eth0 comes up: stable-privacy interface identifiers (RFC 7217,
@@ -451,10 +472,11 @@ too (`oos-ssh`). mDNS publishes an AAAA record for each IPv6 address of the inte
 answers questions over IPv6 as before. Without `net.ipv6` it publishes none (a computer tries IPv6 first). The web
 remote's guard against DNS rebinding takes an IPv6 literal, `http://[2001:db8::5]:8080`.
 
-**Firewall.** IPv6 follows the IPv4 policy: inbound only from link-local (`fe80::/10`) and from the prefixes the router
-announces on the LAN (`onlink6`), plus neighbour discovery, router advertisements and the answers to what the scope sent
-(connection tracking, which also passes ICMPv6 errors such as packet too big). A global address of the scope is not
-reachable from the internet, whatever the router lets through. `onlink6` is the routes without a gateway that the
+**Firewall.** IPv6 follows the IPv4 policy: with `fe80::/10 onlink6` in the list, or without a list, inbound only from
+link-local (`fe80::/10`) and from the prefixes the router announces on the LAN (`onlink6`), plus neighbour discovery,
+router advertisements and the answers to what the scope sent (connection tracking, which also passes ICMPv6 errors
+such as packet too big). A global address of the scope is not reachable from the internet, whatever the router lets
+through. `onlink6` is the routes without a gateway that the
 kernel made from router advertisements, /48 to /128, without `fe80::/64`: a shorter on-link prefix (`2000::/3` from a
 rogue router) is ignored. They live in the nft set `onlink6` of table `inet oos_fw`; `oos-firewall watch` (started by
 rcS, busybox `ip` has no monitor) checks them every 10 s, replaces the set when they changed, logs it

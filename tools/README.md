@@ -47,7 +47,7 @@ takes the family as `--board`, by default the one whose models match the scope's
 | `code-size.py [BASE] [TREE]` | no | the lines of code of the four crates, without tests, comments and empty lines; with two trees the difference as a table, which CI puts into the summary of the `compare` job |
 | `tests/` | no | the tests of the Python host tools, run by `check.sh test` |
 | `oosclient.py` | no (a library) | the SCPI transport of `device-test.py`, `scpi_validate.py` and `sim_validate.py`: lines and definite blocks, read exactly |
-| `fw-sim.sh` | no; Docker | oos-firewall's IPv6 part, `udhcpc.script` and `oos-net6` in an arm64 container with the image's busybox and nft |
+| `fw-sim.sh` | no; Docker | oos-firewall (an explicit list, none: this network only, the IPv4 and IPv6 prefixes on the link), `udhcpc.script` and `oos-net6` in an arm64 container with the image's busybox and nft |
 | `ssh-sim.sh` | no; Docker | `/bin/oos-ssh` and Dropbear in an arm64 container: password, key, scp, sftp and the guards |
 | `usb-sim.sh` | no; Docker, QEMU | `/bin/oos-usb` in a virtual machine with simulated disks, pulled while mounted |
 | `wlan-sim.sh` | no; Docker, QEMU | the WLAN path in a virtual machine with simulated radios and access points |

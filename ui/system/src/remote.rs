@@ -24,9 +24,9 @@ pub struct Step {
 /// What runs the steps: the scripts on the scope (`script_runner`), a stand-in in a test. Err says what failed.
 pub type Runner = std::sync::Arc<dyn Fn(&Step) -> Result<(), String> + Send + Sync>;
 
-/// After `net.allow` changed, in this order: the firewall from the new list (`oos-firewall reload`: the table removed
-/// without a list, the watcher of `onlink6` stopped and started as rcS starts it), then SSH, when its switch is on, as
-/// a start with the list leaves it: with a list listening (`restart`: sessions stay), without one stopped with its
+/// After `net.allow` changed, in this order: the firewall from the new list (`oos-firewall reload`: this network only
+/// without a list, the watcher of the old list stopped and started as rcS starts it), then SSH, when its switch is on,
+/// as a start with the list leaves it: with a list listening (`restart`: sessions stay), without one stopped with its
 /// sessions and started again, which leaves it at `off: needs net.allow`. With the switch off SSH is not running.
 pub fn allow_steps(ssh_on: bool, list: bool) -> Vec<Step> {
     let mut v = vec![Step { prog: FIREWALL, arg: "reload", log: NET_LOG }];
