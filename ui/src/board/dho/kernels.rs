@@ -1,0 +1,198 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! The kernels of the DHO800/DHO900 (ADR 0083): NEON versions for the RK3399 of the kernels whose references are in
+//! `oos_dsp::kernels`, and the table `Board::kernels` hands out. On another target the table is the references. The
+//! tests hold each version to its reference; they compare the real thing only on an aarch64 host.
+
+use oos_dsp::kernels::Kernels;
+
+/// The table of this board.
+#[cfg(target_arch = "aarch64")]
+pub static KERNELS: Kernels = Kernels { min_max, word_extremes };
+#[cfg(not(target_arch = "aarch64"))]
+pub static KERNELS: Kernels = oos_dsp::kernels::REFERENCE;
+
+/// `oos_dsp::kernels::min_max` with four NEON accumulators of four lanes each (16 samples per step) instead of one
+/// compare chain per sample, which bound the loop by the compare latency (fminnm/fmaxnm skip NaN as `f32::min`/`max`
+/// do). The same values give the same extremes in any order; a zero may come back as -0.0 where the reference gave
+/// +0.0 or the other way, as the reference allows.
+#[cfg(target_arch = "aarch64")]
+fn min_max(s: &[f32]) -> (f32, f32) {
+    // SAFETY: NEON is part of the aarch64 baseline; loads stay inside `s` (chunks of 16)
+    unsafe { min_max_neon(s) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn min_max_neon(s: &[f32]) -> (f32, f32) {
+    use core::arch::aarch64::*;
+    let (blocks, rest) = s.as_chunks::<16>();
+    let (mut n0, mut n1, mut n2, mut n3) = (
+        vdupq_n_f32(f32::INFINITY),
+        vdupq_n_f32(f32::INFINITY),
+        vdupq_n_f32(f32::INFINITY),
+        vdupq_n_f32(f32::INFINITY),
+    );
+    let (mut x0, mut x1, mut x2, mut x3) = (
+        vdupq_n_f32(f32::NEG_INFINITY),
+        vdupq_n_f32(f32::NEG_INFINITY),
+        vdupq_n_f32(f32::NEG_INFINITY),
+        vdupq_n_f32(f32::NEG_INFINITY),
+    );
+    for c in blocks {
+        let p = c.as_ptr();
+        let (a, b, d, e) = (vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12)));
+        n0 = vminnmq_f32(n0, a);
+        n1 = vminnmq_f32(n1, b);
+        n2 = vminnmq_f32(n2, d);
+        n3 = vminnmq_f32(n3, e);
+        x0 = vmaxnmq_f32(x0, a);
+        x1 = vmaxnmq_f32(x1, b);
+        x2 = vmaxnmq_f32(x2, d);
+        x3 = vmaxnmq_f32(x3, e);
+    }
+    let mut a = vminnmvq_f32(vminnmq_f32(vminnmq_f32(n0, n1), vminnmq_f32(n2, n3)));
+    let mut b = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(x0, x1), vmaxnmq_f32(x2, x3)));
+    for &x in rest {
+        a = a.min(x);
+        b = b.max(x);
+    }
+    (a, b)
+}
+
+/// `oos_dsp::kernels::word_extremes` with NEON: whole groups of 8 samples through the de-interleaving loads
+/// (ld1/ld2/ld4) for a stride of 1, 2 or 4 words, the rest and every other stride one by one. Identical output.
+#[cfg(target_arch = "aarch64")]
+fn word_extremes(w: &[u16], stride: usize, word: usize, a: usize, b: usize) -> (u16, u16) {
+    use core::arch::aarch64::*;
+    let (mut lo, mut hi) = (u16::MAX, u16::MIN);
+    let mut i = a;
+    // SAFETY: NEON is aarch64 baseline; every load reads 8 groups that lie inside `w` (checked by `end`)
+    unsafe {
+        let (mut vl, mut vh) = (vdupq_n_u16(u16::MAX), vdupq_n_u16(0));
+        let end = |i: usize| (i + 8) * stride <= w.len() && i + 8 <= b;
+        match stride {
+            1 => {
+                while end(i) {
+                    let x = vld1q_u16(w.as_ptr().add(i));
+                    (vl, vh) = (vminq_u16(vl, x), vmaxq_u16(vh, x));
+                    i += 8;
+                }
+            }
+            2 => {
+                while end(i) {
+                    let g = vld2q_u16(w.as_ptr().add(2 * i));
+                    let x = if word == 0 { g.0 } else { g.1 };
+                    (vl, vh) = (vminq_u16(vl, x), vmaxq_u16(vh, x));
+                    i += 8;
+                }
+            }
+            4 => {
+                while end(i) {
+                    let g = vld4q_u16(w.as_ptr().add(4 * i));
+                    let x = match word {
+                        0 => g.0,
+                        1 => g.1,
+                        2 => g.2,
+                        _ => g.3,
+                    };
+                    (vl, vh) = (vminq_u16(vl, x), vmaxq_u16(vh, x));
+                    i += 8;
+                }
+            }
+            _ => {}
+        }
+        (lo, hi) = (lo.min(vminvq_u16(vl)), hi.max(vmaxvq_u16(vh)));
+    }
+    for i in i..b {
+        let x = w[i * stride + word];
+        lo = lo.min(x);
+        hi = hi.max(x);
+    }
+    (lo, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KERNELS;
+    use oos_dsp::kernels::REFERENCE;
+
+    /// Values from a small generator, the same on every host.
+    fn noise(n: usize, seed: u32) -> impl Iterator<Item = u32> {
+        let mut x = seed;
+        (0..n).map(move |_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            x >> 8
+        })
+    }
+
+    /// Ranges around the vector widths (8 and 16 samples) and their multiples, inside `n` samples.
+    fn ranges(n: usize) -> Vec<(usize, usize)> {
+        let lens = [0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 200];
+        let mut out = Vec::new();
+        for a in [0, 1, 3, 8, 13] {
+            out.extend(lens.iter().map(|l| (a, a + l)).filter(|&(_, b)| b <= n));
+        }
+        out.push((0, n));
+        out.push((n, n));
+        out
+    }
+
+    #[test]
+    fn min_max_equals_its_reference() {
+        let n = 1000;
+        let mut signals: Vec<Vec<f32>> = vec![
+            (0..n).map(|i| 0.9 * (i as f32 / 400.0 * std::f32::consts::TAU).sin()).collect(),
+            (0..n).map(|i| i as f32 / n as f32 * 10.0 - 5.0).collect(),
+            vec![0.25; n],
+            vec![0.0; n],
+            vec![f32::NAN; n],
+            noise(n, 12345).map(|x| (x & 0xffff) as f32 / 65536.0 - 0.5).collect(),
+            (0..n).map(|i| [f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0][i % 6]).collect(),
+        ];
+        // NaN at every place of a vector step, and alone at the ends
+        signals.push((0..n).map(|i| if i % 17 == 3 { f32::NAN } else { (i as f32 / 37.0).sin() }).collect());
+        signals.push((0..n).map(|i| if i == 0 || i == n - 1 { f32::NAN } else { i as f32 }).collect());
+        for v in &signals {
+            for (a, b) in ranges(n) {
+                // `==` on purpose: equal values, the sign of a zero is free (`oos_dsp::kernels::min_max`)
+                let (x, y) = ((KERNELS.min_max)(&v[a..b]), (REFERENCE.min_max)(&v[a..b]));
+                assert!(x.0 == y.0 && x.1 == y.1, "{a}..{b}: {x:?} against {y:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn word_extremes_equals_its_reference_bit_for_bit() {
+        let n = 300;
+        for stride in [1, 2, 3, 4, 8] {
+            let mut records: Vec<Vec<u16>> = vec![
+                noise(n * stride, 7).map(|x| x as u16).collect(),
+                noise(n * stride, 99).map(|x| (x & 0xff) as u16 * 257).collect(),
+                vec![0; n * stride],
+                vec![u16::MAX; n * stride],
+                (0..n * stride).map(|i| if i % 2 == 0 { 0 } else { u16::MAX }).collect(),
+            ];
+            // the extreme in one sample only, at a place a vector step and the rest both meet
+            for at in [0, 7, 8, 15, 16, 250, n - 1] {
+                let mut w = vec![1000u16; n * stride];
+                w[at * stride..(at + 1) * stride].fill(3);
+                records.push(w);
+            }
+            // a record that ends inside its last group
+            records.push(noise(n * stride - 1, 5).map(|x| x as u16).collect());
+            for w in &records {
+                for word in 0..stride {
+                    for (a, b) in ranges((w.len() - word).div_ceil(stride)) {
+                        let (x, y) = (
+                            (KERNELS.word_extremes)(w, stride, word, a, b),
+                            (REFERENCE.word_extremes)(w, stride, word, a, b),
+                        );
+                        assert_eq!(x, y, "stride {stride} word {word} {a}..{b} of {}", w.len());
+                    }
+                }
+            }
+        }
+    }
+}

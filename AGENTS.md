@@ -180,6 +180,8 @@ layer `fmt` fails otherwise. Clippy findings in code you touch are fixed or allo
 0017). The numbers in `tools/ratchet.txt` only go down: a file over 2000 lines does not grow, no new file gets that
 large, and a crate gets no more `allow(` and no more `unsafe` than it has; after making one smaller, run
 `tools/ratchet.sh --lower`. Raising a number is the maintainer's decision, in a pull request that says why (ADR 0037).
+`unsafe` stands only in the files `tools/unsafe-files.txt` names; a new line there is the maintainer's decision too
+(ADR 0086).
 Tests that need the calibration files of a real unit skip themselves without `local/cal`. A test must not depend on how
 fast the computer is: one that fails only under load is fixed, not run again (ADR 0020).
 

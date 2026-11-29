@@ -1,0 +1,28 @@
+# Where `unsafe` may stand (tools/ratchet.sh, ADR 0037): one Rust file a line. A new line here is the
+# maintainer's decision, in a pull request that says why. tools/ratchet.sh --lower takes out a file that holds none.
+fpgad/src/bin/oos-update.rs
+fpgad/src/dho/board.rs
+hal/src/dho/afe.rs
+hal/src/dho/boot/io.rs
+hal/src/dho/bus.rs
+hal/src/dho/gpio.rs
+hal/src/update/card.rs
+hal/src/update/kexec.rs
+hal/tests/alloc_batch.rs
+ui/remote/src/announce.rs
+ui/src/board/dho/kernels.rs
+ui/src/drawpipe.rs
+ui/src/drm.rs
+ui/src/gpu.rs
+ui/src/input.rs
+ui/src/soak.rs
+ui/src/vpu.rs
+ui/store/src/paths.rs
+ui/system/src/ethlink.rs
+ui/system/src/ifaddrs.rs
+ui/system/src/mdns.rs
+ui/system/src/mdns/net.rs
+ui/system/src/net.rs
+ui/system/src/sntp.rs
+ui/system/src/system.rs
+ui/system/src/usbtmc.rs

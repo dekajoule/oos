@@ -97,6 +97,12 @@ pub trait Board: Sync + 'static {
     /// board family, for logs
     fn name(&self) -> &'static str;
 
+    /// The kernels of the hot paths (ADR 0083): the board's faster versions where it has them. The references of
+    /// `oos-dsp` for a board that brings none.
+    fn kernels(&self) -> &'static oos_dsp::kernels::Kernels {
+        &oos_dsp::kernels::REFERENCE
+    }
+
     // ---- acquisition
     fn want(&self, m: &Model) -> Self::Want;
     /// roll, scan or ordinary records for the model's time base

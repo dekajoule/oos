@@ -7,7 +7,8 @@
 # checked in the job `files`. A pull request is also compared with its base (job compare), whose side of the
 # comparison a push to main keeps in the cache (job sums), and so is job scope (job scope-sums).
 #
-# A pull request that only changes documents or host tools runs the jobs `parts` and `files` and skips the rest.
+# A pull request that only changes documents or host tools runs the jobs `parts` and `files` and skips the rest. One
+# that changes the GPU helper (gpu/) runs the job `gpu`: the helper built and its pictures compared with the CPU's.
 #
 # What keeps the workflow itself safe: the token can only read; an action is named by the commit it was reviewed at
 # (the release in the comment), not by a tag that can be moved; the checkout leaves no credentials behind for later
@@ -35,6 +36,7 @@ jobs:
       compare: ${{ steps.what.outputs.compare }}
       scope: ${{ steps.what.outputs.scope }}
       families: ${{ steps.what.outputs.families }}
+      gpu: ${{ steps.what.outputs.gpu }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -94,13 +96,15 @@ jobs:
             exit 1
           fi
           cat /tmp/privacy
-      # a number the pull request raised in tools/ratchet.txt is a notice for the reviewer; the layer fails when the
-      # tree is over a number
+      # a number the pull request raised in tools/ratchet.txt, or a file it added to tools/unsafe-files.txt, is a
+      # notice for the reviewer; the layer fails when the tree is over a number
       - name: Numbers that only go down, against the base (tools/ratchet.sh)
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: tools/ratchet.sh --base "$BASE" | sed 's/^/::notice::tools\/ratchet.txt, /'
+        run: |
+          tools/ratchet.sh --base "$BASE" | sed -e '/unsafe may stand in/s/^/::notice::tools\/unsafe-files.txt, /' \
+            -e '/^::notice::/!s/^/::notice::tools\/ratchet.txt, /'
       - name: Files, script syntax, the tests of the host tools, the numbers that only go down
         run: tools/check.sh text syntax test:tools ratchet
   # The layers with a compiler, next to each other: the parts tools/ci-parts.sh chose. Together with `files` they are
@@ -140,10 +144,28 @@ jobs:
           # information (measured on 2026-11-17)
           CARGO_PROFILE_TEST_DEBUG: line-tables-only
         run: tools/check.sh $LAYERS
+  # The GPU helper: built in an arm64 container with Mesa's software renderer, and every script of ui/tests drawn by it
+  # and by the CPU, compared (gpu/test-host.sh). On an arm64 runner, so the container runs natively. A missing tool
+  # (Docker, the Rust target) fails the job; it does not skip.
+  gpu:
+    needs: parts
+    if: needs.parts.outputs.gpu == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: oos-ui for the scope, which draws the test scripts (static aarch64 musl)
+        working-directory: ui
+        run: cargo build --release --target aarch64-unknown-linux-musl
+      - name: The helper's pictures against the CPU's (gpu/test-host.sh)
+        run: gpu/test-host.sh
   # The one required check: every enforced layer passed, or was skipped for a pull request of documents only.
   test:
     # parts too: if it failed, `check` is skipped, and a skipped job alone must not let `test` pass
-    needs: [parts, files, check]
+    needs: [parts, files, check, gpu]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -152,7 +174,7 @@ jobs:
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          echo "parts, files and check: $RESULTS"
+          echo "parts, files, check and gpu: $RESULTS"
           for r in $RESULTS; do
             case $r in
               success | skipped) ;;

@@ -6,6 +6,8 @@
 //! - `bandwidth`: equivalent-time folding of periodic signals (also above Nyquist), step response -> rise time and
 //!   magnitude response (front-end bandwidth test)
 //! - `interleave`: error budget of an interleaved ADC from one sine record (each core's offset, gain and time error)
+//! - `kernels`: the loops over every sample of every frame, on codes or volts, with the table a board fills with its
+//!   faster versions (ADR 0083)
 //! - `edges`: comparator with hysteresis -> edge list with interpolated times (the base of all triggers)
 //! - `trigger`: software trigger types of a modern scope (edge, pulse, slope, video, pattern, duration, timeout, runt,
 //!   window, delay, setup/hold, Nth edge) with time conditions
@@ -68,6 +70,7 @@ pub mod hss;
 pub mod identify;
 pub mod interleave;
 pub mod interp;
+pub mod kernels;
 pub mod levels;
 pub mod linecode;
 pub mod magnetic;

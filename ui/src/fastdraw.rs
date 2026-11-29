@@ -249,7 +249,7 @@ pub fn spans(w: usize, h: usize, v: &[f32], m: &Map) -> Spans {
             out.rows.push((1, 0));
             continue;
         }
-        let (mut mn, mut mx) = min_max_scalar(&v[ka..kb]);
+        let (mut mn, mut mx) = oos_dsp::kernels::min_max(&v[ka..kb]);
         if ka > 0 && v[ka - 1].is_finite() {
             mn = mn.min(v[ka - 1]);
             mx = mx.max(v[ka - 1]);
@@ -502,7 +502,8 @@ impl Fold {
 }
 
 /// Whole-map drawing straight from a frame's samples or read-out words (from the DHO804 fork, PR #7): the minimum
-/// and maximum of a column with NEON, the spans added column by column or in a vectorised row sweep, dots in runs.
+/// and maximum of a column through the board's kernel table (ADR 0083), the spans added column by column or in a
+/// vectorised row sweep, dots in runs.
 /// The live picture goes through the bands above (`spans`, `diff_span`, `fold_t`); these serve the min/max
 /// compression, the frame statistics and the tests, and are the reference for both.
 pub mod whole {
@@ -581,7 +582,7 @@ pub mod whole {
                 return (f32::INFINITY, f32::NEG_INFINITY);
             }
             let (lo, hi) = match (self.words, self.stride) {
-                (Some(w), s) => word_extremes(w, s, self.word, a, b),
+                (Some(w), s) => (kernels().word_extremes)(w, s, self.word, a, b),
                 (None, 1) => code_extremes::<2>(&self.bytes[2 * a..2 * b], 0),
                 (None, 2) => code_extremes::<4>(&self.bytes[4 * a..(4 * b).min(self.bytes.len())], self.word),
                 (None, _) => code_extremes::<8>(&self.bytes[8 * a..(8 * b).min(self.bytes.len())], self.word),
@@ -598,63 +599,6 @@ pub mod whole {
         fn at(&self, i: usize) -> f32 {
             (self.volt)(self.code(i), self.affine)
         }
-    }
-
-    /// Smallest and largest of samples `a..b` (not empty) of the channel at `word` of every group of `stride` words.
-    /// On aarch64 NEON: whole groups of 8 samples through the de-interleaving loads (ld1/ld2/ld4), the rest one by one.
-    #[inline]
-    fn word_extremes(w: &[u16], stride: usize, word: usize, a: usize, b: usize) -> (u16, u16) {
-        let (mut lo, mut hi) = (u16::MAX, u16::MIN);
-        // the samples from `a` on that NEON left over
-        #[cfg(target_arch = "aarch64")]
-        let a = {
-            use core::arch::aarch64::*;
-            let mut i = a;
-            // SAFETY: NEON is aarch64 baseline; every load reads 8 groups that lie inside `w` (checked by `end`)
-            unsafe {
-                let (mut vl, mut vh) = (vdupq_n_u16(u16::MAX), vdupq_n_u16(0));
-                let end = |i: usize| (i + 8) * stride <= w.len() && i + 8 <= b;
-                match stride {
-                    1 => {
-                        while end(i) {
-                            let x = vld1q_u16(w.as_ptr().add(i));
-                            (vl, vh) = (vminq_u16(vl, x), vmaxq_u16(vh, x));
-                            i += 8;
-                        }
-                    }
-                    2 => {
-                        while end(i) {
-                            let g = vld2q_u16(w.as_ptr().add(2 * i));
-                            let x = if word == 0 { g.0 } else { g.1 };
-                            (vl, vh) = (vminq_u16(vl, x), vmaxq_u16(vh, x));
-                            i += 8;
-                        }
-                    }
-                    4 => {
-                        while end(i) {
-                            let g = vld4q_u16(w.as_ptr().add(4 * i));
-                            let x = match word {
-                                0 => g.0,
-                                1 => g.1,
-                                2 => g.2,
-                                _ => g.3,
-                            };
-                            (vl, vh) = (vminq_u16(vl, x), vmaxq_u16(vh, x));
-                            i += 8;
-                        }
-                    }
-                    _ => {}
-                }
-                (lo, hi) = (lo.min(vminvq_u16(vl)), hi.max(vmaxvq_u16(vh)));
-            }
-            i
-        };
-        for i in a..b {
-            let x = w[i * stride + word];
-            lo = lo.min(x);
-            hi = hi.max(x);
-        }
-        (lo, hi)
     }
 
     /// Smallest and largest word `k` of every group of `G` bytes in `b` (the groups of one range of samples; the last
@@ -800,7 +744,7 @@ pub mod whole {
             if kb <= ka {
                 continue;
             }
-            let (mut mn, mut mx) = min_max_scalar(&v[ka..kb]);
+            let (mut mn, mut mx) = oos_dsp::kernels::min_max(&v[ka..kb]);
             if ka > 0 && v[ka - 1].is_finite() {
                 mn = mn.min(v[ka - 1]);
                 mx = mx.max(v[ka - 1]);
@@ -820,70 +764,18 @@ pub mod whole {
         }
     }
 
-    /// Minimum and maximum of `s`, NaN skipped (`f32::min`/`max`: fminnm/fmaxnm on aarch64); (inf, -inf) when empty or
-    /// all NaN. On aarch64 four NEON accumulators of four lanes each (16 samples per step) instead of one compare chain
-    /// per sample, which bound the loop by the compare latency. The same values give the same extremes in any order, so
-    /// the result equals the one-chain loop (a zero may come back as -0.0 where the chain gave +0.0 or the other way;
-    /// both map to the same pixel row).
+    /// Minimum and maximum of `s`, NaN skipped; (inf, -inf) when empty or all NaN. The board's kernel
+    /// (`oos_dsp::kernels::min_max` is its reference).
     #[inline]
     pub fn min_max(s: &[f32]) -> (f32, f32) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            // SAFETY: NEON is part of the aarch64 baseline; loads stay inside `s` (chunks of 16)
-            unsafe { min_max_neon(s) }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            min_max_scalar(s)
-        }
+        (kernels().min_max)(s)
     }
 
-    /// `min_max` as one chain: the reference, and the code on other targets.
-    pub fn min_max_scalar(s: &[f32]) -> (f32, f32) {
-        let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
-        for &x in s {
-            a = a.min(x);
-            b = b.max(x);
-        }
-        (a, b)
-    }
-
-    #[cfg(target_arch = "aarch64")]
+    /// The kernels of this build's board (ADR 0083).
     #[inline]
-    unsafe fn min_max_neon(s: &[f32]) -> (f32, f32) {
-        use core::arch::aarch64::*;
-        let (blocks, rest) = s.as_chunks::<16>();
-        let (mut n0, mut n1, mut n2, mut n3) = (
-            vdupq_n_f32(f32::INFINITY),
-            vdupq_n_f32(f32::INFINITY),
-            vdupq_n_f32(f32::INFINITY),
-            vdupq_n_f32(f32::INFINITY),
-        );
-        let (mut x0, mut x1, mut x2, mut x3) = (
-            vdupq_n_f32(f32::NEG_INFINITY),
-            vdupq_n_f32(f32::NEG_INFINITY),
-            vdupq_n_f32(f32::NEG_INFINITY),
-            vdupq_n_f32(f32::NEG_INFINITY),
-        );
-        for c in blocks {
-            let p = c.as_ptr();
-            let (a, b, d, e) = (vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12)));
-            n0 = vminnmq_f32(n0, a);
-            n1 = vminnmq_f32(n1, b);
-            n2 = vminnmq_f32(n2, d);
-            n3 = vminnmq_f32(n3, e);
-            x0 = vmaxnmq_f32(x0, a);
-            x1 = vmaxnmq_f32(x1, b);
-            x2 = vmaxnmq_f32(x2, d);
-            x3 = vmaxnmq_f32(x3, e);
-        }
-        let mut a = vminnmvq_f32(vminnmq_f32(vminnmq_f32(n0, n1), vminnmq_f32(n2, n3)));
-        let mut b = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(x0, x1), vmaxnmq_f32(x2, x3)));
-        for &x in rest {
-            a = a.min(x);
-            b = b.max(x);
-        }
-        (a, b)
+    fn kernels() -> &'static oos_dsp::kernels::Kernels {
+        use crate::board::Board;
+        crate::board::board().kernels()
     }
 
     /// Dots display (`Model::dots`): every sample as one pixel, no spans and no joins; the brightness of a column follows
@@ -1132,22 +1024,10 @@ pub mod whole {
             }
             assert!(worst <= 1.25, "dots in runs must not be slower: worst ratio {:.2}", worst);
         }
-
-        #[test]
-        fn min_max_equals_the_chain() {
-            for v in signals(1000) {
-                for (a, b) in [(0usize, 0usize), (0, 1), (3, 19), (0, 1000), (17, 500), (999, 1000)] {
-                    let (x, y) = (min_max(&v[a..b]), min_max_scalar(&v[a..b]));
-                    assert!(x.0 == y.0 && x.1 == y.1 || (x.0.is_nan() && y.0.is_nan()), "{:?} {:?}", x, y);
-                }
-            }
-            assert_eq!(min_max(&[]), (f32::INFINITY, f32::NEG_INFINITY));
-            assert_eq!(min_max(&[f32::NAN; 40]), (f32::INFINITY, f32::NEG_INFINITY));
-        }
     }
 }
 
-pub use whole::{deposit, deposit_codes, deposit_dots, min_max, min_max_scalar, Codes};
+pub use whole::{deposit, deposit_codes, deposit_dots, min_max, Codes};
 
 #[cfg(test)]
 mod validation;
