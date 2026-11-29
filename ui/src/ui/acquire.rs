@@ -104,6 +104,8 @@ pub(super) struct Seen {
     pub view: AView,
     /// the view the running picture was drawn at (`redraw_held`, #548, #578)
     pub drawn: HeldView,
+    /// the software average: the view it runs at and the records in it since it started (`avg_next`)
+    pub avg: (HeldView, u32),
 }
 
 /// The view a running picture was drawn at: time per division, delay, zoom on, zoom scale and zoom delay, and for each
@@ -145,6 +147,7 @@ impl Default for Seen {
             running: false,
             view: AView::Scope,
             drawn: HeldView::none(),
+            avg: (HeldView::none(), 0),
         }
     }
 }
@@ -603,20 +606,21 @@ impl Ui {
         let t_first = m.delay as f64 - window / 2.0;
         // each frame's screen record as `wave::hw_record` makes it, from the frame itself (no copy of it)
         let recs = crate::fastdraw::par_map(helpers, &frames, |f| crate::wave::to_record(f, m, 3600, window, t_first));
-        let a = 1.0 / m.avg_count.max(1) as f32;
+        let count = m.avg_count.max(1);
+        let view = HeldView::of(m);
         let triggered = recs.iter().filter(|r| r.triggered).count() + runs.iter().map(|r| r.triggered).sum::<usize>();
         // after a Clear or before the first record the oldest queued record starts the average, and the others
         // and the workers' runs are blended into it in the frames' order, as on the record path
         let mut fold = recs.iter().zip(&frames).map(|(r, f)| (f.seq, r)).peekable();
-        // a new average starts from the oldest queued record; the workers' runs of frames before it are older than
-        // the average (a Clear, a new view) and are left out
+        // a new average (a Clear, a new view, `avg_next`) starts from the oldest queued record; the workers' runs of
+        // frames before it are older than the average and are left out, and so is a run without a record to start from
         let mut from = 0;
-        if self.last[0].is_none() {
-            if let Some((s, r)) = fold.next() {
-                (self.last[0], from) = (Some(r.clone()), s + 1);
-            }
+        if self.last[0].is_none() || self.seen.avg.0 != view {
+            let Some((s, r)) = fold.next() else { return triggered };
+            (self.last[0], from, self.seen.avg) = (Some(r.clone()), s + 1, (view, 1));
         }
         let Some(avg) = self.last[0].as_mut() else { return 0 };
+        let n = &mut self.seen.avg.1;
         let mut runs = runs.iter().filter(|r| r.seq >= from).peekable();
         loop {
             let run_first = match (runs.peek(), fold.peek()) {
@@ -626,10 +630,16 @@ impl Ui {
                 (None, None) => break,
             };
             if run_first {
-                runs.next().expect("a run").apply(&mut avg.ch);
+                // a run is folded at 1/count: while the average starts (1/k) its frames are left out
+                let run = runs.next().expect("a run");
+                if *n >= count {
+                    run.apply(&mut avg.ch);
+                }
                 continue;
             }
             let (_, rec) = fold.next().expect("a record");
+            *n = n.saturating_add(1);
+            let a = 1.0 / (*n).min(count) as f32;
             for c in 0..NCH {
                 if rec.ch[c].len() == avg.ch[c].len() {
                     for (p, &x) in avg.ch[c].iter_mut().zip(&rec.ch[c]) {
@@ -748,8 +758,25 @@ impl Ui {
         false
     }
 
+    /// The weight of the next record in the software average, None when it starts the average over: after a Clear,
+    /// at a new time base, delay, zoom, vertical scale, offset or channel (`HeldView`), or in another mode before.
+    /// The stock firmware starts over at each of these but the channel (not measured) and not at a new trigger level
+    /// (DHO804, 2026-11-29). The k-th record since the start counts 1/k up to the count, a plain mean, as the stock
+    /// starts; 1/count after. Before, the first record counted in full and faded at 1/count a record: at Average 128
+    /// a record of the old view, or a frame of it still queued, stayed in the picture for seconds.
+    fn avg_next(&mut self) -> Option<f32> {
+        let view = HeldView::of(&self.m);
+        let (seen, n) = &mut self.seen.avg;
+        if self.last[0].is_none() || *seen != view {
+            (*seen, *n) = (view, 1);
+            return None;
+        }
+        *n = n.saturating_add(1);
+        Some(1.0 / (*n).min(self.m.avg_count.max(1)) as f32)
+    }
+
     /// The channel conditioning of a software source and the software average.
-    fn condition_record(&self, rec: &mut Record) {
+    fn condition_record(&mut self, rec: &mut Record) {
         for c in 0..NCH {
             if self.m.ch[c].on
                 && !rec.ch[c].is_empty()
@@ -762,9 +789,14 @@ impl Ui {
         }
         // the FPGA averaged the frame already: blending would average the average
         let hw_avg = rec.raw.as_ref().is_some_and(|r| r.frame.hw_avg);
-        if self.m.acq == AcqMode::Average && !hw_avg {
+        if self.m.acq != AcqMode::Average {
+            // the next software average starts over
+            self.seen.avg = (HeldView::none(), 0);
+        } else if hw_avg {
+            // a whole average: a frame of the software average after it (a switch to it) is blended at 1/count
+            self.seen.avg = (HeldView::of(&self.m), self.m.avg_count.max(1));
+        } else if let Some(a) = self.avg_next() {
             if let Some(prev) = &self.last[0] {
-                let a = 1.0 / self.m.avg_count as f32;
                 for c in 0..NCH {
                     if rec.ch[c].len() == prev.ch[c].len() {
                         for (x, p) in rec.ch[c].iter_mut().zip(prev.ch[c].iter()) {
