@@ -107,7 +107,10 @@ With it the domain is set 0.7 s after the kernel starts, before ttyS2 starts at 
 PMIC (verified on the unit). PMUGRF_SOC_CON0 reads 0x100 afterwards (3.0 V mode, set by register), as before, and both
 times lie before `/init`. Since the switch comes earlier, the backlight comes on while the loader's logo is still on the
 panel, and the logo shows for a moment before the kernel takes the panel over (seen on the unit at power-on; the cause
-is assumed: the backlight's enable line is GPIO1_C2, and the TRM names the GPIO1 pads after this domain).
+is assumed: the backlight's enable line is GPIO1_C2, and the TRM names the GPIO1 pads after this domain). The kernel
+shows no logo of its own: the loader gives it the panel's mode without a pixel clock, so no mode matches ("can't find
+any logo display"). It then gives the logo's 428 KiB back, about 1 s later ("Freeing drm_logo memory: 432K", kernel
+patch 0013; verified on the unit).
 
 ## Image format the stock loader accepts in `recovery`
 
