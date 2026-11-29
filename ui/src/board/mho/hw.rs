@@ -85,9 +85,10 @@ struct Now {
     shown: Vec<Shown>,
     dt: f64,
     n: u32,
-    /// the record's points and the trigger's point in it (0x4050)
+    /// the record's points and the trigger's point in it (0x4050), and that point at horizontal position 0
     depth: u32,
     pre: u32,
+    pre0: u32,
     mask: u32,
     /// every how many points of the record make the frame (`settings::plan_fast`: recorded at 4 GSa/s)
     k: u32,
@@ -129,10 +130,37 @@ impl Now {
             n: p.depth.min(POINTS_MAX),
             depth: p.depth,
             pre: p.pre.min(p.depth),
+            pre0: p.pre.min(p.depth),
             mask: p.mask,
             k,
             peak,
         }
+    }
+
+    /// The board as the snapshot left it: its channel at its scale, its record of `depth` points with the trigger in
+    /// the middle.
+    fn recorded(s: &snapshot::Snapshot, depth: u32) -> Now {
+        Now {
+            shown: vec![Shown { ch: s.channel, scale: s.scale, probe: 1.0, offset: 0.0, gnd: false, gain: 1.0 }],
+            dt: 10.0 * s.timebase / depth as f64,
+            n: depth,
+            depth,
+            pre: depth / 2,
+            pre0: depth / 2,
+            mask: s.fsm_mask(),
+            k: 1,
+            peak: false,
+        }
+    }
+
+    /// The points before and after the trigger (0x4050, 0x4054) for horizontal position `delay` when they differ from
+    /// what the board records now, which then takes them: none in roll, whose record ends at the trigger.
+    fn position(&mut self, delay: f64, roll: bool) -> Option<[(u32, u32); 2]> {
+        let pre = if roll { self.pre0 } else { pre_for(self.pre0, self.depth, self.k as f64 / self.dt, delay) };
+        (pre != self.pre).then(|| {
+            self.pre = pre;
+            [(0x4050, pre), (0x4054, self.depth - pre)]
+        })
     }
 
     /// How long an acquisition may take: `DONE_MS` and twice the record's span (the points before the trigger, the wait
@@ -181,9 +209,6 @@ fn set_text(p: &Plan, k: u32) -> String {
 fn plan_for(st: &Settings, w: &super::Want, fast: bool, roll: bool) -> Result<(Plan, u32), String> {
     let chans: Vec<(usize, f64)> = w.chans.iter().map(|c| (c.ch, c.scale)).collect();
     let (mut p, k) = if roll { (roll_plan(st, &chans, w.tdiv)?, 1) } else { base_plan(st, w, &chans, fast)? };
-    if !roll && w.delay != 0.0 {
-        p.set_pre(pre_for(p.pre, p.depth, p.srate, w.delay));
-    }
     for c in &w.chans {
         let scale = p.scales[c.ch - 1];
         if c.fifty {
@@ -328,16 +353,7 @@ fn run(out: &HwShared) {
     adc_lines(&mut bar, &s, &status);
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
-    let mut now = Now {
-        shown: vec![Shown { ch: s.channel, scale: s.scale, probe: 1.0, offset: 0.0, gnd: false, gain: 1.0 }],
-        dt: 10.0 * s.timebase / depth as f64,
-        n: depth,
-        depth,
-        pre: depth / 2,
-        mask: s.fsm_mask(),
-        k: 1,
-        peak: false,
-    };
+    let mut now = Now::recorded(&s, depth);
     let mut sh = s.shadows();
     if std::path::Path::new(S1000_STOCK).exists() {
         sh.s1000 = snapshot::S1000;
@@ -404,6 +420,12 @@ fn run(out: &HwShared) {
                     }
                 }
                 applied = Some(w.clone());
+            }
+            // the horizontal position on its own: only the two words, between the pre-processing resets (`apply`)
+            if let Some(words) = now.position(w.delay, ring.is_some()) {
+                let (set, clear) = ((0x1000, sh.s1000 | 0x20), (0x1000, sh.s1000 & !0x20));
+                bar.apply(&[set, clear, words[0], words[1], set, clear]);
+                settle = SETTLE;
             }
             if let Some(c) = now.trigger_on(w.trig.ch) {
                 if trig_set != Some((w.trig, c)) {
@@ -943,6 +965,7 @@ mod tests {
             n: 10_000,
             depth: 10_000,
             pre: 5000,
+            pre0: 5000,
             mask: 0xb,
             k: 1,
             peak: false,
@@ -976,6 +999,7 @@ mod tests {
     // crossing farther from the trigger point taken.
     // Break it catches: the horizontal position not moving the trigger in the record, moving it the wrong way, or past
     // the record's ends; the read window off the record's middle or losing the trigger.
+    // A change of the position alone left unwritten.
     #[test]
     fn the_horizontal_position_moves_the_trigger_in_the_record() {
         // 1 M points at 1 GSa/s, 1 ms: 100 us later on screen is 100 000 points fewer before the trigger
@@ -983,7 +1007,8 @@ mod tests {
         assert_eq!(pre_for(500_000, 1_000_000, 1e9, -100e-6), 600_000);
         assert_eq!(pre_for(500_000, 1_000_000, 1e9, 1.0), 0);
         assert_eq!(pre_for(500_000, 1_000_000, 1e9, -1.0), 1_000_000);
-        let mut now = Now { shown: vec![], dt: 1e-9, n: 1_000, depth: 1_000, pre: 200, mask: 1, k: 1, peak: false };
+        let mut now =
+            Now { shown: vec![], dt: 1e-9, n: 1_000, depth: 1_000, pre: 200, pre0: 200, mask: 1, k: 1, peak: false };
         assert_eq!(now.start(), 0);
         (now.depth, now.pre) = (4_000, 2_000);
         assert_eq!(now.start(), 1_500);
@@ -991,6 +1016,14 @@ mod tests {
         assert_eq!(now.start(), 100);
         now.pre = 3_900;
         assert_eq!(now.start(), 2_901);
+        // a change of the position alone writes the two words once, roll none (mho-dev-58 replanned only on a new
+        // time base, issue #248)
+        let mut now =
+            Now { shown: vec![], dt: 1e-9, n: 1_000, depth: 1_000, pre: 500, pre0: 500, mask: 1, k: 1, peak: false };
+        assert_eq!(now.position(0.0, false), None);
+        assert_eq!(now.position(100e-9, false), Some([(0x4050, 400), (0x4054, 600)]));
+        assert_eq!(now.position(100e-9, false), None);
+        assert_eq!(now.position(100e-9, true), Some([(0x4050, 500), (0x4054, 500)]));
     }
 
     #[test]

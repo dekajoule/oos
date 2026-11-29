@@ -574,8 +574,12 @@ acquisitions after a change are dropped while the board settles. From mho-dev-58
 trigger in the record as on the DHO800/DHO900 (trigger.md section 4): 0x4050 is the recorded setting's count less the
 position's points (s times the sample rate; positive shows more after the trigger), within the record, and 0x4054 the
 rest; at position 0 the recorded words stay. Before that the record kept the trigger in its middle and the screen
-moved it sideways, leaving part of the screen empty (an MHO934, mho-dev-57, issue #248). The words are **assumed** to
-mean on the MHO900 what they mean on the DHO800/DHO900; not yet verified on hardware. Frames are volts at the probe tip (the screen's probe ratio).
+moved it sideways, leaving part of the screen empty (an MHO934, mho-dev-57, issue #248). **Seen on the unit** (an
+MHO934, mho-dev-58, issue #248): the position set after the time base left the record centred at 1 ms, 5 ms and
+100 us/div, because only a new time base, channel set, depth or peak detect wrote the words. From mho-dev-59 a change of
+the position alone writes 0x4050 and 0x4054, between the two pulses of the pre-processing reset as with a whole
+setting, and drops the next two acquisitions. The words are **assumed** to mean on the MHO900 what they mean on the
+DHO800/DHO900; not yet verified on hardware. Frames are volts at the probe tip (the screen's probe ratio).
 
 **Seen on the unit** (hp197's MHO98, mho-dev-21, issue #4): the keys set the board on CH1 (the snapshot was CH2):
 every scale from 1 mV/div to 5 V/div showed the probe compensation signal at the same 0 to 0.3 V, and the time bases
