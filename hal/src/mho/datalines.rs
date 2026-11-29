@@ -3,8 +3,8 @@
 
 //! The MHO900's ADC data lines (protocols/mho-acquisition.md, "ADC data lines"): each ADC sends its samples over 28
 //! lines, each with an input delay of 32 taps in the FPGA. This module scans the taps of every line against the ADCs'
-//! test pattern and loads the middle of each line's widest run of passing taps. **Not yet verified on hardware**: the
-//! words are the ones the stock start was seen to use (a trace with `mho-poll`); what a set check bit means, and that
+//! test pattern and loads, for every line of an ADC, the middle of its passing taps in one common window. **Not yet
+//! verified on hardware**: the words are the ones the stock start was seen to use (a trace with `mho-poll`); what a set check bit means, and that
 //! loading the taps ends the far-off samples, are **assumed**. OOS runs it only when the owner asks for it
 //! (`/oos/mho-adc-lines`, ADR 0010).
 
@@ -107,15 +107,58 @@ pub fn passing(grids: &[Grid]) -> Option<bool> {
     }
 }
 
-/// Each line's tap: the middle of its widest bounded run of `pass` of at least `MIN_RUN` taps; `None` for a line
-/// without one (it keeps its delay).
+/// The runs of equal bits in `bits` (taps 0..TAPS): (first tap, length, bit), the ones at the scan's ends included.
+fn runs(bits: &[bool; TAPS]) -> Vec<(usize, usize, bool)> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for t in 1..=TAPS {
+        if t == TAPS || bits[t] != bits[start] {
+            runs.push((start, t - start, bits[start]));
+            start = t;
+        }
+    }
+    runs
+}
+
+fn median(mut v: Vec<usize>) -> Option<usize> {
+    v.sort_unstable();
+    v.get(v.len() / 2).copied()
+}
+
+/// One ADC's common window: the median middle and width of its lines' bounded runs of `pass` of at least `MIN_RUN`
+/// taps; `None` without one.
+pub fn window(grid: &Grid, pass: bool) -> Option<(usize, usize)> {
+    let found: Vec<(usize, usize)> = (0..LINES)
+        .flat_map(|l| bounded_runs(&line_bits(grid, l)))
+        .filter(|&(_, n, b)| b == pass && n >= MIN_RUN)
+        .map(|(s, n, _)| (s + n / 2, n))
+        .collect();
+    Some((median(found.iter().map(|f| f.0).collect())?, median(found.iter().map(|f| f.1).collect())?))
+}
+
+/// Each line's tap, all in the same window of the ADC so that every line takes the same sample: the middle of the
+/// line's run of `pass` that holds the window's middle, else of its nearest such run below it, else above it. A run
+/// cut off by the scan's end counts as `width` wide (its middle may lie on tap 0 or 31); a bounded run narrower than
+/// `MIN_RUN` is no window. A line without a run gets the window's middle. `None` for every line without a window.
 pub fn choose(grid: &Grid, pass: bool) -> [Option<u32>; LINES] {
+    let Some((mid, width)) = window(grid, pass) else { return [None; LINES] };
     std::array::from_fn(|l| {
-        bounded_runs(&line_bits(grid, l))
+        let middle = |(s, n): (usize, usize)| -> usize {
+            match (s == 0, s + n == TAPS) {
+                (true, false) => (s + n).saturating_sub(width - width / 2),
+                (false, true) => (s + width / 2).min(TAPS - 1),
+                _ => s + n / 2,
+            }
+        };
+        let cand: Vec<(usize, usize)> = runs(&line_bits(grid, l))
             .into_iter()
-            .filter(|&(_, n, b)| b == pass && n >= MIN_RUN)
-            .max_by_key(|&(s, n, _)| (n, std::cmp::Reverse(s)))
-            .map(|(s, n, _)| (s + n / 2) as u32)
+            .filter(|&(s, n, b)| b == pass && (n >= MIN_RUN || s == 0 || s + n == TAPS))
+            .map(|(s, n, _)| (s, n))
+            .collect();
+        let holds = cand.iter().find(|&&(s, n)| (s..s + n).contains(&mid));
+        let below = cand.iter().filter(|&&(s, n)| s + n <= mid).max_by_key(|&&(s, _)| s);
+        let above = cand.iter().filter(|&&(s, _)| s > mid).min_by_key(|&&(s, _)| s);
+        Some(holds.or(below).or(above).map_or(mid, |&r| middle(r)) as u32)
     })
 }
 
@@ -178,6 +221,9 @@ pub fn calibrate(
     let taps = [choose(&grids[0], pass.unwrap_or(false)), choose(&grids[1], pass.unwrap_or(false))];
     for (n, lines) in taps.iter().enumerate().filter(|_| pass.is_some()) {
         bus.wr(SELECT, select(base_1014, n));
+        if let Some((mid, _)) = window(&grids[n], pass.unwrap_or(false)) {
+            bus.apply(&load_all(mid as u32));
+        }
         for (l, tap) in lines.iter().enumerate() {
             if let Some(t) = tap {
                 bus.apply(&load_line(l, *t));
@@ -196,8 +242,8 @@ pub fn calibrate(
 mod tests {
     use super::*;
 
-    // Break it catches: a line's tap off its window's middle, a run that touches the scan's end taken as a window, a
-    // narrow run taken, the passing value taken from the wrong side.
+    // Break it catches: a line's tap off its window's middle, a run cut off by the scan's end centred as it is, a narrow
+    // run taken, a line without a run left alone, the passing value taken from the wrong side.
     #[test]
     fn each_line_takes_the_middle_of_its_window() {
         // line 0: clear (passing) from tap 6 to 21 (16 taps), line 1: from 10 to 18 (9), line 2: from 0 to 20 (touches
@@ -225,9 +271,89 @@ mod tests {
         let taps = choose(&g, false);
         assert_eq!(taps[0], Some(14));
         assert_eq!(taps[1], Some(14));
-        assert_eq!(taps[2], None);
-        assert_eq!(taps[3], None);
+        // line 2's run is cut off at tap 0: taken as 16 wide, it ends at tap 20; line 3 has no window and gets the middle
+        assert_eq!(taps[2], Some(13));
+        assert_eq!(taps[3], Some(14));
         assert_eq!(taps[27], Some(14));
+    }
+
+    /// The scan of an MHO934 (issue #248, mho-dev-56), ADC 0 then ADC 1, tap 0 first, '1' a set check bit. On ADC 0 the
+    /// lines 14 to 27 pass where lines 0 to 13 fail, with the changes at the same taps.
+    const MHO934: [&str; 2 * LINES] = [
+        "1111..............111111111111..",
+        "111111.............1111111111111",
+        "11111..............1111111111111",
+        "111111...............11111111111",
+        "111111...............11111111111",
+        "11111...............111111111111",
+        "11111.............11111111111111",
+        "11111..............1111111111111",
+        "1111..............1111111111111.",
+        "11111.............11111111111111",
+        "11111..............111111111111.",
+        "1111.............1111111111111..",
+        "11111.............1111111111111.",
+        "1111..............1111111111111.",
+        ".....1111111111111..............",
+        ".....1111111111111..............",
+        "......1111111111111.............",
+        ".......1111111111111............",
+        ".......111111111111.............",
+        ".....1111111111111.............1",
+        "......1111111111111.............",
+        ".....111111111111..............1",
+        "......1111111111111.............",
+        "......111111111111..............",
+        ".......1111111111111............",
+        "......1111111111111.............",
+        ".....11111111111111.............",
+        "......1111111111111.............",
+        "1111111111..............11111111",
+        "1111111111..............11111111",
+        "111111111111..............111111",
+        "111111111111..............111111",
+        "111111111111..............111111",
+        "11111111111...............111111",
+        "11111111111.............11111111",
+        "111111111..............111111111",
+        "11111111111..............1111111",
+        "11111111111..............1111111",
+        "11111111111..............1111111",
+        "11111111111..............1111111",
+        "1111111111..............11111111",
+        "1111111111..............11111111",
+        "11111111111..............1111111",
+        "11111111111...............111111",
+        "11111111111..............1111111",
+        "1111111111..............11111111",
+        "11111111111..............1111111",
+        "11111111111...............111111",
+        "1111111111..............11111111",
+        "1111111111.............111111111",
+        "11111111111.............11111111",
+        "11111111111.............11111111",
+        "11111111111.............11111111",
+        "1111111111..............11111111",
+        "1111111111..............11111111",
+        "1111111111..............11111111",
+    ];
+
+    fn grid(rows: &[&str]) -> Grid {
+        std::array::from_fn(|t| (0..LINES).fold(0, |w, l| w | ((rows[l].as_bytes()[t] == b'1') as u32) << l))
+    }
+
+    // Break it catches (dev-56 on that unit): lines 14 to 27 of ADC 0 left at the scan's last tap or put in the window
+    // after the one of lines 0 to 13, so a sample's bits come from two samples.
+    #[test]
+    fn every_line_of_an_adc_takes_the_same_window() {
+        let g = [grid(&MHO934[..LINES]), grid(&MHO934[LINES..])];
+        assert_eq!(passing(&g), Some(false));
+        assert_eq!(window(&g[0], false), Some((12, 14)));
+        let a = choose(&g[0], false);
+        assert!(a[..14].iter().all(|t| matches!(t, Some(10..=13))), "{a:?}");
+        assert!(a[14..].iter().all(|&t| t == Some(0)), "{a:?}");
+        let b = choose(&g[1], false);
+        assert!(b.iter().all(|t| matches!(t, Some(16..=19))), "{b:?}");
     }
 
     // Break it catches: the group bit or the one-hot mask of a line wrong, the load not ended, the ADC select field or

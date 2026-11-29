@@ -180,10 +180,23 @@ samples far off the signal, down to the bottom of the screen at a low level and 
 
 From mho-dev-56 on, a file `/oos/mho-adc-lines` makes OOS calibrate the lines once at the start of the acquisition
 (`hal/src/mho/datalines.rs`): with the test pattern on, it loads each tap 0 to 31 into every line of an ADC, latches the
-check and reads the 28 bits; the bit of most runs of at least 9 equal taps bounded by a change on both sides is taken
-as the passing one, and each line gets the middle of its widest such run of it (a line without one keeps its delay).
-Then the ADC mode register and 0x1014 go back to the recording's values. The log holds every line's 32 bits and its
-tap. Not yet verified on hardware.
+check and reads the 28 bits. Then the ADC mode register and 0x1014 go back to the recording's values. The log holds
+every line's 32 bits and its tap.
+
+**Seen on the unit** (an MHO934, mho-dev-56, issue #248): every line shows bounded runs of 12 to 15 equal bits, the changes of
+all lines of an ADC within five taps of each other (ADC 0 at taps 4 to 7 and 17 to 21, ADC 1 at 9 to 12 and 23 to 26).
+On ADC 0 the lines 14 to 27 show the opposite bits of lines 0 to 13 at the same taps. With lines 0 to 13 of ADC 0 in
+their run of clear bits around tap 12 and lines 14 to 27 at tap 31 (dev-56), the trace broke up at every level, worse
+than without the calibration: **assumed**, a run is one sample, and a line in another run than the rest of its ADC
+mixes the bits of two samples. Without the calibration the trace broke up only where the signal sat at the middle of
+the ADC's range, where every bit of a sample changes at once.
+
+From mho-dev-57 on, the clear bit is taken as passing when it forms most of the runs of at least 9 taps bounded by a
+change on both sides. Each ADC gets one window: the median middle and width of those runs. Every line of the ADC takes
+its run that holds the window's middle, else its nearest run below, else above; a run cut off by tap 0 or 31 is taken
+as wide as the window (so its middle may be tap 0 or 31). Before the lines' own taps, the window's middle is loaded
+into all lines. On the MHO934's scan this gives taps 10 to 13 for lines 0 to 13 of ADC 0, tap 0 for its lines 14 to
+27, and 16 to 19 for ADC 1. Not yet verified on hardware.
 
 ## 5. Read-out and sample format
 
