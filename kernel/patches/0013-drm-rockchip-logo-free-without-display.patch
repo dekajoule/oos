@@ -1,0 +1,45 @@
+From: MJ <rhlabs@proton.me>
+Subject: drm/rockchip: logo: free the loader memory when no route shows the logo
+
+init_loader_memory() reserves the boot loader's logo memory in the
+driver's IOVA space, maps it and takes one reference for
+rockchip_drm_show_logo(); every logo framebuffer takes one more and
+drops it when it is destroyed. rockchip_free_loader_memory() drops one
+and gives the memory back when the last one is gone.
+
+Only the success path drops the reference of rockchip_drm_show_logo().
+When no route can show the logo ("can't find any logo display"), the
+count never reaches zero: the reservation stays in the drm_mm, the
+pages are never returned, and unbinding the display (a kexec restart
+does) warns in drm_mm_takedown() about a memory manager that is not
+clean.
+
+Drop that reference on this exit. Every route that had a logo
+framebuffer was put on the unset list, and as none is used, the loop
+over that list has closed its CRTC, so nothing scans the memory out
+any more. The memory is given back when the last logo framebuffer is
+destroyed. The other error exits stay as they are: they come before
+the CRTCs are closed.
+
+Signed-off-by: MJ <rhlabs@proton.me>
+---
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_logo.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_logo.c
+@@ -1249,6 +1249,17 @@
+ 
+ 	if (list_empty(&mode_set_list)) {
+ 		dev_warn(drm_dev->dev, "can't find any logo display\n");
++		/*
++		 * No route shows the logo, and the loop above has closed the
++		 * CRTC of every route that had a logo framebuffer, so nothing
++		 * scans the loader memory out any more. Drop the reference
++		 * init_loader_memory() took for this function; the logo
++		 * framebuffers drop theirs when they are destroyed, and the
++		 * last one gives the memory back. Without this the
++		 * reservation stays in the drm_mm until unbind, which then
++		 * warns in drm_mm_takedown().
++		 */
++		rockchip_free_loader_memory(drm_dev);
+ 		ret = -ENXIO;
+ 		goto err_free_state;
+ 	}
