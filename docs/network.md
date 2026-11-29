@@ -500,7 +500,10 @@ router advertisements (RDNSS, RFC 8106; `rdnss.rs`), so names resolve on a netwo
 advertisement and passes its RDNSS option to oos-ui over netlink; oos-ui keeps each server for its lifetime (0 ends it
 at once), at most 8, and a link-local one with its interface (`fe80::1%eth0`). The resolver reads the first three
 lines. At its start oos-ui sends one router solicitation on each interface with IPv6, because it does not see an
-advertisement that came before it. `udhcpc.script` keeps the IPv6 lines when a lease writes the file. There is no
+advertisement that came before it. `udhcpc.script` keeps the IPv6 lines when a lease writes the file, and writes the
+lease's lines to `/tmp/oos-dhcp-dns` as well. oos-ui builds the file from that and its own servers, not from the file
+itself, so when the two writes cross, its next poll (a second later) puts it right. A server whose lifetime ended frees
+its place before new ones are taken. There is no
 DHCPv6 and no static IPv6 address: a network that hands out addresses only by DHCPv6 leaves the scope with its
 link-local address.
 

@@ -872,7 +872,7 @@ impl Device {
             eth_t0,
             rdnss: (scope && net6::enabled())
                 .then(|| {
-                    oos_system::rdnss::Listener::open(oos_system::rdnss::RESOLV)
+                    oos_system::rdnss::Listener::open(oos_system::rdnss::RESOLV, oos_system::rdnss::LEASE)
                         .map_err(|e| eprintln!("oos-ui: RDNSS: {}", e))
                         .ok()
                 })

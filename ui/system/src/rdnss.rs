@@ -7,6 +7,10 @@
 //! keeps those of option 25 until their lifetime ends, and `resolv` puts them into `/etc/resolv.conf` after the lines
 //! of the IPv4 lease, which `udhcpc.script` keeps the IPv6 lines of. There is no DHCPv6.
 //!
+//! Two writers share the file: `udhcpc.script` and `Listener::poll`, each with a write and a rename. The lease's lines
+//! also stand in `LEASE`, which only the script writes, so a poll builds the file from the two sources it owns or
+//! reads, not from the file: when the two writes cross, the next poll (a second later) writes it right again.
+//!
 //! An advertisement that came before oos-ui started is not passed again: at its start `Listener` sends one router
 //! solicitation on each interface with IPv6, and the router's answer brings the servers.
 
@@ -14,6 +18,8 @@ use std::net::Ipv6Addr;
 
 /// The file the resolver of the C library reads at each lookup.
 pub const RESOLV: &str = "/etc/resolv.conf";
+/// The lines of the IPv4 lease, written by `udhcpc.script` with `RESOLV`; none before the first lease.
+pub const LEASE: &str = "/tmp/oos-dhcp-dns";
 /// RDNSS servers kept at most: the resolver takes the first three lines, an advertisement may hold more.
 pub const MAX: usize = 8;
 
@@ -36,6 +42,8 @@ impl Servers {
     /// The options of one router advertisement that arrived on interface `ifindex` at `now`: each RDNSS option sets the
     /// lifetime of its servers, 0 removes them (RFC 8106 5.1). An option that does not parse ends the walk.
     pub fn take(&mut self, now: f64, ifindex: u32, mut opts: &[u8]) {
+        // a server whose lifetime ended holds no place of the MAX a new one needs
+        self.0.retain(|s| s.until > now);
         while opts.len() >= 8 {
             let len = opts[1] as usize * 8;
             if len == 0 || len > opts.len() {
@@ -86,11 +94,11 @@ impl Servers {
     }
 }
 
-/// `old`, the text of `RESOLV`, with its IPv6 `nameserver` lines replaced by `servers`, after the other lines: the
-/// servers of the IPv4 lease stay first.
-pub fn resolv(old: &str, servers: &[String]) -> String {
+/// The text of `RESOLV`: the lines of the IPv4 lease first, then `servers`. The lease's lines are those of `lease`
+/// (the text of `LEASE`) when there is one, else the lines of `old`, the text of `RESOLV`, without its IPv6 servers.
+pub fn resolv(old: &str, lease: Option<&str>, servers: &[String]) -> String {
     let mut out = String::new();
-    for l in old.lines().filter(|l| !is_v6_server(l)) {
+    for l in lease.unwrap_or(old).lines().filter(|l| !is_v6_server(l)) {
         out.push_str(l);
         out.push('\n');
     }
@@ -148,15 +156,16 @@ const AF_INET6: i32 = 10;
 pub struct Listener {
     sock: std::net::UdpSocket,
     servers: Servers,
-    /// `RESOLV`, another file in a test
+    /// `RESOLV` and `LEASE`, other files in a test
     resolv: std::path::PathBuf,
+    lease: std::path::PathBuf,
 }
 
 #[cfg(target_os = "linux")]
 impl Listener {
     /// Joins the netlink group and asks the routers on each interface with IPv6 for an advertisement; `resolv` is the
-    /// file it keeps the servers in (`RESOLV`).
-    pub fn open(resolv: &str) -> std::io::Result<Listener> {
+    /// file it keeps the servers in (`RESOLV`), `lease` the one with the lines of the IPv4 lease (`LEASE`).
+    pub fn open(resolv: &str, lease: &str) -> std::io::Result<Listener> {
         use crate::system::{set_socket_option, socket};
         // linux/netlink.h
         const NETLINK_ROUTE: i32 = 0;
@@ -168,7 +177,7 @@ impl Listener {
         sock.send(&[16, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?;
         sock.set_nonblocking(true)?;
         solicit();
-        Ok(Listener { sock, servers: Servers::default(), resolv: resolv.into() })
+        Ok(Listener { sock, servers: Servers::default(), resolv: resolv.into(), lease: lease.into() })
     }
 
     /// Takes what arrived, without waiting, drops the servers whose lifetime ended by `now` (seconds of a monotonic
@@ -193,7 +202,8 @@ impl Listener {
         let ifs = crate::ifaddrs::list();
         let servers = self.servers.live(now, |i| ifs.iter().find(|e| e.index == i).map(|e| e.name.clone()));
         let old = std::fs::read_to_string(&self.resolv).unwrap_or_default();
-        let new = resolv(&old, &servers);
+        let lease = std::fs::read_to_string(&self.lease).ok();
+        let new = resolv(&old, lease.as_deref(), &servers);
         if new == old {
             return;
         }
@@ -311,10 +321,31 @@ mod tests {
     fn resolv_keeps_the_ipv4_lines_first_and_replaces_the_ipv6_ones() {
         let old = "nameserver 192.0.2.53\nsearch lan\nnameserver 2001:db8::99\nnameserver 192.0.2.54\n";
         let want = "nameserver 192.0.2.53\nsearch lan\nnameserver 192.0.2.54\nnameserver 2001:db8::53\n";
-        assert_eq!(resolv(old, &["2001:db8::53".to_string()]), want);
-        assert_eq!(resolv(want, &["2001:db8::53".to_string()]), want, "unchanged: nothing to write");
-        assert_eq!(resolv(old, &[]), "nameserver 192.0.2.53\nsearch lan\nnameserver 192.0.2.54\n");
-        assert_eq!(resolv("", &["fe80::1%eth0".to_string()]), "nameserver fe80::1%eth0\n");
+        assert_eq!(resolv(old, None, &["2001:db8::53".to_string()]), want);
+        assert_eq!(resolv(want, None, &["2001:db8::53".to_string()]), want, "unchanged: nothing to write");
+        assert_eq!(resolv(old, None, &[]), "nameserver 192.0.2.53\nsearch lan\nnameserver 192.0.2.54\n");
+        assert_eq!(resolv("", None, &["fe80::1%eth0".to_string()]), "nameserver fe80::1%eth0\n");
+    }
+
+    // Break it catches: a poll that wrote the file from an old read while the DHCP script wrote a newer lease (the
+    // two writes crossed) keeping the stale IPv4 servers for good.
+    #[test]
+    fn the_lease_file_puts_back_what_a_crossed_write_lost() {
+        let stale = "nameserver 192.0.2.53\nnameserver 2001:db8::53\n";
+        let lease = "nameserver 192.0.2.54\n";
+        let six = ["2001:db8::53".to_string()];
+        assert_eq!(resolv(stale, Some(lease), &six), "nameserver 192.0.2.54\nnameserver 2001:db8::53\n");
+        assert_eq!(resolv("", Some(lease), &[]), lease, "a file the lease lost comes back whole");
+    }
+
+    // Break it catches: expired servers counted against MAX, so a full list drops the servers that replace them.
+    #[test]
+    fn expired_servers_make_room_for_new_ones() {
+        let mut s = Servers::default();
+        let old: Vec<Ipv6Addr> = (1..=MAX as u16).map(|i| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)).collect();
+        s.take(0.0, 2, &rdnss(60, &old));
+        s.take(60.0, 2, &rdnss(60, &[a("2001:db8::99")]));
+        assert_eq!(s.live(60.0, no_name), ["2001:db8::99"]);
     }
 
     // Break it catches: a message of another kind or family taken, the second message of a datagram lost.
@@ -350,7 +381,8 @@ mod tests {
         std::fs::create_dir_all(&*dir).unwrap();
         let file = dir.join("resolv.conf");
         std::fs::write(&file, "nameserver 192.0.2.53\n").unwrap();
-        let mut l = Listener::open(file.to_str().unwrap()).unwrap();
+        let lease = dir.join("lease");
+        let mut l = Listener::open(file.to_str().unwrap(), lease.to_str().unwrap()).unwrap();
         let s = std::net::UdpSocket::from(socket(libc::AF_INET6, libc::SOCK_RAW, libc::IPPROTO_ICMPV6).unwrap());
         set_socket_option(&s, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS, 255).unwrap();
         let to = std::net::SocketAddrV6::new(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 0, 0, index);

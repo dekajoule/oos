@@ -10,6 +10,8 @@ ntpf=/tmp/oos-dhcp-ntp.$interface
 # the POSIX time zone of the lease (DHCP option 100, RFC 4833, asked for with `-O tzstr`) for `tz = dhcp`; written as
 # it came, never run: oos-ui takes it only when it is a valid zone (sysconf::tz_of)
 tzf=/tmp/oos-dhcp-tz.$interface
+# the lines of the lease's name servers (rdnss.rs: LEASE); one file, as /etc/resolv.conf is one
+leasef=/tmp/oos-dhcp-dns
 case "$1" in
 deconfig)
 	[ "$interface" = wlan0 ] && ip -4 addr flush dev "$interface"
@@ -33,8 +35,11 @@ bound|renew)
 	ip -4 addr flush dev "$interface"
 	ip addr add "$ip/${mask:-24}" dev "$interface"
 	[ -n "$router" ] && ip route add default via ${router%% *} dev "$interface" $metric
-	# the lease's name servers first; the IPv6 ones oos-ui took from router advertisements stay after them (rdnss.rs)
+	# the lease's name servers first; the IPv6 ones oos-ui took from router advertisements stay after them. The lease's
+	# lines also go to $leasef, which oos-ui builds the file from, so a write of its that crosses this one is put
+	# right at its next poll (rdnss.rs). /etc/resolv.conf is written in place: it may be a mount point (a container)
+	for d in $dns; do echo "nameserver $d"; done > "$leasef.new" && mv "$leasef.new" "$leasef"
 	v6=$(grep '^nameserver .*:' /etc/resolv.conf 2>/dev/null)
-	{ for d in $dns; do echo "nameserver $d"; done; [ -z "$v6" ] || echo "$v6"; } > /etc/resolv.conf
+	{ cat "$leasef"; [ -z "$v6" ] || echo "$v6"; } > /etc/resolv.conf
 	;;
 esac
