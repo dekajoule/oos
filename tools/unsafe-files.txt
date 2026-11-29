@@ -10,9 +10,9 @@ hal/src/update/card.rs
 hal/src/update/kexec.rs
 hal/tests/alloc_batch.rs
 ui/remote/src/announce.rs
+ui/src/board/dho/kernels.rs
 ui/src/drawpipe.rs
 ui/src/drm.rs
-ui/src/fastdraw.rs
 ui/src/gpu.rs
 ui/src/input.rs
 ui/src/soak.rs
