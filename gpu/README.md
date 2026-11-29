@@ -55,6 +55,14 @@ The helper's GPU time per frame there: the panel 8 to 10 ms, the monitor 12 to 1
 - **Two sets of textures**: the panel's frames and the monitor's keep their own layers, maps and indices in the
   helper (`set` in the frame), so each uploads only the rows that changed since its own last frame. Mirror takes the
   panel's set (`reuse`).
+- **Linear map textures**: Panfrost stores a sampled texture tiled, so every upload of a band of rows is tiled on
+  the CPU. A texture written whole often enough moves to linear storage for good (Mesa's rule for streaming
+  textures, `LAYOUT_CONVERT_THRESHOLD` = 8 in `pan_resource.h`); band uploads do not count toward it. The helper
+  therefore writes the first eight uploads of every texture whole (`WHOLE_UPLOADS` in `gpu/oos-gpu.c`), and after
+  that a band upload is a plain copy. Measured on a DHO924S (2026-11-29, four channels, a 1 MHz square, Normal,
+  minimum persistence, 500 ns/div and 1 us/div, three runs): the helper's upload went from 12 to 24 ms a frame to
+  1.7 to 2.0 ms, the GPU time of a panel picture from 22 to 47 ms to 10.6 to 12.2 ms, and the pictures a second
+  from 23 to 33 to 32.1 to 32.6. The first picture after a texture is made costs one full upload more, eight times.
 - **oos-gpu** (`gpu/oos-gpu.c`): a separate process, because oos-ui is one static musl binary and Mesa needs glibc.
   It draws each layer from its commands into a texture: one indexed draw, two triangles per command (Panfrost on
   this Mali took 14 us per instance of an instanced draw, 30 ms for one layer). A layer whose commands and images
@@ -109,6 +117,10 @@ every test passed. Two checks since:
   0.76).
 
 ## Known limits
+
+- The fast map uploads rely on Panfrost's rule that moves a texture written whole eight times to linear storage
+  (Mesa 26.0.8, "Linear map textures" above). A Mesa without that rule makes the uploads slow again; the pictures
+  stay the same.
 
 - The GPU and the VPU are switched on by the device tree of 0.1.8; 0.1.7 has the code and draws on the CPU. 0.1.7
   starts the update to 0.1.8 by kexec with the new tree (docs/update.md, "Another device tree"); 0.1.6 cannot, so it
