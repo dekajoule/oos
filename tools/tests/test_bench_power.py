@@ -102,6 +102,16 @@ class BenchPower(unittest.TestCase):
         self.assertEqual(self.run_tool("cycle", "--wait", "x")[0], 2)
         self.assertEqual(self.run_tool("reboot")[0], 2)
 
+    def test_the_scope_has_what_the_lock_runs(self):
+        # the lock is taken by a command the tool sends over SSH, which tools/busybox-applets.py does not see: the
+        # image's busybox must have each applet of it (rootfs/busybox.applets, a `-name` line is left out)
+        tool = (ROOT / "tools" / "bench-power.sh").read_text()
+        lines = (ROOT / "rootfs" / "busybox.applets").read_text().splitlines()
+        applets = {line for line in lines if line and not line.startswith(("#", "-"))}
+        for name in ("flock", "pidof", "sleep"):
+            self.assertIn(f"{name} ", tool, f"the lock command no longer runs {name}: update this test")
+            self.assertTrue(name in applets, f"the scope's busybox has no {name}, the lock command cannot run")
+
 
 if __name__ == "__main__":
     unittest.main()

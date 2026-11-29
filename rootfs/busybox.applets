@@ -108,7 +108,7 @@ findfs
 -flash_lock
 -flash_unlock
 -flashcp
--flock
+flock
 fold
 free
 freeramdisk
