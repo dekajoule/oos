@@ -1,4 +1,4 @@
-# ADR 0089: The start identifies the FPGA image before it writes to it, and falls back to the stock image once
+# ADR 0090: The start identifies the FPGA image before it writes to it, and falls back to the stock image once
 
 - Status: proposed
 - Date: 2026-11-29
