@@ -116,6 +116,31 @@ class BoardEthernet(unittest.TestCase):
             (d / "address").unlink()
             self.assertNotEqual(self.run_board(d).returncode, 0, "no eth0")
 
+    def kernel(self, d):
+        """A modprobe that acts like the kernel: a loaded module stays loaded when its probe fails, loading it again
+        does nothing, and only `-r` takes it out. A probe with `macaddr` fails (no eth0) while the file `bad` exists."""
+        (d / "modprobe").write_text(
+            '#!/bin/sh\nd=$(dirname "$0")\necho "$*" >> "$d/calls"\n'
+            'if [ "$1" = -r ]; then [ -e "$d/loaded" ] || exit 1; rm -f "$d/loaded" "$d/address"; exit 0; fi\n'
+            '[ -e "$d/loaded" ] && exit 0\ntouch "$d/loaded"\n'
+            'case "$*" in *macaddr=*) [ -e "$d/bad" ] && exit 0;; esac\n'
+            f'echo {BEFORE} > "$d/address"\n'
+            'case "$*" in *macaddr=*) echo "${2#macaddr=}" | tr A-F a-f > "$d/address";; esac\nexit 0\n')
+        (d / "modprobe").chmod(0o755)
+
+    # Break it catches: the fallback without an address loading nothing because the module of the failed probe is
+    # still loaded, so the scope starts without eth0.
+    def test_after_a_failed_probe_the_fallback_loads_the_driver_again(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            self.kernel(d)
+            (d / "bad").touch()
+            self.assertNotEqual(self.run_board(d, MAC).returncode, 0, "the probe with the address failed")
+            r = self.run_board(d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((d / "address").read_text(), BEFORE + "\n", "eth0 with the driver's own address")
+            self.assertEqual((d / "calls").read_text().splitlines()[-2:], ["-r dwmac-rockchip", "dwmac-rockchip"])
+
     def test_a_driver_that_does_not_load_fails(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)
