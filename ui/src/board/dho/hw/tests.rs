@@ -641,7 +641,7 @@ fn a_slow_edge_before_the_trigger_point_is_at_it() {
 // held a frame of the auto timeout and the triggered one, which lay 20 mV below the level and needed about 40,000
 // samples to come up from the edge of the hysteresis band: the slow edge of #580 was not armed within its span, both
 // frames were left out, and the scope sat in WAIT with no record. At 0.2 ms/div (31.25 MSa/s) the crossing lies past
-// the span too. Breaks it catches: such a frame left out; the other
+// the span too. Breaks it catches: such a frame left out, with the rising, falling or either slope; the other
 // slope, a flat level, a crossing outside the span and the steps of issue #5 kept.
 #[test]
 fn a_slope_slower_than_the_hysteresis_span_is_at_the_trigger_point() {
@@ -667,6 +667,10 @@ fn a_slope_slower_than_the_hysteresis_span_is_at_the_trigger_point() {
     assert_eq!(edge_check(&sine(late, -1.0), &s), Edge::Off);
     let falling = Settings { slope: oos_hal::dho::tpu::Slope::Falling, ..s.clone() };
     assert_eq!(edge_check(&sine(late, -1.0), &falling), Edge::At);
+    // either slope: the slow rise and the slow fall are both at the trigger point
+    let either = Settings { slope: oos_hal::dho::tpu::Slope::Either, ..s.clone() };
+    assert_eq!(edge_check(&sine(late, 1.0), &either), Edge::At);
+    assert_eq!(edge_check(&sine(late, -1.0), &either), Edge::At);
     // a crossing far past the span: the signal is below the band at the trigger point, no edge here
     assert_eq!(edge_check(&sine(pre as f32 + 120_000.0, 1.0), &s), Edge::Off);
     // 0.2 ms/div (31.25 MSa/s): the same sine, its crossing past the span
@@ -681,6 +685,7 @@ fn a_slope_slower_than_the_hysteresis_span_is_at_the_trigger_point() {
     let mut flat = Frame { pre, ..Frame::default() };
     flat.ch[0] = (0..100_000).map(|i| 0.004 * amp * (((i * 7919) % 13) as f32 / 6.0 - 1.0)).collect();
     assert_eq!(edge_check(&flat, &s), Edge::Off);
+    assert_eq!(edge_check(&flat, &either), Edge::Off);
     // issue #5: a full step inside the span is off, as before
     let mut step = Frame { pre, ..Frame::default() };
     step.ch[0] = (0..100_000).map(|i| if i >= pre - 3000 { amp } else { -amp }).collect();

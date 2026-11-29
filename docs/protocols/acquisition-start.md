@@ -398,8 +398,10 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     times the hysteresis of the level, and the mean of their last quarter lies past that of their first quarter in
     the trigger's direction by a fiftieth of that band (`hw::plan::slow_slope`). The crossing itself may lie past the
     span. With that, 4.9 to 5.1 Hz at 0.2 and 0.5 ms/div took 5 records a second (Triggered); the frame of the
-    auto timeout is still left out. A frame of issue #5 has a full step in the span, the other slope moves the other
-    way, and a flat signal does not move.
+    auto timeout, at about −0.6 V and outside the band, is still left out. A frame of the timeout that lies in the
+    band and moves in the trigger's direction cannot be told from a triggered one and is kept; in Auto it is drawn as
+    any frame of the timeout is (`drawpipe::refine_edge`). A frame of issue #5 has a full step in the span, the other
+    slope moves the other way, and a flat signal does not move.
   - On the unit, every frame found was frame 1, and each was left out:
     - standard path (the frames path, removed since: ADR 0059): 22 in 270,000 frames;
     - batch path: 85 in 300,000 frames, none of them reaching a deposit worker.
