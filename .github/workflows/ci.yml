@@ -8,7 +8,8 @@
 # comparison a push to main keeps in the cache (job sums), and so is job scope (job scope-sums).
 #
 # A pull request that only changes documents or host tools runs the jobs `parts` and `files` and skips the rest. One
-# that changes the GPU helper (gpu/) runs the job `gpu`: the helper built and its pictures compared with the CPU's.
+# that changes the GPU helper (gpu/), what oos-ui sends it, the scripts of ui/tests or a kernel (ADR 0083) runs the job
+# `gpu`: the helper built, its pictures compared with the CPU's, and the arm64 kernels tested against their reference.
 #
 # What keeps the workflow itself safe: the token can only read; an action is named by the commit it was reviewed at
 # (the release in the comment), not by a tag that can be moved; the checkout leaves no credentials behind for later
@@ -145,8 +146,8 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: line-tables-only
         run: tools/check.sh $LAYERS
   # The GPU helper: built in an arm64 container with Mesa's software renderer, and every script of ui/tests drawn by it
-  # and by the CPU, compared (gpu/test-host.sh). On an arm64 runner, so the container runs natively. A missing tool
-  # (Docker, the Rust target) fails the job; it does not skip.
+  # and by the CPU, compared (gpu/test-host.sh). On an arm64 runner, so the container runs natively, and the only job
+  # where the NEON kernels run. A missing tool (Docker, the Rust target) fails the job; it does not skip.
   gpu:
     needs: parts
     if: needs.parts.outputs.gpu == 'true'
@@ -162,6 +163,10 @@ jobs:
         run: cargo build --release --target aarch64-unknown-linux-musl
       - name: The helper's pictures against the CPU's (gpu/test-host.sh)
         run: gpu/test-host.sh
+      # on x86-64 the kernels of a family are the reference itself: only here does their test compare the NEON code
+      - name: The arm64 kernels against their reference (ADR 0083)
+        working-directory: ui
+        run: cargo test --locked --bin oos-ui kernels
   # The one required check: every enforced layer passed, or was skipped for a pull request of documents only.
   test:
     # parts too: if it failed, `check` is skipped, and a skipped job alone must not let `test` pass
