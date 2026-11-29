@@ -11,6 +11,9 @@
 #                                                only proven on a unit inside a crate, and nothing of the image
 #                                                (boot/, kernel/, rootfs/), so equal programs can stand for a run on
 #                                                a unit (tools/scope-binaries.sh, ADR 0041)
+#   gpu=true|false                               whether the job `gpu` runs: the change touches the GPU helper (gpu/)
+#                                                or how the checks run; it builds the helper and compares its pictures
+#                                                with the CPU's (gpu/test-host.sh)
 #   families=NAME ...                            the board families the job `check` builds for (OOS_FAMILIES of
 #                                                tools/check.sh, ADR 0067): those whose own folders the change
 #                                                touches when it touches nothing else that is built, else every
@@ -33,10 +36,10 @@ case ${1:-} in
 '') ;;
 *) echo "usage: $0 [--all] < changed-file-names" >&2; exit 2 ;;
 esac
-hal=0 haltests=0 dsp=0 ui=0 fpgad=0 rust=0 compare=0 unitpath=0 image=0
+hal=0 haltests=0 dsp=0 ui=0 fpgad=0 rust=0 compare=0 unitpath=0 image=0 gpu=0
 # the families named by the folders of one family the change touches; neutral=1 for any other file that is built
 own= neutral=0
-[ $all = 0 ] || { hal=1 dsp=1 ui=1 fpgad=1 neutral=1; }
+[ $all = 0 ] || { hal=1 dsp=1 ui=1 fpgad=1 neutral=1 gpu=1; }
 if [ $all = 0 ]; then
 	while IFS= read -r f; do
 		mine=
@@ -56,6 +59,9 @@ if [ $all = 0 ]; then
 		boot/* | kernel/* | rootfs/*) image=1 ;;
 		esac
 		case $f in
+		gpu/* | .github/workflows/ci.yml | tools/ci-parts.sh | tools/lib/docker.sh) gpu=1 ;;
+		esac
+		case $f in
 		'') ;;
 		.github/workflows/ci.yml | tools/check.sh | tools/ci-parts.sh | rustfmt.toml)
 			hal=1 dsp=1 ui=1 fpgad=1 ;;
@@ -66,8 +72,8 @@ if [ $all = 0 ]; then
 		ui/*) ui=1 ;;
 		fpgad/*) fpgad=1 ;;
 		tools/compare-base.sh | tools/plan-matrix.sh | tools/board/*/plan-matrix.sh | tools/code-size.py) compare=1 ;;
-		# no code of the host checks: documents, the image, the GPU helper (built and tried in the weekly run), the
-		# other workflows, the host tools (their tests and syntax run in the job files)
+		# no code of the host checks: documents, the image, the GPU helper (its own job `gpu`), the other workflows,
+		# the host tools (their tests and syntax run in the job files)
 		*.md | docs/* | wiki/* | boot/* | kernel/* | gpu/* | .github/* | tools/* | LICENSE | THIRD-PARTY-LICENSES.md | \
 			.gitignore | .gitattributes) ;;
 		*) hal=1 dsp=1 ui=1 fpgad=1 ;;
@@ -104,3 +110,4 @@ done
 echo "families=${families# }"
 [ $compare = 1 ] && echo compare=true || echo compare=false
 [ $unitpath = 1 ] && [ $image = 0 ] && echo scope=true || echo scope=false
+[ $gpu = 1 ] && echo gpu=true || echo gpu=false
