@@ -17,8 +17,8 @@ stock survey of a DHO924S. The probe of one MHO98 (the same firmware and hardwar
 tree, I2C devices, GPIO use, partitions and drivers are the MHO954's; only the licence files under `/rigol/data`
 differ. The probe of one MHO934 (GitHub issue #248) shows the same again.
 
-The work on the MHO900's acquisition happens on the branch `oos-mho`, not on main, and its test builds are the
-pre-releases `mho-dev-N`. Pull requests for the MHO900 go against `oos-mho`.
+The work on the MHO900 happens on the branch `oos-mho`, not on main, and its test builds are the pre-releases
+`mho-dev-N`. Pull requests for the MHO900 go against `oos-mho` ("Working on the MHO900" below).
 
 ## What the MHO900 shares with the DHO800/DHO900
 
@@ -123,6 +123,26 @@ It writes `/oos/mho-report-<date>.txt` (and a copy on a USB stick in the front p
 (`/oos/mho-start.txt`), the screen's log, the fan and temperatures, and the lines of the generator, counter, logic
 analyser, roll, depth, peak detect and 50 ohm. Lines with a MAC address, a network address or the word "serial" are
 left out, so the file can be attached to the GitHub issue as it is: `scp root@<scope>:/oos/mho-report-*.txt .`.
+
+## Working on the MHO900
+
+The MHO900 is not part of main and not part of the release builds yet: its code lives on the branch `oos-mho`, which
+takes main in by merges, so a change of main reaches it and the MHO900 builds stay on main's state. To work on it:
+
+1. Fork the repository and start a branch from `oos-mho` (not from main).
+2. Change, then run `tools/check.sh` (it builds the MHO900 as well) and `tools/privacy-scan.py`. Build an image for
+   a unit as in "Build" below.
+3. Open the pull request against `oos-mho`. CI runs the same checks as for main. The maintainer reviews and merges;
+   it is squashed into one commit, and the next `mho-dev-N` carries it.
+
+The ground rules are main's ([CONTRIBUTING.md](../CONTRIBUTING.md), [AGENTS.md](../AGENTS.md)). Three matter most
+here: a hardware fact states how it is known (verified on the unit, assumed, not yet verified on hardware; ADR 0015),
+it is written into this page or [protocols/mho-acquisition.md](protocols/mho-acquisition.md) as behaviour at the
+scope's interfaces before the code uses it (ADR 0030), and nothing of the stock firmware comes into the tree or the
+texts around it: no files, code or data of it, also not as a recording or a table (ADR 0013). A function that has
+not run on a unit stays off by default (ADR 0010); a file under `/oos` that switches it on is the usual way, as
+`/oos/mho-adc-lines` does. Test results from units go into GitHub issue #248 or #4, with `oos-mho-report`'s file
+("Reporting back").
 
 ## Build
 
