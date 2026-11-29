@@ -69,7 +69,8 @@ pub struct Network {
     pub eth_link: bool,
     /// one more autonegotiation for a link at 10 Mbit/s; the main loop drives it (ethlink.rs)
     pub eth: crate::ethlink::Retry,
-    /// a WLAN stick is plugged in (its interface exists)
+    /// a WLAN stick is plugged in (its interface exists), read every 2 s by `usb_poll`; the page reads it too, so a
+    /// test never sees the WLAN of the computer it runs on
     pub(super) wlan_stick: bool,
 }
 
@@ -253,7 +254,7 @@ impl Ui {
     fn wlan_blocked(&self) -> Option<&'static str> {
         if self.wlan.busy.is_some() {
             Some("WLAN is busy")
-        } else if !self.wlan.link.stick && !stick_there() {
+        } else if !self.wlan.link.stick && !self.net.wlan_stick {
             Some("No WLAN stick in the front USB port")
         } else {
             None
@@ -1250,6 +1251,15 @@ mod tests {
         let l = ui.wlan_lines();
         assert_eq!(l[1], "Connected to Labor");
         assert!(l.iter().any(|x| x.contains("10.0.0.7")) && l.iter().any(|x| x.contains("-55 dBm")));
+    }
+
+    /// The page takes the stick from the look of the top bar, not from the computer the test runs on (#661).
+    #[test]
+    fn a_stick_seen_by_the_look_is_not_blocked() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        assert_eq!(ui.wlan_blocked(), Some("No WLAN stick in the front USB port"));
+        ui.net.wlan_stick = true;
+        assert_eq!(ui.wlan_blocked(), None);
     }
 
     /// Whatever arrives on the touch panel and the knobs, with hostile names on the list.
