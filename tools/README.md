@@ -95,7 +95,8 @@ from `OOS_CAL_DIR` (default `local/cal`) and touch no scope.
 `rootfs/out/busybox`, and the virtual machine of the sims), `docker.sh` (the base images with their digests, the arm64 check, and the build
 images tagged with a hash of their Dockerfile, so an edit is built again), `board.sh` (the board family of `OOS_BOARD`,
 checked, and the families of the tree, `dho` first). `check.sh sim` runs every sim and
-`../gpu/test-host.sh`; CI runs `../gpu/test-host.sh` in its job `gpu` for a change of `gpu/`.
+`../gpu/test-host.sh`; CI runs `../gpu/test-host.sh` and the kernel tests in its job `gpu` for a change of `gpu/`, `ui/src/gpu.rs`, `ui/tests/`
+or a kernel (ADR 0087).
 
 `device-test.py` also has the tiers `la` (`--pico <port>`: D0-D2 on GP2-GP4 of a Pico with the openSciLab firmware) and `rf`
 (`--rf <port>`: an HT008 on `--rf-ch`, CH2 by default). `--busy 3` names other channels with a cable, which are no open inputs.
