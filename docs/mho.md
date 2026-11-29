@@ -140,9 +140,8 @@ here: a hardware fact states how it is known (verified on the unit, assumed, not
 it is written into this page or [protocols/mho-acquisition.md](protocols/mho-acquisition.md) as behaviour at the
 scope's interfaces before the code uses it (ADR 0030), and nothing of the stock firmware comes into the tree or the
 texts around it: no files, code or data of it, also not as a recording or a table (ADR 0013). A function that has
-not run on a unit stays off by default (ADR 0010); a file under `/oos` that switches it on is the usual way, as
-`/oos/mho-adc-lines` does. Test results from units go into GitHub issue #248 or #4, with `oos-mho-report`'s file
-("Reporting back").
+not run on a unit stays off by default (ADR 0010); a file under `/oos` that switches it on is the usual way. Test
+results from units go into GitHub issue #248 or #4, with `oos-mho-report`'s file ("Reporting back").
 
 ## Build
 

@@ -178,7 +178,7 @@ loads nothing, so under OOS the lines keep the delays the FPGA image starts with
 samples far off the signal, down to the bottom of the screen at a low level and past the top at a high one, at
 500 MSa/s and in peak detect (an MHO934, mho-dev-55, issue #248).
 
-From mho-dev-56 on, a file `/oos/mho-adc-lines` makes OOS calibrate the lines once at the start of the acquisition
+From mho-dev-56 on (opt-in until mho-dev-57), OOS can calibrate the lines once at the start of the acquisition
 (`hal/src/mho/datalines.rs`): with the test pattern on, it loads each tap 0 to 31 into every line of an ADC, latches the
 check and reads the 28 bits. Then the ADC mode register and 0x1014 go back to the recording's values. The log holds
 every line's 32 bits and its tap.
@@ -196,7 +196,13 @@ change on both sides. Each ADC gets one window: the median middle and width of t
 its run that holds the window's middle, else its nearest run below, else above; a run cut off by tap 0 or 31 is taken
 as wide as the window (so its middle may be tap 0 or 31). Before the lines' own taps, the window's middle is loaded
 into all lines. On the MHO934's scan this gives taps 10 to 13 for lines 0 to 13 of ADC 0, tap 0 for its lines 14 to
-27, and 16 to 19 for ADC 1. Not yet verified on hardware.
+27, and 16 to 19 for ADC 1.
+
+**Verified on the unit** (the MHO934, mho-dev-57, issue #248): with these taps the far-off samples are gone, in normal
+and peak detect, at every vertical position and over six starts; without the calibration they come back. Over the
+starts, which half of ADC 0's lines shows the opposite bits changes, and so does the value that forms most windows
+(clear at some starts, set at others); the window is found either way. From mho-dev-58 on OOS calibrates at every
+start; a file `/oos/mho-adc-lines-off` leaves it out.
 
 ## 5. Read-out and sample format
 
@@ -563,8 +569,13 @@ go to the nearest recorded step of each (by ratio), and the state is made from t
 - the front end: the channel's switch-on set, then the scale's words, and the scale's select lines.
 
 The sample interval is the reciprocal of the sample rate the stock system reported, the trigger at the pre-trigger
-count 0x4050, the points read the record's depth (at most 100 000, around the trigger). The first two acquisitions
-after a change are dropped while the board settles. Frames are volts at the probe tip (the screen's probe ratio).
+count 0x4050, the points read the record's depth (at most 100 000, from the record's middle). The first two
+acquisitions after a change are dropped while the board settles. From mho-dev-58 on the horizontal position moves the
+trigger in the record as on the DHO800/DHO900 (trigger.md section 4): 0x4050 is the recorded setting's count less the
+position's points (s times the sample rate; positive shows more after the trigger), within the record, and 0x4054 the
+rest; at position 0 the recorded words stay. Before that the record kept the trigger in its middle and the screen
+moved it sideways, leaving part of the screen empty (an MHO934, mho-dev-57, issue #248). The words are **assumed** to
+mean on the MHO900 what they mean on the DHO800/DHO900; not yet verified on hardware. Frames are volts at the probe tip (the screen's probe ratio).
 
 **Seen on the unit** (hp197's MHO98, mho-dev-21, issue #4): the keys set the board on CH1 (the snapshot was CH2):
 every scale from 1 mV/div to 5 V/div showed the probe compensation signal at the same 0 to 0.3 V, and the time bases

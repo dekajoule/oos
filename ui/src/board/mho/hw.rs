@@ -47,9 +47,9 @@ const ALIGN_FILE: &str = "/oos/mho-adc-align";
 /// With this file there, a plan's read-out delays go to the recorded lane only, as up to mho-dev-51
 /// (`settings::delays_every_lane`): to compare on a unit.
 const DELAY_ONE_LANE: &str = "/oos/mho-delay-one-lane";
-/// With this file the ADCs' data lines are calibrated once at the start (`datalines::calibrate`): opt-in, not yet
-/// verified on hardware.
-const ADC_LINES: &str = "/oos/mho-adc-lines";
+/// The ADCs' data lines are calibrated once at the start (`datalines::calibrate`; verified on an MHO934, mho-dev-57,
+/// issue #248), unless this file is there.
+const ADC_LINES_OFF: &str = "/oos/mho-adc-lines-off";
 /// How long one acquisition may take to complete at least (`Now::done_ms` adds twice the record's span: a 1 s limit
 /// left 50 and 100 ms/div broken on an MHO98, issue #4), the frames dropped after a change while the board settles (the
 /// first two after the set-up came with spikes on an MHO98, issue #491), and the pause between frames.
@@ -85,6 +85,8 @@ struct Now {
     shown: Vec<Shown>,
     dt: f64,
     n: u32,
+    /// the record's points and the trigger's point in it (0x4050)
+    depth: u32,
     pre: u32,
     mask: u32,
     /// every how many points of the record make the frame (`settings::plan_fast`: recorded at 4 GSa/s)
@@ -125,6 +127,7 @@ impl Now {
             shown,
             dt: k as f64 / p.srate,
             n: p.depth.min(POINTS_MAX),
+            depth: p.depth,
             pre: p.pre.min(p.depth),
             mask: p.mask,
             k,
@@ -151,9 +154,10 @@ impl Now {
         win
     }
 
-    /// The first point read of the channel's record.
+    /// The first point read of the channel's record: the record's middle `n` points, so a horizontal position moves
+    /// the trigger in the window (`pre`), with the trigger kept inside it.
     fn start(&self) -> u32 {
-        self.pre.saturating_sub(self.n / 2)
+        (self.depth.saturating_sub(self.n) / 2).min(self.pre).max(self.pre.saturating_sub(self.n.saturating_sub(1)))
     }
 }
 
@@ -177,6 +181,9 @@ fn set_text(p: &Plan, k: u32) -> String {
 fn plan_for(st: &Settings, w: &super::Want, fast: bool, roll: bool) -> Result<(Plan, u32), String> {
     let chans: Vec<(usize, f64)> = w.chans.iter().map(|c| (c.ch, c.scale)).collect();
     let (mut p, k) = if roll { (roll_plan(st, &chans, w.tdiv)?, 1) } else { base_plan(st, w, &chans, fast)? };
+    if !roll && w.delay != 0.0 {
+        p.set_pre(pre_for(p.pre, p.depth, p.srate, w.delay));
+    }
     for c in &w.chans {
         let scale = p.scales[c.ch - 1];
         if c.fifty {
@@ -192,6 +199,13 @@ fn plan_for(st: &Settings, w: &super::Want, fast: bool, roll: bool) -> Result<(P
         eprintln!("oos-ui mho: peak detect: the board runs at its highest rate here, nothing to detect over");
     }
     Ok((p, k))
+}
+
+/// The points before the trigger for horizontal position `delay` (s, the screen's centre after the trigger) in a
+/// record of `depth` points at `srate` whose setting has `pre` of them at position 0: `pre` less the delay's points,
+/// within the record (trigger.md section 4: 0x4050 the points before, 0x4054 after; the DHO800/DHO900's `hz::prep`).
+fn pre_for(pre: u32, depth: u32, srate: f64, delay: f64) -> u32 {
+    (pre as f64 - (delay * srate).round()).clamp(0.0, depth as f64) as u32
 }
 
 /// Roll's plan: one division per record at the slowest recorded setting's rate, no points before the trigger
@@ -268,8 +282,11 @@ fn open(status: &dyn Fn(String)) -> Option<(snapshot::Snapshot, Option<Settings>
 }
 
 /// Calibrates the ADCs' data lines against their test pattern (`datalines`), with the recording's 0x1014 and ADC mode
-/// registers; the scan and the taps go to the log.
+/// registers; the scan and the taps go to the log. Nothing with `ADC_LINES_OFF`.
 fn adc_lines(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
+    if std::path::Path::new(ADC_LINES_OFF).exists() {
+        return status("MHO900: ADC data lines not calibrated (/oos/mho-adc-lines-off)".into());
+    }
     let base = s.fpga.get(&datalines::SELECT).copied();
     let mode = [0, 1].map(|n| s.adc[n].get(&(datalines::ADC_MODE as u8)).copied());
     let (Some(base), [Some(m0), Some(m1)]) = (base, mode) else {
@@ -308,15 +325,14 @@ fn run(out: &HwShared) {
     };
     let Some((s, settings, mut bar, mut c2h)) = open(&status) else { return };
     let (settings, mut afe) = with_afe(settings, &status);
-    if std::path::Path::new(ADC_LINES).exists() {
-        adc_lines(&mut bar, &s, &status);
-    }
+    adc_lines(&mut bar, &s, &status);
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
     let mut now = Now {
         shown: vec![Shown { ch: s.channel, scale: s.scale, probe: 1.0, offset: 0.0, gnd: false, gain: 1.0 }],
         dt: 10.0 * s.timebase / depth as f64,
         n: depth,
+        depth,
         pre: depth / 2,
         mask: s.fsm_mask(),
         k: 1,
@@ -925,6 +941,7 @@ mod tests {
             shown: vec![shown(2, false), shown(4, true)],
             dt: 2e-7,
             n: 10_000,
+            depth: 10_000,
             pre: 5000,
             mask: 0xb,
             k: 1,
@@ -957,6 +974,25 @@ mod tests {
 
     // Break it catches: the edge taken in the wrong direction, a noise wiggle around the level taken for an edge, the
     // crossing farther from the trigger point taken.
+    // Break it catches: the horizontal position not moving the trigger in the record, moving it the wrong way, or past
+    // the record's ends; the read window off the record's middle or losing the trigger.
+    #[test]
+    fn the_horizontal_position_moves_the_trigger_in_the_record() {
+        // 1 M points at 1 GSa/s, 1 ms: 100 us later on screen is 100 000 points fewer before the trigger
+        assert_eq!(pre_for(500_000, 1_000_000, 1e9, 100e-6), 400_000);
+        assert_eq!(pre_for(500_000, 1_000_000, 1e9, -100e-6), 600_000);
+        assert_eq!(pre_for(500_000, 1_000_000, 1e9, 1.0), 0);
+        assert_eq!(pre_for(500_000, 1_000_000, 1e9, -1.0), 1_000_000);
+        let mut now = Now { shown: vec![], dt: 1e-9, n: 1_000, depth: 1_000, pre: 200, mask: 1, k: 1, peak: false };
+        assert_eq!(now.start(), 0);
+        (now.depth, now.pre) = (4_000, 2_000);
+        assert_eq!(now.start(), 1_500);
+        now.pre = 100;
+        assert_eq!(now.start(), 100);
+        now.pre = 3_900;
+        assert_eq!(now.start(), 2_901);
+    }
+
     #[test]
     fn the_edge_nearest_the_trigger_point_is_found_in_its_direction() {
         // low 0..100, high 100..300, low 300..500, high 500..; noise around the level on the rising edge at 100

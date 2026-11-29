@@ -3,10 +3,11 @@
 
 //! The MHO900's ADC data lines (protocols/mho-acquisition.md, "ADC data lines"): each ADC sends its samples over 28
 //! lines, each with an input delay of 32 taps in the FPGA. This module scans the taps of every line against the ADCs'
-//! test pattern and loads, for every line of an ADC, the middle of its passing taps in one common window. **Not yet
-//! verified on hardware**: the words are the ones the stock start was seen to use (a trace with `mho-poll`); what a set check bit means, and that
-//! loading the taps ends the far-off samples, are **assumed**. OOS runs it only when the owner asks for it
-//! (`/oos/mho-adc-lines`, ADR 0010).
+//! test pattern and loads, for every line of an ADC, the middle of its passing taps in one common window. **Verified on
+//! the unit** (an MHO934, mho-dev-57, issue #248): it ends the samples far off the signal, over six starts. The words
+//! are the ones the stock start was seen to use (a trace with `mho-poll`); what a set check bit means is **assumed**
+//! (which value forms the windows changes from start to start). OOS runs it at every start unless
+//! `/oos/mho-adc-lines-off` is there.
 
 use super::acq;
 use super::bus::Bus;
