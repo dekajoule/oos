@@ -25,6 +25,9 @@ HARNESS = r"""
 #define ETH_ALEN 6
 typedef unsigned char u8;
 struct stmmac_resources { u8 mac[ETH_ALEN]; };
+struct device { int unused; };
+struct platform_device { struct device dev; };
+#define dev_warn(dev, ...) ((void)(dev), fprintf(stderr, __VA_ARGS__))
 static bool mac_pton(const char *s, u8 *mac) {
     unsigned int b[ETH_ALEN];
     int n = 0;
@@ -38,7 +41,6 @@ static bool is_valid_ether_addr(const u8 *a) {
     static const u8 zero[ETH_ALEN];
     return !(a[0] & 1) && memcmp(a, zero, ETH_ALEN);
 }
-static void ether_addr_copy(u8 *to, const u8 *from) { memcpy(to, from, ETH_ALEN); }
 #define module_param(name, type, perm)
 #define MODULE_PARM_DESC(name, text)
 HELPER
@@ -46,7 +48,9 @@ int main(int argc, char **argv) {
     struct stmmac_resources res;
     mac_pton(argv[1], res.mac);
     macaddr = argc > 2 ? argv[2] : NULL;
-    int rc = rk_gmac_set_mac(&res);
+    struct platform_device pdev;
+    rk_gmac_set_mac(&pdev, &res);
+    int rc = 0;
     for (int i = 0; i < ETH_ALEN; i++) printf("%02x%s", res.mac[i], i < ETH_ALEN - 1 ? ":" : "");
     return rc == 0 ? 0 : rc == -EINVAL ? 3 : 4;
 }
@@ -57,9 +61,43 @@ def added(patch):
     return "\n".join(l[1:] for l in patch.splitlines() if l.startswith("+") and not l.startswith("+++"))
 
 
+class RcsFallback(unittest.TestCase):
+    """rcS's MAC step with stand-ins for oos-mac, oos-board, ip and the kernel log."""
+
+    def run_step(self, board_rc, mac=MAC):
+        rcs = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
+        start = rcs.index("mac=$(/bin/oos-mac")
+        step = rcs[start : rcs.index("\nfi\n", start) + 4]
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            step = step.replace("/bin/", f"{d}/").replace("/tmp/", f"{d}/").replace("/dev/kmsg", f"{d}/kmsg")
+            stubs = (
+                ("oos-mac", f"echo {mac}"),
+                ("oos-board", f'echo "$*" >> {d}/board.calls; exit {board_rc}'),
+                ("ip", f'echo "$*" >> {d}/ip.calls'),
+            )
+            for name, body in stubs:
+                (d / name).write_text(f"#!/bin/sh\n{body}\n")
+                (d / name).chmod(0o755)
+            env = dict(os.environ, PATH=f"{d}{os.pathsep}{os.environ['PATH']}")
+            subprocess.run(["sh", "-c", step], env=env)
+            read = lambda f: (d / f).read_text() if (d / f).exists() else ""
+            return read("board.calls"), read("ip.calls"), read("kmsg")
+
+    # Break it catches: a failed probe (a board without the command, a kernel with the driver built in) leaving eth0
+    # with a random address at every start, and the address set twice when the probe took it.
+    def test_the_address_is_set_with_ip_link_only_when_the_probe_did_not_take_it(self):
+        self.assertEqual(self.run_step(0), (f"ethernet {MAC}\n", "", ""))
+        for rc in (1, 2):
+            board, ip, kmsg = self.run_step(rc)
+            self.assertEqual((board, ip), (f"ethernet {MAC}\n", f"link set eth0 address {MAC}\n"), rc)
+            self.assertIn("did not take its MAC address", kmsg)
+        self.assertEqual(self.run_step(1, mac="")[1], "", "no address from oos-mac: nothing to set")
+
+
 class ProbeParameter(unittest.TestCase):
     @unittest.skipUnless(shutil.which("cc"), "no C compiler")
-    def test_a_valid_address_replaces_the_one_of_the_device_tree_and_others_fail_the_probe(self):
+    def test_a_valid_address_replaces_the_one_of_the_device_tree_and_others_are_ignored(self):
         code = added(PATCH.read_text())
         helper = code[code.index("static char *macaddr;"):]
         helper = helper[: helper.index("\n}\n") + 3]
@@ -75,7 +113,7 @@ class ProbeParameter(unittest.TestCase):
             self.assertEqual(probe(MAC), (0, MAC))
             self.assertEqual(probe(MAC.upper()), (0, MAC))
             for bad in ("", "nope", "00:00:00:00:00:00", "03" + MAC[2:], MAC + ":00", MAC[:-1]):
-                self.assertEqual(probe(bad), (3, BEFORE), bad)
+                self.assertEqual(probe(bad), (0, BEFORE), bad)
 
     def test_the_driver_is_a_module_the_image_holds_and_the_probe_uses_the_parameter_first(self):
         self.assertIn("CONFIG_DWMAC_ROCKCHIP=m\n", (ROOT / "kernel/config").read_text())
@@ -84,7 +122,7 @@ class ProbeParameter(unittest.TestCase):
         self.assertIn("dwmac-rockchip", re.search(r'^OOS_MODULE_NAMES="([^"]*)"', board, re.M).group(1).split())
         patch = PATCH.read_text()
         # before the glue's set-up and stmmac_dvr_probe, which registers the device with the address
-        self.assertLess(patch.index("+\tret = rk_gmac_set_mac(&stmmac_res);"), patch.index(" \t/* If the stmmac"))
+        self.assertLess(patch.index("+\trk_gmac_set_mac(pdev, &stmmac_res);"), patch.index(" \t/* If the stmmac"))
 
 
 class BoardEthernet(unittest.TestCase):
@@ -115,31 +153,6 @@ class BoardEthernet(unittest.TestCase):
             self.assertEqual((d / "args").read_text(), "dwmac-rockchip\n")
             (d / "address").unlink()
             self.assertNotEqual(self.run_board(d).returncode, 0, "no eth0")
-
-    def kernel(self, d):
-        """A modprobe that acts like the kernel: a loaded module stays loaded when its probe fails, loading it again
-        does nothing, and only `-r` takes it out. A probe with `macaddr` fails (no eth0) while the file `bad` exists."""
-        (d / "modprobe").write_text(
-            '#!/bin/sh\nd=$(dirname "$0")\necho "$*" >> "$d/calls"\n'
-            'if [ "$1" = -r ]; then [ -e "$d/loaded" ] || exit 1; rm -f "$d/loaded" "$d/address"; exit 0; fi\n'
-            '[ -e "$d/loaded" ] && exit 0\ntouch "$d/loaded"\n'
-            'case "$*" in *macaddr=*) [ -e "$d/bad" ] && exit 0;; esac\n'
-            f'echo {BEFORE} > "$d/address"\n'
-            'case "$*" in *macaddr=*) echo "${2#macaddr=}" | tr A-F a-f > "$d/address";; esac\nexit 0\n')
-        (d / "modprobe").chmod(0o755)
-
-    # Break it catches: the fallback without an address loading nothing because the module of the failed probe is
-    # still loaded, so the scope starts without eth0.
-    def test_after_a_failed_probe_the_fallback_loads_the_driver_again(self):
-        with tempfile.TemporaryDirectory() as t:
-            d = Path(t)
-            self.kernel(d)
-            (d / "bad").touch()
-            self.assertNotEqual(self.run_board(d, MAC).returncode, 0, "the probe with the address failed")
-            r = self.run_board(d)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual((d / "address").read_text(), BEFORE + "\n", "eth0 with the driver's own address")
-            self.assertEqual((d / "calls").read_text().splitlines()[-2:], ["-r dwmac-rockchip", "dwmac-rockchip"])
 
     def test_a_driver_that_does_not_load_fails(self):
         with tempfile.TemporaryDirectory() as t:

@@ -135,7 +135,13 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
 	mkdir -p /tmp/m && tar -C /tmp/m -xzf /k/modules.tar.gz
 	rel=$(cat /k/kernel.release); M=/tmp/m/lib/modules/$rel
 	mkdir -p $r/lib/modules/$rel
+	# a module named by the board must be there: a kernel built before it became a module (kernel/out/base too old)
+	# would leave it out, and the scope would start without it
 	named=$(for n in $OOS_MODULE_NAMES; do (cd $M && find . -name "$n.ko*" | sed "s|^\./||"); done)
+	for n in $OOS_MODULE_NAMES; do
+		echo "$named" | grep -q "/$n\.ko" ||
+			{ echo "no module $n in /k/modules.tar.gz: run kernel/build-base.sh again" >&2; exit 1; }
+	done
 	for f in $OOS_MODULES $named; do
 		mkdir -p $r/lib/modules/$rel/$(dirname $f); cp $M/$f $r/lib/modules/$rel/$f
 	done

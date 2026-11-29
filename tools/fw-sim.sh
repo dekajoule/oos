@@ -352,31 +352,37 @@ s5=$(OOS_MOUNTS=/c/mounts /bin/oos-net6 --secret /oos/net/ipv6.secret 2> /c/net6
 [ "$(stat -c %a /oos/net)" = 700 ] || fail "secret folder mode $(stat -c %a /oos/net)"
 [ "$(OOS_MOUNTS=/c/mounts /bin/oos-net6 --secret /oos/net/ipv6.secret 2> /dev/null)" = "$s5" ] || fail "secret not kept"
 
-echo "== MAC address kept in /oos"
+echo "== MAC address: oos-mac and its callers leave /oos alone"
+# rcS asks oos-mac once at every start, oos-gadget (usb.net = on) at every start and every apply; none of them writes
+# a setting, so a user's eth.mac stays and a copied card gets the address of its own CID
 echo 0123456789abcdef0123456789abcdef > /c/cid
-mac() { OOS_MOUNTS=/c/mounts OOS_CID_FILE=/c/cid /bin/oos-mac 2> /c/mac.log; }
-want="02:$(echo 0123456789abcdef0123456789abcdef | md5sum | cut -c1-10 | sed 's/../&:/g; s/:$//')"
-conf "net.ipv6 = on"
-printf 'net.allow = fe80::/10' >> /oos/system.conf
-echo "/dev/mmcblk0p1 /oos ext2 ro 0 0" > /c/mounts
-[ "$(mac)" = "$want" ] || fail "read only: the address of the CID: $(cat /c/mac.log)"
-grep -q eth.mac /oos/system.conf && fail "read only: eth.mac written"
+export OOS_CID_FILE=/c/cid OOS_MOUNTS=/c/mounts
 echo "/dev/mmcblk0p1 /oos ext2 rw 0 0" > /c/mounts
-[ "$(mac)" = "$want" ] || fail "first start: $(cat /c/mac.log)"
-[ "$(grep -c "^eth.mac = $want\$" /oos/system.conf)" = 1 ] ||
-	fail "first start: eth.mac not kept: $(cat /oos/system.conf)"
-[ "$(/bin/oos-conf net.allow)" = fe80::/10 ] || fail "first start: the line without a newline before it lost"
-echo fedcba9876543210fedcba9876543210 > /c/cid
-[ "$(mac)" = "$want" ] || fail "another card (a clone): the kept address wins"
-[ "$(grep -c '^eth.mac' /oos/system.conf)" = 1 ] || fail "eth.mac written twice"
-for sel in cid "02:11:22:33:44:01"; do
-	conf "eth.mac = $sel"
-	mac > /dev/null
-	[ "$(cat /oos/system.conf)" = "eth.mac = $sel" ] || fail "eth.mac = $sel rewritten: $(cat /oos/system.conf)"
+cid="$(echo 0123456789abcdef0123456789abcdef | md5sum | cut -c1-10 | sed 's/../&:/g; s/:$//')"
+conf "usb.net = on" "eth.mac = 02:11:22:33:44:01"
+cp /oos/system.conf /c/conf.before
+export OOS_CONFIGFS=/c/cfs OOS_UDC_DIR=/c/udc OOS_GADGET_RUN=/c/grun OOS_GADGET_STATE=/c/gstate OOS_GADGET_NET=/c/gnet
+mkdir -p /c/cfs/usb_gadget /c/udc/fake.udc
+for n in 1 2 3; do
+	[ "$(/bin/oos-mac 2>/dev/null)" = 02:11:22:33:44:01 ] || fail "rcS: the user's eth.mac, start $n"
+	# a directory tree stands in for configfs: the gadget gets as far as its first function (the scope's and the
+	# computer's address and the serial number, from oos-mac), then misses what configfs would make by itself
+	/bin/oos-gadget apply > /dev/null 2>&1
+	rm -f /c/cfs/usb_gadget/oos/UDC
 done
-conf "net.ipv6 = on"
-rm /c/cid
-[ -z "$(mac)" ] && ! grep -q eth.mac /oos/system.conf || fail "no CID: an address made up or written"
+[ "$(cat /c/cfs/usb_gadget/oos/functions/rndis.usb0/dev_addr 2>/dev/null)" = "06:$cid" ] ||
+	fail "oos-gadget: the scope's RNDIS address from the CID, not from eth.mac: $(cat /c/cfs/usb_gadget/oos/functions/rndis.usb0/dev_addr)"
+[ "$(cat /c/cfs/usb_gadget/oos/strings/0x409/serialnumber 2>/dev/null)" = "02$(echo "$cid" | tr -d :)" ] ||
+	fail "oos-gadget: the serial number from the CID"
+cmp -s /c/conf.before /oos/system.conf || fail "system.conf changed: $(cat /oos/system.conf)"
+conf "usb.net = on"
+[ "$(/bin/oos-mac 2>/dev/null)" = "02:$cid" ] || fail "no eth.mac: the address of the CID"
+echo fedcba9876543210fedcba9876543210 > /c/cid
+[ "$(/bin/oos-mac 2>/dev/null)" != "02:$cid" ] || fail "a copied card: the address of its own CID"
+cmp -s /oos/system.conf /dev/stdin <<C || fail "system.conf written without eth.mac: $(cat /oos/system.conf)"
+usb.net = on
+C
+unset OOS_CID_FILE OOS_MOUNTS OOS_CONFIGFS OOS_UDC_DIR OOS_GADGET_RUN OOS_GADGET_STATE OOS_GADGET_NET
 : > /oos/system.conf
 
 echo "== without a USB prefix"

@@ -20,15 +20,21 @@ use std::net::Ipv6Addr;
 pub const RESOLV: &str = "/etc/resolv.conf";
 /// The lines of the IPv4 lease, written by `udhcpc.script` with `RESOLV`; none before the first lease.
 pub const LEASE: &str = "/tmp/oos-dhcp-dns";
-/// RDNSS servers kept at most: the resolver takes the first three lines, an advertisement may hold more.
+/// RDNSS servers kept at most: the resolver takes the first three lines, an advertisement may hold more. When all are
+/// taken, a new server takes the place of the one heard of longest ago.
 pub const MAX: usize = 8;
+/// The longest lifetime taken, in seconds: three times the longest interval between a router's advertisements (1800 s,
+/// RFC 4861 6.2.1), so a router's servers never run out between two of them, and a host on the LAN that announces
+/// servers with an infinite lifetime holds no place for longer once it stops.
+pub const LIFE_MAX: u32 = 5400;
 
-/// An IPv6 name server, the interface it was announced on (for a link-local address), and the end of its lifetime
-/// in seconds of the caller's clock.
+/// An IPv6 name server, the interface it was announced on (for a link-local address), when it was last announced and
+/// the end of its lifetime, in seconds of the caller's clock.
 #[derive(Clone, Debug, PartialEq)]
 struct Server {
     addr: Ipv6Addr,
     ifindex: u32,
+    seen: f64,
     until: f64,
 }
 
@@ -56,22 +62,28 @@ impl Servers {
                 continue;
             }
             let life = u32::from_be_bytes([opt[4], opt[5], opt[6], opt[7]]);
-            let until = if life == u32::MAX { f64::INFINITY } else { now + life as f64 };
             for a in opt[8..].as_chunks::<16>().0 {
-                self.set(Ipv6Addr::from(*a), ifindex, until, life == 0);
+                self.set(Ipv6Addr::from(*a), ifindex, now, life.min(LIFE_MAX));
             }
         }
     }
 
-    fn set(&mut self, addr: Ipv6Addr, ifindex: u32, until: f64, gone: bool) {
+    fn set(&mut self, addr: Ipv6Addr, ifindex: u32, now: f64, life: u32) {
+        let until = now + life as f64;
         let at = self.0.iter().position(|s| s.addr == addr && s.ifindex == ifindex);
         match at {
-            Some(i) if gone => {
+            Some(i) if life == 0 => {
                 self.0.remove(i);
             }
-            Some(i) => self.0[i].until = until,
-            None if gone || self.0.len() >= MAX || addr.is_unspecified() || addr.is_multicast() => {}
-            None => self.0.push(Server { addr, ifindex, until }),
+            Some(i) => (self.0[i].seen, self.0[i].until) = (now, until),
+            None if life == 0 || addr.is_unspecified() || addr.is_multicast() => {}
+            None => {
+                if self.0.len() >= MAX {
+                    let oldest = (0..self.0.len()).min_by(|&a, &b| self.0[a].seen.total_cmp(&self.0[b].seen));
+                    self.0.remove(oldest.expect("MAX is above 0"));
+                }
+                self.0.push(Server { addr, ifindex, seen: now, until });
+            }
         }
     }
 
@@ -199,8 +211,11 @@ impl Listener {
                 }
             }
         }
-        let ifs = crate::ifaddrs::list();
-        let servers = self.servers.live(now, |i| ifs.iter().find(|e| e.index == i).map(|e| e.name.clone()));
+        // the interfaces only for a link-local server
+        let ifs = std::cell::OnceCell::new();
+        let servers = self
+            .servers
+            .live(now, |i| ifs.get_or_init(crate::ifaddrs::list).iter().find(|e| e.index == i).map(|e| e.name.clone()));
         let old = std::fs::read_to_string(&self.resolv).unwrap_or_default();
         let lease = std::fs::read_to_string(&self.lease).ok();
         let new = resolv(&old, lease.as_deref(), &servers);
@@ -281,8 +296,8 @@ mod tests {
         None
     }
 
-    // Break it catches: a lifetime that never ends or ends too soon, a lifetime of 0 that keeps the server, the same
-    // server listed twice when the next advertisement comes.
+    // Break it catches: a lifetime that ends too soon or never (all ones is capped at LIFE_MAX), a lifetime of 0 that
+    // keeps the server, the same server listed twice when the next advertisement comes.
     #[test]
     fn servers_last_their_lifetime_and_zero_removes_them() {
         let mut s = Servers::default();
@@ -292,14 +307,16 @@ mod tests {
         assert_eq!(s.live(799.0, no_name), ["2001:db8::53", "2001:db8::54"]);
         assert!(s.live(800.0, no_name).is_empty(), "the lifetime runs from the last advertisement");
         s.take(0.0, 2, &rdnss(u32::MAX, &[a("2001:db8::53")]));
-        assert_eq!(s.live(1e12, no_name), ["2001:db8::53"], "all ones: no end");
+        assert_eq!(s.live(LIFE_MAX as f64 - 1.0, no_name), ["2001:db8::53"], "all ones: LIFE_MAX");
+        assert!(s.live(LIFE_MAX as f64, no_name).is_empty(), "all ones: not for good");
+        s.take(0.0, 2, &rdnss(u32::MAX, &[a("2001:db8::53")]));
         s.take(5.0, 2, &rdnss(0, &[a("2001:db8::53")]));
         assert!(s.live(5.0, no_name).is_empty());
     }
 
     // Break it catches: a link-local server without its interface (the resolver cannot reach it), a server of
     // an interface that is gone written anyway, a server of two interfaces listed twice, other options taken as
-    // servers, an unbounded list.
+    // servers, an unbounded list, a full list that takes no new server.
     #[test]
     fn link_local_servers_name_their_interface_and_the_list_is_bounded() {
         let mut s = Servers::default();
@@ -313,7 +330,8 @@ mod tests {
         assert_eq!(s.live(1.0, name), ["fe80::1%eth0", "2001:db8::53"], "a global server once");
         let many: Vec<Ipv6Addr> = (1..=12).map(|i| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)).collect();
         s.take(0.0, 2, &rdnss(60, &many));
-        assert_eq!(s.live(1.0, no_name).len(), MAX - 3, "MAX in all, two link-local without a name, one twice");
+        let last: Vec<String> = many[many.len() - MAX..].iter().map(|a| a.to_string()).collect();
+        assert_eq!(s.live(1.0, no_name), last, "MAX in all, the ones heard of longest ago made room");
     }
 
     // Break it catches: the IPv4 lease's servers or other lines lost, old IPv6 servers kept, the order turned round.
@@ -346,6 +364,23 @@ mod tests {
         s.take(0.0, 2, &rdnss(60, &old));
         s.take(60.0, 2, &rdnss(60, &[a("2001:db8::99")]));
         assert_eq!(s.live(60.0, no_name), ["2001:db8::99"]);
+    }
+
+    // Break it catches: a host on the LAN that fills every place with servers of an infinite lifetime keeping the
+    // router's servers out until a restart.
+    #[test]
+    fn a_flood_of_servers_does_not_keep_the_routers_out() {
+        let mut s = Servers::default();
+        let flood: Vec<Ipv6Addr> = (1..=MAX as u16).map(|i| Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, i)).collect();
+        s.take(0.0, 2, &rdnss(u32::MAX, &flood));
+        s.take(10.0, 2, &rdnss(1800, &[a("2001:db8::53")]));
+        let now = s.live(10.0, no_name);
+        assert_eq!((now.len(), now.last().map(String::as_str)), (MAX, Some("2001:db8::53")), "{now:?}");
+        // the router announces again within its interval; the flood stopped and runs out
+        s.take(1800.0, 2, &rdnss(1800, &[a("2001:db8::53")]));
+        s.take(3600.0, 2, &rdnss(1800, &[a("2001:db8::53")]));
+        s.take(5000.0, 2, &rdnss(1800, &[a("2001:db8::53")]));
+        assert_eq!(s.live(LIFE_MAX as f64, no_name), ["2001:db8::53"]);
     }
 
     // Break it catches: a message of another kind or family taken, the second message of a datagram lost.
