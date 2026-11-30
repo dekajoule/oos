@@ -64,15 +64,19 @@ Without an outlet, `OOS_POWER=mcu` power-cycles the scope through its own Restar
 card brought to a clean state, then the restart frame to the front-panel MCU, which cuts the power and starts the
 scope again ([board.md](protocols/board.md) 8.3: a real power cut, verified on the unit). Only `cycle` and `status`
 work with it; it needs a scope that answers, of the board family `dho`. `--until-started` (with `on` or `cycle`)
-waits until the scope has started and its start-up watcher has ended, and prints when it went down, came up and was
-done; `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle --until-started` took
-38 s, down at once, up after 8 s, done after 29 s; a trial start made this way was confirmed (2026-11-29).
+waits until the scope has started and its start-up watcher has ended, prints when it went down, came up and was
+done and what `oos-update` and the start-up said, and judges the start: exit 3 for a trial that failed or was rolled
+back, a start that was not clean or a start-up that aborted, so a run on the restored older build is not taken for
+the new one; `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle
+--until-started` took 38 s, down at once, up after 8 s, done after 29 s; a trial start made with the same restart by
+hand (the dialog through the web page) was confirmed.
 
 A run of the boot class with it:
 
 1. Dry run: `oos-update install FILE`.
 2. Install: `oos-update install FILE --execute`.
-3. Cold start, and wait until the start-up watcher confirms it: `tools/bench-power.sh cycle --until-started`.
+3. Cold start, and wait until the start-up watcher has judged it: `tools/bench-power.sh cycle --until-started`
+   (exit 0 with "confirmed (trial passed)" in its output; `oos-update status` says the same).
 4. Check: `tools/device-test.py --tier a0`.
 
 The pull request says which commit ran, and that it ran from power off.

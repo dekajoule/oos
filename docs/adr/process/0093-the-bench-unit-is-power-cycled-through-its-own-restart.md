@@ -10,9 +10,11 @@ ADR 0070 lets the agent run the boot class itself: install, power off and on, co
 through a switchable outlet (`tools/bench-power.sh`), which the bench does not have yet, so every cold start waits for
 a person at the scope. The scope can cut its own power: OOS's Restart sends the front-panel MCU its restart frame
 (`FA 05 03 3C AF`), and the MCU cuts the power and starts the scope again. On the unit this is a real power cut
-(verified on the unit, DHO924S, 2026-11-29, five times): the power LED turns red, the Zynq's loader starts from reset
-with the same reboot status as after the power key, U-Boot starts from reset, and a trial start made this way was
-confirmed by the start-up watcher ([board.md](../../protocols/board.md) 8.3).
+(verified on the unit, DHO924S, 2026-11-29, five times: three through the dialog's Restart by hand through the web
+page's `/cmd` on build 20261129-221558, then a trial start the same way and one by the tool on build
+20261129-235438): the power LED turns red, the Zynq's loader starts from reset with the same reboot status as after
+the power key, U-Boot starts from reset, and the trial start was confirmed by the start-up watcher
+([board.md](../../protocols/board.md) 8.3).
 
 ## Decision
 
@@ -27,8 +29,11 @@ pull request) stay.
 - `mcu` does not switch off or on: an off could not be undone without a person or an outlet, and a scope that does
   not answer cannot be restarted by its MCU (`--force` does not apply).
 - The frame and the steps before it are a second implementation of oos-ui's power path, kept in the tool so that every
-  image with `flock` (ADR 0092) can be restarted from the bench computer, also when oos-ui is not running; the frame
-  is the `dho` family's, other boards are refused.
+  image with `flock` (ADR 0092) can be restarted from the bench computer, also when oos-ui hangs or has stopped,
+  once it has set up the MCU's port in this boot (assumed: the port's speed is oos-ui's; without it the MCU would
+  not take the frame, and the tool fails without a cut); the frame is the `dho` family's, other boards are refused.
+- The restart runs inside the session that holds the update lock, so the cut cannot fall outside it; the tool counts
+  a dropped session as the cut only after the scope said the card was closed.
 
 ## Alternatives
 
@@ -44,8 +49,11 @@ pull request) stay.
 
 - A cold start no longer needs a person or an outlet while the scope runs OOS and answers. A scope that hangs, does
   not answer, or runs the stock system still needs the power key or an outlet.
-- The MCU cuts the power for about 1 to 2 s, not the 30 s `docs/update.md` asks of a cut at the mains. Five restarts
-  on the unit started cleanly; a difference that shows only after a short cut would be a reason to look at this again.
+- The MCU cuts the power for less than about 2 s, not the 30 s wiki/Troubleshooting.md asks of a power cycle at the
+  mains, where "Start-up stopped" after a quick restart is named. Five MCU restarts on the unit started cleanly (after
+  the tool's, the start-up ended with `end`); `--until-started` reports an `abort` of the start-up and a failed or
+  rolled-back trial with exit 3, so a short cut that does not start cleanly shows at once and is a reason to look at
+  this decision again.
 - `bench-power.sh` keeps the lock only as long as it runs (the scope's lock command waits on the session's input).
 
 ## References
