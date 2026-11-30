@@ -1089,9 +1089,17 @@ fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
     let held = lock(&f.state()).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let path = f.state();
-    std::thread::spawn(move || tx.send(kexec_refused(held, &path, "refused")));
+    std::thread::spawn(move || {
+        let result = kexec_refused(&held, &path, "refused");
+        tx.send((result, held)).unwrap();
+    });
     let done = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the refusal waits on its own lock");
-    done.unwrap();
+    let (result, held) = done;
+    result.unwrap();
+    let other = std::fs::OpenOptions::new().write(true).open(f.state().with_extension("lock")).unwrap();
+    assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "the caller still owns the lock");
     assert_eq!(f.st().kexec, None);
     assert_eq!(f.st().event, "refused");
+    drop(held);
+    other.try_lock().expect("the save finished and the caller released the lock");
 }

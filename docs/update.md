@@ -67,8 +67,9 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    not happen behind a bound endpoint and a root port this kernel trained (seen: "FPGA did not appear on PCIe" with an
    own image, xdma C2H timeouts with the stock one, both gone after a warm reboot). A driver that stays loaded refuses
    the kexec start, and so does a kexec start that fails after that point: nothing is installed and the scope restarts
-   warm. In one-shot mode `KRNL` is selected while OOS runs, so that restart starts stock, not OOS, and the notice in
-   `/tmp` is lost; the state file keeps the event (`oos-update status`, last event).
+   warm, retrying a failed `reboot` once as `reboot -f`. In one-shot mode `KRNL` is selected while OOS runs, so that
+   restart starts stock, not OOS, and the notice in `/tmp` is lost; the state file keeps the event
+   (`oos-update status`, last event).
    `oos-data-close close` unmounts a USB stick, syncs and remounts `/oos` read only (a plain sync when `/oos` is
    busy), then the kernel starts; a failed start makes `/oos` writable again (`reopen`) before the mark is cleared,
    so the next start does not report a hang.
@@ -81,9 +82,11 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    The warm restart is the first trial start, confirmed or rolled back as for any trial. If
    the install fails after it began writing, the previous build is written back at once. A package that fails its
    check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed installs and
-   installs without a verified `OOSK` selection do not request the automatic restart; acquisition stays off and the
-   update log remains available for diagnosis. A restart that fails is tried once more as `reboot -f`; if that fails
-   too, rcS has ended before the network, so the log in `/tmp` cannot be reached: power-cycle the scope.
+   installs without a verified `OOSK` selection do not request the automatic restart. rcS ends every install start
+   before the experimental ADC clock check, so a failed install cannot leave a clock-trial marker. Acquisition stays
+   off. The update log stays in RAM for diagnosis on the console. A restart that fails is tried once more as
+   `reboot -f`; if that fails too, rcS has ended before the network, so the log in `/tmp` cannot be reached:
+   power-cycle the scope.
 
 If the kernel hangs in step 4, the scope is power-cycled and the previous OOS build starts (stock in one-shot mode,
 as after every OOS start). The next OOS start finds the mark in the state and says that the update did not finish; so
@@ -204,10 +207,10 @@ Install on a running OOS:
   the safety net of the kexec start (below). A dry run without `--execute` never starts the kexec restart, with or
   without `--no-kexec` (`kexec_stage` returns before it)
 
-The scope restarts into the new build by kexec, which installs itself (about a minute); System > Update shows the
-result. Then power-cycle: that start is its trial. If the screen stays dark after the restart, power-cycle too: the
-previous build starts if the install did not finish. A package without `trial kexec`, `--no-kexec` and `--new-dt`
-write the image directly: then power-cycle to start it on trial.
+The scope restarts into the new build by kexec, which installs itself (about a minute), then restarts warm
+automatically into its trial start; System > Update shows the result. If the screen stays dark after the restart,
+power-cycle: the previous build starts if the install did not finish. A package without `trial kexec`, `--no-kexec`
+and `--new-dt` write the image directly: then power-cycle to start it on trial.
 
 | command | |
 |---|---|

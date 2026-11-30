@@ -468,13 +468,13 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
         Err(why) => {
             let _ = kexec::unload();
             let event = format!("kexec start of build {} refused ({}): nothing installed", short, why);
-            let _ = update::kexec_refused(lock, sp, &event);
+            let _ = update::kexec_refused(&lock, sp, &event);
+            drop(lock);
             notice(&format!(
                 "Update {}: the FPGA link could not be stopped for the kexec start ({}); nothing installed, restarting",
                 short, why
             ));
-            let _ = std::process::Command::new("reboot").status();
-            std::process::exit(1)
+            restart()
         }
     };
     // the lock file is open for writing: /oos can only go read only without it
@@ -500,7 +500,22 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
         println!("warning: {}", c);
     }
     notice(&format!("Update {}: the kexec start failed ({}); nothing installed, restarting", short, e));
-    let _ = std::process::Command::new("reboot").status();
+    restart()
+}
+
+/// Retry a failed orderly restart once with BusyBox's forced restart, as rcS does after an install.
+#[cfg(target_os = "linux")]
+fn restart() -> ! {
+    let reboot = |force: bool| {
+        let mut c = std::process::Command::new("reboot");
+        if force {
+            c.arg("-f");
+        }
+        c.status().is_ok_and(|s| s.success())
+    };
+    if !reboot(false) && !reboot(true) {
+        notice("Update: warm restart failed; power-cycle the scope, acquisition stays off");
+    }
     std::process::exit(1)
 }
 

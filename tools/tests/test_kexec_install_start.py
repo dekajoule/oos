@@ -12,32 +12,49 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class KexecInstallStart(unittest.TestCase):
     def test_only_a_completed_install_requests_a_restart_before_board_startup(self):
-        # Exercise rcS through the update step; later startup is represented by a fake board command.
-        source = (ROOT / "rootfs/initramfs/etc/rcS").read_text().split("# 0c)")[0]
+        # Exercise the real clock guard too; later startup is represented by a fake board command.
+        source = (ROOT / "rootfs/initramfs/etc/rcS").read_text().split("# 1)")[0]
         for result, restart_result in ((0, 0), (1, 0), (10, 0), (10, 1)):
-            with self.subTest(result=result, restart=restart_result), tempfile.TemporaryDirectory() as tmp:
-                d = Path(tmp)
-                (d / "bin").mkdir()
-                (d / "tmp").mkdir()
-                calls = d / "calls"
-                for name, code in (("oos-oneshot", 0), ("oos-mount-data", 0), ("oos-update", result),
-                                   ("oos-data-close", 0), ("reboot", restart_result), ("oos-board", 0)):
-                    f = d / "bin" / name
-                    f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit {code}\n')
-                    f.chmod(0o755)
-                # /tmp/ first: the temporary directory is under /tmp on Linux, and the paths made for the
-                # programs must not be rewritten again
-                script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{d}/bin/oos-")
-                script += f'\n"{d}/bin/oos-board" early\n'
-                r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
-                                   env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls)))
-                self.assertEqual(r.returncode, 0, r.stderr)
-                got = [line.strip() for line in calls.read_text().splitlines()]
-                self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
-                restart = ["reboot", "reboot -f"] if restart_result else ["reboot"]
-                self.assertEqual(got[3:], ["oos-data-close close", *restart] if result == 10 else ["oos-board early"])
-                if restart_result:
-                    self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
+            for word in ("", "oos.kexec=install", "oos.kexec=install,force,downgrade",
+                         "x.oos.kexec=install", "oos.kexec=installation"):
+                self.check_start(source, result, restart_result, word)
+
+    def check_start(self, source, result, restart_result, word):
+        with self.subTest(result=result, restart=restart_result, word=word), \
+                tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "bin").mkdir()
+            (d / "tmp").mkdir()
+            (d / "oos").mkdir()
+            (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
+            limits = d / "oos/limits.conf"
+            limits.write_text("adc.clock_hz = 1300000000\n")
+            calls = d / "calls"
+            for name, code in (("oos-oneshot", 0), ("oos-mount-data", 0), ("oos-update", result),
+                               ("oos-data-close", 0), ("reboot", restart_result), ("oos-board", 0),
+                               ("oos-mount-rigol", 0), ("sync", 0)):
+                f = d / "bin" / name
+                f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit {code}\n')
+                f.chmod(0o755)
+            # /tmp/ first: the temporary directory is under /tmp on Linux, and the paths made for the
+            # programs must not be rewritten again
+            script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{d}/bin/oos-")
+            script = script.replace("/oos/", f"{d}/oos/")
+            script += f'\n"{d}/bin/oos-board" early\n'
+            r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls),
+                                        OOS_PROC=str(d)))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = [line.strip() for line in calls.read_text().splitlines()]
+            self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
+            restart = ["reboot", "reboot -f"] if restart_result else ["reboot"]
+            install = word.startswith("oos.kexec=install") and word != "oos.kexec=installation"
+            expected = [] if install else ["oos-mount-rigol", "sync", "oos-board early"]
+            self.assertEqual(got[3:], ["oos-data-close close", *restart] if result == 10 else expected)
+            self.assertEqual((d / "oos/clock-try").exists(), result != 10 and not install)
+            self.assertEqual(limits.read_text(), "adc.clock_hz = 1300000000\n")
+            if result == 10 and restart_result:
+                self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
 
     def test_the_install_kernel_never_loads_or_starts_acquisition(self):
         source = (ROOT / "rootfs/board/dho/bin/oos-board").read_text()
