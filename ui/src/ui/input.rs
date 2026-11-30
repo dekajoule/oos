@@ -139,11 +139,7 @@ impl Ui {
         }
         self.bus_candidate_key(key::FORCE);
         self.m.run = RunState::Run;
-        self.src.force_hw();
-        // only the hardware takes the pulse; the other sources ignore it, so their next record is an ordinary one
-        if self.src.is_hw() {
-            self.seen.forced = true;
-        }
+        self.seen.forced |= self.src.force_hw();
         self.toast("Force trigger");
     }
 

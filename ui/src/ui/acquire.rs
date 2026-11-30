@@ -1483,6 +1483,34 @@ mod rate_tests {
     use super::*;
 
     #[test]
+    fn force_on_non_hardware_sources_keeps_natural_interval() {
+        let sources = [
+            Source::Demo { t: 0.0 },
+            Source::Live {
+                shared: Default::default(),
+                seen: 0,
+                words: Vec::new(),
+                xinc: 1e-9,
+                yinc: 1.0,
+                yorg: 0.0,
+                yref: 0.0,
+            },
+        ];
+        for src in sources {
+            let mut ui = Ui::new(src);
+            ui.seen.rec_iv = 0.1;
+            ui.seen.rec_t = 1.0;
+            ui.now = 2.0;
+            ui.force_trigger();
+            assert!(!ui.seen.forced);
+            let take =
+                StepTake { got: 1, folded: 0, ta: 0.0, td: 0.0, renew: Renew::Keep, deep_raw: false, raw_rec: None };
+            ui.step_rates(&take, 0.02, 1.0);
+            assert!((ui.seen.rec_iv - 0.37).abs() < 1e-12);
+        }
+    }
+
+    #[test]
     fn forced_record_preserves_interval_and_wait_deadline() {
         let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
         ui.m.trig_mode = TrigMode::Normal;

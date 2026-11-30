@@ -350,8 +350,8 @@ impl Source {
         matches!(self, Source::Demo { .. })
     }
 
-    /// Ask the acquisition thread for one force-trigger pulse. Other sources ignore it.
-    pub fn force_hw(&self) {
+    /// Queue one hardware force-trigger pulse; return whether this source accepted the request.
+    pub fn force_hw(&self) -> bool {
         if let Source::Hw { shared, .. } = self {
             let mut state = hw(shared);
             state.force = true;
@@ -359,7 +359,9 @@ impl Source {
             {
                 state.force_requests += 1;
             }
+            return true;
         }
+        false
     }
 
     /// The generator settings for the hardware thread: every step, the output must follow also while stopped.
