@@ -73,6 +73,15 @@ boots `recovery`, and if it refuses that image it boots `backup`, which holds a 
 on a card in a host computer. The OOS initramfs restores `KRNL` at start (one-shot), and `oos-boot-oos-again` sets `OOSK`
 (on the screen: System > Start OOS again; both run `oos-update arm`, docs/update.md).
 
+All raw writes require a fresh stock-layout check, including the PARM magic, and a named byte range: the four boot
+selector bytes, `recovery`, the rollback slot or the stock fallback copy. `misc` is never written; `boot/bcb.py`
+only provides `show`. First installation can still create the stock fallback copy.
+
+Host selector writes (`boot/cardio.py`) read, patch, write and verify a whole sector to support raw readers.
+On the scope, `Card::write_checked` reads and writes exactly four selector bytes through Linux's buffered block
+device, then syncs, evicts the containing cached pages and reads back those four bytes. `Card` refuses character
+devices, including macOS raw readers. Host-tested; these checked write paths are not yet verified on hardware.
+
 ### Ramdisk length must be a multiple of 4
 
 Verified on the unit: the loader refuses an image whose ramdisk length is not a multiple of 4. It hashes with the RK3399
@@ -156,8 +165,9 @@ state, stage, detail; the boot-time profile of every start). What needs the hard
 from `/etc/oos-board` ([porting.md](porting.md)):
 
 1. `Linux` (uptime at the start of rcS).
-2. `oos-oneshot` (boot magic back to `KRNL`), as the very first program, so a hanging new build on trial is followed
-   by stock at the next power-on (`update.md`), then the start count of 4c. Then **`oos-fpgad fpga-boot`**: only the
+2. `oos-oneshot` (boot magic back to `KRNL` through `oos-update disarm`, without update state), as the very first
+   program, so a hanging new build on trial is followed by stock at the next power-on (`update.md`), then the start
+   count of 4c. Then **`oos-fpgad fpga-boot`**: only the
    BOOT command (spidev1.0, slot 0x400000), its uptime to `/tmp/oos-fpga-booted`. The bitstream loads while the rest of
    rcS runs; the fixed 3 s FPGA wait is counted from this command.
 3. Network in the background (`udhcpc -t 5` would block the start-up up to 15 s without a DHCP answer), SSH when
@@ -178,6 +188,9 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    ADC and memory set-up, ADC data lanes, signal path; line-open errors as "GPIO lines", cold-boot warnings as
    "Cold-boot checks"), then the temperatures (SoC, FPGA XADC; warn above the guard limits). rcS writes `end` or `abort`
    only after oos-fpgad exited, so its GPIO lines are free for oos-ui.
+
+One-shot disarm and data mounting each wait up to ten seconds for their card node. A missing node stops that step
+with an error. The bounded waits are host-tested, not yet verified on hardware.
 
 The start-up screen goes away 2 s after a clean start (5 s with warnings); a failed start stays until a tap and names
 the stage; System > About shows the last result. After 60 s without a new status line a tap leaves the screen (hung

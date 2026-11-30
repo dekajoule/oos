@@ -50,11 +50,11 @@ class CardIdentity(unittest.TestCase):
             with cardio.open_card(alias, "r+b") as f:
                 self.assertEqual(f.read(), b"test")
 
-    def test_boot_tools_validate_both_read_and_write_opens(self):
+    def test_boot_tools_validate_each_open(self):
         boot = Path(__file__).resolve().parents[2] / "boot"
         sys.path.insert(0, str(boot))
         self.addCleanup(sys.path.remove, str(boot))
-        for name, action in [("switch", "stock"), ("bcb", "clear")]:
+        for name, action in [("switch", "stock"), ("bcb", "show")]:
             spec = importlib.util.spec_from_file_location(name, boot / f"{name}.py")
             script = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(script)
@@ -72,7 +72,7 @@ class CardIdentity(unittest.TestCase):
                 alias = Path(d) / "card"
                 alias.symlink_to(image)
                 original = image.read_bytes()
-                for denied in ["rb", "r+b"]:
+                for denied in (["rb", "r+b"] if name == "switch" else ["rb"]):
                     modes = []
 
                     def checked(path, mode):
@@ -82,7 +82,8 @@ class CardIdentity(unittest.TestCase):
                         return cardio.open_card(path, mode)
 
                     with mock.patch.object(script, "open_card", side_effect=checked), \
-                            mock.patch.object(sys, "argv", [name, action, str(alias), "--execute"]), \
+                            mock.patch.object(sys, "argv", [name, action, str(alias)] +
+                                              (["--execute"] if name == "switch" else [])), \
                             contextlib.redirect_stdout(io.StringIO()):
                         with self.assertRaisesRegex(ValueError, "identity refusal"):
                             script.main()

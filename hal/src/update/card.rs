@@ -8,12 +8,13 @@
 //! |---:|---:|---|
 //! | 122880 | 1 | first sector of `boot`: magic `KRNL` (stock boots) or `OOSK` (the loader falls back to `recovery`) |
 //! | 188416 | 0x20000 (64 MiB) | `recovery`: the running OOS image |
-//! | 319488 | 0x10000 (32 MiB) | start of `backup`: copy of the stock `boot` image (the loader's last fallback), never written here |
+//! | 319488 | 0x10000 (32 MiB) | start of `backup`: copy of the stock `boot` image (the loader's last fallback) |
 //! | 385024 | 0x20000 (64 MiB) | `backup` + 32 MiB: **the previous OOS image** (rollback slot) |
 //! | 516096 | 0x8000 (16 MiB) | end of `backup`: the OOS data partition /oos, never written here |
 //!
-//! Every write goes through `write_image`, which refuses anything outside the two image regions, pads to whole
-//! sectors, syncs, drops the cached pages and reads the region back from the card before it reports success.
+//! Every write goes through `write_checked`: named byte ranges, a fresh stock-layout check, sync, cache eviction
+//! and readback. `write_image` pads images to whole sectors; boot selection writes exactly four bytes through
+//! Linux's buffered block device. Host raw readers use `boot/cardio.py` with whole-sector read-modify-write.
 
 mod identity;
 
@@ -36,6 +37,22 @@ pub const IMAGE_MAX: usize = (IMAGE_SECTORS * SECTOR) as usize;
 const _: () = assert!(SLOT_LBA + IMAGE_SECTORS == OOSDATA_LBA);
 const _: () = assert!(RECOVERY_LBA + IMAGE_SECTORS <= BACKUP_LBA);
 
+/// Absolute byte limits. No device path or protected partition is a writable area name.
+pub fn check_range(area: &str, offset: u64, len: usize) -> Result<(), String> {
+    let (start, size) = match area {
+        "boot" => (BOOT_LBA * SECTOR, 4),
+        "recovery" => (RECOVERY_LBA * SECTOR, IMAGE_MAX as u64),
+        "rollback" => (SLOT_LBA * SECTOR, IMAGE_MAX as u64),
+        "fallback" => (BACKUP_LBA * SECTOR, (SLOT_LBA - BACKUP_LBA) * SECTOR),
+        _ => return Err(format!("protected storage area: {area}")),
+    };
+    let end = offset.checked_add(len as u64).ok_or("storage range overflow")?;
+    if len == 0 || offset < start || end > start + size {
+        return Err(format!("write outside {area}: offset {offset}, length {len}"));
+    }
+    Ok(())
+}
+
 /// The places of the card OOS writes images to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Region {
@@ -46,6 +63,13 @@ pub enum Region {
 }
 
 impl Region {
+    fn area(self) -> &'static str {
+        match self {
+            Self::Recovery => "recovery",
+            Self::Slot => "rollback",
+            Self::Fallback => "fallback",
+        }
+    }
     pub fn lba(self) -> u64 {
         match self {
             Region::Recovery => RECOVERY_LBA,
@@ -186,10 +210,13 @@ impl Card {
         Ok(b)
     }
 
-    /// The stock partition table (as `oos-oneshot` and `card-install.py` check it).
+    /// The stock partition table, required before every raw write.
     pub fn check_layout(&mut self) -> Result<(), String> {
         let raw = self.read(PARM_LBA, 1024).map_err(|e| format!("cannot read the PARM block: {}", e))?;
         let text: String = raw.iter().filter(|&&c| c != 0).map(|&c| (c as char).to_ascii_lowercase()).collect();
+        if !text.starts_with("parm") {
+            return Err("unexpected partition table (missing PARM magic): nothing written".into());
+        }
         for w in ACTIVE.parm_marks {
             if !text.contains(w) {
                 return Err(format!(
@@ -232,30 +259,37 @@ impl Card {
     /// Write `img` to `r` and read it back from the card. Only these regions can be written, and only an image no
     /// longer than the region.
     pub fn write_image(&mut self, r: Region, img: &[u8]) -> Result<(), String> {
-        if !self.write {
-            return Err("card opened read only".into());
-        }
         if img.len() > r.max() {
             return Err(format!("{} bytes do not fit {}", img.len(), r.name()));
         }
         let mut data = img.to_vec();
         data.resize(img.len().div_ceil(SECTOR as usize) * SECTOR as usize, 0);
-        let off = r.lba() * SECTOR;
-        let io = |e: std::io::Error| format!("writing {}: {}", r.name(), e);
-        self.f.seek(SeekFrom::Start(off)).map_err(io)?;
+        self.write_checked(r.area(), r.lba() * SECTOR, &data)
+    }
+
+    /// The only raw write boundary: named ranges, stock layout, sync, cache eviction and readback.
+    pub fn write_checked(&mut self, area: &str, offset: u64, data: &[u8]) -> Result<(), String> {
+        check_range(area, offset, data.len())?;
+        if !self.write {
+            return Err("card opened read only".into());
+        }
+        self.check_layout()?;
+        let io = |e: std::io::Error| format!("writing {area}: {e}");
+        self.f.seek(SeekFrom::Start(offset)).map_err(io)?;
         #[cfg(test)]
-        if self.cut == Some(r) {
-            // a power cut in the middle of the write (tests)
+        if self.cut.is_some_and(|r| r.lba() * SECTOR == offset) {
             self.cut = None;
             self.f.write_all(&data[..data.len() / 2]).map_err(io)?;
             return Err("power cut".into());
         }
-        self.f.write_all(&data).map_err(io)?;
+        self.f.write_all(data).map_err(io)?;
         self.f.sync_all().map_err(io)?;
-        self.drop_cache(off, data.len());
-        let back = self.read(r.lba(), data.len()).map_err(|e| format!("reading {} back: {}", r.name(), e))?;
+        self.drop_cache(offset, data.len());
+        self.f.seek(SeekFrom::Start(offset)).map_err(io)?;
+        let mut back = vec![0; data.len()];
+        self.f.read_exact(&mut back).map_err(io)?;
         if back != data {
-            return Err(format!("READ-BACK MISMATCH in {}", r.name()));
+            return Err(format!("READ-BACK MISMATCH in {area}"));
         }
         Ok(())
     }
@@ -293,28 +327,14 @@ impl Card {
     }
 
     fn set_magic(&mut self, to: &[u8; 4], from: &[u8; 4]) -> Result<bool, String> {
-        let mut s = self.read(BOOT_LBA, SECTOR as usize).map_err(|e| e.to_string())?;
-        if &s[..4] == to {
+        let current = self.boot_magic().map_err(|e| e.to_string())?;
+        if &current == to {
             return Ok(false);
         }
-        if &s[..4] != from {
-            return Err(format!(
-                "boot magic is '{}', neither KRNL nor OOSK: left alone",
-                String::from_utf8_lossy(&s[..4])
-            ));
+        if &current != from {
+            return Err("unknown boot magic: left alone".into());
         }
-        if !self.write {
-            return Err("card opened read only".into());
-        }
-        s[..4].copy_from_slice(to);
-        let io = |e: std::io::Error| format!("writing the boot magic: {}", e);
-        self.f.seek(SeekFrom::Start(BOOT_LBA * SECTOR)).map_err(io)?;
-        self.f.write_all(&s).map_err(io)?;
-        self.f.sync_all().map_err(io)?;
-        self.drop_cache(BOOT_LBA * SECTOR, SECTOR as usize);
-        if self.boot_magic().map_err(|e| e.to_string())? != *to {
-            return Err("boot magic did not stick".into());
-        }
+        self.write_checked("boot", BOOT_LBA * SECTOR, to)?;
         Ok(true)
     }
 }

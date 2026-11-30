@@ -4,6 +4,7 @@
 scripts that use it: card-install.py, switch.py, sdcard-layout.py and the image's oos-oneshot. Offline, on card
 images in a temporary folder; no card, no scope."""
 import contextlib
+import functools
 import importlib.util
 import io
 import os
@@ -12,13 +13,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 sys.path.insert(0, os.path.join(ROOT, "boot"))
 import boardconf  # noqa: E402
 
 BOARD = boardconf.load()
-BOARD_FILE = os.path.join(ROOT, "rootfs", "board", BOARD["OOS_BOARD"], "etc", "oos-board")
 SECTOR = 512
 # the partitions of the stock table up to the data partition, as its CMDLINE writes them (upper case hex)
 STOCK = ("0x00002000@0x00002000(uboot),0x00002000@0x00004000(trust),0x00002000@0x00006000(misc),"
@@ -64,6 +65,19 @@ class CheckParm(unittest.TestCase):
         self.assertEqual(boardconf.check_parm(raw[:i] + b"\0\0" + raw[i:]), [])
 
 
+@functools.cache
+def update_binary():
+    import json
+    result = subprocess.run(["cargo", "build", "--locked", "--bin", "oos-update", "--message-format=json"],
+                            cwd=os.path.join(ROOT, "fpgad"), capture_output=True, text=True, check=True)
+    for line in result.stdout.splitlines():
+        message = json.loads(line)
+        if message.get("reason") == "compiler-artifact" and message.get("target", {}).get("name") == "oos-update":
+            if message.get("executable"):
+                return message["executable"]
+    raise AssertionError("oos-update executable missing from build output")
+
+
 class Scripts(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -105,10 +119,32 @@ class Scripts(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("(recovery)", bad.stderr)
 
+    def test_card_install_write_errors_keep_the_restore_hint(self):
+        ci = load_script("card_install", os.path.join(ROOT, "boot", "card-install.py"))
+        source = os.path.join(self.tmp.name, "recovery.bin")
+        with open(source, "wb") as f:
+            f.write(b"KRNL" + bytes(508))
+        for area in ("recovery", "fallback"):
+            def write(f, name, offset, data, board):
+                if name == area:
+                    raise OSError("card readback mismatch")
+
+            argv = ["card-install.py", "restore", self.card(parm()), "--backup", source,
+                    "--backup-dir", self.tmp.name, "--fallback-stock", "--execute"]
+            with self.subTest(area=area), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(ci, "check_parm"), \
+                    mock.patch.object(ci, "read", side_effect=[bytes(512), b"KRNL" + bytes(508), bytes(512)]), \
+                    mock.patch.object(ci, "write_checked", side_effect=write), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    ci.main()
+                self.assertIn("card readback mismatch", str(error.exception))
+                self.assertIn("card-install.py restore TARGET --backup", str(error.exception))
+
     def oneshot(self, table, boot_magic):
         img = self.card(table, boot_magic)
         log = os.path.join(self.tmp.name, "log")
-        env = dict(os.environ, OOS_BOARD_FILE=BOARD_FILE, OOS_DEV=img, OOS_LOG=log, OOS_TEST="1")
+        env = dict(os.environ, OOS_DEV=img, OOS_LOG=log, OOS_UPDATE=update_binary())
         r = subprocess.run(["sh", os.path.join(ROOT, "rootfs", "initramfs", "bin", "oos-oneshot")], env=env,
                            capture_output=True, text=True)
         with open(img, "rb") as f:
@@ -120,7 +156,8 @@ class Scripts(unittest.TestCase):
     def test_oneshot_passes_the_stock_table(self):
         # boot already KRNL: the check passes and nothing is written
         code, log, magic = self.oneshot(parm(), b"KRNL")
-        self.assertIn("boot already valid", log)
+        self.assertEqual(code, 0, log)
+        self.assertIn("next boot: stock", log)
         self.assertEqual(magic, b"KRNL")
 
     def test_oneshot_refuses_a_table_without_recovery(self):

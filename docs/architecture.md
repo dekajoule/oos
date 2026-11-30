@@ -43,6 +43,7 @@ flowchart TB
         ui["oos-ui<br/>screen, acquisition, analysis, remote control"]
         gpu["oos-gpu<br/>puts the picture together on the GPU, optional"]
         fpgad["oos-fpgad<br/>cold boot of the FPGA, service commands"]
+        update["oos-update<br/>checked card writes, boot selection, updates"]
         net["Network programs<br/>udhcpc, wpa_supplicant, nftables, Dropbear"]
         bt["Bluetooth<br/>oos-bt, dbus-daemon, bluetoothd"]
         kernel["Linux kernel<br/>PCIe and XDMA, DRM, GPIO, UART, input"]
@@ -52,12 +53,14 @@ flowchart TB
     hw["FPGA, front ends, ADC, panel MCU, display, touch"]
     rcs -- "starts" --> ui
     rcs -- "cold-boot --execute" --> fpgad
+    rcs -- "oos-oneshot: disarm before update state" --> update
     rcs -- "starts" --> net
     rcs -- "starts" --> bt
     bt -- "pairings" --> data
     ui -- "layers and trace maps: shared memory, a Unix socket" --> gpu
     ui -- "device files" --> kernel
     fpgad -- "device files" --> kernel
+    update -- "buffered SD block device" --> kernel
     gpu -- "scan-out buffers" --> kernel
     kernel -- "PCIe, GPIO, UART, DRM" --> hw
     ui -- "reads and writes" --> data
@@ -65,7 +68,7 @@ flowchart TB
 ```
 
 Drawn from: `rootfs/initramfs/etc/rcS`, `rootfs/initramfs/bin/`, `ui/src/main.rs`, `ui/src/gpu.rs`, `fpgad/src/main.rs`,
-`hal/src/dho/calfile.rs`, [boot.md](boot.md).
+`fpgad/src/bin/oos-update.rs`, `hal/src/update/card.rs`, `hal/src/dho/calfile.rs`, [boot.md](boot.md).
 
 ## Boot and system
 
@@ -82,6 +85,10 @@ initramfs /etc/rcS:  oos-oneshot (KRNL back, next power-on = stock) + start coun
                      oos-board bring-up (oos-fpgad cold-boot --execute --power-on) (order and status: boot.md)
 FPGA:                cold boot by OOS (default); the warm hand-over from the stock system still works
 ```
+
+`oos-oneshot` waits for the card node and calls `oos-update disarm` through the shared checked writer, without
+reading update state. Data mounting waits for its partition node. Both waits are bounded to ten seconds
+([boot.md](boot.md#oos-start-up-after-the-kernel-rcs)).
 
 Kernel: a 6.12 GPL kernel rebuilt in Docker (`kernel/`; sources and licences in `kernel/README.md`), with the DHO900 DTS (fan hog, pwm-gpio beeper,
 AFE/PLL GPIO line names). PCIe host and XDMA are modules, loaded only when the FPGA is up.

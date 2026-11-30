@@ -48,6 +48,10 @@ Signatures protect against damaged files, not against an attacker: the community
 Use the whole SD card in a reader; see
 [card target checks](https://github.com/dekajoule/oos/blob/main/docs/boot.md#medium).
 
+Boot selection changes only its four bytes, after checking the stock layout and byte limits; `misc` is left alone.
+The host selector preserves the rest of the sector for raw readers. These checked write paths are host-tested,
+not yet verified on hardware.
+
 - **One-shot mode:** switch off and on. **System > Back to stock** says the same.
 - **Persist mode:** **System > Boot mode > One-shot**, then switch off and on. Or, with the card in a reader:
   `sudo python3 boot/switch.py stock /dev/rdiskM --execute`

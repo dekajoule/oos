@@ -15,7 +15,7 @@ It does NOT read the boot command in `misc` on a normal power-on (tested 2026-11
 import argparse, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import boardconf
-from cardio import open_card
+from cardio import open_card, write_checked
 
 SECTOR = 512
 BOARD = boardconf.load()
@@ -53,9 +53,9 @@ def main():
         return
     writes = []
     if boot[:4] != want:
-        writes.append((BOOT_LBA, want + boot[4:]))
+        writes.append((BOOT_LBA, want))
     if fix_backup:
-        writes.append((BACKUP_LBA, b"KRNL" + bak[4:]))
+        writes.append((BACKUP_LBA, b"KRNL"))
     if not a.execute:
         for lba, sec in writes:
             print(f"dry run: would write {sec[:4]!r} at LBA {lba}")
@@ -63,11 +63,8 @@ def main():
         return
     with open_card(a.target, "r+b") as f:
         for lba, sec in writes:
-            f.seek(lba * SECTOR)
-            f.write(sec)
-        os.fsync(f.fileno())
-        ok = all(rd(f, lba) == sec for lba, sec in writes)
-    print("written and verified" if ok else "READ-BACK MISMATCH")
+            write_checked(f, "boot" if lba == BOOT_LBA else "fallback-selector", lba * SECTOR, sec, BOARD)
+    print("written and verified")
 
 
 if __name__ == "__main__":

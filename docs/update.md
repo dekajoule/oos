@@ -23,6 +23,11 @@ Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/s
 
 ## What it protects against
 
+Raw writes check the stock layout and a named byte range at the write boundary; `misc` and the protected areas
+are never written. Boot selection changes only four bytes. Host tools preserve their containing sector for raw
+readers; the scope uses buffered four-byte I/O. See [boot selection](boot.md#how-the-stock-loader-chooses) for the
+write guarantees and hardware verification status.
+
 | Failure | What happens |
 |---|---|
 | package damaged in transfer, or not signed by a trusted key (the community key is public, so this stops mistakes, not an attacker: see "Keys") | refused before anything is written |
@@ -195,6 +200,7 @@ write the image directly: then power-cycle to start it on trial.
 | `oos-update install FILE [--execute] [--downgrade] [--force] [--no-kexec \| --new-dt]` | see above |
 | `oos-update kexec-check FILE` | load and unload the package's kernel for a kexec start; nothing written |
 | `oos-update rollback [--execute]` | slot -> recovery (checked against its SHA-256 first), arm OOS |
+| `oos-update disarm` | early boot: restore stock selection without reading or changing update state; used by `oos-oneshot` after waiting up to ten seconds for the card node |
 | `oos-update confirm` | end a trial by hand (after stopping oos-ui for development, `/tmp/oos-ui.off`) |
 | `oos-update mode persist` / `oneshot` | persist: OOS arms itself again after each confirmed start, and is selected for the next power-on at once; oneshot: stock is selected at once. The GUI has this as System > Boot mode |
 | `oos-update verify FILE` | signature and image check, anywhere (`--keys` only here and for card-file tests) |

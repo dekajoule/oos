@@ -23,6 +23,7 @@
 //!                                          yet (hal target `variants`; docs/install-usb.md 4)
 //!   oos-update confirm                     end the trial by hand (the watcher normally does it); only once the image
 //!                                          on trial runs
+//!   oos-update disarm                      early boot: restore stock selection, without update state
 //!   oos-update arm                         select OOS for the next power-on: only a valid image in recovery, never
 //!                                          while an update job runs (oos-boot-oos-again)
 //!   oos-update mode oneshot|persist        oneshot (default): every power-on after an OOS start boots stock;
@@ -218,6 +219,10 @@ fn main() {
                 Ok(false) => println!("no image on trial"),
                 Err(e) => die(&e),
             }
+        }
+        "disarm" => {
+            open_card(&a, true).disarm_oos().unwrap_or_else(|e| die(&e));
+            println!("next boot: stock");
         }
         "arm" => {
             need_data(&a);
