@@ -568,6 +568,13 @@ go to the nearest recorded step of each (by ratio), and the state is made from t
   0x54/0x55, follows the channel; they do not change with the time base: an MHO934's recording, issue #248);
 - the front end: the channel's switch-on set, then the scale's words, and the scale's select lines.
 
+The front end and its select lines get the whole sequence only the first time a channel is set. After that a new
+setting sends, for each register, its last word where the register holds another value, and sets only the select
+lines whose level changes. Up to mho-dev-59 the input relays clicked at each change of offset or time base (**seen
+on the unit**: an MHO934, mho-dev-58, issue #248); the switch-on set sent again at every setting is **assumed** to be
+the cause, and that the front end keeps its registers between settings (not yet verified on hardware). A file
+`/oos/mho-afe-every-word` sends the whole sequence at every setting again, as before.
+
 The sample interval is the reciprocal of the sample rate the stock system reported, the trigger at the pre-trigger
 count 0x4050, the points read the record's depth (at most 100 000, from the record's middle). The first two
 acquisitions after a change are dropped while the board settles. From mho-dev-58 on the horizontal position moves the

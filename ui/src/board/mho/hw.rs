@@ -24,7 +24,7 @@ use oos_hal::mho::afe_bus::{AfeBus, GpioAfe, Line};
 use oos_hal::mho::bus::{Bar1, Bus, DmaBuf};
 use oos_hal::mho::settings::{self, Plan, Settings};
 use oos_hal::mho::{acq, datalines, la, record, snapshot, sweep, tpu, vertical};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 /// The unit's snapshot and its recording of the stock settings, as `oos-mho-live` leaves them.
@@ -50,6 +50,9 @@ const DELAY_ONE_LANE: &str = "/oos/mho-delay-one-lane";
 /// The ADCs' data lines are calibrated once at the start (`datalines::calibrate`; verified on an MHO934, mho-dev-57,
 /// issue #248), unless this file is there.
 const ADC_LINES_OFF: &str = "/oos/mho-adc-lines-off";
+/// With this file there, every new setting writes its front ends' whole sequence again, as up to mho-dev-59 (`Front`):
+/// to compare on a unit.
+const AFE_EVERY_WORD: &str = "/oos/mho-afe-every-word";
 /// How long one acquisition may take to complete at least (`Now::done_ms` adds twice the record's span: a 1 s limit
 /// left 50 and 100 ms/div broken on an MHO98, issue #4), the frames dropped after a change while the board settles (the
 /// first two after the set-up came with spikes on an MHO98, issue #491), and the pause between frames.
@@ -186,6 +189,35 @@ impl Now {
     /// the trigger in the window (`pre`), with the trigger kept inside it.
     fn start(&self) -> u32 {
         (self.depth.saturating_sub(self.n) / 2).min(self.pre).max(self.pre.saturating_sub(self.n.saturating_sub(1)))
+    }
+}
+
+/// What the front ends and their select lines hold, as this thread wrote them.
+#[derive(Default)]
+struct Front {
+    afe: HashMap<(usize, u8), u16>,
+    select: HashMap<u32, bool>,
+}
+
+impl Front {
+    /// The front-end frames of a plan to send: every one, in order, for a channel this thread has not set yet; for a
+    /// channel it set, the last frame of each register, where the register holds another value. Sending the
+    /// channel's switch-on set again at every new setting switched the input relays to and fro at each change of
+    /// offset or time base (an MHO934, mho-dev-58, issue #248).
+    fn frames(&mut self, afe: &[(usize, u8, u16)]) -> Vec<(usize, u8, u16)> {
+        let set: Vec<usize> = afe.iter().map(|f| f.0).filter(|&c| self.afe.keys().any(|k| k.0 == c)).collect();
+        let last = |i: usize, c: usize, r: u8| !afe[i + 1..].iter().any(|f| (f.0, f.1) == (c, r));
+        let out = (afe.iter().enumerate())
+            .filter(|&(i, &(c, r, d))| !set.contains(&c) || (last(i, c, r) && self.afe.get(&(c, r)) != Some(&d)))
+            .map(|(_, &f)| f)
+            .collect();
+        self.afe.extend(afe.iter().map(|&(c, r, d)| ((c, r), d)));
+        out
+    }
+
+    /// The select lines of a plan to set: those at another level than this thread left them.
+    fn lines(&mut self, select: &[(u32, bool)]) -> Vec<(u32, bool)> {
+        select.iter().filter(|&&(g, v)| self.select.insert(g, v) != Some(v)).copied().collect()
     }
 }
 
@@ -353,7 +385,7 @@ fn run(out: &HwShared) {
     adc_lines(&mut bar, &s, &status);
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
-    let mut now = Now::recorded(&s, depth);
+    let (mut now, mut front) = (Now::recorded(&s, depth), Front::default());
     let mut sh = s.shadows();
     if std::path::Path::new(S1000_STOCK).exists() {
         sh.s1000 = snapshot::S1000;
@@ -404,7 +436,7 @@ fn run(out: &HwShared) {
                 if !w.chans.is_empty() {
                     match plan_for(st, &w, fast, roll) {
                         Ok((p, k)) => {
-                            apply(&mut bar, afe.as_mut(), &p, sh.s1000, adc_sync);
+                            apply(&mut bar, afe.as_mut(), &mut front, &p, sh.s1000, adc_sync);
                             // the plan wrote the recorded level words (the stock level, 0 V): the screen's again
                             trig_set = None;
                             keep_1154 = p.fpga.iter().find(|w| w.0 == 0x1154).map_or(keep_1154, |w| w.1);
@@ -673,7 +705,7 @@ fn roll_sweep(bar: &mut Bar1, roll: bool, before: &mut Option<[u32; 3]>) {
 
 /// Sets the board to a plan: the ADCs' registers that read otherwise, the FPGA's words, the front end's words and
 /// select lines (the MHO900's channel n on the bus's chip select 4 - n).
-fn apply(bar: &mut Bar1, afe: Option<&mut GpioAfe>, p: &Plan, s1000: u32, adc_sync: bool) {
+fn apply(bar: &mut Bar1, afe: Option<&mut GpioAfe>, front: &mut Front, p: &Plan, s1000: u32, adc_sync: bool) {
     let wait = || std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
     for (n, regs) in p.adc.iter().enumerate() {
         for (&r, &v) in regs {
@@ -723,12 +755,15 @@ fn apply(bar: &mut Bar1, afe: Option<&mut GpioAfe>, p: &Plan, s1000: u32, adc_sy
             bar.wr(0x1000, v);
         }
     }
+    if std::path::Path::new(AFE_EVERY_WORD).exists() {
+        *front = Front::default();
+    }
     if let Some(afe) = afe {
-        for &(c, r, d) in &p.afe {
+        for (c, r, d) in front.frames(&p.afe) {
             afe.write(4 - c, r, d);
         }
     }
-    for &(g, v) in &p.select {
+    for (g, v) in front.lines(&p.select) {
         if let Some(name) = acq::afe::select_name(g) {
             if let Err(e) = Line::output(&name, v) {
                 eprintln!("oos-ui mho: {}: {}", name, e);
@@ -1024,6 +1059,25 @@ mod tests {
         assert_eq!(now.position(100e-9, false), Some([(0x4050, 400), (0x4054, 600)]));
         assert_eq!(now.position(100e-9, false), None);
         assert_eq!(now.position(100e-9, true), Some([(0x4050, 500), (0x4054, 500)]));
+    }
+
+    // Break it catches: the switch-on set sent again at a new setting (the input relays click at each change), a
+    // register that changed left unsent, a channel set for the first time sent without its switch-on set.
+    #[test]
+    fn a_new_setting_sends_the_front_ends_only_what_changed() {
+        let mut f = Front::default();
+        // CH1 for the first time: the switch-on set (coupling 0x8440), then the scale's words, all of them
+        let first = [(1, 0x07, 0x8440), (1, 0x2e, 0x5fcb), (1, 0x07, 0x0440), (1, 0x28, 0x7fd0)];
+        assert_eq!(f.frames(&first), first);
+        // the offset changed: only its word, not the switch-on set's coupling and back
+        let offset = [(1, 0x07, 0x8440), (1, 0x2e, 0x5fcb), (1, 0x07, 0x0440), (1, 0x28, 0x7e11)];
+        assert_eq!(f.frames(&offset), [(1, 0x28, 0x7e11)]);
+        assert_eq!(f.frames(&offset), []);
+        // another range: the coupling's last word; CH2 for the first time: all of its own
+        let both = [(1, 0x07, 0x8440), (1, 0x07, 0x8540), (2, 0x07, 0x8440), (2, 0x07, 0x0440)];
+        assert_eq!(f.frames(&both), [(1, 0x07, 0x8540), (2, 0x07, 0x8440), (2, 0x07, 0x0440)]);
+        assert_eq!(f.lines(&[(149, true), (131, false)]), [(149, true), (131, false)]);
+        assert_eq!(f.lines(&[(149, true), (131, true)]), [(131, true)]);
     }
 
     #[test]
