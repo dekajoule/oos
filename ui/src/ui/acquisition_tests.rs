@@ -1784,6 +1784,34 @@ fn spectrum_panes_request_native_and_deep_raw_samples() {
         assert_eq!(!crate::board::policy::compress::raw_consumers_off(&ui.m), every);
         assert!(crate::deepmeas::want(&ui.m).is_some());
     }
+    // Insufficient room hides a selected pane without changing the saved selection.
+    let screen = ui.scr;
+    ui.scr.h = 300;
+    ui.m.pane = tables::PANE_SPECTRUM;
+    ui.step(0.0);
+    assert_eq!(ui.pane_h(), 0);
+    assert!(!ui.m.spectrum_needs_raw());
+    assert!(crate::deepmeas::want(&ui.m).is_none());
+    assert!(crate::board::policy::compress::raw_consumers_off(&ui.m));
+    ui.scr = screen;
+    // XY hides the pane as well. Showing it again restores the policy.
+    ui.xy = true;
+    ui.m.pane = tables::PANE_SPECTRUM;
+    ui.step(0.0);
+    assert_eq!(ui.pane_h(), 0);
+    assert!(!ui.m.spectrum_needs_raw());
+    assert!(crate::deepmeas::want(&ui.m).is_none());
+    assert!(crate::board::policy::compress::raw_consumers_off(&ui.m));
+    ui.xy = false;
+    ui.step(0.0);
+    assert!(ui.m.spectrum_needs_every_raw());
+    for density in ["Four", "Scope"] {
+        ui.select_option(Item::WinLayout, density);
+        ui.step(0.0);
+        assert_eq!(ui.pane_h(), 0);
+        assert!(crate::deepmeas::want(&ui.m).is_none());
+        assert!(crate::board::policy::compress::raw_consumers_off(&ui.m));
+    }
     ui.m.pane = 0;
     ui.step(0.0);
     assert!(!shared.lock().unwrap().needs_raw);

@@ -136,7 +136,7 @@ impl super::Model {
     pub fn spectrum_needs_raw(&self) -> bool {
         self.spec_src.ch().is_some_and(|c| self.ch[c].on)
             && (self.view == AView::Spectrum
-                || self.view == AView::Scope && matches!(self.pane, PANE_SPECTRUM | PANE_RESULTS))
+                || self.view == AView::Scope && self.pane_visible && matches!(self.pane, PANE_SPECTRUM | PANE_RESULTS))
     }
 
     /// A spectrum shown live (the view or the spectrum pane): every record raw, live compression off. The Results

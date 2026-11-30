@@ -139,7 +139,7 @@ fn spectrum_short_and_bad_input() {
     assert!(spectrum::analyze(&[f32::NAN; 100], 1e-6, &s, &mut None).dbv.is_empty());
     let mut v = sample(|t| (2.0 * PI * 1e3 * t).sin(), 0.0, 1e-5, 1000);
     v[10] = f32::NAN;
-    assert!(spectrum::analyze(&v, 1e-5, &s, &mut None).dbv.iter().all(|x| x.is_finite()));
+    assert!(spectrum::analyze(&v, 1e-5, &s, &mut None).dbv.is_empty());
     assert!(spectrum::distortion(&[0.0; 10], 1e-6, None, 5).is_none());
     assert!(spectrum::max_peak(&spectrum::Spectrum::default()).is_none());
     assert!(spectrum::occupied_bw(&spectrum::Spectrum::default(), 99.0).is_none());

@@ -233,6 +233,7 @@ impl Ui {
         self.step_polls(dt_wall);
         self.sample_capture_rate();
         self.step_guards();
+        self.m.pane_visible = self.pane_h() > 0;
         let (hw_seg, final_done) = self.step_run_state();
         let persist = PERSIST[self.m.persist].1;
         self.step_refresh(dt_wall);

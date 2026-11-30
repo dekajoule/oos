@@ -228,7 +228,7 @@ GitHub issue.
 Harmonics in the Spectrum menu sets how far the view follows the signal, All shows the whole band. For exact amplitudes choose the Flattop window. The default Blackman window resolves more.
 
 FFT and stepped Bode need uniformly timed samples. A min/max or Peak record shows why analysis is unavailable.
-The Spectrum and Results panes request raw data when available. HiRes uses its averaged points; free-sweep min/max
+The Spectrum and Results panes request raw data when visible and available. HiRes uses its averaged points; free-sweep min/max
 data provides amplitude only. A reference saved to a file and loaded again counts as samples: the file does not
 keep whether it held min/max values. On deep records in Run the spectrum stays that of the last raw read while
 min/max records come in between.

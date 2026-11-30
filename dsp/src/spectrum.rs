@@ -230,8 +230,7 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
     if !(stop > start) {
         (start, stop) = (0.0, nyq);
     }
-    let mut fs = fs0;
-    let mut stages = 0;
+    let (mut fs, mut stages) = (fs0, 0);
     while fs / 2.0 >= OVERSAMPLE * stop && x.len() >= 128 {
         halve(&mut x);
         fs /= 2.0;
@@ -240,9 +239,8 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
     let m = x.len();
     let points = if s.points >= 2 { s.points } else { 801 };
     let ddf = (stop - start) / (points - 1) as f64;
-    let e = enbw(s.window);
     let rbw_req = if s.rbw > 0.0 && s.rbw.is_finite() { s.rbw } else { (stop - start) / 100.0 };
-    let l = ((e * fs / rbw_req).round().min(1e9) as usize).clamp(16, m.min(MAX_WINDOW));
+    let l = ((enbw(s.window) * fs / rbw_req).round().min(1e9) as usize).clamp(16, m.min(MAX_WINDOW));
     // where the record sets the window, a record that varies by a sample must not restart the averaging
     let l = if l == m && l >= 256 { l / 64 * 64 } else { l };
     let n0 = l.next_power_of_two();
@@ -256,8 +254,7 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
     let nseg = nseg_all.min((MAX_WORK / n).max(1));
     let st = state.get_or_insert_with(Avg::default);
     st.prepare_window(s.window, l, n);
-    let w = &st.win;
-    let wsum = st.wsum;
+    let (w, wsum) = (&st.win, st.wsum);
     let rbw = st.enbw * fs / l as f64;
     // the mean goes before the window: no DC skirt over the low lines. The trace gets DC back further down.
     let mean = x.iter().map(|&v| v as f64).sum::<f64>() / m as f64;

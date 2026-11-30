@@ -145,6 +145,9 @@ fn compute_job(job: &Job) -> Result<Signal, &'static str> {
             if let Some(reason) = input.timing_problem() {
                 return Err(reason);
             }
+            if oos_dsp::math::finite_span(a).is_none() {
+                return Err("FFT needs a record without missing samples");
+            }
             let (df, spectrum) = oos_dsp::math::spectrum(a, dt, c.win);
             return Ok(Signal {
                 input: crate::wave::SampleKind::Raw,
@@ -555,5 +558,29 @@ mod tests {
         assert_eq!(ui.math_record(1).err(), crate::wave::SampleKind::Envelope.timing_problem());
         ui.m.math_a = MATH_REF_BASE;
         assert_eq!(ui.math_record(1).err(), crate::wave::SampleKind::Envelope.timing_problem());
+    }
+    #[test]
+    fn fft_reports_missing_samples_from_channels_and_arithmetic() {
+        let mut ui = refs();
+        let mut rec = Ui::blank_record();
+        rec.dt = 1.0;
+        rec.ch[0] = vec![1.0; 128];
+        rec.ch[0][64] = f32::NAN;
+        ui.last[0] = Some(rec);
+        ui.m.ch[0].on = true;
+        ui.m.math = MathOp::Fft;
+        ui.m.math_a = 0;
+        let reason = Some("FFT needs a record without missing samples");
+        assert_eq!(ui.math_record(0).err(), reason);
+
+        ui.m.math = MathOp::Div;
+        ui.m.math_a = MATH_REF_BASE;
+        ui.m.math_b = MATH_REF_BASE + 1;
+        ui.m.math_select(1);
+        ui.m.math = MathOp::Fft;
+        ui.m.math_a = NCH;
+        let divisor = ui.refs[1].as_mut().unwrap();
+        divisor.v = vec![1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0].into();
+        assert_eq!(ui.math_record(1).err(), reason);
     }
 }
