@@ -25,6 +25,28 @@ decoded record; merge is spread over the records of its hand-overs.
 - The decode is 5 to 25 %. CPU time is 75 to 95 % of wall time.
 - The share of pictures that show no new frame varies from 0 to 20 % between runs of the same view.
 
+## Benchmark plan
+
+Blind time is the fraction of wall time in which a trigger-qualified signal event cannot become an accepted record.
+An accepted record is one admitted by acquisition, whether or not it is later drawn. For a fixed record span, measure
+`1 - accepted_records * record_span / wall_time`, with record span and wall time in seconds over the same observation
+interval. This coverage estimate assumes non-overlapping accepted record spans. Where the image reports offered and
+accepted trigger counters, use `1 - accepted_triggers / offered_triggers` over that interval and state that method.
+A run with no offered triggers has no counter-based result. Report the method, interval, counts and record span so
+the result can be checked; stage CPU time and drawn frames alone do not measure blind time.
+
+The minimum cells are CH1 in Vectors at 200 ns/div, 1 us/div and 10 us/div; CH1/2/4 enabled in Vectors at 1 us/div;
+and one slow time base, with its exact time base and enabled channels recorded. For every cell record the input,
+V/div, time base, acquisition mode and trigger source, plus the build and FPGA image used. Compare before and after
+on the same unit, with the same input and settings, on one boot. Keep both results and their evidence with the
+baseline here; results from different boots do not satisfy this baseline rule.
+
+## Benchmark status
+
+The stage CPU figures above are the measured basis, not blind-time baselines. No blind-time results are recorded yet.
+`tools/device-bench.py` has no blind-time field. Reporting it in the bench is a follow-up to this documentation-only
+change; that follow-up must record the required cells and paired baselines here before claiming an improvement.
+
 ## Hardware figures of the DHO800/DHO900
 
 - Not yet verified on hardware, from the SoC's documentation: 64-byte lines, 32 KiB L1 data cache per core, 512 KiB

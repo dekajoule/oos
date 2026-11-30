@@ -70,7 +70,9 @@ asked that the successor of ADR 0081 and the data-oriented design be sections of
     decision 7 report p50 and p99, because a layout that is fast on average but spills now and then shows as a
     stutter.
 
-Pipeline and FPGA changes report the benchmark suite against the recorded baselines; blind time is its headline number.
+Pipeline and FPGA changes report the benchmark suite against the recorded baselines; blind time is its headline
+number. The [plan page](../../draw-pipeline-plan.md#benchmark-plan) defines the measure, required cells and baseline
+rule, and holds the numbers.
 
 ### Invariants, each checkable
 
