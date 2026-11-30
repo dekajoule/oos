@@ -483,6 +483,13 @@ pub fn kexec_stage(
 
 /// The kexec start is over without the install it was for (the load or the start failed, or the started image could
 /// not install itself): forget it, with `event` as the last event.
+/// `kexec_clear` for a caller that holds the update lock (`held`): the lock goes first. `lock` takes a flock on a
+/// descriptor of its own, which waits for ever on one this process holds.
+pub fn kexec_refused(held: Lock, state_path: &Path, event: &str) -> Result<(), String> {
+    drop(held);
+    kexec_clear(state_path, event)
+}
+
 pub fn kexec_clear(state_path: &Path, event: &str) -> Result<(), String> {
     let _l = lock(state_path)?;
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;

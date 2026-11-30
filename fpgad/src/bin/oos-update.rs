@@ -381,6 +381,26 @@ fn quiesce() -> Quiet {
     Quiet { links, routes, display }
 }
 
+/// The board's part of stopping for a kexec start (`oos-board kexec-quiesce`: on the DHO the FPGA's drivers and the PCIe
+/// host driver unloaded, PERST low). Ok(true) when the board took its hardware down, Ok(false) without a board script,
+/// Err with what the board said when it could not.
+#[cfg(target_os = "linux")]
+fn board_quiesce() -> Result<bool, String> {
+    const BOARD: &str = "/bin/oos-board";
+    if !Path::new(BOARD).exists() {
+        return Ok(false);
+    }
+    let o = std::process::Command::new(BOARD).arg("kexec-quiesce").output().map_err(|e| format!("{}: {}", BOARD, e))?;
+    let said = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    if !o.status.success() {
+        return Err(if said.is_empty() { format!("{} kexec-quiesce: {}", BOARD, o.status) } else { said });
+    }
+    if !said.is_empty() {
+        tell(&said);
+    }
+    Ok(true)
+}
+
 #[cfg(target_os = "linux")]
 fn restore(q: &Quiet) {
     if q.display {
@@ -443,6 +463,22 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
     stop_watcher();
     stop_ui();
     let q = quiesce();
+    // the FPGA link down before the next kernel reloads the FPGA; a driver that stays loaded refuses the kexec start,
+    // and with the link half down this build cannot go on: it restarts warm, nothing installed
+    let released = match board_quiesce() {
+        Ok(released) => released,
+        Err(why) => {
+            let _ = kexec::unload();
+            let event = format!("kexec start of build {} refused ({}): nothing installed", short, why);
+            let _ = update::kexec_refused(lock, sp, &event);
+            notice(&format!(
+                "Update {}: the FPGA link could not be stopped for the kexec start ({}); nothing installed, restarting",
+                short, why
+            ));
+            let _ = std::process::Command::new("reboot").status();
+            std::process::exit(1)
+        }
+    };
     // the lock file is open for writing: /oos can only go read only without it
     drop(lock);
     // the kernel does not sync or unmount on kexec: the stick unmounted, everything synced, /oos read only
@@ -454,7 +490,15 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
         }
     }
     let e = kexec::start();
-    undo(&e, Some(&q));
+    if !released {
+        undo(&e, Some(&q));
+    }
+    // the FPGA link is down by now (`board_quiesce`): oos-ui cannot run on it again, a warm restart brings it back
+    let _ = kexec::unload();
+    let _ = update::kexec_clear(sp, &format!("kexec start of build {} failed ({}): nothing installed", short, e));
+    notice(&format!("Update {}: the kexec start failed ({}); nothing installed, restarting", short, e));
+    let _ = std::process::Command::new("reboot").status();
+    std::process::exit(1)
 }
 
 #[cfg(not(target_os = "linux"))]

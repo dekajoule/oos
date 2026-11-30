@@ -1070,3 +1070,22 @@ fn kexec_stage_takes_kexec_tools_for_the_same_tree_too() {
     let (_, staged) = kexec_stage(&mut f.card(), &f.state(), &p, &[pk()], &RUN, Some(&old), None, None).unwrap();
     assert!(staged.expect("a kexec start").tree.is_none());
 }
+
+// Break it catches: the refusal of a kexec start recorded while the caller still holds the update lock. A second flock
+// in the same process waits for ever: oos-update hung with the FPGA drivers half removed, no warm restart. The
+// harness waits a bounded time for the call, so the hang fails the test instead of stalling it.
+#[test]
+fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
+    let f = Fake::new("kexec-refused", Some(1));
+    let mut st = State { kexec: Some(KX_BUILD.into()), ..State::default() };
+    st.event = "starting".into();
+    st.save(&f.state()).unwrap();
+    let held = lock(&f.state()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = f.state();
+    std::thread::spawn(move || tx.send(kexec_refused(held, &path, "refused")));
+    let done = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the refusal waits on its own lock");
+    done.unwrap();
+    assert_eq!(f.st().kexec, None);
+    assert_eq!(f.st().event, "refused");
+}
