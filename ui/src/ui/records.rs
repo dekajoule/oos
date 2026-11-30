@@ -197,14 +197,24 @@ impl Ui {
                 return Some(view);
             }
         }
-        let rec = if memory { None } else { self.stop_picture() }.or(self.last[0].as_ref())?;
+        let rec =
+            if memory { self.stop.raw.as_ref().filter(|_| self.history.pos.is_none()) } else { self.stop_picture() }
+                .or(self.last[0].as_ref())?;
         let v = rec.ch.get(c)?;
         (!v.is_empty()).then_some((v.as_slice(), rec.dt, rec.t0))
     }
 
     /// The native record of channel `c` (the acquisition's samples, no envelope), its dt and t0. None without one.
     fn native_view(&self, c: usize) -> Option<(&[f32], f64, f64)> {
-        let raw = self.last[0].as_ref()?.raw.as_ref().filter(|r| !r.frame.envelope)?;
+        let raw = self
+            .stop
+            .raw
+            .as_ref()
+            .filter(|_| self.history.pos.is_none())
+            .or(self.last[0].as_ref())?
+            .raw
+            .as_ref()
+            .filter(|r| !r.frame.envelope)?;
         let v = raw.frame.ch.get(c)?;
         (!v.is_empty() && raw.frame.dt.is_finite() && raw.frame.dt > 0.0)
             .then(|| (v.as_slice(), raw.frame.dt, raw.t0 - raw.i0 as f64 * raw.frame.dt))

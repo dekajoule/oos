@@ -256,6 +256,14 @@ selected type, the software trigger finds the point again in the data). Only `De
 values when it is chosen, values that trigger on its signals; with every other source a new type keeps what the user
 set (width, pattern, levels), and the lower level of Slope, Runt and Window stays at or below the upper one.
 
+The hardware request publishes its settings, stamp, drawing view and hold under one shared lock before RUN is
+released. Queue readers reject a frame of an older stamp. Background measurement cache keys include that stamp.
+The DHO acquisition loop keeps the armed write range and retained ring slot together in `hw::plan::Armed`; all
+disarms invalidate overlapping retained slots. Held side units use the applied configuration before a view reread.
+`Ui::stop.raw` retains the accepted capture independently of a stopped view: RAW export and full-record measurements
+use it, and RUN restores it until a new eligible record arrives. These policies are host-tested, not yet verified
+on hardware in this port.
+
 ### Layers inside oos-ui
 
 Every module of `oos-ui` is in one layer, and a layer names only the layers below it that its row allows
@@ -306,6 +314,7 @@ checks the FPGA version before writing, refuses 0x1008 and the excluded FPGA slo
 `guard`). Meant to become the daemon that owns the FPGA once oos-ui and SCPI share one acquisition engine.
 `fpgad/src/main.rs` is the neutral part: it reads the unit, answers `model` and refuses another board; every other
 command goes to the module of the board family, `fpgad/src/dho/` (ADR 0067), whose header lists the commands.
+
 
 ## Where the structure is going
 

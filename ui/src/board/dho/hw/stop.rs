@@ -8,17 +8,16 @@
 use super::decode::decode_with;
 use super::plan::{disarm, final_replay, stop_plan};
 use super::slow::Io;
-use super::{execute, port};
+use super::{execute, port, report};
 use crate::board::{lock, Frame};
 use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::hz;
 use oos_hal::dho::seq::{self, Settings};
 
-/// The STOP between passes of the loop: the last batch (its read settings, parameters, newest frame in the ring), the
-/// view last read for, and whether arming is paused for a STOP (`Shared::hold`).
+/// The view last read for, and whether arming is paused for a STOP (`Shared::hold`). The retained ring slot
+/// belongs to `Armed`, so every disarm can invalidate it.
 #[derive(Default)]
 pub(super) struct StopRun {
-    pub(super) last_batch: Option<(Settings, hz::Params, u32)>,
     replayed: Option<(f64, f64)>,
     pub(super) paused: bool,
 }
@@ -32,8 +31,8 @@ impl StopRun {
     pub(super) fn hold<B: Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
         &mut self,
         io: Io<'_, B, R, C>,
-        armed: &mut Option<(Settings, u64)>,
-        last_read: Option<&(Settings, hz::Params, u32, bool)>,
+        armed: &mut super::plan::Armed,
+        last_read: Option<&(Settings, hz::Params, u32, bool, u64)>,
         raw_dma: &mut DmaBuf,
         cores: &mut crate::board::dho::cores::Cores,
         req: (u64, crate::board::DeepWant),
@@ -42,12 +41,21 @@ impl StopRun {
         let (final_req, deep_want) = req;
         let ahead = armed.is_some();
         disarm(armed, state, bar, c2h, clock);
-        if ahead {
-            self.last_batch = None;
+        if armed.unconfirmed {
+            report(out, "STOP unconfirmed: acquisition did not reach STOPPED".into());
+            return Ok(());
         }
-        let replay = last_read.and_then(|(lb, lp, count, raw)| {
-            final_replay(lb, lp, *count, *raw, ahead, deep_want).map(|ds| (ds, *lp, *count))
-        });
+        let replay = last_read
+            .filter(|(lb, _, count, _, read_stamp)| {
+                *read_stamp == stamp
+                    && armed
+                        .retained
+                        .as_ref()
+                        .is_some_and(|(saved, _, slot)| saved == lb && *count > 0 && *slot == count - 1)
+            })
+            .and_then(|(lb, lp, count, raw, _)| {
+                final_replay(lb, lp, *count, *raw, ahead, deep_want).map(|ds| (ds, *lp, *count))
+            });
         let match_cores = lock(out).cores;
         let last = if let Some((ds, lp, count)) = replay {
             seq::read_raw_again(state, &ds, &lp, bar, c2h, raw_dma, count - 1, |_| {})?;
@@ -57,7 +65,7 @@ impl StopRun {
             None
         };
         let mut g = lock(out);
-        if let Some(f) = last {
+        if let Some(f) = last.filter(|f| f.stamp == g.stamp) {
             g.frame = f.clone();
             g.queue.push_back(f);
         }
@@ -74,6 +82,7 @@ impl StopRun {
         &mut self,
         v: (f64, f64),
         io: Io<'_, P::Bus, P::Stream, P::Clock>,
+        armed: &super::plan::Armed,
         lines: &mut P::Lines,
         cores: &mut crate::board::dho::cores::Cores,
     ) -> Result<(), seq::Error> {
@@ -84,7 +93,7 @@ impl StopRun {
             let mut g = lock(out);
             g.final_ack = g.final_req;
         }
-        match &self.last_batch {
+        match &armed.retained {
             Some((lb, lp, idx)) if self.replayed != Some(v) => {
                 self.replayed = Some(v);
                 let (rb, ti) = stop_plan(lb, lp, v.0, v.1);

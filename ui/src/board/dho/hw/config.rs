@@ -24,6 +24,7 @@ pub(super) struct ConfigRun {
     pub(super) current: Option<(Settings, hz::Params)>,
     pub(super) mode: Slow,
     pub(super) configs: u64,
+    pub(super) stamp: u64,
     pub(super) avg: Option<(oos_hal::dho::avg::Tracker, u64, u32)>,
 }
 
@@ -32,6 +33,7 @@ pub(super) struct ConfigRun {
 /// `Shared::avg_clear` asked for.
 pub(super) struct Request {
     pub(super) want: Settings,
+    pub(super) stamp: u64,
     pub(super) asked: (Option<Settings>, Slow),
     pub(super) mode: Slow,
     pub(super) avg_clear: u64,
@@ -46,10 +48,20 @@ impl Request {
         guard: &UnitGuard,
         la_cal: oos_hal::dho::la::Cal,
         program_afe: bool,
+        applied: Option<&Settings>,
     ) -> Option<Request> {
-        let (want, want_mode, avg_clear, mask_want, zone_want, needs_raw) = {
+        let (want, want_mode, avg_clear, mask_want, zone_want, needs_raw, stamp, hold) = {
             let g = lock(out);
-            (g.want.clone(), g.slow, g.avg_clear, g.mask_want.clone(), g.zone_want.clone(), g.needs_raw)
+            (
+                g.want.clone(),
+                g.slow,
+                g.avg_clear,
+                g.mask_want.clone(),
+                g.zone_want.clone(),
+                g.needs_raw,
+                g.stamp,
+                g.hold,
+            )
         };
         let mut want = want?;
         // the settings as the UI gave them: when they change, a wait for a trigger ends early (`acquire_batch_until`)
@@ -57,7 +69,7 @@ impl Request {
         want.afe = program_afe;
         raw_for_ui(&mut want, needs_raw);
         let map = mask_map();
-        let key = unit_key(&want, map);
+        let key = unit_key(if hold { applied.unwrap_or(&want) } else { &want }, map);
         if guard.blocks(&key) {
             hw_merge(&mut want, None, None, map);
         } else {
@@ -75,7 +87,7 @@ impl Request {
         if let Some(l) = want.la.as_mut() {
             l.cal = la_cal;
         }
-        Some(Request { want, asked, mode: want_mode, avg_clear })
+        Some(Request { want, asked, mode: want_mode, avg_clear, stamp })
     }
 }
 
@@ -90,9 +102,12 @@ impl<P: port::Port> Loop<P> {
         let Request { want, mode: want_mode, avg_clear, .. } = req;
         if self.config.current.as_ref().is_none_or(|c| c.0 != *want) || self.config.mode != *want_mode {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
+            if self.armed.unconfirmed {
+                return false;
+            }
             seg_abort(&mut self.segrun, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock, &self.out);
             self.config.mode = *want_mode;
-            self.stop.last_batch = None;
+            self.armed.retained = None;
             self.slow.stop(&mut self.state, &mut self.bar);
             match self.state.configure(want, self.cal.as_ref(), self.cal_adc.as_ref()) {
                 Ok((steps, p)) => {
@@ -130,6 +145,7 @@ impl<P: port::Port> Loop<P> {
                 }
             }
         }
+        self.config.stamp = req.stamp;
         true
     }
 }

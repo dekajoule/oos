@@ -91,7 +91,7 @@ impl Run {
     fn pass(&mut self, current: u32, next: u32) {
         self.u.borrow_mut().trace.clear();
         self.l.pass();
-        let (b, _, count, _) = self.l.batch.fresh.as_ref().expect("batch read");
+        let (b, _, count, _, _) = self.l.batch.fresh.as_ref().expect("batch read");
         assert_eq!((b.frames, *count), (current, current), "read the batch that was armed");
         assert_eq!(self.l.armed.as_ref().map(|a| a.0.frames), Some(next), "successor plan");
         let u = self.u.borrow();
@@ -146,7 +146,7 @@ fn run_after_stop_uses_the_current_grant() {
     r.pass(5, 5);
     lock(&r.l.out).hold = true;
     r.l.pass();
-    assert!(r.l.armed.is_none(), "STOP disarms the successor");
+    assert!(!r.l.armed.is_some(), "STOP disarms the successor");
     r.workers.grant.store(190, Relaxed);
     lock(&r.l.out).hold = false;
     r.pass(190, 190);

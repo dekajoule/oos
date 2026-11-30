@@ -44,6 +44,7 @@ pub(in crate::ui) struct RefMeasureKey {
     pub(super) low: u64,
     pub(super) high: u64,
     epoch: u64,
+    acquisition: u64,
     revision: u64,
     pub(super) full: bool,
     pub(super) basic: bool,
@@ -276,6 +277,8 @@ impl Ui {
     /// Whether `measurement_channel_samples` gives min/max pairs: the screen record of peak detect, or one resampled from
     /// a frame of pairs (roll, scan, the live compression). High res averages them.
     pub(in crate::ui) fn measurement_on_pairs(&self, rec: &Record, c: usize) -> bool {
+        let rec =
+            self.stop.raw.as_ref().filter(|_| self.m.meas_full_record && self.history.pos.is_none()).unwrap_or(rec);
         if rec.input == crate::wave::SampleKind::HiRes {
             return false;
         }
@@ -288,10 +291,12 @@ impl Ui {
     /// The measurement gate is independent of replay routing, so live CH and R
     /// overlays use the same physical screen times at their own sample intervals.
     pub(in crate::ui) fn measurement_channel_samples<'a>(
-        &self,
+        &'a self,
         rec: &'a Record,
         c: usize,
     ) -> Option<(&'a [f32], f64, f64)> {
+        let rec =
+            self.stop.raw.as_ref().filter(|_| self.m.meas_full_record && self.history.pos.is_none()).unwrap_or(rec);
         let screen = rec.ch.get(c)?;
         let (samples, t0, dt) = if let Some(raw) = rec.raw.as_ref().filter(|raw| {
             rec.input != crate::wave::SampleKind::HiRes
@@ -331,6 +336,7 @@ impl Ui {
             low: self.m.meas_lpct.to_bits(),
             high: self.m.meas_hpct.to_bits(),
             epoch: self.workflow_epoch,
+            acquisition: self.m.hw_stamp,
             revision: if self.session_is_sim && self.m.sim_slot == slot { self.replay.sim_revision } else { 0 },
             full: self.m.meas_full_record,
             basic: false,
@@ -418,6 +424,7 @@ impl Ui {
                 low: self.m.meas_lpct.to_bits(),
                 high: self.m.meas_hpct.to_bits(),
                 epoch: self.workflow_epoch,
+                acquisition: self.m.hw_stamp,
                 revision: record.raw.as_ref().map_or(self.counts.wfm_total, |raw| raw.frame.seq),
                 full: self.m.meas_full_record,
                 basic,

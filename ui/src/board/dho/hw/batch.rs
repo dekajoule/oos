@@ -16,6 +16,7 @@ use super::slow::Io;
 use super::units::{hw_status_on, mask_map, unit_key, UnitGuard};
 use super::{execute, port, report, since};
 use crate::board::{lock, Frame, QUEUE_MAX, QUEUE_SAMPLES};
+use oos_hal::dho::boot::Clock;
 use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::hz;
 use oos_hal::dho::seq::{self, Settings};
@@ -42,8 +43,9 @@ pub(super) struct BatchRun {
     pool_made: usize,
     /// the SINGLE stamp whose batch brought its frame (`single_wants_more`)
     pub(super) single_done: Option<u64>,
+    pub(super) single_wait: Option<(u64, u64)>,
     /// the batch read by the previous pass and nothing since (settings, parameters, frames, newest frame read raw)
-    pub(super) fresh: Option<(Settings, hz::Params, u32, bool)>,
+    pub(super) fresh: Option<(Settings, hz::Params, u32, bool, u64)>,
     /// this thread's share of the deposit work while it waits (drawpipe.rs)
     pub(super) helper: crate::board::pipe::Helper,
 }
@@ -60,6 +62,7 @@ impl Default for BatchRun {
             comp_last: None,
             pool_made: 1,
             single_done: None,
+            single_wait: None,
             fresh: None,
             helper: Default::default(),
         }
@@ -69,10 +72,9 @@ impl Default for BatchRun {
 /// What a batch changes of the loop's other state: the batch armed ahead, the hardware average, the learnt offsets of
 /// the ADC cores, the last batch a STOP reads again (`stop.rs`) and the mask/zone unit's stall guard.
 pub(super) struct Held<'a> {
-    pub(super) armed: &'a mut Option<(Settings, u64)>,
+    pub(super) armed: &'a mut super::plan::Armed,
     pub(super) avg: &'a mut Option<(oos_hal::dho::avg::Tracker, u64, u32)>,
     pub(super) cores: &'a mut crate::board::dho::cores::Cores,
-    pub(super) last_batch: &'a mut Option<(Settings, hz::Params, u32)>,
     pub(super) guard: &'a mut UnitGuard,
 }
 
@@ -89,22 +91,23 @@ impl BatchRun {
         held: Held<'_>,
     ) {
         let Io { state, bar, c2h, clock, out, n: seq_n, stamp } = io;
-        let Held { armed, avg, cores, last_batch, guard } = held;
+        let Held { armed, avg, cores, guard } = held;
         let (b, p, count, batch_ms) = (batch.0, *batch.1, batch.2, batch.3);
         guard.batch(false, false, unit_key(b, mask_map()));
         crate::board::policy::compress::note_batch_k(if raw_newest(b, &p) { b.compress } else { 1 });
         let (la_words, raw_frame, deep_want) = self.reads((state, bar, c2h), clock, out, (b, &p, count), cores);
+        self.fresh = Some((b.clone(), p, count, raw_frame.is_some(), stamp));
         unit_readings(state, bar, out, (b, &p), count, batch_ms);
         // hardware average: one frame, shown or not, the average cleared after a complete hold average
         let after = average(avg, (b, &p, count), self.dma.data(), bar);
+        if count > 0 {
+            armed.retained = Some((b.clone(), p, count - 1));
+        }
         // the next batch records while this one is decoded (after the LA read, which needs this record);
         // not in average mode, where a clear may have to come first, and not where the deep measurements
         // read the newest frame raw (its ring must stay for the replay at STOP)
-        if count > 0 && b.single {
-            self.single_done = Some(stamp);
-        }
         if prearm_on() && avg.is_none() && !b.single && prearm_keeps_replay(b, &p, deep_want) {
-            super::plan::prearm::<P>(Io { state, bar, c2h, clock, out, n: seq_n, stamp }, next, &p, armed);
+            super::plan::prearm(Io { state, bar, c2h, clock, out, n: seq_n, stamp }, next, &p, armed);
         }
         let fb = seq::frame_bytes(b, &p);
         // decode before taking the lock: the UI must not wait for 100 k-point conversions;
@@ -222,10 +225,26 @@ impl BatchRun {
         if let Some(f) = frames.last_mut() {
             f.basic = std::array::from_fn(|c| crate::board::BasicStats::of(&f.ch[c]));
         }
-        if count > 0 {
-            *last_batch = Some((b.clone(), p, count - 1));
+        if b.single && !frames.is_empty() && lock(out).stamp == stamp {
+            self.single_done = Some(stamp);
+            self.single_wait = Some((stamp, clock.now_us()));
         }
         queue(out, frames, count, skip);
+    }
+
+    /// A completed SINGLE remains unarmed while the UI takes its queued record. Diagnose one expired takeover;
+    /// this is not a timeout for a trigger that has not arrived.
+    pub(super) fn check_single_wait(&mut self, now: u64, out: &crate::board::HwShared) {
+        if self
+            .single_wait
+            .is_some_and(|(stamp, started)| stamp == lock(out).stamp && now.saturating_sub(started) >= 3_000_000)
+        {
+            self.single_wait = None;
+            report(
+                out,
+                "SINGLE completed: UI takeover not acknowledged within 3 s; acquisition remains unarmed".into(),
+            );
+        }
     }
 
     /// The reads of a batch before anything arms the FPGA again: the LA words of the same record, and the newest frame
@@ -300,7 +319,6 @@ impl BatchRun {
             }
             _ => raw_frame,
         };
-        self.fresh = Some((b.clone(), p, count, raw_frame.is_some()));
         (la_words, raw_frame, deep_want)
     }
 
@@ -503,7 +521,8 @@ fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, skip: usi
     let dropped_before = g.dropped;
     g.decoded += count as u64;
     g.dropped += skip as u64;
-    g.queue.extend(frames);
+    let stamp = g.stamp;
+    g.queue.extend(frames.into_iter().filter(|f| f.stamp == stamp));
     let size = |f: &Frame| f.ch.iter().map(Vec::len).sum::<usize>();
     let mut held: usize = g.queue.iter().map(size).sum();
     // the newest frame stays whatever its size

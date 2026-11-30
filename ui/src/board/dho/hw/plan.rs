@@ -37,17 +37,54 @@ pub(super) fn prearm_unless(off: bool) -> bool {
 pub(super) const PREARM_OFF: crate::sysconf::Flag =
     crate::sysconf::Flag { key: "acq.prearm", env: Some("OOS_PREARM"), on: "off" };
 
-/// Stops the acquisition armed ahead, if one is, before anything else writes the FPGA.
+/// The armed write range and the retained ring slot share one owner. Every disarm invalidates the entire
+/// programmed range, even if no completed frame was observed before the stop pulse.
+#[derive(Default)]
+pub(super) struct Armed {
+    next: Option<(Settings, u64)>,
+    pub(super) unconfirmed: bool,
+    pub(super) retained: Option<(Settings, hz::Params, u32)>,
+}
+
+impl Armed {
+    pub(super) fn as_ref(&self) -> Option<&(Settings, u64)> {
+        self.next.as_ref()
+    }
+
+    pub(super) fn is_some(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub(super) fn track(&mut self, settings: Settings, stamp: u64) -> &Settings {
+        &self.next.insert((settings, stamp)).0
+    }
+
+    pub(super) fn consumed(&mut self) {
+        self.next = None;
+    }
+
+    fn invalidate(&mut self) -> bool {
+        let Some((s, _)) = self.next.take() else { return false };
+        if self.retained.as_ref().is_some_and(|r| r.2 < s.frames.max(1)) {
+            self.retained = None;
+        }
+        true
+    }
+}
+
+/// Stops a tracked acquisition before another hardware operation. Never infer ring validity from DONE.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn disarm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
-    armed: &mut Option<(Settings, u64)>,
+    armed: &mut Armed,
     state: &mut oos_hal::dho::seq::State,
     bar: &mut B,
     c2h: &mut R,
     clock: &mut C,
 ) {
-    if armed.take().is_some() {
-        if let Err(e) = oos_hal::dho::seq::disarm(state, bar, c2h, clock, |_| {}) {
+    if armed.invalidate() || armed.unconfirmed {
+        let result = oos_hal::dho::seq::disarm(state, bar, c2h, clock, |_| {});
+        armed.unconfirmed = result.is_err();
+        if let Err(e) = result {
             eprintln!("oos-ui hw: disarm: {}", e);
         }
     }
@@ -56,18 +93,20 @@ pub(super) fn disarm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
 /// Arms the successor from its uncapped plan with the latest workers' grant, while the batch just read keeps its
 /// own settings. Both growth and shrinkage follow ADR 0081's rule.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn prearm<P: super::port::Port>(
-    io: super::slow::Io<'_, P::Bus, P::Stream, P::Clock>,
+pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
+    io: super::slow::Io<'_, B, R, C>,
     next: &Settings,
     p: &hz::Params,
-    armed: &mut Option<(Settings, u64)>,
+    armed: &mut Armed,
 ) {
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
     admit(&mut next, false);
-    match oos_hal::dho::seq::prearm(state, &next, p, bar, c2h, clock, |_| {}) {
-        Ok(()) => *armed = Some((next, stamp)),
-        Err(e) => super::report(out, format!("prearm: {}", e)),
+    // Track the granted write range before programming it, including on partial failure.
+    let next = armed.track(next, stamp);
+    if let Err(e) = oos_hal::dho::seq::prearm(state, next, p, bar, c2h, clock, |_| {}) {
+        disarm(armed, state, bar, c2h, clock);
+        super::report(out, format!("prearm: {}", e));
     }
 }
 

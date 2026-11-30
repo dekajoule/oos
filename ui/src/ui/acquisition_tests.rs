@@ -138,12 +138,13 @@ fn clear_drops_the_record_waiting_for_the_worker() {
     ui.step(0.02);
     assert!(ui.meas_bg.pending.is_some());
     ui.clear_display();
+    let stamp = ui.m.hw_stamp;
     // the worker is free and a shallow record comes: it is the one measured
     ui.meas_bg.worker.as_mut().unwrap().busy = false;
-    shared.lock().unwrap().queue.push_back(frame(2, false, 100_000, 4.0));
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp, ..frame(2, false, 100_000, 4.0) });
     wait(&mut ui);
     // a deep pair record: its measurement stays that of the last record measured
-    shared.lock().unwrap().queue.push_back(frame(3, true, 10_000_000, 1.0));
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp, ..frame(3, true, 10_000_000, 1.0) });
     wait(&mut ui);
     let avg = ui.meas(0, Meas::Vavg);
     assert!((avg - 1.0).abs() < 0.03, "Mean held after the Clear: {}", avg);
@@ -1051,7 +1052,10 @@ fn average_starts_over_at_a_new_view_as_a_plain_mean() {
         got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5 || !w.is_finite())
     };
     let step = |ui: &mut Ui, seqs: std::ops::RangeInclusive<u64>| {
-        shared.lock().unwrap().queue.extend(seqs.map(frame));
+        // Hardware can publish the new settings' frames only after that request was accepted.
+        ui.step(0.0);
+        let stamp = ui.m.hw_stamp;
+        shared.lock().unwrap().queue.extend(seqs.map(|seq| crate::board::Frame { stamp, ..frame(seq) }));
         ui.step(0.05);
     };
     step(&mut ui, 1..=1);
@@ -1328,11 +1332,12 @@ fn statistics_of_the_fast_path_leave_out_what_pairs_cannot_give() {
     assert_eq!(counts(&ui), [0, 11, 0], "Max of every frame, no Mean or Std dev of pairs");
     // live-compression pairs: a raw record, then pair frames; only the raw one counts
     ui.clear_display();
+    let stamp = ui.m.hw_stamp;
     ui.m.run = RunState::Run;
-    shared.lock().unwrap().queue.push_back(frame(11, false, n));
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp, ..frame(11, false, n) });
     ui.step(0.05);
     assert_eq!(counts(&ui), [1, 1, 1]);
-    shared.lock().unwrap().queue.extend((12..=21).map(|s| frame(s, true, n)));
+    shared.lock().unwrap().queue.extend((12..=21).map(|s| crate::board::Frame { stamp, ..frame(s, true, n) }));
     ui.step(0.05);
     assert_eq!(counts(&ui), [1, 1, 1], "values of live-compression pairs counted");
     crate::deepmeas::force(None);

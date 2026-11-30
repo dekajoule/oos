@@ -386,37 +386,59 @@ impl Source {
         false
     }
 
-    /// The generator settings for the hardware thread: every step, the output must follow also while stopped.
-    /// Readers of the records that only the UI knows of (protocol watch, XY) for the hardware thread
-    /// (`Shared::needs_raw`: no live compression).
-    pub fn hw_needs_raw(&self, on: bool) {
+    /// Invalidate work already in flight when CLEAR discards the accepted capture.
+    pub fn hw_clear(&self, m: &mut Model) {
         if let Source::Hw { shared, .. } = self {
-            hw(shared).needs_raw = on;
+            let mut g = hw(shared);
+            m.hw_stamp = m.hw_stamp.wrapping_add(1);
+            g.stamp = m.hw_stamp;
+            g.queue.clear();
+            g.replay = None;
         }
     }
 
-    /// STOP for the hardware thread (`Shared::hold`): whether it may arm, and the newest final-frame request. True when
-    /// that request is done and every frame before it was taken (always for other sources). The release (RUN, SINGLE)
-    /// drops what was queued during the hold: the thread does so on its next pass, but the UI takes frames at once.
-    pub fn hw_hold(&self, hold: bool, req: u64) -> bool {
+    /// Publish the acquisition identity and settings before releasing RUN, under the same lock as the hold.
+    /// A changed request invalidates records already queued for the preceding settings.
+    pub fn hw_hold(
+        &self,
+        m: &mut Model,
+        hold: bool,
+        req: u64,
+        needs_raw: bool,
+        memory_hold: bool,
+        publish: impl FnOnce(&Model),
+    ) -> bool {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
-            if g.hold && !hold {
+            // The memory latch can hold a fresh source before its first acquisition request.
+            if memory_hold {
+                publish_afg(&mut g, m);
+                (g.hold, g.final_req, g.needs_raw) = (true, req, needs_raw);
+                return g.final_ack >= req && g.queue.is_empty();
+            }
+            let want = board().want(m);
+            let changed = g.want.is_some()
+                && (g.want.as_ref() != Some(&want)
+                    || g.slow != board().slow_mode(m)
+                    || g.cores != m.cores
+                    || g.needs_raw != needs_raw
+                    || (0..gen_count()).any(|i| g.afg[i] != Some(board().gen(&m.gen_ch(i)))));
+            if changed && g.stamp == m.hw_stamp {
+                m.hw_stamp = m.hw_stamp.wrapping_add(1);
+            }
+            if (g.hold && !hold) || (!hold && g.stamp != m.hw_stamp) {
                 g.queue.clear();
             }
+            publish_hw(&mut g, m);
+            if !hold {
+                (g.stop_view, g.replay) = (None, None);
+                publish(m);
+            }
+            g.needs_raw = needs_raw;
             (g.hold, g.final_req) = (hold, req);
             return g.final_ack >= req && g.queue.is_empty();
         }
         true
-    }
-
-    pub fn publish_afg(&self, m: &Model) {
-        if let Source::Hw { shared, .. } = self {
-            let mut g = hw(shared);
-            for i in 0..gen_count() {
-                g.afg[i] = Some(board().gen(&m.gen_ch(i)));
-            }
-        }
     }
 
     pub fn name(&self) -> &'static str {
@@ -678,6 +700,8 @@ impl Source {
             let mut g = hw(shared);
             // the thread decodes no more than this of a batch (the record takes one more)
             g.take = max + 1;
+            let stamp = g.stamp;
+            g.queue.retain(|f| f.stamp == stamp);
             let n = g.queue.len().saturating_sub(1);
             let skip = n.saturating_sub(max);
             g.queue.drain(..skip);
@@ -748,21 +772,33 @@ struct ScreenGrid {
     level: f64,
 }
 
-/// A hardware acquisition: the newest frame of the board thread, or None.
-fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Option<Record> {
-    let mut g = hw(shared);
+/// The settings and identity that the hardware consumes as one request. The caller owns the shared lock.
+fn publish_hw(g: &mut crate::board::Shared, m: &Model) {
     g.want = Some(board().want(m));
     g.deep_raw = crate::deepmeas::want(m);
     g.slow = board().slow_mode(m);
-    // running: no STOP view any more, the thread acquires again
-    (g.stop_view, g.replay) = (None, None);
     g.stamp = m.hw_stamp;
     g.cores = m.cores;
     g.avg_clear = m.hw_avg_clear;
+    publish_afg(g, m);
+}
+
+fn publish_afg(g: &mut crate::board::Shared, m: &Model) {
+    for i in 0..gen_count() {
+        g.afg[i] = Some(board().gen(&m.gen_ch(i)));
+    }
+}
+
+/// A hardware acquisition: the newest frame of the board thread, or None.
+fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Option<Record> {
+    let mut g = hw(shared);
+    publish_hw(&mut g, m);
+    (g.stop_view, g.replay) = (None, None);
+    // Only records of this accepted request can become a capture.
     // SINGLE takes nothing from before the key press
     let fresh = loop {
         match g.queue.pop_front() {
-            Some(f) if m.trig_mode == TrigMode::Single && f.stamp < m.hw_stamp => continue,
+            Some(f) if f.stamp != m.hw_stamp => continue,
             f => break f,
         }
     };
@@ -1539,5 +1575,37 @@ mod tests {
         assert!(at(&r, 0, -0.9e-3) > 2.0);
         let mid = at(&r, 0, 0.0);
         assert!(mid > 0.8 && mid < 1.4, "{}", mid);
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn run_publishes_identity_before_release_and_rejects_late_old_records() {
+        let shared: crate::board::HwShared = Default::default();
+        let mut source = Source::Hw { shared: shared.clone(), seen: 0 };
+        let mut m = Model::default();
+        source.hw_hold(&mut m, true, 1, false, false, |_| panic!("held request released drawing"));
+        let old = m.hw_stamp;
+        m.trig_level += 1.0;
+        let mut published = false;
+        source.hw_hold(&mut m, false, 1, false, false, |model| {
+            assert!(shared.try_lock().is_err(), "publication must own the acquisition lock");
+            assert_ne!(model.hw_stamp, old);
+            published = true;
+        });
+        assert!(published);
+        {
+            let mut g = shared.lock().unwrap();
+            assert!(!g.hold);
+            assert_eq!(g.stamp, m.hw_stamp);
+            assert_eq!(g.want, Some(board().want(&m)));
+            // A batch that was decoding during publication arrives after the queue was cleared.
+            g.queue.push_back(crate::board::Frame { stamp: old, ..Default::default() });
+        }
+        assert!(source.acquire(&m, 0.01, &mut Rng::new(1)).is_none());
+        assert!(shared.lock().unwrap().queue.is_empty());
     }
 }
