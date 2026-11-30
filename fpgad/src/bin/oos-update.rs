@@ -426,10 +426,7 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
     let undo = |why: &str, stopped: Option<&Quiet>| -> ! {
         let _ = kexec::unload();
         if stopped.is_some() {
-            if let Err(e) = oos_hal::fsutil::data_close("reopen") {
-                println!("warning: {}", e);
-                let _ = std::process::Command::new("mount").args(["-o", "remount,rw", "/oos"]).status();
-            }
+            reopen_data();
         }
         let _ = update::kexec_clear(sp, &format!("kexec start of build {} failed ({}): nothing installed", short, why));
         if let Some(q) = stopped {
@@ -494,12 +491,26 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
     if !released {
         undo(&e, Some(&q));
     }
-    // the FPGA link is down by now (`board_quiesce`): oos-ui cannot run on it again, a warm restart brings it back
+    // the FPGA link is down by now (`board_quiesce`): oos-ui cannot run on it again, a warm restart brings it back.
+    // /oos went read only for the jump: writable again first, or the mark stays and the next start reports a hang
     let _ = kexec::unload();
-    let _ = update::kexec_clear(sp, &format!("kexec start of build {} failed ({}): nothing installed", short, e));
+    reopen_data();
+    let event = format!("kexec start of build {} failed ({}): nothing installed", short, e);
+    if let Err(c) = update::kexec_clear(sp, &event) {
+        println!("warning: {}", c);
+    }
     notice(&format!("Update {}: the kexec start failed ({}); nothing installed, restarting", short, e));
     let _ = std::process::Command::new("reboot").status();
     std::process::exit(1)
+}
+
+/// /oos writable again after `data_close("close")`, by a remount when the reopen fails.
+#[cfg(target_os = "linux")]
+fn reopen_data() {
+    if let Err(e) = oos_hal::fsutil::data_close("reopen") {
+        println!("warning: {}", e);
+        let _ = std::process::Command::new("mount").args(["-o", "remount,rw", "/oos"]).status();
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -785,7 +796,8 @@ fn boot(a: &Args) {
         return; // no update state yet
     }
     match kx {
-        // not the trial start of anything: a failed install, or the install, whose trial begins at the next power-on
+        // not the trial start of anything: a failed install, or the install, whose trial begins with the warm restart
+        // that follows it
         Some(f) => {
             if finish_kexec(a, &p, f) {
                 std::process::exit(10); // rcS restarts before starting the board, UI or watcher

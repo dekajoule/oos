@@ -59,9 +59,11 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    not happen behind a bound endpoint and a root port this kernel trained (seen: "FPGA did not appear on PCIe" with an
    own image, xdma C2H timeouts with the stock one, both gone after a warm reboot). A driver that stays loaded refuses
    the kexec start, and so does a kexec start that fails after that point: nothing is installed and the scope restarts
-   warm.
+   warm. In one-shot mode `KRNL` is selected while OOS runs, so that restart starts stock, not OOS, and the notice in
+   `/tmp` is lost; the state file keeps the event (`oos-update status`, last event).
    `oos-data-close close` unmounts a USB stick, syncs and remounts `/oos` read only (a plain sync when `/oos` is
-   busy), then the kernel starts; a failed start makes `/oos` writable again (`reopen`).
+   busy), then the kernel starts; a failed start makes `/oos` writable again (`reopen`) before the mark is cleared,
+   so the next start does not report a hang.
 4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the word and the package and
    runs the ordinary install from there: rollback slot, `recovery`, read back, `OOSK`. This start is no trial start:
    its device tree and loader path are the old build's, and the display comes up from another state. The watcher
@@ -72,7 +74,8 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    the install fails after it began writing, the previous build is written back at once. A package that fails its
    check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed installs and
    installs without a verified `OOSK` selection do not request the automatic restart; acquisition stays off and the
-   update log remains available for diagnosis.
+   update log remains available for diagnosis. A restart that fails is tried once more as `reboot -f`; if that fails
+   too, rcS has ended before the network, so the log in `/tmp` cannot be reached: power-cycle the scope.
 
 If the kernel hangs in step 4, the scope is power-cycled and the previous OOS build starts (stock in one-shot mode,
 as after every OOS start). The next OOS start finds the mark in the state and says that the update did not finish; so
