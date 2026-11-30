@@ -252,7 +252,9 @@ impl Drop for Ctrl {
 impl Ctrl {
     pub fn open(path: &Path) -> io::Result<Ctrl> {
         // wpa_supplicant answers to the sender's address, so this end needs a name of its own
-        let own = std::env::temp_dir().join(format!("oos-wlan-{}.sock", std::process::id()));
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let own = std::env::temp_dir().join(format!("oos-wlan-{}-{}.sock", std::process::id(), n));
         let _ = std::fs::remove_file(&own);
         let sock = UnixDatagram::bind(&own)?;
         let c = Ctrl { sock, own };
@@ -346,6 +348,27 @@ impl Ctrl {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn simultaneous_control_connections_keep_their_own_replies() {
+        let path = std::env::temp_dir().join(format!("oos-two-{}.sock", std::process::id()));
+        let server = UnixDatagram::bind(&path).unwrap();
+        let first = Ctrl::open(&path).unwrap();
+        let second = Ctrl::open(&path).unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut b = [0; 16];
+            for _ in 0..2 {
+                let (n, from) = server.recv_from(&mut b).unwrap();
+                assert_eq!(&b[..n], b"PING");
+                server.send_to(b"PONG", from.as_pathname().unwrap()).unwrap();
+            }
+        });
+        assert_eq!(first.ask("PING").unwrap(), "PONG");
+        assert_eq!(second.ask("PING").unwrap(), "PONG");
+        peer.join().unwrap();
+        drop((first, second));
+        std::fs::remove_file(path).unwrap();
+    }
+
     use super::*;
 
     /// IEEE 802.11i H.4.3 test vectors.

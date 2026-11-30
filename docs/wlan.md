@@ -120,3 +120,6 @@ Not covered: the drivers, the firmware load, the USB port, radio conditions, the
 3. A wrong password; a pulled and replugged stick; a power cycle (joins by itself).
 4. Stock had sticks missing after some reboots: count how often it happens here.
 5. Acquisition rate with WLAN traffic against without (USB interrupts on the same SoC).
+
+Each control connection uses a distinct local Unix datagram address, including connections in the same process.
+Closing or opening a command connection cannot unlink a monitor's reply address.
