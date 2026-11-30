@@ -6,6 +6,13 @@
 
 use super::*;
 
+/// The deepest record of the Average mode. The software average folds the native records (the measurements read the
+/// average, #671), and above this depth the screen gets a record through the FPGA compression (min/max pairs,
+/// `board::policy::compress::MAX_DEPTH` of oos-ui), not its samples. The stock firmware limits Average to 10 M with one
+/// channel and to 1 M with two or four (DHO804, firmware 00.01.05, 2026-11-30: a larger `:ACQuire:MDEPth` reads back
+/// as the limit).
+pub const AVG_MAX_DEPTH: u64 = 1_000_000;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunState {
     Run,
@@ -93,7 +100,16 @@ impl Model {
         // limits 125 / 62.5 / 31.25 M (stock: 50 / 25 / 10 M); above 78.6 M only with the larger segment cap
         // (`hal::dho::hz::MEM_BURSTS`); overridable in limits.conf (`mem.1ch` ...)
         // with the LA on: 31.25 / 12.5 / 10 M (`max_mem_la`, la.md 3.2)
-        oos_hal::model::platform().limits.mem(self.n_on(), self.la_on())
+        oos_hal::model::platform().limits.mem(self.n_on(), self.la_on()).min(self.mode_max_mem())
+    }
+
+    /// The deepest record the acquisition mode takes: `AVG_MAX_DEPTH` in Average, else no limit of its own.
+    pub fn mode_max_mem(&self) -> u64 {
+        if self.acq == AcqMode::Average {
+            AVG_MAX_DEPTH
+        } else {
+            u64::MAX
+        }
     }
     /// (sample rate, memory depth) as the acquisition would use them.
     pub fn srate_depth(&self) -> (f64, u64) {

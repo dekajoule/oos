@@ -9,7 +9,7 @@ use oos_dsp::kernels::Kernels;
 
 /// The table of this board.
 #[cfg(target_arch = "aarch64")]
-pub static KERNELS: Kernels = Kernels { min_max, word_extremes };
+pub static KERNELS: Kernels = Kernels { min_max, word_extremes, ..oos_dsp::kernels::REFERENCE };
 #[cfg(not(target_arch = "aarch64"))]
 pub static KERNELS: Kernels = oos_dsp::kernels::REFERENCE;
 

@@ -84,6 +84,43 @@ pub struct Counts {
     pub capture: super::capture_rate::CaptureRate,
 }
 
+/// The kernels of the board (ADR 0083).
+fn kernels() -> &'static oos_dsp::kernels::Kernels {
+    use crate::board::Board;
+    crate::board::board().kernels()
+}
+
+/// The native record `raw` (the frame behind a record) blended into the software average's native record `prev` at
+/// the weight `a`, in place in its own frame: what the measurements and `:WAVeform:DATA?` read in Average, as the stock
+/// firmware's measurements follow its average (#671). The samples are aligned at the trigger point the screen record is
+/// aligned at (`to_record`), to the nearest sample; a channel of another length or a frame of another sample interval
+/// or of min/max pairs is left as it is, as the screen record leaves another number of points. The full-frame
+/// summaries of a blended channel are dropped: the measurement worker counts them from the averaged samples.
+fn average_native(raw: &mut crate::wave::Raw, prev: &crate::wave::Raw, a: f32) {
+    let (f, p) = (&raw.frame, &prev.frame);
+    if f.dt != p.dt || f.envelope || p.envelope {
+        return;
+    }
+    // the trigger point of each, in samples of its frame (`Raw::t0` is the time of sample `i0`)
+    let ti = |r: &crate::wave::Raw| r.i0 as f64 - r.t0 / r.frame.dt;
+    let shift = (ti(raw) - ti(prev)).round() as isize;
+    let average = kernels().average;
+    let f = std::sync::Arc::make_mut(&mut raw.frame);
+    for c in 0..NCH {
+        let (x, p) = (&mut f.ch[c], &prev.frame.ch[c]);
+        if x.is_empty() || x.len() != p.len() {
+            continue;
+        }
+        // sample k of the record is sample k - shift of the average
+        let n = x.len() as isize;
+        let (lo, hi) = (shift.clamp(0, n), (n + shift).clamp(0, n));
+        if lo < hi {
+            average(&mut x[lo as usize..hi as usize], &p[(lo - shift) as usize..(hi - shift) as usize], a);
+        }
+        f.basic[c] = Default::default();
+    }
+}
+
 /// What the step saw last (ADR 0062).
 pub(super) struct Seen {
     /// the trigger level last seen and when it changed: the level line shows for `LEVEL_LINE_S` after a change (knob,
@@ -622,13 +659,17 @@ impl Ui {
         let window = m.time_per_div() as f64 * HDIV as f64;
         let t_first = m.delay as f64 - window / 2.0;
         // each frame's screen record as `wave::hw_record` makes it, from the frame itself (no copy of it)
-        let recs = crate::fastdraw::par_map(helpers, &frames, |f| crate::wave::to_record(f, m, 3600, window, t_first));
+        let mut recs =
+            crate::fastdraw::par_map(helpers, &frames, |f| crate::wave::to_record(f, m, 3600, window, t_first));
+        // the records hold the only references to the frames, which are blended in place (`average_native`)
+        let seqs: Vec<u64> = frames.iter().map(|f| f.seq).collect();
+        drop(frames);
         let count = m.avg_count.max(1);
         let view = HeldView::of(m);
         let triggered = recs.iter().filter(|r| r.triggered).count() + runs.iter().map(|r| r.triggered).sum::<usize>();
         // after a Clear or before the first record the oldest queued record starts the average, and the others
         // and the workers' runs are blended into it in the frames' order, as on the record path
-        let mut fold = recs.iter().zip(&frames).map(|(r, f)| (f.seq, r)).peekable();
+        let mut fold = recs.iter_mut().zip(seqs).map(|(r, s)| (s, r)).peekable();
         // a new average (a Clear, a new view, `avg_next`) starts from the oldest queued record; the workers' runs of
         // frames before it are older than the average and are left out, and so is a run without a record to start from
         let mut from = 0;
@@ -664,6 +705,13 @@ impl Ui {
                         *p = if p.is_finite() { *p + (x - *p) * a } else { x };
                     }
                 }
+            }
+            // the native record the same way; the workers' runs hold none, so it averages the frames folded here
+            if let Some(mut raw) = rec.raw.take() {
+                if let Some(p) = &avg.raw {
+                    average_native(&mut raw, p, a);
+                }
+                avg.raw = Some(raw);
             }
         }
         triggered
@@ -816,14 +864,14 @@ impl Ui {
             self.seen.avg = (HeldView::of(&self.m), self.m.avg_count.max(1));
         } else if let Some(a) = self.avg_next() {
             if let Some(prev) = &self.last[0] {
+                let average = kernels().average;
                 for c in 0..NCH {
                     if rec.ch[c].len() == prev.ch[c].len() {
-                        for (x, p) in rec.ch[c].iter_mut().zip(prev.ch[c].iter()) {
-                            if p.is_finite() {
-                                *x = p + (*x - p) * a;
-                            }
-                        }
+                        average(&mut rec.ch[c], &prev.ch[c], a);
                     }
+                }
+                if let (Some(raw), Some(p)) = (rec.raw.as_mut(), &prev.raw) {
+                    average_native(raw, p, a);
                 }
             }
         }

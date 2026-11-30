@@ -111,7 +111,7 @@ print(scope.query('*IDN?'))
 | `:AUToscale` / `:AUToscale?` | start Auto / `1` while it runs |
 | `:CLEar` | clear persistence and measurement statistics |
 | `:ACQuire:SRATe?` | the sample rate of the ADC (a reference has its own: read its preamble) |
-| `:ACQuire:MDEPth[?]` | memory depth: `AUTO`, `1000`, `1k` ... `125M` as the menu offers |
+| `:ACQuire:MDEPth[?]` | memory depth: `AUTO`, `1000`, `1k` ... `125M` as the menu offers; at most 1M in Average |
 | `:ACQuire:TYPE[?]` | `NORMal\|PEAK\|AVERages\|HRESolution` |
 | `:ACQuire:AVERages[?]` | averaging count, rounded to the powers of two the menu offers |
 | `:ACQuire:AVERages:HARDware[?]` | OOS: averaging in the FPGA, `ON\|OFF` |
