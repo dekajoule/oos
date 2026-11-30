@@ -25,14 +25,17 @@ class KexecInstallStart(unittest.TestCase):
                     f = d / "bin" / name
                     f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit {code}\n')
                     f.chmod(0o755)
-                script = source.replace("/bin/oos-", f"{d}/bin/oos-").replace("/tmp/", f"{d}/tmp/")
+                # /tmp/ first: the temporary directory is under /tmp on Linux, and the paths made for the
+                # programs must not be rewritten again
+                script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{d}/bin/oos-")
                 script += f'\n"{d}/bin/oos-board" early\n'
                 r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
                                    env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls)))
                 self.assertEqual(r.returncode, 0, r.stderr)
                 got = [line.strip() for line in calls.read_text().splitlines()]
                 self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
-                self.assertEqual(got[3:], ["oos-data-close close", "reboot"] if result == 10 else ["oos-board early"])
+                restart = ["reboot", "reboot -f"] if restart_result else ["reboot"]
+                self.assertEqual(got[3:], ["oos-data-close close", *restart] if result == 10 else ["oos-board early"])
                 if restart_result:
                     self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
 
