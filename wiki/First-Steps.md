@@ -122,8 +122,8 @@ key), or SCPI `:DISPlay:VIEW <n>` (`:DISPlay:VIEW:COUNt <1..4>` sets how many). 
 
 A channel's bandwidth is **Auto** unless you choose another: the limit follows the sample rate, as on the stock system, so a slow time base shows less noise. With **Full**, a signal well above that limit keeps its size, but the noise of a slow signal can be larger than the trigger's hysteresis, and the hardware then triggers on the other edge too. The screen still shows the edge you set. **Trigger > Noise reject** widens the hysteresis from 0.3 to 0.7 divisions.
 
-AC coupling and the 20 MHz channel limit keep the hardware display's fast path and drawing workers available for all
-channels. Channel conditioning happens before the samples reach the screen.
+AC and GND coupling and the 20 MHz channel limit keep the hardware display's fast path and drawing workers available
+for all channels: the scope's front end applies them before the samples are taken (verified on a DHO924S).
 
 **Trigger > Coupling** (edge trigger, from 0.1.11): DC, AC, LF reject or HF reject, a filter in the trigger path only; the trace is not filtered. With AC and LF reject the DC is taken out, so a level of 0 V is the zero crossing of the signal whatever its offset. LF reject also weakens slow signals (a 10 kHz sine is already small), HF reject keeps the DC and suppresses fast signals (1 MHz no longer triggers). SCPI: `:TRIGger:COUPling DC|AC|LFR|HFR`.
 
