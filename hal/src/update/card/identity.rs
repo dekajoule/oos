@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Validate the opened object, independently of its spelling or any symlinks.
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
+use std::{fs, io};
+
+pub(super) fn check(file: &fs::File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if meta.is_file() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if meta.file_type().is_block_device() {
+            let number = meta.rdev();
+            return controller(
+                Path::new(&format!("/sys/dev/block/{}:{}", libc::major(number), libc::minor(number))),
+                crate::target::ACTIVE.card_controller,
+            );
+        }
+    }
+    Err(io::Error::other("card must be a regular test file or the board's whole SD block device"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn controller(sys: &Path, expected: &str) -> io::Result<()> {
+    if sys.join("partition").try_exists()? {
+        return Err(io::Error::other("card is a partition, not the whole SD device"));
+    }
+    let device = fs::canonicalize(sys.join("device"))?;
+    if device.components().any(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .strip_prefix(expected)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    }) {
+        Ok(())
+    } else {
+        Err(io::Error::other("card is not on the board's SD controller"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn controller_identity_ignores_names_and_refuses_partitions_and_lookalikes() {
+        let root = std::env::temp_dir().join(format!("oos-card-identity-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let expected = crate::target::ACTIVE.card_controller;
+        for suffix in [".mmc", ".dwmmc", "-other"] {
+            let node = root.join(format!("{expected}{suffix}"));
+            fs::create_dir_all(&node).unwrap();
+            let sys = root.join("179:8");
+            fs::create_dir_all(&sys).unwrap();
+            symlink(&node, sys.join("device")).unwrap();
+            assert_eq!(controller(&sys, expected).is_ok(), suffix != "-other");
+            fs::write(sys.join("partition"), "1").unwrap();
+            assert!(controller(&sys, expected).is_err());
+            fs::remove_file(sys.join("partition")).unwrap();
+            fs::remove_file(sys.join("device")).unwrap();
+        }
+        assert!(controller(&root.join("missing"), expected).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

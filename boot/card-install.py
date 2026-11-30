@@ -21,6 +21,7 @@ import argparse, datetime, hashlib, importlib.util, os, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import boardconf
+from cardio import open_card
 
 SECTOR = 512
 BOARD = boardconf.load()
@@ -88,7 +89,7 @@ def main():
     if len(data) > RECOVERY_SECTORS * SECTOR:
         sys.exit("does not fit `recovery` (64 MiB)")
 
-    with open(a.target, "rb", buffering=0) as f:
+    with open_card(a.target, "rb") as f:
         check_parm(f)
         cur = read(f, RECOVERY_LBA, RECOVERY_SECTORS)
         stock_boot = read(f, BOOT_LBA, BOOT_SECTORS) if a.fallback_stock else None
@@ -130,7 +131,7 @@ def main():
     print(f"saved current recovery to {os.path.abspath(bfile)}")
 
     padded = data + bytes(-len(data) % SECTOR)
-    with open(a.target, "r+b", buffering=0) as f:
+    with open_card(a.target, "r+b") as f:
         f.seek(RECOVERY_LBA * SECTOR)
         f.write(padded)
         os.fsync(f.fileno())
@@ -139,7 +140,7 @@ def main():
         sys.exit("READ-BACK MISMATCH in recovery; restore with: card-install.py restore TARGET --backup " + bfile)
     print("recovery written and verified")
     if a.fallback_stock:
-        with open(a.target, "r+b", buffering=0) as f:
+        with open_card(a.target, "r+b") as f:
             f.seek(BACKUP_LBA * SECTOR)
             f.write(stock_boot)
             os.fsync(f.fileno())

@@ -270,3 +270,6 @@ and put into its slot by the frame loop, which answers then; while one is parsed
    `/tmp/oos-update.log` after ~20 s past the start-up.
 4. Rollback test: `oos-update rollback --execute`, power-cycle, check the build in About.
 5. Time of `install` (two 31 MB writes plus read-back on the SD card) and of the upload over 100 Mbit.
+
+Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
+is accepted; regular image files remain available for host tests. Extra test keys require a regular file.

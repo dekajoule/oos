@@ -54,3 +54,6 @@ Signatures protect against damaged files, not against an attacker: the community
   `sudo python3 boot/card-install.py restore /dev/rdiskM --backup OOS-rescue/recovery.bin`
 
 OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `parameter` partitions.
+
+Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
+is accepted; regular image files remain available for host tests. Extra test keys require a regular file.

@@ -262,3 +262,6 @@ card has to come out ([Troubleshooting](https://github.com/dekajoule/oos/wiki/Tr
 Switch the scope off at the mains and wait 30 seconds between two starts of OOS.
 
 Going back to stock, for one start or for good: [[Updates and Going Back]].
+
+Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
+is accepted; regular image files remain available for host tests. Extra test keys require a regular file.

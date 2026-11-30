@@ -15,6 +15,8 @@
 //! Every write goes through `write_image`, which refuses anything outside the two image regions, pads to whole
 //! sectors, syncs, drops the cached pages and reads the region back from the card before it reports success.
 
+mod identity;
+
 use super::hash::{hex, sha1, Sha256};
 use crate::target::ACTIVE;
 use std::fs::{File, OpenOptions};
@@ -163,12 +165,18 @@ pub struct Card {
 impl Card {
     pub fn open(path: &Path, write: bool) -> std::io::Result<Card> {
         let f = OpenOptions::new().read(true).write(write).open(path)?;
+        identity::check(&f)?;
         Ok(Card {
             f,
             write,
             #[cfg(test)]
             cut: None,
         })
+    }
+
+    /// Extra test keys and host-only update paths are allowed only for regular files.
+    pub fn is_file(&self) -> std::io::Result<bool> {
+        Ok(self.f.metadata()?.is_file())
     }
 
     pub fn read(&mut self, lba: u64, len: usize) -> std::io::Result<Vec<u8>> {
