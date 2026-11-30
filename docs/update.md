@@ -25,7 +25,8 @@ Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/s
 
 Raw writes check the stock layout and a named byte range at the write boundary; `misc` and the protected areas
 are never written. Boot selection changes only four bytes. Host tools preserve their containing sector for raw
-readers; the scope uses buffered four-byte I/O. See [boot selection](boot.md#how-the-stock-loader-chooses) for the
+readers; the Rust scope writer uses buffered four-byte I/O. Early one-shot disarm also has an independent shell
+fallback when the updater fails or is missing. See [boot selection](boot.md#how-the-stock-loader-chooses) for the
 write guarantees and hardware verification status.
 
 | Failure | What happens |

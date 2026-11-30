@@ -7,7 +7,8 @@
 - Linux sees the card as `/dev/block/mmcblk0`; a tool that works on the card should also handle `mmcblk1`.
 
 Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
-is accepted; regular image files remain available for host tests. Extra test keys require a regular file.
+is accepted; regular image files remain available for host tests (HAL builds with `sim` also accept them).
+Extra test keys require a regular file.
 
 The host installation and boot selection tools (`boot/card-install.py`, `boot/switch.py`, `boot/bcb.py`) accept
 whole removable media and built-in SD readers (Linux device type `SD`, macOS bus protocol `Secure Digital` or `SD`)
@@ -80,7 +81,12 @@ only provides `show`. First installation can still create the stock fallback cop
 Host selector writes (`boot/cardio.py`) read, patch, write and verify a whole sector to support raw readers.
 On the scope, `Card::write_checked` reads and writes exactly four selector bytes through Linux's buffered block
 device, then syncs, evicts the containing cached pages and reads back those four bytes. `Card` refuses character
-devices, including macOS raw readers. Host-tested; these checked write paths are not yet verified on hardware.
+devices, including macOS raw readers.
+
+If `oos-update disarm` is missing or exits non-zero, `oos-oneshot` logs the failure and uses its independent shell
+fallback. It checks the whole card's controller and the stock PARM layout from `/etc/oos-board`, restores `KRNL`
+with whole-sector read-modify-write, syncs and verifies the sector. It refuses unknown selector bytes and leaves
+`misc` alone. Both paths log which ran. Host-tested; these checked write paths are not yet verified on hardware.
 
 ### Ramdisk length must be a multiple of 4
 
@@ -166,8 +172,8 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 
 1. `Linux` (uptime at the start of rcS).
 2. `oos-oneshot` (boot magic back to `KRNL` through `oos-update disarm`, without update state), as the very first
-   program, so a hanging new build on trial is followed by stock at the next power-on (`update.md`), then the start
-   count of 4c. Then **`oos-fpgad fpga-boot`**: only the
+   program, with the guarded shell fallback above if disarm fails, so a hanging new build on trial is followed by
+   stock at the next power-on (`update.md`), then the start count of 4c. Then **`oos-fpgad fpga-boot`**: only the
    BOOT command (spidev1.0, slot 0x400000), its uptime to `/tmp/oos-fpga-booted`. The bitstream loads while the rest of
    rcS runs; the fixed 3 s FPGA wait is counted from this command.
 3. Network in the background (`udhcpc -t 5` would block the start-up up to 15 s without a DHCP answer), SSH when

@@ -68,7 +68,8 @@ class CheckParm(unittest.TestCase):
 @functools.cache
 def update_binary():
     import json
-    result = subprocess.run(["cargo", "build", "--locked", "--bin", "oos-update", "--message-format=json"],
+    result = subprocess.run(["cargo", "build", "--locked", "--bin", "oos-update", "--features", "oos-hal/sim",
+                             "--message-format=json"],
                             cwd=os.path.join(ROOT, "fpgad"), capture_output=True, text=True, check=True)
     for line in result.stdout.splitlines():
         message = json.loads(line)
@@ -92,7 +93,9 @@ class Scripts(unittest.TestCase):
             f.seek(int(BOARD["OOS_PARM_LBA"]) * SECTOR)
             f.write(table)
             f.seek(lba * SECTOR)
-            f.write(boot_magic.ljust(SECTOR, b"\0"))
+            f.write(boot_magic.ljust(SECTOR, b"Z"))
+            f.seek(int(BOARD["OOS_BCB_LBA"]) * SECTOR)
+            f.write(b"boot-recovery".ljust(SECTOR, b"Q"))
         return p
 
     def test_the_tools_read_the_table_where_the_board_says(self):
@@ -141,15 +144,38 @@ class Scripts(unittest.TestCase):
                 self.assertIn("card readback mismatch", str(error.exception))
                 self.assertIn("card-install.py restore TARGET --backup", str(error.exception))
 
-    def oneshot(self, table, boot_magic):
+    def test_card_install_reports_arm_refusal_after_verified_recovery(self):
+        ci = load_script("card_install", os.path.join(ROOT, "boot", "card-install.py"))
+        source = os.path.join(self.tmp.name, "recovery.bin")
+        with open(source, "wb") as f:
+            f.write(b"KRNL" + bytes(508))
+        argv = ["card-install.py", "restore", self.card(parm()), "--backup", source,
+                "--backup-dir", self.tmp.name, "--arm", "--execute"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(ci, "write_checked") as write, \
+                mock.patch.object(ci.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "switch.py")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                ci.main()
+        write.assert_called_once()
+        self.assertEqual(str(error.exception),
+                         "OOS selection failed (exit 1); recovery is already written and verified")
+
+    def oneshot(self, table, boot_magic, update=None, test=True):
         img = self.card(table, boot_magic)
         log = os.path.join(self.tmp.name, "log")
-        env = dict(os.environ, OOS_DEV=img, OOS_LOG=log, OOS_UPDATE=update_binary())
+        env = dict(os.environ, OOS_DEV=img, OOS_LOG=log, OOS_UPDATE=update or update_binary(),
+                   OOS_TEST="1" if test else "", OOS_BOARD_FILE=os.path.join(ROOT, "rootfs/board/dho/etc/oos-board"))
         r = subprocess.run(["sh", os.path.join(ROOT, "rootfs", "initramfs", "bin", "oos-oneshot")], env=env,
                            capture_output=True, text=True)
         with open(img, "rb") as f:
             f.seek(int(BOARD["OOS_BOOT_LBA"]) * SECTOR)
-            magic = f.read(4)
+            sector = f.read(SECTOR)
+            self.assertEqual(sector[4:], b"Z" * 508)
+            f.seek(int(BOARD["OOS_BCB_LBA"]) * SECTOR)
+            self.assertEqual(f.read(SECTOR), b"boot-recovery".ljust(SECTOR, b"Q"))
+            f.seek(int(BOARD["OOS_PARM_LBA"]) * SECTOR)
+            self.assertEqual(f.read(len(table)), table)
+            magic = sector[:4]
         with open(log) as f:
             return r.returncode, f.read(), magic
 
@@ -158,6 +184,8 @@ class Scripts(unittest.TestCase):
         code, log, magic = self.oneshot(parm(), b"KRNL")
         self.assertEqual(code, 0, log)
         self.assertIn("next boot: stock", log)
+        self.assertIn("oos-update disarm succeeded", log)
+        self.assertNotIn("shell fallback", log)
         self.assertEqual(magic, b"KRNL")
 
     def test_oneshot_refuses_a_table_without_recovery(self):
@@ -165,6 +193,52 @@ class Scripts(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("unexpected partition table", log)
         self.assertEqual(magic, b"OOSK")
+
+    def updater(self, code):
+        path = os.path.join(self.tmp.name, "update")
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\nexit {code}\n")
+        os.chmod(path, 0o700)
+        return path
+
+    def test_oneshot_updater_restores_stock(self):
+        code, log, magic = self.oneshot(parm(), b"OOSK")
+        self.assertEqual((code, magic), (0, b"KRNL"), log)
+        self.assertIn("oos-update disarm succeeded", log)
+        self.assertNotIn("shell fallback", log)
+
+    def test_oneshot_success_never_runs_fallback(self):
+        code, log, magic = self.oneshot(b"bad table", b"OOSK", self.updater(0))
+        self.assertEqual((code, magic), (0, b"OOSK"), log)
+        self.assertIn("oos-update disarm succeeded", log)
+        self.assertNotIn("shell fallback", log)
+
+    def test_oneshot_fallback_when_updater_is_missing_or_fails(self):
+        for update in (os.path.join(self.tmp.name, "missing"), self.updater(42)):
+            for initial in (b"OOSK", b"KRNL"):
+                with self.subTest(update=update, initial=initial):
+                    code, log, magic = self.oneshot(parm(), initial, update)
+                    self.assertEqual((code, magic), (0, b"KRNL"), log)
+                    self.assertIn("disarm failed", log)
+                    self.assertIn("shell fallback", log)
+                    self.assertIn("stock", log)
+
+    def test_oneshot_fallback_keeps_layout_and_selector_guards(self):
+        tables = [parm(magic=b"NOPE")]
+        tables += [parm(STOCK.lower().replace(mark, "other")) for mark in BOARD["OOS_PARM_MARKS"].split()]
+        for table in tables:
+            with self.subTest(table=table):
+                code, log, magic = self.oneshot(table, b"OOSK", self.updater(1))
+                self.assertEqual((code, magic), (1, b"OOSK"), log)
+                self.assertIn("unexpected partition table", log)
+        code, log, magic = self.oneshot(parm(), b"XXXX", self.updater(1))
+        self.assertEqual((code, magic), (1, b"XXXX"), log)
+        self.assertIn("unexpected boot magic 'XXXX', left alone", log)
+
+    def test_oneshot_fallback_refuses_images_without_explicit_test_mode(self):
+        code, log, magic = self.oneshot(parm(), b"OOSK", self.updater(1), test=False)
+        self.assertEqual((code, magic), (1, b"OOSK"), log)
+        self.assertIn("card is not the SD card", log)
 
 
 if __name__ == "__main__":

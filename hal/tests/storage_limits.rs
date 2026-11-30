@@ -71,5 +71,10 @@ fn selector_neighbours_survive_and_each_write_rechecks_parm_magic() {
     assert!(card.disarm_oos().unwrap());
     sector[..4].copy_from_slice(b"KRNL");
     assert_eq!(card.read(BOOT_LBA, 512).unwrap(), sector);
+    file.seek(SeekFrom::Start(BOOT_LBA * SECTOR)).unwrap();
+    sector[..4].copy_from_slice(&[0xff, 0, 0x0a, 0x42]);
+    file.write_all(&sector).unwrap();
+    assert_eq!(card.disarm_oos().unwrap_err(), "unknown boot magic [ff, 00, 0a, 42]: left alone");
+    assert_eq!(card.read(BOOT_LBA, 512).unwrap(), sector);
     fs::remove_file(path).unwrap();
 }

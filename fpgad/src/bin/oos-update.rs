@@ -104,8 +104,13 @@ fn notice(msg: &str) {
 }
 
 fn open_card(a: &Args, write: bool) -> Card {
+    try_open_card(a, write).unwrap_or_else(|e| die(&e))
+}
+
+/// Open without exiting, so callers such as interrupted-install reconciliation can keep booting.
+fn try_open_card(a: &Args, write: bool) -> Result<Card, String> {
     let path = a.val("--card").unwrap_or("/dev/mmcblk0");
-    Card::open(Path::new(path), write).unwrap_or_else(|e| die(&format!("{}: {}", path, e)))
+    Card::open(Path::new(path), write).map_err(|e| format!("{}: {}", path, e))
 }
 
 /// The SD card as the stock system names it.

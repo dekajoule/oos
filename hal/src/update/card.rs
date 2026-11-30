@@ -332,7 +332,7 @@ impl Card {
             return Ok(false);
         }
         if &current != from {
-            return Err("unknown boot magic: left alone".into());
+            return Err(format!("unknown boot magic {current:02x?}: left alone"));
         }
         self.write_checked("boot", BOOT_LBA * SECTOR, to)?;
         Ok(true)

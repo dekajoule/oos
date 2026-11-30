@@ -148,7 +148,11 @@ def main():
         print("backup: stock boot copy written and verified")
     if a.arm:
         sys.stdout.flush()
-        subprocess.run([sys.executable, "-I", os.path.join(HERE, "switch.py"), "oos", a.target, "--execute"], check=True)
+        try:
+            subprocess.run([sys.executable, "-I", os.path.join(HERE, "switch.py"), "oos", a.target, "--execute"],
+                           check=True)
+        except subprocess.CalledProcessError as e:
+            sys.exit(f"OOS selection failed (exit {e.returncode}); recovery is already written and verified")
 
 
 if __name__ == "__main__":

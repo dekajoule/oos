@@ -87,7 +87,9 @@ FPGA:                cold boot by OOS (default); the warm hand-over from the sto
 ```
 
 `oos-oneshot` waits for the card node and calls `oos-update disarm` through the shared checked writer, without
-reading update state. Data mounting waits for its partition node. Both waits are bounded to ten seconds
+reading update state. If that command fails or is missing, its independent shell fallback checks the controller
+and PARM layout and restores stock selection (see [boot selection](boot.md#how-the-stock-loader-chooses)).
+Data mounting waits for its partition node. Both waits are bounded to ten seconds
 ([boot.md](boot.md#oos-start-up-after-the-kernel-rcs)).
 
 Kernel: a 6.12 GPL kernel rebuilt in Docker (`kernel/`; sources and licences in `kernel/README.md`), with the DHO900 DTS (fan hog, pwm-gpio beeper,

@@ -1,10 +1,55 @@
 #!/bin/sh
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Restore only the four boot selector bytes through the shared checked writer (docs/update.md).
+# Restore stock selection even if this image's updater is missing or fails (docs/boot.md).
 # Legacy misc commands are left alone: they are not used for normal power-on selection.
 dev=${OOS_DEV:-/dev/mmcblk0}
 log=${OOS_LOG:-/dev/kmsg}
 for i in $(seq 1 50); do { [ -b "$dev" ] || [ -f "$dev" ]; } && break; sleep 0.2; done
 { [ -b "$dev" ] || [ -f "$dev" ]; } || { echo "oos-oneshot: no $dev" > "$log"; exit 1; }
-exec "${OOS_UPDATE:-/bin/oos-update}" disarm --card "$dev" > "$log" 2>&1
+exec > "$log" 2>&1
+if "${OOS_UPDATE:-/bin/oos-update}" disarm --card "$dev"; then
+	echo "oos-oneshot: oos-update disarm succeeded"
+	exit 0
+else
+	echo "oos-oneshot: oos-update disarm failed ($?), using shell fallback"
+fi
+. "${OOS_BOARD_FILE:-/etc/oos-board}"
+fail() { echo "oos-oneshot: $*"; exit 1; }
+# Only host tests may use an image; a block device always needs the controller check.
+if [ -b "$dev" ]; then
+	name=$(basename "$(readlink -f "$dev")")
+	[ ! -e "/sys/class/block/$name/partition" ] || fail "card is a partition, skipped"
+	controller=$(readlink -f "/sys/class/block/$name/device") || fail "cannot identify card, skipped"
+	case "$controller/" in
+		*/"$OOS_CARD_CONTROLLER"/*|*/"$OOS_CARD_CONTROLLER".*/*) ;;
+		*) fail "card is not the SD card, skipped";;
+	esac
+else
+	[ -n "${OOS_TEST:-}" ] && [ -f "$dev" ] || fail "card is not the SD card, skipped"
+fi
+check_parm() {
+	parm=$(dd if="$dev" bs=512 skip="$OOS_PARM_LBA" count=2 2>/dev/null | tr -d '\000' | tr 'A-Z' 'a-z')
+	case "$parm" in parm*) ;; *) fail "unexpected partition table, skipped";; esac
+	for mark in $OOS_PARM_MARKS; do
+		case "$parm" in *"$mark"*) ;; *) fail "unexpected partition table, skipped";; esac
+	done
+}
+check_parm
+magic=$(dd if="$dev" bs=512 skip="$OOS_BOOT_LBA" count=1 2>/dev/null | head -c 4)
+case "$magic" in
+	OOSK)
+		tmp=$(mktemp -d /tmp/oos-oneshot.XXXXXX) || fail "cannot save boot sector"
+		trap 'rm -rf "$tmp"' EXIT
+		dd if="$dev" bs=512 skip="$OOS_BOOT_LBA" count=1 of="$tmp/old" 2>/dev/null || fail "boot read failed"
+		[ "$(wc -c < "$tmp/old")" -eq 512 ] || fail "short boot sector, left alone"
+		{ printf 'KRNL'; tail -c 508 "$tmp/old"; } > "$tmp/new" || fail "cannot prepare boot sector"
+		check_parm
+		dd if="$tmp/new" of="$dev" bs=512 seek="$OOS_BOOT_LBA" count=1 conv=notrunc 2>/dev/null \
+			&& sync || fail "RESTORE FAILED"
+		dd if="$dev" bs=512 skip="$OOS_BOOT_LBA" count=1 of="$tmp/back" 2>/dev/null \
+			&& cmp -s "$tmp/new" "$tmp/back" || fail "RESTORE FAILED (readback)"
+		echo "oos-oneshot: shell fallback restored boot magic, next power-on boots stock";;
+	KRNL) echo "oos-oneshot: shell fallback: boot already valid (stock boots next time)";;
+	*) fail "unexpected boot magic '$magic', left alone";;
+esac

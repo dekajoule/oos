@@ -5,8 +5,11 @@ use std::path::Path;
 use std::{fs, io};
 
 pub(super) fn check(file: &fs::File) -> io::Result<()> {
-    // Scope builds accept only the card. Other hosts and this crate's tests use sparse image files.
-    check_with_images(file, cfg!(test) || !cfg!(all(target_os = "linux", target_arch = "aarch64")))
+    // Production scope builds accept only the card. `sim` also covers integration tests on Linux arm64.
+    check_with_images(
+        file,
+        cfg!(test) || cfg!(feature = "sim") || !cfg!(all(target_os = "linux", target_arch = "aarch64")),
+    )
 }
 
 fn check_with_images(file: &fs::File, images: bool) -> io::Result<()> {

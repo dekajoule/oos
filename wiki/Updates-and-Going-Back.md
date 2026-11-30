@@ -49,6 +49,7 @@ Use the whole SD card in a reader; see
 [card target checks](https://github.com/dekajoule/oos/blob/main/docs/boot.md#medium).
 
 Boot selection changes only its four bytes, after checking the stock layout and byte limits; `misc` is left alone.
+Early one-shot disarm also restores stock through a guarded shell fallback if the updater fails or is missing.
 The host selector preserves the rest of the sector for raw readers. These checked write paths are host-tested,
 not yet verified on hardware.
 
