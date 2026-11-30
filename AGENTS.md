@@ -85,8 +85,9 @@ work on its own (ADR 0039). Everything above holds for it, and:
   meant to change behaviour says `Behaviour: unchanged`; one that is says what changes.
 - At most five of its pull requests are open at once, and no two change the same file. A file a tool writes from
   others does not count (the index of `docs/adr/README.md`, `tools/*.txt`, `ui/Cargo.lock`): after a rebase it runs
-  the tool again (ADR 0065). Neither does a `mod.rs` that only gains `pub mod <name>;` lines: a stack of pull
-  requests that each add one module line is fine, and a rebase keeps both lines (ADR 0091).
+  the tool again (ADR 0065). Neither does a `mod.rs` that only gains module declarations (`mod`/`pub mod`, with their
+  attribute lines): a stack of pull requests that each add one module is fine; a rebase keeps both, and the agent
+  checks afterwards that every declaration from either side is still there (ADR 0091).
 - It asks for Copilot's review of each pull request under the maintainer's account (`gh pr edit N --add-reviewer
   @copilot`, not through the App: GitHub asks Copilot by itself only for a person's pull request), reads it, fixes
   what is right, answers what is not, and resolves the threads; `review` passes only then. It never makes a check
