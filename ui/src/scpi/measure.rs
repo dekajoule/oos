@@ -252,7 +252,19 @@ impl Scpi {
                 return self.meas_sources(ui, query, arg);
             }
             if kw(n1, "CLEar") && !query {
-                ui.meas_clear_remote();
+                let arg = arg.trim();
+                if arg.is_empty() {
+                    ui.meas_clear_remote();
+                } else {
+                    let item = arg.to_ascii_uppercase();
+                    let index = item
+                        .strip_prefix("ITEM")
+                        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<usize>().ok());
+                    if !index.is_some_and(|i| ui.meas_clear_item_remote(i)) {
+                        self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
+                    }
+                }
                 return None;
             }
             if kw(n1, "ITEM") && !query {

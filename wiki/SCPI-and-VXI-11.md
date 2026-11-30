@@ -280,7 +280,7 @@ Without SCPI: `http://<scope>:8080/screen.png` (or `.bmp`) gives the same pictur
 | `:MEASure:ITEM? <pair>,<A>,<B>` | a value between two sources (delay, phase, skew, setup/hold) |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | adds the measurement to the strip on screen |
 | `:MEASure:SOURce[?] <A>[,<B>]` | default sources |
-| `:MEASure:CLEar` | removes all measurements and resets statistics |
+| `:MEASure:CLEar [ITEM<n>]` | removes all measurements, or one numbered row (starting at 1, in strip, pair, then catalog order), and resets statistics |
 | `:MEASure:GATing[?]` | `SCREEN` (what is shown) or `NONE` (the whole record). OOS |
 | `:MEASure:REFS[?]` | `10/90` or `20/80` edge thresholds |
 | `:MEASure:SETup:MIN[?]`, `:MAX[?]` | low/high thresholds in percent |

@@ -348,3 +348,29 @@ fn measurement_gate_changes_burst_outside_and_duration() {
     assert!(err.starts_with("-224,"), "{err}");
     assert_eq!(line(&mut s, &mut ui, &cv, ":MEAS:NPER?;:MEAS:EDG?"), "1;DATA");
 }
+
+#[test]
+fn indexed_measurement_clear_removes_only_the_selected_row() {
+    let (mut s, mut ui, cv) = session();
+    ui.m.meas = vec![(Meas::Freq, WaveId::Ch(0)), (Meas::Vpp, WaveId::Ch(1))];
+    ui.m.meas2 = vec![(0, WaveId::Ch(0), WaveId::Ch(1))];
+    ui.m.cat = vec![(90, WaveId::Ch(0), WaveId::Ch(1), WaveId::Ch(2), WaveId::Ch(3))];
+    for invalid in ["ITEM0", "ITEM5", "ITEM-1", "ITEM", "ALL", "ITEM1,ITEM2", "ITEM999999999999999999999999"] {
+        let before = (ui.m.meas.clone(), ui.m.meas2.clone(), ui.m.cat.clone());
+        let answer = line(&mut s, &mut ui, &cv, &format!(":MEAS:CLEAR {invalid};:SYST:ERR?"));
+        assert!(answer.starts_with("-224,"), "{invalid}: {answer}");
+        assert_eq!((ui.m.meas.clone(), ui.m.meas2.clone(), ui.m.cat.clone()), before);
+    }
+    line(&mut s, &mut ui, &cv, ":MEAS:CLEAR item2");
+    assert_eq!(ui.m.meas, vec![(Meas::Freq, WaveId::Ch(0))]);
+    assert_eq!(ui.m.meas2.len(), 1);
+    assert_eq!(ui.m.cat.len(), 1);
+    line(&mut s, &mut ui, &cv, ":MEASURE:CLEAR ITEM2");
+    assert!(ui.m.meas2.is_empty());
+    assert_eq!(ui.m.cat.len(), 1);
+    line(&mut s, &mut ui, &cv, ":MEAS:CLEAR ITEM2");
+    assert!(ui.m.cat.is_empty());
+    line(&mut s, &mut ui, &cv, ":MEAS:CLEAR");
+    assert!(ui.m.meas.is_empty());
+    assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
+}

@@ -841,6 +841,16 @@ impl Ui {
         Ok(true)
     }
 
+    /// Remove a one-based row in strip, pair, then catalog order, as in Selected.
+    pub(crate) fn meas_clear_item_remote(&mut self, item: usize) -> bool {
+        let Some(index) = item.checked_sub(1).filter(|i| *i < self.measurement_count()) else {
+            return false;
+        };
+        self.remove_measurement(index);
+        self.mark_changed();
+        true
+    }
+
     /// `:MEASure:CLEar`: the strip, the pair rows, and the catalog rows.
     pub(crate) fn meas_clear_remote(&mut self) -> bool {
         if self.m.meas.is_empty() && self.m.meas2.is_empty() && self.m.cat.is_empty() {
