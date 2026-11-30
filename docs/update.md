@@ -282,3 +282,24 @@ and put into its slot by the frame loop, which answers then; while one is parsed
    `/tmp/oos-update.log` after ~20 s past the start-up.
 4. Rollback test: `oos-update rollback --execute`, power-cycle, check the build in About.
 5. Time of `install` (two 31 MB writes plus read-back on the SD card) and of the upload over 100 Mbit.
+
+## Kexec payload and watchdog margin
+
+Both loaders count the kernel file, complete initrd and supplied DTB before loading and refuse an arithmetic
+overflow; the install report names the component sizes. Above the ceiling of **90 MiB (94,371,840 bytes)** the install
+reports a warning, not a refusal: the whole package rides along with the image's kernel and ramdisk, and a full
+image's package makes about 94 MB that way today (v0.2.3: 47,010,137 bytes). Refusing it would refuse installs that
+work. The ceiling bounds relocation work; it does not prove a deadline on every build.
+`hal/src/update/kexec/budget.rs` tests the boundary and the evidence equation.
+
+Measured on a DHO804 (2026-11-24) with a supervised watchdog: payload 89.1 MB, jump to first kernel message at most
+7.7 s, watchdog userspace open another 5.13 s later, hardware period 21.5 s.
+The invariant is `last ping age + jump to first message + first message to takeover + 5 s <= watchdog period`.
+Allowing a 1 s last-ping age gives `1 + 7.7 + 5.13 + 5 = 18.83 s <= 21.5 s`, leaving 7.67 s before expiry.
+The 90 MiB ceiling is a growth guard, not a validated maximum.
+
+Not yet verified on hardware here: watchdog continuity, last-ping age and takeover timing across either loader.
+Before release, measure both same-tree and changed-tree starts, including shutdown, purgatory and segment padding.
+Kernel, initramfs, DTB, CPU clock or shutdown changes require checking the 5 s margin again even below the ceiling.
+Do not raise the ceiling without that evidence. A watchdog reset requires recording its payload and lowering the
+ceiling below the failed size. `--no-kexec` skips the protective trial and is not an equivalent fallback.

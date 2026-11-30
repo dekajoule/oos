@@ -298,6 +298,7 @@ fn state_text_round_trip() {
         trial: Some(1),
         persist: true,
         kexec: Some("20261108-090000".into()),
+        kexec_payload: Some(50_000_000),
         event: "installed 20261105-170000".into(),
     };
     assert_eq!(State::parse(&s.text()), s);

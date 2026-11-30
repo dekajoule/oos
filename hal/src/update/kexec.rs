@@ -26,6 +26,8 @@
 
 use super::card::check_image;
 
+pub mod budget;
+
 /// The signed package line of an image that finishes its own install after a kexec start.
 pub const LINE: (&str, &str) = ("trial", "kexec");
 /// Where the package is in the initramfs of the kexec start.
@@ -210,6 +212,10 @@ mod sys {
 
     /// Load kernel and initramfs for the next `start` (kexec_file_load; the kernel keeps its own device tree).
     pub fn load(kernel: &[u8], initrd: &[u8], cmdline: &str) -> Result<(), String> {
+        super::budget::load(kernel.len(), initrd.len(), 0, || load_file(kernel, initrd, cmdline))
+    }
+
+    fn load_file(kernel: &[u8], initrd: &[u8], cmdline: &str) -> Result<(), String> {
         use std::os::fd::AsRawFd;
         let k = memfd("oos-kexec-kernel", kernel)?;
         let i = memfd("oos-kexec-initrd", initrd)?;
@@ -243,6 +249,10 @@ mod sys {
     }
 
     pub fn load_with_tree(kernel: &[u8], initrd: &[u8], tree: &[u8], cmdline: &str) -> Result<(), String> {
+        super::budget::load(kernel.len(), initrd.len(), tree.len(), || load_tree(kernel, initrd, tree, cmdline))
+    }
+
+    fn load_tree(kernel: &[u8], initrd: &[u8], tree: &[u8], cmdline: &str) -> Result<(), String> {
         let dir = std::path::Path::new("/tmp/oos-kexec");
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
