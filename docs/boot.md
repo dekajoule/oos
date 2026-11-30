@@ -185,6 +185,7 @@ overrides it for trials.
 Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
 is accepted; regular image files remain available for host tests. Extra test keys require a regular file.
 
-Host card tools accept whole removable media and built-in SD readers (Linux device type `SD`, macOS bus protocol
-`Secure Digital` or `SD`) of 1 to 128 GiB. An internal fixed disk, eMMC, partition or device outside that range is
+The host installation and boot selection tools (`boot/card-install.py`, `boot/switch.py`, `boot/bcb.py`) accept
+whole removable media and built-in SD readers (Linux device type `SD`, macOS bus protocol `Secure Digital` or `SD`)
+of 1 to 128 GiB. An internal fixed disk, eMMC, partition or device outside that range is
 refused. Regular image files remain supported. Reader classification is host-tested, not yet verified on hardware.

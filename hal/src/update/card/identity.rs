@@ -5,8 +5,13 @@ use std::path::Path;
 use std::{fs, io};
 
 pub(super) fn check(file: &fs::File) -> io::Result<()> {
+    // Scope builds accept only the card. Other hosts and this crate's tests use sparse image files.
+    check_with_images(file, cfg!(test) || !cfg!(all(target_os = "linux", target_arch = "aarch64")))
+}
+
+fn check_with_images(file: &fs::File, images: bool) -> io::Result<()> {
     let meta = file.metadata()?;
-    if meta.is_file() {
+    if images && meta.is_file() {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
@@ -20,7 +25,7 @@ pub(super) fn check(file: &fs::File) -> io::Result<()> {
             );
         }
     }
-    Err(io::Error::other("card must be a regular test file or the board's whole SD block device"))
+    Err(io::Error::other("card must be the board's whole SD block device (image files are host/test only)"))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -45,6 +50,16 @@ fn controller(sys: &Path, expected: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn regular_images_are_host_or_test_inputs_only() {
+        let path = std::env::temp_dir().join(format!("oos-card-image-{}", std::process::id()));
+        let file = fs::File::create(&path).unwrap();
+        assert!(check_with_images(&file, true).is_ok());
+        assert!(check_with_images(&file, false).is_err());
+        assert!(check(&file).is_ok());
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn controller_identity_ignores_names_and_refuses_partitions_and_lookalikes() {

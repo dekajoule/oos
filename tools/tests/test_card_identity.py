@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Host install aliases are checked by opened-object type, never by path spelling."""
+import contextlib
 import importlib.util
+import io
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location("cardio", Path(__file__).resolve().parents[2] / "boot/cardio.py")
 cardio = importlib.util.module_from_spec(SPEC)
@@ -32,3 +36,42 @@ class CardIdentity(unittest.TestCase):
             alias.symlink_to(image)
             with cardio.open_card(alias, "r+b") as f:
                 self.assertEqual(f.read(), b"test")
+
+    def test_boot_tools_validate_both_read_and_write_opens(self):
+        boot = Path(__file__).resolve().parents[2] / "boot"
+        sys.path.insert(0, str(boot))
+        self.addCleanup(sys.path.remove, str(boot))
+        for name, action in [("switch", "stock"), ("bcb", "clear")]:
+            spec = importlib.util.spec_from_file_location(name, boot / f"{name}.py")
+            script = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(script)
+            with tempfile.TemporaryDirectory() as d:
+                image = Path(d) / "image"
+                with image.open("wb") as f:
+                    if name == "switch":
+                        f.seek(script.PARM_LBA * 512)
+                        f.write(("PARM " + script.BOARD["OOS_PARM_MARKS"]).encode().ljust(1024, b"\0"))
+                        f.seek(script.BOOT_LBA * 512)
+                        f.write(b"OOSK".ljust(512, b"\0"))
+                    else:
+                        f.seek((script.MISC_LBA + script.CMD_OFFSET_SECTORS) * 512)
+                        f.write(b"boot-recovery".ljust(512, b"\0"))
+                alias = Path(d) / "card"
+                alias.symlink_to(image)
+                original = image.read_bytes()
+                for denied in ["rb", "r+b"]:
+                    modes = []
+
+                    def checked(path, mode):
+                        modes.append(mode)
+                        if mode == denied:
+                            raise ValueError("injected identity refusal")
+                        return cardio.open_card(path, mode)
+
+                    with mock.patch.object(script, "open_card", side_effect=checked), \
+                            mock.patch.object(sys, "argv", [name, action, str(alias), "--execute"]), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaisesRegex(ValueError, "identity refusal"):
+                            script.main()
+                    self.assertEqual(modes, ["rb"] if denied == "rb" else ["rb", "r+b"])
+                    self.assertEqual(image.read_bytes(), original)

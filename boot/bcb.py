@@ -20,6 +20,7 @@ Card layout: `misc` starts at LBA 32768 (PARM 0x2000@0x6000 + 0x2000), so the co
 import argparse, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import boardconf
+from cardio import open_card
 
 SECTOR = 512
 CMD_OFFSET_SECTORS = 0x20
@@ -28,7 +29,7 @@ COMMANDS = {"recovery": b"boot-recovery", "factory": b"boot-factory", "loader": 
 
 
 def rw_open(path, write):
-    return open(path, "r+b" if write else "rb", buffering=0)
+    return open_card(path, "r+b" if write else "rb")
 
 
 def read_sector(f, lba):
