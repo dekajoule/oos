@@ -19,7 +19,11 @@ Four things are needed before OOS starts any image other than the stock one:
   data (assumed: what a root complex usually returns for a read without a completion; not yet verified on hardware
   for this board). The board's register access has an infallible `rd` only.
 - A unit whose own slot is empty, broken or holds an unknown image must still end up as a working oscilloscope.
-- A slot that is not the stock one must only be booted if it holds an image OOS knows.
+- A selectable own slot must be explicitly allowed; its running image must be identified before backend writes.
+
+The documented monitor offers `PROG` and `BOOT`, no flash read command. The RK3399 cannot read the FPGA flash, and
+`BOOT` has no reply (`fpga-boot.md`). A pre-BOOT header or hash check is therefore not available. These are the
+documented interface limits; no additional read mechanism is assumed.
 
 The first point changes the order of the stock start. Every user runs that start. This is why the change gets a
 record of its own before any code.
@@ -28,7 +32,7 @@ record of its own before any code.
 
 The start reads the image's ID first, through a read that can fail. Apart from the boot monitor's `BOOT`, which
 selects the slot, it writes nothing to the FPGA or its lines before the ID is known to be the stock image or a known
-own image. An image booted from another slot that does not answer with a known own ID within a fixed start bound
+own image. An image booted from a selectable own slot that does not answer with a known own ID within a fixed start bound
 leads to one boot of the stock slot and the stock backend. On the stock slot itself, an unknown ID stops the start.
 
 Principles:
@@ -47,15 +51,20 @@ Principles:
    fallback `BOOT` takes the path of every `BOOT` while the PCIe drivers are loaded: the BAR is dropped and the
    drivers are unloaded before it, and the link is brought up again after it. A `BOOT` behind a bound endpoint can
    lock the CPU up (`fpga-boot.md`; `up_with_boot_retries` does it this way).
-4. **Only known images are booted from a slot other than the stock one.** Before a `BOOT` to such a slot, the slot's
-   header is checked against the list of known own images: name, version, hash. A slot whose header is not on the
-   list, or cannot be read, is reported and not booted. How the header is read is left open for the step that
-   builds it. It must be a read only: no `PROG`, no flash write, nothing that changes the slot.
-5. **The list lives in OOS.** The known own images are data of the board family, next to its list of allowed slots.
-   A new entry is a reviewed pull request in OOS.
-6. **Slot and backend.** The slot OOS boots is a setting checked against the family's slot list. The backend is chosen by
-   what the image answers (ID, version, capabilities), never by the slot. OOS sends only `BOOT` and writes nothing to
-   the FPGA flash (ADR 0009).
+4. **Allow the slot, identify the running image.** Before `BOOT`, the requested slot must be on the board family's
+   selectable slot list. This permits an attempt, not a claim about the flash contents. After `BOOT`, a bounded,
+   fallible PCIe read checks the running image's ID, version and capabilities against the known-image list before
+   any backend writes. No flash header or hash is required: the preserved monitor cannot read one. An empty,
+   broken or unknown own slot takes the fallback of principle 3 if the monitor remains responsive.
+5. **The list lives in OOS.** Known own IDs, versions and compatible capabilities are data of the board family,
+   next to its selectable slots. A new entry is a reviewed pull request in OOS. This compatibility check is not
+   cryptographic verification of the flash contents.
+6. **Slot and backend.** The setting is checked against the family's selectable slot list. For DHO, 0x400000 is
+   the stock slot; 0x000000 is the golden/recovery slot, never an own image. This decision excludes 0x000000 from
+   selectable slots and automatic fallback targets; implementation must narrow the existing `FPGA_SLOTS` list
+   accordingly. Observing the golden image after a lost `BOOT` does not authorize backend writes: the bounded
+   stock-BOOT retry path in `fpga-boot.md` still applies. The backend is chosen by the running image's answer,
+   never by the selected slot. OOS sends only `BOOT` and writes nothing to the FPGA flash (ADR 0009).
 
 Invariants:
 
@@ -64,13 +73,14 @@ Invariants:
 - A failed read is an error, never a value.
 - With the stock image, the state after the start equals the state before this change: the comparison of the
   register sequences, and the unit's start trace.
-- A slot that is empty, cannot be read or holds an image not on the list is never booted; the unit stays on the
-  stock image (principle 4).
-- A listed image that does not answer with its ID within the start bound leads to the stock image and the stock
-  backend, as long as that image's boot monitor still takes a `BOOT` (`fpga-image.md`, section 2). An image that hangs
-  before its monitor runs is outside this guarantee (see Consequences). An unknown ID on the stock slot stops the
-  start with nothing written.
-- OOS never boots a slot it cannot identify.
+- Only slots on the family's selectable list receive `BOOT`; DHO slot 0x000000 is excluded and never enters the
+  own-image list. Rejection happens before sending a command.
+- An allowed own slot may be booted without knowing its contents. A missing, failed or unknown running-image ID
+  never authorizes backend writes and leads to one bounded stock fallback, as long as the running monitor still
+  takes `BOOT` (`fpga-image.md`, section 2). A hang before the monitor runs is outside this guarantee.
+- An unknown ID on the stock slot stops the start with no backend writes, after the bounded stock-BOOT retries.
+- Host tests of the implementation cover rejected slots (including zero), failed reads, unknown IDs, successful
+  identification and fallback exhaustion; traces assert no backend write before identification and no bound-PCIe BOOT.
 
 ## Alternatives
 
@@ -92,7 +102,10 @@ Invariants:
 - The fallback is a `BOOT`, and `BOOT` is carried out by the boot monitor of the running image. An own image that hangs
   before its monitor runs cannot take it. Such a unit needs a reset that does not go through the monitor, or a power
   cycle. This record does not provide one; the step that builds the fallback says which reset it uses.
-- Every new own image needs an entry in the family's list before OOS boots it from another slot.
+- Every new own image needs a compatible identity entry before OOS writes to it. An allowed slot can still contain
+  something else; post-BOOT identification detects an incompatible answer, not the contents before boot.
+- These start and fallback rules are not yet verified on hardware. Their implementation needs the host tests above
+  and the stock cold/warm runs of principle 2; this proposed record changes no running code.
 - Worth a second look if an image needs a write before it can answer its ID. Today none does.
 
 ## References
