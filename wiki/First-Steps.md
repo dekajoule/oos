@@ -69,8 +69,9 @@ Tap the sample rate at the top for **Acquire**. The rate itself follows the time
 
 With a fixed memory depth, **Memory** shows the requested depth and a smaller applied depth when they differ, for
 example `125M -> 62.5M`. A hidden trigger channel still consumes acquisition memory. The row names it when the shown
-channels alone would fit the request. The picker keeps the requested choice. Live hardware depth comes from the
-latest accepted frame; before that, the preview includes the trigger channels as well as the shown channels.
+channels alone would fit the request and its limit matches the applied depth. The picker keeps the requested
+choice. Live hardware depth comes from the latest accepted acquisition frame. Roll and Scan stream buffers do not indicate an applied depth, so the row keeps
+the requested depth. Before an accepted frame, the preview includes the trigger channels as well as the shown channels.
 
 ## Auto
 

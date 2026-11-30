@@ -558,6 +558,18 @@ impl Source {
         None
     }
 
+    /// Applied acquisition depth, or the model preview before hardware accepts a frame.
+    /// A streaming frame has no applied acquisition depth; its buffer length is only a display window.
+    pub fn applied_depth(&self, m: &Model) -> Option<u64> {
+        if let Source::Hw { shared, .. } = self {
+            let g = hw(shared);
+            if g.frame.seq > 0 {
+                return (g.frame.acq.1 > 0).then_some(g.frame.acq.1 as u64);
+            }
+        }
+        Some(m.srate_depth().1)
+    }
+
     /// Sample rate and depth as the top bar shows them: of the hardware when it runs, else the model's choice.
     pub fn rate_depth(&self, m: &Model) -> (f64, u64) {
         self.hw_rate_depth().map(|(r, n)| (r, n as u64)).unwrap_or_else(|| m.srate_depth())
