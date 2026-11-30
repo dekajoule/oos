@@ -625,7 +625,7 @@ mod tests {
         let servers = u.acl();
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         u.open_menu(MenuId::Remote);
-        // the row is there, with no list: this network only (the firewall; the servers themselves let everyone in)
+        // the row is there, with no list: this network only (the firewall, and the servers' own check)
         assert!(u.dlg_layout().unwrap().rows.iter().any(|r| r.it == Item::RemAllow));
         assert_eq!(
             (u.value(Item::RemAllow).as_str(), u.value(Item::RemFirewall).as_str()),
@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(u.toast.as_ref().unwrap().0, "Not an address prefix: 192.168.1.0/33");
         assert_eq!(u.sys.net_allow(), "");
         assert!(!p.exists(), "nothing written");
-        assert!(servers.permits(ip("198.51.100.1")), "the servers' list unchanged");
+        assert!(!servers.permits(ip("192.0.2.9")) && servers.permits(ip("169.254.1.1")), "the servers' list unchanged");
         // a good one is written in its plain form and is in force at once: no firewall here (a computer), the servers'
         // list follows
         u.wlan.osk.as_mut().unwrap().text = "192.0.2.77/24, fd00::/8".into();
@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(u.toast.as_ref().unwrap().0, "No address list: this network only, in force");
         assert_eq!(u.value(Item::RemFirewall), "on: this network");
         assert_eq!(crate::sysconf::value(&std::fs::read_to_string(&p).unwrap(), "net.allow"), None);
-        assert!(servers.permits(ip("203.0.113.5")));
+        assert!(servers.permits(ip("169.254.1.1")) && !servers.permits(ip("198.51.100.1")), "this network only");
         // a save that fails changes nothing: neither the setting nor the servers' list
         let blocked = dir.join("a-file");
         std::fs::write(&blocked, "").unwrap();
@@ -695,7 +695,7 @@ mod tests {
         u.allow_osk_done("192.0.2.0/24");
         assert!(u.toast.as_ref().unwrap().0.starts_with("Not saved"), "{:?}", u.toast);
         assert_eq!(u.sys.net_allow(), "");
-        assert!(servers.permits(ip("203.0.113.5")));
+        assert!(servers.permits(ip("169.254.1.1")) && !servers.permits(ip("192.0.2.9")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

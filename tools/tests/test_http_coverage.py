@@ -16,10 +16,10 @@ spec.loader.exec_module(cov)
 
 HTTP_RS = r'''impl Http {
     fn answer(&mut self, s: &TcpStream, ui: &mut Ui) -> bool {
-        let peer_ok = true; // the peer's address
+        let peer_ok = || true; // the peer's address
         let (ctype, body): (&str, Vec<u8>) = match route {
             _ if foreign(&text, route, post) => ("text/plain", b"refused".to_vec()),
-            "/update" | "/mcp" if (post || route == "/mcp") && !peer_ok => ("text/plain", b"refused".to_vec()),
+            "/update" | "/mcp" if (post || route == "/mcp") && !peer_ok() => ("text/plain", b"refused".to_vec()),
             "/" => ("text/html", PAGE.as_bytes().to_vec()),
             // the scope's state: a comment with an apostrophe and a brace { that count for nothing
             "/ui-state" if !post => ("application/json", format!("{{\"a\":{}}}", 1).into_bytes()),
@@ -275,7 +275,7 @@ class Coverage(unittest.TestCase):
         rs = HTTP_RS.replace('"/update" | "/mcp" if (post', '"/update" | "/mcp" | "/admin" if (post')
         self.write(rs, HTTP_MD)
         self.assertEqual(self.findings(), [
-            "ui/remote/src/http.rs: arm /update | /mcp | /admin has the guard `if (post || route == \"/mcp\") && !peer_ok`, "
+            "ui/remote/src/http.rs: arm /update | /mcp | /admin has the guard `if (post || route == \"/mcp\") && !peer_ok()`, "
             "which is known for /mcp | /update only (GUARDS)"])
 
     def test_tools_need_an_entry_and_the_same_name_in_list_and_call(self):

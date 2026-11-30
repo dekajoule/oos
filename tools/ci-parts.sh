@@ -11,9 +11,11 @@
 #                                                only proven on a unit inside a crate, and nothing of the image
 #                                                (boot/, kernel/, rootfs/), so equal programs can stand for a run on
 #                                                a unit (tools/scope-binaries.sh, ADR 0041)
-#   gpu=true|false                               whether the job `gpu` runs: the change touches the GPU helper (gpu/)
-#                                                or how the checks run; it builds the helper and compares its pictures
-#                                                with the CPU's (gpu/test-host.sh)
+#   gpu=true|false                               whether the job `gpu` runs on the arm64 runner: the change touches
+#                                                the GPU helper (gpu/), what oos-ui sends it (ui/src/gpu.rs), the
+#                                                scripts it draws (ui/tests/), a kernel (ADR 0083) or how the checks
+#                                                run; it builds the helper, compares its pictures with the CPU's
+#                                                (gpu/test-host.sh) and tests the kernels against their reference
 #   families=NAME ...                            the board families the job `check` builds for (OOS_FAMILIES of
 #                                                tools/check.sh, ADR 0067): those whose own folders the change
 #                                                touches when it touches nothing else that is built, else every
@@ -59,7 +61,10 @@ if [ $all = 0 ]; then
 		boot/* | kernel/* | rootfs/*) image=1 ;;
 		esac
 		case $f in
-		gpu/* | .github/workflows/ci.yml | tools/ci-parts.sh | tools/lib/docker.sh) gpu=1 ;;
+		# the helper, what oos-ui sends it and the scripts it draws; the kernels of the arm64 family (ADR 0083), whose
+		# test against the reference compares something only on an arm64 host
+		gpu/* | ui/src/gpu.rs | ui/tests/* | ui/src/board/*/kernels.rs | dsp/src/kernels.rs | \
+			.github/workflows/ci.yml | tools/ci-parts.sh | tools/lib/docker.sh) gpu=1 ;;
 		esac
 		case $f in
 		'') ;;

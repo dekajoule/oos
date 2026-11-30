@@ -18,7 +18,8 @@
 #   shelly:HOST       a Shelly of the second generation or later, through its local RPC (Switch.Set, id 0)
 #   tasmota:HOST      a plug with Tasmota (cm?cmnd=Power)
 #   cmd:PROGRAM       any program that takes on, off or status and prints on or off for status
-# Not yet verified on hardware: written before the outlet was at the bench.
+# The commands of the Shelly and the Tasmota outlet are not yet verified on hardware: written before an outlet was at
+# the bench. The update lock ran on the unit (below).
 set -eu
 cd "$(dirname "$0")/.."
 stop() {
@@ -74,18 +75,22 @@ outlet() {
 
 # hold the scope's update lock for the power cut (ADR 0070): over SSH, `flock -n` on the lock every write of
 # oos-update takes (docs/update.md), and inside it no oos-update may run (an install, a rollback, the start-up
-# watcher). While the SSH session holds the lock no update can begin a write, so the cut cannot fall into one. Busybox's
-# flock on the scope is assumed, not yet verified on hardware: without it the scope answers 127 and the cut is refused.
-# --force only for a scope that does not answer at all; a scope that answers and is busy is never cut.
+# watcher). While the SSH session holds the lock no update can begin a write, so the cut cannot fall into one. The
+# scope runs `lock_cmd` with its busybox, which has each of its applets (tools/tests/test_bench_power.py checks it):
+# busybox's flock is in images built since it was turned on in rootfs/busybox.config; images up to 0.2.3, and builds of
+# the tree before that, answer 127, and the cut is refused. The
+# lock, the outlet's off while it is held, and the refusal while another session holds it ran on the unit
+# (2026-11-29, with a stand-in outlet). --force only for a scope that does not answer at all; a scope that answers and
+# is busy is never cut.
 lock=/oos/update/state.lock
+lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; echo held; sleep 120'"
 held=
 holder=
 hold() {
 	[ -n "${OOS_SCOPE:-}" ] || stop "OOS_SCOPE is not set: the scope cannot be asked whether an update runs"
 	held=$(mktemp)
 	ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -p "${OOS_SSH_PORT:-22}" \
-		${OOS_SSH_IDENTITY:+-i "$OOS_SSH_IDENTITY"} "root@$OOS_SCOPE" \
-		"flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; echo held; sleep 120'" >"$held" 2>&1 &
+		${OOS_SSH_IDENTITY:+-i "$OOS_SSH_IDENTITY"} "root@$OOS_SCOPE" "$lock_cmd" >"$held" 2>&1 &
 	holder=$!
 	i=0
 	while [ $i -lt 20 ]; do

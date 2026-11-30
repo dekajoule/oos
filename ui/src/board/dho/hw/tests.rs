@@ -638,6 +638,61 @@ fn a_slow_edge_before_the_trigger_point_is_at_it() {
     assert_eq!(edge_check(&step(5006), &s), Edge::At);
 }
 
+// #656 on the unit (DHO804, 2026-11-28): a 5 Hz sine 2 Vpp at 0.5 V/div and 0.5 ms/div (12.5 MSa/s) in Auto. Each batch
+// held a frame of the auto timeout and the triggered one, which lay 20 mV below the level and needed about 40,000
+// samples to come up from the edge of the hysteresis band: the slow edge of #580 was not armed within its span, both
+// frames were left out, and the scope sat in WAIT with no record. At 0.2 ms/div (31.25 MSa/s) the crossing lies past
+// the span too. Breaks it catches: such a frame left out, with the rising, falling or either slope; the other
+// slope, a flat level, a crossing outside the span and the steps of issue #5 kept.
+#[test]
+fn a_slope_slower_than_the_hysteresis_span_is_at_the_trigger_point() {
+    let s = Settings { level: 0.0, ..Settings::default() };
+    let amp = 2.0 * s.ch[0].scale as f32; // 2 Vpp at 0.5 V/div: two divisions each way
+    let period = 2_500_000.0f32; // 5 Hz at 12.5 MSa/s
+    let pre = 50_000;
+    // a slow sine through the level `cross` samples from the start, rising (or falling) there, with a little noise
+    let sine = |cross: f32, sign: f32| {
+        let mut f = Frame { pre, ..Frame::default() };
+        f.ch[0] = (0..100_000)
+            .map(|i| {
+                let noise = 0.004 * amp * (((i * 7919) % 13) as f32 / 6.0 - 1.0);
+                sign * amp * (std::f32::consts::TAU * (i as f32 - cross) / period).sin() + noise
+            })
+            .collect();
+        f
+    };
+    // the unit's case: 20 mV of 1 V below the level at the trigger point, crossing after it
+    let late = pre as f32 + 0.02 * period / std::f32::consts::TAU;
+    assert_eq!(edge_check(&sine(late, 1.0), &s), Edge::At);
+    // the falling slope through the trigger point: not the edge set
+    assert_eq!(edge_check(&sine(late, -1.0), &s), Edge::Off);
+    let falling = Settings { slope: oos_hal::dho::tpu::Slope::Falling, ..s.clone() };
+    assert_eq!(edge_check(&sine(late, -1.0), &falling), Edge::At);
+    // either slope: the slow rise and the slow fall are both at the trigger point
+    let either = Settings { slope: oos_hal::dho::tpu::Slope::Either, ..s.clone() };
+    assert_eq!(edge_check(&sine(late, 1.0), &either), Edge::At);
+    assert_eq!(edge_check(&sine(late, -1.0), &either), Edge::At);
+    // a crossing far past the span: the signal is below the band at the trigger point, no edge here
+    assert_eq!(edge_check(&sine(pre as f32 + 120_000.0, 1.0), &s), Edge::Off);
+    // 0.2 ms/div (31.25 MSa/s): the same sine, its crossing past the span
+    let fast = |cross: f32| {
+        let mut f = sine(0.0, 1.0);
+        let p = period * 2.5;
+        f.ch[0] = (0..100_000).map(|i| amp * (std::f32::consts::TAU * (i as f32 - cross) / p).sin()).collect();
+        f
+    };
+    assert_eq!(edge_check(&fast(pre as f32 + 0.018 * period * 2.5 / std::f32::consts::TAU), &s), Edge::At);
+    // a flat signal at the level with noise does not move
+    let mut flat = Frame { pre, ..Frame::default() };
+    flat.ch[0] = (0..100_000).map(|i| 0.004 * amp * (((i * 7919) % 13) as f32 / 6.0 - 1.0)).collect();
+    assert_eq!(edge_check(&flat, &s), Edge::Off);
+    assert_eq!(edge_check(&flat, &either), Edge::Off);
+    // issue #5: a full step inside the span is off, as before
+    let mut step = Frame { pre, ..Frame::default() };
+    step.ch[0] = (0..100_000).map(|i| if i >= pre - 3000 { amp } else { -amp }).collect();
+    assert_eq!(edge_check(&step, &s), Edge::Off);
+}
+
 // Issue #5 on the unit (2026-11-19, 1 kpts, 10 us/div, batches of 26 to 32): frame 1 with its edge at the trigger point
 // but older memory before it drew a full-swing step at -38 us. Breaks it catches: frame 1 of a long batch kept when its
 // edge is in place, frame 1 of a small batch (slow time bases, #220) left out unseen, and either with the rule off.

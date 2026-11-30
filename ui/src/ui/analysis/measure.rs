@@ -480,7 +480,7 @@ impl Ui {
             self.azr.ch_measure_pending[channel].set(Some(key));
             let mut worker = self.azr.ref_measure_worker.borrow_mut();
             let worker = worker.get_or_insert_with(RefMeasureWorker::open);
-            if !worker.busy() {
+            if !worker.busy() && self.channel_has_turn(channel) {
                 let input = if let Some(raw) = &record.raw {
                     let values = &raw.frame.ch[channel];
                     let offset = (samples.as_ptr() as usize).checked_sub(values.as_ptr() as usize)?;
@@ -505,6 +505,7 @@ impl Ui {
                     analysis: None,
                 };
                 worker.submit(job);
+                self.azr.ch_measure_turn.set((channel + 1) % NCH);
             }
             return None;
         }
@@ -520,6 +521,19 @@ impl Ui {
         *self.azr.ch_measure[channel].borrow_mut() =
             Some(RefMeasureCache { key, analysis: Arc::clone(&analysis), readings });
         Some((analysis, t0))
+    }
+
+    /// Whether the worker takes the large record of `channel` now: no other channel waits with its current record
+    /// before it, counted from the one after the channel the worker took last. In RUN each channel's record is
+    /// replaced while the worker measures another; taken in channel order, the first channel was given the worker every
+    /// time and the second never (#672: CH2 stayed 9.9E37 while CH1 had values).
+    fn channel_has_turn(&self, channel: usize) -> bool {
+        let first = self.azr.ch_measure_turn.get();
+        (0..NCH).map(|k| (first + k) % NCH).take_while(|&c| c != channel).all(|c| {
+            !self.azr.ch_measure_pending[c].get().is_some_and(|key| {
+                self.channel_measurement_key(c, key.basic).is_some_and(|(current, _)| current == key)
+            })
+        })
     }
 
     pub(in crate::ui) fn measure_channel_sources(&mut self) {

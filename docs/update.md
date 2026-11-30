@@ -9,7 +9,14 @@ The kexec trial start (below) ran on the unit (2026-11-08): from `install --exec
 then the power-on as trial start, confirmed. Its first run had shown that the network links and the display must stop
 first (step 3): the package arrived damaged and the display stayed dark. In the kexec start the kernel warns twice
 while the PCIe driver loads (`its_build_mapti_cmd`, `its_build_inv_cmd`: the interrupt translation tables of the
-previous kernel are still there); the display and the acquisition work, and the power-on after it has no warning.
+previous kernel are still there), and every CPU reports "GICv3: CPUn: Booted with LPIs enabled, memory probably
+corrupted" for the same reason (the LPI tables are kept across kexec, see below); the display and the acquisition
+work, and the power-on after it has none of these. Unbinding the display in step 3 leaves no warning: since kernel
+patch 0013 the boot logo's memory is given back at start, when no display shows the logo (#645). Before it, the logo's
+reservation was still in the display driver's memory manager, and every install printed a WARNING in
+`drm_mm_takedown`. The kernel that runs does the unbind, so an install started from a build before 0013 still prints it
+once (verified on the unit 2026-11-29: the warning from the build before, none from a build with it, and "Freeing
+drm_logo memory" at every start, 432K on a DHO804, 212K on a DHO924S also after a kexec start).
 
 Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/src/bin/oos-update.rs` (command line),
 `ui/src/ui/update.rs` and `ui/remote/src/http.rs` (GUI, web upload), `rootfs/initramfs/etc/rcS` (start count, watcher).

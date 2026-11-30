@@ -277,7 +277,39 @@ pub(super) fn edge_check(f: &Frame, s: &Settings) -> Edge {
                 Edge::Off
             }
         }
+        None if slow_slope(v, f.pre, level, SLOW_EDGE_BAND * hyst, s.slope) => Edge::At,
         None => Edge::Off,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// A slope slower still than `edge_check`'s slow edge: the signal takes more than `SLOW_EDGE_SPAN` samples to cross the
+/// hysteresis band, so no crossing near the trigger point is armed (unit 2026-11-28, #656: a 5 Hz sine 2 Vpp at 0.5
+/// V/div, 12.5 MSa/s at 0.5 ms/div and 31.25 MSa/s at 0.2 ms/div, fired 20 mV below the level and took some 40,000 to
+/// 100,000 samples to come up from the band's lower edge; in Auto every batch held a frame of the auto timeout and this
+/// one, and both were left out). It is at the trigger point when the whole span on both sides stays in the band of the
+/// level (`band`) and the signal moves in the trigger's direction: the mean of the span's last quarter past that of its
+/// first quarter by a fiftieth of the band. The comparator fired, so the signal is near the level; the crossing itself
+/// may lie past the span. A frame of issue #5 has a full step in the span, the other slope moves the other way, and a
+/// flat signal does not move.
+fn slow_slope(v: &[f32], pre: usize, level: f32, band: f32, slope: oos_hal::dho::tpu::Slope) -> bool {
+    use oos_hal::dho::tpu::Slope;
+    let n = SLOW_EDGE_SPAN;
+    if pre < n || pre + n > v.len() {
+        return false;
+    }
+    let span = &v[pre - n..pre + n];
+    if !span.iter().all(|&x| (x - level).abs() <= band) {
+        return false;
+    }
+    let q = n / 2;
+    let mean = |w: &[f32]| w.iter().sum::<f32>() / w.len() as f32;
+    let rise = mean(&span[2 * n - q..]) - mean(&span[..q]);
+    let least = band / 50.0;
+    match slope {
+        Slope::Rising => rise >= least,
+        Slope::Falling => -rise >= least,
+        Slope::Either => rise.abs() >= least,
     }
 }
 

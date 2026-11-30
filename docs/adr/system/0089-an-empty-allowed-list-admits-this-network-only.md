@@ -36,8 +36,9 @@ point; the rest of ADR 0025 stands.
 
 - A scope on a routed lab network with hosts in other subnets needs `net.allow` for them; the Remote services page
   says "this network" for an empty list, and [network.md](../../network.md) 6 says how to widen it.
-- oos-ui's second check (`netacl`) still lets everyone in when the list is empty; on the scope the firewall limits, and
-  a rule set nft refuses ends closed. Making `netacl` LAN-only too would be its own change.
+- oos-ui's second check (`netacl`) follows the same rule for an empty list: loopback, link-local, and the networks of
+  the interfaces that are up (IPv4 with the same length rule) and the `onlink6` prefixes, so the changing paths stay
+  closed to other networks if the firewall does not load. A rule set nft refuses ends closed.
 - Right after the start, until the watcher's first look (at most 10 s), only link-local and USB get in.
 - How it is known (ADR 0015): the rule sets load into a Linux kernel in an arm64 container (`tools/fw-sim.sh`); the
   behaviour on a unit is stated in the pull request.

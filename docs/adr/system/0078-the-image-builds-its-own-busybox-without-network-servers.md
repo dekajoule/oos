@@ -1,6 +1,6 @@
 # ADR 0078: The image builds its own busybox, without telnet and the network servers it does not run
 
-- Status: proposed
+- Status: proposed, amended by ADR 0092 (`flock` is on beyond Ubuntu's choices; 272 applets)
 - Date: 2026-11-24
 - Category: system (touches process: ADR 0013, ADR 0045)
 

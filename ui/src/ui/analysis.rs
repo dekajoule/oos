@@ -47,6 +47,8 @@ pub struct State {
     ref_measure_pending: [Cell<Option<RefMeasureKey>>; NREF],
     ch_measure: [RefCell<Option<RefMeasureCache>>; NCH],
     ch_measure_pending: [Cell<Option<RefMeasureKey>>; NCH],
+    /// the channel whose waiting large record the worker takes first (`Ui::channel_has_turn`)
+    ch_measure_turn: Cell<usize>,
     ref_measure_worker: RefCell<Option<RefMeasureWorker>>,
     own_measure: RefCell<own::State>,
     measure_view: Option<(u32, u32, bool)>,

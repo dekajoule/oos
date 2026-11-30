@@ -116,8 +116,8 @@ fn hostile_net_allow() {
             return Err(format!("{shown:?} read again is {again} with the bad words {bad_again:?}"));
         }
         let (forced, bad) = Acl::from_value(&text);
-        if forced.is_open() && !bad.is_empty() {
-            return Err(format!("a list with the bad words {bad:?} opens the scope to everyone"));
+        if forced.is_empty() && !bad.is_empty() {
+            return Err(format!("a list with the bad words {bad:?} counts as no list"));
         }
         if let Ok(c) = canonical(&text) {
             if canonical(&c).as_ref() != Ok(&c) || !Acl::parse(&c).1.is_empty() {

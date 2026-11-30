@@ -290,3 +290,40 @@ fn a_running_roll_or_scan_record_does_not_show_the_value_of_the_record_before() 
         }
     }
 }
+
+/// Two large records measured in full (a phase row between them) while new records come faster than the worker
+/// answers: each channel is given its turn, the second one is not starved by the first (#672: CH2 stayed 9.9E37 in
+/// RUN while CH1 had values).
+#[test]
+fn running_large_records_of_two_channels_are_measured_in_turn() {
+    let count = 1_200_000;
+    let mut u = native(count);
+    u.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c < 2);
+    u.m.meas = vec![(Meas::Vpp, WaveId::Ch(1)), (Meas::Freq, WaveId::Ch(0))];
+    u.m.meas2 = vec![(4, WaveId::Ch(0), WaveId::Ch(1))];
+    // the screen is a part of the record: its values do not come from the frame's statistics
+    u.m.meas_full_record = false;
+    u.m.tscale = tscales().iter().position(|&t| (t - 50e-6).abs() < 1e-10).unwrap();
+    u.m.run = RunState::Run;
+    let values: Vec<f32> = (0..count).map(|k| if k % 40 < 20 { -0.25 } else { 0.25 }).collect();
+    let mut seq = 1;
+    let mut next = |u: &mut Ui| {
+        seq += 1;
+        let ch = [values.clone(), values.clone(), Vec::new(), Vec::new()];
+        let basic = std::array::from_fn(|c| crate::board::BasicStats::of(&ch[c]));
+        let frame = Arc::new(crate::board::Frame { seq, dt: 1e-9, pre: count / 2, ch, basic, ..Default::default() });
+        u.last[0] = Some(crate::wave::to_record(&frame, &u.m, 3600, count as f64 * 1e-9, -(count as f64) * 0.5e-9));
+        u.counts.wfm_total += 1;
+        u.measure_last();
+    };
+    next(&mut u);
+    let gate = u.channel_measurement_key(1, true).unwrap().0.len;
+    assert!(gate > BACKGROUND_MEASUREMENT_POINTS && gate < count, "the gate is a large part of the record: {gate}");
+    for _ in 0..6 {
+        next(&mut u);
+        answer(&mut u);
+    }
+    let vpp = u.meas_at(WaveId::Ch(1), Meas::Vpp);
+    assert!((vpp - 0.5).abs() < 1e-6, "CH2 Vpp in RUN: {vpp}");
+    assert!((u.meas_at(WaveId::Ch(0), Meas::Freq) - 25e6).abs() < 1e3, "CH1 is measured too");
+}
