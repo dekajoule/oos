@@ -19,6 +19,12 @@ A value with an SI unit takes its prefix (`2.00 mV`). A count reads as a whole n
 plain decimal (`0.498`), and `ppm`, `rpm` and `rpm/s` take no prefix (`1500 rpm`). Over SCPI (`:MEAS:STRIP?`)
 the values come in exponent form.
 
+A trace larger than the screen is clipped: the scope's samples end 4.37 divisions above and under the offset. A
+measurement the clipping makes wrong shows `----`, and SCPI answers `9.9E37`, as the stock firmware does: Max when the
+top is clipped, Min when the bottom is, Pk-pk, Amplitude and Rise when either is, Mean and RMS when both are, and every
+measurement, the frequency too, when the trace is off the screen. Zoom out (a larger V/div) or move the offset until
+the value comes back. Each rule is listed in [SCPI](https://github.com/dekajoule/oos/blob/main/docs/scpi.md).
+
 ### Adding a measurement
 
 1. Press the **Measure** key (or Menu > Measure; on a USB keyboard the key M). The measurement page opens. Held, the

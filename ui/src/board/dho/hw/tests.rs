@@ -843,6 +843,7 @@ fn scan_picture_wraps_and_fills_the_screen() {
     let m = Model::default();
     let v: Vec<f32> = (0..1000).map(|i| i as f32).collect();
     let f = Frame {
+        range: Default::default(),
         seq: 1,
         dt: 1e-3,
         pre: 0,

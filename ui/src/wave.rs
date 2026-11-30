@@ -911,6 +911,7 @@ fn acquire_replay(
     let basic = std::array::from_fn(|c| crate::board::BasicStats::of(&native[c]));
     let native_len = native[0].len();
     let frame = std::sync::Arc::new(crate::board::Frame {
+        range: Default::default(),
         seq: 1,
         dt: xinc,
         pre: ti.round().clamp(0.0, native_len.saturating_sub(1) as f64) as usize,

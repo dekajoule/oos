@@ -336,6 +336,7 @@ mod tests {
         (m.trig_type, m.trig_src, m.trig_bus, m.trig_bus_val) = (TrigType::Bus, 0, BusWhat::Data, 0x30);
         let n = peak.len();
         let f = Frame {
+            range: Default::default(),
             seq: 1,
             dt,
             pre: n - 3001,
@@ -377,6 +378,7 @@ mod tests {
             .collect();
         let window = 100_000e-9;
         let frame = Arc::new(Frame {
+            range: Default::default(),
             seq: 1,
             dt: 1e-9,
             pre: 50_000,
@@ -418,6 +420,7 @@ mod tests {
         let m = Model { trig_level: 0.0, ..Default::default() };
         let window = 9000e-9;
         let f = Frame {
+            range: Default::default(),
             seq: 1,
             dt: 1e-9,
             pre: 5400,
@@ -449,6 +452,7 @@ mod peak_detect {
         let mut v: Vec<f32> = (0..100_000).map(|k| if (k / 25_000) % 2 == 0 { 0.0 } else { 3.0 }).collect();
         v[12_345] = 2.0; // one-sample glitch on the low level
         let f = Arc::new(Frame {
+            range: Default::default(),
             seq: 1,
             dt: 20e-9,
             pre: 50_000,
@@ -612,6 +616,7 @@ mod bench {
             let f = 3.0 / (tdiv * 10.0);
             let v: Vec<f32> = (0..pts).map(|k| (2.0 * std::f64::consts::PI * f * k as f64 * dt).sin() as f32).collect();
             let fr = Arc::new(Frame {
+                range: Default::default(),
                 seq: 1,
                 dt,
                 pre: pts / 2,

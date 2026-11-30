@@ -86,6 +86,51 @@ pub enum Meas {
     FoldRms,
 }
 
+/// How a record reached the ends of the range its samples can read (clipped): at the top, at the bottom, and every
+/// sample at one end (the trace off the screen).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clip {
+    pub top: bool,
+    pub bottom: bool,
+    pub all: bool,
+}
+
+impl Clip {
+    /// The clipping of samples between `vmin` and `vmax` in a range of `lo` to `hi` (within `tol` of an end).
+    pub fn of(vmin: f64, vmax: f64, (lo, hi): (f64, f64), tol: f64) -> Clip {
+        let (top, bottom) = (vmax >= hi - tol, vmin <= lo + tol);
+        Clip { top, bottom, all: vmax <= lo + tol || vmin >= hi - tol }
+    }
+
+    /// Whether measurement `m` of the clipped record is no reading of the signal, as the stock firmware answers it
+    /// (9.9E37): Vmax, Vmin, Vpp, Vavg, Vrms and Freq verified on a DHO804 (stock 00.01.05, a sine clipped at the
+    /// top, the bottom, both and off the screen); the others assumed by what they read, in the groups of `clip_reads`.
+    pub fn spoils(self, m: Meas) -> bool {
+        match m.clip_reads() {
+            ClipReads::Top => self.top || self.all,
+            ClipReads::Bottom => self.bottom || self.all,
+            ClipReads::Levels => self.top || self.bottom,
+            ClipReads::Samples => (self.top && self.bottom) || self.all,
+            ClipReads::Crossings => self.all,
+        }
+    }
+}
+
+/// What of a record a measurement reads, for `Clip::spoils`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipReads {
+    /// the top of the signal: a clip at the top spoils it
+    Top,
+    /// the bottom of the signal
+    Bottom,
+    /// both levels, or the references between them (10 %, 50 %, 90 %): a clip at either end spoils it
+    Levels,
+    /// every sample (a mean): one clipped side still gives a number, as on the stock; both sides do not
+    Samples,
+    /// crossings in time: only a trace off the screen, with none, spoils it
+    Crossings,
+}
+
 pub const ALL: [Meas; 60] = [
     Meas::Vmax,
     Meas::Vmin,
@@ -150,6 +195,21 @@ pub const ALL: [Meas; 60] = [
 ];
 
 impl Meas {
+    /// What of a record the measurement reads (`Clip::spoils`).
+    pub fn clip_reads(self) -> ClipReads {
+        use Meas::*;
+        match self {
+            Vmax | Vtop | Overshoot | CycTop | CycMax | TVmax => ClipReads::Top,
+            Vmin | Vbase | Preshoot | CycBase | CycMin | TVmin => ClipReads::Bottom,
+            Vpp | Vamp | Vupper | Vmid | Vlower | CycAmp | CycPp | Rise | Fall | PSlew | NSlew | HighTime | LowTime
+            | Outside | Pam0 | Pam1 | Pam2 | Pam3 | PamSep => ClipReads::Levels,
+            Vavg | Vrms | VavgCyc | VrmsCyc | VrmsAc | StdDev | Area | AreaCyc | Median | Mode | LinSlope | LinInt
+            | FoldRms => ClipReads::Samples,
+            Period | Freq | PWidth | NWidth | PDuty | NDuty | PPulses | NPulses | PEdges | NEdges | Burst
+            | NPeriods | EstUi | Bits | PllUi | UiWtd => ClipReads::Crossings,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Meas::Vmax => "Max",
@@ -1017,6 +1077,26 @@ pub fn setup_hold_violations_at(clock: &Analysis, data: &Analysis, tsetup: f64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stock's answers (DHO804, stock 00.01.05, a 1 kHz sine of 1 V peak-to-peak): which of Pk-pk, Max, Min,
+    /// Mean, RMS and Freq it answered 9.9E37 for, clipped at the top, the bottom, both and off the screen.
+    #[test]
+    fn clipping_spoils_what_the_stock_leaves_out() {
+        let range = (-0.4, 0.4);
+        let cases = [
+            ("fits", (-0.3, 0.3), [false; 6]),
+            ("top", (-0.3, 0.4), [true, true, false, false, false, false]),
+            ("bottom", (-0.4, 0.3), [true, false, true, false, false, false]),
+            ("both", (-0.4, 0.4), [true, true, true, true, true, false]),
+            ("below", (-0.4, -0.4), [true; 6]),
+            ("above", (0.4, 0.4), [true; 6]),
+        ];
+        for (name, (vmin, vmax), want) in cases {
+            let clip = Clip::of(vmin, vmax, range, 1e-6);
+            let got = [Meas::Vpp, Meas::Vmax, Meas::Vmin, Meas::Vavg, Meas::Vrms, Meas::Freq].map(|m| clip.spoils(m));
+            assert_eq!(got, want, "{name}: {clip:?}");
+        }
+    }
 
     /// A crossing of NaN on B: the nearest edge was chosen with `partial_cmp(..).unwrap()`, which panicked; a NaN
     /// distance is now the largest.
