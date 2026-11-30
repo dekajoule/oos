@@ -260,9 +260,12 @@ fn plan_for(st: &Settings, w: &super::Want, fast: bool, roll: bool) -> Result<(P
 
 /// The points before the trigger for horizontal position `delay` (s, the screen's centre after the trigger) in a
 /// record of `depth` points at `srate` whose setting has `pre` of them at position 0: `pre` less the delay's points,
-/// within the record (trigger.md section 4: 0x4050 the points before, 0x4054 after; the DHO800/DHO900's `hz::prep`).
+/// with at least a hundredth of the record before and after the trigger (trigger.md section 4: 0x4050 the points
+/// before, 0x4054 after; the DHO800/DHO900's `hz::prep`). With none before or none after, the board no longer
+/// triggered (an MHO934, mho-dev-60, issue #248).
 fn pre_for(pre: u32, depth: u32, srate: f64, delay: f64) -> u32 {
-    (pre as f64 - (delay * srate).round()).clamp(0.0, depth as f64) as u32
+    let edge = (depth / 100).max(1) as f64;
+    (pre as f64 - (delay * srate).round()).clamp(edge, (depth as f64 - edge).max(edge)) as u32
 }
 
 /// Roll's plan: one division per record at the slowest recorded setting's rate, no points before the trigger
@@ -1033,15 +1036,16 @@ mod tests {
     // Break it catches: the edge taken in the wrong direction, a noise wiggle around the level taken for an edge, the
     // crossing farther from the trigger point taken.
     // Break it catches: the horizontal position not moving the trigger in the record, moving it the wrong way, or past
-    // the record's ends; the read window off the record's middle or losing the trigger.
+    // the record's ends or onto them (no points before or after the trigger); the read window off the record's middle
+    // or losing the trigger.
     // A change of the position alone left unwritten.
     #[test]
     fn the_horizontal_position_moves_the_trigger_in_the_record() {
         // 1 M points at 1 GSa/s, 1 ms: 100 us later on screen is 100 000 points fewer before the trigger
         assert_eq!(pre_for(500_000, 1_000_000, 1e9, 100e-6), 400_000);
         assert_eq!(pre_for(500_000, 1_000_000, 1e9, -100e-6), 600_000);
-        assert_eq!(pre_for(500_000, 1_000_000, 1e9, 1.0), 0);
-        assert_eq!(pre_for(500_000, 1_000_000, 1e9, -1.0), 1_000_000);
+        assert_eq!(pre_for(500_000, 1_000_000, 1e9, 1.0), 10_000);
+        assert_eq!(pre_for(500_000, 1_000_000, 1e9, -1.0), 990_000);
         let mut now =
             Now { shown: vec![], dt: 1e-9, n: 1_000, depth: 1_000, pre: 200, pre0: 200, mask: 1, k: 1, peak: false };
         assert_eq!(now.start(), 0);

@@ -71,8 +71,10 @@ From the probe (reported by one unit, not checked on hardware by us):
   every byte that starts none goes to `/tmp/oos-panel.log`; keys act as keys, and oos-ui sets the LEDs as on the DHO
   (which bit lights which LED on the MHO900 is not yet verified on hardware). No power or other command goes to the
   MCU.
-  `oos-panel` (on the image) shows the log and sends, only when the owner asks, the DHO's version query, "UI loaded"
-  or all LEDs on/off. Scales 1 mV/div to 10 V/div (the stock system takes 500 uV/div as 1 mV/div:
+  `oos-panel` (on the image) shows the log and sends, only when the owner asks, the DHO's version query, "UI loaded",
+  all LEDs on/off, or the DHO's power-off and restart frames (`power-off`, `restart`, after closing the card as
+  oos-ui's power menu does on the DHO). Whether the MHO900's MCU switches off or restarts on them is not yet
+  verified on hardware; until it is, the power menu sends nothing. Scales 1 mV/div to 10 V/div (the stock system takes 500 uV/div as 1 mV/div:
   verified on the unit), couplings DC, AC, GND and 50 ohm, depths to 100 M: from the data sheet, **assumed**; they only
   shape the demo. A notice on the screen says that OOS does not acquire.
 - **oos-hal**: `hal/src/mho` describes the board for the neutral code (`Target`): the card layout (the DHO's), the
@@ -177,7 +179,8 @@ install still changes the card. What keeps it small:
   stock program's traffic on `ttyS0` in both directions while the owner presses each key and names it.
 - The front panel: press keys and turn knobs, then `oos-panel log` over SSH. Frames there with the DHO's codes mean
   the same protocol; bytes only under `skipped` mean another framing or speed. `oos-panel version`, `oos-panel
-  ui-loaded` and `oos-panel leds on` are single writes to the MCU, worth a try only after that.
+  ui-loaded`, `oos-panel leds on`, `oos-panel power-off` and `oos-panel restart` are single writes to the MCU, worth
+  a try only after that.
 
 ## Bring-up, step 1 (by hand, for owners who test it)
 
