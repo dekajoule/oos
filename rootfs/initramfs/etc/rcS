@@ -13,7 +13,16 @@ st ok Linux "$(uname -r)"
 #     in anything below still counts; one that already started once without being confirmed is rolled back (log
 #     /tmp/oos-update.log)
 /bin/oos-mount-data > /tmp/oos-data.log 2>&1
-[ -x /bin/oos-update ] && /bin/oos-update boot >> /tmp/oos-update.log 2>&1
+if [ -x /bin/oos-update ]; then
+	/bin/oos-update boot >> /tmp/oos-update.log 2>&1
+	if [ "$?" = 10 ]; then
+		# The install was read back and OOS armed. Only the warm start runs acquisition and judges the trial.
+		/bin/oos-data-close close >> /tmp/oos-update.log 2>&1
+		reboot >> /tmp/oos-update.log 2>&1 || \
+			echo "oos: warm restart failed; acquisition stays off" >> /tmp/oos-update.log
+		exit 0
+	fi
+fi
 # 0c) the stock partition, read only: oos-ui reads the model and the serial number from it when it starts
 /bin/oos-mount-rigol >> /tmp/oos-data.log 2>&1
 # 0d) experimental ADC clock (limits.conf adc.clock_hz): a start that did not reach the end leaves its mark, and the next

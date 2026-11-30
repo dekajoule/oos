@@ -13,7 +13,9 @@
 #   oos-board mac                prints the unit's own LAN MAC (vendor.bin), nothing if it cannot be read (oos-mac, eth.mac = vendor)
 #   oos-board kexec-quiesce      before a kexec start (oos-update): the FPGA's drivers and the PCIe host driver unloaded,
 #                                PERST held low. Exit 1, with what is still loaded, when a module stays: no kexec then
-hw() { [ -e /etc/oos-autoacq ] && [ -x /bin/oos-fpgad ]; }
+# An install kernel only writes the checked image and restarts warm: no FPGA reload or acquisition on stale IRQs.
+kexec_install() { grep -Eq '(^|[[:space:]])oos\.kexec=install(,|[[:space:]]|$)' "${OOS_PROC:-/proc}/cmdline"; }
+hw() { ! kexec_install && [ -e /etc/oos-autoacq ] && [ -x /bin/oos-fpgad ]; }
 # The PCIe root port's PERST (ep-gpios, GPIO2_C2) held low: the next kernel's BOOT command reloads the FPGA, which must
 # not train against the root port this kernel left up; the host driver's probe in the next kernel releases it.
 perst_low() {
@@ -36,8 +38,9 @@ drivers)
 	exit 0;;
 ui-args) hw && echo "--hw --afe --start-up $2"; exit 0;;
 bring-up)
+	kexec_install && exit 0
 	/bin/oos-fpgad cold-boot --execute --power-on --booted --progress "$2" || exit
-	# fork: the xdma interrupts to the little cores with `perf.place = on` (docs/fork/perf-plan.md item 6)
+	# Place xdma interrupts on the little cores when requested.
 	[ -x /bin/oos-irq-place ] && /bin/oos-irq-place
 	exit 0;;
 mac) /bin/oos-fpgad model 2>/dev/null | sed -n 's/^mac  *//p';;

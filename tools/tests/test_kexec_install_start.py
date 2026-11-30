@@ -1,0 +1,73 @@
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""An install kernel restarts before acquisition. Fake board commands and update outcomes, no card or hardware."""
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class KexecInstallStart(unittest.TestCase):
+    def test_only_a_completed_install_requests_a_restart_before_board_startup(self):
+        # Exercise rcS through the update step; later startup is represented by a fake board command.
+        source = (ROOT / "rootfs/initramfs/etc/rcS").read_text().split("# 0c)")[0]
+        for result, restart_result in ((0, 0), (1, 0), (10, 0), (10, 1)):
+            with self.subTest(result=result, restart=restart_result), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / "bin").mkdir()
+                (d / "tmp").mkdir()
+                calls = d / "calls"
+                for name, code in (("oos-oneshot", 0), ("oos-mount-data", 0), ("oos-update", result),
+                                   ("oos-data-close", 0), ("reboot", restart_result), ("oos-board", 0)):
+                    f = d / "bin" / name
+                    f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit {code}\n')
+                    f.chmod(0o755)
+                script = source.replace("/bin/oos-", f"{d}/bin/oos-").replace("/tmp/", f"{d}/tmp/")
+                script += f'\n"{d}/bin/oos-board" early\n'
+                r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
+                                   env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls)))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got = [line.strip() for line in calls.read_text().splitlines()]
+                self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
+                self.assertEqual(got[3:], ["oos-data-close close", "reboot"] if result == 10 else ["oos-board early"])
+                if restart_result:
+                    self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
+
+    def test_the_install_kernel_never_loads_or_starts_acquisition(self):
+        source = (ROOT / "rootfs/board/dho/bin/oos-board").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            calls = d / "calls"
+            fpgad = d / "oos-fpgad"
+            fpgad.write_text('#!/bin/sh\necho "$*" >> "$CALLS"\n')
+            fpgad.chmod(0o755)
+            auto = d / "autoacq"
+            auto.touch()
+            board = d / "oos-board"
+            board.write_text(source.replace("/bin/oos-fpgad", str(fpgad)).replace("/etc/oos-autoacq", str(auto)))
+            env = dict(os.environ, OOS_PROC=str(d), CALLS=str(calls))
+            for word in ("oos.kexec=install", "oos.kexec=install,force,downgrade"):
+                (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
+                for command in ("early", "bring-up", "has-hardware", "ui-args"):
+                    r = subprocess.run(["sh", str(board), command, "status"], env=env,
+                                       capture_output=True, text=True, timeout=30)
+                    self.assertEqual(r.returncode, 1 if command == "has-hardware" else 0, r.stderr)
+                    self.assertEqual(r.stdout, "")
+                self.assertFalse(calls.exists(), "install-only start touched acquisition")
+            # Exact command-line word: a normal start and lookalikes still start the board.
+            for word in ("", "x.oos.kexec=install", "oos.kexec=other", "oos.kexec=installation"):
+                (d / "cmdline").write_text(f"console=ttyS2 {word}\n")
+                for command in ("early", "bring-up"):
+                    r = subprocess.run(["sh", str(board), command, "status"], env=env,
+                                       capture_output=True, text=True, timeout=30)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(calls.read_text().splitlines(), [
+                    "fpga-boot --progress status", "cold-boot --execute --power-on --booted --progress status"])
+                calls.unlink()
+
+
+if __name__ == "__main__":
+    unittest.main()

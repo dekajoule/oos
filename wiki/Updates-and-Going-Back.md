@@ -9,7 +9,12 @@ package yourself (`boot/out/oos-dev.oosupd`, [[Building]]). Open `http://<scope>
 curl --data-binary @oos-<version>.oosupd http://<scope>:8080/update
 ```
 
-From 0.1.1 on, the scope first restarts into the new build by itself (kexec), and the new build installs itself from there; nothing is written before that. Then switch off at the mains, wait 30 seconds and switch on: that start is the trial. If the screen stays dark or shows a kernel panic after the restart, do the same: the previous OOS build starts (stock in one-shot mode). Coming from 0.1.0, which installs directly: switch off at the mains, wait 30 seconds and switch on after the install.
+The scope first restarts into the new build by itself (kexec), and the new build installs itself from there;
+nothing is written before that. After a successful install it restarts warm automatically into the trial start.
+Acquisition starts after that restart. Automatic warm restart is host-tested, not yet verified on
+hardware. Older builds ask for a power cycle after installing instead. If the screen stays dark or shows a kernel
+panic during the kexec start, switch off at the mains, wait 30 seconds and switch on: the previous OOS build starts
+(stock in one-shot mode). Coming from 0.1.0, which installs directly: power-cycle after the install too.
 
 **From 0.1.6 or older, install 0.1.7 first** (its file is in the [0.1.7 release](https://github.com/dekajoule/oos/releases/tag/v0.1.7)), then the latest. From 0.1.8 on the image brings another device tree (the GPU and the video encoder on). 0.1.7 and later start such an image by kexec with its own tree before they install it; 0.1.6 cannot and refuses it. The USB stick ([[Installation]]) writes a version newer than the card's directly; for an older one see below.
 

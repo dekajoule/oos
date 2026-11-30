@@ -9,8 +9,8 @@
 //!   oos-update install FILE.oosupd [--execute] [--downgrade] [--force] [--no-kexec | --new-dt]
 //!                                          check the signature and the image (dry run without --execute), then start
 //!                                          the new image by kexec with nothing written; that start
-//!                                          installs it (rollback slot, recovery, read back, OOS armed) and is its
-//!                                          first trial start. --no-kexec (also: a package without 'trial kexec') and
+//!                                          installs it (rollback slot, recovery, read back, OOS armed), then restarts
+//!                                          warm into its first trial start. --no-kexec (also: no 'trial kexec') and
 //!                                          --new-dt (another device tree, which kexec cannot try) write it directly;
 //!                                          it starts on trial at the next power-on
 //!   oos-update kexec-check FILE.oosupd     load the package's kernel and initramfs for a kexec start and unload them
@@ -29,6 +29,7 @@
 //!                                          persist: OOS arms itself again after every confirmed start
 //!   oos-update boot                        rcS, early: count the start of a trial image; a trial image that starts
 //!                                          a second time without confirmation is rolled back at once
+//!                                          exit 10 after a kexec install: rcS must restart warm before acquisition
 //!   oos-update watch [--status FILE]       rcS, background: judge the start (oos-ui stable 20 s and start-up
 //!                                          finished = good; 3 oos-ui crashes or no end in 180 s = bad), then confirm
 //!                                          (+ arm in persist mode) or roll back; message in /tmp/oos-update.notice
@@ -583,7 +584,7 @@ fn stop_watcher() {
 
 /// rcS, in the start by kexec: this kernel reached rcS and found the card and /oos. Now the package is installed for
 /// real. The kexec start is no trial start (its device tree and loader path are the old build's, the display comes up
-/// from another state): the next power-on is the first one. False when nothing was installed.
+/// from another state): the next warm start is the first one. True only after an install with OOS armed.
 fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
     let pk = read_file(kexec::PACKAGE);
     let build = update::running_build().unwrap_or_default();
@@ -616,12 +617,7 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
     let done = match update::install(&mut c, p, &pk, &keys, &opt) {
         Ok(r) => {
             r.lines.iter().for_each(|l| println!("{}", l));
-            if r.written {
-                notice(&format!(
-                    "Update {} installed after its kexec start. Power-cycle the scope: its first power-on is the trial start, it confirms itself about 20 s after the start-up",
-                    short
-                ));
-            } else {
+            if !r.written {
                 let _ = update::kexec_clear(p, &format!("started build {} by kexec: nothing to install", short));
             }
             r.written
@@ -651,7 +647,22 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
     };
     drop(pk);
     let _ = std::fs::remove_file(kexec::PACKAGE);
-    done
+    if !done {
+        return false;
+    }
+    match c.boot_magic() {
+        Ok(m) if m == *b"OOSK" => {}
+        other => {
+            let why = other.map_or_else(|e| e.to_string(), |_| "OOS is not armed".into());
+            notice(&format!("Update installed, but automatic restart refused: {}", why));
+            return false;
+        }
+    }
+    notice(&format!(
+        "Update {} installed after its kexec start. Restarting warm into its trial start; it confirms itself about 20 s after the start-up",
+        short
+    ));
+    true
 }
 
 /// The device tree section of the image the loader started, for a later kexec start (`kexec::BOOTED_DT`): in an
@@ -776,7 +787,9 @@ fn boot(a: &Args) {
     match kx {
         // not the trial start of anything: a failed install, or the install, whose trial begins at the next power-on
         Some(f) => {
-            finish_kexec(a, &p, f);
+            if finish_kexec(a, &p, f) {
+                std::process::exit(10); // rcS restarts before starting the board, UI or watcher
+            }
             return;
         }
         None if word.is_some() => {

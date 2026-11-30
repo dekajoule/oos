@@ -6,7 +6,8 @@ container: stable start, crash loop, install during the watch, hand-installed im
 and its confirmation. **Not yet verified on hardware: the automatic rollback of a bad update.**
 
 The kexec trial start (below) ran on the unit (2026-11-08): from `install --execute` to the installed build about 20 s,
-then the power-on as trial start, confirmed. Its first run had shown that the network links and the display must stop
+then the power-on as trial start, confirmed. Automatic warm restart after installation is host-tested only, not yet
+verified on hardware. Its first run had shown that the network links and the display must stop
 first (step 3): the package arrived damaged and the display stayed dark. In the kexec start the kernel warns twice
 while the PCIe driver loads (`its_build_mapti_cmd`, `its_build_inv_cmd`: the interrupt translation tables of the
 previous kernel are still there), and every CPU reports "GICv3: CPUn: Booted with LPIs enabled, memory probably
@@ -17,6 +18,11 @@ reservation was still in the display driver's memory manager, and every install 
 `drm_mm_takedown`. The kernel that runs does the unbind, so an install started from a build before 0013 still prints it
 once (verified on the unit 2026-11-29: the warning from the build before, none from a build with it, and "Freeing
 drm_logo memory" at every start, 432K on a DHO804, 212K on a DHO924S also after a kexec start).
+Later DHO804 measurements (2026-11-30) found acquisition failures after kexec:
+before board teardown, PCIe enumeration failed in 2 of about 8 installs with a custom FPGA image. With teardown,
+10 of 10 installs with that image acquired normally, but 10 of 10 with the stock image had DMA timeouts and no
+records despite a working link. A warm reboot restored acquisition. Stale interrupt mappings are a suspected cause
+of the remaining DMA failure, not a verified diagnosis.
 
 Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/src/bin/oos-update.rs` (command line),
 `ui/src/ui/update.rs` and `ui/remote/src/http.rs` (GUI, web upload), `rootfs/initramfs/etc/rcS` (start count, watcher).
@@ -67,9 +73,14 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
 4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the word and the package and
    runs the ordinary install from there: rollback slot, `recovery`, read back, `OOSK`. This start is no trial start:
    its device tree and loader path are the old build's, and the display comes up from another state. The watcher
-   judges nothing in it. The next power-on is the first trial start, confirmed or rolled back as for any trial. If
+   judges nothing in it. After a successful write with `OOSK` verified, `boot` exits with status 10: rcS closes the
+   data partition and requests a warm restart before starting the board, UI or watcher. The DHO board also skips
+   FPGA boot and acquisition whenever the kernel command line names the install start, including a failed install.
+   The warm restart is the first trial start, confirmed or rolled back as for any trial. If
    the install fails after it began writing, the previous build is written back at once. A package that fails its
-   check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it.
+   check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed installs and
+   installs without a verified `OOSK` selection do not request the automatic restart; acquisition stays off and the
+   update log remains available for diagnosis.
 
 If the kernel hangs in step 4, the scope is power-cycled and the previous OOS build starts (stock in one-shot mode,
 as after every OOS start). The next OOS start finds the mark in the state and says that the update did not finish; so
