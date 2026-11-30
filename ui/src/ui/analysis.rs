@@ -22,6 +22,8 @@ mod measure;
 #[cfg(test)]
 mod measurement_gate_tests;
 mod menu;
+#[cfg(test)]
+mod spectrum_input_tests;
 mod update;
 
 pub(in crate::ui) use draw::{PowerPage, SpectrumPage};
@@ -53,6 +55,7 @@ pub struct State {
     own_measure: RefCell<own::State>,
     measure_view: Option<(u32, u32, bool)>,
     pub spec: Option<spectrum::Spectrum>,
+    pub spec_reason: Option<&'static str>,
     pub spec_avg: Option<spectrum::Avg>,
     pub wf: Option<spectrum::Waterfall>,
     pub dist: Option<spectrum::Distortion>,

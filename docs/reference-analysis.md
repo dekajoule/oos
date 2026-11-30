@@ -211,3 +211,12 @@ The analyser removes the record mean before searching AC lines, then adds its sq
 DC at zero has its ordinary mean-square value; its positive-frequency skirt has the interior one-sided weight.
 A padded skirt can exceed the DC level and is not a separate physical AC line. Normal line search excludes that
 synthetic skirt; averaging and hold searches suppress it as the DC window lobe.
+
+Spectrum and stepped Bode retain the acquisition's raw, envelope, Peak or HiRes provenance, including in history.
+Captured references and known envelope rails from imports retain that provenance. Math propagates it through
+arithmetic and refuses an FFT of extrema. Files without representation metadata are assumed to contain samples.
+Display min/max pairs use the retained native samples when available. Acquisition envelopes and Peak min/max are
+refused with a sample-timing reason. HiRes uses its evenly spaced averaged points at their own interval; its filtering
+still limits the measured bandwidth. Changing acquisition mode does not relabel an old record.
+Spectrum and Results panes request native frames and eligible deep raw reads like measurements. A record that still
+contains only extrema remains unavailable for FFT. Free-sweep envelopes retain amplitude-only analysis with no phase.

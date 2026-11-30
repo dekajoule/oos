@@ -495,6 +495,7 @@ mod tests {
     }
     fn put(ui: &mut Ui, r: usize, v: Vec<f32>, t0: f64, dt: f64) {
         ui.refs[r] = Some(RefWave {
+            input: Default::default(),
             src: 0,
             color: r,
             label: String::new(),
@@ -787,6 +788,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            input: Default::default(),
         });
         let ids = [WaveId::Ch(0), WaveId::Ref(1), WaveId::Ref(2), WaveId::Ref(3)];
         ui.m.cat = vec![(measures::power::RIPPLE, ids[0], ids[1], ids[2], ids[3])];

@@ -227,6 +227,11 @@ GitHub issue.
 
 Harmonics in the Spectrum menu sets how far the view follows the signal, All shows the whole band. For exact amplitudes choose the Flattop window. The default Blackman window resolves more.
 
+FFT and stepped Bode need uniformly timed samples. A min/max or Peak record shows why analysis is unavailable.
+The Spectrum and Results panes request raw data when available. HiRes uses its averaged points; free-sweep min/max
+data provides amplitude only.
+See the [FFT definitions](../docs/reference-analysis.md#fft-amplitude-and-sample-validity).
+
 ### Eye and jitter
 
 ![Eye](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/eye.png)

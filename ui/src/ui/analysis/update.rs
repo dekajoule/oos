@@ -76,11 +76,32 @@ impl Ui {
     /// The spectrum of the source from the record: the view, or `pane` beside the waveform.
     pub(super) fn spectrum_update(&mut self, rec: &Record, pane: bool) {
         let id = self.m.spec_src;
+        // deep records in Run: between the raw reads come min/max pairs; the spectrum and its averaging stay those of
+        // the last raw record, as the measurements do (deepmeas.rs, compress.rs)
+        if matches!(id, WaveId::Ch(_)) {
+            let shown = rec.raw.as_ref().map(|r| &*r.frame);
+            if crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown) {
+                return;
+            }
+        }
+        self.azr.spec_reason = None;
         let Some(s) = self.wave_samples(rec, id) else {
             self.azr.spec = None;
             self.azr.peaks.clear();
             return;
         };
+        if let Some(reason) = s.input.timing_problem().or_else(|| {
+            // padding at the ends is no gap (`finite_span`): only a missing sample inside shifts the rest
+            oos_dsp::math::finite_span(&s.v).is_none().then_some("FFT needs a record without missing samples")
+        }) {
+            self.azr.spec_reason = Some(reason);
+            self.azr.spec = None;
+            self.azr.spec_avg = None;
+            self.azr.dist = None;
+            self.azr.wf = None;
+            self.azr.peaks.clear();
+            return;
+        }
         let (v, dt) = (s.v, s.dt);
         let f1 = self.wave_freq(rec, id);
         let (mut center, mut span) = (self.m.spec_center, self.m.spec_span);
