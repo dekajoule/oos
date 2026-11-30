@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 fn table(replies: Vec<String>) -> std::io::Result<Vec<Net>> {
-    let _control = super::tests::CONTROL.lock().unwrap();
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let path = std::env::temp_dir().join(format!(
         "oos-bss-{}-{}.sock",
@@ -25,18 +24,10 @@ fn table(replies: Vec<String>) -> std::io::Result<Vec<Net>> {
         loop {
             let (n, from) = srv.recv_from(&mut b).unwrap();
             let cmd = std::str::from_utf8(&b[..n]).unwrap();
-            let is_bss = cmd.starts_with("BSS ");
-            let reply = match cmd {
-                "GET_CAPABILITY pairwise" | "GET_CAPABILITY group" => "CCMP GCMP CCMP-256 GCMP-256\n".into(),
-                "GET_CAPABILITY group_mgmt" => "AES-128-CMAC BIP-GMAC-128 BIP-GMAC-256 BIP-CMAC-256\n".into(),
-                "GET_CAPABILITY key_mgmt" => {
-                    "WPA-PSK WPA-EAP SAE SAE-EXT-KEY OWE WPA-EAP-SUITE-B WPA-EAP-SUITE-B-192\n".into()
-                }
-                _ if is_bss => replies.pop_front().unwrap(),
-                _ => panic!("Unexpected control request {}", cmd),
-            };
+            assert!(cmd.starts_with("BSS "), "Unexpected control request {}", cmd);
+            let reply = replies.pop_front().unwrap();
             srv.send_to(reply.as_bytes(), from.as_pathname().unwrap()).unwrap();
-            if is_bss && replies.is_empty() {
+            if replies.is_empty() {
                 return;
             }
         }

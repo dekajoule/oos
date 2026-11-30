@@ -44,10 +44,11 @@ The network box at the top right, or System > Network:
 
 - **Find WLAN networks:** lists every name found with its signal, the strongest first (a long list scrolls). The list
   of the last scan shows at once; a new scan runs in the background and the list follows it while it is open (every
-  8 s). A scan counts only after wpa_supplicant's `CTRL-EVENT-SCAN-RESULTS`, and the GUI reads wpa_supplicant's whole
-  BSS table (`BSS FIRST`/`BSS NEXT`): `SCAN_RESULTS` ends at 4096 bytes, about a dozen networks. Scans merge: a
-  network stays until two scans in a row missed it. Tap one and enter the password. A saved network joins without
-  one. **Other network** takes a hidden name, then a password (empty: open).
+  8 s). A scan waits for wpa_supplicant's result or failure event, for at most 15 s, then reads the whole
+  BSS table (`BSS FIRST`/`BSS NEXT`): `SCAN_RESULTS` ends at 4096 bytes, about 45 lines. Scans merge: a
+  network stays until two scans in a row missed it. While the picker is open, existing rows keep their
+  positions, even for missing networks; new names go at the end. Tap one and enter the password. A saved network
+  joins without one. **Other network** takes a hidden name, then a password (empty: open).
 - **Forget WLAN network:** lists the saved networks, a tap removes one.
 - **WLAN details:** connection, signal, address, MAC of the stick.
 
@@ -95,8 +96,8 @@ oos-ui reads wpa_supplicant's events on monitor sockets (`ATTACH`). wpa_supplica
 socket, and the kernel charges an unread datagram to the sender: a monitor that is attached but not read fills that
 socket's buffer, and then no monitor gets events, and wpa_supplicant detaches them ("Detach monitor that cannot receive
 messages"). So a monitor is read from the moment it is attached and closed as soon as it is not needed. A monitor that
-stays quiet for 2 s is pinged; without a `PONG` it attaches again. Raising `net.unix.max_dgram_qlen` makes it worse,
-not better: more unread datagrams fit before the buffer is full.
+stays quiet for 2 s sends `ATTACH` again; without an `OK` it opens a fresh attached connection. Raising
+`net.unix.max_dgram_qlen` makes it worse, not better: more unread datagrams fit before the buffer is full.
 
 ## 5. Stored data
 

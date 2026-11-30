@@ -257,7 +257,7 @@ impl Ui {
                 self.wlan.scanned_at = self.now;
                 match r {
                     Ok(v) => {
-                        // strongest first, then "Other network"; a long list scrolls (ADR 0006)
+                        // keep open rows in place; a long list scrolls (ADR 0006)
                         self.wlan_merge(v);
                         if !quiet && self.menu_open && self.menu == MenuId::Network {
                             self.open_picker(Item::WlanNet);
@@ -300,6 +300,7 @@ impl Ui {
         if let Some(m) = self.wlan_blocked() {
             return self.toast(m);
         }
+        self.wlan_order();
         if self.wlan.nets.is_empty() {
             return self.wlan_send(Job::Scan(false), "Looking for networks");
         }
@@ -316,19 +317,35 @@ impl Ui {
         self.wlan.scanned_at = self.now;
     }
 
-    /// New results into the list: a network missing from `MISSES` scans in a row leaves it, strongest first (a scan
-    /// sometimes misses an access point on a channel it passed while that one was quiet).
-    pub(super) fn wlan_merge(&mut self, v: Vec<Net>) {
-        let mut out: Vec<(Net, u8)> = v.into_iter().map(|n| (n, 0)).collect();
+    /// Update existing rows and append new names. Open rows keep their indices for `wlan_pick`; otherwise sort by
+    /// signal and remove networks missing from `MISSES` consecutive scans.
+    pub(super) fn wlan_merge(&mut self, mut v: Vec<Net>) {
+        let open = self.pick.is_some_and(|p| p.it == Item::WlanNet);
+        let mut out = Vec::new();
         for (old, misses) in std::mem::take(&mut self.wlan.nets).into_iter().zip(std::mem::take(&mut self.wlan.misses))
         {
-            if !out.iter().any(|(n, _)| n.ssid == old.ssid) && misses + 1 < MISSES {
-                out.push((old, misses + 1));
+            if let Some(k) = v.iter().position(|n| n.ssid == old.ssid) {
+                out.push((v.remove(k), 0));
+            } else {
+                out.push((old, misses.saturating_add(1)));
             }
         }
-        // stable: equal signals keep the order of the scan (the HAL orders them by name)
-        out.sort_by_key(|a| std::cmp::Reverse(a.0.signal));
+        out.extend(v.into_iter().map(|n| (n, 0)));
         (self.wlan.nets, self.wlan.misses) = out.into_iter().unzip();
+        if !open {
+            self.wlan_order();
+        }
+    }
+
+    /// Between openings, discard stale rows and put the strongest networks first again.
+    fn wlan_order(&mut self) {
+        let mut rows: Vec<_> = std::mem::take(&mut self.wlan.nets)
+            .into_iter()
+            .zip(std::mem::take(&mut self.wlan.misses))
+            .filter(|(_, misses)| *misses < MISSES)
+            .collect();
+        rows.sort_by_key(|a| std::cmp::Reverse(a.0.signal));
+        (self.wlan.nets, self.wlan.misses) = rows.into_iter().unzip();
     }
 
     pub(super) fn wlan_saved_id(&self, ssid: &[u8]) -> Option<u32> {
@@ -1325,7 +1342,6 @@ mod tests {
         assert_eq!(ui.wlan_blocked(), None);
     }
 
-    /// Whatever arrives on the touch panel and the knobs, with hostile names on the list.
     /// Scans merge: a network missing once stays, missing twice it goes; strongest first.
     #[test]
     fn scans_merge_and_stay_sorted() {
@@ -1340,6 +1356,27 @@ mod tests {
         assert_eq!(names(&ui), ["A", "C"], "B missed twice: it goes");
         ui.wlan_merge(vec![]);
         assert_eq!(names(&ui), ["A", "C"], "one empty scan empties nothing");
+    }
+
+    #[test]
+    fn open_scan_rows_keep_their_indices_until_the_picker_closes() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        let n = |name: &str, signal| Net { signal, ..net(name, Security::Psk) };
+        let names = |ui: &Ui| ui.wlan.nets.iter().map(Net::name).collect::<Vec<_>>();
+        ui.open_menu(MenuId::Network);
+        ui.wlan_report(Report::Scan(false, Ok(vec![n("A", -30), n("B", -70)])));
+        assert_eq!(names(&ui), ["A", "B"]);
+        for _ in 0..3 {
+            ui.wlan_report(Report::Scan(true, Ok(vec![n("C", -20), n("B", -40)])));
+            assert_eq!(names(&ui), ["A", "B", "C"], "missing rows stay; new rows append");
+        }
+        assert_eq!(ui.wlan.nets[1].signal, -40, "existing rows still update");
+        ui.wlan_pick(1);
+        assert!(matches!(ui.wlan.osk.as_ref().map(|o| &o.what), Some(OskFor::Pass(ssid)) if ssid == b"B"));
+        ui.close_picker();
+        ui.wlan.link.stick = true;
+        ui.wlan_scan();
+        assert_eq!(names(&ui), ["C", "B"], "reopening prunes and sorts again");
     }
 
     /// Find WLAN networks with a list found before: the list at once, a scan in the background; a background scan
@@ -1360,6 +1397,7 @@ mod tests {
         assert_eq!(ui.wlan.nets.len(), 3);
     }
 
+    /// Whatever arrives on the touch panel and the knobs, with hostile names on the list.
     #[test]
     fn random_input() {
         let mut ui = crate::ui::testkit::demo_ui();

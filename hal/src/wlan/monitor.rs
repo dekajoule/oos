@@ -71,7 +71,7 @@ impl Monitor {
             match self.c.event(deadline) {
                 Some(l) => {
                     self.renewal.received(Instant::now());
-                    if !matches!(l.trim(), "OK" | "PONG") {
+                    if l.trim() != "OK" {
                         return Some(l);
                     }
                 }
@@ -107,7 +107,6 @@ mod tests {
 
     #[test]
     fn a_dropped_subscription_is_renewed_on_the_same_socket() {
-        let _control = super::super::tests::CONTROL.lock().unwrap();
         use std::os::unix::net::UnixDatagram;
         let path = std::env::temp_dir().join(format!("oos-renew-{}.sock", std::process::id()));
         let server = UnixDatagram::bind(&path).unwrap();

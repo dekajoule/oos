@@ -86,6 +86,7 @@ An RTL8188EU stick may join a network and still pass almost no data: on a DHO804
 mesh, while it worked through a phone's hotspot. If that happens, use one of the TP-Link sticks or Ethernet.
 
 The scan list includes every network in the radio's table, keeps recent results and refreshes while open.
+Existing rows keep their positions while the list is open; new names go at the end.
 
 ## USB cable
 
