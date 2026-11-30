@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Fault injection at the real loop's bus and stream boundaries, on the simulator's clock.
+
+use super::*;
+use oos_hal::dho::{boot::Clock, bus::Bus, seq, sim};
+use std::{cell::RefCell, io::Read, rc::Rc};
+
+#[derive(Default)]
+struct Fault {
+    reads: usize,
+    stall: usize,
+    status: Option<u32>,
+    writes: usize,
+    trace: Vec<(u32, u32)>,
+    la: bool,
+    la_errors: usize,
+    fail_la: bool,
+}
+struct Bar(sim::Bar, Rc<RefCell<Fault>>);
+impl Bus for Bar {
+    fn wr(&mut self, off: u32, v: u32) {
+        {
+            let mut f = self.1.borrow_mut();
+            f.writes += 1;
+            f.trace.push((off, v));
+            if off == 0x4008 {
+                f.la = v & (1 << 24) != 0;
+            }
+        }
+        self.0.wr(off, v);
+    }
+    fn rd(&mut self, off: u32) -> u32 {
+        let v = self.0.rd(off);
+        if off == 0x4034 {
+            self.1.borrow().status.unwrap_or(v)
+        } else {
+            v
+        }
+    }
+}
+struct Stream(sim::Stream, Rc<RefCell<Fault>>);
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut f = self.1.borrow_mut();
+        f.reads += 1;
+        if f.fail_la && f.la {
+            f.la_errors += 1;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        if f.reads == f.stall {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        drop(f);
+        self.0.read(buf)
+    }
+}
+struct Port;
+impl Drop for Port {
+    fn drop(&mut self) {
+        plan::force_prearm(None);
+    }
+}
+impl port::Port for Port {
+    type Bus = Bar;
+    type Stream = Stream;
+    type Afe = oos_hal::dho::boot::sim::AfeStub;
+    type Lines = oos_hal::dho::lines::Recorded;
+    type Clock = sim::Time;
+    type Gen = sim::Gen;
+    fn open_gen(&mut self) -> std::io::Result<Self::Gen> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
+fn fixture() -> (Loop<Port>, Rc<RefCell<Fault>>) {
+    plan::force_prearm(Some(false));
+    let want = settings(&crate::model::Model::default(), false);
+    let p = seq::State::handover(want.mask, None).configure(&want, None, None).unwrap().1;
+    let scene = sim::Scene {
+        volts: Box::new(|_, _| 0.0),
+        la: None,
+        first_fs: 1_000_000_000,
+        period_fs: Some(50_000_000_000),
+        auto_fs: None,
+        view: sim::View {
+            cal: std::array::from_fn(|c| (want.ch[c].scale, want.ch[c].offset)),
+            dot_fs: p.dot_fs as i128,
+            pre: p.pre,
+            post: p.post,
+        },
+    };
+    let (_, bar, c2h, clock) = sim::unit(scene);
+    let fault = Rc::new(RefCell::new(Fault::default()));
+    let hw = port::Hw {
+        bar: Bar(bar, fault.clone()),
+        c2h: Stream(c2h, fault.clone()),
+        clock,
+        afe: None,
+        lines: Default::default(),
+        port: Port,
+    };
+    let out = std::sync::Arc::new(std::sync::Mutex::new(crate::board::Shared::default()));
+    lock(&out).want = Some(want.clone());
+    (Loop::new(hw, want.mask, false, "/nonexistent".into(), out), fault)
+}
+
+fn reader_enters_recovery(route: &str) {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    l.pass();
+    let (s, p) = l.config.current.clone().unwrap();
+    match route {
+        "stop" | "final" => {
+            l.stop.last_batch = Some((s.clone(), p, 0));
+            let mut g = lock(&l.out);
+            g.hold = true;
+            if route == "stop" {
+                g.stop_view = Some((s.tdiv, 0.0));
+            } else {
+                l.batch.fresh = Some((Settings { compress: 4, ..s }, p, 1, false));
+                g.final_req = 1;
+            }
+        }
+        "roll" => lock(&l.out).slow = Slow::Roll,
+        "segments" => {
+            let mut g = lock(&l.out);
+            g.want.as_mut().unwrap().segments = Some(seq::Segments { n: 4, interval: 0.0 });
+            g.seg.running = true;
+            g.seg.run = 1;
+        }
+        _ => {}
+    }
+    let next = f.borrow().reads + 1;
+    f.borrow_mut().stall = next;
+    for _ in 0..20 {
+        l.pass();
+        if f.borrow().reads >= f.borrow().stall {
+            break;
+        }
+    }
+    assert!(f.borrow().reads >= f.borrow().stall, "{route}: no injected read");
+    assert!(l.config.current.is_none(), "{route}: failed read kept its configuration");
+    f.borrow_mut().status = Some(0);
+    let reads = f.borrow().reads;
+    l.pass();
+    assert_eq!(f.borrow().reads, reads, "{route}: read again before STOPPED");
+    if route == "roll" {
+        assert!(f.borrow().trace.contains(&(0x11fc, 1000)), "roll failure must leave streaming mode");
+        assert_eq!(l.state.sh.s4008 & ((1 << 17) | (1 << 22)), 0);
+    }
+}
+
+macro_rules! reader_tests {
+    ($($name:ident => $route:literal),*) => {$(
+        #[test]
+        fn $name() { reader_enters_recovery($route); }
+    )*};
+}
+reader_tests!(batch_stall => "batch", stop_stall => "stop",
+              final_stall => "final", roll_stall => "roll", segment_stall => "segments");
+
+#[test]
+fn recovery_reconfigures_when_stopped_never_appears() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    f.borrow_mut().stall = 1;
+    l.pass();
+    let configs = l.config.configs;
+    f.borrow_mut().status = Some(0);
+    for _ in 0..10 {
+        l.pass();
+    }
+    assert!(l.config.configs > configs, "a missing STOPPED must not block reconfiguration");
+    assert!(l.config.current.is_some());
+    assert!(f.borrow().reads > 1, "analog reads resume after bounded recovery");
+}
+
+#[test]
+fn recovery_defers_capture_side_work_and_services_stop_during_link_backoff() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    f.borrow_mut().stall = 1;
+    l.pass();
+    f.borrow_mut().status = Some(u32::MAX);
+    l.pass();
+    assert!(lock(&l.out).status.contains("link fault"));
+    {
+        let mut g = lock(&l.out);
+        g.hold = true;
+        g.final_req = 7;
+        g.want = None;
+        g.cal_req = Some((vec![0], true, false));
+    }
+    let writes = f.borrow().writes;
+    for _ in 0..49 {
+        let before = l.clock.now_us();
+        l.pass();
+        assert!(l.clock.now_us() - before <= 20_100, "recovery must yield in short steps");
+        let g = lock(&l.out);
+        assert_eq!(g.final_ack, 7, "STOP request service stays live");
+        assert!(g.cal_req.is_some(), "calibration must wait during link backoff");
+        assert_eq!(f.borrow().writes, writes, "no side work or configuration during backoff");
+    }
+    assert_eq!(f.borrow().reads, 1);
+}
+
+#[test]
+fn persistent_la_timeouts_disable_la_after_three_and_keep_analog_frames() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    lock(&l.out).want.as_mut().unwrap().la = Some(Default::default());
+    f.borrow_mut().fail_la = true;
+    for _ in 0..6 {
+        l.pass();
+    }
+    assert_eq!(f.borrow().la_errors, 3);
+    assert_eq!(l.batch.la_fails, 3);
+    assert!(lock(&l.out).status.contains("LA read (3 of 3)"));
+    let seq = l.n;
+    let configs = l.config.configs;
+    for _ in 0..4 {
+        l.pass();
+    }
+    assert!(l.n > seq, "analog frames continue after optional LA is disabled");
+    assert_eq!(l.config.configs, configs, "optional errors do not enter recovery");
+    assert_eq!(f.borrow().la_errors, 3, "LA stays disabled until configuration changes");
+}
+
+#[test]
+fn optional_compression_timeout_keeps_the_analog_batch() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    lock(&l.out).want.as_mut().unwrap().compress = 4;
+    f.borrow_mut().stall = 2;
+    l.pass();
+    assert_eq!(f.borrow().reads, 2, "mandatory analog read then optional raw re-read");
+    assert!(l.config.current.is_some());
+    assert!(lock(&l.out).status.contains("raw read of the newest frame"));
+    let seq = l.n;
+    assert!(seq > 0, "the failed optional read must retain the analog batch");
+    l.pass();
+    assert!(l.n > seq);
+}
+
+#[test]
+fn segment_failure_keeps_completed_readings_and_the_last_shown_record() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, _) = fixture();
+    l.pass();
+    let kept = lock(&l.out).frame.clone();
+    {
+        let mut g = lock(&l.out);
+        g.seg.phase = crate::board::SegPhase::Reading;
+        g.seg.times = vec![Some(0.0), Some(0.1)];
+        g.seg.read = 2;
+        g.seg.shown = Some((1, kept.clone()));
+        g.queue.push_back(kept.clone());
+    }
+    l.read_failed(seq::Error::Dma { kind: std::io::ErrorKind::TimedOut, detail: "segment read".into() });
+    let g = lock(&l.out);
+    assert_eq!(g.seg.times, vec![Some(0.0), Some(0.1)]);
+    assert_eq!(g.seg.read, 2);
+    assert_eq!(g.seg.phase, crate::board::SegPhase::Done);
+    assert_eq!(g.seg.shown.as_ref().unwrap().1.seq, kept.seq);
+    assert_eq!(g.queue.back().unwrap().seq, kept.seq);
+}

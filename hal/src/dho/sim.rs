@@ -1804,7 +1804,10 @@ mod tests {
         let (got, r) = batch(&mut st, &Settings { hwzone: Some(zone((0.35, 0.5), false)), ..base.clone() }, &mut sides);
         assert_eq!((got, r.frames()), (Ok(10), 20), "the box above the crest not touched");
         let (got, _) = batch(&mut st, &Settings { hwzone: Some(zone((0.35, 0.5), true)), ..base.clone() }, &mut sides);
-        assert!(got.is_err_and(|e| e.contains("no acquisition")), "the box above the crest is never touched");
+        assert!(
+            got.is_err_and(|e| e.to_string().contains("no acquisition")),
+            "the box above the crest is never touched"
+        );
     }
 
     // Break it catches: LA words of another frame, start, spacing or length than the record's (la.md 3.3, 4.2), an

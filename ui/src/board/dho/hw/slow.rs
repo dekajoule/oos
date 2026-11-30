@@ -108,20 +108,19 @@ impl SlowRun {
 
     /// One pass of roll or scan (`mode` not `Slow::Off`) with the settings `s` configured as `p`: the stream started
     /// when it is not running, the chunks waiting read, a picture published about 30 times a second. A failed read
-    /// ends the stream and forgets the configuration (`current`), so the next pass configures again.
+    /// returns its error to the loop, which owns recovery before a new stream; true only after a successful read.
     pub(super) fn step<B: Bus, R: std::io::Read, C: Clock>(
         &mut self,
         mode: Slow,
         s: &Settings,
         p: &hz::Params,
         io: Io<'_, B, R, C>,
-        current: &mut Option<(Settings, hz::Params)>,
         status: &impl Fn(String),
-    ) {
+    ) -> std::io::Result<bool> {
         let Io { state, bar, c2h, clock, out, n, stamp } = io;
         if mode == Slow::Roll && !self.roll_ready(state, bar, out, clock.now_us()) {
             clock.sleep_us(5000);
-            return;
+            return Ok(false);
         }
         // roll and scan (roll-mode.md): stream chunks; roll keeps 10 divisions and puts the newest point at the
         // right edge, scan writes the screen from left to right; publish ~30 pictures per second
@@ -173,7 +172,7 @@ impl SlowRun {
             let go = std::mem::take(&mut lock(out).rearm);
             if !go {
                 clock.sleep_us(20000);
-                return;
+                return Ok(false);
             }
             sweep_start(state, bar, &rp);
             (self.cursor, self.halted) = (0, false);
@@ -188,15 +187,7 @@ impl SlowRun {
         if c == 0 {
             clock.sleep_us(9000);
         } else {
-            let buf = match oos_hal::dho::bus::read_dma(c2h, c * roll::CHUNK_BYTES, |_, _| {}) {
-                Ok(b) => b,
-                Err(e) => {
-                    status(format!("{} read of {} chunks: {}", if scan.is_some() { "scan" } else { "roll" }, c, e));
-                    self.rolling = None;
-                    *current = None;
-                    return;
-                }
-            };
+            let buf = oos_hal::dho::bus::read_dma(c2h, c * roll::CHUNK_BYTES, |_, _| {})?;
             self.put(s, &buf, scan.is_some(), la_t.is_some(), keep, keep_la);
         }
         // scan: after every read, also an empty one
@@ -246,6 +237,7 @@ impl SlowRun {
             sweep_start(state, bar, &rp);
             self.cursor = 0;
         }
+        Ok(c > 0)
     }
 
     /// The chunks just read (`buf`) into the sweep pictures (scan) or the rings (roll), analog and LA: `keep` and

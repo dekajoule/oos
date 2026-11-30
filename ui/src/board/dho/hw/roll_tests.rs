@@ -170,22 +170,23 @@ fn roll_does_not_publish_when_hold_arrives_during_the_read() {
     u.borrow_mut().pass_us(40_000);
     let (s, p) = l.config.current.clone().expect("configured");
     let mut reader = HoldRead(&mut l.c2h, l.out.clone());
-    l.slow.step(
-        Slow::Roll,
-        &s,
-        &p,
-        super::slow::Io {
-            state: &mut l.state,
-            bar: &mut l.bar,
-            c2h: &mut reader,
-            clock: &mut l.clock,
-            out: &l.out,
-            n: &mut l.n,
-            stamp: 0,
-        },
-        &mut l.config.current,
-        &|_| {},
-    );
+    l.slow
+        .step(
+            Slow::Roll,
+            &s,
+            &p,
+            super::slow::Io {
+                state: &mut l.state,
+                bar: &mut l.bar,
+                c2h: &mut reader,
+                clock: &mut l.clock,
+                out: &l.out,
+                n: &mut l.n,
+                stamp: 0,
+            },
+            &|_| {},
+        )
+        .expect("roll read");
     assert!(lock(&l.out).hold, "hold injected during DMA");
     assert_eq!(l.n, seq);
     assert_eq!(lock(&l.out).frame.seq, seq);

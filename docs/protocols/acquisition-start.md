@@ -110,6 +110,24 @@ set_stop(0)
 (`scu::stop_sequence`, 17 writes plus the poll, see `record-play.md` 1.4). `set_stop` clears 0x4004 bit2 (play-last), so an arm after a
 read-out starts clean.
 
+### Recovery after a failed C2H read
+
+After a failed mandatory analog read, raw replay, STOP read, roll/scan read or segment read, the acquisition worker
+stops before configuring or reading again. Roll/scan first applies `roll::stop` to leave streaming mode. Recovery
+applies the existing 17-write stop sequence without its preceding poll, then checks 0x4034 bit13 at most ten times,
+in service steps of at most 20 ms. As in the start sequence, a readable status without STOPPED after ten polls permits
+reconfiguration. An all-ones status is a link fault: it backs off and retries the stop instead. Repeated transfer
+failures also back off from 1 s up to 30 s. A successful mandatory read ends that series.
+
+Optional LA, live-compression and deep-window raw re-reads report failures and retain the analog batch. LA reads stop
+after three consecutive failures until the next configuration. Timeout failures still count in `dma timeouts`.
+A segment read failure retains completed segment readings and the last shown record.
+
+Calibration and generator changes wait during recovery and backoff: calibration owns the FPGA and AFEs, and a
+generator change disarms capture and aborts segments. Measurement side jobs and configuration wait too. STOP requests
+are acknowledged while other capture requests stay pending. This recovery policy is **not yet verified on hardware**;
+the stop writes and status bit are the behaviours described above, and host tests use an injected clock and bus faults.
+
 ### SINGLE / STOP
 
 - SINGLE = RUN with type 3 and n = 1; register-wise identical to a type-2 arm with cnt = 1. After the first successful

@@ -119,7 +119,7 @@ fn run<B: Bus, R: std::io::Read, C: Clock>(
     c2h: &mut R,
     dma: &mut DmaBuf,
     clock: &mut C,
-) -> Result<(), String> {
+) -> Result<(), seq::Error> {
     seq::execute_bus_on(steps, bar, c2h, dma, clock, &mut |_| {}, &|| false)
 }
 
@@ -131,7 +131,7 @@ pub fn start<B: Bus, R: std::io::Read, C: Clock>(
     bar: &mut B,
     c2h: &mut R,
     clock: &mut C,
-) -> Result<u32, String> {
+) -> Result<u32, seq::Error> {
     run(&st.record_steps(s, p), bar, c2h, &mut DmaBuf::new(), clock)?;
     Ok(seq::record_frames(s, p))
 }
@@ -143,7 +143,7 @@ pub fn stop<B: Bus, R: std::io::Read, C: Clock>(
     bar: &mut B,
     c2h: &mut R,
     clock: &mut C,
-) -> Result<(), String> {
+) -> Result<(), seq::Error> {
     run(&st.disarm_steps(), bar, c2h, &mut DmaBuf::new(), clock)
 }
 
@@ -158,7 +158,7 @@ pub fn stamps<B: Bus, R: std::io::Read, C: Clock>(
     clock: &mut C,
     first: u32,
     count: u32,
-) -> Result<Vec<Stamp>, String> {
+) -> Result<Vec<Stamp>, seq::Error> {
     let mut dma = DmaBuf::new();
     let mut out = Vec::with_capacity(count as usize);
     for k in first..first + count {
@@ -186,7 +186,7 @@ pub fn read<B: Bus, R: std::io::Read, C: Clock>(
     clock: &mut C,
     first: u32,
     count: u32,
-) -> Result<(), String> {
+) -> Result<(), seq::Error> {
     run(&st.read_steps_at(s, p, first, count), bar, c2h, dma, clock)
 }
 
