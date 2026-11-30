@@ -589,7 +589,14 @@ setting, and drops the next two acquisitions. **Seen on the unit** (an MHO934, m
 record the screen stayed filled and the board triggered; a position past the record's end (no points before or none
 after the trigger) left it waiting for a trigger that never came, also for a while after the position came back. From
 mho-dev-61 at least a hundredth of the record stays before and after the trigger (on the DHO800/DHO900 at least one
-point after it, trigger.md section 4); **assumed** to be enough. The words are **assumed** to mean on the MHO900 what
+point after it, trigger.md section 4); **assumed** to be enough. **Seen on the unit** (an MHO98, mho-dev-62, issue
+#491): at -1.6 ms the board triggered at every time base, but from 100 us/div on the screen stayed empty: the record
+at the recorded depth spans about the screen's ten divisions (125 000 points at 125 MSa/s, 1 ms), so with the trigger
+kept inside it cannot reach a screen further away than half of it. From mho-dev-63, with depth Auto, a position
+further than four divisions from the trigger takes a record of the screen's ten divisions doubled until it spans twice
+the position and two divisions (the DHO800/DHO900's `delay_depth`), at the recorded setting's rate as a fixed depth
+takes it (at most 1 M points, the rate lower beyond). Its depth changes only at a doubling, so turning the knob sets
+the board again at a few places only. Not yet verified on hardware. The words are **assumed** to mean on the MHO900 what
 they mean on the DHO800/DHO900. Frames are volts at the probe tip (the screen's probe ratio).
 
 **Seen on the unit** (hp197's MHO98, mho-dev-21, issue #4): the keys set the board on CH1 (the snapshot was CH2):

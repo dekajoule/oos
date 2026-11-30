@@ -240,7 +240,16 @@ fn set_text(p: &Plan, k: u32) -> String {
 /// to the log.
 fn plan_for(st: &Settings, w: &super::Want, fast: bool, roll: bool) -> Result<(Plan, u32), String> {
     let chans: Vec<(usize, f64)> = w.chans.iter().map(|c| (c.ch, c.scale)).collect();
-    let (mut p, k) = if roll { (roll_plan(st, &chans, w.tdiv)?, 1) } else { base_plan(st, w, &chans, fast)? };
+    let (p, k) = if roll { (roll_plan(st, &chans, w.tdiv)?, 1) } else { base_plan(st, w, &chans, fast)? };
+    // a horizontal position beyond half the auto record: a deeper record at its rate, as the DHO800/DHO900's
+    // `delay_depth`; the screen at -1.6 ms of 100 us/div lay outside the 1 ms record (an MHO98, mho-dev-62, issue #491)
+    let span = 10.0 * w.tdiv * f64::from(1u32 << reach(w));
+    let (mut p, k) = if roll || reach(w) == 0 || span <= p.depth as f64 / p.srate {
+        (p, k)
+    } else {
+        let rate = p.srate / k as f64;
+        base_plan(st, &super::Want { depth: Some((rate, (span * rate).ceil() as u32)), ..w.clone() }, &chans, fast)?
+    };
     for c in &w.chans {
         let scale = p.scales[c.ch - 1];
         if c.fifty {
@@ -266,6 +275,18 @@ fn plan_for(st: &Settings, w: &super::Want, fast: bool, roll: bool) -> Result<(P
 fn pre_for(pre: u32, depth: u32, srate: f64, delay: f64) -> u32 {
     let edge = (depth / 100).max(1) as f64;
     (pre as f64 - (delay * srate).round()).clamp(edge, (depth as f64 - edge).max(edge)) as u32
+}
+
+/// How often the screen's ten divisions are doubled for a record that reaches from the trigger past the screen at the
+/// horizontal position, a division beyond it (the DHO800/DHO900's `delay_depth`: twice the delay and two divisions):
+/// 0 up to four divisions from the trigger. With depth Auto only; in steps, so turning the knob does not set the board
+/// again at every click.
+fn reach(w: &super::Want) -> u32 {
+    let need = (2.0 * w.delay.abs() + 2.0 * w.tdiv) / (10.0 * w.tdiv);
+    if w.depth.is_some() || !need.is_finite() || need <= 1.0 {
+        return 0;
+    }
+    need.log2().ceil().min(20.0) as u32
 }
 
 /// Roll's plan: one division per record at the slowest recorded setting's rate, no points before the trigger
@@ -433,7 +454,8 @@ fn run(out: &HwShared) {
             continue;
         }
         if let (Some(st), Some(w)) = (&settings, want) {
-            let key = |a: &super::Want| (a.chans.clone(), a.tdiv, a.peak, a.depth, a.la);
+            let key =
+                |a: &super::Want| (a.chans.clone(), a.tdiv, a.peak, a.depth, a.la, if roll { 0 } else { reach(a) });
             if applied.as_ref().map(key) != Some(key(&w)) || roll != ring.is_some() {
                 ring = None;
                 if !w.chans.is_empty() {
@@ -1065,6 +1087,30 @@ mod tests {
         assert_eq!(now.position(100e-9, false), Some([(0x4050, 400), (0x4054, 600)]));
         assert_eq!(now.position(100e-9, false), None);
         assert_eq!(now.position(100e-9, true), Some([(0x4050, 500), (0x4054, 500)]));
+    }
+
+    // Break it catches: a screen far from the trigger left outside the record (100 us/div at -1.6 ms, issue #491),
+    // the board set again at every click of the knob, a fixed depth made deeper.
+    #[test]
+    fn a_far_horizontal_position_doubles_the_record_in_steps() {
+        use crate::board::Board;
+        let mut m = crate::model::Model::default();
+        m.ch[0].on = true;
+        let mut w = super::super::Mho.want(&m);
+        let at = |w: &mut super::super::Want, tdiv: f64, delay: f64| {
+            (w.tdiv, w.delay) = (tdiv, delay);
+            reach(w)
+        };
+        assert_eq!(at(&mut w, 100e-6, 0.0), 0);
+        assert_eq!(at(&mut w, 100e-6, -400e-6), 0);
+        // 3.2 ms and two divisions in 1 ms records: 4 ms
+        assert_eq!(at(&mut w, 100e-6, -1.6e-3), 2);
+        assert_eq!(at(&mut w, 100e-6, 1.6e-3), 2);
+        assert_eq!(at(&mut w, 100e-6, -1.7e-3), 2);
+        assert_eq!(at(&mut w, 100e-6, -1.95e-3), 3);
+        assert_eq!(at(&mut w, 1e-9, 1e3), 20);
+        w.depth = Some((1e9, 1_000_000));
+        assert_eq!(at(&mut w, 100e-6, -1.6e-3), 0);
     }
 
     // Break it catches: the switch-on set sent again at a new setting (the input relays click at each change), a
