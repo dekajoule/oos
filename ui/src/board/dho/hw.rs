@@ -18,6 +18,8 @@ mod dmafault;
 mod liverun;
 mod plan;
 mod port;
+#[cfg(test)]
+mod roll_tests;
 mod seg;
 mod serial;
 mod settings;

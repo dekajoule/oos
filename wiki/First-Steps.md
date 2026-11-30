@@ -23,6 +23,9 @@ starts OOS once more at the next power-on. When OOS works for you, set **System 
 - **Strip:** the measurements.
 - **Cards:** Menu, channels, logic analyser, generator, time base and trigger. Tap a card for its settings.
 
+In roll mode, STOP freezes the latest record and stops the stream. RUN or SINGLE starts a fresh roll screen.
+Only the newest roll picture waits for drawing, so leaving roll stopped does not accumulate pictures in memory.
+
 ### Waveforms a second
 
 The run state box shows two numbers while the scope runs, for example `23 wfm/s 92%`:
