@@ -49,6 +49,12 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    stopped. Then what writes to memory on its own stops: every network link goes down (the Ethernet controller has
    no shutdown hook, its receive DMA would write packets into memory of the next kernel) and the display subsystem is
    unbound (it lets go of the VOPs and their IOMMUs, which the next kernel cannot take over otherwise).
+   The board then takes its own hardware down (`oos-board kexec-quiesce`): on the DHO the FPGA's drivers and the PCIe
+   host driver are unloaded and PERST is held low, because the next start's BOOT command reloads the FPGA, which must
+   not happen behind a bound endpoint and a root port this kernel trained (seen: "FPGA did not appear on PCIe" with an
+   own image, xdma C2H timeouts with the stock one, both gone after a warm reboot). A driver that stays loaded refuses
+   the kexec start, and so does a kexec start that fails after that point: nothing is installed and the scope restarts
+   warm.
    `oos-data-close close` unmounts a USB stick, syncs and remounts `/oos` read only (a plain sync when `/oos` is
    busy), then the kernel starts; a failed start makes `/oos` writable again (`reopen`).
 4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the word and the package and
