@@ -383,26 +383,25 @@ impl Ui {
 
     #[cfg(test)]
     pub(crate) fn wait_sim_generation(&mut self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // A hang guard only; completion still comes from the worker event.
+        let start = std::time::Instant::now();
         while self.sim_generating() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "SIM generation never completed");
+            self.wait_sim_worker();
             self.sim_poll();
-            assert!(std::time::Instant::now() < deadline, "SIM generation timed out");
-            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
     #[cfg(test)]
     fn wait_sim_worker(&mut self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while self
-            .sim_gen
-            .worker
-            .as_ref()
-            .is_some_and(|generation| generation.thread.busy() || generation.queued.is_some())
-        {
+        let start = std::time::Instant::now();
+        while let Some(generation) = self.sim_gen.worker.as_mut() {
+            if !generation.thread.busy() && generation.queued.is_none() {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "SIM queued work never completed");
+            generation.thread.wait_ready().expect("SIM completion event");
             self.sim_poll();
-            assert!(std::time::Instant::now() < deadline, "SIM worker did not finish");
-            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 

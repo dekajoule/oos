@@ -19,6 +19,8 @@ pub(in crate::ui) struct Worker<J, R> {
     jobs: mpsc::SyncSender<J>,
     results: mpsc::Receiver<R>,
     busy: bool,
+    #[cfg(test)]
+    ready: Option<R>,
 }
 
 impl<J: Send + 'static, R: Send + 'static> Worker<J, R> {
@@ -33,7 +35,13 @@ impl<J: Send + 'static, R: Send + 'static> Worker<J, R> {
                 }
             }
         })?;
-        Ok(Self { jobs, results, busy: false })
+        Ok(Self {
+            jobs,
+            results,
+            busy: false,
+            #[cfg(test)]
+            ready: None,
+        })
     }
 }
 
@@ -55,6 +63,11 @@ impl<J, R> Worker<J, R> {
 
     /// The result of the job that is out, once it is done. Never blocks.
     pub(in crate::ui) fn poll(&mut self) -> Result<R, TryRecvError> {
+        #[cfg(test)]
+        if let Some(result) = self.ready.take() {
+            self.busy = false;
+            return Ok(result);
+        }
         let result = self.results.try_recv()?;
         self.busy = false;
         Ok(result)
@@ -63,9 +76,23 @@ impl<J, R> Worker<J, R> {
     /// Waits up to `timeout` for the result of the job that is out; the bound only turns a hang into a failure.
     #[cfg(test)]
     pub(in crate::ui) fn wait(&mut self, timeout: std::time::Duration) -> Result<R, mpsc::RecvTimeoutError> {
+        #[cfg(test)]
+        if let Some(result) = self.ready.take() {
+            self.busy = false;
+            return Ok(result);
+        }
         let result = self.results.recv_timeout(timeout)?;
         self.busy = false;
         Ok(result)
+    }
+
+    /// Wait for completion without consuming it before the UI poll; 60 seconds only guards against a hang.
+    #[cfg(test)]
+    pub(in crate::ui) fn wait_ready(&mut self) -> Result<(), mpsc::RecvTimeoutError> {
+        if self.busy && self.ready.is_none() {
+            self.ready = Some(self.results.recv_timeout(std::time::Duration::from_secs(60))?);
+        }
+        Ok(())
     }
 
     /// A worker whose thread is the test: it takes the jobs and sends the results.
@@ -73,7 +100,7 @@ impl<J, R> Worker<J, R> {
     pub(in crate::ui) fn manual() -> (Self, mpsc::Receiver<J>, mpsc::SyncSender<R>) {
         let (jobs, requests) = mpsc::sync_channel(1);
         let (finished, results) = mpsc::sync_channel(1);
-        (Self { jobs, results, busy: false }, requests, finished)
+        (Self { jobs, results, busy: false, ready: None }, requests, finished)
     }
 }
 
@@ -143,6 +170,37 @@ mod tests {
         drop(worker);
         release.send(()).unwrap();
         exit.recv_timeout(BOUND).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_completion_keeps_the_result_busy_until_polled_or_waited() {
+        let (mut worker, jobs, results) = Worker::<u8, u8>::manual();
+        worker.wait_ready().unwrap(); // An idle worker has no completion to wait for.
+        for (job, result) in [(7, 8), (9, 10)] {
+            worker.submit(job).unwrap();
+            assert_eq!(jobs.try_recv(), Ok(job));
+            results.send(result).unwrap();
+            worker.wait_ready().unwrap();
+            worker.wait_ready().unwrap(); // The buffered event is reused.
+            assert!(worker.busy());
+            assert_eq!(worker.submit(0), Err(TrySendError::Full(0)));
+            if job == 7 {
+                assert_eq!(worker.poll(), Ok(result));
+            } else {
+                assert_eq!(worker.wait(BOUND), Ok(result));
+            }
+            assert!(!worker.busy());
+            assert_eq!(worker.poll(), Err(TryRecvError::Empty));
+        }
+    }
+
+    #[test]
+    fn a_missing_completion_reports_a_disconnected_worker() {
+        let (mut worker, _jobs, results) = Worker::<u8, u8>::manual();
+        worker.submit(7).unwrap();
+        drop(results);
+        assert_eq!(worker.wait_ready(), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert!(worker.busy());
     }
 
     #[test]

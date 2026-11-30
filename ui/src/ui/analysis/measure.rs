@@ -193,6 +193,22 @@ impl RefMeasureWorker {
         Self { thread, submitted: 0, own_turn: true }
     }
 
+    #[cfg(test)]
+    pub(super) fn paused() -> (Self, std::sync::mpsc::Sender<()>) {
+        let (release, gate) = std::sync::mpsc::channel();
+        let thread = Worker::spawn("measurement-test", move |job| {
+            gate.recv_timeout(std::time::Duration::from_secs(60)).expect("measurement test never released its job");
+            measure_reference(job)
+        })
+        .expect("start controlled measurement worker");
+        (Self { thread, submitted: 0, own_turn: true }, release)
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_ready(&mut self) {
+        self.thread.wait_ready().expect("measurement completion event");
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.thread.busy()
     }
