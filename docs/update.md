@@ -16,7 +16,7 @@ patch 0013 the boot logo's memory is given back at start, when no display shows 
 reservation was still in the display driver's memory manager, and every install printed a WARNING in
 `drm_mm_takedown`. The kernel that runs does the unbind, so an install started from a build before 0013 still prints it
 once (verified on the unit 2026-11-29: the warning from the build before, none from a build with it, and "Freeing
-drm_logo memory: 432K" at every start).
+drm_logo memory" at every start, 432K on a DHO804, 212K on a DHO924S also after a kexec start).
 
 Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/src/bin/oos-update.rs` (command line),
 `ui/src/ui/update.rs` and `ui/remote/src/http.rs` (GUI, web upload), `rootfs/initramfs/etc/rcS` (start count, watcher).
