@@ -70,7 +70,9 @@ class RcsFallback(unittest.TestCase):
         step = rcs[start : rcs.index("\nfi\n", start) + 4]
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)
-            step = step.replace("/bin/", f"{d}/").replace("/tmp/", f"{d}/").replace("/dev/kmsg", f"{d}/kmsg")
+            # one pass: a temporary directory under /tmp (Linux) must not be rewritten again
+            paths = {"/bin/": f"{d}/", "/tmp/": f"{d}/", "/dev/kmsg": f"{d}/kmsg"}
+            step = re.sub("|".join(map(re.escape, paths)), lambda m: paths[m.group(0)], step)
             stubs = (
                 ("oos-mac", f"echo {mac}"),
                 ("oos-board", f'echo "$*" >> {d}/board.calls; exit {board_rc}'),
