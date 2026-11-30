@@ -104,7 +104,7 @@ outlet() {
 # rootfs/busybox.config, answer 127 to the lock, and the cut is refused. The lock command waits on its input, which
 # the tool keeps open until it ends: then the session closes, the scope's `read` ends, and the lock goes at once,
 # also when no cut followed. The lock, the outlet's off while it is held, the refusal while another session holds it,
-# and the release at the end ran on the unit (2026-11-29/30, with a stand-in outlet). --force only for a scope that
+# and the release at the end ran on the unit (2026-11-29, with a stand-in outlet). --force only for a scope that
 # does not answer at all; a scope that answers and is busy is never cut.
 lock=/oos/update/state.lock
 lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; echo held; read -t 120 _'"

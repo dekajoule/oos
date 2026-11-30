@@ -90,7 +90,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0067](hardware/0067-a-board-family-is-a-module-behind-target-and-board-one-image-each.md) | hardware | A board family is a module behind `Target` and `Board`, with an image of its own, and drives hardware once the maintainer calls it ready | proposed |
 | [0068](process/0068-the-comparison-of-the-programs-leaves-out-panic-places-and-symbol-names.md) | process | The comparison of the programs for the scope leaves out the places of their panics and their symbol names | accepted |
 | [0069](process/0069-unit-tested-holds-for-the-commits-it-was-given-for.md) | process | `unit-tested` holds for the commits it was given for | accepted |
-| [0070](process/0070-the-agent-switches-the-bench-units-power-through-an-outlet.md) | process | The agent switches the bench unit's power through an outlet, and runs the boot class itself | proposed, amended by ADR 0092 |
+| [0070](process/0070-the-agent-switches-the-bench-units-power-through-an-outlet.md) | process | The agent switches the bench unit's power through an outlet, and runs the boot class itself | proposed, amended by ADR 0092 and ADR 0093 |
 | [0071](code/0071-every-decoder-is-built-in-and-left-out-at-run-time.md) | code | Every decoder is built into oos-ui; System > Features leaves decoders out at run time | proposed |
 | [0072](process/0072-the-tests-inside-the-hardware-paths-need-no-run-on-a-unit.md) | process | The tests inside the hardware paths need no run on a unit | accepted |
 | [0073](process/0073-a-refactoring-the-live-run-found-equal-needs-no-run-on-a-unit.md) | process | A refactoring the live run found equal needs no run on a unit for the board code it reaches | accepted |
@@ -108,6 +108,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0089](system/0089-an-empty-allowed-list-admits-this-network-only.md) | system | An empty Allowed list admits this network only, not every address | proposed |
 | [0090](hardware/0090-the-start-identifies-the-fpga-image-before-it-writes-to-it.md) | hardware | The start identifies the FPGA image before it writes to it, and falls back to the stock image once | accepted |
 | [0092](system/0092-the-image-busybox-has-the-applets-host-tools-run-over-ssh.md) | system | The image's busybox has the applets the host tools run over SSH, flock among them | proposed |
+| [0093](process/0093-the-bench-unit-is-power-cycled-through-its-own-restart.md) | process | The bench unit is power-cycled through its own Restart while it answers | proposed |
 | [0094](system/0094-stage-kexec-candidates-in-the-rollback-slot.md) | system | Stage a signed kexec candidate in the rollback slot | proposed |
 | [0098](code/0098-every-draw-adapter-shares-one-batch-contract.md) | code | Every draw adapter shares one batch and ownership contract | proposed |
 <!-- end of the index -->

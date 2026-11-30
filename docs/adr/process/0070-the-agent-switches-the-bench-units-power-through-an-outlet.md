@@ -1,6 +1,6 @@
 # ADR 0070: The agent switches the bench unit's power through an outlet, and runs the boot class itself
 
-- Status: proposed, amended by ADR 0092 (busybox has `flock`, verified on the unit)
+- Status: proposed, amended by ADR 0092 (busybox has `flock`, verified on the unit) and ADR 0093 (the power cut through the scope's own Restart while it answers)
 - Date: 2026-11-19
 - Category: process
 

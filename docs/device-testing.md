@@ -56,15 +56,24 @@ and must not lose power. `--force` only cuts a scope that does not answer at all
 `flock` on the scope (ADR 0092), which images up to 0.2.3 and builds of the tree before it do not have: against those
 the tool refuses every cut ("the update lock of the scope is taken, or flock is missing there"). With it, taking the
 lock, the call of the outlet's `off` while it is held, and the refusal when another session holds it ran on the unit
-(2026-11-29, with a stand-in outlet that switched nothing). A real outlet is not yet verified on hardware.
+(2026-11-29, with a stand-in outlet that switched nothing). A real outlet is not yet verified on hardware. The
+lock lasts as long as the tool: its end closes the SSH session, and the scope lets the lock go at once, also when no
+cut followed.
+
+Without an outlet, `OOS_POWER=mcu` power-cycles the scope through its own Restart (ADR 0093): under the update lock, the
+card brought to a clean state, then the restart frame to the front-panel MCU, which cuts the power and starts the
+scope again ([board.md](protocols/board.md) 8.3: a real power cut, verified on the unit). Only `cycle` and `status`
+work with it; it needs a scope that answers, of the board family `dho`. `--until-started` (with `on` or `cycle`)
+waits until the scope has started and its start-up watcher has ended, and prints when it went down, came up and was
+done; `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle --until-started` took
+38 s, down at once, up after 8 s, done after 29 s; a trial start made this way was confirmed (2026-11-29).
 
 A run of the boot class with it:
 
 1. Dry run: `oos-update install FILE`.
 2. Install: `oos-update install FILE --execute`.
-3. Cold start: `tools/bench-power.sh cycle`.
-4. Wait until the start-up watcher confirms the start (`oos-update status`).
-5. Check: `tools/device-test.py --tier a0`.
+3. Cold start, and wait until the start-up watcher confirms it: `tools/bench-power.sh cycle --until-started`.
+4. Check: `tools/device-test.py --tier a0`.
 
 The pull request says which commit ran, and that it ran from power off.
 
