@@ -94,8 +94,63 @@ pub fn test_dir(full: bool) -> String {
     std::env::var("OOS_CAL_DIR").unwrap_or_else(|_| local.into())
 }
 
-/// Writes `name` in `dir` atomically: `name.new`, fsync, the old file to `name.bak`, rename. Never under /rigol.
-pub fn save(dir: &str, name: &str, payload: &[u8], s: Stamp) -> std::io::Result<()> {
+/// Stage all calibration files, preserve the live generation, then publish. Separate renames are not a
+/// power-cut transaction; a returned error reports every failed rollback.
+pub fn save_all(dir: &str, files: &[(&str, &[u8])], stamp: Stamp) -> std::io::Result<()> {
+    save_all_with(dir, files, stamp, |from, to| std::fs::rename(from, to))
+}
+
+fn save_all_with(
+    dir: &str,
+    files: &[(&str, &[u8])],
+    stamp: Stamp,
+    mut rename: impl FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use crate::fsutil::{self, Opts, Prepared};
+    for (index, (name, _)) in files.iter().enumerate() {
+        if files[..index].iter().any(|(previous, _)| previous == name) {
+            return Err(std::io::Error::other("duplicate calibration target"));
+        }
+        check_destination(dir, name)?;
+    }
+    std::fs::create_dir_all(dir)?;
+    let staged: Vec<_> = files
+        .iter()
+        .map(|(name, payload)| {
+            Prepared::new(
+                &std::path::Path::new(dir).join(name),
+                &build(payload, stamp),
+                &Opts { bak: true, ..Default::default() },
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    for file in &staged {
+        file.backup(&mut rename)?;
+    }
+    for (index, file) in staged.iter().enumerate() {
+        if let Err(error) = file.publish(&mut rename) {
+            let mut failures = vec![error.to_string()];
+            for old in staged[..index].iter().rev() {
+                if let Err(e) = old.rollback() {
+                    failures.push(format!("rollback: {e}"));
+                }
+            }
+            return Err(std::io::Error::other(failures.join("; ")));
+        }
+    }
+    if let Some((name, _)) = files.first() {
+        fsutil::sync_dir(&std::path::Path::new(dir).join(name))
+            .map_err(|e| std::io::Error::other(fsutil::Published(e)))?;
+    }
+    Ok(())
+}
+
+/// Publish one OOS calibration file, retaining its previous generation.
+pub fn save(dir: &str, name: &str, payload: &[u8], stamp: Stamp) -> std::io::Result<()> {
+    save_all(dir, &[(name, payload)], stamp)
+}
+
+fn check_destination(dir: &str, name: &str) -> std::io::Result<()> {
     let refuse = |m: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, m.to_string());
     let canon = std::path::Path::new(dir).components().collect::<std::path::PathBuf>();
     if canon.starts_with("/rigol") || dir.contains("..") || name.contains('/') {
@@ -111,13 +166,18 @@ pub fn save(dir: &str, name: &str, payload: &[u8], s: Stamp) -> std::io::Result<
             "/oos is not mounted (see /tmp/oos-data.log): the result would be lost at the next start",
         ));
     }
-    std::fs::create_dir_all(dir)?;
-    let path = format!("{}/{}", dir.trim_end_matches('/'), name);
-    crate::fsutil::write_atomic(
-        path.as_ref(),
-        &build(payload, s),
-        &crate::fsutil::Opts { bak: true, ..Default::default() },
-    )
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(refuse("invalid calibration filename"));
+    }
+    // Resolve an existing directory too: a symlink must not bypass the protected stock tree.
+    let mut ancestor = std::path::Path::new(dir);
+    while !ancestor.exists() {
+        ancestor = ancestor.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    }
+    if std::fs::canonicalize(ancestor).is_ok_and(|p| p.starts_with("/rigol")) {
+        return Err(refuse("calibration files are never written under /rigol"));
+    }
+    Ok(())
 }
 
 /// The data partition is mounted at /oos, by the text of /proc/mounts.
@@ -217,5 +277,82 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         let (y, m, day, ..) = now();
         assert!(y >= 2026 && (1..=12).contains(&m) && (1..=31).contains(&day));
+    }
+}
+
+#[cfg(test)]
+mod save_failures {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    fn dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("oos-cal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(p.join(name), b"old").unwrap();
+            fs::write(p.join(format!("{name}.bak")), b"previous").unwrap();
+        }
+        p
+    }
+
+    #[test]
+    fn every_file_is_staged_before_publication() {
+        let p = dir("staging");
+        fs::create_dir(p.join("b.new")).unwrap();
+        assert!(save_all(p.to_str().unwrap(), &[("a", b"new"), ("b", b"new")], now()).is_err());
+        assert_eq!(fs::read(p.join("a")).unwrap(), b"old");
+        assert_eq!(fs::read(p.join("a.bak")).unwrap(), b"previous");
+        assert!(!p.join("a.new").exists());
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn failed_later_publication_restores_every_published_file() {
+        let p = dir("rollback");
+        let files: Vec<(&str, &[u8])> = vec![("a", b"new"), ("b", b"new"), ("c", b"new")];
+        let result = save_all_with(p.to_str().unwrap(), &files, now(), |from, to| {
+            if to == p.join("c") {
+                Err(std::io::Error::other("injected failure"))
+            } else {
+                fs::rename(from, to)
+            }
+        });
+        assert!(result.is_err());
+        for name in ["a", "b", "c"] {
+            assert_eq!(fs::read(p.join(name)).unwrap(), b"old");
+        }
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn failed_rollback_does_not_skip_other_restores() {
+        let p = dir("rollback-errors");
+        fs::create_dir(p.join("b.restore.new")).unwrap();
+        let result =
+            save_all_with(p.to_str().unwrap(), &[("a", b"new"), ("b", b"new"), ("c", b"new")], now(), |from, to| {
+                if to == p.join("c") {
+                    Err(std::io::Error::other("publish"))
+                } else {
+                    fs::rename(from, to)
+                }
+            });
+        assert!(result.unwrap_err().to_string().contains("rollback"));
+        assert_eq!(fs::read(p.join("a")).unwrap(), b"old");
+        assert_eq!(fs::read(p.join("b.bak")).unwrap(), b"old");
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn stale_backup_staging_is_removed_and_backup_failure_keeps_previous_backup() {
+        let p = dir("backup");
+        fs::write(p.join("a.bak.new"), b"stale").unwrap();
+        save_all(p.to_str().unwrap(), &[("a", b"new")], now()).unwrap();
+        assert_eq!(fs::read(p.join("a.bak")).unwrap(), b"old");
+        fs::create_dir(p.join("b.bak.new")).unwrap();
+        assert!(save_all(p.to_str().unwrap(), &[("b", b"new")], now()).is_err());
+        assert_eq!(fs::read(p.join("b")).unwrap(), b"old");
+        assert_eq!(fs::read(p.join("b.bak")).unwrap(), b"previous");
+        fs::remove_dir_all(p).unwrap();
     }
 }
