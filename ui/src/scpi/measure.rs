@@ -253,7 +253,7 @@ impl Scpi {
             }
             if kw(n1, "CLEar") && !query {
                 let arg = arg.trim();
-                if arg.is_empty() {
+                if arg.is_empty() || kw(arg, "ALL") {
                     ui.meas_clear_remote();
                 } else {
                     let item = arg.to_ascii_uppercase();

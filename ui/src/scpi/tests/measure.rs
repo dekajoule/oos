@@ -355,7 +355,7 @@ fn indexed_measurement_clear_removes_only_the_selected_row() {
     ui.m.meas = vec![(Meas::Freq, WaveId::Ch(0)), (Meas::Vpp, WaveId::Ch(1))];
     ui.m.meas2 = vec![(0, WaveId::Ch(0), WaveId::Ch(1))];
     ui.m.cat = vec![(90, WaveId::Ch(0), WaveId::Ch(1), WaveId::Ch(2), WaveId::Ch(3))];
-    for invalid in ["ITEM0", "ITEM5", "ITEM-1", "ITEM", "ALL", "ITEM1,ITEM2", "ITEM999999999999999999999999"] {
+    for invalid in ["ITEM0", "ITEM5", "ITEM-1", "ITEM", "AL", "ALLX", "ITEM1,ITEM2", "ITEM999999999999999999999999"] {
         let before = (ui.m.meas.clone(), ui.m.meas2.clone(), ui.m.cat.clone());
         let answer = line(&mut s, &mut ui, &cv, &format!(":MEAS:CLEAR {invalid};:SYST:ERR?"));
         assert!(answer.starts_with("-224,"), "{invalid}: {answer}");
@@ -373,4 +373,17 @@ fn indexed_measurement_clear_removes_only_the_selected_row() {
     line(&mut s, &mut ui, &cv, ":MEAS:CLEAR");
     assert!(ui.m.meas.is_empty());
     assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
+}
+
+#[test]
+fn measurement_clear_all_accepts_empty_and_case_insensitive_all() {
+    let (mut s, mut ui, cv) = session();
+    for command in [":MEAS:CLE", ":MEAS:CLE ALL", ":MEASURE:CLEAR all", ":MEAS:CLEAR AlL"] {
+        ui.m.meas = vec![(Meas::Freq, WaveId::Ch(0))];
+        ui.m.meas2 = vec![(0, WaveId::Ch(0), WaveId::Ch(1))];
+        ui.m.cat = vec![(90, WaveId::Ch(0), WaveId::Ch(1), WaveId::Ch(2), WaveId::Ch(3))];
+        line(&mut s, &mut ui, &cv, command);
+        assert!(ui.m.meas.is_empty() && ui.m.meas2.is_empty() && ui.m.cat.is_empty(), "{command}");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
+    }
 }

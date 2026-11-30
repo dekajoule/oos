@@ -270,7 +270,7 @@ The example deliberately stops acquisition and retains that state. It reads one 
 | `:MEASure:ITEM? <pair>,<A>,<B>` | Pair scalar, with native physical-time alignment; omitted roles use the Measure selections. |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | Add a standard/pair readout. Duplicates preserve statistics and Single. |
 | `:MEASure:SOURce[?] <A>[,<B>]` | Default Measure source(s); query returns A. Sources are `CHANn|Rn`. |
-| `:MEASure:CLEar [ITEM<n>]` | Clear all selections without an argument, or one one-based row in standard, pair, then catalog order. Invalid indices leave selections unchanged and return -224. Statistics reset through the shared removal path. |
+| `:MEASure:CLEar [ALL\|ITEM<n>]` | Clear all selections without an argument or with `ALL` (case-insensitive), or one one-based row in standard, pair, then catalog order. Invalid indices leave selections unchanged and return -224. Statistics reset through the shared removal path. |
 | `:MEASure:GATing[?]` | `SCREEN` follows the viewport; `NONE` means Full record. This gate is an OOS extension. |
 | `:MEASure:REFS[?]` | `10/90|20/80` edge thresholds. |
 | `:MEASure:TSETup[?]` / `:THOLd[?]` | Nonnegative seconds: `SETHOLD` counts the clock edges whose setup or hold is shorter. |
