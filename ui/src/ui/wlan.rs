@@ -272,6 +272,13 @@ impl Ui {
         self.wlan.link.saved.iter().find(|n| n.ssid == ssid).map(|n| n.id)
     }
 
+    /// Back from a step of a join: the list of networks again, as it was found.
+    pub(super) fn wlan_back_to_list(&mut self) {
+        if self.menu_open && self.menu == MenuId::Network {
+            self.open_picker(Item::WlanNet);
+        }
+    }
+
     /// The list of the scan, then a line for a network that does not show its name.
     pub(super) fn wlan_net_options(&self) -> Vec<String> {
         let mut v: Vec<String> = self
@@ -724,12 +731,21 @@ impl Ui {
             Key::Left => o.cursor = o.cur().saturating_sub(1),
             Key::Right => o.cursor = (o.cur() + 1).min(o.text.chars().count()),
             Key::Show => o.show = !o.show,
-            Key::Cancel => self.wlan.osk = None,
+            Key::Cancel => self.osk_back(),
             Key::Ok => self.osk_done(),
         }
         // a layer with fewer keys: the choice stays on the keyboard
         if let Some(o) = self.wlan.osk.as_mut() {
             o.focus = o.focus.min(o.keys().len() - 1);
+        }
+    }
+
+    /// Back on the keyboard: one step back in a join, never out of it: a password or a hidden name goes back to the
+    /// list of networks as it was found. Other keyboards just close.
+    fn osk_back(&mut self) {
+        let Some(o) = self.wlan.osk.take() else { return };
+        if matches!(o.what, OskFor::Pass(_) | OskFor::Name) {
+            self.wlan_back_to_list();
         }
     }
 
@@ -928,6 +944,36 @@ mod tests {
 
     fn net(name: &str, s: Security) -> Net {
         Net { ssid: name.as_bytes().to_vec(), signal: -50, freq: 2437, security: s }
+    }
+
+    #[test]
+    fn back_from_a_hidden_name_keeps_an_empty_scan_list() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.open_menu(MenuId::Network);
+        ui.wlan.link.stick = true;
+        ui.wlan.link.ctrl = true;
+        ui.wlan_pick(0);
+        assert_eq!(ui.wlan.osk.as_ref().unwrap().what, OskFor::Name);
+        ui.osk_press(Key::Cancel);
+        assert!(ui.wlan.osk.is_none());
+        assert_eq!(ui.pick.map(|p| p.it), Some(Item::WlanNet));
+        assert_eq!(ui.options(Item::WlanNet).len(), 1);
+    }
+
+    /// Back on the password goes back to the list, as it was found; it does not leave the network page.
+    #[test]
+    fn back_from_the_password_is_the_list() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.open_menu(MenuId::Network);
+        ui.wlan.link.stick = true;
+        ui.wlan.nets = vec![net("Labor", Security::Psk), net("Gast", Security::Open)];
+        ui.wlan_pick(0);
+        ui.close_picker();
+        assert_eq!(ui.wlan.osk.as_ref().map(|o| o.what.clone()), Some(OskFor::Pass(b"Labor".to_vec())));
+        ui.osk_press(Key::Cancel);
+        assert!(ui.wlan.osk.is_none());
+        assert_eq!(ui.pick.map(|p| p.it), Some(Item::WlanNet), "back on the list");
+        assert_eq!(ui.wlan.nets.len(), 2, "the list is kept");
     }
 
     /// A scan with more networks than fit on the screen: none is cut off; the picker scrolls by the knob, the bar and

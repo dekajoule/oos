@@ -57,6 +57,8 @@ A network is saved only after a join worked. A wrong password shows as "wrong pa
 does not answer after 30 s. Saved networks join by themselves at every start. The top bar shows `WLAN` and the address
 when the network runs over the stick. With both, Ethernet stays the default route.
 
+Back on a WLAN password or hidden-name keyboard returns to the previous network list, including an empty scan.
+
 ## 3. Parts
 
 | Part | Where | Does |
