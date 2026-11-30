@@ -67,3 +67,15 @@ All three are resolved in the board device tree OOS boots; seen on the unit.
 2. **GPIO2_C2**: `uart0-cts` vs. PCIe `ep-gpios`. The pin is PERST#; the front-panel UART runs on TX/RX alone. Whether CTS/RTS are
    wired is not verified, and nothing needs them.
 3. **SPI2 pins**: `spidev` vs. the AFE bus. `spi2` is disabled, the pins are the GPIO lines `spi_afe_*`, bit-banged by `hal::dho::afe::GpioAfe`.
+
+## IO error handling in OOS
+
+`hal::dho::gpio::Line` returns an IO error when a read or write ioctl fails. A failed read is not a valid low bit,
+and a failed write is not reported as success. The fallible gear and logic-probe ports propagate these errors.
+
+The existing AFE, PLL and generator bit-bang traits cannot return errors. Their adapters log each failure and
+continue, using a low bit for a failed read. Self-calibration also logs a failed gear operation. This preserves
+those infallible interfaces; it does not make a whole bus transfer transactional.
+
+Host tests exercise the error contract with a non-GPIO descriptor and check the infallible adapter's fallback.
+Error recovery on physical GPIO lines is not yet verified on hardware.

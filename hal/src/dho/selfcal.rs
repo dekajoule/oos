@@ -439,7 +439,7 @@ where
             match *op {
                 Op::Afe { ch, reg, val } => self.afe.write(ch, reg, val),
                 Op::Gear { ch, gear } => {
-                    let _ = self.lines.gear(ch, gear);
+                    crate::dho::gpio::best_effort(self.lines.gear(ch, gear));
                 }
                 Op::Adc(w) => {
                     self.clock.sleep_us(100);

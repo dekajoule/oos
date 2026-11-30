@@ -801,7 +801,7 @@ impl GpioAfe {
         }
     }
     fn set(l: &crate::dho::gpio::Line, v: bool) {
-        l.set(v);
+        crate::dho::gpio::best_effort(l.set(v));
         Self::half();
     }
     fn byte_out(&self, v: u8) {
@@ -819,7 +819,7 @@ impl GpioAfe {
         for _ in 0..8 {
             Self::set(&self.sclk, false);
             Self::set(&self.sclk, true);
-            v = (v << 1) | self.miso.get() as u8;
+            v = (v << 1) | crate::dho::gpio::best_effort(self.miso.get()) as u8;
         }
         Self::set(&self.sclk, false);
         v
@@ -856,7 +856,7 @@ pub fn set_gear(ch: usize, gear: u8) -> std::io::Result<()> {
         static LINES: Mutex<Vec<(usize, crate::dho::gpio::Line)>> = Mutex::new(Vec::new());
         let mut lines = LINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, l)) = lines.iter().find(|(c, _)| *c == ch) {
-            l.set(gear & 1 != 0);
+            return l.set(gear & 1 != 0);
         } else {
             lines.push((ch, crate::dho::gpio::Line::output(&format!("afe{}", ch + 1), gear & 1 != 0)?));
         }
