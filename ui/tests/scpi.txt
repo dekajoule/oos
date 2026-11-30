@@ -133,6 +133,10 @@ scpi $S/scpi-answers.txt :MATH1:SOURce1?
 scpi $S/scpi-answers.txt :MATH1:SCALe?
 scpi $S/scpi-answers.txt :MATH1:FFT:SOURce?
 scpi $S/scpi-answers.txt :MATH1:FFT:WINDow?
+scpi $S/scpi-answers.txt :MATH1:FFT:HSCale?
+scpi $S/scpi-answers.txt :MATH1:FFT:HCENter?
+scpi $S/scpi-answers.txt :MATH1:FFT:FREQuency:STARt?
+scpi $S/scpi-answers.txt :MATH1:FFT:FREQuency:END?
 scpi $S/scpi-answers.txt :MATH1:FILTer:TYPE?
 scpi $S/scpi-answers.txt :BUS1:MODE?
 scpi $S/scpi-answers.txt :BUS1:EVENt?

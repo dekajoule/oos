@@ -23,10 +23,19 @@ impl Model {
                 bw: self.math_bw,
                 offset: self.math_offset,
                 win: self.fft_win,
+                center: self.fft_center,
+                span: self.fft_span,
             }
         } else {
             self.maths[k]
         }
+    }
+
+    /// Changes the FFT band of the selected math channel through one of the setters of `MathCh`, which keep it in range.
+    pub fn fft_put(&mut self, f: impl FnOnce(&mut crate::math::MathCh)) {
+        let mut c = self.math_ch(self.math_sel);
+        f(&mut c);
+        (self.fft_center, self.fft_span) = (c.center, c.span);
     }
 
     /// Makes math channel `k` the one the menu edits.
@@ -45,5 +54,6 @@ impl Model {
             self.math_offset,
             self.fft_win,
         ) = (c.op, c.a, c.b, c.scale, c.fc, c.bw, c.offset, c.win);
+        (self.fft_center, self.fft_span) = (c.center, c.span);
     }
 }

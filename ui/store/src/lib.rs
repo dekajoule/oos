@@ -266,6 +266,7 @@ fn math_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
     crate::settings::write(&crate::settings::spectrum::MARGIN, m, 0, kv);
     kv("math_offset", m.math_offset.to_string());
     crate::settings::write(&crate::settings::math::WINDOW_BW, m, 0, kv);
+    crate::settings::write(&crate::settings::math::FFT_RANGE, m, 0, kv);
     // the "math*" keys are the selected math channel; the others as mN.* (N = 1..8)
     kv("math_sel", m.math_sel.to_string());
     for (k, c) in m.maths.iter().enumerate().filter(|(k, _)| *k != m.math_sel) {
@@ -278,6 +279,8 @@ fn math_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
         kv(&p("bw"), c.bw.to_string());
         kv(&p("offset"), c.offset.to_string());
         kv(&p("win"), name(c.win));
+        kv(&p("center"), c.center.to_string());
+        kv(&p("span"), c.span.to_string());
         kv(&p("lin"), format!("{} {}", c.lin.0, c.lin.1));
     }
 }

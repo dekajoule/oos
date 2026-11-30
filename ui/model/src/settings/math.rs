@@ -16,12 +16,12 @@
 //! `math_expr<N>`, `math_window`, and the other channels, `m<N>.*`: one block per channel under other keys (`op`,
 //! `win`, ...), which an indexed row would carry for three of their nine fields.
 
-use super::{Arg, Choice, Scpi, Setting, Ty, Unknown, Val};
-use crate::math::WINDOWS;
-use crate::model::{step_index, time_ladder};
+use super::{spectrum, Arg, Choice, Scpi, Setting, Ty, Unknown, Val};
+use crate::math::{FFT_MAX_HZ, WINDOWS};
+use crate::model::{si_short, step_index, time_ladder};
 
-/// Both slices, in the order of the docs table.
-pub const SLICES: [&[Setting]; 2] = [&WINDOW_BW, &FC];
+/// The slices, in the order of the docs table.
+pub const SLICES: [&[Setting]; 3] = [&WINDOW_BW, &FFT_RANGE, &FC];
 
 /// Why the filters' frequencies have no command of their own.
 const CORNERS: &str = "set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below)";
@@ -60,6 +60,48 @@ pub const WINDOW_BW: [Setting; 2] = [
         step: None,
         get: |m, _| Val::F32(m.math_bw),
         put: |m, _, v| m.math_bw = v.secs(),
+    },
+];
+
+/// Why the FFT's centre and span have no command of their own.
+const RANGE: &str = "set through `:MATH<n>:FFT:HCENter`, `:HSCale`, `:FREQuency:STARt` and `:END`, each of which \
+                     moves the others (below)";
+
+/// The span's value on the screen: 0 is the whole band.
+fn span_shown(f: f64) -> String {
+    if f > 0.0 {
+        si_short(f, "Hz")
+    } else {
+        "Full".into()
+    }
+}
+
+/// Written after `math_bw`.
+pub const FFT_RANGE: [Setting; 2] = [
+    Setting {
+        key: "fft_center",
+        scpi: Scpi::none(RANGE),
+        ty: Ty::Real { range: Some((0.0, FFT_MAX_HZ)), shown: |f| si_short(f, "Hz") },
+        label: "Centre",
+        #[cfg(test)]
+        doc: "The frequency at the middle of the FFT's screen, while a span is set. The menu steps 1-2-5.",
+        accept: None,
+        step: Some(|m, _, d| Val::F64(spectrum::freq_step(m.fft_center, d))),
+        get: |m, _| Val::F64(m.fft_center),
+        put: |m, _, v| m.fft_put(|c| c.fft_put_center(v.real())),
+    },
+    Setting {
+        key: "fft_span",
+        scpi: Scpi::none(RANGE),
+        ty: Ty::Real { range: Some((0.0, FFT_MAX_HZ)), shown: span_shown },
+        label: "Span",
+        #[cfg(test)]
+        doc: "The band the FFT's screen spans around the centre; Full (0) shows 0 to half the sample rate. The menu \
+              steps 1-2-5 after Full.",
+        accept: None,
+        step: Some(|m, _, d| Val::F64(spectrum::freq_step(m.fft_span, d))),
+        get: |m, _| Val::F64(m.fft_span),
+        put: |m, _, v| m.fft_put(|c| c.fft_put_span(v.real())),
     },
 ];
 

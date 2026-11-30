@@ -346,7 +346,7 @@ These are OOS functions, not stock Rigol commands. Their limits are in [referenc
 
 ## Math, decoders and protocol triggers
 
-**Math** (`<n>` = slot): `:MATH<n>:DISPlay[?]`, `:OPERator[?]`, `:SOURce1[?]`, `:SOURce2[?]`, `:SCALe[?]`, `:OFFSet[?]`, `:EXPRession[?]` (a formula, e.g. `CHAN1 - CHAN2` or `R1 - R2`), `:FFT:SOURce[?]`, `:FFT:WINDow[?]`, `:FFT:SCALe[?]`, `:FILTer:TYPE[?]`, `:FILTer:W1[?]`, `:FILTer:W2[?]`. A Math source can be a channel, a reference or an earlier Math slot.
+**Math** (`<n>` = slot): `:MATH<n>:DISPlay[?]`, `:OPERator[?]`, `:SOURce1[?]`, `:SOURce2[?]`, `:SCALe[?]`, `:OFFSet[?]`, `:EXPRession[?]` (a formula, e.g. `CHAN1 - CHAN2` or `R1 - R2`), `:FFT:SOURce[?]`, `:FFT:WINDow[?]`, `:FFT:SCALe[?]`, `:FFT:HSCale[?]` and `:FFT:HCENter[?]` (span and centre), `:FFT:FREQuency:STARt[?]` and `:END[?]`, `:FILTer:TYPE[?]`, `:FILTer:W1[?]`, `:FILTer:W2[?]`. A Math source can be a channel, a reference or an earlier Math slot.
 
 **Decoders, stock names** (`<n>` = slot): `:BUS<n>:MODE[?]` (protocol), `:DISPlay[?]`, `:FORMat[?] HEX|ASCii`, `:EVENt[?]`, `:THReshold[?]`, `:DATA?` (events as an IEEE block, `BUSY` while decoding), `:BUS<n>:RS232:TX[?]`, `:RX[?]`, `:BAUD[?]`, `:PARity[?]`, `:DBITs[?]`, `:BUS<n>:IIC:SCLK:SOURce[?]`, `:SDA:SOURce[?]`, `:BUS<n>:SPI:SCLK:SOURce[?]`, `:MOSI:SOURce[?]`, `:SS:SOURce[?]`, `:DBITs[?]`.
 

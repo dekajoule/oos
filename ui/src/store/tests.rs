@@ -247,6 +247,8 @@ pub(super) fn custom() -> Model {
         offset: -1.5,
         win: Window::Blackman,
         lin: (1.0, 0.0),
+        center: 63_656.5,
+        span: 20e3,
     };
     m.math_bw = 777.0;
     m.zones[1] =
@@ -266,6 +268,7 @@ pub(super) fn custom() -> Model {
     m.math_fc = 12345.0;
     m.math_offset = -1.3;
     m.fft_win = Window::Flattop;
+    (m.fft_center, m.fft_span) = (1.25e6, 4e5);
     m.dec_on = true;
     m.dec_src = 1;
     m.dec_baud = 3;

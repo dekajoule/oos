@@ -328,6 +328,16 @@ impl Ui {
         }))
     }
 
+    /// The top of the spectrum math channel `k` shows with the whole band (half its record's sample rate), when the
+    /// channel is an FFT with a record.
+    pub(crate) fn math_fft_nyquist(&self, k: usize) -> Option<f64> {
+        if self.m.math_ch(k).op != MathOp::Fft {
+            return None;
+        }
+        let w = self.math_record(k).ok().flatten()?;
+        (w.v.len() > 1).then(|| w.dt * (w.v.len() - 1) as f64)
+    }
+
     pub(super) fn math_record(&self, k: usize) -> Result<Option<Arc<Signal>>, &'static str> {
         let key = self.math_key(k)?;
         {

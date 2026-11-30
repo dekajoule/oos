@@ -645,6 +645,8 @@ Statistics count accepted observations. A stopped reference can have a valid cur
 | `:MATH<n>:SCALe[?]`, `:OFFSet[?]` | Math display scale and offset. FFT scale uses its dB ladder. |
 | `:MATH<n>:EXPRession[?]` | Root formula parser, including loaded reference names such as `R1 - R2`. |
 | `:MATH<n>:FFT:SOURce[?]`, `:SCALe[?]` | FFT input and dB display scale; the window is below. |
+| `:MATH<n>:FFT:HSCale[?]`, `:HCENter[?]` | The band the FFT shows: span and centre in Hz, or start and stop with the next row. A span keeps the centre, moved only as far as the band needs; a centre keeps itself and narrows the span; a start stays at least 10 Hz under the stop, a stop 10 Hz over the start. The band stays within 0 and 625 MHz, and a value outside is clamped without an error, as on the stock firmware of a DHO804 (verified on the unit). Until one is set the FFT shows 0 to half the sample rate and the queries answer that band (9.9E37 before the FFT has a record); a band once set stays when the time base changes. |
+| `:MATH<n>:FFT:FREQuency:STARt[?]`, `:END[?]` | The same band by its start and stop in Hz (row above). |
 | `:MATH<n>:FILTer:TYPE[?]`, `:W1[?]`, `:W2[?]` | Supported low/high/band-pass/stop filter and valid corner frequencies. |
 | `:BUS<n>:MODE[?]`, `:DISPlay[?]`, `:FORMat[?]` | Decoder protocol, visibility, `HEX|ASCii` formatting. |
 | `:BUS<n>:EVENt[?]` | Shared decode event-table visibility. |
@@ -671,6 +673,8 @@ command does not take is refused with `-224`.
 | --- | --- | --- | --- | --- |
 | `:MATH<n>:FFT:WINDow[?]` | `RECTangle`, `HANNing`, `HAMMing`, `BLACkman`, `FLATtop` | `fft_win` | Window | The window the FFT multiplies the record with before the transform. |
 | none | set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below) | `math_bw` | Bandwidth | The width of the band of the band-pass and band-stop filters. The menu steps 1-2-5 in periods. |
+| none | set through `:MATH<n>:FFT:HCENter`, `:HSCale`, `:FREQuency:STARt` and `:END`, each of which moves the others (below) | `fft_center` | Centre | The frequency at the middle of the FFT's screen, while a span is set. The menu steps 1-2-5. |
+| none | set through `:MATH<n>:FFT:HCENter`, `:HSCale`, `:FREQuency:STARt` and `:END`, each of which moves the others (below) | `fft_span` | Span | The band the FFT's screen spans around the centre; Full (0) shows 0 to half the sample rate. The menu steps 1-2-5 after Full. |
 | none | set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below) | `math_fc` | Frequency | The cut-off frequency of the low- and high-pass filters, the centre of the band filters. The menu steps 1-2-5 in periods. |
 <!-- settings:math:end -->
 

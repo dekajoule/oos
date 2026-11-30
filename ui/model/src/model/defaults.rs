@@ -104,6 +104,8 @@ impl Default for Model {
             math_scale: 3,
             math_offset: 0.0,
             fft_win: Window::Hann,
+            fft_center: 0.0,
+            fft_span: 0.0,
             math_bw: 2e3,
             math_sel: 0,
             maths: [crate::math::MathCh::default(); crate::math::NMATH],

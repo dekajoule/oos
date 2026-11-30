@@ -463,6 +463,16 @@ pub(super) const LAYOUTS: &[Layout] = &[
         &[],
     ),
     (MenuId::Remote, "default name", |u| u.sys.net_name = "dho924s-123456".into(), &[]),
+    // the FFT with a span: its most rows, the longest centre and span
+    (
+        MenuId::Math,
+        "FFT band",
+        |u| {
+            u.m.math = MathOp::Fft;
+            (u.m.fft_center, u.m.fft_span) = (312.499995e6, 624.99999e6)
+        },
+        &[],
+    ),
     // the longest address list, the network beside it, and a change waiting for the next start
     (
         MenuId::Remote,

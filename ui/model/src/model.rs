@@ -387,6 +387,9 @@ pub struct Model {
     pub spec_margin: f32,
     pub math_offset: f32, // divisions
     pub fft_win: Window,
+    /// the selected math channel's FFT centre and span (Hz, `MathCh::center` and `span`)
+    pub fft_center: f64,
+    pub fft_span: f64,
     /// bandwidth of the math band-pass/band-stop (Hz)
     pub math_bw: f32,
     /// the math channel the fields above edit (0..NMATH); the others are kept in `maths`

@@ -192,6 +192,41 @@ fn histogram_type_source_and_result() {
     assert!(off.starts_with("Sum:0,"), "{off}");
 }
 
+/// The FFT's band moves as on the stock firmware of a DHO804 (verified on the unit, stock 00.01.05): each step below
+/// and the band it leaves, start, stop, span, centre, all clamped without an error.
+#[test]
+fn the_fft_band_moves_as_on_the_stock() {
+    let (mut s, mut ui, cv) = session();
+    line(&mut s, &mut ui, &cv, "*CLS;:MATH1:FFT:SOUR CHAN1;:MATH1:FFT:FREQ:END 1875;:MATH1:FFT:FREQ:STAR 0");
+    let steps: [(&str, [f64; 4]); 11] = [
+        ("", [0.0, 1875.0, 1875.0, 937.5]),
+        (":MATH1:FFT:HSC 1000", [437.5, 1437.5, 1000.0, 937.5]),
+        (":MATH1:FFT:HCEN 2000", [1500.0, 2500.0, 1000.0, 2000.0]),
+        (":MATH1:FFT:HCEN 100", [0.0, 200.0, 200.0, 100.0]),
+        (":MATH1:FFT:HSC 5", [95.0, 105.0, 10.0, 100.0]),
+        (":MATH1:FFT:FREQ:STAR 500", [95.0, 105.0, 10.0, 100.0]),
+        (":MATH1:FFT:FREQ:END 3000", [95.0, 3000.0, 2905.0, 1547.5]),
+        (":MATH1:FFT:FREQ:END 400", [95.0, 400.0, 305.0, 247.5]),
+        (":MATH1:FFT:FREQ:STAR 2995", [390.0, 400.0, 10.0, 395.0]),
+        (":MATH1:FFT:HSC 1e9", [0.0, 625e6, 625e6, 312.5e6]),
+        (":MATH1:FFT:HCEN 2e9", [624_999_990.0, 625e6, 10.0, 624_999_995.0]),
+    ];
+    for (cmd, want) in steps {
+        if !cmd.is_empty() {
+            line(&mut s, &mut ui, &cv, cmd);
+        }
+        let got: Vec<f64> =
+            line(&mut s, &mut ui, &cv, ":MATH1:FFT:FREQ:STAR?;:MATH1:FFT:FREQ:END?;:MATH1:FFT:HSC?;:MATH1:FFT:HCEN?")
+                .split(';')
+                .map(|x| x.parse().unwrap())
+                .collect();
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= 1e-6 * w.abs().max(1.0), "after {cmd:?}: {got:?}, want {want:?}");
+        }
+    }
+    assert!(line(&mut s, &mut ui, &cv, ":SYST:ERR?").starts_with("0,"), "no error, as on the stock");
+}
+
 #[test]
 fn a_math_trace_sets_operator_scale_fft_and_filter() {
     let (mut s, mut ui, cv) = session();
