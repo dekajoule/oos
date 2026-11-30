@@ -94,6 +94,8 @@ pub(super) struct Seen {
     pub rec_t: f64,
     /// smoothed time between two records (deep hardware records arrive about once per second)
     pub rec_iv: f64,
+    /// The next accepted record follows a Force request and must not affect the usual record interval.
+    pub forced: bool,
     /// timed persistence: the time since the picture last aged. It ages when the next record goes into it, by this
     /// time, not while it waits for one (#441)
     pub unaged: f64,
@@ -143,6 +145,7 @@ impl Default for Seen {
             level_changed: 0.0,
             rec_t: 0.0,
             rec_iv: 0.0,
+            forced: false,
             unaged: 0.0,
             running: false,
             view: AView::Scope,
@@ -832,8 +835,10 @@ impl Ui {
             self.grade.frames = (take.got - take.folded) as u32;
         }
         if take.got > 0 {
-            let iv = (self.now - self.seen.rec_t).min(2.0);
-            self.seen.rec_iv += 0.3 * (iv - self.seen.rec_iv);
+            if !std::mem::take(&mut self.seen.forced) {
+                let iv = (self.now - self.seen.rec_t).min(2.0);
+                self.seen.rec_iv += 0.3 * (iv - self.seen.rec_iv);
+            }
             self.seen.rec_t = self.now;
         } else if self.m.run == RunState::Run && self.now - self.seen.rec_t > wait_after {
             self.m.status = TrigStatus::Wait;
@@ -1456,5 +1461,42 @@ mod polls_tests {
         once.sort();
         once.dedup();
         assert_eq!(once.len(), listed.len(), "a poll is listed twice");
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn forced_record_preserves_interval_and_wait_deadline() {
+        let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+        ui.m.trig_mode = TrigMode::Normal;
+        ui.m.run = RunState::Run;
+        ui.seen.rec_iv = 0.1;
+        ui.seen.rec_t = 1.0;
+        ui.now = 10.0;
+        ui.force_trigger();
+        let mut take =
+            StepTake { got: 0, folded: 0, ta: 0.0, td: 0.0, renew: Renew::Keep, deep_raw: false, raw_rec: None };
+        // Empty polls between the request and the capture must retain the exclusion.
+        ui.step_rates(&take, 0.02, 1.0);
+        take.got = 1;
+        ui.step_rates(&take, 0.02, 1.0);
+        assert_eq!(ui.seen.rec_iv, 0.1);
+        assert_eq!(ui.seen.rec_t, 10.0);
+        assert_eq!(ui.counts.wfm_total, 1);
+        ui.now = 10.6;
+        take.got = 0;
+        ui.step_rates(&take, 0.02, 1.0);
+        assert_eq!(ui.m.status, TrigStatus::Wait);
+        // The next natural interval counts normally, including the existing timeout clamp.
+        ui.now = 10.8;
+        take.got = 1;
+        ui.step_rates(&take, 0.02, 1.0);
+        assert!((ui.seen.rec_iv - 0.31).abs() < 1e-12);
+        ui.now = 20.0;
+        ui.step_rates(&take, 0.02, 1.0);
+        assert!((ui.seen.rec_iv - 0.817).abs() < 1e-12);
     }
 }
