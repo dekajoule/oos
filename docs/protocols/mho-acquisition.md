@@ -961,6 +961,14 @@ do not change with the LA on (no doubling as on the DHO800/DHO900); with it on 0
 mho-dev-43 on OOS writes the rate block with the LA on and at every time base (`oos_hal::mho::la::rate_block`) and
 takes the LA's words at four times the analog spacing.
 
+**Seen on the unit** (skluehspies' MHO98, mho-dev-60, issue #491): with D0 and D1 on the probe compensation signal,
+after some changes of the time base the lines jumped between high and low with nothing on them, or D0 stayed high.
+The log showed those records with 0x12a4 = 0x8001 (the fast range) where OOS had written 0, and no new LA set-up
+before them: a new setting writes the recorded words, the rate block among them (the stock system leaves its last
+values there, above), and OOS wrote the LA's words again only when the LA rate or the thresholds changed. From
+mho-dev-62 every new setting is followed by the LA's words (deskew, thresholds, rate block). **Assumed** to be the
+cause; not yet verified on hardware.
+
 **Verified on the unit** (skluehspies' MHO98, mho-dev-41 and -42, issue #491): generator 1's 1 kHz, 1 Vpp sine on
 CH2 at 200 mV/div, about -0.5 to +0.5 V, and the counter on CH2 at 1.0000 kHz: the generator and the counter on a
 second unit.

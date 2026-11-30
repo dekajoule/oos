@@ -445,7 +445,9 @@ fn run(out: &HwShared) {
                             keep_1154 = p.fpga.iter().find(|w| w.0 == 0x1154).map_or(keep_1154, |w| w.1);
                             keep_1004 = p.fpga.iter().find(|w| w.0 == 0x1004).map(|w| w.1);
                             keep_4020 = p.fpga.iter().find(|w| w.0 == sweep::MODE_4020).map_or(keep_4020, |w| w.1);
-                            sweep_set = None;
+                            // the plan wrote the recorded sweep and LA words too (the LA's rate block 0x12a4 = 0x8001 of
+                            // the stock recording: words other than the probes' on an MHO98, mho-dev-60, issue #491)
+                            (sweep_set, la_was) = (None, None);
                             now = Now::of(&w.chans, &p, k);
                             ring = roll.then(|| roll::Ring::new(w.tdiv, now.dt));
                             status(set_text(&p, k) + if roll { ", roll" } else { "" });
