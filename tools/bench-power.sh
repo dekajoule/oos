@@ -200,9 +200,10 @@ mcu_restart() {
 
 # waiting for the start: the boot id tells a new start from the old one; the start-up check has ended when its
 # watcher (`oos-update watch`) has been seen and is gone (or after 60 s of uptime without it); then what oos-update and
-# the start-up said is printed and judged
+# the start-up said is printed and judged. Their output counts whatever their exit status (`grep -c` gives 1 for a
+# count of 0); a session that did not connect prints nothing.
 id_cmd='cat /proc/sys/kernel/random/boot_id'
-probe_cmd='cut -d. -f1 /proc/uptime; ps | grep -c "[o]os-update watch"'
+probe_cmd='cut -d. -f1 /proc/uptime; ps | grep -c "[o]os-update watch" || true'
 verdict_cmd='dmesg | grep "oos-update:" | sed "s/^.*oos-update: /oos-update: /"; cat /tmp/oos-update.notice 2>/dev/null; tail -n 1 /tmp/oos-boot.status 2>/dev/null | sed "s/^/start-up: /"'
 started() {
 	old=$1
@@ -230,7 +231,7 @@ started() {
 			fi
 			;;
 		done)
-			st=$(scope "$probe_cmd" </dev/null 2>/dev/null) || st=
+			st=$(scope "$probe_cmd" </dev/null 2>/dev/null) || :
 			set -f
 			set -- $st
 			set +f
@@ -238,7 +239,7 @@ started() {
 				[ "$2" = 0 ] || seen=1
 				if [ "$2" = 0 ] && { [ $seen = 1 ] || [ "$1" -ge 60 ]; }; then
 					echo "done  $el s"
-					said=$(scope "$verdict_cmd" </dev/null 2>/dev/null) || said=
+					said=$(scope "$verdict_cmd" </dev/null 2>/dev/null) || :
 					printf '%s\n' "$said" | sed 's/^/  /'
 					if printf '%s\n' "$said" |
 						grep -qiE 'failed|not clean|by hand|restored|rolled back|^start-up:.*abort'; then

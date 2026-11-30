@@ -72,7 +72,8 @@ case $cmd in
 		echo old
 	fi ;;
 *uptime*)
-	if [ -f "$STATE/watched" ]; then echo 40; echo 0; else : > "$STATE/watched"; echo 20; echo 1; fi ;;
+	# as `grep -c` does, the probe exits 1 when it counts no watcher
+	if [ -f "$STATE/watched" ]; then echo 40; echo 0; exit 1; else : > "$STATE/watched"; echo 20; echo 1; fi ;;
 *dmesg*)
 	if [ "${VERDICT:-good}" = good ]; then
 		echo "oos-update: build B on trial (start 1)"
