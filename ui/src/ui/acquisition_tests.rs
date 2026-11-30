@@ -1021,6 +1021,84 @@ fn average_starts_over_at_a_new_view_as_a_plain_mean() {
     assert!(same(&ui, &average(&ui.m, Some(so_far), 15..=16).0), "a new trigger level started the average over");
 }
 
+/// A flat frame of `v` volts on CH1 at 1 us/div (12.5 k points at 0.8 ns).
+fn flat_frame(seq: u64, v: f32) -> crate::board::Frame {
+    crate::board::Frame {
+        seq,
+        dt: 0.8e-9,
+        pre: 6250,
+        ch: [vec![v; 12_500], Vec::new(), Vec::new(), Vec::new()],
+        acq: (1.25e9, 12_500),
+        ..Default::default()
+    }
+}
+
+/// The software Average keeps the deposit workers out while it starts: they fold their runs at 1/count, so until the
+/// count is reached the acquisition thread queues every frame for the frame loop, which folds each at 1/k. A new view
+/// or a Clear starts over without them (#701). Breaks it catches: the workers given the view before the count (their
+/// runs were left out of the start, and Average 512 took many more records than 512 to fill), or kept out after it.
+#[test]
+fn average_keeps_the_workers_out_until_its_count() {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let tdiv = |t: f32| tscales().iter().position(|&x| (x - t).abs() < 1e-12).unwrap();
+    ui.m.tscale = tdiv(1e-6);
+    (ui.m.acq, ui.m.avg_count, ui.m.run) = (AcqMode::Average, 4, RunState::Run);
+    let pipe = crate::drawpipe::Pipe::start(0, false, crate::board::pipe::counters());
+    for k in 1..=4u64 {
+        shared.lock().unwrap().queue.push_back(flat_frame(k, k as f32));
+        ui.step(0.05);
+        ui.average_runs(&pipe);
+        assert_eq!(pipe.accepting(), k == 4, "workers after record {k} of 4");
+    }
+    // a new time base starts over: out before its first frame, back once four records are folded, the three queued
+    // ones by the frame loop
+    ui.m.tscale = tdiv(2e-6);
+    ui.average_runs(&pipe);
+    assert!(!pipe.accepting(), "workers at the start of a new view");
+    shared.lock().unwrap().queue.extend((5..=8).map(|k| flat_frame(k, 0.0)));
+    ui.step(0.05);
+    ui.average_runs(&pipe);
+    assert!(pipe.accepting(), "workers out after four records of the new view");
+    ui.clear_display();
+    ui.average_runs(&pipe);
+    assert!(!pipe.accepting(), "workers after a Clear");
+}
+
+/// Average, then another mode and Average again while stopped: the next record after RUN starts the average over
+/// (#701). Break it catches: the restart only when a record of another mode came, which blended that record into the
+/// old average at 1/k.
+#[test]
+fn average_starts_over_after_another_mode_chosen_while_stopped() {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x - 1e-6).abs() < 1e-12).unwrap();
+    (ui.m.acq, ui.m.avg_count, ui.m.run) = (AcqMode::Average, 4, RunState::Run);
+    let mid = |ui: &Ui| {
+        let c = &ui.last[0].as_ref().unwrap().ch[0];
+        c[c.len() / 2]
+    };
+    for k in 1..=2 {
+        shared.lock().unwrap().queue.push_back(flat_frame(k, 1.0));
+        ui.step(0.05);
+    }
+    assert_eq!(mid(&ui), 1.0);
+    ui.m.run = RunState::Stop;
+    ui.step(0.05);
+    for acq in [AcqMode::Normal, AcqMode::Average] {
+        ui.m.acq = acq;
+        ui.step(0.05);
+    }
+    // RUN drops what was queued before it: the first frame after it
+    ui.m.run = RunState::Run;
+    ui.step(0.05);
+    shared.lock().unwrap().queue.push_back(flat_frame(3, 0.0));
+    ui.step(0.05);
+    assert_eq!(mid(&ui), 0.0, "the first record after the mode change blended into the old average");
+}
+
 /// One channel in bands of rows on several cores, lines and dots: the same map as the whole map at once.
 #[test]
 fn fast_path_bands_draw_as_the_whole_map() {

@@ -234,6 +234,12 @@ impl Ui {
         self.sample_capture_rate();
         self.step_guards();
         let (hw_seg, final_done) = self.step_run_state();
+        // another mode, also one chosen while stopped: the next software average starts over. Before, it did only when
+        // a record of another mode came, and Average, Normal and Average again in STOP blended the next record into the
+        // old average (#701)
+        if self.m.acq != AcqMode::Average {
+            self.seen.avg = (HeldView::none(), 0);
+        }
         let persist = PERSIST[self.m.persist].1;
         self.step_refresh(dt_wall);
         let live = self.m.n_on() > 0 || self.m.la_on();
@@ -569,13 +575,7 @@ impl Ui {
     /// the frames in order.
     fn step_average_frames(&mut self, take: &mut StepTake, frames: Vec<crate::board::Frame>, t0: std::time::Instant) {
         // the deposit workers fold the other frames of the batches in runs (`drawpipe::average`)
-        let runs = match crate::drawpipe::pipe() {
-            Some(p) => {
-                p.set_view(Some(&self.m), self.ph.w, self.ph.h);
-                p.take_average()
-            }
-            None => Vec::new(),
-        };
+        let runs = crate::drawpipe::pipe().map(|p| self.average_runs(p)).unwrap_or_default();
         let n = frames.len() + runs.iter().map(|r| r.frames).sum::<usize>();
         if n > 0 && self.fold_average(frames, runs, fast_helpers()) > 0 {
             self.m.status = TrigStatus::Triggered;
@@ -587,6 +587,18 @@ impl Ui {
         if n > 0 && ms > 0.0 {
             self.fast.take = fast_take_next(self.fast.take, n, ms, self.fast_budget());
         }
+    }
+
+    /// The deposit workers' runs of the software Average, and their view for the frames to come. A run is folded at
+    /// 1/count, so while the average starts (a plain mean of its first `count` records, `avg_next`) the workers take
+    /// no batches and the acquisition thread queues every frame for this loop, which folds each at 1/k
+    /// (`fold_average`). Before, the workers' runs were left out while it started, and with fast drawing and Average
+    /// 512 it took many more records than the count to fill (#701).
+    pub(super) fn average_runs(&self, p: &crate::drawpipe::Pipe) -> Vec<crate::drawpipe::average::Run> {
+        let (view, n) = self.seen.avg;
+        let full = self.last[0].is_some() && view == HeldView::of(&self.m) && n >= self.m.avg_count.max(1);
+        p.set_view(full.then_some(&self.m), self.ph.w, self.ph.h);
+        p.take_average()
     }
 
     /// `frames` folded, oldest first, into the running average the newest record is blended with (`last`), as
@@ -630,7 +642,8 @@ impl Ui {
                 (None, None) => break,
             };
             if run_first {
-                // a run is folded at 1/count: while the average starts (1/k) its frames are left out
+                // a run is folded at 1/count: one taken while the average starts over (1/k) is left out; the workers
+                // take no batches then (`average_runs`)
                 let run = runs.next().expect("a run");
                 if *n >= count {
                     run.apply(&mut avg.ch);
@@ -789,10 +802,11 @@ impl Ui {
         }
         // the FPGA averaged the frame already: blending would average the average
         let hw_avg = rec.raw.as_ref().is_some_and(|r| r.frame.hw_avg);
+        // another mode: nothing to blend, the average starts over at its next record (`step`)
         if self.m.acq != AcqMode::Average {
-            // the next software average starts over
-            self.seen.avg = (HeldView::none(), 0);
-        } else if hw_avg {
+            return;
+        }
+        if hw_avg {
             // a whole average: a frame of the software average after it (a switch to it) is blended at 1/count
             self.seen.avg = (HeldView::of(&self.m), self.m.avg_count.max(1));
         } else if let Some(a) = self.avg_next() {
