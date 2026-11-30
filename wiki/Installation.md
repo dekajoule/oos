@@ -154,6 +154,9 @@ in a drawer: OOS only ever goes on a second card. The whole process takes about 
    On Linux (untested): `sudo umount /dev/sdX?*` instead of `diskutil`, and `/dev/sdX` instead of `/dev/rdiskM`, here
    and in step 4.
 
+   Use the whole SD card in a reader; see
+   [card target checks](https://github.com/dekajoule/oos/blob/main/docs/boot.md#medium).
+
    The tool refuses cards that do not have the stock layout. If the plan looks right, write it:
 
    ```sh
@@ -262,6 +265,3 @@ card has to come out ([Troubleshooting](https://github.com/dekajoule/oos/wiki/Tr
 Switch the scope off at the mains and wait 30 seconds between two starts of OOS.
 
 Going back to stock, for one start or for good: [[Updates and Going Back]].
-
-Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
-is accepted; regular image files remain available for host tests. Extra test keys require a regular file.

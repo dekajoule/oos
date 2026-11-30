@@ -3,6 +3,8 @@
 import contextlib
 import importlib.util
 import io
+import os
+import stat
 from pathlib import Path
 import sys
 import tempfile
@@ -20,6 +22,17 @@ class CardIdentity(unittest.TestCase):
                                               (False, False, 8, False), (False, True, 129, False),
                                               (True, False, 0, False)]:
             self.assertEqual(cardio.reader_allowed(removable, sd, size * 1024**3), allowed)
+
+    def test_linux_partition_without_reader_attributes_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            node = Path(d)
+            (node / "partition").write_text("1\n")
+            with mock.patch.object(cardio.sys, "platform", "linux"), \
+                    mock.patch.object(cardio.os, "fstat", return_value=mock.Mock(
+                        st_mode=stat.S_IFBLK, st_rdev=os.makedev(179, 1))), \
+                    mock.patch.object(cardio, "Path", return_value=node):
+                with self.assertRaisesRegex(ValueError, "target must be a whole removable or SD card"):
+                    cardio.validate(mock.Mock(), "/dev/card-partition")
 
     def test_character_device_alias_is_not_a_card_file(self):
         with tempfile.TemporaryDirectory() as d:

@@ -20,10 +20,12 @@ def validate(f, path):
         return
     if sys.platform == "linux" and stat.S_ISBLK(meta.st_mode):
         node = Path(f"/sys/dev/block/{os.major(meta.st_rdev)}:{os.minor(meta.st_rdev)}")
+        if (node / "partition").exists():
+            raise ValueError("target must be a whole removable or SD card of 1 to 128 GiB")
         sd = (node / "device/type").exists() and (node / "device/type").read_text().strip() == "SD"
         removable = (node / "removable").read_text().strip() == "1"
         size = int((node / "size").read_text()) * 512
-        if (node / "partition").exists() or not reader_allowed(removable, sd, size):
+        if not reader_allowed(removable, sd, size):
             raise ValueError("target must be a whole removable or SD card of 1 to 128 GiB")
         return
     if sys.platform == "darwin" and (stat.S_ISCHR(meta.st_mode) or stat.S_ISBLK(meta.st_mode)):

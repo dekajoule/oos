@@ -45,6 +45,9 @@ Signatures protect against damaged files, not against an attacker: the community
 
 ## Going back to stock
 
+Use the whole SD card in a reader; see
+[card target checks](https://github.com/dekajoule/oos/blob/main/docs/boot.md#medium).
+
 - **One-shot mode:** switch off and on. **System > Back to stock** says the same.
 - **Persist mode:** **System > Boot mode > One-shot**, then switch off and on. Or, with the card in a reader:
   `sudo python3 boot/switch.py stock /dev/rdiskM --execute`
@@ -54,6 +57,3 @@ Signatures protect against damaged files, not against an attacker: the community
   `sudo python3 boot/card-install.py restore /dev/rdiskM --backup OOS-rescue/recovery.bin`
 
 OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `parameter` partitions.
-
-Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
-is accepted; regular image files remain available for host tests. Extra test keys require a regular file.

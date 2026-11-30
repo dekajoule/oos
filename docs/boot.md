@@ -6,6 +6,14 @@
   `sdhci@fe330000` (eMMC controller) is enabled in the DT but not used for the system.
 - Linux sees the card as `/dev/block/mmcblk0`; a tool that works on the card should also handle `mmcblk1`.
 
+Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
+is accepted; regular image files remain available for host tests. Extra test keys require a regular file.
+
+The host installation and boot selection tools (`boot/card-install.py`, `boot/switch.py`, `boot/bcb.py`) accept
+whole removable media and built-in SD readers (Linux device type `SD`, macOS bus protocol `Secure Digital` or `SD`)
+of 1 to 128 GiB. An internal fixed disk, eMMC, partition or device outside that range is
+refused. Regular image files remain supported. Reader classification is host-tested, not yet verified on hardware.
+
 ## Card layout (Rockchip legacy "parameter" layout)
 
 Partition table: the stock PARM CMDLINE. Offsets there are relative to LBA 0x2000; the table below is absolute. Verified on
@@ -181,11 +189,3 @@ The FPGA self-checks (0x1008 bit 29, 0x1210) are part of the cold boot; the ADC 
 Time until acquisition, measured with the status file on a DHO924S: 8.1 s from the kernel's clock (Linux 3 s, calibration
 files 0.9 s, sample clock 0.4 s, AFEs 2.7 s, the rest 1.1 s). Sample clock and AFEs run during the 3 s FPGA wait; `/oos/fpga-wait`
 overrides it for trials.
-
-Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
-is accepted; regular image files remain available for host tests. Extra test keys require a regular file.
-
-The host installation and boot selection tools (`boot/card-install.py`, `boot/switch.py`, `boot/bcb.py`) accept
-whole removable media and built-in SD readers (Linux device type `SD`, macOS bus protocol `Secure Digital` or `SD`)
-of 1 to 128 GiB. An internal fixed disk, eMMC, partition or device outside that range is
-refused. Regular image files remain supported. Reader classification is host-tested, not yet verified on hardware.
