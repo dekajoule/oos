@@ -30,14 +30,16 @@ pub(super) enum How {
 }
 
 enum Job {
-    Scan,
+    /// true: in the background, the list stays as it is until the results come
+    Scan(bool),
     Join(Vec<u8>, How),
     Forget(u32),
 }
 
 pub(super) enum Report {
     Link(Link),
-    Scan(Result<Vec<Net>, String>),
+    /// a scan's results, and whether it ran in the background
+    Scan(bool, Result<Vec<Net>, String>),
     Done(Result<String, String>),
 }
 
@@ -81,6 +83,12 @@ pub(super) struct WlanUi {
     /// a scan or join is running (the text is for the status dialog)
     pub busy: Option<&'static str>,
     pub osk: Option<Osk>,
+    /// for each network of `nets`: the scans in a row it was missing from
+    misses: Vec<u8>,
+    /// a background scan runs
+    scanning: bool,
+    /// when the last scan ended or a background one started (`Ui::now`)
+    scanned_at: f64,
     service: Service<Job, Report>,
 }
 
@@ -117,19 +125,35 @@ fn with_ctrl<T>(f: impl FnOnce(&Ctrl) -> Result<T, String>) -> Result<T, String>
     f(&Ctrl::open(Path::new(wlan::CTRL)).map_err(|_| "WLAN is not ready yet".to_string())?)
 }
 
+/// A scan, read when wpa_supplicant says it is complete (CTRL-EVENT-SCAN-RESULTS): a dual-band stick takes several
+/// seconds, and results read earlier hold only the channels done so far. The whole BSS table, not SCAN_RESULTS,
+/// which ends at 4096 bytes.
 fn scan() -> Result<Vec<Net>, String> {
+    if !stick_there() {
+        return Err("No WLAN stick found".into());
+    }
+    // attached before SCAN, so its result event cannot pass unseen
+    let mut mon = wlan::Monitor::attach(Path::new(wlan::CTRL)).map_err(|_| "WLAN is not ready yet".to_string())?;
     with_ctrl(|c| {
         c.scan()?;
-        // a software scan of 13 channels takes a few seconds; the list also holds earlier results
-        std::thread::sleep(Duration::from_secs(4));
-        let mut v = c.scan_results().map_err(|e| e.to_string())?;
-        if v.is_empty() {
-            std::thread::sleep(Duration::from_secs(3));
-            v = c.scan_results().map_err(|e| e.to_string())?;
+        let until = Instant::now() + SCAN_WAIT;
+        while let Some(l) = mon.next(until) {
+            if l.starts_with("CTRL-EVENT-SCAN-RESULTS") || l.starts_with("CTRL-EVENT-SCAN-FAILED") {
+                break;
+            }
         }
-        Ok(v)
+        // not left attached and unread while the table is read: its queue would hold wpa_supplicant's messages
+        drop(mon);
+        c.bss_list().map_err(|e| e.to_string())
     })
 }
+
+/// The longest a scan may take before its results are read anyway.
+const SCAN_WAIT: Duration = Duration::from_secs(15);
+/// While the list is open it is scanned again this often (seconds).
+const RESCAN: f64 = 8.0;
+/// A network missing from this many scans in a row leaves the list.
+const MISSES: u8 = 2;
 
 fn saved_to_card(c: &Ctrl) -> Result<(), String> {
     c.save()?;
@@ -189,8 +213,8 @@ fn worker(jobs: Receiver<Job>, out: Sender<Report>) {
             return;
         }
         match jobs.recv_timeout(POLL) {
-            Ok(Job::Scan) => {
-                let _ = out.send(Report::Scan(scan()));
+            Ok(Job::Scan(quiet)) => {
+                let _ = out.send(Report::Scan(quiet, scan()));
             }
             Ok(Job::Join(ssid, how)) => {
                 let _ = out.send(Report::Done(join(&ssid, how)));
@@ -212,6 +236,10 @@ impl Ui {
         if in_menu {
             self.wlan.service.start("wlan", worker);
         }
+        // the open list stays fresh
+        if self.pick.is_some_and(|p| p.it == Item::WlanNet) && self.now - self.wlan.scanned_at > RESCAN {
+            self.wlan_rescan();
+        }
         while let Some(r) = self.wlan.service.take() {
             self.wlan_report(r);
         }
@@ -220,17 +248,23 @@ impl Ui {
     pub(super) fn wlan_report(&mut self, r: Report) {
         match r {
             Report::Link(l) => self.wlan.link = l,
-            Report::Scan(r) => {
-                self.wlan.busy = None;
+            Report::Scan(quiet, r) => {
+                if quiet {
+                    self.wlan.scanning = false;
+                } else {
+                    self.wlan.busy = None;
+                }
+                self.wlan.scanned_at = self.now;
                 match r {
                     Ok(v) => {
                         // strongest first, then "Other network"; a long list scrolls (ADR 0006)
-                        self.wlan.nets = v;
-                        if self.menu_open && self.menu == MenuId::Network {
+                        self.wlan_merge(v);
+                        if !quiet && self.menu_open && self.menu == MenuId::Network {
                             self.open_picker(Item::WlanNet);
                         }
                     }
-                    Err(e) => self.toast(&e),
+                    Err(e) if !quiet => self.toast(&e),
+                    Err(_) => {}
                 }
             }
             Report::Done(r) => {
@@ -261,11 +295,40 @@ impl Ui {
         }
     }
 
+    /// Find WLAN networks: the list found before at once, refreshed in the background; a first scan otherwise.
     pub(super) fn wlan_scan(&mut self) {
-        match self.wlan_blocked() {
-            Some(m) => self.toast(m),
-            None => self.wlan_send(Job::Scan, "Looking for networks"),
+        if let Some(m) = self.wlan_blocked() {
+            return self.toast(m);
         }
+        if self.wlan.nets.is_empty() {
+            return self.wlan_send(Job::Scan(false), "Looking for networks");
+        }
+        self.open_picker(Item::WlanNet);
+        self.wlan_rescan();
+    }
+
+    /// A scan in the background, unless one runs.
+    fn wlan_rescan(&mut self) {
+        if self.wlan.scanning || self.wlan.busy.is_some() {
+            return;
+        }
+        self.wlan.scanning = self.wlan.service.send(Job::Scan(true));
+        self.wlan.scanned_at = self.now;
+    }
+
+    /// New results into the list: a network missing from `MISSES` scans in a row leaves it, strongest first (a scan
+    /// sometimes misses an access point on a channel it passed while that one was quiet).
+    pub(super) fn wlan_merge(&mut self, v: Vec<Net>) {
+        let mut out: Vec<(Net, u8)> = v.into_iter().map(|n| (n, 0)).collect();
+        for (old, misses) in std::mem::take(&mut self.wlan.nets).into_iter().zip(std::mem::take(&mut self.wlan.misses))
+        {
+            if !out.iter().any(|(n, _)| n.ssid == old.ssid) && misses + 1 < MISSES {
+                out.push((old, misses + 1));
+            }
+        }
+        // stable: equal signals keep the order of the scan (the HAL orders them by name)
+        out.sort_by_key(|a| std::cmp::Reverse(a.0.signal));
+        (self.wlan.nets, self.wlan.misses) = out.into_iter().unzip();
     }
 
     pub(super) fn wlan_saved_id(&self, ssid: &[u8]) -> Option<u32> {
@@ -938,7 +1001,7 @@ mod tests {
         ui.wlan.link.stick = true;
         ui.open_menu(MenuId::Network);
         let nets: Vec<Net> = (0..40).map(|k| net(&format!("Net {k:02}"), Security::Psk)).collect();
-        ui.wlan_report(Report::Scan(Ok(nets)));
+        ui.wlan_report(Report::Scan(false, Ok(nets)));
         assert_eq!(ui.menu, MenuId::Pick);
         let shows = |ui: &Ui, k: usize| ui.dlg_layout().unwrap().rows[k].ctrl.w > 0;
         let bar = |ui: &Ui| ui.dlg_layout().unwrap().bar.expect("the list scrolls").0;
@@ -1165,7 +1228,7 @@ mod tests {
             net("Neu", Security::Other("WPA3")),
             net("Bekannt", Security::Psk),
         ];
-        ui.wlan_report(Report::Scan(Ok(list)));
+        ui.wlan_report(Report::Scan(false, Ok(list)));
         assert_eq!(ui.menu, MenuId::Pick);
         let o = ui.options(Item::WlanNet);
         assert_eq!(o.len(), 5);
@@ -1263,6 +1326,40 @@ mod tests {
     }
 
     /// Whatever arrives on the touch panel and the knobs, with hostile names on the list.
+    /// Scans merge: a network missing once stays, missing twice it goes; strongest first.
+    #[test]
+    fn scans_merge_and_stay_sorted() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        let n =
+            |name: &str, signal| Net { ssid: name.as_bytes().to_vec(), signal, freq: 2412, security: Security::Psk };
+        ui.wlan_merge(vec![n("A", -70), n("B", -40)]);
+        ui.wlan_merge(vec![n("C", -55), n("A", -30)]);
+        let names = |ui: &Ui| ui.wlan.nets.iter().map(|x| x.name()).collect::<Vec<_>>();
+        assert_eq!(names(&ui), ["A", "B", "C"], "B missed once: it stays");
+        ui.wlan_merge(vec![n("C", -55), n("A", -30)]);
+        assert_eq!(names(&ui), ["A", "C"], "B missed twice: it goes");
+        ui.wlan_merge(vec![]);
+        assert_eq!(names(&ui), ["A", "C"], "one empty scan empties nothing");
+    }
+
+    /// Find WLAN networks with a list found before: the list at once, a scan in the background; a background scan
+    /// opens nothing by itself.
+    #[test]
+    fn the_list_found_before_shows_at_once() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.open_menu(MenuId::Network);
+        ui.wlan.link.stick = true;
+        ui.wlan_report(Report::Scan(false, Ok(vec![net("Labor", Security::Psk), net("Gast", Security::Open)])));
+        ui.close_picker();
+        ui.wlan_scan();
+        assert_eq!(ui.pick.map(|p| p.it), Some(Item::WlanNet));
+        assert_eq!(ui.options(Item::WlanNet).len(), 3);
+        ui.close_picker();
+        ui.wlan_report(Report::Scan(true, Ok(vec![net("Neu", Security::Psk)])));
+        assert_eq!(ui.menu, MenuId::Network, "a background scan opens no list");
+        assert_eq!(ui.wlan.nets.len(), 3);
+    }
+
     #[test]
     fn random_input() {
         let mut ui = crate::ui::testkit::demo_ui();
@@ -1286,7 +1383,7 @@ mod tests {
         for i in 0..40_000 {
             if ui.wlan.osk.is_none() {
                 ui.open_menu(MenuId::Network);
-                ui.wlan_report(Report::Scan(Ok(names.clone())));
+                ui.wlan_report(Report::Scan(false, Ok(names.clone())));
                 let k = next() as usize % (names.len() + 1);
                 ui.activate(Item::PickOpt(k));
                 ui.wlan.busy = None;
@@ -1403,7 +1500,7 @@ mod tests {
         for i in 0..30 {
             many.push(net(&format!("Nachbar {}", i), Security::Psk));
         }
-        ui.wlan_report(Report::Scan(Ok(many)));
+        ui.wlan_report(Report::Scan(false, Ok(many)));
         assert_eq!(ui.options(Item::WlanNet).len(), 35, "every network and Other network, none cut off");
         let d = ui.dlg_layout().unwrap();
         assert!(d.bar.is_some_and(|(b, _)| b.needed()), "a list longer than the screen scrolls");
@@ -1414,7 +1511,7 @@ mod tests {
         );
         shot(&mut ui, "wlan-2-many.png");
         ui.close_picker();
-        ui.wlan_report(Report::Scan(Ok(list)));
+        ui.wlan_report(Report::Scan(false, Ok(list)));
         shot(&mut ui, "wlan-2-list.png");
         ui.close_picker();
         ui.wlan.osk = Some(Osk::new(OskFor::Pass(b"Labor".to_vec())));

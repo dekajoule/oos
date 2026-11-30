@@ -42,8 +42,12 @@ option `RTL8XXXU_UNTESTED`. Another driver needs its modules in `boot/build-dev-
 
 The network box at the top right, or System > Network:
 
-- **Find WLAN networks:** scans for a few seconds, then lists every name it found with its signal, the strongest first
-  (a long list scrolls). Tap one and enter the password. A saved network joins without one. **Other network** takes a hidden name, then a password (empty: open).
+- **Find WLAN networks:** lists every name found with its signal, the strongest first (a long list scrolls). The list
+  of the last scan shows at once; a new scan runs in the background and the list follows it while it is open (every
+  8 s). A scan counts only after wpa_supplicant's `CTRL-EVENT-SCAN-RESULTS`, and the GUI reads wpa_supplicant's whole
+  BSS table (`BSS FIRST`/`BSS NEXT`): `SCAN_RESULTS` ends at 4096 bytes, about a dozen networks. Scans merge: a
+  network stays until two scans in a row missed it. Tap one and enter the password. A saved network joins without
+  one. **Other network** takes a hidden name, then a password (empty: open).
 - **Forget WLAN network:** lists the saved networks, a tap removes one.
 - **WLAN details:** connection, signal, address, MAC of the stick.
 
@@ -86,6 +90,13 @@ Then every 2 s:
 in that same network. `wlan0` gets route metric 20.
 
 Logs: `/tmp/oos-wlan.log`, `/tmp/wpa_supplicant.log`. By hand: `wpa_cli -p /run/wpa_supplicant -i wlan0 status`.
+
+oos-ui reads wpa_supplicant's events on monitor sockets (`ATTACH`). wpa_supplicant sends them all from its one control
+socket, and the kernel charges an unread datagram to the sender: a monitor that is attached but not read fills that
+socket's buffer, and then no monitor gets events, and wpa_supplicant detaches them ("Detach monitor that cannot receive
+messages"). So a monitor is read from the moment it is attached and closed as soon as it is not needed. A monitor that
+stays quiet for 2 s is pinged; without a `PONG` it attaches again. Raising `net.unix.max_dgram_qlen` makes it worse,
+not better: more unread datagrams fit before the buffer is full.
 
 ## 5. Stored data
 

@@ -50,7 +50,7 @@ takes the family as `--board`, by default the one whose models match the scope's
 | `fw-sim.sh` | no; Docker | oos-firewall (an explicit list, none: this network only, the IPv4 and IPv6 prefixes on the link), `udhcpc.script` and `oos-net6` in an arm64 container with the image's busybox and nft; `oos-net6` and `oos-net6 off` on the interfaces of a second one (IPv6 on, and off on all but lo) |
 | `ssh-sim.sh` | no; Docker | `/bin/oos-ssh` and Dropbear in an arm64 container: password, key, scp, sftp and the guards |
 | `usb-sim.sh` | no; Docker, QEMU | `/bin/oos-usb` in a virtual machine with simulated disks, pulled while mounted |
-| `wlan-sim.sh` | no; Docker, QEMU | the WLAN path in a virtual machine with simulated radios and access points |
+| `wlan-sim.sh` | no; Docker, QEMU | the WLAN path on simulated radios; rebuilds the tools from the current tree before running |
 | `gel-sim.sh [do_update.sh]` | no; Docker | the USB install file through the steps of the stock update, on a file laid out like a stock card; the file's name, the stock partition table and the places of boot, recovery and backup are those of the family `OOS_BOARD` (its `etc/oos-board`) |
 | `unit-dtb-check.sh` | no; Docker | the DTB step of a unit profile (`eth.mac` as `local-mac-address`, [models.md 4.2](../docs/models.md)) |
 | `image-manifest.py IMAGE DTB INITRAMFS` | no | what an image build put into the image, one line per file, to compare two builds; the DTB is `boot/out/<OOS_IMAGE_NAME>.dtb` of the family |

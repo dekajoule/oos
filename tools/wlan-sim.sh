@@ -11,7 +11,7 @@ root=$(cd "$here/.." && pwd)
 . "$root/tools/lib/sim.sh"
 w="${TMPDIR:-/tmp}/oos-wlan-sim"
 mkdir -p "$w"
-[ -x "$root/rootfs/out/wpa_supplicant" ] || "$root/rootfs/build-wlan-tools.sh"
+"$root/rootfs/build-wlan-tools.sh"
 # the access points' hostapd, from rootfs/deps.lock (checked), built once into $w
 DEPS_LOCK="$root/rootfs/deps.lock"
 . "$root/rootfs/deps.sh"
