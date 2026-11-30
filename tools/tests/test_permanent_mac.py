@@ -1,6 +1,6 @@
 # Copyright (C) 2026 OOS contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The MAC address of eth0 is its permanent one (docs/network.md 8): the probe parameter of kernel patch 0013, compiled
+"""The MAC address of eth0 is its permanent one (docs/network.md 8): the probe parameter of kernel patch 0014, compiled
 on the host around the patch's own helper, and `oos-board ethernet`, which loads the driver with it and checks the
 address eth0 got. No network, no kernel build; needs sh and a C compiler. Example addresses only."""
 import os
