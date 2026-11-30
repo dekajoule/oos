@@ -121,7 +121,9 @@ failures also back off from 1 s up to 30 s. A successful mandatory read ends tha
 
 Optional LA, live-compression and deep-window raw re-reads report failures and retain the analog batch. LA reads stop
 after three consecutive failures until the next configuration. Timeout failures still count in `dma timeouts`.
-A segment read failure retains completed segment readings and the last shown record.
+A segment read failure retains completed segment readings, timestamps from successful plays in the failing batch
+and the last shown record. A failed STOP replay abandons its pending view and ring record so reconfiguration and
+RUN can resume after recovery.
 
 Calibration and generator changes wait during recovery and backoff: calibration owns the FPGA and AFEs, and a
 generator change disarms capture and aborts segments. Measurement side jobs and configuration wait too. STOP requests

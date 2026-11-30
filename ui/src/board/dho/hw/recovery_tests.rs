@@ -264,3 +264,74 @@ fn segment_failure_keeps_completed_readings_and_the_last_shown_record() {
     assert_eq!(g.seg.shown.as_ref().unwrap().1.seq, kept.seq);
     assert_eq!(g.queue.back().unwrap().seq, kept.seq);
 }
+
+#[test]
+fn a_failed_stop_view_allows_reconfiguration_and_run_after_recovery() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    l.pass();
+    let (s, p) = l.config.current.clone().unwrap();
+    l.stop.last_batch = Some((s.clone(), p, 0));
+    {
+        let mut g = lock(&l.out);
+        g.hold = true;
+        g.stop_view = Some((s.tdiv, 0.0));
+    }
+    let next = f.borrow().reads + 1;
+    f.borrow_mut().stall = next;
+    l.pass();
+    assert!(l.config.current.is_none());
+    assert!(lock(&l.out).stop_view.is_none());
+    let seq = l.n;
+    let configs = l.config.configs;
+    {
+        let mut g = lock(&l.out);
+        g.hold = false;
+        // Even a view republished before the UI observes recovery cannot stall the worker.
+        g.stop_view = Some((s.tdiv, 0.0));
+    }
+    for _ in 0..12 {
+        l.pass();
+    }
+    assert!(l.config.configs > configs);
+    assert!(l.n > seq, "normal acquisition resumes after abandoning the failed view");
+    let seq = l.n;
+    l.pass();
+    assert!(l.n > seq, "a stale view cannot intercept subsequent RUN passes");
+}
+
+#[test]
+fn segment_failure_keeps_stamps_completed_in_the_failing_pass() {
+    for waveform in [false, true] {
+        let _workers = crate::drawpipe::keep_out();
+        let (mut l, f) = fixture();
+        {
+            let mut g = lock(&l.out);
+            let s = g.want.as_mut().unwrap();
+            s.segments = Some(seq::Segments { n: 4, interval: 0.0 });
+            g.seg.running = true;
+            g.seg.run = 1;
+        }
+        for _ in 0..20 {
+            l.pass();
+            if lock(&l.out).seg.phase == crate::board::SegPhase::Reading {
+                break;
+            }
+        }
+        assert_eq!(lock(&l.out).seg.phase, crate::board::SegPhase::Reading);
+        let kept = lock(&l.out).frame.clone();
+        let reads = f.borrow().reads;
+        // Four single-stamp reads precede the batch waveform read.
+        f.borrow_mut().stall = reads + if waveform { 5 } else { 3 };
+        l.pass();
+        let g = lock(&l.out);
+        assert_eq!(f.borrow().reads, f.borrow().stall);
+        assert_eq!(g.seg.phase, crate::board::SegPhase::Done);
+        assert!(!g.seg.running);
+        assert_eq!(g.seg.times.len(), if waveform { 4 } else { 2 });
+        assert!(g.seg.times.iter().all(Option::is_some));
+        assert!(g.seg.times.windows(2).all(|t| t[0].unwrap() < t[1].unwrap()));
+        assert_eq!(g.seg.read, 0, "no waveform batch completed");
+        assert_eq!(g.frame.seq, kept.seq);
+    }
+}

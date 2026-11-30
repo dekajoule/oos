@@ -1946,8 +1946,8 @@ mod tests {
         let tag = seg::first_trigger(&mut bar);
         assert_eq!(tag, Some((first / LATCH_TICK_FS) as u64), "the first trigger since the clear");
         seg::stop(&mut st, &mut bar, &mut c2h, &mut clock).unwrap();
-        let sts = seg::stamps(&mut st, &s, &p, &mut bar, &mut c2h, &mut clock, 0, n).unwrap();
-        let mut tl = seg::Timeline::new(tag);
+        let (mut sts, mut tl) = (Vec::new(), seg::Timeline::new(tag));
+        seg::stamps(&mut st, &s, &p, &mut bar, &mut c2h, &mut clock, 0, n, &mut sts).unwrap();
         for (k, x) in sts.iter().enumerate() {
             let t = tl.push(*x).unwrap();
             assert!((t - k as f64 * 1e-3).abs() < 1e-12, "segment {}: {} s", k, t);

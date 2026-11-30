@@ -128,14 +128,17 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
             clock.sleep_us(5000);
             return Ok(false);
         }
-        let st = seg::stamps(state, &rs, p, bar, c2h, clock, r.next, cnt)?;
+        let mut st = Vec::with_capacity(cnt as usize);
+        let stamps = seg::stamps(state, &rs, p, bar, c2h, clock, r.next, cnt, &mut st);
         if r.next == 0 {
             // hardware check 5.3: header words 5..7 against the latch, frame by frame
             for (k, x) in st.iter().take(8).enumerate() {
                 eprintln!("oos-ui hw: segment {} latch {:?} header {:?}", k, x.latch, x.header);
             }
         }
-        let times: Vec<Option<f64>> = st.iter().map(|x| r.tl.push(*x)).collect();
+        // Keep successful timestamps even if a later stamp or the waveform transfer failed.
+        lock(out).seg.times.extend(st.iter().map(|x| r.tl.push(*x)));
+        stamps?;
         let mut frames = Vec::new();
         if r.deliver {
             seg::read(state, &rs, p, bar, c2h, dma, clock, r.next, cnt)?;
@@ -151,7 +154,6 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
         }
         r.next += cnt;
         let mut g = lock(out);
-        g.seg.times.extend(times);
         g.seg.read = r.next;
         if let Some(f) = frames.last() {
             g.frame = f.clone();
