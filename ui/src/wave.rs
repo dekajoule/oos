@@ -559,8 +559,12 @@ impl Source {
     }
 
     /// Applied acquisition depth, or the model preview before hardware accepts a frame.
+    /// Returns None in Roll and Scan, even while the last accepted frame is still a fixed acquisition.
     /// A streaming frame has no applied acquisition depth; its buffer length is only a display window.
     pub fn applied_depth(&self, m: &Model) -> Option<u64> {
+        if board().slow_mode(m) != crate::board::Slow::Off {
+            return None;
+        }
         if let Source::Hw { shared, .. } = self {
             let g = hw(shared);
             if g.frame.seq > 0 {

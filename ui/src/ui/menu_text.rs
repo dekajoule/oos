@@ -723,6 +723,33 @@ mod depth_tests {
     }
 
     #[test]
+    fn memory_value_keeps_record_depth_when_request_changes_while_stopped() {
+        let shared: crate::board::HwShared = Default::default();
+        shared.lock().unwrap().frame = crate::board::Frame { seq: 1, acq: (1e6, 42_000_000), ..Default::default() };
+        let mut ui = Ui::new(Source::Hw { shared, seen: 0 });
+        ui.select_option(Item::AcqDepth, "125M");
+        ui.m.run = RunState::Stop;
+        ui.select_option(Item::AcqDepth, "50M");
+        assert_eq!(ui.value_shown(Item::AcqDepth), "50M -> 42M");
+        assert_eq!(ui.value(Item::AcqDepth), "50M");
+        assert_eq!(ui.m.run, RunState::Stop);
+    }
+
+    #[test]
+    fn memory_value_ignores_stale_fixed_frame_when_entering_roll_or_scan() {
+        let shared: crate::board::HwShared = Default::default();
+        shared.lock().unwrap().frame = crate::board::Frame { seq: 1, acq: (1e6, 42_000_000), ..Default::default() };
+        let mut ui = Ui::new(Source::Hw { shared, seen: 0 });
+        ui.select_option(Item::AcqDepth, "125M");
+        assert_eq!(ui.value_shown(Item::AcqDepth), "125M -> 42M");
+        ui.m.tscale = tscales().iter().position(|&t| t == 0.2).unwrap();
+        for roll in [true, false] {
+            ui.m.auto_roll = roll;
+            assert_eq!(ui.value_shown(Item::AcqDepth), "125M");
+        }
+    }
+
+    #[test]
     fn memory_value_does_not_treat_roll_or_scan_buffers_as_applied_depth() {
         let shared: crate::board::HwShared = Default::default();
         let mut frame = crate::board::Frame { seq: 1, dt: 20e-6, acq: (0.0, 0), ..Default::default() };

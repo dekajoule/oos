@@ -67,7 +67,13 @@ channel keys act when they are let go.
 
 Tap the sample rate at the top for **Acquire**. The rate itself follows the time base and the memory depth: slower time base or less memory, lower rate. The top rate is 1.25 GSa/s with one channel, 625 MSa/s with two, 312.5 MSa/s with three or four.
 
-With a fixed memory depth, **Memory** shows the requested depth and a smaller applied depth when they differ, for example `125M -> 62.5M`; the applied depth is that of the record on screen, so after a change it follows with the next record. OOS also acquires a hidden trigger channel, so it takes memory too. The row names it when the shown channels alone would fit the request and its limit matches the applied depth. The picker keeps the requested choice. Roll and Scan stream buffers do not indicate an applied depth, so the row keeps the requested depth. Before an accepted frame, the preview includes the trigger channels as well as the shown channels.
+With a fixed memory depth, **Memory** shows the requested depth and a smaller applied depth when they differ, for
+example `125M -> 62.5M`; the applied depth is that of the record on screen, so after a change it follows with the next
+record. OOS also acquires a hidden trigger channel, so it takes memory too
+([trigger source acquisition](https://github.com/dekajoule/oos/blob/main/docs/protocols/trigger.md#24-trigger-source-must-be-acquired)).
+The row names it when the shown channels alone would fit the request and its limit matches the applied depth. The
+picker keeps the requested choice. In Roll and Scan the row shows the requested depth. Before an accepted frame, the
+preview includes the trigger channels as well as the shown channels.
 
 ## Auto
 
