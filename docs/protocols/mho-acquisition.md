@@ -596,7 +596,13 @@ kept inside it cannot reach a screen further away than half of it. From mho-dev-
 further than four divisions from the trigger takes a record of the screen's ten divisions doubled until it spans twice
 the position and two divisions (the DHO800/DHO900's `delay_depth`), at the recorded setting's rate as a fixed depth
 takes it (at most 1 M points, the rate lower beyond). Its depth changes only at a doubling, so turning the knob sets
-the board again at a few places only. Not yet verified on hardware. The words are **assumed** to mean on the MHO900 what
+the board again at a few places only. **Seen on the unit** (an MHO98, mho-dev-63, issue #491): with depth Auto the
+deeper record filled the screen at -1.6 ms, at the recorded Auto setting's rate (its records hold 10 000 points: 40 000
+points at 10 MSa/s for 100 us/div); a fixed depth stays as set. At +1.6 ms, at 200 and 100 us/div (2 000 of 20 000 and
+4 000 of 40 000 points before the trigger) the board triggered, but in every frame the edge lay far from the trigger
+point and the frame was dropped; at 500 and 20 us/div, and with a fixed 100k at 200 us/div, the same position worked.
+The cause is not known. From mho-dev-64 the log says where the edge lay in the dropped frames, and the points before
+and after the trigger at each position. The words are **assumed** to mean on the MHO900 what
 they mean on the DHO800/DHO900. Frames are volts at the probe tip (the screen's probe ratio).
 
 **Seen on the unit** (hp197's MHO98, mho-dev-21, issue #4): the keys set the board on CH1 (the snapshot was CH2):

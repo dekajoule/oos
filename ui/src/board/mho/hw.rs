@@ -227,10 +227,11 @@ fn set_text(p: &Plan, k: u32) -> String {
     let chans: Vec<String> =
         (0..4).filter(|&c| p.scales[c] > 0.0).map(|c| format!("CH{} at {} V/div", c + 1, p.scales[c])).collect();
     format!(
-        "MHO900: {}, {} s/div, {:.3e} Sa/s (recorded settings{})",
+        "MHO900: {}, {} s/div, {:.3e} Sa/s, {} points (recorded settings{})",
         chans.join(", "),
         p.tdiv,
         p.srate / k as f64,
+        p.depth / k,
         how
     )
 }
@@ -265,6 +266,14 @@ fn plan_for(st: &Settings, w: &super::Want, fast: bool, roll: bool) -> Result<(P
         eprintln!("oos-ui mho: peak detect: the board runs at its highest rate here, nothing to detect over");
     }
     Ok((p, k))
+}
+
+/// The horizontal position on its own: only the two words (`Now::position`), between the pulses of the pre-processing
+/// reset (`apply`); the log says the points before and after the trigger.
+fn set_position(bar: &mut Bar1, s1000: u32, words: [(u32, u32); 2], delay: f64) {
+    let (set, clear) = ((0x1000, s1000 | 0x20), (0x1000, s1000 & !0x20));
+    bar.apply(&[set, clear, words[0], words[1], set, clear]);
+    eprintln!("oos-ui mho: position {} s: {} points before the trigger, {} after", delay, words[0].1, words[1].1);
 }
 
 /// The points before the trigger for horizontal position `delay` (s, the screen's centre after the trigger) in a
@@ -480,10 +489,8 @@ fn run(out: &HwShared) {
                 }
                 applied = Some(w.clone());
             }
-            // the horizontal position on its own: only the two words, between the pre-processing resets (`apply`)
             if let Some(words) = now.position(w.delay, ring.is_some()) {
-                let (set, clear) = ((0x1000, sh.s1000 | 0x20), (0x1000, sh.s1000 & !0x20));
-                bar.apply(&[set, clear, words[0], words[1], set, clear]);
+                set_position(&mut bar, sh.s1000, words, w.delay);
                 settle = SETTLE;
             }
             if let Some(c) = now.trigger_on(w.trig.ch) {
@@ -872,9 +879,12 @@ struct EdgeLog {
     missing: u32,
     /// frames without the set slope's edge but with the other one within 4 points of the trigger point
     other: u32,
-    /// frames dropped with the edge far from the trigger point, and of them those with the other slope's edge at it
-    far: u32,
+    /// where the edge lay in the frames dropped with it far from the trigger point, and of them those with the other
+    /// slope's edge at it
+    far: Vec<i64>,
     far_other: u32,
+    /// the last frame's points and its trigger point
+    at: (usize, usize),
 }
 
 /// How far the edge may lie from the trigger point: 1 % of the frame, at least 16 points.
@@ -893,7 +903,7 @@ impl EdgeLog {
         let mut show = true;
         match e {
             Some(i) if i.abs_diff(f.pre) > far(f.ch[ch].len()) => {
-                self.far += 1;
+                self.far.push(i as i64 - f.pre as i64);
                 let o = edge_near(&f.ch[ch], f.pre, t.level as f32, h, flip);
                 self.far_other += o.is_some_and(|j| j.abs_diff(f.pre) <= 4) as u32;
                 show = false;
@@ -908,14 +918,18 @@ impl EdgeLog {
                 self.other += o.is_some_and(|i| i.abs_diff(f.pre) <= 4) as u32;
             }
         }
+        self.at = (f.ch[ch].len(), f.pre);
         if seq % 50 == 49 {
             self.offsets.sort_unstable();
+            self.far.sort_unstable();
             let at = |k: usize| self.offsets.get(k).copied().unwrap_or(0);
-            let n = self.offsets.len();
+            let far_at = |k: usize| self.far.get(k).copied().unwrap_or(0);
+            let (n, m) = (self.offsets.len(), self.far.len());
             eprintln!(
                 "oos-ui mho: edge against the trigger point, last 50 frames: {} found (min {}, median {}, max {} \
                  samples of {:.3e} s), {} without ({} of them with the other slope's edge at the trigger point), {} \
-                 dropped with the edge far from it ({} with the other slope's edge at it)",
+                 dropped with the edge far from it (min {}, median {}, max {}; {} with the other slope's edge at it), \
+                 frames of {} points with the trigger point at {}",
                 n,
                 at(0),
                 at(n / 2),
@@ -923,8 +937,13 @@ impl EdgeLog {
                 f.dt,
                 self.missing,
                 self.other,
-                self.far,
-                self.far_other
+                m,
+                far_at(0),
+                far_at(m / 2),
+                far_at(m.saturating_sub(1)),
+                self.far_other,
+                self.at.0,
+                self.at.1
             );
             *self = EdgeLog::default();
         }
