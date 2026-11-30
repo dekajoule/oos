@@ -5,7 +5,8 @@
 - Category: code
 
 Supersedes ADR 0081. Extends ADR 0083. Builds on ADR 0059 and keeps ADR 0074 (ADR 0074 and ADR 0081 are still
-proposed). Measurements, current thinking and the migration are in [draw-pipeline-plan.md](../../draw-pipeline-plan.md).
+proposed). When this record is accepted, ADR 0081 becomes "superseded by ADR 0088". Measurements, current thinking
+and the migration are in [draw-pipeline-plan.md](../../draw-pipeline-plan.md).
 
 ## Context
 
@@ -68,6 +69,8 @@ asked that the successor of ADR 0081 and the data-oriented design be sections of
     and fails when a change outgrows it; sizes and alignments are checked at compile time. The stage counters of
     decision 7 report p50 and p99, because a layout that is fast on average but spills now and then shows as a
     stutter.
+
+Pipeline and FPGA changes report the benchmark suite against the recorded baselines; blind time is its headline number.
 
 ### Invariants, each checkable
 
