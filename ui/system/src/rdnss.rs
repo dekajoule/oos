@@ -106,11 +106,10 @@ impl Servers {
     }
 }
 
-/// The text of `RESOLV`: the lines of the IPv4 lease first, then `servers`. The lease's lines are those of `lease`
-/// (the text of `LEASE`) when there is one, else the lines of `old`, the text of `RESOLV`, without its IPv6 servers.
-pub fn resolv(old: &str, lease: Option<&str>, servers: &[String]) -> String {
+/// The text of `RESOLV`: the lines of the IPv4 `lease` first, without its IPv6 servers, then `servers`.
+pub fn resolv(lease: &str, servers: &[String]) -> String {
     let mut out = String::new();
-    for l in lease.unwrap_or(old).lines().filter(|l| !is_v6_server(l)) {
+    for l in lease.lines().filter(|l| !is_v6_server(l)) {
         out.push_str(l);
         out.push('\n');
     }
@@ -241,7 +240,7 @@ impl Listener {
             .live(now, |i| ifs.get_or_init(crate::ifaddrs::list).iter().find(|e| e.index == i).map(|e| e.name.clone()));
         let old = std::fs::read_to_string(&self.resolv).unwrap_or_default();
         let lease = leases(&self.lease);
-        let new = resolv(&old, Some(&lease), &servers);
+        let new = resolv(&lease, &servers);
         if new == old {
             return;
         }
@@ -360,23 +359,22 @@ mod tests {
     // Break it catches: the IPv4 lease's servers or other lines lost, old IPv6 servers kept, the order turned round.
     #[test]
     fn resolv_keeps_the_ipv4_lines_first_and_replaces_the_ipv6_ones() {
-        let old = "nameserver 192.0.2.53\nsearch lan\nnameserver 2001:db8::99\nnameserver 192.0.2.54\n";
+        let lease = "nameserver 192.0.2.53\nsearch lan\nnameserver 2001:db8::99\nnameserver 192.0.2.54\n";
         let want = "nameserver 192.0.2.53\nsearch lan\nnameserver 192.0.2.54\nnameserver 2001:db8::53\n";
-        assert_eq!(resolv(old, None, &["2001:db8::53".to_string()]), want);
-        assert_eq!(resolv(want, None, &["2001:db8::53".to_string()]), want, "unchanged: nothing to write");
-        assert_eq!(resolv(old, None, &[]), "nameserver 192.0.2.53\nsearch lan\nnameserver 192.0.2.54\n");
-        assert_eq!(resolv("", None, &["fe80::1%eth0".to_string()]), "nameserver fe80::1%eth0\n");
+        assert_eq!(resolv(lease, &["2001:db8::53".to_string()]), want);
+        assert_eq!(resolv(want, &["2001:db8::53".to_string()]), want, "unchanged: nothing to write");
+        assert_eq!(resolv(lease, &[]), "nameserver 192.0.2.53\nsearch lan\nnameserver 192.0.2.54\n");
+        assert_eq!(resolv("", &["fe80::1%eth0".to_string()]), "nameserver fe80::1%eth0\n");
     }
 
     // Break it catches: a poll that wrote the file from an old read while the DHCP script wrote a newer lease (the
     // two writes crossed) keeping the stale IPv4 servers for good.
     #[test]
     fn the_lease_file_puts_back_what_a_crossed_write_lost() {
-        let stale = "nameserver 192.0.2.53\nnameserver 2001:db8::53\n";
         let lease = "nameserver 192.0.2.54\n";
         let six = ["2001:db8::53".to_string()];
-        assert_eq!(resolv(stale, Some(lease), &six), "nameserver 192.0.2.54\nnameserver 2001:db8::53\n");
-        assert_eq!(resolv("", Some(lease), &[]), lease, "a file the lease lost comes back whole");
+        assert_eq!(resolv(lease, &six), "nameserver 192.0.2.54\nnameserver 2001:db8::53\n");
+        assert_eq!(resolv(lease, &[]), lease, "a file the lease lost comes back whole");
     }
 
     #[test]
@@ -394,8 +392,7 @@ mod tests {
         std::fs::remove_file(eth).unwrap();
         assert_eq!(leases(&prefix), "nameserver 192.0.2.54\n");
         std::fs::remove_file(wlan).unwrap();
-        let stale = "nameserver 192.0.2.53\n";
-        assert_eq!(resolv(stale, Some(&leases(&prefix)), &[]), "");
+        assert_eq!(resolv(&leases(&prefix), &[]), "");
     }
 
     // Break it catches: expired servers counted against MAX, so a full list drops the servers that replace them.
