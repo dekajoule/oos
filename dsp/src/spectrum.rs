@@ -12,8 +12,8 @@ use crate::math::{fft, Window};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 
-/// Equivalent noise bandwidth of a window in FFT bins (N Σw² / (Σw)²): Rect 1.000, Hann 1.500, Hamming 1.363,
-/// Blackman 1.727, Flattop 3.770. RBW (Hz) = ENBW × fs / window length.
+/// Asymptotic ENBW for choosing a window length: Rect 1.000, Hann 1.500, Hamming 1.363,
+/// Blackman 1.727, Flattop 3.770. Reported RBW uses the finite window instead.
 pub fn enbw(w: Window) -> f64 {
     match w {
         Window::Rect => 1.0,
@@ -163,6 +163,8 @@ pub struct Avg {
     win_of: Option<(Window, usize, usize)>,
     win: Vec<f64>,
     lobe_pow: Vec<f64>,
+    wsum: f64,
+    enbw: f64,
 }
 
 impl Avg {
@@ -181,8 +183,11 @@ impl Avg {
 /// bins, and the trace mode combines the result with `state`. The lines are searched at FFT resolution in Normal, on
 /// the processed trace in the other trace modes.
 pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spectrum {
-    let mut x: Vec<f32> = v.iter().filter(|x| x.is_finite()).take(MAX_SAMPLES).copied().collect();
-    if x.len() < 16 || !(dt > 0.0) || !dt.is_finite() {
+    // padding at the ends is left out; a gap inside rejects the record and restarts the averaging
+    let span = crate::math::finite_span(v).filter(|_| dt > 0.0 && dt.is_finite());
+    let mut x: Vec<f32> = span.unwrap_or_default().iter().take(MAX_SAMPLES).copied().collect();
+    if x.len() < 16 {
+        *state = None;
         return Spectrum { ref_level_dbv: s.ref_level_dbv, ..Default::default() };
     }
     let fs0 = 1.0 / dt;
@@ -210,7 +215,6 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
     let l = ((e * fs / rbw_req).round().min(1e9) as usize).clamp(16, m.min(MAX_WINDOW));
     // where the record sets the window, a record that varies by a sample must not restart the averaging
     let l = if l == m && l >= 256 { l / 64 * 64 } else { l };
-    let rbw = e * fs / l as f64;
     let n0 = l.next_power_of_two();
     let mut n = n0;
     while fs / n as f64 > ddf / 4.0 && n < 8 * n0 && n < MAX_FFT {
@@ -224,6 +228,8 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
     if st.win_of != Some((s.window, l, n)) {
         st.win = (0..l).map(|i| s.window.w(i, l)).collect();
         st.win_of = Some((s.window, l, n));
+        st.wsum = st.win.iter().sum();
+        st.enbw = l as f64 * st.win.iter().map(|w| w * w).sum::<f64>() / st.wsum.powi(2);
         let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
         re[..l].copy_from_slice(&st.win);
         fft(&mut re, &mut im);
@@ -231,7 +237,8 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
         st.lobe_pow = (0..=bins).map(|j| re[j] * re[j] + im[j] * im[j]).collect();
     }
     let w = &st.win;
-    let wsum: f64 = w.iter().sum();
+    let wsum = st.wsum;
+    let rbw = st.enbw * fs / l as f64;
     // the mean goes before the window: no DC skirt over the low lines. The trace gets DC back further down.
     let mean = x.iter().map(|&v| v as f64).sum::<f64>() / m as f64;
     let mut pow = vec![0.0f64; n / 2 + 1];
@@ -246,7 +253,7 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
         fft(&mut re, &mut im);
         for (j, p) in pow.iter_mut().enumerate() {
             let a = (re[j] * re[j] + im[j] * im[j]) / (wsum * wsum);
-            *p += if j == 0 { a } else { 2.0 * a };
+            *p += if j == 0 || j == n / 2 { a } else { 2.0 * a };
         }
     }
     pow.iter_mut().for_each(|p| *p /= nseg as f64);
@@ -264,7 +271,7 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
         find_lines(&pow[k0..=k1.max(k0)], k0 as f64 * df, df, 0.0, s.window, fs / l as f64)
     });
     for (j, a) in st.lobe_pow.iter().enumerate() {
-        pow[j] += mean * mean * a / (wsum * wsum) * if j == 0 { 1.0 } else { 2.0 };
+        pow[j] += mean * mean * a / (wsum * wsum) * if j == 0 || j == n / 2 { 1.0 } else { 2.0 };
     }
     // detector: FFT bins -> display bins
     let interp = |f: f64| {
@@ -710,8 +717,9 @@ fn cos_sum(a: &[f64], i: usize, m: usize) -> f64 {
 /// so noise alone has none; a frequency given is taken as it is. A record needs four periods or more: below that the
 /// fundamental lies in the bins left to DC.
 pub fn distortion(v: &[f32], dt: f64, fundamental: Option<f64>, harmonics: usize) -> Option<Distortion> {
-    let x: Vec<f64> = v.iter().filter(|x| x.is_finite()).map(|&x| x as f64).collect();
-    if x.len() < 64 || !(dt > 0.0) {
+    let v = crate::math::finite_span(v).filter(|_| dt > 0.0 && dt.is_finite())?;
+    let x: Vec<f64> = v.iter().map(|&x| x as f64).collect();
+    if x.len() < 64 {
         return None;
     }
     // the periods in the record: from the frequency given when it lies below Nyquist (where `distortion_with` uses
@@ -752,8 +760,9 @@ fn distortion_with(
     }
     fft(&mut re, &mut im);
     let nb = n / 2 + 1;
-    let p: Vec<f64> =
-        (0..nb).map(|k| (re[k] * re[k] + im[k] * im[k]) / (ws * ws) * if k == 0 { 1.0 } else { 2.0 }).collect();
+    let p: Vec<f64> = (0..nb)
+        .map(|k| (re[k] * re[k] + im[k] * im[k]) / (ws * ws) * if k == 0 || k == n / 2 { 1.0 } else { 2.0 })
+        .collect();
     let e = n as f64 * ws2 / (ws * ws);
     let fs = 1.0 / dt;
     let df = fs / n as f64;

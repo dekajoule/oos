@@ -198,3 +198,16 @@ or C-PHY link throughput. The current serial SSC phase model removes its DC
 component, so a local estimated rate can exceed the preset nominal value even
 with DOWN selected. The PCIe-named presets are shaped NRZ test signals, not
 standards-compliant PCIe traffic or compliance generators.
+
+## FFT amplitude and sample validity
+
+FFT amplitudes use coherent window gain. Interior positive-frequency bins have twice the two-sided power; DC and
+Nyquist have their two-sided power, so alternating +1/-1 V reads 1 V RMS (0 dBV). RBW uses the finite window's
+`N sum(w²) / sum(w)²`, cached with its weights; a 16-sample Hann window has ENBW 1.600 bins.
+Math FFT, spectrum and distortion leave out non-finite padding at the ends of a record and reject a record with a
+non-finite sample between finite ones. Removing such a gap would change sample times and shift spectral lines. These definitions are host-tested, not yet verified on hardware.
+
+The analyser removes the record mean before searching AC lines, then adds its squared window response for display.
+DC at zero has its ordinary mean-square value; its positive-frequency skirt has the interior one-sided weight.
+A padded skirt can exceed the DC level and is not a separate physical AC line. Normal line search excludes that
+synthetic skirt; averaging and hold searches suppress it as the DC window lobe.
