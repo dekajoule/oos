@@ -18,7 +18,8 @@ if [ -x /bin/oos-update ]; then
 	if [ "$?" = 10 ]; then
 		# The install was read back and OOS armed. Only the warm start runs acquisition and judges the trial.
 		/bin/oos-data-close close >> /tmp/oos-update.log 2>&1
-		reboot >> /tmp/oos-update.log 2>&1 || \
+		# rcS ends here, before the network: a restart that fails is tried once more without the orderly stop
+		reboot >> /tmp/oos-update.log 2>&1 || reboot -f >> /tmp/oos-update.log 2>&1 || \
 			echo "oos: warm restart failed; acquisition stays off" >> /tmp/oos-update.log
 		exit 0
 	fi
