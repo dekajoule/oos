@@ -330,5 +330,9 @@ write recovery, read back, record trial zero and arm OOS. The warm restart still
 
 The state retains `kexec-payload` for diagnosis and records `staged` separately from `previous`. Slot ownership is
 saved before the first stage write; a cut write can be retried even if its image header is torn. A failed stage or
-load never promotes the candidate to rollback. A cut while saving rollback leaves recovery untouched. Stock remains bootable throughout.
+load never promotes the candidate to rollback. After an interrupted completion, an ordinary start checks actual
+recovery bytes before counting the trial: a complete image stays on trial; an incomplete write is restored from the
+verified previous image. That holds while recovery itself was not written: a recovery cut in the middle of its write
+cannot start OOS, so the loader starts stock (`KRNL` was set before the write) and nothing here runs. A cut while
+saving rollback leaves recovery untouched. Stock remains bootable throughout.
 See [ADR 0094](adr/system/0094-stage-kexec-candidates-in-the-rollback-slot.md).

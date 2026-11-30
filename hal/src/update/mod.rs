@@ -602,9 +602,19 @@ pub fn rollback(
     execute: bool,
     expect: Option<[u8; 32]>,
 ) -> Result<Report, String> {
+    let _l = if execute { Some(lock(state_path)?) } else { None };
+    rollback_locked(card, state_path, reason, execute, expect)
+}
+
+fn rollback_locked(
+    card: &mut Card,
+    state_path: &Path,
+    reason: &str,
+    execute: bool,
+    expect: Option<[u8; 32]>,
+) -> Result<Report, String> {
     let mut r = Report::default();
     card.check_layout()?;
-    let _l = if execute { Some(lock(state_path)?) } else { None };
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
     if let Some(x) = expect {
         if st.current.as_ref().map(|c| c.sha256) != Some(x) {

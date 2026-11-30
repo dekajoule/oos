@@ -20,6 +20,11 @@ fn ready(name: &str) -> Fake {
     f
 }
 
+/// `reconcile` on the fake card.
+fn reconciled(f: &Fake) -> Report {
+    slot::reconcile(&f.state(), || Ok(f.card())).unwrap()
+}
+
 fn receive(f: &Fake, package: &[u8]) -> Result<Report, String> {
     slot::install(&mut f.card(), &f.state(), header(package), KX_BUILD, &[pk()], &RUN)
 }
@@ -151,6 +156,51 @@ fn receiver_checks_its_own_key_target_build_header_and_card_hash() {
 }
 
 #[test]
+fn cut_rollback_copy_retries_but_cut_recovery_reconciles_to_previous() {
+    for region in [Region::Slot, Region::Recovery] {
+        let f = ready(if region == Region::Slot { "slot-cut-keep" } else { "slot-cut-recovery" });
+        let package = candidate();
+        stage(&f, &package, Some(&tree(7)), None).unwrap();
+        let mut card = f.card();
+        card.cut = Some(region);
+        assert!(slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN)
+            .unwrap_err()
+            .contains("power cut"));
+        if region == Region::Slot {
+            assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+            assert!(f.st().slot_owned && f.st().previous.is_none());
+            kexec_missed(&f.state(), false).unwrap();
+            stage(&f, &package, Some(&tree(7)), None).unwrap();
+            assert!(receive(&f, &package).unwrap().written);
+        } else {
+            assert_eq!(f.st().trial, Some(0));
+            assert_eq!(&f.magic(), b"KRNL");
+            assert!(reconciled(&f).written);
+            assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+            assert!(f.st().trial.is_none() && f.st().kexec.is_none());
+        }
+    }
+}
+
+#[test]
+fn completed_recovery_with_pending_mark_remains_an_unstarted_trial() {
+    let f = ready("slot-reconcile-complete");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    receive(&f, &package).unwrap();
+    // Simulate loss after successful write/read-back but before the completion state was synced.
+    let mut st = f.st();
+    st.kexec = Some(KX_BUILD.into());
+    st.save(&f.state()).unwrap();
+    let r = reconciled(&f);
+    assert!(!r.written && !r.lines.is_empty());
+    assert_eq!(f.st().trial, Some(0));
+    assert!(kexec_missed(&f.state(), false).unwrap().is_none());
+    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
+    assert!(reconciled(&f).lines.is_empty());
+}
+
+#[test]
 fn capability_and_command_line_cannot_fall_back_to_the_wrong_receiver() {
     let package = candidate();
     let mut m = pkg::verify_header(&package, &[pk()]).unwrap().manifest;
@@ -201,4 +251,45 @@ fn staged_changed_tree_keeps_the_loader_adjustments() {
     assert_eq!(f.st().kexec_payload, Some(start.kernel.len() + start.initrd.len() + start.tree.unwrap().len()));
     receive(&f, &package).unwrap();
     assert_eq!(kexec::parts(&f.region(Region::Recovery)).unwrap().2, new);
+}
+
+#[test]
+fn reconciliation_failure_keeps_pending_evidence_and_never_arms_damaged_recovery() {
+    let f = ready("slot-reconcile-refusal");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let mut card = f.card();
+    card.cut = Some(Region::Recovery);
+    assert!(slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).is_err());
+    f.poke(SLOT_LBA + 5, b"bad rollback");
+    assert!(slot::reconcile(&f.state(), || Ok(f.card())).is_err());
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
+    assert_eq!(f.st().trial, Some(0));
+    assert_eq!(&f.magic(), b"KRNL");
+}
+
+// Break it catches: a state that cannot be read taken for an unrestored recovery. `oos-update boot` then returned
+// before counting the start, and a build on trial was never counted or rolled back.
+#[test]
+fn an_unreadable_state_is_an_error_not_an_unrestored_recovery() {
+    let f = ready("slot-reconcile-state");
+    std::fs::remove_file(f.state()).unwrap_or_default();
+    std::fs::create_dir_all(f.state()).unwrap();
+    assert!(slot::reconcile(&f.state(), || panic!("the card is opened only for a pending install")).is_err());
+}
+
+// Break it catches: the card opened on every ordinary start. Opening it can fail (`open_card` ends the program), and
+// then the start is never counted: a bad build is never rolled back by itself.
+#[test]
+fn the_card_is_opened_only_for_a_pending_kexec_install() {
+    let f = ready("slot-reconcile-idle");
+    assert!(slot::reconcile(&f.state(), || panic!("nothing is pending")).unwrap().lines.is_empty());
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    receive(&f, &package).unwrap();
+    let mut st = f.st();
+    st.kexec = Some(KX_BUILD.into());
+    st.save(&f.state()).unwrap();
+    assert!(slot::reconcile(&f.state(), || Err("no card".into())).unwrap_err().contains("no card"));
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "a failed reconciliation keeps the mark");
 }
