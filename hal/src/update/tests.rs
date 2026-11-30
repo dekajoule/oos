@@ -919,14 +919,20 @@ fn kexec_stage_writes_nothing_to_the_card() {
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
     assert_eq!(f.st().trial, None);
 
-    // the started image installs itself: on trial, this start counted, the mark gone
+    // rcS disarms OOS first, then the install kernel writes the image without counting or confirming a trial.
+    f.card().disarm_oos().unwrap();
     let r = install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap();
     assert!(r.written);
     assert_eq!(f.st().kexec, None);
-    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
+    assert_eq!(f.st().trial, Some(0));
     assert_eq!(&f.magic(), b"OOSK");
     assert_eq!(f.region(Region::Recovery), img);
     assert_eq!(f.region(Region::Slot), bootimg_dt(1, 7), "the previous build is the rollback image");
+    // The automatic warm restart enters the ordinary one-shot trial; another unconfirmed start still rolls back.
+    f.card().disarm_oos().unwrap();
+    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
+    assert_eq!(&f.magic(), b"KRNL");
+    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Rollback);
 }
 
 #[test]
