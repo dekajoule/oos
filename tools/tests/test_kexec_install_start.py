@@ -52,7 +52,8 @@ class KexecInstallStart(unittest.TestCase):
             board = d / "oos-board"
             board.write_text(source.replace("/bin/oos-fpgad", str(fpgad)).replace("/etc/oos-autoacq", str(auto)))
             env = dict(os.environ, OOS_PROC=str(d), CALLS=str(calls))
-            for word in ("oos.kexec=install", "oos.kexec=install,force,downgrade"):
+            for word in ("oos.kexec=install", "oos.kexec=install,force,downgrade",
+                         "oos.kexec=install,staged", "oos.kexec=install,staged,force,downgrade"):
                 (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
                 for command in ("early", "bring-up", "has-hardware", "ui-args"):
                     r = subprocess.run(["sh", str(board), command, "status"], env=env,

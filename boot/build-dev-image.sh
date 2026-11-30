@@ -117,6 +117,8 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
 	cp /ui/oos-ui $r/bin/oos-ui
 	cp /fpgad/oos-fpgad $r/bin/oos-fpgad
 	cp /fpgad/oos-update $r/bin/oos-update
+	# Ask this exact receiver, rather than the host packer, which keys it trusts for staged installs.
+	/fpgad/oos-update staged-keys > $r/etc/oos-staged-keys
 	cp /wlan/wpa_supplicant /wlan/wpa_cli /wlan/e2fsck /wlan/kexec $r/bin/
 	cp /wlan/dbus-daemon /wlan/bluetoothd /wlan/btmon $r/bin/
 	if [ -s /wlan/ssh-seed/authorized_keys ]; then

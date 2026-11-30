@@ -156,7 +156,9 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 4. **oos-ui** with `--hw --afe --start-up /tmp/oos-boot.status`: the start-up screen (`ui/src/ui/startup.rs`; logo or
    `/oos/splash.ppm`, checklist with times) while its hardware thread waits for the `end` line. No demo signals and
    no restart of oos-ui.
-4c. `oos-update boot` (`update.md`), early in rcS: counts the start of an image on trial; one that already started once
+4c. `oos-update boot` ([update.md](update.md)), early in rcS: finishes a staged kexec install from the rollback
+   region before counting a trial; staged candidates are never rollback images.
+   Otherwise counts the start of an image on trial; one that already started once
    without confirmation is rolled back here. After oos-ui: `oos-update watch` in the background confirms the trial
    (oos-ui 20 s stable + start-up finished) or writes the previous image back.
 4d. `oos-wlan` in the background: waits for the end of the start-up, then WLAN through a USB stick (`wlan.md`).

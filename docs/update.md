@@ -64,7 +64,7 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    `oos-data-close close` unmounts a USB stick, syncs and remounts `/oos` read only (a plain sync when `/oos` is
    busy), then the kernel starts; a failed start makes `/oos` writable again (`reopen`) before the mark is cleared,
    so the next start does not report a hang.
-4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the word and the package and
+4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the install word and handoff and
    runs the ordinary install from there: rollback slot, `recovery`, read back, `OOSK`. This start is no trial start:
    its device tree and loader path are the old build's, and the display comes up from another state. The watcher
    judges nothing in it. After a successful write with `OOSK` verified, `boot` exits with status 10: rcS closes the
@@ -286,10 +286,12 @@ and put into its slot by the frame loop, which answers then; while one is parsed
 ## Kexec payload and watchdog margin
 
 Both loaders count the kernel file, complete initrd and supplied DTB before loading and refuse an arithmetic
-overflow; the install report names the component sizes. Above the ceiling of **90 MiB (94,371,840 bytes)** the install
-reports a warning, not a refusal: the whole package rides along with the image's kernel and ramdisk, and a full
-image's package makes about 94 MB that way today (v0.2.3: 47,010,137 bytes). Refusing it would refuse installs that
-work. The ceiling bounds relocation work; it does not prove a deadline on every build.
+overflow; the install report names the component sizes. Against the ceiling of **90 MiB (94,371,840 bytes)**: the
+staged handoff (below) is refused above it, the whole-package handoff only reports a warning. A full image's package
+makes about 94 MB that way today (v0.2.3: 47,010,137 bytes), so the warning covers every install that carries the
+whole package: from a running build without the staged handoff, to an image without `etc/oos-staged-keys` (every
+downgrade to a build before it), and with a signing key the new image does not trust yet. Refusing those would
+refuse installs that work. The ceiling bounds relocation work; it does not prove a deadline on every build.
 `hal/src/update/kexec/budget.rs` tests the boundary and the evidence equation.
 
 Measured on a DHO804 (2026-11-24) with a supervised watchdog: payload 89.1 MB, jump to first kernel message at most
@@ -303,3 +305,30 @@ Before release, measure both same-tree and changed-tree starts, including shutdo
 Kernel, initramfs, DTB, CPU clock or shutdown changes require checking the 5 s margin again even below the ceiling.
 Do not raise the ceiling without that evidence. A watchdog reset requires recording its payload and lowering the
 ceiling below the failed size. `--no-kexec` skips the protective trial and is not an equivalent fallback.
+
+## Staged handoff
+
+Host-tested only, not yet verified on hardware. A new image publishes its receiver's built-in keys in
+`etc/oos-staged-keys` (`oos-update staged-keys` during the image build). The packer advertises `handoff slot-v1` and
+`staged-key <public key>` in the signed header only when that image trusts the signing key. Older images, and a
+key transition the receiver cannot verify independently, keep the legacy package handoff (with the warning above
+the payload ceiling).
+A newer packer alone cannot opt an older image into staging. An already installed older sender still carries the
+whole package for its first update to this receiver; that bridge path also needs its own unit timing measurement.
+
+For capable images, step 3 stages the fully verified signed image in the existing rollback slot and reads it back.
+Recovery and boot selection stay intact. Any older rollback image is displaced, so staging requires a different,
+valid image in recovery that is confirmed or hand-installed, and no trial pending; otherwise the whole package rides
+along instead, as for an older image.
+The ramdisk carries only `/oos-kexec.hdr`, the key and the image's tree section. The command line adds `,staged`.
+Kernel and ramdisk cross the jump once. A separate DTB supplied to kexec-tools is also counted.
+
+In step 4, the staged receiver bounds the header and image size, checks the signature with its own built-in keys,
+checks the target and running build, then hashes and validates the image read from the slot. It does not import the
+carried key. It buffers that verified candidate and uses the ordinary install transaction: save recovery as rollback,
+write recovery, read back, record trial zero and arm OOS. The warm restart still begins the first trial.
+
+The state retains `kexec-payload` for diagnosis and records `staged` separately from `previous`. Slot ownership is
+saved before the first stage write; a cut write can be retried even if its image header is torn. A failed stage or
+load never promotes the candidate to rollback. A cut while saving rollback leaves recovery untouched. Stock remains bootable throughout.
+See [ADR 0094](adr/system/0094-stage-kexec-candidates-in-the-rollback-slot.md).

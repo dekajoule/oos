@@ -265,3 +265,9 @@ card has to come out ([Troubleshooting](https://github.com/dekajoule/oos/wiki/Tr
 Switch the scope off at the mains and wait 30 seconds between two starts of OOS.
 
 Going back to stock, for one start or for good: [[Updates and Going Back]].
+
+Updates to a capable new image stage its signed candidate in the rollback slot before the kexec test. Recovery
+stays intact until that image starts. This replaces any older rollback image; the installed, confirmed image
+becomes rollback after the test succeeds. With a trial pending, the update carries the whole package instead.
+A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning. Staged installs are host-tested only and still need unit validation.
+The transaction and interruption rules are in [the update reference](../docs/update.md#staged-handoff).

@@ -3,12 +3,15 @@
 
 //! oos-update: signed OOS updates with rollback (oos_hal::update, docs/update.md).
 //!
+//!   oos-update staged-keys                 built-in receiver keys, for image build metadata
+//!
 //! On the unit:
 //!   oos-update status [--quick]            what recovery and the rollback slot hold, trial state, boot mode
 //!                                          (--quick: headers only, no SHA-256 over the images)
 //!   oos-update install FILE.oosupd [--execute] [--downgrade] [--force] [--no-kexec | --new-dt]
 //!                                          check the signature and the image (dry run without --execute), then start
-//!                                          the new image by kexec with nothing written; that start
+//!                                          the new image by kexec with recovery untouched; a capable image is staged
+//!                                          in the rollback slot first. That start
 //!                                          installs it (rollback slot, recovery, read back, OOS armed), then restarts
 //!                                          warm into its first trial start. --no-kexec (also: no 'trial kexec') and
 //!                                          --new-dt (another device tree, which kexec cannot try) write it directly;
@@ -269,6 +272,7 @@ fn main() {
         "watch" => watch(&a),
         "keygen" => keygen(&a),
         "pack" => pack(&a),
+        "staged-keys" => update::trusted_keys().iter().for_each(|k| println!("{}", hex(k))),
         _ => die(&format!("unknown command '{}' (see the head of fpgad/src/bin/oos-update.rs)", cmd)),
     }
 }
@@ -445,7 +449,7 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
         ));
         std::process::exit(1)
     };
-    let cmd = kexec::cmdline(&kexec::running_cmdline(), f);
+    let cmd = kexec::install_cmdline(&kexec::running_cmdline(), f, s.from_slot);
     let loaded = match &s.tree {
         Some(t) => kexec::load_with_tree(&s.kernel, &s.initrd, t, &cmd),
         None => kexec::load(&s.kernel, &s.initrd, &cmd),
@@ -528,8 +532,13 @@ fn kexec_check(a: &Args) {
     let (h, img) = pkg::verify(&p, &keys).unwrap_or_else(|e| die(&e));
     let (k, rd, dt) = kexec::parts(img).unwrap_or_else(|e| die(&e));
     let key = keys.iter().find(|k| pkg::key_id(k) == h.manifest.key).unwrap_or_else(|| die("no key"));
-    let initrd = kexec::initrd(rd, &p, key, dt);
-    let cmd = kexec::cmdline(&kexec::running_cmdline(), kexec::Flags::default());
+    let from_slot = kexec::staged::supported(&h.manifest, key);
+    let initrd = if from_slot {
+        kexec::staged::initrd(rd, &p[..h.data_offset], key, dt)
+    } else {
+        kexec::initrd(rd, &p, key, dt)
+    };
+    let cmd = kexec::install_cmdline(&kexec::running_cmdline(), kexec::Flags::default(), from_slot);
     if kexec::loaded() {
         die("a kexec kernel is loaded already: left alone");
     }
@@ -597,7 +606,21 @@ fn stop_watcher() {
 /// real. The kexec start is no trial start (its device tree and loader path are the old build's, the display comes up
 /// from another state): the next warm start is the first one. True only after an install with OOS armed.
 fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
-    let pk = read_file(kexec::PACKAGE);
+    let from_slot = kexec::receive(&kexec::running_cmdline()).is_some_and(|(_, slot)| slot);
+    let file = if from_slot { kexec::staged::HEADER_FILE } else { kexec::PACKAGE };
+    let pk = if from_slot {
+        use std::io::Read;
+        let mut header = Vec::new();
+        match std::fs::File::open(file).and_then(|f| f.take((pkg::MAX_HEADER + 1) as u64).read_to_end(&mut header)) {
+            Ok(_) => header,
+            Err(e) => {
+                notice(&format!("staged header: {}", e));
+                return false;
+            }
+        }
+    } else {
+        read_file(file)
+    };
     let build = update::running_build().unwrap_or_default();
     let short = update::short(&build).to_string();
     let _ = std::fs::write(
@@ -616,8 +639,9 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
     }
     // the running build verified the package; this build may trust other keys (a key change by update)
     let mut keys = update::trusted_keys();
-    if let Some(k) = std::fs::read_to_string(kexec::KEY_FILE)
-        .ok()
+    if let Some(k) = (!from_slot)
+        .then(|| std::fs::read_to_string(kexec::KEY_FILE).ok())
+        .flatten()
         .and_then(|t| update::hash::unhex(t.trim()))
         .and_then(|b| <[u8; 32]>::try_from(b).ok())
     {
@@ -625,7 +649,12 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
     }
     let opt = InstallOpt { execute: true, downgrade: f.downgrade, force: f.force };
     let mut c = open_card(a, true);
-    let done = match update::install(&mut c, p, &pk, &keys, &opt) {
+    let result = if from_slot {
+        kexec::staged::install(&mut c, p, &pk, &build, &keys, &opt)
+    } else {
+        update::install(&mut c, p, &pk, &keys, &opt)
+    };
+    let done = match result {
         Ok(r) => {
             r.lines.iter().for_each(|l| println!("{}", l));
             if !r.written {
@@ -652,12 +681,12 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
             let _ = update::kexec_clear(p, &m);
             notice(&m);
             // kept in RAM until the next start: what damaged it shows in the bytes
-            tell(&format!("the package stays at {} until the next start", kexec::PACKAGE));
+            tell(&format!("the handoff stays at {} until the next start", file));
             return false;
         }
     };
     drop(pk);
-    let _ = std::fs::remove_file(kexec::PACKAGE);
+    let _ = std::fs::remove_file(file);
     if !done {
         return false;
     }
@@ -772,6 +801,9 @@ fn status(a: &Args) {
         None => println!("trial        none"),
     }
     println!("mode         {}", if st.persist { "persist" } else { "oneshot" });
+    if let Some(e) = &st.staged {
+        println!("staged       build {} (candidate, not rollback)", e.build);
+    }
     if let Some(n) = st.kexec_payload {
         println!("kexec bytes  {}", n);
     }
@@ -789,8 +821,11 @@ fn status(a: &Args) {
 
 fn boot(a: &Args) {
     let p = state_path(a);
-    let word = kexec::flags(&kexec::running_cmdline());
-    let kx = word.filter(|_| Path::new(kexec::PACKAGE).exists());
+    let source = kexec::receive(&kexec::running_cmdline());
+    let word = source.map(|(flags, _)| flags);
+    let kx = source
+        .filter(|(_, slot)| Path::new(if *slot { kexec::staged::HEADER_FILE } else { kexec::PACKAGE }).exists())
+        .map(|(flags, _)| flags);
     keep_booted_tree(a, word.is_some());
     if !p.parent().is_some_and(|d| d.exists()) {
         if kx.is_some() {
@@ -1046,7 +1081,12 @@ fn pack(a: &Args) {
         );
     }
     // this tree's oos-update finishes a kexec start (update::kexec): the image says so in its package
-    let p = pkg::build_with(&seed, build, &kernel, &img, &[kexec::LINE]).unwrap_or_else(|e| die(&e));
+    let key_text = hex(&pk);
+    let mut extra = vec![kexec::LINE];
+    if kexec::staged::image_keys(&img).contains(&pk) {
+        extra.extend([kexec::staged::LINE, (kexec::staged::KEY, key_text.as_str())]);
+    }
+    let p = pkg::build_with(&seed, build, &kernel, &img, &extra).unwrap_or_else(|e| die(&e));
     pkg::verify(&p, &[pk]).unwrap_or_else(|e| die(&format!("self-check: {}", e)));
     std::fs::write(out, &p).unwrap_or_else(|e| die(&format!("{}: {}", out, e)));
     println!("{}: build {}, {} bytes, key {}", out, build, p.len(), hex(&pkg::key_id(&pk)));
