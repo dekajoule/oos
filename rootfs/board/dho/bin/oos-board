@@ -40,7 +40,7 @@ ui-args) hw && echo "--hw --afe --start-up $2"; exit 0;;
 bring-up)
 	kexec_install && exit 0
 	/bin/oos-fpgad cold-boot --execute --power-on --booted --progress "$2" || exit
-	# Place xdma interrupts on the little cores when requested.
+	# fork: the xdma interrupts to the little cores with `perf.place = on` (docs/fork/perf-plan.md item 6)
 	[ -x /bin/oos-irq-place ] && /bin/oos-irq-place
 	exit 0;;
 mac) /bin/oos-fpgad model 2>/dev/null | sed -n 's/^mac  *//p';;
