@@ -476,7 +476,7 @@ impl Ui {
         let needs_raw = self.needs_raw();
         let hold = !running && (self.last[0].is_some() || self.cleared);
         let zoom = self.m.zoom.then(|| self.zoom_draw_model());
-        let fast = self.fast_ok();
+        let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());
         let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
         let mut candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
         let request = candidate.as_mut().unwrap_or(&mut self.m);
@@ -707,10 +707,13 @@ impl Ui {
     /// (`fold_average`). Before, the workers' runs were left out while it started, and with fast drawing and Average
     /// 512 it took many more records than the count to fill (#701).
     pub(super) fn average_runs(&self, p: &crate::drawpipe::Pipe) -> Vec<crate::drawpipe::average::Run> {
-        let (view, n) = self.seen.avg;
-        let full = self.last[0].is_some() && view == HeldView::of(&self.m) && n >= self.m.avg_count.max(1);
-        p.set_view(full.then_some(&self.m), self.ph.w, self.ph.h);
+        p.set_view(self.average_full().then_some(&self.m), self.ph.w, self.ph.h);
         p.take_average()
+    }
+
+    fn average_full(&self) -> bool {
+        let (view, n) = self.seen.avg;
+        self.last[0].is_some() && view == HeldView::of(&self.m) && n >= self.m.avg_count.max(1)
     }
 
     /// `frames` folded, oldest first, into the running average the newest record is blended with (`last`), as

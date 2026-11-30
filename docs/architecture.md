@@ -260,6 +260,8 @@ The hardware request publishes its settings, stamp, drawing view and hold under 
 released. Queue readers reject a frame of an older stamp. Background measurement cache keys include that stamp.
 The DHO acquisition loop keeps the armed write range and retained ring slot together in `hw::plan::Armed`; all
 disarms invalidate overlapping retained slots. Held side units use the applied configuration before a view reread.
+Atomic RUN publication keeps software Average workers out until the requested initial count is filled, as the
+normal frame loop does; a changed view starts that count over.
 `Ui::stop.raw` retains the accepted capture independently of a stopped view: RAW export and full-record measurements
 use it, and RUN restores it until a new eligible record arrives. These policies are host-tested, not yet verified
 on hardware in this port.

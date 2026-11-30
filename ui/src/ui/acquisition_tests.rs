@@ -1119,7 +1119,10 @@ fn average_keeps_the_workers_out_until_its_count() {
     ui.m.tscale = tdiv(2e-6);
     ui.average_runs(&pipe);
     assert!(!pipe.accepting(), "workers at the start of a new view");
-    shared.lock().unwrap().queue.extend((5..=8).map(|k| flat_frame(k, 0.0)));
+    // A changed view is published before its hardware frames can arrive.
+    ui.step(0.0);
+    let stamp = ui.m.hw_stamp;
+    shared.lock().unwrap().queue.extend((5..=8).map(|k| crate::board::Frame { stamp, ..flat_frame(k, 0.0) }));
     ui.step(0.05);
     ui.average_runs(&pipe);
     assert!(pipe.accepting(), "workers out after four records of the new view");
