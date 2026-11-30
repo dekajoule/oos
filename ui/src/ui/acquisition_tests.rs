@@ -5,6 +5,32 @@
 //! brightness per picture, hardware trigger status, hardware segments, the fast path for queued frames and hardware
 //! averaging. STOP and SINGLE are in `stop_tests.rs`, other tests of the screen in `tests.rs`.
 
+// Hardware frames already carry channel coupling and bandwidth conditioning. A setting on any one channel must
+// not send all channels back through the record loop or disable the deposit workers.
+#[test]
+fn hardware_channel_conditioning_keeps_the_fast_path() {
+    use super::*;
+    let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+    for c in 0..NCH {
+        ui.m.ch[c].on = true;
+    }
+    assert!(ui.fast_ok());
+    for c in 0..NCH {
+        for coupling in [Coupling::Ac, Coupling::Gnd, Coupling::Dc50] {
+            for bw in [BW_FULL, BW_20M] {
+                ui.m.ch[c].coupling = coupling;
+                ui.m.ch[c].bw = bw;
+                assert!(ui.fast_ok(), "channel {c}, {coupling:?}, bandwidth {bw}");
+            }
+        }
+    }
+    ui.m.trig_mode = TrigMode::Single;
+    assert!(!ui.fast_ok(), "Single still needs its full record");
+    ui.m.trig_mode = TrigMode::Auto;
+    ui.src = Source::Demo { t: 0.0 };
+    assert!(!ui.fast_ok(), "software sources still need conditioning");
+}
+
 // Break it catches (unit 2026-11-13, 1 ms/div 10 M, meas.deep_raw = on): the background measurement measuring the
 // newest record when the worker gets free. Raw deep records come once a second between pair records (held), so it
 // measured a pair record: Mean stayed NaN live. The raw record waiting for the worker is the one measured.

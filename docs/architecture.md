@@ -199,6 +199,10 @@ here (ADR 0083).
 
 One process, software renderer on DRM dumb buffers (`drm`, `gfx`, `font`), layout in `ui`, state in `model`.
 
+Hardware frames already include channel coupling and bandwidth conditioning ([AFE settings](protocols/afe-settings.md)).
+These channel settings do not disable the fast display path or its deposit workers. Software sources still apply
+their channel conditioning in the record path (`ui/src/ui/acquire.rs`, `ui/src/wave.rs`).
+
 Protocol decoders that come as modules (`ui/src/protocols`, [protocol-modules.md](protocol-modules.md)) bring their
 menu rows, labels, demo traffic and an optional view of their own through one trait, `Protocol`; what each one is,
 the call of its decoder, its timing and its protocol trigger rule come from its `ModuleInfo` in `oos-dsp`.

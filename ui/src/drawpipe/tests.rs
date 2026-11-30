@@ -176,15 +176,24 @@ fn drawing_from_the_codes_equals_drawing_the_decoded_frame() {
         for (name, sig) in
             [("sine", &sine as &dyn Fn(usize, usize, usize) -> f64), ("square", &square), ("flat", &flat)]
         {
-            for (src, dots, coup) in [
-                (0usize, false, TrigCoup::Dc),
-                (1, false, TrigCoup::Dc),
-                (0, true, TrigCoup::Dc),
-                (0, false, TrigCoup::Ac),
+            for (src, dots, coup, limited) in [
+                (0usize, false, TrigCoup::Dc, false),
+                (1, false, TrigCoup::Dc, false),
+                (0, true, TrigCoup::Dc, false),
+                (0, false, TrigCoup::Ac, false),
+                (0, false, TrigCoup::Dc, true),
             ] {
                 let mut m = model(tdiv, false, dots);
                 for c in 0..NCH {
                     m.ch[c].on = mask & (1 << c) != 0;
+                }
+                if limited {
+                    // Samples and codes have already passed through these hardware settings. Neither draw path
+                    // may condition them again, including subtracting the mean of an AC-coupled channel.
+                    m.ch[0].coupling = Coupling::Ac;
+                    m.ch[1].bw = BW_20M;
+                    m.ch[2].coupling = Coupling::Gnd;
+                    m.ch[3].coupling = Coupling::Dc50;
                 }
                 m.trig_src = src;
                 m.trig_coup = coup;
@@ -222,7 +231,8 @@ fn drawing_from_the_codes_equals_drawing_the_decoded_frame() {
                         }
                     }
                 }
-                let what = format!("{} mask {} n {} src {} dots {} {:?}", name, mask, n, src, dots, coup);
+                let what =
+                    format!("{} mask {} n {} src {} dots {} {:?} limited {}", name, mask, n, src, dots, coup, limited);
                 assert_eq!((ta, sa.0), (tb, sb.0), "{}", what);
                 assert!(sa.1 == sb.1, "{}: {:?} vs {:?}", what, sa.1, sb.1);
                 for c in 0..NCH {

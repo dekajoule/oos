@@ -1085,7 +1085,8 @@ impl Ui {
     }
 
     /// The fast display path applies: hardware frames with a plain edge trigger and nothing that needs every record
-    /// as a full record (averaging, a software mask test, zones, segments, zoom, XY, Z input, software coupling or filter).
+    /// as a full record (averaging, a software mask test, zones, segments, XY or Z input). Channel coupling and
+    /// bandwidth are already applied by the hardware, so they need no software conditioning here.
     /// Peak detect and High res frames are drawn from their screen records there (`wave::drawn_as_record`), on the
     /// deposit workers, instead of one by one in the frame loop (#582). With the zoom on, every frame is drawn into the
     /// zoom picture too (`zoom_draw_model`). Neither with a deskewed channel, whose record the record path shifts
@@ -1107,9 +1108,6 @@ impl Ui {
             && m.z_src.is_none()
             && (!m.zones.iter().any(|z| z.usable()) || self.zone_hw_active())
             && board().slow_mode(m) == crate::board::Slow::Off
-            && (0..NCH).all(|c| {
-                !m.ch[c].on || (matches!(m.ch[c].coupling, Coupling::Dc | Coupling::Dc50) && m.ch[c].bw != BW_20M)
-            })
     }
 
     /// The fast path for the queued frames (every one but the newest): placed on several cores (trigger, columns or
