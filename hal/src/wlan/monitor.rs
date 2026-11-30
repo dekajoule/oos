@@ -107,6 +107,7 @@ mod tests {
 
     #[test]
     fn a_dropped_subscription_is_renewed_on_the_same_socket() {
+        let _control = super::super::tests::CONTROL.lock().unwrap();
         use std::os::unix::net::UnixDatagram;
         let path = std::env::temp_dir().join(format!("oos-renew-{}.sock", std::process::id()));
         let server = UnixDatagram::bind(&path).unwrap();

@@ -428,6 +428,10 @@ mod tests {
 
     use super::*;
 
+    // Public main supports one control client per process. Keep independent socket fixtures from unlinking
+    // each other's reply address; support for simultaneous clients is a separate fix.
+    pub(super) static CONTROL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// IEEE 802.11i H.4.3 test vectors.
     #[test]
     fn key_of_a_passphrase() {
@@ -509,6 +513,7 @@ mod tests {
     /// A fake wpa_supplicant on a socket: the commands a join sends, with only hex in them.
     #[test]
     fn join_commands() {
+        let _control = CONTROL.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("oos-wlan-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("wlan0");

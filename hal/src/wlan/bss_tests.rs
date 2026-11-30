@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 fn table(replies: Vec<String>) -> std::io::Result<Vec<Net>> {
+    let _control = super::tests::CONTROL.lock().unwrap();
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let path = std::env::temp_dir().join(format!(
         "oos-bss-{}-{}.sock",
