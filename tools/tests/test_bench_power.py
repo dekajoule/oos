@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """tools/bench-power.sh against stand-ins for the outlet (curl, or a program) and the scope (ssh): what it switches,
 and when it refuses to cut the power (ADR 0070). No network, no outlet, no scope."""
+import importlib.util
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -11,6 +13,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# words of the lock command that the shell itself runs, not busybox
+SHELL_BUILTINS = {"exit"}
 
 # curl URL...: appends the URL to $LOG and answers like a Shelly or a Tasmota plug that is on
 CURL = r'''#!/bin/sh
@@ -103,14 +107,22 @@ class BenchPower(unittest.TestCase):
         self.assertEqual(self.run_tool("reboot")[0], 2)
 
     def test_the_scope_has_what_the_lock_runs(self):
-        # the lock is taken by a command the tool sends over SSH, which tools/busybox-applets.py does not see: the
-        # image's busybox must have each applet of it (rootfs/busybox.applets, a `-name` line is left out)
-        tool = (ROOT / "tools" / "bench-power.sh").read_text()
-        lines = (ROOT / "rootfs" / "busybox.applets").read_text().splitlines()
-        applets = {line for line in lines if line and not line.startswith(("#", "-"))}
-        for name in ("flock", "pidof", "sleep"):
-            self.assertIn(f"{name} ", tool, f"the lock command no longer runs {name}: update this test")
-            self.assertTrue(name in applets, f"the scope's busybox has no {name}, the lock command cannot run")
+        # the lock is taken by a command the tool sends over SSH (`lock_cmd`), which tools/busybox-applets.py does not
+        # see: every command word of it, and of the shell command flock runs, is in the image's busybox (`-name` in
+        # rootfs/busybox.applets is left out). Read with busybox-applets.py's own shell reader.
+        spec = importlib.util.spec_from_file_location("busybox_applets", ROOT / "tools" / "busybox-applets.py")
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        keep, _ = reader.applets(str(ROOT))
+        found = re.search(r'^lock_cmd="(.+)"$', (ROOT / "tools" / "bench-power.sh").read_text(), re.M)
+        self.assertIsNotNone(found, "bench-power.sh has no line lock_cmd=\"...\"")
+        outer = found.group(1)
+        inner = re.search(r"-c '([^']*)'", outer)
+        self.assertIsNotNone(inner, "the lock command runs no `-c '...'`")
+        words = [w for _, w in reader.Shell(outer).calls + reader.Shell(inner.group(1)).calls] + ["sh"]  # flock -c
+        self.assertIn("flock", words)
+        missing = sorted({w for w in words if w not in keep and w not in SHELL_BUILTINS})
+        self.assertEqual(missing, [], "the scope's busybox has none of these, the lock command cannot run")
 
 
 if __name__ == "__main__":

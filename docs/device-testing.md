@@ -53,10 +53,10 @@ outlet goes into `local/bench.conf` as `OOS_POWER=shelly:HOST`, `tasmota:HOST` o
 scope's update lock over SSH and holds it during the cut, so no update can begin to write. It refuses when an
 `oos-update` runs, when the lock is taken, and when the scope does not answer. An install started by kexec has no SSH
 and must not lose power. `--force` only cuts a scope that does not answer at all. The lock is taken with busybox's
-`flock` on the scope, which images up to 0.2.3 do not have: against those the tool refuses every cut ("the
-update lock of the scope is taken, or flock is missing there"). With it, taking the lock, the cut while it is held,
-and the refusal when another session holds it ran on the unit (2026-11-29, with a stand-in outlet that switched
-nothing). A real outlet is not yet verified on hardware.
+`flock` on the scope (ADR 0092), which images up to 0.2.3 and builds of the tree before it do not have: against those
+the tool refuses every cut ("the update lock of the scope is taken, or flock is missing there"). With it, taking the
+lock, the call of the outlet's `off` while it is held, and the refusal when another session holds it ran on the unit
+(2026-11-29, with a stand-in outlet that switched nothing). A real outlet is not yet verified on hardware.
 
 A run of the boot class with it:
 
