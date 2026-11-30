@@ -67,6 +67,11 @@ channel keys act when they are let go.
 
 Tap the sample rate at the top for **Acquire**. The rate itself follows the time base and the memory depth: slower time base or less memory, lower rate. The top rate is 1.25 GSa/s with one channel, 625 MSa/s with two, 312.5 MSa/s with three or four.
 
+With a fixed memory depth, **Memory** shows the requested depth and a smaller applied depth when they differ, for
+example `125M -> 62.5M`. A hidden trigger channel still consumes acquisition memory. The row names it when the shown
+channels alone would fit the request. The picker keeps the requested choice. Live hardware depth comes from the
+latest accepted frame; before that, the preview includes the trigger channels as well as the shown channels.
+
 ## Auto
 
 The Auto key sets up the channels that are on: levels, time base and trigger, and it sets the memory depth back to Auto. It searches at full bandwidth and then gives each channel its own bandwidth back. With no signal it restores your set-up.
