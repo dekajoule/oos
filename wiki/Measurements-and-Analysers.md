@@ -229,8 +229,15 @@ Harmonics in the Spectrum menu sets how far the view follows the signal, All sho
 
 FFT and stepped Bode need uniformly timed samples. A min/max or Peak record shows why analysis is unavailable.
 The Spectrum and Results panes request raw data when available. HiRes uses its averaged points; free-sweep min/max
-data provides amplitude only.
+data provides amplitude only. A reference saved to a file and loaded again counts as samples: the file does not
+keep whether it held min/max values. On deep records in Run the spectrum stays that of the last raw read while
+min/max records come in between.
 See the [FFT definitions](../docs/reference-analysis.md#fft-amplitude-and-sample-validity).
+
+Channel power and occupied bandwidth use power density before Peak display detection. Average averages that power;
+holds keep current-record quantitative values. The floor reports mean noise outside DC, resolved line lobes and
+their side lobes.
+See [noise and power definitions](../docs/reference-analysis.md#spectrum-noise-and-integrated-power).
 
 ### Eye and jitter
 

@@ -485,9 +485,227 @@ fn acpr_ratio_and_a_band_that_runs_off_the_trace() {
     let mut dbv = vec![-120.0f32; 100];
     dbv[20] = 0.0;
     dbv[60] = -10.0;
-    let s = Spectrum { f0: 0.0, df: 1e3, rbw: 1e3, dbv, ..Default::default() };
+    let mut psd = vec![1e-15; 100];
+    psd[20] = 1e-3; // 1 V² in a 1 kHz cell
+    psd[60] = 1e-4; // 0.1 V² in the adjacent channel
+    let s = Spectrum { f0: 0.0, df: 1e3, rbw: 1e3, dbv, psd, psd_df: 1e3, ..Default::default() };
     let a = spectrum::acpr(&s, 4e3, 40e3);
     assert!(close(a.ratio, 0.1, 1e-6), "{:?}", a);
     assert!(close(a.upper_db, -10.0, 1e-4) && a.lower_db.is_nan(), "{:?}", a);
     assert!(spectrum::acpr(&s, 0.0, 1.0).ratio.is_nan());
+}
+
+#[test]
+fn quantitative_noise_survives_welch_and_trace_averaging() {
+    let mut worst_db = 0.0f64;
+    for window in [Window::Rect, Window::Hann, Window::Flattop] {
+        for length in [8192, 1024, 128] {
+            for trace in [Trace::Normal, Trace::Average] {
+                let s = Settings {
+                    window,
+                    trace,
+                    rbw: spectrum::enbw(window) * 8192.0 / length as f64,
+                    points: 129,
+                    averaging: 16,
+                    ..Default::default()
+                };
+                let (mut state, mut generator, mut total) = (None, Gauss(1847), 0.0);
+                for record in 0..16 {
+                    let v: Vec<f32> = (0..8192).map(|_| generator.next(1.0) as f32).collect();
+                    let sp = spectrum::analyze(&v, 1.0 / 8192.0, &s, &mut state);
+                    let power = spectrum::channel_power(&sp, 0.0, 4096.0);
+                    let normal =
+                        spectrum::analyze(&v, 1.0 / 8192.0, &Settings { trace: Trace::Normal, ..s }, &mut None);
+                    total += spectrum::channel_power(&normal, 0.0, 4096.0);
+                    if trace == Trace::Average {
+                        assert!(close(power, total / (record + 1) as f64, 1e-10));
+                    }
+                    if record == 15 {
+                        let reference = 10.0 * (2.0 * sp.rbw / 8192.0).log10();
+                        let error = (sp.floor_dbv - reference).abs();
+                        worst_db = worst_db.max(error);
+                        assert!(error < 0.2, "{window:?} L={length} {trace:?}: {error} dB");
+                        assert!(close(power, 1.0, 0.07), "{window:?} L={length}: {power}");
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "Welch noise, windows Rect/Hann/Flattop, lengths 8192/1024/128, 16 records: max floor error {worst_db:.6} dB"
+    );
+}
+
+#[test]
+fn integration_ignores_peak_detector_display_width_and_holds() {
+    let mut generator = Gauss(827);
+    let v: Vec<f32> = (0..8192).map(|_| generator.next(1.0) as f32).collect();
+    let mut reference = None;
+    let mut peak_mean = 0.0;
+    for points in [65, 1025] {
+        for detector in [Detector::Peak, Detector::Sample, Detector::Avg] {
+            let s = Settings { window: Window::Hann, rbw: 0.001, points, detector, ..Default::default() };
+            let sp = spectrum::analyze(&v, 1.0 / 8192.0, &s, &mut None);
+            let power = spectrum::channel_power(&sp, 0.0, 4096.0);
+            let obw = spectrum::occupied_bw(&sp, 99.0).unwrap();
+            if let Some((p, bandwidth)) = reference {
+                assert!(close(power, p, 1e-10));
+                assert_eq!(obw, bandwidth);
+            } else {
+                reference = Some((power, obw));
+            }
+            let mean = (0..sp.dbv.len()).map(|i| sp.power(i)).sum::<f64>() / sp.dbv.len() as f64;
+            if points == 65 && detector == Detector::Peak {
+                peak_mean = mean;
+            }
+            if points == 65 && detector == Detector::Avg {
+                assert!(peak_mean > 2.0 * mean);
+            }
+            let split = spectrum::channel_power(&sp, 0.0, 137.5) + spectrum::channel_power(&sp, 137.5, 4096.0);
+            assert!(close(power, split, 1e-12), "partial cells must conserve power");
+            let half: Vec<_> = v.iter().map(|v| v * 0.5).collect();
+            for trace in [Trace::MaxHold, Trace::MinHold] {
+                let mut state = None;
+                spectrum::analyze(&v, 1.0 / 8192.0, &Settings { trace, ..s }, &mut state);
+                let held = spectrum::analyze(&half, 1.0 / 8192.0, &Settings { trace, ..s }, &mut state);
+                assert!(close(spectrum::channel_power(&held, 0.0, 4096.0), power / 4.0, 1e-10));
+            }
+        }
+    }
+}
+
+#[test]
+fn quantitative_dc_and_nyquist_have_their_full_power_without_a_display_skirt() {
+    for window in [Window::Rect, Window::Hann, Window::Flattop] {
+        for points in [129, 1025] {
+            let s = Settings { window, points, rbw: 0.001, ..Default::default() };
+            for (v, expected) in
+                [(vec![2.0; 1024], 4.0), ((0..1024).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(), 1.0)]
+            {
+                let sp = spectrum::analyze(&v, 1.0 / 1024.0, &s, &mut None);
+                let power = spectrum::channel_power(&sp, 0.0, 512.0);
+                assert!(close(power, expected, 1e-10), "{window:?} {points}: {power}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dc_offset_changes_power_but_not_the_noise_floor() {
+    let mut generator = Gauss(817);
+    let v: Vec<f32> = (0..8192).map(|_| generator.next(1.0) as f32).collect();
+    let offset: Vec<f32> = v.iter().map(|v| v + 3.0).collect();
+    let mean = v.iter().map(|&v| v as f64).sum::<f64>() / v.len() as f64;
+    for window in [Window::Rect, Window::Hann, Window::Flattop] {
+        for length in [8192, 1024, 128] {
+            let s = Settings { window, rbw: spectrum::enbw(window) * 8192.0 / length as f64, ..Default::default() };
+            let plain = spectrum::analyze(&v, 1.0 / 8192.0, &s, &mut None);
+            let dc = spectrum::analyze(&offset, 1.0 / 8192.0, &s, &mut None);
+            assert!(close(plain.floor_dbv, dc.floor_dbv, 1e-5));
+            let p = |sp| spectrum::channel_power(sp, 0.0, 4096.0);
+            assert!(close(p(&dc) - p(&plain), 9.0 + 6.0 * mean, 1e-5));
+        }
+    }
+}
+
+// Break it catches: a floor that takes the bins of a line's lobe as noise, in Normal (the lines of this record) or
+// Average (the lines of the averaged density). A 1 V sine off a bin centre over noise of 0.1 V: its lobe holds
+// thousands of times the noise of a bin. Hann and Flattop (Rect's side lobes reach the noise: no window for a floor).
+#[test]
+fn a_line_over_noise_leaves_the_floor_where_the_noise_is() {
+    for window in [Window::Hann, Window::Flattop] {
+        for trace in [Trace::Normal, Trace::Average] {
+            let s = Settings { window, trace, rbw: spectrum::enbw(window) * 8.0, points: 129, ..Default::default() };
+            let (mut state, mut generator) = (None, Gauss(4021));
+            let mut sp = None;
+            for _ in 0..16 {
+                let v: Vec<f32> = (0..8192)
+                    .map(|i| {
+                        ((2.0 * std::f64::consts::PI * 1000.3 * i as f64 / 8192.0).sin() + generator.next(0.1)) as f32
+                    })
+                    .collect();
+                sp = Some(spectrum::analyze(&v, 1.0 / 8192.0, &s, &mut state));
+            }
+            let sp = sp.unwrap();
+            // Average searches the averaged trace: lines at display resolution
+            assert!(
+                sp.lines.iter().any(|line| (line.f - 1000.3).abs() < sp.df),
+                "{window:?} {trace:?}: {:?}",
+                sp.lines
+            );
+            let reference = 10.0 * (2.0 * 0.01 * sp.rbw / 8192.0).log10();
+            let error = (sp.floor_dbv - reference).abs();
+            assert!(error < 0.2, "{window:?} {trace:?}: floor {} against {reference}: {error} dB", sp.floor_dbv);
+        }
+    }
+}
+
+// Break it catches: a floor that takes the DC lobe as noise. A slow drift (a few periods of the record) is left after
+// the mean comes off and sits in the lowest bins, inside the lobe the floor leaves out.
+#[test]
+fn a_drift_inside_the_dc_lobe_leaves_the_floor_where_the_noise_is() {
+    for window in [Window::Hann, Window::Flattop] {
+        let s = Settings { window, rbw: spectrum::enbw(window) * 8.0, points: 129, ..Default::default() };
+        let mut generator = Gauss(77);
+        let v: Vec<f32> = (0..8192)
+            .map(|i| (0.5 * (2.0 * std::f64::consts::PI * 0.25 * i as f64 / 8192.0).sin() + generator.next(0.1)) as f32)
+            .collect();
+        let sp = spectrum::analyze(&v, 1.0 / 8192.0, &s, &mut None);
+        let reference = 10.0 * (2.0 * 0.01 * sp.rbw / 8192.0).log10();
+        let error = (sp.floor_dbv - reference).abs();
+        assert!(error < 0.2, "{window:?}: floor {} against {reference}: {error} dB", sp.floor_dbv);
+    }
+}
+
+// Break it catches: a floor that takes a strong line's side lobes outside its main lobe as noise (a clean 12-bit signal
+// is the usual case). A 1 V sine off a bin centre 60 to 100 dB over white noise: Hann, Blackman and Flattop read the
+// noise within 0.2 dB. Rect's and Hamming's side lobes cover the band at that height: no window shows a floor under
+// them, so there the floor is the least leaked part of the band, never under the noise and never over the trace.
+#[test]
+fn the_floor_next_to_a_strong_line_is_the_noise_not_the_side_lobes() {
+    for window in [Window::Rect, Window::Hann, Window::Hamming, Window::Blackman, Window::Flattop] {
+        for (k, sigma) in [1e-2, 1e-3, 1e-4].into_iter().enumerate() {
+            let s = Settings { window, rbw: spectrum::enbw(window) * 8.0, points: 129, ..Default::default() };
+            let mut generator = Gauss(99);
+            let v: Vec<f32> = (0..8192)
+                .map(|i| {
+                    ((2.0 * std::f64::consts::PI * 1000.3 * i as f64 / 8192.0).sin() + generator.next(sigma)) as f32
+                })
+                .collect();
+            let sp = spectrum::analyze(&v, 1.0 / 8192.0, &s, &mut None);
+            let reference = 10.0 * (2.0 * sigma * sigma * sp.rbw / 8192.0).log10();
+            let error = sp.floor_dbv - reference;
+            if matches!(window, Window::Rect | Window::Hamming) {
+                let mut trace: Vec<f32> = sp.dbv.clone();
+                trace.sort_by(f32::total_cmp);
+                let median = trace[trace.len() / 2] as f64;
+                assert!(error > -0.2 && sp.floor_dbv <= median, "{window:?} {sigma}: {error} dB, median {median}");
+                // never worse than the decile rule it replaced (its error on these records, measured on the base)
+                let before = match (window, k) {
+                    (Window::Rect, 0) => 7.34,
+                    (Window::Rect, 1) => 18.62,
+                    (Window::Rect, _) => 38.25,
+                    (_, 0) => 6.63,
+                    (_, 1) => 8.08,
+                    _ => 20.59,
+                };
+                assert!(error <= before, "{window:?} {sigma}: {error} dB, the decile rule read {before} dB");
+            } else {
+                assert!(error.abs() < 0.2, "{window:?} {sigma}: floor {error} dB off the noise");
+            }
+        }
+    }
+}
+
+// Break it catches: a span narrower than one FFT bin that slices the density backwards in Average (`noise_density`
+// with ceil(start / df) above floor(stop / df)) and panics instead of giving a spectrum.
+#[test]
+fn a_span_narrower_than_a_bin_gives_a_spectrum_in_every_trace_mode() {
+    let v: Vec<f32> =
+        (0..8192).map(|i| (2.0 * std::f64::consts::PI * 100.0 * i as f64 / 8192.0).sin() as f32).collect();
+    for trace in [Trace::Normal, Trace::Average, Trace::MaxHold, Trace::MinHold] {
+        let s = Settings { center: 100.15, span: 0.1, trace, rbw: 20.0, points: 33, ..Default::default() };
+        let sp = spectrum::analyze(&v, 1.0 / 8192.0, &s, &mut None);
+        assert_eq!(sp.dbv.len(), 33, "{trace:?}");
+    }
 }

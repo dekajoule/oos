@@ -220,3 +220,21 @@ refused with a sample-timing reason. HiRes uses its evenly spaced averaged point
 still limits the measured bandwidth. Changing acquisition mode does not relabel an old record.
 Spectrum and Results panes request native frames and eligible deep raw reads like measurements. A record that still
 contains only extrema remains unavailable for FFT. Free-sweep envelopes retain amplitude-only analysis with no phase.
+
+
+## Spectrum noise and integrated power
+
+Quantitative results use the Welch power density before display detection. Channel power integrates that density
+over the selected band, including partial FFT cells. DC and Nyquist have half-width cells containing their full
+one-sided power. The record mean contributes to the DC cell, without integrating its synthetic display skirt.
+Occupied bandwidth and adjacent-channel power use the same data. A missing density yields no integrated power.
+
+Average mode averages linear density as well as the displayed trace. Peak detection, MaxHold and MinHold remain
+visual tools: Peak does not increase integrated power; holds report quantitative data from the current record.
+The reported noise floor is mean density outside DC, outside each resolved line's main lobe and outside the reach of
+its side lobes (the window's side-lobe envelope) above 1 % of the floor, multiplied by actual RBW. The estimate sets
+that reach itself and narrows over a few rounds. It is the band mean of the remaining noise, including unresolved
+components, not side-lobe leakage; it is not a percentile calibrated for a fixed number of Welch segments. Where a
+window's side lobes cover the band (Rect or Hamming under a line far over the noise), no floor under them is
+visible: the floor then reads the least leaked 16 cells, an upper bound of the noise. The line search retains its conservative decile heuristic only for selecting lines.
+These definitions are tested with deterministic host noise ensembles, not yet verified on hardware.

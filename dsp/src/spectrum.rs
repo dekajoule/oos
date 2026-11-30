@@ -36,14 +36,25 @@ pub fn lobe_bins(w: Window) -> f64 {
 
 /// Side lobe envelope of a window in dB, `bins` from the centre of a line: first lobe, its place, fall per octave.
 fn sidelobe_db(w: Window, bins: f64) -> f64 {
-    let (first, at, fall) = match w {
+    let (first, at, fall) = sidelobe(w);
+    first - fall * (bins / at).max(1.0).log2()
+}
+
+/// The side-lobe envelope of `sidelobe_db`: first lobe (dB), its place (bins), fall per octave (dB).
+fn sidelobe(w: Window) -> (f64, f64, f64) {
+    match w {
         Window::Rect => (-13.0, 1.5, 6.0),
         Window::Hann => (-31.0, 2.5, 18.0),
         Window::Hamming => (-40.0, 2.5, 4.0),
         Window::Blackman => (-58.0, 3.5, 12.0),
         Window::Flattop => (-90.0, 5.5, 6.0),
-    };
-    first - fall * (bins / at).max(1.0).log2()
+    }
+}
+
+/// How far (window bins) the side lobes of a line `over_db` above a level reach before they fall below it.
+fn sidelobe_reach(w: Window, over_db: f64) -> f64 {
+    let (first, at, fall) = sidelobe(w);
+    at * 2f64.powf(((over_db + first) / fall).max(0.0))
 }
 
 /// Samples read of a very long record.
@@ -136,7 +147,11 @@ pub struct Spectrum {
     pub lines: Vec<Marker>,
     /// half width of a line's main lobe, Hz
     pub lobe: f64,
-    /// noise floor from the lowest tenth of the band, dBV per RBW
+    /// Quantitative Welch power density, V²/Hz, before the display detector and holds.
+    /// Cells are centred on multiples of `psd_df`; DC and Nyquist cells have half width.
+    pub psd: Vec<f64>,
+    pub psd_df: f64,
+    /// Mean noise power excluding DC and resolved line lobes, dBV per RBW
     pub floor_dbv: f64,
 }
 
@@ -154,9 +169,10 @@ impl Spectrum {
 /// RBW changes; set it to `None` to restart).
 #[derive(Clone, Debug, Default)]
 pub struct Avg {
-    key: (u64, u64, usize, u64),
+    key: (u64, u64, usize, u64, u8, usize),
     n: u32,
     avg: Vec<f64>,
+    psd: Vec<f64>,
     max: Vec<f64>,
     min: Vec<f64>,
     /// the window of the last call and the power of its main lobe per FFT bin: they cost more than a short FFT
@@ -168,6 +184,20 @@ pub struct Avg {
 }
 
 impl Avg {
+    fn prepare_window(&mut self, window: Window, l: usize, n: usize) {
+        if self.win_of != Some((window, l, n)) {
+            self.win = (0..l).map(|i| window.w(i, l)).collect();
+            self.win_of = Some((window, l, n));
+            self.wsum = self.win.iter().sum();
+            self.enbw = l as f64 * self.win.iter().map(|w| w * w).sum::<f64>() / self.wsum.powi(2);
+            let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
+            re[..l].copy_from_slice(&self.win);
+            fft(&mut re, &mut im);
+            let bins = ((lobe_bins(window) * n as f64 / l as f64).ceil() as usize + 1).min(n / 2);
+            self.lobe_pow = (0..=bins).map(|j| re[j] * re[j] + im[j] * im[j]).collect();
+        }
+    }
+
     /// traces accumulated so far
     pub fn count(&self) -> u32 {
         self.n
@@ -225,17 +255,7 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
     let nseg_all = (m - l) / hop + 1;
     let nseg = nseg_all.min((MAX_WORK / n).max(1));
     let st = state.get_or_insert_with(Avg::default);
-    if st.win_of != Some((s.window, l, n)) {
-        st.win = (0..l).map(|i| s.window.w(i, l)).collect();
-        st.win_of = Some((s.window, l, n));
-        st.wsum = st.win.iter().sum();
-        st.enbw = l as f64 * st.win.iter().map(|w| w * w).sum::<f64>() / st.wsum.powi(2);
-        let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
-        re[..l].copy_from_slice(&st.win);
-        fft(&mut re, &mut im);
-        let bins = ((lobe_bins(s.window) * n as f64 / l as f64).ceil() as usize + 1).min(n / 2);
-        st.lobe_pow = (0..=bins).map(|j| re[j] * re[j] + im[j] * im[j]).collect();
-    }
+    st.prepare_window(s.window, l, n);
     let w = &st.win;
     let wsum = st.wsum;
     let rbw = st.enbw * fs / l as f64;
@@ -266,10 +286,15 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
         }
     }
     let lobe = lobe_bins(s.window) * fs / l as f64;
-    let found = (s.trace == Trace::Normal).then(|| {
+    // Average finds its lines on the averaged density (`noise_density`) and the averaged trace: none needed here
+    let found = if s.trace == Trace::Average {
+        Vec::new()
+    } else {
         let (k0, k1) = (((start / df).ceil() as usize).min(n / 2), ((stop / df).floor() as usize).min(n / 2));
         find_lines(&pow[k0..=k1.max(k0)], k0 as f64 * df, df, 0.0, s.window, fs / l as f64)
-    });
+    };
+    // Quantitative density precedes both the synthetic DC skirt and the display detector.
+    let psd = power_density(&pow, rbw, df, mean);
     for (j, a) in st.lobe_pow.iter().enumerate() {
         pow[j] += mean * mean * a / (wsum * wsum) * if j == 0 || j == n / 2 { 1.0 } else { 2.0 };
     }
@@ -297,9 +322,10 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
         })
         .collect();
     // trace averaging
-    let key = (start.to_bits(), ddf.to_bits(), points, rbw.to_bits());
+    let key = (start.to_bits(), ddf.to_bits(), points, rbw.to_bits(), s.window as u8, n);
     if st.key != key || st.avg.len() != points {
         (st.key, st.n, st.avg, st.max, st.min) = (key, 0, cur.clone(), cur.clone(), cur.clone());
+        st.psd = psd.clone();
     }
     st.n = st.n.saturating_add(1);
     let wgt = 1.0 / st.n.min(s.averaging.max(1)) as f64;
@@ -308,13 +334,23 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
         st.max[i] = st.max[i].max(cur[i]);
         st.min[i] = st.min[i].min(cur[i]);
     }
+    for (avg, p) in st.psd.iter_mut().zip(&psd) {
+        *avg += (p - *avg) * wgt;
+    }
+    let psd = if s.trace == Trace::Average { st.psd.clone() } else { psd };
     let out = match s.trace {
         Trace::Normal => &cur,
         Trace::Average => &st.avg,
         Trace::MaxHold => &st.max,
         Trace::MinHold => &st.min,
     };
-    let (lines, floor) = found.unwrap_or_else(|| find_lines(out, start, ddf, mean * mean, s.window, fs / l as f64));
+    let floor =
+        noise_density(&psd, (start, stop, df), (s.window, fs / l as f64), s.trace == Trace::Average, &found) * rbw;
+    let lines = if s.trace == Trace::Normal {
+        found
+    } else {
+        find_lines(out, start, ddf, mean * mean, s.window, fs / l as f64)
+    };
     let dbv = out.iter().map(|&p| (10.0 * p.max(1e-30).log10()) as f32).collect();
     Spectrum {
         f0: start,
@@ -325,7 +361,111 @@ pub fn analyze(v: &[f32], dt: f64, s: &Settings, state: &mut Option<Avg>) -> Spe
         lines,
         lobe,
         floor_dbv: 10.0 * floor.max(1e-30).log10(),
+        psd,
+        psd_df: df,
     }
+}
+
+/// Convert one-sided RBW powers to density, conserving power in the half-width endpoint cells.
+fn power_density(pow: &[f64], rbw: f64, df: f64, mean: f64) -> Vec<f64> {
+    let mut psd: Vec<f64> = pow.iter().map(|p| p / rbw).collect();
+    psd[0] = 2.0 * (psd[0] + mean * mean / df);
+    let last = psd.len() - 1;
+    psd[last] *= 2.0;
+    psd
+}
+
+/// A cell counts as noise while the side lobes of every line found put less than this share of the floor into it.
+const LEAK_SHARE: f64 = 0.01;
+/// Fewest cells a floor is taken over: where a window's side lobes cover more of the band (Rect, Hamming under a strong
+/// line), the floor stays with the least leaked cells that still give this many, and reads the leakage there.
+const FLOOR_CELLS: usize = 16;
+
+/// Mean noise density (V²/Hz) of `psd` in the band: outside DC, outside each line's main lobe, and outside the reach
+/// of its side lobes (`sidelobe_db`) above `LEAK_SHARE` of the floor, which the estimate itself sets: it starts from
+/// the main lobes alone and narrows while it falls (a few rounds). A mean, not a percentile, so it does not depend on
+/// the Welch degrees of freedom; the decile heuristic only locates lines.
+fn noise_density(
+    psd: &[f64],
+    (start, stop, df): (f64, f64, f64),
+    (window, bin): (Window, f64),
+    averaged: bool,
+    current_lines: &[Marker],
+) -> f64 {
+    let lines = if averaged {
+        let (a, b) = ((start / df).ceil() as usize, (stop / df).floor() as usize);
+        find_lines(&psd[a..=b], a as f64 * df, df, 0.0, window, bin)
+    } else {
+        current_lines.to_vec()
+    };
+    let lobe = lobe_bins(window) * bin;
+    // the cells of the band without DC, its lobe and Nyquist; sums over any part of them from prefix sums
+    let i0 = ((start.max(lobe) / df).ceil() as usize).max(1);
+    let i1 = ((stop / df).floor() as usize).min(psd.len().saturating_sub(2));
+    if i1 < i0 {
+        return 0.0;
+    }
+    let mut prefix = Vec::with_capacity(psd.len() + 1);
+    prefix.push(0.0);
+    for p in psd {
+        prefix.push(prefix.last().copied().unwrap_or(0.0) + p);
+    }
+    // each line's peak density: the largest cell of its main lobe
+    let at = |f: f64| ((f / df).round().max(0.0) as usize).min(psd.len() - 1);
+    let peaks: Vec<(f64, f64)> = lines
+        .iter()
+        .map(|l| (l.f, psd[at(l.f - lobe)..=at(l.f + lobe)].iter().fold(0.0f64, |a, &b| a.max(b))))
+        .collect();
+    // mean over the cells outside each line's reach for a floor `level` (None: main lobes only)
+    let mean_outside = |level: Option<f64>| {
+        let mut cut: Vec<(usize, usize)> = peaks
+            .iter()
+            .map(|&(f, p)| {
+                let reach = match level {
+                    Some(l) if l > 0.0 && p > 0.0 => {
+                        sidelobe_reach(window, 10.0 * (p / (LEAK_SHARE * l)).log10()) * bin
+                    }
+                    _ => 0.0,
+                };
+                let r = reach.max(1.2 * lobe);
+                (((f - r) / df).floor().max(0.0) as usize + 1, ((f + r) / df).ceil() as usize)
+            })
+            .filter(|&(a, b)| b > a)
+            .collect();
+        cut.sort_unstable();
+        let (mut sum, mut count, mut next) = (0.0, 0usize, i0);
+        for (a, b) in cut.into_iter().chain(std::iter::once((i1 + 1, i1 + 1))) {
+            let (a, b) = (a.clamp(i0, i1 + 1), b.clamp(i0, i1 + 1));
+            if a > next {
+                sum += prefix[a] - prefix[next];
+                count += a - next;
+            }
+            next = next.max(b);
+        }
+        (count >= FLOOR_CELLS).then(|| sum / count as f64)
+    };
+    let Some(mut floor) = mean_outside(None) else { return 0.0 };
+    for _ in 0..8 {
+        match mean_outside(Some(floor)) {
+            Some(lower) if lower < floor * 0.999 => floor = lower,
+            Some(lower) => return lower,
+            None => {
+                // side lobes over the whole band at this level: the lowest level that still leaves `FLOOR_CELLS`
+                // cells, between this floor (too few) and the main lobes alone (enough), halved in decibels
+                let (mut few, mut enough) = (floor.log10(), (floor * 1e12).log10());
+                for _ in 0..24 {
+                    let mid = 0.5 * (few + enough);
+                    if mean_outside(Some(10f64.powf(mid))).is_some() {
+                        enough = mid;
+                    } else {
+                        few = mid;
+                    }
+                }
+                return mean_outside(Some(10f64.powf(enough))).unwrap_or(floor);
+            }
+        }
+    }
+    floor
 }
 
 /// Lines kept by the search.
@@ -343,12 +483,12 @@ const SPUR_DB: f64 = 40.0;
 /// Higher orders than this are no harmonics to rank by: everything lies near one of them.
 const MAX_HARMONIC: f64 = 64.0;
 
-/// Spectral lines in the power values `p` (bin i at f0 + i df), strongest first, and the noise floor. A line is a local
+/// Spectral lines in the power values `p` (bin i at f0 + i df), strongest first. A line is a local
 /// maximum over the floor, outside the main lobe and the side lobes of every stronger line. On a trace with DC in it, `dc`
 /// is its power: it counts as such a line, so its skirt is no line. `bin` is the FFT bin width of the window's length.
-fn find_lines(p: &[f64], f0: f64, df: f64, dc: f64, w: Window, bin: f64) -> (Vec<Marker>, f64) {
+fn find_lines(p: &[f64], f0: f64, df: f64, dc: f64, w: Window, bin: f64) -> Vec<Marker> {
     if p.len() < 8 {
-        return (Vec::new(), 0.0);
+        return Vec::new();
     }
     let mut q: Vec<f64> = p.iter().step_by((p.len() / 2048).max(1)).copied().collect();
     let tenth = q.len() / 10;
@@ -375,8 +515,7 @@ fn find_lines(p: &[f64], f0: f64, df: f64, dc: f64, w: Window, bin: f64) -> (Vec
         }
     }
     let half = ((lobe * bin / df).ceil() as usize).clamp(2, 300);
-    let lines = at
-        .iter()
+    at.iter()
         .filter_map(|&i| {
             let (a, b) = (i.saturating_sub(half), (i + half + 1).min(p.len()));
             let part = Spectrum {
@@ -387,8 +526,7 @@ fn find_lines(p: &[f64], f0: f64, df: f64, dc: f64, w: Window, bin: f64) -> (Vec
             };
             interpolate_peak(&part, i - a)
         })
-        .collect();
-    (lines, floor)
+        .collect()
 }
 
 /// Up to `n` lines of the trace, strongest first: harmonics of the fundamental, and what else stands within `SPUR_DB` of
@@ -555,14 +693,23 @@ pub fn delta(reference: Marker, m: Marker) -> Marker {
 // ---------------------------------------------------------------------------------------------------------------
 // channel power, occupied bandwidth
 
-/// Power (V²) between `f_lo` and `f_hi`: sum of the display bins scaled by display bin width / RBW (exact with the
-/// Avg detector, a good approximation with Sample).
+/// Quantitative cells clipped to the displayed band and the requested integration bounds.
+fn power_cells(s: &Spectrum, f_lo: f64, f_hi: f64) -> impl Iterator<Item = (f64, f64, f64)> + '_ {
+    let lo = f_lo.max(s.f0).max(0.0);
+    let hi = f_hi.min(s.freq(s.dbv.len().saturating_sub(1)));
+    let nyquist = s.psd.len().saturating_sub(1) as f64 * s.psd_df;
+    s.psd.iter().enumerate().filter_map(move |(i, &density)| {
+        let f = i as f64 * s.psd_df;
+        let a = (f - 0.5 * s.psd_df).max(lo);
+        let b = (f + 0.5 * s.psd_df).min(hi).min(nyquist);
+        (b > a).then_some((a, b, density * (b - a)))
+    })
+}
+
+/// Power (V²) between `f_lo` and `f_hi`, integrated from Welch density independently of the display detector.
+/// Average uses the linear-power averaged density. MaxHold and MinHold retain the current record's quantitative data.
 pub fn channel_power(s: &Spectrum, f_lo: f64, f_hi: f64) -> f64 {
-    if s.dbv.is_empty() || !(s.rbw > 0.0) {
-        return 0.0;
-    }
-    let k = s.df / s.rbw;
-    (0..s.dbv.len()).filter(|&i| (f_lo..=f_hi).contains(&s.freq(i))).map(|i| s.power(i) * k).sum()
+    power_cells(s, f_lo, f_hi).map(|(_, _, power)| power).sum()
 }
 
 /// Adjacent-channel power ratio. The main band is `width` hertz centred on the peak bin. The lower and upper
@@ -602,34 +749,27 @@ pub fn acpr(s: &Spectrum, width: f64, spacing: f64) -> Acpr {
     Acpr { ratio: (pl + pu) / pch, lower_db: db(pl), upper_db: db(pu) }
 }
 
-/// Occupied bandwidth: the band (f_lo, f_hi) holding `pct` % of the trace power, with (100 - pct) / 2 % below and
-/// above it (99 % OBW: pct = 99).
+/// Occupied bandwidth: the band holding `pct` % of the quantitative power, with (100 - pct) / 2 % in each tail.
 pub fn occupied_bw(s: &Spectrum, pct: f64) -> Option<(f64, f64)> {
-    let p: Vec<f64> = (0..s.dbv.len()).map(|i| s.power(i)).collect();
-    let total: f64 = p.iter().sum();
+    let cells: Vec<_> = power_cells(s, f64::NEG_INFINITY, f64::INFINITY).collect();
+    let total: f64 = cells.iter().map(|c| c.2).sum();
     if !(total > 0.0) {
         return None;
     }
     let tail = total * (1.0 - pct.clamp(0.0, 100.0) / 100.0) / 2.0;
-    // fractional bin where the cumulative power reaches `target` (from the given side)
-    let find = |target: f64, rev: bool| {
+    let find = |reverse: bool| {
         let mut acc = 0.0;
-        for j in 0..p.len() {
-            let i = if rev { p.len() - 1 - j } else { j };
-            if acc + p[i] >= target {
-                let a = if p[i] > 0.0 { (target - acc) / p[i] } else { 0.0 };
-                return if rev { i as f64 + 0.5 - a } else { i as f64 - 0.5 + a };
+        for j in 0..cells.len() {
+            let (a, b, power) = cells[if reverse { cells.len() - 1 - j } else { j }];
+            if acc + power >= tail {
+                let part = if power > 0.0 { (tail - acc) / power } else { 0.0 };
+                return if reverse { b - part * (b - a) } else { a + part * (b - a) };
             }
-            acc += p[i];
+            acc += power;
         }
-        if rev {
-            0.0
-        } else {
-            (p.len() - 1) as f64
-        }
+        s.f0
     };
-    let (a, b) = (find(tail, false), find(tail, true));
-    Some((s.f0 + a.max(0.0) * s.df, s.f0 + b.min((p.len() - 1) as f64) * s.df))
+    Some((find(false), find(true)))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
