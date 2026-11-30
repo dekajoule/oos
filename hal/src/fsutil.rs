@@ -24,7 +24,7 @@ pub fn data_close(what: &str) -> Result<String, String> {
     }
 }
 
-/// What a failed sync of the directory after the rename means.
+/// Whether to sync the directory after a backup, publication or rollback, and how to handle failure.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirSync {
     /// the directory is not synced
@@ -32,8 +32,21 @@ pub enum DirSync {
     /// synced, a failure is ignored
     #[default]
     BestEffort,
-    /// synced, a failure is the caller's error (Unix only: Windows opens no directory as a file)
+    /// synced, a failure is the caller's error
     Required,
+}
+
+impl DirSync {
+    fn sync(self, path: &Path, sync: &mut impl FnMut(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+        match self {
+            Self::Skip => Ok(()),
+            Self::BestEffort => {
+                let _ = sync(path);
+                Ok(())
+            }
+            Self::Required => sync(path),
+        }
+    }
 }
 
 /// How `write_atomic` writes.
@@ -57,7 +70,7 @@ fn appended(path: &Path, ext: &str) -> PathBuf {
 
 /// Replaces `path` with `bytes` in one step (see the module). The directory must exist.
 pub fn write_atomic(path: &Path, bytes: &[u8], o: &Opts) -> std::io::Result<()> {
-    write_atomic_with(path, bytes, o, |from, to| std::fs::rename(from, to))
+    write_atomic_with(path, bytes, o, |from, to| std::fs::rename(from, to), sync_dir)
 }
 
 fn write_atomic_with(
@@ -65,18 +78,12 @@ fn write_atomic_with(
     bytes: &[u8],
     o: &Opts,
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let staged = Prepared::new(path, bytes, o)?;
-    staged.backup(&mut rename)?;
+    staged.backup_with(&mut rename, &mut sync)?;
     staged.publish(&mut rename)?;
-    match o.dir_sync {
-        DirSync::Skip => Ok(()),
-        DirSync::BestEffort => {
-            let _ = sync_dir(path);
-            Ok(())
-        }
-        DirSync::Required => sync_dir(path).map_err(|e| std::io::Error::other(Published(e))),
-    }
+    o.dir_sync.sync(path, &mut sync).map_err(|e| std::io::Error::other(Published(e)))
 }
 
 /// The replacement is visible, but syncing its directory failed. Retrying is a new save.
@@ -97,6 +104,7 @@ pub struct Prepared {
     tmp: PathBuf,
     bak: bool,
     existed: bool,
+    dir_sync: DirSync,
 }
 
 impl Prepared {
@@ -105,7 +113,8 @@ impl Prepared {
         if tmp == path || tmp == appended(path, ".bak") || tmp == appended(path, ".bak.new") {
             return Err(std::io::Error::other("temporary path overlaps live or backup file"));
         }
-        let staged = Self { path: path.to_path_buf(), tmp, bak: o.bak, existed: path.try_exists()? };
+        let staged =
+            Self { path: path.to_path_buf(), tmp, bak: o.bak, existed: path.try_exists()?, dir_sync: o.dir_sync };
         remove_stale(&staged.tmp)?;
         let mut open = std::fs::OpenOptions::new();
         open.write(true).create_new(true);
@@ -119,6 +128,14 @@ impl Prepared {
     }
 
     pub fn backup(&self, rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+        self.backup_with(rename, &mut sync_dir)
+    }
+
+    fn backup_with(
+        &self,
+        rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
+        sync: &mut impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         if self.bak && self.existed {
             let pending = appended(&self.path, ".bak.new");
             remove_stale(&pending)?;
@@ -127,7 +144,7 @@ impl Prepared {
             let result = rename(&pending, &appended(&self.path, ".bak"));
             let _ = std::fs::remove_file(pending);
             result?;
-            sync_dir(&self.path)?;
+            self.dir_sync.sync(&self.path, sync)?;
         }
         Ok(())
     }
@@ -146,7 +163,7 @@ impl Prepared {
         } else {
             std::fs::remove_file(&self.path)?;
         }
-        sync_dir(&self.path)
+        self.dir_sync.sync(&self.path, &mut sync_dir)
     }
 }
 
@@ -231,19 +248,71 @@ mod failure_tests {
     use super::*;
 
     #[test]
+    fn backup_and_publication_follow_the_requested_directory_sync_policy() {
+        let root = std::env::temp_dir().join(format!("oos-sync-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let live = root.join("cal.hex");
+        for policy in [DirSync::Skip, DirSync::BestEffort, DirSync::Required] {
+            for fail_at in [1, 2] {
+                std::fs::write(&live, b"old").unwrap();
+                let mut calls = 0;
+                let result = write_atomic_with(
+                    &live,
+                    b"new",
+                    &Opts { bak: true, dir_sync: policy, ..Default::default() },
+                    |from, to| std::fs::rename(from, to),
+                    |_| {
+                        calls += 1;
+                        if calls == fail_at {
+                            Err(std::io::Error::other("injected directory sync failure"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert_eq!(
+                    calls,
+                    if policy == DirSync::Skip {
+                        0
+                    } else if policy == DirSync::Required {
+                        fail_at
+                    } else {
+                        2
+                    }
+                );
+                assert_eq!(result.is_err(), policy == DirSync::Required);
+                let published = policy != DirSync::Required || fail_at == 2;
+                assert_eq!(std::fs::read(&live).unwrap(), if published { b"new" } else { b"old" });
+                assert_eq!(std::fs::read(appended(&live, ".bak")).unwrap(), b"old");
+                if let Err(error) = result {
+                    assert_eq!(error.get_ref().unwrap().is::<Published>(), published);
+                }
+                assert!(!appended(&live, ".new").exists());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn failed_publish_keeps_live_calibration() {
         let root = std::env::temp_dir().join(format!("oos-failed-publish-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let live = root.join("cal.hex");
         std::fs::write(&live, b"old").unwrap();
         std::fs::write(appended(&live, ".bak"), b"previous").unwrap();
-        let result = write_atomic_with(&live, b"new", &Opts { bak: true, ..Default::default() }, |from, to| {
-            if to == live {
-                Err(std::io::Error::other("injected publish failure"))
-            } else {
-                std::fs::rename(from, to)
-            }
-        });
+        let result = write_atomic_with(
+            &live,
+            b"new",
+            &Opts { bak: true, ..Default::default() },
+            |from, to| {
+                if to == live {
+                    Err(std::io::Error::other("injected publish failure"))
+                } else {
+                    std::fs::rename(from, to)
+                }
+            },
+            sync_dir,
+        );
         assert!(result.is_err());
         assert_eq!(std::fs::read(&live).unwrap(), b"old");
         std::fs::remove_dir_all(root).unwrap();

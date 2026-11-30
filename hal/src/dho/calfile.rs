@@ -106,12 +106,15 @@ fn save_all_with(
     stamp: Stamp,
     mut rename: impl FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    use crate::fsutil::{self, Opts, Prepared};
-    for (index, (name, _)) in files.iter().enumerate() {
-        if files[..index].iter().any(|(previous, _)| previous == name) {
-            return Err(std::io::Error::other("duplicate calibration target"));
-        }
+    use crate::fsutil::{self, DirSync, Opts, Prepared};
+    let mut paths = std::collections::HashSet::new();
+    for (name, _) in files {
         check_destination(dir, name)?;
+        for suffix in ["", ".new", ".bak", ".bak.new", ".restore.new"] {
+            if !paths.insert(format!("{name}{suffix}")) {
+                return Err(std::io::Error::other("overlapping calibration targets or sidecars"));
+            }
+        }
     }
     std::fs::create_dir_all(dir)?;
     let staged: Vec<_> = files
@@ -120,7 +123,7 @@ fn save_all_with(
             Prepared::new(
                 &std::path::Path::new(dir).join(name),
                 &build(payload, stamp),
-                &Opts { bak: true, ..Default::default() },
+                &Opts { bak: true, dir_sync: DirSync::Required, ..Default::default() },
             )
         })
         .collect::<Result<_, _>>()?;
@@ -294,6 +297,42 @@ mod save_failures {
             fs::write(p.join(format!("{name}.bak")), b"previous").unwrap();
         }
         p
+    }
+
+    #[test]
+    fn overlapping_targets_and_sidecars_are_rejected_before_staging() {
+        // a.restore also overlaps a's rollback sidecar through its own .new file.
+        for suffix in ["", ".new", ".bak", ".bak.new", ".restore.new", ".restore"] {
+            for reverse in [false, true] {
+                let p = dir("overlap");
+                let other = format!("a{suffix}");
+                let mut names = ["a", other.as_str()];
+                if reverse {
+                    names.reverse();
+                }
+                for name in names {
+                    for sidecar in ["", ".new", ".bak", ".bak.new", ".restore.new"] {
+                        let name = format!("{name}{sidecar}");
+                        fs::write(p.join(&name), name.as_bytes()).unwrap();
+                    }
+                }
+                let before: Vec<_> = fs::read_dir(&p)
+                    .unwrap()
+                    .map(|entry| {
+                        let path = entry.unwrap().path();
+                        let bytes = fs::read(&path).unwrap();
+                        (path, bytes)
+                    })
+                    .collect();
+                let files: Vec<_> = names.into_iter().map(|name| (name, b"new".as_slice())).collect();
+                assert!(save_all(p.to_str().unwrap(), &files, now()).is_err(), "{names:?}");
+                assert_eq!(fs::read_dir(&p).unwrap().count(), before.len());
+                for (path, bytes) in before {
+                    assert_eq!(fs::read(path).unwrap(), bytes);
+                }
+                fs::remove_dir_all(p).unwrap();
+            }
+        }
     }
 
     #[test]
