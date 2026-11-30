@@ -1,6 +1,6 @@
 # ADR 0091: A `mod.rs` that only gains module lines is not a file two pull requests share
 
-- Status: proposed
+- Status: accepted (2026-11-30, by the maintainer)
 - Date: 2026-11-29
 - Category: process
 

@@ -1,6 +1,6 @@
 # ADR 0089: An empty Allowed list admits this network only, not every address
 
-- Status: proposed
+- Status: accepted (2026-11-30, by the maintainer)
 - Date: 2026-11-29
 - Category: system
 

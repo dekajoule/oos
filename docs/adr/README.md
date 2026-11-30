@@ -105,8 +105,8 @@ A decision that touches two categories goes where its consequences are largest a
 | [0086](process/0086-unsafe-stands-only-in-the-files-a-list-names.md) | process | `unsafe` stands only in the files a list names | proposed |
 | [0087](process/0087-a-change-of-the-gpu-helper-builds-it-and-compares-its-pictures-in-ci.md) | process | A change of the GPU helper builds it and compares its pictures in CI | proposed |
 | [0088](code/0088-acquisition-and-drawing-follow-one-plan-per-screen-step-and-draw-a-record-from-one-pass-over-its-codes.md) | code | Acquisition and drawing follow one plan per screen step, and draw a record from one pass over its codes | proposed |
-| [0089](system/0089-an-empty-allowed-list-admits-this-network-only.md) | system | An empty Allowed list admits this network only, not every address | proposed |
-| [0091](process/0091-a-mod-rs-that-only-gains-module-lines-is-not-a-file-two-pull-requests-share.md) | process | A `mod.rs` that only gains module lines is not a file two pull requests share | proposed |
+| [0089](system/0089-an-empty-allowed-list-admits-this-network-only.md) | system | An empty Allowed list admits this network only, not every address | accepted |
+| [0091](process/0091-a-mod-rs-that-only-gains-module-lines-is-not-a-file-two-pull-requests-share.md) | process | A `mod.rs` that only gains module lines is not a file two pull requests share | accepted |
 | [0092](system/0092-the-image-busybox-has-the-applets-host-tools-run-over-ssh.md) | system | The image's busybox has the applets the host tools run over SSH, flock among them | proposed |
 <!-- end of the index -->
 
