@@ -431,3 +431,24 @@ Builds for the unit: `--target aarch64-unknown-linux-musl` (static, rust-lld).
 - UI state: settings survive oos-ui restarts within a boot (`/tmp/oos-ui.setup`); the settings of the scope itself
   (NTP, time zone, Ethernet) are in `/oos/system.conf` (`sysconf`, `network.md`), apart from the setups; the power key
   talks to the panel MCU (`FA 05 02`, dialog, `FA 05 01/03`; `protocols/board.md` 4).
+
+### Automatic startup setup storage
+
+The device loop samples setup text every two seconds on its own monotonic clock. `ui::startup_store` uses the
+shared `Worker` for one storage operation at a time and keeps only the newest candidate, bounded to 64 KiB. Each
+observed edit restarts a 60-second stability window; no candidate is promoted until acquisition startup records
+a successful finish. Dismissing a failed or stalled startup does not qualify. An unchanged restored setup needs
+no first write. A crash or mains switch-off before promotion leaves the previous startup setup in place.
+
+The `startup-store` thread performs one input-to-result job per publication, so it is a `Worker`, as ADR 0061
+specifies for jobs. The device loop owns and polls it because it also owns setup persistence and shutdown;
+it is outside `Ui::step` and its `POLLS` list. Card replacement uses the existing durable setup helper, followed
+by the RAM copy. Failed publication stays dirty and retries with bounded backoff. Ordinary promotion never
+waits for storage in the frame loop.
+
+Clean quit and the power key flush the current setup, close worker admission and join the writer before storage
+closes. These deliberate exits wait for storage completion, without a timeout that could allow a write after
+`data_close`. A stalled write therefore delays shutdown. If the MCU does not cut power, `power` reopens storage
+successfully before a new persistence worker is started; otherwise writes stay disabled and a toast explains why.
+This policy is host-tested with injected time and event-controlled
+writes, not yet verified on hardware.

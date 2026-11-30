@@ -886,8 +886,9 @@ fn a_client_that_reads_nothing_does_not_hold_the_frame_loop() {
     });
     let t = std::time::Instant::now();
     while !reader.is_finished() {
-        assert!(t.elapsed() < HANG);
+        assert!(t.elapsed() < HANG, "the slow reader never received all replies");
         s.poll(&mut ui, &cv);
+        std::thread::yield_now();
     }
     let got = reader.join().unwrap();
     let lines: Vec<&[u8]> = got.split(|&c| c == b'\n').filter(|l| !l.is_empty()).collect();

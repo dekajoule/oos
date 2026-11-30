@@ -70,6 +70,11 @@ impl Ui {
         self.start_up.last = Some(s.view.clone());
     }
 
+    /// Acquisition startup emitted a successful finish, independently of screen dismissal.
+    pub(crate) fn start_up_succeeded(&self) -> bool {
+        self.start_up.last.as_ref().is_some_and(|view| view.finished == Some(Ok(())))
+    }
+
     /// The screen is up (the scope screen and its input wait).
     pub fn start_up_active(&self) -> bool {
         let Some(s) = &self.start_up.screen else { return false };
@@ -513,6 +518,7 @@ mod tests {
         if let Ok(d) = std::env::var("OOS_SHOT_DIR") {
             let _ = std::fs::write(format!("{}/start-up-done.png", d), crate::store::png_of(&cv));
         }
+        assert!(u.start_up_succeeded());
         assert_eq!(u.start_up_summary().unwrap(), "Start-up 18.0 s, warnings: Calibration data");
         // with a warning it stays 5 s, then the scope screen
         u.now += 4.0;
@@ -546,6 +552,7 @@ mod tests {
         }
         assert!(u.start_up_input(&Ev::Touch { id: 0, phase: Phase::Up, x: 10, y: 10 }));
         assert!(!u.start_up_active());
+        assert!(!u.start_up_succeeded());
         assert_eq!(u.start_up_summary().unwrap(), "Start-up stopped at FPGA image (14.1 s)");
     }
 
@@ -561,10 +568,12 @@ mod tests {
         u.power.open = false;
         // 61 s without a line: a tap leaves
         u.start_up_update(&text, 75.5);
+        assert!(!u.start_up_succeeded());
         let mut cv = Canvas::new(PANEL_W, PANEL_H);
         u.draw_start_up(&mut cv);
         assert!(u.start_up_input(&Ev::Touch { id: 0, phase: Phase::Up, x: 10, y: 10 }));
         assert!(!u.start_up_active());
+        assert!(!u.start_up_succeeded());
     }
 
     #[test]
@@ -573,5 +582,6 @@ mod tests {
         let mut u = ui();
         u.start_up_update(&(line(4.0, "run", "FPGA image", "") + &line(18.0, "end", "", "")), 300.0);
         assert!(!u.start_up_active());
+        assert!(u.start_up_succeeded());
     }
 }

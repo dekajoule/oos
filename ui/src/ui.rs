@@ -71,6 +71,7 @@ mod sertrig;
 mod service;
 mod sim;
 pub mod startup;
+pub(crate) mod startup_store;
 mod strip;
 mod sysinfo;
 mod tables;

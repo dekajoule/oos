@@ -54,3 +54,8 @@ Signatures protect against damaged files, not against an attacker: the community
   `sudo python3 boot/card-install.py restore /dev/rdiskM --backup OOS-rescue/recovery.bin`
 
 OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `parameter` partitions.
+
+A new startup setup is saved automatically after 60 seconds of stable operation without edits. If you switch off
+at the mains, changes of the last minute are not kept; previously the save interval was two seconds. A crash before promotion also loses those changes. Use the power key to save the current settings
+before switching off. A slow or stalled storage write delays that shutdown until the writer finishes. Explicit
+user saves retain their existing behaviour. This policy is not yet verified on hardware.

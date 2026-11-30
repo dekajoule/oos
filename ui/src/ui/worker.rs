@@ -19,6 +19,7 @@ pub(in crate::ui) struct Worker<J, R> {
     jobs: mpsc::SyncSender<J>,
     results: mpsc::Receiver<R>,
     busy: bool,
+    thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
     ready: Option<R>,
 }
@@ -28,7 +29,7 @@ impl<J: Send + 'static, R: Send + 'static> Worker<J, R> {
     pub(in crate::ui) fn spawn(name: &str, mut run: impl FnMut(J) -> R + Send + 'static) -> std::io::Result<Self> {
         let (jobs, requests) = mpsc::sync_channel::<J>(1);
         let (finished, results) = mpsc::sync_channel(1);
-        std::thread::Builder::new().name(name.into()).spawn(move || {
+        let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
             while let Ok(job) = requests.recv() {
                 if finished.send(run(job)).is_err() {
                     break;
@@ -39,6 +40,7 @@ impl<J: Send + 'static, R: Send + 'static> Worker<J, R> {
             jobs,
             results,
             busy: false,
+            thread: Some(thread),
             #[cfg(test)]
             ready: None,
         })
@@ -73,6 +75,27 @@ impl<J, R> Worker<J, R> {
         Ok(result)
     }
 
+    /// Finish admitted work before shutdown. A slow write must never count as completed on a timeout.
+    pub(in crate::ui) fn finish(&mut self) -> Result<R, mpsc::RecvError> {
+        #[cfg(test)]
+        if let Some(result) = self.ready.take() {
+            self.busy = false;
+            return Ok(result);
+        }
+        let result = self.results.recv()?;
+        self.busy = false;
+        Ok(result)
+    }
+
+    /// Close admission and join the thread before the caller can close storage.
+    pub(in crate::ui) fn stop(self) -> Result<(), &'static str> {
+        drop(self.jobs);
+        match self.thread {
+            Some(thread) => thread.join().map_err(|_| "worker panicked"),
+            None => Ok(()),
+        }
+    }
+
     /// Waits up to `timeout` for the result of the job that is out; the bound only turns a hang into a failure.
     #[cfg(test)]
     pub(in crate::ui) fn wait(&mut self, timeout: std::time::Duration) -> Result<R, mpsc::RecvTimeoutError> {
@@ -100,7 +123,7 @@ impl<J, R> Worker<J, R> {
     pub(in crate::ui) fn manual() -> (Self, mpsc::Receiver<J>, mpsc::SyncSender<R>) {
         let (jobs, requests) = mpsc::sync_channel(1);
         let (finished, results) = mpsc::sync_channel(1);
-        (Self { jobs, results, busy: false, ready: None }, requests, finished)
+        (Self { jobs, results, busy: false, thread: None, ready: None }, requests, finished)
     }
 }
 

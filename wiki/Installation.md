@@ -262,3 +262,6 @@ card has to come out ([Troubleshooting](https://github.com/dekajoule/oos/wiki/Tr
 Switch the scope off at the mains and wait 30 seconds between two starts of OOS.
 
 Going back to stock, for one start or for good: [[Updates and Going Back]].
+
+For the automatic startup save interval and how to keep recent edits when switching off, see
+[[Updates and Going Back]].

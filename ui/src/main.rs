@@ -588,7 +588,7 @@ const SPLASH: [&str; 2] = ["/tmp/oos-splash.ppm", "/etc/oos/splash.ppm"];
 /// Linux to halt is not known; an update job keeps the card busy and refuses the power-off (`Ui::update_busy`). When
 /// the power has not gone after `POWER_WAIT_MS`, /oos is made writable again (`reopen`).
 #[cfg(target_os = "linux")]
-fn power(inp: &mut input::Inputs, a: ui::PowerAction) {
+fn power(inp: &mut input::Inputs, a: ui::PowerAction) -> bool {
     use board::Board;
     eprintln!("oos-ui: power {:?}", a);
     inp.set_leds(0);
@@ -610,10 +610,14 @@ fn power(inp: &mut input::Inputs, a: ui::PowerAction) {
     std::thread::sleep(std::time::Duration::from_millis(POWER_WAIT_MS));
     if closed.is_ok() {
         match oos_hal::fsutil::data_close("reopen") {
-            Ok(l) => eprintln!("oos-ui: power {:?} did not come; {}", a, l),
+            Ok(l) => {
+                eprintln!("oos-ui: power {:?} did not come; {}", a, l);
+                return true;
+            }
             Err(e) => eprintln!("oos-ui: power {:?} did not come; {}", a, e),
         }
     }
+    false
 }
 
 /// How long `power` waits for the MCU to cut the power before it gives the card back.
@@ -752,8 +756,9 @@ struct Device {
     clock: pacing::Clock,
     pacer: pacing::Pacer,
     cv: Canvas,
-    setup_t: std::time::Instant,
-    setup_last: String,
+    startup_store: ui::startup_store::Startup,
+    setup_clock: std::time::Instant,
+    setup_sample: std::time::Duration,
     start_up: Option<String>,
     inp: input::Inputs,
     disp: drm::Display,
@@ -766,8 +771,8 @@ impl Device {
     /// no monitor and no GPU yet.
     fn new(mut ui: Ui, disp: drm::Display, inp: input::Inputs, start_up: Option<String>, args: &[String]) -> Device {
         use std::time::Instant;
-        let setup_last = store::setup_text(&ui.m);
-        let setup_t = Instant::now();
+        let card = sysconf::data_partition().then(|| std::path::PathBuf::from("/oos/oos-ui.setup"));
+        let startup_store = ui::startup_store::Startup::spawn(SETUP_FILE.into(), card);
         ui.info = std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .map(|s| format!("Linux {}", s.trim()))
             .unwrap_or_default();
@@ -878,8 +883,9 @@ impl Device {
             clock,
             pacer,
             cv,
-            setup_t,
-            setup_last,
+            startup_store,
+            setup_clock: Instant::now(),
+            setup_sample: std::time::Duration::ZERO,
             start_up,
             inp,
             disp,
@@ -1346,7 +1352,14 @@ impl Device {
             self.inp.send(&board::board().panel_cmd(c));
         }
         if let Some(a) = self.ui.power.action.take() {
-            power(&mut self.inp, a);
+            self.flush_setup();
+            if power(&mut self.inp, a) {
+                // The MCU did not cut power, and storage was reopened successfully.
+                let card = sysconf::data_partition().then(|| "/oos/oos-ui.setup".into());
+                self.startup_store = ui::startup_store::Startup::spawn(SETUP_FILE.into(), card);
+            } else {
+                self.ui.toast("Setup storage remains closed; restart OOS before editing");
+            }
         }
         self.save_setup();
         if self.net_t.is_none_or(|t| t.elapsed().as_secs() >= 5) {
@@ -1370,30 +1383,22 @@ impl Device {
         }
     }
 
-    /// The settings to SETUP_FILE every 2 s when they changed, and to OOS's own data partition.
+    /// Promote only after this exact setup runs stably; disk I/O stays on the bounded worker.
     fn save_setup(&mut self) {
-        use std::time::Instant;
-        let setup_path = std::path::Path::new(SETUP_FILE);
-        if self.setup_t.elapsed().as_secs() >= 2 {
-            self.setup_t = Instant::now();
-            let t = store::setup_text(self.ui.setup_model());
-            if t != self.setup_last {
-                let tmp = format!("{}.new", SETUP_FILE);
-                if std::fs::write(&tmp, &t).and_then(|_| std::fs::rename(&tmp, setup_path)).is_ok() {
-                    // and across power cycles on OOS's own data partition (rcS copies it back to /tmp at boot), synced
-                    // before the rename: a power cut leaves the old set-up or the new one. A failed write there is
-                    // tried again on the next pass: the text counts as saved only when it is on the card too
-                    let card = sysconf::data_partition().then_some(std::path::Path::new("/oos/oos-ui.setup"));
-                    if store::setup_on_card(card, &t) {
-                        self.setup_last = t;
-                    }
-                }
-            }
+        let now = self.setup_clock.elapsed();
+        if now.saturating_sub(self.setup_sample).as_secs() >= 2 {
+            self.setup_sample = now;
+            observe_setup(&mut self.startup_store, &self.ui, now);
         }
+    }
+
+    fn flush_setup(&mut self) {
+        self.startup_store.flush(store::setup_text(self.ui.setup_model()));
     }
 
     /// Goodbyes on the network (SIGTERM, quit), LEDs off, the monitor closed and the panel restored.
     fn close(mut self) {
+        self.flush_setup();
         // goodbyes on the network (SIGTERM, quit)
         self.mdns.stop();
         self.inp.set_leds(0);
@@ -1408,6 +1413,11 @@ impl Device {
         self.disp.keep_open();
         self.inp.keep_open();
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn observe_setup(startup: &mut ui::startup_store::Startup, ui: &Ui, now: std::time::Duration) {
+    startup.observe(store::setup_text(ui.setup_model()), now, ui.start_up_succeeded());
 }
 
 /// The monitor's buffers as GPU targets from `base` on; false when one could not be taken.
@@ -1502,6 +1512,43 @@ fn pick_addresses(mut v: Vec<(String, std::net::Ipv4Addr, bool)>) -> ((String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_promotion_preserves_an_unchanged_setup() {
+        let dir = std::env::temp_dir().join(format!("oos-device-unchanged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("setup");
+        let mut ui = ui::testkit::demo_ui();
+        ui.start_up_begin(None);
+        ui.start_up_update(&oos_hal::bootstatus::line(1.0, "end", "", ""), 1.0);
+        std::fs::write(&path, store::setup_text(ui.setup_model())).unwrap();
+        let mut startup = ui::startup_store::Startup::spawn(path.clone(), None);
+        // A write would fail: successful completion must mean no publication was submitted.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        observe_setup(&mut startup, &ui, std::time::Duration::ZERO);
+        observe_setup(&mut startup, &ui, std::time::Duration::from_secs(60));
+        assert!(!startup.pending());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn device_candidate_is_flushed_before_a_deliberate_exit() {
+        let dir = std::env::temp_dir().join(format!("oos-device-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ram = dir.join("ram");
+        let card = dir.join("card");
+        let ui = ui::testkit::demo_ui();
+        let expected = store::setup_text(ui.setup_model());
+        std::fs::write(&ram, "previous working setup").unwrap();
+        let mut startup = ui::startup_store::Startup::spawn(ram.clone(), Some(card.clone()));
+        observe_setup(&mut startup, &ui, std::time::Duration::ZERO);
+        assert_eq!(std::fs::read_to_string(&ram).unwrap(), "previous working setup");
+        startup.flush(expected.clone());
+        assert_eq!(std::fs::read_to_string(&ram).unwrap(), expected);
+        assert_eq!(std::fs::read_to_string(&card).unwrap(), expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// eth0 with the fallback address it took before the hand-set one (seen on a DHO924S, 2026-11-16): both the top
     /// bar and the Network page show the hand-set one.

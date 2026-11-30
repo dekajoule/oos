@@ -270,3 +270,8 @@ and put into its slot by the frame loop, which answers then; while one is parsed
    `/tmp/oos-update.log` after ~20 s past the start-up.
 4. Rollback test: `oos-update rollback --execute`, power-cycle, check the build in About.
 5. Time of `install` (two 31 MB writes plus read-back on the SD card) and of the upload over 100 Mbit.
+
+### Startup setup stability
+
+See [automatic startup setup storage](architecture.md#automatic-startup-setup-storage) for the stability window,
+worker lifetime and shutdown ordering. This policy is host-tested, not yet verified on hardware.
