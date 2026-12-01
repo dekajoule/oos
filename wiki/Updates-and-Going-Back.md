@@ -54,3 +54,7 @@ Signatures protect against damaged files, not against an attacker: the community
   `sudo python3 boot/card-install.py restore /dev/rdiskM --backup OOS-rescue/recovery.bin`
 
 OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `parameter` partitions.
+
+Closing a shell log reader no longer aborts `oos-update`: it finishes the update or cleanup and retains the
+command result. Further stdout is dropped after an output failure. This is covered by host pipe tests; the
+update path still needs acceptance on a unit.
