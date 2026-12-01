@@ -70,9 +70,9 @@ impl Ui {
         self.start_up.last = Some(s.view.clone());
     }
 
-    /// Acquisition startup emitted a successful finish, independently of screen dismissal.
+    /// No start-up screen was requested, or acquisition emitted a successful finish before dismissal.
     pub(crate) fn start_up_succeeded(&self) -> bool {
-        self.start_up.last.as_ref().is_some_and(|view| view.finished == Some(Ok(())))
+        self.start_up.screen.is_none() || self.start_up.last.as_ref().is_some_and(|view| view.finished == Some(Ok(())))
     }
 
     /// The screen is up (the scope screen and its input wait).

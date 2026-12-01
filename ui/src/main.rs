@@ -608,16 +608,25 @@ fn power(inp: &mut input::Inputs, a: ui::PowerAction) -> bool {
         ui::PowerAction::Restart => inp.send(&board::board().panel_cmd(board::PanelCmd::Restart)),
     }
     std::thread::sleep(std::time::Duration::from_millis(POWER_WAIT_MS));
-    if closed.is_ok() {
-        match oos_hal::fsutil::data_close("reopen") {
-            Ok(l) => {
-                eprintln!("oos-ui: power {:?} did not come; {}", a, l);
-                return true;
-            }
-            Err(e) => eprintln!("oos-ui: power {:?} did not come; {}", a, e),
+    resume_setup_storage(closed.is_ok(), sysconf::data_partition(), || oos_hal::fsutil::data_close("reopen"))
+}
+
+/// Resume writes when storage stayed writable, is RAM only, or has been reopened after a failed power action.
+#[cfg(any(target_os = "linux", test))]
+fn resume_setup_storage(closed: bool, has_data: bool, reopen: impl FnOnce() -> Result<String, String>) -> bool {
+    if !closed || !has_data {
+        return true;
+    }
+    match reopen() {
+        Ok(line) => {
+            eprintln!("oos-ui: power did not go; {}", line);
+            true
+        }
+        Err(error) => {
+            eprintln!("oos-ui: power did not go; {}", error);
+            false
         }
     }
-    false
 }
 
 /// How long `power` waits for the MCU to cut the power before it gives the card back.
@@ -1354,11 +1363,11 @@ impl Device {
         if let Some(a) = self.ui.power.action.take() {
             self.flush_setup();
             if power(&mut self.inp, a) {
-                // The MCU did not cut power, and storage was reopened successfully.
+                // The MCU did not cut power; storage is available again.
                 let card = sysconf::data_partition().then(|| "/oos/oos-ui.setup".into());
                 self.startup_store = ui::startup_store::Startup::spawn(SETUP_FILE.into(), card);
             } else {
-                self.ui.toast("Setup storage remains closed; restart OOS before editing");
+                self.ui.toast("Setup saving is disabled; restart OOS to save changes");
             }
         }
         self.save_setup();
@@ -1512,6 +1521,32 @@ fn pick_addresses(mut v: Vec<(String, std::net::Ipv4Addr, bool)>) -> ((String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_saving_without_a_startup_screen_is_admitted() {
+        let dir = std::env::temp_dir().join(format!("oos-device-no-startup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("setup");
+        let ui = ui::testkit::demo_ui();
+        let mut startup = ui::startup_store::Startup::spawn(path.clone(), None);
+        observe_setup(&mut startup, &ui, std::time::Duration::ZERO);
+        observe_setup(&mut startup, &ui, std::time::Duration::from_secs(59));
+        assert!(!startup.pending());
+        observe_setup(&mut startup, &ui, std::time::Duration::from_secs(60));
+        assert!(startup.pending());
+        let expected = store::setup_text(ui.setup_model());
+        startup.flush(expected.clone());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_power_resumes_saving_unless_reopening_storage_fails() {
+        assert!(resume_setup_storage(false, true, || panic!("close left storage writable")));
+        assert!(resume_setup_storage(true, false, || panic!("RAM needs no reopen")));
+        assert!(resume_setup_storage(true, true, || Ok("writable".into())));
+        assert!(!resume_setup_storage(true, true, || Err("read only".into())));
+    }
 
     #[test]
     fn device_promotion_preserves_an_unchanged_setup() {

@@ -1,6 +1,6 @@
-Fixed:
+Changed:
 
-- Startup settings replace the last working setup only after a minute of stable operation. Slow setup saves run
-  outside the frame loop ([Architecture](docs/architecture.md)). Switching off at the mains loses changes of the
-  last minute, rather than the previous two-second interval. Use the power key to save current settings; it waits
-  for storage to finish.
+- Startup settings replace the last working setup only after 60 seconds without edits after startup succeeds,
+  including starts without a startup screen. Slow saves run outside the frame loop. Switching off at the mains can
+  lose all changes since the last stable save, rather than only the previous two seconds. Use the power key to save
+  current settings; it waits for storage to finish ([Saving settings](wiki/Updates-and-Going-Back.md)).
