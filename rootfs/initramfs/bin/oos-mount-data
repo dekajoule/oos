@@ -23,8 +23,8 @@ if [ "$magic" != 53ef ]; then
 	echo "oos-mount-data: formatting the empty $P (16 MiB, ext2 'oosdata')"
 	mke2fs -L oosdata $P > /dev/null || exit 1
 fi
-# ext2 has no journal. Preen at every start and require a forced read-only check after any correction.
-e2fsck -p "$P"
+# Force preen even with a clean flag. A previous preen may have set it before read-only verification failed.
+e2fsck -fp "$P"
 rc=$?
 case $rc in
 	0) ;;
@@ -33,7 +33,7 @@ case $rc in
 		rc=$?
 		[ "$rc" = 0 ] || { echo "oos-mount-data: e2fsck -fn returned $rc, leaving $P unmounted"; exit 1; }
 		;;
-	*) echo "oos-mount-data: e2fsck -p returned $rc, leaving $P unmounted"; exit 1 ;;
+	*) echo "oos-mount-data: e2fsck -fp returned $rc, leaving $P unmounted"; exit 1 ;;
 esac
 mkdir -p /oos
 mount -t ext4 -o noatime $P /oos || { echo "oos-mount-data: mount failed"; exit 1; }

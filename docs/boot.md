@@ -207,12 +207,14 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 One-shot disarm and data mounting each wait up to ten seconds for their card node. A missing node stops that step
 with an error. The bounded waits are host-tested, not yet verified on hardware.
 
-The data partition is mounted writable at `/oos` when `e2fsck -p` returns 0 (clean). After status 1 (corrected),
-a separate forced read-only check (`e2fsck -fn`) must return 0 first. Any other repair status, including a request
-to reboot, or any verification failure leaves the partition unmounted. Boot logs the failed check and its status in
-`/tmp/oos-data.log` and continues past the mount step. Persistent OOS storage for calibration, setups and screenshots
-is unavailable for that boot. The mount decision is host-tested with synthetic results. An ordinary boot on an
-authorized scope is still needed to verify the clean mount path on hardware.
+Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. This checks for inconsistencies
+even if preen marked the filesystem clean before read-only verification failed on an earlier boot. Status 0 permits
+a writable mount at `/oos`. Status 1 can mean preen only marked the filesystem clean after an unclean shutdown.
+After status 1, a separate forced read-only check (`e2fsck -fn`) must return 0 before mounting. Any other preen
+status, including a request to reboot, or any verification failure leaves the partition unmounted. Boot logs the
+failed check and its status in `/tmp/oos-data.log` and continues with persistent OOS storage unavailable.
+The mount decision is host-tested with synthetic results. Writable mounting and check time after both an orderly
+shutdown and an unclean shutdown still need verification on hardware.
 
 The start-up screen goes away 2 s after a clean start (5 s with warnings); a failed start stays until a tap and names
 the stage; System > About shows the last result. After 60 s without a new status line a tap leaves the screen (hung

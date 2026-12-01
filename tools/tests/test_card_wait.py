@@ -46,6 +46,11 @@ class CardWait(unittest.TestCase):
 
 
 class DataMount(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
     def run_mount(self, preen, verify=0, *, unexpected_media=False):
         source = (ROOT / "rootfs/initramfs/bin/oos-mount-data").read_text()
         source = source.replace("P=/dev/mmcblk0p1", "P=card").replace("S=/sys/class/block/mmcblk0p1", "S=sys-block")
@@ -65,7 +70,19 @@ mke2fs() { printf 'format %s\n' "$*" >> trace; return 99; }
 e2fsck() {
     printf 'check %s\n' "$*" >> trace
     case "$*" in
-        '-p card') status=$PREEN ;;
+        '-p card'|'-fp card')
+            status=$PREEN
+            if [ "$PREEN" = inconsistent ]; then
+                # The first preen marks the filesystem clean while an inconsistency remains.
+                # A non-forced preen trusts that mark on the next start.
+                if [ ! -f clean ]; then
+                    : > clean
+                    return 1
+                fi
+                [ "$1" = -p ] && return 0
+                return 4
+            fi
+            ;;
         '-fn card') status=$VERIFY ;;
         *) return 99 ;;
     esac
@@ -76,27 +93,28 @@ mkdir() { :; }
 df() { :; }
 sleep() { :; }
 """
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            (root / "card").touch()
-            (root / "mounts").touch()
-            (root / "board").write_text("OOS_OOSDATA_LBA=123456\nOOS_OOSDATA_SECTORS=32768\n")
-            (root / "sys-block").mkdir()
-            (root / "sys-block/start").write_text("123456\n")
-            (root / "sys-block/size").write_text("32768\n")
-            magic = b"\x00\x00" if unexpected_media else b"\x53\xef"
-            (root / "superblock").write_bytes(bytes(56) + magic + bytes(454))
-            script = root / "script"
-            shebang, body = source.split("\n", 1)
-            script.write_text(shebang + "\n" + fakes + body)
-            env = dict(os.environ, OOS_BOARD_FILE="./board", PREEN=str(preen), VERIFY=str(verify))
-            result = subprocess.run(["sh", str(script)], cwd=root, env=env, capture_output=True, text=True, timeout=60)
-            calls = (root / "trace").read_text().splitlines()
+        root = self.root
+        (root / "card").touch()
+        (root / "mounts").touch()
+        (root / "board").write_text("OOS_OOSDATA_LBA=123456\nOOS_OOSDATA_SECTORS=32768\n")
+        (root / "sys-block").mkdir(exist_ok=True)
+        (root / "sys-block/start").write_text("123456\n")
+        (root / "sys-block/size").write_text("32768\n")
+        magic = b"\x00\x00" if unexpected_media else b"\x53\xef"
+        (root / "superblock").write_bytes(bytes(56) + magic + bytes(454))
+        script = root / "script"
+        shebang, body = source.split("\n", 1)
+        script.write_text(shebang + "\n" + fakes + body)
+        trace = root / "trace"
+        trace.write_text("")
+        env = dict(os.environ, OOS_BOARD_FILE="./board", PREEN=str(preen), VERIFY=str(verify))
+        result = subprocess.run(["sh", str(script)], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        calls = trace.read_text().splitlines()
         self.assertEqual(calls[0], "read if=card bs=512 skip=2 count=1")
         return result, calls[1:]
 
     def test_clean_or_verified_repair_permits_writable_mount(self):
-        for preen, checks in ((0, ["check -p card"]), (1, ["check -p card", "check -fn card"])):
+        for preen, checks in ((0, ["check -fp card"]), (1, ["check -fp card", "check -fn card"])):
             with self.subTest(preen=preen):
                 result, calls = self.run_mount(preen)
                 self.assertEqual(calls, checks + ["mount -t ext4 -o noatime card /oos"])
@@ -106,15 +124,15 @@ sleep() { :; }
         for preen in (2, 3, 4, 8, 16, 32, 128, 127, "TERM"):
             with self.subTest(preen=preen):
                 result, calls = self.run_mount(preen)
-                self.assertEqual(calls, ["check -p card"])
+                self.assertEqual(calls, ["check -fp card"])
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("e2fsck -p returned ", result.stdout)
+                self.assertIn("e2fsck -fp returned ", result.stdout)
 
     def test_failed_or_interrupted_verification_leaves_data_unmounted(self):
         for verify in (1, 4, "TERM"):
             with self.subTest(verify=verify):
                 result, calls = self.run_mount(1, verify)
-                self.assertEqual(calls, ["check -p card", "check -fn card"])
+                self.assertEqual(calls, ["check -fp card", "check -fn card"])
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("e2fsck -fn returned ", result.stdout)
 
@@ -123,3 +141,14 @@ sleep() { :; }
         self.assertEqual(calls, ["read if=card bs=65536 count=256"])
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("neither ext2 nor empty", result.stdout)
+
+    def test_failed_verification_keeps_data_offline_on_next_start(self):
+        first, first_calls = self.run_mount("inconsistent", 4)
+        self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+        self.assertIn("e2fsck -fn returned 4", first.stdout)
+        self.assertTrue((self.root / "clean").is_file())
+        second, second_calls = self.run_mount("inconsistent", 4)
+        self.assertEqual(second.returncode, 1, second.stdout + second.stderr + repr(second_calls))
+        self.assertEqual(first_calls, ["check -fp card", "check -fn card"])
+        self.assertEqual(second_calls, ["check -fp card"])
+        self.assertIn("e2fsck -fp returned 4", second.stdout)
