@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The profile a board hands the draw pipeline next to its kernel table (ADR 0088, decisions 9 to 11): the hardware
-//! the hot structures are sized against (line size, vector width, cores and caches per cluster) and the service terms
-//! of its source. The values are the family's documented ones (`Board::profile`); a value the kernel reports at run
-//! time only checks them (`check`) and replaces none. A family without a profile gets `SAFE`: small caches, one core,
-//! every service term unknown. Shared scheduling reads the profile without naming a core, cache or SoC (ADR 0074).
+//! the hot structures are to be sized against (line size, vector width, cores and caches per cluster) and the service
+//! terms of its source. The values are the family's documented ones (`Board::profile`); a value the kernel reports at
+//! run time only checks them (`check`) and replaces none. A family without a profile gets `SAFE`: the plan page's
+//! assumed figures, an unknown number of cores (so no worker's L2 share) and every service term unknown. So far the
+//! profile is declared and shown on System info; no stage schedules or sizes from it yet. When one does, it reads the
+//! profile without naming a core, cache or SoC (ADR 0074).
 
 use std::path::Path;
 
