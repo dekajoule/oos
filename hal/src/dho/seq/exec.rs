@@ -11,7 +11,7 @@
 //! each group of writes instead of the gap after every write ("Write spacing of the batch sequences" on the page of
 //! the acquisition start in docs/protocols).
 
-use super::{frames, read_len, unpad_in, wait_steps, Settings, State, Step};
+use super::{frames, read_len, unpad_in, wait_steps, Error, Settings, State, Step};
 use crate::dho::afe::{self, AfeBus};
 use crate::dho::boot::{Clock, SysClock};
 use crate::dho::bus::{Bus, Grouped};
@@ -34,7 +34,7 @@ pub fn acquire_batch<B: crate::dho::bus::Bus, R: std::io::Read>(
     armed: bool,
     wait_ms: u64,
     log: impl FnMut(String),
-) -> Result<u32, String> {
+) -> Result<u32, Error> {
     acquire_batch_until(st, s, p, bar, c2h, dma, armed, wait_ms, log, || false)
 }
 
@@ -51,7 +51,7 @@ pub fn acquire_batch_until<B: crate::dho::bus::Bus, R: std::io::Read>(
     wait_ms: u64,
     log: impl FnMut(String),
     stop: impl Fn() -> bool,
-) -> Result<u32, String> {
+) -> Result<u32, Error> {
     acquire_batch_idle(st, s, p, bar, c2h, dma, armed, wait_ms, log, stop, || false)
 }
 
@@ -70,7 +70,7 @@ pub fn acquire_batch_idle<B: crate::dho::bus::Bus, R: std::io::Read>(
     log: impl FnMut(String),
     stop: impl Fn() -> bool,
     idle: impl FnMut() -> bool,
-) -> Result<u32, String> {
+) -> Result<u32, Error> {
     let mut clock = SysClock::default();
     acquire_batch_on(st, s, p, bar, c2h, dma, &mut clock, armed, wait_ms, log, stop, idle)
 }
@@ -89,7 +89,7 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     mut log: impl FnMut(String),
     stop: impl Fn() -> bool,
     mut idle: impl FnMut() -> bool,
-) -> Result<u32, String> {
+) -> Result<u32, Error> {
     let bar = &mut Grouped(bar);
     let nf = frames(s, p);
     let arm = if armed { wait_steps(p) } else { st.arm_steps(s, p) };
@@ -120,7 +120,7 @@ pub fn read_raw_again<B: crate::dho::bus::Bus, R: std::io::Read>(
     dma: &mut crate::dho::bus::DmaBuf,
     index: u32,
     log: impl FnMut(String),
-) -> Result<(), String> {
+) -> Result<(), Error> {
     execute_bus(&st.read_steps_at(&raw_settings(s), p, index, 1), &mut Grouped(bar), c2h, dma, log)
 }
 
@@ -141,7 +141,7 @@ pub fn prearm<B: Bus, R: std::io::Read, C: Clock>(
     c2h: &mut R,
     clock: &mut C,
     mut log: impl FnMut(String),
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let mut dma = crate::dho::bus::DmaBuf::new();
     execute_bus_on(&st.arm_only_steps(s, p), &mut Grouped(bar), c2h, &mut dma, clock, &mut log, &|| false)
 }
@@ -153,7 +153,7 @@ pub fn disarm<B: Bus, R: std::io::Read, C: Clock>(
     c2h: &mut R,
     clock: &mut C,
     mut log: impl FnMut(String),
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let bar = &mut Grouped(bar);
     execute_bus_on(&st.disarm_steps(), bar, c2h, &mut crate::dho::bus::DmaBuf::new(), clock, &mut log, &|| false)
 }
@@ -167,7 +167,7 @@ pub fn acquire_la<B: Bus, R: std::io::Read>(
     bar: &mut B,
     c2h: &mut R,
     log: impl FnMut(String),
-) -> Result<Vec<u16>, String> {
+) -> Result<Vec<u16>, Error> {
     let (n, _) = la::window(&la::timing(p, s.mask));
     let steps = st.la_read_steps(s, p);
     let bar = &mut Grouped(bar);
@@ -192,7 +192,7 @@ pub fn execute_bus<B: crate::dho::bus::Bus, R: std::io::Read>(
     c2h: &mut R,
     dma: &mut crate::dho::bus::DmaBuf,
     mut log: impl FnMut(String),
-) -> Result<(), String> {
+) -> Result<(), Error> {
     execute_bus_until(steps, bar, c2h, dma, &mut log, &|| false)
 }
 
@@ -204,7 +204,7 @@ pub fn execute_bus_until<B: crate::dho::bus::Bus, R: std::io::Read>(
     dma: &mut crate::dho::bus::DmaBuf,
     log: &mut impl FnMut(String),
     stop: &impl Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     execute_bus_on(steps, bar, c2h, dma, &mut SysClock::default(), log, stop)
 }
 
@@ -217,7 +217,7 @@ pub fn execute_bus_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     clock: &mut C,
     log: &mut impl FnMut(String),
     stop: &impl Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     for s in steps {
         plain_step(s, bar, c2h, dma, clock, log, stop)?;
     }
@@ -233,7 +233,7 @@ fn plain_step<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     clock: &mut C,
     log: &mut impl FnMut(String),
     stop: &impl Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     match s {
         Step::Wr((off, v)) => bar.wr(*off, *v),
         Step::Afe(_) => return Err("AFE step without AFE bus".into()),
@@ -268,7 +268,8 @@ fn plain_step<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
                     st,
                     st >> 20 & 1,
                     st & 0xf
-                ));
+                )
+                .into());
             }
         }
         Step::Read { frames, frame } => {
@@ -277,17 +278,20 @@ fn plain_step<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
             let bytes = read_len(*frames, *frame);
             let buf = dma
                 .read(c2h, bytes, |got, k| log(format!("c2h: short read of {} bytes (at {} of {})", k, got, bytes)))
-                .map_err(|e| match e.kind() {
-                    // the FPGA did not deliver the play within xdma.ko's c2h_timeout: the caller recovers
-                    std::io::ErrorKind::TimedOut => format!(
-                        "{}: {} bytes asked (0x4034 = {:#x}, 0x4080 = {:#x}, 0x4010 = {:#x})",
-                        DMA_TIMEOUT,
-                        bytes,
-                        bar.rd(0x4034),
-                        bar.rd(0x4080),
-                        bar.rd(0x4010)
-                    ),
-                    _ => format!("c2h read of {} bytes: {} (0x4034 = {:#x})", bytes, e, bar.rd(0x4034)),
+                .map_err(|e| Error::Dma {
+                    kind: e.kind(),
+                    detail: match e.kind() {
+                        // the FPGA did not deliver the play within xdma.ko's c2h_timeout: the caller recovers
+                        std::io::ErrorKind::TimedOut => format!(
+                            "{}: {} bytes asked (0x4034 = {:#x}, 0x4080 = {:#x}, 0x4010 = {:#x})",
+                            DMA_TIMEOUT,
+                            bytes,
+                            bar.rd(0x4034),
+                            bar.rd(0x4080),
+                            bar.rd(0x4010)
+                        ),
+                        _ => format!("c2h read of {} bytes: {} (0x4034 = {:#x})", bytes, e, bar.rd(0x4034)),
+                    },
                 })?;
             let n = unpad_in(buf, *frame);
             dma.truncate(n);
@@ -309,7 +313,7 @@ pub fn execute(
     afe_bus: Option<&mut afe::GpioAfe>,
     c2h: &mut std::fs::File,
     log: impl FnMut(String),
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Error> {
     let mut dma = crate::dho::bus::DmaBuf::new();
     execute_into_until(steps, bar, afe_bus, c2h, &mut dma, log, || false)?;
     Ok(dma.into_vec())
@@ -332,7 +336,7 @@ pub fn execute_until(
     c2h: &mut std::fs::File,
     log: impl FnMut(String),
     stop: impl Fn() -> bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Error> {
     let mut dma = crate::dho::bus::DmaBuf::new();
     execute_into_until(steps, bar, afe_bus, c2h, &mut dma, log, stop)?;
     Ok(dma.into_vec())
@@ -349,7 +353,7 @@ pub fn execute_into_until(
     dma: &mut crate::dho::bus::DmaBuf,
     log: impl FnMut(String),
     stop: impl Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let mut lines = crate::dho::lines::UnitLines;
     execute_on(steps, bar, afe_bus, c2h, &mut lines, dma, &mut SysClock::default(), log, stop)
 }
@@ -367,7 +371,7 @@ pub fn execute_on<B: Bus, A: AfeBus, R: std::io::Read, L: Lines, C: Clock>(
     clock: &mut C,
     mut log: impl FnMut(String),
     stop: impl Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     for s in steps {
         match s {
             Step::Afe(afe::Op::Afe { ch, reg, val }) => {

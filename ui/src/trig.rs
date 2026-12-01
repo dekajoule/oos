@@ -174,7 +174,7 @@ pub fn points(m: &Model, packets: &[Packet]) -> Vec<f64> {
                     }
                     continue;
                 }
-                if m.trig_bus != BusWhat::Data || addr.is_none() {
+                if m.trig_bus != BusWhat::Data || addr.is_none() || !dir_ok(s.dir, read) {
                     continue;
                 }
                 // any data byte of the frame
@@ -203,12 +203,15 @@ pub fn points(m: &Model, packets: &[Packet]) -> Vec<f64> {
 /// The I2C address condition: relation against the value and `addr_max`, and the direction.
 fn addr_ok(m: &Model, a: u32, read: bool) -> bool {
     let s = &m.ser;
-    let dir = match s.dir {
+    dir_ok(s.dir, read) && s.addr_rel.test(a as u64, m.trig_bus_val, s.addr_max as u64, 0x3ff)
+}
+
+fn dir_ok(dir: I2cDir, read: bool) -> bool {
+    match dir {
         I2cDir::Either => true,
         I2cDir::Read => read,
         I2cDir::Write => !read,
-    };
-    dir && s.addr_rel.test(a as u64, m.trig_bus_val, s.addr_max as u64, 0x3ff)
+    }
 }
 
 /// All trigger points of `m`'s condition in `inp` (fractional sample indices).
@@ -356,5 +359,45 @@ mod serial_tests {
         (m.ser.bytes, m.ser.mask, m.ser.rel, m.trig_bus_val, m.ser.max) = (1, u64::MAX, Rel::In, 0x10, 0xaf);
         // the first byte of each frame: 0x12, 0xab and 0xa5 (the 7-bit reading of the third frame's address)
         assert_eq!(points(&m, &p), [2.0, 7.0, 11.0]);
+    }
+    #[test]
+    fn i2c_data_direction_filters_any_byte_and_one_to_five_bytes() {
+        for ten_bit in [false, true] {
+            for bytes in 0..=5 {
+                let mut m = Model { dec_proto: Proto::I2C, trig_bus: BusWhat::Data, ..Model::default() };
+                m.ser.ten_bit = ten_bit;
+                m.ser.bytes = bytes;
+                let data = [0x12, 0x34, 0x56, 0x78, 0x9a];
+                m.trig_bus_val =
+                    if bytes == 0 { 0x56 } else { data[..bytes as usize].iter().fold(0, |v, b| v << 8 | *b as u64) };
+                let mut packets = Vec::new();
+                let mut hits = Vec::new();
+                for read in [false, true] {
+                    let mut push = |kind, value| {
+                        let t = packets.len() as f64;
+                        packets.push(pk(t, kind, value));
+                        t
+                    };
+                    push(Kind::Start, 0);
+                    push(Kind::Addr { read }, if ten_bit { 0x7a } else { 0x50 });
+                    if ten_bit {
+                        push(Kind::Data, 0xa5);
+                    }
+                    for (i, &value) in data.iter().enumerate() {
+                        let t = push(Kind::Data, value);
+                        if i == if bytes == 0 { 2 } else { bytes as usize - 1 } {
+                            hits.push(t);
+                        }
+                    }
+                    push(Kind::Stop, 0);
+                }
+                for (dir, want) in
+                    [(I2cDir::Either, hits.clone()), (I2cDir::Write, vec![hits[0]]), (I2cDir::Read, vec![hits[1]])]
+                {
+                    m.ser.dir = dir;
+                    assert_eq!(points(&m, &packets), want, "ten_bit={ten_bit}, bytes={bytes}, dir={dir:?}");
+                }
+            }
+        }
     }
 }

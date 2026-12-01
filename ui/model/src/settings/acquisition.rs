@@ -62,8 +62,8 @@ pub const MODE: [Setting; 4] = [
         #[cfg(test)]
         doc:
             "How many records the Average mode averages. A Clear, a new time base, delay, zoom, vertical scale, offset \
-              or channel starts the average over, as a plain mean of the records up to this count; a new trigger \
-              level does not.",
+              or channel, or another mode (also one chosen in STOP) starts the average over, as a plain mean of the \
+              records up to this count; a new trigger level does not.",
         accept: None,
         step: None,
         get: |m, _| Val::U32(m.avg_count),

@@ -193,6 +193,22 @@ impl RefMeasureWorker {
         Self { thread, submitted: 0, own_turn: true }
     }
 
+    #[cfg(test)]
+    pub(super) fn paused() -> (Self, std::sync::mpsc::Sender<()>) {
+        let (release, gate) = std::sync::mpsc::channel();
+        let thread = Worker::spawn("measurement-test", move |job| {
+            gate.recv_timeout(std::time::Duration::from_secs(60)).expect("measurement test never released its job");
+            measure_reference(job)
+        })
+        .expect("start controlled measurement worker");
+        (Self { thread, submitted: 0, own_turn: true }, release)
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_ready(&mut self) {
+        self.thread.wait_ready().expect("measurement completion event");
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.thread.busy()
     }
@@ -260,7 +276,7 @@ impl Ui {
     /// Whether `measurement_channel_samples` gives min/max pairs: the screen record of peak detect, or one resampled from
     /// a frame of pairs (roll, scan, the live compression). High res averages them.
     pub(in crate::ui) fn measurement_on_pairs(&self, rec: &Record, c: usize) -> bool {
-        if self.m.acq == AcqMode::HiRes {
+        if rec.input == crate::wave::SampleKind::HiRes {
             return false;
         }
         match rec.raw.as_ref() {
@@ -278,7 +294,9 @@ impl Ui {
     ) -> Option<(&'a [f32], f64, f64)> {
         let screen = rec.ch.get(c)?;
         let (samples, t0, dt) = if let Some(raw) = rec.raw.as_ref().filter(|raw| {
-            self.m.acq != AcqMode::HiRes && !raw.frame.envelope && raw.frame.ch.get(c).is_some_and(|v| v.len() >= 2)
+            rec.input != crate::wave::SampleKind::HiRes
+                && !raw.frame.envelope
+                && raw.frame.ch.get(c).is_some_and(|v| v.len() >= 2)
         }) {
             (raw.frame.ch.get(c)?.as_slice(), raw.t0 - raw.i0 as f64 * raw.frame.dt, raw.frame.dt)
         } else {
@@ -439,7 +457,7 @@ impl Ui {
     }
 
     /// Shared with reference jobs: one worker and one retained native frame.
-    /// Large CH gates submit an Arc plus indices, never a full-record UI copy.
+    /// Native CH gates submit an Arc plus indices; processed records copy only the selected gate.
     pub(in crate::ui) fn channel_measurement(
         &self,
         channel: usize,
@@ -481,17 +499,18 @@ impl Ui {
             let mut worker = self.azr.ref_measure_worker.borrow_mut();
             let worker = worker.get_or_insert_with(RefMeasureWorker::open);
             if !worker.busy() && self.channel_has_turn(channel) {
-                let input = if let Some(raw) = &record.raw {
-                    let values = &raw.frame.ch[channel];
-                    let offset = (samples.as_ptr() as usize).checked_sub(values.as_ptr() as usize)?;
-                    let lo = offset / std::mem::size_of::<f32>();
-                    if lo.checked_add(samples.len())? > values.len() {
-                        return None;
-                    }
-                    MeasureSamples::Native { frame: Arc::clone(&raw.frame), channel, lo, hi: lo + samples.len() }
-                } else {
-                    MeasureSamples::Owned(samples.to_vec())
-                };
+                let input =
+                    if let Some(raw) = record.raw.as_ref().filter(|_| record.input != crate::wave::SampleKind::HiRes) {
+                        let values = &raw.frame.ch[channel];
+                        let offset = (samples.as_ptr() as usize).checked_sub(values.as_ptr() as usize)?;
+                        let lo = offset / std::mem::size_of::<f32>();
+                        if lo.checked_add(samples.len())? > values.len() {
+                            return None;
+                        }
+                        MeasureSamples::Native { frame: Arc::clone(&raw.frame), channel, lo, hi: lo + samples.len() }
+                    } else {
+                        MeasureSamples::Owned(samples.to_vec())
+                    };
                 let job = RefMeasureJob {
                     source: WaveId::Ch(channel),
                     key,

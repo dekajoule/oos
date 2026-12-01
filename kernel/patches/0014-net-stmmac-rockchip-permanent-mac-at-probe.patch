@@ -1,0 +1,61 @@
+From: Jeroen <ichnograph@users.noreply.github.com>
+Subject: net: stmmac: rockchip: take the permanent MAC address at probe
+
+The GMAC glue takes its address from the device tree or the vendor
+storage, else stmmac makes a random one. Under OOS the vendor storage
+has none, and a generic image carries no unit's address in its device
+tree, so the address was random at every probe. A later
+`ip link set address` does not change dev->perm_addr, which IPv6
+stable-privacy addresses (RFC 7217, addr_gen_mode 2) hash: they changed
+at every start although their secret stayed.
+
+Add the module parameter macaddr. The initramfs loads the module once
+it has read the address from the system's settings, and the driver
+gives it to stmmac before the device is registered, so it becomes the
+permanent address. Without the parameter nothing changes. A value that
+is not a unicast address is reported in the kernel log and ignored, so
+the device comes up as it would without the parameter.
+
+---
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-rk.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-rk.c
+@@ -3673,6 +3673,30 @@
+ 	dev_err(dev, "%s: mac address: %pM\n", __func__, addr);
+ }
+ 
++/* The permanent address, from the system's settings: the initramfs loads
++ * this module once it has read them. The address becomes dev->perm_addr at
++ * registration, which IPv6 stable-privacy addresses (RFC 7217) hash.
++ */
++static char *macaddr;
++module_param(macaddr, charp, 0444);
++MODULE_PARM_DESC(macaddr, "permanent MAC address, aa:bb:cc:dd:ee:ff");
++
++static void rk_gmac_set_mac(struct platform_device *pdev,
++			    struct stmmac_resources *res)
++{
++	u8 mac[ETH_ALEN];
++
++	if (!macaddr)
++		return;
++	if (strlen(macaddr) != 17 || !mac_pton(macaddr, mac) ||
++	    !is_valid_ether_addr(mac)) {
++		dev_warn(&pdev->dev, "macaddr=%s is not a unicast address, ignored\n",
++			 macaddr);
++		return;
++	}
++	memcpy(res->mac, mac, ETH_ALEN);
++}
++
+ static int rk_gmac_probe(struct platform_device *pdev)
+ {
+ 	struct plat_stmmacenet_data *plat_dat;
+@@ -3694,6 +3718,8 @@
+ 	if (IS_ERR(plat_dat))
+ 		return PTR_ERR(plat_dat);
+ 
++	rk_gmac_set_mac(pdev, &stmmac_res);
++
+ 	/* If the stmmac is not already selected as gmac4,
+ 	 * then make sure we fallback to gmac.
+ 	 */

@@ -62,10 +62,11 @@ fn check(ui: &Ui, ctx: &str, out: &mut BTreeSet<String>) {
             }
             Ctl::Value | Ctl::Pick => {
                 let (_, mid, _) = Ui::value_parts(c);
-                let v = ui.value(row.it);
+                let v = ui.value_shown(row.it);
                 let room = if matches!(row.ctl, Ctl::Pick) { mid.w - 44 } else { mid.w - 8 };
-                if f.mb.width(&v) > room {
-                    bad(format!("{} value '{}' {} > {}", name, v, f.mb.width(&v), room));
+                let font = ui.value_font(mid, matches!(row.ctl, Ctl::Pick), &v);
+                if font.width(&v) > room {
+                    bad(format!("{} value '{}' {} > {}", name, v, font.width(&v), room));
                 }
             }
             Ctl::Text => {

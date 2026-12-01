@@ -18,9 +18,9 @@
 //! an older mapping are dropped and counted (`board::pipe::Counters`). So that the first of these stays rare, the
 //! workers measure what a frame costs them and grant the acquisition thread as many frames as they draw in about one
 //! picture (`grant`); it arms no more and waits while they still hold the buffers it needs (`lent`, ADR 0081). Where
-//! the workers do not take a batch (no view: the fast
-//! path does not apply; batches of one frame; the hardware average) the acquisition thread queues its frames for the
-//! frame loop. The other sources (demo, replay, live, SIM) have no batches and no workers.
+//! the workers do not take a batch (no view: the fast path does not apply, or the software Average starts over;
+//! batches of one frame; the hardware average) the acquisition thread queues its frames for the frame loop. The other
+//! sources (demo, replay, live, SIM) have no batches and no workers.
 //!
 //! The acquisition thread reaches the workers through what the board declares (`board::pipe`: `Workers`, `Feed`,
 //! `Counters`, ADR 0074); `set_enabled` registers them there.

@@ -41,6 +41,28 @@ pub struct Record {
     /// full rate there is nothing to detect over). Kept with the record, so a later change of the mode does not
     /// change how it is read.
     pub peak: bool,
+    /// Provenance of the acquisition, retained in history after its native frame is dropped.
+    pub input: SampleKind,
+}
+
+/// What a voltage vector represents. Only samples have a uniform time grid for FFT and phase fits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SampleKind {
+    #[default]
+    Raw,
+    Envelope,
+    Peak,
+    HiRes,
+}
+
+impl SampleKind {
+    pub fn timing_problem(self) -> Option<&'static str> {
+        match self {
+            Self::Envelope => Some("Min/max envelope has no sample timing"),
+            Self::Peak => Some("Peak min/max has no sample timing"),
+            Self::Raw | Self::HiRes => None,
+        }
+    }
 }
 
 impl Record {
@@ -350,8 +372,8 @@ impl Source {
         matches!(self, Source::Demo { .. })
     }
 
-    /// Ask the acquisition thread for one force-trigger pulse. Other sources ignore it.
-    pub fn force_hw(&self) {
+    /// Queue one hardware force-trigger pulse; return whether this source accepted the request.
+    pub fn force_hw(&self) -> bool {
         if let Source::Hw { shared, .. } = self {
             let mut state = hw(shared);
             state.force = true;
@@ -359,7 +381,9 @@ impl Source {
             {
                 state.force_requests += 1;
             }
+            return true;
         }
+        false
     }
 
     /// The generator settings for the hardware thread: every step, the output must follow also while stopped.
@@ -556,6 +580,22 @@ impl Source {
             }
         }
         None
+    }
+
+    /// Applied acquisition depth, or the model preview before hardware accepts a frame.
+    /// Returns None in Roll and Scan, even while the last accepted frame is still a fixed acquisition.
+    /// A streaming frame has no applied acquisition depth; its buffer length is only a display window.
+    pub fn applied_depth(&self, m: &Model) -> Option<u64> {
+        if board().slow_mode(m) != crate::board::Slow::Off {
+            return None;
+        }
+        if let Source::Hw { shared, .. } = self {
+            let g = hw(shared);
+            if g.frame.seq > 0 {
+                return (g.frame.acq.1 > 0).then_some(g.frame.acq.1 as u64);
+            }
+        }
+        Some(m.srate_depth().1)
     }
 
     /// Sample rate and depth as the top bar shows them: of the hardware when it runs, else the model's choice.
@@ -781,7 +821,18 @@ fn acquire_demo(m: &Model, t: &mut f64, dt_wall: f64, rng: &mut Rng, g: &ScreenG
         let words = (0..nl).map(|k| demo_la(ttrig + jitter + t_first + k as f64 * dl)).collect();
         crate::logic::LaRec { words: std::sync::Arc::new(words), t0: t_first, dt: dl }
     });
-    Some(Record { t0: t_first, dt, ch: chs, triggered, partial: false, raw: None, la, pairs: false, peak: false })
+    Some(Record {
+        t0: t_first,
+        dt,
+        ch: chs,
+        triggered,
+        partial: false,
+        raw: None,
+        la,
+        pairs: false,
+        peak: false,
+        input: Default::default(),
+    })
 }
 
 /// Where the demo signals from `start` trigger, in seconds; None when they do not.
@@ -927,7 +978,18 @@ fn acquire_replay(
         hw_avg: false,
     });
     let raw = Some(Raw { frame, i0: 0, i1: native_len, t0: -ti * xinc, conditioned: true });
-    Some(Record { t0: t_first, dt, ch: chs, triggered, partial: false, raw, la: None, pairs: false, peak: false })
+    Some(Record {
+        t0: t_first,
+        dt,
+        ch: chs,
+        triggered,
+        partial: false,
+        raw,
+        la: None,
+        pairs: false,
+        peak: false,
+        input: Default::default(),
+    })
 }
 
 /// Applies coupling, bandwidth limit and inversion to a record channel (display path).

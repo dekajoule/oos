@@ -291,3 +291,26 @@ fn usb_cut_packets_flat_lines_and_slow_sampling() {
     assert!(usb(&p4, Some(&m4), dt * 4.0, UsbSpeed::Auto, 1.65, 0.3).iter().all(|x| x.kind != F("PID")));
     assert!(usb(&dp, Some(&dm), 0.0, UsbSpeed::Auto, 1.65, 0.3).is_empty());
 }
+
+#[test]
+fn usb_single_line_preserves_complete_packet_before_truncated_sync() {
+    let packets = [gen::usb_token(0x69, 5, 1), gen::usb_token(0x2d, 5, 1)];
+    for (speed, rate, low) in [(UsbSpeed::Full, USB_FULL, false), (UsbSpeed::Low, USB_LOW, true)] {
+        let dt = 1.0 / rate / 8.0;
+        let (dp, dm) = usb_lines(&usb_items(&packets, rate, 2.0 / rate), low, 0.0, dt);
+        let all = usb(&dp, Some(&dm), dt, speed, 1.65, 0.3);
+        let next = all.iter().filter(|p| p.kind == F("SYNC")).nth(1).unwrap().t0;
+        let want = usb_want(&packets[0], (rate / 1000.0) as u32);
+        for bits in 1..=7 {
+            let end = (next + 8.0 * bits as f64 - 2.0) as usize;
+            for second_line in [Some(&dm[..end]), None] {
+                let decoded = kv(&usb(&dp[..end], second_line, dt, speed, 1.65, 0.3));
+                assert!(
+                    decoded.starts_with(&want),
+                    "{speed:?}, cut={bits}, pair={}: {decoded:?}",
+                    second_line.is_some()
+                );
+            }
+        }
+    }
+}
