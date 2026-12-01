@@ -152,6 +152,8 @@ The full self-calibration save and `selfcal vertical --save` require exactly 801
 bandwidth block. The base payload must contain one or more whole groups of four blocks at the record stride described
 in [AFE settings](afe-settings.md#13-calibration-data). An incomplete result or a partial group fails before any
 calibration file is staged. Existing calibration files and backups stay byte-identical.
+The loader uses the whole groups in an otherwise valid payload with a trailing partial group, while saving rejects
+that base payload.
 
 Complete blocks replace only the first 56 bytes of their own records, preserving the extra bytes in 64-byte records.
 A block for a group absent from a whole legacy table is skipped. The last group still provides the fallback on load.

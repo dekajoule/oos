@@ -900,16 +900,25 @@ mod tests {
     #[test]
     fn incomplete_vertical_block_leaves_all_calibration_files_intact() {
         use crate::dho::calfile;
-        use std::{collections::BTreeMap, fs};
+        use std::{collections::BTreeMap, fs, os::unix::fs::DirBuilderExt, path::PathBuf};
 
-        let dir = std::env::temp_dir().join(format!("oos-selfcal-reject-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        struct TestDir(PathBuf);
+
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("oos-selfcal-reject-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = TestDir(path);
         let stamp = (2000, 1, 1, 0, 0, 0);
         for (name, size) in [("cal_vertical.hex", 4 * 801 * 56), ("cal_adc.hex", 0x738), ("cal_afe_zero.hex", 320)] {
-            fs::write(dir.join(name), calfile::build(&vec![1; size], stamp)).unwrap();
+            fs::write(dir.0.join(name), calfile::build(&vec![1; size], stamp)).unwrap();
         }
         let snapshot = || -> BTreeMap<_, _> {
-            fs::read_dir(&dir)
+            fs::read_dir(&dir.0)
                 .unwrap()
                 .map(|entry| {
                     let entry = entry.unwrap();
@@ -925,11 +934,10 @@ mod tests {
             blocks: vec![(0, 1, vec![r; 800])],
             ..Results::default()
         };
-        let result = save_in(&results, dir.to_str().unwrap(), dir.to_str().unwrap());
-        let after = snapshot();
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(result.is_err(), "incomplete vertical block was accepted: {result:?}");
-        assert!(before == after, "a calibration file or sidecar changed");
+        let path = dir.0.to_str().unwrap();
+        let err = save_in(&results, path, path).unwrap_err();
+        assert_eq!(err, "cal_vertical.hex: group 0, CH2: expected 801 records, got 800");
+        assert!(before == snapshot(), "a calibration file or sidecar changed");
     }
 
     #[test]
