@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import plistlib
 import stat
 from pathlib import Path
 import sys
@@ -22,6 +23,27 @@ class CardIdentity(unittest.TestCase):
                                               (False, False, 8, False), (False, True, 129, False),
                                               (True, False, 0, False)]:
             self.assertEqual(cardio.reader_allowed(removable, sd, size * 1024**3), allowed)
+
+    def test_macos_diskutil_whole_disk_and_partition_identity(self):
+        for internal, bus, whole, path, allowed in [
+                (False, "USB", True, "/dev/rdisk9", True),
+                (True, "Secure Digital", True, "/dev/disk9", True),
+                (True, "USB", True, "/dev/disk9", False),
+                (False, "USB", False, "/dev/disk9", False),
+                (False, "USB", True, "/dev/disk9s1", False)]:
+            with self.subTest(internal=internal, bus=bus, whole=whole, path=path):
+                info = {"WholeDisk": whole, "Internal": internal, "BusProtocol": bus, "TotalSize": 8 * 1024**3}
+                meta = mock.Mock(st_mode=stat.S_IFCHR, st_rdev=123)
+                with mock.patch.object(cardio.sys, "platform", "darwin"), \
+                        mock.patch.object(cardio.os, "fstat", return_value=meta), \
+                        mock.patch.object(cardio.os, "stat", return_value=meta), \
+                        mock.patch.object(cardio.os.path, "realpath", return_value=path), \
+                        mock.patch.object(cardio.subprocess, "check_output", return_value=plistlib.dumps(info)):
+                    if allowed:
+                        cardio.validate(mock.Mock(), path)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "whole external"):
+                            cardio.validate(mock.Mock(), path)
 
     def test_linux_partition_without_reader_attributes_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
