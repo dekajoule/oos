@@ -27,25 +27,37 @@ decoded record; merge is spread over the records of its hand-overs.
 
 ## Benchmark plan
 
-Blind time is the fraction of wall time in which a trigger-qualified signal event cannot become an accepted record.
-An accepted record is one admitted by acquisition, whether or not it is later drawn. For a fixed record span, measure
-`1 - accepted_records * record_span / wall_time`, with record span and wall time in seconds over the same observation
-interval. This coverage estimate assumes non-overlapping accepted record spans. Where the image reports offered and
-accepted trigger counters, use `1 - accepted_triggers / offered_triggers` over that interval and state that method.
-A run with no offered triggers has no counter-based result. Report the method, interval, counts and record span so
-the result can be checked; stage CPU time and drawn frames alone do not measure blind time.
+Acquisition blind time is the fraction of wall time not covered by acquired records, including records that are
+later dropped before drawing. For fixed, non-overlapping record spans, estimate it as `1 - acq_s * record_span`.
+This differs from the displayed-record blind time in [First Steps](../wiki/First-Steps.md#waveforms-a-second): the
+screen's coverage uses records that reach the screen (`used_s`), so dropped records reduce that coverage too.
+Report both estimates together; neither is a direct count of missed trigger-qualified events.
 
-The minimum cells are CH1 in Vectors at 200 ns/div, 1 us/div and 10 us/div; CH1/2/4 enabled in Vectors at 1 us/div;
-and one slow time base, with its exact time base and enabled channels recorded. For every cell record the input,
-V/div, time base, acquisition mode and trigger source, plus the build and FPGA image used. Compare before and after
-on the same unit, with the same input and settings, on one boot. Keep both results and their evidence with the
-baseline here; results from different boots do not satisfy this baseline rule.
+Take record span in seconds from the acquired sample count divided by the acquisition sample rate, not from the
+screen width. The bench already records these as `mdep` and `srate`; use their applied values for each view and keep
+them fixed during the observation interval. For example, 100 kpts at 2.5 MSa/s spans 40 ms, while the screen
+spans 20 ms at 2 ms/div. Report the interval, acquired and shown counts, sample count and sample rate so the
+arithmetic can be checked.
+Stage CPU time and pictures a second alone do not measure either blind-time estimate.
+
+Reuse the existing `tools/device-bench.py` views: `1ch-200ns`, `1ch-1us`, `1ch-10us`, `2ch-1us`, `4ch-1us`, and
+`1ch-100us` or `1ch-1ms` as the slow cell. These cover 1, 2 and 4 channels. Select Vectors explicitly with
+`:DISPlay:TYPE VECTors` after each `*RST` (the default is Dots), and retain the bench's input and settings: from
+`*RST`, a 100 kHz square of 0 to 3.3 V on CH1, 1 V/div on CH1, Normal acquisition and CH1 edge trigger. Record the build and FPGA image used, and any departure from those settings.
+The [waveform performance procedure](device-testing.md#waveform-performance) defines the setup and observation.
+
+For blind-time improvement claims, compare before and after on the same unit, with the same input and settings,
+on one boot, and keep both results and their evidence here. This paired rule applies only to these blind-time
+estimates. The other benchmark fields and release regression checks continue to use the recorded board baselines
+in `tools/bench/`, as described in the waveform performance procedure; those may come from an earlier boot.
 
 ## Benchmark status
 
 The stage CPU figures above are the measured basis, not blind-time baselines. No blind-time results are recorded yet.
-`tools/device-bench.py` has no blind-time field. Reporting it in the bench is a follow-up to this documentation-only
-change; that follow-up must record the required cells and paired baselines here before claiming an improvement.
+`tools/device-bench.py` already measures `acq_s` and `used_s` and records sample count and rate. Adding the two coverage
+estimates needs arithmetic over those values, not a new hardware measurement. Reporting that arithmetic in the bench
+is a follow-up to this documentation-only change; it must record the required cells and paired baselines here before
+claiming an improvement.
 
 ## Hardware figures of the DHO800/DHO900
 

@@ -71,8 +71,9 @@ asked that the successor of ADR 0081 and the data-oriented design be sections of
     stutter.
 
 Pipeline and FPGA changes report the benchmark suite against the recorded baselines; blind time is its headline
-number. The [plan page](../../draw-pipeline-plan.md#benchmark-plan) defines the measure, required cells and baseline
-rule, and holds the numbers.
+number. Acquisition and displayed-record estimates are reported together. The
+[plan page](../../draw-pipeline-plan.md#benchmark-plan) defines the measures, required cells and baseline rules, and
+holds the numbers.
 
 ### Invariants, each checkable
 
