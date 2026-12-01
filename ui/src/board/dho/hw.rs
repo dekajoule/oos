@@ -524,7 +524,7 @@ impl<P: port::Port> Loop<P> {
         self.stop.no_view();
         self.batch.fresh = None;
         self.armed = None;
-        self.segrun = None;
+        let failed_run = self.segrun.take().map(|r| r.run);
         // Roll also needs its mode bits and stream length restored before SCU recovery.
         self.slow.stop(&mut self.state, &mut self.bar);
         self.slow = SlowRun::new(self.clock.now_us());
@@ -535,8 +535,13 @@ impl<P: port::Port> Loop<P> {
         if g.seg.running || g.seg.phase != crate::board::SegPhase::Idle {
             // Keep completed segment readings and the last shown record after a failed transfer.
             g.seg.phase = crate::board::SegPhase::Done;
-            g.seg.done_run = g.seg.run;
-            g.seg.running = false;
+            if let Some(run) = failed_run {
+                g.seg.done_run = run;
+            }
+            // A newer RUN may have arrived while the abandoned transfer was in progress.
+            if failed_run.is_none_or(|run| run == g.seg.run) {
+                g.seg.running = false;
+            }
             g.seg.want = None;
         }
         drop(g);

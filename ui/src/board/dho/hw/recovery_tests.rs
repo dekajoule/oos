@@ -375,3 +375,34 @@ fn segment_failure_keeps_stamps_completed_in_the_failing_pass() {
         assert_eq!(lock(&l.out).seg.done_run, run + 1);
     }
 }
+
+#[test]
+fn segment_failure_retires_its_generation_and_preserves_a_pending_restart() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, _) = fixture();
+    {
+        let mut g = lock(&l.out);
+        g.want.as_mut().unwrap().segments = Some(seq::Segments { n: 4, interval: 0.0 });
+        g.seg.running = true;
+        g.seg.run = 1;
+    }
+    l.pass();
+    assert_eq!(l.segrun.as_ref().unwrap().run, 1);
+    // The UI publishes the next RUN while the old generation's transfer is still in progress.
+    lock(&l.out).seg.run = 2;
+    l.read_failed(seq::Error::Dma { kind: std::io::ErrorKind::TimedOut, detail: "segment read".into() });
+    {
+        let g = lock(&l.out);
+        assert_eq!(g.seg.done_run, 1, "only the abandoned generation is retired");
+        assert!(g.seg.running, "the pending restart must survive recovery");
+        assert_eq!(g.seg.phase, crate::board::SegPhase::Done);
+    }
+    for _ in 0..12 {
+        l.pass();
+        if l.segrun.is_some() {
+            break;
+        }
+    }
+    assert_eq!(l.segrun.as_ref().unwrap().run, 2);
+    assert_eq!(lock(&l.out).seg.phase, crate::board::SegPhase::Recording);
+}

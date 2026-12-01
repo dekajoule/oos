@@ -21,7 +21,7 @@ use oos_hal::dho::seq::Settings;
 #[cfg(any(target_os = "linux", test))]
 pub(super) struct SegRun {
     /// `HwSeg::run` it belongs to
-    run: u64,
+    pub(super) run: u64,
     n: u32,
     pub(super) recording: bool,
     /// segments recorded; the next one to read back

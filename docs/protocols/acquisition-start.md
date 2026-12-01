@@ -125,7 +125,8 @@ A segment read failure retains completed segment readings, timestamps from succe
 and the last shown record. A failed STOP replay abandons its pending view and ring record so reconfiguration and
 RUN can resume after recovery. A republished STOP view cannot block the hold path without a retained replay record.
 A failed segment generation stays Done despite a stale RUN poll; abandoned read requests are cleared. Only a new
-recording generation may start another capture.
+recording generation may start another capture. If RUN advances during the failing transfer, recovery retires only
+the abandoned generation and keeps that newer request pending.
 
 Calibration and generator changes wait during recovery and backoff: calibration owns the FPGA and AFEs, and a
 generator change disarms capture and aborts segments. Measurement side jobs and configuration wait too. STOP requests
