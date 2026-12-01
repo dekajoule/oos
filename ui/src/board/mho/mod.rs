@@ -290,7 +290,7 @@ impl Board for Mho {
     // #248): every key and knob sends the DHO's codes, and the LED frames switch all LEDs on and off. Its frames go to
     // the panel log, keys act as keys, and the LEDs are set as on the DHO (which bit is which LED on the MHO900 is not
     // yet verified on hardware). The power menu sends the DHO's power-off and restart frames: verified on an MHO934
-    // with `oos-panel` (mho-dev-65, issue #248). No other command goes to the MCU (tools: oos-panel, docs/mho.md).
+    // with `oos-panel` (mho-dev-65) and from the menu (mho-dev-66, issue #248). No other command goes to the MCU (tools: oos-panel, docs/mho.md).
     fn panel_port(&self) -> (&'static str, u32) {
         ("/dev/ttyS0", 1_500_000)
     }

@@ -75,7 +75,8 @@ From the probe (reported by one unit, not checked on hardware by us):
   all LEDs on/off, or the DHO's power-off and restart frames (`power-off`, `restart`, after closing the card as
   oos-ui's power menu does on the DHO). **Verified on the unit** (an MHO934, mho-dev-65, issue #248): `power-off`
   switched the scope off and the power key on again, `restart` restarted it; both came back in the stock system, as every power-on does after a one-shot start of OOS (below). From
-  mho-dev-66 the power menu sends them. Scales 1 mV/div to 10 V/div (the stock system takes 500 uV/div as 1 mV/div:
+  mho-dev-66 the power menu sends them: **verified on the unit** (the same MHO934), Power off and Restart from the
+  screen did the same. Scales 1 mV/div to 10 V/div (the stock system takes 500 uV/div as 1 mV/div:
   verified on the unit), couplings DC, AC, GND and 50 ohm, depths to 100 M: from the data sheet, **assumed**; they only
   shape the demo. A notice on the screen says that OOS does not acquire.
 - **oos-hal**: `hal/src/mho` describes the board for the neutral code (`Target`): the card layout (the DHO's), the
