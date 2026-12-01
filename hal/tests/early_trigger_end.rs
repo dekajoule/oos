@@ -27,7 +27,7 @@ fn the_trigger_wait_ends_for_new_settings() {
         asked.get() >= 3
     };
     let r = acquire_batch_until(&mut st, &s, &p, &mut bar, &mut c2h, &mut dma, false, 25, |_| {}, stop);
-    assert_eq!(r, Err(NEW_SETTINGS.to_string()));
+    assert_eq!(r, Err(NEW_SETTINGS.into()));
     // the wait ended at the first yes, not at its 2 s time-out
     assert_eq!(asked.get(), 3);
 }
@@ -57,6 +57,6 @@ fn without_new_settings_the_wait_runs_to_its_end() {
         || false,
         || false,
     );
-    assert!(matches!(&r, Err(e) if e != NEW_SETTINGS), "{:?}", r);
+    assert!(matches!(&r, Err(e) if e.to_string() != NEW_SETTINGS), "{:?}", r);
     assert!(u.borrow().now_us() >= 2_000_000, "the wait ran its 2 s: {} us", u.borrow().now_us());
 }

@@ -163,6 +163,7 @@ mod tests {
         let values: Vec<f32> = (0..400_000).map(|i| if i % 40 < 20 { -0.5 } else { 0.5 }).collect();
         for i in 0..2 {
             ui.refs[i] = Some(RefWave {
+                input: Default::default(),
                 src: 0,
                 color: i,
                 label: String::new(),

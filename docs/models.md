@@ -207,7 +207,7 @@ and no profile is in the tree; each owner keeps their own. Every file is optiona
 | File | In the image | What |
 |---|---|---|
 | `limits.conf` | `/etc/oos/limits.conf` | the capability keys above (`channels`, `la`, `afg`, `ext_trig`) |
-| `system.conf` | `/etc/oos/system.conf` | defaults of the system settings, read before `/oos/system.conf` (docs/network.md 5 and 6). A fixed address in `eth.mac` also goes into the DTB as `local-mac-address` (`boot/unit-hook-dtb.sh`, docs/network.md 8) |
+| `system.conf` | `/etc/oos/system.conf` | defaults of the system settings, read before `/oos/system.conf` (docs/network.md 5 and 6). |
 | other `*.conf` | `/etc/oos/` | copied as they are |
 | `build.env` | not copied; sourced by the build | plain `KEY=value` lines: `OOS_KERNEL_DTB` (the DTB, docs/boot.md), `OOS_BOOTARGS_EXTRA` (kernel arguments added to the image's own) |
 

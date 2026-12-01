@@ -157,7 +157,11 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 
 1. `Linux` (uptime at the start of rcS).
 2. `oos-oneshot` (boot magic back to `KRNL`), as the very first program, so a hanging new build on trial is followed
-   by stock at the next power-on (`update.md`), then the start count of 4c. Then **`oos-fpgad fpga-boot`**: only the
+   by stock at the next power-on (`update.md`), then the start count of 4c. A successful kexec install ends rcS
+   before the clock trial and board start-up, waiting for a power cycle. With `update.warm_restart = on` it instead
+   closes the data partition and restarts warm (not yet verified on hardware); that warm start is the first trial
+   ([updates](update.md)). A failed install also ends rcS before the experimental ADC clock check or board start-up.
+   An ordinary start continues with **`oos-fpgad fpga-boot`**: only the
    BOOT command (spidev1.0, slot 0x400000), its uptime to `/tmp/oos-fpga-booted`. The bitstream loads while the rest of
    rcS runs; the fixed 3 s FPGA wait is counted from this command.
 3. Network in the background (`udhcpc -t 5` would block the start-up up to 15 s without a DHCP answer), SSH when
@@ -166,7 +170,9 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 4. **oos-ui** with `--hw --afe --start-up /tmp/oos-boot.status`: the start-up screen (`ui/src/ui/startup.rs`; logo or
    `/oos/splash.ppm`, checklist with times) while its hardware thread waits for the `end` line. No demo signals and
    no restart of oos-ui.
-4c. `oos-update boot` (`update.md`), early in rcS: counts the start of an image on trial; one that already started once
+4c. `oos-update boot` ([update.md](update.md)), early in rcS: finishes a staged kexec install from the rollback
+   region or reconciles an interrupted completion before counting a trial; staged candidates are never rollback images.
+   Otherwise counts the start of an image on trial; one that already started once
    without confirmation is rolled back here. After oos-ui: `oos-update watch` in the background confirms the trial
    (oos-ui 20 s stable + start-up finished) or writes the previous image back.
 4d. `oos-wlan` in the background: waits for the end of the start-up, then WLAN through a USB stick (`wlan.md`).
@@ -189,3 +195,6 @@ The FPGA self-checks (0x1008 bit 29, 0x1210) are part of the cold boot; the ADC 
 Time until acquisition, measured with the status file on a DHO924S: 8.1 s from the kernel's clock (Linux 3 s, calibration
 files 0.9 s, sample clock 0.4 s, AFEs 2.7 s, the rest 1.1 s). Sample clock and AFEs run during the 3 s FPGA wait; `/oos/fpga-wait`
 overrides it for trials.
+
+An update uses a kexec restart only when the running board script advertises safe teardown with
+`has-kexec-quiesce`. Otherwise it installs directly and requires a power-cycle. See [the update procedure](update.md).

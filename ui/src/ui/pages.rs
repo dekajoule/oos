@@ -388,6 +388,30 @@ pub(super) type Layout = (MenuId, &'static str, fn(&mut Ui), &'static [Item]);
 /// The longest states of the pages of `PAGES`, for the layout lint.
 #[cfg(test)]
 pub(super) const LAYOUTS: &[Layout] = &[
+    (
+        MenuId::Acquire,
+        "hidden trigger depth cap",
+        |u| {
+            for c in 0..NCH {
+                u.m.ch[c].on = c == 0;
+            }
+            u.m.trig_src = 1;
+            u.select_option(Item::AcqDepth, "125M");
+        },
+        &[],
+    ),
+    (
+        MenuId::Acquire,
+        "three channel depth cap",
+        |u| {
+            for c in 0..NCH {
+                u.m.ch[c].on = c < 2;
+            }
+            u.m.trig_src = 3;
+            u.select_option(Item::AcqDepth, "50M");
+        },
+        &[],
+    ),
     // the number pad with the longest entry, its title the longest row name of a channel
     (
         MenuId::Channel(0),

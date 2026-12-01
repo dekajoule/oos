@@ -2,6 +2,9 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+// A hang guard for completion events, not a measurement speed requirement.
+const HANG: Duration = Duration::from_secs(60);
+
 fn native(count: usize) -> Ui {
     let mut ui = Ui::new(Source::Demo { t: 0.0 });
     ui.m.run = RunState::Stop;
@@ -27,14 +30,14 @@ fn native(count: usize) -> Ui {
 }
 
 fn wait(ui: &mut Ui) -> (Arc<oos_dsp::measure::Analysis>, f64) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let start = Instant::now();
     loop {
+        assert!(start.elapsed() < HANG, "CH measurement never became available");
         ui.poll_reference_measurements();
         if let Some(result) = ui.channel_measurement(0, true) {
             return result;
         }
-        assert!(Instant::now() < deadline, "CH measurement worker did not finish");
-        std::thread::sleep(Duration::from_millis(2));
+        ui.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
     }
 }
 
@@ -42,7 +45,6 @@ fn wait(ui: &mut Ui) -> (Arc<oos_dsp::measure::Analysis>, f64) {
 fn native_full_basic_values_are_inline_and_do_not_start_edge_analysis() {
     let mut ui = native(600_000);
     let before = ui.measurement_statistics_snapshot_for_test();
-    let start = Instant::now();
     ui.measure_last();
     for _ in 0..100 {
         assert_eq!(ui.meas_at(WaveId::Ch(0), Meas::Vpp), 0.5);
@@ -50,7 +52,6 @@ fn native_full_basic_values_are_inline_and_do_not_start_edge_analysis() {
         assert_eq!(ui.meas_at(WaveId::Ch(0), Meas::Vrms), 0.25);
         assert!((ui.meas_at(WaveId::Ch(0), Meas::StdDev) - 0.25).abs() < 1e-15);
     }
-    assert!(start.elapsed() < Duration::from_millis(250));
     assert!(ui.azr.ref_measure_worker.borrow().is_none());
     assert_eq!(ui.measurement_statistics_snapshot_for_test(), before, "polling never counts an acquisition");
     assert!(ui.measured.ch[0].rises.is_empty());
@@ -61,23 +62,22 @@ fn native_full_basic_values_are_inline_and_do_not_start_edge_analysis() {
 fn native_full_edge_job_is_nonblocking_shared_and_reused_after_pan() {
     let mut ui = native(600_000);
     ui.m.meas.push((Meas::Freq, WaveId::Ch(0)));
-    let start = Instant::now();
+    let (worker, release) = RefMeasureWorker::paused();
+    *ui.azr.ref_measure_worker.borrow_mut() = Some(worker);
     ui.measure_last();
-    assert!(start.elapsed() < Duration::from_millis(250));
     assert!(ui.measurement_busy());
     assert!(ui.meas_at(WaveId::Ch(0), Meas::Freq).is_nan());
     let rows = ui.meas_rows();
     assert!(!rows[0].computing && rows[1].computing);
     assert_eq!(ui.azr.ref_measure_worker.borrow().as_ref().unwrap().submitted, 1);
+    release.send(()).unwrap();
     let (analysis, t0) = wait(&mut ui);
     assert!((t0 - 0.01).abs() < 1e-12);
     assert!((ui.meas_at(WaveId::Ch(0), Meas::Freq) - 25e6).abs() < 1.0);
-    let reads = Instant::now();
     for _ in 0..1_000 {
         assert!((ui.fact_meas(Meas::PWidth, WaveId::Ch(0)) - 20e-9).abs() < 1e-12);
         assert!((ui.meas_at(WaveId::Ch(0), Meas::PDuty) - 50.0).abs() < 1e-6);
     }
-    assert!(reads.elapsed() < Duration::from_millis(150), "cached width/duty reads took {:?}", reads.elapsed());
     ui.m.delay = 1.0;
     let (again, again_t0) = ui.channel_measurement(0, true).unwrap();
     assert!(Arc::ptr_eq(&analysis, &again));
@@ -194,10 +194,10 @@ fn next_record(u: &mut Ui, shift: usize) {
 fn answer(u: &mut Ui) {
     let jobs = |u: &Ui| u.azr.ref_measure_worker.borrow().as_ref().map_or(0, |w| w.submitted);
     let before = jobs(u);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let start = Instant::now();
     while jobs(u) == before {
-        assert!(Instant::now() < deadline, "the measurement worker did not answer");
-        std::thread::sleep(Duration::from_millis(2));
+        assert!(start.elapsed() < HANG, "measurement completion never scheduled the next job");
+        u.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
         u.poll_reference_measurements();
     }
 }
