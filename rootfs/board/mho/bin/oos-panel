@@ -2,9 +2,11 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Tries the MHO900's front panel by hand, for an owner who tests it (docs/mho.md). oos-ui listens on UART0 as on the
-# DHO and writes every frame it receives to /tmp/oos-panel.log; it sends nothing to the panel MCU. This tool shows the
-# log and, only when asked, sends one of the few frames of the DHO's protocol worth a try (docs/protocols/frontpanel.md,
-# board.md section 4). Whether the MHO900's MCU speaks that protocol is not yet verified on hardware.
+# DHO and writes every frame it receives to /tmp/oos-panel.log; to the panel MCU it sends only the LED frames and, from
+# its power menu, the power-off and restart frames (verified on an MHO934, issue #248). This tool shows the log and,
+# only when asked, sends one of the few frames of the DHO's protocol worth a try (docs/protocols/frontpanel.md,
+# board.md section 4). Whether the MHO900's MCU answers the version query and "UI loaded" is not yet verified on
+# hardware.
 #
 #   oos-panel log          the frames received so far
 #   oos-panel watch        the log as it grows (Ctrl-C ends)

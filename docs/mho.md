@@ -69,12 +69,13 @@ From the probe (reported by one unit, not checked on hardware by us):
   the unit** (an MHO934, GitHub issue #248, from mho-dev-4 on): every key and knob sends the DHO's codes (the seven
   knobs the DHO's pairs 0x8a/0x8b to 0xea/0xeb), and the DHO's LED frames switch all LEDs on and off. Every frame and
   every byte that starts none goes to `/tmp/oos-panel.log`; keys act as keys, and oos-ui sets the LEDs as on the DHO
-  (which bit lights which LED on the MHO900 is not yet verified on hardware). No power or other command goes to the
-  MCU.
+  (which bit lights which LED on the MHO900 is not yet verified on hardware). The power menu sends the DHO's power-off
+  and restart frames; no other command goes to the MCU.
   `oos-panel` (on the image) shows the log and sends, only when the owner asks, the DHO's version query, "UI loaded",
   all LEDs on/off, or the DHO's power-off and restart frames (`power-off`, `restart`, after closing the card as
-  oos-ui's power menu does on the DHO). Whether the MHO900's MCU switches off or restarts on them is not yet
-  verified on hardware; until it is, the power menu sends nothing. Scales 1 mV/div to 10 V/div (the stock system takes 500 uV/div as 1 mV/div:
+  oos-ui's power menu does on the DHO). **Verified on the unit** (an MHO934, mho-dev-65, issue #248): `power-off`
+  switched the scope off and the power key on again, `restart` restarted it (into the stock system on that unit). From
+  mho-dev-66 the power menu sends them. Scales 1 mV/div to 10 V/div (the stock system takes 500 uV/div as 1 mV/div:
   verified on the unit), couplings DC, AC, GND and 50 ohm, depths to 100 M: from the data sheet, **assumed**; they only
   shape the demo. A notice on the screen says that OOS does not acquire.
 - **oos-hal**: `hal/src/mho` describes the board for the neutral code (`Target`): the card layout (the DHO's), the

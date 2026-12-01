@@ -289,13 +289,18 @@ impl Board for Mho {
     // The front panel: UART0 and the MCU protocol of the DHO (frontpanel.md). Verified on an MHO934 (GitHub issue
     // #248): every key and knob sends the DHO's codes, and the LED frames switch all LEDs on and off. Its frames go to
     // the panel log, keys act as keys, and the LEDs are set as on the DHO (which bit is which LED on the MHO900 is not
-    // yet verified on hardware). No power or other commands go to the MCU (tools: oos-panel, docs/mho.md).
+    // yet verified on hardware). The power menu sends the DHO's power-off and restart frames: verified on an MHO934
+    // with `oos-panel` (mho-dev-65, issue #248). No other command goes to the MCU (tools: oos-panel, docs/mho.md).
     fn panel_port(&self) -> (&'static str, u32) {
         ("/dev/ttyS0", 1_500_000)
     }
 
-    fn panel_cmd(&self, _: PanelCmd) -> Vec<u8> {
-        Vec::new()
+    fn panel_cmd(&self, c: PanelCmd) -> Vec<u8> {
+        match c {
+            PanelCmd::PowerOff => panel::frame(0x05, 0x01).to_vec(),
+            PanelCmd::Restart => panel::frame(0x05, 0x03).to_vec(),
+            PanelCmd::UiLoaded | PanelCmd::CancelPowerDown => Vec::new(),
+        }
     }
 
     fn panel_leds(&self, mask: u32) -> Vec<Vec<u8>> {
