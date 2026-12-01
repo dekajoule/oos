@@ -1,8 +1,9 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Payload bound of a kexec start (docs/update.md, "Kexec payload and watchdog margin"). The ceiling stands for the
-//! watchdog margin measured on a unit; the tests pin that rule to the documented evidence.
+//! Payload bound of a kexec start (docs/update.md, "Kexec payload and watchdog margin"). The ceiling is a growth guard
+//! a little above the payload the watchdog margin was measured with, not a measured maximum; the tests pin it to that
+//! documented evidence.
 
 /// Do not raise without a new unit measurement, including purgatory and shutdown.
 pub const MAX_PAYLOAD: usize = 90 << 20;
@@ -23,7 +24,7 @@ pub fn judge(n: usize, bounded: bool) -> Result<Option<String>, String> {
             n, MAX_PAYLOAD
         )),
         (true, false) => Ok(Some(format!(
-            "warning: kexec payload {} bytes is above the {} byte ceiling the watchdog margin was measured for",
+            "warning: kexec payload {} bytes is above the {} byte growth guard; the watchdog margin was measured below it",
             n, MAX_PAYLOAD
         ))),
     }
@@ -81,6 +82,10 @@ mod tests {
 
     #[test]
     fn evidence_keeps_five_seconds_in_reserve() {
+        // the margin was measured at this payload: the ceiling is a guard just above it, not a measured maximum, so
+        // raising it far beyond the evidence fails the build (94,371,840 is 5.9 % above 89.1 MB)
+        const MEASURED_PAYLOAD: usize = 89_100_000;
+        const _: () = assert!(MEASURED_PAYLOAD <= MAX_PAYLOAD && MAX_PAYLOAD <= MEASURED_PAYLOAD / 100 * 106);
         assert!(margin_ok(MEASURED_GAP_S, WATCHDOG_PERIOD_S));
         assert!(margin_ok([1.0, 10.0, 5.5], WATCHDOG_PERIOD_S));
         assert!(!margin_ok([1.0, 10.0, 5.51], WATCHDOG_PERIOD_S));

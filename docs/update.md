@@ -311,7 +311,15 @@ Measured on a DHO804 (2026-11-24) with a supervised watchdog: payload 89.1 MB, j
 7.7 s, watchdog userspace open another 5.13 s later, hardware period 21.5 s.
 The invariant is `last ping age + jump to first message + first message to takeover + 5 s <= watchdog period`.
 Allowing a 1 s last-ping age gives `1 + 7.7 + 5.13 + 5 = 18.83 s <= 21.5 s`, leaving 7.67 s before expiry.
-The 90 MiB ceiling is a growth guard, not a validated maximum.
+The 90 MiB ceiling is a growth guard just above that 89.1 MB, not a validated maximum.
+
+Whether the hardware watchdog runs under OOS at all is not verified yet. What the build shows: the kernel has the
+DesignWare watchdog driver with `CONFIG_DW_WATCHDOG=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` and
+`CONFIG_WATCHDOG_OPEN_TIMEOUT=0` (`kernel/config`), so a watchdog found running at start-up is pinged by the kernel
+for as long as nothing opens it; and nothing in `rootfs/` opens `/dev/watchdog` (busybox's `watchdog` applet is built
+but never started). So on OOS the "watchdog userspace open" step of the measurement above does not exist; a running
+watchdog is taken over by the next kernel's driver. Whether the loader starts it is read on a unit from
+`/sys/class/watchdog/watchdog0/state` and `timeout` (to do).
 
 Not yet verified on hardware here: watchdog continuity, last-ping age and takeover timing across either loader.
 Before release, measure both same-tree and changed-tree starts, including shutdown, purgatory and segment padding.
