@@ -23,6 +23,8 @@ pub(super) struct Signal {
 struct Job {
     slot: usize,
     key: u64,
+    /// an FFT's settings (`math_settings_key`): its answer becomes the last spectrum (`State::last_fft`)
+    fft: Option<u64>,
     config: MathCh,
     expr: String,
     inputs: Vec<(usize, Arc<Signal>)>,
@@ -30,6 +32,7 @@ struct Job {
 struct Answer {
     slot: usize,
     key: u64,
+    fft: Option<u64>,
     signal: Result<Arc<Signal>, &'static str>,
 }
 /// What `math_fit_tick` watches of a channel: operation, source A, source B, scale, FFT in Vrms.
@@ -76,6 +79,7 @@ fn open_worker() -> Worker<Job, Answer> {
     Worker::spawn("waveform-math", |job: Job| Answer {
         slot: job.slot,
         key: job.key,
+        fft: job.fft,
         signal: compute_job(&job).map(Arc::new),
     })
     .expect("start bounded math worker")
@@ -398,6 +402,11 @@ impl Ui {
             let mut state = self.math.state.borrow_mut();
             if let Some(worker) = &mut state.worker {
                 if let Ok(answer) = worker.poll() {
+                    // a spectrum of a record that a newer one has replaced meanwhile is still the newest spectrum:
+                    // at 1 M points every record came in before the last one's spectrum was done, and none was shown
+                    if let (Some(settings), Ok(signal)) = (answer.fft, &answer.signal) {
+                        state.last_fft[answer.slot] = Some((settings, signal.clone()));
+                    }
                     state.cache[answer.slot] = Some((answer.key, answer.signal));
                 }
             }
@@ -433,7 +442,14 @@ impl Ui {
             inputs.push((id, w));
         }
         let large = inputs.iter().any(|(_, w)| w.v.len() > BACKGROUND);
-        let job = Job { slot: k, key, config: self.m.math_ch(k), expr: self.m.math_expr[k].clone(), inputs };
+        let job = Job {
+            slot: k,
+            key,
+            fft: fft.then_some(settings),
+            config: self.m.math_ch(k),
+            expr: self.m.math_expr[k].clone(),
+            inputs,
+        };
         if large {
             let mut state = self.math.state.borrow_mut();
             let _ = state.worker.get_or_insert_with(open_worker).submit(job);
@@ -727,5 +743,32 @@ mod tests {
         assert!(Arc::ptr_eq(&raw, &held));
         ui.m.run = RunState::Stop;
         assert!(ui.math_record(0).is_err(), "stopped on pairs: no raw record is coming");
+    }
+
+    /// A large FFT is computed in the background, and a new record comes in before it is done (1 M points at 13
+    /// records a second): the spectrum of the record before is shown, not nothing (the FFT vanished at 1 M points).
+    #[test]
+    fn a_large_fft_shows_the_spectrum_of_the_record_before() {
+        let mut ui = refs();
+        (ui.m.math, ui.m.math_a, ui.m.ch[0].on) = (MathOp::Fft, 0, true);
+        let record = |ui: &mut Ui| {
+            let mut rec = Ui::blank_record();
+            rec.dt = 1e-6;
+            rec.ch[0] = (0..BACKGROUND + 1).map(|i| (i as f32 * 0.3).sin()).collect();
+            ui.last[0] = Some(rec);
+            ui.counts.wfm_total += 1;
+        };
+        record(&mut ui);
+        assert!(ui.math_record(0).unwrap().is_none(), "the first one is computing");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ui.math.state.borrow().last_fft[0].is_none() {
+            // every look sees a newer record than the one whose spectrum is computed
+            record(&mut ui);
+            let _ = ui.math_record(0);
+            assert!(std::time::Instant::now() < deadline, "no spectrum shown");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        record(&mut ui);
+        assert!(ui.math_record(0).unwrap().is_some(), "the last spectrum while the new one computes");
     }
 }
