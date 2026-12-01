@@ -366,10 +366,12 @@ by default, or a warm restart only with `update.warm_restart = on`.
 The state retains `kexec-payload` for diagnosis and records `staged` separately from `previous`. Slot ownership is
 saved before the first stage write; a cut write can be retried even if its image header is torn. A failed stage or
 load never promotes the candidate to rollback. After an interrupted completion, an ordinary start checks actual
-recovery bytes before counting the trial: a complete image stays on trial; an incomplete write is restored from the
-verified previous image. That holds while recovery itself was not written: a recovery cut in the middle of its write
-cannot start OOS, so the loader starts stock (`KRNL` was set before the write) and nothing here runs. A cut while
-saving rollback leaves recovery untouched. Stock remains bootable throughout.
+recovery bytes before counting the trial: a complete image keeps its trial or confirmation; an incomplete write is
+restored from the verified previous image. A failed reconciliation is retried on the next ordinary start, even if the
+trial was counted or confirmed in between; an installed build is not reported as a missed install. Host-tested only,
+not yet verified on hardware. A recovery cut in the middle of its write cannot start OOS, so the loader starts stock
+(`KRNL` was set before the write) and nothing here runs. A cut while saving rollback leaves recovery untouched. Stock
+remains bootable throughout.
 See [ADR 0094](adr/system/0094-stage-kexec-candidates-in-the-rollback-slot.md).
 
 The staging transaction retains its update lock through kernel loading and the kexec start. Its descriptor is

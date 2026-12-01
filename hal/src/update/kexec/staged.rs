@@ -150,12 +150,13 @@ pub struct Failed {
 /// not a missed jump. An incomplete write is rolled back through the same verified transaction as a normal rollback,
 /// which leaves recovery alone when it already holds the previous image. The card is opened (`open`) only when an
 /// install by kexec is pending. The caller reports a failure and counts the start all the same: the running OOS
-/// started from recovery, and a trial not counted is never rolled back by itself.
+/// started from recovery, and a trial not counted is never rolled back by itself. A failed check is retried even
+/// after that count or confirmation: neither settles the pending kexec mark.
 pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, Failed> {
     let before = |why: String| Failed { pending: false, why };
     let _lock = lock(path).map_err(before)?;
     let st = State::load(path).map_err(io("reading the update state")).map_err(before)?;
-    let pending = st.current.clone().filter(|e| st.kexec.as_deref() == Some(&e.build) && st.trial == Some(0));
+    let pending = st.current.clone().filter(|e| st.kexec.as_deref() == Some(&e.build));
     let Some(cur) = pending else { return Ok(Report::default()) };
     settle(path, st, &cur, open).map_err(|why| Failed { pending: true, why })
 }
@@ -170,7 +171,7 @@ fn settle(
     let mut card = open()?;
     let mut report = Report::default();
     if pending_complete(&mut card, cur)? {
-        st.event = "reconciled completed kexec install; first card start remains on trial".into();
+        st.event = "reconciled completed kexec install".into();
         report.say(&st.event);
     } else {
         report = rollback_locked(&mut card, path, "interrupted kexec install", true, None)?;

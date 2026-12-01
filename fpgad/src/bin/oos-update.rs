@@ -274,7 +274,7 @@ fn main() {
                 }
             );
         }
-        "boot" => boot(&a),
+        "boot" => boot(&a, notice, keep_booted_tree),
         "watch" => watch(&a),
         "keygen" => keygen(&a),
         "pack" => pack(&a),
@@ -891,17 +891,17 @@ fn status(a: &Args) {
     );
 }
 
-fn boot(a: &Args) {
+fn boot(a: &Args, mut report: impl FnMut(&str), keep_tree: impl FnOnce(&Args, bool)) {
     let p = state_path(a);
     let source = kexec::receive(&kexec::running_cmdline());
     let word = source.map(|(flags, _)| flags);
     let kx = source
         .filter(|(_, slot)| Path::new(if *slot { kexec::staged::HEADER_FILE } else { kexec::PACKAGE }).exists())
         .map(|(flags, _)| flags);
-    keep_booted_tree(a, word.is_some());
+    keep_tree(a, word.is_some());
     if !p.parent().is_some_and(|d| d.exists()) {
         if kx.is_some() {
-            notice("Update started by kexec, but /oos is not there: not installed. The next power-on starts the previous build");
+            report("Update started by kexec, but /oos is not there: not installed. The next power-on starts the previous build");
         }
         return; // no update state yet
     }
@@ -916,7 +916,7 @@ fn boot(a: &Args) {
         None if word.is_some() => {
             let m = "Update started by kexec, but its package did not arrive: not installed";
             let _ = update::kexec_clear(&p, m);
-            notice(m);
+            report(m);
             return;
         }
         None => {
@@ -928,12 +928,12 @@ fn boot(a: &Args) {
                 Ok(r) => {
                     r.lines.iter().for_each(|l| tell(l));
                     match update::kexec_missed(&p, false) {
-                        Ok(Some(m)) => notice(&m),
+                        Ok(Some(m)) => report(&m),
                         Ok(None) => {}
                         Err(e) => tell(&e),
                     }
                 }
-                Err(f) if f.pending => notice(&format!("update reconciliation failed: {}", f.why)),
+                Err(f) if f.pending => report(&format!("update reconciliation failed: {}", f.why)),
                 Err(f) => tell(&format!("update reconciliation: {}", f.why)),
             }
         }
@@ -956,9 +956,9 @@ fn boot(a: &Args) {
                 Ok(r) => {
                     r.lines.iter().for_each(|l| println!("{}", l));
                     let st = State::load(&p).unwrap_or_default();
-                    notice(&format!("Update {}. Power-cycle the scope to start the restored build.", st.event));
+                    report(&format!("Update {}. Power-cycle the scope to start the restored build.", st.event));
                 }
-                Err(e) => notice(&format!("Update on trial did not confirm, rollback FAILED: {}", e)),
+                Err(e) => report(&format!("Update on trial did not confirm, rollback FAILED: {}", e)),
             }
         }
         Err(e) => tell(&e),
@@ -1234,3 +1234,7 @@ mod compatibility_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[path = "oos-update/boot_tests.rs"]
+#[cfg(test)]
+mod boot_tests;
