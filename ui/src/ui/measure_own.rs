@@ -110,7 +110,7 @@ impl Ui {
             match key.source {
                 WaveId::Ref(i) => MeasureSamples::Owned(self.refs.get(i)?.as_ref()?.v[k.lo..k.hi].to_vec()),
                 WaveId::Ch(c) => {
-                    let record = self.last[0].as_ref()?;
+                    let record = self.measurement_record(self.last[0].as_ref()?);
                     let (values, _, _) = self.measurement_channel_samples(record, c)?;
                     if let Some(raw) = record.raw.as_ref().filter(|raw| {
                         let original = &raw.frame.ch[c];
@@ -316,6 +316,30 @@ mod tests {
             assert!(Instant::now() < end, "custom row jobs did not finish: {values:?}");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn full_record_own_job_retains_the_capture_after_a_raw_view() {
+        let mut ui = reference(600_000);
+        let values = ui.refs[0].as_ref().unwrap().v.to_vec();
+        let frame = Arc::new(crate::board::Frame {
+            seq: 11,
+            dt: 1e-9,
+            ch: [values, Vec::new(), Vec::new(), Vec::new()],
+            ..Default::default()
+        });
+        let record = crate::wave::to_record(&frame, &ui.m, 3600, 600e-6, 0.0);
+        ui.stop.raw = Some(record.clone());
+        let mut view = record;
+        view.raw = None;
+        ui.last[0] = Some(view);
+        let (key, _) = ui.own_key(WaveId::Ch(0), MeasOwn::shared(&ui.m)).unwrap();
+        let job = ui.own_job(key).unwrap();
+        let MeasureSamples::Native { frame: retained, lo, hi, .. } = job.samples else {
+            panic!("a full capture must not be copied from the raw view");
+        };
+        assert!(Arc::ptr_eq(&retained, &frame));
+        assert_eq!((lo, hi), (0, 600_000));
     }
 
     #[test]

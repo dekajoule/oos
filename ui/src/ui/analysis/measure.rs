@@ -274,11 +274,14 @@ impl Ui {
         (lo, hi)
     }
 
+    pub(in crate::ui) fn measurement_record<'a>(&'a self, rec: &'a Record) -> &'a Record {
+        self.stop.raw.as_ref().filter(|_| self.m.meas_full_record && self.history.pos.is_none()).unwrap_or(rec)
+    }
+
     /// Whether `measurement_channel_samples` gives min/max pairs: the screen record of peak detect, or one resampled from
     /// a frame of pairs (roll, scan, the live compression). High res averages them.
     pub(in crate::ui) fn measurement_on_pairs(&self, rec: &Record, c: usize) -> bool {
-        let rec =
-            self.stop.raw.as_ref().filter(|_| self.m.meas_full_record && self.history.pos.is_none()).unwrap_or(rec);
+        let rec = self.measurement_record(rec);
         if rec.input == crate::wave::SampleKind::HiRes {
             return false;
         }
@@ -295,8 +298,7 @@ impl Ui {
         rec: &'a Record,
         c: usize,
     ) -> Option<(&'a [f32], f64, f64)> {
-        let rec =
-            self.stop.raw.as_ref().filter(|_| self.m.meas_full_record && self.history.pos.is_none()).unwrap_or(rec);
+        let rec = self.measurement_record(rec);
         let screen = rec.ch.get(c)?;
         let (samples, t0, dt) = if let Some(raw) = rec.raw.as_ref().filter(|raw| {
             rec.input != crate::wave::SampleKind::HiRes
@@ -410,7 +412,7 @@ impl Ui {
         if channel >= n_ch() || !self.m.ch[channel].on {
             return None;
         }
-        let record = self.last[0].as_ref()?;
+        let record = self.measurement_record(self.last[0].as_ref()?);
         let (samples, t0, dt) = self.measurement_channel_samples(record, channel)?;
         Some((
             RefMeasureKey {
@@ -444,7 +446,7 @@ impl Ui {
         if channel >= n_ch() || !self.m.ch[channel].on {
             return None;
         }
-        let record = self.last[0].as_ref()?;
+        let record = self.measurement_record(self.last[0].as_ref()?);
         let raw = record.raw.as_ref()?;
         let full = raw.frame.ch.get(channel)?;
         let (samples, _, _) = self.measurement_channel_samples(record, channel)?;
@@ -499,7 +501,7 @@ impl Ui {
                 return Some((analysis, t0));
             }
         }
-        let record = self.last[0].as_ref()?;
+        let record = self.measurement_record(self.last[0].as_ref()?);
         let (samples, _, dt) = self.measurement_channel_samples(record, channel)?;
         if large {
             self.azr.ch_measure_pending[channel].set(Some(key));
