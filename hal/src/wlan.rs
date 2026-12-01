@@ -336,14 +336,17 @@ impl Ctrl {
     /// Every network of wpa_supplicant's BSS table, one BSS at a time: SCAN_RESULTS stops at 4096 bytes, about
     /// 45 lines. The strongest access point of each name, strongest first, as `parse_scan`.
     pub fn bss_list(&self) -> io::Result<Vec<Net>> {
-        const MASK: &str = "MASK=0x1885";
+        const MASK: &str = "MASK=0x1c85";
         let mut lines = String::from("bssid / frequency / signal level / flags / ssid\n");
         let mut cmd = format!("BSS FIRST {}", MASK);
         let mut seen = std::collections::HashSet::new();
-        for _ in 0..BSS_MAX {
+        for count in 0..=BSS_MAX {
             let a = self.ask(&cmd)?;
             let field = |k: &str| a.lines().find_map(|l| l.strip_prefix(k).map(str::to_string));
             let Some(id) = field("id=") else { return Ok(parse_scan(&lines)) };
+            if count == BSS_MAX {
+                return Err(io::Error::other("BSS table exceeds the scan limit"));
+            }
             let id: u32 = id.parse().map_err(|_| io::Error::other("Invalid BSS identifier"))?;
             if !seen.insert(id) {
                 return Err(io::Error::other("BSS table repeated an identifier"));

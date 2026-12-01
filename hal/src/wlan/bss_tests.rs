@@ -25,6 +25,8 @@ fn table(replies: Vec<String>) -> std::io::Result<Vec<Net>> {
             let (n, from) = srv.recv_from(&mut b).unwrap();
             let cmd = std::str::from_utf8(&b[..n]).unwrap();
             assert!(cmd.starts_with("BSS "), "Unexpected control request {}", cmd);
+            let mask = cmd.split("MASK=0x").nth(1).unwrap();
+            assert_ne!(u32::from_str_radix(mask, 16).unwrap() & 0x0400, 0, "BSS flags must be requested");
             let reply = replies.pop_front().unwrap();
             srv.send_to(reply.as_bytes(), from.as_pathname().unwrap()).unwrap();
             if replies.is_empty() {
@@ -47,6 +49,7 @@ fn the_entire_bss_table_is_read_beyond_a_single_scan_reply() {
     replies.push("FAIL\n".into());
     let nets = table(replies).unwrap();
     assert_eq!(nets.len(), 80);
+    assert!(nets.iter().all(|net| net.security == Security::Psk));
     assert_eq!(nets.first().unwrap().ssid, b"Net 00");
     assert_eq!(nets.last().unwrap().ssid, b"Net 79");
 }
@@ -56,4 +59,23 @@ fn repeated_and_non_numeric_bss_identifiers_are_explicit_errors() {
     let entry = "id=0\nfreq=2412\nlevel=-50\nflags=[ESS]\nssid=Net\n";
     assert!(table(vec![entry.into(), entry.into()]).unwrap_err().to_string().contains("repeated"));
     assert!(table(vec![entry.replace("id=0", "id=bad")]).unwrap_err().to_string().contains("identifier"));
+}
+
+#[test]
+fn a_full_table_allows_one_termination_request_but_not_an_extra_entry() {
+    for overflow in [false, true] {
+        let mut replies: Vec<_> =
+            (0..BSS_MAX).map(|id| format!("id={}\nfreq=2412\nlevel=-50\nflags=[ESS]\nssid=Net {}\n", id, id)).collect();
+        replies.push(if overflow { format!("id={}\n", BSS_MAX) } else { "FAIL\n".into() });
+        match table(replies) {
+            Ok(nets) => {
+                assert!(!overflow);
+                assert_eq!(nets.len(), BSS_MAX);
+            }
+            Err(e) => {
+                assert!(overflow);
+                assert!(e.to_string().contains("exceeds"));
+            }
+        }
+    }
 }

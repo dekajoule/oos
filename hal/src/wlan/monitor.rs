@@ -20,8 +20,10 @@ impl Renewal {
         Self { due: now + QUIET, pending: false }
     }
 
-    fn received(&mut self, now: Instant) {
-        *self = Self::new(now);
+    fn received(&mut self, now: Instant, ack: bool) {
+        if ack || !self.pending {
+            *self = Self::new(now);
+        }
     }
 
     fn sent(&mut self, now: Instant, failed: bool) {
@@ -58,7 +60,7 @@ impl Monitor {
                     if let Ok(c) = Ctrl::attach(&self.path) {
                         self.c = c;
                         self.reattached += 1;
-                        self.renewal.received(Instant::now());
+                        self.renewal.received(Instant::now(), true);
                     } else {
                         self.renewal.sent(Instant::now(), false);
                     }
@@ -70,8 +72,9 @@ impl Monitor {
             let deadline = until.min(self.renewal.due);
             match self.c.event(deadline) {
                 Some(l) => {
-                    self.renewal.received(Instant::now());
-                    if l.trim() != "OK" {
+                    let ack = l.trim() == "OK";
+                    self.renewal.received(Instant::now(), ack);
+                    if !ack {
                         return Some(l);
                     }
                 }
@@ -97,12 +100,47 @@ mod tests {
         r.sent(t + QUIET, false);
         assert_eq!(r.due, t + 2 * QUIET);
         assert!(r.pending);
-        r.received(t + QUIET + Duration::from_millis(3));
+        r.received(t + QUIET + Duration::from_millis(1), false);
+        assert!(r.pending, "an unrelated event cannot acknowledge ATTACH");
+        assert_eq!(r.due, t + 2 * QUIET, "events cannot postpone missing-ACK recovery");
+        r.received(t + QUIET + Duration::from_millis(3), true);
         assert!(!r.pending);
         assert_eq!(r.due, t + 2 * QUIET + Duration::from_millis(3));
         r.sent(t + 3 * QUIET, true);
         assert!(r.pending);
         assert_eq!(r.due, t + 3 * QUIET);
+    }
+
+    #[test]
+    fn an_event_without_the_renewal_ack_keeps_recovery_pending() {
+        use std::os::unix::net::UnixDatagram;
+        let path = std::env::temp_dir().join(format!("oos-renew-no-ack-{}.sock", std::process::id()));
+        let server = UnixDatagram::bind(&path).unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut b = [0; 64];
+            for i in 0..3 {
+                let (n, from) = server.recv_from(&mut b).unwrap();
+                assert_eq!(&b[..n], b"ATTACH");
+                let from = from.as_pathname().unwrap();
+                if i != 1 {
+                    server.send_to(b"OK\n", from).unwrap();
+                }
+                if i > 0 {
+                    server.send_to(b"<3>CTRL-EVENT-SCAN-RESULTS", from).unwrap();
+                }
+            }
+        });
+        let mut mon = Monitor::attach(&path).unwrap();
+        mon.renewal.due = Instant::now();
+        assert_eq!(mon.next(Instant::now() + Duration::from_secs(30)).as_deref(), Some("CTRL-EVENT-SCAN-RESULTS"));
+        assert!(mon.renewal.pending);
+        mon.renewal.due = Instant::now();
+        assert_eq!(mon.next(Instant::now() + Duration::from_secs(30)).as_deref(), Some("CTRL-EVENT-SCAN-RESULTS"));
+        assert!(!mon.renewal.pending);
+        assert_eq!(mon.reattached, 1);
+        peer.join().unwrap();
+        drop(mon);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
