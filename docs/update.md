@@ -322,8 +322,12 @@ DesignWare watchdog driver with `CONFIG_DW_WATCHDOG=y`, `CONFIG_WATCHDOG_HANDLE_
 for as long as nothing opens it; and nothing in `rootfs/` opens `/dev/watchdog` (busybox's `watchdog` applet is built
 but never started). So on OOS the "watchdog userspace open" step of the measurement above does not exist; a running
 watchdog is taken over by the next kernel's driver. Whether the loader starts it is read on a unit from
-`/sys/class/watchdog/watchdog0/state` and `timeout`. Pending before merge: the coordinator must supply both readings
-from a DHO804 running OOS, with the build, observation time and source log. No such reading is recorded here yet.
+`/sys/class/watchdog/watchdog0/state` and `timeout`. Reading on a DHO804 running OOS build 20261130-073252
+(kernel 6.12.115), 2026-11-30 23:35, from sysfs: `identity` Synopsys DesignWare Watchdog, `state` inactive,
+`timeout` 30, `min_timeout` 1, `max_timeout` 0, `timeleft` 0, `bootstatus` 0, `nowayout` 0. The kernel log has
+`dw_wdt ff848000.watchdog: No valid TOPs array specified`: the device tree gives no timeout table, so the driver
+uses its default one and reports `max_timeout` 0. The loader does not leave the watchdog running on this unit, so
+nothing is taken over at a kexec start here.
 
 Not yet verified on hardware here: watchdog continuity, last-ping age and takeover timing across either loader.
 Before release, measure both same-tree and changed-tree starts, including shutdown, purgatory and segment padding.
