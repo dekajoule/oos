@@ -18,6 +18,7 @@ impl Ui {
             WaveId::Ref(i) => {
                 let r = self.refs.get(i)?.as_ref()?;
                 (r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0).then(|| WaveSamp {
+                    input: r.input,
                     v: r.v.as_ref().clone(),
                     t0: self.source_time_origin(id, r.t0),
                     dt: r.dt,
@@ -25,7 +26,7 @@ impl Ui {
             }
             WaveId::Ch(c) => {
                 let (values, dt, t0) = self.eye_channel_samples(rec, c)?;
-                Some(WaveSamp { v: values.to_vec(), dt, t0 })
+                Some(WaveSamp { v: values.to_vec(), dt, t0, input: self.wave_input(rec, id) })
             }
         }
     }

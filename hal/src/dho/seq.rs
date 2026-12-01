@@ -8,7 +8,9 @@
 
 use crate::dho::{acq, adc, afe, auxout, hz, la, mask, readout, scu, tpu, zone, Write};
 
+mod error;
 mod exec;
+pub use error::Error;
 mod frame;
 mod samples;
 mod settings;

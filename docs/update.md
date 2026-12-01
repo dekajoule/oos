@@ -6,8 +6,11 @@ container: stable start, crash loop, install during the watch, hand-installed im
 and its confirmation. **Not yet verified on hardware: the automatic rollback of a bad update.**
 
 The kexec trial start (below) ran on the unit (2026-11-08): from `install --execute` to the installed build about 20 s,
-then the power-on as trial start, confirmed. Its first run had shown that the network links and the display must stop
-first (step 3): the package arrived damaged and the display stayed dark. In the kexec start the kernel warns twice
+then the power-on as trial start, confirmed. Automatic warm restart after installation is host-tested only, not yet
+verified on hardware, so it is off by default. Set `update.warm_restart = on` in `/oos/system.conf` to opt in.
+Without it, power-cycle after installation; acquisition stays off in the install kernel. The first kexec run had
+shown that the network links and the display must stop first (step 3): the package arrived damaged and the display
+stayed dark. In the kexec start the kernel warns twice
 while the PCIe driver loads (`its_build_mapti_cmd`, `its_build_inv_cmd`: the interrupt translation tables of the
 previous kernel are still there), and every CPU reports "GICv3: CPUn: Booted with LPIs enabled, memory probably
 corrupted" for the same reason (the LPI tables are kept across kexec, see below); the display and the acquisition
@@ -17,6 +20,11 @@ reservation was still in the display driver's memory manager, and every install 
 `drm_mm_takedown`. The kernel that runs does the unbind, so an install started from a build before 0013 still prints it
 once (verified on the unit 2026-11-29: the warning from the build before, none from a build with it, and "Freeing
 drm_logo memory" at every start, 432K on a DHO804, 212K on a DHO924S also after a kexec start).
+Later DHO804 measurements (2026-11-30) found acquisition failures after kexec:
+before board teardown, PCIe enumeration failed in 2 of about 8 installs with a custom FPGA image. With teardown,
+10 of 10 installs with that image acquired normally, but 10 of 10 with the stock image had DMA timeouts and no
+records despite a working link. A warm reboot restored acquisition. Stale interrupt mappings are a suspected cause
+of the remaining DMA failure, not a verified diagnosis.
 
 Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/src/bin/oos-update.rs` (command line),
 `ui/src/ui/update.rs` and `ui/remote/src/http.rs` (GUI, web upload), `rootfs/initramfs/etc/rcS` (start count, watcher).
@@ -62,14 +70,36 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    stopped. Then what writes to memory on its own stops: every network link goes down (the Ethernet controller has
    no shutdown hook, its receive DMA would write packets into memory of the next kernel) and the display subsystem is
    unbound (it lets go of the VOPs and their IOMMUs, which the next kernel cannot take over otherwise).
+   Before staging, a read-only `oos-board has-kexec-quiesce` probe checks the running image's teardown support.
+   Older or missing board scripts select the direct-install path and require a power-cycle after installation;
+   no teardown is attempted and no kexec handoff is left pending. This fallback is host-tested, not yet verified
+   on hardware.
+   The board then takes its own hardware down (`oos-board kexec-quiesce`): on the DHO the FPGA's drivers and the PCIe
+   host driver are unloaded and PERST is held low, because the next start's BOOT command reloads the FPGA, which must
+   not happen behind a bound endpoint and a root port this kernel trained (seen: "FPGA did not appear on PCIe" with an
+   own image, xdma C2H timeouts with the stock one, both gone after a warm reboot). A driver that stays loaded refuses
+   the kexec start, and so does a kexec start that fails after that point: nothing is installed and the scope restarts
+   warm, retrying a failed `reboot` once as `reboot -f`. In one-shot mode `KRNL` is selected while OOS runs, so that
+   restart starts stock, not OOS, and the notice in `/tmp` is lost; the state file keeps the event
+   (`oos-update status`, last event).
    `oos-data-close close` unmounts a USB stick, syncs and remounts `/oos` read only (a plain sync when `/oos` is
-   busy), then the kernel starts; a failed start makes `/oos` writable again (`reopen`).
-4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the word and the package and
+   busy), then the kernel starts; a failed start makes `/oos` writable again (`reopen`) before the mark is cleared,
+   so the next start does not report a hang.
+4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the install word and handoff and
    runs the ordinary install from there: rollback slot, `recovery`, read back, `OOSK`. This start is no trial start:
    its device tree and loader path are the old build's, and the display comes up from another state. The watcher
-   judges nothing in it. The next power-on is the first trial start, confirmed or rolled back as for any trial. If
+   judges nothing in it. After a successful write with `OOSK` verified, `boot` exits with status 10. Only with
+   `update.warm_restart = on` does rcS close the data partition and request a warm restart. By default it ends rcS
+   and waits for a power cycle. Both paths end before starting the board, UI or watcher. The DHO board also skips
+   FPGA boot and acquisition whenever the kernel command line names the install start, including a failed install.
+   The next ordinary start is the first trial start, confirmed or rolled back as for any trial. If
    the install fails after it began writing, the previous build is written back at once. A package that fails its
-   check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it.
+   check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed installs and
+   installs without a verified `OOSK` selection do not request the automatic restart. rcS ends every install start
+   before the experimental ADC clock check, so neither a successful nor a failed install can leave a clock-trial
+   marker. Acquisition stays off. The update log stays in RAM for diagnosis on the console. A restart that fails is
+   tried once more as `reboot -f`; if that fails too, rcS has ended before the network, so the log in `/tmp` cannot be
+   reached: power-cycle the scope.
 
 If the kernel hangs in step 4, the scope is power-cycled and the previous OOS build starts (stock in one-shot mode,
 as after every OOS start). The next OOS start finds the mark in the state and says that the update did not finish; so
@@ -190,10 +220,11 @@ Install on a running OOS:
   the safety net of the kexec start (below). A dry run without `--execute` never starts the kexec restart, with or
   without `--no-kexec` (`kexec_stage` returns before it)
 
-The scope restarts into the new build by kexec, which installs itself (about a minute); System > Update shows the
-result. Then power-cycle: that start is its trial. If the screen stays dark after the restart, power-cycle too: the
-previous build starts if the install did not finish. A package without `trial kexec`, `--no-kexec` and `--new-dt`
-write the image directly: then power-cycle to start it on trial.
+The scope restarts into the new build by kexec, which installs itself (about a minute), then stops. Power-cycle
+into its trial start; System > Update shows the result. With `update.warm_restart = on`, the install instead
+restarts warm automatically into the trial start. If the screen stays dark after that restart, power-cycle:
+the previous build starts if the install did not finish. A package without `trial kexec`, `--no-kexec`
+and `--new-dt` write the image directly: then power-cycle to start it on trial.
 
 | command | |
 |---|---|
@@ -277,3 +308,89 @@ and put into its slot by the frame loop, which answers then; while one is parsed
    `/tmp/oos-update.log` after ~20 s past the start-up.
 4. Rollback test: `oos-update rollback --execute`, power-cycle, check the build in About.
 5. Time of `install` (two 31 MB writes plus read-back on the SD card) and of the upload over 100 Mbit.
+
+## Kexec payload and watchdog margin
+
+Both loaders count the kernel file, complete initrd and supplied DTB before loading and refuse an arithmetic
+overflow; the install report names the component sizes. Against the ceiling of **90 MiB (94,371,840 bytes)**: the
+staged handoff (below) is refused above it, the whole-package handoff only reports a warning. A full image's package
+makes about 94 MB that way today (v0.2.3: 47,010,137 bytes), so the warning covers every install that carries the
+whole package: from a running build without the staged handoff, to an image without `etc/oos-staged-keys` (every
+downgrade to a build before it), and with a signing key the new image does not trust yet. Refusing those would
+refuse installs that work. The ceiling bounds relocation work; it does not prove a deadline on every build.
+`hal/src/update/kexec/budget.rs` tests the boundary and the evidence equation.
+
+Measured on a DHO804 (2026-11-24) with a supervised watchdog: payload 89.1 MB, jump to first kernel message at most
+7.7 s, watchdog userspace open another 5.13 s later, hardware period 21.5 s.
+The invariant is `last ping age + jump to first message + first message to takeover + 5 s <= watchdog period`.
+Allowing a 1 s last-ping age gives `1 + 7.7 + 5.13 + 5 = 18.83 s <= 21.5 s`, leaving 7.67 s before expiry.
+The 90 MiB ceiling is a growth guard just above that 89.1 MB, not a validated maximum.
+
+Whether the hardware watchdog runs under OOS at all is not verified yet. What the build shows: the kernel has the
+DesignWare watchdog driver with `CONFIG_DW_WATCHDOG=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` and
+`CONFIG_WATCHDOG_OPEN_TIMEOUT=0` (`kernel/config`), so a watchdog found running at start-up is pinged by the kernel
+for as long as nothing opens it; and nothing in `rootfs/` opens `/dev/watchdog` (busybox's `watchdog` applet is built
+but never started). So on OOS the "watchdog userspace open" step of the measurement above does not exist; a running
+watchdog is taken over by the next kernel's driver. Whether the loader starts it is read on a unit from
+`/sys/class/watchdog/watchdog0/state` and `timeout`. Reading on a DHO804 running OOS build 20261130-073252
+(kernel 6.12.115), reported on 2026-11-30, from sysfs: `identity` Synopsys DesignWare Watchdog, `state` inactive,
+`timeout` 30, `min_timeout` 1, `max_timeout` 0, `timeleft` 0, `bootstatus` 0, `nowayout` 0. The kernel log has
+`dw_wdt ff848000.watchdog: No valid TOPs array specified`: the device tree gives no timeout table, so the driver
+uses its default one and reports `max_timeout` 0. The loader does not leave the watchdog running on this unit, so
+nothing is taken over at a kexec start here. The exact reading time is unverified: the source note records no
+time zone and its time conflicts with the commit time.
+
+Not yet verified on hardware here: watchdog continuity, last-ping age and takeover timing across either loader.
+Before release, measure both same-tree and changed-tree starts, including shutdown, purgatory and segment padding.
+Kernel, initramfs, DTB, CPU clock or shutdown changes require checking the 5 s margin again even below the ceiling.
+Do not raise the ceiling without that evidence. A watchdog reset requires recording its payload and lowering the
+ceiling below the failed size. `--no-kexec` skips the protective trial and is not an equivalent fallback.
+
+## Staged handoff
+
+Host-tested only, not yet verified on hardware. A new image publishes its receiver's built-in keys in
+`etc/oos-staged-keys` (`oos-update staged-keys` during the image build; release images are built the same way, by
+`boot/build-dev-image.sh` in `.github/workflows/image.yml`). The packer advertises `handoff slot-v1` and
+`staged-key <public key>` in the signed header only when that image trusts the signing key. Older images, and a
+key transition the receiver cannot verify independently, keep the legacy package handoff (with the warning above
+the payload ceiling).
+A newer packer alone cannot opt an older image into staging. An already installed older sender still carries the
+whole package for its first update to this receiver; that bridge path also needs its own unit timing measurement.
+
+For capable images, step 3 stages the fully verified signed image in the existing rollback slot and reads it back.
+Recovery and boot selection stay intact. Any older rollback image is displaced, so staging requires a different,
+valid image in recovery that is confirmed or hand-installed, and no trial pending; otherwise the whole package rides
+along instead, as for an older image.
+The ramdisk carries only `/oos-kexec.hdr`, the key and the image's tree section. The command line adds `,staged`.
+Kernel and ramdisk cross the jump once. A separate DTB supplied to kexec-tools is also counted.
+
+In step 4, the staged receiver bounds the header and image size, checks the signature with its own built-in keys,
+checks the target and running build, then hashes and validates the image read from the slot. It does not import the
+carried key. It buffers that verified candidate and uses the ordinary install transaction: save recovery as rollback,
+write recovery, read back, record trial zero and arm OOS. The next card start begins the first trial: a power-cycle
+by default, or a warm restart only with `update.warm_restart = on`.
+
+The state retains `kexec-payload` for diagnosis and records `staged` separately from `previous`. Slot ownership is
+saved before the first stage write; a cut write can be retried even if its image header is torn. A failed stage or
+load never promotes the candidate to rollback. After an interrupted completion, an ordinary start checks actual
+recovery bytes before counting the trial: a complete image keeps its trial or confirmation; an incomplete write is
+restored from the verified previous image. A failed reconciliation is retried on the next ordinary start, even if the
+trial was counted or confirmed in between; an installed build is not reported as a missed install. Host-tested only,
+not yet verified on hardware. A recovery cut in the middle of its write cannot start OOS, so the loader starts stock
+(`KRNL` was set before the write) and nothing here runs. A cut while saving rollback leaves recovery untouched. Stock
+remains bootable throughout.
+See [ADR 0094](adr/system/0094-stage-kexec-candidates-in-the-rollback-slot.md).
+
+The staging transaction retains its update lock through kernel loading and the kexec start. Its descriptor is
+read-only, so taking the data partition read-only does not release exclusion. A competing update cannot replace the
+slot or handoff state during this interval. This lock lifetime is host-tested, not yet verified on hardware.
+
+`kexec-check` holds the update lock and reads the card state to select the same staged or whole-package handoff as
+an install. A pending trial, absent valid recovery or identical recovery image selects the whole package. It
+applies the same payload ceiling before loading: staged payloads above 90 MiB are refused, while whole-package
+payloads above it produce a warning. It loads and unloads that payload without writing an image; a later state
+change can still change install eligibility. Full `status` identifies a staged candidate by its hash; `status --quick`
+reports only a size match and labels it as a staged candidate rather than a rollback image.
+
+Preserving the running device tree is best-effort at startup. An unavailable card reports the failure and leaves
+reconciliation and trial-start counting active; it cannot end startup before those operations.

@@ -197,6 +197,9 @@ tested against a scope's card; the others are common tools that users named.
 - **Verify the backup**, keep the image in two places, and **keep the original card unchanged in a drawer**. It holds
   your factory calibration and licences. From then on you only use the second card (same size or larger; for a
   smaller one see `tools/sdcard-clone.sh fit` in step 2).
+- **A copy of a card that already ran OOS, for another scope**: on the copy, delete `/oos/net/ipv6.secret` (and an
+  `eth.mac` line of `/oos/system.conf` if you set a fixed address), then restart it. A fixed address would otherwise
+  be on both scopes ([docs/network.md](https://github.com/dekajoule/oos/blob/main/docs/network.md#8-ipv6)).
 
 **Windows**
 
@@ -247,6 +250,11 @@ More detail:
 By default OOS is **one-shot**: every start of OOS restores the stock boot, so the **next power-on starts the stock
 system**. This is the safe mode for a new installation.
 
+An update through kexec first installs from its kexec start, then waits for a power cycle into its trial start.
+With `update.warm_restart = on` in `/oos/system.conf`, it restarts warm automatically (off by default until verified
+on hardware). The install start does not run acquisition. A direct install (a package without `trial kexec`,
+`--no-kexec` or `--new-dt`) needs a power-cycle to start its trial. See [[Updates and Going Back]].
+
 To start OOS once more, tap **System > Start OOS again** (right under Boot mode) twice within 5 seconds, then
 power-cycle the scope. A dialog says what it did: `next boot: OOS`, or why it did not select OOS (an update job
 running, no image in `recovery` the loader takes). With Boot mode Persist it is not needed. In an SSH session (first
@@ -269,3 +277,14 @@ card has to come out ([Troubleshooting](https://github.com/dekajoule/oos/wiki/Tr
 Switch the scope off at the mains and wait 30 seconds between two starts of OOS.
 
 Going back to stock, for one start or for good: [[Updates and Going Back]].
+
+Updates to a capable new image stage its signed candidate in the rollback slot before the kexec test. Recovery
+stays intact until that image starts. This replaces any older rollback image; the installed, confirmed image
+becomes rollback after the test succeeds. With a trial pending, the update carries the whole package instead.
+A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning.
+Staged installs are host-tested only and still need unit validation.
+The transaction and interruption rules are in
+[the update reference](https://github.com/dekajoule/oos/blob/main/docs/update.md#staged-handoff).
+
+An updater running with an older board script can select direct installation when safe kexec teardown is
+unavailable. Wait for installation to finish, then power-cycle as instructed. See [[Updates-and-Going-Back]].

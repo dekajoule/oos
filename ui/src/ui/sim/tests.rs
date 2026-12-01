@@ -495,10 +495,12 @@ fn main_loop_sim_changes_samples_measurements_and_eye_only_on_accepted_captures(
     let value = u.meas_at(WaveId::Ref(0), Meas::Vpp);
     let captures = u.replay.captures;
     let eye_records = records(&u);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while u.replay.captures < captures + 2 && std::time::Instant::now() < deadline {
+    // A generous hang guard, not a capture-rate assertion.
+    let start = std::time::Instant::now();
+    while u.replay.captures < captures + 2 {
+        assert!(start.elapsed() < std::time::Duration::from_secs(60), "SIM never accepted two captures");
         u.step(0.01);
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        u.wait_sim_worker();
     }
     assert!(u.replay.captures >= captures + 2);
     assert_ne!(u.refs[0].as_ref().unwrap().v, before, "capture counters alone do not prove fresh acquisition");
@@ -519,10 +521,11 @@ fn main_loop_sim_changes_samples_measurements_and_eye_only_on_accepted_captures(
     assert_eq!(u.replay.captures, held_count);
     assert_eq!(records(&u), held_eye);
     u.key(key::SINGLE);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while u.m.run != RunState::Stop && std::time::Instant::now() < deadline {
+    let start = std::time::Instant::now();
+    while u.m.run != RunState::Stop {
+        assert!(start.elapsed() < std::time::Duration::from_secs(60), "SIM Single never stopped");
         u.step(0.01);
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        u.wait_sim_worker();
     }
     assert_eq!(u.m.run, RunState::Stop);
     assert_eq!(u.replay.captures, held_count + 1);

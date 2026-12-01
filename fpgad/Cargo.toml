@@ -10,6 +10,9 @@ license = "GPL-2.0-or-later"
 libc = "0.2"
 oos-hal = { path = "../hal" }
 
+[dev-dependencies]
+oos-hal = { path = "../hal", features = ["sim"] }
+
 [profile.release]
 lto = true
 panic = "abort"

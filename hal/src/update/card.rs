@@ -8,8 +8,8 @@
 //! |---:|---:|---|
 //! | 122880 | 1 | first sector of `boot`: magic `KRNL` (stock boots) or `OOSK` (the loader falls back to `recovery`) |
 //! | 188416 | 0x20000 (64 MiB) | `recovery`: the running OOS image |
-//! | 319488 | 0x10000 (32 MiB) | start of `backup`: copy of the stock `boot` image (the loader's last fallback) |
-//! | 385024 | 0x20000 (64 MiB) | `backup` + 32 MiB: **the previous OOS image** (rollback slot) |
+//! | 319488 | 0x10000 (32 MiB) | start of `backup`: copy of the stock `boot` image (the loader's last fallback), never written here |
+//! | 385024 | 0x20000 (64 MiB) | `backup` + 32 MiB: previous OOS image or signed kexec candidate (rollback slot) |
 //! | 516096 | 0x8000 (16 MiB) | end of `backup`: the OOS data partition /oos, never written here |
 //!
 //! Every write goes through `write_checked`: named byte ranges, a fresh stock-layout check, sync, cache eviction

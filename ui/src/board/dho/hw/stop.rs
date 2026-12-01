@@ -8,7 +8,7 @@
 use super::decode::decode_with;
 use super::plan::{disarm, final_replay, stop_plan};
 use super::slow::Io;
-use super::{execute, port, report};
+use super::{execute, port};
 use crate::board::{lock, Frame};
 use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::hz;
@@ -37,7 +37,7 @@ impl StopRun {
         raw_dma: &mut DmaBuf,
         cores: &mut crate::board::dho::cores::Cores,
         req: (u64, crate::board::DeepWant),
-    ) {
+    ) -> Result<(), seq::Error> {
         let Io { state, bar, c2h, clock, out, n, stamp } = io;
         let (final_req, deep_want) = req;
         let ahead = armed.is_some();
@@ -49,18 +49,13 @@ impl StopRun {
             final_replay(lb, lp, *count, *raw, ahead, deep_want).map(|ds| (ds, *lp, *count))
         });
         let match_cores = lock(out).cores;
-        let last = replay.and_then(|(ds, lp, count)| {
-            match seq::read_raw_again(state, &ds, &lp, bar, c2h, raw_dma, count - 1, |_| {}) {
-                Ok(()) => {
-                    *n += 1;
-                    Some(Frame { stamp, ..decode_with(raw_dma.data(), &ds, &lp, *n, match_cores.then_some(cores)) })
-                }
-                Err(e) => {
-                    report(out, format!("raw read of the deep window at STOP: {}", e));
-                    None
-                }
-            }
-        });
+        let last = if let Some((ds, lp, count)) = replay {
+            seq::read_raw_again(state, &ds, &lp, bar, c2h, raw_dma, count - 1, |_| {})?;
+            *n += 1;
+            Some(Frame { stamp, ..decode_with(raw_dma.data(), &ds, &lp, *n, match_cores.then_some(cores)) })
+        } else {
+            None
+        };
         let mut g = lock(out);
         if let Some(f) = last {
             g.frame = f.clone();
@@ -69,6 +64,7 @@ impl StopRun {
         g.final_ack = final_req;
         drop(g);
         self.paused = true;
+        Ok(())
     }
 
     /// STOP (normal acquisitions only): nothing is armed, the record in the ring stays; for the view `v` (time per
@@ -80,7 +76,7 @@ impl StopRun {
         io: Io<'_, P::Bus, P::Stream, P::Clock>,
         lines: &mut P::Lines,
         cores: &mut crate::board::dho::cores::Cores,
-    ) {
+    ) -> Result<(), seq::Error> {
         use oos_hal::dho::boot::Clock;
         let Io { state, bar, c2h, clock, out, n, stamp } = io;
         // a final-frame request of the UI while the views are read again: answered as the hold does
@@ -93,23 +89,17 @@ impl StopRun {
                 self.replayed = Some(v);
                 let (rb, ti) = stop_plan(lb, lp, v.0, v.1);
                 let steps = state.reread_steps(&rb, lp, *idx);
-                match execute::<P>(&steps, bar, None, c2h, lines, clock) {
-                    Ok(bytes) => {
-                        let fb = seq::frame_bytes(&rb, lp);
-                        *n += 1;
-                        let m = lock(out).cores.then_some(cores);
-                        let f = Frame {
-                            stamp,
-                            fixed_ti: Some(ti),
-                            ..decode_with(&bytes[..fb.min(bytes.len())], &rb, lp, *n, m)
-                        };
-                        lock(out).replay = Some(f);
-                    }
-                    Err(e) => report(out, format!("STOP read: {}", e)),
-                }
+                let bytes = execute::<P>(&steps, bar, None, c2h, lines, clock)?;
+                let fb = seq::frame_bytes(&rb, lp);
+                *n += 1;
+                let m = lock(out).cores.then_some(cores);
+                let f =
+                    Frame { stamp, fixed_ti: Some(ti), ..decode_with(&bytes[..fb.min(bytes.len())], &rb, lp, *n, m) };
+                lock(out).replay = Some(f);
             }
             _ => clock.sleep_us(20000),
         }
+        Ok(())
     }
 
     /// No view to read for (running, or roll and scan): the next view asked for is read again.
