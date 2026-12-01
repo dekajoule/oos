@@ -43,6 +43,7 @@ flowchart TB
         ui["oos-ui<br/>screen, acquisition, analysis, remote control"]
         gpu["oos-gpu<br/>puts the picture together on the GPU, optional"]
         fpgad["oos-fpgad<br/>cold boot of the FPGA, service commands"]
+        update["oos-update<br/>signed candidate, kexec handoff, trial and rollback"]
         net["Network programs<br/>udhcpc, wpa_supplicant, nftables, Dropbear"]
         bt["Bluetooth<br/>oos-bt, dbus-daemon, bluetoothd"]
         kernel["Linux kernel<br/>PCIe and XDMA, DRM, GPIO, UART, input"]
@@ -52,6 +53,8 @@ flowchart TB
     hw["FPGA, front ends, ADC, panel MCU, display, touch"]
     rcs -- "starts" --> ui
     rcs -- "cold-boot --execute" --> fpgad
+    rcs -- "finish install, reconcile, count trial" --> update
+    update -- "state and slot ownership" --> data
     rcs -- "starts" --> net
     rcs -- "starts" --> bt
     bt -- "pairings" --> data
@@ -65,7 +68,7 @@ flowchart TB
 ```
 
 Drawn from: `rootfs/initramfs/etc/rcS`, `rootfs/initramfs/bin/`, `ui/src/main.rs`, `ui/src/gpu.rs`, `fpgad/src/main.rs`,
-`hal/src/dho/calfile.rs`, [boot.md](boot.md).
+`hal/src/dho/calfile.rs`, `hal/src/update/`, `fpgad/src/bin/oos-update.rs`, [boot.md](boot.md).
 
 ## Boot and system
 

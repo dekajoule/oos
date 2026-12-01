@@ -13,9 +13,28 @@
 #   oos-board bring-up STATUS    in the background: FPGA wait, PCIe, PLL, AFE and ADC init, calibrations, start-up checks.
 #                                Exit 0 when the acquisition hardware is up
 #   oos-board mac                prints the unit's own LAN MAC (vendor.bin), nothing if it cannot be read (oos-mac, eth.mac = vendor)
-hw() { [ -e /etc/oos-autoacq ] && [ -x /bin/oos-fpgad ]; }
+#   oos-board has-kexec-quiesce  exit 0 when kexec-quiesce is supported; no hardware access
+#   oos-board kexec-quiesce      before a kexec start (oos-update): the FPGA's drivers and the PCIe host driver unloaded,
+#                                PERST held low. Exit 1, with what is still loaded, when a module stays: no kexec then
+# An install kernel only writes the checked image and restarts warm: no FPGA reload or acquisition on stale IRQs.
+kexec_install() { grep -Eq '(^|[[:space:]])oos\.kexec=install(,|[[:space:]]|$)' "${OOS_PROC:-/proc}/cmdline"; }
+hw() { ! kexec_install && [ -e /etc/oos-autoacq ] && [ -x /bin/oos-fpgad ]; }
+# The PCIe root port's PERST (ep-gpios, GPIO2_C2) held low: the next kernel's BOOT command reloads the FPGA, which must
+# not train against the root port this kernel left up; the host driver's probe in the next kernel releases it.
+perst_low() {
+	sys=${OOS_SYS:-/sys}
+	for c in "$sys"/class/gpio/gpiochip*; do
+		[ "$(cat "$c/label" 2>/dev/null)" = gpio2 ] || continue
+		n=$(( $(cat "$c/base") + 18 ))
+		[ -d "$sys/class/gpio/gpio$n" ] || echo "$n" > "$sys/class/gpio/export" || break
+		echo low > "$sys/class/gpio/gpio$n/direction" && return 0
+	done
+	echo "oos-board: PERST (GPIO2_C2) not driven low" >&2
+	return 1
+}
 case "$1" in
 has-hardware) hw;;
+has-kexec-quiesce) exit 0;;
 early) hw || exit 0; exec /bin/oos-fpgad fpga-boot --progress "$2";;
 ethernet)
 	modprobe dwmac-rockchip ${2:+macaddr="$2"} || exit
@@ -27,10 +46,20 @@ drivers)
 	exit 0;;
 ui-args) hw && echo "--hw --afe --start-up $2"; exit 0;;
 bring-up)
+	kexec_install && exit 0
 	/bin/oos-fpgad cold-boot --execute --power-on --booted --progress "$2" || exit
 	# fork: the xdma interrupts to the little cores with `perf.place = on` (docs/fork/perf-plan.md item 6)
 	[ -x /bin/oos-irq-place ] && /bin/oos-irq-place
 	exit 0;;
 mac) /bin/oos-fpgad model 2>/dev/null | sed -n 's/^mac  *//p';;
-*) echo "usage: oos-board has-hardware | early STATUS | ethernet [MAC] | drivers | ui-args STATUS | bring-up STATUS | mac" >&2; exit 2;;
+kexec-quiesce)
+	# the rule of a repeated BOOT command (`bringup::pcie_down`): the FPGA must not reconfigure behind a bound
+	# endpoint. The removal stops the DMA engines (xdma has no shutdown hook) and frees their MSI vectors
+	for m in xdma oosfpga pcierockchiphost; do rmmod "$m" 2>/dev/null; done
+	left=$(lsmod | awk '$1 == "xdma" || $1 == "oosfpga" || $1 == "pcierockchiphost" { print $1 }' | tr '\n' ' ')
+	[ -z "$left" ] || { echo "oos-board: still loaded: $left" >&2; exit 1; }
+	# a PERST that cannot be driven is reported, not fatal: the next probe still resets the port, later
+	perst_low
+	exit 0;;
+*) echo "usage: oos-board has-hardware | early STATUS | ethernet [MAC] | drivers | ui-args STATUS | bring-up STATUS | mac | kexec-quiesce" >&2; exit 2;;
 esac

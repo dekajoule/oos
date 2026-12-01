@@ -13,7 +13,22 @@ st ok Linux "$(uname -r)"
 #     in anything below still counts; one that already started once without being confirmed is rolled back (log
 #     /tmp/oos-update.log)
 /bin/oos-mount-data > /tmp/oos-data.log 2>&1
-[ -x /bin/oos-update ] && /bin/oos-update boot >> /tmp/oos-update.log 2>&1
+if [ -x /bin/oos-update ]; then
+	/bin/oos-update boot >> /tmp/oos-update.log 2>&1
+	if [ "$?" = 10 ]; then
+		# The install was read back and OOS armed. Warm restart is opt-in until verified on hardware.
+		if [ "$(/bin/oos-conf update.warm_restart)" = on ]; then
+			/bin/oos-data-close close >> /tmp/oos-update.log 2>&1
+			# Retry a failed orderly restart once without the orderly stop.
+			reboot >> /tmp/oos-update.log 2>&1 || reboot -f >> /tmp/oos-update.log 2>&1 || \
+				echo "oos: warm restart failed; acquisition stays off" >> /tmp/oos-update.log
+		fi
+		# Gate off or restart failed: no clock trial, board start-up or network in the install kernel.
+		exit 0
+	fi
+fi
+# Even a failed install is only an install start: no clock trial or board start-up can finish here.
+if grep -Eq '(^|[[:space:]])oos\.kexec=install(,|[[:space:]]|$)' "${OOS_PROC:-/proc}/cmdline"; then exit 0; fi
 # 0c) the stock partition, read only: oos-ui reads the model and the serial number from it when it starts
 /bin/oos-mount-rigol >> /tmp/oos-data.log 2>&1
 # 0d) experimental ADC clock (limits.conf adc.clock_hz): a start that did not reach the end leaves its mark, and the next

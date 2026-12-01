@@ -53,6 +53,24 @@ pub(super) fn disarm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     }
 }
 
+/// Arms the successor from its uncapped plan with the latest workers' grant, while the batch just read keeps its
+/// own settings. Both growth and shrinkage follow ADR 0081's rule.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn prearm<P: super::port::Port>(
+    io: super::slow::Io<'_, P::Bus, P::Stream, P::Clock>,
+    next: &Settings,
+    p: &hz::Params,
+    armed: &mut Option<(Settings, u64)>,
+) {
+    let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
+    let mut next = next.clone();
+    admit(&mut next, false);
+    match oos_hal::dho::seq::prearm(state, &next, p, bar, c2h, clock, |_| {}) {
+        Ok(()) => *armed = Some((next, stamp)),
+        Err(e) => super::report(out, format!("prearm: {}", e)),
+    }
+}
+
 /// Batch settings for a configured acquisition: frames per batch (at most ~4 MB per read, the frame ring, 1000 /
 /// ratio) and, for records above 1 M points, what of the record is read for the screen:
 /// - the screen holds most of the record: the whole record through the FPGA compression to ~`LIVE_READ` points;
@@ -110,6 +128,18 @@ pub(super) fn fill_wait_ms(p: &hz::Params) -> u64 {
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn admitted(planned: u32, grant: u32) -> u32 {
     planned.min(grant.max(FRAME0_CHECK_MAX_FRAMES as u32 + 1))
+}
+
+/// Refreshes a long batch's grant from its uncapped plan, except in hardware average. Returns the workers whose
+/// buffers the acquisition waits for. Called for a fresh arm and again just before prearm (ADR 0081).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn admit(b: &mut Settings, average: bool) -> Option<&'static dyn crate::board::pipe::Workers> {
+    let workers = crate::board::pipe::workers()
+        .filter(|x| b.frames as usize > FRAME0_CHECK_MAX_FRAMES && !average && x.accepting());
+    if let Some(x) = workers {
+        b.frames = admitted(b.frames, x.grant(b.frames));
+    }
+    workers
 }
 
 /// Longest wait for the deposit workers before a batch is armed (`wait_for_workers`): a stuck worker must not stop

@@ -85,6 +85,7 @@ impl BatchRun {
         io: Io<'_, P::Bus, P::Stream, P::Clock>,
         lines: &mut P::Lines,
         batch: (&Settings, &hz::Params, u32, f32),
+        next: &Settings,
         held: Held<'_>,
     ) {
         let Io { state, bar, c2h, clock, out, n: seq_n, stamp } = io;
@@ -103,10 +104,7 @@ impl BatchRun {
             self.single_done = Some(stamp);
         }
         if prearm_on() && avg.is_none() && !b.single && prearm_keeps_replay(b, &p, deep_want) {
-            match seq::prearm(state, b, &p, bar, c2h, clock, |_| {}) {
-                Ok(()) => *armed = Some((b.clone(), stamp)),
-                Err(e) => report(out, format!("prearm: {}", e)),
-            }
+            super::plan::prearm::<P>(Io { state, bar, c2h, clock, out, n: seq_n, stamp }, next, &p, armed);
         }
         let fb = seq::frame_bytes(b, &p);
         // decode before taking the lock: the UI must not wait for 100 k-point conversions;

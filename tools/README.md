@@ -45,7 +45,7 @@ takes the family as `--board`, by default the one whose models match the scope's
 | `ratchet_numbers.py` | no (a library) | the file of numbers that only go down of `scpi-coverage.py`, `code-metrics.py` and `layers.py`, `<count> <key>` per line: reads it, compares the counts (`--enforce`: one above, below, new or unknown fails) and writes those that went down (`--lower`) (ADR 0037) |
 | `stress-tests.sh [ROUNDS]` | no | the tests of all four crates again and again next to busy processes; names every test that failed in a round: the test that depends on the speed of the computer (ADR 0020); the weekly run uses it |
 | `code-size.py [BASE] [TREE]` | no | the lines of code of the four crates, without tests, comments and empty lines; with two trees the difference as a table, which CI puts into the summary of the `compare` job |
-| `tests/` | no | the tests of the Python host tools and the DHCP DNS lease lifecycle with fake network commands, run by `check.sh test` |
+| `tests/` | no | the tests of the Python host tools and start-up scripts, including the opt-in kexec warm restart and the DHCP DNS lease lifecycle with fake network commands, run by `check.sh test` |
 | `oosclient.py` | no (a library) | the SCPI transport of `device-test.py`, `scpi_validate.py` and `sim_validate.py`: lines and definite blocks, read exactly |
 | `fw-sim.sh` | no; Docker | oos-firewall (an explicit list, none: this network only, the IPv4 and IPv6 prefixes on the link), `udhcpc.script` and `oos-net6` in an arm64 container with the image's busybox and nft; `oos-net6` and `oos-net6 off` on the interfaces of a second one (IPv6 on, and off on all but lo) |
 | `ssh-sim.sh` | no; Docker | `/bin/oos-ssh` and Dropbear in an arm64 container: password, key, scp, sftp and the guards |
