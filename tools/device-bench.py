@@ -236,11 +236,12 @@ def cleanup(link):
 def bench(o):
     views = pick(o.views)
     link = Link(o.host, o.port, timeout=30)
-    result = {"label": o.label, "date": time.strftime("%Y-%m-%d %H:%M"), **build_of(link),
+    result = {"label": o.label, "date": time.strftime("%Y-%m-%d %H:%M"), "model": "?", "version": "?",
               "settle_s": o.settle, "measure_s": o.measure, "runs": o.runs, "views": {}}
     if o.triggered:
         result["mode"] = "triggered"
     try:
+        result.update(build_of(link))
         for view in views:
             runs = []
             try:
@@ -256,6 +257,11 @@ def bench(o):
             result["views"][view[0]] = {"runs": runs, "summary": s}
             if not o.triggered:
                 print_view(view[0], s)
+    except LinkError as error:
+        if not o.triggered:
+            raise
+        result.update(valid=False, failure={"stage": "identification",
+                                            "message": f"scope identification (*IDN?) failed: {error}"})
     finally:
         cleanup_errors = cleanup(link)
     if cleanup_errors:

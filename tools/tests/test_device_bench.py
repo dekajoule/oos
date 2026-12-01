@@ -35,21 +35,24 @@ class Clock:
 class BenchLink:
     """SCPI replies use the settings choice and the counters of the OOS state line."""
 
-    def __init__(self, states, sweeps=()):
+    def __init__(self, states, sweeps=(), errors=None):
         self.states = iter(states)
         self.sweeps = iter(sweeps)
+        self.errors = errors or {}
         self.commands = []
         self.sweep = "AUTO"
 
     def send(self, command):
         self.commands.append(command)
+        if command in self.errors:
+            raise self.errors[command]
         if command in ("*RST", ":TRIG:SWE AUTO"):
             self.sweep = "AUTO"
         elif command == ":TRIG:SWE NORM":
             self.sweep = "NORM"
 
     def query(self, command):
-        self.commands.append(command)
+        self.send(command)
         if command == ":TRIG:SWE?":
             return next(self.sweeps, self.sweep)
         if command == ":SYST:STAT?":
@@ -71,9 +74,10 @@ def run(label, **views):
 
 
 class Bench(unittest.TestCase):
-    def fixture(self, states, *options, sweeps=(), runs=1):
+    def fixture(self, states, *options, sweeps=(), runs=1, link=None):
         clock = Clock()
-        link = BenchLink(states, sweeps)
+        if link is None:
+            link = BenchLink(states, sweeps)
         stdout, stderr = StringIO(), StringIO()
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "run.json")
@@ -191,6 +195,43 @@ class Bench(unittest.TestCase):
                                                  runs=2)
         self.assertEqual(result["failure"]["completed_runs"][0]["used_s"], 1.5)
         self.assertEqual(result["failure"]["cleanup_errors"], ["*RST: could not reset"])
+
+    def test_triggered_identification_failure_saves_invalid_result_and_attempts_cleanup(self):
+        for cleanup_fails in (False, True):
+            with self.subTest(cleanup_fails=cleanup_fails):
+                errors = {"*IDN?": bench.LinkError("lost identification reply")}
+                if cleanup_fails:
+                    errors["*RST"] = bench.LinkError("could not reset")
+                link = BenchLink([], errors=errors)
+                status, result, output, diagnostic, commands = self.fixture([], "--triggered", link=link)
+                self.assertEqual(status, 1)
+                self.assertEqual(commands[0], "*IDN?")
+                self.assertEqual(len(commands), 4)
+                self.assert_cleanup(commands)
+                self.assertEqual(output, "")
+                self.assertIsNotNone(result, "the failed run must write its result")
+                self.assertEqual(result["mode"], "triggered")
+                self.assertIs(result["valid"], False)
+                self.assertEqual(result["views"], {})
+                self.assertEqual(result["failure"]["stage"], "identification")
+                self.assertIn("lost identification reply", result["failure"]["message"])
+                self.assertIn("*IDN?", diagnostic)
+                self.assertIn("lost identification reply", diagnostic)
+                if cleanup_fails:
+                    self.assertEqual(result["failure"]["cleanup_errors"], ["*RST: could not reset"])
+                    self.assertIn("cleanup: *RST: could not reset", diagnostic)
+                else:
+                    self.assertNotIn("cleanup_errors", result["failure"])
+
+    def test_auto_identification_failure_propagates_original_error_after_cleanup(self):
+        error = bench.LinkError("lost identification reply")
+        link = BenchLink([], errors={"*IDN?": error, "*RST": bench.LinkError("could not reset")})
+        with self.assertRaises(bench.LinkError) as raised:
+            self.fixture([], link=link)
+        self.assertIs(raised.exception, error)
+        self.assertEqual(link.commands[0], "*IDN?")
+        self.assertEqual(len(link.commands), 4)
+        self.assert_cleanup(link.commands)
 
     def test_a_state_line_gives_its_counters(self):
         s = bench.parse_state(STATE)
