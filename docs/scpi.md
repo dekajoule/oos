@@ -674,7 +674,7 @@ command does not take is refused with `-224`.
 | `:MATH<n>:FFT:WINDow[?]` | `RECTangle`, `HANNing`, `HAMMing`, `BLACkman`, `FLATtop` | `fft_win` | Window | The window the FFT multiplies the record with before the transform. |
 | none | set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below) | `math_bw` | Bandwidth | The width of the band of the band-pass and band-stop filters. The menu steps 1-2-5 in periods. |
 | none | set through `:MATH<n>:FFT:HCENter`, `:HSCale`, `:FREQuency:STARt` and `:END`, each of which moves the others (below) | `fft_center` | Centre | The frequency at the middle of the FFT's screen, while a span is set. The menu steps 1-2-5. |
-| none | set through `:MATH<n>:FFT:HCENter`, `:HSCale`, `:FREQuency:STARt` and `:END`, each of which moves the others (below) | `fft_span` | Span | The band the FFT's screen spans around the centre; Full (0) shows 0 to half the sample rate. The menu steps 1-2-5 after Full. |
+| none | set through `:MATH<n>:FFT:HCENter`, `:HSCale`, `:FREQuency:STARt` and `:END`, each of which moves the others (below) | `fft_span` | Span | The band the FFT's screen spans around the centre; Full (0) shows 0 to half the sample rate. The menu steps 1-2-5 from 10 Hz after Full, as the stock's commands do not go below 10 Hz. |
 | none | set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below) | `math_fc` | Frequency | The cut-off frequency of the low- and high-pass filters, the centre of the band filters. The menu steps 1-2-5 in periods. |
 <!-- settings:math:end -->
 

@@ -225,6 +225,10 @@ fn the_fft_band_moves_as_on_the_stock() {
         }
     }
     assert!(line(&mut s, &mut ui, &cv, ":SYST:ERR?").starts_with("0,"), "no error, as on the stock");
+    // a span below the minimum, as a setup file may hold, is widened by the next band command
+    (ui.m.fft_center, ui.m.fft_span) = (100.0, 1.0);
+    line(&mut s, &mut ui, &cv, ":MATH1:FFT:HCEN 100");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":MATH1:FFT:HSC?").parse::<f64>().ok(), Some(10.0));
 }
 
 #[test]

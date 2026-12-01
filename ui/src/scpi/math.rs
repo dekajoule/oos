@@ -382,6 +382,8 @@ impl Scpi {
         if c.span <= 0.0 {
             c.fft_put_band(0.0, nyquist.unwrap_or(FFT_MAX_HZ));
         }
+        // A setup file may hold a narrower span; a command widens it to the minimum first.
+        c.span = c.span.max(FFT_MIN_SPAN);
         let (lo, hi) = c.fft_band(0.0);
         match which {
             Band::Span => c.fft_put_span(v.max(FFT_MIN_SPAN)),

@@ -18,7 +18,7 @@
 
 use super::{spectrum, Arg, Choice, Scpi, Setting, Ty, Unknown, Val};
 use crate::math::{FFT_MAX_HZ, WINDOWS};
-use crate::model::{si_short, step_index, time_ladder};
+use crate::model::{decades, ladder_step, si_short, step_index, time_ladder};
 
 /// The slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 3] = [&WINDOW_BW, &FFT_RANGE, &FC];
@@ -76,6 +76,11 @@ fn span_shown(f: f64) -> String {
     }
 }
 
+/// One step of the span on the 1-2-5 ladder from `FFT_MIN_SPAN` (10 Hz) to 5 GHz with Full (0) in front.
+fn span_step(f: f64, d: i32) -> f64 {
+    ladder_step(&decades(1, 10, true), f, d, 0)
+}
+
 /// Written after `math_bw`.
 pub const FFT_RANGE: [Setting; 2] = [
     Setting {
@@ -97,9 +102,9 @@ pub const FFT_RANGE: [Setting; 2] = [
         label: "Span",
         #[cfg(test)]
         doc: "The band the FFT's screen spans around the centre; Full (0) shows 0 to half the sample rate. The menu \
-              steps 1-2-5 after Full.",
+              steps 1-2-5 from 10 Hz after Full, as the stock's commands do not go below 10 Hz.",
         accept: None,
-        step: Some(|m, _, d| Val::F64(spectrum::freq_step(m.fft_span, d))),
+        step: Some(|m, _, d| Val::F64(span_step(m.fft_span, d))),
         get: |m, _| Val::F64(m.fft_span),
         put: |m, _, v| m.fft_put(|c| c.fft_put_span(v.real())),
     },
