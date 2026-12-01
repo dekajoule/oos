@@ -163,6 +163,10 @@ in a drawer: OOS only ever goes on a second card. The whole process takes about 
    sudo python3 boot/card-install.py install /dev/rdiskM --image "$img" --fallback-stock --execute
    ```
 
+   Raw writes check the stock layout and named byte limits; `misc` is left alone. Adding `--arm` selects OOS
+   through its four boot selector bytes, as in step 4, instead of writing a legacy `misc` command. These checked
+   host write paths are not yet verified on hardware.
+
    This saves the current `recovery` partition to `backups/`, writes OOS into `recovery`, reads it back, and copies
    the stock boot image into the empty `backup` partition. That copy is the fallback if the loader refuses OOS.
 4. **Select OOS for the next start:**

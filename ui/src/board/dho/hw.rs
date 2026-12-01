@@ -15,6 +15,8 @@ mod decode;
 #[cfg(any(target_os = "linux", test))]
 mod dmafault;
 #[cfg(test)]
+mod grant_tests;
+#[cfg(test)]
 mod liverun;
 mod plan;
 mod port;
@@ -573,7 +575,8 @@ impl<P: port::Port> Loop<P> {
             // RUN or SINGLE: the frames of the batch before the STOP are not new
             lock(&self.out).queue.clear();
         }
-        let mut b = batch_plan(s, p);
+        let next = batch_plan(s, p);
+        let mut b = next.clone();
         if !single_wants_more(&b, self.batch.single_done, stamp) {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
             self.clock.sleep_us(2000);
@@ -598,11 +601,7 @@ impl<P: port::Port> Loop<P> {
         // the deposit workers' grant (ADR 0081): a long batch arms no more frames than they draw in about one
         // picture; a batch armed ahead with these settings keeps the count it was armed with
         let pipe = crate::board::pipe::workers();
-        let long = b.frames as usize > plan::FRAME0_CHECK_MAX_FRAMES;
-        let admit = pipe.filter(|x| long && self.config.avg.is_none() && x.accepting());
-        if let Some(x) = admit {
-            b.frames = plan::admitted(b.frames, x.grant(b.frames));
-        }
+        let admit = plan::admit(&mut b, self.config.avg.is_some());
         if let Some((a, _)) =
             self.armed.as_ref().filter(|(a, st)| *st == stamp && Settings { frames: a.frames, ..b.clone() } == *a)
         {
@@ -662,7 +661,7 @@ impl<P: port::Port> Loop<P> {
                     last_batch: &mut self.stop.last_batch,
                     guard: &mut self.guard,
                 };
-                self.batch.take::<P>(io!(self, stamp), &mut self.lines, (&b, p, count, batch_ms), held);
+                self.batch.take::<P>(io!(self, stamp), &mut self.lines, (&b, p, count, batch_ms), &next, held);
                 self.dma.read_ok();
             }
             // new settings (or STOP) while it waited for a trigger: at once to them. The arm has filled frame 0

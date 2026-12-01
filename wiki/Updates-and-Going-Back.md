@@ -58,6 +58,11 @@ Signatures protect against damaged files, not against an attacker: the community
 Use the whole SD card in a reader; see
 [card target checks](https://github.com/dekajoule/oos/blob/main/docs/boot.md#medium).
 
+Boot selection changes only its four bytes, after checking the stock layout and byte limits; `misc` is left alone.
+Early one-shot disarm also restores stock through a guarded shell fallback if the updater fails or is missing.
+The host selector preserves the rest of the sector for raw readers. These checked write paths are host-tested,
+not yet verified on hardware.
+
 - **One-shot mode:** switch off and on. **System > Back to stock** says the same.
 - **Persist mode:** **System > Boot mode > One-shot**, then switch off and on. Or, with the card in a reader:
   `sudo python3 boot/switch.py stock /dev/rdiskM --execute`
@@ -67,6 +72,10 @@ Use the whole SD card in a reader; see
   `sudo python3 boot/card-install.py restore /dev/rdiskM --backup OOS-rescue/recovery.bin`
 
 OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `parameter` partitions.
+
+Closing a shell log reader no longer aborts `oos-update`: it finishes the update or cleanup and retains the
+command result. Further stdout is dropped after an output failure. This is covered by host pipe tests; the
+update path still needs acceptance on a unit.
 
 Updates to a capable new image stage its signed candidate in the rollback slot before the kexec test. Recovery
 stays intact until that image starts. This replaces any older rollback image; the installed, confirmed image

@@ -27,6 +27,7 @@
 //!                                          yet (hal target `variants`; docs/install-usb.md 4)
 //!   oos-update confirm                     end the trial by hand (the watcher normally does it); only once the image
 //!                                          on trial runs
+//!   oos-update disarm                      early boot: restore stock selection, without update state
 //!   oos-update arm                         select OOS for the next power-on: only a valid image in recovery, never
 //!                                          while an update job runs (oos-boot-oos-again)
 //!   oos-update mode oneshot|persist        oneshot (default): every power-on after an OOS start boots stock;
@@ -45,6 +46,17 @@
 //!
 //! Common options: --card /dev/mmcblk0, --state /oos/update/state, --keys FILE (extra trusted keys: verify, and
 //! install on a card file for tests; refused for the unit's card).
+
+#[path = "oos_update/output.rs"]
+mod output;
+
+// Progress is observational: losing a reader must never interrupt storage or cleanup.
+macro_rules! out {
+    ($($arg:tt)*) => { output::stdout(format_args!($($arg)*)) };
+}
+macro_rules! err {
+    ($($arg:tt)*) => { output::stderr(format_args!($($arg)*)) };
+}
 
 use oos_hal::update::{self, card, hash::hex, kexec, pkg, Card, InstallOpt, State};
 use std::path::{Path, PathBuf};
@@ -83,13 +95,13 @@ impl Args {
 }
 
 fn die(msg: &str) -> ! {
-    eprintln!("oos-update: {}", msg);
+    err!("oos-update: {}", msg);
     std::process::exit(1)
 }
 
 /// Lines also to the kernel log (and the panel console, which shows when oos-ui is down).
 fn tell(msg: &str) {
-    println!("{}", msg);
+    out!("{}", msg);
     // one write per line: every write to /dev/kmsg is a record of its own
     let line = format!("oos-update: {}\n", msg);
     for dev in ["/dev/kmsg", "/dev/tty1"] {
@@ -111,7 +123,7 @@ fn open_card(a: &Args, write: bool) -> Card {
     try_open_card(a, write).unwrap_or_else(|e| die(&e))
 }
 
-/// `open_card` for a caller that goes on without the card.
+/// Open without exiting, so callers such as interrupted-install reconciliation can keep booting.
 fn try_open_card(a: &Args, write: bool) -> Result<Card, String> {
     let path = a.val("--card").unwrap_or("/dev/mmcblk0");
     Card::open(Path::new(path), write).map_err(|e| format!("{}: {}", path, e))
@@ -143,12 +155,12 @@ fn gel_install(a: &Args) {
         .map(str::to_string)
         .or_else(stock_card)
         .unwrap_or_else(|| die(&format!("no SD card on {}", oos_hal::target::ACTIVE.card_controller)));
-    println!("card {}", path);
+    out!("card {}", path);
     let vendor = std::fs::read(a.val("--vendor").unwrap_or("/rigol/data/vendor.bin")).ok();
     let mut c = Card::open(Path::new(&path), opt.execute).unwrap_or_else(|e| die(&format!("{}: {}", path, e)));
     let keys = keys(a, c.is_file().unwrap_or_else(|e| die(&e.to_string())));
     let r = update::first::first_install(&mut c, &p, &keys, Path::new(save), vendor.as_deref(), &opt, &mut |l| {
-        println!("{}", l)
+        out!("{}", l)
     });
     if let Err(e) = r {
         die(&e);
@@ -199,9 +211,9 @@ fn main() {
             match pkg::verify(&p, &keys(&a, true)) {
                 Ok((h, img)) => {
                     let m = &h.manifest;
-                    println!("{}: signature ok (key {}), build {}, {} bytes", f, hex(&m.key), m.build, m.size);
+                    out!("{}: signature ok (key {}), build {}, {} bytes", f, hex(&m.key), m.build, m.size);
                     match card::check_image(img) {
-                        Ok(i) => println!("image '{}', loader id {} ok", i.name, hex(&i.id)),
+                        Ok(i) => out!("image '{}', loader id {} ok", i.name, hex(&i.id)),
                         Err(e) => die(&format!("image: {}", e)),
                     }
                 }
@@ -216,7 +228,7 @@ fn main() {
             let ex = a.flag("--execute");
             let mut c = open_card(&a, ex);
             match update::rollback(&mut c, &state_path(&a), "by hand", ex, None) {
-                Ok(r) => r.lines.iter().for_each(|l| println!("{}", l)),
+                Ok(r) => r.lines.iter().for_each(|l| out!("{}", l)),
                 Err(e) => die(&e),
             }
         }
@@ -224,17 +236,21 @@ fn main() {
             need_data(&a);
             let running = std::fs::read_to_string("/etc/oos-build").ok();
             match update::confirm_running(&state_path(&a), None, running.as_deref()) {
-                Ok(true) => println!("trial ended: the image in recovery is confirmed"),
-                Ok(false) => println!("no image on trial"),
+                Ok(true) => out!("trial ended: the image in recovery is confirmed"),
+                Ok(false) => out!("no image on trial"),
                 Err(e) => die(&e),
             }
+        }
+        "disarm" => {
+            open_card(&a, true).disarm_oos().unwrap_or_else(|e| die(&e));
+            println!("next boot: stock");
         }
         "arm" => {
             need_data(&a);
             let mut c = open_card(&a, true);
             match update::arm_by_hand(&mut c, &state_path(&a)) {
-                Ok(true) => println!("next boot: OOS"),
-                Ok(false) => println!("OOS was already selected"),
+                Ok(true) => out!("next boot: OOS"),
+                Ok(false) => out!("OOS was already selected"),
                 Err(e) => die(&e),
             }
         }
@@ -246,7 +262,7 @@ fn main() {
                 Some("persist") => {
                     update::set_mode(&p, true).unwrap_or_else(|e| die(&e));
                     if let Err(e) = update::arm_checked(&mut open_card(&a, true), &p) {
-                        println!("not selected for the next power-on yet: {}", e);
+                        out!("not selected for the next power-on yet: {}", e);
                     }
                 }
                 Some("oneshot") => {
@@ -257,7 +273,7 @@ fn main() {
                 Some(m) => die(&format!("mode '{}': oneshot or persist", m)),
             }
             let st = State::load(&p).unwrap_or_else(|e| die(&e.to_string()));
-            println!(
+            out!(
                 "mode {}",
                 if st.persist {
                     "persist: OOS arms itself again after every confirmed start (an unconfirmed start -> stock next time)"
@@ -270,7 +286,7 @@ fn main() {
         "watch" => watch(&a),
         "keygen" => keygen(&a),
         "pack" => pack(&a),
-        "staged-keys" => update::trusted_keys().iter().for_each(|k| println!("{}", hex(k))),
+        "staged-keys" => update::trusted_keys().iter().for_each(|k| out!("{}", hex(k))),
         _ => die(&format!("unknown command '{}' (see the head of fpgad/src/bin/oos-update.rs)", cmd)),
     }
 }
@@ -294,17 +310,17 @@ fn install(a: &Args) {
     let requested = !test_card && !a.flag("--no-kexec") && !a.flag("--new-dt") && announced;
     let by_kexec = requested && board_can_quiesce(Path::new("/bin/oos-board"));
     if requested && !by_kexec {
-        println!("the running image has no safe kexec teardown: installing directly; power-cycle after installation");
+        out!("the running image has no safe kexec teardown: installing directly; power-cycle after installation");
     }
     if !by_kexec {
         if !test_card && !a.flag("--no-kexec") && !a.flag("--new-dt") && !announced {
-            println!("the package has no 'trial kexec' line (an older build): written directly, without the kexec trial start");
+            out!("the package has no 'trial kexec' line (an older build): written directly, without the kexec trial start");
         }
         if a.flag("--new-dt") {
-            println!("--new-dt: written directly; a kernel or device tree that hangs before rcS starts again at every power-on");
+            out!("--new-dt: written directly; a kernel or device tree that hangs before rcS starts again at every power-on");
         }
         match update::install(&mut c, &sp, &p, &keys, &opt) {
-            Ok(r) => r.lines.iter().for_each(|l| println!("{}", l)),
+            Ok(r) => r.lines.iter().for_each(|l| out!("{}", l)),
             Err(e) => die(&e),
         }
         return;
@@ -323,9 +339,9 @@ fn install(a: &Args) {
             e
         )),
         Err(e) => die(&e),
-        Ok((r, None)) => r.lines.iter().for_each(|l| println!("{}", l)),
+        Ok((r, None)) => r.lines.iter().for_each(|l| out!("{}", l)),
         Ok((r, Some(s))) => {
-            r.lines.iter().for_each(|l| println!("{}", l));
+            r.lines.iter().for_each(|l| out!("{}", l));
             drop(p);
             start_kexec(&sp, s, kexec::Flags { downgrade: opt.downgrade, force: opt.force });
         }
@@ -495,10 +511,10 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
     // The read-only lock descriptor keeps the staged slot protected across the remount and kexec start.
     // the kernel does not sync or unmount on kexec: the stick unmounted, everything synced, /oos read only
     match oos_hal::fsutil::data_close("close") {
-        Ok(l) => println!("{}", l),
+        Ok(l) => out!("{}", l),
         Err(e) => {
             unsafe { libc::sync() };
-            println!("warning: {}; synced", e);
+            out!("warning: {}; synced", e);
         }
     }
     let e = kexec::start();
@@ -511,7 +527,7 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
     reopen_data();
     let event = format!("kexec start of build {} failed ({}): nothing installed", short, e);
     if let Err(c) = update::kexec_refused(&lock, sp, &event) {
-        println!("warning: {}", c);
+        out!("warning: {}", c);
     }
     notice(&format!("Update {}: the kexec start failed ({}); nothing installed, restarting", short, e));
     restart()
@@ -537,7 +553,7 @@ fn restart() -> ! {
 #[cfg(target_os = "linux")]
 fn reopen_data() {
     if let Err(e) = oos_hal::fsutil::data_close("reopen") {
-        println!("warning: {}", e);
+        out!("warning: {}", e);
         let _ = std::process::Command::new("mount").args(["-o", "remount,rw", "/oos"]).status();
     }
 }
@@ -595,7 +611,7 @@ fn kexec_check(a: &Args) {
         Ok(_) => "DIFFERS from the running one (install needs --new-dt)",
         Err(_) => "running one unknown",
     };
-    println!(
+    out!(
         "build {}: kernel {} bytes, initramfs {} bytes loaded in {} ms ({}), unloaded again; announced 'trial kexec': {}; device tree {}",
         update::short(&h.manifest.build),
         k.len(),
@@ -605,7 +621,7 @@ fn kexec_check(a: &Args) {
         kexec::announced(&h.manifest),
         tree
     );
-    println!("command line: {}", cmd);
+    out!("command line: {}", cmd);
     if !ok || kexec::loaded() {
         die("unexpected kexec_loaded state");
     }
@@ -709,7 +725,7 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
     };
     let done = match result {
         Ok(r) => {
-            r.lines.iter().for_each(|l| println!("{}", l));
+            r.lines.iter().for_each(|l| out!("{}", l));
             if !r.written {
                 let _ = update::kexec_clear(p, &format!("started build {} by kexec: nothing to install", short));
             }
@@ -817,12 +833,12 @@ fn status(a: &Args) {
         Ok(s) => s,
         Err(e) => {
             // not "no trial": the values below are defaults then
-            println!("state        UNREADABLE ({}): {}; is /oos mounted?", p.display(), e);
+            out!("state        UNREADABLE ({}): {}; is /oos mounted?", p.display(), e);
             State::default()
         }
     };
     match c.boot_magic() {
-        Ok(m) => println!(
+        Ok(m) => out!(
             "boot magic   {} ({})",
             String::from_utf8_lossy(&m),
             match &m {
@@ -831,16 +847,16 @@ fn status(a: &Args) {
                 _ => "unexpected",
             }
         ),
-        Err(e) => println!("boot magic   unreadable: {}", e),
+        Err(e) => out!("boot magic   unreadable: {}", e),
     }
     if let Err(e) = c.check_layout() {
-        println!("layout       {}", e);
+        out!("layout       {}", e);
     }
     for r in [card::Region::Recovery, card::Region::Slot] {
         match c.header(r) {
             Ok(Some(h)) if a.flag("--quick") => {
                 let known = image_identity(&st, r, h.len as u64, None);
-                println!(
+                out!(
                     "{:<12} '{}', {} bytes, {}, loader id {}",
                     if r == card::Region::Recovery { "recovery" } else { "rollback" },
                     h.name,
@@ -853,7 +869,7 @@ fn status(a: &Args) {
                 let (b, sha) = c.read_image(r, h.len).unwrap_or_else(|e| die(&e.to_string()));
                 let ok = card::check_image(&b).map_or_else(|e| format!("DAMAGED: {}", e), |_| "loader id ok".into());
                 let known = image_identity(&st, r, h.len as u64, Some(sha));
-                println!(
+                out!(
                     "{:<12} '{}', {} bytes, {}, {}, sha256 {}",
                     if r == card::Region::Recovery { "recovery" } else { "rollback" },
                     h.name,
@@ -863,31 +879,28 @@ fn status(a: &Args) {
                     &hex(&sha)[..16]
                 );
             }
-            Ok(None) => println!("{:<12} no image", if r == card::Region::Recovery { "recovery" } else { "rollback" }),
-            Err(e) => println!("{:?}: unreadable: {}", r, e),
+            Ok(None) => out!("{:<12} no image", if r == card::Region::Recovery { "recovery" } else { "rollback" }),
+            Err(e) => out!("{:?}: unreadable: {}", r, e),
         }
     }
     match st.trial {
-        Some(n) => println!("trial        on trial, {} start(s) without confirmation", n),
-        None => println!("trial        none"),
+        Some(n) => out!("trial        on trial, {} start(s) without confirmation", n),
+        None => out!("trial        none"),
     }
-    println!("mode         {}", if st.persist { "persist" } else { "oneshot" });
+    out!("mode         {}", if st.persist { "persist" } else { "oneshot" });
     if let Some(e) = &st.staged {
-        println!("staged       build {} (candidate, not rollback)", e.build);
+        out!("staged       build {} (candidate, not rollback)", e.build);
     }
     if let Some(n) = st.kexec_payload {
-        println!("kexec bytes  {}", n);
+        out!("kexec bytes  {}", n);
     }
     if !st.event.is_empty() {
-        println!("last event   {}", st.event);
+        out!("last event   {}", st.event);
     }
     if let Ok(b) = std::fs::read_to_string("/etc/oos-build") {
-        println!("running      {}", b.trim());
+        out!("running      {}", b.trim());
     }
-    println!(
-        "trusted keys {}",
-        update::trusted_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", ")
-    );
+    out!("trusted keys {}", update::trusted_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
 }
 
 fn boot(a: &Args, mut report: impl FnMut(&str), keep_tree: impl FnOnce(&Args, bool)) {
@@ -953,7 +966,7 @@ fn boot(a: &Args, mut report: impl FnMut(&str), keep_tree: impl FnOnce(&Args, bo
             let mut c = open_card(a, true);
             match update::rollback(&mut c, &p, "it started a second time without having been confirmed", true, None) {
                 Ok(r) => {
-                    r.lines.iter().for_each(|l| println!("{}", l));
+                    r.lines.iter().for_each(|l| out!("{}", l));
                     let st = State::load(&p).unwrap_or_default();
                     report(&format!("Update {}. Power-cycle the scope to start the restored build.", st.event));
                 }
@@ -1065,7 +1078,7 @@ fn watch(a: &Args) {
                 let mut c = open_card(a, true);
                 match update::rollback(&mut c, &p, &why, true, trial_sha) {
                     Ok(r) => {
-                        r.lines.iter().for_each(|l| println!("{}", l));
+                        r.lines.iter().for_each(|l| out!("{}", l));
                         let prev = st.previous.as_ref().map_or("?", |e| update::short(&e.build));
                         notice(&format!(
                             "Update {} failed its first start ({}). Build {} restored: power-cycle the scope.",
@@ -1138,9 +1151,9 @@ fn keygen(a: &Args) {
         let mut f = options.open(&out).unwrap_or_else(|e| die(&format!("{}: {}", out.display(), e)));
         f.write_all(text.as_bytes()).unwrap_or_else(|e| die(&e.to_string()));
     }
-    println!("secret key: {} (mode 0600)", out.display());
-    println!("add this line to oos/keys/update.pub:");
-    println!("{}  # id {}", hex(&pk), hex(&pkg::key_id(&pk)));
+    out!("secret key: {} (mode 0600)", out.display());
+    out!("add this line to oos/keys/update.pub:");
+    out!("{}  # id {}", hex(&pk), hex(&pkg::key_id(&pk)));
 }
 
 fn pack(a: &Args) {
@@ -1158,7 +1171,7 @@ fn pack(a: &Args) {
     let seed = load_seed(&a.val("--key").map(PathBuf::from).unwrap_or_else(default_key));
     let pk = oos_hal::update::ed25519::public_key(&seed);
     if !update::trusted_keys().contains(&pk) {
-        eprintln!(
+        err!(
             "oos-update: WARNING: key {} is not in oos/keys/update.pub: units will refuse this package",
             hex(&pkg::key_id(&pk))
         );
@@ -1172,7 +1185,7 @@ fn pack(a: &Args) {
     let p = pkg::build_with(&seed, build, &kernel, &img, &extra).unwrap_or_else(|e| die(&e));
     pkg::verify(&p, &[pk]).unwrap_or_else(|e| die(&format!("self-check: {}", e)));
     std::fs::write(out, &p).unwrap_or_else(|e| die(&format!("{}: {}", out, e)));
-    println!("{}: build {}, {} bytes, key {}", out, build, p.len(), hex(&pkg::key_id(&pk)));
+    out!("{}: build {}, {} bytes, key {}", out, build, p.len(), hex(&pkg::key_id(&pk)));
 }
 
 #[cfg(test)]
