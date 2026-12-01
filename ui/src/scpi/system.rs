@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! `:SYSTem`: the error queue (`ERRor?`), `STATe?`, `GRAPhics`, `PIPeline` (kept for scripts: Batch is the only draw
-//! path), `AOUTput`, `LOG`, `SET` and `GET`, and the fork's `:SYSTem:DEBug:...` nodes with the raw state of the FPGA
-//! units and the error budget of the ADC cores. A new command goes into `system_cmd` here (a debug node into `system_debug_cmd`), with its line in
-//! docs/scpi.md and its query in ui/tests/scpi.txt (AGENTS.md).
+//! path) and `PIPeline:STAGes?` (the stage clocks), `AOUTput`, `LOG`, `SET` and `GET`, and the fork's
+//! `:SYSTem:DEBug:...` nodes with the raw state of the FPGA units and the error budget of the ADC cores. A new command
+//! goes into `system_cmd` here (a debug node into `system_debug_cmd`), with its line in docs/scpi.md and its query in
+//! ui/tests/scpi.txt (AGENTS.md).
 
 use super::{kw, parse_bool, t, Scpi};
 use crate::board::{board, Board};
@@ -23,6 +24,10 @@ impl Scpi {
     ) -> Option<Vec<u8>> {
         if nodes.len() >= 3 && kw(nodes[1], "DEBug") {
             return self.system_debug_cmd(ui, nodes, query, arg, cmd);
+        }
+        // the stage clocks of the pipeline with their tails (ADR 0088), experimental
+        if nodes.len() == 3 && kw(nodes[1], "PIPeline") && kw(nodes[2], "STAGes") && query {
+            return t(&crate::stages::answer());
         }
         // test access: any key of a setup file on the live settings (`:SYST:SET ch1.bw = 20M`), its value, the state
         if nodes.len() == 2 {

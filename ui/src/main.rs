@@ -44,6 +44,7 @@ mod site;
 #[cfg(test)]
 mod soak;
 mod sparse;
+mod stages;
 mod store;
 mod trig;
 mod trignear;
@@ -1230,7 +1231,10 @@ impl Device {
         let dt = self.last.elapsed().as_secs_f64().min(0.2);
         self.last = Instant::now();
         let t0 = Instant::now();
+        // the stage clocks with their tails (`:SYSTem:PIPeline:STAGes?`, ADR 0088)
+        let mut mark = stages::Mark::now();
         self.ui.step(dt);
+        mark.lap(stages::Stage::Step);
         let t1 = Instant::now();
         self.ui.set_hdmi_present(self.hdmi.is_some());
         let hdmi_frame = self.hdmi.is_some() && (self.frame_n + 1).is_multiple_of(2);
@@ -1248,12 +1252,14 @@ impl Device {
             (self.ui.times.gpu, self.ui.times.gpu_screens) = (None, None);
             self.ui.render(&mut self.cv);
         }
+        mark.lap(stages::Stage::Render);
         let t2 = Instant::now();
         if !drawn {
             self.disp.present(&self.cv);
         }
         self.frame_n += 1;
         self.hdmi_picture(hdmi_frame, hdmi_done);
+        mark.lap(stages::Stage::Present);
         let t3 = Instant::now();
         self.hdmi_watch();
         self.ui.hdmi.out = self.hdmi.as_ref().map(|h| (h.width as u32, h.height as u32));
