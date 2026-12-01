@@ -34,7 +34,7 @@ def validate(f, path):
             raise ValueError("target must be a whole external card")
         info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", name]))
         sd = info.get("BusProtocol") in ("Secure Digital", "SD")
-        if not info.get("Whole") or not reader_allowed(not info.get("Internal", True), sd, info.get("TotalSize", 0)):
+        if not info.get("WholeDisk") or not reader_allowed(not info.get("Internal", True), sd, info.get("TotalSize", 0)):
             raise ValueError("target must be a whole external or SD card of 1 to 128 GiB")
         if os.stat(name).st_rdev != meta.st_rdev:
             raise ValueError("target changed while checking its identity")

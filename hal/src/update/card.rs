@@ -18,8 +18,6 @@
 
 mod identity;
 
-mod identity;
-
 use super::hash::{hex, sha1, Sha256};
 use crate::target::ACTIVE;
 use std::fs::{File, OpenOptions};
