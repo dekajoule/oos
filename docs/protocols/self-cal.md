@@ -146,6 +146,16 @@ Verified on the unit's files: in every block each tuple has one constant S = dga
 nominal 2.604 V, S about 2.77 V, zero about 32766. The rebuild reproduces the 12 filled factory blocks byte-exact from
 their configurations (section 13).
 
+### 2.6 Saving vertical results
+
+The full self-calibration save and `selfcal vertical --save` require exactly 801 records per supplied channel and
+bandwidth block. The base payload must contain one or more whole groups of four blocks at the record stride described
+in [AFE settings](afe-settings.md#13-calibration-data). An incomplete result or a partial group fails before any
+calibration file is staged. Existing calibration files and backups stay byte-identical.
+
+Complete blocks replace only the first 56 bytes of their own records, preserving the extra bytes in 64-byte records.
+A block for a group absent from a whole legacy table is skipped. The last group still provides the fallback on load.
+
 ## 3. AFE zero calibration
 
 Trims the internal offsets of the AFE amplifier chain with the AFE's own comparators. No ADC, no DAC measurement.

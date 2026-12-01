@@ -149,15 +149,19 @@ pub fn run_all_with(
 /// Writes the results to OOS's own files (the current OOS file, else the factory file, as the base for the rows and
 /// channels not calibrated). Returns the files written.
 pub fn save(r: &Results, rigol_dir: &str) -> Result<Vec<String>, String> {
-    use crate::dho::calfile::{self, OOS_CAL_DIR};
+    save_in(r, crate::dho::calfile::OOS_CAL_DIR, rigol_dir)
+}
+
+fn save_in(r: &Results, oos_dir: &str, rigol_dir: &str) -> Result<Vec<String>, String> {
+    use crate::dho::calfile;
     let base = |n: &str| -> Result<Vec<u8>, String> {
-        let (b, _) = calfile::load_first(n, &[OOS_CAL_DIR, rigol_dir]).ok_or(format!("no valid {}", n))?;
+        let (b, _) = calfile::load_first(n, &[oos_dir, rigol_dir]).ok_or(format!("no valid {}", n))?;
         Ok(calfile::parse(&b).map_err(|e| format!("{}: {:?}", n, e))?.to_vec())
     };
     let mut files = Vec::new();
     let stamp = calfile::now();
     if !r.blocks.is_empty() {
-        let p = vertical_payload(&base("cal_vertical.hex")?, &r.blocks);
+        let p = vertical_payload(&base("cal_vertical.hex")?, &r.blocks)?;
         files.push(("cal_vertical.hex", p));
     }
     if let Some(adc) = &r.adc {
@@ -171,8 +175,8 @@ pub fn save(r: &Results, rigol_dir: &str) -> Result<Vec<String>, String> {
         files.push(("cal_afe_zero.hex", p));
     }
     let payloads: Vec<_> = files.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
-    calfile::save_all(OOS_CAL_DIR, &payloads, stamp).map_err(|e| e.to_string())?;
-    Ok(files.iter().map(|(name, _)| format!("{OOS_CAL_DIR}/{name}")).collect())
+    calfile::save_all(oos_dir, &payloads, stamp).map_err(|e| e.to_string())?;
+    Ok(files.iter().map(|(name, _)| format!("{oos_dir}/{name}")).collect())
 }
 
 // ---- ADC core gain & offset (self-cal.md 14) -------------------------------------------------------------------
@@ -840,21 +844,43 @@ pub fn rec_bytes(r: &Rec) -> [u8; 56] {
     b
 }
 
-/// cal_vertical payload with some blocks replaced: `base` = the current payload (usually 16 blocks x 801 x 56 bytes;
-/// `afe::vertical_stride` for files with 64-byte records). A record keeps the bytes after its first 56, and a block of a
-/// group the file does not have is left out (the file's last group stands in for it, `afe::Cal::rec`).
-pub fn vertical_payload(base: &[u8], blocks: &[(usize, usize, Vec<Rec>)]) -> Vec<u8> {
-    let mut p = base.to_vec();
-    let stride = crate::dho::afe::vertical_stride(p.len());
+/// Replace complete cal_vertical blocks in a payload of whole groups. Keep each record's tail and skip absent groups
+/// (the file's last group stands in for them, `afe::Cal::rec`).
+pub fn vertical_payload(base: &[u8], blocks: &[(usize, usize, Vec<Rec>)]) -> Result<Vec<u8>, String> {
+    const ROWS: usize = 801;
+    const CHANNELS: usize = 4;
+    let stride = crate::dho::afe::vertical_stride(base.len());
+    let block_bytes = ROWS * stride;
+    let group_bytes = CHANNELS * block_bytes;
+    if base.is_empty() || !base.len().is_multiple_of(group_bytes) {
+        return Err(format!("cal_vertical.hex: expected whole block groups, got {} payload bytes", base.len()));
+    }
+    let groups = base.len() / group_bytes;
     for (var, ch, recs) in blocks {
-        for (i, r) in recs.iter().enumerate().take(801) {
-            let o = ((var * 4 + ch) * 801 + i) * stride;
-            if let Some(dst) = p.get_mut(o..o + 56) {
-                dst.copy_from_slice(&rec_bytes(r));
-            }
+        if *var >= PASS_BW.len() || *ch >= CHANNELS {
+            return Err(format!("cal_vertical.hex: invalid block group {var}, channel index {ch}"));
+        }
+        if recs.len() != ROWS {
+            return Err(format!(
+                "cal_vertical.hex: group {var}, CH{}: expected {ROWS} records, got {}",
+                ch + 1,
+                recs.len()
+            ));
         }
     }
-    p
+    let mut p = base.to_vec();
+    for (var, ch, recs) in blocks {
+        if *var >= groups {
+            continue;
+        }
+        // The indices are bounded above, and the complete group lies inside the payload.
+        let start = (var * CHANNELS + ch) * block_bytes;
+        for (dst, r) in p[start..start + block_bytes].chunks_exact_mut(stride).zip(recs) {
+            let bytes = rec_bytes(r);
+            dst[..bytes.len()].copy_from_slice(&bytes);
+        }
+    }
+    Ok(p)
 }
 
 /// cal_afe_zero payload (4 x 20 s32) with channel `ch` replaced.
@@ -871,18 +897,83 @@ pub fn zero_payload(base: &[u8], ch: usize, z: &[i32; 20]) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    // Issue #37: the self-cal result of a unit with 64-byte cal_vertical records goes into its file at 64 bytes a
-    // record, keeps the two extra i32, and leaves out the groups the file does not have (it panicked before).
     #[test]
-    fn vertical_payload_keeps_the_files_stride() {
-        let base: Vec<u8> = (0..4 * 801 * 64).map(|i| (i % 251) as u8).collect();
+    fn incomplete_vertical_block_leaves_all_calibration_files_intact() {
+        use crate::dho::calfile;
+        use std::{collections::BTreeMap, fs};
+
+        let dir = std::env::temp_dir().join(format!("oos-selfcal-reject-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let stamp = (2000, 1, 1, 0, 0, 0);
+        for (name, size) in [("cal_vertical.hex", 4 * 801 * 56), ("cal_adc.hex", 0x738), ("cal_afe_zero.hex", 320)] {
+            fs::write(dir.join(name), calfile::build(&vec![1; size], stamp)).unwrap();
+        }
+        let snapshot = || -> BTreeMap<_, _> {
+            fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), fs::read(entry.path()).unwrap())
+                })
+                .collect()
+        };
+        let before = snapshot();
         let r = Rec { key: 5, g: [1; 8], gain: 2.0, zero: 3, last: 4 };
-        let p = vertical_payload(&base, &[(0, 2, vec![r; 801]), (3, 1, vec![r; 801])]);
-        let o = (2 * 801 + 10) * 64;
-        assert_eq!(&p[o..o + 56], &rec_bytes(&r)[..]);
-        assert_eq!(&p[o + 56..o + 64], &base[o + 56..o + 64], "the two extra i32 stay");
-        assert_eq!(p.len(), base.len());
-        assert_eq!(&p[..2 * 801 * 64], &base[..2 * 801 * 64], "channel 0 and 1 of group 0 untouched");
+        let results = Results {
+            adc: Some(crate::dho::adc::CalAdc::from_payload(vec![2; 0x738]).unwrap()),
+            zero: vec![(0, [2; 20])],
+            blocks: vec![(0, 1, vec![r; 800])],
+            ..Results::default()
+        };
+        let result = save_in(&results, dir.to_str().unwrap(), dir.to_str().unwrap());
+        let after = snapshot();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(result.is_err(), "incomplete vertical block was accepted: {result:?}");
+        assert!(before == after, "a calibration file or sidecar changed");
+    }
+
+    #[test]
+    fn vertical_payload_rejects_bad_record_counts_even_in_absent_groups() {
+        let base = vec![0; 4 * 801 * 56];
+        let r = Rec { key: 5, g: [1; 8], gain: 2.0, zero: 3, last: 4 };
+        for count in [0, 800, 802] {
+            for var in [0, 3] {
+                let err = vertical_payload(&base, &[(var, 1, vec![r; count])]).unwrap_err();
+                assert!(err.contains(&format!("expected 801 records, got {count}")), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_payload_rejects_invalid_indices_and_partial_groups() {
+        let base = vec![0; 16 * 801 * 56];
+        let r = Rec { key: 5, g: [1; 8], gain: 2.0, zero: 3, last: 4 };
+        for (var, ch) in [(0, 4), (4, 0), (usize::MAX, 0), (0, usize::MAX)] {
+            let err = vertical_payload(&base, &[(var, ch, vec![r; 801])]).unwrap_err();
+            assert!(err.contains("invalid block"), "{err}");
+        }
+        for len in [0, 4 * 801 * 64 - 1, 13 * 801 * 56, base.len() - 1] {
+            let err = vertical_payload(&base[..len], &[(3, 0, vec![r; 801])]).unwrap_err();
+            assert!(err.contains("expected whole block groups"), "{err}");
+        }
+    }
+
+    #[test]
+    fn vertical_payload_updates_only_the_selected_block_at_either_stride() {
+        for (stride, groups) in [(56, 3), (64, 1)] {
+            let block_bytes = 801 * stride;
+            let base: Vec<u8> = (0..groups * 4 * block_bytes).map(|i| (i % 251) as u8).collect();
+            let var = groups - 1;
+            let recs: Vec<_> = (0..801).map(|key| Rec { key, g: [1; 8], gain: 2.0, zero: 3, last: 4 }).collect();
+            let mut expected = base.clone();
+            let start = (var * 4 + 2) * block_bytes;
+            for (i, r) in recs.iter().enumerate() {
+                let offset = start + i * stride;
+                expected[offset..offset + 56].copy_from_slice(&rec_bytes(r));
+            }
+            let absent = vec![Rec { key: -1, ..recs[0] }; 801];
+            assert!(vertical_payload(&base, &[(var, 2, recs), (3, 1, absent)]).unwrap() == expected);
+        }
     }
 
     fn unit_cal() -> Option<(Cal, Vec<u8>)> {
@@ -1164,7 +1255,7 @@ mod tests {
         let Some((cal, v)) = unit_cal() else { return };
         let base = crate::dho::calfile::parse(&v).unwrap();
         let b = cal.block(1, 2);
-        assert_eq!(vertical_payload(base, &[(1, 2, b)]), base);
+        assert_eq!(vertical_payload(base, &[(1, 2, b)]).unwrap(), base);
         let z = cal.zero_trims(3);
         let zb = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../local/cal-full/cal_afe_zero.hex")).unwrap();
         let zp = crate::dho::calfile::parse(&zb).unwrap();
