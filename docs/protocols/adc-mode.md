@@ -122,8 +122,11 @@ Verified on the unit: after start in mode 0, 0x1058 holds the mode-0 fine word, 
 ## 3. cal_adc.hex
 
 Container as all `/rigol/data/cal_*.hex` (`self-cal.md` 7.1): 20-byte header part, u32 payload length, u32 crc32(payload),
-payload. The file holds exactly 1848 (0x738) payload bytes. Location order: `/oos/cal`, `/rigol/data`,
-`/rigol/data/default` (the cold boot reads the last two only, `self-cal.md` 14.10).
+payload. The file holds exactly 1848 (0x738) payload bytes. The runtime loader looks in `/oos/cal`, then
+`/rigol/data`, then `/rigol/data/default`. It selects the first readable copy that passes the container checks
+(header and payload CRCs and declared length) and has exactly 1848 payload bytes. It returns an error if no copy
+passes. When a different calibration directory is configured, it and its `default` subdirectory replace the last
+two locations.
 
 ### 3.1 Layout (offsets in the payload, little-endian)
 
@@ -222,7 +225,7 @@ mask to 0x4008[3:0] (`acquisition-start.md`).
 
 ADC register values: sel1/sel2, reg 0x09, reg 0x04, reg 0x05, reg 0x01, gain[8], offset[8] (start values of 2.2), the
 current ADC mode (or "unknown" after a warm hand-over), and the kept value for 0x105c. Load `cal_adc.hex` once
-(CRC check; if missing or bad, the next location of section 3).
+using the search in section 3.
 
 ### 5.2 Ordered write list for a mode switch
 

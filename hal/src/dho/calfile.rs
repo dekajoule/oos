@@ -191,10 +191,21 @@ pub fn oos_mounted(mounts: &str) -> bool {
 /// The file `name`: OOS's own copy if it is valid, else /rigol/data, else /rigol/data/default (stock order with the
 /// OOS directory in front). Returns the bytes and the directory used.
 pub fn load_first(name: &str, dirs: &[&str]) -> Option<(Vec<u8>, String)> {
+    load_first_with(name, dirs, |bytes| {
+        parse(&bytes).ok()?;
+        Some(bytes)
+    })
+}
+
+/// Read candidates in order and return the first one the decoder accepts, with its directory.
+pub(crate) fn load_first_with<T>(
+    name: &str,
+    dirs: &[&str],
+    decode: impl Fn(Vec<u8>) -> Option<T>,
+) -> Option<(T, String)> {
     dirs.iter().find_map(|d| {
         let b = std::fs::read(format!("{}/{}", d.trim_end_matches('/'), name)).ok()?;
-        parse(&b).ok()?;
-        Some((b, d.to_string()))
+        Some((decode(b)?, d.to_string()))
     })
 }
 
