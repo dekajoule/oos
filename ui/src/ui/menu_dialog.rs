@@ -629,7 +629,8 @@ impl Ui {
 
     fn picker_rows(&self, it: Item) -> Vec<(String, bool)> {
         if it == Item::RemAllow {
-            return self.allow_picker_rows();
+            let saved = self.sys.net_allow();
+            return self.allow_choices(&saved).map(|(label, value)| (label, value == Some(saved.as_str()))).collect();
         }
         let current = self.value(it);
         self.options(it)

@@ -14,6 +14,11 @@ fn row_of(ui: &super::Ui, it: super::Item) -> super::Row {
     ui.dlg_layout().expect("menu open").rows.into_iter().find(|r| r.it == it).expect("row")
 }
 
+fn tap_back(ui: &mut super::Ui) {
+    let (x, y) = mid(ui.dlg_layout().unwrap().back.expect("menu has Back"));
+    ui.tap(x, y);
+}
+
 /// Layout: the plot fills the width and the height between the top bar and the cards (results as an overlay),
 /// touch targets of at least 40 px everywhere.
 #[test]
@@ -109,8 +114,7 @@ fn pickers_open_and_set_the_value() {
     let (x, y) = mid(row_of(&ui, Item::TrigType).label);
     ui.tap(x, y);
     assert_eq!(ui.menu, MenuId::Pick);
-    let (x, y) = mid(ui.dlg_layout().unwrap().back.unwrap());
-    ui.tap(x, y);
+    tap_back(&mut ui);
     assert_eq!((ui.menu, ui.m.trig_type), (MenuId::Trigger, TrigType::Runt));
     // Multi 2 steps the focused item, Multi 1 push opens the list
     ui.focus = 0;
@@ -140,22 +144,12 @@ fn pickers_open_and_set_the_value() {
 }
 
 #[test]
-fn allowed_menu_marks_the_saved_value_even_with_identical_labels() {
+fn allowed_menu_marks_the_full_saved_value_independently_of_focus() {
     use super::*;
-    // The host currently offers IPv4 prefixes only. Inject IPv6 options to exercise a label collision.
-    let saved = "2001:db8:1234:5678::/64";
-    let offered = "2001:db8:1234:5679::/64";
-    let mut ui = crate::ui::testkit::demo_ui();
-    ui.remote.lans = vec![offered.into()];
     let open = |ui: &mut Ui| {
         let (x, y) = mid(Ui::value_parts(row_of(ui, Item::RemAllow).ctrl).1);
         ui.tap(x, y);
         assert_eq!(ui.menu, MenuId::Pick);
-    };
-    let back = |ui: &mut Ui| {
-        let (x, y) = mid(ui.dlg_layout().unwrap().back.unwrap());
-        ui.tap(x, y);
-        assert_eq!(ui.menu, MenuId::Remote);
     };
     let colors = |ui: &Ui| {
         let mut cv = Canvas::new(ui.scr.w, ui.scr.h);
@@ -167,58 +161,54 @@ fn allowed_menu_marks_the_saved_value_even_with_identical_labels() {
             .map(|row| {
                 let r = row.ctrl;
                 let at = |dy| cv.px[((r.y + dy) * cv.w + r.x + 8) as usize];
-                (at(8), at(0)) // interior and border, clear of the label
+                (at(8), at(0)) // fill and border, clear of the label
             })
             .collect::<Vec<_>>()
     };
-    let applied = (ACCENT, ACCENT);
-    let focused = (BTN, ACCENT);
-    let idle = (BTN, BTN_BORDER);
+    let (applied, focused, idle) = ((ACCENT, ACCENT), (BTN, ACCENT), (BTN, BTN_BORDER));
+    let lan = crate::netacl::lans(&[("192.0.2.1".parse().unwrap(), "255.255.255.0".parse().unwrap())]);
+    // Inject IPv6 options for the collision. Production LAN discovery supplies IPv4 prefixes.
+    for (saved, lans, same_label) in [
+        ("2001:db8:1234:5678::/64", vec!["2001:db8:1234:5679::/64".into()], true),
+        ("192.0.2.0/24 198.51.100.0/24", lan, false),
+    ] {
+        let mut ui = crate::ui::testkit::demo_ui();
+        let offered = lans[0].clone();
+        ui.remote.lans = lans;
+        ui.open_menu(MenuId::Remote);
+        ui.sys.set_net_allow(Some(""));
+        open(&mut ui);
+        assert_eq!(colors(&ui), [focused, idle], "empty saved list");
+        tap_back(&mut ui);
 
-    ui.open_menu(MenuId::Remote);
-    ui.sys.set_net_allow(Some(""));
-    open(&mut ui);
-    assert_eq!(colors(&ui), [focused, idle], "an empty list applies neither offered row");
-    back(&mut ui);
+        ui.sys.set_net_allow(Some(saved));
+        open(&mut ui);
+        let options = ui.options(Item::RemAllow);
+        assert_ne!(options[0], saved, "saved label is shortened");
+        assert_eq!(options[0] == options[1], same_label);
+        assert_eq!(colors(&ui), [applied, idle, idle], "saved list {saved}");
+        ui.key(key::MULTI1_CW);
+        assert_eq!(colors(&ui), [applied, focused, idle]);
+        tap_back(&mut ui);
+        assert_eq!(ui.sys.net_allow(), saved);
+        open(&mut ui);
+        assert_eq!(ui.focus, 0);
+        assert_eq!(colors(&ui), [applied, idle, idle]);
 
-    ui.sys.set_net_allow(Some(saved));
-    open(&mut ui);
-    let options = ui.options(Item::RemAllow);
-    assert_eq!(options.len(), 3);
-    assert_eq!(options[0], options[1], "the two full values have identical short labels");
-    assert!(colors(&ui) == [applied, idle, idle], "only the saved value is filled");
+        let (x, y) = mid(row_of(&ui, Item::PickOpt(2)).ctrl);
+        ui.tap(x, y);
+        assert_eq!(ui.wlan.osk.as_ref().unwrap().text, saved);
+        assert!(ui.osk_hid_key(crate::hid::KEY_ESC, false));
+        assert_eq!(ui.sys.net_allow(), saved);
+        open(&mut ui);
+        assert_eq!(colors(&ui), [applied, idle, idle]);
 
-    ui.key(key::MULTI1_CW);
-    assert_eq!(colors(&ui), [applied, focused, idle]);
-    back(&mut ui);
-    assert_eq!(ui.sys.net_allow(), saved);
-    open(&mut ui);
-    assert_eq!(ui.focus, 0);
-    assert_eq!(colors(&ui), [applied, idle, idle]);
-
-    let (x, y) = mid(row_of(&ui, Item::PickOpt(2)).ctrl);
-    ui.tap(x, y);
-    assert_eq!(ui.wlan.osk.as_ref().unwrap().text, saved);
-    assert!(ui.osk_hid_key(crate::hid::KEY_ESC, false));
-    assert_eq!(ui.sys.net_allow(), saved);
-    open(&mut ui);
-    assert_eq!(colors(&ui), [applied, idle, idle]);
-
-    ui.key(key::MULTI1_CW);
-    ui.key(key::MULTI1_CW + 2);
-    assert_eq!(ui.menu, MenuId::Remote);
-    assert_eq!(ui.sys.net_allow(), offered);
-    open(&mut ui);
-    assert_eq!(colors(&ui), [applied, idle]);
-    back(&mut ui);
-
-    // A real LAN choice is a single IPv4 prefix. The saved list can be longer than its picker label.
-    let saved_list = "192.0.2.0/24 198.51.100.0/24";
-    ui.remote.lans = crate::netacl::lans(&[("192.0.2.1".parse().unwrap(), "255.255.255.0".parse().unwrap())]);
-    ui.sys.set_net_allow(Some(saved_list));
-    open(&mut ui);
-    assert_ne!(ui.options(Item::RemAllow)[0], saved_list);
-    assert_eq!(colors(&ui), [applied, idle, idle], "only the full saved list is applied");
+        ui.key(key::MULTI1_CW);
+        ui.key(key::MULTI1_CW + 2);
+        assert_eq!(ui.sys.net_allow(), offered);
+        open(&mut ui);
+        assert_eq!(colors(&ui), [applied, idle]);
+    }
 }
 
 /// Every option of every item with a picker or segmented buttons can be selected and reads back as chosen.
@@ -684,22 +674,18 @@ fn start_menu_and_keys_reach_everything() {
 fn nested_menu_back_restores_each_parent_and_its_focus_after_a_picker() {
     use super::*;
     let mut ui = crate::ui::testkit::demo_ui();
-    let back = |ui: &mut Ui| {
-        let (x, y) = mid(ui.dlg_layout().unwrap().back.expect("nested menu has Back"));
-        ui.tap(x, y);
-    };
     ui.open_menu(MenuId::MeasAdd);
     ui.focus = 2;
     ui.activate(Item::Open(MenuId::Measure));
     ui.focus = 5;
     ui.open_picker(Item::MeasSrc);
-    back(&mut ui);
+    tap_back(&mut ui);
     assert_eq!((ui.menu, ui.focus), (MenuId::Measure, 5));
     ui.focus = 7;
     ui.activate(Item::Open(MenuId::MeasPair));
-    back(&mut ui);
+    tap_back(&mut ui);
     assert_eq!((ui.menu, ui.focus), (MenuId::Measure, 7));
-    back(&mut ui);
+    tap_back(&mut ui);
     assert_eq!((ui.menu, ui.focus), (MenuId::MeasAdd, 2));
     assert!(ui.parent.is_none() && ui.menu_history.is_empty());
     ui.activate(Item::Open(MenuId::Measure));

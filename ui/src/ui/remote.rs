@@ -228,33 +228,24 @@ impl Ui {
 
     /// The lines of Allowed's picker: the list in use (stays), the network the scope is on, Other on the keyboard.
     /// The value each one sets, None for the keyboard.
-    fn allow_choices(&self) -> Vec<(String, Option<String>)> {
-        let now = self.sys.net_allow();
-        let mut v = Vec::new();
-        if !now.is_empty() {
-            v.push((short_name(&now), Some(now.clone())));
-        }
-        for l in self.remote.lans.iter().filter(|l| **l != now) {
-            v.push((short_name(l), Some(l.clone())));
-        }
-        v.push((OTHER.into(), None));
-        v
-    }
-
-    pub(super) fn allow_picker_rows(&self) -> Vec<(String, bool)> {
-        let saved = self.sys.net_allow();
-        self.allow_choices()
-            .into_iter()
-            .map(|(label, value)| (label, value.as_deref() == Some(saved.as_str())))
-            .collect()
+    pub(super) fn allow_choices<'a>(&'a self, saved: &'a str) -> impl Iterator<Item = (String, Option<&'a str>)> {
+        std::iter::once(saved)
+            .filter(|value| !value.is_empty())
+            .chain(self.remote.lans.iter().map(String::as_str).filter(move |&lan| lan != saved))
+            .map(|value| (short_name(value), Some(value)))
+            .chain(std::iter::once((OTHER.into(), None)))
     }
 
     /// A line of Allowed's picker.
     pub(super) fn allow_pick(&mut self, k: usize) {
-        match self.allow_choices().get(k) {
-            Some((_, Some(v))) if *v != self.sys.net_allow() => self.set_allow(&v.clone()),
+        let now = self.sys.net_allow();
+        let choice = self.allow_choices(&now).nth(k);
+        match choice {
+            Some((_, Some(value))) if value != now => {
+                let value = value.to_owned();
+                self.set_allow(&value);
+            }
             Some((_, None)) => {
-                let now = self.sys.net_allow();
                 let start = if now.is_empty() { self.remote.lans.first().cloned().unwrap_or_default() } else { now };
                 self.wlan.osk = Some(wlan::Osk::with_text(wlan::OskFor::NetAllow, &start));
             }
@@ -492,7 +483,7 @@ impl Ui {
         }
         match it {
             Item::RemName => Some(self.name_options()),
-            Item::RemAllow => Some(self.allow_choices().into_iter().map(|c| c.0).collect()),
+            Item::RemAllow => Some(self.allow_choices(&self.sys.net_allow()).map(|(label, _)| label).collect()),
             _ => Self::remote_kind(it).filter(|k| *k == Kind::Choice).map(|_| vec!["Off".into(), "On".into()]),
         }
     }
