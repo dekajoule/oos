@@ -778,8 +778,15 @@ fn keep_booted_tree(a: &Args, kexec_start: bool) {
     let dt = if kexec_start {
         std::fs::read(kexec::DT_FILE).ok()
     } else {
+        // Tree preservation must not prevent reconciliation or trial counting when the card is unavailable.
+        let mut c = match try_open_card(a, false) {
+            Ok(c) => c,
+            Err(e) => {
+                tell(&format!("could not keep this start's device tree: {}", e));
+                return;
+            }
+        };
         // the header page and the tree only: no hashing of the whole image at every start
-        let mut c = open_card(a, false);
         let lba = card::Region::Recovery.lba();
         c.read(lba, 2048).ok().and_then(|h| kexec::tree_at(&h)).and_then(|(off, len)| {
             let first = off / card::SECTOR as usize;

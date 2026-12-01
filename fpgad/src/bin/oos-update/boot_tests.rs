@@ -69,8 +69,8 @@ fn two_starts(confirmed: bool) {
     .save(&path)
     .unwrap();
     let mut notices = Vec::new();
-    // Saving the running tree and displaying notices are separate outputs, kept private to this test.
-    boot(&args, |m| notices.push(m.to_string()), |_, _| {});
+    // Exercise the real early tree-preservation path with the same unavailable card as reconciliation.
+    boot(&args, |m| notices.push(m.to_string()), keep_booted_tree);
     assert!(notices.iter().any(|m| m.contains("update reconciliation failed")), "{:?}", notices);
     let st = State::load(&path).unwrap();
     assert_eq!(st.trial, Some(1));

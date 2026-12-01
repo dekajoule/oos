@@ -384,3 +384,6 @@ applies the same payload ceiling before loading: staged payloads above 90 MiB ar
 payloads above it produce a warning. It loads and unloads that payload without writing an image; a later state
 change can still change install eligibility. Full `status` identifies a staged candidate by its hash; `status --quick`
 reports only a size match and labels it as a staged candidate rather than a rollback image.
+
+Preserving the running device tree is best-effort at startup. An unavailable card reports the failure and leaves
+reconciliation and trial-start counting active; it cannot end startup before those operations.
