@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oosclient import Link  # noqa: E402
+from oosclient import Link, LinkError  # noqa: E402
 
 # (name, channels on, s/div, acquisition type, zoom s/div or None, depth or None, extra commands)
 VIEWS = {
@@ -69,6 +69,10 @@ FIELDS = ["pics_s", "used_s", "acq_s", "dropped_s", "step_ms", "render_ms", "opc
 LIMITS = [("pics_s", "lower", 0.95, 0.0), ("used_s", "lower", 0.85, 0.0), ("step_ms", "higher", 1.3, 1.0),
           ("opc_ms", "higher", 1.5, 2.0)]
 TRIGGER_COUNTERS = (("acq", "acquired"), ("used", "used"))
+
+
+class IncompatibleResults(ValueError):
+    """The results cannot be used for a comparison."""
 
 
 def all_views():
@@ -148,47 +152,47 @@ def setup(link, gen_ch, view, sweep="AUTO"):
     link.query("*OPC?")
 
 
-def require_normal(link, repeat, boundary):
+def require_normal(link, boundary):
     sweep = link.query(":TRIG:SWE?")
     if sweep.upper() not in ("NORM", "NORMAL"):
-        raise SystemExit(f"device-bench: {repeat} {boundary}: expected Normal sweep, got {sweep!r}")
+        raise ValueError(f"{boundary}: expected Normal sweep, got {sweep!r}")
 
 
-def check_counters(state, previous, repeat):
+def check_counters(state, previous):
     for key, name in TRIGGER_COUNTERS:
         value = state[key]
         if math.isnan(value):
-            raise SystemExit(f"device-bench: {repeat}: missing {name} counter in :SYST:STAT?")
+            raise ValueError(f"missing {name} counter in :SYST:STAT?")
         if previous is not None and value < previous[key]:
-            raise SystemExit(f"device-bench: {repeat}: {name} counter reset ({previous[key]} to {value})")
+            raise ValueError(f"{name} counter reset ({previous[key]} to {value})")
 
 
-def measure(link, view, gen_ch, settle, length, triggered_repeat=None):
-    setup(link, gen_ch, view, "NORM" if triggered_repeat else "AUTO")
+def measure(link, view, gen_ch, settle, length, triggered=False):
+    setup(link, gen_ch, view, "NORM" if triggered else "AUTO")
     time.sleep(settle)
-    if triggered_repeat:
-        require_normal(link, triggered_repeat, "start")
+    if triggered:
+        require_normal(link, "start")
     a = parse_state(link.query(":SYST:STAT?"))
-    if triggered_repeat:
-        check_counters(a, None, triggered_repeat)
+    if triggered:
+        check_counters(a, None)
     previous = a
     steps, renders = [], []
     end = a["t"] + length
     while time.monotonic() < end:
         time.sleep(1)
         s = parse_state(link.query(":SYST:STAT?"))
-        if triggered_repeat:
-            check_counters(s, previous, triggered_repeat)
+        if triggered:
+            check_counters(s, previous)
         previous = s
         steps.append(s["step"])
         renders.append(s["render"])
     b = parse_state(link.query(":SYST:STAT?"))
-    if triggered_repeat:
-        require_normal(link, triggered_repeat, "end")
-        check_counters(b, previous, triggered_repeat)
+    if triggered:
+        require_normal(link, "end")
+        check_counters(b, previous)
         for key, name in TRIGGER_COUNTERS:
             if b[key] == a[key]:
-                raise SystemExit(f"device-bench: {triggered_repeat}: {name} counter did not advance during "
+                raise ValueError(f"{name} counter did not advance during "
                                  "measurement (check generator wiring and trigger settings)")
     r = rates(a, b, steps, renders)
     opc = timed(link, "*OPC?", 40)
@@ -218,9 +222,20 @@ def print_view(name, s):
           flush=True)
 
 
+def cleanup(link):
+    """Attempt generator-off even if resetting the scope failed."""
+    errors = []
+    for action, command in ((link.send, "*RST"), (link.send, ":SOUR:OUTP OFF"), (link.query, "*OPC?")):
+        try:
+            action(command)
+        except LinkError as error:
+            errors.append(f"{command}: {error}")
+    return errors
+
+
 def bench(o):
-    link = Link(o.host, o.port, timeout=30)
     views = pick(o.views)
+    link = Link(o.host, o.port, timeout=30)
     result = {"label": o.label, "date": time.strftime("%Y-%m-%d %H:%M"), **build_of(link),
               "settle_s": o.settle, "measure_s": o.measure, "runs": o.runs, "views": {}}
     if o.triggered:
@@ -228,22 +243,32 @@ def bench(o):
     try:
         for view in views:
             runs = []
-            for repeat in range(1, o.runs + 1):
-                context = f"{view[0]} repeat {repeat}/{o.runs}" if o.triggered else None
-                runs.append(measure(link, view, o.gen_ch, o.settle, o.measure, context))
+            try:
+                for repeat in range(1, o.runs + 1):
+                    runs.append(measure(link, view, o.gen_ch, o.settle, o.measure, o.triggered))
+            except (ValueError, LinkError) as error:
+                if not o.triggered:
+                    raise
+                result.update(valid=False, failure={"view": view[0], "repeat": repeat, "message": str(error),
+                                                    "completed_runs": runs})
+                break
             s = summary(runs)
             result["views"][view[0]] = {"runs": runs, "summary": s}
             if not o.triggered:
                 print_view(view[0], s)
     finally:
-        link.send("*RST")
-        link.send(":SOUR:OUTP OFF")
-        link.query("*OPC?")
-    if o.triggered:
-        for name, view_result in result["views"].items():
-            print_view(f"{name} (triggered)", view_result["summary"])
+        cleanup_errors = cleanup(link)
+    if cleanup_errors:
+        if not o.triggered:
+            raise LinkError("; ".join(cleanup_errors))
+        result["valid"] = False
+        failure = result.setdefault("failure", {"message": "scope cleanup failed"})
+        failure["cleanup_errors"] = cleanup_errors
     if o.out:
         Path(o.out).write_text(json.dumps(result, indent=1) + "\n")
+    if o.triggered and result.get("valid", True):
+        for name, view_result in result["views"].items():
+            print_view(f"{name} (triggered)", view_result["summary"])
     return result
 
 
@@ -260,8 +285,24 @@ def value(r, view, field):
     return None if s is None else s["median"]
 
 
+def require_valid(result):
+    if result.get("valid", True) is not True:
+        raise IncompatibleResults(f"invalid result {result.get('label')!r}")
+
+
+def require_matching_sweeps(a, b):
+    for result in (a, b):
+        require_valid(result)
+    mode_a, mode_b = (r.get("mode", "auto") for r in (a, b))
+    if mode_a != mode_b:
+        raise IncompatibleResults(f"sweep mode mismatch ({a['label']!r}: {mode_a!r}, {b['label']!r}: {mode_b!r})")
+    if mode_a not in ("auto", "triggered"):
+        raise IncompatibleResults(f"unknown sweep mode {mode_a!r}")
+
+
 def compare(a, b, fields=("pics_s", "used_s", "step_ms", "opc_ms")):
     """A markdown table of `a` against `b`, view by view: both values and the ratio b / a."""
+    require_matching_sweeps(a, b)
     la, lb = a["label"], b["label"]
     head = "| View | " + " | ".join(f"{f} {la} / {lb} ({lb} ÷ {la})" for f in fields) + " |"
     rows = [head, "|" + "---|" * (len(fields) + 1)]
@@ -278,6 +319,9 @@ def compare(a, b, fields=("pics_s", "used_s", "step_ms", "opc_ms")):
 def regressions(run, base, subset=False):
     """The steps back of `run` against `base`: one line each, by the limits of `LIMITS`. A view or value of the
     baseline the run lacks is one too, unless `subset` says the run measures a part of the views on purpose."""
+    require_matching_sweeps(run, base)
+    if run.get("model") != base.get("model"):
+        raise IncompatibleResults(f"the run is of a {run.get('model')}, the baseline of a {base.get('model')}")
     out = []
     for view in base["views"]:
         if view not in run["views"]:
@@ -321,28 +365,38 @@ def main(argv=None):
             for v in vs:
                 print(f"{set_name:6} {v[0]}")
         return 0
-    if o.compare:
-        a, b = (json.loads(Path(p).read_text()) for p in o.compare)
-        print(compare(a, b))
-        return 0
-    run = json.loads(Path(o.check).read_text()) if o.check else None
-    if run is None:
+    if not (o.compare or o.check):
         if not o.host:
             ap.error("--host, --compare, --check or --list")
         if o.triggered and (o.runs < 1 or not math.isfinite(o.measure) or o.measure <= 0):
             ap.error("--triggered needs positive --runs and a finite positive --measure")
-        run = bench(o)
-    if o.baseline:
-        base = json.loads(Path(o.baseline).read_text())
-        if run.get("model") != base.get("model"):
-            print(f"device-bench: the run is of a {run.get('model')}, the baseline of a {base.get('model')}")
-            return 2
-        bad = regressions(run, base, o.subset)
-        for line in bad:
-            print("STEP BACK", line)
-        print(f"device-bench: {len(bad)} steps back against {o.baseline}")
-        return 1 if bad else 0
-    return 0
+    try:
+        if o.compare:
+            a, b = (json.loads(Path(p).read_text()) for p in o.compare)
+            print(compare(a, b))
+            return 0
+        run = json.loads(Path(o.check).read_text()) if o.check else bench(o)
+        if not o.check and "failure" in run:
+            failure = run["failure"]
+            context = ""
+            if "view" in failure:
+                context = f"{failure['view']} repeat {failure['repeat']}/{run['runs']}: "
+            print(f"device-bench: {context}{failure['message']}", file=sys.stderr)
+            for error in failure.get("cleanup_errors", []):
+                print(f"device-bench: cleanup: {error}", file=sys.stderr)
+            return 1
+        require_valid(run)
+        if o.baseline:
+            base = json.loads(Path(o.baseline).read_text())
+            bad = regressions(run, base, o.subset)
+            for line in bad:
+                print("STEP BACK", line)
+            print(f"device-bench: {len(bad)} steps back against {o.baseline}")
+            return 1 if bad else 0
+        return 0
+    except IncompatibleResults as error:
+        print(f"device-bench: {error}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

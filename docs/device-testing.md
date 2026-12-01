@@ -160,9 +160,12 @@ Use `--triggered` to measure with Normal sweep on the same generator signal. Eve
 `:TRIGger:SWEep?` at the start and end of the timed interval. Both `acquired` and `used` must advance after
 settling. A missing or decreasing counter in any snapshot, a sweep other than Normal at either boundary, or a
 stalled counter fails the run with the view and repeat number. Check the generator wiring and trigger settings
-if acquisition stalls. The tool still resets the scope and switches the generator off. No result file is written
-on validation failure. Successful output names the mode and its JSON adds `"mode": "triggered"`. Auto remains the
-default and supplies the release baseline.
+if acquisition stalls. The tool attempts to reset the scope and switch the generator off even on failure. With
+`--out`, a failed triggered repeat writes a result with `"valid": false`, complete views under `views`, and
+the failed view, one-based repeat number, reason and any earlier repeats of that view under `failure`.
+Cleanup errors are reported separately and also invalidate a triggered result. The failed run exits 1.
+Successful output names the mode and its JSON adds `"mode": "triggered"`. Auto remains the default and supplies
+the release baseline.
 
 It is not part of the run for a pull request. It runs when a release is prepared, before its pull request
 (`tools/changelog.py --release`), with the build of main against the baseline of the board, and whenever the
@@ -179,9 +182,10 @@ tools/bench-builds.sh IP installed HEAD --runs 3                       # two bui
 A step back against the baseline is fewer than 95 % of its pictures a second or 85 % of its records shown, a step over
 1.3 times its own plus 1 ms, or `*OPC?` over 1.5 times plus 2 ms. A step back found before a release is fixed or named
 in the release before it goes out. `--check` also counts a view or value of the baseline that the run lacks (unless
-`--subset`), and refuses a run of another model (exit 2). When the release run has none, its numbers become the new
-baseline in the release's pull request (`--runs 3`, the medians): the baseline only gets better. The first release run
-with the tool writes it: until then there is no baseline, and `--check` has nothing to compare with.
+`--subset`), and refuses a run of another model (exit 2). Both `--check` and `--compare` reject invalid results
+and mixed sweep modes with exit 2 before calculating threshold violations or ratios. JSON without a `mode` field
+is treated as Auto. When the release run has no steps back, its numbers become the new baseline in the release's
+pull request (`--runs 3`, the medians). The first release run with the tool writes the baseline.
 
 `tools/bench-builds.sh` builds each ref (a commit, branch or tag, or `installed`) in a worktree of its own, deploys it
 to RAM, measures it, restores the installed oos-ui and prints the table of the two: the comparison of two builds on
