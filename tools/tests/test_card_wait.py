@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Late card discovery uses bounded event-driven test waits, without real sleeps."""
+"""Exercise late card discovery and the data mount decision with synthetic media."""
 import os
 from pathlib import Path
 import subprocess
@@ -43,3 +43,83 @@ class CardWait(unittest.TestCase):
                     self.assertEqual(result.returncode, 0 if appears else 1, result.stdout + result.stderr)
                     self.assertEqual(trace.exists(), appears)
                     self.assertEqual(int(count.read_text()), 2 if appears else 50)
+
+
+class DataMount(unittest.TestCase):
+    def run_mount(self, preen, verify=0, *, unexpected_media=False):
+        source = (ROOT / "rootfs/initramfs/bin/oos-mount-data").read_text()
+        source = source.replace("P=/dev/mmcblk0p1", "P=card").replace("S=/sys/class/block/mmcblk0p1", "S=sys-block")
+        source = source.replace("[ -b $P ]", "[ -f $P ]").replace("/proc/mounts", "mounts")
+        self.assertEqual(source.count("dd if=$P"), 2)
+        source = source.replace("dd if=$P", "read_card if=$P")
+        fakes = r"""
+read_card() {
+    printf 'read %s\n' "$*" >> trace
+    case "$*" in
+        'if=card bs=512 skip=2 count=1') cat superblock ;;
+        'if=card bs=65536 count=256') printf 'unexpected media' ;;
+        *) return 99 ;;
+    esac
+}
+mke2fs() { printf 'format %s\n' "$*" >> trace; return 99; }
+e2fsck() {
+    printf 'check %s\n' "$*" >> trace
+    case "$*" in
+        '-p card') status=$PREEN ;;
+        '-fn card') status=$VERIFY ;;
+        *) return 99 ;;
+    esac
+    if [ "$status" = TERM ]; then sh -c 'kill -TERM "$$"'; else return "$status"; fi
+}
+mount() { printf 'mount %s\n' "$*" >> trace; }
+mkdir() { :; }
+df() { :; }
+sleep() { :; }
+"""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "card").touch()
+            (root / "mounts").touch()
+            (root / "board").write_text("OOS_OOSDATA_LBA=123456\nOOS_OOSDATA_SECTORS=32768\n")
+            (root / "sys-block").mkdir()
+            (root / "sys-block/start").write_text("123456\n")
+            (root / "sys-block/size").write_text("32768\n")
+            magic = b"\x00\x00" if unexpected_media else b"\x53\xef"
+            (root / "superblock").write_bytes(bytes(56) + magic + bytes(454))
+            script = root / "script"
+            shebang, body = source.split("\n", 1)
+            script.write_text(shebang + "\n" + fakes + body)
+            env = dict(os.environ, OOS_BOARD_FILE="./board", PREEN=str(preen), VERIFY=str(verify))
+            result = subprocess.run(["sh", str(script)], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+            calls = (root / "trace").read_text().splitlines()
+        self.assertEqual(calls[0], "read if=card bs=512 skip=2 count=1")
+        return result, calls[1:]
+
+    def test_clean_or_verified_repair_permits_writable_mount(self):
+        for preen, checks in ((0, ["check -p card"]), (1, ["check -p card", "check -fn card"])):
+            with self.subTest(preen=preen):
+                result, calls = self.run_mount(preen)
+                self.assertEqual(calls, checks + ["mount -t ext4 -o noatime card /oos"])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unsuccessful_or_interrupted_repair_leaves_data_unmounted(self):
+        for preen in (2, 3, 4, 8, 16, 32, 128, 127, "TERM"):
+            with self.subTest(preen=preen):
+                result, calls = self.run_mount(preen)
+                self.assertEqual(calls, ["check -p card"])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("e2fsck -p returned ", result.stdout)
+
+    def test_failed_or_interrupted_verification_leaves_data_unmounted(self):
+        for verify in (1, 4, "TERM"):
+            with self.subTest(verify=verify):
+                result, calls = self.run_mount(1, verify)
+                self.assertEqual(calls, ["check -p card", "check -fn card"])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("e2fsck -fn returned ", result.stdout)
+
+    def test_unexpected_media_is_left_alone(self):
+        result, calls = self.run_mount(0, unexpected_media=True)
+        self.assertEqual(calls, ["read if=card bs=65536 count=256"])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("neither ext2 nor empty", result.stdout)

@@ -207,6 +207,13 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 One-shot disarm and data mounting each wait up to ten seconds for their card node. A missing node stops that step
 with an error. The bounded waits are host-tested, not yet verified on hardware.
 
+The data partition is mounted writable at `/oos` when `e2fsck -p` returns 0 (clean). After status 1 (corrected),
+a separate forced read-only check (`e2fsck -fn`) must return 0 first. Any other repair status, including a request
+to reboot, or any verification failure leaves the partition unmounted. Boot logs the failed check and its status in
+`/tmp/oos-data.log` and continues past the mount step. Persistent OOS storage for calibration, setups and screenshots
+is unavailable for that boot. The mount decision is host-tested with synthetic results. An ordinary boot on an
+authorized scope is still needed to verify the clean mount path on hardware.
+
 The start-up screen goes away 2 s after a clean start (5 s with warnings); a failed start stays until a tap and names
 the stage; System > About shows the last result. After 60 s without a new status line a tap leaves the screen (hung
 mount or driver load). The power key and its dialog work over the start-up screen. The first status read happens at once.

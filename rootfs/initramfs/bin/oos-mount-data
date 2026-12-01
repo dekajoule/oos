@@ -23,11 +23,18 @@ if [ "$magic" != 53ef ]; then
 	echo "oos-mount-data: formatting the empty $P (16 MiB, ext2 'oosdata')"
 	mke2fs -L oosdata $P > /dev/null || exit 1
 fi
-# the scope is switched off at the mains, and ext2 has no journal: repair what the last power cut left, at every start
-# (0.04 s). 1 = repaired, fine; worse is logged and the partition mounted anyway, its data is worth more than a stop
-e2fsck -p $P
+# ext2 has no journal. Preen at every start and require a forced read-only check after any correction.
+e2fsck -p "$P"
 rc=$?
-[ $rc -le 1 ] || echo "oos-mount-data: e2fsck returned $rc"
+case $rc in
+	0) ;;
+	1)
+		e2fsck -fn "$P"
+		rc=$?
+		[ "$rc" = 0 ] || { echo "oos-mount-data: e2fsck -fn returned $rc, leaving $P unmounted"; exit 1; }
+		;;
+	*) echo "oos-mount-data: e2fsck -p returned $rc, leaving $P unmounted"; exit 1 ;;
+esac
 mkdir -p /oos
 mount -t ext4 -o noatime $P /oos || { echo "oos-mount-data: mount failed"; exit 1; }
 mkdir -p /oos/cal /oos/setups /oos/shots
