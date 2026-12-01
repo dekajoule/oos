@@ -10,6 +10,9 @@
 #   tools/bench-power.sh cycle [--wait S]       off, S seconds (default 30, the wait wiki/Troubleshooting.md asks of
 #                                               a power cycle), on; mcu: the scope's own Restart (no --wait: the MCU
 #                                               sets the off time)
+#   ... off | cycle --to-stock                   cut also when the next power-on boots stock (one-shot mode, or a
+#                                               start not confirmed); without it the tool refuses then, because
+#                                               stock has no SSH and the scope could not be reached from here again
 #   ... on | cycle --until-started [--timeout S]
 #                                               then wait until the scope has started and its start-up check has
 #                                               ended (down, up with a new boot id, done), print what oos-update and
@@ -45,6 +48,7 @@ force=0
 wait=30
 wait_given=0
 until_started=0
+to_stock=0
 timeout=240
 cmd=${1:-}
 [ $# = 0 ] || shift
@@ -53,6 +57,7 @@ while [ $# -gt 0 ]; do
 	--force) force=1 ;;
 	--wait) wait=${2:?--wait needs seconds}; wait_given=1; shift ;;
 	--until-started) until_started=1 ;;
+	--to-stock) to_stock=1 ;;
 	--timeout) timeout=${2:?--timeout needs seconds}; shift ;;
 	*) stop "unknown option $1" ;;
 	esac
@@ -112,7 +117,11 @@ outlet() {
 # and the release at the end ran on the unit (2026-11-29, with a stand-in outlet). --force only for a scope that does
 # not answer at all; a scope that answers and is busy is never cut.
 lock=/oos/update/state.lock
-lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; echo held; read -t 120 _'"
+# the next power-on must boot OOS (oos-update status reads the boot magic, fpgad/src/bin/oos-update.rs; it takes no
+# lock), else the cut would start stock, which has no SSH: exit 8, nothing switched; --to-stock leaves the check out
+next_cmd='/bin/oos-update status --quick | grep -q "next power-on: OOS" || { echo "next power-on: not OOS"; exit 8; };'
+[ $to_stock = 0 ] || next_cmd=
+lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; $next_cmd echo held; read -t 120 _'"
 tmp=
 held=
 holder=
@@ -130,6 +139,7 @@ hold() {
 			rc=0
 			wait "$holder" || rc=$?
 			grep -qx busy "$held" && stop "oos-update runs on the scope: wait until it is done"
+			[ $rc != 8 ] || stop "$stock"
 			if [ $rc = 255 ]; then
 				[ $force = 1 ] && { echo "the scope does not answer: --force, cutting anyway" >&2; holder=; return 0; }
 				stop "the scope does not answer: it may be installing an update (--force once that is ruled out)"
@@ -167,6 +177,8 @@ trap release EXIT
 # before any of it runs, and with HUP and PIPE ignored a session that drops after the card was closed cannot stop it
 # half-way (assumed for the scope's dropbear and busybox sh, not yet verified on hardware): the frame goes, or the card
 # is writable again. `sent` follows the frame's write, so the tool knows the difference between the two.
+stock="the next power-on boots stock (one-shot mode, or a start not confirmed): nothing switched;"
+stock="$stock --to-stock to cut anyway"
 mcu_cmd="flock -n $lock sh -s"
 restart_sh=$(cat <<'EOF'
 trap '' HUP PIPE
@@ -174,6 +186,8 @@ restart() {
 	if pidof oos-update; then echo busy; exit 3; fi
 	echo held
 	grep -qx OOS_BOARD=dho /etc/oos-board || { echo "not a dho board"; exit 4; }
+	[ "$to_stock" = 1 ] || /bin/oos-update status --quick | grep -q "next power-on: OOS" ||
+		{ echo "next power-on: not OOS"; exit 8; }
 	/bin/oos-data-close close || { echo "the card could not be closed"; exit 6; }
 	echo closed
 	printf '\372\005\003\074\257' >/dev/ttyS0
@@ -188,7 +202,7 @@ EOF
 )
 mcu_restart() {
 	rc=0
-	out=$(printf '%s\n' "$restart_sh" | ct=10 scope "$mcu_cmd" 2>&1) || rc=$?
+	out=$(printf 'to_stock=%s\n%s\n' "$to_stock" "$restart_sh" | ct=10 scope "$mcu_cmd" 2>&1) || rc=$?
 	printf '%s\n' "$out" | grep -v -e '^held$' -e '^closed$' -e '^sent$' -e '^[0-9 ]*$' >&2 || true
 	case $rc in
 	255)
@@ -207,6 +221,7 @@ mcu_restart() {
 	4) stop "mcu: not a dho board (the restart frame is the dho front panel's)" ;;
 	5) stop "mcu: the MCU did not cut the power within 3 s; the card is writable again, the USB stick stays unmounted" ;;
 	6) stop "mcu: the card could not be closed (/oos busy): nothing sent" ;;
+	8) stop "mcu: $stock" ;;
 	7) stop "mcu: the MCU did not cut the power, and the card could not be made writable again:" \
 		"/oos stays read-only until the next start" ;;
 	*) stop "mcu: the restart was not sent (exit $rc)" ;;
@@ -308,7 +323,8 @@ cycle)
 		echo on
 	fi
 	;;
-*) stop "usage: bench-power.sh status | on | off | cycle [--wait S] [--force] [--until-started [--timeout S]]" ;;
+*) stop "usage: bench-power.sh status | on | off | cycle [--wait S] [--force] [--to-stock]" \
+	"[--until-started [--timeout S]]" ;;
 esac
 release
 [ $until_started = 0 ] || started "$old"

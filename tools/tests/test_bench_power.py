@@ -32,8 +32,11 @@ esac
 #   session drops before `closed` (255), MCU=closedonly: after `closed`, before the frame (255); else `closed`, the
 #   restart logged, `sent`, and the power goes (255; the time in $STATE/restarted), or MCU=stays (no cut, exit 5), or
 #   MCU=noreopen (no cut, the card not writable again, exit 7). A script without the frame's port is refused (exit 9).
+#   NEXT=stock: the next power-on boots stock, so a script that asks oos-update (and was not sent `to_stock=1`) ends
+#   after `held` (exit 8).
 # - the lock (`flock ... -c`): a scope that is down (exit 255), whose lock is taken (exit 1), busy (exit 3), or that
-#   holds its lock while its input stays open; then $STATE/released
+#   holds its lock while its input stays open; then $STATE/released. Its command goes to $STATE/lockcmd; with
+#   NEXT=stock a command that asks oos-update ends (exit 8).
 # - the boot id: `old` until 2 s after a restart (nothing answers in between), then `new`; NEWID=never keeps `old`
 # - the probe: uptime and watchers (one watcher at the first look, none after); the verdict: VERDICT=good or bad
 SSH = r'''#!/bin/sh
@@ -45,8 +48,11 @@ case $cmd in
 	locked) exit 1 ;;
 	busy) echo 412; echo busy; exit 3 ;;
 	esac
-	case $(cat) in *ttyS0*) ;; *) exit 9 ;; esac
+	script=$(cat)
+	case $script in *ttyS0*) ;; *) exit 9 ;; esac
 	echo held
+	case ${NEXT:-oos}:$script in stock:*"oos-update status"*) case $script in to_stock=1*) ;; *)
+		echo "next power-on: not OOS"; exit 8 ;; esac ;; esac
 	case ${MCU:-cuts} in
 	other) echo "not a dho board"; exit 4 ;;
 	busycard) echo "the card could not be closed"; exit 6 ;;
@@ -65,6 +71,8 @@ case $cmd in
 	locked) exit 1 ;;
 	busy) echo 412; echo busy; exit 3 ;;
 	esac
+	echo "$cmd" > "$STATE/lockcmd"
+	case ${NEXT:-oos}:$cmd in stock:*"oos-update status"*) echo "next power-on: not OOS"; exit 8 ;; esac
 	echo held
 	cat >/dev/null
 	: > "$STATE/released" ;;
@@ -213,6 +221,29 @@ class BenchPower(unittest.TestCase):
         self.assertIn("read-only", out)
         self.assertEqual(self.run_tool("cycle", power="mcu", scope=None)[0], 2)
 
+    def test_no_cut_into_stock(self):
+        # a scope whose next power-on boots stock (one-shot mode) would not come back to OOS: no cut, unless --to-stock
+        off = "http://plug/rpc/Switch.Set?id=0&on=false"
+        rc, out, calls = self.run_tool("cycle", power="mcu", NEXT="stock")
+        self.assertEqual((rc, calls), (2, []), out)
+        self.assertIn("--to-stock", out)
+        rc, out, calls = self.run_tool("cycle", "--to-stock", power="mcu", NEXT="stock")
+        self.assertEqual((rc, calls), (0, ["restart"]), out)
+        rc, out, calls = self.run_tool("off", NEXT="stock")
+        self.assertEqual((rc, calls), (2, []), out)
+        self.assertIn("--to-stock", out)
+        rc, out, calls = self.run_tool("off", "--to-stock", NEXT="stock")
+        self.assertEqual((rc, calls), (0, [off]), out)
+        self.assertNotIn("oos-update status", (self.dir / "lockcmd").read_text(), "--to-stock does not ask")
+        # --to-stock lets only the next power-on go: the lock and a running oos-update still refuse
+        for power in ("mcu", "shelly:plug"):
+            rc, out, calls = self.run_tool("cycle", "--to-stock", power=power, SCOPE="busy", NEXT="stock")
+            self.assertEqual((rc, calls), (2, []), f"{power}: {out}")
+            self.assertIn("oos-update runs", out)
+        # --force: a scope that does not answer cannot be asked; the outlet cuts as before
+        rc, out, calls = self.run_tool("off", "--force", SCOPE="down", NEXT="stock")
+        self.assertEqual((rc, calls), (0, [off]), out)
+
     def test_until_started_waits_and_judges_the_start(self):
         rc, out, calls = self.run_tool("cycle", "--until-started", power="mcu")
         self.assertEqual((rc, calls), (0, ["restart"]), out)
@@ -253,11 +284,17 @@ class BenchPower(unittest.TestCase):
         close.write_text(f'#!/bin/sh\necho "$1 $(wc -c < {tty} | tr -d " ")" >> {order}\necho "oos-data-close: $1"\n'
                          f'[ "$1" != reopen ] || [ ! -f {self.dir / "noreopen"} ]\n')
         close.chmod(0o755)
+        update = self.dir / "oos-update"
+        update.write_text(f'#!/bin/sh\n[ "$1 $2" = "status --quick" ] || exit 9\n'
+                          f'if [ -f {self.dir / "krnl"} ]; then echo "boot magic   KRNL (next power-on: stock Android)"\n'
+                          f'else echo "boot magic   OOSK (next power-on: OOS)"; fi\n')
+        update.chmod(0o755)
         script = (restart_script().replace("/etc/oos-board", str(board)).replace("/dev/ttyS0", str(tty))
-                  .replace("/bin/oos-data-close", str(close)).replace("sleep 3", "sleep 0"))
-        for kind, rc_want in (("OOS_BOARD=dho\n", 5), ("OOS_BOARD=mho\n", 4), ("noreopen", 7)):
-            if kind == "noreopen":
-                (self.dir / "noreopen").touch()
+                  .replace("/bin/oos-data-close", str(close)).replace("/bin/oos-update", str(update))
+                  .replace("sleep 3", "sleep 0"))
+        for kind, rc_want in (("OOS_BOARD=dho\n", 5), ("OOS_BOARD=mho\n", 4), ("krnl", 8), ("noreopen", 7)):
+            if kind in ("krnl", "noreopen"):
+                (self.dir / kind).touch()
                 kind = "OOS_BOARD=dho\n"
             board.write_text(kind)
             tty.write_bytes(b"")
@@ -272,7 +309,8 @@ class BenchPower(unittest.TestCase):
                 self.assertEqual(tty.read_bytes(), RESTART)
                 self.assertIn("could not be made writable again", p.stdout)
             else:
-                self.assertEqual((tty.read_bytes(), order.exists()), (b"", False), "another board: nothing sent")
+                self.assertEqual((tty.read_bytes(), order.exists()), (b"", False), f"exit {rc_want}: nothing sent")
+            (self.dir / "krnl").unlink(missing_ok=True)
 
     def test_the_restart_script_is_read_whole(self):
         # sh -s reads its script while it runs: a session that drops after the card was closed must not cut the script
@@ -294,8 +332,10 @@ class BenchPower(unittest.TestCase):
         keep, _ = reader.applets(str(ROOT))
         progs = {f"/bin/{p.name}" for d in [ROOT / "rootfs" / "initramfs" / "bin", *ROOT.glob("rootfs/board/*/bin")]
                  for p in d.iterdir()}
+        progs |= {f"/bin/{p.stem}" for p in (ROOT / "fpgad" / "src" / "bin").glob("*.rs")}  # oos-update, built
         cmds = dict((m.group(1), m.group(3)) for m in re.finditer(r"^(\w+_cmd)=([\"'])(.+)\2$", TOOL, re.M))
-        self.assertTrue({"lock_cmd", "mcu_cmd", "probe_cmd", "id_cmd", "verdict_cmd"} <= set(cmds), sorted(cmds))
+        self.assertTrue({"lock_cmd", "mcu_cmd", "next_cmd", "probe_cmd", "id_cmd", "verdict_cmd"} <= set(cmds),
+                        sorted(cmds))
         cmds["restart_sh"] = restart_script()
         for name, cmd in cmds.items():
             shell = reader.Shell(cmd)
