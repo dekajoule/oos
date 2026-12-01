@@ -9,10 +9,13 @@ of its own.
   (OpenSSH, `sftp-server` only), `rootfs/build-nft.sh` (libmnl, libnftnl, nftables), `rootfs/build-kexec.sh`
   (kexec-tools), `rootfs/build-fsck.sh` (e2fsprogs), `rootfs/build-wlan-tools.sh` (wpa_supplicant, libnl),
   `gpu/build.sh` (Mesa). `dep_fetch` verifies an existing archive in `rootfs/out/` before reusing it.
-  If the archive is missing, it makes up to three transfer attempts and publishes the download atomically after
-  its SHA-256 matches. A wrong checksum stops the build immediately. A mismatched cached file is removed so
-  the next build can fetch it again. `dep_stamp` records what a binary was built from (`<binary>.stamp`: the
-  deps.lock lines and the content of the build script and of the tree's sources it compiles).
+  If the archive is missing or its SHA-256 differs from the lock, the helper makes up to three transfer attempts
+  with no delay between failures. It stages the download beside the cache entry and replaces the entry atomically
+  once the new SHA-256 matches. A completed transfer with the wrong checksum stops the build immediately. If all
+  transfers fail or the new checksum is wrong, the helper leaves the cache path untouched. A later build can try again.
+  An abrupt shutdown can leave hidden `.dep-fetch.*` staging directories. Later builds ignore them. Remove them
+  once all builds using that cache have stopped. `dep_stamp` records what a binary was built from
+  (`<binary>.stamp`: the deps.lock lines and the content of the build script and of the tree's sources it compiles).
 - `boot/build-dev-image.sh` and `boot/unit-hook.sh` build a binary again when it is missing or its stamp no longer
   matches (`dep_stale`), so a version bump or a changed build option takes effect at the next image build without
   deleting anything by hand. Mesa's own build is kept in `rootfs/out/mesa`, stamped with its line; a change of its
@@ -71,7 +74,7 @@ candidates); exit status 1 when one is newer. It only reads public listing pages
 3. Get the SHA-256 from a second source, not only from the downloaded file: OpenSSH's release notes (base64
    SHA256), Alpine's aports or Debian's `.dsc` for the same tarball, or a signature check. Write it into the line.
 4. Build: `rootfs/build-<name>.sh` or `gpu/build.sh` (or the next image build, which sees the stale stamp). A wrong
-   checksum stops the build and deletes the download.
+   checksum on a new download stops the build and discards the staged archive.
 5. Run the sims that cover it: `tools/fw-sim.sh` and `tools/ssh-sim.sh` (BusyBox, whose new applets
    `rootfs/build-busybox.sh` asks to be written into `rootfs/busybox.applets`), `tools/ssh-sim.sh` (Dropbear,
    sftp-server), `tools/fw-sim.sh` and `tools/ssh-sim.sh` (nft), `tools/wlan-sim.sh` (wpa_supplicant),

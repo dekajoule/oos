@@ -40,6 +40,16 @@ esac
 cp "$FETCH_ARCHIVE" "$3"
 """
 
+PAUSING_SHASUM = r"""#!/bin/sh
+set -eu
+sum=$(command -p shasum "$@" 2>/dev/null || command -p sha256sum "$3")
+if [ "$3" = "$FETCH_PAUSE_CHECKSUM" ]; then
+    printf '%s\n' 'checksum paused' >&3
+    read -r release
+fi
+printf '%s\n' "$sum"
+"""
+
 
 class DepFetch(unittest.TestCase):
     def setUp(self):
@@ -62,7 +72,7 @@ class DepFetch(unittest.TestCase):
         curl.chmod(0o755)
         self.env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", DEPS_LOCK=str(lock),
                         FETCH_URL=URL, FETCH_ARCHIVE=str(archive))
-        self.command = ["sh", "-eu", "-c", '. "$1"; dep_fetch source "$2"', "sh",
+        self.command = ["sh", "-eu", "-c", 'exec 3>&2; . "$1"; dep_fetch source "$2"', "sh",
                         str(ROOT / "rootfs/deps.sh"), str(self.cache)]
 
     def fetch_env(self, mode, calls):
@@ -72,15 +82,18 @@ class DepFetch(unittest.TestCase):
         return subprocess.run(self.command, env=self.fetch_env(mode, calls), capture_output=True, text=True,
                               timeout=HANG_GUARD)
 
-    def start_paused_transfer(self):
-        process = subprocess.Popen(self.command, env=self.fetch_env("paused-fail", "paused"),
+    def start_paused(self, env, message):
+        process = subprocess.Popen(self.command, env=env,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, start_new_session=True)
         self.addCleanup(self.reap, process)
         ready, _, _ = select.select([process.stderr], [], [], HANG_GUARD)
-        self.assertTrue(ready, "downloader did not report readiness")
-        self.assertEqual(process.stderr.readline(), "transfer paused\n")
+        self.assertTrue(ready, "child did not report readiness")
+        self.assertEqual(process.stderr.readline(), message + "\n")
         return process
+
+    def start_paused_transfer(self):
+        return self.start_paused(self.fetch_env("paused-fail", "paused"), "transfer paused")
 
     @staticmethod
     def reap(process):
@@ -126,11 +139,35 @@ class DepFetch(unittest.TestCase):
         self.cache.mkdir()
         self.published.write_bytes(self.archive)
         self.assert_published(self.fetch("fail"))
-        self.published.write_bytes(b"bad cache")
-        self.assert_failed(self.fetch("success"), "wrong checksum:")
         self.assertEqual(self.calls(), [])
-        self.assertFalse(self.published.exists())
+
+    def test_bad_cache_is_replaced_only_after_a_verified_download(self):
+        self.cache.mkdir()
+        self.published.write_bytes(b"bad cache")
+        self.assert_failed(self.fetch("corrupt"), "wrong checksum:")
+        self.assertEqual(self.calls(), ["call"])
+        self.assertEqual(self.published.read_bytes(), b"bad cache")
+        self.assertEqual(list(self.cache.iterdir()), [self.published])
         self.assert_published(self.fetch("success", "recovery"))
+
+    def test_stale_checksum_cannot_remove_a_verified_replacement(self):
+        self.cache.mkdir()
+        self.published.write_bytes(b"bad cache")
+        shasum = self.work / "shasum"
+        shasum.write_text(PAUSING_SHASUM)
+        shasum.chmod(0o755)
+        env = dict(self.fetch_env("fail", "calls"), FETCH_PAUSE_CHECKSUM=str(self.published))
+        process = self.start_paused(env, "checksum paused")
+        replacement = self.work / "verified.tar"
+        replacement.write_bytes(self.archive)
+        replacement.replace(self.published)
+        stdout, stderr = process.communicate("release\n", timeout=HANG_GUARD)
+        self.assertEqual(self.published.read_bytes(), self.archive)
+        self.assertEqual(list(self.cache.iterdir()), [self.published])
+        self.assertEqual(stdout, "")
+        self.assertIn("download failed:", stderr)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(self.calls(), ["call"] * 3)
 
     def test_failed_transfer_preserves_concurrent_publication(self):
         process = self.start_paused_transfer()
