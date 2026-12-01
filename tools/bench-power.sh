@@ -108,20 +108,22 @@ outlet() {
 
 # hold the scope's update lock for the power cut through an outlet (ADR 0070): over SSH, `flock -n` on the lock every
 # write of oos-update takes (docs/update.md), and inside it no oos-update may run (an install, a rollback, the start-up
-# watcher). While the SSH session holds the lock no update can begin a write, so the cut cannot fall into one. The
-# scope runs the commands below (`*_cmd`, `*_sh`) with its busybox, which has each of their applets (ADR 0092;
+# watcher). While the SSH session holds the lock no update can begin a write, so the cut cannot fall into one. The scope
+# runs the commands below (`*_cmd`, `*_sh`) with its busybox, which has each of their applets (ADR 0092;
 # tools/tests/test_bench_power.py checks it): images up to 0.2.3, and builds of the tree before flock was turned on in
-# rootfs/busybox.config, answer 127 to the lock, and the cut is refused. The lock command waits on its input, which
-# the tool keeps open until it ends: then the session closes, the scope's `read` ends, and the lock goes at once,
-# also when no cut followed. The lock, the outlet's off while it is held, the refusal while another session holds it,
-# and the release at the end ran on the unit (2026-11-29, with a stand-in outlet). --force only for a scope that does
-# not answer at all; a scope that answers and is busy is never cut.
+# rootfs/busybox.config, answer 127 to the lock, and the cut is refused. The lock command waits on its input, which the
+# tool keeps open until it ends: then the session closes, the scope's `read` ends, and the lock goes at once, also when
+# no cut followed; at the latest a minute after the wait (`read -t`), so it is held while a cycle waits, and a bench
+# computer that vanishes without ending the session does not keep it for ever. The lock, the outlet's off while it is
+# held, the refusal while another session holds it, and the release at the end ran on the unit (2026-11-29, with a
+# stand-in outlet). --force only for a scope that does not answer at all; a scope that answers and is busy is never cut.
 lock=/oos/update/state.lock
 # the next power-on must boot OOS (oos-update status reads the boot magic, fpgad/src/bin/oos-update.rs; it takes no
 # lock), else the cut would start stock, which has no SSH: exit 8, nothing switched; --to-stock leaves the check out
 next_cmd='/bin/oos-update status --quick | grep -q "next power-on: OOS" || { echo "next power-on: not OOS"; exit 8; };'
 [ $to_stock = 0 ] || next_cmd=
-lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; $next_cmd echo held; read -t 120 _'"
+bound=$((wait + 60))
+lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; $next_cmd echo held; read -t $bound _'"
 tmp=
 held=
 holder=

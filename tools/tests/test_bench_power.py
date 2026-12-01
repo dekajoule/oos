@@ -276,6 +276,14 @@ class BenchPower(unittest.TestCase):
             subprocess.run(["sleep", "0.1"])
         self.assertTrue(released.exists(), "the lock session's input was not closed when the tool ended")
 
+    def test_the_lock_outlasts_the_wait(self):
+        # the scope lets the lock go at the end of the session's input, and at the latest a minute after the wait: so
+        # it is held while a cycle waits, and a bench computer that vanished does not keep it for ever
+        for args, bound in ((("off", "--wait", "121"), 181), (("off",), 90)):
+            rc, out, _ = self.run_tool(*args, power=f"cmd:{self.dir / 'outlet'}")
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"read -t {bound} ", (self.dir / "lockcmd").read_text(), args)
+
     def test_the_restart_script(self):
         # the script the scope runs for the mcu restart, run here with stand-ins for the board file, the MCU's port and
         # oos-data-close: the frame is panel.rs's RESTART, sent between close and reopen; another board gets nothing
@@ -359,7 +367,8 @@ class BenchPower(unittest.TestCase):
         shell = self.dir / "sh-with-read-t"
         shell.write_text(f'#!/bin/sh\nexec {sh} {" ".join(args)} "$@"\n')
         shell.chmod(0o755)
-        p = subprocess.Popen(["sh", "-c", cmd.replace("$lock", str(lock))], stdin=subprocess.PIPE,
+        cmd = cmd.replace("$lock", str(lock)).replace("$bound", "90").replace("$next_cmd", "")
+        p = subprocess.Popen(["sh", "-c", cmd], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True, env=dict(os.environ, SHELL=str(shell)))
         self.assertEqual(p.stdout.readline().strip(), "held")
         self.assertNotEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0, "held while it runs")
