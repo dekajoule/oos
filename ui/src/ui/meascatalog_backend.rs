@@ -194,11 +194,9 @@ impl Ui {
                 let record = self.last[0].as_ref().ok_or("No acquired record")?;
                 let config = &self.m.ch[c];
                 let conditioning = (config.coupling as u8, config.invert, config.bw, self.m.acq as u8);
-                if let Some(raw) = record
-                    .raw
-                    .as_ref()
-                    .filter(|raw| self.m.acq != AcqMode::HiRes && !raw.frame.envelope && raw.frame.ch[c].len() >= 2)
-                {
+                if let Some(raw) = record.raw.as_ref().filter(|raw| {
+                    record.input != crate::wave::SampleKind::HiRes && !raw.frame.envelope && raw.frame.ch[c].len() >= 2
+                }) {
                     (
                         Samples::Native(Arc::clone(&raw.frame), c),
                         raw.frame.ch[c].len(),
@@ -493,8 +491,37 @@ mod tests {
         ui.m.meas_full_record = true;
         ui
     }
+    #[test]
+    fn catalog_keeps_hires_samples_after_a_mode_change() {
+        let mut ui = fixture();
+        ui.m.ch[0].on = true;
+        let mut rec = Ui::blank_record();
+        rec.input = crate::wave::SampleKind::HiRes;
+        rec.dt = 1e-3;
+        rec.ch[0] = vec![0.5; 128];
+        rec.raw = Some(crate::wave::Raw {
+            frame: Arc::new(crate::board::Frame {
+                ch: [vec![1.0; 4096], Vec::new(), Vec::new(), Vec::new()],
+                dt: 1e-5,
+                ..Default::default()
+            }),
+            i0: 0,
+            i1: 4096,
+            t0: 0.0,
+            conditioned: true,
+        });
+        ui.last[0] = Some(rec);
+        for mode in [AcqMode::HiRes, AcqMode::Normal] {
+            ui.m.acq = mode;
+            let (input, _) = ui.catalog_input(WaveId::Ch(0), &mut State::default()).unwrap();
+            assert_eq!(input.dt, 1e-3);
+            assert_eq!(input.samples.values(), &[0.5; 128]);
+        }
+    }
+
     fn put(ui: &mut Ui, r: usize, v: Vec<f32>, t0: f64, dt: f64) {
         ui.refs[r] = Some(RefWave {
+            input: Default::default(),
             src: 0,
             color: r,
             label: String::new(),
@@ -787,6 +814,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            input: Default::default(),
         });
         let ids = [WaveId::Ch(0), WaveId::Ref(1), WaveId::Ref(2), WaveId::Ref(3)];
         ui.m.cat = vec![(measures::power::RIPPLE, ids[0], ids[1], ids[2], ids[3])];

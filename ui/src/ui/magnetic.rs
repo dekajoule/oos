@@ -270,6 +270,7 @@ impl Ui {
 /// A ref is the stored volts at the slot's own `dt`: no coupling, no bandwidth limit, no licence clip.
 /// An empty slot, and a channel with no samples, return nothing. Hiding the trace does not.
 pub(super) struct WaveSamp {
+    pub input: crate::wave::SampleKind,
     pub v: Vec<f32>,
     pub t0: f64,
     pub dt: f64,
@@ -377,6 +378,33 @@ impl Ui {
         }
     }
 
+    pub(super) fn wave_input(&self, rec: &Record, id: WaveId) -> crate::wave::SampleKind {
+        use crate::wave::SampleKind as K;
+        let WaveId::Ch(c) = id else {
+            return match id {
+                WaveId::Ref(i) => self.refs.get(i).and_then(Option::as_ref).map_or(K::Raw, |r| r.input),
+                _ => K::Raw,
+            };
+        };
+        if rec.peak {
+            return K::Peak;
+        }
+        if rec.input != K::Raw {
+            return rec.input;
+        }
+        match self.meas_frame(rec, c) {
+            Some((f, _, _)) => {
+                if f.envelope {
+                    K::Envelope
+                } else {
+                    K::Raw
+                }
+            }
+            None if rec.pairs || rec.raw.as_ref().is_some_and(|r| r.frame.envelope) => K::Envelope,
+            None => K::Raw,
+        }
+    }
+
     pub(super) fn wave_samples(&self, rec: &Record, id: WaveId) -> Option<WaveSamp> {
         match id {
             WaveId::Ch(c) => {
@@ -386,11 +414,21 @@ impl Ui {
                 let (v, dt) = self.meas_wave(rec, c);
                 let t0 =
                     if v.len() > rec.ch[c].len() { rec.raw.as_ref().map(|r| r.t0).unwrap_or(rec.t0) } else { rec.t0 };
-                (v.len() >= 2 && dt > 0.0).then_some(WaveSamp { v, t0: self.source_time_origin(id, t0), dt })
+                (v.len() >= 2 && dt > 0.0).then_some(WaveSamp {
+                    v,
+                    t0: self.source_time_origin(id, t0),
+                    dt,
+                    input: self.wave_input(rec, id),
+                })
             }
             WaveId::Ref(i) => {
                 let (v, t0, dt) = self.reference_slice(i)?;
-                (v.len() >= 2 && dt > 0.0).then_some(WaveSamp { v: v.to_vec(), t0, dt })
+                (v.len() >= 2 && dt > 0.0).then_some(WaveSamp {
+                    v: v.to_vec(),
+                    t0,
+                    dt,
+                    input: self.wave_input(rec, id),
+                })
             }
         }
     }

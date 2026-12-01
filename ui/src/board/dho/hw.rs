@@ -20,6 +20,10 @@ mod grant_tests;
 mod liverun;
 mod plan;
 mod port;
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+mod roll_tests;
 mod seg;
 mod serial;
 mod settings;
@@ -84,7 +88,7 @@ fn execute<P: port::Port>(
     c2h: &mut P::Stream,
     lines: &mut P::Lines,
     clock: &mut P::Clock,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, oos_hal::dho::seq::Error> {
     let mut dma = oos_hal::dho::bus::DmaBuf::new();
     oos_hal::dho::seq::execute_on(steps, bar, afe, c2h, lines, &mut dma, clock, |_| {}, || false)?;
     Ok(dma.into_vec())
@@ -328,6 +332,19 @@ impl<P: port::Port> Loop<P> {
     fn pass(&mut self) {
         use oos_hal::dho::boot::Clock;
         use oos_hal::dho::lines::Lines;
+        // Calibration owns the FPGA and AFEs; AfgRun::apply disarms capture and aborts segments on a change.
+        // Both touch the capture path, so pending requests wait with configuration during recovery and backoff.
+        let (recovering, line) = self.dma.service(&mut self.state, &mut self.bar, &mut self.clock);
+        if let Some(line) = line {
+            report(&self.out, line);
+        }
+        if recovering {
+            let mut g = lock(&self.out);
+            if g.hold {
+                g.final_ack = g.final_req;
+            }
+            return;
+        }
         let last_read = self.batch.fresh.take();
         counter_tick(&mut self.bar, &mut self.clock, &self.out, &mut self.counting, &mut self.count_n);
         // FPGA die temperature and VCCINT for the System info page (one register read, about once a second)
@@ -370,19 +387,26 @@ impl<P: port::Port> Loop<P> {
             (g.hold, g.final_req, g.deep_raw)
         };
         if hold && !self.stop.paused {
-            self.stop.hold(
+            if let Err(e) = self.stop.hold(
                 io!(self, stamp),
                 &mut self.armed,
                 last_read.as_ref(),
                 &mut self.batch.raw_dma,
                 &mut self.cores,
                 (final_req, deep_want),
-            );
+            ) {
+                self.read_failed(e);
+                return;
+            }
         }
         let stop_view = lock(&self.out).stop_view;
         match stop_view {
-            Some(v) if self.config.mode == Slow::Off && req.mode == Slow::Off => {
-                self.stop.view::<P>(v, io!(self, stamp), &mut self.lines, &mut self.cores);
+            Some(v)
+                if hold && self.stop.last_batch.is_some() && self.config.mode == Slow::Off && req.mode == Slow::Off =>
+            {
+                if let Err(e) = self.stop.view::<P>(v, io!(self, stamp), &mut self.lines, &mut self.cores) {
+                    self.read_failed(e);
+                }
                 return;
             }
             _ => self.stop.no_view(),
@@ -408,16 +432,33 @@ impl<P: port::Port> Loop<P> {
         self.units.slots_and_force(io!(self, stamp), &mut self.armed, mode, seg_recording);
         if mode != Slow::Off {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
-            self.slow.step(mode, &s, &p, io!(self, stamp), &mut self.config.current, &status);
+            match self.slow.step(mode, &s, &p, io!(self, stamp), &status) {
+                Ok(true) => self.dma.read_ok(),
+                Ok(false) => {}
+                Err(e) => self
+                    .read_failed(oos_hal::dho::seq::Error::Dma { kind: e.kind(), detail: format!("roll/scan: {}", e) }),
+            }
             return;
         }
         self.slow.stop(&mut self.state, &mut self.bar);
         if s.segments.is_some() {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
-            if let Err(e) = seg_step(&mut self.segrun, (&s, &p), &mut self.batch.dma, io!(self, stamp)) {
-                status(format!("segments: {}", e));
-                seg_abort(&mut self.segrun, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock, &self.out);
-                self.clock.sleep_us(200000);
+            match seg_step(&mut self.segrun, (&s, &p), &mut self.batch.dma, io!(self, stamp)) {
+                Ok(true) => self.dma.read_ok(),
+                Ok(false) => {}
+                Err(e @ oos_hal::dho::seq::Error::Dma { .. }) => self.read_failed(e),
+                Err(e) => {
+                    status(format!("segments: {}", e));
+                    seg_abort(
+                        &mut self.segrun,
+                        &mut self.state,
+                        &mut self.bar,
+                        &mut self.c2h,
+                        &mut self.clock,
+                        &self.out,
+                    );
+                    self.clock.sleep_us(200000);
+                }
             }
             return;
         }
@@ -474,17 +515,46 @@ impl<P: port::Port> Loop<P> {
         (g.cal_progress, g.cal_result, g.cal_cancel) = (None, Some(res), false);
     }
 
-    /// A batch whose C2H read timed out (`dmafault.rs`): counted, logged now and then, configured anew at the next pass.
-    fn dma_timed_out(&mut self, e: &str) {
+    /// Every reader abandons capture state on a transfer failure; only recovery may disarm before the next capture.
+    fn read_failed(&mut self, e: oos_hal::dho::seq::Error) {
         use oos_hal::dho::boot::Clock;
-        if self.stop.last_batch.as_ref().is_some_and(|l| l.2 == 0) {
-            self.stop.last_batch = None;
-        }
-        let now = self.clock.now_us();
-        if let Some(line) = self.dma.timeout(now, e) {
-            report(&self.out, line);
-        }
+        let oos_hal::dho::seq::Error::Dma { kind, detail } = e else {
+            report(&self.out, e.to_string());
+            return;
+        };
+        self.stop.last_batch = None;
+        self.stop.no_view();
+        self.batch.fresh = None;
+        self.armed = None;
+        let failed_run = self.segrun.take().map(|r| r.run);
+        // Roll also needs its mode bits and stream length restored before SCU recovery.
+        self.slow.stop(&mut self.state, &mut self.bar);
+        self.slow = SlowRun::new(self.clock.now_us());
         self.config.current = None;
+        let mut g = lock(&self.out);
+        // Recovery abandons the ring record; a pending view must not block reconfiguration.
+        g.stop_view = None;
+        if g.seg.running || g.seg.phase != crate::board::SegPhase::Idle {
+            // Keep completed segment readings and the last shown record after a failed transfer.
+            g.seg.phase = crate::board::SegPhase::Done;
+            if let Some(run) = failed_run {
+                g.seg.done_run = run;
+            }
+            // A newer RUN may have arrived while the abandoned transfer was in progress.
+            if failed_run.is_none_or(|run| run == g.seg.run) {
+                g.seg.running = false;
+            }
+            g.seg.want = None;
+        }
+        drop(g);
+        if kind == std::io::ErrorKind::TimedOut {
+            if let Some(line) = self.dma.timeout(self.clock.now_us(), &detail) {
+                report(&self.out, line);
+            }
+        } else {
+            self.dma.failed(self.clock.now_us());
+            report(&self.out, detail);
+        }
     }
 
     /// A pass of normal acquisitions with the settings `s` configured as `p` (`sp`), as `req` asked for them, with
@@ -499,11 +569,6 @@ impl<P: port::Port> Loop<P> {
         if hold {
             lock(&self.out).final_ack = final_req;
             self.clock.sleep_us(5000);
-            return;
-        }
-        // C2H reads timed out in a row: no arm until the wait is over, the loop serves requests meanwhile
-        if self.dma.waiting(self.clock.now_us()) {
-            self.clock.sleep_us(20_000);
             return;
         }
         if std::mem::take(&mut self.stop.paused) {
@@ -589,7 +654,6 @@ impl<P: port::Port> Loop<P> {
         }
         match got {
             Ok(count) => {
-                self.dma.read_ok();
                 let held = batch::Held {
                     armed: &mut self.armed,
                     avg: &mut self.config.avg,
@@ -598,11 +662,12 @@ impl<P: port::Port> Loop<P> {
                     guard: &mut self.guard,
                 };
                 self.batch.take::<P>(io!(self, stamp), &mut self.lines, (&b, p, count, batch_ms), &next, held);
+                self.dma.read_ok();
             }
             // new settings (or STOP) while it waited for a trigger: at once to them. The arm has filled frame 0
             // of the ring with pre-trigger samples (it stops only before the first trigger): a stored record
             // there is gone, later frames of the last batch are untouched
-            Err(e) if e == seq::NEW_SETTINGS => {
+            Err(seq::Error::Other(e)) if e == seq::NEW_SETTINGS => {
                 if self.stop.last_batch.as_ref().is_some_and(|l| l.2 == 0) {
                     self.stop.last_batch = None;
                 }
@@ -618,7 +683,7 @@ impl<P: port::Port> Loop<P> {
             }
             // the FPGA did not deliver the play: counted, logged now and then, configured anew; the next arm
             // starts with the stop sequence
-            Err(e) if e.starts_with(seq::DMA_TIMEOUT) => self.dma_timed_out(&e),
+            Err(e @ seq::Error::Dma { .. }) => self.read_failed(e),
             Err(e) => {
                 if self.stop.last_batch.as_ref().is_some_and(|l| l.2 == 0) {
                     self.stop.last_batch = None;
@@ -626,7 +691,7 @@ impl<P: port::Port> Loop<P> {
                 status(format!("acquire: {}", e));
                 // the mask/zone unit stalled the arm: drop it for these settings (the next loop reconfigures)
                 let unit = self.state.mask_ctrl().is_some() || self.state.zone_ctrl().is_some();
-                if self.guard.batch(e.contains("no acquisition"), unit, unit_key(&b, mask_map())) {
+                if self.guard.batch(e.to_string().contains("no acquisition"), unit, unit_key(&b, mask_map())) {
                     status("mask/zone unit: no acquisition twice, software fallback for these settings".into());
                 }
                 self.clock.sleep_us(200000);

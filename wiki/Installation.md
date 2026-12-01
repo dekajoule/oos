@@ -190,6 +190,9 @@ tested against a scope's card; the others are common tools that users named.
 - **Verify the backup**, keep the image in two places, and **keep the original card unchanged in a drawer**. It holds
   your factory calibration and licences. From then on you only use the second card (same size or larger; for a
   smaller one see `tools/sdcard-clone.sh fit` in step 2).
+- **A copy of a card that already ran OOS, for another scope**: on the copy, delete `/oos/net/ipv6.secret` (and an
+  `eth.mac` line of `/oos/system.conf` if you set a fixed address), then restart it. A fixed address would otherwise
+  be on both scopes ([docs/network.md](https://github.com/dekajoule/oos/blob/main/docs/network.md#8-ipv6)).
 
 **Windows**
 

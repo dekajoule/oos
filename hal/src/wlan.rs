@@ -8,11 +8,14 @@
 //! Only the hexadecimal forms reach wpa_supplicant (SSID bytes, the 256-bit key derived here), so no name or password
 //! can break out of a command or of the saved file, and the password itself is never stored.
 
+mod monitor;
+pub use monitor::Monitor;
+
 use crate::update::hash::{sha1, unhex};
 use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The interface the stick's driver creates.
 pub const IFACE: &str = "wlan0";
@@ -237,6 +240,9 @@ pub fn pass_problem(p: &str) -> Option<String> {
     None
 }
 
+/// Access points of a BSS listing at most, so a peer that never ends its list cannot keep the caller here.
+const BSS_MAX: usize = 512;
+
 /// One open control connection.
 pub struct Ctrl {
     sock: UnixDatagram,
@@ -262,6 +268,34 @@ impl Ctrl {
         c.sock.set_read_timeout(Some(Duration::from_secs(5)))?;
         c.sock.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(c)
+    }
+
+    /// A connection that receives wpa_supplicant's events (`event`); not for commands.
+    pub fn attach(path: &Path) -> io::Result<Ctrl> {
+        let c = Ctrl::open(path)?;
+        match c.ask("ATTACH")?.trim() {
+            "OK" => Ok(c),
+            a => Err(io::Error::other(format!("ATTACH: {}", a))),
+        }
+    }
+
+    /// The next event of an attached connection, without its `<level>` prefix; None once `until` has passed.
+    pub fn event(&self, until: Instant) -> Option<String> {
+        let left = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        self.sock.set_read_timeout(Some(left)).ok()?;
+        // a certificate event carries the certificate in hex: a few kB
+        let mut b = vec![0u8; 64 * 1024];
+        let n = self.sock.recv(&mut b).ok()?;
+        let s = String::from_utf8_lossy(&b[..n]).into_owned();
+        Some(match s.strip_prefix('<').and_then(|r| r.split_once('>')) {
+            Some((_, rest)) => rest.to_string(),
+            None => s,
+        })
+    }
+
+    /// A command whose answer comes back as an event of this connection (`Monitor`'s ATTACH).
+    pub(super) fn send_only(&self, cmd: &str) -> io::Result<()> {
+        self.sock.send(cmd.as_bytes()).map(|_| ())
     }
 
     /// One command and its answer.
@@ -299,8 +333,34 @@ impl Ctrl {
         }
     }
 
-    pub fn scan_results(&self) -> io::Result<Vec<Net>> {
-        self.ask("SCAN_RESULTS").map(|t| parse_scan(&t))
+    /// Every network of wpa_supplicant's BSS table, one BSS at a time: SCAN_RESULTS stops at 4096 bytes, about
+    /// 45 lines. The strongest access point of each name, strongest first, as `parse_scan`.
+    pub fn bss_list(&self) -> io::Result<Vec<Net>> {
+        const MASK: &str = "MASK=0x1885";
+        let mut lines = String::from("bssid / frequency / signal level / flags / ssid\n");
+        let mut cmd = format!("BSS FIRST {}", MASK);
+        let mut seen = std::collections::HashSet::new();
+        for count in 0..=BSS_MAX {
+            let a = self.ask(&cmd)?;
+            let field = |k: &str| a.lines().find_map(|l| l.strip_prefix(k).map(str::to_string));
+            let Some(id) = field("id=") else { return Ok(parse_scan(&lines)) };
+            if count == BSS_MAX {
+                return Err(io::Error::other("BSS table exceeds the scan limit"));
+            }
+            let id: u32 = id.parse().map_err(|_| io::Error::other("Invalid BSS identifier"))?;
+            if !seen.insert(id) {
+                return Err(io::Error::other("BSS table repeated an identifier"));
+            }
+            lines.push_str(&format!(
+                "-\t{}\t{}\t{}\t{}\n",
+                field("freq=").unwrap_or_default(),
+                field("level=").unwrap_or_default(),
+                field("flags=").unwrap_or_default(),
+                field("ssid=").unwrap_or_default()
+            ));
+            cmd = format!("BSS NEXT-{} {}", id, MASK);
+        }
+        Err(io::Error::other("BSS table exceeds the scan limit"))
     }
 
     pub fn networks(&self) -> io::Result<Vec<Saved>> {
@@ -481,3 +541,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "wlan/bss_tests.rs"]
+mod bss_tests;

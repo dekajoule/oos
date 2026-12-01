@@ -508,11 +508,14 @@ mod tests {
         let mut record = Ui::blank_record();
         record.dt = 1e-9;
         record.ch[0] = vec![0.25; 8];
+        record.input = crate::wave::SampleKind::HiRes;
         record.raw = Some(crate::wave::Raw { frame, i0: 0, i1: 8, t0: 0.0, conditioned: true });
         ui.accumulate_record_basic(&record);
         ui.last[0] = Some(record);
         assert_eq!(ui.results.rows[0].n, 1);
         assert_eq!(ui.results.rows[0].sum, 0.25, "statistics must follow HiRes display samples");
+        assert_eq!(ui.meas_at(WaveId::Ch(0), Meas::Vavg), 0.25);
+        ui.m.acq = AcqMode::Normal;
         assert_eq!(ui.meas_at(WaveId::Ch(0), Meas::Vavg), 0.25);
     }
 }

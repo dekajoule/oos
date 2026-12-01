@@ -115,6 +115,7 @@ impl Default for Model {
             decs: Default::default(),
             dec_sel: 0,
             pane: 0,
+            pane_visible: false,
             split_pane: 0,
             meas_labels: false,
             strip_dock: StripDock::Under,
