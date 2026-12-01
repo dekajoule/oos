@@ -342,7 +342,9 @@ with `format 1`, `model`, `hwcode`, then per setting `setting NAME`, its `scpi` 
 With `--extended` it records, after those settings, what a channel's vertical settings and several channels at once
 need: for each channel alone at 200 us/div and 10 k points the offset from -4 to +4 divisions at 10 mV, 100 mV and
 1 V/div (set to 0 V before each scale), the coupling (AC, GND, DC), the bandwidth limits 20M and 250M (a limit the
-model lacks is answered with an SCPI error, which the report keeps) and 50 ohm; then every combination of two and
+model lacks is answered with an SCPI error, which the report keeps) and, from mho-dev-68, 50 ohm at every scale: 1 Mohm
+at the scale (`CHn_impedance=OMEG_at=S`), then the switch to 50 ohm (`CHn_impedance=FIFTy_at=S`), whose words OOS
+lays over its setting of that scale (`vertical::fifty`; before, one switch at 100 mV/div, `CHn_impedance=FIFTy`); then every combination of two and
 three channels at the time bases of `--quick`, the ADCs read at the first. Their names (`CHn_offset=V_at=S`,
 `CHn_coupling=`, `CHn_bwlimit=`, `CHn_impedance=`, `combo=`) are none of the names OOS reads a time base or a scale
 from, so time bases and scales read as without `--extended`; from mho-dev-31 on OOS takes the offset, coupling,
@@ -353,7 +355,9 @@ every scale (`CHn_trig=L_at=S`), at 100 mV/div once more with an offset of -2 di
 the TPU's level words of those settings give the gain the stock system converts a level with. On an MHO98 that gain
 was not the read-out's 7500 codes per division but 6720 at 100 mV/div, 7253 at 1 V/div and 7477 at 10 mV/div, with
 a hysteresis of 0.3 division at the same gain, and the level words the same for both slopes (only 0x201c changes);
-**verified on the unit** (GitHub issue #4). `--trigger-only` takes only those steps.
+**verified on the unit** (GitHub issue #4). `--trigger-only` takes only those steps; `--fifty-only` only the 50 ohm
+steps, into `mho-fifty-<model>-<date>.txt`, which OOS reads as `/oos/mho-fifty.txt` next to an earlier recording
+(its 50 ohm settings join those of `/oos/mho-settings.txt`).
 
 `tools/mho-check.py <scope-ip> --afe-init` records the front ends' set-up at the start of the stock scope program:
 it switches on the trace event of `--afe` (a 16 MiB buffer in memory), restarts the program (`am force-stop`;

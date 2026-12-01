@@ -93,19 +93,32 @@ fn fmt(x: f64) -> String {
 }
 
 /// 50 ohm on channel `ch`, whose plan is made for scale `scale`: the front end's words and the channel's digital gain
-/// and offset of its recording `CHn_impedance=FIFTy` (`mho-settings.py --extended`), laid over the plan. The stock
-/// system records it at one scale (100 mV/div on an MHO98, issue #4) and rewrites most of the front end's words for
-/// it; at any other scale nothing is set and the input stays at 1 Mohm. **Not yet verified on hardware.**
+/// and offset of its recording at that scale, laid over the plan. `mho-settings.py --extended` records the switch
+/// from 1 Mohm at every scale (`CHn_impedance=FIFTy_at=S`, also alone with `--fifty-only`); a recording before that
+/// holds it at one scale (`CHn_impedance=FIFTy`, 100 mV/div on an MHO98, issue #4). The stock system rewrites most of
+/// the front end's words for it; at a scale not recorded nothing is set and the input stays at 1 Mohm. **Not yet
+/// verified on hardware.**
 pub fn fifty(s: &Settings, plan: &mut Plan, ch: usize, scale: f64) -> Result<(), String> {
-    let f = s
+    let name = format!("CH{}_impedance=FIFTy", ch);
+    let key = format!("scale{}", ch);
+    let rec: Vec<(f64, &Setting)> = s
         .list
         .iter()
-        .find(|x| x.name == format!("CH{}_impedance=FIFTy", ch))
-        .ok_or(format!("CH{}: 50 ohm not recorded (mho-settings.py --extended); the input stays at 1 Mohm", ch))?;
-    let at = f.num(&format!("scale{}", ch)).ok_or(format!("CH{}: the 50 ohm recording has no scale", ch))?;
-    if (at / scale).ln().abs() > 0.01 {
-        return Err(format!("CH{}: 50 ohm is recorded at {} V/div only; the input stays at 1 Mohm", ch, at));
+        .filter(|x| x.name == name || x.name.starts_with(&format!("{}_at=", name)))
+        .filter_map(|x| x.num(&key).map(|at| (at, x)))
+        .collect();
+    if rec.is_empty() {
+        return Err(format!("CH{}: 50 ohm not recorded (mho-settings.py --extended); the input stays at 1 Mohm", ch));
     }
+    let Some(&(_, f)) = rec.iter().find(|(at, _)| (at / scale).ln().abs() <= 0.01) else {
+        let at: Vec<String> = rec.iter().map(|(at, _)| fmt(*at)).collect();
+        return Err(format!(
+            "CH{}: 50 ohm is recorded at {} V/div only (mho-settings.py --fifty-only records every scale); the input \
+             stays at 1 Mohm",
+            ch,
+            at.join(", ")
+        ));
+    };
     let (gain, offset) =
         super::settings::own_slot(f, ch).ok_or(format!("CH{}: the 50 ohm recording has no gain words", ch))?;
     plan.afe.extend(f.afe.iter().filter(|x| x.0 == ch).copied());
@@ -249,7 +262,9 @@ mod tests {
         let t = format!(
             "---- oos settings ----\nformat 1\nmodel MHO98\nsetting CH1_impedance=FIFTy\n\
              state on1=1 scale1=1.000000E-01\nfpga 0x14c8 0x462\nfpga 0x14d0 0xfffff3a6\n\
-             afe 1 0x07 0xe440\nafe 1 0x28 0x7f0f\nselect a{} 1\nendsetting\nend\n",
+             afe 1 0x07 0xe440\nafe 1 0x28 0x7f0f\nselect a{} 1\nendsetting\n\
+             setting CH1_impedance=FIFTy_at=0.01\nstate on1=1 scale1=1.000000E-02\nfpga 0x14c8 0x470\n\
+             fpga 0x14d0 0xfffff3a0\nafe 1 0x07 0xe440\nafe 1 0x28 0x7e00\nendsetting\nend\n",
             a1
         );
         let s = Settings::parse(&t).unwrap();
@@ -261,8 +276,12 @@ mod tests {
         assert_eq!(last(&p.afe, 1, 0x07), Some(0xe440));
         assert!(p.fpga.contains(&(0x14c8, 0x462)) && p.fpga.contains(&(0x1504, 0xffff_f3a6)), "all four slots");
         assert!((p.gain(1) - 0x462 as f64 / 1024.0).abs() < 1e-9);
+        let mut o = plan();
+        fifty(&s, &mut o, 1, 0.01).unwrap();
+        assert_eq!(last(&o.afe, 1, 0x28), Some(0x7e00), "each scale its own recording");
+        assert!((o.gain(1) - 0x470 as f64 / 1024.0).abs() < 1e-9);
         let mut q = plan();
-        assert!(fifty(&s, &mut q, 1, 1.0).is_err());
+        assert!(fifty(&s, &mut q, 1, 1.0).unwrap_err().contains("0.1, 0.01"));
         assert_eq!(q, plan(), "another scale: nothing laid over");
         assert!(fifty(&s, &mut q, 2, 0.1).is_err());
         assert!(q.peak());

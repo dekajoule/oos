@@ -32,6 +32,7 @@ FILES = [
     ("mho-snapshot-", "mho-snapshot.txt", True),
     ("mho-settings-", "mho-settings.txt", True),
     ("mho-afe-init-", "mho-afe-init.txt", False),
+    ("mho-fifty-", "mho-fifty.txt", False),
 ]
 SSH = ["-o", "ConnectTimeout=10"]
 
@@ -70,7 +71,7 @@ def record(a):
               "--poll", os.path.join(HERE, "mho-poll")] + ports, cwd=folder)
     if rc != 0:
         return rc
-    input("Step 2 of 2: disconnect everything from the inputs, then press Enter (about 40 minutes follow) ")
+    input("Step 2 of 2: disconnect everything from the inputs, then press Enter (about 50 minutes follow) ")
     rc = run([sys.executable, os.path.join(HERE, "mho-settings.py"), a.host, "--extended", "--yes"] + ports,
              cwd=folder)
     if rc == 0:

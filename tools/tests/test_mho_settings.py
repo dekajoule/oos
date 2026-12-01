@@ -52,8 +52,8 @@ class Steps(unittest.TestCase):
         names = [n for n, _, _ in ext]
         self.assertEqual(len(names), len(set(names)), "every setting has a name of its own")
         self.assertFalse(set(names) & {n for n, _, _ in ms.plan()})
-        per_channel = 1 + len(ms.OFFSET_SCALES) * (1 + len(ms.OFFSET_DIVS)) + 1 + 3 + len(ms.BW_LIMITS) + 1 + 2
-        self.assertEqual(len(ext), 4 * per_channel + 10 * (1 + len(ms.TIMEBASES_QUICK)))
+        per_channel = 1 + len(ms.OFFSET_SCALES) * (1 + len(ms.OFFSET_DIVS)) + 1 + 3 + len(ms.BW_LIMITS) + 1 + 1
+        self.assertEqual(len(ext), 4 * per_channel + len(ms.fifty_plan()) + 10 * (1 + len(ms.TIMEBASES_QUICK)))
         # no name is a time base or a scale of a channel alone, which OOS reads from the names
         self.assertFalse([n for n in names if n.startswith(("CH1 tdiv=", "CH1 scale=", "CH2 tdiv=", "CH2 scale="))])
         offsets = dict((n, c) for n, c, _ in ext)
@@ -64,6 +64,21 @@ class Steps(unittest.TestCase):
         adc = [n for n, _, r in ext if r]
         self.assertEqual(adc, [f"combo={','.join(map(str, c))} tdiv=2e-9" for c in ms.COMBOS if len(c) in (2, 3)])
         self.assertTrue(all(":ACQuire:MDEPth 10k" in c for n, c, _ in ext if n.endswith((" vertical", " on"))))
+
+    def test_the_fifty_ohm_steps_switch_from_1_mohm_at_every_scale(self):
+        fifty = ms.fifty_plan()
+        names = [n for n, _, _ in fifty]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertFalse(set(names) & {n for n, _, _ in ms.plan()})
+        self.assertEqual(len(fifty), 4 * (2 + 2 * len(ms.MC.SCALES)))
+        steps = dict((n, c) for n, c, _ in fifty)
+        # the switch alone, after 1 Mohm at the same scale: its words are what OOS lays over that scale's setting
+        self.assertEqual(steps["CH2 impedance=OMEG at=0.01"], [":CHANnel2:IMPedance OMEG", ":CHANnel2:SCALe 0.01"])
+        self.assertEqual(steps["CH2 impedance=FIFTy at=0.01"], [":CHANnel2:IMPedance FIFTy"])
+        self.assertEqual(names.index("CH2 impedance=FIFTy at=0.01"), names.index("CH2 impedance=OMEG at=0.01") + 1)
+        # each channel ends at 1 Mohm, and no name is a scale of a channel alone, which OOS reads from the names
+        self.assertIn(":CHANnel4:IMPedance OMEG", steps["CH4 impedance=OMEG"])
+        self.assertFalse([n for n in names if " scale=" in n or " tdiv=" in n])
 
     def test_the_trigger_steps_set_a_level_at_every_scale_of_each_channel(self):
         trig = ms.trigger_plan()

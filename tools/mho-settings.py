@@ -4,7 +4,7 @@
 """Record what the stock MHO900 system sets for each setting, for OOS to set the same
 (docs/protocols/mho-acquisition.md, section 7).
 
-  mho-settings.py <scope-ip> [--adb-port 55555] [--scpi-port 5555] [--yes] [--quick] [--extended | --trigger-only]
+  mho-settings.py <scope-ip> [--adb-port 55555] [--scpi-port 5555] [--yes] [--quick] [--extended | --trigger-only | --fifty-only]
 
 Needs tools/mho-check.py next to it (its adb, SCPI, trace and register helpers) and the same set-up: network adb as
 root, SCPI on port 5555, the stock system running. Nothing may be connected to the inputs.
@@ -22,11 +22,13 @@ FPGA's ADC bridge, as --snapshot). The steps:
 
 --extended adds, after those, what a channel's vertical settings and several channels at once need: for each channel
 alone at 200 us/div the offset at 10 mV, 100 mV and 1 V/div (from -4 to +4 divisions), the coupling (AC, GND), the
-bandwidth limits and 50 ohm; then every combination of two and three channels at the time bases of --quick (the ADCs
+bandwidth limits and 50 ohm at every scale (each switched from 1 Mohm at that scale); then every combination of two and three channels at the time bases of --quick (the ADCs
 read at the first). Every setting's state then also holds each channel's offset, coupling, bandwidth limit and
 impedance. Last, for each channel alone with the trigger on it, the edge trigger's level at +2 divisions at every
 scale, once with an offset and once on the falling slope: the TPU's level words then show the gain the stock system
-converts the level with. About 20 minutes more. --trigger-only takes only those trigger steps (about 6 minutes).
+converts the level with. About 30 minutes more. --trigger-only takes only those trigger steps (about 6 minutes),
+--fifty-only only the 50 ohm steps (about 10 minutes) into a file of its own, mho-fifty-<model>-<date>.txt, which OOS
+reads as /oos/mho-fifty.txt next to an earlier recording.
 
 Then it sets everything back, the depth included. About 12 minutes (--quick: fewer time bases, about 6). It writes
 mho-settings-<model>-<date>.txt; its last part, after `---- oos settings ----`, is what OOS reads.
@@ -146,14 +148,32 @@ def extended_plan():
         steps.append((f"CH{n} vertical at=0.1", [f":CHANnel{n}:OFFSet 0", f":CHANnel{n}:SCALe 0.1"], False))
         steps += [(f"CH{n} coupling={c}", [f":CHANnel{n}:COUPling {c}"], False) for c in ("AC", "GND", "DC")]
         steps += [(f"CH{n} bwlimit={b}", [f":CHANnel{n}:BWLimit {b}"], False) for b in BW_LIMITS + ("OFF",)]
-        steps += [(f"CH{n} impedance=FIFTy", [f":CHANnel{n}:IMPedance FIFTy"], False),
-                  (f"CH{n} impedance=OMEG", [f":CHANnel{n}:IMPedance OMEG", f":CHANnel{n}:SCALe 1"], False)]
+        steps.append((f"CH{n} vertical again", [f":CHANnel{n}:SCALe 1"], False))
+    steps += fifty_plan()
     for c in (c for c in COMBOS if len(c) in (2, 3)):
         name = ",".join(map(str, c))
         steps.append((f"combo={name} on", channels_commands(c) + [":TIMebase:MAIN:SCALe 1e-6",
                                                                   ":ACQuire:MDEPth 10k"], False))
         steps += [(f"combo={name} tdiv={tb}", [f":TIMebase:MAIN:SCALe {tb}"], k == 0)
                   for k, tb in enumerate(TIMEBASES_QUICK)]
+    return steps
+
+
+def fifty_plan():
+    """[(name, [SCPI commands], read the ADCs)] of the 50 ohm steps: for each channel alone at 200 us/div and 10 k
+    points, at every scale first 1 Mohm (`CHn_impedance=OMEG_at=S`), then the switch to 50 ohm (`CHn_impedance=FIFTy
+    _at=S`, the words OOS lays over its setting of that scale); then 1 Mohm at 1 V/div again. A scale the stock system
+    does not take at 50 ohm shows in the step's state."""
+    steps = []
+    for n in (1, 2, 3, 4):
+        steps.append((f"CH{n} fifty", channels_commands((n,)) + [
+            ":TIMebase:MAIN:SCALe 2e-4", ":ACQuire:MDEPth 10k", f":CHANnel{n}:IMPedance OMEG",
+            f":CHANnel{n}:COUPling DC", f":CHANnel{n}:BWLimit OFF", f":CHANnel{n}:OFFSet 0"], False))
+        for v in MC.SCALES:
+            steps += [(f"CH{n} impedance=OMEG at={v}", [f":CHANnel{n}:IMPedance OMEG", f":CHANnel{n}:SCALe {v}"],
+                       False),
+                      (f"CH{n} impedance=FIFTy at={v}", [f":CHANnel{n}:IMPedance FIFTy"], False)]
+        steps.append((f"CH{n} impedance=OMEG", [f":CHANnel{n}:IMPedance OMEG", f":CHANnel{n}:SCALe 1"], False))
     return steps
 
 
@@ -195,6 +215,9 @@ def main():
                     "channels at several time bases and the trigger level at every scale (about 20 minutes more)")
     ap.add_argument("--trigger-only", action="store_true",
                     help="only the trigger level at every scale of each channel (about 6 minutes)")
+    ap.add_argument("--fifty-only", action="store_true",
+                    help="only 50 ohm at every scale of each channel, into mho-fifty-<model>-<date>.txt (about 10 "
+                    "minutes)")
     a = ap.parse_args()
     adb = MC.Adb(f"{a.host}:{a.adb_port}")
     adb.connect()
@@ -212,9 +235,12 @@ def main():
     if a.trigger_only:
         steps, a.extended = plan(a.quick)[:1] + trigger_plan(), True
         minutes = 6
+    elif a.fifty_only:
+        steps, a.extended = plan(a.quick)[:1] + fifty_plan(), True
+        minutes = 10
     else:
         steps = plan(a.quick) + (extended_plan() + trigger_plan() if a.extended else [])
-        minutes = (6 if a.quick else 15) + (20 if a.extended else 0)
+        minutes = (6 if a.quick else 15) + (30 if a.extended else 0)
     queries, keys = (EXTENDED_QUERIES, EXTENDED_KEYS) if a.extended else (STATE_QUERIES, STATE_KEYS)
     if not a.yes:
         ans = input(f"mho-settings.py steps the stock system through {len(steps)} settings over SCPI (time bases, "
@@ -277,9 +303,10 @@ def main():
         MC.restore(scpi, rep, keep, cmds)
         out += [f"{s} {k} {t}: {d}" for k, t, s, d in rep.results]
     out.append(f"took {time.time() - t_start:.0f} s")
-    out += ["", "The part below is for OOS (copy the file to the scope as /oos/mho-settings.txt); please leave it "
+    target = "/oos/mho-fifty.txt" if a.fifty_only else "/oos/mho-settings.txt"
+    out += ["", f"The part below is for OOS (copy the file to the scope as {target}); please leave it "
             "as it is.", *part, "end"]
-    fname = f"mho-settings-{model}-{datetime.datetime.now():%Y%m%d-%H%M%S}.txt"
+    fname = f"{'mho-fifty' if a.fifty_only else 'mho-settings'}-{model}-{datetime.datetime.now():%Y%m%d-%H%M%S}.txt"
     with open(fname, "w") as f:
         f.write("\n".join(out) + "\n")
     print(f"written: {fname} - please attach it to the GitHub issue")

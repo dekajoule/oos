@@ -47,7 +47,7 @@ pub struct Want {
 
 /// One channel on: its number (1 to 4), its scale at the BNC in V/div, the probe's ratio (the frames are volts at the
 /// probe tip), offset at the BNC, AC coupling and bandwidth limit (`vertical::Vertical`), GND coupling (a flat line at
-/// 0 V, the board stays at DC) and 50 ohm (`vertical::fifty`: at the recorded scale only).
+/// 0 V, the board stays at DC) and 50 ohm (`vertical::fifty`: at the scales recorded).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chan {
     pub ch: usize,

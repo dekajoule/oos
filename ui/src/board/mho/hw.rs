@@ -30,6 +30,8 @@ use std::time::Duration;
 /// The unit's snapshot and its recording of the stock settings, as `oos-mho-live` leaves them.
 const SNAPSHOT: &str = "/oos/mho-snapshot.txt";
 const SETTINGS: &str = "/oos/mho-settings.txt";
+/// 50 ohm at every scale, when it was recorded on its own (`tools/mho-settings.py --fifty-only`)
+const FIFTY: &str = "/oos/mho-fifty.txt";
 /// With this file there, the time bases up to 20 us/div record at 4 GSa/s, thinned (`settings::plan_fast`), instead of
 /// at their own rate (`settings::plan`). On an MHO98 (mho-dev-26, issue #491) their own rate held the trigger better
 /// (the edge at the trigger point at every rate, 100 ns/div to 200 us/div), so it is the default.
@@ -347,7 +349,7 @@ fn open(status: &dyn Fn(String)) -> Option<(snapshot::Snapshot, Option<Settings>
             return None;
         }
     };
-    let settings = match std::fs::read_to_string(SETTINGS).ok().map(|t| Settings::parse(&t)) {
+    let mut settings = match std::fs::read_to_string(SETTINGS).ok().map(|t| Settings::parse(&t)) {
         Some(Ok(st)) => Some(st),
         Some(Err(e)) => {
             status(format!("{}: {}; the board stays at the snapshot's setting", SETTINGS, e));
@@ -355,6 +357,13 @@ fn open(status: &dyn Fn(String)) -> Option<(snapshot::Snapshot, Option<Settings>
         }
         None => None,
     };
+    // 50 ohm at every scale, recorded on its own (`mho-settings.py --fifty-only`): its 50 ohm settings join the others
+    if let (Some(st), Some(t)) = (settings.as_mut(), std::fs::read_to_string(FIFTY).ok()) {
+        match Settings::parse(&t) {
+            Ok(f) => st.list.extend(f.list.into_iter().filter(|x| x.name.contains("_impedance=FIFTy"))),
+            Err(e) => status(format!("{}: {}; 50 ohm as {} has it", FIFTY, e, SETTINGS)),
+        }
+    }
     let bar = match Bar1::open_len(acq::WINDOW_USED) {
         Ok(b) => b,
         Err(e) => {
