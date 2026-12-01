@@ -114,6 +114,14 @@ impl Ui {
         }
     }
 
+    /// What the multipurpose knobs move while they move cursors (the cursors on, the menu closed): horizontal cursors
+    /// (true) or vertical ones; None while they serve the menu. The arrows of the knobs show it (`leds`).
+    pub(super) fn cursor_knobs_move_horizontal(&self) -> Option<bool> {
+        let mode = self.m.cursor;
+        (mode != CursorMode::Off && !self.menu_open)
+            .then_some(mode == CursorMode::Volt || (mode == CursorMode::Xy && self.input.cursor_y))
+    }
+
     /// A multipurpose knob with the cursors on and the menu closed: `first` (Multipurpose 1) moves the first cursor,
     /// the other the second, by `steps`; a push switches between vertical and horizontal cursors (Time and Volt, or
     /// the pairs of XY; Track has vertical ones only). False with the cursors off.
@@ -132,7 +140,7 @@ impl Ui {
             return true;
         }
         // vertical cursors move right on a turn clockwise, horizontal ones up (their fraction counts from the top)
-        let horizontal = mode == CursorMode::Volt || (mode == CursorMode::Xy && self.input.cursor_y);
+        let horizontal = self.cursor_knobs_move_horizontal().unwrap_or(false);
         let d = steps as f32 * KNOB_STEP * if horizontal { -1.0 } else { 1.0 };
         let m = &mut self.m;
         let c = match (mode == CursorMode::Xy && self.input.cursor_y, first) {
@@ -156,10 +164,12 @@ mod tests {
         let mut u = crate::ui::testkit::fresh(false, 1);
         assert!(!u.cursor_knob(true, false, 1), "cursors off: the knobs keep their use");
         (u.m.cursor, u.m.cur_a, u.m.cur_b) = (CursorMode::Time, 0.3, 0.7);
+        assert_eq!(u.leds() & 0x33000, (1 << 13) | (1 << 16), "vertical cursors: the left/right arrows");
         assert!(u.cursor_knob(true, false, 5) && u.cursor_knob(false, false, -5));
         assert!((u.m.cur_a - 0.32).abs() < 1e-6 && (u.m.cur_b - 0.68).abs() < 1e-6);
         assert!(u.cursor_knob(false, true, 0));
         assert_eq!(u.m.cursor, CursorMode::Volt);
+        assert_eq!(u.leds() & 0x33000, (1 << 12) | (1 << 17), "horizontal cursors: the up/down arrows");
         u.cursor_knob(true, false, 5);
         assert!((u.m.cur_a - 0.30).abs() < 1e-6, "a horizontal cursor moves up on a turn clockwise");
         (u.m.cursor, u.m.cur_c) = (CursorMode::Xy, 0.5);
