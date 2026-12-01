@@ -609,7 +609,11 @@ ring of the segment's points. The stock system's 0x200 at 10 000 points and 0x80
 units of 32 points; from mho-dev-65 it is the power of two of those units that holds the depth and 384 points more
 (`settings::segment`; 0x400 at 20 000 points, 0x1000 at 80 000 and 100 000). The same short segment cut the left
 part of the 4 GSa/s records of `plan_fast` from 20 000 to 160 000 points (500 ns/div to 5 us/div); **assumed** to
-be fixed with it, not yet verified on hardware. The words are **assumed** to mean on the MHO900 what
+be fixed with it. **Seen on the unit** (the same MHO98, mho-dev-65): with depth Auto the screen filled at +1 ms at
+200 us/div, +3 ms at 100 us/div (80 000 points) and -1.6 ms, the edge at the trigger point; generator 1's 100 kHz
+square at 1 us/div ran across the whole screen without a jump. At 1, 2 and 5 us/div about half the frames had the
+square's falling edge at the trigger point and were dropped: the frames on the other slope with generator 1's square
+described below, not the segment. The words are **assumed** to mean on the MHO900 what
 they mean on the DHO800/DHO900. Frames are volts at the probe tip (the screen's probe ratio).
 
 **Seen on the unit** (hp197's MHO98, mho-dev-21, issue #4): the keys set the board on CH1 (the snapshot was CH2):
