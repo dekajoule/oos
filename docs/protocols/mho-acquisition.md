@@ -613,7 +613,8 @@ be fixed with it. **Seen on the unit** (the same MHO98, mho-dev-65): with depth 
 200 us/div, +3 ms at 100 us/div (80 000 points) and -1.6 ms, the edge at the trigger point; generator 1's 100 kHz
 square at 1 us/div ran across the whole screen without a jump. At 1, 2 and 5 us/div about half the frames had the
 square's falling edge at the trigger point and were dropped: the frames on the other slope with generator 1's square
-described below, not the segment. The words are **assumed** to mean on the MHO900 what
+described below, not the segment. **Seen on the unit** (JimmyPedersen's MHO934, mho-dev-65, issue #248, a video): the
+position turned to both sides kept the trace on the screen. The words are **assumed** to mean on the MHO900 what
 they mean on the DHO800/DHO900. Frames are volts at the probe tip (the screen's probe ratio).
 
 **Seen on the unit** (hp197's MHO98, mho-dev-21, issue #4): the keys set the board on CH1 (the snapshot was CH2):
