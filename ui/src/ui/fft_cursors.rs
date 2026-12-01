@@ -44,7 +44,7 @@ impl Ui {
         let w = self.math_record(k).ok().flatten()?;
         let x = f / w.dt;
         let i = x.floor();
-        if !(0.0..=(w.v.len() - 1) as f64).contains(&x) {
+        if !(0.0..=w.v.len().checked_sub(1)? as f64).contains(&x) {
             return None;
         }
         let a = w.v[i as usize];
@@ -72,10 +72,11 @@ impl Ui {
             Some(v) => format!("{v:.2} dBV"),
             None => "----".into(),
         };
+        // the difference of two levels in dB in either unit; a Vrms level of 0 or less has none
         let delta = |a: Option<f32>, b: Option<f32>| match a.zip(b) {
-            Some((a, b)) if vrms => si(f64::from(b - a), "Vrms"),
-            Some((a, b)) => format!("{:.2} dB", b - a),
-            None => "----".into(),
+            Some((a, b)) if vrms && a > 0.0 && b > 0.0 => format!("{:.2} dB", 20.0 * (b / a).log10()),
+            Some((a, b)) if !vrms => format!("{:.2} dB", b - a),
+            _ => "----".into(),
         };
         let hz = |v: Option<f64>| v.map_or("----".into(), |v| si(v, "Hz"));
         let (fa, fb) = (self.fft_cursor_hz(k, self.m.cur_a), self.fft_cursor_hz(k, self.m.cur_b));
@@ -198,6 +199,12 @@ mod tests {
         (u.m.cur_a, u.m.cur_b) = (0.0, 0.5);
         let v = u.fft_cursor_values(0);
         assert_eq!((v[0].1.as_str(), v[1].1.as_str(), v[2].1.as_str()), ("20.00 dBV", "-20.00 dBV", "-40.00 dB"));
+        // in Vrms the levels read Vrms and their difference dB (review of #746)
+        u.m.fft_put_unit(true);
+        u.m.math_scale = math_scales().iter().position(|&x| (x - 0.1).abs() < 1e-9).unwrap();
+        (u.m.cur_a, u.m.cur_b) = (0.0, 0.875);
+        let v = u.fft_cursor_values(0);
+        assert_eq!((v[0].1.as_str(), v[1].1.as_str(), v[2].1.as_str()), ("800 mVrms", "100.0 mVrms", "-18.06 dB"));
         u.select_workspace_source(WaveId::Ch(0));
         assert_eq!(u.cursor_badge().map(|b| b.0), Some("CH1".into()), "a channel takes the cursors back");
     }
