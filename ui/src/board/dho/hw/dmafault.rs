@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! A C2H read the FPGA does not finish (`seq::DMA_TIMEOUT`, xdma.ko's `c2h_timeout`, 1 s since `oos-fpga-up` sets
-//! it): counted, logged at most every `LOG_PERIOD_US`, and the acquisition goes on. The first one is taken again at
-//! once: the next pass configures anew and its arm starts with the stop sequence. Timeouts in a row wait longer
-//! before the next arm, from 1 s doubling to `BACKOFF_MAX_US`, while the loop still serves requests; a read that
-//! succeeds ends the series. The idea comes from fumingcaps' fork yottabytesolutions/oos (release v0.2.2).
+//! Failed mandatory C2H reads stop capture before it is configured again,
+//! with a bounded STOPPED poll and short service steps (docs/protocols/acquisition-start.md).
+//! The timeout backoff idea comes from fumingcaps' fork yottabytesolutions/oos (release v0.2.2).
+
+use oos_hal::dho::{
+    boot::Clock,
+    bus::{Bus, Grouped},
+    scu, seq,
+};
 
 /// Shortest time between two log lines of timeouts.
 const LOG_PERIOD_US: u64 = 5_000_000;
@@ -19,11 +23,13 @@ fn stall_every() -> Option<u64> {
     *N.get_or_init(|| std::env::var("OOS_DMA_STALL").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
 }
 
-/// Timeouts of the C2H read of the live loop, and the wait before the next arm.
+/// C2H failures and their bounded stop, with the wait before the next capture.
 #[derive(Default)]
 pub(super) struct DmaFault {
-    /// timeouts in a row (none since the last read that succeeded)
+    /// capture/recovery failures in a row (none since the last read that succeeded)
     in_row: u32,
+    /// None: no stop pending; otherwise (polls done, earliest stop attempt in us).
+    stopping: Option<(u8, u64)>,
     /// no arm before this time (the loop's clock, us)
     until_us: u64,
     /// when the last line was logged
@@ -37,10 +43,9 @@ pub(super) struct DmaFault {
 impl DmaFault {
     /// A timeout at `now_us`: the line to log, when one is due (with the timeouts since the last line).
     pub(super) fn timeout(&mut self, now_us: u64, error: &str) -> Option<String> {
-        self.in_row += 1;
+        self.failed(now_us);
         self.unlogged += 1;
         let wait = backoff_us(self.in_row);
-        self.until_us = now_us + wait;
         crate::board::pipe::Counters::add(&crate::board::pipe::counters().dma_timeouts, 1);
         if self.logged_us.is_some_and(|t| now_us.saturating_sub(t) < LOG_PERIOD_US) {
             return None;
@@ -54,6 +59,68 @@ impl DmaFault {
         );
         (self.logged_us, self.unlogged) = (Some(now_us), 0);
         Some(line)
+    }
+
+    /// No capture work while this returns true. STOP requests are serviced by the caller between steps.
+    pub(super) fn service(
+        &mut self,
+        state: &mut seq::State,
+        bar: &mut impl Bus,
+        clock: &mut impl Clock,
+    ) -> (bool, Option<String>) {
+        let now = clock.now_us();
+        let Some((polls, retry)) = self.stopping else {
+            if self.waiting(now) {
+                clock.sleep_us((self.until_us - now).min(20_000));
+            }
+            return (self.waiting(now), None);
+        };
+        if polls == 0 {
+            if now < retry {
+                clock.sleep_us((retry - now).min(20_000));
+                return (true, None);
+            }
+            Self::disarm(state, bar);
+        }
+        let status = bar.rd(0x4034);
+        if status == u32::MAX {
+            self.in_row = self.in_row.saturating_add(1).max(2);
+            self.until_us = now.saturating_add(backoff_us(self.in_row));
+            self.stopping = Some((0, self.until_us));
+            return (
+                true,
+                Some(format!("DMA recovery: link fault (all ones); retry in {} ms", backoff_us(self.in_row) / 1000)),
+            );
+        }
+        // The start sequence also goes on after ten polls. A readable status without STOPPED must not
+        // prevent reconfiguration forever (record-play.md's compression/TX-length stall).
+        if status & scu::status::STOPPED != 0 || polls + 1 >= 10 {
+            self.stopping = None;
+            let line = (status & scu::status::STOPPED == 0)
+                .then(|| "DMA recovery: STOPPED absent after ten polls; reconfigure".into());
+            if self.waiting(now) {
+                clock.sleep_us((self.until_us - now).min(20_000));
+            }
+            return (self.waiting(now), line);
+        }
+        self.stopping = Some((polls + 1, 0));
+        clock.sleep_us(20_000);
+        (true, None)
+    }
+
+    /// The recovery's only disarm owner, shared by its initial stop and its retries.
+    fn disarm(state: &mut seq::State, bar: &mut impl Bus) {
+        let mut writes = Vec::new();
+        scu::stop_sequence(&mut writes, &mut state.sh);
+        Grouped(bar).apply(&writes);
+        bar.settle();
+    }
+
+    /// A transfer failed without a timeout: stop too, without counting a driver timeout.
+    pub(super) fn failed(&mut self, now_us: u64) {
+        self.in_row = self.in_row.saturating_add(1);
+        self.until_us = now_us.saturating_add(backoff_us(self.in_row));
+        self.stopping = Some((0, 0));
     }
 
     /// Whether the read of the batch about to be armed is made to stall (`stall_every`).
@@ -75,7 +142,7 @@ impl DmaFault {
     }
 }
 
-/// The wait before the next arm after the `n`th timeout in a row: none after the first.
+/// The wait before the next arm after the `n`th failure in a row: none after the first.
 fn backoff_us(n: u32) -> u64 {
     match n {
         0 | 1 => 0,

@@ -23,10 +23,6 @@ if [ -n "${OOS_UNIT:-}" ]; then
 	for f in "$unit"/*.conf; do
 		[ -f "$f" ] && cp "$f" "$stage/etc-oos/"
 	done
-	# a fixed `eth.mac` of the unit goes into the DTB as the GMAC's address at probe (unit-hook-dtb.sh): resolved by
-	# oos-mac itself, so `cid` and `vendor` (known only on the scope) give nothing here
-	mac=$(OOS_CONF_FILES="$unit/system.conf" OOS_CID_FILE=/nonexistent sh "$root/rootfs/initramfs/bin/oos-mac" 2>/dev/null)
-	[ -n "$mac" ] && echo "$mac" > "$stage/dtb.mac"
 fi
 [ -f "$k/$OOS_KERNEL_DTB" ] || { echo "no $k/$OOS_KERNEL_DTB: run kernel/build-base.sh again" >&2; exit 1; }
 # built from rootfs/deps.lock (docs/fork/deps.md): again when missing, or when the deps.lock lines or the build script
@@ -37,4 +33,3 @@ if dep_stale "$o/nft" "$root/rootfs/build-nft.sh" libmnl libnftnl nftables; then
 if dep_stale "$o/dropbearmulti" "$root/rootfs/build-dropbear.sh" dropbear; then "$root/rootfs/build-dropbear.sh"; fi
 if dep_stale "$o/sftp-server" "$root/rootfs/build-sftp-server.sh" openssh; then "$root/rootfs/build-sftp-server.sh"; fi
 cp "$here/unit-hook-image.sh" "$stage/image.sh"
-cp "$here/unit-hook-dtb.sh" "$stage/dtb.sh"

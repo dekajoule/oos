@@ -110,6 +110,29 @@ set_stop(0)
 (`scu::stop_sequence`, 17 writes plus the poll, see `record-play.md` 1.4). `set_stop` clears 0x4004 bit2 (play-last), so an arm after a
 read-out starts clean.
 
+### Recovery after a failed C2H read
+
+After a failed mandatory analog read, raw replay, STOP read, roll/scan read or segment read, the acquisition worker
+stops before configuring or reading again. Roll/scan first applies `roll::stop` to leave streaming mode. Recovery
+applies the existing 17-write stop sequence without its preceding poll, then checks 0x4034 bit13 at most ten times,
+in service steps of at most 20 ms. As in the start sequence, a readable status without STOPPED after ten polls permits
+reconfiguration. An all-ones status is a link fault: it backs off and retries the stop instead. Repeated transfer
+failures also back off from 1 s up to 30 s. A successful mandatory read ends that series.
+
+Optional LA, live-compression and deep-window raw re-reads report failures and retain the analog batch. LA reads stop
+after three consecutive failures until the next configuration. Timeout failures still count in `dma timeouts`.
+A segment read failure retains completed segment readings, timestamps from successful plays in the failing batch
+and the last shown record. A failed STOP replay abandons its pending view and ring record so reconfiguration and
+RUN can resume after recovery. A republished STOP view cannot block the hold path without a retained replay record.
+A failed segment generation stays Done despite a stale RUN poll; abandoned read requests are cleared. Only a new
+recording generation may start another capture. If RUN advances during the failing transfer, recovery retires only
+the abandoned generation and keeps that newer request pending.
+
+Calibration and generator changes wait during recovery and backoff: calibration owns the FPGA and AFEs, and a
+generator change disarms capture and aborts segments. Measurement side jobs and configuration wait too. STOP requests
+are acknowledged while other capture requests stay pending. This recovery policy is **not yet verified on hardware**;
+the stop writes and status bit are the behaviours described above, and host tests use an injected clock and bus faults.
+
 ### SINGLE / STOP
 
 - SINGLE = RUN with type 3 and n = 1; register-wise identical to a type-2 arm with cnt = 1. After the first successful
@@ -312,6 +335,18 @@ A-D only use 0x1000, 0x4004, 0x4008, 0x400c, 0x4010-0x4018, 0x4068, 0x406c, 0x40
   6137..6206 of every frame (pre-trigger 6250); the 775 000-byte read took 8.6 ms.
 - So one batch costs ~10 ms plus the time the triggers need: about 800 records/s with the probe-comp signal instead
   of ~30 with single frames. `frames` is capped by `max_frames` = 7 340 032 / segment size.
+
+## Frame grants when arming ahead
+
+The acquisition follows ADR 0081: a long batch arms at most the deposit workers' grant, with the existing minimum
+of five frames for the validity checks. An already armed batch keeps its count through the wait and read-out.
+Its successor starts from the uncapped batch plan for the configured settings and refreshes the workers' grant
+immediately before prearm. Both a larger and a smaller grant therefore reach the next arm, without changing the
+count or decoding settings of the batch just read. STOP disarms the successor; RUN and changed settings plan anew.
+
+This fixes grant adaptation within ADR 0081's rule; it introduces no new hardware operation. Verified on the host
+against the simulated unit (ADR 0053), including the frame count written to 0x4018 and the read-out range. This fix
+is not yet verified on hardware.
 
 ## Write spacing of the batch sequences
 

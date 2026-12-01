@@ -65,8 +65,7 @@ mod reference_search_navigation_tests {
 }
 
 /// The panes Split puts under the plot, by their place in `model::PANES`.
-pub(super) const PANE_SPECTRUM: usize = 1;
-pub(super) const PANE_RESULTS: usize = 2;
+pub(super) use crate::model::{PANE_RESULTS, PANE_SPECTRUM};
 pub(super) const PANE_EVENTS: usize = 3;
 pub(super) const PANE_TREND: usize = 4;
 /// what a protocol module makes of its packets (`busview.rs`)

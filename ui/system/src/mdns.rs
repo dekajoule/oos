@@ -895,18 +895,8 @@ mod tests {
         assert_eq!(status().state, State::Running, "{:?}", status());
         let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let (a, _) = ifs[0].v4.expect("an IPv4 address");
-        let ia = libc::in_addr { s_addr: u32::from(a).to_be() };
-        use std::os::fd::AsRawFd;
-        // SAFETY: a pointer to an in_addr of the size given
-        unsafe {
-            libc::setsockopt(
-                s.as_raw_fd(),
-                libc::IPPROTO_IP,
-                libc::IP_MULTICAST_IF,
-                &ia as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::in_addr>() as libc::socklen_t,
-            )
-        };
+        crate::system::set_socket_option(&s, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, i32::from_ne_bytes(a.octets()))
+            .unwrap();
         s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
         s.send_to(&query(0x1234, &[(&[&name, "local"], T_A, false)]), (GROUP4, PORT)).unwrap();
         let mut buf = [0u8; 1500];

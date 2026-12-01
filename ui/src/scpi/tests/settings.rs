@@ -289,7 +289,13 @@ fn display_type_persistence_brightness_and_grid() {
 fn frozen_math_scpi_preserves_reference_ids_expression_parser_and_cycles() {
     let (mut scpi, mut ui, canvas) = reference_session();
     ui.commit_waveform_traces_at(
-        vec![crate::store::WaveTrace { v: vec![0.0, 1.0, 0.0, 1.0], dt: 1e-9, t0: 2e-6, label: "math R2".into() }],
+        vec![crate::store::WaveTrace {
+            envelope: false,
+            v: vec![0.0, 1.0, 0.0, 1.0],
+            dt: 1e-9,
+            t0: 2e-6,
+            label: "math R2".into(),
+        }],
         "R2",
         1,
     )

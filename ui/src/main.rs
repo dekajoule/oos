@@ -634,10 +634,17 @@ fn resume_setup_storage(closed: bool, has_data: bool, reopen: impl FnOnce() -> R
 #[cfg(target_os = "linux")]
 const POWER_WAIT_MS: u64 = 3000;
 
+/// The spectrum thread is opt-in until it has been verified on hardware (ADR 0010).
+#[cfg(any(target_os = "linux", test))]
+const ANALYSIS_BACKGROUND: sysconf::Flag = sysconf::Flag { key: "analysis.background", env: None, on: "on" };
+
 #[cfg(target_os = "linux")]
 fn device_main(mut ui: Ui, args: &[String]) {
     use board::Board;
     ui.measure_in_background();
+    if ANALYSIS_BACKGROUND.get() {
+        ui.analysis_in_background();
+    }
     let mut disp = open_display(&mut ui);
     let mut inp = input::Inputs::open(args);
     // "app UI loaded", sent once at the end of the start-up (board.md section 4)
@@ -755,6 +762,8 @@ struct Device {
     scope: bool,
     eth_t: Option<std::time::Instant>,
     eth_t0: std::time::Instant,
+    /// name servers from router advertisements, on the scope with `net.ipv6 = on` (rdnss.rs)
+    rdnss: Option<oos_system::rdnss::Listener>,
     net_t: Option<std::time::Instant>,
     led_t: std::time::Instant,
     led_mask: u32,
@@ -883,6 +892,13 @@ impl Device {
             scope,
             eth_t,
             eth_t0,
+            rdnss: (scope && net6::enabled())
+                .then(|| {
+                    oos_system::rdnss::Listener::open(oos_system::rdnss::RESOLV, oos_system::rdnss::LEASE)
+                        .map_err(|e| eprintln!("oos-ui: RDNSS: {}", e))
+                        .ok()
+                })
+                .flatten(),
             net_t,
             led_t,
             led_mask,
@@ -1384,6 +1400,9 @@ impl Device {
         if self.eth_t.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             self.eth_t = Some(Instant::now());
             eth_watch(&mut self.ui, self.eth_t0.elapsed().as_secs_f64());
+            if let Some(r) = &mut self.rdnss {
+                r.poll(self.eth_t0.elapsed().as_secs_f64());
+            }
         }
         self.fps_n += 1;
         if self.fps_t.elapsed().as_secs_f64() >= 1.0 {
@@ -1595,6 +1614,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&ram).unwrap(), expected);
         assert_eq!(std::fs::read_to_string(&card).unwrap(), expected);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn spectrum_background_is_opt_in() {
+        ANALYSIS_BACKGROUND.check_both_files();
+        assert!(!ANALYSIS_BACKGROUND.of(None, ""));
+        assert!(!ANALYSIS_BACKGROUND.of(None, "analysis.background = off"));
+        assert!(ANALYSIS_BACKGROUND.of(None, "analysis.background = on"));
     }
 
     /// eth0 with the fallback address it took before the hand-set one (seen on a DHO924S, 2026-11-16): both the top

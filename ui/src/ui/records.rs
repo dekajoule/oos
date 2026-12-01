@@ -100,9 +100,10 @@ impl Ui {
         &self.azr.page.readings
     }
 
-    /// Records read by the UI beyond what the model shows the board (`Shared::needs_raw`): the protocol watch and XY.
+    /// UI readers beyond what the model shows the board (`Shared::needs_raw`): protocol watch, XY and a spectrum
+    /// shown live.
     pub(super) fn needs_raw(&self) -> bool {
-        self.azr.watch || self.xy
+        self.azr.watch || self.xy || self.m.spectrum_needs_every_raw()
     }
 
     /// A STOP that waits for the hardware's final frame: a plain STOP (not the end of Single or segments, not a mask
@@ -428,6 +429,7 @@ impl Ui {
             la: None,
             pairs: false,
             peak: false,
+            input: Default::default(),
         }
     }
 
@@ -500,7 +502,7 @@ impl Ui {
         rec: &Record,
         c: usize,
     ) -> Option<(std::sync::Arc<crate::board::Frame>, usize, usize)> {
-        let r = rec.raw.as_ref().filter(|_| self.m.acq != AcqMode::HiRes)?;
+        let r = rec.raw.as_ref().filter(|_| rec.input != crate::wave::SampleKind::HiRes)?;
         (r.i1 <= r.frame.ch[c].len() && r.i1 - r.i0 > rec.ch[c].len()).then(|| (r.frame.clone(), r.i0, r.i1))
     }
 
@@ -508,7 +510,7 @@ impl Ui {
     /// than the screen record (conditioned like the record), else the screen record.
     pub(super) fn meas_slice<'a>(&self, rec: &'a Record, c: usize) -> (&'a [f32], f64) {
         // high res: the screen record is the mean of those samples, the measurements follow it
-        if let Some(r) = rec.raw.as_ref().filter(|_| self.m.acq != AcqMode::HiRes) {
+        if let Some(r) = rec.raw.as_ref().filter(|_| rec.input != crate::wave::SampleKind::HiRes) {
             if self.meas_frame(rec, c).is_some() {
                 return (&r.frame.ch[c][r.i0..r.i1], r.frame.dt);
             }

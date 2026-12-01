@@ -81,8 +81,8 @@ impl Request {
 
 impl<P: port::Port> Loop<P> {
     /// The configuration on a change of the settings or of roll and scan asked for in `req`: nothing armed, no
-    /// segments recorded, no stream, then the configuration's steps with their front-end steps; the batch part's LA
-    /// failures, the core trim's wait and the hardware average start over. False when it failed: the pass ends there
+    /// segments recorded, no stream, then the configuration's steps with their front-end steps; the core trim's wait
+    /// and the hardware average start over. False when it failed: the pass ends there
     /// and the next one tries again.
     pub(super) fn configure(&mut self, req: &Request) -> bool {
         use oos_hal::dho::boot::Clock;
@@ -108,10 +108,10 @@ impl<P: port::Port> Loop<P> {
                         self.clock.sleep_us(500000);
                         return false;
                     }
-                    self.batch.la_fails = 0;
                     status(format!("configured: mask {:#x}, {} Sa/s, {} points", want.mask, p.rate, p.memsel));
                     self.config.current = Some((want.clone(), p));
                     self.config.configs += 1;
+                    self.batch.la_fails = 0;
                     // core offsets of the ADC mode (opt-in): once this configuration has stood for TRIM_HOLD; a new
                     // configuration replaces the wait
                     self.trim.configured(self.state.mode, want.mask, &mut self.clock);

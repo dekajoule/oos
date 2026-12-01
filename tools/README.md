@@ -45,14 +45,13 @@ takes the family as `--board`, by default the one whose models match the scope's
 | `ratchet_numbers.py` | no (a library) | the file of numbers that only go down of `scpi-coverage.py`, `code-metrics.py` and `layers.py`, `<count> <key>` per line: reads it, compares the counts (`--enforce`: one above, below, new or unknown fails) and writes those that went down (`--lower`) (ADR 0037) |
 | `stress-tests.sh [ROUNDS]` | no | the tests of all four crates again and again next to busy processes; names every test that failed in a round: the test that depends on the speed of the computer (ADR 0020); the weekly run uses it |
 | `code-size.py [BASE] [TREE]` | no | the lines of code of the four crates, without tests, comments and empty lines; with two trees the difference as a table, which CI puts into the summary of the `compare` job |
-| `tests/` | no | the tests of the Python host tools, run by `check.sh test` |
+| `tests/` | no | the tests of the Python host tools and start-up scripts, including the opt-in kexec warm restart and the DHCP DNS lease lifecycle with fake network commands, run by `check.sh test` |
 | `oosclient.py` | no (a library) | the SCPI transport of `device-test.py`, `scpi_validate.py` and `sim_validate.py`: lines and definite blocks, read exactly |
 | `fw-sim.sh` | no; Docker | oos-firewall (an explicit list, none: this network only, the IPv4 and IPv6 prefixes on the link), `udhcpc.script` and `oos-net6` in an arm64 container with the image's busybox and nft; `oos-net6` and `oos-net6 off` on the interfaces of a second one (IPv6 on, and off on all but lo) |
 | `ssh-sim.sh` | no; Docker | `/bin/oos-ssh` and Dropbear in an arm64 container: password, key, scp, sftp and the guards |
 | `usb-sim.sh` | no; Docker, QEMU | `/bin/oos-usb` in a virtual machine with simulated disks, pulled while mounted |
 | `wlan-sim.sh` | no; Docker, QEMU | the WLAN path in a virtual machine with simulated radios and access points |
 | `gel-sim.sh [do_update.sh]` | no; Docker | the USB install file through the steps of the stock update, on a file laid out like a stock card; the file's name, the stock partition table and the places of boot, recovery and backup are those of the family `OOS_BOARD` (its `etc/oos-board`) |
-| `unit-dtb-check.sh` | no; Docker | the DTB step of a unit profile (`eth.mac` as `local-mac-address`, [models.md 4.2](../docs/models.md)) |
 | `image-manifest.py IMAGE DTB INITRAMFS` | no | what an image build put into the image, one line per file, to compare two builds; the DTB is `boot/out/<OOS_IMAGE_NAME>.dtb` of the family |
 | `deps-check.sh` | no; network | the pinned sources of `rootfs/deps.lock` against their upstream release listings |
 | `release-sources.sh list / check TAG` | no | the source files a release carries next to its image, from `rootfs/deps.lock` and `kernel/base.sha256`; `check` compares a release on GitHub with the list ([THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md)) |

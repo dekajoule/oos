@@ -270,6 +270,7 @@ mod acquisition_source_tests {
         ui.m.cat.clear();
         for i in 0..2 {
             ui.refs[i] = Some(RefWave {
+                input: Default::default(),
                 src: 0,
                 color: i,
                 label: format!("R{}", i + 1),
@@ -372,7 +373,13 @@ mod acquisition_source_tests {
         assert_eq!((ui.m.run, ui.m.status, ui.m.trigger_wave(), ui.record_mode()), before);
         ui.select_workspace_source(WaveId::Ref(0));
         assert_eq!((ui.m.run, ui.m.status, ui.m.trigger_wave(), ui.record_mode()), before);
-        let trace = crate::store::WaveTrace { t0: 0., dt: 1e-9, v: vec![0., 1., 0., 1.], label: "overlay".into() };
+        let trace = crate::store::WaveTrace {
+            envelope: false,
+            t0: 0.,
+            dt: 1e-9,
+            v: vec![0., 1., 0., 1.],
+            label: "overlay".into(),
+        };
         ui.commit_waveform_traces_at(vec![trace], "overlay", 2).unwrap();
         assert_eq!((ui.m.run, ui.m.status, ui.m.trigger_wave(), ui.record_mode()), before);
         assert!(ui.m.ch[0].on);
