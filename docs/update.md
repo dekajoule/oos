@@ -342,7 +342,8 @@ ceiling below the failed size. `--no-kexec` skips the protective trial and is no
 ## Staged handoff
 
 Host-tested only, not yet verified on hardware. A new image publishes its receiver's built-in keys in
-`etc/oos-staged-keys` (`oos-update staged-keys` during the image build). The packer advertises `handoff slot-v1` and
+`etc/oos-staged-keys` (`oos-update staged-keys` during the image build; release images are built the same way, by
+`boot/build-dev-image.sh` in `.github/workflows/image.yml`). The packer advertises `handoff slot-v1` and
 `staged-key <public key>` in the signed header only when that image trusts the signing key. Older images, and a
 key transition the receiver cannot verify independently, keep the legacy package handoff (with the warning above
 the payload ceiling).

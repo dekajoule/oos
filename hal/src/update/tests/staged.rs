@@ -42,6 +42,8 @@ fn stage_receive_warm_trial_and_rollback_use_the_original_recovery() {
     assert!(f.st().staged.is_some() && f.st().slot_owned);
     assert_eq!(f.st().kexec_payload, Some(start.kernel.len() + start.initrd.len()));
     assert!(report.lines.iter().any(|l| l.contains("payload")));
+    // the report says that staging takes the rollback slot (here it held no rollback image yet)
+    assert!(report.lines.iter().any(|l| l.starts_with("staging ") && l.contains("rollback")), "{:?}", report.lines);
     assert!(start.initrd.windows(header(&package).len()).any(|w| w == header(&package)));
     assert!(!start.initrd.windows(package.len()).any(|w| w == package));
     assert!(!start.initrd.windows(kexec::PACKAGE.len()).any(|w| w == kexec::PACKAGE.as_bytes()));

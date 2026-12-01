@@ -531,6 +531,18 @@ pub fn kexec_stage(
     if let Some(w) = kexec::budget::judge(payload, from_slot)? {
         r.say(w);
     }
+    if from_slot {
+        // staging takes the rollback slot before the jump: a failed load or a hang leaves no older image to go back to
+        let st = State::load(state_path).map_err(io("reading the update state"))?;
+        r.say(match &st.previous {
+            Some(e) => format!(
+                "staging gives up the rollback image (build {}): until build {} is confirmed there is none",
+                short(&e.build),
+                short(&staged.build)
+            ),
+            None => "staging uses the rollback slot, which holds no rollback image".to_string(),
+        });
+    }
     if !opt.execute {
         r.say(format!(
             "start build {} by kexec; it installs itself once it runs (dry run: --execute)",
