@@ -593,4 +593,36 @@ mod tests {
         divisor.v = vec![1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0].into();
         assert_eq!(ui.math_record(1).err(), reason);
     }
+
+    /// The FFT's unit: dBV puts +20 dBV on the top line at 10 dB/div; Vrms starts over at the source's V/div with 0 Vrms
+    /// on the bottom line, and back again. Setting the unit it has changes nothing (a setup's scale stays).
+    #[test]
+    fn the_fft_unit_starts_its_vertical_scale_over() {
+        let mut ui = refs();
+        (ui.m.math, ui.m.math_a) = (MathOp::Fft, MATH_REF_BASE);
+        assert_eq!(Ui::fft_vertical(&ui.m.math_ch(0)), (10.0, -20.0, "dBV"));
+        ui.m.math_offset = 1.5;
+        ui.m.fft_put_unit(true);
+        let (step, centre, unit) = Ui::fft_vertical(&ui.m.math_ch(0));
+        assert!(ui.m.math_offset == 0.0 && (step - 1.0).abs() < 1e-6 && (centre - 4.0).abs() < 1e-5 && unit == "Vrms");
+        ui.m.math_scale = 5;
+        ui.m.fft_put_unit(true);
+        assert_eq!(ui.m.math_scale, 5);
+        ui.m.fft_put_unit(false);
+        assert_eq!((ui.m.math_scale, ui.m.fft_vrms), (3, false));
+    }
+
+    /// The FFT labels the axes of a window of its own always, and of a shared one while its menu is open.
+    #[test]
+    fn an_fft_gives_the_axes_in_its_own_window_or_with_its_menu_open() {
+        let mut ui = refs();
+        (ui.m.math, ui.m.math_a) = (MathOp::Fft, MATH_REF_BASE);
+        assert_eq!(ui.fft_axis(), Some(0), "no channel in the window");
+        ui.m.ch[0].on = true;
+        assert_eq!(ui.fft_axis(), None, "a channel shares the window");
+        ui.open_menu(MenuId::Math);
+        assert_eq!(ui.fft_axis(), Some(0), "the FFT's menu is open");
+        ui.m.math = MathOp::Sub;
+        assert_eq!(ui.fft_axis(), None, "not an FFT");
+    }
 }

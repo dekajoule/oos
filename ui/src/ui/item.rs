@@ -76,6 +76,7 @@ pub(super) enum Item {
     MathScale,
     MathOffset,
     FftWin,
+    FftUnit,
     FftCenter,
     FftSpan,
     MathFc,

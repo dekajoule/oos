@@ -653,9 +653,9 @@ Statistics count accepted observations. A stopped reference can have a valid cur
 | --- | --- |
 | `:MATH<n>:DISPlay[?]`, `:OPERator[?]` | Enable/disable and select an implemented Math operator. |
 | `:MATH<n>:SOURce1[?]`, `:SOURce2[?]` | CH/ref/earlier-Math identity, preserving native physical timing. |
-| `:MATH<n>:SCALe[?]`, `:OFFSet[?]` | Math display scale and offset. FFT scale uses its dB ladder. |
+| `:MATH<n>:SCALe[?]`, `:OFFSet[?]` | Math display scale and offset. An FFT's scale is in dB/div on its dB ladder in `DB`, in V/div on the volt ladder in `VRMS` (`:FFT:UNIT`). |
 | `:MATH<n>:EXPRession[?]` | Root formula parser, including loaded reference names such as `R1 - R2`. |
-| `:MATH<n>:FFT:SOURce[?]`, `:SCALe[?]` | FFT input and dB display scale; the window is below. |
+| `:MATH<n>:FFT:SOURce[?]`, `:SCALe[?]` | FFT input and display scale, in the steps of the unit (`:FFT:UNIT`, below): dB/div, or Vrms per division; the window is below. |
 | `:MATH<n>:FFT:HSCale[?]`, `:HCENter[?]` | The band the FFT shows: span and centre in Hz, or start and stop with the next row. A span keeps the centre, moved only as far as the band needs; a centre keeps itself and narrows the span; a start stays at least 10 Hz under the stop, a stop 10 Hz over the start. The band stays within 0 and 625 MHz, and a value outside is clamped without an error, as on the stock firmware of a DHO804 (verified on the unit). Until one is set the FFT shows 0 to half the sample rate and the queries answer that band (9.9E37 before the FFT has a record); a band once set stays when the time base changes. |
 | `:MATH<n>:FFT:FREQuency:STARt[?]`, `:END[?]` | The same band by its start and stop in Hz (row above). |
 | `:MATH<n>:FILTer:TYPE[?]`, `:W1[?]`, `:W2[?]` | Supported low/high/band-pass/stop filter and valid corner frequencies. |
@@ -682,6 +682,7 @@ command does not take is refused with `-224`.
 <!-- settings:math:begin -->
 | Command | Takes | Setup key | Math menu | What it does |
 | --- | --- | --- | --- | --- |
+| `:MATH<n>:FFT:UNIT[?]` | `DB`, `VRMS` | `fft_unit` | Unit | The FFT's vertical unit: dBV (1 Vrms is 0 dBV, the scale in dB/div) or Vrms (linear, the scale in V/div, 0 Vrms on the bottom line). A new unit starts the FFT's scale and offset over: 10 dB/div with +20 dBV on top, or the source's V/div. |
 | `:MATH<n>:FFT:WINDow[?]` | `RECTangle`, `HANNing`, `HAMMing`, `BLACkman`, `FLATtop` | `fft_win` | Window | The window the FFT multiplies the record with before the transform. |
 | none | set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below) | `math_bw` | Bandwidth | The width of the band of the band-pass and band-stop filters. The menu steps 1-2-5 in periods. |
 | none | set through `:MATH<n>:FFT:HCENter`, `:HSCale`, `:FREQuency:STARt` and `:END`, each of which moves the others (below) | `fft_center` | Centre | The frequency at the middle of the FFT's screen, while a span is set. The menu steps 1-2-5. |

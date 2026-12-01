@@ -25,6 +25,7 @@ impl Model {
                 win: self.fft_win,
                 center: self.fft_center,
                 span: self.fft_span,
+                vrms: self.fft_vrms,
             }
         } else {
             self.maths[k]
@@ -54,6 +55,33 @@ impl Model {
             self.math_offset,
             self.fft_win,
         ) = (c.op, c.a, c.b, c.scale, c.fc, c.bw, c.offset, c.win);
-        (self.fft_center, self.fft_span) = (c.center, c.span);
+        (self.fft_center, self.fft_span, self.fft_vrms) = (c.center, c.span, c.vrms);
+    }
+
+    /// Sets the selected math channel's FFT unit (Vrms or dBV). A change on an FFT starts the vertical scale over in
+    /// the new unit, as a new unit's steps are others: 10 dB/div at +20 dBV on top, or the source's V/div with 0 Vrms
+    /// on the bottom line. A setup writes the unit before `math_scale` and `math_offset`, so it keeps its own.
+    pub fn fft_put_unit(&mut self, vrms: bool) {
+        if vrms == self.fft_vrms {
+            return;
+        }
+        self.fft_vrms = vrms;
+        if self.math != MathOp::Fft {
+            return;
+        }
+        self.math_offset = 0.0;
+        self.math_scale = if vrms {
+            let vpd = self.ch.get(self.math_a).map_or(1.0, |c| c.volts_per_div() as f64);
+            let steps = crate::math::math_scales();
+            let mut best = 0;
+            for (i, s) in steps.iter().enumerate() {
+                if (s.ln() - vpd.ln()).abs() < (steps[best].ln() - vpd.ln()).abs() {
+                    best = i;
+                }
+            }
+            best
+        } else {
+            crate::math::MathCh::default().scale
+        };
     }
 }

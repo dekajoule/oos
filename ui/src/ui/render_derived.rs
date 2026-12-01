@@ -329,16 +329,28 @@ impl Ui {
         cv.text_in(&f.s, r, 1, &txt, col);
     }
 
+    /// The vertical scale of FFT `c`: (unit per division, the value on the centre line, the unit). dBV: +20 dBV on the
+    /// top line, moved by the offset (divisions); Vrms: 0 Vrms on the bottom line, moved the same way.
+    pub(super) fn fft_vertical(c: &MathCh) -> (f32, f32, &'static str) {
+        let step = c.scale_value() as f32;
+        if c.vrms {
+            (step, (VDIV * 0.5 + c.offset) * step, "Vrms")
+        } else {
+            (step, 20.0 + c.offset * step - VDIV * 0.5 * step, "dBV")
+        }
+    }
+
     pub(super) fn math_scale_text(&self) -> String {
         Self::math_scale_text_of(&self.m.math_ch(self.m.math_sel))
     }
 
     fn math_scale_text_of(c: &MathCh) -> String {
-        if c.op == MathOp::Fft {
-            format!("{} dB", FFT_DB[c.scale.min(FFT_DB.len() - 1)])
+        if c.scale_in_db() {
+            format!("{} dB", c.scale_value())
+        } else if c.op == MathOp::Fft {
+            si_short(c.scale_value(), "Vrms")
         } else {
-            let sc = math_scales();
-            si_short(sc[c.scale.min(sc.len() - 1)], c.op.unit())
+            si_short(c.scale_value(), c.op.unit())
         }
     }
 
@@ -441,10 +453,9 @@ impl Ui {
                 cv.no_clip();
                 return None;
             }
-            let dbdiv = FFT_DB[c.scale.min(FFT_DB.len() - 1)];
-            // top of the grid = +20 dBV (moved by the offset), x: the band (0 .. fs/2 while the span is 0) over the
+            // the vertical scale of its unit (`fft_vertical`), x: the band (0 .. fs/2 while the span is 0) over the
             // full width
-            let top = 20.0 + c.offset * dbdiv;
+            let (step, centre, unit) = Self::fft_vertical(&c);
             let n = db.len();
             let (lo, hi) = c.fft_band(df * (n - 1) as f64);
             let span = hi - lo;
@@ -473,7 +484,8 @@ impl Ui {
                     }
                 };
                 let (zoom, center) = self.zoom_vertical_transform(self.plot.area);
-                let d = VDIV * 0.5 - (top - v) / dbdiv;
+                let v = if c.vrms { 10f32.powf(v / 20.0) } else { v };
+                let d = (v - centre) / step;
                 let y = (cy - (d - center) * zoom * ppy).round() as i32;
                 let x = self.plot.area.x + px;
                 if let Some((x0, y0)) = prev {
@@ -482,12 +494,13 @@ impl Ui {
                 prev = Some((x, y));
             }
             let centre = if c.span > 0.0 { format!("  centre {}", si_short(c.center, "Hz")) } else { String::new() };
+            let per_div = if c.vrms { si_short(f64::from(step), unit) } else { format!("{step} dB") };
             format!(
-                "M{} FFT {} {}  {} dB/div  {}/div{}",
+                "M{} FFT {} {}  {}/div  {}/div{}",
                 k + 1,
                 src_name(c.a),
                 c.win.name(),
-                dbdiv,
+                per_div,
                 si_short(span / HDIV as f64, "Hz"),
                 centre
             )

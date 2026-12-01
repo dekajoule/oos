@@ -231,6 +231,26 @@ fn the_fft_band_moves_as_on_the_stock() {
     assert_eq!(line(&mut s, &mut ui, &cv, ":MATH1:FFT:HSC?").parse::<f64>().ok(), Some(10.0));
 }
 
+/// `:MATH<n>:FFT:UNIT` as on the stock firmware (DB or VRMS, DB by default); `:FFT:SCALe` is in the unit's steps,
+/// and a new unit starts the scale over (10 dB/div, or the source's V/div).
+#[test]
+fn the_fft_unit_switches_the_scale_between_db_and_vrms() {
+    let (mut s, mut ui, cv) = session();
+    let num = |x: String| x.parse::<f64>().unwrap();
+    line(&mut s, &mut ui, &cv, "*CLS;:MATH1:FFT:SOUR CHAN1");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":MATH1:FFT:UNIT?"), "DB");
+    assert_eq!(num(line(&mut s, &mut ui, &cv, ":MATH1:FFT:SCAL?")), 10.0);
+    line(&mut s, &mut ui, &cv, ":MATH1:FFT:UNIT VRMS");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":MATH1:FFT:UNIT?"), "VRMS");
+    let vpd = num(line(&mut s, &mut ui, &cv, ":CHAN1:SCAL?"));
+    assert!((num(line(&mut s, &mut ui, &cv, ":MATH1:FFT:SCAL?")) - vpd).abs() < 1e-9 * vpd.max(1.0));
+    line(&mut s, &mut ui, &cv, ":MATH1:FFT:SCAL 0.2");
+    assert!((num(line(&mut s, &mut ui, &cv, ":MATH1:SCAL?")) - 0.2).abs() < 1e-9);
+    line(&mut s, &mut ui, &cv, ":MATH1:FFT:UNIT DB");
+    assert_eq!(num(line(&mut s, &mut ui, &cv, ":MATH1:FFT:SCAL?")), 10.0);
+    assert!(line(&mut s, &mut ui, &cv, ":SYST:ERR?").starts_with("0,"));
+}
+
 #[test]
 fn a_math_trace_sets_operator_scale_fft_and_filter() {
     let (mut s, mut ui, cv) = session();

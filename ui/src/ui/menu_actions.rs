@@ -604,7 +604,7 @@ impl Ui {
                 }
             }
             Item::MathScale => {
-                let n = if m.math == MathOp::Fft { FFT_DB.len() } else { math_scales().len() };
+                let n = if m.math_ch(m.math_sel).scale_in_db() { FFT_DB.len() } else { math_scales().len() };
                 m.math_scale = step_index(m.math_scale, n, d);
             }
             Item::MathOffset => m.math_offset += d as f32 * 0.1,

@@ -151,6 +151,13 @@ fn set_numbered(m: &mut Model, k: &str, v: &str, r: &dyn Registries) -> Result<b
                 "win" => c.win = p_enum(v, &WINDOWS)?,
                 "center" => c.fft_put_center(p_f64(v)?),
                 "span" => c.fft_put_span(p_f64(v)?),
+                "unit" => {
+                    c.vrms = match v {
+                        "dBV" => false,
+                        "Vrms" => true,
+                        _ => return Err("unit: dBV or Vrms".into()),
+                    }
+                }
                 "lin" => {
                     let (a, b) = v.split_once(' ').ok_or("lin: two numbers")?;
                     c.lin = (p_f32(a)?, p_f32(b)?);
