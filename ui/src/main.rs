@@ -202,7 +202,7 @@ fn main() {
     }
     #[cfg(target_os = "linux")]
     {
-        device_main(ui, &args);
+        std::process::exit(device_main(ui, &args));
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -620,10 +620,17 @@ fn power(inp: &mut input::Inputs, a: ui::PowerAction) {
 #[cfg(target_os = "linux")]
 const POWER_WAIT_MS: u64 = 3000;
 
+/// The spectrum thread is opt-in until it has been verified on hardware (ADR 0010).
+#[cfg(any(target_os = "linux", test))]
+const ANALYSIS_BACKGROUND: sysconf::Flag = sysconf::Flag { key: "analysis.background", env: None, on: "on" };
+
 #[cfg(target_os = "linux")]
-fn device_main(mut ui: Ui, args: &[String]) {
+fn device_main(mut ui: Ui, args: &[String]) -> i32 {
     use board::Board;
     ui.measure_in_background();
+    if ANALYSIS_BACKGROUND.get() {
+        ui.analysis_in_background();
+    }
     let mut disp = open_display(&mut ui);
     let mut inp = input::Inputs::open(args);
     // "app UI loaded", sent once at the end of the start-up (board.md section 4)
@@ -636,7 +643,9 @@ fn device_main(mut ui: Ui, args: &[String]) {
     while !d.ui.asks.quit && !input::stop_requested() {
         d.pass();
     }
+    let code = d.exit_code;
     d.close();
+    code
 }
 
 /// The panel, /dev/dri/card0; the layout follows its size. Without it oos-ui ends.
@@ -699,6 +708,55 @@ fn restore_settings(ui: &mut Ui) {
     ui.set_ssh_dir(ssh::dir());
 }
 
+/// Applied after restoring settings and before the first acquisition step, also in host regressions.
+#[cfg(any(target_os = "linux", test))]
+fn memory_start(ui: &mut Ui, path: &std::path::Path) -> (oos_system::memory::Watchdog, oos_system::memory::RunLatch) {
+    let latch = oos_system::memory::RunLatch::load(path);
+    if latch.held() {
+        ui.memory_hold(true);
+        ui.toast("Process memory (RSS) exit: press RUN to resume");
+    }
+    let watchdog = if latch.held() { oos_system::memory::Watchdog::after_exit() } else { Default::default() };
+    (watchdog, latch)
+}
+
+/// After commands and before acquisition; file errors leave STOP in effect instead of restarting unsafely.
+#[cfg(any(target_os = "linux", test))]
+fn memory_check(
+    ui: &mut Ui,
+    watchdog: &mut oos_system::memory::Watchdog,
+    latch: &mut oos_system::memory::RunLatch,
+    now: std::time::Duration,
+    bytes: Option<u64>,
+) -> oos_system::memory::Action {
+    use oos_system::memory::Action;
+    let run_requested = ui.take_memory_run();
+    let mut action = watchdog.sample(now, bytes);
+    match action {
+        Action::Warn => ui.toast("Process memory (RSS) high"),
+        Action::Stop | Action::WarnAndStop => ui.toast("Process memory (RSS) high: acquisition stopped"),
+        Action::Exit => {
+            if let Err(e) = latch.save() {
+                eprintln!("oos-ui: memory RUN latch: {e}; staying stopped");
+                action = Action::None;
+            }
+        }
+        Action::None => {}
+    }
+    let resume = run_requested && !watchdog.recovering() && ui.m.run == model::RunState::Run;
+    if resume && latch.held() {
+        if let Err(e) = latch.run() {
+            eprintln!("oos-ui: memory RUN latch: {e}; staying stopped");
+            ui.m.run = model::RunState::Stop;
+        }
+    }
+    if run_requested && watchdog.recovering() {
+        ui.toast("RUN held: RSS still rising or awaiting a stable sample");
+    }
+    ui.memory_hold(watchdog.recovering() || latch.held() || (ui.memory_held() && !resume));
+    action
+}
+
 /// The frame in the GPU's work: its ticket, the panel buffer it fills, and the monitor's frame with its buffer.
 #[cfg(target_os = "linux")]
 type GpuPending = (gpu::Ticket, usize, Option<(gpu::Ticket, usize)>);
@@ -708,6 +766,10 @@ type GpuPending = (gpu::Ticket, usize, Option<(gpu::Ticket, usize)>);
 /// they are dropped in the order the loop's variables were: the GPU helper before the display, `ui` last.
 #[cfg(target_os = "linux")]
 struct Device {
+    memory: oos_system::memory::Watchdog,
+    memory_t: std::time::Instant,
+    memory_latch: oos_system::memory::RunLatch,
+    exit_code: i32,
     start_up_t: std::time::Instant,
     gpu_pending: Option<GpuPending>,
     hdmi_gpu: Option<bool>,
@@ -741,6 +803,8 @@ struct Device {
     scope: bool,
     eth_t: Option<std::time::Instant>,
     eth_t0: std::time::Instant,
+    /// name servers from router advertisements, on the scope with `net.ipv6 = on` (rdnss.rs)
+    rdnss: Option<oos_system::rdnss::Listener>,
     net_t: Option<std::time::Instant>,
     led_t: std::time::Instant,
     led_mask: u32,
@@ -766,6 +830,7 @@ impl Device {
     /// no monitor and no GPU yet.
     fn new(mut ui: Ui, disp: drm::Display, inp: input::Inputs, start_up: Option<String>, args: &[String]) -> Device {
         use std::time::Instant;
+        let (memory, memory_latch) = memory_start(&mut ui, std::path::Path::new(oos_system::memory::LATCH_PATH));
         let setup_last = store::setup_text(&ui.m);
         let setup_t = Instant::now();
         ui.info = std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -837,6 +902,10 @@ impl Device {
             pacing::DIVISOR
         );
         Device {
+            memory,
+            memory_t: Instant::now(),
+            memory_latch,
+            exit_code: 0,
             start_up_t,
             gpu_pending,
             hdmi_gpu,
@@ -868,6 +937,13 @@ impl Device {
             scope,
             eth_t,
             eth_t0,
+            rdnss: (scope && net6::enabled())
+                .then(|| {
+                    oos_system::rdnss::Listener::open(oos_system::rdnss::RESOLV, oos_system::rdnss::LEASE)
+                        .map_err(|e| eprintln!("oos-ui: RDNSS: {}", e))
+                        .ok()
+                })
+                .flatten(),
             net_t,
             led_t,
             led_mask,
@@ -894,11 +970,44 @@ impl Device {
         self.remote_services();
         self.mdns_names();
         self.serve_lan();
+        self.process_memory();
+        if self.ui.asks.quit {
+            return;
+        }
         if self.flip_clock() {
             self.show_finished_frame();
         }
         if self.frame_due() {
             self.frame();
+        }
+    }
+
+    /// The RSS read is periodic; the RUN hold also applies between samples.
+    fn process_memory(&mut self) {
+        use oos_system::memory::{rss, Action, RECOVERY_EXIT_CODE};
+        let now = self.memory_t.elapsed();
+        let bytes = self
+            .memory
+            .due(now)
+            .then(|| std::fs::read_to_string("/proc/self/status").ok().and_then(|status| rss(&status)))
+            .flatten();
+        let action = memory_check(&mut self.ui, &mut self.memory, &mut self.memory_latch, now, bytes);
+        if matches!(action, Action::Warn | Action::WarnAndStop) {
+            eprintln!("oos-ui: process memory (RSS) warning: {bytes:?} bytes");
+        }
+        match action {
+            Action::Stop | Action::WarnAndStop => {
+                eprintln!("oos-ui: process memory (RSS) high: {bytes:?} bytes; stopping acquisition")
+            }
+            Action::Exit => {
+                eprintln!(
+                    "oos-ui: process memory (RSS) kept rising above the hard limit for five seconds; exiting {}",
+                    RECOVERY_EXIT_CODE
+                );
+                self.exit_code = RECOVERY_EXIT_CODE;
+                self.ui.asks.quit = true;
+            }
+            Action::None | Action::Warn => {}
         }
     }
 
@@ -1361,6 +1470,9 @@ impl Device {
         if self.eth_t.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             self.eth_t = Some(Instant::now());
             eth_watch(&mut self.ui, self.eth_t0.elapsed().as_secs_f64());
+            if let Some(r) = &mut self.rdnss {
+                r.poll(self.eth_t0.elapsed().as_secs_f64());
+            }
         }
         self.fps_n += 1;
         if self.fps_t.elapsed().as_secs_f64() >= 1.0 {
@@ -1502,6 +1614,158 @@ fn pick_addresses(mut v: Vec<(String, std::net::Ipv4Addr, bool)>) -> ((String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_retained_memory_allows_each_explicit_run_and_growth_stops_it_again() {
+        use oos_system::memory::{Action, HARD_BYTES};
+        use std::time::Duration;
+        for command in [":RUN", ":SING", "key", "single key"] {
+            let scratch = oos_system::testkit::Scratch::new("memory-run");
+            std::fs::create_dir(&scratch).unwrap();
+            let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+            let (mut w, mut latch) = memory_start(&mut ui, &scratch.join("latch"));
+            let high = HARD_BYTES + (100 << 20);
+            let request = |ui: &mut Ui, scpi: &mut scpi::Scpi| {
+                if command == "key" {
+                    ui.key(crate::ui::key::RUNSTOP);
+                } else if command == "single key" {
+                    ui.key(crate::ui::key::SINGLE);
+                } else {
+                    crate::ui::testkit::q(scpi, ui, &cv, command);
+                }
+            };
+            assert_eq!(memory_check(&mut ui, &mut w, &mut latch, Duration::ZERO, Some(high)), Action::WarnAndStop);
+            request(&mut ui, &mut scpi);
+            memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(1), Some(high + 1));
+            assert_eq!(ui.m.run, model::RunState::Stop);
+            assert!(crate::ui::testkit::toast_text(&ui).unwrap().contains("RUN held"));
+            memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(2), Some(high + 1));
+            assert_eq!(ui.m.run, model::RunState::Stop);
+            // Recovery alone must not release automatic RUN assignments from other UI paths.
+            assert!(ui.memory_held());
+            ui.m.run = model::RunState::Run;
+            memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(2), None);
+            assert_eq!(ui.m.run, model::RunState::Stop);
+            ui.m.run = model::RunState::Run;
+            ui.step(0.0);
+            assert_eq!(ui.m.run, model::RunState::Stop);
+            request(&mut ui, &mut scpi);
+            memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(2), None);
+            assert_ne!(ui.m.run, model::RunState::Stop, "{command}");
+            assert_eq!(memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(3), Some(high + 2)), Action::Stop);
+            assert_eq!(ui.m.run, model::RunState::Stop);
+        }
+    }
+
+    #[test]
+    fn restart_after_a_memory_exit_does_not_acquire_until_run() {
+        use oos_system::memory::{Action, HARD_BYTES, SOFT_BYTES};
+        use std::time::Duration;
+        let scratch = oos_system::testkit::Scratch::new("memory-restart");
+        std::fs::create_dir(&scratch).unwrap();
+        let path = scratch.join("latch");
+        let mut ui = crate::ui::testkit::demo_ui();
+        let (mut w, mut latch) = memory_start(&mut ui, &path);
+        for second in 0..=5 {
+            let action =
+                memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(second), Some(HARD_BYTES + 1 + second));
+            assert_eq!(
+                action,
+                if second == 0 {
+                    Action::WarnAndStop
+                } else if second == 5 {
+                    Action::Exit
+                } else {
+                    Action::None
+                }
+            );
+        }
+        assert!(path.exists());
+        // Repeated starts with a restored RUN setup still publish no acquisition request.
+        for _ in 0..2 {
+            let shared: board::HwShared = Default::default();
+            let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+            ui.m.run = model::RunState::Run;
+            let (mut w, mut latch) = memory_start(&mut ui, &path);
+            for second in 0..10 {
+                memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(second), Some(SOFT_BYTES - 1));
+                // The acquisition boundary also holds changes made during a frame's other polls.
+                ui.m.run = model::RunState::Run;
+                ui.step(1.0 / 30.0);
+                assert_eq!(ui.m.run, model::RunState::Stop);
+                let g = shared.lock().unwrap();
+                assert!(g.hold && g.want.is_none(), "a restart must not request even its first record");
+            }
+            assert!(latch.held() && path.exists());
+        }
+        let (mut w, mut latch) = memory_start(&mut ui, &path);
+        ui.key(crate::ui::key::RUNSTOP);
+        memory_check(&mut ui, &mut w, &mut latch, Duration::ZERO, Some(SOFT_BYTES));
+        assert!(latch.held() && path.exists());
+        assert_eq!(ui.m.run, model::RunState::Stop);
+        // A setup recall or another automatic RUN assignment cannot clear the latch.
+        ui.m.run = model::RunState::Run;
+        memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(1), Some(SOFT_BYTES - 1));
+        assert_eq!(ui.m.run, model::RunState::Stop);
+        assert!(latch.held() && path.exists());
+        ui.key(crate::ui::key::RUNSTOP);
+        memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(2), Some(SOFT_BYTES - 1));
+        assert!(!latch.held() && !path.exists());
+        let mut fresh = crate::ui::testkit::demo_ui();
+        assert!(!memory_start(&mut fresh, &path).1.held());
+        assert_eq!(fresh.m.run, model::RunState::Run);
+    }
+
+    #[test]
+    fn memory_latch_clear_failure_holds_stop_and_scpi_run_clears_a_valid_latch() {
+        use oos_system::memory::SOFT_BYTES;
+        use std::time::Duration;
+        let scratch = oos_system::testkit::Scratch::new("memory-latch-clear");
+        std::fs::create_dir(&scratch).unwrap();
+        let path = scratch.join("latch");
+        // A directory in the latch's place cannot be removed as a file.
+        std::fs::create_dir(&path).unwrap();
+        let (mut s, mut ui, cv) = crate::ui::testkit::scpi_session();
+        let (mut w, mut latch) = memory_start(&mut ui, &path);
+        for second in 0..2 {
+            crate::ui::testkit::q(&mut s, &mut ui, &cv, ":RUN");
+            memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(second), Some(SOFT_BYTES - 1));
+            assert_eq!(ui.m.run, model::RunState::Stop);
+            assert!(latch.held());
+        }
+        std::fs::remove_dir(&path).unwrap();
+        for (second, command) in [(2, ":RUN"), (3, ":SING")] {
+            latch.save().unwrap();
+            ui.memory_hold(true);
+            crate::ui::testkit::q(&mut s, &mut ui, &cv, command);
+            memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(second), Some(SOFT_BYTES - 1));
+            assert_eq!(ui.m.run, model::RunState::Run, "{command}");
+            assert!(!latch.held() && !path.exists(), "{command}");
+        }
+    }
+
+    #[test]
+    fn memory_latch_write_failure_keeps_stop_instead_of_exiting() {
+        use oos_system::memory::{Action, HARD_BYTES};
+        use std::time::Duration;
+        let scratch = oos_system::testkit::Scratch::new("memory-latch-error");
+        let mut ui = crate::ui::testkit::demo_ui();
+        let (mut w, mut latch) = memory_start(&mut ui, &scratch.join("missing-parent/latch"));
+        for second in 0..=6 {
+            let action =
+                memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(second), Some(HARD_BYTES + 1 + second));
+            assert_ne!(action, Action::Exit);
+            assert_eq!(ui.m.run, model::RunState::Stop);
+        }
+    }
+
+    #[test]
+    fn spectrum_background_is_opt_in() {
+        ANALYSIS_BACKGROUND.check_both_files();
+        assert!(!ANALYSIS_BACKGROUND.of(None, ""));
+        assert!(!ANALYSIS_BACKGROUND.of(None, "analysis.background = off"));
+        assert!(ANALYSIS_BACKGROUND.of(None, "analysis.background = on"));
+    }
 
     /// eth0 with the fallback address it took before the hand-set one (seen on a DHO924S, 2026-11-16): both the top
     /// bar and the Network page show the hand-set one.

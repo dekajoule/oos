@@ -11,6 +11,7 @@
 P=/dev/mmcblk0p1
 S=/sys/class/block/mmcblk0p1
 grep -q ' /oos ' /proc/mounts && exit 0
+for i in $(seq 1 50); do [ -b $P ] && break; sleep 0.2; done
 [ -b $P ] || { echo "oos-mount-data: no $P (blkdevparts missing from the command line?)"; exit 1; }
 [ "$(cat $S/start)" = "$OOS_OOSDATA_LBA" ] && [ "$(cat $S/size)" = "$OOS_OOSDATA_SECTORS" ] || { echo "oos-mount-data: $P is not LBA $OOS_OOSDATA_LBA + $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
 # ext2/3/4 superblock at +1024, magic 0xef53 at +56 of it

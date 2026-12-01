@@ -125,3 +125,24 @@ impl super::Model {
         (self.pw_fsw > 0.0).then_some(self.pw_fsw)
     }
 }
+
+/// Pane IDs retained in setup files (ui::tables::PANES).
+pub const PANE_SPECTRUM: usize = 1;
+pub const PANE_RESULTS: usize = 2;
+
+impl super::Model {
+    /// The full spectrum or either scope pane that computes spectral lines: raw records now and then are wanted
+    /// (`deepmeas::want`); between them the last raw spectrum is held.
+    pub fn spectrum_needs_raw(&self) -> bool {
+        self.spec_src.ch().is_some_and(|c| self.ch[c].on)
+            && (self.view == AView::Spectrum
+                || self.view == AView::Scope && self.pane_visible && matches!(self.pane, PANE_SPECTRUM | PANE_RESULTS))
+    }
+
+    /// A spectrum shown live (the view or the spectrum pane): every record raw, live compression off. The Results
+    /// pane reads its lines every 0.5 s and takes the raw records that come now and then (`spectrum_needs_raw`), so
+    /// it keeps the compression and the waveform rate.
+    pub fn spectrum_needs_every_raw(&self) -> bool {
+        self.spectrum_needs_raw() && !(self.view == AView::Scope && self.pane == PANE_RESULTS)
+    }
+}

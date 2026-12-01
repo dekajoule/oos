@@ -111,6 +111,21 @@ pub fn set_socket_option(s: &impl AsRawFd, level: libc::c_int, name: libc::c_int
     })
 }
 
+/// A socket of a kind std has no type for (netlink, raw ICMPv6), close-on-exec, owned by the descriptor it returns.
+/// `UdpSocket::from` it gives `recv` and `send_to`, which work on any socket of messages.
+#[cfg(target_os = "linux")]
+pub fn socket(domain: libc::c_int, kind: libc::c_int, protocol: libc::c_int) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: socket takes no pointer; a descriptor it returns is new and owned by nothing else
+    unsafe {
+        let fd = libc::socket(domain, kind | libc::SOCK_CLOEXEC, protocol);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(std::os::fd::OwnedFd::from_raw_fd(fd))
+    }
+}
+
 /// 0: Ok; otherwise the error the call left in errno.
 fn status(rc: libc::c_int) -> io::Result<()> {
     if rc == 0 {
@@ -202,6 +217,19 @@ mod tests {
         assert_eq!(s.multicast_ttl_v4().unwrap(), 255);
         set_socket_option(&s, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, i32::from_ne_bytes([127, 0, 0, 1])).unwrap();
         assert!(set_socket_option(&s, libc::IPPROTO_IP, -1, 1).is_err());
+    }
+
+    // Break it catches: a descriptor without close-on-exec (a program oos-ui starts would hold it), an error not
+    // passed on.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sockets_of_other_kinds_open_close_on_exec_and_errors_come_back() {
+        use std::os::fd::AsRawFd;
+        let s = socket(libc::AF_INET, libc::SOCK_DGRAM, 0).unwrap();
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", s.as_raw_fd())).unwrap();
+        let flags = info.lines().find_map(|l| l.strip_prefix("flags:")).unwrap().trim();
+        assert_ne!(i64::from_str_radix(flags, 8).unwrap() & libc::O_CLOEXEC as i64, 0, "{info}");
+        assert!(socket(-1, libc::SOCK_DGRAM, 0).is_err());
     }
 
     /// The CPUs the calling thread may run on, as the kernel lists them (`0-3,5`).

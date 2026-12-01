@@ -13,7 +13,8 @@ name = "oos_hal"
 libc = "0.2"
 
 # `sim`: the simulated unit and the encoder of the read-out, for host runs of the board code (ADR 0053). Only tests
-# switch it on, hal's own through the dev-dependency below; the programs for the scope are built without it.
+# switch it on (also allowing sparse card images on Linux arm64), hal's own through the dev-dependency below;
+# the programs for the scope are built without it.
 [features]
 sim = []
 

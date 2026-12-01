@@ -298,6 +298,9 @@ fn state_text_round_trip() {
         trial: Some(1),
         persist: true,
         kexec: Some("20261108-090000".into()),
+        staged: Some(Entry { build: "candidate".into(), sha256: [3; 32], len: 2048 }),
+        slot_owned: true,
+        kexec_payload: Some(50_000_000),
         event: "installed 20261105-170000".into(),
     };
     assert_eq!(State::parse(&s.text()), s);
@@ -919,14 +922,22 @@ fn kexec_stage_writes_nothing_to_the_card() {
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
     assert_eq!(f.st().trial, None);
 
-    // the started image installs itself: on trial, this start counted, the mark gone
+    // A successful jump closes the old kernel's lock descriptor.
+    drop(staged);
+    // rcS disarms OOS first, then the install kernel writes the image without counting or confirming a trial.
+    f.card().disarm_oos().unwrap();
     let r = install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap();
     assert!(r.written);
     assert_eq!(f.st().kexec, None);
-    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
+    assert_eq!(f.st().trial, Some(0));
     assert_eq!(&f.magic(), b"OOSK");
     assert_eq!(f.region(Region::Recovery), img);
     assert_eq!(f.region(Region::Slot), bootimg_dt(1, 7), "the previous build is the rollback image");
+    // The automatic warm restart enters the ordinary one-shot trial; another unconfirmed start still rolls back.
+    f.card().disarm_oos().unwrap();
+    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
+    assert_eq!(&f.magic(), b"KRNL");
+    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Rollback);
 }
 
 #[test]
@@ -1070,3 +1081,59 @@ fn kexec_stage_takes_kexec_tools_for_the_same_tree_too() {
     let (_, staged) = kexec_stage(&mut f.card(), &f.state(), &p, &[pk()], &RUN, Some(&old), None, None).unwrap();
     assert!(staged.expect("a kexec start").tree.is_none());
 }
+
+// macOS rejects flock on sockets; Linux accepts it, so this fault injection is host-specific.
+#[cfg(target_os = "macos")]
+#[test]
+fn lock_cleanup_with_closed_stderr_does_not_panic() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "OOS_TEST_LOCK_DIAGNOSTIC";
+    if std::env::var_os(CHILD).is_some() {
+        let (writer, _reader) = UnixStream::pair().unwrap();
+        let file = std::fs::File::from(OwnedFd::from(writer));
+        assert!(file.unlock().is_err(), "socket cannot be an update lock");
+        drop(Lock(file));
+        return;
+    }
+    let (writer, reader) = UnixStream::pair().unwrap();
+    drop(reader);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "update::tests::lock_cleanup_with_closed_stderr_does_not_panic", "--nocapture"])
+        .env(CHILD, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(writer)))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{}", status);
+}
+
+// Break it catches: the refusal of a kexec start recorded while the caller still holds the update lock. A second flock
+// in the same process waits for ever: oos-update hung with the FPGA drivers half removed, no warm restart. The
+// harness waits a bounded time for the call, so the hang fails the test instead of stalling it.
+#[test]
+fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
+    let f = Fake::new("kexec-refused", Some(1));
+    let mut st = State { kexec: Some(KX_BUILD.into()), ..State::default() };
+    st.event = "starting".into();
+    st.save(&f.state()).unwrap();
+    let held = lock(&f.state()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = f.state();
+    std::thread::spawn(move || {
+        let result = kexec_refused(&held, &path, "refused");
+        tx.send((result, held)).unwrap();
+    });
+    let done = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the refusal waits on its own lock");
+    let (result, held) = done;
+    result.unwrap();
+    let other = std::fs::OpenOptions::new().write(true).open(f.state().with_extension("lock")).unwrap();
+    assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "the caller still owns the lock");
+    assert_eq!(f.st().kexec, None);
+    assert_eq!(f.st().event, "refused");
+    drop(held);
+    other.try_lock().expect("the save finished and the caller released the lock");
+}
+
+mod staged;

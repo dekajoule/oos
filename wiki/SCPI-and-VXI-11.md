@@ -6,6 +6,9 @@ How to control OOS from a computer: the ways in (raw socket, VXI-11/VISA, MCP), 
 
 The complete reference with every detail is [docs/scpi.md](https://github.com/dekajoule/oos/blob/main/docs/scpi.md); the code is [ui/src/scpi.rs](https://github.com/dekajoule/oos/blob/main/ui/src/scpi.rs) with one file per subsystem in [ui/src/scpi/](https://github.com/dekajoule/oos/tree/main/ui/src/scpi). This page is the guide; where they differ, the code holds.
 
+RUN and Single also release a memory-recovery stop after RSS stabilizes; a refused request shows a toast.
+See [process memory containment](https://github.com/dekajoule/oos/blob/main/docs/memory.md).
+
 ## Contents
 
 - [Ways in](#ways-in)
@@ -280,7 +283,7 @@ Without SCPI: `http://<scope>:8080/screen.png` (or `.bmp`) gives the same pictur
 | `:MEASure:ITEM? <pair>,<A>,<B>` | a value between two sources (delay, phase, skew, setup/hold) |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | adds the measurement to the strip on screen |
 | `:MEASure:SOURce[?] <A>[,<B>]` | default sources |
-| `:MEASure:CLEar` | removes all measurements and resets statistics |
+| `:MEASure:CLEar [ALL\|ITEM<n>]` | removes all measurements (empty argument or `ALL`), or one numbered row (starting at 1, in strip, pair, then catalog order), and resets statistics |
 | `:MEASure:GATing[?]` | `SCREEN` (what is shown) or `NONE` (the whole record). OOS |
 | `:MEASure:REFS[?]` | `10/90` or `20/80` edge thresholds |
 | `:MEASure:SETup:MIN[?]`, `:MAX[?]` | low/high thresholds in percent |
@@ -485,3 +488,6 @@ After configuring, read back the settings and check `:SYST:ERR?`: an OOS value c
 | `*OPC?` never answers | a `:SINGle` without a trigger: `:TFORce`, or a timeout |
 
 Logs: `/tmp/oos-ui.log` on the scope (over SSH). Report problems with the command, the answer and `:SYST:ERR?` in an [issue](https://github.com/dekajoule/oos/issues).
+
+After a process memory (RSS) exit, `:RUN` resumes acquisition once RSS recovers. Setup recall alone cannot release
+the restart latch. See [[Troubleshooting]].

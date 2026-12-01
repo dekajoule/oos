@@ -251,6 +251,7 @@ impl Ui {
     pub(in crate::ui) fn ref_of_channel(&self, r: &Record, c: usize, v: Vec<f32>, dt: f64) -> RefWave {
         let t0 = if v.len() > r.ch[c].len() { r.raw.as_ref().map(|x| x.t0).unwrap_or(r.t0) } else { r.t0 };
         RefWave {
+            input: self.wave_input(r, WaveId::Ch(c)),
             src: c,
             color: 0,
             label: String::new(),

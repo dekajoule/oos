@@ -14,6 +14,11 @@ pub fn demo_ui() -> Ui {
     Ui::new(Source::Demo { t: 0.0 })
 }
 
+/// The latest toast for assertions at the device-loop boundary.
+pub fn toast_text(ui: &Ui) -> Option<&str> {
+    ui.toast.as_ref().map(|(text, _)| text.as_str())
+}
+
 /// The demo screen with the compact bottom bar (Display > Bottom bar) or the cards, laid out, after `steps` frames of
 /// 50 ms.
 pub fn fresh(compact: bool, steps: usize) -> Ui {

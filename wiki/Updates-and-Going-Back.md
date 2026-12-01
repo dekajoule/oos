@@ -2,6 +2,11 @@
 
 ## Installing an update
 
+If the running image lacks safe kexec teardown support, the updater writes the checked image directly and asks
+for a power-cycle after installation. Keep power connected until it reports completion.
+
+After a process memory (RSS) exit, acquisition stays stopped across restarts until an explicit RUN or Single after memory recovery. See [[Troubleshooting]].
+
 Take `oos-<version>.oosupd` from the [latest release](https://github.com/dekajoule/oos/releases/latest), or build a
 package yourself (`boot/out/oos-dev.oosupd`, [[Building]]). Open `http://<scope>:8080/update` and choose the file, or:
 
@@ -9,7 +14,14 @@ package yourself (`boot/out/oos-dev.oosupd`, [[Building]]). Open `http://<scope>
 curl --data-binary @oos-<version>.oosupd http://<scope>:8080/update
 ```
 
-From 0.1.1 on, the scope first restarts into the new build by itself (kexec), and the new build installs itself from there; nothing is written before that. Then switch off at the mains, wait 30 seconds and switch on: that start is the trial. If the screen stays dark or shows a kernel panic after the restart, do the same: the previous OOS build starts (stock in one-shot mode). Coming from 0.1.0, which installs directly: switch off at the mains, wait 30 seconds and switch on after the install.
+The scope first restarts into the new build by itself (kexec), and the new build installs itself from there;
+a capable candidate is first verified, written to the rollback slot and read back while recovery stays intact.
+Legacy whole-package handoffs write no image before the kexec restart. After a successful install, power-cycle
+into the trial start. Acquisition stays off in the install kernel. Automatic warm restart is host-tested, not yet
+verified on hardware, and off by default.
+Set `update.warm_restart = on` in `/oos/system.conf` to opt in. If the screen stays dark or shows a kernel
+panic during the kexec start, switch off at the mains, wait 30 seconds and switch on: the previous OOS build starts
+(stock in one-shot mode). Coming from 0.1.0, which installs directly: power-cycle after the install too.
 
 **From 0.1.6 or older, install 0.1.7 first** (its file is in the [0.1.7 release](https://github.com/dekajoule/oos/releases/tag/v0.1.7)), then the latest. From 0.1.8 on the image brings another device tree (the GPU and the video encoder on). 0.1.7 and later start such an image by kexec with its own tree before they install it; 0.1.6 cannot and refuses it. The USB stick ([[Installation]]) writes a version newer than the card's directly; for an older one see below.
 
@@ -45,6 +57,14 @@ Signatures protect against damaged files, not against an attacker: the community
 
 ## Going back to stock
 
+Use the whole SD card in a reader; see
+[card target checks](https://github.com/dekajoule/oos/blob/main/docs/boot.md#medium).
+
+Boot selection changes only its four bytes, after checking the stock layout and byte limits; `misc` is left alone.
+Early one-shot disarm also restores stock through a guarded shell fallback if the updater fails or is missing.
+The host selector preserves the rest of the sector for raw readers. These checked write paths are host-tested,
+not yet verified on hardware.
+
 - **One-shot mode:** switch off and on. **System > Back to stock** says the same.
 - **Persist mode:** **System > Boot mode > One-shot**, then switch off and on. Or, with the card in a reader:
   `sudo python3 boot/switch.py stock /dev/rdiskM --execute`
@@ -54,3 +74,15 @@ Signatures protect against damaged files, not against an attacker: the community
   `sudo python3 boot/card-install.py restore /dev/rdiskM --backup OOS-rescue/recovery.bin`
 
 OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `parameter` partitions.
+
+Closing a shell log reader no longer aborts `oos-update`: it finishes the update or cleanup and retains the
+command result. Further stdout is dropped after an output failure. This is covered by host pipe tests; the
+update path still needs acceptance on a unit.
+
+Updates to a capable new image stage its signed candidate in the rollback slot before the kexec test. Recovery
+stays intact until that image starts. This replaces any older rollback image; the installed, confirmed image
+becomes rollback after the test succeeds. With a trial pending, the update carries the whole package instead.
+A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning.
+Staged installs are host-tested only and still need unit validation.
+The transaction and interruption rules are in
+[the update reference](https://github.com/dekajoule/oos/blob/main/docs/update.md#staged-handoff).

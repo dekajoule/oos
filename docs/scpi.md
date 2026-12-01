@@ -4,6 +4,9 @@ OOS implements a **subset of Rigol DHO800/DHO900 SCPI**, including commands used
 
 This reference describes the repository implementation. Primary Rigol syntax was checked against the [DHO800/DHO900 Programming Guide](https://download.rigol.com/en/Manual/Digital%20Oscilloscope/DHO800/DHO800900_ProgrammingGuide_EN.pdf), including trigger MODE and waveform preamble definitions. Host tests against the interpreter establish the implemented behavior; they do not establish physical instrument or VISA-driver certification.
 
+RUN and Single also release a memory-recovery stop after RSS stabilizes; a refused request shows a toast.
+See [process memory containment](memory.md).
+
 ## Connection and syntax
 
 | Interface | Default | Implementation |
@@ -44,6 +47,9 @@ Waveform names are `CHAN1` through `CHAN4` as available on the model, and `R1` t
 | `:TFORce` or `:TRIGger:FORCe` | Explicitly accept a capture without requiring a trigger match. |
 | `:AUToscale` / `:AUToscale?` | Start ADC Autoset / query whether it is running. Autoset does not fit a reference. |
 | `:CLEar` | Clear display persistence and measurement statistics through the normal Clear action. |
+
+On a device restart after a process memory (RSS) exit, `:RUN` or `:SINGle` clears the durable acquisition latch once RSS has
+recovered. Setup recall alone cannot clear it. See [process memory containment](memory.md).
 
 There is one acquisition context. A loaded reference alongside live channels is a passive overlay. Selecting it as the primary trigger source enters stored-record acquisition. Changing a primary source preserves Run/Stop, preserves an armed Single, discards the previous source's trigger result, and re-arms a running acquisition in WAIT. Changing focus or a secondary source does not take over acquisition.
 
@@ -174,7 +180,7 @@ a command does not take is refused with `-224`. The memory depth
 | --- | --- | --- | --- | --- |
 | `:ACQuire:TYPE[?]` | `NORMal`, `PEAK`, `AVERages`, `HRESolution` | `acq` | Mode | How a record is made: Normal, Peak, Average (over the count of `avg_count`) or High res (in software, from more samples than screen points). |
 | `:ACQuire:CORes[?]` | any word that starts with `MATC` or `RAW`, or `ON`, `OFF`, `1`, `0`; the query answers `MATC` or `RAW` | `cores` | ADC cores | Matched takes the offsets of the interleaved ADC cores off in software (docs/protocols/adc-mode.md 6); Raw leaves the words as they come. |
-| `:ACQuire:AVERages[?]` | a whole number from 2, set to the step at or below it: 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 | `avg_count` | Averages | How many records the Average mode averages. A Clear, a new time base, delay, zoom, vertical scale, offset or channel starts the average over, as a plain mean of the records up to this count; a new trigger level does not. |
+| `:ACQuire:AVERages[?]` | a whole number from 2, set to the step at or below it: 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 | `avg_count` | Averages | How many records the Average mode averages. A Clear, a new time base, delay, zoom, vertical scale, offset or channel, or another mode (also one chosen in STOP) starts the average over, as a plain mean of the records up to this count; a new trigger level does not. |
 | `:ACQuire:AVERages:HARDware[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `avg_hw` | HW average | Average mode: the FPGA averages where the board can, else the software does; experimental, not verified on the unit (docs/fork/upstream-audit.md). The menu offers it in Average mode with a hardware source. |
 | `:ACQuire:SEGMents:HARDware[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `seg_hw` | HW segments | Segments recorded by the FPGA instead of the software history; experimental, not verified on the unit (docs/fork/upstream-audit.md). The menu offers it while segments are on. |
 <!-- settings:acquisition:end -->
@@ -270,7 +276,7 @@ The example deliberately stops acquisition and retains that state. It reads one 
 | `:MEASure:ITEM? <pair>,<A>,<B>` | Pair scalar, with native physical-time alignment; omitted roles use the Measure selections. |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | Add a standard/pair readout. Duplicates preserve statistics and Single. |
 | `:MEASure:SOURce[?] <A>[,<B>]` | Default Measure source(s); query returns A. Sources are `CHANn|Rn`. |
-| `:MEASure:CLEar` | Clear standard, pair and catalog selections through the shared statistics reset. |
+| `:MEASure:CLEar [ALL\|ITEM<n>]` | Clear all selections without an argument or with `ALL` (case-insensitive), or one one-based row in standard, pair, then catalog order. Invalid indices leave selections unchanged and return -224. Statistics reset through the shared removal path. |
 | `:MEASure:GATing[?]` | `SCREEN` follows the viewport; `NONE` means Full record. This gate is an OOS extension. |
 | `:MEASure:REFS[?]` | `10/90|20/80` edge thresholds. |
 | `:MEASure:TSETup[?]` / `:THOLd[?]` | Nonnegative seconds: `SETHOLD` counts the clock edges whose setup or hold is shorter. |
@@ -490,6 +496,11 @@ The switch of the logic analyser, its command and its place in a setup file. It 
 <!-- settings:la:end -->
 
 `:IDENtify?` returns the app's signal identification. Calibration commands `:CALibrate:STARt 0..4[,ZERO]`, `:CALibrate:STATus?`, `:CALibrate:CANCel` operate the self-calibration workflow; start requires the appropriate disconnected-input setup. They are not passive diagnostic reads.
+
+`:SYSTem:STATe?`'s `dma timeouts` counts C2H transfers that fail with a timeout: mandatory analog reads,
+raw replays, STOP views and final reads, roll/scan chunks, segment stamps and waveforms, and optional LA,
+live-compression and deep-window raw re-reads. Optional-read timeouts retain the analog batch; mandatory-read
+timeouts enter recovery. Other I/O errors do not increment this counter.
 
 `:SYSTem:STATe?` returns app diagnostic state. `:SYSTem:GET? <key>` and `:SYSTem:SET <key> = <value>` access the explicit setup schema, including Math configuration that has no dedicated stock-compatible command subtree here. Key names and internal indices are implementation-specific: see [setup serialization](../ui/store/src/lib.rs), rather than assuming a Rigol syntax. `:SYSTem:LOG ON|OFF` controls the measurement logger.
 

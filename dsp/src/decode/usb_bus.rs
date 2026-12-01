@@ -54,11 +54,25 @@ impl UsbBus {
         }
         self.rates.iter().find(|r| (bit / r.0 - 1.0).abs() <= 0.25).map(|r| (bit, r.1))
     }
+    /// A capture ending within the alternating, one-bit K/J prefix of the next SYNC.
+    fn cut_sync(&self, k: usize, bit: f64) -> bool {
+        let Some(tail) = self.segs.get(k..).filter(|s| !s.is_empty() && s.len() < 7) else {
+            return false;
+        };
+        tail.iter().enumerate().all(|(i, &(_, state))| {
+            let duration = self.dur(k + i);
+            state == if i % 2 == 0 { Ls::K } else { Ls::J }
+                && duration <= 1.4 * bit
+                && (i + 1 == tail.len() || duration >= 0.6 * bit)
+        })
+    }
     /// D+ alone: whether the line after `te` (the end of a candidate packet) looks like the EOP (D+ low for two bit
     /// times) and then idle or the next SYNC; the segment to go on from.
     pub(super) fn eop_after(&self, te: f64, bit: f64) -> Option<usize> {
         let q = self.at(te + 0.5 * bit);
-        let idle_or_sync = |k: usize| self.end(k) >= self.n || self.dur(k) > 7.0 * bit || self.sync(k + 1).is_some();
+        let idle_or_sync = |k: usize| {
+            self.end(k) >= self.n || self.dur(k) > 7.0 * bit || self.sync(k + 1).is_some() || self.cut_sync(k + 1, bit)
+        };
         if self.fs_pol {
             // the SE0 looks like K, then J
             let ok = self.segs[q].1 == Ls::K
@@ -146,4 +160,30 @@ pub(super) fn usb_bus(dp: &[f32], dm: Option<&[f32]>, dt: f64, speed: UsbSpeed, 
     }
     let rates = if fs_pol { vec![(fs, 12000), (ls, 1500)] } else { vec![(ls, 1500)] };
     UsbBus { segs, n, two: dm.is_some(), fs_pol, rates }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_sync_rejects_wrong_states_and_bit_lengths() {
+        let mut bus = UsbBus {
+            segs: vec![(0.0, Ls::K), (10.0, Ls::J), (20.0, Ls::K)],
+            n: 25.0,
+            two: false,
+            fs_pol: true,
+            rates: Vec::new(),
+        };
+        assert!(bus.cut_sync(0, 10.0));
+        assert!(!bus.cut_sync(3, 10.0));
+        bus.segs[1].1 = Ls::K;
+        assert!(!bus.cut_sync(0, 10.0));
+        bus.segs[1].1 = Ls::J;
+        bus.segs[1].0 = 3.0;
+        assert!(!bus.cut_sync(0, 10.0));
+        bus.segs[1].0 = 10.0;
+        bus.n = 40.0;
+        assert!(!bus.cut_sync(0, 10.0));
+    }
 }

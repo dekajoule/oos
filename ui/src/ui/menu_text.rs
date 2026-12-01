@@ -411,6 +411,41 @@ impl Ui {
         }
     }
 
+    /// Text shown in a value row; the picker retains `value` as the requested choice.
+    pub(super) fn value_shown(&self, it: Item) -> String {
+        if it != Item::AcqDepth {
+            return self.value(it);
+        }
+        let (name, want) = mdepths()[self.m.mdepth];
+        if want == 0 {
+            return name.into();
+        }
+        // The model fallback previews the channels the board acquires, including hidden trigger sources.
+        // A live source uses its accepted acquisition depth; streaming buffers have no applied depth.
+        let mut acquired = self.m.clone();
+        let trigger = self.m.trig_channels();
+        for (ch, needed) in acquired.ch.iter_mut().zip(trigger) {
+            ch.on |= needed;
+        }
+        let Some(depth) = self.src.applied_depth(&acquired) else { return name.into() };
+        if depth >= want {
+            return name.into();
+        }
+        let applied = mdepths()
+            .iter()
+            .find(|d| d.1 == depth)
+            .map_or_else(|| si_trimmed(depth as f64, "", 5).replace(' ', ""), |d| d.0.to_string());
+        let hidden = if self.m.max_mem() >= want && depth == acquired.max_mem() {
+            trigger.iter().enumerate().find(|(c, used)| **used && !self.m.ch[*c].on).map(|(c, _)| c)
+        } else {
+            None
+        };
+        match hidden {
+            Some(c) => format!("{name} -> {applied} (trig CH{})", c + 1),
+            None => format!("{name} -> {applied}"),
+        }
+    }
+
     pub(super) fn value(&self, it: Item) -> String {
         if it == Item::CatSourceC {
             return self.wave_name(self.cat.c);
@@ -643,4 +678,97 @@ impl Ui {
 /// The value of a switch, as a menu row shows it.
 pub(super) fn on_off(on: bool) -> String {
     if on { "On" } else { "Off" }.into()
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    #[test]
+    fn memory_value_shows_applied_depth_and_keeps_picker_choice() {
+        let mut ui = Ui::new(Source::Demo { t: 0.0 });
+        for c in 0..NCH {
+            ui.m.ch[c].on = c == 0;
+        }
+        ui.m.trig_src = 0;
+        ui.select_option(Item::AcqDepth, "125M");
+        assert_eq!(ui.value_shown(Item::AcqDepth), "125M");
+        ui.m.trig_src = 1;
+        assert_eq!(ui.value_shown(Item::AcqDepth), "125M -> 62.5M (trig CH2)");
+        assert_eq!(ui.value(Item::AcqDepth), "125M");
+        assert!(ui.options(Item::AcqDepth).contains(&ui.value(Item::AcqDepth)));
+        ui.m.ch[1].on = true;
+        assert_eq!(ui.value_shown(Item::AcqDepth), "125M -> 62.5M");
+        for ch in &mut ui.m.ch {
+            ch.on = true;
+        }
+        assert_eq!(ui.value_shown(Item::AcqDepth), "125M -> 31.25M");
+        ui.select_option(Item::AcqDepth, "10M");
+        assert_eq!(ui.value_shown(Item::AcqDepth), "10M");
+        ui.select_option(Item::AcqDepth, "Auto");
+        assert_eq!(ui.value_shown(Item::AcqDepth), "Auto");
+    }
+
+    #[test]
+    fn memory_value_uses_the_accepted_hardware_depth() {
+        let shared: crate::board::HwShared = Default::default();
+        shared.lock().unwrap().frame = crate::board::Frame { seq: 1, acq: (1e6, 42_000_000), ..Default::default() };
+        let mut ui = Ui::new(Source::Hw { shared, seen: 0 });
+        ui.m.ch[0].on = true;
+        ui.m.ch[1].on = false;
+        ui.m.trig_src = 1;
+        ui.select_option(Item::AcqDepth, "125M");
+        assert_eq!(ui.value_shown(Item::AcqDepth), "125M -> 42M");
+        assert_eq!(ui.value(Item::AcqDepth), "125M");
+    }
+
+    #[test]
+    fn memory_value_keeps_record_depth_when_request_changes_while_stopped() {
+        let shared: crate::board::HwShared = Default::default();
+        shared.lock().unwrap().frame = crate::board::Frame { seq: 1, acq: (1e6, 42_000_000), ..Default::default() };
+        let mut ui = Ui::new(Source::Hw { shared, seen: 0 });
+        ui.select_option(Item::AcqDepth, "125M");
+        ui.m.run = RunState::Stop;
+        ui.select_option(Item::AcqDepth, "50M");
+        assert_eq!(ui.value_shown(Item::AcqDepth), "50M -> 42M");
+        assert_eq!(ui.value(Item::AcqDepth), "50M");
+        assert_eq!(ui.m.run, RunState::Stop);
+    }
+
+    #[test]
+    fn memory_value_ignores_stale_fixed_frame_when_entering_roll_or_scan() {
+        let shared: crate::board::HwShared = Default::default();
+        shared.lock().unwrap().frame = crate::board::Frame { seq: 1, acq: (1e6, 42_000_000), ..Default::default() };
+        let mut ui = Ui::new(Source::Hw { shared, seen: 0 });
+        ui.select_option(Item::AcqDepth, "125M");
+        assert_eq!(ui.value_shown(Item::AcqDepth), "125M -> 42M");
+        ui.m.tscale = tscales().iter().position(|&t| t == 0.2).unwrap();
+        for roll in [true, false] {
+            ui.m.auto_roll = roll;
+            assert_eq!(ui.value_shown(Item::AcqDepth), "125M");
+        }
+    }
+
+    #[test]
+    fn memory_value_does_not_treat_roll_or_scan_buffers_as_applied_depth() {
+        let shared: crate::board::HwShared = Default::default();
+        let mut frame = crate::board::Frame { seq: 1, dt: 20e-6, acq: (0.0, 0), ..Default::default() };
+        frame.ch[0] = vec![0.0; 100_000];
+        shared.lock().unwrap().frame = frame;
+        let mut ui = Ui::new(Source::Hw { shared, seen: 0 });
+        for c in 0..NCH {
+            ui.m.ch[c].on = c == 0;
+        }
+        ui.m.trig_src = 1;
+        ui.m.tscale = tscales().iter().position(|&t| t == 0.2).unwrap();
+        ui.select_option(Item::AcqDepth, "10M");
+        for roll in [true, false] {
+            ui.m.auto_roll = roll;
+            assert_eq!(ui.src.hw_rate_depth().unwrap().1, 100_000);
+            assert_eq!(ui.value_shown(Item::AcqDepth), "10M");
+            ui.select_option(Item::AcqDepth, "125M");
+            assert_eq!(ui.value_shown(Item::AcqDepth), "125M");
+            ui.select_option(Item::AcqDepth, "10M");
+        }
+    }
 }
