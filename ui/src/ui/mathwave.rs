@@ -421,7 +421,7 @@ impl Ui {
                     return value.map(Some);
                 }
             }
-            if fft && self.fft_held() {
+            if fft && key.is_ok() && self.fft_held(k) {
                 if let Some(signal) = last(&state) {
                     return Ok(Some(signal));
                 }
@@ -474,10 +474,13 @@ impl Ui {
         h.finish()
     }
 
-    /// Whether the newest record is min/max pairs between raw reads of its batch (a deep record, or the live
-    /// compression, while running): an FFT keeps its last spectrum, as the measurements and the Spectrum do
-    /// (deepmeas.rs, compress.rs).
-    fn fft_held(&self) -> bool {
+    /// Whether FFT `k` reads a channel (`Model::math_reads_channel`) and the newest record is min/max pairs between raw
+    /// reads of its batch (a deep record, or the live compression, while running): it keeps its last spectrum, as the
+    /// measurements and the Spectrum do (deepmeas.rs, compress.rs). An FFT of a reference does not wait for them.
+    fn fft_held(&self, k: usize) -> bool {
+        if !self.m.math_reads_channel(k) {
+            return false;
+        }
         let shown = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
         crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown)
     }
@@ -743,6 +746,34 @@ mod tests {
         assert!(Arc::ptr_eq(&raw, &held));
         ui.m.run = RunState::Stop;
         assert!(ui.math_record(0).is_err(), "stopped on pairs: no raw record is coming");
+        // review of #745: the source switched off is no reason to hold the old spectrum
+        (ui.m.run, ui.m.ch[0].on, ui.m.ch[1].on) = (RunState::Run, false, true);
+        ui.last[0] = Some(record(&ui, &frame(3, true)));
+        assert!(ui.math_record(0).is_err(), "CH1 off: no spectrum, not the old one");
+        // an FFT of a reference does not wait for the channel's raw records
+        ui.m.ch[0].on = true;
+        ui.refs[0] = Some(RefWave {
+            v: (0..64).map(|i| i as f32).collect::<Vec<_>>().into(),
+            ..RefWave::test(vec![], 1e-3, 0.0)
+        });
+        ui.m.math_a = MATH_REF_BASE;
+        let w = ui.math_record(0).unwrap().expect("the reference's spectrum");
+        assert!((w.dt - 1.0 / 0.064).abs() < 1e-9, "computed from the reference, not held: {}", w.dt);
+    }
+
+    /// Review of #745: an FFT of a math channel that reads a channel asks for raw deep records too.
+    #[test]
+    fn an_fft_of_a_math_channel_of_channels_needs_raw_records() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        (ui.m.math, ui.m.math_a, ui.m.math_b) = (MathOp::Sub, 0, 1);
+        ui.m.math_select(1);
+        (ui.m.math, ui.m.math_a) = (MathOp::Fft, NCH);
+        for on in [true, false] {
+            for ch in &mut ui.m.ch {
+                ch.on = on;
+            }
+            assert_eq!(ui.m.fft_needs_raw(), on);
+        }
     }
 
     /// A large FFT is computed in the background, and a new record comes in before it is done (1 M points at 13
@@ -760,15 +791,9 @@ mod tests {
         };
         record(&mut ui);
         assert!(ui.math_record(0).unwrap().is_none(), "the first one is computing");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while ui.math.state.borrow().last_fft[0].is_none() {
-            // every look sees a newer record than the one whose spectrum is computed
-            record(&mut ui);
-            let _ = ui.math_record(0);
-            assert!(std::time::Instant::now() < deadline, "no spectrum shown");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        // the first spectrum is done; a newer record has come in meanwhile (`wait_ready` keeps the answer unread)
+        ui.math.state.borrow_mut().worker.as_mut().unwrap().wait_ready().unwrap();
         record(&mut ui);
-        assert!(ui.math_record(0).unwrap().is_some(), "the last spectrum while the new one computes");
+        assert!(ui.math_record(0).unwrap().is_some(), "the spectrum of the record before, while the new one computes");
     }
 }

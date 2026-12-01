@@ -42,9 +42,24 @@ impl Model {
     /// Whether a Math FFT reads a channel that is on: it needs the samples of deep records, not their min/max pairs
     /// (`deepmeas::want` of oos-ui).
     pub fn fft_needs_raw(&self) -> bool {
-        (0..crate::math::NMATH).any(|k| {
-            let c = self.math_ch(k);
-            c.op == MathOp::Fft && self.ch.get(c.a).is_some_and(|ch| ch.on)
+        (0..crate::math::NMATH).any(|k| self.math_ch(k).op == MathOp::Fft && self.math_reads_channel(k))
+    }
+
+    /// Whether math channel `k` reads a channel that is on, directly or through earlier math channels (a formula's
+    /// sources too): its records then come from the acquisition, raw or as min/max pairs.
+    pub fn math_reads_channel(&self, k: usize) -> bool {
+        use crate::math::NMATH;
+        let c = self.math_ch(k);
+        let sources = match c.op {
+            MathOp::Off => Vec::new(),
+            MathOp::Expr => crate::math::parse_expr(&self.math_expr[k]).map(|e| e.used_sources).unwrap_or_default(),
+            op if op.two_sources() => vec![c.a, c.b],
+            _ => vec![c.a],
+        };
+        let nch = self.ch.len();
+        sources.into_iter().any(|id| {
+            self.ch.get(id).is_some_and(|ch| ch.on)
+                || (nch..nch + k.min(NMATH)).contains(&id) && self.math_reads_channel(id - nch)
         })
     }
 
