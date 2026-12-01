@@ -124,6 +124,13 @@ see [[SCPI and VXI-11]].
 
 ![Labels](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/labels.png)
 
+## Cursors
+
+The cursors read the selected trace: a channel or reference you tap, or a Math FFT whose label at the top right you
+tap (then in Hz and in dBV or Vrms, Track at its level). With the cursors on and the menu closed, **Multipurpose 1**
+moves the first cursor and **Multipurpose 2** the second; a push on either switches between vertical and horizontal
+cursors (in XY, between the two pairs).
+
 ## Frequency counter
 
 **Measure > DVM / counter** (also Menu > Instruments): **Counter** on, **Count source** a channel that is on, **Count mode** Frequency, Period or Totalize, **Digits** 3 to 6. From 0.1.9 the scope counts in hardware: a reciprocal counter in the FPGA, so 6 digits hold at any frequency, from below 1 Hz to tens of MHz. More digits take longer: 0.25 s for 3, 0.5 s for 4, 1 s for 5 and 6. Over SCPI: `:COUNter:CURRent?`.

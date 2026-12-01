@@ -89,6 +89,7 @@ mod bus_candidate;
 mod capture_memory;
 mod capture_rate;
 mod features;
+mod fft_cursors;
 mod fft_touch;
 mod graphics;
 #[cfg(test)]

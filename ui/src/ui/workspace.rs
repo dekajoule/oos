@@ -697,6 +697,9 @@ impl Ui {
         }
     }
     pub(super) fn cursor_badge(&self) -> Option<(String, Rgb)> {
+        if let Some(k) = self.cursor_fft() {
+            return Some((format!("M{}", k + 1), MATH_COLORS[k % MATH_COLORS.len()]));
+        }
         self.selected_workspace_source().map(|id| (self.wave_name(id), self.wave_color(id)))
     }
     pub(super) fn cursor_source_context(&self) -> Option<(WaveId, f32, f32, &'static str)> {

@@ -40,6 +40,8 @@ pub(super) struct State {
     pub zone_path: Vec<(i32, i32)>,
     /// two fingers on the plot
     pub pinch: Pinch,
+    /// in the XY cursor mode the multipurpose knobs move the horizontal cursors Y1 and Y2, not X1 and X2 (`cursor_knob`)
+    pub cursor_y: bool,
 }
 
 impl Default for State {
@@ -49,6 +51,7 @@ impl Default for State {
             card: None,
             knob_t: [0.0; 16],
             zone_path: Vec::new(),
+            cursor_y: false,
             pinch: Pinch {
                 active: false,
                 p0: (0, 0),
@@ -514,6 +517,10 @@ impl Ui {
                 if !self.menu_open {
                     // multi 2 turned over a Bode plot moves its cursor, so the menu need not cover it (#50)
                     if base == 0xa0 && !push && self.bode_cursor_step(dir * acc) {
+                        return;
+                    }
+                    // with the cursors on, each knob moves one cursor and a push switches vertical and horizontal ones
+                    if self.cursor_knob(base == 0xb0, push, dir * acc) {
                         return;
                     }
                     self.open_menu(MenuId::Main);
