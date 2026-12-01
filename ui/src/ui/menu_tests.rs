@@ -14,9 +14,13 @@ fn row_of(ui: &super::Ui, it: super::Item) -> super::Row {
     ui.dlg_layout().expect("menu open").rows.into_iter().find(|r| r.it == it).expect("row")
 }
 
-fn tap_back(ui: &mut super::Ui) {
-    let (x, y) = mid(ui.dlg_layout().unwrap().back.expect("menu has Back"));
+fn tap_center(rect: super::Rect, ui: &mut super::Ui) {
+    let (x, y) = mid(rect);
     ui.tap(x, y);
+}
+
+fn tap_back(ui: &mut super::Ui) {
+    tap_center(ui.dlg_layout().unwrap().back.expect("menu has Back"), ui);
 }
 
 /// Layout: the plot fills the width and the height between the top bar and the cards (results as an overlay),
@@ -100,19 +104,16 @@ fn pickers_open_and_set_the_value() {
     ui.activate(Item::Open(MenuId::Trigger));
     let row = row_of(&ui, Item::TrigType);
     assert!(matches!(row.ctl, Ctl::Pick));
-    let (x, y) = mid(Ui::value_parts(row.ctrl).1);
-    ui.tap(x, y);
+    tap_center(Ui::value_parts(row.ctrl).1, &mut ui);
     assert_eq!(ui.menu, MenuId::Pick);
     assert_eq!(ui.items(MenuId::Pick).len(), TRIG_TYPES.len());
     let k = TRIG_TYPES.iter().position(|&t| t == TrigType::Runt).unwrap();
-    let (x, y) = mid(row_of(&ui, Item::PickOpt(k)).ctrl);
-    ui.tap(x, y);
+    tap_center(row_of(&ui, Item::PickOpt(k)).ctrl, &mut ui);
     assert_eq!(ui.m.trig_type, TrigType::Runt);
     assert_eq!((ui.menu, ui.parent), (MenuId::Trigger, Some(MenuId::Main)));
     assert!(ui.pick.is_none() && ui.menu_open);
     // the label opens it too; Back keeps the value
-    let (x, y) = mid(row_of(&ui, Item::TrigType).label);
-    ui.tap(x, y);
+    tap_center(row_of(&ui, Item::TrigType).label, &mut ui);
     assert_eq!(ui.menu, MenuId::Pick);
     tap_back(&mut ui);
     assert_eq!((ui.menu, ui.m.trig_type), (MenuId::Trigger, TrigType::Runt));
@@ -130,12 +131,10 @@ fn pickers_open_and_set_the_value() {
     // math operation
     ui.toggle_menu(MenuId::Math);
     ui.select_option(Item::MathFam, "Filter");
-    let (x, y) = mid(Ui::value_parts(row_of(&ui, Item::MathOpI).ctrl).1);
-    ui.tap(x, y);
+    tap_center(Ui::value_parts(row_of(&ui, Item::MathOpI).ctrl).1, &mut ui);
     assert_eq!(ui.items(MenuId::Pick).len(), ui.options(Item::MathOpI).len());
     let fft = ui.options(Item::MathOpI).iter().position(|s| s == "FFT").unwrap();
-    let (x, y) = mid(row_of(&ui, Item::PickOpt(fft)).ctrl);
-    ui.tap(x, y);
+    tap_center(row_of(&ui, Item::PickOpt(fft)).ctrl, &mut ui);
     assert_eq!((ui.m.math, ui.menu), (MathOp::Fft, MenuId::Math));
     // tapping the menu's top-bar button while its picker is open closes the menu
     ui.open_picker(Item::FftWin);
@@ -147,8 +146,7 @@ fn pickers_open_and_set_the_value() {
 fn allowed_menu_marks_the_full_saved_value_independently_of_focus() {
     use super::*;
     let open = |ui: &mut Ui| {
-        let (x, y) = mid(Ui::value_parts(row_of(ui, Item::RemAllow).ctrl).1);
-        ui.tap(x, y);
+        tap_center(Ui::value_parts(row_of(ui, Item::RemAllow).ctrl).1, ui);
         assert_eq!(ui.menu, MenuId::Pick);
     };
     let colors = |ui: &Ui| {
@@ -195,8 +193,7 @@ fn allowed_menu_marks_the_full_saved_value_independently_of_focus() {
         assert_eq!(ui.focus, 0);
         assert_eq!(colors(&ui), [applied, idle, idle]);
 
-        let (x, y) = mid(row_of(&ui, Item::PickOpt(2)).ctrl);
-        ui.tap(x, y);
+        tap_center(row_of(&ui, Item::PickOpt(2)).ctrl, &mut ui);
         assert_eq!(ui.wlan.osk.as_ref().unwrap().text, saved);
         assert!(ui.osk_hid_key(crate::hid::KEY_ESC, false));
         assert_eq!(ui.sys.net_allow(), saved);

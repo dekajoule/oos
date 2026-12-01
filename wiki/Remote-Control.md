@@ -47,13 +47,14 @@ to PNG): about 75 KB a picture against 115 KB, at under a third of the processor
 sharp, and screenshots stay PNG.
 
 **Who may connect:** **System > Network > Remote services > Allowed** names the computers that may reach the scope, as
-address prefixes (`192.168.1.0/24 fd00::/8`); the scope's firewall drops everything else, on every port. In the picker,
-the filled row shows the saved list and the border follows focus. With an empty list, no row is filled. This means
-**this network only**: computers on the networks the scope is on (Ethernet and WLAN, IPv4 and IPv6),
+address prefixes (`192.168.1.0/24 fd00::/8`); the scope's firewall drops everything else, on every port. Left empty,
+it means **this network only**: computers on the networks the scope is on (Ethernet and WLAN, IPv4 and IPv6),
 link-local addresses (a cable straight to a computer) and the [USB cable](#usb-cable); the **Firewall** row then says
 `on: this network`. Up to 0.2.3 an empty Allowed let every address in, and with IPv6 on that reached the scope from
 wherever its prefix is routed. To let in every address that can reach the scope, enter `0.0.0.0/0 ::/0`. Details:
 [docs/network.md](https://github.com/dekajoule/oos/blob/main/docs/network.md) 6.
+
+In the Allowed picker, the fill shows the saved list and the border follows focus. An empty list leaves no row filled.
 
 **From 0.1.15** the BMP picture, the screenshot of the MCP tool `screenshot` and the update page are made off the
 frame loop as well. While two large answers are being sent at once, the next one gets "busy, try again" (503); the

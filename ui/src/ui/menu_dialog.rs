@@ -627,19 +627,13 @@ impl Ui {
         }
     }
 
-    fn picker_rows(&self, it: Item) -> Vec<(String, bool)> {
+    fn picker_rows(&self, it: Item) -> Vec<(bool, String)> {
         if it == Item::RemAllow {
             let saved = self.sys.net_allow();
-            return self.allow_choices(&saved).map(|(label, value)| (label, value == Some(saved.as_str()))).collect();
+            return self.allow_choices(&saved).map(|(label, value)| (value == Some(saved.as_str()), label)).collect();
         }
         let current = self.value(it);
-        self.options(it)
-            .into_iter()
-            .map(|label| {
-                let applied = label == current;
-                (label, applied)
-            })
-            .collect()
+        self.options(it).into_iter().map(|label| (label == current, label)).collect()
     }
 
     pub(super) fn draw_menu(&self, cv: &mut Canvas) {
@@ -750,9 +744,9 @@ impl Ui {
                         Item::RunStop => self.m.run == RunState::Run,
                         _ => false,
                     };
-                    let added = on || picked.is_some_and(|p| p.1);
+                    let added = on || picked.is_some_and(|(applied, _)| *applied);
                     let txt = match picked {
-                        Some((o, _)) => o.clone(),
+                        Some((_, label)) => label.clone(),
                         None if row.it == Item::QuickRun => format!("Quick \u{b7} {}", self.m.quick.short()),
                         None if matches!(row.it, Item::MeasRemove(_)) => {
                             if let Item::MeasRemove(index) = row.it {
