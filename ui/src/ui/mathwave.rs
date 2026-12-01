@@ -32,6 +32,8 @@ struct Answer {
     key: u64,
     signal: Result<Arc<Signal>, &'static str>,
 }
+/// What `math_fit_tick` watches of a channel: operation, source A, source B, scale, FFT in Vrms.
+type Sig = (String, usize, usize, usize, bool);
 /// A math channel's last result and the key it was computed for.
 type Cached = Option<(u64, Result<Arc<Signal>, &'static str>)>;
 
@@ -53,8 +55,9 @@ impl Default for Math {
 pub(super) struct State {
     cache: [Cached; NMATH],
     worker: Option<Worker<Job, Answer>>,
-    /// (operation, source A, source B, scale) of each channel at the last tick, and which channels wait to be refitted
-    sig: [Option<(String, usize, usize, usize)>; NMATH],
+    /// (operation, source A, source B, scale, FFT in Vrms) of each channel at the last tick, and which channels wait to
+    /// be refitted
+    sig: [Option<Sig>; NMATH],
     fit_pending: [bool; NMATH],
 }
 impl State {
@@ -174,7 +177,20 @@ impl Ui {
     pub(super) fn math_fit_tick(&mut self) {
         for k in 0..NMATH {
             let c = self.m.math_ch(k);
-            let sig = (format!("{:?}", c.op), c.a, c.b, c.scale);
+            let sig = (format!("{:?}", c.op), c.a, c.b, c.scale, c.vrms);
+            // a new FFT unit started the scale from the source channel (`Model::fft_put_unit`); the source's own V/div
+            // is known here, also of a reference: refit it, unless a scale was set since (it differs then)
+            let unit_changed = self.math.state.borrow().sig[k].as_ref().is_some_and(|old| old.4 != sig.4);
+            if unit_changed && c.op == MathOp::Fft && c.scale == self.m.fft_unit_scale(k) {
+                let scale = crate::math::fft_start_scale(c.vrms, f64::from(self.math_source_vpd(k)));
+                if k == self.m.math_sel {
+                    self.m.math_scale = scale;
+                } else {
+                    self.m.maths[k].scale = scale;
+                }
+                self.math.state.borrow_mut().sig[k] = Some((sig.0, sig.1, sig.2, scale, sig.4));
+                continue;
+            }
             {
                 let mut st = self.math.state.borrow_mut();
                 match st.sig[k].replace(sig.clone()) {
@@ -601,15 +617,24 @@ mod tests {
         let mut ui = refs();
         (ui.m.math, ui.m.math_a) = (MathOp::Fft, MATH_REF_BASE);
         assert_eq!(Ui::fft_vertical(&ui.m.math_ch(0)), (10.0, -20.0, "dBV"));
+        ui.refs[0].as_mut().unwrap().vpd = 0.2;
+        ui.math_fit_tick();
         ui.m.math_offset = 1.5;
         ui.m.fft_put_unit(true);
+        ui.math_fit_tick();
         let (step, centre, unit) = Ui::fft_vertical(&ui.m.math_ch(0));
-        assert!(ui.m.math_offset == 0.0 && (step - 1.0).abs() < 1e-6 && (centre - 4.0).abs() < 1e-5 && unit == "Vrms");
+        assert!(ui.m.math_offset == 0.0 && (step - 0.2).abs() < 1e-6 && (centre - 0.8).abs() < 1e-5 && unit == "Vrms");
         ui.m.math_scale = 5;
         ui.m.fft_put_unit(true);
         assert_eq!(ui.m.math_scale, 5);
         ui.m.fft_put_unit(false);
+        ui.math_fit_tick();
         assert_eq!((ui.m.math_scale, ui.m.fft_vrms), (3, false));
+        // a unit and a scale in one step (`:FFT:UNIT VRMS;:FFT:SCAL ...`): the scale set stays
+        ui.m.fft_put_unit(true);
+        ui.m.math_scale = 7;
+        ui.math_fit_tick();
+        assert_eq!(ui.m.math_scale, 7);
     }
 
     /// The FFT labels the axes of a window of its own always, and of a shared one while its menu is open.

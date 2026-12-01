@@ -70,7 +70,15 @@ impl Model {
             return;
         }
         self.math_offset = 0.0;
-        let vpd = self.ch.get(self.math_a).map_or(1.0, |c| f64::from(c.volts_per_div()));
-        self.math_scale = crate::math::fft_start_scale(vrms, vpd);
+        self.math_scale = self.fft_unit_scale(self.math_sel);
+    }
+
+    /// The scale `fft_put_unit` starts FFT `k` at: from its source channel's V/div, or 1 V/div for another source. The
+    /// screen then refits an FFT of a reference to the reference's V/div (`math_fit_tick` of oos-ui), which the model
+    /// does not hold.
+    pub fn fft_unit_scale(&self, k: usize) -> usize {
+        let c = self.math_ch(k);
+        let vpd = self.ch.get(c.a).map_or(1.0, |ch| f64::from(ch.volts_per_div()));
+        crate::math::fft_start_scale(c.vrms, vpd)
     }
 }
