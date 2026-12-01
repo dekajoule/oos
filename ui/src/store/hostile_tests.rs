@@ -215,9 +215,12 @@ fn hostile_setup_files() {
 // Break it catches: a setup line that takes its first values before a later one is refused (#181)
 #[test]
 fn hostile_setup_refused_line_half_applied() {
-    let (m, bad) = parse_setup_lenient("bode_sweep = inf true 1 Rise 0 1 0\n");
+    let (m, bad) = parse_setup_lenient("delay = 1.5\nbode_sweep = inf true 1 Rise 0 1 0\ntrig_level = 0.5\n");
     assert_eq!(bad.len(), 1, "an infinite sweep time is refused: {bad:?}");
+    assert!(bad[0].starts_with("line 2: bode_sweep:"), "diagnostic names the line and key: {bad:?}");
     assert_eq!(m.bode_sw_time, Model::default().bode_sw_time, "and the refused line changes nothing");
+    let expected = Model { delay: 1.5, trig_level: 0.5, ..Model::default() };
+    assert_eq!(m, expected, "both neighboring lines apply and the refused line has no effect");
 }
 
 /// `ppm_into` (the power-on picture, `/etc/oos/splash.ppm` or one copied from removable media): returns for any
