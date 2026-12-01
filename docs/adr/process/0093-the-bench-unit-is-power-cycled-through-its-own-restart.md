@@ -30,8 +30,9 @@ pull request) stay.
   not answer cannot be restarted by its MCU (`--force` does not apply).
 - The frame and the steps before it are a second implementation of oos-ui's power path, kept in the tool so that every
   image with `flock` (ADR 0092) can be restarted from the bench computer, also when oos-ui hangs or has stopped,
-  once it has set up the MCU's port in this boot (assumed: the port's speed is oos-ui's; without it the MCU would
-  not take the frame, and the tool fails without a cut); the frame is the `dho` family's, other boards are refused.
+  once it has set up the MCU's port in this boot (the port's speed is the one oos-ui sets; verified on the unit only
+  with oos-ui running. Assumed, not yet verified on hardware: without it the MCU would not take the frame, and the
+  tool fails without a cut); the frame is the `dho` family's, other boards are refused.
 - The restart runs inside the session that holds the update lock, so the cut cannot fall outside it; the tool counts
   a dropped session as the cut only after the scope said the card was closed.
 

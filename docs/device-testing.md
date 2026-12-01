@@ -71,6 +71,20 @@ the new one; `--timeout S` (default 240) ends the wait with exit 1. On the unit 
 --until-started` took 38 s, down at once, up after 8 s, done after 29 s; a trial start made with the same restart by
 hand (the dialog through the web page) was confirmed.
 
+What the tool says when it cannot be sure (host-tested; on the unit not yet):
+
+- Every cut also needs the next power-on to boot OOS (`oos-update status` on the scope). In one-shot mode, the
+  default, or after a start that was not confirmed, it boots stock, which has no SSH: the tool refuses ("the next
+  power-on boots stock"). `--to-stock` cuts anyway; the update lock and a running `oos-update` still refuse.
+- With `mcu`, a session that ends after the card was closed but before the scope said the frame was written gives
+  "not known whether the restart was sent". The scope finishes by itself, either the restart or the card writable
+  again after 3 s; `status` or `--until-started` tells which. A card that cannot be made writable again is named:
+  `/oos` stays read-only until the next start.
+- `--until-started` counts a start as done only when it saw the start-up watcher run and end, and only with an
+  answer that holds the start-up's line; without one, exit 3, "the start could not be judged".
+- With an outlet, the scope keeps the lock until the tool ends, or at the latest the wait plus a minute, so a bench
+  computer that vanishes cannot keep it for ever.
+
 A run of the boot class with it:
 
 1. Dry run: `oos-update install FILE`.
