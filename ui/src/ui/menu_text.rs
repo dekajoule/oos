@@ -508,14 +508,7 @@ impl Ui {
                 }
             }
             Item::AcqSegIvl => seg_ivl_name(m.seg_ivl),
-            // a depth above the limit of Average shows the one in force, as the stock firmware does
-            Item::AcqDepth => match mdepths()[m.mdepth] {
-                (_, d) if d > m.mode_max_mem() => {
-                    let cap = mdepths().iter().find(|x| x.1 == m.mode_max_mem()).map_or("", |x| x.0);
-                    format!("{cap} (Average)")
-                }
-                (name, _) => name.into(),
-            },
+            Item::AcqDepth => mdepths()[m.mdepth].0.into(),
             Item::AcqAlias => {
                 self.alias_above().map_or(String::new(), |f| format!("above {}, Peak shows it", si_short(f, "Hz")))
             }
