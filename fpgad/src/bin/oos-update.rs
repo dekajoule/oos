@@ -922,14 +922,19 @@ fn boot(a: &Args) {
         None => {
             // nothing here ends the start: it is counted below whatever the reconciliation found (the card is opened
             // only when a kexec install is pending)
+            // a failed reconciliation keeps the mark for the next start: `kexec_missed` would clear it and report a
+            // missed install while the new build may run on trial
             match kexec::staged::reconcile(&p, || try_open_card(a, true)) {
-                Ok(r) => r.lines.iter().for_each(|l| tell(l)),
-                Err(e) => notice(&format!("update reconciliation failed: {}", e)),
-            }
-            match update::kexec_missed(&p, false) {
-                Ok(Some(m)) => notice(&m),
-                Ok(None) => {}
-                Err(e) => tell(&e),
+                Ok(r) => {
+                    r.lines.iter().for_each(|l| tell(l));
+                    match update::kexec_missed(&p, false) {
+                        Ok(Some(m)) => notice(&m),
+                        Ok(None) => {}
+                        Err(e) => tell(&e),
+                    }
+                }
+                Err(f) if f.pending => notice(&format!("update reconciliation failed: {}", f.why)),
+                Err(f) => tell(&format!("update reconciliation: {}", f.why)),
             }
         }
     }

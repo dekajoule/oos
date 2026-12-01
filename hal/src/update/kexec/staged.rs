@@ -138,18 +138,38 @@ pub fn install(
     install_locked(card, path, &package, keys, opt)
 }
 
+/// Why `reconcile` failed: before a pending install was known (the lock or the state: nothing about recovery, and
+/// with a read-only /oos on every start), or with one pending (`pending`: the card, the check or the rollback).
+#[derive(Debug)]
+pub struct Failed {
+    pub pending: bool,
+    pub why: String,
+}
+
 /// Before counting an ordinary start: a complete recovery write with a pending kexec mark is an installed trial,
-/// not a missed jump. An incomplete write is rolled back through the same verified transaction as a normal rollback.
-/// The card is opened (`open`) only when an install by kexec is pending. The caller reports a failure and counts the
-/// start all the same: the running OOS started from recovery, and a trial not counted is never rolled back by itself.
-pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, String> {
-    let _lock = lock(path)?;
-    let mut st = State::load(path).map_err(io("reading the update state"))?;
+/// not a missed jump. An incomplete write is rolled back through the same verified transaction as a normal rollback,
+/// which leaves recovery alone when it already holds the previous image. The card is opened (`open`) only when an
+/// install by kexec is pending. The caller reports a failure and counts the start all the same: the running OOS
+/// started from recovery, and a trial not counted is never rolled back by itself.
+pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, Failed> {
+    let before = |why: String| Failed { pending: false, why };
+    let _lock = lock(path).map_err(before)?;
+    let st = State::load(path).map_err(io("reading the update state")).map_err(before)?;
     let pending = st.current.clone().filter(|e| st.kexec.as_deref() == Some(&e.build) && st.trial == Some(0));
     let Some(cur) = pending else { return Ok(Report::default()) };
+    settle(path, st, &cur, open).map_err(|why| Failed { pending: true, why })
+}
+
+/// `reconcile` with the install `cur` pending: the card checked, recovery kept or rolled back, the mark cleared.
+fn settle(
+    path: &Path,
+    mut st: State,
+    cur: &Entry,
+    open: impl FnOnce() -> Result<Card, String>,
+) -> Result<Report, String> {
     let mut card = open()?;
     let mut report = Report::default();
-    if pending_complete(&mut card, &cur)? {
+    if pending_complete(&mut card, cur)? {
         st.event = "reconciled completed kexec install; first card start remains on trial".into();
         report.say(&st.event);
     } else {

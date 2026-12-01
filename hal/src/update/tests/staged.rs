@@ -314,7 +314,7 @@ fn reconciliation_failure_keeps_pending_evidence_and_never_arms_damaged_recovery
     card.cut = Some(Region::Recovery);
     assert!(slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).is_err());
     f.poke(SLOT_LBA + 5, b"bad rollback");
-    assert!(slot::reconcile(&f.state(), || Ok(f.card())).is_err());
+    assert!(slot::reconcile(&f.state(), || Ok(f.card())).unwrap_err().pending);
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
     assert_eq!(f.st().trial, Some(0));
     assert_eq!(&f.magic(), b"KRNL");
@@ -327,7 +327,10 @@ fn an_unreadable_state_is_an_error_not_an_unrestored_recovery() {
     let f = ready("slot-reconcile-state");
     std::fs::remove_file(f.state()).unwrap_or_default();
     std::fs::create_dir_all(f.state()).unwrap();
-    assert!(slot::reconcile(&f.state(), || panic!("the card is opened only for a pending install")).is_err());
+    // before anything is known to be pending: no card opened, and not reported as a pending install
+    assert!(
+        !slot::reconcile(&f.state(), || panic!("the card is opened only for a pending install")).unwrap_err().pending
+    );
 }
 
 // Break it catches: the card opened on every ordinary start. Opening it can fail (`open_card` ends the program), and
@@ -342,6 +345,26 @@ fn the_card_is_opened_only_for_a_pending_kexec_install() {
     let mut st = f.st();
     st.kexec = Some(KX_BUILD.into());
     st.save(&f.state()).unwrap();
-    assert!(slot::reconcile(&f.state(), || Err("no card".into())).unwrap_err().contains("no card"));
+    let failed = slot::reconcile(&f.state(), || Err("no card".into())).unwrap_err();
+    assert!(failed.pending && failed.why.contains("no card"));
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "a failed reconciliation keeps the mark");
+}
+
+// Break it catches: an interrupted install rolled back by writing recovery again although recovery already holds the
+// previous image's bytes (a cut before the recovery write began): a needless write of the card
+#[test]
+fn a_pending_install_with_the_previous_image_in_recovery_writes_nothing() {
+    let f = ready("slot-reconcile-kept");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    receive(&f, &package).unwrap();
+    let mut st = f.st();
+    st.kexec = Some(KX_BUILD.into());
+    st.save(&f.state()).unwrap();
+    // recovery back at the previous image, as if the recovery write had not begun
+    f.poke(RECOVERY_LBA, &bootimg_dt(1, 7));
+    let r = reconciled(&f);
+    assert!(!r.written, "{:?}", r.lines);
+    assert!(r.lines.iter().any(|l| l.contains("already holds")), "{:?}", r.lines);
+    assert!(f.st().kexec.is_none() && f.st().trial.is_none());
 }
