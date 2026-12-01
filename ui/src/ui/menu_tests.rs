@@ -142,6 +142,7 @@ fn pickers_open_and_set_the_value() {
 #[test]
 fn allowed_menu_marks_the_saved_value_even_with_identical_labels() {
     use super::*;
+    // The host currently offers IPv4 prefixes only. Inject IPv6 options to exercise a label collision.
     let saved = "2001:db8:1234:5678::/64";
     let offered = "2001:db8:1234:5679::/64";
     let mut ui = crate::ui::testkit::demo_ui();
@@ -209,6 +210,15 @@ fn allowed_menu_marks_the_saved_value_even_with_identical_labels() {
     assert_eq!(ui.sys.net_allow(), offered);
     open(&mut ui);
     assert_eq!(colors(&ui), [applied, idle]);
+    back(&mut ui);
+
+    // A real LAN choice is a single IPv4 prefix. The saved list can be longer than its picker label.
+    let saved_list = "192.0.2.0/24 198.51.100.0/24";
+    ui.remote.lans = crate::netacl::lans(&[("192.0.2.1".parse().unwrap(), "255.255.255.0".parse().unwrap())]);
+    ui.sys.set_net_allow(Some(saved_list));
+    open(&mut ui);
+    assert_ne!(ui.options(Item::RemAllow)[0], saved_list);
+    assert_eq!(colors(&ui), [applied, idle, idle], "only the full saved list is applied");
 }
 
 /// Every option of every item with a picker or segmented buttons can be selected and reads back as chosen.
