@@ -1154,6 +1154,7 @@ fn level_50_with_ac_trigger_coupling_counts_from_the_mean() {
         la: None,
         pairs: false,
         peak: false,
+        input: Default::default(),
     };
     ui.last[0] = Some(rec);
     ui.measured.stats[0] = crate::wave::stats(&v, dt);

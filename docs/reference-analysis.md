@@ -198,3 +198,62 @@ or C-PHY link throughput. The current serial SSC phase model removes its DC
 component, so a local estimated rate can exceed the preset nominal value even
 with DOWN selected. The PCIe-named presets are shaped NRZ test signals, not
 standards-compliant PCIe traffic or compliance generators.
+
+## FFT amplitude and sample validity
+
+FFT amplitudes use coherent window gain. Interior positive-frequency bins have twice the two-sided power; DC and
+Nyquist have their two-sided power, so alternating +1/-1 V reads 1 V RMS (0 dBV). RBW uses the finite window's
+`N sum(w²) / sum(w)²`, cached with its weights; a 16-sample Hann window has ENBW 1.600 bins.
+Math FFT, spectrum and distortion leave out non-finite padding at the ends of a record and reject a record with a
+non-finite sample between finite ones. Removing such a gap would change sample times and shift spectral lines. These definitions are host-tested, not yet verified on hardware.
+
+The analyser removes the record mean before searching AC lines, then adds its squared window response for display.
+DC at zero has its ordinary mean-square value; its positive-frequency skirt has the interior one-sided weight.
+A padded skirt can exceed the DC level and is not a separate physical AC line. Normal line search excludes that
+synthetic skirt; averaging and hold searches suppress it as the DC window lobe.
+
+Spectrum and stepped Bode retain the acquisition's raw, envelope, Peak or HiRes provenance, including in history.
+Captured references and known envelope rails from imports retain that provenance. Math propagates it through
+arithmetic and refuses an FFT of extrema. Files without representation metadata are assumed to contain samples.
+Display min/max pairs use the retained native samples when available. Acquisition envelopes and Peak min/max are
+refused with a sample-timing reason. HiRes uses its evenly spaced averaged points at their own interval; its filtering
+still limits the measured bandwidth. Changing acquisition mode does not relabel an old record.
+Spectrum and Results panes request native frames and eligible deep raw reads like measurements. A record that still
+contains only extrema remains unavailable for FFT. Free-sweep envelopes retain amplitude-only analysis with no phase.
+
+
+## Spectrum noise and integrated power
+
+Quantitative results use the Welch power density before display detection. Channel power integrates that density
+over the selected band, including partial FFT cells. DC and Nyquist have half-width cells containing their full
+one-sided power. The record mean contributes to the DC cell, without integrating its synthetic display skirt.
+Occupied bandwidth and adjacent-channel power use the same data. A missing density yields no integrated power.
+
+Average mode averages linear density as well as the displayed trace. Peak detection, MaxHold and MinHold remain
+visual tools: Peak does not increase integrated power; holds report quantitative data from the current record.
+The reported noise floor is mean density outside DC, outside each resolved line's main lobe and outside the reach of
+its side lobes (the window's side-lobe envelope) above 1 % of the floor, multiplied by actual RBW. The estimate sets
+that reach itself and narrows over a few rounds. It is the band mean of the remaining noise, including unresolved
+components, not side-lobe leakage; it is not a percentile calibrated for a fixed number of Welch segments. Where a
+window's side lobes cover the band (Rect or Hamming under a line far over the noise), no floor under them is
+visible: the floor then reads the least leaked 16 cells, an upper bound of the noise. The line search retains its conservative decile heuristic only for selecting lines.
+These definitions are tested with deterministic host noise ensembles, not yet verified on hardware.
+
+## Live spectrum cadence
+
+The background path is **not yet verified on hardware** and stays off by default. Opt in with
+`analysis.background = on` in `/oos/system.conf`. Host tests verify its scheduling and results; core placement and
+its effect on the unit's frame rate remain unverified.
+
+With that switch on, the live spectrum is measured on one background thread (`spectrum::measure`: decimation, Welch
+FFTs, detector, lines at FFT resolution, the optional distortion). The frame loop folds each result into the one trace
+state (`spectrum::fold`: averaging, holds, lines of the processed trace, the noise floor) and shows it. One job is out
+at most; the newest record that comes meanwhile waits in one slot, replaced by any newer one, and goes when the
+job is back and the budget allows, so the last record before a Stop gets its spectrum. A job starts no earlier than
+one frame (1/30 s) after the last and no earlier than twice the last job's duration, so the spectrum takes at most
+half of one core.
+A result is dropped when the source, the settings or the averaging changed while it was out. Stopped scopes,
+stored references, menu changes and SCPI compute at once and fold into the same trace state, so their results and
+the live ones average together. Auto RBW keeps the trace state when trigger jitter changes the record by one sample.
+If the thread disconnects, the next update computes in the frame loop. Without the thread (the default, host tests
+and the demo) every update computes at once.

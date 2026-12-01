@@ -182,6 +182,7 @@ fn full_eye_has_optional_panes_compact_placement_picker_and_live_return() {
     assert!(ui.eye_tap(close.x + 2, close.y + 2));
     assert!(!ui.eye_open());
     ui.refs[0] = Some(RefWave {
+        input: Default::default(),
         src: 0,
         color: 0,
         label: "test".into(),

@@ -20,7 +20,6 @@ ui/src/vpu.rs
 ui/store/src/paths.rs
 ui/system/src/ethlink.rs
 ui/system/src/ifaddrs.rs
-ui/system/src/mdns.rs
 ui/system/src/mdns/net.rs
 ui/system/src/net.rs
 ui/system/src/sntp.rs

@@ -260,6 +260,7 @@ mod tests {
             triggered: true,
             pairs: false,
             peak: false,
+            input: Default::default(),
         };
         ui.last[0] = Some(record);
         ui.m.meas_full_record = true;
@@ -292,6 +293,7 @@ mod tests {
             triggered: true,
             pairs: false,
             peak: false,
+            input: Default::default(),
         });
         ui.m.deskew_ch[2] = 9e-9;
         ui.select_workspace_source(WaveId::Ch(0));

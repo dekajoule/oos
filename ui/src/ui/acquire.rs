@@ -179,7 +179,7 @@ type Poll = fn(&mut Ui);
 /// What the frame loop takes on each frame from the services and the hardware probes, after the clock has moved, in
 /// this order (the order of the calls the list replaced). A new `*_poll` goes here, or into `POLLED_ELSEWHERE` with
 /// the place it is called from; `every_poll_is_in_polls` names one that is in neither.
-const POLLS: [(&str, Poll); 13] = [
+const POLLS: [(&str, Poll); 14] = [
     ("update_poll", Ui::update_poll),
     ("wlan_poll", Ui::wlan_poll),
     ("ntp_poll", Ui::ntp_poll),
@@ -193,6 +193,7 @@ const POLLS: [(&str, Poll); 13] = [
     ("mask_hw_poll", Ui::mask_hw_poll),
     ("zone_hw_poll", Ui::zone_hw_poll),
     ("la_probe_poll", Ui::la_probe_poll),
+    ("analysis_poll", Ui::analysis_poll),
 ];
 
 /// The polls that are called from elsewhere on purpose, and why. The list only gets shorter (ADR 0061).
@@ -236,6 +237,7 @@ impl Ui {
         self.step_polls(dt_wall);
         self.sample_capture_rate();
         self.step_guards();
+        self.m.pane_visible = self.pane_h() > 0;
         let (hw_seg, final_done) = self.step_run_state();
         // another mode, also one chosen while stopped: the next software average starts over. Before, it did only when
         // a record of another mode came, and Average, Normal and Average again in STOP blended the next record into the
@@ -904,7 +906,7 @@ impl Ui {
                 self.meas_bg.new = true;
             }
             let p1 = std::time::Instant::now();
-            self.analyzer_update();
+            self.analyzer_update_live();
             self.monitor_analyzer_update();
             self.protocol_watch();
             self.bode_update();
