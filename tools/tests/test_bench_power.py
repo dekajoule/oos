@@ -35,13 +35,15 @@ esac
 #   else `held`; MCU=other: not a dho board (exit 4), MCU=busycard: the card not closed (exit 6), MCU=dropped: the
 #   session drops before `closed` (255), MCU=closedonly: after `closed`, before the frame (255); else `closed`, the
 #   restart logged, `sent`, and the power goes (255; the time in $STATE/restarted), or MCU=stays (no cut, exit 5), or
-#   MCU=noreopen (no cut, the card not writable again, exit 7). A script without the frame's port is refused (exit 9).
+#   MCU=noreopen (no cut, the card not writable again, exit 7), or MCU=nowrite (the port not written, exit 9). A
+#   script without the frame's port is refused (exit 99).
 #   NEXT=stock: the next power-on boots stock, so a script that asks oos-update (and was not sent `to_stock=1`) ends
 #   after `held` (exit 8).
 # - the lock (`flock ... -c`): a scope that is down (exit 255), whose lock is taken (exit 1), busy (exit 3), or that
 #   holds its lock while its input stays open; then $STATE/released. Its command goes to $STATE/lockcmd; with
 #   NEXT=stock a command that asks oos-update ends (exit 8).
-# - the boot id: `old` until 2 s after a restart (nothing answers in between), then `new`; NEWID=never keeps `old`
+# - the boot id: `old` until 2 s after a restart (nothing answers in between), then `new`; NEWID=never keeps `old`,
+#   NEWID=now answers `new` at once
 # - the probe: uptime and watchers (one watcher at the first look, none after; WATCH=never: none ever, 70 s up); the
 #   verdict: VERDICT=good or bad, VERDICT=empty says nothing, VERDICT=down does not answer (255)
 SSH = r'''#!/bin/sh
@@ -54,7 +56,7 @@ case $cmd in
 	busy) echo 412; echo busy; exit 3 ;;
 	esac
 	script=$(cat)
-	case $script in *ttyS0*) ;; *) exit 9 ;; esac
+	case $script in *ttyS0*) ;; *) exit 99 ;; esac
 	echo held
 	case ${NEXT:-oos}:$script in stock:*"oos-update status"*) case $script in to_stock=1*) ;; *)
 		echo "next power-on: not OOS"; exit 8 ;; esac ;; esac
@@ -65,6 +67,7 @@ case $cmd in
 	esac
 	echo closed
 	[ "${MCU:-cuts}" != closedonly ] || exit 255
+	[ "${MCU:-cuts}" != nowrite ] || { echo "the frame could not be written"; exit 9; }
 	echo restart >> "$LOG"
 	echo sent
 	[ "${MCU:-cuts}" != stays ] || { echo "not restarted"; exit 5; }
@@ -83,7 +86,7 @@ case $cmd in
 	: > "$STATE/released" ;;
 *boot_id*)
 	if [ -f "$STATE/restarted" ] && [ "${NEWID:-}" != never ]; then
-		[ "$(date +%s)" -ge $(($(cat "$STATE/restarted") + 2)) ] || exit 255
+		[ "${NEWID:-}" = now ] || [ "$(date +%s)" -ge $(($(cat "$STATE/restarted") + 2)) ] || exit 255
 		echo new
 	else
 		echo old
@@ -197,6 +200,12 @@ class BenchPower(unittest.TestCase):
         self.assertEqual(self.run_tool("status", power="zigbee:x")[0], 2)
         self.assertEqual(self.run_tool("cycle", "--wait", "x")[0], 2)
         self.assertEqual(self.run_tool("reboot")[0], 2)
+        # a leading zero is no number to the shell's arithmetic: refused, for every command
+        self.assertEqual(self.run_tool("status", "--wait", "09")[0], 2)
+        self.assertEqual(self.run_tool("cycle", "--until-started", "--timeout", "08", power="mcu")[0], 2)
+        # stock has no SSH: its start cannot be watched
+        rc, out, calls = self.run_tool("cycle", "--to-stock", "--until-started", power="mcu")
+        self.assertEqual((rc, calls), (2, []), out)
 
     def test_mcu_cycle_restarts_the_scope_inside_the_lock(self):
         rc, out, calls = self.run_tool("cycle", power="mcu")
@@ -217,7 +226,8 @@ class BenchPower(unittest.TestCase):
                                (("cycle",), {"MCU": "other"}, "dho"),
                                (("cycle",), {"MCU": "busycard"}, "could not be closed"),
                                (("cycle",), {"MCU": "dropped"}, "not known"),
-                               (("cycle",), {"MCU": "closedonly"}, "not known whether the restart was sent")):
+                               (("cycle",), {"MCU": "closedonly"}, "not known whether the restart was sent"),
+                               (("cycle",), {"MCU": "nowrite"}, "could not be written")):
             rc, out, calls = self.run_tool(*args, power="mcu", **env)
             self.assertEqual((rc, calls), (2, []), f"{args} {env}: {out}")
             self.assertIn(why, out)
@@ -278,7 +288,9 @@ class BenchPower(unittest.TestCase):
         rc, out, _ = self.run_tool("cycle", "--until-started", "--timeout", "3", power="mcu", NEWID="never")
         self.assertEqual(rc, 1, out)
         self.assertIn("still waiting", out)
-        rc, out, _ = self.run_tool("cycle", "--until-started", "--timeout", "4", power="mcu", WATCH="never")
+        # the new boot answers at once, so the wait reaches `done` long before the time runs out on any computer
+        rc, out, _ = self.run_tool("cycle", "--until-started", "--timeout", "10", power="mcu", WATCH="never",
+                                   NEWID="now")
         self.assertEqual(rc, 1, "a start whose watcher was never seen is not done: " + out)
         self.assertIn("watcher", out)
         self.assertEqual(self.run_tool("cycle", "--timeout", "x", power="mcu")[0], 2)
@@ -317,26 +329,38 @@ class BenchPower(unittest.TestCase):
         update.chmod(0o755)
         script = (restart_script().replace("/etc/oos-board", str(board)).replace("/dev/ttyS0", str(tty))
                   .replace("/bin/oos-data-close", str(close)).replace("/bin/oos-update", str(update))
-                  .replace("sleep 3", "sleep 0"))
-        for kind, rc_want in (("OOS_BOARD=dho\n", 5), ("OOS_BOARD=mho\n", 4), ("krnl", 8), ("noreopen", 7)):
-            if kind in ("krnl", "noreopen"):
+                  .replace("sleep 3", "sleep 0").replace("timeout 10 ", ""))  # macOS has no timeout
+        for kind, rc_want in (("OOS_BOARD=dho\n", 5), ("OOS_BOARD=mho\n", 4), ("krnl", 8), ("noreopen", 7),
+                              ("tostock", 5), ("nowrite", 9)):
+            run = script
+            if kind == "tostock":  # the tool's first line with --to-stock: the KRNL selection does not stop it
+                (self.dir / "krnl").touch()
+                run = "to_stock=1\n" + script
+            elif kind == "nowrite":
+                run = script.replace(str(tty), str(self.dir))  # a directory: the write fails
+            elif kind in ("krnl", "noreopen"):
                 (self.dir / kind).touch()
+            if kind not in ("OOS_BOARD=dho\n", "OOS_BOARD=mho\n"):
                 kind = "OOS_BOARD=dho\n"
             board.write_text(kind)
             tty.write_bytes(b"")
             order.unlink(missing_ok=True)
-            p = subprocess.run(["sh", "-s"], input=script, capture_output=True, text=True)
+            p = subprocess.run(["sh", "-s"], input=run, capture_output=True, text=True)
             self.assertEqual(p.returncode, rc_want, p.stdout + p.stderr)
             if rc_want == 5:
                 self.assertEqual(tty.read_bytes(), RESTART)
                 self.assertEqual(order.read_text().split("\n")[:2], ["close 0", "reopen 5"])
                 self.assertEqual([w for w in p.stdout.split() if w in ("closed", "sent")], ["closed", "sent"])
+            elif rc_want == 9:
+                self.assertEqual(order.read_text().split("\n")[:2], ["close 0", "reopen 0"], "the card writable again")
+                self.assertIn("could not be written", p.stdout)
             elif rc_want == 7:
                 self.assertEqual(tty.read_bytes(), RESTART)
                 self.assertIn("could not be made writable again", p.stdout)
             else:
                 self.assertEqual((tty.read_bytes(), order.exists()), (b"", False), f"exit {rc_want}: nothing sent")
-            (self.dir / "krnl").unlink(missing_ok=True)
+            for marker in ("krnl", "noreopen"):
+                (self.dir / marker).unlink(missing_ok=True)
 
     def test_the_restart_script_is_read_whole(self):
         # sh -s reads its script while it runs: a session that drops after the card was closed must not cut the script
@@ -385,7 +409,12 @@ class BenchPower(unittest.TestCase):
         shell = self.dir / "sh-with-read-t"
         shell.write_text(f'#!/bin/sh\nexec {sh} {" ".join(args)} "$@"\n')
         shell.chmod(0o755)
-        cmd = cmd.replace("$lock", str(lock)).replace("$bound", "90").replace("$next_cmd", "")
+        update = self.dir / "oos-update"
+        update.write_text('#!/bin/sh\necho "boot magic   OOSK (next power-on: OOS)"\n')
+        update.chmod(0o755)
+        nxt = re.search(r"^next_cmd='(.+)'$", TOOL, re.M).group(1).replace("/bin/oos-update", str(update))
+        nxt = nxt.replace("timeout 10 ", "")  # macOS has no timeout
+        cmd = cmd.replace("$lock", str(lock)).replace("$bound", "90").replace("$next_cmd", nxt)
         p = subprocess.Popen(["sh", "-c", cmd], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True, env=dict(os.environ, SHELL=str(shell)))
         self.assertEqual(p.stdout.readline().strip(), "held")

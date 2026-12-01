@@ -63,8 +63,11 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
-case $wait in '' | *[!0-9]*) stop "--wait takes whole seconds" ;; esac
-case $timeout in '' | *[!0-9]*) stop "--timeout takes whole seconds" ;; esac
+# whole seconds without a leading zero, which the shell's arithmetic would read as octal
+case $wait in '' | *[!0-9]* | 0?*) stop "--wait takes whole seconds" ;; esac
+case $timeout in '' | *[!0-9]* | 0?*) stop "--timeout takes whole seconds" ;; esac
+[ $to_stock = 0 ] || [ $until_started = 0 ] ||
+	stop "--to-stock with --until-started: stock has no SSH, its start cannot be watched from here"
 
 # scope COMMAND: COMMAND on the scope over SSH, strict about its host key, one connection of its own (no shared
 # master: the end of the session is what lets the lock go); `ct` seconds to connect. Its input is the caller's: the
@@ -118,9 +121,10 @@ outlet() {
 # held, the refusal while another session holds it, and the release at the end ran on the unit (2026-11-29, with a
 # stand-in outlet). --force only for a scope that does not answer at all; a scope that answers and is busy is never cut.
 lock=/oos/update/state.lock
-# the next power-on must boot OOS (oos-update status reads the boot magic, fpgad/src/bin/oos-update.rs; it takes no
-# lock), else the cut would start stock, which has no SSH: exit 8, nothing switched; --to-stock leaves the check out
-next_cmd='/bin/oos-update status --quick | grep -q "next power-on: OOS" || { echo "next power-on: not OOS"; exit 8; };'
+# the next power-on must be known to boot OOS (oos-update status reads the boot magic, fpgad/src/bin/oos-update.rs; it
+# takes no lock; 10 s at most), else the cut may start stock, which has no SSH: exit 8, nothing switched; --to-stock
+# leaves the check out
+next_cmd='timeout 10 /bin/oos-update status --quick | grep -q "next power-on: OOS" || { echo "not OOS"; exit 8; };'
 [ $to_stock = 0 ] || next_cmd=
 bound=$((wait + 60))
 lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; $next_cmd echo held; read -t $bound _'"
@@ -179,8 +183,8 @@ trap release EXIT
 # before any of it runs, and with HUP and PIPE ignored a session that drops after the card was closed cannot stop it
 # half-way (assumed for the scope's dropbear and busybox sh, not yet verified on hardware): the frame goes, or the card
 # is writable again. `sent` follows the frame's write, so the tool knows the difference between the two.
-stock="the next power-on boots stock (one-shot mode, or a start not confirmed): nothing switched;"
-stock="$stock --to-stock to cut anyway"
+stock="the next power-on is not known to boot OOS (oos-update status did not say so: one-shot mode, a start not"
+stock="$stock confirmed, or the card not readable): nothing switched; --to-stock to cut anyway"
 mcu_cmd="flock -n $lock sh -s"
 restart_sh=$(cat <<'EOF'
 trap '' HUP PIPE
@@ -188,11 +192,15 @@ restart() {
 	if pidof oos-update; then echo busy; exit 3; fi
 	echo held
 	grep -qx OOS_BOARD=dho /etc/oos-board || { echo "not a dho board"; exit 4; }
-	[ "$to_stock" = 1 ] || /bin/oos-update status --quick | grep -q "next power-on: OOS" ||
-		{ echo "next power-on: not OOS"; exit 8; }
+	[ "$to_stock" = 1 ] || timeout 10 /bin/oos-update status --quick | grep -q "next power-on: OOS" ||
+		{ echo "not OOS"; exit 8; }
 	/bin/oos-data-close close || { echo "the card could not be closed"; exit 6; }
 	echo closed
-	printf '\372\005\003\074\257' >/dev/ttyS0
+	printf '\372\005\003\074\257' >/dev/ttyS0 || {
+		echo "the frame could not be written"
+		/bin/oos-data-close reopen || echo "the card could not be made writable again"
+		exit 9
+	}
 	echo sent
 	sleep 3
 	/bin/oos-data-close reopen || { echo "the card could not be made writable again"; exit 7; }
@@ -209,14 +217,15 @@ mcu_restart() {
 	case $rc in
 	255)
 		# a dropped session counts as the cut only after the scope said the frame was written
-		printf '%s\n' "$out" | grep -qx held || stop "mcu: the scope does not answer: nothing sent"
+		printf '%s\n' "$out" | grep -qx held || stop "mcu: the scope does not answer: nothing known to be sent"
 		printf '%s\n' "$out" | grep -qx closed ||
 			stop "mcu: the session ended before the card was closed: not known whether the restart was sent"
 		printf '%s\n' "$out" | grep -qx sent ||
 			stop "mcu: the session ended after the card was closed: not known whether the restart was sent" \
 				"(the scope finishes by itself: the restart, or the card writable again after 3 s);" \
 				"status or --until-started tells"
-		echo "restart sent: the scope's MCU cut the power"
+		echo "restart sent: the session ended after the frame was written, as the cut ends it" \
+			"(--until-started confirms the start)"
 		;;
 	1) stop "mcu: the update lock of the scope is taken, or flock is missing there" ;;
 	3) stop "mcu: oos-update runs on the scope: wait until it is done" ;;
@@ -224,8 +233,10 @@ mcu_restart() {
 	5) stop "mcu: the MCU did not cut the power within 3 s; the card is writable again, the USB stick stays unmounted" ;;
 	6) stop "mcu: the card could not be closed (/oos busy): nothing sent" ;;
 	8) stop "mcu: $stock" ;;
-	7) stop "mcu: the MCU did not cut the power, and the card could not be made writable again:" \
-		"/oos stays read-only until the next start" ;;
+	9) stop "mcu: the restart could not be written to the MCU's port: no cut (the scope's lines above say whether" \
+		"the card is writable again)" ;;
+	7) stop "mcu: the MCU did not cut the power, and /oos could not be made writable again: it stays read-only" \
+		"(or unmounted) until the next start; the USB stick stays unmounted" ;;
 	*) stop "mcu: the restart was not sent (exit $rc)" ;;
 	esac
 }

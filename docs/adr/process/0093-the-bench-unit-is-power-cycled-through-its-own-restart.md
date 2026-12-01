@@ -34,7 +34,7 @@ pull request) stay.
   with oos-ui running. Assumed, not yet verified on hardware: without it the MCU would not take the frame, and the
   tool fails without a cut); the frame is the `dho` family's, other boards are refused.
 - The restart runs inside the session that holds the update lock, so the cut cannot fall outside it; the tool counts
-  a dropped session as the cut only after the scope said the card was closed.
+  a dropped session as the cut only after the scope said the frame was written.
 
 ## Alternatives
 
