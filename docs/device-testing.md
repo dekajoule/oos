@@ -156,12 +156,21 @@ The set `fork` holds the 18 views of the comparison with the fork yottabytesolut
 below the full rate, Average with a count of 64 and a zoom at 1 ms/div (`--list`). One run of both takes about 9
 minutes; `--runs 3` shows the spread.
 
+Use `--triggered` to measure with Normal sweep on the same generator signal. Every repeat checks
+`:TRIGger:SWEep?` at the start and end of the timed interval. Both `acquired` and `used` must advance after
+settling. A missing or decreasing counter in any snapshot, a sweep other than Normal at either boundary, or a
+stalled counter fails the run with the view and repeat number. Check the generator wiring and trigger settings
+if acquisition stalls. The tool still resets the scope and switches the generator off. No result file is written
+on validation failure. Successful output names the mode and its JSON adds `"mode": "triggered"`. Auto remains the
+default and supplies the release baseline.
+
 It is not part of the run for a pull request. It runs when a release is prepared, before its pull request
 (`tools/changelog.py --release`), with the build of main against the baseline of the board, and whenever the
 maintainer asks for it, for instance to compare two builds.
 
 ```sh
 tools/device-bench.py --host IP --out run.json                        # the build running now
+tools/device-bench.py --host IP --triggered --out triggered.json       # require trigger delivery
 tools/device-bench.py --check run.json --baseline tools/bench/dho924s.json   # exit 1 on a step back
 tools/device-bench.py --compare a.json b.json                          # two runs side by side
 tools/bench-builds.sh IP installed HEAD --runs 3                       # two builds, deployed one after the other

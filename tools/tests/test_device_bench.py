@@ -1,14 +1,16 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""device-bench.py without a scope: the counters of a state line, the rates, the summary of runs, the comparison table
-and the steps back against a baseline."""
+"""device-bench.py without a scope: the timing and trigger checks, output, and comparisons against a baseline."""
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("device_bench", ROOT / "tools/device-bench.py")
@@ -19,6 +21,47 @@ STATE = ("fps 29.9 frames 1623 records 270 run Run status Auto t 56.4 step 2.2 m
          "present 0.0 ms pipeline Batch interp Exact acquired 289 used 281 dropped 7 measured 0 compress k 1")
 
 
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def read(self):
+        return self.now
+
+
+class BenchLink:
+    """SCPI replies use the settings choice and the counters of the OOS state line."""
+
+    def __init__(self, states, sweeps=()):
+        self.states = iter(states)
+        self.sweeps = iter(sweeps)
+        self.commands = []
+        self.sweep = "AUTO"
+
+    def send(self, command):
+        self.commands.append(command)
+        if command in ("*RST", ":TRIG:SWE AUTO"):
+            self.sweep = "AUTO"
+        elif command == ":TRIG:SWE NORM":
+            self.sweep = "NORM"
+
+    def query(self, command):
+        self.commands.append(command)
+        if command == ":TRIG:SWE?":
+            return next(self.sweeps, self.sweep)
+        if command == ":SYST:STAT?":
+            counts = next(self.states)
+            counters = "" if counts is None else f"acquired {counts[0]}"
+            if counts is not None and counts[1] is not None:
+                counters += f" used {counts[1]} dropped 0"
+            return STATE.replace("acquired 289 used 281 dropped 7", counters)
+        return {"*IDN?": "OOS,DHO804,,test", "*OPC?": "1", ":TIM:SCAL?": "1e-6",
+                ":ACQ:SRAT?": "1250000000", ":ACQ:MDEP?": "1000"}[command]
+
+
 def run(label, **views):
     """A result as `bench` writes it: per view the medians given (low = high = median)."""
     return {"label": label, "views": {v: {"summary": {k: {"median": x, "low": x, "high": x} for k, x in f.items()}}
@@ -26,6 +69,84 @@ def run(label, **views):
 
 
 class Bench(unittest.TestCase):
+    def fixture(self, states, *options, sweeps=(), runs=1):
+        clock = Clock()
+        link = BenchLink(states, sweeps)
+        stdout, stderr = StringIO(), StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "run.json")
+            with patch.object(bench, "Link", return_value=link), patch.multiple(
+                bench.time, sleep=clock.sleep, monotonic=clock.read, time=clock.read, perf_counter=clock.read,
+            ), redirect_stdout(stdout), redirect_stderr(stderr):
+                try:
+                    status = bench.main(["--host", "scope", "--views", "1ch-1us", "--measure", "2",
+                                         "--runs", str(runs), "--out", str(path), *options])
+                except SystemExit as exc:
+                    status = stderr.getvalue().strip() if exc.code == 2 else exc.code
+            result = json.loads(path.read_text()) if path.exists() else None
+        return status, result, stdout.getvalue(), link.commands
+
+    def assert_cleanup(self, commands):
+        self.assertEqual(commands[-3:], ["*RST", ":SOUR:OUTP OFF", "*OPC?"])
+
+    def assert_trigger_failure(self, states, reason, *, sweeps=(), runs=1):
+        status, result, output, commands = self.fixture(states, "--triggered", sweeps=sweeps, runs=runs)
+        self.assertIsInstance(status, str)
+        self.assertIn(f"1ch-1us repeat {runs}", status)
+        self.assertIn(reason, status)
+        self.assertIsNone(result)
+        self.assertEqual(output, "")
+        self.assert_cleanup(commands)
+
+    def test_auto_still_reports_a_stalled_view(self):
+        status, result, output, commands = self.fixture([(40, 35)] * 4)
+        self.assertEqual(status, 0)
+        self.assertNotIn("mode", result)
+        self.assertEqual(result["views"]["1ch-1us"]["runs"][0]["used_s"], 0)
+        self.assertTrue(output.startswith("1ch-1us "))
+        self.assertIn(":TRIG:SWE AUTO", commands)
+        self.assertNotIn(":TRIG:SWE?", commands)
+        self.assert_cleanup(commands)
+
+    def test_triggered_requires_normal_and_records_progress_in_each_repeat(self):
+        states = [(40, 35), (41, 36), (43, 37), (44, 38)]
+        status, result, output, commands = self.fixture(states * 2, "--triggered", runs=2)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["mode"], "triggered")
+        self.assertTrue(output.startswith("1ch-1us (triggered)"))
+        rates = result["views"]["1ch-1us"]["runs"]
+        self.assertEqual([(r["acq_s"], r["used_s"]) for r in rates], [(2, 1.5)] * 2)
+        self.assertEqual([cmd for cmd in commands if cmd.startswith(":TRIG:SWE") or cmd == ":SYST:STAT?"],
+                         ([":TRIG:SWE NORM", ":TRIG:SWE?"] + [":SYST:STAT?"] * 4 + [":TRIG:SWE?"]) * 2)
+        self.assert_cleanup(commands)
+
+    def test_triggered_requires_normal_at_both_boundaries(self):
+        for sweeps, boundary in [(("AUTO",), "start"), (("NORM", "SING"), "end")]:
+            with self.subTest(boundary=boundary):
+                self.assert_trigger_failure([(40, 35)] * 4, f"{boundary}: expected Normal sweep", sweeps=sweeps)
+
+    def test_triggered_rejects_missing_counters_at_each_snapshot(self):
+        for index, counts, name in ((0, None, "acquired"), (1, (41, None), "used"),
+                                    (2, None, "acquired"), (3, (44, None), "used")):
+            with self.subTest(index=index, counter=name):
+                states = [(40, 35), (41, 36), (43, 37), (44, 38)]
+                states[index] = counts
+                self.assert_trigger_failure(states, f"missing {name} counter")
+
+    def test_triggered_rejects_reset_even_if_the_counter_recovers(self):
+        self.assert_trigger_failure([(40, 35), (45, 37), (44, 38), (46, 39)], "acquired counter reset")
+
+    def test_triggered_rejects_a_reset_at_the_end(self):
+        self.assert_trigger_failure([(40, 35), (41, 36), (43, 37), (44, 36)], "used counter reset")
+
+    def test_triggered_rejects_startup_counts_without_interval_progress(self):
+        self.assert_trigger_failure([(40, 35)] * 4, "acquired counter did not advance")
+
+    def test_triggered_rejects_stalled_drawing_in_a_later_repeat(self):
+        good = [(40, 35), (41, 36), (43, 37), (44, 38)]
+        stalled = [(40, 35), (41, 35), (43, 35), (44, 35)]
+        self.assert_trigger_failure(good + stalled, "used counter did not advance", runs=2)
+
     def test_a_state_line_gives_its_counters(self):
         s = bench.parse_state(STATE)
         self.assertEqual((s["frames"], s["acq"], s["used"], s["dropped"]), (1623, 289, 281, 7))

@@ -6,6 +6,7 @@
   tools/device-bench.py --host <ip> --out main.json              every view, once
   tools/device-bench.py --host <ip> --runs 3 --out main.json     three runs a view: median and spread
   tools/device-bench.py --host <ip> --views 4ch-1us-peak,4ch-1us-zoom
+  tools/device-bench.py --host <ip> --triggered --out normal.json   require trigger delivery
   tools/device-bench.py --compare installed.json main.json       the two side by side, as a table
   tools/device-bench.py --check main.json --baseline tools/bench/dho924s.json   exit 1 on a step back
   tools/device-bench.py --list                                   the views
@@ -67,6 +68,7 @@ VIEWS = {
 FIELDS = ["pics_s", "used_s", "acq_s", "dropped_s", "step_ms", "render_ms", "opc_ms", "opc_p90_ms", "query_ms"]
 LIMITS = [("pics_s", "lower", 0.95, 0.0), ("used_s", "lower", 0.85, 0.0), ("step_ms", "higher", 1.3, 1.0),
           ("opc_ms", "higher", 1.5, 2.0)]
+TRIGGER_COUNTERS = (("acq", "acquired"), ("used", "used"))
 
 
 def all_views():
@@ -91,11 +93,11 @@ def pick(spec):
 
 def parse_state(text):
     """The counters of a `:SYSTem:STATe?` line (NaN for one that is missing)."""
-    def num(pattern):
+    def num(pattern, convert=float):
         m = re.search(pattern, text)
-        return float(m[1]) if m else math.nan
-    return {"t": time.time(), "fps": num(r"fps ([\d.]+)"), "frames": num(r"frames (\d+)"),
-            "acq": num(r"acquired (\d+)"), "used": num(r"acquired \d+ used (\d+)"),
+        return convert(m[1]) if m else math.nan
+    return {"t": time.monotonic(), "fps": num(r"fps ([\d.]+)"), "frames": num(r"frames (\d+)"),
+            "acq": num(r"\bacquired (\d+)(?= |$)", int), "used": num(r"\bacquired \d+ used (\d+)(?= |$)", int),
             "dropped": num(r"acquired \d+ used \d+ dropped (\d+)"), "step": num(r"step ([\d.]+) ms"),
             "render": num(r"render ([\d.]+) ms")}
 
@@ -125,11 +127,11 @@ def timed(link, command, n, pause=0.03):
     return out
 
 
-def setup(link, gen_ch, view):
+def setup(link, gen_ch, view, sweep="AUTO"):
     name, nch, tdiv, typ, zoom, depth, extra = view
     for c in ["*RST", "*CLS", ":SOUR:FUNC SQU", ":SOUR:FREQ 100000", ":SOUR:VOLT 3.3", ":SOUR:VOLT:OFFS 1.65",
               ":SOUR:OUTP ON", f":CHAN{gen_ch}:SCAL 1", f":CHAN{gen_ch}:OFFS -1.65", f":TRIG:EDGE:SOUR CHAN{gen_ch}",
-              ":TRIG:EDGE:LEV 1.65", ":TRIG:EDGE:SLOP POS", ":TRIG:SWE AUTO"]:
+              ":TRIG:EDGE:LEV 1.65", ":TRIG:EDGE:SLOP POS", f":TRIG:SWE {sweep}"]:
         link.send(c)
     on = [gen_ch] + [c for c in range(1, 5) if c != gen_ch][: nch - 1]
     for c in range(1, 5):
@@ -146,18 +148,49 @@ def setup(link, gen_ch, view):
     link.query("*OPC?")
 
 
-def measure(link, view, gen_ch, settle, length):
-    setup(link, gen_ch, view)
+def require_normal(link, repeat, boundary):
+    sweep = link.query(":TRIG:SWE?")
+    if sweep.upper() not in ("NORM", "NORMAL"):
+        raise SystemExit(f"device-bench: {repeat} {boundary}: expected Normal sweep, got {sweep!r}")
+
+
+def check_counters(state, previous, repeat):
+    for key, name in TRIGGER_COUNTERS:
+        value = state[key]
+        if math.isnan(value):
+            raise SystemExit(f"device-bench: {repeat}: missing {name} counter in :SYST:STAT?")
+        if previous is not None and value < previous[key]:
+            raise SystemExit(f"device-bench: {repeat}: {name} counter reset ({previous[key]} to {value})")
+
+
+def measure(link, view, gen_ch, settle, length, triggered_repeat=None):
+    setup(link, gen_ch, view, "NORM" if triggered_repeat else "AUTO")
     time.sleep(settle)
+    if triggered_repeat:
+        require_normal(link, triggered_repeat, "start")
     a = parse_state(link.query(":SYST:STAT?"))
+    if triggered_repeat:
+        check_counters(a, None, triggered_repeat)
+    previous = a
     steps, renders = [], []
-    end = time.time() + length
-    while time.time() < end:
+    end = a["t"] + length
+    while time.monotonic() < end:
         time.sleep(1)
         s = parse_state(link.query(":SYST:STAT?"))
+        if triggered_repeat:
+            check_counters(s, previous, triggered_repeat)
+        previous = s
         steps.append(s["step"])
         renders.append(s["render"])
-    r = rates(a, parse_state(link.query(":SYST:STAT?")), steps, renders)
+    b = parse_state(link.query(":SYST:STAT?"))
+    if triggered_repeat:
+        require_normal(link, triggered_repeat, "end")
+        check_counters(b, previous, triggered_repeat)
+        for key, name in TRIGGER_COUNTERS:
+            if b[key] == a[key]:
+                raise SystemExit(f"device-bench: {triggered_repeat}: {name} counter did not advance during "
+                                 "measurement (check generator wiring and trigger settings)")
+    r = rates(a, b, steps, renders)
     opc = timed(link, "*OPC?", 40)
     query = timed(link, ":TIM:SCAL?", 20)
     r.update(opc_ms=statistics.median(opc), opc_p90_ms=p90(opc), query_ms=statistics.median(query))
@@ -180,24 +213,35 @@ def build_of(link):
     return {"model": p[1] if len(p) > 1 else "?", "version": p[3] if len(p) > 3 else "?"}
 
 
+def print_view(name, s):
+    print(f"{name:22} " + "  ".join(f"{k} {fmt(s[k])}" for k in ("pics_s", "used_s", "step_ms", "opc_ms")),
+          flush=True)
+
+
 def bench(o):
     link = Link(o.host, o.port, timeout=30)
     views = pick(o.views)
     result = {"label": o.label, "date": time.strftime("%Y-%m-%d %H:%M"), **build_of(link),
               "settle_s": o.settle, "measure_s": o.measure, "runs": o.runs, "views": {}}
+    if o.triggered:
+        result["mode"] = "triggered"
     try:
         for view in views:
             runs = []
-            for _ in range(o.runs):
-                runs.append(measure(link, view, o.gen_ch, o.settle, o.measure))
-            result["views"][view[0]] = {"runs": runs, "summary": summary(runs)}
-            s = result["views"][view[0]]["summary"]
-            print(f"{view[0]:22} " + "  ".join(f"{k} {fmt(s[k])}" for k in ("pics_s", "used_s", "step_ms", "opc_ms")),
-                  flush=True)
+            for repeat in range(1, o.runs + 1):
+                context = f"{view[0]} repeat {repeat}/{o.runs}" if o.triggered else None
+                runs.append(measure(link, view, o.gen_ch, o.settle, o.measure, context))
+            s = summary(runs)
+            result["views"][view[0]] = {"runs": runs, "summary": s}
+            if not o.triggered:
+                print_view(view[0], s)
     finally:
         link.send("*RST")
         link.send(":SOUR:OUTP OFF")
         link.query("*OPC?")
+    if o.triggered:
+        for name, view_result in result["views"].items():
+            print_view(f"{name} (triggered)", view_result["summary"])
     if o.out:
         Path(o.out).write_text(json.dumps(result, indent=1) + "\n")
     return result
@@ -262,6 +306,7 @@ def main(argv=None):
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--settle", type=float, default=6.0)
     ap.add_argument("--measure", type=float, default=12.0)
+    ap.add_argument("--triggered", action="store_true", help="use Normal sweep and require acquired and used progress")
     ap.add_argument("--gen-ch", type=int, default=1, help="the input the generator's output is wired to")
     ap.add_argument("--label", default="run")
     ap.add_argument("--out")
@@ -284,6 +329,8 @@ def main(argv=None):
     if run is None:
         if not o.host:
             ap.error("--host, --compare, --check or --list")
+        if o.triggered and (o.runs < 1 or not math.isfinite(o.measure) or o.measure <= 0):
+            ap.error("--triggered needs positive --runs and a finite positive --measure")
         run = bench(o)
     if o.baseline:
         base = json.loads(Path(o.baseline).read_text())
