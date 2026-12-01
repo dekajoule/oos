@@ -4,6 +4,9 @@ OOS implements a **subset of Rigol DHO800/DHO900 SCPI**, including commands used
 
 This reference describes the repository implementation. Primary Rigol syntax was checked against the [DHO800/DHO900 Programming Guide](https://download.rigol.com/en/Manual/Digital%20Oscilloscope/DHO800/DHO800900_ProgrammingGuide_EN.pdf), including trigger MODE and waveform preamble definitions. Host tests against the interpreter establish the implemented behavior; they do not establish physical instrument or VISA-driver certification.
 
+RUN and Single also release a memory-recovery stop after RSS stabilizes; a refused request shows a toast.
+See [process memory containment](memory.md).
+
 ## Connection and syntax
 
 | Interface | Default | Implementation |
@@ -44,6 +47,9 @@ Waveform names are `CHAN1` through `CHAN4` as available on the model, and `R1` t
 | `:TFORce` or `:TRIGger:FORCe` | Explicitly accept a capture without requiring a trigger match. |
 | `:AUToscale` / `:AUToscale?` | Start ADC Autoset / query whether it is running. Autoset does not fit a reference. |
 | `:CLEar` | Clear display persistence and measurement statistics through the normal Clear action. |
+
+On a device restart after a process memory (RSS) exit, `:RUN` or `:SINGle` clears the durable acquisition latch once RSS has
+recovered. Setup recall alone cannot clear it. See [process memory containment](memory.md).
 
 There is one acquisition context. A loaded reference alongside live channels is a passive overlay. Selecting it as the primary trigger source enters stored-record acquisition. Changing a primary source preserves Run/Stop, preserves an armed Single, discards the previous source's trigger result, and re-arms a running acquisition in WAIT. Changing focus or a secondary source does not take over acquisition.
 

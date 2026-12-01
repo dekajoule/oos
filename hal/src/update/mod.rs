@@ -29,6 +29,7 @@ pub mod first;
 pub mod hash;
 pub mod inflate;
 pub mod kexec;
+pub mod output;
 pub mod pkg;
 
 pub use card::Card;
@@ -212,7 +213,7 @@ pub struct Lock(std::fs::File);
 impl Drop for Lock {
     fn drop(&mut self) {
         if let Err(e) = self.0.unlock() {
-            eprintln!("unlocking the update state: {}", e);
+            output::stderr(format_args!("unlocking the update state: {}", e));
         }
     }
 }
@@ -722,7 +723,7 @@ fn free(f: &std::fs::File) -> bool {
     }
     if let Err(e) = f.unlock() {
         // Still free: closing `f` gives the lock back too, only later if a child holds a copy.
-        eprintln!("unlocking the update state: {}", e);
+        output::stderr(format_args!("unlocking the update state: {}", e));
     }
     true
 }

@@ -74,6 +74,8 @@ What each run writes, and what to do when Storage does not show the stick:
 
 ### After the install
 
+After a process memory (RSS) exit, OOS starts with acquisition stopped until an explicit RUN or Single after memory recovery. See [[Troubleshooting]].
+
 OOS starts once, then the next power-on starts stock again ([how OOS starts](#how-oos-starts)). To start OOS once
 more, tap **System > Start OOS again** on OOS before you switch off, or run the same install from the stock system:
 it writes nothing but the selection. To stay on OOS, set **System > Boot mode** to **Persist** on OOS.
@@ -154,11 +156,18 @@ in a drawer: OOS only ever goes on a second card. The whole process takes about 
    On Linux (untested): `sudo umount /dev/sdX?*` instead of `diskutil`, and `/dev/sdX` instead of `/dev/rdiskM`, here
    and in step 4.
 
+   Use the whole SD card in a reader; see
+   [card target checks](https://github.com/dekajoule/oos/blob/main/docs/boot.md#medium).
+
    The tool refuses cards that do not have the stock layout. If the plan looks right, write it:
 
    ```sh
    sudo python3 boot/card-install.py install /dev/rdiskM --image "$img" --fallback-stock --execute
    ```
+
+   Raw writes check the stock layout and named byte limits; `misc` is left alone. Adding `--arm` selects OOS
+   through its four boot selector bytes, as in step 4, instead of writing a legacy `misc` command. These checked
+   host write paths are not yet verified on hardware.
 
    This saves the current `recovery` partition to `backups/`, writes OOS into `recovery`, reads it back, and copies
    the stock boot image into the empty `backup` partition. That copy is the fallback if the loader refuses OOS.

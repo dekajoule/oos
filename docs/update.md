@@ -31,6 +31,12 @@ Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/s
 
 ## What it protects against
 
+Raw writes check the stock layout and a named byte range at the write boundary; `misc` and the protected areas
+are never written. Boot selection changes only four bytes. Host tools preserve their containing sector for raw
+readers; the Rust scope writer uses buffered four-byte I/O. Early one-shot disarm also has an independent shell
+fallback when the updater fails or is missing. See [boot selection](boot.md#how-the-stock-loader-chooses) for the
+write guarantees and hardware verification status.
+
 | Failure | What happens |
 |---|---|
 | package damaged in transfer, or not signed by a trusted key (the community key is public, so this stops mistakes, not an attacker: see "Keys") | refused before anything is written |
@@ -226,6 +232,7 @@ and `--new-dt` write the image directly: then power-cycle to start it on trial.
 | `oos-update install FILE [--execute] [--downgrade] [--force] [--no-kexec \| --new-dt]` | see above |
 | `oos-update kexec-check FILE` | load and unload the package's kernel for a kexec start; nothing written |
 | `oos-update rollback [--execute]` | slot -> recovery (checked against its SHA-256 first), arm OOS |
+| `oos-update disarm` | early boot: restore stock selection without reading or changing update state; used by `oos-oneshot` after waiting up to ten seconds for the card node |
 | `oos-update confirm` | end a trial by hand (after stopping oos-ui for development, `/tmp/oos-ui.off`) |
 | `oos-update mode persist` / `oneshot` | persist: OOS arms itself again after each confirmed start, and is selected for the next power-on at once; oneshot: stock is selected at once. The GUI has this as System > Boot mode |
 | `oos-update verify FILE` | signature and image check, anywhere (`--keys` only here and for card-file tests) |
@@ -234,6 +241,9 @@ and `--new-dt` write the image directly: then power-cycle to start it on trial.
 Logs: `/tmp/oos-update.log` (start count, watcher), `/tmp/oos-update.job` (GUI / web job), state `/oos/update/state`.
 
 ## Trial rules (`oos_hal::update::judge`)
+
+A process memory (RSS) exit restarts into STOP through a durable RUN latch. The update watcher keeps its existing
+trial rules. See [process memory containment](memory.md).
 
 - good: oos-ui has run 20 s without a restart and the start-up wrote `end` or `abort` (no acquisition hardware in the
   image: oos-ui alone); at 180 s also with a start-up still running, if oos-ui runs stable.
@@ -301,6 +311,14 @@ and put into its slot by the frame loop, which answers then; while one is parsed
    `/tmp/oos-update.log` after ~20 s past the start-up.
 4. Rollback test: `oos-update rollback --execute`, power-cycle, check the build in About.
 5. Time of `install` (two 31 MB writes plus read-back on the SD card) and of the upload over 100 Mbit.
+
+## Progress output
+
+Closing the command's stdout reader does not interrupt an install, rollback, boot selection or cleanup.
+After the first output error the updater drops further stdout; errors other than a broken pipe are reported
+once on stderr, also without panicking if that reader has closed. The exit status remains the command's result.
+This protects reporting only. Storage failures still follow the existing update error and rollback paths.
+This behaviour is host-tested with closed sockets and injected partial writes, not yet verified on hardware.
 
 ## Kexec payload and watchdog margin
 

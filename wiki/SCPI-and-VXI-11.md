@@ -6,6 +6,9 @@ How to control OOS from a computer: the ways in (raw socket, VXI-11/VISA, MCP), 
 
 The complete reference with every detail is [docs/scpi.md](https://github.com/dekajoule/oos/blob/main/docs/scpi.md); the code is [ui/src/scpi.rs](https://github.com/dekajoule/oos/blob/main/ui/src/scpi.rs) with one file per subsystem in [ui/src/scpi/](https://github.com/dekajoule/oos/tree/main/ui/src/scpi). This page is the guide; where they differ, the code holds.
 
+RUN and Single also release a memory-recovery stop after RSS stabilizes; a refused request shows a toast.
+See [process memory containment](https://github.com/dekajoule/oos/blob/main/docs/memory.md).
+
 ## Contents
 
 - [Ways in](#ways-in)
@@ -485,3 +488,6 @@ After configuring, read back the settings and check `:SYST:ERR?`: an OOS value c
 | `*OPC?` never answers | a `:SINGle` without a trigger: `:TFORce`, or a timeout |
 
 Logs: `/tmp/oos-ui.log` on the scope (over SSH). Report problems with the command, the answer and `:SYST:ERR?` in an [issue](https://github.com/dekajoule/oos/issues).
+
+After a process memory (RSS) exit, `:RUN` resumes acquisition once RSS recovers. Setup recall alone cannot release
+the restart latch. See [[Troubleshooting]].

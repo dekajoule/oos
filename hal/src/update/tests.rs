@@ -1082,6 +1082,33 @@ fn kexec_stage_takes_kexec_tools_for_the_same_tree_too() {
     assert!(staged.expect("a kexec start").tree.is_none());
 }
 
+// macOS rejects flock on sockets; Linux accepts it, so this fault injection is host-specific.
+#[cfg(target_os = "macos")]
+#[test]
+fn lock_cleanup_with_closed_stderr_does_not_panic() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "OOS_TEST_LOCK_DIAGNOSTIC";
+    if std::env::var_os(CHILD).is_some() {
+        let (writer, _reader) = UnixStream::pair().unwrap();
+        let file = std::fs::File::from(OwnedFd::from(writer));
+        assert!(file.unlock().is_err(), "socket cannot be an update lock");
+        drop(Lock(file));
+        return;
+    }
+    let (writer, reader) = UnixStream::pair().unwrap();
+    drop(reader);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "update::tests::lock_cleanup_with_closed_stderr_does_not_panic", "--nocapture"])
+        .env(CHILD, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(writer)))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{}", status);
+}
+
 // Break it catches: the refusal of a kexec start recorded while the caller still holds the update lock. A second flock
 // in the same process waits for ever: oos-update hung with the FPGA drivers half removed, no warm restart. The
 // harness waits a bounded time for the call, so the hang fails the test instead of stalling it.

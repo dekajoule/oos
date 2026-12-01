@@ -159,6 +159,10 @@ impl Default for Seen {
 /// records shown after it (`stop_replay`). ADR 0062.
 #[derive(Default)]
 pub(super) struct Stop {
+    #[cfg(any(target_os = "linux", test))]
+    pub memory_run: bool,
+    #[cfg(any(target_os = "linux", test))]
+    pub memory_hold: bool,
     /// the request number of the final frame, counted at every RUN (`OperationToken::Stop`)
     pub final_req: u64,
     /// waiting for the final frame: until when (`STOP_FINAL_WAIT`)
@@ -232,12 +236,46 @@ struct StepTake {
 }
 
 impl Ui {
+    /// RSS containment also holds an empty source: it must not request its initial record while stopped.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn memory_hold(&mut self, held: bool) {
+        self.stop.memory_hold = held;
+        if !held {
+            return;
+        }
+        self.m.run = RunState::Stop;
+        self.m.status = TrigStatus::Stop;
+        if self.last.iter().all(Option::is_none) {
+            self.cleared = true;
+        }
+    }
+
+    /// STOP remains gated after RSS recovers until an explicit arm is accepted.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn memory_held(&self) -> bool {
+        self.stop.memory_hold
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn memory_run_requested(&mut self) {
+        self.stop.memory_run = true;
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn take_memory_run(&mut self) -> bool {
+        std::mem::take(&mut self.stop.memory_run)
+    }
+
     /// One frame: the polls, the run state, the records of this step, their measurements and the trace brightness.
     pub fn step(&mut self, dt_wall: f64) {
         self.step_polls(dt_wall);
         self.sample_capture_rate();
         self.step_guards();
         self.m.pane_visible = self.pane_h() > 0;
+        #[cfg(any(target_os = "linux", test))]
+        if self.stop.memory_hold {
+            self.memory_hold(true);
+        }
         let (hw_seg, final_done) = self.step_run_state();
         // another mode, also one chosen while stopped: the next software average starts over. Before, it did only when
         // a record of another mode came, and Average, Normal and Average again in STOP blended the next record into the
