@@ -38,7 +38,8 @@ esac
 #   holds its lock while its input stays open; then $STATE/released. Its command goes to $STATE/lockcmd; with
 #   NEXT=stock a command that asks oos-update ends (exit 8).
 # - the boot id: `old` until 2 s after a restart (nothing answers in between), then `new`; NEWID=never keeps `old`
-# - the probe: uptime and watchers (one watcher at the first look, none after); the verdict: VERDICT=good or bad
+# - the probe: uptime and watchers (one watcher at the first look, none after; WATCH=never: none ever, 70 s up); the
+#   verdict: VERDICT=good or bad, VERDICT=empty says nothing, VERDICT=down does not answer (255)
 SSH = r'''#!/bin/sh
 for a; do cmd=$a; done
 [ "${SCOPE:-idle}" != down ] || exit 255
@@ -85,8 +86,10 @@ case $cmd in
 	fi ;;
 *uptime*)
 	# as `grep -c` does, the probe exits 1 when it counts no watcher
+	if [ "${WATCH:-}" = never ]; then echo 70; echo 0; exit 1; fi
 	if [ -f "$STATE/watched" ]; then echo 40; echo 0; exit 1; else : > "$STATE/watched"; echo 20; echo 1; fi ;;
 *dmesg*)
+	case ${VERDICT:-good} in empty) exit 0 ;; down) exit 255 ;; esac
 	if [ "${VERDICT:-good}" = good ]; then
 		echo "oos-update: build B on trial (start 1)"
 		echo "oos-update: build B confirmed (trial passed)"
@@ -259,10 +262,20 @@ class BenchPower(unittest.TestCase):
         rc, out, _ = self.run_tool("on", "--until-started", power=f"cmd:{self.dir / 'outlet'}")
         self.assertEqual(rc, 2, "on --until-started is for a scope that is off: " + out)
 
+    def test_until_started_needs_a_verdict(self):
+        # no answer, or no start-up line, after the watcher ended: the start is not known to be good
+        for verdict in ("empty", "down"):
+            rc, out, _ = self.run_tool("cycle", "--until-started", power="mcu", VERDICT=verdict)
+            self.assertEqual(rc, 3, f"{verdict}: {out}")
+            self.assertIn("could not be judged", out)
+
     def test_until_started_gives_up(self):
         rc, out, _ = self.run_tool("cycle", "--until-started", "--timeout", "3", power="mcu", NEWID="never")
         self.assertEqual(rc, 1, out)
         self.assertIn("still waiting", out)
+        rc, out, _ = self.run_tool("cycle", "--until-started", "--timeout", "4", power="mcu", WATCH="never")
+        self.assertEqual(rc, 1, "a start whose watcher was never seen is not done: " + out)
+        self.assertIn("watcher", out)
         self.assertEqual(self.run_tool("cycle", "--timeout", "x", power="mcu")[0], 2)
 
     def test_the_lock_goes_when_the_tool_ends(self):

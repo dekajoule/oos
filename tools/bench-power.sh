@@ -231,12 +231,14 @@ mcu_restart() {
 }
 
 # waiting for the start: the boot id tells a new start from the old one; the start-up check has ended when its
-# watcher (`oos-update watch`) has been seen and is gone (or after 60 s of uptime without it); then what oos-update and
-# the start-up said is printed and judged. Their output counts whatever their exit status (`grep -c` gives 1 for a
-# count of 0); a session that did not connect prints nothing.
+# watcher (`oos-update watch`) has been seen and is gone (a start whose watcher was never seen is not done: the time
+# runs out); then what oos-update and the start-up said is printed and judged, and without an answer that holds the
+# start-up's line the start could not be judged (exit 3). The probe's output counts whatever its exit status (`grep -c`
+# gives 1 for a count of 0); a session that did not connect prints nothing.
 id_cmd='cat /proc/sys/kernel/random/boot_id'
 probe_cmd='cut -d. -f1 /proc/uptime; ps | grep -c "[o]os-update watch" || true'
-verdict_cmd='dmesg | grep "oos-update:" | sed "s/^.*oos-update: /oos-update: /"; cat /tmp/oos-update.notice 2>/dev/null; tail -n 1 /tmp/oos-boot.status 2>/dev/null | sed "s/^/start-up: /"'
+verdict_cmd='dmesg | grep "oos-update:" | sed "s/^.*oos-update: /oos-update: /"; cat /tmp/oos-update.notice 2>/dev/null'
+startup_cmd='tail -n 1 /tmp/oos-boot.status 2>/dev/null | sed "s/^/start-up: /"'
 started() {
 	old=$1
 	t0=$(date +%s)
@@ -247,6 +249,7 @@ started() {
 	while :; do
 		el=$(($(date +%s) - t0))
 		if [ "$el" -ge "$timeout" ]; then
+			[ $stage != done ] || [ $seen = 1 ] || stage="done (the start-up watcher was never seen)"
 			echo "bench-power.sh: still waiting for: $stage, after $timeout s" >&2
 			exit 1
 		fi
@@ -269,10 +272,14 @@ started() {
 			set +f
 			if [ $# = 2 ] && case $1$2 in *[!0-9]*) false ;; esac; then
 				[ "$2" = 0 ] || seen=1
-				if [ "$2" = 0 ] && { [ $seen = 1 ] || [ "$1" -ge 60 ]; }; then
+				if [ "$2" = 0 ] && [ $seen = 1 ]; then
 					echo "done  $el s"
-					said=$(scope "$verdict_cmd" </dev/null 2>/dev/null) || :
+					said=$(scope "$verdict_cmd; $startup_cmd" </dev/null 2>/dev/null) || said=
 					printf '%s\n' "$said" | sed 's/^/  /'
+					if ! printf '%s\n' "$said" | grep -q '^start-up: '; then
+						echo "bench-power.sh: the start could not be judged (no answer, or no start-up line)" >&2
+						exit 3
+					fi
 					if printf '%s\n' "$said" |
 						grep -qiE 'failed|not clean|by hand|restored|rolled back|^start-up:.*abort'; then
 						echo "bench-power.sh: the start was not good" >&2
