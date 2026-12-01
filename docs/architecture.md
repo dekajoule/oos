@@ -53,7 +53,7 @@ flowchart TB
     hw["FPGA, front ends, ADC, panel MCU, display, touch"]
     rcs -- "starts" --> ui
     rcs -- "cold-boot --execute" --> fpgad
-    rcs -- "finish install, count trial" --> update
+    rcs -- "finish install, reconcile, count trial" --> update
     update -- "state and slot ownership" --> data
     rcs -- "starts" --> net
     rcs -- "starts" --> bt

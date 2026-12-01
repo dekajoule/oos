@@ -18,8 +18,8 @@ recovery image as rollback and installing the candidate through the ordinary upd
 
 Recovery stays intact until the candidate reaches rcS. A staged candidate is never recorded as a rollback image.
 Slot ownership is persisted before writing, so an interrupted stage can be retried without appropriating unknown data.
-Recovery writes select stock first and are read back before arming OOS. The first card start remains the first
-trial start.
+Recovery writes select stock first and are read back before arming OOS. Interrupted completion is reconciled against
+actual image hashes before counting a trial. The first card start remains the first trial start.
 
 Both loaders refuse an arithmetic overflow of the payload. The staged handoff is held to a finite ceiling; the
 whole-package handoff only warns above it, because a full image's package already makes about as much and refusing

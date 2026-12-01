@@ -108,16 +108,21 @@ fn notice(msg: &str) {
 }
 
 fn open_card(a: &Args, write: bool) -> Card {
+    try_open_card(a, write).unwrap_or_else(|e| die(&e))
+}
+
+/// `open_card` for a caller that goes on without the card.
+fn try_open_card(a: &Args, write: bool) -> Result<Card, String> {
     let path = a.val("--card").unwrap_or("/dev/mmcblk0");
     if path == "/dev/mmcblk0" {
         // the boot card of this board, as oos-oneshot checks
         let ctl = oos_hal::target::ACTIVE.card_controller;
         let dev = std::fs::canonicalize("/sys/block/mmcblk0/device").ok();
         if !dev.is_some_and(|d| d.to_string_lossy().contains(ctl)) {
-            die(&format!("mmcblk0 is not the SD card on {}: not touching it", ctl));
+            return Err(format!("mmcblk0 is not the SD card on {}: not touching it", ctl));
         }
     }
-    Card::open(Path::new(path), write).unwrap_or_else(|e| die(&format!("{}: {}", path, e)))
+    Card::open(Path::new(path), write).map_err(|e| format!("{}: {}", path, e))
 }
 
 /// The SD card as the stock system names it.
@@ -723,9 +728,13 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
             // cannot confirm a damaged recovery
             let st = State::load(p).unwrap_or_default();
             let began = st.trial.is_some() && st.current.as_ref().is_some_and(|c| c.build.trim() == build.trim());
+            let mut reconciled = !began;
             let back = if began && st.previous.is_some() {
                 match update::rollback(&mut c, p, "its install after the kexec start failed", true, None) {
-                    Ok(_) => "the previous build was written back, it starts at the next power-on".to_string(),
+                    Ok(_) => {
+                        reconciled = true;
+                        "the previous build was written back, it starts at the next power-on".to_string()
+                    }
                     Err(r) => {
                         format!("writing the previous build back FAILED too ({}): the next power-on starts stock", r)
                     }
@@ -734,7 +743,9 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
                 "the next power-on starts the previous build (or stock in one-shot mode)".to_string()
             };
             let m = format!("Update {} ran when started by kexec, but its install failed: {}; {}", short, e, back);
-            let _ = update::kexec_clear(p, &m);
+            if reconciled {
+                let _ = update::kexec_clear(p, &m);
+            }
             notice(&m);
             // kept in RAM until the next start: what damaged it shows in the bytes
             tell(&format!("the handoff stays at {} until the next start", file));
@@ -908,11 +919,19 @@ fn boot(a: &Args) {
             notice(m);
             return;
         }
-        None => match update::kexec_missed(&p, false) {
-            Ok(Some(m)) => notice(&m),
-            Ok(None) => {}
-            Err(e) => tell(&e),
-        },
+        None => {
+            // nothing here ends the start: it is counted below whatever the reconciliation found (the card is opened
+            // only when a kexec install is pending)
+            match kexec::staged::reconcile(&p, || try_open_card(a, true)) {
+                Ok(r) => r.lines.iter().for_each(|l| tell(l)),
+                Err(e) => notice(&format!("update reconciliation failed: {}", e)),
+            }
+            match update::kexec_missed(&p, false) {
+                Ok(Some(m)) => notice(&m),
+                Ok(None) => {}
+                Err(e) => tell(&e),
+            }
+        }
     }
     let running = update::running_build();
     match update::boot_started(&p, running.as_deref()) {

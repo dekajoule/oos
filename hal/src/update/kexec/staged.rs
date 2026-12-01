@@ -3,7 +3,7 @@
 
 //! A signed candidate in the existing rollback region. The ordinary install remains the only recovery writer.
 
-use crate::update::{card::Region, check_image, hash, install_locked, io, lock, pkg};
+use crate::update::{card::Region, check_image, hash, install_locked, io, lock, pkg, rollback_locked};
 use crate::update::{Card, Entry, InstallOpt, Report, State};
 use std::path::Path;
 
@@ -136,4 +136,38 @@ pub fn install(
     let st = State::load(path).map_err(io("reading the update state"))?;
     check_recovery(card, &st, &h.manifest.sha256)?;
     install_locked(card, path, &package, keys, opt)
+}
+
+/// Before counting an ordinary start: a complete recovery write with a pending kexec mark is an installed trial,
+/// not a missed jump. An incomplete write is rolled back through the same verified transaction as a normal rollback.
+/// The card is opened (`open`) only when an install by kexec is pending. The caller reports a failure and counts the
+/// start all the same: the running OOS started from recovery, and a trial not counted is never rolled back by itself.
+pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, String> {
+    let _lock = lock(path)?;
+    let mut st = State::load(path).map_err(io("reading the update state"))?;
+    let pending = st.current.clone().filter(|e| st.kexec.as_deref() == Some(&e.build) && st.trial == Some(0));
+    let Some(cur) = pending else { return Ok(Report::default()) };
+    let mut card = open()?;
+    let mut report = Report::default();
+    if pending_complete(&mut card, &cur)? {
+        st.event = "reconciled completed kexec install; first card start remains on trial".into();
+        report.say(&st.event);
+    } else {
+        report = rollback_locked(&mut card, path, "interrupted kexec install", true, None)?;
+        st = State::load(path).map_err(io("reading restored update state"))?;
+    }
+    st.kexec = None;
+    st.staged = None;
+    st.save(path).map_err(io("recording the reconciled kexec install"))?;
+    Ok(report)
+}
+
+/// Whether recovery holds the pending image `cur` whole (its SHA-256 and a valid image).
+fn pending_complete(card: &mut Card, cur: &Entry) -> Result<bool, String> {
+    let len = usize::try_from(cur.len)
+        .ok()
+        .filter(|n| (1..=Region::Recovery.max()).contains(n))
+        .ok_or("pending recovery image length is invalid")?;
+    let (image, sha) = card.read_image(Region::Recovery, len).map_err(io("reading pending recovery"))?;
+    Ok(sha == cur.sha256 && check_image(&image).is_ok())
 }
