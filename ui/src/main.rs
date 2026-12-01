@@ -1531,9 +1531,9 @@ mod tests {
         let ui = ui::testkit::demo_ui();
         let mut startup = ui::startup_store::Startup::spawn(path.clone(), None);
         observe_setup(&mut startup, &ui, std::time::Duration::ZERO);
-        observe_setup(&mut startup, &ui, std::time::Duration::from_secs(59));
+        observe_setup(&mut startup, &ui, std::time::Duration::from_secs(9));
         assert!(!startup.pending());
-        observe_setup(&mut startup, &ui, std::time::Duration::from_secs(60));
+        observe_setup(&mut startup, &ui, std::time::Duration::from_secs(10));
         assert!(startup.pending());
         let expected = store::setup_text(ui.setup_model());
         startup.flush(expected.clone());
@@ -1574,7 +1574,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         observe_setup(&mut startup, &ui, std::time::Duration::ZERO);
-        observe_setup(&mut startup, &ui, std::time::Duration::from_secs(60));
+        observe_setup(&mut startup, &ui, std::time::Duration::from_secs(10));
         assert!(!startup.pending());
         std::fs::remove_dir_all(dir).unwrap();
     }

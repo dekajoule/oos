@@ -436,7 +436,7 @@ Builds for the unit: `--target aarch64-unknown-linux-musl` (static, rust-lld).
 
 The device loop samples setup text every two seconds on its own monotonic clock. `ui::startup_store` uses the
 shared `Worker` for one storage operation at a time and keeps only the newest candidate, bounded to 64 KiB. Each
-observed edit restarts a 60-second stability window; no candidate is promoted until acquisition startup records
+observed edit restarts a 10-second stability window; no candidate is promoted until acquisition startup records
 a successful finish, or no startup screen was requested. Dismissing a failed or stalled startup does not qualify.
 An unchanged restored setup needs no first write. A crash or mains switch-off before promotion leaves the previous
 startup setup in place.

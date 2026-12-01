@@ -55,9 +55,9 @@ Signatures protect against damaged files, not against an attacker: the community
 
 OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `parameter` partitions.
 
-OOS remembers changed settings automatically once they have stayed unchanged for 60 seconds after startup succeeds.
+OOS remembers changed settings automatically once they have stayed unchanged for 10 seconds after startup succeeds.
 This also works when OOS starts without a startup screen. Switching off at the mains or a crash before that save
 keeps the previous startup settings. If you keep editing, the wait starts again with each change, so the unsaved
-changes can be older than a minute. Use the power key to save the current settings before switching off. A slow or
+changes can be older than ten seconds. Use the power key to save the current settings before switching off. A slow or
 stalled storage write delays that shutdown until the write finishes. You can also choose a setup slot and use
 **Storage > Save setup**. Automatic startup saving is not yet verified on hardware.

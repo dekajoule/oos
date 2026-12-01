@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
-const STABLE: Duration = Duration::from_secs(60);
+const STABLE: Duration = Duration::from_secs(10);
 const MAX_TEXT: usize = 64 * 1024;
 type Saved = std::io::Result<String>;
 
@@ -141,9 +141,9 @@ mod tests {
     fn a_crashing_candidate_cannot_replace_the_working_setup() {
         let (mut s, jobs, _results) = manual();
         at(&mut s, "candidate", 0);
-        at(&mut s, "candidate", 59);
+        at(&mut s, "candidate", 9);
         assert!(jobs.try_recv().is_err());
-        at(&mut s, "candidate", 60);
+        at(&mut s, "candidate", 10);
         assert_eq!(jobs.try_recv().unwrap(), "candidate");
     }
 
@@ -151,15 +151,15 @@ mod tests {
     fn transient_edits_and_startup_wait_restart_the_stability_window() {
         let (mut s, jobs, _results) = manual();
         at(&mut s, "a", 0);
-        at(&mut s, "b", 59);
-        at(&mut s, "a", 60);
-        at(&mut s, "a", 119);
+        at(&mut s, "b", 9);
+        at(&mut s, "a", 10);
+        at(&mut s, "a", 19);
         assert!(jobs.try_recv().is_err());
-        s.observe("a".into(), Duration::from_secs(120), false);
-        at(&mut s, "a", 121);
-        at(&mut s, "a", 180);
+        s.observe("a".into(), Duration::from_secs(20), false);
+        at(&mut s, "a", 21);
+        at(&mut s, "a", 30);
         assert!(jobs.try_recv().is_err());
-        at(&mut s, "a", 181);
+        at(&mut s, "a", 31);
         assert_eq!(jobs.try_recv().unwrap(), "a");
     }
 
@@ -167,14 +167,14 @@ mod tests {
     fn a_stalled_save_coalesces_edits_and_never_blocks_the_caller() {
         let (mut s, jobs, results) = manual();
         at(&mut s, "a", 0);
-        at(&mut s, "a", 60);
+        at(&mut s, "a", 10);
         assert_eq!(jobs.try_recv().unwrap(), "a");
-        for n in 61..1000 {
+        for n in 11..1000 {
             at(&mut s, &n.to_string(), n);
         }
         assert!(jobs.try_recv().is_err());
         results.send(Ok("a".into())).unwrap();
-        at(&mut s, "999", 1059);
+        at(&mut s, "999", 1009);
         assert_eq!(jobs.try_recv().unwrap(), "999");
     }
 
@@ -182,15 +182,15 @@ mod tests {
     fn failed_saves_remain_dirty_and_retry_after_backoff() {
         let (mut s, jobs, results) = manual();
         at(&mut s, "a", 0);
-        at(&mut s, "a", 60);
+        at(&mut s, "a", 10);
         assert_eq!(jobs.try_recv().unwrap(), "a");
         results.send(Err(std::io::Error::other("disk full"))).unwrap();
-        at(&mut s, "a", 61);
+        at(&mut s, "a", 11);
         assert!(jobs.try_recv().is_err());
-        at(&mut s, "a", 62);
+        at(&mut s, "a", 12);
         assert_eq!(jobs.try_recv().unwrap(), "a");
         results.send(Ok("a".into())).unwrap();
-        at(&mut s, "a", 63);
+        at(&mut s, "a", 13);
         at(&mut s, "a", 200);
         assert!(jobs.try_recv().is_err());
     }
@@ -224,7 +224,7 @@ mod tests {
             .unwrap(),
         );
         at(&mut s, "admitted", 0);
-        at(&mut s, "admitted", 60);
+        at(&mut s, "admitted", 10);
         let bound = Duration::from_secs(60); // Only a hang guard, not a storage deadline.
         started.recv_timeout(bound).unwrap();
         let (finished, completion) = mpsc::channel();
@@ -251,7 +251,7 @@ mod tests {
     fn worker_failure_and_oversized_text_disable_writes_safely() {
         let (mut s, jobs, results) = manual();
         at(&mut s, "a", 0);
-        s.observe("x".repeat(MAX_TEXT + 1), Duration::from_secs(60), true);
+        s.observe("x".repeat(MAX_TEXT + 1), Duration::from_secs(10), true);
         assert!(jobs.try_recv().is_err());
         drop(results);
         at(&mut s, "a", 100);
