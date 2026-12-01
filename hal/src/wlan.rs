@@ -336,7 +336,7 @@ impl Ctrl {
     /// Every network of wpa_supplicant's BSS table, one BSS at a time: SCAN_RESULTS stops at 4096 bytes, about
     /// 45 lines. The strongest access point of each name, strongest first, as `parse_scan`.
     pub fn bss_list(&self) -> io::Result<Vec<Net>> {
-        const MASK: &str = "MASK=0x1c85";
+        const MASK: &str = "MASK=0x1885";
         let mut lines = String::from("bssid / frequency / signal level / flags / ssid\n");
         let mut cmd = format!("BSS FIRST {}", MASK);
         let mut seen = std::collections::HashSet::new();

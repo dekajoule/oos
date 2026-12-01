@@ -26,7 +26,7 @@ fn table(replies: Vec<String>) -> std::io::Result<Vec<Net>> {
             let cmd = std::str::from_utf8(&b[..n]).unwrap();
             assert!(cmd.starts_with("BSS "), "Unexpected control request {}", cmd);
             let mask = cmd.split("MASK=0x").nth(1).unwrap();
-            assert_ne!(u32::from_str_radix(mask, 16).unwrap() & 0x0400, 0, "BSS flags must be requested");
+            assert_ne!(u32::from_str_radix(mask, 16).unwrap() & 0x0800, 0, "BSS flags must be requested");
             let reply = replies.pop_front().unwrap();
             srv.send_to(reply.as_bytes(), from.as_pathname().unwrap()).unwrap();
             if replies.is_empty() {
