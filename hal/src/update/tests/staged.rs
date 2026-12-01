@@ -53,6 +53,7 @@ fn stage_receive_warm_trial_and_rollback_use_the_original_recovery() {
     // Fake loader accepts only the guarded payload and passes its command line to the receiver.
     let selected = kexec::budget::load(start.kernel.len(), start.initrd.len(), 0, || Ok(kexec::receive(&cmd))).unwrap();
     assert_eq!(selected, Some((flags, true)));
+    drop(start); // the old kernel's descriptors close at the jump
     assert!(receive(&f, &package).unwrap().written);
     assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7));
     assert_eq!(f.region(Region::Slot), bootimg_dt(1, 7));
@@ -200,7 +201,56 @@ fn staged_changed_tree_keeps_the_loader_adjustments() {
     let tree = fdt::Fdt::parse(start.tree.as_deref().unwrap()).unwrap();
     assert_eq!(tree.root.prop("test"), Some(&b"okay\0"[..]));
     assert_eq!(tree.root.kids[0].prop("bootargs"), Some(&b"a loader\0"[..]));
-    assert_eq!(f.st().kexec_payload, Some(start.kernel.len() + start.initrd.len() + start.tree.unwrap().len()));
+    assert_eq!(
+        f.st().kexec_payload,
+        Some(start.kernel.len() + start.initrd.len() + start.tree.as_ref().unwrap().len())
+    );
+    drop(start);
     receive(&f, &package).unwrap();
     assert_eq!(kexec::parts(&f.region(Region::Recovery)).unwrap().2, new);
+}
+
+#[test]
+fn a_staged_handoff_keeps_the_update_lock_until_the_jump() {
+    let f = ready("slot-lock-lifetime");
+    let package = candidate();
+    let start = stage(&f, &package, Some(&tree(7)), None).unwrap().1.unwrap();
+    let other = std::fs::File::open(f.state().with_extension("lock")).unwrap();
+    assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    assert_eq!(f.region(Region::Slot), bootimg_dt(2, 7));
+    // The lock itself is read-only, so data-close can remount while exclusion remains in force.
+    assert!(start.lock.as_ref().unwrap().0.set_len(1).is_err());
+    drop(start);
+    other.try_lock().unwrap();
+    other.unlock().unwrap();
+}
+
+#[test]
+fn preflight_and_staging_select_the_same_handoff_for_the_card_state() {
+    for (name, recovery, trial, same) in [
+        ("eligible", true, false, false),
+        ("trial", true, true, false),
+        ("missing", false, false, false),
+        ("same", true, false, true),
+    ] {
+        let f = Fake::new(&format!("preflight-{name}"), None);
+        if recovery {
+            f.poke(RECOVERY_LBA, &bootimg_dt(if same { 2 } else { 1 }, 7));
+        }
+        if trial {
+            let mut st = f.st();
+            st.trial = Some(0);
+            st.save(&f.state()).unwrap();
+        }
+        let package = candidate();
+        let h = pkg::verify_header(&package, &[pk()]).unwrap();
+        let expected = slot::eligible(&mut f.card(), &f.st(), &h.manifest, &pk()).is_ok();
+        assert_eq!(expected, recovery && !trial && !same, "{name}");
+        let opt = InstallOpt { force: same, ..RUN };
+        let staged = kexec_stage(&mut f.card(), &f.state(), &package, &[pk()], &opt, Some(&tree(7)), None, None)
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(staged.from_slot, expected, "{name}");
+    }
 }

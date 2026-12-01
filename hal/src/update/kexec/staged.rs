@@ -21,6 +21,15 @@ pub fn supported(m: &pkg::Manifest, key: &[u8; 32]) -> bool {
         && keys.next().is_none()
 }
 
+/// The handoff this card state can use, shared by staging and its load/unload preflight.
+/// Ineligible staging uses the whole-package handoff; errors explain that fallback.
+pub fn eligible(card: &mut Card, st: &State, m: &pkg::Manifest, key: &[u8; 32]) -> Result<(), String> {
+    if !supported(m, key) {
+        return Err("candidate does not support a staged handoff".into());
+    }
+    check_recovery(card, st, &m.sha256)
+}
+
 /// Small handoff appended to the candidate ramdisk. No image bytes are duplicated.
 pub fn initrd(ramdisk: &[u8], header: &[u8], key: &[u8; 32], dt: &[u8]) -> Vec<u8> {
     super::handoff(ramdisk, HEADER_FILE, header, key, dt)

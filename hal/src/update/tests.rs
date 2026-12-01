@@ -922,6 +922,8 @@ fn kexec_stage_writes_nothing_to_the_card() {
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
     assert_eq!(f.st().trial, None);
 
+    // A successful jump closes the old kernel's lock descriptor.
+    drop(staged);
     // rcS disarms OOS first, then the install kernel writes the image without counting or confirming a trial.
     f.card().disarm_oos().unwrap();
     let r = install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap();

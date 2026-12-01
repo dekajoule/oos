@@ -434,15 +434,20 @@ fn restore(q: &Quiet) {
 
 /// Load the staged image and start it. Returns only after a failure, which leaves everything as before the install.
 #[cfg(target_os = "linux")]
-fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
+fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
     let short = update::short(&s.build).to_string();
+    let lock = s.lock.take().expect("an executable handoff retains the update lock");
     // stopped: None before oos-ui and the devices were stopped
     let undo = |why: &str, stopped: Option<&Quiet>| -> ! {
         let _ = kexec::unload();
         if stopped.is_some() {
             reopen_data();
         }
-        let _ = update::kexec_clear(sp, &format!("kexec start of build {} failed ({}): nothing installed", short, why));
+        let _ = update::kexec_refused(
+            &lock,
+            sp,
+            &format!("kexec start of build {} failed ({}): nothing installed", short, why),
+        );
         if let Some(q) = stopped {
             restore(q);
             let _ = std::fs::remove_file("/tmp/oos-ui.off");
@@ -471,7 +476,6 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
     tell(&format!("build {} loaded; restarting into it by kexec, where it installs itself", short));
     // under the update lock: a write of the start-up watcher (a rollback, the persist arm) finishes first, then the
     // watcher is stopped, so no card write runs into the restart
-    let lock = update::lock(sp).unwrap_or_else(|e| undo(&e, None));
     stop_watcher();
     stop_ui();
     let q = quiesce();
@@ -491,8 +495,7 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
             restart()
         }
     };
-    // the lock file is open for writing: /oos can only go read only without it
-    drop(lock);
+    // The read-only lock descriptor keeps the staged slot protected across the remount and kexec start.
     // the kernel does not sync or unmount on kexec: the stick unmounted, everything synced, /oos read only
     match oos_hal::fsutil::data_close("close") {
         Ok(l) => println!("{}", l),
@@ -510,7 +513,7 @@ fn start_kexec(sp: &Path, s: update::Staged, f: kexec::Flags) {
     let _ = kexec::unload();
     reopen_data();
     let event = format!("kexec start of build {} failed ({}): nothing installed", short, e);
-    if let Err(c) = update::kexec_clear(sp, &event) {
+    if let Err(c) = update::kexec_refused(&lock, sp, &event) {
         println!("warning: {}", c);
     }
     notice(&format!("Update {}: the kexec start failed ({}); nothing installed, restarting", short, e));
@@ -544,8 +547,10 @@ fn reopen_data() {
 
 #[cfg(not(target_os = "linux"))]
 fn start_kexec(sp: &Path, s: update::Staged, _: kexec::Flags) {
+    let build = s.build.clone();
+    drop(s);
     let _ = update::kexec_clear(sp, "kexec runs on the unit only");
-    die(&format!("kexec start of build {}: on the unit only", s.build));
+    die(&format!("kexec start of build {}: on the unit only", build));
 }
 
 /// The kernel takes the image for a kexec start (CPUs can go offline, the Image header is accepted).
@@ -557,7 +562,16 @@ fn kexec_check(a: &Args) {
     let (h, img) = pkg::verify(&p, &keys).unwrap_or_else(|e| die(&e));
     let (k, rd, dt) = kexec::parts(img).unwrap_or_else(|e| die(&e));
     let key = keys.iter().find(|k| pkg::key_id(k) == h.manifest.key).unwrap_or_else(|| die("no key"));
-    let from_slot = kexec::staged::supported(&h.manifest, key);
+    let _lock = update::lock(&state_path(a)).unwrap_or_else(|e| die(&e));
+    let mut card = open_card(a, false);
+    let state = State::load(&state_path(a)).unwrap_or_else(|e| die(&e.to_string()));
+    let from_slot = match kexec::staged::eligible(&mut card, &state, &h.manifest, key) {
+        Ok(()) => true,
+        Err(why) => {
+            tell(&format!("not staged ({}): checking the whole-package handoff", why));
+            false
+        }
+    };
     let initrd = if from_slot {
         kexec::staged::initrd(rd, &p[..h.data_offset], key, dt)
     } else {

@@ -366,3 +366,11 @@ The state retains `kexec-payload` for diagnosis and records `staged` separately 
 saved before the first stage write; a cut write can be retried even if its image header is torn. A failed stage or
 load never promotes the candidate to rollback. A cut while saving rollback leaves recovery untouched. Stock remains bootable throughout.
 See [ADR 0094](adr/system/0094-stage-kexec-candidates-in-the-rollback-slot.md).
+
+The staging transaction retains its update lock through kernel loading and the kexec start. Its descriptor is
+read-only, so taking the data partition read-only does not release exclusion. A competing update cannot replace the
+slot or handoff state during this interval. This lock lifetime is host-tested, not yet verified on hardware.
+
+`kexec-check` holds the update lock and reads the card state to select the same staged or whole-package handoff as
+an install. A pending trial, absent valid recovery or identical recovery image selects the whole package. It
+loads and unloads that payload without writing an image; a later state change can still change install eligibility.

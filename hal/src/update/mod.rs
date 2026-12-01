@@ -203,6 +203,7 @@ fn io(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
 
 /// Exclusive lock on the update state: rcS, the watcher, the GUI job and a shell call never interleave their
 /// read-modify-write of the state and the card (held until dropped).
+#[derive(Debug)]
 pub struct Lock(std::fs::File);
 
 /// The lock ends here, not when the last copy of the descriptor closes: a process another thread starts at this
@@ -223,12 +224,15 @@ pub fn lock(state_path: &Path) -> Result<Lock, String> {
     if let Some(d) = state_path.parent() {
         std::fs::create_dir_all(d).map_err(io("creating the update state directory"))?;
     }
-    let f = std::fs::OpenOptions::new()
+    let path = state_path.with_extension("lock");
+    // Only the creation needs a writer. Keep the flock on a read descriptor so /oos can go read-only before kexec.
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(state_path.with_extension("lock"))
-        .map_err(io("opening the update lock"))?;
+        .open(&path)
+        .map_err(io("creating the update lock"))?;
+    let f = std::fs::File::open(path).map_err(io("opening the update lock"))?;
     // flock(LOCK_EX)
     f.lock().map_err(|e| format!("locking the update state: {}", e))?;
     Ok(Lock(f))
@@ -413,6 +417,8 @@ pub struct Staged {
     pub build: String,
     pub tree: Option<Vec<u8>>,
     pub from_slot: bool,
+    /// Retained from before staging through loading and starting, including the read-only remount.
+    pub lock: Option<Lock>,
 }
 
 /// The first half of an install by kexec start (module `kexec`): every check of `install`, the device tree and payload
@@ -497,7 +503,7 @@ pub fn kexec_stage(
     // keep) takes the whole-package handoff, as an image without the capability does
     let from_slot = kexec::staged::supported(m, key) && {
         let st = State::load(state_path).map_err(io("reading the update state"))?;
-        match kexec::staged::check_recovery(card, &st, &m.sha256) {
+        match kexec::staged::eligible(card, &st, m, key) {
             Ok(()) => true,
             Err(why) => {
                 r.say(format!("not staged ({}): the whole package rides along", why));
@@ -516,6 +522,7 @@ pub fn kexec_stage(
         build: m.build.clone(),
         tree,
         from_slot,
+        lock: _l,
     };
     let payload =
         kexec::budget::payload(staged.kernel.len(), staged.initrd.len(), staged.tree.as_ref().map_or(0, Vec::len))?;
