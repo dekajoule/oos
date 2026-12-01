@@ -61,13 +61,18 @@ echo "${name:-oos}" > /proc/sys/kernel/hostname
 # the prefixes on the link in the firewall (they change with the network)
 /bin/oos-firewall >> /tmp/oos-net.log 2>&1
 (setsid sh -c '/bin/oos-firewall watch >> /tmp/oos-net.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+# a fixed MAC (with a random one at every start the bench DHCP pool filled up, 2026-11-03): oos-mac, from `eth.mac`
+# or the SD card's CID. The board loads the Ethernet driver with it, so it is also the permanent address that the IPv6
+# addresses hash (docs/network.md 8). Where that fails (a board without the command, a kernel with the driver built
+# in) eth0 still gets it with `ip link`: the IPv4 side stays the same, only the IPv6 addresses change per start
+mac=$(/bin/oos-mac 2>> /tmp/oos-net.log)
+if ! /bin/oos-board ethernet $mac 2>> /tmp/oos-net.log; then
+	echo "oos: eth0 did not take its MAC address at probe, set with ip link" | tee -a /tmp/oos-net.log > /dev/kmsg
+	[ -n "$mac" ] && ip link set eth0 address "$mac" 2>/dev/null
+fi
 # IPv6 before eth0 is up (oos-net6, docs/network.md 8): `net.ipv6 = on` stable SLAAC addresses and the services on
 # IPv6 too; off (the default) no IPv6 on any interface but lo, now or later, so no address made from the MAC
 if [ "$(/bin/oos-conf net.ipv6)" = on ]; then /bin/oos-net6; else /bin/oos-net6 off; fi >> /tmp/oos-net.log 2>&1
-# a fixed MAC (the kernel picks a random one per boot, which filled the bench DHCP pool on 2026-11-03): by default
-# locally administered from the SD card's CID; `eth.mac` can name the stock one or a fixed address (oos-mac)
-mac=$(/bin/oos-mac 2>> /tmp/oos-net.log)
-[ -n "$mac" ] && ip link set eth0 address "$mac" 2>/dev/null
 ip link set eth0 up 2>/dev/null
 (
 	# the link is up to bring the cable's link up; an address only once there is one

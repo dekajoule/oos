@@ -39,7 +39,8 @@ The code keeps the board apart:
   fills it in, and the neutral code reads `target::ACTIVE`.
 - `rootfs/board/<name>/`: what the image takes from the board. `etc/oos-board` holds the same values for the scripts and
   the build (kernel tree, command line, modules, name of the update file); a hal test keeps it equal to `Target`.
-  `bin/oos-board` is what `rcS` asks: `has-hardware`, `early`, `drivers`, `ui-args`, `bring-up`; `oos-update` asks
+  `bin/oos-board` is what `rcS` asks: `has-hardware`, `early`, `ethernet` (the Ethernet driver with the MAC address
+  `oos-mac` gives as its permanent one, docs/network.md 8), `drivers`, `ui-args`, `bring-up`; `oos-update` asks
   `has-kexec-quiesce` as a read-only capability probe, and `kexec-quiesce` before a kexec start. `rcS` and the common
   scripts know no address and no tool of a board (hal test `the_common_scripts_know_no_board`).
 

@@ -11,3 +11,4 @@
 0011-net-phy-motorcomm-yt8512-renegotiate.patch
 0012-media-verisilicon-vpu2-jpeg-rgb-input.patch
 0013-drm-rockchip-logo-free-without-display.patch
+0014-net-stmmac-rockchip-permanent-mac-at-probe.patch

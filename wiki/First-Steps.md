@@ -23,6 +23,9 @@ starts OOS once more at the next power-on. When OOS works for you, set **System 
 - **Strip:** the measurements.
 - **Cards:** Menu, channels, logic analyser, generator, time base and trigger. Tap a card for its settings.
 
+In roll mode, STOP freezes the latest record and stops the stream. RUN or SINGLE starts a fresh roll screen.
+Only the newest roll picture waits for drawing, so leaving roll stopped does not accumulate pictures in memory.
+
 ### Waveforms a second
 
 The run state box shows two numbers while the scope runs, for example `23 wfm/s 92%`:
@@ -66,6 +69,14 @@ channel keys act when they are let go.
 ## Sample rate
 
 Tap the sample rate at the top for **Acquire**. The rate itself follows the time base and the memory depth: slower time base or less memory, lower rate. The top rate is 1.25 GSa/s with one channel, 625 MSa/s with two, 312.5 MSa/s with three or four.
+
+With a fixed memory depth, **Memory** shows the requested depth and a smaller applied depth when they differ, for
+example `125M -> 62.5M`; the applied depth is that of the record on screen, so after a change it follows with the next
+record. OOS also acquires a hidden trigger channel, so it takes memory too
+([trigger source acquisition](https://github.com/dekajoule/oos/blob/main/docs/protocols/trigger.md#24-trigger-source-must-be-acquired)).
+The row names it when the shown channels alone would fit the request and its limit matches the applied depth. The
+picker keeps the requested choice. In Roll and Scan the row shows the requested depth. Before an accepted frame, the
+preview includes the trigger channels as well as the shown channels.
 
 ## Auto
 

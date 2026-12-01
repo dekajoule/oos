@@ -370,6 +370,7 @@ fn mixed_demo_reference_stacked_subnanosecond_detail_has_live_channel_pixels() {
     ui.m.delay = 819.2e-9;
     ui.m.hist = Hist::Horizontal;
     ui.refs[0] = Some(RefWave {
+        input: Default::default(),
         src: 0,
         color: 2,
         label: "R1".into(),

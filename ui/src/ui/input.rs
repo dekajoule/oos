@@ -139,7 +139,7 @@ impl Ui {
         }
         self.bus_candidate_key(key::FORCE);
         self.m.run = RunState::Run;
-        self.src.force_hw();
+        self.seen.forced |= self.src.force_hw();
         self.toast("Force trigger");
     }
 
