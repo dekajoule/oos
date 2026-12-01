@@ -33,6 +33,19 @@ the unit).
 | S4 | `spi2pll_lxm2582` | 46 LMX2582 words, R0 (FCAL) last, 50 ms apart; no read-back | `oos-hw pll-init`, verified on the unit |
 | S5 | register access | `/dev/xdma0_bypass`, 32 KiB mapped | |
 
+The default and UHS DHO board device trees request Gen1 (`max-link-speed = <1>`) and four lanes. Linux upstream
+[documents the RK3399 rating of 2.5 GT/s](https://github.com/torvalds/linux/commit/84d08ff902f1ec01177fef1a21a38934927f5aee).
+In the pinned OOS kernel, this property selects Gen1 in the Rockchip driver and skips its explicit 5.0 GT/s retrain
+after initial training. The driver still checks for a stable link in L0 before scanning the bus.
+
+The device tree sets the board's training request. PCIe Link Capabilities report what each port advertises, and
+Link Status reports the speed and width negotiated on the wire. The generic PCI link recovery path can lift a
+2.5 GT/s target if a qualifying downstream port advertises a higher speed. Whether that path can request a higher
+speed on this board is not yet verified on hardware. A cold boot of the candidate is pending. Check the advertised
+speed and width separately from the negotiated speed and width at the root port and acquisition endpoint, and
+confirm that acquisition records advance. Compare the negotiated width with the x4 request and the Gen2 x2
+endpoint described in [FPGA boot and PCIe bring-up](fpga-boot.md).
+
 ### 1.2 Order
 
 The steps of 1.3 run in one piece. Channel set-up, restored settings and the first RUN follow afterwards through the normal
