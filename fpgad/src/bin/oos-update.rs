@@ -796,6 +796,9 @@ fn status(a: &Args) {
         None => println!("trial        none"),
     }
     println!("mode         {}", if st.persist { "persist" } else { "oneshot" });
+    if let Some(n) = st.kexec_payload {
+        println!("kexec bytes  {}", n);
+    }
     if !st.event.is_empty() {
         println!("last event   {}", st.event);
     }

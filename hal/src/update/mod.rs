@@ -71,6 +71,8 @@ pub struct State {
     pub persist: bool,
     /// The build whose kexec start is under way (`kexec_stage`): nothing of it is on the card yet.
     pub kexec: Option<String>,
+    /// Last start's counted payload, retained after success or failure for diagnosis.
+    pub kexec_payload: Option<usize>,
     /// Last thing that happened, one line.
     pub event: String,
 }
@@ -90,6 +92,7 @@ impl State {
                 "previous.build" => prev.0 = v.into(),
                 "previous.sha256" => prev.1 = unhex(v).and_then(|b| b.try_into().ok()),
                 "previous.len" => prev.2 = v.parse().unwrap_or(0),
+                "kexec-payload" => s.kexec_payload = v.parse().ok(),
                 "trial" => s.trial = v.parse().ok(),
                 "mode" => s.persist = v == "persist",
                 "kexec" if !v.is_empty() => s.kexec = Some(v.into()),
@@ -111,6 +114,9 @@ impl State {
             if let Some(e) = e {
                 t.push_str(&format!("{0}.build {1}\n{0}.sha256 {2}\n{0}.len {3}\n", n, e.build, hex(&e.sha256), e.len));
             }
+        }
+        if let Some(n) = self.kexec_payload {
+            t.push_str(&format!("kexec-payload {}\n", n));
         }
         if let Some(n) = self.trial {
             t.push_str(&format!("trial {}\n", n));
@@ -465,6 +471,20 @@ pub fn kexec_stage(
         build: m.build.clone(),
         tree,
     };
+    let payload =
+        kexec::budget::payload(staged.kernel.len(), staged.initrd.len(), staged.tree.as_ref().map_or(0, Vec::len))?;
+    r.say(format!(
+        "kexec payload: kernel {}, initrd {}, tree {} bytes, {} in all (ceiling {})",
+        staged.kernel.len(),
+        staged.initrd.len(),
+        staged.tree.as_ref().map_or(0, Vec::len),
+        payload,
+        kexec::budget::MAX_PAYLOAD
+    ));
+    // the whole package rides along here: above the ceiling a warning, not a refusal (`budget::judge`)
+    if let Some(w) = kexec::budget::judge(payload, false)? {
+        r.say(w);
+    }
     if !opt.execute {
         r.say(format!(
             "start build {} by kexec; it installs itself once it runs (dry run: --execute)",
@@ -474,6 +494,7 @@ pub fn kexec_stage(
     }
     let _l = lock(state_path)?;
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
+    st.kexec_payload = Some(payload);
     st.kexec = Some(staged.build.clone());
     st.event = format!("starting build {} by kexec for its trial", short(&staged.build));
     st.save(state_path).map_err(io("writing the update state (nothing written to the card)"))?;
