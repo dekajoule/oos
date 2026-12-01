@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-/// The cores of one cluster: how many, whether they are the fast ones, and their caches in bytes.
+/// The cores of one cluster: how many (0: not known), whether they are the fast ones, and their caches in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cluster {
     pub cores: usize,
@@ -64,11 +64,12 @@ pub struct Profile {
     pub service: Service,
 }
 
-/// The profile of a family that brings none: one core with small caches, and nothing about its source known.
+/// The profile of a family that brings none: the plan page's assumed figures (64-byte lines, 32 KiB L1 data, 256 KiB L2
+/// for a cluster, 128-bit vectors), a cluster of an unknown number of cores, and nothing about its source known.
 pub const SAFE: Profile = Profile {
-    line: 128,
+    line: 64,
     vector: 16,
-    clusters: &[Cluster { cores: 1, big: false, l1d: 16 << 10, l2: 256 << 10 }],
+    clusters: &[Cluster { cores: 0, big: false, l1d: 32 << 10, l2: 256 << 10 }],
     service: Service::UNKNOWN,
 };
 
@@ -81,10 +82,11 @@ impl Profile {
     }
 
     /// A worker's budget (ADR 0088 decision 10): its core's first-level data cache, for what one unit of work writes
-    /// at random, and its share of the cluster's second-level cache, for its other state.
-    pub fn worker_budget(&self) -> (usize, usize) {
+    /// at random, and its share of the cluster's second-level cache, for its other state; the share is unknown while
+    /// the profile does not know how many cores, and so workers, the cluster has.
+    pub fn worker_budget(&self) -> (usize, Option<usize>) {
         let w = self.workers();
-        (w.l1d, w.l2 / w.cores.max(1))
+        (w.l1d, (w.cores > 0).then(|| w.l2 / w.cores))
     }
 
     /// Whether the kernel's view of the cores (`read`) agrees with the profile: the kinds of core and their counts
@@ -99,7 +101,7 @@ impl Profile {
         caps.sort_unstable();
         caps.dedup();
         if caps.len() != self.clusters.len() {
-            return Agreement::Differs(format!("{} kinds of core, profile {}", caps.len(), self.clusters.len()));
+            return Agreement::Differs(Mismatch::Kinds { seen: caps.len(), profile: self.clusters.len() });
         }
         let mut complete = true;
         // a reported value that is not the profile's
@@ -109,23 +111,33 @@ impl Profile {
         };
         for (cap, c) in caps.iter().zip(self.clusters) {
             let cores: Vec<&Seen> = seen.iter().filter(|s| s.capacity == *cap).collect();
-            if cores.len() != c.cores {
-                return Agreement::Differs(format!("{} cores of capacity {}, profile {}", cores.len(), cap, c.cores));
+            if c.cores > 0 && cores.len() != c.cores {
+                return Agreement::Differs(Mismatch::Cores { capacity: *cap, seen: cores.len(), profile: c.cores });
             }
             for s in cores {
                 if off(s.l1d, c.l1d) || off(s.l2, c.l2) {
-                    return Agreement::Differs(format!(
-                        "caches {:?}/{:?} B, profile {}/{} B",
-                        s.l1d, s.l2, c.l1d, c.l2
-                    ));
+                    return Agreement::Differs(Mismatch::Caches { capacity: *cap });
                 }
                 if off(s.line, self.line) {
-                    return Agreement::Differs(format!("line {:?} B, profile {} B", s.line, self.line));
+                    return Agreement::Differs(Mismatch::Line { seen: s.line.unwrap_or(0), profile: self.line });
                 }
             }
         }
         Agreement::Agrees { complete }
     }
+}
+
+/// The first value of the kernel's view that is not the profile's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mismatch {
+    /// kinds of core (distinct capacities)
+    Kinds { seen: usize, profile: usize },
+    /// cores of one kind
+    Cores { capacity: u32, seen: usize, profile: usize },
+    /// a cache size of the cores of one kind
+    Caches { capacity: u32 },
+    /// the line size in bytes
+    Line { seen: usize, profile: usize },
 }
 
 /// What the kernel reports of one core.
@@ -142,7 +154,7 @@ pub enum Agreement {
     /// every reported value agrees; `complete` when the kernel reports cache and line sizes too
     Agrees { complete: bool },
     /// what differs first
-    Differs(String),
+    Differs(Mismatch),
     /// no core reported
     Unread,
 }

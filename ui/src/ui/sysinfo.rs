@@ -257,22 +257,12 @@ impl Ui {
         cv.text_in(&f.lb, top, 0, "System information", ACCENT);
         cv.text_in(&f.s, top, 2, "updated every second \u{b7} tap to close", DIM);
         let gap = 18;
-        let cw = (r.w - 32 - 2 * gap) / 3;
         // line heights from the fonts (19, 20 and 17 px at the normal text size)
         let (kv_h, head_h, note_h) = (f.m.size + 5, f.mb.size + 6, f.s.size + 5);
         for (i, col) in cols.iter().enumerate() {
+            let (cw, kw) = self.sysinfo_room(col);
             let x = r.x + 16 + i as i32 * (cw + gap);
             let mut y = r.y + 44;
-            // the larger text sizes: the keys as wide as they need, the rest for the values
-            let kw = if self.m.text_size == TextSize::Normal {
-                cw * 2 / 5
-            } else {
-                col.iter()
-                    .map(|row| if let Row::Kv(k, ..) = row { f.s.width(k) + 10 } else { 0 })
-                    .max()
-                    .unwrap_or(0)
-                    .min(cw / 2)
-            };
             cv.set_clip(Rect::new(x, r.y, cw, r.h - 4));
             for row in col {
                 match row {
@@ -378,28 +368,61 @@ fn agreement() -> &'static crate::board::profile::Agreement {
 }
 
 /// The draw pipeline's profile (ADR 0088 decision 9): the clusters, a worker's cache budget, line and vector, whether
-/// the kernel agrees and how many service terms are measured.
+/// the kernel agrees and how many service terms are measured. Declared by the board and shown here; nothing is sized
+/// from it yet.
 fn profile_rows(p: &crate::board::profile::Profile, seen: &crate::board::profile::Agreement) -> Vec<Row> {
     use crate::board::profile::Agreement;
     let kib = |b: usize| if b >= 1 << 20 { format!("{}M", b >> 20) } else { format!("{}K", b >> 10) };
     let mut b = vec![Row::Head("Pipeline profile".into())];
+    let count = |n: usize| if n == 0 { "?".to_string() } else { n.to_string() };
     let cores = p
         .clusters
         .iter()
-        .map(|c| format!("{}{} x {}/{}", c.cores, if c.big { " big" } else { "" }, kib(c.l1d), kib(c.l2)));
+        .map(|c| format!("{}{} x {}/{}", count(c.cores), if c.big { " big" } else { "" }, kib(c.l1d), kib(c.l2)));
     b.push(kv("Cores (L1d/L2)", cores.collect::<Vec<_>>().join(", ")));
     let (l1, l2) = p.worker_budget();
-    b.push(kv("Worker budget", format!("L1d {}, L2 share {}", kib(l1), kib(l2))));
+    b.push(kv("Worker budget", format!("L1d {}, L2 share {}", kib(l1), l2.map_or("?".to_string(), kib))));
     b.push(kv("Line, vector", format!("{} B, {} B", p.line, p.vector)));
     b.push(match seen {
         Agreement::Agrees { complete: true } => kvc("Kernel's view", "agrees", GREEN),
         Agreement::Agrees { complete: false } => kvc("Kernel's view", "cores agree, no cache sizes", TEXT),
-        Agreement::Differs(d) => kvc("Kernel's view", format!("differs: {}", d), AMBER),
+        Agreement::Differs(m) => kvc("Kernel's view", mismatch(m), AMBER),
         Agreement::Unread => kvc("Kernel's view", "not read", DIM),
     });
     let (m, n) = p.service.measured();
     b.push(kvc("Service terms", format!("{} of {} measured", m, n), if m == n { TEXT } else { DIM }));
     b
+}
+
+/// A mismatch of the kernel's view in a few words: the kernel's value first, then the profile's.
+fn mismatch(m: &crate::board::profile::Mismatch) -> String {
+    use crate::board::profile::Mismatch;
+    match *m {
+        Mismatch::Kinds { seen, profile } => format!("{} core kinds, not {}", seen, profile),
+        Mismatch::Cores { capacity, seen, profile } => format!("{} cores at {}, not {}", seen, capacity, profile),
+        Mismatch::Caches { capacity } => format!("caches differ at {}", capacity),
+        Mismatch::Line { seen, profile } => format!("{} B lines, not {}", seen, profile),
+    }
+}
+
+impl Ui {
+    /// The room for a value in a column of System info (`draw_sysinfo`): the column's width less its keys'.
+    fn sysinfo_room(&self, col: &[Row]) -> (i32, i32) {
+        let f = self.fonts();
+        let r = self.scr.rect().inset(10);
+        let cw = (r.w - 32 - 2 * 18) / 3;
+        // the larger text sizes: the keys as wide as they need, the rest for the values
+        let kw = if self.m.text_size == TextSize::Normal {
+            cw * 2 / 5
+        } else {
+            col.iter()
+                .map(|row| if let Row::Kv(k, ..) = row { f.s.width(k) + 10 } else { 0 })
+                .max()
+                .unwrap_or(0)
+                .min(cw / 2)
+        };
+        (cw, kw)
+    }
 }
 
 #[cfg(test)]
@@ -428,16 +451,71 @@ mod tests {
 
     #[test]
     fn the_profile_is_on_the_page() {
-        use crate::board::profile::Agreement;
+        use crate::board::profile::{Agreement, SAFE};
         let rows = profile_rows(&crate::board::dho::profile::PROFILE, &Agreement::Agrees { complete: false });
-        let has = |key: &str, val: &str| rows.iter().any(|r| matches!(r, Row::Kv(k, v, _) if k == key && v == val));
-        assert!(has("Cores (L1d/L2)", "4 x 32K/512K, 2 big x 32K/1M"));
-        assert!(has("Worker budget", "L1d 32K, L2 share 128K"));
-        assert!(has("Line, vector", "64 B, 16 B"));
-        assert!(has("Kernel's view", "cores agree, no cache sizes"));
-        assert!(has("Service terms", "0 of 5 measured"));
-        let rows = profile_rows(&crate::board::profile::SAFE, &Agreement::Differs("line 64 B, profile 128 B".into()));
-        assert!(rows.iter().any(|r| matches!(r, Row::Kv(_, v, c) if v.starts_with("differs") && *c == AMBER)));
+        let has = |rows: &[Row], key: &str, val: &str| {
+            rows.iter().any(|r| matches!(r, Row::Kv(k, v, _) if k == key && v == val))
+        };
+        assert!(has(&rows, "Cores (L1d/L2)", "4 x 32K/512K, 2 big x 32K/1M"));
+        assert!(has(&rows, "Worker budget", "L1d 32K, L2 share 128K"));
+        assert!(has(&rows, "Line, vector", "64 B, 16 B"));
+        assert!(has(&rows, "Kernel's view", "cores agree, no cache sizes"));
+        assert!(has(&rows, "Service terms", "0 of 5 measured"));
+        // a family without a profile: its cores and the L2 share are not known
+        let rows = profile_rows(&SAFE, &Agreement::Unread);
+        assert!(has(&rows, "Cores (L1d/L2)", "? x 32K/256K"));
+        assert!(has(&rows, "Worker budget", "L1d 32K, L2 share ?"));
+    }
+
+    /// Every value the profile block can show fits its cell at every text size, with the font the page picks.
+    #[test]
+    fn every_profile_value_fits_its_cell() {
+        use crate::board::profile::{Agreement, Mismatch, SAFE};
+        let seen = [
+            Agreement::Agrees { complete: true },
+            Agreement::Agrees { complete: false },
+            Agreement::Unread,
+            Agreement::Differs(Mismatch::Kinds { seen: 12, profile: 2 }),
+            Agreement::Differs(Mismatch::Cores { capacity: 1024, seen: 16, profile: 4 }),
+            Agreement::Differs(Mismatch::Caches { capacity: 1024 }),
+            Agreement::Differs(Mismatch::Line { seen: 128, profile: 64 }),
+        ];
+        let mut ui = crate::ui::testkit::demo_ui();
+        for size in crate::model::TEXT_SIZES {
+            ui.m.text_size = size;
+            let f = ui.fonts();
+            for p in [&crate::board::dho::profile::PROFILE, &SAFE] {
+                for a in &seen {
+                    // the column as the page shows it, with this block in it
+                    let mut col = sysinfo_temps(None);
+                    let block = profile_rows(p, a);
+                    col.extend(block.iter().map(|r| match r {
+                        Row::Head(t) => Row::Head(t.clone()),
+                        Row::Kv(k, v, c) => Row::Kv(k.clone(), v.clone(), *c),
+                        Row::Note(t, c) => Row::Note(t.clone(), *c),
+                    }));
+                    let (cw, kw) = ui.sysinfo_room(&col);
+                    for r in &block {
+                        if let Row::Kv(k, v, _) = r {
+                            let font = if size == TextSize::Normal {
+                                &f.m
+                            } else {
+                                super::super::fit_font(&[&f.m, &f.s, &crate::font::Fonts::get(0).m], cw - kw, v)
+                            };
+                            assert!(
+                                font.width(v) <= cw - kw,
+                                "{:?}: {} = {} is {} px, room {}",
+                                size,
+                                k,
+                                v,
+                                font.width(v),
+                                cw - kw
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

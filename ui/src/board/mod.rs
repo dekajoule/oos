@@ -90,8 +90,9 @@ pub trait Board: Sync + 'static {
         &oos_dsp::kernels::REFERENCE
     }
 
-    /// The hardware and service profile the draw pipeline sizes its hot structures and its plan against (ADR 0088
-    /// decision 9). `profile::SAFE` for a board that brings none.
+    /// The hardware and service profile the draw pipeline is to size its hot structures and its plan against (ADR
+    /// 0088 decision 9). `profile::SAFE` for a board that brings none. Declared and shown on System info so far; no
+    /// scheduling or sizing reads it yet.
     fn profile(&self) -> &'static profile::Profile {
         &profile::SAFE
     }

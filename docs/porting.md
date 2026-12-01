@@ -53,8 +53,9 @@ The code keeps the board apart:
 - What the draw pipeline takes from the board, both optional: its kernels for the hot paths (`Board::kernels`, ADR 0083)
   and its profile (`Board::profile`, `ui/src/board/profile.rs`, ADR 0088): line size, vector width, cores and caches
   per cluster from the family's documentation, and the service terms of its source. Without one the pipeline takes
-  `profile::SAFE`, small caches and every service term unknown. System info shows the profile and whether the
-  kernel's view of the cores (`/sys/devices/system/cpu`) agrees with it; the kernel's values replace none.
+  `profile::SAFE`, the plan page's assumed figures with an unknown number of cores and every service term unknown.
+  The profile is declared and shown so far: System info shows it and whether the kernel's view of the cores
+  (`/sys/devices/system/cpu`) agrees, and the kernel's values replace none. No scheduling or sizing reads it yet.
 
 A port adds `hal/src/<board>/` with its `Target`, `ui/src/board/<board>/` with its `Board`, `fpgad/src/<board>/` with
 its commands and `rootfs/board/<board>/`, and gives `target::ACTIVE`, `target::DEPTHS`, `board::Active`, `board()` and

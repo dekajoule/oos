@@ -56,9 +56,8 @@ fn the_unit_kernel_reports_the_cores_without_cache_sizes() {
     assert_eq!(PROFILE.check(&read(&fake(&c))), Agreement::Agrees { complete: false });
     // one big core missing differs even so
     c.pop();
-    assert!(
-        matches!(PROFILE.check(&read(&fake(&c))), Agreement::Differs(d) if d.starts_with("1 cores of capacity 1024"))
-    );
+    let want = Mismatch::Cores { capacity: 1024, seen: 1, profile: 2 };
+    assert_eq!(PROFILE.check(&read(&fake(&c))), Agreement::Differs(want));
 }
 
 #[test]
@@ -66,16 +65,16 @@ fn a_kernel_view_that_differs_or_lacks_a_value_does_not_agree() {
     // a little core with another L2
     let mut c = rk3399();
     c[1].2 = "256K";
-    assert!(matches!(PROFILE.check(&read(&fake(&c))), Agreement::Differs(d) if d.starts_with("caches")));
+    assert_eq!(PROFILE.check(&read(&fake(&c))), Agreement::Differs(Mismatch::Caches { capacity: 485 }));
     // all cores alike: one kind of core where the profile has two
     let c = vec![(None, "32K", "512K", "64"); 6];
-    assert!(matches!(PROFILE.check(&read(&fake(&c))), Agreement::Differs(d) if d.starts_with("1 kinds")));
+    assert_eq!(PROFILE.check(&read(&fake(&c))), Agreement::Differs(Mismatch::Kinds { seen: 1, profile: 2 }));
     // another line size
     let mut c = rk3399();
     for x in &mut c {
         x.3 = "128";
     }
-    assert!(matches!(PROFILE.check(&read(&fake(&c))), Agreement::Differs(d) if d.starts_with("line")));
+    assert_eq!(PROFILE.check(&read(&fake(&c))), Agreement::Differs(Mismatch::Line { seen: 128, profile: 64 }));
     // one size not reported: what is reported agrees; no sysfs at all: nothing read
     let mut c = rk3399();
     c[0].1 = "";
@@ -87,11 +86,16 @@ fn a_kernel_view_that_differs_or_lacks_a_value_does_not_agree() {
 fn workers_get_the_little_cluster_and_its_share() {
     assert_eq!(PROFILE.workers().cores, 4);
     // the plan page's figures: 32 KiB of L1d per record and channel, 512 KiB / 4 of L2 per worker
-    assert_eq!(PROFILE.worker_budget(), (32 << 10, 128 << 10));
-    assert_eq!(SAFE.worker_budget(), (16 << 10, 256 << 10));
+    assert_eq!(PROFILE.worker_budget(), (32 << 10, Some(128 << 10)));
+    // a family without a profile: the plan's assumed L1d, and no L2 share while its cores are not known
+    assert_eq!(SAFE.worker_budget(), (32 << 10, None));
+    assert_eq!((SAFE.line, SAFE.vector, SAFE.clusters[0].l2), (64, 16, 256 << 10));
     // a family of one kind of core only: that cluster
     let big = Profile { clusters: &[Cluster { cores: 2, big: true, l1d: 64 << 10, l2: 2 << 20 }], ..SAFE };
-    assert_eq!(big.worker_budget(), (64 << 10, 1 << 20));
+    assert_eq!(big.worker_budget(), (64 << 10, Some(1 << 20)));
+    // its unknown core count is no mismatch, its one kind of core is
+    assert_eq!(SAFE.check(&read(&fake(&[(None, "32K", "256K", "64"); 3]))), Agreement::Agrees { complete: true });
+    assert_eq!(SAFE.check(&read(&fake(&rk3399()))), Agreement::Differs(Mismatch::Kinds { seen: 2, profile: 1 }));
 }
 
 #[test]
