@@ -37,6 +37,11 @@ class ShellWords(unittest.TestCase):
         t = "if ! timeout 5 nc host 1; then exec /bin/init; fi\nwhile true; do xargs -n 1 rm < /l; done\n"
         self.assertEqual(words(t), ["timeout", "nc", "exec", "/bin/init", "true", "xargs", "rm"])
 
+    def test_an_empty_trap_is_a_word(self):
+        # `trap '' SIGNALS` ignores the signals: the empty text is trap's command, not the signal after it
+        self.assertEqual(words("trap '' HUP PIPE\nsleep 1\n"), ["trap", "sleep"])
+        self.assertEqual(words("trap 'rm -f /t' EXIT\n"), ["trap", "rm"])
+
     def test_lines(self):
         s = ba.Shell("a=1\n\nfoo\nx=$(\nbar)\n")
         self.assertEqual(s.calls, [(3, "foo"), (5, "bar")])
