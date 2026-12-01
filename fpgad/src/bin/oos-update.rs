@@ -273,6 +273,11 @@ fn main() {
     }
 }
 
+/// A read-only capability probe. Old board scripts reject unknown commands without touching hardware.
+fn board_can_quiesce(board: &Path) -> bool {
+    std::process::Command::new(board).arg("has-kexec-quiesce").output().is_ok_and(|o| o.status.success())
+}
+
 fn install(a: &Args) {
     let f = a.rest.get(1).unwrap_or_else(|| die("install FILE.oosupd [--execute] [--no-kexec | --new-dt]"));
     need_data(a);
@@ -284,9 +289,13 @@ fn install(a: &Args) {
     let sp = state_path(a);
     let announced = pkg::verify_header(&p, &keys).is_ok_and(|h| kexec::announced(&h.manifest));
     // a card file on the build machine cannot be started
-    let by_kexec = !test_card && !a.flag("--no-kexec") && !a.flag("--new-dt") && announced;
+    let requested = !test_card && !a.flag("--no-kexec") && !a.flag("--new-dt") && announced;
+    let by_kexec = requested && board_can_quiesce(Path::new("/bin/oos-board"));
+    if requested && !by_kexec {
+        println!("the running image has no safe kexec teardown: installing directly; power-cycle after installation");
+    }
     if !by_kexec {
-        if !test_card && !a.flag("--no-kexec") && !a.flag("--new-dt") {
+        if !test_card && !a.flag("--no-kexec") && !a.flag("--new-dt") && !announced {
             println!("the package has no 'trial kexec' line (an older build): written directly, without the kexec trial start");
         }
         if a.flag("--new-dt") {
@@ -1062,4 +1071,30 @@ fn pack(a: &Args) {
     pkg::verify(&p, &[pk]).unwrap_or_else(|e| die(&format!("self-check: {}", e)));
     std::fs::write(out, &p).unwrap_or_else(|e| die(&format!("{}: {}", out, e)));
     println!("{}: build {}, {} bytes, key {}", out, build, p.len(), hex(&pkg::key_id(&pk)));
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn legacy_board_scripts_choose_direct_install_without_quiescing() {
+        let dir = std::env::temp_dir().join(format!("oos-quiesce-capability-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = dir.join("board");
+        let touched = dir.join("quiesced");
+        for supported in [false, true] {
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\nhas-kexec-quiesce) exit {};;\nkexec-quiesce) touch '{}' ; exit 0;;\n*) exit 2;;\nesac\n",
+                if supported { 0 } else { 2 }, touched.display()
+            );
+            std::fs::write(&board, script).unwrap();
+            std::fs::set_permissions(&board, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(board_can_quiesce(&board), supported);
+            assert!(!touched.exists(), "capability detection must not unload drivers");
+        }
+        assert!(!board_can_quiesce(&dir.join("missing")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

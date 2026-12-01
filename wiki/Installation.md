@@ -266,3 +266,6 @@ card has to come out ([Troubleshooting](https://github.com/dekajoule/oos/wiki/Tr
 Switch the scope off at the mains and wait 30 seconds between two starts of OOS.
 
 Going back to stock, for one start or for good: [[Updates and Going Back]].
+
+An updater running with an older board script can select direct installation when safe kexec teardown is
+unavailable. Wait for installation to finish, then power-cycle as instructed. See [[Updates-and-Going-Back]].

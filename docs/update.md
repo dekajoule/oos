@@ -62,6 +62,10 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    stopped. Then what writes to memory on its own stops: every network link goes down (the Ethernet controller has
    no shutdown hook, its receive DMA would write packets into memory of the next kernel) and the display subsystem is
    unbound (it lets go of the VOPs and their IOMMUs, which the next kernel cannot take over otherwise).
+   Before staging, a read-only `oos-board has-kexec-quiesce` probe checks the running image's teardown support.
+   Older or missing board scripts select the direct-install path and require a power-cycle after installation;
+   no teardown is attempted and no kexec handoff is left pending. This fallback is host-tested, not yet verified
+   on hardware.
    The board then takes its own hardware down (`oos-board kexec-quiesce`): on the DHO the FPGA's drivers and the PCIe
    host driver are unloaded and PERST is held low, because the next start's BOOT command reloads the FPGA, which must
    not happen behind a bound endpoint and a root port this kernel trained (seen: "FPGA did not appear on PCIe" with an

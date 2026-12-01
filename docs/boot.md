@@ -184,3 +184,6 @@ The FPGA self-checks (0x1008 bit 29, 0x1210) are part of the cold boot; the ADC 
 Time until acquisition, measured with the status file on a DHO924S: 8.1 s from the kernel's clock (Linux 3 s, calibration
 files 0.9 s, sample clock 0.4 s, AFEs 2.7 s, the rest 1.1 s). Sample clock and AFEs run during the 3 s FPGA wait; `/oos/fpga-wait`
 overrides it for trials.
+
+An update uses a kexec restart only when the running board script advertises safe teardown with
+`has-kexec-quiesce`. Otherwise it installs directly and requires a power-cycle. See [the update procedure](update.md).

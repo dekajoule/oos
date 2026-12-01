@@ -15,7 +15,7 @@ MODULES = ["xdma", "oosfpga", "pcierockchiphost"]
 
 
 class KexecQuiesce(unittest.TestCase):
-    def run_board(self, stuck=(), chip=True):
+    def run_board(self, stuck=(), chip=True, command="kexec-quiesce"):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             bin_ = d / "bin"
@@ -42,11 +42,17 @@ class KexecQuiesce(unittest.TestCase):
                 (c / "base").write_text("64\n")
                 (gpio / "gpio82").mkdir()
             env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", OOS_SYS=str(sys_))
-            r = subprocess.run(["sh", str(BOARD), "kexec-quiesce"], env=env, capture_output=True, text=True,
+            r = subprocess.run(["sh", str(BOARD), command], env=env, capture_output=True, text=True,
                                timeout=30)
             direction = gpio / "gpio82/direction"
             return (r, calls.read_text().split() if calls.exists() else [],
                     direction.read_text().strip() if direction.exists() else None)
+
+    def test_capability_probe_does_not_touch_the_hardware(self):
+        r, calls, perst = self.run_board(command="has-kexec-quiesce")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, [])
+        self.assertIsNone(perst)
 
     # Break it catches: a kexec start with an FPGA driver still bound, the host driver unloaded before the endpoint
     # drivers, or PERST left high while the next kernel reloads the FPGA.
