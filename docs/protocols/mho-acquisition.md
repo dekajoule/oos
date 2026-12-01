@@ -601,8 +601,15 @@ deeper record filled the screen at -1.6 ms, at the recorded Auto setting's rate 
 points at 10 MSa/s for 100 us/div); a fixed depth stays as set. At +1.6 ms, at 200 and 100 us/div (2 000 of 20 000 and
 4 000 of 40 000 points before the trigger) the board triggered, but in every frame the edge lay far from the trigger
 point and the frame was dropped; at 500 and 20 us/div, and with a fixed 100k at 200 us/div, the same position worked.
-The cause is not known. From mho-dev-64 the log says where the edge lay in the dropped frames, and the points before
-and after the trigger at each position. The words are **assumed** to mean on the MHO900 what
+**Seen on the unit** (an MHO98, mho-dev-64, issue #491, a 1 kHz square wave): in the dropped frames the nearest edge
+lay 1 383 points before the trigger point at 20 000 points (5 MSa/s) and 2 767 at 40 000 (10 MSa/s), in every frame.
+That is where the signal stands when the first points of the record hold data 16 384 and 32 768 points later: the
+segment 0x10e0 (0x200 and 0x400, a quarter of the DHO800/DHO900's) held fewer points than the record, which became a
+ring of the segment's points. The stock system's 0x200 at 10 000 points and 0x8000 at 1 000 000 fit a segment in
+units of 32 points; from mho-dev-65 it is the power of two of those units that holds the depth and 384 points more
+(`settings::segment`; 0x400 at 20 000 points, 0x1000 at 80 000 and 100 000). The same short segment cut the left
+part of the 4 GSa/s records of `plan_fast` from 20 000 to 160 000 points (500 ns/div to 5 us/div); **assumed** to
+be fixed with it, not yet verified on hardware. The words are **assumed** to mean on the MHO900 what
 they mean on the DHO800/DHO900. Frames are volts at the probe tip (the screen's probe ratio).
 
 **Seen on the unit** (hp197's MHO98, mho-dev-21, issue #4): the keys set the board on CH1 (the snapshot was CH2):
@@ -645,8 +652,8 @@ outside it. So the board's trigger and the record meet at the ADCs' own rate onl
 for the slower rates is not known. From mho-dev-25 on a setting below 4 GSa/s by a whole ratio k of at most 100
 (20 us/div and faster) is recorded at 4 GSa/s with the channel's 4 GSa/s setting, k times as deep (0x10e4, the points
 before and after the trigger 0x4050/0x4054, the segment 0x10e0), and every k-th point makes the frame
-(`settings::plan_fast`). The segment size is a quarter of the DHO800/DHO900's (`hz::mem_size`): that gives the stock
-system's 0x200 at 10 000 points and 0x8000 at 1 000 000 (assumed between them). Slower settings keep their own rate and
+(`settings::plan_fast`). The segment size counts 32 points (`settings::segment`, the horizontal position above): that
+gives the stock system's 0x200 at 10 000 points and 0x8000 at 1 000 000 (assumed between them). Slower settings keep their own rate and
 the screen's software trigger.
 
 **Seen on the unit** (skluehspies' MHO98, mho-dev-24 again, issue #491): started at 200 us/div and taken step by step

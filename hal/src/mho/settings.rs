@@ -267,11 +267,14 @@ fn num(s: &str) -> Result<u32, String> {
     r.map_err(|_| format!("not a number: {:?}", s))
 }
 
-/// The record's segment size (0x10e0) for `depth` points of one channel: a quarter of the DHO800/DHO900's
-/// (`hz::mem_size`), which gives the stock system's 0x200 at 10 k points and 0x8000 at 1 M (an MHO98's recording, issue
-/// #491); twice that with two channels recorded (0x400 at 10 k). **Assumed** between them.
+/// The record's segment size (0x10e0) for `depth` points of one channel, in units of 32 points: the power of two that
+/// holds the depth and 384 points more (the DHO800/DHO900's margin, `hz::mem_size`). That gives the stock system's 0x200
+/// at 10 k points and 0x8000 at 1 M (an MHO98's recording, issue #491); twice that with two channels recorded (0x400 at
+/// 10 k). A segment shorter than the record makes it a ring of the segment's points: up to mho-dev-64 a quarter of the
+/// DHO800/DHO900's segment gave 0x200 at 20 000 points, and the first 3 616 points of the record held data 16 384
+/// points later (an MHO98, mho-dev-64, issue #491).
 pub fn segment(depth: u32) -> u32 {
-    (crate::dho::hz::mem_size(depth as i128) / 4) as u32
+    (depth + 0x180).div_ceil(32).next_power_of_two()
 }
 
 impl Plan {
@@ -686,10 +689,17 @@ mod tests {
         assert_eq!((k, p.srate, p.tdiv, p.depth, p.pre), (8, 4e9, 2e-4, 80_000, 40_000));
         assert_eq!(
             (w[&0x10d0], w[&0x10e4], w[&0x10e0], w[&0x4050], w[&0x4054]),
-            (0x8001, 80_000, 0x800, 40_000, 40_000)
+            (0x8001, 80_000, 0x1000, 40_000, 40_000)
         );
         assert_eq!(w.get(&0x1014), Some(&0x0400_0000), "the scale's bits stay");
-        assert_eq!((segment(10_000), segment(1_000_000)), (0x200, 0x8000));
+        assert_eq!(
+            (segment(1_000), segment(10_000), segment(100_000), segment(1_000_000)),
+            (0x40, 0x200, 0x1000, 0x8000)
+        );
+        // a segment holds the record: 20 000 points in 0x200 (16 384 points) made a ring (mho-dev-64, issue #491)
+        for depth in [20_000, 40_000, 80_000, 160_000, 320_000, 1_000_000] {
+            assert!(segment(depth) * 32 >= depth + 0x180, "{depth} points in a segment of {:#x}", segment(depth));
+        }
     }
 
     // Break it catches: a setting the stock system recorded rolling replayed as it is (everything before the trigger,
