@@ -56,10 +56,12 @@ Verified on the unit with Linux 6.12.115+, from the OOS development initramfs:
 it (`poll_mode`, `interrupt_mode`, `c2h_timeout` and `h2c_timeout` 1 to 10 s, each once). A C2H read the FPGA does
 not finish then ends after 1 s with ETIMEDOUT instead of after the driver's 10 s, also when part of the record had
 arrived (`kernel/modules/xdma-timeout.patch`: the unchanged driver returns those bytes instead, and the next read waits
-a second time); the live loop of oos-ui counts it (`dma timeouts` in `:SYSTem:STATe?`), configures anew and arms
-again, at once after the first and with a wait growing from 1 s to 30 s after more in a row
+a second time); the live loop of oos-ui counts it (`dma timeouts` in `:SYSTem:STATe?`) and stops with a bounded STOPPED poll before
+configuring and arming again, with a wait growing from 1 s to 30 s after mandatory-read failures in a row
 (`ui/src/board/dho/hw/dmafault.rs`). Verified on the unit (DHO924S, 2026-11-27) with stalls made by hand: each ended
 after 1 s, once also after about 1 MB of the record had arrived, where the unchanged driver needed a second timeout.
+The extended recovery policy is not yet verified on hardware; see
+[acquisition-start.md](acquisition-start.md#recovery-after-a-failed-c2h-read).
 
 ## A BOOT sent too early is lost
 

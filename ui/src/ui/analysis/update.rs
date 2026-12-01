@@ -76,12 +76,34 @@ impl Ui {
     /// The spectrum of the source from the record: the view, or `pane` beside the waveform.
     pub(super) fn spectrum_update(&mut self, rec: &Record, pane: bool) {
         let id = self.m.spec_src;
+        // deep records in Run: between the raw reads come min/max pairs; the spectrum and its averaging stay those of
+        // the last raw record, as the measurements do (deepmeas.rs, compress.rs)
+        if matches!(id, WaveId::Ch(_)) {
+            let shown = rec.raw.as_ref().map(|r| &*r.frame);
+            if crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown) {
+                return;
+            }
+        }
+        self.azr.spec_reason = None;
         let Some(s) = self.wave_samples(rec, id) else {
             self.azr.spec = None;
             self.azr.peaks.clear();
+            self.spec_none();
             return;
         };
-        let (v, dt) = (s.v, s.dt);
+        if let Some(reason) = s.input.timing_problem().or_else(|| {
+            // padding at the ends is no gap (`finite_span`): only a missing sample inside shifts the rest
+            oos_dsp::math::finite_span(&s.v).is_none().then_some("FFT needs a record without missing samples")
+        }) {
+            self.azr.spec_reason = Some(reason);
+            self.azr.spec = None;
+            self.spec_restart();
+            self.azr.dist = None;
+            self.azr.wf = None;
+            self.azr.peaks.clear();
+            return;
+        }
+        let (v, dt, input) = (s.v, s.dt, s.input);
         let f1 = self.wave_freq(rec, id);
         let (mut center, mut span) = (self.m.spec_center, self.m.spec_span);
         if self.spec_follows() {
@@ -109,13 +131,30 @@ impl Ui {
             points: self.spec_box(area, pane).plot.w.max(100) as usize,
             ref_level_dbv: self.m.spec_ref as f64,
         };
+        let key = background::Key { source: id, input, dt, settings: s, pane, distortion: self.m.spec_dist && !pane };
+        self.spec_key(key);
+        // live with the thread: measured there, shown when it is done (`analysis_poll`)
+        let Some(v) = self.spec_to_background(key, v, f1) else { return };
         let sp = spectrum::analyze(&v, dt, &s, &mut self.azr.spec_avg);
+        let dist = if key.distortion { spectrum::distortion(&v, dt, None, 10) } else { None };
+        self.spec_show(sp, dist, f1, pane);
+    }
+
+    /// The spectrum `sp` (and distortion) of a record with fundamental `f1` as the analysers show it: the lines of the
+    /// table, the waterfall, the limit check.
+    pub(super) fn spec_show(
+        &mut self,
+        sp: spectrum::Spectrum,
+        dist: Option<spectrum::Distortion>,
+        f1: f64,
+        pane: bool,
+    ) {
         self.azr.peaks = spectrum::rank_lines(&sp, Some(f1), panes::PEAKS_MAX);
         self.peaks_sort();
         if self.m.spec_wf && !pane {
             self.azr.wf.get_or_insert_with(|| spectrum::Waterfall::new(120)).push(&sp);
         }
-        self.azr.dist = if self.m.spec_dist && !pane { spectrum::distortion(&v, dt, None, 10) } else { None };
+        self.azr.dist = dist;
         if let Some(l) = &self.azr.limit {
             self.azr.limit_n += 1;
             if let Some(w) = spectrum::limit_check(&sp, l) {

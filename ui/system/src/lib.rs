@@ -21,6 +21,7 @@ pub mod net;
 pub mod net6;
 pub mod netacl;
 pub mod placement;
+pub mod rdnss;
 pub mod remote;
 pub mod sntp;
 pub mod ssh;

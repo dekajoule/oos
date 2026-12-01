@@ -68,9 +68,11 @@ impl<J, R> Worker<J, R> {
             self.busy = false;
             return Ok(result);
         }
-        let result = self.results.try_recv()?;
-        self.busy = false;
-        Ok(result)
+        let result = self.results.try_recv();
+        if !matches!(result, Err(TryRecvError::Empty)) {
+            self.busy = false;
+        }
+        result
     }
 
     /// Waits up to `timeout` for the result of the job that is out; the bound only turns a hang into a failure.
@@ -212,6 +214,17 @@ mod tests {
         assert_eq!(worker.poll(), Ok(8));
         drop(jobs);
         assert_eq!(worker.submit(9), Err(TrySendError::Disconnected(9)));
+        assert!(!worker.busy());
+    }
+
+    #[test]
+    fn a_disconnected_worker_is_no_longer_busy() {
+        let (mut worker, jobs, results) = Worker::<u8, u8>::manual();
+        worker.submit(7).unwrap();
+        assert!(worker.busy());
+        drop(jobs);
+        drop(results);
+        assert_eq!(worker.poll(), Err(TryRecvError::Disconnected));
         assert!(!worker.busy());
     }
 }
