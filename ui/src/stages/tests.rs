@@ -49,6 +49,14 @@ fn an_unknown_cpu_time_stays_unknown() {
 }
 
 #[test]
+fn no_accounting_between_two_readings_is_unknown_not_zero() {
+    assert_eq!(cpu_between(Some(100), Some(4_100)), Some(4_000));
+    // the kernel did not account the thread in between: the stage's CPU time is unknown
+    assert_eq!(cpu_between(Some(100), Some(100)), None);
+    assert_eq!(cpu_between(None, Some(100)), None);
+}
+
+#[test]
 fn the_run_time_comes_from_the_first_field_of_schedstat() {
     // as the scope's kernel writes it (DHO924S, 2026-12-01)
     assert_eq!(schedstat_ns(b"17746769723 1618789933 63596\n"), Some(17_746_769_723));

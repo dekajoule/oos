@@ -7,8 +7,11 @@
 //! the scope times its three parts (`Device::frame` in main.rs); the acquisition, the workers and the helper join
 //! with the later steps of the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them.
 //!
-//! The CPU time comes from `/proc/thread-self/schedstat` (the kernel's run time of the calling thread). Where that
-//! file is missing the CPU tail stays empty and its percentiles unknown: an unknown time never passes as zero.
+//! The CPU time comes from `/proc/thread-self/schedstat` (the kernel's run time of the calling thread). The kernel
+//! adds to that number only when it accounts the thread, at a scheduler tick (every 4 ms on the scope's kernel, HZ
+//! 250) or a switch, so a single reading is off by up to a tick, and a stage without such a point between its two
+//! readings has no CPU time: it is left out of the CPU tail, as it is where the file is missing. An unknown time
+//! never passes as zero. An exact per-thread clock (`clock_gettime` with the thread's CPU clock) needs `unsafe`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -131,13 +134,16 @@ impl Mark {
     /// The stage that ran since this mark ends now: its wall and CPU time go into its tails, and the mark moves on.
     pub fn lap(&mut self, s: Stage) {
         let next = Mark::now();
-        add(
-            clocks(s),
-            next.wall.duration_since(self.wall).as_nanos() as u64,
-            self.cpu.zip(next.cpu).map(|(a, b)| b.saturating_sub(a)),
-        );
+        let wall = next.wall.duration_since(self.wall).as_nanos() as u64;
+        add(clocks(s), wall, cpu_between(self.cpu, next.cpu));
         *self = next;
     }
+}
+
+/// The CPU time between two readings of the thread's run time. The kernel adds to it only when it accounts the
+/// thread (a scheduler tick, a switch); between two readings without such a point the time is unknown, not zero.
+fn cpu_between(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.zip(b).map(|(a, b)| b.saturating_sub(a)).filter(|&d| d > 0)
 }
 
 /// One timing of a stage: the CPU time where it is known.
