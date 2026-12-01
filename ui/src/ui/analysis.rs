@@ -17,11 +17,14 @@ use std::{
     sync::Arc,
 };
 
+mod background;
 mod draw;
 mod measure;
 #[cfg(test)]
 mod measurement_gate_tests;
 mod menu;
+#[cfg(test)]
+mod spectrum_input_tests;
 mod update;
 
 pub(in crate::ui) use draw::{PowerPage, SpectrumPage};
@@ -47,11 +50,16 @@ pub struct State {
     ref_measure_pending: [Cell<Option<RefMeasureKey>>; NREF],
     ch_measure: [RefCell<Option<RefMeasureCache>>; NCH],
     ch_measure_pending: [Cell<Option<RefMeasureKey>>; NCH],
+    /// the channel whose waiting large record the worker takes first (`Ui::channel_has_turn`)
+    ch_measure_turn: Cell<usize>,
     ref_measure_worker: RefCell<Option<RefMeasureWorker>>,
     own_measure: RefCell<own::State>,
     measure_view: Option<(u32, u32, bool)>,
     pub spec: Option<spectrum::Spectrum>,
+    pub spec_reason: Option<&'static str>,
     pub spec_avg: Option<spectrum::Avg>,
+    /// the live spectrum's thread, epoch and budget
+    pub(super) bg: background::Background,
     pub wf: Option<spectrum::Waterfall>,
     pub dist: Option<spectrum::Distortion>,
     /// the lines for table and markers, in the order of the table

@@ -234,6 +234,13 @@ impl MathOp {
     }
 }
 
+/// The highest FFT stop frequency (Hz): what the stock firmware of a DHO804 takes (verified on the unit; the stock's
+/// manual gives 1 GHz, which the DHO804 clamps to this).
+pub const FFT_MAX_HZ: f64 = 625e6;
+/// The narrowest FFT span other than 0 (Hz): the stop frequency stays at least this far above the start, as on the
+/// stock firmware (verified on the unit).
+pub const FFT_MIN_SPAN: f64 = 10.0;
+
 /// One math channel's settings.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct MathCh {
@@ -247,6 +254,10 @@ pub struct MathCh {
     pub win: Window,
     /// A and B of Ax+B
     pub lin: (f32, f32),
+    /// FFT: the frequency at the middle of the screen and the band the screen spans (Hz); a span of 0 shows the whole
+    /// band from 0 to half the sample rate, and the centre is then not used
+    pub center: f64,
+    pub span: f64,
 }
 
 impl Default for MathCh {
@@ -261,7 +272,51 @@ impl Default for MathCh {
             offset: 0.0,
             win: Window::Hann,
             lin: (1.0, 0.0),
+            center: 0.0,
+            span: 0.0,
         }
+    }
+}
+
+/// The FFT's band. Every setter keeps it within 0 and `FFT_MAX_HZ` and at least `FFT_MIN_SPAN` wide, clamping
+/// without an error as the stock firmware of a DHO804 does (verified on the unit): a new span keeps the centre and
+/// moves it only as far as the band needs, a new centre keeps itself and narrows the span.
+impl MathCh {
+    /// The band the FFT shows, start and stop in Hz: 0 to `nyquist` while the span is 0.
+    pub fn fft_band(&self, nyquist: f64) -> (f64, f64) {
+        if self.span > 0.0 {
+            (self.center - self.span / 2.0, self.center + self.span / 2.0)
+        } else {
+            (0.0, nyquist)
+        }
+    }
+
+    /// A span of `s` Hz around the centre; 0 or less shows the whole band again. The commands keep it at least
+    /// `FFT_MIN_SPAN` wide before they call this.
+    pub fn fft_put_span(&mut self, s: f64) {
+        if s.is_nan() || s <= 0.0 {
+            self.span = 0.0;
+            return;
+        }
+        self.span = s.min(FFT_MAX_HZ);
+        self.center = self.center.clamp(self.span / 2.0, FFT_MAX_HZ - self.span / 2.0);
+    }
+
+    /// A centre of `c` Hz; the span narrows where the band would leave 0 .. `FFT_MAX_HZ`. While the whole band is
+    /// shown the centre is only kept.
+    pub fn fft_put_center(&mut self, c: f64) {
+        let half = if self.span > 0.0 { FFT_MIN_SPAN / 2.0 } else { 0.0 };
+        self.center = if c.is_nan() { self.center } else { c.clamp(half, FFT_MAX_HZ - half) };
+        if self.span > 0.0 {
+            self.span = self.span.min(2.0 * self.center).min(2.0 * (FFT_MAX_HZ - self.center));
+        }
+    }
+
+    /// The band from `lo` to `hi` Hz, the stop first clamped to the range and the start then to below the stop.
+    pub fn fft_put_band(&mut self, lo: f64, hi: f64) {
+        let hi = hi.clamp(FFT_MIN_SPAN, FFT_MAX_HZ);
+        let lo = lo.clamp(0.0, hi - FFT_MIN_SPAN);
+        (self.center, self.span) = ((lo + hi) / 2.0, hi - lo);
     }
 }
 

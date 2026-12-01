@@ -4,21 +4,27 @@
 # oos-firewall: inbound only from the prefixes of `net.allow` (oos-conf, docs/network.md 6), before any service of
 # the image listens. Loopback, the computer on the rear USB port (oos-gadget), answers to what the scope sent (DHCP,
 # DNS, NTP) and IPv6 neighbour discovery always pass; everything else that comes in is dropped. Outbound is not
-# limited. No `net.allow` or an empty one: no firewall, as before (a table loaded before is removed). A list of which
-# nothing parses closes everything but loopback (and the USB port) rather than opening it, and so does a ruleset nft
-# refuses (an entry the checks here let through): a typo in the list must not open the scope.
-# The word `onlink6` in the list admits the IPv6 prefixes on the link: the routes without a gateway the kernel made
-# from the router's advertisements, /48 to /128, not fe80::/64 (a shorter one, `2000::/3` from a rogue router, would
-# open the scope to the internet). They change with the provider: `watch` checks them every 10 s, puts them in the
-# nft set `onlink6` and in /tmp/oos-net6.prefixes for oos-ui (netacl.rs, net6.rs). busybox ip has no monitor.
+# limited. No `net.allow` or an empty one: this network only, link-local (169.254.0.0/16, fe80::/10) and the IPv4 and
+# IPv6 prefixes on the link, so that a global IPv6 address does not open the scope to wherever its prefix is routed;
+# `0.0.0.0/0,::/0` opens it to everyone. A list of which nothing parses closes everything but loopback (and the USB
+# port) rather than opening it, and so does a ruleset nft refuses (an entry the checks here let through): a typo in
+# the list must not open the scope.
+# The prefixes on the link are the routes without a gateway, not on lo. IPv6 (the set `onlink6`, also the word
+# `onlink6` in a list): those the kernel made from the router's advertisements, /48 to /128, not fe80::/64 (a shorter
+# one, `2000::/3` from a rogue router, would open the scope to the internet). IPv4 (the set `onlink4`, without a list
+# only): those of the addresses DHCP gave, /16 or longer, or inside 10.0.0.0/8 or 172.16.0.0/12 (a rogue DHCP server's
+# `0.0.0.0/1` is left out), not the USB cable's. They change with the network: `watch` checks them every 10 s, puts
+# them in the nft sets and the IPv6 ones in /tmp/oos-net6.prefixes for oos-ui (netacl.rs, net6.rs). busybox ip has no
+# monitor.
 #   oos-firewall             apply (rcS)
-#   oos-firewall watch       keep the set `onlink6` up to date (rcS, in the background; its pid in $WPID)
+#   oos-firewall watch       keep the sets `onlink4` and `onlink6` up to date (rcS, in the background; its pid in
+#                            $WPID); ends at once for a list without `onlink6`
 #   oos-firewall reload      oos-ui after a change of `net.allow` (Remote services > Allowed): the watcher of the old
 #                            list stopped, the list applied, a watcher started as rcS starts it. Without a list the
-#                            scope is left as a start without one leaves it: no table, no watcher, no prefix file
-#   oos-firewall --print     print the ruleset only (host tests: OOS_CONF_FILES, OOS_ROUTES6 = a file in place of
-#                            `ip -6 route show`)
-#   oos-firewall --prefixes  print the prefixes on the link only
+#                            scope is left as a start without one leaves it: this network only, with its watcher
+#   oos-firewall --print     print the ruleset only (host tests: OOS_CONF_FILES; OOS_ROUTES4, OOS_ROUTES6 = a file
+#                            in place of `ip -4 route show`, `ip -6 route show`)
+#   oos-firewall --prefixes  print the prefixes on the link only, IPv4 then IPv6
 allow=$("$(dirname "$0")/oos-conf" net.allow)
 usb=$("$(dirname "$0")/oos-gadget" prefix 2>/dev/null)
 log() { echo "oos-firewall: $*" >&2; [ ! -w /dev/kmsg ] || echo "oos-firewall: $*" > /dev/kmsg; }
@@ -32,7 +38,18 @@ prefixes() {
 			print p
 		}' | sort -u
 }
-if [ "${1:-}" = --prefixes ]; then prefixes; exit 0; fi
+# IPv4: a mask DHCP gave; one shorter than /16 counts only inside a private range of RFC 1918. Not the USB cable's
+# prefix: that one passes on the gadget's interfaces only
+prefixes4() {
+	{ if [ -n "${OOS_ROUTES4:-}" ]; then cat "$OOS_ROUTES4"; else ip -4 route show 2>/dev/null; fi; } | awk '
+		$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ && $2 == "dev" && $3 != "lo" && $3 !~ /^usb/ {
+			split($1, o, /[.\/]/); a = o[1] + 0; b = o[2] + 0; n = o[5] + 0
+			if (a > 255 || b > 255 || o[3] + 0 > 255 || o[4] + 0 > 255 || n > 32) next
+			if (n < 16 && !(a == 10 && n >= 8) && !(a == 172 && b >= 16 && b <= 31 && n >= 12)) next
+			print $1
+		}' | sort -u
+}
+if [ "${1:-}" = --prefixes ]; then prefixes4; prefixes; exit 0; fi
 if [ "${1:-}" = reload ]; then
 	# the watcher knows the list it started with only; a pid of another program is left alone
 	p=$(cat $WPID 2>/dev/null)
@@ -43,17 +60,9 @@ if [ "${1:-}" = reload ]; then
 	(setsid "$0" watch < /dev/null > /dev/null &)
 	exit $r
 fi
-if [ -z "$allow" ]; then
-	case "${1:-}" in --print | watch) exit 0;; esac
-	rm -f $PFX
-	# what a start without the key leaves: no table (none at power-on, the one of an earlier list after a reload)
-	if [ -x /bin/nft ] && /bin/nft list table inet oos_fw > /dev/null 2>&1; then
-		/bin/nft delete table inet oos_fw || { log "nft did not remove the firewall"; exit 1; }
-		log "no net.allow: firewall removed, inbound open"
-	fi
-	exit 0
-fi
-v4=; v6=; bad=; on6=
+v4=; v6=; bad=; on4=; on6=
+# no list: this network only (link-local and the prefixes on the link), not every address
+[ -z "$allow" ] && v4=169.254.0.0/16 v6=fe80::/10 on4=1 on6=1
 octet() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "$1" -le 255 ]; }
 # IPv6: groups of 1 to 4 hex digits, eight of them or fewer with one `::` (`2001:db8:::1` made nft refuse everything)
 v6ok() {
@@ -86,12 +95,19 @@ done
 [ -z "$v4$v6$on6" ] && log "net.allow names nothing usable: inbound closed except loopback"
 # the prefixes as an nft list, `a/64, b/56`
 list() { echo $1 | sed 's/ /, /g'; }
-p6=
+p4=; p6=
+[ -n "$on4" ] && p4=$(prefixes4)
 [ -n "$on6" ] && p6=$(prefixes)
 rules() {
 	echo "table inet oos_fw"
 	echo "delete table inet oos_fw"
 	echo "table inet oos_fw {"
+	if [ -n "$on4" ]; then
+		echo "	set onlink4 {"
+		echo "		type ipv4_addr; flags interval; auto-merge"
+		[ -n "$p4" ] && echo "		elements = { $(list "$p4") }"
+		echo "	}"
+	fi
 	if [ -n "$on6" ]; then
 		echo "	set onlink6 {"
 		echo "		type ipv6_addr; flags interval; auto-merge"
@@ -113,6 +129,7 @@ rules() {
 	[ -n "$usb" ] && echo "		iifname \"usb*\" ip saddr $usb accept"
 	[ -n "$v4" ] && echo "		ip saddr { $v4 } accept"
 	[ -n "$v6" ] && echo "		ip6 saddr { $v6 } accept"
+	[ -n "$on4" ] && echo "		ip saddr @onlink4 accept"
 	[ -n "$on6" ] && echo "		ip6 saddr @onlink6 accept"
 	echo "	}"
 	echo "}"
@@ -120,25 +137,39 @@ rules() {
 if [ "${1:-}" = --print ]; then rules; exit 0; fi
 [ -x /bin/nft ] || { log "no /bin/nft in this image: NO firewall"; exit 1; }
 keep() { printf '%s\n' $1 > $PFX.new && mv $PFX.new $PFX; }
+# the set $1 (onlink4, onlink6) replaced by the prefixes $2; $3 names the family in the log
+fill() {
+	{
+		echo "flush set inet oos_fw $1"
+		[ -n "$2" ] && echo "add element inet oos_fw $1 { $(list "$2") }"
+	} > /tmp/oos-firewall-$1.nft
+	if /bin/nft -f /tmp/oos-firewall-$1.nft; then
+		log "$3 prefixes on the link: $(list "${2:-none}")"
+	else
+		log "nft refused the prefixes (/tmp/oos-firewall-$1.nft)"
+		return 1
+	fi
+}
 if [ "${1:-}" = watch ]; then
 	[ -n "$on6" ] || exit 0
 	echo $$ > $WPID
 	cur=$(cat $PFX 2>/dev/null)
+	# no file says what the IPv4 set holds: it is filled at the first look
+	cur4=-
 	while :; do
 		sleep "${OOS_FW6_PERIOD:-10}"
-		new=$(prefixes)
-		[ "$new" = "$cur" ] && continue
-		{ echo "flush set inet oos_fw onlink6"; [ -n "$new" ] && echo "add element inet oos_fw onlink6 { $(list "$new") }"; } > /tmp/oos-firewall6.nft
-		if /bin/nft -f /tmp/oos-firewall6.nft; then
-			keep "$new"; cur=$new
-			log "IPv6 prefixes on the link: $(list "${new:-none}")"
-		else
-			log "nft refused the prefixes (/tmp/oos-firewall6.nft)"
+		if [ -n "$on4" ]; then
+			new=$(prefixes4)
+			if [ "$new" != "$cur4" ] && fill onlink4 "$new" IPv4; then cur4=$new; fi
 		fi
+		new=$(prefixes)
+		if [ "$new" != "$cur" ] && fill onlink6 "$new" IPv6; then keep "$new"; cur=$new; fi
 	done
 fi
 rules > /tmp/oos-firewall.nft
 if /bin/nft -f /tmp/oos-firewall.nft; then
+	what="${v4}${v4:+${v6:+, }}${v6}"
+	[ -n "$allow" ] || what="this network: $what, the IPv4 prefixes on the link ($(list "${p4:-none yet}"))"
 	on6log=
 	if [ -n "$on6" ]; then
 		keep "$p6"
@@ -146,11 +177,11 @@ if /bin/nft -f /tmp/oos-firewall.nft; then
 	else
 		rm -f $PFX
 	fi
-	log "inbound only from ${v4}${v4:+${v6:+, }}${v6}${on6log}"
+	log "inbound only from ${what}${on6log}"
 else
 	# closed rather than open: loopback only, as for a list of which nothing parses
 	log "nft refused the ruleset (/tmp/oos-firewall.nft): inbound closed except loopback"
-	v4=; v6=; on6=
+	v4=; v6=; on4=; on6=
 	rules > /tmp/oos-firewall-closed.nft
 	/bin/nft -f /tmp/oos-firewall-closed.nft || log "nft refused the closed ruleset too: NO firewall"
 	exit 1

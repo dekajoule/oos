@@ -6,6 +6,15 @@
   `sdhci@fe330000` (eMMC controller) is enabled in the DT but not used for the system.
 - Linux sees the card as `/dev/block/mmcblk0`; a tool that works on the card should also handle `mmcblk1`.
 
+Card paths and aliases are checked against the opened object before access. On the scope only its whole SD card
+is accepted; regular image files remain available for host tests (HAL builds with `sim` also accept them).
+Extra test keys require a regular file.
+
+The host installation and boot selection tools (`boot/card-install.py`, `boot/switch.py`, `boot/bcb.py`) accept
+whole removable media and built-in SD readers (Linux device type `SD`, macOS bus protocol `Secure Digital` or `SD`)
+of 1 to 128 GiB. An internal fixed disk, eMMC, partition or device outside that range is
+refused. Regular image files remain supported. Reader classification is host-tested, not yet verified on hardware.
+
 ## Card layout (Rockchip legacy "parameter" layout)
 
 Partition table: the stock PARM CMDLINE. Offsets there are relative to LBA 0x2000; the table below is absolute. Verified on
@@ -65,6 +74,20 @@ boots `recovery`, and if it refuses that image it boots `backup`, which holds a 
 on a card in a host computer. The OOS initramfs restores `KRNL` at start (one-shot), and `oos-boot-oos-again` sets `OOSK`
 (on the screen: System > Start OOS again; both run `oos-update arm`, docs/update.md).
 
+All raw writes require a fresh stock-layout check, including the PARM magic, and a named byte range: the four boot
+selector bytes, `recovery`, the rollback slot or the stock fallback copy. `misc` is never written; `boot/bcb.py`
+only provides `show`. First installation can still create the stock fallback copy.
+
+Host selector writes (`boot/cardio.py`) read, patch, write and verify a whole sector to support raw readers.
+On the scope, `Card::write_checked` reads and writes exactly four selector bytes through Linux's buffered block
+device, then syncs, evicts the containing cached pages and reads back those four bytes. `Card` refuses character
+devices, including macOS raw readers.
+
+If `oos-update disarm` is missing or exits non-zero, `oos-oneshot` logs the failure and uses its independent shell
+fallback. It checks the whole card's controller and the stock PARM layout from `/etc/oos-board`, restores `KRNL`
+with whole-sector read-modify-write, syncs and verifies the sector. It refuses unknown selector bytes and leaves
+`misc` alone. Both paths log which ran. Host-tested; these checked write paths are not yet verified on hardware.
+
 ### Ramdisk length must be a multiple of 4
 
 Verified on the unit: the loader refuses an image whose ramdisk length is not a multiple of 4. It hashes with the RK3399
@@ -107,7 +130,11 @@ With it the domain is set 0.7 s after the kernel starts, before ttyS2 starts at 
 PMIC (verified on the unit). PMUGRF_SOC_CON0 reads 0x100 afterwards (3.0 V mode, set by register), as before, and both
 times lie before `/init`. Since the switch comes earlier, the backlight comes on while the loader's logo is still on the
 panel, and the logo shows for a moment before the kernel takes the panel over (seen on the unit at power-on; the cause
-is assumed: the backlight's enable line is GPIO1_C2, and the TRM names the GPIO1 pads after this domain).
+is assumed: the backlight's enable line is GPIO1_C2, and the TRM names the GPIO1 pads after this domain). The kernel
+shows no logo of its own: the loader gives it the panel's mode without a pixel clock, so no mode matches ("can't find
+any logo display"). About 1 s later it gives the logo's area back (kernel patch 0013). Its size is what the loader
+reserved for its logo and differs from unit to unit: 0x6b208 bytes, "Freeing drm_logo memory: 432K" on a DHO804;
+0x342ea bytes, "212K" on a DHO924S (both verified on the unit).
 
 ## Image format the stock loader accepts in `recovery`
 
@@ -136,6 +163,9 @@ is assumed: the backlight's enable line is GPIO1_C2, and the TRM names the GPIO1
 
 ## OOS start-up after the kernel (rcS)
 
+After a process memory (RSS) exit, the durable RUN latch keeps acquisition stopped after settings restore. See
+[process memory containment](memory.md) for the exit and restart contract.
+
 Not yet verified on hardware in this order.
 
 Order in `rootfs/initramfs/etc/rcS`, each step logged to `/tmp/oos-boot.status` (`oos_hal::bootstatus`: uptime,
@@ -144,8 +174,13 @@ state, stage, detail; the boot-time profile of every start). What needs the hard
 from `/etc/oos-board` ([porting.md](porting.md)):
 
 1. `Linux` (uptime at the start of rcS).
-2. `oos-oneshot` (boot magic back to `KRNL`), as the very first program, so a hanging new build on trial is followed
-   by stock at the next power-on (`update.md`), then the start count of 4c. Then **`oos-fpgad fpga-boot`**: only the
+2. `oos-oneshot` (boot magic back to `KRNL` through `oos-update disarm`, without update state), as the very first
+   program, with the guarded shell fallback above if disarm fails, so a hanging new build on trial is followed by
+   stock at the next power-on (`update.md`), then the start count of 4c. A successful kexec install ends rcS
+   before the clock trial and board start-up, waiting for a power cycle. With `update.warm_restart = on` it instead
+   closes the data partition and restarts warm (not yet verified on hardware); that warm start is the first trial
+   ([updates](update.md)). A failed install also ends rcS before the experimental ADC clock check or board start-up.
+   An ordinary start continues with **`oos-fpgad fpga-boot`**: only the
    BOOT command (spidev1.0, slot 0x400000), its uptime to `/tmp/oos-fpga-booted`. The bitstream loads while the rest of
    rcS runs; the fixed 3 s FPGA wait is counted from this command.
 3. Network in the background (`udhcpc -t 5` would block the start-up up to 15 s without a DHCP answer), SSH when
@@ -154,7 +189,9 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 4. **oos-ui** with `--hw --afe --start-up /tmp/oos-boot.status`: the start-up screen (`ui/src/ui/startup.rs`; logo or
    `/oos/splash.ppm`, checklist with times) while its hardware thread waits for the `end` line. No demo signals and
    no restart of oos-ui.
-4c. `oos-update boot` (`update.md`), early in rcS: counts the start of an image on trial; one that already started once
+4c. `oos-update boot` ([update.md](update.md)), early in rcS: finishes a staged kexec install from the rollback
+   region or reconciles an interrupted completion before counting a trial; staged candidates are never rollback images.
+   Otherwise counts the start of an image on trial; one that already started once
    without confirmation is rolled back here. After oos-ui: `oos-update watch` in the background confirms the trial
    (oos-ui 20 s stable + start-up finished) or writes the previous image back.
 4d. `oos-wlan` in the background: waits for the end of the start-up, then WLAN through a USB stick (`wlan.md`).
@@ -167,6 +204,9 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    "Cold-boot checks"), then the temperatures (SoC, FPGA XADC; warn above the guard limits). rcS writes `end` or `abort`
    only after oos-fpgad exited, so its GPIO lines are free for oos-ui.
 
+One-shot disarm and data mounting each wait up to ten seconds for their card node. A missing node stops that step
+with an error. The bounded waits are host-tested, not yet verified on hardware.
+
 The start-up screen goes away 2 s after a clean start (5 s with warnings); a failed start stays until a tap and names
 the stage; System > About shows the last result. After 60 s without a new status line a tap leaves the screen (hung
 mount or driver load). The power key and its dialog work over the start-up screen. The first status read happens at once.
@@ -177,3 +217,11 @@ The FPGA self-checks (0x1008 bit 29, 0x1210) are part of the cold boot; the ADC 
 Time until acquisition, measured with the status file on a DHO924S: 8.1 s from the kernel's clock (Linux 3 s, calibration
 files 0.9 s, sample clock 0.4 s, AFEs 2.7 s, the rest 1.1 s). Sample clock and AFEs run during the 3 s FPGA wait; `/oos/fpga-wait`
 overrides it for trials.
+
+An update uses a kexec restart only when the running board script advertises safe teardown with
+`has-kexec-quiesce`. Otherwise it installs directly and requires a power-cycle. See [the update procedure](update.md).
+
+### Startup setup promotion
+
+See [automatic startup setup storage](architecture.md#automatic-startup-setup-storage) for the stability window,
+worker lifetime and shutdown ordering. This policy is host-tested, not yet verified on hardware.

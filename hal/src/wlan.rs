@@ -3,21 +3,38 @@
 
 //! WLAN through a USB stick (docs/wlan.md): the client side of wpa_supplicant's control socket and the parsers
 //! of its answers. `/bin/oos-wlan` loads the driver and runs wpa_supplicant and DHCP; this module asks it for networks
-//! and tells it which one to join. The configuration is wpa_supplicant's own file, written by its SAVE_CONFIG.
+//! and tells it which one to join. The configuration is wpa_supplicant's own file in RAM, written by its SAVE_CONFIG;
+//! `Ctrl::save` then puts it on the data partition in one step.
 //!
 //! Only the hexadecimal forms reach wpa_supplicant (SSID bytes, the 256-bit key derived here), so no name or password
 //! can break out of a command or of the saved file, and the password itself is never stored.
+
+mod monitor;
+pub use monitor::Monitor;
 
 use crate::update::hash::{sha1, unhex};
 use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::fsutil::{self, DirSync, Opts};
 
 /// The interface the stick's driver creates.
 pub const IFACE: &str = "wlan0";
 /// wpa_supplicant's control socket of `IFACE`.
 pub const CTRL: &str = "/run/wpa_supplicant/wlan0";
+/// wpa_supplicant's file in RAM: `/bin/oos-wlan` copies the saved one there at the first start of a boot.
+pub const RAM_CONF: &str = "/run/oos-wlan/wpa_supplicant.conf";
+/// The data partition, and the saved file in it that the next boot starts from (`/bin/oos-wlan` reads the same).
+pub const DATA: &str = "/oos";
+pub const SAVED_CONF: &str = "wlan/wpa_supplicant.conf";
+/// wpa_supplicant 2.11 cuts an answer to LIST_NETWORKS after the last whole line that fits in 4096 bytes; a line is
+/// shorter than `LINE_MAX` (an escaped SSID of 32 bytes is at most 128), so a longer answer may have more after it.
+const REPLY: usize = 4096;
+const LINE_MAX: usize = 256;
+/// Pages of LIST_NETWORKS at most, so a peer that never ends its list cannot keep the caller here.
+const PAGES: usize = 64;
 /// A password has 8 to 63 characters (IEEE 802.11i passphrase).
 pub const PASS_LEN: (usize, usize) = (8, 63);
 /// An SSID has at most 32 bytes.
@@ -237,6 +254,9 @@ pub fn pass_problem(p: &str) -> Option<String> {
     None
 }
 
+/// Access points of a BSS listing at most, so a peer that never ends its list cannot keep the caller here.
+const BSS_MAX: usize = 512;
+
 /// One open control connection.
 pub struct Ctrl {
     sock: UnixDatagram,
@@ -252,7 +272,9 @@ impl Drop for Ctrl {
 impl Ctrl {
     pub fn open(path: &Path) -> io::Result<Ctrl> {
         // wpa_supplicant answers to the sender's address, so this end needs a name of its own
-        let own = std::env::temp_dir().join(format!("oos-wlan-{}.sock", std::process::id()));
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let own = std::env::temp_dir().join(format!("oos-wlan-{}-{}.sock", std::process::id(), n));
         let _ = std::fs::remove_file(&own);
         let sock = UnixDatagram::bind(&own)?;
         let c = Ctrl { sock, own };
@@ -260,6 +282,34 @@ impl Ctrl {
         c.sock.set_read_timeout(Some(Duration::from_secs(5)))?;
         c.sock.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(c)
+    }
+
+    /// A connection that receives wpa_supplicant's events (`event`); not for commands.
+    pub fn attach(path: &Path) -> io::Result<Ctrl> {
+        let c = Ctrl::open(path)?;
+        match c.ask("ATTACH")?.trim() {
+            "OK" => Ok(c),
+            a => Err(io::Error::other(format!("ATTACH: {}", a))),
+        }
+    }
+
+    /// The next event of an attached connection, without its `<level>` prefix; None once `until` has passed.
+    pub fn event(&self, until: Instant) -> Option<String> {
+        let left = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        self.sock.set_read_timeout(Some(left)).ok()?;
+        // a certificate event carries the certificate in hex: a few kB
+        let mut b = vec![0u8; 64 * 1024];
+        let n = self.sock.recv(&mut b).ok()?;
+        let s = String::from_utf8_lossy(&b[..n]).into_owned();
+        Some(match s.strip_prefix('<').and_then(|r| r.split_once('>')) {
+            Some((_, rest)) => rest.to_string(),
+            None => s,
+        })
+    }
+
+    /// A command whose answer comes back as an event of this connection (`Monitor`'s ATTACH).
+    pub(super) fn send_only(&self, cmd: &str) -> io::Result<()> {
+        self.sock.send(cmd.as_bytes()).map(|_| ())
     }
 
     /// One command and its answer.
@@ -297,12 +347,68 @@ impl Ctrl {
         }
     }
 
-    pub fn scan_results(&self) -> io::Result<Vec<Net>> {
-        self.ask("SCAN_RESULTS").map(|t| parse_scan(&t))
+    /// Every network of wpa_supplicant's BSS table, one BSS at a time: SCAN_RESULTS stops at 4096 bytes, about
+    /// 45 lines. The strongest access point of each name, strongest first, as `parse_scan`.
+    pub fn bss_list(&self) -> io::Result<Vec<Net>> {
+        const MASK: &str = "MASK=0x1885";
+        let mut lines = String::from("bssid / frequency / signal level / flags / ssid\n");
+        let mut cmd = format!("BSS FIRST {}", MASK);
+        let mut seen = std::collections::HashSet::new();
+        for count in 0..=BSS_MAX {
+            let a = self.ask(&cmd)?;
+            let field = |k: &str| a.lines().find_map(|l| l.strip_prefix(k).map(str::to_string));
+            let Some(id) = field("id=") else { return Ok(parse_scan(&lines)) };
+            if count == BSS_MAX {
+                return Err(io::Error::other("BSS table exceeds the scan limit"));
+            }
+            let id: u32 = id.parse().map_err(|_| io::Error::other("Invalid BSS identifier"))?;
+            if !seen.insert(id) {
+                return Err(io::Error::other("BSS table repeated an identifier"));
+            }
+            lines.push_str(&format!(
+                "-\t{}\t{}\t{}\t{}\n",
+                field("freq=").unwrap_or_default(),
+                field("level=").unwrap_or_default(),
+                field("flags=").unwrap_or_default(),
+                field("ssid=").unwrap_or_default()
+            ));
+            cmd = format!("BSS NEXT-{} {}", id, MASK);
+        }
+        Err(io::Error::other("BSS table exceeds the scan limit"))
     }
 
     pub fn networks(&self) -> io::Result<Vec<Saved>> {
-        self.ask("LIST_NETWORKS").map(|t| parse_networks(&t))
+        // The saved networks, page by page (`REPLY`).
+        self.networks_in(REPLY)
+    }
+
+    fn networks_in(&self, reply: usize) -> io::Result<Vec<Saved>> {
+        let mut all: Vec<Saved> = Vec::new();
+        for _ in 0..PAGES {
+            let last = all.last().map(|n| n.id);
+            let t = self.ask(&last.map_or("LIST_NETWORKS".into(), |id| format!("LIST_NETWORKS LAST_ID={}", id)))?;
+            if t.lines().next() != Some("network id / ssid / bssid / flags") {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid LIST_NETWORKS header"));
+            }
+            if !t.ends_with('\n')
+                || t.lines().skip(1).any(|line| {
+                    let fields: Vec<_> = line.split('\t').collect();
+                    fields.len() != 4 || fields[0].parse::<u32>().is_err()
+                })
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid LIST_NETWORKS row"));
+            }
+            let page = parse_networks(&t);
+            // the ids only rise: a page that goes back is a repeat
+            if page.is_empty() || last.is_some_and(|l| page[0].id <= l) {
+                break;
+            }
+            all.extend(page);
+            if t.len() + LINE_MAX <= reply {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// A new network, not saved yet and not selected; `key` None = open. Also found hidden.
@@ -318,8 +424,11 @@ impl Ctrl {
             }
         };
         if let Err(e) = set() {
-            let _ = self.remove(id);
-            return Err(e);
+            // a network without its key would stay out of the saved file and stop every later save (`whole`)
+            return Err(match self.remove(id) {
+                Ok(()) => e,
+                Err(r) => format!("{}; network {} stays until the next start: {}", e, id, r),
+            });
         }
         Ok(id)
     }
@@ -338,14 +447,89 @@ impl Ctrl {
         self.ok(&format!("REMOVE_NETWORK {}", id))
     }
 
-    /// Writes the networks to wpa_supplicant's file.
+    /// Saves the networks for the next boot: SAVE_CONFIG writes the RAM file, then it replaces the saved one (`publish`).
     pub fn save(&self) -> Result<(), String> {
-        self.ok("SAVE_CONFIG")
+        self.save_to(Path::new(RAM_CONF), Path::new(DATA))
     }
+
+    fn save_to(&self, ram: &Path, data: &Path) -> Result<(), String> {
+        self.ok("SAVE_CONFIG")?;
+        let n = self.networks().map_err(|e| format!("LIST_NETWORKS: {}", e))?.len();
+        publish(ram, data, n).map_err(|e| format!("Saving the networks: {}", e))
+    }
+}
+
+/// Puts the RAM file on the data partition when it is mounted (`setups` there, as `/bin/oos-wlan` checks): written in
+/// one step (`fsutil::write_atomic`), so a cut leaves the old file or the new one. A RAM file that is not `whole` is
+/// refused and the saved one stays: wpa_supplicant answers OK to SAVE_CONFIG even when its write stopped half-way.
+fn publish(ram: &Path, data: &Path, networks: usize) -> io::Result<()> {
+    publish_with_sync(ram, data, networks, fsutil::sync_dir)
+}
+
+fn publish_with_sync(
+    ram: &Path,
+    data: &Path,
+    networks: usize,
+    sync: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if !data.join("setups").is_dir() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(ram)?;
+    whole(&bytes, networks)
+        .map_err(|why| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {}", ram.display(), why)))?;
+    let path = data.join(SAVED_CONF);
+    let dir = path.parent().unwrap_or(data);
+    match std::fs::create_dir(dir) {
+        Ok(()) => fsutil::sync_dir(dir)?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    fsutil::write_atomic(&path, &bytes, &Opts { mode: Some(0o600), dir_sync: DirSync::Skip, ..Default::default() })?;
+    sync(&path).map_err(|e| io::Error::other(format!("Saved list replaced; durability not confirmed: {}", e)))
+}
+
+/// Whether a file of wpa_supplicant is whole: the line OOS starts it with, a block for each of the `networks` it
+/// lists, the last one closed. 2.11 leaves out WPS, temporary and read-only networks and PSK networks without a key
+/// (`wpa_config_write`); OOS adds none of them, so a count that differs is named rather than published.
+fn whole(conf: &[u8], networks: usize) -> Result<(), String> {
+    let lines = || conf.split(|&b| b == b'\n');
+    if !conf.ends_with(b"\n") || !lines().any(|l| l == b"update_config=1") {
+        return Err("cut short".into());
+    }
+    let blocks = lines().filter(|l| *l == b"network={").count();
+    if blocks != networks {
+        return Err(format!("{} of the {} networks wpa_supplicant lists", blocks, networks));
+    }
+    if networks > 0 && !conf.ends_with(b"\n}\n") {
+        return Err("cut short".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn simultaneous_control_connections_keep_their_own_replies() {
+        let path = std::env::temp_dir().join(format!("oos-two-{}.sock", std::process::id()));
+        let server = UnixDatagram::bind(&path).unwrap();
+        let first = Ctrl::open(&path).unwrap();
+        let second = Ctrl::open(&path).unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut b = [0; 16];
+            for _ in 0..2 {
+                let (n, from) = server.recv_from(&mut b).unwrap();
+                assert_eq!(&b[..n], b"PING");
+                server.send_to(b"PONG", from.as_pathname().unwrap()).unwrap();
+            }
+        });
+        assert_eq!(first.ask("PING").unwrap(), "PONG");
+        assert_eq!(second.ask("PING").unwrap(), "PONG");
+        peer.join().unwrap();
+        drop((first, second));
+        std::fs::remove_file(path).unwrap();
+    }
+
     use super::*;
 
     /// IEEE 802.11i H.4.3 test vectors.
@@ -426,6 +610,153 @@ mod tests {
         assert!(pass_problem("passwörter").is_some());
     }
 
+    /// A file as wpa_supplicant 2.11 writes it, with two networks.
+    const CONF: &[u8] = b"ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n\nnetwork={\n\tssid=4c61626f72\n\
+        \tpsk=abab\n\tscan_ssid=1\n}\n\nnetwork={\n\tssid=47617374\n\tkey_mgmt=NONE\n\tscan_ssid=1\n}\n";
+
+    // Break it catches: a file that wpa_supplicant cut short (it answers OK all the same) put on the card in place of
+    // the whole one
+    #[test]
+    fn only_a_whole_file_is_whole() {
+        assert_eq!(whole(CONF, 2), Ok(()));
+        assert_eq!(whole(b"ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n", 0), Ok(()));
+        assert!((0..CONF.len()).all(|n| whole(&CONF[..n], 2).is_err()), "a cut file passed");
+        assert_eq!(whole(CONF, 3).unwrap_err(), "2 of the 3 networks wpa_supplicant lists");
+        assert_eq!(whole(CONF, 1).unwrap_err(), "2 of the 1 networks wpa_supplicant lists");
+        assert_eq!(whole(b"", 0).unwrap_err(), "cut short");
+        assert_eq!(whole(b"update_config=1", 0).unwrap_err(), "cut short");
+        assert!(whole(b"network={\n}\n", 1).is_err());
+        assert!(whole(&[0xff; 64], 0).is_err());
+    }
+
+    /// A fake wpa_supplicant that expects `script` (command, answer) in this order, then stops.
+    fn fake(p: &Path, script: &'static [(&'static str, &'static str)]) -> std::thread::JoinHandle<()> {
+        let srv = UnixDatagram::bind(p).unwrap();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 512];
+            for (cmd, answer) in script {
+                let (n, from) = srv.recv_from(&mut b).unwrap();
+                assert_eq!(&String::from_utf8_lossy(&b[..n]), cmd);
+                srv.send_to(answer.as_bytes(), from.as_pathname().unwrap()).unwrap();
+            }
+        })
+    }
+
+    // Break it catches: a failed SAVE_CONFIG or a cut-short RAM file replacing the saved networks; the saved file
+    // readable by others; a staging file left by a cut during the last save stopping the next one; a save that
+    // writes the card although no data partition is mounted
+    #[test]
+    fn a_save_replaces_the_saved_file_only_with_a_whole_one() {
+        use std::os::unix::fs::PermissionsExt;
+        const LIST: &str = "network id / ssid / bssid / flags\n0\tLabor\tany\t[CURRENT]\n1\tGast\tany\t\n";
+        let dir = std::env::temp_dir().join(format!("oos-wlan-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("oos");
+        std::fs::create_dir_all(&data).unwrap();
+        let ram = dir.join("ram.conf");
+        let saved = data.join(SAVED_CONF);
+        let save = |name: &str, script: &'static [(&'static str, &'static str)]| {
+            let p = dir.join(name);
+            let t = fake(&p, script);
+            let r = Ctrl::open(&p).unwrap().save_to(&ram, &data);
+            t.join().unwrap();
+            r
+        };
+        let ok: &[(&str, &str)] = &[("SAVE_CONFIG", "OK\n"), ("LIST_NETWORKS", LIST)];
+
+        std::fs::write(&ram, CONF).unwrap();
+        save("nodata", ok).unwrap();
+        assert!(!saved.parent().unwrap().exists(), "written without a data partition");
+
+        std::fs::create_dir(data.join("setups")).unwrap();
+        save("first", ok).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), CONF);
+        assert_eq!(std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777, 0o600);
+
+        std::fs::write(&ram, b"ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n").unwrap();
+        assert_eq!(save("fail", &[("SAVE_CONFIG", "FAIL\n")]).unwrap_err(), "SAVE_CONFIG: FAIL");
+        std::fs::write(&ram, &CONF[..CONF.len() - 20]).unwrap();
+        assert!(save("short", ok).unwrap_err().ends_with("ram.conf: cut short"));
+        assert_eq!(std::fs::read(&saved).unwrap(), CONF, "the saved networks were replaced");
+
+        // Forgetting the last entry must not publish an empty RAM file after a failed list request.
+        std::fs::write(&ram, b"update_config=1\n").unwrap();
+        for (name, reply) in [("list-fail", "FAIL\n"), ("list-malformed", "garbage\n")] {
+            let script = Box::leak(vec![("SAVE_CONFIG", "OK\n"), ("LIST_NETWORKS", reply)].into_boxed_slice());
+            assert!(save(name, script).unwrap_err().contains("Invalid LIST_NETWORKS header"));
+            assert_eq!(std::fs::read(&saved).unwrap(), CONF);
+        }
+
+        // A valid header cannot make malformed rows a confirmed empty list after forgetting the last network.
+        for (i, row) in ["not-a-row\n", "0\tLabor\n", "bad\tLabor\tany\t\n", "0\tLabor\tany\t", "\n"].iter().enumerate()
+        {
+            let reply = Box::leak(format!("network id / ssid / bssid / flags\n{}", row).into_boxed_str());
+            let script = Box::leak(vec![("SAVE_CONFIG", "OK\n"), ("LIST_NETWORKS", &*reply)].into_boxed_slice());
+            assert!(save(&format!("bad-row-{}", i), script).unwrap_err().contains("Invalid LIST_NETWORKS row"));
+            assert_eq!(std::fs::read(&saved).unwrap(), CONF);
+        }
+        save("empty", &[("SAVE_CONFIG", "OK\n"), ("LIST_NETWORKS", "network id / ssid / bssid / flags\n")]).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"update_config=1\n");
+
+        // a cut during the last save left part of the staging file; the saved one is the old, whole file
+        std::fs::write(saved.with_extension("conf.new"), &CONF[..10]).unwrap();
+        let one = b"ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n\nnetwork={\n\tssid=4c61626f72\n}\n";
+        std::fs::write(&ram, one).unwrap();
+        save(
+            "after-cut",
+            &[("SAVE_CONFIG", "OK\n"), ("LIST_NETWORKS", "network id / ssid / bssid / flags\n0\tLabor\tany\t\n")],
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), one);
+        assert!(!saved.with_extension("conf.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Break it catches: a list cut by wpa_supplicant's answer size taken as the whole list (every save would then
+    // stop at `whole`), a peer that repeats a page keeping the caller in a loop
+    #[test]
+    fn a_full_answer_is_followed_by_the_next_page() {
+        // a smaller answer size than wpa_supplicant's: macOS sends no datagram over 2048 bytes by default
+        const R: usize = 1024;
+        fn page(ids: std::ops::Range<u32>) -> &'static str {
+            let mut t = String::from("network id / ssid / bssid / flags\n");
+            ids.for_each(|i| t += &format!("{}\t{}\tany\t[DISABLED]\n", i, "\\x41".repeat(8)));
+            Box::leak(t.into_boxed_str())
+        }
+        let full = page(0..16);
+        assert!(full.len() + LINE_MAX > R && full.len() <= R, "{}", full.len());
+        let dir = std::env::temp_dir().join(format!("oos-wlan-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = |name: &str, script: Vec<(&'static str, &'static str)>| {
+            let p = dir.join(name);
+            let t = fake(&p, Box::leak(script.into_boxed_slice()));
+            let v = Ctrl::open(&p).unwrap().networks_in(R).unwrap();
+            t.join().unwrap();
+            v.iter().map(|n| n.id).collect::<Vec<_>>()
+        };
+        let next = "LIST_NETWORKS LAST_ID=15";
+        assert_eq!(list("pages", vec![("LIST_NETWORKS", full), (next, page(16..18))]), (0..18).collect::<Vec<_>>());
+        assert_eq!(list("repeat", vec![("LIST_NETWORKS", full), (next, full)]), (0..16).collect::<Vec<_>>());
+        assert_eq!(list("short", vec![("LIST_NETWORKS", page(0..2))]), [0, 1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_directory_sync_failure_reports_the_replaced_file() {
+        let dir = std::env::temp_dir().join(format!("oos-wlan-durability-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("setups")).unwrap();
+        std::fs::create_dir_all(dir.join("wlan")).unwrap();
+        let ram = dir.join("ram.conf");
+        let saved = dir.join(SAVED_CONF);
+        std::fs::write(&saved, CONF).unwrap();
+        std::fs::write(&ram, b"update_config=1\n").unwrap();
+        let error = publish_with_sync(&ram, &dir, 0, |_| Err(io::Error::other("injected sync failure"))).unwrap_err();
+        assert_eq!(error.to_string(), "Saved list replaced; durability not confirmed: injected sync failure");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"update_config=1\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A fake wpa_supplicant on a socket: the commands a join sends, with only hex in them.
     #[test]
     fn join_commands() {
@@ -441,7 +772,7 @@ mod tests {
                 let c = String::from_utf8_lossy(&b[..n]).into_owned();
                 let a = if c == "ADD_NETWORK" { "3\n" } else { "OK\n" };
                 srv.send_to(a.as_bytes(), from.as_pathname().unwrap()).unwrap();
-                let end = c == "SAVE_CONFIG";
+                let end = c == "ENABLE_NETWORK all";
                 seen.push(c);
                 if end {
                     return seen;
@@ -451,10 +782,14 @@ mod tests {
         let c = Ctrl::open(&p).unwrap();
         let id = c.add(b"a b\"\n", Some(&[0xab; 32])).unwrap();
         c.select(id).unwrap();
-        c.save().unwrap();
+        c.enable_all().unwrap();
         let seen = t.join().unwrap();
         assert_eq!(seen[1], "SET_NETWORK 3 ssid 612062220a");
         assert_eq!(seen[3], format!("SET_NETWORK 3 psk {}", "ab".repeat(32)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "wlan/bss_tests.rs"]
+mod bss_tests;

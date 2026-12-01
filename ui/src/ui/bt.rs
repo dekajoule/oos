@@ -50,7 +50,8 @@ pub(super) struct Link {
 
 #[derive(Default)]
 pub(super) struct BtUi {
-    /// a Bluetooth stick is plugged in (`hci0`), read every 2 s for the top bar (`usb_poll`), with the page open or not
+    /// a Bluetooth stick is plugged in (`hci0`), read every 2 s for the top bar (`usb_poll`), with the page open or
+    /// not; the page reads it too, so a test never sees the Bluetooth of the computer it runs on
     pub stick: bool,
     /// how many devices are connected through it as inputs (`inputs_connected`), for the dot of its box
     pub inputs: usize,
@@ -229,7 +230,7 @@ impl Ui {
     pub(super) fn bt_value(&self, it: Item) -> Option<String> {
         let l = &self.bt.link;
         Some(match it {
-            Item::BtState if !l.stick && !stick_there() => "no stick in the front USB port".into(),
+            Item::BtState if !l.stick && !self.bt.stick => "no stick in the front USB port".into(),
             Item::BtState if !l.daemon => "starting".into(),
             Item::BtState => match &l.adapter {
                 Some(a) if a.powered => {
@@ -320,7 +321,7 @@ impl Ui {
     fn bt_blocked(&self) -> Option<&'static str> {
         if self.bt.busy.is_some() {
             Some("Bluetooth is busy")
-        } else if !self.bt.link.stick && !stick_there() {
+        } else if !self.bt.link.stick && !self.bt.stick {
             Some("No Bluetooth stick in the front USB port")
         } else if !self.bt.link.daemon {
             Some("Bluetooth is not ready yet")
@@ -634,5 +635,14 @@ mod tests {
         u.bt_activate(Item::BtScan);
         assert!(u.bt.busy.is_none());
         assert!(u.bt_lines()[1].starts_with("No stick"));
+    }
+
+    /// The page takes the stick from the look of the top bar, not from the computer the test runs on (#661).
+    #[test]
+    fn a_stick_seen_by_the_look_waits_for_bluetoothd() {
+        let mut u = Ui::new(Source::Demo { t: 0.0 });
+        u.bt.stick = true;
+        assert_eq!(u.bt_value(Item::BtState).unwrap(), "starting");
+        assert_eq!(u.bt_blocked(), Some("Bluetooth is not ready yet"));
     }
 }

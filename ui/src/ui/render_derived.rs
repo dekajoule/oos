@@ -442,16 +442,36 @@ impl Ui {
                 return None;
             }
             let dbdiv = FFT_DB[c.scale.min(FFT_DB.len() - 1)];
-            // top of the grid = +20 dBV (moved by the offset), x: 0 .. fs/2 over the full width
+            // top of the grid = +20 dBV (moved by the offset), x: the band (0 .. fs/2 while the span is 0) over the
+            // full width
             let top = 20.0 + c.offset * dbdiv;
-            let span = df * (db.len() - 1) as f64;
             let n = db.len();
+            let (lo, hi) = c.fft_band(df * (n - 1) as f64);
+            let span = hi - lo;
+            let w = self.plot.area.w as usize;
             let mut prev: Option<(i32, i32)> = None;
             for px in 0..self.plot.area.w {
-                // peak of the bins that fall into this pixel column
-                let k0 = (px as usize * (n - 1)) / self.plot.area.w as usize;
-                let k1 = (((px + 1) as usize * (n - 1)) / self.plot.area.w as usize).max(k0 + 1).min(n);
-                let v = db[k0..k1].iter().copied().fold(f32::MIN, f32::max);
+                // peak of the bins that fall into this pixel column; a column narrower than a bin takes the
+                // straight line between the two bins around it
+                let v = if c.span <= 0.0 {
+                    let k0 = (px as usize * (n - 1)) / w;
+                    let k1 = (((px + 1) as usize * (n - 1)) / w).max(k0 + 1).min(n);
+                    db[k0..k1].iter().copied().fold(f32::MIN, f32::max)
+                } else {
+                    let f0 = (lo + span * px as f64 / w as f64) / df;
+                    let f1 = (lo + span * (px + 1) as f64 / w as f64) / df;
+                    if n < 2 || f0 > (n - 1) as f64 {
+                        break;
+                    }
+                    let (k0, k1) = (f0.ceil() as usize, (f1.ceil() as usize).min(n));
+                    if k1 > k0 {
+                        db[k0..k1].iter().copied().fold(f32::MIN, f32::max)
+                    } else {
+                        let i = (f0.floor() as usize).min(n - 2);
+                        let a = (f0 - i as f64) as f32;
+                        db[i] + (db[i + 1] - db[i]) * a
+                    }
+                };
                 let (zoom, center) = self.zoom_vertical_transform(self.plot.area);
                 let d = VDIV * 0.5 - (top - v) / dbdiv;
                 let y = (cy - (d - center) * zoom * ppy).round() as i32;
@@ -461,13 +481,15 @@ impl Ui {
                 }
                 prev = Some((x, y));
             }
+            let centre = if c.span > 0.0 { format!("  centre {}", si_short(c.center, "Hz")) } else { String::new() };
             format!(
-                "M{} FFT {} {}  {} dB/div  {}/div",
+                "M{} FFT {} {}  {} dB/div  {}/div{}",
                 k + 1,
                 src_name(c.a),
                 c.win.name(),
                 dbdiv,
-                si_short(span / HDIV as f64, "Hz")
+                si_short(span / HDIV as f64, "Hz"),
+                centre
             )
         } else {
             let result = self.math_record(k);

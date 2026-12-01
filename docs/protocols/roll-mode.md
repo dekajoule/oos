@@ -225,6 +225,17 @@ be overwritten (assumed; see experiment E2).
   clears 0x4008 bit17/22 again, the record set-up rewrites 0x400c).
 - 0x4008 bits 20/21 and 0x400c bits 18/17 are only cleared on entry. Their meaning is unknown, and OOS never sets them.
 
+### 4.3 OOS publication and hold
+
+Roll pictures overlap, so the acquisition thread keeps only the newest queued snapshot, including on empty polls.
+STOP stops the stream with `roll::stop`, clears its analog and LA rings, and retains the displayed record and
+latest queued snapshot. RUN or SINGLE starts with fresh data; a re-arm while running also stops and clears the old stream first.
+A hold arriving during a read prevents that read from publishing. Overlapping roll pictures do not increment the
+acquired or decoded frame counters.
+Scan keeps its separate rule: the first partial picture after a complete sweep must not discard that sweep.
+These software rules are tested with four channels and virtual time on the simulated unit (ADR 0053).
+The STOP and re-arm transitions described here are not yet verified on hardware.
+
 ## 5. Scan mode (differences from roll)
 
 - SCU block: bit17 = 0, bit22 = 1 (0x4008).

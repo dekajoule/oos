@@ -314,6 +314,13 @@ Per sampled channel during live acquisition (`hal::dho::wpu::analog`):
 Stopped or replayed data (the live setting differs from the setting of the acquisition) uses the same formula with
 g = scale_acq / scale_live * dgain_acq and an extra offset 7500 * (off_live - off_acq) / scale_live.
 
+A read-out word is 16 bits with 32768 at the channel's offset and 7500 codes per division, so it spans 65536 / 7500 =
+8.74 divisions, 4.37 above and below the offset. A signal beyond that reads as the end word, 0 or 65535, and so in
+volts as the offset -/+ 4.37 V/div; measurements treat a sample there as clipped (`Frame::range`,
+[scpi.md](../scpi.md) Measure). Verified on the unit (DHO804, OOS 0.2.3, 2026-11-28): a sine larger than the screen gave Pk-pk
+17.476 V at 2 V/div (65535 / 7500 divisions), a trace clipped at the top Max 4.37 divisions above the offset, and a
+trace below the screen Mean 4.37 divisions under it.
+
 ### 4.2 Summary of FPGA registers
 
 | reg | purpose | value |

@@ -724,7 +724,7 @@ impl Io {
     }
     /// The current relay code (bit n = afg_in(n+1)).
     pub fn relays(&self) -> u8 {
-        self.relays.iter().enumerate().fold(0, |c, (n, l)| c | (l.get() as u8) << n)
+        self.relays.iter().enumerate().fold(0, |c, (n, l)| c | (crate::dho::gpio::best_effort(l.get()) as u8) << n)
     }
     pub fn apply(&mut self, bar: &mut dyn crate::dho::bus::Bus, ops: &[Op]) {
         run(bar, self, &mut crate::dho::boot::SysClock::default(), ops)
@@ -735,11 +735,11 @@ impl Io {
 impl GenLines for Io {
     fn relays(&mut self, code: u8) {
         for (n, l) in self.relays.iter().enumerate() {
-            l.set(code >> n & 1 == 1);
+            crate::dho::gpio::best_effort(l.set(code >> n & 1 == 1));
         }
     }
     fn power(&mut self, on: bool) {
-        self.power.set(on);
+        crate::dho::gpio::best_effort(self.power.set(on));
     }
     fn relay_code(&self) -> u8 {
         Io::relays(self)

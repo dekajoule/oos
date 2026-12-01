@@ -71,7 +71,7 @@ pub fn allowed(m: &Model) -> bool {
 }
 
 /// Nothing reads the record on screen beyond the picture and the measurements (which get raw records, `hold`): no
-/// protocol decoder, no math channel or FFT, the scope view (not spectrum, eye, power, Bode or step), and a DC trigger
+/// protocol decoder, no math channel or FFT, the scope view without spectrum panes, and a DC trigger
 /// path (the software trigger level of AC, LF and HF reject comes from the frame's samples). The UI-only readers
 /// (protocol watch, XY) ask for raw frames through `Shared::needs_raw` instead.
 pub fn raw_consumers_off(m: &Model) -> bool {
@@ -79,6 +79,7 @@ pub fn raw_consumers_off(m: &Model) -> bool {
         && m.math == crate::math::MathOp::Off
         && m.maths.iter().all(|x| x.op == crate::math::MathOp::Off)
         && m.view == AView::Scope
+        && !m.spectrum_needs_every_raw()
         && m.trig_coupling() == TrigCoup::Dc
 }
 

@@ -1,28 +1,38 @@
 #!/bin/sh
 # Copyright (C) 2026 OOS contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
-# oos-net6: IPv6 addresses for `net.ipv6 = on` (docs/network.md 8), run by rcS before eth0 comes up. The kernel makes
-# the addresses itself from the router's advertisements (SLAAC). This sets how: stable-privacy interface identifiers
-# (RFC 7217, addr_gen_mode 2) from a secret made once and kept in /oos/net, so an address stays the same for a prefix
-# across starts (it can go into DNS) without carrying the MAC; no temporary addresses (use_tempaddr 0); sockets on
-# [::] take IPv4 too (bindv6only 0, net6.rs). Without the data partition the secret lives in /tmp, new each start.
-#   oos-net6              apply
+# oos-net6: IPv6 on the interfaces as `net.ipv6` says (docs/network.md 8), run by rcS before eth0 comes up.
+# `on`: the kernel makes the addresses itself from the router's advertisements (SLAAC). This sets how: stable-privacy
+# interface identifiers (RFC 7217, addr_gen_mode 2) from a secret made once and kept in /oos/net, so an address stays
+# the same for a prefix across starts (it can go into DNS) without carrying the MAC; no temporary addresses
+# (use_tempaddr 0); sockets on [::] take IPv4 too (bindv6only 0, net6.rs). Without the data partition the secret lives
+# in /tmp, new each start.
+# `off` (the default): no IPv6 on any interface but lo, so no link-local and no SLAAC address, both of which the kernel
+# would make from the MAC (EUI-64), and the default MAC carries the SD card's identifier (oos-mac).
+#   oos-net6              apply `on`
+#   oos-net6 off          apply `off`
 #   oos-net6 --secret F   print the secret in F, making it first (host tests)
 log() { echo "oos-net6: $*" >&2; [ ! -w /dev/kmsg ] || echo "oos-net6: $*" > /dev/kmsg; }
 # eight groups of four hex digits, as the kernel takes stable_secret
 ok() { echo "$1" | grep -Eqx '([0-9a-f]{4}:){7}[0-9a-f]{4}'; }
-# The secret is written once and synced at once: /oos is ext2 without a journal, and a reboot before the kernel's
-# writeback left an empty file, so every start made a new secret and new addresses (unit 2026-11-13, round 7).
+# The secret is written once and reaches the card at once: /oos is ext2 without a journal, and a reboot before the
+# kernel's writeback left an empty file, so every start made a new secret and new addresses (unit 2026-11-13, round 7).
+# The file and the folders whose entries changed are synced, not the whole system. Nothing is written to /oos while it
+# is read only: oos-data-close makes it so before the power goes or another kernel starts.
+writable() { awk '$2 == "/oos" && $4 ~ /^rw(,|$)/ { w = 1 } END { exit !w }' "${OOS_MOUNTS:-/proc/mounts}"; }
 secret() {
 	f=$1
+	d=$(dirname "$f")
 	s=$(cat "$f" 2>/dev/null)
 	if ok "$s"; then
 		log "secret kept ($f)"
 	else
 		s=$(od -An -tx2 -N16 /dev/urandom | tr -s ' \n' '  ' | sed 's/^ *//; s/ *$//; s/ /:/g')
 		ok "$s" || { log "no secret made"; return 1; }
-		mkdir -p "$(dirname "$f")" && chmod 700 "$(dirname "$f")"
-		if (umask 077; echo "$s" > "$f.new") && mv "$f.new" "$f" && sync; then
+		if [ "${f#/oos/}" != "$f" ] && ! writable; then
+			log "secret not kept: /oos is read only"
+		elif mkdir -p "$d" && chmod 700 "$d" && (umask 077; echo "$s" > "$f.new") && sync "$f.new" &&
+			mv "$f.new" "$f" && sync "$d" "$(dirname "$d")"; then
 			log "secret made ($f)"
 		else
 			log "secret not kept in $f"
@@ -31,10 +41,23 @@ secret() {
 	echo "$s"
 }
 if [ "${1:-}" = --secret ]; then secret "$2"; exit; fi
+P=/proc/sys/net/ipv6
+if [ "${1:-}" = off ]; then
+	[ -d $P ] || exit 0
+	# default first, so an interface that comes later (wlan0 when its module loads, usb0) starts without IPv6, then
+	# each one that is there (eth0, still down). Not `all`: the kernel writes that to every interface, lo too, and
+	# ::1 goes away with it
+	echo 1 > $P/conf/default/disable_ipv6 || log "default: disable_ipv6 not taken"
+	for c in $P/conf/*; do
+		case ${c##*/} in all|default|lo) continue;; esac
+		echo 1 > "$c/disable_ipv6" || log "${c##*/}: disable_ipv6 not taken"
+	done
+	log "off: IPv6 on lo only"
+	exit 0
+fi
 dir=/tmp/oos-net
 [ -d /oos/setups ] && dir=/oos/net
 s=$(secret "$dir/ipv6.secret") || exit 1
-P=/proc/sys/net/ipv6
 [ -d $P ] || { log "no IPv6 in this kernel"; exit 1; }
 echo 0 > $P/bindv6only
 # default first (interfaces that come later, a WLAN stick), then eth0, which exists already and is still down

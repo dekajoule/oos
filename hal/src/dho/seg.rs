@@ -119,7 +119,7 @@ fn run<B: Bus, R: std::io::Read, C: Clock>(
     c2h: &mut R,
     dma: &mut DmaBuf,
     clock: &mut C,
-) -> Result<(), String> {
+) -> Result<(), seq::Error> {
     seq::execute_bus_on(steps, bar, c2h, dma, clock, &mut |_| {}, &|| false)
 }
 
@@ -131,7 +131,7 @@ pub fn start<B: Bus, R: std::io::Read, C: Clock>(
     bar: &mut B,
     c2h: &mut R,
     clock: &mut C,
-) -> Result<u32, String> {
+) -> Result<u32, seq::Error> {
     run(&st.record_steps(s, p), bar, c2h, &mut DmaBuf::new(), clock)?;
     Ok(seq::record_frames(s, p))
 }
@@ -143,12 +143,12 @@ pub fn stop<B: Bus, R: std::io::Read, C: Clock>(
     bar: &mut B,
     c2h: &mut R,
     clock: &mut C,
-) -> Result<(), String> {
+) -> Result<(), seq::Error> {
     run(&st.disarm_steps(), bar, c2h, &mut DmaBuf::new(), clock)
 }
 
 /// Stamps of segments `first..first + count`: one stamp play each (`State::segment_stamp_steps`), its header, then the
-/// latched pair.
+/// latched pair. Appends each successful stamp to `out`, retaining partial progress on error.
 pub fn stamps<B: Bus, R: std::io::Read, C: Clock>(
     st: &mut seq::State,
     s: &seq::Settings,
@@ -158,15 +158,15 @@ pub fn stamps<B: Bus, R: std::io::Read, C: Clock>(
     clock: &mut C,
     first: u32,
     count: u32,
-) -> Result<Vec<Stamp>, String> {
+    out: &mut Vec<Stamp>,
+) -> Result<(), seq::Error> {
     let mut dma = DmaBuf::new();
-    let mut out = Vec::with_capacity(count as usize);
     for k in first..first + count {
         run(&st.segment_stamp_steps(s, p, k), bar, c2h, &mut dma, clock)?;
         let header = header_stamp(&dma.data()[..dma.data().len().min(16)]);
         out.push(Stamp { latch: Some(read_pair(bar, scu::stamp::LATCHED)), header });
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Settings for reading segments back: `s` with the frame header on (its stamp words) and `frames` per read.
@@ -186,7 +186,7 @@ pub fn read<B: Bus, R: std::io::Read, C: Clock>(
     clock: &mut C,
     first: u32,
     count: u32,
-) -> Result<(), String> {
+) -> Result<(), seq::Error> {
     run(&st.read_steps_at(s, p, first, count), bar, c2h, dma, clock)
 }
 
@@ -557,7 +557,8 @@ mod tests {
         let tag = first_trigger(&mut bar);
         assert_eq!(tag, Some((5 * MS / LATCH_TICK_FS) as u64));
         stop(&mut st, &mut bar, &mut c2h, &mut clock).unwrap();
-        let sts = stamps(&mut st, &s, &p, &mut bar, &mut c2h, &mut clock, 0, n).unwrap();
+        let mut sts = Vec::new();
+        stamps(&mut st, &s, &p, &mut bar, &mut c2h, &mut clock, 0, n, &mut sts).unwrap();
         let mut tl = Timeline::new(tag);
         let times: Vec<f64> = sts.iter().map(|x| tl.push(*x).unwrap()).collect();
         for (k, t) in times.iter().enumerate() {
@@ -600,7 +601,8 @@ mod tests {
         assert!(!x.complete(n) && x.recorded > 0 && x.recorded < n);
         stop(&mut st, &mut bar, &mut c2h, &mut clock).unwrap();
         assert_eq!(eng.borrow().recorded, x.recorded);
-        let sts = stamps(&mut st, &s, &p, &mut bar, &mut c2h, &mut clock, 0, x.recorded).unwrap();
+        let mut sts = Vec::new();
+        stamps(&mut st, &s, &p, &mut bar, &mut c2h, &mut clock, 0, x.recorded, &mut sts).unwrap();
         assert_eq!(sts.len(), x.recorded as usize);
         assert_eq!(sts.last().unwrap().latch, Some(((x.recorded as i128 - 1) * 10 * MS / LATCH_TICK_FS) as u64));
     }

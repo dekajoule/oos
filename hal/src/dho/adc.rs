@@ -41,6 +41,7 @@ const SWONP: [(u16, u16); 11] = [
 ];
 const REC: usize = 0x68;
 const FINE: usize = 0x478;
+const PAYLOAD_LEN: usize = 0x738;
 
 /// Payload of a /rigol/data cal_*.hex container (20-byte header, u32 length, u32 crc32, payload), length checked.
 pub fn container(d: &[u8]) -> Option<&[u8]> {
@@ -54,17 +55,24 @@ pub struct CalAdc {
 
 impl CalAdc {
     pub fn from_file_bytes(d: &[u8]) -> Option<CalAdc> {
-        let p = container(d)?;
-        (p.len() == 0x738).then(|| CalAdc { p: p.to_vec() })
+        Self::from_payload_bytes(container(d)?)
+    }
+
+    fn from_payload_bytes(p: &[u8]) -> Option<CalAdc> {
+        (p.len() == PAYLOAD_LEN).then(|| CalAdc { p: p.to_vec() })
     }
     /// The first valid cal_adc.hex: OOS's own (`calfile::OOS_CAL_DIR`), then `dir`, then `dir/default`.
     pub fn load(dir: &str) -> std::io::Result<CalAdc> {
+        Self::load_from(crate::dho::calfile::OOS_CAL_DIR, dir)
+    }
+
+    fn load_from(own: &str, dir: &str) -> std::io::Result<CalAdc> {
         let def = format!("{}/default", dir.trim_end_matches('/'));
-        let (d, _) =
-            crate::dho::calfile::load_first("cal_adc.hex", &[crate::dho::calfile::OOS_CAL_DIR, dir, def.as_str()])
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "cal_adc.hex: no valid copy"))?;
-        CalAdc::from_file_bytes(&d)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "cal_adc.hex: bad container"))
+        crate::dho::calfile::load_first_with("cal_adc.hex", &[own, dir, &def], |bytes| {
+            Self::from_payload_bytes(crate::dho::calfile::parse(&bytes).ok()?)
+        })
+        .map(|(cal, _)| cal)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "cal_adc.hex: no valid copy"))
     }
     /// The 0x738-byte payload (for the self-cal, which edits a copy and saves it with `calfile`).
     pub fn payload(&self) -> &[u8] {
@@ -75,7 +83,7 @@ impl CalAdc {
         CalAdc { p: self.p.clone() }
     }
     pub fn from_payload(p: Vec<u8>) -> Option<CalAdc> {
-        (p.len() == 0x738).then_some(CalAdc { p })
+        (p.len() == PAYLOAD_LEN).then_some(CalAdc { p })
     }
     /// Payload offsets (self-cal.md 14.9): offsets of core n in mode m, gain of core n for channel c, fine code of
     /// slot k for channel c.
@@ -337,6 +345,74 @@ pub fn measure(bus: &mut dyn crate::dho::bus::Bus, sleep_ms: &mut dyn FnMut(u32)
 #[cfg(oos_board = "dho")]
 mod tests {
     use super::*;
+    use crate::dho::calfile;
+    use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+
+    struct CalCopies(PathBuf);
+
+    impl CalCopies {
+        fn new(case: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("oos-adc-{case}-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let copies = Self(root);
+            fs::create_dir(copies.0.join("own")).unwrap();
+            fs::create_dir_all(copies.0.join("factory/default")).unwrap();
+            copies
+        }
+
+        fn write(&self, dir: &str, bytes: &[u8]) {
+            fs::write(self.0.join(dir).join("cal_adc.hex"), bytes).unwrap();
+        }
+
+        fn load(&self) -> std::io::Result<CalAdc> {
+            CalAdc::load_from(self.0.join("own").to_str().unwrap(), self.0.join("factory").to_str().unwrap())
+        }
+    }
+
+    impl Drop for CalCopies {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn runtime_calibration_skips_wrong_size_and_preserves_priority() {
+        let copies = CalCopies::new("fallback");
+        let stamp = (2026, 1, 1, 0, 0, 0);
+        let wrong_size = [0; PAYLOAD_LEN - 1];
+        let rejected = calfile::build(&wrong_size, stamp);
+        assert_eq!(calfile::parse(&rejected), Ok(wrong_size.as_slice()));
+        copies.write("own", &rejected);
+        let factory = [1; PAYLOAD_LEN];
+        let default = [2; PAYLOAD_LEN];
+        copies.write("factory", &calfile::build(&factory, stamp));
+        copies.write("factory/default", &calfile::build(&default, stamp));
+
+        assert_eq!(
+            copies.load().expect("a wrong-size copy must not hide valid factory calibration").payload(),
+            &factory,
+        );
+        copies.write("factory", &rejected);
+        assert_eq!(copies.load().unwrap().payload(), &default);
+
+        let own = [3; PAYLOAD_LEN];
+        copies.write("factory", &calfile::build(&factory, stamp));
+        copies.write("own", &calfile::build(&own, stamp));
+        assert_eq!(copies.load().unwrap().payload(), &own);
+    }
+
+    #[test]
+    fn runtime_calibration_errors_when_all_copies_are_invalid() {
+        let copies = CalCopies::new("invalid");
+        let stamp = (2026, 1, 1, 0, 0, 0);
+        let mut bad_crc = calfile::build(&[0; PAYLOAD_LEN], stamp);
+        *bad_crc.last_mut().unwrap() ^= 1;
+        copies.write("own", &bad_crc);
+        copies.write("factory", &calfile::build(&[0; PAYLOAD_LEN - 1], stamp));
+        copies.write("factory/default", &calfile::build(&[0; PAYLOAD_LEN + 1], stamp));
+
+        assert!(copies.load().is_err());
+    }
 
     /// The container length and `s16` read through `try_bytes_at`/`bytes_at` as the old readers did, at every offset of
     /// a real-sized payload and of short ones: the same value, `None` and a panic at the same places.

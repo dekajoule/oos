@@ -30,7 +30,7 @@ const DEFAULT_RECIPE: &str = "/oos/mho-recipe.txt";
 const CSV: &str = "/tmp/mho-frame.csv";
 /// The revision of this command, the first line of its report: says which `oos-fpgad` made a report (the mho-dev
 /// release it came with).
-const REVISION: &str = "mho-dev-66";
+const REVISION: &str = "mho-dev-67";
 /// Acquisitions tried, and how long each may take to complete.
 const TRIES: u32 = 3;
 const DONE_MS: u64 = 2000;
@@ -312,9 +312,9 @@ fn run_recipe(bar: &mut Bar1, afe: &Afe, c: &Ctx, items: &[Item]) -> Option<Stri
                 println!("recipe: front ends' status (stock 0x0440): {}", st.join(", "));
             }
             Item::AfePowerCycle => {
-                let r = Line::output(b::line::AFE_POWER, false).map(|l| {
+                let r = Line::output(b::line::AFE_POWER, false).and_then(|l| {
                     std::thread::sleep(Duration::from_millis(100));
-                    l.set(true);
+                    l.set(true)
                 });
                 println!(
                     "recipe: front ends' supply off and on: {}",

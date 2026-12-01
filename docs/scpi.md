@@ -4,6 +4,9 @@ OOS implements a **subset of Rigol DHO800/DHO900 SCPI**, including commands used
 
 This reference describes the repository implementation. Primary Rigol syntax was checked against the [DHO800/DHO900 Programming Guide](https://download.rigol.com/en/Manual/Digital%20Oscilloscope/DHO800/DHO800900_ProgrammingGuide_EN.pdf), including trigger MODE and waveform preamble definitions. Host tests against the interpreter establish the implemented behavior; they do not establish physical instrument or VISA-driver certification.
 
+RUN and Single also release a memory-recovery stop after RSS stabilizes; a refused request shows a toast.
+See [process memory containment](memory.md).
+
 ## Connection and syntax
 
 | Interface | Default | Implementation |
@@ -45,6 +48,9 @@ Waveform names are `CHAN1` through `CHAN4` as available on the model, and `R1` t
 | `:AUToscale` / `:AUToscale?` | Start ADC Autoset / query whether it is running. Autoset does not fit a reference. |
 | `:CLEar` | Clear display persistence and measurement statistics through the normal Clear action. |
 
+On a device restart after a process memory (RSS) exit, `:RUN` or `:SINGle` clears the durable acquisition latch once RSS has
+recovered. Setup recall alone cannot clear it. See [process memory containment](memory.md).
+
 There is one acquisition context. A loaded reference alongside live channels is a passive overlay. Selecting it as the primary trigger source enters stored-record acquisition. Changing a primary source preserves Run/Stop, preserves an armed Single, discards the previous source's trigger result, and re-arms a running acquisition in WAIT. Changing focus or a secondary source does not take over acquisition.
 
 Stored Run searches successive qualifying windows through the immutable record and wraps at its end. It does not create new ADC samples. SIM produces fresh candidates; a candidate replaces accepted data only when its trigger qualifies, Auto permits fallback, or Force is requested. Normal/Single misses remain WAIT and retain the accepted picture. Stopped panning updates Screen analysis without adding captures or statistics observations. Full-record values on an immutable reference can legitimately remain constant during replay.
@@ -70,7 +76,7 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 | `:TIMebase[:MAIN]:SCALe[?]` | Seconds/div; nearest supported timebase. As the knob, the delay moves so the expand point of `:TIMebase:HREFerence:MODE` keeps its place, and the zoom stays inside the new time base. |
 | `:TIMebase[:MAIN]:OFFSet[?]` | Horizontal delay in seconds; `POSition` is an alias. |
 | `:ACQuire:SRATe?` | ADC/model sample rate, not a loaded reference's native rate. |
-| `:ACQuire:MDEPth[?]` | Set `AUTO` or a supported menu depth, e.g. `1000000`, `1M`. Query returns the numeric configured/effective acquisition depth. |
+| `:ACQuire:MDEPth[?]` | Set `AUTO` or a supported menu depth, e.g. `1000000`, `1M`. Query returns the numeric configured/effective acquisition depth. In Average a depth above 1 M is taken as 1 M (the average folds samples, and deeper records come as min/max pairs); the stock firmware limits it to 10 M with one channel and 1 M with two or four (measured on a DHO804, stock 00.01.05). |
 | `:TRIGger:MODE[?]` | Actual trigger type. Same OOS handler as `:TRIGger:TYPe[?]`. As in the menu, a type chosen again gets back the values it was left with, and the source stays. |
 | `:TRIGger:STATus?` | `STOP|TD|AUTO|WAIT`. A completed Single reports STOP. |
 | `:TRIGger:EDGE:SOURce[?]` | `CHANn|Rn`; available LA inputs can use `D0` through `D15`. As in the menu, a channel chosen again gets back the level it was left with. |
@@ -174,7 +180,7 @@ a command does not take is refused with `-224`. The memory depth
 | --- | --- | --- | --- | --- |
 | `:ACQuire:TYPE[?]` | `NORMal`, `PEAK`, `AVERages`, `HRESolution` | `acq` | Mode | How a record is made: Normal, Peak, Average (over the count of `avg_count`) or High res (in software, from more samples than screen points). |
 | `:ACQuire:CORes[?]` | any word that starts with `MATC` or `RAW`, or `ON`, `OFF`, `1`, `0`; the query answers `MATC` or `RAW` | `cores` | ADC cores | Matched takes the offsets of the interleaved ADC cores off in software (docs/protocols/adc-mode.md 6); Raw leaves the words as they come. |
-| `:ACQuire:AVERages[?]` | a whole number from 2, set to the step at or below it: 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 | `avg_count` | Averages | How many records the Average mode averages. |
+| `:ACQuire:AVERages[?]` | a whole number from 2, set to the step at or below it: 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 | `avg_count` | Averages | How many records the Average mode averages. A Clear, a new time base, delay, zoom, vertical scale, offset or channel, or another mode (also one chosen in STOP) starts the average over, as a plain mean of the records up to this count; a new trigger level does not. The measurements and `:WAVeform:DATA?` read the average of the records' samples, which a new memory depth also starts over. After the count only the records the screen takes one by one feed it, so after a change of the signal the measurements settle in about the count divided by the screen's frame rate (estimated: tens of seconds at 1024), later than the picture. |
 | `:ACQuire:AVERages:HARDware[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `avg_hw` | HW average | Average mode: the FPGA averages where the board can, else the software does; experimental, not verified on the unit (docs/fork/upstream-audit.md). The menu offers it in Average mode with a hardware source. |
 | `:ACQuire:SEGMents:HARDware[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `seg_hw` | HW segments | Segments recorded by the FPGA instead of the software history; experimental, not verified on the unit (docs/fork/upstream-audit.md). The menu offers it while segments are on. |
 <!-- settings:acquisition:end -->
@@ -270,7 +276,7 @@ The example deliberately stops acquisition and retains that state. It reads one 
 | `:MEASure:ITEM? <pair>,<A>,<B>` | Pair scalar, with native physical-time alignment; omitted roles use the Measure selections. |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | Add a standard/pair readout. Duplicates preserve statistics and Single. |
 | `:MEASure:SOURce[?] <A>[,<B>]` | Default Measure source(s); query returns A. Sources are `CHANn|Rn`. |
-| `:MEASure:CLEar` | Clear standard, pair and catalog selections through the shared statistics reset. |
+| `:MEASure:CLEar [ALL\|ITEM<n>]` | Clear all selections without an argument or with `ALL` (case-insensitive), or one one-based row in standard, pair, then catalog order. Invalid indices leave selections unchanged and return -224. Statistics reset through the shared removal path. |
 | `:MEASure:GATing[?]` | `SCREEN` follows the viewport; `NONE` means Full record. This gate is an OOS extension. |
 | `:MEASure:REFS[?]` | `10/90|20/80` edge thresholds. |
 | `:MEASure:TSETup[?]` / `:THOLd[?]` | Nonnegative seconds: `SETHOLD` counts the clock edges whose setup or hold is shorter. |
@@ -279,7 +285,7 @@ The example deliberately stops acquisition and retains that state. It reads one 
 | `:EYE:ITEM? <figure>` | Current configured Eye result; does not itself run one-click Auto Eye. |
 | `:VIEW[?]` | `SCOPE|SPECTRUM|EYE|POWER|BODE|MAGNETIC|INVERTER|DPT`. |
 
-Values use base units, phase in degrees and duty/overshoot in percent. Unavailable or pending numeric values use `9.9E37`, not a real measurement. Poll pending analysis without counting it as another capture. `*OPC?` does not wait for these calculations. Long standard/reference analysis uses bounded workers; some one-off advanced fact queries remain synchronous and should not be polled at high frequency.
+Values use base units, phase in degrees from -180 to 180 and duty/overshoot in percent. Unavailable or pending numeric values use `9.9E37`, not a real measurement. A measurement of a channel whose record reached the end of the range its samples can read (4.37 divisions above or under the offset, [afe-settings.md](protocols/afe-settings.md) 4.1) is `9.9E37` when the clipping spoils it, as on the stock firmware: a clip at the top spoils what reads the top (Max, Top), at the bottom what reads the bottom (Min, Base), at either end what reads both levels or the references between them (Pk-pk, Amplitude, Overshoot, Preshoot, Rise, Fall, slew, widths, duty, the 10/50/90 % levels), at both ends what reads every sample (Mean, RMS, StdDev, Area); a trace off the screen spoils every measurement, also Freq and Period. Pk-pk, Max, Min, Mean, RMS and Freq were verified against the stock firmware on a DHO804 (00.01.05); the others are assumed by what they read (`oos_dsp::measure::Meas::clip_reads`). Only the standard measurements of one channel, rows with their own reference levels too. The demo and replayed records have no such range. Under High Res the record is filtered before it is measured, so a clipped trace may not reach the end words and a clip can go undetected. Poll pending analysis without counting it as another capture. `*OPC?` does not wait for these calculations. Long standard/reference analysis uses bounded workers; some one-off advanced fact queries remain synchronous and should not be polled at high frequency.
 
 For the pair items `SETUP`, `HOLD`, `SETHOLD`, `FSETUP` and `FHOLD`, A is the data and B the clock, as on the
 measurement page. They are OOS items: the stock DHO800/DHO900 programming guide has no setup or hold measurement under
@@ -491,6 +497,11 @@ The switch of the logic analyser, its command and its place in a setup file. It 
 
 `:IDENtify?` returns the app's signal identification. Calibration commands `:CALibrate:STARt 0..4[,ZERO]`, `:CALibrate:STATus?`, `:CALibrate:CANCel` operate the self-calibration workflow; start requires the appropriate disconnected-input setup. They are not passive diagnostic reads.
 
+`:SYSTem:STATe?`'s `dma timeouts` counts C2H transfers that fail with a timeout: mandatory analog reads,
+raw replays, STOP views and final reads, roll/scan chunks, segment stamps and waveforms, and optional LA,
+live-compression and deep-window raw re-reads. Optional-read timeouts retain the analog batch; mandatory-read
+timeouts enter recovery. Other I/O errors do not increment this counter.
+
 `:SYSTem:STATe?` returns app diagnostic state. `:SYSTem:GET? <key>` and `:SYSTem:SET <key> = <value>` access the explicit setup schema, including Math configuration that has no dedicated stock-compatible command subtree here. Key names and internal indices are implementation-specific: see [setup serialization](../ui/store/src/lib.rs), rather than assuming a Rigol syntax. `:SYSTem:LOG ON|OFF` controls the measurement logger.
 
 | Command | Meaning |
@@ -645,6 +656,8 @@ Statistics count accepted observations. A stopped reference can have a valid cur
 | `:MATH<n>:SCALe[?]`, `:OFFSet[?]` | Math display scale and offset. FFT scale uses its dB ladder. |
 | `:MATH<n>:EXPRession[?]` | Root formula parser, including loaded reference names such as `R1 - R2`. |
 | `:MATH<n>:FFT:SOURce[?]`, `:SCALe[?]` | FFT input and dB display scale; the window is below. |
+| `:MATH<n>:FFT:HSCale[?]`, `:HCENter[?]` | The band the FFT shows: span and centre in Hz, or start and stop with the next row. A span keeps the centre, moved only as far as the band needs; a centre keeps itself and narrows the span; a start stays at least 10 Hz under the stop, a stop 10 Hz over the start. The band stays within 0 and 625 MHz, and a value outside is clamped without an error, as on the stock firmware of a DHO804 (verified on the unit). Until one is set the FFT shows 0 to half the sample rate and the queries answer that band (9.9E37 before the FFT has a record); a band once set stays when the time base changes. |
+| `:MATH<n>:FFT:FREQuency:STARt[?]`, `:END[?]` | The same band by its start and stop in Hz (row above). |
 | `:MATH<n>:FILTer:TYPE[?]`, `:W1[?]`, `:W2[?]` | Supported low/high/band-pass/stop filter and valid corner frequencies. |
 | `:BUS<n>:MODE[?]`, `:DISPlay[?]`, `:FORMat[?]` | Decoder protocol, visibility, `HEX|ASCii` formatting. |
 | `:BUS<n>:EVENt[?]` | Shared decode event-table visibility. |
@@ -671,6 +684,8 @@ command does not take is refused with `-224`.
 | --- | --- | --- | --- | --- |
 | `:MATH<n>:FFT:WINDow[?]` | `RECTangle`, `HANNing`, `HAMMing`, `BLACkman`, `FLATtop` | `fft_win` | Window | The window the FFT multiplies the record with before the transform. |
 | none | set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below) | `math_bw` | Bandwidth | The width of the band of the band-pass and band-stop filters. The menu steps 1-2-5 in periods. |
+| none | set through `:MATH<n>:FFT:HCENter`, `:HSCale`, `:FREQuency:STARt` and `:END`, each of which moves the others (below) | `fft_center` | Centre | The frequency at the middle of the FFT's screen, while a span is set. The menu steps 1-2-5. |
+| none | set through `:MATH<n>:FFT:HCENter`, `:HSCale`, `:FREQuency:STARt` and `:END`, each of which moves the others (below) | `fft_span` | Span | The band the FFT's screen spans around the centre; Full (0) shows 0 to half the sample rate. The menu steps 1-2-5 from 10 Hz after Full, as the stock's commands do not go below 10 Hz. |
 | none | set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below) | `math_fc` | Frequency | The cut-off frequency of the low- and high-pass filters, the centre of the band filters. The menu steps 1-2-5 in periods. |
 <!-- settings:math:end -->
 

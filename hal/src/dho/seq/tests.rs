@@ -999,9 +999,9 @@ fn a_timed_out_c2h_read_is_told_apart_and_leaves_no_data() {
     bar.regs.insert(0x4034, 0x2000);
     let mut dma = DmaBuf::new();
     let e = read_raw_again(&mut st, &s, &p, &mut bar, &mut Stalled(true), &mut dma, 2, |_| {}).unwrap_err();
-    assert!(e.starts_with(DMA_TIMEOUT), "{}", e);
-    assert!(e.contains("0x4034 = 0x2000"), "{}", e);
+    assert!(matches!(e, Error::Dma { kind: std::io::ErrorKind::TimedOut, .. }), "{}", e);
+    assert!(e.to_string().contains("0x4034 = 0x2000"), "{}", e);
     assert!(dma.data().is_empty());
     let other = read_raw_again(&mut st, &s, &p, &mut bar, &mut std::io::empty(), &mut dma, 2, |_| {}).unwrap_err();
-    assert!(!other.starts_with(DMA_TIMEOUT), "{}", other);
+    assert!(matches!(other, Error::Dma { kind: std::io::ErrorKind::UnexpectedEof, .. }), "{}", other);
 }

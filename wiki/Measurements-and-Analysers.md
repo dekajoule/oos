@@ -19,6 +19,13 @@ A value with an SI unit takes its prefix (`2.00 mV`). A count reads as a whole n
 plain decimal (`0.498`), and `ppm`, `rpm` and `rpm/s` take no prefix (`1500 rpm`). Over SCPI (`:MEAS:STRIP?`)
 the values come in exponent form.
 
+A trace larger than the screen is clipped: the scope's samples end 4.37 divisions above and under the offset. A
+measurement the clipping makes wrong shows `----`, and SCPI answers `9.9E37`, as the stock firmware does: Max when the
+top is clipped, Min when the bottom is, Pk-pk, Amplitude, Rise, Overshoot, widths and duty when either is, Mean and RMS
+when both are, and every measurement, the frequency too, when the trace is off the screen. Zoom out (a larger V/div) or
+move the offset until the value comes back. Each rule is listed in
+[SCPI](https://github.com/dekajoule/oos/blob/main/docs/scpi.md).
+
 ### Adding a measurement
 
 1. Press the **Measure** key (or Menu > Measure; on a USB keyboard the key M). The measurement page opens. Held, the
@@ -223,9 +230,24 @@ GitHub issue.
 
 ### Spectrum
 
+The optional background spectrum worker is off by default and not yet verified on hardware. Enable it with
+`analysis.background = on` in `/oos/system.conf`; see [live cadence](../docs/reference-analysis.md#live-spectrum-cadence).
+
 ![Spectrum](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/spectrum.png)
 
 Harmonics in the Spectrum menu sets how far the view follows the signal, All shows the whole band. For exact amplitudes choose the Flattop window. The default Blackman window resolves more.
+
+FFT and stepped Bode need uniformly timed samples. A min/max or Peak record shows why analysis is unavailable.
+The Spectrum and Results panes request raw data when visible and available. HiRes uses its averaged points; free-sweep min/max
+data provides amplitude only. A reference saved to a file and loaded again counts as samples: the file does not
+keep whether it held min/max values. On deep records in Run the spectrum stays that of the last raw read while
+min/max records come in between.
+See the [FFT definitions](../docs/reference-analysis.md#fft-amplitude-and-sample-validity).
+
+Channel power and occupied bandwidth use power density before Peak display detection. Average averages that power;
+holds keep current-record quantitative values. The floor reports mean noise outside DC, resolved line lobes and
+their side lobes.
+See [noise and power definitions](../docs/reference-analysis.md#spectrum-noise-and-integrated-power).
 
 ### Eye and jitter
 
@@ -234,6 +256,14 @@ Harmonics in the Spectrum menu sets how far the view follows the signal, All sho
 White figures are measured, amber ones come from a model. Where data is missing the page says what it needs. A bit
 rate that the record holds under two samples a bit for (one kept from a faster time base) is found again from the
 record when it came from one; a rate that was set stays, and the page asks for a faster time base.
+
+## Average
+
+**Acquire > Average** averages the records, and the measurements read that average of their samples: noise falls as
+the count grows. The memory depth is at most 1M in Average; a deeper choice shows as `10M -> 1M`, and a new depth
+starts the average over. Once the count is reached the measurements follow a change of the signal later than the
+picture: only the records the screen takes one by one feed their average, so they settle in about the count divided
+by the screen's frame rate, tens of seconds at 1024.
 
 ## High resolution
 

@@ -43,6 +43,7 @@ flowchart TB
         ui["oos-ui<br/>screen, acquisition, analysis, remote control"]
         gpu["oos-gpu<br/>puts the picture together on the GPU, optional"]
         fpgad["oos-fpgad<br/>cold boot of the FPGA, service commands"]
+        update["oos-update<br/>checked card writes, signed candidate, kexec handoff, trial and rollback"]
         net["Network programs<br/>udhcpc, wpa_supplicant, nftables, Dropbear"]
         bt["Bluetooth<br/>oos-bt, dbus-daemon, bluetoothd"]
         kernel["Linux kernel<br/>PCIe and XDMA, DRM, GPIO, UART, input"]
@@ -52,12 +53,16 @@ flowchart TB
     hw["FPGA, front ends, ADC, panel MCU, display, touch"]
     rcs -- "starts" --> ui
     rcs -- "cold-boot --execute" --> fpgad
+    rcs -- "oos-oneshot: disarm before update state" --> update
+    rcs -- "finish install, reconcile, count trial" --> update
+    update -- "state and slot ownership" --> data
     rcs -- "starts" --> net
     rcs -- "starts" --> bt
     bt -- "pairings" --> data
     ui -- "layers and trace maps: shared memory, a Unix socket" --> gpu
     ui -- "device files" --> kernel
     fpgad -- "device files" --> kernel
+    update -- "buffered SD block device" --> kernel
     gpu -- "scan-out buffers" --> kernel
     kernel -- "PCIe, GPIO, UART, DRM" --> hw
     ui -- "reads and writes" --> data
@@ -65,7 +70,7 @@ flowchart TB
 ```
 
 Drawn from: `rootfs/initramfs/etc/rcS`, `rootfs/initramfs/bin/`, `ui/src/main.rs`, `ui/src/gpu.rs`, `fpgad/src/main.rs`,
-`hal/src/dho/calfile.rs`, [boot.md](boot.md).
+`fpgad/src/bin/oos-update.rs`, `hal/src/update/`, `hal/src/dho/calfile.rs`, [boot.md](boot.md).
 
 ## Boot and system
 
@@ -82,6 +87,12 @@ initramfs /etc/rcS:  oos-oneshot (KRNL back, next power-on = stock) + start coun
                      oos-board bring-up (oos-fpgad cold-boot --execute --power-on) (order and status: boot.md)
 FPGA:                cold boot by OOS (default); the warm hand-over from the stock system still works
 ```
+
+`oos-oneshot` waits for the card node and calls `oos-update disarm` through the shared checked writer, without
+reading update state. If that command fails or is missing, its independent shell fallback checks the controller
+and PARM layout and restores stock selection (see [boot selection](boot.md#how-the-stock-loader-chooses)).
+Data mounting waits for its partition node. Both waits are bounded to ten seconds
+([boot.md](boot.md#oos-start-up-after-the-kernel-rcs)).
 
 Kernel: a 6.12 GPL kernel rebuilt in Docker (`kernel/`; sources and licences in `kernel/README.md`), with the DHO900 DTS (fan hog, pwm-gpio beeper,
 AFE/PLL GPIO line names). PCIe host and XDMA are modules, loaded only when the FPGA is up.
@@ -199,6 +210,11 @@ here (ADR 0083).
 
 One process, software renderer on DRM dumb buffers (`drm`, `gfx`, `font`), layout in `ui`, state in `model`.
 
+Hardware frames already include channel coupling (AC, DC, GND) and bandwidth conditioning: the front end applies
+them before the ADC ([AFE settings](protocols/afe-settings.md); verified on the unit, DHO924S, 2026-11-30). These
+channel settings do not disable the fast display path or its deposit workers. Software sources still apply
+their channel conditioning in the record path (`ui/src/ui/acquire.rs`, `ui/src/wave.rs`).
+
 Protocol decoders that come as modules (`ui/src/protocols`, [protocol-modules.md](protocol-modules.md)) bring their
 menu rows, labels, demo traffic and an optional view of their own through one trait, `Protocol`; what each one is,
 the call of its decoder, its timing and its protocol trigger rule come from its `ModuleInfo` in `oos-dsp`.
@@ -218,7 +234,7 @@ Threads:
 
 | Thread | Job |
 |---|---|
-| main | input events -> model, acquisition step of the active source, analysis (dsp), render, page flip; reads the web, SCPI, VXI-11 and HiSLIP connections without waiting (`net::read_now`) and writes their answers as the sockets take them (`net::Outbox`, #192): nothing in the loop may block on the network. The wait for the next frame also ends when one of the SCPI, VXI-11 or HiSLIP sockets has input (`Inputs::poll`), so a command is answered at once, not after the frame. When a step starts is the frame clock's (`pacing.rs`): with `pacing.clock = flip` in system.conf (the default; verified on the unit, DHO924S 2026-11-25) at every third vblank of the panel, which the display's DRM file reports as sequence events (`drm::Display::ask_vblank`, also in the wait); a step due while the panel's last flip is in work is held and starts once it is done (the GPU helper's last frame is waited for inside the step, after the new frame's layers, so the two overlap). Without a vblank event for 50 ms, with `pacing.clock = timer` and while a monitor is on HDMI: a step 1/30 s after the last one began, as before |
+| main | input events -> model, acquisition step of the active source, analysis (dsp), render, page flip; reads the web, SCPI, VXI-11 and HiSLIP connections without waiting (`net::read_now`) and writes their answers as the sockets take them (`net::Outbox`, #192): nothing in the loop may block on the network. Once a second it also reads the name servers of IPv6 router advertisements from a netlink socket without waiting (`ui/system/src/rdnss.rs`, `net.ipv6 = on`). The wait for the next frame also ends when one of the SCPI, VXI-11 or HiSLIP sockets has input (`Inputs::poll`), so a command is answered at once, not after the frame. When a step starts is the frame clock's (`pacing.rs`): with `pacing.clock = flip` in system.conf (the default; verified on the unit, DHO924S 2026-11-25) at every third vblank of the panel, which the display's DRM file reports as sequence events (`drm::Display::ask_vblank`, also in the wait); a step due while the panel's last flip is in work is held and starts once it is done (the GPU helper's last frame is waited for inside the step, after the new frame's layers, so the two overlap). Without a vblank event for 50 ms, with `pacing.clock = timer` and while a monitor is on HDMI: a step 1/30 s after the last one began, as before |
 | input | front-panel UART (keys, knobs, LED frames), touch, and USB or Bluetooth mice and keyboards (evdev, taken for oos-ui alone; `hid.rs` says what an event means, `ui/src/ui/pointer.rs` acts on it) |
 | hw (`--hw`) | the board's acquisition thread (`Board::spawn`; on the DHO800/DHO900 `board/dho/hw.rs`: `hal::dho::seq` plan/execute in a loop); hands frames over through `board::HwShared`. It runs at `SCHED_FIFO` 1 (`placement::realtime`, `perf.fifo = off` turns it off; the threads it starts run at normal priority), and while it acquires the A72 and GPU clocks have a floor (`clockfloor`, `perf.clocks = off`); both verified on the unit (DHO924S, 2026-11-25) |
 | live (`--fpga-live`) | experimental, DHO800/DHO900: repeats the verified read-out (no arming) |
@@ -226,7 +242,13 @@ Threads:
 | web-png, web-send | the web remote's PNG of the screen (`shots.rs`; made only of a changed screen, at most 20 a second and half a core) and the large answers (`net::send_in_background`); SCHED_IDLE on the slow cores (A53), so the frame loop and the acquisition never wait for them |
 | control FIFO | `/tmp/oos-ui.ctl` text commands (`cmd`), used by remote tests |
 | bt | System > Network > Bluetooth's client of bluetoothd (`ui/src/ui/bt.rs` over `hal::bluez`): the state every 2 s, scan, pair, connect, forget, and the pairing agent's answers; started with the first look at the page, so the frame loop never waits on the radio |
+| analysis (opt-in) | not yet verified on hardware; enabled by `analysis.background = on` in `/oos/system.conf`. The live spectrum on the unit (`ui/src/ui/analysis/background.rs`, started next to `measure`): the FFTs of the newest record and the optional distortion, one job out and one record waiting, at most one result a frame and half of one core (`docs/reference-analysis.md`, live spectrum cadence); the frame loop folds the result into the trace and shows it. Slower cores (`placement::to_little_cores`) |
 | ntp | SNTP exchange and clock step when Time from NTP is on (`ui/system/src/sntp.rs`, the page in `ui/src/ui/time.rs`; `network.md`) |
+
+The device loop also polls the process memory (RSS) policy in `ui/system/src/memory.rs` before acquisition. High RSS
+requests STOP; only continued growth above the hard limit during STOP can cause a clean exit. A durable RUN latch
+in `/oos/memory-stop` prevents acquisition after restart until RUN. Host-tested wiring in `ui/src/main.rs` applies it
+after settings restore ([process memory containment](memory.md)). It starts no thread.
 
 Sources (`wave::Source`): `Demo` (dsp generators, triggers checked by the software trigger), `Replay` (a saved frame),
 `Live` (read-out loop), `Hw` (real acquisitions of the board; on the DHO800/DHO900 the TPU trigger is set to the
@@ -426,3 +448,26 @@ Builds for the unit: `--target aarch64-unknown-linux-musl` (static, rust-lld).
 - UI state: settings survive oos-ui restarts within a boot (`/tmp/oos-ui.setup`); the settings of the scope itself
   (NTP, time zone, Ethernet) are in `/oos/system.conf` (`sysconf`, `network.md`), apart from the setups; the power key
   talks to the panel MCU (`FA 05 02`, dialog, `FA 05 01/03`; `protocols/board.md` 4).
+
+### Automatic startup setup storage
+
+The device loop samples setup text every two seconds on its own monotonic clock. `ui::startup_store` uses the
+shared `Worker` for one storage operation at a time and keeps only the newest candidate, bounded to 64 KiB. Each
+observed edit restarts a 10-second stability window; no candidate is promoted until acquisition startup records
+a successful finish, or no startup screen was requested. Dismissing a failed or stalled startup does not qualify.
+An unchanged restored setup needs no first write. A crash or mains switch-off before promotion leaves the previous
+startup setup in place.
+
+The `startup-store` thread performs one input-to-result job per publication, so it is a `Worker`, as ADR 0061
+specifies for jobs. The device loop owns and polls it because it also owns setup persistence and shutdown;
+it is outside `Ui::step` and its `POLLS` list. Card replacement uses the existing durable setup helper, followed
+by the RAM copy. Failed publication stays dirty and retries with bounded backoff. Ordinary promotion never
+waits for storage in the frame loop.
+
+Clean quit and the power key flush the current setup, close worker admission and join the writer before storage
+closes. These deliberate exits wait for storage completion, without a timeout that could allow a write after
+`data_close`. A stalled write therefore delays shutdown. If the MCU does not cut power, `power` reopens storage
+before a new persistence worker is started. A failed close leaves it writable, and RAM-only storage needs no reopen.
+Only a failed reopen of mounted storage keeps writes disabled; a toast explains that changes cannot be saved.
+This policy is host-tested with injected time and event-controlled
+writes, not yet verified on hardware.

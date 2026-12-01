@@ -117,6 +117,8 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
 	cp /ui/oos-ui $r/bin/oos-ui
 	cp /fpgad/oos-fpgad $r/bin/oos-fpgad
 	cp /fpgad/oos-update $r/bin/oos-update
+	# Ask this exact receiver, rather than the host packer, which keys it trusts for staged installs.
+	/fpgad/oos-update staged-keys > $r/etc/oos-staged-keys
 	cp /wlan/wpa_supplicant /wlan/wpa_cli /wlan/e2fsck /wlan/kexec $r/bin/
 	cp /wlan/dbus-daemon /wlan/bluetoothd /wlan/btmon $r/bin/
 	if [ -s /wlan/ssh-seed/authorized_keys ]; then
@@ -135,7 +137,13 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
 	mkdir -p /tmp/m && tar -C /tmp/m -xzf /k/modules.tar.gz
 	rel=$(cat /k/kernel.release); M=/tmp/m/lib/modules/$rel
 	mkdir -p $r/lib/modules/$rel
+	# a module named by the board must be there: a kernel built before it became a module (kernel/out/base too old)
+	# would leave it out, and the scope would start without it
 	named=$(for n in $OOS_MODULE_NAMES; do (cd $M && find . -name "$n.ko*" | sed "s|^\./||"); done)
+	for n in $OOS_MODULE_NAMES; do
+		echo "$named" | grep -q "/$n\.ko" ||
+			{ echo "no module $n in /k/modules.tar.gz: run kernel/build-base.sh again" >&2; exit 1; }
+	done
 	for f in $OOS_MODULES $named; do
 		mkdir -p $r/lib/modules/$rel/$(dirname $f); cp $M/$f $r/lib/modules/$rel/$f
 	done
@@ -151,7 +159,6 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
 	cp /k/$OOS_KERNEL_DTB /out/$OOS_IMAGE_NAME.dtb
 	fdtput -t s /out/$OOS_IMAGE_NAME.dtb /chosen bootargs "$OOS_BOOTARGS"
 	fdtget /out/$OOS_IMAGE_NAME.dtb /chosen bootargs
-	. /wlan/unit-hook/dtb.sh
 	chown -R "$OUT_OWNER" /out
 	ls -la /out
 '

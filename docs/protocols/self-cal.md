@@ -655,3 +655,10 @@ the unit for a DHO924S.
 
 With the set `tools/plan-matrix.sh` prints as many lines as with the files of a unit that has a generator
 calibration; the generator lines then end in `(cal_afg.hex)`.
+
+OOS rejects overlapping target and sidecar names before staging every calibration result for publication. A backup
+is linked from the live file, so a failed publication keeps that name readable. Calibration saves require directory
+syncs for both backup and publication. On a later publication failure, every previously published file is restored
+where possible and every rollback error is reported. Separate renames do not provide a transaction across power
+loss. A directory-sync error after publication says that the new results are visible but durability is uncertain.
+These failure paths are host-tested with injected publication errors; they are not yet verified on hardware.

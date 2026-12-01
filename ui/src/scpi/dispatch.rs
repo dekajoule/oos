@@ -61,6 +61,10 @@ impl Scpi {
         let r = self.model_cmd(&mut ui.m, &ui.src, &nodes, query, arg);
         if let Some(resp) = r {
             if !query && self.error_serial == errors {
+                #[cfg(any(target_os = "linux", test))]
+                if nodes.len() == 1 && (kw(nodes[0], "RUN") || kw(nodes[0], "SINGle")) && ui.m.run == RunState::Run {
+                    ui.memory_run_requested();
+                }
                 ui.mark_changed();
             }
             return resp;
@@ -183,6 +187,10 @@ impl Scpi {
                 None
             };
             if command.is_some_and(|command| ui.mixed_bus_command(command)) {
+                #[cfg(any(target_os = "linux", test))]
+                if command != Some(0) && ui.m.run == RunState::Run {
+                    ui.memory_run_requested();
+                }
                 return Some(None);
             }
         }
@@ -253,6 +261,10 @@ impl Scpi {
                 }
             } else {
                 ui.record_key(crate::ui::key::SINGLE);
+            }
+            #[cfg(any(target_os = "linux", test))]
+            if !kw(nodes[0], "STOP") && ui.m.run == RunState::Run {
+                ui.memory_run_requested();
             }
             ui.mark_changed();
             return Some(None);

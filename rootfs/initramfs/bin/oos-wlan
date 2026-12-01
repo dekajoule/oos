@@ -6,9 +6,12 @@
 # 2 s: a WLAN stick there -> load the driver, wlan0 there -> wpa_supplicant, associated -> DHCP. A stick can come and go
 # at any time. The GUI (System > WLAN) talks to wpa_supplicant over its control socket.
 ST=/tmp/oos-boot.status
-DIR=/oos/wlan
-[ -d /oos/setups ] || DIR=/tmp/wlan
-CONF=$DIR/wpa_supplicant.conf
+# wpa_supplicant works on a copy in RAM (CONF, hal/src/wlan.rs RAM_CONF); oos-ui puts it on the data partition after
+# each SAVE_CONFIG (SAVED, written in one step), so neither a cut during a save nor a failed start loses the networks
+DATA=/oos
+SAVED=$DATA/wlan/wpa_supplicant.conf
+CONF=/run/oos-wlan/wpa_supplicant.conf
+LOG=/tmp/wpa_supplicant.log
 PID=/run/wpa_supplicant.pid
 DHCP=/run/udhcpc.wlan0.pid
 K=/lib/modules/$(uname -r)/kernel
@@ -69,13 +72,48 @@ load() {
 	if [ -e /sys/module/$m ]; then echo "oos-wlan: driver loaded ($m)"; else echo "oos-wlan: driver $m not loaded"; fi
 }
 
-start() {
-	mkdir -p $DIR
-	if [ ! -s $CONF ]; then
-		(umask 077; printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n' > $CONF)
+no_networks() {
+	(umask 077; printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n' > $CONF)
+}
+
+# the RAM copy, once a boot: the saved file, else none. A later start (the stick again, a start that failed) keeps
+# what the last SAVE_CONFIG wrote there. A saved file that cannot be read is left on the card, as a refused one is.
+prepare() {
+	[ -s $CONF ] && return
+	(umask 077; mkdir -p ${CONF%/*}) || return 1
+	if [ -d $DATA/setups ] && [ -s $SAVED ]; then
+		(umask 077; cp $SAVED $CONF.new) && mv $CONF.new $CONF && return
+		rm -f $CONF.new
+		echo "oos-wlan: could not copy $SAVED, starting without saved networks"
 	fi
+	no_networks
+}
+
+# 0: runs; 2: its parser refused CONF (the log of this attempt says so); 1: anything else, such as the driver
+supplicant() {
+	at=$(($(wc -c 2>/dev/null < $LOG || echo 0) + 1))
+	# private: its SAVE_CONFIG writes the keys into a new file
+	(umask 077; wpa_supplicant -B -i wlan0 -c $CONF -P $PID -f $LOG) && return 0
+	tail -c +$at $LOG 2>/dev/null | grep -q 'Failed to read or parse configuration' && return 2
+	return 1
+}
+
+# a failure of the stick or driver keeps the networks for the next try; only a file the parser refuses is set aside,
+# in RAM: the saved file stays until the next save replaces it
+start() {
+	prepare || return 1
 	ip link set wlan0 up
-	wpa_supplicant -B -i wlan0 -c $CONF -P $PID -f /tmp/wpa_supplicant.log && echo "oos-wlan: wpa_supplicant runs ($CONF)"
+	r=0
+	supplicant || r=$?
+	case $r in
+	0) ;;
+	2)
+		echo "oos-wlan: $CONF refused by wpa_supplicant, starting without saved networks"
+		no_networks && supplicant || return 1
+		;;
+	*) return 1 ;;
+	esac
+	echo "oos-wlan: wpa_supplicant runs ($CONF)"
 }
 
 net=

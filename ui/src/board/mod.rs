@@ -264,6 +264,10 @@ pub struct Frame {
     /// Full-frame summaries computed before publication; callers must still
     /// apply the physical measurement gate before using them for a screen read.
     pub basic: [BasicStats; NCH],
+    /// The lowest and highest volts a sample of each channel can read, the read-out words 0 and 65535: a sample there
+    /// may stand for a larger signal, clipped (docs/protocols/afe-settings.md 4.1). None where no ADC stands behind
+    /// the frame (demo, replay) and for a channel that is off.
+    pub range: [Option<(f32, f32)>; NCH],
     /// logic analyser words of the acquisition, times relative to the hardware trigger point (la.md 4.2; the last
     /// frame of a batch only, roll/scan: none yet)
     pub la: Option<crate::logic::LaRec>,

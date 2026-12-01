@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """tools/bench-power.sh against stand-ins for the outlet (curl, or a program) and the scope (ssh): what it switches,
 and when it refuses to cut the power (ADR 0070). No network, no outlet, no scope."""
+import importlib.util
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -11,6 +13,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# words of the commands sent to the scope that the shell itself runs, not busybox
+SHELL_BUILTINS = {"exit", "read"}  # and `{ ...; }`, if, case, which the reader leaves out
 
 # curl URL...: appends the URL to $LOG and answers like a Shelly or a Tasmota plug that is on
 CURL = r'''#!/bin/sh
@@ -22,22 +26,91 @@ case $url in
 *) echo '{}' ;;
 esac
 '''
-# ssh ... COMMAND: a scope that is down (exit 255), whose update lock is taken (exit 1), where an oos-update runs
-# (busy, exit 3), or that holds its lock for the cut (held, until it is ended)
+# ssh ... COMMAND, by the command it is sent:
+# - the mcu restart (`flock ... sh -s`, the script on its input): a scope whose lock is taken (exit 1) or busy (exit 3);
+#   else `held`; MCU=other: not a dho board (exit 4), MCU=busycard: the card not closed (exit 6), MCU=dropped: the
+#   session drops before `closed` (255); else `closed`, the restart logged, and the power goes (255; the time in
+#   $STATE/restarted) or MCU=stays (no cut, exit 5). A script without the frame's port is refused (exit 9).
+# - the lock (`flock ... -c`): a scope that is down (exit 255), whose lock is taken (exit 1), busy (exit 3), or that
+#   holds its lock while its input stays open; then $STATE/released
+# - the boot id: `old` until 2 s after a restart (nothing answers in between), then `new`; NEWID=never keeps `old`
+# - the probe: uptime and watchers (one watcher at the first look, none after); the verdict: VERDICT=good or bad
 SSH = r'''#!/bin/sh
-case ${SCOPE:-idle} in
-down) exit 255 ;;
-locked) exit 1 ;;
-busy) echo 412; echo busy; exit 3 ;;
+for a; do cmd=$a; done
+[ "${SCOPE:-idle}" != down ] || exit 255
+case $cmd in
+*"sh -s"*)
+	case ${SCOPE:-idle} in
+	locked) exit 1 ;;
+	busy) echo 412; echo busy; exit 3 ;;
+	esac
+	case $(cat) in *ttyS0*) ;; *) exit 9 ;; esac
+	echo held
+	case ${MCU:-cuts} in
+	other) echo "not a dho board"; exit 4 ;;
+	busycard) echo "the card could not be closed"; exit 6 ;;
+	dropped) exit 255 ;;
+	esac
+	echo closed
+	echo restart >> "$LOG"
+	[ "${MCU:-cuts}" != stays ] || { echo "not restarted"; exit 5; }
+	date +%s > "$STATE/restarted"
+	exit 255 ;;
+*flock*)
+	case ${SCOPE:-idle} in
+	locked) exit 1 ;;
+	busy) echo 412; echo busy; exit 3 ;;
+	esac
+	echo held
+	cat >/dev/null
+	: > "$STATE/released" ;;
+*boot_id*)
+	if [ -f "$STATE/restarted" ] && [ "${NEWID:-}" != never ]; then
+		[ "$(date +%s)" -ge $(($(cat "$STATE/restarted") + 2)) ] || exit 255
+		echo new
+	else
+		echo old
+	fi ;;
+*uptime*)
+	# as `grep -c` does, the probe exits 1 when it counts no watcher
+	if [ -f "$STATE/watched" ]; then echo 40; echo 0; exit 1; else : > "$STATE/watched"; echo 20; echo 1; fi ;;
+*dmesg*)
+	if [ "${VERDICT:-good}" = good ]; then
+		echo "oos-update: build B on trial (start 1)"
+		echo "oos-update: build B confirmed (trial passed)"
+		echo "oos-update: persist mode: OOS armed for the next power-on"
+	else
+		echo "oos-update: build B on trial (start 1)"
+		echo "Update B failed its first start (oos-ui did not run stable within 180 s). Build A restored: power-cycle."
+	fi
+	echo "start-up: 9.97 end" ;;
+true) exit 0 ;;
 esac
-echo held
-exec sleep 30
 '''
-# the program of `cmd:`: logs what it was asked
+# the program of `cmd:`: logs what it was asked; `on` starts the scope stand-in anew (see SSH)
 OUTLET = r'''#!/bin/sh
 echo "outlet $1" >> "$LOG"
 [ "$1" != status ] || echo on
+[ "$1" != on ] || date +%s > "$STATE/restarted"
 '''
+# RESTART of the dho front panel, from hal/src/dho/panel.rs: the bytes the tool must send
+PANEL = (ROOT / "hal" / "src" / "dho" / "panel.rs").read_text()
+RESTART = bytes(int(x, 16) for x in re.search(r"pub const RESTART: \[u8; 5\] = \[([^\]]+)\]", PANEL).group(1)
+                .replace(" ", "").split(","))
+TOOL = (ROOT / "tools" / "bench-power.sh").read_text()
+
+
+def restart_script():
+    # the script of the mcu restart: the lines between `restart_sh=$(cat <<'EOF'` and `EOF`
+    return re.search(r"^restart_sh=\$\(cat <<'EOF'\n(.*?)^EOF$", TOOL, re.M | re.S).group(1)
+
+
+def a_shell_with_read_t():
+    # flock -c runs $SHELL; dash's read has no -t, busybox sh and bash have it
+    for name, args in (("busybox", ["sh"]), ("bash", [])):
+        if shutil.which(name):
+            return shutil.which(name), args
+    return None, None
 
 
 class BenchPower(unittest.TestCase):
@@ -51,7 +124,10 @@ class BenchPower(unittest.TestCase):
         self.log = self.dir / "log"
 
     def run_tool(self, *args, power="shelly:plug", scope="scope", **env):
-        e = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}", LOG=str(self.log), OOS_POWER=power)
+        e = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}", LOG=str(self.log), OOS_POWER=power,
+                 STATE=str(self.dir))
+        for name in ("restarted", "watched", "released"):
+            (self.dir / name).unlink(missing_ok=True)
         e.pop("OOS_SCOPE", None)
         if scope:
             e["OOS_SCOPE"] = scope
@@ -101,6 +177,129 @@ class BenchPower(unittest.TestCase):
         self.assertEqual(self.run_tool("status", power="zigbee:x")[0], 2)
         self.assertEqual(self.run_tool("cycle", "--wait", "x")[0], 2)
         self.assertEqual(self.run_tool("reboot")[0], 2)
+
+    def test_mcu_cycle_restarts_the_scope_inside_the_lock(self):
+        rc, out, calls = self.run_tool("cycle", power="mcu")
+        self.assertEqual((rc, calls), (0, ["restart"]), out)
+        self.assertIn("restart sent", out)
+        rc, out, _ = self.run_tool("status", power="mcu")
+        self.assertEqual((rc, out.strip()), (0, "on"))
+        rc, out, _ = self.run_tool("status", power="mcu", SCOPE="down")
+        self.assertEqual((rc, out.strip()), (0, "off"))
+
+    def test_mcu_refusals(self):
+        # off could not be undone from here, on has nothing to switch, and the cut keeps the rules of ADR 0070
+        for args, env, why in ((("off",), {}, "no off"), (("on",), {}, "no on"),
+                               (("cycle", "--wait", "5"), {}, "--wait"),
+                               (("cycle",), {"SCOPE": "locked"}, "lock"), (("cycle",), {"SCOPE": "busy"}, "runs"),
+                               (("cycle",), {"SCOPE": "down"}, "does not answer"),
+                               (("cycle", "--force"), {"SCOPE": "down"}, "--force"),
+                               (("cycle",), {"MCU": "other"}, "dho"),
+                               (("cycle",), {"MCU": "busycard"}, "could not be closed"),
+                               (("cycle",), {"MCU": "dropped"}, "not known")):
+            rc, out, calls = self.run_tool(*args, power="mcu", **env)
+            self.assertEqual((rc, calls), (2, []), f"{args} {env}: {out}")
+            self.assertIn(why, out)
+        rc, out, calls = self.run_tool("cycle", power="mcu", MCU="stays")
+        self.assertEqual((rc, calls), (2, ["restart"]), out)
+        self.assertIn("did not cut", out)
+        self.assertEqual(self.run_tool("cycle", power="mcu", scope=None)[0], 2)
+
+    def test_until_started_waits_and_judges_the_start(self):
+        rc, out, calls = self.run_tool("cycle", "--until-started", power="mcu")
+        self.assertEqual((rc, calls), (0, ["restart"]), out)
+        for stage in ("down", "up", "done"):
+            self.assertRegex(out, rf"(?m)^{stage} +\d+ s", out)
+        self.assertIn("confirmed (trial passed)", out)
+        rc, out, _ = self.run_tool("cycle", "--until-started", power="mcu", VERDICT="bad")
+        self.assertEqual(rc, 3, "a trial that failed and was rolled back is no good start: " + out)
+        self.assertIn("failed its first start", out)
+        rc, out, calls = self.run_tool("cycle", "--wait", "0", "--until-started", power=f"cmd:{self.dir / 'outlet'}")
+        self.assertEqual((rc, calls), (0, ["outlet", "off", "outlet", "on"]), out)
+        self.assertRegex(out, r"(?m)^done +\d+ s", out)
+        rc, out, _ = self.run_tool("on", "--until-started", power=f"cmd:{self.dir / 'outlet'}")
+        self.assertEqual(rc, 2, "on --until-started is for a scope that is off: " + out)
+
+    def test_until_started_gives_up(self):
+        rc, out, _ = self.run_tool("cycle", "--until-started", "--timeout", "3", power="mcu", NEWID="never")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("still waiting", out)
+        self.assertEqual(self.run_tool("cycle", "--timeout", "x", power="mcu")[0], 2)
+
+    def test_the_lock_goes_when_the_tool_ends(self):
+        # the lock session's input is the tool's FIFO: the tool's end closes it, and the scope lets the lock go
+        released = self.dir / "released"
+        rc, out, calls = self.run_tool("off", power=f"cmd:{self.dir / 'outlet'}")
+        self.assertEqual((rc, calls), (0, ["outlet", "off"]), out)
+        for _ in range(50):
+            if released.exists():
+                break
+            subprocess.run(["sleep", "0.1"])
+        self.assertTrue(released.exists(), "the lock session's input was not closed when the tool ended")
+
+    def test_the_restart_script(self):
+        # the script the scope runs for the mcu restart, run here with stand-ins for the board file, the MCU's port and
+        # oos-data-close: the frame is panel.rs's RESTART, sent between close and reopen; another board gets nothing
+        board, tty, order = self.dir / "oos-board", self.dir / "ttyS0", self.dir / "order"
+        close = self.dir / "oos-data-close"
+        close.write_text(f'#!/bin/sh\necho "$1 $(wc -c < {tty} | tr -d " ")" >> {order}\necho "oos-data-close: $1"\n')
+        close.chmod(0o755)
+        script = (restart_script().replace("/etc/oos-board", str(board)).replace("/dev/ttyS0", str(tty))
+                  .replace("/bin/oos-data-close", str(close)).replace("sleep 3", "sleep 0"))
+        for kind, rc_want in (("OOS_BOARD=dho\n", 5), ("OOS_BOARD=mho\n", 4)):
+            board.write_text(kind)
+            tty.write_bytes(b"")
+            order.unlink(missing_ok=True)
+            p = subprocess.run(["sh", "-s"], input=script, capture_output=True, text=True)
+            self.assertEqual(p.returncode, rc_want, p.stdout + p.stderr)
+            if rc_want == 5:
+                self.assertEqual(tty.read_bytes(), RESTART)
+                self.assertEqual(order.read_text().split("\n")[:2], ["close 0", "reopen 5"])
+                self.assertIn("closed", p.stdout.split())
+            else:
+                self.assertEqual((tty.read_bytes(), order.exists()), (b"", False), "another board: nothing sent")
+
+    def test_the_scope_has_what_the_commands_run(self):
+        # the commands the tool sends over SSH (`NAME_cmd="..."` / `NAME_cmd='...'`, the script `restart_sh`) are not
+        # seen by tools/busybox-applets.py: every command word of them, and of the shell command flock runs, is in the
+        # image's busybox (`-name` in rootfs/busybox.applets is left out) or is one of the image's own programs.
+        spec = importlib.util.spec_from_file_location("busybox_applets", ROOT / "tools" / "busybox-applets.py")
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        keep, _ = reader.applets(str(ROOT))
+        progs = {f"/bin/{p.name}" for d in [ROOT / "rootfs" / "initramfs" / "bin", *ROOT.glob("rootfs/board/*/bin")]
+                 for p in d.iterdir()}
+        cmds = dict((m.group(1), m.group(3)) for m in re.finditer(r"^(\w+_cmd)=([\"'])(.+)\2$", TOOL, re.M))
+        self.assertTrue({"lock_cmd", "mcu_cmd", "probe_cmd", "id_cmd", "verdict_cmd"} <= set(cmds), sorted(cmds))
+        cmds["restart_sh"] = restart_script()
+        for name, cmd in cmds.items():
+            words = [w for _, w in reader.Shell(cmd).calls]
+            for inner in re.findall(r"-c '([^']*)'", cmd):  # flock -c runs its command with sh
+                words += [w for _, w in reader.Shell(inner).calls]
+            if "flock" in words:
+                words.append("sh")
+            missing = sorted({w for w in words if w not in keep and w not in SHELL_BUILTINS and w not in progs})
+            self.assertEqual(missing, [], f"{name}: the scope's busybox has none of these, the command cannot run")
+        self.assertIn("flock", [w for _, w in reader.Shell(cmds["lock_cmd"]).calls])
+
+    @unittest.skipUnless(shutil.which("flock") and shutil.which("pidof") and a_shell_with_read_t()[0],
+                         "needs flock, pidof and a shell with read -t on this computer")
+    def test_the_lock_ends_with_the_session(self):
+        # the scope runs lock_cmd until its input ends: the tool's end closes the session, and the lock goes at once.
+        # flock -c runs $SHELL, so the shell is one with read -t, as the scope's busybox sh is.
+        cmd = re.search(r'^lock_cmd="(.+)"$', TOOL, re.M).group(1)
+        lock = self.dir / "state.lock"
+        sh, args = a_shell_with_read_t()
+        shell = self.dir / "sh-with-read-t"
+        shell.write_text(f'#!/bin/sh\nexec {sh} {" ".join(args)} "$@"\n')
+        shell.chmod(0o755)
+        p = subprocess.Popen(["sh", "-c", cmd.replace("$lock", str(lock))], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True, env=dict(os.environ, SHELL=str(shell)))
+        self.assertEqual(p.stdout.readline().strip(), "held")
+        self.assertNotEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0, "held while it runs")
+        p.stdin.close()
+        p.wait(timeout=5)  # it ends (with read's exit code at the end of input), and the lock is free
+        self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0, "free after the end")
 
 
 if __name__ == "__main__":

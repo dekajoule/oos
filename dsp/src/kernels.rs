@@ -14,13 +14,15 @@ pub struct Kernels {
     pub min_max: fn(&[f32]) -> (f32, f32),
     /// `word_extremes`
     pub word_extremes: WordExtremes,
+    /// `average`
+    pub average: fn(&mut [f32], &[f32], f32),
 }
 
 /// The kernel `word_extremes`: (words, stride, word, a, b) to (smallest, largest).
 pub type WordExtremes = fn(&[u16], usize, usize, usize, usize) -> (u16, u16);
 
 /// Every kernel as its reference.
-pub const REFERENCE: Kernels = Kernels { min_max, word_extremes };
+pub const REFERENCE: Kernels = Kernels { min_max, word_extremes, average };
 
 /// Minimum and maximum of `s`, NaN skipped (`f32::min`/`max`); (inf, -inf) when empty or all NaN.
 ///
@@ -49,6 +51,20 @@ pub fn word_extremes(w: &[u16], stride: usize, word: usize, a: usize, b: usize) 
     (lo, hi)
 }
 
+/// The next record `x` blended into the running average `p` of the records before it, in place in `x`, at the weight
+/// `a` (1/k while the average starts, 1/count after): `p + (x - p) * a` where `p` is finite, else `x`. The software
+/// Average of the native records; the slices hold the same instants (the caller aligns them), and only the shorter
+/// length of the two is blended.
+///
+/// A faster version gives each value within one rounding of the reference (a fused multiply-add rounds once).
+pub fn average(x: &mut [f32], p: &[f32], a: f32) {
+    for (x, &p) in x.iter_mut().zip(p) {
+        if p.is_finite() {
+            *x = p + (*x - p) * a;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,6 +88,26 @@ mod tests {
         assert_eq!(word_extremes(&w, 1, 0, 0, 40), (0, 65535));
         assert_eq!(word_extremes(&w, 2, 1, 0, 20), (100, 65535));
         assert_eq!(word_extremes(&w, 4, 0, 5, 5), (u16::MAX, 0));
+    }
+
+    #[test]
+    fn average_blends_where_the_average_is_finite() {
+        let mut x = [1.0, 2.0, 3.0, 4.0, 5.0];
+        average(&mut x, &[0.0, f32::NAN, 1.0, f32::INFINITY], 0.25);
+        assert_eq!(x, [0.25, 2.0, 1.5, 4.0, 5.0]);
+        // a = 1: the record itself; the k-th of a plain mean
+        let mut x = [3.0, -1.0];
+        average(&mut x, &[1.0, 1.0], 1.0);
+        assert_eq!(x, [3.0, -1.0]);
+        let (mut p, mut k) = (vec![2.0f32], 1.0f32);
+        for v in [4.0f32, 6.0, 8.0] {
+            let mut x = vec![v];
+            k += 1.0;
+            average(&mut x, &p, 1.0 / k);
+            p = x;
+        }
+        assert_eq!(p, [5.0]);
+        average(&mut [], &[1.0], 0.5);
     }
 
     #[test]

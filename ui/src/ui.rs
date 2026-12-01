@@ -71,6 +71,7 @@ mod sertrig;
 mod service;
 mod sim;
 pub mod startup;
+pub(crate) mod startup_store;
 mod strip;
 mod sysinfo;
 mod tables;
@@ -552,6 +553,7 @@ impl MStat {
 
 #[derive(Clone)]
 struct RefWave {
+    input: crate::wave::SampleKind,
     src: usize,
     /// index into REF_COLORS
     color: usize,
@@ -569,7 +571,18 @@ impl RefWave {
     /// A shown reference of the samples `v` (`dt` apart, the first at `t0`): slot colour 0, no label, 1 V/div, no
     /// offset; the tests change what they need with `..RefWave::test(..)`.
     fn test(v: Vec<f32>, dt: f64, t0: f64) -> RefWave {
-        RefWave { src: 0, color: 0, label: String::new(), t0, dt, v: v.into(), vpd: 1.0, offset: 0.0, on: true }
+        RefWave {
+            input: Default::default(),
+            src: 0,
+            color: 0,
+            label: String::new(),
+            t0,
+            dt,
+            v: v.into(),
+            vpd: 1.0,
+            offset: 0.0,
+            on: true,
+        }
     }
 }
 
@@ -1252,6 +1265,8 @@ fn chevron(cv: &mut Canvas, x: i32, y: i32, dir: i32, col: Rgb) {
 
 #[cfg(test)]
 mod acquisition_tests;
+#[cfg(test)]
+mod average_native_tests;
 #[cfg(test)]
 mod menu_tests;
 #[cfg(test)]

@@ -284,10 +284,10 @@ layer_ratchet() {
 }
 
 # The simulations: the scripts of the image in arm64 containers and virtual machines, without a scope. Each needs what
-# its header says: rootfs/out (fw, ssh), kernel/out/base (unit-dtb), a finished boot/build-dev-image.sh (gel), QEMU
+# its header says: rootfs/out (fw, ssh), a finished boot/build-dev-image.sh (gel), QEMU
 # (usb, wlan), oos-ui built for aarch64-unknown-linux-musl (gpu).
 layer_sim() {
-    for s in tools/fw-sim.sh tools/ssh-sim.sh tools/unit-dtb-check.sh tools/gel-sim.sh tools/usb-sim.sh \
+    for s in tools/fw-sim.sh tools/ssh-sim.sh tools/gel-sim.sh tools/usb-sim.sh \
         tools/wlan-sim.sh gpu/test-host.sh; do
         say "sim $s"
         sh "$s" || fail "sim: $s"

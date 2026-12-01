@@ -61,7 +61,8 @@ class Parts(unittest.TestCase):
     def test_the_gpu_helper_has_its_own_job(self):
         self.assertTrue(gpu(all_parts=True), "a push to main")
         for f in ("gpu/oos-gpu.c", "gpu/test-host.sh", ".github/workflows/ci.yml", "tools/ci-parts.sh",
-                  "tools/lib/docker.sh"):
+                  "tools/lib/docker.sh", "ui/src/gpu.rs", "ui/tests/scpi.txt", "ui/src/board/dho/kernels.rs",
+                  "dsp/src/kernels.rs"):
             self.assertTrue(gpu(f), f)
         for f in ("ui/src/scpi.rs", "docs/scpi.md", "boot/build-dev-image.sh"):
             self.assertFalse(gpu(f), f)

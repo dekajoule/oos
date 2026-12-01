@@ -150,7 +150,18 @@ fn set_meta(s: &Settings, p: &hz::Params, seq: u64, f: &mut Frame) {
         hw_avg: false,
         fixed_ti: None,
         basic: Default::default(),
+        range: ranges(s),
     };
+}
+
+/// `Frame::range` of the channels a read-out holds: the volts of its words 0 and 65535.
+pub fn ranges(s: &Settings) -> [Option<(f32, f32)>; NCH] {
+    std::array::from_fn(|c| {
+        (s.mask & (1 << c) != 0).then(|| {
+            let (a, b) = [0, u16::MAX].map(|w| oos_hal::dho::seq::volt(w, s.ch[c].scale, s.ch[c].offset)).into();
+            (a.min(b), a.max(b))
+        })
+    })
 }
 
 /// `decode_into` without the decode (drawpipe::draw_frame_codes): the frame's fields as the decode sets them, the

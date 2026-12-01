@@ -72,7 +72,7 @@ fn straps() {
     let v: Vec<String> = b::line::HD_CODE
         .iter()
         .map(|n| match Line::input(n) {
-            Ok(l) => (l.get() as u8).to_string(),
+            Ok(l) => level(&l),
             Err(e) => format!("? ({})", e),
         })
         .collect();
@@ -109,39 +109,43 @@ impl Pll {
         })
     }
 
-    fn clock_out(&self, bits: &[bool]) {
+    fn clock_out(&self, bits: &[bool]) -> std::io::Result<()> {
         for &bit in bits {
             if let Some(d) = &self.sdio {
-                d.set(bit);
+                d.set(bit)?;
             }
-            self.sclk.set(true);
-            self.sclk.set(false);
+            self.sclk.set(true)?;
+            self.sclk.set(false)?;
         }
+        Ok(())
     }
 
-    fn write(&self, word: u32) {
-        self.cs.set(false);
-        self.clock_out(&b::frame_bits(word));
-        self.cs.set(true);
+    fn write(&self, word: u32) -> std::io::Result<()> {
+        self.cs.set(false)?;
+        let r = self.clock_out(&b::frame_bits(word));
+        let c = self.cs.set(true);
+        r.and(c)
     }
 
     /// A read: 16 bits out, then the data line turns to an input for 8 bits, each read before its rising edge.
     fn read(&mut self, addr: u16) -> Result<u8, String> {
-        self.cs.set(false);
-        self.clock_out(&b::frame_bits(b::read_word(addr))[..16]);
+        let e = |e: std::io::Error| e.to_string();
+        self.cs.set(false).map_err(e)?;
+        let out = self.clock_out(&b::frame_bits(b::read_word(addr))[..16]);
         drop(self.sdio.take());
-        let r = Line::input(b::line::PLL_SDIO).map(|d| {
+        let r = out.and_then(|_| Line::input(b::line::PLL_SDIO)).and_then(|d| {
             let mut v = 0u8;
             for _ in 0..8 {
-                v = v << 1 | d.get() as u8;
-                self.sclk.set(true);
-                self.sclk.set(false);
+                v = v << 1 | d.get()? as u8;
+                self.sclk.set(true)?;
+                self.sclk.set(false)?;
             }
-            v
+            Ok(v)
         });
-        self.cs.set(true);
-        self.sdio = Some(Line::output(b::line::PLL_SDIO, false).map_err(|e| e.to_string())?);
-        r.map_err(|e| e.to_string())
+        let c = self.cs.set(true);
+        self.sdio = Some(Line::output(b::line::PLL_SDIO, false).map_err(e)?);
+        c.map_err(e)?;
+        r.map_err(e)
     }
 }
 
@@ -173,7 +177,7 @@ pub(super) fn clock(table: &str) -> Result<(), String> {
         ));
     }
     for (i, w) in words.iter().enumerate() {
-        pll.write(*w);
+        pll.write(*w).map_err(|e| e.to_string())?;
         if i == 0 {
             // the first word is the chip's reset (R0): let it settle
             std::thread::sleep(Duration::from_millis(10));
@@ -185,10 +189,15 @@ pub(super) fn clock(table: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Waits up to `ms` for line `l` to read `level`.
+/// The line's level for the log: 0 or 1, `?` when it cannot be read.
+fn level(l: &Line) -> String {
+    l.get().map_or_else(|e| format!("? ({})", e), |v| (v as u8).to_string())
+}
+
+/// Waits up to `ms` for line `l` to read `level` (a line that cannot be read waits until the time is up).
 fn wait(l: &Line, level: bool, ms: u64) -> bool {
     let t = Instant::now();
-    while l.get() != level {
+    while l.get().ok() != Some(level) {
         if t.elapsed() > Duration::from_millis(ms) {
             return false;
         }
@@ -210,13 +219,13 @@ pub(super) fn fpga(image: &str) -> Result<(), String> {
     crate::pcie::pcie_down().map_err(e)?;
     let init = Line::input(b::line::INIT_B).map_err(e)?;
     let done = Line::input(b::line::DONE).map_err(e)?;
-    println!("bringup: before: INIT_B {} DONE {}", init.get() as u8, done.get() as u8);
+    println!("bringup: before: INIT_B {} DONE {}", level(&init), level(&done));
     let prog = Line::output(b::line::PROGRAM_B, false).map_err(e)?;
     std::thread::sleep(Duration::from_millis(1));
     if !wait(&init, false, 100) {
         println!("bringup: INIT_B did not go low with PROGRAM_B low (going on)");
     }
-    prog.set(true);
+    prog.set(true).map_err(e)?;
     if !wait(&init, true, 1000) {
         return Err("INIT_B stayed low after PROGRAM_B: the FPGA is not ready for its image (supply?)".into());
     }
@@ -231,13 +240,13 @@ pub(super) fn fpga(image: &str) -> Result<(), String> {
     println!(
         "bringup: image sent in {:.1} s; INIT_B {} DONE {}",
         t.elapsed().as_secs_f32(),
-        init.get() as u8,
-        done.get() as u8
+        level(&init),
+        level(&done)
     );
     // extra clocks for the start-up sequence
     let _ = spi.write_all(&[0xff; 64]);
     if !wait(&done, true, 1000) {
-        return Err(format!("DONE stayed low (INIT_B {}: low means a CRC error in the stream)", init.get() as u8));
+        return Err(format!("DONE stayed low (INIT_B {}: low means a CRC error in the stream)", level(&init)));
     }
     println!("bringup: DONE high, waiting 5 s as the stock system does");
     std::thread::sleep(Duration::from_secs(5));

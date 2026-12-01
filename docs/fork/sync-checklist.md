@@ -4,10 +4,9 @@ Every merge of an upstream release into `dho804`. Nothing here touches the unit.
 
 1. Branch `sync/<version>` from `dho804`; `git merge upstream/main` (no rebase).
 2. Conflicts in `boot/build-dev-image.sh`: keep upstream's file and re-add the one line
-   `. "$here/unit-hook.sh"` (before `build_id=`) and the two lines `. /wlan/unit-hook/image.sh` (before `ln -sf
-   busybox`) and `. /wlan/unit-hook/dtb.sh` (after the DTB's `fdtget ... bootargs`) in the container script. Everything
-   else of the unit build lives in `boot/unit-hook.sh`, `boot/unit-hook-image.sh` and `boot/unit-hook-dtb.sh`. If
-   upstream renamed the `rootfs/out:/wlan` mount, move the staging path in the hook.
+   `. "$here/unit-hook.sh"` (before `build_id=`) and the line `. /wlan/unit-hook/image.sh` (before `ln -sf
+   busybox`) in the container script. Everything else of the unit build lives in `boot/unit-hook.sh` and
+   `boot/unit-hook-image.sh`. If upstream renamed the `rootfs/out:/wlan` mount, move the staging path in the hook.
 3. SSH instead of telnet (docs/network.md 7): keep the fork's side. rcS step 3 starts `oos-ssh`, never `telnetd`;
    `ui/system/src/remote.rs` stays deleted (`crate::ssh` replaces it); in `ui/src/ui/remote.rs`,
    `ui/system/src/sysconf.rs` and the `remote_now` block of `ui/src/main.rs` the telnet item, key and call become the

@@ -42,8 +42,13 @@ option `RTL8XXXU_UNTESTED`. Another driver needs its modules in `boot/build-dev-
 
 The network box at the top right, or System > Network:
 
-- **Find WLAN networks:** scans for a few seconds, then lists every name it found with its signal, the strongest first
-  (a long list scrolls). Tap one and enter the password. A saved network joins without one. **Other network** takes a hidden name, then a password (empty: open).
+- **Find WLAN networks:** lists every name found with its signal, the strongest first (a long list scrolls). The list
+  of the last scan shows at once; a new scan runs in the background and the list follows it while it is open (every
+  8 s). A scan waits for wpa_supplicant's result or failure event, for at most 15 s, then reads the whole
+  BSS table (`BSS FIRST`/`BSS NEXT`): `SCAN_RESULTS` ends at 4096 bytes, about 45 lines. Scans merge: a
+  network stays until two scans in a row missed it. While the picker is open, existing rows keep their
+  positions, even for missing networks; new names go at the end. Tap one and enter the password. A saved network
+  joins without one. **Other network** takes a hidden name, then a password (empty: open).
 - **Forget WLAN network:** lists the saved networks, a tap removes one.
 - **WLAN details:** connection, signal, address, MAC of the stick.
 
@@ -56,6 +61,8 @@ or any knob work (turn to choose, push to press).
 A network is saved only after a join worked. A wrong password shows as "wrong password?", usually within seconds; a network that
 does not answer after 30 s. Saved networks join by themselves at every start. The top bar shows `WLAN` and the address
 when the network runs over the stick. With both, Ethernet stays the default route.
+
+Back on a WLAN password or hidden-name keyboard returns to the previous network list, including an empty scan.
 
 ## 3. Parts
 
@@ -88,11 +95,31 @@ in that same network. `wlan0` gets route metric 20.
 
 Logs: `/tmp/oos-wlan.log`, `/tmp/wpa_supplicant.log`. By hand: `wpa_cli -p /run/wpa_supplicant -i wlan0 status`.
 
+oos-ui reads wpa_supplicant's events on monitor sockets (`ATTACH`). wpa_supplicant sends them all from its one control
+socket, and the kernel charges an unread datagram to the sender: a monitor that is attached but not read fills that
+socket's buffer, and then no monitor gets events, and wpa_supplicant detaches them ("Detach monitor that cannot receive
+messages"). So a monitor is read from the moment it is attached and closed as soon as it is not needed. A monitor that
+stays quiet for 2 s sends `ATTACH` again; without an `OK` it opens a fresh attached connection. Raising
+`net.unix.max_dgram_qlen` makes it worse, not better: more unread datagrams fit before the buffer is full.
+
 ## 5. Stored data
 
-`/oos/wlan/wpa_supplicant.conf`, mode 0600, written by wpa_supplicant (SAVE_CONFIG) followed by a sync. It holds the
-names and the 256-bit key derived from each password, not the password. That key is enough to join that network, so
-treat the card as you would the password. Without `/oos` the file is in `/tmp/wlan` and is lost at power-off.
+`/oos/wlan/wpa_supplicant.conf`, mode 0600. It holds the names and the 256-bit key derived from each password, not the
+password. That key is enough to join that network, so treat the card as you would the password.
+
+wpa_supplicant works on a copy in RAM, `/run/oos-wlan/wpa_supplicant.conf`. The first start of a boot copies the saved
+file there; later starts (the stick again, a start that failed) keep the copy, with what was saved since. When oos-ui
+joins or forgets a network, SAVE_CONFIG writes the copy. oos-ui rejects malformed LIST_NETWORKS rows before checking
+that the copy holds every network, then replaces the file on the card in one step (temporary file, fsync, rename,
+the folder synced). A power cut during a save leaves the old list or the new one. A failure before replacement leaves
+the old list. If the folder sync fails after
+replacement, the new list is present but its durability is not confirmed; the screen reports that state explicitly
+("Connected to ..., save: ..."). The copy in RAM is private (mode 0600, the umask of wpa_supplicant).
+
+A start that fails because of the stick or its driver keeps the networks for the next try. Only when wpa_supplicant's
+parser refuses the saved file (its log says `Failed to read or parse configuration`), or the file cannot be copied to
+RAM, does WLAN start without saved networks. The file stays on the card until the next save replaces it. Without
+`/oos` the networks last until power-off. `wpa_cli save_config` by hand only writes the copy in RAM.
 
 oos-ui passes only hexadecimal forms to wpa_supplicant (SSID bytes, the key), so a name or password cannot break a command
 or the file. Names from a scan are untrusted: they are cut, and control characters are replaced on the screen.
@@ -121,3 +148,6 @@ Not covered: the drivers, the firmware load, the USB port, radio conditions, the
 3. A wrong password; a pulled and replugged stick; a power cycle (joins by itself).
 4. Stock had sticks missing after some reboots: count how often it happens here.
 5. Acquisition rate with WLAN traffic against without (USB interrupts on the same SoC).
+
+Each control connection uses a distinct local Unix datagram address, including connections in the same process.
+Closing or opening a command connection cannot unlink a monitor's reply address.

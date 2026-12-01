@@ -5,6 +5,32 @@
 //! brightness per picture, hardware trigger status, hardware segments, the fast path for queued frames and hardware
 //! averaging. STOP and SINGLE are in `stop_tests.rs`, other tests of the screen in `tests.rs`.
 
+// Hardware frames already carry channel coupling and bandwidth conditioning. A setting on any one channel must
+// not send all channels back through the record loop or disable the deposit workers.
+#[test]
+fn hardware_channel_conditioning_keeps_the_fast_path() {
+    use super::*;
+    let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+    for c in 0..NCH {
+        ui.m.ch[c].on = true;
+    }
+    assert!(ui.fast_ok());
+    for c in 0..NCH {
+        for coupling in [Coupling::Ac, Coupling::Gnd, Coupling::Dc50] {
+            for bw in [BW_FULL, BW_20M] {
+                ui.m.ch[c].coupling = coupling;
+                ui.m.ch[c].bw = bw;
+                assert!(ui.fast_ok(), "channel {c}, {coupling:?}, bandwidth {bw}");
+            }
+        }
+    }
+    ui.m.trig_mode = TrigMode::Single;
+    assert!(!ui.fast_ok(), "Single still needs its full record");
+    ui.m.trig_mode = TrigMode::Auto;
+    ui.src = Source::Demo { t: 0.0 };
+    assert!(!ui.fast_ok(), "software sources still need conditioning");
+}
+
 // Break it catches (unit 2026-11-13, 1 ms/div 10 M, meas.deep_raw = on): the background measurement measuring the
 // newest record when the worker gets free. Raw deep records come once a second between pair records (held), so it
 // measured a pair record: Mean stayed NaN live. The raw record waiting for the worker is the one measured.
@@ -315,6 +341,59 @@ fn deep_raw_records_carry_the_measurements_between_pair_records() {
     crate::deepmeas::force(None);
 }
 
+// Break it catches (deepmeas.rs): the spectrum of a deep record in Run cleared by each min/max pair record between two
+// raw reads ("Min/max envelope has no sample timing" in turn with the spectrum), and its averaging restarted by them.
+#[test]
+fn deep_pair_records_keep_the_last_raw_spectrum() {
+    use super::*;
+    crate::deepmeas::force(Some(true));
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.run = RunState::Run;
+    for c in 1..NCH {
+        ui.m.ch[c].on = false;
+    }
+    (ui.m.view, ui.m.spec_src, ui.m.spec_trace) = (AView::Spectrum, WaveId::Ch(0), 1);
+    ui.m.tscale = tscales().iter().position(|&t| (t as f64 - 1e-3).abs() < 1e-9).unwrap();
+    let window = ui.m.time_per_div() as f64 * HDIV as f64;
+    let n = 40_000usize;
+    let raw: Vec<f32> = (0..n).map(|i| (i as f32 * 0.05).sin()).collect();
+    let pairs: Vec<f32> = (0..n).map(|i| if i % 2 == 0 { -1.0 } else { 1.0 }).collect();
+    let push = |seq: u64, envelope: bool, v: Vec<f32>| {
+        shared.lock().unwrap().queue.push_back(crate::board::Frame {
+            seq,
+            dt: window * 1.2 / n as f64,
+            pre: n / 2,
+            ch: [v, Vec::new(), Vec::new(), Vec::new()],
+            envelope,
+            acq: (1e9, 10_000_000),
+            ..Default::default()
+        });
+    };
+    let step = |ui: &mut Ui| {
+        for _ in 0..3 {
+            ui.step(0.02);
+        }
+    };
+    push(1, false, raw.clone());
+    step(&mut ui);
+    let count = |ui: &Ui| ui.azr.spec_avg.as_ref().map_or(0, oos_dsp::spectrum::Avg::count);
+    let first = count(&ui);
+    assert!(ui.azr.spec.is_some() && first > 0, "{:?}", ui.azr.spec_reason);
+    let shown = ui.azr.spec.clone();
+    for seq in 2..5 {
+        push(seq, true, pairs.clone());
+        step(&mut ui);
+        assert_eq!(ui.azr.spec_reason, None);
+        assert_eq!(ui.azr.spec, shown, "a pair record leaves the raw spectrum");
+        assert_eq!(count(&ui), first);
+    }
+    push(5, false, raw);
+    step(&mut ui);
+    assert!(count(&ui) > first, "the next raw record adds to the average");
+    crate::deepmeas::force(None);
+}
+
 // Break it catches: the newest frame of a picture drawn another way than the others (record points instead of the
 // frame's samples), so the grade follows the mix of the two in each picture: the flicker at 500 us/div on the
 // probe-comp output (docs/fork/flicker.md). Equal frames, 1 to 5 of them per picture, must look the same.
@@ -609,6 +688,7 @@ fn fast_path_draws_every_queued_frame() {
             .map(|k| (2.0 * std::f64::consts::PI * 200e3 * (k as f64 - pre as f64 + 0.3) * dt).sin() as f32)
             .collect();
         crate::board::Frame {
+            range: Default::default(),
             seq,
             dt,
             pre,
@@ -669,6 +749,7 @@ fn fast_path_on_several_cores_draws_as_one_by_one() {
                     .collect()
             });
             crate::board::Frame {
+                range: Default::default(),
                 seq,
                 dt,
                 pre,
@@ -750,6 +831,7 @@ fn peak_and_high_res_draw_their_records_on_the_fast_path() {
                     .collect()
             });
             crate::board::Frame {
+                range: Default::default(),
                 seq,
                 dt,
                 pre,
@@ -818,6 +900,7 @@ fn the_zoom_picture_is_drawn_on_the_fast_path() {
             .map(|k| (2.0 * std::f64::consts::PI * 2e6 * (k as f64 - pre as f64 + 0.1 * seq as f64) * dt).sin() as f32)
             .collect();
         crate::board::Frame {
+            range: Default::default(),
             seq,
             dt,
             pre,
@@ -875,6 +958,7 @@ fn average_folds_the_queued_frames_and_draws_one_trace() {
             })
             .collect();
         crate::board::Frame {
+            range: Default::default(),
             seq,
             dt,
             pre,
@@ -902,9 +986,10 @@ fn average_folds_the_queued_frames_and_draws_one_trace() {
     shared.lock().unwrap().queue.extend((2..=6).map(frame));
     ui.step(0.05);
     assert_eq!((ui.counts.wfm_total, ui.counts.records), (6, 2));
-    let a = 1.0 / 4.0f32;
+    // the k-th record of the average counts 1/k up to the count (as the stock starts), 1/count after
     let mut want = crate::wave::hw_record(&ui.m, frame(1)).ch[0].clone();
     for seq in 2..=6 {
+        let a = 1.0 / seq.min(4) as f32;
         let x = crate::wave::hw_record(&ui.m, frame(seq)).ch[0].clone();
         for (p, x) in want.iter_mut().zip(x) {
             *p = if p.is_finite() { *p + (x - *p) * a } else { x };
@@ -919,6 +1004,161 @@ fn average_folds_the_queued_frames_and_draws_one_trace() {
     assert!(ui.ph.map[0] == one.map[0], "the picture holds more than the averaged trace");
     // and it is graded as one trace: the folded frames count as acquired, not in the grading (`picture_ref`)
     assert_eq!(ui.grade.frames, 1);
+}
+
+/// The software Average starts over at a new view (time base, delay, vertical scale, offset), as a plain mean of its
+/// first records (1/k up to the count), and keeps running at a new trigger level: as the stock firmware does (DHO804,
+/// 2026-11-29). Before, a record of the old view started the average at full weight and faded at 1/count a record.
+/// Breaks it catches: an average blended across a new view, the 1/count start, and a restart at a new trigger level.
+#[test]
+fn average_starts_over_at_a_new_view_as_a_plain_mean() {
+    use super::*;
+    // 1 us/div, 25 k points at 0.8 ns (20 us: two screens), each frame 0.1 V higher
+    let (n, dt, pre) = (25_000usize, 0.8e-9, 12_500usize);
+    let frame = |seq: u64| {
+        let v: Vec<f32> = (0..n)
+            .map(|k| {
+                ((2.0 * std::f64::consts::PI * 200e3 * (k as f64 - pre as f64 + 0.3) * dt).sin() + 0.1 * seq as f64)
+                    as f32
+            })
+            .collect();
+        crate::board::Frame {
+            seq,
+            dt,
+            pre,
+            ch: [v, Vec::new(), Vec::new(), Vec::new()],
+            acq: (1.25e9, n),
+            ..Default::default()
+        }
+    };
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let tdiv = |t: f32| tscales().iter().position(|&x| (x - t).abs() < 1e-12).unwrap();
+    ui.m.tscale = tdiv(1e-6);
+    (ui.m.trig_level, ui.m.ch[0].offset, ui.m.acq, ui.m.avg_count) = (0.0, 0.0, AcqMode::Average, 4);
+    // the average of `seqs` in the view of `m`: started from `from` with `k` records in it (None: from the first of
+    // `seqs`), each next record at 1/k up to the count of 4
+    let average = |m: &Model, from: Option<(Vec<f32>, usize)>, seqs: std::ops::RangeInclusive<u64>| {
+        let mut seqs = seqs.map(|s| crate::wave::hw_record(m, frame(s)).ch[0].clone());
+        let (mut want, mut k) = from.unwrap_or_else(|| (seqs.next().unwrap(), 1));
+        for x in seqs {
+            k += 1;
+            let a = 1.0 / k.min(4) as f32;
+            for (p, x) in want.iter_mut().zip(x) {
+                *p = if p.is_finite() { *p + (x - *p) * a } else { x };
+            }
+        }
+        (want, k)
+    };
+    let same = |ui: &Ui, want: &[f32]| {
+        let got = &ui.last[0].as_ref().unwrap().ch[0];
+        got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5 || !w.is_finite())
+    };
+    let step = |ui: &mut Ui, seqs: std::ops::RangeInclusive<u64>| {
+        shared.lock().unwrap().queue.extend(seqs.map(frame));
+        ui.step(0.05);
+    };
+    step(&mut ui, 1..=1);
+    step(&mut ui, 2..=6);
+    assert!(same(&ui, &average(&ui.m, None, 1..=6).0), "not 1/k up to the count, 1/count after");
+    // a new time base: frames 7 to 9 alone, on the fast path and the record path
+    ui.m.tscale = tdiv(2e-6);
+    step(&mut ui, 7..=9);
+    assert!(same(&ui, &average(&ui.m, None, 7..=9).0), "the average of 1 us/div blended into 2 us/div");
+    // a new delay: a record alone on the record path
+    ui.m.delay = 2e-6;
+    step(&mut ui, 10..=10);
+    assert!(same(&ui, &average(&ui.m, None, 10..=10).0), "the average of the old delay blended into the new one");
+    // a new vertical scale, then a new offset
+    ui.m.ch[0].vscale += 1;
+    step(&mut ui, 11..=12);
+    assert!(same(&ui, &average(&ui.m, None, 11..=12).0), "the average of the old scale blended into the new one");
+    ui.m.ch[0].offset = 0.5;
+    step(&mut ui, 13..=14);
+    let so_far = average(&ui.m, None, 13..=14);
+    assert!(same(&ui, &so_far.0), "the average of the old offset blended into the new one");
+    // a new trigger level keeps it running
+    ui.m.trig_level = 0.05;
+    step(&mut ui, 15..=16);
+    assert!(same(&ui, &average(&ui.m, Some(so_far), 15..=16).0), "a new trigger level started the average over");
+}
+
+/// A flat frame of `v` volts on CH1 at 1 us/div (12.5 k points at 0.8 ns).
+fn flat_frame(seq: u64, v: f32) -> crate::board::Frame {
+    crate::board::Frame {
+        seq,
+        dt: 0.8e-9,
+        pre: 6250,
+        ch: [vec![v; 12_500], Vec::new(), Vec::new(), Vec::new()],
+        acq: (1.25e9, 12_500),
+        ..Default::default()
+    }
+}
+
+/// The software Average keeps the deposit workers out while it starts: they fold their runs at 1/count, so until the
+/// count is reached the acquisition thread queues every frame for the frame loop, which folds each at 1/k. A new view
+/// or a Clear starts over without them (#701). Breaks it catches: the workers given the view before the count (their
+/// runs were left out of the start, and Average 512 took many more records than 512 to fill), or kept out after it.
+#[test]
+fn average_keeps_the_workers_out_until_its_count() {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let tdiv = |t: f32| tscales().iter().position(|&x| (x - t).abs() < 1e-12).unwrap();
+    ui.m.tscale = tdiv(1e-6);
+    (ui.m.acq, ui.m.avg_count, ui.m.run) = (AcqMode::Average, 4, RunState::Run);
+    let pipe = crate::drawpipe::Pipe::start(0, false, crate::board::pipe::counters());
+    for k in 1..=4u64 {
+        shared.lock().unwrap().queue.push_back(flat_frame(k, k as f32));
+        ui.step(0.05);
+        ui.average_runs(&pipe);
+        assert_eq!(pipe.accepting(), k == 4, "workers after record {k} of 4");
+    }
+    // a new time base starts over: out before its first frame, back once four records are folded, the three queued
+    // ones by the frame loop
+    ui.m.tscale = tdiv(2e-6);
+    ui.average_runs(&pipe);
+    assert!(!pipe.accepting(), "workers at the start of a new view");
+    shared.lock().unwrap().queue.extend((5..=8).map(|k| flat_frame(k, 0.0)));
+    ui.step(0.05);
+    ui.average_runs(&pipe);
+    assert!(pipe.accepting(), "workers out after four records of the new view");
+    ui.clear_display();
+    ui.average_runs(&pipe);
+    assert!(!pipe.accepting(), "workers after a Clear");
+}
+
+/// Average, then another mode and Average again while stopped: the next record after RUN starts the average over
+/// (#701). Break it catches: the restart only when a record of another mode came, which blended that record into the
+/// old average at 1/k.
+#[test]
+fn average_starts_over_after_another_mode_chosen_while_stopped() {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x - 1e-6).abs() < 1e-12).unwrap();
+    (ui.m.acq, ui.m.avg_count, ui.m.run) = (AcqMode::Average, 4, RunState::Run);
+    let mid = |ui: &Ui| {
+        let c = &ui.last[0].as_ref().unwrap().ch[0];
+        c[c.len() / 2]
+    };
+    for k in 1..=2 {
+        shared.lock().unwrap().queue.push_back(flat_frame(k, 1.0));
+        ui.step(0.05);
+    }
+    assert_eq!(mid(&ui), 1.0);
+    ui.m.run = RunState::Stop;
+    ui.step(0.05);
+    for acq in [AcqMode::Normal, AcqMode::Average] {
+        ui.m.acq = acq;
+        ui.step(0.05);
+    }
+    // RUN drops what was queued before it: the first frame after it
+    ui.m.run = RunState::Run;
+    ui.step(0.05);
+    shared.lock().unwrap().queue.push_back(flat_frame(3, 0.0));
+    ui.step(0.05);
+    assert_eq!(mid(&ui), 0.0, "the first record after the mode change blended into the old average");
 }
 
 /// One channel in bands of rows on several cores, lines and dots: the same map as the whole map at once.
@@ -943,6 +1183,7 @@ fn fast_path_bands_draw_as_the_whole_map() {
                         .collect();
                     v[pre + 7] = if seq % 3 == 0 { 9.0 } else { -1.5 };
                     crate::board::Frame {
+                        range: Default::default(),
                         seq,
                         dt,
                         pre,
@@ -998,6 +1239,7 @@ fn statistics_take_every_frame_of_the_fast_path() {
             .map(|k| (0.25 + a * (2.0 * std::f64::consts::PI * 2e6 * (k as f64 - pre as f64) * dt).sin()) as f32)
             .collect();
         crate::board::Frame {
+            range: Default::default(),
             seq,
             dt,
             pre,
@@ -1578,6 +1820,7 @@ fn average_starts_from_the_oldest_queued_frame_and_skips_fpga_averages() {
             })
             .collect();
         crate::board::Frame {
+            range: Default::default(),
             seq,
             dt,
             pre,
@@ -1602,9 +1845,10 @@ fn average_starts_from_the_oldest_queued_frame_and_skips_fpga_averages() {
     // frames 1 to 4 for the fast path (3 averaged by the FPGA), the newest, 5, as the record
     shared.lock().unwrap().queue.extend((1..=5).map(frame));
     ui.step(0.05);
-    let a = 1.0 / 4.0f32;
+    // 1/k for the k-th record of the average: frames 1, 2, 4 and 5 are its first four
     let mut want = crate::wave::hw_record(&ui.m, frame(1)).ch[0].clone();
-    for seq in [2, 4, 5] {
+    for (k, seq) in [2, 4, 5].into_iter().enumerate() {
+        let a = 1.0 / (k + 2) as f32;
         let x = crate::wave::hw_record(&ui.m, frame(seq)).ch[0].clone();
         for (p, x) in want.iter_mut().zip(x) {
             *p = if p.is_finite() { *p + (x - *p) * a } else { x };
@@ -1613,4 +1857,60 @@ fn average_starts_from_the_oldest_queued_frame_and_skips_fpga_averages() {
     let got = &ui.last[0].as_ref().expect("an average").ch[0];
     let worst = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-5, "the average differs by {worst}");
+}
+
+#[test]
+fn spectrum_panes_request_native_and_deep_raw_samples() {
+    use super::*;
+    crate::deepmeas::force(Some(true));
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.meas.clear();
+    ui.m.dvm_on = false;
+    // the spectrum pane wants every record raw; the Results pane (lines every 0.5 s) only the raw records that come
+    // now and then, so live compression and the waveform rate stay
+    for (pane, every) in [(tables::PANE_SPECTRUM, true), (tables::PANE_RESULTS, false)] {
+        ui.m.pane = pane;
+        ui.step(0.0);
+        assert_eq!(shared.lock().unwrap().needs_raw, every);
+        assert_eq!(!crate::board::policy::compress::raw_consumers_off(&ui.m), every);
+        assert!(crate::deepmeas::want(&ui.m).is_some());
+    }
+    // Insufficient room hides a selected pane without changing the saved selection.
+    let screen = ui.scr;
+    ui.scr.h = 300;
+    ui.m.pane = tables::PANE_SPECTRUM;
+    ui.step(0.0);
+    assert_eq!(ui.pane_h(), 0);
+    assert!(!ui.m.spectrum_needs_raw());
+    assert!(crate::deepmeas::want(&ui.m).is_none());
+    assert!(crate::board::policy::compress::raw_consumers_off(&ui.m));
+    ui.scr = screen;
+    // XY hides the pane as well. Showing it again restores the policy.
+    ui.xy = true;
+    ui.m.pane = tables::PANE_SPECTRUM;
+    ui.step(0.0);
+    assert_eq!(ui.pane_h(), 0);
+    assert!(!ui.m.spectrum_needs_raw());
+    assert!(crate::deepmeas::want(&ui.m).is_none());
+    assert!(crate::board::policy::compress::raw_consumers_off(&ui.m));
+    ui.xy = false;
+    ui.step(0.0);
+    assert!(ui.m.spectrum_needs_every_raw());
+    for density in ["Four", "Scope"] {
+        ui.select_option(Item::WinLayout, density);
+        ui.step(0.0);
+        assert_eq!(ui.pane_h(), 0);
+        assert!(crate::deepmeas::want(&ui.m).is_none());
+        assert!(crate::board::policy::compress::raw_consumers_off(&ui.m));
+    }
+    ui.m.pane = 0;
+    ui.step(0.0);
+    assert!(!shared.lock().unwrap().needs_raw);
+    assert!(crate::deepmeas::want(&ui.m).is_none());
+    ui.m.view = AView::Spectrum;
+    assert!(ui.needs_raw());
+    ui.m.spec_src = WaveId::Ref(0);
+    assert!(!ui.needs_raw(), "a stored source does not need hardware reads");
+    crate::deepmeas::force(None);
 }

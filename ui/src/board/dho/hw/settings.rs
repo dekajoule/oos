@@ -107,7 +107,8 @@ pub fn settings(m: &Model, program_afe: bool) -> Settings {
         roll: slow_mode(m) != Slow::Off,
     });
     // the depth of the menu may be from fewer channels: never beyond the limit of the channels on now
-    let max_mem = oos_hal::model::platform().limits.mem(mask.count_ones() as usize, m.la_on());
+    // and of the mode (Average: `AVG_MAX_DEPTH`)
+    let max_mem = oos_hal::model::platform().limits.mem(mask.count_ones() as usize, m.la_on()).min(m.mode_max_mem());
     let depth = if depth > 0 { depth.min(max_mem as i128) } else { depth };
     // roll faster than 50 ms/div: no more than the roll stream's rate
     let df = roll::depth_for(oos_hal::dho::seq::tdiv_fs(tdiv));

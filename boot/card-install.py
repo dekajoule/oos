@@ -13,14 +13,14 @@ Checks before anything is written:
   - the PARM table has the stock layout: every mark of OOS_PARM_MARKS in the board file (boardconf.check_parm)
   - the image is an ANDROID! boot image whose Rockchip id holds (oos-bootimg.py) and fits the partition
   - the current recovery content is a Rockchip KRNL ramdisk, an ANDROID! image, or a saved OOS image
---arm also writes `boot-recovery` to LBA 32800 (bcb.py), so the next power-on boots the image once
-(the OOS development initramfs clears it again at start).
+--arm selects OOS through the four boot selector bytes (switch.py); misc is never written.
 """
 import argparse, datetime, hashlib, importlib.util, os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import boardconf
+from cardio import open_card, write_checked
 
 SECTOR = 512
 BOARD = boardconf.load()
@@ -79,7 +79,8 @@ def main():
     src = a.image if a.action == "install" else a.backup
     if not src:
         sys.exit("give --image (install) or --backup (restore)")
-    data = open(src, "rb").read()
+    with open(src, "rb") as f:
+        data = f.read()
     if a.action == "install":
         f_, k, r, s = bi.parts(data)
         if data[bi.ID_OFFSET:bi.ID_OFFSET + 32] != bi.image_id(data[:bi.PAGE], k, r, s):
@@ -88,7 +89,7 @@ def main():
     if len(data) > RECOVERY_SECTORS * SECTOR:
         sys.exit("does not fit `recovery` (64 MiB)")
 
-    with open(a.target, "rb", buffering=0) as f:
+    with open_card(a.target, "rb") as f:
         check_parm(f)
         cur = read(f, RECOVERY_LBA, RECOVERY_SECTORS)
         stock_boot = read(f, BOOT_LBA, BOOT_SECTORS) if a.fallback_stock else None
@@ -113,7 +114,7 @@ def main():
         else:
             plan.append(f"copy boot (32 MiB, stock Android ramdisk) to LBA {BACKUP_LBA} (backup), fallback if recovery is rejected")
     if a.arm:
-        plan.append("write boot-recovery to LBA 32800 (next power-on boots recovery once)")
+        plan.append("select OOS through the four boot selector bytes")
     for p in plan:
         print("plan:", p)
     if not a.execute:
@@ -126,34 +127,38 @@ def main():
     bfile = os.path.join(bdir, f"recovery-{datetime.datetime.now():%Y%m%d-%H%M%S}.bin")
     with open(bfile, "wb") as o:
         o.write(cur)
-    if hashlib.sha256(open(bfile, "rb").read()).digest() != hashlib.sha256(cur).digest():
-        sys.exit("backup of recovery failed; nothing written")
+    with open(bfile, "rb") as f:
+        if hashlib.sha256(f.read()).digest() != hashlib.sha256(cur).digest():
+            sys.exit("backup of recovery failed; nothing written")
     print(f"saved current recovery to {os.path.abspath(bfile)}")
 
     padded = data + bytes(-len(data) % SECTOR)
-    with open(a.target, "r+b", buffering=0) as f:
-        f.seek(RECOVERY_LBA * SECTOR)
-        f.write(padded)
-        os.fsync(f.fileno())
-        back = read(f, RECOVERY_LBA, len(padded) // SECTOR)
-    if back != padded:
-        sys.exit("READ-BACK MISMATCH in recovery; restore with: card-install.py restore TARGET --backup " + bfile)
+    try:
+        with open_card(a.target, "r+b") as f:
+            write_checked(f, "recovery", RECOVERY_LBA * SECTOR, padded, BOARD)
+    except (OSError, ValueError) as e:
+        sys.exit(f"recovery write failed: {e}; restore with: card-install.py restore TARGET --backup {bfile}")
     print("recovery written and verified")
     if a.fallback_stock:
-        with open(a.target, "r+b", buffering=0) as f:
-            f.seek(BACKUP_LBA * SECTOR)
-            f.write(stock_boot)
-            os.fsync(f.fileno())
-            ok = read(f, BACKUP_LBA, BOOT_SECTORS) == stock_boot
-        print("backup: stock boot copy written and verified" if ok else "backup: READ-BACK MISMATCH (recovery is fine)")
+        try:
+            with open_card(a.target, "r+b") as f:
+                write_checked(f, "fallback", BACKUP_LBA * SECTOR, stock_boot, BOARD)
+        except (OSError, ValueError) as e:
+            sys.exit(f"backup write failed (recovery is verified): {e}; "
+                     f"restore recovery with: card-install.py restore TARGET --backup {bfile}")
+        print("backup: stock boot copy written and verified")
     if a.arm:
         sys.stdout.flush()
-        subprocess.run([sys.executable, "-I", os.path.join(HERE, "bcb.py"), "set", a.target, "recovery", "--execute"])
+        try:
+            subprocess.run([sys.executable, "-I", os.path.join(HERE, "switch.py"), "oos", a.target, "--execute"],
+                           check=True)
+        except subprocess.CalledProcessError as e:
+            sys.exit(f"OOS selection failed (exit {e.returncode}); recovery is already written and verified")
     else:
         # written is not selected: without this step the scope starts the stock system as before
         print(f"OOS is not selected yet: the scope still starts the stock system. Select it with\n"
               f"  sudo python3 boot/switch.py oos {a.target} --execute\n"
-              f"or start it once with --arm (wiki/Installation.md, step 4)")
+              f"or with --arm (wiki/Installation.md, step 4)")
 
 
 if __name__ == "__main__":

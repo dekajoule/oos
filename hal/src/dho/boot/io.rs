@@ -69,11 +69,12 @@ impl GpioPll {
 impl super::PllPins for GpioPll {
     fn set(&mut self, pin: super::PllPin, v: bool) {
         use super::PllPin::*;
-        match pin {
+        let result = match pin {
             Le => self.le.set(v),
             Sclk => self.sclk.set(v),
             Sdio => self.sdio.set(v),
-        }
+        };
+        crate::dho::gpio::best_effort(result);
         std::thread::sleep(std::time::Duration::from_micros(1));
     }
 }

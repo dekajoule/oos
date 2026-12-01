@@ -238,7 +238,14 @@ Items marked "assumed" are design choices or guesses. Nothing here is verified o
 - Power off: sync and unmount file systems, stop acquisition, then send `FA 05 01 2E AF` twice back to back. Do this from
   a shutdown hook as the very last step (e.g. a systemd `poweroff` target unit or the init's shutdown path), so that
   `poweroff` from a shell also cuts power. Whether Linux needs to be halted first or the MCU waits is not known.
-- Restart: `FA 05 03 3C AF` (or a plain Linux `reboot`, which probably works without the MCU).
+- Restart: `FA 05 03 3C AF` (or a plain Linux `reboot`, which probably works without the MCU). The MCU's restart is a
+  real power cut (verified on the unit, DHO924S, 2026-11-29, five times: three through the dialog's Restart by hand
+  on build 20261129-221558, a trial start the same way and one by `tools/bench-power.sh` on build 20261129-235438):
+  the power LED turns red, the Zynq's first stage loader starts from reset with reboot status 0x60400000 and multiboot
+  0xC000, as after the power key, and the RK3399 starts with U-Boot from reset; the kernel log starts at 5.4 s, as
+  after a power-on. The Zynq's loader prints about 1 s after the frame went out (serial logs), so the power is off
+  for less than about 2 s. A process other than the port's reader may send it with a write-only open of `/dev/ttyS0`
+  (`tools/bench-power.sh`, outlet `mcu`); the port's speed is the one oos-ui set when it opened it.
 - Power-on mode setting: `FA FF 05 31 AF` / `FA FF 04 38 AF` (data 5 when the "power status" flag is true, 4 when
   false). Which one means "power on when mains is applied" must be tested.
 - MCU firmware version: send `FA 06 BB 03 AF`, read the next frame from the MCU, version = data >> 4. Whether the reply

@@ -44,7 +44,7 @@ hardware='^(hal/src/dho/|hal/src/mho/|hal/src/update/|ui/src/board/|fpgad/|boot/
 # what only a run on a unit proves even for a refactoring (ADR 0042): how the scope starts and updates, and what runs
 # live against the board with its timing (the buses, the read paths, the roll stream, self-calibration, the panel)
 live='^(rust-toolchain\.toml$|boot/|kernel/|rootfs/|hal/src/update/|hal/src/mho/|hal/src/dho/boot/|fpgad/build\.rs$|'
-live="${live}fpgad/src/(bin/(oos-update|mho-poll)|main|pcie|mho/(mod|bringup|start)|"
+live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/(oos-update|mho-poll)|main|pcie|mho/(mod|bringup|start)|"
 live="${live}dho/(mod|board|afg|bringup|roll|selfcal|tool))\.rs$|ui/src/board/|"
 live="${live}hal/src/dho/(bus|gpio|lines|panel|board|selfcal|coretrim|levels)\.rs$|hal/src/dho/seq/exec\.rs$)"
 # what the comparison's live run proves of the board code (ADR 0053, ADR 0073): the files whose every path of the loop
@@ -56,8 +56,8 @@ looped='^(ui/src/board/dho/hw/(seg|slow|stop)\.rs$|hal/src/dho/(roll|seg)\.rs$)'
 # oos-fpgad. Every file of the hardware paths is in $live or here (tools/tests/test_pr_scripts.py fails on one that is
 # in neither or in both), and one that is in neither counts as live: a new or a split file needs a unit until it is
 # classed
-proven='^(fpgad/(\.cargo/|\.gitignore$|Cargo\.(toml|lock)$|README\.md$|src/dho/compcheck\.rs$)|hal/src/dho/seq\.rs$|'
-proven="${proven}hal/src/dho/seq/(frame|samples|settings)\.rs$|hal/src/dho/(acq|adc|afe|afg|auxout|avg|calfile|"
+proven='^(fpgad/(tests/|\.cargo/|\.gitignore$|Cargo\.(toml|lock)$|README\.md$|src/dho/compcheck\.rs$)|hal/src/dho/seq\.rs$|'
+proven="${proven}hal/src/dho/seq/(error|frame|samples|settings)\.rs$|hal/src/dho/(acq|adc|afe|afg|auxout|avg|calfile|"
 proven="${proven}clock|counter|dvm|encode|hz|la|lmx2582|madeup|mask|mod|pairs|readout|scu|serialtrig|sim|spu|target|tpu|"
 proven="${proven}uarttrig|wpu|zone|zonegeom)\.rs$)"
 # the tests inside the hardware paths: files that only `cargo test` compiles (their parent module brings them in with

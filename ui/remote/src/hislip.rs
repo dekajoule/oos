@@ -345,7 +345,7 @@ pub struct Server<P> {
     conns: Vec<Conn<P>>,
     live: Vec<Live>,
     next: u16,
-    /// who may connect (`netacl`, net.allow; empty: everyone): new connections, and after a change those held
+    /// who may connect (`netacl`, net.allow; empty: this network): new connections, and after a change those held
     pub acl: oos_system::netacl::Shared,
     /// the changes of `acl` looked at (`netacl::Shared::changed`)
     acl_seen: u64,

@@ -21,7 +21,7 @@ use oos_hal::dho::seq::Settings;
 #[cfg(any(target_os = "linux", test))]
 pub(super) struct SegRun {
     /// `HwSeg::run` it belongs to
-    run: u64,
+    pub(super) run: u64,
     n: u32,
     pub(super) recording: bool,
     /// segments recorded; the next one to read back
@@ -64,7 +64,7 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
     (s, p): (&Settings, &hz::Params),
     dma: &mut oos_hal::dho::bus::DmaBuf,
     io: Io<'_, B, R, C>,
-) -> Result<(), String> {
+) -> Result<bool, oos_hal::dho::seq::Error> {
     use crate::board::SegPhase;
     use oos_hal::dho::seg;
     let Io { state, bar, c2h, clock, out, n, stamp } = io;
@@ -72,6 +72,17 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
         let g = lock(out);
         (g.seg.run, g.seg.running, g.seg.want)
     };
+    // A failed transfer retires this generation. A stale UI RUN poll cannot restart it or read an abandoned ring.
+    if run.is_none() {
+        let mut g = lock(out);
+        if g.seg.phase == SegPhase::Done && g.seg.done_run == cmd {
+            g.seg.running = false;
+            g.seg.want = None;
+            drop(g);
+            clock.sleep_us(10000);
+            return Ok(false);
+        }
+    }
     if running && run.as_ref().map_or(0, |r| r.run) != cmd {
         if run.as_ref().is_some_and(|r| r.recording) {
             seg::stop(state, bar, c2h, clock)?;
@@ -95,18 +106,18 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
             total,
             ..Default::default()
         };
-        return Ok(());
+        return Ok(false);
     }
     let Some(r) = run.as_mut() else {
         clock.sleep_us(10000);
-        return Ok(());
+        return Ok(false);
     };
     if r.recording {
         let x = seg::status(bar, r.n);
         lock(out).seg.recorded = x.recorded;
         if !x.complete(r.n) && running {
             clock.sleep_us(10000);
-            return Ok(());
+            return Ok(false);
         }
         let tag = seg::first_trigger(bar);
         seg::stop(state, bar, c2h, clock)?;
@@ -116,7 +127,7 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
             x.recorded, r.n, x.fsm, tag
         );
         lock(out).seg.phase = if r.count == 0 { SegPhase::Done } else { SegPhase::Reading };
-        return Ok(());
+        return Ok(false);
     }
     let rs = seg_read_plan(s, p);
     let fb = oos_hal::dho::seq::frame_bytes(&rs, p);
@@ -126,16 +137,19 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
         if r.deliver && lock(out).queue.len() + cnt as usize > crate::board::QUEUE_MAX {
             // the screen has not taken the last batch yet
             clock.sleep_us(5000);
-            return Ok(());
+            return Ok(false);
         }
-        let st = seg::stamps(state, &rs, p, bar, c2h, clock, r.next, cnt)?;
+        let mut st = Vec::with_capacity(cnt as usize);
+        let stamps = seg::stamps(state, &rs, p, bar, c2h, clock, r.next, cnt, &mut st);
         if r.next == 0 {
             // hardware check 5.3: header words 5..7 against the latch, frame by frame
             for (k, x) in st.iter().take(8).enumerate() {
                 eprintln!("oos-ui hw: segment {} latch {:?} header {:?}", k, x.latch, x.header);
             }
         }
-        let times: Vec<Option<f64>> = st.iter().map(|x| r.tl.push(*x)).collect();
+        // Keep successful timestamps even if a later stamp or the waveform transfer failed.
+        lock(out).seg.times.extend(st.iter().map(|x| r.tl.push(*x)));
+        stamps?;
         let mut frames = Vec::new();
         if r.deliver {
             seg::read(state, &rs, p, bar, c2h, dma, clock, r.next, cnt)?;
@@ -151,7 +165,6 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
         }
         r.next += cnt;
         let mut g = lock(out);
-        g.seg.times.extend(times);
         g.seg.read = r.next;
         if let Some(f) = frames.last() {
             g.frame = f.clone();
@@ -160,7 +173,7 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
         if r.next >= r.count {
             g.seg.phase = SegPhase::Done;
         }
-        return Ok(());
+        return Ok(true);
     }
     // done: single segments on request
     match want {
@@ -171,9 +184,10 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
             *n += 1;
             let f = Frame { stamp, ..decode(&dma.data()[..fb.min(dma.data().len())], &one, p, *n) };
             lock(out).seg.shown = Some((k, f));
+            return Ok(true);
         }
         Some(_) => lock(out).seg.want = None,
         None => clock.sleep_us(10000),
     }
-    Ok(())
+    Ok(false)
 }

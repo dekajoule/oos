@@ -1023,6 +1023,34 @@ scpi :MATH1:EXPRession "\"CH1+CH2\"" -> query: CH1+CH2; errors: none
 scpi :MATH1:EXPRession "\"R1 - R2\"" -> query: R1 - R2; errors: none
 scpi :MATH1:EXPRession "x" -> query: ""; errors: -224,"Illegal parameter value" x
 scpi :MATH1:EXPRession default -> query: ""; errors: none
+scpi :MATH1:FFT:FREQuency:END "" -> query: 9.9E37; errors: -224,"Illegal parameter value"
+scpi :MATH1:FFT:FREQuency:END "-1" -> query: 1.000000E+01; errors: none
+scpi :MATH1:FFT:FREQuency:END "1e12" -> query: 6.250000E+08; errors: none
+scpi :MATH1:FFT:FREQuency:END "1e9" -> query: 6.250000E+08; errors: none
+scpi :MATH1:FFT:FREQuency:END "3000" -> query: 3.000000E+03; errors: none
+scpi :MATH1:FFT:FREQuency:END "x" -> query: 9.9E37; errors: -224,"Illegal parameter value" x
+scpi :MATH1:FFT:FREQuency:END default -> query: 9.9E37; errors: none
+scpi :MATH1:FFT:FREQuency:STARt "" -> query: 9.9E37; errors: -224,"Illegal parameter value"
+scpi :MATH1:FFT:FREQuency:STARt "-1" -> query: 0.000000E+00; errors: none
+scpi :MATH1:FFT:FREQuency:STARt "1e9" -> query: 6.250000E+08; errors: none
+scpi :MATH1:FFT:FREQuency:STARt "500" -> query: 5.000000E+02; errors: none
+scpi :MATH1:FFT:FREQuency:STARt "x" -> query: 9.9E37; errors: -224,"Illegal parameter value" x
+scpi :MATH1:FFT:FREQuency:STARt default -> query: 9.9E37; errors: none
+scpi :MATH1:FFT:HCENter "" -> query: 9.9E37; errors: -224,"Illegal parameter value"
+scpi :MATH1:FFT:HCENter "-1" -> query: 5.000000E+00; errors: none
+scpi :MATH1:FFT:HCENter "100" -> query: 1.000000E+02; errors: none
+scpi :MATH1:FFT:HCENter "1e9" -> query: 6.250000E+08; errors: none
+scpi :MATH1:FFT:HCENter "2e9" -> query: 6.250000E+08; errors: none
+scpi :MATH1:FFT:HCENter "63656.5" -> query: 6.365650E+04; errors: none
+scpi :MATH1:FFT:HCENter "x" -> query: 9.9E37; errors: -224,"Illegal parameter value" x
+scpi :MATH1:FFT:HCENter default -> query: 9.9E37; errors: none
+scpi :MATH1:FFT:HSCale "" -> query: 9.9E37; errors: -224,"Illegal parameter value"
+scpi :MATH1:FFT:HSCale "-1" -> query: 1.000000E+01; errors: none
+scpi :MATH1:FFT:HSCale "1e9" -> query: 6.250000E+08; errors: none
+scpi :MATH1:FFT:HSCale "20000" -> query: 2.000000E+04; errors: none
+scpi :MATH1:FFT:HSCale "5" -> query: 1.000000E+01; errors: none
+scpi :MATH1:FFT:HSCale "x" -> query: 9.9E37; errors: -224,"Illegal parameter value" x
+scpi :MATH1:FFT:HSCale default -> query: 9.9E37; errors: none
 scpi :MATH1:FFT:SCALe "" -> query: 1.000000E+01; errors: -224,"Illegal parameter value"
 scpi :MATH1:FFT:SCALe "-1" -> query: 1.000000E+01; errors: -224,"Illegal parameter value" -1
 scpi :MATH1:FFT:SCALe "1" -> query: 1.000000E+00; errors: none
@@ -3625,6 +3653,35 @@ setup eye_place "Under" -> Under
 setup eye_place "full" -> Full; error: line 2: eye_place: unknown value: full
 setup eye_place "x" -> Full; error: line 2: eye_place: unknown value: x
 setup eye_place default -> Full
+setup fft_center "" -> 0; error: line 2: fft_center: cannot parse float from empty string
+setup fft_center "-1" -> 0
+setup fft_center "-2.25" -> 0
+setup fft_center "-5" -> 0
+setup fft_center "0" -> 0
+setup fft_center "1.5" -> 1.5
+setup fft_center "1e39" -> 625000000
+setup fft_center "1e9" -> 625000000
+setup fft_center "3e38" -> 625000000
+setup fft_center "63656.5" -> 63656.5
+setup fft_center "NaN" -> 0
+setup fft_center "inf" -> 625000000
+setup fft_center "x" -> 0; error: line 2: fft_center: invalid float literal
+setup fft_center default -> 0
+setup fft_span "" -> 0; error: line 2: fft_span: cannot parse float from empty string
+setup fft_span "-1" -> 0
+setup fft_span "-2.25" -> 0
+setup fft_span "0" -> 0
+setup fft_span "1" -> 1; also: fft_center = 0.5
+setup fft_span "1.5" -> 1.5; also: fft_center = 0.75
+setup fft_span "1e12" -> 625000000; also: fft_center = 312500000
+setup fft_span "1e39" -> 625000000; also: fft_center = 312500000
+setup fft_span "1e9" -> 625000000; also: fft_center = 312500000
+setup fft_span "20000" -> 20000; also: fft_center = 10000
+setup fft_span "3e38" -> 625000000; also: fft_center = 312500000
+setup fft_span "NaN" -> 0
+setup fft_span "inf" -> 625000000; also: fft_center = 312500000
+setup fft_span "x" -> 0; error: line 2: fft_span: invalid float literal
+setup fft_span default -> 0
 setup fft_win "" -> Hann; error: "line 2: fft_win: unknown value: "
 setup fft_win "-1" -> Hann; error: line 2: fft_win: unknown value: -1
 setup fft_win "1e9" -> Hann; error: line 2: fft_win: unknown value: 1e9
@@ -3964,6 +4021,19 @@ setup m2.bw "NaN" -> 2000; error: line 2: m2.bw: not a number: NaN
 setup m2.bw "inf" -> 2000; error: line 2: m2.bw: not a number: inf
 setup m2.bw "x" -> 2000; error: line 2: m2.bw: not a number: x
 setup m2.bw default -> 2000
+setup m2.center "" -> 0; error: line 2: m2.center: cannot parse float from empty string
+setup m2.center "-1" -> 0
+setup m2.center "-2.25" -> 0
+setup m2.center "0" -> 0
+setup m2.center "1.5" -> 1.5
+setup m2.center "1e39" -> 625000000
+setup m2.center "1e9" -> 625000000
+setup m2.center "3e38" -> 625000000
+setup m2.center "63656.5" -> 63656.5
+setup m2.center "NaN" -> 0
+setup m2.center "inf" -> 625000000
+setup m2.center "x" -> 0; error: line 2: m2.center: invalid float literal
+setup m2.center default -> 0
 setup m2.fc "" -> 10000; error: "line 2: m2.fc: not a number: "
 setup m2.fc "-1" -> -1
 setup m2.fc "-2.25" -> -2.25
@@ -4056,6 +4126,19 @@ setup m2.scale "56" -> 56
 setup m2.scale "57" -> 3; error: line 2: m2.scale: 57 out of range (< 57)
 setup m2.scale "x" -> 3; error: line 2: m2.scale: not an index: x
 setup m2.scale default -> 3
+setup m2.span "" -> 0; error: line 2: m2.span: cannot parse float from empty string
+setup m2.span "-1" -> 0
+setup m2.span "-2.25" -> 0
+setup m2.span "0" -> 0
+setup m2.span "1.5" -> 1.5; also: m2.center = 0.75
+setup m2.span "1e39" -> 625000000; also: m2.center = 312500000
+setup m2.span "1e9" -> 625000000; also: m2.center = 312500000
+setup m2.span "20000" -> 20000; also: m2.center = 10000
+setup m2.span "3e38" -> 625000000; also: m2.center = 312500000
+setup m2.span "NaN" -> 0
+setup m2.span "inf" -> 625000000; also: m2.center = 312500000
+setup m2.span "x" -> 0; error: line 2: m2.span: invalid float literal
+setup m2.span default -> 0
 setup m2.win "" -> Hann; error: "line 2: m2.win: unknown value: "
 setup m2.win "-1" -> Hann; error: line 2: m2.win: unknown value: -1
 setup m2.win "1e9" -> Hann; error: line 2: m2.win: unknown value: 1e9
@@ -4341,12 +4424,12 @@ setup math_scale "57" -> 3; error: line 2: math_scale: 57 out of range (< 57)
 setup math_scale "x" -> 3; error: line 2: math_scale: not an index: x
 setup math_scale default -> 3
 setup math_sel "" -> 0; error: "line 2: math_sel: not an index: "
-setup math_sel "+1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.win (absent)
+setup math_sel "+1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.win (absent)
 setup math_sel "-1" -> 0; error: line 2: math_sel: not an index: -1
 setup math_sel "0" -> 0
-setup math_sel "1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.win (absent)
+setup math_sel "1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.win (absent)
 setup math_sel "1e9" -> 0; error: line 2: math_sel: not an index: 1e9
-setup math_sel "7" -> 7; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.lin = 1 0, m8.a (absent), m8.b (absent), m8.bw (absent), m8.fc (absent), m8.lin (absent), m8.offset (absent), m8.op (absent), m8.scale (absent), m8.win (absent)
+setup math_sel "7" -> 7; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.lin = 1 0, m8.a (absent), m8.b (absent), m8.bw (absent), m8.center (absent), m8.fc (absent), m8.lin (absent), m8.offset (absent), m8.op (absent), m8.scale (absent), m8.span (absent), m8.win (absent)
 setup math_sel "8" -> 0; error: line 2: math_sel: 8 out of range (< 8)
 setup math_sel "x" -> 0; error: line 2: math_sel: not an index: x
 setup math_sel default -> 0

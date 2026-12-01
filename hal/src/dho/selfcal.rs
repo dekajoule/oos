@@ -154,26 +154,25 @@ pub fn save(r: &Results, rigol_dir: &str) -> Result<Vec<String>, String> {
         let (b, _) = calfile::load_first(n, &[OOS_CAL_DIR, rigol_dir]).ok_or(format!("no valid {}", n))?;
         Ok(calfile::parse(&b).map_err(|e| format!("{}: {:?}", n, e))?.to_vec())
     };
-    let mut out = Vec::new();
+    let mut files = Vec::new();
     let stamp = calfile::now();
     if !r.blocks.is_empty() {
         let p = vertical_payload(&base("cal_vertical.hex")?, &r.blocks);
-        calfile::save(OOS_CAL_DIR, "cal_vertical.hex", &p, stamp).map_err(|e| e.to_string())?;
-        out.push(format!("{}/cal_vertical.hex", OOS_CAL_DIR));
+        files.push(("cal_vertical.hex", p));
     }
     if let Some(adc) = &r.adc {
-        calfile::save(OOS_CAL_DIR, "cal_adc.hex", adc.payload(), stamp).map_err(|e| e.to_string())?;
-        out.push(format!("{}/cal_adc.hex", OOS_CAL_DIR));
+        files.push(("cal_adc.hex", adc.payload().to_vec()));
     }
     if !r.zero.is_empty() {
         let mut p = base("cal_afe_zero.hex")?;
         for (ch, z) in &r.zero {
             p = zero_payload(&p, *ch, z);
         }
-        calfile::save(OOS_CAL_DIR, "cal_afe_zero.hex", &p, stamp).map_err(|e| e.to_string())?;
-        out.push(format!("{}/cal_afe_zero.hex", OOS_CAL_DIR));
+        files.push(("cal_afe_zero.hex", p));
     }
-    Ok(out)
+    let payloads: Vec<_> = files.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
+    calfile::save_all(OOS_CAL_DIR, &payloads, stamp).map_err(|e| e.to_string())?;
+    Ok(files.iter().map(|(name, _)| format!("{OOS_CAL_DIR}/{name}")).collect())
 }
 
 // ---- ADC core gain & offset (self-cal.md 14) -------------------------------------------------------------------
@@ -439,7 +438,7 @@ where
             match *op {
                 Op::Afe { ch, reg, val } => self.afe.write(ch, reg, val),
                 Op::Gear { ch, gear } => {
-                    let _ = self.lines.gear(ch, gear);
+                    crate::dho::gpio::best_effort(self.lines.gear(ch, gear));
                 }
                 Op::Adc(w) => {
                     self.clock.sleep_us(100);

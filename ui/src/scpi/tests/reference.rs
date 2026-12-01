@@ -143,6 +143,7 @@ fn load_and_import_csv_bin_and_wfm() {
             la: None,
             pairs: false,
             peak: false,
+            input: Default::default(),
         };
         crate::store::wave_bin(&rec, &m)
     };
@@ -274,6 +275,7 @@ fn waveform_word_is_little_endian_and_page_metadata_has_the_page_origin() {
     let volts = |code: u16| (code as f64 - 32768.0) * 8.0 / 60000.0;
     ui.commit_waveform_traces(
         vec![crate::store::WaveTrace {
+            envelope: false,
             v: vec![0.0, volts(0x8123) as f32, volts(0x2345) as f32, 0.0],
             dt: 5e-12,
             t0: -2e-9,

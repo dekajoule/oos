@@ -60,7 +60,14 @@ pub const MODE: [Setting; 4] = [
         ty: Ty::Steps(&crate::model::AVERAGES),
         label: "Averages",
         #[cfg(test)]
-        doc: "How many records the Average mode averages.",
+        doc:
+            "How many records the Average mode averages. A Clear, a new time base, delay, zoom, vertical scale, offset \
+              or channel, or another mode (also one chosen in STOP) starts the average over, as a plain mean of the \
+              records up to this count; a new trigger level does not. The measurements and `:WAVeform:DATA?` read the \
+              average of the records' samples, which a new memory depth also starts over. After the count only the \
+              records the screen takes one by one feed it, so after a change of the signal the measurements settle \
+              in about the count divided by the screen's frame rate (estimated: tens of seconds at 1024), later than \
+              the picture.",
         accept: None,
         step: None,
         get: |m, _| Val::U32(m.avg_count),

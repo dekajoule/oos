@@ -139,7 +139,7 @@ impl Ui {
         }
         self.bus_candidate_key(key::FORCE);
         self.m.run = RunState::Run;
-        self.src.force_hw();
+        self.seen.forced |= self.src.force_hw();
         self.toast("Force trigger");
     }
 
@@ -244,6 +244,10 @@ impl Ui {
             return;
         }
         if self.record_key(k) {
+            #[cfg(any(target_os = "linux", test))]
+            if matches!(k, key::RUNSTOP | key::SINGLE) && self.m.run == RunState::Run {
+                self.stop.memory_run = true;
+            }
             return;
         }
         self.bus_candidate_key(k);
@@ -257,6 +261,10 @@ impl Ui {
             key::RUNSTOP => {
                 m.run = if m.run == RunState::Run { RunState::Stop } else { RunState::Run };
                 if m.run == RunState::Run {
+                    #[cfg(any(target_os = "linux", test))]
+                    {
+                        self.stop.memory_run = true;
+                    }
                     m.run_sweep();
                 }
                 if m.run == RunState::Run && (m.n_on() > 0 || m.la_on()) {
@@ -264,6 +272,10 @@ impl Ui {
                 }
             }
             key::SINGLE => {
+                #[cfg(any(target_os = "linux", test))]
+                {
+                    self.stop.memory_run = true;
+                }
                 self.ops.arm_single();
                 m.set_sweep(TrigMode::Single);
                 m.run = RunState::Run;
@@ -1467,6 +1479,62 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::ui::testkit::demo_ui;
+
+    #[test]
+    fn stored_and_sim_panel_arms_request_memory_recovery() {
+        for sim in [false, true] {
+            for k in [key::RUNSTOP, key::SINGLE] {
+                let mut ui = demo_ui();
+                ui.refs[0] = Some(RefWave::test(vec![0.0, 1.0, 0.0], 1e-9, 0.0));
+                ui.offline.on = !sim;
+                ui.offline.slot = 0;
+                ui.session_is_sim = sim;
+                ui.m.sim_slot = 0;
+                ui.memory_hold(true);
+                assert!(ui.record_mode());
+                ui.key(k);
+                assert_eq!(ui.m.run, RunState::Run);
+                assert!(ui.take_memory_run(), "accepted panel arm must request latch recovery");
+                assert!(!ui.take_memory_run());
+            }
+        }
+        let mut ui = demo_ui();
+        ui.offline.on = true;
+        ui.memory_hold(true);
+        ui.key(key::SINGLE);
+        assert_eq!(ui.m.run, RunState::Stop);
+        assert!(!ui.take_memory_run(), "an empty source must not request recovery");
+    }
+
+    #[test]
+    fn scpi_recovery_requests_require_an_accepted_stored_or_sim_arm() {
+        for sim in [false, true] {
+            for loaded in [false, true] {
+                for command in [":RUN", ":SING"] {
+                    let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+                    if loaded {
+                        ui.refs[0] = Some(RefWave::test(vec![0.0, 1.0, 0.0], 1e-9, 0.0));
+                    }
+                    ui.offline.on = !sim;
+                    ui.offline.slot = 0;
+                    ui.session_is_sim = sim;
+                    ui.m.sim_slot = 0;
+                    ui.memory_hold(true);
+                    assert!(ui.record_mode());
+                    crate::ui::testkit::q(&mut scpi, &mut ui, &cv, command);
+                    assert_eq!(ui.m.run == RunState::Run, loaded, "{sim} {loaded} {command}");
+                    assert_eq!(ui.take_memory_run(), loaded, "{sim} {loaded} {command}");
+                    assert!(!ui.take_memory_run());
+                    if !loaded {
+                        assert_eq!(
+                            crate::ui::testkit::toast_text(&ui),
+                            Some("Load a waveform or start a simulation first")
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn wheel(ui: &mut Ui, steps: i32, alt: bool) {
         ui.handle(Ev::Wheel { x: 10, y: 10, steps, ctrl: false, shift: false, alt });

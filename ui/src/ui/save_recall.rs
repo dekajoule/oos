@@ -95,7 +95,9 @@ impl Ui {
         }
     }
 
-    /// From `step`: is a stick mounted (`/bin/oos-usb`); says so when that changes.
+    /// From `step`: is a stick mounted (`/bin/oos-usb`); says so when that changes. Also whether the WLAN and Bluetooth
+    /// sticks are there, for the top bar and their pages; in tests it does nothing, so they never see the computer's
+    /// own.
     pub(super) fn usb_poll(&mut self) {
         if cfg!(test) || self.now < self.stick.next_look {
             return;

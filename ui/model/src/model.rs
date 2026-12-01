@@ -387,6 +387,9 @@ pub struct Model {
     pub spec_margin: f32,
     pub math_offset: f32, // divisions
     pub fft_win: Window,
+    /// the selected math channel's FFT centre and span (Hz, `MathCh::center` and `span`)
+    pub fft_center: f64,
+    pub fft_span: f64,
     /// bandwidth of the math band-pass/band-stop (Hz)
     pub math_bw: f32,
     /// the math channel the fields above edit (0..NMATH); the others are kept in `maths`
@@ -397,6 +400,8 @@ pub struct Model {
     pub dec_sel: usize,
     /// second pane under the plot, index into `ui::tables::PANES` (0 = traces, no pane drawn)
     pub pane: usize,
+    /// Runtime pane visibility, derived by the UI before acquisition policy reads the model; not stored.
+    pub pane_visible: bool,
     /// pane Split returns to after Scope, Full or Four (0 = two stacked traces)
     pub split_pane: usize,
     /// what the measurements measure, drawn on the traces (measlabels.rs)

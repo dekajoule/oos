@@ -86,6 +86,51 @@ pub enum Meas {
     FoldRms,
 }
 
+/// How a record reached the ends of the range its samples can read (clipped): at the top, at the bottom, and every
+/// sample at one end (the trace off the screen).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Clip {
+    pub top: bool,
+    pub bottom: bool,
+    pub all: bool,
+}
+
+impl Clip {
+    /// The clipping of samples between `vmin` and `vmax` in a range of `lo` to `hi` (within `tol` of an end).
+    pub fn of(vmin: f64, vmax: f64, (lo, hi): (f64, f64), tol: f64) -> Clip {
+        let (top, bottom) = (vmax >= hi - tol, vmin <= lo + tol);
+        Clip { top, bottom, all: vmax <= lo + tol || vmin >= hi - tol }
+    }
+
+    /// Whether measurement `m` of the clipped record is no reading of the signal, as the stock firmware answers it
+    /// (9.9E37): Vmax, Vmin, Vpp, Vavg, Vrms and Freq verified on a DHO804 (stock 00.01.05, a sine clipped at the
+    /// top, the bottom, both and off the screen); the others assumed by what they read, in the groups of `clip_reads`.
+    pub fn spoils(self, m: Meas) -> bool {
+        match m.clip_reads() {
+            ClipReads::Top => self.top || self.all,
+            ClipReads::Bottom => self.bottom || self.all,
+            ClipReads::Levels => self.top || self.bottom,
+            ClipReads::Samples => (self.top && self.bottom) || self.all,
+            ClipReads::Crossings => self.all,
+        }
+    }
+}
+
+/// What of a record a measurement reads, for `Clip::spoils`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipReads {
+    /// the top of the signal: a clip at the top spoils it
+    Top,
+    /// the bottom of the signal
+    Bottom,
+    /// both levels, or the references between them (10 %, 50 %, 90 %): a clip at either end spoils it
+    Levels,
+    /// every sample (a mean): one clipped side still gives a number, as on the stock; both sides do not
+    Samples,
+    /// crossings in time: only a trace off the screen, with none, spoils it
+    Crossings,
+}
+
 pub const ALL: [Meas; 60] = [
     Meas::Vmax,
     Meas::Vmin,
@@ -150,6 +195,26 @@ pub const ALL: [Meas; 60] = [
 ];
 
 impl Meas {
+    /// What of a record the measurement reads (`Clip::spoils`).
+    pub fn clip_reads(self) -> ClipReads {
+        use Meas::*;
+        match self {
+            Vmax | Vtop | CycTop | CycMax | TVmax => ClipReads::Top,
+            Vmin | Vbase | CycBase | CycMin | TVmin => ClipReads::Bottom,
+            // Overshoot and Preshoot divide by the amplitude; the widths and duty cycles cross the 50 % level between
+            // top and base, which a clip at either end moves
+            Vpp | Vamp | Vupper | Vmid | Vlower | CycAmp | CycPp | Rise | Fall | PSlew | NSlew | HighTime | LowTime
+            | Overshoot | Preshoot | PWidth | NWidth | PDuty | NDuty | Outside | Pam0 | Pam1 | Pam2 | Pam3 | PamSep => {
+                ClipReads::Levels
+            }
+            Vavg | Vrms | VavgCyc | VrmsCyc | VrmsAc | StdDev | Area | AreaCyc | Median | Mode | LinSlope | LinInt
+            | FoldRms => ClipReads::Samples,
+            Period | Freq | PPulses | NPulses | PEdges | NEdges | Burst | NPeriods | EstUi | Bits | PllUi | UiWtd => {
+                ClipReads::Crossings
+            }
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Meas::Vmax => "Max",
@@ -916,9 +981,18 @@ pub fn delay(a: &Analysis, b: &Analysis, p: Pair) -> f64 {
     eb.iter().map(|&tb| tb - ta).min_by(|x, y| x.abs().total_cmp(&y.abs())).unwrap_or(f64::NAN)
 }
 
-/// Phase of B relative to A in degrees (delay / period of A x 360).
+/// Phase of B relative to A in degrees (delay / period of A x 360), in (-180, 180]. `delay` takes the edge of B
+/// nearest to the first edge of A; when that edge of A lies near the start of the record, the edge of B before it is
+/// not in the record and the one after it is taken, more than half a period away: the same phase read -66 or +294
+/// degrees from one capture to the next (#665).
 pub fn phase(a: &Analysis, b: &Analysis, p: Pair) -> f64 {
-    delay(a, b, p) / a.period() * 360.0
+    let degrees = delay(a, b, p) / a.period() * 360.0;
+    let wrapped = (degrees + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped == -180.0 {
+        180.0
+    } else {
+        wrapped
+    }
 }
 
 fn edge_list(a: &Analysis, rising: bool) -> &[f64] {
@@ -1009,6 +1083,26 @@ pub fn setup_hold_violations_at(clock: &Analysis, data: &Analysis, tsetup: f64, 
 mod tests {
     use super::*;
 
+    /// The stock's answers (DHO804, stock 00.01.05, a 1 kHz sine of 1 V peak-to-peak): which of Pk-pk, Max, Min,
+    /// Mean, RMS and Freq it answered 9.9E37 for, clipped at the top, the bottom, both and off the screen.
+    #[test]
+    fn clipping_spoils_what_the_stock_leaves_out() {
+        let range = (-0.4, 0.4);
+        let cases = [
+            ("fits", (-0.3, 0.3), [false; 6]),
+            ("top", (-0.3, 0.4), [true, true, false, false, false, false]),
+            ("bottom", (-0.4, 0.3), [true, false, true, false, false, false]),
+            ("both", (-0.4, 0.4), [true, true, true, true, true, false]),
+            ("below", (-0.4, -0.4), [true; 6]),
+            ("above", (0.4, 0.4), [true; 6]),
+        ];
+        for (name, (vmin, vmax), want) in cases {
+            let clip = Clip::of(vmin, vmax, range, 1e-6);
+            let got = [Meas::Vpp, Meas::Vmax, Meas::Vmin, Meas::Vavg, Meas::Vrms, Meas::Freq].map(|m| clip.spoils(m));
+            assert_eq!(got, want, "{name}: {clip:?}");
+        }
+    }
+
     /// A crossing of NaN on B: the nearest edge was chosen with `partial_cmp(..).unwrap()`, which panicked; a NaN
     /// distance is now the largest.
     #[test]
@@ -1016,6 +1110,28 @@ mod tests {
         let a = Analysis { valid: true, rises: vec![5e-9], ..Analysis::default() };
         let b = Analysis { valid: true, rises: vec![f64::NAN, 7e-9, 4e-9], ..Analysis::default() };
         assert_eq!(delay(&a, &b, Pair(true, true)), 4e-9 - 5e-9);
+    }
+
+    /// The first rise of A at the start of the record, the rise of B before it outside: B lags A by 66 degrees, and the
+    /// nearest rise of B is the one after, 294 degrees on. The phase is the same in (-180, 180] either way.
+    #[test]
+    fn phase_is_wrapped_to_plus_minus_180_degrees() {
+        // times in periods of 1 s, exact in binary, so the half-period cases sit exactly on the border
+        let rises = |first: f64| (0..5).map(|k| first + k as f64).collect::<Vec<_>>();
+        let first = 0.125;
+        let a = Analysis { valid: true, rises: rises(first), ..Analysis::default() };
+        // B lags A by 66 degrees: its rise before A's first one lies outside the record
+        let b = Analysis { valid: true, rises: rises(first - 66.0 / 360.0 + 1.0), ..Analysis::default() };
+        assert!(delay(&a, &b, Pair(true, true)) > 0.5, "the far edge must be the one taken here");
+        assert!((phase(&a, &b, Pair(true, true)) - -66.0).abs() < 1e-9, "{}", phase(&a, &b, Pair(true, true)));
+        // half a period after and before both read +180, the range's closed end
+        for start in [first + 0.5, first - 0.5] {
+            let half = Analysis { valid: true, rises: rises(start), ..Analysis::default() };
+            assert_eq!(phase(&a, &half, Pair(true, true)), 180.0, "B from {}", start);
+        }
+        // a phase inside the range is left as it is
+        let lead = Analysis { valid: true, rises: rises(first + 0.25), ..Analysis::default() };
+        assert_eq!(phase(&a, &lead, Pair(true, true)), 90.0);
     }
 
     /// A sine as the roll stream of the unit holds it: pair j every `span` samples, the maximum and minimum of the

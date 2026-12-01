@@ -53,6 +53,24 @@ pub(super) fn disarm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     }
 }
 
+/// Arms the successor from its uncapped plan with the latest workers' grant, while the batch just read keeps its
+/// own settings. Both growth and shrinkage follow ADR 0081's rule.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn prearm<P: super::port::Port>(
+    io: super::slow::Io<'_, P::Bus, P::Stream, P::Clock>,
+    next: &Settings,
+    p: &hz::Params,
+    armed: &mut Option<(Settings, u64)>,
+) {
+    let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
+    let mut next = next.clone();
+    admit(&mut next, false);
+    match oos_hal::dho::seq::prearm(state, &next, p, bar, c2h, clock, |_| {}) {
+        Ok(()) => *armed = Some((next, stamp)),
+        Err(e) => super::report(out, format!("prearm: {}", e)),
+    }
+}
+
 /// Batch settings for a configured acquisition: frames per batch (at most ~4 MB per read, the frame ring, 1000 /
 /// ratio) and, for records above 1 M points, what of the record is read for the screen:
 /// - the screen holds most of the record: the whole record through the FPGA compression to ~`LIVE_READ` points;
@@ -110,6 +128,18 @@ pub(super) fn fill_wait_ms(p: &hz::Params) -> u64 {
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn admitted(planned: u32, grant: u32) -> u32 {
     planned.min(grant.max(FRAME0_CHECK_MAX_FRAMES as u32 + 1))
+}
+
+/// Refreshes a long batch's grant from its uncapped plan, except in hardware average. Returns the workers whose
+/// buffers the acquisition waits for. Called for a fresh arm and again just before prearm (ADR 0081).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn admit(b: &mut Settings, average: bool) -> Option<&'static dyn crate::board::pipe::Workers> {
+    let workers = crate::board::pipe::workers()
+        .filter(|x| b.frames as usize > FRAME0_CHECK_MAX_FRAMES && !average && x.accepting());
+    if let Some(x) = workers {
+        b.frames = admitted(b.frames, x.grant(b.frames));
+    }
+    workers
 }
 
 /// Longest wait for the deposit workers before a batch is armed (`wait_for_workers`): a stuck worker must not stop
@@ -277,7 +307,39 @@ pub(super) fn edge_check(f: &Frame, s: &Settings) -> Edge {
                 Edge::Off
             }
         }
+        None if slow_slope(v, f.pre, level, SLOW_EDGE_BAND * hyst, s.slope) => Edge::At,
         None => Edge::Off,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// A slope slower still than `edge_check`'s slow edge: the signal takes more than `SLOW_EDGE_SPAN` samples to cross the
+/// hysteresis band, so no crossing near the trigger point is armed (unit 2026-11-28, #656: a 5 Hz sine 2 Vpp at 0.5
+/// V/div, 12.5 MSa/s at 0.5 ms/div and 31.25 MSa/s at 0.2 ms/div, fired 20 mV below the level and took some 40,000 to
+/// 100,000 samples to come up from the band's lower edge; in Auto every batch held a frame of the auto timeout and this
+/// one, and both were left out). It is at the trigger point when the whole span on both sides stays in the band of the
+/// level (`band`) and the signal moves in the trigger's direction: the mean of the span's last quarter past that of its
+/// first quarter by a fiftieth of the band. The comparator fired, so the signal is near the level; the crossing itself
+/// may lie past the span. A frame of issue #5 has a full step in the span, the other slope moves the other way, and a
+/// flat signal does not move.
+fn slow_slope(v: &[f32], pre: usize, level: f32, band: f32, slope: oos_hal::dho::tpu::Slope) -> bool {
+    use oos_hal::dho::tpu::Slope;
+    let n = SLOW_EDGE_SPAN;
+    if pre < n || pre + n > v.len() {
+        return false;
+    }
+    let span = &v[pre - n..pre + n];
+    if !span.iter().all(|&x| (x - level).abs() <= band) {
+        return false;
+    }
+    let q = n / 2;
+    let mean = |w: &[f32]| w.iter().sum::<f32>() / w.len() as f32;
+    let rise = mean(&span[2 * n - q..]) - mean(&span[..q]);
+    let least = band / 50.0;
+    match slope {
+        Slope::Rising => rise >= least,
+        Slope::Falling => -rise >= least,
+        Slope::Either => rise.abs() >= least,
     }
 }
 

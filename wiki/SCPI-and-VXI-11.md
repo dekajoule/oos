@@ -6,6 +6,9 @@ How to control OOS from a computer: the ways in (raw socket, VXI-11/VISA, MCP), 
 
 The complete reference with every detail is [docs/scpi.md](https://github.com/dekajoule/oos/blob/main/docs/scpi.md); the code is [ui/src/scpi.rs](https://github.com/dekajoule/oos/blob/main/ui/src/scpi.rs) with one file per subsystem in [ui/src/scpi/](https://github.com/dekajoule/oos/tree/main/ui/src/scpi). This page is the guide; where they differ, the code holds.
 
+RUN and Single also release a memory-recovery stop after RSS stabilizes; a refused request shows a toast.
+See [process memory containment](https://github.com/dekajoule/oos/blob/main/docs/memory.md).
+
 ## Contents
 
 - [Ways in](#ways-in)
@@ -43,7 +46,7 @@ All of them end in the same SCPI interpreter, so a command behaves the same whic
 
 **Switching them off:** System > Network > Remote services has a switch for SCPI and one for VXI-11 (and for the web remote, which carries MCP). A switched-off service closes its port at once.
 
-**Who may connect:** the key `net.allow` in `/oos/system.conf` (address prefixes such as `192.168.1.0/24`) lets SCPI and VXI-11 accept only those computers; others are disconnected. Loopback always works. Details: [docs/network.md, section 6](https://github.com/dekajoule/oos/blob/main/docs/network.md#6-firewall-remote-access-and-the-mac-address).
+**Who may connect:** the key `net.allow` in `/oos/system.conf` (address prefixes such as `192.168.1.0/24`) lets SCPI and VXI-11 accept only those computers; others are disconnected. Without a list the scope's firewall lets in this network only (the networks the scope is on and link-local; [[Remote Control]] has how to open it wider). Loopback always works. Details: [docs/network.md, section 6](https://github.com/dekajoule/oos/blob/main/docs/network.md#6-firewall-remote-access-and-the-mac-address).
 
 **Limits:** 8 raw-socket clients and 8 VXI-11 connections (16 links) at once; a line can be up to 4 MiB.
 
@@ -111,7 +114,7 @@ print(scope.query('*IDN?'))
 | `:AUToscale` / `:AUToscale?` | start Auto / `1` while it runs |
 | `:CLEar` | clear persistence and measurement statistics |
 | `:ACQuire:SRATe?` | the sample rate of the ADC (a reference has its own: read its preamble) |
-| `:ACQuire:MDEPth[?]` | memory depth: `AUTO`, `1000`, `1k` ... `125M` as the menu offers |
+| `:ACQuire:MDEPth[?]` | memory depth: `AUTO`, `1000`, `1k` ... `125M` as the menu offers; at most 1M in Average |
 | `:ACQuire:TYPE[?]` | `NORMal\|PEAK\|AVERages\|HRESolution` |
 | `:ACQuire:AVERages[?]` | averaging count, rounded to the powers of two the menu offers |
 | `:ACQuire:AVERages:HARDware[?]` | OOS: averaging in the FPGA, `ON\|OFF` |
@@ -280,7 +283,7 @@ Without SCPI: `http://<scope>:8080/screen.png` (or `.bmp`) gives the same pictur
 | `:MEASure:ITEM? <pair>,<A>,<B>` | a value between two sources (delay, phase, skew, setup/hold) |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | adds the measurement to the strip on screen |
 | `:MEASure:SOURce[?] <A>[,<B>]` | default sources |
-| `:MEASure:CLEar` | removes all measurements and resets statistics |
+| `:MEASure:CLEar [ALL\|ITEM<n>]` | removes all measurements (empty argument or `ALL`), or one numbered row (starting at 1, in strip, pair, then catalog order), and resets statistics |
 | `:MEASure:GATing[?]` | `SCREEN` (what is shown) or `NONE` (the whole record). OOS |
 | `:MEASure:REFS[?]` | `10/90` or `20/80` edge thresholds |
 | `:MEASure:SETup:MIN[?]`, `:MAX[?]` | low/high thresholds in percent |
@@ -301,7 +304,7 @@ Without SCPI: `http://<scope>:8080/screen.png` (or `.bmp`) gives the same pictur
 
 **Pairs:** `RRDELAY`, `FFDELAY`, `RFDELAY`, `FRDELAY`, `RRPHASE`, `FFPHASE`, `RFPHASE`, `FRPHASE`, `RRSKEW`, `FFSKEW`, `RFSKEW`, `FRSKEW`, `SETUP`, `HOLD`, `SETHOLD`, `FSETUP`, `FHOLD`.
 
-Values are in base units, phase in degrees, duty and overshoot in percent. `*OPC?` does not wait for measurements: poll until the value is not `9.9E37`.
+Values are in base units, phase in degrees from -180 to 180, duty and overshoot in percent. `*OPC?` does not wait for measurements: poll until the value is not `9.9E37`.
 
 ```text
 :MEAS:GAT NONE
@@ -346,7 +349,7 @@ These are OOS functions, not stock Rigol commands. Their limits are in [referenc
 
 ## Math, decoders and protocol triggers
 
-**Math** (`<n>` = slot): `:MATH<n>:DISPlay[?]`, `:OPERator[?]`, `:SOURce1[?]`, `:SOURce2[?]`, `:SCALe[?]`, `:OFFSet[?]`, `:EXPRession[?]` (a formula, e.g. `CHAN1 - CHAN2` or `R1 - R2`), `:FFT:SOURce[?]`, `:FFT:WINDow[?]`, `:FFT:SCALe[?]`, `:FILTer:TYPE[?]`, `:FILTer:W1[?]`, `:FILTer:W2[?]`. A Math source can be a channel, a reference or an earlier Math slot.
+**Math** (`<n>` = slot): `:MATH<n>:DISPlay[?]`, `:OPERator[?]`, `:SOURce1[?]`, `:SOURce2[?]`, `:SCALe[?]`, `:OFFSet[?]`, `:EXPRession[?]` (a formula, e.g. `CHAN1 - CHAN2` or `R1 - R2`), `:FFT:SOURce[?]`, `:FFT:WINDow[?]`, `:FFT:SCALe[?]`, `:FFT:HSCale[?]` and `:FFT:HCENter[?]` (span and centre), `:FFT:FREQuency:STARt[?]` and `:END[?]`, `:FILTer:TYPE[?]`, `:FILTer:W1[?]`, `:FILTer:W2[?]`. A Math source can be a channel, a reference or an earlier Math slot.
 
 **Decoders, stock names** (`<n>` = slot): `:BUS<n>:MODE[?]` (protocol), `:DISPlay[?]`, `:FORMat[?] HEX|ASCii`, `:EVENt[?]`, `:THReshold[?]`, `:DATA?` (events as an IEEE block, `BUSY` while decoding), `:BUS<n>:RS232:TX[?]`, `:RX[?]`, `:BAUD[?]`, `:PARity[?]`, `:DBITs[?]`, `:BUS<n>:IIC:SCLK:SOURce[?]`, `:SDA:SOURce[?]`, `:BUS<n>:SPI:SCLK:SOURce[?]`, `:MOSI:SOURce[?]`, `:SS:SOURce[?]`, `:DBITs[?]`.
 
@@ -485,3 +488,6 @@ After configuring, read back the settings and check `:SYST:ERR?`: an OOS value c
 | `*OPC?` never answers | a `:SINGle` without a trigger: `:TFORce`, or a timeout |
 
 Logs: `/tmp/oos-ui.log` on the scope (over SSH). Report problems with the command, the answer and `:SYST:ERR?` in an [issue](https://github.com/dekajoule/oos/issues).
+
+After a process memory (RSS) exit, `:RUN` resumes acquisition once RSS recovers. Setup recall alone cannot release
+the restart latch. See [[Troubleshooting]].

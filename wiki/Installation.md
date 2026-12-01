@@ -74,6 +74,8 @@ What each run writes, and what to do when Storage does not show the stick:
 
 ### After the install
 
+After a process memory (RSS) exit, OOS starts with acquisition stopped until an explicit RUN or Single after memory recovery. See [[Troubleshooting]].
+
 OOS starts once, then the next power-on starts stock again ([how OOS starts](#how-oos-starts)). To start OOS once
 more, tap **System > Start OOS again** on OOS before you switch off, or run the same install from the stock system:
 it writes nothing but the selection. To stay on OOS, set **System > Boot mode** to **Persist** on OOS.
@@ -154,11 +156,18 @@ in a drawer: OOS only ever goes on a second card. The whole process takes about 
    On Linux (untested): `sudo umount /dev/sdX?*` instead of `diskutil`, and `/dev/sdX` instead of `/dev/rdiskM`, here
    and in step 4.
 
+   Use the whole SD card in a reader; see
+   [card target checks](https://github.com/dekajoule/oos/blob/main/docs/boot.md#medium).
+
    The tool refuses cards that do not have the stock layout. If the plan looks right, write it:
 
    ```sh
    sudo python3 boot/card-install.py install /dev/rdiskM --image "$img" --fallback-stock --execute
    ```
+
+   Raw writes check the stock layout and named byte limits; `misc` is left alone. Adding `--arm` selects OOS
+   through its four boot selector bytes, as in step 4, instead of writing a legacy `misc` command. These checked
+   host write paths are not yet verified on hardware.
 
    This saves the current `recovery` partition to `backups/`, writes OOS into `recovery`, reads it back, and copies
    the stock boot image into the empty `backup` partition. That copy is the fallback if the loader refuses OOS.
@@ -190,6 +199,9 @@ tested against a scope's card; the others are common tools that users named.
 - **Verify the backup**, keep the image in two places, and **keep the original card unchanged in a drawer**. It holds
   your factory calibration and licences. From then on you only use the second card (same size or larger; for a
   smaller one see `tools/sdcard-clone.sh fit` in step 2).
+- **A copy of a card that already ran OOS, for another scope**: on the copy, delete `/oos/net/ipv6.secret` (and an
+  `eth.mac` line of `/oos/system.conf` if you set a fixed address), then restart it. A fixed address would otherwise
+  be on both scopes ([docs/network.md](https://github.com/dekajoule/oos/blob/main/docs/network.md#8-ipv6)).
 
 **Windows**
 
@@ -240,6 +252,11 @@ More detail:
 By default OOS is **one-shot**: every start of OOS restores the stock boot, so the **next power-on starts the stock
 system**. This is the safe mode for a new installation.
 
+An update through kexec first installs from its kexec start, then waits for a power cycle into its trial start.
+With `update.warm_restart = on` in `/oos/system.conf`, it restarts warm automatically (off by default until verified
+on hardware). The install start does not run acquisition. A direct install (a package without `trial kexec`,
+`--no-kexec` or `--new-dt`) needs a power-cycle to start its trial. See [[Updates and Going Back]].
+
 To start OOS once more, tap **System > Start OOS again** (right under Boot mode) twice within 5 seconds, then
 power-cycle the scope. A dialog says what it did: `next boot: OOS`, or why it did not select OOS (an update job
 running, no image in `recovery` the loader takes). With Boot mode Persist it is not needed. In an SSH session (first
@@ -262,3 +279,17 @@ card has to come out ([Troubleshooting](https://github.com/dekajoule/oos/wiki/Tr
 Switch the scope off at the mains and wait 30 seconds between two starts of OOS.
 
 Going back to stock, for one start or for good: [[Updates and Going Back]].
+
+Updates to a capable new image stage its signed candidate in the rollback slot before the kexec test. Recovery
+stays intact until that image starts. This replaces any older rollback image; the installed, confirmed image
+becomes rollback after the test succeeds. With a trial pending, the update carries the whole package instead.
+A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning.
+Staged installs are host-tested only and still need unit validation.
+The transaction and interruption rules are in
+[the update reference](https://github.com/dekajoule/oos/blob/main/docs/update.md#staged-handoff).
+
+An updater running with an older board script can select direct installation when safe kexec teardown is
+unavailable. Wait for installation to finish, then power-cycle as instructed. See [[Updates-and-Going-Back]].
+
+For the automatic startup save interval and how to keep recent edits when switching off, see
+[[Updates and Going Back]].

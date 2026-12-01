@@ -2,18 +2,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Who may control the scope over the network: `net.allow` in `/oos/system.conf`, with the image default from
-//! `/etc/oos/system.conf` (docs/network.md 6). A list of address prefixes, `192.0.2.0/24 fd00::/8`. Empty or
-//! absent: everyone, as before. rcS builds the firewall from the same key (`oos-firewall`); this list is the second
-//! line behind it, for what can change the scope: `POST /update`, `/mcp`, SCPI, VXI-11 and HiSLIP. The scope itself
-//! (loopback) is always allowed, and so is the computer on the rear USB port while the network over the cable is up
-//! (`gadget::on_usb_link`, ADR 0079). `onlink6` stands for the IPv6 prefixes on the link (from the router's advertisements,
-//! `net6::PREFIX_FILE`), which change with the provider.
+//! `/etc/oos/system.conf` (docs/network.md 6). A list of address prefixes, `192.0.2.0/24 fd00::/8`. This check is the
+//! second line behind the firewall, which rcS builds from the same key (`oos-firewall`), for what can change the scope:
+//! `POST /update`, `/mcp`, SCPI, VXI-11 and HiSLIP; it holds when the firewall failed to load, and on a computer
+//! (`--serve`), which has none. Empty or absent: this network only, as the firewall: link-local (169.254.0.0/16,
+//! fe80::/10) and the prefixes on the link. IPv4: the networks of the addresses of the interfaces that are up
+//! (`mdns::ipv4_networks`), /16 or longer, or inside 10.0.0.0/8 or 172.16.0.0/12 with at least that length
+//! (`on_link4`); IPv6: those of `onlink6`. The scope itself (loopback) is always allowed, and so is the computer on the
+//! rear USB port while the network over the cable is up (`gadget::on_usb_link`, ADR 0079). `onlink6` stands for the
+//! IPv6 prefixes on the link (from the router's advertisements, `net6::PREFIX_FILE`), which change with the provider.
+//! Both are read at each check that needs them, so they follow the network without a cache.
 //!
 //! The servers hold one list (`Shared`) that Remote services > Allowed sets after it saved a change (ui/remote.rs):
 //! every check takes the list of that moment, and each server closes the connections it holds from an address the new
 //! list leaves out.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -71,29 +75,47 @@ impl Acl {
         (acl, bad)
     }
 
-    /// No list: everyone is allowed.
-    pub fn is_open(&self) -> bool {
+    /// No list: this network only.
+    pub fn is_empty(&self) -> bool {
         self.nets.is_empty() && !self.onlink6
     }
 
     pub fn permits(&self, ip: IpAddr) -> bool {
-        self.permits_with(ip, crate::net6::onlink) || crate::gadget::on_usb_link(ip)
+        self.permits_with(ip, crate::mdns::ipv4_networks, crate::net6::onlink) || crate::gadget::on_usb_link(ip)
     }
 
-    /// `permits` with the prefixes on the link from `onlink` (asked only when `onlink6` is in the list and the address
-    /// is IPv6).
-    pub fn permits_with(&self, ip: IpAddr, onlink: impl FnOnce() -> Vec<(std::net::Ipv6Addr, u8)>) -> bool {
+    /// `permits` with the IPv4 addresses and netmasks of the interfaces from `ifs` (asked only without a list, for an
+    /// IPv4 address that is not link-local) and the IPv6 prefixes on the link from `onlink6` (asked only without a list
+    /// or with `onlink6` in it, for an IPv6 address).
+    pub fn permits_with(
+        &self,
+        ip: IpAddr,
+        ifs: impl FnOnce() -> Vec<(Ipv4Addr, Ipv4Addr)>,
+        onlink6: impl FnOnce() -> Vec<(Ipv6Addr, u8)>,
+    ) -> bool {
         let ip = match ip {
             IpAddr::V6(a) => a.to_ipv4_mapped().map_or(ip, IpAddr::V4),
             v4 => v4,
         };
-        if self.is_open()
-            || ip.is_loopback()
-            || self.nets.iter().any(|&(net, n)| net.is_ipv4() == ip.is_ipv4() && masked(ip, n) == net)
-        {
+        if ip.is_loopback() || self.nets.iter().any(|&(net, n)| net.is_ipv4() == ip.is_ipv4() && masked(ip, n) == net) {
             return true;
         }
-        self.onlink6 && ip.is_ipv6() && onlink().into_iter().any(|(net, n)| masked(ip, n) == masked(IpAddr::V6(net), n))
+        let this_network = self.is_empty();
+        match ip {
+            IpAddr::V4(a) => {
+                this_network
+                    && (a.is_link_local()
+                        || ifs()
+                            .into_iter()
+                            .filter_map(|(x, m)| network(x, m))
+                            .any(|(net, n)| on_link4(net, n) && masked(ip, n) == IpAddr::V4(net)))
+            }
+            IpAddr::V6(a) => {
+                (this_network && a.segments()[0] & 0xffc0 == 0xfe80)
+                    || ((this_network || self.onlink6)
+                        && onlink6().into_iter().any(|(net, n)| masked(ip, n) == masked(IpAddr::V6(net), n)))
+            }
+        }
     }
 
     /// From the image default and the settings file (the file wins, also with an empty value). A list that names
@@ -107,7 +129,7 @@ impl Acl {
     /// The value of `net.allow` in force (the settings' line or the image default), as `from_texts` takes it.
     pub fn from_value(v: &str) -> (Acl, Vec<String>) {
         let (mut acl, bad) = Acl::parse(v);
-        if acl.is_open() && !bad.is_empty() {
+        if acl.is_empty() && !bad.is_empty() {
             acl.nets.push((std::net::Ipv6Addr::LOCALHOST.into(), 128));
         }
         (acl, bad)
@@ -125,11 +147,10 @@ impl Acl {
         acl
     }
 
-    /// The list in the log, when there is one.
+    /// The list in the log.
     pub fn log(&self) {
-        if !self.is_open() {
-            eprintln!("oos-ui: update, MCP, SCPI, VXI-11 and HiSLIP only from {}", self);
-        }
+        let from = if self.is_empty() { "this network (no net.allow)".to_string() } else { self.to_string() };
+        eprintln!("oos-ui: update, MCP, SCPI, VXI-11 and HiSLIP only from {}", from);
     }
 }
 
@@ -204,12 +225,25 @@ pub fn canonical(s: &str) -> Result<String, String> {
 /// The network of the scope's IPv4 address `a` with its netmask, `192.168.1.0/24`: what Allowed offers. None for a
 /// mask that is no prefix or is empty (that would be everyone) and for loopback or no address.
 pub fn lan_of(a: Ipv4Addr, mask: Ipv4Addr) -> Option<String> {
+    network(a, mask).map(|(net, n)| format!("{}/{}", net, n))
+}
+
+/// `lan_of` as an address and a length.
+fn network(a: Ipv4Addr, mask: Ipv4Addr) -> Option<(Ipv4Addr, u8)> {
     let m = u32::from(mask);
     let n = m.leading_ones();
     if n == 0 || m.count_ones() != n || a.is_loopback() || a.is_unspecified() {
         return None;
     }
-    Some(format!("{}/{}", masked(IpAddr::V4(a), n as u8), n))
+    Some((Ipv4Addr::from(u32::from(a) & m), n as u8))
+}
+
+/// Whether an IPv4 network on the link counts for an empty list, by the rule of `oos-firewall`: /16 or longer, or
+/// inside 10.0.0.0/8 or 172.16.0.0/12 with at least that length, so a DHCP server that hands out a huge netmask does
+/// not open the scope to the internet.
+fn on_link4(net: Ipv4Addr, n: u8) -> bool {
+    let [a, b, ..] = net.octets();
+    n >= 16 || (a == 10 && n >= 8) || (a == 172 && (16..=31).contains(&b) && n >= 12)
 }
 
 /// The networks Allowed offers, from every IPv4 address of the scope with its netmask (`lan_of`), each once: the
@@ -255,6 +289,9 @@ mod tests {
         assert!(!a.permits(ip("192.168.78.1")) && !a.permits(ip("192.168.177.64")));
         assert!(a.permits(ip("10.1.2.3")) && !a.permits(ip("10.1.2.4")));
         assert!(a.permits(ip("fd12::1")) && !a.permits(ip("fe80::1")));
+        // a list keeps its meaning: link-local only when it names it, and the interfaces are never asked
+        assert!(!a.permits(ip("169.254.1.1")));
+        assert!(!a.permits_with(ip("192.168.1.9"), || panic!("asked"), || panic!("asked")));
         // loopback, also as an IPv4-mapped address of a dual-stack socket
         assert!(a.permits(ip("127.0.0.1")) && a.permits(ip("::1")));
         assert!(a.permits(ip("::ffff:192.0.2.5")) && !a.permits(ip("::ffff:8.8.8.8")));
@@ -268,28 +305,64 @@ mod tests {
     #[test]
     fn prefixes_on_the_link() {
         let (a, bad) = Acl::parse("192.0.2.0/24 fe80::/10 onlink6");
-        assert!(bad.is_empty() && !a.is_open(), "{:?}", bad);
+        assert!(bad.is_empty() && !a.is_empty(), "{:?}", bad);
         assert_eq!(a.to_string(), "192.0.2.0/24 fe80::/10 onlink6");
         let link = || crate::net6::parse_prefixes("2001:db8:5:7::/64 fd12:3456::/48");
-        assert!(a.permits_with(ip("2001:db8:5:7::abcd"), link) && a.permits_with(ip("fd12:3456:0:9::1"), link));
-        assert!(!a.permits_with(ip("2001:db8:5:8::1"), link) && !a.permits_with(ip("2a00:1450::1"), link));
-        assert!(a.permits_with(ip("fe80::1"), link) && a.permits_with(ip("::ffff:192.0.2.3"), link));
-        assert!(!a.permits_with(ip("::ffff:8.8.8.8"), link));
+        // a list never asks for the IPv4 interfaces
+        let p = |s: &str| a.permits_with(ip(s), || panic!("asked"), link);
+        assert!(p("2001:db8:5:7::abcd") && p("fd12:3456:0:9::1"));
+        assert!(!p("2001:db8:5:8::1") && !p("2a00:1450::1"));
+        assert!(p("fe80::1") && p("::ffff:192.0.2.3"));
+        assert!(!p("::ffff:8.8.8.8"));
         // no prefixes yet (or no router): only the fixed list
-        assert!(!a.permits_with(ip("2001:db8:5:7::abcd"), Vec::new) && a.permits_with(ip("fe80::1"), Vec::new));
+        let none = |s: &str| a.permits_with(ip(s), || panic!("asked"), Vec::new);
+        assert!(!none("2001:db8:5:7::abcd") && none("fe80::1"));
         // IPv4 never asks for the prefixes
-        assert!(!a.permits_with(ip("10.0.0.1"), || panic!("asked")));
+        assert!(!a.permits_with(ip("10.0.0.1"), || panic!("asked"), || panic!("asked")));
         // onlink6 alone closes what is not on the link
         let (a, _) = Acl::parse("onlink6");
-        assert!(!a.is_open() && !a.permits_with(ip("192.0.2.3"), link) && a.permits_with(ip("2001:db8:5:7::1"), link));
+        let p = |s: &str| a.permits_with(ip(s), || panic!("asked"), link);
+        assert!(!a.is_empty() && !p("192.0.2.3") && p("2001:db8:5:7::1") && !p("fe80::1"));
     }
 
+    // Break it catches: an empty list that lets every address in (the services that change the scope open to the
+    // internet when the firewall failed to load), or one that takes a huge netmask from a rogue DHCP server
     #[test]
-    fn empty_is_open() {
+    fn empty_is_this_network() {
         let a = Acl::default();
-        assert!(a.is_open() && a.permits(ip("8.8.8.8")));
+        let v4 = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        // the interfaces: a LAN, the link-local address, 10/8 and a /12 of 172.16/12, and what a rogue DHCP server may
+        // hand out: a public /8, 10.0.0.0/7, 172.32.0.0/12 (not private) and a mask that is no prefix
+        let ifs = || {
+            vec![
+                (v4("192.168.1.148"), v4("255.255.255.0")),
+                (v4("169.254.7.9"), v4("255.255.0.0")),
+                (v4("10.20.0.51"), v4("255.0.0.0")),
+                (v4("172.16.0.9"), v4("255.240.0.0")),
+                (v4("1.2.3.4"), v4("255.0.0.0")),
+                (v4("10.0.0.9"), v4("254.0.0.0")),
+                (v4("172.32.0.1"), v4("255.240.0.0")),
+                (v4("198.51.100.1"), v4("255.0.255.0")),
+            ]
+        };
+        let link6 = || crate::net6::parse_prefixes("2001:db8:5:7::/64");
+        let p = |s: &str| a.permits_with(ip(s), ifs, link6);
+        assert!(p("127.0.0.1") && p("::1") && p("::ffff:127.0.0.1"), "loopback");
+        assert!(p("169.254.200.1") && p("fe80::1234") && p("febf::1"), "link-local");
+        assert!(p("192.168.1.20") && p("::ffff:192.168.1.20") && !p("192.168.50.1"), "the LAN");
+        assert!(p("10.9.9.9") && p("172.16.0.9"), "a private range from its own length");
+        assert!(!p("1.9.9.9") && !p("::ffff:1.9.9.9") && !p("11.0.0.1") && !p("172.32.5.5"), "a huge netmask");
+        assert!(!p("198.51.100.7") && !p("8.8.8.8") && !p("203.0.113.5"), "the internet");
+        assert!(p("2001:db8:5:7::abcd") && !p("2001:db8:5:8::1") && !p("2a00:1450::1") && !p("fec0::1"), "IPv6");
+        // no network yet (or a computer without the firewall's file): loopback and link-local only
+        let bare = |s: &str| a.permits_with(ip(s), Vec::new, Vec::new);
+        assert!(bare("127.0.0.1") && bare("169.254.1.1") && bare("fe80::1"));
+        assert!(!bare("192.168.1.20") && !bare("2001:db8:5:7::abcd"));
+        // loopback and link-local never ask for the interfaces or the prefixes
+        let asked = |s: &str| a.permits_with(ip(s), || panic!("asked"), || panic!("asked"));
+        assert!(asked("127.0.0.1") && asked("::1") && asked("169.254.1.1") && asked("fe80::1"));
         let (a, bad) = Acl::from_texts(None, None);
-        assert!(a.is_open() && bad.is_empty());
+        assert!(a.is_empty() && bad.is_empty());
     }
 
     #[test]
@@ -300,7 +373,7 @@ mod tests {
         // nothing usable: closed except for loopback, never open by mistake
         let (a, bad) = Acl::from_texts(Some("net.allow = 192.0.2.0/99\n"), None);
         assert_eq!(bad.len(), 1);
-        assert!(!a.is_open() && !a.permits(ip("192.0.2.1")) && a.permits(ip("127.0.0.1")));
+        assert!(!a.is_empty() && !a.permits(ip("192.0.2.1")) && a.permits(ip("127.0.0.1")));
     }
 
     #[test]
@@ -312,7 +385,7 @@ mod tests {
         assert!(!a.permits(ip("192.0.2.9")) && a.permits(ip("192.168.1.9")));
         // an empty value in the settings switches the image default off
         let (a, _) = Acl::from_texts(Some(image), Some("net.allow =\n"));
-        assert!(a.is_open());
+        assert!(a.is_empty());
     }
 
     // Break it catches: an entry from the screen stored with a word the firewall leaves out (a list of which nothing
@@ -350,7 +423,8 @@ mod tests {
         let a = Shared::default();
         let b = a.clone();
         let (mut seen_a, mut seen_b) = (0, 0);
-        assert!(!a.changed(&mut seen_a) && b.permits(ip("198.51.100.7")), "open, as without net.allow");
+        assert!(!a.changed(&mut seen_a) && !b.permits(ip("198.51.100.7")), "this network, as without net.allow");
+        assert!(b.permits(ip("169.254.3.3")));
         a.set(Acl::parse("192.0.2.0/24").0);
         assert!(!b.permits(ip("198.51.100.7")) && b.permits(ip("192.0.2.7")) && b.permits(ip("127.0.0.1")));
         assert!(b.changed(&mut seen_b) && !b.changed(&mut seen_b), "once per change");
@@ -359,7 +433,7 @@ mod tests {
         assert!(b.permits_peer(peer("192.0.2.1")) && !b.permits_peer(peer("198.51.100.7")));
         assert!(!b.permits_peer(Err(std::io::ErrorKind::NotConnected.into())), "no address: refused");
         a.set(Acl::from_value("").0);
-        assert!(b.changed(&mut seen_b) && b.permits_peer(peer("198.51.100.7")));
+        assert!(b.changed(&mut seen_b) && b.permits_peer(peer("169.254.3.3")) && !b.permits_peer(peer("198.51.100.7")));
     }
 
     #[test]

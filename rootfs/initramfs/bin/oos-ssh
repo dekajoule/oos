@@ -90,9 +90,10 @@ start() {
 	"$bin/nft" list table inet oos_fw > /dev/null 2>&1 || { state "off: firewall not loaded"; return 1; }
 	prepare || { state "off: failed, see /tmp/oos-ssh.log"; return 1; }
 	# `net.ipv6 = off` (the default): IPv4 only, as the web remote, SCPI and VXI-11 (docs/network.md 8); a bare
-	# `-p 22` binds the IPv6 wildcard as well, and only the firewall stood between it and the network (#330)
+	# `-p 22` binds the IPv6 wildcard as well, and only the firewall stood between it and the network (#330). Only
+	# `on` is on, as for rcS and oos-ui, which switch IPv6 on the interfaces off for any other value
 	case "$(conf net.ipv6 off)" in
-	on|true|1) port=22;;
+	on) port=22;;
 	*) port=0.0.0.0:22;;
 	esac
 	set -- -F -E -p "$port" -P $pidfile -D "$dir" -r "$dir/dropbear_ed25519_host_key" -r "$dir/dropbear_ecdsa_host_key"

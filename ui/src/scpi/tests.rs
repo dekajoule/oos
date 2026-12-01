@@ -266,8 +266,8 @@ fn net_allow_follows_a_change_without_a_restart() {
     let (mut s, mut ui, cv) = session();
     let acl = crate::netacl::Shared::default();
     s.acl = acl.clone();
-    // the test's connections come from 198.51.100.7
-    acl.peers_as(Some("198.51.100.7".parse().unwrap()));
+    // the test's connections come from 169.254.7.7: link-local, this network without a list
+    acl.peers_as(Some("169.254.7.7".parse().unwrap()));
     let port = s.port().unwrap();
     // what the client reads until it has a line (Some) or the server closed it (None)
     let mut read = |s: &mut Scpi, c: &mut TcpStream| -> Option<String> {
@@ -290,7 +290,7 @@ fn net_allow_follows_a_change_without_a_restart() {
     };
     let mut held = TcpStream::connect(("127.0.0.1", port)).unwrap();
     held.write_all(b"*IDN?\n").unwrap();
-    assert!(read(&mut s, &mut held).is_some_and(|a| a.starts_with("OOS,")), "no list: everyone");
+    assert!(read(&mut s, &mut held).is_some_and(|a| a.starts_with("OOS,")), "no list: this network");
     // a list without the client: the connection held is closed, a new one refused
     acl.set(crate::netacl::Acl::parse("192.0.2.0/24").0);
     assert_eq!(read(&mut s, &mut held), None, "the connection held is closed");
@@ -298,7 +298,7 @@ fn net_allow_follows_a_change_without_a_restart() {
     assert_eq!(read(&mut s, &mut new), None, "a new connection is refused");
     assert!(s.clients.is_empty());
     // a list with it: in again, without a restart
-    acl.set(crate::netacl::Acl::parse("192.0.2.0/24 198.51.100.0/24").0);
+    acl.set(crate::netacl::Acl::parse("192.0.2.0/24 169.254.0.0/16").0);
     let mut again = TcpStream::connect(("127.0.0.1", port)).unwrap();
     again.write_all(b"*IDN?\n").unwrap();
     assert!(read(&mut s, &mut again).is_some_and(|a| a.starts_with("OOS,")), "inside the new list");
@@ -529,7 +529,13 @@ fn integration_reference_source_switch_interrupts_old_fence_and_new_single_accep
     for slot in 0..2 {
         let values = (0..4000).map(|i| if slot == 0 || i % 40 < 20 { -0.5 } else { 0.5 }).collect();
         ui.commit_waveform_traces_at(
-            vec![crate::store::WaveTrace { v: values, dt: 1e-9, t0: 2e-6, label: format!("R{}", slot + 1) }],
+            vec![crate::store::WaveTrace {
+                envelope: false,
+                v: values,
+                dt: 1e-9,
+                t0: 2e-6,
+                label: format!("R{}", slot + 1),
+            }],
             "source-change",
             slot,
         )
@@ -873,19 +879,22 @@ fn a_client_that_reads_nothing_does_not_hold_the_frame_loop() {
     assert_eq!(&answer[..n], b"0\n");
     let reader = std::thread::spawn(move || {
         let mut got = Vec::new();
+        let mut replies = 0;
         slow.set_read_timeout(Some(HANG)).unwrap();
         let mut b = vec![0u8; 1 << 16];
-        while got.iter().filter(|&&c| c == b'\n').count() < 40 {
+        while replies < 40 {
             let k = slow.read(&mut b).expect("the replies keep coming");
             assert!(k > 0, "closed before all replies were there");
+            replies += b[..k].iter().filter(|&&c| c == b'\n').count();
             got.extend_from_slice(&b[..k]);
         }
         got
     });
     let t = std::time::Instant::now();
     while !reader.is_finished() {
-        assert!(t.elapsed() < HANG);
+        assert!(t.elapsed() < HANG, "the slow reader never received all replies");
         s.poll(&mut ui, &cv);
+        std::thread::yield_now();
     }
     let got = reader.join().unwrap();
     let lines: Vec<&[u8]> = got.split(|&c| c == b'\n').filter(|l| !l.is_empty()).collect();

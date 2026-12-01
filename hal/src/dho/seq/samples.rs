@@ -159,6 +159,6 @@ pub fn volts(w: &[u16], scale: f64, offset: f64) -> Vec<f32> {
 
 /// Volts of one read-out word (`volts`).
 #[inline]
-fn volt(x: u16, scale: f64, offset: f64) -> f32 {
+pub fn volt(x: u16, scale: f64, offset: f64) -> f32 {
     ((x as f64 - readout::MID) / readout::CODES_PER_DIV * scale - offset) as f32
 }

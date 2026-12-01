@@ -52,16 +52,32 @@ outlet goes into `local/bench.conf` as `OOS_POWER=shelly:HOST`, `tasmota:HOST` o
 `OOS_SCOPE`, with the same SSH key and port as `tools/device-deploy.sh`. Before it cuts the power, the tool takes the
 scope's update lock over SSH and holds it during the cut, so no update can begin to write. It refuses when an
 `oos-update` runs, when the lock is taken, and when the scope does not answer. An install started by kexec has no SSH
-and must not lose power. `--force` only cuts a scope that does not answer at all. The tool is not yet verified on
-hardware.
+and must not lose power. `--force` only cuts a scope that does not answer at all. The lock is taken with busybox's
+`flock` on the scope (ADR 0092), which images up to 0.2.3 and builds of the tree before it do not have: against those
+the tool refuses every cut ("the update lock of the scope is taken, or flock is missing there"). With it, taking the
+lock, the call of the outlet's `off` while it is held, and the refusal when another session holds it ran on the unit
+(2026-11-29, with a stand-in outlet that switched nothing). A real outlet is not yet verified on hardware. The
+lock lasts as long as the tool: its end closes the SSH session, and the scope lets the lock go at once, also when no
+cut followed.
+
+Without an outlet, `OOS_POWER=mcu` power-cycles the scope through its own Restart (ADR 0093): under the update lock, the
+card brought to a clean state, then the restart frame to the front-panel MCU, which cuts the power and starts the
+scope again ([board.md](protocols/board.md) 8.3: a real power cut, verified on the unit). Only `cycle` and `status`
+work with it; it needs a scope that answers, of the board family `dho`. `--until-started` (with `on` or `cycle`)
+waits until the scope has started and its start-up watcher has ended, prints when it went down, came up and was
+done and what `oos-update` and the start-up said, and judges the start: exit 3 for a trial that failed or was rolled
+back, a start that was not clean or a start-up that aborted, so a run on the restored older build is not taken for
+the new one; `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle
+--until-started` took 38 s, down at once, up after 8 s, done after 29 s; a trial start made with the same restart by
+hand (the dialog through the web page) was confirmed.
 
 A run of the boot class with it:
 
 1. Dry run: `oos-update install FILE`.
 2. Install: `oos-update install FILE --execute`.
-3. Cold start: `tools/bench-power.sh cycle`.
-4. Wait until the start-up watcher confirms the start (`oos-update status`).
-5. Check: `tools/device-test.py --tier a0`.
+3. Cold start, and wait until the start-up watcher has judged it: `tools/bench-power.sh cycle --until-started`
+   (exit 0 with "confirmed (trial passed)" in its output; `oos-update status` says the same).
+4. Check: `tools/device-test.py --tier a0`.
 
 The pull request says which commit ran, and that it ran from power off.
 

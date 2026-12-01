@@ -15,6 +15,7 @@ const MAX_POINTS: usize = 32_000_000;
 const MAX_CONV_TERMS: usize = 16_000_000;
 
 pub(super) struct Signal {
+    pub input: crate::wave::SampleKind,
     pub t0: f64,
     pub dt: f64,
     pub v: Arc<Vec<f32>>,
@@ -73,6 +74,12 @@ fn open_worker() -> Worker<Job, Answer> {
     .expect("start bounded math worker")
 }
 
+/// The native frame a math channel takes the record's channel from: not min/max pairs, and not under a HiRes record,
+/// whose averaged points are what the record represents (the frame holds the samples before the average).
+fn math_raw(r: &crate::wave::Record) -> Option<&crate::wave::Raw> {
+    r.raw.as_ref().filter(|x| !x.frame.envelope && r.input != crate::wave::SampleKind::HiRes)
+}
+
 /// Sample only within the source's physical record. Never extrapolate a rail.
 fn sample(w: &Signal, time: f64) -> f32 {
     let x = (time - w.t0) / w.dt;
@@ -118,6 +125,13 @@ fn compute_job(job: &Job) -> Result<Signal, &'static str> {
         .map(|(id, w)| (*id, (0..n).map(|i| sample(w, start + i as f64 * dt)).collect::<Vec<_>>()))
         .collect();
     let c = job.config;
+    let input = job
+        .inputs
+        .iter()
+        .map(|(_, w)| w.input)
+        .find(|k| k.timing_problem().is_some())
+        .or_else(|| job.inputs.iter().map(|(_, w)| w.input).find(|k| *k != crate::wave::SampleKind::Raw))
+        .unwrap_or_default();
     let v = if c.op == MathOp::Expr {
         let e = parse_expr(&job.expr).map_err(|_| "Invalid formula")?;
         let mut sources = vec![&[][..]; MATH_SOURCES];
@@ -128,8 +142,15 @@ fn compute_job(job: &Job) -> Result<Signal, &'static str> {
     } else {
         let a = &aligned[0].1;
         if c.op == MathOp::Fft {
+            if let Some(reason) = input.timing_problem() {
+                return Err(reason);
+            }
+            if oos_dsp::math::finite_span(a).is_none() {
+                return Err("FFT needs a record without missing samples");
+            }
             let (df, spectrum) = oos_dsp::math::spectrum(a, dt, c.win);
             return Ok(Signal {
+                input: crate::wave::SampleKind::Raw,
                 t0: 0.0,
                 dt: df,
                 v: Arc::new(spectrum.iter().map(|&v| oos_dsp::math::dbv(v) as f32).collect()),
@@ -144,7 +165,7 @@ fn compute_job(job: &Job) -> Result<Signal, &'static str> {
         }
         v
     };
-    Ok(Signal { t0: start, dt, v: Arc::new(v) })
+    Ok(Signal { input, t0: start, dt, v: Arc::new(v) })
 }
 
 impl Ui {
@@ -253,7 +274,10 @@ impl Ui {
             }
             if id < NCH {
                 let r = self.last[0].as_ref().ok_or("No acquired record")?;
-                if let Some(raw) = r.raw.as_ref().filter(|r| !r.frame.envelope) {
+                r.input.hash(&mut h);
+                r.peak.hash(&mut h);
+                r.pairs.hash(&mut h);
+                if let Some(raw) = math_raw(r) {
                     let v = &raw.frame.ch[id];
                     if v.is_empty() {
                         return Err("Source has no data");
@@ -284,6 +308,7 @@ impl Ui {
                 self.math_key(other)?.hash(&mut h);
             } else {
                 let r = self.refs.get(id - MATH_REF_BASE).and_then(Option::as_ref).ok_or("Reference is empty")?;
+                r.input.hash(&mut h);
                 if r.v.is_empty() {
                     return Err("Reference is empty");
                 }
@@ -304,14 +329,16 @@ impl Ui {
     pub(super) fn math_source_record(&self, id: usize, below: usize) -> Option<Arc<Signal>> {
         if id < NCH {
             let r = self.last[0].as_ref()?;
-            if let Some(raw) = r.raw.as_ref().filter(|r| !r.frame.envelope) {
+            if let Some(raw) = math_raw(r) {
                 return Some(Arc::new(Signal {
+                    input: if r.peak { crate::wave::SampleKind::Peak } else { r.input },
                     t0: self.source_time_origin(WaveId::Ch(id), raw.t0 - raw.i0 as f64 * raw.frame.dt),
                     dt: raw.frame.dt,
                     v: Arc::new(raw.frame.ch[id].clone()),
                 }));
             }
             return Some(Arc::new(Signal {
+                input: self.wave_input(r, WaveId::Ch(id)),
                 t0: self.source_time_origin(WaveId::Ch(id), r.t0),
                 dt: r.dt,
                 v: Arc::new(r.ch[id].clone()),
@@ -322,10 +349,21 @@ impl Ui {
         }
         let r = self.refs.get(id - MATH_REF_BASE)?.as_ref()?;
         Some(Arc::new(Signal {
+            input: r.input,
             t0: self.source_time_origin(WaveId::Ref(id - MATH_REF_BASE), r.t0),
             dt: r.dt,
             v: Arc::clone(&r.v),
         }))
+    }
+
+    /// The top of the spectrum math channel `k` shows with the whole band (half its record's sample rate), when the
+    /// channel is an FFT with a record.
+    pub(crate) fn math_fft_nyquist(&self, k: usize) -> Option<f64> {
+        if self.m.math_ch(k).op != MathOp::Fft {
+            return None;
+        }
+        let w = self.math_record(k).ok().flatten()?;
+        (w.v.len() > 1).then(|| w.dt * (w.v.len() - 1) as f64)
     }
 
     pub(super) fn math_record(&self, k: usize) -> Result<Option<Arc<Signal>>, &'static str> {
@@ -493,5 +531,66 @@ mod tests {
         };
         assert_eq!(value.v.len(), BACKGROUND + 1);
         assert!(value.v.iter().all(|&v| v == 7.0));
+    }
+    // Break it catches: a math channel over a HiRes record that takes the samples before the average from the
+    // retained frame and calls them raw, so its FFT shows bandwidth the averaged record does not hold.
+    #[test]
+    fn math_over_a_hires_record_takes_the_averaged_points() {
+        let mut ui = refs();
+        let mut rec = Ui::blank_record();
+        rec.dt = 1e-3;
+        rec.ch[0] = vec![0.5; 128];
+        rec.input = crate::wave::SampleKind::HiRes;
+        rec.raw = Some(crate::wave::Raw {
+            frame: Arc::new(crate::board::Frame {
+                ch: [vec![1.0; 4096], Vec::new(), Vec::new(), Vec::new()],
+                dt: 1e-5,
+                ..Default::default()
+            }),
+            i0: 0,
+            i1: 4096,
+            t0: 0.0,
+            conditioned: true,
+        });
+        ui.last[0] = Some(rec);
+        let s = ui.math_source_record(0, 0).unwrap();
+        assert_eq!((s.input, s.dt, s.v.len()), (crate::wave::SampleKind::HiRes, 1e-3, 128));
+    }
+
+    #[test]
+    fn fft_cannot_hide_envelope_provenance_behind_math_or_a_reference() {
+        let mut ui = refs();
+        ui.refs[0].as_mut().unwrap().input = crate::wave::SampleKind::Envelope;
+        assert_eq!(ui.math_record(0).unwrap().unwrap().input, crate::wave::SampleKind::Envelope);
+        ui.m.math_select(1);
+        ui.m.math = MathOp::Fft;
+        ui.m.math_a = NCH;
+        assert_eq!(ui.math_record(1).err(), crate::wave::SampleKind::Envelope.timing_problem());
+        ui.m.math_a = MATH_REF_BASE;
+        assert_eq!(ui.math_record(1).err(), crate::wave::SampleKind::Envelope.timing_problem());
+    }
+    #[test]
+    fn fft_reports_missing_samples_from_channels_and_arithmetic() {
+        let mut ui = refs();
+        let mut rec = Ui::blank_record();
+        rec.dt = 1.0;
+        rec.ch[0] = vec![1.0; 128];
+        rec.ch[0][64] = f32::NAN;
+        ui.last[0] = Some(rec);
+        ui.m.ch[0].on = true;
+        ui.m.math = MathOp::Fft;
+        ui.m.math_a = 0;
+        let reason = Some("FFT needs a record without missing samples");
+        assert_eq!(ui.math_record(0).err(), reason);
+
+        ui.m.math = MathOp::Div;
+        ui.m.math_a = MATH_REF_BASE;
+        ui.m.math_b = MATH_REF_BASE + 1;
+        ui.m.math_select(1);
+        ui.m.math = MathOp::Fft;
+        ui.m.math_a = NCH;
+        let divisor = ui.refs[1].as_mut().unwrap();
+        divisor.v = vec![1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0].into();
+        assert_eq!(ui.math_record(1).err(), reason);
     }
 }

@@ -46,6 +46,14 @@ own. **From 0.1.8** the live picture can be a JPEG made by the scope's video enc
 to PNG): about 75 KB a picture against 115 KB, at under a third of the processor time of a PNG; text is a little less
 sharp, and screenshots stay PNG.
 
+**Who may connect:** **System > Network > Remote services > Allowed** names the computers that may reach the scope, as
+address prefixes (`192.168.1.0/24 fd00::/8`); the scope's firewall drops everything else, on every port. Left empty,
+it means **this network only**: computers on the networks the scope is on (Ethernet and WLAN, IPv4 and IPv6),
+link-local addresses (a cable straight to a computer) and the [USB cable](#usb-cable); the **Firewall** row then says
+`on: this network`. Up to 0.2.3 an empty Allowed let every address in, and with IPv6 on that reached the scope from
+wherever its prefix is routed. To let in every address that can reach the scope, enter `0.0.0.0/0 ::/0`. Details:
+[docs/network.md](https://github.com/dekajoule/oos/blob/main/docs/network.md) 6.
+
 **From 0.1.15** the BMP picture, the screenshot of the MCP tool `screenshot` and the update page are made off the
 frame loop as well. While two large answers are being sent at once, the next one gets "busy, try again" (503); the
 page asks again by itself, a script of your own should too.
@@ -58,6 +66,13 @@ Tap the network box at the top right: it shows the addresses of Ethernet and WLA
 
 The scope takes an address by DHCP. Without a DHCP answer it takes a link-local address, 169.254.x.y (from 0.1.9; before, 192.168.177.64), and without a cable none at all. **System > Network** shows the speed of the link. From 0.1.6, a link that comes up at 10 Mbit/s gets one more negotiation by itself (**10 Mbit retry**, on by default). If your scope still ends at 10 Mbit/s after a cold start, please report it with `/tmp/oos-ui.log`.
 
+**IPv6** is off unless `/oos/system.conf` says `net.ipv6 = on` (read at the start: a change counts from the next one).
+Off, the scope has no IPv6 address on Ethernet, WLAN or the USB cable and speaks IPv4 only. Up to 0.2.3 off only kept
+the web remote, SCPI, VXI-11 and SSH on IPv4: the scope still took IPv6 addresses from the router, made from its MAC
+address, which comes from the SD card, so the card could be told apart by them. With `on` its IPv6 addresses do not
+carry the MAC, and the services listen on IPv6 too. Details:
+[docs/network.md](https://github.com/dekajoule/oos/blob/main/docs/network.md#8-ipv6) 8.
+
 ## WLAN
 
 Put a TP-Link Archer TX10UB Nano (RTL8851BU, 2.4 and 5 GHz), a TP-Link Archer T2U Nano (RTL8811AU, 2.4 and 5 GHz)
@@ -67,8 +82,15 @@ open, WPA and WPA2 personal networks. Everything open on Ethernet is then open o
 [docs/wlan.md](https://github.com/dekajoule/oos/blob/main/docs/wlan.md). On the DHO924S of the author the scope has
 joined a home network with a password and worked over it for days.
 
+Back on the WLAN password or hidden-name keyboard returns to the list with its results.
+
 An RTL8188EU stick may join a network and still pass almost no data: on a DHO804 it did so with a TP-Link Deco
 mesh, while it worked through a phone's hotspot. If that happens, use one of the TP-Link sticks or Ethernet.
+
+The scan list includes every network in the radio's table, keeps recent results and refreshes while open.
+Existing rows keep their positions while the list is open; new names go at the end.
+
+Saved networks survive a power cut during saving and a failed WLAN start. A failed save is shown on screen.
 
 ## USB cable
 

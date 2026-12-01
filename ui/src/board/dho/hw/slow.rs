@@ -68,19 +68,60 @@ impl SlowRun {
         }
     }
 
+    /// Apply roll's hold and re-arm before polling the stream, releasing the shared state before bus IO.
+    fn roll_ready<B: Bus>(&mut self, state: &mut seq::State, bar: &mut B, out: &HwShared, now: u64) -> bool {
+        let mut g = lock(out);
+        let rearm = std::mem::take(&mut g.rearm);
+        if !g.hold && !rearm {
+            return true;
+        }
+        let hold = g.hold;
+        if !hold {
+            g.queue.clear();
+        }
+        if hold {
+            g.final_ack = g.final_req;
+        }
+        drop(g);
+        self.stop(state, bar);
+        self.ring.iter_mut().for_each(|r| r.clear());
+        self.ring_la.clear();
+        self.published = now;
+        !hold
+    }
+
+    /// Publish an accepted picture: roll replaces its snapshot; scan retains a complete sweep before a partial one.
+    fn publish(&self, out: &HwShared, f: Frame, n: &mut u64) {
+        let mut g = lock(out);
+        // STOP may have arrived during the read: retain the displayed record and count no publication.
+        if f.roll && g.hold {
+            return;
+        }
+        *n += 1;
+        if f.roll || g.queue.back().is_none_or(|b| b.partial) {
+            g.queue.clear();
+        }
+        g.queue.push_back(f.clone());
+        g.frame = f;
+        g.halted = self.halted;
+    }
+
     /// One pass of roll or scan (`mode` not `Slow::Off`) with the settings `s` configured as `p`: the stream started
     /// when it is not running, the chunks waiting read, a picture published about 30 times a second. A failed read
-    /// ends the stream and forgets the configuration (`current`), so the next pass configures again.
+    /// returns its error to the loop, which owns recovery before a new stream; true only after a successful read.
     pub(super) fn step<B: Bus, R: std::io::Read, C: Clock>(
         &mut self,
         mode: Slow,
         s: &Settings,
         p: &hz::Params,
         io: Io<'_, B, R, C>,
-        current: &mut Option<(Settings, hz::Params)>,
         status: &impl Fn(String),
-    ) {
+    ) -> std::io::Result<bool> {
         let Io { state, bar, c2h, clock, out, n, stamp } = io;
+        if mode == Slow::Roll && !self.roll_ready(state, bar, out, clock.now_us()) {
+            clock.sleep_us(5000);
+            return Ok(false);
+        }
         // roll and scan (roll-mode.md): stream chunks; roll keeps 10 divisions and puts the newest point at the
         // right edge, scan writes the screen from left to right; publish ~30 pictures per second
         let tdiv_fs = seq::tdiv_fs(s.tdiv);
@@ -131,7 +172,7 @@ impl SlowRun {
             let go = std::mem::take(&mut lock(out).rearm);
             if !go {
                 clock.sleep_us(20000);
-                return;
+                return Ok(false);
             }
             sweep_start(state, bar, &rp);
             (self.cursor, self.halted) = (0, false);
@@ -146,15 +187,7 @@ impl SlowRun {
         if c == 0 {
             clock.sleep_us(9000);
         } else {
-            let buf = match oos_hal::dho::bus::read_dma(c2h, c * roll::CHUNK_BYTES, |_, _| {}) {
-                Ok(b) => b,
-                Err(e) => {
-                    status(format!("{} read of {} chunks: {}", if scan.is_some() { "scan" } else { "roll" }, c, e));
-                    self.rolling = None;
-                    *current = None;
-                    return;
-                }
-            };
+            let buf = oos_hal::dho::bus::read_dma(c2h, c * roll::CHUNK_BYTES, |_, _| {})?;
             self.put(s, &buf, scan.is_some(), la_t.is_some(), keep, keep_la);
         }
         // scan: after every read, also an empty one
@@ -196,22 +229,15 @@ impl SlowRun {
         let now = clock.now_us();
         if done || super::since(now, self.published).as_millis() >= 33 {
             self.published = now;
-            *n += 1;
-            let f = self.frame(s, scan.map(|_| done), la_t.is_some(), (dt, la_dt, keep), *n, stamp);
-            let mut g = lock(out);
-            // a complete sweep must not be dropped by the next partial picture
-            if g.queue.back().is_none_or(|b| b.partial) {
-                g.queue.clear();
-            }
-            g.queue.push_back(f.clone());
-            g.frame = f;
-            g.halted = self.halted;
+            let f = self.frame(s, scan.map(|_| done), la_t.is_some(), (dt, la_dt, keep), *n + 1, stamp);
+            self.publish(out, f, n);
         }
         if done && !self.halted {
             clock.sleep_us(500000);
             sweep_start(state, bar, &rp);
             self.cursor = 0;
         }
+        Ok(c > 0)
     }
 
     /// The chunks just read (`buf`) into the sweep pictures (scan) or the rings (roll), analog and LA: `keep` and
@@ -301,6 +327,7 @@ impl SlowRun {
                 fixed_ti: None,
                 hw_avg: false,
                 basic: Default::default(),
+                range: super::decode::ranges(s),
             }
         } else {
             let len = self.ring.iter().map(|r| r.len()).max().unwrap_or(0);
@@ -327,6 +354,7 @@ impl SlowRun {
                 fixed_ti: None,
                 hw_avg: false,
                 basic: Default::default(),
+                range: super::decode::ranges(s),
             }
         }
     }

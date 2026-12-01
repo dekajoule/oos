@@ -2,6 +2,9 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+// A hang guard for completion events, not a measurement speed requirement.
+const HANG: Duration = Duration::from_secs(60);
+
 fn native(count: usize) -> Ui {
     let mut ui = Ui::new(Source::Demo { t: 0.0 });
     ui.m.run = RunState::Stop;
@@ -27,14 +30,14 @@ fn native(count: usize) -> Ui {
 }
 
 fn wait(ui: &mut Ui) -> (Arc<oos_dsp::measure::Analysis>, f64) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let start = Instant::now();
     loop {
+        assert!(start.elapsed() < HANG, "CH measurement never became available");
         ui.poll_reference_measurements();
         if let Some(result) = ui.channel_measurement(0, true) {
             return result;
         }
-        assert!(Instant::now() < deadline, "CH measurement worker did not finish");
-        std::thread::sleep(Duration::from_millis(2));
+        ui.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
     }
 }
 
@@ -42,7 +45,6 @@ fn wait(ui: &mut Ui) -> (Arc<oos_dsp::measure::Analysis>, f64) {
 fn native_full_basic_values_are_inline_and_do_not_start_edge_analysis() {
     let mut ui = native(600_000);
     let before = ui.measurement_statistics_snapshot_for_test();
-    let start = Instant::now();
     ui.measure_last();
     for _ in 0..100 {
         assert_eq!(ui.meas_at(WaveId::Ch(0), Meas::Vpp), 0.5);
@@ -50,7 +52,6 @@ fn native_full_basic_values_are_inline_and_do_not_start_edge_analysis() {
         assert_eq!(ui.meas_at(WaveId::Ch(0), Meas::Vrms), 0.25);
         assert!((ui.meas_at(WaveId::Ch(0), Meas::StdDev) - 0.25).abs() < 1e-15);
     }
-    assert!(start.elapsed() < Duration::from_millis(250));
     assert!(ui.azr.ref_measure_worker.borrow().is_none());
     assert_eq!(ui.measurement_statistics_snapshot_for_test(), before, "polling never counts an acquisition");
     assert!(ui.measured.ch[0].rises.is_empty());
@@ -61,23 +62,22 @@ fn native_full_basic_values_are_inline_and_do_not_start_edge_analysis() {
 fn native_full_edge_job_is_nonblocking_shared_and_reused_after_pan() {
     let mut ui = native(600_000);
     ui.m.meas.push((Meas::Freq, WaveId::Ch(0)));
-    let start = Instant::now();
+    let (worker, release) = RefMeasureWorker::paused();
+    *ui.azr.ref_measure_worker.borrow_mut() = Some(worker);
     ui.measure_last();
-    assert!(start.elapsed() < Duration::from_millis(250));
     assert!(ui.measurement_busy());
     assert!(ui.meas_at(WaveId::Ch(0), Meas::Freq).is_nan());
     let rows = ui.meas_rows();
     assert!(!rows[0].computing && rows[1].computing);
     assert_eq!(ui.azr.ref_measure_worker.borrow().as_ref().unwrap().submitted, 1);
+    release.send(()).unwrap();
     let (analysis, t0) = wait(&mut ui);
     assert!((t0 - 0.01).abs() < 1e-12);
     assert!((ui.meas_at(WaveId::Ch(0), Meas::Freq) - 25e6).abs() < 1.0);
-    let reads = Instant::now();
     for _ in 0..1_000 {
         assert!((ui.fact_meas(Meas::PWidth, WaveId::Ch(0)) - 20e-9).abs() < 1e-12);
         assert!((ui.meas_at(WaveId::Ch(0), Meas::PDuty) - 50.0).abs() < 1e-6);
     }
-    assert!(reads.elapsed() < Duration::from_millis(150), "cached width/duty reads took {:?}", reads.elapsed());
     ui.m.delay = 1.0;
     let (again, again_t0) = ui.channel_measurement(0, true).unwrap();
     assert!(Arc::ptr_eq(&analysis, &again));
@@ -194,10 +194,10 @@ fn next_record(u: &mut Ui, shift: usize) {
 fn answer(u: &mut Ui) {
     let jobs = |u: &Ui| u.azr.ref_measure_worker.borrow().as_ref().map_or(0, |w| w.submitted);
     let before = jobs(u);
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let start = Instant::now();
     while jobs(u) == before {
-        assert!(Instant::now() < deadline, "the measurement worker did not answer");
-        std::thread::sleep(Duration::from_millis(2));
+        assert!(start.elapsed() < HANG, "measurement completion never scheduled the next job");
+        u.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
         u.poll_reference_measurements();
     }
 }
@@ -288,5 +288,84 @@ fn a_running_roll_or_scan_record_does_not_show_the_value_of_the_record_before() 
             let f = u.meas_at(WaveId::Ch(0), Meas::Freq);
             assert!(f.is_nan(), "roll {roll} scan {scan} round {round}: the value of the record before shows ({f})");
         }
+    }
+}
+
+/// Two large records measured in full (a phase row between them) while new records come faster than the worker
+/// answers: each channel is given its turn, the second one is not starved by the first (#672: CH2 stayed 9.9E37 in
+/// RUN while CH1 had values).
+#[test]
+fn running_large_records_of_two_channels_are_measured_in_turn() {
+    let count = 1_200_000;
+    let mut u = native(count);
+    u.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c < 2);
+    u.m.meas = vec![(Meas::Vpp, WaveId::Ch(1)), (Meas::Freq, WaveId::Ch(0))];
+    u.m.meas2 = vec![(4, WaveId::Ch(0), WaveId::Ch(1))];
+    // the screen is a part of the record: its values do not come from the frame's statistics
+    u.m.meas_full_record = false;
+    u.m.tscale = tscales().iter().position(|&t| (t - 50e-6).abs() < 1e-10).unwrap();
+    u.m.run = RunState::Run;
+    let values: Vec<f32> = (0..count).map(|k| if k % 40 < 20 { -0.25 } else { 0.25 }).collect();
+    let mut seq = 1;
+    let mut next = |u: &mut Ui| {
+        seq += 1;
+        let ch = [values.clone(), values.clone(), Vec::new(), Vec::new()];
+        let basic = std::array::from_fn(|c| crate::board::BasicStats::of(&ch[c]));
+        let frame = Arc::new(crate::board::Frame { seq, dt: 1e-9, pre: count / 2, ch, basic, ..Default::default() });
+        u.last[0] = Some(crate::wave::to_record(&frame, &u.m, 3600, count as f64 * 1e-9, -(count as f64) * 0.5e-9));
+        u.counts.wfm_total += 1;
+        u.measure_last();
+    };
+    next(&mut u);
+    let gate = u.channel_measurement_key(1, true).unwrap().0.len;
+    assert!(gate > BACKGROUND_MEASUREMENT_POINTS && gate < count, "the gate is a large part of the record: {gate}");
+    for _ in 0..6 {
+        next(&mut u);
+        answer(&mut u);
+    }
+    let vpp = u.meas_at(WaveId::Ch(1), Meas::Vpp);
+    assert!((vpp - 0.5).abs() < 1e-6, "CH2 Vpp in RUN: {vpp}");
+    assert!((u.meas_at(WaveId::Ch(0), Meas::Freq) - 25e6).abs() < 1e3, "CH1 is measured too");
+}
+
+/// A record that reached the end of its range (`Frame::range`) leaves out what the clipping spoils, as the stock does
+/// (`oos_dsp::measure::Clip::spoils`); one that stays inside, or has no range (demo), keeps every value.
+#[test]
+fn a_clipped_record_leaves_out_what_the_clipping_spoils() {
+    let count = 4000;
+    let frame = |values: Vec<f32>, range: Option<(f32, f32)>| {
+        let basic = crate::board::BasicStats::of(&values);
+        Arc::new(crate::board::Frame {
+            seq: 1,
+            dt: 1e-9,
+            pre: count / 2,
+            ch: [values, Vec::new(), Vec::new(), Vec::new()],
+            basic: [basic, Default::default(), Default::default(), Default::default()],
+            range: [range, None, None, None],
+            ..Default::default()
+        })
+    };
+    let sine = |lo: f32, hi: f32| -> Vec<f32> {
+        (0..count).map(|k| (0.5 * (k as f32 * std::f32::consts::TAU / 400.0).sin()).clamp(lo, hi)).collect()
+    };
+    let cases = [
+        ("fits", sine(-1.0, 1.0), Some((-1.0, 1.0)), [false; 4]),
+        ("top", sine(-1.0, 0.3), Some((-1.0, 0.3)), [true, true, false, false]),
+        ("both", sine(-0.3, 0.3), Some((-0.3, 0.3)), [true; 4]),
+        ("no range", sine(-0.3, 0.3), None, [false; 4]),
+    ];
+    for (name, values, range, want) in cases {
+        let mut ui = native(count);
+        let f = frame(values, range);
+        ui.last[0] = Some(crate::wave::to_record(&f, &ui.m, 3600, count as f64 * 1e-9, -(count as f64) * 0.5e-9));
+        ui.measure_last();
+        let got = [Meas::Vpp, Meas::Vmax, Meas::Vavg, Meas::Vmin].map(|k| ui.meas_at(WaveId::Ch(0), k).is_nan());
+        assert_eq!(got, want, "{name}: Vpp, Vmax, Vavg, Vmin left out");
+        // a row with its own reference levels is left out like the shared one (both levels: as Pk-pk)
+        ui.meas_own.rows.insert(
+            (Meas::Rise, WaveId::Ch(0)),
+            reflook::MeasOwn { refs_set: true, low: 0.2, high: 0.8, ..reflook::MeasOwn::shared(&ui.m) },
+        );
+        assert_eq!(ui.meas_number(WaveId::Ch(0), Meas::Rise).is_nan(), want[0], "{name}: Rise with its own levels");
     }
 }

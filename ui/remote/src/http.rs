@@ -159,7 +159,7 @@ pub struct Http<U> {
     wave: Option<WaveJob<U>>,
     /// answers the client has not taken yet, written as it takes them (ADR 0066); the connection closes after
     sending: Vec<(TcpStream, oos_system::net::Outbox)>,
-    /// who may install an update or use MCP (empty: everyone); checked per request, so a change counts at once
+    /// who may install an update or use MCP (empty: this network); checked per request, so a change counts at once
     pub acl: oos_system::netacl::Shared,
     /// the addresses the identification page names
     offer: Offer,
@@ -557,15 +557,16 @@ impl<U: Send + 'static> Http<U> {
         // HEAD: the head GET would have, without its body (#205)
         let head_only = method == "HEAD";
         let allow = methods_of(route);
-        // what changes the scope beyond keys and knobs: only from the allowed prefixes (also at the head)
-        let peer_ok = self.acl.permits_peer(s.peer_addr());
+        // what changes the scope beyond keys and knobs: only from the allowed prefixes (also at the head); asked only
+        // for those routes, since without a list the check reads the interfaces
+        let peer_ok = || self.acl.permits_peer(s.peer_addr());
         // each answer with its status, chosen where the answer is made (#205: not read back from the body's text)
         const OK: &str = "200 OK";
         const FORBIDDEN: &str = "403 Forbidden";
         let refused = || (FORBIDDEN, "text/plain", b"refused".to_vec());
         let (status, ctype, body): (&str, &str, Vec<u8>) = match route {
             _ if foreign(&text, route, post) => refused(),
-            "/update" | "/mcp" if (post || route == "/mcp") && !peer_ok => refused(),
+            "/update" | "/mcp" if (post || route == "/mcp") && !peer_ok() => refused(),
             // a route asked with a method it does not take: 405 with the ones it takes (#205)
             _ if allow.is_some_and(|a| !a.split(", ").any(|m| m == method)) => {
                 ("405 Method Not Allowed", "text/plain", b"method not allowed".to_vec())

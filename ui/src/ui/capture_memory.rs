@@ -51,6 +51,7 @@ fn acquire_demo(job: DemoJob) -> DemoResult {
         let origin = rec.t0;
         let ti = -origin / rec.dt;
         let frame = Arc::new(crate::board::Frame {
+            range: Default::default(),
             seq: job.seed,
             dt: rec.dt,
             pre: ti.round().clamp(0.0, points.saturating_sub(1) as f64) as usize,
@@ -279,6 +280,7 @@ mod tests {
         data[1234] = 0.25;
         data[88_888] = 0.75;
         let frame = Arc::new(crate::board::Frame {
+            range: Default::default(),
             seq: 3,
             dt: 1e-9,
             pre: 50_000,
@@ -508,11 +510,14 @@ mod tests {
         let mut record = Ui::blank_record();
         record.dt = 1e-9;
         record.ch[0] = vec![0.25; 8];
+        record.input = crate::wave::SampleKind::HiRes;
         record.raw = Some(crate::wave::Raw { frame, i0: 0, i1: 8, t0: 0.0, conditioned: true });
         ui.accumulate_record_basic(&record);
         ui.last[0] = Some(record);
         assert_eq!(ui.results.rows[0].n, 1);
         assert_eq!(ui.results.rows[0].sum, 0.25, "statistics must follow HiRes display samples");
+        assert_eq!(ui.meas_at(WaveId::Ch(0), Meas::Vavg), 0.25);
+        ui.m.acq = AcqMode::Normal;
         assert_eq!(ui.meas_at(WaveId::Ch(0), Meas::Vavg), 0.25);
     }
 }

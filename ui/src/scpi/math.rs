@@ -1,16 +1,26 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `:MATH<n>`: `DISPlay`, `OPERator`, `SOURce1|SOURce2`, `SCALe`, `OFFSet`, `EXPRession`, `FFT:SOURce|SCALe` and
+//! `:MATH<n>`: `DISPlay`, `OPERator`, `SOURce1|SOURce2`, `SCALe`, `OFFSet`, `EXPRession`, `FFT:SOURce|SCALe`, the
+//! FFT's band (`FFT:HSCale|HCENter|FREQuency:STARt|END`) and
 //! `FILTer:TYPE|W1|W2` of the eight math traces (the traces themselves are `crate::math`), and `FFT:WINDow`, declared
 //! in settings/math.rs. A new `:MATH` setting of one value is a row of that table, another command goes into
 //! `math_cmd` here; either with its query in ui/tests/scpi.txt, docs/scpi.md gets the row's line from the table, the
 //! other's by hand (AGENTS.md).
 
 use super::{e, kw, nearest_index, num64, parse_bool, parse_wave, suffix, t, Scpi};
-use crate::math::{math_scales, MathCh, MathOp, MATH_REF_BASE, NMATH};
+use crate::math::{math_scales, MathCh, MathOp, FFT_MAX_HZ, FFT_MIN_SPAN, MATH_REF_BASE, NMATH};
 use crate::model::*;
 use crate::ui::Ui;
+
+/// Which number of the FFT's band a command reads or sets.
+#[derive(Clone, Copy)]
+enum Band {
+    Span,
+    Center,
+    Start,
+    Stop,
+}
 
 pub(super) fn math_index(tok: &str) -> Option<usize> {
     let (k, n) = suffix(tok);
@@ -32,6 +42,7 @@ fn put_math(ui: &mut Ui, k: usize, c: MathCh) {
         ui.m.math_bw = c.bw;
         ui.m.math_offset = c.offset;
         ui.m.fft_win = c.win;
+        (ui.m.fft_center, ui.m.fft_span) = (c.center, c.span);
     }
     ui.m.maths[k] = c;
     ui.mark_changed();
@@ -216,6 +227,12 @@ impl Scpi {
         if n.len() == 2 && kw(n0, "FFT") && kw(n[1], "SCALe") {
             return self.math_fft_scale(ui, k, query, arg);
         }
+        if n.len() == 2 && kw(n0, "FFT") && (kw(n[1], "HSCale") || kw(n[1], "HCENter")) {
+            return self.math_fft_band(ui, k, if kw(n[1], "HSCale") { Band::Span } else { Band::Center }, query, arg);
+        }
+        if n.len() == 3 && kw(n0, "FFT") && kw(n[1], "FREQuency") && (kw(n[2], "STARt") || kw(n[2], "END")) {
+            return self.math_fft_band(ui, k, if kw(n[2], "STARt") { Band::Start } else { Band::Stop }, query, arg);
+        }
         if n.len() == 2 && kw(n0, "FILTer") && kw(n[1], "TYPE") {
             return self.math_filter_type(ui, k, query, arg);
         }
@@ -335,6 +352,45 @@ impl Scpi {
         let mut c = ui.m.math_ch(k);
         c.op = MathOp::Fft;
         c.scale = nearest_index(&FFT_DB.map(|x| x as f64), v);
+        put_math(ui, k, c);
+        None
+    }
+
+    /// `:MATH<n>:FFT:HSCale`, `HCENter`, `FREQuency:STARt` and `END`: the band the FFT shows, each moving the others
+    /// as `MathCh::fft_put_span` and its siblings do, out-of-range values clamped without an error as on the stock
+    /// firmware. With the whole band shown (span 0, the default) the queries answer 0 to half the record's sample
+    /// rate, 9.9E37 before the FFT has a record, and a setting starts from that band (0 to `FFT_MAX_HZ` without a record).
+    fn math_fft_band(&mut self, ui: &mut Ui, k: usize, which: Band, query: bool, arg: &str) -> Option<Vec<u8>> {
+        let mut c = ui.m.math_ch(k);
+        let nyquist = ui.math_fft_nyquist(k);
+        if query {
+            if c.span <= 0.0 && nyquist.is_none() {
+                return t("9.9E37");
+            }
+            let (lo, hi) = c.fft_band(nyquist.unwrap_or(0.0));
+            return t(&e(match which {
+                Band::Span => hi - lo,
+                Band::Center => (lo + hi) / 2.0,
+                Band::Start => lo,
+                Band::Stop => hi,
+            }));
+        }
+        let Some(v) = num64(arg) else {
+            self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
+            return None;
+        };
+        if c.span <= 0.0 {
+            c.fft_put_band(0.0, nyquist.unwrap_or(FFT_MAX_HZ));
+        }
+        // A setup file may hold a narrower span; a command widens it to the minimum first.
+        c.span = c.span.max(FFT_MIN_SPAN);
+        let (lo, hi) = c.fft_band(0.0);
+        match which {
+            Band::Span => c.fft_put_span(v.max(FFT_MIN_SPAN)),
+            Band::Center => c.fft_put_center(v),
+            Band::Start => c.fft_put_band(v.min(hi - FFT_MIN_SPAN), hi),
+            Band::Stop => c.fft_put_band(lo, v.max(lo + FFT_MIN_SPAN)),
+        }
         put_math(ui, k, c);
         None
     }

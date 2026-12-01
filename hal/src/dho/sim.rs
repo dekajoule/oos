@@ -1805,7 +1805,10 @@ mod tests {
         let (got, r) = batch(&mut st, &Settings { hwzone: Some(zone((0.35, 0.5), false)), ..base.clone() }, &mut sides);
         assert_eq!((got, r.frames()), (Ok(10), 20), "the box above the crest not touched");
         let (got, _) = batch(&mut st, &Settings { hwzone: Some(zone((0.35, 0.5), true)), ..base.clone() }, &mut sides);
-        assert!(got.is_err_and(|e| e.contains("no acquisition")), "the box above the crest is never touched");
+        assert!(
+            got.is_err_and(|e| e.to_string().contains("no acquisition")),
+            "the box above the crest is never touched"
+        );
     }
 
     // Break it catches: LA words of another frame, start, spacing or length than the record's (la.md 3.3, 4.2), an
@@ -1944,8 +1947,8 @@ mod tests {
         let tag = seg::first_trigger(&mut bar);
         assert_eq!(tag, Some((first / LATCH_TICK_FS) as u64), "the first trigger since the clear");
         seg::stop(&mut st, &mut bar, &mut c2h, &mut clock).unwrap();
-        let sts = seg::stamps(&mut st, &s, &p, &mut bar, &mut c2h, &mut clock, 0, n).unwrap();
-        let mut tl = seg::Timeline::new(tag);
+        let (mut sts, mut tl) = (Vec::new(), seg::Timeline::new(tag));
+        seg::stamps(&mut st, &s, &p, &mut bar, &mut c2h, &mut clock, 0, n, &mut sts).unwrap();
         for (k, x) in sts.iter().enumerate() {
             let t = tl.push(*x).unwrap();
             assert!((t - k as f64 * 1e-3).abs() < 1e-12, "segment {}: {} s", k, t);

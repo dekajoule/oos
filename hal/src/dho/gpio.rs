@@ -66,6 +66,15 @@ fn err(what: &str) -> std::io::Error {
     std::io::Error::new(e.kind(), format!("{}: {}", what, e))
 }
 
+/// Legacy bit-bang traits cannot return IO errors. Log the failure and retain their default read value.
+/// Fallible ports must propagate the result instead.
+pub(super) fn best_effort<T: Default>(result: std::io::Result<T>) -> T {
+    result.unwrap_or_else(|e| {
+        eprintln!("oos gpio: {}", e);
+        T::default()
+    })
+}
+
 /// Finds line `name` on /dev/gpiochip0..9: (chip fd, offset).
 fn find(name: &str) -> std::io::Result<(OwnedFd, u32)> {
     for c in 0..10 {
@@ -114,15 +123,24 @@ impl Line {
     pub fn input(name: &str) -> std::io::Result<Line> {
         Line::request(name, REQUEST_INPUT, 0)
     }
-    pub fn set(&self, v: bool) {
+    /// Drive the line, reporting a failed kernel operation to the caller.
+    pub fn set(&self, v: bool) -> std::io::Result<()> {
         let mut d = HandleData { values: [0; 64] };
         d.values[0] = v as u8;
-        unsafe { libc::ioctl(self.fd.as_raw_fd(), SET_VALUES as _, &mut d) };
+        // SAFETY: the owned descriptor is live; d matches the ioctl's fixed-size handle-data buffer.
+        if unsafe { libc::ioctl(self.fd.as_raw_fd(), SET_VALUES as _, &mut d) } < 0 {
+            return Err(err("GPIO write"));
+        }
+        Ok(())
     }
-    pub fn get(&self) -> bool {
+    /// Read the line; a failed kernel operation is not a low bit.
+    pub fn get(&self) -> std::io::Result<bool> {
         let mut d = HandleData { values: [0; 64] };
-        unsafe { libc::ioctl(self.fd.as_raw_fd(), GET_VALUES as _, &mut d) };
-        d.values[0] != 0
+        // SAFETY: the owned descriptor is live; d is a writable buffer of the size encoded in GET_VALUES.
+        if unsafe { libc::ioctl(self.fd.as_raw_fd(), GET_VALUES as _, &mut d) } < 0 {
+            return Err(err("GPIO read"));
+        }
+        Ok(d.values[0] != 0)
     }
 }
 
@@ -138,5 +156,22 @@ mod tests {
         assert_eq!(super::GET_LINEHANDLE as u32, 0xc16c_b403);
         assert_eq!(super::GET_VALUES as u32, 0xc040_b408);
         assert_eq!(super::SET_VALUES as u32, 0xc040_b409);
+    }
+
+    #[test]
+    fn line_reads_and_writes_return_ioctl_errors() {
+        let line = super::Line { fd: std::fs::File::open("/dev/null").unwrap().into() };
+        assert!(line.get().is_err());
+        assert!(line.set(true).is_err());
+        assert!(line.set(false).is_err());
+    }
+
+    #[test]
+    fn infallible_adapter_keeps_values_and_defaults_only_after_an_error() {
+        assert!(super::best_effort(Ok(true)));
+        assert!(!super::best_effort(Ok(false)));
+        super::best_effort(Ok(()));
+        assert!(!super::best_effort::<bool>(Err(std::io::ErrorKind::PermissionDenied.into())));
+        super::best_effort::<()>(Err(std::io::ErrorKind::PermissionDenied.into()));
     }
 }

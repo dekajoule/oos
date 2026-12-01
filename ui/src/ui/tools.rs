@@ -197,8 +197,38 @@ impl Ui {
         self.meas_of(&self.measured.ch[c], k)
     }
 
-    /// Measurement `k` of a channel or a reference. A channel that is off, or a ref with no samples, is NaN.
+    /// Measurement `k` of a channel or a reference. A channel that is off, or a ref with no samples, is NaN, and so is
+    /// a measurement the clipping of the channel's record spoils (`Clip::spoils`, as the stock answers 9.9E37).
     pub fn meas_at(&self, id: WaveId, k: Meas) -> f64 {
+        let value = self.meas_unclipped(id, k);
+        match id {
+            WaveId::Ch(c) if value.is_finite() && self.channel_clip(c).spoils(k) => f64::NAN,
+            _ => value,
+        }
+    }
+
+    /// How the measured part of channel `c`'s record reached the ends of the range its samples can read
+    /// (`Frame::range`): from its Max and Min, within half a read-out code. None of it without a range (demo, replay).
+    pub fn channel_clip(&self, c: usize) -> oos_dsp::measure::Clip {
+        let range =
+            self.last[0].as_ref().and_then(|r| r.raw.as_ref()).and_then(|r| r.frame.range.get(c).copied().flatten());
+        let Some((lo, hi)) = range else { return Default::default() };
+        let (Some(vmin), Some(vmax)) =
+            (self.meas_unclipped_basic(c, Meas::Vmin), self.meas_unclipped_basic(c, Meas::Vmax))
+        else {
+            return Default::default();
+        };
+        let tol = (hi - lo) as f64 / f64::from(u16::MAX) / 2.0;
+        oos_dsp::measure::Clip::of(vmin, vmax, (lo as f64, hi as f64), tol)
+    }
+
+    /// Max or Min of channel `c` as `meas_unclipped` reads it, when it is a number.
+    fn meas_unclipped_basic(&self, c: usize, k: Meas) -> Option<f64> {
+        Some(self.meas_unclipped(WaveId::Ch(c), k)).filter(|v| v.is_finite())
+    }
+
+    /// `meas_at` before the clipping is looked at.
+    fn meas_unclipped(&self, id: WaveId, k: Meas) -> f64 {
         if let WaveId::Ch(channel) = id {
             // min/max pairs (Peak, a compressed deep record, roll and scan) hold no samples: Max, Min and Pk-pk come
             // from them, the mean-type measurements are not available (PR #7)
@@ -839,6 +869,16 @@ impl Ui {
         self.m.meas2.push(e);
         self.mark_changed();
         Ok(true)
+    }
+
+    /// Remove a one-based row in strip, pair, then catalog order, as in Selected.
+    pub(crate) fn meas_clear_item_remote(&mut self, item: usize) -> bool {
+        let Some(index) = item.checked_sub(1).filter(|i| *i < self.measurement_count()) else {
+            return false;
+        };
+        self.remove_measurement(index);
+        self.mark_changed();
+        true
     }
 
     /// `:MEASure:CLEar`: the strip, the pair rows, and the catalog rows.

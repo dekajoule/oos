@@ -1,24 +1,36 @@
 #!/bin/sh
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
-# bench-power.sh - switches the bench unit's power through a switchable outlet (ADR 0070), so a cold start (the trial
-# start of an update, the boot class of ADR 0052) needs nobody at the bench.
+# bench-power.sh - power-cycles the bench unit, through a switchable outlet or through the scope's own Restart
+# (ADR 0070, ADR 0093), so a cold start (the trial start of an update, the boot class of ADR 0052) needs nobody at
+# the bench.
 #
-#   tools/bench-power.sh status                 whether the outlet is on
-#   tools/bench-power.sh on | off               switch it
-#   tools/bench-power.sh cycle [--wait S]       off, S seconds (default 30, as docs/update.md asks), on
+#   tools/bench-power.sh status                 whether the outlet is on (mcu: whether the scope answers)
+#   tools/bench-power.sh on | off               switch it (not with mcu)
+#   tools/bench-power.sh cycle [--wait S]       off, S seconds (default 30, the wait wiki/Troubleshooting.md asks of
+#                                               a power cycle), on; mcu: the scope's own Restart (no --wait: the MCU
+#                                               sets the off time)
+#   ... on | cycle --until-started [--timeout S]
+#                                               then wait until the scope has started and its start-up check has
+#                                               ended (down, up with a new boot id, done), print what oos-update and
+#                                               the start-up said, and judge it: exit 0 for a good start, 3 for a
+#                                               failed one (a trial rolled back, a start not clean, the start-up
+#                                               aborted), 1 when S seconds (default 240) run out
 #
 # Before `off` and `cycle` it takes the scope's update lock over SSH (OOS_SCOPE, the same key and port as
 # tools/device-deploy.sh) and holds it while it cuts the power, so no update can begin to write; it refuses when an
 # oos-update runs (an install, a rollback, the start-up watcher), when the lock is taken, and when the scope does not
 # answer: an install started by kexec has no SSH and must not lose power. `--force` only cuts a scope that does not
-# answer at all; ADR 0070 says when the agent may use it.
+# answer at all, through an outlet; ADR 0070 says when the agent may use it.
 #
 # The outlet, from OOS_POWER or the file local/bench.conf (a line OOS_POWER=...; local/ stays out of git):
 #   shelly:HOST       a Shelly of the second generation or later, through its local RPC (Switch.Set, id 0)
 #   tasmota:HOST      a plug with Tasmota (cm?cmnd=Power)
 #   cmd:PROGRAM       any program that takes on, off or status and prints on or off for status
-# Not yet verified on hardware: written before the outlet was at the bench.
+#   mcu               no outlet: the scope's front-panel MCU cuts the power and starts it again, as OOS's Restart does
+#                     (docs/protocols/board.md 8.3; the board family dho); only for a scope that answers
+# The commands of the Shelly and the Tasmota outlet are not yet verified on hardware: written before an outlet was at
+# the bench. The update lock and the mcu restart ran on the unit (below).
 set -eu
 cd "$(dirname "$0")/.."
 stop() {
@@ -31,21 +43,37 @@ power=${OOS_POWER:-}
 [ -n "$power" ] || stop "no outlet: set OOS_POWER or write OOS_POWER=... into local/bench.conf"
 force=0
 wait=30
+wait_given=0
+until_started=0
+timeout=240
 cmd=${1:-}
 [ $# = 0 ] || shift
 while [ $# -gt 0 ]; do
 	case $1 in
 	--force) force=1 ;;
-	--wait) wait=${2:?--wait needs seconds}; shift ;;
+	--wait) wait=${2:?--wait needs seconds}; wait_given=1; shift ;;
+	--until-started) until_started=1 ;;
+	--timeout) timeout=${2:?--timeout needs seconds}; shift ;;
 	*) stop "unknown option $1" ;;
 	esac
 	shift
 done
 case $wait in '' | *[!0-9]*) stop "--wait takes whole seconds" ;; esac
+case $timeout in '' | *[!0-9]*) stop "--timeout takes whole seconds" ;; esac
+
+# scope COMMAND: COMMAND on the scope over SSH, strict about its host key, one connection of its own (no shared
+# master: the end of the session is what lets the lock go); `ct` seconds to connect. Its input is the caller's: the
+# callers give it /dev/null, the lock session its FIFO, the mcu restart its script.
+ct=10
+scope() {
+	ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ControlPath=none -o ConnectTimeout="$ct" \
+		-o ServerAliveInterval=2 -o ServerAliveCountMax=3 -p "${OOS_SSH_PORT:-22}" \
+		${OOS_SSH_IDENTITY:+-i "$OOS_SSH_IDENTITY"} "root@$OOS_SCOPE" "$@"
+}
 
 # http URL: the outlet's answer on stdout
 http() {
-	curl -fsS --max-time 10 "$1" || stop "the outlet does not answer ($power)"
+	curl -fsS --max-time 10 "$1" 3>&- || stop "the outlet does not answer ($power)"
 }
 
 # outlet on|off|status
@@ -67,26 +95,34 @@ outlet() {
 		off) http "http://$h/cm?cmnd=Power%20Off" >/dev/null ;;
 		esac
 		;;
-	cmd:*) "${power#cmd:}" "$1" ;;
-	*) stop "unknown outlet '$power' (shelly:HOST, tasmota:HOST, cmd:PROGRAM)" ;;
+	cmd:*) "${power#cmd:}" "$1" 3>&- ;;
+	mcu) ct=5 scope true </dev/null >/dev/null 2>&1 && echo on || echo off ;;
+	*) stop "unknown outlet '$power' (shelly:HOST, tasmota:HOST, cmd:PROGRAM, mcu)" ;;
 	esac
 }
 
-# hold the scope's update lock for the power cut (ADR 0070): over SSH, `flock -n` on the lock every write of
-# oos-update takes (docs/update.md), and inside it no oos-update may run (an install, a rollback, the start-up
-# watcher). While the SSH session holds the lock no update can begin a write, so the cut cannot fall into one. Busybox's
-# flock on the scope is assumed, not yet verified on hardware: without it the scope answers 127 and the cut is refused.
-# --force only for a scope that does not answer at all; a scope that answers and is busy is never cut.
+# hold the scope's update lock for the power cut through an outlet (ADR 0070): over SSH, `flock -n` on the lock every
+# write of oos-update takes (docs/update.md), and inside it no oos-update may run (an install, a rollback, the start-up
+# watcher). While the SSH session holds the lock no update can begin a write, so the cut cannot fall into one. The
+# scope runs the commands below (`*_cmd`, `*_sh`) with its busybox, which has each of their applets (ADR 0092;
+# tools/tests/test_bench_power.py checks it): images up to 0.2.3, and builds of the tree before flock was turned on in
+# rootfs/busybox.config, answer 127 to the lock, and the cut is refused. The lock command waits on its input, which
+# the tool keeps open until it ends: then the session closes, the scope's `read` ends, and the lock goes at once,
+# also when no cut followed. The lock, the outlet's off while it is held, the refusal while another session holds it,
+# and the release at the end ran on the unit (2026-11-29, with a stand-in outlet). --force only for a scope that does
+# not answer at all; a scope that answers and is busy is never cut.
 lock=/oos/update/state.lock
+lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; echo held; read -t 120 _'"
+tmp=
 held=
 holder=
 hold() {
-	[ -n "${OOS_SCOPE:-}" ] || stop "OOS_SCOPE is not set: the scope cannot be asked whether an update runs"
-	held=$(mktemp)
-	ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -p "${OOS_SSH_PORT:-22}" \
-		${OOS_SSH_IDENTITY:+-i "$OOS_SSH_IDENTITY"} "root@$OOS_SCOPE" \
-		"flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; echo held; sleep 120'" >"$held" 2>&1 &
+	tmp=$(mktemp -d)
+	held=$tmp/out
+	mkfifo "$tmp/in"
+	scope "$lock_cmd" <"$tmp/in" >"$held" 2>&1 &
 	holder=$!
+	exec 3>"$tmp/in" # the lock session's input, open until the tool ends (release)
 	i=0
 	while [ $i -lt 20 ]; do
 		grep -qx held "$held" && return 0
@@ -95,35 +131,169 @@ hold() {
 			wait "$holder" || rc=$?
 			grep -qx busy "$held" && stop "oos-update runs on the scope: wait until it is done"
 			if [ $rc = 255 ]; then
-				[ $force = 1 ] && { echo "the scope does not answer: --force, cutting anyway" >&2; return 0; }
+				[ $force = 1 ] && { echo "the scope does not answer: --force, cutting anyway" >&2; holder=; return 0; }
 				stop "the scope does not answer: it may be installing an update (--force once that is ruled out)"
 			fi
 			stop "the update lock of the scope is taken, or flock is missing there (exit $rc)"
 		fi
-		sleep 1
+		sleep 1 3>&-
 		i=$((i + 1))
 	done
-	release
 	stop "the scope did not take its update lock within 20 s"
 }
-# end the SSH session that holds the lock (after the cut it is gone anyway)
+# the lock must still be held at the moment of the cut: its session may have ended in between
+still_held() {
+	[ $force = 1 ] && [ -z "$holder" ] && return 0
+	kill -0 "$holder" 2>/dev/null || stop "the update lock session ended before the cut: nothing switched"
+}
+# end the SSH session that holds the lock: its input closes, so the scope lets the lock go (after a cut it is gone)
 release() {
+	[ -z "$tmp" ] || exec 3>&-
 	[ -z "$holder" ] || kill "$holder" 2>/dev/null || true
-	[ -z "$held" ] || rm -f "$held"
+	[ -z "$tmp" ] || rm -rf "$tmp"
+	tmp= holder=
 }
 trap release EXIT
 
+# The restart through the front-panel MCU, as OOS's own Restart does it (ui/src/main.rs `power`), in one SSH session
+# that holds the update lock while it runs, so the cut cannot fall outside it: no oos-update may run; dho boards only
+# (the frame is that front panel's); the card brought to a clean state (/bin/oos-data-close close: the stick
+# unmounted, everything synced, /oos read only), and nothing sent when that fails; then the restart frame
+# FA 05 03 3C AF (docs/protocols/board.md 8.3), written to the MCU's port with a write-only open, which
+# docs/protocols/frontpanel.md allows beside oos-ui. The port's speed is set by oos-ui when it opens it; the tool
+# assumes oos-ui has run in this boot (not verified on hardware without it). If the power has not gone after 3 s, /oos
+# is writable again and the tool fails. A second implementation of oos-ui's power path (ADR 0093 says why).
+mcu_cmd="flock -n $lock sh -s"
+restart_sh=$(cat <<'EOF'
+if pidof oos-update; then echo busy; exit 3; fi
+echo held
+grep -qx OOS_BOARD=dho /etc/oos-board || { echo "not a dho board"; exit 4; }
+/bin/oos-data-close close || { echo "the card could not be closed"; exit 6; }
+echo closed
+printf '\372\005\003\074\257' >/dev/ttyS0
+sleep 3
+/bin/oos-data-close reopen
+echo "not restarted"
+exit 5
+EOF
+)
+mcu_restart() {
+	rc=0
+	out=$(printf '%s\n' "$restart_sh" | ct=10 scope "$mcu_cmd" 2>&1) || rc=$?
+	printf '%s\n' "$out" | grep -v -e '^held$' -e '^closed$' -e '^[0-9 ]*$' >&2 || true
+	case $rc in
+	255)
+		# a dropped session counts as the cut only after the scope said it sent nothing else but the frame
+		printf '%s\n' "$out" | grep -qx held || stop "mcu: the scope does not answer: nothing sent"
+		printf '%s\n' "$out" | grep -qx closed ||
+			stop "mcu: the session ended before the card was closed: not known whether the restart was sent"
+		echo "restart sent: the scope's MCU cut the power"
+		;;
+	1) stop "mcu: the update lock of the scope is taken, or flock is missing there" ;;
+	3) stop "mcu: oos-update runs on the scope: wait until it is done" ;;
+	4) stop "mcu: not a dho board (the restart frame is the dho front panel's)" ;;
+	5) stop "mcu: the MCU did not cut the power within 3 s; the card is writable again, the USB stick stays unmounted" ;;
+	6) stop "mcu: the card could not be closed (/oos busy): nothing sent" ;;
+	*) stop "mcu: the restart was not sent (exit $rc)" ;;
+	esac
+}
+
+# waiting for the start: the boot id tells a new start from the old one; the start-up check has ended when its
+# watcher (`oos-update watch`) has been seen and is gone (or after 60 s of uptime without it); then what oos-update and
+# the start-up said is printed and judged. Their output counts whatever their exit status (`grep -c` gives 1 for a
+# count of 0); a session that did not connect prints nothing.
+id_cmd='cat /proc/sys/kernel/random/boot_id'
+probe_cmd='cut -d. -f1 /proc/uptime; ps | grep -c "[o]os-update watch" || true'
+verdict_cmd='dmesg | grep "oos-update:" | sed "s/^.*oos-update: /oos-update: /"; cat /tmp/oos-update.notice 2>/dev/null; tail -n 1 /tmp/oos-boot.status 2>/dev/null | sed "s/^/start-up: /"'
+started() {
+	old=$1
+	t0=$(date +%s)
+	stage=down
+	[ -n "$old" ] || stage=up
+	seen=0
+	ct=3
+	while :; do
+		el=$(($(date +%s) - t0))
+		if [ "$el" -ge "$timeout" ]; then
+			echo "bench-power.sh: still waiting for: $stage, after $timeout s" >&2
+			exit 1
+		fi
+		case $stage in
+		down | up)
+			id=$(scope "$id_cmd" </dev/null 2>/dev/null) || id=
+			if [ $stage = down ] && [ "$id" != "$old" ]; then
+				echo "down  $el s"
+				stage=up
+			fi
+			if [ $stage = up ] && [ -n "$id" ] && [ "$id" != "$old" ]; then
+				echo "up    $el s"
+				stage=done
+			fi
+			;;
+		done)
+			st=$(scope "$probe_cmd" </dev/null 2>/dev/null) || :
+			set -f
+			set -- $st
+			set +f
+			if [ $# = 2 ] && case $1$2 in *[!0-9]*) false ;; esac; then
+				[ "$2" = 0 ] || seen=1
+				if [ "$2" = 0 ] && { [ $seen = 1 ] || [ "$1" -ge 60 ]; }; then
+					echo "done  $el s"
+					said=$(scope "$verdict_cmd" </dev/null 2>/dev/null) || :
+					printf '%s\n' "$said" | sed 's/^/  /'
+					if printf '%s\n' "$said" |
+						grep -qiE 'failed|not clean|by hand|restored|rolled back|^start-up:.*abort'; then
+						echo "bench-power.sh: the start was not good" >&2
+						exit 3
+					fi
+					return 0
+				fi
+			fi
+			;;
+		esac
+		sleep 1 3>&-
+	done
+}
+
+if [ "$power" = mcu ]; then
+	case $cmd in on | off) stop "mcu: no $cmd; the scope can be restarted (cycle) or asked (status), not switched" ;; esac
+	[ $force = 0 ] || stop "mcu: --force does not apply; a scope that does not answer cannot be restarted by its MCU"
+	[ $wait_given = 0 ] || stop "mcu: --wait does not apply; the MCU sets how long the power is off"
+fi
+case $cmd in
+off | cycle) [ -n "${OOS_SCOPE:-}" ] || stop "OOS_SCOPE is not set: the scope cannot be asked whether an update runs" ;;
+status) [ "$power" != mcu ] || [ -n "${OOS_SCOPE:-}" ] || stop "OOS_SCOPE is not set: the scope cannot be asked" ;;
+esac
+old=
+if [ $until_started = 1 ]; then
+	[ -n "${OOS_SCOPE:-}" ] || stop "OOS_SCOPE is not set: the start cannot be watched"
+	case $cmd in
+	cycle) old=$(ct=5 scope "$id_cmd" </dev/null 2>/dev/null) || old= ;;
+	on)
+		old=$(ct=5 scope "$id_cmd" </dev/null 2>/dev/null) || old=
+		[ -z "$old" ] || stop "the scope answers already: --until-started with on is for a scope that is off"
+		;;
+	*) stop "--until-started goes with on or cycle" ;;
+	esac
+fi
 case $cmd in
 status) outlet status ;;
 on) outlet on; echo on ;;
-off) hold; outlet off; echo off ;;
+off) hold; still_held; outlet off; echo off ;;
 cycle)
-	hold
-	outlet off
-	echo "off, on again in $wait s"
-	sleep "$wait"
-	outlet on
-	echo on
+	if [ "$power" = mcu ]; then
+		mcu_restart
+	else
+		hold
+		still_held
+		outlet off
+		echo "off, on again in $wait s"
+		sleep "$wait" 3>&-
+		outlet on
+		echo on
+	fi
 	;;
-*) stop "usage: bench-power.sh status | on | off | cycle [--wait S] [--force]" ;;
+*) stop "usage: bench-power.sh status | on | off | cycle [--wait S] [--force] [--until-started [--timeout S]]" ;;
 esac
+release
+[ $until_started = 0 ] || started "$old"
