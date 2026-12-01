@@ -313,6 +313,18 @@ A-D only use 0x1000, 0x4004, 0x4008, 0x400c, 0x4010-0x4018, 0x4068, 0x406c, 0x40
 - So one batch costs ~10 ms plus the time the triggers need: about 800 records/s with the probe-comp signal instead
   of ~30 with single frames. `frames` is capped by `max_frames` = 7 340 032 / segment size.
 
+## Frame grants when arming ahead
+
+The acquisition follows ADR 0081: a long batch arms at most the deposit workers' grant, with the existing minimum
+of five frames for the validity checks. An already armed batch keeps its count through the wait and read-out.
+Its successor starts from the uncapped batch plan for the configured settings and refreshes the workers' grant
+immediately before prearm. Both a larger and a smaller grant therefore reach the next arm, without changing the
+count or decoding settings of the batch just read. STOP disarms the successor; RUN and changed settings plan anew.
+
+This fixes grant adaptation within ADR 0081's rule; it introduces no new hardware operation. Verified on the host
+against the simulated unit (ADR 0053), including the frame count written to 0x4018 and the read-out range. This fix
+is not yet verified on hardware.
+
 ## Write spacing of the batch sequences
 
 Verified on the unit (DHO924S, 2026-11-25: device-test of acquisition, deep record and register sequences, 21 pass; 1 to
