@@ -1,10 +1,12 @@
 # Process memory (RSS) containment
 
 The device frame loop reads its own `VmRSS` from `/proc/self/status` once a second. Above 1536 MiB it logs and shows
-one warning per crossing. Above 2048 MiB it logs and requests the existing acquisition STOP once. RUN is held while
-RSS is rising or awaiting a stable sample. Two consecutive available samples no more than two seconds apart with non-increasing RSS release the hold, even above 2048 MiB; a sample below 1536 MiB also
-releases it. A sample crossing both thresholds emits the warning and STOP together. Recovery leaves
-acquisition stopped until the user requests RUN or Single.
+one warning per crossing. Above 2048 MiB it logs and requests the existing acquisition STOP once. RUN and Single
+are inhibited while RSS is rising or awaiting a stable sample. Two consecutive available samples no more than two
+seconds apart with non-increasing RSS permit an explicit RUN or Single, even above 2048 MiB; a sample below 1536 MiB
+also permits recovery. A sample crossing both thresholds emits the warning and STOP together. The acquisition gate
+stays held after RSS recovery until the user requests RUN or Single. AUTO, returning to live and other automatic RUN
+assignments cannot clear it. Rejected arms of an empty stored or SIM source do not request recovery.
 
 STOP retains the last records, history (including LA words), segmented history and the deep working set. Stable
 retained RSS never causes an exit, even above the hard limit. An exit requires sampled RSS to keep strictly rising

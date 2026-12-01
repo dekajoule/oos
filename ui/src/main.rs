@@ -736,7 +736,8 @@ fn memory_check(
         }
         Action::None => {}
     }
-    if !watchdog.recovering() && latch.held() && run_requested && ui.m.run == model::RunState::Run {
+    let resume = run_requested && !watchdog.recovering() && ui.m.run == model::RunState::Run;
+    if resume && latch.held() {
         if let Err(e) = latch.run() {
             eprintln!("oos-ui: memory RUN latch: {e}; staying stopped");
             ui.m.run = model::RunState::Stop;
@@ -745,7 +746,7 @@ fn memory_check(
     if run_requested && watchdog.recovering() {
         ui.toast("RUN held: RSS still rising or awaiting a stable sample");
     }
-    ui.memory_hold(watchdog.recovering() || latch.held());
+    ui.memory_hold(watchdog.recovering() || latch.held() || (ui.memory_held() && !resume));
     action
 }
 
@@ -1621,6 +1622,14 @@ mod tests {
             assert!(crate::ui::testkit::toast_text(&ui).unwrap().contains("RUN held"));
             memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(2), Some(high + 1));
             assert_eq!(ui.m.run, model::RunState::Stop);
+            // Recovery alone must not release automatic RUN assignments from other UI paths.
+            assert!(ui.memory_held());
+            ui.m.run = model::RunState::Run;
+            memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(2), None);
+            assert_eq!(ui.m.run, model::RunState::Stop);
+            ui.m.run = model::RunState::Run;
+            ui.step(0.0);
+            assert_eq!(ui.m.run, model::RunState::Stop);
             request(&mut ui, &mut scpi);
             memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(2), None);
             assert_ne!(ui.m.run, model::RunState::Stop, "{command}");
@@ -1706,11 +1715,14 @@ mod tests {
             assert!(latch.held());
         }
         std::fs::remove_dir(&path).unwrap();
-        latch.save().unwrap();
-        crate::ui::testkit::q(&mut s, &mut ui, &cv, ":RUN");
-        memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(2), Some(SOFT_BYTES - 1));
-        assert_eq!(ui.m.run, model::RunState::Run);
-        assert!(!latch.held() && !path.exists());
+        for (second, command) in [(2, ":RUN"), (3, ":SING")] {
+            latch.save().unwrap();
+            ui.memory_hold(true);
+            crate::ui::testkit::q(&mut s, &mut ui, &cv, command);
+            memory_check(&mut ui, &mut w, &mut latch, Duration::from_secs(second), Some(SOFT_BYTES - 1));
+            assert_eq!(ui.m.run, model::RunState::Run, "{command}");
+            assert!(!latch.held() && !path.exists(), "{command}");
+        }
     }
 
     #[test]

@@ -249,6 +249,12 @@ impl Ui {
         }
     }
 
+    /// STOP remains gated after RSS recovers until an explicit arm is accepted.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn memory_held(&self) -> bool {
+        self.stop.memory_hold
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn memory_run_requested(&mut self) {
         self.stop.memory_run = true;

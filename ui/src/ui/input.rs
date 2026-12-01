@@ -1506,6 +1506,36 @@ mod tests {
         assert!(!ui.take_memory_run(), "an empty source must not request recovery");
     }
 
+    #[test]
+    fn scpi_recovery_requests_require_an_accepted_stored_or_sim_arm() {
+        for sim in [false, true] {
+            for loaded in [false, true] {
+                for command in [":RUN", ":SING"] {
+                    let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+                    if loaded {
+                        ui.refs[0] = Some(RefWave::test(vec![0.0, 1.0, 0.0], 1e-9, 0.0));
+                    }
+                    ui.offline.on = !sim;
+                    ui.offline.slot = 0;
+                    ui.session_is_sim = sim;
+                    ui.m.sim_slot = 0;
+                    ui.memory_hold(true);
+                    assert!(ui.record_mode());
+                    crate::ui::testkit::q(&mut scpi, &mut ui, &cv, command);
+                    assert_eq!(ui.m.run == RunState::Run, loaded, "{sim} {loaded} {command}");
+                    assert_eq!(ui.take_memory_run(), loaded, "{sim} {loaded} {command}");
+                    assert!(!ui.take_memory_run());
+                    if !loaded {
+                        assert_eq!(
+                            crate::ui::testkit::toast_text(&ui),
+                            Some("Load a waveform or start a simulation first")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn wheel(ui: &mut Ui, steps: i32, alt: bool) {
         ui.handle(Ev::Wheel { x: 10, y: 10, steps, ctrl: false, shift: false, alt });
     }

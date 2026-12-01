@@ -132,7 +132,7 @@ impl RunLatch {
         )
     }
 
-    /// Only an accepted RUN clears the durable hold, after RSS recovery.
+    /// Only an accepted RUN or Single clears the durable hold, after RSS recovery.
     pub fn run(&mut self) -> std::io::Result<()> {
         if self.held {
             match std::fs::remove_file(&self.path) {
