@@ -339,6 +339,17 @@ impl MathCh {
     }
 }
 
+/// The scale an FFT starts at in its unit (a new unit, Auto scale): 10 dB/div in dBV; in Vrms the step of
+/// `math_scales` nearest the source's `vpd` volts per division.
+pub fn fft_start_scale(vrms: bool, vpd: f64) -> usize {
+    if !vrms {
+        return MathCh::default().scale;
+    }
+    let steps = math_scales();
+    let far = |s: f64| (s.ln() - vpd.max(1e-12).ln()).abs();
+    (0..steps.len()).min_by(|&a, &b| far(steps[a]).total_cmp(&far(steps[b]))).unwrap_or(0)
+}
+
 /// The math waveform (not for FFT/Off); `fc` = filter corner/centre frequency, `bw` = band filter bandwidth.
 pub fn compute(op: MathOp, a: &[f32], b: &[f32], dt: f64, fc: f64, bw: f64) -> Vec<f32> {
     match op {

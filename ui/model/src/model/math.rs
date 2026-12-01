@@ -70,18 +70,7 @@ impl Model {
             return;
         }
         self.math_offset = 0.0;
-        self.math_scale = if vrms {
-            let vpd = self.ch.get(self.math_a).map_or(1.0, |c| c.volts_per_div() as f64);
-            let steps = crate::math::math_scales();
-            let mut best = 0;
-            for (i, s) in steps.iter().enumerate() {
-                if (s.ln() - vpd.ln()).abs() < (steps[best].ln() - vpd.ln()).abs() {
-                    best = i;
-                }
-            }
-            best
-        } else {
-            crate::math::MathCh::default().scale
-        };
+        let vpd = self.ch.get(self.math_a).map_or(1.0, |c| f64::from(c.volts_per_div()));
+        self.math_scale = crate::math::fft_start_scale(vrms, vpd);
     }
 }

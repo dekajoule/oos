@@ -384,7 +384,7 @@ impl Ui {
     pub(super) fn math_fit(&mut self, k: usize) {
         let mut c = self.m.math_ch(k);
         if c.op == MathOp::Fft {
-            (c.scale, c.offset) = (3, 0.0);
+            (c.scale, c.offset) = (crate::math::fft_start_scale(c.vrms, f64::from(self.math_source_vpd(k))), 0.0);
         } else {
             let w = self.math_wave_of(k);
             let (mn, mx) =
