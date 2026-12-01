@@ -1036,6 +1036,7 @@ impl Device {
     fn show_finished_frame(&mut self) {
         let Some(g) = self.gpu.as_mut().filter(|g| self.gpu_pending.is_some() && g.answered()) else { return };
         let Some((tp, bp, th)) = self.gpu_pending.take() else { return };
+        let mut mark = stages::Mark::now();
         let back = tp.reads();
         let r = (|| -> Result<(), String> {
             g.collect(tp, Some(&mut self.cv))?;
@@ -1051,6 +1052,7 @@ impl Device {
             }
             Ok(())
         })();
+        mark.lap(stages::Stage::Show);
         if let Err(e) = r {
             (self.gpu, self.gpu_failed, self.hdmi_gpu, self.gpu_pending) = (None, true, None, None);
             eprintln!("oos-ui: GPU frame: {}", e);
