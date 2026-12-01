@@ -529,7 +529,13 @@ fn integration_reference_source_switch_interrupts_old_fence_and_new_single_accep
     for slot in 0..2 {
         let values = (0..4000).map(|i| if slot == 0 || i % 40 < 20 { -0.5 } else { 0.5 }).collect();
         ui.commit_waveform_traces_at(
-            vec![crate::store::WaveTrace { v: values, dt: 1e-9, t0: 2e-6, label: format!("R{}", slot + 1) }],
+            vec![crate::store::WaveTrace {
+                envelope: false,
+                v: values,
+                dt: 1e-9,
+                t0: 2e-6,
+                label: format!("R{}", slot + 1),
+            }],
             "source-change",
             slot,
         )

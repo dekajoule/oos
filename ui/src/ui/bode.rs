@@ -523,6 +523,13 @@ impl Ui {
     fn bode_point(&mut self, rec: &Record, f: f64) -> bool {
         let (inp, out) = (self.m.bode_in, self.m.bode_out);
         let mode = self.m.bode_mode;
+        for id in [inp, out] {
+            if let Some(reason) = self.wave_input(rec, id).timing_problem() {
+                self.bode.no_phase = Some(reason);
+                self.bode_finish(&format!("Bode: {reason}"));
+                return false;
+            }
+        }
         if inp == out && self.bode_gen() == BUILTIN {
             let Some(s) = self.wave_samples(rec, out) else { return false };
             if let Some((a, _, _)) = bode::sine_fit(&s.v, s.dt, f).filter(|_| self.m.afg_ampl > 0.0) {
@@ -684,7 +691,10 @@ impl Ui {
             return "Free sweep: a channel is missing in the record".into();
         }
         // min/max pairs at the scan time bases
-        let envelope = self.meas_frame(rec, out).is_some_and(|(f, _, _)| f.envelope);
+        let envelope = [Some(out), inp]
+            .into_iter()
+            .flatten()
+            .any(|c| self.wave_input(rec, WaveId::Ch(c)).timing_problem().is_some());
         let hyst = m.trig_hyst_div() * m.ch[sync].volts_per_div();
         let rising = m.bode_sync_slope != Slope::Fall;
         let Some(ts) = bode::sync_start(vs, dt, self.meas_t0(rec, sync), m.bode_sync_level, hyst, rising, sw.time)
@@ -1191,6 +1201,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            input: Default::default(),
         });
         ui.m.run = RunState::Stop;
         ui.bode_update();
@@ -1229,6 +1240,14 @@ mod tests {
         assert!(ui.bode.points.iter().all(|&(f, g, _)| (g - truth(f).0).abs() < 0.5));
         assert_eq!(ui.bode.no_phase, Some("No phase without an input channel"));
         ui.render(&mut cv);
+        // Stored scan envelopes can supply amplitude, never phase, even without a native frame.
+        ui.m.bode_sw_in = 1;
+        let mut envelope = ui.last[0].as_ref().unwrap().clone();
+        envelope.input = crate::wave::SampleKind::Envelope;
+        envelope.pairs = true;
+        let _ = ui.free_analyse(&envelope);
+        assert!(!ui.bode.points.is_empty() && ui.bode.points.iter().all(|p| p.2.is_nan()));
+        assert_eq!(ui.bode.no_phase, Some("No phase at slow time bases (min/max data)"));
     }
 
     #[test]
@@ -1581,5 +1600,21 @@ mod tests {
         assert!(m.bode_usb && m.bode_gen == 5 && m.bode_addr == "192.168.1.100:5555");
         let old: String = text.lines().filter(|l| !l.starts_with("bode_link")).map(|l| format!("{}\n", l)).collect();
         assert!(!crate::store::parse_setup(&old).unwrap().bode_usb);
+    }
+    #[test]
+    fn stepped_bode_rejects_envelopes_and_peak_samples() {
+        use crate::wave::SampleKind;
+        for input in [SampleKind::Envelope, SampleKind::Peak] {
+            let mut ui = crate::ui::testkit::demo_ui();
+            let mut rec = Ui::blank_record();
+            rec.input = input;
+            rec.ch[0] = [-1.0, 1.0].repeat(128);
+            rec.ch[1] = rec.ch[0].clone();
+            rec.dt = 1e-3;
+            ui.bode.running = true;
+            assert!(!ui.bode_point(&rec, 100.0));
+            assert!(!ui.bode.running && ui.bode.points.is_empty());
+            assert_eq!(ui.bode.no_phase, input.timing_problem());
+        }
     }
 }

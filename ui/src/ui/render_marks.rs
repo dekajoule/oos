@@ -653,6 +653,7 @@ mod sample_marks_tests {
             la: None,
             pairs: false,
             peak: false,
+            input: Default::default(),
         });
         let mut cv = Canvas::new(PANEL_W, PANEL_H);
         ui.draw_sample_marks(&mut cv);

@@ -620,10 +620,17 @@ fn power(inp: &mut input::Inputs, a: ui::PowerAction) {
 #[cfg(target_os = "linux")]
 const POWER_WAIT_MS: u64 = 3000;
 
+/// The spectrum thread is opt-in until it has been verified on hardware (ADR 0010).
+#[cfg(any(target_os = "linux", test))]
+const ANALYSIS_BACKGROUND: sysconf::Flag = sysconf::Flag { key: "analysis.background", env: None, on: "on" };
+
 #[cfg(target_os = "linux")]
 fn device_main(mut ui: Ui, args: &[String]) {
     use board::Board;
     ui.measure_in_background();
+    if ANALYSIS_BACKGROUND.get() {
+        ui.analysis_in_background();
+    }
     let mut disp = open_display(&mut ui);
     let mut inp = input::Inputs::open(args);
     // "app UI loaded", sent once at the end of the start-up (board.md section 4)
@@ -1502,6 +1509,14 @@ fn pick_addresses(mut v: Vec<(String, std::net::Ipv4Addr, bool)>) -> ((String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectrum_background_is_opt_in() {
+        ANALYSIS_BACKGROUND.check_both_files();
+        assert!(!ANALYSIS_BACKGROUND.of(None, ""));
+        assert!(!ANALYSIS_BACKGROUND.of(None, "analysis.background = off"));
+        assert!(ANALYSIS_BACKGROUND.of(None, "analysis.background = on"));
+    }
 
     /// eth0 with the fallback address it took before the hand-set one (seen on a DHO924S, 2026-11-16): both the top
     /// bar and the Network page show the hand-set one.

@@ -320,7 +320,16 @@ pub fn resample(
     });
     // LA: the same shift as the analog record (software trigger at `ti` instead of the hardware point `pre`)
     let la = f.la.as_ref().map(|l| crate::logic::LaRec { t0: l.t0 - (ti - f.pre as f64) * f.dt, ..l.clone() });
-    crate::wave::Record { t0: t_first, dt, ch, triggered, partial: f.partial, raw, la, pairs, peak }
+    let input = if f.envelope {
+        crate::wave::SampleKind::Envelope
+    } else if peak {
+        crate::wave::SampleKind::Peak
+    } else if m.acq == AcqMode::HiRes {
+        crate::wave::SampleKind::HiRes
+    } else {
+        crate::wave::SampleKind::Raw
+    };
+    crate::wave::Record { t0: t_first, dt, ch, triggered, partial: f.partial, raw, la, pairs, peak, input }
 }
 
 #[cfg(test)]

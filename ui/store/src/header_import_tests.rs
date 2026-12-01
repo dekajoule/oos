@@ -68,6 +68,7 @@ fn header_import_isf_envelope_preserves_pairs_and_requires_complete_data() {
     b.extend([-2i8 as u8, 2, -1i8 as u8, 1]);
     let traces = parse_wave(&b, "envelope.isf").unwrap();
     assert_eq!(traces.len(), 2);
+    assert!(traces.iter().all(|t| t.envelope));
     assert_eq!(traces[0].v, [-2.0, -1.0]);
     assert_eq!(traces[1].v, [2.0, 1.0]);
     let short = b":WFMPRE:BYT_NR 1;NR_PT 2;PT_FMT ENV;XINCR 1;:CURVE #13\0\x01\x02";
