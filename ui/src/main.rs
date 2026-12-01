@@ -615,6 +615,7 @@ fn power(inp: &mut input::Inputs, a: ui::PowerAction) -> bool {
 #[cfg(any(target_os = "linux", test))]
 fn resume_setup_storage(closed: bool, has_data: bool, reopen: impl FnOnce() -> Result<String, String>) -> bool {
     if !closed || !has_data {
+        eprintln!("oos-ui: power did not go; setup storage stayed writable");
         return true;
     }
     match reopen() {
@@ -1546,6 +1547,17 @@ mod tests {
         assert!(resume_setup_storage(true, false, || panic!("RAM needs no reopen")));
         assert!(resume_setup_storage(true, true, || Ok("writable".into())));
         assert!(!resume_setup_storage(true, true, || Err("read only".into())));
+    }
+
+    #[test]
+    fn failed_power_logs_when_storage_stayed_writable() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::failed_power_resumes_saving_unless_reopening_storage_fails", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(log.matches("oos-ui: power did not go; setup storage stayed writable").count(), 2, "{log}");
     }
 
     #[test]
