@@ -12,8 +12,9 @@ a record leave out what pairs cannot give: Mean, RMS, AC RMS, Std dev, Area and 
 
 ## Design
 
-- The UI publishes `Shared::deep_raw` (`deepmeas::want`): on, Normal acquisition, and a shown measurement or the
-  software DVM needs samples. `every` in Single.
+- The UI publishes `Shared::deep_raw` (`deepmeas::want`): on, Normal acquisition, and a shown measurement, the
+  software DVM, the Spectrum or a Math FFT of a channel needs samples. `every` in Single. Between the raw records a
+  Math FFT keeps its last spectrum (`Ui::math_record`, `fft_held`), as the measurements keep their last values.
 - After a compressed deep batch (`deep_raw_settings`: compression on, no window, record above 1 M, Normal, no LA) the
   acquisition thread reads the screen window of the newest frame once more, raw (`seq::read_raw_again` with a window),
   before the next arm, as the live compression's raw newest frame does. Window: `screen_window`'s rule (screen and a

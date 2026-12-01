@@ -54,6 +54,10 @@ impl Default for Math {
 #[derive(Default)]
 pub(super) struct State {
     cache: [Cached; NMATH],
+    /// the last spectrum of each FFT channel and the settings it was made with (`math_settings_key`): shown while a
+    /// newer one is computed or while its channel's records are min/max pairs between raw ones (`fft_held`), so the
+    /// trace does not blink or vanish on deep records
+    last_fft: [Option<(u64, Arc<Signal>)>; NMATH],
     worker: Option<Worker<Job, Answer>>,
     /// (operation, source A, source B, scale, FFT in Vrms) of each channel at the last tick, and which channels wait to
     /// be refitted
@@ -383,7 +387,13 @@ impl Ui {
     }
 
     pub(super) fn math_record(&self, k: usize) -> Result<Option<Arc<Signal>>, &'static str> {
-        let key = self.math_key(k)?;
+        let fft = self.m.math_ch(k).op == MathOp::Fft;
+        let settings = self.math_settings_key(k);
+        // an FFT's last spectrum, while a newer one is not there (`State::last_fft`)
+        let last = |state: &State| {
+            state.last_fft[k].as_ref().filter(|(s, _)| fft && *s == settings).map(|(_, signal)| signal.clone())
+        };
+        let key = self.math_key(k);
         {
             let mut state = self.math.state.borrow_mut();
             if let Some(worker) = &mut state.worker {
@@ -391,15 +401,27 @@ impl Ui {
                     state.cache[answer.slot] = Some((answer.key, answer.signal));
                 }
             }
-            if let Some((stored, value)) = &state.cache[k] {
-                if *stored == key {
-                    return value.clone().map(Some);
+            if let (Ok(key), Some((stored, value))) = (&key, &state.cache[k]) {
+                if stored == key {
+                    let value = value.clone();
+                    if let Ok(signal) = &value {
+                        if fft {
+                            state.last_fft[k] = Some((settings, signal.clone()));
+                        }
+                    }
+                    return value.map(Some);
+                }
+            }
+            if fft && self.fft_held() {
+                if let Some(signal) = last(&state) {
+                    return Ok(Some(signal));
                 }
             }
             if state.worker.as_ref().is_some_and(Worker::busy) {
-                return Ok(None);
+                return key.map(|_| last(&state));
             }
         }
+        let key = key?;
         let mut inputs = Vec::new();
         for id in self.math_inputs(k)? {
             let Some(w) = self.math_source_record(id, k) else {
@@ -415,11 +437,33 @@ impl Ui {
         if large {
             let mut state = self.math.state.borrow_mut();
             let _ = state.worker.get_or_insert_with(open_worker).submit(job);
-            return Ok(None);
+            return Ok(last(&state));
         }
         let signal = compute_job(&job).map(Arc::new);
-        self.math.state.borrow_mut().cache[k] = Some((key, signal.clone()));
+        let mut state = self.math.state.borrow_mut();
+        state.cache[k] = Some((key, signal.clone()));
+        if let (true, Ok(s)) = (fft, &signal) {
+            state.last_fft[k] = Some((settings, s.clone()));
+        }
         signal.map(Some)
+    }
+
+    /// The settings that make math channel `k`'s samples, without the record they are made from: an FFT keeps its
+    /// last spectrum (`State::last_fft`) only while they stay the same.
+    fn math_settings_key(&self, k: usize) -> u64 {
+        let mut h = DefaultHasher::new();
+        let c = self.m.math_ch(k);
+        (format!("{:?} {:?}", c.op, c.win), c.a, c.b, c.fc.to_bits(), c.bw.to_bits(), &self.m.math_expr[k])
+            .hash(&mut h);
+        h.finish()
+    }
+
+    /// Whether the newest record is min/max pairs between raw reads of its batch (a deep record, or the live
+    /// compression, while running): an FFT keeps its last spectrum, as the measurements and the Spectrum do
+    /// (deepmeas.rs, compress.rs).
+    fn fft_held(&self) -> bool {
+        let shown = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
+        crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown)
     }
 }
 
@@ -649,5 +693,39 @@ mod tests {
         assert_eq!(ui.fft_axis(), Some(0), "the FFT's menu is open");
         ui.m.math = MathOp::Sub;
         assert_eq!(ui.fft_axis(), None, "not an FFT");
+    }
+
+    /// Running on the live compression, a record of min/max pairs comes between the raw ones: the FFT keeps showing the
+    /// spectrum of the last raw record instead of failing on the pairs (it blinked or vanished at 1 M points and more).
+    #[test]
+    fn an_fft_keeps_its_last_spectrum_over_records_of_pairs() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.m.run = RunState::Run;
+        (ui.m.math, ui.m.math_a) = (MathOp::Fft, 0);
+        for (c, ch) in ui.m.ch.iter_mut().enumerate() {
+            ch.on = c == 0;
+        }
+        let n = 4096;
+        let frame = |seq: u64, envelope: bool| {
+            Arc::new(crate::board::Frame {
+                seq,
+                dt: 1e-6,
+                pre: n / 2,
+                envelope,
+                ch: [(0..n).map(|i| (i as f32 * 0.3).sin()).collect(), Vec::new(), Vec::new(), Vec::new()],
+                acq: (1e6, 1_000_000),
+                ..Default::default()
+            })
+        };
+        let record = |ui: &Ui, f: &Arc<crate::board::Frame>| {
+            crate::wave::to_record(f, &ui.m, 3600, n as f64 * 1e-6, -(n as f64) * 0.5e-6)
+        };
+        ui.last[0] = Some(record(&ui, &frame(1, false)));
+        let raw = ui.math_record(0).unwrap().expect("a spectrum of the raw record");
+        ui.last[0] = Some(record(&ui, &frame(2, true)));
+        let held = ui.math_record(0).unwrap().expect("the last spectrum over the pairs");
+        assert!(Arc::ptr_eq(&raw, &held));
+        ui.m.run = RunState::Stop;
+        assert!(ui.math_record(0).is_err(), "stopped on pairs: no raw record is coming");
     }
 }

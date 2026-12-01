@@ -39,6 +39,15 @@ impl Model {
         (self.fft_center, self.fft_span) = (c.center, c.span);
     }
 
+    /// Whether a Math FFT reads a channel that is on: it needs the samples of deep records, not their min/max pairs
+    /// (`deepmeas::want` of oos-ui).
+    pub fn fft_needs_raw(&self) -> bool {
+        (0..crate::math::NMATH).any(|k| {
+            let c = self.math_ch(k);
+            c.op == MathOp::Fft && self.ch.get(c.a).is_some_and(|ch| ch.on)
+        })
+    }
+
     /// Makes math channel `k` the one the menu edits.
     pub fn math_select(&mut self, k: usize) {
         self.maths[self.math_sel] = self.math_ch(self.math_sel);
