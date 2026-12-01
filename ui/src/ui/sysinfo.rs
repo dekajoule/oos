@@ -381,7 +381,7 @@ fn agreement() -> &'static crate::board::profile::Agreement {
 /// the kernel agrees and how many service terms are measured.
 fn profile_rows(p: &crate::board::profile::Profile, seen: &crate::board::profile::Agreement) -> Vec<Row> {
     use crate::board::profile::Agreement;
-    let kib = |b: usize| if b >= 1 << 20 { format!("{} MiB", b >> 20) } else { format!("{} KiB", b >> 10) };
+    let kib = |b: usize| if b >= 1 << 20 { format!("{}M", b >> 20) } else { format!("{}K", b >> 10) };
     let mut b = vec![Row::Head("Pipeline profile".into())];
     let cores = p
         .clusters
@@ -431,8 +431,8 @@ mod tests {
         use crate::board::profile::Agreement;
         let rows = profile_rows(&crate::board::dho::profile::PROFILE, &Agreement::Agrees { complete: false });
         let has = |key: &str, val: &str| rows.iter().any(|r| matches!(r, Row::Kv(k, v, _) if k == key && v == val));
-        assert!(has("Cores (L1d/L2)", "4 x 32 KiB/512 KiB, 2 big x 32 KiB/1 MiB"));
-        assert!(has("Worker budget", "L1d 32 KiB, L2 share 128 KiB"));
+        assert!(has("Cores (L1d/L2)", "4 x 32K/512K, 2 big x 32K/1M"));
+        assert!(has("Worker budget", "L1d 32K, L2 share 128K"));
         assert!(has("Line, vector", "64 B, 16 B"));
         assert!(has("Kernel's view", "cores agree, no cache sizes"));
         assert!(has("Service terms", "0 of 5 measured"));
