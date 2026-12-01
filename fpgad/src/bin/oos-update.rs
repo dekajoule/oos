@@ -10,8 +10,9 @@
 //!                                          check the signature and the image (dry run without --execute), then start
 //!                                          the new image by kexec with nothing written; that start
 //!                                          installs it (rollback slot, recovery, read back, OOS armed), then restarts
-//!                                          warm into its first trial start. --no-kexec (also: no 'trial kexec') and
-//!                                          --new-dt (another device tree, which kexec cannot try) write it directly;
+//!                                          warm into its first trial start only with update.warm_restart = on.
+//!                                          --no-kexec (also: no 'trial kexec') and --new-dt (another device tree,
+//!                                          which kexec cannot try) write it directly;
 //!                                          it starts on trial at the next power-on
 //!   oos-update kexec-check FILE.oosupd     load the package's kernel and initramfs for a kexec start and unload them
 //!                                          again: nothing written, no restart
@@ -29,7 +30,7 @@
 //!                                          persist: OOS arms itself again after every confirmed start
 //!   oos-update boot                        rcS, early: count the start of a trial image; a trial image that starts
 //!                                          a second time without confirmation is rolled back at once
-//!                                          exit 10 after a kexec install: rcS must restart warm before acquisition
+//!                                          exit 10 after a kexec install: rcS may restart warm when opted in
 //!   oos-update watch [--status FILE]       rcS, background: judge the start (oos-ui stable 20 s and start-up
 //!                                          finished = good; 3 oos-ui crashes or no end in 180 s = bad), then confirm
 //!                                          (+ arm in persist mode) or roll back; message in /tmp/oos-update.notice
@@ -619,7 +620,7 @@ fn stop_watcher() {
 
 /// rcS, in the start by kexec: this kernel reached rcS and found the card and /oos. Now the package is installed for
 /// real. The kexec start is no trial start (its device tree and loader path are the old build's, the display comes up
-/// from another state): the next warm start is the first one. True only after an install with OOS armed.
+/// from another state): the next ordinary start is the first one. True only after an install with OOS armed.
 fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
     let pk = read_file(kexec::PACKAGE);
     let build = update::running_build().unwrap_or_default();
@@ -694,7 +695,7 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
         }
     }
     notice(&format!(
-        "Update {} installed after its kexec start. Restarting warm into its trial start; it confirms itself about 20 s after the start-up",
+        "Update {} installed after its kexec start. Power-cycle into its trial start, or rcS restarts with update.warm_restart = on; it confirms itself about 20 s after the start-up",
         short
     ));
     true
@@ -823,11 +824,10 @@ fn boot(a: &Args) {
         return; // no update state yet
     }
     match kx {
-        // not the trial start of anything: a failed install, or the install, whose trial begins with the warm restart
-        // that follows it
+        // not a trial start: a failed install, or the install whose trial begins at the next ordinary start
         Some(f) => {
             if finish_kexec(a, &p, f) {
-                std::process::exit(10); // rcS restarts before starting the board, UI or watcher
+                std::process::exit(10); // rcS restarts before acquisition only when opted in
             }
             return;
         }

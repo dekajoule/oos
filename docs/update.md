@@ -7,8 +7,10 @@ and its confirmation. **Not yet verified on hardware: the automatic rollback of 
 
 The kexec trial start (below) ran on the unit (2026-11-08): from `install --execute` to the installed build about 20 s,
 then the power-on as trial start, confirmed. Automatic warm restart after installation is host-tested only, not yet
-verified on hardware. Its first run had shown that the network links and the display must stop
-first (step 3): the package arrived damaged and the display stayed dark. In the kexec start the kernel warns twice
+verified on hardware, so it is off by default. Set `update.warm_restart = on` in `/oos/system.conf` to opt in.
+Without it, power-cycle after installation; acquisition stays off in the install kernel. The first kexec run had
+shown that the network links and the display must stop first (step 3): the package arrived damaged and the display
+stayed dark. In the kexec start the kernel warns twice
 while the PCIe driver loads (`its_build_mapti_cmd`, `its_build_inv_cmd`: the interrupt translation tables of the
 previous kernel are still there), and every CPU reports "GICv3: CPUn: Booted with LPIs enabled, memory probably
 corrupted" for the same reason (the LPI tables are kept across kexec, see below); the display and the acquisition
@@ -80,17 +82,18 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
 4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the word and the package and
    runs the ordinary install from there: rollback slot, `recovery`, read back, `OOSK`. This start is no trial start:
    its device tree and loader path are the old build's, and the display comes up from another state. The watcher
-   judges nothing in it. After a successful write with `OOSK` verified, `boot` exits with status 10: rcS closes the
-   data partition and requests a warm restart before starting the board, UI or watcher. The DHO board also skips
+   judges nothing in it. After a successful write with `OOSK` verified, `boot` exits with status 10. Only with
+   `update.warm_restart = on` does rcS close the data partition and request a warm restart. By default it ends rcS
+   and waits for a power cycle. Both paths end before starting the board, UI or watcher. The DHO board also skips
    FPGA boot and acquisition whenever the kernel command line names the install start, including a failed install.
-   The warm restart is the first trial start, confirmed or rolled back as for any trial. If
+   The next ordinary start is the first trial start, confirmed or rolled back as for any trial. If
    the install fails after it began writing, the previous build is written back at once. A package that fails its
    check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed installs and
    installs without a verified `OOSK` selection do not request the automatic restart. rcS ends every install start
-   before the experimental ADC clock check, so a failed install cannot leave a clock-trial marker. Acquisition stays
-   off. The update log stays in RAM for diagnosis on the console. A restart that fails is tried once more as
-   `reboot -f`; if that fails too, rcS has ended before the network, so the log in `/tmp` cannot be reached:
-   power-cycle the scope.
+   before the experimental ADC clock check, so neither a successful nor a failed install can leave a clock-trial
+   marker. Acquisition stays off. The update log stays in RAM for diagnosis on the console. A restart that fails is
+   tried once more as `reboot -f`; if that fails too, rcS has ended before the network, so the log in `/tmp` cannot be
+   reached: power-cycle the scope.
 
 If the kernel hangs in step 4, the scope is power-cycled and the previous OOS build starts (stock in one-shot mode,
 as after every OOS start). The next OOS start finds the mark in the state and says that the update did not finish; so
@@ -319,7 +322,8 @@ DesignWare watchdog driver with `CONFIG_DW_WATCHDOG=y`, `CONFIG_WATCHDOG_HANDLE_
 for as long as nothing opens it; and nothing in `rootfs/` opens `/dev/watchdog` (busybox's `watchdog` applet is built
 but never started). So on OOS the "watchdog userspace open" step of the measurement above does not exist; a running
 watchdog is taken over by the next kernel's driver. Whether the loader starts it is read on a unit from
-`/sys/class/watchdog/watchdog0/state` and `timeout` (to do).
+`/sys/class/watchdog/watchdog0/state` and `timeout`. Pending before merge: the coordinator must supply both readings
+from a DHO804 running OOS, with the build, observation time and source log. No such reading is recorded here yet.
 
 Not yet verified on hardware here: watchdog continuity, last-ping age and takeover timing across either loader.
 Before release, measure both same-tree and changed-tree starts, including shutdown, purgatory and segment padding.

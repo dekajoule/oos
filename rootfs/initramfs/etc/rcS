@@ -16,11 +16,14 @@ st ok Linux "$(uname -r)"
 if [ -x /bin/oos-update ]; then
 	/bin/oos-update boot >> /tmp/oos-update.log 2>&1
 	if [ "$?" = 10 ]; then
-		# The install was read back and OOS armed. Only the warm start runs acquisition and judges the trial.
-		/bin/oos-data-close close >> /tmp/oos-update.log 2>&1
-		# rcS ends here, before the network: a restart that fails is tried once more without the orderly stop
-		reboot >> /tmp/oos-update.log 2>&1 || reboot -f >> /tmp/oos-update.log 2>&1 || \
-			echo "oos: warm restart failed; acquisition stays off" >> /tmp/oos-update.log
+		# The install was read back and OOS armed. Warm restart is opt-in until verified on hardware.
+		if [ "$(/bin/oos-conf update.warm_restart)" = on ]; then
+			/bin/oos-data-close close >> /tmp/oos-update.log 2>&1
+			# Retry a failed orderly restart once without the orderly stop.
+			reboot >> /tmp/oos-update.log 2>&1 || reboot -f >> /tmp/oos-update.log 2>&1 || \
+				echo "oos: warm restart failed; acquisition stays off" >> /tmp/oos-update.log
+		fi
+		# Gate off or restart failed: no clock trial, board start-up or network in the install kernel.
 		exit 0
 	fi
 fi

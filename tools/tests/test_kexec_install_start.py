@@ -1,6 +1,7 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
 """An install kernel restarts before acquisition. Fake board commands and update outcomes, no card or hardware."""
+import itertools
 import os
 import subprocess
 import tempfile
@@ -14,13 +15,13 @@ class KexecInstallStart(unittest.TestCase):
     def test_only_a_completed_install_requests_a_restart_before_board_startup(self):
         # Exercise the real clock guard too; later startup is represented by a fake board command.
         source = (ROOT / "rootfs/initramfs/etc/rcS").read_text().split("# 1)")[0]
-        for result, restart_result in ((0, 0), (1, 0), (10, 0), (10, 1)):
+        for result, restart_result, setting in itertools.product((0, 1, 10), (0, 1), ("", "off", "on", "true")):
             for word in ("", "oos.kexec=install", "oos.kexec=install,force,downgrade",
                          "x.oos.kexec=install", "oos.kexec=installation"):
-                self.check_start(source, result, restart_result, word)
+                self.check_start(source, result, restart_result, word, setting)
 
-    def check_start(self, source, result, restart_result, word):
-        with self.subTest(result=result, restart=restart_result, word=word), \
+    def check_start(self, source, result, restart_result, word, setting):
+        with self.subTest(result=result, restart=restart_result, word=word, setting=setting), \
                 tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / "bin").mkdir()
@@ -36,6 +37,11 @@ class KexecInstallStart(unittest.TestCase):
                 f = d / "bin" / name
                 f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit {code}\n')
                 f.chmod(0o755)
+            conf = d / "bin/oos-conf"
+            conf.write_text((ROOT / "rootfs/initramfs/bin/oos-conf").read_text())
+            conf.chmod(0o755)
+            settings = d / "system.conf"
+            settings.write_text(f"update.warm_restart = {setting}\n" if setting else "")
             # /tmp/ first: the temporary directory is under /tmp on Linux, and the paths made for the
             # programs must not be rewritten again
             script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{d}/bin/oos-")
@@ -43,17 +49,18 @@ class KexecInstallStart(unittest.TestCase):
             script += f'\n"{d}/bin/oos-board" early\n'
             r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls),
-                                        OOS_PROC=str(d)))
+                                        OOS_PROC=str(d), OOS_CONF_FILES=str(settings)))
             self.assertEqual(r.returncode, 0, r.stderr)
             got = [line.strip() for line in calls.read_text().splitlines()]
             self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
             restart = ["reboot", "reboot -f"] if restart_result else ["reboot"]
             install = word.startswith("oos.kexec=install") and word != "oos.kexec=installation"
-            expected = [] if install else ["oos-mount-rigol", "sync", "oos-board early"]
-            self.assertEqual(got[3:], ["oos-data-close close", *restart] if result == 10 else expected)
+            expected = [] if result == 10 or install else ["oos-mount-rigol", "sync", "oos-board early"]
+            opted_in = result == 10 and setting == "on"
+            self.assertEqual(got[3:], ["oos-data-close close", *restart] if opted_in else expected)
             self.assertEqual((d / "oos/clock-try").exists(), result != 10 and not install)
             self.assertEqual(limits.read_text(), "adc.clock_hz = 1300000000\n")
-            if result == 10 and restart_result:
+            if opted_in and restart_result:
                 self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
 
     def test_the_install_kernel_never_loads_or_starts_acquisition(self):
