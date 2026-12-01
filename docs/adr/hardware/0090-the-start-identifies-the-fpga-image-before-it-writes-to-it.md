@@ -1,6 +1,6 @@
 # ADR 0090: The start identifies the FPGA image before it writes to it, and falls back to the stock image once
 
-- Status: proposed
+- Status: accepted (2026-12-01, by the maintainer)
 - Date: 2026-11-29
 - Category: hardware
 
@@ -32,15 +32,16 @@ record of its own before any code.
 
 The start reads the image's ID first, through a read that can fail. Apart from the boot monitor's `BOOT`, which
 selects the slot, it writes nothing to the FPGA or its lines before the ID is known to be the stock image or a known
-own image. An image booted from a selectable own slot that does not answer with a known own ID within a fixed start bound
-leads to one boot of the stock slot and the stock backend. On the stock slot itself, an unknown ID stops the start.
+own image. An image booted from a selectable own slot that does not answer with a known own ID within a fixed start
+bound leads to one boot of the stock slot and the stock backend. On the stock slot itself, an unknown ID stops the
+start after the bounded `BOOT` retries.
 
 Principles:
 
 1. **ID first.** The board's register access gains a fallible read next to `rd`. The start reads the ID before it
    touches the PLL, the front-end lines or any register of the image. What an unknown ID leads to depends on the
    slot: after a boot of a slot other than the stock one it leads to the fallback of principle 3; on the stock slot
-   it stops the start with a status line, and nothing is written.
+   it stops the start after the bounded `BOOT` retries, with a status line, and nothing is written.
 2. **The stock start changes in order only.** Setting up the lines moves after the ID read. What the start ends with
    on the stock image stays the same. The pull request that implements this says "Behaviour: changed (order only)".
    Before that one is merged it is proven on a unit with the stock image, from a cold start and from a warm restart.
@@ -97,6 +98,9 @@ Invariants:
 
 - The stock start of every unit changes in order. That is a risk to the one path all users run. The unit test on the
   stock image, cold and warm, is the gate.
+- Narrowing `FPGA_SLOTS` also removes slot 0x000000 from `oos-fpgad fpga-boot --slot` and
+  `cold-boot --power-on --slot`. The implementation changes both command paths and replaces the planned
+  "fall back to slot 0x000000 once" in `docs/protocols/fpga-boot.md` with the stock-slot fallback.
 - The board's register access has two reads. New start code uses the fallible one until the image is identified.
 - A unit with a broken own image starts more slowly, by the start bound, and then runs as a stock unit.
 - The fallback is a `BOOT`, and `BOOT` is carried out by the boot monitor of the running image. An own image that hangs
@@ -105,7 +109,7 @@ Invariants:
 - Every new own image needs a compatible identity entry before OOS writes to it. An allowed slot can still contain
   something else; post-BOOT identification detects an incompatible answer, not the contents before boot.
 - These start and fallback rules are not yet verified on hardware. Their implementation needs the host tests above
-  and the stock cold/warm runs of principle 2; this proposed record changes no running code.
+  and the stock cold/warm runs of principle 2; this accepted record changes no running code.
 - Worth a second look if an image needs a write before it can answer its ID. Today none does.
 
 ## References
@@ -114,5 +118,7 @@ Invariants:
 - ADR 0010: unverified hardware functions are opt in.
 - ADR 0067: a board family is a module behind `Target` and `Board`.
 - `docs/protocols/cold-boot.md`, section 1.1: the stock start order.
-- `docs/protocols/fpga-image.md`, section 6: own FPGA images.
+- `docs/protocols/fpga-boot.md`: bounded `BOOT` retries and the planned slot-zero fallback.
+- `hal/src/dho/boot/io.rs`: `up_with_boot_retries` and the command paths that check `FPGA_SLOTS`.
+- `docs/protocols/fpga-image.md`, section 2: the running monitor and `BOOT`; section 6: own FPGA images.
 - `hal/src/dho/boot/regs.rs`: `FPGA_SLOTS`, the allowed slots of the DHO family.
