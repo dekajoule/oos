@@ -107,6 +107,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0088](code/0088-acquisition-and-drawing-follow-one-plan-per-screen-step-and-draw-a-record-from-one-pass-over-its-codes.md) | code | Acquisition and drawing follow one plan per screen step, and draw a record from one pass over its codes | proposed |
 | [0089](system/0089-an-empty-allowed-list-admits-this-network-only.md) | system | An empty Allowed list admits this network only, not every address | proposed |
 | [0092](system/0092-the-image-busybox-has-the-applets-host-tools-run-over-ssh.md) | system | The image's busybox has the applets the host tools run over SSH, flock among them | proposed |
+| [0098](code/0098-every-draw-adapter-shares-one-batch-contract.md) | code | Every draw adapter shares one batch and ownership contract | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents
