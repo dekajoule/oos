@@ -627,6 +627,20 @@ impl Ui {
         }
     }
 
+    fn picker_rows(&self, it: Item) -> Vec<(String, bool)> {
+        if it == Item::RemAllow {
+            return self.allow_picker_rows();
+        }
+        let current = self.value(it);
+        self.options(it)
+            .into_iter()
+            .map(|label| {
+                let applied = label == current;
+                (label, applied)
+            })
+            .collect()
+    }
+
     pub(super) fn draw_menu(&self, cv: &mut Canvas) {
         if !self.menu_open {
             return;
@@ -676,20 +690,7 @@ impl Ui {
         if let Some((bar, _)) = d.bar {
             bar.draw(cv);
         }
-        let picks = self.pick.map(|p| {
-            if p.it == Item::RemAllow {
-                self.allow_picker_rows()
-            } else {
-                let cur = self.value(p.it);
-                self.options(p.it)
-                    .into_iter()
-                    .map(|o| {
-                        let applied = o == cur;
-                        (o, applied)
-                    })
-                    .collect()
-            }
-        });
+        let picks = self.pick.map(|p| self.picker_rows(p.it));
         for (i, row) in d.rows.iter().enumerate() {
             if row.ctrl.w == 0 {
                 continue; // scrolled out of a long picker
