@@ -214,9 +214,10 @@ Install on a running OOS:
   the safety net of the kexec start (below). A dry run without `--execute` never starts the kexec restart, with or
   without `--no-kexec` (`kexec_stage` returns before it)
 
-The scope restarts into the new build by kexec, which installs itself (about a minute), then restarts warm
-automatically into its trial start; System > Update shows the result. If the screen stays dark after the restart,
-power-cycle: the previous build starts if the install did not finish. A package without `trial kexec`, `--no-kexec`
+The scope restarts into the new build by kexec, which installs itself (about a minute), then stops. Power-cycle
+into its trial start; System > Update shows the result. With `update.warm_restart = on`, the install instead
+restarts warm automatically into the trial start. If the screen stays dark after that restart, power-cycle:
+the previous build starts if the install did not finish. A package without `trial kexec`, `--no-kexec`
 and `--new-dt` write the image directly: then power-cycle to start it on trial.
 
 | command | |
@@ -323,11 +324,12 @@ for as long as nothing opens it; and nothing in `rootfs/` opens `/dev/watchdog` 
 but never started). So on OOS the "watchdog userspace open" step of the measurement above does not exist; a running
 watchdog is taken over by the next kernel's driver. Whether the loader starts it is read on a unit from
 `/sys/class/watchdog/watchdog0/state` and `timeout`. Reading on a DHO804 running OOS build 20261130-073252
-(kernel 6.12.115), 2026-11-30 23:35, from sysfs: `identity` Synopsys DesignWare Watchdog, `state` inactive,
+(kernel 6.12.115), reported on 2026-11-30, from sysfs: `identity` Synopsys DesignWare Watchdog, `state` inactive,
 `timeout` 30, `min_timeout` 1, `max_timeout` 0, `timeleft` 0, `bootstatus` 0, `nowayout` 0. The kernel log has
 `dw_wdt ff848000.watchdog: No valid TOPs array specified`: the device tree gives no timeout table, so the driver
 uses its default one and reports `max_timeout` 0. The loader does not leave the watchdog running on this unit, so
-nothing is taken over at a kexec start here.
+nothing is taken over at a kexec start here. The exact reading time is unverified: the source note records no
+time zone and its time conflicts with the commit time.
 
 Not yet verified on hardware here: watchdog continuity, last-ping age and takeover timing across either loader.
 Before release, measure both same-tree and changed-tree starts, including shutdown, purgatory and segment padding.
