@@ -873,11 +873,13 @@ fn a_client_that_reads_nothing_does_not_hold_the_frame_loop() {
     assert_eq!(&answer[..n], b"0\n");
     let reader = std::thread::spawn(move || {
         let mut got = Vec::new();
+        let mut replies = 0;
         slow.set_read_timeout(Some(HANG)).unwrap();
         let mut b = vec![0u8; 1 << 16];
-        while got.iter().filter(|&&c| c == b'\n').count() < 40 {
+        while replies < 40 {
             let k = slow.read(&mut b).expect("the replies keep coming");
             assert!(k > 0, "closed before all replies were there");
+            replies += b[..k].iter().filter(|&&c| c == b'\n').count();
             got.extend_from_slice(&b[..k]);
         }
         got

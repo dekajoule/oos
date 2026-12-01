@@ -400,10 +400,7 @@ impl<P: port::Port> Loop<P> {
         let stop_view = lock(&self.out).stop_view;
         match stop_view {
             Some(v)
-                if hold
-                    && (self.stop.last_batch.is_some() || self.config.current.is_some())
-                    && self.config.mode == Slow::Off
-                    && req.mode == Slow::Off =>
+                if hold && self.stop.last_batch.is_some() && self.config.mode == Slow::Off && req.mode == Slow::Off =>
             {
                 if let Err(e) = self.stop.view::<P>(v, io!(self, stamp), &mut self.lines, &mut self.cores) {
                     self.read_failed(e);
@@ -535,10 +532,12 @@ impl<P: port::Port> Loop<P> {
         let mut g = lock(&self.out);
         // Recovery abandons the ring record; a pending view must not block reconfiguration.
         g.stop_view = None;
-        if g.seg.phase != crate::board::SegPhase::Idle {
+        if g.seg.running || g.seg.phase != crate::board::SegPhase::Idle {
             // Keep completed segment readings and the last shown record after a failed transfer.
             g.seg.phase = crate::board::SegPhase::Done;
+            g.seg.done_run = g.seg.run;
             g.seg.running = false;
+            g.seg.want = None;
         }
         drop(g);
         if kind == std::io::ErrorKind::TimedOut {

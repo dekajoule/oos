@@ -123,7 +123,9 @@ Optional LA, live-compression and deep-window raw re-reads report failures and r
 after three consecutive failures until the next configuration. Timeout failures still count in `dma timeouts`.
 A segment read failure retains completed segment readings, timestamps from successful plays in the failing batch
 and the last shown record. A failed STOP replay abandons its pending view and ring record so reconfiguration and
-RUN can resume after recovery.
+RUN can resume after recovery. A republished STOP view cannot block the hold path without a retained replay record.
+A failed segment generation stays Done despite a stale RUN poll; abandoned read requests are cleared. Only a new
+recording generation may start another capture.
 
 Calibration and generator changes wait during recovery and backoff: calibration owns the FPGA and AFEs, and a
 generator change disarms capture and aborts segments. Measurement side jobs and configuration wait too. STOP requests

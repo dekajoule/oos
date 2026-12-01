@@ -72,6 +72,17 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
         let g = lock(out);
         (g.seg.run, g.seg.running, g.seg.want)
     };
+    // A failed transfer retires this generation. A stale UI RUN poll cannot restart it or read an abandoned ring.
+    if run.is_none() {
+        let mut g = lock(out);
+        if g.seg.phase == SegPhase::Done && g.seg.done_run == cmd {
+            g.seg.running = false;
+            g.seg.want = None;
+            drop(g);
+            clock.sleep_us(10000);
+            return Ok(false);
+        }
+    }
     if running && run.as_ref().map_or(0, |r| r.run) != cmd {
         if run.as_ref().is_some_and(|r| r.recording) {
             seg::stop(state, bar, c2h, clock)?;

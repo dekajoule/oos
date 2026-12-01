@@ -286,6 +286,18 @@ fn a_failed_stop_view_allows_reconfiguration_and_run_after_recovery() {
     let configs = l.config.configs;
     {
         let mut g = lock(&l.out);
+        g.stop_view = Some((s.tdiv, 0.0));
+    }
+    for _ in 0..12 {
+        l.pass();
+    }
+    assert!(l.config.configs > configs, "a held, republished view cannot block recovery");
+    let before = l.clock.now_us();
+    l.pass();
+    assert!(l.clock.now_us() > before, "STOP reaches the hold path after reconfiguration");
+    assert_eq!(l.n, seq, "STOP cannot acquire a replacement capture");
+    {
+        let mut g = lock(&l.out);
         g.hold = false;
         // Even a view republished before the UI observes recovery cannot stall the worker.
         g.stop_view = Some((s.tdiv, 0.0));
@@ -333,5 +345,33 @@ fn segment_failure_keeps_stamps_completed_in_the_failing_pass() {
         assert!(g.seg.times.windows(2).all(|t| t[0].unwrap() < t[1].unwrap()));
         assert_eq!(g.seg.read, 0, "no waveform batch completed");
         assert_eq!(g.frame.seq, kept.seq);
+        let times = g.seg.times.clone();
+        let run = g.seg.run;
+        drop(g);
+        {
+            // The UI can publish RUN and a segment view before observing Done.
+            let mut g = lock(&l.out);
+            g.seg.running = true;
+            g.seg.want = Some(0);
+        }
+        for _ in 0..12 {
+            l.pass();
+        }
+        {
+            let g = lock(&l.out);
+            assert_eq!(g.seg.times, times);
+            assert_eq!(g.seg.phase, crate::board::SegPhase::Done);
+            assert!(!g.seg.running);
+            assert!(g.seg.want.is_none());
+            assert_eq!(g.frame.seq, kept.seq);
+        }
+        {
+            let mut g = lock(&l.out);
+            g.seg.run = run + 1;
+            g.seg.running = true;
+        }
+        l.pass();
+        assert_eq!(lock(&l.out).seg.phase, crate::board::SegPhase::Recording);
+        assert_eq!(lock(&l.out).seg.done_run, run + 1);
     }
 }
