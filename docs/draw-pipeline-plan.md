@@ -60,9 +60,9 @@ is a follow-up to this documentation-only change; it must record the required ce
 claiming an improvement.
 
 Dense-gain versus sparse-regression numbers on the stock FPGA image are still to come: main versus a candidate PR
-with `tools/device-bench.py`. Fork parity is to be measured with `tools/device-bench.py`, using the published fork
-v0.2.x release and the tool's `fork` views. No parity pass is claimed. The proposed rules are not yet verified on
-hardware.
+with `tools/device-bench.py`. Fork parity is to be measured with `tools/device-bench.py`, using the
+yottabytesolutions/oos v0.2.2 baseline pinned in the [proposed parity gate](#proposed-parity-gate) and the tool's
+`fork` views. No parity pass is claimed. The proposed rules are not yet verified on hardware.
 
 ## Hardware figures of the DHO800/DHO900
 
