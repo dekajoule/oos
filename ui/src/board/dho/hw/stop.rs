@@ -8,7 +8,7 @@
 use super::decode::decode_with;
 use super::plan::{disarm, final_replay, stop_plan};
 use super::slow::Io;
-use super::{execute, port, report};
+use super::{execute, port};
 use crate::board::{lock, Frame};
 use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::hz;

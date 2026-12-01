@@ -10,7 +10,7 @@ use super::settings::raw_newest;
 #[cfg(any(target_os = "linux", test))]
 use crate::board::Frame;
 use oos_hal::dho::hz;
-use oos_hal::dho::seq::Settings;
+use oos_hal::dho::seq::{self, Settings};
 
 /// Sets `prearm_on` for the calling thread (tests: the live run, `liverun.rs`).
 #[cfg(test)]
@@ -44,7 +44,7 @@ pub(super) struct Armed {
     next: Option<(Settings, u64)>,
     pub(super) unconfirmed: bool,
     failed_disarms: u8,
-    disarm_error: Option<String>,
+    disarm_error: Option<seq::Error>,
     pub(super) retained: Option<(Settings, hz::Params, u32)>,
 }
 
@@ -69,7 +69,7 @@ impl Armed {
         self.failed_disarms >= 3
     }
 
-    pub(super) fn take_disarm_error(&mut self) -> Option<String> {
+    pub(super) fn take_disarm_error(&mut self) -> Option<seq::Error> {
         self.disarm_error.take()
     }
 
@@ -102,7 +102,7 @@ pub(super) fn disarm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
         return;
     }
     if armed.invalidate() || armed.unconfirmed {
-        match oos_hal::dho::seq::disarm(state, bar, c2h, clock, |_| {}) {
+        match seq::disarm(state, bar, c2h, clock, |_| {}) {
             Ok(()) => armed.confirmed(),
             Err(e) => {
                 armed.unconfirmed = true;

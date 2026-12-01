@@ -214,7 +214,6 @@ impl Default for Seen {
 pub(super) struct Stop {
     #[cfg(any(target_os = "linux", test))]
     pub memory_run: bool,
-    #[cfg(any(target_os = "linux", test))]
     pub memory_hold: bool,
     /// the request number of the final frame, counted at every RUN (`OperationToken::Stop`)
     pub final_req: u64,
