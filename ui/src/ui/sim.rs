@@ -461,6 +461,7 @@ impl Ui {
         let replaced =
             self.refs[slot].as_ref().filter(|r| !continuing && r.label != lane.name).map(|r| r.label.clone());
         self.refs[slot] = Some(RefWave {
+            input: Default::default(),
             src: 0,
             color: 0,
             label: lane.name.into(),
@@ -701,6 +702,7 @@ impl Ui {
         let dt = serial::dt_of(&request.lane);
         let midpoint = 0.5 * (request.lane.v_high + request.lane.v_low);
         self.refs[request.slot] = Some(RefWave {
+            input: Default::default(),
             src: 0,
             color: previous.as_ref().map_or(0, |r| r.color),
             label: request.lane.name.into(),

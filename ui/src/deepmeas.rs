@@ -30,11 +30,12 @@ static ON: crate::board::policy::Switch = crate::board::policy::Switch::new(|| !
 /// Off: the switch of `enabled` reads `off`.
 const OFF: crate::sysconf::Flag = crate::sysconf::Flag { key: "meas.deep_raw", env: Some("OOS_DEEP_RAW"), on: "off" };
 
-/// The request for the model: on, and a shown measurement (or the software DVM) needs samples. Normal acquisition
+/// The request for the model: on, and a shown measurement, software DVM or spectrum needs samples. Normal acquisition
 /// only: in Peak the memory holds peak pairs, not samples; Average and High res have their own records.
 pub fn want(m: &Model) -> Option<Want> {
     let needs = m.meas.iter().any(|&(k, s)| s.ch().is_some_and(|c| m.ch[c].on) && crate::framestats::needs_samples(k))
-        || (m.dvm_on && m.ch[m.dvm_src].on);
+        || (m.dvm_on && m.ch[m.dvm_src].on)
+        || m.spectrum_needs_raw();
     (enabled() && needs && m.acq == AcqMode::Normal).then_some(Want { every: m.trig_mode == TrigMode::Single })
 }
 

@@ -252,6 +252,7 @@ fn hostile_update_state() {
         persist: true,
         kexec: Some("20261106-090000".into()),
         event: "installed 20261105-165012".into(),
+        ..State::default()
     };
     let log = "[    0.000000] GICv3: CPU0: using allocated LPI pending table @a340000\n\
                [    0.012345] ITS@0x00000000fee20000: allocated 65536 Devices @a380000 (flat, esz 8, psz 64K, shr 0)\n";

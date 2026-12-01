@@ -341,6 +341,59 @@ fn deep_raw_records_carry_the_measurements_between_pair_records() {
     crate::deepmeas::force(None);
 }
 
+// Break it catches (deepmeas.rs): the spectrum of a deep record in Run cleared by each min/max pair record between two
+// raw reads ("Min/max envelope has no sample timing" in turn with the spectrum), and its averaging restarted by them.
+#[test]
+fn deep_pair_records_keep_the_last_raw_spectrum() {
+    use super::*;
+    crate::deepmeas::force(Some(true));
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.run = RunState::Run;
+    for c in 1..NCH {
+        ui.m.ch[c].on = false;
+    }
+    (ui.m.view, ui.m.spec_src, ui.m.spec_trace) = (AView::Spectrum, WaveId::Ch(0), 1);
+    ui.m.tscale = tscales().iter().position(|&t| (t as f64 - 1e-3).abs() < 1e-9).unwrap();
+    let window = ui.m.time_per_div() as f64 * HDIV as f64;
+    let n = 40_000usize;
+    let raw: Vec<f32> = (0..n).map(|i| (i as f32 * 0.05).sin()).collect();
+    let pairs: Vec<f32> = (0..n).map(|i| if i % 2 == 0 { -1.0 } else { 1.0 }).collect();
+    let push = |seq: u64, envelope: bool, v: Vec<f32>| {
+        shared.lock().unwrap().queue.push_back(crate::board::Frame {
+            seq,
+            dt: window * 1.2 / n as f64,
+            pre: n / 2,
+            ch: [v, Vec::new(), Vec::new(), Vec::new()],
+            envelope,
+            acq: (1e9, 10_000_000),
+            ..Default::default()
+        });
+    };
+    let step = |ui: &mut Ui| {
+        for _ in 0..3 {
+            ui.step(0.02);
+        }
+    };
+    push(1, false, raw.clone());
+    step(&mut ui);
+    let count = |ui: &Ui| ui.azr.spec_avg.as_ref().map_or(0, oos_dsp::spectrum::Avg::count);
+    let first = count(&ui);
+    assert!(ui.azr.spec.is_some() && first > 0, "{:?}", ui.azr.spec_reason);
+    let shown = ui.azr.spec.clone();
+    for seq in 2..5 {
+        push(seq, true, pairs.clone());
+        step(&mut ui);
+        assert_eq!(ui.azr.spec_reason, None);
+        assert_eq!(ui.azr.spec, shown, "a pair record leaves the raw spectrum");
+        assert_eq!(count(&ui), first);
+    }
+    push(5, false, raw);
+    step(&mut ui);
+    assert!(count(&ui) > first, "the next raw record adds to the average");
+    crate::deepmeas::force(None);
+}
+
 // Break it catches: the newest frame of a picture drawn another way than the others (record points instead of the
 // frame's samples), so the grade follows the mix of the two in each picture: the flicker at 500 us/div on the
 // probe-comp output (docs/fork/flicker.md). Equal frames, 1 to 5 of them per picture, must look the same.
@@ -1790,4 +1843,60 @@ fn average_starts_from_the_oldest_queued_frame_and_skips_fpga_averages() {
     let got = &ui.last[0].as_ref().expect("an average").ch[0];
     let worst = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-5, "the average differs by {worst}");
+}
+
+#[test]
+fn spectrum_panes_request_native_and_deep_raw_samples() {
+    use super::*;
+    crate::deepmeas::force(Some(true));
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.meas.clear();
+    ui.m.dvm_on = false;
+    // the spectrum pane wants every record raw; the Results pane (lines every 0.5 s) only the raw records that come
+    // now and then, so live compression and the waveform rate stay
+    for (pane, every) in [(tables::PANE_SPECTRUM, true), (tables::PANE_RESULTS, false)] {
+        ui.m.pane = pane;
+        ui.step(0.0);
+        assert_eq!(shared.lock().unwrap().needs_raw, every);
+        assert_eq!(!crate::board::policy::compress::raw_consumers_off(&ui.m), every);
+        assert!(crate::deepmeas::want(&ui.m).is_some());
+    }
+    // Insufficient room hides a selected pane without changing the saved selection.
+    let screen = ui.scr;
+    ui.scr.h = 300;
+    ui.m.pane = tables::PANE_SPECTRUM;
+    ui.step(0.0);
+    assert_eq!(ui.pane_h(), 0);
+    assert!(!ui.m.spectrum_needs_raw());
+    assert!(crate::deepmeas::want(&ui.m).is_none());
+    assert!(crate::board::policy::compress::raw_consumers_off(&ui.m));
+    ui.scr = screen;
+    // XY hides the pane as well. Showing it again restores the policy.
+    ui.xy = true;
+    ui.m.pane = tables::PANE_SPECTRUM;
+    ui.step(0.0);
+    assert_eq!(ui.pane_h(), 0);
+    assert!(!ui.m.spectrum_needs_raw());
+    assert!(crate::deepmeas::want(&ui.m).is_none());
+    assert!(crate::board::policy::compress::raw_consumers_off(&ui.m));
+    ui.xy = false;
+    ui.step(0.0);
+    assert!(ui.m.spectrum_needs_every_raw());
+    for density in ["Four", "Scope"] {
+        ui.select_option(Item::WinLayout, density);
+        ui.step(0.0);
+        assert_eq!(ui.pane_h(), 0);
+        assert!(crate::deepmeas::want(&ui.m).is_none());
+        assert!(crate::board::policy::compress::raw_consumers_off(&ui.m));
+    }
+    ui.m.pane = 0;
+    ui.step(0.0);
+    assert!(!shared.lock().unwrap().needs_raw);
+    assert!(crate::deepmeas::want(&ui.m).is_none());
+    ui.m.view = AView::Spectrum;
+    assert!(ui.needs_raw());
+    ui.m.spec_src = WaveId::Ref(0);
+    assert!(!ui.needs_raw(), "a stored source does not need hardware reads");
+    crate::deepmeas::force(None);
 }

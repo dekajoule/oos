@@ -41,6 +41,28 @@ pub struct Record {
     /// full rate there is nothing to detect over). Kept with the record, so a later change of the mode does not
     /// change how it is read.
     pub peak: bool,
+    /// Provenance of the acquisition, retained in history after its native frame is dropped.
+    pub input: SampleKind,
+}
+
+/// What a voltage vector represents. Only samples have a uniform time grid for FFT and phase fits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SampleKind {
+    #[default]
+    Raw,
+    Envelope,
+    Peak,
+    HiRes,
+}
+
+impl SampleKind {
+    pub fn timing_problem(self) -> Option<&'static str> {
+        match self {
+            Self::Envelope => Some("Min/max envelope has no sample timing"),
+            Self::Peak => Some("Peak min/max has no sample timing"),
+            Self::Raw | Self::HiRes => None,
+        }
+    }
 }
 
 impl Record {
@@ -799,7 +821,18 @@ fn acquire_demo(m: &Model, t: &mut f64, dt_wall: f64, rng: &mut Rng, g: &ScreenG
         let words = (0..nl).map(|k| demo_la(ttrig + jitter + t_first + k as f64 * dl)).collect();
         crate::logic::LaRec { words: std::sync::Arc::new(words), t0: t_first, dt: dl }
     });
-    Some(Record { t0: t_first, dt, ch: chs, triggered, partial: false, raw: None, la, pairs: false, peak: false })
+    Some(Record {
+        t0: t_first,
+        dt,
+        ch: chs,
+        triggered,
+        partial: false,
+        raw: None,
+        la,
+        pairs: false,
+        peak: false,
+        input: Default::default(),
+    })
 }
 
 /// Where the demo signals from `start` trigger, in seconds; None when they do not.
@@ -945,7 +978,18 @@ fn acquire_replay(
         hw_avg: false,
     });
     let raw = Some(Raw { frame, i0: 0, i1: native_len, t0: -ti * xinc, conditioned: true });
-    Some(Record { t0: t_first, dt, ch: chs, triggered, partial: false, raw, la: None, pairs: false, peak: false })
+    Some(Record {
+        t0: t_first,
+        dt,
+        ch: chs,
+        triggered,
+        partial: false,
+        raw,
+        la: None,
+        pairs: false,
+        peak: false,
+        input: Default::default(),
+    })
 }
 
 /// Applies coupling, bandwidth limit and inversion to a record channel (display path).

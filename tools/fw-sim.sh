@@ -2,12 +2,13 @@
 # Copyright (C) 2026 OOS contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
 # fw-sim.sh - tests oos-firewall, udhcpc.script and oos-net6 (docs/network.md 6, 8) without a scope: an arm64
-# container with the image's busybox, oos-conf, oos-firewall, oos-gadget and nft. Checks which routes count as
+# container with the image's busybox, oos-conf, oos-firewall, oos-gadget, oos-mac and nft. Checks which routes count as
 # prefixes on the link (IPv4 and IPv6), the ruleset (an explicit list as before, no list: this network only, with
 # the USB prefix, and loaded without one), the sets `onlink4` and `onlink6` loaded in the kernel and kept up to date
 # by `watch`, `reload` after a change of net.allow (the new list, the watcher stopped and started, without a list
 # this network as at a start without one),
-# the lease's time zone and that a DHCP lease leaves the IPv6 addresses alone; in a second container, `oos-net6` and
+# the lease's time zone, that a DHCP lease leaves the IPv6 addresses and name servers alone, the IPv6 secret and the
+# MAC address kept once in /oos and never written while /oos is read only; in a second container, `oos-net6` and
 # `oos-net6 off` on the kernel's interfaces (net.ipv6 on and off). Needs Docker, one finished image build (its busybox)
 # and rootfs/out/nft (rootfs/build-nft.sh; OOS_OUT names another rootfs/out).
 set -eu
@@ -303,12 +304,20 @@ ip link add d0 type dummy && ip link set d0 up
 n=0; until ip -6 addr show dev d0 | grep -q 'inet6 fe80'; do sleep 1; n=$((n + 1)); [ $n -ge 5 ] && break; done
 ip -6 addr add 2001:db8:5:7::9/64 dev d0
 cp /etc/resolv.conf /c/resolv
-interface=d0 ip=10.9.9.9 mask=24 tzstr='CET-1CEST,M3.5.0,M10.5.0/3' ntpsrv=10.9.9.1 sh /etc/udhcpc.script bound
+printf 'nameserver 192.0.2.99\nnameserver 2001:db8::53\nnameserver fe80::1%%d0\n' > /etc/resolv.conf
+interface=d0 ip=10.9.9.9 mask=24 tzstr='CET-1CEST,M3.5.0,M10.5.0/3' ntpsrv=10.9.9.1 dns=192.0.2.53 \
+	sh /etc/udhcpc.script bound
+[ "$(cat /etc/resolv.conf)" = "$(printf 'nameserver 192.0.2.53\nnameserver 2001:db8::53\nnameserver fe80::1%%d0')" ] ||
+	fail "resolv.conf: the lease's servers first, the IPv6 ones kept: $(cat /etc/resolv.conf)"
 [ "$(cat /tmp/oos-dhcp-tz.d0)" = 'CET-1CEST,M3.5.0,M10.5.0/3' ] || fail "tz file"
 [ "$(cat /tmp/oos-dhcp-ntp.d0)" = 10.9.9.1 ] || fail "ntp file"
 ip -4 addr show dev d0 | grep -q 'inet 10.9.9.9/24' || fail "IPv4 address"
 ip -6 addr show dev d0 | grep -q 'inet6 fe80' || fail "link-local address flushed"
 ip -6 addr show dev d0 | grep -q 'inet6 2001:db8:5:7::9' || fail "SLAAC address flushed"
+# a renewal with another address and server writes the file again: the IPv6 lines stay, the old IPv4 one goes
+interface=d0 ip=10.9.9.8 mask=24 dns=192.0.2.54 sh /etc/udhcpc.script renew
+[ "$(cat /etc/resolv.conf)" = "$(printf 'nameserver 192.0.2.54\nnameserver 2001:db8::53\nnameserver fe80::1%%d0')" ] ||
+	fail "resolv.conf after a renewal: $(cat /etc/resolv.conf)"
 # a hostile string is stored as it came (oos-ui parses it) and runs nothing
 interface=d0 ip=10.9.9.8 mask=24 tzstr='$(touch /c/pwned);`touch /c/pwned`' sh /etc/udhcpc.script bound
 [ -e /c/pwned ] && fail "the lease ran a command"
@@ -331,6 +340,50 @@ echo "$s1" | grep -Eqx '([0-9a-f]{4}:){7}[0-9a-f]{4}' || fail "secret format: $s
 : > /c/net/ipv6.secret
 s3=$(/bin/oos-net6 --secret /c/net/ipv6.secret 2> /dev/null)
 echo "$s3" | grep -Eqx '([0-9a-f]{4}:){7}[0-9a-f]{4}' && [ "$(cat /c/net/ipv6.secret)" = "$s3" ] || fail "empty file: $s3"
+# /oos: written only while it is mounted writable; read only (oos-data-close), a secret is used but not written
+echo "/dev/mmcblk0p1 /oos ext2 ro,relatime 0 0" > /c/mounts
+s4=$(OOS_MOUNTS=/c/mounts /bin/oos-net6 --secret /oos/net/ipv6.secret 2> /c/net6.log)
+echo "$s4" | grep -Eqx '([0-9a-f]{4}:){7}[0-9a-f]{4}' || fail "read only: no secret for this start"
+[ -e /oos/net/ipv6.secret ] && fail "read only: the secret written"
+grep -q 'read only' /c/net6.log || fail "read only: not logged: $(cat /c/net6.log)"
+echo "/dev/mmcblk0p1 /oos ext2 rw,relatime 0 0" > /c/mounts
+s5=$(OOS_MOUNTS=/c/mounts /bin/oos-net6 --secret /oos/net/ipv6.secret 2> /c/net6.log)
+[ "$(cat /oos/net/ipv6.secret 2>/dev/null)" = "$s5" ] || fail "writable: secret not written: $(cat /c/net6.log)"
+[ "$(stat -c %a /oos/net)" = 700 ] || fail "secret folder mode $(stat -c %a /oos/net)"
+[ "$(OOS_MOUNTS=/c/mounts /bin/oos-net6 --secret /oos/net/ipv6.secret 2> /dev/null)" = "$s5" ] || fail "secret not kept"
+
+echo "== MAC address: oos-mac and its callers leave /oos alone"
+# rcS asks oos-mac once at every start, oos-gadget (usb.net = on) at every start and every apply; none of them writes
+# a setting, so a user's eth.mac stays and a copied card gets the address of its own CID
+echo 0123456789abcdef0123456789abcdef > /c/cid
+export OOS_CID_FILE=/c/cid OOS_MOUNTS=/c/mounts
+echo "/dev/mmcblk0p1 /oos ext2 rw 0 0" > /c/mounts
+cid="$(echo 0123456789abcdef0123456789abcdef | md5sum | cut -c1-10 | sed 's/../&:/g; s/:$//')"
+conf "usb.net = on" "eth.mac = 02:11:22:33:44:01"
+cp /oos/system.conf /c/conf.before
+export OOS_CONFIGFS=/c/cfs OOS_UDC_DIR=/c/udc OOS_GADGET_RUN=/c/grun OOS_GADGET_STATE=/c/gstate OOS_GADGET_NET=/c/gnet
+mkdir -p /c/cfs/usb_gadget /c/udc/fake.udc
+for n in 1 2 3; do
+	[ "$(/bin/oos-mac 2>/dev/null)" = 02:11:22:33:44:01 ] || fail "rcS: the user's eth.mac, start $n"
+	# a directory tree stands in for configfs: the gadget gets as far as its first function (the scope's and the
+	# computer's address and the serial number, from oos-mac), then misses what configfs would make by itself
+	/bin/oos-gadget apply > /dev/null 2>&1
+	rm -f /c/cfs/usb_gadget/oos/UDC
+done
+[ "$(cat /c/cfs/usb_gadget/oos/functions/rndis.usb0/dev_addr 2>/dev/null)" = "06:$cid" ] ||
+	fail "oos-gadget: the scope's RNDIS address from the CID, not from eth.mac: $(cat /c/cfs/usb_gadget/oos/functions/rndis.usb0/dev_addr)"
+[ "$(cat /c/cfs/usb_gadget/oos/strings/0x409/serialnumber 2>/dev/null)" = "02$(echo "$cid" | tr -d :)" ] ||
+	fail "oos-gadget: the serial number from the CID"
+cmp -s /c/conf.before /oos/system.conf || fail "system.conf changed: $(cat /oos/system.conf)"
+conf "usb.net = on"
+[ "$(/bin/oos-mac 2>/dev/null)" = "02:$cid" ] || fail "no eth.mac: the address of the CID"
+echo fedcba9876543210fedcba9876543210 > /c/cid
+[ "$(/bin/oos-mac 2>/dev/null)" != "02:$cid" ] || fail "a copied card: the address of its own CID"
+cmp -s /oos/system.conf /dev/stdin <<C || fail "system.conf written without eth.mac: $(cat /oos/system.conf)"
+usb.net = on
+C
+unset OOS_CID_FILE OOS_MOUNTS OOS_CONFIGFS OOS_UDC_DIR OOS_GADGET_RUN OOS_GADGET_STATE OOS_GADGET_NET
+: > /oos/system.conf
 
 echo "== without a USB prefix"
 # oos-gadget missing or failing: the USB line stays out, the rest of the ruleset loads (an empty prefix made nft
@@ -398,10 +451,10 @@ docker run --rm --platform linux/arm64 --cap-add NET_ADMIN --sysctl net.ipv6.con
 	--sysctl net.ipv6.conf.default.disable_ipv6=0 \
 	-v "$w:/w:ro" -v "$root/rootfs/initramfs:/src:ro" -v "$out:/out:ro" "$OOS_ALPINE" sh -euc '
 	cp /w/busybox /bin/busybox
-	for a in sh ip awk sed grep sort cat od tr mv mkdir chmod dirname sleep timeout stat cp sync setsid; do
+	for a in sh ip awk sed grep sort cat od tr mv mkdir chmod dirname sleep timeout stat cp sync setsid md5sum cut rm; do
 		ln -sf busybox /bin/$a
 	done
-	for f in oos-conf oos-firewall oos-net6 oos-gadget; do cp /src/bin/$f /bin/; done
+	for f in oos-conf oos-firewall oos-net6 oos-gadget oos-mac; do cp /src/bin/$f /bin/; done
 	cp /src/etc/udhcpc.script /etc/udhcpc.script
 	cp /out/nft /bin/
 	mkdir -p /c

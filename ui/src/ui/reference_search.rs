@@ -179,6 +179,7 @@ impl Ui {
         }
         let sample = |id| match id {
             WaveId::Ref(i) => self.refs[i].as_ref().map(|r| super::magnetic::WaveSamp {
+                input: r.input,
                 v: r.v.as_ref().clone(),
                 t0: self.source_time_origin(id, r.t0),
                 dt: r.dt,
@@ -264,6 +265,7 @@ impl Ui {
         let auxiliary = if paired {
             match second {
                 WaveId::Ref(i) => self.refs[i].as_ref().map(|r| super::magnetic::WaveSamp {
+                    input: r.input,
                     v: r.v.as_ref().clone(),
                     t0: self.source_time_origin(second, r.t0),
                     dt: r.dt,

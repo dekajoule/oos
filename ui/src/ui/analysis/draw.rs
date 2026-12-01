@@ -30,7 +30,9 @@ impl Ui {
         let f = self.fonts();
         let col = self.wave_color(self.m.spec_src);
         let Some(sp) = &self.azr.spec else {
-            let t = if self.wave_ready(self.m.spec_src) {
+            let t = if let Some(reason) = self.azr.spec_reason {
+                format!("Spectrum: {reason}")
+            } else if self.wave_ready(self.m.spec_src) {
                 "Spectrum: waiting for a record".to_string()
             } else {
                 format!("Spectrum: {}", missing_wave(self.m.spec_src))

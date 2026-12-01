@@ -214,11 +214,25 @@ pub fn fft(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
+/// The samples of `v` between its leading and trailing non-finite runs, None when a non-finite sample lies between two
+/// finite ones. Padding at the ends (a record shorter than the screen grid, a source outside its record) leaves the
+/// sample times of the rest as they are; a gap inside would put the samples after it at the wrong times.
+pub fn finite_span(v: &[f32]) -> Option<&[f32]> {
+    let a = v.iter().position(|x| x.is_finite()).unwrap_or(v.len());
+    let b = v.iter().rposition(|x| x.is_finite()).map_or(a, |b| b + 1);
+    let span = &v[a..b];
+    span.iter().all(|x| x.is_finite()).then_some(span)
+}
+
 /// Amplitude spectrum: (bin spacing Hz, RMS volts per bin 0..=n/2). The window is normalised to its coherent gain, so
-/// a sine on a bin centre reads its RMS value (with Flattop also between bins). NaN samples are dropped; the record is
-/// zero-padded to a power of two.
+/// a sine on a bin centre reads its RMS value (with Flattop also between bins). Non-finite padding at the ends is left
+/// out (`finite_span`); a record with a gap inside or an invalid interval is rejected. The record is zero-padded to a
+/// power of two.
 pub fn spectrum(v: &[f32], dt: f64, win: Window) -> (f64, Vec<f64>) {
-    let f: Vec<f64> = v.iter().filter(|x| x.is_finite()).map(|&x| x as f64).collect();
+    let Some(v) = finite_span(v).filter(|_| dt > 0.0 && dt.is_finite()) else {
+        return (0.0, Vec::new());
+    };
+    let f: Vec<f64> = v.iter().map(|&x| x as f64).collect();
     let m = f.len();
     if m < 16 {
         return (0.0, Vec::new());
@@ -236,7 +250,7 @@ pub fn spectrum(v: &[f32], dt: f64, win: Window) -> (f64, Vec<f64>) {
     let out = (0..=n / 2)
         .map(|k| {
             let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / wsum;
-            if k == 0 {
+            if k == 0 || k == n / 2 {
                 mag
             } else {
                 2.0 * mag / std::f64::consts::SQRT_2

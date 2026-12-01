@@ -6,7 +6,7 @@
 //! - `pkg`: the signed package `.oosupd` (Ed25519 over a text header that names the image's SHA-256).
 //! - `card`: the card layout, the image regions (`recovery` and the rollback slot in `backup`) and the boot magic.
 //! - `first`: the first install from the running stock system, without opening the scope.
-//! - `kexec`: the trial start of a new image by kexec, before anything is written.
+//! - `kexec`: the trial start of a new image by kexec, before recovery is written.
 //! - here: the state file (/oos/update/state) and the operations `install`, `rollback`, `boot_started`, `judge`,
 //!   `confirm`.
 //!
@@ -70,8 +70,14 @@ pub struct State {
     pub trial: Option<u32>,
     /// Arm OOS again after every confirmed start.
     pub persist: bool,
-    /// The build whose kexec start is under way (`kexec_stage`): nothing of it is on the card yet.
+    /// The build whose kexec start is under way (`kexec_stage`): recovery stays intact until the receiver runs.
     pub kexec: Option<String>,
+    /// Candidate occupying the rollback slot, never a rollback image.
+    pub staged: Option<Entry>,
+    /// A staging or rollback-slot write may be incomplete. The slot is ours to overwrite.
+    pub slot_owned: bool,
+    /// Last start's counted payload, retained after success or failure for diagnosis.
+    pub kexec_payload: Option<usize>,
     /// Last thing that happened, one line.
     pub event: String,
 }
@@ -81,6 +87,7 @@ impl State {
         let mut s = State::default();
         let mut cur = (String::new(), None, 0u64);
         let mut prev = (String::new(), None, 0u64);
+        let mut staged = (String::new(), None, 0u64);
         for l in text.lines() {
             let Some((k, v)) = l.split_once(' ') else { continue };
             let v = v.trim();
@@ -91,6 +98,11 @@ impl State {
                 "previous.build" => prev.0 = v.into(),
                 "previous.sha256" => prev.1 = unhex(v).and_then(|b| b.try_into().ok()),
                 "previous.len" => prev.2 = v.parse().unwrap_or(0),
+                "staged.build" => staged.0 = v.into(),
+                "staged.sha256" => staged.1 = unhex(v).and_then(|b| b.try_into().ok()),
+                "staged.len" => staged.2 = v.parse().unwrap_or(0),
+                "slot-owned" => s.slot_owned = v == "yes",
+                "kexec-payload" => s.kexec_payload = v.parse().ok(),
                 "trial" => s.trial = v.parse().ok(),
                 "mode" => s.persist = v == "persist",
                 "kexec" if !v.is_empty() => s.kexec = Some(v.into()),
@@ -103,15 +115,22 @@ impl State {
         };
         s.current = entry(cur);
         s.previous = entry(prev);
+        s.staged = entry(staged);
         s
     }
 
     pub fn text(&self) -> String {
         let mut t = String::from("# OOS update state (oos_hal::update, docs/update.md)\n");
-        for (n, e) in [("current", &self.current), ("previous", &self.previous)] {
+        for (n, e) in [("current", &self.current), ("previous", &self.previous), ("staged", &self.staged)] {
             if let Some(e) = e {
                 t.push_str(&format!("{0}.build {1}\n{0}.sha256 {2}\n{0}.len {3}\n", n, e.build, hex(&e.sha256), e.len));
             }
+        }
+        if self.slot_owned {
+            t.push_str("slot-owned yes\n");
+        }
+        if let Some(n) = self.kexec_payload {
+            t.push_str(&format!("kexec-payload {}\n", n));
         }
         if let Some(n) = self.trial {
             t.push_str(&format!("trial {}\n", n));
@@ -185,6 +204,7 @@ fn io(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
 
 /// Exclusive lock on the update state: rcS, the watcher, the GUI job and a shell call never interleave their
 /// read-modify-write of the state and the card (held until dropped).
+#[derive(Debug)]
 pub struct Lock(std::fs::File);
 
 /// The lock ends here, not when the last copy of the descriptor closes: a process another thread starts at this
@@ -205,12 +225,15 @@ pub fn lock(state_path: &Path) -> Result<Lock, String> {
     if let Some(d) = state_path.parent() {
         std::fs::create_dir_all(d).map_err(io("creating the update state directory"))?;
     }
-    let f = std::fs::OpenOptions::new()
+    let path = state_path.with_extension("lock");
+    // Only the creation needs a writer. Keep the flock on a read descriptor so /oos can go read-only before kexec.
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(state_path.with_extension("lock"))
-        .map_err(io("opening the update lock"))?;
+        .open(&path)
+        .map_err(io("creating the update lock"))?;
+    let f = std::fs::File::open(path).map_err(io("opening the update lock"))?;
     // flock(LOCK_EX)
     f.lock().map_err(|e| format!("locking the update state: {}", e))?;
     Ok(Lock(f))
@@ -224,6 +247,17 @@ pub fn running_build() -> Option<String> {
 /// Verify `package`, keep the image in `recovery` as the rollback image (when it is a confirmed or hand-installed
 /// one), write the new image, read it back, mark it on trial and arm OOS for the next power-on.
 pub fn install(
+    card: &mut Card,
+    state_path: &Path,
+    package: &[u8],
+    keys: &[[u8; 32]],
+    opt: &InstallOpt,
+) -> Result<Report, String> {
+    let _l = if opt.execute { Some(lock(state_path)?) } else { None };
+    install_locked(card, state_path, package, keys, opt)
+}
+
+fn install_locked(
     card: &mut Card,
     state_path: &Path,
     package: &[u8],
@@ -246,7 +280,6 @@ pub fn install(
     }
     r.say(format!("image: '{}', loader id {} ok", info.name, &hex(&info.id)[..16]));
     card.check_layout()?;
-    let _l = if opt.execute { Some(lock(state_path)?) } else { None };
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
     let new = Entry { build: m.build.clone(), sha256: m.sha256, len: m.size };
 
@@ -315,6 +348,7 @@ pub fn install(
         let slot_hdr = card.header(Region::Slot).map_err(io("reading the rollback slot"))?;
         // (a write of the slot cut by a power loss can leave data without its header: then it is ours to overwrite)
         if slot_hdr.is_none()
+            && !st.slot_owned
             && st.event != SLOT_WRITING
             && !card.region_empty(Region::Slot).map_err(io("reading the rollback slot"))?
         {
@@ -331,14 +365,17 @@ pub fn install(
     }
 
     // the state file must be writable before the card is touched (a full /oos would leave the new image untracked)
+    st.staged = None;
     st.save(state_path).map_err(io("writing the update state (nothing written to the card)"))?;
     if let Some((b, e)) = save {
         // while the slot is being written it holds no valid image
         st.previous = None;
         st.event = SLOT_WRITING.into();
+        st.slot_owned = true;
         st.save(state_path).map_err(io("writing the update state"))?;
         card.write_image(Region::Slot, &b)?;
         st.previous = Some(e);
+        st.slot_owned = false;
         st.save(state_path).map_err(io("writing the update state"))?;
         r.say("rollback slot written and read back");
     }
@@ -370,7 +407,7 @@ pub fn install(
     Ok(r)
 }
 
-/// What a kexec start needs: kernel, initramfs (with the package, the key that verified it and the device tree section
+/// What a kexec start needs: kernel, initramfs (with the package or its signed header, key and device tree section
 /// the start runs with), the build; and, when the running build has kexec-tools, the tree to start it with
 /// (`fdt::with_loader_changes`: the new tree, or the running one for the same tree), which `kexec::load_with_tree`
 /// takes. None only without kexec-tools: then `kexec::load` (kexec_file_load) with the running tree.
@@ -380,12 +417,15 @@ pub struct Staged {
     pub initrd: Vec<u8>,
     pub build: String,
     pub tree: Option<Vec<u8>>,
+    pub from_slot: bool,
+    /// Retained from before staging through loading and starting, including the read-only remount.
+    pub lock: Option<Lock>,
 }
 
-/// The first half of an install by kexec start (module `kexec`): every check of `install` (nothing written), the device
-/// tree, then the state names the build. The boot selection stays: `recovery` still holds the running build, so a
-/// power-cycle after a hang starts that one (or stock in one-shot mode). The caller loads and starts the kernel; the
-/// second half is `install` run by the started image itself (`oos-update boot`). None: nothing to do.
+/// The first half of an install by kexec start (module `kexec`): every check of `install`, the device tree and payload
+/// budget; a capable candidate is written to the rollback slot, then the state names the build. The boot selection
+/// stays: `recovery` still holds the running build, so a power-cycle after a hang starts that one (or stock in
+/// one-shot mode). The caller loads and starts the kernel; the second half reuses `install` from the started image (`oos-update boot`). None: nothing to do.
 ///
 /// `booted_dt`: the device tree section of the image the loader started (`kexec::BOOTED_DT`, saved by `oos-update
 /// boot`); without it only an image in `recovery` that is the running build (`running`) tells. `running_tree`: the tree
@@ -402,7 +442,8 @@ pub fn kexec_stage(
     running: Option<&str>,
     running_tree: Option<&[u8]>,
 ) -> Result<(Report, Option<Staged>), String> {
-    let mut r = install(card, state_path, package, keys, &InstallOpt { execute: false, ..*opt })?;
+    let _l = if opt.execute { Some(lock(state_path)?) } else { None };
+    let mut r = install_locked(card, state_path, package, keys, &InstallOpt { execute: false, ..*opt })?;
     if r.unchanged {
         return Ok((r, None));
     }
@@ -459,13 +500,57 @@ pub fn kexec_stage(
         Some(t)
     };
     let key = keys.iter().find(|k| pkg::key_id(k) == m.key).ok_or("no key for the package")?;
-    // the started image keeps the tree section it runs with (for its own updates later): the new one, when it brings one
+    // a capable image whose staging preconditions are not met (a trial pending, no other valid image in recovery to
+    // keep) takes the whole-package handoff, as an image without the capability does
+    let from_slot = kexec::staged::supported(m, key) && {
+        let st = State::load(state_path).map_err(io("reading the update state"))?;
+        match kexec::staged::eligible(card, &st, m, key) {
+            Ok(()) => true,
+            Err(why) => {
+                r.say(format!("not staged ({}): the whole package rides along", why));
+                false
+            }
+        }
+    };
+    // The started image keeps its tree section for subsequent updates.
     let staged = Staged {
         kernel: kernel.to_vec(),
-        initrd: kexec::initrd(ramdisk, package, key, dt),
+        initrd: if from_slot {
+            kexec::staged::initrd(ramdisk, &package[..h.data_offset], key, dt)
+        } else {
+            kexec::initrd(ramdisk, package, key, dt)
+        },
         build: m.build.clone(),
         tree,
+        from_slot,
+        lock: _l,
     };
+    let payload =
+        kexec::budget::payload(staged.kernel.len(), staged.initrd.len(), staged.tree.as_ref().map_or(0, Vec::len))?;
+    r.say(format!(
+        "kexec payload: kernel {}, initrd {}, tree {} bytes, {} in all (ceiling {})",
+        staged.kernel.len(),
+        staged.initrd.len(),
+        staged.tree.as_ref().map_or(0, Vec::len),
+        payload,
+        kexec::budget::MAX_PAYLOAD
+    ));
+    // the staged handoff stays far below the ceiling and is held to it; the whole package above it is a warning
+    if let Some(w) = kexec::budget::judge(payload, from_slot)? {
+        r.say(w);
+    }
+    if from_slot {
+        // staging takes the rollback slot before the jump: a failed load or a hang leaves no older image to go back to
+        let st = State::load(state_path).map_err(io("reading the update state"))?;
+        r.say(match &st.previous {
+            Some(e) => format!(
+                "staging gives up the rollback image (build {}): until build {} is confirmed there is none",
+                short(&e.build),
+                short(&staged.build)
+            ),
+            None => "staging uses the rollback slot, which holds no rollback image".to_string(),
+        });
+    }
     if !opt.execute {
         r.say(format!(
             "start build {} by kexec; it installs itself once it runs (dry run: --execute)",
@@ -473,25 +558,36 @@ pub fn kexec_stage(
         ));
         return Ok((r, None));
     }
-    let _l = lock(state_path)?;
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
+    st.kexec_payload = Some(payload);
+    if from_slot {
+        kexec::staged::write_candidate(card, state_path, &mut st, m, img)?;
+        r.say("candidate written to the rollback slot and read back; recovery untouched");
+    }
     st.kexec = Some(staged.build.clone());
     st.event = format!("starting build {} by kexec for its trial", short(&staged.build));
-    st.save(state_path).map_err(io("writing the update state (nothing written to the card)"))?;
+    st.save(state_path).map_err(io("recording the kexec start"))?;
     r.say(format!("starting build {} by kexec: it installs itself once it runs", short(&staged.build)));
     Ok((r, Some(staged)))
 }
 
 /// The kexec start is over without the install it was for (the load or the start failed, or the started image could
 /// not install itself): forget it, with `event` as the last event.
-pub fn kexec_clear(state_path: &Path, event: &str) -> Result<(), String> {
-    let _l = lock(state_path)?;
+/// The caller keeps its update lock through the state save; no other update can replace the handoff in between.
+pub fn kexec_refused(_held: &Lock, state_path: &Path, event: &str) -> Result<(), String> {
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
-    if st.kexec.take().is_none() {
+    if st.kexec.take().is_none() && st.staged.is_none() {
         return Ok(());
     }
+    st.staged = None;
     st.event = event.into();
     st.save(state_path).map_err(io("writing the update state"))
+}
+
+/// Clear a handoff when the caller does not already hold the update lock.
+pub fn kexec_clear(state_path: &Path, event: &str) -> Result<(), String> {
+    let held = lock(state_path)?;
+    kexec_refused(&held, state_path, event)
 }
 
 /// Early in rcS of an ordinary start: a kexec start that was under way did not finish its install (the new kernel or its
@@ -502,7 +598,9 @@ pub fn kexec_missed(state_path: &Path, kexec_start: bool) -> Result<Option<Strin
     }
     let _l = lock(state_path)?;
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
-    let Some(b) = st.kexec.take() else { return Ok(None) };
+    let pending = st.kexec.take().or_else(|| st.staged.as_ref().map(|e| e.build.clone()));
+    let Some(b) = pending else { return Ok(None) };
+    st.staged = None;
     let msg = format!("Update {} did not finish when started by kexec (its kernel or start-up hung, or the power went off): not installed", short(&b));
     st.event = msg.clone();
     st.save(state_path).map_err(io("writing the update state"))?;
@@ -523,9 +621,19 @@ pub fn rollback(
     execute: bool,
     expect: Option<[u8; 32]>,
 ) -> Result<Report, String> {
+    let _l = if execute { Some(lock(state_path)?) } else { None };
+    rollback_locked(card, state_path, reason, execute, expect)
+}
+
+fn rollback_locked(
+    card: &mut Card,
+    state_path: &Path,
+    reason: &str,
+    execute: bool,
+    expect: Option<[u8; 32]>,
+) -> Result<Report, String> {
     let mut r = Report::default();
     card.check_layout()?;
-    let _l = if execute { Some(lock(state_path)?) } else { None };
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
     if let Some(x) = expect {
         if st.current.as_ref().map(|c| c.sha256) != Some(x) {

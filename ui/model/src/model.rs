@@ -397,6 +397,8 @@ pub struct Model {
     pub dec_sel: usize,
     /// second pane under the plot, index into `ui::tables::PANES` (0 = traces, no pane drawn)
     pub pane: usize,
+    /// Runtime pane visibility, derived by the UI before acquisition policy reads the model; not stored.
+    pub pane_visible: bool,
     /// pane Split returns to after Scope, Full or Four (0 = two stacked traces)
     pub split_pane: usize,
     /// what the measurements measure, drawn on the traces (measlabels.rs)

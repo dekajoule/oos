@@ -6,7 +6,7 @@ use super::*;
 
 fn square_ref() -> RefWave {
     let v = (0..1000).map(|i| (i % 50) as f32 / 50.0).collect::<Vec<_>>();
-    RefWave { src: 1, label: "r".into(), ..RefWave::test(v, 1e-9, 0.0) }
+    RefWave { input: Default::default(), src: 1, label: "r".into(), ..RefWave::test(v, 1e-9, 0.0) }
 }
 
 /// What a session must not take with it: the channels, the time base and the measurements.
