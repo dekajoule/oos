@@ -645,7 +645,8 @@ impl Ui {
         let fx = ((midpoint.0 - area.x as f32) / area.w.max(1) as f32).clamp(0.0, 1.0);
         let fy = ((midpoint.1 - area.y as f32) / area.h.max(1) as f32).clamp(0.0, 1.0);
         // an FFT that gives the axes of this window: its span and its scale (`fft_touch.rs`)
-        if let Some(k) = if detail { None } else { self.fft_axis_in(area) } {
+        // with the zoom on the gestures stay with it, as a drag does (`pick_drag`)
+        if let Some(k) = if detail || self.m.zoom { None } else { self.fft_axis_in(area) } {
             if dt != 0 {
                 self.fft_span_step(k, dt, fx);
             }

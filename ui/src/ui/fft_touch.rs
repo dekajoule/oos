@@ -85,7 +85,11 @@ impl Ui {
     }
 
     /// The finger `divs` divisions right of where it went down: the band moves left by as many divisions of its span.
+    /// The whole band (Full) has nothing to move: it stays Full, following half the sample rate.
     pub(super) fn fft_drag_centre(&mut self, k: usize, start: f64, divs: f64) {
+        if self.m.math_ch(k).span <= 0.0 {
+            return;
+        }
         let Some(top) = self.math_fft_nyquist(k) else { return };
         let (lo, hi) = self.m.math_ch(k).fft_band(top);
         let span = hi - lo;
@@ -187,5 +191,21 @@ mod tests {
         u.touch_ev(Phase::Up, x, y + 40);
         assert!(u.m.math_offset > 0.0);
         assert_eq!((u.m.delay, u.m.ch[0].offset), (delay, offset), "time base and channel untouched");
+    }
+
+    /// Review of #744: a drag on the whole band leaves it whole (it followed half the sample rate no more after a fixed
+    /// span), and of two FFTs in a window without a channel the selected one takes the gestures.
+    #[test]
+    fn the_whole_band_stays_whole_and_the_selected_fft_wins() {
+        let mut u = fft_ui();
+        u.fft_drag_centre(0, 250e3, 2.0);
+        assert_eq!(u.m.fft_span, 0.0);
+        u.m.ch[0].on = false;
+        u.m.math_select(1);
+        (u.m.math, u.m.math_a) = (MathOp::Fft, MATH_REF_BASE);
+        u.m.math_select(0);
+        assert_eq!(u.fft_axis(), Some(0), "no selection: the first FFT");
+        u.select_workspace_fft(Some(1));
+        assert_eq!(u.fft_axis(), Some(1));
     }
 }
