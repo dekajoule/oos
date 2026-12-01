@@ -1,6 +1,6 @@
 Fixed:
 
-- STOP invalidates retained ring slots on every disarm, keeps pending acquisition edits until RUN and services DVM
-  and level requests before stopped-view rereads. RAW export and full-record measurements keep the accepted capture
-  after far zoom. RUN publishes its acquisition identity before release and rejects older queued records. Unconfirmed
-  STOPs and delayed completed-SINGLE takeover are reported.
+- RAW export and Full record measurements keep the stopped capture after a far zoom.
+- Acquisition edits made in STOP apply at the next RUN.
+- A notice reports an unconfirmed STOP. Acquisition retries, then reconfigures to recover. A completed SINGLE also
+  reports a delayed display takeover without imposing a trigger deadline.

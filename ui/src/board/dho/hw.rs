@@ -346,12 +346,8 @@ impl<P: port::Port> Loop<P> {
             }
             return;
         }
-        if self.armed.unconfirmed {
-            disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
-            if self.armed.unconfirmed {
-                self.clock.sleep_us(20_000);
-                return;
-            }
+        if !self.recover_disarm() {
+            return;
         }
         let last_read = self.batch.fresh.take();
         counter_tick(&mut self.bar, &mut self.clock, &self.out, &mut self.counting, &mut self.count_n);

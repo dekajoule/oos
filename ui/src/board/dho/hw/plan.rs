@@ -43,6 +43,8 @@ pub(super) const PREARM_OFF: crate::sysconf::Flag =
 pub(super) struct Armed {
     next: Option<(Settings, u64)>,
     pub(super) unconfirmed: bool,
+    failed_disarms: u8,
+    disarm_error: Option<String>,
     pub(super) retained: Option<(Settings, hz::Params, u32)>,
 }
 
@@ -63,6 +65,21 @@ impl Armed {
         self.next = None;
     }
 
+    pub(super) fn needs_configure(&self) -> bool {
+        self.failed_disarms >= 3
+    }
+
+    pub(super) fn take_disarm_error(&mut self) -> Option<String> {
+        self.disarm_error.take()
+    }
+
+    /// A confirmed stop or successful full configuration ends the recovery.
+    pub(super) fn confirmed(&mut self) {
+        self.unconfirmed = false;
+        self.failed_disarms = 0;
+        self.disarm_error = None;
+    }
+
     fn invalidate(&mut self) -> bool {
         let Some((s, _)) = self.next.take() else { return false };
         if self.retained.as_ref().is_some_and(|r| r.2 < s.frames.max(1)) {
@@ -81,11 +98,19 @@ pub(super) fn disarm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     c2h: &mut R,
     clock: &mut C,
 ) {
+    if armed.needs_configure() {
+        return;
+    }
     if armed.invalidate() || armed.unconfirmed {
-        let result = oos_hal::dho::seq::disarm(state, bar, c2h, clock, |_| {});
-        armed.unconfirmed = result.is_err();
-        if let Err(e) = result {
-            eprintln!("oos-ui hw: disarm: {}", e);
+        match oos_hal::dho::seq::disarm(state, bar, c2h, clock, |_| {}) {
+            Ok(()) => armed.confirmed(),
+            Err(e) => {
+                armed.unconfirmed = true;
+                armed.failed_disarms += 1;
+                if armed.failed_disarms == 1 {
+                    armed.disarm_error = Some(e);
+                }
+            }
         }
     }
 }

@@ -10,11 +10,49 @@ use crate::model::Model;
 use oos_hal::dho::sim::{unit, Scene, View};
 use std::sync::Arc;
 
-fn fixture() -> Loop<SimPort> {
+/// Hide STOPPED without changing the simulated engine, to exercise a failed confirmation on the real loop.
+struct FaultBar {
+    inner: oos_hal::dho::sim::Bar,
+    hide_stopped: bool,
+    stops: usize,
+}
+
+impl oos_hal::dho::bus::Bus for FaultBar {
+    fn wr(&mut self, off: u32, v: u32) {
+        self.stops += usize::from(off == 0x1000 && v & 1 != 0);
+        self.inner.wr(off, v);
+    }
+
+    fn rd(&mut self, off: u32) -> u32 {
+        let value = self.inner.rd(off);
+        if self.hide_stopped && off == 0x4034 {
+            value & !oos_hal::dho::scu::status::STOPPED
+        } else {
+            value
+        }
+    }
+}
+
+struct FaultPort(SimPort);
+
+impl port::Port for FaultPort {
+    type Bus = FaultBar;
+    type Stream = <SimPort as port::Port>::Stream;
+    type Afe = <SimPort as port::Port>::Afe;
+    type Lines = <SimPort as port::Port>::Lines;
+    type Clock = <SimPort as port::Port>::Clock;
+    type Gen = <SimPort as port::Port>::Gen;
+
+    fn open_gen(&mut self) -> std::io::Result<Self::Gen> {
+        self.0.open_gen()
+    }
+}
+
+fn fixture() -> Loop<FaultPort> {
     fixture_with_period(Some(50_000_000_000))
 }
 
-fn fixture_with_period(period: Option<i128>) -> Loop<SimPort> {
+fn fixture_with_period(period: Option<i128>) -> Loop<FaultPort> {
     let m = Model::default();
     let want = settings(&m, false);
     let mut state = oos_hal::dho::seq::State::handover(want.mask, None);
@@ -34,7 +72,14 @@ fn fixture_with_period(period: Option<i128>) -> Loop<SimPort> {
     };
     let (u, bar, c2h, clock) = unit(scene);
     let out = Arc::new(std::sync::Mutex::new(Shared { want: Some(want.clone()), ..Shared::default() }));
-    let hw = port::Hw { bar, c2h, clock, afe: None, lines: Default::default(), port: SimPort(Some(u)) };
+    let hw = port::Hw {
+        bar: FaultBar { inner: bar, hide_stopped: false, stops: 0 },
+        c2h,
+        clock,
+        afe: None,
+        lines: Default::default(),
+        port: FaultPort(SimPort(Some(u))),
+    };
     Loop::new(hw, want.mask, false, "/nonexistent".into(), out)
 }
 
@@ -138,6 +183,94 @@ fn an_unconfirmed_disarm_cannot_acknowledge_stop() {
     bar.regs.insert(0x4034, oos_hal::dho::scu::status::STOPPED);
     disarm(&mut armed, &mut l.state, &mut bar, &mut l.c2h, &mut l.clock);
     assert!(!armed.unconfirmed);
+    assert!(!armed.needs_configure());
+    bar.regs.insert(0x4034, 0);
+    armed.track(settings(&Model::default(), false), 0);
+    for _ in 0..2 {
+        disarm(&mut armed, &mut l.state, &mut bar, &mut l.c2h, &mut l.clock);
+        assert!(!armed.needs_configure(), "a confirmed retry resets the failure budget");
+    }
+}
+
+#[test]
+fn failed_disarms_reconfigure_once_then_resume_with_held_edits_still_pending() {
+    let _workers = crate::drawpipe::keep_out();
+    for held in [false, true] {
+        let mut l = fixture();
+        lock(&l.out).hold = true;
+        l.pass();
+        let (applied, p) = l.config.current.clone().unwrap();
+        l.armed.retained = Some((applied.clone(), p, 3));
+        l.armed.track(applied.clone(), 0);
+        l.bar.hide_stopped = true;
+        disarm(&mut l.armed, &mut l.state, &mut l.bar, &mut l.c2h, &mut l.clock);
+        assert!(l.armed.retained.is_some(), "the nonoverlapping slot survives the initial disarm");
+        {
+            let mut g = lock(&l.out);
+            g.hold = held;
+            g.final_req = 1;
+            g.want.as_mut().unwrap().ch[0].scale *= 2.0;
+            g.stamp = 1;
+        }
+        l.pass();
+        assert!(l.armed.unconfirmed);
+        assert_eq!(l.config.configs, 1);
+        assert_eq!(lock(&l.out).final_ack, 0);
+        l.pass();
+        assert!(!l.armed.unconfirmed, "three failed confirmations must fall back to configure");
+        assert!(l.armed.retained.is_none(), "recovery invalidates every ring slot");
+        assert!(l.armed.take_disarm_error().is_none(), "the failure was reported once");
+        assert_eq!(l.config.configs, 2);
+        assert_eq!(lock(&l.out).final_ack, 0, "recovery finishes before STOP is acknowledged");
+        assert_eq!(l.config.current.as_ref().unwrap().0 == applied, held);
+        assert_eq!(l.config.stamp, u64::from(!held));
+        if held {
+            l.pass();
+            assert_eq!(lock(&l.out).final_ack, 1);
+            assert_eq!(l.config.configs, 2, "held recovery configures only once");
+            lock(&l.out).hold = false;
+        }
+        let before = l.n;
+        l.pass();
+        assert!(l.n > before, "RUN resumes acquisition even if STOPPED stays absent");
+        assert_eq!(l.config.configs, if held { 3 } else { 2 });
+    }
+}
+
+#[test]
+fn failed_recovery_keeps_stop_unacknowledged_without_more_disarm_attempts() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    let want = lock(&l.out).want.clone().unwrap();
+    l.armed.track(want, 0);
+    l.bar.hide_stopped = true;
+    disarm(&mut l.armed, &mut l.state, &mut l.bar, &mut l.c2h, &mut l.clock);
+    {
+        let mut g = lock(&l.out);
+        g.hold = true;
+        g.final_req = 1;
+        g.want.as_mut().unwrap().trig_src = 0;
+        g.slow = Slow::Roll;
+    }
+    for _ in 0..4 {
+        l.pass();
+        assert!(l.armed.unconfirmed);
+        assert_eq!(lock(&l.out).final_ack, 0);
+        assert_eq!(l.config.configs, 0);
+        assert_eq!(l.config.mode, Slow::Off, "a failed configuration is not the applied mode");
+    }
+    assert_eq!(l.bar.stops, 3, "a failed configuration must not restart disarm retries");
+    assert!(l.armed.take_disarm_error().is_none());
+    {
+        let mut g = lock(&l.out);
+        g.want.as_mut().unwrap().trig_src = 1;
+        g.slow = Slow::Off;
+    }
+    l.pass();
+    assert!(!l.armed.unconfirmed);
+    assert_eq!(l.config.configs, 1);
+    l.pass();
+    assert_eq!(lock(&l.out).final_ack, 1);
 }
 
 #[test]

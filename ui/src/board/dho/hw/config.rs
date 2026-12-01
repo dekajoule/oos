@@ -92,6 +92,45 @@ impl Request {
 }
 
 impl<P: port::Port> Loop<P> {
+    /// Retry an unconfirmed stop, then fall back to configuration before any other acquisition work. False ends
+    /// this pass, including after a successful recovery; the next pass starts with the recovered configuration.
+    pub(super) fn recover_disarm(&mut self) -> bool {
+        use oos_hal::dho::boot::Clock;
+        if !self.armed.unconfirmed {
+            return true;
+        }
+        disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
+        if !self.armed.unconfirmed {
+            return true;
+        }
+        if self.armed.needs_configure() {
+            if let Some(e) = self.armed.take_disarm_error() {
+                report(&self.out, format!("{} after 3 attempts; reconfiguring acquisition", e));
+            }
+            self.armed.retained = None;
+            self.batch.fresh = None;
+            if let Some(mut req) = Request::read(
+                &self.out,
+                &self.guard,
+                self.la_cal,
+                self.program_afe,
+                self.config.current.as_ref().map(|c| &c.0),
+            ) {
+                // STOP edits still wait for RUN, including when recovery needs a full configuration.
+                if lock(&self.out).hold {
+                    if let Some((s, _)) = &self.config.current {
+                        req.want = s.clone();
+                        req.mode = self.config.mode;
+                        req.stamp = self.config.stamp;
+                    }
+                }
+                self.configure(&req);
+            }
+        }
+        self.clock.sleep_us(20_000);
+        false
+    }
+
     /// The configuration on a change of the settings or of roll and scan asked for in `req`: nothing armed, no
     /// segments recorded, no stream, then the configuration's steps with their front-end steps; the core trim's wait
     /// and the hardware average start over. False when it failed: the pass ends there
@@ -100,13 +139,15 @@ impl<P: port::Port> Loop<P> {
         use oos_hal::dho::boot::Clock;
         let status = |s: String| report(&self.out, s);
         let Request { want, mode: want_mode, avg_clear, .. } = req;
-        if self.config.current.as_ref().is_none_or(|c| c.0 != *want) || self.config.mode != *want_mode {
-            disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
-            if self.armed.unconfirmed {
-                return false;
+        let recovering = self.armed.needs_configure();
+        if recovering || self.config.current.as_ref().is_none_or(|c| c.0 != *want) || self.config.mode != *want_mode {
+            if !recovering {
+                disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
+                if self.armed.unconfirmed {
+                    return false;
+                }
             }
             seg_abort(&mut self.segrun, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock, &self.out);
-            self.config.mode = *want_mode;
             self.armed.retained = None;
             self.slow.stop(&mut self.state, &mut self.bar);
             match self.state.configure(want, self.cal.as_ref(), self.cal_adc.as_ref()) {
@@ -123,6 +164,8 @@ impl<P: port::Port> Loop<P> {
                         self.clock.sleep_us(500000);
                         return false;
                     }
+                    self.armed.confirmed();
+                    self.config.mode = *want_mode;
                     status(format!("configured: mask {:#x}, {} Sa/s, {} points", want.mask, p.rate, p.memsel));
                     self.config.current = Some((want.clone(), p));
                     self.config.configs += 1;

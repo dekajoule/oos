@@ -109,21 +109,9 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
    the deep measurements (prearm stays on there); no `disarm` errors.
 6. Auto set-up, self-cal, generator changes while stopped: work as before.
 
-## STOP/disarm correctness port
+## STOP/disarm correctness
 
-The retained ring slot belongs to `hw::plan::Armed`, together with the successor's programmed range. Every disarm,
-including a generator, DVM, levels, trim or cancelled-trigger wait, invalidates an overlapping retained slot. DONE
-and a partial fill count cannot establish that it survived. See the software policy and verification limits in
+The software policies and verification limits for ring ownership, STOP confirmation and recovery, request identity,
+held edits and retained captures have one reference:
 [acquisition-start.md](../protocols/acquisition-start.md#retained-slots-and-stop-confirmation).
-
-Held acquisition edits wait for RUN. Side units use the applied configuration before a stopped-view reread;
-after calibration the retained ring slot is discarded and a held pass configures once. Automatic trim waits for RUN.
-A completed SINGLE gets a three-second diagnostic deadline for UI takeover, without a deadline for an absent
-trigger. Its queued record stays available and it stays unarmed after the diagnostic.
-
-RUN publishes settings, stamp, drawing view and hold under one lock. A wait for a batch is cancelled by a changed
-stamp even when settings are identical. Queue readers and background measurement keys reject older identities.
-Clear invalidates in-flight work immediately, including a final raw read already underway.
-The accepted STOP capture is kept separately from far-zoom view windows for RAW export, full-record measurements
-and the next RUN's retained picture. Virtual-time regressions cover these software policies; they have not yet been
-verified on hardware in this port.
+Virtual-time regressions are in `ui/src/board/dho/hw/stop_tests.rs` and `ui/src/ui/stop_tests.rs`.

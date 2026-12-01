@@ -42,7 +42,6 @@ impl StopRun {
         let ahead = armed.is_some();
         disarm(armed, state, bar, c2h, clock);
         if armed.unconfirmed {
-            report(out, "STOP unconfirmed: acquisition did not reach STOPPED".into());
             return Ok(());
         }
         let replay = last_read

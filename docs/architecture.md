@@ -256,15 +256,10 @@ selected type, the software trigger finds the point again in the data). Only `De
 values when it is chosen, values that trigger on its signals; with every other source a new type keeps what the user
 set (width, pattern, levels), and the lower level of Slope, Runt and Window stays at or below the upper one.
 
-The hardware request publishes its settings, stamp, drawing view and hold under one shared lock before RUN is
-released. Queue readers reject a frame of an older stamp. Background measurement cache keys include that stamp.
-The DHO acquisition loop keeps the armed write range and retained ring slot together in `hw::plan::Armed`; all
-disarms invalidate overlapping retained slots. Held side units use the applied configuration before a view reread.
-Atomic RUN publication keeps software Average workers out until the requested initial count is filled, as the
-normal frame loop does; a changed view starts that count over.
-`Ui::stop.raw` retains the accepted capture independently of a stopped view: RAW export and full-record measurements
-use it, and RUN restores it until a new eligible record arrives. These policies are host-tested, not yet verified
-on hardware in this port.
+The DHO acquisition lifecycle, request identity and retained-capture policies are described in
+[acquisition-start.md](protocols/acquisition-start.md#retained-slots-and-stop-confirmation), including their
+verification limits. `hw::plan::Armed` owns the programmed write range and retained ring slot; `Ui::stop.raw` owns
+the accepted capture separately from view windows.
 
 ### Layers inside oos-ui
 
@@ -316,7 +311,6 @@ checks the FPGA version before writing, refuses 0x1008 and the excluded FPGA slo
 `guard`). Meant to become the daemon that owns the FPGA once oos-ui and SCPI share one acquisition engine.
 `fpgad/src/main.rs` is the neutral part: it reads the unit, answers `model` and refuses another board; every other
 command goes to the module of the board family, `fpgad/src/dho/` (ADR 0067), whose header lists the commands.
-
 
 ## Where the structure is going
 
