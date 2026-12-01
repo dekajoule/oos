@@ -19,7 +19,7 @@ starts OOS once more at the next power-on. When OOS works for you, set **System 
 - **Top bar:** run state, sample rate and memory depth, the menus, network and USB. While the scope runs, the run
   state box also shows the waveforms a second that reach the screen and the share of the time they capture (100 %:
   no gap between the waveforms; see [Waveforms a second](#waveforms-a-second)).
-- **Plot:** the waveforms. Drag offset, delay and trigger level, pinch to zoom. The button with four corners at its top right gives the plot the whole screen (below).
+- **Plot:** the waveforms. Drag offset, delay and trigger level, pinch to zoom. The button with four corners at its top right gives the plot the whole screen (below). A Math FFT is moved the same way once it has the plot: tap its label at the top right (a white rim shows it is selected; tap again or touch a channel to let it go), or give it a window of its own, or open its Math menu. Then one finger moves its centre (sideways) or its offset (up and down), and two fingers its span and its scale; widening the span to half the sample rate shows the whole band again.
 - **Strip:** the measurements.
 - **Cards:** Menu, channels, logic analyser, generator, time base and trigger. Tap a card for its settings.
 

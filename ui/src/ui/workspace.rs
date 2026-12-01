@@ -639,6 +639,9 @@ pub(super) struct Popup {
 #[derive(Default)]
 pub(super) struct Workspace {
     selected_source: Option<WaveId>,
+    /// an FFT math channel selected by a tap on its label: it gives the axes and takes the gestures of its window
+    /// (`fft_axis`) until a channel or a reference is selected
+    selected_fft: Option<usize>,
     pub stacked: bool,
     pub eye_float: Option<Rect>,
     pub eye_left: bool,
@@ -664,7 +667,19 @@ impl Ui {
         let id = if self.record_mode() { WaveId::Ref(self.ref_page.sel) } else { WaveId::Ch(self.m.active) };
         available(id).then_some(id)
     }
+    /// The FFT selected by a tap on its label, while it is still an FFT.
+    pub(super) fn workspace_fft(&self) -> Option<usize> {
+        self.workspace.selected_fft.filter(|&k| self.m.math_ch(k).op == MathOp::Fft)
+    }
+    /// Selects FFT `k` (its axes and gestures) and makes it the math channel the menu edits; None lets it go.
+    pub(super) fn select_workspace_fft(&mut self, k: Option<usize>) {
+        if let Some(k) = k {
+            self.m.math_select(k);
+        }
+        self.workspace.selected_fft = k;
+    }
     pub(super) fn select_workspace_source(&mut self, id: WaveId) {
+        self.workspace.selected_fft = None;
         self.workspace.selected_source = Some(id);
         match id {
             WaveId::Ch(c) => self.m.active = c,

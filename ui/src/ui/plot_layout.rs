@@ -301,8 +301,9 @@ impl Ui {
         self.m.math_win[k].min(self.plot.wins.len().max(1) - 1)
     }
 
-    /// The FFT whose level and frequencies label the window being drawn: one in a window (or lane) of its own, without
-    /// an analog channel, always; else the selected math channel while its menu is open on an FFT in this window.
+    /// The FFT whose level and frequencies label the window being drawn, and which the gestures there move: one in a
+    /// window (or lane) of its own, without an analog channel, always; else the FFT selected by a tap on its label, or
+    /// the selected math channel while its menu is open on an FFT in this window.
     pub(super) fn fft_axis(&self) -> Option<usize> {
         let here = |k: usize| self.m.math_ch(k).op == MathOp::Fft && self.math_win_of(k) == self.plot.cur_win;
         let channel = (0..NCH).any(|c| self.m.ch[c].on && self.shows(c));
@@ -310,6 +311,9 @@ impl Ui {
             if let Some(k) = (0..NMATH).find(|&k| here(k)) {
                 return Some(k);
             }
+        }
+        if let Some(k) = self.workspace_fft().filter(|&k| here(k)) {
+            return Some(k);
         }
         (self.menu_open && self.menu == MenuId::Math && here(self.m.math_sel)).then_some(self.m.math_sel)
     }
