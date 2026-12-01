@@ -14,8 +14,9 @@ curl --data-binary @oos-<version>.oosupd http://<scope>:8080/update
 
 The scope first restarts into the new build by itself (kexec), and the new build installs itself from there;
 a capable candidate is first verified, written to the rollback slot and read back while recovery stays intact.
-Legacy whole-package handoffs write no image before the kexec restart. After a successful install, power-cycle into the trial start. Acquisition stays
-off in the install kernel. Automatic warm restart is host-tested, not yet verified on hardware, and off by default.
+Legacy whole-package handoffs write no image before the kexec restart. After a successful install, power-cycle
+into the trial start. Acquisition stays off in the install kernel. Automatic warm restart is host-tested, not yet
+verified on hardware, and off by default.
 Set `update.warm_restart = on` in `/oos/system.conf` to opt in. If the screen stays dark or shows a kernel
 panic during the kexec start, switch off at the mains, wait 30 seconds and switch on: the previous OOS build starts
 (stock in one-shot mode). Coming from 0.1.0, which installs directly: power-cycle after the install too.
@@ -67,5 +68,7 @@ OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `para
 Updates to a capable new image stage its signed candidate in the rollback slot before the kexec test. Recovery
 stays intact until that image starts. This replaces any older rollback image; the installed, confirmed image
 becomes rollback after the test succeeds. With a trial pending, the update carries the whole package instead.
-A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning. Staged installs are host-tested only and still need unit validation.
-The transaction and interruption rules are in [the update reference](../docs/update.md#staged-handoff).
+A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning.
+Staged installs are host-tested only and still need unit validation.
+The transaction and interruption rules are in
+[the update reference](https://github.com/dekajoule/oos/blob/main/docs/update.md#staged-handoff).

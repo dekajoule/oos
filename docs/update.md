@@ -360,7 +360,8 @@ Kernel and ramdisk cross the jump once. A separate DTB supplied to kexec-tools i
 In step 4, the staged receiver bounds the header and image size, checks the signature with its own built-in keys,
 checks the target and running build, then hashes and validates the image read from the slot. It does not import the
 carried key. It buffers that verified candidate and uses the ordinary install transaction: save recovery as rollback,
-write recovery, read back, record trial zero and arm OOS. The warm restart still begins the first trial.
+write recovery, read back, record trial zero and arm OOS. The next card start begins the first trial: a power-cycle
+by default, or a warm restart only with `update.warm_restart = on`.
 
 The state retains `kexec-payload` for diagnosis and records `staged` separately from `previous`. Slot ownership is
 saved before the first stage write; a cut write can be retried even if its image header is torn. A failed stage or
@@ -373,4 +374,7 @@ slot or handoff state during this interval. This lock lifetime is host-tested, n
 
 `kexec-check` holds the update lock and reads the card state to select the same staged or whole-package handoff as
 an install. A pending trial, absent valid recovery or identical recovery image selects the whole package. It
-loads and unloads that payload without writing an image; a later state change can still change install eligibility.
+applies the same payload ceiling before loading: staged payloads above 90 MiB are refused, while whole-package
+payloads above it produce a warning. It loads and unloads that payload without writing an image; a later state
+change can still change install eligibility. Full `status` identifies a staged candidate by its hash; `status --quick`
+reports only a size match and labels it as a staged candidate rather than a rollback image.

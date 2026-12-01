@@ -271,8 +271,10 @@ Going back to stock, for one start or for good: [[Updates and Going Back]].
 Updates to a capable new image stage its signed candidate in the rollback slot before the kexec test. Recovery
 stays intact until that image starts. This replaces any older rollback image; the installed, confirmed image
 becomes rollback after the test succeeds. With a trial pending, the update carries the whole package instead.
-A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning. Staged installs are host-tested only and still need unit validation.
-The transaction and interruption rules are in [the update reference](../docs/update.md#staged-handoff).
+A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning.
+Staged installs are host-tested only and still need unit validation.
+The transaction and interruption rules are in
+[the update reference](https://github.com/dekajoule/oos/blob/main/docs/update.md#staged-handoff).
 
 An updater running with an older board script can select direct installation when safe kexec teardown is
 unavailable. Wait for installation to finish, then power-cycle as instructed. See [[Updates-and-Going-Back]].

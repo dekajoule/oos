@@ -582,7 +582,11 @@ fn kexec_check(a: &Args) {
         die("a kexec kernel is loaded already: left alone");
     }
     let t = std::time::Instant::now();
-    kexec::load(k, &initrd, &cmd).unwrap_or_else(|e| die(&e));
+    if let Some(w) =
+        preflight_load(k.len(), initrd.len(), from_slot, || kexec::load(k, &initrd, &cmd)).unwrap_or_else(|e| die(&e))
+    {
+        tell(&w);
+    }
     let ok = kexec::loaded();
     let ms = t.elapsed().as_millis();
     kexec::unload().unwrap_or_else(|e| die(&e));
@@ -608,6 +612,19 @@ fn kexec_check(a: &Args) {
     if !ok || kexec::loaded() {
         die("unexpected kexec_loaded state");
     }
+}
+
+/// Apply the install payload policy before the diagnostic invokes its loader.
+#[cfg(any(target_os = "linux", test))]
+fn preflight_load(
+    kernel: usize,
+    initrd: usize,
+    from_slot: bool,
+    load: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let warning = kexec::budget::judge(kexec::budget::payload(kernel, initrd, 0)?, from_slot)?;
+    load()?;
+    Ok(warning)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -770,6 +787,19 @@ fn keep_booted_tree(a: &Args, kexec_start: bool) {
     }
 }
 
+fn image_identity(st: &State, region: card::Region, len: u64, sha: Option<[u8; 32]>) -> String {
+    let matches = |e: &&update::Entry| sha.map_or(e.len == len, |hash| e.sha256 == hash);
+    let prefix = if sha.is_some() { "" } else { "same size as " };
+    if let Some(e) = st.staged.as_ref().filter(|e| region == card::Region::Slot && matches(e)) {
+        return format!("{}staged candidate build {}", prefix, e.build);
+    }
+    [&st.current, &st.previous]
+        .into_iter()
+        .filter_map(Option::as_ref)
+        .find(matches)
+        .map_or("untracked".to_string(), |e| format!("{}build {}", prefix, e.build))
+}
+
 fn status(a: &Args) {
     let mut c = open_card(a, false);
     let p = state_path(a);
@@ -799,11 +829,7 @@ fn status(a: &Args) {
     for r in [card::Region::Recovery, card::Region::Slot] {
         match c.header(r) {
             Ok(Some(h)) if a.flag("--quick") => {
-                let known = [&st.current, &st.previous]
-                    .iter()
-                    .filter_map(|e| e.as_ref())
-                    .find(|e| e.len == h.len as u64)
-                    .map_or("untracked".to_string(), |e| format!("same size as build {}", e.build));
+                let known = image_identity(&st, r, h.len as u64, None);
                 println!(
                     "{:<12} '{}', {} bytes, {}, loader id {}",
                     if r == card::Region::Recovery { "recovery" } else { "rollback" },
@@ -816,11 +842,7 @@ fn status(a: &Args) {
             Ok(Some(h)) => {
                 let (b, sha) = c.read_image(r, h.len).unwrap_or_else(|e| die(&e.to_string()));
                 let ok = card::check_image(&b).map_or_else(|e| format!("DAMAGED: {}", e), |_| "loader id ok".into());
-                let known = [&st.current, &st.previous]
-                    .iter()
-                    .filter_map(|e| e.as_ref())
-                    .find(|e| e.sha256 == sha)
-                    .map_or("untracked".to_string(), |e| format!("build {}", e.build));
+                let known = image_identity(&st, r, h.len as u64, Some(sha));
                 println!(
                     "{:<12} '{}', {} bytes, {}, {}, sha256 {}",
                     if r == card::Region::Recovery { "recovery" } else { "rollback" },
@@ -1134,6 +1156,39 @@ fn pack(a: &Args) {
 mod compatibility_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn preflight_refuses_oversized_staging_before_loading_but_warns_for_a_whole_package() {
+        let ceiling = kexec::budget::MAX_PAYLOAD;
+        assert_eq!(preflight_load(1, ceiling - 1, true, || Ok(())), Ok(None));
+        assert!(preflight_load(1, ceiling, true, || panic!("oversized staged handoff reached loader")).is_err());
+        assert!(preflight_load(usize::MAX, 1, false, || panic!("overflow reached loader")).is_err());
+        let mut loaded = false;
+        let warning = preflight_load(1, ceiling, false, || {
+            loaded = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(loaded && warning.is_some_and(|w| w.starts_with("warning:")));
+        assert_eq!(preflight_load(1, 1, true, || Err("load failed".into())), Err("load failed".into()));
+    }
+
+    #[test]
+    fn status_identifies_staged_candidates_without_claiming_a_hash_check_in_quick_mode() {
+        use card::Region::{Recovery, Slot};
+        let candidate = update::Entry { build: "candidate".into(), sha256: [1; 32], len: 100 };
+        let installed = update::Entry { build: "installed".into(), sha256: [2; 32], len: 200 };
+        let st = State { staged: Some(candidate), current: Some(installed.clone()), ..State::default() };
+        assert_eq!(image_identity(&st, Slot, 100, Some([1; 32])), "staged candidate build candidate");
+        assert_eq!(image_identity(&st, Slot, 100, None), "same size as staged candidate build candidate");
+        assert_eq!(image_identity(&st, Slot, 100, Some([3; 32])), "untracked");
+        assert_eq!(image_identity(&st, Slot, 101, None), "untracked");
+        assert_eq!(image_identity(&st, Recovery, 100, Some([1; 32])), "untracked");
+        assert_eq!(image_identity(&st, Recovery, 200, Some([2; 32])), "build installed");
+        assert_eq!(image_identity(&st, Recovery, 200, None), "same size as build installed");
+        let st = State { previous: Some(installed), ..State::default() };
+        assert_eq!(image_identity(&st, Slot, 200, Some([2; 32])), "build installed");
+    }
 
     #[test]
     fn legacy_board_scripts_choose_direct_install_without_quiescing() {
