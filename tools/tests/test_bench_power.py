@@ -9,10 +9,14 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# how long a test waits for something that, when the tool works, happens at once: a guard against a hang, not a time
+# the tool must keep (ADR 0020), so it is far above any run on a loaded computer
+HANG = 60
 # words of the commands sent to the scope that the shell itself runs, not busybox
 SHELL_BUILTINS = {"exit", "read", "trap"}  # and `{ ...; }`, if, case, which the reader leaves out
 
@@ -183,7 +187,8 @@ class BenchPower(unittest.TestCase):
         rc, out, calls = self.run_tool("off", scope=None)
         self.assertEqual((rc, calls), (2, []), "nobody to ask")
         rc, _, calls = self.run_tool("off", "--force", SCOPE="down")
-        self.assertEqual((rc, calls), (0, ["http://plug/rpc/Switch.Set?id=0&on=false"]), "--force: a scope that is down")
+        self.assertEqual((rc, calls), (0, ["http://plug/rpc/Switch.Set?id=0&on=false"]),
+                         "--force: a scope that is down")
         rc, _, calls = self.run_tool("on", SCOPE="down")
         self.assertEqual(rc, 0, "switching on asks nobody")
 
@@ -283,10 +288,9 @@ class BenchPower(unittest.TestCase):
         released = self.dir / "released"
         rc, out, calls = self.run_tool("off", power=f"cmd:{self.dir / 'outlet'}")
         self.assertEqual((rc, calls), (0, ["outlet", "off"]), out)
-        for _ in range(50):
-            if released.exists():
-                break
-            subprocess.run(["sleep", "0.1"])
+        end = time.monotonic() + HANG
+        while not released.exists() and time.monotonic() < end:
+            time.sleep(0.05)
         self.assertTrue(released.exists(), "the lock session's input was not closed when the tool ended")
 
     def test_the_lock_outlasts_the_wait(self):
@@ -307,7 +311,8 @@ class BenchPower(unittest.TestCase):
         close.chmod(0o755)
         update = self.dir / "oos-update"
         update.write_text(f'#!/bin/sh\n[ "$1 $2" = "status --quick" ] || exit 9\n'
-                          f'if [ -f {self.dir / "krnl"} ]; then echo "boot magic   KRNL (next power-on: stock Android)"\n'
+                          f'if [ -f {self.dir / "krnl"} ]; then\n'
+                          f'echo "boot magic   KRNL (next power-on: stock Android)"\n'
                           f'else echo "boot magic   OOSK (next power-on: OOS)"; fi\n')
         update.chmod(0o755)
         script = (restart_script().replace("/etc/oos-board", str(board)).replace("/dev/ttyS0", str(tty))
@@ -386,7 +391,7 @@ class BenchPower(unittest.TestCase):
         self.assertEqual(p.stdout.readline().strip(), "held")
         self.assertNotEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0, "held while it runs")
         p.stdin.close()
-        p.wait(timeout=5)  # it ends (with read's exit code at the end of input), and the lock is free
+        p.wait(timeout=HANG)  # it ends (with read's exit code at the end of input), and the lock is free
         self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0, "free after the end")
 
 
