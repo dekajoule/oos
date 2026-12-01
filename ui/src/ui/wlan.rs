@@ -155,13 +155,6 @@ const RESCAN: f64 = 8.0;
 /// A network missing from this many scans in a row leaves the list.
 const MISSES: u8 = 2;
 
-fn saved_to_card(c: &Ctrl) -> Result<(), String> {
-    c.save()?;
-    // the scope is usually switched off at the mains
-    crate::store::sync_disks();
-    Ok(())
-}
-
 /// Joins a network and keeps it only if that worked.
 fn join(ssid: &[u8], how: How) -> Result<String, String> {
     let name = wlan::name(ssid);
@@ -193,7 +186,8 @@ fn join(ssid: &[u8], how: How) -> Result<String, String> {
             }
             return Err(format!("Could not join {}: {}", name, wrong));
         }
-        saved_to_card(c)?;
+        // the link stands; only the next start would not know the network
+        c.save().map_err(|e| format!("Connected to {}, save: {}", name, e))?;
         Ok(format!("Connected to {}", name))
     })
 }
@@ -201,7 +195,7 @@ fn join(ssid: &[u8], how: How) -> Result<String, String> {
 fn forget(id: u32) -> Result<String, String> {
     with_ctrl(|c| {
         c.remove(id)?;
-        saved_to_card(c)?;
+        c.save().map_err(|e| format!("Network removed, save: {}", e))?;
         Ok("Network forgotten".to_string())
     })
 }
@@ -1489,7 +1483,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_radio() {
-        let conf = "/oos/wlan/wpa_supplicant.conf";
+        let conf = Path::new(wlan::DATA).join(wlan::SAVED_CONF);
         let wait = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
             let end = Instant::now() + Duration::from_secs(secs);
             while !f() {
@@ -1513,14 +1507,15 @@ mod tests {
         println!("wrong password: {}", e);
         assert!(e.contains("wrong password"), "{}", e);
         assert!(link().1.saved.is_empty(), "a failed join must not stay");
-        assert!(!std::fs::read_to_string(conf).unwrap().contains("network="), "a failed join must not be saved");
+        let saved = || std::fs::read_to_string(&conf).unwrap_or_else(|e| panic!("{}: {}", conf.display(), e));
+        assert!(!conf.exists(), "a failed join must not be saved");
 
         // a password with the characters that would break a quoted file
         assert_eq!(join(b"OOS-Test", How::Pass("se\"cr#t p\\ss".into())).unwrap(), "Connected to OOS-Test");
         let st = link().1;
         assert!(st.status.connected() && st.signal.is_some(), "{:?}", st);
         wait("address over DHCP", 30, &|| link().1.status.ip.starts_with("192.168.50."));
-        let file = std::fs::read_to_string(conf).unwrap();
+        let file = saved();
         println!("{}", file.replace(&wlan::hex(&wlan::psk("se\"cr#t p\\ss", b"OOS-Test")), "<the key>"));
         assert!(file.contains(&wlan::hex(&wlan::psk("se\"cr#t p\\ss", b"OOS-Test"))));
         assert!(!file.contains("cr#t"), "the password itself must not be stored");
@@ -1546,7 +1541,8 @@ mod tests {
         let id = link().1.saved.iter().find(|n| n.ssid == b"OOS-Hidden").unwrap().id;
         forget(id).unwrap();
         assert_eq!(link().1.saved.len(), 2);
-        assert!(!std::fs::read_to_string(conf).unwrap().contains("hidden"));
+        // wpa_supplicant writes a printable SSID in quotes
+        assert!(saved().contains("ssid=\"OOS-Test\"") && !saved().contains("ssid=\"OOS-Hidden\""));
         wait("back on a saved network by itself", 40, &|| link().1.status.connected());
 
         // wpa_supplicant dies: oos-wlan starts it again and the saved network comes back

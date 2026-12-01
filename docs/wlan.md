@@ -103,9 +103,22 @@ stays quiet for 2 s sends `ATTACH` again; without an `OK` it opens a fresh attac
 
 ## 5. Stored data
 
-`/oos/wlan/wpa_supplicant.conf`, mode 0600, written by wpa_supplicant (SAVE_CONFIG) followed by a sync. It holds the
-names and the 256-bit key derived from each password, not the password. That key is enough to join that network, so
-treat the card as you would the password. Without `/oos` the file is in `/tmp/wlan` and is lost at power-off.
+`/oos/wlan/wpa_supplicant.conf`, mode 0600. It holds the names and the 256-bit key derived from each password, not the
+password. That key is enough to join that network, so treat the card as you would the password.
+
+wpa_supplicant works on a copy in RAM, `/run/oos-wlan/wpa_supplicant.conf`. The first start of a boot copies the saved
+file there; later starts (the stick again, a start that failed) keep the copy, with what was saved since. When oos-ui
+joins or forgets a network, SAVE_CONFIG writes the copy. oos-ui rejects malformed LIST_NETWORKS rows before checking
+that the copy holds every network, then replaces the file on the card in one step (temporary file, fsync, rename,
+the folder synced). A power cut during a save leaves the old list or the new one. A failure before replacement leaves
+the old list. If the folder sync fails after
+replacement, the new list is present but its durability is not confirmed; the screen reports that state explicitly
+("Connected to ..., save: ..."). The copy in RAM is private (mode 0600, the umask of wpa_supplicant).
+
+A start that fails because of the stick or its driver keeps the networks for the next try. Only when wpa_supplicant's
+parser refuses the saved file (its log says `Failed to read or parse configuration`), or the file cannot be copied to
+RAM, does WLAN start without saved networks. The file stays on the card until the next save replaces it. Without
+`/oos` the networks last until power-off. `wpa_cli save_config` by hand only writes the copy in RAM.
 
 oos-ui passes only hexadecimal forms to wpa_supplicant (SSID bytes, the key), so a name or password cannot break a command
 or the file. Names from a scan are untrusted: they are cut, and control characters are replaced on the screen.

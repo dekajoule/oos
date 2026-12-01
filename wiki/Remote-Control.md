@@ -90,6 +90,8 @@ mesh, while it worked through a phone's hotspot. If that happens, use one of the
 The scan list includes every network in the radio's table, keeps recent results and refreshes while open.
 Existing rows keep their positions while the list is open; new names go at the end.
 
+Saved networks survive a power cut during saving and a failed WLAN start. A failed save is shown on screen.
+
 ## USB cable
 
 No Ethernet at the bench? A USB cable from your computer to the USB-B port on the back of the scope does the same job.
