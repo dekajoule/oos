@@ -164,6 +164,10 @@ impl Ui {
 
     pub(in crate::ui) fn measurement_with_own(&self, source: WaveId, kind: Meas, owner: WaveId) -> f64 {
         let Some(own) = self.own_params(kind, owner) else { return self.meas_at(source, kind) };
+        // own reference levels do not undo a clip: such a row leaves out what `meas_at` leaves out
+        if matches!(source, WaveId::Ch(c) if self.channel_clip(c).spoils(kind)) {
+            return f64::NAN;
+        }
         let Some((key, t0)) = self.own_key(source, own) else { return f64::NAN };
         let Some(index) = ALL_MEAS.iter().position(|&entry| entry == kind) else { return f64::NAN };
         if let Some(value) = self

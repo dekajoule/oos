@@ -361,5 +361,11 @@ fn a_clipped_record_leaves_out_what_the_clipping_spoils() {
         ui.measure_last();
         let got = [Meas::Vpp, Meas::Vmax, Meas::Vavg, Meas::Vmin].map(|k| ui.meas_at(WaveId::Ch(0), k).is_nan());
         assert_eq!(got, want, "{name}: Vpp, Vmax, Vavg, Vmin left out");
+        // a row with its own reference levels is left out like the shared one (both levels: as Pk-pk)
+        ui.meas_own.rows.insert(
+            (Meas::Rise, WaveId::Ch(0)),
+            reflook::MeasOwn { refs_set: true, low: 0.2, high: 0.8, ..reflook::MeasOwn::shared(&ui.m) },
+        );
+        assert_eq!(ui.meas_number(WaveId::Ch(0), Meas::Rise).is_nan(), want[0], "{name}: Rise with its own levels");
     }
 }

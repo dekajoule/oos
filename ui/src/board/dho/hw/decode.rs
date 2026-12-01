@@ -158,8 +158,8 @@ fn set_meta(s: &Settings, p: &hz::Params, seq: u64, f: &mut Frame) {
 pub fn ranges(s: &Settings) -> [Option<(f32, f32)>; NCH] {
     std::array::from_fn(|c| {
         (s.mask & (1 << c) != 0).then(|| {
-            let v = oos_hal::dho::seq::volts(&[0, u16::MAX], s.ch[c].scale, s.ch[c].offset);
-            (v[0].min(v[1]), v[0].max(v[1]))
+            let (a, b) = [0, u16::MAX].map(|w| oos_hal::dho::seq::volt(w, s.ch[c].scale, s.ch[c].offset)).into();
+            (a.min(b), a.max(b))
         })
     })
 }

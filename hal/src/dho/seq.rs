@@ -23,7 +23,7 @@ pub use frame::{
     unpad_in, window, COMPRESS_K_MAX, STAMP_BYTES, STAMP_WORDS,
 };
 pub use samples::{
-    code_map, decode_volts, decode_volts_into, deinterleave, lane_volts_into, volt_code, volts, CodeMap,
+    code_map, decode_volts, decode_volts_into, deinterleave, lane_volts_into, volt, volt_code, volts, CodeMap,
 };
 pub use settings::{Chan, Couple, HwMask, HwZone, Segments, Settings, Trig, HOLDOFF_MIN};
 

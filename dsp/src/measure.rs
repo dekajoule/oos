@@ -199,14 +199,19 @@ impl Meas {
     pub fn clip_reads(self) -> ClipReads {
         use Meas::*;
         match self {
-            Vmax | Vtop | Overshoot | CycTop | CycMax | TVmax => ClipReads::Top,
-            Vmin | Vbase | Preshoot | CycBase | CycMin | TVmin => ClipReads::Bottom,
+            Vmax | Vtop | CycTop | CycMax | TVmax => ClipReads::Top,
+            Vmin | Vbase | CycBase | CycMin | TVmin => ClipReads::Bottom,
+            // Overshoot and Preshoot divide by the amplitude; the widths and duty cycles cross the 50 % level between
+            // top and base, which a clip at either end moves
             Vpp | Vamp | Vupper | Vmid | Vlower | CycAmp | CycPp | Rise | Fall | PSlew | NSlew | HighTime | LowTime
-            | Outside | Pam0 | Pam1 | Pam2 | Pam3 | PamSep => ClipReads::Levels,
+            | Overshoot | Preshoot | PWidth | NWidth | PDuty | NDuty | Outside | Pam0 | Pam1 | Pam2 | Pam3 | PamSep => {
+                ClipReads::Levels
+            }
             Vavg | Vrms | VavgCyc | VrmsCyc | VrmsAc | StdDev | Area | AreaCyc | Median | Mode | LinSlope | LinInt
             | FoldRms => ClipReads::Samples,
-            Period | Freq | PWidth | NWidth | PDuty | NDuty | PPulses | NPulses | PEdges | NEdges | Burst
-            | NPeriods | EstUi | Bits | PllUi | UiWtd => ClipReads::Crossings,
+            Period | Freq | PPulses | NPulses | PEdges | NEdges | Burst | NPeriods | EstUi | Bits | PllUi | UiWtd => {
+                ClipReads::Crossings
+            }
         }
     }
 
