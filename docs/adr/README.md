@@ -107,6 +107,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0088](code/0088-acquisition-and-drawing-follow-one-plan-per-screen-step-and-draw-a-record-from-one-pass-over-its-codes.md) | code | Acquisition and drawing follow one plan per screen step, and draw a record from one pass over its codes | proposed |
 | [0089](system/0089-an-empty-allowed-list-admits-this-network-only.md) | system | An empty Allowed list admits this network only, not every address | proposed |
 | [0092](system/0092-the-image-busybox-has-the-applets-host-tools-run-over-ssh.md) | system | The image's busybox has the applets the host tools run over SSH, flock among them | proposed |
+| [0094](system/0094-stage-kexec-candidates-in-the-rollback-slot.md) | system | Stage a signed kexec candidate in the rollback slot | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents

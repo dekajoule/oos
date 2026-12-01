@@ -6,7 +6,9 @@
 //! OOS has no loader of its own, so it cannot count starts before rcS: a new kernel or initramfs that hangs before
 //! `oos-oneshot` would start again at every power-on, and only taking the card out would help. So an update first
 //! starts the new image's kernel and initramfs from the running OOS, by kexec, with `recovery` left as it is (it
-//! still holds the running build, so the boot selection can stay). The package rides along in the new initramfs
+//! still holds the running build, so the boot selection can stay). A capable receiver reads the candidate from the
+//! rollback slot, carrying only its signed header in the new initramfs (`staged`, docs/update.md). Otherwise the
+//! package rides along in the new initramfs
 //! (`/oos-kexec.oosupd`), with the key that verified it (`/oos-kexec.key`: a new build may trust other keys) and the
 //! device tree the scope started with (`/oos-kexec.dt`). Only that start, once it reached rcS and found the card and
 //! /oos, installs it (`oos-update boot`). A hang there: power-cycle; `recovery` still holds the running build.
@@ -27,6 +29,7 @@
 use super::card::check_image;
 
 pub mod budget;
+pub mod staged;
 
 /// The signed package line of an image that finishes its own install after a kexec start.
 pub const LINE: (&str, &str) = ("trial", "kexec");
@@ -132,12 +135,16 @@ pub fn newc(files: &[(&str, u32, &[u8])]) -> Vec<u8> {
 /// the running device tree. The kernel unpacks archives one after the other; the second must start at a multiple of 4
 /// (the ramdisk length already is one).
 pub fn initrd(ramdisk: &[u8], package: &[u8], key: &[u8; 32], dt: &[u8]) -> Vec<u8> {
+    handoff(ramdisk, PACKAGE, package, key, dt)
+}
+
+pub(super) fn handoff(ramdisk: &[u8], file: &'static str, package: &[u8], key: &[u8; 32], dt: &[u8]) -> Vec<u8> {
     let mut b = ramdisk.to_vec();
     b.resize(ramdisk.len().div_ceil(4) * 4, 0);
     let k = format!("{}\n", super::hash::hex(key));
     let n = |p: &'static str| p.trim_start_matches('/');
     b.extend_from_slice(&newc(&[
-        (n(PACKAGE), 0o100600, package),
+        (n(file), 0o100600, package),
         (n(KEY_FILE), 0o100600, k.as_bytes()),
         (n(DT_FILE), 0o100600, dt),
     ]));
@@ -154,12 +161,19 @@ pub struct Flags {
 /// The command line of the kexec start: the running one (the loader built it from the same device tree) with the word
 /// for the install.
 pub fn cmdline(running: &str, f: Flags) -> String {
+    install_cmdline(running, f, false)
+}
+
+pub fn install_cmdline(running: &str, f: Flags, staged: bool) -> String {
     // initramfs_async=0: the package is unpacked before any driver probes, not alongside them
     let mut w: Vec<&str> =
         running.split_whitespace().filter(|w| !w.starts_with(KEY) && !w.starts_with("initramfs_async=")).collect();
     w.push("initramfs_async=0");
     let mut v = String::from(KEY);
     v.push_str("install");
+    if staged {
+        v.push_str(",staged");
+    }
     if f.downgrade {
         v.push_str(",downgrade");
     }
@@ -172,18 +186,30 @@ pub fn cmdline(running: &str, f: Flags) -> String {
 
 /// The install word of the running kernel's command line, if this is a kexec start.
 pub fn flags(cmdline: &str) -> Option<Flags> {
-    let v = cmdline.split_whitespace().find_map(|w| w.strip_prefix(KEY))?;
+    receive(cmdline).map(|(f, _)| f)
+}
+
+/// Strictly select one handoff. Unknown, duplicate or malformed words cannot select a different receiver.
+pub fn receive(cmdline: &str) -> Option<(Flags, bool)> {
+    let mut words = cmdline.split_whitespace().filter_map(|w| w.strip_prefix(KEY));
+    let mut parts = words.next()?.split(',');
+    if parts.next() != Some("install") || words.next().is_some() {
+        return None;
+    }
     let mut f = Flags::default();
-    let mut install = false;
-    for p in v.split(',') {
-        match p {
-            "install" => install = true,
-            "downgrade" => f.downgrade = true,
-            "force" => f.force = true,
-            _ => {}
+    let mut staged = false;
+    for p in parts {
+        let flag = match p {
+            "downgrade" => &mut f.downgrade,
+            "force" => &mut f.force,
+            "staged" => &mut staged,
+            _ => return None,
+        };
+        if std::mem::replace(flag, true) {
+            return None;
         }
     }
-    install.then_some(f)
+    Some((f, staged))
 }
 
 /// The running kernel's command line.

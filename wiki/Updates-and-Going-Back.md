@@ -62,3 +62,9 @@ Signatures protect against damaged files, not against an attacker: the community
   `sudo python3 boot/card-install.py restore /dev/rdiskM --backup OOS-rescue/recovery.bin`
 
 OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `parameter` partitions.
+
+Updates to a capable new image stage its signed candidate in the rollback slot before the kexec test. Recovery
+stays intact until that image starts. This replaces any older rollback image; the installed, confirmed image
+becomes rollback after the test succeeds. With a trial pending, the update carries the whole package instead.
+A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning. Staged installs are host-tested only and still need unit validation.
+The transaction and interruption rules are in [the update reference](../docs/update.md#staged-handoff).

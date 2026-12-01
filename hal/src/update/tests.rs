@@ -298,6 +298,8 @@ fn state_text_round_trip() {
         trial: Some(1),
         persist: true,
         kexec: Some("20261108-090000".into()),
+        staged: Some(Entry { build: "candidate".into(), sha256: [3; 32], len: 2048 }),
+        slot_owned: true,
         kexec_payload: Some(50_000_000),
         event: "installed 20261105-170000".into(),
     };
@@ -1104,3 +1106,5 @@ fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
     drop(held);
     other.try_lock().expect("the save finished and the caller released the lock");
 }
+
+mod staged;

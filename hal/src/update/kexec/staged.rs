@@ -1,0 +1,130 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! A signed candidate in the existing rollback region. The ordinary install remains the only recovery writer.
+
+use crate::update::{card::Region, check_image, hash, install_locked, io, lock, pkg};
+use crate::update::{Card, Entry, InstallOpt, Report, State};
+use std::path::Path;
+
+pub const LINE: (&str, &str) = ("handoff", "slot-v1");
+pub const KEY: &str = "staged-key";
+pub const HEADER_FILE: &str = "/oos-kexec.hdr";
+/// Built into a new image, so a newer packer cannot advertise staging for an older receiver.
+pub const KEYS_FILE: &str = "etc/oos-staged-keys";
+
+/// The receiver explicitly promises to trust the exact signing key. Key rotation can still use the legacy handoff.
+pub fn supported(m: &pkg::Manifest, key: &[u8; 32]) -> bool {
+    let mut keys = m.extra.iter().filter(|(k, _)| k == KEY);
+    m.extra.iter().any(|(k, v)| k == LINE.0 && v == LINE.1)
+        && keys.next().is_some_and(|(_, v)| *v == hash::hex(key))
+        && keys.next().is_none()
+}
+
+/// Small handoff appended to the candidate ramdisk. No image bytes are duplicated.
+pub fn initrd(ramdisk: &[u8], header: &[u8], key: &[u8; 32], dt: &[u8]) -> Vec<u8> {
+    super::handoff(ramdisk, HEADER_FILE, header, key, dt)
+}
+
+/// Read the receiver's built-in capability, not the packer's own key configuration.
+pub fn image_keys(img: &[u8]) -> Vec<[u8; 32]> {
+    let read = || {
+        let (_, rd, _) = super::parts(img).ok()?;
+        let cpio = crate::update::inflate::gunzip(rd, 512 << 20).ok()?;
+        let text = crate::update::inflate::cpio_file(&cpio, KEYS_FILE)?;
+        Some(pkg::parse_keys(std::str::from_utf8(text).ok()?))
+    };
+    read().unwrap_or_default()
+}
+
+/// Staging displaces any older rollback image, so recovery itself must be safe to keep after the jump.
+pub(in crate::update) fn check_recovery(card: &mut Card, st: &State, candidate: &[u8; 32]) -> Result<(), String> {
+    if st.trial.is_some() {
+        return Err("confirm or roll back the current trial before staging another update".into());
+    }
+    let h = card
+        .header(Region::Recovery)
+        .map_err(io("reading recovery"))?
+        .ok_or("staging needs a valid image in recovery to keep for rollback")?;
+    let (image, sha) = card.read_image(Region::Recovery, h.len).map_err(io("reading recovery"))?;
+    check_image(&image)?;
+    if sha == *candidate {
+        return Err("staging needs a different image in recovery to keep for rollback".into());
+    }
+    Ok(())
+}
+
+pub(in crate::update) fn write_candidate(
+    card: &mut Card,
+    path: &Path,
+    st: &mut State,
+    m: &pkg::Manifest,
+    image: &[u8],
+) -> Result<(), String> {
+    // Never appropriate unrelated slot contents, including a partial image not previously recorded as ours.
+    if !st.slot_owned
+        && card.header(Region::Slot).map_err(io("reading the rollback slot"))?.is_none()
+        && !card.region_empty(Region::Slot).map_err(io("reading the rollback slot"))?
+    {
+        return Err("rollback slot holds unknown data: nothing staged".into());
+    }
+    st.previous = None;
+    st.staged = Some(Entry { build: m.build.clone(), sha256: m.sha256, len: m.size });
+    st.slot_owned = true;
+    st.event = format!("staging build {} in the rollback slot", crate::update::short(&m.build));
+    // Persist ownership before the first write. Even a torn header is then safe to overwrite on retry.
+    st.save(path).map_err(io("recording slot ownership before staging"))?;
+    card.write_image(Region::Slot, image)
+}
+
+/// Reconstruct the package from a bounded signed header and the candidate region, using only receiver-trusted keys.
+/// A carried key is deliberately not added to this key set.
+fn package(card: &mut Card, header: &[u8], running: &str, keys: &[[u8; 32]]) -> Result<Vec<u8>, String> {
+    if header.len() > pkg::MAX_HEADER {
+        return Err("staged header exceeds 4 KiB".into());
+    }
+    let h = pkg::verify_header(header, keys)?;
+    let m = &h.manifest;
+    if h.data_offset != header.len()
+        || m.target != pkg::TARGET
+        || m.build != running.trim()
+        || running.trim().is_empty()
+    {
+        return Err("staged header must name this target and running build, with no trailing data".into());
+    }
+    let key = keys.iter().find(|k| pkg::key_id(k) == m.key).ok_or("no signing key")?;
+    if !supported(m, key) || !super::announced(m) {
+        return Err("header does not announce the staged receiver and signing key".into());
+    }
+    let len = usize::try_from(m.size)
+        .ok()
+        .filter(|n| (1..=Region::Slot.max()).contains(n))
+        .ok_or("staged image does not fit the rollback slot")?;
+    card.check_layout()?;
+    let (image, sha) = card.read_image(Region::Slot, len).map_err(io("reading staged image"))?;
+    if sha != m.sha256 {
+        return Err("staged image SHA-256 mismatch".into());
+    }
+    check_image(&image)?;
+    let mut package = header.to_vec();
+    package.extend_from_slice(&image);
+    Ok(package)
+}
+
+/// After rcS finds the card: buffer and verify the candidate, then reuse the normal install transaction. That saves
+/// recovery into the slot before replacing recovery. A cut in either write keeps stock bootable and is recoverable.
+pub fn install(
+    card: &mut Card,
+    path: &Path,
+    header: &[u8],
+    running: &str,
+    keys: &[[u8; 32]],
+    opt: &InstallOpt,
+) -> Result<Report, String> {
+    let _lock = if opt.execute { Some(lock(path)?) } else { None };
+    let package = package(card, header, running, keys)?;
+    let (h, _) = pkg::verify(&package, keys)?;
+    let st = State::load(path).map_err(io("reading the update state"))?;
+    check_recovery(card, &st, &h.manifest.sha256)?;
+    install_locked(card, path, &package, keys, opt)
+}
