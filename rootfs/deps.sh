@@ -3,7 +3,7 @@
 # deps.sh - sourced by every build script that downloads a source, and by the scripts that decide whether to run them:
 # the sources from rootfs/deps.lock (docs/fork/deps.md). DEPS_LOCK names the file when the caller is not in rootfs/.
 #   dep_ver NAME                 the pinned version
-#   dep_fetch NAME DIR           download into DIR once, check the SHA-256, print the path
+#   dep_fetch NAME DIR           verify or fetch a cached archive in DIR, print the verified path
 #   dep_stale ARTIFACT INPUT...  true when ARTIFACT is missing or was built from other inputs; an INPUT with a `/` is a
 #                                file whose content counts (the build script, a source of the tree), any other INPUT
 #                                is the name of a deps.lock line. The caller builds ARTIFACT again then
@@ -15,15 +15,42 @@ dep_line() {
 }
 dep_ver() { dep_line "$1" | awk '{ print $2 }'; }
 dep_sha256() { { shasum -a 256 "$1" 2>/dev/null || sha256sum "$1"; } | cut -d' ' -f1; }
-dep_fetch() {
+dep_fetch() (
 	dep_l=$(dep_line "$1") || return 1
 	dep_sum=$(echo "$dep_l" | awk '{ print $3 }'); dep_url=$(echo "$dep_l" | awk '{ print $4 }')
 	dep_t="$2/$(basename "$dep_url")"
-	mkdir -p "$2"
-	[ -f "$dep_t" ] || curl -fsSL -o "$dep_t" "$dep_url" || { echo "download failed: $dep_url" >&2; rm -f "$dep_t"; return 1; }
-	[ "$(dep_sha256 "$dep_t")" = "$dep_sum" ] || { echo "wrong checksum: $dep_t (deps.lock $1)" >&2; rm -f "$dep_t"; return 1; }
-	echo "$dep_t"
-}
+	mkdir -p "$2" || return 1
+	if [ -f "$dep_t" ]; then
+		if [ "$(dep_sha256 "$dep_t")" != "$dep_sum" ]; then
+			rm -f "$dep_t"
+			echo "wrong checksum: $dep_t (deps.lock $1)" >&2
+			return 1
+		fi
+	else
+		# Stage on the cache filesystem so publishing the verified file is one rename.
+		dep_stage=$(mktemp -d "$2/.dep-fetch.XXXXXX") || return 1
+		dep_part="$dep_stage/archive"
+		trap 'rm -f "$dep_part"; rmdir "$dep_stage"' 0
+		trap 'exit 1' HUP INT TERM
+		for dep_attempt in 1 2 3; do
+			if curl -fsSL -o "$dep_part" "$dep_url" >&2; then
+				break
+			fi
+			echo "download failed: $dep_url (attempt $dep_attempt of 3)" >&2
+			[ "$dep_attempt" -lt 3 ] && rm -f "$dep_part" || return 1
+		done
+		[ "$(dep_sha256 "$dep_part")" = "$dep_sum" ] || {
+			echo "wrong checksum: $dep_t (deps.lock $1)" >&2
+			return 1
+		}
+		if [ -d "$dep_t" ]; then
+			echo "cannot publish download: $dep_t is a directory" >&2
+			return 1
+		fi
+		mv -f "$dep_part" "$dep_t" || return 1
+	fi
+	printf '%s\n' "$dep_t"
+)
 dep_stamp_text() {
 	for dep_i in "$@"; do
 		case $dep_i in

@@ -8,9 +8,11 @@ of its own.
   (BusyBox, with `rootfs/busybox.config`), `rootfs/build-dropbear.sh` (Dropbear), `rootfs/build-sftp-server.sh`
   (OpenSSH, `sftp-server` only), `rootfs/build-nft.sh` (libmnl, libnftnl, nftables), `rootfs/build-kexec.sh`
   (kexec-tools), `rootfs/build-fsck.sh` (e2fsprogs), `rootfs/build-wlan-tools.sh` (wpa_supplicant, libnl),
-  `gpu/build.sh` (Mesa). `dep_fetch` downloads once into `rootfs/out/` and refuses a file
-  whose SHA-256 differs; `dep_stamp` records what a binary was built from (`<binary>.stamp`: the deps.lock lines and
-  the content of the build script and of the tree's sources it compiles).
+  `gpu/build.sh` (Mesa). `dep_fetch` verifies an existing archive in `rootfs/out/` before reusing it.
+  If the archive is missing, it makes up to three transfer attempts and publishes the download atomically after
+  its SHA-256 matches. A wrong checksum stops the build immediately. A mismatched cached file is removed so
+  the next build can fetch it again. `dep_stamp` records what a binary was built from (`<binary>.stamp`: the
+  deps.lock lines and the content of the build script and of the tree's sources it compiles).
 - `boot/build-dev-image.sh` and `boot/unit-hook.sh` build a binary again when it is missing or its stamp no longer
   matches (`dep_stale`), so a version bump or a changed build option takes effect at the next image build without
   deleting anything by hand. Mesa's own build is kept in `rootfs/out/mesa`, stamped with its line; a change of its
