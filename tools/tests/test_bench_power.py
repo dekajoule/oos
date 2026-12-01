@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 # words of the commands sent to the scope that the shell itself runs, not busybox
-SHELL_BUILTINS = {"exit", "read"}  # and `{ ...; }`, if, case, which the reader leaves out
+SHELL_BUILTINS = {"exit", "read", "trap"}  # and `{ ...; }`, if, case, which the reader leaves out
 
 # curl URL...: appends the URL to $LOG and answers like a Shelly or a Tasmota plug that is on
 CURL = r'''#!/bin/sh
@@ -29,8 +29,9 @@ esac
 # ssh ... COMMAND, by the command it is sent:
 # - the mcu restart (`flock ... sh -s`, the script on its input): a scope whose lock is taken (exit 1) or busy (exit 3);
 #   else `held`; MCU=other: not a dho board (exit 4), MCU=busycard: the card not closed (exit 6), MCU=dropped: the
-#   session drops before `closed` (255); else `closed`, the restart logged, and the power goes (255; the time in
-#   $STATE/restarted) or MCU=stays (no cut, exit 5). A script without the frame's port is refused (exit 9).
+#   session drops before `closed` (255), MCU=closedonly: after `closed`, before the frame (255); else `closed`, the
+#   restart logged, `sent`, and the power goes (255; the time in $STATE/restarted), or MCU=stays (no cut, exit 5), or
+#   MCU=noreopen (no cut, the card not writable again, exit 7). A script without the frame's port is refused (exit 9).
 # - the lock (`flock ... -c`): a scope that is down (exit 255), whose lock is taken (exit 1), busy (exit 3), or that
 #   holds its lock while its input stays open; then $STATE/released
 # - the boot id: `old` until 2 s after a restart (nothing answers in between), then `new`; NEWID=never keeps `old`
@@ -52,8 +53,11 @@ case $cmd in
 	dropped) exit 255 ;;
 	esac
 	echo closed
+	[ "${MCU:-cuts}" != closedonly ] || exit 255
 	echo restart >> "$LOG"
+	echo sent
 	[ "${MCU:-cuts}" != stays ] || { echo "not restarted"; exit 5; }
+	[ "${MCU:-cuts}" != noreopen ] || { echo "the card could not be made writable again"; exit 7; }
 	date +%s > "$STATE/restarted"
 	exit 255 ;;
 *flock*)
@@ -196,13 +200,17 @@ class BenchPower(unittest.TestCase):
                                (("cycle", "--force"), {"SCOPE": "down"}, "--force"),
                                (("cycle",), {"MCU": "other"}, "dho"),
                                (("cycle",), {"MCU": "busycard"}, "could not be closed"),
-                               (("cycle",), {"MCU": "dropped"}, "not known")):
+                               (("cycle",), {"MCU": "dropped"}, "not known"),
+                               (("cycle",), {"MCU": "closedonly"}, "not known whether the restart was sent")):
             rc, out, calls = self.run_tool(*args, power="mcu", **env)
             self.assertEqual((rc, calls), (2, []), f"{args} {env}: {out}")
             self.assertIn(why, out)
         rc, out, calls = self.run_tool("cycle", power="mcu", MCU="stays")
         self.assertEqual((rc, calls), (2, ["restart"]), out)
         self.assertIn("did not cut", out)
+        rc, out, calls = self.run_tool("cycle", power="mcu", MCU="noreopen")
+        self.assertEqual((rc, calls), (2, ["restart"]), out)
+        self.assertIn("read-only", out)
         self.assertEqual(self.run_tool("cycle", power="mcu", scope=None)[0], 2)
 
     def test_until_started_waits_and_judges_the_start(self):
@@ -242,11 +250,15 @@ class BenchPower(unittest.TestCase):
         # oos-data-close: the frame is panel.rs's RESTART, sent between close and reopen; another board gets nothing
         board, tty, order = self.dir / "oos-board", self.dir / "ttyS0", self.dir / "order"
         close = self.dir / "oos-data-close"
-        close.write_text(f'#!/bin/sh\necho "$1 $(wc -c < {tty} | tr -d " ")" >> {order}\necho "oos-data-close: $1"\n')
+        close.write_text(f'#!/bin/sh\necho "$1 $(wc -c < {tty} | tr -d " ")" >> {order}\necho "oos-data-close: $1"\n'
+                         f'[ "$1" != reopen ] || [ ! -f {self.dir / "noreopen"} ]\n')
         close.chmod(0o755)
         script = (restart_script().replace("/etc/oos-board", str(board)).replace("/dev/ttyS0", str(tty))
                   .replace("/bin/oos-data-close", str(close)).replace("sleep 3", "sleep 0"))
-        for kind, rc_want in (("OOS_BOARD=dho\n", 5), ("OOS_BOARD=mho\n", 4)):
+        for kind, rc_want in (("OOS_BOARD=dho\n", 5), ("OOS_BOARD=mho\n", 4), ("noreopen", 7)):
+            if kind == "noreopen":
+                (self.dir / "noreopen").touch()
+                kind = "OOS_BOARD=dho\n"
             board.write_text(kind)
             tty.write_bytes(b"")
             order.unlink(missing_ok=True)
@@ -255,9 +267,22 @@ class BenchPower(unittest.TestCase):
             if rc_want == 5:
                 self.assertEqual(tty.read_bytes(), RESTART)
                 self.assertEqual(order.read_text().split("\n")[:2], ["close 0", "reopen 5"])
-                self.assertIn("closed", p.stdout.split())
+                self.assertEqual([w for w in p.stdout.split() if w in ("closed", "sent")], ["closed", "sent"])
+            elif rc_want == 7:
+                self.assertEqual(tty.read_bytes(), RESTART)
+                self.assertIn("could not be made writable again", p.stdout)
             else:
                 self.assertEqual((tty.read_bytes(), order.exists()), (b"", False), "another board: nothing sent")
+
+    def test_the_restart_script_is_read_whole(self):
+        # sh -s reads its script while it runs: a session that drops after the card was closed must not cut the script
+        # off. So the script ignores the session's end (HUP, PIPE) and holds everything in one function called last,
+        # which the shell has read whole before it runs any of it.
+        lines = [x for x in restart_script().splitlines() if x.strip()]
+        self.assertEqual(lines[0], "trap '' HUP PIPE")
+        m = re.fullmatch(r"(\w+)\(\) \{", lines[1])
+        self.assertTrue(m, lines[1])
+        self.assertEqual((lines[-2], lines[-1]), ("}", m.group(1)))
 
     def test_the_scope_has_what_the_commands_run(self):
         # the commands the tool sends over SSH (`NAME_cmd="..."` / `NAME_cmd='...'`, the script `restart_sh`) are not
@@ -273,7 +298,8 @@ class BenchPower(unittest.TestCase):
         self.assertTrue({"lock_cmd", "mcu_cmd", "probe_cmd", "id_cmd", "verdict_cmd"} <= set(cmds), sorted(cmds))
         cmds["restart_sh"] = restart_script()
         for name, cmd in cmds.items():
-            words = [w for _, w in reader.Shell(cmd).calls]
+            shell = reader.Shell(cmd)
+            words = [w for _, w in shell.calls if w not in shell.functions]
             for inner in re.findall(r"-c '([^']*)'", cmd):  # flock -c runs its command with sh
                 words += [w for _, w in reader.Shell(inner).calls]
             if "flock" in words:

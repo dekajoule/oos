@@ -163,30 +163,43 @@ trap release EXIT
 # docs/protocols/frontpanel.md allows beside oos-ui. The port's speed is set by oos-ui when it opens it; the tool
 # assumes oos-ui has run in this boot (not verified on hardware without it). If the power has not gone after 3 s, /oos
 # is writable again and the tool fails. A second implementation of oos-ui's power path (ADR 0093 says why).
+# `sh -s` reads the script while it runs, so all of it sits in one function called last: the shell has read it whole
+# before any of it runs, and with HUP and PIPE ignored a session that drops after the card was closed cannot stop it
+# half-way (assumed for the scope's dropbear and busybox sh, not yet verified on hardware): the frame goes, or the card
+# is writable again. `sent` follows the frame's write, so the tool knows the difference between the two.
 mcu_cmd="flock -n $lock sh -s"
 restart_sh=$(cat <<'EOF'
-if pidof oos-update; then echo busy; exit 3; fi
-echo held
-grep -qx OOS_BOARD=dho /etc/oos-board || { echo "not a dho board"; exit 4; }
-/bin/oos-data-close close || { echo "the card could not be closed"; exit 6; }
-echo closed
-printf '\372\005\003\074\257' >/dev/ttyS0
-sleep 3
-/bin/oos-data-close reopen
-echo "not restarted"
-exit 5
+trap '' HUP PIPE
+restart() {
+	if pidof oos-update; then echo busy; exit 3; fi
+	echo held
+	grep -qx OOS_BOARD=dho /etc/oos-board || { echo "not a dho board"; exit 4; }
+	/bin/oos-data-close close || { echo "the card could not be closed"; exit 6; }
+	echo closed
+	printf '\372\005\003\074\257' >/dev/ttyS0
+	echo sent
+	sleep 3
+	/bin/oos-data-close reopen || { echo "the card could not be made writable again"; exit 7; }
+	echo "not restarted"
+	exit 5
+}
+restart
 EOF
 )
 mcu_restart() {
 	rc=0
 	out=$(printf '%s\n' "$restart_sh" | ct=10 scope "$mcu_cmd" 2>&1) || rc=$?
-	printf '%s\n' "$out" | grep -v -e '^held$' -e '^closed$' -e '^[0-9 ]*$' >&2 || true
+	printf '%s\n' "$out" | grep -v -e '^held$' -e '^closed$' -e '^sent$' -e '^[0-9 ]*$' >&2 || true
 	case $rc in
 	255)
-		# a dropped session counts as the cut only after the scope said it sent nothing else but the frame
+		# a dropped session counts as the cut only after the scope said the frame was written
 		printf '%s\n' "$out" | grep -qx held || stop "mcu: the scope does not answer: nothing sent"
 		printf '%s\n' "$out" | grep -qx closed ||
 			stop "mcu: the session ended before the card was closed: not known whether the restart was sent"
+		printf '%s\n' "$out" | grep -qx sent ||
+			stop "mcu: the session ended after the card was closed: not known whether the restart was sent" \
+				"(the scope finishes by itself: the restart, or the card writable again after 3 s);" \
+				"status or --until-started tells"
 		echo "restart sent: the scope's MCU cut the power"
 		;;
 	1) stop "mcu: the update lock of the scope is taken, or flock is missing there" ;;
@@ -194,6 +207,8 @@ mcu_restart() {
 	4) stop "mcu: not a dho board (the restart frame is the dho front panel's)" ;;
 	5) stop "mcu: the MCU did not cut the power within 3 s; the card is writable again, the USB stick stays unmounted" ;;
 	6) stop "mcu: the card could not be closed (/oos busy): nothing sent" ;;
+	7) stop "mcu: the MCU did not cut the power, and the card could not be made writable again:" \
+		"/oos stays read-only until the next start" ;;
 	*) stop "mcu: the restart was not sent (exit $rc)" ;;
 	esac
 }
