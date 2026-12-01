@@ -37,13 +37,13 @@ Take record span in seconds from the acquired sample count divided by the acquis
 screen width. The bench already records these as `mdep` and `srate`; use their applied values for each view and keep
 them fixed during the observation interval. For example, 100 kpts at 2.5 MSa/s spans 40 ms, while the screen
 spans 20 ms at 2 ms/div. Report the interval, acquired and shown counts, sample count and sample rate so the
-arithmetic can be checked.
-Stage CPU time and pictures a second alone do not measure either blind-time estimate.
+arithmetic can be checked. Stage CPU time and pictures a second alone do not measure either blind-time estimate.
 
 Reuse the existing `tools/device-bench.py` views: `1ch-200ns`, `1ch-1us`, `1ch-10us`, `2ch-1us`, `4ch-1us`, and
-`1ch-100us` or `1ch-1ms` as the slow cell. These cover 1, 2 and 4 channels. Select Vectors explicitly with
-`:DISPlay:TYPE VECTors` after each `*RST` (the default is Dots), and retain the bench's input and settings: from
-`*RST`, a 100 kHz square of 0 to 3.3 V on CH1, 1 V/div on CH1, Normal acquisition and CH1 edge trigger. Record the build and FPGA image used, and any departure from those settings.
+`1ch-100us` or `1ch-1ms` as the slow cell. These cover 1, 2 and 4 channels. Use each view exactly as the bench
+defines it, including its signal, sweep, channel set and the Dots display default after each `*RST`. The input is
+a 100 kHz square of 0 to 3.3 V on CH1, with 1 V/div on CH1, Normal acquisition and CH1 edge trigger. Record the
+build and FPGA image used, and any departure from those settings.
 The [waveform performance procedure](device-testing.md#waveform-performance) defines the setup and observation.
 
 For blind-time improvement claims, compare before and after on the same unit, with the same input and settings,
