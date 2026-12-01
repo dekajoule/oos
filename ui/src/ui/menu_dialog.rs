@@ -676,6 +676,20 @@ impl Ui {
         if let Some((bar, _)) = d.bar {
             bar.draw(cv);
         }
+        let picks = self.pick.map(|p| {
+            if p.it == Item::RemAllow {
+                self.allow_picker_rows()
+            } else {
+                let cur = self.value(p.it);
+                self.options(p.it)
+                    .into_iter()
+                    .map(|o| {
+                        let applied = o == cur;
+                        (o, applied)
+                    })
+                    .collect()
+            }
+        });
         for (i, row) in d.rows.iter().enumerate() {
             if row.ctrl.w == 0 {
                 continue; // scrolled out of a long picker
@@ -721,10 +735,8 @@ impl Ui {
                     cv.text_in(&f.mb, pl, 1, "+", TEXT);
                 }
                 Ctl::Button => {
-                    let picked = match (row.it, self.pick) {
-                        (Item::PickOpt(k), Some(p)) => {
-                            self.options(p.it).get(k).map(|o| (o.clone(), *o == self.value(p.it)))
-                        }
+                    let picked = match (row.it, &picks) {
+                        (Item::PickOpt(k), Some(options)) => options.get(k),
                         _ => None,
                     };
                     // orange: added measurement, current option of a picker, active state of a start menu entry
@@ -736,9 +748,9 @@ impl Ui {
                         Item::RunStop => self.m.run == RunState::Run,
                         _ => false,
                     };
-                    let added = on || picked.as_ref().is_some_and(|p| p.1);
+                    let added = on || picked.is_some_and(|p| p.1);
                     let txt = match picked {
-                        Some((o, _)) => o,
+                        Some((o, _)) => o.clone(),
                         None if row.it == Item::QuickRun => format!("Quick \u{b7} {}", self.m.quick.short()),
                         None if matches!(row.it, Item::MeasRemove(_)) => {
                             if let Item::MeasRemove(index) = row.it {

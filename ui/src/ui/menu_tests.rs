@@ -139,6 +139,78 @@ fn pickers_open_and_set_the_value() {
     assert!(!ui.menu_open && ui.pick.is_none());
 }
 
+#[test]
+fn allowed_menu_marks_the_saved_value_even_with_identical_labels() {
+    use super::*;
+    let saved = "2001:db8:1234:5678::/64";
+    let offered = "2001:db8:1234:5679::/64";
+    let mut ui = crate::ui::testkit::demo_ui();
+    ui.remote.lans = vec![offered.into()];
+    let open = |ui: &mut Ui| {
+        let (x, y) = mid(Ui::value_parts(row_of(ui, Item::RemAllow).ctrl).1);
+        ui.tap(x, y);
+        assert_eq!(ui.menu, MenuId::Pick);
+    };
+    let back = |ui: &mut Ui| {
+        let (x, y) = mid(ui.dlg_layout().unwrap().back.unwrap());
+        ui.tap(x, y);
+        assert_eq!(ui.menu, MenuId::Remote);
+    };
+    let colors = |ui: &Ui| {
+        let mut cv = Canvas::new(ui.scr.w, ui.scr.h);
+        ui.draw_menu(&mut cv);
+        ui.dlg_layout()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                let r = row.ctrl;
+                let at = |dy| cv.px[((r.y + dy) * cv.w + r.x + 8) as usize];
+                (at(8), at(0)) // interior and border, clear of the label
+            })
+            .collect::<Vec<_>>()
+    };
+    let applied = (ACCENT, ACCENT);
+    let focused = (BTN, ACCENT);
+    let idle = (BTN, BTN_BORDER);
+
+    ui.open_menu(MenuId::Remote);
+    ui.sys.set_net_allow(Some(""));
+    open(&mut ui);
+    assert_eq!(colors(&ui), [focused, idle], "an empty list applies neither offered row");
+    back(&mut ui);
+
+    ui.sys.set_net_allow(Some(saved));
+    open(&mut ui);
+    let options = ui.options(Item::RemAllow);
+    assert_eq!(options.len(), 3);
+    assert_eq!(options[0], options[1], "the two full values have identical short labels");
+    assert!(colors(&ui) == [applied, idle, idle], "only the saved value is filled");
+
+    ui.key(key::MULTI1_CW);
+    assert_eq!(colors(&ui), [applied, focused, idle]);
+    back(&mut ui);
+    assert_eq!(ui.sys.net_allow(), saved);
+    open(&mut ui);
+    assert_eq!(ui.focus, 0);
+    assert_eq!(colors(&ui), [applied, idle, idle]);
+
+    let (x, y) = mid(row_of(&ui, Item::PickOpt(2)).ctrl);
+    ui.tap(x, y);
+    assert_eq!(ui.wlan.osk.as_ref().unwrap().text, saved);
+    assert!(ui.osk_hid_key(crate::hid::KEY_ESC, false));
+    assert_eq!(ui.sys.net_allow(), saved);
+    open(&mut ui);
+    assert_eq!(colors(&ui), [applied, idle, idle]);
+
+    ui.key(key::MULTI1_CW);
+    ui.key(key::MULTI1_CW + 2);
+    assert_eq!(ui.menu, MenuId::Remote);
+    assert_eq!(ui.sys.net_allow(), offered);
+    open(&mut ui);
+    assert_eq!(colors(&ui), [applied, idle]);
+}
+
 /// Every option of every item with a picker or segmented buttons can be selected and reads back as chosen.
 #[test]
 fn every_option_selects() {

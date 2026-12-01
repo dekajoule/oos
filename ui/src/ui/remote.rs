@@ -241,6 +241,14 @@ impl Ui {
         v
     }
 
+    pub(super) fn allow_picker_rows(&self) -> Vec<(String, bool)> {
+        let saved = self.sys.net_allow();
+        self.allow_choices()
+            .into_iter()
+            .map(|(label, value)| (label, value.as_deref() == Some(saved.as_str())))
+            .collect()
+    }
+
     /// A line of Allowed's picker.
     pub(super) fn allow_pick(&mut self, k: usize) {
         match self.allow_choices().get(k) {
