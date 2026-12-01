@@ -846,6 +846,8 @@ impl Device {
     /// no monitor and no GPU yet.
     fn new(mut ui: Ui, disp: drm::Display, inp: input::Inputs, start_up: Option<String>, args: &[String]) -> Device {
         use std::time::Instant;
+        // the stage clocks run on the scope's loop only, so a script on a computer answers the same each time
+        stages::start();
         let (memory, memory_latch) = memory_start(&mut ui, std::path::Path::new(oos_system::memory::LATCH_PATH));
         let card = sysconf::data_partition().then(|| std::path::PathBuf::from("/oos/oos-ui.setup"));
         let startup_store = ui::startup_store::Startup::spawn(SETUP_FILE.into(), card);

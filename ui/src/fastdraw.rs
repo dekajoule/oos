@@ -148,12 +148,18 @@ fn stat_time_cpu(s: &str) -> Option<(u64, usize)> {
 }
 
 /// Runs `work` on the calling thread and on up to `n` helper threads on the small cores, all together; returns what
-/// each gave, the calling thread's first.
+/// each gave, the calling thread's first. With helpers, each thread's share is timed (stage `HELP`).
 fn together<R: Send>(n: usize, work: impl Fn() -> R + Sync) -> Vec<R> {
     if n == 0 {
         return vec![work()];
     }
-    let work = &work;
+    // each thread's share is a lap of the stage clock HELP (`stages`)
+    let work = &|| {
+        let mut mark = crate::stages::Mark::now();
+        let r = work();
+        mark.lap(crate::stages::Stage::Help);
+        r
+    };
     std::thread::scope(|s| {
         let hs: Vec<_> = (0..n)
             .map(|_| {

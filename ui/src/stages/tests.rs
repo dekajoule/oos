@@ -56,6 +56,7 @@ fn the_answer_names_every_stage_and_marks_unknown_times() {
 #[test]
 fn a_lap_times_the_stage_since_the_mark() {
     // the Present stage: the frame loop of the scope is the only other writer, and tests do not run it
+    start();
     let before = wall(Stage::Present).count();
     let mut m = Mark::now();
     m.lap(Stage::Present);

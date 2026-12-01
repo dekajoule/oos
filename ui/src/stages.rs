@@ -3,15 +3,17 @@
 
 //! The stage clocks of the pipeline (ADR 0088, decisions 7 and 11): per stage the wall time, kept as a tail, so a
 //! stage that is fast on average but slow now and then shows in its 99th percentile. A stage is timed once per unit
-//! of work (a step of the screen), never per sample. The frame loop on the scope times its parts (`Device::frame` and
-//! `Device::show_finished_frame` in main.rs); the acquisition, the workers and the helper join with the later steps of
-//! the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them.
+//! of work (a step of the screen, a share of a pass), never per sample. The frame loop on the scope times its parts
+//! (`Device::frame` and `Device::show_finished_frame` in main.rs), and each thread its share of a pass the frame loop
+//! spreads over its helpers (`fastdraw::together`); the acquisition and the workers join with the later steps of the
+//! migration (docs/draw-pipeline-plan.md). The clocks run only after `start`, which the scope's loop calls, so a script
+//! on a computer times nothing and answers the same each time. `:SYSTem:PIPeline:STAGes?` reads them.
 //!
 //! CPU time per stage is not taken yet: the kernel's run time in `/proc/thread-self/schedstat` moves only when the
 //! kernel accounts the thread (a tick or a switch), so a difference of two readings can hold time of an earlier stage.
 //! A valid per-thread clock comes in its own change.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Buckets of a tail: four for each power of two of nanoseconds, so a percentile is known to within a quarter.
@@ -94,10 +96,13 @@ pub enum Stage {
     /// on the panel's vblank clock with the GPU: the helper's finished frame taken back and flipped to the panel and
     /// the monitor, between two steps
     Show,
+    /// one thread's share of a pass the frame loop spreads over itself and its helper threads on the small cores (the
+    /// fast route's records, placing and drawing bands), per thread and pass
+    Help,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 4] = [Stage::Step, Stage::Render, Stage::Present, Stage::Show];
+    pub const ALL: [Stage; 5] = [Stage::Step, Stage::Render, Stage::Present, Stage::Show, Stage::Help];
 
     /// The name in the remote answer.
     pub fn name(self) -> &'static str {
@@ -106,11 +111,20 @@ impl Stage {
             Stage::Render => "REND",
             Stage::Present => "PRES",
             Stage::Show => "SHOW",
+            Stage::Help => "HELP",
         }
     }
 }
 
-static WALL: [Tail; Stage::ALL.len()] = [const { Tail::new() }; 4];
+static WALL: [Tail; Stage::ALL.len()] = [const { Tail::new() }; Stage::ALL.len()];
+
+/// Whether the clocks run (`start`).
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// The clocks run from now on (the scope's loop).
+pub fn start() {
+    ON.store(true, Ordering::Relaxed);
+}
 
 /// The wall-time tail of stage `s` since the start.
 pub fn wall(s: Stage) -> &'static Tail {
@@ -125,10 +139,13 @@ impl Mark {
         Mark(Instant::now())
     }
 
-    /// The stage that ran since this mark ends now: its time goes into its tail, and the mark moves on.
+    /// The stage that ran since this mark ends now: its time goes into its tail while the clocks run (`start`), and
+    /// the mark moves on.
     pub fn lap(&mut self, s: Stage) {
         let next = Instant::now();
-        wall(s).add(next.duration_since(self.0).as_nanos() as u64);
+        if ON.load(Ordering::Relaxed) {
+            wall(s).add(next.duration_since(self.0).as_nanos() as u64);
+        }
         self.0 = next;
     }
 }
