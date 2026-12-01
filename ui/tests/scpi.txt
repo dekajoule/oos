@@ -315,6 +315,8 @@ scpi $S/scpi-answers.txt :CALibrate:CANCel;:CALibrate:STATus?;:SYSTem:ERRor?
 # a forced trigger in both spellings, each ending the single acquisition it arms
 scpi $S/scpi-answers.txt :TFORce;*OPC?;:TRIGger:STATus?
 scpi $S/scpi-answers.txt :TRIGger:FORCe;*OPC?;:TRIGger:STATus?
+# clear a selected measurement before clearing the remaining strip
+scpi $S/scpi-answers.txt :MEASure:CLEar ITEM1;:SYSTem:ERRor?
 # the measurement strip emptied
 scpi $S/scpi-answers.txt :MEASure:CLEar;:MEASure:STRip?
 scpi $S/scpi-answers.txt :SYSTem:ERRor?

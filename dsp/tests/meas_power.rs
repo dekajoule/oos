@@ -125,7 +125,10 @@ fn acpr_ratio_and_a_band_that_runs_off_the_trace() {
     let mut dbv = vec![-120.0f32; 100];
     dbv[20] = 0.0;
     dbv[60] = -10.0;
-    let s = Spectrum { f0: 0.0, df: 1e3, rbw: 1e3, dbv, ..Default::default() };
+    let mut psd = vec![1e-15; 100];
+    psd[20] = 1e-3; // 1 V² in a 1 kHz cell
+    psd[60] = 1e-4; // 0.1 V² in the adjacent channel
+    let s = Spectrum { f0: 0.0, df: 1e3, rbw: 1e3, dbv, psd, psd_df: 1e3, ..Default::default() };
     let a = spectrum::acpr(&s, 4e3, 40e3);
     assert!(close(a.ratio, 0.1, 1e-6), "{:?}", a);
     assert!(close(a.upper_db, -10.0, 1e-4) && a.lower_db.is_nan(), "{:?}", a);

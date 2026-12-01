@@ -94,6 +94,8 @@ pub(super) struct Seen {
     pub rec_t: f64,
     /// smoothed time between two records (deep hardware records arrive about once per second)
     pub rec_iv: f64,
+    /// The next accepted record follows a Force request and must not affect the usual record interval.
+    pub forced: bool,
     /// timed persistence: the time since the picture last aged. It ages when the next record goes into it, by this
     /// time, not while it waits for one (#441)
     pub unaged: f64,
@@ -143,6 +145,7 @@ impl Default for Seen {
             level_changed: 0.0,
             rec_t: 0.0,
             rec_iv: 0.0,
+            forced: false,
             unaged: 0.0,
             running: false,
             view: AView::Scope,
@@ -176,7 +179,7 @@ type Poll = fn(&mut Ui);
 /// What the frame loop takes on each frame from the services and the hardware probes, after the clock has moved, in
 /// this order (the order of the calls the list replaced). A new `*_poll` goes here, or into `POLLED_ELSEWHERE` with
 /// the place it is called from; `every_poll_is_in_polls` names one that is in neither.
-const POLLS: [(&str, Poll); 13] = [
+const POLLS: [(&str, Poll); 14] = [
     ("update_poll", Ui::update_poll),
     ("wlan_poll", Ui::wlan_poll),
     ("ntp_poll", Ui::ntp_poll),
@@ -190,6 +193,7 @@ const POLLS: [(&str, Poll); 13] = [
     ("mask_hw_poll", Ui::mask_hw_poll),
     ("zone_hw_poll", Ui::zone_hw_poll),
     ("la_probe_poll", Ui::la_probe_poll),
+    ("analysis_poll", Ui::analysis_poll),
 ];
 
 /// The polls that are called from elsewhere on purpose, and why. The list only gets shorter (ADR 0061).
@@ -233,7 +237,14 @@ impl Ui {
         self.step_polls(dt_wall);
         self.sample_capture_rate();
         self.step_guards();
+        self.m.pane_visible = self.pane_h() > 0;
         let (hw_seg, final_done) = self.step_run_state();
+        // another mode, also one chosen while stopped: the next software average starts over. Before, it did only when
+        // a record of another mode came, and Average, Normal and Average again in STOP blended the next record into the
+        // old average (#701)
+        if self.m.acq != AcqMode::Average {
+            self.seen.avg = (HeldView::none(), 0);
+        }
         let persist = PERSIST[self.m.persist].1;
         self.step_refresh(dt_wall);
         let live = self.m.n_on() > 0 || self.m.la_on();
@@ -569,13 +580,7 @@ impl Ui {
     /// the frames in order.
     fn step_average_frames(&mut self, take: &mut StepTake, frames: Vec<crate::board::Frame>, t0: std::time::Instant) {
         // the deposit workers fold the other frames of the batches in runs (`drawpipe::average`)
-        let runs = match crate::drawpipe::pipe() {
-            Some(p) => {
-                p.set_view(Some(&self.m), self.ph.w, self.ph.h);
-                p.take_average()
-            }
-            None => Vec::new(),
-        };
+        let runs = crate::drawpipe::pipe().map(|p| self.average_runs(p)).unwrap_or_default();
         let n = frames.len() + runs.iter().map(|r| r.frames).sum::<usize>();
         if n > 0 && self.fold_average(frames, runs, fast_helpers()) > 0 {
             self.m.status = TrigStatus::Triggered;
@@ -587,6 +592,18 @@ impl Ui {
         if n > 0 && ms > 0.0 {
             self.fast.take = fast_take_next(self.fast.take, n, ms, self.fast_budget());
         }
+    }
+
+    /// The deposit workers' runs of the software Average, and their view for the frames to come. A run is folded at
+    /// 1/count, so while the average starts (a plain mean of its first `count` records, `avg_next`) the workers take
+    /// no batches and the acquisition thread queues every frame for this loop, which folds each at 1/k
+    /// (`fold_average`). Before, the workers' runs were left out while it started, and with fast drawing and Average
+    /// 512 it took many more records than the count to fill (#701).
+    pub(super) fn average_runs(&self, p: &crate::drawpipe::Pipe) -> Vec<crate::drawpipe::average::Run> {
+        let (view, n) = self.seen.avg;
+        let full = self.last[0].is_some() && view == HeldView::of(&self.m) && n >= self.m.avg_count.max(1);
+        p.set_view(full.then_some(&self.m), self.ph.w, self.ph.h);
+        p.take_average()
     }
 
     /// `frames` folded, oldest first, into the running average the newest record is blended with (`last`), as
@@ -630,7 +647,8 @@ impl Ui {
                 (None, None) => break,
             };
             if run_first {
-                // a run is folded at 1/count: while the average starts (1/k) its frames are left out
+                // a run is folded at 1/count: one taken while the average starts over (1/k) is left out; the workers
+                // take no batches then (`average_runs`)
                 let run = runs.next().expect("a run");
                 if *n >= count {
                     run.apply(&mut avg.ch);
@@ -789,10 +807,11 @@ impl Ui {
         }
         // the FPGA averaged the frame already: blending would average the average
         let hw_avg = rec.raw.as_ref().is_some_and(|r| r.frame.hw_avg);
+        // another mode: nothing to blend, the average starts over at its next record (`step`)
         if self.m.acq != AcqMode::Average {
-            // the next software average starts over
-            self.seen.avg = (HeldView::none(), 0);
-        } else if hw_avg {
+            return;
+        }
+        if hw_avg {
             // a whole average: a frame of the software average after it (a switch to it) is blended at 1/count
             self.seen.avg = (HeldView::of(&self.m), self.m.avg_count.max(1));
         } else if let Some(a) = self.avg_next() {
@@ -832,8 +851,10 @@ impl Ui {
             self.grade.frames = (take.got - take.folded) as u32;
         }
         if take.got > 0 {
-            let iv = (self.now - self.seen.rec_t).min(2.0);
-            self.seen.rec_iv += 0.3 * (iv - self.seen.rec_iv);
+            if !std::mem::take(&mut self.seen.forced) {
+                let iv = (self.now - self.seen.rec_t).min(2.0);
+                self.seen.rec_iv += 0.3 * (iv - self.seen.rec_iv);
+            }
             self.seen.rec_t = self.now;
         } else if self.m.run == RunState::Run && self.now - self.seen.rec_t > wait_after {
             self.m.status = TrigStatus::Wait;
@@ -885,7 +906,7 @@ impl Ui {
                 self.meas_bg.new = true;
             }
             let p1 = std::time::Instant::now();
-            self.analyzer_update();
+            self.analyzer_update_live();
             self.monitor_analyzer_update();
             self.protocol_watch();
             self.bode_update();
@@ -1456,5 +1477,70 @@ mod polls_tests {
         once.sort();
         once.dedup();
         assert_eq!(once.len(), listed.len(), "a poll is listed twice");
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn force_on_non_hardware_sources_keeps_natural_interval() {
+        let sources = [
+            Source::Demo { t: 0.0 },
+            Source::Live {
+                shared: Default::default(),
+                seen: 0,
+                words: Vec::new(),
+                xinc: 1e-9,
+                yinc: 1.0,
+                yorg: 0.0,
+                yref: 0.0,
+            },
+        ];
+        for src in sources {
+            let mut ui = Ui::new(src);
+            ui.seen.rec_iv = 0.1;
+            ui.seen.rec_t = 1.0;
+            ui.now = 2.0;
+            ui.force_trigger();
+            assert!(!ui.seen.forced);
+            let take =
+                StepTake { got: 1, folded: 0, ta: 0.0, td: 0.0, renew: Renew::Keep, deep_raw: false, raw_rec: None };
+            ui.step_rates(&take, 0.02, 1.0);
+            assert!((ui.seen.rec_iv - 0.37).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn forced_record_preserves_interval_and_wait_deadline() {
+        let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+        ui.m.trig_mode = TrigMode::Normal;
+        ui.m.run = RunState::Run;
+        ui.seen.rec_iv = 0.1;
+        ui.seen.rec_t = 1.0;
+        ui.now = 10.0;
+        ui.force_trigger();
+        let mut take =
+            StepTake { got: 0, folded: 0, ta: 0.0, td: 0.0, renew: Renew::Keep, deep_raw: false, raw_rec: None };
+        // Empty polls between the request and the capture must retain the exclusion.
+        ui.step_rates(&take, 0.02, 1.0);
+        take.got = 1;
+        ui.step_rates(&take, 0.02, 1.0);
+        assert_eq!(ui.seen.rec_iv, 0.1);
+        assert_eq!(ui.seen.rec_t, 10.0);
+        assert_eq!(ui.counts.wfm_total, 1);
+        ui.now = 10.6;
+        take.got = 0;
+        ui.step_rates(&take, 0.02, 1.0);
+        assert_eq!(ui.m.status, TrigStatus::Wait);
+        // The next natural interval counts normally, including the existing timeout clamp.
+        ui.now = 10.8;
+        take.got = 1;
+        ui.step_rates(&take, 0.02, 1.0);
+        assert!((ui.seen.rec_iv - 0.31).abs() < 1e-12);
+        ui.now = 20.0;
+        ui.step_rates(&take, 0.02, 1.0);
+        assert!((ui.seen.rec_iv - 0.817).abs() < 1e-12);
     }
 }

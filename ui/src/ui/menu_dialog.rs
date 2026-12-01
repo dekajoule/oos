@@ -598,6 +598,12 @@ impl Ui {
         }
     }
 
+    /// A capped memory label may need a smaller font; retain space for the picker's chevron.
+    pub(super) fn value_font(&self, mid: Rect, pick: bool, text: &str) -> &'static Font {
+        let (f, normal) = (self.fonts(), Fonts::get(0));
+        fit_font(&[&f.mb, &f.m, &f.s, &normal.m, &normal.s], mid.w - if pick { 44 } else { 8 }, text)
+    }
+
     pub(super) fn value_parts(c: Rect) -> (Rect, Rect, Rect) {
         (Rect::new(c.x, c.y, 44, c.h), Rect::new(c.x + 48, c.y, c.w - 96, c.h), Rect::new(c.x + c.w - 44, c.y, 44, c.h))
     }
@@ -705,7 +711,8 @@ impl Ui {
                     btn(cv, mi, BTN, BTN_BORDER);
                     cv.text_in(&f.mb, mi, 1, "-", TEXT);
                     btn(cv, mid, BTN, if focus { ACCENT } else { BTN_BORDER });
-                    cv.text_in(&f.mb, mid, 1, &self.value(row.it), TEXT);
+                    let value = self.value_shown(row.it);
+                    cv.text_in(self.value_font(mid, matches!(row.ctl, Ctl::Pick), &value), mid, 1, &value, TEXT);
                     if let Ctl::Pick = row.ctl {
                         // the value opens the list
                         chevron_down(cv, mid.x + mid.w - 20, mid.y + mid.h / 2 - 3, DIM);

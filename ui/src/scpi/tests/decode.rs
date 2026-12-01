@@ -15,6 +15,7 @@ fn decoded_reference_fixture(ui: &mut Ui, points: usize) {
     }
     ui.commit_waveform_traces(
         vec![crate::store::WaveTrace {
+            envelope: false,
             v: values,
             dt: 1.0 / (115_200.0 * 20.0),
             t0: -0.008,
@@ -77,6 +78,7 @@ fn cphy_scpi_configures_three_refs_and_exports_the_published_16_bit_word() {
     let states = oos_dsp::cphy::states_for_symbols(0, &symbols);
     let traces = (0..3)
         .map(|wire| crate::store::WaveTrace {
+            envelope: false,
             v: states
                 .iter()
                 .flat_map(|&state| std::iter::repeat_n(oos_dsp::cphy::wire_values(state)[wire], 20))
@@ -174,7 +176,13 @@ fn a_bus_sets_uart_spi_and_reads_the_event_block() {
 fn frozen_bus_scpi_preserves_reference_roles_and_inactive_slot_acquisition() {
     let (mut scpi, mut ui, canvas) = reference_session();
     ui.commit_waveform_traces_at(
-        vec![crate::store::WaveTrace { v: vec![0., 1., 0., 1.], dt: 1e-9, t0: 0., label: "clock".into() }],
+        vec![crate::store::WaveTrace {
+            envelope: false,
+            v: vec![0., 1., 0., 1.],
+            dt: 1e-9,
+            t0: 0.,
+            label: "clock".into(),
+        }],
         "R2",
         1,
     )

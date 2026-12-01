@@ -1,0 +1,370 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use super::*;
+use kexec::staged as slot;
+
+fn candidate() -> Vec<u8> {
+    pkg::build_with(&SEED, KX_BUILD, "k", &bootimg_dt(2, 7), &[kexec::LINE, slot::LINE, (slot::KEY, &hex(&pk()))])
+        .unwrap()
+}
+
+fn header(package: &[u8]) -> &[u8] {
+    let h = pkg::verify_header(package, &[pk()]).unwrap();
+    &package[..h.data_offset]
+}
+
+fn ready(name: &str) -> Fake {
+    let f = Fake::new(name, None);
+    f.poke(RECOVERY_LBA, &bootimg_dt(1, 7));
+    f
+}
+
+/// `reconcile` on the fake card.
+fn reconciled(f: &Fake) -> Report {
+    slot::reconcile(&f.state(), || Ok(f.card())).unwrap()
+}
+
+fn receive(f: &Fake, package: &[u8]) -> Result<Report, String> {
+    slot::install(&mut f.card(), &f.state(), header(package), KX_BUILD, &[pk()], &RUN)
+}
+
+#[test]
+fn stage_receive_warm_trial_and_rollback_use_the_original_recovery() {
+    let f = ready("slot-success");
+    let package = candidate();
+    // Sentinels outside both image regions and the boot selector must survive stage and receive.
+    let guards = [0, PARM_LBA + 4, BACKUP_LBA, OOSDATA_LBA];
+    for lba in guards {
+        f.poke(lba, b"protected sentinel");
+    }
+    let (report, start) = stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let start = start.unwrap();
+    assert!(start.from_slot);
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+    assert_eq!(f.region(Region::Slot), bootimg_dt(2, 7));
+    assert!(f.st().previous.is_none());
+    assert!(f.st().staged.is_some() && f.st().slot_owned);
+    assert_eq!(f.st().kexec_payload, Some(start.kernel.len() + start.initrd.len()));
+    assert!(report.lines.iter().any(|l| l.contains("payload")));
+    // the report says that staging takes the rollback slot (here it held no rollback image yet)
+    assert!(report.lines.iter().any(|l| l.starts_with("staging ") && l.contains("rollback")), "{:?}", report.lines);
+    assert!(start.initrd.windows(header(&package).len()).any(|w| w == header(&package)));
+    assert!(!start.initrd.windows(package.len()).any(|w| w == package));
+    assert!(!start.initrd.windows(kexec::PACKAGE.len()).any(|w| w == kexec::PACKAGE.as_bytes()));
+    assert!(start.initrd.windows(slot::HEADER_FILE.len() - 1).any(|w| w == &slot::HEADER_FILE.as_bytes()[1..]));
+    let flags = kexec::Flags { downgrade: true, force: false };
+    let cmd = kexec::install_cmdline("quiet", flags, start.from_slot);
+    // Fake loader accepts only the guarded payload and passes its command line to the receiver.
+    let selected = kexec::budget::load(start.kernel.len(), start.initrd.len(), 0, || Ok(kexec::receive(&cmd))).unwrap();
+    assert_eq!(selected, Some((flags, true)));
+    drop(start); // the old kernel's descriptors close at the jump
+    assert!(receive(&f, &package).unwrap().written);
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7));
+    assert_eq!(f.region(Region::Slot), bootimg_dt(1, 7));
+    assert!(f.st().staged.is_none() && !f.st().slot_owned && f.st().kexec.is_none());
+    assert_eq!(f.st().trial, Some(0), "kexec install is not the first card trial");
+    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
+    assert!(confirm_running(&f.state(), None, Some(KX_BUILD)).unwrap());
+    rollback(&mut f.card(), &f.state(), "host test", true, None).unwrap();
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+    for lba in guards {
+        assert_eq!(f.card().read(lba, 18).unwrap(), b"protected sentinel");
+    }
+}
+
+#[test]
+fn dry_run_and_refusals_leave_every_card_region_untouched() {
+    let f = ready("slot-dry");
+    let package = candidate();
+    let opt = InstallOpt { execute: false, ..RUN };
+    assert!(kexec_stage(&mut f.card(), &f.state(), &package, &[pk()], &opt, Some(&tree(7)), None, None)
+        .unwrap()
+        .1
+        .is_none());
+    assert!(f.st().staged.is_none());
+    assert!(f.card().region_empty(Region::Slot).unwrap());
+    f.poke(SLOT_LBA, b"unknown owner");
+    assert!(stage(&f, &package, Some(&tree(7)), None).unwrap_err().contains("holds data"));
+    assert_eq!(f.card().read(SLOT_LBA, 13).unwrap(), b"unknown owner");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+    // unmet staging preconditions fall back to the whole-package handoff, with the slot left alone
+    let f = Fake::new("slot-no-recovery", None);
+    let staged = stage(&f, &package, Some(&tree(7)), None).unwrap().1.expect("a kexec start");
+    assert!(!staged.from_slot);
+    assert!(f.card().region_empty(Region::Slot).unwrap());
+    let f = ready("slot-trial");
+    let mut st = f.st();
+    st.trial = Some(1);
+    st.save(&f.state()).unwrap();
+    match stage(&f, &package, Some(&tree(7)), None) {
+        Ok((_, staged)) => assert!(!staged.expect("a kexec start").from_slot),
+        Err(e) => assert!(!e.contains("staging"), "{e}"),
+    }
+    assert!(f.card().region_empty(Region::Slot).unwrap());
+}
+
+#[test]
+fn cut_staging_and_failed_load_leave_recovery_bootable_and_allow_retry() {
+    let f = ready("slot-cut-stage");
+    let package = candidate();
+    let mut card = f.card();
+    card.cut = Some(Region::Slot);
+    assert!(kexec_stage(&mut card, &f.state(), &package, &[pk()], &RUN, Some(&tree(7)), None, None)
+        .unwrap_err()
+        .contains("power cut"));
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+    assert!(receive(&f, &package).unwrap_err().contains("SHA-256"));
+    assert!(f.st().previous.is_none() && f.st().slot_owned);
+    assert!(kexec_missed(&f.state(), false).unwrap().is_some());
+    assert!(f.st().staged.is_none() && f.st().slot_owned);
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    kexec_clear(&f.state(), "fake loader refused").unwrap();
+    assert!(f.st().staged.is_none() && f.st().slot_owned && f.st().kexec.is_none());
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    assert!(receive(&f, &package).unwrap().written);
+}
+
+#[test]
+fn receiver_checks_its_own_key_target_build_header_and_card_hash() {
+    let f = ready("slot-hostile");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let run = |hdr: &[u8], build: &str, keys: &[[u8; 32]]| {
+        slot::install(&mut f.card(), &f.state(), hdr, build, keys, &RUN).unwrap_err()
+    };
+    assert!(run(header(&package), KX_BUILD, &[]).contains("unknown key"));
+    assert!(run(header(&package), "other", &[pk()]).contains("running build"));
+    assert!(run(&vec![0; pkg::MAX_HEADER + 1], KX_BUILD, &[pk()]).contains("4 KiB"));
+    let mut bad = header(&package).to_vec();
+    bad.push(0);
+    assert!(run(&bad, KX_BUILD, &[pk()]).contains("trailing"));
+    let mut bad = header(&package).to_vec();
+    bad[0] ^= 1;
+    assert!(run(&bad, KX_BUILD, &[pk()]).contains("not an OOS"));
+    // Valid signatures cannot authorize a foreign target or an oversized region.
+    let h = pkg::verify_header(&package, &[pk()]).unwrap();
+    for (target, size) in [("foreign", h.manifest.size), (pkg::TARGET, IMAGE_MAX as u64 + 1)] {
+        let mut m = h.manifest.clone();
+        m.target = target.into();
+        m.size = size;
+        let text = m.signed_text();
+        let hdr = format!("{}sig {}\n\n", text, hex(&ed25519::sign(&SEED, text.as_bytes())));
+        assert!(slot::install(&mut f.card(), &f.state(), hdr.as_bytes(), KX_BUILD, &[pk()], &RUN).is_err());
+    }
+    f.poke(SLOT_LBA + 5, b"corrupt");
+    assert!(receive(&f, &package).unwrap_err().contains("SHA-256"));
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+    assert_eq!(&f.magic(), b"KRNL");
+}
+
+#[test]
+fn cut_rollback_copy_retries_but_cut_recovery_reconciles_to_previous() {
+    for region in [Region::Slot, Region::Recovery] {
+        let f = ready(if region == Region::Slot { "slot-cut-keep" } else { "slot-cut-recovery" });
+        let package = candidate();
+        stage(&f, &package, Some(&tree(7)), None).unwrap();
+        let mut card = f.card();
+        card.cut = Some(region);
+        assert!(slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN)
+            .unwrap_err()
+            .contains("power cut"));
+        if region == Region::Slot {
+            assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+            assert!(f.st().slot_owned && f.st().previous.is_none());
+            kexec_missed(&f.state(), false).unwrap();
+            stage(&f, &package, Some(&tree(7)), None).unwrap();
+            assert!(receive(&f, &package).unwrap().written);
+        } else {
+            assert_eq!(f.st().trial, Some(0));
+            assert_eq!(&f.magic(), b"KRNL");
+            assert!(reconciled(&f).written);
+            assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+            assert!(f.st().trial.is_none() && f.st().kexec.is_none());
+        }
+    }
+}
+
+#[test]
+fn completed_recovery_with_pending_mark_remains_an_unstarted_trial() {
+    let f = ready("slot-reconcile-complete");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    receive(&f, &package).unwrap();
+    // Simulate loss after successful write/read-back but before the completion state was synced.
+    let mut st = f.st();
+    st.kexec = Some(KX_BUILD.into());
+    st.save(&f.state()).unwrap();
+    let r = reconciled(&f);
+    assert!(!r.written && !r.lines.is_empty());
+    assert_eq!(f.st().trial, Some(0));
+    assert!(kexec_missed(&f.state(), false).unwrap().is_none());
+    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
+    assert!(reconciled(&f).lines.is_empty());
+}
+
+#[test]
+fn capability_and_command_line_cannot_fall_back_to_the_wrong_receiver() {
+    let package = candidate();
+    let mut m = pkg::verify_header(&package, &[pk()]).unwrap().manifest;
+    assert!(slot::supported(&m, &pk()));
+    assert!(!slot::supported(&m, &[0; 32]));
+    m.extra.push((slot::KEY.into(), hex(&pk())));
+    assert!(!slot::supported(&m, &pk()));
+    for cmd in [
+        "oos.kexec=install,unknown",
+        "oos.kexec=install,staged,staged",
+        "oos.kexec=install,force,force",
+        "oos.kexec=install oos.kexec=install,staged",
+        "oos.kexec=install,",
+        "oos.kexec=staged,install",
+    ] {
+        assert_eq!(kexec::receive(cmd), None, "{cmd}");
+    }
+    assert_eq!(kexec::receive("oos.kexec=install"), Some((kexec::Flags::default(), false)));
+    let mut rd = inflate::tests::gzip_stored(&kexec::newc(&[(slot::KEYS_FILE, 0o100644, hex(&pk()).as_bytes())]));
+    rd.resize(rd.len().div_ceil(4) * 4, 0);
+    let image = bootimg_parts(1, rd, tree(7));
+    assert_eq!(slot::image_keys(&image), vec![pk()]);
+    assert!(slot::image_keys(&bootimg_dt(1, 7)).is_empty());
+}
+
+#[test]
+fn staged_changed_tree_keeps_the_loader_adjustments() {
+    let f = Fake::new("slot-changed-tree", None);
+    let old = rsce(&dtb(&[("model", b"DHO\0")], vec![chosen(b"a\0")]));
+    f.poke(RECOVERY_LBA, &bootimg_second(1, old.clone()));
+    let new = rsce(&dtb(&[("model", b"DHO\0"), ("test", b"okay\0")], vec![chosen(b"a\0")]));
+    let package = pkg::build_with(
+        &SEED,
+        KX_BUILD,
+        "k",
+        &bootimg_second(2, new.clone()),
+        &[kexec::LINE, slot::LINE, (slot::KEY, &hex(&pk()))],
+    )
+    .unwrap();
+    let live = dtb(&[("model", b"DHO\0")], vec![chosen(b"a loader\0")]);
+    let (_, start) =
+        kexec_stage(&mut f.card(), &f.state(), &package, &[pk()], &RUN, Some(&old), None, Some(&live)).unwrap();
+    let start = start.unwrap();
+    assert!(start.from_slot);
+    let tree = fdt::Fdt::parse(start.tree.as_deref().unwrap()).unwrap();
+    assert_eq!(tree.root.prop("test"), Some(&b"okay\0"[..]));
+    assert_eq!(tree.root.kids[0].prop("bootargs"), Some(&b"a loader\0"[..]));
+    assert_eq!(
+        f.st().kexec_payload,
+        Some(start.kernel.len() + start.initrd.len() + start.tree.as_ref().unwrap().len())
+    );
+    drop(start);
+    receive(&f, &package).unwrap();
+    assert_eq!(kexec::parts(&f.region(Region::Recovery)).unwrap().2, new);
+}
+
+#[test]
+fn a_staged_handoff_keeps_the_update_lock_until_the_jump() {
+    let f = ready("slot-lock-lifetime");
+    let package = candidate();
+    let start = stage(&f, &package, Some(&tree(7)), None).unwrap().1.unwrap();
+    let other = std::fs::File::open(f.state().with_extension("lock")).unwrap();
+    assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    assert_eq!(f.region(Region::Slot), bootimg_dt(2, 7));
+    // The lock itself is read-only, so data-close can remount while exclusion remains in force.
+    assert!(start.lock.as_ref().unwrap().0.set_len(1).is_err());
+    drop(start);
+    other.try_lock().unwrap();
+    other.unlock().unwrap();
+}
+
+#[test]
+fn preflight_and_staging_select_the_same_handoff_for_the_card_state() {
+    for (name, recovery, trial, same) in [
+        ("eligible", true, false, false),
+        ("trial", true, true, false),
+        ("missing", false, false, false),
+        ("same", true, false, true),
+    ] {
+        let f = Fake::new(&format!("preflight-{name}"), None);
+        if recovery {
+            f.poke(RECOVERY_LBA, &bootimg_dt(if same { 2 } else { 1 }, 7));
+        }
+        if trial {
+            let mut st = f.st();
+            st.trial = Some(0);
+            st.save(&f.state()).unwrap();
+        }
+        let package = candidate();
+        let h = pkg::verify_header(&package, &[pk()]).unwrap();
+        let expected = slot::eligible(&mut f.card(), &f.st(), &h.manifest, &pk()).is_ok();
+        assert_eq!(expected, recovery && !trial && !same, "{name}");
+        let opt = InstallOpt { force: same, ..RUN };
+        let staged = kexec_stage(&mut f.card(), &f.state(), &package, &[pk()], &opt, Some(&tree(7)), None, None)
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(staged.from_slot, expected, "{name}");
+    }
+}
+
+#[test]
+fn reconciliation_failure_keeps_pending_evidence_and_never_arms_damaged_recovery() {
+    let f = ready("slot-reconcile-refusal");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let mut card = f.card();
+    card.cut = Some(Region::Recovery);
+    assert!(slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).is_err());
+    f.poke(SLOT_LBA + 5, b"bad rollback");
+    assert!(slot::reconcile(&f.state(), || Ok(f.card())).unwrap_err().pending);
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
+    assert_eq!(f.st().trial, Some(0));
+    assert_eq!(&f.magic(), b"KRNL");
+}
+
+// Break it catches: a state that cannot be read taken for an unrestored recovery. `oos-update boot` then returned
+// before counting the start, and a build on trial was never counted or rolled back.
+#[test]
+fn an_unreadable_state_is_an_error_not_an_unrestored_recovery() {
+    let f = ready("slot-reconcile-state");
+    std::fs::remove_file(f.state()).unwrap_or_default();
+    std::fs::create_dir_all(f.state()).unwrap();
+    // before anything is known to be pending: no card opened, and not reported as a pending install
+    assert!(
+        !slot::reconcile(&f.state(), || panic!("the card is opened only for a pending install")).unwrap_err().pending
+    );
+}
+
+// Break it catches: the card opened on every ordinary start. Opening it can fail (`open_card` ends the program), and
+// then the start is never counted: a bad build is never rolled back by itself.
+#[test]
+fn the_card_is_opened_only_for_a_pending_kexec_install() {
+    let f = ready("slot-reconcile-idle");
+    assert!(slot::reconcile(&f.state(), || panic!("nothing is pending")).unwrap().lines.is_empty());
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    receive(&f, &package).unwrap();
+    let mut st = f.st();
+    st.kexec = Some(KX_BUILD.into());
+    st.save(&f.state()).unwrap();
+    let failed = slot::reconcile(&f.state(), || Err("no card".into())).unwrap_err();
+    assert!(failed.pending && failed.why.contains("no card"));
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "a failed reconciliation keeps the mark");
+}
+
+// Break it catches: an interrupted install rolled back by writing recovery again although recovery already holds the
+// previous image's bytes (a cut before the recovery write began): a needless write of the card
+#[test]
+fn a_pending_install_with_the_previous_image_in_recovery_writes_nothing() {
+    let f = ready("slot-reconcile-kept");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    receive(&f, &package).unwrap();
+    let mut st = f.st();
+    st.kexec = Some(KX_BUILD.into());
+    st.save(&f.state()).unwrap();
+    // recovery back at the previous image, as if the recovery write had not begun
+    f.poke(RECOVERY_LBA, &bootimg_dt(1, 7));
+    let r = reconciled(&f);
+    assert!(!r.written, "{:?}", r.lines);
+    assert!(r.lines.iter().any(|l| l.contains("already holds")), "{:?}", r.lines);
+    assert!(f.st().kexec.is_none() && f.st().trial.is_none());
+}
