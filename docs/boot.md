@@ -140,6 +140,9 @@ reserved for its logo and differs from unit to unit: 0x6b208 bytes, "Freeing drm
 
 ## OOS start-up after the kernel (rcS)
 
+After a process memory (RSS) exit, the durable RUN latch keeps acquisition stopped after settings restore. See
+[process memory containment](memory.md) for the exit and restart contract.
+
 Not yet verified on hardware in this order.
 
 Order in `rootfs/initramfs/etc/rcS`, each step logged to `/tmp/oos-boot.status` (`oos_hal::bootstatus`: uptime,

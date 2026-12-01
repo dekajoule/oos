@@ -172,6 +172,10 @@ impl Scpi {
     /// acquisition router, the decoder's and the LA's. None when no branch takes the nodes (`exec_cmd` goes on), else
     /// the answer.
     fn run_state_cmd(&mut self, ui: &mut Ui, nodes: &[&str], query: bool, arg: &str) -> Option<Option<Vec<u8>>> {
+        #[cfg(any(target_os = "linux", test))]
+        if !query && nodes.len() == 1 && (kw(nodes[0], "RUN") || kw(nodes[0], "SINGle")) {
+            ui.memory_run_requested();
+        }
         if !query && nodes.len() == 1 {
             let command = if kw(nodes[0], "STOP") {
                 Some(0)

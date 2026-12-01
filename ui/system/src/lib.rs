@@ -16,6 +16,7 @@ pub mod hostname;
 pub mod ifaddrs;
 pub mod json;
 pub mod mdns;
+pub mod memory;
 pub mod net;
 pub mod net6;
 pub mod netacl;

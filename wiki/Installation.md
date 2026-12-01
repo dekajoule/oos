@@ -74,6 +74,8 @@ What each run writes, and what to do when Storage does not show the stick:
 
 ### After the install
 
+After a process memory (RSS) exit, OOS starts with acquisition stopped until an explicit RUN or Single after memory recovery. See [[Troubleshooting]].
+
 OOS starts once, then the next power-on starts stock again ([how OOS starts](#how-oos-starts)). To start OOS once
 more, tap **System > Start OOS again** on OOS before you switch off, or run the same install from the stock system:
 it writes nothing but the selection. To stay on OOS, set **System > Boot mode** to **Persist** on OOS.

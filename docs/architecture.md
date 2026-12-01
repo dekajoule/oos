@@ -233,6 +233,11 @@ Threads:
 | bt | System > Network > Bluetooth's client of bluetoothd (`ui/src/ui/bt.rs` over `hal::bluez`): the state every 2 s, scan, pair, connect, forget, and the pairing agent's answers; started with the first look at the page, so the frame loop never waits on the radio |
 | ntp | SNTP exchange and clock step when Time from NTP is on (`ui/system/src/sntp.rs`, the page in `ui/src/ui/time.rs`; `network.md`) |
 
+The device loop also polls the process memory (RSS) policy in `ui/system/src/memory.rs` before acquisition. High RSS
+requests STOP; only continued growth above the hard limit during STOP can cause a clean exit. A durable RUN latch
+in `/oos/memory-stop` prevents acquisition after restart until RUN. Host-tested wiring in `ui/src/main.rs` applies it
+after settings restore ([process memory containment](memory.md)). It starts no thread.
+
 Sources (`wave::Source`): `Demo` (dsp generators, triggers checked by the software trigger), `Replay` (a saved frame),
 `Live` (read-out loop), `Hw` (real acquisitions of the board; on the DHO800/DHO900 the TPU trigger is set to the
 selected type, the software trigger finds the point again in the data). Only `Demo` gives a trigger type starting

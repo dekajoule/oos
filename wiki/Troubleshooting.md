@@ -15,11 +15,19 @@ macOS, the card as `/dev/rdiskM` after `diskutil unmountDisk /dev/diskM`; on Lin
 | "Start-up stopped" after a quick restart | OOS needs a real power cycle: off at the mains, wait 30 seconds |
 | A new build misbehaves | **System > Roll back update**, or `oos-update rollback --execute` |
 | Analyser view will not go away | The three dots at the top right, then Exit |
+| "Process memory (RSS) high: acquisition stopped" | Press RUN once RSS stops rising; see below |
 | Ethernet at 10 Mbit/s after a cold start, 100 after replugging | From 0.1.6 OOS negotiates again by itself; else replug. Please report it with `/tmp/oos-ui.log` |
 | Files dated 2013 | The scope has no clock battery: **System > Date and time** (from 0.1.6) |
 | The web remote makes the scope's screen slow | Fixed in 0.1.6 |
 | An update from 0.1.6 says the image brings another device tree | Install 0.1.7 first, then the latest ([[Updates and Going Back]]) |
 | Nothing helps | Write your card image to the second card again ([On a second card](https://github.com/dekajoule/oos/wiki/Installation#on-a-second-card), step 2) |
+
+High process memory (RSS) stops acquisition. Once RSS stops rising across two consecutive one-second samples,
+press RUN or Single to acquire again, even if retained records keep RSS above the hard limit. Recovery below the
+warning limit also releases RUN. A refused RUN shows "RUN held: RSS still rising or awaiting a stable sample".
+Renewed growth above the hard limit stops acquisition again. Stable retained records do not cause an exit. If RSS keeps rising above the hard limit for five seconds during STOP, the UI exits
+cleanly and restarts stopped. Press RUN to resume. Report the preceding lines of `/tmp/oos-ui.log`.
+See [process memory containment](https://github.com/dekajoule/oos/blob/main/docs/memory.md).
 
 A start with an overclock that does not finish sets the setting aside by itself.
 

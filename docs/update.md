@@ -204,6 +204,9 @@ Logs: `/tmp/oos-update.log` (start count, watcher), `/tmp/oos-update.job` (GUI /
 
 ## Trial rules (`oos_hal::update::judge`)
 
+A process memory (RSS) exit restarts into STOP through a durable RUN latch. The update watcher keeps its existing
+trial rules. See [process memory containment](memory.md).
+
 - good: oos-ui has run 20 s without a restart and the start-up wrote `end` or `abort` (no acquisition hardware in the
   image: oos-ui alone); at 180 s also with a start-up still running, if oos-ui runs stable.
 - bad: oos-ui restarted 3 times, or no oos-ui that ran 20 s stable by 180 s. The oos-ui process is followed by pid, so a
