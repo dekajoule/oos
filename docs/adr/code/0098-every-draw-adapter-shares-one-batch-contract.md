@@ -11,7 +11,7 @@ When this record is accepted, ADR 0059 becomes "accepted, amended by ADR 0098".
 
 ## Context
 
-Dense-gain versus sparse-regression numbers on the stock FPGA image are still to come: main versus a candidate PR with
+The dense and sparse `fork` views on the stock image, main against the candidate, remain to be measured with
 `tools/device-bench.py`. The [plan](../../draw-pipeline-plan.md) holds the benchmark status and proposed migration.
 
 The existing Batch decision removes a selector, not the need for distinct exact adapters. Source transport and reader

@@ -59,8 +59,8 @@ estimates needs arithmetic over those values, not a new hardware measurement. Re
 is a follow-up to this documentation-only change; it must record the required cells and paired baselines here before
 claiming an improvement.
 
-Dense-gain versus sparse-regression numbers on the stock FPGA image are still to come: main versus a candidate PR
-with `tools/device-bench.py`. Fork parity is to be measured with `tools/device-bench.py`, using the
+The dense and sparse `fork` views on the stock image, main against the candidate, remain to be measured with
+`tools/device-bench.py`. Fork parity is to be measured with `tools/device-bench.py`, using the
 yottabytesolutions/oos v0.2.2 baseline pinned in the [proposed parity gate](#proposed-parity-gate) and the tool's
 `fork` views. No parity pass is claimed. The proposed rules are not yet verified on hardware.
 
@@ -140,18 +140,19 @@ Deep retention, raster and PS follow stock parity and separate hardware qualific
 explicit intent selected before capture under this proposal. Reserve and charge the full retained allocation before
 production; reject capture admission if that reservation cannot be met. Later reader demand may use only already
 retained data and cannot induce a deeper capture or pin unreserved transport storage. Whether to adopt this
-capture-time intent remains a question for dekajoule.
+capture-time intent remains a question for the maintainer.
 
 ### Proposed parity gate
 
-This gate is a proposal for dekajoule. The bench currently runs for release preparation and on request, as stated in
-[device-testing.md](device-testing.md#waveform-performance); adopting a gate for each migration PR would change
+This gate is a proposal for the maintainer. The bench currently runs for release preparation and on request, as stated
+in [device-testing.md](device-testing.md#waveform-performance); adopting a gate for each migration PR would change
 that procedure.
 
 Use [tools/device-bench.py](../tools/device-bench.py) and its `fork` views for
-[yottabytesolutions/oos v0.2.2](https://github.com/yottabytesolutions/oos/releases/tag/v0.2.2), main and the candidate PR
-on the stock FPGA image. The fork baseline is commit `18d3163843b2ad55dfa60cea4fae16701accacc8`; verify its release
-assets against that release's `SHA256SUMS`. Use `--views fork --runs 3`, keeping the tool's setup, settings, settling
+[yottabytesolutions/oos v0.2.2](https://github.com/yottabytesolutions/oos/releases/tag/v0.2.2),
+main and the candidate PR on the stock FPGA image. The fork baseline is commit
+`18d3163843b2ad55dfa60cea4fae16701accacc8`; verify its release assets against that release's `SHA256SUMS`.
+Use `--views fork --runs 3`, keeping the tool's setup, settings, settling
 and observation windows. The view list and setup are defined in that tool. Record the build and FPGA image used
 with each result. The `fork` view set identifies the comparison's views, not a moving release selector.
 
@@ -159,10 +160,10 @@ If adopted, each migration PR would record a reviewed non-regression checkpoint 
 unchanged full stock-exit evaluation. The checkpoint would name its evidence and remaining failures without waiving
 or redefining the final exit. Both reports would be required for every step; missing evidence would fail evaluation.
 
-The proposed stock-phase exit requires acquired/shown/pictures candidate/fork ratios >=1.0 and step/render-time
-ratios <=1.0 in every `fork` view. For blind time, use the [benchmark plan](#benchmark-plan) above, added by
-[PR #734](https://github.com/dekajoule/oos/pull/734): report its two estimates together and use its one-boot pair
-requirement for improvement claims. The stage CPU measurements above do not establish parity or blind time.
+The proposed stock-phase exit requires candidate/fork ratios >=1.0 for `acq_s`, `used_s` and `pics_s`, and <=1.0 for
+`step_ms` and `render_ms` in every `fork` view. For blind time, use the [benchmark plan](#benchmark-plan) above:
+report its two estimates together and use its one-boot pair requirement for improvement claims. The stage CPU
+measurements above do not establish parity or blind time.
 
 ### PR series and per-step exit evidence
 
