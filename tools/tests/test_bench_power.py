@@ -48,6 +48,8 @@ esac
 #   NEWID=now answers `new` at once
 # - the probe: uptime and watchers (one watcher at the first look, none after; WATCH=never: none ever, 70 s up); the
 #   verdict: VERDICT=good or bad, VERDICT=empty says nothing, VERDICT=down does not answer (255)
+# - the ready probe of --until-up (the start-up list's last state, whether oos-ui runs): at the first look the list
+#   still runs and oos-ui does not; then READY=end (default), abort, or never (still running); the start-up line
 SSH = r'''#!/bin/sh
 for a; do cmd=$a; done
 [ "${SCOPE:-idle}" != down ] || exit 255
@@ -108,6 +110,12 @@ case $cmd in
 		echo "Update B failed its first start (oos-ui did not run stable within 180 s). Build A restored: power-cycle."
 	fi
 	echo "start-up: 9.97 end" ;;
+*"pidof oos-ui"*)
+	if [ ! -f "$STATE/looked" ]; then : > "$STATE/looked"; echo run; echo noui; exit 0; fi
+	case ${READY:-end} in end) echo end ;; abort) echo abort ;; never) echo run ;; esac
+	echo ui ;;
+*oos-boot.status*)
+	case ${READY:-end} in abort) echo "start-up: 9.10 abort AFE" ;; *) echo "start-up: 9.97 end" ;; esac ;;
 true) exit 0 ;;
 esac
 '''
@@ -165,7 +173,7 @@ class BenchPower(unittest.TestCase):
     def run_tool(self, *args, power="shelly:plug", scope="scope", **env):
         e = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}", LOG=str(self.log), OOS_POWER=power,
                  STATE=str(self.dir))
-        for name in ("restarted", "watched", "released"):
+        for name in ("restarted", "watched", "released", "looked"):
             (self.dir / name).unlink(missing_ok=True)
         e.pop("OOS_SCOPE", None)
         if scope:
@@ -223,6 +231,11 @@ class BenchPower(unittest.TestCase):
         # stock has no SSH: its start cannot be watched
         rc, out, calls = self.run_tool("cycle", "--to-stock", "--until-started", power="mcu")
         self.assertEqual((rc, calls), (2, []), out)
+        # --until-up waits for a cut or a power-on, not with --until-started, nor for stock (no SSH there)
+        for args in (("cycle", "--until-up", "--until-started"), ("cycle", "--until-up", "--to-stock"),
+                     ("off", "--until-up"), ("status", "--until-up")):
+            rc, out, calls = self.run_tool(*args, power="mcu")
+            self.assertEqual((rc, calls), (2, []), f"{args}: {out}")
         # --wait is the off time of a cycle, at most 300 s; --to-stock only where a cut follows
         for args in (("off", "--wait", "5"), ("on", "--wait", "5"), ("status", "--wait", "5"),
                      ("cycle", "--wait", "301"), ("status", "--to-stock"), ("on", "--to-stock")):
@@ -298,6 +311,28 @@ class BenchPower(unittest.TestCase):
         self.assertRegex(out, r"(?m)^done +\d+ s", out)
         rc, out, _ = self.run_tool("on", "--until-started", power=f"cmd:{self.dir / 'outlet'}")
         self.assertEqual(rc, 2, "on --until-started is for a scope that is off: " + out)
+
+    def test_until_up_ends_when_the_scope_is_ready(self):
+        # down, up, then ready: the start-up list says `end` and oos-ui runs; the watcher's verdict is not waited for
+        rc, out, calls = self.run_tool("cycle", "--until-up", power="mcu")
+        self.assertEqual((rc, calls), (0, ["restart"]), out)
+        for stage in ("down", "up", "ready"):
+            self.assertRegex(out, rf"(?m)^{stage} +\d+ s", out)
+        self.assertNotRegex(out, r"(?m)^done ", out)
+        self.assertIn("start-up: 9.97 end", out)
+        self.assertIn("confirms the start about 20 s later", out)
+        rc, out, calls = self.run_tool("cycle", "--wait", "0", "--until-up", power=f"cmd:{self.dir / 'outlet'}")
+        self.assertEqual((rc, calls), (0, ["outlet", "off", "outlet", "on"]), out)
+        self.assertRegex(out, r"(?m)^ready +\d+ s", out)
+        rc, out, _ = self.run_tool("cycle", "--until-up", power="mcu", READY="abort")
+        self.assertEqual(rc, 3, "a start-up that aborted is no good start: " + out)
+        self.assertIn("abort", out)
+        # the new boot answers at once, so the wait reaches `ready` long before the time runs out on any computer
+        rc, out, _ = self.run_tool("cycle", "--until-up", "--timeout", "10", power="mcu", READY="never", NEWID="now")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("still waiting for: ready", out)
+        rc, out, _ = self.run_tool("on", "--until-up", power=f"cmd:{self.dir / 'outlet'}")
+        self.assertEqual(rc, 2, "on --until-up is for a scope that is off: " + out)
 
     def test_until_started_needs_a_verdict(self):
         # no answer, or no start-up line, after the watcher ended: the start is not known to be good

@@ -48,6 +48,7 @@ force=0
 wait=30
 wait_given=0
 until_started=0
+until_up=0
 to_stock=0
 timeout=240
 cmd=${1:-}
@@ -57,6 +58,7 @@ while [ $# -gt 0 ]; do
 	--force) force=1 ;;
 	--wait) wait=${2:?--wait needs seconds}; wait_given=1; shift ;;
 	--until-started) until_started=1 ;;
+	--until-up) until_up=1 ;;
 	--to-stock) to_stock=1 ;;
 	--timeout) timeout=${2:?--timeout needs seconds}; shift ;;
 	*) stop "unknown option $1" ;;
@@ -66,8 +68,9 @@ done
 # whole seconds without a leading zero, which the shell's arithmetic would read as octal
 case $wait in '' | *[!0-9]* | 0?*) stop "--wait takes whole seconds" ;; esac
 case $timeout in '' | *[!0-9]* | 0?*) stop "--timeout takes whole seconds" ;; esac
-[ $to_stock = 0 ] || [ $until_started = 0 ] ||
-	stop "--to-stock with --until-started: stock has no SSH, its start cannot be watched from here"
+[ $to_stock = 0 ] || { [ $until_started = 0 ] && [ $until_up = 0 ]; } ||
+	stop "--to-stock with a wait for the start: stock has no SSH, its start cannot be watched from here"
+[ $until_started = 0 ] || [ $until_up = 0 ] || stop "--until-up or --until-started, not both"
 # --wait is the off time of a cycle through an outlet: up to 300 s, ten times the default and more than any supply
 # needs to drain; it also bounds how long the scope keeps the lock when no cut happened (the wait and a minute)
 [ $wait_given = 0 ] || [ "$cmd" = cycle ] || stop "--wait goes with cycle: the time the outlet keeps the scope off"
@@ -267,8 +270,14 @@ id_cmd='cat /proc/sys/kernel/random/boot_id'
 probe_cmd='cut -d. -f1 /proc/uptime; ps | grep -c "[o]os-update watch" || true'
 verdict_cmd='dmesg | grep "oos-update:" | sed "s/^.*oos-update: /oos-update: /"; cat /tmp/oos-update.notice 2>/dev/null'
 startup_cmd='tail -n 1 /tmp/oos-boot.status 2>/dev/null | sed "s/^/start-up: /"'
+# --until-up ends earlier, once the scope can be used: the start-up list's last state is `end` and oos-ui runs (the
+# traces are on the screen); its watcher confirms the start when oos-ui has run stably for 20 s (UI_STABLE_S,
+# hal/src/update/mod.rs), which --until-started waits for. A start-up that ends in `abort` gives exit 3.
+ready_cmd='tail -n 1 /tmp/oos-boot.status 2>/dev/null | cut -f2; pidof oos-ui >/dev/null && echo ui || echo -'
 started() {
 	old=$1
+	goal=done
+	[ $until_up = 0 ] || goal=ready
 	t0=$(date +%s)
 	stage=down
 	[ -n "$old" ] || stage=up
@@ -290,7 +299,28 @@ started() {
 			fi
 			if [ $stage = up ] && [ -n "$id" ] && [ "$id" != "$old" ]; then
 				echo "up    $el s"
-				stage=done
+				stage=$goal
+			fi
+			;;
+		ready)
+			st=$(scope "$ready_cmd" </dev/null 2>/dev/null) || :
+			set -f
+			set -- $st
+			set +f
+			if [ $# = 2 ] && { [ "$1" = abort ] || { [ "$1" = end ] && [ "$2" = ui ]; }; }; then
+				[ "$1" = abort ] || echo "ready $el s"
+				said=$(scope "$startup_cmd" </dev/null 2>/dev/null) || said=
+				printf '%s\n' "$said" | sed 's/^/  /'
+				if ! printf '%s\n' "$said" | grep -q '^start-up: '; then
+					echo "bench-power.sh: the start could not be judged (no answer, or no start-up line)" >&2
+					exit 3
+				fi
+				if [ "$1" = abort ] || printf '%s\n' "$said" | grep -q '^start-up:.*abort'; then
+					echo "bench-power.sh: the start-up aborted" >&2
+					exit 3
+				fi
+				echo "  the start-up watcher confirms the start about 20 s later (--until-started waits for it)"
+				return 0
 			fi
 			;;
 		done)
@@ -332,15 +362,16 @@ off | cycle) [ -n "${OOS_SCOPE:-}" ] || stop "OOS_SCOPE is not set: the scope ca
 status) [ "$power" != mcu ] || [ -n "${OOS_SCOPE:-}" ] || stop "OOS_SCOPE is not set: the scope cannot be asked" ;;
 esac
 old=
-if [ $until_started = 1 ]; then
+watch=$((until_started + until_up))
+if [ $watch = 1 ]; then
 	[ -n "${OOS_SCOPE:-}" ] || stop "OOS_SCOPE is not set: the start cannot be watched"
 	case $cmd in
 	cycle) old=$(ct=5 scope "$id_cmd" </dev/null 2>/dev/null) || old= ;;
 	on)
 		old=$(ct=5 scope "$id_cmd" </dev/null 2>/dev/null) || old=
-		[ -z "$old" ] || stop "the scope answers already: --until-started with on is for a scope that is off"
+		[ -z "$old" ] || stop "the scope answers already: a wait for the start with on is for a scope that is off"
 		;;
-	*) stop "--until-started goes with on or cycle" ;;
+	*) stop "--until-started and --until-up go with on or cycle" ;;
 	esac
 fi
 case $cmd in
@@ -364,4 +395,4 @@ cycle)
 	"[--until-started [--timeout S]]" ;;
 esac
 release
-[ $until_started = 0 ] || started "$old"
+[ $watch = 0 ] || started "$old"
