@@ -130,30 +130,29 @@ pub(super) fn unit_key(s: &Settings, map: oos_hal::dho::mask::Map) -> UnitKey {
 /// settings (round 8: 200 us/div at 100k and Auto stopped the acquisition for good).
 const UNIT_STALLS: u32 = 2;
 
-/// A first block lapses after this and the hardware is tried once more: a stall depends on what ran before, so stalls
-/// during a settings change can land on the new settings and block them (round 19 in the fork; on the DHO924S a set-up
-/// that passed before stayed blocked until `mask.map` changed). A second block of the same settings stays.
-pub(super) const UNIT_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// A first block lapses after this, in microseconds of the acquisition loop's clock (virtual on the simulated unit),
+/// and the hardware is tried once more: a stall depends on what ran before, so stalls during a settings change can land
+/// on the new settings and block them (round 19 in the fork; on the DHO924S a set-up that passed before stayed blocked
+/// until `mask.map` changed). A second block of the same settings stays (`UnitGuard`).
+pub(super) const UNIT_RETRY_US: u64 = 5_000_000;
 
 /// The stall guard of the mask/zone unit: counts arms in a row that found no acquisition with the unit running and
-/// the same settings, and blocks the unit for those settings.
+/// the same settings, and blocks the unit for those settings. It keeps one blocked key, the last: a "second block" is
+/// a block of the same settings while they are still that key, so a block of other settings in between makes the
+/// next block of the first ones a first block again, which lapses.
 #[derive(Default)]
 pub(super) struct UnitGuard {
     /// the settings of the last stall and the stalls in a row with them
     stalls: Option<(UnitKey, u32)>,
-    /// the blocked settings, since when, and whether a block of them already lapsed once
-    blocked: Option<(UnitKey, std::time::Instant, bool)>,
+    /// the blocked settings, the loop's time of the first pass that kept the unit off for them (None before it), and
+    /// whether it is their second block
+    blocked: Option<(UnitKey, Option<u64>, bool)>,
 }
 
 impl UnitGuard {
     /// A batch ended: `stalled` = no acquisition, `unit` = the mask or zone unit was running. Returns true when the
     /// unit is now blocked for `key`.
     pub(super) fn batch(&mut self, stalled: bool, unit: bool, key: UnitKey) -> bool {
-        self.batch_at(stalled, unit, key, std::time::Instant::now())
-    }
-
-    /// `batch` at the time `now`.
-    pub(super) fn batch_at(&mut self, stalled: bool, unit: bool, key: UnitKey, now: std::time::Instant) -> bool {
         if !(stalled && unit) {
             self.stalls = None;
             return false;
@@ -168,18 +167,19 @@ impl UnitGuard {
         }
         self.stalls = None;
         let again = self.blocked.as_ref().is_some_and(|b| b.0 == key);
-        self.blocked = Some((key, now, again));
+        self.blocked = Some((key, None, again));
         true
     }
 
-    /// Whether the unit stays off for `key` now; a first block lapses after `UNIT_RETRY`.
-    pub(super) fn blocks(&self, key: &UnitKey) -> bool {
-        self.blocks_at(key, std::time::Instant::now())
-    }
-
-    /// `blocks` at the time `now`.
-    pub(super) fn blocks_at(&self, key: &UnitKey, now: std::time::Instant) -> bool {
-        self.blocked.as_ref().is_some_and(|(k, at, again)| k == key && (*again || now.duration_since(*at) < UNIT_RETRY))
+    /// Whether the unit stays off for `key` in the pass of the acquisition loop at `now_us` (its clock). A block's
+    /// time starts with the first pass it keeps the unit off; a first block lapses `UNIT_RETRY_US` later.
+    pub(super) fn blocks(&mut self, key: &UnitKey, now_us: u64) -> bool {
+        match self.blocked.as_mut() {
+            Some((k, since, again)) if k == key => {
+                *again || now_us.saturating_sub(*since.get_or_insert(now_us)) < UNIT_RETRY_US
+            }
+            _ => false,
+        }
     }
 }
 

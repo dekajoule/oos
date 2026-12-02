@@ -2021,8 +2021,12 @@ def mask_debug(s):
 # hwmask.md, "On the DHO924S" and "Rounds 19 and 20"); a shift of half a division is past the X tolerance everywhere
 MASK_TDIVS = (20e-6, 100e-6, 200e-6, 1e-3)
 MASK_SHIFT_DIV = 0.5
-# a verdict: at most this share of frames fails on the clean signal, at least 1 - this on the shifted one
+# a verdict: at most this share of frames fails on the clean signal, at least 1 - this on the shifted one; taken only
+# over at least MASK_MIN_HW frames of the unit and MASK_MIN_SW records of the software test (with 10 records 2 % allows
+# no failure on the clean signal and asks every one to fail shifted)
 MASK_TOL = 0.02
+MASK_MIN_HW = 50
+MASK_MIN_SW = 10
 
 
 @test("a1", need=(1,))
@@ -2048,14 +2052,36 @@ def hardware_mask_agrees_with_the_software_mask(s, o):
     s.w(":MASK:ENAB ON")
 
     def counts(wait):
+        """(hw frames, hw fails), (sw records, sw fails) of one case: the counters cleared, then read every 0.25 s
+        for at least `wait` s and until both have their minimum. `n` (the readings since the unit was last switched
+        on) and the frame count only grow: a drop, or a poll without a reading, is a block or a restart of the unit
+        (a stall that lapsed after 5 s re-arms it with cleared counters), which fails the case."""
+        before = mask_debug(s)
         s.w(":MASK:RES")
-        time.sleep(wait)
-        d = mask_debug(s)
-        assert not d["off"], f"no reading of the mask unit: {d}"
-        hw = (int(d["frames"]), int(d["fails"]))
-        sw = (int(d["sw_pass"]) + int(d["sw_fail"]), int(d["sw_fail"]))
-        assert hw[0] > 0 and sw[0] > 0, f"no frames tested: hw {hw}, sw {sw}"
-        return hw, sw
+        # the clear reaches the unit with its next set-up: wait until the frame count has dropped
+        end = time.time() + 5
+        while not before["off"] and int(before["frames"]) > 0:
+            d = mask_debug(s)
+            if d["off"] or int(d["frames"]) < int(before["frames"]):
+                break
+            assert time.time() < end, f"the counters were not cleared in 5 s: {before['frames']} -> {d['frames']}"
+            time.sleep(0.1)
+        t0, last, d = time.time(), None, None
+        while True:
+            d = mask_debug(s)
+            if d["off"] and last is None and time.time() - t0 < 5:
+                time.sleep(0.25)
+                continue
+            assert not d["off"], f"no reading of the mask unit (blocked={d.get('blocked')}): {d}"
+            now = (int(d["n"]), int(d["frames"]))
+            assert last is None or (now[0] >= last[0] and now[1] >= last[1]), f"the unit restarted: {last} -> {now}"
+            last = now
+            hw = (int(d["frames"]), int(d["fails"]))
+            sw = (int(d["sw_pass"]) + int(d["sw_fail"]), int(d["sw_fail"]))
+            if time.time() - t0 >= wait and hw[0] >= MASK_MIN_HW and sw[0] >= MASK_MIN_SW:
+                return hw, sw
+            assert time.time() - t0 < 30, f"too few frames in 30 s: hw {hw}, sw {sw}"
+            time.sleep(0.25)
 
     bad, seen = [], []
     try:
@@ -2075,8 +2101,6 @@ def hardware_mask_agrees_with_the_software_mask(s, o):
                 ok = all(r <= MASK_TOL for r in rates) if shift == 0 else all(r >= 1 - MASK_TOL for r in rates)
                 if not ok:
                     bad.append(seen[-1])
-            if mask_debug(s).get("blocked") == "1":
-                bad.append(f"{tdiv * 1e6:g}us: the stall guard dropped the unit")
     finally:
         s.w(":MASK:ENAB OFF")
         s.w(":TIM:OFFS 0")

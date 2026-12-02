@@ -61,10 +61,12 @@ pub mod scu {
 
 /// Columns of the table; the stock system always fills all of them and spreads them over the whole record.
 pub const COLUMNS: usize = 1000;
-/// Record samples from `pre` to the trigger the software test aligns on, where the table puts the trigger. Verified on
-/// a DHO804 in the fork, round 20 (docs/fork/hwmask.md): 6.2 to 6.8 at 20 us, 200 us and 1 ms/div with 10k and 100k;
-/// with 6.5 the hardware verdicts agree with the software test at all four, with 0 the table missed a 10 us shift at
-/// 200 us/div 10k and failed every clean frame at 1 ms/div 10k.
+/// Record samples from `pre` to the trigger the software test aligns on, where the table puts the trigger
+/// (docs/fork/hwmask.md, "Rounds 19 and 20"). Verified on a DHO804 in the fork, one channel: 6.23 to 6.84 at 20 us/div
+/// 10k, 200 us/div 10k and 100k, 1 ms/div 10k; with 6.5 the hardware verdicts agree with the software test at those
+/// four, with 0 the table missed a 10 us shift at 200 us/div 10k and failed every clean frame at 1 ms/div 10k. Verified
+/// on the DHO924S (2026-12-02) at 10k from 20 us/div to 1 ms/div, one channel. Assumed at other rates, depths, channel
+/// sets and column layouts.
 pub const SKEW: f64 = 6.5;
 /// Largest strobe count the comparator takes (0x1184 bits 9:0).
 pub const MAX_COUNT: u32 = 1023;

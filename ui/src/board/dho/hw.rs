@@ -368,9 +368,11 @@ impl<P: port::Port> Loop<P> {
         self.afg.apply(afg_want, &mut self.unit, io!(self, stamp_now), &mut self.armed, &mut self.segrun);
         // read with the generator request; the settings read below are as new or newer
         let stamp = stamp_now;
+        let now_us = self.clock.now_us();
         let Some(req) = Request::read(
             &self.out,
-            &self.guard,
+            &mut self.guard,
+            now_us,
             self.la_cal,
             self.program_afe,
             self.config.current.as_ref().map(|c| &c.0),
