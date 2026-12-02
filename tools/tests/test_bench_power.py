@@ -218,11 +218,16 @@ class BenchPower(unittest.TestCase):
         self.assertEqual(self.run_tool("cycle", "--wait", "x")[0], 2)
         self.assertEqual(self.run_tool("reboot")[0], 2)
         # a leading zero is no number to the shell's arithmetic: refused, for every command
-        self.assertEqual(self.run_tool("status", "--wait", "09")[0], 2)
+        self.assertEqual(self.run_tool("cycle", "--wait", "09")[0], 2)
         self.assertEqual(self.run_tool("cycle", "--until-started", "--timeout", "08", power="mcu")[0], 2)
         # stock has no SSH: its start cannot be watched
         rc, out, calls = self.run_tool("cycle", "--to-stock", "--until-started", power="mcu")
         self.assertEqual((rc, calls), (2, []), out)
+        # --wait is the off time of a cycle, at most 300 s; --to-stock only where a cut follows
+        for args in (("off", "--wait", "5"), ("on", "--wait", "5"), ("status", "--wait", "5"),
+                     ("cycle", "--wait", "301"), ("status", "--to-stock"), ("on", "--to-stock")):
+            rc, out, calls = self.run_tool(*args, power=f"cmd:{self.dir / 'outlet'}")
+            self.assertEqual((rc, calls), (2, []), f"{args}: {out}")
 
     def test_mcu_cycle_restarts_the_scope_inside_the_lock(self):
         rc, out, calls = self.run_tool("cycle", power="mcu")
@@ -325,7 +330,11 @@ class BenchPower(unittest.TestCase):
     def test_the_lock_outlasts_the_wait(self):
         # the scope lets the lock go at the end of the session's input, and at the latest a minute after the wait: so
         # it is held while a cycle waits, and a bench computer that vanished does not keep it for ever
-        for args, bound in ((("off", "--wait", "121"), 181), (("off",), 90)):
+        # a stand-in sleep skips the long off time of the cycle (no test waits 2 minutes)
+        real = shutil.which("sleep")
+        (self.dir / "sleep").write_text(f'#!/bin/sh\ncase $1 in [0-9][0-9][0-9]*) exit 0 ;; esac\nexec {real} "$@"\n')
+        (self.dir / "sleep").chmod(0o755)
+        for args, bound in ((("cycle", "--wait", "121"), 181), (("cycle", "--wait", "300"), 360), (("off",), 90)):
             rc, out, _ = self.run_tool(*args, power=f"cmd:{self.dir / 'outlet'}")
             self.assertEqual(rc, 0, out)
             self.assertIn(f"read -t {bound} ", (self.dir / "lockcmd").read_text(), args)
