@@ -344,6 +344,7 @@ impl<P: crate::Program> Server<P> {
                 eprintln!("oos-ui: VXI-11 off");
             }
             self.conns.clear();
+            self.links.clear();
             return;
         }
         if self.pm_tcp.is_some() || self.core_tcp.is_some() {
@@ -497,6 +498,45 @@ mod tests {
         }
         m.extend_from_slice(args);
         m
+    }
+
+    #[test]
+    fn disabling_service_releases_links_and_pending_work() {
+        use crate::Program;
+
+        let mut server = Server::<crate::Line>::closed();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        server.core_tcp = Some(listener);
+        server.pm_tcp = Some(TcpListener::bind(("127.0.0.1", 0)).unwrap());
+        server.pm_udp = Some(UdpSocket::bind(("127.0.0.1", 0)).unwrap());
+        server.links.push(Some(Link {
+            out: vec![b'x'; 1024],
+            programs: std::collections::VecDeque::from([crate::Line::new("*IDN?")]),
+        }));
+        server.links.push(Some(Link {
+            out: vec![b'y'; 1024],
+            programs: std::collections::VecDeque::from([crate::Line::new("*OPC?")]),
+        }));
+        server.conns.push(Conn {
+            s: socket,
+            buf: Vec::new(),
+            core: true,
+            links: vec![0, 1],
+            out: Default::default(),
+            closing: false,
+        });
+
+        server.set_open(false);
+        assert!(server.pm_tcp.is_none() && server.pm_udp.is_none() && server.core_tcp.is_none());
+        assert!(server.conns.is_empty());
+        assert!(server.links.is_empty());
+        server.set_open(false);
+        assert!(server.links.is_empty());
+        // A fresh listener starts a new service lifetime without old links.
+        server.core_tcp = Some(TcpListener::bind(("127.0.0.1", 0)).unwrap());
+        assert!(server.links.is_empty());
     }
 
     #[test]
