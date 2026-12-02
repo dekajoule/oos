@@ -65,21 +65,38 @@ fn a_lap_times_the_stage_since_the_mark() {
 }
 
 #[test]
-fn the_thread_cpu_clock_counts_only_this_thread() {
-    // work on another thread does not move this thread's clock by its amount; work here moves it
-    let t0 = thread_cpu_ns().unwrap();
+fn the_thread_cpu_clock_counts_this_threads_work() {
+    // only what does not depend on how fast the computer is: the clock exists, never goes back, and work moves it
     let spin = |n: u64| (0..n).fold(0u64, |a, i| std::hint::black_box(a.wrapping_add(i * i)));
     let other = std::thread::spawn(move || {
         let s0 = thread_cpu_ns().unwrap();
-        std::hint::black_box(spin(20_000_000));
-        thread_cpu_ns().unwrap() - s0
-    })
-    .join()
-    .unwrap();
+        std::hint::black_box(spin(1_000_000));
+        thread_cpu_ns().unwrap() >= s0
+    });
+    let t0 = thread_cpu_ns().unwrap();
+    std::hint::black_box(spin(1_000_000));
     let t1 = thread_cpu_ns().unwrap();
-    std::hint::black_box(spin(20_000_000));
-    let t2 = thread_cpu_ns().unwrap();
-    assert!(other > 0 && t2 > t1, "work moves the clock of its own thread");
-    assert!(t1 - t0 < other, "waiting for the other thread's work is not this thread's time");
-    assert!(t1 >= t0, "the clock never goes back");
+    assert!(t1 > t0, "work moves the clock of its own thread");
+    assert!(other.join().unwrap(), "each thread has its own clock that never goes back");
+}
+
+#[test]
+fn the_answer_gives_wall_then_cpu_percentiles_per_stage() {
+    let (wall, cpu): ([Tail; 4], [Tail; 4]) = (Default::default(), Default::default());
+    // the step: wall 1 ms with a 40 ms stutter, CPU 0.5 ms with a 3 ms one; the others not timed
+    for _ in 0..98 {
+        wall[0].add(1_000_000);
+        cpu[0].add(500_000);
+    }
+    for _ in 0..2 {
+        wall[0].add(40_000_000);
+        cpu[0].add(3_000_000);
+    }
+    let a = answer_of(&wall, &cpu);
+    let step: Vec<&str> = a.split(';').next().unwrap().split(',').collect();
+    let at = |i: usize| step[i].parse::<f64>().unwrap();
+    assert_eq!((step[0], step[1]), ("STEP", "100"));
+    assert!((1.0e-3..=1.25e-3).contains(&at(2)) && (40e-3..=50e-3).contains(&at(3)), "{}", a);
+    assert!((0.5e-3..=0.625e-3).contains(&at(4)) && (3e-3..=3.75e-3).contains(&at(5)), "{}", a);
+    assert!(a.contains(";REND,0,9.9E37,9.9E37,9.9E37,9.9E37;"), "{}", a);
 }

@@ -154,11 +154,16 @@ impl Mark {
 /// The answer of `:SYSTem:PIPeline:STAGes?`: per stage `<name>,<count>,<p50>,<p99>,<cpu p50>,<cpu p99>`, its wall
 /// and CPU time in seconds, the stages separated by `;`. A percentile of a stage nothing timed yet is 9.9E37.
 pub fn answer() -> String {
+    answer_of(&WALL, &CPU)
+}
+
+/// The answer from the tails `wall` and `cpu`, one of each per stage in the order of `Stage::ALL`.
+fn answer_of(wall: &[Tail], cpu: &[Tail]) -> String {
     let s = |t: &Tail, q: f64| t.quantile(q).map_or("9.9E37".to_string(), |ns| format!("{:.3E}", ns as f64 * 1e-9));
     Stage::ALL
         .iter()
         .map(|&st| {
-            let (w, c) = (wall(st), cpu(st));
+            let (w, c) = (&wall[st as usize], &cpu[st as usize]);
             format!("{},{},{},{},{},{}", st.name(), w.count(), s(w, 0.5), s(w, 0.99), s(c, 0.5), s(c, 0.99))
         })
         .collect::<Vec<_>>()
