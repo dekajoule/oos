@@ -31,7 +31,8 @@ case $url in
 esac
 '''
 # ssh ... COMMAND, by the command it is sent:
-# - the mcu restart (`flock ... sh -s`, the script on its input): a scope whose lock is taken (exit 1) or busy (exit 3);
+# - the mcu restart (`sh -s`, the script on its input, which takes the lock): a scope whose lock is taken (exit 1) or
+#   busy (exit 3);
 #   else `held`; MCU=other: not a dho board (exit 4), MCU=busycard: the card not closed (exit 6), MCU=dropped: the
 #   session drops before `closed` (255), MCU=closedonly: after `closed`, before the frame (255); else `closed`, the
 #   restart logged, `sent`, and the power goes (255; the time in $STATE/restarted), or MCU=stays (no cut, exit 5), or
@@ -39,7 +40,8 @@ esac
 #   script without the frame's port is refused (exit 99).
 #   NEXT=stock: the next power-on boots stock, so a script that asks oos-update (and was not sent `to_stock=1`) ends
 #   after `held` (exit 8).
-# - the lock (`flock ... -c`): a scope that is down (exit 255), whose lock is taken (exit 1), busy (exit 3), or that
+# - the outlet's lock (a command with `flock -n 9`): a scope that is down (exit 255), whose lock is taken (exit 1),
+#   busy (exit 3), or that
 #   holds its lock while its input stays open; then $STATE/released. Its command goes to $STATE/lockcmd; with
 #   NEXT=stock a command that asks oos-update ends (exit 8).
 # - the boot id: `old` until 2 s after a restart (nothing answers in between), then `new`; NEWID=never keeps `old`,
@@ -127,8 +129,13 @@ def restart_script():
     return re.search(r"^restart_sh=\$\(cat <<'EOF'\n(.*?)^EOF$", TOOL, re.M | re.S).group(1)
 
 
+# the tests run the scope's busy check on this computer: it looks for a program no computer runs, so a real oos-update
+# here (a cargo test, a comparison in another tree) cannot make them fail
+NOT_HERE = "pidof oos-update-not-on-this-computer"
+
+
 def a_shell_with_read_t():
-    # flock -c runs $SHELL; dash's read has no -t, busybox sh and bash have it
+    # the lock command waits with read -t; dash's read has no -t, busybox sh and bash have it
     for name, args in (("busybox", ["sh"]), ("bash", [])):
         if shutil.which(name):
             return shutil.which(name), args
@@ -139,11 +146,21 @@ class BenchPower(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="oos-power-"))
         self.addCleanup(shutil.rmtree, self.dir)
+        self.addCleanup(self.end_lingering)
         for name, text in (("curl", CURL), ("ssh", SSH), ("outlet", OUTLET)):
             p = self.dir / name
             p.write_text(text)
             p.chmod(p.stat().st_mode | stat.S_IXUSR)
         self.log = self.dir / "log"
+
+    def lingering(self):
+        # a line for a stand-in: a child that outlives it by far (30 s), as busybox timeout's watcher does
+        return f"sleep 30 </dev/null >/dev/null 2>&1 & echo $! >> {self.dir / 'lingering'}\n"
+
+    def end_lingering(self):
+        f = self.dir / "lingering"
+        for pid in (f.read_text().split() if f.exists() else []):
+            subprocess.run(["kill", pid], stderr=subprocess.DEVNULL)
 
     def run_tool(self, *args, power="shelly:plug", scope="scope", **env):
         e = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}", LOG=str(self.log), OOS_POWER=power,
@@ -334,7 +351,8 @@ class BenchPower(unittest.TestCase):
         script = (restart_script().replace("/oos/update/state.lock", str(lock))
                   .replace("/etc/oos-board", str(board)).replace("/dev/ttyS0", str(tty))
                   .replace("/bin/oos-data-close", str(close)).replace("/bin/oos-update", str(update))
-                  .replace("sleep 3", "sleep 0").replace("timeout 10 ", ""))  # macOS has no timeout
+                  .replace("sleep 3", "sleep 0").replace("timeout 10 ", "")  # macOS has no timeout
+                  .replace("pidof oos-update", NOT_HERE))
         if not shutil.which("flock"):  # nor flock: test_the_lock_is_the_shells_alone takes the lock for real
             script = script.replace("flock -n 9", "true")
         for kind, rc_want in (("OOS_BOARD=dho\n", 5), ("OOS_BOARD=mho\n", 4), ("krnl", 8), ("noreopen", 7),
@@ -399,7 +417,7 @@ class BenchPower(unittest.TestCase):
         for name, cmd in cmds.items():
             shell = reader.Shell(cmd)
             words = [w for _, w in shell.calls if w not in shell.functions]
-            for inner in re.findall(r"-c '([^']*)'", cmd):  # flock -c runs its command with sh
+            for inner in re.findall(r"-c '([^']*)'", cmd):  # the text of a `-c '...'`, if a command has one
                 words += [w for _, w in reader.Shell(inner).calls]
             if "flock" in words:
                 words.append("sh")
@@ -420,11 +438,11 @@ class BenchPower(unittest.TestCase):
         update = self.dir / "oos-update"
         nxt = re.search(r"^next_cmd='(.+)'$", TOOL, re.M).group(1).replace("/bin/oos-update", str(update))
         nxt = nxt.replace("timeout 10 ", "")  # macOS has no timeout
-        busy = re.search(r"^busy_cmd='(.+)'$", TOOL, re.M).group(1)
+        busy = re.search(r"^busy_cmd='(.+)'$", TOOL, re.M).group(1).replace("pidof oos-update", NOT_HERE)
         cmd = (cmd.replace("$lock", str(lock)).replace("$bound", "90").replace("$busy_cmd", busy)
                .replace("$next_cmd", nxt))
         for magic, rc_want in (("OOSK (next power-on: OOS)", None), ("KRNL (next power-on: stock Android)", 8)):
-            update.write_text(f'#!/bin/sh\nsleep 3 </dev/null >/dev/null 2>&1 &\necho "boot magic   {magic}"\n')
+            update.write_text(f'#!/bin/sh\n{self.lingering()}echo "boot magic   {magic}"\n')
             update.chmod(0o755)
             p = subprocess.Popen([sh, *args, "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             if rc_want is None:
@@ -445,7 +463,7 @@ class BenchPower(unittest.TestCase):
         lock.touch()
         board.write_text("OOS_BOARD=dho\n")
         close, update = self.dir / "oos-data-close", self.dir / "oos-update"
-        close.write_text(f'#!/bin/sh\nsleep 3 </dev/null >/dev/null 2>&1 &\n'
+        close.write_text(f'#!/bin/sh\n{self.lingering()}'
                          f'flock -n {lock} true && echo "free during $1" >> {order} ||\n'
                          f'echo "held during $1" >> {order}\n')
         update.write_text('#!/bin/sh\necho "boot magic   OOSK (next power-on: OOS)"\n')
@@ -453,12 +471,18 @@ class BenchPower(unittest.TestCase):
             f.chmod(0o755)
         script = (restart_script().replace("/oos/update/state.lock", str(lock)).replace("/etc/oos-board", str(board))
                   .replace("/dev/ttyS0", str(tty)).replace("/bin/oos-data-close", str(close))
-                  .replace("/bin/oos-update", str(update)).replace("sleep 3", "sleep 0").replace("timeout 10 ", ""))
+                  .replace("/bin/oos-update", str(update)).replace("sleep 3", "sleep 0").replace("timeout 10 ", "")
+                  .replace("pidof oos-update", NOT_HERE))
         p = subprocess.run(["sh", "-s"], input=script, capture_output=True, text=True, timeout=HANG)
         self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
         self.assertEqual(order.read_text().split("\n")[:2], ["held during close", "held during reopen"])
         self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0,
                          "free at once after the script, although oos-data-close's children still run")
+        # no lock file: exit 1, as for a lock that is taken, whichever shell runs it (dash would exit 2 on the open)
+        lock.unlink()
+        for shell in [s for s in ("sh", "dash", "bash") if shutil.which(s)]:
+            p = subprocess.run([shell, "-s"], input=script, capture_output=True, text=True, timeout=HANG)
+            self.assertEqual(p.returncode, 1, f"{shell}: {p.stdout} {p.stderr}")
 
 if __name__ == "__main__":
     unittest.main()

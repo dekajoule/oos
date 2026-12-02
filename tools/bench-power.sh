@@ -114,12 +114,14 @@ outlet() {
 # watcher). While the SSH session holds the lock no update can begin a write, so the cut cannot fall into one. The scope
 # runs the commands below (`*_cmd`, `*_sh`) with its busybox, which has each of their applets (ADR 0092;
 # tools/tests/test_bench_power.py checks it): images up to 0.2.3, and builds of the tree before flock was turned on in
-# rootfs/busybox.config, answer 127 to the lock, and the cut is refused. The lock command waits on its input, which the
-# tool keeps open until it ends: then the session closes, the scope's `read` ends, and the lock goes at once, also when
-# no cut followed; at the latest a minute after the wait (`read -t`), so it is held while a cycle waits, and a bench
+# rootfs/busybox.config, have no flock, and the cut is refused. The lock command waits on its input, which the tool
+# keeps open until it ends: then the session closes, the scope's `read` ends, and the lock goes at once, also when no
+# cut followed; at the latest a minute after the wait (`read -t`), so it is held while a cycle waits, and a bench
 # computer that vanishes without ending the session does not keep it for ever. The lock, the outlet's off while it is
 # held, the refusal while another session holds it, and the release at the end ran on the unit (2026-11-29, with a
-# stand-in outlet). --force only for a scope that does not answer at all; a scope that answers and is busy is never cut.
+# stand-in outlet, as `flock FILE -c`); in the form below, on descriptor 9, the lock, the off while it is held, the
+# refusals when the next power-on boots stock, and the release at once (2026-12-01). --force only for a scope that does
+# not answer at all; a scope that answers and is busy is never cut.
 lock=/oos/update/state.lock
 # the next power-on must be known to boot OOS (oos-update status reads the boot magic, fpgad/src/bin/oos-update.rs; it
 # takes no lock; 10 s at most), else the cut may start stock, which has no SSH: exit 8, nothing switched; --to-stock
@@ -131,7 +133,7 @@ bound=$((wait + 60))
 # they leave behind cannot keep it. busybox timeout does leave its watcher for up to a second, and with `flock FILE
 # -c` that watcher kept the lock after a refusal (seen on the unit, 2026-12-01).
 busy_cmd='if pidof oos-update; then echo busy; exit 3; fi;'
-lock_cmd="exec 9<$lock && flock -n 9 || exit 1; $busy_cmd $next_cmd echo held; read -t $bound _"
+lock_cmd="[ -r $lock ] && exec 9<$lock && flock -n 9 || exit 1; $busy_cmd $next_cmd echo held; read -t $bound _"
 tmp=
 held=
 holder=
@@ -195,7 +197,7 @@ mcu_cmd="sh -s"
 restart_sh=$(cat <<'EOF'
 trap '' HUP PIPE
 restart() {
-	exec 9</oos/update/state.lock && flock -n 9 || exit 1
+	[ -r /oos/update/state.lock ] && exec 9</oos/update/state.lock && flock -n 9 || exit 1
 	if pidof oos-update; then echo busy; exit 3; fi
 	echo held
 	grep -qx OOS_BOARD=dho /etc/oos-board || { echo "not a dho board"; exit 4; }
