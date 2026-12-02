@@ -634,8 +634,17 @@ impl<P: port::Port> Loop<P> {
             self.clock.sleep_us(5000);
             return;
         }
-        if std::mem::take(&mut self.stop.paused) {
-            // RUN or SINGLE: the frames of the batch before the STOP are not new
+        if self.stop.paused {
+            // RUN or SINGLE: not before the workers' ledger proves the stopped run torn down (ADR 0098)
+            let teardown = crate::board::pipe::workers().map_or(Ok(()), |x| x.teardown());
+            if let Err(line) = self.stop.start(teardown, self.batch.counters) {
+                if let Some(line) = line {
+                    report(&self.out, line);
+                }
+                self.clock.sleep_us(2000);
+                return;
+            }
+            // the frames of the batch before the STOP are not new
             lock(&self.out).discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
         }
         let next = batch_plan(s, p);

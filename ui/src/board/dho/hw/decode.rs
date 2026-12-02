@@ -203,7 +203,7 @@ fn volts(bytes: &[u8], stride: usize, word: usize, a: usize, b: usize, affine: (
 }
 
 /// Read-out buffers of the batch mode: one being read, two with the deposit workers (each holds one share and has room
-/// for one more).
+/// for one more). The workers' ledger bounds what it charges by it (`Feed::pool`).
 #[cfg(any(target_os = "linux", test))]
 pub(super) const POOL: usize = 3;
 

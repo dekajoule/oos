@@ -1296,6 +1296,7 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     let (bytes, fb, s, p) = batch(10, 1408, false);
     let (c, mut g, mut ph) = (fresh(), crate::board::Shared::default(), Phosphor::new(w, h));
     let pipe = Pipe::start(0, false, c);
+    pipe.declare_pool(super::TEST_POOL);
     // a worker run on this thread: the helper has the mailbox's slot 0, the worker slot 1
     Mail::lock(&pipe.mail).parked.push(None);
     let worker = |b: &Arc<Batch>| {
@@ -1308,8 +1309,8 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     // the acquisition thread's batch of `n` frames: all but the newest fed, the newest queued
     let acquire = |g: &mut crate::board::Shared, n: usize| {
         c.acquire(n as u64);
-        let b =
-            pipe.feed_batch(Box::new(Bytes(bytes[..n * fb].to_vec())), (fb, 0, n - 1, g.stamp, 0), dec(&s, &p), None);
+        let raw = Box::new(Bytes(bytes[..n * fb].to_vec()));
+        let b = pipe.feed_batch(raw, (fb, 0, n - 1, g.stamp, 0), dec(&s, &p), None).expect("room");
         g.queue.push_back(Frame { stamp: g.stamp, ..Default::default() });
         Counters::leave(&c.intake, 1);
         b
@@ -1343,7 +1344,7 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     // acquiring: ten frames in the thread's intake, eight fed, frame 0 left out, the newest queued
     c.acquire(10);
     assert_eq!(cut(&g, "acquired"), at(10, 0, 0, 0));
-    let b = pipe.feed_batch(Box::new(Bytes(bytes.clone())), (fb, 1, 9, 0, 0), dec(&s, &p), None);
+    let b = pipe.feed_batch(Box::new(Bytes(bytes.clone())), (fb, 1, 9, 0, 0), dec(&s, &p), None).expect("room");
     assert_eq!(cut(&g, "fed"), at(2, 0, 8, 0));
     c.exclude_intake(Cause::Filtered, 1);
     g.queue.push_back(Frame::default());
@@ -1383,10 +1384,12 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     let b = acquire(&mut g, 4);
     g.hold = true;
     assert_eq!(cut(&g, "STOP"), at(0, 1, 3, 0));
-    g.hold = false;
-    g.discard_queue(Cause::ObsoleteView, c);
+    assert!(pipe.teardown().is_err(), "the batch's buffer is still with its readers: no START yet");
     while pipe.help(&mut hp) {}
     drop(b);
+    assert_eq!(pipe.teardown(), Ok(()), "every buffer is back: the START gate passes");
+    g.hold = false;
+    g.discard_queue(Cause::ObsoleteView, c);
     assert_eq!(cut(&g, "RUN after STOP"), at(0, 0, 0, 3));
     step(&mut g, &mut ph);
     quiet(cut(&g, "drawn after STOP"));
@@ -1548,4 +1551,110 @@ fn nothing_stays_in_flight_at_rest_after_stop() {
     let held = c.unclaimed.load(Ordering::Relaxed) + c.drawing.load(Ordering::Relaxed);
     assert_eq!((shared.lock().unwrap().queued(), held), (0, 0), "in flight at rest after STOP");
     assert_eq!(c.by_cause().0[Cause::ObsoleteView as usize], 9);
+}
+
+/// The ledger with the board's pool of three: two buffers for the readers, two back in the pool.
+fn pool_of_three() -> Arc<Ledger> {
+    let l = Ledger::new();
+    l.declare(Owner::Samples, 2);
+    l.declare(Owner::Transport, 2);
+    l
+}
+
+#[test]
+fn a_full_pool_refuses_a_further_charge() {
+    let l = pool_of_three();
+    let (a, b) = (l.charge(Owner::Samples).expect("room"), l.charge(Owner::Samples).expect("room"));
+    assert!(l.charge(Owner::Samples).is_none(), "a third buffer for the readers");
+    assert_eq!((l.charged(Owner::Samples), l.refused(Owner::Samples)), (2, 1));
+    // the owners not wired yet admit nothing
+    assert!(l.charge(Owner::Retained).is_none() && l.charge(Owner::Presentation).is_none());
+    a.release();
+    let c = l.charge(Owner::Samples).expect("a released charge makes room");
+    for x in [b, c] {
+        x.release();
+    }
+    assert_eq!((l.charged(Owner::Samples), l.teardown()), (0, Ok(())));
+}
+
+#[test]
+fn a_delayed_reader_keeps_its_buffer_charged_until_the_last_one_is_done() {
+    let l = pool_of_three();
+    let (home, pool) = channel();
+    let lent = Arc::new(ledger::Lent::new(7u32, l.charge(Owner::Samples).expect("room"), home));
+    let (fast, slow) = (lent.clone(), lent);
+    drop(fast);
+    // the slow reader still reads it: not back, still charged to the readers, and START waits
+    assert!(pool.try_recv().is_err(), "reused while a reader still has it");
+    assert_eq!((l.charged(Owner::Samples), l.teardown()), (1, Err((Owner::Samples, 1))));
+    assert_eq!(*slow.get(), 7);
+    drop(slow);
+    // back with the source, charged there until the board takes it for its next read
+    let back = pool.try_recv().expect("home after the last reader");
+    assert_eq!((l.charged(Owner::Samples), l.charged(Owner::Transport), l.teardown()), (0, 1, Ok(())));
+    assert_eq!(back.take(), 7);
+    assert_eq!((l.charged(Owner::Transport), l.failed()), (0, 0));
+}
+
+#[test]
+fn a_failed_release_stays_charged_and_keeps_start_refused() {
+    let l = pool_of_three();
+    let (home, pool) = channel::<ledger::Back<u32>>();
+    let lent = ledger::Lent::new(7u32, l.charge(Owner::Samples).expect("room"), home);
+    // the pool is gone: the buffer cannot go back
+    drop(pool);
+    drop(lent);
+    assert_eq!((l.charged(Owner::Samples), l.charged(Owner::Transport), l.failed()), (1, 0, 1));
+    assert_eq!(l.teardown(), Err((Owner::Samples, 1)), "a release that failed is never proven torn down");
+    // a charge dropped without its release is a failed release too
+    drop(l.charge(Owner::Samples).expect("room"));
+    assert_eq!((l.charged(Owner::Samples), l.failed()), (2, 2));
+    assert!(l.charge(Owner::Samples).is_none(), "the failed ones still take the pool's room");
+}
+
+#[test]
+fn the_pipe_charges_its_buffers_against_the_boards_pool() {
+    let (bytes, fb, s, p) = batch(4, 1408, false);
+    let c = fresh();
+    let pipe = Pipe::start(0, false, c);
+    pipe.set_view(Some(&model(1e-7, false, false)), 970, 448);
+    let workers: &dyn crate::board::pipe::Workers = &pipe;
+    // the board declares its pool of three with its batch; a batch no worker holds goes back at once
+    let feed = || crate::board::pipe::Feed {
+        raw: Box::new(Bytes(bytes.clone())),
+        fb,
+        first: 0,
+        frames: 3,
+        stamp: 0,
+        seq0: 0,
+        decode: dec(&s, &p),
+        codes: None,
+        pool: 3,
+    };
+    c.acquire(3);
+    workers.feed(feed());
+    assert_eq!((pipe.ledger.bound(Owner::Samples), workers.lent(), c.by_cause().1), (2, 0, 3));
+    assert!(workers.take_buffer().is_some());
+    // two batches with their readers (held here as the workers hold them)
+    let fed: Vec<_> = (0..3)
+        .map(|_| {
+            c.acquire(3);
+            let f = feed();
+            pipe.feed_batch(f.raw, (fb, 0, 3, 0, 0), f.decode, None)
+        })
+        .collect();
+    assert_eq!((workers.lent(), workers.teardown().is_err()), (2, true));
+    // the third while the readers hold the other two buffers: refused, its frames left out for want of a buffer, its
+    // buffer straight back for the next read
+    assert!(fed[0].is_some() && fed[1].is_some() && fed[2].is_none());
+    assert_eq!(c.by_cause().0[Cause::NoBuffer as usize], 3);
+    assert!(workers.take_buffer().is_some() && workers.take_buffer().is_none());
+    // drawn to the end: every buffer back, the stopped run torn down
+    let mut hp = Helper::default();
+    while pipe.help(&mut hp) {}
+    pipe.help_done(&mut hp);
+    drop(fed);
+    assert_eq!((workers.lent(), workers.teardown()), (0, Ok(())));
+    assert!(workers.take_buffer().is_some() && workers.take_buffer().is_some() && workers.take_buffer().is_none());
+    assert_eq!(pipe.ledger.charged(Owner::Transport), 0);
 }

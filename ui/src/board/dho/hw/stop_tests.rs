@@ -347,3 +347,23 @@ fn a_single_without_a_trigger_never_starts_the_takeover_deadline() {
         assert!(!lock(&l.out).status.contains("takeover"));
     }
 }
+
+#[test]
+fn start_after_a_clean_stop_passes_at_once_and_a_refusal_is_reported_once() {
+    let counters = crate::board::pipe::Counters::default();
+    let count = || counters.start_refused.load(std::sync::atomic::Ordering::Relaxed);
+    let mut stop = StopRun::default();
+    stop.paused = true;
+    assert_eq!(stop.start(Ok(()), &counters), Ok(()));
+    assert_eq!((stop.paused, count()), (false, 0), "a clean STOP: START as before");
+    stop.paused = true;
+    let held = || Err("1 Samples charged".to_string());
+    let line = || Err(Some("START waits for the readers: 1 Samples charged".to_string()));
+    assert_eq!(stop.start(held(), &counters), line());
+    assert_eq!(stop.start(held(), &counters), Err(None));
+    assert_eq!((stop.paused, count()), (true, 2));
+    assert_eq!(stop.start(Ok(()), &counters), Ok(()));
+    // the next STOP reports its own refusal
+    stop.paused = true;
+    assert_eq!(stop.start(held(), &counters), line());
+}

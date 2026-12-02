@@ -5,11 +5,12 @@
 
 use super::{liverun::SimPort, plan, port::Hw, settings, Loop};
 use crate::board::{lock, pipe, HwShared, Shared};
+use crate::drawpipe::ledger::{Charge, Ledger, Owner};
 use crate::model::{tscales, Model};
 use oos_hal::dho::sim::{unit, Event, Scene, Unit, View};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -18,6 +19,10 @@ struct Grants {
     after_read: AtomicU32,
     caps: Mutex<Vec<u32>>,
     back: Mutex<Vec<Box<dyn std::any::Any + Send>>>,
+    /// a delayed reader (`keep`): every buffer fed is charged in `ledger` and stays so until the test lets it go
+    keep: AtomicBool,
+    ledger: Arc<Ledger>,
+    held: Mutex<Vec<Charge>>,
 }
 
 impl pipe::Workers for Grants {
@@ -28,10 +33,16 @@ impl pipe::Workers for Grants {
         self.caps.lock().unwrap().push(cap);
         self.grant.load(Relaxed).min(cap)
     }
+    fn lent(&self) -> usize {
+        self.ledger.charged(Owner::Samples)
+    }
     fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
         self.back.lock().unwrap().pop()
     }
     fn feed(&self, feed: pipe::Feed) {
+        if self.keep.load(Relaxed) {
+            self.held.lock().unwrap().extend(self.ledger.charge(Owner::Samples));
+        }
         self.back.lock().unwrap().push(feed.raw.into_any());
     }
     fn help(&self, _: &mut pipe::Helper) -> bool {
@@ -168,4 +179,43 @@ fn settings_changes_replace_the_armed_batch_and_its_grant_cap() {
     assert_eq!(r.l.armed.as_ref().unwrap().0.mask, 0xb);
     let caps = r.workers.caps.lock().unwrap();
     assert!(caps.last().unwrap() < &caps[0], "new settings supply the new uncapped plan");
+}
+
+/// A STOP while a reader still holds the last batch's buffer: RUN is refused, counted and reported once, until the
+/// release; a release that fails keeps it refused (ADR 0098).
+#[test]
+fn start_after_stop_waits_until_every_buffer_is_released() {
+    for fails in [false, true] {
+        let mut r = Run::new(5);
+        let counters: &'static pipe::Counters = Box::leak(Box::default());
+        r.l.batch.counters = counters;
+        r.workers.ledger.declare(Owner::Samples, 2);
+        r.workers.keep.store(true, Relaxed);
+        r.pass(5, 5);
+        lock(&r.l.out).hold = true;
+        r.l.pass();
+        lock(&r.l.out).hold = false;
+        let read = r.l.n;
+        for _ in 0..3 {
+            r.l.pass();
+        }
+        assert_eq!((r.l.n, r.l.stop.paused), (read, true), "no batch read while the stopped run holds a buffer");
+        assert_eq!(counters.start_refused.load(Relaxed), 3);
+        assert_eq!(lock(&r.l.out).status, "START waits for the readers: 1 read-out buffers lent");
+        lock(&r.l.out).status.clear();
+        let held: Vec<Charge> = r.workers.held.lock().unwrap().drain(..).collect();
+        if fails {
+            held.into_iter().for_each(Charge::fail);
+            for _ in 0..3 {
+                r.l.pass();
+            }
+            assert_eq!((r.l.n, counters.start_refused.load(Relaxed)), (read, 6), "a failed release never starts");
+            assert_eq!(lock(&r.l.out).status, "", "the refusal is reported once a STOP");
+        } else {
+            held.into_iter().for_each(Charge::release);
+            r.pass(5, 5);
+            assert!(!r.l.stop.paused && r.l.n > read);
+            assert_eq!(counters.start_refused.load(Relaxed), 3);
+        }
+    }
 }

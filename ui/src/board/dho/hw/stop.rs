@@ -20,9 +20,32 @@ use oos_hal::dho::seq::{self, Settings};
 pub(super) struct StopRun {
     replayed: Option<(f64, f64)>,
     pub(super) paused: bool,
+    /// the START after this STOP was refused (`start`): reported once
+    refused: bool,
 }
 
 impl StopRun {
+    /// RUN or SINGLE after a STOP (`paused`): it goes ahead when `teardown` proves the stopped run torn down (no
+    /// read-out buffer of it still with a reader, `Workers::teardown`, ADR 0098), and the pause ends. Else it is refused
+    /// for this pass and counted in `Counters::start_refused`; the first refusal of this STOP returns its status line.
+    pub(super) fn start(
+        &mut self,
+        teardown: Result<(), String>,
+        counters: &crate::board::pipe::Counters,
+    ) -> Result<(), Option<String>> {
+        match teardown {
+            Ok(()) => {
+                (self.paused, self.refused) = (false, false);
+                Ok(())
+            }
+            Err(held) => {
+                crate::board::pipe::Counters::add(&counters.start_refused, 1);
+                let first = !std::mem::replace(&mut self.refused, true);
+                Err(first.then(|| format!("START waits for the readers: {}", held)))
+            }
+        }
+    }
+
     /// STOP: the batch in progress has been read. Once, before anything else of the STOP: disarm (a batch armed ahead
     /// writes the ring the views read again, so the last batch is gone with it), and the newest frame once more raw
     /// where the live compression or the deep measurements want it (the record that stays on screen). Both STOP ways go
