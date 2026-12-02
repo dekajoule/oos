@@ -146,7 +146,8 @@ impl Counters {
     /// `n` frames of the place `from` handed on after they arrived where they go: to the queue, which counts its own,
     /// to a cause, or to the screen's step, which counts them used.
     pub fn leave(from: &AtomicU64, n: u64) {
-        from.fetch_sub(n, Ordering::Release);
+        let held = from.fetch_sub(n, Ordering::Release);
+        debug_assert!(held >= n, "a place gave {} frames and held {}", n, held);
     }
     /// `n` frames of the place `from` left out for `cause` (`exclude`), then taken from the place.
     pub fn exclude_from(&self, from: &AtomicU64, cause: Cause, n: u64) {
@@ -160,13 +161,27 @@ impl Counters {
     /// The frames in flight, the places read in the order frames pass them (`queue` reads the queue to the screen,
     /// `held` is the screen's own). Read while the pipeline runs, a frame that moves on meanwhile can show in two
     /// places, never in none (`hand`): with acquired read before them (Acquire) and used and dropped after them,
-    /// acquired is at most used plus dropped plus in flight, and equal when nothing moved. The screen's step holds
-    /// frames between taking them and counting them used, in no place: it ends before the screen answers a query.
+    /// acquired is at most used plus dropped plus in flight, and equal when nothing moved, but for the routes not
+    /// counted yet (docs/scpi.md: records the zone or protocol trigger refuses in software, a protocol trigger
+    /// candidate dropped). The screen's step holds frames between taking them and counting them used, in no place: it
+    /// ends before the screen answers a query.
     pub fn in_flight(&self, queue: impl FnOnce() -> u64, held: u64) -> InFlight {
         let intake = self.intake.load(Ordering::Acquire);
         let queue = queue();
         let unclaimed = self.unclaimed.load(Ordering::Acquire);
         InFlight { intake, queue, unclaimed, drawing: self.drawing.load(Ordering::Acquire), held }
+    }
+    /// The answer of `:SYSTem:PIPeline:COUNt?`: acquired, used, dropped, the causes, in flight (`in_flight`, read in
+    /// that order) and unknown.
+    pub fn answer(&self, queue: impl FnOnce() -> u64, held: u64) -> String {
+        let acquired = self.acquired.load(Ordering::Acquire);
+        let in_flight = self.in_flight(queue, held).total();
+        let used = self.used.load(Ordering::Relaxed);
+        // the dropped total of this reply is the sum of the causes it reads, so the two always agree
+        let (named, dropped) = self.by_cause();
+        let causes: Vec<String> = named.iter().map(u64::to_string).collect();
+        let unknown = self.unknown.load(Ordering::Relaxed);
+        format!("{},{},{},{},{},{}", acquired, used, dropped, causes.join(","), in_flight, unknown)
     }
 }
 

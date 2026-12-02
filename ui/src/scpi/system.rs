@@ -36,18 +36,8 @@ impl Scpi {
         }
         // the frame counters of the pipeline, the dropped ones by cause (ADR 0088), experimental
         if nodes.len() == 3 && kw(nodes[1], "PIPeline") && kw(nodes[2], "COUNt") && query {
-            use std::sync::atomic::Ordering::Relaxed;
-            let c = crate::board::pipe::counters();
-            // acquired first, the places in flight next, used and dropped last (`Counters::in_flight`): on a running
-            // scope acquired is at most used + dropped + in flight, equal when nothing moved meanwhile
-            let acquired = c.acquired.load(std::sync::atomic::Ordering::Acquire);
-            let in_flight = c.in_flight(|| ui.src.hw_queued(), ui.held_candidate()).total();
-            let used = c.used.load(Relaxed);
-            // the dropped total of this reply is the sum of the causes it reads, so the two always agree
-            let (named, dropped) = c.by_cause();
-            let causes: Vec<String> = named.iter().map(u64::to_string).collect();
-            let unknown = c.unknown.load(Relaxed);
-            return t(&format!("{},{},{},{},{},{}", acquired, used, dropped, causes.join(","), in_flight, unknown));
+            // acquired first, the places in flight next, used and dropped last (`Counters::in_flight`)
+            return t(&crate::board::pipe::counters().answer(|| ui.src.hw_queued(), ui.held_candidate()));
         }
         // test access: any key of a setup file on the live settings (`:SYST:SET ch1.bw = 20M`), its value, the state
         if nodes.len() == 2 {

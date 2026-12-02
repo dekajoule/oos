@@ -49,6 +49,8 @@ pub(super) struct BatchRun {
     pub(super) fresh: Option<(Settings, hz::Params, u32, bool, u64)>,
     /// this thread's share of the deposit work while it waits (drawpipe.rs)
     pub(super) helper: crate::board::pipe::Helper,
+    /// the pipeline's counters the batches and the failed captures count into (`pipe::counters`; tests: their own)
+    pub(super) counters: &'static crate::board::pipe::Counters,
 }
 
 impl Default for BatchRun {
@@ -66,6 +68,7 @@ impl Default for BatchRun {
             single_wait: None,
             fresh: None,
             helper: Default::default(),
+            counters: counters(),
         }
     }
 }
@@ -118,7 +121,7 @@ impl BatchRun {
             _ => count,
         };
         let avail = self.dma.data().len().checked_div(fb).map_or(0, |n| (shown as usize).min(n));
-        counters().acquire(avail as u64);
+        self.counters.acquire(avail as u64);
         // batch mode (drawpipe.rs): the newest frame to the queue, the others with the buffer itself to the
         // deposit workers, the next batch read into a buffer they gave back
         let pipe = crate::board::pipe::workers().filter(|x| after.is_none() && avail > 1 && x.accepting());
@@ -191,7 +194,7 @@ impl BatchRun {
                         codes: Some(codes),
                     });
                 }
-                None => counters().exclude_intake(crate::board::pipe::Cause::NoBuffer, avail as u64 - 1),
+                None => self.counters.exclude_intake(crate::board::pipe::Cause::NoBuffer, avail as u64 - 1),
             }
             // two frames: the newest is frame 1
             if avail == 2 && f1_off {
@@ -231,7 +234,7 @@ impl BatchRun {
             self.single_done = Some(stamp);
             self.single_wait = Some((stamp, clock.now_us()));
         }
-        queue(out, frames, count, left, crate::board::pipe::counters());
+        queue(out, frames, count, left, self.counters);
     }
 
     /// A completed SINGLE remains unarmed while the UI takes its queued record. Diagnose one expired takeover;

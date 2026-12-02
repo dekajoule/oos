@@ -482,9 +482,12 @@ impl<P: port::Port> Loop<P> {
         if self.armed.unconfirmed {
             return;
         }
-        match seg_step(&mut self.segrun, (s, p), &mut self.batch.dma, io!(self, stamp)) {
+        // the display read of a segment already read back acquires nothing: its failure is no lost capture
+        let mut shown = false;
+        match seg_step(&mut self.segrun, (s, p), &mut self.batch.dma, io!(self, stamp), &mut shown) {
             Ok(true) => self.dma.read_ok(),
             Ok(false) => {}
+            Err(e @ oos_hal::dho::seq::Error::Dma { .. }) if shown => self.read_failed(e),
             Err(e @ oos_hal::dho::seq::Error::Dma { .. }) => self.capture_failed(e),
             Err(e) => {
                 report(&self.out, format!("segments: {}", e));
@@ -569,7 +572,7 @@ impl<P: port::Port> Loop<P> {
     /// `read_failed` of a read that acquires (a batch, roll or scan, hardware segments, not STOP's view of the record
     /// it holds): what the FPGA recorded is lost, and how many frames is unknown (`pipe::Counters::unknown`).
     fn capture_failed(&mut self, e: oos_hal::dho::seq::Error) {
-        crate::board::pipe::Counters::add(&crate::board::pipe::counters().unknown, 1);
+        crate::board::pipe::Counters::add(&self.batch.counters.unknown, 1);
         self.read_failed(e);
     }
 

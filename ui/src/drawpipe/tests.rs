@@ -1308,16 +1308,25 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     // the acquisition thread's batch of `n` frames: all but the newest fed, the newest queued
     let acquire = |g: &mut crate::board::Shared, n: usize| {
         c.acquire(n as u64);
-        let b = pipe.feed_codes(Box::new(Bytes(bytes[..n * fb].to_vec())), fb, 0, n - 1, g.stamp, dec(&s, &p), None);
+        let b =
+            pipe.feed_batch(Box::new(Bytes(bytes[..n * fb].to_vec())), (fb, 0, n - 1, g.stamp, 0), dec(&s, &p), None);
         g.queue.push_back(Frame { stamp: g.stamp, ..Default::default() });
         Counters::leave(&c.intake, 1);
         b
     };
-    // the screen's step: the oldest current frame of the queue, the merge, both counted used
+    // the screen's step on the fast path (`Ui::step_fast_frames`): the oldest current frame of the queue and the
+    // merge, both counted used; Average runs of before left out
     let step = |g: &mut crate::board::Shared, ph: &mut Phosphor| {
         let queued = g.pop_current(g.stamp, c).is_some() as u64;
         let merged = pipe.merge(ph, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0)).frames;
+        pipe.discard(false, true);
         Counters::add(&c.used, queued + merged);
+    };
+    // a step off the fast path (`Ui::step`): the record path takes the frame, the drawers' deposits are left out
+    let record_step = |g: &mut crate::board::Shared| {
+        pipe.set_view(None, 0, 0);
+        pipe.discard(true, true);
+        Counters::add(&c.used, g.pop_current(g.stamp, c).is_some() as u64);
     };
     let start = Cut::of(c, &g);
     let mut last = start;
@@ -1334,7 +1343,7 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     // acquiring: ten frames in the thread's intake, eight fed, frame 0 left out, the newest queued
     c.acquire(10);
     assert_eq!(cut(&g, "acquired"), at(10, 0, 0, 0));
-    let b = pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 1, 9, 0, dec(&s, &p), None);
+    let b = pipe.feed_batch(Box::new(Bytes(bytes.clone())), (fb, 1, 9, 0, 0), dec(&s, &p), None);
     assert_eq!(cut(&g, "fed"), at(2, 0, 8, 0));
     c.exclude_intake(Cause::Filtered, 1);
     g.queue.push_back(Frame::default());
@@ -1387,23 +1396,49 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     g.discard_queue(Cause::NotTaken, c);
     quiet(cut(&g, "unclaimed and not taken"));
 
-    // the software Average: the worker folds runs, the step takes them with the record
+    // fast -> not fast: the steps merge nothing; each leaves out the deposits, a set handed on after the switch too
+    let b = acquire(&mut g, 6);
+    for _ in 0..3 {
+        assert!(pipe.help(&mut hp));
+    }
+    record_step(&mut g);
+    assert_eq!(cut(&g, "off the fast path"), at(0, 0, 2, 3));
+    while pipe.help(&mut hp) {}
+    drop(b);
+    assert_eq!(cut(&g, "the helper's set handed on late"), at(0, 0, 0, 3));
+    record_step(&mut g);
+    quiet(cut(&g, "left out off the fast path"));
+
+    // Normal -> Average (`Ui::average_runs`): the Average merges no maps, the sets drawn before are left out
+    pipe.set_view(Some(&m), w, h);
+    let b = acquire(&mut g, 4);
+    while pipe.help(&mut hp) {}
+    drop(b);
+    assert_eq!(cut(&g, "drawn in Normal"), at(0, 1, 0, 3));
     m.acq = AcqMode::Average;
     pipe.set_view(Some(&m), w, h);
+    pipe.discard(true, false);
+    let runs: u64 = pipe.take_average().iter().map(|r| r.frames as u64).sum();
+    Counters::add(&c.used, runs + g.pop_current(g.stamp, c).is_some() as u64);
+    quiet(cut(&g, "Average after Normal"));
+
+    // Average -> Normal: the worker folds runs, no step of Normal takes them
     let b = acquire(&mut g, 5);
     worker(&b);
     drop(b);
     assert_eq!(cut(&g, "folded in runs"), at(0, 1, 0, 4));
-    let runs: u64 = pipe.take_average().iter().map(|r| r.frames as u64).sum();
-    Counters::add(&c.used, runs + g.pop_current(g.stamp, c).is_some() as u64);
-    quiet(cut(&g, "averaged"));
+    m.acq = AcqMode::Normal;
+    pipe.set_view(Some(&m), w, h);
+    step(&mut g, &mut ph);
+    quiet(cut(&g, "Normal after Average"));
 
     // a capture whose read failed (`hw::capture_failed`): never acquired, its extent unknown, and it stays reported
     Counters::add(&c.unknown, 1);
     assert_eq!(cut(&g, "a failed read"), InFlight::default());
     assert_eq!(last.unknown, 1);
-    // every frame under one cause: frame 0; CLEAR's queued frame, three undrawn, two drawn; RUN's queued frame;
-    // the unclaimed two; the frame not taken
-    assert_eq!((last.acquired, last.used), (28, 17));
-    assert_eq!(last.causes, [0, 1, 1, 0, 7, 2]);
+    // every frame under one cause: frame 0; obsolete views: CLEAR's queued frame, three undrawn, two drawn, RUN's
+    // queued frame, five off the fast path, three Normal sets, four Average runs; the unclaimed two; the frame not
+    // taken
+    assert_eq!((last.acquired, last.used), (38, 15));
+    assert_eq!(last.causes, [0, 1, 1, 0, 19, 2]);
 }

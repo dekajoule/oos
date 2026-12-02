@@ -732,7 +732,8 @@ impl Pipe {
     /// out: frame 0 of a batch, issue #5), recorded under settings stamp `stamp`, for the workers (and the helper) to
     /// claim, decoded with `decode` or, without per-frame measurements, drawn from their words with `codes`
     /// (`draw_frame_codes`). The buffer comes back through `take_buffer` when the batch is done. Frames nobody claims
-    /// are counted as dropped. Returns the batch (tests hold it to let the helper alone draw it).
+    /// are counted as dropped. Returns the batch (tests hold it to let the helper alone draw it). No acquisition thread
+    /// counted these frames: they enter its intake here, which `feed_batch` takes them from.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)] // the parts of one batch, each from a different place of the board loop
     pub fn feed_codes(
@@ -745,6 +746,8 @@ impl Pipe {
         decode: DecodeInto,
         codes: Option<CodesInto>,
     ) -> Arc<Batch> {
+        let n = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
+        Counters::add(&self.counters.intake, n.saturating_sub(first) as u64);
         self.feed_batch(raw, (fb, first, frames, stamp, 0), decode, codes)
     }
 
@@ -849,6 +852,22 @@ impl Pipe {
         Counters::leave(&c.drawing, runs.iter().map(|r| r.frames as u64).sum());
         runs.sort_by_key(|r| r.seq);
         runs
+    }
+
+    /// What the screen's mode does not take, left out as an obsolete view: the drawn sets (`sets`: a step that does
+    /// not merge, off the fast path or in the software Average) and the Average's runs (`runs`: a step that is not
+    /// the software Average). They stayed in flight until the mode came back, and were left out then.
+    pub fn discard(&self, sets: bool, runs: bool) {
+        let mut mb = Mail::lock(&self.mail);
+        let mut gone: Vec<Acc> = Vec::new();
+        if sets {
+            gone.extend(mb.full.take());
+            gone.extend(mb.parked.iter_mut().filter_map(Option::take));
+        }
+        let folded: u64 = if runs { std::mem::take(&mut mb.avg).iter().map(|r| r.frames as u64).sum() } else { 0 };
+        let n = folded + gone.iter().map(|a| a.frames).sum::<u64>();
+        gone.into_iter().for_each(|a| mb.keep(a));
+        self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, n);
     }
 
     fn view_now(&self) -> (Option<Arc<View>>, u64) {
@@ -1190,6 +1209,7 @@ pub fn set_enabled(on: bool) {
     if was && !on {
         if let Some(p) = PIPE.get() {
             p.set_view(None, 0, 0);
+            p.discard(true, true);
         }
     }
 }

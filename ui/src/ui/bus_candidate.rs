@@ -66,9 +66,10 @@ impl Ui {
             self.bus_candidate.force = false;
         }
     }
-    /// The candidate's hardware frame while it waits for its decode: in flight (`pipe::InFlight::held`), 0 or 1. One
-    /// the decode refuses, a cancelled one and one older than the arm leave uncounted, neither used nor left out
-    /// (ADR 0088 decision 7): a gap in the balance (docs/scpi.md, `:SYSTem:PIPeline:COUNt?`).
+    /// The candidate's hardware frame while it waits for its decode: in flight (`pipe::InFlight::held`), 0 or 1. A
+    /// candidate that the decode refuses, that is cancelled, or that is older than the arm is not counted when it is
+    /// dropped, neither used nor left out (ADR 0088 decision 7): a gap in the balance (docs/scpi.md,
+    /// `:SYSTem:PIPeline:COUNt?`).
     pub(crate) fn held_candidate(&self) -> u64 {
         let r = self.bus_candidate.record.as_ref().filter(|_| matches!(self.src, Source::Hw { .. }));
         r.is_some_and(|r| !r.raw.as_ref().is_some_and(|raw| raw.frame.reread)) as u64

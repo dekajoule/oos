@@ -605,7 +605,9 @@ impl Ui {
         };
         if !fast {
             if let Some(p) = crate::drawpipe::pipe() {
+                // nothing merges or folds off the fast path: what the drawers still hand on is left out
                 p.set_view(None, 0, 0);
+                p.discard(true, true);
             }
         }
         // fast display path (fastdraw.rs): every queued frame but the newest straight into the phosphor map
@@ -703,6 +705,8 @@ impl Ui {
             p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             let phz = zoom.is_some().then_some(&mut self.phz);
             let d = p.merge(&mut self.ph, phz, &mut take.renew, &mut self.fast.edges, &mut self.fast.off);
+            // the Average's runs of before are folded by no step of this mode
+            p.discard(false, true);
             if d.triggered > 0 {
                 self.m.status = TrigStatus::Triggered;
             }
@@ -743,6 +747,8 @@ impl Ui {
     /// 512 it took many more records than the count to fill (#701).
     pub(super) fn average_runs(&self, p: &crate::drawpipe::Pipe) -> Vec<crate::drawpipe::average::Run> {
         p.set_view(self.average_full().then_some(&self.m), self.ph.w, self.ph.h);
+        // the Average merges no maps: sets drawn before it are left out
+        p.discard(true, false);
         p.take_average()
     }
 
