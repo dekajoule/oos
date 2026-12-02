@@ -73,10 +73,14 @@ back, a start that was not clean or a start-up that aborted, so a run on the res
 the new one; `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle
 --until-started` took 38 s, down at once, up after 8 s, done after 29 s; a trial start made with the same restart by
 hand (the dialog through the web page) was confirmed. The watcher confirms a start once oos-ui has run stably for
-20 s, so the traces are on the screen some 13 s before `done`. For an everyday restart `--until-up` ends there: at
-`ready`, when the start-up list says `end` and oos-ui runs; it prints the start-up's line (exit 3 for `abort`) and
-does not wait for the watcher's verdict, so it is not for trial starts. `--wait` (an outlet's off time) goes only
-with `cycle` and takes 0 to 300 s.
+20 s (`UI_STABLE_S`), so the traces are on the screen well before `done` (about 13 s, estimated from the runs of
+2026-11-29 and 2026-12-01; not yet measured). For an everyday restart `--until-up` ends there: at `ready`, when the
+start-up list says `end` and oos-ui runs; it prints what oos-update and the start-up said so far (exit 3 for
+`abort`, a rollback or no answer) and does not wait for the watcher's verdict, so it is not for trial starts.
+`--until-up` is host-tested with stand-ins, not yet verified on hardware. With `on`, both waits are for a scope that
+is off: one that is on but missed the first SSH try would be taken for the new start. `--wait` (an outlet's off
+time) goes only with `cycle` and takes 0 to 300 s; `--force` only with `off` and `cycle`, `--timeout` only with a
+wait. A wait after `cycle` needs the boot id from before the cut, else nothing is switched (`--force` aside).
 
 What the tool says when it cannot be sure (host-tested with stand-ins; on the unit, 2026-12-01, the restart and the
 next-boot check, and that a session that drops cannot stop the restart script half-way):

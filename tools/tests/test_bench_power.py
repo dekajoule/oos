@@ -91,6 +91,7 @@ case $cmd in
 	cat >/dev/null
 	: > "$STATE/released" ;;
 *boot_id*)
+	if [ "${FIRSTID:-}" = fail ] && [ ! -f "$STATE/idread" ]; then : > "$STATE/idread"; exit 255; fi
 	if [ -f "$STATE/restarted" ] && [ "${NEWID:-}" != never ]; then
 		[ "${NEWID:-}" = now ] || [ "$(date +%s)" -ge $(($(cat "$STATE/restarted") + 2)) ] || exit 255
 		echo new
@@ -103,6 +104,9 @@ case $cmd in
 	if [ -f "$STATE/watched" ]; then echo 40; echo 0; exit 1; else : > "$STATE/watched"; echo 20; echo 1; fi ;;
 *dmesg*)
 	case ${VERDICT:-good} in empty) exit 0 ;; down) exit 255 ;; esac
+	if [ "${VERDICT:-good}" = rolledback ]; then
+		echo "oos-update: trial of build B not confirmed: build A restored, rolled back"; echo "start-up: 9.97 end"; exit 0
+	fi
 	if [ "${VERDICT:-good}" = good ]; then
 		echo "oos-update: build B on trial (start 1)"
 		echo "oos-update: build B confirmed (trial passed)"
@@ -111,7 +115,7 @@ case $cmd in
 		echo "oos-update: build B on trial (start 1)"
 		echo "Update B failed its first start (oos-ui did not run stable within 180 s). Build A restored: power-cycle."
 	fi
-	echo "start-up: 9.97 end" ;;
+	case ${READY:-end} in abort) echo "start-up: 9.10 abort AFE" ;; *) echo "start-up: 9.97 end" ;; esac ;;
 *"pidof oos-ui"*)
 	if [ ! -f "$STATE/looked" ]; then : > "$STATE/looked"; echo run; echo noui; exit 0; fi
 	case ${READY:-end} in end) echo end ;; abort) echo abort ;; never) echo run ;; esac
@@ -175,7 +179,7 @@ class BenchPower(unittest.TestCase):
     def run_tool(self, *args, power="shelly:plug", scope="scope", **env):
         e = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}", LOG=str(self.log), OOS_POWER=power,
                  STATE=str(self.dir))
-        for name in ("restarted", "watched", "released", "looked"):
+        for name in ("restarted", "watched", "released", "looked", "idread"):
             (self.dir / name).unlink(missing_ok=True)
         e.pop("OOS_SCOPE", None)
         if scope:
@@ -237,6 +241,11 @@ class BenchPower(unittest.TestCase):
         for args in (("cycle", "--until-up", "--until-started"), ("cycle", "--until-up", "--to-stock"),
                      ("off", "--until-up"), ("status", "--until-up")):
             rc, out, calls = self.run_tool(*args, power="mcu")
+            self.assertEqual((rc, calls), (2, []), f"{args}: {out}")
+        # the same with an outlet, where off exists; --force only where a cut follows, --timeout only with a wait
+        for args in (("off", "--until-up"), ("status", "--force"), ("on", "--force"), ("cycle", "--timeout", "60"),
+                     ("off", "--timeout", "60")):
+            rc, out, calls = self.run_tool(*args, power=f"cmd:{self.dir / 'outlet'}")
             self.assertEqual((rc, calls), (2, []), f"{args}: {out}")
         # --wait is the off time of a cycle, at most 300 s; --to-stock only where a cut follows
         for args in (("off", "--wait", "5"), ("on", "--wait", "5"), ("status", "--wait", "5"),
@@ -336,6 +345,22 @@ class BenchPower(unittest.TestCase):
         rc, out, _ = self.run_tool("on", "--until-up", power=f"cmd:{self.dir / 'outlet'}")
         self.assertEqual(rc, 2, "on --until-up is for a scope that is off: " + out)
 
+    def test_no_wait_without_the_boot_id_before(self):
+        # a wait tells the new start by its boot id: when it cannot be read before the cut, the old boot could pass for
+        # the new one, so nothing is cut
+        for power in ("mcu", f"cmd:{self.dir / 'outlet'}"):
+            for wait in ("--until-up", "--until-started"):
+                rc, out, calls = self.run_tool("cycle", "--wait", "0", wait, power=power, FIRSTID="fail") \
+                    if power != "mcu" else self.run_tool("cycle", wait, power=power, FIRSTID="fail")
+                self.assertEqual((rc, calls), (2, []), f"{power} {wait}: {out}")
+                self.assertIn("boot id", out)
+
+    def test_until_up_shows_a_rollback(self):
+        # a start on which oos-update already rolled back is no good start, also before the watcher's verdict
+        rc, out, _ = self.run_tool("cycle", "--until-up", power="mcu", VERDICT="rolledback")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("rolled back", out)
+
     def test_a_restart_not_known_to_be_sent(self):
         # the session ended after `closed` and before `sent`: the tool does not know whether the frame went. Without a
         # wait it says how to tell, with the boot id from before; with one, the boot id of the wait settles it
@@ -344,6 +369,9 @@ class BenchPower(unittest.TestCase):
         self.assertIn("not known whether the restart was sent", out)
         self.assertIn("boot id was old", out)
         self.assertIn("/proc/sys/kernel/random/boot_id", out)
+        rc, out, calls = self.run_tool("cycle", power="mcu", MCU="closedonly", FIRSTID="fail")
+        self.assertEqual((rc, calls), (2, []), out)
+        self.assertIn("/proc/uptime", out, "no boot id from before: the uptime tells")
         rc, out, calls = self.run_tool("cycle", "--until-up", power="mcu", MCU="closedcut")
         self.assertEqual((rc, calls), (0, ["restart"]), "the power went: the wait finds the new start: " + out)
         self.assertIn("not known yet", out)
@@ -351,6 +379,7 @@ class BenchPower(unittest.TestCase):
         rc, out, calls = self.run_tool("cycle", "--until-started", "--timeout", "4", power="mcu", MCU="closedonly")
         self.assertEqual((rc, calls), (1, []), "no restart: the old boot stays, the wait ends without a start: " + out)
         self.assertIn("still waiting for: down", out)
+        self.assertIn("read-only", out, "no restart: the card may not have been made writable again")
 
     def test_until_started_needs_a_verdict(self):
         # no answer, or no start-up line, after the watcher ended: the start is not known to be good
@@ -472,7 +501,8 @@ class BenchPower(unittest.TestCase):
                  for p in d.iterdir()}
         progs |= {f"/bin/{p.stem}" for p in (ROOT / "fpgad" / "src" / "bin").glob("*.rs")}  # oos-update, built
         cmds = dict((m.group(1), m.group(3)) for m in re.finditer(r"^(\w+_cmd)=([\"'])(.+)\2$", TOOL, re.M))
-        names = {"lock_cmd", "busy_cmd", "mcu_cmd", "next_cmd", "probe_cmd", "id_cmd", "verdict_cmd"}
+        names = {"lock_cmd", "busy_cmd", "mcu_cmd", "next_cmd", "probe_cmd", "id_cmd", "verdict_cmd", "startup_cmd",
+                 "ready_cmd"}
         self.assertTrue(names <= set(cmds),
                         sorted(cmds))
         cmds["restart_sh"] = restart_script()
