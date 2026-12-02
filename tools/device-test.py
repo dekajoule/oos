@@ -2033,8 +2033,9 @@ MASK_MIN_SW = 10
 def hardware_mask_agrees_with_the_software_mask(s, o):
     """With `mask.hw = on` (system.conf, read at start; this test does not change it) the FPGA's mask unit gives the
     verdicts and the software test still runs on the records that reach the screen: a mask made from the generator's
-    square passes the clean signal and fails it shifted by half a division, in both, at 10k points from 20 us/div to
-    1 ms/div. Before the table skew (`mask.map` `skew`, 6.5 samples) 1 ms/div failed every clean frame in hardware."""
+    square passes the clean signal and fails it shifted by half a division either way, in both, at 10k points from
+    20 us/div to 1 ms/div. Before the table skew (`mask.map` `skew`, 6.5 samples) 1 ms/div failed every clean frame in
+    hardware."""
     d = mask_debug(s)
     if d.get("enabled") == "0":
         raise Skip("mask.hw is off on this unit (set `mask.hw = on` in system.conf and restart oos-ui)")
@@ -2092,12 +2093,13 @@ def hardware_mask_agrees_with_the_software_mask(s, o):
             s.w(":MASK:CRE")
             s.settle(n=3, extra=0.5)
             wait = max(3.0, 200 * tdiv)
-            for shift in (0.0, MASK_SHIFT_DIV):
+            # clean, then the delay half a division later and earlier
+            for shift in (0.0, MASK_SHIFT_DIV, -MASK_SHIFT_DIV):
                 s.w(f":TIM:OFFS {shift * tdiv}")
                 s.settle(n=3, extra=0.3)
                 hw, sw = counts(wait)
                 rates = (hw[1] / hw[0], sw[1] / sw[0])
-                seen.append(f"{tdiv * 1e6:g}us{'+' if shift else ''} hw {hw[1]}/{hw[0]} sw {sw[1]}/{sw[0]}")
+                seen.append(f"{tdiv * 1e6:g}us{shift:+g}div hw {hw[1]}/{hw[0]} sw {sw[1]}/{sw[0]}")
                 ok = all(r <= MASK_TOL for r in rates) if shift == 0 else all(r >= 1 - MASK_TOL for r in rates)
                 if not ok:
                     bad.append(seen[-1])

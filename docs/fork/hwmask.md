@@ -200,8 +200,9 @@ Record the results here.
 
 Step 2 at 10k points runs without anybody at the scope: `tools/device-test.py --only mask` (the generator on CH1, a
 square of 1 kHz, 2 Vpp) makes the mask at 20, 100 and 200 µs/div and 1 ms/div and compares the unit's fail count with
-the software test's on the clean signal and with the delay half a division off, over at least 50 frames of the unit
-and 10 records of the software test. A drop of the unit's frame or reading count, or a reading missing, fails it: a
+the software test's on the clean signal (at most 2 % fail in both) and with the delay half a division later and half a
+division earlier (at least 98 % fail in both, each), over at least 50 frames of the unit and 10 records of the software
+test. A drop of the unit's frame or reading count, or a reading missing, fails it: a
 stall whose block lapsed restarts the unit with cleared counters. It skips itself where `mask.hw` is off.
 
 ## On the DHO924S (2026-11-16)
