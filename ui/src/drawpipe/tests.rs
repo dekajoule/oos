@@ -1227,8 +1227,9 @@ fn an_identity_change_discards_deposits_with_the_same_geometry() {
     assert!(ph.map.iter().flatten().all(|&v| v == 0));
 }
 
-// Break it catches: a step that finds a batch not yet drawn not told apart from one without a batch (`busy` before
-// the merge, `Picture::Late`), or the latency started at a later batch than the oldest one in the merged picture.
+// Break it catches: `Pipe::busy` false while a fed batch is not yet drawn and handed on, or a merge of two batches
+// carrying a later feed time than its oldest batch's. How a step turns these into late or no batch is
+// `StepTake::picture`'s test (ui/src/ui/acquire.rs).
 #[test]
 fn a_merge_carries_when_its_oldest_batch_was_fed() {
     let (w, h) = (970, 448);
