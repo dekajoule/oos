@@ -68,6 +68,14 @@ case $wait in '' | *[!0-9]* | 0?*) stop "--wait takes whole seconds" ;; esac
 case $timeout in '' | *[!0-9]* | 0?*) stop "--timeout takes whole seconds" ;; esac
 [ $to_stock = 0 ] || [ $until_started = 0 ] ||
 	stop "--to-stock with --until-started: stock has no SSH, its start cannot be watched from here"
+# --wait is the off time of a cycle through an outlet: up to 300 s, ten times the default and more than any supply
+# needs to drain; it also bounds how long the scope keeps the lock when no cut happened (the wait and a minute)
+[ $wait_given = 0 ] || [ "$cmd" = cycle ] || stop "--wait goes with cycle: the time the outlet keeps the scope off"
+[ "$wait" -le 300 ] || stop "--wait takes 0 to 300 seconds"
+case $to_stock:$cmd in
+1:off | 1:cycle | 0:*) ;;
+*) stop "--to-stock goes with off or cycle, where a cut follows" ;;
+esac
 
 # scope COMMAND: COMMAND on the scope over SSH, strict about its host key, one connection of its own (no shared
 # master: the end of the session is what lets the lock go); `ct` seconds to connect. Its input is the caller's: the
