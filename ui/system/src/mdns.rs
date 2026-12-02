@@ -13,12 +13,15 @@
 //! - Probing (3 queries 250 ms apart) and announcing (2 answers 1 s apart) before the scope answers, after each change of
 //!   the name, the services or the interfaces. A name another host holds becomes `<name>-2`, `-3` ...; an instance
 //!   name `... (2)`. Goodbye (TTL 0) for what goes away, and for everything when switched off.
-//! - Its own thread: a blocking `poll` with a timeout of up to a second, the interfaces looked at every 2 s. No load on
-//!   the frame loop; the thread does not run while the switch is off.
+//! - Its own thread: a blocking `poll` for packets and control, with a timer of up to a second. Interfaces are checked
+//!   every 2 s. With the switch off, the thread waits for control without network sockets.
 //!
 //! The protocol is in `Responder` (no sockets: the tests drive it with packets and times); `Mdns` runs it on the network.
 
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 pub const PORT: u16 = 5353;
 pub const GROUP4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
@@ -142,15 +145,58 @@ fn set_status(s: Status) {
 
 mod net;
 
+trait Network {
+    fn join(&mut self, ifs: &[Iface]);
+    fn recv(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr, u32, bool)>;
+    fn send(&self, out: &Out, ifs: &[Iface]);
+    fn wait(&self, wake: &UnixStream, secs: f64);
+}
+
 /// What the frame loop tells the thread.
 enum Ctl {
     Set(Config),
     Stop,
 }
 
+struct Control {
+    tx: Sender<Ctl>,
+    wake: UnixStream,
+}
+
+impl Control {
+    fn send(&self, ctl: Ctl) {
+        if self.tx.send(ctl).is_err() {
+            return;
+        }
+        // Enqueue before signalling. A full stream already has a readable wake, so writes can coalesce.
+        // The worker can also close its end after taking Stop from the channel.
+        if let Err(e) = (&self.wake).write_all(&[1]) {
+            if !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::BrokenPipe) {
+                eprintln!("oos-ui: mDNS: control wake: {}", e);
+            }
+        }
+    }
+}
+
+fn drain_wake(mut wake: &UnixStream) {
+    let mut buf = [0; 256];
+    loop {
+        match wake.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => {
+                eprintln!("oos-ui: mDNS: drain control wake: {}", e);
+                break;
+            }
+        }
+    }
+}
+
 /// The responder on the network, in its own thread (started when first switched on).
 pub struct Mdns {
-    tx: Option<std::sync::mpsc::Sender<Ctl>>,
+    control: Option<Control>,
     th: Option<std::thread::JoinHandle<()>>,
     /// interface names to use (a host test), else all but loopback
     only: Option<Vec<String>>,
@@ -158,37 +204,54 @@ pub struct Mdns {
 
 impl Mdns {
     pub fn new(only: Option<Vec<String>>) -> Mdns {
-        Mdns { tx: None, th: None, only }
+        Mdns { control: None, th: None, only }
     }
 
     /// The configuration to announce (on or off).
     pub fn set(&mut self, cfg: Config) {
-        if self.tx.is_none() {
+        if self.control.is_none() {
             if !cfg.on {
                 return;
             }
-            let (tx, rx) = std::sync::mpsc::channel();
             let only = self.only.clone();
-            match std::thread::Builder::new().name("mdns".into()).spawn(move || run(rx, only)) {
-                Ok(h) => {
-                    self.tx = Some(tx);
-                    self.th = Some(h);
-                }
-                Err(e) => {
-                    eprintln!("oos-ui: mDNS: no thread: {}", e);
-                    return;
-                }
-            }
+            self.start(move |rx, wake| {
+                let t0 = std::time::Instant::now();
+                run(rx, wake, || t0.elapsed().as_secs_f64(), net::Net::open, || net::interfaces(only.as_deref()));
+            });
         }
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(Ctl::Set(cfg));
+        if let Some(control) = &self.control {
+            control.send(Ctl::Set(cfg));
+        }
+    }
+
+    fn start(&mut self, worker: impl FnOnce(Receiver<Ctl>, UnixStream) + Send + 'static) {
+        let signal = || {
+            let (send, recv) = UnixStream::pair()?;
+            send.set_nonblocking(true)?;
+            recv.set_nonblocking(true)?;
+            Ok::<_, io::Error>((send, recv))
+        };
+        let (send, recv) = match signal() {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("oos-ui: mDNS: no control socket: {}", e);
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new().name("mdns".into()).spawn(move || worker(rx, recv)) {
+            Ok(h) => {
+                self.control = Some(Control { tx, wake: send });
+                self.th = Some(h);
+            }
+            Err(e) => eprintln!("oos-ui: mDNS: no thread: {}", e),
         }
     }
 
     /// Goodbyes and the end of the thread (at the end of oos-ui).
     pub fn stop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Ctl::Stop);
+        if let Some(control) = self.control.take() {
+            control.send(Ctl::Stop);
         }
         if let Some(h) = self.th.take() {
             let _ = h.join();
@@ -197,14 +260,17 @@ impl Mdns {
 }
 
 /// The thread: sockets while on, a blocking wait between packets and timers.
-fn run(rx: std::sync::mpsc::Receiver<Ctl>, only: Option<Vec<String>>) {
-    use std::sync::mpsc::TryRecvError;
-    let t0 = std::time::Instant::now();
-    let now = || t0.elapsed().as_secs_f64();
+fn run<N: Network>(
+    rx: Receiver<Ctl>,
+    wake: UnixStream,
+    now: impl Fn() -> f64,
+    mut open: impl FnMut() -> io::Result<N>,
+    interfaces: impl Fn() -> Vec<Iface>,
+) {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
         ^ std::process::id() as u64;
     let mut r = Responder::new(seed);
-    let mut sock: Option<net::Net> = None;
+    let mut sock: Option<N> = None;
     let mut ifs: Vec<Iface> = Vec::new();
     let mut if_t = f64::NEG_INFINITY;
     let mut buf = vec![0u8; 9000];
@@ -214,7 +280,9 @@ fn run(rx: std::sync::mpsc::Receiver<Ctl>, only: Option<Vec<String>>) {
         }
     };
     loop {
-        // the frame loop's wishes: without sockets the thread sleeps until the next one
+        // Drain before reading the queue, including after time spent in the inactive channel wait.
+        // Never poll after taking a message: a coalesced wake can cover more work already in the queue.
+        drain_wake(&wake);
         let msg = if sock.is_some() {
             match rx.try_recv() {
                 Ok(m) => Some(m),
@@ -224,11 +292,12 @@ fn run(rx: std::sync::mpsc::Receiver<Ctl>, only: Option<Vec<String>>) {
         } else {
             Some(rx.recv().unwrap_or(Ctl::Stop))
         };
+        let handled = msg.is_some();
         match msg {
             Some(Ctl::Set(c)) => {
                 let on = c.on;
                 if on && sock.is_none() {
-                    match net::Net::open() {
+                    match open() {
                         Ok(s) => {
                             sock = Some(s);
                             if_t = f64::NEG_INFINITY;
@@ -268,7 +337,7 @@ fn run(rx: std::sync::mpsc::Receiver<Ctl>, only: Option<Vec<String>>) {
         };
         if now() - if_t >= 2.0 {
             if_t = now();
-            let new = net::interfaces(only.as_deref());
+            let new = interfaces();
             if new != ifs {
                 s.join(&new);
                 // goodbyes for an old address go out on an interface that is still there, from its new address
@@ -288,9 +357,11 @@ fn run(rx: std::sync::mpsc::Receiver<Ctl>, only: Option<Vec<String>>) {
         }
         flush(&mut r);
         set_status(Status { state: r.state(), name: r.host_label() });
-        let t = now();
-        let wake = r.next_wake().map_or(1.0, |w| w - t).min(if_t + 2.0 - t).clamp(0.0, 1.0);
-        s.wait(wake);
+        if !handled {
+            let t = now();
+            let secs = r.next_wake().map_or(1.0, |w| w - t).min(if_t + 2.0 - t).clamp(0.0, 1.0);
+            s.wait(&wake, secs);
+        }
     }
 }
 
@@ -870,6 +941,147 @@ mod tests {
         let total: usize = pkts.iter().map(|o| parse(&o.pkt).unwrap().an.len()).sum();
         assert_eq!(total, 2 * r.records(&eth([192, 168, 1, 20])).len());
         assert!(pkts.iter().all(|o| o.pkt.len() <= MAX_PKT + 300));
+    }
+
+    #[test]
+    fn idle_control_wakes_the_worker_and_stop_joins_after_socket_release() {
+        use std::cell::Cell;
+        use std::os::fd::AsRawFd;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        const GUARD: Duration = Duration::from_secs(60);
+
+        struct Socket {
+            id: u32,
+            time: Rc<Cell<f64>>,
+            steps: Cell<u32>,
+            idle: UnixStream,
+            waiting: Sender<(u32, Sender<()>)>,
+            dropped: Sender<u32>,
+            sent: Sender<(u32, Vec<u8>)>,
+        }
+
+        impl Network for Socket {
+            fn join(&mut self, _: &[Iface]) {}
+            fn recv(&self, _: &mut [u8]) -> Option<(usize, SocketAddr, u32, bool)> {
+                None
+            }
+            fn send(&self, out: &Out, _: &[Iface]) {
+                let _ = self.sent.send((self.id, out.pkt.clone()));
+            }
+            fn wait(&self, wake: &UnixStream, secs: f64) {
+                let steps = self.steps.get();
+                if steps < 5 {
+                    self.steps.set(steps + 1);
+                    self.time.set(self.time.get() + 1.0);
+                    return;
+                }
+                assert!(secs > 0.0 && secs <= 1.0);
+                let (release, gate) = mpsc::channel();
+                self.waiting.send((self.id, release)).unwrap();
+                gate.recv_timeout(GUARD).unwrap();
+                net::wait(wake, [self.idle.as_raw_fd(), -1], -1);
+            }
+        }
+
+        impl Drop for Socket {
+            fn drop(&mut self) {
+                let _ = self.dropped.send(self.id);
+            }
+        }
+
+        let start = || {
+            let (idle, rescue) = UnixStream::pair().unwrap();
+            let (waiting, waits) = mpsc::channel();
+            let (dropped, drops) = mpsc::channel();
+            let (sent, packets) = mpsc::channel();
+            let mut mdns = Mdns::new(None);
+            mdns.start(move |rx, wake| {
+                let time = Rc::new(Cell::new(0.0));
+                let mut id = 0;
+                run(
+                    rx,
+                    wake,
+                    || time.get(),
+                    || {
+                        id += 1;
+                        Ok(Socket {
+                            id,
+                            time: time.clone(),
+                            steps: Cell::new(0),
+                            idle: idle.try_clone()?,
+                            waiting: waiting.clone(),
+                            dropped: dropped.clone(),
+                            sent: sent.clone(),
+                        })
+                    },
+                    || vec![eth([192, 0, 2, 1])],
+                );
+            });
+            mdns.set(cfg());
+            (mdns, rescue, waits, drops, packets)
+        };
+
+        let (mdns, rescue, waits, drops, packets) = start();
+        let (id, release) = waits.recv_timeout(GUARD).expect("worker did not reach idle poll");
+        assert_eq!(id, 1);
+        assert_eq!(status().state, State::Running);
+        assert_eq!(drops.try_recv(), Err(TryRecvError::Empty));
+        release.send(()).unwrap();
+        let (returned, joined) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            let mut mdns = mdns;
+            mdns.stop();
+            returned.send(()).unwrap();
+        });
+        let result = joined.recv_timeout(GUARD);
+        // Closing the peer also unblocks an idle poll when the assertion fails.
+        drop(rescue);
+        if result.is_ok() || joined.recv_timeout(GUARD).is_ok() {
+            closer.join().unwrap();
+        }
+        result.expect("Stop did not wake the idle poll and join the worker");
+        assert_eq!(drops.try_recv(), Ok(1));
+        assert_eq!(status(), Status::default());
+        let goodbyes = |packets: &Receiver<(u32, Vec<u8>)>| {
+            packets
+                .try_iter()
+                .filter_map(|(id, bytes)| {
+                    let msg = parse(&bytes).unwrap();
+                    (msg.is_response() && !msg.an.is_empty() && msg.an.iter().all(|r| r.ttl == 0)).then_some(id)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(goodbyes(&packets), [1]);
+
+        let (mut mdns, _rescue, waits, drops, packets) = start();
+        let (_, release) = waits.recv_timeout(GUARD).expect("worker did not reach idle poll");
+        let off = Config { on: false, ..cfg() };
+        mdns.set(off.clone());
+        mdns.set(cfg());
+        mdns.set(off.clone());
+        let last = Config { name: "scope-final".into(), ..cfg() };
+        mdns.set(last.clone());
+        release.send(()).unwrap();
+        let (id, release) = waits.recv_timeout(GUARD).expect("ordered burst did not reach its last configuration");
+        assert_eq!(id, 3);
+        assert_eq!(drops.try_iter().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(status(), Status { state: State::Running, name: last.name });
+        assert_eq!(goodbyes(&packets), [1]);
+
+        mdns.set(off);
+        release.send(()).unwrap();
+        assert_eq!(drops.recv_timeout(GUARD), Ok(3));
+        assert_eq!(goodbyes(&packets), [3]);
+        let (returned, joined) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            mdns.stop();
+            returned.send(()).unwrap();
+        });
+        joined.recv_timeout(GUARD).expect("inactive worker did not join");
+        closer.join().unwrap();
+        assert_eq!(status(), Status::default());
     }
 
     /// On a host: the responder on the interfaces in OOS_MDNS_IF (default lo0, or lo on Linux) with a test name, asked
