@@ -7,18 +7,26 @@
 #
 #   tools/bench-power.sh status                 whether the outlet is on (mcu: whether the scope answers)
 #   tools/bench-power.sh on | off               switch it (not with mcu)
-#   tools/bench-power.sh cycle [--wait S]       off, S seconds (default 30, the wait wiki/Troubleshooting.md asks of
-#                                               a power cycle), on; mcu: the scope's own Restart (no --wait: the MCU
-#                                               sets the off time)
-#   ... off | cycle --to-stock                   cut also when the next power-on boots stock (one-shot mode, or a
-#                                               start not confirmed); without it the tool refuses then, because
-#                                               stock has no SSH and the scope could not be reached from here again
+#   tools/bench-power.sh cycle [--wait S]       off, S seconds (0 to 300, default 30, the wait
+#                                               wiki/Troubleshooting.md asks of a power cycle), on; mcu: the scope's
+#                                               own Restart (no --wait: the MCU sets the off time)
+#   ... off | cycle --to-stock                   cut also when the next power-on is not known to boot OOS (one-shot
+#                                               mode, or a start not confirmed); without it the tool refuses then,
+#                                               because stock has no SSH and the scope could not be reached again
 #   ... on | cycle --until-started [--timeout S]
-#                                               then wait until the scope has started and its start-up check has
-#                                               ended (down, up with a new boot id, done), print what oos-update and
-#                                               the start-up said, and judge it: exit 0 for a good start, 3 for a
-#                                               failed one (a trial rolled back, a start not clean, the start-up
-#                                               aborted), 1 when S seconds (default 240) run out
+#                                               then wait until the scope has started and its start-up watcher has
+#                                               judged it (down, up with a new boot id, done: about 30 s after the
+#                                               power-on), print what oos-update and the start-up said, and judge
+#                                               it: exit 0 for a good start; 3 for one that was not good (a trial
+#                                               rolled back, a start not clean, the start-up aborted) or that could
+#                                               not be judged (no answer, no start-up line); 1 when S seconds
+#                                               (default 240) run out, naming the stage, also a watcher never seen
+#   ... on | cycle --until-up [--timeout S]     the same, but end once the scope can be used (ready: the start-up
+#                                               list says end and oos-ui runs, about 13 s earlier), before the
+#                                               watcher's verdict: for everyday restarts, not for trial starts
+#
+# Exit codes: 0 done; 1 the wait's time ran out; 2 refused or wrong use (nothing switched, or what is known said);
+# 3 a start that was not good or could not be judged.
 #
 # Before `off` and `cycle` it takes the scope's update lock over SSH (OOS_SCOPE, the same key and port as
 # tools/device-deploy.sh) and holds it while it cuts the power, so no update can begin to write; it refuses when an
@@ -402,7 +410,7 @@ cycle)
 	fi
 	;;
 *) stop "usage: bench-power.sh status | on | off | cycle [--wait S] [--force] [--to-stock]" \
-	"[--until-started [--timeout S]]" ;;
+	"[--until-started | --until-up [--timeout S]]" ;;
 esac
 release
 [ $watch = 0 ] || started "$old"

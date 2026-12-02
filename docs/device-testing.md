@@ -72,7 +72,11 @@ done and what `oos-update` and the start-up said, and judges the start: exit 3 f
 back, a start that was not clean or a start-up that aborted, so a run on the restored older build is not taken for
 the new one; `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle
 --until-started` took 38 s, down at once, up after 8 s, done after 29 s; a trial start made with the same restart by
-hand (the dialog through the web page) was confirmed.
+hand (the dialog through the web page) was confirmed. The watcher confirms a start once oos-ui has run stably for
+20 s, so the traces are on the screen some 13 s before `done`. For an everyday restart `--until-up` ends there: at
+`ready`, when the start-up list says `end` and oos-ui runs; it prints the start-up's line (exit 3 for `abort`) and
+does not wait for the watcher's verdict, so it is not for trial starts. `--wait` (an outlet's off time) goes only
+with `cycle` and takes 0 to 300 s.
 
 What the tool says when it cannot be sure (host-tested with stand-ins; on the unit, 2026-12-01, the restart and the
 next-boot check, and that a session that drops cannot stop the restart script half-way):
@@ -80,10 +84,13 @@ next-boot check, and that a session that drops cannot stop the restart script ha
 - Every cut also needs the next power-on to be known to boot OOS (`oos-update status` on the scope). In one-shot
   mode, the default, or after a start that was not confirmed, it boots stock, which has no SSH; a card that cannot be
   read says nothing either. Then the tool refuses ("the next power-on is not known to boot OOS"). `--to-stock` cuts
-  anyway; the update lock and a running `oos-update` still refuse, and `--until-started` cannot go with it.
+  anyway; the update lock and a running `oos-update` still refuse, and neither wait for the start can go with it.
 - With `mcu`, a session that ends after the card was closed but before the scope said the frame was written gives
   "not known whether the restart was sent". The scope finishes by itself, either the restart or the card writable
-  again after 3 s; `status` or `--until-started` tells which. A frame that could not be written to the port, and a
+  again after 3 s; the same happens to a good restart when the cut ends the session before the scope's answer
+  arrives. With `--until-started` or `--until-up` the tool goes on into the wait, and the boot id tells which (no new
+  start: the time runs out at `down`); without one it names the boot id from before, to compare with
+  `/proc/sys/kernel/random/boot_id` on the scope. A frame that could not be written to the port, and a
   card that cannot be made writable again, are named (`/oos` then stays read-only until the next start).
 - `--until-started` counts a start as done only when it saw the start-up watcher run and end, and only with an
   answer that holds the start-up's line; without one, exit 3, "the start could not be judged".
