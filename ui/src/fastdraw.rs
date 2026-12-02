@@ -870,6 +870,102 @@ pub mod whole {
     mod tests {
         use super::*;
 
+        // Break it catches: the renderer and the portable column pass disagree on the bounds of any column.
+        #[test]
+        fn code_spans_match_the_portable_reference() {
+            fn volts(code: u16, (scale, offset): (f32, f32)) -> f32 {
+                (f32::from(code) - 32768.0) * scale - offset
+            }
+
+            // Word kernels cover all four strides. The byte adapter supports 2-, 4- and 8-byte groups.
+            for stride in 1..=4 {
+                for groups in [0, 1, 7, 8, 9, 17, 65] {
+                    let words: Vec<u16> = (0..groups * stride)
+                        .map(|i| match i % 11 {
+                            0 => 0,
+                            1 => u16::MAX,
+                            _ => (i as u16).wrapping_mul(12347),
+                        })
+                        .collect();
+                    let bytes: Vec<u8> = words.iter().flat_map(|code| code.to_le_bytes()).collect();
+                    for tail in 0..stride {
+                        let len = words.len().saturating_sub(tail);
+                        for lane in 0..stride {
+                            for view in [Some(&words[..len]), None] {
+                                if view.is_none() && stride == 3 {
+                                    continue;
+                                }
+                                let codes = Codes {
+                                    bytes: &bytes[..2 * len],
+                                    words: view,
+                                    stride,
+                                    word: lane,
+                                    n: len.saturating_sub(lane).div_ceil(stride),
+                                    affine: (1.0 / 8192.0, 0.125),
+                                    volt: volts,
+                                };
+                                compare_code_spans(codes, &words[..len]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn compare_code_spans(mut codes: Codes<'_>, words: &[u16]) {
+            use oos_dsp::columns;
+
+            let reference = columns::Codes { words, stride: codes.stride, lane: codes.word };
+            let mut portable = columns::Spans::default();
+            for (w, h, x_per_sample, ti, x0, y_per_volt, y0) in [
+                (0, 24, 0.375, 0.25, 0.0, 3.0, 11.5),
+                (1, 24, 0.375, 2.25, -0.5, 9.0, 11.5),
+                (9, 24, 0.125, 0.0, 1.0, 1.0, 11.5),
+                (9, 24, 0.0625, 0.0, 1.0, 1.0, 11.5),
+                (7, 24, 0.375, 2.25, -0.5, 9.0, 11.5),
+                (8, 24, 1.0, 0.0, 0.0, -3.0, 11.5),
+                (9, 24, 1.0, 0.0, 0.0, -3.0, 11.5),
+                (63, 24, 1.0, 0.0, 0.0, 1.0, 11.5),
+                (64, 24, 1.0, 0.0, 0.0, 1.0, 11.5),
+                (65, 24, 1.0, 0.0, 0.0, 1.0, 11.5),
+                (970, 24, 2.625, 0.375, 3.125, -3.0, 11.5),
+                (17, 24, 0.5, 0.0, 21.0, 3.0, 11.5),  // Entirely off the right edge.
+                (17, 24, 0.5, 0.0, -40.0, 3.0, 11.5), // Entirely off the left edge.
+                (17, 24, 0.5, 0.0, 3.0, 1.0, -8.0),   // All reached columns clipped out.
+                (17, 24, 0.5, 0.0, 3.0, 1.0, 32.0),
+                (17, 32768, 0.5, 0.0, 3.0, 1.0, 32767.5),
+            ] {
+                let map = Map { ti, x_per_sample, x0, y_per_volt, y0 };
+                let projection = columns::Projection { ti, x_per_sample, x0, y_per_volt, y0 };
+                for scale in [1.0 / 8192.0, -1.0 / 8192.0] {
+                    codes.affine.0 = scale;
+                    let volts = |code| (codes.volt)(code, codes.affine);
+                    assert!(columns::column_spans(reference, projection, w, h, volts, &mut portable));
+
+                    // Pre-fill with a distinct marker to see which columns were written even when spans returns None.
+                    let untouched = (0, -1);
+                    let mut rendered = Spans { lo: vec![untouched.0; w], hi: vec![untouched.1; w] };
+                    let result = spans(&codes, &map, w, h, &mut rendered);
+                    let first = portable.first_column();
+                    let end = first + portable.rows().len();
+                    let mut expected = vec![untouched; w];
+                    expected[first..end].copy_from_slice(portable.rows());
+                    let actual: Vec<_> = rendered.lo.into_iter().zip(rendered.hi).collect();
+                    let layout = if codes.words.is_some() { "words" } else { "bytes" };
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "{layout}, len={}, stride={}, lane={}, size={w}x{h}, map={map:?}, scale={scale}",
+                        words.len(),
+                        codes.stride,
+                        codes.word
+                    );
+                    let visible = portable.rows().iter().any(|&(lo, hi)| lo <= hi);
+                    assert_eq!(result.map(|(c0, c1, ..)| c0..c1), visible.then_some(first..end));
+                }
+            }
+        }
+
         /// Signals for the deposit equality: sine, noisy square, noise, a ramp, clipped beyond the map, NaN gaps, flat.
         fn signals(n: usize) -> Vec<Vec<f32>> {
             let mut x = 12345u32;

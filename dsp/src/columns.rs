@@ -5,8 +5,9 @@
 //! Today `ui/src/drawpipe.rs::draw_frame_codes` calls `fastdraw::deposit_codes` to compute and deposit those spans.
 //! The standalone scalar reference pins the bounds before the shared column sweep combines work over the same ranges.
 //! Once the pipeline can supply those ranges, runtime integration will replace the duplicated span computation.
-//! At that point compare every column bound and the entire deposit map through `draw_frame_codes` on identical
-//! fixtures before deleting the UI computation, then run `tools/compare-base.sh`.
+//! The test in `fastdraw::whole::tests` compares every column bound against the renderer on identical finite inputs.
+//! At integration, also compare the entire deposit map through `draw_frame_codes` before deleting the UI
+//! computation, then run `tools/compare-base.sh`.
 //!
 //! The input occupies two bytes per word (`2 * stride` per complete group). The pass reads two bytes per visible
 //! lane sample plus two for the preceding sample of each nonempty column that has one. Each nonempty column
@@ -62,8 +63,10 @@ const EMPTY: (i16, i16) = (i16::MAX, i16::MIN);
 /// Compute spans using a finite, monotone `volts` mapping over the codes, in either direction.
 /// A partial final group counts if it contains the selected lane. Reached columns with no visible rows get
 /// the empty pair. Empty input, zero width and horizontally off-screen records succeed with empty output.
-/// Invalid lanes or projections, heights outside 1..=32768, nonfinite voltages encountered during conversion,
-/// and inability to reserve output storage return false and clear the output.
+/// Invalid lanes or projections and inability to reserve output storage return false and clear the output.
+/// The reference deliberately rejects non-finite projections or converted voltages for the whole record.
+/// The renderer can skip non-finite joins, leave columns with NaN extrema empty or clip infinities.
+/// The reference also rejects heights outside 1..=32,768 so every zero-based row fits in an `i16`.
 pub fn column_spans(
     codes: Codes<'_>,
     m: Projection,
