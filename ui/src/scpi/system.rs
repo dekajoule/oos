@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! `:SYSTem`: the error queue (`ERRor?`), `STATe?`, `GRAPhics`, `PIPeline` (kept for scripts: Batch is the only draw
-//! path) and `PIPeline:STAGes?` (the stage clocks), `AOUTput`, `LOG`, `SET` and `GET`, and the fork's
+//! path), `PIPeline:STAGes?` (the stage clocks) and `PIPeline:COUNt?` (the frame counters), `AOUTput`, `LOG`, `SET` and `GET`, and the fork's
 //! `:SYSTem:DEBug:...` nodes with the raw state of the FPGA units and the error budget of the ADC cores. A new command
 //! goes into `system_cmd` here (a debug node into `system_debug_cmd`), with its line in docs/scpi.md and its query in
 //! ui/tests/scpi.txt (AGENTS.md).
@@ -28,6 +28,14 @@ impl Scpi {
         // the stage clocks of the pipeline with their tails (ADR 0088), experimental
         if nodes.len() == 3 && kw(nodes[1], "PIPeline") && kw(nodes[2], "STAGes") && query {
             return t(&crate::stages::answer());
+        }
+        // the frame counters of the pipeline, the dropped ones by cause (ADR 0088), experimental
+        if nodes.len() == 3 && kw(nodes[1], "PIPeline") && kw(nodes[2], "COUNt") && query {
+            let c = crate::board::pipe::counters();
+            let (acquired, used, dropped) = c.read();
+            let (named, unnamed) = c.by_cause();
+            let causes: Vec<String> = named.iter().map(u64::to_string).collect();
+            return t(&format!("{},{},{},{},{}", acquired, used, dropped, causes.join(","), unnamed));
         }
         // test access: any key of a setup file on the live settings (`:SYST:SET ch1.bw = 20M`), its value, the state
         if nodes.len() == 2 {

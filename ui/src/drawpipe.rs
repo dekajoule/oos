@@ -25,7 +25,7 @@
 //! The acquisition thread reaches the workers through what the board declares (`board::pipe`: `Workers`, `Feed`,
 //! `Counters`, ADR 0074); `set_enabled` registers them there.
 
-use crate::board::pipe::{counters, CodeLayout, CodesInto, Counters, DecodeInto, RawBatch};
+use crate::board::pipe::{counters, Cause, CodeLayout, CodesInto, Counters, DecodeInto, RawBatch};
 use crate::board::{lock, Frame};
 use crate::fastdraw::EdgeSeek;
 use crate::model::*;
@@ -366,7 +366,7 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         let left = self.frames.saturating_sub(self.next.load(Ordering::Relaxed));
-        Counters::add(&self.counters.dropped, left as u64);
+        self.counters.exclude(Cause::Unclaimed, left as u64);
         self.live.fetch_sub(1, Ordering::Release);
     }
 }
@@ -759,7 +759,7 @@ impl Pipe {
         let Some((r, lease)) = b.claim(1) else { return true };
         let (v, stamp) = self.view_now();
         match v.filter(|_| b.stamp >= stamp) {
-            None => Counters::add(&self.counters.dropped, r.len() as u64),
+            None => self.counters.exclude(Cause::ObsoleteView, r.len() as u64),
             Some(v) => {
                 if h.acc.as_ref().is_some_and(|a| a.gen != v.gen) {
                     self.help_done(h);
@@ -787,7 +787,7 @@ impl Pipe {
         let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
         let mut runs = std::mem::take(&mut Mail::lock(&self.mail).avg);
         let old: u64 = runs.iter().filter(|r| Some(r.gen) != gen).map(|r| r.frames as u64).sum();
-        Counters::add(&self.counters.dropped, old);
+        self.counters.exclude(Cause::ObsoleteView, old);
         runs.retain(|r| Some(r.gen) == gen);
         runs.sort_by_key(|r| r.seq);
         runs
@@ -855,7 +855,7 @@ impl Pipe {
             got.triggered += a.triggered;
             crate::framestats::add_folds(&mut got.folds, &a.folds);
         } else {
-            Counters::add(&self.counters.dropped, a.frames);
+            self.counters.exclude(Cause::ObsoleteView, a.frames);
         }
         // back to the drawers, which clear it
         Mail::lock(&self.mail).keep(a);
@@ -884,7 +884,7 @@ fn take_set(mail: &Mutex<Mail>, id: usize, spare: &mut Option<Acc>, v: &View, co
     match mb.parked[id].take() {
         Some(a) if a.gen == v.gen && a.dims() == v.dims() => return a,
         Some(old) => {
-            Counters::add(&counters.dropped, old.frames);
+            counters.exclude(Cause::ObsoleteView, old.frames);
             mb.keep(old);
         }
         None => {}
@@ -1018,7 +1018,7 @@ fn publish(mail: &Mutex<Mail>, mut a: Acc, counters: &Counters) -> Option<Acc> {
                         o => (a, o),
                     };
                     if let Some(old) = old {
-                        Counters::add(&counters.dropped, old.frames);
+                        counters.exclude(Cause::ObsoleteView, old.frames);
                         mb.keep(old);
                     }
                     mb.full = Some(keep);
@@ -1044,7 +1044,7 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
         let Some(v) = v.filter(|_| b.stamp >= stamp) else {
             // older settings or no fast path: the frames are dropped (counted when the batch goes)
             while let Some((r, _)) = b.claim(b.frames.max(1)) {
-                Counters::add(&b.counters.dropped, r.len() as u64);
+                b.counters.exclude(Cause::ObsoleteView, r.len() as u64);
             }
             continue;
         };

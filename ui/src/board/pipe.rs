@@ -32,12 +32,36 @@ pub type VoltsFn = fn(&[u8], usize, usize, usize, usize, (f32, f32), &mut Vec<f3
 /// with a header).
 pub type CodesInto = Arc<dyn Fn(&[u8], &mut Frame) -> Option<CodeLayout> + Send + Sync>;
 
-/// Frames acquired, used (drawn into the picture) and dropped, since the start.
+/// Why a frame that was read was not drawn (ADR 0088 decision 7): each frame `dropped` counts is counted under one cause
+/// too, by the place that leaves it out (`Counters::exclude`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// the batch was read while no deposit workers took batches (another source, or before the first view)
+    NoWorkers,
+    /// the screen takes fewer of a batch's frames (`Shared::take`): the older ones are left out unseen
+    NotTaken,
+    /// the queue to the screen was full: its oldest frame made room
+    QueueFull,
+    /// drawn, or to be drawn, under settings or a mapping the screen no longer shows
+    ObsoleteView,
+    /// left in a batch that ended before a worker claimed them
+    Unclaimed,
+}
+
+impl Cause {
+    pub const ALL: [Cause; 5] =
+        [Cause::NoWorkers, Cause::NotTaken, Cause::QueueFull, Cause::ObsoleteView, Cause::Unclaimed];
+}
+
+/// Frames acquired, used (drawn into the picture) and dropped, since the start; the dropped ones also by cause.
 #[derive(Default)]
 pub struct Counters {
     pub acquired: AtomicU64,
     pub used: AtomicU64,
+    /// every frame left out, named or not (`:SYSTem:STATe?` keeps it as it is, ADR 0088 decision 8)
     pub dropped: AtomicU64,
+    /// the frames of `dropped` by cause, in the order of `Cause::ALL`
+    pub causes: [AtomicU64; Cause::ALL.len()],
     /// frames whose cheap measurements went into the statistics (framestats.rs)
     pub measured: AtomicU64,
     /// C2H reads of the live loop the FPGA did not finish (`hw::dmafault`)
@@ -53,6 +77,17 @@ pub fn counters() -> &'static Counters {
 impl Counters {
     pub fn add(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
+    }
+    /// `n` frames left out for `cause`: counted as dropped and under their cause.
+    pub fn exclude(&self, cause: Cause, n: u64) {
+        Counters::add(&self.dropped, n);
+        Counters::add(&self.causes[cause as usize], n);
+    }
+    /// The dropped frames by cause (`Cause::ALL`'s order), and those dropped without one.
+    pub fn by_cause(&self) -> ([u64; Cause::ALL.len()], u64) {
+        let named: [u64; Cause::ALL.len()] = std::array::from_fn(|i| self.causes[i].load(Ordering::Relaxed));
+        let unnamed = self.dropped.load(Ordering::Relaxed).saturating_sub(named.iter().sum());
+        (named, unnamed)
     }
     /// (acquired, used, dropped)
     pub fn read(&self) -> (u64, u64, u64) {
@@ -153,5 +188,20 @@ pub struct StandIn(Option<&'static dyn Workers>);
 impl Drop for StandIn {
     fn drop(&mut self) {
         STAND_IN.with(|s| s.set(self.0));
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+
+    #[test]
+    fn a_drop_without_a_cause_shows_as_unnamed() {
+        let c = Counters::default();
+        c.exclude(Cause::ObsoleteView, 4);
+        c.exclude(Cause::NoWorkers, 1);
+        Counters::add(&c.dropped, 2);
+        assert_eq!(c.by_cause(), ([1, 0, 0, 4, 0], 2));
+        assert_eq!(c.read(), (0, 0, 7));
     }
 }

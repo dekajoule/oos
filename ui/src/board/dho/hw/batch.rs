@@ -186,7 +186,7 @@ impl BatchRun {
                         codes: Some(codes),
                     });
                 }
-                None => crate::board::pipe::Counters::add(&crate::board::pipe::counters().dropped, avail as u64 - 1),
+                None => crate::board::pipe::counters().exclude(crate::board::pipe::Cause::NoWorkers, avail as u64 - 1),
             }
             // two frames: the newest is frame 1
             if avail == 2 && f1_off {
@@ -225,7 +225,7 @@ impl BatchRun {
         if count > 0 {
             *last_batch = Some((b.clone(), p, count - 1));
         }
-        queue(out, frames, count, skip);
+        queue(out, frames, count, skip, crate::board::pipe::counters());
     }
 
     /// The reads of a batch before anything arms the FPGA again: the LA words of the same record, and the newest frame
@@ -494,26 +494,29 @@ fn unit_readings<B: Bus>(
     }
 }
 
-/// The frames of a batch to the queue of the UI: the pipeline's counters take the `skip` frames left out and the oldest
-/// of a full queue; the newest frame stays whatever its size.
-fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, skip: usize) {
+/// The frames of a batch to the queue of the UI: the pipeline's counters `c` take the `skip` frames left out and the
+/// oldest of a full queue, each under its cause; the newest frame stays whatever its size.
+fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, skip: usize, c: &crate::board::pipe::Counters) {
     let mut g = lock(out);
     // the pipeline's counters take every frame read that is neither queued nor lent to the workers:
     // the ones left out above, the ones the screen does not take, the oldest of a full queue
-    let dropped_before = g.dropped;
+    use crate::board::pipe::Cause;
     g.decoded += count as u64;
     g.dropped += skip as u64;
+    c.exclude(Cause::NotTaken, skip as u64);
     g.queue.extend(frames);
     let size = |f: &Frame| f.ch.iter().map(Vec::len).sum::<usize>();
     let mut held: usize = g.queue.iter().map(size).sum();
     // the newest frame stays whatever its size
+    let mut full = 0;
     while g.queue.len() > 1 && (g.queue.len() > QUEUE_MAX || held > QUEUE_SAMPLES) {
         if let Some(f) = g.queue.pop_front() {
             held -= size(&f);
         }
-        g.dropped += 1;
+        full += 1;
     }
-    crate::board::pipe::Counters::add(&crate::board::pipe::counters().dropped, g.dropped - dropped_before);
+    g.dropped += full;
+    c.exclude(Cause::QueueFull, full);
     if let Some(f) = g.queue.back() {
         g.frame = f.clone();
     }
@@ -557,4 +560,28 @@ fn average<B: Bus>(
         }
         a
     })
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use crate::board::pipe::{Cause, Counters};
+
+    /// Every frame the queue leaves out is counted under its cause: the ones the screen does not take, and the oldest
+    /// of a full queue (ADR 0088 decision 7).
+    #[test]
+    fn frames_the_queue_leaves_out_are_counted_by_cause() {
+        let out: crate::board::HwShared = Default::default();
+        let c = Counters::default();
+        let frames = |n: usize| (0..n).map(|_| Frame::default()).collect::<Vec<_>>();
+        queue(&out, frames(3), 5, 2, &c);
+        assert_eq!(c.by_cause(), ([0, 2, 0, 0, 0], 0));
+        queue(&out, frames(QUEUE_MAX), QUEUE_MAX as u32, 0, &c);
+        // 3 + 256 queued, 256 kept: the 3 oldest made room
+        assert_eq!(lock(&out).queue.len(), QUEUE_MAX);
+        assert_eq!(c.by_cause(), ([0, 2, 3, 0, 0], 0));
+        assert_eq!((c.read().2, lock(&out).dropped), (5, 5));
+        // the order of the causes is the answer's (`Cause::ALL`)
+        assert_eq!(Cause::ALL[1..3], [Cause::NotTaken, Cause::QueueFull]);
+    }
 }

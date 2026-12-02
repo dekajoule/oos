@@ -574,6 +574,9 @@ fn stale_work_is_dropped_and_counted() {
     settle(&pipe);
     assert_eq!(merge(&mut ph), Merged::default());
     assert_eq!(c.read(), (0, 0, 10));
+    // every dropped frame is under its cause (ADR 0088 decision 7): here an obsolete view
+    let cause = |k: Cause| c.by_cause().0[k as usize];
+    assert_eq!((cause(Cause::ObsoleteView), c.by_cause().1), (10, 0));
     // drawn, then the mapping changes before the merge: dropped at the merge
     pipe.feed(Box::new(Bytes(bytes.clone())), fb, 10, 3, dec(&s, &p));
     settle(&pipe);
@@ -582,6 +585,7 @@ fn stale_work_is_dropped_and_counted() {
     assert_eq!(merge(&mut ph), Merged::default());
     assert!(ph.map.iter().all(|x| x.iter().all(|&y| y == 0)));
     assert_eq!(c.read(), (0, 0, 20));
+    assert_eq!(cause(Cause::ObsoleteView), 20);
     // a change the drawing does not depend on keeps the maps
     pipe.feed(Box::new(Bytes(bytes.clone())), fb, 10, 3, dec(&s, &p));
     settle(&pipe);
@@ -601,6 +605,7 @@ fn stale_work_is_dropped_and_counted() {
     pipe0.set_view(Some(&m), w, h);
     pipe0.feed(Box::new(Bytes(bytes.clone())), fb, 10, 3, dec(&s, &p));
     assert_eq!(c.read().2, 30);
+    assert_eq!((cause(Cause::Unclaimed), cause(Cause::ObsoleteView), c.by_cause().1), (10, 20, 0));
     // no view: the acquisition thread queues the frames itself
     pipe.set_view(None, 0, 0);
     assert!(!pipe.accepting());
