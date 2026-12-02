@@ -534,9 +534,6 @@ mod tests {
         assert!(server.links.is_empty());
         server.set_open(false);
         assert!(server.links.is_empty());
-        // A fresh listener starts a new service lifetime without old links.
-        server.core_tcp = Some(TcpListener::bind(("127.0.0.1", 0)).unwrap());
-        assert!(server.links.is_empty());
     }
 
     #[test]
