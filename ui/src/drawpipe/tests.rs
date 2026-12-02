@@ -1226,3 +1226,33 @@ fn an_identity_change_discards_deposits_with_the_same_geometry() {
     assert_eq!(pipe.merge(&mut ph, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0)), Merged::default());
     assert!(ph.map.iter().flatten().all(|&v| v == 0));
 }
+
+// Break it catches: a step that finds a batch not yet drawn not told apart from one without a batch (`busy` before
+// the merge, `Picture::Late`), or the latency started at a later batch than the oldest one in the merged picture.
+#[test]
+fn a_merge_carries_when_its_oldest_batch_was_fed() {
+    let (w, h) = (970, 448);
+    let m = model(1e-6, false, false);
+    let (bytes, fb, s, p) = batch(10, 12_512, false);
+    let pipe = Pipe::start(0, false, fresh());
+    pipe.set_view(Some(&m), w, h);
+    let mut ph = Phosphor::new(w, h);
+    let merge = |ph: &mut Phosphor| pipe.merge(ph, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0));
+    assert!(!pipe.busy());
+    let b1 = pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 0, 10, 0, dec(&s, &p), None);
+    let b2 = pipe.feed_codes(Box::new(Bytes(bytes)), fb, 0, 10, 0, dec(&s, &p), None);
+    assert!(b1.fed <= b2.fed);
+    // fed and not drawn: the step finds the workers busy and merges nothing (a late step)
+    assert!(pipe.busy());
+    assert_eq!(merge(&mut ph), Merged::default());
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    let first = b1.fed;
+    drop(b1);
+    drop(b2);
+    assert!(!pipe.busy());
+    let got = merge(&mut ph);
+    assert_eq!((got.frames, got.oldest), (20, Some(first)));
+    // nothing more: no batch, no latency
+    assert_eq!(merge(&mut ph), Merged::default());
+}

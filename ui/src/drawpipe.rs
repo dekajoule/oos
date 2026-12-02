@@ -36,6 +36,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 /// Trigger statistics of the fast path (`FastPath::edges`, `FastPath::off`).
 pub struct Stats<'a> {
@@ -373,6 +374,9 @@ pub(crate) struct Batch {
     stamp: u64,
     /// the number (`Frame::seq`) of frame 0 of the batch: the order of the Average's runs (`average::Run`)
     seq0: u64,
+    /// when it was handed to the workers, right after the acquisition thread counted it acquired: the start of its
+    /// latency (`stages::Pictures`)
+    fed: Instant,
     /// the first frame nobody has claimed; written under `lease`
     next: AtomicUsize,
     counters: &'static Counters,
@@ -487,13 +491,15 @@ struct Acc {
     triggered: u64,
     edges: [u64; 4],
     off: (f64, f64),
+    /// when the oldest batch of the frames was fed (`Batch::fed`)
+    oldest: Option<Instant>,
 }
 
 impl Acc {
     fn new(gen: u64, ((w, h), (zw, zh)): Dims) -> Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
         let (used, folds) = ([false; NCH], Vec::new());
-        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges: [0; 4], off: (0.0, 0.0) }
+        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges: [0; 4], off: (0.0, 0.0), oldest: None }
     }
     fn dims(&self) -> Dims {
         ((self.ph.w, self.ph.h), (self.phz.w, self.phz.h))
@@ -508,6 +514,7 @@ impl Acc {
         }
         self.folds.clear();
         (self.gen, self.frames, self.triggered, self.edges, self.off) = (gen, 0, 0, [0; 4], (0.0, 0.0));
+        self.oldest = None;
     }
     /// `o` added: its maps (the ones it uses), statistics and counts.
     fn add(&mut self, o: &Acc) {
@@ -523,6 +530,15 @@ impl Acc {
             *a += b;
         }
         self.off = (self.off.0 + o.off.0, self.off.1.max(o.off.1));
+        self.oldest = oldest(self.oldest, o.oldest);
+    }
+}
+
+/// The earlier of two feed times.
+fn oldest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -603,15 +619,16 @@ pub struct Pipe {
     pool: Mutex<Receiver<Box<dyn RawBatch>>>,
 }
 
-/// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, and
-/// the pixels the merge added on the caller's thread (none when the maps were swapped in; else the blocks of the maps
-/// of the channels on that hold counts, `add_map`).
+/// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
+/// pixels the merge added on the caller's thread (none when the maps were swapped in; else the blocks of the maps
+/// of the channels on that hold counts, `add_map`), and when the oldest batch of them was fed (`Batch::fed`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Merged {
     pub frames: u64,
     pub triggered: u64,
     pub folds: crate::framestats::Folds,
     pub px: u64,
+    pub oldest: Option<Instant>,
 }
 
 impl Pipe {
@@ -749,6 +766,7 @@ impl Pipe {
             codes,
             stamp,
             seq0,
+            fed: Instant::now(),
             next,
             counters: self.counters,
             live: self.live.clone(),
@@ -885,6 +903,7 @@ impl Pipe {
             *off = (off.0 + a.off.0, off.1.max(a.off.1));
             got.frames += a.frames;
             got.triggered += a.triggered;
+            got.oldest = a.oldest;
             crate::framestats::add_folds(&mut got.folds, &a.folds);
         } else {
             self.counters.exclude(Cause::ObsoleteView, a.frames);
@@ -957,6 +976,7 @@ fn hand(mail: &Mutex<Mail>, id: usize, seen: &mut Option<u64>, a: Option<Acc>, c
 /// Frames `r` of batch `b` (in `lease`) decoded into `f` and drawn into `a`.
 fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, f: &mut Frame, counters: &Counters) {
     let Some(bytes) = lease.raw.as_ref().map(|x| x.bytes()) else { return };
+    a.oldest = oldest(a.oldest, Some(b.fed));
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
         // without per-frame measurements a large frame is drawn from its read-out words where the board has a view of them

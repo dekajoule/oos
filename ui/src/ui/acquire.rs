@@ -286,6 +286,10 @@ struct StepTake {
     renew: Renew,
     deep_raw: bool,
     raw_rec: Option<Record>,
+    /// the deposit workers held a batch they had not handed on when the step looked (`Pipe::busy`, before the merge)
+    late: bool,
+    /// nanoseconds from feeding the oldest batch the step merged to the merge (`Merged::oldest`)
+    latency: Option<u64>,
 }
 
 impl Ui {
@@ -340,18 +344,22 @@ impl Ui {
         self.step_refresh(dt_wall);
         let live = self.m.n_on() > 0 || self.m.la_on();
         // a source started in STOP (replay) still shows its first record, unless the screen was cleared
-        if !self.record_mode()
+        let (session, mut drew) = (self.record_mode(), (false, false, None));
+        if !session
             && live
             && (self.m.run == RunState::Run
                 || self.stop.final_until.is_some()
                 || (self.last[0].is_none() && !self.cleared))
         {
-            self.step_live(dt_wall, persist, hw_seg);
-        } else if !self.record_mode() {
+            drew = self.step_live(dt_wall, persist, hw_seg);
+        } else if !session {
             // stopped: the whole stored record for the view shown (read again by the thread, `stop_replay`), then
             // redraw the stored record with the current scale/offset
             self.step_stopped_redraw();
         }
+        // what this step's picture shows (`:SYSTem:PIPeline:PICTures?`, ADR 0088 decision 7)
+        let shows = live && self.last[0].is_some();
+        crate::stages::pictures().add(crate::stages::Picture::of(session, drew.0, shows, drew.1), drew.2);
         if self.seen.view != self.m.view {
             self.seen.view = self.m.view;
             if self.m.view != AView::Scope {
@@ -520,8 +528,9 @@ impl Ui {
         }
     }
 
-    /// The records of this step: the fast path, the record loop, the rates and the measurement of the newest.
-    fn step_live(&mut self, dt_wall: f64, persist: f32, hw_seg: bool) {
+    /// The records of this step: the fast path, the record loop, the rates and the measurement of the newest. Returns
+    /// whether a newly acquired frame was drawn, whether the workers were late, and the latency of the merged batches.
+    fn step_live(&mut self, dt_wall: f64, persist: f32, hw_seg: bool) -> (bool, bool, Option<u64>) {
         if self.m.run == RunState::Run {
             if let Some(capture) = self.stop.raw.take() {
                 self.last[0] = Some(capture);
@@ -577,6 +586,8 @@ impl Ui {
             renew,
             deep_raw: crate::deepmeas::want(&self.m).is_some(),
             raw_rec: None,
+            late: false,
+            latency: None,
         };
         if !fast {
             if let Some(p) = crate::drawpipe::pipe() {
@@ -599,6 +610,7 @@ impl Ui {
         }
         self.step_rates(&take, dt_wall, persist);
         self.step_measure(&mut take);
+        (take.got > take.reread, take.late, take.latency)
     }
 
     /// A new time base, delay, zoom, vertical scale, offset or channel while running and no record came: the held
@@ -630,6 +642,8 @@ impl Ui {
     /// Fast display path: the queued frames straight into the phosphor map, and the batch pipeline's merge.
     fn step_fast_frames(&mut self, take: &mut StepTake) {
         let t0 = std::time::Instant::now();
+        // read before the merge: a batch fed later was not there when the step looked
+        take.late = crate::drawpipe::pipe().is_some_and(|p| p.busy());
         let frames = self.src.drain_newest(self.fast_max());
         if self.m.acq == AcqMode::Average {
             self.step_average_frames(take, frames, t0);
@@ -678,6 +692,7 @@ impl Ui {
                 self.m.status = TrigStatus::Triggered;
             }
             take.got += d.frames as usize;
+            take.latency = d.oldest.map(|t| t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             self.mstat_fold(&d.folds);
             take.td += t1.elapsed().as_secs_f32() * 1000.0;
         }
@@ -1642,6 +1657,8 @@ mod rate_tests {
                 renew: Renew::Keep,
                 deep_raw: false,
                 raw_rec: None,
+                late: false,
+                latency: None,
             };
             ui.step_rates(&take, 0.02, 1.0);
             assert!((ui.seen.rec_iv - 0.37).abs() < 1e-12);
@@ -1666,6 +1683,8 @@ mod rate_tests {
             renew: Renew::Keep,
             deep_raw: false,
             raw_rec: None,
+            late: false,
+            latency: None,
         };
         // Empty polls between the request and the capture must retain the exclusion.
         ui.step_rates(&take, 0.02, 1.0);

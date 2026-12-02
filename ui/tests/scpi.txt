@@ -151,6 +151,7 @@ scpi $S/scpi-answers.txt :MATH1:EXPRession?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline:STAGes?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline:COUNt?
+scpi $S/scpi-answers.txt :SYSTem:PIPeline:PICTures?
 scpi $S/scpi-answers.txt :SYSTem:GRAPhics?
 scpi $S/scpi-answers.txt :SYSTem:AOUTput?
 scpi $S/scpi-answers.txt :DEBug:SLOTs?

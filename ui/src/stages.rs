@@ -5,7 +5,9 @@
 //! stage that is fast on average but slow now and then shows in its 99th percentile. A stage is timed once per unit
 //! of work (a step of the screen), never per sample. The frame loop on the scope times its parts (`Device::frame` and
 //! `Device::show_finished_frame` in main.rs); the acquisition, the workers and the helper join with the later steps of
-//! the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them.
+//! the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them. Per step, what its picture
+//! shows (new, kept late, kept without a batch, blank) and the latency of the drawn batches: `Pictures`, read by
+//! `:SYSTem:PIPeline:PICTures?`.
 //!
 //! Next to the wall time each stage gets its CPU time: the thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`), read at
 //! the same marks. The kernel brings that clock up to date when it is read, so a difference of two readings holds only
@@ -157,9 +159,14 @@ pub fn answer() -> String {
     answer_of(&WALL, &CPU)
 }
 
+/// Percentile `q` of tail `t` in seconds for a remote answer; 9.9E37 while the tail is empty.
+fn secs(t: &Tail, q: f64) -> String {
+    t.quantile(q).map_or("9.9E37".to_string(), |ns| format!("{:.3E}", ns as f64 * 1e-9))
+}
+
 /// The answer from the tails `wall` and `cpu`, one of each per stage in the order of `Stage::ALL`.
 fn answer_of(wall: &[Tail], cpu: &[Tail]) -> String {
-    let s = |t: &Tail, q: f64| t.quantile(q).map_or("9.9E37".to_string(), |ns| format!("{:.3E}", ns as f64 * 1e-9));
+    let s = secs;
     Stage::ALL
         .iter()
         .map(|&st| {
@@ -168,6 +175,83 @@ fn answer_of(wall: &[Tail], cpu: &[Tail]) -> String {
         })
         .collect::<Vec<_>>()
         .join(";")
+}
+
+/// What the picture of one step of the screen (`Ui::step`) shows (ADR 0088 decision 7). Every step is one of them;
+/// the two kinds of kept picture are disjoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picture {
+    /// at least one newly acquired frame went into the picture (a frame STOP reads again does not count)
+    New,
+    /// kept, late: no new frame, while the deposit workers held a batch, fed before the step's merge, that they had
+    /// not drawn and handed on yet
+    Late,
+    /// kept, no batch: no new frame and none waiting to be drawn; so is every step while stopped, and one whose
+    /// records the zone or protocol trigger refused
+    NoBatch,
+    /// blank: no new frame and no waveform to show: no channel and no logic analyser on, or no record held (the
+    /// start, after Clear)
+    Blank,
+    /// a step of a recording session (Offline waveforms, SIM, take-over): its player does not say whether it drew
+    Unknown,
+}
+
+impl Picture {
+    pub const ALL: [Picture; 5] = [Picture::New, Picture::Late, Picture::NoBatch, Picture::Blank, Picture::Unknown];
+
+    /// The picture of a step: `session` a recording session's; `fresh` a newly acquired frame drawn; `shows` a
+    /// waveform to show (a channel or the logic analyser on, and a record held); `late` the workers held a batch at
+    /// the merge.
+    pub fn of(session: bool, fresh: bool, shows: bool, late: bool) -> Picture {
+        match () {
+            _ if session => Picture::Unknown,
+            _ if fresh => Picture::New,
+            _ if !shows => Picture::Blank,
+            _ if late => Picture::Late,
+            _ => Picture::NoBatch,
+        }
+    }
+}
+
+/// The pictures of the steps by kind, and the latency of the frames the deposit workers drew: from the batch handed
+/// to them (right after it is counted acquired) to the step that merges it into the picture, for the oldest batch of
+/// each merge.
+pub struct Pictures {
+    n: [AtomicU64; Picture::ALL.len()],
+    latency: Tail,
+}
+
+impl Pictures {
+    pub const fn new() -> Pictures {
+        Pictures { n: [const { AtomicU64::new(0) }; Picture::ALL.len()], latency: Tail::new() }
+    }
+
+    /// One step's picture `p`, with the latency of its oldest merged batch in nanoseconds where it has one.
+    pub fn add(&self, p: Picture, latency_ns: Option<u64>) {
+        self.n[p as usize].fetch_add(1, Ordering::Relaxed);
+        if let Some(ns) = latency_ns {
+            self.latency.add(ns);
+        }
+    }
+
+    /// `<new>,<late>,<no batch>,<blank>,<unknown>,<latency count>,<latency p50>,<latency p99>`, times in seconds.
+    pub fn answer(&self) -> String {
+        let n: Vec<String> = self.n.iter().map(|c| c.load(Ordering::Relaxed).to_string()).collect();
+        let l = &self.latency;
+        format!("{},{},{},{}", n.join(","), l.count(), secs(l, 0.5), secs(l, 0.99))
+    }
+}
+
+impl Default for Pictures {
+    fn default() -> Pictures {
+        Pictures::new()
+    }
+}
+
+/// The pictures of the frame loop since the start (`:SYSTem:PIPeline:PICTures?`).
+pub fn pictures() -> &'static Pictures {
+    static P: Pictures = Pictures::new();
+    &P
 }
 
 #[cfg(test)]

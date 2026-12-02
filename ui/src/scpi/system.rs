@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! `:SYSTem`: the error queue (`ERRor?`), `STATe?`, `GRAPhics`, `PIPeline` (kept for scripts: Batch is the only draw
-//! path), `PIPeline:STAGes?` (the stage clocks) and `PIPeline:COUNt?` (the frame counters), `AOUTput`, `LOG`, `SET` and `GET`, and the fork's
+//! path), `PIPeline:STAGes?` (the stage clocks), `PIPeline:COUNt?` (the frame counters) and `PIPeline:PICTures?` (the
+//! pictures of the steps), `AOUTput`, `LOG`, `SET` and `GET`, and the fork's
 //! `:SYSTem:DEBug:...` nodes with the raw state of the FPGA units and the error budget of the ADC cores. A new command
 //! goes into `system_cmd` here (a debug node into `system_debug_cmd`), with its line in docs/scpi.md and its query in
 //! ui/tests/scpi.txt (AGENTS.md).
@@ -28,6 +29,10 @@ impl Scpi {
         // the stage clocks of the pipeline with their tails (ADR 0088), experimental
         if nodes.len() == 3 && kw(nodes[1], "PIPeline") && kw(nodes[2], "STAGes") && query {
             return t(&crate::stages::answer());
+        }
+        // what the pictures of the steps show, and the latency of the drawn batches (ADR 0088), experimental
+        if nodes.len() == 3 && kw(nodes[1], "PIPeline") && kw(nodes[2], "PICTures") && query {
+            return t(&crate::stages::pictures().answer());
         }
         // the frame counters of the pipeline, the dropped ones by cause (ADR 0088), experimental
         if nodes.len() == 3 && kw(nodes[1], "PIPeline") && kw(nodes[2], "COUNt") && query {
@@ -302,6 +307,9 @@ mod draw_path_tests {
             assert!(q(&mut ui, ":SYST:ERR?").starts_with("-224"), "{}", refused);
         }
         assert_eq!(q(&mut ui, ":SYSTem:PIPeline?"), "BATC");
+        // the pictures of the steps: five counts and the latency's count and two percentiles (the values are the
+        // frame loop's, which other tests step too)
+        assert_eq!(q(&mut ui, ":SYST:PIP:PICT?").split(',').count(), 8);
         assert_eq!(crate::store::setup_text(&ui.m), setup);
         assert!(!setup.contains("draw_path"));
         // the demo source is not the hardware: no workers

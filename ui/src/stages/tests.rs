@@ -109,3 +109,49 @@ fn the_answer_gives_wall_then_cpu_percentiles_per_stage() {
     assert_eq!(step.len(), 6, "{}", a);
     assert!(a.contains(";REND,0,9.9E37,9.9E37,9.9E37,9.9E37;"), "{}", a);
 }
+
+#[test]
+fn every_step_is_one_picture_and_the_kept_causes_are_disjoint() {
+    use Picture::*;
+    // (session, fresh, shows, late): a session's step is unknown whatever it drew; a new frame makes a new picture,
+    // also while the workers hold another batch; without one, no waveform is blank before late or no batch
+    let cases = [
+        ((true, true, true, true), Unknown),
+        ((true, false, false, false), Unknown),
+        ((false, true, true, true), New),
+        ((false, true, false, false), New),
+        ((false, false, false, true), Blank),
+        ((false, false, false, false), Blank),
+        ((false, false, true, true), Late),
+        ((false, false, true, false), NoBatch),
+    ];
+    for ((session, fresh, shows, late), want) in cases {
+        assert_eq!(Picture::of(session, fresh, shows, late), want, "{:?}", (session, fresh, shows, late));
+    }
+    // the steps add up: each lands in exactly one count of a local instance (the global one is the frame loop's)
+    let p = Pictures::new();
+    for ((session, fresh, shows, late), _) in cases {
+        p.add(Picture::of(session, fresh, shows, late), None);
+    }
+    let a = p.answer();
+    let f: Vec<&str> = a.split(',').collect();
+    assert_eq!(f, ["2", "1", "1", "2", "2", "0", "9.9E37", "9.9E37"], "{}", a);
+}
+
+#[test]
+fn the_latency_is_a_tail_of_the_merged_batches() {
+    // injected latencies: 98 merges 20 ms after their batch was fed, two 200 ms; steps without a merge add none
+    let p = Pictures::new();
+    for _ in 0..98 {
+        p.add(Picture::New, Some(20_000_000));
+    }
+    p.add(Picture::New, Some(200_000_000));
+    p.add(Picture::New, Some(200_000_000));
+    p.add(Picture::Late, None);
+    p.add(Picture::NoBatch, None);
+    let a = p.answer();
+    let f: Vec<&str> = a.split(',').collect();
+    assert_eq!(f[..6], ["100", "1", "1", "0", "0", "100"], "{}", a);
+    let at = |i: usize| f[i].parse::<f64>().unwrap();
+    assert!((20e-3..=25e-3).contains(&at(6)) && (200e-3..=250e-3).contains(&at(7)), "{}", a);
+}
