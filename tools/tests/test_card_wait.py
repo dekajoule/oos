@@ -45,6 +45,40 @@ class CardWait(unittest.TestCase):
                     self.assertEqual(int(count.read_text()), 2 if appears else 50)
 
 
+class DataMountStartup(unittest.TestCase):
+    def test_only_failed_data_mount_warns_and_boot_continues(self):
+        source = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
+        # Run the real early boot path through the stock mount, with local files and synthetic helpers.
+        source = source[:source.index("# 0d)")]
+        source = source.replace("/bin/oos-", "./oos-").replace("ST=/tmp/oos-boot.status", "ST=boot.status")
+        source = source.replace("> /tmp/oos-", "> oos-").replace("/proc/uptime", "uptime")
+        for mount_status in (0, 1):
+            with self.subTest(mount_status=mount_status), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "uptime").write_text("1.0 0.0\n")
+                (root / "cmdline").write_text("\n")
+                for name, body in {
+                    "oos-oneshot": 'echo oneshot >> trace',
+                    "oos-mount-data": 'echo data >> trace\necho stdout\necho stderr >&2\nexit "$MOUNT_STATUS"',
+                    "oos-update": 'echo "update $*" >> trace',
+                    "oos-mount-rigol": 'echo rigol >> trace\necho stock',
+                    "reboot": 'echo "unexpected reboot" >> trace\nexit 99',
+                }.items():
+                    path = root / name
+                    path.write_text("#!/bin/sh\n" + body + "\n")
+                    path.chmod(0o700)
+                env = dict(os.environ, PATH=d + ":" + os.environ["PATH"], OOS_PROC=d, MOUNT_STATUS=str(mount_status))
+                result = subprocess.run(["sh", "-c", source], cwd=root, env=env, capture_output=True,
+                                        text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((root / "trace").read_text().splitlines(), ["oneshot", "data", "update boot", "rigol"])
+                self.assertEqual((root / "oos-data.log").read_text().splitlines(), ["stdout", "stderr", "stock"])
+                status = (root / "boot.status").read_text().splitlines()
+                warnings = [line.split("\t")[1:] for line in status if line.split("\t")[1] == "warn"]
+                expected = [["warn", "Data storage", "Mount failed. See /tmp/oos-data.log"]] if mount_status else []
+                self.assertEqual(warnings, expected)
+
+
 class DataMount(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

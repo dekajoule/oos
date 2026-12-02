@@ -211,8 +211,9 @@ Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. 
 even if preen marked the filesystem clean before read-only verification failed on an earlier boot. Status 0 permits
 a writable mount at `/oos`. Status 1 can mean preen only marked the filesystem clean after an unclean shutdown.
 After status 1, a separate forced read-only check (`e2fsck -fn`) must return 0 before mounting. Any other preen
-status, including a request to reboot, or any verification failure leaves the partition unmounted. Boot logs the
-failed check and its status in `/tmp/oos-data.log` and continues with persistent OOS storage unavailable.
+status, including a request to reboot, or any verification failure leaves the partition unmounted. If mounting fails,
+boot continues with persistent OOS storage unavailable and reports a **Data storage** warning on the start-up screen
+and in **System > About**. The mount log, including any failed check and its status, is in `/tmp/oos-data.log`.
 Without `/oos`, saved OOS calibration is unavailable and stock calibration is used; saving self-calibration results
 to `/oos` is refused. With the default save directory, manual setup saves go to `/tmp/oos` in RAM and do not survive
 power-off. Screenshots and CSV still go to the configured path or USB/RAM as before.
@@ -221,10 +222,15 @@ One-shot selects stock for the next power-on. On an ordinary boot with the defau
 `oos-update boot` skips trial processing: the start is not counted or confirmed, and persist cannot re-arm OOS.
 Mode changes, arm and confirm with standard state paths are refused.
 
-Check `/tmp/oos-data.log`. Follow [the SD card backup guide](sdcard-backup.md) to back up the card holding the
-unavailable `/oos`. Keep that card and its verified whole-card image intact, and use a separate verified clone.
+Before turning the scope off, connect over SSH ([network.md](network.md)) and save `/tmp/oos-data.log` to another
+computer. If SSH is unavailable, record the **Data storage** warning instead. Follow
+[the SD card backup guide](sdcard-backup.md) to image the card before powering the scope on again with that card.
+Each boot runs forced preen, which can modify the filesystem.
+Keep the original card and its verified whole-card image intact, and use a separate verified clone for any repair.
 Locate the OOS data filesystem on the clone using `OOS_OOSDATA_LBA` and `OOS_OOSDATA_SECTORS` in `/etc/oos-board`.
-Have it repaired on the clone with maintainer assistance, then boot the clone and confirm a successful mount in the log.
+If you need repair guidance, [open an issue](https://github.com/dekajoule/oos/issues/new) and attach the saved log
+or include the recorded warning.
+After repairing the clone, boot it and confirm a successful mount in the log.
 
 The mount decision is host-tested with synthetic results. Writable mounting and check time after both an orderly
 shutdown and an unclean shutdown still need verification on hardware.
