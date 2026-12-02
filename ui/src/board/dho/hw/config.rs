@@ -70,14 +70,15 @@ impl Request {
         raw_for_ui(&mut want, needs_raw);
         let map = mask_map();
         let key = unit_key(if hold { applied.unwrap_or(&want) } else { &want }, map);
-        if guard.blocks(&key) {
+        let blocked = guard.blocks(&key);
+        if blocked {
             hw_merge(&mut want, None, None, map);
         } else {
             hw_merge(&mut want, mask_want.as_ref(), zone_want.as_ref(), map);
         }
         {
             let mut g = lock(out);
-            let why = guard.blocks(&key).then(|| {
+            let why = blocked.then(|| {
                 "the mask/zone unit stopped the acquisition with these settings: tested in software".to_string()
             });
             if g.unit_blocked != why {

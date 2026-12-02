@@ -66,6 +66,7 @@ next batch reloads the table). `:SYSTem:DEBug:MASK:MAP?` reads it back.
 | `invert` | 0, 1 | code axis upside down |
 | `cols` | `record` (default), `clocks`, `stock`, or a number | 1000 columns of points/1000 samples; the same count in sample clocks (4/ratio samples each); the stock zone set-up (count 1, 1000/(4/ratio) columns); 1000 columns with this strobe count |
 | `range` | `a-b`, default `0-999` | only these columns test; the others pass everything |
+| `skew` | record samples, default 6.5 (`mask::SKEW`) | the mask table puts the trigger this many samples after `pre` ("Rounds 19 and 20"); the zone trigger does not use it |
 
 The hardware gives no per-column result. `:SYSTem:DEBug:MASK:COLumns? a,b` shows the software's view of the same
 table: per column `c:lo-hi/<lo en><hi en>:min-max` with the lowest and highest code of the newest raw record's
@@ -113,6 +114,28 @@ runs. After two in a row it drops the unit for the current settings (time base, 
 publishes the reason in `Shared::unit_blocked`. The UI then runs the software test and filter and shows a toast once.
 `:SYSTem:DEBug:MASK?` reports `blocked=1`. Changing any of those settings tries the hardware again. The cause of the
 stall is open.
+
+Only stalls in a row with the same settings count, and a first block lapses after 5 s for one more try; a second
+block of the same settings stays (round 19 in the fork). A stall depends on what ran before ("On the DHO924S"), so a
+stall pair during a settings change no longer blocks the new settings for good.
+
+## Rounds 19 and 20: the trigger skew
+
+Verified on a DHO804 in the fork, rounds 19 and 20. The strobe rule holds: one strobe per record sample at any rate and
+time base, the largest count that runs is points / 1000, one more stalls; the default `cols=record` is that rule.
+
+With that count, 10k at 200 µs/div (2.5 MSa/s) missed the +10 µs shift and 10k at 1 ms/div (500 kSa/s) failed every
+clean frame, the open row of "On the DHO924S". The table put the trigger at `pre`; the software test aligns each record
+on the trigger it finds in the samples, which lies 6.2 to 6.8 record samples after `pre`, at 20 µs, 200 µs and
+1 ms/div with 10k and 100k. With `skew=6.5`, the default since then (`mask::SKEW`), the hardware verdicts agree with the
+software test at all four settings: the +10 µs shift fails at 200 µs/div 10k, clean frames pass at 1 ms/div 10k. A
+negative skew fails clean frames. Not yet verified on the DHO924S.
+
+Resolution limit: at 1 ms/div 10k a column is 10 samples (20 µs). A shift of 10 µs, half a column, stays inside the
+column bands and passes in hardware while the software test fails it; shifts of 200 µs fail in both.
+
+Not ported yet (round 20 in the fork): the read-back state machine stays in state 5 across a reconfiguration, so new
+settings armed right after a stall stalled as well. The fork runs one batch without the unit after every stall.
 
 ## Strobe sweep (round 8)
 
@@ -173,7 +196,7 @@ unit's frames and fails, `sw` the software test on the records that reach the UI
 | 2, 100 us/div 10k | clean 0 of 2648; delay +20 us: 2674 of 2674; back: 0. sw the same verdicts |
 | 2, 200 us/div 10k | clean 0 of 1074; delay +40 us: 1070 of 1070; back: 0. sw the same verdicts |
 | 2, 1 ms/div 100k (Auto) | clean 0 of 236; delay +200 us: 234 of 234; back: 0. sw the same verdicts |
-| 2, 1 ms/div 10k (500 kSa/s) | **differs**: hw fails every frame on the clean signal, sw passes. With `range=0-499` every frame fails, with `range=500-999` none. Open |
+| 2, 1 ms/div 10k (500 kSa/s) | **differs**: hw fails every frame on the clean signal, sw passes. With `range=0-499` every frame fails, with `range=500-999` none. This was before the skew ("Rounds 19 and 20") |
 | 2, 200 us/div 100k and Auto | the stall of round 8: no acquisition twice, the guard drops to software, which gives the right verdicts |
 | 3 | 100 us/div 10k, 30 s: the unit counts 11421 frames, `acquired` rises by 10653: 7 % more in the unit. At 200 us/div and 1 ms/div the two rates are equal |
 | 4 | mask made at 1 V/div, then 500 mV/div and 2 V/div: 0 fails; with the delay shifted every frame fails at both |
@@ -184,4 +207,5 @@ unit's frames and fails, `sw` the software test on the records that reach the UI
 
 Besides the grid: one more stall at 100 us/div 10k, CH2 alone, a set-up that passed before, right after the pass/fail
 check had changed channels, trigger source and depth. The guard dropped to software; the set-up stayed blocked until
-`mask.map` changed. So a stall depends on what ran before, not only on the settings.
+`mask.map` changed. So a stall depends on what ran before, not only on the settings. A first block now lapses after
+5 s ("Stall guard").

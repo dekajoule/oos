@@ -19,7 +19,8 @@ use super::settings::{
 use super::slow::{scan_gap, scan_la_pos, scan_write};
 use super::trim::{overlay_in_use, TrimPending, CORE_OFFSET, TRIM_HOLD};
 use super::units::{
-    dvm_step, hw_merge, mask_map_from, unit_key, DvmKey, DvmStep, UnitGuard, DVM_HW, HW_STATUS_OFF, MASK_HW, ZONE_HW,
+    dvm_step, hw_merge, mask_map_from, unit_key, DvmKey, DvmStep, UnitGuard, DVM_HW, HW_STATUS_OFF, MASK_HW,
+    UNIT_RETRY, ZONE_HW,
 };
 use crate::board::{lock, Frame, Slow};
 use crate::model::*;
@@ -373,6 +374,7 @@ fn mask_map_from_conf_lines() {
     let m =
         mask_map_from("mask.hw = on\nmask.map.domain = pregain\nmask.map.cols = stock # sweep\nmask.map.shift = x\n");
     assert_eq!((m.domain, m.layout, m.shift), (Domain::PreGain, Layout::Stock, 8));
+    assert_eq!(mask_map_from("mask.map.skew = -2\n").skew, -2.0);
 }
 
 #[test]
@@ -408,10 +410,10 @@ fn mask_table_follows_the_screen_when_the_record_is_longer() {
     use oos_hal::dho::mask;
     let (n, pre, rate) = (10_000usize, 5_000u32, 6_250_000u64);
     let dt = 1.0 / rate as f64;
-    // 0 / 3 V, 1 kHz, rising edge at the trigger; `shift` seconds later
+    // 0 / 3 V, 1 kHz, rising edge at the trigger (`mask::SKEW` samples after `pre`, round 20); `shift` seconds later
     let wave = |shift: f64| -> Vec<f32> {
         (0..n)
-            .map(|k| (k as f64 - pre as f64) * dt - shift)
+            .map(|k| (k as f64 - pre as f64 - mask::SKEW) * dt - shift)
             .map(|t| if (t * 1e3).rem_euclid(1.0) < 0.5 { 3.0 } else { 0.0 })
             .collect()
     };
@@ -445,15 +447,38 @@ fn a_stalling_unit_is_dropped_for_its_settings() {
     let k = unit_key(&s, map);
     let other = unit_key(&Settings { depth: 100_000, ..s.clone() }, map);
     let mut g = UnitGuard::default();
+    let t0 = std::time::Instant::now();
     // a stall without the unit, or a good batch in between, does not count
-    assert!(!g.batch(true, false, k) && !g.batch(true, true, k) && !g.batch(false, true, k) && !g.batch(true, true, k));
-    assert!(!g.blocks(&k));
+    assert!(
+        !g.batch_at(true, false, k, t0)
+            && !g.batch_at(true, true, k, t0)
+            && !g.batch_at(false, true, k, t0)
+            && !g.batch_at(true, true, k, t0)
+    );
+    assert!(!g.blocks_at(&k, t0));
     // two in a row with the unit running: blocked for these settings only
-    assert!(g.batch(true, true, k));
-    assert!(g.blocks(&k) && !g.blocks(&other));
+    assert!(g.batch_at(true, true, k, t0));
+    assert!(g.blocks_at(&k, t0) && !g.blocks_at(&other, t0));
     // another mapping tries again
     let swept = unit_key(&s, oos_hal::dho::mask::Map { layout: oos_hal::dho::mask::Layout::Clocks, ..map });
-    assert!(!g.blocks(&swept));
+    assert!(!g.blocks_at(&swept, t0));
+    // the first block lapses once; a second block of the same settings stays
+    let later = t0 + UNIT_RETRY;
+    assert!(g.blocks_at(&k, later - std::time::Duration::from_millis(1)) && !g.blocks_at(&k, later));
+    assert!(!g.batch_at(true, true, k, later) && g.batch_at(true, true, k, later));
+    assert!(g.blocks_at(&k, later + UNIT_RETRY * 10));
+}
+
+/// A stall with the old settings and one with the new ones (a stall depends on what ran before): no block.
+#[test]
+fn stalls_across_a_settings_change_do_not_block() {
+    let map = oos_hal::dho::mask::Map::default();
+    let s = Settings::default();
+    let (old, new) = (unit_key(&s, map), unit_key(&Settings { depth: 100_000, ..s.clone() }, map));
+    let mut g = UnitGuard::default();
+    let t0 = std::time::Instant::now();
+    assert!(!g.batch_at(true, true, old, t0) && !g.batch_at(true, true, new, t0));
+    assert!(!g.blocks_at(&new, t0) && !g.blocks_at(&old, t0));
 }
 
 #[test]

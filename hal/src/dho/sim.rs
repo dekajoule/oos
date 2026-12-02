@@ -360,7 +360,7 @@ struct Dvm {
 /// scale, the slots and the columns at 10k points (hwmask.md, "On the DHO924S"), the qualification (hwzone.md).
 /// Assumed: that a rejected trigger costs a whole record before the next is taken, the latch, the counters' clear.
 /// Not modelled: stop on fail, the stall of a strobe count the record does not hold, the zone's flags in 0x4030 and
-/// 0x4038 (they read what was written).
+/// 0x4038 (they read what was written), the trigger `mask::SKEW` samples after `pre` (a record holds it at `pre`).
 #[derive(Default)]
 struct MaskUnit {
     /// per column: the lower and upper limit and whether each is on

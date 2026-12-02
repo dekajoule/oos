@@ -83,7 +83,7 @@ pub fn zone_hw_on() -> bool {
 pub(super) const ZONE_HW: crate::sysconf::Flag = crate::sysconf::Flag { key: "zone.hw", env: None, on: "on" };
 
 /// Keys of the comparator mapping in system.conf: `mask.map.<key> = <value>` (`mask::Map::set`).
-const MASK_MAP_KEYS: [&str; 8] = ["domain", "cpd", "mid", "shift", "offs", "invert", "cols", "range"];
+const MASK_MAP_KEYS: [&str; 9] = ["domain", "cpd", "mid", "shift", "offs", "invert", "cols", "range", "skew"];
 
 /// The mapping of system.conf's `mask.map.*` lines over the default; bad lines are reported and skipped.
 pub(super) fn mask_map_from(conf: &str) -> oos_hal::dho::mask::Map {
@@ -130,33 +130,56 @@ pub(super) fn unit_key(s: &Settings, map: oos_hal::dho::mask::Map) -> UnitKey {
 /// settings (round 8: 200 us/div at 100k and Auto stopped the acquisition for good).
 const UNIT_STALLS: u32 = 2;
 
-/// The stall guard of the mask/zone unit: counts arms that found no acquisition while the unit ran, and blocks it
-/// for the settings it stalled with.
+/// A first block lapses after this and the hardware is tried once more: a stall depends on what ran before, so stalls
+/// during a settings change can land on the new settings and block them (round 19 in the fork; on the DHO924S a set-up
+/// that passed before stayed blocked until `mask.map` changed). A second block of the same settings stays.
+pub(super) const UNIT_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The stall guard of the mask/zone unit: counts arms in a row that found no acquisition with the unit running and
+/// the same settings, and blocks the unit for those settings.
 #[derive(Default)]
 pub(super) struct UnitGuard {
-    stalls: u32,
-    blocked: Option<UnitKey>,
+    /// the settings of the last stall and the stalls in a row with them
+    stalls: Option<(UnitKey, u32)>,
+    /// the blocked settings, since when, and whether a block of them already lapsed once
+    blocked: Option<(UnitKey, std::time::Instant, bool)>,
 }
 
 impl UnitGuard {
     /// A batch ended: `stalled` = no acquisition, `unit` = the mask or zone unit was running. Returns true when the
     /// unit is now blocked for `key`.
     pub(super) fn batch(&mut self, stalled: bool, unit: bool, key: UnitKey) -> bool {
-        if !(stalled && unit) {
-            self.stalls = 0;
-            return false;
-        }
-        self.stalls += 1;
-        if self.stalls >= UNIT_STALLS {
-            self.blocked = Some(key);
-            self.stalls = 0;
-            return true;
-        }
-        false
+        self.batch_at(stalled, unit, key, std::time::Instant::now())
     }
 
+    /// `batch` at the time `now`.
+    pub(super) fn batch_at(&mut self, stalled: bool, unit: bool, key: UnitKey, now: std::time::Instant) -> bool {
+        if !(stalled && unit) {
+            self.stalls = None;
+            return false;
+        }
+        let n = match self.stalls {
+            Some((k, n)) if k == key => n + 1,
+            _ => 1,
+        };
+        if n < UNIT_STALLS {
+            self.stalls = Some((key, n));
+            return false;
+        }
+        self.stalls = None;
+        let again = self.blocked.as_ref().is_some_and(|b| b.0 == key);
+        self.blocked = Some((key, now, again));
+        true
+    }
+
+    /// Whether the unit stays off for `key` now; a first block lapses after `UNIT_RETRY`.
     pub(super) fn blocks(&self, key: &UnitKey) -> bool {
-        self.blocked.as_ref() == Some(key)
+        self.blocks_at(key, std::time::Instant::now())
+    }
+
+    /// `blocks` at the time `now`.
+    pub(super) fn blocks_at(&self, key: &UnitKey, now: std::time::Instant) -> bool {
+        self.blocked.as_ref().is_some_and(|(k, at, again)| k == key && (*again || now.duration_since(*at) < UNIT_RETRY))
     }
 }
 

@@ -280,7 +280,8 @@ fn hardware_mask_starts_reloads_clears_and_stops() {
         hi: vec![h; mask::COLUMNS],
         stop_on_fail: false,
         clear: 0,
-        map: mask::Map::default(),
+        // no skew: column 0 lies on the screen and carries the band
+        map: mask::Map { skew: 0.0, ..mask::Map::default() },
     };
     let mut st = State::handover(1, None);
     let base = Settings { window: None, ..Settings::default() };
