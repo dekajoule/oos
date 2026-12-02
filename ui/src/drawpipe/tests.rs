@@ -1257,3 +1257,153 @@ fn a_merge_carries_when_its_oldest_batch_was_fed() {
     // nothing more: no batch, no latency
     assert_eq!(merge(&mut ph), Merged::default());
 }
+
+/// The counters at a cut, with the frames in flight read from their places (ADR 0088 decision 7).
+#[derive(Clone, Copy, Debug)]
+struct Cut {
+    acquired: u64,
+    used: u64,
+    causes: [u64; Cause::ALL.len()],
+    in_flight: crate::board::pipe::InFlight,
+    unknown: u64,
+}
+
+impl Cut {
+    fn of(c: &Counters, g: &crate::board::Shared) -> Cut {
+        let acquired = c.acquired.load(Ordering::Relaxed);
+        let in_flight = c.in_flight(|| g.queued(), 0);
+        let (used, unknown) = (c.used.load(Ordering::Relaxed), c.unknown.load(Ordering::Relaxed));
+        Cut { acquired, used, causes: c.by_cause().0, in_flight, unknown }
+    }
+
+    /// The interval since `open`: acquired + opening in flight = used + named exclusions + closing in flight.
+    fn balances_since(&self, open: &Cut) -> bool {
+        let dropped = |k: &Cut| k.causes.iter().sum::<u64>();
+        self.acquired - open.acquired + open.in_flight.total()
+            == self.used - open.used + dropped(self) - dropped(open) + self.in_flight.total()
+    }
+}
+
+// Break it catches: a frame of the queue or the deposit pipe that leaves its place neither used nor counted left out
+// under a cause, or one that sits in a place that does not count it: the balance fails at a cut, or frames stay in
+// flight once the pipe is quiet. The acquisition thread's part is played as hw/batch.rs does it (its `queue` keeps
+// its own test); the screen's step as `Ui::step_fast_frames` and `Ui::step_rates` count it.
+#[test]
+fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
+    use crate::board::pipe::InFlight;
+    let (w, h) = (970, 448);
+    let mut m = model(1e-7, false, false);
+    let (bytes, fb, s, p) = batch(10, 1408, false);
+    let (c, mut g, mut ph) = (fresh(), crate::board::Shared::default(), Phosphor::new(w, h));
+    let pipe = Pipe::start(0, false, c);
+    // a worker run on this thread: the helper has the mailbox's slot 0, the worker slot 1
+    Mail::lock(&pipe.mail).parked.push(None);
+    let worker = |b: &Arc<Batch>| {
+        let (tx, rx) = sync_channel(1);
+        tx.send(b.clone()).unwrap();
+        drop(tx);
+        work(1, rx, &pipe.view, &pipe.mail, &pipe.cost);
+    };
+    let mut hp = Helper::default();
+    // the acquisition thread's batch of `n` frames: all but the newest fed, the newest queued
+    let acquire = |g: &mut crate::board::Shared, n: usize| {
+        c.acquire(n as u64);
+        let b = pipe.feed_codes(Box::new(Bytes(bytes[..n * fb].to_vec())), fb, 0, n - 1, g.stamp, dec(&s, &p), None);
+        g.queue.push_back(Frame { stamp: g.stamp, ..Default::default() });
+        Counters::leave(&c.intake, 1);
+        b
+    };
+    // the screen's step: the oldest current frame of the queue, the merge, both counted used
+    let step = |g: &mut crate::board::Shared, ph: &mut Phosphor| {
+        let queued = g.pop_current(g.stamp, c).is_some() as u64;
+        let merged = pipe.merge(ph, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0)).frames;
+        Counters::add(&c.used, queued + merged);
+    };
+    let start = Cut::of(c, &g);
+    let mut last = start;
+    let mut cut = |g: &crate::board::Shared, what: &str| {
+        let now = Cut::of(c, g);
+        assert!(now.balances_since(&last) && now.balances_since(&start), "{}: {:?} after {:?}", what, now, last);
+        last = now;
+        now.in_flight
+    };
+    let quiet = |f: InFlight| assert!(f == InFlight::default() && !pipe.busy(), "not quiet: {:?}", f);
+    let at = |intake, queue, unclaimed, drawing| InFlight { intake, queue, unclaimed, drawing, held: 0 };
+    pipe.set_view(Some(&m), w, h);
+
+    // acquiring: ten frames in the thread's intake, eight fed, frame 0 left out, the newest queued
+    c.acquire(10);
+    assert_eq!(cut(&g, "acquired"), at(10, 0, 0, 0));
+    let b = pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 1, 9, 0, dec(&s, &p), None);
+    assert_eq!(cut(&g, "fed"), at(2, 0, 8, 0));
+    c.exclude_intake(Cause::Filtered, 1);
+    g.queue.push_back(Frame::default());
+    Counters::leave(&c.intake, 1);
+    assert_eq!(cut(&g, "queued"), at(0, 1, 8, 0));
+    // drawing: the helper takes three, the worker the rest, both hand their maps on; the step merges them
+    for _ in 0..3 {
+        assert!(pipe.help(&mut hp));
+    }
+    assert_eq!(cut(&g, "the helper draws"), at(0, 1, 5, 3));
+    worker(&b);
+    pipe.help_done(&mut hp);
+    drop(b);
+    assert_eq!(cut(&g, "drawn and handed on"), at(0, 1, 0, 8));
+    step(&mut g, &mut ph);
+    quiet(cut(&g, "merged"));
+
+    // CLEAR (`Source::hw_clear`) while a batch is half drawn: the queue, the drawn set and the frames nobody drew
+    // yet are of a view the screen has left
+    let b = acquire(&mut g, 6);
+    for _ in 0..2 {
+        assert!(pipe.help(&mut hp));
+    }
+    pipe.help_done(&mut hp);
+    assert_eq!(cut(&g, "half drawn"), at(0, 1, 3, 2));
+    (g.stamp, m.hw_stamp) = (1, 1);
+    g.discard_queue(Cause::ObsoleteView, c);
+    pipe.set_view(Some(&m), w, h);
+    assert_eq!(cut(&g, "CLEAR"), at(0, 0, 3, 2));
+    worker(&b);
+    drop(b);
+    assert_eq!(cut(&g, "the old view's frames dropped by the worker"), at(0, 0, 0, 2));
+    step(&mut g, &mut ph);
+    quiet(cut(&g, "the old view's set dropped by the merge"));
+
+    // STOP keeps what is in flight; RUN after it leaves the queued frame out (`batch_pass`), the fed ones are drawn
+    let b = acquire(&mut g, 4);
+    g.hold = true;
+    assert_eq!(cut(&g, "STOP"), at(0, 1, 3, 0));
+    g.hold = false;
+    g.discard_queue(Cause::ObsoleteView, c);
+    while pipe.help(&mut hp) {}
+    drop(b);
+    assert_eq!(cut(&g, "RUN after STOP"), at(0, 0, 0, 3));
+    step(&mut g, &mut ph);
+    quiet(cut(&g, "drawn after STOP"));
+
+    // a batch nobody claims before it ends, and a queued frame the screen does not take
+    drop(acquire(&mut g, 3));
+    g.discard_queue(Cause::NotTaken, c);
+    quiet(cut(&g, "unclaimed and not taken"));
+
+    // the software Average: the worker folds runs, the step takes them with the record
+    m.acq = AcqMode::Average;
+    pipe.set_view(Some(&m), w, h);
+    let b = acquire(&mut g, 5);
+    worker(&b);
+    drop(b);
+    assert_eq!(cut(&g, "folded in runs"), at(0, 1, 0, 4));
+    let runs: u64 = pipe.take_average().iter().map(|r| r.frames as u64).sum();
+    Counters::add(&c.used, runs + g.pop_current(g.stamp, c).is_some() as u64);
+    quiet(cut(&g, "averaged"));
+
+    // a capture whose read failed (`hw::capture_failed`): never acquired, its extent unknown, and it stays reported
+    Counters::add(&c.unknown, 1);
+    assert_eq!(cut(&g, "a failed read"), InFlight::default());
+    assert_eq!(last.unknown, 1);
+    // every frame under one cause: frame 0; CLEAR's queued frame, three undrawn, two drawn; RUN's queued frame;
+    // the unclaimed two; the frame not taken
+    assert_eq!((last.acquired, last.used), (28, 17));
+    assert_eq!(last.causes, [0, 1, 1, 0, 7, 2]);
+}

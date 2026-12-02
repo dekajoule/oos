@@ -461,8 +461,10 @@ impl<P: port::Port> Loop<P> {
             match self.slow.step(mode, &s, &p, io!(self, stamp), &status) {
                 Ok(true) => self.dma.read_ok(),
                 Ok(false) => {}
-                Err(e) => self
-                    .read_failed(oos_hal::dho::seq::Error::Dma { kind: e.kind(), detail: format!("roll/scan: {}", e) }),
+                Err(e) => self.capture_failed(oos_hal::dho::seq::Error::Dma {
+                    kind: e.kind(),
+                    detail: format!("roll/scan: {}", e),
+                }),
             }
             return;
         }
@@ -483,7 +485,7 @@ impl<P: port::Port> Loop<P> {
         match seg_step(&mut self.segrun, (s, p), &mut self.batch.dma, io!(self, stamp)) {
             Ok(true) => self.dma.read_ok(),
             Ok(false) => {}
-            Err(e @ oos_hal::dho::seq::Error::Dma { .. }) => self.read_failed(e),
+            Err(e @ oos_hal::dho::seq::Error::Dma { .. }) => self.capture_failed(e),
             Err(e) => {
                 report(&self.out, format!("segments: {}", e));
                 seg_abort(&mut self.segrun, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock, &self.out);
@@ -562,6 +564,13 @@ impl<P: port::Port> Loop<P> {
         self.armed.retained = None;
         let mut g = lock(&self.out);
         (g.cal_progress, g.cal_result, g.cal_cancel) = (None, Some(res), false);
+    }
+
+    /// `read_failed` of a read that acquires (a batch, roll or scan, hardware segments, not STOP's view of the record
+    /// it holds): what the FPGA recorded is lost, and how many frames is unknown (`pipe::Counters::unknown`).
+    fn capture_failed(&mut self, e: oos_hal::dho::seq::Error) {
+        crate::board::pipe::Counters::add(&crate::board::pipe::counters().unknown, 1);
+        self.read_failed(e);
     }
 
     /// Every reader abandons capture state on a transfer failure; only recovery may disarm before the next capture.
@@ -726,7 +735,7 @@ impl<P: port::Port> Loop<P> {
             }
             // the FPGA did not deliver the play: counted, logged now and then, configured anew; the next arm
             // starts with the stop sequence
-            Err(e @ seq::Error::Dma { .. }) => self.read_failed(e),
+            Err(e @ seq::Error::Dma { .. }) => self.capture_failed(e),
             Err(e) => {
                 disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
                 status(format!("acquire: {}", e));

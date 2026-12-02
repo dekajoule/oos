@@ -832,6 +832,8 @@ impl Ui {
             if r.is_none() && self.bus_candidate_waiting() {
                 break;
             }
+            // a hardware record the zone or protocol trigger refuses below is not yet counted, neither used nor left
+            // out (ADR 0088 decision 7): a gap in the balance of `:SYSTem:PIPeline:COUNt?` (docs/scpi.md)
             match r {
                 Some(mut rec) if !crate::zone::pass(&self.m.zones, &rec.ch, rec.t0, rec.dt) => {
                     // zone trigger: not a qualifying record

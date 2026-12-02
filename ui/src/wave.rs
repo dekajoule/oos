@@ -693,6 +693,14 @@ impl Source {
         }
     }
 
+    /// Hardware source: the queued frames in flight (`board::Shared::queued`); 0 for the other sources.
+    pub fn hw_queued(&self) -> u64 {
+        match self {
+            Source::Hw { shared, .. } => hw(shared).queued(),
+            _ => 0,
+        }
+    }
+
     /// Hardware source: takes the newest `max` queued frames but the newest one (the fast display path draws them;
     /// the newest stays for `acquire`, which makes the full record for measurements, decoding and history). Older
     /// ones, and those of settings the screen has left, are dropped and counted under their cause (`drain_queue`).

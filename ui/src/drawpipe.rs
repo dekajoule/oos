@@ -394,6 +394,8 @@ impl Batch {
         }
         let end = (i + n).min(self.frames);
         self.next.store(end, Ordering::Relaxed);
+        let c = self.counters;
+        Counters::hand(&c.unclaimed, &c.drawing, (end - i) as u64);
         let share = if end == self.frames { lease.take() } else { lease.clone() };
         share.map(|s| (i..end, s))
     }
@@ -402,7 +404,7 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         let left = self.frames.saturating_sub(self.next.load(Ordering::Relaxed));
-        self.counters.exclude(Cause::Unclaimed, left as u64);
+        self.counters.exclude_from(&self.counters.unclaimed, Cause::Unclaimed, left as u64);
         self.live.fetch_sub(1, Ordering::Release);
     }
 }
@@ -756,6 +758,9 @@ impl Pipe {
     ) -> Arc<Batch> {
         let frames = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
         let next = AtomicUsize::new(first.min(frames));
+        // the frames to claim leave the acquisition thread's intake (those before `first` it leaves out itself)
+        let c = self.counters;
+        Counters::hand(&c.intake, &c.unclaimed, (frames - first.min(frames)) as u64);
         self.lent.fetch_add(1, Ordering::AcqRel);
         let lease = Lease { raw: Some(raw), home: self.home.clone(), lent: self.lent.clone() };
         let b = Arc::new(Batch {
@@ -809,7 +814,7 @@ impl Pipe {
         let Some((r, lease)) = b.claim(1) else { return true };
         let (v, stamp) = self.view_now();
         match v.filter(|_| b.stamp >= stamp) {
-            None => self.counters.exclude(Cause::ObsoleteView, r.len() as u64),
+            None => self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, r.len() as u64),
             Some(v) => {
                 if h.acc.as_ref().is_some_and(|a| a.gen != v.gen) {
                     self.help_done(h);
@@ -837,8 +842,11 @@ impl Pipe {
         let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
         let mut runs = std::mem::take(&mut Mail::lock(&self.mail).avg);
         let old: u64 = runs.iter().filter(|r| Some(r.gen) != gen).map(|r| r.frames as u64).sum();
-        self.counters.exclude(Cause::ObsoleteView, old);
+        let c = self.counters;
+        c.exclude_from(&c.drawing, Cause::ObsoleteView, old);
         runs.retain(|r| Some(r.gen) == gen);
+        // the step folds the others and counts them used
+        Counters::leave(&c.drawing, runs.iter().map(|r| r.frames as u64).sum());
         runs.sort_by_key(|r| r.seq);
         runs
     }
@@ -905,8 +913,10 @@ impl Pipe {
             got.triggered += a.triggered;
             got.oldest = oldest(got.oldest, a.oldest);
             crate::framestats::add_folds(&mut got.folds, &a.folds);
+            // the step counts them used
+            Counters::leave(&self.counters.drawing, a.frames);
         } else {
-            self.counters.exclude(Cause::ObsoleteView, a.frames);
+            self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
         // back to the drawers, which clear it
         Mail::lock(&self.mail).keep(a);
@@ -935,7 +945,7 @@ fn take_set(mail: &Mutex<Mail>, id: usize, spare: &mut Option<Acc>, v: &View, co
     match mb.parked[id].take() {
         Some(a) if a.gen == v.gen && a.dims() == v.dims() => return a,
         Some(old) => {
-            counters.exclude(Cause::ObsoleteView, old.frames);
+            counters.exclude_from(&counters.drawing, Cause::ObsoleteView, old.frames);
             mb.keep(old);
         }
         None => {}
@@ -1070,7 +1080,7 @@ fn publish(mail: &Mutex<Mail>, mut a: Acc, counters: &Counters) -> Option<Acc> {
                         o => (a, o),
                     };
                     if let Some(old) = old {
-                        counters.exclude(Cause::ObsoleteView, old.frames);
+                        counters.exclude_from(&counters.drawing, Cause::ObsoleteView, old.frames);
                         mb.keep(old);
                     }
                     mb.full = Some(keep);
@@ -1096,7 +1106,7 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
         let Some(v) = v.filter(|_| b.stamp >= stamp) else {
             // older settings or no fast path: the frames are dropped (counted when the batch goes)
             while let Some((r, _)) = b.claim(b.frames.max(1)) {
-                b.counters.exclude(Cause::ObsoleteView, r.len() as u64);
+                b.counters.exclude_from(&b.counters.drawing, Cause::ObsoleteView, r.len() as u64);
             }
             continue;
         };

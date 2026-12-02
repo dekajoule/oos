@@ -537,10 +537,15 @@ pub const QUEUE_SAMPLES: usize = 32 << 20;
 pub type HwShared = Arc<Mutex<Shared>>;
 
 impl Shared {
+    /// The queued frames in flight (`pipe::InFlight::queue`): all but the re-read ones, never an acquisition.
+    pub fn queued(&self) -> u64 {
+        self.queue.iter().filter(|f| !f.reread).count() as u64
+    }
+
     /// Leaves every queued frame out: counted in `dropped` and in the pipeline's counters `c` under `cause`, except
     /// a re-read frame, which was never an acquisition of its own.
     pub fn discard_queue(&mut self, cause: pipe::Cause, c: &pipe::Counters) {
-        let n = self.queue.iter().filter(|f| !f.reread).count() as u64;
+        let n = self.queued();
         self.queue.clear();
         self.dropped += n;
         c.exclude(cause, n);

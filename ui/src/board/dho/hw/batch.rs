@@ -15,6 +15,7 @@ use super::settings::raw_newest;
 use super::slow::Io;
 use super::units::{hw_status_on, mask_map, unit_key, UnitGuard};
 use super::{execute, port, report, since};
+use crate::board::pipe::counters;
 use crate::board::{lock, Frame, QUEUE_MAX, QUEUE_SAMPLES};
 use oos_hal::dho::boot::Clock;
 use oos_hal::dho::bus::{Bus, DmaBuf};
@@ -117,7 +118,7 @@ impl BatchRun {
             _ => count,
         };
         let avail = self.dma.data().len().checked_div(fb).map_or(0, |n| (shown as usize).min(n));
-        crate::board::pipe::Counters::add(&crate::board::pipe::counters().acquired, avail as u64);
+        counters().acquire(avail as u64);
         // batch mode (drawpipe.rs): the newest frame to the queue, the others with the buffer itself to the
         // deposit workers, the next batch read into a buffer they gave back
         let pipe = crate::board::pipe::workers().filter(|x| after.is_none() && avail > 1 && x.accepting());
@@ -190,7 +191,7 @@ impl BatchRun {
                         codes: Some(codes),
                     });
                 }
-                None => crate::board::pipe::counters().exclude(crate::board::pipe::Cause::NoBuffer, avail as u64 - 1),
+                None => counters().exclude_intake(crate::board::pipe::Cause::NoBuffer, avail as u64 - 1),
             }
             // two frames: the newest is frame 1
             if avail == 2 && f1_off {
@@ -568,6 +569,9 @@ fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, left: Lef
     if let Some(f) = g.queue.back() {
         g.frame = f.clone();
     }
+    // the batch's frames are queued or counted left out: none of them is the thread's any more (those fed to the
+    // workers left its intake when they were fed)
+    crate::board::pipe::Counters::leave(&c.intake, (read + left.not_taken + left.filtered) as u64);
     drop(g);
 }
 
@@ -621,6 +625,7 @@ mod queue_tests {
     fn frames_the_queue_leaves_out_are_counted_by_cause() {
         let out: crate::board::HwShared = Default::default();
         let c = Counters::default();
+        c.acquire(6 + QUEUE_MAX as u64 + 2);
         let frames = |n: usize| (0..n).map(|_| Frame::default()).collect::<Vec<_>>();
         queue(&out, frames(3), 6, Left { not_taken: 2, filtered: 1 }, &c);
         assert_eq!(c.by_cause(), ([0, 2, 1, 0, 0, 0], 3));
@@ -635,6 +640,9 @@ mod queue_tests {
         assert_eq!(c.by_cause(), ([0, 2, 1, 3, 2, 0], 8));
         let g = lock(&out);
         assert_eq!((c.read().2, g.dropped, g.queue.len()), (8, 8, QUEUE_MAX));
+        // every frame of the batches left the thread's intake: acquired is dropped plus queued
+        let inv = c.in_flight(|| g.queued(), 0);
+        assert_eq!((inv.intake, c.read().0), (0, c.read().2 + inv.total()));
         // the batch's split: frames the screen does not take, and a frame 0 left out on its own (`decoded`)
         assert_eq!(Left::split(10, 4, 1), Left { not_taken: 6, filtered: 0 });
         assert_eq!(Left::split(10, 10, 1), Left { not_taken: 0, filtered: 1 });
