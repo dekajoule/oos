@@ -366,8 +366,14 @@ impl Ui {
         {
             drew = self.step_live(dt_wall, persist, hw_seg);
         } else if !session {
-            // stopped: the whole stored record for the view shown (read again by the thread, `stop_replay`), then
-            // redraw the stored record with the current scale/offset
+            // stopped: what the thread queues or the drawers hand on after the STOP is never shown (RUN starts from new
+            // frames): left out at once, so nothing stays in flight at rest (ADR 0088 decision 7)
+            self.src.hw_stopped();
+            if let Some(p) = crate::drawpipe::pipe() {
+                p.discard(true, true);
+            }
+            // the whole stored record for the view shown (read again by the thread, `stop_replay`), then redraw the
+            // stored record with the current scale/offset
             self.step_stopped_redraw();
         }
         // what this step's picture shows (`:SYSTem:PIPeline:PICTures?`, ADR 0088 decision 7)

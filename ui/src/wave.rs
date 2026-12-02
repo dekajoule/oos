@@ -386,6 +386,14 @@ impl Source {
         false
     }
 
+    /// Stopped: the frames queued after the picture of the STOP are left out as an obsolete view, as RUN leaves them
+    /// out (`board::Shared::discard_queue`); none of them is shown before it.
+    pub fn hw_stopped(&self) {
+        if let Source::Hw { shared, .. } = self {
+            hw(shared).discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
+        }
+    }
+
     /// Invalidate work already in flight when CLEAR discards the accepted capture.
     pub fn hw_clear(&self, m: &mut Model) {
         if let Source::Hw { shared, .. } = self {

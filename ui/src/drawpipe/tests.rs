@@ -1506,3 +1506,46 @@ fn the_screens_mode_switches_leave_no_deposit_in_flight() {
     step(&mut ui);
     assert_eq!((held(), obsolete()), (0, 27), "Average -> Normal");
 }
+
+// Break it catches (unit 2026-12-02: one frame in flight 3 s after :STOP): the newest frame of the batch that ends
+// after a STOP, queued by the thread, and the drawers' set of it staying in flight at rest. Through `Ui::step` in
+// STOP; the queue counts into the process's counters, the pipe into its own.
+#[test]
+fn nothing_stays_in_flight_at_rest_after_stop() {
+    use crate::wave::Source;
+    let c = fresh();
+    let pipe: &'static Pipe = Box::leak(Box::new(Pipe::start(0, false, c)));
+    let _own = own(pipe);
+    let (bytes, fb, s, p) = batch(10, 1408, false);
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = crate::ui::Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let m = model(1e-7, false, false);
+    (ui.m.tscale, ui.m.ch, ui.m.trig_level, ui.m.run) = (m.tscale, m.ch.clone(), 0.0, RunState::Run);
+    let queue = |stamp| {
+        let newest = crate::board::dho::hw::decode(&bytes[9 * fb..], &s, &p, 0);
+        shared.lock().unwrap().queue.push_back(Frame { stamp, ..newest });
+    };
+    for _ in 0..2 {
+        queue(ui.m.hw_stamp);
+        ui.step(1.0 / 30.0);
+    }
+    assert!(ui.counts.wfm_total > 0 && pipe.accepting(), "records shown before the STOP");
+    ui.m.run = RunState::Stop;
+    ui.step(1.0 / 30.0);
+    // the thread holds and answers the STOP's request for its final frame (`Shared::final_ack`): the step stops
+    {
+        let mut g = shared.lock().unwrap();
+        (g.hold, g.final_ack) = (true, g.final_req);
+    }
+    ui.step(1.0 / 30.0);
+    // then the batch armed before the STOP ends: its frames drawn and handed on, its newest queued
+    let b = pipe.feed_codes(Box::new(Bytes(bytes[..9 * fb].to_vec())), fb, 0, 9, ui.m.hw_stamp, dec(&s, &p), None);
+    let mut hp = Helper::default();
+    while pipe.help(&mut hp) {}
+    drop(b);
+    queue(ui.m.hw_stamp);
+    ui.step(1.0 / 30.0);
+    let held = c.unclaimed.load(Ordering::Relaxed) + c.drawing.load(Ordering::Relaxed);
+    assert_eq!((shared.lock().unwrap().queued(), held), (0, 0), "in flight at rest after STOP");
+    assert_eq!(c.by_cause().0[Cause::ObsoleteView as usize], 9);
+}

@@ -435,13 +435,14 @@ mod tests {
         // after it, wait for that actual snapshot before testing stopped repaint.
         until(&mut ui, |ui| ui.azr.eye.is_some());
         assert_eq!((ui.counts.records, ui.counts.wfm_total), (before.0 + 1, before.1 + 1));
-        assert_eq!(shared.lock().unwrap().queue.len(), 1);
         assert!(ui.azr.eye_auto.snapshot_caption().unwrap().contains(&format!("CH1 #{}", ui.counts.records)));
         let stopped = (ui.counts.records, ui.counts.wfm_total, ui.azr.eye.as_ref().unwrap().records);
         for _ in 0..4 {
             ui.step(0.02);
         }
         assert_eq!((ui.counts.records, ui.counts.wfm_total, ui.azr.eye.as_ref().unwrap().records), stopped);
+        // the next candidate is never taken in STOP: left out as an obsolete view, nothing stays in flight
+        assert_eq!(shared.lock().unwrap().queue.len(), 0);
     }
 
     #[test]
