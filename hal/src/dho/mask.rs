@@ -61,6 +61,13 @@ pub mod scu {
 
 /// Columns of the table; the stock system always fills all of them and spreads them over the whole record.
 pub const COLUMNS: usize = 1000;
+/// Record samples from `pre` to the trigger the software test aligns on, where the table puts the trigger
+/// (docs/fork/hwmask.md, "Rounds 19 and 20"). Verified on a DHO804 in the fork, one channel: 6.23 to 6.84 at 20 us/div
+/// 10k, 200 us/div 10k and 100k, 1 ms/div 10k; with 6.5 the hardware verdicts agree with the software test at those
+/// four, with 0 the table missed a 10 us shift at 200 us/div 10k and failed every clean frame at 1 ms/div 10k. Verified
+/// on the DHO924S (2026-12-02) at 10k from 20 us/div to 1 ms/div, one channel. Assumed at other rates, depths, channel
+/// sets and column layouts.
+pub const SKEW: f64 = 6.5;
 /// Largest strobe count the comparator takes (0x1184 bits 9:0).
 pub const MAX_COUNT: u32 = 1023;
 
@@ -123,6 +130,8 @@ pub struct Map {
     pub layout: Layout,
     /// columns with their limits enabled (others test nothing): to find the failing ones
     pub range: (u16, u16),
+    /// record samples from `pre` to where the mask table puts the trigger (`SKEW`); the zone table does not use it
+    pub skew: f64,
 }
 
 impl Default for Map {
@@ -136,6 +145,7 @@ impl Default for Map {
             invert: false,
             layout: Layout::Record,
             range: (0, COLUMNS as u16 - 1),
+            skew: SKEW,
         }
     }
 }
@@ -182,7 +192,8 @@ impl Map {
     }
 
     /// Parses `key=value` into the map: domain readout|pregain, cpd <codes/div>, mid <code>, shift <bits>, offs
-    /// <8-bit codes>, invert 0|1, cols record|clocks|stock|<count>|raw:<count>:<samples per strobe>, range <a>-<b>.
+    /// <8-bit codes>, invert 0|1, cols record|clocks|stock|<count>|raw:<count>:<samples per strobe>, range <a>-<b>,
+    /// skew <record samples>.
     pub fn set(&mut self, kv: &str) -> Result<(), String> {
         let (k, v) = kv.split_once('=').ok_or_else(|| format!("no '=' in {}", kv))?;
         let (k, v) = (k.trim(), v.trim());
@@ -224,6 +235,7 @@ impl Map {
                 let (a, b) = (num(a)? as u16, num(b)? as u16);
                 self.range = (a.min(b), a.max(b));
             }
+            "skew" => self.skew = num(v)?,
             _ => return Err(format!("unknown key {}", k)),
         }
         Ok(())
@@ -240,7 +252,7 @@ impl Map {
         };
         let d = if self.domain == Domain::PreGain { "pregain" } else { "readout" };
         format!(
-            "domain={} cpd={} mid={} shift={} offs={} invert={} cols={} range={}-{}",
+            "domain={} cpd={} mid={} shift={} offs={} invert={} cols={} range={}-{} skew={}",
             d,
             self.codes_per_div,
             self.mid,
@@ -249,7 +261,8 @@ impl Map {
             self.invert as u8,
             cols,
             self.range.0,
-            self.range.1
+            self.range.1,
+            self.skew
         )
     }
 }
@@ -287,15 +300,16 @@ impl Timing {
 
 /// The table for the volt bands `lo`/`hi` (spread over the screen, as the software mask) under `map`: one column per
 /// hardware column of `map.layout`, each the union of the bands its samples cover on the screen; columns outside
-/// `map.range`, beyond the record or not wholly on the screen test nothing. The record is longer than the screen (1.6 times at
-/// 10k points from 20 us/div, unit round 5), so the columns map by time, not by fraction of the record.
+/// `map.range`, beyond the record or not wholly on the screen test nothing. The record is longer than the screen (1.6
+/// times at 10k points from 20 us/div, unit round 5), so the columns map by time, not by fraction of the record, with
+/// the trigger `map.skew` samples after `pre`.
 pub fn table_map(lo: &[f32], hi: &[f32], t: &Timing, scale: f64, offset: f64, gain: f64, map: &Map) -> Vec<Column> {
     let (cols, _, per) = map.layout(t.points, t.mask);
     let pts = t.points.max(1) as f64;
     (0..cols)
         .map(|c| {
             let (k0, k1) = (c as f64 * per, (c + 1) as f64 * per);
-            let (f0, f1) = (t.screen_at(k0), t.screen_at(k1));
+            let (f0, f1) = (t.screen_at(k0 - map.skew), t.screen_at(k1 - map.skew));
             // a column reaching past a screen edge holds samples the software mask never sees: it tests nothing
             if k0 >= pts || f0 < 0.0 || f1 > 1.0 || c < map.range.0 as usize || c > map.range.1 as usize {
                 return Column { lo: 0, hi: CODE_MAX as u8, lo_en: false, hi_en: false };
@@ -537,10 +551,14 @@ mod tests {
             "invert=1",
             "cols=clocks",
             "range=10-20",
+            "skew=-3.5",
         ] {
             m.set(kv).unwrap();
         }
-        assert_eq!(m.text(), "domain=pregain cpd=6848 mid=32000 shift=8 offs=-2.5 invert=1 cols=clocks range=10-20");
+        assert_eq!(
+            m.text(),
+            "domain=pregain cpd=6848 mid=32000 shift=8 offs=-2.5 invert=1 cols=clocks range=10-20 skew=-3.5"
+        );
         let mut back = Map::default();
         for kv in m.text().split(' ') {
             back.set(kv).unwrap();
@@ -557,7 +575,28 @@ mod tests {
                 && m.set("domain=raw").is_err()
                 && m.set("nope=1").is_err()
                 && m.set("cpd").is_err()
+                && m.set("skew=x").is_err()
         );
+        assert!(Map::default().text().ends_with(" skew=6.5"));
+    }
+
+    /// Round 20: the trigger lies `skew` samples after `pre`; the table moves with it.
+    #[test]
+    fn skew_moves_the_table_against_the_record() {
+        // the record is the screen, 10 samples per column; band 500 (the screen centre) reaches +2 V
+        let (lo, mut hi) = (vec![-1.0f32; 1000], vec![1.0f32; 1000]);
+        hi[500] = 2.0;
+        let t = Timing { points: 10_000, pre: 5000, rate: 10_000_000, mask: 1, screen: (-0.5e-3, 1e-3) };
+        let wide = Column::of_band(-1.0, 2.0, 1.0, 0.0);
+        // one column of skew: the wide band moves from column 500 to 501, column 0 starts left of the screen
+        let tab = table_map(&lo, &hi, &t, 1.0, 0.0, 1.0, &Map { skew: 10.0, ..Map::default() });
+        assert!(tab[501] == wide && tab[500] != wide && tab[499] != wide);
+        assert!(!tab[0].lo_en && !tab[0].hi_en && tab[1].lo_en);
+        // the default half a column and more: column 500 holds samples 5000..5010, the screen sees them 6.5 earlier,
+        // so it spans bands 499 and 500
+        let tab = table_map(&lo, &hi, &t, 1.0, 0.0, 1.0, &Map::default());
+        assert!(tab[500] == wide && tab[501] == wide && tab[499] != wide);
+        assert!(!tab[0].lo_en && tab[1].lo_en);
     }
 
     #[test]
@@ -565,7 +604,8 @@ mod tests {
         // 1000 source bands over the screen: -1..1 V, band 500 (the screen centre) reaches +2 V
         let (mut lo, mut hi) = (vec![-1.0f32; 1000], vec![1.0f32; 1000]);
         hi[500] = 2.0;
-        let d = Map::default();
+        // no skew: the record's columns line up with the screen bands
+        let d = Map { skew: 0.0, ..Map::default() };
         // a record that is the screen: 10,000 samples at 10 MSa/s, trigger in the middle, screen -0.5..0.5 ms
         let same = Timing { points: 10_000, pre: 5000, rate: 10_000_000, mask: 1, screen: (-0.5e-3, 1e-3) };
         let t = table_map(&lo, &hi, &same, 1.0, 0.0, 1.0, &d);
@@ -595,7 +635,7 @@ mod tests {
         let (lo, mut hi) = (vec![-1.0f32; 1000], vec![1.0f32; 1000]);
         hi[500] = 2.0;
         let t = Timing { points: 10_000, pre: 5000, rate: 6_250_000, mask: 1, screen: (-0.5e-3, 1e-3) };
-        let tab = table_map(&lo, &hi, &t, 1.0, 0.0, 1.0, &Map::default());
+        let tab = table_map(&lo, &hi, &t, 1.0, 0.0, 1.0, &Map { skew: 0.0, ..Map::default() });
         // column 500 holds samples 5000..5010, t = 0..1.6 us: screen fraction 0.5..0.5016, band 500
         assert_eq!(tab[500], Column::of_band(-1.0, 2.0, 1.0, 0.0));
         // the screen spans samples 1875..8125: columns 187..812; outside, nothing is tested

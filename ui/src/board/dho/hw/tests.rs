@@ -19,7 +19,8 @@ use super::settings::{
 use super::slow::{scan_gap, scan_la_pos, scan_write};
 use super::trim::{overlay_in_use, TrimPending, CORE_OFFSET, TRIM_HOLD};
 use super::units::{
-    dvm_step, hw_merge, mask_map_from, unit_key, DvmKey, DvmStep, UnitGuard, DVM_HW, HW_STATUS_OFF, MASK_HW, ZONE_HW,
+    dvm_step, hw_merge, mask_map_from, unit_key, DvmKey, DvmStep, UnitGuard, DVM_HW, HW_STATUS_OFF, MASK_HW,
+    UNIT_RETRY_US, ZONE_HW,
 };
 use crate::board::{lock, Frame, Slow};
 use crate::model::*;
@@ -373,6 +374,7 @@ fn mask_map_from_conf_lines() {
     let m =
         mask_map_from("mask.hw = on\nmask.map.domain = pregain\nmask.map.cols = stock # sweep\nmask.map.shift = x\n");
     assert_eq!((m.domain, m.layout, m.shift), (Domain::PreGain, Layout::Stock, 8));
+    assert_eq!(mask_map_from("mask.map.skew = -2\n").skew, -2.0);
 }
 
 #[test]
@@ -408,10 +410,10 @@ fn mask_table_follows_the_screen_when_the_record_is_longer() {
     use oos_hal::dho::mask;
     let (n, pre, rate) = (10_000usize, 5_000u32, 6_250_000u64);
     let dt = 1.0 / rate as f64;
-    // 0 / 3 V, 1 kHz, rising edge at the trigger; `shift` seconds later
+    // 0 / 3 V, 1 kHz, rising edge at the trigger (`mask::SKEW` samples after `pre`, round 20); `shift` seconds later
     let wave = |shift: f64| -> Vec<f32> {
         (0..n)
-            .map(|k| (k as f64 - pre as f64) * dt - shift)
+            .map(|k| (k as f64 - pre as f64 - mask::SKEW) * dt - shift)
             .map(|t| if (t * 1e3).rem_euclid(1.0) < 0.5 { 3.0 } else { 0.0 })
             .collect()
     };
@@ -447,13 +449,49 @@ fn a_stalling_unit_is_dropped_for_its_settings() {
     let mut g = UnitGuard::default();
     // a stall without the unit, or a good batch in between, does not count
     assert!(!g.batch(true, false, k) && !g.batch(true, true, k) && !g.batch(false, true, k) && !g.batch(true, true, k));
-    assert!(!g.blocks(&k));
+    assert!(!g.blocks(&k, 0));
     // two in a row with the unit running: blocked for these settings only
     assert!(g.batch(true, true, k));
-    assert!(g.blocks(&k) && !g.blocks(&other));
+    // the loop's clock, us: the block's time starts with the first pass that keeps the unit off
+    let t0 = 7_000_000;
+    assert!(g.blocks(&k, t0) && !g.blocks(&other, t0));
     // another mapping tries again
     let swept = unit_key(&s, oos_hal::dho::mask::Map { layout: oos_hal::dho::mask::Layout::Clocks, ..map });
-    assert!(!g.blocks(&swept));
+    assert!(!g.blocks(&swept, t0));
+    // the first block lapses once; a second block of the same settings stays
+    let later = t0 + UNIT_RETRY_US;
+    assert!(g.blocks(&k, later - 1) && !g.blocks(&k, later));
+    assert!(!g.batch(true, true, k) && g.batch(true, true, k));
+    assert!(g.blocks(&k, later) && g.blocks(&k, later + UNIT_RETRY_US * 10));
+}
+
+/// A stall with the old settings and one with the new ones (a stall depends on what ran before): no block. Settings A
+/// stall once, then B twice: B is blocked after its own two stalls, A not; it is B's first block, so it lapses.
+#[test]
+fn stalls_across_a_settings_change_do_not_block() {
+    let map = oos_hal::dho::mask::Map::default();
+    let s = Settings::default();
+    let (a, b) = (unit_key(&s, map), unit_key(&Settings { depth: 100_000, ..s.clone() }, map));
+    let mut g = UnitGuard::default();
+    assert!(!g.batch(true, true, a) && !g.batch(true, true, b));
+    assert!(!g.blocks(&b, 0) && !g.blocks(&a, 0));
+    assert!(g.batch(true, true, b));
+    assert!(g.blocks(&b, 0) && !g.blocks(&a, 0) && !g.blocks(&b, UNIT_RETRY_US));
+}
+
+/// The guard keeps one blocked key: a "second block" is one of the settings still kept. A blocked, then B blocked,
+/// then A blocked again: A's block is a first block again and lapses; B blocked twice in a row stays.
+#[test]
+fn a_second_block_is_one_of_the_last_blocked_settings() {
+    let map = oos_hal::dho::mask::Map::default();
+    let s = Settings::default();
+    let (a, b) = (unit_key(&s, map), unit_key(&Settings { depth: 100_000, ..s.clone() }, map));
+    let mut g = UnitGuard::default();
+    let block = |g: &mut UnitGuard, k| !g.batch(true, true, k) && g.batch(true, true, k);
+    assert!(block(&mut g, a) && block(&mut g, b) && block(&mut g, a));
+    assert!(g.blocks(&a, 0) && !g.blocks(&a, UNIT_RETRY_US) && !g.blocks(&b, 0));
+    assert!(block(&mut g, b) && block(&mut g, b));
+    assert!(g.blocks(&b, 0) && g.blocks(&b, UNIT_RETRY_US * 10));
 }
 
 #[test]

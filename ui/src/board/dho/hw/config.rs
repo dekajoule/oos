@@ -45,7 +45,8 @@ impl Request {
     /// `Shared::unit_blocked`), the LA's zero codes `la_cal`. None when the UI asks for no acquisition.
     pub(super) fn read(
         out: &HwShared,
-        guard: &UnitGuard,
+        guard: &mut UnitGuard,
+        now_us: u64,
         la_cal: oos_hal::dho::la::Cal,
         program_afe: bool,
         applied: Option<&Settings>,
@@ -70,14 +71,15 @@ impl Request {
         raw_for_ui(&mut want, needs_raw);
         let map = mask_map();
         let key = unit_key(if hold { applied.unwrap_or(&want) } else { &want }, map);
-        if guard.blocks(&key) {
+        let blocked = guard.blocks(&key, now_us);
+        if blocked {
             hw_merge(&mut want, None, None, map);
         } else {
             hw_merge(&mut want, mask_want.as_ref(), zone_want.as_ref(), map);
         }
         {
             let mut g = lock(out);
-            let why = guard.blocks(&key).then(|| {
+            let why = blocked.then(|| {
                 "the mask/zone unit stopped the acquisition with these settings: tested in software".to_string()
             });
             if g.unit_blocked != why {
@@ -109,9 +111,11 @@ impl<P: port::Port> Loop<P> {
             }
             self.armed.retained = None;
             self.batch.fresh = None;
+            let now_us = self.clock.now_us();
             if let Some(mut req) = Request::read(
                 &self.out,
-                &self.guard,
+                &mut self.guard,
+                now_us,
                 self.la_cal,
                 self.program_afe,
                 self.config.current.as_ref().map(|c| &c.0),
