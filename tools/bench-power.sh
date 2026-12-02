@@ -240,12 +240,20 @@ mcu_restart() {
 		printf '%s\n' "$out" | grep -qx held || stop "mcu: the scope does not answer: nothing known to be sent"
 		printf '%s\n' "$out" | grep -qx closed ||
 			stop "mcu: the session ended before the card was closed: not known whether the restart was sent"
-		printf '%s\n' "$out" | grep -qx sent ||
-			stop "mcu: the session ended after the card was closed: not known whether the restart was sent" \
-				"(the scope finishes by itself: the restart, or the card writable again after 3 s);" \
-				"status or --until-started tells"
+		# after `closed` without `sent` the scope finishes by itself: the restart, or the card writable again after
+		# 3 s. A good restart lands here too when the cut ends the session before `sent` arrives. The boot id tells:
+		# a wait goes on and settles it; without one the tool names the boot id from before.
+		if ! printf '%s\n' "$out" | grep -qx sent; then
+			[ $watch = 1 ] || stop "mcu: the session ended after the card was closed: not known whether the restart" \
+				"was sent. The scope finishes by itself (the restart, or the card writable again after 3 s); its boot" \
+				"id was ${old:-not read}: if /proc/sys/kernel/random/boot_id on the scope now says something else, it" \
+				"restarted"
+			echo "mcu: the session ended after the card was closed: not known yet whether the restart was sent;" \
+				"the wait tells (a new boot id)" >&2
+			return 0
+		fi
 		echo "restart sent: the session ended after the frame was written, as the cut ends it" \
-			"(--until-started confirms the start)"
+			"(--until-started or --until-up confirm the start)"
 		;;
 	1) stop "mcu: the update lock of the scope is taken, or flock or the lock file is missing there" ;;
 	3) stop "mcu: oos-update runs on the scope: wait until it is done" ;;
@@ -374,6 +382,8 @@ if [ $watch = 1 ]; then
 	*) stop "--until-started and --until-up go with on or cycle" ;;
 	esac
 fi
+# the boot id before an mcu restart: a wait compares with it, and a restart not known to be sent names it
+[ "$cmd:$power:$watch" != cycle:mcu:0 ] || old=$(ct=5 scope "$id_cmd" </dev/null 2>/dev/null) || old=
 case $cmd in
 status) outlet status ;;
 on) outlet on; echo on ;;

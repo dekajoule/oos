@@ -34,7 +34,8 @@ esac
 # - the mcu restart (`sh -s`, the script on its input, which takes the lock): a scope whose lock is taken (exit 1) or
 #   busy (exit 3);
 #   else `held`; MCU=other: not a dho board (exit 4), MCU=busycard: the card not closed (exit 6), MCU=dropped: the
-#   session drops before `closed` (255), MCU=closedonly: after `closed`, before the frame (255); else `closed`, the
+#   session drops before `closed` (255), MCU=closedonly: after `closed`, before the frame (255), MCU=closedcut: after
+#   `closed` the power goes but `sent` is lost on the way (255, a race of a good restart); else `closed`, the
 #   restart logged, `sent`, and the power goes (255; the time in $STATE/restarted), or MCU=stays (no cut, exit 5), or
 #   MCU=noreopen (no cut, the card not writable again, exit 7), or MCU=nowrite (the port not written, exit 9). A
 #   script without the frame's port is refused (exit 99).
@@ -71,6 +72,7 @@ case $cmd in
 	esac
 	echo closed
 	[ "${MCU:-cuts}" != closedonly ] || exit 255
+	if [ "${MCU:-cuts}" = closedcut ]; then echo restart >> "$LOG"; date +%s > "$STATE/restarted"; exit 255; fi
 	[ "${MCU:-cuts}" != nowrite ] || { echo "the frame could not be written"; exit 9; }
 	echo restart >> "$LOG"
 	echo sent
@@ -333,6 +335,22 @@ class BenchPower(unittest.TestCase):
         self.assertIn("still waiting for: ready", out)
         rc, out, _ = self.run_tool("on", "--until-up", power=f"cmd:{self.dir / 'outlet'}")
         self.assertEqual(rc, 2, "on --until-up is for a scope that is off: " + out)
+
+    def test_a_restart_not_known_to_be_sent(self):
+        # the session ended after `closed` and before `sent`: the tool does not know whether the frame went. Without a
+        # wait it says how to tell, with the boot id from before; with one, the boot id of the wait settles it
+        rc, out, calls = self.run_tool("cycle", power="mcu", MCU="closedonly")
+        self.assertEqual((rc, calls), (2, []), out)
+        self.assertIn("not known whether the restart was sent", out)
+        self.assertIn("boot id was old", out)
+        self.assertIn("/proc/sys/kernel/random/boot_id", out)
+        rc, out, calls = self.run_tool("cycle", "--until-up", power="mcu", MCU="closedcut")
+        self.assertEqual((rc, calls), (0, ["restart"]), "the power went: the wait finds the new start: " + out)
+        self.assertIn("not known yet", out)
+        self.assertRegex(out, r"(?m)^ready +\d+ s", out)
+        rc, out, calls = self.run_tool("cycle", "--until-started", "--timeout", "4", power="mcu", MCU="closedonly")
+        self.assertEqual((rc, calls), (1, []), "no restart: the old boot stays, the wait ends without a start: " + out)
+        self.assertIn("still waiting for: down", out)
 
     def test_until_started_needs_a_verdict(self):
         # no answer, or no start-up line, after the watcher ended: the start is not known to be good
