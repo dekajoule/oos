@@ -213,6 +213,19 @@ a writable mount at `/oos`. Status 1 can mean preen only marked the filesystem c
 After status 1, a separate forced read-only check (`e2fsck -fn`) must return 0 before mounting. Any other preen
 status, including a request to reboot, or any verification failure leaves the partition unmounted. Boot logs the
 failed check and its status in `/tmp/oos-data.log` and continues with persistent OOS storage unavailable.
+Without `/oos`, saved OOS calibration is unavailable and stock calibration is used; saving self-calibration results
+to `/oos` is refused. With the default save directory, manual setup saves go to `/tmp/oos` in RAM and do not survive
+power-off. Screenshots and CSV still go to the configured path or USB/RAM as before.
+
+One-shot selects stock for the next power-on. On an ordinary boot with the default update state directory missing,
+`oos-update boot` skips trial processing: the start is not counted or confirmed, and persist cannot re-arm OOS.
+Mode changes, arm and confirm with standard state paths are refused.
+
+Check `/tmp/oos-data.log`. Follow [the SD card backup guide](sdcard-backup.md) to back up the card holding the
+unavailable `/oos`. Keep that card and its verified whole-card image intact, and use a separate verified clone.
+Locate the OOS data filesystem on the clone using `OOS_OOSDATA_LBA` and `OOS_OOSDATA_SECTORS` in `/etc/oos-board`.
+Have it repaired on the clone with maintainer assistance, then boot the clone and confirm a successful mount in the log.
+
 The mount decision is host-tested with synthetic results. Writable mounting and check time after both an orderly
 shutdown and an unclean shutdown still need verification on hardware.
 
