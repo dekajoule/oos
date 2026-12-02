@@ -163,6 +163,10 @@ pub struct Http<U> {
     pub acl: oos_system::netacl::Shared,
     /// the addresses the identification page names
     offer: Offer,
+    /// how long a request may stay without data, and in all (`IDLE_S`, `DEADLINE_S`; a test sets them far out, so the
+    /// time a loaded computer takes does not decide it, ADR 0020)
+    idle: std::time::Duration,
+    deadline: std::time::Duration,
 }
 
 /// The body of an answer of the program (`Site::answer`): made, or made on a sender thread of the server when making
@@ -362,6 +366,8 @@ impl<U: Send + 'static> Http<U> {
             sending: Vec::new(),
             acl: oos_system::netacl::Shared::default(),
             offer: Offer::default(),
+            idle: std::time::Duration::from_secs(IDLE_S),
+            deadline: std::time::Duration::from_secs(DEADLINE_S),
         }
     }
 
@@ -480,7 +486,8 @@ impl<U: Send + 'static> Http<U> {
                     continue;
                 }
                 dead = true;
-            } else if t.elapsed().as_secs() > IDLE_S || t_acc.elapsed().as_secs() > DEADLINE_S {
+            } else if t.elapsed().as_secs() > self.idle.as_secs() || t_acc.elapsed().as_secs() > self.deadline.as_secs()
+            {
                 dead = true;
             }
             if dead {

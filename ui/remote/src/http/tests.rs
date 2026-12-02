@@ -310,12 +310,14 @@ fn a_body_made_later_is_sent_whole() {
     }
 }
 
-/// The accounting of docs/http.md ("Memory and service bounds"), on loopback: a slow upload keeps exactly the room its
-/// head announced and grows as its bytes come; an ordinary client is answered while it is still being read; the room
-/// is given back when the slow client goes away, and when the web remote is switched off.
+/// The accounting of docs/http.md ("Memory and service bounds"), on loopback: a slow upload keeps the room its head
+/// announced and grows as its bytes come, never past it; an ordinary client is answered while it is still being read;
+/// the room is given back when the slow client goes away, and when the web remote is switched off.
 #[test]
 fn a_slow_upload_holds_its_own_room_and_lets_another_client_through() {
     let mut h = Http::<()>::open(0);
+    // the request deadlines far out: a loaded computer does not decide the test (ADR 0020)
+    (h.idle, h.deadline) = (Duration::from_secs(3600), Duration::from_secs(3600));
     let port = h.port().unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(60);
     // polls until `done` holds (a condition, not a time: ADR 0020)
@@ -332,10 +334,11 @@ fn a_slow_upload_holds_its_own_room_and_lets_another_client_through() {
     slow.write_all(head.as_bytes()).unwrap();
     slow.write_all(&chunk).unwrap();
     wait(&mut h, &mut |h| h.pending.first().is_some_and(|p| p.req.len() >= head.len() + chunk.len()));
-    // the whole request in one allocation of the announced size, not more
+    // the room is kept for the announced size: the request reads no further than that (the allocator may round the
+    // allocation up, so its capacity is no measure of its own)
     let p = &h.pending[0];
     assert_eq!((p.need, p.large), (Some(head.len() + BODY), false));
-    assert_eq!(p.req.capacity(), head.len() + BODY, "room kept for the slow upload");
+    assert!(p.req.capacity() >= head.len() + BODY, "room kept for the slow upload");
     // an ordinary client is answered while the slow one is read
     let mut other = TcpStream::connect(("127.0.0.1", port)).unwrap();
     other.write_all(b"GET /style.css HTTP/1.1\r\n\r\n").unwrap();
@@ -360,8 +363,10 @@ fn a_slow_upload_holds_its_own_room_and_lets_another_client_through() {
     // it progresses as its bytes come, within its room
     slow.write_all(&chunk).unwrap();
     wait(&mut h, &mut |h| h.pending[0].req.len() >= head.len() + 2 * chunk.len());
-    let held: usize = h.pending.iter().map(|p| p.req.capacity()).sum();
-    assert_eq!(held, head.len() + BODY, "the service holds the slow upload's room and nothing more");
+    // one request is held, sized by its own head, and none of the answered client's
+    let held: Vec<Option<usize>> = h.pending.iter().map(|p| p.need).collect();
+    assert_eq!(held, [Some(head.len() + BODY)], "the service holds the slow upload and nothing more");
+    assert!(h.pending[0].req.len() <= head.len() + BODY);
     // the client goes away: its room is given back at the next pass
     drop(slow);
     wait(&mut h, &mut |h| h.pending.is_empty());
