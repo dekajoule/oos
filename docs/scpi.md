@@ -36,7 +36,7 @@ Waveform names are `CHAN1` through `CHAN4` as available on the model, and `R1` t
 
 | Command | Meaning |
 | --- | --- |
-| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version>`. On a computer the serial can be `0`. |
+| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version> build <build>`: the fourth field names the image's build (the first word of `/etc/oos-build`, letters, digits and `-._` only), so two builds of one release can be told apart; it stays one field. Without a build file (a computer, a test) the field is `oos-ui <version>` as before. On a computer the serial can be `0`. |
 | `*RST` | Restore the app's default configuration. This changes the acquisition workspace. The waveform transfer starts again too: `:WAV:SOURce CHAN1`, `:MODE NORMal`, `:FORMat BYTE`, `:STARt 1`, `:STOP` through the last point. |
 | `*CLS` | Clear the SCPI error/status state and pending operation-complete event registrations. Does not clear waveform memory. |
 | `*OPC?` | Wait for the defined finite operations below, then return `1`. |

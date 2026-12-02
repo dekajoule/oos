@@ -132,10 +132,10 @@ impl Scpi {
             "*IDN" => {
                 let p = oos_hal::model::platform();
                 return Some(t(&format!(
-                    "OOS,{},{},oos-ui {}",
+                    "OOS,{},{},{}",
                     p.caps.name,
                     p.serial.as_deref().unwrap_or("0"),
-                    env!("CARGO_PKG_VERSION")
+                    idn_firmware(oos_system::system::running_build())
                 )));
             }
             "*OPC" if !query => {
@@ -1199,6 +1199,15 @@ impl Scpi {
     }
 }
 
+/// The fourth field of `*IDN?`: `oos-ui <version>`, and ` build <id>` when the image names its build, so two builds of
+/// one release can be told apart; the field keeps no comma, so the four fields stay four (ADR 0023).
+fn idn_firmware(build: Option<&str>) -> String {
+    match build {
+        Some(b) => format!("oos-ui {} build {}", env!("CARGO_PKG_VERSION"), b),
+        None => format!("oos-ui {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
 #[cfg(test)]
 mod vernier_tests {
     #[test]
@@ -1234,5 +1243,19 @@ mod vernier_tests {
         // a saved setup keeps both
         let b = crate::store::parse_setup(&crate::store::setup_text(&ui.m)).unwrap();
         assert_eq!(b.ch[0].volts_per_div(), ui.m.ch[0].volts_per_div());
+    }
+}
+
+#[cfg(test)]
+mod idn_tests {
+    /// Two builds of one release are told apart in the fourth field, which stays one field; without a build file the
+    /// answer is the release alone, as before.
+    #[test]
+    fn the_fourth_field_names_the_build() {
+        let v = env!("CARGO_PKG_VERSION");
+        assert_eq!(super::idn_firmware(Some("20261201-100152")), format!("oos-ui {v} build 20261201-100152"));
+        assert_ne!(super::idn_firmware(Some("20261201-100152")), super::idn_firmware(Some("20261202-080000")));
+        assert_eq!(super::idn_firmware(None), format!("oos-ui {v}"));
+        assert!(!super::idn_firmware(Some("20261201-100152")).contains(','));
     }
 }
