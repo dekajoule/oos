@@ -18,13 +18,15 @@ a record leave out what pairs cannot give: Mean, RMS, AC RMS, Std dev, Area and 
   acquisition thread reads the screen window of the newest frame once more, raw (`seq::read_raw_again` with a window),
   before the next arm, as the live compression's raw newest frame does. Window: `screen_window`'s rule (screen and a
   quarter screen each side, at least 4096 points, the trigger point inside), or the whole record when that reaches
-  past its end; at most `board::policy::deep::MAX_BYTES` = 24 MiB for all channels (12 M points of one channel). The
-  C2H path splits it into reads of at most 4 MiB.
+  past its end, else the screen with narrower margins, down to 4096 points (`board::policy::deep::narrow_margin`,
+  "Two lanes at 10 M" below); at most `board::policy::deep::MAX_BYTES` = 24 MiB for all channels (12 M points of one
+  channel). The C2H path splits it into reads of at most 4 MiB.
 - Rate: once per `board::policy::deep::PERIOD` = 1 s while running; every batch in Single.
 - The raw frame replaces the newest frame of its batch, so its record is an ordinary raw record: measurements,
   cursors, FFT, decode and history get samples. The picture of that record goes through the record path like the
   pair records (same style).
-- While raw deep reads come (`deepmeas::hold`: running, not Single, a pair record whose window fits the budget) the UI
+- While raw deep reads come (`deepmeas::hold`: running, not Single, a pair record whose window fits the budget by
+  `deepmeas::fits`, the plan's rule counted on the frame's channels, which are the lanes acquired) the UI
   does not measure the pair records in between. Every value shown belongs to one raw record, at most about 1 s old,
   and the Measure statistics count each raw record once. Max, Min and Pk-pk then update once a second instead of per
   record.
@@ -50,9 +52,10 @@ their values and the statistics count nothing more (docs/fork/stop-exact.md, "Vi
 
 | constant | where | value |
 |---|---|---|
-| `PERIOD` | `ui/src/deepmeas.rs` | 1 s |
-| `MAX_BYTES` | `ui/src/deepmeas.rs` | 24 MiB |
+| `PERIOD` | `ui/src/board/policy/deep.rs` | 1 s |
+| `MAX_BYTES` | `ui/src/board/policy/deep.rs` | 24 MiB |
 | window rule | `hw::window_below` | screen + 2 x max(screen / 4, 4096), trigger point +-4096 |
+| narrower window | `board::policy::deep::narrow_margin` | screen + 2 x what the budget leaves (at least 4096) |
 
 ## Evidence
 
@@ -69,8 +72,15 @@ their values and the statistics count nothing more (docs/fork/stop-exact.md, "Vi
   refuse, the software DVM asks), `hold` (only running, not Single, pair records of deep frames within the budget),
   budget and rate.
 - `ui/src/board/dho/hw/tests.rs` `deep_raw_window_for_the_measurements`: 10 M at 1 ms/div: window holds screen and trigger
-  point, within 24 MiB, decodes to a raw frame with the right trigger point; none for 2 channels at 10 M, 25 M, the
-  short-time-base window read, 1 M, Peak.
+  point, within 24 MiB, decodes to a raw frame with the right trigger point; 2 channels at 10 M within 24 MiB; none
+  for 25 M at 2 ms/div, the short-time-base window read, 1 M, Peak.
+- `ui/src/board/dho/hw/tests.rs` `deep_raw_window_for_two_lanes_and_the_hold_agrees_with_the_plan`: a window that
+  holds screen and trigger point within 24 MiB for CH1, CH2, CH1+CH2 and CH3+CH4 at 10 M and 1 ms/div; and
+  `deepmeas::fits` equal to whether the plan reads a window, for one to four channels, 200 us/div to 10 ms/div, 10 to
+  125 M.
+- `ui/src/board/dho/hw/tests.rs` `deep_record_of_two_lanes_gives_vavg_from_the_raw_window`: CH1+CH2 at 10 M and
+  1 ms/div, Vavg on CH2, decoded from the plan's reads: pair frame, raw window (Vavg its level), pair frame (kept).
+  Both fail without the narrower margins.
 - `ui/src/ui.rs` `deep_raw_records_carry_the_measurements_between_pair_records`: nothing on pairs before the first
   raw record, the raw record's Mean, then three pair records keep it and are not counted in the statistics; off: pair
   records measured with Mean NaN. Mutation check: without the hold the test fails.
@@ -95,8 +105,8 @@ Probe on the 1 kHz compensation output, CH1, 1 V/div. Baseline first without the
 4. The raw record is the same acquisition: Single at 10 M, then the record shown (`:WAV:DATA?` RAW over the screen)
    against its Vavg: equal. A slow edge on screen must sit at the same place in the raw record as in the pair picture
    before it (no shift of the window: trigger point check).
-5. Budget: 2 channels at 10 M (40 MB) and 1 channel at 25 M: mean-type stay NaN, Max/Min update per record, no raw
-   reads in the log.
+5. Budget: 1 channel at 25 M and 2 ms/div (a 25 M point screen): mean-type stay NaN, Max/Min update per record, no
+   raw reads in the log. 2 channels at 10 M and 1 ms/div: values, from windows of about 6.3 M points.
 6. STOP while running at 10 M: see docs/fork/stop-exact.md step 3 (with the views after the STOP); then RUN again.
 7. Peak mode, roll, zoom: no raw deep reads (log), as before.
 
@@ -124,7 +134,28 @@ Record the results here.
   | 2 | 10 M, 200 us/div | 4.65 / 4.59 | 29.7 / 29.0 |
 
 - Budget: windows above `MAX_BYTES` (1 channel at 25 M and 1 ms/div, 2 channels at 10 M and 1 ms/div) keep the
-  pair measurement: mean-type not available, no raw reads, the rate unchanged.
+  pair measurement: mean-type not available, no raw reads, the rate unchanged. Both get a window with narrower
+  margins since then (next section).
+
+## Two lanes at 10 M (narrower margins)
+
+At 10 M and 1 ms/div two lanes (two channels on, or one with the trigger source on another channel) record at
+625 MSa/s: the screen is 6.25 M points, with quarter-screen margins 9.4 M points, x 2 lanes x 2 bytes = 37.5 MB, above
+`MAX_BYTES`. No raw read was planned and Vavg showed `----` (verified on the DHO924S 2026-11-15, the budget line
+above; verified on a DHO804 in the fork, 2026-11-14, with CH2 alone and the trigger on CH1).
+
+`deep_raw_settings` now narrows the margins when the quarter-screen ones do not fit: what `MAX_BYTES` leaves beyond
+the screen, at least 4096 points each side (`board::policy::deep::narrow_margin`). Two lanes at 10 M and 1 ms/div read
+about 6.3 M points, 25 MB; three and four channels about 3.1 M points. One channel at 25 to 125 M and 1 ms/div (a
+12.5 M point screen) reads a window of about 12.58 M points. A window near 24 MiB is read once in 12 s
+(`board::policy::deep::period`), so the values update that often. The fix comes from the fork, where it was verified
+on a DHO804 (2026-11-14); on OOS it ran on the host only, not yet on the DHO924S.
+
+The UI's estimate (`deepmeas::fits`, behind `hold`) follows the same rule. It counts the channels of the frame, which
+are the lanes acquired, the trigger source among them; a test keeps it equal to the plan. The fork publishes the
+plan's answer from the acquisition thread instead (`Shared::deep_ok`); OOS does not need that while the two agree.
+The fork's later change to always read the screen with 4096 points each side (cheaper reads: DMA 106 to 52 ms,
+measurement 1157 to 58 ms at 10 M, one channel, verified on a DHO804 in the fork) is not taken over.
 
 ## Risks
 

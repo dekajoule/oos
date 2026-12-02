@@ -1119,8 +1119,9 @@ fn deep_raw_window_for_the_measurements() {
     // the decoded frame is raw and knows its trigger point
     let f = decode(&vec![0u8; bytes], &d, &p, 1);
     assert!(!f.envelope && f.ch[0].len() == n as usize && f.pre == (p.pre - start) as usize);
-    // 2 channels at 10 M: 40 MB, beyond the budget
-    assert!(plan(1e-3, 10_000_000, true).2.is_none());
+    // 2 channels at 10 M: quarter-screen margins made 37.5 MB; narrower margins fit the budget
+    let (_, p2, d2) = plan(1e-3, 10_000_000, true);
+    assert!(oos_hal::dho::seq::frame_bytes(&d2.expect("narrow window"), &p2) <= crate::board::policy::deep::MAX_BYTES);
     // 25 M at 2 ms/div: 50 MB
     assert!(plan(2e-3, 25_000_000, false).2.is_none());
     // a deep record at a short time base is read raw already (screen window), 1 M is the live path
@@ -1129,6 +1130,100 @@ fn deep_raw_window_for_the_measurements() {
     // Peak: the memory holds peak pairs
     let (b, p, _) = plan(1e-3, 10_000_000, false);
     assert!(deep_raw_settings(&Settings { mode: oos_hal::dho::acq::Mode::Peak, ..b }, &p).is_none());
+}
+
+/// Model, settings, parameters and batch plan of the deep-record tests: `chans` on, `tdiv` per division, `depth`.
+fn deep_plan(chans: &[usize], tdiv: f64, depth: u64) -> (Model, Settings, hz::Params, Settings) {
+    let mut m = Model {
+        tscale: tscales().iter().position(|&t| (t as f64 - tdiv).abs() < tdiv * 1e-6).unwrap(),
+        mdepth: mdepths().iter().position(|d| d.1 == depth).unwrap(),
+        ..Default::default()
+    };
+    for c in 0..NCH {
+        m.ch[c].on = chans.contains(&c);
+    }
+    let s = settings(&m, false);
+    let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, oos_hal::dho::seq::tdiv_fs(s.delay));
+    let b = batch_plan(&s, &p);
+    (m, s, p, b)
+}
+
+// Break it catches (two lanes at 10 M and 1 ms/div, Vavg `----`; verified on a DHO804 in the fork, 2026-11-14): no raw
+// window for two lanes, whose quarter-screen margins made 37.5 MB; and the UI's estimate (`deepmeas::fits`, behind
+// `deepmeas::hold`) disagreeing with the plan, so the UI holds for a raw record that never comes, or measures pairs
+// while raw records come.
+#[test]
+fn deep_raw_window_for_two_lanes_and_the_hold_agrees_with_the_plan() {
+    for chans in [vec![0usize], vec![1], vec![0, 1], vec![2, 3]] {
+        let (_, s, p, b) = deep_plan(&chans, 1e-3, 10_000_000);
+        assert!(b.compress > 1, "{:?}: a deep record through the compression", chans);
+        let d = deep_raw_settings(&b, &p).unwrap_or_else(|| panic!("{:?}: no raw window (ratio {})", chans, p.ratio));
+        let (n, start) = oos_hal::dho::seq::window(&d, &p);
+        let screen = (s.tdiv * 10.0 * p.rate as f64).ceil() as u32;
+        let mid = p.memsel / 2;
+        assert!(start <= mid - screen / 2 && start + n >= mid + screen / 2, "{:?}: {} + {}", chans, start, n);
+        assert!(start + 4096 <= p.pre && start + n >= p.pre + 4096, "{:?}: trigger point", chans);
+        let bytes = oos_hal::dho::seq::frame_bytes(&d, &p);
+        assert!(bytes <= crate::board::policy::deep::MAX_BYTES, "{:?}: {} bytes, ratio {}", chans, bytes, p.ratio);
+    }
+    for chans in [vec![0usize], vec![1], vec![0, 1], vec![0, 1, 2], vec![0, 1, 2, 3]] {
+        for tdiv in [200e-6, 500e-6, 1e-3, 2e-3, 5e-3, 10e-3] {
+            for depth in [10_000_000, 25_000_000, 50_000_000, 125_000_000] {
+                if !mdepths().iter().any(|d| d.1 == depth) {
+                    continue;
+                }
+                let (_, s, p, b) = deep_plan(&chans, tdiv, depth);
+                if b.compress < 2 || b.window.is_some() || p.memsel <= crate::board::policy::compress::MAX_DEPTH {
+                    continue;
+                }
+                // the frame holds every channel acquired (the trigger source among them)
+                let lanes = s.mask.count_ones() as usize;
+                let fits = crate::deepmeas::fits(p.rate as f64, s.tdiv, p.memsel as usize, lanes);
+                assert_eq!(fits, deep_raw_settings(&b, &p).is_some(), "{:?} at {} s/div, {}", chans, tdiv, depth);
+            }
+        }
+    }
+}
+
+// Break it catches, end to end on the host: two lanes at 10 M and 1 ms/div, Vavg on CH2. The pair frames are held,
+// the raw window the plan reads gives the mean, the pair frames after it keep it. Before the narrower margins no
+// window was planned and the pairs were measured: Vavg `----`.
+#[test]
+fn deep_record_of_two_lanes_gives_vavg_from_the_raw_window() {
+    use crate::wave::Source;
+    crate::deepmeas::force(Some(true));
+    let (m, _, p, b) = deep_plan(&[0, 1], 1e-3, 10_000_000);
+    let d = deep_raw_settings(&b, &p).expect("a raw window for two lanes at 10 M");
+    let pairs = decode(&vec![0x5au8; oos_hal::dho::seq::frame_bytes(&b, &p)], &b, &p, 1);
+    let raw = decode(&vec![0x5au8; oos_hal::dho::seq::frame_bytes(&d, &p)], &d, &p, 2);
+    assert!(crate::deepmeas::deep_pairs(&pairs) && crate::deepmeas::deep_raw_frame(&raw));
+    let level = raw.ch[1][raw.pre] as f64;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = crate::ui::Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    (ui.m.tscale, ui.m.mdepth, ui.m.run) = (m.tscale, m.mdepth, RunState::Run);
+    for c in 0..NCH {
+        ui.m.ch[c].on = c < 2;
+    }
+    ui.m.meas = vec![(Meas::Vavg, WaveId::Ch(1))];
+    // a raw window is measured by the worker (more than 262 k points): steps until it has answered
+    let step = |ui: &mut crate::ui::Ui, f: &Frame| {
+        lock(&shared).queue.push_back(f.clone());
+        for _ in 0..3 {
+            ui.step(0.02);
+        }
+        while ui.measurement_busy() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            ui.step(0.0);
+        }
+    };
+    step(&mut ui, &pairs);
+    assert!(ui.meas(1, Meas::Vavg).is_nan(), "pairs alone: no mean");
+    step(&mut ui, &raw);
+    let v = ui.meas(1, Meas::Vavg);
+    assert!((v - level).abs() < 1e-6, "Vavg {} of the raw window, level {}", v, level);
+    step(&mut ui, &pairs);
+    assert_eq!(ui.meas(1, Meas::Vavg), v, "the pair frame after it keeps the raw value");
+    crate::deepmeas::force(None);
 }
 
 #[test]

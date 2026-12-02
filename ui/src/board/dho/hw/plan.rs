@@ -439,11 +439,21 @@ fn screen_window(s: &Settings, p: &hz::Params) -> Option<(u32, i64)> {
 
 /// `screen_window` for windows of fewer than `cap` points.
 fn window_below(s: &Settings, p: &hz::Params, cap: i64) -> Option<(u32, i64)> {
+    let screen = screen_points(s, p);
+    window_with(s, p, cap, (screen / 4).max(4096))
+}
+
+/// The points of the screen at the record's rate.
+fn screen_points(s: &Settings, p: &hz::Params) -> i64 {
+    (s.tdiv * 10.0 * p.rate as f64).ceil() as i64
+}
+
+/// The window of `window_below` with `margin` points on each side of the screen.
+fn window_with(s: &Settings, p: &hz::Params, cap: i64, margin: i64) -> Option<(u32, i64)> {
     if s.la.is_some() || p.rate == 0 {
         return None;
     }
-    let screen = (s.tdiv * 10.0 * p.rate as f64).ceil() as i64;
-    let margin = (screen / 4).max(4096);
+    let screen = screen_points(s, p);
     let (mem, pre, mid) = (p.memsel as i64, p.pre as i64, p.memsel as i64 / 2);
     // a multiple of 8 points like the stock TX length, inside the record
     let lo = ((mid - screen / 2 - margin).min(pre - 4096).max(0)) / 8 * 8;
@@ -551,7 +561,8 @@ pub(super) fn final_replay(
 
 /// The raw read of a deep record's screen window for the measurements (deepmeas.rs): the batch `b` read the whole
 /// record through the compression (`batch_plan`, above 1 M points), Normal acquisition, no LA; the window of
-/// `screen_window` with the record's edge allowed, at most `policy::deep::MAX_BYTES`. Settings for `seq::read_raw_again`.
+/// `screen_window` with the record's edge allowed, its margins narrowed down to 4096 points where needed
+/// (`policy::deep::narrow_margin`), at most `policy::deep::MAX_BYTES`. Settings for `seq::read_raw_again`.
 pub(super) fn deep_raw_settings(b: &Settings, p: &hz::Params) -> Option<Settings> {
     if b.compress < 2
         || b.window.is_some()
@@ -560,9 +571,13 @@ pub(super) fn deep_raw_settings(b: &Settings, p: &hz::Params) -> Option<Settings
     {
         return None;
     }
-    let cap = (crate::board::policy::deep::MAX_BYTES / (2 * p.ratio.max(1) as usize)) as i64 + 1;
-    // the whole record when the window would reach past it (`window_below` refuses a window beyond the end)
+    let cap = crate::board::policy::deep::cap(p.ratio as usize);
+    // the whole record when the window would reach past it (`window_below` refuses a window beyond the end); else
+    // narrower margins, down to 4096 points (two lanes at 10 M and 1 ms/div: quarter-screen margins made 37.5 MB)
     let w = window_below(b, p, cap)
-        .or_else(|| ((p.memsel as i64) < cap && b.la.is_none()).then(|| (p.memsel, -(p.pre as i64))))?;
+        .or_else(|| ((p.memsel as i64) < cap && b.la.is_none()).then(|| (p.memsel, -(p.pre as i64))))
+        .or_else(|| {
+            crate::board::policy::deep::narrow_margin(screen_points(b, p), cap).and_then(|m| window_with(b, p, cap, m))
+        })?;
     Some(oos_hal::dho::seq::raw_settings(&Settings { window: Some(w), ..b.clone() }))
 }

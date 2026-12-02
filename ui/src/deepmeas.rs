@@ -9,7 +9,7 @@
 //! The live picture stays on pairs.
 
 use crate::board::policy::compress::MAX_DEPTH;
-use crate::board::policy::deep::{Want, MAX_BYTES};
+use crate::board::policy::deep::{self, Want};
 use crate::board::Frame;
 use crate::model::*;
 
@@ -49,13 +49,15 @@ pub fn deep_raw_frame(f: &Frame) -> bool {
     !f.envelope && !f.roll && !f.scan && f.acq.1 > MAX_DEPTH as usize
 }
 
-/// Points of the raw screen window `hw` reads for a deep record (screen and a quarter screen each side, at least 4096
-/// points, within the record), and whether its `channels` fit `MAX_BYTES`. The thread's budget counts the interleave
-/// ratio (`hz::ratio`): three channels are read as four.
+/// Whether the raw screen window `hw` reads for a deep record (`deep_raw_settings`: screen and a quarter screen each
+/// side, at least 4096 points, within the record; else margins narrowed down to 4096 points) of its `channels` fits
+/// `MAX_BYTES`. The thread's budget counts the interleave ratio (`hz::ratio`): three channels are read as four. A
+/// frame holds every channel acquired, the trigger source among them, so its channels are the lanes read.
 pub fn fits(rate: f64, tdiv: f64, memsel: usize, channels: usize) -> bool {
-    let screen = (tdiv * HDIV as f64 * rate).ceil() as usize;
-    let n = (screen + 2 * (screen / 4).max(4096)).min(memsel);
-    2 * n * channels.max(1).next_power_of_two() <= MAX_BYTES
+    let screen = (tdiv * HDIV as f64 * rate).ceil() as i64;
+    let cap = deep::cap(channels.max(1).next_power_of_two());
+    let n = (screen + 2 * (screen / 4).max(deep::MIN_MARGIN)).min(memsel as i64);
+    n < cap || deep::narrow_margin(screen, cap).is_some()
 }
 
 /// Whether the UI leaves the newest record unmeasured: raw deep reads are asked for and running, and the record is
@@ -134,8 +136,12 @@ mod tests {
         m.trig_mode = TrigMode::Single;
         assert!(!hold(&m, Some(&deep(true))), "Single: every batch is read raw");
         m.trig_mode = TrigMode::Auto;
-        // 125 M: 250 MB, beyond the budget: the pair measurement stays
-        assert!(!hold(&m, Some(&Frame { acq: (1.25e9, 125_000_000), ..deep(true) })));
+        // 125 M at 1 ms/div: a 12.5 M point screen, read with narrower margins (25 MB)
+        let deepest = Frame { acq: (1.25e9, 125_000_000), ..deep(true) };
+        assert!(hold(&m, Some(&deepest)));
+        // at 2 ms/div a 25 M point screen, beyond the budget: the pair measurement stays
+        m.tscale = tscales().iter().position(|&t| (t as f64 - 2e-3).abs() < 1e-9).unwrap();
+        assert!(!hold(&m, Some(&deepest)));
         // the LA on: the thread reads no raw window, so nothing is held for one
         if crate::ui::la::available() {
             m.la.on = true;
@@ -150,6 +156,9 @@ mod tests {
         assert!(fits(1.25e9, 1e-3, 10_000_000, 1));
         assert!(!fits(1.25e9, 1e-3, 10_000_000, 2));
         assert!(fits(625e6, 1e-3, 5_000_000, 2));
+        // two lanes at 10 M: a 6.25 M point screen, quarter-screen margins made 37.5 MB; narrower ones fit
+        assert!(fits(625e6, 1e-3, 10_000_000, 2));
+        assert!(!fits(625e6, 2e-3, 25_000_000, 2), "a 12.5 M point screen of two lanes");
         assert!(!fits(1.25e9, 10e-3, 125_000_000, 1));
         // three channels are read as four (the interleave ratio): 3.5 M points are 28 MB, not 21 MB
         assert!(!fits(1.25e9, 1e-3, 3_500_000, 3));

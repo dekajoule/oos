@@ -14,6 +14,22 @@ pub const PERIOD_BYTES: usize = 2 << 20;
 /// Largest raw read of one frame (all channels): 24 MiB, 12 M points of one channel, six C2H reads of 4 MiB. A
 /// screen window above it keeps the pair measurement (mean-type values NaN).
 pub const MAX_BYTES: usize = 24 << 20;
+/// Least margin of a raw deep window on each side of the screen, and around the trigger point.
+pub const MIN_MARGIN: i64 = 4096;
+
+/// Points per channel below which a raw deep read of `lanes` interleaved lanes (`hz::ratio`) stays within `MAX_BYTES`.
+pub fn cap(lanes: usize) -> i64 {
+    (MAX_BYTES / (2 * lanes.max(1))) as i64 + 1
+}
+
+/// The margin on each side of a `screen` of points when the quarter-screen one makes the window `cap` points or more:
+/// what `cap` leaves beyond the screen, less 16 points for the rounding to multiples of 8, at least `MIN_MARGIN`; None
+/// when not even that fits. Two lanes at 10 M and 1 ms/div: a 6.25 M point screen, quarter-screen margins made 9.4 M
+/// points (37.5 MB), these about 20 k each side.
+pub fn narrow_margin(screen: i64, cap: i64) -> Option<i64> {
+    let m = (cap - screen) / 2 - 16;
+    (m >= MIN_MARGIN).then_some(m)
+}
 
 /// What the UI asks of the acquisition thread (`Shared::deep_raw`): raw deep reads, for every batch (`every`, Single:
 /// the one record is the answer) or at most once per `PERIOD`.
