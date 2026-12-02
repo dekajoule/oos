@@ -49,21 +49,31 @@ impl Startup {
     /// Finish the latest candidate, close admission and join before the caller closes storage.
     /// A deliberate exit can wait for storage; a timeout must never permit writes after data_close.
     pub(crate) fn flush(&mut self, text: String) {
-        let Some(mut w) = self.worker.take() else { return };
+        self.flush_with_report(text, |e| eprintln!("oos-ui: startup flush: {}", e));
+    }
+
+    fn flush_with_report(&mut self, text: String, mut report: impl FnMut(&dyn std::fmt::Display)) {
+        let needs_flush = |persisted: Option<&str>| text.len() <= MAX_TEXT && persisted != Some(text.as_str());
+        let Some(mut w) = self.worker.take() else {
+            if needs_flush(self.persisted.as_deref()) {
+                report(&"latest setup skipped: storage worker unavailable");
+            }
+            return;
+        };
         let finish = |w: &mut Worker<String, Saved>| w.finish().map_err(std::io::Error::other).and_then(|r| r);
         if w.busy() {
             match finish(&mut w) {
                 Ok(saved) => self.persisted = Some(saved),
-                Err(e) => eprintln!("oos-ui: startup flush: {}", e),
+                Err(e) => report(&e),
             }
         }
-        if text.len() <= MAX_TEXT && self.persisted.as_ref() != Some(&text) {
+        if needs_flush(self.persisted.as_deref()) {
             match w.submit(text) {
                 Ok(()) => match finish(&mut w) {
                     Ok(saved) => self.persisted = Some(saved),
-                    Err(e) => eprintln!("oos-ui: startup flush: {}", e),
+                    Err(e) => report(&e),
                 },
-                Err(e) => eprintln!("oos-ui: startup flush: {}", e),
+                Err(e) => report(&e),
             }
         }
         if let Err(e) = w.stop() {
@@ -193,6 +203,35 @@ mod tests {
         at(&mut s, "a", 13);
         at(&mut s, "a", 200);
         assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn flush_reports_a_changed_eligible_setup_when_the_worker_is_unavailable() {
+        let (mut s, jobs, results) = manual();
+        s.persisted = Some("previous setup".into());
+        drop(results);
+        at(&mut s, "latest", 0);
+        assert!(s.worker.is_none());
+
+        let mut reports = Vec::new();
+        s.flush_with_report("x".repeat(MAX_TEXT), |e| reports.push(e.to_string()));
+        assert_eq!(reports, ["latest setup skipped: storage worker unavailable"]);
+        assert_eq!(s.persisted.as_deref(), Some("previous setup"));
+        assert_eq!(jobs.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn flush_skips_persisted_and_oversized_setups_without_a_worker_diagnostic() {
+        let (mut s, _, results) = manual();
+        s.persisted = Some("previous setup".into());
+        drop(results);
+        at(&mut s, "latest", 0);
+        assert!(s.worker.is_none());
+
+        for text in ["previous setup".into(), "x".repeat(MAX_TEXT + 1)] {
+            s.flush_with_report(text, |e| panic!("unexpected startup flush diagnostic: {}", e));
+        }
+        assert_eq!(s.persisted.as_deref(), Some("previous setup"));
     }
 
     #[test]
