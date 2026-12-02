@@ -11,7 +11,7 @@ Rigol Launcher reads /dev/ttyS0 and both readers would lose bytes.
     frontpanel.py leds 0x0 0x0 0x0     set the LED bitmasks (LEDs 0-7, 8-15, 16-18)
     frontpanel.py selftest             CRC and framing self test (runs anywhere)
 """
-import os, struct, sys, termios, tty
+import fcntl, os, struct, sys, termios, tty
 
 DEV = os.environ.get("FRONTPANEL_DEV", "/dev/ttyS0")
 
@@ -77,7 +77,6 @@ def open_port():
     attrs[2] = (attrs[2] & ~(termios.PARENB | termios.CSTOPB | termios.CSIZE | termios.CRTSCTS)) | termios.CS8 | termios.CREAD | termios.CLOCAL
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
     if how == "ioctl":
-        import fcntl
         fcntl.ioctl(fd, IOSSIOSPEED, struct.pack("L", BAUD))
     return fd
 
