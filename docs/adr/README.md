@@ -79,7 +79,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0056](code/0056-add-ons-run-outside-the-core-and-use-a-stable-extension-interface.md) | code | Add-ons run outside the core and use a stable extension interface | accepted |
 | [0057](system/0057-bluetooth-input-through-bluez.md) | system | Bluetooth mice and keyboards through BlueZ on a system bus of their own | accepted |
 | [0058](code/0058-a-protocol-decoder-is-described-and-run-in-oos-dsp-and-shown-in-oos-ui.md) | code | A protocol decoder is described and run in oos-dsp and shown in oos-ui | accepted |
-| [0059](code/0059-batch-is-the-only-draw-path.md) | code | Batch is the only draw path | accepted |
+| [0059](code/0059-batch-is-the-only-draw-path.md) | code | Batch is the only draw path | accepted, amended by ADR 0098 |
 | [0060](code/0060-a-menu-page-is-declared-once-in-a-table-of-pages.md) | code | A menu page is declared once, in a table of pages; a new page is one file and one line | accepted |
 | [0061](code/0061-a-service-of-the-screen-has-one-shape-and-the-frame-loop-polls-one-list.md) | code | A service of the screen has one shape, and the frame loop polls the parts from one list | accepted |
 | [0062](code/0062-the-state-of-the-screen-belongs-to-its-parts.md) | code | The state of the screen belongs to its parts; the fields of `Ui` itself only get fewer | accepted |
