@@ -392,7 +392,7 @@ impl Source {
             let mut g = hw(shared);
             m.hw_stamp = m.hw_stamp.wrapping_add(1);
             g.stamp = m.hw_stamp;
-            g.queue.clear();
+            g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             g.stop_view = None;
             g.replay = None;
         }
@@ -428,7 +428,7 @@ impl Source {
                 m.hw_stamp = m.hw_stamp.wrapping_add(1);
             }
             if (g.hold && !hold) || (!hold && g.stamp != m.hw_stamp) {
-                g.queue.clear();
+                g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             }
             publish_hw(&mut g, m);
             if !hold {
@@ -787,12 +787,7 @@ fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Opt
     (g.stop_view, g.replay) = (None, None);
     // Only records of this accepted request can become a capture.
     // SINGLE takes nothing from before the key press
-    let fresh = loop {
-        match g.queue.pop_front() {
-            Some(f) if f.stamp != m.hw_stamp => continue,
-            f => break f,
-        }
-    };
+    let fresh = g.pop_current(m.hw_stamp, crate::board::pipe::counters());
     let Some(f) = fresh else {
         // a SINGLE scan is complete and SINGLE was pressed again: next sweep
         if g.halted {
@@ -989,6 +984,7 @@ fn acquire_replay(
     let basic = std::array::from_fn(|c| crate::board::BasicStats::of(&native[c]));
     let native_len = native[0].len();
     let frame = std::sync::Arc::new(crate::board::Frame {
+        reread: false,
         range: Default::default(),
         seq: 1,
         dt: xinc,

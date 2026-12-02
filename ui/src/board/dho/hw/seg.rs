@@ -164,6 +164,8 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
                 .collect();
         }
         r.next += cnt;
+        // each segment read back is an acquisition (ADR 0088 decision 7)
+        crate::board::pipe::Counters::add(&crate::board::pipe::counters().acquired, frames.len() as u64);
         let mut g = lock(out);
         g.seg.read = r.next;
         if let Some(f) = frames.last() {

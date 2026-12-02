@@ -151,11 +151,13 @@ impl Ui {
             let frame = state.queue.pop_front()?;
             *seen = frame.seq;
             drop(state);
-            if frame.stamp != self.m.hw_stamp
-                || frame.stamp < self.bus_candidate.minimum_stamp
-                || !frame.dt.is_finite()
-                || frame.dt <= 0.0
-            {
+            // a frame not taken is counted under its cause: of settings left behind, or failing the time check
+            let stale = frame.stamp != self.m.hw_stamp || frame.stamp < self.bus_candidate.minimum_stamp;
+            if stale || !frame.dt.is_finite() || frame.dt <= 0.0 {
+                use crate::board::pipe::{counters, Cause};
+                if !frame.reread {
+                    counters().exclude(if stale { Cause::ObsoleteView } else { Cause::Filtered }, 1);
+                }
                 return None;
             }
             let window = self.m.time_per_div() as f64 * HDIV as f64;

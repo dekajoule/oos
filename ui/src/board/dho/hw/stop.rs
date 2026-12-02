@@ -59,7 +59,9 @@ impl StopRun {
         let last = if let Some((ds, lp, count)) = replay {
             seq::read_raw_again(state, &ds, &lp, bar, c2h, raw_dma, count - 1, |_| {})?;
             *n += 1;
-            Some(Frame { stamp, ..decode_with(raw_dma.data(), &ds, &lp, *n, match_cores.then_some(cores)) })
+            // the newest frame of a batch already read: no acquisition of its own (`Frame::reread`)
+            let f = decode_with(raw_dma.data(), &ds, &lp, *n, match_cores.then_some(cores));
+            Some(Frame { stamp, reread: true, ..f })
         } else {
             None
         };

@@ -622,7 +622,7 @@ impl<P: port::Port> Loop<P> {
         }
         if std::mem::take(&mut self.stop.paused) {
             // RUN or SINGLE: the frames of the batch before the STOP are not new
-            lock(&self.out).queue.clear();
+            lock(&self.out).discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
         }
         let next = batch_plan(s, p);
         let mut b = next.clone();

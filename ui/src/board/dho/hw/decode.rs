@@ -136,6 +136,7 @@ fn set_meta(s: &Settings, p: &hz::Params, seq: u64, f: &mut Frame) {
     let pre = p.pre.saturating_sub(start) as usize / k;
     let ch = std::mem::take(&mut f.ch);
     *f = Frame {
+        reread: false,
         seq,
         dt: k as f64 / p.rate as f64,
         pre,

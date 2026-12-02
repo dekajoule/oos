@@ -276,6 +276,8 @@ const POLLED_ELSEWHERE: [(&str, &str); 7] = [
 /// once done) and the newest raw deep record.
 struct StepTake {
     got: usize,
+    /// of `got`, the frames read once more from a record already acquired (`Frame::reread`): no use of their own
+    reread: usize,
     /// of `got`, the frames folded into the Average and not drawn (`step_average_frames`): they count as acquired, not
     /// in the picture's grading
     folded: usize,
@@ -568,6 +570,7 @@ impl Ui {
         // the record, and the measurement stayed at the last one for good (unit 2026-11-13)
         let mut take = StepTake {
             got: 0,
+            reread: 0,
             folded: 0,
             ta: 0.0,
             td: 0.0,
@@ -646,6 +649,7 @@ impl Ui {
             }
         }
         let n = frames.len();
+        take.reread += frames.iter().filter(|f| f.reread).count();
         if let Some(f) = frames.iter().rev().find(|f| take.deep_raw && crate::deepmeas::deep_raw_frame(f)) {
             take.raw_rec = Some(crate::wave::hw_record(&self.m, f.clone()));
         }
@@ -688,6 +692,7 @@ impl Ui {
         // the deposit workers fold the other frames of the batches in runs (`drawpipe::average`)
         let runs = crate::drawpipe::pipe().map(|p| self.average_runs(p)).unwrap_or_default();
         let n = frames.len() + runs.iter().map(|r| r.frames).sum::<usize>();
+        take.reread += frames.iter().filter(|f| f.reread).count();
         if n > 0 && self.fold_average(frames, runs, fast_helpers()) > 0 {
             self.m.status = TrigStatus::Triggered;
         }
@@ -871,6 +876,7 @@ impl Ui {
         if take.deep_raw && rec.raw.as_ref().is_some_and(|r| crate::deepmeas::deep_raw_frame(&r.frame)) {
             take.raw_rec = Some(rec.clone());
         }
+        take.reread += rec.raw.as_ref().is_some_and(|r| r.frame.reread) as usize;
         self.last[0] = Some(rec);
         self.cleared = false;
         take.got += 1;
@@ -985,7 +991,8 @@ impl Ui {
         let rate = take.got as f32 / dt_wall.max(1e-3) as f32;
         self.counts.wfm_rate += 0.1 * (rate - self.counts.wfm_rate);
         self.counts.wfm_total += take.got as u64;
-        crate::board::pipe::Counters::add(&crate::board::pipe::counters().used, take.got as u64);
+        // a frame read once more is no new use (`Frame::reread`, ADR 0088 decision 7)
+        crate::board::pipe::Counters::add(&crate::board::pipe::counters().used, (take.got - take.reread) as u64);
     }
 
     /// The measurement of this step's record, now or in the background, and the analyser updates.
@@ -1626,8 +1633,16 @@ mod rate_tests {
             ui.now = 2.0;
             ui.force_trigger();
             assert!(!ui.seen.forced);
-            let take =
-                StepTake { got: 1, folded: 0, ta: 0.0, td: 0.0, renew: Renew::Keep, deep_raw: false, raw_rec: None };
+            let take = StepTake {
+                got: 1,
+                reread: 0,
+                folded: 0,
+                ta: 0.0,
+                td: 0.0,
+                renew: Renew::Keep,
+                deep_raw: false,
+                raw_rec: None,
+            };
             ui.step_rates(&take, 0.02, 1.0);
             assert!((ui.seen.rec_iv - 0.37).abs() < 1e-12);
         }
@@ -1642,8 +1657,16 @@ mod rate_tests {
         ui.seen.rec_t = 1.0;
         ui.now = 10.0;
         ui.force_trigger();
-        let mut take =
-            StepTake { got: 0, folded: 0, ta: 0.0, td: 0.0, renew: Renew::Keep, deep_raw: false, raw_rec: None };
+        let mut take = StepTake {
+            got: 0,
+            reread: 0,
+            folded: 0,
+            ta: 0.0,
+            td: 0.0,
+            renew: Renew::Keep,
+            deep_raw: false,
+            raw_rec: None,
+        };
         // Empty polls between the request and the capture must retain the exclusion.
         ui.step_rates(&take, 0.02, 1.0);
         take.got = 1;

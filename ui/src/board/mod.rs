@@ -268,6 +268,9 @@ pub struct Frame {
     pub fixed_ti: Option<f64>,
     /// the FPGA averaged this frame (Average mode with `Board::avg_hw`): the software average leaves it alone
     pub hw_avg: bool,
+    /// read once more from a record already acquired (STOP's raw read of the newest frame): no new acquisition, so
+    /// the pipeline's counters count it neither acquired, nor used, nor dropped (ADR 0088 decision 7)
+    pub reread: bool,
 }
 
 /// Acquisition mode for slow time bases (roll-mode.md 1.2).
@@ -533,6 +536,32 @@ pub const QUEUE_SAMPLES: usize = 32 << 20;
 
 pub type HwShared = Arc<Mutex<Shared>>;
 
+impl Shared {
+    /// Leaves every queued frame out: counted in `dropped` and in the pipeline's counters `c` under `cause`, except
+    /// a re-read frame, which was never an acquisition of its own.
+    pub fn discard_queue(&mut self, cause: pipe::Cause, c: &pipe::Counters) {
+        let n = self.queue.iter().filter(|f| !f.reread).count() as u64;
+        self.queue.clear();
+        self.dropped += n;
+        c.exclude(cause, n);
+    }
+
+    /// The oldest queued frame of settings stamp `stamp`; frames of other stamps before it are left out, counted as
+    /// an obsolete view (a re-read one not at all).
+    pub fn pop_current(&mut self, stamp: u64, c: &pipe::Counters) -> Option<Frame> {
+        while let Some(f) = self.queue.pop_front() {
+            if f.stamp == stamp {
+                return Some(f);
+            }
+            if !f.reread {
+                self.dropped += 1;
+                c.exclude(pipe::Cause::ObsoleteView, 1);
+            }
+        }
+        None
+    }
+}
+
 /// A state shared with a thread of the board (`HwShared` of the acquisition thread, `LiveShared` of the read-out of
 /// `--fpga-live`, the board's own cells), locked: the one place for every reader and writer of it, the threads' and the
 /// screen's (`wave::hw` is this). A lock fails only when another holder panicked while it held it, and the state may
@@ -540,6 +569,33 @@ pub type HwShared = Arc<Mutex<Shared>>;
 /// screen goes on with such a state.
 pub fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().expect("a holder of the shared state panicked while holding it: the state may be half written")
+}
+
+#[cfg(test)]
+mod queue_counts {
+    use super::pipe::{Cause, Counters};
+    use super::*;
+
+    /// Every frame taken off the queue without being used is counted once, under its cause; a re-read frame, never an
+    /// acquisition of its own, is not counted at all (ADR 0088 decision 7).
+    #[test]
+    fn frames_left_out_of_the_queue_are_counted_once() {
+        let c = Counters::default();
+        let mut g = Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp, reread| Frame { stamp, reread, ..Default::default() };
+        g.queue.extend([frame(1, false), frame(1, true), frame(2, false), frame(2, false)]);
+        // the oldest current frame: the stale one before it is an obsolete view, the stale re-read nothing
+        let f = g.pop_current(2, &c).unwrap();
+        assert_eq!((f.stamp, g.queue.len()), (2, 1));
+        assert_eq!((c.by_cause().0[Cause::ObsoleteView as usize], g.dropped), (1, 1));
+        // the rest discarded for a cause, a re-read among them not counted
+        g.queue.push_back(frame(2, true));
+        g.discard_queue(Cause::NotTaken, &c);
+        assert!(g.queue.is_empty());
+        assert_eq!((c.by_cause().0[Cause::NotTaken as usize], g.dropped), (1, 2));
+        assert_eq!(c.by_cause().1, 2);
+        assert!(g.pop_current(2, &c).is_none());
+    }
 }
 
 #[cfg(test)]
