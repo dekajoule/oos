@@ -1202,7 +1202,8 @@ static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static PIPE: OnceLock<Pipe> = OnceLock::new();
 
 /// The workers on or off while the scope runs (`ENABLED`). Off: they stay, idle, and forget their view, so no frame
-/// of the old settings is merged when they come on again.
+/// of the old settings is merged when they come on again; their deposits are left out. A set a drawer hands on after
+/// that stays in flight while another source runs, until the first step with the hardware drops it (another view).
 pub fn set_enabled(on: bool) {
     crate::board::pipe::register(workers);
     let was = ENABLED.swap(on, std::sync::atomic::Ordering::Relaxed);
@@ -1218,6 +1219,26 @@ pub fn set_enabled(on: bool) {
 thread_local! {
     /// tests: `pipe` is None on this thread, whatever another test's screen switched on (`keep_out`)
     static OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// tests: the pipe `pipe` gives this thread whatever the source (`own`)
+    static OWN: std::cell::Cell<Option<&'static Pipe>> = const { std::cell::Cell::new(None) };
+}
+
+/// Gives the calling thread `p` as its pipe (tests: one with counters of its own, for the screen's steps) while the
+/// guard lives; the guard puts back what was before.
+#[cfg(test)]
+pub fn own(p: &'static Pipe) -> Own {
+    Own(OWN.with(|o| o.replace(Some(p))))
+}
+
+/// The guard of `own`: the thread's pipe before it.
+#[cfg(test)]
+pub struct Own(Option<&'static Pipe>);
+
+#[cfg(test)]
+impl Drop for Own {
+    fn drop(&mut self) {
+        OWN.with(|o| o.set(self.0));
+    }
 }
 
 /// Keeps the calling thread out of the workers (tests) while the guard lives: an acquisition loop run by a test must not
@@ -1244,6 +1265,10 @@ pub fn pipe() -> Option<&'static Pipe> {
     #[cfg(test)]
     if OUT.with(|o| o.get()) {
         return None;
+    }
+    #[cfg(test)]
+    if let Some(p) = OWN.with(|o| o.get()) {
+        return Some(p);
     }
     if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return None;

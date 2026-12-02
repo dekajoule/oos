@@ -49,7 +49,9 @@ pub(super) struct BatchRun {
     pub(super) fresh: Option<(Settings, hz::Params, u32, bool, u64)>,
     /// this thread's share of the deposit work while it waits (drawpipe.rs)
     pub(super) helper: crate::board::pipe::Helper,
-    /// the pipeline's counters the batches and the failed captures count into (`pipe::counters`; tests: their own)
+    /// the pipeline's counters the batches (`take`, `queue`) and the failed captures (`Loop::capture_failed`) count
+    /// into: `pipe::counters`, a test's own. Segments, roll and scan and the loop's queue discards count into
+    /// `pipe::counters` still
     pub(super) counters: &'static crate::board::pipe::Counters,
 }
 

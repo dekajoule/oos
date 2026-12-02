@@ -1442,3 +1442,67 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     assert_eq!((last.acquired, last.used), (38, 15));
     assert_eq!(last.causes, [0, 1, 1, 0, 19, 2]);
 }
+
+// Break it catches: a mode switch of the screen that leaves the drawers' deposits in flight because its step no
+// longer drops them: off the fast path, Normal to Average, Average to Normal, each through `Ui::step` (and so
+// `Ui::average_runs`) with a pipe and counters of its own.
+#[test]
+fn the_screens_mode_switches_leave_no_deposit_in_flight() {
+    use crate::wave::Source;
+    let c = fresh();
+    let pipe: &'static Pipe = Box::leak(Box::new(Pipe::start(0, false, c)));
+    let _own = own(pipe);
+    // a worker run on this thread: the helper has the mailbox's slot 0, the worker slot 1
+    Mail::lock(&pipe.mail).parked.push(None);
+    let (bytes, fb, s, p) = batch(10, 1408, false);
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = crate::ui::Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let m = model(1e-7, false, false);
+    (ui.m.tscale, ui.m.ch, ui.m.trig_level, ui.m.run) = (m.tscale, m.ch.clone(), 0.0, RunState::Run);
+    (ui.m.avg_count, ui.m.avg_hw) = (2, false);
+    let held = || c.unclaimed.load(Ordering::Relaxed) + c.drawing.load(Ordering::Relaxed);
+    let obsolete = || c.by_cause().0[Cause::ObsoleteView as usize];
+    // a screen step with the newest frame of a batch queued for its record
+    let step = |ui: &mut crate::ui::Ui| {
+        let stamp = ui.m.hw_stamp;
+        let newest = crate::board::dho::hw::decode(&bytes[9 * fb..], &s, &p, 0);
+        shared.lock().unwrap().queue.push_back(Frame { stamp, ..newest });
+        ui.step(1.0 / 30.0);
+    };
+    // the other nine frames of the batch for the drawers: drawn by the helper, or folded by the worker in Average
+    let deposit = |ui: &crate::ui::Ui, hp: &mut Helper| {
+        let b = pipe.feed_codes(Box::new(Bytes(bytes[..9 * fb].to_vec())), fb, 0, 9, ui.m.hw_stamp, dec(&s, &p), None);
+        let (tx, rx) = sync_channel(1);
+        tx.send(b.clone()).unwrap();
+        drop(tx);
+        while pipe.help(hp) {}
+        work(1, rx, &pipe.view, &pipe.mail, &pipe.cost);
+    };
+    let mut hp = Helper::default();
+    step(&mut ui);
+    assert!(pipe.accepting(), "the fast path publishes its view");
+    deposit(&ui, &mut hp);
+    assert_eq!(held(), 9);
+    // off the fast path: a trigger type it does not draw
+    ui.m.trig_type = TrigType::Pulse;
+    step(&mut ui);
+    assert_eq!((held(), obsolete()), (0, 9), "off the fast path");
+    // Normal -> Average: the Average merges no maps
+    ui.m.trig_type = TrigType::Edge;
+    step(&mut ui);
+    deposit(&ui, &mut hp);
+    assert_eq!(held(), 9);
+    ui.m.acq = AcqMode::Average;
+    step(&mut ui);
+    assert_eq!((held(), obsolete()), (0, 18), "Normal -> Average");
+    // Average -> Normal: once the average is full the worker folds runs, which no step of Normal takes
+    for _ in 0..4 {
+        step(&mut ui);
+    }
+    assert!(pipe.accepting(), "the workers take batches once the average is full");
+    deposit(&ui, &mut hp);
+    assert_eq!(held(), 9);
+    ui.m.acq = AcqMode::Normal;
+    step(&mut ui);
+    assert_eq!((held(), obsolete()), (0, 27), "Average -> Normal");
+}

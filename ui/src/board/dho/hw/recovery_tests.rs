@@ -474,3 +474,97 @@ fn a_batch_fed_through_the_loop_balances_at_each_cut() {
     let [acquired, used, dropped, in_flight, _] = counts(c, &l);
     assert_eq!((in_flight, acquired), (0, used + dropped));
 }
+
+// Break it catches: the failed display read of a segment already read back (`seg_step`'s `shown`) counted as a lost
+// capture, or keeping the loop from its recovery.
+#[test]
+fn a_failed_display_read_of_a_segment_is_no_lost_capture() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    let c = own_counters(&mut l);
+    {
+        let mut g = lock(&l.out);
+        g.want.as_mut().unwrap().segments = Some(seq::Segments { n: 4, interval: 0.0 });
+        (g.seg.running, g.seg.run) = (true, 1);
+    }
+    for _ in 0..40 {
+        l.pass();
+        if lock(&l.out).seg.phase == crate::board::SegPhase::Done {
+            break;
+        }
+    }
+    assert_eq!(lock(&l.out).seg.phase, crate::board::SegPhase::Done, "segments are read back");
+    lock(&l.out).seg.want = Some(1);
+    let next = f.borrow().reads + 1;
+    f.borrow_mut().stall = next;
+    l.pass();
+    assert_eq!(f.borrow().reads, next, "the display read failed");
+    assert!(lock(&l.out).seg.shown.is_none());
+    assert_eq!(counts(c, &l)[4], 0, "a read again of a segment is no lost capture");
+    assert!(l.config.current.is_none(), "recovery configures anew");
+    for _ in 0..12 {
+        l.pass();
+    }
+    assert!(l.config.current.is_some(), "the loop recovers");
+    assert_eq!(counts(c, &l)[4], 0);
+}
+
+/// Workers that grant two frames a batch and give no buffer back: the loop runs out of them (`Cause::NoBuffer`).
+/// What they take ends unclaimed, as a pipe's batch that nobody draws.
+struct Hoard(&'static crate::board::pipe::Counters);
+
+impl crate::board::pipe::Workers for Hoard {
+    fn accepting(&self) -> bool {
+        true
+    }
+    fn grant(&self, cap: u32) -> u32 {
+        cap.min(2)
+    }
+    fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+    fn feed(&self, f: crate::board::pipe::Feed) {
+        let (c, n) = (self.0, f.frames.saturating_sub(f.first) as u64);
+        crate::board::pipe::Counters::hand(&c.intake, &c.unclaimed, n);
+        c.exclude_from(&c.unclaimed, crate::board::pipe::Cause::Unclaimed, n);
+    }
+    fn help(&self, _: &mut crate::board::pipe::Helper) -> bool {
+        false
+    }
+    fn help_done(&self, _: &mut crate::board::pipe::Helper) {}
+}
+
+// Break it catches: a batch of two whose newest frame is off the trigger point while the workers hold every buffer
+// counted twice or not at all on its way through `BatchRun::take` (frame 0 for want of a buffer, frame 1 filtered):
+// the intake does not return to zero, or the balance fails.
+#[test]
+fn no_buffer_and_a_filtered_newest_frame_leave_the_intake_once() {
+    use crate::board::pipe::Cause;
+    let (mut l, _) = fixture();
+    // 1 M points of one channel: two frames fill a read (`plan::batch_plan`)
+    let m = crate::model::Model {
+        mdepth: crate::model::mdepths().iter().position(|d| d.1 == 1_000_000).unwrap(),
+        ..Default::default()
+    };
+    lock(&l.out).want = Some(settings(&m, false));
+    let c = own_counters(&mut l);
+    let _workers = crate::board::pipe::stand_in(Box::leak(Box::new(Hoard(c))));
+    let mut causes = c.by_cause().0;
+    for _ in 0..12 {
+        let (before, queued) = (counts(c, &l)[0], lock(&l.out).queued());
+        l.pass();
+        let [acquired, used, dropped, in_flight, _] = counts(c, &l);
+        assert_eq!((c.intake.load(std::sync::atomic::Ordering::Relaxed), used), (0, 0));
+        assert_eq!(acquired, dropped + in_flight, "{:?}", c.by_cause());
+        let now = c.by_cause().0;
+        if now[Cause::NoBuffer as usize] > causes[Cause::NoBuffer as usize] {
+            let d = |k: Cause| now[k as usize] - causes[k as usize];
+            let read = acquired - before;
+            assert_eq!((read, d(Cause::NoBuffer), d(Cause::Filtered)), (2, 1, 1), "{:?} -> {:?}", causes, now);
+            assert_eq!(lock(&l.out).queued(), queued, "the newest frame is not queued");
+            return;
+        }
+        causes = now;
+    }
+    panic!("the workers' buffers never ran out: {:?}", c.by_cause());
+}
