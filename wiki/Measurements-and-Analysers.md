@@ -237,6 +237,13 @@ The optional background spectrum worker is off by default and not yet verified o
 
 Harmonics in the Spectrum menu sets how far the view follows the signal, All shows the whole band. For exact amplitudes choose the Flattop window. The default Blackman window resolves more.
 
+The numbered peaks and the rows of the peak list stay put on a noisy spectrum. A line that comes up is listed after it
+has been seen for about 1 s, and a listed line that is no longer found keeps its row and its last values for 1 s before
+it goes. A line is the same line from one spectrum to the next when it lies within two points of the trace or half the
+RBW. Sorted by level, two rows change places only when their levels differ by more than 1 dB. The values in the rows
+are those of the newest spectrum. A new source, span or view lists the lines of its first spectrum at once; after Stop
+or Single the list settles on the last spectrum within a second.
+
 FFT and stepped Bode need uniformly timed samples. A min/max or Peak record shows why analysis is unavailable.
 The Spectrum and Results panes request raw data when visible and available. HiRes uses its averaged points; free-sweep min/max
 data provides amplitude only. A reference saved to a file and loaded again counts as samples: the file does not

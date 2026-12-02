@@ -40,6 +40,7 @@ impl Ui {
 
     /// Puts the lines into the order of the table: by frequency or by level.
     pub(in crate::ui) fn peaks_sort(&mut self) {
+        self.azr.peak_rows.order(self.m.spec_sort != 0);
         if self.m.spec_sort == 0 {
             self.azr.peaks.sort_by(|a, b| a.f.total_cmp(&b.f));
         } else {
@@ -88,6 +89,7 @@ impl Ui {
         let Some(s) = self.wave_samples(rec, id) else {
             self.azr.spec = None;
             self.azr.peaks.clear();
+            self.azr.peak_rows.clear();
             self.spec_none();
             return;
         };
@@ -101,6 +103,7 @@ impl Ui {
             self.azr.dist = None;
             self.azr.wf = None;
             self.azr.peaks.clear();
+            self.azr.peak_rows.clear();
             return;
         }
         let (v, dt, input) = (s.v, s.dt, s.input);
@@ -151,6 +154,7 @@ impl Ui {
     ) {
         self.azr.peaks = spectrum::rank_lines(&sp, Some(f1), panes::PEAKS_MAX);
         self.peaks_sort();
+        self.azr.peak_rows.update(self.m.spec_src, pane, &sp, &self.azr.peaks, self.now);
         if self.m.spec_wf && !pane {
             self.azr.wf.get_or_insert_with(|| spectrum::Waterfall::new(120)).push(&sp);
         }

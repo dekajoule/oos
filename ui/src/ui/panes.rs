@@ -124,7 +124,7 @@ impl Ui {
 
     /// Lines shown on the trace and in the list: the numbers must match, so no more than the list has room for.
     fn peaks_shown(&self, b: &SpecBox) -> usize {
-        self.azr.peaks.len().min((b.list.h / 18).max(0) as usize)
+        self.azr.peak_rows.rows().count().min((b.list.h / 18).max(0) as usize)
     }
 
     fn sort_name(&self) -> &'static str {
@@ -192,7 +192,7 @@ impl Ui {
         }
         cv.set_clip(Rect::new(g.x, g.y, g.w + 8, g.h));
         let mut placed: Vec<Rect> = Vec::new();
-        for (k, m) in self.azr.peaks.iter().take(self.peaks_shown(b)).enumerate() {
+        for (k, m) in self.azr.peak_rows.rows().take(self.peaks_shown(b)).enumerate() {
             let x = g.x + ((m.f - sp.f0) / span * (g.w - 1) as f64).round() as i32;
             let y = (g.y as f32 + (top - m.dbv as f32) / DB_PER_DIV * (g.h as f32 / VDIV)) as i32;
             let mut r = Rect::new(x - 7, (y - 20).max(g.y + 1), 15, 14);
@@ -260,9 +260,9 @@ impl Ui {
         let nf = (facts.len() as i32).min((r.h - n * 20) / 17).max(0);
         // a line gets up to two text rows, the facts the rest
         let pitch = if n > 0 { ((r.h - nf * 17) / n).min(if nf < facts.len() as i32 { r.h } else { 46 }) } else { 0 };
-        let top = self.azr.peaks.iter().take(n as usize).map(|m| m.dbv).fold(f64::MIN, f64::max);
-        let strongest = self.azr.peaks.iter().map(|m| m.dbv).fold(f64::MIN, f64::max);
-        for (k, m) in self.azr.peaks.iter().take(n as usize).enumerate() {
+        let top = self.azr.peak_rows.rows().take(n as usize).map(|m| m.dbv).fold(f64::MIN, f64::max);
+        let strongest = self.azr.peak_rows.rows().map(|m| m.dbv).fold(f64::MIN, f64::max);
+        for (k, m) in self.azr.peak_rows.rows().take(n as usize).enumerate() {
             let y = r.y + k as i32 * pitch;
             let row = Rect::new(r.x, y, r.w, pitch);
             if k % 2 == 1 {
@@ -575,9 +575,9 @@ impl Ui {
     fn draw_results_side(&self, cv: &mut Canvas, s: Rect) {
         let f = self.fonts();
         let cur = self.cursor_values();
-        let peaks = self.azr.spec.as_ref().map(|_| &self.azr.peaks);
+        let peaks: Option<Vec<_>> = self.azr.spec.as_ref().map(|_| self.azr.peak_rows.rows().collect());
         let cur_rows = if cur.is_empty() { 0 } else { 1 + cur.len().div_ceil(2) as i32 };
-        let peak_rows = peaks.map_or(0, |p| 1 + (p.len().div_ceil(2) as i32).max(1));
+        let peak_rows = peaks.as_ref().map_or(0, |p| 1 + (p.len().div_ceil(2) as i32).max(1));
         let rows = cur_rows + peak_rows;
         if rows == 0 {
             return;
