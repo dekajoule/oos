@@ -105,7 +105,7 @@ print(scope.query('*IDN?'))
 
 | Command | What it does |
 |---|---|
-| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version>` |
+| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version>`; from the release after the next one the last field also names the build (`oos-ui <version> build <build>`) |
 | `*RST` | the default settings (as the Default key), and the waveform transfer from the start: CH1, NORMal, BYTE, the whole record |
 | `*CLS` | clears the error queue, the event register and pending `*OPC` registrations |
 | `*OPC?` / `*OPC` / `*ESR?` | see [Synchronisation](#synchronisation-opc-esr) |
@@ -421,6 +421,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 | `:SYSTem:ERRor?` | the next error, see [Errors](#errors) |
 | `:SYSTem:STATe?` | diagnostic state of the application (also whether the GPU draws) |
 | `:SYSTem:PIPeline:STAGes?` | how long the screen's step, its picture and putting it on the panel take: median and 99th percentile (experimental) |
+| `:SYSTem:PIPeline:COUNt?` | frames acquired, drawn and left out, and why each left-out frame was left out (experimental) |
 | `:SYSTem:GET? <key>`, `:SYSTem:SET <key> = <value>` | any setting by its setup key, also those without a command of their own (keys in [lib.rs of oos-store](https://github.com/dekajoule/oos/blob/main/ui/store/src/lib.rs)) |
 | `:SYSTem:GRAPhics[?] CPU\|GPU` | System > Graphics |
 | `:SYSTem:AOUTput[?] TOUT\|PFAil\|OFF` | the rear AUX OUT: trigger out, pass/fail (where the mask or zone unit is there), or low |

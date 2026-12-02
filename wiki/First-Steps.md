@@ -211,3 +211,11 @@ settings are in `/oos/system.conf`, see [docs/network.md](https://github.com/dek
 **System > Self-cal.** Warm the scope up for 30 minutes and disconnect all inputs. It takes about 5 minutes per
 channel and pass, with 4 passes. Results go to `/oos/cal` and are preferred over the factory files, which are never
 changed.
+
+## STOP and RUN
+
+STOP keeps the accepted capture for RAW export and full-record measurements while pan and zoom change the screen
+view. A raw window read for a far zoom does not replace that capture. RUN keeps the accepted capture until a new
+record arrives, including in Normal mode without a trigger. Acquisition setting edits made during STOP apply at RUN;
+DVM and level requests continue with the applied settings. A STOP that the acquisition thread cannot confirm shows
+a notice. A completed SINGLE stays unarmed if its screen takeover takes longer than three seconds.

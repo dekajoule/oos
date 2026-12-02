@@ -153,10 +153,24 @@ pub fn stop_sequence(w: &mut Vec<Write>, sh: &mut Shadows) {
     set_stop(w, false, sh);
 }
 
+/// Words (all channels) of the smallest raw play: a TX length of 8 points becomes `MIN_PLAY_WORDS` / ratio
+/// (record-play.md 1.6 and 7.1).
+pub const MIN_PLAY_WORDS: u32 = 128;
+
+/// TX points per channel a read-out window of `words` (all channels) asks for: roundup4(words) / ratio.
+fn tx_points(words: u32, ratio: u32) -> u32 {
+    words.div_ceil(4) * 4 / ratio
+}
+
+/// The window of `words` (all channels) is the smallest raw play: the FPGA sends `MIN_PLAY_WORDS` words a frame, more
+/// than the window holds (record-play.md 7.1).
+pub fn is_min_play(words: u32, ratio: u32) -> bool {
+    tx_points(words, ratio) == 8
+}
+
 /// Read-out window: channel processing on, LA processing off, window 0x1100/0x1108, TX length 0x11f0,
 /// no frame header (0x1010 bit31), record sequence off (0x400c bit25); 7 writes.
 fn readout_window(w: &mut Vec<Write>, win: &Window, sh: &mut Shadows) {
-    let r4 = win.n.div_ceil(4) * 4;
     sh.s4008 |= 1 << 23;
     w.push((0x4008, sh.s4008));
     sh.s4008 &= !(1 << 24);
@@ -166,7 +180,7 @@ fn readout_window(w: &mut Vec<Write>, win: &Window, sh: &mut Shadows) {
     if win.avg {
         w.push((AVG_OFFSET, avg_offset(win.start / win.ratio, win.ratio)));
     }
-    let size = if r4 / win.ratio == 8 { 128 } else { r4 / win.ratio };
+    let size = if is_min_play(win.n, win.ratio) { MIN_PLAY_WORDS / win.ratio } else { tx_points(win.n, win.ratio) };
     w.push((0x11f0, size));
     sh.s1010 |= 1 << 31;
     w.push((0x1010, sh.s1010));
@@ -346,6 +360,22 @@ mod tests {
         assert_eq!(fired(0x1012), Fired::None);
         assert_eq!(clear_status(0x11d2), vec![(0x4034, 0xc000_11d2), (0x4034, 0x11d2)]);
         assert_eq!(clear_status(0xc000_0001)[1], (0x4034, 1));
+    }
+
+    // Break it catches: the smallest play left at 128 points a channel when two or four channels share the record (the
+    // FPGA sends 128 words more than the read takes), or a window just above or below it raised as well.
+    #[test]
+    fn the_smallest_play_is_128_words_of_all_channels() {
+        let tx = |n: u32, ratio: u32| {
+            let w = readout(&Window { n, ratio, ..WIN }, &mut Shadows::HANDOVER.clone());
+            w.iter().find(|x| x.0 == 0x11f0).unwrap().1
+        };
+        // 8 points a channel: 128 words in all
+        assert_eq!([tx(8, 1), tx(16, 2), tx(32, 4)], [128, 64, 32]);
+        assert!([(5, 1), (16, 2), (29, 4)].iter().all(|&(n, r)| is_min_play(n, r)));
+        // one point fewer or more stays the window's own length
+        assert_eq!([tx(4, 1), tx(9, 1), tx(12, 2), tx(20, 2), tx(28, 4), tx(36, 4)], [4, 12, 6, 10, 7, 9]);
+        assert!(!is_min_play(12, 2) && !is_min_play(36, 4));
     }
 
     #[test]

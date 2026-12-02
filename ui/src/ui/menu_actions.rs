@@ -999,14 +999,12 @@ impl Ui {
             Item::ViewSettings => self.view_settings(),
             Item::About => {
                 let p = oos_hal::model::platform();
-                let build = std::fs::read_to_string("/etc/oos-build").unwrap_or_default();
                 let mut d = vec![
                     "OOS".into(),
                     "An open operating system for the DHO800/DHO900".into(),
-                    if build.is_empty() {
-                        format!("oos-ui {}", env!("CARGO_PKG_VERSION"))
-                    } else {
-                        format!("Build {}", oos_hal::update::short(build.trim()))
+                    match oos_system::system::running_build() {
+                        Some(b) => format!("Build {}", b),
+                        None => format!("oos-ui {}", env!("CARGO_PKG_VERSION")),
                     },
                     self.info.clone(),
                     format!("Rigol {}", p.ident()),

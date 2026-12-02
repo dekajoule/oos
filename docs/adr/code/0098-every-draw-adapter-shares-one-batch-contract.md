@@ -1,6 +1,6 @@
 # ADR 0098: Every draw adapter shares one batch and ownership contract
 
-- Status: proposed
+- Status: accepted (2026-12-02, by the maintainer)
 - Date: 2026-12-01
 - Category: code
 

@@ -43,13 +43,77 @@ Limits (constants at the top of `ui/remote/src/http.rs`):
 
 | What | Limit | Beyond it |
 |---|---|---|
-| request head | 16 KiB | connection closed, no answer |
+| request head | 16 KiB while its end is missing (see [Memory and service bounds](#memory-and-service-bounds)) | connection closed, no answer |
 | body of `POST /update` | 70 MiB | 413 |
 | body of `POST /waveform` | 128 MiB (`store::MAX_WAVEFORM_BYTES`) | 413 |
 | any other body | 1 MiB | 413 |
 | a body above 1 MiB | one at a time (a waveform being parsed counts) | 503 as soon as the head is in |
 | open connections | 8 | the next ones are closed at accept |
 | time | 10 s without data, 120 s for the whole request | connection closed, no answer |
+
+### Memory and service bounds
+
+What the server holds and does, per client and in all, from the code of `ui/remote/src/http.rs`, `ui/src/site.rs`
+and `oos_system::net`. The server runs in the frame loop and never waits for a client (ADR 0066). Host-only
+accounting from the source; nothing here was measured on a unit.
+
+**Request heads.** The limit of 16 KiB above applies only while the end of the head is missing. Each pass reads up to
+2 MiB of a connection before the head is looked at, so a head that ends inside that first read is taken whatever its
+size, and an unfinished one can hold up to 2 MiB + 64 KiB before it is closed. While the connection's request is
+not complete, every pass copies its head once (to text, to find the length and the route).
+
+The rows follow the path an answer takes, not its size: every `Body::Later` answer of the program, and the page of
+`GET /update`, goes to a sender thread however small it is.
+
+| Stage | Per client | In all | Work in the frame loop | Given back |
+|---|---|---|---|---|
+| Request being read (`pending`) | Before its head is in: what the first reads brought, up to 2 MiB + 64 KiB, in a buffer that may have grown to 4 MiB. Once the head is in, room for head plus `Content-Length`: up to 1 MiB of body, or one large body up to 70 MiB (`/update`) or 128 MiB (`/waveform`) | 8 connections; at most one large body among these and the parser (checked when a head comes in) | Up to 2 MiB read per connection and pass (16 MiB for 8), one head copy per pass | Answered, refused, idle 10 s, older than 120 s, closed by the client, or the web remote switched off |
+| Waveform being parsed (`wave`) | The whole request, moved to the parser thread without a copy, and the traces the parser makes from it | One. It leaves `pending` when it starts, so 8 new connections can come in meanwhile, none of them with a large body | None while parsing (its own thread, low priority). Then the frame loop puts the traces into the reference slot (`take_upload`, which commits every trace and makes the summary) and answers | When the frame loop has answered. Not when the client goes away, and not when the web remote is switched off: the parse runs to its end and its answer goes to whatever socket is left |
+| `POST /update` | The package (up to 70 MiB) as read, then a copy of it in the staged file `/tmp/oos-update.upload`, on tmpfs | One; a second is refused while an update job runs | All of it: the signature and image hash are checked over the whole package, and the staged file is written, before the frame loop goes on | The request when answered; the staged file when the frame loop sees the install job end (`update_poll`). When the job cannot be started, the file stays until the next install job ends |
+| Answer in the outbox (`sending`) | Head and body of an answer the server makes itself and keeps at most 48 KiB | 8 answers waiting; a 9th connection closes unanswered | Up to 1 MiB written per connection and pass (`FLUSH_MAX`) | Out, client idle 2 s, not out after 30 s, or the web remote switched off |
+| Answer on a sender thread | The whole head and body: an answer above 48 KiB, every `Body::Later` of the program, the page of `GET /update` | 2 sender threads for the whole process, shared with the live pictures (`ui/src/shots.rs`); one more is 503 | The body of a `Body::Now` answer is made in the frame loop before it goes there (below) | Written, or a write fails or blocks for 30 s. Not when the web remote is switched off: the thread holds its own copy of the socket |
+
+So in all, apart from the parsed traces and the staged update: 8 requests of up to 4 MiB each, plus one large body of
+up to 128 MiB + 2 MiB of head, either being read or being parsed; about 162 MiB.
+
+`tests::a_slow_upload_holds_its_own_room_and_lets_another_client_through` (`ui/remote/src/http/tests.rs`) follows
+one slow upload on loopback, with the request deadlines set far out so the time the computer takes does not decide
+it. The room is kept for head plus `Content-Length` from the moment the head is in, and the request grows as its
+bytes come, never past it. An ordinary client is answered meanwhile. The room is given back when the client goes
+away and when the web remote is switched off.
+
+Gaps, each reproducible from the code:
+
+- **A head is not bounded once it ends inside the first read.** See "Request heads" above.
+- **A sender thread's time is not bounded.** The 30 s write timeout counts per write call. A client that takes a few
+  bytes at least every 30 s keeps its sender thread and the whole body for as long as it reads. Two such clients make
+  every large answer and every live picture 503.
+- **Some large bodies are made before admission.** `/wave.csv` (up to 2 000 000 points), `/la.csv` and `/wave.bin`
+  are made in the frame loop (`Body::Now`) before the server knows whether a sender thread is free. A 503 then throws
+  away that work. `/wave.bin` has no size limit of its own; its size follows the last record.
+- **`POST /update` works in the frame loop.** Checking a 70 MiB package and writing it to tmpfs stops the screen and
+  the keys for as long as that takes.
+- **What outlives the client.** A waveform parse and the sender threads run on after the client went away and after
+  the web remote is switched off.
+- **The parsed upload is outside the transport's account,** and **no byte count is kept**: the bounds follow from
+  the constants, and nothing reports what the service holds now.
+
+Proposal for a following change, with a test for each limit:
+
+1. **Bounded heads:** read at most 16 KiB until the end of the head is in, then reserve the room. Test: a client
+   that sends 2 MiB of head in one write is closed with the server holding at most 16 KiB for it.
+2. **Pre-admission:** take a sender slot before a large answer is made, and make the record exports `Body::Later`
+   from a snapshot of the record, so the frame loop only copies a handle. Test: a site that counts its calls answers
+   no export while both senders are held, and the client gets 503.
+3. **Bounded refusal for slow readers:** give each sender thread a deadline for the whole answer, as the outbox has
+   (`SEND_LIMIT`), with the limits injectable as in `oos_system::net::Limits`. Test: a reader that takes one byte at
+   a time loses its sender at the deadline, and the next large answer gets the sender.
+4. **The update off the frame loop:** check and stage the package on a thread of its own, and answer when it is done,
+   as the waveform parse does. Test: the frame loop's pass stays short while a large package is checked.
+5. **Accounting:** keep the bytes held per stage (pending, parser, staged update, outboxes, senders) in the server,
+   and cancel or forget the parse and the senders' work when the web remote is switched off. Test: with eight
+   clients, one of them large, the total stays at or below the figure above and returns to zero after each client's
+   completion, disconnect or shutdown.
 
 ## Common answers
 

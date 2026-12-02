@@ -11,7 +11,7 @@
 //! each group of writes instead of the gap after every write ("Write spacing of the batch sequences" on the page of
 //! the acquisition start in docs/protocols).
 
-use super::{frames, read_len, unpad_in, wait_steps, Error, Settings, State, Step};
+use super::{frame::unpad_stride, frame_stride, frames, wait_steps, Error, Settings, State, Step};
 use crate::dho::afe::{self, AfeBus};
 use crate::dho::boot::{Clock, SysClock};
 use crate::dho::bus::{Bus, Grouped};
@@ -155,7 +155,17 @@ pub fn disarm<B: Bus, R: std::io::Read, C: Clock>(
     mut log: impl FnMut(String),
 ) -> Result<(), Error> {
     let bar = &mut Grouped(bar);
-    execute_bus_on(&st.disarm_steps(), bar, c2h, &mut crate::dho::bus::DmaBuf::new(), clock, &mut log, &|| false)
+    execute_bus_on(&st.disarm_steps(), bar, c2h, &mut crate::dho::bus::DmaBuf::new(), clock, &mut log, &|| false)?;
+    let start = clock.now_us();
+    loop {
+        if bar.rd(0x4034) & crate::dho::scu::status::STOPPED != 0 {
+            return Ok(());
+        }
+        if clock.now_us() - start >= 30_000 {
+            return Err("disarm unconfirmed: STOPPED not set after stop".into());
+        }
+        clock.sleep_us(500);
+    }
 }
 
 /// The LA read of the acquisition just read out (`la_read_steps`) on the unit: LA words, bit n = Dn, word `start` of
@@ -272,36 +282,46 @@ fn plain_step<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
                 .into());
             }
         }
-        Step::Read { frames, frame } => {
-            // the play starts with the last write: a group's settle before its stream is read
-            bar.settle();
-            let bytes = read_len(*frames, *frame);
-            let buf = dma
-                .read(c2h, bytes, |got, k| log(format!("c2h: short read of {} bytes (at {} of {})", k, got, bytes)))
-                .map_err(|e| Error::Dma {
-                    kind: e.kind(),
-                    detail: match e.kind() {
-                        // the FPGA did not deliver the play within xdma.ko's c2h_timeout: the caller recovers
-                        std::io::ErrorKind::TimedOut => format!(
-                            "{}: {} bytes asked (0x4034 = {:#x}, 0x4080 = {:#x}, 0x4010 = {:#x})",
-                            DMA_TIMEOUT,
-                            bytes,
-                            bar.rd(0x4034),
-                            bar.rd(0x4080),
-                            bar.rd(0x4010)
-                        ),
-                        _ => format!("c2h read of {} bytes: {} (0x4034 = {:#x})", bytes, e, bar.rd(0x4034)),
-                    },
-                })?;
-            let n = unpad_in(buf, *frame);
-            dma.truncate(n);
-        }
+        Step::Read { frames, frame } => read_play((*frames, *frame, frame_stride(*frame)), bar, c2h, dma, log)?,
+        Step::ReadPadded { frames, frame, stride } => read_play((*frames, *frame, *stride), bar, c2h, dma, log)?,
         Step::Peek(regs) => {
             log(regs.iter().map(|r| format!("{:#06x} = {:#010x}", r, bar.rd(*r))).collect::<Vec<_>>().join(", "))
         }
         Step::Sleep { us } => clock.sleep_us(*us as u64),
         Step::Note(n) => log(n.clone()),
     }
+    Ok(())
+}
+
+/// The read of a play: `frames` frames of `frame` bytes, `stride` bytes apart in the stream, into `dma` without the
+/// bytes between them.
+fn read_play<B: crate::dho::bus::Bus, R: std::io::Read>(
+    (frames, frame, stride): (usize, usize, usize),
+    bar: &mut B,
+    c2h: &mut R,
+    dma: &mut crate::dho::bus::DmaBuf,
+    log: &mut impl FnMut(String),
+) -> Result<(), Error> {
+    // the play starts with the last write: a group's settle before its stream is read
+    bar.settle();
+    let bytes = frames * stride;
+    let detail = |e: &std::io::Error, bar: &mut B| match e.kind() {
+        // the FPGA did not deliver the play within xdma.ko's c2h_timeout: the caller recovers
+        std::io::ErrorKind::TimedOut => format!(
+            "{}: {} bytes asked (0x4034 = {:#x}, 0x4080 = {:#x}, 0x4010 = {:#x})",
+            DMA_TIMEOUT,
+            bytes,
+            bar.rd(0x4034),
+            bar.rd(0x4080),
+            bar.rd(0x4010)
+        ),
+        _ => format!("c2h read of {} bytes: {} (0x4034 = {:#x})", bytes, e, bar.rd(0x4034)),
+    };
+    let buf = dma
+        .read(c2h, bytes, |got, k| log(format!("c2h: short read of {} bytes (at {} of {})", k, got, bytes)))
+        .map_err(|e| Error::Dma { kind: e.kind(), detail: detail(&e, bar) })?;
+    let n = unpad_stride(buf, frame, stride);
+    dma.truncate(n);
     Ok(())
 }
 

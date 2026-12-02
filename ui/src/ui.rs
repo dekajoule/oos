@@ -939,6 +939,12 @@ impl Ui {
     /// waveforms, persistence / colour-grade maps, averaging, measurements and their statistics, mask counts and
     /// search marks start over; in STOP the screen stays empty until the next acquisition (RUN draws again at once).
     fn clear_display(&mut self) {
+        self.src.hw_clear(&mut self.m);
+        if self.src.is_hw() {
+            if let Some(pipe) = crate::drawpipe::pipe() {
+                pipe.set_view(None, 0, 0);
+            }
+        }
         self.counts.wfm_total = 0;
         self.bus_views_clear();
         self.ph.clear();
@@ -946,6 +952,7 @@ impl Ui {
         (self.grade.vmax, self.grade.vmaxz, self.grade.vmax_cg, self.grade.vmaxz_cg) = ([1; NCH], [1; NCH], 1, 1);
         // without a last record there is nothing to redraw in STOP, average with, compute math / decode / search on
         self.last[0] = None;
+        (self.stop.raw, self.stop.pic, self.stop.ti_off) = (None, None, None);
         self.history.pos = None;
         self.cleared = true;
         self.measured.stats = [Stats::default(); NCH];

@@ -369,3 +369,16 @@ fn a_clipped_record_leaves_out_what_the_clipping_spoils() {
         assert_eq!(ui.meas_number(WaveId::Ch(0), Meas::Rise).is_nan(), want[0], "{name}: Rise with its own levels");
     }
 }
+
+#[test]
+fn full_record_background_job_uses_the_retained_capture_after_a_far_view() {
+    let mut ui = native(600_000);
+    ui.stop.raw = ui.last[0].clone();
+    ui.last[0] = native(600_000).last[0].take();
+    ui.m.meas.push((Meas::Freq, WaveId::Ch(0)));
+    assert!(ui.channel_measurement(0, true).is_none());
+    let (analysis, t0) = wait(&mut ui);
+    assert!((analysis.get(Meas::Freq) - 25e6).abs() < 1.0);
+    assert!((t0 - 0.01).abs() < 1e-12);
+    assert_eq!(ui.channel_basic_reading(0, Meas::Vpp), Some(0.5));
+}

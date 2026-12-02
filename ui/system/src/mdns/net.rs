@@ -129,10 +129,12 @@ impl Net {
         let s6 = v6_socket(crate::net6::enabled(), || open(true));
         Ok(Net { s4, s6, joined4: Vec::new(), joined6: Vec::new() })
     }
+}
 
+impl Network for Net {
     /// The groups on the interfaces as they are now: left where an interface or its address went, joined where
     /// one came.
-    pub fn join(&mut self, ifs: &[Iface]) {
+    fn join(&mut self, ifs: &[Iface]) {
         let want4: Vec<(u32, Ipv4Addr)> = ifs.iter().filter_map(|i| i.v4.map(|(a, _)| (i.index, a))).collect();
         for j in self.joined4.iter().filter(|j| !want4.contains(j)) {
             let _ = self.s4.leave_multicast_v4(&GROUP4, &j.1);
@@ -160,23 +162,18 @@ impl Net {
         self.joined6 = want6;
     }
 
-    /// Waits up to `secs` for a packet on either socket.
-    pub fn wait(&self, secs: f64) {
-        let mut fds = vec![libc::pollfd { fd: self.s4.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-        if let Some(s) = &self.s6 {
-            fds.push(libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        }
+    /// Waits up to `secs` for a packet or control.
+    fn wait(&self, wake: &UnixStream, secs: f64) {
         let ms = (secs * 1000.0).clamp(0.0, 60_000.0).ceil() as i32;
-        // SAFETY: the array lives for the call
-        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+        wait(wake, [self.s4.as_raw_fd(), self.s6.as_ref().map_or(-1, AsRawFd::as_raw_fd)], ms);
     }
 
     /// The next waiting packet of either socket, without waiting.
-    pub fn recv(&self, buf: &mut [u8]) -> Option<Got> {
+    fn recv(&self, buf: &mut [u8]) -> Option<Got> {
         recv_on(&self.s4, buf).or_else(|| self.s6.as_ref().and_then(|s| recv_on(s, buf)))
     }
 
-    pub fn send(&self, o: &Out, ifs: &[Iface]) {
+    fn send(&self, o: &Out, ifs: &[Iface]) {
         let Some(ifc) = ifs.iter().find(|i| i.index == o.iface) else { return };
         let r = match &o.dest {
             Dest::Group4 => {
@@ -203,6 +200,13 @@ impl Net {
             }
         }
     }
+}
+
+pub(super) fn wait(wake: &UnixStream, [v4, v6]: [std::os::fd::RawFd; 2], ms: i32) {
+    // poll ignores the negative descriptor when IPv6 is disabled.
+    let mut fds = [wake.as_raw_fd(), v4, v6].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+    // SAFETY: the array lives for the call.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
 }
 
 /// One packet with the interface it came in on and its destination (IP_PKTINFO / IPV6_PKTINFO).

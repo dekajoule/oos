@@ -462,6 +462,36 @@ square; stopped at 100 ns/div, then 10 us/div, 1 ms/div (the whole record, -4..4
 delay of 3 ms (the edge at 3 ms at every sample). Any arm overwrites the ring from frame `first` on, so the stored
 record is only good until the next RUN.
 
+### Retained slots and STOP confirmation
+
+Host policy, not yet verified on hardware: `hw::plan::Armed` owns the retained ring slot and the successor's
+programmed write range. An armed successor can write every slot in that range before disarm. Every disarm, including
+generator, DVM, levels and trim work, invalidates a retained slot in that range, regardless of DONE or the observed
+fill count. A retained slot outside the range remains eligible for reread. A cancelled first-trigger wait disarms
+before another hardware operation. Calibration invalidates the retained slot too.
+
+The existing status definition above identifies 0x4034 bit 13 as STOPPED. After the stop writes, OOS checks that bit
+for up to 30 ms on the acquisition clock. Failure is an unconfirmed stop; it cannot acknowledge the UI's final-frame
+request. After three failed attempts, OOS reports the failure once, discards every retained ring slot and retries
+through the full configuration path before any further acquisition work. Failed configurations keep this recovery
+pending. While held, recovery reapplies the last applied settings, leaving edits pending until RUN. Only a confirmed
+disarm or a successful recovery configuration clears the failure. These software policies are host-tested and not
+yet verified on hardware.
+
+While held, ordinary acquisition edits wait for RUN. DVM and level requests use the applied configuration before
+any stopped-view reread. With no applied configuration after calibration, the held loop configures once. Automatic
+ADC trim waits for RUN. These are software policies, covered by virtual-time tests.
+
+RUN publishes settings, stamp, drawing view and hold under one shared lock. A changed stamp cancels a batch wait
+even when settings are identical. Queue readers and background measurement keys reject older identities. Atomic
+publication keeps software Average workers out until the requested initial count is filled; a changed view starts
+that count over. Clear invalidates in-flight work immediately, including a final raw read already underway.
+
+`Ui::stop.raw` retains the accepted capture independently of stopped-view windows. RAW export and full-record
+measurements use it, and RUN restores it until a new eligible record arrives. A completed SINGLE gets a three-second
+diagnostic deadline for UI takeover without a deadline for an absent trigger. Its queued record stays available and
+it stays unarmed after the diagnostic. These policies are host-tested, not yet verified on hardware.
+
 ## Memory depth beyond 50 M on the unit
 
 `oos-fpgad run --depth D --tdiv 1e-2 --at A` (CH1, probe comp 1 kHz), 4000-point windows at the start, around the

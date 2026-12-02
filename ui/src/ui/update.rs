@@ -68,8 +68,8 @@ impl Ui {
     /// Dialog lines of System > Update.
     pub(super) fn update_lines(&self) -> Vec<String> {
         let mut d = vec!["Update".to_string()];
-        if let Ok(b) = std::fs::read_to_string("/etc/oos-build") {
-            d.push(format!("Running {}", update::short(b.trim())));
+        if let Some(b) = oos_system::system::running_build() {
+            d.push(format!("Running {}", b));
         }
         match state() {
             None => d.push("No update installed yet".into()),

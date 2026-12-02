@@ -173,7 +173,8 @@ impl Ui {
                 }) {
                     self.accumulate_basic_summary(c, raw.frame.basic[c]);
                 } else {
-                    self.accumulate_basic_values(c, values);
+                    let summary = crate::board::BasicStats::of(values);
+                    self.accumulate_basic_summary(c, summary);
                 }
             }
         }

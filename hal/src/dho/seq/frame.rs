@@ -7,11 +7,11 @@
 //! `State` in seq.rs. The read-out window, the padding and the compression are described in docs/protocols/.
 
 use super::Settings;
-use crate::dho::hz;
+use crate::dho::{hz, scu};
 
 /// Words (all channels) of the stamp play: 128, the smallest window of the stock raw export (record-play.md 7.1: a
 /// TX length of 8 points becomes 128 / ratio).
-pub const STAMP_WORDS: u32 = 128;
+pub const STAMP_WORDS: u32 = scu::MIN_PLAY_WORDS;
 /// Bytes of the stamp play's read: the 16-byte frame header and `STAMP_WORDS` words.
 pub const STAMP_BYTES: usize = 16 + 2 * STAMP_WORDS as usize;
 
@@ -48,6 +48,15 @@ pub fn read_len(frames: usize, frame: usize) -> usize {
 pub fn frame_bytes(s: &Settings, p: &hz::Params) -> usize {
     let n = if s.compress > 1 && s.play4 { compressed_len(s, p) } else { window(s, p).0 };
     2 * (p.ratio * n) as usize + if s.header { 16 } else { 0 }
+}
+
+/// The stride of a frame of the smallest raw play (`scu::is_min_play`), None for any other read-out: the FPGA sends
+/// `scu::MIN_PLAY_WORDS` words of all channels (and the header) a frame, more than the window's own bytes, and the
+/// read takes them all (record-play.md 7.1). A compressed read sets its own TX length and has none.
+pub(super) fn min_play_stride(s: &Settings, p: &hz::Params) -> Option<usize> {
+    let compressed = s.compress > 1 && s.play4;
+    let play = 2 * scu::MIN_PLAY_WORDS as usize + if s.header { 16 } else { 0 };
+    (!compressed && scu::is_min_play(window(s, p).0 * p.ratio, p.ratio)).then(|| frame_stride(play))
 }
 
 /// Largest compression factor: 0x1170 holds k in bits 13:0, a larger value wraps (assumed).
@@ -87,7 +96,11 @@ pub fn unpad(buf: &mut Vec<u8>, frame: usize) {
 /// `unpad` on a slice: returns the bytes left at the front. Frames without padding (all live set-ups of oos-ui) cost
 /// nothing.
 pub fn unpad_in(buf: &mut [u8], frame: usize) -> usize {
-    let stride = frame_stride(frame);
+    unpad_stride(buf, frame, frame_stride(frame))
+}
+
+/// `unpad_in` with frames `stride` bytes apart in the stream: keeps the first `frame` bytes of each.
+pub(super) fn unpad_stride(buf: &mut [u8], frame: usize, stride: usize) -> usize {
     if frame == 0 || stride == frame {
         return buf.len();
     }

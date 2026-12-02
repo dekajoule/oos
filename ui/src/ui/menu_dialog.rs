@@ -628,6 +628,13 @@ impl Ui {
     }
 
     fn picker_rows(&self, it: Item) -> Vec<(bool, String)> {
+        if it == Item::RemName {
+            let saved = self.net_name();
+            return self
+                .name_choices()
+                .map(|(label, value)| (value.as_deref() == Some(saved.as_str()), label))
+                .collect();
+        }
         if it == Item::RemAllow {
             let saved = self.sys.net_allow();
             return self.allow_choices(&saved).map(|(label, value)| (value == Some(saved.as_str()), label)).collect();

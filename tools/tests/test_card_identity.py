@@ -51,7 +51,7 @@ class CardIdentity(unittest.TestCase):
             (node / "partition").write_text("1\n")
             with mock.patch.object(cardio.sys, "platform", "linux"), \
                     mock.patch.object(cardio.os, "fstat", return_value=mock.Mock(
-                        st_mode=stat.S_IFBLK, st_rdev=os.makedev(179, 1))), \
+                        st_mode=stat.S_IFBLK, st_rdev=os.makedev(8, 1))), \
                     mock.patch.object(cardio, "Path", return_value=node):
                 with self.assertRaisesRegex(ValueError, "target must be a whole removable or SD card"):
                     cardio.validate(mock.Mock(), "/dev/card-partition")
