@@ -24,9 +24,7 @@ pub use frame::{
     compress_k, compress_word, compressed_len, frame_bytes, frame_stride, frames, read_len, record_frames, unpad,
     unpad_in, window, COMPRESS_K_MAX, STAMP_BYTES, STAMP_WORDS,
 };
-pub use samples::{
-    code_map, decode_volts, decode_volts_into, deinterleave, lane_volts_into, volt, volt_code, volts, CodeMap,
-};
+pub use samples::{code_map, decode_volts, decode_volts_into, deinterleave, volt, volts, CodeMap};
 pub use settings::{Chan, Couple, HwMask, HwZone, Segments, Settings, Trig, HOLDOFF_MIN};
 
 #[derive(Clone, Debug)]

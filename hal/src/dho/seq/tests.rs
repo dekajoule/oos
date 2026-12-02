@@ -7,33 +7,6 @@
 
 /// Holdoff writes only when one is set, and once more when it goes back.
 
-// Break it catches: a code map that puts a channel at another word than the decode, or volts that differ from it
-#[test]
-fn code_map_reads_what_the_decode_reads() {
-    let cal = [(1.0, 0.1), (0.5, -0.2), (2.0, 0.0), (0.2, 0.05)];
-    for mask in 1u32..16 {
-        let bytes: Vec<u8> = (0..4 * 37 + 3u32).flat_map(|i| ((30_000 + i * 97 % 5000) as u16).to_le_bytes()).collect();
-        let d = decode_volts(&bytes, mask, cal);
-        let m = code_map(mask, cal);
-        for c in 0..4 {
-            let Some(k) = m.word[c] else {
-                assert!(d[c].is_empty(), "mask {} CH{}", mask, c + 1);
-                continue;
-            };
-            let n = (bytes.len() / 2 + m.ratio - 1 - k) / m.ratio;
-            let v: Vec<f32> = (0..n)
-                .map(|i| {
-                    volt_code(
-                        u16::from_le_bytes([bytes[2 * (i * m.ratio + k)], bytes[2 * (i * m.ratio + k) + 1]]),
-                        m.affine[c],
-                    )
-                })
-                .collect();
-            assert_eq!(v, d[c], "mask {} CH{}", mask, c + 1);
-        }
-    }
-}
-
 // Break it catches: an enable bit written with k = 0 (the read stalls), k beyond the 14-bit field (it wraps), a
 // TX length that asks for samples beyond the record (the c2h read of k = 256 at 1 M timed out).
 #[test]

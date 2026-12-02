@@ -4,7 +4,7 @@
 //! to half a screen on each side of the hardware trigger point, although the hardware usually put the edge within a
 //! sample or two of it. `edge_smooth_near` (fork, docs/fork/perf-plan.md item 3) first searches `NEAR_COLS` screen
 //! columns around the point and keeps that answer only when it provably equals the wide one; otherwise it runs the
-//! wide search.
+//! wide search. `codes::refine_lane` runs the same search on a lane of codes, decoding only what it searches.
 //!
 //! Why the near answer is the wide one when it is accepted: `edges::trigger_edges` keeps one armed flag per
 //! direction. A sample below level - h arms the rising comparator and disarms the falling one (it is below the level);
