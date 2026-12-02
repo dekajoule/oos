@@ -527,6 +527,35 @@ fn four_channel_window_like_phase05_step_d() {
     assert!(matches!(st.last(), Some(Step::Read { frames: 1, frame: 32000 })));
 }
 
+// Break it catches: a TX length of 128 points a channel for two channels at 1 ns/div, a read of the window's 32 bytes
+// alone while the FPGA sends 256 a frame (record-play.md 7.1), the padded read for a window that is not the smallest
+// play, or for a compressed read with a TX length of its own.
+#[test]
+fn the_smallest_play_is_read_whole() {
+    for (mask, header, stride) in [(3, false, 256), (5, false, 256), (3, true, 272)] {
+        let s = Settings { mask, tdiv: 1e-9, frames: 4, window: None, header, ..Settings::default() };
+        let mut state = State::handover(mask, None);
+        let (st, p) = plan(&mut state, &s, None, None).unwrap();
+        assert_eq!((p.ratio, p.memsel), (2, 8), "mask {:#x}", mask);
+        assert!(writes(&st).contains(&(0x11f0, 64)), "mask {:#x}: 128 words of both channels", mask);
+        let frame = 32 + if header { 16 } else { 0 };
+        assert!(
+            matches!(st.last(), Some(&Step::ReadPadded { frames: 4, frame: f, stride: d }) if (f, d) == (frame, stride)),
+            "mask {:#x}, header {}",
+            mask,
+            header
+        );
+    }
+    for s in [
+        Settings { mask: 1, tdiv: 1e-9, ..Settings::default() },
+        Settings { mask: 0xf, tdiv: 1e-9, ..Settings::default() },
+        Settings { mask: 3, tdiv: 1e-9, compress: 4, window: None, ..Settings::default() },
+    ] {
+        let (st, _) = plan(&mut State::handover(s.mask, None), &s, None, None).unwrap();
+        assert!(matches!(st.last(), Some(Step::Read { .. })), "mask {:#x}, k {}", s.mask, s.compress);
+    }
+}
+
 #[test]
 fn channel_set_change_switches_the_adc_once() {
     let s = Settings { mask: 3, ..Settings::default() };

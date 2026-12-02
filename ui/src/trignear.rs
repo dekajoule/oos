@@ -15,8 +15,11 @@
 //! after `pre` + d, so that the firing samples of those edges lie inside the near window. The times can differ in the
 //! last bits (the running sum starts at another sample, the window offset is added in another order), far below 1e-6
 //! sample.
+//!
+//! A search whose span lies within the near window (the AC and LF-reject trigger coupling, `drawpipe::refine_edge`)
+//! is answered from the window alone, in the arithmetic of the wide search.
 
-use crate::fastdraw::{edge_smooth, smoothed, EdgeSeek};
+use crate::fastdraw::{edge_smooth, edge_smooth_in, smoothed, EdgeSeek};
 use oos_dsp::edges::Edge;
 
 /// Half width of the near search in screen columns (plus `NEAR_PAD` samples).
@@ -43,16 +46,22 @@ pub fn edge_smooth_near(
     edge_smooth(v, pre, seek, fits)
 }
 
+/// Half width of the near search in samples with a smoothing of `l` samples (a screen column).
+pub fn near_span(l: usize) -> usize {
+    NEAR_COLS * l.max(1) + NEAR_PAD
+}
+
 /// Samples `edge_near_window` needs of a frame of `len` samples: `near_window(pre, len, l)` = start..end.
 pub fn near_window(pre: usize, len: usize, l: usize) -> (usize, usize) {
     let l = l.max(1);
-    let near = NEAR_COLS * l + NEAR_PAD;
+    let near = near_span(l);
     (pre.saturating_sub(near + l), (pre + near + l).min(len))
 }
 
 /// The near search of `edge_smooth_near` alone, on a window of the samples: `v` holds samples `base..` of a frame of
 /// `len` samples and covers `near_window`. Some where `edge_smooth_near` answers from the near search (the same
-/// answer, the same arithmetic), None where it runs the wide search (then call it on all samples).
+/// answer, the same arithmetic), None where it runs the wide search (then call it on all samples). A `span` within the
+/// near window is always answered: by `fastdraw::edge_smooth_in` on the window.
 pub fn edge_near_window(
     v: &[f32],
     base: usize,
@@ -63,9 +72,9 @@ pub fn edge_near_window(
 ) -> Option<(Option<f64>, Option<Edge>)> {
     let EdgeSeek { level, hyst, rising, either, span, l } = seek;
     let l = l.max(1);
-    let near = NEAR_COLS * l + NEAR_PAD;
+    let near = near_span(l);
     if near >= span {
-        return None;
+        return Some(edge_smooth_in(v, base, len, pre, seek, fits));
     }
     let (a, s) = smoothed(v, base, len, pre, near, l, level)?;
     let edges = oos_dsp::edges::trigger_edges(&s, level, hyst);
@@ -271,6 +280,40 @@ mod tests {
             );
             assert!(same(wide, edge_smooth_near(&v, pre, 0.0, 0.3, true, true, 4000, 1, |_| true)));
         }
+    }
+
+    // Break it catches (the AC and LF-reject trigger path): a search within the near window answered other than the
+    // wide search on the whole frame (in any bit), or not from the window the codes path decodes
+    #[test]
+    fn a_span_within_the_near_window_is_answered_from_the_window() {
+        let (mut cases, mut found) = (0, 0);
+        for (name, v) in corpus() {
+            for pre in (300..v.len() - 300).step_by(1733) {
+                for l in [1, 4, 16, 62] {
+                    let (a, b) = near_window(pre, v.len(), l);
+                    for (span, level) in [(near_span(l), 0.0f32), (near_span(l) / 3, 0.3), (near_span(l), -0.97)] {
+                        for (rising, either) in [(true, false), (false, false), (true, true)] {
+                            let seek = EdgeSeek::new(level, 0.06, rising, either, span, l);
+                            let wide = edge_smooth(&v, pre, seek, |_| true);
+                            let near = edge_near_window(&v[a..b], a, v.len(), pre, seek, |_| true);
+                            assert!(
+                                near == Some(wide),
+                                "{} pre {} l {} span {}: {:?} {:?}",
+                                name,
+                                pre,
+                                l,
+                                span,
+                                wide,
+                                near
+                            );
+                            found += wide.0.is_some() as usize;
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 3000 && found * 10 > cases, "{} cases, {} edges", cases, found);
     }
 
     /// Reference timing (run with --ignored --nocapture): near-first vs the wide search at 12.5 k and 100 k points with

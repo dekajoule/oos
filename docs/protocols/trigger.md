@@ -410,6 +410,20 @@ no edge of the set direction within half a screen but one of the other direction
 that frame in Normal and Single, where every frame was triggered (`drawpipe::Trigger::wrong`); at `pre` it would show
 the mirrored slope. In Auto only such an edge at `pre` counts, as a frame of the timeout has no edge of its own; a
 frame without any edge is drawn as before.
+
+With AC or LF-reject coupling (2.5) the comparators decide on the filtered signal, which the samples do not hold. The
+software level (the set level around the frame mean, `wave::sw_trig_level`) only comes close to it, so a crossing of
+it far from `pre` is not the one the hardware fired on. The fast path then searches only the near window
+(`trignear::near_span`: 16 screen columns plus 64 samples on each side, which covers the error of the decimation the
+refinement is for) and keeps `pre` without an edge there; the workers read the frame mean from about 4096 of the
+read-out words instead of decoding the frame. A frame counts as triggered on the other slope only when the near window
+holds a crossing of the other direction (without hysteresis: the comparators of a slow slope arm outside it) and the
+half screen then shows the case above. Measured on a DHO804 in the fork yottabytesolutions/oos (2026-11-14, a ripple
+at 20 mV/div, AC trigger, Normal, 5 to 50 us/div): before, the wide search found no edge for 95 % of the frames and
+moved 4 % by 0.66 div on average to a crossing of noise, and 9 to 37 % of the frames were dropped behind the busy
+workers; after, a frame cost 0.29 to 0.31 of the time, none were dropped and none moved beyond the near window. Not
+yet verified on a unit with this code. DC and HF reject keep the search up to half a screen.
+
 `OOS_FRAME_HEADER=1` makes oos-ui read the header and
 log it per frame with the edge offsets to `/tmp/oos-hdr.log`; `:SYSTem:STATe?` ends with the fast-path counts
 `edges <at pre> <other direction nearest> <further away> <none> off <sum> <max>`.

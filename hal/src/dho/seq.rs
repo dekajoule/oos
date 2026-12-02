@@ -48,6 +48,13 @@ pub enum Step {
         frames: usize,
         frame: usize,
     },
+    /// `frames` frames of `frame` bytes each, `stride` bytes apart in the stream: the smallest raw play sends more than
+    /// the window holds (record-play.md 7.1); the read takes it all and keeps the first `frame` bytes of each
+    ReadPadded {
+        frames: usize,
+        frame: usize,
+        stride: usize,
+    },
     Sleep {
         us: u32,
     },
@@ -665,7 +672,11 @@ impl State {
         }
         st.extend(ro.into_iter().map(Step::Wr));
         st.push(Step::Peek(&[0x4034, 0x4080]));
-        st.push(Step::Read { frames: nf as usize, frame: frame_bytes(s, p) });
+        let (frames, frame) = (nf as usize, frame_bytes(s, p));
+        st.push(match frame::min_play_stride(s, p) {
+            Some(stride) => Step::ReadPadded { frames, frame, stride },
+            None => Step::Read { frames, frame },
+        });
         st
     }
 }

@@ -276,8 +276,16 @@ full plan with the pass-through writes delivers frames (verified on the unit).
 
 ## 7. Small differences in `hal` worth knowing
 
-1. `readout_window`: for roundup4(n)/ratio == 8 it writes 0x11f0 = 128. The exact form is 128/ratio with a read of 256
-   bytes. This only matters for tiny windows.
+1. The smallest raw play: for roundup4(n)/ratio == 8, `readout_window` writes 0x11f0 = 128/ratio (table 1.6). The
+   FPGA then sends 128 words of all channels per frame, 256 bytes after the 16-byte header when the header is on. The
+   read takes that whole stride (`Step::ReadPadded`) and keeps the frame's own bytes at its front, as it drops the
+   8-byte stream padding. In the live set-ups this is CH1 + CH2 (mask 0x3) and CH1 + CH3 (mask 0x5) at 1 ns/div: 8
+   points a channel, 32 bytes a frame. OOS used to write 128 at any ratio and read only the 32 bytes, after the FPGA
+   had been told to send 512, so the read stalled or shifted the next frames. **Verified on the unit** (DHO924S,
+   2026-11-25, in the fork release v0.2.2): every channel combination at 1 ns/div ran at 32.5 pictures/s without a
+   stall, and the CH1 + CH2 and CH1 + CH3 pictures were stable through the trigger point. What the words behind the
+   frame hold is not known; OOS drops them. Play-last and the header mode use the same rule: **assumed**, not yet
+   verified on hardware. A compressed read sets its own TX length and keeps the plain read.
 2. `stop_sequence` writes 0x4080 from `sh.s4080`, which `plan` fixes before execution. The exact form uses the value last
    *read* from 0x4080. For done = 0x40000010 both agree, but after a play 0x4080 reads 0.
 3. A live frame runs the stop sequence twice, with 1 us sleeps inside. `readout_play4` runs it once, back to back. This
