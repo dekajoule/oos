@@ -287,6 +287,9 @@ next power-on boots stock: a boot counter with one try, without an own U-Boot.
   wrongly is confirmed and becomes the rollback image at the next install.
 - A full `/oos` stops the trial bookkeeping: an update then neither confirms nor rolls back. The next power-on in one-shot
   mode starts stock.
+- Recovery when OOS itself cannot be reached (no screen, no network): a decision table from what is visible without OOS
+  to the route, what it needs and what confirms it, in
+  [wiki/Updates-and-Going-Back.md](../wiki/Updates-and-Going-Back.md#when-oos-cannot-be-reached).
 
 Selecting OOS by hand (`oos-boot-oos-again`, `oos-update arm`, on the screen System > Start OOS again: two taps
 within 5 s, the job's output in a dialog) checks that `recovery` holds an image the loader takes and
