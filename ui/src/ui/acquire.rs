@@ -1510,7 +1510,7 @@ pub fn fast_plan(
     }
     let src = &f.ch[m.trig_src];
     let col = (1.0 / x_per_sample).floor().clamp(1.0, 256.0) as usize;
-    // the full search of `fastdraw::edge_smooth` (the workers take `trignear::edge_smooth_near`)
+    // the full search of `fastdraw::edge_smooth` (the workers take `oos_dsp::edges::near::edge_smooth_near`)
     let t = crate::drawpipe::refine_edge(m, f, col, |s| crate::fastdraw::edge_smooth(src, f.pre, s, |_| true));
     let (class, off) = t.class.map_or((None, 0.0), |(k, d)| (Some(k), d));
     // triggered on the other slope (#581): nothing drawn, as on the workers (`drawpipe::dense`); its edge class is

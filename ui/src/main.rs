@@ -47,7 +47,6 @@ mod sparse;
 mod stages;
 mod store;
 mod trig;
-mod trignear;
 mod ui;
 mod vpu;
 mod wave;

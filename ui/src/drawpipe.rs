@@ -68,9 +68,7 @@ pub fn draw_frame(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>)
     }
     let src = &f.ch[m.trig_src];
     let present: [bool; NCH] = std::array::from_fn(|c| !f.ch[c].is_empty());
-    let refine = |s: EdgeSeek| {
-        crate::trignear::edge_smooth_near(src, f.pre, s.level, s.hyst, s.rising, s.either, s.span, s.l, |_| true)
-    };
+    let refine = |s: EdgeSeek| oos_dsp::edges::near::edge_smooth_near(src, f.pre, s, |_| true);
     let deposit = |c: usize, map: &mut [u16], xm: &crate::fastdraw::Map| {
         if pairs {
             crate::compress::deposit_pairs(map, w, h, &f.ch[c], xm, 24, m.dots.yt());
@@ -144,7 +142,8 @@ pub struct Trigger {
 /// The trigger of the dense frame `f`, smoothed to `col` samples. `refine` (level, hysteresis, rising, either, half a
 /// screen in samples as the span, `col` as the smoothing) finds the edge on the source channel: the workers and the
 /// frame loop's fast path each keep their own choice of search. With AC or LF-reject trigger coupling the span is the
-/// near window (`trignear::near_span`), and half a screen only to confirm a frame of the other slope (`wrong`).
+/// near window (`oos_dsp::edges::near::near_span`), and half a screen only to confirm a frame of the other slope
+/// (`wrong`).
 pub fn refine_edge(
     m: &Model,
     f: &Frame,
@@ -169,7 +168,7 @@ pub fn refine_edge(
         (None, None, false)
     } else {
         let seek = EdgeSeek::new(crate::wave::sw_trig_level(m, f), hyst, rising, either, half, col);
-        let narrow = EdgeSeek { span: half.min(crate::trignear::near_span(col)), ..seek };
+        let narrow = EdgeSeek { span: half.min(oos_dsp::edges::near::near_span(col)), ..seek };
         let (e, any) = refine(if filtered { narrow } else { seek });
         let class = match (e, any) {
             (None, _) => (3, 0.0),
@@ -255,8 +254,8 @@ thread_local! {
 
 /// `draw_frame` straight from the read-out `bytes` of a frame (`lay`, meta data in `f`, whose channel vectors stay
 /// empty): the same picture and statistics without the f32 copy of every channel. The trigger source is decoded only
-/// around the hardware trigger point (the near search, `trignear::edge_near_window`), all of it only when the wide
-/// search is needed. With AC or LF-reject trigger coupling the software level comes from the words
+/// around the hardware trigger point (the near search, `oos_dsp::edges::near::edge_near_window`), all of it only when
+/// the wide search is needed. With AC or LF-reject trigger coupling the software level comes from the words
 /// (`trig_mean_codes`). None where this path does not apply (sparse, pairs, roll or scan, dots, a frame drawn as its
 /// record): then decode and call `draw_frame`.
 pub fn draw_frame_codes(
@@ -282,15 +281,15 @@ pub fn draw_frame_codes(
         let s = EdgeSeek { level: level.unwrap_or(s.level), ..s };
         TRIG.with(|t| {
             let v = &mut *t.borrow_mut();
-            let (a, b) = crate::trignear::near_window(f.pre, src.n, s.l);
+            let (a, b) = oos_dsp::edges::near::near_window(f.pre, src.n, s.l);
             (lay.volts)(bytes, src.stride, src.word, a, b, src.affine, v);
-            if let Some(r) = crate::trignear::edge_near_window(v, a, src.n, f.pre, s, |_| true) {
+            if let Some(r) = oos_dsp::edges::near::edge_near_window(v, a, src.n, f.pre, s, |_| true) {
                 return r;
             }
             #[cfg(test)]
             WIDE.with(|n| n.set(n.get() + 1));
             (lay.volts)(bytes, src.stride, src.word, 0, src.n, src.affine, v);
-            crate::trignear::edge_smooth_near(v, f.pre, s.level, s.hyst, s.rising, s.either, s.span, s.l, |_| true)
+            oos_dsp::edges::near::edge_smooth_near(v, f.pre, s, |_| true)
         })
     };
     let deposit = |c: usize, map: &mut [u16], xm: &crate::fastdraw::Map| {
