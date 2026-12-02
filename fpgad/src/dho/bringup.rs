@@ -59,6 +59,31 @@ pub(super) fn xdma_params_or_default(v: Option<&str>) -> String {
     })
 }
 
+/// Is this a start by kexec? Any `oos.kexec=` word on the kernel command line, also one the install start does not
+/// take: the guard of `xdma_params_for_start` holds for every kernel started by kexec, not only for the install.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn kexec_start(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|w| w.starts_with(oos_hal::update::kexec::KEY))
+}
+
+/// The xdma.ko parameters of this start: `xdma_params_or_default` of the setting, except in a start by kexec, which
+/// polls whatever the setting says: `poll_mode=1` and the setting's timeouts, its `poll_mode` and `interrupt_mode`
+/// left out. The GICv3 keeps its interrupt translation tables across kexec (docs/update.md), and an MSI completion
+/// does not arrive in the started kernel: every C2H read timed out (fork, DHO804). The override is said on stderr.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn xdma_params_for_start(v: Option<&str>, kexec: bool) -> String {
+    let p = xdma_params_or_default(v);
+    if !kexec {
+        return p;
+    }
+    let keep = p.split_whitespace().filter(|w| !w.starts_with("poll_mode=") && !w.starts_with("interrupt_mode="));
+    let k = std::iter::once(XDMA_DEFAULT).chain(keep).collect::<Vec<_>>().join(" ");
+    if k != p {
+        eprintln!("oos-fpgad: started by kexec, MSI does not arrive here: loading xdma with {} instead of {}", k, p);
+    }
+    k
+}
+
 /// PCIe host + xdma bring-up with retries (the loop of oos-fpga-up, without the FPGA boot), then BAR1. The device and
 /// the xdma nodes are polled every 20 ms instead of the fixed 2 s / 1 s sleeps of oos-fpga-up (`insmod` returns once
 /// the driver probed, so a link that is up shows at once).
@@ -94,7 +119,8 @@ pub(super) fn pcie_up() -> std::io::Result<oos_hal::dho::bus::Bar1> {
             .output()
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let params = xdma_params_or_default(conf.as_deref());
+        let kexec = kexec_start(&oos_hal::update::kexec::running_cmdline());
+        let params = xdma_params_for_start(conf.as_deref(), kexec);
         eprintln!("oos-fpgad: insmod xdma.ko {}", params);
         if !sh(&format!("insmod {}/updates/xdma.ko {}", m, params)) {
             return Err(std::io::Error::other("insmod xdma failed"));
