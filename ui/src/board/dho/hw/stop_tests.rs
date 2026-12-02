@@ -136,6 +136,23 @@ fn held_edits_wait_for_run_and_side_units_finish_before_view_idle() {
 }
 
 #[test]
+fn clear_cancels_a_pending_stop_view_before_the_next_pass() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    l.pass();
+    assert!(l.armed.retained.is_some(), "a capture is available for STOP replay");
+    lock(&l.out).hold = true;
+    l.pass();
+    let (settings, plan) = l.config.current.clone().unwrap();
+    l.armed.retained = Some((settings, plan, 0));
+    lock(&l.out).stop_view = Some((1e-6, 0.0));
+    let source = crate::wave::Source::Hw { shared: l.out.clone(), seen: 0 };
+    source.hw_clear(&mut Model::default());
+    l.pass();
+    assert!(lock(&l.out).replay.is_none(), "CLEAR must cancel the pending view");
+}
+
+#[test]
 fn calibration_invalidates_the_ring_and_held_configuration_is_applied_once() {
     let _workers = crate::drawpipe::keep_out();
     let mut l = fixture();

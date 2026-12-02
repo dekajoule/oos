@@ -393,6 +393,7 @@ impl Source {
             m.hw_stamp = m.hw_stamp.wrapping_add(1);
             g.stamp = m.hw_stamp;
             g.queue.clear();
+            g.stop_view = None;
             g.replay = None;
         }
     }
