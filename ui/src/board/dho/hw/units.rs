@@ -317,11 +317,14 @@ impl UnitJobs {
     pub(super) fn dvm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
         &mut self,
         io: super::slow::Io<'_, B, R, C>,
-        armed: &mut Option<(Settings, u64)>,
+        armed: &mut super::plan::Armed,
         s: &Settings,
         configs: u64,
         seg_recording: bool,
     ) {
+        if armed.unconfirmed {
+            return;
+        }
         let super::slow::Io { state, bar, c2h, clock, out, .. } = io;
         if !seg_recording {
             use oos_hal::dho::dvm;
@@ -332,11 +335,17 @@ impl UnitJobs {
             match step {
                 DvmStep::Start(lane) => {
                     super::plan::disarm(armed, state, bar, c2h, clock);
+                    if armed.unconfirmed {
+                        return;
+                    }
                     bar.apply(&dvm::start(lane, dvm::EXP));
                     lock(out).dvm = None;
                 }
                 DvmStep::Stop => {
                     super::plan::disarm(armed, state, bar, c2h, clock);
+                    if armed.unconfirmed {
+                        return;
+                    }
                     bar.apply(&dvm::stop());
                     lock(out).dvm = None;
                 }
@@ -361,17 +370,23 @@ impl UnitJobs {
     pub(super) fn levels<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
         &mut self,
         io: super::slow::Io<'_, B, R, C>,
-        armed: &mut Option<(Settings, u64)>,
+        armed: &mut super::plan::Armed,
         s: &Settings,
         mode: crate::board::Slow,
         seg_recording: bool,
     ) {
+        if armed.unconfirmed {
+            return;
+        }
         let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
         let lw = lock(out).levels_want;
         if let Some((id, _, runs)) = lw.filter(|w| {
             mode == crate::board::Slow::Off && !seg_recording && stamp >= w.1 && self.levels_done != Some(w.0)
         }) {
             super::plan::disarm(armed, state, bar, c2h, clock);
+            if armed.unconfirmed {
+                return;
+            }
             let v = levels_measure(bar, clock, s, &state.gain, runs);
             lock(out).levels = Some((id, v));
             self.levels_done = Some(id);
@@ -384,16 +399,22 @@ impl UnitJobs {
     pub(super) fn slots_and_force<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
         &mut self,
         io: super::slow::Io<'_, B, R, C>,
-        armed: &mut Option<(Settings, u64)>,
+        armed: &mut super::plan::Armed,
         mode: crate::board::Slow,
         seg_recording: bool,
     ) {
+        if armed.unconfirmed {
+            return;
+        }
         let super::slow::Io { state, bar, c2h, clock, out, .. } = io;
         let sw = lock(out).slots_want;
         if let Some(id) =
             sw.filter(|&id| mode == crate::board::Slow::Off && !seg_recording && self.slots_done != Some(id))
         {
             super::plan::disarm(armed, state, bar, c2h, clock);
+            if armed.unconfirmed {
+                return;
+            }
             let r = oos_hal::dho::levels::run(bar, &mut |us| clock.sleep_us(us as u64));
             lock(out).slots = Some((id, r.map(|r| r.map(|x| [x.min as f32, x.max as f32, x.mean as f32]))));
             self.slots_done = Some(id);

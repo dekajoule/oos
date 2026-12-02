@@ -635,7 +635,7 @@ impl Pipe {
         };
         let mut key = Key::of(m, w, h);
         key.zoom = zoom.map(|(z, zw, zh)| Box::new(Key::of(z, zw, zh)));
-        if v.key.as_ref() != Some(&key) {
+        if v.key.as_ref() != Some(&key) || v.stamp != m.hw_stamp {
             v.gen += 1;
             let zoom = zoom.map(|(z, zw, zh)| (z.clone(), zw, zh));
             v.view = Some(Arc::new(View { gen: v.gen, m: m.clone(), w, h, zoom }));

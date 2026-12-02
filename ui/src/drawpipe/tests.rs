@@ -1134,3 +1134,22 @@ fn a_frame_folded_into_an_average_run_is_its_screen_record_folded() {
         }
     }
 }
+
+// A new acquisition can have the same drawing geometry. Its predecessor's deposits must still be rejected.
+#[test]
+fn an_identity_change_discards_deposits_with_the_same_geometry() {
+    let (w, h) = (970, 448);
+    let mut m = model(1e-6, false, false);
+    let (bytes, fb, s, p) = batch(10, 12_512, false);
+    let pipe = Pipe::start(0, false, fresh());
+    pipe.set_view(Some(&m), w, h);
+    let b = pipe.feed_codes(Box::new(Bytes(bytes)), fb, 0, 10, 0, dec(&s, &p), None);
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    drop(b);
+    m.hw_stamp += 1;
+    pipe.set_view(Some(&m), w, h);
+    let mut ph = Phosphor::new(w, h);
+    assert_eq!(pipe.merge(&mut ph, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0)), Merged::default());
+    assert!(ph.map.iter().flatten().all(|&v| v == 0));
+}

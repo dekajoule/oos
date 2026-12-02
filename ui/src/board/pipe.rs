@@ -45,7 +45,7 @@ pub enum Cause {
     Filtered,
     /// the queue to the screen was full: its oldest frame made room
     QueueFull,
-    /// drawn, or to be drawn, under settings or a mapping the screen no longer shows
+    /// recorded, drawn or to be drawn under settings or a mapping the screen no longer shows
     ObsoleteView,
     /// left in a batch that ended before a worker claimed them
     Unclaimed,

@@ -256,6 +256,11 @@ selected type, the software trigger finds the point again in the data). Only `De
 values when it is chosen, values that trigger on its signals; with every other source a new type keeps what the user
 set (width, pattern, levels), and the lower level of Slope, Runt and Window stays at or below the upper one.
 
+The DHO acquisition lifecycle, request identity and retained-capture policies are described in
+[acquisition-start.md](protocols/acquisition-start.md#retained-slots-and-stop-confirmation), including their
+verification limits. `hw::plan::Armed` owns the programmed write range and retained ring slot; `Ui::stop.raw` owns
+the accepted capture separately from view windows.
+
 ### Layers inside oos-ui
 
 Every module of `oos-ui` is in one layer, and a layer names only the layers below it that its row allows

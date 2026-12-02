@@ -214,7 +214,6 @@ impl Default for Seen {
 pub(super) struct Stop {
     #[cfg(any(target_os = "linux", test))]
     pub memory_run: bool,
-    #[cfg(any(target_os = "linux", test))]
     pub memory_hold: bool,
     /// the request number of the final frame, counted at every RUN (`OperationToken::Stop`)
     pub final_req: u64,
@@ -223,9 +222,8 @@ pub(super) struct Stop {
     /// the software trigger of the record shown at the stop (s from the hardware trigger point), kept for the
     /// records read again
     pub ti_off: Option<f64>,
-    /// the raw record shown at the stop (the final frame of a deep or live-compressed record), and the min/max pair
-    /// record the thread read again for the view when that came as pairs. The pairs are drawn; the raw record stays
-    /// `last[0]`, the record measured and read out
+    /// The accepted capture, kept for RAW export, full-record measurements and RUN without a new trigger.
+    /// A far raw view may replace `last[0]` for screen measurements; an envelope view is drawn from `pic`.
     pub raw: Option<Record>,
     pub pic: Option<Record>,
 }
@@ -362,6 +360,9 @@ impl Ui {
         // the final frame was taken (or did not come in time): stopped
         if self.stop.final_until.is_some_and(|t| final_done || self.now > t) {
             self.stop.final_until = None;
+            if !final_done {
+                self.toast("STOP was not confirmed by acquisition");
+            }
             // only an answered request is a STOP in place: after the time limit a `*OPC?` waiting for it is cancelled
             // (-410), not told `1` about a record the thread did not confirm
             if self.m.run == RunState::Stop && final_done {
@@ -407,7 +408,6 @@ impl Ui {
             }
             self.seen.level = (self.m.trig_level, self.m.trig_level2);
         }
-        self.src.publish_afg(&self.m);
         // SINGLE armed: from here on only what comes after the press counts
         let single = self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run;
         if single && !self.single_armed {
@@ -472,9 +472,21 @@ impl Ui {
         }
         // held while stopped, unless the screen still waits for a first record (a source started in STOP, as the
         // record path below takes it); a Clear in STOP leaves the screen empty, not the thread free to arm
-        let final_done = self.src.hw_hold(!running && (self.last[0].is_some() || self.cleared), self.stop.final_req);
-        // the protocol watch and XY read every record: no live compression for them (compress.rs)
-        self.src.hw_needs_raw(self.needs_raw());
+        let needs_raw = self.needs_raw();
+        let hold = !running && (self.last[0].is_some() || self.cleared);
+        let zoom = self.m.zoom.then(|| self.zoom_draw_model());
+        let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());
+        let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
+        let mut candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
+        let request = candidate.as_mut().unwrap_or(&mut self.m);
+        let final_done = self.src.hw_hold(request, hold, self.stop.final_req, needs_raw, self.stop.memory_hold, |m| {
+            if let Some(p) = crate::drawpipe::pipe() {
+                p.set_view_zoom(fast.then_some(m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
+            }
+        });
+        if let Some(candidate) = candidate {
+            self.m.hw_stamp = candidate.hw_stamp;
+        }
         self.seen.running = running;
         // the clock floors while the hardware runs (`clockfloor`, `perf.clocks`)
         if self.src.is_hw() {
@@ -509,8 +521,11 @@ impl Ui {
     /// The records of this step: the fast path, the record loop, the rates and the measurement of the newest.
     fn step_live(&mut self, dt_wall: f64, persist: f32, hw_seg: bool) {
         if self.m.run == RunState::Run {
+            if let Some(capture) = self.stop.raw.take() {
+                self.last[0] = Some(capture);
+            }
             self.stop.ti_off = None;
-            (self.stop.raw, self.stop.pic) = (None, None);
+            self.stop.pic = None;
         }
         // a changed setting while running: the picture is replaced when the next record is drawn, not at once. A step
         // without a record (a slow time base, a Normal sweep waiting for its trigger) kept an empty screen, and every
@@ -691,10 +706,13 @@ impl Ui {
     /// (`fold_average`). Before, the workers' runs were left out while it started, and with fast drawing and Average
     /// 512 it took many more records than the count to fill (#701).
     pub(super) fn average_runs(&self, p: &crate::drawpipe::Pipe) -> Vec<crate::drawpipe::average::Run> {
-        let (view, n) = self.seen.avg;
-        let full = self.last[0].is_some() && view == HeldView::of(&self.m) && n >= self.m.avg_count.max(1);
-        p.set_view(full.then_some(&self.m), self.ph.w, self.ph.h);
+        p.set_view(self.average_full().then_some(&self.m), self.ph.w, self.ph.h);
         p.take_average()
+    }
+
+    fn average_full(&self) -> bool {
+        let (view, n) = self.seen.avg;
+        self.last[0].is_some() && view == HeldView::of(&self.m) && n >= self.m.avg_count.max(1)
     }
 
     /// `frames` folded, oldest first, into the running average the newest record is blended with (`last`), as
@@ -1179,7 +1197,7 @@ impl Ui {
         // the software trigger of the record shown at the stop, as a time from the hardware trigger point
         if self.stop.ti_off.is_none() {
             // and that record itself when it is of samples: measured while the views come as pairs
-            self.stop.raw = self.last[0].clone().filter(|r| r.raw.as_ref().is_some_and(|x| !x.frame.envelope));
+            self.stop.raw = self.last[0].clone();
             self.stop.pic = None;
             self.stop.ti_off = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|raw| {
                 let f = &raw.frame;

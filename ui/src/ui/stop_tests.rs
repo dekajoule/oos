@@ -204,6 +204,15 @@ fn stop_measures_the_final_raw_frame_while_the_views_are_drawn_from_pairs() {
     steps(&mut ui, 2);
     assert_eq!(measured(&ui), Some(5));
     assert_eq!(drawn(&ui), None, "the raw window is drawn as the record shown");
+    let raw = ui.channel_page(0, true, 1, 0).unwrap().0;
+    assert_eq!(raw.len(), n, "RAW retains the accepted capture across a far raw view");
+    assert_eq!(raw[..200], raw_head[..]);
+    ui.m.meas_full_record = true;
+    ui.measure_last();
+    assert!((ui.meas(0, Meas::Vavg) - 0.5).abs() < 1e-3, "full-record measurement uses the accepted capture");
+    ui.m.meas_full_record = false;
+    ui.measure_last();
+
     assert!((ui.meas(0, Meas::Vavg) - 3.0).abs() < 1e-3, "mean of the raw window {}", ui.meas(0, Meas::Vavg));
     // zoomed out again: pairs, measured from the raw frame of the STOP again
     ui.m.tscale = tscales().iter().position(|&t| (t as f64 - 1e-3).abs() < 1e-9).unwrap();
@@ -301,7 +310,13 @@ fn clear_in_stop_keeps_the_hardware_held() {
     ui.step(0.05);
     ui.step(0.05);
     assert!(ui.last[0].is_some() && shared.lock().unwrap().hold);
+    ui.stop.final_until = Some(ui.now + STOP_FINAL_WAIT);
+    let old_stamp = ui.m.hw_stamp;
     ui.clear_display();
+    assert_ne!(ui.m.hw_stamp, old_stamp);
+    // A final raw read that started before CLEAR finishes after it.
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp: old_stamp, ..frame(2) });
+    assert!(ui.channel_page(0, true, 1, 0).is_none(), "Clear must discard the accepted STOP capture immediately");
     for _ in 0..3 {
         ui.step(0.05);
     }
@@ -460,4 +475,31 @@ fn default_keeps_the_stamps_of_the_hardware_session() {
     ui.key(crate::ui::key::DEFAULT);
     assert!(ui.m.hw_avg_clear >= clear, "the average count went back");
     assert!(single(&mut ui), "the SINGLE after Default never ended");
+}
+
+#[test]
+fn raw_fallback_and_no_trigger_run_retain_the_accepted_envelope_capture() {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let frame = |seq, envelope, value| crate::board::Frame {
+        seq,
+        envelope,
+        dt: 1e-9,
+        pre: 500,
+        ch: [vec![value; 1000], Vec::new(), Vec::new(), Vec::new()],
+        acq: (1e9, 10_000_000),
+        ..Default::default()
+    };
+    let capture = crate::wave::hw_record(&ui.m, frame(1, true, 0.5));
+    let expected: Vec<f32> = capture.ch[0].iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect();
+    ui.stop.raw = Some(capture);
+    ui.last[0] = Some(crate::wave::hw_record(&ui.m, frame(2, false, 3.0)));
+    ui.m.run = RunState::Stop;
+    assert_eq!(ui.channel_page(0, true, 1, 0).unwrap().0, expected);
+    ui.m.run = RunState::Run;
+    ui.step(0.01);
+    assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, 1);
+    assert!(ui.stop.raw.is_none());
+    assert!(shared.lock().unwrap().queue.is_empty());
 }

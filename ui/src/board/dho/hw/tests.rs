@@ -1494,7 +1494,7 @@ fn only_the_looks_at_the_frame_count_use_up_the_grace_of_a_stop() {
     let asked = (None, lock(&out).slow);
     lock(&out).hold = true;
     let held = std::cell::Cell::new(0);
-    let (looks, workers) = super::cut_waits(out.clone(), &asked, 13, &held);
+    let (looks, workers) = super::cut_waits(out.clone(), &asked, 0, 13, &held);
     assert!((0..800).all(|_| !workers()) && held.get() == 0, "the wait for the workers used up the grace");
     assert_eq!((1..=20).find(|_| looks()), Some(13));
     // new settings end either wait at once

@@ -134,23 +134,28 @@ impl Ui {
         }
         true
     }
+    pub(super) fn mixed_bus_hardware_model(&self) -> Model {
+        let mut candidate = self.m.clone();
+        candidate.trig_type = TrigType::Edge;
+        candidate.trig_mode = TrigMode::Auto;
+        candidate.trig_src = candidate.dec_src;
+        candidate.trig_ref = None;
+        candidate.trig_level = candidate.dec_thr;
+        candidate.slope = Slope::Rise;
+        candidate
+    }
+
     fn acquire_mixed_bus_record(&mut self, elapsed: f64) -> Option<Record> {
         if let Source::Hw { shared, seen } = &mut self.src {
-            let mut candidate_model = self.m.clone();
-            candidate_model.trig_type = TrigType::Edge;
-            candidate_model.trig_mode = TrigMode::Auto;
-            candidate_model.trig_src = candidate_model.dec_src;
-            candidate_model.trig_ref = None;
-            candidate_model.trig_level = candidate_model.dec_thr;
-            candidate_model.slope = Slope::Rise;
             let mut state = crate::wave::hw(shared);
-            state.want = Some(board().want(&candidate_model));
-            state.slow = crate::board::Slow::Off;
-            state.stamp = self.m.hw_stamp;
             let frame = state.queue.pop_front()?;
             *seen = frame.seq;
             drop(state);
-            if frame.stamp < self.bus_candidate.minimum_stamp || !frame.dt.is_finite() || frame.dt <= 0.0 {
+            if frame.stamp != self.m.hw_stamp
+                || frame.stamp < self.bus_candidate.minimum_stamp
+                || !frame.dt.is_finite()
+                || frame.dt <= 0.0
+            {
                 return None;
             }
             let window = self.m.time_per_div() as f64 * HDIV as f64;
@@ -348,6 +353,7 @@ mod tests {
         ui.relayout();
         ui.dirty_map = false;
         assert!(ui.mixed_bus_mode());
+        ui.step(0.0); // publish the effective candidate settings before hardware frames arrive
         (ui, shared)
     }
     fn push(ui: &Ui, shared: &crate::board::HwShared, points: usize, byte: u8, sequence: u64) {

@@ -10,7 +10,6 @@ use super::seg::{seg_abort, SegRun};
 use super::slow::Io;
 use super::{port, report};
 use oos_hal::dho::afg::{GenLines, Mod, Wave};
-use oos_hal::dho::seq::Settings;
 
 /// A request of the generator: on, frequency (Hz), amplitude (Vpp), offset (V), wave, modulation (`Shared::afg`).
 type Want = (bool, f64, f64, f64, Wave, Mod);
@@ -40,12 +39,15 @@ impl<G: GenLines> AfgRun<G> {
         want: Option<Want>,
         unit: &mut P,
         io: Io<'_, P::Bus, P::Stream, P::Clock>,
-        armed: &mut Option<(Settings, u64)>,
+        armed: &mut super::plan::Armed,
         segrun: &mut Option<SegRun>,
     ) {
         let Io { state, bar, c2h, clock, out, .. } = io;
         if want != self.done {
             disarm(armed, state, bar, c2h, clock);
+            if armed.unconfirmed {
+                return;
+            }
             seg_abort(segrun, state, bar, c2h, clock, out);
             // models without the generator (non-S): its GPIO lines and FPGA block are never touched
             if let Some((on, f, a, o, wave, md)) = want.filter(|_| oos_hal::model::platform().caps.has_gen()) {

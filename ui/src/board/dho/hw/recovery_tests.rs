@@ -111,13 +111,15 @@ fn reader_enters_recovery(route: &str) {
     let (s, p) = l.config.current.clone().unwrap();
     match route {
         "stop" | "final" => {
-            l.stop.last_batch = Some((s.clone(), p, 0));
             let mut g = lock(&l.out);
             g.hold = true;
             if route == "stop" {
+                l.armed.retained = Some((s.clone(), p, 0));
                 g.stop_view = Some((s.tdiv, 0.0));
             } else {
-                l.batch.fresh = Some((Settings { compress: 4, ..s }, p, 1, false));
+                let compressed = Settings { compress: 4, ..s };
+                l.armed.retained = Some((compressed.clone(), p, 0));
+                l.batch.fresh = Some((compressed, p, 1, false, g.stamp));
                 g.final_req = 1;
             }
         }
@@ -271,7 +273,7 @@ fn a_failed_stop_view_allows_reconfiguration_and_run_after_recovery() {
     let (mut l, f) = fixture();
     l.pass();
     let (s, p) = l.config.current.clone().unwrap();
-    l.stop.last_batch = Some((s.clone(), p, 0));
+    l.armed.retained = Some((s.clone(), p, 0));
     {
         let mut g = lock(&l.out);
         g.hold = true;

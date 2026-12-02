@@ -1,0 +1,349 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! STOP regressions against the production loop with virtual time. No unit is accessed.
+
+use super::liverun::SimPort;
+use super::*;
+use crate::board::{DvmWant, Shared};
+use crate::model::Model;
+use oos_hal::dho::sim::{unit, Scene, View};
+use std::sync::Arc;
+
+/// Hide STOPPED without changing the simulated engine, to exercise a failed confirmation on the real loop.
+struct FaultBar {
+    inner: oos_hal::dho::sim::Bar,
+    hide_stopped: bool,
+    stops: usize,
+}
+
+impl oos_hal::dho::bus::Bus for FaultBar {
+    fn wr(&mut self, off: u32, v: u32) {
+        self.stops += usize::from(off == 0x1000 && v & 1 != 0);
+        self.inner.wr(off, v);
+    }
+
+    fn rd(&mut self, off: u32) -> u32 {
+        let value = self.inner.rd(off);
+        if self.hide_stopped && off == 0x4034 {
+            value & !oos_hal::dho::scu::status::STOPPED
+        } else {
+            value
+        }
+    }
+}
+
+struct FaultPort(SimPort);
+
+impl port::Port for FaultPort {
+    type Bus = FaultBar;
+    type Stream = <SimPort as port::Port>::Stream;
+    type Afe = <SimPort as port::Port>::Afe;
+    type Lines = <SimPort as port::Port>::Lines;
+    type Clock = <SimPort as port::Port>::Clock;
+    type Gen = <SimPort as port::Port>::Gen;
+
+    fn open_gen(&mut self) -> std::io::Result<Self::Gen> {
+        self.0.open_gen()
+    }
+}
+
+fn fixture() -> Loop<FaultPort> {
+    fixture_with_period(Some(50_000_000_000))
+}
+
+fn fixture_with_period(period: Option<i128>) -> Loop<FaultPort> {
+    let m = Model::default();
+    let want = settings(&m, false);
+    let mut state = oos_hal::dho::seq::State::handover(want.mask, None);
+    let p = state.configure(&want, None, None).unwrap().1;
+    let scene = Scene {
+        volts: Box::new(|_, t| (t * 1e6).sin()),
+        la: None,
+        first_fs: 50_000_000_000,
+        period_fs: period,
+        auto_fs: None,
+        view: View {
+            cal: std::array::from_fn(|c| (want.ch[c].scale, want.ch[c].offset)),
+            dot_fs: p.dot_fs as i128,
+            pre: p.pre,
+            post: p.post,
+        },
+    };
+    let (u, bar, c2h, clock) = unit(scene);
+    let out = Arc::new(std::sync::Mutex::new(Shared { want: Some(want.clone()), ..Shared::default() }));
+    let hw = port::Hw {
+        bar: FaultBar { inner: bar, hide_stopped: false, stops: 0 },
+        c2h,
+        clock,
+        afe: None,
+        lines: Default::default(),
+        port: FaultPort(SimPort(Some(u))),
+    };
+    Loop::new(hw, want.mask, false, "/nonexistent".into(), out)
+}
+
+#[test]
+fn every_disarm_invalidates_the_whole_programmed_range() {
+    for (index, valid) in [(0, false), (1, false), (2, false), (3, true)] {
+        let mut l = fixture();
+        let mut b = settings(&Model::default(), false);
+        b.frames = 3;
+        let p = l.state.configure(&b, None, None).unwrap().1;
+        // DONE is absent. It cannot prove that only slot zero was touched.
+        l.armed.retained = Some((b.clone(), p, index));
+        l.armed.track(b, 1);
+        disarm(&mut l.armed, &mut l.state, &mut l.bar, &mut l.c2h, &mut l.clock);
+        assert_eq!(l.armed.retained.is_some(), valid, "retained slot {index}");
+        assert!(!l.armed.is_some());
+        // A later STOP cannot revive what an earlier side-unit disarm invalidated.
+        disarm(&mut l.armed, &mut l.state, &mut l.bar, &mut l.c2h, &mut l.clock);
+        assert_eq!(l.armed.retained.is_some(), valid);
+    }
+}
+
+#[test]
+fn held_edits_wait_for_run_and_side_units_finish_before_view_idle() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    lock(&l.out).hold = true;
+    l.pass();
+    let applied = l.config.current.clone().unwrap();
+    assert_eq!(l.config.configs, 1);
+    {
+        let mut g = lock(&l.out);
+        g.want.as_mut().unwrap().ch[0].scale *= 2.0;
+        g.stop_view = Some((1e-6, 0.0));
+        g.levels_want = Some((7, 0, 1));
+        g.dvm_want = Some(DvmWant { ch: 0, lane: None });
+    }
+    l.pass();
+    assert_eq!(l.config.current.as_ref().unwrap().0, applied.0);
+    assert_eq!(l.config.configs, 1);
+    assert_eq!(lock(&l.out).levels.as_ref().unwrap().0, 7);
+    // The DVM's gate elapses on the virtual clock, independent of host load.
+    oos_hal::dho::boot::Clock::sleep_us(&mut l.clock, 2_000_000);
+    l.pass();
+    assert!(lock(&l.out).dvm.is_some());
+    {
+        let mut g = lock(&l.out);
+        g.hold = false;
+        g.stop_view = None;
+    }
+    l.pass();
+    assert_eq!(l.config.configs, 2);
+    assert_ne!(l.config.current.as_ref().unwrap().0, applied.0);
+}
+
+#[test]
+fn clear_cancels_a_pending_stop_view_before_the_next_pass() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    l.pass();
+    assert!(l.armed.retained.is_some(), "a capture is available for STOP replay");
+    lock(&l.out).hold = true;
+    l.pass();
+    let (settings, plan) = l.config.current.clone().unwrap();
+    l.armed.retained = Some((settings, plan, 0));
+    lock(&l.out).stop_view = Some((1e-6, 0.0));
+    let source = crate::wave::Source::Hw { shared: l.out.clone(), seen: 0 };
+    source.hw_clear(&mut Model::default());
+    l.pass();
+    assert!(lock(&l.out).replay.is_none(), "CLEAR must cancel the pending view");
+}
+
+#[test]
+fn calibration_invalidates_the_ring_and_held_configuration_is_applied_once() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    lock(&l.out).hold = true;
+    l.pass();
+    let (s, p) = l.config.current.clone().unwrap();
+    l.armed.retained = Some((s, p, 0));
+    l.calibrate(&[], false, false);
+    assert!(l.armed.retained.is_none());
+    assert!(l.config.current.is_none());
+    l.pass();
+    l.pass();
+    assert_eq!(l.config.configs, 2);
+    assert!(l.armed.retained.is_none());
+}
+
+#[test]
+fn an_unconfirmed_disarm_cannot_acknowledge_stop() {
+    let mut l = fixture();
+    let mut bar = oos_hal::dho::bus::Recorder::default();
+    let mut armed = plan::Armed::default();
+    armed.track(settings(&Model::default(), false), 0);
+    disarm(&mut armed, &mut l.state, &mut bar, &mut l.c2h, &mut l.clock);
+    assert!(armed.unconfirmed, "a log-only poll timeout must not count as STOPPED");
+    let mut stop = StopRun::default();
+    let result = stop.hold(
+        slow::Io {
+            state: &mut l.state,
+            bar: &mut bar,
+            c2h: &mut l.c2h,
+            clock: &mut l.clock,
+            out: &l.out,
+            n: &mut l.n,
+            stamp: 0,
+        },
+        &mut armed,
+        None,
+        &mut l.batch.raw_dma,
+        &mut l.cores,
+        (1, None),
+    );
+    assert!(result.is_ok());
+    assert_eq!(lock(&l.out).final_ack, 0);
+    assert!(!stop.paused);
+    bar.regs.insert(0x4034, oos_hal::dho::scu::status::STOPPED);
+    disarm(&mut armed, &mut l.state, &mut bar, &mut l.c2h, &mut l.clock);
+    assert!(!armed.unconfirmed);
+    assert!(!armed.needs_configure());
+    bar.regs.insert(0x4034, 0);
+    armed.track(settings(&Model::default(), false), 0);
+    for _ in 0..2 {
+        disarm(&mut armed, &mut l.state, &mut bar, &mut l.c2h, &mut l.clock);
+        assert!(!armed.needs_configure(), "a confirmed retry resets the failure budget");
+    }
+}
+
+#[test]
+fn failed_disarms_reconfigure_once_then_resume_with_held_edits_still_pending() {
+    let _workers = crate::drawpipe::keep_out();
+    for held in [false, true] {
+        let mut l = fixture();
+        lock(&l.out).hold = true;
+        l.pass();
+        let (applied, p) = l.config.current.clone().unwrap();
+        l.armed.retained = Some((applied.clone(), p, 3));
+        l.armed.track(applied.clone(), 0);
+        l.bar.hide_stopped = true;
+        disarm(&mut l.armed, &mut l.state, &mut l.bar, &mut l.c2h, &mut l.clock);
+        assert!(l.armed.retained.is_some(), "the nonoverlapping slot survives the initial disarm");
+        {
+            let mut g = lock(&l.out);
+            g.hold = held;
+            g.final_req = 1;
+            g.want.as_mut().unwrap().ch[0].scale *= 2.0;
+            g.stamp = 1;
+        }
+        l.pass();
+        assert!(l.armed.unconfirmed);
+        assert_eq!(l.config.configs, 1);
+        assert_eq!(lock(&l.out).final_ack, 0);
+        l.pass();
+        assert!(!l.armed.unconfirmed, "three failed confirmations must fall back to configure");
+        assert!(l.armed.retained.is_none(), "recovery invalidates every ring slot");
+        assert!(l.armed.take_disarm_error().is_none(), "the failure was reported once");
+        assert_eq!(l.config.configs, 2);
+        assert_eq!(lock(&l.out).final_ack, 0, "recovery finishes before STOP is acknowledged");
+        assert_eq!(l.config.current.as_ref().unwrap().0 == applied, held);
+        assert_eq!(l.config.stamp, u64::from(!held));
+        if held {
+            l.pass();
+            assert_eq!(lock(&l.out).final_ack, 1);
+            assert_eq!(l.config.configs, 2, "held recovery configures only once");
+            lock(&l.out).hold = false;
+        }
+        let before = l.n;
+        l.pass();
+        assert!(l.n > before, "RUN resumes acquisition even if STOPPED stays absent");
+        assert_eq!(l.config.configs, if held { 3 } else { 2 });
+    }
+}
+
+#[test]
+fn failed_recovery_keeps_stop_unacknowledged_without_more_disarm_attempts() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    let want = lock(&l.out).want.clone().unwrap();
+    l.armed.track(want, 0);
+    l.bar.hide_stopped = true;
+    disarm(&mut l.armed, &mut l.state, &mut l.bar, &mut l.c2h, &mut l.clock);
+    {
+        let mut g = lock(&l.out);
+        g.hold = true;
+        g.final_req = 1;
+        g.want.as_mut().unwrap().trig_src = 0;
+        g.slow = Slow::Roll;
+    }
+    for _ in 0..4 {
+        l.pass();
+        assert!(l.armed.unconfirmed);
+        assert_eq!(lock(&l.out).final_ack, 0);
+        assert_eq!(l.config.configs, 0);
+        assert_eq!(l.config.mode, Slow::Off, "a failed configuration is not the applied mode");
+    }
+    assert_eq!(l.bar.stops, 3, "a failed configuration must not restart disarm retries");
+    assert!(l.armed.take_disarm_error().is_none());
+    {
+        let mut g = lock(&l.out);
+        g.want.as_mut().unwrap().trig_src = 1;
+        g.slow = Slow::Off;
+    }
+    l.pass();
+    assert!(!l.armed.unconfirmed);
+    assert_eq!(l.config.configs, 1);
+    l.pass();
+    assert_eq!(lock(&l.out).final_ack, 1);
+}
+
+#[test]
+fn single_takeover_is_bounded_without_timing_out_an_absent_trigger() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    lock(&l.out).want.as_mut().unwrap().single = true;
+    l.pass();
+    assert_eq!(l.batch.single_done, Some(0));
+    assert!(l.batch.single_wait.is_some());
+    let queued = lock(&l.out).queue.len();
+    oos_hal::dho::boot::Clock::sleep_us(&mut l.clock, 3_000_000);
+    l.pass();
+    assert!(l.batch.single_wait.is_none());
+    assert!(!l.armed.is_some());
+    assert_eq!(lock(&l.out).queue.len(), queued);
+    let line = lock(&l.out).status.clone();
+    assert!(line.contains("takeover"));
+    l.pass();
+    assert_eq!(lock(&l.out).status, line);
+    // The same hardware settings under a new SINGLE stamp must arm again.
+    let before = l.n;
+    lock(&l.out).stamp = 1;
+    l.pass();
+    assert_eq!(l.batch.single_done, Some(1));
+    assert!(l.n > before);
+}
+
+#[test]
+fn a_new_request_with_the_same_settings_cancels_the_old_wait() {
+    let l = fixture();
+    let asked = (lock(&l.out).want.clone(), crate::board::Slow::Off);
+    let held = std::cell::Cell::new(0);
+    let (looks, workers) = cut_waits(l.out.clone(), &asked, 0, 100, &held);
+    assert!(!workers());
+    lock(&l.out).stamp = 1;
+    assert!(workers());
+    assert!(looks());
+    assert_eq!(held.get(), 0, "new identity does not consume STOP grace");
+}
+
+#[test]
+fn a_single_without_a_trigger_never_starts_the_takeover_deadline() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture_with_period(None);
+    {
+        let mut g = lock(&l.out);
+        let want = g.want.as_mut().unwrap();
+        want.single = true;
+        want.auto = false;
+    }
+    for _ in 0..3 {
+        l.pass();
+        assert!(l.batch.single_done.is_none());
+        assert!(l.batch.single_wait.is_none());
+        assert!(lock(&l.out).queue.is_empty());
+        assert!(!lock(&l.out).status.contains("takeover"));
+    }
+}

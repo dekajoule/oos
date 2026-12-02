@@ -155,7 +155,17 @@ pub fn disarm<B: Bus, R: std::io::Read, C: Clock>(
     mut log: impl FnMut(String),
 ) -> Result<(), Error> {
     let bar = &mut Grouped(bar);
-    execute_bus_on(&st.disarm_steps(), bar, c2h, &mut crate::dho::bus::DmaBuf::new(), clock, &mut log, &|| false)
+    execute_bus_on(&st.disarm_steps(), bar, c2h, &mut crate::dho::bus::DmaBuf::new(), clock, &mut log, &|| false)?;
+    let start = clock.now_us();
+    loop {
+        if bar.rd(0x4034) & crate::dho::scu::status::STOPPED != 0 {
+            return Ok(());
+        }
+        if clock.now_us() - start >= 30_000 {
+            return Err("disarm unconfirmed: STOPPED not set after stop".into());
+        }
+        clock.sleep_us(500);
+    }
 }
 
 /// The LA read of the acquisition just read out (`la_read_steps`) on the unit: LA words, bit n = Dn, word `start` of
