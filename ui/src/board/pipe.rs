@@ -36,10 +36,13 @@ pub type CodesInto = Arc<dyn Fn(&[u8], &mut Frame) -> Option<CodeLayout> + Send 
 /// too, by the place that leaves it out (`Counters::exclude`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
-    /// the batch was read while no deposit workers took batches (another source, or before the first view)
-    NoWorkers,
+    /// the deposit workers still held every read-out buffer: the batch's frames before the newest were not drawn
+    NoBuffer,
     /// the screen takes fewer of a batch's frames (`Shared::take`): the older ones are left out unseen
     NotTaken,
+    /// left out by the acquisition's own checks: frame 0 held across the arm, a frame whose edge is not at the trigger
+    /// point, the first frame after a change of settings
+    Filtered,
     /// the queue to the screen was full: its oldest frame made room
     QueueFull,
     /// drawn, or to be drawn, under settings or a mapping the screen no longer shows
@@ -49,8 +52,8 @@ pub enum Cause {
 }
 
 impl Cause {
-    pub const ALL: [Cause; 5] =
-        [Cause::NoWorkers, Cause::NotTaken, Cause::QueueFull, Cause::ObsoleteView, Cause::Unclaimed];
+    pub const ALL: [Cause; 6] =
+        [Cause::NoBuffer, Cause::NotTaken, Cause::Filtered, Cause::QueueFull, Cause::ObsoleteView, Cause::Unclaimed];
 }
 
 /// Frames acquired, used (drawn into the picture) and dropped, since the start; the dropped ones also by cause.
@@ -199,9 +202,9 @@ mod cause_tests {
     fn a_drop_without_a_cause_shows_as_unnamed() {
         let c = Counters::default();
         c.exclude(Cause::ObsoleteView, 4);
-        c.exclude(Cause::NoWorkers, 1);
+        c.exclude(Cause::NoBuffer, 1);
         Counters::add(&c.dropped, 2);
-        assert_eq!(c.by_cause(), ([1, 0, 0, 4, 0], 2));
+        assert_eq!(c.by_cause(), ([1, 0, 0, 0, 4, 0], 2));
         assert_eq!(c.read(), (0, 0, 7));
     }
 }
