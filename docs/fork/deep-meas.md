@@ -16,20 +16,26 @@ a record leave out what pairs cannot give: Mean, RMS, AC RMS, Std dev, Area and 
   software DVM needs samples. `every` in Single.
 - After a compressed deep batch (`deep_raw_settings`: compression on, no window, record above 1 M, Normal, no LA) the
   acquisition thread reads the screen window of the newest frame once more, raw (`seq::read_raw_again` with a window),
-  before the next arm, as the live compression's raw newest frame does. Window: `screen_window`'s rule (screen and a
-  quarter screen each side, at least 4096 points, the trigger point inside), or the whole record when that reaches
-  past its end, else the screen with narrower margins, down to 4096 points (`board::policy::deep::narrow_margin`,
-  "Two lanes at 10 M" below); at most `board::policy::deep::MAX_BYTES` = 24 MiB for all channels (12 M points of one
-  channel). The C2H path splits it into reads of at most 4 MiB.
-- Rate: once per `board::policy::deep::PERIOD` = 1 s while running; every batch in Single.
+  before the next arm, as the live compression's raw newest frame does. Window (`board::policy::deep::raw_window`):
+  `screen_window`'s rule (screen and a quarter screen each side, at least 4096 points, the trigger point and 4096
+  points around it inside), or the whole record when that reaches past its end, else the screen with narrower margins,
+  down to 4096 points (`board::policy::deep::narrow_margin`, "Two lanes at 10 M" below); at most
+  `board::policy::deep::MAX_BYTES` = 24 MiB for all channels (12 M points of one channel). The C2H path splits it into
+  reads of at most 4 MiB.
+- Rate: while running, a read of up to 2 MiB once per `board::policy::deep::PERIOD` = 1 s, a larger one waits longer
+  in proportion (`board::policy::deep::period`: 1 s per 2 MiB, about 12 s at 24 MiB); every batch in Single.
+- Arming ahead (`acq.prearm`) is off for these batches: for every record the live read takes only part of, which a
+  deep record read through the compression is (`prearm_keeps_replay`, issue #47), and with the deep reads wanted for a
+  batch whose raw window is read. The fork measured prearm off at about -10 % acquired/s (DHO804, one channel, 10 M at
+  1 ms/div); the throughput with the windows of "Two lanes at 10 M" is not measured.
 - The raw frame replaces the newest frame of its batch, so its record is an ordinary raw record: measurements,
   cursors, FFT, decode and history get samples. The picture of that record goes through the record path like the
   pair records (same style).
-- While raw deep reads come (`deepmeas::hold`: running, not Single, a pair record whose window fits the budget by
-  `deepmeas::fits`, the plan's rule counted on the frame's channels, which are the lanes acquired) the UI
-  does not measure the pair records in between. Every value shown belongs to one raw record, at most about 1 s old,
-  and the Measure statistics count each raw record once. Max, Min and Pk-pk then update once a second instead of per
-  record.
+- While raw deep reads come (`deepmeas::hold`: running, not Single, a pair record for which
+  `board::policy::deep::raw_window` gives a window, the same decision as the plan's, from the frame's geometry:
+  `deepmeas::geometry`) the UI does not measure the pair records in between. Every value shown belongs to one raw
+  record, at most one read period old (1 s, longer for a larger window), and the Measure statistics count each raw
+  record once. Max, Min and Pk-pk then update once per read instead of per record.
 - The raw record measured is the newest raw one of the UI step, not the newest record: at 2 ms/div and up (10 M) a
   batch is one frame, so the next pair frame is often queued behind the raw one. The UI drew the raw frame on the fast
   path (or replaced it as the record) and the value stayed at the last raw record's for good (unit round 5). A raw
@@ -54,8 +60,9 @@ their values and the statistics count nothing more (docs/fork/stop-exact.md, "Vi
 |---|---|---|
 | `PERIOD` | `ui/src/board/policy/deep.rs` | 1 s |
 | `MAX_BYTES` | `ui/src/board/policy/deep.rs` | 24 MiB |
-| window rule | `hw::window_below` | screen + 2 x max(screen / 4, 4096), trigger point +-4096 |
+| window rule | `board::policy::deep::window` | screen + 2 x max(screen / 4, 4096), trigger point +-4096 |
 | narrower window | `board::policy::deep::narrow_margin` | screen + 2 x what the budget leaves (at least 4096) |
+| read period | `board::policy::deep::period` | 1 s per 2 MiB read, at least 1 s |
 
 ## Evidence
 
@@ -74,10 +81,13 @@ their values and the statistics count nothing more (docs/fork/stop-exact.md, "Vi
 - `ui/src/board/dho/hw/tests.rs` `deep_raw_window_for_the_measurements`: 10 M at 1 ms/div: window holds screen and trigger
   point, within 24 MiB, decodes to a raw frame with the right trigger point; 2 channels at 10 M within 24 MiB; none
   for 25 M at 2 ms/div, the short-time-base window read, 1 M, Peak.
-- `ui/src/board/dho/hw/tests.rs` `deep_raw_window_for_two_lanes_and_the_hold_agrees_with_the_plan`: a window that
-  holds screen and trigger point within 24 MiB for CH1, CH2, CH1+CH2 and CH3+CH4 at 10 M and 1 ms/div; and
-  `deepmeas::fits` equal to whether the plan reads a window, for one to four channels, 200 us/div to 10 ms/div, 10 to
-  125 M.
+- `ui/src/board/dho/hw/tests.rs` `deep_raw_window_for_two_lanes_and_the_hold_agrees_with_the_plan`: at 10 M and
+  1 ms/div a window that holds screen and trigger point within 24 MiB for CH1, CH2 with the trigger on CH1 (two
+  lanes), CH1+CH2, CH3+CH4 with the trigger on CH3 (two lanes) and on CH1 (four lanes), three and four channels; and
+  the UI's window of a decoded pair frame equal to the plan's for each of them, 200 us/div to 10 ms/div, 10 to 125 M,
+  the trigger on the screen, near its edge and off it.
+- `ui/src/board/dho/hw/tests.rs` `a_trigger_off_the_screen_reads_no_raw_window_and_holds_nothing`: two lanes, 10 M,
+  1 ms/div, delay +5.03 ms: no window, no hold, and through the UI Max follows the pair frames.
 - `ui/src/board/dho/hw/tests.rs` `deep_record_of_two_lanes_gives_vavg_from_the_raw_window`: CH1+CH2 at 10 M and
   1 ms/div, Vavg on CH2, decoded from the plan's reads: pair frame, raw window (Vavg its level), pair frame (kept).
   Both fail without the narrower margins.
@@ -151,9 +161,13 @@ about 6.3 M points, 25 MB; three and four channels about 3.1 M points. One chann
 (`board::policy::deep::period`), so the values update that often. The fix comes from the fork, where it was verified
 on a DHO804 (2026-11-14); on OOS it ran on the host only, not yet on the DHO924S.
 
-The UI's estimate (`deepmeas::fits`, behind `hold`) follows the same rule. It counts the channels of the frame, which
-are the lanes acquired, the trigger source among them; a test keeps it equal to the plan. The fork publishes the
-plan's answer from the acquisition thread instead (`Shared::deep_ok`); OOS does not need that while the two agree.
+The plan and the UI decide by one function, `board::policy::deep::raw_window`, on the same geometry: the screen and
+the record in points, the trigger point in steps of the compression (a pair frame counts it so; the plan rounds it
+down the same way and widens the window by that step), and the lanes. The UI takes it from the pair frame
+(`deepmeas::geometry`): its channels are the lanes acquired, the trigger source among them. A trigger off the screen
+can make the window too large: then neither reads nor holds, and the pair measurement stays (mean-type not
+available), as at 10 M, 1 ms/div, two lanes and a delay of +5.03 ms. The fork publishes the plan's answer from the
+acquisition thread instead (`Shared::deep_ok`); here both sides compute the same answer, and a test compares them.
 The fork's later change to always read the screen with 4096 points each side (cheaper reads: DMA 106 to 52 ms,
 measurement 1157 to 58 ms at 10 M, one channel, verified on a DHO804 in the fork) is not taken over.
 
@@ -162,5 +176,5 @@ measurement 1157 to 58 ms at 10 M, one channel, verified on a DHO804 in the fork
 - Replay of a deep frame after a compressed read is not shown on the unit (step 4 decides); a wrong window would put
   the measurement on the wrong samples.
 - A 12 M-point raw frame is copied once into `Shared::frame` (48 MB) and run through `to_record` and the measurement
-  threads: about once a second; the measurement of 12 M samples on the little cores may take longer than the period,
-  then results come less often.
+  threads: about once in 12 s (`board::policy::deep::period`); the measurement of 12 M samples on the little cores
+  may take longer than the period, then results come less often.

@@ -31,6 +31,48 @@ pub fn narrow_margin(screen: i64, cap: i64) -> Option<i64> {
     (m >= MIN_MARGIN).then_some(m)
 }
 
+/// Points of a screen of ten divisions of `tdiv` at `rate`.
+pub fn screen(tdiv: f64, rate: f64) -> i64 {
+    (tdiv * 10.0 * rate).ceil() as i64
+}
+
+/// A deep record read through the compression, as the raw window is chosen for it. The acquisition's plan and the UI
+/// (a pair frame of the record) both know exactly these: the screen and the record in points, the trigger point
+/// rounded down to the compression's step `k` (a pair frame counts it in steps of `k`), and the lanes read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deep {
+    pub screen: i64,
+    pub memsel: i64,
+    /// trigger point, a multiple of `k`: the trigger lies in `pre..pre + k`
+    pub pre: i64,
+    pub k: i64,
+    /// interleaved lanes (`hz::ratio`): the channels acquired, the trigger source among them, three read as four
+    pub lanes: usize,
+}
+
+/// The raw window of a deep record for the mean-type measurements, as (first point, points): the one decision the
+/// acquisition's plan reads by (`deep_raw_settings`) and the UI holds the pair records for (`deepmeas::hold`). The
+/// screen with a quarter screen each side (`window`), else the whole record when it fits, else the screen with
+/// `narrow_margin`; always the trigger point and `MIN_MARGIN` around it, fewer than `cap` points. None: no raw read
+/// (a trigger far off the screen, a screen beyond the budget).
+pub fn raw_window(d: Deep) -> Option<(i64, i64)> {
+    let cap = cap(d.lanes);
+    window(d, (d.screen / 4).max(MIN_MARGIN), cap)
+        .or_else(|| (d.memsel < cap).then_some((0, d.memsel)))
+        .or_else(|| narrow_margin(d.screen, cap).and_then(|m| window(d, m, cap)))
+}
+
+/// The part of the record around the screen (the record centred on it) with `margin` points each side, widened to
+/// `MIN_MARGIN` points around the trigger point (a delay moves the screen away from it), as (first point, points): a
+/// multiple of 8 points like the stock TX length, inside the record, fewer than `cap` points.
+pub fn window(d: Deep, margin: i64, cap: i64) -> Option<(i64, i64)> {
+    let mid = d.memsel / 2;
+    let lo = ((mid - d.screen / 2 - margin).min(d.pre - MIN_MARGIN).max(0)) / 8 * 8;
+    let hi = (mid + d.screen / 2 + margin).max(d.pre + d.k - 1 + MIN_MARGIN).min(d.memsel);
+    let n = (hi - lo + 7) / 8 * 8;
+    (n < cap && lo + n <= d.memsel).then_some((lo, n))
+}
+
 /// What the UI asks of the acquisition thread (`Shared::deep_raw`): raw deep reads, for every batch (`every`, Single:
 /// the one record is the answer) or at most once per `PERIOD`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

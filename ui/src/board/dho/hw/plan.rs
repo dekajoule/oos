@@ -434,35 +434,25 @@ pub(super) fn zone_batch_from(conf: &str) -> u32 {
 /// The record is centred on the screen (`hz::prep`: it starts half a record before the delay). None with the LA,
 /// which reads its own window of the same record.
 fn screen_window(s: &Settings, p: &hz::Params) -> Option<(u32, i64)> {
-    window_below(s, p, LIVE_READ as i64)
-}
-
-/// `screen_window` for windows of fewer than `cap` points.
-fn window_below(s: &Settings, p: &hz::Params, cap: i64) -> Option<(u32, i64)> {
-    let screen = screen_points(s, p);
-    window_with(s, p, cap, (screen / 4).max(4096))
-}
-
-/// The points of the screen at the record's rate.
-fn screen_points(s: &Settings, p: &hz::Params) -> i64 {
-    (s.tdiv * 10.0 * p.rate as f64).ceil() as i64
-}
-
-/// The window of `window_below` with `margin` points on each side of the screen.
-fn window_with(s: &Settings, p: &hz::Params, cap: i64, margin: i64) -> Option<(u32, i64)> {
     if s.la.is_some() || p.rate == 0 {
         return None;
     }
-    let screen = screen_points(s, p);
-    let (mem, pre, mid) = (p.memsel as i64, p.pre as i64, p.memsel as i64 / 2);
-    // a multiple of 8 points like the stock TX length, inside the record
-    let lo = ((mid - screen / 2 - margin).min(pre - 4096).max(0)) / 8 * 8;
-    let hi = (mid + screen / 2 + margin).max(pre + 4096).min(mem);
-    let n = (hi - lo + 7) / 8 * 8;
-    if n >= cap || lo + n > mem {
-        return None;
+    let d = deep_geometry(s, p, 1);
+    let (lo, n) = crate::board::policy::deep::window(d, (d.screen / 4).max(4096), LIVE_READ as i64)?;
+    Some((n as u32, lo - p.pre as i64))
+}
+
+/// The record of `p` read with the settings `s` as the window geometry sees it (`policy::deep::Deep`), with the
+/// trigger point rounded down to the compression's step `k`, as a pair frame of the record holds it.
+fn deep_geometry(s: &Settings, p: &hz::Params, k: u32) -> crate::board::policy::deep::Deep {
+    let k = k.max(1) as i64;
+    crate::board::policy::deep::Deep {
+        screen: crate::board::policy::deep::screen(s.tdiv, p.rate as f64),
+        memsel: p.memsel as i64,
+        pre: p.pre as i64 / k * k,
+        k,
+        lanes: p.ratio as usize,
     }
-    Some((n as u32, lo - pre))
 }
 
 /// STOP: what of the stored record (parameters `p`, read live with the settings `b`) to read again for a view of
@@ -561,23 +551,19 @@ pub(super) fn final_replay(
 
 /// The raw read of a deep record's screen window for the measurements (deepmeas.rs): the batch `b` read the whole
 /// record through the compression (`batch_plan`, above 1 M points), Normal acquisition, no LA; the window of
-/// `screen_window` with the record's edge allowed, its margins narrowed down to 4096 points where needed
-/// (`policy::deep::narrow_margin`), at most `policy::deep::MAX_BYTES`. Settings for `seq::read_raw_again`.
+/// `policy::deep::raw_window`, which `deepmeas::hold` decides by too, from the trigger point as the pair frames hold it
+/// (in steps of the compression). Settings for `seq::read_raw_again`.
 pub(super) fn deep_raw_settings(b: &Settings, p: &hz::Params) -> Option<Settings> {
     if b.compress < 2
         || b.window.is_some()
+        || b.la.is_some()
+        || p.rate == 0
         || p.memsel <= crate::board::policy::compress::MAX_DEPTH
         || !matches!(b.mode, oos_hal::dho::acq::Mode::Normal)
     {
         return None;
     }
-    let cap = crate::board::policy::deep::cap(p.ratio as usize);
-    // the whole record when the window would reach past it (`window_below` refuses a window beyond the end); else
-    // narrower margins, down to 4096 points (two lanes at 10 M and 1 ms/div: quarter-screen margins made 37.5 MB)
-    let w = window_below(b, p, cap)
-        .or_else(|| ((p.memsel as i64) < cap && b.la.is_none()).then(|| (p.memsel, -(p.pre as i64))))
-        .or_else(|| {
-            crate::board::policy::deep::narrow_margin(screen_points(b, p), cap).and_then(|m| window_with(b, p, cap, m))
-        })?;
+    let (lo, n) = crate::board::policy::deep::raw_window(deep_geometry(b, p, oos_hal::dho::seq::compress_k(b, p)))?;
+    let w = (n as u32, lo - p.pre as i64);
     Some(oos_hal::dho::seq::raw_settings(&Settings { window: Some(w), ..b.clone() }))
 }
