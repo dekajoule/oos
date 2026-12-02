@@ -32,7 +32,7 @@ esac
 '''
 # ssh ... COMMAND, by the command it is sent:
 # - the mcu restart (`sh -s`, the script on its input, which takes the lock): a scope whose lock is taken (exit 1) or
-#   busy (exit 3);
+#   busy (exit 3; SCOPE=watching: busy with only the start-up watcher);
 #   else `held`; MCU=other: not a dho board (exit 4), MCU=busycard: the card not closed (exit 6), MCU=dropped: the
 #   session drops before `closed` (255), MCU=closedonly: after `closed`, before the frame (255), MCU=closedcut: after
 #   `closed` the power goes but `sent` is lost on the way (255, a race of a good restart); else `closed`, the
@@ -59,6 +59,7 @@ case $cmd in
 	case ${SCOPE:-idle} in
 	locked) exit 1 ;;
 	busy) echo 412; echo busy; exit 3 ;;
+	watching) echo 412; echo watching; echo busy; exit 3 ;;
 	esac
 	script=$(cat)
 	case $script in *ttyS0*) ;; *) exit 99 ;; esac
@@ -84,6 +85,7 @@ case $cmd in
 	case ${SCOPE:-idle} in
 	locked) exit 1 ;;
 	busy) echo 412; echo busy; exit 3 ;;
+	watching) echo 412; echo watching; echo busy; exit 3 ;;
 	esac
 	echo "$cmd" > "$STATE/lockcmd"
 	case ${NEXT:-oos}:$cmd in stock:*"oos-update status"*) echo "next power-on: not OOS"; exit 8 ;; esac
@@ -344,6 +346,32 @@ class BenchPower(unittest.TestCase):
         self.assertIn("still waiting for: ready", out)
         rc, out, _ = self.run_tool("on", "--until-up", power=f"cmd:{self.dir / 'outlet'}")
         self.assertEqual(rc, 2, "on --until-up is for a scope that is off: " + out)
+
+    def test_the_start_up_watcher_is_named(self):
+        # right after a start (also after --until-up) only the watcher runs: the refusal says so, not "an update"
+        for power in ("mcu", f"cmd:{self.dir / 'outlet'}"):
+            rc, out, calls = self.run_tool("cycle", "--wait", "0", power=power, SCOPE="watching") if power != "mcu" \
+                else self.run_tool("cycle", power=power, SCOPE="watching")
+            self.assertEqual((rc, calls), (2, []), f"{power}: {out}")
+            self.assertIn("start-up watcher", out)
+            self.assertNotIn("busy", out.split(), "the scope's own lines stay out of the message")
+
+    def test_the_busy_check_tells_the_watcher(self):
+        # the real busy check, run here: pidof and ps stand in for the scope's, with only the watcher running, or an
+        # install
+        busy = re.search(r"^busy_cmd='(.+)'$", TOOL, re.M).group(1)
+        script = restart_script()
+        for running, want in (("watch --status /tmp/oos-boot.status", ["watching", "busy"]),
+                              ("install /tmp/u.oosupd --execute", ["busy"])):
+            (self.dir / "pidof").write_text("#!/bin/sh\necho 412\n")
+            (self.dir / "ps").write_text(f'#!/bin/sh\necho "  412 root     /bin/oos-update {running}"\n')
+            for f in ("pidof", "ps"):
+                (self.dir / f).chmod(0o755)
+            env = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}")
+            for text in (busy, re.search(r"^\t(if pidof oos-update;.*fi)$", script, re.M).group(1)):
+                p = subprocess.run(["sh", "-c", text], capture_output=True, text=True, env=env)
+                self.assertEqual(p.returncode, 3, text)
+                self.assertEqual([w for w in p.stdout.split() if not w.isdigit()], want, text)
 
     def test_no_wait_without_the_boot_id_before(self):
         # a wait tells the new start by its boot id: when it cannot be read before the cut, the old boot could pass for
