@@ -42,7 +42,7 @@ fn put_math(ui: &mut Ui, k: usize, c: MathCh) {
         ui.m.math_bw = c.bw;
         ui.m.math_offset = c.offset;
         ui.m.fft_win = c.win;
-        (ui.m.fft_center, ui.m.fft_span, ui.m.fft_vrms) = (c.center, c.span, c.vrms);
+        (ui.m.fft_center, ui.m.fft_span, ui.m.fft_vrms, ui.m.fft_unit_fit) = (c.center, c.span, c.vrms, c.unit_fit);
     }
     ui.m.maths[k] = c;
     ui.mark_changed();
@@ -305,6 +305,7 @@ impl Scpi {
             return None;
         };
         let mut c = ui.m.math_ch(k);
+        c.unit_fit = false;
         c.scale = if c.scale_in_db() {
             nearest_index(&FFT_DB.map(|x| x as f64), v)
         } else {
@@ -348,6 +349,7 @@ impl Scpi {
         let mut c = ui.m.math_ch(k);
         c.op = MathOp::Fft;
         c.scale = if c.vrms { nearest_index(&math_scales(), v) } else { nearest_index(&FFT_DB.map(|x| x as f64), v) };
+        c.unit_fit = false;
         put_math(ui, k, c);
         None
     }

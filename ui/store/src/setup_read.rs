@@ -357,7 +357,10 @@ fn set_meas_math(m: &mut Model, k: &str, v: &str, r: &dyn Registries) -> Result<
         "math_a" => m.math_a = p_idx(v, crate::math::MATH_SOURCES)?,
         "math_b" => m.math_b = p_idx(v, crate::math::MATH_SOURCES)?,
         "math_sel" => m.math_sel = p_idx(v, crate::math::NMATH)?,
-        "math_scale" => m.math_scale = p_idx(v, crate::math::math_scales().len())?,
+        "math_scale" => {
+            m.math_scale = p_idx(v, crate::math::math_scales().len())?;
+            m.fft_unit_fit = false;
+        }
         "log_ivl" => m.log_ivl = p_idx(v, crate::model::LOG_STEPS_N)?,
         k if k.starts_with("math_expr") => {
             let n = k[9..].parse::<usize>().map_err(|_| "math_expr: no number")?;

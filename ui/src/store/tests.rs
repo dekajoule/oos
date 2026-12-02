@@ -250,6 +250,7 @@ pub(super) fn custom() -> Model {
         center: 63_656.5,
         span: 20e3,
         vrms: true,
+        unit_fit: false,
     };
     m.math_bw = 777.0;
     m.zones[1] =

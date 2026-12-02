@@ -49,6 +49,7 @@ impl Ui {
         self.fft_select_for_edit(k);
         let lo = lo.clamp(0.0, (top - span).max(0.0));
         self.m.fft_put(|c: &mut MathCh| c.fft_put_band(lo, lo + span));
+        self.settings_changed();
     }
 
     /// Two fingers apart (`d` -1) or together (+1) along x: the next span of the 1-2-5 ladder from 10 Hz, the frequency
@@ -61,6 +62,7 @@ impl Ui {
         if span >= top {
             self.fft_select_for_edit(k);
             self.m.fft_put(|c: &mut MathCh| c.fft_put_span(0.0));
+            self.settings_changed();
             return;
         }
         let at = lo + (hi - lo) * f64::from(fx);
@@ -100,6 +102,7 @@ impl Ui {
     pub(super) fn fft_drag_offset(&mut self, k: usize, offset: f32) {
         self.fft_select_for_edit(k);
         self.m.math_offset = offset;
+        self.settings_changed();
     }
 }
 
@@ -207,5 +210,23 @@ mod tests {
         assert_eq!(u.fft_axis(), Some(0), "no selection: the first FFT");
         u.select_workspace_fft(Some(1));
         assert_eq!(u.fft_axis(), Some(1));
+    }
+
+    /// A gesture changes a setting as the menu does (`settings_changed`): running, the picture is drawn again and the
+    /// measurement statistics start over (review of #744).
+    #[test]
+    fn a_gesture_on_the_fft_is_a_change_of_settings() {
+        let mut u = fft_ui();
+        u.m.run = RunState::Run;
+        u.fft_put_window(0, 100e3, 50e3, 500e3);
+        for gesture in [0, 1, 2] {
+            u.dirty_map = false;
+            match gesture {
+                0 => u.fft_drag_centre(0, 125e3, 1.0),
+                1 => u.fft_drag_offset(0, 0.5),
+                _ => u.fft_span_step(0, 1, 0.5),
+            }
+            assert!(u.dirty_map, "gesture {gesture}");
+        }
     }
 }

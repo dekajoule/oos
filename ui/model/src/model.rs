@@ -392,6 +392,8 @@ pub struct Model {
     pub fft_span: f64,
     /// the selected math channel's FFT unit is Vrms, not dBV (`MathCh::vrms`)
     pub fft_vrms: bool,
+    /// the selected math channel's `MathCh::unit_fit`
+    pub fft_unit_fit: bool,
     /// bandwidth of the math band-pass/band-stop (Hz)
     pub math_bw: f32,
     /// the math channel the fields above edit (0..NMATH); the others are kept in `maths`

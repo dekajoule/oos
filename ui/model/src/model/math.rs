@@ -26,6 +26,7 @@ impl Model {
                 center: self.fft_center,
                 span: self.fft_span,
                 vrms: self.fft_vrms,
+                unit_fit: self.fft_unit_fit,
             }
         } else {
             self.maths[k]
@@ -48,19 +49,27 @@ impl Model {
     /// Whether math channel `k` reads a channel that is on, directly or through earlier math channels (a formula's
     /// sources too): its records then come from the acquisition, raw or as min/max pairs.
     pub fn math_reads_channel(&self, k: usize) -> bool {
-        use crate::math::NMATH;
+        self.math_sources(k).into_iter().any(|id| {
+            self.ch.get(id).is_some_and(|ch| ch.on)
+                || self.earlier_math(k, id).is_some_and(|j| self.math_reads_channel(j))
+        })
+    }
+
+    /// The source ids math channel `k` reads: its sources A and B as its operation uses them, a formula's sources.
+    pub fn math_sources(&self, k: usize) -> Vec<usize> {
         let c = self.math_ch(k);
-        let sources = match c.op {
+        match c.op {
             MathOp::Off => Vec::new(),
             MathOp::Expr => crate::math::parse_expr(&self.math_expr[k]).map(|e| e.used_sources).unwrap_or_default(),
             op if op.two_sources() => vec![c.a, c.b],
             _ => vec![c.a],
-        };
+        }
+    }
+
+    /// The math channel source `id` of math channel `k` is, when it is an earlier one (a chain has no loops).
+    pub fn earlier_math(&self, k: usize, id: usize) -> Option<usize> {
         let nch = self.ch.len();
-        sources.into_iter().any(|id| {
-            self.ch.get(id).is_some_and(|ch| ch.on)
-                || (nch..nch + k.min(NMATH)).contains(&id) && self.math_reads_channel(id - nch)
-        })
+        (nch..nch + k.min(crate::math::NMATH)).contains(&id).then(|| id - nch)
     }
 
     /// Makes math channel `k` the one the menu edits.
@@ -79,7 +88,7 @@ impl Model {
             self.math_offset,
             self.fft_win,
         ) = (c.op, c.a, c.b, c.scale, c.fc, c.bw, c.offset, c.win);
-        (self.fft_center, self.fft_span, self.fft_vrms) = (c.center, c.span, c.vrms);
+        (self.fft_center, self.fft_span, self.fft_vrms, self.fft_unit_fit) = (c.center, c.span, c.vrms, c.unit_fit);
     }
 
     /// Sets the selected math channel's FFT unit (Vrms or dBV). A change on an FFT starts the vertical scale over in
@@ -95,11 +104,12 @@ impl Model {
         }
         self.math_offset = 0.0;
         self.math_scale = self.fft_unit_scale(self.math_sel);
+        self.fft_unit_fit = true;
     }
 
     /// The scale `fft_put_unit` starts FFT `k` at: from its source channel's V/div, or 1 V/div for another source. The
-    /// screen then refits an FFT of a reference to the reference's V/div (`math_fit_tick` of oos-ui), which the model
-    /// does not hold.
+    /// screen then refits it to the source's own V/div (`MathCh::unit_fit`, `math_fit_tick` of oos-ui): the model does
+    /// not hold the references.
     pub fn fft_unit_scale(&self, k: usize) -> usize {
         let c = self.math_ch(k);
         let vpd = self.ch.get(c.a).map_or(1.0, |ch| f64::from(ch.volts_per_div()));

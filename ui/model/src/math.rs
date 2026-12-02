@@ -260,6 +260,9 @@ pub struct MathCh {
     pub span: f64,
     /// FFT: the vertical unit is Vrms (a linear scale, `scale` an index into `math_scales`), else dBV (`FFT_DB`)
     pub vrms: bool,
+    /// FFT: a new unit started the scale from the source channel (`Model::fft_put_unit`), and the screen refits it to
+    /// the source's own V/div on its next frame (a reference's too) unless a scale is set first; not stored
+    pub unit_fit: bool,
 }
 
 impl Default for MathCh {
@@ -277,6 +280,7 @@ impl Default for MathCh {
             center: 0.0,
             span: 0.0,
             vrms: false,
+            unit_fit: false,
         }
     }
 }

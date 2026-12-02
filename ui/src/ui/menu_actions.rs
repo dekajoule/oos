@@ -606,6 +606,7 @@ impl Ui {
             Item::MathScale => {
                 let n = if m.math_ch(m.math_sel).scale_in_db() { FFT_DB.len() } else { math_scales().len() };
                 m.math_scale = step_index(m.math_scale, n, d);
+                m.fft_unit_fit = false;
             }
             Item::MathOffset => m.math_offset += d as f32 * 0.1,
             Item::MeasStats => self.results.on = !self.results.on,
