@@ -1,6 +1,6 @@
 # ADR 0088: Acquisition and drawing follow one plan per screen step, and draw a record from one pass over its codes
 
-- Status: proposed
+- Status: accepted (2026-12-02, by the maintainer)
 - Date: 2026-11-29
 - Category: code
 
