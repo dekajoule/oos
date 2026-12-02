@@ -183,13 +183,23 @@ pub fn codes_into(
     }
     set_meta(s, p, seq, f);
     let m = oos_hal::dho::seq::code_map(s.mask, s.ch.map(|k| (k.scale, k.offset)));
-    Some(crate::board::pipe::CodeLayout {
-        stride: m.ratio,
-        word: m.word,
-        affine: m.affine,
-        volt: oos_hal::dho::seq::volt_code,
-        volts: oos_hal::dho::seq::lane_volts_into,
-    })
+    Some(crate::board::pipe::CodeLayout { stride: m.ratio, word: m.word, affine: m.affine, volt, volts })
+}
+
+/// The code scale of a channel with `CodeMap::affine` (volts per code, offset): its words around `readout::MID`.
+fn scale((per_code, offset): (f32, f32)) -> oos_dsp::codes::Scale {
+    oos_dsp::codes::Scale { zero: oos_hal::dho::readout::MID as u16, per_code, offset }
+}
+
+/// `CodeLayout::volt`: the volts of word `x`, as `seq::decode_volts_into` gives them (`oos_dsp::codes::volt`).
+fn volt(x: u16, affine: (f32, f32)) -> f32 {
+    oos_dsp::codes::volt(x, scale(affine))
+}
+
+/// `CodeLayout::volts`: samples `a..b` of the channel at `word` of every group of `stride` words
+/// (`oos_dsp::codes::lane_volts_into`).
+fn volts(bytes: &[u8], stride: usize, word: usize, a: usize, b: usize, affine: (f32, f32), out: &mut Vec<f32>) {
+    oos_dsp::codes::lane_volts_into(bytes, oos_dsp::codes::Lane { stride, word }, a..b, scale(affine), out)
 }
 
 /// Read-out buffers of the batch mode: one being read, two with the deposit workers (each holds one share and has room
@@ -230,3 +240,6 @@ pub fn bw_code(i: usize) -> u32 {
 
 /// Points of a live frame read from a record above 1 M points (the stock live length at 2.5 M / k = 4).
 pub(super) const LIVE_READ: u32 = 625_000;
+
+#[cfg(test)]
+mod tests;

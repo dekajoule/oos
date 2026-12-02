@@ -10,6 +10,7 @@
 //!   faster versions (ADR 0083)
 //! - `edges`: comparator with hysteresis -> edge list with interpolated times (the base of all triggers), and the
 //!   trigger refinement around the hardware trigger point (`edges::near`)
+//! - `codes`: records of interleaved 16-bit little-endian words as codes: lanes, volts, the trigger refinement on them
 //! - `trigger`: software trigger types of a modern scope (edge, pulse, slope, video, pattern, duration, timeout, runt,
 //!   window, delay, setup/hold, Nth edge) with time conditions
 //! - `measure`: voltage, time and two-channel measurements
@@ -58,6 +59,7 @@ pub fn trim_zeros(s: &str) -> &str {
 
 pub mod bandwidth;
 pub mod bode;
+pub mod codes;
 pub mod columns;
 pub mod cphy;
 pub mod dcc_yard;

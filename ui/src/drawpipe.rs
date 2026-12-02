@@ -29,7 +29,6 @@ use crate::board::pipe::{counters, Cause, CodeLayout, CodesInto, Counters, Decod
 use crate::board::{lock, Frame};
 use crate::fastdraw::EdgeSeek;
 use crate::model::*;
-use crate::platform::Platform;
 use crate::wave::{Phosphor, Renew};
 use std::any::Any;
 use std::ops::Range;
@@ -37,6 +36,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+mod refine;
+pub use refine::refine_edge;
+#[cfg(test)]
+use refine::WIDE;
 
 /// Trigger statistics of the fast path (`FastPath::edges`, `FastPath::off`).
 pub struct Stats<'a> {
@@ -125,82 +129,6 @@ fn dense(
     t.triggered
 }
 
-/// The trigger of a dense frame on the fast path, as the workers and the frame loop find it (`refine_edge`).
-pub struct Trigger {
-    /// the trigger's sample: the refined edge, else the hardware trigger point
-    pub ti: f64,
-    /// for the trigger statistics (`FastPath::edges`, `FastPath::off`): 0 the edge at the hardware point, 1 an edge of
-    /// the other slope, 2 one elsewhere (with its distance in samples), 3 none; None with an LA line as the source
-    pub class: Option<(usize, f64)>,
-    pub triggered: bool,
-    /// the hardware fired on the other slope: no edge of the set direction within half a screen, but one of the other
-    /// direction (in Auto: at the trigger point) — a slow, noisy signal, #581. The frame is not drawn: at its trigger point it
-    /// would show the mirrored slope.
-    pub wrong: bool,
-}
-
-/// The trigger of the dense frame `f`, smoothed to `col` samples. `refine` (level, hysteresis, rising, either, half a
-/// screen in samples as the span, `col` as the smoothing) finds the edge on the source channel: the workers and the
-/// frame loop's fast path each keep their own choice of search. With AC or LF-reject trigger coupling the span is the
-/// near window (`oos_dsp::edges::near::near_span`), and half a screen only to confirm a frame of the other slope
-/// (`wrong`).
-pub fn refine_edge(
-    m: &Model,
-    f: &Frame,
-    col: usize,
-    mut refine: impl FnMut(EdgeSeek) -> (Option<f64>, Option<oos_dsp::edges::Edge>),
-) -> Trigger {
-    let tdiv = m.time_per_div() as f64;
-    // an LA line as the source: the hardware trigger point stands, the analog samples cannot refine it
-    let on_la = m.trig_on_la();
-    // the edge of the set direction nearest the hardware trigger point, up to half a screen away, on the signal smoothed
-    // to one screen column: at decimated rates the hardware point lands near the level on either edge (trigger.md 8)
-    let hyst = m.trig_hyst_div() * m.ch[m.trig_src].volts_per_div();
-    let (rising, either) = (m.slope != Slope::Fall, m.slope == Slope::Either);
-    let half = (tdiv * HDIV as f64 / 2.0 / f.dt) as usize;
-    let near = |t: f64| (t - f.pre as f64).abs() <= (col + 16) as f64;
-    // AC and LF reject: the comparators decided on the filtered signal, which the samples do not hold; the software
-    // level (the set one around the frame mean) only comes close to it. A crossing of that level far from the hardware
-    // point is not the one the hardware fired on, and moving the frame there made the trace jump. Within the near window
-    // lies the error of the decimation the refinement is for (section 7 of trigger.md).
-    let filtered = matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject);
-    let (edge, class, wrong) = if on_la {
-        (None, None, false)
-    } else {
-        let seek = EdgeSeek::new(crate::wave::sw_trig_level(m, f), hyst, rising, either, half, col);
-        let narrow = EdgeSeek { span: half.min(oos_dsp::edges::near::near_span(col)), ..seek };
-        let (e, any) = refine(if filtered { narrow } else { seek });
-        let class = match (e, any) {
-            (None, _) => (3, 0.0),
-            (Some(t), _) if near(t) => (0, 0.0),
-            (Some(_), Some(n)) if !either && n.rising != rising => (1, 0.0),
-            (Some(t), _) => (2, (t - f.pre as f64).abs()),
-        };
-        // Normal and Single: every frame was triggered, so with no edge of the set direction within half a screen an
-        // edge of the other direction there is the one it fired on (on a slow slope the comparator fires hundreds of
-        // samples from the level crossing, #580); Auto: only one at the trigger point, as a frame of the timeout has
-        // no edge of its own
-        let triggered_frame = m.trig_mode != TrigMode::Auto;
-        let other = |(e, any): (Option<f64>, Option<oos_dsp::edges::Edge>)| {
-            e.is_none() && !either && any.is_some_and(|n| n.rising != rising && (triggered_frame || near(n.t)))
-        };
-        // the filtered path saw the near window only, where the comparators of a slow slope need not arm: a crossing
-        // of the other direction there (without hysteresis) is decided as on DC, over half a screen
-        let wrong = if filtered {
-            e.is_none()
-                && !either
-                && refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some()
-                && other(refine(seek))
-        } else {
-            other((e, any))
-        };
-        (e, Some(class), wrong)
-    };
-    // a filtered trigger path (coupling): the hardware point stands where the samples show no crossing
-    let triggered = edge.is_some() || on_la || m.trig_coupling() != TrigCoup::Dc;
-    Trigger { ti: edge.unwrap_or(f.pre as f64), class, triggered: triggered && !wrong, wrong }
-}
-
 /// Where channel `c` of a dense frame lands on a `w` x `h` map, `x_per_sample` columns a sample, the trigger at sample
 /// `ti`.
 pub fn screen_map(m: &Model, w: usize, h: usize, c: usize, x_per_sample: f64, ti: f64) -> crate::fastdraw::Map {
@@ -241,23 +169,10 @@ impl CodeLayout {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// wide searches of the codes path (tests)
-    static WIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-thread_local! {
-    /// the trigger source's volts that the codes path decodes (the near window, or all of them for the wide search)
-    static TRIG: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// `draw_frame` straight from the read-out `bytes` of a frame (`lay`, meta data in `f`, whose channel vectors stay
 /// empty): the same picture and statistics without the f32 copy of every channel. The trigger source is decoded only
-/// around the hardware trigger point (the near search, `oos_dsp::edges::near::edge_near_window`), all of it only when
-/// the wide search is needed. With AC or LF-reject trigger coupling the software level comes from the words
-/// (`trig_mean_codes`). None where this path does not apply (sparse, pairs, roll or scan, dots, a frame drawn as its
-/// record): then decode and call `draw_frame`.
+/// where the refinement searches (`refine::codes_refine`). None where this path does not apply (sparse, pairs, roll or
+/// scan, dots, a frame drawn as its record): then decode and call `draw_frame`.
 pub fn draw_frame_codes(
     ph: &mut Phosphor,
     m: &Model,
@@ -273,43 +188,11 @@ pub fn draw_frame_codes(
         return None;
     }
     let present: [bool; NCH] = std::array::from_fn(|c| lay.channel(bytes, c).n > 0);
-    // the frame's channel vectors are empty: `refine_edge` saw no frame mean
-    let filtered = matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject);
-    let level = filtered.then(|| m.trig_level + trig_mean_codes(m, &lay.channel(bytes, m.trig_src)));
-    let refine = |s: EdgeSeek| {
-        let src = lay.channel(bytes, m.trig_src);
-        let s = EdgeSeek { level: level.unwrap_or(s.level), ..s };
-        TRIG.with(|t| {
-            let v = &mut *t.borrow_mut();
-            let (a, b) = oos_dsp::edges::near::near_window(f.pre, src.n, s.l);
-            (lay.volts)(bytes, src.stride, src.word, a, b, src.affine, v);
-            if let Some(r) = oos_dsp::edges::near::edge_near_window(v, a, src.n, f.pre, s, |_| true) {
-                return r;
-            }
-            #[cfg(test)]
-            WIDE.with(|n| n.set(n.get() + 1));
-            (lay.volts)(bytes, src.stride, src.word, 0, src.n, src.affine, v);
-            oos_dsp::edges::near::edge_smooth_near(v, f.pre, s, |_| true)
-        })
-    };
+    let refine = refine::codes_refine(m, f, bytes, lay);
     let deposit = |c: usize, map: &mut [u16], xm: &crate::fastdraw::Map| {
         crate::fastdraw::deposit_codes(map, w, h, &lay.channel(bytes, c), xm, 24)
     };
     Some(dense(ph, m, f, Dense { x_per_sample, pairs: false, present }, stats, refine, deposit))
-}
-
-/// `wave::trig_mean` of the trigger source `src` read from its words: every `step`-th sample, as `trig_mean` takes
-/// them of the decoded source. Those are fewer than 8192, of which `trig_mean` takes all: the same samples in the same
-/// order, the same mean (`drawing_from_the_codes_equals_drawing_the_decoded_frame` holds the two together).
-fn trig_mean_codes(m: &Model, src: &crate::fastdraw::Codes) -> f32 {
-    use crate::fastdraw::whole::Samples;
-    let step = (src.n / 4096).max(1);
-    TRIG.with(|t| {
-        let v = &mut *t.borrow_mut();
-        v.clear();
-        v.extend((0..src.n).step_by(step).map(|i| src.at(i)));
-        crate::wave::trig_mean(m, v)
-    })
 }
 
 /// The buffer while the drawers have it: back to the acquisition thread's pool when the last share is drawn.
