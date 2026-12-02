@@ -166,12 +166,11 @@ fn secs(t: &Tail, q: f64) -> String {
 
 /// The answer from the tails `wall` and `cpu`, one of each per stage in the order of `Stage::ALL`.
 fn answer_of(wall: &[Tail], cpu: &[Tail]) -> String {
-    let s = secs;
     Stage::ALL
         .iter()
         .map(|&st| {
             let (w, c) = (&wall[st as usize], &cpu[st as usize]);
-            format!("{},{},{},{},{},{}", st.name(), w.count(), s(w, 0.5), s(w, 0.99), s(c, 0.5), s(c, 0.99))
+            format!("{},{},{},{},{},{}", st.name(), w.count(), secs(w, 0.5), secs(w, 0.99), secs(c, 0.5), secs(c, 0.99))
         })
         .collect::<Vec<_>>()
         .join(";")

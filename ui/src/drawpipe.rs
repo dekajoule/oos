@@ -903,7 +903,7 @@ impl Pipe {
             *off = (off.0 + a.off.0, off.1.max(a.off.1));
             got.frames += a.frames;
             got.triggered += a.triggered;
-            got.oldest = a.oldest;
+            got.oldest = oldest(got.oldest, a.oldest);
             crate::framestats::add_folds(&mut got.folds, &a.folds);
         } else {
             self.counters.exclude(Cause::ObsoleteView, a.frames);
