@@ -309,3 +309,66 @@ fn a_body_made_later_is_sent_whole() {
         assert!(r.ends_with(&format!("\r\n\r\n{body}")), "{method}: {r}");
     }
 }
+
+/// The accounting of docs/http.md ("Memory and service bounds"), on loopback: a slow upload keeps exactly the room its
+/// head announced and grows as its bytes come; an ordinary client is answered while it is still being read; the room
+/// is given back when the slow client goes away, and when the web remote is switched off.
+#[test]
+fn a_slow_upload_holds_its_own_room_and_lets_another_client_through() {
+    let mut h = Http::<()>::open(0);
+    let port = h.port().unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    // polls until `done` holds (a condition, not a time: ADR 0020)
+    let wait = |h: &mut Http<()>, done: &mut dyn FnMut(&Http<()>) -> bool| {
+        while !done(h) {
+            assert!(std::time::Instant::now() < until, "the server made no progress");
+            h.poll(&mut Nothing);
+        }
+    };
+    const BODY: usize = 600_000;
+    let head = format!("POST /slow HTTP/1.1\r\nContent-Length: {BODY}\r\n\r\n");
+    let chunk = vec![b'x'; 64 << 10];
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    slow.write_all(head.as_bytes()).unwrap();
+    slow.write_all(&chunk).unwrap();
+    wait(&mut h, &mut |h| h.pending.first().is_some_and(|p| p.req.len() >= head.len() + chunk.len()));
+    // the whole request in one allocation of the announced size, not more
+    let p = &h.pending[0];
+    assert_eq!((p.need, p.large), (Some(head.len() + BODY), false));
+    assert_eq!(p.req.capacity(), head.len() + BODY, "room kept for the slow upload");
+    // an ordinary client is answered while the slow one is read
+    let mut other = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    other.write_all(b"GET /style.css HTTP/1.1\r\n\r\n").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let mut got = Vec::new();
+    let mut answered = |h: &Http<()>| {
+        let mut buf = [0u8; 4096];
+        match other.read(&mut buf) {
+            Ok(0) => true,
+            Ok(n) => {
+                got.extend_from_slice(&buf[..n]);
+                false
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(e) => panic!("{e} ({} pending)", h.pending.len()),
+        }
+    };
+    wait(&mut h, &mut answered);
+    let r = String::from_utf8_lossy(&got);
+    assert!(r.starts_with("HTTP/1.1 200 OK\r\n") && r.contains("Content-Type: text/css"), "{r}");
+    assert_eq!(h.pending.len(), 1, "the slow upload is still being read");
+    // it progresses as its bytes come, within its room
+    slow.write_all(&chunk).unwrap();
+    wait(&mut h, &mut |h| h.pending[0].req.len() >= head.len() + 2 * chunk.len());
+    let held: usize = h.pending.iter().map(|p| p.req.capacity()).sum();
+    assert_eq!(held, head.len() + BODY, "the service holds the slow upload's room and nothing more");
+    // the client goes away: its room is given back at the next pass
+    drop(slow);
+    wait(&mut h, &mut |h| h.pending.is_empty());
+    // and switching the web remote off gives back what a request being read holds
+    let mut again = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    again.write_all(head.as_bytes()).unwrap();
+    wait(&mut h, &mut |h| h.pending.first().is_some_and(|p| p.need.is_some()));
+    h.set_open(None);
+    assert!(h.pending.is_empty() && h.sending.is_empty());
+}

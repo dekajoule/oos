@@ -51,6 +51,48 @@ Limits (constants at the top of `ui/remote/src/http.rs`):
 | open connections | 8 | the next ones are closed at accept |
 | time | 10 s without data, 120 s for the whole request | connection closed, no answer |
 
+### Memory and service bounds
+
+What the server holds and does, per client and in all, from the constants above and `oos_system::net`. The server
+runs in the frame loop and never waits for a client (ADR 0066). Host-only accounting; nothing here was measured on a
+unit.
+
+| Stage | Per client | In all | Work per pass of the frame loop | Given back |
+|---|---|---|---|---|
+| Request being read (`pending`) | Head up to 16 KiB. Once the head is in, one allocation of exactly head plus `Content-Length`: up to 1 MiB + 16 KiB, or one large body up to 70 MiB (`/update`) or 128 MiB (`/waveform`) + 16 KiB | 8 connections, of them one large body: at most 7 × (1 MiB + 16 KiB) + 128 MiB + 16 KiB, about 135 MiB | At most 2 MiB read per connection (16 MiB for all 8), through one 64 KiB buffer on the stack; the head is scanned only to its end | When the request is answered, refused, idle for 10 s, older than 120 s, closed by the client, or the web remote is switched off |
+| Waveform being parsed (`wave`) | The whole request, moved to the parser thread without a copy, and the traces the parser makes | One; it counts as the large body, so no other large body is read meanwhile | None: the parse runs on its own thread at low priority | When the frame loop has put the traces into the slot and answered |
+| Answer up to 48 KiB (`sending`) | Head and body in an outbox | 8 answers waiting; a 9th connection closes unanswered | At most 1 MiB written per connection (`FLUSH_MAX`) | When it is out, the client takes nothing for 2 s, it is not out after 30 s, or the web remote is switched off |
+| Answer above 48 KiB | The whole body on a sender thread | 2 sender threads for the whole process, shared with the live pictures (`ui/src/shots.rs`); a 3rd large answer is 503 | None in the frame loop, except a body the route made there (below) | When the sender thread has written it, or a write fails or blocks for 30 s |
+
+`tests::a_slow_upload_holds_its_own_room_and_lets_another_client_through` (`ui/remote/src/http/tests.rs`) follows
+one slow upload on loopback. Its room is exactly head plus `Content-Length` from the moment the head is in, and it
+grows as bytes come. An ordinary client is answered meanwhile. The room is given back when the client goes away and
+when the web remote is switched off.
+
+Gaps, each reproducible from the code:
+
+- **A sender thread's time is not bounded.** The 30 s write timeout counts per write call. A client that takes a few
+  bytes at least every 30 s keeps its sender thread and the whole body for as long as it reads. Two such clients make
+  every large answer and every live picture 503.
+- **Some large bodies are made before admission.** `/wave.csv` (up to 2 000 000 points), `/la.csv` and `/wave.bin`
+  are made in the frame loop (`Body::Now`) before the server knows whether a sender thread is free. A 503 then throws
+  away that work. `/wave.bin` has no size limit of its own; its size follows the last record.
+- **The parsed upload is outside the transport's account.** The server bounds the waveform file (128 MiB), but the
+  traces the parser makes from it are as large as the parser makes them.
+- **No byte count is kept.** The bounds follow from the constants; nothing reports what the service holds now.
+
+Proposal for a following change, with a test for each limit:
+
+1. **Pre-admission:** take a sender slot before a large answer is made. Make the record exports `Body::Later` from a
+   snapshot of the record, so the frame loop only copies a handle. Test: a site that counts its calls answers no
+   export while both senders are held, and the client gets 503.
+2. **Bounded refusal for slow readers:** give each sender thread a deadline for the whole answer, as the outbox has
+   (`SEND_LIMIT`), with the limits injectable as in `oos_system::net::Limits`. Test: a reader that takes one byte at
+   a time loses its sender at the deadline, and the next large answer gets the sender.
+3. **Accounting:** keep the bytes held per stage (pending, parser, outboxes, senders) in the server. Test: with eight
+   clients, one of them large, the total stays at or below the in-all column above, and returns to zero after each
+   client's completion, disconnect or shutdown.
+
 ## Common answers
 
 Every route can answer these; the body is `text/plain`.
