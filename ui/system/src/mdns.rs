@@ -952,12 +952,17 @@ mod tests {
 
         const GUARD: Duration = Duration::from_secs(60);
 
+        enum Idle {
+            First(u32, Sender<()>),
+            Again,
+        }
+
         struct Socket {
             id: u32,
             time: Rc<Cell<f64>>,
             steps: Cell<u32>,
             idle: UnixStream,
-            waiting: Sender<(u32, Sender<()>)>,
+            waiting: Sender<Idle>,
             dropped: Sender<u32>,
             sent: Sender<(u32, Vec<u8>)>,
         }
@@ -978,9 +983,15 @@ mod tests {
                     return;
                 }
                 assert!(secs > 0.0 && secs <= 1.0);
-                let (release, gate) = mpsc::channel();
-                self.waiting.send((self.id, release)).unwrap();
-                gate.recv_timeout(GUARD).unwrap();
+                if steps == 5 {
+                    // Gate only the first idle wait for this socket. A stale wake can return us here.
+                    self.steps.set(steps + 1);
+                    let (release, gate) = mpsc::channel();
+                    self.waiting.send(Idle::First(self.id, release)).unwrap();
+                    gate.recv_timeout(GUARD).unwrap();
+                } else {
+                    let _ = self.waiting.send(Idle::Again);
+                }
                 net::wait(wake, [self.idle.as_raw_fd(), -1], -1);
             }
         }
@@ -991,13 +1002,15 @@ mod tests {
             }
         }
 
-        let start = || {
+        let start = |delay_set_wake| {
             let (idle, rescue) = UnixStream::pair().unwrap();
             let (waiting, waits) = mpsc::channel();
             let (dropped, drops) = mpsc::channel();
             let (sent, packets) = mpsc::channel();
+            let (begin, ready) = mpsc::channel();
             let mut mdns = Mdns::new(None);
             mdns.start(move |rx, wake| {
+                ready.recv_timeout(GUARD).expect("initial Set was not queued");
                 let time = Rc::new(Cell::new(0.0));
                 let mut id = 0;
                 run(
@@ -1019,31 +1032,21 @@ mod tests {
                     || vec![eth([192, 0, 2, 1])],
                 );
             });
-            mdns.set(cfg());
+            if delay_set_wake {
+                // Split enqueue from signalling so the worker can reach idle with Set already handled.
+                mdns.control.as_ref().unwrap().tx.send(Ctl::Set(cfg())).unwrap();
+            } else {
+                mdns.set(cfg());
+            }
+            begin.send(()).unwrap();
             (mdns, rescue, waits, drops, packets)
         };
-
-        let (mdns, rescue, waits, drops, packets) = start();
-        let (id, release) = waits.recv_timeout(GUARD).expect("worker did not reach idle poll");
-        assert_eq!(id, 1);
-        assert_eq!(status().state, State::Running);
-        assert_eq!(drops.try_recv(), Err(TryRecvError::Empty));
-        release.send(()).unwrap();
-        let (returned, joined) = mpsc::channel();
-        let closer = std::thread::spawn(move || {
-            let mut mdns = mdns;
-            mdns.stop();
-            returned.send(()).unwrap();
-        });
-        let result = joined.recv_timeout(GUARD);
-        // Closing the peer also unblocks an idle poll when the assertion fails.
-        drop(rescue);
-        if result.is_ok() || joined.recv_timeout(GUARD).is_ok() {
-            closer.join().unwrap();
-        }
-        result.expect("Stop did not wake the idle poll and join the worker");
-        assert_eq!(drops.try_recv(), Ok(1));
-        assert_eq!(status(), Status::default());
+        let first_idle = |waits: &Receiver<Idle>| {
+            let Idle::First(id, release) = waits.recv_timeout(GUARD).expect("worker did not reach idle poll") else {
+                panic!("expected the first idle wait for a socket");
+            };
+            (id, release)
+        };
         let goodbyes = |packets: &Receiver<(u32, Vec<u8>)>| {
             packets
                 .try_iter()
@@ -1053,10 +1056,42 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(goodbyes(&packets), [1]);
+        for delay_set_wake in [false, true] {
+            let (mdns, rescue, waits, drops, packets) = start(delay_set_wake);
+            let (id, release) = first_idle(&waits);
+            assert_eq!(id, 1);
+            assert_eq!(status().state, State::Running);
+            assert_eq!(drops.try_recv(), Err(TryRecvError::Empty));
+            if delay_set_wake {
+                (&mdns.control.as_ref().unwrap().wake).write_all(&[1]).unwrap();
+            }
+            release.send(()).unwrap();
+            if delay_set_wake {
+                assert!(
+                    matches!(waits.recv_timeout(GUARD), Ok(Idle::Again)),
+                    "the stale Set wake must return to idle without gating the same socket again"
+                );
+            }
+            let (returned, joined) = mpsc::channel();
+            let closer = std::thread::spawn(move || {
+                let mut mdns = mdns;
+                mdns.stop();
+                returned.send(()).unwrap();
+            });
+            let result = joined.recv_timeout(GUARD);
+            // Closing the peer also unblocks an idle poll when the assertion fails.
+            drop(rescue);
+            if result.is_ok() || joined.recv_timeout(GUARD).is_ok() {
+                closer.join().unwrap();
+            }
+            result.expect("Stop did not wake the idle poll and join the worker");
+            assert_eq!(drops.try_recv(), Ok(1));
+            assert_eq!(status(), Status::default());
+            assert_eq!(goodbyes(&packets), [1]);
+        }
 
-        let (mut mdns, _rescue, waits, drops, packets) = start();
-        let (_, release) = waits.recv_timeout(GUARD).expect("worker did not reach idle poll");
+        let (mut mdns, _rescue, waits, drops, packets) = start(false);
+        let (_, release) = first_idle(&waits);
         let off = Config { on: false, ..cfg() };
         mdns.set(off.clone());
         mdns.set(cfg());
@@ -1064,7 +1099,7 @@ mod tests {
         let last = Config { name: "scope-final".into(), ..cfg() };
         mdns.set(last.clone());
         release.send(()).unwrap();
-        let (id, release) = waits.recv_timeout(GUARD).expect("ordered burst did not reach its last configuration");
+        let (id, release) = first_idle(&waits);
         assert_eq!(id, 3);
         assert_eq!(drops.try_iter().collect::<Vec<_>>(), [1, 2]);
         assert_eq!(status(), Status { state: State::Running, name: last.name });

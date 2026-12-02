@@ -190,8 +190,9 @@ router from the next lease (the next start, or the next WLAN connection). Withou
 rcS uses `oos`. An SD card moved to another scope keeps its name: choose the one from model and serial in the picker.
 
 **What it answers.** oos-ui has its own responder (`ui/system/src/mdns.rs`, RFC 6762 and RFC 6763), in a thread of its
-own that sleeps in `poll` between packets; there is no avahi on the image. It listens on UDP port 5353 at 224.0.0.251
-and, with `net.ipv6 = on` (section 8), at ff02::fb, on every interface that is up, has an address and takes
+own that uses `poll` to wait for packets, timers, settings changes or shutdown while on, and blocks on the control
+channel while off. There is no avahi on the image. It listens on UDP port 5353 at 224.0.0.251 and, with
+`net.ipv6 = on` (section 8), at ff02::fb, on every interface that is up, has an address and takes
 multicast (eth0, wlan0), and looks at the interfaces every 2 s: a cable plugged in later, DHCP after the link-local
 address, a WLAN stick.
 
