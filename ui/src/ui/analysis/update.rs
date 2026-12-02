@@ -341,6 +341,10 @@ impl Ui {
             self.azr.spec_t = self.now;
         }
         let view = if beside { AView::Spectrum } else { self.m.view };
+        if view != AView::Spectrum {
+            // the spectrum is not shown: its rows start afresh when it comes back, as a new view does
+            self.azr.peak_rows.clear();
+        }
         if view == AView::Scope {
             return;
         }
