@@ -420,7 +420,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 |---|---|
 | `:SYSTem:ERRor?` | the next error, see [Errors](#errors) |
 | `:SYSTem:STATe?` | diagnostic state of the application (also whether the GPU draws) |
-| `:SYSTem:PIPeline:STAGes?` | how long the screen's step, its picture and putting it on the panel take: median and 99th percentile (experimental) |
+| `:SYSTem:PIPeline:STAGes?` | how long the screen's step, its picture and putting it on the panel take, in wall time and in CPU time: median and 99th percentile (experimental) |
 | `:SYSTem:PIPeline:COUNt?` | frames acquired, drawn and left out, and why each left-out frame was left out (experimental); roll and scan pictures and hardware segments count as acquired, a frame STOP reads again counts neither as acquired nor as drawn |
 | `:SYSTem:GET? <key>`, `:SYSTem:SET <key> = <value>` | any setting by its setup key, also those without a command of their own (keys in [lib.rs of oos-store](https://github.com/dekajoule/oos/blob/main/ui/store/src/lib.rs)) |
 | `:SYSTem:GRAPhics[?] CPU\|GPU` | System > Graphics |

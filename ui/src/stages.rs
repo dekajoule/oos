@@ -7,9 +7,10 @@
 //! `Device::show_finished_frame` in main.rs); the acquisition, the workers and the helper join with the later steps of
 //! the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them.
 //!
-//! CPU time per stage is not taken yet: the kernel's run time in `/proc/thread-self/schedstat` moves only when the
-//! kernel accounts the thread (a tick or a switch), so a difference of two readings can hold time of an earlier stage.
-//! A valid per-thread clock comes in its own change.
+//! Next to the wall time each stage gets its CPU time: the thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`), read at
+//! the same marks. The kernel brings that clock up to date when it is read, so a difference of two readings holds only
+//! the time the thread ran between them; the run time in `/proc/thread-self/schedstat` moves only at a tick or a switch
+//! and would hand time of one stage to the next. A stage's marks are taken on one thread.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -111,37 +112,54 @@ impl Stage {
 }
 
 static WALL: [Tail; Stage::ALL.len()] = [const { Tail::new() }; 4];
+static CPU: [Tail; Stage::ALL.len()] = [const { Tail::new() }; 4];
 
 /// The wall-time tail of stage `s` since the start.
 pub fn wall(s: Stage) -> &'static Tail {
     &WALL[s as usize]
 }
 
-/// A point in time, from which the next stage is timed (`lap`).
-pub struct Mark(Instant);
+/// The CPU-time tail of stage `s` since the start: the time its thread ran.
+pub fn cpu(s: Stage) -> &'static Tail {
+    &CPU[s as usize]
+}
+
+/// The CPU time this thread has run, in nanoseconds; None when the system has no such clock.
+fn thread_cpu_ns() -> Option<u64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid, writable timespec for the call, and the clock id is libc's constant (ADR 0086)
+    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    (r == 0).then(|| ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+}
+
+/// A point in time and in the thread's CPU time, from which the next stage is timed (`lap`) on the same thread.
+pub struct Mark(Instant, Option<u64>);
 
 impl Mark {
     pub fn now() -> Mark {
-        Mark(Instant::now())
+        Mark(Instant::now(), thread_cpu_ns())
     }
 
-    /// The stage that ran since this mark ends now: its time goes into its tail, and the mark moves on.
+    /// The stage that ran since this mark ends now: its wall and CPU time go into its tails, and the mark moves on.
     pub fn lap(&mut self, s: Stage) {
-        let next = Instant::now();
-        wall(s).add(next.duration_since(self.0).as_nanos() as u64);
-        self.0 = next;
+        let next = Mark::now();
+        wall(s).add(next.0.duration_since(self.0).as_nanos() as u64);
+        if let (Some(a), Some(b)) = (self.1, next.1) {
+            cpu(s).add(b.saturating_sub(a));
+        }
+        *self = next;
     }
 }
 
-/// The answer of `:SYSTem:PIPeline:STAGes?`: per stage `<name>,<count>,<p50>,<p99>` of its wall time in seconds, the
-/// stages separated by `;`. A percentile of a stage nothing timed yet is 9.9E37.
+/// The answer of `:SYSTem:PIPeline:STAGes?`: per stage `<name>,<count>,<p50>,<p99>,<cpu p50>,<cpu p99>`, its wall
+/// and CPU time in seconds, the stages separated by `;`. A percentile of a stage nothing timed yet is 9.9E37.
 pub fn answer() -> String {
     let s = |t: &Tail, q: f64| t.quantile(q).map_or("9.9E37".to_string(), |ns| format!("{:.3E}", ns as f64 * 1e-9));
     Stage::ALL
         .iter()
         .map(|&st| {
-            let w = wall(st);
-            format!("{},{},{},{}", st.name(), w.count(), s(w, 0.5), s(w, 0.99))
+            let (w, c) = (wall(st), cpu(st));
+            format!("{},{},{},{},{},{}", st.name(), w.count(), s(w, 0.5), s(w, 0.99), s(c, 0.5), s(c, 0.99))
         })
         .collect::<Vec<_>>()
         .join(";")

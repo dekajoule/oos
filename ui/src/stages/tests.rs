@@ -44,7 +44,7 @@ fn the_answer_names_every_stage_and_marks_unknown_times() {
     assert_eq!(parts.len(), Stage::ALL.len());
     for (p, s) in parts.iter().zip(Stage::ALL) {
         let f: Vec<&str> = p.split(',').collect();
-        assert_eq!(f.len(), 4, "{}", p);
+        assert_eq!(f.len(), 6, "{}", p);
         assert_eq!(f[0], s.name());
         // a stage nothing timed yet (tests do not run the frame loop): every percentile unknown
         if f[1] == "0" {
@@ -56,9 +56,30 @@ fn the_answer_names_every_stage_and_marks_unknown_times() {
 #[test]
 fn a_lap_times_the_stage_since_the_mark() {
     // the Present stage: the frame loop of the scope is the only other writer, and tests do not run it
-    let before = wall(Stage::Present).count();
+    let (before, cpu_before) = (wall(Stage::Present).count(), cpu(Stage::Present).count());
     let mut m = Mark::now();
     m.lap(Stage::Present);
     m.lap(Stage::Present);
     assert_eq!(wall(Stage::Present).count(), before + 2);
+    assert_eq!(cpu(Stage::Present).count(), cpu_before + 2, "Linux and macOS have the thread's CPU clock");
+}
+
+#[test]
+fn the_thread_cpu_clock_counts_only_this_thread() {
+    // work on another thread does not move this thread's clock by its amount; work here moves it
+    let t0 = thread_cpu_ns().unwrap();
+    let spin = |n: u64| (0..n).fold(0u64, |a, i| std::hint::black_box(a.wrapping_add(i * i)));
+    let other = std::thread::spawn(move || {
+        let s0 = thread_cpu_ns().unwrap();
+        std::hint::black_box(spin(20_000_000));
+        thread_cpu_ns().unwrap() - s0
+    })
+    .join()
+    .unwrap();
+    let t1 = thread_cpu_ns().unwrap();
+    std::hint::black_box(spin(20_000_000));
+    let t2 = thread_cpu_ns().unwrap();
+    assert!(other > 0 && t2 > t1, "work moves the clock of its own thread");
+    assert!(t1 - t0 < other, "waiting for the other thread's work is not this thread's time");
+    assert!(t1 >= t0, "the clock never goes back");
 }

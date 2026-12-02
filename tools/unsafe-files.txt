@@ -16,6 +16,7 @@ ui/src/drm.rs
 ui/src/gpu.rs
 ui/src/input.rs
 ui/src/soak.rs
+ui/src/stages.rs
 ui/src/vpu.rs
 ui/store/src/paths.rs
 ui/system/src/ethlink.rs
