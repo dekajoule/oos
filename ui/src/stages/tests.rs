@@ -39,17 +39,14 @@ fn a_percentile_is_never_below_the_true_one_and_at_most_a_quarter_above() {
 
 #[test]
 fn the_answer_names_every_stage_and_marks_unknown_times() {
-    let a = answer();
+    // local tails: the global ones are written by the lap test running alongside
+    let (wall, cpu): ([Tail; 4], [Tail; 4]) = (Default::default(), Default::default());
+    let a = answer_of(&wall, &cpu);
     let parts: Vec<&str> = a.split(';').collect();
     assert_eq!(parts.len(), Stage::ALL.len());
     for (p, s) in parts.iter().zip(Stage::ALL) {
         let f: Vec<&str> = p.split(',').collect();
-        assert_eq!(f.len(), 6, "{}", p);
-        assert_eq!(f[0], s.name());
-        // a stage nothing timed yet (tests do not run the frame loop): every percentile unknown
-        if f[1] == "0" {
-            assert!(f[2..].iter().all(|x| *x == "9.9E37"), "{}", p);
-        }
+        assert_eq!(f, [s.name(), "0", "9.9E37", "9.9E37", "9.9E37", "9.9E37"], "{}", p);
     }
 }
 
@@ -65,38 +62,50 @@ fn a_lap_times_the_stage_since_the_mark() {
 }
 
 #[test]
-fn the_thread_cpu_clock_counts_this_threads_work() {
-    // only what does not depend on how fast the computer is: the clock exists, never goes back, and work moves it
+fn the_thread_cpu_clock_counts_only_its_own_threads_work() {
+    // a worker waits, blocked, while this thread works: a thread clock moves for this thread by the work, for the
+    // worker by little more than its waking; a process clock or a wall clock would move the worker's by the work too
     let spin = |n: u64| (0..n).fold(0u64, |a, i| std::hint::black_box(a.wrapping_add(i * i)));
-    let other = std::thread::spawn(move || {
-        let s0 = thread_cpu_ns().unwrap();
-        std::hint::black_box(spin(1_000_000));
-        thread_cpu_ns().unwrap() >= s0
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (ready, started) = std::sync::mpsc::channel::<u64>();
+    let worker = std::thread::spawn(move || {
+        ready.send(thread_cpu_ns().unwrap()).unwrap();
+        wait.recv().unwrap();
+        thread_cpu_ns().unwrap()
     });
+    let w0 = started.recv().unwrap();
     let t0 = thread_cpu_ns().unwrap();
-    std::hint::black_box(spin(1_000_000));
+    std::hint::black_box(spin(20_000_000));
     let t1 = thread_cpu_ns().unwrap();
-    assert!(t1 > t0, "work moves the clock of its own thread");
-    assert!(other.join().unwrap(), "each thread has its own clock that never goes back");
+    go.send(()).unwrap();
+    let w1 = worker.join().unwrap();
+    assert!(t1 >= t0 && w1 >= w0, "a thread clock never goes back");
+    let (mine, theirs) = (t1 - t0, w1 - w0);
+    assert!(mine > 0, "work moves the clock of its own thread");
+    assert!(theirs < mine, "the waiting worker's clock did not count this thread's work: {} vs {}", theirs, mine);
 }
 
 #[test]
 fn the_answer_gives_wall_then_cpu_percentiles_per_stage() {
     let (wall, cpu): ([Tail; 4], [Tail; 4]) = (Default::default(), Default::default());
-    // the step: wall 1 ms with a 40 ms stutter, CPU 0.5 ms with a 3 ms one; the others not timed
+    // the step: wall 1 ms with a 40 ms stutter over 100 laps, CPU 0.5 ms with a 3 ms one over 50 (a count of its
+    // own, so the answer's count shows which tail it comes from); the others not timed
     for _ in 0..98 {
         wall[0].add(1_000_000);
-        cpu[0].add(500_000);
     }
     for _ in 0..2 {
         wall[0].add(40_000_000);
-        cpu[0].add(3_000_000);
     }
+    for _ in 0..49 {
+        cpu[0].add(500_000);
+    }
+    cpu[0].add(3_000_000);
     let a = answer_of(&wall, &cpu);
     let step: Vec<&str> = a.split(';').next().unwrap().split(',').collect();
     let at = |i: usize| step[i].parse::<f64>().unwrap();
     assert_eq!((step[0], step[1]), ("STEP", "100"));
     assert!((1.0e-3..=1.25e-3).contains(&at(2)) && (40e-3..=50e-3).contains(&at(3)), "{}", a);
     assert!((0.5e-3..=0.625e-3).contains(&at(4)) && (3e-3..=3.75e-3).contains(&at(5)), "{}", a);
+    assert_eq!(step.len(), 6, "{}", a);
     assert!(a.contains(";REND,0,9.9E37,9.9E37,9.9E37,9.9E37;"), "{}", a);
 }
