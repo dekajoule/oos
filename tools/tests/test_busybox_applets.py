@@ -42,6 +42,12 @@ class ShellWords(unittest.TestCase):
         self.assertEqual(words("trap '' HUP PIPE\nsleep 1\n"), ["trap", "sleep"])
         self.assertEqual(words("trap 'rm -f /t' EXIT\n"), ["trap", "rm"])
 
+    def test_a_descriptor_number_after_exec(self):
+        # `exec 9<FILE` opens descriptor 9 for the shell: 9 is no program, wherever the number stands
+        w = words("exec 9</oos/l && flock -n 9 || exit 1\nexec 3>&-\n")
+        self.assertNotIn("9", w)
+        self.assertIn("flock", w)
+
     def test_lines(self):
         s = ba.Shell("a=1\n\nfoo\nx=$(\nbar)\n")
         self.assertEqual(s.calls, [(3, "foo"), (5, "bar")])

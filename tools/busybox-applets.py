@@ -253,7 +253,7 @@ class Shell:
                 if w == "do":
                     listing, cmd = False, True
                 continue
-            if args == [] and name is None and re.fullmatch(r"[0-9]+", w) and self.peek() in "<>":
+            if not quoted and re.fullmatch(r"[0-9]+", w) and self.peek() in "<>":  # also after a wrapper (exec 9<F)
                 continue  # the file descriptor of a redirection
             if cmd:
                 if not quoted and w in STARTERS:
