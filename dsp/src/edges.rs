@@ -1,7 +1,9 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Comparator with hysteresis.
+//! Comparator with hysteresis; `near`: the trigger refinement around the hardware trigger point.
+
+pub mod near;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Edge {

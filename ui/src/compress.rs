@@ -32,8 +32,8 @@ pub fn live(f: &Frame) -> bool {
     f.envelope && !f.roll && !f.scan && f.acq.1 <= MAX_DEPTH as usize
 }
 
-/// Points of the moving average the trigger refinement runs on (`trignear::edge_smooth_near`): about one column, an
-/// even number so that the average always holds whole pairs (an odd one moves the edge by half a point).
+/// Points of the moving average the trigger refinement runs on (`oos_dsp::edges::near::edge_smooth_near`): about one
+/// column, an even number so that the average always holds whole pairs (an odd one moves the edge by half a point).
 pub fn smooth_len(x_per_point: f64) -> usize {
     let col = (1.0 / x_per_point).floor().clamp(1.0, 256.0) as usize;
     (col / PAIR * PAIR).max(PAIR)
