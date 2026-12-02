@@ -53,7 +53,7 @@ pub fn edge_smooth(v: &[f32], pre: usize, seek: EdgeSeek, fits: impl Fn(f64) -> 
 
 /// `edge_smooth` on `v` = samples `base..` of a frame of `len` samples, `pre` +-(`span` + `l`) among them: the same
 /// answer in the same arithmetic (`smoothed` works on the frame's indices).
-pub fn edge_smooth_in(
+pub(crate) fn edge_smooth_in(
     v: &[f32],
     base: usize,
     len: usize,
@@ -76,7 +76,7 @@ pub fn edge_smooth_in(
 }
 
 /// Centred means of `l` >= 1 samples at `pre` +-`span`; `v` = samples `base..` of `len`. First index, means (or NaN).
-pub fn smoothed(
+fn smoothed(
     v: &[f32],
     base: usize,
     len: usize,
@@ -128,15 +128,9 @@ pub const NEAR_PAD: usize = 64;
 pub fn edge_smooth_near(
     v: &[f32],
     pre: usize,
-    level: f32,
-    hyst: f32,
-    rising: bool,
-    either: bool,
-    span: usize,
-    l: usize,
+    seek: EdgeSeek,
     fits: impl Fn(f64) -> bool,
 ) -> (Option<f64>, Option<Edge>) {
-    let seek = EdgeSeek::new(level, hyst, rising, either, span, l);
     if let Some(r) = edge_near_window(v, 0, v.len(), pre, seek, &fits) {
         return r;
     }
@@ -287,7 +281,12 @@ mod tests {
                                 let fits_some = |t: f64| t >= lo;
                                 let w =
                                     edge_smooth(&v, pre, EdgeSeek::new(level, hyst, rising, either, span, l), fits_all);
-                                let n = edge_smooth_near(&v, pre, level, hyst, rising, either, span, l, fits_all);
+                                let n = edge_smooth_near(
+                                    &v,
+                                    pre,
+                                    EdgeSeek::new(level, hyst, rising, either, span, l),
+                                    fits_all,
+                                );
                                 assert!(
                                     same(w, n),
                                     "{} pre {} l {} hyst {} level {} {:?}/{}: wide {:?} near {:?}",
@@ -307,7 +306,12 @@ mod tests {
                                     EdgeSeek::new(level, hyst, rising, either, span, l),
                                     fits_some,
                                 );
-                                let n = edge_smooth_near(&v, pre, level, hyst, rising, either, span, l, fits_some);
+                                let n = edge_smooth_near(
+                                    &v,
+                                    pre,
+                                    EdgeSeek::new(level, hyst, rising, either, span, l),
+                                    fits_some,
+                                );
                                 assert!(same(w, n), "{} (fits) pre {} l {}: wide {:?} near {:?}", name, pre, l, w, n);
                                 cases += 2;
                                 hits += edge_near_window(
@@ -375,7 +379,7 @@ mod tests {
             assert!(
                 edge_near_window(&v, 0, v.len(), pre, EdgeSeek::new(0.0, 0.3, true, true, 4000, 1), |_| true).is_none()
             );
-            assert!(same(wide, edge_smooth_near(&v, pre, 0.0, 0.3, true, true, 4000, 1, |_| true)));
+            assert!(same(wide, edge_smooth_near(&v, pre, EdgeSeek::new(0.0, 0.3, true, true, 4000, 1), |_| true)));
         }
     }
 
@@ -437,9 +441,14 @@ mod tests {
             let wide = t0.elapsed();
             let t0 = std::time::Instant::now();
             for _ in 0..reps {
-                acc -= edge_smooth_near(std::hint::black_box(&v), pre, 0.0, 0.06, true, false, span, l, |_| true)
-                    .0
-                    .unwrap_or(0.0);
+                acc -= edge_smooth_near(
+                    std::hint::black_box(&v),
+                    pre,
+                    EdgeSeek::new(0.0, 0.06, true, false, span, l),
+                    |_| true,
+                )
+                .0
+                .unwrap_or(0.0);
             }
             let near = t0.elapsed();
             let r = near.as_secs_f64() / wide.as_secs_f64();

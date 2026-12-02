@@ -146,18 +146,8 @@ pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> O
     // the screen window stays inside the frame where it can
     let (first, last) = (-t_first / f.dt, len as f64 - 1.0 - (t_first + window) / f.dt);
     let fits = |t: f64| first > last || (first..=last).contains(&t);
-    let found = oos_dsp::edges::near::edge_smooth_near(
-        &f.ch[m.trig_src],
-        f.pre,
-        sw_trig_level(m, f),
-        hyst,
-        rising,
-        either,
-        screen / 2,
-        col,
-        fits,
-    )
-    .0;
+    let seek = oos_dsp::edges::near::EdgeSeek::new(sw_trig_level(m, f), hyst, rising, either, screen / 2, col);
+    let found = oos_dsp::edges::near::edge_smooth_near(&f.ch[m.trig_src], f.pre, seek, fits).0;
     // a filtered trigger path (coupling) can fire where the samples show no crossing of that level: the hardware
     // point stands
     found.or((m.trig_coupling() != TrigCoup::Dc).then_some(f.pre as f64))

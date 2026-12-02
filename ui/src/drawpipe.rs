@@ -68,9 +68,7 @@ pub fn draw_frame(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>)
     }
     let src = &f.ch[m.trig_src];
     let present: [bool; NCH] = std::array::from_fn(|c| !f.ch[c].is_empty());
-    let refine = |s: EdgeSeek| {
-        oos_dsp::edges::near::edge_smooth_near(src, f.pre, s.level, s.hyst, s.rising, s.either, s.span, s.l, |_| true)
-    };
+    let refine = |s: EdgeSeek| oos_dsp::edges::near::edge_smooth_near(src, f.pre, s, |_| true);
     let deposit = |c: usize, map: &mut [u16], xm: &crate::fastdraw::Map| {
         if pairs {
             crate::compress::deposit_pairs(map, w, h, &f.ch[c], xm, 24, m.dots.yt());
@@ -291,7 +289,7 @@ pub fn draw_frame_codes(
             #[cfg(test)]
             WIDE.with(|n| n.set(n.get() + 1));
             (lay.volts)(bytes, src.stride, src.word, 0, src.n, src.affine, v);
-            oos_dsp::edges::near::edge_smooth_near(v, f.pre, s.level, s.hyst, s.rising, s.either, s.span, s.l, |_| true)
+            oos_dsp::edges::near::edge_smooth_near(v, f.pre, s, |_| true)
         })
     };
     let deposit = |c: usize, map: &mut [u16], xm: &crate::fastdraw::Map| {
