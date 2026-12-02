@@ -325,7 +325,9 @@ class BenchPower(unittest.TestCase):
         update.write_text(f'#!/bin/sh\n[ "$1 $2" = "status --quick" ] || exit 9\n'
                           f'if [ -f {self.dir / "krnl"} ]; then\n'
                           f'echo "boot magic   KRNL (next power-on: stock Android)"\n'
-                          f'else echo "boot magic   OOSK (next power-on: OOS)"; fi\n')
+                          f'else echo "boot magic   OOSK (next power-on: OOS)"; fi\n'
+                          # as images before #735: more lines follow, and a closed reader is a panic on stderr
+                          f'sleep 0.2; echo "layout       ok" || echo "panicked: Broken pipe" >&2\n')
         update.chmod(0o755)
         script = (restart_script().replace("/etc/oos-board", str(board)).replace("/dev/ttyS0", str(tty))
                   .replace("/bin/oos-data-close", str(close)).replace("/bin/oos-update", str(update))
@@ -347,6 +349,7 @@ class BenchPower(unittest.TestCase):
             order.unlink(missing_ok=True)
             p = subprocess.run(["sh", "-s"], input=run, capture_output=True, text=True)
             self.assertEqual(p.returncode, rc_want, p.stdout + p.stderr)
+            self.assertNotIn("Broken pipe", p.stderr, "the next-boot check reads all of oos-update's answer")
             if rc_want == 5:
                 self.assertEqual(tty.read_bytes(), RESTART)
                 self.assertEqual(order.read_text().split("\n")[:2], ["close 0", "reopen 5"])

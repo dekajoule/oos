@@ -123,8 +123,8 @@ outlet() {
 lock=/oos/update/state.lock
 # the next power-on must be known to boot OOS (oos-update status reads the boot magic, fpgad/src/bin/oos-update.rs; it
 # takes no lock; 10 s at most), else the cut may start stock, which has no SSH: exit 8, nothing switched; --to-stock
-# leaves the check out
-next_cmd='timeout 10 /bin/oos-update status --quick | grep -q "next power-on: OOS" || { echo "not OOS"; exit 8; };'
+# leaves the check out. grep reads all of its answer: an oos-update before #735 panics when its reader closes early
+next_cmd='timeout 10 /bin/oos-update status --quick | grep "next power-on: OOS" >/dev/null || exit 8;'
 [ $to_stock = 0 ] || next_cmd=
 bound=$((wait + 60))
 lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; $next_cmd echo held; read -t $bound _'"
@@ -192,7 +192,7 @@ restart() {
 	if pidof oos-update; then echo busy; exit 3; fi
 	echo held
 	grep -qx OOS_BOARD=dho /etc/oos-board || { echo "not a dho board"; exit 4; }
-	[ "$to_stock" = 1 ] || timeout 10 /bin/oos-update status --quick | grep -q "next power-on: OOS" ||
+	[ "$to_stock" = 1 ] || timeout 10 /bin/oos-update status --quick | grep "next power-on: OOS" >/dev/null ||
 		{ echo "not OOS"; exit 8; }
 	/bin/oos-data-close close || { echo "the card could not be closed"; exit 6; }
 	echo closed
