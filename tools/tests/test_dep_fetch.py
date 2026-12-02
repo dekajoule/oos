@@ -18,26 +18,35 @@ HANG_GUARD = 60
 
 FAKE_CURL = r"""#!/bin/sh
 set -eu
-[ "$#" -eq 4 ] && [ "$1" = -fsSL ] && [ "$2" = -o ] && [ "$4" = "$FETCH_URL" ] || exit 99
+if ! { [ "$#" -eq 8 ] && [ "$1" = -fsSL ] &&
+       [ "$2" = --connect-timeout ] && [ "$3" = 20 ] &&
+       [ "$4" = --max-time ] && [ "$5" = 900 ] &&
+       [ "$6" = -o ] && [ "$8" = "$FETCH_URL" ]; }; then
+    printf '%s\n' 'unexpected downloader arguments' >&2
+    exit 99
+fi
+stage=$7
+[ ! -e "$stage" ] || { printf '%s\n' 'staged file was not removed' >&2; exit 99; }
 printf '%s\n' call >> "$FETCH_CALLS"
 case $FETCH_MODE in
     fail|paused-fail)
-        printf 'partial' > "$3"
+        printf 'partial' > "$stage"
         if [ "$FETCH_MODE" = paused-fail ] && [ "$(wc -l < "$FETCH_CALLS")" -eq 1 ]; then
             printf '%s\n' 'transfer paused' >&2
             read -r release
         fi
         exit 18 ;;
-    once)
-        if [ "$(wc -l < "$FETCH_CALLS")" -eq 1 ]; then
-            printf 'partial' > "$3"
-            exit 18
+    timeout|timeout-once)
+        if [ "$FETCH_MODE" = timeout ] || [ "$(wc -l < "$FETCH_CALLS")" -eq 1 ]; then
+            printf 'partial' > "$stage"
+            printf '%s\n' 'curl: (28) Operation timed out' >&2
+            exit 28
         fi ;;
     corrupt)
-        printf 'wrong bytes' > "$3"
+        printf 'wrong bytes' > "$stage"
         exit 0 ;;
 esac
-cp "$FETCH_ARCHIVE" "$3"
+cp "$FETCH_ARCHIVE" "$stage"
 """
 
 PAUSING_SHASUM = r"""#!/bin/sh
@@ -116,14 +125,23 @@ class DepFetch(unittest.TestCase):
         path = self.work / log
         return path.read_text().splitlines() if path.exists() else []
 
-    def test_retries_a_failed_transfer(self):
-        result = self.fetch("once")
+    def assert_timeout_diagnostics(self, result, timeouts):
+        self.assertEqual(result.stderr, "".join(
+            f"curl: (28) Operation timed out\ndownload failed: {URL} (attempt {attempt} of 3)\n"
+            for attempt in range(1, timeouts + 1)
+        ))
+
+    def test_retries_a_timed_out_transfer(self):
+        result = self.fetch("timeout-once")
         self.assert_published(result)
+        self.assert_timeout_diagnostics(result, 1)
         self.assertEqual(self.calls(), ["call"] * 2)
 
-    def test_persistent_failure_leaves_cache_empty_for_a_later_build(self):
-        result = self.fetch("fail")
-        self.assert_failed(result, "download failed:")
+    def test_three_timeouts_leave_cache_empty_for_a_later_build(self):
+        result = self.fetch("timeout")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assert_timeout_diagnostics(result, 3)
         self.assertEqual(self.calls(), ["call"] * 3)
         self.assertEqual(list(self.cache.iterdir()), [])
         self.assert_published(self.fetch("success", "recovery"))

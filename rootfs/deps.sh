@@ -31,7 +31,7 @@ dep_fetch() (
 	trap 'rm -f "$dep_part"; rmdir "$dep_stage"' 0
 	trap 'exit 1' HUP INT TERM
 	for dep_attempt in 1 2 3; do
-		if curl -fsSL -o "$dep_part" "$dep_url" >&2; then
+		if curl -fsSL --connect-timeout 20 --max-time 900 -o "$dep_part" "$dep_url" >&2; then
 			break
 		fi
 		echo "download failed: $dep_url (attempt $dep_attempt of 3)" >&2

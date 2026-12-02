@@ -10,7 +10,8 @@ of its own.
   (kexec-tools), `rootfs/build-fsck.sh` (e2fsprogs), `rootfs/build-wlan-tools.sh` (wpa_supplicant, libnl),
   `gpu/build.sh` (Mesa). `dep_fetch` verifies an existing archive in `rootfs/out/` before reusing it.
   If the archive is missing or its SHA-256 differs from the lock, the helper makes up to three transfer attempts
-  with no delay between failures. It stages the download beside the cache entry and replaces the entry atomically
+  with no delay between failures. Each attempt allows 20 seconds to connect and 900 seconds for the whole transfer.
+  It stages the download beside the cache entry and replaces the entry atomically
   once the new SHA-256 matches. A completed transfer with the wrong checksum stops the build immediately. If all
   transfers fail or the new checksum is wrong, the helper leaves the cache path untouched. A later build can try again.
   An abrupt shutdown can leave hidden `.dep-fetch.*` staging directories. Later builds ignore them. Remove them
