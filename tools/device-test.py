@@ -903,7 +903,9 @@ def probe_ratio_scales_everything(s, o):
 def ac_coupling_blocks_dc(s, o):
     c = s.loop[0]
     s.gen("SIN", 1e4, 0.4, 2.0)
-    s.w(f":CHAN{c}:SCAL 0.05")
+    # 0.1 V/div: the generator's "0.4 Vpp" reads about 0.48 Vpp, more than the 8.74 divisions a sample reads at 50 mV,
+    # and a trace clipped at both ends answers 9.9E37 for Mean (#727, #803)
+    s.w(f":CHAN{c}:SCAL 0.1")
     s.w(":TIM:SCAL 0.00005")
     s.w(f":CHAN{c}:COUP AC")
     s.settle(extra=1.5)

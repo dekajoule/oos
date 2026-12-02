@@ -349,7 +349,7 @@ These are OOS functions, not stock Rigol commands. Their limits are in [referenc
 
 ## Math, decoders and protocol triggers
 
-**Math** (`<n>` = slot): `:MATH<n>:DISPlay[?]`, `:OPERator[?]`, `:SOURce1[?]`, `:SOURce2[?]`, `:SCALe[?]`, `:OFFSet[?]`, `:EXPRession[?]` (a formula, e.g. `CHAN1 - CHAN2` or `R1 - R2`), `:FFT:SOURce[?]`, `:FFT:WINDow[?]`, `:FFT:SCALe[?]`, `:FFT:HSCale[?]` and `:FFT:HCENter[?]` (span and centre), `:FFT:FREQuency:STARt[?]` and `:END[?]`, `:FILTer:TYPE[?]`, `:FILTer:W1[?]`, `:FILTer:W2[?]`. A Math source can be a channel, a reference or an earlier Math slot.
+**Math** (`<n>` = slot): `:MATH<n>:DISPlay[?]`, `:OPERator[?]`, `:SOURce1[?]`, `:SOURce2[?]`, `:SCALe[?]`, `:OFFSet[?]`, `:EXPRession[?]` (a formula, e.g. `CHAN1 - CHAN2` or `R1 - R2`), `:FFT:SOURce[?]`, `:FFT:WINDow[?]`, `:FFT:UNIT[?]` (`DB` or `VRMS`), `:FFT:SCALe[?]` (in the unit's steps), `:FFT:HSCale[?]` and `:FFT:HCENter[?]` (span and centre), `:FFT:FREQuency:STARt[?]` and `:END[?]`, `:FILTer:TYPE[?]`, `:FILTer:W1[?]`, `:FILTer:W2[?]`. A Math source can be a channel, a reference or an earlier Math slot.
 
 **Decoders, stock names** (`<n>` = slot): `:BUS<n>:MODE[?]` (protocol), `:DISPlay[?]`, `:FORMat[?] HEX|ASCii`, `:EVENt[?]`, `:THReshold[?]`, `:DATA?` (events as an IEEE block, `BUSY` while decoding), `:BUS<n>:RS232:TX[?]`, `:RX[?]`, `:BAUD[?]`, `:PARity[?]`, `:DBITs[?]`, `:BUS<n>:IIC:SCLK:SOURce[?]`, `:SDA:SOURce[?]`, `:BUS<n>:SPI:SCLK:SOURce[?]`, `:MOSI:SOURce[?]`, `:SS:SOURce[?]`, `:DBITs[?]`.
 
@@ -421,7 +421,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 | `:SYSTem:ERRor?` | the next error, see [Errors](#errors) |
 | `:SYSTem:STATe?` | diagnostic state of the application (also whether the GPU draws) |
 | `:SYSTem:PIPeline:STAGes?` | how long the screen's step, its picture and putting it on the panel take, in wall time and in CPU time: median and 99th percentile (experimental) |
-| `:SYSTem:PIPeline:COUNt?` | frames acquired, drawn and left out, and why each left-out frame was left out (experimental); roll and scan pictures and hardware segments count as acquired, a frame STOP reads again counts neither as acquired nor as drawn |
+| `:SYSTem:PIPeline:COUNt?` | frames acquired, drawn and left out, and why each left-out frame was left out, then the frames still on their way to the picture and the acquisitions lost to a failed read, whose number of frames is unknown (experimental); roll and scan pictures and hardware segments count as acquired, a frame STOP reads again counts neither as acquired nor as drawn |
 | `:SYSTem:PIPeline:PICTures?` | how many of the screen's steps showed a new picture, kept the last one because a batch was still being drawn, kept it because nothing new came, showed no waveform, or were steps of a recording session; and the time from handing a batch to the drawing workers until it is merged into the picture (not its acquisition, rendering or putting it on the panel): median and 99th percentile (experimental) |
 | `:SYSTem:GET? <key>`, `:SYSTem:SET <key> = <value>` | any setting by its setup key, also those without a command of their own (keys in [lib.rs of oos-store](https://github.com/dekajoule/oos/blob/main/ui/store/src/lib.rs)) |
 | `:SYSTem:GRAPhics[?] CPU\|GPU` | System > Graphics |

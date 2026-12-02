@@ -393,7 +393,7 @@ impl Ui {
             }
             v.extend([Item::MathScale, Item::MathOffset]);
             if self.m.math == MathOp::Fft {
-                v.extend([Item::FftWin, Item::FftSpan]);
+                v.extend([Item::FftWin, Item::FftUnit, Item::FftSpan]);
                 if self.m.fft_span > 0.0 {
                     v.push(Item::FftCenter);
                 }

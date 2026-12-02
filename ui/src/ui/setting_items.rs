@@ -8,7 +8,7 @@ use super::*;
 use crate::settings::Setting;
 
 /// The items the table answers for, by setup key.
-const ITEMS: [(Item, &str); 91] = [
+const ITEMS: [(Item, &str); 92] = [
     (Item::Persist, "persist"),
     (Item::Intensity, "intensity"),
     (Item::GridStyle, "grid"),
@@ -45,6 +45,7 @@ const ITEMS: [(Item, &str); 91] = [
     (Item::AcqAvgHw, "avg_hw"),
     (Item::AcqSegHw, "seg_hw"),
     (Item::FftWin, "fft_win"),
+    (Item::FftUnit, "fft_unit"),
     (Item::FftCenter, "fft_center"),
     (Item::FftSpan, "fft_span"),
     (Item::MathFc, "math_fc"),

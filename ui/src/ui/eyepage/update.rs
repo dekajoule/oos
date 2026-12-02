@@ -13,20 +13,41 @@ type EyeKey = (u8, usize, u8, usize, u32, u32, u64, i32, i32);
 impl Ui {
     /// Generated and imported references are immutable records. Eye analysis reads
     /// the whole record even when ordinary measurements follow the zoom window.
-    pub(super) fn eye_samples(&self, rec: &Record, id: WaveId) -> Option<WaveSamp> {
+    fn eye_reference(&self, i: usize) -> Option<&RefWave> {
+        let r = self.refs.get(i)?.as_ref()?;
+        (r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0).then_some(r)
+    }
+
+    pub(super) fn eye_samples(&self, rec: &Record, id: WaveId) -> Option<EyeWave<Cow<'static, [f32]>>> {
         match id {
             WaveId::Ref(i) => {
-                let r = self.refs.get(i)?.as_ref()?;
-                (r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0).then(|| WaveSamp {
-                    input: r.input,
-                    v: r.v.as_ref().clone(),
-                    t0: self.source_time_origin(id, r.t0),
+                let r = self.eye_reference(i)?;
+                Some(EyeWave { v: Cow::Owned(r.v.as_ref().clone()), t0: self.source_time_origin(id, r.t0), dt: r.dt })
+            }
+            WaveId::Ch(c) => {
+                let (values, dt, t0) = self.eye_channel_samples(rec, c)?;
+                Some(EyeWave { v: Cow::Owned(values.to_vec()), dt, t0 })
+            }
+        }
+    }
+
+    pub(super) fn eye_snapshot(&self, rec: &Record, id: WaveId) -> Option<EyeWave<EyeSamples>> {
+        match id {
+            WaveId::Ref(i) => {
+                let r = self.eye_reference(i)?;
+                Some(EyeWave {
+                    v: EyeSamples::Reference(Arc::clone(&r.v)),
                     dt: r.dt,
+                    t0: self.source_time_origin(id, r.t0),
                 })
             }
             WaveId::Ch(c) => {
                 let (values, dt, t0) = self.eye_channel_samples(rec, c)?;
-                Some(WaveSamp { v: values.to_vec(), dt, t0, input: self.wave_input(rec, id) })
+                let v = match &rec.raw {
+                    Some(raw) => EyeSamples::Native { frame: Arc::clone(&raw.frame), channel: c },
+                    None => EyeSamples::Processed(values.to_vec()),
+                };
+                Some(EyeWave { v, dt, t0 })
             }
         }
     }
@@ -67,11 +88,7 @@ impl Ui {
 
     fn eye_source_ready(&self, rec: &Record, id: WaveId) -> bool {
         match id {
-            WaveId::Ref(i) => self
-                .refs
-                .get(i)
-                .and_then(Option::as_ref)
-                .is_some_and(|r| r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0),
+            WaveId::Ref(i) => self.eye_reference(i).is_some(),
             WaveId::Ch(i) => self.eye_channel_samples(rec, i).is_some(),
         }
     }
@@ -81,7 +98,7 @@ impl Ui {
         let a = self.eye_samples(rec, id)?;
         let b = self.eye_samples(rec, clock)?;
         let (dt, t0, n) = eye_common_grid(&a, &b)?;
-        Some((eye_on_grid(a, t0, dt, n), eye_on_grid(b, t0, dt, n), dt, t0))
+        Some((eye_on_grid(a, t0, dt, n).into_owned(), eye_on_grid(b, t0, dt, n).into_owned(), dt, t0))
     }
 
     /// Called after replacing a generated reference, including a same-grid record.
@@ -187,7 +204,7 @@ impl Ui {
                 self.azr.page.status = [missing_wave(id), "Switch the source on".into()];
                 return;
             };
-            (s.v, None, s.dt, s.t0)
+            (s.v.into_owned(), None, s.dt, s.t0)
         };
         let recov = clk_v.as_deref().unwrap_or(&v);
         let recov_id = clk_id.unwrap_or(id);
@@ -414,7 +431,7 @@ impl Ui {
             &mut self.azr.page,
             settings,
             input,
-            rail.as_ref().map(|v| (v.as_slice(), dt)),
+            rail.as_ref().map(|v| (v.as_ref(), dt)),
             companion.as_ref().map(|(a, b, dt, _)| (a.as_slice(), b.as_slice(), *dt)),
         )
     }

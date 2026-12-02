@@ -1,0 +1,212 @@
+// Copyright (C) 2026 OOS contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use super::*;
+
+// Scalar oracle for fastdraw::whole::spans. Decode every sample and reduce in volts so the oracle does not
+// depend on the extrema property of the code-to-voltage mapping or on the interleaved layout.
+fn renderer_rows(samples: &[f32], m: Projection, width: usize, height: usize) -> (usize, Vec<(i16, i16)>) {
+    if samples.is_empty() {
+        return (0, Vec::new());
+    }
+    let project = |k: f64| (k - m.ti) * m.x_per_sample + m.x0;
+    let c0 = (project(0.0).floor() as i64).max(0);
+    let c1 = (project(samples.len() as f64).ceil() as i64).min(width as i64);
+    if c1 <= c0 {
+        return (0, Vec::new());
+    }
+    let first = |c: i64| {
+        let k = m.ti + (c as f64 - m.x0) / m.x_per_sample;
+        (k.ceil().max(0.0) as usize).min(samples.len())
+    };
+    let rows = (c0..c1)
+        .map(|column| {
+            let (start, end) = (first(column), first(column + 1));
+            if start == end {
+                return (i16::MAX, i16::MIN);
+            }
+            let mut min_volts = f32::INFINITY;
+            let mut max_volts = f32::NEG_INFINITY;
+            for &sample in &samples[start.saturating_sub(1)..end] {
+                min_volts = min_volts.min(sample);
+                max_volts = max_volts.max(sample);
+            }
+            let (a, b) = (min_volts * m.y_per_volt + m.y0, max_volts * m.y_per_volt + m.y0);
+            let top = (a.min(b).round() as i32).max(0);
+            let bottom = (a.max(b).round() as i32).min(height as i32 - 1);
+            if top <= bottom {
+                (top as i16, bottom as i16)
+            } else {
+                (i16::MAX, i16::MIN)
+            }
+        })
+        .collect();
+    (c0 as usize, rows)
+}
+
+#[test]
+fn interleaved_lanes_match_dense_renderer() {
+    let (width, height) = (191, 96);
+    let mut spans = Spans::default();
+    for (gain, y_per_volt, y0) in [
+        (1.0 / 7500.0, -19.0, 47.5),
+        (1.0 / 7500.0, 12.0, 69.25),
+        (-1.0 / 7500.0, 19.0, 49.5),
+        (-1.0 / 7500.0, -19.0, 49.5),
+        (1e-10, 0.0, 1.5),
+        (1.0 / 7500.0, 1.0, -100.0),
+        (1.0 / 7500.0, 1.0, 200.0),
+    ] {
+        let volts = |code: u16| (i32::from(code) - 32768) as f32 * gain - 0.25;
+        for len in [0, 1, 2, 15, 16, 17, 1031, 8193] {
+            let mut random = 17u32;
+            let signal: Vec<u16> = (0..len)
+                .map(|i| {
+                    random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                    [0, (random >> 16) as u16, u16::MAX][i / 7 % 3]
+                })
+                .collect();
+            let samples: Vec<_> = signal.iter().copied().map(volts).collect();
+            for stride in 1..=4 {
+                for lane in 0..stride {
+                    let mut words = vec![16384; len * stride];
+                    for (group, &code) in words.chunks_exact_mut(stride).zip(&signal) {
+                        group[lane] = code;
+                    }
+                    // End the last group immediately after the selected lane.
+                    words.truncate(words.len().saturating_sub(stride - lane - 1));
+                    let codes = Codes { words: &words, stride, lane };
+                    for (x_per_sample, x0) in [(0.23, -2.25), (0.875, 3.125), (1.0, 0.0), (2.625, 42.375)] {
+                        let m = Projection { ti: len as f64 * 0.3125, x_per_sample, x0, y_per_volt, y0 };
+                        let (first, rows) = renderer_rows(&samples, m, width, height);
+                        if rows.is_empty() {
+                            seed_output(&mut spans);
+                        }
+                        assert!(column_spans(codes, m, width, height, volts, &mut spans));
+                        assert_eq!(
+                            (spans.first_column(), spans.rows()),
+                            (first, rows.as_slice()),
+                            "len={len}, stride={stride}, lane={lane}, projection={m:?}, gain={gain}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+const MAP: Projection = Projection { ti: 0.0, x_per_sample: 0.5, x0: 0.0, y_per_volt: 1.0, y0: 0.0 };
+const SAMPLES: Codes<'static> = Codes { words: &[2, 12, 4, 5, 6, 8], stride: 1, lane: 0 };
+
+#[test]
+fn joins_convert_only_the_preceding_sample_and_the_extrema() {
+    let mut spans = Spans::default();
+    let converted = std::cell::RefCell::new(Vec::new());
+    let codes = Codes { words: &[2, 7, 12, 4, 5, 9], ..SAMPLES };
+    let m = Projection { x_per_sample: 0.375, ..MAP };
+    assert!(column_spans(
+        codes,
+        m,
+        2,
+        20,
+        |code| {
+            converted.borrow_mut().push(code);
+            f32::from(code)
+        },
+        &mut spans,
+    ));
+    assert_eq!(spans.rows(), &[(2, 12), (4, 12)]);
+    assert_eq!(converted.into_inner(), [2, 12, 4, 9, 12]);
+
+    let separated = Projection { x_per_sample: 2.0, x0: -1.0, ..MAP };
+    assert!(column_spans(SAMPLES, separated, 4, 20, f32::from, &mut spans));
+    assert_eq!(spans.rows(), &[EMPTY, (2, 12), EMPTY, (4, 12)]);
+}
+
+#[test]
+fn voltage_rounding_precedes_projection_and_clipping() {
+    let mut spans = Spans::default();
+    let codes = Codes { words: &[32769], ..SAMPLES };
+    let offset = 33_554_432.0;
+    let m = Projection { y0: offset, ..MAP };
+    let volts = |code: u16| (i32::from(code) - 32768) as f32 - offset;
+    assert!(column_spans(codes, m, 1, 4, volts, &mut spans));
+    assert_eq!(spans.rows(), &[(0, 0)]);
+
+    let m = Projection { y0: -0.5, ..MAP };
+    let codes = Codes { words: &[0, 1, 0, 0], ..SAMPLES };
+    assert!(column_spans(codes, m, 2, 4, f32::from, &mut spans));
+    assert_eq!(spans.rows(), &[(0, 1), (0, 1)]);
+    assert!(column_spans(Codes { words: &[0], ..SAMPLES }, m, 1, 4, f32::from, &mut spans));
+    assert_eq!(spans.rows(), &[EMPTY]);
+
+    let codes = Codes { words: &[u16::MAX], ..SAMPLES };
+    let m = Projection { y0: -32768.0, ..MAP };
+    assert!(column_spans(codes, m, 1, 32768, f32::from, &mut spans));
+    assert_eq!(spans.rows(), &[(i16::MAX, i16::MAX)]);
+}
+
+fn seed_output(spans: &mut Spans) {
+    let visible = Projection { x0: 1.0, ..MAP };
+    assert!(column_spans(SAMPLES, visible, 2, 20, f32::from, spans));
+    assert_eq!((spans.first_column(), spans.rows()), (1, [(2, 12)].as_slice()));
+}
+
+#[test]
+fn invalid_inputs_and_empty_records_clear_reused_output() {
+    let mut spans = Spans::default();
+    let check_empty = |spans: &Spans| assert_eq!((spans.first_column(), spans.rows()), (0, [].as_slice()));
+    for (codes, width, m) in [
+        (Codes { words: &[], ..SAMPLES }, 2, MAP),
+        (Codes { words: &[2], stride: 2, lane: 1 }, 2, MAP),
+        (SAMPLES, 0, MAP),
+        (SAMPLES, 2, Projection { x0: -3.0, ..MAP }),
+        (SAMPLES, 2, Projection { x0: 3.0, ..MAP }),
+    ] {
+        seed_output(&mut spans);
+        let capacity = spans.rows.capacity();
+        assert!(column_spans(codes, m, width, 20, f32::from, &mut spans));
+        check_empty(&spans);
+        assert_eq!(spans.rows.capacity(), capacity);
+    }
+
+    for (codes, height, m) in [
+        (Codes { stride: 0, ..SAMPLES }, 20, MAP),
+        (Codes { lane: 1, ..SAMPLES }, 20, MAP),
+        (SAMPLES, 0, MAP),
+        (SAMPLES, 32769, MAP),
+        (SAMPLES, 20, Projection { x_per_sample: -1.0, ..MAP }),
+        (SAMPLES, 20, Projection { x_per_sample: 0.0, ..MAP }),
+        (SAMPLES, 20, Projection { x_per_sample: f64::INFINITY, ..MAP }),
+        (SAMPLES, 20, Projection { x0: f64::NAN, ..MAP }),
+        (SAMPLES, 20, Projection { ti: f64::NEG_INFINITY, ..MAP }),
+        (SAMPLES, 20, Projection { x_per_sample: f64::MAX, ..MAP }),
+        (SAMPLES, 20, Projection { y0: f32::NAN, ..MAP }),
+        (SAMPLES, 20, Projection { y_per_volt: f32::INFINITY, ..MAP }),
+    ] {
+        seed_output(&mut spans);
+        assert!(!column_spans(codes, m, 2, height, f32::from, &mut spans));
+        check_empty(&spans);
+    }
+
+    seed_output(&mut spans);
+    let oversize = Projection { x_per_sample: usize::MAX as f64, ..MAP };
+    assert!(!column_spans(SAMPLES, oversize, usize::MAX, 20, f32::from, &mut spans));
+    check_empty(&spans);
+
+    // Reject a bad extremum or a bad join after the first column has already been written.
+    for bad_call in [3, 5] {
+        seed_output(&mut spans);
+        let calls = std::cell::Cell::new(0);
+        let volts = |code| {
+            calls.set(calls.get() + 1);
+            if calls.get() == bad_call {
+                f32::NAN
+            } else {
+                f32::from(code)
+            }
+        };
+        assert!(!column_spans(SAMPLES, MAP, 2, 20, volts, &mut spans));
+        check_empty(&spans);
+    }
+}

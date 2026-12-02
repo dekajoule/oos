@@ -21,7 +21,7 @@ use crate::math::{FFT_MAX_HZ, WINDOWS};
 use crate::model::{decades, ladder_step, si_short, step_index, time_ladder};
 
 /// The slices, in the order of the docs table.
-pub const SLICES: [&[Setting]; 3] = [&WINDOW_BW, &FFT_RANGE, &FC];
+pub const SLICES: [&[Setting]; 4] = [&FFT_UNIT, &WINDOW_BW, &FFT_RANGE, &FC];
 
 /// Why the filters' frequencies have no command of their own.
 const CORNERS: &str = "set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below)";
@@ -34,6 +34,27 @@ pub const WINDOWS_CHOICES: [Choice; 5] = [
     Choice { store: "Blackman", scpi: "BLACkman", label: "Blackman" },
     Choice { store: "Flattop", scpi: "FLATtop", label: "Flattop" },
 ];
+
+/// The FFT's vertical units: their word in a setup, their keyword of `:FFT:UNIT`, their name.
+pub const FFT_UNIT_CHOICES: [Choice; 2] =
+    [Choice { store: "dBV", scpi: "DB", label: "dBV" }, Choice { store: "Vrms", scpi: "VRMS", label: "Vrms" }];
+
+/// Written after `math`, before `math_scale` and `math_offset`: a new unit starts them over (`Model::fft_put_unit`), and
+/// a setup's own follow it.
+pub const FFT_UNIT: [Setting; 1] = [Setting {
+    key: "fft_unit",
+    scpi: Scpi::Cmd("FFT:UNIT"),
+    ty: Ty::Choice(&FFT_UNIT_CHOICES, Unknown::Value, Arg::Keyword),
+    label: "Unit",
+    #[cfg(test)]
+    doc: "The FFT's vertical unit: dBV (1 Vrms is 0 dBV, the scale in dB/div) or Vrms (linear, the scale in V/div, 0 \
+          Vrms on the bottom line). A new unit starts the FFT's scale and offset over: 10 dB/div with +20 dBV on top, \
+          or the source's V/div.",
+    accept: None,
+    step: None,
+    get: |m, _| Val::Index(usize::from(m.fft_vrms)),
+    put: |m, _, v| m.fft_put_unit(v.index() == 1),
+}];
 
 /// Written after `math_offset`.
 pub const WINDOW_BW: [Setting; 2] = [

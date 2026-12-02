@@ -173,6 +173,11 @@ The last row: **Allowed**, the addresses that may reach the scope (`net.allow`, 
 which shows the state in force: `on`, `on: this network` (no list), `applying` while a change is being put in force,
 `failed: see the log` when the firewall or SSH could not follow it.
 
+HiSLIP runs on a computer only ([ADR 0024](adr/system/0024-vxi11-on-the-scope-hislip-on-a-computer-own-discovery.md)).
+When the synchronous connection finishes closing, the server releases its session and closes the paired asynchronous
+connection in the same pass. If the client closes only its write side, accepted replies drain in order before the
+synchronous connection closes. Closing the asynchronous connection first leaves the synchronous connection usable.
+
 ### 4.1 The scope by name: mDNS and DNS-SD
 
 The sixth row of the page: **mDNS** (on by default) and **Name**, which shows where the scope is reached,

@@ -87,6 +87,7 @@ impl Ui {
                 start_delay: 0.0,
                 start_level: 0.0,
                 start_cur: 0.0,
+                start_fft: 0.0,
                 win: 0,
             },
             pn: Default::default(),

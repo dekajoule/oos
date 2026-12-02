@@ -195,6 +195,7 @@ const SETTERS: &[(&str, &[&str])] = &[
     (":MATH1:EXPRession", &["\"CH1+CH2\"", "\"R1 - R2\"", "\"(((\""]),
     (":MATH1:FFT:SOURce", &["CHAN1", "CHAN2", "R1"]),
     (":MATH1:FFT:WINDow", &["RECTangle", "BLACkman", "HANNing", "HAMMing", "FLATtop"]),
+    (":MATH1:FFT:UNIT", &["VRMS", "DB", "dbv"]),
     (":MATH1:FFT:SCALe", &["10", "1", "100"]),
     (":MATH1:FFT:HSCale", &["20000", "5", "1e9"]),
     (":MATH1:FFT:HCENter", &["63656.5", "100", "2e9"]),

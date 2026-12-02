@@ -1067,6 +1067,14 @@ scpi :MATH1:FFT:SOURce "CHAN2" -> query: CHAN2; errors: none
 scpi :MATH1:FFT:SOURce "R1" -> query: CHAN1; errors: -230,"Math reference source is empty"
 scpi :MATH1:FFT:SOURce "x" -> query: CHAN1; errors: -224,"Illegal parameter value" x
 scpi :MATH1:FFT:SOURce default -> query: CHAN1; errors: none
+scpi :MATH1:FFT:UNIT "" -> query: DB; errors: -224,"Illegal parameter value"
+scpi :MATH1:FFT:UNIT "-1" -> query: DB; errors: -224,"Illegal parameter value" -1
+scpi :MATH1:FFT:UNIT "1e9" -> query: DB; errors: -224,"Illegal parameter value" 1e9
+scpi :MATH1:FFT:UNIT "DB" -> query: DB; errors: none
+scpi :MATH1:FFT:UNIT "VRMS" -> query: VRMS; errors: none
+scpi :MATH1:FFT:UNIT "dbv" -> query: DB; errors: -224,"Illegal parameter value" dbv
+scpi :MATH1:FFT:UNIT "x" -> query: DB; errors: -224,"Illegal parameter value" x
+scpi :MATH1:FFT:UNIT default -> query: DB; errors: none
 scpi :MATH1:FFT:WINDow "" -> query: HANN; errors: -224,"Illegal parameter value"
 scpi :MATH1:FFT:WINDow "-1" -> query: HANN; errors: -224,"Illegal parameter value" -1
 scpi :MATH1:FFT:WINDow "1e9" -> query: HANN; errors: -224,"Illegal parameter value" 1e9
@@ -3682,6 +3690,14 @@ setup fft_span "NaN" -> 0
 setup fft_span "inf" -> 625000000; also: fft_center = 312500000
 setup fft_span "x" -> 0; error: line 2: fft_span: invalid float literal
 setup fft_span default -> 0
+setup fft_unit "" -> dBV; error: "line 2: fft_unit: unknown value: "
+setup fft_unit "-1" -> dBV; error: line 2: fft_unit: unknown value: -1
+setup fft_unit "1e9" -> dBV; error: line 2: fft_unit: unknown value: 1e9
+setup fft_unit "Vrms" -> Vrms
+setup fft_unit "dBV" -> dBV
+setup fft_unit "dbv" -> dBV; error: line 2: fft_unit: unknown value: dbv
+setup fft_unit "x" -> dBV; error: line 2: fft_unit: unknown value: x
+setup fft_unit default -> dBV
 setup fft_win "" -> Hann; error: "line 2: fft_win: unknown value: "
 setup fft_win "-1" -> Hann; error: line 2: fft_win: unknown value: -1
 setup fft_win "1e9" -> Hann; error: line 2: fft_win: unknown value: 1e9
@@ -4139,6 +4155,13 @@ setup m2.span "NaN" -> 0
 setup m2.span "inf" -> 625000000; also: m2.center = 312500000
 setup m2.span "x" -> 0; error: line 2: m2.span: invalid float literal
 setup m2.span default -> 0
+setup m2.unit "" -> dBV; error: line 2: m2.unit: unit: dBV or Vrms
+setup m2.unit "-1" -> dBV; error: line 2: m2.unit: unit: dBV or Vrms
+setup m2.unit "1e9" -> dBV; error: line 2: m2.unit: unit: dBV or Vrms
+setup m2.unit "Vrms" -> Vrms
+setup m2.unit "dBV" -> dBV
+setup m2.unit "x" -> dBV; error: line 2: m2.unit: unit: dBV or Vrms
+setup m2.unit default -> dBV
 setup m2.win "" -> Hann; error: "line 2: m2.win: unknown value: "
 setup m2.win "-1" -> Hann; error: line 2: m2.win: unknown value: -1
 setup m2.win "1e9" -> Hann; error: line 2: m2.win: unknown value: 1e9
@@ -4424,12 +4447,12 @@ setup math_scale "57" -> 3; error: line 2: math_scale: 57 out of range (< 57)
 setup math_scale "x" -> 3; error: line 2: math_scale: not an index: x
 setup math_scale default -> 3
 setup math_sel "" -> 0; error: "line 2: math_sel: not an index: "
-setup math_sel "+1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.win (absent)
+setup math_sel "+1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.unit = dBV, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.unit (absent), m2.win (absent)
 setup math_sel "-1" -> 0; error: line 2: math_sel: not an index: -1
 setup math_sel "0" -> 0
-setup math_sel "1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.win (absent)
+setup math_sel "1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.unit = dBV, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.unit (absent), m2.win (absent)
 setup math_sel "1e9" -> 0; error: line 2: math_sel: not an index: 1e9
-setup math_sel "7" -> 7; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.lin = 1 0, m8.a (absent), m8.b (absent), m8.bw (absent), m8.center (absent), m8.fc (absent), m8.lin (absent), m8.offset (absent), m8.op (absent), m8.scale (absent), m8.span (absent), m8.win (absent)
+setup math_sel "7" -> 7; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.unit = dBV, m1.lin = 1 0, m8.a (absent), m8.b (absent), m8.bw (absent), m8.center (absent), m8.fc (absent), m8.lin (absent), m8.offset (absent), m8.op (absent), m8.scale (absent), m8.span (absent), m8.unit (absent), m8.win (absent)
 setup math_sel "8" -> 0; error: line 2: math_sel: 8 out of range (< 8)
 setup math_sel "x" -> 0; error: line 2: math_sel: not an index: x
 setup math_sel default -> 0

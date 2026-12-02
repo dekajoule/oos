@@ -57,6 +57,7 @@ pub fn trim_zeros(s: &str) -> &str {
 
 pub mod bandwidth;
 pub mod bode;
+pub mod columns;
 pub mod cphy;
 pub mod dcc_yard;
 pub mod decode;

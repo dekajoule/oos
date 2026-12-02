@@ -366,8 +366,14 @@ impl Ui {
         {
             drew = self.step_live(dt_wall, persist, hw_seg);
         } else if !session {
-            // stopped: the whole stored record for the view shown (read again by the thread, `stop_replay`), then
-            // redraw the stored record with the current scale/offset
+            // stopped: what the thread queues or the drawers hand on after the STOP is never shown (RUN starts from new
+            // frames): left out at once, so nothing stays in flight at rest (ADR 0088 decision 7)
+            self.src.hw_stopped();
+            if let Some(p) = crate::drawpipe::pipe() {
+                p.discard(true, true);
+            }
+            // the whole stored record for the view shown (read again by the thread, `stop_replay`), then redraw the
+            // stored record with the current scale/offset
             self.step_stopped_redraw();
         }
         // what this step's picture shows (`:SYSTem:PIPeline:PICTures?`, ADR 0088 decision 7)
@@ -605,7 +611,9 @@ impl Ui {
         };
         if !fast {
             if let Some(p) = crate::drawpipe::pipe() {
+                // nothing merges or folds off the fast path: what the drawers still hand on is left out
                 p.set_view(None, 0, 0);
+                p.discard(true, true);
             }
         }
         // fast display path (fastdraw.rs): every queued frame but the newest straight into the phosphor map
@@ -703,6 +711,8 @@ impl Ui {
             p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             let phz = zoom.is_some().then_some(&mut self.phz);
             let d = p.merge(&mut self.ph, phz, &mut take.renew, &mut self.fast.edges, &mut self.fast.off);
+            // the Average's runs of before are folded by no step of this mode
+            p.discard(false, true);
             if d.triggered > 0 {
                 self.m.status = TrigStatus::Triggered;
             }
@@ -743,6 +753,8 @@ impl Ui {
     /// 512 it took many more records than the count to fill (#701).
     pub(super) fn average_runs(&self, p: &crate::drawpipe::Pipe) -> Vec<crate::drawpipe::average::Run> {
         p.set_view(self.average_full().then_some(&self.m), self.ph.w, self.ph.h);
+        // the Average merges no maps: sets drawn before it are left out
+        p.discard(true, false);
         p.take_average()
     }
 
@@ -832,6 +844,8 @@ impl Ui {
             if r.is_none() && self.bus_candidate_waiting() {
                 break;
             }
+            // a hardware record the zone or protocol trigger refuses below is not yet counted, neither used nor left
+            // out (ADR 0088 decision 7): a gap in the balance of `:SYSTem:PIPeline:COUNt?` (docs/scpi.md)
             match r {
                 Some(mut rec) if !crate::zone::pass(&self.m.zones, &rec.ch, rec.t0, rec.dt) => {
                     // zone trigger: not a qualifying record

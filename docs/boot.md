@@ -207,6 +207,38 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 One-shot disarm and data mounting each wait up to ten seconds for their card node. A missing node stops that step
 with an error. The bounded waits are host-tested, not yet verified on hardware.
 
+Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. This checks for inconsistencies
+even if preen marked the filesystem clean before read-only verification failed on an earlier boot. Status 0 permits
+a writable mount at `/oos`. Status 1 can mean preen only marked the filesystem clean after an unclean shutdown.
+After status 1, a separate forced read-only check (`e2fsck -fn`) must return 0 before mounting. Any other preen
+status, including a request to reboot, or any verification failure leaves the partition unmounted. If mounting fails,
+boot continues with persistent OOS storage unavailable and reports a **Data storage** warning on the start-up screen
+and in **System > About**. The mount log, including any failed check and its status, is in `/tmp/oos-data.log`.
+Without `/oos`, saved OOS calibration is unavailable and stock calibration is used; saving self-calibration results
+to `/oos` is refused. With the default save directory, manual setup saves go to `/tmp/oos` in RAM and do not survive
+power-off. Screenshots and CSV still go to the configured path or USB/RAM as before.
+
+One-shot selects stock for the next power-on. On an ordinary boot with the default update state directory missing,
+`oos-update boot` skips trial processing: the start is not counted or confirmed, and persist cannot re-arm OOS.
+Mode changes, arm and confirm with standard state paths are refused.
+
+Before turning the scope off, if the image already configures SSH and `net.allow` independently of the data volume,
+connect over SSH ([network.md](network.md)) and copy `/tmp/oos-data.log` to another computer. The firewall must be
+loaded and the connection allowed. On a standard image, changing Settings in this boot cannot enable SSH: without
+`/oos`, the UI saves settings in `/tmp/oos-system.conf`, but `oos-ssh` reads the image and `/oos` configuration,
+not that temporary file. This is established from the source, not verified on a unit. If SSH is unavailable, record
+the **Data storage** warning instead. Follow
+[the SD card backup guide](sdcard-backup.md) to image the card before powering the scope on again with that card.
+Each boot runs forced preen, which can modify the filesystem.
+Keep the original card and its verified whole-card image intact, and use a separate verified clone for any repair.
+Locate the OOS data filesystem on the clone using `OOS_OOSDATA_LBA` and `OOS_OOSDATA_SECTORS` in `/etc/oos-board`.
+If you need repair guidance, [open an issue](https://github.com/dekajoule/oos/issues/new) and attach the saved log
+or include the recorded warning.
+After repairing the clone, boot it and confirm a successful mount in the log.
+
+The mount decision is host-tested with synthetic results. Writable mounting and check time after both an orderly
+shutdown and an unclean shutdown still need verification on hardware.
+
 The start-up screen goes away 2 s after a clean start (5 s with warnings); a failed start stays until a tap and names
 the stage; System > About shows the last result. After 60 s without a new status line a tap leaves the screen (hung
 mount or driver load). The power key and its dialog work over the start-up screen. The first status read happens at once.

@@ -394,6 +394,8 @@ impl Batch {
         }
         let end = (i + n).min(self.frames);
         self.next.store(end, Ordering::Relaxed);
+        let c = self.counters;
+        Counters::hand(&c.unclaimed, &c.drawing, (end - i) as u64);
         let share = if end == self.frames { lease.take() } else { lease.clone() };
         share.map(|s| (i..end, s))
     }
@@ -402,7 +404,7 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         let left = self.frames.saturating_sub(self.next.load(Ordering::Relaxed));
-        self.counters.exclude(Cause::Unclaimed, left as u64);
+        self.counters.exclude_from(&self.counters.unclaimed, Cause::Unclaimed, left as u64);
         self.live.fetch_sub(1, Ordering::Release);
     }
 }
@@ -730,7 +732,8 @@ impl Pipe {
     /// out: frame 0 of a batch, issue #5), recorded under settings stamp `stamp`, for the workers (and the helper) to
     /// claim, decoded with `decode` or, without per-frame measurements, drawn from their words with `codes`
     /// (`draw_frame_codes`). The buffer comes back through `take_buffer` when the batch is done. Frames nobody claims
-    /// are counted as dropped. Returns the batch (tests hold it to let the helper alone draw it).
+    /// are counted as dropped. Returns the batch (tests hold it to let the helper alone draw it). No acquisition thread
+    /// counted these frames: they enter its intake here, which `feed_batch` takes them from.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)] // the parts of one batch, each from a different place of the board loop
     pub fn feed_codes(
@@ -743,6 +746,8 @@ impl Pipe {
         decode: DecodeInto,
         codes: Option<CodesInto>,
     ) -> Arc<Batch> {
+        let n = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
+        Counters::add(&self.counters.intake, n.saturating_sub(first) as u64);
         self.feed_batch(raw, (fb, first, frames, stamp, 0), decode, codes)
     }
 
@@ -756,6 +761,9 @@ impl Pipe {
     ) -> Arc<Batch> {
         let frames = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
         let next = AtomicUsize::new(first.min(frames));
+        // the frames to claim leave the acquisition thread's intake (those before `first` it leaves out itself)
+        let c = self.counters;
+        Counters::hand(&c.intake, &c.unclaimed, (frames - first.min(frames)) as u64);
         self.lent.fetch_add(1, Ordering::AcqRel);
         let lease = Lease { raw: Some(raw), home: self.home.clone(), lent: self.lent.clone() };
         let b = Arc::new(Batch {
@@ -809,7 +817,7 @@ impl Pipe {
         let Some((r, lease)) = b.claim(1) else { return true };
         let (v, stamp) = self.view_now();
         match v.filter(|_| b.stamp >= stamp) {
-            None => self.counters.exclude(Cause::ObsoleteView, r.len() as u64),
+            None => self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, r.len() as u64),
             Some(v) => {
                 if h.acc.as_ref().is_some_and(|a| a.gen != v.gen) {
                     self.help_done(h);
@@ -837,10 +845,29 @@ impl Pipe {
         let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
         let mut runs = std::mem::take(&mut Mail::lock(&self.mail).avg);
         let old: u64 = runs.iter().filter(|r| Some(r.gen) != gen).map(|r| r.frames as u64).sum();
-        self.counters.exclude(Cause::ObsoleteView, old);
+        let c = self.counters;
+        c.exclude_from(&c.drawing, Cause::ObsoleteView, old);
         runs.retain(|r| Some(r.gen) == gen);
+        // the step folds the others and counts them used
+        Counters::leave(&c.drawing, runs.iter().map(|r| r.frames as u64).sum());
         runs.sort_by_key(|r| r.seq);
         runs
+    }
+
+    /// What the screen's mode does not take, left out as an obsolete view: the drawn sets (`sets`: a step that does
+    /// not merge, off the fast path or in the software Average) and the Average's runs (`runs`: a step that is not
+    /// the software Average). They stayed in flight until the mode came back, and were left out then.
+    pub fn discard(&self, sets: bool, runs: bool) {
+        let mut mb = Mail::lock(&self.mail);
+        let mut gone: Vec<Acc> = Vec::new();
+        if sets {
+            gone.extend(mb.full.take());
+            gone.extend(mb.parked.iter_mut().filter_map(Option::take));
+        }
+        let folded: u64 = if runs { std::mem::take(&mut mb.avg).iter().map(|r| r.frames as u64).sum() } else { 0 };
+        let n = folded + gone.iter().map(|a| a.frames).sum::<u64>();
+        gone.into_iter().for_each(|a| mb.keep(a));
+        self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, n);
     }
 
     fn view_now(&self) -> (Option<Arc<View>>, u64) {
@@ -905,8 +932,10 @@ impl Pipe {
             got.triggered += a.triggered;
             got.oldest = oldest(got.oldest, a.oldest);
             crate::framestats::add_folds(&mut got.folds, &a.folds);
+            // the step counts them used
+            Counters::leave(&self.counters.drawing, a.frames);
         } else {
-            self.counters.exclude(Cause::ObsoleteView, a.frames);
+            self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
         // back to the drawers, which clear it
         Mail::lock(&self.mail).keep(a);
@@ -935,7 +964,7 @@ fn take_set(mail: &Mutex<Mail>, id: usize, spare: &mut Option<Acc>, v: &View, co
     match mb.parked[id].take() {
         Some(a) if a.gen == v.gen && a.dims() == v.dims() => return a,
         Some(old) => {
-            counters.exclude(Cause::ObsoleteView, old.frames);
+            counters.exclude_from(&counters.drawing, Cause::ObsoleteView, old.frames);
             mb.keep(old);
         }
         None => {}
@@ -1070,7 +1099,7 @@ fn publish(mail: &Mutex<Mail>, mut a: Acc, counters: &Counters) -> Option<Acc> {
                         o => (a, o),
                     };
                     if let Some(old) = old {
-                        counters.exclude(Cause::ObsoleteView, old.frames);
+                        counters.exclude_from(&counters.drawing, Cause::ObsoleteView, old.frames);
                         mb.keep(old);
                     }
                     mb.full = Some(keep);
@@ -1096,7 +1125,7 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
         let Some(v) = v.filter(|_| b.stamp >= stamp) else {
             // older settings or no fast path: the frames are dropped (counted when the batch goes)
             while let Some((r, _)) = b.claim(b.frames.max(1)) {
-                b.counters.exclude(Cause::ObsoleteView, r.len() as u64);
+                b.counters.exclude_from(&b.counters.drawing, Cause::ObsoleteView, r.len() as u64);
             }
             continue;
         };
@@ -1173,13 +1202,15 @@ static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static PIPE: OnceLock<Pipe> = OnceLock::new();
 
 /// The workers on or off while the scope runs (`ENABLED`). Off: they stay, idle, and forget their view, so no frame
-/// of the old settings is merged when they come on again.
+/// of the old settings is merged when they come on again; their deposits are left out. A set a drawer hands on after
+/// that stays in flight while another source runs, until the first step with the hardware drops it (another view).
 pub fn set_enabled(on: bool) {
     crate::board::pipe::register(workers);
     let was = ENABLED.swap(on, std::sync::atomic::Ordering::Relaxed);
     if was && !on {
         if let Some(p) = PIPE.get() {
             p.set_view(None, 0, 0);
+            p.discard(true, true);
         }
     }
 }
@@ -1188,6 +1219,26 @@ pub fn set_enabled(on: bool) {
 thread_local! {
     /// tests: `pipe` is None on this thread, whatever another test's screen switched on (`keep_out`)
     static OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// tests: the pipe `pipe` gives this thread whatever the source (`own`)
+    static OWN: std::cell::Cell<Option<&'static Pipe>> = const { std::cell::Cell::new(None) };
+}
+
+/// Gives the calling thread `p` as its pipe (tests: one with counters of its own, for the screen's steps) while the
+/// guard lives; the guard puts back what was before.
+#[cfg(test)]
+pub fn own(p: &'static Pipe) -> Own {
+    Own(OWN.with(|o| o.replace(Some(p))))
+}
+
+/// The guard of `own`: the thread's pipe before it.
+#[cfg(test)]
+pub struct Own(Option<&'static Pipe>);
+
+#[cfg(test)]
+impl Drop for Own {
+    fn drop(&mut self) {
+        OWN.with(|o| o.set(self.0));
+    }
 }
 
 /// Keeps the calling thread out of the workers (tests) while the guard lives: an acquisition loop run by a test must not
@@ -1214,6 +1265,10 @@ pub fn pipe() -> Option<&'static Pipe> {
     #[cfg(test)]
     if OUT.with(|o| o.get()) {
         return None;
+    }
+    #[cfg(test)]
+    if let Some(p) = OWN.with(|o| o.get()) {
+        return Some(p);
     }
     if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return None;

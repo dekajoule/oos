@@ -271,6 +271,7 @@ fn segment_failure_keeps_completed_readings_and_the_last_shown_record() {
 fn a_failed_stop_view_allows_reconfiguration_and_run_after_recovery() {
     let _workers = crate::drawpipe::keep_out();
     let (mut l, f) = fixture();
+    let c = own_counters(&mut l);
     l.pass();
     let (s, p) = l.config.current.clone().unwrap();
     l.armed.retained = Some((s.clone(), p, 0));
@@ -284,6 +285,7 @@ fn a_failed_stop_view_allows_reconfiguration_and_run_after_recovery() {
     l.pass();
     assert!(l.config.current.is_none());
     assert!(lock(&l.out).stop_view.is_none());
+    assert_eq!(counts(c, &l)[4], 0, "a failed read again of a held record is no lost capture");
     let seq = l.n;
     let configs = l.config.configs;
     {
@@ -407,4 +409,162 @@ fn segment_failure_retires_its_generation_and_preserves_a_pending_restart() {
     }
     assert_eq!(l.segrun.as_ref().unwrap().run, 2);
     assert_eq!(lock(&l.out).seg.phase, crate::board::SegPhase::Recording);
+}
+
+/// The loop's own counters (`BatchRun::counters`), which no other test adds to.
+fn own_counters(l: &mut Loop<Port>) -> &'static crate::board::pipe::Counters {
+    l.batch.counters = Box::leak(Box::default());
+    l.batch.counters
+}
+
+/// `:SYSTem:PIPeline:COUNt?` of counters `c` and the loop's queue: acquired, used, dropped, in flight, unknown.
+fn counts(c: &crate::board::pipe::Counters, l: &Loop<Port>) -> [u64; 5] {
+    let a: Vec<u64> = c.answer(|| lock(&l.out).queued(), 0).split(',').map(|x| x.parse().unwrap()).collect();
+    [a[0], a[1], a[2], a[9], a[10]]
+}
+
+// Break it catches: a failed batch read not counted as one capture of unknown extent, counted as frames, or the count
+// keeping the loop from its recovery; the batch intake (`BatchRun::take`) leaving frames in no place.
+#[test]
+fn a_failed_capture_counts_one_unknown_and_still_recovers() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    let c = own_counters(&mut l);
+    l.pass();
+    let [acquired, used, dropped, in_flight, unknown] = counts(c, &l);
+    assert!(acquired > 0);
+    assert_eq!((acquired, used, unknown), (dropped + in_flight, 0, 0));
+    assert_eq!(c.intake.load(std::sync::atomic::Ordering::Relaxed), 0, "the batch left the thread's intake");
+    let next = f.borrow().reads + 1;
+    f.borrow_mut().stall = next;
+    l.pass();
+    assert_eq!(counts(c, &l)[4], 1, "one failed capture");
+    assert_eq!(counts(c, &l)[0], acquired, "and no frames for it");
+    assert!(l.config.current.is_none(), "recovery configures anew");
+    for _ in 0..12 {
+        l.pass();
+    }
+    assert!(counts(c, &l)[0] > acquired, "acquisition resumes after the recovery");
+    assert_eq!(counts(c, &l)[4], 1);
+}
+
+// Break it catches: frames the loop hands the deposit pipe (`BatchRun::take`, `Pipe::feed`) or its queue counted in
+// no place or in two, read with the production answer. With no worker thread holding it, the fed batch ends at once,
+// its frames unclaimed.
+#[test]
+fn a_batch_fed_through_the_loop_balances_at_each_cut() {
+    use crate::board::pipe::Cause;
+    let (mut l, _) = fixture();
+    let c = own_counters(&mut l);
+    let pipe: &'static crate::drawpipe::Pipe = Box::leak(Box::new(crate::drawpipe::Pipe::start(0, false, c)));
+    pipe.set_view(Some(&crate::model::Model::default()), 970, 448);
+    let _workers = crate::board::pipe::stand_in(pipe);
+    l.pass();
+    let [acquired, used, dropped, in_flight, _] = counts(c, &l);
+    let causes = c.by_cause().0;
+    assert!(causes[Cause::Unclaimed as usize] > 0, "the loop fed the pipe: {:?}", causes);
+    assert_eq!((acquired, used, in_flight), (dropped + 1, 0, 1), "the newest frame queued");
+    // the screen's step takes the queued frame
+    let queued = {
+        let mut g = lock(&l.out);
+        let stamp = g.stamp;
+        g.pop_current(stamp, c).is_some() as u64
+    };
+    crate::board::pipe::Counters::add(&c.used, queued);
+    let [acquired, used, dropped, in_flight, _] = counts(c, &l);
+    assert_eq!((in_flight, acquired), (0, used + dropped));
+}
+
+// Break it catches: the failed display read of a segment already read back (`seg_step`'s `shown`) counted as a lost
+// capture, or keeping the loop from its recovery.
+#[test]
+fn a_failed_display_read_of_a_segment_is_no_lost_capture() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    let c = own_counters(&mut l);
+    {
+        let mut g = lock(&l.out);
+        g.want.as_mut().unwrap().segments = Some(seq::Segments { n: 4, interval: 0.0 });
+        (g.seg.running, g.seg.run) = (true, 1);
+    }
+    for _ in 0..40 {
+        l.pass();
+        if lock(&l.out).seg.phase == crate::board::SegPhase::Done {
+            break;
+        }
+    }
+    assert_eq!(lock(&l.out).seg.phase, crate::board::SegPhase::Done, "segments are read back");
+    lock(&l.out).seg.want = Some(1);
+    let next = f.borrow().reads + 1;
+    f.borrow_mut().stall = next;
+    l.pass();
+    assert_eq!(f.borrow().reads, next, "the display read failed");
+    assert!(lock(&l.out).seg.shown.is_none());
+    assert_eq!(counts(c, &l)[4], 0, "a read again of a segment is no lost capture");
+    assert!(l.config.current.is_none(), "recovery configures anew");
+    for _ in 0..12 {
+        l.pass();
+    }
+    assert!(l.config.current.is_some(), "the loop recovers");
+    assert_eq!(counts(c, &l)[4], 0);
+}
+
+/// Workers that grant two frames a batch and give no buffer back: the loop runs out of them (`Cause::NoBuffer`).
+/// What they take ends unclaimed, as a pipe's batch that nobody draws.
+struct Hoard(&'static crate::board::pipe::Counters);
+
+impl crate::board::pipe::Workers for Hoard {
+    fn accepting(&self) -> bool {
+        true
+    }
+    fn grant(&self, cap: u32) -> u32 {
+        cap.min(2)
+    }
+    fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+    fn feed(&self, f: crate::board::pipe::Feed) {
+        let (c, n) = (self.0, f.frames.saturating_sub(f.first) as u64);
+        crate::board::pipe::Counters::hand(&c.intake, &c.unclaimed, n);
+        c.exclude_from(&c.unclaimed, crate::board::pipe::Cause::Unclaimed, n);
+    }
+    fn help(&self, _: &mut crate::board::pipe::Helper) -> bool {
+        false
+    }
+    fn help_done(&self, _: &mut crate::board::pipe::Helper) {}
+}
+
+// Break it catches: a batch of two whose newest frame is off the trigger point while the workers hold every buffer
+// counted twice or not at all on its way through `BatchRun::take` (frame 0 for want of a buffer, frame 1 filtered):
+// the intake does not return to zero, or the balance fails.
+#[test]
+fn no_buffer_and_a_filtered_newest_frame_leave_the_intake_once() {
+    use crate::board::pipe::Cause;
+    let (mut l, _) = fixture();
+    // 1 M points of one channel: two frames fill a read (`plan::batch_plan`)
+    let m = crate::model::Model {
+        mdepth: crate::model::mdepths().iter().position(|d| d.1 == 1_000_000).unwrap(),
+        ..Default::default()
+    };
+    lock(&l.out).want = Some(settings(&m, false));
+    let c = own_counters(&mut l);
+    let _workers = crate::board::pipe::stand_in(Box::leak(Box::new(Hoard(c))));
+    let mut causes = c.by_cause().0;
+    for _ in 0..12 {
+        let (before, queued) = (counts(c, &l)[0], lock(&l.out).queued());
+        l.pass();
+        let [acquired, used, dropped, in_flight, _] = counts(c, &l);
+        assert_eq!((c.intake.load(std::sync::atomic::Ordering::Relaxed), used), (0, 0));
+        assert_eq!(acquired, dropped + in_flight, "{:?}", c.by_cause());
+        let now = c.by_cause().0;
+        if now[Cause::NoBuffer as usize] > causes[Cause::NoBuffer as usize] {
+            let d = |k: Cause| now[k as usize] - causes[k as usize];
+            let read = acquired - before;
+            assert_eq!((read, d(Cause::NoBuffer), d(Cause::Filtered)), (2, 1, 1), "{:?} -> {:?}", causes, now);
+            assert_eq!(lock(&l.out).queued(), queued, "the newest frame is not queued");
+            return;
+        }
+        causes = now;
+    }
+    panic!("the workers' buffers never ran out: {:?}", c.by_cause());
 }

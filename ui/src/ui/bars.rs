@@ -728,6 +728,11 @@ impl Ui {
             Slope::Fall => m |= 1 << 15,
             Slope::Either => m |= (1 << 14) | (1 << 15),
         }
+        // the arrows of the multipurpose knobs show what they move with the cursors on (`cursor_knob`): left/right
+        // for vertical cursors, up/down for horizontal ones
+        if let Some(horizontal) = self.cursor_knobs_move_horizontal() {
+            m |= if horizontal { (1 << 12) | (1 << 17) } else { (1 << 13) | (1 << 16) };
+        }
         m
     }
 }

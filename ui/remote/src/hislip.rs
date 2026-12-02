@@ -497,11 +497,18 @@ impl<P: crate::Program> Server<P> {
                 self.conns[i].closing = true;
             }
             if closed {
-                if self.conns[i].peer.role == Role::Sync {
-                    let id = self.conns[i].peer.session;
-                    self.live.retain(|l| l.id != id);
+                let peer = self.conns.remove(i).peer;
+                if peer.role == Role::Sync {
+                    self.live.retain(|l| l.id != peer.session);
+                    for sibling in (0..self.conns.len()).rev() {
+                        let other = &self.conns[sibling].peer;
+                        if other.role == Role::Async && other.session == peer.session {
+                            self.conns.remove(sibling);
+                            // An earlier sibling shifts the next unpolled connection left.
+                            i -= usize::from(sibling < i);
+                        }
+                    }
                 }
-                self.conns.remove(i);
             } else {
                 i += 1;
             }
@@ -669,6 +676,146 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         t.join().unwrap();
+    }
+
+    fn loopback() -> (Server<crate::Line>, std::net::SocketAddr) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server = Server::closed();
+        server.l = Some(listener);
+        (server, addr)
+    }
+
+    fn wait_for<T>(what: &str, mut step: impl FnMut() -> Option<T>) -> T {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(result) = step() {
+                return result;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    fn receive(stream: &TcpStream, bytes: &mut Vec<u8>) -> bool {
+        let mut chunk = [0; 8192];
+        match oos_system::net::read_now(stream, &mut chunk) {
+            Ok(0) => true,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                false
+            }
+            Err(e) if oos_system::net::later(&e) => false,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn exchange(server: &mut Server<crate::Line>, client: &mut TcpStream, frame: Vec<u8>, reply_type: u8) -> Message {
+        client.write_all(&frame).unwrap();
+        let mut bytes = Vec::new();
+        let reply = wait_for("HiSLIP reply", || {
+            server.poll(&mut exec_idn);
+            assert!(!receive(client, &mut bytes), "connection closed before its reply");
+            take_message(&mut bytes).unwrap()
+        });
+        assert_eq!(reply.typ, reply_type);
+        reply
+    }
+
+    fn initialize(server: &mut Server<crate::Line>, sync: &mut TcpStream) -> u16 {
+        let request = encode(INITIALIZE, 0, u32::from(VERSION) << 16, b"hislip0");
+        exchange(server, sync, request, INITIALIZE_RESPONSE).param as u16
+    }
+
+    fn initialize_async(server: &mut Server<crate::Line>, asynchronous: &mut TcpStream, id: u16) {
+        let request = encode(ASYNC_INITIALIZE, 0, u32::from(id), b"");
+        exchange(server, asynchronous, request, ASYNC_INITIALIZE_RESPONSE);
+    }
+
+    #[test]
+    fn sync_close_reclaims_its_async_slot_after_the_reply_drains() {
+        let (mut h, addr) = loopback();
+        // Accept this async socket before the sync socket so removing it also moves the poll cursor.
+        let mut asynchronous = TcpStream::connect(addr).unwrap();
+        let mut other_sync = TcpStream::connect(addr).unwrap();
+        let other_id = initialize(&mut h, &mut other_sync);
+        let mut sync = TcpStream::connect(addr).unwrap();
+        let id = initialize(&mut h, &mut sync);
+        initialize_async(&mut h, &mut asynchronous, id);
+        let mut other_async = TcpStream::connect(addr).unwrap();
+        initialize_async(&mut h, &mut other_async, other_id);
+        assert_eq!(h.conns.len(), 4);
+
+        let conn = h.conns.iter_mut().find(|c| c.peer.role == Role::Sync && c.peer.session == id).unwrap();
+        let timeout = Duration::from_secs(120);
+        conn.out = oos_system::net::Outbox::with(oos_system::net::Limits { stall: timeout, total: timeout });
+        let payload = vec![b'x'; 2 * MAX_PAYLOAD];
+        let mut calls = 0;
+        let mut exec = |command: &str| {
+            assert_eq!(command, "*IDN?");
+            calls += 1;
+            payload.clone()
+        };
+        sync.write_all(&encode(DATA_END, 0, 7, b"*IDN?\n")).unwrap();
+        wait_for("queued sync reply", || {
+            h.poll(&mut exec);
+            h.conns.iter().any(|c| c.peer.session == id && !c.out.is_empty()).then_some(())
+        });
+        sync.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut bytes = Vec::new();
+        wait_for("sync close", || {
+            h.poll(&mut exec);
+            receive(&sync, &mut bytes);
+            if h.live.iter().any(|l| l.id == id) {
+                assert!(h.conns.iter().any(|c| c.peer.role == Role::Async && c.peer.session == id));
+                None
+            } else {
+                Some(())
+            }
+        });
+        assert_eq!(h.conns.len(), 2, "both connection slots must be reclaimed in the poll that removes the session");
+        assert!(h.conns.iter().all(|c| c.peer.session == other_id));
+        assert_eq!(h.live.len(), 1);
+        let mut async_bytes = Vec::new();
+        wait_for("paired async EOF", || receive(&asynchronous, &mut async_bytes).then_some(()));
+        assert!(async_bytes.is_empty());
+
+        wait_for("sync EOF", || receive(&sync, &mut bytes).then_some(()));
+        for part in payload.chunks(MAX_PAYLOAD) {
+            let frame = take_message(&mut bytes).unwrap().unwrap();
+            assert_eq!((frame.typ, frame.param, frame.data.as_slice()), (DATA, 7, part));
+        }
+        let end = take_message(&mut bytes).unwrap().unwrap();
+        assert_eq!((end.typ, end.param, end.data.as_slice()), (DATA_END, 7, &b"\n"[..]));
+        assert!(bytes.is_empty());
+        assert_eq!(calls, 1);
+        exchange(&mut h, &mut other_async, encode(ASYNC_STATUS_QUERY, 0, 0, b""), ASYNC_STATUS_RESPONSE);
+    }
+
+    #[test]
+    fn async_first_close_leaves_the_sync_session_usable() {
+        let (mut h, addr) = loopback();
+        let mut sync = TcpStream::connect(addr).unwrap();
+        let id = initialize(&mut h, &mut sync);
+        let mut asynchronous = TcpStream::connect(addr).unwrap();
+        initialize_async(&mut h, &mut asynchronous, id);
+        asynchronous.shutdown(std::net::Shutdown::Both).unwrap();
+        wait_for("async close", || {
+            h.poll(&mut exec_idn);
+            (h.conns.len() == 1).then_some(())
+        });
+        assert_eq!(h.live.len(), 1);
+        assert_eq!(h.live[0].id, id);
+        let data = exchange(&mut h, &mut sync, encode(DATA_END, 0, 7, b"*IDN?\n"), DATA_END);
+        assert_eq!((data.param, data.data.as_slice()), (7, &b"OOS,unit\n"[..]));
+        sync.shutdown(std::net::Shutdown::Write).unwrap();
+        wait_for("sync close after async close", || {
+            h.poll(&mut exec_idn);
+            h.live.is_empty().then_some(())
+        });
+        assert!(h.conns.is_empty());
     }
 
     fn read_one(c: &mut TcpStream, buf: &mut Vec<u8>) -> Message {

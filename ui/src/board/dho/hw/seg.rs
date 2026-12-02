@@ -57,13 +57,14 @@ pub(super) fn seg_abort<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal:
 /// One step of the hardware segmented recording: start on a new `HwSeg::run`, poll the progress every 10 ms (no
 /// transfer), then stop and read back one batch per step (stamps by single-frame plays, frames into the queue), then
 /// play single segments on request; with the settings `s` configured as `p`, the batch part's buffer `dma` and the
-/// loop's handles `io`.
+/// loop's handles `io`. `shown` is set when the step reads a single segment for the display, which acquires nothing.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
     run: &mut Option<SegRun>,
     (s, p): (&Settings, &hz::Params),
     dma: &mut oos_hal::dho::bus::DmaBuf,
     io: Io<'_, B, R, C>,
+    shown: &mut bool,
 ) -> Result<bool, oos_hal::dho::seq::Error> {
     use crate::board::SegPhase;
     use oos_hal::dho::seg;
@@ -164,9 +165,10 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
                 .collect();
         }
         r.next += cnt;
-        // each segment read back is an acquisition (ADR 0088 decision 7)
-        crate::board::pipe::Counters::add(&crate::board::pipe::counters().acquired, frames.len() as u64);
         let mut g = lock(out);
+        // each segment read back is an acquisition (ADR 0088 decision 7), counted under the lock of the queue it goes
+        // to: a reader of the frames in flight finds it there
+        crate::board::pipe::Counters::add(&crate::board::pipe::counters().acquired, frames.len() as u64);
         g.seg.read = r.next;
         if let Some(f) = frames.last() {
             g.frame = f.clone();
@@ -181,6 +183,8 @@ pub(super) fn seg_step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::
     match want {
         Some(k) if k < r.count => {
             lock(out).seg.want = None;
+            // a segment read back before, read again for the display (`step_segments`)
+            *shown = true;
             let one = oos_hal::dho::seg::read_settings(&rs, 1);
             seg::read(state, &one, p, bar, c2h, dma, clock, k, 1)?;
             *n += 1;

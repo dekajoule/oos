@@ -36,12 +36,8 @@ impl Scpi {
         }
         // the frame counters of the pipeline, the dropped ones by cause (ADR 0088), experimental
         if nodes.len() == 3 && kw(nodes[1], "PIPeline") && kw(nodes[2], "COUNt") && query {
-            let c = crate::board::pipe::counters();
-            let (acquired, used, _) = c.read();
-            // the dropped total of this reply is the sum of the causes it reads, so the two always agree
-            let (named, dropped) = c.by_cause();
-            let causes: Vec<String> = named.iter().map(u64::to_string).collect();
-            return t(&format!("{},{},{},{}", acquired, used, dropped, causes.join(",")));
+            // acquired first, the places in flight next, used and dropped last (`Counters::in_flight`)
+            return t(&crate::board::pipe::counters().answer(|| ui.src.hw_queued(), ui.held_candidate()));
         }
         // test access: any key of a setup file on the live settings (`:SYST:SET ch1.bw = 20M`), its value, the state
         if nodes.len() == 2 {

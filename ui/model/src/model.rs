@@ -374,7 +374,7 @@ pub struct Model {
     pub math: MathOp,
     pub math_a: usize,
     pub math_b: usize,
-    pub math_scale: usize, // index into math::math_scales() (waveform) or FFT_DB (FFT)
+    pub math_scale: usize, // index into math::math_scales() (waveform, FFT in Vrms) or FFT_DB (FFT in dBV)
     /// corner frequency of the math low-/high-pass (Hz)
     pub math_fc: f32,
     /// Linear: A x + B
@@ -390,6 +390,10 @@ pub struct Model {
     /// the selected math channel's FFT centre and span (Hz, `MathCh::center` and `span`)
     pub fft_center: f64,
     pub fft_span: f64,
+    /// the selected math channel's FFT unit is Vrms, not dBV (`MathCh::vrms`)
+    pub fft_vrms: bool,
+    /// the selected math channel's `MathCh::unit_fit`
+    pub fft_unit_fit: bool,
     /// bandwidth of the math band-pass/band-stop (Hz)
     pub math_bw: f32,
     /// the math channel the fields above edit (0..NMATH); the others are kept in `maths`
