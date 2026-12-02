@@ -66,8 +66,9 @@ Tap the network box at the top right: it shows the addresses of Ethernet and WLA
 
 **From 0.1.12 the scope has a name:** `http://dho924s-123456.local:8080` (model and serial number) reaches it on any computer that speaks mDNS (macOS, Linux with Avahi, Windows 10 and later), also when it only has a link-local address on a cable straight to the computer. Computers that browse find the web remote, SCPI and VXI-11 (DNS-SD). **System > Network > Remote services** switches mDNS off and changes the Name, which is also the host name the scope sends to DHCP, so a router lists it. When another device has the name already, the scope takes `<name>-2`.
 
-The Name picker marks the chosen name, including the default when no custom name is set, even if the label
-is shortened or mDNS announces a different name.
+The Name picker marks the chosen name, including the default when no custom name is set, even if the picker
+label is shortened. With mDNS on, the Name row adds `.local` and shows the announced name after a conflict
+(for example, `<name>-2.local`). The choice in the picker stays the same.
 
 The scope takes an address by DHCP. Without a DHCP answer it takes a link-local address, 169.254.x.y (from 0.1.9; before, 192.168.177.64), and without a cable none at all. **System > Network** shows the speed of the link. From 0.1.6, a link that comes up at 10 Mbit/s gets one more negotiation by itself (**10 Mbit retry**, on by default). If your scope still ends at 10 Mbit/s after a cold start, please report it with `/tmp/oos-ui.log`.
 

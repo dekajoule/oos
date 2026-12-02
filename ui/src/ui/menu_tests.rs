@@ -142,28 +142,34 @@ fn pickers_open_and_set_the_value() {
     assert!(!ui.menu_open && ui.pick.is_none());
 }
 
+type PickerColors = (u32, u32);
+
+pub(super) const APPLIED: PickerColors = (super::ACCENT, super::ACCENT);
+pub(super) const FOCUSED: PickerColors = (super::BTN, super::ACCENT);
+pub(super) const IDLE: PickerColors = (super::BTN, super::BTN_BORDER);
+
+pub(super) fn picker_colors(ui: &super::Ui) -> Vec<PickerColors> {
+    let mut cv = super::Canvas::new(ui.scr.w, ui.scr.h);
+    ui.draw_menu(&mut cv);
+    ui.dlg_layout()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| {
+            let r = row.ctrl;
+            let at = |dy| cv.px[((r.y + dy) * cv.w + r.x + 8) as usize];
+            (at(8), at(0)) // fill and border, clear of the label
+        })
+        .collect()
+}
+
 #[test]
-fn allowed_menu_marks_the_full_saved_value_independently_of_focus() {
+fn allowed_picker_marks_the_full_saved_value_independently_of_focus() {
     use super::*;
     let open = |ui: &mut Ui| {
         tap_center(Ui::value_parts(row_of(ui, Item::RemAllow).ctrl).1, ui);
         assert_eq!(ui.menu, MenuId::Pick);
     };
-    let colors = |ui: &Ui| {
-        let mut cv = Canvas::new(ui.scr.w, ui.scr.h);
-        ui.draw_menu(&mut cv);
-        ui.dlg_layout()
-            .unwrap()
-            .rows
-            .iter()
-            .map(|row| {
-                let r = row.ctrl;
-                let at = |dy| cv.px[((r.y + dy) * cv.w + r.x + 8) as usize];
-                (at(8), at(0)) // fill and border, clear of the label
-            })
-            .collect::<Vec<_>>()
-    };
-    let (applied, focused, idle) = ((ACCENT, ACCENT), (BTN, ACCENT), (BTN, BTN_BORDER));
     let lan = crate::netacl::lans(&[("192.0.2.1".parse().unwrap(), "255.255.255.0".parse().unwrap())]);
     // Inject IPv6 options for the collision. Production LAN discovery supplies IPv4 prefixes.
     for (saved, lans, same_label) in [
@@ -176,7 +182,7 @@ fn allowed_menu_marks_the_full_saved_value_independently_of_focus() {
         ui.open_menu(MenuId::Remote);
         ui.sys.set_net_allow(Some(""));
         open(&mut ui);
-        assert_eq!(colors(&ui), [focused, idle], "empty saved list");
+        assert_eq!(picker_colors(&ui), [FOCUSED, IDLE], "empty saved list");
         tap_back(&mut ui);
 
         ui.sys.set_net_allow(Some(saved));
@@ -184,27 +190,27 @@ fn allowed_menu_marks_the_full_saved_value_independently_of_focus() {
         let options = ui.options(Item::RemAllow);
         assert_ne!(options[0], saved, "saved label is shortened");
         assert_eq!(options[0] == options[1], same_label);
-        assert_eq!(colors(&ui), [applied, idle, idle], "saved list {saved}");
+        assert_eq!(picker_colors(&ui), [APPLIED, IDLE, IDLE], "saved list {saved}");
         ui.key(key::MULTI1_CW);
-        assert_eq!(colors(&ui), [applied, focused, idle]);
+        assert_eq!(picker_colors(&ui), [APPLIED, FOCUSED, IDLE]);
         tap_back(&mut ui);
         assert_eq!(ui.sys.net_allow(), saved);
         open(&mut ui);
         assert_eq!(ui.focus, 0);
-        assert_eq!(colors(&ui), [applied, idle, idle]);
+        assert_eq!(picker_colors(&ui), [APPLIED, IDLE, IDLE]);
 
         tap_center(row_of(&ui, Item::PickOpt(2)).ctrl, &mut ui);
         assert_eq!(ui.wlan.osk.as_ref().unwrap().text, saved);
         assert!(ui.osk_hid_key(crate::hid::KEY_ESC, false));
         assert_eq!(ui.sys.net_allow(), saved);
         open(&mut ui);
-        assert_eq!(colors(&ui), [applied, idle, idle]);
+        assert_eq!(picker_colors(&ui), [APPLIED, IDLE, IDLE]);
 
         ui.key(key::MULTI1_CW);
         ui.key(key::MULTI1_CW + 2);
         assert_eq!(ui.sys.net_allow(), offered);
         open(&mut ui);
-        assert_eq!(colors(&ui), [applied, idle]);
+        assert_eq!(picker_colors(&ui), [APPLIED, IDLE]);
     }
 }
 

@@ -566,64 +566,53 @@ mod tests {
 
     #[test]
     fn name_picker_marks_the_committed_value_independently_of_focus() {
-        let mut u = crate::ui::testkit::demo_ui();
-        let dir = crate::ui::testkit::Scratch::new("ui-name");
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("system.conf");
-        u.sys_path = Some(path.clone());
-        let default = u.net_name();
-        let colors = |u: &Ui| {
-            let mut cv = Canvas::new(u.scr.w, u.scr.h);
-            u.draw_menu(&mut cv);
-            u.dlg_layout()
-                .unwrap()
-                .rows
-                .iter()
-                .map(|row| {
-                    let r = row.ctrl;
-                    let at = |dy| cv.px[((r.y + dy) * cv.w + r.x + 8) as usize];
-                    (at(8), at(0)) // fill and border, clear of the label
-                })
-                .collect::<Vec<_>>()
-        };
-        let (applied, focused, idle) = ((ACCENT, ACCENT), (BTN, ACCENT), (BTN, BTN_BORDER));
-        assert!(u.sys.remote_mdns);
-        assert!(u.sys.net_name.is_empty());
-        u.open_menu(MenuId::Remote);
-        u.open_picker(Item::RemName);
-        assert_eq!(colors(&u), [applied, idle], "default with mDNS on");
-        u.close_picker();
+        use super::super::menu_tests::{picker_colors, APPLIED, FOCUSED, IDLE};
 
-        u.sys.net_name = "demo-scope".into();
-        u.open_picker(Item::RemName);
-        assert_eq!(u.focus, 0);
-        assert_eq!(colors(&u), [focused, applied, idle], "custom with mDNS on");
-        u.close_picker();
+        for mdns_on in [false, true] {
+            let mut u = crate::ui::testkit::demo_ui();
+            let dir = crate::ui::testkit::Scratch::new("ui-name");
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("system.conf");
+            u.sys_path = Some(path.clone());
+            let default = u.net_name();
+            u.sys.remote_mdns = mdns_on;
+            assert!(u.sys.net_name.is_empty());
+            u.open_menu(MenuId::Remote);
+            u.open_picker(Item::RemName);
+            assert_eq!(picker_colors(&u), [APPLIED, IDLE], "default with mDNS on={mdns_on}");
+            u.close_picker();
 
-        let custom = "a-long-synthetic-scope-name";
-        u.sys.net_name = custom.into();
-        u.open_picker(Item::RemName);
-        assert_eq!(u.options(Item::RemName)[1], "a-long-synthetic-…");
-        assert_eq!(colors(&u), [focused, applied, idle], "shortened custom name");
-        u.key(key::MULTI1_CW);
-        u.key(key::MULTI1_CW);
-        assert_eq!(u.focus, 2);
-        assert_eq!(colors(&u), [idle, applied, focused]);
-        u.activate(Item::PickOpt(2));
-        assert_eq!(u.wlan.osk.as_ref().unwrap().text, custom);
-        assert!(u.osk_hid_key(crate::hid::KEY_ESC, false));
-        assert_eq!(u.menu, MenuId::Remote);
-        u.open_picker(Item::RemName);
-        assert_eq!(colors(&u), [focused, applied, idle]);
-        u.activate(Item::PickOpt(1));
-        assert_eq!(u.sys.net_name, custom);
-        assert!(!path.exists(), "focus, Other and the current custom choice leave the file alone");
-        u.open_picker(Item::RemName);
-        u.activate(Item::PickOpt(0));
-        assert_eq!(u.sys.net_name, default);
-        assert_eq!(crate::sysconf::SysConf::load(&path).net_name, default);
-        u.open_picker(Item::RemName);
-        assert_eq!(colors(&u), [applied, idle], "explicitly saved default");
+            u.sys.net_name = "demo-scope".into();
+            u.open_picker(Item::RemName);
+            let default_mark = if mdns_on { FOCUSED } else { IDLE };
+            assert_eq!(picker_colors(&u), [default_mark, APPLIED, IDLE], "short custom with mDNS on={mdns_on}");
+            u.close_picker();
+
+            let custom = "a-long-synthetic-scope-name";
+            u.sys.net_name = custom.into();
+            u.open_picker(Item::RemName);
+            assert_eq!(u.options(Item::RemName)[1], "a-long-synthetic-…");
+            assert_eq!(picker_colors(&u), [FOCUSED, APPLIED, IDLE], "shortened custom with mDNS on={mdns_on}");
+            u.key(key::MULTI1_CW);
+            u.key(key::MULTI1_CW);
+            assert_eq!(u.focus, 2);
+            assert_eq!(picker_colors(&u), [IDLE, APPLIED, FOCUSED]);
+            u.activate(Item::PickOpt(2));
+            assert_eq!(u.wlan.osk.as_ref().unwrap().text, custom);
+            assert!(u.osk_hid_key(crate::hid::KEY_ESC, false));
+            assert_eq!(u.menu, MenuId::Remote);
+            u.open_picker(Item::RemName);
+            assert_eq!(picker_colors(&u), [FOCUSED, APPLIED, IDLE]);
+            u.activate(Item::PickOpt(1));
+            assert_eq!(u.sys.net_name, custom);
+            assert!(!path.exists(), "focus, Other and the current custom choice leave the file alone");
+            u.open_picker(Item::RemName);
+            u.activate(Item::PickOpt(0));
+            assert_eq!(u.sys.net_name, default);
+            assert_eq!(crate::sysconf::SysConf::load(&path).net_name, default);
+            u.open_picker(Item::RemName);
+            assert_eq!(picker_colors(&u), [APPLIED, IDLE], "explicitly saved default");
+        }
     }
 
     #[test]
