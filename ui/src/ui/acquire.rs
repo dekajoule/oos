@@ -281,6 +281,8 @@ struct StepTake {
     /// of `got`, the frames folded into the Average and not drawn (`step_average_frames`): they count as acquired, not
     /// in the picture's grading
     folded: usize,
+    /// of `folded`, the frames that are also in `reread`
+    folded_reread: usize,
     ta: f32,
     td: f32,
     renew: Renew,
@@ -290,6 +292,17 @@ struct StepTake {
     late: bool,
     /// nanoseconds from feeding the oldest batch the step merged to the merge (`Merged::oldest`)
     latency: Option<u64>,
+}
+
+impl StepTake {
+    /// What the step's picture shows (`stages::Picture::of`): `fresh` when a newly acquired frame was drawn, not only
+    /// folded into the Average or read again; `late` when the workers still held a batch, or when newly acquired
+    /// frames were only folded and wait for the next record to show in the picture.
+    fn picture(&self) -> (bool, bool) {
+        let drawn = self.got - self.folded;
+        let fresh = drawn > self.reread - self.folded_reread;
+        (fresh, self.late || (!fresh && self.folded > self.folded_reread))
+    }
 }
 
 impl Ui {
@@ -581,6 +594,7 @@ impl Ui {
             got: 0,
             reread: 0,
             folded: 0,
+            folded_reread: 0,
             ta: 0.0,
             td: 0.0,
             renew,
@@ -610,7 +624,8 @@ impl Ui {
         }
         self.step_rates(&take, dt_wall, persist);
         self.step_measure(&mut take);
-        (take.got > take.reread, take.late, take.latency)
+        let (fresh, late) = take.picture();
+        (fresh, late, take.latency)
     }
 
     /// A new time base, delay, zoom, vertical scale, offset or channel while running and no record came: the held
@@ -707,7 +722,8 @@ impl Ui {
         // the deposit workers fold the other frames of the batches in runs (`drawpipe::average`)
         let runs = crate::drawpipe::pipe().map(|p| self.average_runs(p)).unwrap_or_default();
         let n = frames.len() + runs.iter().map(|r| r.frames).sum::<usize>();
-        take.reread += frames.iter().filter(|f| f.reread).count();
+        let rereads = frames.iter().filter(|f| f.reread).count();
+        (take.reread, take.folded_reread) = (take.reread + rereads, take.folded_reread + rereads);
         if n > 0 && self.fold_average(frames, runs, fast_helpers()) > 0 {
             self.m.status = TrigStatus::Triggered;
         }
@@ -1652,6 +1668,7 @@ mod rate_tests {
                 got: 1,
                 reread: 0,
                 folded: 0,
+                folded_reread: 0,
                 ta: 0.0,
                 td: 0.0,
                 renew: Renew::Keep,
@@ -1663,6 +1680,34 @@ mod rate_tests {
             ui.step_rates(&take, 0.02, 1.0);
             assert!((ui.seen.rec_iv - 0.37).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn only_a_drawn_new_frame_makes_a_step_new() {
+        let take = |got, reread, folded, folded_reread, late| StepTake {
+            got,
+            reread,
+            folded,
+            folded_reread,
+            ta: 0.0,
+            td: 0.0,
+            renew: Renew::Keep,
+            deep_raw: false,
+            raw_rec: None,
+            late,
+            latency: None,
+        };
+        // a drawn new frame; one read again only; nothing
+        assert_eq!(take(1, 0, 0, 0, false).picture(), (true, false));
+        assert_eq!(take(1, 1, 0, 0, false).picture(), (false, false));
+        assert_eq!(take(0, 0, 0, 0, true).picture(), (false, true));
+        // Average: frames only folded wait for the next record (late); with the newest record drawn the step is new
+        assert_eq!(take(5, 0, 5, 0, false).picture(), (false, true));
+        assert_eq!(take(6, 0, 5, 0, false).picture(), (true, false));
+        // a re-read frame folded is neither new nor waiting; one drawn next to it does not make it new either
+        assert_eq!(take(1, 1, 1, 1, false).picture(), (false, false));
+        assert_eq!(take(2, 2, 1, 1, false).picture(), (false, false));
+        assert_eq!(take(3, 1, 1, 1, false).picture(), (true, false));
     }
 
     #[test]
@@ -1678,6 +1723,7 @@ mod rate_tests {
             got: 0,
             reread: 0,
             folded: 0,
+            folded_reread: 0,
             ta: 0.0,
             td: 0.0,
             renew: Renew::Keep,

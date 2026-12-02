@@ -180,10 +180,12 @@ fn answer_of(wall: &[Tail], cpu: &[Tail]) -> String {
 /// the two kinds of kept picture are disjoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picture {
-    /// at least one newly acquired frame went into the picture (a frame STOP reads again does not count)
+    /// at least one newly acquired frame was drawn into the picture (not one STOP reads again or one only folded into
+    /// the software Average)
     New,
-    /// kept, late: no new frame, while the deposit workers held a batch, fed before the step's merge, that they had
-    /// not drawn and handed on yet
+    /// kept, late: no new frame drawn, while the deposit workers held a batch, fed before the step's merge, that they
+    /// had not drawn and handed on yet; or while newly acquired frames were only folded into the software Average and
+    /// wait for the next record to show
     Late,
     /// kept, no batch: no new frame and none waiting to be drawn; so is every step while stopped, and one whose
     /// records the zone or protocol trigger refused
