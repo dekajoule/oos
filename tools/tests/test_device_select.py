@@ -45,6 +45,11 @@ class Selection(unittest.TestCase):
         self.assertNotIn("web_pages_and_downloads", c)
         self.assertLess(len(c), len(NAMES) // 3)
 
+    def test_a_mask_change_runs_the_hardware_mask_test(self):
+        for p in ("hal/src/dho/mask.rs", "ui/src/board/dho/hw/units.rs", "ui/src/ui/hwmask.rs", "dsp/src/mask.rs"):
+            self.assertIn("hardware_mask_agrees_with_the_software_mask", chosen(p), p)
+        self.assertNotIn("hardware_mask_agrees_with_the_software_mask", chosen("hal/src/dho/roll.rs"))
+
     def test_the_image_the_update_and_the_test_itself_run_everything(self):
         for p in ("rootfs/etc/init.d/rcS", "hal/src/update/hash.rs", "ui/Cargo.toml", "tools/device-test.py"):
             self.assertEqual(chosen(p), set(NAMES), p)

@@ -182,6 +182,10 @@ after every step. The mask is in volts, so an offset change moves mask and trace
 
 Record the results here.
 
+Step 2 at 10k points runs without anybody at the scope: `tools/device-test.py --only mask` (the generator on CH1, a
+square of 1 kHz, 2 Vpp) makes the mask at 20, 100 and 200 µs/div and 1 ms/div and compares the unit's fail count with
+the software test's on the clean signal and with the delay half a division off. It skips itself where `mask.hw` is off.
+
 ## On the DHO924S (2026-11-16)
 
 `mask.hw = on`, default `mask.map`. The probe compensation output (1 kHz square, 0 to 3 V) on CH2, 1 V/div, edge
