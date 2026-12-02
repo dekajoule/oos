@@ -61,8 +61,9 @@ impl Cause {
 pub struct Counters {
     pub acquired: AtomicU64,
     pub used: AtomicU64,
-    /// every frame left out, named or not (`:SYSTem:STATe?` keeps it as it is, ADR 0088 decision 8)
-    pub dropped: AtomicU64,
+    /// every frame left out (`:SYSTem:STATe?` keeps it as it is, ADR 0088 decision 8). Private: a frame is left out
+    /// only through `exclude`, under its cause
+    dropped: AtomicU64,
     /// the frames of `dropped` by cause, in the order of `Cause::ALL`
     pub causes: [AtomicU64; Cause::ALL.len()],
     /// frames whose cheap measurements went into the statistics (framestats.rs)
@@ -86,11 +87,11 @@ impl Counters {
         Counters::add(&self.dropped, n);
         Counters::add(&self.causes[cause as usize], n);
     }
-    /// The dropped frames by cause (`Cause::ALL`'s order), and those dropped without one.
+    /// The dropped frames by cause (`Cause::ALL`'s order), each bucket read once, and their sum: one consistent
+    /// reply, whatever a producer adds meanwhile (`dropped` itself may already hold a frame whose bucket does not yet).
     pub fn by_cause(&self) -> ([u64; Cause::ALL.len()], u64) {
         let named: [u64; Cause::ALL.len()] = std::array::from_fn(|i| self.causes[i].load(Ordering::Relaxed));
-        let unnamed = self.dropped.load(Ordering::Relaxed).saturating_sub(named.iter().sum());
-        (named, unnamed)
+        (named, named.iter().sum())
     }
     /// (acquired, used, dropped)
     pub fn read(&self) -> (u64, u64, u64) {
@@ -199,12 +200,18 @@ mod cause_tests {
     use super::*;
 
     #[test]
-    fn a_drop_without_a_cause_shows_as_unnamed() {
+    fn the_total_of_a_reply_is_the_sum_of_its_causes() {
         let c = Counters::default();
         c.exclude(Cause::ObsoleteView, 4);
         c.exclude(Cause::NoBuffer, 1);
-        Counters::add(&c.dropped, 2);
-        assert_eq!(c.by_cause(), ([1, 0, 0, 0, 4, 0], 2));
-        assert_eq!(c.read(), (0, 0, 7));
+        assert_eq!(c.by_cause(), ([1, 0, 0, 0, 4, 0], 5));
+        assert_eq!(c.read(), (0, 0, 5));
+        // a producer between its two increments: the total of the reply follows the buckets it read, never the other
+        // way round (ichnograph's schedule on #771)
+        Counters::add(&c.dropped, 3);
+        let (named, total) = c.by_cause();
+        assert_eq!((named.iter().sum::<u64>(), total), (5, 5));
+        Counters::add(&c.causes[Cause::Unclaimed as usize], 3);
+        assert_eq!(c.by_cause(), ([1, 0, 0, 0, 4, 3], 8));
     }
 }
