@@ -40,9 +40,22 @@ pub fn edge_smooth(
     seek: EdgeSeek,
     fits: impl Fn(f64) -> bool,
 ) -> (Option<f64>, Option<oos_dsp::edges::Edge>) {
+    edge_smooth_in(v, 0, v.len(), pre, seek, fits)
+}
+
+/// `edge_smooth` on `v` = samples `base..` of a frame of `len` samples, `pre` +-(`span` + `l`) among them: the same
+/// answer in the same arithmetic (`smoothed` works on the frame's indices).
+pub fn edge_smooth_in(
+    v: &[f32],
+    base: usize,
+    len: usize,
+    pre: usize,
+    seek: EdgeSeek,
+    fits: impl Fn(f64) -> bool,
+) -> (Option<f64>, Option<oos_dsp::edges::Edge>) {
     let EdgeSeek { level, hyst, rising, either, span, l } = seek;
     let l = l.max(1);
-    let Some((a, s)) = smoothed(v, 0, v.len(), pre, span, l, level) else {
+    let Some((a, s)) = smoothed(v, base, len, pre, span, l, level) else {
         return (None, None);
     };
     let edges = oos_dsp::edges::trigger_edges(&s, level, hyst);
