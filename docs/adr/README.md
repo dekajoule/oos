@@ -113,6 +113,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0094](system/0094-stage-kexec-candidates-in-the-rollback-slot.md) | system | Stage a signed kexec candidate in the rollback slot | proposed |
 | [0095](system/0095-memory-pressure-stops-acquisition-before-exit.md) | system | High process memory (RSS) stops acquisition before a leak exit | proposed |
 | [0098](code/0098-every-draw-adapter-shares-one-batch-contract.md) | code | Every draw adapter shares one batch and ownership contract | accepted |
+| [0099](code/0099-idn-names-the-build-in-its-fourth-field-after-a-release-of-notice.md) | code | `*IDN?` names the build in its fourth field, after a release of notice | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents
