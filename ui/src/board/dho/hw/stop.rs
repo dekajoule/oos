@@ -20,30 +20,26 @@ use oos_hal::dho::seq::{self, Settings};
 pub(super) struct StopRun {
     replayed: Option<(f64, f64)>,
     pub(super) paused: bool,
-    /// the START after this STOP was refused (`start`): reported once
-    refused: bool,
+    /// a RUN or SINGLE after this STOP had to wait (`gate`), and said so
+    reported: bool,
 }
 
 impl StopRun {
-    /// RUN or SINGLE after a STOP (`paused`): it goes ahead when `teardown` proves the stopped run torn down (no
-    /// read-out buffer of it still with a reader, `Workers::teardown`, ADR 0098), and the pause ends. Else it is refused
-    /// for this pass and counted in `Counters::start_refused`; the first refusal of this STOP returns its status line.
-    pub(super) fn start(
-        &mut self,
-        teardown: Result<(), String>,
-        counters: &crate::board::pipe::Counters,
-    ) -> Result<(), Option<String>> {
-        match teardown {
-            Ok(()) => {
-                (self.paused, self.refused) = (false, false);
-                Ok(())
-            }
-            Err(held) => {
-                crate::board::pipe::Counters::add(&counters.start_refused, 1);
-                let first = !std::mem::replace(&mut self.refused, true);
-                Err(first.then(|| format!("START waits for the readers: {}", held)))
-            }
-        }
+    /// RUN or SINGLE after a STOP (`paused`), in every mode: Ok when `teardown` proves the stopped run torn down (no
+    /// read-out buffer of it still with a reader, `Workers::teardown`, ADR 0098). Else it waits; the first wait after
+    /// a STOP returns its status line.
+    pub(super) fn gate(&mut self, teardown: Result<(), usize>) -> Result<(), Option<String>> {
+        let n = match teardown {
+            Ok(()) => return Ok(()),
+            Err(n) => n,
+        };
+        let first = !std::mem::replace(&mut self.reported, true);
+        Err(first.then(|| format!("RUN waits for the stopped run: {} read-out buffers still in use", n)))
+    }
+
+    /// STOP (again) while arming is paused: a RUN or SINGLE after it reports its own wait.
+    pub(super) fn held(&mut self) {
+        self.reported = false;
     }
 
     /// STOP: the batch in progress has been read. Once, before anything else of the STOP: disarm (a batch armed ahead

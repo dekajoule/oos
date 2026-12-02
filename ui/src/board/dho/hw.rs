@@ -421,7 +421,6 @@ impl<P: port::Port> Loop<P> {
         let mode = self.config.mode;
         // Side units describe the applied hardware while held, never the pending edit's identity.
         let applied_stamp = if hold { self.config.stamp } else { stamp };
-        let status = |s: String| report(&self.out, s);
         // a hardware segment recording in the FPGA: the measure unit (DVM, levels, slots) and the ADC core offsets
         // wait until it has ended. `disarm` does not stop it, and a write in between would change the segments
         // still to come (H4 of the 0.1.13 review)
@@ -444,6 +443,10 @@ impl<P: port::Port> Loop<P> {
         if self.armed.unconfirmed {
             return;
         }
+        // RUN or SINGLE after a STOP, in every mode: not before the stopped run is proven torn down (ADR 0098)
+        if !self.start_gate(hold) {
+            return;
+        }
         let stop_view = lock(&self.out).stop_view;
         match stop_view {
             Some(v) if hold && mode == Slow::Off && self.armed.retained.is_some() => {
@@ -455,6 +458,7 @@ impl<P: port::Port> Loop<P> {
             }
             _ => self.stop.no_view(),
         }
+        let status = |s: String| report(&self.out, s);
         if mode != Slow::Off {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
             if self.armed.unconfirmed {
@@ -619,6 +623,33 @@ impl<P: port::Port> Loop<P> {
         }
     }
 
+    /// RUN or SINGLE after a STOP (`stop.paused`, not `hold`): true when the workers prove that no read-out buffer of
+    /// the stopped run is still with a reader (`Workers::teardown`). Else the thread waits for them as before a batch
+    /// (`plan::wait_for_workers`: at most `ADMIT_WAIT_US`, drawing their frames meanwhile, cut by another STOP); false
+    /// when they still could not: nothing is armed this pass, and the first such pass of a STOP reports it. True while
+    /// not paused, and in STOP, which makes the next RUN report its own wait.
+    fn start_gate(&mut self, hold: bool) -> bool {
+        if hold && self.stop.paused {
+            self.stop.held();
+        }
+        if hold || !self.stop.paused {
+            return true;
+        }
+        let Some(x) = crate::board::pipe::workers().filter(|x| x.teardown().is_err()) else { return true };
+        let (out, helper) = (&self.out, &mut self.batch.helper);
+        plan::wait_for_workers(&mut self.clock, || x.teardown().is_ok(), || x.help(helper), || lock(out).hold);
+        x.help_done(&mut self.batch.helper);
+        match self.stop.gate(x.teardown()) {
+            Ok(()) => true,
+            Err(line) => {
+                if let Some(line) = line {
+                    report(&self.out, line);
+                }
+                false
+            }
+        }
+    }
+
     /// A pass of normal acquisitions with the settings `s` configured as `p` (`sp`), as `req` asked for them, with
     /// `hold` and the final-frame request of STOP read at the top of the pass: in STOP nothing is armed; else, when
     /// SINGLE wants more, the average cleared when asked, one batch armed (or armed ahead), waited for and read.
@@ -634,17 +665,8 @@ impl<P: port::Port> Loop<P> {
             self.clock.sleep_us(5000);
             return;
         }
-        if self.stop.paused {
-            // RUN or SINGLE: not before the workers' ledger proves the stopped run torn down (ADR 0098)
-            let teardown = crate::board::pipe::workers().map_or(Ok(()), |x| x.teardown());
-            if let Err(line) = self.stop.start(teardown, self.batch.counters) {
-                if let Some(line) = line {
-                    report(&self.out, line);
-                }
-                self.clock.sleep_us(2000);
-                return;
-            }
-            // the frames of the batch before the STOP are not new
+        if std::mem::take(&mut self.stop.paused) {
+            // RUN or SINGLE: the frames of the batch before the STOP are not new
             lock(&self.out).discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
         }
         let next = batch_plan(s, p);

@@ -7,13 +7,13 @@
 //! release that fails keeps its charge, so the ledger can always say whether a stopped run is torn down (`teardown`).
 //!
 //! Wired so far: the read-out buffers of the batches, charged to `Samples` while the deposit workers read them and to
-//! `Transport` while they wait, back from the readers, for the board's next read (`Lent`, drawpipe.rs). Retained
+//! `Transport` while they wait, back from the readers, for the board's next read (`Home`, `Lent`, drawpipe.rs). Retained
 //! records, contributions and the presentation are declared with no bound yet: nothing can be charged to them until
 //! they are wired (draw-pipeline-plan.md, step 3a).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 /// The owners of live allocations, each with its own lifetime and bound (ADR 0098).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +78,7 @@ impl Ledger {
     }
 
     /// Releases that failed: their charges stay.
+    #[cfg(test)]
     pub fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
     }
@@ -133,60 +134,94 @@ impl Drop for Charge {
     }
 }
 
-/// An allocation lent to its readers, each of which holds the `Lent` in an `Arc`: when the last one lets it go, it goes
-/// `home` charged to `Transport`, and its `Samples` charge is released after it arrived there, so it never shows in
-/// neither and is never reused while a reader still has it. When it cannot go home, its charge stays.
+/// Where lent allocations come back to their owner, in the ledger they are charged in. Their hand-over from the
+/// readers' charge to the owner's and the owner's `take` hold one lock, so the owner can never take an allocation that
+/// is still charged to its readers, and never finds the readers' charge gone without the allocation there.
+pub struct Home<T> {
+    ledger: Arc<Ledger>,
+    items: Mutex<VecDeque<(T, Charge)>>,
+}
+
+impl<T> Home<T> {
+    pub fn new(ledger: Arc<Ledger>) -> Arc<Home<T>> {
+        Arc::new(Home { ledger, items: Mutex::default() })
+    }
+
+    pub fn ledger(&self) -> &Arc<Ledger> {
+        &self.ledger
+    }
+
+    fn items(&self) -> std::sync::MutexGuard<'_, VecDeque<(T, Charge)>> {
+        self.items.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `item` lent to readers, charged to `Samples` before any can read it; back with it when `Samples` is at its
+    /// bound.
+    pub fn lend(self: &Arc<Self>, item: T) -> Result<Lent<T>, T> {
+        match self.ledger.charge(Owner::Samples) {
+            Some(charge) => Ok(Lent { item: Some(item), charge: Some(charge), home: Arc::downgrade(self) }),
+            None => Err(item),
+        }
+    }
+
+    /// `item` (no reader has it) home for its owner, charged to `Transport`; false (it is dropped) when `Transport`
+    /// is at its bound.
+    pub fn put(&self, item: T) -> bool {
+        let Some(charge) = self.ledger.charge(Owner::Transport) else { return false };
+        self.items().push_back((item, charge));
+        true
+    }
+
+    /// `item` back from its last reader, under the lock `take` holds: charged to `Transport` first, then its
+    /// readers' charge released; when `Transport` is at its bound it keeps its readers' charge until it is taken.
+    fn back(&self, item: T, lent: Charge) {
+        let mut items = self.items();
+        let charge = match self.ledger.charge(Owner::Transport) {
+            Some(owner) => {
+                lent.release();
+                owner
+            }
+            None => lent,
+        };
+        items.push_back((item, charge));
+    }
+
+    /// The oldest allocation back, to its owner for the next production: its charge released.
+    pub fn take(&self) -> Option<T> {
+        let (item, charge) = self.items().pop_front()?;
+        charge.release();
+        Some(item)
+    }
+
+    /// Tests: holds the lock `back` and `take` hold.
+    #[cfg(test)]
+    pub fn hold(&self) -> std::sync::MutexGuard<'_, VecDeque<(T, Charge)>> {
+        self.items()
+    }
+}
+
+/// An allocation lent to its readers (`Home::lend`), each of which holds the `Lent` in an `Arc`: when the last one
+/// lets it go it goes back to its owner (`Home::back`). When its `Home` is gone it cannot, and its readers' charge
+/// stays.
 pub struct Lent<T> {
     item: Option<T>,
     charge: Option<Charge>,
-    home: Sender<Back<T>>,
+    home: Weak<Home<T>>,
 }
 
 impl<T> Lent<T> {
-    /// `item`, charged with `charge` (to `Samples`), for readers; back through `home`.
-    pub fn new(item: T, charge: Charge, home: Sender<Back<T>>) -> Lent<T> {
-        Lent { item: Some(item), charge: Some(charge), home }
-    }
-
     pub fn get(&self) -> &T {
-        self.item.as_ref().expect("a lent allocation is there until it goes home")
+        self.item.as_ref().expect("a lent allocation is there until it goes back")
     }
 }
 
 impl<T> Drop for Lent<T> {
     fn drop(&mut self) {
         let (Some(item), Some(lent)) = (self.item.take(), self.charge.take()) else { return };
-        match self.home.send(Back::new(item, &lent.ledger)) {
-            Ok(()) => lent.release(),
-            Err(std::sync::mpsc::SendError(back)) => {
-                // nowhere to go: the allocation is not proven back with its owner, its readers' charge stays
-                if let Some(c) = back.charge {
-                    c.release();
-                }
-                lent.fail();
-            }
+        match self.home.upgrade() {
+            Some(home) => home.back(item, lent),
+            // nowhere to go: the allocation is not proven back with its owner, its readers' charge stays
+            None => lent.fail(),
         }
-    }
-}
-
-/// An allocation back from its readers, charged to `Transport` until its owner takes it (`take`). Its charge is None
-/// only when `Transport` was at its bound (counted there).
-pub struct Back<T> {
-    item: T,
-    charge: Option<Charge>,
-}
-
-impl<T> Back<T> {
-    /// `item` on its way home, charged to `Transport` in `ledger`.
-    pub fn new(item: T, ledger: &Arc<Ledger>) -> Back<T> {
-        Back { item, charge: ledger.charge(Owner::Transport) }
-    }
-
-    /// The allocation to its owner for its next production: the `Transport` charge is released.
-    pub fn take(self) -> T {
-        if let Some(c) = self.charge {
-            c.release();
-        }
-        self.item
     }
 }

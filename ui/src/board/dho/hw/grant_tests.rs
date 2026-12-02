@@ -4,7 +4,7 @@
 //! Grant changes through the real acquisition loop and the simulated unit (ADR 0053). No worker threads or wall clock.
 
 use super::{liverun::SimPort, plan, port::Hw, settings, Loop};
-use crate::board::{lock, pipe, HwShared, Shared};
+use crate::board::{lock, pipe, HwShared, Shared, Slow};
 use crate::drawpipe::ledger::{Charge, Ledger, Owner};
 use crate::model::{tscales, Model};
 use oos_hal::dho::sim::{unit, Event, Scene, Unit, View};
@@ -181,41 +181,79 @@ fn settings_changes_replace_the_armed_batch_and_its_grant_cap() {
     assert!(caps.last().unwrap() < &caps[0], "new settings supply the new uncapped plan");
 }
 
-/// A STOP while a reader still holds the last batch's buffer: RUN is refused, counted and reported once, until the
-/// release; a release that fails keeps it refused (ADR 0098).
+/// The status line of a RUN that waits for one buffer of the stopped run.
+const WAITS: &str = "RUN waits for the stopped run: 1 read-out buffers still in use";
+
+impl Run {
+    /// A batch whose buffer a delayed reader keeps, then STOP, then RUN (in roll with `roll`): the first pass of the
+    /// RUN, which waits. Returns the frames read before it.
+    fn stop_with_a_buffer_held(&mut self, roll: bool) -> u64 {
+        self.workers.ledger.declare(Owner::Samples, 2);
+        self.workers.keep.store(true, Relaxed);
+        self.pass(5, 5);
+        lock(&self.l.out).hold = true;
+        self.l.pass();
+        {
+            let mut g = lock(&self.l.out);
+            g.hold = false;
+            if roll {
+                g.slow = Slow::Roll;
+            }
+        }
+        let read = self.l.n;
+        self.l.pass();
+        read
+    }
+
+    /// `n` passes that neither arm nor stream: no register is written.
+    fn passes_wait(&mut self, n: usize, read: u64) {
+        self.u.borrow_mut().trace.clear();
+        for _ in 0..n {
+            self.l.pass();
+        }
+        let wrote = self.u.borrow().trace.iter().any(|e| matches!(e, Event::Write { .. }));
+        assert!(!wrote && self.l.n == read && self.l.stop.paused, "acquired while a buffer of the stopped run is held");
+    }
+}
+
+/// A STOP while a reader still holds the last batch's buffer: RUN waits and says so once a STOP, until the release;
+/// a release that fails keeps it waiting (ADR 0098).
 #[test]
-fn start_after_stop_waits_until_every_buffer_is_released() {
+fn run_after_stop_waits_until_every_buffer_is_released() {
     for fails in [false, true] {
         let mut r = Run::new(5);
-        let counters: &'static pipe::Counters = Box::leak(Box::default());
-        r.l.batch.counters = counters;
-        r.workers.ledger.declare(Owner::Samples, 2);
-        r.workers.keep.store(true, Relaxed);
-        r.pass(5, 5);
+        let read = r.stop_with_a_buffer_held(false);
+        r.passes_wait(3, read);
+        assert_eq!(lock(&r.l.out).status, WAITS);
+        lock(&r.l.out).status.clear();
+        r.passes_wait(2, read);
+        assert_eq!(lock(&r.l.out).status, "", "reported once a STOP");
+        // STOP again while RUN waits: the next RUN reports its own wait
         lock(&r.l.out).hold = true;
         r.l.pass();
         lock(&r.l.out).hold = false;
-        let read = r.l.n;
-        for _ in 0..3 {
-            r.l.pass();
-        }
-        assert_eq!((r.l.n, r.l.stop.paused), (read, true), "no batch read while the stopped run holds a buffer");
-        assert_eq!(counters.start_refused.load(Relaxed), 3);
-        assert_eq!(lock(&r.l.out).status, "START waits for the readers: 1 read-out buffers lent");
-        lock(&r.l.out).status.clear();
+        r.passes_wait(1, read);
+        assert_eq!(lock(&r.l.out).status, WAITS);
         let held: Vec<Charge> = r.workers.held.lock().unwrap().drain(..).collect();
         if fails {
             held.into_iter().for_each(Charge::fail);
-            for _ in 0..3 {
-                r.l.pass();
-            }
-            assert_eq!((r.l.n, counters.start_refused.load(Relaxed)), (read, 6), "a failed release never starts");
-            assert_eq!(lock(&r.l.out).status, "", "the refusal is reported once a STOP");
+            r.passes_wait(3, read);
         } else {
             held.into_iter().for_each(Charge::release);
             r.pass(5, 5);
             assert!(!r.l.stop.paused && r.l.n > read);
-            assert_eq!(counters.start_refused.load(Relaxed), 3);
         }
     }
+}
+
+/// The wait holds when the RUN after the STOP is in roll mode too, which does not go through the batches.
+#[test]
+fn roll_after_stop_waits_until_every_buffer_is_released() {
+    let mut r = Run::new(5);
+    let read = r.stop_with_a_buffer_held(true);
+    r.passes_wait(3, read);
+    r.workers.held.lock().unwrap().drain(..).for_each(Charge::release);
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert!(r.u.borrow().trace.iter().any(|e| matches!(e, Event::Write { .. })), "roll starts after the release");
 }

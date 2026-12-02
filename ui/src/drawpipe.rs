@@ -35,13 +35,13 @@ use crate::wave::{Phosphor, Renew};
 use std::any::Any;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub mod ledger;
 mod refine;
-use ledger::{Back, Ledger, Owner};
+use ledger::{Home, Ledger, Owner};
 pub use refine::refine_edge;
 #[cfg(test)]
 use refine::WIDE;
@@ -491,11 +491,10 @@ pub struct Pipe {
     live: Arc<AtomicUsize>,
     /// what a frame costs the workers (`grant`)
     cost: Arc<Mutex<Cost>>,
-    /// the read-out buffers fed and not back yet (`Owner::Samples`) and those back in `pool` (`Owner::Transport`),
-    /// bounded by the board's pool (`declare_pool`)
-    ledger: Arc<Ledger>,
-    home: Sender<Back<Box<dyn RawBatch>>>,
-    pool: Mutex<Receiver<Back<Box<dyn RawBatch>>>>,
+    /// the read-out buffers back for the next read, in the ledger that charges them while they are fed and not back
+    /// yet (`Owner::Samples`) and while they wait here (`Owner::Transport`), bounded by the board's pool
+    /// (`declare_pool`)
+    pool: Arc<Home<Box<dyn RawBatch>>>,
 }
 
 /// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
@@ -533,7 +532,6 @@ impl Pipe {
                 Err(e) => eprintln!("oos-ui: deposit worker: {}", e),
             }
         }
-        let (home, pool) = channel();
         Pipe {
             view,
             counters,
@@ -543,9 +541,7 @@ impl Pipe {
             open: Default::default(),
             live: Default::default(),
             cost,
-            ledger: Ledger::new(),
-            home,
-            pool: Mutex::new(pool),
+            pool: Home::new(Ledger::new()),
         }
     }
 
@@ -591,27 +587,27 @@ impl Pipe {
 
     /// Read-out buffers fed and not given back yet: charged to their readers in the ledger.
     pub fn lent(&self) -> usize {
-        self.ledger.charged(Owner::Samples)
+        self.pool.ledger().charged(Owner::Samples)
     }
 
     /// A buffer back from the workers, to read the next batch into (None: all are still out). Its charge is released
     /// as the board takes it.
     pub fn take_buffer(&self) -> Option<Box<dyn Any + Send>> {
-        lock(&self.pool).try_recv().ok().map(|r| r.take().into_any())
+        self.pool.take().map(|r| r.into_any())
     }
 
     /// The board's bound on its read-out buffers, `pool` in all (its policy, ADR 0074): one is always the board's,
     /// being read into, so the readers hold at most the others; as many may wait for it back in the pool.
     pub fn declare_pool(&self, pool: usize) {
-        self.ledger.declare(Owner::Samples, pool.saturating_sub(1));
-        self.ledger.declare(Owner::Transport, pool.saturating_sub(1));
+        let ledger = self.pool.ledger();
+        ledger.declare(Owner::Samples, pool.saturating_sub(1));
+        ledger.declare(Owner::Transport, pool.saturating_sub(1));
     }
 
-    /// The START gate's proof (ADR 0098): no read-out buffer of the stopped run is still with a reader. Else what is
-    /// still charged, and how many releases failed.
-    pub fn teardown(&self) -> Result<(), String> {
-        let failed = || self.ledger.failed();
-        self.ledger.teardown().map_err(|(owner, n)| format!("{} {:?} charged, {} releases failed", n, owner, failed()))
+    /// The START gate's proof (ADR 0098): no read-out buffer of the stopped run is still with a reader, one whose
+    /// return failed included. Else how many are.
+    pub fn teardown(&self) -> Result<(), usize> {
+        self.pool.ledger().teardown().map_err(|(_, n)| n)
     }
 
     /// `feed_codes` without the board's view of the read-out words (tests).
@@ -640,7 +636,7 @@ impl Pipe {
     ) -> Arc<Batch> {
         let n = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
         Counters::add(&self.counters.intake, n.saturating_sub(first) as u64);
-        if self.ledger.bound(Owner::Samples) == 0 {
+        if self.pool.ledger().bound(Owner::Samples) == 0 {
             self.declare_pool(TEST_POOL);
         }
         self.feed_batch(raw, (fb, first, frames, stamp, 0), decode, codes).expect("the tests' pool has room")
@@ -660,15 +656,17 @@ impl Pipe {
         let next = AtomicUsize::new(first.min(frames));
         let c = self.counters;
         // charged to the readers before they can read it
-        let Some(charge) = self.ledger.charge(Owner::Samples) else {
-            c.exclude_intake(Cause::NoBuffer, (frames - first.min(frames)) as u64);
-            // the pool is gone only when the pipe is: nothing to return to
-            let _ = self.home.send(Back::new(raw, &self.ledger));
-            return None;
+        let lease = match self.pool.lend(raw) {
+            Ok(lease) => lease,
+            Err(raw) => {
+                c.exclude_intake(Cause::NoBuffer, (frames - first.min(frames)) as u64);
+                // back for the next read; dropped only when the pool, too, holds all it may
+                self.pool.put(raw);
+                return None;
+            }
         };
         // the frames to claim leave the acquisition thread's intake (those before `first` it leaves out itself)
         Counters::hand(&c.intake, &c.unclaimed, (frames - first.min(frames)) as u64);
-        let lease = Lease::new(raw, charge, self.home.clone());
         let b = Arc::new(Batch {
             lease: Mutex::new(Some(Arc::new(lease))),
             fb,
@@ -1196,7 +1194,7 @@ impl crate::board::pipe::Workers for Pipe {
     fn lent(&self) -> usize {
         Pipe::lent(self)
     }
-    fn teardown(&self) -> Result<(), String> {
+    fn teardown(&self) -> Result<(), usize> {
         Pipe::teardown(self)
     }
     fn take_buffer(&self) -> Option<Box<dyn Any + Send>> {
