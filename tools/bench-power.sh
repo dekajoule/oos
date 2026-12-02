@@ -181,8 +181,10 @@ trap release EXIT
 # is writable again and the tool fails. A second implementation of oos-ui's power path (ADR 0093 says why).
 # `sh -s` reads the script while it runs, so all of it sits in one function called last: the shell has read it whole
 # before any of it runs, and with HUP and PIPE ignored a session that drops after the card was closed cannot stop it
-# half-way (assumed for the scope's dropbear and busybox sh, not yet verified on hardware): the frame goes, or the card
-# is writable again. `sent` follows the frame's write, so the tool knows the difference between the two.
+# half-way: the frame goes, or the card is writable again. Verified on the unit (DHO924S, 2026-12-01): after the SSH
+# client was killed, a script with this trap that wrote a line still ran to its end; without it, the write ended it
+# (SIGPIPE). Dropbear sent no HUP: a script that did not write ran to its end either way. `sent` follows the frame's
+# write, so the tool knows the difference between the two.
 stock="the next power-on is not known to boot OOS (oos-update status did not say so: one-shot mode, a start not"
 stock="$stock confirmed, or the card not readable): nothing switched; --to-stock to cut anyway"
 mcu_cmd="flock -n $lock sh -s"

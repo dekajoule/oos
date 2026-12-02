@@ -71,7 +71,8 @@ the new one; `--timeout S` (default 240) ends the wait with exit 1. On the unit 
 --until-started` took 38 s, down at once, up after 8 s, done after 29 s; a trial start made with the same restart by
 hand (the dialog through the web page) was confirmed.
 
-What the tool says when it cannot be sure (host-tested; on the unit not yet):
+What the tool says when it cannot be sure (host-tested with stand-ins; on the unit, 2026-12-01, the restart and the
+next-boot check, and that a session that drops cannot stop the restart script half-way):
 
 - Every cut also needs the next power-on to be known to boot OOS (`oos-update status` on the scope). In one-shot
   mode, the default, or after a start that was not confirmed, it boots stock, which has no SSH; a card that cannot be
