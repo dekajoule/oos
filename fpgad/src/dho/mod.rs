@@ -213,6 +213,13 @@ fn print(st: &[Step]) {
                 frame,
                 seq::read_len(*frames, *frame)
             ),
+            Step::ReadPadded { frames, frame, stride } => println!(
+                "  read {} frames of {} bytes ({} with the smallest play's stride of {}) from /dev/xdma0_c2h_0",
+                frames,
+                frame,
+                frames * stride,
+                stride
+            ),
             Step::Sleep { us } => println!("  sleep {} us", us),
             Step::Peek(r) => println!("  peek {:x?}", r),
             Step::Note(n) => println!("# {}", n),
@@ -275,7 +282,7 @@ fn plan_run(cmd: &str, args: &[String]) {
     let (st, plan_p) = match seq::plan(&mut state, &o.s, cal.as_ref(), cal_adc.as_ref()) {
         Ok((mut st, p)) => {
             if o.no_read {
-                st.retain(|x| !matches!(x, Step::Read { .. }));
+                st.retain(|x| !matches!(x, Step::Read { .. } | Step::ReadPadded { .. }));
             }
             (st, p)
         }

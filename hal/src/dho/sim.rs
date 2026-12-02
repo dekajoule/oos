@@ -793,8 +793,8 @@ impl Unit {
     /// Plays the frames `first..=last` of the ring into the stream: per frame its header while 0x1010 bit 31 is clear,
     /// then 0x11f0 points of every channel of 0x4008[3:0] from point 0x1108 of the window, through the compression
     /// when 0x1170 bit 31 is set (k in bits 13:0, `pairs::model` of the scene's samples). The read-out rounds 0x11f0 up
-    /// so that the words of a frame fill its 8-byte stride (`scu::readout_window`): the points beyond the window are
-    /// what `seq::unpad` drops as the padding. That the unit sends further samples there, and not zeros, is assumed.
+    /// so that the words of a frame fill its 8-byte stride, the smallest play to 128 words (`scu::readout_window`): the
+    /// points beyond the window are what the read drops as the padding. That the unit sends further samples there, and not zeros, is assumed.
     fn play(&mut self, first: u32, last: u32) {
         let mask = self.reg(0x4008) & 0xf;
         let (n, start) = (self.reg(0x11f0) as usize, self.reg(0x1108));
@@ -1149,12 +1149,12 @@ mod tests {
         (n, dma.data().to_vec(), u, p)
     }
 
-    // Break it catches: a model or a codec that sends another sample, channel or frame than the decode reads, or a run
-    // that is not the same twice
+    // Break it catches: a model or a codec that sends another sample, channel or frame than the decode reads, a read
+    // that leaves bytes of the play in the stream (the smallest play at 1 ns/div), or a run that is not the same twice
     #[test]
     fn a_batch_read_against_the_unit_is_the_scene_in_every_frame() {
-        for mask in [1u32, 3, 0b0111, 0xf] {
-            let s = Settings { mask, tdiv: 10e-9, frames: 4, window: None, ..Settings::default() };
+        for (mask, tdiv) in [(1u32, 10e-9), (3, 10e-9), (0b0111, 10e-9), (0xf, 10e-9), (3, 1e-9), (0b0101, 1e-9)] {
+            let s = Settings { mask, tdiv, frames: 4, window: None, ..Settings::default() };
             let (n, bytes, u, p) = batch(&s);
             assert_eq!(n, 4, "mask {:#x}: frames read", mask);
             let fb = seq::frame_bytes(&s, &p);
@@ -1163,6 +1163,7 @@ mod tests {
                 assert_ne!(fb % 8, 0, "one case has padding between the frames: four frames still decode in place");
             }
             let u = u.borrow();
+            assert!(u.stream.is_empty(), "mask {:#x}: bytes left after the read", mask);
             for (k, f) in bytes.chunks_exact(fb).enumerate() {
                 let trig = u.trigger_fs(k as u32).expect("recorded");
                 let v = seq::decode_volts(f, mask, CAL);
