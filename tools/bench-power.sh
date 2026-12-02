@@ -120,8 +120,8 @@ outlet() {
 # computer that vanishes without ending the session does not keep it for ever. The lock, the outlet's off while it is
 # held, the refusal while another session holds it, and the release at the end ran on the unit (2026-11-29, with a
 # stand-in outlet, as `flock FILE -c`); in the form below, on descriptor 9, the lock, the off while it is held, the
-# refusals when the next power-on boots stock, and the release at once (2026-12-01). --force only for a scope that does
-# not answer at all; a scope that answers and is busy is never cut.
+# refusal while another session holds it, the refusals when the next power-on boots stock, and the release at once
+# (2026-12-01). --force only for a scope that does not answer at all; a scope that answers and is busy is never cut.
 lock=/oos/update/state.lock
 # the next power-on must be known to boot OOS (oos-update status reads the boot magic, fpgad/src/bin/oos-update.rs; it
 # takes no lock; 10 s at most), else the cut may start stock, which has no SSH: exit 8, nothing switched; --to-stock

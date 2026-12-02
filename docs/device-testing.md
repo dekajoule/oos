@@ -55,13 +55,13 @@ scope's update lock over SSH and holds it during the cut, so no update can begin
 and must not lose power. `--force` only cuts a scope that does not answer at all. The lock is taken with busybox's
 `flock` on the scope (ADR 0092), which images up to 0.2.3 and builds of the tree before it do not have: against those
 the tool refuses every cut ("the update lock of the scope is taken, or flock or the lock file is missing there"). With
-it, taking the lock, the call of the outlet's `off` while it is held, and the refusal when another session holds it
-ran on the unit (2026-11-29, with a stand-in outlet that switched nothing). Since then the scope's shell holds the
-lock itself on a descriptor that the programs it starts do not get, so nothing they leave behind keeps it; in that
-form taking the lock, the `off` while it is held, the refusals when the next power-on boots stock and the release at
-once ran on the unit (2026-12-01). A real outlet is not yet verified on hardware. The
-lock lasts as long as the tool: its end closes the SSH session, and the scope lets the lock go at once, also when no
-cut followed.
+it, taking the lock, the call of the outlet's `off` while it is held, and the refusal when another session holds it ran
+on the unit (2026-11-29, with a stand-in outlet that switched nothing). Since then the scope's shell holds the lock
+itself on a descriptor that the programs it starts do not get, so nothing they leave behind keeps it; in that form
+taking the lock, the `off` while it is held, the refusal when another session holds it (both paths), the refusals when
+the next power-on boots stock and the release at once ran on the unit (2026-12-01). A real outlet is not yet verified on
+hardware. The lock lasts as long as the tool: its end closes the SSH session, and the scope lets the lock go at once,
+also when no cut followed.
 
 Without an outlet, `OOS_POWER=mcu` power-cycles the scope through its own Restart (ADR 0093): under the update lock, the
 card brought to a clean state, then the restart frame to the front-panel MCU, which cuts the power and starts the
