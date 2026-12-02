@@ -105,7 +105,7 @@ print(scope.query('*IDN?'))
 
 | Command | What it does |
 |---|---|
-| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version>`; from the release after the next one the last field also names the build (`oos-ui <version> build <build>`) |
+| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version> build <build>` (the build of the installed image) |
 | `*RST` | the default settings (as the Default key), and the waveform transfer from the start: CH1, NORMal, BYTE, the whole record |
 | `*CLS` | clears the error queue, the event register and pending `*OPC` registrations |
 | `*OPC?` / `*OPC` / `*ESR?` | see [Synchronisation](#synchronisation-opc-esr) |

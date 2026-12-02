@@ -1,6 +1,6 @@
-# ADR 0099: `*IDN?` names the build in its fourth field, after a release of notice
+# ADR 0099: `*IDN?` names the build in its fourth field
 
-- Status: proposed
+- Status: accepted (2026-12-02, by the maintainer)
 - Date: 2026-12-02
 - Category: code
 
@@ -18,11 +18,12 @@ raises the interface's MAJOR version and comes only after the entry was announce
 
 ## Decision
 
-From the release after the one that announces it, the fourth field of `*IDN?` is `oos-ui <version> build <build>`:
-the first word of `/etc/oos-build`, kept to letters, digits and `-._`, so the answer keeps four fields. Without a
-build file (a computer, a test) the field stays `oos-ui <version>`. The release that announces it says so in the
-reference and in `CHANGELOG.md`; the change itself raises the interface's MAJOR version once the version of ADR 0055
-exists, and is the only change of `*IDN?` this record allows.
+The fourth field of `*IDN?` is `oos-ui <version> build <build>`: the first word of `/etc/oos-build`, kept to letters,
+digits and `-._`, so the answer keeps four fields. Without a build file (a computer, a test) the field stays
+`oos-ui <version>`. The maintainer takes the change at once, without the release of notice ADR 0055 asks for a stable
+answer: the field only gains words at its end, and the version stays its second word. It is the only change of
+`*IDN?` this record allows; once the interface version of ADR 0055 exists, a later change of this answer follows that
+record again.
 
 ## Alternatives
 
@@ -34,7 +35,7 @@ exists, and is the only change of `*IDN?` this record allows.
 ## Consequences
 
 A client that reads the version from the fourth field takes its second word, not the rest of the field; the reference
-and the changelog say so a release ahead. Bench runs and reports name the image exactly. The build is read once
+and the changelog say so. Bench runs and reports name the image exactly. The build is read once
 (`oos_system::system::running_build`), so the query reads no file.
 
 ## References
