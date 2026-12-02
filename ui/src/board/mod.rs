@@ -157,6 +157,10 @@ pub trait Board: Sync + 'static {
     // ---- front end
     /// the fine volts-per-division steps of the front end, in nV
     fn vscale_steps_nv(&self) -> Vec<i64>;
+    /// Largest scale at the BNC (V/div) with the 50 ohm input, on a board that limits it there
+    fn dc50_max_scale(&self) -> Option<f32> {
+        None
+    }
     /// the input couplings of the channels, in menu order
     fn couplings(&self) -> &'static [Coupling];
 

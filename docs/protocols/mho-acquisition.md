@@ -345,7 +345,9 @@ need: for each channel alone at 200 us/div and 10 k points the offset from -4 to
 model lacks is answered with an SCPI error, which the report keeps) and, from mho-dev-68, 50 ohm at every scale: 1 Mohm
 at the scale (`CHn_impedance=OMEG_at=S`), then the switch to 50 ohm (`CHn_impedance=FIFTy_at=S`), whose words OOS
 lays over its setting of that scale (`vertical::fifty`; before, one switch at 100 mV/div, `CHn_impedance=FIFTy`); then every combination of two and
-three channels at the time bases of `--quick`, the ADCs read at the first. Their names (`CHn_offset=V_at=S`,
+three channels at the time bases of `--quick`, the ADCs read at the first (at a time base between them, OOS takes
+the nearest one's rate in a record as long as the screen: from mho-dev-69, after 2 ms/div with CH1 and CH4 took
+1 ms/div's 10 ms record and filled half the screen, **seen on the unit**: an MHO934, mho-dev-68, issue #248). Their names (`CHn_offset=V_at=S`,
 `CHn_coupling=`, `CHn_bwlimit=`, `CHn_impedance=`, `combo=`) are none of the names OOS reads a time base or a scale
 from, so time bases and scales read as without `--extended`; from mho-dev-31 on OOS takes the offset, coupling,
 bandwidth limit and channel sets from them (section 11). Every `state` line then also holds `offset1..4`,
@@ -358,6 +360,14 @@ a hysteresis of 0.3 division at the same gain, and the level words the same for 
 **verified on the unit** (GitHub issue #4). `--trigger-only` takes only those steps; `--fifty-only` only the 50 ohm
 steps, into `mho-fifty-<model>-<date>.txt`, which OOS reads as `/oos/mho-fifty.txt` next to an earlier recording
 (its 50 ohm settings join those of `/oos/mho-settings.txt`).
+
+**Verified on the unit** (an MHO934, `--fifty-only` under mho-dev-68, issue #248): at 50 ohm the stock system takes
+1 V/div at most. Asked for 2, 5 and 10 V/div it set 1 V/div (the `state` line after each reads `scale1=1`), so the
+50 ohm settings named `at=2`, `at=5` and `at=10` are 1 V/div's again. **Seen on the unit** (the same MHO934,
+mho-dev-68 with that recording): from 1 mV/div to 1 V/div the trace read a 50 ohm generator's amplitude as the stock
+system did. Above 1 V/div mho-dev-68 found no 50 ohm setting and left the input
+at 1 Mohm, where a 50 ohm source reads double; from mho-dev-69 OOS takes 1 V/div at most at 50 ohm, as the stock
+system (`Board::dc50_max_scale`).
 
 `tools/mho-check.py <scope-ip> --afe-init` records the front ends' set-up at the start of the stock scope program:
 it switches on the trace event of `--afe` (a 16 MiB buffer in memory), restarts the program (`am force-stop`;

@@ -219,6 +219,12 @@ impl Board for Mho {
         oos_hal::mho::board::scale_ladder()
     }
 
+    fn dc50_max_scale(&self) -> Option<f32> {
+        // as the stock system: asked for 2, 5 and 10 V/div at 50 ohm it set 1 V/div (verified on the unit: an MHO934's
+        // recording, mho-dev-68, issue #248), so no 50 ohm setting above it is recorded
+        Some(1.0)
+    }
+
     fn couplings(&self) -> &'static [Coupling] {
         // 1 Mohm and 50 ohm inputs (data sheet)
         &[Coupling::Dc, Coupling::Ac, Coupling::Gnd, Coupling::Dc50]

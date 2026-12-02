@@ -244,12 +244,11 @@ fn set_text(p: &Plan, k: u32) -> String {
 fn plan_for(st: &Settings, w: &super::Want, fast: bool, roll: bool) -> Result<(Plan, u32), String> {
     let chans: Vec<(usize, f64)> = w.chans.iter().map(|c| (c.ch, c.scale)).collect();
     let (p, k) = if roll { (roll_plan(st, &chans, w.tdiv)?, 1) } else { base_plan(st, w, &chans, fast)? };
-    // a horizontal position beyond half the auto record: a deeper record at its rate, as the DHO800/DHO900's
-    // `delay_depth`; the screen at -1.6 ms of 100 us/div lay outside the 1 ms record (an MHO98, mho-dev-62, issue #491)
-    let span = 10.0 * w.tdiv * f64::from(1u32 << reach(w));
-    let (mut p, k) = if roll || reach(w) == 0 || span <= p.depth as f64 / p.srate {
+    // a record shorter than the screen and a far position's reach: a deeper record at its rate (`record_short`)
+    let (mut p, k) = if roll || !record_short(w, p.depth, p.srate) {
         (p, k)
     } else {
+        let span = 10.0 * w.tdiv * f64::from(1u32 << reach(w));
         let rate = p.srate / k as f64;
         base_plan(st, &super::Want { depth: Some((rate, (span * rate).ceil() as u32)), ..w.clone() }, &chans, fast)?
     };
@@ -292,6 +291,17 @@ fn pre_for(pre: u32, depth: u32, srate: f64, delay: f64) -> u32 {
 /// horizontal position, a division beyond it (the DHO800/DHO900's `delay_depth`: twice the delay and two divisions):
 /// 0 up to four divisions from the trigger. With depth Auto only; in steps, so turning the knob does not set the board
 /// again at every click.
+/// True when the record (`depth` points at `srate`) spans less than the screen with the reach of a far position
+/// (`reach`), with the depth Auto. A horizontal position beyond half the auto record takes a deeper record, as the
+/// DHO800/DHO900's `delay_depth` (the screen at -1.6 ms of 100 us/div lay outside the 1 ms record: an MHO98,
+/// mho-dev-62, issue #491); so does a time base whose channel set holds only the nearest one recorded (2 and 3
+/// channels: the time bases of `--quick`): at 2 ms/div CH1 and CH4 took 1 ms/div's 10 ms record and filled half the
+/// screen (an MHO934, mho-dev-68, issue #248).
+fn record_short(w: &super::Want, depth: u32, srate: f64) -> bool {
+    let span = 10.0 * w.tdiv * f64::from(1u32 << reach(w));
+    w.depth.is_none() && span > depth as f64 / srate * 1.001
+}
+
 fn reach(w: &super::Want) -> u32 {
     let need = (2.0 * w.delay.abs() + 2.0 * w.tdiv) / (10.0 * w.tdiv);
     if w.depth.is_some() || !need.is_finite() || need <= 1.0 {
@@ -1118,7 +1128,8 @@ mod tests {
     }
 
     // Break it catches: a screen far from the trigger left outside the record (100 us/div at -1.6 ms, issue #491),
-    // the board set again at every click of the knob, a fixed depth made deeper.
+    // a record of the nearest recorded time base filling half the screen (issue #248), the board set again at every
+    // click of the knob, a fixed depth made deeper.
     #[test]
     fn a_far_horizontal_position_doubles_the_record_in_steps() {
         use crate::board::Board;
@@ -1137,8 +1148,35 @@ mod tests {
         assert_eq!(at(&mut w, 100e-6, -1.7e-3), 2);
         assert_eq!(at(&mut w, 100e-6, -1.95e-3), 3);
         assert_eq!(at(&mut w, 1e-9, 1e3), 20);
+        // the record the screen asks for, from the model's f32 time base: not short; 1 ms/div's 10 ms record taken
+        // at 2 ms/div (CH1 and CH4 of an MHO934, issue #248): short
+        assert!(!record_short(&w_at(&mut w, 1e-3_f32 as f64, 0.0), 10_000, 1e6));
+        assert!(record_short(&w_at(&mut w, 2e-3_f32 as f64, 0.0), 10_000, 1e6));
+        assert!(record_short(&w_at(&mut w, 100e-6, -1.6e-3), 125_000, 125e6));
         w.depth = Some((1e9, 1_000_000));
         assert_eq!(at(&mut w, 100e-6, -1.6e-3), 0);
+        assert!(!record_short(&w_at(&mut w, 2e-3, 0.0), 10_000, 1e6), "a fixed depth stays");
+    }
+
+    // Break it catches: 2 V/div at 50 ohm left standing, where no 50 ohm setting is recorded and the input stayed at
+    // 1 Mohm (a 50 ohm source read double: an MHO934, issue #248); 1 V/div or 1 Mohm changed.
+    #[test]
+    fn fifty_ohm_takes_one_volt_per_division_at_most() {
+        use crate::model::{Coupling, Model, VSCALES};
+        use crate::platform::Platform;
+        let mut m = Model::default();
+        m.ch[0].coupling = Coupling::Dc50;
+        m.ch[0].vscale = VSCALES.iter().position(|&s| s == 2.0).unwrap();
+        m.ch[1].vscale = m.ch[0].vscale;
+        assert!(m.fit_platform());
+        assert_eq!((VSCALES[m.ch[0].vscale], m.ch[0].vfine), (1.0, 1.0));
+        assert_eq!(VSCALES[m.ch[1].vscale], 2.0, "1 Mohm keeps its scale");
+        assert!(!m.fit_platform());
+    }
+
+    fn w_at(w: &mut super::super::Want, tdiv: f64, delay: f64) -> super::super::Want {
+        (w.tdiv, w.delay) = (tdiv, delay);
+        w.clone()
     }
 
     // Break it catches: the switch-on set sent again at a new setting (the input relays click at each change), a
