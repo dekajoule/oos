@@ -10,7 +10,7 @@
   one W25Q128 family; the type W25Q128JV comes from the package marking (`../hardware/datasheets.md`).
 - The RK3399 does not see that flash. It talks over **SPI1 (`/dev/spidev1.0`, pins GPIO1_A7/B0/B1/B2)** to a boot monitor
   on the FPGA side, which understands short ASCII commands framed by `\r`.
-- After the image is running the FPGA brings up its PCIe endpoint (Xilinx XDMA, 10ee:7022, Gen2 x2). Only then may the
+- After the image is running the FPGA brings up its PCIe endpoint (Xilinx XDMA, 10ee:7022). Only then may the
   RK3399 PCIe host driver probe. That is why `pcie-rockchip` is built as a module.
 
 ## `spi2boot <hexaddr>` (what boots the scope)
@@ -43,14 +43,26 @@ The other monitor command is `\rPROG\r` (flash erase/program, `fpga-image.md`). 
 
 Recovery when PCIe is gone: stop the application, `rmmod xdma pcie_rockchip`, `spi2boot <addr>`, wait, `insmod` both again.
 
-## Confirmed under OOS
+## Historical OOS observation
 
-Verified on the unit with Linux 6.12.115+, from the OOS development initramfs:
+Verified on the unit with Linux 6.12.115+, from the OOS development initramfs, under the earlier Gen2 host request:
 `oos-hw fpga-boot 0x400000` (spidev1.0, mode 0, 8 bit, 10 MHz), 10 s, `insmod pcierockchiphost.ko`: link at first try,
 `10ee:7022` endpoint, 5.0 GT/s x2, BAR0 0xfa000000 (64 KiB), BAR1 0xfa010000 (32 KiB), same as stock;
 `insmod xdma.ko poll_mode=1`: `/dev/xdma0_{control,bypass,c2h_0,h2c_0,events_*}`; register 0x4000 = **0xe2072115**
 (the stock FPGA version), 0x4034 = 0x2020 (stopped), 0x4044/0x4048 = FPGA DNA. Scripted as `oos-fpga-up`, register access as
 `oos-hw rd/wr` (`tools/hw/oos-hw.c`).
+
+The current board device tree requests Gen1 and configures four lanes at the root port. The historical
+5.0 GT/s x2 measurement identifies a negotiated state. The endpoint's advertised maximum speed and width
+were not read. Initial training sets the width at 2.5 GT/s before the driver requests its speed retrain,
+so Gen1 x2 is the expectation if this endpoint trains at the same width. Verify both ports and useful DMA
+throughput in the [cold-boot check](cold-boot.md#11-before-the-register-steps-fpga-bootmd-pllmd).
+
+After 8b/10b line encoding and before PCIe protocol overhead, Gen1 x2 provides a theoretical 500 MB/s per
+direction, compared with 1000 MB/s for the historical Gen2 x2 link. Gen1 also provides 1000 MB/s if both
+ports support and negotiate four lanes. These are not measured DMA rates. Historical
+[ADR 0029](../adr/code/0029-batch-is-the-default-draw-path.md) reports that the draw paths compared the same
+at 2.5 and 5 GT/s under its listed acquisition settings; it does not establish a general throughput equivalence.
 
 `oos-fpga-up` and `oos-fpgad` load xdma.ko with `c2h_timeout=1` unless `xdma.params` in the system settings sets
 it (`poll_mode`, `interrupt_mode`, `c2h_timeout` and `h2c_timeout` 1 to 10 s, each once). A C2H read the FPGA does

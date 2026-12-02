@@ -43,8 +43,12 @@ Link Status reports the speed and width negotiated on the wire. The generic PCI 
 2.5 GT/s target if a qualifying downstream port advertises a higher speed. Whether that path can request a higher
 speed on this board is not yet verified on hardware. A cold boot of the candidate is pending. Check the advertised
 speed and width separately from the negotiated speed and width at the root port and acquisition endpoint, and
-confirm that acquisition records advance. Compare the negotiated width with the x4 request and the Gen2 x2
-endpoint described in [FPGA boot and PCIe bring-up](fpga-boot.md).
+confirm that acquisition records advance. Compare base and candidate after cold boot on the same unit: record
+negotiated speed and width, acquired records per second and useful bytes per second under matched acquisition
+conditions, including the settings in [ADR 0029](../adr/code/0029-batch-is-the-default-draw-path.md). Candidate
+cold-boot and throughput measurements are pending. Check for 2.5 GT/s and measure the actual lane width. The
+root port is configured for four lanes. An unchanged two-lane negotiation on the previously measured unit
+would give Gen1 x2. See [FPGA boot and PCIe bring-up](fpga-boot.md) for the corresponding link budget.
 
 ### 1.2 Order
 
