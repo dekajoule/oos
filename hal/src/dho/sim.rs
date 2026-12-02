@@ -1150,33 +1150,42 @@ mod tests {
     }
 
     // Break it catches: a model or a codec that sends another sample, channel or frame than the decode reads, a read
-    // that leaves bytes of the play in the stream (the smallest play at 1 ns/div), or a run that is not the same twice
+    // that leaves bytes of the play in the stream (the smallest play at 1 ns/div, also with the header and play-last),
+    // or a run that is not the same twice
     #[test]
     fn a_batch_read_against_the_unit_is_the_scene_in_every_frame() {
-        for (mask, tdiv) in [(1u32, 10e-9), (3, 10e-9), (0b0111, 10e-9), (0xf, 10e-9), (3, 1e-9), (0b0101, 1e-9)] {
-            let s = Settings { mask, tdiv, frames: 4, window: None, ..Settings::default() };
+        let plain = [(1u32, 10e-9), (3, 10e-9), (0b0111, 10e-9), (0xf, 10e-9), (3, 1e-9), (0b0101, 1e-9)];
+        let smallest = [(3, true, true), (0b0101, true, true), (3, false, false), (0b0101, true, false)];
+        let cases = plain.map(|(mask, tdiv)| (mask, tdiv, false, true)).into_iter();
+        for (mask, tdiv, header, play4) in cases.chain(smallest.map(|(m, h, p4)| (m, 1e-9, h, p4))) {
+            let s = Settings { mask, tdiv, frames: 4, window: None, header, play4, ..Settings::default() };
             let (n, bytes, u, p) = batch(&s);
-            assert_eq!(n, 4, "mask {:#x}: frames read", mask);
+            let at = format!("mask {:#x}, header {}, play4 {}", mask, header, play4);
+            assert_eq!(n, if play4 { 4 } else { 1 }, "{}: frames read", at);
             let fb = seq::frame_bytes(&s, &p);
-            assert_eq!(bytes.len(), 4 * fb, "mask {:#x}", mask);
+            assert_eq!(bytes.len(), n as usize * fb, "{}", at);
             if mask == 1 {
                 assert_ne!(fb % 8, 0, "one case has padding between the frames: four frames still decode in place");
             }
             let u = u.borrow();
-            assert!(u.stream.is_empty(), "mask {:#x}: bytes left after the read", mask);
+            assert!(u.stream.is_empty(), "{}: bytes left after the read", at);
+            let h = if header { 16 } else { 0 };
             for (k, f) in bytes.chunks_exact(fb).enumerate() {
+                if header {
+                    assert_eq!(u16::from_le_bytes([f[8], f[9]]), k as u16, "{}: the header of frame {}", at, k);
+                }
                 let trig = u.trigger_fs(k as u32).expect("recorded");
-                let v = seq::decode_volts(f, mask, CAL);
+                let v = seq::decode_volts(&f[h..], mask, CAL);
                 for c in (0..4).filter(|c| mask & (1 << c) != 0) {
-                    assert_eq!(v[c].len(), p.memsel as usize, "mask {:#x} CH{}", mask, c + 1);
+                    assert_eq!(v[c].len(), p.memsel as usize, "{} CH{}", at, c + 1);
                     let half = CAL[c].0 / crate::dho::readout::CODES_PER_DIV / 2.0;
                     for (i, &x) in v[c].iter().enumerate() {
                         let t = (trig + (i as i128 - p.pre as i128) * p.dot_fs as i128) as f64 * 1e-15;
                         let want = sine(c, t);
                         assert!(
                             (x as f64 - want).abs() <= half * 1.001 + 1e-6,
-                            "mask {:#x} frame {} CH{} point {}",
-                            mask,
+                            "{} frame {} CH{} point {}",
+                            at,
                             k,
                             c + 1,
                             i
@@ -1185,7 +1194,7 @@ mod tests {
                 }
             }
             let again = batch(&s).2.borrow().trace_text();
-            assert_eq!(u.trace_text(), again, "mask {:#x}: the same run gives the same trace", mask);
+            assert_eq!(u.trace_text(), again, "{}: the same run gives the same trace", at);
         }
     }
 
