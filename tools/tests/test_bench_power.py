@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # the tool must keep (ADR 0020), so it is far above any run on a loaded computer
 HANG = 60
 # words of the commands sent to the scope that the shell itself runs, not busybox
-SHELL_BUILTINS = {"exit", "read", "trap"}  # and `{ ...; }`, if, case, which the reader leaves out
+SHELL_BUILTINS = {"exec", "exit", "read", "trap"}  # and `{ ...; }`, if, case, which the reader leaves out
 
 # curl URL...: appends the URL to $LOG and answers like a Shelly or a Tasmota plug that is on
 CURL = r'''#!/bin/sh
@@ -329,9 +329,14 @@ class BenchPower(unittest.TestCase):
                           # as images before #735: more lines follow, and a closed reader is a panic on stderr
                           f'sleep 0.2; echo "layout       ok" || echo "panicked: Broken pipe" >&2\n')
         update.chmod(0o755)
-        script = (restart_script().replace("/etc/oos-board", str(board)).replace("/dev/ttyS0", str(tty))
+        lock = self.dir / "state.lock"
+        lock.touch()
+        script = (restart_script().replace("/oos/update/state.lock", str(lock))
+                  .replace("/etc/oos-board", str(board)).replace("/dev/ttyS0", str(tty))
                   .replace("/bin/oos-data-close", str(close)).replace("/bin/oos-update", str(update))
                   .replace("sleep 3", "sleep 0").replace("timeout 10 ", ""))  # macOS has no timeout
+        if not shutil.which("flock"):  # nor flock: test_the_lock_is_the_shells_alone takes the lock for real
+            script = script.replace("flock -n 9", "true")
         for kind, rc_want in (("OOS_BOARD=dho\n", 5), ("OOS_BOARD=mho\n", 4), ("krnl", 8), ("noreopen", 7),
                               ("tostock", 5), ("nowrite", 9)):
             run = script
@@ -387,7 +392,8 @@ class BenchPower(unittest.TestCase):
                  for p in d.iterdir()}
         progs |= {f"/bin/{p.stem}" for p in (ROOT / "fpgad" / "src" / "bin").glob("*.rs")}  # oos-update, built
         cmds = dict((m.group(1), m.group(3)) for m in re.finditer(r"^(\w+_cmd)=([\"'])(.+)\2$", TOOL, re.M))
-        self.assertTrue({"lock_cmd", "mcu_cmd", "next_cmd", "probe_cmd", "id_cmd", "verdict_cmd"} <= set(cmds),
+        names = {"lock_cmd", "busy_cmd", "mcu_cmd", "next_cmd", "probe_cmd", "id_cmd", "verdict_cmd"}
+        self.assertTrue(names <= set(cmds),
                         sorted(cmds))
         cmds["restart_sh"] = restart_script()
         for name, cmd in cmds.items():
@@ -405,27 +411,54 @@ class BenchPower(unittest.TestCase):
                          "needs flock, pidof and a shell with read -t on this computer")
     def test_the_lock_ends_with_the_session(self):
         # the scope runs lock_cmd until its input ends: the tool's end closes the session, and the lock goes at once.
-        # flock -c runs $SHELL, so the shell is one with read -t, as the scope's busybox sh is.
+        # Only the shell holds it: a program the check starts, and that leaves a process behind (as busybox timeout
+        # does for up to a second), does not keep it; and a refusal (exit 8) lets it go at once too.
         cmd = re.search(r'^lock_cmd="(.+)"$', TOOL, re.M).group(1)
         lock = self.dir / "state.lock"
+        lock.touch()
         sh, args = a_shell_with_read_t()
-        shell = self.dir / "sh-with-read-t"
-        shell.write_text(f'#!/bin/sh\nexec {sh} {" ".join(args)} "$@"\n')
-        shell.chmod(0o755)
         update = self.dir / "oos-update"
-        update.write_text('#!/bin/sh\necho "boot magic   OOSK (next power-on: OOS)"\n')
-        update.chmod(0o755)
         nxt = re.search(r"^next_cmd='(.+)'$", TOOL, re.M).group(1).replace("/bin/oos-update", str(update))
         nxt = nxt.replace("timeout 10 ", "")  # macOS has no timeout
-        cmd = cmd.replace("$lock", str(lock)).replace("$bound", "90").replace("$next_cmd", nxt)
-        p = subprocess.Popen(["sh", "-c", cmd], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, text=True, env=dict(os.environ, SHELL=str(shell)))
-        self.assertEqual(p.stdout.readline().strip(), "held")
-        self.assertNotEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0, "held while it runs")
-        p.stdin.close()
-        p.wait(timeout=HANG)  # it ends (with read's exit code at the end of input), and the lock is free
-        self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0, "free after the end")
+        busy = re.search(r"^busy_cmd='(.+)'$", TOOL, re.M).group(1)
+        cmd = (cmd.replace("$lock", str(lock)).replace("$bound", "90").replace("$busy_cmd", busy)
+               .replace("$next_cmd", nxt))
+        for magic, rc_want in (("OOSK (next power-on: OOS)", None), ("KRNL (next power-on: stock Android)", 8)):
+            update.write_text(f'#!/bin/sh\nsleep 3 </dev/null >/dev/null 2>&1 &\necho "boot magic   {magic}"\n')
+            update.chmod(0o755)
+            p = subprocess.Popen([sh, *args, "-c", cmd], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            if rc_want is None:
+                self.assertEqual(p.stdout.readline().strip(), "held")
+                self.assertNotEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0, "held")
+                p.stdin.close()
+            rc = p.wait(timeout=HANG)
+            if rc_want:
+                self.assertEqual(rc, rc_want, "a refusal")
+            self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0,
+                             f"{magic}: free at once after the end, although the check's child still runs")
 
+    @unittest.skipUnless(shutil.which("flock") and shutil.which("pidof"), "needs flock and pidof on this computer")
+    def test_the_lock_is_the_shells_alone(self):
+        # the restart script holds the update lock in its own shell; oos-data-close, which may leave a process behind,
+        # does not get it, so the lock goes when the script ends (here: no cut, exit 5)
+        lock, board, tty, order = (self.dir / n for n in ("state.lock", "oos-board", "ttyS0", "order"))
+        lock.touch()
+        board.write_text("OOS_BOARD=dho\n")
+        close, update = self.dir / "oos-data-close", self.dir / "oos-update"
+        close.write_text(f'#!/bin/sh\nsleep 3 </dev/null >/dev/null 2>&1 &\n'
+                         f'flock -n {lock} true && echo "free during $1" >> {order} ||\n'
+                         f'echo "held during $1" >> {order}\n')
+        update.write_text('#!/bin/sh\necho "boot magic   OOSK (next power-on: OOS)"\n')
+        for f in (close, update):
+            f.chmod(0o755)
+        script = (restart_script().replace("/oos/update/state.lock", str(lock)).replace("/etc/oos-board", str(board))
+                  .replace("/dev/ttyS0", str(tty)).replace("/bin/oos-data-close", str(close))
+                  .replace("/bin/oos-update", str(update)).replace("sleep 3", "sleep 0").replace("timeout 10 ", ""))
+        p = subprocess.run(["sh", "-s"], input=script, capture_output=True, text=True, timeout=HANG)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertEqual(order.read_text().split("\n")[:2], ["held during close", "held during reopen"])
+        self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0,
+                         "free at once after the script, although oos-data-close's children still run")
 
 if __name__ == "__main__":
     unittest.main()

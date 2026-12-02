@@ -124,10 +124,14 @@ lock=/oos/update/state.lock
 # the next power-on must be known to boot OOS (oos-update status reads the boot magic, fpgad/src/bin/oos-update.rs; it
 # takes no lock; 10 s at most), else the cut may start stock, which has no SSH: exit 8, nothing switched; --to-stock
 # leaves the check out. grep reads all of its answer: an oos-update before #735 panics when its reader closes early
-next_cmd='timeout 10 /bin/oos-update status --quick | grep "next power-on: OOS" >/dev/null || exit 8;'
+next_cmd='timeout 10 /bin/oos-update status --quick 9<&- | grep "next power-on: OOS" >/dev/null || exit 8;'
 [ $to_stock = 0 ] || next_cmd=
 bound=$((wait + 60))
-lock_cmd="flock -n $lock -c 'if pidof oos-update; then echo busy; exit 3; fi; $next_cmd echo held; read -t $bound _'"
+# The scope's shell holds the lock itself, on descriptor 9, and closes it for the programs it starts (`9<&-`): what
+# they leave behind cannot keep it. busybox timeout does leave its watcher for up to a second, and with `flock FILE
+# -c` that watcher kept the lock after a refusal (seen on the unit, 2026-12-01).
+busy_cmd='if pidof oos-update; then echo busy; exit 3; fi;'
+lock_cmd="exec 9<$lock && flock -n 9 || exit 1; $busy_cmd $next_cmd echo held; read -t $bound _"
 tmp=
 held=
 holder=
@@ -150,7 +154,7 @@ hold() {
 				[ $force = 1 ] && { echo "the scope does not answer: --force, cutting anyway" >&2; holder=; return 0; }
 				stop "the scope does not answer: it may be installing an update (--force once that is ruled out)"
 			fi
-			stop "the update lock of the scope is taken, or flock is missing there (exit $rc)"
+			stop "the update lock of the scope is taken, or flock or the lock file is missing there (exit $rc)"
 		fi
 		sleep 1 3>&-
 		i=$((i + 1))
@@ -187,25 +191,26 @@ trap release EXIT
 # write, so the tool knows the difference between the two.
 stock="the next power-on is not known to boot OOS (oos-update status did not say so: one-shot mode, a start not"
 stock="$stock confirmed, or the card not readable): nothing switched; --to-stock to cut anyway"
-mcu_cmd="flock -n $lock sh -s"
+mcu_cmd="sh -s"
 restart_sh=$(cat <<'EOF'
 trap '' HUP PIPE
 restart() {
+	exec 9</oos/update/state.lock && flock -n 9 || exit 1
 	if pidof oos-update; then echo busy; exit 3; fi
 	echo held
 	grep -qx OOS_BOARD=dho /etc/oos-board || { echo "not a dho board"; exit 4; }
-	[ "$to_stock" = 1 ] || timeout 10 /bin/oos-update status --quick | grep "next power-on: OOS" >/dev/null ||
+	[ "$to_stock" = 1 ] || timeout 10 /bin/oos-update status --quick 9<&- | grep "next power-on: OOS" >/dev/null ||
 		{ echo "not OOS"; exit 8; }
-	/bin/oos-data-close close || { echo "the card could not be closed"; exit 6; }
+	/bin/oos-data-close close 9<&- || { echo "the card could not be closed"; exit 6; }
 	echo closed
 	printf '\372\005\003\074\257' >/dev/ttyS0 || {
 		echo "the frame could not be written"
-		/bin/oos-data-close reopen || echo "the card could not be made writable again"
+		/bin/oos-data-close reopen 9<&- || echo "the card could not be made writable again"
 		exit 9
 	}
 	echo sent
 	sleep 3
-	/bin/oos-data-close reopen || { echo "the card could not be made writable again"; exit 7; }
+	/bin/oos-data-close reopen 9<&- || { echo "the card could not be made writable again"; exit 7; }
 	echo "not restarted"
 	exit 5
 }
@@ -229,7 +234,7 @@ mcu_restart() {
 		echo "restart sent: the session ended after the frame was written, as the cut ends it" \
 			"(--until-started confirms the start)"
 		;;
-	1) stop "mcu: the update lock of the scope is taken, or flock is missing there" ;;
+	1) stop "mcu: the update lock of the scope is taken, or flock or the lock file is missing there" ;;
 	3) stop "mcu: oos-update runs on the scope: wait until it is done" ;;
 	4) stop "mcu: not a dho board (the restart frame is the dho front panel's)" ;;
 	5) stop "mcu: the MCU did not cut the power within 3 s; the card is writable again, the USB stick stays unmounted" ;;
