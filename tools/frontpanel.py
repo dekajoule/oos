@@ -3,16 +3,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """frontpanel.py: talk to the DHO800/DHO900 front-panel MCU over UART0 (protocol in docs/protocols/frontpanel.md).
 
-Run it ON THE SCOPE under OOS (Python 3, no extra modules). Do not run it under stock Android: there the Rigol
-Launcher reads /dev/ttyS0 and both readers would lose bytes.
+Run it ON THE SCOPE under OOS (Python 3, no extra modules), or on a computer with a USB serial adapter on the panel's
+UART (FRONTPANEL_DEV names it, e.g. /dev/cu.usbserial-1410 on macOS). Do not run it under stock Android: there the
+Rigol Launcher reads /dev/ttyS0 and both readers would lose bytes.
 
     frontpanel.py dump                 print every frame (cmd, data) while you press keys and turn knobs
     frontpanel.py leds 0x0 0x0 0x0     set the LED bitmasks (LEDs 0-7, 8-15, 16-18)
     frontpanel.py selftest             CRC and framing self test (runs anywhere)
 """
-import os, sys, termios, tty
+import os, struct, sys, termios, tty
 
-DEV = "/dev/ttyS0"
+DEV = os.environ.get("FRONTPANEL_DEV", "/dev/ttyS0")
 
 # Key code = the frame's DATA byte (the stock reader ignores cmd). Release = data 0x00.
 # Source: DHO900 user guide 4.4.1; "?" = not yet confirmed on the unit.
@@ -49,14 +50,35 @@ def frame(cmd, data):
     return bytes((0xFA, cmd & 0xff, data & 0xff, crc7(cmd, data), 0xAF))
 
 
+# macOS: IOSSIOSPEED, _IOW('T', 2, speed_t) with an 8-byte speed_t, sets a rate termios has no constant for
+IOSSIOSPEED = 0x80085402
+
+
+def speed_plan(platform, b1500000=None):
+    """How the port gets BAUD on `platform` (sys.platform): ("termios", value) for a speed termios sets, or
+    ("ioctl", None) for macOS, which sets it after tcsetattr. Linux has a constant for it (B1500000, octal 0o010012
+    when Python's termios lacks the name); the BSDs take the rate itself as the speed. Any other system: ValueError."""
+    if platform.startswith("linux"):
+        return ("termios", b1500000 if b1500000 is not None else 0o010012)
+    if platform == "darwin":
+        return ("ioctl", None)
+    if platform.startswith(("freebsd", "openbsd", "netbsd", "dragonfly")):
+        return ("termios", BAUD)
+    raise ValueError(f"frontpanel.py: no way known to set {BAUD} baud on {platform}")
+
+
 def open_port():
+    how, speed = speed_plan(sys.platform, getattr(termios, "B1500000", None))
     fd = os.open(DEV, os.O_RDWR | os.O_NOCTTY)
     tty.setraw(fd)
     attrs = termios.tcgetattr(fd)
-    speed = getattr(termios, "B1500000", 0o010012)
-    attrs[4] = attrs[5] = speed
+    if how == "termios":
+        attrs[4] = attrs[5] = speed
     attrs[2] = (attrs[2] & ~(termios.PARENB | termios.CSTOPB | termios.CSIZE | termios.CRTSCTS)) | termios.CS8 | termios.CREAD | termios.CLOCAL
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    if how == "ioctl":
+        import fcntl
+        fcntl.ioctl(fd, IOSSIOSPEED, struct.pack("L", BAUD))
     return fd
 
 
