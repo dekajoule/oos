@@ -1766,6 +1766,30 @@ fn a_full_retained_bound_refuses_and_counts_queue_full() {
     assert_eq!(l.charged(Owner::Retained), 0);
 }
 
+// Break it catches (review of #812): a STOP's record refused at the bound of the retained records replacing the one
+// before it, so the screen lost the record it shows; or the refused one counted as a frame left out.
+#[test]
+fn a_refused_stop_record_keeps_the_one_before_it() {
+    let c = fresh();
+    let (pipe, _w) = retaining(c);
+    let l = pipe.pool.ledger();
+    l.declare(Owner::Retained, 2);
+    let frame = |seq| Frame { seq, ..Default::default() };
+    let mut g = crate::board::Shared::default();
+    assert!(g.keep_replay(frame(1)));
+    g.queue.push_back(frame(2));
+    // the bound is full: the next view's record is refused, the one shown stays, charged
+    assert!(!g.keep_replay(frame(3)));
+    assert_eq!(g.replay.as_ref().map(|k| k.frame().seq), Some(1));
+    assert_eq!((l.charged(Owner::Retained), l.refused(Owner::Retained), c.by_cause().1), (2, 1, 0));
+    // room again (the screen took the queued frame): the next view's record replaces it, the old charge back
+    assert!(g.queue.pop_front().is_some());
+    assert!(g.keep_replay(frame(4)));
+    assert_eq!((g.replay.as_ref().map(|k| k.frame().seq), l.charged(Owner::Retained)), (Some(4), 1));
+    drop(g);
+    assert_eq!((l.charged(Owner::Retained), l.failed()), (0, 0));
+}
+
 // Break it catches: a drawn set or the Average's runs uncharged while the screen has not taken them, or still charged
 // once merged, taken, or left out at a switch of the screen's mode; a set the ledger refuses drawn anyway.
 #[test]

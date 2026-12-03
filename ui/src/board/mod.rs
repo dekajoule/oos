@@ -554,6 +554,11 @@ impl Kept {
         }
     }
 
+    #[cfg(test)]
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
     /// The record, its charge given back.
     pub fn into_frame(mut self) -> Frame {
         std::mem::take(&mut self.frame)
@@ -645,6 +650,16 @@ impl Shared {
     /// The queued frames in flight (`pipe::InFlight::queue`): all but the re-read ones, never an acquisition.
     pub fn queued(&self) -> u64 {
         self.queue.iter().filter(|f| !f.reread).count() as u64
+    }
+
+    /// `f`, read again from the stored record for the view of a STOP, becomes the record for the screen (`replay`),
+    /// charged first (`Kept`). False when the ledger refuses it: the record before it stays, and `f` is counted only
+    /// as a refused charge (`Ledger::refused`), never as a frame left out: a view read again is no acquisition of its
+    /// own (ADR 0088 decision 7).
+    pub fn keep_replay(&mut self, f: Frame) -> bool {
+        let Some(k) = Kept::new(f) else { return false };
+        self.replay = Some(k);
+        true
     }
 
     /// Leaves every queued frame out: counted in `dropped` and in the pipeline's counters `c` under `cause`, except

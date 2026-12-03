@@ -131,8 +131,8 @@ impl StopRun {
                 let m = lock(out).cores.then_some(cores);
                 let f =
                     Frame { stamp, fixed_ti: Some(ti), ..decode_with(&bytes[..fb.min(bytes.len())], &rb, lp, *n, m) };
-                // charged until the screen takes it (`Kept`); refused at the bound, the screen keeps what it shows
-                lock(out).replay = crate::board::Kept::new(f);
+                // charged until the screen takes it; refused at the bound, the record before it stays
+                lock(out).keep_replay(f);
             }
             _ => clock.sleep_us(20000),
         }
