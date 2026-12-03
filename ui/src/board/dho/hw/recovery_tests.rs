@@ -15,6 +15,8 @@ struct Fault {
     la: bool,
     la_errors: usize,
     fail_la: bool,
+    /// while set: the play never reports done, and each look at it runs this (a settings change during the wait)
+    no_trigger: Option<Box<dyn Fn()>>,
 }
 struct Bar(sim::Bar, Rc<RefCell<Fault>>);
 impl Bus for Bar {
@@ -31,6 +33,10 @@ impl Bus for Bar {
     }
     fn rd(&mut self, off: u32) -> u32 {
         let v = self.0.rd(off);
+        if let (0x4080, Some(cut)) = (off, &self.1.borrow().no_trigger) {
+            cut();
+            return v & !oos_hal::dho::scu::PLAYINFO_DONE;
+        }
         if off == 0x4034 {
             self.1.borrow().status.unwrap_or(v)
         } else {
@@ -446,6 +452,58 @@ fn a_failed_capture_counts_one_unknown_and_still_recovers() {
     }
     assert!(counts(c, &l)[0] > acquired, "acquisition resumes after the recovery");
     assert_eq!(counts(c, &l)[4], 1);
+}
+
+// Break it catches (ADR 0088 decision 7): a batch the loop reads not timed as one READ and one INTK, its payload not
+// the frames and bytes it read, or a failed read or a wait cut by new settings timed or counted as a read. The loop's
+// own clocks, which no other test adds to.
+#[test]
+fn a_batch_read_laps_read_and_intake_and_adds_its_payload() {
+    use crate::stages::Stage;
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    let c = own_counters(&mut l);
+    let k: &'static crate::stages::Clocks = Box::leak(Box::default());
+    l.batch.clocks = k;
+    // [READ wall, READ cpu, INTK wall, INTK cpu], and the payload of the reads
+    let laps =
+        || [k.wall(Stage::Read), k.cpu(Stage::Read), k.wall(Stage::Intake), k.cpu(Stage::Intake)].map(|t| t.count());
+    let payload = || -> Vec<u64> {
+        let a = k.answer();
+        a.rsplit(';').next().unwrap().split(',').skip(1).map(|x| x.parse().unwrap()).collect()
+    };
+    l.pass();
+    let (s, p) = l.config.current.clone().unwrap();
+    let fb = seq::frame_bytes(&s, &p) as u64;
+    let acquired = counts(c, &l)[0];
+    assert!(acquired > 0);
+    assert_eq!(laps(), [1; 4], "one read, one intake");
+    assert_eq!(payload(), [1, acquired, acquired * fb], "the frames and bytes of the batch");
+    assert_eq!(k.wall(Stage::Step).count(), 0, "the frame loop's stages are not the thread's");
+    // a failed read: neither timed nor counted
+    let next = f.borrow().reads + 1;
+    f.borrow_mut().stall = next;
+    l.pass();
+    assert_eq!(counts(c, &l)[4], 1, "one failed capture");
+    assert_eq!((laps(), payload()), ([1; 4], vec![1, acquired, acquired * fb]));
+    for _ in 0..12 {
+        l.pass();
+    }
+    // after the recovery every read is timed once and counted with its frames and bytes
+    let (reads, frames) = (payload()[0], counts(c, &l)[0]);
+    assert!(reads > 1 && laps() == [reads; 4] && payload() == [reads, frames, frames * fb], "{:?}", payload());
+    // new settings while the wait for the trigger goes on: the wait is cut, neither timed nor counted
+    let (out, stamp) = (l.out.clone(), lock(&l.out).stamp);
+    f.borrow_mut().no_trigger = Some(Box::new(move || lock(&out).stamp = stamp + 1));
+    l.pass();
+    f.borrow_mut().no_trigger = None;
+    assert_eq!(lock(&l.out).stamp, stamp + 1, "the wait was cut");
+    assert_eq!((laps(), payload()), ([reads; 4], vec![reads, frames, frames * fb]));
+    assert_eq!((counts(c, &l)[0], counts(c, &l)[4]), (frames, 1), "nothing acquired, nothing lost");
+    // and the next read with the new settings is
+    l.pass();
+    let frames = counts(c, &l)[0];
+    assert_eq!((laps(), payload()), ([reads + 1; 4], vec![reads + 1, frames, frames * fb]));
 }
 
 // Break it catches: frames the loop hands the deposit pipe (`BatchRun::take`, `Pipe::feed`) or its queue counted in
