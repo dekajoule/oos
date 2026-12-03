@@ -508,6 +508,14 @@ impl Ui {
         }
     }
 
+    /// The red note of the status line while channels clip (`channel_clipping`), naming them in order; None while none
+    /// does.
+    pub(super) fn clipping_note(&self) -> Option<String> {
+        let clip: Vec<String> =
+            (0..NCH).filter(|&c| self.channel_clipping(c)).map(|c| format!("CH{}", c + 1)).collect();
+        (!clip.is_empty()).then(|| format!("Clipping: {} \u{b7} raise V/div or move the trace", clip.join(" ")))
+    }
+
     /// Status line inside the top of the plot: touch lock, history position and search count on the left; a source that
     /// is not the live hardware on the right.
     pub(super) fn draw_info(&self, cv: &mut Canvas) {
@@ -533,10 +541,7 @@ impl Ui {
         }
         let mut x = g.x + 8;
         // a channel at an end of the range its samples can read: said in red, first on the line
-        let clip: Vec<String> =
-            (0..NCH).filter(|&c| self.channel_clipping(c)).map(|c| format!("CH{}", c + 1)).collect();
-        if !clip.is_empty() {
-            let note = format!("Clipping: {} \u{b7} raise V/div or move the trace", clip.join(" "));
+        if let Some(note) = self.clipping_note() {
             x = backed_text(cv, &f.sb, x, y, &note, RED) + 16;
         }
         if self.m.touch_lock {

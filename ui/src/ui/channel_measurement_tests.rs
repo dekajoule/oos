@@ -378,6 +378,14 @@ fn a_clipped_record_is_named_and_answered() {
     let sine = |lo: f32, hi: f32| -> Vec<f32> {
         (0..count).map(|k| (0.5 * (k as f32 * std::f32::consts::TAU / 400.0).sin()).clamp(lo, hi)).collect()
     };
+    // the red note sits at the start of the status line, at the top left of the plot
+    let red_in_note = |ui: &mut Ui| {
+        let mut cv = Canvas::new(1024, 600);
+        ui.render(&mut cv);
+        let g = ui.plot.grid;
+        let band = (g.y..g.y + 24).flat_map(|y| (g.x..g.x + g.w / 2).map(move |x| (x, y)));
+        band.filter(|&(x, y)| cv.px[(y * cv.w + x) as usize] & 0xff_ffff == RED).count()
+    };
     let cases = [
         ("fits", sine(-1.0, 1.0), Some((-1.0, 1.0)), true, false),
         ("top", sine(-1.0, 0.3), Some((-1.0, 0.3)), true, true),
@@ -403,6 +411,10 @@ fn a_clipped_record_is_named_and_answered() {
         ui.m.ch[0].on = on;
         assert_eq!(ui.channel_clipping(0), want, "{name}");
         assert!(!ui.channel_clipping(1), "{name}: CH2 has no range");
+        let note = want.then(|| "Clipping: CH1 \u{b7} raise V/div or move the trace".to_string());
+        assert_eq!(ui.clipping_note(), note, "{name}: the note names the clipping channels");
+        let red = red_in_note(&mut ui);
+        assert_eq!(red > 0, want, "{name}: red pixels of the note at the top of the plot: {red}");
         let cv = Canvas::new(1024, 600);
         let answer = scpi.exec_line(&mut ui, &cv, ":CHANnel1:CLIPping?");
         assert_eq!(String::from_utf8_lossy(&answer).trim(), if want { "1" } else { "0" }, "{name}");
