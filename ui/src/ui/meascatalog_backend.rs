@@ -134,7 +134,7 @@ pub(in crate::ui) struct State {
     worker: Option<Worker<Job, Finished>>,
     submitted: usize,
     stats_epoch: u64,
-    sampled_capture: Option<u64>,
+    sampled_capture: u64,
     stats: Vec<(Row, u64, Key, u64)>,
     small: Vec<Small>,
 }
@@ -341,7 +341,7 @@ impl Ui {
                 inputs,
                 model: self.m.clone(),
                 cached,
-                capture: self.counts.records,
+                capture: state.sampled_capture,
                 stats_epoch,
             };
             if worker.submit(job).is_ok() {
@@ -360,12 +360,13 @@ impl Ui {
     pub(in crate::ui) fn new_catalog_capture(&self) -> Option<u64> {
         let capture = self.counts.records;
         let mut state = self.azr.catalog_measurements.borrow_mut();
-        if capture == 0 || state.sampled_capture.replace(capture) == Some(capture) {
+        if capture == 0 || state.sampled_capture == capture {
             return None;
         }
         if self.last[0].as_ref().and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.reread) {
             return None;
         }
+        state.sampled_capture = capture;
         Some(capture)
     }
     pub(in crate::ui) fn queue_catalog_statistics(&self, row: Row, capture: u64) {
@@ -381,7 +382,7 @@ impl Ui {
     pub(in crate::ui) fn reset_catalog_statistics(&self) {
         let mut state = self.azr.catalog_measurements.borrow_mut();
         state.stats.clear();
-        state.sampled_capture = None;
+        state.sampled_capture = 0;
         state.stats_epoch = state.stats_epoch.checked_add(1).expect("catalog statistics generation exhausted");
     }
     pub(in crate::ui) fn poll_catalog_measurements(&mut self) {
@@ -399,7 +400,7 @@ impl Ui {
             let mut accepted = Vec::new();
             {
                 let mut state = self.azr.catalog_measurements.borrow_mut();
-                let capture = self.counts.records;
+                let capture = state.sampled_capture;
                 let epoch = state.stats_epoch;
                 state.stats.retain(|(_, c, _, e)| (*c, *e) == (capture, epoch));
                 let matches_delivery = (answer.capture, answer.stats_epoch) == (capture, epoch);
@@ -409,26 +410,26 @@ impl Ui {
                 if !retry {
                     state.pending.retain(|(key, _)| *key != answer.key);
                 }
+                if matches_delivery {
+                    state.stats.retain(|(row, _, key, _)| {
+                        if *key != answer.key {
+                            return true;
+                        }
+                        if let Ok(values) = &answer.result {
+                            if let Some((_, value)) = values.iter().find(|(id, _)| *id == row.0) {
+                                accepted.push((*row, *value));
+                            }
+                        }
+                        false
+                    });
+                }
                 if current {
-                    if matches_delivery {
-                        state.stats.retain(|(row, _, key, _)| {
-                            if *key != answer.key {
-                                return true;
-                            }
-                            if let Ok(values) = &answer.result {
-                                if let Some((_, value)) = values.iter().find(|(id, _)| *id == row.0) {
-                                    accepted.push((*row, *value, capture));
-                                }
-                            }
-                            false
-                        });
-                    }
                     state.put(answer);
                     changed = true;
                 }
             }
-            for (row, value, capture) in accepted {
-                self.accept_catalog_stat(row, value, capture);
+            for (row, value) in accepted {
+                self.accept_catalog_stat(row, value);
             }
         }
         let pending = self.azr.catalog_measurements.borrow().pending.iter().map(|(_, row)| *row).collect::<Vec<_>>();
@@ -789,9 +790,10 @@ mod tests {
         put(&mut ui, 0, (0..400_000).map(|i| if i % 20 < 10 { 0.0 } else { 2.0 }).collect(), 0., 1e-9);
         ui.m.cat = vec![row(tile(measures::power::RIPPLE))];
         ui.counts.records = 1;
+        let capture = ui.new_catalog_capture().unwrap();
         let ids = [WaveId::Ref(0), WaveId::Ref(1), WaveId::Ref(2), WaveId::Ref(3)];
         assert!(ui.catalog_reading(tile(measures::power::RIPPLE), ids).computing);
-        ui.queue_catalog_statistics(row(tile(measures::power::RIPPLE)), 1);
+        ui.queue_catalog_statistics(row(tile(measures::power::RIPPLE)), capture);
         assert_eq!(wait(&mut ui, tile(measures::power::RIPPLE)).value, 2.);
         assert_eq!(ui.measurement_statistics_snapshot_for_test()[0].0, 1);
         for _ in 0..20 {
@@ -869,20 +871,66 @@ mod tests {
     }
 
     #[test]
+    fn stop_reread_preserves_the_in_flight_channel_stat_once() {
+        let mut ui = fixture();
+        let ch = WaveId::Ch(0);
+        ui.m.ch[0].on = true;
+        ui.m.cat = vec![(measures::power::RIPPLE, ch, ch, ch, ch)];
+        let (worker, jobs, send) = Worker::manual();
+        ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
+        let mut record = Ui::blank_record();
+        record.dt = 1e-9;
+        record.ch[0] = vec![0., 2., 0., 2.];
+        ui.last[0] = Some(record);
+        ui.counts.records = 1;
+        ui.meas_bg.new = true;
+        ui.step(0.01);
+        let held = jobs.try_recv().unwrap();
+
+        let record = ui.last[0].as_mut().unwrap();
+        record.raw = Some(crate::wave::Raw {
+            frame: Arc::new(crate::board::Frame {
+                reread: true,
+                seq: 2,
+                dt: record.dt,
+                ch: [vec![0., 5., 0., 5.], vec![], vec![], vec![]],
+                ..Default::default()
+            }),
+            i0: 0,
+            i1: 4,
+            t0: 0.,
+            conditioned: false,
+        });
+        ui.counts.records += 1;
+        ui.meas_bg.new = true;
+        ui.step(0.01);
+        assert!(send.send(held.finish()).is_ok());
+        ui.poll_catalog_measurements();
+        assert_eq!((ui.results.rows[0].n, ui.results.rows[0].sum), (1, 2.));
+        assert!(ui.azr.catalog_measurements.borrow().cache.is_empty());
+        assert!(send.send(jobs.try_recv().unwrap().finish()).is_ok());
+        ui.poll_catalog_measurements();
+        assert_eq!(ui.catalog_reading(tile(measures::power::RIPPLE), [ch; 4]).value, 5.);
+        assert_eq!((ui.results.rows[0].n, ui.results.rows[0].sum), (1, 2.));
+    }
+
+    #[test]
     fn clear_cancels_old_accounting_even_when_capture_number_is_reused() {
         let mut ui = fixture();
         put(&mut ui, 0, (0..400_000).map(|i| if i % 20 < 10 { 0.0 } else { 2.0 }).collect(), 0., 1e-9);
         ui.m.cat = vec![row(tile(measures::power::RIPPLE))];
         ui.counts.records = 1;
+        let capture = ui.new_catalog_capture().unwrap();
         let ids = [WaveId::Ref(0), WaveId::Ref(1), WaveId::Ref(2), WaveId::Ref(3)];
         let _ = ui.catalog_reading(tile(measures::power::RIPPLE), ids);
-        ui.queue_catalog_statistics(row(tile(measures::power::RIPPLE)), 1);
+        ui.queue_catalog_statistics(row(tile(measures::power::RIPPLE)), capture);
         // Hold a finished answer before UI delivery, then clear and reuse sequence1.
         let answer =
             ui.azr.catalog_measurements.borrow_mut().worker.as_mut().unwrap().wait(Duration::from_secs(20)).unwrap();
         ui.clear_display();
         ui.counts.records = 1;
-        ui.queue_catalog_statistics(row(tile(measures::power::RIPPLE)), 1);
+        let capture = ui.new_catalog_capture().unwrap();
+        ui.queue_catalog_statistics(row(tile(measures::power::RIPPLE)), capture);
         let (worker, _jobs, send) = Worker::manual();
         ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
         assert!(send.send(answer).is_ok());

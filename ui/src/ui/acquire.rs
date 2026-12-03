@@ -1109,11 +1109,11 @@ impl Ui {
         // the measurements of the newest record (in the background: when they are done, also after a stop)
         self.meas_poll();
         if std::mem::take(&mut self.meas_bg.new) {
+            let capture = self.new_catalog_capture();
             let rows = self.meas_rows();
             self.trend_update(self.results.rows.is_empty(), &rows);
             self.results.rows.resize(rows.len(), MStat::default());
             self.counter_update();
-            let capture = self.new_catalog_capture();
             for (i, row) in rows.iter().enumerate() {
                 if let Some(entry) =
                     i.checked_sub(self.m.meas.len() + self.m.meas2.len()).and_then(|i| self.m.cat.get(i)).copied()
