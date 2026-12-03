@@ -424,7 +424,9 @@ impl Ui {
     /// Waits for the decode that is out to finish without taking its result, so the next frame finds it.
     #[cfg(test)]
     pub(super) fn decoder_wait_ready_for_test(&self) {
-        self.azr.reference_decode.borrow_mut().worker.as_mut().expect("deep decode worker").wait_ready().unwrap();
+        let mut cache = self.azr.reference_decode.borrow_mut();
+        let worker = cache.worker.as_mut().expect("deep decode worker");
+        worker.wait_ready().expect("decode completion event");
     }
     pub(super) fn decoder_source_step(&self, source: Option<usize>, optional: bool, delta: i32) -> Option<usize> {
         let mut sources: Vec<_> = self.decoder_sources().into_iter().map(Some).collect();
