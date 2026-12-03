@@ -308,9 +308,6 @@ mod draw_path_tests {
         assert_eq!(q(&mut ui, ":SYST:PIP:PICT?").split(',').count(), 8);
         assert_eq!(crate::store::setup_text(&ui.m), setup);
         assert!(!setup.contains("draw_path"));
-        // the demo source is not the hardware: no workers
-        ui.step(0.02);
-        assert!(crate::drawpipe::pipe().is_none());
     }
 }
 

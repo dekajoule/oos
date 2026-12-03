@@ -1277,6 +1277,14 @@ fn chevron(cv: &mut Canvas, x: i32, y: i32, dir: i32, col: Rgb) {
     }
 }
 
+#[test]
+fn demo_step_draws_a_trace_on_ch1() {
+    let mut ui = testkit::demo_ui();
+    assert!(ui.ph.map[0].iter().all(|&hits| hits == 0));
+    ui.step(0.02);
+    assert!(ui.ph.map[0].iter().any(|&hits| hits > 0), "demo step deposits CH1 trace hits");
+}
+
 #[cfg(test)]
 mod acquisition_tests;
 #[cfg(test)]
