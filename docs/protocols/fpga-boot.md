@@ -76,17 +76,17 @@ The extended recovery policy is not yet verified on hardware; see
 ## Matched PCIe cold boots
 
 **Verified on the unit** (the maintainer's DHO924S, 2026-12-02). The maintainer cold-started both installed images
-with the power key on the same instrument. The Gen1 candidate was `561b4165` (main `1ca8cee8c` plus the device-tree
-change). The Gen2 control used the same code with the previous device-tree speed request. The candidate requests
-Gen1 and configures four root-port lanes in the device tree. Link Capabilities gives each port's advertised speed
-and width. Link Status gives the speed and width negotiated on the wire.
+with the power key on the same instrument. The Gen1 candidate was main `1ca8cee8c` with #777 and the device-tree
+change of `561b4165`. The Gen2 control was main `1ca8cee8c` with #777 and the previous device-tree speed request.
+The candidate requests Gen1 and configures four root-port lanes in the device tree. Link Capabilities gives each
+port's advertised speed and width. Link Status gives the speed and width negotiated on the wire.
 [Public bench report](https://github.com/dekajoule/oos/pull/793#issuecomment-7353694254).
 
 | Image | Root port advertised | Endpoint advertised | Root port negotiated | Endpoint negotiated |
 |---|---|---|---|---|
 | Gen2 control | Unreported | Unreported | 5.0 GT/s x2 | 5.0 GT/s x2 |
 | Gen1 candidate | 2.5 GT/s x4 | 5.0 GT/s x2 | 2.5 GT/s x2 | 2.5 GT/s x2 |
-| Earlier Gen2 build | 5.0 GT/s x4 | 5.0 GT/s x2 | 5.0 GT/s x2 | 5.0 GT/s x2 |
+| Earlier Gen2 build (main of 2026-12-01) | 5.0 GT/s x4 | 5.0 GT/s x2 | 5.0 GT/s x2 | 5.0 GT/s x2 |
 
 The candidate log showed one training line. The link was also at 2.5 GT/s after a mains-off restart. The generic
 PCI link recovery path can lift a 2.5 GT/s target if a qualifying downstream port advertises a higher speed.
@@ -103,7 +103,7 @@ counts records shown. The benchmark tracks acquired records with a separate coun
 | 200 ns | 22,019 | 20,946 |
 | 1 µs | 6,678 | 6,311 |
 
-Multichannel and slow views were within 2% in used records/s except `4ch-100us-peak-1k`, which measured 223
+Four-channel and slow views were within 2% in used records/s except `4ch-100us-peak-1k`, which measured 223
 on the control and 169 on the candidate. The earlier Gen2 build measured 442 in that view. With one run per
 image, the repeatability of the peak-mode difference is unknown. The report leaves useful DMA bytes/s open.
 
