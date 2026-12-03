@@ -263,45 +263,85 @@ each successor from the uncapped settings plan and refresh admission before prea
 through read. Return a lent buffer to Transport after its last reader. A continuous adapter instead issues source
 credits only for reserved input and returns them on safe transport retirement, independently of screen ticks.
 
-After the bounded, interruptible buffer wait, the proposed newest-only fallback declares exactly one expected record
-before arm. The board must fund the legal read in its free Transport-charged DMA buffer, the Retained copy and
-intake through presentation. Keep the DMA charge through the copy. Record known exclusions at arm and reconcile
-actual read counts at delivery. Today the no-buffer path in `hw/batch.rs` excludes `avail - 1` after read.
-The barrier must know which record to await even if the physical read spans more records. If the route cannot
-reserve its full cost, leave the source unarmed and count one blocked opportunity.
+After the bounded, interruptible buffer wait, the proposed newest-only fallback funds one drawing candidate before arm.
+The board must fund the legal physical read in its free Transport-charged DMA buffer, the Retained copy and service
+through presentation. Keep the DMA charge through the copy. If any resource is unavailable, count one blocked
+opportunity and leave the source unarmed.
 
-**Original target and cancellation.** The proposed frame-loop step number is an atomic `u64`, advanced before each
-screen step, including steps without a merge. Before arm the barrier receives the frozen batch ID, first sequence,
-acquisition stamp, worker generation, admission step and original target (each `u64`), expected count (`u32`) and
-route (full, newest-only or single record, one byte). First sequence and count identify the admitted range through
-the newest sequence. The barrier also reads the current step, presentation service term and the reservation's
-owner handles. Each handle follows its allocation to final retirement. With times in the same units, set
+**Reservation and delivery (proposed).** The acquisition thread freezes the following fields before arm. Step 3c
+reads the reservation through the board interface.
 
-```text
-target = admission_step + max(1, ceil(time_to_projected_presentation / P))
-```
+- Batch ID, first physical sequence, `Batch::stamp` (the board's `hw_stamp` at arm), mapping generation,
+  admission step and original target step (six `u64` fields).
+- Physical capacity and funded candidate count (two `u32` fields), and batch kind (one byte for full, newest-only or
+  single record). Full funds up to capacity. Newest-only always selects the last delivered sequence. Single funds one.
+- The board owns the exclusion plan. For these kinds it needs at most one typed prefix: cause (`None` or
+  `NoBuffer`, one byte) and maximum count (`u32`). Full and single have zero planned exclusions. For a newest-only
+  physical capacity of N, reserve the relative range [0, N-1) under NoBuffer, conditional on a newer record arriving.
+  All other cause counts start at zero. Data-dependent trigger checks belong to delivery or decode.
+- One typed pool handle per owner (Transport, Samples, Retained, Contribution and Presentation). Each is a `u32`
+  index into that owner's bounded reservation table with a reserved absent value. A slot follows the allocation
+  through last use. Keep it unavailable for reuse while any batch, reader or device operation can still refer to it.
 
-Project completion from admission, including work already ahead on each resource. For example, the worker queue
-contains `U` waiting records plus the remaining service of claimed records still computing. Include both before the
-new batch's worker service, and include queued merge and output service before presentation. Use the same ledger
-projection for admission and the target. The board supplies planned fill and record-span time. Intake uses a per-view batch average. Treating intake as fixed
-per batch is an assumption to verify against intake CPU and payload observations. Worker elapsed time includes
-contention. Check acquisition-thread help within Read, representation work and handover within the worker interval,
-and analysis, merge and display work within the screen step. The stage tails are cumulative observations. Check
-helper CPU separately. The formula predicts a target and needs the full-path tests below to establish capacity.
+At delivery the acquisition thread seals the observed count M once. Acquired sequences start at the frozen first
+sequence and cover M records. Return unused service and slot reservations then, keeping live allocations charged.
+Full membership covers [0, M). Newest-only with M positive seals one member at offset M-1 and applies the planned
+prefix to [0, M-1). With an empty delivery both sets are empty. Transfer only actual acquisitions into inventory,
+retire each excluded sequence from intake once, and pass the remaining membership to the barrier. This replaces
+today's post-read `avail - 1` NoBuffer debit in `hw/batch.rs`. Apply subsequent filters only to remaining members.
+Unused physical capacity incurs zero record exclusions.
 
-Several batches can share a target. Carry each late batch's original target forward and its backlog into later
-admission. Attribute lateness once to source, intake, draw, merge or output. A late trigger alone does not make the held
-picture late. Until the whole-batch barrier lands, a merged set reports its oldest target. At the barrier, commit
-the batch once against its own target. Include the newest record in the batch feed. It earns at most one drawing
-credit. Decode records a named `Filtered` exclusion for a rejected slope or an off-trigger second frame of two.
-The Retained copy supplies measurements and adds zero to `used`. A STOP reread also earns zero drawing credit.
+**Original target (proposed).** The frame loop publishes a coherent snapshot of the current numbered step, the
+monotonic deadline for the next step start and the period (three `u64` values, times in nanoseconds). Count each
+started step, including one without a merge. On the timer, the next start is the previous actual start plus
+`pacing::TIMER`. On the flip clock, project it from the pacer's due vblank anchor, divisor and panel period.
+Account for a due step held by a pending flip and refresh the projection on flip completion or timer fallback.
+Decline admission without a qualified timing bound.
 
-The board advances `hw_stamp` for a changed prior request if the stamp has not already advanced.
-The worker's `View::gen` advances on a key or stamp change. Its key includes trigger level.
-Invalidate stale pending work on either identity mismatch.
-The presenter compares the displayed mapping (`HeldView` in `ui/src/ui/acquire.rs`). A trigger-level change alone keeps
-the picture. A mapping change clears it and reprojects the held record without drawing credit.
+Choose the earliest future step whose start cutoff can accept all pre-merge work and whose reserved merge and
+output service can finish presentation within that step's output deadline. Project each stage from admission on
+the same monotonic clock, including fill, read, intake, unclaimed records, remaining claimed work and earlier
+reservations. Carry queued output and helper work into the output projection. For current step S, next start D and
+period P, candidate S+1+k starts at D+kP and has an output deadline of D+(k+1)P. Use this same schedule for
+admission and the frozen target. Missing the merge cutoff cannot be repaired by spare time after it.
+
+For example, admit 1 ms before the next timer tick. With 2 ms still needed before merge, the earliest target is
+S+2 if output fits there. With 0.5 ms before merge and output that fits in S+1, the target is S+1. A slower output
+can move the proposed target before arm. Later reads, clock changes and missed steps never renumber an admitted
+batch's target.
+
+The board supplies planned fill and record-span time. Intake uses a per-view batch average, an assumption to verify
+against intake CPU and payload observations. Worker elapsed time includes contention. Check acquisition-thread help
+within Read, representation work and handover within the worker interval, and analysis, merge and display work
+within the screen step. The stage tails are cumulative observations. Check helper CPU separately.
+
+Several batches can share a target. Carry each late batch's backlog into later admission. A late trigger alone does
+not make the held picture late. Until the whole-batch barrier lands, a merged set reports its oldest target.
+At the barrier, commit each batch once against its own target. Feed its newest member through the same checks.
+A newest record rejected for wrong slope or an off-trigger second frame of two earns zero drawing credits and one
+`Filtered` exclusion. An eligible newest earns exactly one drawing credit at first commit (ADR 0098). ADR 0088
+decision 8 preserves legacy `:SYSTem:STATe?` accounting: wrong slope remains a sub-count of `used`. The Retained
+measurement tap and STOP rereads earn zero additional drawing credits.
+
+**Settings and picture mapping.** Today the board advances `hw_stamp` for a changed prior request if the stamp has
+not already advanced. A change to the worker's `Key` (including trigger level) or the stamp advances `View::gen`.
+In host probes a trigger-level change retired a pending deposit and queued record while the picture held. Offset
+and time-base changes also redrew the held record without credit. Zoom advanced the worker generation with a stable
+stamp. Today's `HeldView` comparison covers the held record's horizontal, vertical and zoom reprojection.
+
+Step 3b proposes a separate mapping generation so the existing worker invalidation can still reject work computed
+with old trigger settings. The barrier compares exactly two frozen identities: `Batch::stamp` and the mapping
+generation. The UI publishes the pair coherently before new admission. Advance the stamp for any trigger-only edit
+that affects eligibility, including software-only checks when the board request stays equal. Reuse an advance already
+made for the same edit. The presenter advances the mapping generation once when the effective picture changes:
+dimensions, Dots, acquisition mode, active Average count, channel enable/scale/offset, time base, delay or zoom
+geometry. Compare these inputs even when the board request stays equal. Carry the pair through every route,
+including queued records and worker handovers.
+
+Either mismatch retires pending work once. A stamp-only change keeps the picture. The presenter clears old pixels
+once per mapping transition, even with no incoming batch, then reprojects the held record if available without
+drawing credit. Use `HeldView` for that redraw. When both identities change, the same transition clears once and
+the same terminal outcome rejects each old batch once. A subsequent stale handover cannot clear a newer picture.
 
 Commit, cancellation and obsolescence compete for one proposed atomic outcome byte per batch. Only the successful
 transition accounts for the outcome. Obsolescence counts one batch and its still-unaccounted records once under
@@ -324,39 +364,61 @@ Protect useful analysis and presentation, then allocate discretionary capacity t
 snapshots and new-content presentation, in that order. Preserve admissions to commit or named exclusion. Count
 unarmed opportunities separately. Only declared latest-value telemetry and unadmitted presentation requests may
 coalesce. The proposed mechanism preserves the newest analysis tap, screen contribution slots and frame-loop output
-service. Remove the frame loop's independent admission limit. Retain the timing behind `fast_take_next` as a
-presentation service input. Carry overflow to the next step with its original target. Queue draining cannot discard
+service. In 3b-1 remove `Ui::fast_max` as an independent admission limit (`fast.take` starts at `board::QUEUE_MAX`).
+Keep the queue storage bound and retain the timing behind `fast_take_next` as a presentation service input.
+Carry overflow to the next step with its original target. Queue draining cannot discard
 an admitted record as `NotTaken`. The progress bound and retained-queue loss policy remain for review.
 
 **Proposed readings.** At each decision the acquisition thread publishes the paired cap and grant (two `u32` record
 counts, latest decision) and accumulates blocked opportunities and pre-delivery cancellations (two `u64` counts).
-At commit the barrier records positive slip in steps against the frozen target and counts late batches by the first
-delaying stage, including output. On invalidation the terminal owner counts obsolete batches
-and excluded records separately.
-The frame loop counts held screen steps once per tick, with disjoint late and no-batch causes.
-For review, classify a due uncommitted batch held for output as a subcause of Late. Test the frozen deadline
-independently of worker activity. These totals use `u64` for the life of the process.
+At presentation the barrier records positive slip against the original target. Admission freezes latest completion
+times for source, intake, draw, merge and output by working backwards from the chosen cutoff and output deadline.
+Each stage owner writes one completion timestamp when its whole stage finishes (the last required chunk for draw).
+On publication the barrier compares these times to the frozen deadlines in dependency order, breaking ties in that
+order. It writes the first stage that missed its deadline into the one-byte first-delay field and counts its cause once
+on late publication. On invalidation count obsolete batches and excluded records separately.
+
+The frame loop counts each held screen step once. Record the observed output wait and apply the disjoint held-step
+cause the maintainer chooses below. Test the frozen deadline independently of worker activity. These totals use
+`u64` for the life of the process.
 Snapshot Presentation charged/bound (slots) with refused allocations and failed
 retirements to distinguish a busy output from idle input. Attribute output failures at the output owner because
 the existing failed-release count covers all owners. The public query format remains open.
 
-**Proposed cost.** Each UI step publishes one eight-byte step number and adds no clock read. Per admission, reuse the
-view and cost locks. Read four bytes of period, the 16-byte cost and eight bytes of backlog, plus one eight-byte step
-number and two pointer-width fields per owner checked. With five owners and eight-byte fields this last term is at
-most 80 bytes. These counts describe field payload, excluding locks, cache-line transfers and reservation updates.
-Reuse the board timestamp and add one injected time read at intake completion per batch. Keep the two worker time
-reads per worker batch. Add no per-record clocks, allocation or sample copy. Budget at most 64 bytes of reservation
-metadata per live batch and 16 bytes per accumulator for target tracking. Prove sizes and pool bounds in tests.
-In addition to the step store, budget one eight-byte held-step update per tick, eight bytes for the decision pair
+**Proposed cost.** Each UI step publishes the 24-byte clock snapshot using the frame loop's existing time.
+Per admission read this snapshot, the 16-byte worker cost, eight bytes of backlog and two pointer-width fields per
+owner checked (80 bytes across five owners with eight-byte fields). These are field payloads before synchronization.
+Use completion timestamps once per stage per batch, reusing existing event times where available. Keep the two worker
+time reads per worker batch. Add no per-record clocks, allocation or sample copy.
+
+Replace the proposed 64-byte batch budget: the six identities and step/sequence fields take 48 bytes, five stage
+deadlines and five completion timestamps 80, five handles 20, and four counts 16 (physical, funded, exclusion prefix,
+delivered). Allow six bytes
+for kind, exclusion cause, sealed flag, outcome, completed-stage mask and first delay. That is 170 bytes of fields
+before padding. Target at most 176 bytes inline per batch including alignment, and 16 bytes per accumulator for
+target tracking. These are proposed limits. In 3b-2 check actual layout including atomics and padding on each target.
+Bound total storage separately: batch slots times padded slot size, accumulators times padded tracking size, plus
+each owner's maximum simultaneous table entries times its padded entry size, including ledger bookkeeping, reserved
+service and any lists of allocations. Charge the underlying buffers at full live size. Include bounded event
+storage and synchronization in the pool proof. Establish sizes and maximum concurrency before accepting a profile.
+
+In addition to the clock snapshot, budget one eight-byte held-step update per tick, eight bytes for the decision pair
 and at most two eight-byte counter updates per outcome. Account for the projection per batch as one read and one
 write of an eight-byte reserved-time total per declared resource. Resource count is fixed by the adapter profile.
-These are field sizes and design bounds. A unit run must measure payload bytes/s, reads/s, records/s and link utilization.
+These are design estimates. A unit run must measure payload bytes/s, reads/s, records/s and link utilization.
+
+These changes are a plan only. Whole-path capacity and timing have not been verified on hardware.
 
 **Proposed host tests.** Drive the production interface with injected time and explicit completion events.
 
 - `whole_path_fits`: vary period, worker cost, backlog, legal geometry and record bytes across view changes.
-  Check zero cap, exhausted service and a legal floor above capacity all decline. At timeout, assert a funded newest-only grant
-  names exactly one expected sequence before arm. Withhold a required charge and assert zero arms.
+  Check zero cap, exhausted service and a legal floor above capacity all decline. Withhold a charge and assert zero
+  arms. Reproduce the HAL host case `without_work_the_wait_is_unchanged`: ten armed and one read. Full membership
+  seals one, returns nine unused places and waits for one completion, with zero exclusions for the other nine.
+  At timeout, assert newest-only funds one candidate before arm. Deliver four of ten: acquire four, exclude offsets
+  0 through 2 once under NoBuffer and retain offset 3 in flight. If eligible, commit it once; if filtered, record
+  one Filtered and zero drawing credits. Both cuts finish with zero in flight. The six unfilled places count nowhere
+  as acquired or excluded. Check wrong-slope legacy statistics separately. Exercise both timer examples above.
   Delay read, intake, helper, analysis, merge and presentation in turn. Assert the record count, target, progress and
   each owner's live bytes and slots against declared fixture capacity, including the largest allowed map/run mix.
 - `late_batch_keeps_target`: withhold a required chunk across steps. Check immutable identity and target, reduced
@@ -378,7 +440,8 @@ Three decisions for the maintainer remain before implementing the barrier:
 
 - Does the queue route without workers survive step 3c?
 - When STOP arrives with a complete same-mapping batch, does the barrier commit or cancel it?
-- Should a due batch waiting for output capacity count as a subcause of Late in the held-step total?
+- Should a due batch waiting for output capacity count under Late, or should an ADR 0088 amendment add a third
+  disjoint cause to its invariant that kept pictures equal late steps plus steps without a batch?
 
 ## Open questions
 
