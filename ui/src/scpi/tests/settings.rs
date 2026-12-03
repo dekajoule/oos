@@ -345,6 +345,56 @@ fn display_type_persistence_brightness_and_grid() {
 }
 
 #[test]
+fn grid_style_keeps_measurement_statistics() {
+    use crate::board::{board, Board};
+    use oos_dsp::measure::Meas;
+
+    let (mut s, mut ui, mut cv) = session();
+    let source = WaveId::Ch(0);
+    let kinds = [Meas::Vpp, Meas::Vrms];
+    line(&mut s, &mut ui, &cv, ":DISP:GRID FULL;:MEAS:GAT SCREEN;:TIM:SCAL 1e-3;:MEAS:STAT:DISP ON");
+    ui.m.meas = kinds.map(|kind| (kind, source)).to_vec();
+    for _ in 0..4 {
+        ui.step(0.05);
+    }
+    let stats = |ui: &Ui| kinds.map(|kind| ui.meas_remote_stat(kind, source));
+    let before = stats(&ui);
+    for (count, current, min, max, mean, dev) in before {
+        assert!(count >= 2 && [current, min, max, mean, dev].into_iter().all(f64::is_finite), "{before:?}");
+    }
+    ui.m.trig_mode = TrigMode::Single;
+    ui.scpi_arm_operation();
+    let single = ui.scpi_operations();
+    let capture = board().want(&ui.m);
+    assert_eq!(single.state(&ui), crate::ui::OperationState::Pending);
+    ui.render(&mut cv);
+    let full = cv.px.clone();
+
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:GRID?"), "FULL");
+    assert!(line(&mut s, &mut ui, &cv, ":DISP:GRID NONE").is_empty());
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:GRID?"), "NONE");
+    assert_eq!(ui.m.grid, Grid::None);
+    assert_eq!(stats(&ui), before);
+    assert_eq!(single.state(&ui), crate::ui::OperationState::Pending);
+    assert_eq!(board().want(&ui.m), capture);
+    assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
+    ui.render(&mut cv);
+    assert!(cv.px != full, "the rendered graticule changes");
+
+    assert!(line(&mut s, &mut ui, &cv, ":DISP:GRID LIGHT").is_empty());
+    assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "-224,\"Illegal parameter value\" LIGHT");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:GRID?"), "NONE");
+    assert_eq!(stats(&ui), before);
+    assert_eq!(single.state(&ui), crate::ui::OperationState::Pending);
+
+    assert_eq!(line(&mut s, &mut ui, &cv, ":MEAS:GAT?"), "SCREEN");
+    let time_per_div = ui.m.time_per_div();
+    line(&mut s, &mut ui, &cv, ":TIM:SCAL 2e-3");
+    assert_ne!(ui.m.time_per_div(), time_per_div);
+    assert!(stats(&ui).iter().all(|row| row.0 == 0));
+}
+
+#[test]
 fn frozen_math_scpi_preserves_reference_ids_expression_parser_and_cycles() {
     let (mut scpi, mut ui, canvas) = reference_session();
     ui.commit_waveform_traces_at(
