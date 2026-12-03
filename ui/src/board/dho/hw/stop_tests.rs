@@ -351,12 +351,12 @@ fn a_single_without_a_trigger_never_starts_the_takeover_deadline() {
 #[test]
 fn start_after_a_clean_stop_passes_at_once_and_a_wait_is_logged_once_a_stop() {
     let mut stop = StopRun::default();
-    assert_eq!(stop.gate(Ok(())), Ok(false), "a clean STOP: RUN as before");
+    assert_eq!(stop.gate(Ok(())), Ok(()), "a clean STOP: RUN as before");
     let line = |n: &str| Err(Some(format!("RUN waits for the stopped run: {} still in use", n)));
     assert_eq!(stop.gate(Err(2)), line("2 read-out buffers"));
     assert_eq!(stop.gate(Err(1)), Err(None));
-    assert_eq!(stop.gate(Ok(())), Ok(true), "the start after a logged wait");
-    assert_eq!(stop.gate(Ok(())), Ok(false));
+    assert_eq!(stop.gate(Ok(())), Ok(()), "the start after a logged wait");
+    assert_eq!(stop.gate(Ok(())), Ok(()));
     // the wait of a later RUN is logged again, and so is the one after a STOP while RUN waits
     assert_eq!(stop.gate(Err(1)), line("1 read-out buffer"));
     stop.held();

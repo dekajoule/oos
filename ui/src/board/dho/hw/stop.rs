@@ -29,11 +29,14 @@ pub(super) struct StopRun {
 
 impl StopRun {
     /// RUN or SINGLE after a STOP (`paused`), in every mode: Ok when `teardown` proves the stopped run torn down (no
-    /// read-out buffer of it still with a reader, `Workers::teardown`, ADR 0098), with whether a wait was logged
-    /// before. Else it waits; the first wait after a STOP returns its line for the log.
-    pub(super) fn gate(&mut self, teardown: Result<(), usize>) -> Result<bool, Option<String>> {
+    /// read-out buffer of it still with a reader, `Workers::teardown`, ADR 0098). Else it waits; the first wait after
+    /// a STOP or a start returns its line for the log.
+    pub(super) fn gate(&mut self, teardown: Result<(), usize>) -> Result<(), Option<String>> {
         let n = match teardown {
-            Ok(()) => return Ok(std::mem::take(&mut self.reported)),
+            Ok(()) => {
+                self.reported = false;
+                return Ok(());
+            }
             Err(n) => n,
         };
         let first = !std::mem::replace(&mut self.reported, true);

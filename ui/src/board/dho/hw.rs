@@ -641,13 +641,11 @@ impl<P: port::Port> Loop<P> {
             x.help_done(&mut self.batch.helper);
         }
         match self.stop.gate(x.teardown()) {
-            Ok(waited) => {
-                // the line of the wait is over (`Shared::status`; on stderr it stays as it was)
-                if waited {
-                    let mut g = lock(&self.out);
-                    if g.status.starts_with(stop::WAITS) {
-                        g.status.clear();
-                    }
+            Ok(()) => {
+                // a line of a wait, of this STOP or an earlier one, is over (`Shared::status`; stderr keeps it)
+                let mut g = lock(&self.out);
+                if g.status.starts_with(stop::WAITS) {
+                    g.status.clear();
                 }
                 true
             }
