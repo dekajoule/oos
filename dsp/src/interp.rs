@@ -5,14 +5,21 @@
 //! few samples fall on the screen (fast time bases). A band-limited signal sampled above twice its bandwidth is
 //! reconstructed by the sinc sum; the Lanczos window (a lobes) keeps it local and fast.
 
+use crate::codes::{volt, Lane, Scale};
+use std::ops::Range;
+
 /// Linear interpolation at fractional index `x` (None outside the samples or on a non-finite neighbour).
 pub fn linear(v: &[f32], x: f64) -> Option<f32> {
-    if x < 0.0 || x > (v.len() as f64 - 1.0) || v.len() < 2 {
+    linear_from(v.len(), x, |i| v[i])
+}
+
+fn linear_from(len: usize, x: f64, sample: impl Fn(usize) -> f32) -> Option<f32> {
+    if x < 0.0 || x > (len as f64 - 1.0) || len < 2 {
         return None;
     }
-    let i = (x as usize).min(v.len() - 2);
+    let i = (x as usize).min(len - 2);
     let fr = (x - i as f64) as f32;
-    let (a, b) = (v[i], v[i + 1]);
+    let (a, b) = (sample(i), sample(i + 1));
     (a.is_finite() && b.is_finite()).then_some(a * (1.0 - fr) + b * fr)
 }
 
@@ -88,11 +95,6 @@ fn table_norm() -> &'static [f32] {
     })
 }
 
-/// The `2 * A` samples of `v` from `first` on, None when one of them is missing.
-fn window(v: &[f32], first: i64) -> Option<&[f32; 2 * A]> {
-    v.get(usize::try_from(first).ok()?..)?.first_chunk()
-}
-
 /// The `2 * A` weights of phase `p` in a kernel table (`table` or `table_norm`).
 fn weights(t: &[f32], p: usize) -> &[f32; 2 * A] {
     &t.as_chunks().0[p]
@@ -113,27 +115,44 @@ fn dot16(s: &[f32; 2 * A], w: &[f32; 2 * A]) -> f32 {
 /// `lanczos(v, x, 8)` with a precomputed kernel (1024 phases): no trigonometry per point, for drawing thousands of
 /// screen points per record. Same edge handling (missing neighbours left out, weights renormalised).
 pub fn lanczos8(v: &[f32], x: f64) -> Option<f32> {
-    if x < 0.0 || x > (v.len() as f64 - 1.0) || v.len() < 2 {
+    lanczos8_from(
+        v.len(),
+        x,
+        |i| v[i],
+        |first, w| {
+            let s = v[first..].first_chunk().expect("an inner point has all its neighbours");
+            dot16(s, w)
+        },
+    )
+}
+
+fn lanczos8_from(
+    len: usize,
+    x: f64,
+    sample: impl Fn(usize) -> f32,
+    dot: impl FnOnce(usize, &[f32; 2 * A]) -> f32,
+) -> Option<f32> {
+    if x < 0.0 || x > (len as f64 - 1.0) || len < 2 {
         return None;
     }
     let i0 = x.floor() as i64;
     let p = (((x - i0 as f64) * PHASES as f64).round() as usize).min(PHASES);
     let first = i0 - A as i64 + 1;
-    if let Some(s) = window(v, first) {
+    if first >= 0 && first + 2 * A as i64 <= len as i64 {
         // inner part: all neighbours present, the weights of the phase sum to 1
-        let y = dot16(s, weights(table_norm(), p));
-        return if y.is_finite() { Some(y) } else { linear(v, x) };
+        let y = dot(first as usize, weights(table_norm(), p));
+        return if y.is_finite() { Some(y) } else { linear_from(len, x, sample) };
     }
     let w = weights(table(), p);
     let (mut sum, mut wsum) = (0.0f32, 0.0f32);
     for (j, &wj) in w.iter().enumerate() {
         let i = first + j as i64;
-        if i < 0 || i >= v.len() as i64 {
+        if i < 0 || i >= len as i64 {
             continue;
         }
-        let s = v[i as usize];
+        let s = sample(i as usize);
         if !s.is_finite() {
-            return linear(v, x);
+            return linear_from(len, x, sample);
         }
         sum += s * wj;
         wsum += wj;
@@ -205,17 +224,63 @@ thread_local! {
 /// cost on the scope's small cores, where the sparse frames are drawn. Points near the ends of the record, where
 /// neighbours are missing, are `lanczos8`'s own, and so are all points when a sample they read is not finite.
 pub fn lanczos8_fixed(v: &[f32], x0: f64, step: f64, n: usize, out: &mut Vec<f32>) {
+    lanczos8_fixed_from(v.len(), |range| v[range].iter().copied(), |x| lanczos8(v, x), x0, step, n, out);
+}
+
+/// Append the same grid as `lanczos8_fixed` on the decoded volts of a borrowed interleaved LE16 lane.
+/// A partial group contributes if it contains the lane's whole word. A zero stride or a word outside its
+/// group returns an error before writing to `out`.
+///
+/// Each code in the enclosing interior span is decoded by `volt` (integer difference, f32 multiply, then f32
+/// subtract) once for normalisation and again for quantisation. The reused i16 scratch holds two bytes per
+/// sample in that span, including gaps between windows. Overlapping interior windows share those samples.
+/// Each exact fallback point decodes up to 16 taps (64 bytes of stack scratch for a full window), and can
+/// reread two neighbours for linear fallback. If normalisation finds non-finite volts, only the first span
+/// pass runs before exact fallback. The appended output uses four bytes per grid point.
+pub fn lanczos8_fixed_codes(
+    bytes: &[u8],
+    lane: Lane,
+    scale: Scale,
+    x0: f64,
+    step: f64,
+    n: usize,
+    out: &mut Vec<f32>,
+) -> Result<(), &'static str> {
+    if lane.word >= lane.stride {
+        return Err("lane word must be within its interleaved group");
+    }
+    let len = lane.len(bytes);
+    let sample = |i| volt(lane.code(bytes, i), scale);
+    let exact = |x| {
+        lanczos8_from(len, x, sample, |first, w| {
+            let s = std::array::from_fn(|j| sample(first + j));
+            dot16(&s, w)
+        })
+    };
+    lanczos8_fixed_from(len, |range: Range<usize>| range.map(sample), exact, x0, step, n, out);
+    Ok(())
+}
+
+fn lanczos8_fixed_from<I: Iterator<Item = f32>>(
+    len: usize,
+    samples: impl Fn(Range<usize>) -> I,
+    exact: impl Fn(f64) -> Option<f32>,
+    x0: f64,
+    step: f64,
+    n: usize,
+    out: &mut Vec<f32>,
+) {
     out.reserve(n);
     let unit = (1u64 << POS_BITS) as f64;
     let (p0, dp) = ((x0 * unit).round(), (step * unit).round());
     let pos = |k: usize| p0 as i64 + dp as i64 * k as i64;
     // where the fixed point does not apply: `lanczos8` at the grid's points, as the grid in floating point gives them
-    let exact = |k: usize| lanczos8(v, x0 + k as f64 * step).unwrap_or(f32::NAN);
+    let exact = |k: usize| exact(x0 + k as f64 * step).unwrap_or(f32::NAN);
     // the inner points: all 2A neighbours there (A - 1 <= x < len - A); positions within range of i64, forward
-    let fits = p0.abs() < 1e18 && dp > 0.0 && dp * (n as f64) < 1e18 && v.len() >= 2 * A;
+    let fits = p0.abs() < 1e18 && dp > 0.0 && dp * (n as f64) < 1e18 && len >= 2 * A;
     let lo = ((A - 1) as i64) << POS_BITS;
     // (a record shorter than the kernel takes `lanczos8` below: `fits`)
-    let hi = (v.len().saturating_sub(A) as i64) << POS_BITS;
+    let hi = (len.saturating_sub(A) as i64) << POS_BITS;
     let k0 = if !fits || p0 as i64 >= lo { 0 } else { ((lo - p0 as i64) as u64).div_ceil(dp as u64) as usize };
     let k1 = if fits && hi > p0 as i64 { (((hi - p0 as i64) as u64).div_ceil(dp as u64) as usize).min(n) } else { 0 };
     if !fits || k0 >= k1 {
@@ -224,10 +289,11 @@ pub fn lanczos8_fixed(v: &[f32], x0: f64, step: f64, n: usize, out: &mut Vec<f32
     }
     let a = (pos(k0) >> POS_BITS) as usize + 1 - A;
     let b = (pos(k1 - 1) >> POS_BITS) as usize + 1 + A;
-    let read = &v[a..b];
-    let (lo_v, hi_v) = read.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), &y| (l.min(y), h.max(y)));
-    // (`min` and `max` pass a NaN by, so each sample is looked at)
-    if !read.iter().all(|y| y.is_finite()) {
+    let (lo_v, hi_v, finite) = samples(a..b).fold((f32::INFINITY, f32::NEG_INFINITY, true), |(lo, hi, finite), y| {
+        (lo.min(y), hi.max(y), finite & y.is_finite())
+    });
+    // min and max pass NaN by, so finiteness is tracked separately.
+    if !finite {
         out.extend((0..n).map(exact));
         return;
     }
@@ -239,7 +305,7 @@ pub fn lanczos8_fixed(v: &[f32], x0: f64, step: f64, n: usize, out: &mut Vec<f32
     FIXED.with(|q| {
         let mut q = q.borrow_mut();
         q.clear();
-        q.extend(read.iter().map(|&y| ((y as f64 - mid) * scale).round() as i16));
+        q.extend(samples(a..b).map(|y| ((y as f64 - mid) * scale).round() as i16));
         // the phase: the position's fraction rounded to 1 / PHASES
         let shift = POS_BITS - PHASES.trailing_zeros();
         let (mid, frac, half_phase) = (mid as f32, (1i64 << POS_BITS) - 1, 1i64 << (shift - 1));
@@ -269,6 +335,87 @@ pub fn lanczos8_fixed(v: &[f32], x0: f64, step: f64, n: usize, out: &mut Vec<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_fixed_grid_matches_independently_decoded_volts() {
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        for stride in 1..=4 {
+            for word in 0..stride {
+                let lane = Lane { stride, word };
+                // Empty, singleton, short, one complete kernel, full and partial interleaved groups.
+                for word_count in [0, 1, stride, 15 * stride, 16 * stride, 41 * stride, 41 * stride + word + 1] {
+                    for flat in [false, true] {
+                        let mut bytes = Vec::new();
+                        for i in 0..word_count {
+                            let code = if flat {
+                                31234
+                            } else {
+                                match (i + i / stride) % 7 {
+                                    0 => u16::MIN,
+                                    1 => u16::MAX,
+                                    _ => (i * 2179) as u16,
+                                }
+                            };
+                            bytes.extend(code.to_le_bytes());
+                        }
+                        bytes.push(0xff); // an odd tail is never a sample
+                        for scale in [
+                            Scale { zero: 32769, per_code: 0.000123, offset: 0.83 },
+                            Scale { zero: 1023, per_code: -0.00321, offset: -1.2 },
+                            Scale { zero: 32768, per_code: -0.0, offset: 0.0 },
+                            Scale { zero: 32768, per_code: f32::MAX, offset: 0.0 },
+                        ] {
+                            let decoded: Vec<_> = bytes
+                                .chunks_exact(2)
+                                .skip(word)
+                                .step_by(stride)
+                                .map(|pair| {
+                                    let code = u16::from_le_bytes([pair[0], pair[1]]);
+                                    (i32::from(code) - i32::from(scale.zero)) as f32 * scale.per_code - scale.offset
+                                })
+                                .collect();
+                            for (x0, step, n) in [
+                                (-2.0, 0.25, 197),             // exact samples, overlapping windows, both ends and outside
+                                (6.9999, 0.0317, 85),          // fractional phases across the first interior window
+                                (7.0 + 1.0 / 2048.0, 1.0, 29), // phase rounding at a half step
+                                (39.0, -0.3, 137),             // backwards grid uses the exact fallback
+                                (8.25, 0.0, 3),                // stationary grid also uses the exact fallback
+                                (8.25, 1e-14, 3),              // step rounds to zero
+                                (f64::NAN, 1.0, 3),
+                                (1e20, 1.0, 3),
+                                (0.0, 1.0, 0),
+                            ] {
+                                got.clear();
+                                want.clear();
+                                got.push(-17.0);
+                                want.push(-17.0);
+                                lanczos8_fixed(&decoded, x0, step, n, &mut want);
+                                lanczos8_fixed_codes(&bytes, lane, scale, x0, step, n, &mut got).unwrap();
+                                assert_eq!(got.len(), n + 1);
+                                for (k, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                                    assert_eq!(
+                                        g.to_bits(), w.to_bits(),
+                                        "{lane:?} words {word_count} {scale:?} flat {flat} grid {x0} + k * {step}, k {k}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_fixed_grid_rejects_an_invalid_lane_without_appending() {
+        let scale = Scale { zero: 0, per_code: 1.0, offset: 0.0 };
+        let mut out = vec![12.0];
+        for lane in [Lane { stride: 0, word: 0 }, Lane { stride: 2, word: 2 }] {
+            assert!(lanczos8_fixed_codes(&[0, 0, 0, 0], lane, scale, 0.0, 0.5, 3, &mut out).is_err());
+            assert_eq!(out, [12.0]);
+        }
+    }
 
     // Break it catches: a fixed-point grid off `lanczos8` by more than its rounding (a wrong phase, tap, scale or
     // sample window), points near the ends or over a gap that are not `lanczos8`'s own, a constant that does not stay
