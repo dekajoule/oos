@@ -137,6 +137,8 @@ pub(in crate::ui) struct State {
     stats_epoch: u64,
     sampled_capture: u64,
     stats: Vec<Job>,
+    #[cfg(test)]
+    stats_model_clones: usize,
     small: Vec<Small>,
 }
 
@@ -363,11 +365,8 @@ impl Ui {
             .iter()
             .any(|&(id, a, b, c, d)| cat_from(id).is_some_and(|cat| self.catalog_snapshot(cat, [a, b, c, d]).is_ok()))
     }
-    /// Called when the record becomes current, before a STOP reread can replace its inputs.
+    /// Admit the newest genuine delivery selected by the record loop.
     pub(in crate::ui) fn start_catalog_statistics(&mut self) {
-        if self.last[0].as_ref().and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.reread) {
-            return;
-        }
         let capture = self.counts.records;
         {
             let mut state = self.azr.catalog_measurements.borrow_mut();
@@ -394,7 +393,15 @@ impl Ui {
                 }
                 continue;
             }
-            let model = state.stats.first().map_or_else(|| Arc::new(self.m.clone()), |job| Arc::clone(&job.model));
+            let model = if let Some(job) = state.stats.first() {
+                Arc::clone(&job.model)
+            } else {
+                #[cfg(test)]
+                {
+                    state.stats_model_clones += 1;
+                }
+                Arc::new(self.m.clone())
+            };
             let stats_epoch = state.stats_epoch;
             state.stats.push(Job { row, capture, key, inputs, model, stats_epoch, cached: None });
         }
@@ -856,8 +863,9 @@ mod tests {
 
     fn enqueue(ui: &Ui, shared: &crate::board::HwShared, peak: f32, reread: bool) {
         let mut hw = crate::board::lock(shared);
+        let seq = ui.counts.records + hw.queue.len() as u64 + 1;
         hw.queue.push_back(crate::board::Frame {
-            seq: ui.counts.records + 1,
+            seq,
             stamp: ui.m.hw_stamp,
             dt: 1e-9,
             pre: 2048,
@@ -989,6 +997,69 @@ mod tests {
             assert_eq!(ui.results.rows[0].n, 2, "a final raw reread only replaces the view");
             assert!(jobs.try_recv().is_err());
         }
+    }
+
+    fn manual_catalog_worker(ui: &mut Ui) -> impl Fn(&mut Ui) + use<> {
+        let (worker, jobs, send) = Worker::manual();
+        ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
+        move |ui| {
+            ui.poll_catalog_measurements();
+            // The statistics and display can each request one job per selected row.
+            for _ in 0..2 * ui.m.cat.len() {
+                let Ok(job) = jobs.try_recv() else { return };
+                assert!(send.send(job.finish()).is_ok());
+                ui.poll_catalog_measurements();
+            }
+            assert!(jobs.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn catalog_statistics_sample_the_newest_record_of_a_batch_once() {
+        let (mut ui, shared) = live_catalog();
+        ui.m.trig_type = TrigType::Pulse;
+        ui.step(0.02); // publish the new trigger stamp before queuing frames
+        assert!(!ui.fast_ok());
+        put(&mut ui, 0, vec![0., 2., 0., 2.], 0., 1e-9);
+        ui.m.cat.push(row(tile(measures::power::RIPPLE)));
+        let settle = manual_catalog_worker(&mut ui);
+        let totals = |ui: &Ui| ui.results.rows.iter().map(|r| (r.n, r.sum)).collect::<Vec<_>>();
+        deliver(&mut ui, &shared, 1.);
+        settle(&mut ui);
+        assert_eq!(totals(&ui), [(1, 1.), (1, 2.)]);
+        let records = ui.counts.records;
+        let clones = ui.azr.catalog_measurements.borrow().stats_model_clones;
+        for peak in 1..=10 {
+            enqueue(&ui, &shared, peak as f32, false);
+        }
+        ui.step(0.02);
+        settle(&mut ui);
+        assert_eq!(ui.counts.records - records, 10);
+        assert_eq!(
+            (totals(&ui), ui.azr.catalog_measurements.borrow().stats_model_clones - clones),
+            (vec![(2, 11.), (2, 4.)], 1)
+        );
+    }
+
+    #[test]
+    fn catalog_statistics_keep_the_delivery_before_a_reread_in_the_same_batch() {
+        let (mut ui, shared) = live_catalog();
+        ui.m.trig_type = TrigType::Pulse;
+        ui.step(0.02);
+        let rows = std::mem::take(&mut ui.m.cat);
+        deliver(&mut ui, &shared, 1.);
+        ui.m.cat = rows;
+        ui.m.run = RunState::Stop;
+        ui.step(0.02);
+        let settle = manual_catalog_worker(&mut ui);
+        enqueue(&ui, &shared, 3., false);
+        enqueue(&ui, &shared, 5., true);
+        let records = ui.counts.records;
+        ui.step(0.02);
+        assert_eq!(ui.counts.records - records, 2);
+        assert!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.reread);
+        settle(&mut ui);
+        assert_eq!((ui.results.rows[0].n, ui.results.rows[0].sum), (1, 3.));
     }
 
     #[test]

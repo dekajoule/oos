@@ -837,6 +837,7 @@ impl Ui {
 
     /// Up to `k` records from the source, each through the zone and protocol triggers before it is kept.
     fn step_records(&mut self, take: &mut StepTake, k: usize, dt_wall: f64, hw_seg: bool) {
+        let mut catalog_pending = false;
         for _ in 0..k {
             let t0 = std::time::Instant::now();
             let r = self.acquire_bus_candidate(dt_wall / k as f64);
@@ -865,6 +866,13 @@ impl Ui {
                     self.m.status = TrigStatus::Wait;
                 }
                 Some(rec) => {
+                    let reread = rec.raw.as_ref().is_some_and(|r| r.frame.reread);
+                    // Snapshot the newest delivery before a final reread replaces its inputs.
+                    if reread && catalog_pending {
+                        self.start_catalog_statistics();
+                    }
+                    catalog_pending = !reread;
+                    take.reread += usize::from(reread);
                     if self.step_commit(rec, take, hw_seg) {
                         break;
                     }
@@ -874,6 +882,9 @@ impl Ui {
             if self.m.run == RunState::Stop && self.stop.final_until.is_none() {
                 break;
             }
+        }
+        if catalog_pending {
+            self.start_catalog_statistics();
         }
     }
 
@@ -921,12 +932,10 @@ impl Ui {
         if take.deep_raw && rec.raw.as_ref().is_some_and(|r| crate::deepmeas::deep_raw_frame(&r.frame)) {
             take.raw_rec = Some(rec.clone());
         }
-        take.reread += rec.raw.as_ref().is_some_and(|r| r.frame.reread) as usize;
         self.last[0] = Some(rec);
         self.cleared = false;
         take.got += 1;
         self.counts.records += 1;
-        self.start_catalog_statistics();
         if self.m.segments > 0 {
             self.seg.n += 1;
             // hardware segments end when the thread has read them all back (`seg_poll`)
