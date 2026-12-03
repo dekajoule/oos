@@ -40,14 +40,18 @@ fn a_percentile_is_never_below_the_true_one_and_at_most_a_quarter_above() {
 #[test]
 fn the_answer_names_every_stage_and_marks_unknown_times() {
     // local tails: the global ones are written by the lap test running alongside
-    let (wall, cpu): ([Tail; 4], [Tail; 4]) = (Default::default(), Default::default());
-    let a = answer_of(&wall, &cpu);
+    let (wall, cpu): ([Tail; 6], [Tail; 6]) = (Default::default(), Default::default());
+    let a = answer_of(&wall, &cpu, &Payload::new());
     let parts: Vec<&str> = a.split(';').collect();
-    assert_eq!(parts.len(), Stage::ALL.len());
+    assert_eq!(parts.len(), Stage::ALL.len() + 1);
     for (p, s) in parts.iter().zip(Stage::ALL) {
         let f: Vec<&str> = p.split(',').collect();
         assert_eq!(f, [s.name(), "0", "9.9E37", "9.9E37", "9.9E37", "9.9E37"], "{}", p);
     }
+    // the acquisition thread's stages after the frame loop's, then the payload of its reads
+    let names: Vec<&str> = Stage::ALL.iter().map(|s| s.name()).collect();
+    assert_eq!(names, ["STEP", "REND", "PRES", "SHOW", "READ", "INTK"]);
+    assert_eq!(parts[Stage::ALL.len()], "PAYL,0,0,0");
 }
 
 #[test]
@@ -87,7 +91,7 @@ fn the_thread_cpu_clock_counts_only_its_own_threads_work() {
 
 #[test]
 fn the_answer_gives_wall_then_cpu_percentiles_per_stage() {
-    let (wall, cpu): ([Tail; 4], [Tail; 4]) = (Default::default(), Default::default());
+    let (wall, cpu): ([Tail; 6], [Tail; 6]) = (Default::default(), Default::default());
     // the step: wall 1 ms with a 40 ms stutter over 100 laps, CPU 0.5 ms with a 3 ms one over 50 (a count of its
     // own, so the answer's count shows which tail it comes from); the others not timed
     for _ in 0..98 {
@@ -100,7 +104,7 @@ fn the_answer_gives_wall_then_cpu_percentiles_per_stage() {
         cpu[0].add(500_000);
     }
     cpu[0].add(3_000_000);
-    let a = answer_of(&wall, &cpu);
+    let a = answer_of(&wall, &cpu, &Payload::new());
     let step: Vec<&str> = a.split(';').next().unwrap().split(',').collect();
     let at = |i: usize| step[i].parse::<f64>().unwrap();
     assert_eq!((step[0], step[1]), ("STEP", "100"));
@@ -108,6 +112,39 @@ fn the_answer_gives_wall_then_cpu_percentiles_per_stage() {
     assert!((0.5e-3..=0.625e-3).contains(&at(4)) && (3e-3..=3.75e-3).contains(&at(5)), "{}", a);
     assert_eq!(step.len(), 6, "{}", a);
     assert!(a.contains(";REND,0,9.9E37,9.9E37,9.9E37,9.9E37;"), "{}", a);
+}
+
+#[test]
+fn the_batch_reads_give_their_cadence_and_payload() {
+    // injected: 100 reads of 10 us/div batches, read in 2 ms (four of them waited 8 ms for the trigger), taken in in
+    // 0.5 ms, 26 frames of 2 kB each; then one deep read of one frame of 2 MB. Local tails and payload: the global ones
+    // are the acquisition thread's
+    let (wall, cpu): ([Tail; 6], [Tail; 6]) = (Default::default(), Default::default());
+    let load = Payload::new();
+    let (read, intake) = (Stage::Read as usize, Stage::Intake as usize);
+    for i in 0..100 {
+        wall[read].add(if i % 25 == 0 { 8_000_000 } else { 2_000_000 });
+        cpu[read].add(300_000);
+        wall[intake].add(500_000);
+        cpu[intake].add(450_000);
+        load.add(26, 26 * 2048);
+    }
+    load.add(1, 2 << 20);
+    let a = answer_of(&wall, &cpu, &load);
+    let parts: Vec<&str> = a.split(';').collect();
+    let field = |name: &str, i: usize| {
+        let p = parts.iter().find(|p| p.starts_with(name)).unwrap();
+        p.split(',').nth(i).unwrap().parse::<f64>().unwrap()
+    };
+    assert_eq!(field("READ", 1), 100.0, "{}", a);
+    assert!((2e-3..=2.5e-3).contains(&field("READ", 2)) && (8e-3..=10e-3).contains(&field("READ", 3)), "{}", a);
+    assert!((0.3e-3..=0.375e-3).contains(&field("READ", 4)), "{}", a);
+    assert!((0.5e-3..=0.625e-3).contains(&field("INTK", 2)), "{}", a);
+    assert!((0.45e-3..=0.5625e-3).contains(&field("INTK", 5)), "{}", a);
+    // exact counts: over an interval, reads per second, frames per read and bytes per second follow from differences
+    assert_eq!(parts.last(), Some(&format!("PAYL,101,2601,{}", 2600 * 2048 + (2 << 20)).as_str()), "{}", a);
+    // the frame loop's stages are untouched
+    assert!(a.starts_with("STEP,0,9.9E37,"), "{}", a);
 }
 
 #[test]

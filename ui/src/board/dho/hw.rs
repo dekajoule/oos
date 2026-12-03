@@ -743,6 +743,8 @@ impl<P: port::Port> Loop<P> {
             self.batch.dma.stall_next_read();
         }
         let t_batch = self.clock.now_us();
+        // the stage clocks of the batch (ADR 0088 decision 7): its read, then its intake, one mark each per batch read
+        let mut mark = crate::stages::Mark::now();
         let got = seq::acquire_batch_on(
             &mut self.state,
             &b,
@@ -757,12 +759,18 @@ impl<P: port::Port> Loop<P> {
             changed,
             idle,
         );
+        if got.is_ok() {
+            mark.lap(crate::stages::Stage::Read);
+        }
         let batch_ms = since(self.clock.now_us(), t_batch).as_secs_f32() * 1e3;
         if let Some(x) = pipe {
             x.help_done(&mut self.batch.helper);
         }
         match got {
             Ok(count) => {
+                crate::stages::payload().add(count as u64, self.batch.dma.data().len() as u64);
+                // the intake from here: what this thread drew for the workers, handed on above, is not part of it
+                let mut intake = crate::stages::Mark::now();
                 self.armed.consumed();
                 let held = batch::Held {
                     armed: &mut self.armed,
@@ -771,6 +779,7 @@ impl<P: port::Port> Loop<P> {
                     guard: &mut self.guard,
                 };
                 self.batch.take::<P>(io!(self, stamp), &mut self.lines, (&b, p, count, batch_ms), &next, held);
+                intake.lap(crate::stages::Stage::Intake);
                 self.dma.read_ok();
             }
             // A cancelled wait may already have written any programmed slot, even when DONE was cleared.

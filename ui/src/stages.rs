@@ -3,9 +3,10 @@
 
 //! The stage clocks of the pipeline (ADR 0088, decisions 7 and 11): per stage the wall time, kept as a tail, so a
 //! stage that is fast on average but slow now and then shows in its 99th percentile. A stage is timed once per unit
-//! of work (a step of the screen), never per sample. The frame loop on the scope times its parts (`Device::frame` and
-//! `Device::show_finished_frame` in main.rs); the acquisition, the workers and the helper join with the later steps of
-//! the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them. Per step, what its picture
+//! of work (a step of the screen, a batch read), never per frame or sample. The frame loop on the scope times its parts
+//! (`Device::frame` and `Device::show_finished_frame` in main.rs), the acquisition thread each batch it reads and takes
+//! in (`Loop::batch_pass`), with the batch's payload (`Payload`); the workers and the helper join with the later steps
+//! of the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them. Per step, what its picture
 //! shows (new, kept late, kept without a batch, blank) and the latency of the drawn batches: `Pictures`, read by
 //! `:SYSTem:PIPeline:PICTures?`.
 //!
@@ -97,10 +98,17 @@ pub enum Stage {
     /// on the panel's vblank clock with the GPU: the helper's finished frame taken back and flipped to the panel and
     /// the monitor, between two steps
     Show,
+    /// on the acquisition thread, a batch read: from the call that arms the batch (or, armed ahead, waits for it) to
+    /// its bytes in the read buffer; the wait for the trigger and the ring's fill are in its wall time, the frames this
+    /// thread draws for the deposit workers meanwhile in its CPU time. Only reads that delivered a batch
+    Read,
+    /// on the acquisition thread, a batch's intake after its read: the LA and raw reads of its record, the units'
+    /// readings, arming ahead, decoding, and its frames handed to the deposit workers and queued to the screen
+    Intake,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 4] = [Stage::Step, Stage::Render, Stage::Present, Stage::Show];
+    pub const ALL: [Stage; 6] = [Stage::Step, Stage::Render, Stage::Present, Stage::Show, Stage::Read, Stage::Intake];
 
     /// The name in the remote answer.
     pub fn name(self) -> &'static str {
@@ -109,12 +117,14 @@ impl Stage {
             Stage::Render => "REND",
             Stage::Present => "PRES",
             Stage::Show => "SHOW",
+            Stage::Read => "READ",
+            Stage::Intake => "INTK",
         }
     }
 }
 
-static WALL: [Tail; Stage::ALL.len()] = [const { Tail::new() }; 4];
-static CPU: [Tail; Stage::ALL.len()] = [const { Tail::new() }; 4];
+static WALL: [Tail; Stage::ALL.len()] = [const { Tail::new() }; Stage::ALL.len()];
+static CPU: [Tail; Stage::ALL.len()] = [const { Tail::new() }; Stage::ALL.len()];
 
 /// The wall-time tail of stage `s` since the start.
 pub fn wall(s: Stage) -> &'static Tail {
@@ -153,10 +163,51 @@ impl Mark {
     }
 }
 
+/// The payload of the batch reads (ADR 0088 decision 7): reads that delivered a batch, their frames and their bytes,
+/// added once per read. Over an interval they give the read cadence (reads per second), the frames per read and the
+/// payload served (bytes per second and per read).
+pub struct Payload {
+    reads: AtomicU64,
+    frames: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl Payload {
+    pub const fn new() -> Payload {
+        Payload { reads: AtomicU64::new(0), frames: AtomicU64::new(0), bytes: AtomicU64::new(0) }
+    }
+
+    /// One batch read of `frames` frames in `bytes` bytes.
+    pub fn add(&self, frames: u64, bytes: u64) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.frames.fetch_add(frames, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// `PAYL,<reads>,<frames>,<bytes>`.
+    fn answer(&self) -> String {
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        format!("PAYL,{},{},{}", n(&self.reads), n(&self.frames), n(&self.bytes))
+    }
+}
+
+impl Default for Payload {
+    fn default() -> Payload {
+        Payload::new()
+    }
+}
+
+/// The payload of the acquisition thread's batch reads since the start.
+pub fn payload() -> &'static Payload {
+    static P: Payload = Payload::new();
+    &P
+}
+
 /// The answer of `:SYSTem:PIPeline:STAGes?`: per stage `<name>,<count>,<p50>,<p99>,<cpu p50>,<cpu p99>`, its wall
-/// and CPU time in seconds, the stages separated by `;`. A percentile of a stage nothing timed yet is 9.9E37.
+/// and CPU time in seconds, the stages separated by `;`, then the payload of the batch reads,
+/// `PAYL,<reads>,<frames>,<bytes>`. A percentile of a stage nothing timed yet is 9.9E37.
 pub fn answer() -> String {
-    answer_of(&WALL, &CPU)
+    answer_of(&WALL, &CPU, payload())
 }
 
 /// Percentile `q` of tail `t` in seconds for a remote answer; 9.9E37 while the tail is empty.
@@ -164,14 +215,16 @@ fn secs(t: &Tail, q: f64) -> String {
     t.quantile(q).map_or("9.9E37".to_string(), |ns| format!("{:.3E}", ns as f64 * 1e-9))
 }
 
-/// The answer from the tails `wall` and `cpu`, one of each per stage in the order of `Stage::ALL`.
-fn answer_of(wall: &[Tail], cpu: &[Tail]) -> String {
+/// The answer from the tails `wall` and `cpu`, one of each per stage in the order of `Stage::ALL`, and the payload
+/// `load`.
+fn answer_of(wall: &[Tail], cpu: &[Tail], load: &Payload) -> String {
     Stage::ALL
         .iter()
         .map(|&st| {
             let (w, c) = (&wall[st as usize], &cpu[st as usize]);
             format!("{},{},{},{},{},{}", st.name(), w.count(), secs(w, 0.5), secs(w, 0.99), secs(c, 0.5), secs(c, 0.99))
         })
+        .chain([load.answer()])
         .collect::<Vec<_>>()
         .join(";")
 }
