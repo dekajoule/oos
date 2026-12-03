@@ -9,7 +9,7 @@ use super::decode::decode_with;
 use super::plan::{disarm, final_replay, stop_plan};
 use super::slow::Io;
 use super::{execute, port};
-use crate::board::{lock, Frame};
+use crate::board::{lock, Frame, Kept};
 use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::hz;
 use oos_hal::dho::seq::{self, Settings};
@@ -122,6 +122,12 @@ impl StopRun {
         }
         match &armed.retained {
             Some((lb, lp, idx)) if self.replayed != Some(v) => {
+                // charged before the read: refused at the bound, nothing is read or decoded, the record before it
+                // stays and this view is not read yet: it is asked for again on a later pass, paced as an idle one
+                let Some(charge) = Kept::reserve() else {
+                    clock.sleep_us(20000);
+                    return Ok(());
+                };
                 self.replayed = Some(v);
                 let (rb, ti) = stop_plan(lb, lp, v.0, v.1);
                 let steps = state.reread_steps(&rb, lp, *idx);
@@ -131,12 +137,8 @@ impl StopRun {
                 let m = lock(out).cores.then_some(cores);
                 let f =
                     Frame { stamp, fixed_ti: Some(ti), ..decode_with(&bytes[..fb.min(bytes.len())], &rb, lp, *n, m) };
-                // charged until the screen takes it; refused at the bound, the record before it stays and this view
-                // is not read for yet: it is read again on a later pass, paced as an idle one
-                if !lock(out).keep_replay(f) {
-                    self.replayed = None;
-                    clock.sleep_us(20000);
-                }
+                // kept under the charge until the screen takes it; a failed read above gave the charge back
+                lock(out).replay = Some(charge.keep(f));
             }
             _ => clock.sleep_us(20000),
         }

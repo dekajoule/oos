@@ -5,9 +5,11 @@
 
 use super::liverun::SimPort;
 use super::*;
-use crate::board::{DvmWant, Shared};
+use crate::board::{DvmWant, Frame, Shared};
 use crate::model::Model;
 use oos_hal::dho::sim::{unit, Scene, View};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
 /// Hide STOPPED without changing the simulated engine, to exercise a failed confirmation on the real loop.
@@ -33,11 +35,28 @@ impl oos_hal::dho::bus::Bus for FaultBar {
     }
 }
 
+/// The simulated C2H stream, its transfers counted, and failing while `fail` is set.
+struct FaultStream {
+    inner: oos_hal::dho::sim::Stream,
+    fail: bool,
+    reads: usize,
+}
+
+impl std::io::Read for FaultStream {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.reads += 1;
+        match self.fail {
+            true => Err(std::io::ErrorKind::TimedOut.into()),
+            false => self.inner.read(b),
+        }
+    }
+}
+
 struct FaultPort(SimPort);
 
 impl port::Port for FaultPort {
     type Bus = FaultBar;
-    type Stream = <SimPort as port::Port>::Stream;
+    type Stream = FaultStream;
     type Afe = <SimPort as port::Port>::Afe;
     type Lines = <SimPort as port::Port>::Lines;
     type Clock = <SimPort as port::Port>::Clock;
@@ -74,7 +93,7 @@ fn fixture_with_period(period: Option<i128>) -> Loop<FaultPort> {
     let out = Arc::new(std::sync::Mutex::new(Shared { want: Some(want.clone()), ..Shared::default() }));
     let hw = port::Hw {
         bar: FaultBar { inner: bar, hide_stopped: false, stops: 0 },
-        c2h,
+        c2h: FaultStream { inner: c2h, fail: false, reads: 0 },
         clock,
         afe: None,
         lines: Default::default(),
@@ -152,10 +171,41 @@ fn clear_cancels_a_pending_stop_view_before_the_next_pass() {
     assert!(lock(&l.out).replay.is_none(), "CLEAR must cancel the pending view");
 }
 
-/// Workers whose ledger refuses every retained record while `full` is set, and keeps them without a charge after.
+/// Workers whose ledger refuses every retained record while `full` is set, and charges them after; it counts what it
+/// was asked (`asked`), what it charged and what came back (`released`).
 struct Retained {
-    full: std::sync::atomic::AtomicBool,
+    full: AtomicBool,
     counters: &'static crate::board::pipe::Counters,
+    asked: AtomicUsize,
+    charged: AtomicUsize,
+    released: Arc<AtomicUsize>,
+}
+
+impl Retained {
+    fn full() -> &'static Retained {
+        let n = AtomicUsize::default;
+        let counters = Box::leak(Box::default());
+        Box::leak(Box::new(Retained {
+            full: true.into(),
+            counters,
+            asked: n(),
+            charged: n(),
+            released: Arc::default(),
+        }))
+    }
+    /// (asked, charged, released)
+    fn counts(&self) -> (usize, usize, usize) {
+        let n = |a: &AtomicUsize| a.load(Relaxed);
+        (n(&self.asked), n(&self.charged), n(&self.released))
+    }
+}
+
+struct Charge(Arc<AtomicUsize>);
+
+impl crate::board::pipe::Held for Charge {
+    fn release(self: Box<Self>) {
+        self.0.fetch_add(1, Relaxed);
+    }
 }
 
 impl crate::board::pipe::Workers for Retained {
@@ -166,10 +216,12 @@ impl crate::board::pipe::Workers for Retained {
         cap
     }
     fn retain(&self) -> crate::board::pipe::Retain {
-        match self.full.load(std::sync::atomic::Ordering::Relaxed) {
-            true => crate::board::pipe::Retain::Refused(self.counters),
-            false => crate::board::pipe::Retain::Free,
+        self.asked.fetch_add(1, Relaxed);
+        if self.full.load(Relaxed) {
+            return crate::board::pipe::Retain::Refused(self.counters);
         }
+        self.charged.fetch_add(1, Relaxed);
+        crate::board::pipe::Retain::Charged(Box::new(Charge(self.released.clone())))
     }
     fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
         None
@@ -186,20 +238,80 @@ impl crate::board::pipe::Workers for Retained {
 #[test]
 fn a_refused_stop_view_is_read_again_once_the_retained_bound_has_room() {
     let _out = crate::drawpipe::keep_out();
+    let mut l = stopped();
+    let w = Retained::full();
+    let _workers = crate::board::pipe::stand_in(w);
+    lock(&l.out).stop_view = Some((1e-6, 0.0));
+    l.pass();
+    assert!(lock(&l.out).replay.is_none(), "refused at the bound: nothing kept");
+    w.full.store(false, Relaxed);
+    l.pass();
+    assert!(lock(&l.out).replay.is_some(), "the same view read again once there is room");
+}
+
+/// A loop stopped on a record in the ring, its views not asked for yet.
+fn stopped() -> Loop<FaultPort> {
     let mut l = fixture();
     l.pass();
     lock(&l.out).hold = true;
     l.pass();
     let (settings, plan) = l.config.current.clone().unwrap();
     l.armed.retained = Some((settings, plan, 0));
-    let w: &'static Retained = Box::leak(Box::new(Retained { full: true.into(), counters: Box::leak(Box::default()) }));
+    l
+}
+
+// Break it catches (#812, "Not in this PR"): the view was read over C2H and decoded before its charge was asked for,
+// so every retry at a full bound repeated the transfer and the decode.
+#[test]
+fn a_full_retained_bound_costs_no_read_of_the_stop_view() {
+    use oos_hal::dho::boot::Clock;
+    let _out = crate::drawpipe::keep_out();
+    let mut l = stopped();
+    let w = Retained::full();
+    w.full.store(false, Relaxed);
+    let _workers = crate::board::pipe::stand_in(w);
+    // the record shown, then the bound full
+    assert!(lock(&l.out).keep_replay(Frame { seq: u64::MAX, ..Frame::default() }));
+    w.full.store(true, Relaxed);
+    lock(&l.out).stop_view = Some((1e-6, 0.0));
+    let shown = |l: &Loop<FaultPort>| lock(&l.out).replay.as_ref().map(|k| k.frame().seq);
+    for retry in 1..=3 {
+        let (reads, decoded, t) = (l.c2h.reads, l.n, l.clock.now_us());
+        l.pass();
+        assert_eq!((l.c2h.reads, l.n), (reads, decoded), "retry {retry}: no transfer, no decode");
+        assert!(l.clock.now_us() - t >= 20_000, "retry {retry}: paced as an idle pass");
+        assert_eq!(shown(&l), Some(u64::MAX), "retry {retry}: the record before it stays");
+    }
+    // the view's charge asked once a retry, after the record above
+    assert_eq!(w.counts(), (4, 1, 0));
+    w.full.store(false, Relaxed);
+    let (reads, decoded) = (l.c2h.reads, l.n);
+    l.pass();
+    assert!(l.c2h.reads > reads, "read once there is room");
+    assert_eq!((l.n, shown(&l)), (decoded + 1, Some(decoded + 1)));
+    assert_eq!(w.counts(), (5, 2, 1), "kept under the charge taken before the read, the record before it let go");
+    l.pass();
+    assert_eq!((w.counts(), l.n), ((5, 2, 1), decoded + 1), "a view is read once");
+    lock(&l.out).replay = None;
+    assert_eq!(w.counts(), (5, 2, 2), "the charge leaves with the record");
+}
+
+#[test]
+fn a_failed_read_of_the_stop_view_gives_its_charge_back() {
+    let _out = crate::drawpipe::keep_out();
+    let mut l = stopped();
+    let w = Retained::full();
+    w.full.store(false, Relaxed);
     let _workers = crate::board::pipe::stand_in(w);
     lock(&l.out).stop_view = Some((1e-6, 0.0));
+    l.c2h.fail = true;
+    let (reads, decoded) = (l.c2h.reads, l.n);
     l.pass();
-    assert!(lock(&l.out).replay.is_none(), "refused at the bound: nothing kept");
-    w.full.store(false, std::sync::atomic::Ordering::Relaxed);
-    l.pass();
-    assert!(lock(&l.out).replay.is_some(), "the same view read again once there is room");
+    assert!(l.c2h.reads > reads, "the read was tried");
+    assert_eq!(l.n, decoded, "nothing decoded");
+    assert!(lock(&l.out).replay.is_none());
+    assert_eq!(w.counts(), (1, 1, 1), "charged before the read, given back when it failed");
+    assert!(l.armed.retained.is_none(), "the failed read recovers as before: the ring's record is gone");
 }
 
 #[test]
