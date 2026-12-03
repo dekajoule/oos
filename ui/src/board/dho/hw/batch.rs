@@ -53,6 +53,9 @@ pub(super) struct BatchRun {
     /// into: `pipe::counters`, a test's own. Segments, roll and scan and the loop's queue discards count into
     /// `pipe::counters` still
     pub(super) counters: &'static crate::board::pipe::Counters,
+    /// the stage clocks each batch read laps (READ, INTK) and adds its payload to (`Loop::batch_pass`):
+    /// `stages::clocks`, a test's own
+    pub(super) clocks: &'static crate::stages::Clocks,
 }
 
 impl Default for BatchRun {
@@ -71,6 +74,7 @@ impl Default for BatchRun {
             fresh: None,
             helper: Default::default(),
             counters: counters(),
+            clocks: crate::stages::clocks(),
         }
     }
 }

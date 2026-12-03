@@ -39,26 +39,29 @@ fn a_percentile_is_never_below_the_true_one_and_at_most_a_quarter_above() {
 
 #[test]
 fn the_answer_names_every_stage_and_marks_unknown_times() {
-    // local tails: the global ones are written by the lap test running alongside
-    let (wall, cpu): ([Tail; 4], [Tail; 4]) = (Default::default(), Default::default());
-    let a = answer_of(&wall, &cpu);
+    // a set of clocks of its own: the program's are written by the code the other tests run
+    let a = Clocks::new().answer();
     let parts: Vec<&str> = a.split(';').collect();
-    assert_eq!(parts.len(), Stage::ALL.len());
+    assert_eq!(parts.len(), Stage::ALL.len() + 1);
     for (p, s) in parts.iter().zip(Stage::ALL) {
         let f: Vec<&str> = p.split(',').collect();
         assert_eq!(f, [s.name(), "0", "9.9E37", "9.9E37", "9.9E37", "9.9E37"], "{}", p);
     }
+    // the acquisition thread's stages after the frame loop's, then the payload of its reads
+    let names: Vec<&str> = Stage::ALL.iter().map(|s| s.name()).collect();
+    assert_eq!(names, ["STEP", "REND", "PRES", "SHOW", "READ", "INTK"]);
+    assert_eq!(parts[Stage::ALL.len()], "PAYL,0,0,0");
 }
 
 #[test]
 fn a_lap_times_the_stage_since_the_mark() {
-    // the Present stage: the frame loop of the scope is the only other writer, and tests do not run it
-    let (before, cpu_before) = (wall(Stage::Present).count(), cpu(Stage::Present).count());
+    let c = Clocks::new();
     let mut m = Mark::now();
-    m.lap(Stage::Present);
-    m.lap(Stage::Present);
-    assert_eq!(wall(Stage::Present).count(), before + 2);
-    assert_eq!(cpu(Stage::Present).count(), cpu_before + 2, "Linux and macOS have the thread's CPU clock");
+    m.lap_in(Stage::Present, &c);
+    m.lap_in(Stage::Present, &c);
+    assert_eq!(c.wall(Stage::Present).count(), 2);
+    assert_eq!(c.cpu(Stage::Present).count(), 2, "Linux and macOS have the thread's CPU clock");
+    assert_eq!(c.wall(Stage::Step).count(), 0, "only the stage lapped");
 }
 
 #[test]
@@ -87,20 +90,20 @@ fn the_thread_cpu_clock_counts_only_its_own_threads_work() {
 
 #[test]
 fn the_answer_gives_wall_then_cpu_percentiles_per_stage() {
-    let (wall, cpu): ([Tail; 4], [Tail; 4]) = (Default::default(), Default::default());
+    let c = Clocks::new();
     // the step: wall 1 ms with a 40 ms stutter over 100 laps, CPU 0.5 ms with a 3 ms one over 50 (a count of its
     // own, so the answer's count shows which tail it comes from); the others not timed
     for _ in 0..98 {
-        wall[0].add(1_000_000);
+        c.wall(Stage::Step).add(1_000_000);
     }
     for _ in 0..2 {
-        wall[0].add(40_000_000);
+        c.wall(Stage::Step).add(40_000_000);
     }
     for _ in 0..49 {
-        cpu[0].add(500_000);
+        c.cpu(Stage::Step).add(500_000);
     }
-    cpu[0].add(3_000_000);
-    let a = answer_of(&wall, &cpu);
+    c.cpu(Stage::Step).add(3_000_000);
+    let a = c.answer();
     let step: Vec<&str> = a.split(';').next().unwrap().split(',').collect();
     let at = |i: usize| step[i].parse::<f64>().unwrap();
     assert_eq!((step[0], step[1]), ("STEP", "100"));
@@ -108,6 +111,60 @@ fn the_answer_gives_wall_then_cpu_percentiles_per_stage() {
     assert!((0.5e-3..=0.625e-3).contains(&at(4)) && (3e-3..=3.75e-3).contains(&at(5)), "{}", a);
     assert_eq!(step.len(), 6, "{}", a);
     assert!(a.contains(";REND,0,9.9E37,9.9E37,9.9E37,9.9E37;"), "{}", a);
+}
+
+#[test]
+fn the_batch_reads_give_their_cadence_and_payload() {
+    // injected: 100 reads of 10 us/div batches, read in 2 ms (four of them waited 8 ms for the trigger), taken in in
+    // 0.5 ms, 26 frames of 2 kB each; then one deep read of one frame of 2 MB
+    let c = Clocks::new();
+    for i in 0..100 {
+        c.wall(Stage::Read).add(if i % 25 == 0 { 8_000_000 } else { 2_000_000 });
+        c.cpu(Stage::Read).add(300_000);
+        c.wall(Stage::Intake).add(500_000);
+        c.cpu(Stage::Intake).add(450_000);
+        c.payload().add(26, 26 * 2048);
+    }
+    c.payload().add(1, 2 << 20);
+    let a = c.answer();
+    let parts: Vec<&str> = a.split(';').collect();
+    let field = |name: &str, i: usize| {
+        let p = parts.iter().find(|p| p.starts_with(name)).unwrap();
+        p.split(',').nth(i).unwrap().parse::<f64>().unwrap()
+    };
+    assert_eq!(field("READ", 1), 100.0, "{}", a);
+    assert!((2e-3..=2.5e-3).contains(&field("READ", 2)) && (8e-3..=10e-3).contains(&field("READ", 3)), "{}", a);
+    assert!((0.3e-3..=0.375e-3).contains(&field("READ", 4)), "{}", a);
+    assert!((0.5e-3..=0.625e-3).contains(&field("INTK", 2)), "{}", a);
+    assert!((0.45e-3..=0.5625e-3).contains(&field("INTK", 5)), "{}", a);
+    // exact counts: over an interval, reads per second, frames per read and bytes per second follow from differences
+    assert_eq!(parts.last(), Some(&format!("PAYL,101,2601,{}", 2600 * 2048 + (2 << 20)).as_str()), "{}", a);
+    // the frame loop's stages are untouched
+    assert!(a.starts_with("STEP,0,9.9E37,"), "{}", a);
+}
+
+#[test]
+fn every_payload_answer_holds_whole_reads() {
+    // a writer adds reads of 26 frames in 53,248 bytes while the answer is read: each answer's frames and bytes are
+    // those of its reads, never one counter a read ahead of the others. Nothing waits for time: the reader reads until
+    // it has seen every read
+    const READS: u64 = 20_000;
+    let p = Payload::new();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..READS {
+                p.add(26, 26 * 2048);
+            }
+        });
+        loop {
+            let a = p.answer();
+            let n: Vec<u64> = a.split(',').skip(1).map(|x| x.parse().unwrap()).collect();
+            assert_eq!((n[1], n[2]), (26 * n[0], 26 * 2048 * n[0]), "{}", a);
+            if n[0] == READS {
+                break;
+            }
+        }
+    });
 }
 
 #[test]
