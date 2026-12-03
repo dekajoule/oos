@@ -52,11 +52,9 @@ Verified on the unit with Linux 6.12.115+, from the OOS development initramfs, u
 (the stock FPGA version), 0x4034 = 0x2020 (stopped), 0x4044/0x4048 = FPGA DNA. Scripted as `oos-fpga-up`, register access as
 `oos-hw rd/wr` (`tools/hw/oos-hw.c`).
 
-The current board device tree requests Gen1 and configures four lanes at the root port. The historical
-5.0 GT/s x2 measurement identifies a negotiated state. The endpoint's advertised maximum speed and width
-were not read. Initial training sets the width at 2.5 GT/s before the driver requests its speed retrain,
-so Gen1 x2 is the expectation if this endpoint trains at the same width. Verify both ports and useful DMA
-throughput in the [cold-boot check](cold-boot.md#11-before-the-register-steps-fpga-bootmd-pllmd).
+The historical 5.0 GT/s x2 reading gives the negotiated state. The endpoint's advertised maximum speed and width
+were not read in that observation. With the earlier Gen2 training request, initial training set the width at
+2.5 GT/s before the Rockchip driver requested its speed retrain.
 
 After 8b/10b line encoding and before PCIe protocol overhead, Gen1 x2 provides a theoretical 500 MB/s per
 direction, compared with 1000 MB/s for the historical Gen2 x2 link. Gen1 also provides 1000 MB/s if both
@@ -74,6 +72,40 @@ configuring and arming again, with a wait growing from 1 s to 30 s after mandato
 after 1 s, once also after about 1 MB of the record had arrived, where the unchanged driver needed a second timeout.
 The extended recovery policy is not yet verified on hardware; see
 [acquisition-start.md](acquisition-start.md#recovery-after-a-failed-c2h-read).
+
+## Matched PCIe cold boots
+
+**Verified on the unit** (the maintainer's DHO924S, 2026-12-02). The maintainer cold-started both installed images
+with the power key on the same instrument. The Gen1 candidate was `561b4165` (main `1ca8cee8c` plus the device-tree
+change). The Gen2 control used the same code with the previous device-tree speed request. The candidate requests
+Gen1 and configures four root-port lanes in the device tree. Link Capabilities gives each port's advertised speed
+and width. Link Status gives the speed and width negotiated on the wire.
+[Public bench report](https://github.com/dekajoule/oos/pull/793#issuecomment-7353694254).
+
+| Image | Root port advertised | Endpoint advertised | Root port negotiated | Endpoint negotiated |
+|---|---|---|---|---|
+| Gen2 control | Unreported | Unreported | 5.0 GT/s x2 | 5.0 GT/s x2 |
+| Gen1 candidate | 2.5 GT/s x4 | 5.0 GT/s x2 | 2.5 GT/s x2 | 2.5 GT/s x2 |
+| Earlier Gen2 build | 5.0 GT/s x4 | 5.0 GT/s x2 | 5.0 GT/s x2 | 5.0 GT/s x2 |
+
+The candidate log showed one training line. The link was also at 2.5 GT/s after a mains-off restart. The generic
+PCI link recovery path can lift a 2.5 GT/s target if a qualifying downstream port advertises a higher speed.
+Whether that path can request a higher speed on this board is not yet verified on hardware.
+
+Acquisition advanced on the candidate with zero DMA timeouts. With a generator on CH1, `tools/device-bench.py`
+ran 22 views once per image. Both images displayed about 32.5 pictures/s in all views. The used-records counter
+counts records shown. The benchmark tracks acquired records with a separate counter.
+
+| Single-channel time/div | Gen2 control, used records/s | Gen1 candidate, used records/s |
+|---|---:|---:|
+| 5 ns | 16,744 | 16,121 |
+| 50 ns | 15,218 | 14,538 |
+| 200 ns | 22,019 | 20,946 |
+| 1 µs | 6,678 | 6,311 |
+
+Multichannel and slow views were within 2% in used records/s except `4ch-100us-peak-1k`, which measured 223
+on the control and 169 on the candidate. The earlier Gen2 build measured 442 in that view. With one run per
+image, the repeatability of the peak-mode difference is unknown. The report leaves useful DMA bytes/s open.
 
 ## A BOOT sent too early is lost
 

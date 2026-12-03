@@ -38,17 +38,9 @@ The default and UHS DHO board device trees request Gen1 (`max-link-speed = <1>`)
 In the pinned OOS kernel, this property selects Gen1 in the Rockchip driver and skips its explicit 5.0 GT/s retrain
 after initial training. The driver still checks for a stable link in L0 before scanning the bus.
 
-The device tree sets the board's training request. PCIe Link Capabilities report what each port advertises, and
-Link Status reports the speed and width negotiated on the wire. The generic PCI link recovery path can lift a
-2.5 GT/s target if a qualifying downstream port advertises a higher speed. Whether that path can request a higher
-speed on this board is not yet verified on hardware. A cold boot of the candidate is pending. Check the advertised
-speed and width separately from the negotiated speed and width at the root port and acquisition endpoint, and
-confirm that acquisition records advance. Compare base and candidate after cold boot on the same unit: record
-negotiated speed and width, acquired records per second and useful bytes per second under matched acquisition
-conditions, including the settings in [ADR 0029](../adr/code/0029-batch-is-the-default-draw-path.md). Candidate
-cold-boot and throughput measurements are pending. Check for 2.5 GT/s and measure the actual lane width. The
-root port is configured for four lanes. An unchanged two-lane negotiation on the previously measured unit
-would give Gen1 x2. See [FPGA boot and PCIe bring-up](fpga-boot.md) for the corresponding link budget.
+**Verified on the unit:** in the maintainer's matched cold boots on one instrument, both PCIe ports negotiated
+2.5 GT/s x2 with the Gen1 candidate and 5.0 GT/s x2 with the Gen2 control. Acquisition advanced on the candidate
+with zero DMA timeouts. See the [link readings and acquisition comparison](fpga-boot.md#matched-pcie-cold-boots).
 
 ### 1.2 Order
 
