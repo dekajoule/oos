@@ -1,4 +1,4 @@
 Fixed:
 
-- The Bus view updates when a stopped scope reads a new waveform window. A later drawing credit for the same
-  waveform leaves the decoder's count unchanged ([Protocol modules](docs/protocol-modules.md#the-view-and-its-memory)).
+- The Bus view processes each new acquisition it observes once. A later drawing credit or a reread of the
+  stopped capture keeps the decoder's count steady ([Protocol modules](docs/protocol-modules.md#the-view-and-its-memory)).
