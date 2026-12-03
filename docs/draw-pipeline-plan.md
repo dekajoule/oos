@@ -240,43 +240,62 @@ shared scheduler on the acquisition thread receives the planned record count, by
 and injected time. It returns a record count and an opaque reservation. The board alone decides legal geometry for
 arm or prearm. Keep that geometry for the subsequent read.
 
-For a positive cap, the worker term in records is `clamp(floor(W * P / c) - U, 1, cap)`, using saturating subtraction.
+For a measured worker route, the ceiling in records is `min(cap, floor(W * P / c) saturating_sub U)`.
 `W` is the drawer count fixed at pipe startup. Express the current screen period `P` and worker cost per record `c` in
 nanoseconds. The frame loop sets `pacing::PERIOD_US` (process-wide atomic `u32`) for timer or flip pacing.
 `U` is the live `unclaimed` count. Feed adds records and claimers subtract them. The `drawing` count includes maps
 already waiting for merge. At a view change, scale the previous cost by the ratio of record bytes only for the same
-channel set, drawing kind and acquisition mode. With no comparable measurement request one record. The board applies
-its trigger minimum and charges the legal batch. Refresh the grant for a successor.
+channel set, drawing kind and acquisition mode. Without a comparable sample, try the smallest legal batch using
+declared startup service bounds. An unknown bound needs qualification before this route can claim capacity.
 
-Storage gates each production or handover. Take the Samples charge before arm and keep the Retained reservation for
-the newest record. Drawers charge Contribution before producing maps or Average runs. Preserve the two screen sets
-in the mailbox bound. Check worst-case live bytes from the allowed mixes of allocations, including overlap across a
-view change, against the declared memory limit. A count of slots alone cannot prove that bound. The existing bounded
-wait for lent buffers remains interruptible. On timeout the board may arm its legal floor for the newest route and
-count worker records it cannot accept under their named cause. No buffer may be lent without its charge.
+Choose the largest legal batch within that ceiling whose service and storage fit. For each participating CPU,
+subtract already reserved work and protected analysis and display service from its declared time through the target.
+Charge each stage on the CPU that runs it, including acquisition-thread help. Combine serial elapsed dependencies
+along the path and take the latest finish of concurrent branches. The adapter supplies the service profile, the
+storage owners declare pool sizes and maximum live bytes, and the frame loop supplies the period and output service.
+The progress shares and service margins need measurement and review. Zero cap, exhausted service or a ceiling below
+the legal minimum declines the worker route. No arm follows an unfunded reservation.
+
+Take the Samples charge before arm and reserve Retained space for the newest record. Drawers charge Contribution
+before producing maps or Average runs. Preserve the two screen sets in the mailbox bound. Check worst-case live
+bytes for allowed allocation mixes, including overlap across a view change. On the DHO stop/read/rearm route, start
+each successor from the uncapped settings plan and refresh admission before prearm. Keep already armed geometry
+through read. Return a lent buffer to Transport after its last reader. A continuous adapter instead issues source
+credits only for reserved input and returns them on safe transport retirement, independently of screen ticks.
+
+After the bounded, interruptible buffer wait, a newest-only route may use the board's own free DMA buffer with
+a Transport charge covering the legal read, reserved Retained bytes for the decoded record and funded intake,
+analysis and display work. Keep the DMA charge through the copy. Count other valid records read but excluded for
+lack of a worker buffer under `NoBuffer`. If this route cannot reserve everything it needs, leave the source unarmed
+and count one blocked opportunity.
 
 **Original target and cancellation.** The proposed frame-loop step number is an atomic `u64`, advanced before each
 screen step, including steps without a merge. At admission freeze batch identity, view generation, admission step
 and original target (each `u64`), legal record count (`u32`) and live charges. With times in the same units, set
 
 ```text
-target = admission_step + max(1, ceil((source_time + intake_time + records * c / W) / P))
+target = admission_step + max(1, ceil(time_to_projected_presentation / P))
 ```
 
-The board supplies planned fill and record-span time. Intake uses a per-view batch average. Treating intake as fixed
+Project completion from admission, including work already ahead on each resource. For example, the worker queue
+contains `U` waiting records plus the remaining service of claimed records still computing. Include both before the
+new batch's worker service, and include queued merge and output service before presentation. Use the same ledger
+projection for admission and the target. The board supplies planned fill and record-span time. Intake uses a per-view batch average. Treating intake as fixed
 per batch is an assumption to verify against intake CPU and payload observations. Worker elapsed time includes
 contention. Check acquisition-thread help within Read, representation work and handover within the worker interval,
 and analysis, merge and display work within the screen step. The stage tails are cumulative observations. Check
 helper CPU separately. The formula predicts a target and needs the full-path tests below to establish capacity.
 
 Several batches can share a target. Carry each late batch's original target forward and its backlog into later
-admission. Attribute lateness once to source, intake, draw or merge. A late trigger alone does not make the held
+admission. Attribute lateness once to source, intake, draw, merge or output. A late trigger alone does not make the held
 picture late. Until the whole-batch barrier lands, a merged set reports its oldest target. At the barrier, commit
 the batch once against its own target, including the newest record's single drawing credit. Single and stopped
 can complete immediately through the same barrier. On a mapping change clear the old picture and count pending
 old-view records once as obsolete. Keep their charges to last use. A cut before delivery cancels the reservation
 after safe return, without a read-record exclusion. A DMA fault of unknown extent also increments the unknown-fault
-counter. A failed return keeps its charge.
+counter. A failed return keeps its charge. Serialize commit, cancellation and view invalidation against the reservation
+state. Only the first terminal transition accounts for the batch. A later mapping change clears even a committed
+picture, without reclassifying its records.
 
 **Presentation owner.** The proposed frame-loop owner declares the count of scan-out buffers actually allocated
 by each output (`drm::Display` requests three). Charge a specific free buffer before CPU fill or GPU submit. Keep
@@ -293,6 +312,15 @@ unarmed opportunities separately. Only declared latest-value telemetry and unadm
 coalesce. The proposed mechanism preserves the newest analysis tap, screen contribution slots and frame-loop output
 service. The progress bound, retained-queue loss policy and disposition of the UI take budget remain for review.
 
+**Proposed readings.** At each decision the acquisition thread publishes the paired cap and grant (two `u32` record
+counts, latest decision) and accumulates blocked opportunities and pre-delivery cancellations (two `u64` counts).
+At commit the barrier records positive slip in steps against the frozen target and counts late batches by the first
+delaying stage, including output. On invalidation the terminal owner adds the number of obsolete records once.
+The frame loop counts held screen steps once per tick, including steps with no due batch. These totals use `u64`
+for the life of the process. Snapshot Presentation charged/bound (slots) with refused allocations and failed
+retirements to distinguish a busy output from idle input. Attribute output failures at the output owner because
+the existing failed-release count covers all owners. The public query format remains open.
+
 **Proposed cost.** Each UI step publishes one eight-byte step number and adds no clock read. Per admission, reuse the
 view and cost locks. Read four bytes of period, the 16-byte cost and eight bytes of backlog, plus one eight-byte step
 number and two pointer-width fields per owner checked. With five owners and eight-byte fields this last term is at
@@ -300,16 +328,22 @@ most 80 bytes. These counts describe field payload, excluding locks, cache-line 
 Reuse the board timestamp and add one injected time read at intake completion per batch. Keep the two worker time
 reads per worker batch. Add no per-record clocks, allocation or sample copy. Budget at most 64 bytes of reservation
 metadata per live batch and 16 bytes per accumulator for target tracking. Prove sizes and pool bounds in tests.
-These are design bounds. A unit run must measure payload bytes/s, reads/s, records/s and link utilization.
+In addition to the step store, budget one eight-byte held-step update per tick, eight bytes for the decision pair
+and at most two eight-byte counter updates per outcome. Account for the projection per batch as one read and one
+write of an eight-byte reserved-time total per declared resource. Resource count is fixed by the adapter profile.
+These are field sizes and design bounds. A unit run must measure payload bytes/s, reads/s, records/s and link utilization.
 
 **Proposed host tests.** Drive the production interface with injected time and explicit completion events.
 
 - `whole_path_fits`: vary period, worker cost, backlog, legal geometry and record bytes across view changes.
+  Check zero cap, exhausted service and a legal floor above capacity all decline. Exercise both timeout routes.
   Delay read, intake, helper, analysis, merge and presentation in turn. Assert the record count, target, progress and
   each owner's live bytes and slots against declared fixture capacity, including the largest allowed map/run mix.
 - `late_batch_keeps_target`: withhold a required chunk across steps. Check immutable identity and target, reduced
-  successor admission, one named late stage and one complete publication. Repeat with a mapping change, STOP during
-  fill and an unknown read fault. Reconcile outcomes and inventory at each cut with no stale picture or early return.
+  successor admission, one named late stage and one complete publication. With a mapping change before commit,
+  expect one obsolete outcome and zero publications. STOP before delivery gives one cancellation and zero acquired
+  records. An unknown read fault also counts the fault. Race each cut against completion in both event orders and
+  reconcile outcomes and inventory after each event.
 - `scanout_retires_after_flip`: hold a helper result and delay a flip. Fill every buffer and verify that no busy
   buffer is reused, the picture holds and intake continues within its bounds. A failed collect stays charged.
 - `full_pools_make_progress`: sustain excess demand with readers held. Inject control, cancellation and returns
