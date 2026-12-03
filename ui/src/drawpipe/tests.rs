@@ -1798,7 +1798,7 @@ fn contributions_are_charged_until_merged_taken_or_left_out() {
     let c = fresh();
     let pipe = Pipe::start(0, false, c);
     let l = pipe.pool.ledger().clone();
-    assert_eq!(l.bound(Owner::Contribution), 2 + 3, "the helper's slot");
+    assert_eq!(l.bound(Owner::Contribution), 2 + 2 + Mail::RUNS, "the helper's slot");
     let charged = || l.charged(Owner::Contribution);
     let mut m = model(1e-7, false, false);
     let feed = || pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 0, 6, 0, dec(&s, &p), None);
@@ -1822,7 +1822,7 @@ fn contributions_are_charged_until_merged_taken_or_left_out() {
     // the screen leaves the fast path (`Ui::step_live`): the set left out, its charge back
     pipe.discard(true, true);
     assert_eq!((charged(), c.by_cause().0[Cause::ObsoleteView as usize]), (0, 6));
-    // the Average: a worker (`work`, slot 1, on this thread) folds runs, one charge for all of them
+    // the Average: a worker (`work`, slot 1, on this thread) folds runs, one charge each
     Mail::lock(&pipe.mail).parked.push(None);
     m.acq = AcqMode::Average;
     pipe.set_view(Some(&m), 970, 448);
@@ -1834,7 +1834,7 @@ fn contributions_are_charged_until_merged_taken_or_left_out() {
     };
     work_on();
     work_on();
-    assert_eq!((Mail::lock(&pipe.mail).avg.is_empty(), charged()), (false, 1));
+    assert_eq!((Mail::lock(&pipe.mail).avg.len(), charged()), (2, 2));
     assert_eq!(pipe.take_average().iter().map(|r| r.frames).sum::<usize>(), 12);
     assert_eq!(charged(), 0, "released as the screen takes them");
     work_on();
@@ -1849,6 +1849,47 @@ fn contributions_are_charged_until_merged_taken_or_left_out() {
     help(&mut hp);
     assert_eq!((charged(), c.by_cause().0[Cause::NoBuffer as usize], pending(&pipe)), (0, 12, false));
     assert!(Mail::lock(&pipe.mail).avg.is_empty());
+    assert_eq!(l.failed(), 0);
+}
+
+// Break it catches (review of #812): the software Average's runs piling up without a limit over batches while the
+// screen takes none (the buffers back with the source meanwhile), a run folded without a charge, or its frames left out
+// uncounted.
+#[test]
+fn the_average_runs_stay_bounded_over_batches_the_screen_does_not_take() {
+    let (bytes, fb, s, p) = batch(AVG_CLAIM, 1408, false);
+    let c = fresh();
+    let pipe = Pipe::start(0, false, c);
+    let l = pipe.pool.ledger().clone();
+    let bound = Mail::bound(1);
+    assert_eq!(l.bound(Owner::Contribution), bound);
+    let mut m = model(1e-7, false, false);
+    m.acq = AcqMode::Average;
+    pipe.set_view(Some(&m), 970, 448);
+    // one batch, one run, folded by a worker (`work`, on this thread)
+    let work_on = || {
+        let (tx, rx) = sync_channel(1);
+        tx.send(pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 0, AVG_CLAIM, 0, dec(&s, &p), None)).unwrap();
+        drop(tx);
+        work(0, rx, &pipe.view, &pipe.mail, &pipe.cost);
+    };
+    let no_buffer = || c.by_cause().0[Cause::NoBuffer as usize];
+    let over = 3;
+    for _ in 0..bound + over {
+        work_on();
+        assert!(Mail::lock(&pipe.mail).avg.len() <= bound && l.charged(Owner::Contribution) <= bound);
+        // each batch's buffer is back with the source, which reads into it again, while the runs wait
+        assert!(pipe.take_buffer().is_some());
+        assert_eq!((pipe.lent(), pipe.teardown()), (0, Ok(())));
+    }
+    assert_eq!((Mail::lock(&pipe.mail).avg.len(), l.charged(Owner::Contribution)), (bound, bound));
+    let left = (over * AVG_CLAIM) as u64;
+    assert_eq!((no_buffer(), l.refused(Owner::Contribution), c.by_cause().1), (left, over as u64, left));
+    // the screen takes them: every charge back, and the next batch is folded again
+    assert_eq!(pipe.take_average().len(), bound);
+    assert_eq!(l.charged(Owner::Contribution), 0);
+    work_on();
+    assert_eq!((Mail::lock(&pipe.mail).avg.len(), l.charged(Owner::Contribution), no_buffer()), (1, 1, left));
     assert_eq!(l.failed(), 0);
 }
 

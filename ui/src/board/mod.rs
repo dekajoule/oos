@@ -538,7 +538,10 @@ pub type HwShared = Arc<Mutex<Shared>>;
 
 /// A record the board keeps beyond its batch (ADR 0098: a retained input), with its charge in the workers' ledger
 /// (`pipe::retain`): the charge goes back when the record leaves, taken, dropped or left out, whatever the step,
-/// the settings or a STOP did meanwhile.
+/// the settings or a STOP did meanwhile. Cost per record, both while the `Shared` lock is held (the board queues and
+/// the screen takes under it): to keep it, the registered getter and a dynamic call (`Workers::retain`), an atomic
+/// update of the ledger, its reference count taken and the charge boxed (one allocation); to let it go, a dynamic
+/// call (`Held::release`), an atomic update, the reference count dropped and the box freed. Nothing per sample.
 pub struct Kept {
     frame: Frame,
     held: Option<Box<dyn pipe::Held>>,

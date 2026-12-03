@@ -206,8 +206,12 @@ pub fn draw_frame_codes(
 type Lease = ledger::Lent<Box<dyn RawBatch>>;
 
 /// Records the board may keep at once (`Owner::Retained`, `board::Kept`): the queue to the screen at its bound
-/// (`board::QUEUE_MAX`), a batch of at most as many frames as the screen takes (`Shared::take`, at most one more)
-/// queued before its oldest make room, and the record of a STOP (`Shared::replay`).
+/// (`board::QUEUE_MAX`), a batch of up to `QUEUE_MAX + 1` frames queued before its oldest make room (the board extends
+/// the queue, then trims it), and the record of a STOP (`Shared::replay`). With `Shared::take` 0 the screen takes all
+/// of a batch, which may be larger: then the ledger refuses charges while the batch is queued, and `Queue::push_back`
+/// lets the oldest frames go under `QueueFull`, as the trim right after would, so the queue the screen gets is the
+/// same. Such a refusal is ordinary trimming, not a loss (`Ledger::refused` counts it); the bound keeps the queue's
+/// peak finite whatever the batch.
 const RETAINED: usize = 2 * crate::board::QUEUE_MAX + 2;
 
 /// Read-out buffers the tests' batches may hold at once (`Pipe::feed_codes`): more than any test holds.
@@ -442,7 +446,7 @@ fn oldest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 /// set and draws on into it with the next one (`hand`). So the sets are folded a few times a screen, not once a batch
 /// and drawer, and `full` is whole long before the UI takes it. Held only to move a set in or out, never while maps
 /// are added: the UI never waits for the drawers. Each set with frames the screen has not taken is charged in the ledger
-/// (`Owner::Contribution`, `ledger`), and so are the Average's runs while there are any (one charge for all of them).
+/// (`Owner::Contribution`, `ledger`), and so is each of the Average's runs, before it is folded (`work`).
 #[derive(Default)]
 struct Mail {
     full: Option<Acc>,
@@ -451,10 +455,8 @@ struct Mail {
     spare: Vec<Acc>,
     /// merges so far
     epoch: u64,
-    /// the software Average's runs of frames, folded by the drawers (`average::Run`), for the UI
-    avg: Vec<average::Run>,
-    /// the charge of `avg` while it holds runs
-    runs: Option<Charge>,
+    /// the software Average's runs of frames, folded by the drawers (`average::Run`), for the UI, each with its charge
+    avg: Vec<(average::Run, Charge)>,
     /// the pipe's ledger, which charges the sets and the runs
     ledger: Arc<Ledger>,
     /// sets folded into another (`publish`)
@@ -472,10 +474,20 @@ impl Mail {
         m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The Average's runs the screen has not taken, at most (`Owner::Contribution`, one charge each): more than the four
+    /// little cores fold in a screen step at their estimated rate (docs/fork/perf-plan.md: about 20 k frames a second
+    /// drawn, fewer folded; at 30 steps a second about 42 runs of `AVG_CLAIM` frames; assumed, not measured on a unit,
+    /// and a batch's last run may be shorter). A run holds
+    /// two f32 arrays of 3600 points a channel on (`average_frame`), about 115 kB with four channels, so the runs hold
+    /// about 7.4 MB at most. Beyond it, while the screen takes none, a batch's frames are left out under `NoBuffer`.
+    const RUNS: usize = 64;
+
     /// Contributions at most (`Owner::Contribution`) with `slots` drawers: each drawer's own set (drawn into or parked)
-    /// and one it folds into it (`publish`), the set for the screen and the one the screen merges, and the runs.
+    /// and one it folds into it (`publish`), the set for the screen and the one the screen merges, and `RUNS` runs.
+    /// The sets and the runs share it: no view has both drawn (`work`, `help`), and the screen's step leaves out what
+    /// its mode does not take (`Pipe::discard`), so in the Average the runs may also take the sets' room.
     fn bound(slots: usize) -> usize {
-        2 * slots + 3
+        2 * slots + 2 + Self::RUNS
     }
 
     /// `a`'s frames have left it: its charge goes back, its maps are kept for reuse.
@@ -486,24 +498,15 @@ impl Mail {
         }
     }
 
-    /// `run` for the UI, the runs charged with the first; false (`run` dropped) when the ledger refuses that charge.
-    fn put_run(&mut self, run: average::Run) -> bool {
-        if self.runs.is_none() {
-            self.runs = self.ledger.charge(Owner::Contribution);
-        }
-        let kept = self.runs.is_some();
-        if kept {
-            self.avg.push(run);
-        }
-        kept
-    }
-
-    /// The runs, their charge given back.
+    /// The runs, each one's charge given back.
     fn take_runs(&mut self) -> Vec<average::Run> {
-        if let Some(c) = self.runs.take() {
-            c.release();
-        }
-        std::mem::take(&mut self.avg)
+        let runs = std::mem::take(&mut self.avg);
+        runs.into_iter()
+            .map(|(run, charge)| {
+                charge.release();
+                run
+            })
+            .collect()
     }
 }
 
@@ -1095,13 +1098,17 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
         // the software Average: the frames folded in runs, for the UI to apply in order (no maps)
         if v.m.acq == AcqMode::Average {
             let (t, mut drawn) = (std::time::Instant::now(), 0);
+            let ledger = Mail::lock(mail).ledger.clone();
             while let Some((r, lease)) = b.claim(AVG_CLAIM) {
+                // charged before it is folded; refused (the screen took none for a while), its frames are left out
+                let Some(charge) = ledger.charge(Owner::Contribution) else {
+                    b.counters.exclude_from(&b.counters.drawing, Cause::NoBuffer, r.len() as u64);
+                    continue;
+                };
                 drawn += r.len();
-                if let Some(run) = average_range(&b, &lease, r, &v, &mut f) {
-                    let n = run.frames as u64;
-                    if !Mail::lock(mail).put_run(run) {
-                        b.counters.exclude_from(&b.counters.drawing, Cause::NoBuffer, n);
-                    }
+                match average_range(&b, &lease, r, &v, &mut f) {
+                    Some(run) => Mail::lock(mail).avg.push((run, charge)),
+                    None => charge.release(),
                 }
             }
             if drawn > 0 {
