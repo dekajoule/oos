@@ -36,14 +36,16 @@ pub type CodesInto = Arc<dyn Fn(&[u8], &mut Frame) -> Option<CodeLayout> + Send 
 /// too, by the place that leaves it out (`Counters::exclude`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
-    /// the deposit workers still held every read-out buffer: the batch's frames before the newest were not drawn
+    /// the deposit workers still held every read-out buffer: the batch's frames before the newest were not drawn; or
+    /// the drawers' sets of maps (or the Average's runs) were at their bound in the ledger (drawpipe.rs: `Mail`)
     NoBuffer,
     /// the screen takes fewer of a batch's frames (`Shared::take`): the older ones are left out unseen
     NotTaken,
     /// left out by the acquisition's own checks: frame 0 held across the arm, a frame whose edge is not at the trigger
     /// point, the first frame after a change of settings
     Filtered,
-    /// the queue to the screen was full: its oldest frame made room
+    /// the queue to the screen was full, or the ledger's retained records at their bound (`Retain::Refused`): its
+    /// oldest frame made room
     QueueFull,
     /// recorded, drawn or to be drawn under settings or a mapping the screen no longer shows
     ObsoleteView,
@@ -240,6 +242,11 @@ pub trait Workers: Sync {
             n => Err(n),
         }
     }
+    /// One record the board keeps beyond its batch (`Kept`: the queue to the screen, the record of a STOP), charged
+    /// in their ledger before it is kept (ADR 0098). Without a ledger of their own, `Retain::Free`.
+    fn retain(&self) -> Retain {
+        Retain::Free
+    }
     /// A buffer back from the workers, to read the next batch into (None: all are still out).
     fn take_buffer(&self) -> Option<Box<dyn Any + Send>>;
     /// A batch for the workers; its buffer comes back through `take_buffer` when it is drawn.
@@ -248,6 +255,32 @@ pub trait Workers: Sync {
     fn help(&self, h: &mut Helper) -> bool;
     /// The wait is over: the thread hands on what it drew.
     fn help_done(&self, h: &mut Helper);
+}
+
+/// A charge of the workers' ledger for a record the board keeps (`Workers::retain`): given back by `release` when the
+/// record leaves; dropped without it, it stays charged.
+pub trait Held: Send {
+    fn release(self: Box<Self>);
+}
+
+/// What the workers' ledger says to a record the board would keep (`Workers::retain`).
+pub enum Retain {
+    /// charged to the retained records until it leaves
+    Charged(Box<dyn Held>),
+    /// the retained records are at their bound: room is made as in a full queue, counted in these counters
+    Refused(&'static Counters),
+    /// no ledger: kept without a charge
+    Free,
+}
+
+/// `Workers::retain` of the workers while the source is the hardware. In a test only of the ones `stand_in` gave the
+/// calling thread: a test's records are never charged to another test's ledger.
+pub fn retain() -> Retain {
+    #[cfg(test)]
+    let w = STAND_IN.with(|s| s.get());
+    #[cfg(not(test))]
+    let w = WORKERS.get().and_then(|get| get());
+    w.map_or(Retain::Free, |w| w.retain())
 }
 
 /// The workers' getter, registered by the draw pipeline (`register`).

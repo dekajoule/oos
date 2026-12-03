@@ -131,7 +131,12 @@ impl StopRun {
                 let m = lock(out).cores.then_some(cores);
                 let f =
                     Frame { stamp, fixed_ti: Some(ti), ..decode_with(&bytes[..fb.min(bytes.len())], &rb, lp, *n, m) };
-                lock(out).replay = Some(f);
+                // charged until the screen takes it; refused at the bound, the record before it stays and this view
+                // is not read for yet: it is read again on a later pass, paced as an idle one
+                if !lock(out).keep_replay(f) {
+                    self.replayed = None;
+                    clock.sleep_us(20000);
+                }
             }
             _ => clock.sleep_us(20000),
         }

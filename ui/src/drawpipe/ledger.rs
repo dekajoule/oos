@@ -6,10 +6,12 @@
 //! lent, and it is released only after the last reader is done and the allocation is back where it is reused. A
 //! release that fails keeps its charge, so the ledger can always say whether a stopped run is torn down (`teardown`).
 //!
-//! Wired so far: the read-out buffers of the batches, charged to `Samples` while the deposit workers read them and to
-//! `Transport` while they wait, back from the readers, for the board's next read (`Home`, `Lent`, drawpipe.rs). Retained
-//! records, contributions and the presentation are declared with no bound yet: nothing can be charged to them until
-//! they are wired (draw-pipeline-plan.md, step 3a).
+//! Wired: the read-out buffers of the batches, charged to `Samples` while the deposit workers read them and to
+//! `Transport` while they wait, back from the readers, for the board's next read (`Home`, `Lent`, drawpipe.rs); the
+//! records the board keeps beyond their batch, charged to `Retained` (`board::Kept`, through `Workers::retain`); the
+//! drawers' sets of maps and the Average's runs the screen has not taken, charged to `Contribution` (`Mail`). The
+//! presentation is declared with no bound: the picture handed to the screen is made outside the draw pipeline so far
+//! (the frame loop and the GPU helper), so nothing in it can produce one yet (draw-pipeline-plan.md, step 3b).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -22,9 +24,9 @@ pub enum Owner {
     Transport,
     /// read-out samples lent, unchanged, to their readers (the deposit workers) until the last one is done
     Samples,
-    /// records kept beyond their batch (the queue to the screen, the record of a STOP): not wired yet
+    /// records kept beyond their batch: the queue to the screen, the record of a STOP (`board::Kept`)
     Retained,
-    /// a drawer's maps not merged into the picture yet: not wired yet
+    /// a drawer's maps not merged into the picture yet, the Average's runs not taken (drawpipe.rs: `Mail`)
     Contribution,
     /// the picture handed to the screen: not wired yet
     Presentation,
@@ -34,11 +36,13 @@ impl Owner {
     pub const ALL: [Owner; 5] =
         [Owner::Transport, Owner::Samples, Owner::Retained, Owner::Contribution, Owner::Presentation];
 
-    /// Whether a charge of this owner keeps a stopped run from being torn down: work lent out of the source, which the
-    /// next run's reads would reuse. The source's own storage, records kept on purpose and the picture on the screen
-    /// stay with their owner across a STOP.
+    /// Whether a charge of this owner keeps a stopped run from being torn down: storage lent out of the source, which
+    /// the next run's reads would reuse (ADR 0098: no early reuse). The source's own storage, the records kept and the
+    /// maps drawn are copies their owner holds across a STOP until the screen takes or leaves them (stale ones by their
+    /// stamp or view, as an obsolete view): the next run cannot overwrite them, and waiting for them would tie the
+    /// source to the screen's pace (ADR 0098, Alternatives). They stay charged, within their bounds.
     pub fn blocks_start(self) -> bool {
-        matches!(self, Owner::Samples | Owner::Contribution)
+        matches!(self, Owner::Samples)
     }
 }
 
@@ -124,6 +128,13 @@ impl Charge {
 
     /// The allocation could not be given back: its charge stays.
     pub fn fail(self) {}
+}
+
+/// The board's view of a charge (`board::pipe::Held`): a retained record gives it back when it leaves.
+impl crate::board::pipe::Held for Charge {
+    fn release(self: Box<Self>) {
+        Charge::release(*self)
+    }
 }
 
 impl Drop for Charge {
