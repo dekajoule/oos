@@ -392,6 +392,15 @@ fn grid_style_keeps_measurement_statistics() {
     line(&mut s, &mut ui, &cv, ":TIM:SCAL 2e-3");
     assert_ne!(ui.m.time_per_div(), time_per_div);
     assert!(stats(&ui).iter().all(|row| row.0 == 0));
+
+    ui.m.trig_mode = TrigMode::Auto;
+    for _ in 0..4 {
+        ui.step(0.05);
+    }
+    assert!(stats(&ui).iter().all(|row| row.0 >= 2));
+    line(&mut s, &mut ui, &cv, ":DISP:GBR 50");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:GBR?"), "50");
+    assert!(stats(&ui).iter().all(|row| row.0 == 0), "grid brightness resets both statistics rows");
 }
 
 #[test]
