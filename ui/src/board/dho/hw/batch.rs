@@ -162,12 +162,7 @@ impl BatchRun {
                     }
                 };
             let next = pipe.take_buffer().and_then(|x| x.downcast::<oos_hal::dho::bus::DmaBuf>().ok()).map(|x| *x);
-            let next = next.or_else(|| {
-                (self.pool_made < POOL).then(|| {
-                    self.pool_made += 1;
-                    oos_hal::dho::bus::DmaBuf::new()
-                })
-            });
+            let next = next.or_else(|| self.new_buffer());
             match next {
                 Some(next) => {
                     let full = std::mem::replace(&mut self.dma, next);
@@ -194,6 +189,7 @@ impl BatchRun {
                         seq0: *seq_n + 1 - avail as u64,
                         decode: Arc::new(move |c: &[u8], f: &mut Frame| decode_into(c, &bs, &ps, 0, f)),
                         codes: Some(codes),
+                        pool: POOL,
                     });
                 }
                 None => self.counters.exclude_intake(crate::board::pipe::Cause::NoBuffer, avail as u64 - 1),
@@ -237,6 +233,15 @@ impl BatchRun {
             self.single_wait = Some((stamp, clock.now_us()));
         }
         queue(out, frames, count, left, self.counters);
+    }
+
+    /// One more read-out buffer while fewer than `POOL` are made (the bound the workers' ledger is given with each
+    /// batch, `Feed::pool`); None when all are.
+    fn new_buffer(&mut self) -> Option<DmaBuf> {
+        (self.pool_made < POOL).then(|| {
+            self.pool_made += 1;
+            DmaBuf::new()
+        })
     }
 
     /// A completed SINGLE remains unarmed while the UI takes its queued record. Diagnose one expired takeover;

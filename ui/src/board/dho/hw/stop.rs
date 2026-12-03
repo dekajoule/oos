@@ -14,15 +14,41 @@ use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::hz;
 use oos_hal::dho::seq::{self, Settings};
 
+/// The start of the line a RUN or SINGLE after a STOP logs while it waits for the stopped run (`StopRun::gate`).
+pub(super) const WAITS: &str = "RUN waits for the stopped run";
+
 /// The view last read for, and whether arming is paused for a STOP (`Shared::hold`). The retained ring slot
 /// belongs to `Armed`, so every disarm can invalidate it.
 #[derive(Default)]
 pub(super) struct StopRun {
     replayed: Option<(f64, f64)>,
     pub(super) paused: bool,
+    /// a RUN or SINGLE after this STOP had to wait (`gate`), and said so
+    reported: bool,
 }
 
 impl StopRun {
+    /// RUN or SINGLE after a STOP (`paused`), in every mode: Ok when `teardown` proves the stopped run torn down (no
+    /// read-out buffer of it still with a reader, `Workers::teardown`, ADR 0098). Else it waits; the first wait after
+    /// a STOP or a start returns its line for the log.
+    pub(super) fn gate(&mut self, teardown: Result<(), usize>) -> Result<(), Option<String>> {
+        let n = match teardown {
+            Ok(()) => {
+                self.reported = false;
+                return Ok(());
+            }
+            Err(n) => n,
+        };
+        let first = !std::mem::replace(&mut self.reported, true);
+        let s = if n == 1 { "" } else { "s" };
+        Err(first.then(|| format!("{}: {} read-out buffer{} still in use", WAITS, n, s)))
+    }
+
+    /// STOP (again) while arming is paused: a RUN or SINGLE after it reports its own wait.
+    pub(super) fn held(&mut self) {
+        self.reported = false;
+    }
+
     /// STOP: the batch in progress has been read. Once, before anything else of the STOP: disarm (a batch armed ahead
     /// writes the ring the views read again, so the last batch is gone with it), and the newest frame once more raw
     /// where the live compression or the deep measurements want it (the record that stays on screen). Both STOP ways go

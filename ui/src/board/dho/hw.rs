@@ -421,7 +421,6 @@ impl<P: port::Port> Loop<P> {
         let mode = self.config.mode;
         // Side units describe the applied hardware while held, never the pending edit's identity.
         let applied_stamp = if hold { self.config.stamp } else { stamp };
-        let status = |s: String| report(&self.out, s);
         // a hardware segment recording in the FPGA: the measure unit (DVM, levels, slots) and the ADC core offsets
         // wait until it has ended. `disarm` does not stop it, and a write in between would change the segments
         // still to come (H4 of the 0.1.13 review)
@@ -444,6 +443,10 @@ impl<P: port::Port> Loop<P> {
         if self.armed.unconfirmed {
             return;
         }
+        // RUN or SINGLE after a STOP, in every mode: not before the stopped run is proven torn down (ADR 0098)
+        if !self.start_gate(hold, &req.asked, stamp) {
+            return;
+        }
         let stop_view = lock(&self.out).stop_view;
         match stop_view {
             Some(v) if hold && mode == Slow::Off && self.armed.retained.is_some() => {
@@ -455,6 +458,7 @@ impl<P: port::Port> Loop<P> {
             }
             _ => self.stop.no_view(),
         }
+        let status = |s: String| report(&self.out, s);
         if mode != Slow::Off {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
             if self.armed.unconfirmed {
@@ -616,6 +620,41 @@ impl<P: port::Port> Loop<P> {
         } else {
             self.dma.failed(self.clock.now_us());
             report(&self.out, detail);
+        }
+    }
+
+    /// RUN or SINGLE after a STOP (`stop.paused`, not `hold`): true when the workers prove that no read-out buffer of
+    /// the stopped run is still with a reader (`Workers::teardown`). Else the thread waits for them as before a batch
+    /// (`plan::wait_for_workers`: a look every 250 us, drawing their frames meanwhile, at most `ADMIT_WAIT_US` = 200 ms
+    /// a pass), cut at once by what cuts a batch's wait (`cut_wait`: new settings, another STOP, a view read in STOP);
+    /// false when they still could not: nothing is armed this pass, and the first such pass of a STOP logs it. True
+    /// while not paused, and in STOP, after which the next RUN logs its own wait.
+    fn start_gate(&mut self, hold: bool, asked: &(Option<Settings>, Slow), stamp: u64) -> bool {
+        if hold && self.stop.paused {
+            self.stop.held();
+        }
+        let Some(x) = crate::board::pipe::workers().filter(|_| self.stop.paused && !hold) else { return true };
+        if x.teardown().is_err() {
+            let (out, helper, held) = (&self.out, &mut self.batch.helper, std::cell::Cell::new(0));
+            let cut = || cut_wait(out, asked, stamp, 0, &held, false);
+            plan::wait_for_workers(&mut self.clock, || x.teardown().is_ok(), || x.help(helper), cut);
+            x.help_done(&mut self.batch.helper);
+        }
+        match self.stop.gate(x.teardown()) {
+            Ok(()) => {
+                // a line of a wait, of this STOP or an earlier one, is over (`Shared::status`; stderr keeps it)
+                let mut g = lock(&self.out);
+                if g.status.starts_with(stop::WAITS) {
+                    g.status.clear();
+                }
+                true
+            }
+            Err(line) => {
+                if let Some(line) = line {
+                    report(&self.out, line);
+                }
+                false
+            }
         }
     }
 

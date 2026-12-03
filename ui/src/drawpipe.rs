@@ -17,7 +17,9 @@
 //! the newest, which takes the UI's path. A batch whose workers are still busy, frames of older settings and maps of
 //! an older mapping are dropped and counted (`board::pipe::Counters`). So that the first of these stays rare, the
 //! workers measure what a frame costs them and grant the acquisition thread as many frames as they draw in about one
-//! picture (`grant`); it arms no more and waits while they still hold the buffers it needs (`lent`, ADR 0081). Where
+//! picture (`grant`); it arms no more and waits while they still hold the buffers it needs (`lent`, ADR 0081). The
+//! buffers are charged in the one ledger (`ledger`, ADR 0098) while the workers read them and until the board takes
+//! them back, and a START waits until it proves none is still with a reader (`teardown`). Where
 //! the workers do not take a batch (no view: the fast path does not apply, or the software Average starts over;
 //! batches of one frame; the hardware average) the acquisition thread queues its frames for the frame loop. The other
 //! sources (demo, replay, live, SIM) have no batches and no workers.
@@ -33,11 +35,13 @@ use crate::wave::{Phosphor, Renew};
 use std::any::Any;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+pub mod ledger;
 mod refine;
+use ledger::{Home, Ledger, Owner};
 pub use refine::refine_edge;
 #[cfg(test)]
 use refine::WIDE;
@@ -195,23 +199,13 @@ pub fn draw_frame_codes(
     Some(dense(ph, m, f, Dense { x_per_sample, pairs: false, present }, stats, refine, deposit))
 }
 
-/// The buffer while the drawers have it: back to the acquisition thread's pool when the last share is drawn.
-struct Lease {
-    raw: Option<Box<dyn RawBatch>>,
-    home: Sender<Box<dyn RawBatch>>,
-    /// buffers out (`Pipe::lent`), one less when this one goes home
-    lent: Arc<AtomicUsize>,
-}
+/// The buffer while the drawers have it, charged to `Owner::Samples` (`Pipe::lent`): back to the acquisition thread's
+/// pool when the last share is drawn, and charged to `Owner::Transport` there until the thread takes it.
+type Lease = ledger::Lent<Box<dyn RawBatch>>;
 
-impl Drop for Lease {
-    fn drop(&mut self) {
-        if let Some(r) = self.raw.take() {
-            // the pool is gone only when the pipe is: nothing to return to
-            let _ = self.home.send(r);
-        }
-        self.lent.fetch_sub(1, Ordering::Release);
-    }
-}
+/// Read-out buffers the tests' batches may hold at once (`Pipe::feed_codes`): more than any test holds.
+#[cfg(test)]
+const TEST_POOL: usize = 64;
 
 /// The time a grant is for (`Pipe::grant`): about one picture at 30 screens a second.
 const GRANT_PERIOD_NS: u64 = 33_000_000;
@@ -495,12 +489,12 @@ pub struct Pipe {
     open: Mutex<std::collections::VecDeque<std::sync::Weak<Batch>>>,
     /// batches fed and not done (drawn and handed on, or dropped)
     live: Arc<AtomicUsize>,
-    /// read-out buffers fed and not back yet
-    lent: Arc<AtomicUsize>,
     /// what a frame costs the workers (`grant`)
     cost: Arc<Mutex<Cost>>,
-    home: Sender<Box<dyn RawBatch>>,
-    pool: Mutex<Receiver<Box<dyn RawBatch>>>,
+    /// the read-out buffers back for the next read, in the ledger that charges them while they are fed and not back
+    /// yet (`Owner::Samples`) and while they wait here (`Owner::Transport`), bounded by the board's pool
+    /// (`declare_pool`)
+    pool: Arc<Home<Box<dyn RawBatch>>>,
 }
 
 /// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
@@ -538,7 +532,6 @@ impl Pipe {
                 Err(e) => eprintln!("oos-ui: deposit worker: {}", e),
             }
         }
-        let (home, pool) = channel();
         Pipe {
             view,
             counters,
@@ -547,10 +540,8 @@ impl Pipe {
             helper: n,
             open: Default::default(),
             live: Default::default(),
-            lent: Default::default(),
             cost,
-            home,
-            pool: Mutex::new(pool),
+            pool: Home::new(Ledger::new()),
         }
     }
 
@@ -594,14 +585,29 @@ impl Pipe {
         lock(&self.cost).grant(gen, self.workers.len(), cap)
     }
 
-    /// Read-out buffers fed and not given back yet.
+    /// Read-out buffers fed and not given back yet: charged to their readers in the ledger.
     pub fn lent(&self) -> usize {
-        self.lent.load(Ordering::Acquire)
+        self.pool.ledger().charged(Owner::Samples)
     }
 
-    /// A buffer back from the workers, to read the next batch into (None: all are still out).
+    /// A buffer back from the workers, to read the next batch into (None: all are still out). Its charge is released
+    /// as the board takes it.
     pub fn take_buffer(&self) -> Option<Box<dyn Any + Send>> {
-        lock(&self.pool).try_recv().ok().map(|r| r.into_any())
+        self.pool.take().map(|r| r.into_any())
+    }
+
+    /// The board's bound on its read-out buffers, `pool` in all (its policy, ADR 0074): one is always the board's,
+    /// being read into, so the readers hold at most the others; as many may wait for it back in the pool.
+    pub fn declare_pool(&self, pool: usize) {
+        let ledger = self.pool.ledger();
+        ledger.declare(Owner::Samples, pool.saturating_sub(1));
+        ledger.declare(Owner::Transport, pool.saturating_sub(1));
+    }
+
+    /// The START gate's proof (ADR 0098): no read-out buffer of the stopped run is still with a reader, one whose
+    /// return failed included. Else how many are.
+    pub fn teardown(&self) -> Result<(), usize> {
+        self.pool.ledger().teardown().map_err(|(_, n)| n)
     }
 
     /// `feed_codes` without the board's view of the read-out words (tests).
@@ -630,24 +636,37 @@ impl Pipe {
     ) -> Arc<Batch> {
         let n = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
         Counters::add(&self.counters.intake, n.saturating_sub(first) as u64);
-        self.feed_batch(raw, (fb, first, frames, stamp, 0), decode, codes)
+        if self.pool.ledger().bound(Owner::Samples) == 0 {
+            self.declare_pool(TEST_POOL);
+        }
+        self.feed_batch(raw, (fb, first, frames, stamp, 0), decode, codes).expect("the tests' pool has room")
     }
 
-    /// `feed_codes` with the number of frame 0 (`seq0`, `Frame::seq`): the order of the Average's runs.
+    /// `feed_codes` with the number of frame 0 (`seq0`, `Frame::seq`): the order of the Average's runs. None when the
+    /// readers already hold as many buffers as the board's pool allows (`declare_pool`): the frames are left out for
+    /// want of a buffer, and the buffer goes straight back to the pool.
     fn feed_batch(
         &self,
         raw: Box<dyn RawBatch>,
         (fb, first, frames, stamp, seq0): (usize, usize, usize, u64, u64),
         decode: DecodeInto,
         codes: Option<CodesInto>,
-    ) -> Arc<Batch> {
+    ) -> Option<Arc<Batch>> {
         let frames = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
         let next = AtomicUsize::new(first.min(frames));
-        // the frames to claim leave the acquisition thread's intake (those before `first` it leaves out itself)
         let c = self.counters;
+        // charged to the readers before they can read it
+        let lease = match self.pool.lend(raw) {
+            Ok(lease) => lease,
+            Err(raw) => {
+                c.exclude_intake(Cause::NoBuffer, (frames - first.min(frames)) as u64);
+                // back for the next read; dropped only when the pool, too, holds all it may
+                self.pool.put(raw);
+                return None;
+            }
+        };
+        // the frames to claim leave the acquisition thread's intake (those before `first` it leaves out itself)
         Counters::hand(&c.intake, &c.unclaimed, (frames - first.min(frames)) as u64);
-        self.lent.fetch_add(1, Ordering::AcqRel);
-        let lease = Lease { raw: Some(raw), home: self.home.clone(), lent: self.lent.clone() };
         let b = Arc::new(Batch {
             lease: Mutex::new(Some(Arc::new(lease))),
             fb,
@@ -673,7 +692,7 @@ impl Pipe {
                 eprintln!("oos-ui: deposit worker gone");
             }
         }
-        b
+        Some(b)
     }
 
     /// From the acquisition thread while the ring fills (`seq::acquire_batch_idle`): draws one frame of the oldest open batch into the
@@ -886,7 +905,7 @@ fn hand(mail: &Mutex<Mail>, id: usize, seen: &mut Option<u64>, a: Option<Acc>, c
 
 /// Frames `r` of batch `b` (in `lease`) decoded into `f` and drawn into `a`.
 fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, f: &mut Frame, counters: &Counters) {
-    let Some(bytes) = lease.raw.as_ref().map(|x| x.bytes()) else { return };
+    let bytes = lease.get().bytes();
     a.oldest = oldest(a.oldest, Some(b.fed));
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
@@ -919,7 +938,7 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
 /// are the linear interpolation of the samples (fewer than two a point, more than half a point a sample), they are
 /// folded as they are worked out, with `wave::resample`'s expressions, without the record.
 fn average_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, f: &mut Frame) -> Option<average::Run> {
-    let bytes = lease.raw.as_ref().map(|x| x.bytes())?;
+    let bytes = lease.get().bytes();
     let mut run = average::Run::new(b.seq0 + r.start as u64, v.m.avg_count, v.gen);
     for i in r {
         (b.decode)(&bytes[i * b.fb..(i + 1) * b.fb], f);
@@ -1175,10 +1194,14 @@ impl crate::board::pipe::Workers for Pipe {
     fn lent(&self) -> usize {
         Pipe::lent(self)
     }
+    fn teardown(&self) -> Result<(), usize> {
+        Pipe::teardown(self)
+    }
     fn take_buffer(&self) -> Option<Box<dyn Any + Send>> {
         Pipe::take_buffer(self)
     }
     fn feed(&self, b: crate::board::pipe::Feed) {
+        self.declare_pool(b.pool);
         self.feed_batch(b.raw, (b.fb, b.first, b.frames, b.stamp, b.seq0), b.decode, b.codes);
     }
     fn help(&self, h: &mut crate::board::pipe::Helper) -> bool {

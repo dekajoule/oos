@@ -4,12 +4,13 @@
 //! Grant changes through the real acquisition loop and the simulated unit (ADR 0053). No worker threads or wall clock.
 
 use super::{liverun::SimPort, plan, port::Hw, settings, Loop};
-use crate::board::{lock, pipe, HwShared, Shared};
+use crate::board::{lock, pipe, HwShared, Shared, Slow};
+use crate::drawpipe::ledger::{Charge, Ledger, Owner};
 use crate::model::{tscales, Model};
 use oos_hal::dho::sim::{unit, Event, Scene, Unit, View};
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -18,6 +19,12 @@ struct Grants {
     after_read: AtomicU32,
     caps: Mutex<Vec<u32>>,
     back: Mutex<Vec<Box<dyn std::any::Any + Send>>>,
+    /// a delayed reader (`keep`): every buffer fed is charged in `ledger` and stays so until the test lets it go
+    keep: AtomicBool,
+    ledger: Arc<Ledger>,
+    held: Mutex<Vec<Charge>>,
+    /// what happens meanwhile, injected into the next `help` (the thread draws while it waits for the workers)
+    inject: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl pipe::Workers for Grants {
@@ -28,13 +35,22 @@ impl pipe::Workers for Grants {
         self.caps.lock().unwrap().push(cap);
         self.grant.load(Relaxed).min(cap)
     }
+    fn lent(&self) -> usize {
+        self.ledger.charged(Owner::Samples)
+    }
     fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
         self.back.lock().unwrap().pop()
     }
     fn feed(&self, feed: pipe::Feed) {
+        if self.keep.load(Relaxed) {
+            self.held.lock().unwrap().extend(self.ledger.charge(Owner::Samples));
+        }
         self.back.lock().unwrap().push(feed.raw.into_any());
     }
     fn help(&self, _: &mut pipe::Helper) -> bool {
+        if let Some(event) = self.inject.lock().unwrap().take() {
+            event();
+        }
         false
     }
     fn help_done(&self, _: &mut pipe::Helper) {
@@ -168,4 +184,124 @@ fn settings_changes_replace_the_armed_batch_and_its_grant_cap() {
     assert_eq!(r.l.armed.as_ref().unwrap().0.mask, 0xb);
     let caps = r.workers.caps.lock().unwrap();
     assert!(caps.last().unwrap() < &caps[0], "new settings supply the new uncapped plan");
+}
+
+/// The line logged while a RUN waits for one buffer of the stopped run.
+const WAITS: &str = "RUN waits for the stopped run: 1 read-out buffer still in use";
+
+impl Run {
+    /// A batch whose buffer a delayed reader keeps, then STOP, then RUN (in roll with `roll`): the first pass of the
+    /// RUN, which waits. Returns the frames read before it.
+    fn stop_with_a_buffer_held(&mut self, roll: bool) -> u64 {
+        self.workers.ledger.declare(Owner::Samples, 2);
+        self.workers.keep.store(true, Relaxed);
+        self.pass(5, 5);
+        lock(&self.l.out).hold = true;
+        self.l.pass();
+        {
+            let mut g = lock(&self.l.out);
+            g.hold = false;
+            if roll {
+                g.slow = Slow::Roll;
+            }
+        }
+        let read = self.l.n;
+        self.l.pass();
+        read
+    }
+
+    /// `n` passes that neither arm nor stream: no register is written.
+    fn passes_wait(&mut self, n: usize, read: u64) {
+        self.u.borrow_mut().trace.clear();
+        for _ in 0..n {
+            self.l.pass();
+        }
+        let wrote = self.u.borrow().trace.iter().any(|e| matches!(e, Event::Write { .. }));
+        assert!(!wrote && self.l.n == read && self.l.stop.paused, "acquired while a buffer of the stopped run is held");
+    }
+}
+
+/// A STOP while a reader still holds the last batch's buffer: RUN waits and says so once a STOP, until the release;
+/// a release that fails keeps it waiting (ADR 0098).
+#[test]
+fn run_after_stop_waits_until_every_buffer_is_released() {
+    for fails in [false, true] {
+        let mut r = Run::new(5);
+        let read = r.stop_with_a_buffer_held(false);
+        r.passes_wait(3, read);
+        assert_eq!(lock(&r.l.out).status, WAITS);
+        lock(&r.l.out).status.clear();
+        r.passes_wait(2, read);
+        assert_eq!(lock(&r.l.out).status, "", "reported once a STOP");
+        // STOP again while RUN waits: the next RUN reports its own wait
+        lock(&r.l.out).hold = true;
+        r.l.pass();
+        lock(&r.l.out).hold = false;
+        r.passes_wait(1, read);
+        assert_eq!(lock(&r.l.out).status, WAITS);
+        let held: Vec<Charge> = r.workers.held.lock().unwrap().drain(..).collect();
+        if fails {
+            held.into_iter().for_each(Charge::fail);
+            r.passes_wait(3, read);
+        } else {
+            held.into_iter().for_each(Charge::release);
+            r.pass(5, 5);
+            assert!(!r.l.stop.paused && r.l.n > read && lock(&r.l.out).status.is_empty(), "started, the line cleared");
+        }
+    }
+}
+
+/// The wait holds when the RUN after the STOP is in roll mode too, which does not go through the batches.
+#[test]
+fn roll_after_stop_waits_until_every_buffer_is_released() {
+    let mut r = Run::new(5);
+    let read = r.stop_with_a_buffer_held(true);
+    r.passes_wait(3, read);
+    r.workers.held.lock().unwrap().drain(..).for_each(Charge::release);
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert!(r.u.borrow().trace.iter().any(|e| matches!(e, Event::Write { .. })), "roll starts after the release");
+}
+
+// Break it catches: a wait for the stopped run that only a STOP cuts, or none: a new request or a view read in STOP
+// waits out the whole pass (200 ms) instead of one look. The request comes while the thread waits (from its first
+// help), not between passes; `plan::wait_for_workers` looks every 250 us.
+#[test]
+fn a_request_during_the_start_wait_ends_it_within_one_look() {
+    use oos_hal::dho::boot::Clock;
+    for request in ["STOP", "new request", "view read in STOP"] {
+        let mut r = Run::new(5);
+        let read = r.stop_with_a_buffer_held(false);
+        let out = r.l.out.clone();
+        *r.workers.inject.lock().unwrap() = Some(Box::new(move || {
+            let mut g = lock(&out);
+            match request {
+                "STOP" => g.hold = true,
+                "new request" => g.stamp += 1,
+                _ => g.stop_view = Some((1e-6, 0.0)),
+            }
+        }));
+        r.u.borrow_mut().trace.clear();
+        let t0 = r.l.clock.now_us();
+        r.l.pass();
+        let spent = r.l.clock.now_us() - t0;
+        assert!(spent <= 250, "{}: the wait went on for {} us", request, spent);
+        let wrote = r.u.borrow().trace.iter().any(|e| matches!(e, Event::Write { .. }));
+        assert!(!wrote && r.l.n == read && r.l.stop.paused, "{}: armed", request);
+    }
+}
+
+/// A wait logged, a second STOP, the buffer back during it: the next RUN starts at once and clears the old line.
+#[test]
+fn a_start_clears_the_line_of_a_wait_before_an_earlier_stop() {
+    let mut r = Run::new(5);
+    let read = r.stop_with_a_buffer_held(false);
+    assert_eq!(lock(&r.l.out).status, WAITS);
+    lock(&r.l.out).hold = true;
+    r.l.pass();
+    r.workers.held.lock().unwrap().drain(..).for_each(Charge::release);
+    r.l.pass();
+    lock(&r.l.out).hold = false;
+    r.pass(5, 5);
+    assert!(r.l.n > read && lock(&r.l.out).status.is_empty(), "started, the line of the earlier wait cleared");
 }

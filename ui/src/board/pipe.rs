@@ -208,6 +208,8 @@ pub struct Feed {
     pub seq0: u64,
     pub decode: DecodeInto,
     pub codes: Option<CodesInto>,
+    /// the board's read-out buffers in all (its policy): the workers' ledger charges no more of them
+    pub pool: usize,
 }
 
 /// The acquisition thread's share of the deposit work, kept by the thread between batches: the workers' own state,
@@ -224,10 +226,19 @@ pub trait Workers: Sync {
     fn grant(&self, cap: u32) -> u32 {
         cap
     }
-    /// Read-out buffers they hold (fed and not back in the pool of `take_buffer` yet): while the next batch would find
-    /// none to swap in, the thread waits before it arms. Without a count of their own, none.
+    /// Read-out buffers they hold (fed and not back in the pool of `take_buffer` yet, charged to their readers in the
+    /// workers' ledger): while the next batch would find none to swap in, the thread waits before it arms. Without a
+    /// count of their own, none.
     fn lent(&self) -> usize {
         0
+    }
+    /// The START gate (ADR 0098): Ok when no read-out buffer of a stopped run is still with a reader, else how many
+    /// are. Without a ledger of their own, by `lent`.
+    fn teardown(&self) -> Result<(), usize> {
+        match self.lent() {
+            0 => Ok(()),
+            n => Err(n),
+        }
     }
     /// A buffer back from the workers, to read the next batch into (None: all are still out).
     fn take_buffer(&self) -> Option<Box<dyn Any + Send>>;
