@@ -320,6 +320,11 @@ mod tests {
         assert_eq!(board().want(&ui.m), capture);
         ui.render(&mut cv);
         assert!(!cv.px.contains(&dot), "Light removes dotted division lines");
+
+        let noise_reject = ui.m.trig_nrej;
+        assert!(ui.setting_adjust(Item::TrigNoise, 1));
+        assert_ne!(ui.m.trig_nrej, noise_reject);
+        assert!(stats(&ui).iter().all(|row| row.0 == 0));
     }
 
     /// The item is in the Display menu, in its Windows page (with the Split density, so the lower pane shows), in the
