@@ -87,11 +87,12 @@ impl Owner {
         }
     }
 }
+#[derive(Clone)]
 struct Job {
     key: Key,
     row: Row,
     inputs: Vec<Input>,
-    model: Model,
+    model: Arc<Model>,
     cached: Option<Result<Batch, &'static str>>,
     capture: u64,
     stats_epoch: u64,
@@ -135,7 +136,7 @@ pub(in crate::ui) struct State {
     submitted: usize,
     stats_epoch: u64,
     sampled_capture: u64,
-    stats: Vec<(Row, u64, Key, u64)>,
+    stats: Vec<Job>,
     small: Vec<Small>,
 }
 
@@ -157,6 +158,13 @@ impl State {
         self.versions.push(Version { id, owner, version: self.next_version });
         self.next_version
     }
+    fn submit(&mut self, mut job: Job) {
+        job.cached = self.cache.iter().find(|old| old.key == job.key).map(|old| old.result.clone());
+        if self.worker.get_or_insert_with(open_worker).submit(job).is_ok() {
+            self.submitted += 1;
+        }
+    }
+
     fn put(&mut self, answer: Finished) {
         self.cache.retain(|old| old.key != answer.key);
         self.cache.push_front(answer);
@@ -330,26 +338,22 @@ impl Ui {
         Reading { value: f64::NAN, computing: true, reason: None, quality }
     }
     fn submit_catalog_job(&self, state: &mut State, key: Key, tuple: Row, inputs: Vec<Input>) {
-        let stats_epoch = state.stats_epoch;
-        let worker = state.worker.get_or_insert_with(open_worker);
-        if !worker.busy() {
-            // A newer statistics request for unchanged reference inputs can reuse a late result.
-            let cached = state.cache.iter().find(|old| old.key == key).map(|old| old.result.clone());
-            let job = Job {
+        if !state.worker.as_ref().is_some_and(Worker::busy) {
+            state.submit(Job {
                 key,
                 row: tuple,
                 inputs,
-                model: self.m.clone(),
-                cached,
+                model: Arc::new(self.m.clone()),
+                cached: None,
                 capture: state.sampled_capture,
-                stats_epoch,
-            };
-            if worker.submit(job).is_ok() {
-                state.submitted += 1;
-            }
+                stats_epoch: state.stats_epoch,
+            });
         }
     }
     pub(in crate::ui) fn catalog_measurement_busy(&self) -> bool {
+        if !self.azr.catalog_measurements.borrow().stats.is_empty() {
+            return true;
+        }
         let pending = self.azr.catalog_measurements.borrow().pending.iter().map(|(_, r)| *r).collect::<Vec<_>>();
         pending
             .iter()
@@ -366,18 +370,25 @@ impl Ui {
         if self.last[0].as_ref().and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.reread) {
             return None;
         }
+        state.stats.clear();
         state.sampled_capture = capture;
         Some(capture)
     }
     pub(in crate::ui) fn queue_catalog_statistics(&self, row: Row, capture: u64) {
         let (id, a, b, c, d) = row;
         let Some(cat) = cat_from(id) else { return };
-        let Ok((key, _)) = self.catalog_snapshot(cat, [a, b, c, d]) else { return };
+        let Ok((key, inputs)) = self.catalog_snapshot(cat, [a, b, c, d]) else { return };
         let mut state = self.azr.catalog_measurements.borrow_mut();
-        state.stats.retain(|(stored, _, _, _)| *stored != row);
-        let epoch = state.stats_epoch;
-        state.stats.push((row, capture, key, epoch));
-        state.stats.truncate(tools::MEAS_MAX);
+        if capture != state.sampled_capture
+            || state.stats.len() == tools::MEAS_MAX
+            || state.stats.iter().any(|job| job.row == row)
+        {
+            return;
+        }
+        // All rows of this statistics pass share its settings and hold the delivered sample owners.
+        let model = state.stats.first().map_or_else(|| Arc::new(self.m.clone()), |job| Arc::clone(&job.model));
+        let stats_epoch = state.stats_epoch;
+        state.stats.push(Job { row, capture, key, inputs, model, stats_epoch, cached: None });
     }
     pub(in crate::ui) fn reset_catalog_statistics(&self) {
         let mut state = self.azr.catalog_measurements.borrow_mut();
@@ -400,24 +411,16 @@ impl Ui {
             let mut accepted = Vec::new();
             {
                 let mut state = self.azr.catalog_measurements.borrow_mut();
-                let capture = state.sampled_capture;
-                let epoch = state.stats_epoch;
-                state.stats.retain(|(_, c, _, e)| (*c, *e) == (capture, epoch));
-                let matches_delivery = (answer.capture, answer.stats_epoch) == (capture, epoch);
-                // A reference can keep the same input key through a delivery or Clear.
-                // Keep the new request queued while caching the old job for display.
-                let retry = current && !matches_delivery && state.stats.iter().any(|(_, _, key, _)| *key == answer.key);
-                if !retry {
-                    state.pending.retain(|(key, _)| *key != answer.key);
-                }
-                if matches_delivery {
-                    state.stats.retain(|(row, _, key, _)| {
-                        if *key != answer.key {
+                state.pending.retain(|(key, _)| *key != answer.key);
+                if (answer.capture, answer.stats_epoch) == (state.sampled_capture, state.stats_epoch) {
+                    state.stats.retain(|job| {
+                        if job.key != answer.key {
                             return true;
                         }
+                        let row = job.row;
                         if let Ok(values) = &answer.result {
                             if let Some((_, value)) = values.iter().find(|(id, _)| *id == row.0) {
-                                accepted.push((*row, *value));
+                                accepted.push((row, *value));
                             }
                         }
                         false
@@ -430,6 +433,14 @@ impl Ui {
             }
             for (row, value) in accepted {
                 self.accept_catalog_stat(row, value);
+            }
+        }
+        {
+            let mut state = self.azr.catalog_measurements.borrow_mut();
+            if !state.worker.as_ref().is_some_and(Worker::busy) {
+                if let Some(job) = state.stats.first().cloned() {
+                    state.submit(job);
+                }
             }
         }
         let pending = self.azr.catalog_measurements.borrow().pending.iter().map(|(_, row)| *row).collect::<Vec<_>>();
@@ -872,46 +883,69 @@ mod tests {
 
     #[test]
     fn stop_reread_preserves_the_in_flight_channel_stat_once() {
+        stop_reread_with_catalog_jobs(false, false);
+    }
+
+    #[test]
+    fn stop_reread_preserves_a_queued_channel_stat_once() {
+        stop_reread_with_catalog_jobs(true, false);
+    }
+
+    #[test]
+    fn stop_reread_preserves_a_queued_second_module_stat_once() {
+        stop_reread_with_catalog_jobs(false, true);
+    }
+
+    fn stop_reread_with_catalog_jobs(older_delivery: bool, second_module: bool) {
         let mut ui = fixture();
         let ch = WaveId::Ch(0);
         ui.m.ch[0].on = true;
         ui.m.cat = vec![(measures::power::RIPPLE, ch, ch, ch, ch)];
+        if second_module {
+            ui.m.cat.push((measures::power::INRUSH, ch, ch, ch, ch));
+        }
         let (worker, jobs, send) = Worker::manual();
         ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
-        let mut record = Ui::blank_record();
-        record.dt = 1e-9;
-        record.ch[0] = vec![0., 2., 0., 2.];
-        ui.last[0] = Some(record);
-        ui.counts.records = 1;
-        ui.meas_bg.new = true;
-        ui.step(0.01);
+        let deliver = |ui: &mut Ui, peak: f32, reread| {
+            ui.counts.records += 1;
+            let mut record = Ui::blank_record();
+            record.dt = 1e-9;
+            record.raw = Some(crate::wave::Raw {
+                frame: Arc::new(crate::board::Frame {
+                    reread,
+                    seq: ui.counts.records,
+                    dt: record.dt,
+                    ch: [vec![0., peak, 0., peak], vec![], vec![], vec![]],
+                    ..Default::default()
+                }),
+                i0: 0,
+                i1: 4,
+                t0: 0.,
+                conditioned: false,
+            });
+            ui.last[0] = Some(record);
+            ui.meas_bg.new = true;
+            ui.step(0.01);
+        };
+        deliver(&mut ui, if older_delivery { 2. } else { 3. }, false);
         let held = jobs.try_recv().unwrap();
-
-        let record = ui.last[0].as_mut().unwrap();
-        record.raw = Some(crate::wave::Raw {
-            frame: Arc::new(crate::board::Frame {
-                reread: true,
-                seq: 2,
-                dt: record.dt,
-                ch: [vec![0., 5., 0., 5.], vec![], vec![], vec![]],
-                ..Default::default()
-            }),
-            i0: 0,
-            i1: 4,
-            t0: 0.,
-            conditioned: false,
-        });
-        ui.counts.records += 1;
-        ui.meas_bg.new = true;
-        ui.step(0.01);
+        if older_delivery {
+            deliver(&mut ui, 3., false);
+        }
+        deliver(&mut ui, 5., true);
+        assert!(jobs.try_recv().is_err());
         assert!(send.send(held.finish()).is_ok());
         ui.poll_catalog_measurements();
-        assert_eq!((ui.results.rows[0].n, ui.results.rows[0].sum), (1, 2.));
         assert!(ui.azr.catalog_measurements.borrow().cache.is_empty());
-        assert!(send.send(jobs.try_recv().unwrap().finish()).is_ok());
-        ui.poll_catalog_measurements();
-        assert_eq!(ui.catalog_reading(tile(measures::power::RIPPLE), [ch; 4]).value, 5.);
-        assert_eq!((ui.results.rows[0].n, ui.results.rows[0].sum), (1, 2.));
+        for _ in 0..2 * ui.m.cat.len() {
+            let Ok(job) = jobs.try_recv() else { break };
+            assert!(send.send(job.finish()).is_ok());
+            ui.poll_catalog_measurements();
+        }
+        for (i, &(id, ..)) in ui.m.cat.iter().enumerate() {
+            assert_eq!(ui.catalog_reading(tile(id), [ch; 4]).value, 5.);
+            assert_eq!((ui.results.rows[i].n, ui.results.rows[i].sum), (1, 3.), "row {id}");
+        }
     }
 
     #[test]
