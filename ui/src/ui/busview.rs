@@ -12,8 +12,8 @@ use crate::protocols::{Memory, Tone, View};
 pub struct ViewSlot {
     /// the protocol the memory belongs to
     proto: Option<Proto>,
-    /// the record the view was made of: (waveforms since clear, history position)
-    rec: Option<(u64, Option<usize>)>,
+    /// Accepted record number, native frame sequence (also changes on a STOP reread), and history selection.
+    rec: Option<(u64, Option<u64>, Option<usize>)>,
     mem: Memory,
     view: Option<View>,
 }
@@ -29,7 +29,8 @@ impl Ui {
     /// record once; its memory goes when its decoder changes protocol or is switched off.
     pub(super) fn bus_views(&mut self) -> Vec<(String, View)> {
         let mut v = Vec::new();
-        let rec = (self.counts.wfm_total, self.history.pos);
+        let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| r.frame.seq);
+        let rec = (self.counts.records, frame, self.history.pos);
         for k in 0..DECODERS {
             let m = self.m.dec_view(k);
             let module = m.dec_proto.module().filter(|_| self.m.dec_is_on(k));
@@ -129,6 +130,79 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn byte_frame(seq: u64, byte: u8, stamp: u64) -> crate::board::Frame {
+        let mut wave = oos_dsp::decode::gen::Wave::new(0.0, 3.3, 20e-9);
+        wave.level(true, 5.5e-3);
+        wave.uart(byte.into(), 8, oos_dsp::decode::Parity::None, 1, 19200.0);
+        wave.level(true, 4e-3);
+        let signal = wave.done();
+        let dt = 1e-6;
+        let samples = (0..10_000).map(|k| signal.v(f64::from(k) * dt) as f32).collect();
+        crate::board::Frame {
+            seq,
+            stamp,
+            dt,
+            pre: 5000,
+            ch: [samples, vec![], vec![], vec![]],
+            // A window of a deeper capture: STOP can deliver a new window.
+            acq: (1.0 / dt, 100_000),
+            ..Default::default()
+        }
+    }
+
+    fn assert_byte(ui: &Ui, byte: u8, total: usize) {
+        let view = &ui.pn.views[0].1;
+        assert_eq!(view.sections[0].rows, [format!("{byte:02X}")]);
+        assert_eq!(view.status.as_ref().unwrap().0, format!("{total} bytes"));
+    }
+
+    #[test]
+    fn bus_view_follows_stopped_reads_without_drawing_credit() {
+        let _workers = crate::drawpipe::keep_out();
+        let shared = crate::board::HwShared::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.set_dec_proto(Proto::from_key("Example").unwrap());
+        ui.m.dec_on = true;
+        ui.m.dec_src = 0;
+        ui.m.tscale = tscales().iter().position(|&x| (x - 1e-3).abs() < 1e-9).unwrap();
+        ui.m.pane = tables::PANE_BUS;
+        ui.step(0.3);
+        crate::board::lock(&shared).queue.push_back(byte_frame(1, b'A', ui.m.hw_stamp));
+        ui.step(0.3);
+        assert_byte(&ui, b'A', 1);
+        let drawn = ui.counts.wfm_total;
+        ui.m.run = RunState::Stop;
+        crate::board::lock(&shared).final_ack = ui.stop.final_req;
+        ui.step(0.3);
+        for (seq, byte) in [(2, b'B'), (3, b'C')] {
+            ui.m.delay += 1e-3;
+            crate::board::lock(&shared).replay = crate::board::Kept::new(byte_frame(seq, byte, ui.m.hw_stamp));
+            ui.step(0.3);
+            assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, seq);
+            assert_eq!(ui.counts.wfm_total, drawn);
+            assert_byte(&ui, byte, seq as usize);
+        }
+        // Model a late batch merge while the pane still observes C.
+        ui.counts.wfm_total += 2;
+        ui.step(0.3);
+        assert_byte(&ui, b'C', 3);
+        ui.history_step(0);
+        ui.step(0.3);
+        assert_byte(&ui, b'A', 4);
+        ui.history_step(0);
+        ui.step(0.3);
+        assert_byte(&ui, b'A', 4);
+        ui.bus_views_clear();
+        ui.step(0.3);
+        assert_byte(&ui, b'A', 1);
+        ui.m.dec_on = false;
+        ui.step(0.3);
+        assert!(ui.pn.views.is_empty());
+        ui.m.dec_on = true;
+        ui.step(0.3);
+        assert_byte(&ui, b'A', 1);
+    }
 
     /// The example module's view comes up in the Bus view pane with its status and rows, and goes when the decoder
     /// switches to a protocol without one.
