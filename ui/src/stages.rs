@@ -5,8 +5,8 @@
 //! stage that is fast on average but slow now and then shows in its 99th percentile. A stage is timed once per unit
 //! of work (a step of the screen, a batch read), never per frame or sample. The frame loop on the scope times its parts
 //! (`Device::frame` and `Device::show_finished_frame` in main.rs), the acquisition thread each batch it reads and takes
-//! in (`Loop::batch_pass`), with the batch's payload (`Payload`); the workers and the helper join with the later steps
-//! of the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them. Per step, what its picture
+//! in (`Loop::batch_pass`), with the batch's payload (`Payload`), into one set of `Clocks`; the workers and the helper
+//! join with the later steps of the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them. Per step, what its picture
 //! shows (new, kept late, kept without a batch, blank) and the latency of the drawn batches: `Pictures`, read by
 //! `:SYSTem:PIPeline:PICTures?`.
 //!
@@ -16,6 +16,7 @@
 //! and would hand time of one stage to the next. A stage's marks are taken on one thread.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Buckets of a tail: four for each power of two of nanoseconds, so a percentile is known to within a quarter.
@@ -123,17 +124,71 @@ impl Stage {
     }
 }
 
-static WALL: [Tail; Stage::ALL.len()] = [const { Tail::new() }; Stage::ALL.len()];
-static CPU: [Tail; Stage::ALL.len()] = [const { Tail::new() }; Stage::ALL.len()];
-
-/// The wall-time tail of stage `s` since the start.
-pub fn wall(s: Stage) -> &'static Tail {
-    &WALL[s as usize]
+/// One set of stage clocks: per stage the wall-time and CPU-time tails, and the payload of the batch reads. The
+/// program keeps one (`clocks`); a test gives the code it runs its own, so no test reads what another one adds.
+pub struct Clocks {
+    wall: [Tail; Stage::ALL.len()],
+    cpu: [Tail; Stage::ALL.len()],
+    payload: Payload,
 }
 
-/// The CPU-time tail of stage `s` since the start: the time its thread ran.
-pub fn cpu(s: Stage) -> &'static Tail {
-    &CPU[s as usize]
+impl Clocks {
+    pub const fn new() -> Clocks {
+        Clocks {
+            wall: [const { Tail::new() }; Stage::ALL.len()],
+            cpu: [const { Tail::new() }; Stage::ALL.len()],
+            payload: Payload::new(),
+        }
+    }
+
+    /// The wall-time tail of stage `s`.
+    pub fn wall(&self, s: Stage) -> &Tail {
+        &self.wall[s as usize]
+    }
+
+    /// The CPU-time tail of stage `s`: the time its thread ran.
+    pub fn cpu(&self, s: Stage) -> &Tail {
+        &self.cpu[s as usize]
+    }
+
+    /// The payload of the batch reads.
+    pub fn payload(&self) -> &Payload {
+        &self.payload
+    }
+
+    /// Per stage `<name>,<count>,<p50>,<p99>,<cpu p50>,<cpu p99>`, its wall and CPU time in seconds, the stages in the
+    /// order of `Stage::ALL` and separated by `;`, then the payload, `PAYL,<reads>,<frames>,<bytes>`.
+    pub fn answer(&self) -> String {
+        Stage::ALL
+            .iter()
+            .map(|&st| {
+                let (w, c) = (self.wall(st), self.cpu(st));
+                format!(
+                    "{},{},{},{},{},{}",
+                    st.name(),
+                    w.count(),
+                    secs(w, 0.5),
+                    secs(w, 0.99),
+                    secs(c, 0.5),
+                    secs(c, 0.99)
+                )
+            })
+            .chain([self.payload.answer()])
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+}
+
+impl Default for Clocks {
+    fn default() -> Clocks {
+        Clocks::new()
+    }
+}
+
+/// The program's stage clocks since the start: the frame loop's and the acquisition thread's.
+pub fn clocks() -> &'static Clocks {
+    static C: Clocks = Clocks::new();
+    &C
 }
 
 /// The CPU time this thread has run, in nanoseconds; None when the system has no such clock.
@@ -152,12 +207,18 @@ impl Mark {
         Mark(Instant::now(), thread_cpu_ns())
     }
 
-    /// The stage that ran since this mark ends now: its wall and CPU time go into its tails, and the mark moves on.
+    /// The stage that ran since this mark ends now: its wall and CPU time go into its tails of the program's clocks,
+    /// and the mark moves on.
     pub fn lap(&mut self, s: Stage) {
+        self.lap_in(s, clocks());
+    }
+
+    /// `lap` into the clocks `c`.
+    pub fn lap_in(&mut self, s: Stage, c: &Clocks) {
         let next = Mark::now();
-        wall(s).add(next.0.duration_since(self.0).as_nanos() as u64);
+        c.wall(s).add(next.0.duration_since(self.0).as_nanos() as u64);
         if let (Some(a), Some(b)) = (self.1, next.1) {
-            cpu(s).add(b.saturating_sub(a));
+            c.cpu(s).add(b.saturating_sub(a));
         }
         *self = next;
     }
@@ -165,29 +226,32 @@ impl Mark {
 
 /// The payload of the batch reads (ADR 0088 decision 7): reads that delivered a batch, their frames and their bytes,
 /// added once per read. Over an interval they give the read cadence (reads per second), the frames per read and the
-/// payload served (bytes per second and per read).
-pub struct Payload {
-    reads: AtomicU64,
-    frames: AtomicU64,
-    bytes: AtomicU64,
-}
+/// payload served (bytes per second and per read). The three move together under one lock, so an answer holds whole
+/// reads; the lock is taken once per batch read and once per answer.
+pub struct Payload(Mutex<[u64; 3]>);
 
 impl Payload {
     pub const fn new() -> Payload {
-        Payload { reads: AtomicU64::new(0), frames: AtomicU64::new(0), bytes: AtomicU64::new(0) }
+        Payload(Mutex::new([0; 3]))
     }
 
     /// One batch read of `frames` frames in `bytes` bytes.
     pub fn add(&self, frames: u64, bytes: u64) {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.frames.fetch_add(frames, Ordering::Relaxed);
-        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        let mut n = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        n[0] += 1;
+        n[1] += frames;
+        n[2] += bytes;
+    }
+
+    /// Reads, frames and bytes, of the same reads.
+    fn read(&self) -> [u64; 3] {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `PAYL,<reads>,<frames>,<bytes>`.
     fn answer(&self) -> String {
-        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        format!("PAYL,{},{},{}", n(&self.reads), n(&self.frames), n(&self.bytes))
+        let [reads, frames, bytes] = self.read();
+        format!("PAYL,{},{},{}", reads, frames, bytes)
     }
 }
 
@@ -197,36 +261,15 @@ impl Default for Payload {
     }
 }
 
-/// The payload of the acquisition thread's batch reads since the start.
-pub fn payload() -> &'static Payload {
-    static P: Payload = Payload::new();
-    &P
-}
-
-/// The answer of `:SYSTem:PIPeline:STAGes?`: per stage `<name>,<count>,<p50>,<p99>,<cpu p50>,<cpu p99>`, its wall
-/// and CPU time in seconds, the stages separated by `;`, then the payload of the batch reads,
-/// `PAYL,<reads>,<frames>,<bytes>`. A percentile of a stage nothing timed yet is 9.9E37.
+/// The answer of `:SYSTem:PIPeline:STAGes?`: the program's clocks (`Clocks::answer`). A percentile of a stage nothing
+/// timed yet is 9.9E37.
 pub fn answer() -> String {
-    answer_of(&WALL, &CPU, payload())
+    clocks().answer()
 }
 
 /// Percentile `q` of tail `t` in seconds for a remote answer; 9.9E37 while the tail is empty.
 fn secs(t: &Tail, q: f64) -> String {
     t.quantile(q).map_or("9.9E37".to_string(), |ns| format!("{:.3E}", ns as f64 * 1e-9))
-}
-
-/// The answer from the tails `wall` and `cpu`, one of each per stage in the order of `Stage::ALL`, and the payload
-/// `load`.
-fn answer_of(wall: &[Tail], cpu: &[Tail], load: &Payload) -> String {
-    Stage::ALL
-        .iter()
-        .map(|&st| {
-            let (w, c) = (&wall[st as usize], &cpu[st as usize]);
-            format!("{},{},{},{},{},{}", st.name(), w.count(), secs(w, 0.5), secs(w, 0.99), secs(c, 0.5), secs(c, 0.99))
-        })
-        .chain([load.answer()])
-        .collect::<Vec<_>>()
-        .join(";")
 }
 
 /// What the picture of one step of the screen (`Ui::step`) shows (ADR 0088 decision 7). Every step is one of them;

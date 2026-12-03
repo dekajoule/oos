@@ -760,7 +760,7 @@ impl<P: port::Port> Loop<P> {
             idle,
         );
         if got.is_ok() {
-            mark.lap(crate::stages::Stage::Read);
+            mark.lap_in(crate::stages::Stage::Read, self.batch.clocks);
         }
         let batch_ms = since(self.clock.now_us(), t_batch).as_secs_f32() * 1e3;
         if let Some(x) = pipe {
@@ -768,7 +768,7 @@ impl<P: port::Port> Loop<P> {
         }
         match got {
             Ok(count) => {
-                crate::stages::payload().add(count as u64, self.batch.dma.data().len() as u64);
+                self.batch.clocks.payload().add(count as u64, self.batch.dma.data().len() as u64);
                 // the intake from here: what this thread drew for the workers, handed on above, is not part of it
                 let mut intake = crate::stages::Mark::now();
                 self.armed.consumed();
@@ -779,7 +779,7 @@ impl<P: port::Port> Loop<P> {
                     guard: &mut self.guard,
                 };
                 self.batch.take::<P>(io!(self, stamp), &mut self.lines, (&b, p, count, batch_ms), &next, held);
-                intake.lap(crate::stages::Stage::Intake);
+                intake.lap_in(crate::stages::Stage::Intake, self.batch.clocks);
                 self.dma.read_ok();
             }
             // A cancelled wait may already have written any programmed slot, even when DONE was cleared.

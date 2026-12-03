@@ -448,6 +448,47 @@ fn a_failed_capture_counts_one_unknown_and_still_recovers() {
     assert_eq!(counts(c, &l)[4], 1);
 }
 
+// Break it catches (ADR 0088 decision 7): a batch the loop reads not timed as one READ and one INTK, its payload not
+// the frames and bytes it read, or a failed read timed or counted as a read. The loop's own clocks, which no other
+// test adds to.
+#[test]
+fn a_batch_read_laps_read_and_intake_and_adds_its_payload() {
+    use crate::stages::Stage;
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    let c = own_counters(&mut l);
+    let k: &'static crate::stages::Clocks = Box::leak(Box::default());
+    l.batch.clocks = k;
+    // [READ wall, READ cpu, INTK wall, INTK cpu], and the payload of the reads
+    let laps =
+        || [k.wall(Stage::Read), k.cpu(Stage::Read), k.wall(Stage::Intake), k.cpu(Stage::Intake)].map(|t| t.count());
+    let payload = || -> Vec<u64> {
+        let a = k.answer();
+        a.rsplit(';').next().unwrap().split(',').skip(1).map(|x| x.parse().unwrap()).collect()
+    };
+    l.pass();
+    let (s, p) = l.config.current.clone().unwrap();
+    let fb = seq::frame_bytes(&s, &p) as u64;
+    let acquired = counts(c, &l)[0];
+    assert!(acquired > 0);
+    assert_eq!(laps(), [1; 4], "one read, one intake");
+    assert_eq!(payload(), [1, acquired, acquired * fb], "the frames and bytes of the batch");
+    assert_eq!(k.wall(Stage::Step).count(), 0, "the frame loop's stages are not the thread's");
+    // a failed read: neither timed nor counted
+    let next = f.borrow().reads + 1;
+    f.borrow_mut().stall = next;
+    l.pass();
+    assert_eq!(counts(c, &l)[4], 1, "one failed capture");
+    assert_eq!((laps(), payload()), ([1; 4], vec![1, acquired, acquired * fb]));
+    // after the recovery every read is timed and counted once
+    for _ in 0..12 {
+        l.pass();
+    }
+    let [reads, frames, bytes] = payload()[..] else { unreachable!() };
+    assert!(reads > 1 && frames == counts(c, &l)[0] && bytes == frames * fb, "{:?}", payload());
+    assert_eq!(laps(), [reads; 4]);
+}
+
 // Break it catches: frames the loop hands the deposit pipe (`BatchRun::take`, `Pipe::feed`) or its queue counted in
 // no place or in two, read with the production answer. With no worker thread holding it, the fed batch ends at once,
 // its frames unclaimed.
