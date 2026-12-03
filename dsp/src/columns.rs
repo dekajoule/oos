@@ -1,19 +1,22 @@
 // Copyright (C) 2026 OOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Portable dense column spans (ADR 0083), based on `fastdraw::whole::{Codes, spans}`.
-//! Today `ui/src/drawpipe.rs::draw_frame_codes` calls `fastdraw::deposit_codes` to compute and deposit those spans.
-//! The standalone scalar reference pins the bounds before the shared column sweep combines work over the same ranges.
-//! Once the pipeline can supply those ranges, runtime integration will replace the duplicated span computation.
-//! The test in `fastdraw::whole::tests` compares every column bound against the renderer on identical finite inputs.
-//! At integration, also compare the entire deposit map through `draw_frame_codes` before deleting the UI
-//! computation, then run `tools/compare-base.sh`.
+//! Portable dense column geometry and row spans (ADR 0083).
+//! The renderer test compares reached columns and inclusive rows on identical finite inputs.
+//! Step 4 of the draw pipeline plan follows step 3c. The caller shares one projection and source pass per
+//! lane and keeps capture identity, calibration and refinement provenance with the result (ADR 0098).
+//! Compare the complete deposit maps through `draw_frame_codes` and the pictures with `tools/compare-base.sh`
+//! before replacing renderer work. Compare full-path throughput on a unit against the preceding step.
 //!
-//! The input occupies two bytes per word (`2 * stride` per complete group). The pass reads two bytes per visible
-//! lane sample plus two for the preceding sample of each nonempty column that has one. Each nonempty column
-//! calls the voltage conversion twice for its extrema and at most once for the join, then projects and rounds two
-//! rows. Scratch is constant apart from the reusable output (four bytes per reached column, up to 4 * width bytes
-//! of used storage). The vector retains capacity across records.
+//! Each record reads two bytes per assigned lane sample and, when clipped at the left, two more for the
+//! first join. The last code of a range supplies the next join across any empty columns. The traversal
+//! covers interleaved groups of up to `2 * stride` bytes per sample. Each nonempty column reduces its codes,
+//! converts two extrema and at most one join, then projects and rounds two rows. A result for `n` reached
+//! columns writes `4 * n` row bytes and, when nonempty, `(n + 1) * size_of::<usize>()` edge bytes. These
+//! formulas with `n = width` bound used storage. Both vectors retain their capacities across records,
+//! sized for the widest reached result so far. Additional scratch is constant.
+
+use std::ops::Range;
 
 use crate::kernels::word_extremes;
 
@@ -36,11 +39,22 @@ pub struct Projection {
     pub y0: f32,
 }
 
-/// Reusable inclusive row bounds for consecutive columns. A pair with first > last is empty.
+/// Source geometry for one reached column, in sample indices within the selected lane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnSource {
+    /// Half-open range of assigned samples, after horizontal clipping.
+    pub samples: Range<usize>,
+    /// The sample immediately before a nonempty range, when present.
+    pub join: Option<usize>,
+}
+
+/// Reusable source geometry and inclusive row bounds for consecutive columns.
+/// A row pair with first > last is empty.
 #[derive(Debug, Default)]
 pub struct Spans {
     first_column: usize,
     rows: Vec<(i16, i16)>,
+    sample_edges: Vec<usize>,
 }
 
 impl Spans {
@@ -52,15 +66,27 @@ impl Spans {
         &self.rows
     }
 
+    /// One source range per row pair, in increasing column order from `first_column()`.
+    /// Adjacent ranges share a boundary. Each boundary is the ceiling of the inverse horizontal projection,
+    /// clamped to the lane length and zero. Empty ranges have no join. Vertical clipping preserves geometry.
+    pub fn sources(&self) -> impl ExactSizeIterator<Item = ColumnSource> + '_ {
+        self.sample_edges.windows(2).map(|edges| {
+            let samples = edges[0]..edges[1];
+            let join = if samples.is_empty() { None } else { samples.start.checked_sub(1) };
+            ColumnSource { samples, join }
+        })
+    }
+
     fn clear(&mut self) {
         self.first_column = 0;
         self.rows.clear();
+        self.sample_edges.clear();
     }
 }
 
 const EMPTY: (i16, i16) = (i16::MAX, i16::MIN);
 
-/// Compute spans using a finite, monotone `volts` mapping over the codes, in either direction.
+/// Compute source geometry and row spans using a finite, monotone `volts` mapping over the codes, in either direction.
 /// A partial final group counts if it contains the selected lane. Reached columns with no visible rows get
 /// the empty pair. Empty input, zero width and horizontally off-screen records succeed with empty output.
 /// Invalid lanes or projections and inability to reserve output storage return false and clear the output.
@@ -103,27 +129,36 @@ pub fn column_spans(
     if c1 <= c0 {
         return true;
     }
-    if out.rows.try_reserve_exact(c1 - c0).is_err() {
+    let reached = c1 - c0;
+    let Some(edges) = reached.checked_add(1) else {
+        return false;
+    };
+    if out.rows.try_reserve_exact(reached).is_err() || out.sample_edges.try_reserve_exact(edges).is_err() {
         return false;
     }
 
     let first = |c: usize| ((m.ti + (c as f64 - m.x0) / m.x_per_sample).ceil() as usize).min(count);
     let mut a = first(c0);
+    out.sample_edges.push(a);
+    let mut previous = None;
     for c in c0..c1 {
         let b = first(c + 1);
+        out.sample_edges.push(b);
         if b <= a {
             out.rows.push(EMPTY);
             continue;
         }
-        let (lo, hi) = word_extremes(words, stride, lane, a, b);
-        let (x, y) = (volts(lo), volts(hi));
+        // Keep the last code for the next join, including across empty columns.
+        let (lo, hi) = word_extremes(words, stride, lane, a, b - 1);
+        let last = words[(b - 1) * stride + lane];
+        let (x, y) = (volts(lo.min(last)), volts(hi.max(last)));
         if !x.is_finite() || !y.is_finite() {
             out.clear();
             return false;
         }
         let (mut mn, mut mx) = (x.min(y), x.max(y));
         if a > 0 {
-            let join = volts(words[(a - 1) * stride + lane]);
+            let join = volts(previous.unwrap_or_else(|| words[(a - 1) * stride + lane]));
             if !join.is_finite() {
                 out.clear();
                 return false;
@@ -131,6 +166,7 @@ pub fn column_spans(
             mn = mn.min(join);
             mx = mx.max(join);
         }
+        previous = Some(last);
         a = b;
 
         // Keep the voltage and row projections separate so each rounds as it does in the renderer.

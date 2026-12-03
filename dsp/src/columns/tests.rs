@@ -95,6 +95,43 @@ fn interleaved_lanes_match_dense_renderer() {
     }
 }
 
+#[test]
+fn source_ranges_match_forward_sample_placement() {
+    let (width, height) = (7, 12);
+    let mut spans = Spans::default();
+    let volts = |code| 9.0 - f32::from(code);
+    let words = [5, 0, 7, 12, 4, 9, 2, 13, 1, 6, 3];
+    for (stride, lane) in [(1, 0), (2, 0), (2, 1), (3, 2), (4, 3)] {
+        for words in [&words[..], &words[..lane + 1], &words[..lane]] {
+            let codes = Codes { words, stride, lane };
+            let samples: Vec<_> = words.iter().skip(lane).step_by(stride).copied().map(volts).collect();
+            for (ti, x_per_sample, x0, y0) in [
+                (0.25, 0.5, 0.0, 2.0),
+                (1.25, 2.0, -0.5, 2.0),
+                (0.75, 2.5, 4.25, 2.0),
+                (0.25, 0.5, 2.0, -20.0),
+                (0.0, 1.0, -20.0, 2.0),
+                (0.0, 1.0, 20.0, 2.0),
+            ] {
+                let m = Projection { ti, x_per_sample, x0, y0, ..MAP };
+                let (first, rows) = renderer_rows(&samples, m, width, height);
+                assert!(column_spans(codes, m, width, height, volts, &mut spans));
+                assert_eq!((spans.first_column(), spans.rows()), (first, rows.as_slice()));
+
+                // These dyadic fixtures let the oracle place individual samples with exact forward arithmetic.
+                let sample_x = |sample: usize| (sample as f64 - ti) * x_per_sample + x0;
+                let before = |x: usize| (0..samples.len()).filter(|&sample| sample_x(sample) < x as f64).count();
+                let expected = (first..first + rows.len()).map(|column| {
+                    let samples = before(column)..before(column + 1);
+                    let join = (samples.start > 0 && !samples.is_empty()).then(|| samples.start - 1);
+                    ColumnSource { samples, join }
+                });
+                assert_eq!(spans.sources().collect::<Vec<_>>(), expected.collect::<Vec<_>>(), "{codes:?}, {m:?}");
+            }
+        }
+    }
+}
+
 const MAP: Projection = Projection { ti: 0.0, x_per_sample: 0.5, x0: 0.0, y_per_volt: 1.0, y0: 0.0 };
 const SAMPLES: Codes<'static> = Codes { words: &[2, 12, 4, 5, 6, 8], stride: 1, lane: 0 };
 
@@ -155,7 +192,11 @@ fn seed_output(spans: &mut Spans) {
 #[test]
 fn invalid_inputs_and_empty_records_clear_reused_output() {
     let mut spans = Spans::default();
-    let check_empty = |spans: &Spans| assert_eq!((spans.first_column(), spans.rows()), (0, [].as_slice()));
+    let check_empty = |spans: &Spans| {
+        assert_eq!((spans.first_column(), spans.rows()), (0, [].as_slice()));
+        assert_eq!(spans.sources().len(), 0);
+        assert!(spans.sample_edges.is_empty());
+    };
     for (codes, width, m) in [
         (Codes { words: &[], ..SAMPLES }, 2, MAP),
         (Codes { words: &[2], stride: 2, lane: 1 }, 2, MAP),
@@ -164,10 +205,10 @@ fn invalid_inputs_and_empty_records_clear_reused_output() {
         (SAMPLES, 2, Projection { x0: 3.0, ..MAP }),
     ] {
         seed_output(&mut spans);
-        let capacity = spans.rows.capacity();
+        let capacity = (spans.rows.capacity(), spans.sample_edges.capacity());
         assert!(column_spans(codes, m, width, 20, f32::from, &mut spans));
         check_empty(&spans);
-        assert_eq!(spans.rows.capacity(), capacity);
+        assert_eq!((spans.rows.capacity(), spans.sample_edges.capacity()), capacity);
     }
 
     for (codes, height, m) in [
