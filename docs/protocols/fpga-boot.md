@@ -10,7 +10,7 @@
   one W25Q128 family; the type W25Q128JV comes from the package marking (`../hardware/datasheets.md`).
 - The RK3399 does not see that flash. It talks over **SPI1 (`/dev/spidev1.0`, pins GPIO1_A7/B0/B1/B2)** to a boot monitor
   on the FPGA side, which understands short ASCII commands framed by `\r`.
-- After the image is running the FPGA brings up its PCIe endpoint (Xilinx XDMA, 10ee:7022, Gen2 x2). Only then may the
+- After the image is running the FPGA brings up its PCIe endpoint (Xilinx XDMA, 10ee:7022). Only then may the
   RK3399 PCIe host driver probe. That is why `pcie-rockchip` is built as a module.
 
 ## `spi2boot <hexaddr>` (what boots the scope)
@@ -43,14 +43,24 @@ The other monitor command is `\rPROG\r` (flash erase/program, `fpga-image.md`). 
 
 Recovery when PCIe is gone: stop the application, `rmmod xdma pcie_rockchip`, `spi2boot <addr>`, wait, `insmod` both again.
 
-## Confirmed under OOS
+## Historical OOS observation
 
-Verified on the unit with Linux 6.12.115+, from the OOS development initramfs:
+Verified on the unit with Linux 6.12.115+, from the OOS development initramfs, under the earlier Gen2 host request:
 `oos-hw fpga-boot 0x400000` (spidev1.0, mode 0, 8 bit, 10 MHz), 10 s, `insmod pcierockchiphost.ko`: link at first try,
 `10ee:7022` endpoint, 5.0 GT/s x2, BAR0 0xfa000000 (64 KiB), BAR1 0xfa010000 (32 KiB), same as stock;
 `insmod xdma.ko poll_mode=1`: `/dev/xdma0_{control,bypass,c2h_0,h2c_0,events_*}`; register 0x4000 = **0xe2072115**
 (the stock FPGA version), 0x4034 = 0x2020 (stopped), 0x4044/0x4048 = FPGA DNA. Scripted as `oos-fpga-up`, register access as
 `oos-hw rd/wr` (`tools/hw/oos-hw.c`).
+
+The historical 5.0 GT/s x2 reading gives the negotiated state. The endpoint's advertised maximum speed and width
+were not read in that observation. With the earlier Gen2 training request, initial training set the width at
+2.5 GT/s before the Rockchip driver requested its speed retrain.
+
+After 8b/10b line encoding and before PCIe protocol overhead, Gen1 x2 provides a theoretical 500 MB/s per
+direction, compared with 1000 MB/s for the historical Gen2 x2 link. Gen1 also provides 1000 MB/s if both
+ports support and negotiate four lanes. These are not measured DMA rates. Historical
+[ADR 0029](../adr/code/0029-batch-is-the-default-draw-path.md) reports that the draw paths compared the same
+at 2.5 and 5 GT/s under its listed acquisition settings; it does not establish a general throughput equivalence.
 
 `oos-fpga-up` and `oos-fpgad` load xdma.ko with `c2h_timeout=1` unless `xdma.params` in the system settings sets
 it (`poll_mode`, `interrupt_mode`, `c2h_timeout` and `h2c_timeout` 1 to 10 s, each once). A C2H read the FPGA does
@@ -62,6 +72,40 @@ configuring and arming again, with a wait growing from 1 s to 30 s after mandato
 after 1 s, once also after about 1 MB of the record had arrived, where the unchanged driver needed a second timeout.
 The extended recovery policy is not yet verified on hardware; see
 [acquisition-start.md](acquisition-start.md#recovery-after-a-failed-c2h-read).
+
+## Matched PCIe cold boots
+
+**Verified on the unit** (the maintainer's DHO924S, 2026-12-02). The maintainer cold-started both installed images
+with the power key on the same instrument. The Gen1 candidate was main `1ca8cee8c` with #777 and the device-tree
+change of `561b4165`. The Gen2 control was main `1ca8cee8c` with #777 and the previous device-tree speed request.
+The candidate requests Gen1 and configures four root-port lanes in the device tree. Link Capabilities gives each
+port's advertised speed and width. Link Status gives the speed and width negotiated on the wire.
+[Public bench report](https://github.com/dekajoule/oos/pull/793#issuecomment-7353694254).
+
+| Image | Root port advertised | Endpoint advertised | Root port negotiated | Endpoint negotiated |
+|---|---|---|---|---|
+| Gen2 control | Unreported | Unreported | 5.0 GT/s x2 | 5.0 GT/s x2 |
+| Gen1 candidate | 2.5 GT/s x4 | 5.0 GT/s x2 | 2.5 GT/s x2 | 2.5 GT/s x2 |
+| Earlier Gen2 build (main of 2026-12-01) | 5.0 GT/s x4 | 5.0 GT/s x2 | 5.0 GT/s x2 | 5.0 GT/s x2 |
+
+The candidate log showed one training line. The link was also at 2.5 GT/s after a mains-off restart. The generic
+PCI link recovery path can lift a 2.5 GT/s target if a qualifying downstream port advertises a higher speed.
+Whether that path can request a higher speed on this board is not yet verified on hardware.
+
+Acquisition advanced on the candidate with zero DMA timeouts. With a generator on CH1, `tools/device-bench.py`
+ran 22 views once per image. Both images displayed about 32.5 pictures/s in all views. The used-records counter
+counts records shown. The benchmark tracks acquired records with a separate counter.
+
+| Single-channel time/div | Gen2 control, used records/s | Gen1 candidate, used records/s |
+|---|---:|---:|
+| 5 ns | 16,744 | 16,121 |
+| 50 ns | 15,218 | 14,538 |
+| 200 ns | 22,019 | 20,946 |
+| 1 µs | 6,678 | 6,311 |
+
+Four-channel and slow views were within 2% in used records/s except `4ch-100us-peak-1k`, which measured 223
+on the control and 169 on the candidate. The earlier Gen2 build measured 442 in that view. With one run per
+image, the repeatability of the peak-mode difference is unknown. The report leaves useful DMA bytes/s open.
 
 ## A BOOT sent too early is lost
 
