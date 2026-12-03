@@ -366,12 +366,13 @@ mod tests {
                             Scale { zero: 32768, per_code: -0.0, offset: 0.0 },
                             Scale { zero: 32768, per_code: f32::MAX, offset: 0.0 },
                         ] {
-                            let decoded: Vec<_> = bytes
-                                .chunks_exact(2)
+                            let (words, _) = bytes.as_chunks();
+                            let decoded: Vec<_> = words
+                                .iter()
                                 .skip(word)
                                 .step_by(stride)
-                                .map(|pair| {
-                                    let code = u16::from_le_bytes([pair[0], pair[1]]);
+                                .map(|&pair| {
+                                    let code = u16::from_le_bytes(pair);
                                     (i32::from(code) - i32::from(scale.zero)) as f32 * scale.per_code - scale.offset
                                 })
                                 .collect();
