@@ -1113,12 +1113,14 @@ impl Ui {
             self.trend_update(self.results.rows.is_empty(), &rows);
             self.results.rows.resize(rows.len(), MStat::default());
             self.counter_update();
+            let capture = self.new_catalog_capture();
             for (i, row) in rows.iter().enumerate() {
-                if row.computing {
-                    if let Some(entry) =
-                        i.checked_sub(self.m.meas.len() + self.m.meas2.len()).and_then(|i| self.m.cat.get(i)).copied()
-                    {
-                        self.queue_catalog_statistics(entry, self.counts.wfm_total);
+                if let Some(entry) =
+                    i.checked_sub(self.m.meas.len() + self.m.meas2.len()).and_then(|i| self.m.cat.get(i)).copied()
+                {
+                    let Some(capture) = capture else { continue };
+                    if row.computing {
+                        self.queue_catalog_statistics(entry, capture);
                     }
                 }
                 if row.v.is_finite() {
