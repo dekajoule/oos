@@ -297,8 +297,9 @@ the batch once against its own target. Include the newest record in the batch fe
 credit. Decode records a named `Filtered` exclusion for a rejected slope or an off-trigger second frame of two.
 The Retained copy supplies measurements and adds zero to `used`. A STOP reread also earns zero drawing credit.
 
-The board advances `hw_stamp` for a changed prior request if the stamp has not already advanced. The worker's `View::gen` advances when either its key
-(which includes trigger level) or the stamp changes. Invalidate stale pending work on either identity mismatch.
+The board advances `hw_stamp` for a changed prior request if the stamp has not already advanced.
+The worker's `View::gen` advances on a key or stamp change. Its key includes trigger level.
+Invalidate stale pending work on either identity mismatch.
 The presenter compares the displayed mapping (`HeldView` in `ui/src/ui/acquire.rs`). A trigger-level change alone keeps
 the picture. A mapping change clears it and reprojects the held record without drawing credit.
 
@@ -330,11 +331,12 @@ an admitted record as `NotTaken`. The progress bound and retained-queue loss pol
 **Proposed readings.** At each decision the acquisition thread publishes the paired cap and grant (two `u32` record
 counts, latest decision) and accumulates blocked opportunities and pre-delivery cancellations (two `u64` counts).
 At commit the barrier records positive slip in steps against the frozen target and counts late batches by the first
-delaying stage, including output. On invalidation the terminal owner counts obsolete batches and their excluded records separately.
+delaying stage, including output. On invalidation the terminal owner counts obsolete batches
+and excluded records separately.
 The frame loop counts held screen steps once per tick, with disjoint late and no-batch causes.
 For review, classify a due uncommitted batch held for output as a subcause of Late. Test the frozen deadline
-independently of worker activity. These totals use `u64`
-for the life of the process. Snapshot Presentation charged/bound (slots) with refused allocations and failed
+independently of worker activity. These totals use `u64` for the life of the process.
+Snapshot Presentation charged/bound (slots) with refused allocations and failed
 retirements to distinguish a busy output from idle input. Attribute output failures at the output owner because
 the existing failed-release count covers all owners. The public query format remains open.
 
@@ -353,15 +355,17 @@ These are field sizes and design bounds. A unit run must measure payload bytes/s
 **Proposed host tests.** Drive the production interface with injected time and explicit completion events.
 
 - `whole_path_fits`: vary period, worker cost, backlog, legal geometry and record bytes across view changes.
-  Check zero cap, exhausted service and a legal floor above capacity all decline. Exercise both timeout routes.
+  Check zero cap, exhausted service and a legal floor above capacity all decline. At timeout, assert a funded newest-only grant
+  names exactly one expected sequence before arm. Withhold a required charge and assert zero arms.
   Delay read, intake, helper, analysis, merge and presentation in turn. Assert the record count, target, progress and
   each owner's live bytes and slots against declared fixture capacity, including the largest allowed map/run mix.
 - `late_batch_keeps_target`: withhold a required chunk across steps. Check immutable identity and target, reduced
   successor admission, one named late stage and one complete publication. With a mapping change before commit,
   expect one obsolete batch, its uncommitted record count and zero publications. Change only trigger level and check
   the picture holds. Change the mapping and check uncredited reprojection. Exercise filtered and eligible newest
-  records, retained taps and STOP rereads, and reconcile drawing credit by sequence. STOP before delivery gives one cancellation and zero acquired
-  records. An unknown read fault also counts the fault. Race each cut against completion in both event orders and
+  records, retained taps and STOP rereads, and reconcile drawing credit by sequence.
+  STOP before delivery gives one cancellation and zero acquired records. An unknown read fault also counts the fault.
+  Race each cut against completion in both event orders and
   reconcile outcomes and inventory after each event.
 - `scanout_retires_after_flip`: hold a helper result and delay a flip. Fill every buffer and verify that no busy
   buffer is reused, the picture holds and intake continues within its bounds. A failed collect stays charged.
