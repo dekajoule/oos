@@ -477,9 +477,11 @@ impl Mail {
     /// The Average's runs the screen has not taken, at most (`Owner::Contribution`, one charge each): more than the four
     /// little cores fold in a screen step at their estimated rate (docs/fork/perf-plan.md: about 20 k frames a second
     /// drawn, fewer folded; at 30 steps a second about 42 runs of `AVG_CLAIM` frames; assumed, not measured on a unit,
-    /// and a batch's last run may be shorter). A run holds
-    /// two f32 arrays of 3600 points a channel on (`average_frame`), about 115 kB with four channels, so the runs hold
-    /// about 7.4 MB at most. Beyond it, while the screen takes none, a batch's frames are left out under `NoBuffer`.
+    /// and a batch's last run may be shorter; the fold rate is still to be measured on a unit). A run holds two f32
+    /// arrays of 3600 points a channel on (`average_frame`), about 115 kB with four channels: these 64 are about 7.4 MB.
+    /// The runs share `bound` with the sets and may take their room too (the Average draws no sets), so at most
+    /// `bound(slots)` runs are held: with five slots (four workers and the helper) 76, about 8.7 MB with four channels.
+    /// Beyond that, while the screen takes none, a refused run's frames are left out under `NoBuffer`.
     const RUNS: usize = 64;
 
     /// Contributions at most (`Owner::Contribution`) with `slots` drawers: each drawer's own set (drawn into or parked)
