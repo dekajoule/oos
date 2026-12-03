@@ -340,10 +340,14 @@ impl Ui {
     fn submit_catalog_job(&self, state: &mut State, key: Key, tuple: Row, inputs: Vec<Input>) {
         if !state.worker.as_ref().is_some_and(Worker::busy) {
             state.submit(Job {
-                key,
                 row: tuple,
                 inputs,
-                model: Arc::new(self.m.clone()),
+                model: state
+                    .stats
+                    .iter()
+                    .find(|job| job.key == key)
+                    .map_or_else(|| Arc::new(self.m.clone()), |job| job.model.clone()),
+                key,
                 cached: None,
                 capture: state.sampled_capture,
                 stats_epoch: state.stats_epoch,
@@ -359,36 +363,41 @@ impl Ui {
             .iter()
             .any(|&(id, a, b, c, d)| cat_from(id).is_some_and(|cat| self.catalog_snapshot(cat, [a, b, c, d]).is_ok()))
     }
-    /// One statistics pass per delivered record. The final raw reread also advances
-    /// the delivery counter, but only replaces the view of a previous acquisition.
-    pub(in crate::ui) fn new_catalog_capture(&self) -> Option<u64> {
-        let capture = self.counts.records;
-        let mut state = self.azr.catalog_measurements.borrow_mut();
-        if capture == 0 || state.sampled_capture == capture {
-            return None;
-        }
+    /// Called when the record becomes current, before a STOP reread can replace its inputs.
+    pub(in crate::ui) fn start_catalog_statistics(&mut self) {
         if self.last[0].as_ref().and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.reread) {
-            return None;
-        }
-        state.stats.clear();
-        state.sampled_capture = capture;
-        Some(capture)
-    }
-    pub(in crate::ui) fn queue_catalog_statistics(&self, row: Row, capture: u64) {
-        let (id, a, b, c, d) = row;
-        let Some(cat) = cat_from(id) else { return };
-        let Ok((key, inputs)) = self.catalog_snapshot(cat, [a, b, c, d]) else { return };
-        let mut state = self.azr.catalog_measurements.borrow_mut();
-        if capture != state.sampled_capture
-            || state.stats.len() == tools::MEAS_MAX
-            || state.stats.iter().any(|job| job.row == row)
-        {
             return;
         }
-        // All rows of this statistics pass share its settings and hold the delivered sample owners.
-        let model = state.stats.first().map_or_else(|| Arc::new(self.m.clone()), |job| Arc::clone(&job.model));
-        let stats_epoch = state.stats_epoch;
-        state.stats.push(Job { row, capture, key, inputs, model, stats_epoch, cached: None });
+        let capture = self.counts.records;
+        {
+            let mut state = self.azr.catalog_measurements.borrow_mut();
+            state.stats.clear();
+            state.sampled_capture = capture;
+        }
+        if self.record_mode() {
+            return;
+        }
+        for i in 0..self.m.cat.len().min(tools::MEAS_MAX) {
+            let row @ (id, a, b, c, d) = self.m.cat[i];
+            if self.m.cat[..i].contains(&row) {
+                continue;
+            }
+            let Some(cat) = cat_from(id) else { continue };
+            let Ok((key, inputs)) = self.catalog_snapshot(cat, [a, b, c, d]) else { continue };
+            let mut state = self.azr.catalog_measurements.borrow_mut();
+            if let Some(answer) = state.cache.iter().find(|answer| answer.key == key) {
+                if let Some(&(_, value)) =
+                    answer.result.as_ref().ok().and_then(|batch| batch.iter().find(|v| v.0 == id))
+                {
+                    drop(state);
+                    self.accept_catalog_stat(row, value);
+                }
+                continue;
+            }
+            let model = state.stats.first().map_or_else(|| Arc::new(self.m.clone()), |job| Arc::clone(&job.model));
+            let stats_epoch = state.stats_epoch;
+            state.stats.push(Job { row, capture, key, inputs, model, stats_epoch, cached: None });
+        }
     }
     pub(in crate::ui) fn reset_catalog_statistics(&self) {
         let mut state = self.azr.catalog_measurements.borrow_mut();
@@ -403,8 +412,7 @@ impl Ui {
         };
         let mut changed = false;
         if let Some(answer) = finished {
-            let rows = self.m.cat.clone();
-            let current = rows.iter().any(|&(id, a, b, c, d)| {
+            let current = self.m.cat.iter().any(|&(id, a, b, c, d)| {
                 cat_from(id)
                     .is_some_and(|cat| self.catalog_snapshot(cat, [a, b, c, d]).is_ok_and(|(key, _)| key == answer.key))
             });
@@ -797,14 +805,12 @@ mod tests {
     }
     #[test]
     fn only_explicit_accepted_capture_queue_counts_a_completed_result_once() {
-        let mut ui = fixture();
+        let (mut ui, shared) = live_catalog();
         put(&mut ui, 0, (0..400_000).map(|i| if i % 20 < 10 { 0.0 } else { 2.0 }).collect(), 0., 1e-9);
         ui.m.cat = vec![row(tile(measures::power::RIPPLE))];
-        ui.counts.records = 1;
-        let capture = ui.new_catalog_capture().unwrap();
         let ids = [WaveId::Ref(0), WaveId::Ref(1), WaveId::Ref(2), WaveId::Ref(3)];
-        assert!(ui.catalog_reading(tile(measures::power::RIPPLE), ids).computing);
-        ui.queue_catalog_statistics(row(tile(measures::power::RIPPLE)), capture);
+        deliver(&mut ui, &shared, 3.);
+        ui.m.run = RunState::Stop;
         assert_eq!(wait(&mut ui, tile(measures::power::RIPPLE)).value, 2.);
         assert_eq!(ui.measurement_statistics_snapshot_for_test()[0].0, 1);
         for _ in 0..20 {
@@ -831,28 +837,141 @@ mod tests {
         assert_eq!(ui.azr.catalog_measurements.borrow().submitted, 1);
     }
 
+    fn live_catalog() -> (Ui, crate::board::HwShared) {
+        let shared = crate::board::HwShared::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        for (i, ch) in ui.m.ch.iter_mut().enumerate() {
+            ch.on = i == 0;
+        }
+        let ch = WaveId::Ch(0);
+        ui.m.meas.clear();
+        ui.m.meas2.clear();
+        ui.m.cat = vec![(measures::power::RIPPLE, ch, ch, ch, ch)];
+        ui.m.meas_full_record = true;
+        ui.m.tscale = tscales().iter().position(|&t| t == 200e-9).unwrap();
+        ui.m.run = RunState::Run;
+        ui.step(0.02);
+        (ui, shared)
+    }
+
+    fn enqueue(ui: &Ui, shared: &crate::board::HwShared, peak: f32, reread: bool) {
+        let mut hw = crate::board::lock(shared);
+        hw.queue.push_back(crate::board::Frame {
+            seq: ui.counts.records + 1,
+            stamp: ui.m.hw_stamp,
+            dt: 1e-9,
+            pre: 2048,
+            reread,
+            ch: [(0..4096).map(|i| (i % 2) as f32 * peak).collect(), vec![], vec![], vec![]],
+            ..Default::default()
+        });
+        if reread {
+            assert_ne!(hw.final_ack, hw.final_req);
+            hw.final_ack = hw.final_req;
+        }
+    }
+
+    fn deliver(ui: &mut Ui, shared: &crate::board::HwShared, peak: f32) {
+        enqueue(ui, shared, peak, false);
+        ui.step(0.02);
+    }
+
+    fn stop_and_reread(ui: &mut Ui, shared: &crate::board::HwShared) {
+        ui.m.run = RunState::Stop;
+        ui.step(0.02);
+        enqueue(ui, shared, 5., true);
+        ui.step(0.02);
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Completion {
+        Off,
+        Immediate,
+        SameStep,
+        Delayed,
+    }
+
+    fn background_stop(mode: Completion) {
+        let (mut ui, shared) = live_catalog();
+        let (tx, jobs) = std::sync::mpsc::channel::<MeasJob>();
+        let (done, rx) = std::sync::mpsc::channel();
+        if mode != Completion::Off {
+            ui.meas_bg.worker = Some(MeasWorker { tx, rx, busy: false });
+        }
+        let finish = |(n, work): MeasJob| {
+            let inputs: Vec<MeasWork> =
+                work.iter().map(|(c, v, dt, min, p)| (*c, v.samples(), *dt, *min, *p)).collect();
+            done.send((n, measure_channels(&inputs))).unwrap();
+        };
+        enqueue(&ui, &shared, 3., false);
+        ui.step(0.02);
+        if mode == Completion::Immediate {
+            finish(jobs.try_recv().unwrap());
+            ui.step(0.02);
+        }
+        ui.m.run = RunState::Stop;
+        ui.step(0.02);
+        enqueue(&ui, &shared, 5., true);
+        if mode == Completion::SameStep {
+            finish(jobs.try_recv().unwrap());
+        }
+        ui.step(0.02);
+        assert!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.reread);
+        if mode == Completion::Delayed {
+            finish(jobs.try_recv().unwrap());
+        }
+        for (ticks, expected) in [(12, (1, 3.)), (20, (1, 3.)), (20, (0, 0.))] {
+            if expected.0 == 0 {
+                ui.clear_measurement_statistics();
+            }
+            for _ in 0..ticks {
+                if let Some(worker) = ui.azr.catalog_measurements.borrow_mut().worker.as_mut().filter(|w| w.busy()) {
+                    worker.wait_ready().unwrap();
+                }
+                if let Ok(job) = jobs.try_recv() {
+                    finish(job);
+                }
+                ui.step(0.02);
+            }
+            assert_eq!(ui.results.rows.first().map_or((0, 0.), |r| (r.n, r.sum)), expected, "{mode:?}");
+            assert_eq!(ui.catalog_reading(tile(measures::power::RIPPLE), [WaveId::Ch(0); 4]).value, 5.);
+        }
+    }
+
+    #[test]
+    fn background_stop_delayed() {
+        background_stop(Completion::Delayed);
+    }
+    #[test]
+    fn background_stop_same_step() {
+        background_stop(Completion::SameStep);
+    }
+    #[test]
+    fn background_stop_immediate() {
+        background_stop(Completion::Immediate);
+    }
+    #[test]
+    fn background_stop_worker_off() {
+        background_stop(Completion::Off);
+    }
+
     #[test]
     fn late_answer_preserves_the_pending_row_for_the_current_delivery() {
         for clear in [false, true] {
-            let mut ui = fixture();
+            let (mut ui, shared) = live_catalog();
             let cat = tile(measures::power::RIPPLE);
             put(&mut ui, 0, vec![0., 2., 0., 2.], 0., 1e-9);
             ui.m.cat = vec![row(cat)];
             let (worker, jobs, send) = Worker::manual();
             ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
-            let deliver = |ui: &mut Ui| {
-                ui.counts.records += 1;
-                ui.meas_bg.new = true;
-                ui.step(0.01);
-            };
             let finish = |job: Job| assert!(send.send(job.finish()).is_ok());
-            deliver(&mut ui);
+            deliver(&mut ui, &shared, 3.);
             let old = jobs.try_recv().unwrap();
             if clear {
                 ui.clear_display();
-                ui.counts.records = 0;
+                ui.step(0.02);
             }
-            deliver(&mut ui);
+            deliver(&mut ui, &shared, 3.);
             finish(old);
             ui.poll_catalog_measurements();
             assert_eq!(ui.results.rows[0].n, 0, "a late answer contributed");
@@ -861,24 +980,46 @@ mod tests {
             finish(current);
             ui.poll_catalog_measurements();
             assert_eq!((ui.results.rows[0].n, ui.results.rows[0].sum), (1, 2.));
-            deliver(&mut ui);
+            deliver(&mut ui, &shared, 3.);
             assert_eq!((ui.results.rows[0].n, ui.results.rows[0].sum), (2, 4.), "cached value");
             ui.meas_bg.new = true;
             ui.step(0.01);
             assert_eq!(ui.results.rows[0].n, 2, "another measurement pass for the same delivery");
-            let mut reread = Ui::blank_record();
-            reread.raw = Some(crate::wave::Raw {
-                frame: Arc::new(crate::board::Frame { reread: true, ..Default::default() }),
-                i0: 0,
-                i1: 0,
-                t0: 0.,
-                conditioned: false,
-            });
-            ui.last[0] = Some(reread);
-            deliver(&mut ui);
+            stop_and_reread(&mut ui, &shared);
             assert_eq!(ui.results.rows[0].n, 2, "a final raw reread only replaces the view");
             assert!(jobs.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn held_statistics_keep_measurement_busy_without_a_display_request() {
+        let (mut ui, shared) = live_catalog();
+        let (tx, _jobs) = std::sync::mpsc::channel();
+        let (_done, rx) = std::sync::mpsc::channel();
+        ui.meas_bg.worker = Some(MeasWorker { tx, rx, busy: false });
+        let (worker, jobs, send) = Worker::manual();
+        ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
+        deliver(&mut ui, &shared, 3.);
+        ui.step(0.02); // service poll admits the queued statistics job
+        let held = jobs.try_recv().unwrap();
+        assert!(ui.azr.catalog_measurements.borrow().pending.is_empty());
+        assert!(ui.catalog_measurement_busy());
+        assert!(send.send(held.finish()).is_ok());
+        ui.poll_catalog_measurements();
+        assert!(!ui.catalog_measurement_busy());
+    }
+
+    #[test]
+    fn duplicate_catalog_rows_count_the_first_row_once() {
+        let (mut ui, shared) = live_catalog();
+        ui.m.cat.push(ui.m.cat[0]);
+        let (worker, jobs, send) = Worker::manual();
+        ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
+        deliver(&mut ui, &shared, 3.);
+        assert!(send.send(jobs.try_recv().unwrap().finish()).is_ok());
+        ui.poll_catalog_measurements();
+        assert_eq!((ui.results.rows[0].n, ui.results.rows[0].sum), (1, 3.));
+        assert_eq!(ui.results.rows[1].n, 0);
     }
 
     #[test]
@@ -897,7 +1038,7 @@ mod tests {
     }
 
     fn stop_reread_with_catalog_jobs(older_delivery: bool, second_module: bool) {
-        let mut ui = fixture();
+        let (mut ui, shared) = live_catalog();
         let ch = WaveId::Ch(0);
         ui.m.ch[0].on = true;
         ui.m.cat = vec![(measures::power::RIPPLE, ch, ch, ch, ch)];
@@ -906,33 +1047,22 @@ mod tests {
         }
         let (worker, jobs, send) = Worker::manual();
         ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
-        let deliver = |ui: &mut Ui, peak: f32, reread| {
-            ui.counts.records += 1;
-            let mut record = Ui::blank_record();
-            record.dt = 1e-9;
-            record.raw = Some(crate::wave::Raw {
-                frame: Arc::new(crate::board::Frame {
-                    reread,
-                    seq: ui.counts.records,
-                    dt: record.dt,
-                    ch: [vec![0., peak, 0., peak], vec![], vec![], vec![]],
-                    ..Default::default()
-                }),
-                i0: 0,
-                i1: 4,
-                t0: 0.,
-                conditioned: false,
-            });
-            ui.last[0] = Some(record);
-            ui.meas_bg.new = true;
-            ui.step(0.01);
-        };
-        deliver(&mut ui, if older_delivery { 2. } else { 3. }, false);
+        deliver(&mut ui, &shared, if older_delivery { 2. } else { 3. });
         let held = jobs.try_recv().unwrap();
         if older_delivery {
-            deliver(&mut ui, 3., false);
+            deliver(&mut ui, &shared, 3.);
         }
-        deliver(&mut ui, 5., true);
+        let frame = Arc::downgrade(&ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame);
+        stop_and_reread(&mut ui, &shared);
+        {
+            let state = ui.azr.catalog_measurements.borrow();
+            assert_eq!(state.stats.len(), ui.m.cat.len());
+            for job in &state.stats {
+                assert!(Arc::ptr_eq(&job.model, &state.stats[0].model));
+                assert!(matches!(&job.inputs[..], [Input { samples: Samples::Native(owner, 0), .. }]
+                    if Weak::ptr_eq(&Arc::downgrade(owner), &frame)));
+            }
+        }
         assert!(jobs.try_recv().is_err());
         assert!(send.send(held.finish()).is_ok());
         ui.poll_catalog_measurements();
@@ -950,30 +1080,23 @@ mod tests {
 
     #[test]
     fn clear_cancels_old_accounting_even_when_capture_number_is_reused() {
-        let mut ui = fixture();
+        let (mut ui, shared) = live_catalog();
         put(&mut ui, 0, (0..400_000).map(|i| if i % 20 < 10 { 0.0 } else { 2.0 }).collect(), 0., 1e-9);
         ui.m.cat = vec![row(tile(measures::power::RIPPLE))];
-        ui.counts.records = 1;
-        let capture = ui.new_catalog_capture().unwrap();
         let ids = [WaveId::Ref(0), WaveId::Ref(1), WaveId::Ref(2), WaveId::Ref(3)];
-        let _ = ui.catalog_reading(tile(measures::power::RIPPLE), ids);
-        ui.queue_catalog_statistics(row(tile(measures::power::RIPPLE)), capture);
-        // Hold a finished answer before UI delivery, then clear and reuse sequence1.
-        let answer =
-            ui.azr.catalog_measurements.borrow_mut().worker.as_mut().unwrap().wait(Duration::from_secs(20)).unwrap();
-        ui.clear_display();
-        ui.counts.records = 1;
-        let capture = ui.new_catalog_capture().unwrap();
-        ui.queue_catalog_statistics(row(tile(measures::power::RIPPLE)), capture);
-        let (worker, _jobs, send) = Worker::manual();
+        let (worker, jobs, send) = Worker::manual();
         ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
+        deliver(&mut ui, &shared, 3.);
+        let answer = jobs.try_recv().unwrap().finish();
+        ui.clear_display();
+        ui.counts.records = 0; // deliberately reuse the delivery identity across epochs
+        ui.step(0.02);
+        deliver(&mut ui, &shared, 3.);
+        assert_eq!(ui.counts.records, 1);
         assert!(send.send(answer).is_ok());
         ui.poll_catalog_measurements();
         assert_eq!(ui.catalog_reading(tile(measures::power::RIPPLE), ids).value, 2.0, "a valid value may still cache");
-        assert!(
-            ui.measurement_statistics_snapshot_for_test().is_empty(),
-            "pre-Clear capture must never repopulate statistics"
-        );
+        assert!(ui.results.rows.iter().all(|row| row.n == 0), "pre-Clear capture must never repopulate statistics");
     }
 
     #[test]

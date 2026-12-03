@@ -926,6 +926,7 @@ impl Ui {
         self.cleared = false;
         take.got += 1;
         self.counts.records += 1;
+        self.start_catalog_statistics();
         if self.m.segments > 0 {
             self.seg.n += 1;
             // hardware segments end when the thread has read them all back (`seg_poll`)
@@ -1109,20 +1110,11 @@ impl Ui {
         // the measurements of the newest record (in the background: when they are done, also after a stop)
         self.meas_poll();
         if std::mem::take(&mut self.meas_bg.new) {
-            let capture = self.new_catalog_capture();
             let rows = self.meas_rows();
             self.trend_update(self.results.rows.is_empty(), &rows);
             self.results.rows.resize(rows.len(), MStat::default());
             self.counter_update();
-            for (i, row) in rows.iter().enumerate() {
-                if let Some(entry) =
-                    i.checked_sub(self.m.meas.len() + self.m.meas2.len()).and_then(|i| self.m.cat.get(i)).copied()
-                {
-                    let Some(capture) = capture else { continue };
-                    if row.computing {
-                        self.queue_catalog_statistics(entry, capture);
-                    }
-                }
+            for (i, row) in rows.iter().take(self.m.meas.len() + self.m.meas2.len()).enumerate() {
                 if row.v.is_finite() {
                     self.results.rows[i].add(row.v);
                 }
