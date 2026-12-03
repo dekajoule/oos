@@ -133,8 +133,8 @@ live run equal. Sizes are rough production lines.
 
 This proposal accompanies the review amendment to ADR 0088 and
 [ADR 0098](adr/code/0098-every-draw-adapter-shares-one-batch-contract.md). Reach parity on the stock FPGA image first,
-while keeping the host pipeline ready for faster acquisition images later. No ADR is superseded by this review;
-ADR 0088 would supersede ADR 0081 only on acceptance. ADR 0074's board/HAL/UI boundaries, ADR 0083's portable
+while keeping the host pipeline ready for faster acquisition images later. ADR 0088 and ADR 0098 are now accepted.
+ADR 0088 supersedes ADR 0081. ADR 0074's board/HAL/UI boundaries, ADR 0083's portable
 references, libc-only code and GPU isolation stay.
 Deep retention, raster and PS follow stock parity and separate hardware qualification. Deep retention requires
 explicit intent selected before capture under this proposal. Reserve and charge the full retained allocation before
@@ -210,13 +210,86 @@ Every step removes what it replaces and declares `Behaviour: unchanged` with an 
 names changed timing, pictures, rounding or register sequences and their proof. Deterministic host tests use injected
 time and events. Unit acceptance measures the complete path; a worker-only gain cannot pass a source-service cell.
 
-The shared scheduler executes on the acquisition thread through the injected interface; board policy alone sets
-legal arm counts. Stop/read/rearm and continuous sources declare their successor-admission and credit-return policy
-once in their adapter plan. The same ledger reserves source intake, owned storage, representation, helper/worker CPU,
-analysis contention, handover, merge and presentation. It preserves admitted acquisitions to commit or a named
-exclusion. Safety/control/cancellation/ownership return always progress; discretionary priority is acquisition,
-analysis, remote snapshots, then new-content presentation, with reserved useful analysis/presentation progress.
-Approval of this priority and the stock-first series/exit remains part of the proposal review.
+### Step 3b: whole-path grant
+
+**What the planner can read today.**
+
+- In `ui/src/drawpipe.rs`, workers update `Cost` once per worker batch with work drawn. Its two `u64` fields
+  hold the view generation and smoothed elapsed nanoseconds per frame. A different generation starts a new average.
+  `Pipe::grant` uses worker count and a fixed 33 ms period, returning the caller's cap without a matching sample.
+  The DHO board refreshes this grant before arm or prearm and applies its trigger minimum in `hw/plan.rs`.
+- In `ui/src/stages.rs`, the acquisition thread times Read and Intake per delivered batch and adds its payload
+  (three cumulative `u64` counts of reads, frames and bytes). The frame loop times Step, Render and Present per
+  screen step and Show at asynchronous presentation. Each stage has process-lifetime wall and thread-CPU tails,
+  each 256 eight-byte bucket counts. Read includes trigger wait and can include help on the acquisition thread.
+  These marks describe elapsed dependencies and CPU use on that thread. They do not measure the GPU helper's CPU.
+- In `board/pipe.rs`, the acquisition thread, drawers and UI update process-wide atomic `u64` record counters at
+  intake, claim, merge or exclusion. `InFlight` adds queued and screen-held records to intake, unclaimed and drawing
+  inventory. Use these counts to reconcile outcomes across a step. Only a successful reservation grants capacity.
+- The board profile declares fixed, per-KiB, descriptor, record and dirty-area terms (optional pairs of `u64`
+  p50/p99 nanoseconds) and parallelism. The DHO service terms are unknown. The measured worker figures above
+  describe particular views. Neither source supplies a measured whole-path capacity.
+- In `drawpipe/ledger.rs`, each of Transport, Samples, Retained, Contribution and Presentation has a bound and a
+  live allocation count (two atomic `usize` fields per owner for the life of the ledger). A producer charges before
+  production, and the returning owner releases after last use. Refusals per owner and failed releases are cumulative
+  atomic `u64` diagnostics. Presentation has zero declared slots. The frame loop and GPU helper own output outside
+  the ledger today. Allocation counts alone say nothing about the bytes held by a deep retained record.
+
+**Admission and target.** Under ADR 0088 decisions 1 to 3 the shared scheduler runs on the acquisition thread through
+the injected board interface. The UI publishes the view and step deadline. The proposed grant is a record count for
+one indivisible batch, qualified by its view, target screen step and reserved resources. Given a candidate geometry,
+price source intake, owned storage, representation, helper and worker CPU, competing analysis, handover, merge and
+presentation. Sum CPU demand on each shared execution resource and check the elapsed dependency path to the target.
+Count overlapping work once on each resource. For every owner check both available slots and full live bytes,
+including retained input and old views. Subtract outstanding reservations and protected progress before admitting.
+Use measured service tails or explicit conservative bounds for unknown terms. Without a bound, defer admission.
+The board chooses legal geometry and can decline. If its trigger minimum cannot fit, decline or target a later step
+before arm. Keep an already armed batch's geometry for its read.
+
+Record batch identity, view generation and **original target step** once at admission. A late batch still owes work
+against that target. Count the late stage and debit outstanding work from later grants. Several batches may share a
+target. Step 3c can publish a sealed, complete batch once, or hold the last same-view picture. On mapping change,
+clear the old picture, stop its pending publication and give obsolete work one named exclusion. Cancellation and
+completion racing for the same batch produce one terminal outcome. Keep all live charges until the last reader or
+device operation retires, including after cancellation or STOP. A failed return keeps its charge. Start the new view
+with a conservative grant that accounts for those charges.
+
+**Proposed presentation owner.** The frame loop declares the output capacity it can actually retire for its active
+CPU or GPU/display route, in slots and full bytes. It publishes free capacity and completion events to the shared
+ledger. Reserve a share of the target picture before admitting its first batch, and charge a shared picture once.
+Transfer that reservation to the sealed output on publication. Return it after the last output user, including a
+pending helper operation or flip, signals completion. A held picture keeps its live storage charged. A full output
+pool constrains future grants while the acquisition thread continues to handle control and returns between ticks.
+
+**Overload (accepted, ADR 0088 decision 12).** Safety, control, cancellation and ownership return always progress.
+Protect enough service for useful analysis and presentation. Allocate discretionary capacity in order to acquisition,
+analysis, remote snapshots and new-content presentation. Preserve accepted acquisitions until commit or named
+exclusion. Reduce future admissions or use bounded source backpressure, counting unarmed opportunities separately
+from excluded acquired records. Coalescing is limited to declared latest-value telemetry and unadmitted presentation
+requests. The size of progress reservations and service margins still needs measurement.
+
+**Proposed bookkeeping cost.** Use fixed-size summaries updated at batch, claim or screen-stage boundaries. For a
+cost model, allow two `u64` values (CPU and elapsed nanoseconds) per priced stage and four per owner (slot and byte
+limits and usage). A step snapshot with step, view and deadline as three `u64` values thus reads
+`24 + 16 * stages + 32 * owners` logical bytes. Publishing that snapshot writes the same payload. For each admitted
+batch allow three `u64` identities, a `u32` record count and two `u64` charges per participating owner (slots and
+bytes), plus the reserved stage costs. Keep this payload until retirement. These are field sizes before alignment,
+not measured memory traffic. Maintain bounded outstanding totals incrementally so a step never scans records or
+copies samples. Reuse stage marks and the step timestamp. The grant adds zero clock reads per record or step.
+A separately timed batch or claim needs at most two marks, each one wall and one thread-CPU read.
+
+**Proposed host tests.** Drive the injected production scheduler and board interface with a manual clock and explicit
+completion events. Each test declares its fixture capacities.
+
+- `whole_path_fits`: make each CPU, elapsed dependency, slot and byte limit bind in turn, including presentation.
+  Assert that the largest fitting legal batch is admitted and an over-budget successor leaves every charge intact.
+- `late_batch_keeps_target`: hold completion across two steps, verify the original target and reduced admission,
+  then release the last chunk and observe one publication. Repeat with a mapping change and delayed output return.
+  Observe one obsolete outcome, no stale picture and no early credit.
+- `full_pools_make_progress`: sustain excess demand with all pools occupied. Inject STOP, cancellation and returns
+  between ticks. Check command completion, retirement and a terminal outcome for each admission. With eligible
+  analysis and a sealed picture waiting, assert a completed analysis result and a new picture within the fixture's
+  declared service bounds while acquisition demand continues. A held picture earns no new presentation credit.
 
 ## Open questions
 
