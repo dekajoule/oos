@@ -147,6 +147,8 @@ impl Ui {
         let before = (s.get)(&self.m, n);
         s.step(&mut self.m, n, d);
         match it {
+            // The renderer reads the grid style directly.
+            Item::GridStyle => return true,
             // the statistics card follows the dock the strip uses; moving the strip does not change what was measured
             // (no `settings_changed`)
             Item::StripDock => {
@@ -284,6 +286,41 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_grid_choice_keeps_measurement_statistics_with_single_armed() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        let source = WaveId::Ch(0);
+        let kinds = [Meas::Vpp, Meas::Vrms];
+        ui.m.meas = kinds.map(|kind| (kind, source)).to_vec();
+        ui.set_stats_shown(true);
+        for _ in 0..4 {
+            ui.step(0.05);
+        }
+        let stats = |ui: &Ui| kinds.map(|kind| ui.meas_remote_stat(kind, source));
+        let before = stats(&ui);
+        for (count, current, min, max, mean, dev) in before {
+            assert!(count >= 2 && [current, min, max, mean, dev].into_iter().all(f64::is_finite), "{before:?}");
+        }
+        ui.m.trig_mode = TrigMode::Single;
+        ui.single_armed = true;
+        let capture = board().want(&ui.m);
+        let mut cv = Canvas::new(W, H);
+        ui.m.grid = Grid::Full;
+        ui.render(&mut cv);
+        let dot = mix(BG, GRID_DOT, ui.m.grid_bright * 255 / 100);
+        assert!(cv.px.contains(&dot), "Full shows dotted division lines");
+
+        ui.select_option(Item::GridStyle, "Light");
+        assert_eq!(ui.value(Item::GridStyle), "Light");
+        assert_eq!(ui.m.grid, Grid::Light);
+        assert_eq!(stats(&ui), before);
+        assert!(ui.single_armed);
+        assert_eq!(ui.m.run, RunState::Run);
+        assert_eq!(board().want(&ui.m), capture);
+        ui.render(&mut cv);
+        assert!(!cv.px.contains(&dot), "Light removes dotted division lines");
+    }
 
     /// The item is in the Display menu, in its Windows page (with the Split density, so the lower pane shows), in the
     /// Horizontal menu, in the Measure settings, in the DVM menu, in the Mask menu, in the LA menu, in the Bus menu, in
