@@ -135,6 +135,7 @@ print(scope.query('*IDN?'))
 | `:CHANnel<n>:COUPling[?]` | `DC\|AC\|GND` (`DC50` only where the board has 50 Ω) |
 | `:CHANnel<n>:BWLimit[?]` | `OFF\|20M\|AUTO` or another filter of the menu |
 | `:CHANnel<n>:PROBe[?]` | attenuation factor |
+| `:CHANnel<n>:CLIPping?` | `1` while the record reaches an end of the converter's range, else `0` (query only) |
 | `:CHANnel<n>:INVert[?]`, `:VERNier[?]` | on/off |
 | `:CHANnel<n>:UNITs[?]` | the channel's unit |
 | `:CHANnel<n>:TCALibrate[?]` | deskew, seconds |

@@ -370,6 +370,49 @@ fn a_clipped_record_leaves_out_what_the_clipping_spoils() {
     }
 }
 
+/// A channel whose record reached an end of its range is clipping (`channel_clipping`): the plot names it and
+/// `:CHANnel<n>:CLIPping?` answers 1; a record inside its range, one with no range (demo) or a channel that is off is not.
+#[test]
+fn a_clipped_record_is_named_and_answered() {
+    let count = 4000;
+    let sine = |lo: f32, hi: f32| -> Vec<f32> {
+        (0..count).map(|k| (0.5 * (k as f32 * std::f32::consts::TAU / 400.0).sin()).clamp(lo, hi)).collect()
+    };
+    let cases = [
+        ("fits", sine(-1.0, 1.0), Some((-1.0, 1.0)), true, false),
+        ("top", sine(-1.0, 0.3), Some((-1.0, 0.3)), true, true),
+        ("bottom", sine(-0.3, 1.0), Some((-0.3, 1.0)), true, true),
+        ("no range", sine(-0.3, 0.3), None, true, false),
+        ("off", sine(-0.3, 0.3), Some((-0.3, 0.3)), false, false),
+    ];
+    let mut scpi = crate::scpi::Scpi::open(0);
+    for (name, values, range, on, want) in cases {
+        let mut ui = native(count);
+        let basic = crate::board::BasicStats::of(&values);
+        let f = Arc::new(crate::board::Frame {
+            seq: 1,
+            dt: 1e-9,
+            pre: count / 2,
+            ch: [values, Vec::new(), Vec::new(), Vec::new()],
+            basic: [basic, Default::default(), Default::default(), Default::default()],
+            range: [range, None, None, None],
+            ..Default::default()
+        });
+        ui.last[0] = Some(crate::wave::to_record(&f, &ui.m, 3600, count as f64 * 1e-9, -(count as f64) * 0.5e-9));
+        ui.measure_last();
+        ui.m.ch[0].on = on;
+        assert_eq!(ui.channel_clipping(0), want, "{name}");
+        assert!(!ui.channel_clipping(1), "{name}: CH2 has no range");
+        let cv = Canvas::new(1024, 600);
+        let answer = scpi.exec_line(&mut ui, &cv, ":CHANnel1:CLIPping?");
+        assert_eq!(String::from_utf8_lossy(&answer).trim(), if want { "1" } else { "0" }, "{name}");
+    }
+    let mut ui = native(count);
+    let cv = Canvas::new(1024, 600);
+    scpi.exec_line(&mut ui, &cv, ":CHANnel1:CLIPping 1");
+    assert!(String::from_utf8_lossy(&scpi.exec_line(&mut ui, &cv, ":SYST:ERR?")).starts_with("-113,"), "a query only");
+}
+
 #[test]
 fn full_record_background_job_uses_the_retained_capture_after_a_far_view() {
     let mut ui = native(600_000);

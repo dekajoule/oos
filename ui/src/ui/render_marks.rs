@@ -532,6 +532,13 @@ impl Ui {
             backed_text(cv, &f.s, self.full_btn().0.x - 16 - f.s.width(src), y, src, DIM);
         }
         let mut x = g.x + 8;
+        // a channel at an end of the range its samples can read: said in red, first on the line
+        let clip: Vec<String> =
+            (0..NCH).filter(|&c| self.channel_clipping(c)).map(|c| format!("CH{}", c + 1)).collect();
+        if !clip.is_empty() {
+            let note = format!("Clipping: {} \u{b7} raise V/div or move the trace", clip.join(" "));
+            x = backed_text(cv, &f.sb, x, y, &note, RED) + 16;
+        }
         if self.m.touch_lock {
             x = backed_text(cv, &f.sb, x, y, "Touch locked \u{b7} tap Menu to unlock", AMBER) + 16;
         }
