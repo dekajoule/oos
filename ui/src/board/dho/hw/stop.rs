@@ -123,7 +123,7 @@ impl StopRun {
         match &armed.retained {
             Some((lb, lp, idx)) if self.replayed != Some(v) => {
                 // charged before the read: refused at the bound, nothing is read or decoded, the record before it
-                // stays and this view is not read for yet: it is asked for again on a later pass, paced as an idle one
+                // stays and this view is not read yet: it is asked for again on a later pass, paced as an idle one
                 let Some(charge) = Kept::reserve() else {
                     clock.sleep_us(20000);
                     return Ok(());
