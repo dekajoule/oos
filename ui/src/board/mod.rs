@@ -402,12 +402,12 @@ pub struct Shared {
     pub rearm: bool,
     /// the latest frame (auto set-up and the replay of the screen look at it)
     pub frame: Frame,
-    /// frames not drawn yet, oldest first (one batch delivers many)
-    pub queue: std::collections::VecDeque<Frame>,
+    /// frames not drawn yet, oldest first (one batch delivers many), each charged while it is queued
+    pub queue: Queue,
     /// STOP: the view the UI shows (time per div, delay); the thread acquires nothing and reads the last record again
-    /// for it when it changes, into `replay` (`hw::stop_window`)
+    /// for it when it changes, into `replay` (`hw::stop_window`), charged until the screen takes it or RUN drops it
     pub stop_view: Option<(f64, f64)>,
-    pub replay: Option<Frame>,
+    pub replay: Option<Kept>,
     /// frames decoded, and those dropped from the queue unseen because the screen fell behind (`:SYSTem:STATe?`)
     pub decoded: u64,
     pub dropped: u64,
@@ -535,6 +535,111 @@ pub const QUEUE_MAX: usize = 256;
 pub const QUEUE_SAMPLES: usize = 32 << 20;
 
 pub type HwShared = Arc<Mutex<Shared>>;
+
+/// A record the board keeps beyond its batch (ADR 0098: a retained input), with its charge in the workers' ledger
+/// (`pipe::retain`): the charge goes back when the record leaves, taken, dropped or left out, whatever the step,
+/// the settings or a STOP did meanwhile.
+pub struct Kept {
+    frame: Frame,
+    held: Option<Box<dyn pipe::Held>>,
+}
+
+impl Kept {
+    /// `frame` kept, charged first; None when the ledger refuses it (the retained records are at their bound).
+    pub fn new(frame: Frame) -> Option<Kept> {
+        match pipe::retain() {
+            pipe::Retain::Charged(held) => Some(Kept { frame, held: Some(held) }),
+            pipe::Retain::Free => Some(Kept { frame, held: None }),
+            pipe::Retain::Refused(_) => None,
+        }
+    }
+
+    /// The record, its charge given back.
+    pub fn into_frame(mut self) -> Frame {
+        std::mem::take(&mut self.frame)
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            held.release();
+        }
+    }
+}
+
+/// The frames for the screen, oldest first, each one `Kept`: a frame is charged before it is queued; when the ledger
+/// refuses, the oldest make room as in a full queue (`pipe::Cause::QueueFull`, `full`), the newest last.
+#[derive(Default)]
+pub struct Queue {
+    items: std::collections::VecDeque<Kept>,
+    /// frames left out because the ledger refused a charge (in the counters under `QueueFull`, not in `dropped`)
+    pub full: u64,
+}
+
+impl Queue {
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Frame> + ExactSizeIterator {
+        self.items.iter().map(|k| &k.frame)
+    }
+    #[cfg(test)]
+    pub fn front(&self) -> Option<&Frame> {
+        self.items.front().map(|k| &k.frame)
+    }
+    pub fn back(&self) -> Option<&Frame> {
+        self.items.back().map(|k| &k.frame)
+    }
+    pub fn pop_front(&mut self) -> Option<Frame> {
+        self.items.pop_front().map(Kept::into_frame)
+    }
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&Frame) -> bool) {
+        self.items.retain(|k| keep(&k.frame));
+    }
+    pub fn drain(&mut self, r: impl std::ops::RangeBounds<usize>) -> impl Iterator<Item = Frame> + '_ {
+        self.items.drain(r).map(Kept::into_frame)
+    }
+
+    /// `f` queued, charged first. Refused, the oldest frame makes room (counted under `QueueFull` but a re-read one)
+    /// and the charge is asked again; with none left, `f` itself is left out.
+    pub fn push_back(&mut self, f: Frame) {
+        loop {
+            let counters = match pipe::retain() {
+                pipe::Retain::Charged(held) => return self.items.push_back(Kept { frame: f, held: Some(held) }),
+                pipe::Retain::Free => return self.items.push_back(Kept { frame: f, held: None }),
+                pipe::Retain::Refused(counters) => counters,
+            };
+            let gone = self.items.pop_front();
+            if !gone.as_ref().map_or(f.reread, |k| k.frame.reread) {
+                self.full += 1;
+                counters.exclude(pipe::Cause::QueueFull, 1);
+            }
+            if gone.is_none() {
+                return;
+            }
+        }
+    }
+}
+
+impl Extend<Frame> for Queue {
+    fn extend<I: IntoIterator<Item = Frame>>(&mut self, frames: I) {
+        frames.into_iter().for_each(|f| self.push_back(f));
+    }
+}
+
+impl std::ops::Index<usize> for Queue {
+    type Output = Frame;
+    fn index(&self, i: usize) -> &Frame {
+        &self.items[i].frame
+    }
+}
 
 impl Shared {
     /// The queued frames in flight (`pipe::InFlight::queue`): all but the re-read ones, never an acquisition.

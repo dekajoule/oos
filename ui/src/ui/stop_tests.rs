@@ -170,7 +170,7 @@ fn stop_measures_the_final_raw_frame_while_the_views_are_drawn_from_pairs() {
     // the view of the STOP read again as pairs: drawn, while the raw frame stays the record measured
     steps(&mut ui, 1);
     assert!(shared.lock().unwrap().stop_view.is_some(), "the UI asks for the view read again");
-    shared.lock().unwrap().replay = Some(view(3, true, pairs.clone()));
+    shared.lock().unwrap().replay = crate::board::Kept::new(view(3, true, pairs.clone()));
     steps(&mut ui, 2);
     check(&ui, "the view read as pairs");
     assert_eq!(ui.results.rows[0].n, counted, "the view counted in the statistics");
@@ -190,7 +190,7 @@ fn stop_measures_the_final_raw_frame_while_the_views_are_drawn_from_pairs() {
     for d in [-1, 1] {
         ui.adjust(Item::HScale, d);
         steps(&mut ui, 1);
-        shared.lock().unwrap().replay = Some(view(4, true, pairs.clone()));
+        shared.lock().unwrap().replay = crate::board::Kept::new(view(4, true, pairs.clone()));
         steps(&mut ui, 2);
         check(&ui, "a new view read as pairs");
         assert!(ui.results.rows.iter().all(|s| s.n == 0), "the record of the STOP counted for the view");
@@ -200,7 +200,7 @@ fn stop_measures_the_final_raw_frame_while_the_views_are_drawn_from_pairs() {
     // far zoomed in the thread reads every sample of the view: that window is the record measured, as before
     ui.m.tscale = tscales().iter().position(|&t| (t as f64 - 10e-6).abs() < 1e-11).unwrap();
     steps(&mut ui, 1);
-    shared.lock().unwrap().replay = Some(view(5, false, vec![3.0; n]));
+    shared.lock().unwrap().replay = crate::board::Kept::new(view(5, false, vec![3.0; n]));
     steps(&mut ui, 2);
     assert_eq!(measured(&ui), Some(5));
     assert_eq!(drawn(&ui), None, "the raw window is drawn as the record shown");
@@ -217,7 +217,7 @@ fn stop_measures_the_final_raw_frame_while_the_views_are_drawn_from_pairs() {
     // zoomed out again: pairs, measured from the raw frame of the STOP again
     ui.m.tscale = tscales().iter().position(|&t| (t as f64 - 1e-3).abs() < 1e-9).unwrap();
     steps(&mut ui, 1);
-    shared.lock().unwrap().replay = Some(view(6, true, pairs.clone()));
+    shared.lock().unwrap().replay = crate::board::Kept::new(view(6, true, pairs.clone()));
     steps(&mut ui, 2);
     assert_eq!((measured(&ui), drawn(&ui)), (Some(2), Some((6, true))));
     check(&ui, "pairs after the raw window");

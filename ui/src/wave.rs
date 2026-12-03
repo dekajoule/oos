@@ -681,7 +681,7 @@ impl Source {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             g.stop_view = view;
-            return g.replay.take().filter(|_| view.is_some());
+            return g.replay.take().filter(|_| view.is_some()).map(crate::board::Kept::into_frame);
         }
         None
     }
@@ -696,7 +696,7 @@ impl Source {
     /// Hardware source: frames decoded and frames dropped unseen so far (`board::Shared`).
     pub fn hw_frames(&self) -> Option<(u64, u64)> {
         match self {
-            Source::Hw { shared, .. } => shared.lock().ok().map(|g| (g.decoded, g.dropped)),
+            Source::Hw { shared, .. } => shared.lock().ok().map(|g| (g.decoded, g.dropped + g.queue.full)),
             _ => None,
         }
     }

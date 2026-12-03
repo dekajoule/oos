@@ -19,7 +19,9 @@
 //! workers measure what a frame costs them and grant the acquisition thread as many frames as they draw in about one
 //! picture (`grant`); it arms no more and waits while they still hold the buffers it needs (`lent`, ADR 0081). The
 //! buffers are charged in the one ledger (`ledger`, ADR 0098) while the workers read them and until the board takes
-//! them back, and a START waits until it proves none is still with a reader (`teardown`). Where
+//! them back, and a START waits until it proves none is still with a reader (`teardown`). The same ledger charges the
+//! drawers' sets until the screen merges or leaves them, the Average's runs until it takes them (`Mail`), and the
+//! records the board keeps for the screen (`Workers::retain`), each within its own bound. Where
 //! the workers do not take a batch (no view: the fast path does not apply, or the software Average starts over;
 //! batches of one frame; the hardware average) the acquisition thread queues its frames for the frame loop. The other
 //! sources (demo, replay, live, SIM) have no batches and no workers.
@@ -41,7 +43,7 @@ use std::time::Instant;
 
 pub mod ledger;
 mod refine;
-use ledger::{Home, Ledger, Owner};
+use ledger::{Charge, Home, Ledger, Owner};
 pub use refine::refine_edge;
 #[cfg(test)]
 use refine::WIDE;
@@ -202,6 +204,11 @@ pub fn draw_frame_codes(
 /// The buffer while the drawers have it, charged to `Owner::Samples` (`Pipe::lent`): back to the acquisition thread's
 /// pool when the last share is drawn, and charged to `Owner::Transport` there until the thread takes it.
 type Lease = ledger::Lent<Box<dyn RawBatch>>;
+
+/// Records the board may keep at once (`Owner::Retained`, `board::Kept`): the queue to the screen at its bound
+/// (`board::QUEUE_MAX`), a batch of at most as many frames as the screen takes (`Shared::take`, at most one more)
+/// queued before its oldest make room, and the record of a STOP (`Shared::replay`).
+const RETAINED: usize = 2 * crate::board::QUEUE_MAX + 2;
 
 /// Read-out buffers the tests' batches may hold at once (`Pipe::feed_codes`): more than any test holds.
 #[cfg(test)]
@@ -371,13 +378,22 @@ struct Acc {
     off: (f64, f64),
     /// when the oldest batch of the frames was fed (`Batch::fed`)
     oldest: Option<Instant>,
+    /// its charge to `Owner::Contribution` while it is a set drawn into (`take_set`) and not merged, folded or left
+    /// out yet; None for maps kept for reuse
+    charge: Option<Charge>,
 }
 
 impl Acc {
     fn new(gen: u64, ((w, h), (zw, zh)): Dims) -> Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
-        let (used, folds) = ([false; NCH], Vec::new());
-        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges: [0; 4], off: (0.0, 0.0), oldest: None }
+        let (used, folds, edges, off) = ([false; NCH], Vec::new(), [0; 4], (0.0, 0.0));
+        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, charge: None }
+    }
+    /// Its frames have left it (merged, folded into another set, left out): its charge goes back.
+    fn release(&mut self) {
+        if let Some(c) = self.charge.take() {
+            c.release();
+        }
     }
     fn dims(&self) -> Dims {
         ((self.ph.w, self.ph.h), (self.phz.w, self.phz.h))
@@ -425,7 +441,8 @@ fn oldest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 /// screen, after its first batch since a merge, folded into `full` (`publish`); after its other batches it parks the
 /// set and draws on into it with the next one (`hand`). So the sets are folded a few times a screen, not once a batch
 /// and drawer, and `full` is whole long before the UI takes it. Held only to move a set in or out, never while maps
-/// are added: the UI never waits for the drawers.
+/// are added: the UI never waits for the drawers. Each set with frames the screen has not taken is charged in the ledger
+/// (`Owner::Contribution`, `ledger`), and so are the Average's runs while there are any (one charge for all of them).
 #[derive(Default)]
 struct Mail {
     full: Option<Acc>,
@@ -436,6 +453,10 @@ struct Mail {
     epoch: u64,
     /// the software Average's runs of frames, folded by the drawers (`average::Run`), for the UI
     avg: Vec<average::Run>,
+    /// the charge of `avg` while it holds runs
+    runs: Option<Charge>,
+    /// the pipe's ledger, which charges the sets and the runs
+    ledger: Arc<Ledger>,
     /// sets folded into another (`publish`)
     #[cfg(test)]
     folds: u64,
@@ -451,10 +472,38 @@ impl Mail {
         m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn keep(&mut self, a: Acc) {
+    /// Contributions at most (`Owner::Contribution`) with `slots` drawers: each drawer's own set (drawn into or parked)
+    /// and one it folds into it (`publish`), the set for the screen and the one the screen merges, and the runs.
+    fn bound(slots: usize) -> usize {
+        2 * slots + 3
+    }
+
+    /// `a`'s frames have left it: its charge goes back, its maps are kept for reuse.
+    fn keep(&mut self, mut a: Acc) {
+        a.release();
         if self.spare.len() < Self::SPARES {
             self.spare.push(a);
         }
+    }
+
+    /// `run` for the UI, the runs charged with the first; false (`run` dropped) when the ledger refuses that charge.
+    fn put_run(&mut self, run: average::Run) -> bool {
+        if self.runs.is_none() {
+            self.runs = self.ledger.charge(Owner::Contribution);
+        }
+        let kept = self.runs.is_some();
+        if kept {
+            self.avg.push(run);
+        }
+        kept
+    }
+
+    /// The runs, their charge given back.
+    fn take_runs(&mut self) -> Vec<average::Run> {
+        if let Some(c) = self.runs.take() {
+            c.release();
+        }
+        std::mem::take(&mut self.avg)
     }
 }
 
@@ -513,8 +562,12 @@ impl Pipe {
     /// A pipe with `n` workers counting into `counters`; `little`: the workers go to the little cores.
     pub fn start(n: usize, little: bool, counters: &'static Counters) -> Pipe {
         let view: Arc<Mutex<ViewState>> = Default::default();
+        let ledger = Ledger::new();
+        ledger.declare(Owner::Retained, RETAINED);
+        ledger.declare(Owner::Contribution, Mail::bound(n + 1));
         // a slot for each worker and, last, the helper's
-        let mail = Arc::new(Mutex::new(Mail { parked: (0..=n).map(|_| None).collect(), ..Default::default() }));
+        let parked = (0..=n).map(|_| None).collect();
+        let mail = Arc::new(Mutex::new(Mail { parked, ledger: ledger.clone(), ..Default::default() }));
         let mut workers = Vec::new();
         let cost: Arc<Mutex<Cost>> = Default::default();
         for k in 0..n {
@@ -541,7 +594,7 @@ impl Pipe {
             open: Default::default(),
             live: Default::default(),
             cost,
-            pool: Home::new(Ledger::new()),
+            pool: Home::new(ledger),
         }
     }
 
@@ -724,10 +777,12 @@ impl Pipe {
                     self.help_done(h);
                 }
                 if h.acc.is_none() {
-                    h.acc = Some(take_set(&self.mail, self.helper, &mut h.spare, &v, self.counters));
+                    h.acc = take_set(&self.mail, self.helper, &mut h.spare, &v, self.counters);
                 }
-                let a = h.acc.as_mut().expect("helper maps");
-                draw_range(&b, &lease, r, &v, a, &mut h.f, self.counters);
+                match h.acc.as_mut() {
+                    Some(a) => draw_range(&b, &lease, r, &v, a, &mut h.f, self.counters),
+                    None => self.counters.exclude_from(&self.counters.drawing, Cause::NoBuffer, r.len() as u64),
+                }
             }
         }
         true
@@ -744,7 +799,7 @@ impl Pipe {
     /// first; those of an earlier view (another time base, channel, trigger or count) are dropped and counted.
     pub fn take_average(&self) -> Vec<average::Run> {
         let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
-        let mut runs = std::mem::take(&mut Mail::lock(&self.mail).avg);
+        let mut runs = Mail::lock(&self.mail).take_runs();
         let old: u64 = runs.iter().filter(|r| Some(r.gen) != gen).map(|r| r.frames as u64).sum();
         let c = self.counters;
         c.exclude_from(&c.drawing, Cause::ObsoleteView, old);
@@ -765,7 +820,7 @@ impl Pipe {
             gone.extend(mb.full.take());
             gone.extend(mb.parked.iter_mut().filter_map(Option::take));
         }
-        let folded: u64 = if runs { std::mem::take(&mut mb.avg).iter().map(|r| r.frames as u64).sum() } else { 0 };
+        let folded: u64 = if runs { mb.take_runs().iter().map(|r| r.frames as u64).sum() } else { 0 };
         let n = folded + gone.iter().map(|a| a.frames).sum::<u64>();
         gone.into_iter().for_each(|a| mb.keep(a));
         self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, n);
@@ -859,20 +914,22 @@ fn fresh_acc(spare: Option<Acc>, v: &View) -> Acc {
 }
 
 /// Maps for drawer `id` to draw into with view `v`: its parked set when that was drawn with `v`, else empty ones
-/// (from `spare` or the mailbox's). A parked set of an older mapping is dropped (the UI would drop it).
-fn take_set(mail: &Mutex<Mail>, id: usize, spare: &mut Option<Acc>, v: &View, counters: &Counters) -> Acc {
+/// (from `spare` or the mailbox's), charged as a contribution first; None when the ledger refuses that charge. A
+/// parked set of an older mapping is dropped (the UI would drop it).
+fn take_set(mail: &Mutex<Mail>, id: usize, spare: &mut Option<Acc>, v: &View, counters: &Counters) -> Option<Acc> {
     let mut mb = Mail::lock(mail);
     match mb.parked[id].take() {
-        Some(a) if a.gen == v.gen && a.dims() == v.dims() => return a,
+        Some(a) if a.gen == v.gen && a.dims() == v.dims() => return Some(a),
         Some(old) => {
             counters.exclude_from(&counters.drawing, Cause::ObsoleteView, old.frames);
             mb.keep(old);
         }
         None => {}
     }
+    let charge = mb.ledger.charge(Owner::Contribution)?;
     let s = spare.take().or_else(|| mb.spare.pop());
     drop(mb);
-    fresh_acc(s, v)
+    Some(Acc { charge: Some(charge), ..fresh_acc(s, v) })
 }
 
 /// Drawer `id` after a batch, with the maps it drew into (`a`; None: it drew nothing, then its parked set is meant):
@@ -882,7 +939,10 @@ fn hand(mail: &Mutex<Mail>, id: usize, seen: &mut Option<u64>, a: Option<Acc>, c
     let a = {
         let mut mb = Mail::lock(mail);
         let a = match a {
-            Some(a) if a.frames == 0 => return Some(a),
+            Some(mut a) if a.frames == 0 => {
+                a.release();
+                return Some(a);
+            }
             Some(a) => a,
             None => match mb.parked[id].take() {
                 Some(p) if *seen != Some(mb.epoch) => p,
@@ -981,7 +1041,7 @@ fn publish(mail: &Mutex<Mail>, mut a: Acc, counters: &Counters) -> Option<Acc> {
     // the maps of the last set folded in (returned for the next drawing), and one more kept at the next look
     let (mut free, mut extra): (Option<Acc>, Option<Acc>) = (None, None);
     loop {
-        let other = {
+        let mut other = {
             let mut mb = Mail::lock(mail);
             if let Some(x) = extra.take() {
                 mb.keep(x);
@@ -1009,6 +1069,8 @@ fn publish(mail: &Mutex<Mail>, mut a: Acc, counters: &Counters) -> Option<Acc> {
             }
         };
         a.add(&other);
+        // its frames are in `a` now: one contribution less
+        other.release();
         extra = free.replace(other);
     }
 }
@@ -1035,8 +1097,12 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
             let (t, mut drawn) = (std::time::Instant::now(), 0);
             while let Some((r, lease)) = b.claim(AVG_CLAIM) {
                 drawn += r.len();
-                let run = average_range(&b, &lease, r, &v, &mut f);
-                Mail::lock(mail).avg.extend(run);
+                if let Some(run) = average_range(&b, &lease, r, &v, &mut f) {
+                    let n = run.frames as u64;
+                    if !Mail::lock(mail).put_run(run) {
+                        b.counters.exclude_from(&b.counters.drawing, Cause::NoBuffer, n);
+                    }
+                }
             }
             if drawn > 0 {
                 lock(cost).note(v.gen, drawn, t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
@@ -1046,7 +1112,14 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
         // the maps only when there is something to draw: the others took every frame already
         let (mut a, t, mut drawn) = (None, std::time::Instant::now(), 0);
         while let Some((r, lease)) = b.claim(CLAIM) {
-            let a = a.get_or_insert_with(|| take_set(mail, id, &mut spare, &v, b.counters));
+            if a.is_none() {
+                a = take_set(mail, id, &mut spare, &v, b.counters);
+            }
+            let Some(a) = a.as_mut() else {
+                // no set the ledger admits: the frames are left out for want of one
+                b.counters.exclude_from(&b.counters.drawing, Cause::NoBuffer, r.len() as u64);
+                continue;
+            };
             drawn += r.len();
             draw_range(&b, &lease, r, &v, a, &mut f, b.counters);
         }
@@ -1196,6 +1269,13 @@ impl crate::board::pipe::Workers for Pipe {
     }
     fn teardown(&self) -> Result<(), usize> {
         Pipe::teardown(self)
+    }
+    fn retain(&self) -> crate::board::pipe::Retain {
+        use crate::board::pipe::Retain;
+        match self.pool.ledger().charge(Owner::Retained) {
+            Some(c) => Retain::Charged(Box::new(c)),
+            None => Retain::Refused(self.counters),
+        }
     }
     fn take_buffer(&self) -> Option<Box<dyn Any + Send>> {
         Pipe::take_buffer(self)

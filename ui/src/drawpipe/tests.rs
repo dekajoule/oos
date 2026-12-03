@@ -1568,7 +1568,7 @@ fn a_full_pool_refuses_a_further_charge() {
     let (a, b) = (home.lend(1).expect("room"), home.lend(2).expect("room"));
     assert_eq!(home.lend(3).err(), Some(3), "a third buffer for the readers");
     assert_eq!((l.charged(Owner::Samples), l.refused(Owner::Samples)), (2, 1));
-    // the owners not wired yet admit nothing
+    // owners this ledger declared no bound for admit nothing
     assert!(l.charge(Owner::Retained).is_none() && l.charge(Owner::Presentation).is_none());
     drop(a);
     assert_eq!(home.take(), Some(1));
@@ -1695,4 +1695,157 @@ fn the_pipe_charges_its_buffers_against_the_boards_pool() {
     assert_eq!((workers.lent(), workers.teardown()), (0, Ok(())));
     assert!(workers.take_buffer().is_some() && workers.take_buffer().is_some() && workers.take_buffer().is_none());
     assert_eq!(pipe.pool.ledger().charged(Owner::Transport), 0);
+}
+
+/// A pipe of its own, no worker thread (the helper, or `work` on the test's thread, draws), whose ledger charges what
+/// this thread keeps for the screen while the guard lives (`board::pipe::stand_in`).
+fn retaining(c: &'static Counters) -> (&'static Pipe, crate::board::pipe::StandIn) {
+    let pipe: &'static Pipe = Box::leak(Box::new(Pipe::start(0, false, c)));
+    (pipe, crate::board::pipe::stand_in(pipe))
+}
+
+// Break it catches: a frame queued for the screen or a STOP's record without a charge, or its charge given back before
+// it leaves: across a settings change, until the screen takes it, leaves it out or the state goes.
+#[test]
+fn retained_frames_stay_charged_across_a_settings_change_until_taken_or_left_out() {
+    use crate::board::Kept;
+    let c = fresh();
+    let (pipe, _w) = retaining(c);
+    let l = pipe.pool.ledger();
+    let frame = |seq, stamp| Frame { seq, stamp, ..Default::default() };
+    let mut g = crate::board::Shared { stamp: 1, ..Default::default() };
+    g.queue.extend((1..=4).map(|k| frame(k, 1)));
+    // a settings change (`Source::hw_hold`): the frames queued before it are stale, still held and still charged
+    g.stamp = 2;
+    g.queue.push_back(frame(5, 2));
+    g.replay = Kept::new(frame(6, 2));
+    assert_eq!(l.charged(Owner::Retained), 6);
+    // the screen takes the current frame, the stale ones before it left out: each charge back as its frame leaves
+    let f = g.pop_current(2, c).expect("the current frame");
+    assert_eq!((f.seq, l.charged(Owner::Retained), c.by_cause().0[Cause::ObsoleteView as usize]), (5, 1, 4));
+    assert_eq!(g.replay.take().map(|k| k.into_frame().seq), Some(6), "the STOP's record taken (`hw_stop`)");
+    assert_eq!(l.charged(Owner::Retained), 0);
+    // taken by the screen's step (`drain_queue`), left out at RUN (`discard_queue`), dropped with the state
+    g.queue.extend((7..=10).map(|k| frame(k, 2)));
+    g.replay = Kept::new(frame(11, 2));
+    assert_eq!((g.queue.drain(..2).count(), l.charged(Owner::Retained)), (2, 3));
+    g.queue.retain(|f| f.seq != 9);
+    assert_eq!(l.charged(Owner::Retained), 2);
+    g.discard_queue(Cause::ObsoleteView, c);
+    assert_eq!(l.charged(Owner::Retained), 1);
+    // retained records hold no START: the screen keeps them on purpose, and the next run cannot overwrite them
+    assert_eq!(pipe.teardown(), Ok(()));
+    drop(g);
+    assert_eq!((l.charged(Owner::Retained), l.failed(), l.refused(Owner::Retained)), (0, 0, 0));
+}
+
+// Break it catches: a record kept beyond the bound of the retained records, or one left out without a count: the
+// oldest make room as in a full queue, under `QueueFull`, a re-read one uncounted (ADR 0088 decision 7).
+#[test]
+fn a_full_retained_bound_refuses_and_counts_queue_full() {
+    let c = fresh();
+    let (pipe, _w) = retaining(c);
+    let l = pipe.pool.ledger();
+    assert_eq!(l.bound(Owner::Retained), 2 * crate::board::QUEUE_MAX + 2, "the queue's bound, a batch and a STOP");
+    l.declare(Owner::Retained, 3);
+    let frame = |seq, reread| Frame { seq, reread, ..Default::default() };
+    let full = || c.by_cause().0[Cause::QueueFull as usize];
+    let mut g = crate::board::Shared::default();
+    g.queue.extend([frame(1, true), frame(2, false), frame(3, false), frame(4, false), frame(5, false)]);
+    assert_eq!(g.queue.iter().map(|f| f.seq).collect::<Vec<_>>(), [3, 4, 5]);
+    assert_eq!((full(), g.queue.full, l.charged(Owner::Retained), l.refused(Owner::Retained)), (1, 1, 3, 2));
+    // a STOP's record finds no room: not kept, and not counted (no acquisition of its own)
+    assert!(crate::board::Kept::new(frame(6, true)).is_none());
+    // a queue with none of its own to give: the frame itself is left out
+    let mut other = crate::board::Queue::default();
+    other.push_back(frame(7, false));
+    assert!(other.is_empty());
+    assert_eq!((full(), other.full, l.refused(Owner::Retained)), (2, 1, 4));
+    assert_eq!(c.by_cause().1, 2, "no other cause");
+    drop(g);
+    assert_eq!(l.charged(Owner::Retained), 0);
+}
+
+// Break it catches: a drawn set or the Average's runs uncharged while the screen has not taken them, or still charged
+// once merged, taken, or left out at a switch of the screen's mode; a set the ledger refuses drawn anyway.
+#[test]
+fn contributions_are_charged_until_merged_taken_or_left_out() {
+    let (bytes, fb, s, p) = batch(6, 1408, false);
+    let c = fresh();
+    let pipe = Pipe::start(0, false, c);
+    let l = pipe.pool.ledger().clone();
+    assert_eq!(l.bound(Owner::Contribution), 2 + 3, "the helper's slot");
+    let charged = || l.charged(Owner::Contribution);
+    let mut m = model(1e-7, false, false);
+    let feed = || pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 0, 6, 0, dec(&s, &p), None);
+    // the helper draws a batch: its set charged while it draws, then in the mailbox for the screen
+    let help = |hp: &mut Helper| {
+        let b = feed();
+        while pipe.help(hp) {}
+        drop(b);
+    };
+    let mut hp = Helper::default();
+    pipe.set_view(Some(&m), 970, 448);
+    help(&mut hp);
+    assert_eq!(charged(), 1);
+    // contributions hold no START: they are the drawers' maps, not the source's storage
+    assert_eq!(pipe.teardown(), Ok(()));
+    let mut ph = Phosphor::new(970, 448);
+    assert_eq!(pipe.merge(&mut ph, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0)).frames, 6);
+    assert_eq!(charged(), 0, "released at the merge");
+    help(&mut hp);
+    assert_eq!(charged(), 1);
+    // the screen leaves the fast path (`Ui::step_live`): the set left out, its charge back
+    pipe.discard(true, true);
+    assert_eq!((charged(), c.by_cause().0[Cause::ObsoleteView as usize]), (0, 6));
+    // the Average: a worker (`work`, slot 1, on this thread) folds runs, one charge for all of them
+    Mail::lock(&pipe.mail).parked.push(None);
+    m.acq = AcqMode::Average;
+    pipe.set_view(Some(&m), 970, 448);
+    let work_on = || {
+        let (tx, rx) = sync_channel(1);
+        tx.send(feed()).unwrap();
+        drop(tx);
+        work(1, rx, &pipe.view, &pipe.mail, &pipe.cost);
+    };
+    work_on();
+    work_on();
+    assert_eq!((Mail::lock(&pipe.mail).avg.is_empty(), charged()), (false, 1));
+    assert_eq!(pipe.take_average().iter().map(|r| r.frames).sum::<usize>(), 12);
+    assert_eq!(charged(), 0, "released as the screen takes them");
+    work_on();
+    // Average -> Normal: the runs left out
+    pipe.discard(false, true);
+    assert_eq!((charged(), c.by_cause().0[Cause::ObsoleteView as usize]), (0, 12));
+    // no contribution admitted: the frames left out for want of a set, nothing drawn or kept
+    l.declare(Owner::Contribution, 0);
+    work_on();
+    m.acq = AcqMode::Normal;
+    pipe.set_view(Some(&m), 970, 448);
+    help(&mut hp);
+    assert_eq!((charged(), c.by_cause().0[Cause::NoBuffer as usize], pending(&pipe)), (0, 12, false));
+    assert!(Mail::lock(&pipe.mail).avg.is_empty());
+    assert_eq!(l.failed(), 0);
+}
+
+// Break it catches: a START held by records the screen keeps or maps not merged yet, or let through while a buffer of
+// the stopped run is still with a reader; a failed release of either kind stays charged and visible.
+#[test]
+fn teardown_waits_for_the_readers_and_reports_every_charge() {
+    let l = Ledger::new();
+    for o in Owner::ALL {
+        l.declare(o, 2);
+    }
+    let (kept, drawn) = (l.charge(Owner::Retained).expect("room"), l.charge(Owner::Contribution).expect("room"));
+    assert_eq!(l.teardown(), Ok(()));
+    let read = l.charge(Owner::Samples).expect("room");
+    assert_eq!(l.teardown(), Err((Owner::Samples, 1)));
+    read.release();
+    assert_eq!(l.teardown(), Ok(()));
+    // a set dropped by a drawer that never gave it back: charged and counted failed, the bound one smaller
+    drop(drawn);
+    assert_eq!((l.charged(Owner::Contribution), l.failed(), l.teardown()), (1, 1, Ok(())));
+    kept.release();
+    assert_eq!(Owner::ALL.map(|o| l.charged(o)), [0, 0, 0, 1, 0]);
+    assert!(Owner::ALL.iter().all(|o| o.blocks_start() == (*o == Owner::Samples)));
 }
