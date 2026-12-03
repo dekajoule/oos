@@ -14,6 +14,9 @@ use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::hz;
 use oos_hal::dho::seq::{self, Settings};
 
+/// The start of the line a RUN or SINGLE after a STOP logs while it waits for the stopped run (`StopRun::gate`).
+pub(super) const WAITS: &str = "RUN waits for the stopped run";
+
 /// The view last read for, and whether arming is paused for a STOP (`Shared::hold`). The retained ring slot
 /// belongs to `Armed`, so every disarm can invalidate it.
 #[derive(Default)]
@@ -26,15 +29,16 @@ pub(super) struct StopRun {
 
 impl StopRun {
     /// RUN or SINGLE after a STOP (`paused`), in every mode: Ok when `teardown` proves the stopped run torn down (no
-    /// read-out buffer of it still with a reader, `Workers::teardown`, ADR 0098). Else it waits; the first wait after
-    /// a STOP returns its status line.
-    pub(super) fn gate(&mut self, teardown: Result<(), usize>) -> Result<(), Option<String>> {
+    /// read-out buffer of it still with a reader, `Workers::teardown`, ADR 0098), with whether a wait was logged
+    /// before. Else it waits; the first wait after a STOP returns its line for the log.
+    pub(super) fn gate(&mut self, teardown: Result<(), usize>) -> Result<bool, Option<String>> {
         let n = match teardown {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(std::mem::take(&mut self.reported)),
             Err(n) => n,
         };
         let first = !std::mem::replace(&mut self.reported, true);
-        Err(first.then(|| format!("RUN waits for the stopped run: {} read-out buffers still in use", n)))
+        let s = if n == 1 { "" } else { "s" };
+        Err(first.then(|| format!("{}: {} read-out buffer{} still in use", WAITS, n, s)))
     }
 
     /// STOP (again) while arming is paused: a RUN or SINGLE after it reports its own wait.

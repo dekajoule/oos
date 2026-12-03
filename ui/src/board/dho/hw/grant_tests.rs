@@ -180,9 +180,9 @@ fn settings_changes_replace_the_armed_batch_and_its_grant_cap() {
     let caps = r.workers.caps.lock().unwrap();
     assert!(caps.last().unwrap() < &caps[0], "new settings supply the new uncapped plan");
 }
-
+/// The line logged while a RUN waits for one buffer of the stopped run.
 /// The status line of a RUN that waits for one buffer of the stopped run.
-const WAITS: &str = "RUN waits for the stopped run: 1 read-out buffers still in use";
+const WAITS: &str = "RUN waits for the stopped run: 1 read-out buffer still in use";
 
 impl Run {
     /// A batch whose buffer a delayed reader keeps, then STOP, then RUN (in roll with `roll`): the first pass of the
@@ -241,7 +241,7 @@ fn run_after_stop_waits_until_every_buffer_is_released() {
         } else {
             held.into_iter().for_each(Charge::release);
             r.pass(5, 5);
-            assert!(!r.l.stop.paused && r.l.n > read);
+            assert!(!r.l.stop.paused && r.l.n > read && lock(&r.l.out).status.is_empty(), "started, the line cleared");
         }
     }
 }

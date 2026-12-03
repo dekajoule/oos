@@ -1,5 +1,5 @@
 Changed:
 
-- RUN or SINGLE right after STOP waits until the batch the scope was still drawing at the STOP is drawn, so a buffer
-  still in use is never read into again; the status line says "RUN waits for the stopped run" while it does. After
-  a normal STOP nothing changes.
+- RUN or SINGLE right after STOP starts only once the batch still being drawn at the STOP is drawn, so a buffer still
+  in use is never read into again; it is checked every 250 µs. While it waits, oos-ui logs "RUN waits for the stopped
+  run" on stderr once per STOP. After a normal STOP nothing changes.

@@ -444,7 +444,7 @@ impl<P: port::Port> Loop<P> {
             return;
         }
         // RUN or SINGLE after a STOP, in every mode: not before the stopped run is proven torn down (ADR 0098)
-        if !self.start_gate(hold) {
+        if !self.start_gate(hold, &req.asked, stamp) {
             return;
         }
         let stop_view = lock(&self.out).stop_view;
@@ -625,22 +625,32 @@ impl<P: port::Port> Loop<P> {
 
     /// RUN or SINGLE after a STOP (`stop.paused`, not `hold`): true when the workers prove that no read-out buffer of
     /// the stopped run is still with a reader (`Workers::teardown`). Else the thread waits for them as before a batch
-    /// (`plan::wait_for_workers`: at most `ADMIT_WAIT_US`, drawing their frames meanwhile, cut by another STOP); false
-    /// when they still could not: nothing is armed this pass, and the first such pass of a STOP reports it. True while
-    /// not paused, and in STOP, which makes the next RUN report its own wait.
-    fn start_gate(&mut self, hold: bool) -> bool {
+    /// (`plan::wait_for_workers`: a look every 250 us, drawing their frames meanwhile, at most `ADMIT_WAIT_US` = 200 ms
+    /// a pass), cut at once by what cuts a batch's wait (`cut_wait`: new settings, another STOP, a view read in STOP);
+    /// false when they still could not: nothing is armed this pass, and the first such pass of a STOP logs it. True
+    /// while not paused, and in STOP, after which the next RUN logs its own wait.
+    fn start_gate(&mut self, hold: bool, asked: &(Option<Settings>, Slow), stamp: u64) -> bool {
         if hold && self.stop.paused {
             self.stop.held();
         }
-        if hold || !self.stop.paused {
-            return true;
+        let Some(x) = crate::board::pipe::workers().filter(|_| self.stop.paused && !hold) else { return true };
+        if x.teardown().is_err() {
+            let (out, helper, held) = (&self.out, &mut self.batch.helper, std::cell::Cell::new(0));
+            let cut = || cut_wait(out, asked, stamp, 0, &held, false);
+            plan::wait_for_workers(&mut self.clock, || x.teardown().is_ok(), || x.help(helper), cut);
+            x.help_done(&mut self.batch.helper);
         }
-        let Some(x) = crate::board::pipe::workers().filter(|x| x.teardown().is_err()) else { return true };
-        let (out, helper) = (&self.out, &mut self.batch.helper);
-        plan::wait_for_workers(&mut self.clock, || x.teardown().is_ok(), || x.help(helper), || lock(out).hold);
-        x.help_done(&mut self.batch.helper);
         match self.stop.gate(x.teardown()) {
-            Ok(()) => true,
+            Ok(waited) => {
+                // the line of the wait is over (`Shared::status`; on stderr it stays as it was)
+                if waited {
+                    let mut g = lock(&self.out);
+                    if g.status.starts_with(stop::WAITS) {
+                        g.status.clear();
+                    }
+                }
+                true
+            }
             Err(line) => {
                 if let Some(line) = line {
                     report(&self.out, line);

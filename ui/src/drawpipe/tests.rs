@@ -1597,24 +1597,27 @@ fn a_delayed_reader_keeps_its_buffer_charged_until_the_last_one_is_done() {
 }
 
 // Break it catches (review of the first version): the buffer could be taken from the pool while its readers' charge
-// was still held, so a batch fed right after found the readers' bound full and was dropped as NoBuffer. The hand-over
-// and `take` share one lock: while the test holds it, the last reader's drop cannot release anything.
+// was still counted, so a batch fed right then found the readers' bound full and was dropped as NoBuffer. A step
+// injected where the returned buffer has just become takeable (`Home::on_back`) finds its readers' charge gone; it fails
+// when the release follows the buffer into the pool.
 #[test]
-fn a_buffer_is_never_taken_while_its_readers_charge_is_held() {
+fn a_returned_buffer_is_takeable_only_after_its_readers_charge_is_released() {
     let home = pool_of_three();
-    let l = home.ledger().clone();
+    let seen: Arc<Mutex<Vec<(usize, usize)>>> = Arc::default();
+    let s = seen.clone();
+    let step = move |l: &Ledger| lock(&s).push((l.charged(Owner::Samples), l.charged(Owner::Transport)));
+    assert!(home.on_back.set(Box::new(step)).is_ok());
+    // copied out before an assertion: a failing one must not leave the lock poisoned for the step
+    let seen = move || lock(&seen).clone();
     let (a, b) = (home.lend(1).expect("room"), home.lend(2).expect("room"));
-    let gate = home.hold();
-    let reader = std::thread::spawn(move || drop(a));
-    assert_eq!((l.charged(Owner::Samples), l.charged(Owner::Transport), gate.len()), (2, 0, 0));
-    drop(gate);
-    reader.join().expect("the reader");
-    // once it can be taken its readers' charge is gone: the next batch is admitted while `b` is still read
-    assert_eq!((l.charged(Owner::Samples), l.charged(Owner::Transport)), (1, 1));
+    drop(a);
+    // takeable: only `b` is still charged to the readers, the returned one to the pool
+    assert_eq!(seen(), [(1, 1)]);
     assert_eq!(home.take(), Some(1));
-    let next = home.lend(1).expect("the pool has room for the next batch");
+    let next = home.lend(1).expect("the pool has room for the next batch while `b` is still read");
     drop((b, next));
-    assert_eq!(l.teardown(), Ok(()));
+    assert_eq!(seen(), [(1, 1), (1, 1), (0, 2)]);
+    assert_eq!(home.ledger().teardown(), Ok(()));
 }
 
 #[test]

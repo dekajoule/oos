@@ -134,17 +134,29 @@ impl Drop for Charge {
     }
 }
 
+/// Tests: a step injected into the hand-over (`Home::on_back`), given the ledger.
+#[cfg(test)]
+pub type Step = dyn Fn(&Ledger) + Send + Sync;
+
 /// Where lent allocations come back to their owner, in the ledger they are charged in. Their hand-over from the
 /// readers' charge to the owner's and the owner's `take` hold one lock, so the owner can never take an allocation that
 /// is still charged to its readers, and never finds the readers' charge gone without the allocation there.
 pub struct Home<T> {
     ledger: Arc<Ledger>,
     items: Mutex<VecDeque<(T, Charge)>>,
+    /// tests: a step injected where a returned allocation has just become takeable (`back`)
+    #[cfg(test)]
+    pub on_back: std::sync::OnceLock<Box<Step>>,
 }
 
 impl<T> Home<T> {
     pub fn new(ledger: Arc<Ledger>) -> Arc<Home<T>> {
-        Arc::new(Home { ledger, items: Mutex::default() })
+        Arc::new(Home {
+            ledger,
+            items: Mutex::default(),
+            #[cfg(test)]
+            on_back: Default::default(),
+        })
     }
 
     pub fn ledger(&self) -> &Arc<Ledger> {
@@ -184,6 +196,10 @@ impl<T> Home<T> {
             None => lent,
         };
         items.push_back((item, charge));
+        #[cfg(test)]
+        if let Some(step) = self.on_back.get() {
+            step(&self.ledger);
+        }
     }
 
     /// The oldest allocation back, to its owner for the next production: its charge released.
@@ -191,12 +207,6 @@ impl<T> Home<T> {
         let (item, charge) = self.items().pop_front()?;
         charge.release();
         Some(item)
-    }
-
-    /// Tests: holds the lock `back` and `take` hold.
-    #[cfg(test)]
-    pub fn hold(&self) -> std::sync::MutexGuard<'_, VecDeque<(T, Charge)>> {
-        self.items()
     }
 }
 
