@@ -54,3 +54,49 @@ fn hislip_empty_query_emits_data_end_but_writes_and_cancelled_fences_do_not() {
     assert!(!program.has_reply, "cancelled queries must not emit an empty DATA_END response");
     assert_eq!(ui.m.run, crate::model::RunState::Stop);
 }
+
+#[test]
+fn raw_display_block_follows_the_previous_reply_after_write_half_close() {
+    let mut scpi = Scpi::open(0);
+    let mut ui = crate::ui::testkit::demo_ui();
+    let mut cv = Canvas::new(1, 2);
+    cv.px[0] = 0x123456;
+    let guard = Duration::from_secs(60);
+    let [mut opc, mut esr] = std::array::from_fn(|_| {
+        let client = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, scpi.port().unwrap())).unwrap();
+        client.set_read_timeout(Some(guard)).unwrap();
+        client
+    });
+    scpi.poll(&mut ui, &cv);
+    assert_eq!(scpi.clients.len(), 2);
+    for peer in &scpi.clients {
+        peer.s.set_read_timeout(Some(guard)).unwrap();
+    }
+    for (client, query) in [(&mut opc, b"*OPC?\n:DISP:DATA?\n"), (&mut esr, b"*ESR?\n:DISP:DATA?\n")] {
+        client.write_all(query).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+
+    // Wait for input or FIN on the accepted socket without consuming either before the server sees it.
+    let deadline = std::time::Instant::now() + guard;
+    while let Some(peer) = scpi.clients.first() {
+        peer.s.peek(&mut [0]).expect("SCPI input or FIN");
+        scpi.poll(&mut ui, &cv);
+        assert!(std::time::Instant::now() < deadline, "server did not close the connection");
+    }
+
+    for (mut client, first) in [(opc, b"1\n"), (esr, b"0\n")] {
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        let reply = wire.strip_prefix(first).expect("first program reply on its own connection");
+        // Two padded four-byte rows and a 54-byte header make a 62-byte BMP.
+        let block = reply.strip_prefix(b"#9000000062").expect("definite block header");
+        assert_eq!(block.len(), 63, "complete BMP and one line terminator");
+        assert_eq!(&block[..2], b"BM");
+        let field = |i| u32::from_le_bytes(block[i..i + 4].try_into().unwrap());
+        assert_eq!((field(2), field(10), field(14)), (62, 54, 40));
+        assert_eq!((field(18), field(22)), (1, 2));
+        assert_eq!(&block[26..30], &[1, 0, 24, 0]); // one plane, 24 bits per pixel
+        assert_eq!(&block[54..], &[0, 0, 0, 0, 0x56, 0x34, 0x12, 0, b'\n']); // bottom row first, BGR
+    }
+}
