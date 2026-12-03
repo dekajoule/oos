@@ -12,8 +12,8 @@ use crate::protocols::{Memory, Tone, View};
 pub struct ViewSlot {
     /// the protocol the memory belongs to
     proto: Option<Proto>,
-    /// Accepted record number, native frame sequence (also changes on a STOP reread), and history selection.
-    rec: Option<(u64, Option<u64>, Option<usize>)>,
+    /// Last record seen by the module and its history selection.
+    rec: Option<(u64, Option<usize>)>,
     mem: Memory,
     view: Option<View>,
 }
@@ -29,8 +29,7 @@ impl Ui {
     /// record once; its memory goes when its decoder changes protocol or is switched off.
     pub(super) fn bus_views(&mut self) -> Vec<(String, View)> {
         let mut v = Vec::new();
-        let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| r.frame.seq);
-        let rec = (self.counts.records, frame, self.history.pos);
+        let rec = (self.counts.records, self.history.pos);
         for k in 0..DECODERS {
             let m = self.m.dec_view(k);
             let module = m.dec_proto.module().filter(|_| self.m.dec_is_on(k));
@@ -157,9 +156,7 @@ mod tests {
         assert_eq!(view.status.as_ref().unwrap().0, format!("{total} bytes"));
     }
 
-    #[test]
-    fn bus_view_follows_stopped_reads_without_drawing_credit() {
-        let _workers = crate::drawpipe::keep_out();
+    fn hw_bus() -> (Ui, crate::board::HwShared) {
         let shared = crate::board::HwShared::default();
         let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
         ui.set_dec_proto(Proto::from_key("Example").unwrap());
@@ -168,31 +165,57 @@ mod tests {
         ui.m.tscale = tscales().iter().position(|&x| (x - 1e-3).abs() < 1e-9).unwrap();
         ui.m.pane = tables::PANE_BUS;
         ui.step(0.3);
+        (ui, shared)
+    }
+
+    #[test]
+    fn bus_view_counts_run_deliveries_before_drawing_credit() {
+        let _workers = crate::drawpipe::keep_out();
+        let (mut ui, shared) = hw_bus();
+        assert!(ui.fast_ok());
+        let credit = ui.counts.wfm_total;
+        for (seq, byte) in [(1, b'A'), (2, b'B')] {
+            // Deliver the newest record between pane ticks, then hold its drawing credit until both have arrived.
+            crate::board::lock(&shared).queue.push_back(byte_frame(seq, byte, ui.m.hw_stamp));
+            ui.step(0.01);
+            assert_eq!(ui.counts.records, seq);
+            ui.counts.wfm_total = credit;
+            ui.step(0.3);
+            assert_byte(&ui, byte, seq as usize);
+        }
+        ui.counts.wfm_total += 2;
+        ui.step(0.3);
+        assert_byte(&ui, b'B', 2);
+    }
+
+    #[test]
+    fn bus_view_reuses_capture_across_stop_reads_and_run_restore() {
+        let _workers = crate::drawpipe::keep_out();
+        let (mut ui, shared) = hw_bus();
         crate::board::lock(&shared).queue.push_back(byte_frame(1, b'A', ui.m.hw_stamp));
         ui.step(0.3);
         assert_byte(&ui, b'A', 1);
-        let drawn = ui.counts.wfm_total;
         ui.m.run = RunState::Stop;
         crate::board::lock(&shared).final_ack = ui.stop.final_req;
         ui.step(0.3);
-        for (seq, byte) in [(2, b'B'), (3, b'C')] {
-            ui.m.delay += 1e-3;
-            crate::board::lock(&shared).replay = crate::board::Kept::new(byte_frame(seq, byte, ui.m.hw_stamp));
+        let delay = ui.m.delay;
+        for (seq, window) in [(2, delay + 1e-3), (3, delay)] {
+            ui.m.delay = window;
+            crate::board::lock(&shared).replay = crate::board::Kept::new(byte_frame(seq, b'A', ui.m.hw_stamp));
             ui.step(0.3);
             assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, seq);
-            assert_eq!(ui.counts.wfm_total, drawn);
-            assert_byte(&ui, byte, seq as usize);
+            assert_byte(&ui, b'A', 1);
         }
-        // Model a late batch merge while the pane still observes C.
-        ui.counts.wfm_total += 2;
+        ui.m.run = RunState::Run;
         ui.step(0.3);
-        assert_byte(&ui, b'C', 3);
+        assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, 1);
+        assert_byte(&ui, b'A', 1);
         ui.history_step(0);
         ui.step(0.3);
-        assert_byte(&ui, b'A', 4);
+        assert_byte(&ui, b'A', 2);
         ui.history_step(0);
         ui.step(0.3);
-        assert_byte(&ui, b'A', 4);
+        assert_byte(&ui, b'A', 2);
         ui.bus_views_clear();
         ui.step(0.3);
         assert_byte(&ui, b'A', 1);
