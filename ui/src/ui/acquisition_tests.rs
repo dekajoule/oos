@@ -5,6 +5,28 @@
 //! brightness per picture, hardware trigger status, hardware segments, the fast path for queued frames and hardware
 //! averaging. STOP and SINGLE are in `stop_tests.rs`, other tests of the screen in `tests.rs`.
 
+// Other screens change the process-wide worker gate. Run just the Demo step in a fresh test process.
+#[test]
+fn demo_step_disables_hardware_draw_workers() {
+    let child = "ui::acquisition_tests::demo_worker_gate_child";
+    let out = std::process::Command::new(std::env::current_exe().expect("the test program"))
+        .args(["--ignored", "--exact", child])
+        .output()
+        .expect("start the isolated Demo test");
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{child} failed ({}):\n{log}", out.status);
+    assert!(log.contains("1 passed"), "{child} did not run:\n{log}");
+}
+
+#[test]
+#[ignore = "run in its own process by demo_step_disables_hardware_draw_workers"]
+fn demo_worker_gate_child() {
+    let mut ui = super::testkit::demo_ui();
+    crate::drawpipe::set_enabled(true);
+    ui.step(0.02);
+    assert!(crate::drawpipe::pipe().is_none(), "Demo left the hardware draw workers enabled");
+}
+
 // Hardware frames already carry channel coupling and bandwidth conditioning. A setting on any one channel must
 // not send all channels back through the record loop or disable the deposit workers.
 #[test]
