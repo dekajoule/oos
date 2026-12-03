@@ -548,11 +548,19 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// `frame` kept, charged first; None when the ledger refuses it (the retained records are at their bound).
+    /// `frame` kept, charged first; None when the ledger refuses it. The thread charges a record before it reads it
+    /// (`reserve`).
+    #[cfg(test)]
     pub fn new(frame: Frame) -> Option<Kept> {
+        Kept::reserve().map(|r| r.keep(frame))
+    }
+
+    /// The charge of a record not read yet (`Reserved`), so a refusal costs no read; None when the ledger refuses it
+    /// (the retained records are at their bound).
+    pub fn reserve() -> Option<Reserved> {
         match pipe::retain() {
-            pipe::Retain::Charged(held) => Some(Kept { frame, held: Some(held) }),
-            pipe::Retain::Free => Some(Kept { frame, held: None }),
+            pipe::Retain::Charged(held) => Some(Reserved(Some(held))),
+            pipe::Retain::Free => Some(Reserved(None)),
             pipe::Retain::Refused(_) => None,
         }
     }
@@ -571,6 +579,25 @@ impl Kept {
 impl Drop for Kept {
     fn drop(&mut self) {
         if let Some(held) = self.held.take() {
+            held.release();
+        }
+    }
+}
+
+/// A retained record's charge taken before the record is read (`Kept::reserve`): `keep` hands it to the record; dropped
+/// without it (the read failed), the charge goes back.
+pub struct Reserved(Option<Box<dyn pipe::Held>>);
+
+impl Reserved {
+    /// `frame` kept under this charge.
+    pub fn keep(mut self, frame: Frame) -> Kept {
+        Kept { frame, held: self.0.take() }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
             held.release();
         }
     }
@@ -658,7 +685,8 @@ impl Shared {
     /// `f`, read again from the stored record for the view of a STOP, becomes the record for the screen (`replay`),
     /// charged first (`Kept`). False when the ledger refuses it: the record before it stays, and `f` is counted only
     /// as a refused charge (`Ledger::refused`), never as a frame left out: a view read again is no acquisition of its
-    /// own (ADR 0088 decision 7).
+    /// own (ADR 0088 decision 7). The thread charges a view before it reads it (`Kept::reserve`, `hw::stop`).
+    #[cfg(test)]
     pub fn keep_replay(&mut self, f: Frame) -> bool {
         let Some(k) = Kept::new(f) else { return false };
         self.replay = Some(k);
