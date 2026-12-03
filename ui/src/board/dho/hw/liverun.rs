@@ -1455,7 +1455,7 @@ fn run_case(case: &Case) -> Ran {
         }
         // STOP: every view read again
         if let Some(f) = g.replay.take() {
-            replays.push(f);
+            replays.push(f.into_frame());
         }
         pass <= case.passes
     });
