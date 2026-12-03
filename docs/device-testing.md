@@ -73,17 +73,19 @@ that was not clean or a start-up that aborted, so a run on the restored older bu
 `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle --until-started` took 38 s, down
 at once, up after 8 s, done after 29 s; a trial start made with the same restart by hand (the dialog through the web
 page) was confirmed. The watcher confirms a start once oos-ui has run stably for 20 s (`UI_STABLE_S`), so the traces are
-on the screen well before `done` (about 13 s, estimated from the runs of 2026-11-29 and 2026-12-01; not yet measured).
+on the screen well before `done`.
 For an everyday restart `--until-up` ends there: at `ready`, when the start-up list says `end` and oos-ui runs; it
 prints what oos-update and the start-up said so far (exit 3 for `abort`, a rollback or no answer) and does not wait for
-the watcher's verdict, so it is not for trial starts. `--until-up` is host-tested with stand-ins, not yet verified on
-hardware. Until the watcher has judged the start, the next cut is refused ("the start-up watcher of the last start still
-runs"), and in persist mode a power-on in that time would start stock, because OOS is selected again only when the
-watcher confirms. So `--until-up` saves time when the work between two restarts takes as long as that, as a test run
-does; restarts back to back wait for the watcher either way. With `on`, both waits are for a scope that is off: one that
-is on but missed the first SSH try would be taken for the new start. `--wait` (an outlet's off time) goes only with
-`cycle` and takes 0 to 300 s; `--force` only with `off` and `cycle`, `--timeout` only with a wait. A wait after `cycle`
-needs the boot id from before the cut, else nothing is switched (`--force` aside).
+the watcher's verdict, so it is not for trial starts. On the unit (2026-12-02): `cycle --until-up` took 20 s twice (down
+at once, up after 8 s, ready after 12 to 13 s), against 37 s for `cycle --until-started` (done after 29 s) in the same
+session. Until the watcher has judged the start, the next cut is refused ("the start-up watcher of the last start still
+runs"; on the unit a `cycle` right after `--until-up` was refused with exit 2, and OOS was selected again 9 s later,
+some 28 s after the kernel started), and in persist mode a power-on in that time would start stock, because OOS is
+selected again only when the watcher confirms. So `--until-up` saves time when the work between two restarts takes as
+long as that, as a test run does; restarts back to back wait for the watcher either way. With `on`, both waits are for a
+scope that is off: one that is on but missed the first SSH try would be taken for the new start. `--wait` (an outlet's
+off time) goes only with `cycle` and takes 0 to 300 s; `--force` only with `off` and `cycle`, `--timeout` only with a
+wait. A wait after `cycle` needs the boot id from before the cut, else nothing is switched (`--force` aside).
 
 What the tool says when it cannot be sure (host-tested with stand-ins; on the unit, 2026-12-01, the restart and the
 next-boot check, and that a session that drops cannot stop the restart script half-way):

@@ -22,8 +22,8 @@
 #                                               not be judged (no answer, no start-up line); 1 when S seconds
 #                                               (default 240) run out, naming the stage, also a watcher never seen
 #   ... on | cycle --until-up [--timeout S]     the same, but end once the scope can be used (ready: the start-up
-#                                               list says end and oos-ui runs, an estimated 13 s earlier; not yet
-#                                               verified on hardware), before the watcher's verdict: for everyday
+#                                               list says end and oos-ui runs; on the unit 20 s for a cycle
+#                                               instead of 37), before the watcher's verdict: for everyday
 #                                               restarts, not for trial starts
 #
 # Exit codes: 0 done; 1 the wait's time ran out; 2 refused or wrong use (nothing switched, or what is known said);
