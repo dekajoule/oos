@@ -152,6 +152,56 @@ fn clear_cancels_a_pending_stop_view_before_the_next_pass() {
     assert!(lock(&l.out).replay.is_none(), "CLEAR must cancel the pending view");
 }
 
+/// Workers whose ledger refuses every retained record while `full` is set, and keeps them without a charge after.
+struct Retained {
+    full: std::sync::atomic::AtomicBool,
+    counters: &'static crate::board::pipe::Counters,
+}
+
+impl crate::board::pipe::Workers for Retained {
+    fn accepting(&self) -> bool {
+        false
+    }
+    fn grant(&self, cap: u32) -> u32 {
+        cap
+    }
+    fn retain(&self) -> crate::board::pipe::Retain {
+        match self.full.load(std::sync::atomic::Ordering::Relaxed) {
+            true => crate::board::pipe::Retain::Refused(self.counters),
+            false => crate::board::pipe::Retain::Free,
+        }
+    }
+    fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+    fn feed(&self, _: crate::board::pipe::Feed) {}
+    fn help(&self, _: &mut crate::board::pipe::Helper) -> bool {
+        false
+    }
+    fn help_done(&self, _: &mut crate::board::pipe::Helper) {}
+}
+
+// Break it catches (review of #812): a STOP view whose record the retained bound refused marked as read, so the view
+// was never read again once there was room, and the screen kept a record of another view until the view changed.
+#[test]
+fn a_refused_stop_view_is_read_again_once_the_retained_bound_has_room() {
+    let _out = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    l.pass();
+    lock(&l.out).hold = true;
+    l.pass();
+    let (settings, plan) = l.config.current.clone().unwrap();
+    l.armed.retained = Some((settings, plan, 0));
+    let w: &'static Retained = Box::leak(Box::new(Retained { full: true.into(), counters: Box::leak(Box::default()) }));
+    let _workers = crate::board::pipe::stand_in(w);
+    lock(&l.out).stop_view = Some((1e-6, 0.0));
+    l.pass();
+    assert!(lock(&l.out).replay.is_none(), "refused at the bound: nothing kept");
+    w.full.store(false, std::sync::atomic::Ordering::Relaxed);
+    l.pass();
+    assert!(lock(&l.out).replay.is_some(), "the same view read again once there is room");
+}
+
 #[test]
 fn calibration_invalidates_the_ring_and_held_configuration_is_applied_once() {
     let _workers = crate::drawpipe::keep_out();
