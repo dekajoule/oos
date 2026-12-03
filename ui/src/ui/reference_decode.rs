@@ -421,6 +421,11 @@ impl Ui {
         let cache = self.azr.reference_decode.borrow();
         (usize::from(cache.worker.is_some()), cache.scans)
     }
+    /// Waits for the decode that is out to finish without taking its result, so the next frame finds it.
+    #[cfg(test)]
+    pub(super) fn decoder_wait_ready_for_test(&self) {
+        self.azr.reference_decode.borrow_mut().worker.as_mut().expect("deep decode worker").wait_ready().unwrap();
+    }
     pub(super) fn decoder_source_step(&self, source: Option<usize>, optional: bool, delta: i32) -> Option<usize> {
         let mut sources: Vec<_> = self.decoder_sources().into_iter().map(Some).collect();
         if optional {

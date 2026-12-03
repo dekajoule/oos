@@ -12,7 +12,7 @@ use crate::protocols::{Memory, Tone, View};
 pub struct ViewSlot {
     /// the protocol the memory belongs to
     proto: Option<Proto>,
-    /// Last record seen by the module and its history selection.
+    /// last record fed to the module and its history selection
     rec: Option<(u64, Option<usize>)>,
     mem: Memory,
     view: Option<View>,
@@ -25,8 +25,7 @@ fn heights(f: &crate::font::Fonts) -> (i32, i32, i32) {
 }
 
 impl Ui {
-    /// The views of the decoders that are on and have one: ("D1 name", view), in decoder order. A module sees each
-    /// record once; its memory goes when its decoder changes protocol or is switched off.
+    /// The views of the enabled decoders, in decoder order. A pending decode keeps its last view until a later tick.
     pub(super) fn bus_views(&mut self) -> Vec<(String, View)> {
         let mut v = Vec::new();
         let rec = (self.counts.records, self.history.pos);
@@ -41,10 +40,15 @@ impl Ui {
                 self.pn.view_slots[k] = ViewSlot { proto: Some(m.dec_proto), ..ViewSlot::default() };
             }
             if self.pn.view_slots[k].rec != Some(rec) {
-                let pk = self.decode_packets_of(&m).unwrap_or_default();
-                let slot = &mut self.pn.view_slots[k];
-                slot.view = p.view(&pk, &m.dec_opts(), &mut slot.mem);
-                slot.rec = Some(rec);
+                match self.decode_packets_of(&m) {
+                    Err(super::reference_decode::COMPUTING) => {}
+                    result => {
+                        let pk = result.unwrap_or_default();
+                        let slot = &mut self.pn.view_slots[k];
+                        slot.view = p.view(&pk, &m.dec_opts(), &mut slot.mem);
+                        slot.rec = Some(rec);
+                    }
+                }
             }
             if let Some(view) = &self.pn.view_slots[k].view {
                 v.push((format!("D{} {}", k + 1, p.name()), view.clone()));
@@ -186,6 +190,72 @@ mod tests {
         ui.counts.wfm_total += 2;
         ui.step(0.3);
         assert_byte(&ui, b'B', 2);
+    }
+
+    #[test]
+    fn bus_view_waits_for_completed_packets_on_the_held_record() {
+        let _workers = crate::drawpipe::keep_out();
+        let (mut ui, shared) = hw_bus();
+        crate::board::lock(&shared).queue.push_back(byte_frame(1, b'A', ui.m.hw_stamp));
+        ui.step(0.3);
+        assert_byte(&ui, b'A', 1);
+
+        for (seq, empty) in [(2, false), (3, true)] {
+            let previous = ui.pn.view_slots[0].rec;
+            let mut deep = byte_frame(seq, b'B', ui.m.hw_stamp);
+            deep.ch[0].resize(262_145, 3.3);
+            deep.acq.1 = deep.ch[0].len();
+            if empty {
+                deep.ch[0].fill(3.3);
+            }
+            crate::board::lock(&shared).queue.push_back(deep);
+            ui.step(0.3);
+            assert_byte(&ui, if empty { b'B' } else { b'A' }, seq as usize - 1);
+            assert_eq!(ui.pn.view_slots[0].rec, previous);
+
+            ui.decoder_wait_ready_for_test();
+            for _ in 0..2 {
+                ui.step(0.3);
+                assert_eq!(ui.counts.records, seq);
+                assert_eq!(ui.pn.view_slots[0].rec, Some((seq, None)));
+                if empty {
+                    let view = &ui.pn.views[0].1;
+                    assert!(view.sections[0].rows.is_empty());
+                    assert_eq!(view.status.as_ref().unwrap().0, "2 bytes");
+                } else {
+                    assert_byte(&ui, b'B', 2);
+                }
+            }
+            assert_eq!(ui.decoder_worker_state_for_test().1 as u64, seq);
+        }
+    }
+
+    #[test]
+    fn bus_view_clear_during_decode_starts_the_module_memory_over() {
+        let _workers = crate::drawpipe::keep_out();
+        let (mut ui, shared) = hw_bus();
+        crate::board::lock(&shared).queue.push_back(byte_frame(1, b'A', ui.m.hw_stamp));
+        ui.step(0.3);
+        let mut deep = byte_frame(2, b'B', ui.m.hw_stamp);
+        deep.ch[0].resize(262_145, 3.3);
+        deep.acq.1 = deep.ch[0].len();
+        crate::board::lock(&shared).queue.push_back(deep);
+        ui.step(0.3);
+        assert_byte(&ui, b'A', 1);
+        ui.bus_views_clear();
+        ui.decoder_wait_ready_for_test();
+        ui.step(0.3);
+        assert_byte(&ui, b'B', 1);
+
+        // A missing reference still feeds empty packets and consumes the new record.
+        ui.m.dec_src = DEC_REF_BASE;
+        crate::board::lock(&shared).queue.push_back(byte_frame(3, b'C', ui.m.hw_stamp));
+        ui.step(0.3);
+        assert_eq!(ui.decode_packets_of(&ui.m).unwrap_err(), "Reference source empty");
+        let view = &ui.pn.views[0].1;
+        assert!(view.sections[0].rows.is_empty());
+        assert_eq!(view.status.as_ref().unwrap().0, "1 bytes");
+        assert_eq!(ui.pn.view_slots[0].rec, Some((3, None)));
     }
 
     #[test]
