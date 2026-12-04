@@ -7,10 +7,10 @@ by default until the procedure below has passed on the unit.
 
 At 1 us/div and slower a frame holds more samples than the screen has columns. Without compression every sample is
 read, decoded and deposited. In an eligible view the FPGA's play chain (0x1170, `seq::Settings::compress` = k) sends
-min/max pairs at one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column. The compressed point
-count rounds down to a multiple of eight. At the same channel packing, an eligible raw record carries roughly k times
-the payload of a compressed record. For CH1 at 10 us/div and 100,000 samples, the plan carries 200,000 bytes raw or
-13,328 bytes at k = 15. The table gives planned payloads and batch caps.
+min/max pairs at one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column.
+The compressed point count rounds down to a multiple of eight. At the same channel packing, an eligible raw record
+carries roughly k times the payload of a compressed record. For CH1 at 10 us/div and 100,000 samples, the plan carries
+200,000 bytes raw or 13,328 bytes at k = 15. The table gives planned payloads and batch caps.
 
 | time base, Auto depth | record | k | bytes per frame | frames per batch (4 MB read) |
 |---|---|---|---|---|
@@ -54,11 +54,11 @@ final frame (docs/fork/stop-exact.md).
 ## What stays raw
 
 Every record the UI measures is raw. For compressed batches, at most once per
-`board::policy::compress::RAW_PERIOD` (200 ms) the acquisition thread plays the newest frame once more without compression (`seq::read_raw_again`, before the
-next arm and before prearm), and that frame takes the newest frame's place in the queue. `acquire` makes the record from
-it: measurements, cursors, FFT, decode, history, autoset. If the second read fails, the compressed frame is used and the
-status line says so. A raw read after every batch cost 7-9 % of the frames at 1 channel, 1 and 100 us/div (unitlab round
-2); once per 200 ms it is a few reads a second.
+`board::policy::compress::RAW_PERIOD` (200 ms) the acquisition thread plays the newest frame once more without
+compression (`seq::read_raw_again`, before the next arm and before prearm). That frame takes the newest frame's place
+in the queue. `acquire` makes the record from it for measurements, cursors, FFT, decode, history and autoset. If the
+second read fails, the compressed frame is used and the status line says so. A raw read after every batch cost 7-9 %
+of the frames at 1 channel, 1 and 100 us/div (unitlab round 2). A raw read once per 200 ms adds a few reads a second.
 
 Between two raw records the newest record is of pairs. While running the UI does not measure those
 (`compress::hold`): the measurement shown stays that of the last raw record, so every value belongs to one record and
@@ -184,9 +184,10 @@ Probe on the 1 kHz compensation output, CH1 and CH2 on the same probe or a secon
    above 1 in an eligible view. Compare their pictures with compression disabled for edge columns and flat-top
    thickness. Then STOP: measurements (Vpp, Vavg, Freq) should agree with and without compression, and
    `:WAV:DATA?` in RAW mode should return the full record. This check is pending on hardware.
-8. Fall-backs: switch on zoom, the mask test, Single, Peak, 20 MHz limit, roll: `compress k` in `:SYSTem:STATe?`
-   (the factor of the last batch read, 1 = raw) drops to 1 at once, no `raw read of the newest frame` errors in
-   /tmp/oos-ui.log.
+8. Fall-backs: select Vectors in a compression-eligible view. Before each switch, confirm that `compress k` in
+   `:SYSTem:STATe?` (the factor of the last batch read) is above 1. Enable zoom, the mask test, Single, Peak, the
+   20 MHz limit and roll one at a time, restoring the eligible view between checks. After each switch, the factor
+   should drop to 1 and /tmp/oos-ui.log should show no `raw read of the newest frame` errors.
 
 Record the results here; flip the default only after steps 2, 6 and 7 pass.
 
