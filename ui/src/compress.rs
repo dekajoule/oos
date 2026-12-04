@@ -39,43 +39,49 @@ pub fn smooth_len(x_per_point: f64) -> usize {
     (col / PAIR * PAIR).max(PAIR)
 }
 
-/// Per screen column (0..`w`) the minimum and maximum of the pairs whose block centre lies in it, mapped like
-/// `fastdraw::deposit` maps samples (`m` in points; pair i covers points 2i and 2i+1, its centre is point 2i + 1).
-pub fn ranges(v: &[f32], m: &Map, w: usize) -> Vec<Option<(f32, f32)>> {
-    let mut out = vec![None; w];
-    if m.x_per_sample <= 0.0 {
-        return out;
-    }
-    for (i, p) in v.chunks(PAIR).enumerate() {
-        let centre = (i * PAIR + PAIR / 2) as f64;
-        let x = ((centre - m.ti) * m.x_per_sample + m.x0).floor();
-        if x < 0.0 || x >= w as f64 {
-            continue;
-        }
-        let (mn, mx) = p.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &y| (a.min(y), b.max(y)));
-        if mn <= mx {
-            let r = &mut out[x as usize];
-            *r = Some(r.map_or((mn, mx), |(a, b)| (a.min(mn), b.max(mx))));
-        }
-    }
-    out
-}
-
-/// `fastdraw::deposit` for a frame of min/max pairs: per column the span of its pairs (`ranges`), joined to the last
+/// `fastdraw::deposit` for a frame of min/max pairs: per column the span of its pairs, joined to the last
 /// pair before the column where the two do not overlap (to its nearest end: the raw trace's last sample lies inside
 /// that pair). With `dots` (`Model::dots`) no join: each column is the span its samples cover, as the record path
 /// draws pairs in dots mode (`Phosphor::draw_ex`); the dot density of a raw frame is not in the pairs. Needs at least
 /// one pair per column (`x_per_sample` <= 0.5).
 pub fn deposit_pairs(map: &mut [u16], w: usize, h: usize, v: &[f32], m: &Map, wgt: u16, dots: bool) {
-    let cols = ranges(v, m, w);
+    if v.is_empty() || w == 0 || h == 0 || m.x_per_sample <= 0.0 {
+        return;
+    }
+    let pairs = v.len().div_ceil(PAIR);
+    let column = |i: usize| {
+        let centre = (i * PAIR + PAIR / 2) as f64;
+        ((centre - m.ti) * m.x_per_sample + m.x0).floor()
+    };
     let hh = h as i32;
-    for (c, r) in cols.iter().enumerate() {
-        let Some((mut mn, mut mx)) = *r else { continue };
-        if let Some((pa, pb)) = last_before(v, m, c).filter(|_| !dots) {
-            if pb < mn {
-                mn = pb;
-            } else if pa > mx {
-                mx = pa;
+    let mut first = 0;
+    while first < pairs && column(first) < 0.0 {
+        first += 1;
+    }
+    // Use forward projection for ownership. The inverse projection in last_before only selects the line join.
+    let mut x = column(first);
+    while first < pairs && (x as usize) < w {
+        let c = x as usize;
+        let mut end = first + 1;
+        while end < pairs {
+            x = column(end);
+            if x as usize != c {
+                break;
+            }
+            end += 1;
+        }
+        let (mut mn, mut mx) = crate::fastdraw::min_max(&v[first * PAIR..(end * PAIR).min(v.len())]);
+        first = end;
+        if mn > mx {
+            continue;
+        }
+        if !dots {
+            if let Some((pa, pb)) = last_before(v, m, c) {
+                if pb < mn {
+                    mn = pb;
+                } else if pa > mx {
+                    mx = pa;
+                }
             }
         }
         let (ya, yb) = (mn * m.y_per_volt + m.y0, mx * m.y_per_volt + m.y0);
@@ -104,6 +110,75 @@ mod tests {
     use super::*;
     use crate::board::policy::compress::*;
     use oos_hal::dho::pairs;
+
+    /// Reference reduction by forward projection of each pair centre.
+    fn ranges(v: &[f32], m: &Map, w: usize) -> Vec<Option<(f32, f32)>> {
+        let mut out = vec![None; w];
+        if m.x_per_sample <= 0.0 {
+            return out;
+        }
+        for (i, p) in v.chunks(PAIR).enumerate() {
+            let centre = (i * PAIR + PAIR / 2) as f64;
+            let x = ((centre - m.ti) * m.x_per_sample + m.x0).floor();
+            if x < 0.0 || x >= w as f64 {
+                continue;
+            }
+            let (mn, mx) = p.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &y| (a.min(y), b.max(y)));
+            if mn <= mx {
+                let r = &mut out[x as usize];
+                *r = Some(r.map_or((mn, mx), |(a, b)| (a.min(mn), b.max(mx))));
+            }
+        }
+        out
+    }
+
+    fn reference_map(map: &mut [u16], w: usize, v: &[f32], m: &Map, weight: u16, dots: bool) {
+        for (c, span) in ranges(v, m, w).into_iter().enumerate() {
+            let Some((mut low, mut high)) = span else { continue };
+            if let Some((a, b)) = last_before(v, m, c).filter(|_| !dots) {
+                low = low.min(b);
+                high = high.max(a);
+            }
+            let rows = [low, high].map(|y| (y * m.y_per_volt + m.y0).round() as i32);
+            for (r, row) in map.chunks_mut(w).enumerate() {
+                if (rows[0].min(rows[1])..=rows[0].max(rows[1])).contains(&(r as i32)) {
+                    row[c] = row[c].saturating_add(weight);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_pair_columns_match_the_original_map() {
+        let nan = f32::NAN;
+        let samples =
+            [-8., -7., 3., nan, 1., 3., 12., 9., nan, nan, -5., -7., f32::NEG_INFINITY, 1., f32::INFINITY, 5., -3.];
+        let (w, h) = (6, 14);
+        for (ti, dx, x0) in [
+            (0.0, 0.5, 0.0),
+            (4.25, 0.25, 0.8125),
+            (1.0, 0.1, 0.4),
+            (11.0, 0.3333333333333333, 0.0),
+            (30.0, 0.4, 0.25),
+            (0.0, 0.0, 0.0),
+        ] {
+            for x0 in [x0 - f64::EPSILON, x0, x0 + f64::EPSILON] {
+                let m = Map { ti, x_per_sample: dx, x0, y_per_volt: -1.0, y0: 6.0 };
+                for len in 0..=samples.len() {
+                    let v = &samples[..len];
+                    for dots in [false, true] {
+                        for weight in [0, 1, 24, u16::MAX] {
+                            let mut want: Vec<u16> = (0..w * h).map(|i| if i % 2 == 0 { 65530 } else { 7 }).collect();
+                            let mut got = want.clone();
+                            reference_map(&mut want, w, v, &m, weight, dots);
+                            deposit_pairs(&mut got, w, h, v, &m, weight, dots);
+                            assert_eq!(got, want, "ti={ti} dx={dx} x0={x0} len={len} dots={dots} wgt={weight}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Read-out bytes and the settings they were read under.
     type ReadOut = (Vec<u8>, oos_hal::dho::seq::Settings);
