@@ -117,11 +117,14 @@ fn retained_full_read_preserves_seed_and_compacts_each_frame() {
         let warm = [Step::Read { frames: 1, frame: wire }];
         let steps = [Step::Read { frames, frame }];
         let (mut bar, mut dma) = (Recorder::default(), DmaBuf::new());
-        for _ in 0..3 {
-            // Seed the entire requested region, including the bytes that will be dropped as padding.
-            execute_bus(&warm, &mut bar, &mut Mem(&seed, 0), &mut dma, |_| {}).unwrap();
-            let destination = dma.data().as_ptr();
-            let mut reader = FullRead { stream: &stream, seed: &seed, destination, calls: 0, seed_preserved: false };
+        // Seed the whole request once. Compaction replaces its payload prefix and leaves the wire tail in place.
+        execute_bus(&warm, &mut bar, &mut Mem(&seed, 0), &mut dma, |_| {}).unwrap();
+        let destination = dma.data().as_ptr();
+        let mut compacted = stream.clone();
+        compacted[..expected.len()].copy_from_slice(&expected);
+        // Keep the three consecutive reads after compaction covered by the original allocation guard.
+        for (index, seed) in [&seed, &compacted, &compacted, &compacted].into_iter().enumerate() {
+            let mut reader = FullRead { stream: &stream, seed, destination, calls: 0, seed_preserved: false };
             let (count, result) = allocs(|| execute_bus(&steps, &mut bar, &mut reader, &mut dma, |_| {}));
             result.unwrap();
             assert_eq!(count, 0, "allocations for {frames} frames of {frame} bytes");
@@ -130,7 +133,7 @@ fn retained_full_read_preserves_seed_and_compacts_each_frame() {
             assert_eq!(dma.data().len(), expected.len(), "compacted payload length");
             let mismatch = dma.data().iter().zip(&expected).position(|(actual, expected)| actual != expected);
             assert_eq!(mismatch, None, "compacted payload mismatch for {frame}-byte frames");
-            assert!(reader.seed_preserved, "destination changed before full read of {frame}-byte frames");
+            assert!(reader.seed_preserved, "destination changed before full read {} of {frame}-byte frames", index + 1);
         }
     }
 }
