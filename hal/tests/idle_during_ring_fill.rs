@@ -6,7 +6,7 @@ use oos_hal::dho::boot::Clock;
 use oos_hal::dho::bus::DmaBuf;
 use oos_hal::dho::hz;
 use oos_hal::dho::scu::PLAYINFO_DONE;
-use oos_hal::dho::seq::{acquire_batch_on, Settings, State};
+use oos_hal::dho::seq::{acquire_batch_on, frames, Settings, State};
 use oos_hal::dho::sim::{unit, Event, Scene, Time, View};
 
 const FIRST_TRIGGER_US: i128 = 50_000;
@@ -65,12 +65,23 @@ fn idle_runs_while_the_ring_fills_and_never_after() {
 
 #[test]
 fn the_fill_budget_starts_when_the_first_record_is_ready() {
+    // The trigger wait alone exceeds the fill budget. A second trigger arrives within a fresh budget, and a
+    // third would arrive after it.
+    check_idle_fill(16_000, 2);
+}
+
+#[test]
+fn without_work_the_wait_is_unchanged() {
+    // The second trigger comes after the fill deadline, leaving nine of the ten armed slots empty.
+    check_idle_fill(32_000, 1);
+}
+
+fn check_idle_fill(period_us: i128, expected_count: u32) {
     let s = Settings { tdiv: 1e-6, frames: 10, window: None, ..Settings::default() };
     let mut st = State::handover(1, None);
     let p = st.configure(&s, None, None).unwrap().1;
-    // The trigger wait alone exceeds the fill budget. A second trigger arrives within a fresh budget, and a
-    // third would arrive after it.
-    let (u, mut bar, mut c2h, mut clock) = unit(scene(&p, 16_000));
+    assert_eq!(frames(&s, &p), 10);
+    let (u, mut bar, mut c2h, mut clock) = unit(scene(&p, period_us));
     let mut dma = DmaBuf::new();
     let mut calls = 0;
     let r = acquire_batch_on(
@@ -90,8 +101,8 @@ fn the_fill_budget_starts_when_the_first_record_is_ready() {
             false
         },
     );
-    assert_eq!(r, Ok(2));
-    assert!(calls > 0);
+    assert_eq!(r, Ok(expected_count));
+    assert!(calls > 0, "the hook was never called");
 
     let (ready_us, readout_us) = ready_and_readout_us(&u.borrow().trace);
     let budget_us = i128::from(WAIT_MS) * 1_000;
