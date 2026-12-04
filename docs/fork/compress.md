@@ -6,8 +6,8 @@ by default until the procedure below has passed on the unit.
 ## What it does
 
 At 1 us/div and slower a frame holds more samples than the screen has columns. Without compression every sample is
-read, decoded and deposited. In an eligible view the FPGA's play chain (0x1170, `seq::Settings::compress` = k) sends min/max pairs:
-one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column. The compressed point
+read, decoded and deposited. In an eligible view the FPGA's play chain (0x1170, `seq::Settings::compress` = k) sends
+min/max pairs at one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column. The compressed point
 count rounds down to a multiple of eight. At the same channel packing, an eligible raw record carries roughly k times
 the payload of a compressed record. For CH1 at 10 us/div and 100,000 samples, the plan carries 200,000 bytes raw or
 13,328 bytes at k = 15. The table gives planned payloads and batch caps.
@@ -47,15 +47,14 @@ All of these (`board::policy::compress::allowed`, `hw::live_compress`):
   deep-memory read of `hw::batch_plan` (screen window raw, or the whole record compressed to ~625 k points).
 
 The live compression factor is 1 when admission fails. `hw::tests::modes_that_need_raw_frames_never_compress`
-checks modes that require raw samples (Single, zoom, FFT, math, decode, analyzer views, mask, zones, Peak, Average, High res, AC channel,
-20 MHz, trigger AC/LF/HF reject, non-edge trigger, segments, roll, scan, Z input, LA, protocol watch / XY); STOP keeps a
-raw final frame (docs/fork/stop-exact.md).
+checks Single, zoom, FFT, math, decode, analyzer views, mask, zones, Peak, Average, High res, AC channel, 20 MHz,
+trigger AC/LF/HF reject, non-edge trigger, segments, roll, scan, Z input, LA, protocol watch and XY. STOP keeps a raw
+final frame (docs/fork/stop-exact.md).
 
 ## What stays raw
 
-Every record the UI measures is raw. Dots On preserves the raw samples in each record of a live batch eligible by depth.
-For compressed batches, at most once per `board::policy::compress::RAW_PERIOD` (200 ms) the acquisition
-thread plays the newest frame of a compressed batch once more without compression (`seq::read_raw_again`, before the
+Every record the UI measures is raw. For compressed batches, at most once per
+`board::policy::compress::RAW_PERIOD` (200 ms) the acquisition thread plays the newest frame once more without compression (`seq::read_raw_again`, before the
 next arm and before prearm), and that frame takes the newest frame's place in the queue. `acquire` makes the record from
 it: measurements, cursors, FFT, decode, history, autoset. If the second read fails, the compressed frame is used and the
 status line says so. A raw read after every batch cost 7-9 % of the frames at 1 channel, 1 and 100 us/div (unitlab round
@@ -174,8 +173,9 @@ Probe on the 1 kHz compensation output, CH1 and CH2 on the same probe or a secon
 5. Glitch: a pulse source with a narrow pulse (generator option if fitted, or a 20 ns pulse into CH1) at 1 ms/div, k =
    64: the compressed read holds the pulse top in the pair of its block (`compress-check` covers it when the pulse is
    in the compared middle of the record). Without a pulse source: skip and leave the glitch claim at host level.
-6. Waveform rate before / after (the batch draw path, the only one: ADR 0059). Per time base 1 us, 10 us, 100 us/div,
-   1 and 2 channels, Auto depth, probe comp on CH1 (CH2), Normal trigger: read `:SYSTem:STATe?` twice 10 s apart
+6. Waveform rate before / after (the batch draw path, ADR 0059). Select Vectors for both runs. Per time base
+   1 us, 10 us, 100 us/div, 1 and 2 channels, Auto depth, probe comp on CH1 (CH2), Normal trigger, read
+   `:SYSTem:STATe?` twice 10 s apart
    (frames acquired / used per second) with `acq.compress` absent, then with `acq.compress = on` and a restart.
    Record: frames per batch (`acquire_batch` log line), acquired/s, used/s, dropped/s, CPU of oos-ui (`top -H -d 1`).
 7. Picture: at 10 us/div with probe comp on CH1, record applied depth, sample rate and `compress k` with the opt-in
