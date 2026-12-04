@@ -262,6 +262,7 @@ mod tests {
         assert_eq!(std::fs::read(appended(&live, ".bak")).unwrap(), b"previous");
         assert!(!pending.try_exists().unwrap());
         assert!(!appended(&live, ".new").try_exists().unwrap());
+        assert_backup_retry(&live);
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -291,6 +292,7 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
         assert!(!pending.try_exists().unwrap());
         assert!(!appended(&live, ".new").try_exists().unwrap());
+        assert_backup_retry(&live);
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -299,12 +301,16 @@ mod tests {
         let (d, live) = backup_fixture("backup-retry");
         let pending = appended(&live, ".bak.new");
         std::fs::hard_link(appended(&live, ".bak"), &pending).unwrap();
-        write_atomic(&live, b"new", &Opts { bak: true, dir_sync: DirSync::Required, ..Default::default() }).unwrap();
-        assert_eq!(std::fs::read(&live).unwrap(), b"new");
-        assert_eq!(std::fs::read(appended(&live, ".bak")).unwrap(), b"old");
-        assert!(!pending.try_exists().unwrap());
-        assert!(!appended(&live, ".new").try_exists().unwrap());
+        assert_backup_retry(&live);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn assert_backup_retry(live: &Path) {
+        write_atomic(live, b"new", &Opts { bak: true, dir_sync: DirSync::Required, ..Default::default() }).unwrap();
+        assert_eq!(std::fs::read(live).unwrap(), b"new");
+        assert_eq!(std::fs::read(appended(live, ".bak")).unwrap(), b"old");
+        assert!(!appended(live, ".bak.new").try_exists().unwrap());
+        assert!(!appended(live, ".new").try_exists().unwrap());
     }
 
     // Break it catches: a symbolic link in the temporary file's place (a foreign stick) followed, so the file it points
