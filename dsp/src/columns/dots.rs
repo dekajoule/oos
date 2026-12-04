@@ -1,6 +1,8 @@
 // Copyright (C) 2026 OOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+//! Portable Dots placement from native codes into a saturating plane (ADR 0083).
+
 use super::{Codes, Projection};
 use crate::codes::{volt, Scale};
 
