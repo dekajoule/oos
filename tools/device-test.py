@@ -39,6 +39,7 @@ the calibration or the boot partitions, so a typo here cannot.
 """
 
 import argparse, base64, collections, json, math, os, random, re, signal, socket, statistics, struct, subprocess, sys, time, traceback, urllib.error, urllib.request
+from tempfile import mkdtemp
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from oosclient import Link, LinkError, NoBlock  # noqa: E402
@@ -2788,7 +2789,7 @@ def main():
     ap.add_argument("--soak-min", type=float, default=0)
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--sim", action="store_true", help="start oos-ui --serve from ui/target/debug, generator on CH1 and CH2")
-    ap.add_argument("--out")
+    ap.add_argument("--out", help="report directory (default: device-test/<timestamp>, with a unique suffix for --sim)")
     ap.add_argument("--changed", metavar="BASE", help="only the tests the changes since BASE reach (git), and the smoke tests")
     ap.add_argument("--list", action="store_true", help="name the tests that would run, and why, then stop")
     ap.add_argument("--retries", type=int, default=1, help="runs of a failed test again (default 1)")
@@ -2812,8 +2813,13 @@ def main():
         print(f"{len(names)} of {len(TESTS)} tests: " + " ".join(names))
         return
     known = device_select.load_known(o.known)
-    o.out = o.out or os.path.join("device-test", time.strftime("%Y%m%d-%H%M%S"))
-    os.makedirs(o.out, exist_ok=True)
+    if o.sim and not o.out:
+        os.makedirs("device-test", exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        o.out = os.path.relpath(mkdtemp(prefix=f"{stamp}-", dir="device-test"))
+    else:
+        o.out = o.out or os.path.join("device-test", time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(o.out, exist_ok=True)
     proc = None
     if o.sim:
         here = os.path.dirname(os.path.abspath(__file__))
