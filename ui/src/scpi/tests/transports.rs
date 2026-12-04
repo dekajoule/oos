@@ -62,13 +62,22 @@ fn raw_display_block_follows_the_previous_reply_after_write_half_close() {
     let mut cv = Canvas::new(1, 2);
     cv.px[0] = 0x123456;
     let guard = Duration::from_secs(60);
-    let [mut opc, mut esr] = std::array::from_fn(|_| {
-        let client = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, scpi.port().unwrap())).unwrap();
+    let addr = (std::net::Ipv4Addr::LOCALHOST, scpi.port().unwrap());
+    let mut connect_and_wait = |accepted| {
+        let client = TcpStream::connect(addr).unwrap();
         client.set_read_timeout(Some(guard)).unwrap();
+        let deadline = std::time::Instant::now() + guard;
+        while scpi.clients.len() < accepted {
+            assert!(std::time::Instant::now() < deadline, "server never admitted client {accepted}");
+            scpi.poll(&mut ui, &cv);
+            std::thread::yield_now();
+        }
+        assert_eq!(scpi.clients.len(), accepted);
         client
-    });
-    scpi.poll(&mut ui, &cv);
-    assert_eq!(scpi.clients.len(), 2);
+    };
+    // Observe the first client on the server before the second can enter the accept queue.
+    let mut opc = connect_and_wait(1);
+    let mut esr = connect_and_wait(2);
     for peer in &scpi.clients {
         peer.s.set_read_timeout(Some(guard)).unwrap();
     }
