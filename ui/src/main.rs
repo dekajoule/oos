@@ -771,9 +771,22 @@ fn memory_check(
     action
 }
 
-/// The frame in the GPU's work: its ticket, the panel buffer it fills, and the monitor's frame with its buffer.
+/// The GPU's work in flight. Only the panel ticket owns a screenshot demand group.
 #[cfg(target_os = "linux")]
-type GpuPending = (gpu::Ticket, usize, Option<(gpu::Ticket, usize)>);
+struct GpuPending {
+    panel: gpu::Ticket,
+    buffer: usize,
+    monitor: Option<(gpu::Ticket, usize)>,
+    capture: Option<shots::panel::Capture>,
+}
+
+#[cfg(target_os = "linux")]
+fn device_panel_read_back(live: &shots::Live, cv: &Canvas, capture: Option<shots::panel::Capture>) {
+    if let Some(capture) = capture {
+        capture.complete(cv);
+    }
+    live.picture_read_back(cv);
+}
 
 /// The frame loop of oos-ui on the scope: the screen, the panel and the monitor, the inputs, the network services and
 /// the GPU, with the clocks of what it does now and then. The fields are in the reverse order of their making, so
@@ -1034,16 +1047,16 @@ impl Device {
     /// 2026-11-26).
     fn show_finished_frame(&mut self) {
         let Some(g) = self.gpu.as_mut().filter(|g| self.gpu_pending.is_some() && g.answered()) else { return };
-        let Some((tp, bp, th)) = self.gpu_pending.take() else { return };
+        let Some(GpuPending { panel, buffer, monitor, capture }) = self.gpu_pending.take() else { return };
         let mut mark = stages::Mark::now();
-        let back = tp.reads();
+        let back = panel.reads();
         let r = (|| -> Result<(), String> {
-            g.collect(tp, Some(&mut self.cv))?;
+            g.collect(panel, Some(&mut self.cv))?;
             if back {
-                self.live.picture_read_back(&self.cv);
+                device_panel_read_back(&self.live, &self.cv, capture);
             }
-            self.disp.flip(bp);
-            if let Some((t2, b2)) = th {
+            self.disp.flip(buffer);
+            if let Some((t2, b2)) = monitor {
                 g.collect(t2, None)?;
                 if let Some(h) = self.hdmi.as_mut() {
                     h.flip_scaled(b2);
@@ -1053,7 +1066,8 @@ impl Device {
         })();
         mark.lap(stages::Stage::Show);
         if let Err(e) = r {
-            (self.gpu, self.gpu_failed, self.hdmi_gpu, self.gpu_pending) = (None, true, None, None);
+            self.cancel_panel_captures();
+            (self.gpu, self.gpu_failed, self.hdmi_gpu) = (None, true, None);
             eprintln!("oos-ui: GPU frame: {}", e);
             self.ui.toast("GPU failed: drawing on the CPU");
         }
@@ -1219,7 +1233,7 @@ impl Device {
         self.scpi.poll(&mut self.ui, &self.cv);
         self.vxi.poll_async(&mut |program| self.scpi.poll_program(&mut self.ui, &self.cv, program));
         self.hislip.poll_async(&mut |program| self.scpi.poll_program(&mut self.ui, &self.cv, program));
-        for c in self.web.poll(&mut site::Ctx::new(&mut self.ui, &self.cv, &mut self.scpi).with_live(&self.live)) {
+        for c in self.web.poll(&mut site::Ctx::new(&mut self.ui, &self.cv, &mut self.scpi).with_panel(&self.live)) {
             if let cmd::Out::Shot(p) = cmd::run(&mut self.ui, &c) {
                 self.ui.asks.shot = Some(p);
             }
@@ -1251,7 +1265,11 @@ impl Device {
         let (drawn, hdmi_done) = self.gpu_frame(hdmi_frame);
         if !drawn {
             (self.ui.times.gpu, self.ui.times.gpu_screens) = (None, None);
+            let capture = self.live.panel.take();
             self.ui.render(&mut self.cv);
+            if let Some(capture) = capture {
+                capture.complete(&self.cv);
+            }
         }
         mark.lap(stages::Stage::Render);
         let t2 = Instant::now();
@@ -1271,15 +1289,22 @@ impl Device {
         self.chores();
     }
 
+    /// Release both the submitted and waiting readers before tearing down the renderer.
+    fn cancel_panel_captures(&mut self) {
+        self.gpu_pending = None;
+        self.live.panel.cancel_queued();
+    }
+
     /// System > Graphics: the helper follows the setting.
     fn gpu_follow(&mut self) {
         if self.ui.sys.gpu != self.gpu_want {
             self.gpu_changed = self.frame_n > 0;
             (self.gpu_want, self.gpu_failed) = (self.ui.sys.gpu, false);
+            self.cancel_panel_captures();
             if self.gpu.take().is_some() {
                 eprintln!("oos-ui: GPU off");
             }
-            (self.hdmi_gpu, self.gpu_pending) = (None, None);
+            self.hdmi_gpu = None;
         }
         if self.gpu_want && self.gpu.is_none() && !self.gpu_failed {
             match start_gpu(&self.disp) {
@@ -1323,15 +1348,15 @@ impl Device {
                 let layers = tl.elapsed().as_secs_f32() * 1e3;
                 // 2. the last frame: shown once it is done (its picture into `cv` when it was asked for)
                 let mut wait = 0.0;
-                if let Some((tp, bp, th)) = self.gpu_pending.take() {
-                    let back = tp.reads();
-                    g.collect(tp, Some(&mut self.cv))?;
+                if let Some(GpuPending { panel, buffer, monitor, capture }) = self.gpu_pending.take() {
+                    let back = panel.reads();
+                    g.collect(panel, Some(&mut self.cv))?;
                     if back {
-                        self.live.picture_read_back(&self.cv);
+                        device_panel_read_back(&self.live, &self.cv, capture);
                     }
                     wait += g.times.wait;
-                    self.disp.flip(bp);
-                    if let Some((t2, b2)) = th {
+                    self.disp.flip(buffer);
+                    if let Some((t2, b2)) = monitor {
                         g.collect(t2, None)?;
                         if let Some(h) = self.hdmi.as_mut() {
                             h.flip_scaled(b2);
@@ -1347,7 +1372,9 @@ impl Device {
                 // it, so it is of this frame
                 let b = self.disp.free();
                 let full = gfx::Rect::new(0, 0, self.cv.w, self.cv.h);
-                let tp = g.submit(b, None, &[self.gl.quad(&self.ui, full, full, false, false)], read)?;
+                let capture = self.live.panel.take();
+                let tp =
+                    g.submit(b, None, &[self.gl.quad(&self.ui, full, full, false, false)], read || capture.is_some())?;
                 let copy = g.times.copy;
                 let th = match (self.hdmi.as_ref(), self.hdmi_gpu, hdmi_frame) {
                     (Some(h), Some(true), true) => {
@@ -1370,7 +1397,7 @@ impl Device {
                 hdmi_done = th.is_some() || (self.hdmi_gpu == Some(true) && hdmi_frame);
                 if shot {
                     g.collect(tp, Some(&mut self.cv))?;
-                    self.live.picture_read_back(&self.cv);
+                    device_panel_read_back(&self.live, &self.cv, capture);
                     self.disp.flip(b);
                     if let Some((t2, b2)) = th {
                         g.collect(t2, None)?;
@@ -1379,7 +1406,7 @@ impl Device {
                         }
                     }
                 } else {
-                    self.gpu_pending = Some((tp, b, th));
+                    self.gpu_pending = Some(GpuPending { panel: tp, buffer: b, monitor: th, capture });
                 }
                 let t = g.times;
                 self.ui.times.gpu = Some([layers, copy, wait, t.upload, t.draw, t.read]);
@@ -1390,8 +1417,8 @@ impl Device {
             match r {
                 Ok(()) => drawn = true,
                 Err(e) => {
-                    (self.gpu, self.gpu_failed, self.hdmi_gpu, self.gpu_pending, hdmi_done) =
-                        (None, true, None, None, false);
+                    self.cancel_panel_captures();
+                    (self.gpu, self.gpu_failed, self.hdmi_gpu, hdmi_done) = (None, true, None, false);
                     eprintln!("oos-ui: GPU frame: {}", e);
                     self.ui.toast("GPU failed: drawing on the CPU");
                 }
