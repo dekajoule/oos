@@ -263,24 +263,24 @@ pub fn fold_t(map: &mut [u16], acc: &mut [u16], w: usize, h: usize, band_cols: u
     if r_lo >= r_end || band_cols == 0 {
         return;
     }
-    let mut run = vec![0u16; band_cols.min(w)];
     for (b, band) in acc.chunks_mut(band_cols * hp).enumerate() {
         let (c_lo, bw) = (b * band_cols, band.len() / hp);
-        let run = &mut run[..bw];
-        run.fill(0);
+        // Each packed band has hp whole rows. No span starts above r_lo, so its differences are the initial sums.
+        let (run, rest) = band[r_lo * bw..r_end * bw].split_at_mut(bw);
+        let mut following = rest.chunks_exact_mut(bw);
         for r in r_lo..r_end {
-            let mut o = 0u16;
-            for (v, x) in run.iter_mut().zip(band[r * bw..][..bw].iter_mut()) {
-                *v = v.wrapping_add(*x);
-                *x = 0;
-                o |= *v;
+            if r < h && run.iter().any(|&v| v != 0) {
+                for (pixel, &v) in map[r * w + c_lo..][..bw].iter_mut().zip(run.iter()) {
+                    *pixel = pixel.saturating_add(v);
+                }
             }
-            if o != 0 && r < h {
-                for (x, &v) in map[r * w + c_lo..][..bw].iter_mut().zip(run.iter()) {
-                    *x = x.saturating_add(v);
+            if let Some(row) = following.next() {
+                for (sum, diff) in run.iter_mut().zip(row) {
+                    *sum = sum.wrapping_add(std::mem::take(diff));
                 }
             }
         }
+        run.fill(0);
     }
 }
 
@@ -1080,6 +1080,38 @@ mod tests {
             assert!(m1 == m2, "{w}x{h} rows {lo}..{hi} bands of {bc}");
             assert!(acc.iter().all(|&x| x == 0) && cols.iter().all(|&x| x == 0));
         }
+    }
+
+    #[test]
+    fn fold_reuses_packed_bands_and_leaves_other_rows_alone() {
+        let (w, h, bc) = (5, 4, 3);
+        let hp = h + 1;
+        let mut acc = vec![0; w * hp];
+        let mut cols = acc.clone();
+        let mut map = vec![100; w * h];
+        let mut expected = map.clone();
+        // Row zero is outside both folds. The final column belongs to the short band.
+        acc[bc * hp + 1] = 77;
+        cols[4 * hp] = 77;
+        let clean = acc.clone();
+        for row in [1, h - 1] {
+            for weight in [u16::MAX, 10] {
+                diff_span(&mut acc[bc * hp..], w - bc, 1, row, row, weight);
+                diff_span(&mut cols[4 * hp..], 1, 0, row, row, weight);
+            }
+            diff_span(&mut acc[..bc * hp], bc, 0, row, row, u16::MAX);
+            diff_span(&mut cols[..hp], 1, 0, row, row, u16::MAX);
+            fold_t(&mut map, &mut acc, w, h, bc, row..row + 1);
+            fold_t_cols(&mut expected, &mut cols, w, h, row..row + 1);
+            assert_eq!(map, expected);
+            assert_eq!(acc, clean);
+        }
+        // The caller reports this range when no record touched a row.
+        let untouched = (usize::MAX, 0);
+        fold_t(&mut map, &mut acc, w, h, bc, untouched.0..untouched.1);
+        assert_eq!(map, expected);
+        assert_eq!(acc, clean);
+        fold_t(&mut [], &mut [], 0, h, 1, 0..h);
     }
 
     /// Time of a fold of a full map of tall spans (cargo test --release fold_speed -- --ignored --nocapture).
