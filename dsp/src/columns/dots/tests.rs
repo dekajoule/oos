@@ -101,3 +101,16 @@ fn empty_and_invalid_inputs_preserve_the_plane() {
     }
     assert_eq!(plane, [123]);
 }
+
+#[test]
+fn conversion_rounds_before_projection_at_half_rows() {
+    // 1.21 V lands on row 70.5 only when the volts are rounded to f32 before projecting. A fused
+    // multiply-add keeps the extra precision and gives row 70.
+    let scale = Scale { zero: 2048, per_code: 0.01, offset: 0.0 };
+    let m = Projection { y_per_volt: 50.0, y0: 10.0, ..MAP };
+    let mut plane = [0; 80];
+    assert!(deposit_dots(Codes { words: &[2169], stride: 1, lane: 0 }, m, scale, 1, 80, 1, &mut plane));
+    let mut expected = [0; 80];
+    expected[71] = 1;
+    assert_eq!(plane, expected);
+}
