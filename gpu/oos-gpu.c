@@ -55,7 +55,7 @@ struct target {
 	uint32_t magic, kind, index;
 	int32_t w, h, pitch;
 	uint32_t fourcc;
-	/* 0: a dma-buf in the fd that comes with it, 1: memory only (tests: read back always) */
+	/* 0: a dma-buf in the fd that comes with it, 1: memory only (host tests) */
 	uint32_t memory;
 };
 
@@ -829,7 +829,7 @@ static int do_frame(const struct frame *f, struct done *d) {
 	}
 	glFinish();
 	double t2 = now_ms();
-	if (f->readback || t->memory) {
+	if (f->readback) {
 		size_t n = (size_t)t->w * t->h * 4;
 		if (!in_arena(f->readback_off, n))
 			return 8;
