@@ -45,49 +45,40 @@ pub fn smooth_len(x_per_point: f64) -> usize {
 /// draws pairs in dots mode (`Phosphor::draw_ex`); the dot density of a raw frame is not in the pairs. Needs at least
 /// one pair per column (`x_per_sample` <= 0.5).
 pub fn deposit_pairs(map: &mut [u16], w: usize, h: usize, v: &[f32], m: &Map, wgt: u16, dots: bool) {
-    if v.is_empty() || w == 0 || h == 0 || m.x_per_sample <= 0.0 {
+    if w == 0 || h == 0 || m.x_per_sample <= 0.0 {
         return;
     }
-    let pairs = v.len().div_ceil(PAIR);
-    let column = |i: usize| {
-        let centre = (i * PAIR + PAIR / 2) as f64;
-        ((centre - m.ti) * m.x_per_sample + m.x0).floor()
+    // Project pair centres forward for ownership, even when the join's inverse projection rounds differently.
+    let column = |i: usize| (((i + PAIR / 2) as f64 - m.ti) * m.x_per_sample + m.x0).floor() as isize;
+    let Some((mut first, mut x)) = (0..v.len()).step_by(PAIR).map(|i| (i, column(i))).find(|&(_, x)| x >= 0) else {
+        return;
     };
-    let hh = h as i32;
-    let mut first = 0;
-    while first < pairs && column(first) < 0.0 {
-        first += 1;
-    }
-    // Use forward projection for ownership. The inverse projection in last_before only selects the line join.
-    let mut x = column(first);
-    while first < pairs && (x as usize) < w {
+    while first < v.len() && x < w as isize {
         let c = x as usize;
-        let mut end = first + 1;
-        while end < pairs {
+        let mut end = first + PAIR;
+        while end < v.len() {
             x = column(end);
             if x as usize != c {
                 break;
             }
-            end += 1;
+            end += PAIR;
         }
-        let (mut mn, mut mx) = crate::fastdraw::min_max(&v[first * PAIR..(end * PAIR).min(v.len())]);
+        let (mut mn, mut mx) = crate::fastdraw::min_max(&v[first..end.min(v.len())]);
         first = end;
         if mn > mx {
             continue;
         }
-        if !dots {
-            if let Some((pa, pb)) = last_before(v, m, c) {
-                if pb < mn {
-                    mn = pb;
-                } else if pa > mx {
-                    mx = pa;
-                }
+        if let Some((a, b)) = (!dots).then(|| last_before(v, m, c)).flatten() {
+            if b < mn {
+                mn = b;
+            } else if a > mx {
+                mx = a;
             }
         }
         let (ya, yb) = (mn * m.y_per_volt + m.y0, mx * m.y_per_volt + m.y0);
         let r0 = (ya.min(yb).round() as i32).max(0);
-        let r1 = (ya.max(yb).round() as i32).min(hh - 1);
-        let mut i = r0.max(0) as usize * w + c;
+        let r1 = (ya.max(yb).round() as i32).min(h as i32 - 1);
+        let mut i = r0 as usize * w + c;
         for _ in r0..=r1 {
             map[i] = map[i].saturating_add(wgt);
             i += w;
@@ -95,13 +86,11 @@ pub fn deposit_pairs(map: &mut [u16], w: usize, h: usize, v: &[f32], m: &Map, wg
     }
 }
 
-/// The range of the last pair whose centre lies left of column `c`.
+/// The range of the preceding pair for the legacy line join, including a partial final pair.
 fn last_before(v: &[f32], m: &Map, c: usize) -> Option<(f32, f32)> {
-    // centre of pair i: PAIR * i + PAIR / 2 points, left of the column while below `edge`
     let edge = m.ti + (c as f64 - m.x0) / m.x_per_sample;
-    let i = ((edge - (PAIR / 2) as f64) / PAIR as f64).ceil() as i64 - 1;
-    let p = v.chunks(PAIR).nth(usize::try_from(i).ok()?)?;
-    let (a, b) = p.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &y| (a.min(y), b.max(y)));
+    let past = ((edge - (PAIR / 2) as f64) / PAIR as f64).ceil() as usize;
+    let (a, b) = oos_dsp::kernels::min_max(v.chunks(PAIR).nth(past.checked_sub(1)?)?);
     (a <= b).then_some((a, b))
 }
 
@@ -135,9 +124,17 @@ mod tests {
     fn reference_map(map: &mut [u16], w: usize, v: &[f32], m: &Map, weight: u16, dots: bool) {
         for (c, span) in ranges(v, m, w).into_iter().enumerate() {
             let Some((mut low, mut high)) = span else { continue };
-            if let Some((a, b)) = last_before(v, m, c).filter(|_| !dots) {
-                low = low.min(b);
-                high = high.max(a);
+            if !dots {
+                let edge = m.ti + (c as f64 - m.x0) / m.x_per_sample;
+                let i = ((edge - (PAIR / 2) as f64) / PAIR as f64).ceil() as i64 - 1;
+                if let Some(p) = usize::try_from(i).ok().and_then(|i| v.chunks(PAIR).nth(i)) {
+                    let (a, b) = p.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &y| (a.min(y), b.max(y)));
+                    if b < low && a <= b {
+                        low = b;
+                    } else if a > high && a <= b {
+                        high = a;
+                    }
+                }
             }
             let rows = [low, high].map(|y| (y * m.y_per_volt + m.y0).round() as i32);
             for (r, row) in map.chunks_mut(w).enumerate() {
@@ -158,6 +155,8 @@ mod tests {
             (0.0, 0.5, 0.0),
             (4.25, 0.25, 0.8125),
             (1.0, 0.1, 0.4),
+            (1.0, 0.1, 2.4),  // Inverse projection rounds past the first pair of column 3.
+            (2.5, 0.9, 0.75), // Sparse projection with empty columns.
             (11.0, 0.3333333333333333, 0.0),
             (30.0, 0.4, 0.25),
             (0.0, 0.0, 0.0),
@@ -176,6 +175,19 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn check_weighted_map(v: &[f32], m: &Map, w: usize, k: usize) {
+        let h = 448;
+        for dots in [false, true] {
+            let mut want: Vec<u16> = (0..w * h).map(|i| if i % 3 == 0 { 65530 } else { 7 }).collect();
+            let mut got = want.clone();
+            reference_map(&mut want, w, v, m, 24, dots);
+            deposit_pairs(&mut got, w, h, v, m, 24, dots);
+            if let Some(i) = got.iter().zip(&want).position(|(a, b)| a != b) {
+                panic!("k={k} ti={} dots={dots} at ({}, {}): got {}, expected {}", m.ti, i % w, i / w, got[i], want[i]);
             }
         }
     }
@@ -201,14 +213,7 @@ mod tests {
     /// Software min/max decimation of the raw record per screen column (the columns of `fastdraw::deposit`), without
     /// the join.
     fn soft(raw: &[f32], m: &Map, w: usize) -> Vec<Option<(f32, f32)>> {
-        let first = |c: usize| ((m.ti + (c as f64 - m.x0) / m.x_per_sample).ceil().max(0.0) as usize).min(raw.len());
-        (0..w)
-            .map(|c| {
-                let s = &raw[first(c)..first(c + 1).max(first(c))];
-                let (a, b) = s.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &y| (a.min(y), b.max(y)));
-                (a <= b).then_some((a, b))
-            })
-            .collect()
+        soft_pad(raw, m, w, 0.0)
     }
 
     /// The same, over the samples from `pad` before to `pad` after the column (`pad` < 0 narrows it).
@@ -269,6 +274,7 @@ mod tests {
                 let comp = fpga(&raw, k);
                 let mr = Map { ti: 0.0, x_per_sample: 1.0 / per_column, x0: 0.0, y_per_volt: -56.0, y0: 224.0 };
                 let mc = Map { x_per_sample: 1.0 / POINTS_PER_COLUMN, ..mr };
+                check_weighted_map(&comp, &mc, w, k);
                 let (got, want) = (ranges(&comp, &mc, w), soft(&raw, &mr, w));
                 for c in 0..w {
                     assert!(close(got[c], want[c]), "k {} column {}: {:?} vs {:?}", k, c, got[c], want[c]);
@@ -290,6 +296,7 @@ mod tests {
             for ti in [0.0, 0.37 * k as f64, 1.61 * k as f64] {
                 let mr = Map { ti, x_per_sample: 1.0 / per_column, x0: 0.0, y_per_volt: -56.0, y0: 224.0 };
                 let mc = Map { ti: ti / k as f64, x_per_sample: k as f64 / per_column, ..mr };
+                check_weighted_map(&comp, &mc, w, k);
                 let got = ranges(&comp, &mc, w);
                 // a pair stands for 2k samples around its centre: at most k beyond the column on either side
                 let half = (pairs::BLOCK_K * k) as f64 / 2.0;
