@@ -22,16 +22,24 @@ pub(crate) struct Startup {
 
 impl Startup {
     pub(crate) fn spawn(temporary: PathBuf, card: Option<PathBuf>) -> Self {
+        Self::spawn_with(temporary, |temporary| {
+            Worker::spawn("startup-store", move |text: String| {
+                if !crate::store::setup_on_card(card.as_deref(), &text) {
+                    return Err(std::io::Error::other("startup setup card write failed"));
+                }
+                let opts = oos_hal::fsutil::Opts { dir_sync: oos_hal::fsutil::DirSync::Required, ..Default::default() };
+                oos_hal::fsutil::write_atomic(&temporary, text.as_bytes(), &opts)?;
+                Ok(text)
+            })
+        })
+    }
+
+    fn spawn_with(
+        temporary: PathBuf,
+        spawn_worker: impl FnOnce(PathBuf) -> std::io::Result<Worker<String, Saved>>,
+    ) -> Self {
         let persisted = std::fs::read_to_string(&temporary).ok();
-        let worker = Worker::spawn("startup-store", move |text: String| {
-            if !crate::store::setup_on_card(card.as_deref(), &text) {
-                return Err(std::io::Error::other("startup setup card write failed"));
-            }
-            let opts = oos_hal::fsutil::Opts { dir_sync: oos_hal::fsutil::DirSync::Required, ..Default::default() };
-            oos_hal::fsutil::write_atomic(&temporary, text.as_bytes(), &opts)?;
-            Ok(text)
-        });
-        let worker = match worker {
+        let worker = match spawn_worker(temporary) {
             Ok(w) => Some(w),
             Err(e) => {
                 eprintln!("oos-ui: automatic setup storage unavailable: {}", e);
@@ -49,21 +57,28 @@ impl Startup {
     /// Finish the latest candidate, close admission and join before the caller closes storage.
     /// A deliberate exit can wait for storage; a timeout must never permit writes after data_close.
     pub(crate) fn flush(&mut self, text: String) {
-        let Some(mut w) = self.worker.take() else { return };
+        let report = |e: &dyn std::fmt::Display| eprintln!("oos-ui: startup flush: {}", e);
+        let needs_flush = |persisted: Option<&str>| text.len() <= MAX_TEXT && persisted != Some(text.as_str());
+        let Some(mut w) = self.worker.take() else {
+            if needs_flush(self.persisted.as_deref()) {
+                report(&"latest setup skipped: storage worker unavailable");
+            }
+            return;
+        };
         let finish = |w: &mut Worker<String, Saved>| w.finish().map_err(std::io::Error::other).and_then(|r| r);
         if w.busy() {
             match finish(&mut w) {
                 Ok(saved) => self.persisted = Some(saved),
-                Err(e) => eprintln!("oos-ui: startup flush: {}", e),
+                Err(e) => report(&e),
             }
         }
-        if text.len() <= MAX_TEXT && self.persisted.as_ref() != Some(&text) {
+        if needs_flush(self.persisted.as_deref()) {
             match w.submit(text) {
                 Ok(()) => match finish(&mut w) {
                     Ok(saved) => self.persisted = Some(saved),
-                    Err(e) => eprintln!("oos-ui: startup flush: {}", e),
+                    Err(e) => report(&e),
                 },
-                Err(e) => eprintln!("oos-ui: startup flush: {}", e),
+                Err(e) => report(&e),
             }
         }
         if let Err(e) = w.stop() {
@@ -193,6 +208,46 @@ mod tests {
         at(&mut s, "a", 13);
         at(&mut s, "a", 200);
         assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn flush_after_worker_start_failure_leaves_the_saved_setup_in_place() {
+        let dir = std::env::temp_dir().join(format!("oos-startup-flush-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("setup");
+        std::fs::write(&path, "previous setup").unwrap();
+        let mut s = Startup::spawn_with(path.clone(), |_| Err(std::io::Error::other("injected spawn failure")));
+        s.flush("previous setup".into());
+        s.flush("x".repeat(MAX_TEXT + 1));
+        eprintln!("flushing changed setup");
+        s.flush("x".repeat(MAX_TEXT));
+        let saved = std::fs::read_to_string(&path);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(saved.unwrap(), "previous setup");
+        assert_eq!(s.persisted.as_deref(), Some("previous setup"));
+    }
+
+    #[test]
+    fn flush_reports_only_a_changed_eligible_setup_after_worker_start_fails() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ui::startup_store::tests::flush_after_worker_start_failure_leaves_the_saved_setup_in_place",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            log,
+            concat!(
+                "oos-ui: automatic setup storage unavailable: injected spawn failure\n",
+                "flushing changed setup\n",
+                "oos-ui: startup flush: latest setup skipped: storage worker unavailable\n",
+            ),
+        );
     }
 
     #[test]
