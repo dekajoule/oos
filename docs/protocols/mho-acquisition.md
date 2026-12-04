@@ -347,7 +347,8 @@ at the scale (`CHn_impedance=OMEG_at=S`), then the switch to 50 ohm (`CHn_impeda
 lays over its setting of that scale (`vertical::fifty`; before, one switch at 100 mV/div, `CHn_impedance=FIFTy`); then every combination of two and
 three channels at the time bases of `--quick`, the ADCs read at the first (at a time base between them, OOS takes
 the nearest one's rate in a record as long as the screen: from mho-dev-69, after 2 ms/div with CH1 and CH4 took
-1 ms/div's 10 ms record and filled half the screen, **seen on the unit**: an MHO934, mho-dev-68, issue #248). Their names (`CHn_offset=V_at=S`,
+1 ms/div's 10 ms record and filled half the screen, **seen on the unit**: an MHO934, mho-dev-68, issue #248;
+**verified on the unit**: the same MHO934 with mho-dev-69 at 2 ms/div with every number of channels). Their names (`CHn_offset=V_at=S`,
 `CHn_coupling=`, `CHn_bwlimit=`, `CHn_impedance=`, `combo=`) are none of the names OOS reads a time base or a scale
 from, so time bases and scales read as without `--extended`; from mho-dev-31 on OOS takes the offset, coupling,
 bandwidth limit and channel sets from them (section 11). Every `state` line then also holds `offset1..4`,
@@ -367,7 +368,8 @@ steps, into `mho-fifty-<model>-<date>.txt`, which OOS reads as `/oos/mho-fifty.t
 mho-dev-68 with that recording): from 1 mV/div to 1 V/div the trace read a 50 ohm generator's amplitude as the stock
 system did. Above 1 V/div mho-dev-68 found no 50 ohm setting and left the input
 at 1 Mohm, where a 50 ohm source reads double; from mho-dev-69 OOS takes 1 V/div at most at 50 ohm, as the stock
-system (`Board::dc50_max_scale`).
+system (`Board::dc50_max_scale`). **Verified on the unit** (the same MHO934, mho-dev-69): at 50 ohm the scale goes no
+further than 1 V/div, and a channel above it switched to 50 ohm goes to 1 V/div.
 
 `tools/mho-check.py <scope-ip> --afe-init` records the front ends' set-up at the start of the stock scope program:
 it switches on the trace event of `--afe` (a 16 MiB buffer in memory), restarts the program (`am force-stop`;
@@ -795,7 +797,9 @@ From mho-dev-34 on (**not yet verified on hardware**), from section 12's words a
 - **Peak detect** (the screen's acquisition mode) sets 0x1004 bit 1 below the board's highest rate for the channels
   recorded (4 GSa/s alone, 2 with two, 1 with four), as the stock system does; the record then holds the extremes of
   each interval, and the screen shows the raw points as before (`Plan::peak`). Average and high resolution are
-  computed by the screen from the frames, as before.
+  computed by the screen from the frames, as before. The Average that starts over at a new view (from main, in
+  mho-dev-67): **verified on the unit** (an MHO934, mho-dev-69, issue #248), it starts over when the time base or the
+  scale changes.
 - **A fixed depth** (not Auto) records at the rate the screen computes for it, with the words of the recorded time
   base that ran at that rate, and the depth (0x10e4), segment (0x10e0) and points before and after the trigger
   (0x4050/0x4054) set as for the 4 GSa/s recording of mho-dev-25 (`Settings::plan_deep`), up to 1 M points read.
