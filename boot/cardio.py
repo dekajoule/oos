@@ -53,7 +53,7 @@ def open_card(path, mode):
 
 
 def write_checked(f, area, offset, data, board):
-    """The opened host card receives only named ranges, after a fresh layout check."""
+    """Write a complete selector or a named image range after a fresh layout check."""
     import boardconf
     sector = 512
     boot, recovery, backup, image = (int(board[key]) * sector for key in
@@ -64,7 +64,10 @@ def write_checked(f, area, offset, data, board):
     if area not in ranges:
         raise ValueError("protected storage area")
     start, size = ranges[area]
-    if not data or offset < start or offset + len(data) > start + size:
+    if area in ("boot", "fallback-selector"):
+        if (offset, len(data)) != (start, size):
+            raise ValueError("selector write must cover the complete field")
+    elif not data or offset < start or offset + len(data) > start + size:
         raise ValueError("write outside named storage range")
     f.seek(int(board["OOS_PARM_LBA"]) * sector)
     if boardconf.check_parm(f.read(1024), board):
