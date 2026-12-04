@@ -267,23 +267,17 @@ pub fn fold_t(map: &mut [u16], acc: &mut [u16], w: usize, h: usize, band_cols: u
         let (c_lo, bw) = (b * band_cols, band.len() / hp);
         // Each packed band has hp whole rows. No span starts above r_lo, so its differences are the initial sums.
         let (run, rest) = band[r_lo * bw..r_end * bw].split_at_mut(bw);
-        let mut add_row = |r: usize, sums: &[u16]| {
-            for (x, &v) in map[r * w + c_lo..][..bw].iter_mut().zip(sums) {
-                *x = x.saturating_add(v);
+        let mut following = rest.chunks_exact_mut(bw);
+        for r in r_lo..r_end {
+            if r < h && run.iter().any(|&v| v != 0) {
+                for (pixel, &v) in map[r * w + c_lo..][..bw].iter_mut().zip(run.iter()) {
+                    *pixel = pixel.saturating_add(v);
+                }
             }
-        };
-        if r_lo < h && run.iter().any(|&v| v != 0) {
-            add_row(r_lo, run);
-        }
-        for (r, row) in (r_lo + 1..r_end).zip(rest.chunks_exact_mut(bw)) {
-            let mut o = 0u16;
-            for (v, x) in run.iter_mut().zip(row) {
-                *v = v.wrapping_add(*x);
-                *x = 0;
-                o |= *v;
-            }
-            if o != 0 && r < h {
-                add_row(r, run);
+            if let Some(row) = following.next() {
+                for (sum, diff) in run.iter_mut().zip(row) {
+                    *sum = sum.wrapping_add(std::mem::take(diff));
+                }
             }
         }
         run.fill(0);
