@@ -6,6 +6,7 @@
 //! called from `analyzer_update` through its page in `analysers.rs`.
 
 use super::*;
+use crate::ui::magnetic::Taken;
 
 /// A bus a finding names ("UART 115200 on CH3"), None for plain signals.
 fn bus_name(f: &identify::Finding) -> Option<String> {
@@ -377,6 +378,17 @@ impl Ui {
         (!why.is_empty()).then_some(why)
     }
 
+    /// Voltage, current, input voltage and clock on the grid chosen by `take_waves`.
+    fn power_inputs(taken: &Taken, mode: PowerMode) -> (&[f32], &[f32], &[f32], &[f32]) {
+        let optional = |k: usize| taken.opt.get(k).and_then(Option::as_deref).unwrap_or_default();
+        let (i, vin, clk) = match mode {
+            PowerMode::Ripple => (optional(0), optional(1), &[][..]),
+            PowerMode::Rail => (&[][..], optional(0), optional(1)),
+            _ => (taken.v[1].as_slice(), &[][..], &[][..]),
+        };
+        (&taken.v[0], i, vin, clk)
+    }
+
     /// Power analysis of the record: the rows of the page for its mode.
     pub(super) fn power_update(&mut self, rec: &Record) {
         let mode = self.m.pw_mode;
@@ -394,20 +406,12 @@ impl Ui {
                 return;
             }
         };
-        let v = taken.v[0].clone();
+        let (v, i, vin, clk) = Self::power_inputs(&taken, mode);
         let dt = taken.dt;
-        let opt = |k: usize| taken.opt.get(k).and_then(|s| s.clone()).unwrap_or_default();
-        let i = if matches!(mode, PowerMode::Ripple) {
-            opt(0)
-        } else if matches!(mode, PowerMode::Rail) {
-            Vec::new()
-        } else {
-            taken.v[1].clone()
-        };
         self.azr.power = match mode {
             PowerMode::Quality => {
-                let q = power::quality(&v, &i, dt, fline);
-                match self.power_quality_reason(&v, &i, &q) {
+                let q = power::quality(v, i, dt, fline);
+                match self.power_quality_reason(v, i, &q) {
                     Some(why) => why,
                     None => vec![
                         format!("Vrms {}   Irms {}", si(q.vrms, "V"), si(q.irms, "A")),
@@ -423,7 +427,7 @@ impl Ui {
                 }
             }
             PowerMode::Harmonics => {
-                let h = power::harmonics(&i, dt, None, 15);
+                let h = power::harmonics(i, dt, None, 15);
                 let mut out = vec!["Current harmonics vs. IEC 61000-3-2 class A".to_string()];
                 out.extend(h.iter().map(|(n, a, lim, pass)| {
                     format!(
@@ -437,7 +441,7 @@ impl Ui {
                 out
             }
             PowerMode::Switching => {
-                let s = power::switching(&v, &i, dt, 10.0);
+                let s = power::switching(v, i, dt, 10.0);
                 vec![
                     format!("E on {}   E off {}", si(s.e_on, "J"), si(s.e_off, "J")),
                     format!("E cond {}   P avg {}", si(s.e_cond, "J"), si(s.p_avg, "W")),
@@ -448,44 +452,36 @@ impl Ui {
                 ]
             }
             PowerMode::Ripple => {
-                let (pp, ac) = power::ripple(&v);
-                let (pk, tpk, i2t) = if i.is_empty() { (f64::NAN, f64::NAN, f64::NAN) } else { power::inrush(&i, dt) };
-                let fl = fline.unwrap_or_else(|| power::line_hz(&v, dt));
-                let fs = fsw.unwrap_or_else(|| power::switch_hz(&v, dt));
-                let line = power::tone_ripple(&v, dt, fl);
-                let sw = power::switching_ripple(&v, dt, fs);
+                let (pp, ac) = power::ripple(v);
+                let (pk, tpk, i2t) = if i.is_empty() { (f64::NAN, f64::NAN, f64::NAN) } else { power::inrush(i, dt) };
+                let fl = fline.unwrap_or_else(|| power::line_hz(v, dt));
+                let fs = fsw.unwrap_or_else(|| power::switch_hz(v, dt));
+                let line = power::tone_ripple(v, dt, fl);
+                let sw = power::switching_ripple(v, dt, fs);
                 let mut rows = vec![
                     format!("Ripple {} pp   {} rms AC", si(pp, "V"), si(ac, "V")),
                     format!("Line {}  {} pp  {} rms", si(fl, "Hz"), si(line.pp, "V"), si(line.rms, "V")),
                     format!("Switch {}  {} pp  {} rms", si(fs, "Hz"), si(sw.pp, "V"), si(sw.rms, "V")),
                     format!("Inrush peak {} at {}   I\u{b2}t {}", si(pk, "A"), si(tpk, "s"), si(i2t, "A\u{b2}s")),
                 ];
-                let vin = opt(1);
                 if !vin.is_empty() {
                     rows.push(format!(
                         "Turn on {}   turn off {}",
-                        si(power::turn_on_time(&vin, &v, dt), "s"),
-                        si(power::turn_off_time(&vin, &v, dt), "s")
+                        si(power::turn_on_time(vin, v, dt), "s"),
+                        si(power::turn_off_time(vin, v, dt), "s")
                     ));
                 }
                 rows
             }
             PowerMode::Capacitance => {
                 vec![
-                    format!("C {}", si(power::input_capacitance(&v, &i, dt), "F")),
+                    format!("C {}", si(power::input_capacitance(v, i, dt), "F")),
                     "The record is the turn-on event".into(),
                 ]
             }
             PowerMode::Rail => {
-                let vin = opt(0);
-                let clk = opt(1);
-                let r = power::rail(
-                    &v,
-                    dt,
-                    reference,
-                    (!vin.is_empty()).then_some(vin.as_slice()),
-                    (!clk.is_empty()).then_some(clk.as_slice()),
-                );
+                let r =
+                    power::rail(v, dt, reference, (!vin.is_empty()).then_some(vin), (!clk.is_empty()).then_some(clk));
                 let refn = reference.map(|v| si(v, "V")).unwrap_or_else(|| "top".into());
                 vec![
                     format!("Overshoot {}   undershoot {}", si(r.overshoot, "V"), si(r.undershoot, "V")),
@@ -494,5 +490,170 @@ impl Ui {
                 ]
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::testkit::demo_ui;
+
+    #[test]
+    fn power_inputs_borrow_the_aligned_columns() {
+        use std::ptr::eq;
+        use PowerMode::*;
+
+        let mut taken = Taken { t0: 0.0, dt: 1e-4, v: vec![vec![1.0; 8], vec![2.0; 8]], opt: vec![], moved: true };
+        for mode in [Quality, Harmonics, Switching, Capacitance] {
+            let (v, i, vin, clk) = Ui::power_inputs(&taken, mode);
+            assert!(eq(v, taken.v[0].as_slice()), "{mode:?} voltage");
+            assert!(eq(i, taken.v[1].as_slice()), "{mode:?} current");
+            assert!(vin.is_empty() && clk.is_empty());
+        }
+
+        taken.v.truncate(1);
+        taken.opt = vec![Some(vec![3.0; 8]), Some(vec![4.0; 8])];
+        let first = taken.opt[0].as_deref().unwrap();
+        let second = taken.opt[1].as_deref().unwrap();
+
+        let (v, i, vin, clk) = Ui::power_inputs(&taken, Ripple);
+        assert!(eq(v, taken.v[0].as_slice()));
+        assert!(eq(i, first) && eq(vin, second) && clk.is_empty());
+
+        let (v, i, vin, clk) = Ui::power_inputs(&taken, Rail);
+        assert!(eq(v, taken.v[0].as_slice()));
+        assert!(i.is_empty() && eq(vin, first) && eq(clk, second));
+
+        taken.opt = vec![None, Some(Vec::new())];
+        for mode in [Ripple, Rail] {
+            let (_, i, vin, clk) = Ui::power_inputs(&taken, mode);
+            assert!(i.is_empty() && vin.is_empty() && clk.is_empty(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn power_rows_match_the_baseline() {
+        use PowerMode::*;
+        use WaveId::Ref;
+
+        let mut ui = demo_ui();
+        ui.m.view = AView::Power;
+        ui.last[0] = None;
+        (ui.m.pw_v, ui.m.pw_i) = (Ref(0), Ref(1));
+        (ui.m.pw_vin, ui.m.pw_clk) = (Some(Ref(2)), Some(Ref(3)));
+        (ui.m.pw_fline, ui.m.pw_fsw) = (128.0, 256.0);
+        ui.m.pw_ref = Some(2.0);
+
+        // Voltage and input start on a coarser grid than current and clock.
+        let dt = 1.0 / 16_384.0;
+        let v = (0..512).map(|k| if k % 64 < 32 { -2.0 } else { 4.0 }).collect();
+        let i = (0..1024).map(|k| if (k + 16) % 128 < 64 { -0.5 } else { 1.0 }).collect();
+        let vin = (0..512).map(|k| if k < 128 { 0.0 } else { 5.0 }).collect();
+        let clk = (0..1024).map(|k| if k < 384 { 0.0 } else { 3.0 }).collect();
+        ui.refs[0] = Some(RefWave::test(v, 2.0 * dt, 0.0));
+        ui.refs[1] = Some(RefWave::test(i, dt, 0.0));
+        ui.refs[2] = Some(RefWave::test(vin, 2.0 * dt, 0.0));
+        ui.refs[3] = Some(RefWave::test(clk, dt, 0.0));
+
+        let check = |ui: &mut Ui, mode, expected: &[&str]| {
+            ui.m.pw_mode = mode;
+            ui.analyzer_update();
+            assert_eq!(ui.azr.power, expected, "{mode:?}");
+        };
+
+        // These are the complete rows from the same fixture before borrowing the aligned columns.
+        check(
+            &mut ui,
+            Quality,
+            &[
+                "Vrms 3.14 V   Irms 791 mA",
+                "P 1.41 W   S 2.48 VA   Q -2.04 var",
+                "PF 0.568   phase -43.6°   f 128 Hz",
+                "crest V 1.27   crest I 1.26   8 cycles",
+            ],
+        );
+        check(
+            &mut ui,
+            Harmonics,
+            &[
+                "Current harmonics vs. IEC 61000-3-2 class A",
+                "H1      675 mA  limit          -  pass",
+                "H2     0.00 pA  limit     1.08 A  pass",
+                "H3      225 mA  limit     2.30 A  pass",
+                "H4     0.00 pA  limit     430 mA  pass",
+                "H5      135 mA  limit     1.14 A  pass",
+                "H6     0.00 pA  limit     300 mA  pass",
+                "H7     96.9 mA  limit     770 mA  pass",
+                "H8     0.00 pA  limit     230 mA  pass",
+                "H9     75.6 mA  limit     400 mA  pass",
+                "H10    0.00 pA  limit     184 mA  pass",
+                "H11    62.1 mA  limit     330 mA  pass",
+                "H12    0.00 pA  limit     153 mA  pass",
+                "H13    52.8 mA  limit     210 mA  pass",
+                "H14    0.00 pA  limit     131 mA  pass",
+                "H15    46.0 mA  limit     150 mA  pass",
+            ],
+        );
+        check(
+            &mut ui,
+            Switching,
+            &[
+                "E on -48.8 µJ   E off 1.55 mJ",
+                "E cond 1.12 mJ   P avg 1.41 W",
+                "dv/dt ---- V/s / ---- V/s",
+                "di/dt ---- A/s / ---- A/s",
+                "RDS(on) ---- Ω",
+                "15 transitions",
+            ],
+        );
+        check(
+            &mut ui,
+            Ripple,
+            &[
+                "Ripple 6.00 V pp   2.98 V rms AC",
+                "Line 128 Hz  7.65 V pp  2.70 V rms",
+                "Switch 256 Hz  0.00 pV pp  0.00 pV rms",
+                "Inrush peak 1.00 A at 2.93 ms   I²t 39.1 mA²s",
+                "Turn on 3.97 ms   turn off ---- s",
+            ],
+        );
+        check(&mut ui, Capacitance, &["C 2.61 mF", "The record is the turn-on event"]);
+        check(
+            &mut ui,
+            Rail,
+            &["Overshoot 2.00 V   undershoot 4.00 V", "DC 1.00 V   turn-on max 4.00 V", "Reference 2.00 V"],
+        );
+
+        ui.refs[1] = None;
+        check(
+            &mut ui,
+            Ripple,
+            &[
+                "Ripple 6.00 V pp   3.00 V rms AC",
+                "Line 128 Hz  7.64 V pp  2.70 V rms",
+                "Switch 256 Hz  0.00 pV pp  0.00 pV rms",
+                "Inrush peak ---- A at ---- s   I²t ---- A²s",
+                "Turn on 3.97 ms   turn off ---- s",
+            ],
+        );
+        check(&mut ui, Quality, &["R2 is empty: Switch on source in the menu"]);
+
+        ui.refs[2] = None;
+        ui.m.pw_clk = None;
+        ui.m.pw_ref = None;
+        check(
+            &mut ui,
+            Ripple,
+            &[
+                "Ripple 6.00 V pp   3.00 V rms AC",
+                "Line 128 Hz  7.64 V pp  2.70 V rms",
+                "Switch 256 Hz  0.00 pV pp  0.00 pV rms",
+                "Inrush peak ---- A at ---- s   I²t ---- A²s",
+            ],
+        );
+        check(&mut ui, Rail, &["Overshoot 0 V   undershoot 6.00 V", "DC 1.00 V   turn-on max 4.00 V", "Reference top"]);
+
+        ui.refs[0] = None;
+        check(&mut ui, Rail, &["R1 is empty: Switch on source in the menu"]);
     }
 }
