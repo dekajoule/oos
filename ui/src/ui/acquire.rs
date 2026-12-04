@@ -837,6 +837,7 @@ impl Ui {
 
     /// Up to `k` records from the source, each through the zone and protocol triggers before it is kept.
     fn step_records(&mut self, take: &mut StepTake, k: usize, dt_wall: f64, hw_seg: bool) {
+        let mut catalog_pending = false;
         for _ in 0..k {
             let t0 = std::time::Instant::now();
             let r = self.acquire_bus_candidate(dt_wall / k as f64);
@@ -865,6 +866,13 @@ impl Ui {
                     self.m.status = TrigStatus::Wait;
                 }
                 Some(rec) => {
+                    let reread = rec.raw.as_ref().is_some_and(|r| r.frame.reread);
+                    // Snapshot the newest delivery before a final reread replaces its inputs.
+                    if reread && catalog_pending {
+                        self.start_catalog_statistics();
+                    }
+                    catalog_pending = !reread;
+                    take.reread += usize::from(reread);
                     if self.step_commit(rec, take, hw_seg) {
                         break;
                     }
@@ -874,6 +882,9 @@ impl Ui {
             if self.m.run == RunState::Stop && self.stop.final_until.is_none() {
                 break;
             }
+        }
+        if catalog_pending {
+            self.start_catalog_statistics();
         }
     }
 
@@ -921,7 +932,6 @@ impl Ui {
         if take.deep_raw && rec.raw.as_ref().is_some_and(|r| crate::deepmeas::deep_raw_frame(&r.frame)) {
             take.raw_rec = Some(rec.clone());
         }
-        take.reread += rec.raw.as_ref().is_some_and(|r| r.frame.reread) as usize;
         self.last[0] = Some(rec);
         self.cleared = false;
         take.got += 1;
@@ -1113,14 +1123,7 @@ impl Ui {
             self.trend_update(self.results.rows.is_empty(), &rows);
             self.results.rows.resize(rows.len(), MStat::default());
             self.counter_update();
-            for (i, row) in rows.iter().enumerate() {
-                if row.computing {
-                    if let Some(entry) =
-                        i.checked_sub(self.m.meas.len() + self.m.meas2.len()).and_then(|i| self.m.cat.get(i)).copied()
-                    {
-                        self.queue_catalog_statistics(entry, self.counts.wfm_total);
-                    }
-                }
+            for (i, row) in rows.iter().take(self.m.meas.len() + self.m.meas2.len()).enumerate() {
                 if row.v.is_finite() {
                     self.results.rows[i].add(row.v);
                 }

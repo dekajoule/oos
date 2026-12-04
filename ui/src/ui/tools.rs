@@ -168,13 +168,8 @@ impl Ui {
         self.relayout();
     }
 
-    pub(super) fn accept_catalog_stat(
-        &mut self,
-        entry: (u16, WaveId, WaveId, WaveId, WaveId),
-        value: f64,
-        capture: u64,
-    ) {
-        if capture == 0 || capture != self.counts.wfm_total || self.record_mode() || !value.is_finite() {
+    pub(super) fn accept_catalog_stat(&mut self, entry: (u16, WaveId, WaveId, WaveId, WaveId), value: f64) {
+        if self.record_mode() || !value.is_finite() {
             return;
         }
         let Some(index) = self.m.cat.iter().position(|row| *row == entry) else { return };
