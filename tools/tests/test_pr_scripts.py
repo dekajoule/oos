@@ -47,7 +47,6 @@ def ago(hours):
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-@unittest.skipUnless(shutil.which("jq"), "needs jq")
 def alternatives(pattern):
     """The single patterns an extended regular expression of literals, groups and `|` stands for:
     `^(a/|b/(c|d)\\.rs$)` gives `^a/`, `^b/c\\.rs$`, `^b/d\\.rs$`."""
@@ -86,6 +85,7 @@ def alternatives(pattern):
     return expand(pattern)
 
 
+@unittest.skipUnless(shutil.which("jq"), "needs jq")
 class PullRequests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="oos-pr-"))
