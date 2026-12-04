@@ -7,6 +7,7 @@ use super::*;
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
+    ops::Deref,
     sync::Arc,
 };
 
@@ -18,7 +19,30 @@ pub(super) struct Signal {
     pub input: crate::wave::SampleKind,
     pub t0: f64,
     pub dt: f64,
-    pub v: Arc<Vec<f32>>,
+    pub v: Samples,
+}
+
+/// An immutable channel of a retained frame, or shared computed, reference or processed samples.
+pub(super) enum Samples {
+    Shared(Arc<Vec<f32>>),
+    Raw { frame: Arc<crate::board::Frame>, channel: usize },
+}
+
+impl Samples {
+    pub(super) fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Shared(samples) => samples,
+            Self::Raw { frame, channel } => &frame.ch[*channel],
+        }
+    }
+}
+
+impl Deref for Samples {
+    type Target = [f32];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
 }
 struct Job {
     slot: usize,
@@ -91,20 +115,20 @@ fn math_raw(r: &crate::wave::Record) -> Option<&crate::wave::Raw> {
 }
 
 /// Sample only within the source's physical record. Never extrapolate a rail.
-fn sample(w: &Signal, time: f64) -> f32 {
-    let x = (time - w.t0) / w.dt;
+fn sample(v: &[f32], t0: f64, dt: f64, time: f64) -> f32 {
+    let x = (time - t0) / dt;
     let nearest = x.round();
     let x = if (x - nearest).abs() < 1e-6 { nearest } else { x };
-    if x < 0.0 || x > w.v.len().saturating_sub(1) as f64 {
+    if x < 0.0 || x > v.len().saturating_sub(1) as f64 {
         return f32::NAN;
     }
     let i = x.floor() as usize;
-    let a = w.v[i];
+    let a = v[i];
     let fraction = (x - i as f64) as f32;
     if fraction == 0.0 {
         return a;
     }
-    let b = w.v.get(i + 1).copied().unwrap_or(a);
+    let b = v.get(i + 1).copied().unwrap_or(a);
     a + (b - a) * fraction
 }
 
@@ -132,7 +156,10 @@ fn compute_job(job: &Job) -> Result<Signal, &'static str> {
     let aligned: Vec<_> = job
         .inputs
         .iter()
-        .map(|(id, w)| (*id, (0..n).map(|i| sample(w, start + i as f64 * dt)).collect::<Vec<_>>()))
+        .map(|(id, w)| {
+            let v = w.v.as_slice();
+            (*id, (0..n).map(|i| sample(v, w.t0, w.dt, start + i as f64 * dt)).collect::<Vec<_>>())
+        })
         .collect();
     let c = job.config;
     let input = job
@@ -163,7 +190,7 @@ fn compute_job(job: &Job) -> Result<Signal, &'static str> {
                 input: crate::wave::SampleKind::Raw,
                 t0: 0.0,
                 dt: df,
-                v: Arc::new(spectrum.iter().map(|&v| oos_dsp::math::dbv(v) as f32).collect()),
+                v: Samples::Shared(Arc::new(spectrum.iter().map(|&v| oos_dsp::math::dbv(v) as f32).collect())),
             });
         }
         let b = aligned.get(1).map_or(&[][..], |x| x.1.as_slice());
@@ -175,7 +202,7 @@ fn compute_job(job: &Job) -> Result<Signal, &'static str> {
         }
         v
     };
-    Ok(Signal { input, t0: start, dt, v: Arc::new(v) })
+    Ok(Signal { input, t0: start, dt, v: Samples::Shared(Arc::new(v)) })
 }
 
 impl Ui {
@@ -360,14 +387,14 @@ impl Ui {
                     input: if r.peak { crate::wave::SampleKind::Peak } else { r.input },
                     t0: self.source_time_origin(WaveId::Ch(id), raw.t0 - raw.i0 as f64 * raw.frame.dt),
                     dt: raw.frame.dt,
-                    v: Arc::new(raw.frame.ch[id].clone()),
+                    v: Samples::Raw { frame: Arc::clone(&raw.frame), channel: id },
                 }));
             }
             return Some(Arc::new(Signal {
                 input: self.wave_input(r, WaveId::Ch(id)),
                 t0: self.source_time_origin(WaveId::Ch(id), r.t0),
                 dt: r.dt,
-                v: Arc::new(r.ch[id].clone()),
+                v: Samples::Shared(Arc::new(r.ch[id].clone())),
             }));
         }
         if id < MATH_REF_BASE {
@@ -378,7 +405,7 @@ impl Ui {
             input: r.input,
             t0: self.source_time_origin(WaveId::Ref(id - MATH_REF_BASE), r.t0),
             dt: r.dt,
-            v: Arc::clone(&r.v),
+            v: Samples::Shared(Arc::clone(&r.v)),
         }))
     }
 
@@ -619,6 +646,77 @@ mod tests {
         assert_eq!(value.v.len(), BACKGROUND + 1);
         assert!(value.v.iter().all(|&v| v == 7.0));
     }
+    #[test]
+    fn background_math_keeps_the_native_channel_after_record_replacement() {
+        let mut ui = refs();
+        (ui.m.math, ui.m.math_a, ui.m.math_lin) = (MathOp::Lin, 1, (3.0, 1.0));
+        ui.m.ch[1].on = true;
+        ui.m.deskew_ch[1] = 0.125;
+        let n = BACKGROUND + 1;
+        let frame = Arc::new(crate::board::Frame {
+            ch: [vec![9.0; 8], vec![2.0; n], Vec::new(), Vec::new()],
+            dt: 0.25,
+            ..Default::default()
+        });
+        let mut rec = Ui::blank_record();
+        rec.ch[1] = vec![8.0; 8];
+        rec.raw = Some(crate::wave::Raw { frame: Arc::clone(&frame), i0: 4, i1: 12, t0: 0.5, conditioned: true });
+        ui.last[0] = Some(rec);
+        let (worker, requests, _finished) = Worker::manual();
+        ui.math.state.borrow_mut().worker = Some(worker);
+        assert!(ui.math_record(0).unwrap().is_none());
+        let job = requests.try_recv().unwrap();
+        let held = &job.inputs[0].1;
+        let owner = Arc::downgrade(&frame);
+        let samples = frame.ch[1].as_ptr();
+        assert_eq!(held.v.as_ptr(), samples);
+        assert_eq!((held.input, held.t0, held.dt, held.v.len()), (crate::wave::SampleKind::Raw, -0.625, 0.25, n));
+
+        let mut replacement = Ui::blank_record();
+        replacement.ch[1] = vec![4.0; 8];
+        ui.last[0] = Some(replacement);
+        drop(frame);
+
+        assert_eq!(held.v.as_ptr(), samples);
+        assert!(held.v.iter().all(|&v| v == 2.0));
+        let result = compute_job(&job).unwrap();
+        assert_eq!((result.t0, result.dt, result.v.len()), (-0.625, 0.25, n));
+        assert!(result.v.iter().all(|&v| v == 7.0));
+        drop(job);
+        assert!(owner.upgrade().is_none());
+    }
+
+    #[test]
+    fn math_fft_of_a_native_channel_matches_the_same_samples_in_a_reference() {
+        let mut ui = refs();
+        (ui.m.math, ui.m.math_a) = (MathOp::Fft, 0);
+        ui.m.ch[0].on = true;
+        let dt = 0.25;
+        let samples: Vec<_> = (0..128).map(|i| (i as f32 * 0.3).sin()).collect();
+        ui.refs[0] = Some(RefWave::test(samples.clone(), dt, -0.5));
+        let reference = ui.math_source_record(MATH_REF_BASE, 0).unwrap();
+        assert_eq!(reference.v.as_ptr(), ui.refs[0].as_ref().unwrap().v.as_ptr());
+
+        let mut rec = Ui::blank_record();
+        rec.raw = Some(crate::wave::Raw {
+            frame: Arc::new(crate::board::Frame {
+                ch: [samples, Vec::new(), Vec::new(), Vec::new()],
+                dt,
+                ..Default::default()
+            }),
+            i0: 4,
+            i1: 12,
+            t0: 0.5,
+            conditioned: true,
+        });
+        ui.last[0] = Some(rec);
+        let raw_fft = ui.math_record(0).unwrap().unwrap();
+        ui.m.math_a = MATH_REF_BASE;
+        let ref_fft = ui.math_record(0).unwrap().unwrap();
+        assert_eq!((raw_fft.input, raw_fft.t0, raw_fft.dt), (ref_fft.input, ref_fft.t0, ref_fft.dt));
+        assert_eq!(raw_fft.v.as_slice(), ref_fft.v.as_slice());
+    }
+
     // Break it catches: a math channel over a HiRes record that takes the samples before the average from the
     // retained frame and calls them raw, so its FFT shows bandwidth the averaged record does not hold.
     #[test]
@@ -642,6 +740,7 @@ mod tests {
         ui.last[0] = Some(rec);
         let s = ui.math_source_record(0, 0).unwrap();
         assert_eq!((s.input, s.dt, s.v.len()), (crate::wave::SampleKind::HiRes, 1e-3, 128));
+        assert!(s.v.iter().all(|&v| v == 0.5));
     }
 
     #[test]
