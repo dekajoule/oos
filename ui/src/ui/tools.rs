@@ -217,6 +217,17 @@ impl Ui {
         oos_dsp::measure::Clip::of(vmin, vmax, (lo as f64, hi as f64), tol)
     }
 
+    /// Channel `c` is on and its record reaches an end of the range its samples can read (`channel_clip`): what it
+    /// shows there is the limit of the converter, not the signal. False without a range (demo, replay) and in record
+    /// mode. The plot says so in red and `:CHANnel<n>:CLIPping?` answers it.
+    pub fn channel_clipping(&self, c: usize) -> bool {
+        if self.record_mode() || !self.m.ch.get(c).is_some_and(|ch| ch.on) {
+            return false;
+        }
+        let clip = self.channel_clip(c);
+        clip.top || clip.bottom || clip.all
+    }
+
     /// Max or Min of channel `c` as `meas_unclipped` reads it, when it is a number.
     fn meas_unclipped_basic(&self, c: usize, k: Meas) -> Option<f64> {
         Some(self.meas_unclipped(WaveId::Ch(c), k)).filter(|v| v.is_finite())
