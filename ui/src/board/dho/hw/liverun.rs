@@ -423,7 +423,7 @@ const CASES: &[Case] = &[
     Case {
         name: "auto-ch1-200us-compressed-then-stop-raw",
         compress: true,
-        model: |m| (ch(m, &[0]), tdiv(m, 2e-4)).0,
+        model: |m| (ch(m, &[0]), tdiv(m, 2e-4), m.dots = Dots::Off).0,
         freq_hz: 1e3,
         square: true,
         period_us: Some(1_000),
