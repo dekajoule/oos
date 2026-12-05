@@ -5,12 +5,16 @@
 //! brightness per picture, hardware trigger status, hardware segments, the fast path for queued frames and hardware
 //! averaging. STOP and SINGLE are in `stop_tests.rs`, other tests of the screen in `tests.rs`.
 
+/// The variable `demo_step_disables_hardware_draw_workers` sets for its child; without it the child does nothing.
+const DEMO_GATE_CHILD: &str = "OOS_DEMO_GATE_CHILD";
+
 // Other screens change the process-wide worker gate. Run just the Demo step in a fresh test process.
 #[test]
 fn demo_step_disables_hardware_draw_workers() {
     let child = "ui::acquisition_tests::demo_worker_gate_child";
     let out = std::process::Command::new(std::env::current_exe().expect("the test program"))
         .args(["--ignored", "--exact", child])
+        .env(DEMO_GATE_CHILD, "1")
         .output()
         .expect("start the isolated Demo test");
     let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -21,6 +25,11 @@ fn demo_step_disables_hardware_draw_workers() {
 #[test]
 #[ignore = "run in its own process by demo_step_disables_hardware_draw_workers"]
 fn demo_worker_gate_child() {
+    // A run of all ignored tests must not toggle the process-wide worker gate while other tests run.
+    if std::env::var_os(DEMO_GATE_CHILD).is_none() {
+        eprintln!("{DEMO_GATE_CHILD} is not set, nothing to do (see demo_step_disables_hardware_draw_workers)");
+        return;
+    }
     let mut ui = super::testkit::demo_ui();
     crate::drawpipe::set_enabled(true);
     ui.step(0.02);
