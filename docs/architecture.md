@@ -480,10 +480,13 @@ This policy is host-tested with injected time and event-controlled
 writes, not yet verified on hardware.
 
 `oos-ui --safe` starts with the default setup: neither `/tmp/oos-ui.setup` nor the card's copy is restored, and the
-toast "Safe start: defaults" says so. When `/oos` is mounted read-write by `/proc/mounts`, the card's copy is renamed
-to `oos-ui.setup.bad`; earlier ones move on to `.bad.1` and `.bad.2`, and the oldest is dropped, so at most three
-are kept. Without `/oos`, with `/oos` read-only, or while the update state names an image on trial (or cannot be
-read), nothing is renamed: the start-up watcher judges a trial. The defaults then follow the same stability window
-as any setup before they replace the card's copy. The system settings (`/oos/system.conf`) and the RUN latch of
-[memory.md](memory.md) are read as on every start. Nothing passes `--safe` yet. This is host-tested with temporary
-directories and injected mount tables, not yet verified on hardware.
+toast "Safe start: defaults" says so (it may pass while the start-up screen shows; the line on stderr is the record).
+The RAM copy is removed, so a later restart without `--safe` in the same boot does not load it again. When `/oos` is
+mounted read-write by `/proc/mounts`, the card's copy is renamed to `oos-ui.setup.bad`; earlier ones move on to
+`.bad.1` and `.bad.2`, and the oldest is dropped, so at most three are kept. The defaults then follow the same
+stability window as any setup before they take the card's place. Without `/oos`, with `/oos` read-only, while the
+update state names an image on trial (or cannot be read: the start-up watcher judges a trial), or when there is no
+card copy or renaming it fails, nothing is renamed, and the rest of the process keeps setups in RAM only, so the card's
+copy stays as it was. The system settings (`/oos/system.conf`) and the RUN latch of [memory.md](memory.md) are read as
+on every start. Nothing passes `--safe` yet. This is host-tested with temporary directories and injected mount tables,
+not yet verified on hardware.

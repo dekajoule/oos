@@ -5,7 +5,9 @@
 //! start (`oos-ui --safe`), which leaves the saved setup out and sets the card's copy aside.
 
 use super::worker::Worker;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
@@ -15,16 +17,40 @@ const MAX_TEXT: usize = 64 * 1024;
 const KEPT: usize = 3;
 type Saved = std::io::Result<String>;
 
-/// `--safe`, after the setup was left out: sets the card's setup aside and says so on the screen.
+/// Set by a safe start that left the card's setup in place: `Startup::spawn` keeps to RAM for the rest of the process.
+static CARD_KEPT: AtomicBool = AtomicBool::new(false);
+
+/// `--safe`, after the setup was left out: removes the RAM copy, sets the card's setup aside and says so on the
+/// screen. When the card's setup stays in place, nothing of this process replaces it.
 pub(crate) fn safe_start(ui: &mut super::Ui) {
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    let state = Path::new(oos_hal::update::STATE_PATH);
-    match quarantine(Path::new("/oos/oos-ui.setup"), &mounts, state) {
-        Ok(Some(bad)) => eprintln!("oos-ui: safe start: card setup set aside as {}", bad.display()),
-        Ok(None) => eprintln!("oos-ui: safe start: card setup left in place"),
-        Err(e) => eprintln!("oos-ui: safe start: card setup not set aside: {}", e),
+    let (ram, card) = (Path::new("/tmp/oos-ui.setup"), Path::new("/oos/oos-ui.setup"));
+    let set_aside = safe_start_in(ui, ram, card, &mounts, Path::new(oos_hal::update::STATE_PATH));
+    CARD_KEPT.store(!set_aside, Ordering::Relaxed);
+}
+
+/// The card copy automatic storage may replace: none after a safe start that left it in place (`kept`).
+fn card_of_run(card: Option<PathBuf>, kept: bool) -> Option<PathBuf> {
+    card.filter(|_| !kept)
+}
+
+/// `safe_start` on the files given; whether the card's setup was set aside.
+fn safe_start_in(ui: &mut super::Ui, ram: &Path, card: &Path, mounts: &str, state: &Path) -> bool {
+    if let Err(e) = std::fs::remove_file(ram).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    {
+        eprintln!("oos-ui: safe start: {}: {}", ram.display(), e);
     }
     ui.toast("Safe start: defaults");
+    let kept = match quarantine(card, mounts, state) {
+        Ok(Some(bad)) => {
+            eprintln!("oos-ui: safe start: card setup set aside as {}", bad.display());
+            return true;
+        }
+        Ok(None) => "left in place".to_string(),
+        Err(e) => format!("not set aside: {}", e),
+    };
+    eprintln!("oos-ui: safe start: card setup {}; setups of this run are kept in RAM only", kept);
+    false
 }
 
 /// Renames `card` to `<card>.bad`, the older ones on to `.bad.1` and `.bad.2`, the oldest dropped; the directory
@@ -46,7 +72,7 @@ fn quarantine(card: &Path, mounts: &str, state: &Path) -> std::io::Result<Option
     };
     for n in (1..KEPT).rev() {
         match std::fs::rename(bad(n - 1), bad(n)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
     }
@@ -71,6 +97,7 @@ pub(crate) struct Startup {
 
 impl Startup {
     pub(crate) fn spawn(temporary: PathBuf, card: Option<PathBuf>) -> Self {
+        let card = card_of_run(card, CARD_KEPT.load(Ordering::Relaxed));
         Self::spawn_with(temporary, |temporary| {
             Worker::spawn("startup-store", move |text: String| {
                 if !crate::store::setup_on_card(card.as_deref(), &text) {
@@ -423,33 +450,49 @@ mod tests {
     }
 
     #[test]
-    fn after_a_safe_start_the_defaults_reach_the_card_only_after_the_stability_window() {
-        let card = Card::new("window", Some("rw"));
-        let ram = card.dir.join("ram.setup");
-        std::fs::write(card.setup(), "crashing").unwrap();
-        std::fs::write(&ram, "crashing").unwrap();
-        card.safe().unwrap();
-        let mut s = Startup::spawn(ram.clone(), Some(card.setup()));
-        at(&mut s, "defaults", 0);
-        at(&mut s, "defaults", 9);
-        assert!(!s.pending());
-        assert_eq!(card.read("oos-ui.setup"), None, "a crash now finds no setup on the card");
-        at(&mut s, "defaults", 10);
-        assert!(s.pending());
-        s.flush("defaults".into());
-        assert_eq!(card.read("oos-ui.setup").as_deref(), Some("defaults"));
-        assert_eq!(std::fs::read_to_string(&ram).unwrap(), "defaults");
-        assert_eq!(card.read("oos-ui.setup.bad").as_deref(), Some("crashing"));
+    fn after_a_safe_start_the_defaults_replace_only_a_card_setup_set_aside_and_only_after_the_window() {
+        let trial = "current.build 20261205-120000\ntrial 1\nmode oneshot\n";
+        for (name, state, set_aside) in [("window", None, true), ("window-trial", Some(trial), false)] {
+            let card = Card::new(name, Some("rw"));
+            let ram = card.dir.join("ram.setup");
+            std::fs::write(card.setup(), "crashing").unwrap();
+            std::fs::write(&ram, "crashing").unwrap();
+            if let Some(state) = state {
+                std::fs::write(card.dir.join("state"), state).unwrap();
+            }
+            let mut ui = crate::ui::Ui::new(crate::wave::Source::Demo { t: 0.0 });
+            let state = card.dir.join("state");
+            assert_eq!(safe_start_in(&mut ui, &ram, &card.setup(), &card.mounts, &state), set_aside, "{}", name);
+            assert_eq!(crate::ui::testkit::toast_text(&ui), Some("Safe start: defaults"));
+            assert!(!ram.exists(), "{}: a restart without --safe must not find the RAM copy", name);
+            let kept = card.read("oos-ui.setup");
+            let mut s = Startup::spawn(ram.clone(), card_of_run(Some(card.setup()), !set_aside));
+            at(&mut s, "defaults", 0);
+            at(&mut s, "defaults", 9);
+            assert!(!s.pending());
+            assert_eq!(card.read("oos-ui.setup"), kept, "{}: nothing written before the window", name);
+            at(&mut s, "defaults", 10);
+            assert!(s.pending());
+            s.flush("defaults".into());
+            assert_eq!(std::fs::read_to_string(&ram).unwrap(), "defaults", "{}", name);
+            let (card_now, bad) = if set_aside { ("defaults", Some("crashing")) } else { ("crashing", None) };
+            assert_eq!(card.read("oos-ui.setup").as_deref(), Some(card_now), "{}", name);
+            assert_eq!(card.read("oos-ui.setup.bad").as_deref(), bad, "{}", name);
+        }
     }
 
     #[test]
-    fn safe_start_says_so_on_the_screen() {
-        if Path::new("/oos").exists() {
-            return; // a host with the scope's paths: its card is not this test's to rename
-        }
+    fn safe_start_removes_the_ram_copy_also_when_the_card_is_absent() {
+        let card = Card::new("ram", None);
+        let ram = card.dir.join("ram.setup");
+        std::fs::write(&ram, "crashing").unwrap();
+        std::fs::write(card.setup(), "kept").unwrap();
         let mut ui = crate::ui::Ui::new(crate::wave::Source::Demo { t: 0.0 });
-        safe_start(&mut ui);
-        assert_eq!(crate::ui::testkit::toast_text(&ui), Some("Safe start: defaults"));
+        assert!(!safe_start_in(&mut ui, &ram, &card.setup(), &card.mounts, &card.dir.join("state")));
+        assert!(!ram.exists());
+        assert_eq!(card.read("oos-ui.setup").as_deref(), Some("kept"));
+        assert!(!safe_start_in(&mut ui, &ram, &card.setup(), &card.mounts, &card.dir.join("state")), "no RAM copy");
+        assert_eq!(card_of_run(Some(card.setup()), true), None);
     }
 
     #[test]
