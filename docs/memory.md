@@ -52,8 +52,10 @@ each start, to tell how long the run lasted.
   read-only `/oos` never slows the restarts down by itself.
 - `tools/device-deploy.sh` stops the loop by its process name as well: SIGTERM every second, SIGKILL after 10 s, and
   `/tmp/oos-ui.off` stays set when the loop is still there after 15 s. `--restore` starts `/bin/oos-ui-loop` again.
-- `limit_args` in `oos-ui-loop` is the single place where a safe start will add its arguments once the limit is
-  reached outside a trial. It adds none yet.
+- From the third abnormal exit in the count on, outside a trial, `oos-ui-loop` starts oos-ui with `--safe`: default
+  settings, and the saved setup on the card set aside as `oos-ui.setup.bad`
+  ([startup setup storage](architecture.md#automatic-startup-setup-storage)). A setup that makes oos-ui crash at
+  start-up therefore costs three starts, not every start. `limit_args` in `oos-ui-loop` is the one place that adds it.
 
 `tools/tests/test_ui_loop.py` runs the loop with a fake oos-ui that exits with scripted statuses and signals, and with
 injected uptime and boot id. It also covers faults in the ledger's write, rename and sync, a trial, a stop on purpose,

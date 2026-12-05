@@ -114,11 +114,23 @@ class Loop(Unit):
     def test_the_third_abnormal_exit_slows_the_restarts_down(self):
         sleeps, trace = self.loop([1, 1, 1, 1, 1])
         self.assertEqual(sleeps, ["sleep 2", "sleep 2", "sleep 10", "sleep 30", "sleep 30"])
-        self.assertEqual([t for t in trace if t.startswith("ui")], ["ui --hw --afe"] * 6)
+        starts = [t for t in trace if t.startswith("ui")]
+        self.assertEqual(starts, ["ui --hw --afe"] * 3 + ["ui --hw --afe --safe"] * 3)
         boot = (self.d / "boot_id").read_text().strip()
         self.assertEqual(self.ledger(), [["exit", boot, "100", "1"]] * 5)
         self.assertEqual(len(self.log()), 3)
         self.assertIn("abnormal exit 3 since the last run of 600 s: the next start waits 10 s", self.log()[0])
+
+    def test_from_the_limit_on_outside_a_trial_oos_ui_starts_safe(self):
+        _, trace = self.loop([1, 1, 1, 1])
+        starts = [t for t in trace if t.startswith("ui")]
+        self.assertEqual(starts, ["ui --hw --afe"] * 3 + ["ui --hw --afe --safe"] * 2)
+
+    def test_a_trial_never_starts_safe(self):
+        (self.d / "oos/update").mkdir()
+        (self.d / "oos/update/state").write_text("current.build b\ntrial 1\nmode oneshot\n")
+        _, trace = self.loop([1, 1, 1, 1])
+        self.assertEqual([t for t in trace if t.startswith("ui")], ["ui --hw --afe"] * 5)
 
     def test_exit_75_counts_as_one_ordinary_abnormal_exit(self):
         sleeps, _ = self.loop([75, 75, 75])
