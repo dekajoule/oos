@@ -52,6 +52,8 @@ fn acquire_demo(job: DemoJob) -> DemoResult {
         let ti = -origin / rec.dt;
         let frame = Arc::new(crate::board::Frame {
             reread: false,
+            origin: None,
+            drawn: false,
             range: Default::default(),
             seq: job.seed,
             dt: rec.dt,
@@ -283,6 +285,8 @@ mod tests {
         data[88_888] = 0.75;
         let frame = Arc::new(crate::board::Frame {
             reread: false,
+            origin: None,
+            drawn: false,
             range: Default::default(),
             seq: 3,
             dt: 1e-9,

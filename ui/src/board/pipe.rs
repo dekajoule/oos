@@ -223,6 +223,13 @@ pub struct Helper(pub Option<Box<dyn Any + Send>>);
 pub trait Workers: Sync {
     /// They take batches: the UI published a view the fast path applies to.
     fn accepting(&self) -> bool;
+    /// Their current view admits the newest record `f` of a batch they took to be drawn inside that batch (ADR 0098;
+    /// draw-pipeline plan, step 2a): the producer marks such a record `Frame::drawn`, once, after its filters. Without
+    /// a view of their own, never.
+    fn admits_newest(&self, f: &Frame) -> bool {
+        let _ = f;
+        false
+    }
     /// Frames they draw in about one picture, from 1 to `cap` (the batch's planned frames): what the next batch arms
     /// (ADR 0081). Without a measure of their own, `cap`.
     fn grant(&self, cap: u32) -> u32 {
@@ -343,5 +350,34 @@ mod cause_tests {
         assert_eq!((named.iter().sum::<u64>(), total), (5, 5));
         Counters::add(&c.causes[Cause::Unclaimed as usize], 3);
         assert_eq!(c.by_cause(), ([1, 0, 0, 0, 4, 3], 8));
+    }
+
+    /// Workers with only what a stand-in must declare.
+    struct Bare;
+
+    impl Workers for Bare {
+        fn accepting(&self) -> bool {
+            true
+        }
+        fn take_buffer(&self) -> Option<Box<dyn Any + Send>> {
+            None
+        }
+        fn feed(&self, _: Feed) {}
+        fn help(&self, _: &mut Helper) -> bool {
+            false
+        }
+        fn help_done(&self, _: &mut Helper) {}
+    }
+
+    // Break it catches (draw-pipeline plan, step 2a): workers without a view of their own admitting a newest record
+    // to be drawn inside its batch, so the producer would mark it drawn.
+    #[test]
+    fn workers_without_a_view_admit_no_newest_record() {
+        assert!(!Bare.admits_newest(&Frame::default()));
+        assert!(!Bare.admits_newest(&Frame {
+            seq: 3,
+            ch: [vec![0.0; 8], vec![], vec![], vec![]],
+            ..Default::default()
+        }));
     }
 }

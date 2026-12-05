@@ -317,6 +317,8 @@ impl SlowRun {
             });
             Frame {
                 reread: false,
+                origin: None,
+                drawn: false,
                 seq: n,
                 dt,
                 pre: 0,
@@ -345,6 +347,8 @@ impl SlowRun {
             });
             Frame {
                 reread: false,
+                origin: None,
+                drawn: false,
                 seq: n,
                 dt,
                 pre,
@@ -387,5 +391,24 @@ pub(super) fn scan_gap(pic: &mut [Vec<f32>; NCH], at: usize, gap: usize) {
         for i in 0..gap.min(w) {
             v[(at + i) % w] = f32::NAN;
         }
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    // Break it catches (draw-pipeline plan, step 2a): a roll or scan picture that says the deposit workers drew it in
+    // a batch, or that carries the number of a record read again.
+    #[test]
+    fn roll_and_scan_pictures_are_neither_drawn_nor_read_again() {
+        let s = super::super::settings::settings(&crate::model::Model::default(), false);
+        let run = SlowRun::new(0);
+        for scan in [None, Some(false), Some(true)] {
+            let f = run.frame(&s, scan, false, (1e-3, 1e-3, 100), 7, 1);
+            assert_eq!((f.roll || f.scan, f.drawn, f.reread, f.origin), (true, false, false, None), "{:?}", scan);
+        }
+        let f = Frame::default();
+        assert_eq!((f.drawn, f.origin), (false, None));
     }
 }

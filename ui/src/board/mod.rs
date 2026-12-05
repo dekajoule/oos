@@ -271,6 +271,15 @@ pub struct Frame {
     /// read once more from a record already acquired (STOP's raw read of the newest frame): no new acquisition, so
     /// the pipeline's counters count it neither acquired, nor used, nor dropped (ADR 0088 decision 7)
     pub reread: bool,
+    /// a `reread` frame: the number (`seq`) its record had when its batch delivered it, where the board knows it; `seq`
+    /// stays the read's own (raw data, caches). None on every other frame. Accounting goes by this number when known,
+    /// by `seq` otherwise (draw-pipeline plan, step 2a)
+    pub origin: Option<u64>,
+    /// the deposit workers draw this record inside its batch (ADR 0098: the newest drawing joins its batch): set once
+    /// by the board's producer after its filters, only for a record the workers admit (`pipe::Workers::admits_newest`),
+    /// and never changed after; the screen hands this copy to the other readers without drawing or crediting it again.
+    /// False on every other frame (scan, roll, decoded, test fixtures)
+    pub drawn: bool,
 }
 
 /// Acquisition mode for slow time bases (roll-mode.md 1.2).

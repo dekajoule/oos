@@ -1914,3 +1914,38 @@ fn teardown_waits_for_the_readers_and_reports_every_charge() {
     assert_eq!(Owner::ALL.map(|o| l.charged(o)), [0, 0, 0, 1, 0]);
     assert!(Owner::ALL.iter().all(|o| o.blocks_start() == (*o == Owner::Samples)));
 }
+
+// Break it catches (draw-pipeline plan, step 2a): a newest record admitted to be drawn inside its batch without a view,
+// under a view newer than its settings, in the software Average, with a second channel in the view or in the record,
+// or where the workers do not draw it from its codes (sparse, Dots).
+#[test]
+fn only_a_dense_channel_one_newest_is_admitted() {
+    let (w, h) = (970, 448);
+    let record = |two: bool, stamp: u64| {
+        let (bytes, fb, s, p) = batch(1, 100_000, two);
+        let mut f = Frame::default();
+        crate::board::dho::hw::decode_into(&bytes[..fb], &s, &p, 0, &mut f);
+        Frame { stamp, ..f }
+    };
+    let pipe = Pipe::start(0, false, fresh());
+    assert!(!pipe.admits_newest(&record(false, 0)), "no view");
+    let mut m = model(1e-5, false, false);
+    m.hw_stamp = 2;
+    pipe.set_view(Some(&m), w, h);
+    assert!(pipe.admits_newest(&record(false, 2)));
+    assert!(pipe.admits_newest(&record(false, 3)), "settings newer than the view, as the workers take a batch");
+    assert!(!pipe.admits_newest(&record(false, 1)), "settings the view has left");
+    assert!(!pipe.admits_newest(&record(true, 2)), "two channels in the record");
+    let views = [
+        Model { acq: AcqMode::Average, ..m.clone() },
+        Model { hw_stamp: 2, ..model(1e-5, true, false) },
+        Model { hw_stamp: 2, ..model(1e-5, false, true) },
+        Model { hw_stamp: 2, ..model(1e-8, false, false) },
+    ];
+    for (k, v) in views.iter().enumerate() {
+        pipe.set_view(Some(v), w, h);
+        assert!(!pipe.admits_newest(&record(false, 2)), "view {}", k);
+    }
+    pipe.set_view(None, 0, 0);
+    assert!(!pipe.admits_newest(&record(false, 2)), "the fast path off");
+}

@@ -125,7 +125,7 @@ fn reader_enters_recovery(route: &str) {
             } else {
                 let compressed = Settings { compress: 4, ..s };
                 l.armed.retained = Some((compressed.clone(), p, 0));
-                l.batch.fresh = Some((compressed, p, 1, false, g.stamp));
+                l.batch.fresh = Some((compressed, p, 1, false, g.stamp, None));
                 g.final_req = 1;
             }
         }
@@ -625,4 +625,82 @@ fn no_buffer_and_a_filtered_newest_frame_leave_the_intake_once() {
         causes = now;
     }
     panic!("the workers' buffers never ran out: {:?}", c.by_cause());
+}
+
+/// Workers that take every batch, admit its newest record or not (`admits_newest`), and give no buffer back; what they
+/// take ends unclaimed.
+struct Admit(&'static crate::board::pipe::Counters, bool);
+
+impl crate::board::pipe::Workers for Admit {
+    fn accepting(&self) -> bool {
+        true
+    }
+    fn admits_newest(&self, _: &crate::board::Frame) -> bool {
+        self.1
+    }
+    fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+    fn feed(&self, f: crate::board::pipe::Feed) {
+        Hoard(self.0).feed(f)
+    }
+    fn help(&self, _: &mut crate::board::pipe::Helper) -> bool {
+        false
+    }
+    fn help_done(&self, _: &mut crate::board::pipe::Helper) {}
+}
+
+// Break it catches (draw-pipeline plan, step 2a): the newest record of a fed batch marked drawn where the workers do
+// not admit it, or not where they do; the number the batch gave its newest record not kept for a STOP's read again.
+#[test]
+fn the_admitted_newest_of_a_fed_batch_is_marked_and_its_number_kept() {
+    for admit in [true, false] {
+        let (mut l, _) = fixture();
+        let c = own_counters(&mut l);
+        let _workers = crate::board::pipe::stand_in(Box::leak(Box::new(Admit(c, admit))));
+        l.pass();
+        assert!(c.by_cause().0[crate::board::pipe::Cause::Unclaimed as usize] > 0, "the loop fed the workers");
+        let g = lock(&l.out);
+        let newest = g.queue.back().expect("the newest frame queued");
+        assert_eq!((g.queue.len(), newest.drawn, newest.reread, newest.origin), (1, admit, false, None));
+        assert_eq!(l.batch.fresh.as_ref().and_then(|f| f.5), Some(newest.seq), "the newest's number kept");
+    }
+    // no workers: decoded on the thread, nothing marked, the newest's number kept all the same
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, _) = fixture();
+    l.pass();
+    let g = lock(&l.out);
+    assert!(!g.queue.is_empty() && g.queue.iter().all(|f| !f.drawn));
+    assert_eq!(l.batch.fresh.as_ref().and_then(|f| f.5), g.queue.back().map(|f| f.seq));
+}
+
+// Break it catches (draw-pipeline plan, step 2a): STOP's read again of the newest record losing the number its batch
+// gave it, taking that number as its own (raw data and caches go by the read's own), or inventing one where the batch
+// gave none.
+#[test]
+fn a_stop_read_again_carries_the_number_of_its_record_when_known() {
+    let _workers = crate::drawpipe::keep_out();
+    for known in [true, false] {
+        let (mut l, _) = fixture();
+        l.pass();
+        let origin = l.batch.fresh.as_ref().and_then(|f| f.5).filter(|_| known);
+        assert_eq!(origin.is_some(), known, "the batch kept its newest's number");
+        let (s, p) = l.config.current.clone().unwrap();
+        {
+            // the hold reads the newest frame of a compressed batch once more raw (`final_replay`)
+            let mut g = lock(&l.out);
+            g.hold = true;
+            let compressed = Settings { compress: 4, ..s };
+            l.armed.retained = Some((compressed.clone(), p, 0));
+            l.batch.fresh = Some((compressed, p, 1, false, g.stamp, origin));
+            g.final_req = 1;
+            g.queue.clear();
+        }
+        l.pass();
+        let g = lock(&l.out);
+        let f = g.queue.back().expect("the frame read again");
+        assert!(f.reread && !f.drawn);
+        assert_eq!(f.origin, origin);
+        assert!(origin.is_none_or(|o| f.seq > o), "its own number for its data: {} after {:?}", f.seq, origin);
+    }
 }

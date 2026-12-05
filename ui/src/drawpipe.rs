@@ -188,17 +188,21 @@ pub fn draw_frame_codes(
     stats: Option<Stats>,
 ) -> Option<bool> {
     let (w, h) = (ph.w, ph.h);
-    let tdiv = m.time_per_div() as f64;
-    let x_per_sample = f.dt / tdiv * w as f64 / HDIV as f64;
-    if x_per_sample > 0.5 || f.envelope || f.roll || f.scan || m.dots.yt() || crate::wave::drawn_as_record(f, m) {
-        return None;
-    }
+    let x_per_sample = codes_route(m, f, w)?;
     let present: [bool; NCH] = std::array::from_fn(|c| lay.channel(bytes, c).n > 0);
     let refine = refine::codes_refine(m, f, bytes, lay);
     let deposit = |c: usize, map: &mut [u16], xm: &crate::fastdraw::Map| {
         crate::fastdraw::deposit_codes(map, w, h, &lay.channel(bytes, c), xm, 24)
     };
     Some(dense(ph, m, f, Dense { x_per_sample, pairs: false, present }, stats, refine, deposit))
+}
+
+/// Columns a sample of `f` on a picture `w` wide, where `draw_frame_codes` draws it from its codes: dense, no envelope,
+/// roll, scan or Dots, not drawn as its record. None where that path does not apply.
+fn codes_route(m: &Model, f: &Frame, w: usize) -> Option<f64> {
+    let x_per_sample = f.dt / m.time_per_div() as f64 * w as f64 / HDIV as f64;
+    let off = x_per_sample > 0.5 || f.envelope || f.roll || f.scan || m.dots.yt() || crate::wave::drawn_as_record(f, m);
+    (!off).then_some(x_per_sample)
 }
 
 /// The buffer while the drawers have it, charged to `Owner::Samples` (`Pipe::lent`): back to the acquisition thread's
@@ -634,6 +638,19 @@ impl Pipe {
     /// The fast path applies: the workers take frames.
     pub fn accepting(&self) -> bool {
         lock(&self.view).view.is_some()
+    }
+
+    /// The current view admits the newest record `f` of a batch to be drawn inside that batch (ADR 0098; draw-pipeline
+    /// plan, step 2a): a view under `f`'s settings stamp or an older one, as the workers take a batch; not the software
+    /// Average; channel 1 alone, in the view and in the record (several channels wait for the sparse service to be
+    /// proven); drawn from its codes (`codes_route`). Cost: the view's lock and a few comparisons, nothing per sample.
+    pub fn admits_newest(&self, f: &Frame) -> bool {
+        let (v, stamp) = self.view_now();
+        v.filter(|_| f.stamp >= stamp).is_some_and(|v| {
+            v.m.acq != AcqMode::Average
+                && (0..NCH).all(|c| v.m.ch[c].on == (c == 0) && f.ch[c].is_empty() == (c != 0))
+                && codes_route(&v.m, f, v.w).is_some()
+        })
     }
 
     /// Frames the workers draw in about one picture at what a frame cost them under the current mapping, from 1 to
@@ -1269,6 +1286,9 @@ fn workers() -> Option<&'static dyn crate::board::pipe::Workers> {
 impl crate::board::pipe::Workers for Pipe {
     fn accepting(&self) -> bool {
         Pipe::accepting(self)
+    }
+    fn admits_newest(&self, f: &Frame) -> bool {
+        Pipe::admits_newest(self, f)
     }
     fn grant(&self, cap: u32) -> u32 {
         Pipe::grant(self, cap)
