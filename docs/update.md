@@ -371,6 +371,10 @@ The handoff (`hal/src/update/kexec/watchdog.rs`), only while the kicker `oos-wat
 3. When the start returns, or the FPGA link cannot be stopped, it closes the device without the magic close and sends
    SIGUSR2; the kicker takes the device again at once, also out of a backoff sleep (after 60 s by itself, should the
    signal not come, and then it retries a failed open every second while `oos-update` may still hold the device).
+   The signal goes only to the kicker that gave the device away: its pid must still name `oos-watchdog` with the
+   start time recorded at the hand-over (`/proc/<pid>/stat` field 22), else nothing is signalled. Should `oos-update`
+   die while it holds the device, the device is closed without the magic close and nothing pings it: the watchdog
+   resets the scope 30 s after the last ping, before the kicker's own 60 s are up.
 
 Whether the hardware watchdog runs under OOS without the key is not verified yet. What the build shows: the kernel has
 the DesignWare watchdog driver with `CONFIG_DW_WATCHDOG=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` and
