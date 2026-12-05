@@ -1,8 +1,7 @@
 // Copyright (C) 2026 OOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Portable reference for the renderer's packed-band fold (ADR 0083). The renderer
-//! keeps its copy until routing and removal are done together in a later change.
+//! Portable reference for the renderer's packed-band fold (ADR 0083).
 //!
 //! For width W and D dirty rows, a nonempty fold reads and clears 2 * W * (D + 1)
 //! bytes of differences, including the closing row. It reads and writes at most
@@ -12,7 +11,7 @@
 
 use std::ops::Range;
 
-/// The plane lengths, band width, or dirty rows do not match the specified geometry.
+/// The plane lengths or band width do not match the specified geometry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidFoldGeometry;
 
@@ -20,6 +19,7 @@ pub struct InvalidFoldGeometry;
 ///
 /// The caller supplies a band with a closing row, a column within the band, and
 /// ordered bounds with room for the closing difference at `last + 1`.
+#[inline(always)]
 pub fn diff_span(band: &mut [u16], width: usize, column: usize, first: usize, last: usize, weight: u16) {
     let open = first * width + column;
     let close = (last + 1) * width + column;
@@ -31,11 +31,13 @@ pub fn diff_span(band: &mut [u16], width: usize, column: usize, first: usize, la
 ///
 /// Each band stores `height + 1` rows at its actual width. The map and accumulator
 /// must have exactly `width * height` and `width * (height + 1)` entries respectively.
-/// `rows` is the half-open dirty range inside the map. All collected spans must be
+/// `rows` is the half-open dirty range, clamped to the map. All collected spans must be
 /// contained in that range and their combined weight at any pixel must fit in a
 /// `u16`. These collection invariants allow wrapping differences to reconstruct
 /// the exact weight, clear the whole accumulator and leave a second fold inert.
-/// An empty range is a no-op. Invalid geometry leaves both buffers untouched.
+/// An untouched or reversed range is empty after clamping; the closing row is
+/// still cleared when both bounds clamp to the bottom. Invalid buffer geometry
+/// leaves both buffers untouched.
 pub fn fold_packed_bands(
     map: &mut [u16],
     acc: &mut [u16],
@@ -46,14 +48,14 @@ pub fn fold_packed_bands(
 ) -> Result<(), InvalidFoldGeometry> {
     let extended_height = height.checked_add(1).ok_or(InvalidFoldGeometry)?;
     if band_cols == 0
-        || rows.start > rows.end
-        || rows.end > height
         || width.checked_mul(height) != Some(map.len())
         || width.checked_mul(extended_height) != Some(acc.len())
     {
         return Err(InvalidFoldGeometry);
     }
-    if rows.is_empty() || width == 0 {
+    let start = rows.start.min(height);
+    let end = rows.end.min(height);
+    if start > end || width == 0 {
         return Ok(());
     }
 
@@ -61,16 +63,19 @@ pub fn fold_packed_bands(
     for (band_index, band) in acc.chunks_mut(band_cols * extended_height).enumerate() {
         let column = band_index * band_cols;
         let band_width = band.len() / extended_height;
-        let (run, rest) = band[rows.start * band_width..(rows.end + 1) * band_width].split_at_mut(band_width);
-        for (row, next) in rows.clone().zip(rest.chunks_exact_mut(band_width)) {
-            if run.iter().any(|&weight| weight != 0) {
+        let (run, rest) = band[start * band_width..(end + 1) * band_width].split_at_mut(band_width);
+        let mut following = rest.chunks_exact_mut(band_width);
+        for row in start..=end {
+            if row < height && run.iter().any(|&weight| weight != 0) {
                 let offset = row * width + column;
                 for (pixel, &weight) in map[offset..offset + band_width].iter_mut().zip(run.iter()) {
                     *pixel = pixel.saturating_add(weight);
                 }
             }
-            for (sum, diff) in run.iter_mut().zip(next) {
-                *sum = sum.wrapping_add(std::mem::take(diff));
+            if let Some(next) = following.next() {
+                for (sum, diff) in run.iter_mut().zip(next) {
+                    *sum = sum.wrapping_add(std::mem::take(diff));
+                }
             }
         }
         run.fill(0);

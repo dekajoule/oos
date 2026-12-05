@@ -45,20 +45,33 @@ fn packed_fold_matches_per_record_adds_and_clears_the_closing_row() {
 fn invalid_geometry_leaves_both_planes_unchanged() {
     let mut map = [13; 6];
     let mut acc = [29; 9];
-    let reversed = Range { start: 2, end: 1 };
-    for (width, height, band_cols, rows) in [
-        (3, 2, 0, 0..2),
-        (3, 2, 2, reversed),
-        (3, 2, 2, 0..3),
-        (2, 2, 2, 0..2),
-        (2, 3, 2, 0..2),
-        (3, usize::MAX, 2, 0..2),
-        (usize::MAX, 2, 2, 0..2),
-    ] {
+    for (width, height, band_cols, rows) in
+        [(3, 2, 0, 0..2), (2, 2, 2, 0..2), (2, 3, 2, 0..2), (3, usize::MAX, 2, 0..2), (usize::MAX, 2, 2, 0..2)]
+    {
         assert_eq!(fold_packed_bands(&mut map, &mut acc, width, height, band_cols, rows), Err(InvalidFoldGeometry),);
         assert_eq!(map, [13; 6]);
         assert_eq!(acc, [29; 9]);
     }
+    assert_eq!(fold_packed_bands(&mut map[..5], &mut acc, 3, 2, 2, 0..2), Err(InvalidFoldGeometry));
+    assert_eq!(map, [13; 6]);
+    assert_eq!(acc, [29; 9]);
+}
+
+#[test]
+fn clipped_ranges_and_wide_band() {
+    let mut map = [13; 6];
+    let mut acc = [0; 9];
+    let untouched = Range { start: usize::MAX, end: 0 };
+    assert_eq!(fold_packed_bands(&mut map, &mut acc, 3, 2, 5, untouched), Ok(()));
+    assert_eq!(map, [13; 6]);
+    acc[8] = 17;
+    assert_eq!(fold_packed_bands(&mut map, &mut acc, 3, 2, 5, Range { start: 9, end: 2 }), Ok(()));
+    assert_eq!(acc, [0; 9]);
+    assert_eq!(map, [13; 6]);
+    diff_span(&mut acc, 3, 2, 0, 1, 7);
+    assert_eq!(fold_packed_bands(&mut map, &mut acc, 3, 2, 5, 0..9), Ok(()));
+    assert_eq!(map, [13, 13, 20, 13, 13, 20]);
+    assert_eq!(acc, [0; 9]);
 }
 
 #[test]
