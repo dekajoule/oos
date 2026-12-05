@@ -10,10 +10,13 @@
 #     30 s, and says so in the log. Not while an update is on trial (/oos/update/state): there the update watcher
 #     counts the restarts and decides, as before (docs/update.md)
 #   - the process is called oos-ui-loop, not oos-ui: the watcher and oos-update's stop follow oos-ui by that name
+#   - once, before the first start: oos-crash-save keeps a kernel panic of the last start in /oos/crash and counts it in
+#     the ledger (docs/boot.md, "Crash archive"); at most 20 s, and whatever it ends with, oos-ui starts after it
 T=${OOS_TMP:-/tmp}
 D=${OOS_DATA:-/oos}
 UI=${OOS_UI:-/bin/oos-ui}
 EXITS=${OOS_UI_EXITS:-/bin/oos-ui-exits}
+CRASH=${OOS_CRASH_SAVE:-/bin/oos-crash-save}
 LIMIT=3
 STABLE_S=600
 log() { echo "oos-ui-loop: $*" >> "$T/oos-ui.log"; }
@@ -36,9 +39,15 @@ timer() {
 	wait $s && ledger stable "$1" > /dev/null
 }
 
+tp= sp= cp=
+trap 'kill $tp $sp $cp 2>/dev/null; exit 0' TERM
+# in the background: a TERM ends it at once, and the next start finishes what it left
+timeout 20 "$CRASH" >> "$T/oos-ui.log" 2>&1 & cp=$!
+wait $cp
+rc=$?
+cp=
+[ "$rc" = 0 ] || log "oos-crash-save ended with status $rc (124: after 20 s); oos-ui starts as without it"
 n=$(ledger count)
-tp= sp=
-trap 'kill $tp $sp 2>/dev/null; exit 0' TERM
 while [ ! -e "$T/oos-ui.off" ]; do
 	set -- $(cat "$T/oos-ui.args")
 	[ "${n:-0}" -ge $LIMIT ] && ! on_trial && set -- "$@" $(limit_args)

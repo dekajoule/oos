@@ -1,0 +1,159 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# oos-crash-save - keeps the kernel's record of a panic or an oops of the last start in /oos/crash (docs/boot.md,
+# "Crash archive"). ramoops keeps the kernel log of a panic or an oops and the console across a warm restart (the
+# hardware watchdog, panic restart), not across a power cut. oos-ui-loop runs it once, before the first start of
+# oos-ui, under `timeout 20`; its lines go to /tmp/oos-ui.log. Exit 0 in every case it handles.
+#   - Only with `boot.watchdog = on` in the system settings (oos-conf): with the key off it reads nothing more and
+#     leaves pstore alone.
+#   - Only a dmesg record whose first line says Panic or Oops is archived; other records stay in pstore as they are.
+#   - Only while /proc/mounts shows /oos writable; else "not archived", and pstore keeps the record. /oos is never
+#     mounted, checked or remounted here.
+#   - An archive is the folder /oos/crash/<n>-<record time>-<checksum> with the dmesg records whole, the console's last
+#     64 KiB and `info` (reason, the saving boot's id, uptime and build). The checksum is of the dmesg records: a start
+#     that finds an archive of them does not make a second one. /oos/crash holds at most 1 MiB, and 4 MiB of /oos stay
+#     free: an archive that does not fit is not made, and pstore keeps the record.
+#   - Order: copy into /oos/crash/.new, sync, read back and compare, rename into place, sync the folder; count the
+#     panic once in the exit ledger (`oos-ui-exits panic <checksum>`, which knows the checksum) and mark the archive
+#     `counted`; clear the copied records from pstore; remove the oldest archives beyond 1 MiB, never the new one.
+#     A Panic record is cleared only once oos-panic-count has seen it (`seen MD5` in /oos/panic-restarts; rcS runs it
+#     before oos-ui-loop): else pstore keeps it, and a later start clears it.
+#     A cut at any step leaves the record in pstore until the archive is in place and counted, so the next start
+#     finishes the job: one archive, one count.
+P=${OOS_PROC:-/proc}
+D=${OOS_DATA:-/oos}
+T=${OOS_TMP:-/tmp}
+PS=${OOS_PSTORE:-/sys/fs/pstore}
+CONF=${OOS_CONF:-/bin/oos-conf}
+EXITS=${OOS_UI_EXITS:-/bin/oos-ui-exits}
+ARC=$D/crash
+BUDGET_KB=1024
+RESERVE_KB=4096
+CONSOLE_BYTES=65536
+say() { echo "oos-crash-save: $*"; }
+# one line for the start-up screen and System > About (oos_hal::bootstatus)
+screen() {
+	printf '%s\twarn\tCrash record\t%s\n' "$(cut -d' ' -f1 "${OOS_UPTIME:-$P/uptime}" 2>/dev/null)" "$1" \
+		>> "$T/oos-boot.status" 2>/dev/null
+}
+skip() {
+	say "the last start ended in a kernel $reason, not archived: $*; the record stays in pstore"
+	screen "$reason of the last start not archived: $1"
+	exit 0
+}
+# /oos as oos-ui-exits sees it: mounted, and writable (not before the mount, nor after oos-data-close)
+writable() {
+	awk -v d="$D" '$2 == d && $4 ~ /^rw(,|$)/ { w = 1 } END { exit !w }' "${OOS_MOUNTS:-$P/mounts}" 2>/dev/null
+}
+# the numbered archives, oldest first
+archives() { ls "$ARC" 2>/dev/null | grep -E '^[0-9]+-[0-9A-Za-z]+-[0-9a-f]+$' | sort -n; }
+# the oldest archives go until /oos/crash fits its budget; $1, the newest, stays
+prune() {
+	for a in $(archives); do
+		[ "$a" != "$1" ] || continue
+		[ "$(du -sk "$ARC" | cut -f1)" -gt $BUDGET_KB ] || break
+		rm -rf "${ARC:?}/$a" && say "removed $ARC/$a (over $BUDGET_KB KiB)"
+	done
+}
+
+[ "$("$CONF" boot.watchdog off 2>/dev/null)" = on ] || { say "boot.watchdog is off: pstore left alone"; exit 0; }
+if [ -z "${OOS_PSTORE:-}" ] && ! grep -q " $PS pstore " "$P/mounts" 2>/dev/null; then
+	mount -t pstore pstore "$PS" 2>/dev/null || { say "pstore not mounted"; exit 0; }
+fi
+records= reason=
+for f in "$PS"/dmesg-ramoops-*; do
+	[ -f "$f" ] || continue
+	case "$(head -n 1 "$f")" in
+	Panic*) reason=panic ;;
+	Oops*) [ -n "$reason" ] || reason=oops ;;
+	*) continue ;;
+	esac
+	records="$records $f"
+done
+if [ -z "$records" ]; then
+	say "no panic or oops record"
+	# a cut between the last clear and its prune: the budget still holds afterwards
+	[ -d "$ARC" ] && writable && prune "$(archives | tail -n 1)"
+	exit 0
+fi
+# every dmesg record of the crash goes along, the console's end with them
+for f in "$PS"/dmesg-ramoops-*; do
+	case " $records " in *" $f "*) ;; *) [ -f "$f" ] && records="$records $f" ;; esac
+done
+console=
+for f in "$PS"/console-ramoops*; do [ -f "$f" ] && console="$console $f"; done
+writable || skip "$D is not mounted writable"
+
+sum=$(cat $records | md5sum | cut -c1-12)
+set -- $records
+when=$(date -u -r "$1" +%Y%m%dT%H%M%SZ 2>/dev/null)
+case "$when" in [0-9]*Z) ;; *) when=notime ;; esac
+case "$sum" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) skip "no checksum" ;; esac
+
+# $1 holds what pstore holds now, and its info
+same() {
+	for f in $records; do cmp -s "$f" "$1/${f##*/}" || return 1; done
+	for f in $console; do tail -c $CONSOLE_BYTES "$f" | cmp -s - "$1/${f##*/}" || return 1; done
+	grep -q "^reason $reason$" "$1/info" 2>/dev/null
+}
+# what an interrupted start left before its rename: pstore still holds all of it
+rm -rf "$ARC/.new" || skip "$ARC/.new not removed"
+name=$(archives | grep -E -- "-$sum\$" | tail -n 1)
+counted=
+if [ -n "$name" ] && ! same "$ARC/$name"; then
+	# damaged after its rename: made again from pstore, which still holds the record; its count stays
+	[ -e "$ARC/$name/counted" ] && counted=1
+	say "$ARC/$name does not match the record: made again"
+	rm -rf "${ARC:?}/$name" || skip "$ARC/$name not removed"
+	name=
+fi
+if [ -z "$name" ]; then
+	need=12
+	for f in $records $console; do
+		b=$(wc -c < "$f")
+		case "$f" in */console-*) [ "$b" -le $CONSOLE_BYTES ] || b=$CONSOLE_BYTES ;; esac
+		need=$((need + (b + 4095) / 4096 * 4))
+	done
+	[ $need -le $BUDGET_KB ] || skip "$need KiB, over the budget of $BUDGET_KB KiB"
+	free=$(df -Pk "$D" 2>/dev/null | awk 'END { print $4 }')
+	case "$free" in '' | *[!0-9]*) skip "free space of $D unknown" ;; esac
+	[ $((free - need)) -ge $RESERVE_KB ] || skip "$free KiB free, $need KiB needed and $RESERVE_KB KiB kept free"
+	mkdir -p "$ARC/.new" || skip "$ARC/.new not made"
+	for f in $records; do cp "$f" "$ARC/.new/" || skip "${f##*/} not copied"; done
+	for f in $console; do tail -c $CONSOLE_BYTES "$f" > "$ARC/.new/${f##*/}" || skip "${f##*/} not copied"; done
+	{
+		echo "reason $reason"
+		echo "saved-by-boot $(cat "${OOS_BOOT_ID:-$P/sys/kernel/random/boot_id}" 2>/dev/null)"
+		echo "saved-at-uptime $(cut -d' ' -f1 "${OOS_UPTIME:-$P/uptime}" 2>/dev/null)"
+		echo "saved-by-build $(cat "${OOS_BUILD:-/etc/oos-build}" 2>/dev/null)"
+	} > "$ARC/.new/info" || skip "info not written"
+	[ -z "$counted" ] || : > "$ARC/.new/counted" || skip "counted not written"
+	sync "$ARC/.new"/* "$ARC/.new" && sync || skip "not synced"
+	same "$ARC/.new" || skip "the copy read back differs"
+	last=$(archives | tail -n 1)
+	name=$((${last%%-*} + 1))-$when-$sum
+	mv "$ARC/.new" "$ARC/$name" || skip "not renamed to $ARC/$name"
+fi
+sync "$ARC" && sync || skip "$ARC not synced"
+if [ ! -e "$ARC/$name/counted" ]; then
+	n=$("$EXITS" panic "$sum") || skip "archived in $ARC/$name, but the exit ledger did not take the count"
+	: > "$ARC/$name/counted" && sync "$ARC/$name/counted" "$ARC/$name" && sync ||
+		skip "archived in $ARC/$name and counted, the mark not written"
+	say "counted in the exit ledger ($n abnormal exits since the last run of 600 s)"
+fi
+# the panic counter of the watchdog step tells a new panic by its record: not cleared before it has seen it
+unseen=
+for f in $records; do
+	head -n 1 "$f" | grep -q '^Panic#' || continue
+	grep -qx "seen $(md5sum < "$f" | cut -d' ' -f1)" "$D/panic-restarts" 2>/dev/null || unseen=1
+done
+if [ -n "$unseen" ]; then
+	say "pstore kept: oos-panic-count has not seen the record yet; a later start clears it"
+else
+	rm -f $records $console || say "pstore not cleared; the next start finds the archive and clears it"
+fi
+say "the last start ended in a kernel $reason: archived in $ARC/$name"
+screen "$reason of the last start: $ARC/$name"
+prune "$name"
+exit 0

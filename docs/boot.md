@@ -311,6 +311,41 @@ not mounted.
   `/proc/mounts` shows `/oos` writable. Without a writable `/oos`, or when the write fails, the answer is no: a
   restart that cannot be counted is not allowed.
 
+### Crash archive
+
+A kernel panic or oops leaves its record in ramoops (`ramoops@110000` in the device tree: one 128 KiB kernel-log
+record, 512 KiB of console), which survives a warm restart (`panic=`, the hardware watchdog) but not a power cut.
+`oos-crash-save` (`rootfs/initramfs/bin/`) keeps such a record on the card. It runs only with `boot.watchdog = on` in
+`/oos/system.conf` (default off, read with `oos-conf`); with the key off it does nothing and leaves pstore alone.
+Host-tested only; **not yet verified on hardware**.
+
+- `oos-ui-loop` runs it once, before the first start of oos-ui, under `timeout 20`, with its lines in
+  `/tmp/oos-ui.log`. Whatever it ends with, oos-ui starts after it; a status other than 0 is one `oos-ui-loop:` line
+  in the log. A SIGTERM to the loop ends it too.
+- It mounts pstore at `/sys/fs/pstore` when nothing has. Only a `dmesg-ramoops-*` record whose first line says
+  `Panic` or `Oops` starts an archive; other records stay in pstore as they are.
+- It writes only while `/proc/mounts` shows `/oos` writable. Otherwise it logs "not archived" and pstore keeps the
+  record for the next start. It never mounts, checks or remounts `/oos`.
+- An archive is the folder `/oos/crash/<n>-<record time>-<checksum>`: the dmesg records whole, the console's last
+  64 KiB, and `info` (reason, the saving start's boot id, uptime and build). The checksum (MD5 of the dmesg records,
+  12 digits) identifies the crash, so a start that finds its archive does not make a second one.
+- `/oos/crash` holds at most 1 MiB, and 4 MiB of `/oos` stay free (`df`). An archive that does not fit is not made,
+  and nothing is removed for it.
+- Order: copy into `/oos/crash/.new`, sync, read back and compare, rename into place, sync the folder; count the
+  panic once in the [exit ledger](memory.md#exit-ledger) (`oos-ui-exits panic <checksum>`) and mark the archive
+  `counted`; remove the copied records from pstore; remove the oldest archives beyond 1 MiB, never the new one.
+  pstore is cleared only after the archive is in place and counted, so a cut at any step leaves the record there and
+  the next start finishes the job, with one archive and one count. A `.new` left by a cut is removed and made again.
+- A `Panic` record is cleared only once the [panic counter](#panic-counter) has seen it (its `seen SUM` in
+  `/oos/panic-restarts`). rcS runs `oos-panic-count` in step 0b2, before it starts `oos-ui-loop`, so on a start with
+  the key on it normally has; when it did not run (`oos-oneshot` failed), pstore keeps the record and a later start
+  clears it, without a second archive or count.
+- Each archived (or not archived) record adds a **Crash record** warning to the start-up screen and System > About,
+  naming the archive or the reason.
+
+`tools/tests/test_crash_save.py` runs it against a fake pstore and a 16 MiB fake `/oos` with a fake `df`, cut before
+every command it runs; `tools/tests/test_ui_loop.py` covers the start of the loop.
+
 ### Startup setup promotion
 
 See [automatic startup setup storage](architecture.md#automatic-startup-setup-storage) for the stability window,

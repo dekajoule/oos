@@ -7,10 +7,13 @@
 #                               the exits before it, an RC other than 0 counts; prints the count
 #   oos-ui-exits stable T0      the run that started at T0 is still going on: once it lasted 600 s, the exits before
 #                               it no longer count (so that a power cut during a long run still clears them)
-# One line per abnormal exit, `exit BOOT_ID UPTIME RC` (the boot id and the uptime in seconds at the exit): no wall
-# clock. The file is /oos/oos-ui.exits while /oos is mounted writable, else /tmp/oos-ui.exits; it is only written when
-# an entry comes or goes, under a flock of /tmp/oos-ui.exits.lock, as a new file renamed over the old one. Exit 1 when
-# the ledger could not be read or written: the caller goes on as without it.
+#   oos-ui-exits panic KEY      a kernel panic or oops of the last start, archived by oos-crash-save under KEY: counts
+#                               as one abnormal exit, once per KEY while its entry is in the ledger; prints the count
+# One line per abnormal exit, `exit BOOT_ID UPTIME RC` (the boot id and the uptime in seconds at the exit), or
+# `panic BOOT_ID UPTIME KEY` (of the start that archived the record): no wall clock. The file is /oos/oos-ui.exits
+# while /oos is mounted writable, else /tmp/oos-ui.exits; it is only written when an entry comes or goes, under a flock
+# of /tmp/oos-ui.exits.lock, as a new file renamed over the old one. Exit 1 when the ledger could not be read or
+# written: the caller goes on as without it.
 P=${OOS_PROC:-/proc}
 D=${OOS_DATA:-/oos}
 T=${OOS_TMP:-/tmp}
@@ -25,7 +28,8 @@ case "$op" in
 count) ;;
 end) num "${2:-}" && num "${3:-}" || fail "usage: end RC T0" ;;
 stable) num "${2:-}" || fail "usage: stable T0" ;;
-*) fail "usage: count | end RC T0 | stable T0" ;;
+panic) case "${2:-}" in '' | *[!0-9A-Za-z-]*) fail "usage: panic KEY" ;; esac ;;
+*) fail "usage: count | end RC T0 | stable T0 | panic KEY" ;;
 esac
 if awk -v d="$D" '$2 == d && $4 ~ /^rw(,|$)/ { w = 1 } END { exit !w }' "${OOS_MOUNTS:-$P/mounts}" 2>/dev/null; then
 	F=$D/oos-ui.exits
@@ -33,10 +37,11 @@ else
 	F=$T/oos-ui.exits
 fi
 # well-formed entries only: a line cut by a power loss or written by hand is left out
-entries() { [ ! -e "$F" ] || grep -E '^exit [0-9A-Za-z-]+ [0-9]+ [0-9]+$' "$F" | tail -n $KEEP; }
+ID='[0-9A-Za-z-]+'
+entries() { [ ! -e "$F" ] || grep -E "^(exit $ID [0-9]+ [0-9]+|panic $ID [0-9]+ $ID)\$" "$F" | tail -n $KEEP; }
 if [ "$op" = count ]; then
 	[ ! -e "$F" ] || [ -r "$F" ] || fail "$F not readable"
-	entries | grep -c '^exit ' || :
+	entries | grep -c . || :
 	exit 0
 fi
 
@@ -50,8 +55,13 @@ t0=${3:-$2}
 exec 9>>"$T/oos-ui.exits.lock" && flock 9 || fail "no lock"
 old=$(entries)
 new=$old
-[ $((up - t0)) -ge $STABLE_S ] && new=
-[ "$rc" = 0 ] || new=$(printf '%s\nexit %s %s %s\n' "$new" "$boot" "$up" "$rc" | grep '^exit ' | tail -n $KEEP)
+if [ "$op" = panic ]; then
+	printf '%s\n' "$old" | grep -q "^panic .* $2\$" ||
+		new=$(printf '%s\npanic %s %s %s\n' "$new" "$boot" "$up" "$2" | grep . | tail -n $KEEP)
+else
+	[ $((up - t0)) -ge $STABLE_S ] && new=
+	[ "$rc" = 0 ] || new=$(printf '%s\nexit %s %s %s\n' "$new" "$boot" "$up" "$rc" | grep . | tail -n $KEEP)
+fi
 if [ "$new" != "$old" ]; then
 	{ [ -z "$new" ] || printf '%s\n' "$new"; } > "$F.new" && mv -f "$F.new" "$F" || {
 		rm -f "$F.new"
@@ -59,4 +69,4 @@ if [ "$new" != "$old" ]; then
 	}
 	[ "$F" = "$T/oos-ui.exits" ] || timeout 3 sync || fail "$F not synced"
 fi
-[ "$op" = stable ] || printf '%s\n' "$new" | grep -c '^exit ' || :
+[ "$op" = stable ] || printf '%s\n' "$new" | grep -c . || :
