@@ -113,8 +113,8 @@ with the others.
 ![Statistics](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/meas-stats.png)
 
 The statistics begin again when a measurement is added or removed, the gate changes, a setting of the scope changes
-(time base, scale, trigger, most settings in a menu, Statistics itself; **Dock** not), or the display is cleared with
-**Clear**. So set up first, then let the statistics run.
+(time base, scale, trigger, most settings in a menu, Statistics itself; **Dock** and **Display > Grid** not), or the
+display is cleared with **Clear**. So set up first, then let the statistics run.
 
 Minimum, maximum and count stand in the **Results** pane, a table with one row per measurement:
 
