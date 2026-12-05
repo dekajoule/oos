@@ -7,10 +7,10 @@
 #                               the exits before it, an RC other than 0 counts; prints the count
 #   oos-ui-exits stable T0      the run that started at T0 is still going on: once it lasted 600 s, the exits before
 #                               it no longer count (so that a power cut during a long run still clears them)
-# One line per abnormal exit, `exit BOOT_ID UPTIME RC` (the start's boot id, its uptime in seconds): no wall clock. The
-# file is /oos/oos-ui.exits while /oos is mounted writable, else /tmp/oos-ui.exits; it is only written when an entry
-# comes or goes, under a flock of /tmp/oos-ui.exits.lock, as a new file renamed over the old one. Exit 1 when the
-# ledger could not be read or written: the caller goes on as without it.
+# One line per abnormal exit, `exit BOOT_ID UPTIME RC` (the boot id and the uptime in seconds at the exit): no wall
+# clock. The file is /oos/oos-ui.exits while /oos is mounted writable, else /tmp/oos-ui.exits; it is only written when
+# an entry comes or goes, under a flock of /tmp/oos-ui.exits.lock, as a new file renamed over the old one. Exit 1 when
+# the ledger could not be read or written: the caller goes on as without it.
 P=${OOS_PROC:-/proc}
 D=${OOS_DATA:-/oos}
 T=${OOS_TMP:-/tmp}

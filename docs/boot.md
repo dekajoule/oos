@@ -187,8 +187,11 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    switched on (password or key, [network.md](network.md) 7), the network over the rear USB port when switched on
    (`oos-gadget`, [usb-device.md](usb-device.md)), banner, `/oos`, touch and beeper modules.
 4. **oos-ui** with `--hw --afe --start-up /tmp/oos-boot.status`: the start-up screen (`ui/src/ui/startup.rs`; logo or
-   `/oos/splash.ppm`, checklist with times) while its hardware thread waits for the `end` line. No demo signals and
-   no restart of oos-ui.
+   `/oos/splash.ppm`, checklist with times) while its hardware thread waits for the `end` line. No demo signals, and
+   no restart between the start-up screen and the hardware. rcS starts it through `/bin/oos-ui-loop`, which starts
+   oos-ui again 2 s after it exits; after the third abnormal exit since the last run of 600 s it waits 10 s, then
+   30 s, outside an update's trial ([exit ledger](memory.md#exit-ledger)). `touch /tmp/oos-ui.off` before stopping
+   oos-ui keeps it off.
 4c. `oos-update boot` ([update.md](update.md)), early in rcS: finishes a staged kexec install from the rollback
    region or reconciles an interrupted completion before counting a trial; staged candidates are never rollback images.
    Otherwise counts the start of an image on trial; one that already started once

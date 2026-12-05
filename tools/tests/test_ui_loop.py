@@ -293,6 +293,145 @@ class Loop(Unit):
             p.wait(timeout=30)
 
 
+# tools/device-deploy.sh with an ssh that runs its command here, /tmp/ moved into the test's directory, and stand-ins
+# on the scope's PATH: setsid writes down what would start, sleep is short.
+FAKE_SSH = r"""#!/bin/sh
+for cmd; do :; done
+echo "$cmd" >> "$DIR/ssh.log"
+cmd=$(printf '%s\n' "$cmd" | sed "s#/tmp/#$DIR/tmp/#g")
+pre=
+[ ! -x "$DIR/scope/kill" ] || pre='kill() { "$DIR/scope/kill" "$@"; }; '
+PATH="$DIR/scope:$PATH" exec sh -c "$pre$cmd"
+"""
+# A process table of the scope in $DIR/procs, one line `PID ENDS NAME ARGS...`: ENDS is `term` (ends on any signal),
+# `kill` (on SIGKILL only) or `stuck` (never). pidof matches NAME exactly, as busybox's matches the process name.
+TABLE = {
+    "pidof": r"""awk -v names=" $* " 'index(names, " " $3 " ") { printf "%s ", $1; f = 1 }
+    END { if (f) print ""; exit !f }' "$DIR/procs"
+""",
+    "ps": r"""echo 'PID   USER     TIME  COMMAND'
+awk '{ pid = $1; $1 = $2 = $3 = ""; sub(/^ +/, ""); print pid " root 0:00 " $0 }' "$DIR/procs"
+""",
+    "kill": r"""sig=TERM
+case $1 in -*) sig=${1#-}; shift ;; esac
+for p; do
+    echo "$sig $p" >> "$DIR/kills"
+    awk -v p="$p" -v s="$sig" '!($1 == p && ($2 == "term" || ($2 == "kill" && s == "KILL")))' \
+        "$DIR/procs" > "$DIR/procs.n"
+    /bin/mv "$DIR/procs.n" "$DIR/procs"
+done""",
+}
+# The real processes of this test by their exact /proc/PID/comm, as busybox's pidof matches them
+REAL_PIDOF = r"""f=1
+for d in /proc/[0-9]*; do
+    c=$(cat "$d/comm" 2>/dev/null) || continue
+    for n; do
+        if [ "$c" = "$n" ] && tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qxF "DIR=$DIR"; then
+            printf '%s ' "${d#/proc/}"; f=0
+        fi
+    done
+done
+exit $f"""
+
+
+class DeployStop(Unit):
+    """The stop guard of tools/device-deploy.sh ends the installed loop by name, also in its wait before a restart."""
+
+    def scope(self, fakes):
+        for name, body in dict(fakes, ssh=FAKE_SSH, setsid='echo "$*" >> "$DIR/started"',
+                               sleep="/bin/sleep 0.05").items():
+            path = self.d / ("host" if name == "ssh" else "scope") / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(body if body.startswith("#!") else "#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+
+    def restore(self):
+        env = dict(self.env, PATH=f"{self.d}/host:{self.env['PATH']}")
+        return subprocess.run(["sh", str(ROOT / "tools/device-deploy.sh"), "scope.invalid", "--restore"], env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def read(self, name):
+        f = self.d / name
+        return f.read_text().splitlines() if f.exists() else []
+
+    def started(self):
+        # the start runs in the background on the scope, after its ssh session ended
+        for _ in range(100):
+            if self.read("started"):
+                break
+            time.sleep(0.05)
+        return self.read("started")
+
+    def table(self, *procs):
+        self.scope(TABLE)
+        (self.d / "procs").write_text("".join(f"{p}\n" for p in procs))
+        (self.d / "tmp/oos-ui.off").unlink(missing_ok=True)
+        return self.restore()
+
+    def test_the_installed_loop_between_restarts_is_ended_before_the_marker_goes(self):
+        # no oos-ui runs, the loop waits before its next start: the guard must not take that for "stopped"
+        r = self.table("20 term oos-ui-loop {oos-ui-loop} /bin/sh /bin/oos-ui-loop")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("kills"), ["TERM 20"])
+        self.assertEqual(self.read("procs"), [])
+        self.assertFalse((self.d / "tmp/oos-ui.off").exists())
+        # restored through the installed loop, so its restart policy holds again; an older image gets the inline one
+        self.assertEqual(len(self.started()), 1)
+        self.assertIn("then exec /bin/oos-ui-loop; fi; while [ ! -e", self.started()[0])
+
+    def test_a_loop_that_ignores_sigterm_gets_sigkill_after_10_s(self):
+        r = self.table("20 kill oos-ui-loop {oos-ui-loop} /bin/sh /bin/oos-ui-loop")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("kills"), ["TERM 20"] * 10 + ["KILL 20"])
+        self.assertEqual(len(self.started()), 1)
+
+    def test_a_loop_that_stays_keeps_the_marker_and_nothing_starts(self):
+        r = self.table("20 stuck oos-ui-loop {oos-ui-loop} /bin/sh /bin/oos-ui-loop")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("oos-ui or its loop still runs after 15 s", r.stderr)
+        self.assertTrue((self.d / "tmp/oos-ui.off").exists())
+        self.assertFalse(any(c.startswith(("rm -f /tmp/oos-ui.off", "(setsid")) for c in self.read("ssh.log")))
+
+    def test_the_inline_loop_of_a_deployed_ui_is_still_waited_for(self):
+        loop = f"while [ ! -e {self.d}/tmp/oos-ui.off2 ]; do /tmp/oos-ui.new --hw --afe; sleep 2; done"
+        r = self.table(f"30 stuck sh sh -c {loop}")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("oos-ui.new or its loop still runs", r.stderr)
+        self.assertTrue((self.d / "tmp/oos-ui.off2").exists())
+        self.assertEqual(self.read("kills"), [])
+        self.assertFalse(any(c.startswith(("touch /tmp/oos-ui.off;", "(setsid")) for c in self.read("ssh.log")))
+
+    def test_a_real_loop_in_its_wait_is_gone_when_the_guard_returns(self):
+        if not Path("/proc/self/comm").exists():
+            self.skipTest("no /proc on this host")
+        self.scope({"pidof": REAL_PIDOF, "ps": "exit 0"})
+        # four exits already: after the next one the loop waits 30 s
+        (self.d / "oos/oos-ui.exits").write_text("exit b00t 1 1\n" * 4)
+        (self.d / "codes").write_text("1\n")
+        p = subprocess.Popen([str(BIN / "oos-ui-loop")], env=dict(self.env, REAL_SLEEP="1"), start_new_session=True)
+        try:
+            for _ in range(200):
+                if "sleep 30" in "".join(self.read("trace")):
+                    break
+                time.sleep(0.05)
+            self.assertIn("sleep 30", self.read("trace"))
+            t = time.monotonic()
+            r = self.restore()
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIsNotNone(p.poll(), "the loop still waits after the guard returned")
+            self.assertEqual(p.returncode, 0)
+            self.assertLess(time.monotonic() - t, 10, "the guard waited out the loop's 30 s")
+            self.assertEqual(len(self.started()), 1)
+            self.assertEqual(len([t for t in self.read("trace") if t.startswith("ui")]), 1)
+        finally:
+            (self.d / "tmp/oos-ui.off").touch()
+            try:
+                os.killpg(p.pid, 9)
+            except ProcessLookupError:
+                pass
+            p.wait(timeout=10)
+
+
 class Ledger(Unit):
     def uptime(self, s):
         (self.d / "proc/uptime").write_text(f"{s}.10 1.00\n")

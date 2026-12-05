@@ -44,30 +44,42 @@ send() {
 	run "chmod +x /tmp/$2" >/dev/null
 }
 
-# stop NAME FILE: FILE ends the loop that starts NAME (rcS's and loop() below have the form `while [ ! -e FILE ]`),
-# NAME is ended, and the next step waits until both the program and its loop are gone (at most 15 s): an oos-ui that
-# starts while the last one still holds its ports and the DMA device runs without them (#212: "Resource busy" on
-# /dev/xdma0_c2h_0, "SCPI port 5555 not available"), and a loop still alive would start a program again. When they
-# are not gone, or the scope does not answer, nothing is started and the script ends with an error.
+# stop NAME FILE [LOOP]: FILE ends the loop that starts NAME (inline() below has the form `while [ ! -e FILE ]`, and so
+# has rcS's on an image from before oos-ui-loop), NAME is ended, and the next step waits until both the program and its
+# loop are gone (at most 15 s): an oos-ui that starts while the last one still holds its ports and the DMA device runs
+# without them (#212: "Resource busy" on /dev/xdma0_c2h_0, "SCPI port 5555 not available"), and a loop still alive
+# would start a program again. LOOP is the process name of the installed loop (rcS starts /bin/oos-ui-loop by name):
+# it gets SIGTERM every second, which also ends its wait before a restart while no oos-ui runs, and SIGKILL after
+# 10 s. When they are not gone, or the scope does not answer, FILE stays, nothing is started and the script ends with
+# an error.
 stop() {
-	alive="pidof $1 >/dev/null || ps | grep -v grep | grep -qF 'while [ ! -e $2 ]'"
-	run "touch $2; kill \$(pidof $1) 2>/dev/null; i=0; while { $alive; } && [ \$i -lt 15 ]; do sleep 1; i=\$((i+1)); done; ! { $alive; }" >/dev/null ||
+	alive="pidof $1 ${3:-} >/dev/null || ps | grep -v grep | grep -qF 'while [ ! -e $2 ]'"
+	end=
+	[ -z "${3:-}" ] || end="[ \$i -lt 10 ] && s=TERM || s=KILL; kill -\$s \$(pidof $3) 2>/dev/null; "
+	gone="i=0; while { $alive; } && [ \$i -lt 15 ]; do ${end}sleep 1; i=\$((i+1)); done; ! { $alive; }"
+	run "touch $2; kill \$(pidof $1) 2>/dev/null; $gone" >/dev/null ||
 		{ echo "error: $1 or its loop still runs after 15 s (or the scope did not answer): nothing started" >&2; exit 1; }
 }
 
-loop() {
-	# as rcS starts it, with another program and another stop file; the hardware is up, so no start-up screen
-	l="while [ ! -e $2 ]; do $1 --hw --afe >> /tmp/oos-ui.log 2>&1; sleep 2; done"
-	run "(setsid sh -c '$l' </dev/null >/dev/null 2>&1 &)" >/dev/null
+# inline PROGRAM FILE: the loop of a program of this tree; the hardware is up, so no start-up screen
+inline() {
+	echo "while [ ! -e $2 ]; do $1 --hw --afe >> /tmp/oos-ui.log 2>&1; sleep 2; done"
+}
+
+# start COMMAND: COMMAND in a session of its own on the scope, as rcS starts its loop
+start() {
+	run "(setsid $1 </dev/null >/dev/null 2>&1 &)" >/dev/null
 }
 
 if [ "${2:-}" = --restore ]; then
 	stop oos-ui.new /tmp/oos-ui.off2
 	# the installed one may run already (a second --restore, or none was deployed): ended with its loop first, or a
 	# second loop starts a second oos-ui beside it, which holds the display but not the DMA device or the ports
-	stop oos-ui /tmp/oos-ui.off
+	stop oos-ui /tmp/oos-ui.off oos-ui-loop
 	run "rm -f /tmp/oos-ui.off" >/dev/null
-	loop /bin/oos-ui /tmp/oos-ui.off
+	# the installed loop as rcS starts it, with its restart policy (docs/memory.md, "Exit ledger"); an image from
+	# before it gets the loop of this script
+	start "sh -c 'if [ -x /bin/oos-ui-loop ]; then exec /bin/oos-ui-loop; fi; $(inline /bin/oos-ui /tmp/oos-ui.off)'"
 	echo "installed oos-ui running again"
 	exit 0
 fi
@@ -84,8 +96,8 @@ stop oos-ui.new /tmp/oos-ui.off2
 send "$ui" oos-ui.new
 send "$fpgad" oos-fpgad.new
 send "$matrix" plan-matrix.sh
-stop oos-ui /tmp/oos-ui.off
+stop oos-ui /tmp/oos-ui.off oos-ui-loop
 run "rm -f /tmp/oos-ui.off2" >/dev/null
-loop /tmp/oos-ui.new /tmp/oos-ui.off2
+start "sh -c '$(inline /tmp/oos-ui.new /tmp/oos-ui.off2)'"
 sleep 6
 run "pidof oos-ui.new; tail -3 /tmp/oos-ui.log"
