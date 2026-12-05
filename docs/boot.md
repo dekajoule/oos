@@ -272,7 +272,9 @@ read; not in a kexec install start) does this only when `oos-oneshot` returned 0
   /dev/watchdog`, starts it again when it exits (after 1 s, doubling up to 60 s, back to 1 s after a run of 600 s),
   and is the OOM killer's last choice. A system that hangs so that nothing pings any more is reset by the watchdog;
 - if not, or when `oos-oneshot` failed: neither, and a **Watchdog** warning on the start-up screen says why. Without
-  a restored boot selection a restart could start the same OOS again and again.
+  a restored boot selection a restart could start the same OOS again and again;
+- when one of the two settings cannot be written (no `/proc/sys`, a kernel without the soft lockup detector): no
+  kicker, `kernel.panic` back to 0, and the same warning (the write's error in `/tmp/oos-watchdog.log`).
 
 A restart, by a panic or by the watchdog, is a warm reset into the loader, which starts what the boot magic selects:
 stock Android after a one-shot start, OOS again once persist mode armed it ([updates](update.md)). With the
