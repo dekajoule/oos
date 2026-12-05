@@ -348,10 +348,10 @@ fn install(a: &Args) {
     }
 }
 
-/// The oos-ui loop of rcS, started again after a kexec start that failed.
+/// The oos-ui loop of rcS, started again after a kexec start that failed. Its process name is not "oos-ui", which
+/// `ui_pid` follows.
 #[cfg(target_os = "linux")]
-const UI_LOOP: &str =
-    "while [ ! -e /tmp/oos-ui.off ]; do /bin/oos-ui $(cat /tmp/oos-ui.args) >> /tmp/oos-ui.log 2>&1; sleep 2; done";
+const UI_LOOP: &str = "/bin/oos-ui-loop";
 
 /// What was stopped for the kexec start, to put back after a failure.
 #[cfg(target_os = "linux")]
@@ -465,7 +465,7 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
             restore(q);
             let _ = std::fs::remove_file("/tmp/oos-ui.off");
             let _ = std::process::Command::new("setsid")
-                .args(["sh", "-c", UI_LOOP])
+                .arg(UI_LOOP)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

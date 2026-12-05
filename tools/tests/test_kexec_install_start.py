@@ -14,7 +14,12 @@ ROOT = Path(__file__).resolve().parents[2]
 class KexecInstallStart(unittest.TestCase):
     def test_only_a_completed_install_requests_a_restart_before_board_startup(self):
         # Exercise the real clock guard too; later startup is represented by a fake board command.
-        source = (ROOT / "rootfs/initramfs/etc/rcS").read_text().split("# 1)")[0]
+        rcs = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
+        source = rcs.split("# 1)")[0]
+        # step 5's oos-ui loop after the later startup, in the foreground so that its call is in order
+        loop = [line for line in rcs.splitlines() if "oos-ui-loop" in line and not line.startswith("#")]
+        self.assertEqual(len(loop), 1)
+        source += "\n__LATER__\n" + loop[0].replace(" &)", ")") + "\n"
         for result, restart_result, setting in itertools.product((0, 1, 10), (0, 1), ("", "off", "on", "true")):
             for word in ("", "oos.kexec=install", "oos.kexec=install,force,downgrade",
                          "x.oos.kexec=install", "oos.kexec=installation"):
@@ -33,10 +38,13 @@ class KexecInstallStart(unittest.TestCase):
             calls = d / "calls"
             for name, code in (("oos-oneshot", 0), ("oos-mount-data", 0), ("oos-update", result),
                                ("oos-data-close", 0), ("reboot", restart_result), ("oos-board", 0),
-                               ("oos-mount-rigol", 0), ("sync", 0)):
+                               ("oos-mount-rigol", 0), ("sync", 0), ("oos-ui", 0), ("oos-ui-loop", 0)):
                 f = d / "bin" / name
                 f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit {code}\n')
                 f.chmod(0o755)
+            setsid = d / "bin/setsid"
+            setsid.write_text('#!/bin/sh\nexec "$@"\n')
+            setsid.chmod(0o755)
             conf = d / "bin/oos-conf"
             conf.write_text((ROOT / "rootfs/initramfs/bin/oos-conf").read_text())
             conf.chmod(0o755)
@@ -46,7 +54,7 @@ class KexecInstallStart(unittest.TestCase):
             # programs must not be rewritten again
             script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{d}/bin/oos-")
             script = script.replace("/oos/", f"{d}/oos/")
-            script += f'\n"{d}/bin/oos-board" early\n'
+            script = script.replace("__LATER__", f'"{d}/bin/oos-board" early')
             r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls),
                                         OOS_PROC=str(d), OOS_CONF_FILES=str(settings)))
@@ -55,7 +63,8 @@ class KexecInstallStart(unittest.TestCase):
             self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
             restart = ["reboot", "reboot -f"] if restart_result else ["reboot"]
             install = word.startswith("oos.kexec=install") and word != "oos.kexec=installation"
-            expected = [] if result == 10 or install else ["oos-mount-rigol", "sync", "oos-board early"]
+            # an install start never reaches the oos-ui loop
+            expected = [] if result == 10 or install else ["oos-mount-rigol", "sync", "oos-board early", "oos-ui-loop"]
             opted_in = result == 10 and setting == "on"
             self.assertEqual(got[3:], ["oos-data-close close", *restart] if opted_in else expected)
             self.assertEqual((d / "oos/clock-try").exists(), result != 10 and not install)

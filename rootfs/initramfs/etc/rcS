@@ -108,11 +108,12 @@ ip link set eth0 up 2>/dev/null
 [ -e /oos/splash.ppm ] && cp /oos/splash.ppm /tmp/oos-splash.ppm
 # 5) the scope screen oos-ui (the board's drivers first); log in /tmp/oos-ui.log, control FIFO /tmp/oos-ui.ctl
 /bin/oos-board drivers
-# restarted after a crash; `touch /tmp/oos-ui.off` before stopping it keeps it off; its arguments come from
-# /tmp/oos-ui.args. With the acquisition hardware it starts on it at once: the start-up screen shows the progress
-# from $ST and the hardware source waits for its `end` line (no demo signals, no restart)
+# restarted by oos-ui-loop when it exits, slower after repeated crashes; `touch /tmp/oos-ui.off` before stopping it
+# keeps it off; its arguments come from /tmp/oos-ui.args. With the acquisition hardware it starts on it at once: the
+# start-up screen shows the progress from $ST and the hardware source waits for its `end` line (no demo signals, no
+# restart)
 /bin/oos-board ui-args $ST > /tmp/oos-ui.args
-[ -x /bin/oos-ui ] && (setsid sh -c 'while [ ! -e /tmp/oos-ui.off ]; do /bin/oos-ui $(cat /tmp/oos-ui.args) >> /tmp/oos-ui.log 2>&1; sleep 2; done' < /dev/null > /dev/null 2>&1 &)
+[ -x /bin/oos-ui ] && (setsid /bin/oos-ui-loop < /dev/null > /dev/null 2>&1 &)
 # 5b) start-up watcher: confirms an image on trial once oos-ui ran 20 s and the start-up finished (persist mode: arms
 #     OOS again for the next power-on); a crash loop or no end in 180 s writes the previous image back at once
 [ -x /bin/oos-update ] && (setsid sh -c '/bin/oos-update watch --status /tmp/oos-boot.status >> /tmp/oos-update.log 2>&1' < /dev/null > /dev/null 2>&1 &)

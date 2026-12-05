@@ -1,0 +1,289 @@
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""oos-ui-loop and its exit ledger oos-ui-exits with a fake oos-ui that exits with scripted codes, injected uptime and
+boot id, and faults in the ledger's writes. No card, no scope."""
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = ROOT / "rootfs/initramfs/bin"
+
+# One line per start: the status, then `+N` (the uptime goes on N s), `off` (stopped on purpose, as oos-update's
+# stop_ui does) or `kill:SIG` (killed by a signal). An empty script stops it as stop_ui does.
+FAKE_UI = r"""#!/bin/sh
+echo "ui $*" >> "$DIR/trace"
+line=$(head -n 1 "$DIR/codes")
+tail -n +2 "$DIR/codes" > "$DIR/codes.next"; /bin/mv "$DIR/codes.next" "$DIR/codes"
+if [ -n "$WAIT_STABLE" ]; then echo $$ > "$DIR/ui.pid"; fi
+[ -n "$line" ] || { : > "$OOS_TMP/oos-ui.off"; exit 143; }
+set -- $line
+code=$1; shift
+for w; do
+    case $w in
+    +*) up=$(cut -d' ' -f1 "$DIR/proc/uptime"); up=${up%%.*}; echo "$((up + ${w#+})).25 0.00" > "$DIR/proc/uptime"
+        if [ -n "$WAIT_STABLE" ]; then
+            : > "$DIR/advanced"; i=0
+            while grep -q '^exit' "$DIR/oos/oos-ui.exits" && [ $i -lt 200 ]; do /bin/sleep 0.05; i=$((i + 1)); done
+            grep -q '^exit' "$DIR/oos/oos-ui.exits" && echo "not cleared while running" >> "$DIR/trace"
+        fi ;;
+    off) : > "$OOS_TMP/oos-ui.off" ;;
+    hold) while [ ! -e "$DIR/release" ]; do /bin/sleep 0.05; done ;;
+    kill:*) kill -"${w#kill:}" $$ ;;
+    esac
+done
+exit "$code"
+"""
+# The delays between starts are recorded; the stable timer's 600 s pass at once when WAIT_STABLE is set (after the
+# fake oos-ui moved the uptime on), else never.
+FAKE_SLEEP = r"""#!/bin/sh
+if [ "$1" = 600 ]; then
+    [ -n "$WAIT_STABLE" ] || exit 1
+    i=0; while [ ! -e "$DIR/advanced" ] && [ $i -lt 200 ]; do /bin/sleep 0.05; i=$((i + 1)); done
+    exit 0
+fi
+echo "sleep $1" >> "$DIR/trace"
+"""
+# The n-th rename of the ledger (FAIL_MV_AT) fails.
+FAKE_MV = r"""#!/bin/sh
+n=$(($(cat "$DIR/mv.count" 2>/dev/null || echo 0) + 1)); echo $n > "$DIR/mv.count"
+[ "$n" = "${FAIL_MV_AT:-0}" ] && exit 1
+exec /bin/mv "$@"
+"""
+
+
+class Unit(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.d = d = Path(directory.name)
+        for sub in ("bin", "tmp", "oos", "proc"):
+            (d / sub).mkdir()
+        self.mounts(True)
+        (d / "proc/uptime").write_text("100.50 90.00\n")
+        (d / "boot_id").write_text("1b2c3d4e-0000-4000-8000-00000000000a\n")
+        (d / "tmp/oos-ui.args").write_text("--hw --afe\n")
+        fakes = {"oos-ui": FAKE_UI, "sleep": FAKE_SLEEP, "mv": FAKE_MV, "sync": 'exit "${SYNC_STATUS:-0}"'}
+        if not shutil.which("timeout"):
+            fakes["timeout"] = 'shift\nexec "$@"'
+        if not shutil.which("flock"):
+            fakes["flock"] = "exit 0"
+        for name, body in fakes.items():
+            path = d / "bin" / name
+            path.write_text(body if body.startswith("#!") else "#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+        self.env = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", DIR=str(d), OOS_TMP=str(d / "tmp"),
+                        OOS_DATA=str(d / "oos"), OOS_PROC=str(d / "proc"), OOS_UI=str(d / "bin/oos-ui"),
+                        OOS_UI_EXITS=str(BIN / "oos-ui-exits"), OOS_BOOT_ID=str(d / "boot_id"),
+                        OOS_UPTIME=str(d / "proc/uptime"), WAIT_STABLE="")
+
+    def mounts(self, rw):
+        line = f"/dev/mmcblk0p1 {self.d}/oos ext4 {'rw' if rw else 'ro'},noatime 0 0\n" if rw is not None else ""
+        (self.d / "proc/mounts").write_text("proc /proc proc rw 0 0\n" + line)
+
+    def loop(self, codes, keep_off=False, **env):
+        if not keep_off:
+            (self.d / "tmp/oos-ui.off").unlink(missing_ok=True)
+        (self.d / "codes").write_text("".join(f"{c}\n" for c in codes))
+        r = subprocess.run(["sh", str(BIN / "oos-ui-loop")], env=dict(self.env, **env), capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        trace = (self.d / "trace").read_text().splitlines() if (self.d / "trace").exists() else []
+        return [t for t in trace if t.startswith("sleep")], trace
+
+    def exits(self, *args, **env):
+        return subprocess.run(["sh", str(BIN / "oos-ui-exits"), *args], env=dict(self.env, **env),
+                              capture_output=True, text=True, timeout=30)
+
+    def ledger(self, where="oos"):
+        f = self.d / where / "oos-ui.exits"
+        return [line.split() for line in f.read_text().splitlines()] if f.exists() else []
+
+    def log(self):
+        f = self.d / "tmp/oos-ui.log"
+        return [line for line in f.read_text().splitlines() if line.startswith("oos-ui-loop:")] if f.exists() else []
+
+
+class Loop(Unit):
+    def test_the_third_abnormal_exit_slows_the_restarts_down(self):
+        sleeps, trace = self.loop([1, 1, 1, 1, 1])
+        self.assertEqual(sleeps, ["sleep 2", "sleep 2", "sleep 10", "sleep 30", "sleep 30"])
+        self.assertEqual([t for t in trace if t.startswith("ui")], ["ui --hw --afe"] * 6)
+        boot = (self.d / "boot_id").read_text().strip()
+        self.assertEqual(self.ledger(), [["exit", boot, "100", "1"]] * 5)
+        self.assertEqual(len(self.log()), 3)
+        self.assertIn("abnormal exit 3 since the last run of 600 s: the next start waits 10 s", self.log()[0])
+
+    def test_exit_75_counts_as_one_ordinary_abnormal_exit(self):
+        sleeps, _ = self.loop([75, 75, 75])
+        self.assertEqual(sleeps, ["sleep 2", "sleep 2", "sleep 10"])
+        self.assertEqual([e[3] for e in self.ledger()], ["75", "75", "75"])
+
+    def test_a_signal_counts_and_a_clean_exit_does_not(self):
+        sleeps, _ = self.loop(["0 kill:SEGV", 0, 0, "0 kill:SEGV", "0 kill:KILL"])
+        self.assertEqual(sleeps, ["sleep 2"] * 4 + ["sleep 10"])
+        self.assertEqual([e[3] for e in self.ledger()], ["139", "139", "137"])
+
+    def test_a_trial_keeps_the_restarts_of_today(self):
+        (self.d / "oos/update").mkdir()
+        (self.d / "oos/update/state").write_text("current.build b\ntrial 1\nmode oneshot\n")
+        sleeps, _ = self.loop([1, 1, 1, 1, 1])
+        self.assertEqual(sleeps, ["sleep 2"] * 5)
+        self.assertEqual(len(self.ledger()), 5)
+        self.assertEqual(self.log(), [])
+
+    def test_a_stop_on_purpose_ends_the_loop_and_does_not_count(self):
+        sleeps, trace = self.loop([1, "143 off"])
+        self.assertEqual(sleeps, ["sleep 2"])
+        self.assertEqual(len([t for t in trace if t.startswith("ui")]), 2)
+        self.assertEqual([e[3] for e in self.ledger()], ["1"])
+        (self.d / "trace").unlink()
+        sleeps, trace = self.loop([1], keep_off=True)
+        self.assertEqual(trace, [], "started although /tmp/oos-ui.off was there")
+
+    def test_a_run_of_600_s_clears_the_exits_before_it(self):
+        self.loop([1, 1, "1 +599"])
+        self.assertEqual(len(self.ledger()), 3)
+        (self.d / "trace").unlink()
+        sleeps, _ = self.loop(["1 +600", 1])
+        self.assertEqual(sleeps, ["sleep 2", "sleep 2"])
+        self.assertEqual([e[2] for e in self.ledger()], ["1299", "1299"])
+
+    def test_a_long_run_is_marked_stable_while_it_goes_on(self):
+        (self.d / "oos/oos-ui.exits").write_text("exit 0ld-b00t 50 1\nexit 0ld-b00t 60 1\nexit 0ld-b00t 70 1\n")
+        # the fake oos-ui waits until the timer cleared the ledger, as before a power cut that ends the run
+        sleeps, trace = self.loop(["0 +700"], WAIT_STABLE="1")
+        self.assertNotIn("not cleared while running", trace)
+        self.assertEqual(self.ledger(), [])
+        self.assertEqual(sleeps, ["sleep 2"])
+
+    def test_the_ledger_stays_in_tmp_without_a_writable_data_partition(self):
+        for rw in (False, None):
+            with self.subTest(rw=rw):
+                self.mounts(rw)
+                (self.d / "tmp/oos-ui.exits").unlink(missing_ok=True)
+                sleeps, _ = self.loop([1, 1, 1])
+                self.assertEqual(sleeps[-3:], ["sleep 2", "sleep 2", "sleep 10"])
+                self.assertFalse((self.d / "oos/oos-ui.exits").exists())
+                self.assertEqual(len(self.ledger("tmp")), 3)
+
+    def test_a_ledger_that_cannot_be_written_restarts_as_today(self):
+        (self.d / "oos/oos-ui.exits.new").mkdir()
+        sleeps, trace = self.loop([1, 1, 1, 1, 1])
+        self.assertEqual(sleeps, ["sleep 2"] * 5)
+        self.assertEqual(len([t for t in trace if t.startswith("ui")]), 6)
+        self.assertEqual(len(self.log()), 5)
+        self.assertIn("the exit ledger is not available", self.log()[0])
+        self.assertFalse((self.d / "oos/oos-ui.exits").exists())
+
+    def test_a_failed_rename_keeps_the_entries_before_it(self):
+        sleeps, _ = self.loop([1, 1, 1, 1], FAIL_MV_AT="3")
+        self.assertEqual(sleeps, ["sleep 2", "sleep 2", "sleep 2", "sleep 10"])
+        self.assertEqual(len(self.ledger()), 3)
+        self.assertFalse((self.d / "oos/oos-ui.exits.new").exists())
+
+    def test_a_failed_sync_is_reported_and_the_entry_kept(self):
+        sleeps, _ = self.loop([1, 1, 1], SYNC_STATUS="1")
+        self.assertEqual(sleeps, ["sleep 2"] * 3)
+        self.assertEqual(len(self.ledger()), 3)
+
+    def test_rcs_and_the_kexec_start_launch_the_same_loop(self):
+        rcs = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
+        update = (ROOT / "fpgad/src/bin/oos-update.rs").read_text()
+        self.assertIn("(setsid /bin/oos-ui-loop < /dev/null > /dev/null 2>&1 &)", rcs)
+        self.assertIn('const UI_LOOP: &str = "/bin/oos-ui-loop";', update)
+        for text in (rcs, update):
+            self.assertNotIn("while [ ! -e /tmp/oos-ui.off ]", text)
+
+    def test_the_loop_is_not_followed_as_oos_ui(self):
+        # the watcher and stop_ui match /proc/PID/comm exactly, which keeps 15 characters of the file name
+        self.assertNotEqual("oos-ui-loop"[:15], "oos-ui")
+        if not Path("/proc/self/comm").exists():
+            self.skipTest("no /proc on this host")
+        shutil.copy(BIN / "oos-ui-loop", self.d / "bin/oos-ui-loop")
+        (self.d / "codes").write_text("0 hold\n")
+        p = subprocess.Popen([str(self.d / "bin/oos-ui-loop")], env=dict(self.env, WAIT_STABLE="1"))
+        try:
+            for _ in range(200):
+                if (self.d / "ui.pid").exists() and (self.d / "ui.pid").read_text().strip():
+                    break
+                time.sleep(0.05)
+            ui = int((self.d / "ui.pid").read_text())
+            comm = lambda pid: Path(f"/proc/{pid}/comm").read_text().strip()
+            self.assertEqual(comm(p.pid), "oos-ui-loop")
+            parents = {}
+            for e in Path("/proc").iterdir():
+                if e.name.isdigit():
+                    try:
+                        parents[int(e.name)] = int((e / "stat").read_text().rsplit(")", 1)[1].split()[1])
+                    except (OSError, IndexError, ValueError):
+                        pass
+            under, grown = {p.pid}, True
+            while grown:
+                more = {c for c, pp in parents.items() if pp in under} - under
+                under |= more
+                grown = bool(more)
+            named = {pid for pid in under if Path(f"/proc/{pid}/comm").exists() and comm(pid) == "oos-ui"}
+            self.assertEqual(named, {ui})
+        finally:
+            (self.d / "release").touch()
+            (self.d / "tmp/oos-ui.off").touch()
+            p.wait(timeout=30)
+
+
+class Ledger(Unit):
+    def uptime(self, s):
+        (self.d / "proc/uptime").write_text(f"{s}.10 1.00\n")
+
+    def test_entries_carry_the_boot_id_and_a_power_cut_neither_counts_nor_clears(self):
+        self.assertEqual(self.exits("end", "1", "90").stdout, "1\n")
+        self.uptime(200)
+        self.assertEqual(self.exits("end", "75", "150").stdout, "2\n")
+        # the next start: another boot id, the uptime from 0 again; the run before the power cut left nothing
+        (self.d / "boot_id").write_text("second-boot\n")
+        self.uptime(20)
+        self.assertEqual(self.exits("end", "139", "10").stdout, "3\n")
+        self.assertEqual([e[1] for e in self.ledger()], ["1b2c3d4e-0000-4000-8000-00000000000a"] * 2 + ["second-boot"])
+        self.assertEqual(self.exits("count").stdout, "3\n")
+
+    def test_stable_clears_only_after_600_s_of_this_run(self):
+        self.exits("end", "1", "90")
+        self.uptime(699)
+        self.assertEqual(self.exits("stable", "100").returncode, 0)
+        self.assertEqual(len(self.ledger()), 1)
+        self.uptime(700)
+        self.assertEqual(self.exits("stable", "100").stdout, "")
+        self.assertEqual(self.ledger(), [])
+        self.assertEqual(self.exits("count").stdout, "0\n")
+
+    def test_damaged_lines_are_left_out_and_the_ledger_stays_small(self):
+        (self.d / "oos/oos-ui.exits").write_text("exit a 1 1\ngarbage\nexit b 2\nexit c 3 1 x\nexit d 4 1\n")
+        self.assertEqual(self.exits("count").stdout, "2\n")
+        for i in range(12):
+            self.exits("end", "1", "100")
+        self.assertEqual(len(self.ledger()), 9)
+        self.assertEqual(self.exits("count").stdout, "9\n")
+
+    def test_bad_input_is_refused_without_a_write(self):
+        for args in (("end", "x", "1"), ("end", "1"), ("stable",), ("reset",)):
+            with self.subTest(args=args):
+                self.assertEqual(self.exits(*args).returncode, 1)
+        (self.d / "boot_id").write_text("")
+        self.assertEqual(self.exits("end", "1", "1").returncode, 1)
+        self.assertFalse((self.d / "oos/oos-ui.exits").exists())
+
+    @unittest.skipUnless(shutil.which("flock"), "no flock on this host")
+    def test_writers_at_once_lose_no_entry(self):
+        procs = [subprocess.Popen(["sh", str(BIN / "oos-ui-exits"), "end", "1", "100"], env=self.env,
+                                  stdout=subprocess.DEVNULL) for _ in range(8)]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=30), 0)
+        self.assertEqual(len(self.ledger()), 8)
+
+
+if __name__ == "__main__":
+    unittest.main()
