@@ -7,13 +7,16 @@
 # oos-ui, under `timeout 20`; its lines go to /tmp/oos-ui.log. Exit 0 in every case it handles.
 #   - Only with `boot.watchdog = on` in the system settings (oos-conf): with the key off it reads nothing more and
 #     leaves pstore alone.
-#   - Only a dmesg record whose first line says Panic or Oops is archived; other records stay in pstore as they are.
+#   - Only a dmesg record whose first line says Panic or Oops starts an archive; then every dmesg record goes into it
+#     with the console, and all of them leave pstore together. Without such a record pstore is left as it is.
 #   - Only while /proc/mounts shows /oos writable; else "not archived", and pstore keeps the record. /oos is never
 #     mounted, checked or remounted here.
 #   - An archive is the folder /oos/crash/<n>-<record time>-<checksum> with the dmesg records whole, the console's last
 #     64 KiB and `info` (reason, the saving boot's id, uptime and build). The checksum is of the dmesg records: a start
-#     that finds an archive of them does not make a second one. /oos/crash holds at most 1 MiB, and 4 MiB of /oos stay
-#     free: an archive that does not fit is not made, and pstore keeps the record.
+#     that finds an archive of them (its dmesg records and reason as pstore holds them) does not make a second one, and
+#     never compares or replaces its console: after a restart pstore's console is that of the start before, not the
+#     crash's. /oos/crash holds at most 1 MiB, and 4 MiB of /oos stay free: an archive that does not fit is not made,
+#     and pstore keeps the record.
 #   - Order: copy into /oos/crash/.new, sync, read back and compare, rename into place, sync the folder; count the
 #     panic once in the exit ledger (`oos-ui-exits panic <checksum>`, which knows the checksum) and mark the archive
 #     `counted`; clear the copied records from pstore; remove the oldest archives beyond 1 MiB, never the new one.
@@ -21,6 +24,8 @@
 #     before oos-ui-loop): else pstore keeps it, and a later start clears it.
 #     A cut at any step leaves the record in pstore until the archive is in place and counted, so the next start
 #     finishes the job: one archive, one count.
+#   - An archive whose dmesg records no longer match pstore's (damaged after its rename) is made again beside it, with
+#     its own console and its count, and removed only once the new one is in place.
 P=${OOS_PROC:-/proc}
 D=${OOS_DATA:-/oos}
 T=${OOS_TMP:-/tmp}
@@ -81,6 +86,7 @@ fi
 for f in "$PS"/dmesg-ramoops-*; do
 	case " $records " in *" $f "*) ;; *) [ -f "$f" ] && records="$records $f" ;; esac
 done
+# pstore's console: cleared with the records; archived only by the first archive of a record
 console=
 for f in "$PS"/console-ramoops*; do [ -f "$f" ] && console="$console $f"; done
 writable || skip "$D is not mounted writable"
@@ -91,26 +97,29 @@ when=$(date -u -r "$1" +%Y%m%dT%H%M%SZ 2>/dev/null)
 case "$when" in [0-9]*Z) ;; *) when=notime ;; esac
 case "$sum" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) skip "no checksum" ;; esac
 
-# $1 holds what pstore holds now, and its info
+# $1 is the archive of this crash: the dmesg records as pstore holds them now, and its reason. Not the console: a
+# retry (the record kept for the panic counter, a ledger or a pstore clear that failed) runs after another start,
+# whose console pstore holds now
 same() {
 	for f in $records; do cmp -s "$f" "$1/${f##*/}" || return 1; done
-	for f in $console; do tail -c $CONSOLE_BYTES "$f" | cmp -s - "$1/${f##*/}" || return 1; done
 	grep -q "^reason $reason$" "$1/info" 2>/dev/null
 }
 # what an interrupted start left before its rename: pstore still holds all of it
 rm -rf "$ARC/.new" || skip "$ARC/.new not removed"
 name=$(archives | grep -E -- "-$sum\$" | tail -n 1)
-counted=
+counted= old= con=$console
 if [ -n "$name" ] && ! same "$ARC/$name"; then
-	# damaged after its rename: made again from pstore, which still holds the record; its count stays
-	[ -e "$ARC/$name/counted" ] && counted=1
-	say "$ARC/$name does not match the record: made again"
-	rm -rf "${ARC:?}/$name" || skip "$ARC/$name not removed"
-	name=
+	# damaged after its rename: made again beside it from pstore's records, with its console (the crash's; pstore's
+	# is a later start's by now) and its count; it goes only once the new one is in place
+	old=$name name=
+	[ -e "$ARC/$old/counted" ] && counted=1
+	con=
+	for f in "$ARC/$old"/console-ramoops*; do [ -f "$f" ] && con="$con $f"; done
+	say "$ARC/$old does not match the record: made again"
 fi
 if [ -z "$name" ]; then
 	need=12
-	for f in $records $console; do
+	for f in $records $con; do
 		b=$(wc -c < "$f")
 		case "$f" in */console-*) [ "$b" -le $CONSOLE_BYTES ] || b=$CONSOLE_BYTES ;; esac
 		need=$((need + (b + 4095) / 4096 * 4))
@@ -121,7 +130,7 @@ if [ -z "$name" ]; then
 	[ $((free - need)) -ge $RESERVE_KB ] || skip "$free KiB free, $need KiB needed and $RESERVE_KB KiB kept free"
 	mkdir -p "$ARC/.new" || skip "$ARC/.new not made"
 	for f in $records; do cp "$f" "$ARC/.new/" || skip "${f##*/} not copied"; done
-	for f in $console; do tail -c $CONSOLE_BYTES "$f" > "$ARC/.new/${f##*/}" || skip "${f##*/} not copied"; done
+	for f in $con; do tail -c $CONSOLE_BYTES "$f" > "$ARC/.new/${f##*/}" || skip "${f##*/} not copied"; done
 	{
 		echo "reason $reason"
 		echo "saved-by-boot $(cat "${OOS_BOOT_ID:-$P/sys/kernel/random/boot_id}" 2>/dev/null)"
@@ -131,11 +140,18 @@ if [ -z "$name" ]; then
 	[ -z "$counted" ] || : > "$ARC/.new/counted" || skip "counted not written"
 	sync "$ARC/.new"/* "$ARC/.new" && sync || skip "not synced"
 	same "$ARC/.new" || skip "the copy read back differs"
+	for f in $con; do
+		tail -c $CONSOLE_BYTES "$f" | cmp -s - "$ARC/.new/${f##*/}" || skip "the copy read back differs"
+	done
 	last=$(archives | tail -n 1)
 	name=$((${last%%-*} + 1))-$when-$sum
 	mv "$ARC/.new" "$ARC/$name" || skip "not renamed to $ARC/$name"
 fi
 sync "$ARC" && sync || skip "$ARC not synced"
+# the damaged archive, also one that a cut left beside its replacement
+for a in $(archives | grep -E -- "-$sum\$"); do
+	[ "$a" = "$name" ] || { rm -rf "${ARC:?}/$a" && say "removed $ARC/$a, replaced by $ARC/$name"; }
+done
 if [ ! -e "$ARC/$name/counted" ]; then
 	n=$("$EXITS" panic "$sum") || skip "archived in $ARC/$name, but the exit ledger did not take the count"
 	: > "$ARC/$name/counted" && sync "$ARC/$name/counted" "$ARC/$name" && sync ||

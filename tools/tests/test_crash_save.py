@@ -16,6 +16,8 @@ BIN = ROOT / "rootfs/initramfs/bin"
 PANIC = b"Panic#1 Part1\n<0>[ 41.250000] Kernel panic - not syncing: sysrq triggered crash\n" + b"<4>[ 41.2] x\n" * 300
 # the console of the crashed start, larger than the 64 KiB that are kept
 CONSOLE = b"".join(b"[%9.6f] console line %d\n" % (i / 100, i) for i in range(4000))
+# the console of a start after it, which pstore holds when a record kept there is archived on a later start
+LATER = b"[    1.000000] a later start, not the crash\n" * 10
 # commands that count their calls; the CUT_AT-th call cuts the power (SIGKILL to the whole group) before or after it.
 # No two of them run at once in a pipeline (cmp reads what tail writes), so the count is the same in every run.
 CUT = ("cp", "tail", "sync", "mv", "rm", "mkdir", "md5sum", "du")
@@ -111,12 +113,17 @@ class Save(unittest.TestCase):
         f = self.d / "tmp/oos-boot.status"
         return [line.split("\t") for line in f.read_text().splitlines()] if f.exists() else []
 
-    def assert_saved_once(self, data=PANIC):
+    def later_start(self):
+        """A restart: pstore's console is now that of the start that ran oos-crash-save before."""
+        (self.d / "pstore/console-ramoops-0").write_bytes(LATER)
+        (self.d / "boot_id").write_text("5e5e5e5e-0000-4000-8000-00000000000c\n")
+
+    def assert_saved_once(self, data=PANIC, n=1):
         names = self.archives()
         self.assertEqual(len(names), 1, names)
         a = self.d / "oos/crash" / names[0]
         key = hashlib.md5(data).hexdigest()[:12]
-        self.assertTrue(names[0].startswith("1-") and names[0].endswith("-" + key), names[0])
+        self.assertTrue(names[0].startswith(f"{n}-") and names[0].endswith("-" + key), names[0])
         self.assertEqual((a / "dmesg-ramoops-0").read_bytes(), data)
         self.assertEqual((a / "console-ramoops-0").read_bytes(), CONSOLE[-65536:])
         self.assertTrue((a / "counted").exists())
@@ -214,6 +221,8 @@ class Save(unittest.TestCase):
         self.save()
         self.assertEqual([n.split("-")[0] for n in self.archives()], ["5"])
 
+    # Break it catches: a retry that takes the archive for damaged because pstore's console changed with the restart,
+    # and makes it again with that later console (the crash's is lost)
     def test_a_panic_the_counter_has_not_seen_stays_in_pstore_until_it_has(self):
         (self.d / "oos/panic-restarts").write_text("seen 0123\nchain 41 b00t\n")
         out = self.save()
@@ -221,10 +230,12 @@ class Save(unittest.TestCase):
         self.assertEqual(len(self.archives()), 1)
         self.assertEqual([e[0] for e in self.ledger()], ["panic"])
         self.assertIn("dmesg-ramoops-0", self.pstore())
-        # the next start: the counter has seen it now; cleared, and not counted again
+        # the next start: the counter has seen it now; cleared, and not counted again; the console is still the crash's
+        self.later_start()
         with open(self.d / "oos/panic-restarts", "a") as f:
             f.write(f"seen {hashlib.md5(PANIC).hexdigest()}\n")
-        self.save()
+        out = self.save()
+        self.assertNotIn("does not match", out)
         self.assert_saved_once()
 
     def test_a_ledger_that_fails_keeps_the_record_and_the_next_start_counts_once(self):
@@ -232,18 +243,68 @@ class Save(unittest.TestCase):
         self.assertIn("the exit ledger did not take the count", out)
         self.assertEqual(len(self.archives()), 1)
         self.assertIn("dmesg-ramoops-0", self.pstore())
-        self.save()
+        self.later_start()
+        out = self.save()
+        self.assertNotIn("does not match", out)
         self.assert_saved_once()
 
-    def test_a_damaged_archive_is_made_again_and_not_counted_twice(self):
+    def test_a_pstore_that_is_not_cleared_is_cleared_by_the_next_start(self):
+        # a clear that failed: the archive is in place and counted, pstore still holds the record
+        self.save()
+        self.record(PANIC)
+        self.later_start()
+        out = self.save()
+        self.assertNotIn("does not match", out)
+        self.assert_saved_once()
+
+    # Break it catches: a repair that removes the damaged archive before the new one is in place (a budget, free space
+    # or a cut would leave none), one that takes pstore's later console, or one that counts again
+    def test_a_damaged_archive_is_made_again_beside_it_with_its_console_and_not_counted_twice(self):
         self.save()
         a = self.assert_saved_once()
-        # pstore was not cleared (as after a cut), and the archive's copy is damaged
+        # pstore was not cleared (as after a cut), the start after it restarted, and the archive's copy is damaged
         self.record(PANIC)
-        (self.d / "pstore/console-ramoops-0").write_bytes(CONSOLE)
+        self.later_start()
         (a / "dmesg-ramoops-0").write_bytes(b"Panic#1 Part1\ndamaged\n")
+        # no room for the new copy: the damaged one stays, so does the record
+        out = self.save(FREE_KB="4100")
+        self.assertIn("does not match the record", out)
+        self.assertEqual(self.archives(), [a.name])
+        self.assertEqual((a / "console-ramoops-0").read_bytes(), CONSOLE[-65536:])
+        self.assertIn("dmesg-ramoops-0", self.pstore())
         self.assertIn("does not match the record", self.save())
-        self.assert_saved_once()
+        self.assert_saved_once(n=2)
+
+    def test_a_cut_during_a_repair_keeps_the_console_and_one_count(self):
+        def damaged(c):
+            c.save()
+            c.record(PANIC)
+            c.later_start()
+            (c.d / "oos/crash" / c.archives()[0] / "dmesg-ramoops-0").write_bytes(b"Panic#1 Part1\ndamaged\n")
+
+        damaged(self)
+        self.save()
+        total = int((self.d / "calls").read_text())
+
+        def case(mode, at):
+            c = Save("test_a_panic_is_archived_counted_and_cleared")
+            with tempfile.TemporaryDirectory() as t:
+                c.fresh(Path(t))
+                damaged(c)
+                r = c.run_save(CUT_AT=str(at), CUT_MODE=mode)
+                c.assertTrue((c.d / "cut").exists(), r.stdout + r.stderr)
+                # an archive of the crash, with its console, at every point
+                c.assertTrue(any((c.d / "oos/crash" / n / "console-ramoops-0").read_bytes() == CONSOLE[-65536:]
+                                 for n in c.archives()), c.archives())
+                c.save()
+                c.assert_saved_once(n=2)
+
+        cuts = [("before", at) for at in range(1, total + 1)] + [("after", total)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            runs = {cut: pool.submit(case, *cut) for cut in cuts}
+        for cut, run in runs.items():
+            with self.subTest(cut=cut):
+                run.result()
 
     def test_a_cut_at_any_step_gives_one_archive_and_one_count(self):
         self.save()

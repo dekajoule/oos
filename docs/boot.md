@@ -327,12 +327,19 @@ Host-tested only; **not yet verified on hardware**.
   `/tmp/oos-ui.log`. Whatever it ends with, oos-ui starts after it; a status other than 0 is one `oos-ui-loop:` line
   in the log. A SIGTERM to the loop ends it too.
 - It mounts pstore at `/sys/fs/pstore` when nothing has. Only a `dmesg-ramoops-*` record whose first line says
-  `Panic` or `Oops` starts an archive; other records stay in pstore as they are.
+  `Panic` or `Oops` starts an archive; then every `dmesg-ramoops-*` record goes into it with the console, and all of
+  them leave pstore together. Without such a record pstore is left as it is.
 - It writes only while `/proc/mounts` shows `/oos` writable. Otherwise it logs "not archived" and pstore keeps the
   record for the next start. It never mounts, checks or remounts `/oos`.
 - An archive is the folder `/oos/crash/<n>-<record time>-<checksum>`: the dmesg records whole, the console's last
   64 KiB, and `info` (reason, the saving start's boot id, uptime and build). The checksum (MD5 of the dmesg records,
-  12 digits) identifies the crash, so a start that finds its archive does not make a second one.
+  12 digits) identifies the crash, so a start that finds its archive (the same dmesg records and reason) does not make
+  a second one. The console is not part of that: after a restart pstore holds the console of the start before, not
+  the crash's, so a retry never compares or replaces the archived console. A record that could not be archived at the
+  first start after the crash (no writable `/oos`, no room) is archived later with the console pstore holds then.
+- An archive whose dmesg records no longer match pstore's (damaged after its rename) is made again beside it, with
+  the old archive's console and count, and the old one is removed only once the new one is in place; when the new one
+  does not fit, both the old archive and the record stay.
 - `/oos/crash` holds at most 1 MiB, and 4 MiB of `/oos` stay free (`df`). An archive that does not fit is not made,
   and nothing is removed for it.
 - Order: copy into `/oos/crash/.new`, sync, read back and compare, rename into place, sync the folder; count the
