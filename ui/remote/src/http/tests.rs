@@ -243,12 +243,24 @@ fn unescape_survives_any_bytes() {
 fn an_answer_the_client_does_not_take_waits_and_does_not_hold_the_loop() {
     let mut h = Http::<()>::open(0);
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-    let (s, _) = l.accept().unwrap();
+    let pair = || {
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (c, l.accept().unwrap().0)
+    };
     // far more than the socket buffers hold, also on Linux
     let answer: Vec<u8> = (0..32u32 << 20).map(|i| i as u8).collect();
+    let (_c, s) = pair();
     h.send(s, answer.clone());
     assert_eq!(h.sending.len(), 1, "the rest waits");
+    h.sending.clear();
+
+    // The first flush above cannot expire. For later passes, keep the production expiry clock outside the
+    // hang guard: a descheduled reader must not turn a correct whole reply into a truncated one.
+    let (mut c, s) = pair();
+    c.set_read_timeout(Some(HANG)).unwrap();
+    let mut out = oos_system::net::Outbox::with(oos_system::net::Limits { stall: HANG * 2, total: HANG * 2 });
+    out.push(&answer);
+    h.sending.push((s, out));
     h.poll(&mut Nothing);
     assert_eq!(h.sending.len(), 1, "a pass takes what the socket takes and goes on");
     let reader = std::thread::spawn(move || {
