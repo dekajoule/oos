@@ -239,9 +239,133 @@ pub fn calibrate(
     Ok(Outcome { grids, pass, taps })
 }
 
+/// The ADC's preamble code (protocols/mho-acquisition.md, "ADC core alignment"): one code in bits 7:0, the other in
+/// bits 23:16, at the step 0x1014 bits 9:8 choose.
+pub const PREAMBLE: u32 = 0x1030;
+const STEP: u32 = 0x3 << 8;
+/// 0x1014 bits 31:24 while measuring.
+const ALIGN_MODE: u32 = 0x1400_0000;
+/// The alignment word's enable bits (4 and 12) above its two fields (3:0 and 11:8).
+const ALIGN_EN: u32 = 0x1010;
+
+/// The alignment words of both ADCs from their preamble codes at step 0 (`codes[adc][step]`): each field the code
+/// modulo 4; a field of 2 becomes 4 when the two ADCs' codes are in the other order. **Assumed**, as the stock start
+/// (its trace agrees: 0x00650065 gave 0x1111).
+pub fn align_words(codes: [[u32; 4]; 2]) -> [u32; 2] {
+    let ab = |n: usize| [codes[n][0] & 0xff, (codes[n][0] >> 16) & 0xff];
+    let (a, b) = (ab(0), ab(1));
+    let mut f = [a.map(|x| x % 4), b.map(|x| x % 4)];
+    let other = (0..2).any(|i| (f[0][i] == 2 && a[i] > b[i]) || (f[1][i] == 2 && b[i] > a[i]));
+    if other {
+        f.iter_mut().flatten().filter(|x| **x == 2).for_each(|x| *x = 4);
+    }
+    f.map(|[c, d]| c | d << 8 | ALIGN_EN)
+}
+
+/// What the core alignment read and wrote: each ADC's four preamble codes and its alignment word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreAlign {
+    pub codes: [[u32; 4]; 2],
+    pub words: [u32; 2],
+}
+
+impl CoreAlign {
+    pub fn line(&self) -> String {
+        format!(
+            "ADC core alignment: preamble codes {:08x?} {:08x?}, 0x1020 = {:#06x} {:#06x}",
+            self.codes[0], self.codes[1], self.words[0], self.words[1]
+        )
+    }
+}
+
+/// Measures both ADCs' alignment words as the stock start does (cold-boot.md section 3.5 for one ADC): the words off,
+/// the preamble codes read at the four steps of 0x1014 bits 9:8, the words written (fields first, then enabled).
+/// `base_1014` is written back at the end. The acquisition must be stopped and the ADCs at normal data.
+pub fn core_align(bus: &mut dyn Bus, base_1014: u32) -> CoreAlign {
+    let base = (base_1014 & 0x00ff_ffff) | ALIGN_MODE;
+    for n in 0..2 {
+        bus.wr(SELECT, select(base, n));
+        bus.wr(super::settings::ALIGN, 0);
+    }
+    let mut codes = [[0u32; 4]; 2];
+    for (n, c) in codes.iter_mut().enumerate() {
+        for (k, code) in c.iter_mut().enumerate() {
+            bus.wr(SELECT, (select(base, n) & !STEP) | (k as u32) << 8);
+            *code = bus.rd(PREAMBLE);
+        }
+    }
+    let words = align_words(codes);
+    for (n, &w) in words.iter().enumerate() {
+        bus.wr(SELECT, select(base, n));
+        bus.wr(super::settings::ALIGN, w & !ALIGN_EN);
+        bus.wr(super::settings::ALIGN, w);
+    }
+    bus.wr(SELECT, base_1014);
+    CoreAlign { codes, words }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Break it catches: a field taken from another bit than the code's low two, the enable bits missing, the rule for
+    // a field of 2 left out or applied in the wrong order.
+    #[test]
+    fn the_alignment_word_is_each_preamble_code_modulo_4() {
+        let at = |a: u32, b: u32| [a | b << 16, 0, 0, 0];
+        // the stock trace: 0x00650065 on both ADCs gave 0x1111
+        assert_eq!(align_words([at(0x65, 0x65); 2]), [0x1111, 0x1111]);
+        assert_eq!(align_words([at(0x64, 0x67), at(0x68, 0x6b)]), [0x1310, 0x1310]);
+        // a field of 2 on the ADC whose code is the larger: every 2 becomes 4
+        assert_eq!(align_words([at(0x66, 0x65), at(0x64, 0x65)]), [0x1114, 0x1110]);
+        assert_eq!(align_words([at(0x62, 0x65), at(0x66, 0x65)]), [0x1114, 0x1114]);
+        assert_eq!(align_words([at(0x66, 0x65); 2]), [0x1112, 0x1112], "equal codes: 2 stays");
+    }
+
+    struct Preamble {
+        sel: u32,
+        writes: Vec<(u32, u32)>,
+    }
+
+    impl Bus for Preamble {
+        fn wr(&mut self, off: u32, v: u32) {
+            self.writes.push((off, v));
+            if off == SELECT {
+                self.sel = v;
+            }
+        }
+        fn rd(&mut self, _off: u32) -> u32 {
+            // ADC 0: 0x65 at step 0, ADC 1: 0x67; the steps add one
+            let (adc, step) = ((self.sel >> 12) & 0xff, (self.sel >> 8) & 3);
+            let c = if adc == 1 { 0x65 } else { 0x67 } + step;
+            c | c << 16
+        }
+    }
+
+    // Break it catches: the codes read at another step or from the wrong ADC, a word written to the wrong ADC or
+    // enabled before its fields, 0x1014 not set back.
+    #[test]
+    fn the_core_alignment_reads_each_adc_and_writes_its_word() {
+        let mut u = Preamble { sel: 0, writes: vec![] };
+        let c = core_align(&mut u, 0x0400_2301);
+        assert_eq!(c.codes[0], [0x0065_0065, 0x0066_0066, 0x0067_0067, 0x0068_0068]);
+        assert_eq!(c.words, [0x1111, 0x1313]);
+        let ends: Vec<(u32, u32)> = u.writes[u.writes.len() - 7..].to_vec();
+        assert_eq!(
+            ends,
+            [
+                (0x1014, 0x1400_1301),
+                (0x1020, 0x0101),
+                (0x1020, 0x1111),
+                (0x1014, 0x1400_2301),
+                (0x1020, 0x0303),
+                (0x1020, 0x1313),
+                (0x1014, 0x0400_2301)
+            ]
+        );
+        assert_eq!(&u.writes[..2], [(0x1014, 0x1400_1301), (0x1020, 0)]);
+        assert!(c.line().contains("0x1313"));
+    }
 
     // Break it catches: a line's tap off its window's middle, a run cut off by the scan's end centred as it is, a narrow
     // run taken, a line without a run left alone, the passing value taken from the wrong side.

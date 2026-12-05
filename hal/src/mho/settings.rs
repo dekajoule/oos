@@ -94,15 +94,22 @@ impl Plan {
 /// goes to the ADC 0x1014 selects. **Verified on the unit** (an MHO98, mho-dev-49, issue #4): a plan replays 0x1020 once,
 /// with the recording's 0x1014, so only ADC 1 got it and the two ADCs were 12 to 14 ns apart at 4 GSa/s; the same
 /// value written to both ended the frames triggered on the other slope (50 of 50 at 100 Hz and 1 kHz). The stock start
-/// measures the best value at every start (through 0x1014 bits 9:8 and 0x1030); OOS takes the recording's.
+/// measures the best value at every start (through 0x1014 bits 9:8 and 0x1030, `datalines::core_align`); OOS takes the
+/// recording's unless `/oos/mho-adc-core-align` is there.
 pub const ALIGN: u32 = 0x1020;
 const ALIGN_SELECT: u32 = 0x1014;
 const SELECT_FIELD: u32 = 0xff << 12;
 
 /// The writes that put the alignment word `v` into both ADCs and leave 0x1014 at `w1014` (the plan's).
 pub fn align_both(w1014: u32, v: u32) -> Vec<(u32, u32)> {
+    align_each(w1014, [v, v])
+}
+
+/// The writes that put `v[0]` into ADC 0's alignment word and `v[1]` into ADC 1's (measured at the start:
+/// `datalines::core_align`), and leave 0x1014 at `w1014`.
+pub fn align_each(w1014: u32, v: [u32; 2]) -> Vec<(u32, u32)> {
     let sel = |n: u32| (ALIGN_SELECT, (w1014 & !SELECT_FIELD) | n << 12);
-    vec![sel(1), (ALIGN, v), sel(2), (ALIGN, v), (ALIGN_SELECT, w1014)]
+    vec![sel(1), (ALIGN, v[0]), sel(2), (ALIGN, v[1]), (ALIGN_SELECT, w1014)]
 }
 
 /// The read-out delays 0x1120 to 0x112c (coarse and fine, horizontal-config.md step 48) and their lane field, bits
@@ -731,6 +738,10 @@ mod tests {
         assert_eq!(
             align_both(0x1400_2301, 0x1111),
             [(0x1014, 0x1400_1301), (0x1020, 0x1111), (0x1014, 0x1400_2301), (0x1020, 0x1111), (0x1014, 0x1400_2301)]
+        );
+        assert_eq!(
+            align_each(0x1400_2301, [0x1010, 0x1313])[1..4],
+            [(0x1020, 0x1010), (0x1014, 0x1400_2301), (0x1020, 0x1313)]
         );
     }
 

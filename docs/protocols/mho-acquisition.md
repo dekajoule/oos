@@ -962,7 +962,18 @@ for each ADC (0x1014 = 0x14001... then 0x14002...) it writes 0x1020 = 0, steps 0
 (0xc0000e04 to 0xc0000e1f per ADC, then 2 to 0xb, settling at 2), with pulses of 0x1000 (0x3e80, 0x00103e80,
 0x00801e80). Both restarts ended at 0x1020 0x1111 and 0x1030 0x00680068. From mho-dev-51 on OOS writes the
 recording's 0x1020 to both ADCs after every plan (`settings::align_both`); a file `/oos/mho-adc-align` (hex) takes
-another value. **Not yet done:** measuring the value at every start, as the stock system does. The zoom slots
+another value.
+
+**ADC core alignment** (the DHO800/DHO900's in cold-boot.md section 3.5, here for two ADCs). With 0x1014 bits 31:24 =
+0x14, the ADCs at normal data and 0x1014 bits 9:8 = 0, 0x1030 holds the selected ADC's preamble codes, one in bits 7:0
+and one in bits 23:16. The stock start clears each ADC's 0x1020, reads 0x1030 at the four steps of 0x1014 bits 9:8 for
+each ADC, and writes 0x1020 bits 3:0 = (0x1030 bits 7:0 at step 0) mod 4 and bits 11:8 = (bits 23:16) mod 4, then sets
+bits 4 and 12. A field of 2 becomes 4 when that ADC's code is the larger of the two (the codes in the other order).
+**Assumed**; the trace agrees (0x1030 = 0x00650065 at step 0 gave 0x1111 on both restarts). From mho-dev-70 a file
+`/oos/mho-adc-core-align` makes OOS measure the words this way once at the start, after the data lines
+(`datalines::core_align`; the codes and words go to the log), and write them to both ADCs after every plan in place of
+the recording's (`/oos/mho-adc-align` still comes first). Off without the file: **not yet verified on hardware** that it
+ends the skew between the ADCs at 4 GSa/s. The zoom slots
 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
 
 **Seen on the unit** (JimmyPedersen's MHO934, mho-dev-51, issue #248; the probe compensation signal on all four

@@ -52,6 +52,10 @@ const DELAY_ONE_LANE: &str = "/oos/mho-delay-one-lane";
 /// The ADCs' data lines are calibrated once at the start (`datalines::calibrate`; verified on an MHO934, mho-dev-57,
 /// issue #248), unless this file is there.
 const ADC_LINES_OFF: &str = "/oos/mho-adc-lines-off";
+/// With this file there, the ADCs' alignment words are measured once at the start, after the data lines, as the stock
+/// start does (`datalines::core_align`), and go to both ADCs after every plan in place of the recording's. Not yet
+/// verified on hardware, so only on the owner's word (ADR 0010).
+const ADC_CORE_ALIGN: &str = "/oos/mho-adc-core-align";
 /// With this file there, every new setting writes its front ends' whole sequence again, as up to mho-dev-59 (`Front`):
 /// to compare on a unit.
 const AFE_EVERY_WORD: &str = "/oos/mho-afe-every-word";
@@ -414,6 +418,22 @@ fn adc_lines(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
     }
 }
 
+/// The ADCs' alignment words measured as the stock start does (`datalines::core_align`), with `ADC_CORE_ALIGN` only;
+/// the codes and the words go to the log.
+fn core_align(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) -> Option<[u32; 2]> {
+    if !std::path::Path::new(ADC_CORE_ALIGN).exists() {
+        return None;
+    }
+    let Some(&base) = s.fpga.get(&datalines::SELECT) else {
+        status("MHO900: ADC core alignment: 0x1014 not in the snapshot; the recording's 0x1020".into());
+        return None;
+    };
+    let c = datalines::core_align(bar, base);
+    eprintln!("oos-ui mho: {}", c.line());
+    status(format!("MHO900: ADC core alignment measured: 0x1020 = {:#06x} {:#06x}", c.words[0], c.words[1]));
+    Some(c.words)
+}
+
 /// The recording with the front ends' bus it needs: without the bus a setting would set the FPGA and the ADCs but not
 /// the front ends, so then the keys set nothing (the board stays at the snapshot's setting) and the status says why.
 fn with_afe(settings: Option<Settings>, status: &dyn Fn(String)) -> (Option<Settings>, Option<GpioAfe>) {
@@ -435,6 +455,7 @@ fn run(out: &HwShared) {
     let Some((s, settings, mut bar, mut c2h)) = open(&status) else { return };
     let (settings, mut afe) = with_afe(settings, &status);
     adc_lines(&mut bar, &s, &status);
+    let core = core_align(&mut bar, &s, &status);
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
     let (mut now, mut front) = (Now::recorded(&s, depth), Front::default());
@@ -489,7 +510,7 @@ fn run(out: &HwShared) {
                 if !w.chans.is_empty() {
                     match plan_for(st, &w, fast, roll) {
                         Ok((p, k)) => {
-                            apply(&mut bar, afe.as_mut(), &mut front, &p, sh.s1000, adc_sync);
+                            apply(&mut bar, afe.as_mut(), &mut front, &p, (sh.s1000, adc_sync), core);
                             // the plan wrote the recorded level words (the stock level, 0 V): the screen's again
                             trig_set = None;
                             keep_1154 = p.fpga.iter().find(|w| w.0 == 0x1154).map_or(keep_1154, |w| w.1);
@@ -758,7 +779,14 @@ fn roll_sweep(bar: &mut Bar1, roll: bool, before: &mut Option<[u32; 3]>) {
 
 /// Sets the board to a plan: the ADCs' registers that read otherwise, the FPGA's words, the front end's words and
 /// select lines (the MHO900's channel n on the bus's chip select 4 - n).
-fn apply(bar: &mut Bar1, afe: Option<&mut GpioAfe>, front: &mut Front, p: &Plan, s1000: u32, adc_sync: bool) {
+fn apply(
+    bar: &mut Bar1,
+    afe: Option<&mut GpioAfe>,
+    front: &mut Front,
+    p: &Plan,
+    (s1000, adc_sync): (u32, bool),
+    core: Option<[u32; 2]>,
+) {
     let wait = || std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
     for (n, regs) in p.adc.iter().enumerate() {
         for (&r, &v) in regs {
@@ -789,10 +817,12 @@ fn apply(bar: &mut Bar1, afe: Option<&mut GpioAfe>, front: &mut Front, p: &Plan,
     for &(a, v) in &p.fpga {
         bar.wr(a, v);
     }
-    // the alignment word into both ADCs, not only into the one the recording's 0x1014 selects (settings::align_both)
+    // the alignment word into both ADCs, not only into the one the recording's 0x1014 selects (settings::align_both):
+    // the file's, else the words measured at the start, else the recording's
     let word = |a: u32| p.fpga.iter().find(|w| w.0 == a).map(|w| w.1);
-    if let (Some(w1014), Some(v)) = (word(0x1014), align_override().or(word(settings::ALIGN))) {
-        bar.apply(&settings::align_both(w1014, v));
+    let align = align_override().map(|v| [v, v]).or(core).or(word(settings::ALIGN).map(|v| [v, v]));
+    if let (Some(w1014), Some(v)) = (word(0x1014), align) {
+        bar.apply(&settings::align_each(w1014, v));
     }
     // the read-out delays into every lane in use, not only into the one the recording names
     if !std::path::Path::new(DELAY_ONE_LANE).exists() {
