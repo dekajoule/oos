@@ -180,6 +180,8 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    before the clock trial and board start-up, waiting for a power cycle. With `update.warm_restart = on` it instead
    closes the data partition and restarts warm (not yet verified on hardware); that warm start is the first trial
    ([updates](update.md)). A failed install also ends rcS before the experimental ADC clock check or board start-up.
+   On an ordinary start with `boot.watchdog = on`, the hardware watchdog and panic restart come next
+   ([below](#watchdog-and-panic-restart)).
    An ordinary start continues with **`oos-fpgad fpga-boot`**: only the
    BOOT command (spidev1.0, slot 0x400000), its uptime to `/tmp/oos-fpga-booted`. The bitstream loads while the rest of
    rcS runs; the fixed 3 s FPGA wait is counted from this command.
@@ -255,6 +257,59 @@ overrides it for trials.
 
 An update uses a kexec restart only when the running board script advertises safe teardown with
 `has-kexec-quiesce`. Otherwise it installs directly and requires a power-cycle. See [the update procedure](update.md).
+
+### Watchdog and panic restart
+
+Off by default (ADR 0010): `boot.watchdog = on` in `/oos/system.conf` switches it on, from the next start. Without the
+key rcS and `oos-update` do what they did before. With it, rcS (step 2, after `/oos` is mounted, so the key can be
+read; not in a kexec install start) does this only when `oos-oneshot` returned 0, that is when the stock boot magic
+`KRNL` is back and was read back:
+
+- `oos-panic-count` ([below](#panic-counter)) is asked whether this start may restart by itself;
+- if yes: `kernel.panic` 10 (a panic restarts the scope after 10 s, where today it halts: the image's command line has
+  no `panic=` and the kernel's default is 0) and `kernel.softlockup_panic` 1 (a soft lockup panics), then the kicker
+  `oos-watchdog` in the background (log `/tmp/oos-watchdog.log`). It runs BusyBox `watchdog -F -T 30 -t 5
+  /dev/watchdog`, starts it again when it exits (after 1 s, doubling up to 60 s, back to 1 s after a run of 600 s),
+  and is the OOM killer's last choice. A system that hangs so that nothing pings any more is reset by the watchdog;
+- if not, or when `oos-oneshot` failed: neither, and a **Watchdog** warning on the start-up screen says why. Without
+  a restored boot selection a restart could start the same OOS again and again.
+
+A restart, by a panic or by the watchdog, is a warm reset into the loader, which starts what the boot magic selects:
+stock Android after a one-shot start, OOS again once persist mode armed it ([updates](update.md)). With the
+watchdog started, oos-ui's own restarts ([exit ledger](memory.md#exit-ledger)) are not affected: the kicker does not
+follow oos-ui.
+
+The kicker and a kexec start: SIGUSR1 makes it kill BusyBox `watchdog`, so the device is closed without the magic
+close (the counter runs on from the last ping), and write `/tmp/oos-watchdog.paused`; SIGUSR2 starts it again at once,
+and without one it takes the device again after 60 s. SIGTERM (init at shutdown) ends it with the magic close. Why
+`oos-update` takes the device: [update.md](update.md#kexec-payload-and-watchdog-margin).
+
+What the kernel does with the device, from the build (`kernel/config`): `CONFIG_DW_WATCHDOG=y`, without
+`CONFIG_WATCHDOG_NOWAYOUT`, so the magic close is honoured. Reported for a DHO804 in the public fork
+yottabytesolutions/oos (release v0.2.2), not yet verified on hardware here: the hardware's longest period is 21.5 s,
+and the kernel pings in between for the 30 s that the kicker asks for; the watchdog's device tree node has no reset
+line, so once started the counter cannot be stopped: after the magic close the kernel goes on pinging it until the
+next restart; a warm restart clears it, so stock Android does not inherit it; a killed kicker reset the unit after
+41 s, and a panic came back after about 40 s. This step is host-tested only (`tools/tests/test_watchdog.py`,
+`tools/tests/test_card_wait.py`, `tools/tests/test_kexec_install_start.py`).
+
+### Panic counter
+
+Owner's rule: three panic restarts within 10 minutes switch panic restart and the kicker off for the start after the
+third: the next panic halts and stays on the screen, no endless restart loop. `oos-panic-count`
+(`rootfs/initramfs/bin/`) decides it once per start with the key on, and mounts pstore at `/sys/fs/pstore` if it is
+not mounted.
+
+- Evidence of a panic is a dmesg record in pstore whose first line says `Panic` (the device tree's `ramoops` area); its
+  MD5 sum tells a new record from one counted already, because pstore keeps a record until something clears it.
+  There is no wall clock: the time from the first of three panics to the third is the uptime at the second and third
+  panic (the last kernel time stamp of each record) plus 10 s each for the restart.
+- The file is `/oos/panic-restarts`: `seen SUM` per counted record (the newest eight), and `chain UPTIME BOOT_ID` per
+  panic restart in a row. A start without a new record ends the chain; so does the start that says no, so that the
+  count begins again after the owner's power cycle.
+- It is written only when it changes, as a new file renamed over the old one and synced, and only while
+  `/proc/mounts` shows `/oos` writable. Without a writable `/oos`, or when the write fails, the answer is no: a
+  restart that cannot be counted is not allowed.
 
 ### Startup setup promotion
 

@@ -78,6 +78,47 @@ class DataMountStartup(unittest.TestCase):
                 expected = [["warn", "Data storage", "Mount failed. See /tmp/oos-data.log"]] if mount_status else []
                 self.assertEqual(warnings, expected)
 
+    # Break it catches: a sysctl write or a kicker with the key off or after a one-shot that failed, or a watchdog
+    # step that moves the mounts around it
+    def test_the_watchdog_needs_the_key_and_a_restored_boot_selection(self):
+        source = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
+        source = source[:source.index("# 0d)")]
+        source = source.replace("/bin/oos-", "./oos-").replace("ST=/tmp/oos-boot.status", "ST=boot.status")
+        source = source.replace("> /tmp/oos-", "> oos-").replace("/proc/uptime", "uptime").replace(" &)", ")")
+        for key, oneshot in (("", 0), ("off", 0), ("on", 1), ("on", 0)):
+            with self.subTest(key=key, oneshot=oneshot), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "uptime").write_text("1.0 0.0\n")
+                (root / "cmdline").write_text("\n")
+                (root / "sys/kernel").mkdir(parents=True)
+                for name, body in {
+                    "oos-oneshot": f'echo oneshot >> trace\nexit {oneshot}',
+                    "oos-mount-data": 'echo data >> trace',
+                    "oos-update": 'echo "update $*" >> trace',
+                    "oos-mount-rigol": 'echo rigol >> trace',
+                    "oos-conf": f'[ "$1" = boot.watchdog ] && echo "{key}"',
+                    "oos-panic-count": 'echo count >> trace',
+                    "oos-watchdog": 'echo watchdog >> trace',
+                    "setsid": 'exec "$@"',
+                }.items():
+                    path = root / name
+                    path.write_text("#!/bin/sh\n" + body + "\n")
+                    path.chmod(0o700)
+                env = dict(os.environ, PATH=d + ":" + os.environ["PATH"], OOS_PROC=d)
+                result = subprocess.run(["sh", "-c", source], cwd=root, env=env, capture_output=True,
+                                        text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                on = key == "on" and oneshot == 0
+                watchdog = ["count", "watchdog"] if on else []
+                self.assertEqual((root / "trace").read_text().splitlines(),
+                                 ["oneshot", "data", "update boot", *watchdog, "rigol"])
+                self.assertEqual((root / "sys/kernel/panic").exists(), on)
+                self.assertEqual((root / "sys/kernel/softlockup_panic").exists(), on)
+                status = (root / "boot.status").read_text().splitlines()
+                warnings = [line.split("\t")[1:] for line in status if line.split("\t")[1] == "warn"]
+                expected = [["warn", "Watchdog", "Off: the boot selection was not restored"]] if key and oneshot else []
+                self.assertEqual(warnings, expected)
+
 
 class DataMount(unittest.TestCase):
     def setUp(self):

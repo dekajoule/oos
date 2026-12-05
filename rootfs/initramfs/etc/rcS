@@ -8,6 +8,7 @@ st ok Linux "$(uname -r)"
 # 0) one-shot first, before any other OOS program runs: put the stock boot magic back, so a start that hangs from
 #    here on (also a new build on trial, docs/update.md) is followed by stock Android at the next power-on
 /bin/oos-oneshot
+oneshot=$?
 # 0b) OOS's own data partition at /oos (own calibration, setups, power-on picture; log in /tmp/oos-data.log) and the
 #     signed updates (oos-update, docs/update.md): count this start of an image on trial right here, so that a hang
 #     in anything below still counts; one that already started once without being confirmed is rolled back (log
@@ -29,6 +30,21 @@ if [ -x /bin/oos-update ]; then
 fi
 # Even a failed install is only an install start: no clock trial or board start-up can finish here.
 if grep -Eq '(^|[[:space:]])oos\.kexec=install(,|[[:space:]]|$)' "${OOS_PROC:-/proc}/cmdline"; then exit 0; fi
+# 0b2) hardware watchdog and panic restart (`boot.watchdog = on` in /oos/system.conf, mounted in 0b; off by default;
+#      docs/boot.md): only once 0) read the stock boot magic back, so that a restart starts what the boot selection
+#      holds. A panic restarts after 10 s, a soft lockup panics, and oos-watchdog (log /tmp/oos-watchdog.log) keeps
+#      the hardware watchdog fed; oos-panic-count says no after three panic restarts within 10 minutes
+if [ "$(/bin/oos-conf boot.watchdog)" = on ]; then
+	if [ "$oneshot" != 0 ]; then
+		st warn Watchdog "Off: the boot selection was not restored"
+	elif why=$(/bin/oos-panic-count 2>&1); then
+		echo 10 > "${OOS_PROC:-/proc}/sys/kernel/panic"
+		echo 1 > "${OOS_PROC:-/proc}/sys/kernel/softlockup_panic"
+		(setsid sh -c '/bin/oos-watchdog >> /tmp/oos-watchdog.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+	else
+		st warn Watchdog "$why"
+	fi
+fi
 # 0c) the stock partition, read only: oos-ui reads the model and the serial number from it when it starts
 /bin/oos-mount-rigol >> /tmp/oos-data.log 2>&1
 # 0d) experimental ADC clock (limits.conf adc.clock_hz): a start that did not reach the end leaves its mark, and the next
