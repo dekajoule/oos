@@ -7,6 +7,56 @@
 
 use super::*;
 
+#[test]
+fn zone_rejected_records_do_not_select_a_catalog_measurement_sample() {
+    let shared = crate::board::HwShared::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    for (i, ch) in ui.m.ch.iter_mut().enumerate() {
+        ch.on = i == 0;
+    }
+    let ch = WaveId::Ch(0);
+    ui.m.meas.clear();
+    ui.m.meas2.clear();
+    ui.m.cat = vec![(crate::measures::power::RIPPLE, ch, ch, ch, ch)];
+    ui.m.meas_full_record = true;
+    ui.m.run = RunState::Run;
+    ui.m.tscale = tscales().iter().position(|&t| t == 200e-9).unwrap();
+    // The box excludes the 5 V plateaus inside the screen record.
+    ui.m.zones[0] =
+        crate::zone::Zone { on: true, inside: false, pts: vec![(-200e-9, 4.5), (200e-9, 5.5)], ..Default::default() };
+    ui.step(0.02);
+    assert!(!ui.fast_ok());
+    let enqueue = |ui: &Ui, seq, peak| {
+        crate::board::lock(&shared).queue.push_back(crate::board::Frame {
+            seq,
+            stamp: ui.m.hw_stamp,
+            dt: 1e-9,
+            pre: 2048,
+            ch: [(0..4096).map(|i| if i % 64 < 32 { 0.0 } else { peak }).collect(), vec![], vec![], vec![]],
+            ..Default::default()
+        });
+    };
+    enqueue(&ui, 1, 2.0);
+    enqueue(&ui, 2, 3.0);
+    enqueue(&ui, 3, 5.0);
+    ui.step(0.02);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while ui.catalog_measurement_busy() {
+        assert!(std::time::Instant::now() < deadline, "catalog measurement never completed");
+        ui.poll_catalog_measurements();
+        std::thread::yield_now();
+    }
+    let sample = |ui: &Ui| ui.results.rows.first().map(|row| (row.n, row.sum));
+    assert_eq!(sample(&ui), Some((1, 3.0)), "sample the newest accepted record");
+    assert_eq!((ui.counts.records, ui.zone_trig.drops), (2, 1));
+
+    enqueue(&ui, 4, 5.0);
+    ui.step(0.02);
+    assert_eq!((ui.counts.records, ui.zone_trig.drops), (2, 2));
+    assert_eq!(sample(&ui), Some((1, 3.0)), "an entirely rejected batch must not sample the retained record");
+    assert!(!ui.catalog_measurement_busy());
+}
+
 /// Actual user file only, never part of unattended tests or CI.
 #[test]
 #[ignore = "requires OOS_GATE_WAVEFORM pointing at a supplied large waveform"]
