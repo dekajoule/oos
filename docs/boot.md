@@ -325,7 +325,8 @@ Host-tested only; **not yet verified on hardware**.
 
 - `oos-ui-loop` runs it once, before the first start of oos-ui, under `timeout 20`, with its lines in
   `/tmp/oos-ui.log`. Whatever it ends with, oos-ui starts after it; a status other than 0 is one `oos-ui-loop:` line
-  in the log. A SIGTERM to the loop ends it too.
+  in the log (124 from GNU `timeout`, 143 from BusyBox's, which reports the stopped program's TERM: "stopped after
+  20 s"). A SIGTERM to the loop ends it too.
 - It mounts pstore at `/sys/fs/pstore` when nothing has. Only a `dmesg-ramoops-*` record whose first line says
   `Panic` or `Oops` starts an archive; then every `dmesg-ramoops-*` record goes into it with the console, and all of
   them leave pstore together. Without such a record pstore is left as it is.
@@ -353,6 +354,10 @@ Host-tested only; **not yet verified on hardware**.
   clears it, without a second archive or count.
 - Each archived (or not archived) record adds a **Crash record** warning to the start-up screen and System > About,
   naming the archive or the reason.
+- Known limitation: a crash can be counted twice. When the ledger took the count but the start was cut (or the 20 s
+  ran out) before the `counted` mark, and an oos-ui run of 600 s on that same start cleared the ledger, the next
+  start counts the record again. The extra count is one abnormal exit in a fresh window: restarts slow down one exit
+  earlier, nothing is lost.
 
 `tools/tests/test_crash_save.py` runs it against a fake pstore and a 16 MiB fake `/oos` with a fake `df`, cut before
 every command it runs; `tools/tests/test_ui_loop.py` covers the start of the loop.

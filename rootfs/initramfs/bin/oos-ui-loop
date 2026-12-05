@@ -46,7 +46,12 @@ timeout 20 "$CRASH" >> "$T/oos-ui.log" 2>&1 & cp=$!
 wait $cp
 rc=$?
 cp=
-[ "$rc" = 0 ] || log "oos-crash-save ended with status $rc (124: after 20 s); oos-ui starts as without it"
+# GNU timeout ends with 124 when the time is up, BusyBox's with the status of the stopped program (143: TERM)
+case $rc in
+0) ;;
+124 | 143) log "oos-crash-save stopped after 20 s (status $rc); oos-ui starts as without it" ;;
+*) log "oos-crash-save ended with status $rc; oos-ui starts as without it" ;;
+esac
 n=$(ledger count)
 while [ ! -e "$T/oos-ui.off" ]; do
 	set -- $(cat "$T/oos-ui.args")

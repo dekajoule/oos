@@ -300,10 +300,11 @@ class Loop(Unit):
 
 
 PANIC = b"Panic#1 Part1\n<0>[   41.250000] Kernel panic - not syncing: sysrq triggered crash\n"
-# timeout as it would end oos-crash-save after its 20 s (EXPIRE), with no real wait
+# timeout as it would end oos-crash-save after its 20 s, with no real wait: EXPIRE is its status then (GNU 124,
+# BusyBox the stopped program's, 143 for its TERM)
 FAKE_TIMEOUT = r"""#!/bin/sh
 echo "timeout $*" >> "$DIR/trace"
-case $2 in *crash-save) [ -z "$EXPIRE" ] || exit 124 ;; esac
+case $2 in *crash-save) [ -z "$EXPIRE" ] || exit "$EXPIRE" ;; esac
 shift
 exec "$@"
 """
@@ -368,16 +369,17 @@ class CrashArchive(Unit):
         failing.chmod(0o755)
         (self.d / "bin/timeout").write_text(FAKE_TIMEOUT)
         (self.d / "bin/timeout").chmod(0o755)
-        for crash, expire, status in ((failing, "", "3"), (BIN / "oos-crash-save", "1", "124")):
-            with self.subTest(status=status):
+        stopped = "stopped after 20 s (status {})"
+        for crash, expire, said in ((failing, "", "ended with status 3"), (BIN / "oos-crash-save", "124",
+                                    stopped.format(124)), (BIN / "oos-crash-save", "143", stopped.format(143))):
+            with self.subTest(said=said):
                 (self.d / "trace").unlink(missing_ok=True)
                 (self.d / "tmp/oos-ui.log").unlink(missing_ok=True)
                 _, trace = self.loop(["143 off"], OOS_CRASH_SAVE=str(crash), EXPIRE=expire)
                 # bounded by 20 s, then oos-ui starts at once
                 self.assertEqual(trace[0], f"timeout 20 {crash}")
                 self.assertEqual(len(self.starts(trace)), 1)
-                self.assertEqual(self.log(), [f"oos-ui-loop: oos-crash-save ended with status {status} (124: after "
-                                              "20 s); oos-ui starts as without it"])
+                self.assertEqual(self.log(), [f"oos-ui-loop: oos-crash-save {said}; oos-ui starts as without it"])
         self.assertEqual([p.name for p in (self.d / "pstore").iterdir()], ["dmesg-ramoops-0"])
 
 
