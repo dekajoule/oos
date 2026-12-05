@@ -8,6 +8,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
+const HANG: Duration = Duration::from_secs(300);
+
 /// A program that answers nothing of its own: every route of it is 404, no picture, no command, no upload.
 struct Nothing;
 
@@ -43,21 +45,26 @@ impl Site for Nothing {
 /// would make the other's answer 503.
 fn senders() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    ONE.lock().unwrap_or_else(|e| e.into_inner())
+    let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let until = std::time::Instant::now() + HANG;
+    while oos_system::net::SENDERS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        assert!(std::time::Instant::now() < until, "previous senders did not finish");
+        std::thread::yield_now();
+    }
+    guard
 }
 
 /// While set, the state of the update is not given (`held_state` waits): the program that gives it is still running.
-static HOLD_STATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOLD_STATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
 /// Set when `held_state` has given the state.
 static STATE_GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The state of the update of `Nothing`, once `HOLD_STATE` is clear (at most 60 s, so a server that waits for it in
+/// The state of the update of `Nothing`, once `HOLD_STATE` is clear (at most HANG, so a server that waits for it in
 /// `poll` fails the test instead of holding it).
 fn held_state() -> String {
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    while HOLD_STATE.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let held = HOLD_STATE.0.lock().unwrap();
+    let _held = HOLD_STATE.1.wait_timeout_while(held, HANG, |held| *held).unwrap();
     STATE_GIVEN.store(true, std::sync::atomic::Ordering::SeqCst);
     "state of the update".into()
 }
@@ -70,8 +77,10 @@ fn the_update_page_is_made_off_the_frame_loop() {
     use std::sync::atomic::Ordering::SeqCst;
     let _one_at_a_time = senders();
     let mut h = Http::<()>::open(0);
-    HOLD_STATE.store(true, SeqCst);
-    let until = std::time::Instant::now() + Duration::from_secs(60);
+    (h.idle, h.deadline) = (HANG, HANG);
+    *HOLD_STATE.0.lock().unwrap() = true;
+    STATE_GIVEN.store(false, SeqCst);
+    let until = std::time::Instant::now() + HANG;
     let ask = || {
         let mut c = TcpStream::connect(("127.0.0.1", h.port().unwrap())).unwrap();
         c.write_all(b"GET /update HTTP/1.1\r\n\r\n").unwrap();
@@ -79,7 +88,8 @@ fn the_update_page_is_made_off_the_frame_loop() {
     };
     let (mut first, mut second) = (ask(), ask());
     // until a sender thread has each request (it holds one of the senders while the state is held)
-    while oos_system::net::SENDERS.load(SeqCst) < oos_system::net::MAX_SENDERS && std::time::Instant::now() < until {
+    while oos_system::net::SENDERS.load(SeqCst) < oos_system::net::MAX_SENDERS {
+        assert!(std::time::Instant::now() < until, "requests did not reach both senders");
         h.poll(&mut Nothing);
         assert!(!STATE_GIVEN.load(SeqCst), "poll waited for the state of the update");
     }
@@ -96,7 +106,8 @@ fn the_update_page_is_made_off_the_frame_loop() {
     third.write_all(b"GET /update HTTP/1.1\r\n\r\n").unwrap();
     third.set_nonblocking(true).unwrap();
     let mut got = Vec::new();
-    while std::time::Instant::now() < until {
+    loop {
+        assert!(std::time::Instant::now() < until, "busy reply did not reach EOF");
         h.poll(&mut Nothing);
         match third.read_to_end(&mut got) {
             Ok(_) => break,
@@ -107,7 +118,8 @@ fn the_update_page_is_made_off_the_frame_loop() {
     let r = String::from_utf8_lossy(&got);
     assert!(r.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{r}");
     assert!(!STATE_GIVEN.load(SeqCst), "the state was given before it was let go");
-    HOLD_STATE.store(false, SeqCst);
+    *HOLD_STATE.0.lock().unwrap() = false;
+    HOLD_STATE.1.notify_all();
     for mut c in [first, second] {
         let mut got = Vec::new();
         c.read_to_end(&mut got).unwrap();
@@ -229,7 +241,6 @@ fn unescape_survives_any_bytes() {
 /// once the client reads.
 #[test]
 fn an_answer_the_client_does_not_take_waits_and_does_not_hold_the_loop() {
-    const HANG: Duration = Duration::from_secs(300);
     let mut h = Http::<()>::open(0);
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -290,17 +301,19 @@ fn an_early_answer_to_a_head_has_no_body() {
 fn a_body_made_later_is_sent_whole() {
     let _one_at_a_time = senders();
     let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
     for (method, body) in [("GET", "made later"), ("HEAD", "")] {
         let mut c = TcpStream::connect(("127.0.0.1", h.port().unwrap())).unwrap();
         c.write_all(format!("{method} /later HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
-        c.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        c.set_nonblocking(true).unwrap();
         let mut got = Vec::new();
-        let until = std::time::Instant::now() + Duration::from_secs(60);
-        while std::time::Instant::now() < until {
+        let until = std::time::Instant::now() + HANG;
+        loop {
+            assert!(std::time::Instant::now() < until, "reply did not reach EOF");
             h.poll(&mut Nothing);
             match c.read_to_end(&mut got) {
                 Ok(_) => break,
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::yield_now(),
                 Err(e) => panic!("{e}"),
             }
         }
