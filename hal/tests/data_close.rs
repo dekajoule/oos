@@ -62,3 +62,25 @@ fn the_watchdog_is_pinged_after_the_close_and_right_before_the_jump() {
     assert!(!s[ping..ping + jump].contains(';'), "{}: nothing between the last ping and the jump", rel);
     assert!(s[..close].contains("watchdog::take("), "{}: the device is taken before the close", rel);
 }
+
+// Break it catches: a close whose time limits together reach the watchdog's timeout, so a kexec start with the
+// watchdog taken over (no keepalive between its checkpoints) could be reset while the card is still closing
+// (docs/update.md, "Kexec payload and watchdog margin": at most 7 s between the last two pings)
+#[test]
+fn the_close_takes_far_less_than_the_watchdog_timeout() {
+    let rel = format!("rootfs/initramfs{}", oos_hal::fsutil::DATA_CLOSE);
+    let s = read(&rel);
+    let close = &s[s.find("\nclose)").unwrap_or_else(|| panic!("{}: no close branch", rel))..];
+    let close = &close[..close.find(";;").unwrap_or_else(|| panic!("{}: close branch without an end", rel))];
+    let limits: Vec<u32> = close
+        .split("timeout ")
+        .skip(1)
+        .map(|t| t.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{}: {:?}", rel, t)))
+        .collect();
+    assert_eq!(limits.len(), 3, "{}: stick, sync and remount each have a time limit", rel);
+    let total: u32 = limits.iter().sum();
+    assert!(total <= 7, "{}: the close takes at most {} s, docs/update.md says 7 s", rel, total);
+    let kicker = read("rootfs/initramfs/bin/oos-watchdog");
+    assert!(kicker.contains("watchdog -F -T 30 "), "oos-watchdog: the watchdog's timeout is 30 s");
+    assert!(total < 30, "{}: below the watchdog's timeout", rel);
+}
