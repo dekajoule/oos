@@ -61,16 +61,24 @@ class Kicker(unittest.TestCase):
             (d / "bin" / name).chmod(0o755)
         env = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", DIR=str(d), HOLD=hold, OOS_TMP=str(d / "tmp"),
                    OOS_PROC=str(d / "proc"), OOS_UPTIME=str(d / "uptime"), OOS_WATCHDOG_DEV=str(d / "dev"))
+        # its own process group: stop() ends a held fake sleep with it, which holds the output pipes open
         self.p = subprocess.Popen(["sh", str(BIN / "oos-watchdog")], env=env, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, text=True)
+                                  stderr=subprocess.PIPE, text=True, start_new_session=True)
         self.addCleanup(self.stop)
         wait_for("the pid file", lambda: (d / "tmp/oos-watchdog.pid").exists())
         self.assertEqual((d / "tmp/oos-watchdog.pid").read_text().strip(), str(self.p.pid))
 
+    # Break it catches: a cleanup that waits for the pipes while a held fake sleep (600 s) still has them open
     def stop(self):
-        if self.p.poll() is None:
+        try:
+            os.killpg(self.p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            self.p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
             self.p.kill()
-        self.p.communicate()
+            self.p.communicate(timeout=10)
         pid = self.d / "watchdog.pid"
         if pid.exists():
             try:

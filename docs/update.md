@@ -342,7 +342,8 @@ The invariant is `last ping age + jump to first message + first message to takeo
 Allowing a 1 s last-ping age gives `1 + 7.7 + 5.13 + 5 = 18.83 s <= 21.5 s`, leaving 7.67 s before expiry.
 The 90 MiB ceiling is a growth guard just above that 89.1 MB, not a validated maximum.
 The kicker's own period does not fit: a last ping 5 s old gives `5 + 7.7 + 5.13 + 5 = 22.83 s`; the largest age that
-keeps the margin is 3.67 s. So a kexec start pings the watchdog itself, as its last step before the jump.
+keeps the margin is 3.67 s. So a kexec start pings the watchdog itself, as its last step before the jump: after the
+jump's own sync, right before `reboot(KEXEC)` (`kexec::jump` in `hal/src/update/kexec.rs`).
 
 The handoff (`hal/src/update/kexec/watchdog.rs`), only while the kicker `oos-watchdog` runs (`boot.watchdog = on`,
 [boot.md](boot.md#watchdog-and-panic-restart)); without it a kexec start does what it did before:
@@ -359,7 +360,7 @@ The handoff (`hal/src/update/kexec/watchdog.rs`), only while the kicker `oos-wat
    | 1 | the device was opened (step 1) | |
    | 2 | the watcher, oos-ui and its loop, the network links and the display stopped | oos-ui: TERM, then KILL, at most 5 s; the rest has no time limit of its own |
    | 3 | `oos-board kexec-quiesce` (the FPGA link down) | no time limit of its own |
-   | 4 | `oos-data-close close`; right before the jump, nothing in between | at most 7 s (stick 1 s, sync 3 s, remount 3 s) |
+   | 4 | `oos-data-close close` and the jump's own sync; right before `reboot(KEXEC)`, nothing in between | at most 7 s (stick 1 s, sync 3 s, remount 3 s), then the jump's sync, which has no limit of its own and after the close finds nothing to write |
 
    The longest gap with a time limit is the 7 s of the close, well below the kicker's 30 s timeout (`-T 30`), which
    the device keeps: the kernel pings the hardware's shorter period on its own, up to 30 s after the last ping
@@ -370,6 +371,10 @@ The handoff (`hal/src/update/kexec/watchdog.rs`), only while the kicker `oos-wat
 3. When the start returns, or the FPGA link cannot be stopped, it closes the device without the magic close and sends
    SIGUSR2; the kicker takes the device again at once, also out of a backoff sleep (after 60 s by itself, should the
    signal not come, and then it retries a failed open every second while `oos-update` may still hold the device).
+   The signal goes only to the kicker that gave the device away: its pid must still name `oos-watchdog` with the
+   start time recorded at the hand-over (`/proc/<pid>/stat` field 22), else nothing is signalled. Should `oos-update`
+   die while it holds the device, the device is closed without the magic close and nothing pings it: the watchdog
+   resets the scope 30 s after the last ping, before the kicker's own 60 s are up.
 
 Whether the hardware watchdog runs under OOS without the key is not verified yet. What the build shows: the kernel has
 the DesignWare watchdog driver with `CONFIG_DW_WATCHDOG=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` and

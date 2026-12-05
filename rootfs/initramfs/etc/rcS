@@ -38,9 +38,15 @@ if [ "$(/bin/oos-conf boot.watchdog)" = on ]; then
 	if [ "$oneshot" != 0 ]; then
 		st warn Watchdog "Off: the boot selection was not restored"
 	elif why=$(/bin/oos-panic-count 2>&1); then
-		echo 10 > "${OOS_PROC:-/proc}/sys/kernel/panic"
-		echo 1 > "${OOS_PROC:-/proc}/sys/kernel/softlockup_panic"
-		(setsid sh -c '/bin/oos-watchdog >> /tmp/oos-watchdog.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+		# all three or none: when a setting cannot be written (no /proc/sys, a kernel without the soft lockup
+		# detector) the kicker stays off and kernel.panic goes back to 0
+		k="${OOS_PROC:-/proc}/sys/kernel"
+		if { echo 10 > "$k/panic" && echo 1 > "$k/softlockup_panic"; } 2>> /tmp/oos-watchdog.log; then
+			(setsid sh -c '/bin/oos-watchdog >> /tmp/oos-watchdog.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+		else
+			{ echo 0 > "$k/panic"; } 2> /dev/null
+			st warn Watchdog "Off: kernel.panic or kernel.softlockup_panic not written"
+		fi
 	else
 		st warn Watchdog "$why"
 	fi

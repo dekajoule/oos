@@ -218,6 +218,17 @@ pub fn running_cmdline() -> String {
     std::fs::read_to_string("/proc/cmdline").unwrap_or_default().trim().to_string()
 }
 
+/// The steps of a kexec start, in their order: `sync`, then `last` (the watchdog's last ping, `watchdog::Handoff`),
+/// then `reboot`, which returns only on failure. A `last` that fails is returned instead of the jump. Host-testable;
+/// `start` runs it with the system calls.
+pub fn jump(sync: impl FnOnce(), last: impl FnOnce() -> Result<(), String>, reboot: impl FnOnce() -> String) -> String {
+    sync();
+    match last() {
+        Ok(()) => reboot(),
+        Err(e) => e,
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod sys {
     // the generic syscall table (arm64): the musl target of the libc crate does not name it
@@ -327,11 +338,17 @@ mod sys {
         std::fs::read_to_string("/sys/kernel/kexec_loaded").is_ok_and(|s| s.trim() == "1")
     }
 
-    /// Start the loaded kernel. Returns only on failure. The caller has synced and unmounted (the kernel does not).
-    pub fn start() -> String {
-        unsafe { libc::sync() };
-        let r = unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC) };
-        format!("reboot(KEXEC) returned {}: {}", r, std::io::Error::last_os_error())
+    /// Start the loaded kernel. Returns only on failure. The caller has synced and unmounted (the kernel does not);
+    /// `last` runs after the final sync, right before the jump (`super::jump`).
+    pub fn start(last: impl FnOnce() -> Result<(), String>) -> String {
+        super::jump(
+            || unsafe { libc::sync() },
+            last,
+            || {
+                let r = unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC) };
+                format!("reboot(KEXEC) returned {}: {}", r, std::io::Error::last_os_error())
+            },
+        )
     }
 }
 
@@ -409,6 +426,27 @@ mod tests {
         assert_eq!(segments_from(log), 1 << 30, "the ITS' register frame near 4 GiB is no table");
         assert_eq!(segments_from(""), 1 << 30, "no log: 1 GiB");
         assert_eq!(segments_from("GICv3: CPU0: using allocated LPI pending table @0x0000000050000000"), 2 << 30);
+    }
+
+    // Break it catches: a last ping of the watchdog before the final sync (a sync can take seconds: the ping's age at
+    // the jump would grow by it), or a jump after a failed ping (docs/update.md, "Kexec payload and watchdog margin")
+    #[test]
+    fn the_last_step_runs_after_the_sync_and_right_before_the_jump() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let step = |s: &'static str| log.borrow_mut().push(s);
+        let reboot = || {
+            step("reboot");
+            String::from("returned")
+        };
+        let ping = || {
+            step("ping");
+            Ok(())
+        };
+        let e = jump(|| step("sync"), ping, reboot);
+        assert_eq!((e.as_str(), &log.borrow()[..]), ("returned", &["sync", "ping", "reboot"][..]));
+        log.borrow_mut().clear();
+        let e = jump(|| step("sync"), || Err("ping failed".into()), reboot);
+        assert_eq!((e.as_str(), &log.borrow()[..]), ("ping failed", &["sync"][..]));
     }
 
     #[test]

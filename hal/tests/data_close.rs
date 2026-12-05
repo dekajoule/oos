@@ -40,7 +40,7 @@ fn every_way_out_of_the_system_closes_the_data_partition() {
     let shutdown = read("rootfs/initramfs/etc/inittab");
     let line = format!("::shutdown:{} close", oos_hal::fsutil::DATA_CLOSE);
     assert!(shutdown.lines().any(|l| l == line), "inittab: {:?}", line);
-    for (rel, before) in [("ui/src/main.rs", "PanelCmd::PowerOff"), ("fpgad/src/bin/oos-update.rs", "kexec::start()")] {
+    for (rel, before) in [("ui/src/main.rs", "PanelCmd::PowerOff"), ("fpgad/src/bin/oos-update.rs", "kexec::start(")] {
         let s = read(rel);
         let close = s.find("data_close(\"close\")").unwrap_or_else(|| panic!("{}: no data_close(\"close\")", rel));
         let after = s[close..].find(before).unwrap_or_else(|| panic!("{}: {:?} after the close", rel, before));
@@ -50,16 +50,17 @@ fn every_way_out_of_the_system_closes_the_data_partition() {
 }
 
 // Break it catches: a kexec start whose last ping of the hardware watchdog comes before the data partition's close
-// (up to 7 s older at the jump), or anything else between that ping and the jump (docs/update.md, "Kexec payload and
-// watchdog margin")
+// (up to 7 s older at the jump) or outside the jump, where it would precede the jump's own sync (`kexec::jump` runs
+// sync, the ping, reboot in that order; its unit test keeps that) (docs/update.md, "Kexec payload and watchdog
+// margin")
 #[test]
 fn the_watchdog_is_pinged_after_the_close_and_right_before_the_jump() {
     let rel = "fpgad/src/bin/oos-update.rs";
     let s = read(rel);
     let close = s.find("data_close(\"close\")").unwrap_or_else(|| panic!("{}: no close", rel));
-    let ping = close + s[close..].find("ping()").unwrap_or_else(|| panic!("{}: no ping after the close", rel));
-    let jump = s[ping..].find("kexec::start()").unwrap_or_else(|| panic!("{}: no jump after the ping", rel));
-    assert!(!s[ping..ping + jump].contains(';'), "{}: nothing between the last ping and the jump", rel);
+    let jump =
+        close + s[close..].find("kexec::start(ping)").unwrap_or_else(|| panic!("{}: no jump with the ping", rel));
+    assert!(!s[close..jump].contains("ping()"), "{}: no ping outside the jump after the close", rel);
     assert!(s[..close].contains("watchdog::take("), "{}: the device is taken before the close", rel);
 }
 
