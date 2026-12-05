@@ -529,11 +529,9 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
             out!("warning: {}; synced", e);
         }
     }
-    // the watchdog's last ping right before the jump: its age counts against the next kernel's takeover (budget.rs)
-    let e = match ping() {
-        Ok(()) => kexec::start(),
-        Err(e) => e,
-    };
+    // the watchdog's last ping after the jump's own sync, right before reboot(KEXEC): its age counts against the next
+    // kernel's takeover (budget.rs); a failed ping refuses the jump
+    let e = kexec::start(ping);
     if let Some(w) = &wd {
         w.give_back();
     }

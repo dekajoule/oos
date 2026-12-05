@@ -49,8 +49,9 @@ mod tests {
     // The documented evidence (docs/update.md), pinned here so a change of it shows as a failing rule, not as a
     // silently larger ceiling: seconds from last ping to jump, jump to first message, then userspace watchdog open.
     const MEASURED_GAP_S: [f64; 3] = [PING_AGE_S, 7.7, 5.13];
-    // The age of the last ping at the jump: oos-update pings last of all before it (`watchdog::Handoff`), which takes
-    // far less than this; the kicker's own period would be the age without that ping.
+    // The age of the last ping at the jump: oos-update pings last of all, after the jump's final sync and right before
+    // reboot(KEXEC) (`kexec::jump`), which takes far less than this; the kicker's own period would be the age without
+    // that ping.
     const PING_AGE_S: f64 = 1.0;
     const KICKER_PERIOD_S: f64 = 5.0;
     const WATCHDOG_PERIOD_S: f64 = 21.5;
