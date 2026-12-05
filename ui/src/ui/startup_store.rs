@@ -1,16 +1,65 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Automatic setup promotion: one storage operation, the latest candidate, and injected stable time.
+//! Automatic setup promotion: one storage operation, the latest candidate, and injected stable time; and the safe
+//! start (`oos-ui --safe`), which leaves the saved setup out and sets the card's copy aside.
 
 use super::worker::Worker;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 const STABLE: Duration = Duration::from_secs(10);
 const MAX_TEXT: usize = 64 * 1024;
+/// Set-aside card setups kept by a safe start: `.bad` is the newest, `.bad.2` the oldest.
+const KEPT: usize = 3;
 type Saved = std::io::Result<String>;
+
+/// `--safe`, after the setup was left out: sets the card's setup aside and says so on the screen.
+pub(crate) fn safe_start(ui: &mut super::Ui) {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let state = Path::new(oos_hal::update::STATE_PATH);
+    match quarantine(Path::new("/oos/oos-ui.setup"), &mounts, state) {
+        Ok(Some(bad)) => eprintln!("oos-ui: safe start: card setup set aside as {}", bad.display()),
+        Ok(None) => eprintln!("oos-ui: safe start: card setup left in place"),
+        Err(e) => eprintln!("oos-ui: safe start: card setup not set aside: {}", e),
+    }
+    ui.toast("Safe start: defaults");
+}
+
+/// Renames `card` to `<card>.bad`, the older ones on to `.bad.1` and `.bad.2`, the oldest dropped; the directory
+/// synced. Nothing when there is no `card`, its directory is not mounted writable by the text of /proc/mounts
+/// (`mounts`), or the update state (`state`) names an image on trial or cannot be read: the start-up watcher judges
+/// a trial, and a set-aside setup must not count against the image. Returns the new name.
+fn quarantine(card: &Path, mounts: &str, state: &Path) -> std::io::Result<Option<PathBuf>> {
+    let Some(dir) = card.parent() else { return Ok(None) };
+    if !writable(mounts, dir) || oos_hal::update::State::load(state).map_or(true, |s| s.trial.is_some()) {
+        return Ok(None);
+    }
+    if !card.is_file() {
+        return Ok(None);
+    }
+    let bad = |n: usize| {
+        let mut name = card.as_os_str().to_owned();
+        name.push(if n == 0 { ".bad".to_string() } else { format!(".bad.{}", n) });
+        PathBuf::from(name)
+    };
+    for n in (1..KEPT).rev() {
+        match std::fs::rename(bad(n - 1), bad(n)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    std::fs::rename(card, bad(0))?;
+    oos_hal::fsutil::sync_dir(card)?;
+    Ok(Some(bad(0)))
+}
+
+/// `dir` is a mount point and mounted read-write: the last line for it in /proc/mounts counts.
+fn writable(mounts: &str, dir: &Path) -> bool {
+    let at = |l: &&str| l.split_whitespace().nth(1).is_some_and(|m| Path::new(m) == dir);
+    mounts.lines().rfind(at).and_then(|l| l.split_whitespace().nth(3)).is_some_and(|o| o.split(',').any(|o| o == "rw"))
+}
 
 pub(crate) struct Startup {
     worker: Option<Worker<String, Saved>>,
@@ -300,6 +349,107 @@ mod tests {
         assert_eq!(written.recv_timeout(bound).unwrap(), "latest");
         completion.recv_timeout(bound).expect("shutdown did not finish");
         closing.join().unwrap();
+    }
+
+    /// A card directory of its own, mounted as `options` says (None: not mounted), and an update state.
+    struct Card {
+        dir: PathBuf,
+        mounts: String,
+    }
+    impl Card {
+        fn new(name: &str, options: Option<&str>) -> Card {
+            let dir = std::env::temp_dir().join(format!("oos-safe-{}-{}", name, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let mounts =
+                options.map_or(String::new(), |o| format!("/dev/mmcblk1p5 {} ext4 {},noatime 0 0\n", dir.display(), o));
+            Card { dir, mounts: format!("proc /proc proc rw 0 0\n{}", mounts) }
+        }
+        fn setup(&self) -> PathBuf {
+            self.dir.join("oos-ui.setup")
+        }
+        fn read(&self, name: &str) -> Option<String> {
+            std::fs::read_to_string(self.dir.join(name)).ok()
+        }
+        fn safe(&self) -> Option<PathBuf> {
+            quarantine(&self.setup(), &self.mounts, &self.dir.join("state")).unwrap()
+        }
+    }
+    impl Drop for Card {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn safe_start_sets_the_card_setup_aside_and_keeps_three() {
+        let card = Card::new("rotate", Some("rw"));
+        assert_eq!(card.safe(), None, "no setup on the card: nothing to set aside");
+        for n in 1..=4 {
+            std::fs::write(card.setup(), format!("setup {}", n)).unwrap();
+            assert_eq!(card.safe(), Some(card.dir.join("oos-ui.setup.bad")));
+        }
+        assert_eq!(card.read("oos-ui.setup"), None);
+        assert_eq!(card.read("oos-ui.setup.bad").as_deref(), Some("setup 4"));
+        assert_eq!(card.read("oos-ui.setup.bad.1").as_deref(), Some("setup 3"));
+        assert_eq!(card.read("oos-ui.setup.bad.2").as_deref(), Some("setup 2"));
+        assert_eq!(std::fs::read_dir(&card.dir).unwrap().count(), 3, "the oldest is dropped");
+    }
+
+    #[test]
+    fn safe_start_leaves_a_card_alone_that_is_absent_read_only_or_on_trial() {
+        for (name, options, state) in [
+            ("absent", None, None),
+            ("ro", Some("ro"), None),
+            ("trial", Some("rw"), Some("current.build 20261205-120000\ntrial 1\nmode oneshot\n")),
+        ] {
+            let card = Card::new(name, options);
+            std::fs::write(card.setup(), "kept").unwrap();
+            if let Some(state) = state {
+                std::fs::write(card.dir.join("state"), state).unwrap();
+            }
+            assert_eq!(card.safe(), None, "{}", name);
+            assert_eq!(card.read("oos-ui.setup").as_deref(), Some("kept"), "{}", name);
+            assert_eq!(card.read("oos-ui.setup.bad"), None, "{}", name);
+        }
+        let card = Card::new("remounted", Some("rw"));
+        std::fs::write(card.setup(), "kept").unwrap();
+        let ro = format!("{}/dev/mmcblk1p5 {} ext4 ro 0 0\n", card.mounts, card.dir.display());
+        assert_eq!(quarantine(&card.setup(), &ro, &card.dir.join("state")).unwrap(), None, "the last line counts");
+        std::fs::write(card.dir.join("state"), "trial 0\n").unwrap();
+        assert_eq!(card.safe(), None, "a trial not started yet is pending too");
+        std::fs::write(card.dir.join("state"), "current.build 20261205-120000\nmode oneshot\n").unwrap();
+        assert!(card.safe().is_some(), "a confirmed image is no trial");
+    }
+
+    #[test]
+    fn after_a_safe_start_the_defaults_reach_the_card_only_after_the_stability_window() {
+        let card = Card::new("window", Some("rw"));
+        let ram = card.dir.join("ram.setup");
+        std::fs::write(card.setup(), "crashing").unwrap();
+        std::fs::write(&ram, "crashing").unwrap();
+        card.safe().unwrap();
+        let mut s = Startup::spawn(ram.clone(), Some(card.setup()));
+        at(&mut s, "defaults", 0);
+        at(&mut s, "defaults", 9);
+        assert!(!s.pending());
+        assert_eq!(card.read("oos-ui.setup"), None, "a crash now finds no setup on the card");
+        at(&mut s, "defaults", 10);
+        assert!(s.pending());
+        s.flush("defaults".into());
+        assert_eq!(card.read("oos-ui.setup").as_deref(), Some("defaults"));
+        assert_eq!(std::fs::read_to_string(&ram).unwrap(), "defaults");
+        assert_eq!(card.read("oos-ui.setup.bad").as_deref(), Some("crashing"));
+    }
+
+    #[test]
+    fn safe_start_says_so_on_the_screen() {
+        if Path::new("/oos").exists() {
+            return; // a host with the scope's paths: its card is not this test's to rename
+        }
+        let mut ui = crate::ui::Ui::new(crate::wave::Source::Demo { t: 0.0 });
+        safe_start(&mut ui);
+        assert_eq!(crate::ui::testkit::toast_text(&ui), Some("Safe start: defaults"));
     }
 
     #[test]

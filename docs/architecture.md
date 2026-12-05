@@ -478,3 +478,12 @@ close leaves it writable, and RAM-only storage needs no reopen. Only a failed re
 disabled. A toast explains that changes cannot be saved.
 This policy is host-tested with injected time and event-controlled
 writes, not yet verified on hardware.
+
+`oos-ui --safe` starts with the default setup: neither `/tmp/oos-ui.setup` nor the card's copy is restored, and the
+toast "Safe start: defaults" says so. When `/oos` is mounted read-write by `/proc/mounts`, the card's copy is renamed
+to `oos-ui.setup.bad`; earlier ones move on to `.bad.1` and `.bad.2`, and the oldest is dropped, so at most three
+are kept. Without `/oos`, with `/oos` read-only, or while the update state names an image on trial (or cannot be
+read), nothing is renamed: the start-up watcher judges a trial. The defaults then follow the same stability window
+as any setup before they replace the card's copy. The system settings (`/oos/system.conf`) and the RUN latch of
+[memory.md](memory.md) are read as on every start. Nothing passes `--safe` yet. This is host-tested with temporary
+directories and injected mount tables, not yet verified on hardware.
