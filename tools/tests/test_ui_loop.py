@@ -39,14 +39,16 @@ done
 exit "$code"
 """
 # The delays between starts are recorded; the stable timer's 600 s pass at once when WAIT_STABLE is set (after the
-# fake oos-ui moved the uptime on), else never.
+# fake oos-ui moved the uptime on), else never. With REAL_SLEEP every sleep takes its time.
 FAKE_SLEEP = r"""#!/bin/sh
 if [ "$1" = 600 ]; then
+    [ -z "$REAL_SLEEP" ] || exec /bin/sleep 600
     [ -n "$WAIT_STABLE" ] || exit 1
     i=0; while [ ! -e "$DIR/advanced" ] && [ $i -lt 200 ]; do /bin/sleep 0.05; i=$((i + 1)); done
     exit 0
 fi
 echo "sleep $1" >> "$DIR/trace"
+[ -z "$REAL_SLEEP" ] || exec /bin/sleep "$1"
 """
 # The n-th rename of the ledger (FAIL_MV_AT) fails.
 FAKE_MV = r"""#!/bin/sh
@@ -144,6 +146,62 @@ class Loop(Unit):
         (self.d / "trace").unlink()
         sleeps, trace = self.loop([1], keep_off=True)
         self.assertEqual(trace, [], "started although /tmp/oos-ui.off was there")
+
+    def test_a_stop_in_the_wait_before_a_restart_leaves_no_loop_and_one_new_loop_starts_one_ui(self):
+        def gone(pgid, within):
+            end = time.monotonic() + within
+            while time.monotonic() < end:
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    return True
+                time.sleep(0.05)
+            return False
+
+        def starts():
+            trace = self.d / "trace"
+            return [t for t in trace.read_text().splitlines() if t.startswith("ui")] if trace.exists() else []
+
+        # four exits already: after the next one the loop waits 30 s
+        (self.d / "oos/oos-ui.exits").write_text("exit b00t 1 1\n" * 4)
+        (self.d / "codes").write_text("1\n0 hold\n")
+        env = dict(self.env, REAL_SLEEP="1")
+        loop = ["sh", str(BIN / "oos-ui-loop")]
+        first = subprocess.Popen(loop, env=env, start_new_session=True)
+        second = None
+        try:
+            for _ in range(200):
+                if "sleep 30" in (self.d / "trace").read_text() if (self.d / "trace").exists() else False:
+                    break
+                time.sleep(0.05)
+            # oos-update's stop_ui: the marker, then TERM to the loop, which has no oos-ui to stop now
+            t = time.monotonic()
+            (self.d / "tmp/oos-ui.off").touch()
+            os.kill(first.pid, 15)
+            self.assertEqual(first.wait(timeout=10), 0)
+            self.assertLess(time.monotonic() - t, 5, "the loop waited out its 30 s")
+            self.assertTrue(gone(first.pid, 5), "a process of the stopped loop is left")
+            # the failed kexec start: the marker goes, one loop starts again, and it alone starts oos-ui
+            (self.d / "tmp/oos-ui.off").unlink()
+            second = subprocess.Popen(loop, env=env, start_new_session=True)
+            for _ in range(200):
+                if len(starts()) == 2:
+                    break
+                time.sleep(0.05)
+            time.sleep(0.5)
+            self.assertEqual(len(starts()), 2)
+        finally:
+            (self.d / "tmp/oos-ui.off").touch()
+            (self.d / "release").touch()
+            for p in (first, second):
+                if p is not None:
+                    try:
+                        p.wait(timeout=10)
+                    finally:
+                        try:
+                            os.killpg(p.pid, 9)
+                        except ProcessLookupError:
+                            pass
 
     def test_a_run_of_600_s_clears_the_exits_before_it(self):
         self.loop([1, 1, "1 +599"])

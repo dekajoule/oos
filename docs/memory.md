@@ -40,7 +40,8 @@ uptime and boot id.
 - Writers hold `flock` on `/tmp/oos-ui.exits.lock`, write a new file, rename it over the old one, and `sync` on `/oos`.
   The file is written only when an entry comes or goes, so a start without a crash writes nothing.
 - A stop on purpose (`touch /tmp/oos-ui.off`, as `oos-update` does before a kexec start) ends the loop without a write
-  and is not counted.
+  and is not counted. Before a kexec start `oos-update` also stops the loop itself with SIGTERM, which ends it at once
+  in the wait before a start, so the loop that a failed kexec start launches again is the only one.
 - Restarts follow 2 s after an exit. After the third abnormal exit in the count, the next start waits 10 s, and from
   the fourth on 30 s. Each slowed restart logs one line in `/tmp/oos-ui.log`.
 - While `/oos/update/state` names a trial, the delay stays at 2 s. The update watcher counts the restarts and decides

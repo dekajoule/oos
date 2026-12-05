@@ -645,15 +645,44 @@ fn kexec_check(_: &Args) {
     die("kexec-check runs on the unit only");
 }
 
-/// oos-ui off for the kexec start: no restart, no transfer of the acquisition hardware in flight.
+/// The process name of `UI_LOOP` (and of its timer).
+#[cfg(target_os = "linux")]
+const UI_LOOP_NAME: &str = "oos-ui-loop";
+
+/// oos-ui and its loop off for the kexec start: no restart, no transfer of the acquisition hardware in flight. The
+/// loop is stopped too: one that waits before a slower restart has no oos-ui to stop, and would start one next to
+/// the loop that a failed kexec start launches again.
 #[cfg(target_os = "linux")]
 fn stop_ui() {
     let _ = std::fs::write("/tmp/oos-ui.off", "");
-    for i in 0..50 {
-        let Some(pid) = ui_pid(None) else { return };
-        unsafe { libc::kill(pid as i32, if i < 30 { libc::SIGTERM } else { libc::SIGKILL }) };
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    let find = || {
+        let mut pids = oos_hal::procs::pids_where(|p| oos_hal::procs::comm_is(p, UI_LOOP_NAME)).unwrap_or_default();
+        pids.extend(ui_pid(None));
+        pids
+    };
+    let kill = |pid: u32, sig| unsafe {
+        libc::kill(pid as i32, sig);
+    };
+    if !stop_all(find, kill, || std::thread::sleep(std::time::Duration::from_millis(100))) {
+        tell("oos-ui or oos-ui-loop still runs after 5 s");
     }
+}
+
+/// Signals every process `find` lists, TERM for 30 rounds of `pause`, then KILL, for at most 50 rounds. The loop ends
+/// on TERM at once in its wait before a start, and after oos-ui otherwise. True when `find` lists none any more.
+#[cfg(any(target_os = "linux", test))]
+fn stop_all(mut find: impl FnMut() -> Vec<u32>, mut kill: impl FnMut(u32, i32), mut pause: impl FnMut()) -> bool {
+    for i in 0..50 {
+        let pids = find();
+        if pids.is_empty() {
+            return true;
+        }
+        for pid in pids {
+            kill(pid, if i < 30 { libc::SIGTERM } else { libc::SIGKILL });
+        }
+        pause();
+    }
+    find().is_empty()
 }
 
 /// The start-up watcher (`oos-update watch`) of this start: stopped before a kexec start (called with the lock held).
@@ -1224,6 +1253,39 @@ mod compatibility_tests {
         assert_eq!(image_identity(&st, Recovery, 200, None), "same size as build installed");
         let st = State { previous: Some(installed), ..State::default() };
         assert_eq!(image_identity(&st, Slot, 200, Some([2; 32])), "build installed");
+    }
+
+    // The loop waiting before a slower restart (no oos-ui) is stopped and gone before stop_ui returns, so the loop
+    // that a failed kexec start launches again is the only one
+    #[test]
+    fn a_loop_waiting_before_a_restart_is_stopped_before_the_marker_goes() {
+        use std::cell::RefCell;
+        const LOOP: u32 = 10;
+        const UI: u32 = 11;
+        for running in [vec![LOOP], vec![LOOP, UI], vec![UI]] {
+            let table = RefCell::new(running.clone());
+            let sent = RefCell::new(Vec::new());
+            let done = stop_all(
+                || table.borrow().clone(),
+                |pid, sig| {
+                    sent.borrow_mut().push((pid, sig));
+                    // oos-ui ends on TERM; a loop that runs oos-ui ends after it, one that waits ends at once
+                    let mut t = table.borrow_mut();
+                    if pid == UI || !t.contains(&UI) {
+                        t.retain(|&p| p != pid);
+                    }
+                },
+                || {},
+            );
+            assert!(done && table.borrow().is_empty(), "{:?}", running);
+            assert!(sent.borrow().iter().all(|&(_, sig)| sig == libc::SIGTERM));
+            assert!(running.iter().all(|p| sent.borrow().iter().any(|&(q, _)| q == *p)));
+        }
+        // one that ignores TERM gets KILL after 30 rounds; one that survives that is reported
+        let sent = RefCell::new(Vec::new());
+        assert!(!stop_all(|| vec![LOOP], |pid, sig| sent.borrow_mut().push((pid, sig)), || {}));
+        let sent = sent.into_inner();
+        assert_eq!((sent.len(), sent[29].1, sent[30].1), (50, libc::SIGTERM, libc::SIGKILL));
     }
 
     #[test]
