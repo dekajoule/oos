@@ -1962,3 +1962,38 @@ fn spectrum_panes_request_native_and_deep_raw_samples() {
     assert!(!ui.needs_raw(), "a stored source does not need hardware reads");
     crate::deepmeas::force(None);
 }
+
+/// The screen's share of `used` after each delivery (draw-pipeline plan, step 2a, STOP-origin contract): records while
+/// running (1, and 2 when `seen`), STOP's read again of record 2 (its own number 3, `origin` 2), record 4 after RUN.
+fn stop_reread_used_counts(seen: bool) -> Vec<u64> {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let wave = (0..4096).map(|i| ((i as f32 - 2048.0) / 300.0).sin()).collect();
+    let f = crate::board::Frame { dt: 1e-9, pre: 2048, ch: [wave, vec![], vec![], vec![]], ..Default::default() };
+    let mut counts = Vec::new();
+    for (run, seqs) in [(true, if seen { &[1, 2][..] } else { &[1][..] }), (false, &[3]), (true, &[4])] {
+        ui.m.run = if run { RunState::Run } else { RunState::Stop };
+        ui.step(0.02);
+        let mut hw = crate::board::lock(&shared);
+        let (stamp, origin) = (ui.m.hw_stamp, (!run).then_some(2));
+        hw.queue.extend(seqs.iter().map(|&seq| crate::board::Frame { seq, origin, reread: !run, stamp, ..f.clone() }));
+        hw.final_ack = if run { hw.final_ack } else { hw.final_req };
+        drop(hw);
+        ui.step(0.02);
+        assert!(run || ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.reread));
+        counts.push(ui.counts.used);
+    }
+    counts
+}
+
+// Break it catches: STOP's read again of a record the screen saw counted again, or of one it never saw not counted.
+#[test]
+fn a_stop_read_again_of_a_record_seen_is_not_counted_again() {
+    assert_eq!(stop_reread_used_counts(true), [2, 2, 3]);
+}
+
+#[test]
+fn a_stop_read_again_of_a_record_unseen_is_counted_once() {
+    assert_eq!(stop_reread_used_counts(false), [1, 2, 3]);
+}
