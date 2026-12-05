@@ -48,3 +48,17 @@ fn every_way_out_of_the_system_closes_the_data_partition() {
         assert!(s.contains("data_close(\"reopen\")"), "{}: the way back when the power or the kexec did not come", rel);
     }
 }
+
+// Break it catches: a kexec start whose last ping of the hardware watchdog comes before the data partition's close
+// (up to 7 s older at the jump), or anything else between that ping and the jump (docs/update.md, "Kexec payload and
+// watchdog margin")
+#[test]
+fn the_watchdog_is_pinged_after_the_close_and_right_before_the_jump() {
+    let rel = "fpgad/src/bin/oos-update.rs";
+    let s = read(rel);
+    let close = s.find("data_close(\"close\")").unwrap_or_else(|| panic!("{}: no close", rel));
+    let ping = close + s[close..].find("ping()").unwrap_or_else(|| panic!("{}: no ping after the close", rel));
+    let jump = s[ping..].find("kexec::start()").unwrap_or_else(|| panic!("{}: no jump after the ping", rel));
+    assert!(!s[ping..ping + jump].contains(';'), "{}: nothing between the last ping and the jump", rel);
+    assert!(s[..close].contains("watchdog::take("), "{}: the device is taken before the close", rel);
+}

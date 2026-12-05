@@ -30,6 +30,7 @@ use super::card::check_image;
 
 pub mod budget;
 pub mod staged;
+pub mod watchdog;
 
 /// The signed package line of an image that finishes its own install after a kexec start.
 pub const LINE: (&str, &str) = ("trial", "kexec");
