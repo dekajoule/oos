@@ -351,12 +351,25 @@ The handoff (`hal/src/update/kexec/watchdog.rs`), only while the kicker `oos-wat
    to 3 s for `/tmp/oos-watchdog.paused`: the kicker closed the device without the magic close, so the counter runs
    on. Then it opens `/dev/watchdog` and pings it. A kicker that does not answer, or a device that does not open,
    refuses the start with nothing stopped, and the kicker is told to go on (SIGUSR2).
-2. It pings again after oos-ui, the network and the display are stopped, after the FPGA link is down, and last of
-   all after `oos-data-close close`, right before the jump (`hal/tests/data_close.rs` keeps that order). While it
-   holds the device the kernel pings the hardware in between, up to 30 s after the last ping: an updater that hangs
-   is reset by the watchdog.
+2. Nothing pings the device in the background while `oos-update` holds it: it pings only at these checkpoints, and
+   the steps between them have these limits:
+
+   | Ping | After | Time since the ping before |
+   |---|---|---|
+   | 1 | the device was opened (step 1) | |
+   | 2 | the watcher, oos-ui and its loop, the network links and the display stopped | oos-ui: TERM, then KILL, at most 5 s; the rest has no time limit of its own |
+   | 3 | `oos-board kexec-quiesce` (the FPGA link down) | no time limit of its own |
+   | 4 | `oos-data-close close`; right before the jump, nothing in between | at most 7 s (stick 1 s, sync 3 s, remount 3 s) |
+
+   The longest gap with a time limit is the 7 s of the close, well below the kicker's 30 s timeout (`-T 30`), which
+   the device keeps: the kernel pings the hardware's shorter period on its own, up to 30 s after the last ping
+   (reported, not yet verified on hardware here: [boot.md](boot.md#watchdog-and-panic-restart);
+   `hal/tests/data_close.rs` keeps the order and the close's limits). A step that hangs longer than 30 s between
+   two checkpoints lets the watchdog expire and reset the scope; that is the intended safety net, not a keepalive
+   that is missing.
 3. When the start returns, or the FPGA link cannot be stopped, it closes the device without the magic close and sends
-   SIGUSR2; the kicker takes the device again at once (after 60 s by itself, should the signal not come).
+   SIGUSR2; the kicker takes the device again at once, also out of a backoff sleep (after 60 s by itself, should the
+   signal not come, and then it retries a failed open every second while `oos-update` may still hold the device).
 
 Whether the hardware watchdog runs under OOS without the key is not verified yet. What the build shows: the kernel has
 the DesignWare watchdog driver with `CONFIG_DW_WATCHDOG=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` and

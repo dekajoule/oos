@@ -164,6 +164,31 @@ class Kicker(unittest.TestCase):
         self.assertEqual(self.sleeps(), [60])
         self.terminate()
 
+    # Break it catches: a SIGUSR2 that is ignored once the 60 s limit ended the pause, while oos-update still held the
+    # device: the kicker would sit out its backoff sleep and the watchdog could expire before it opens the device
+    def test_usr2_during_the_backoff_after_the_pause_limit_opens_at_once(self):
+        self.start(["run", "exit 1", "run"], hold="1")
+        self.pinging()
+        self.p.send_signal(signal.SIGUSR1)
+        wait_for("the backoff after the failed open", lambda: self.sleeps() == [60, 1])
+        self.assertIn("no resume in 60 s", self.log())
+        self.p.send_signal(signal.SIGUSR2)
+        wait_for("the third start", lambda: len(self.starts()) == 3)
+        self.pinging()
+        self.assertEqual(self.sleeps(), [60, 1])
+        self.terminate()
+
+    # Break it catches: a growing delay while oos-update may still hold the device after a pause (2, 4, 8 s and more
+    # between two tries, so the device could stay unpinged past the watchdog's 30 s), or quick tries without an end
+    def test_a_failed_open_after_a_pause_is_retried_every_second_for_60_s(self):
+        self.start(["run", "exit 1", "exit 1", "exit 1 +61", "exit 1", "run"])
+        self.pinging()
+        self.p.send_signal(signal.SIGUSR1)
+        wait_for("the sixth start", lambda: len(self.starts()) == 6)
+        self.pinging()
+        self.assertEqual(self.sleeps(), [60, 1, 1, 1, 2])
+        self.terminate()
+
 
 def record(up, kind="Panic"):
     return f"{kind}#1 Part1\n<6>[    0.000000] Booting Linux\n<0>[  {up}.250000] Kernel panic - not syncing: test\n"
