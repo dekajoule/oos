@@ -155,13 +155,14 @@ System > Network > Remote services has a switch for each service, next to where 
 | Web remote | 8080 | live picture, keys and touch, downloads, LXI identification, MCP, **the update page** |
 | SCPI | 5555 (TCP) | the SCPI commands |
 | VXI-11 | 111 (portmapper, TCP and UDP) and 9009 | SCPI through VISA (LXI instruments) |
+| VNC | 5900 | the screen, touch, keys and the wheel for a desktop VNC viewer (RFB 3.8, no password); the VNC page of the web remote needs no port of its own ([http.md](http.md)) |
 | SSH | 22 | a root shell with the scope's own password or a trusted key (section 7); **SSH settings** next to it |
 | USB network | the rear USB port | a network link to the computer on the cable: the services above at the scope's address on it ([usb-device.md](usb-device.md)); **USB address** next to it |
 
 Every route of the web remote, with what it answers and its mark, is in [http.md](http.md).
 
-Web remote, SCPI and VXI-11 are on by default, SSH is off unless the image or the user switches it on, and USB
-network is off until it has run on more units (ADR 0010). A service
+Web remote, SCPI and VXI-11 are on by default, VNC is off, SSH is off unless the image or the user switches it on, and
+USB network is off until it has run on more units (ADR 0010). A service
 switched off closes its port at once, with the connections on it. Switching off the web remote also takes away the
 update page: an update then comes from a USB stick. SSH is the only shell on the network: `rcS` starts it at power-on
 (`/bin/oos-ssh`, which reads `remote.ssh` from `/oos/system.conf`), and oos-ui starts or stops it when its switch
@@ -209,6 +210,7 @@ address, a WLAN stick.
 | `_http._tcp.local` | PTR, SRV, TXT | web remote: port 8080, `path=/` |
 | `_scpi-raw._tcp.local` | PTR, SRV, TXT | SCPI: port 5555 |
 | `_vxi-11._tcp.local` | PTR, SRV, TXT | VXI-11: port 111 |
+| `_rfb._tcp.local` | PTR, SRV, TXT | VNC: port 5900, while Remote services > VNC is on |
 | `_ssh._tcp.local` | PTR, SRV, TXT | SSH (section 7): port 22, only while oos-ssh listens (`remote.ssh = on`, `net.allow` set, firewall loaded; looked at once a second, so it follows a change of Allowed) |
 
 The instance name a computer lists is `Rigol DHO924S OOS (123456)` (with a name of its own: `Rigol DHO924S OOS
@@ -272,6 +274,7 @@ net.show_addr = off           # System > Network > Show address: the LAN and WLA
 remote.web = on
 remote.scpi = on
 remote.vxi11 = on
+remote.vnc = off              # the port for desktop VNC viewers (4)
 remote.ssh = off
 ssh.password = on
 remote.mdns = on              # mDNS and DNS-SD (4.1)
