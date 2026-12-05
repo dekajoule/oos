@@ -51,12 +51,13 @@ pub fn last_k() -> u32 {
     LAST_K.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The model allows compressed frames: the frames of a batch are only drawn, and drawn by the dense fast path
-/// (`Ui::fast_ok`: plain edge trigger, Normal acquisition, no mask, zones, zoom or Z input, DC coupling without the
-/// 20 MHz limit), not Single (the one record is the answer), no segments, no LA (its own second read of the record), no
-/// Roll and scan are the caller's (`hw::slow_mode`).
+/// Live min/max pairs discard sample positions, so time-domain dots need raw frames. Auto draws lines and marks
+/// samples only at sparse time bases, where the factor is already 1. The dense fast path also requires plain edge,
+/// Normal acquisition, no mask, zones, zoom or Z input, and DC coupling without the 20 MHz limit. Single, segments
+/// and LA need their own record reads. The caller handles Roll and scan (`hw::slow_mode`).
 pub fn allowed(m: &Model) -> bool {
-    m.trig_type == TrigType::Edge
+    !m.dots.yt()
+        && m.trig_type == TrigType::Edge
         && m.acq == AcqMode::Normal
         && m.trig_mode != TrigMode::Single
         && m.segments == 0
@@ -117,6 +118,8 @@ mod tests {
         FLAG.check_both_files();
         let mut m = Model::default();
         m.ch[0].on = true;
+        assert!(!allowed(&m));
+        m.dots = Dots::Auto;
         assert!(allowed(&m));
         m.dots = Dots::Off;
         assert!(allowed(&m));
