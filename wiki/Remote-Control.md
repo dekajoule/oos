@@ -10,7 +10,7 @@
 | VXI-11 | 111, 9009 | on the scope, where port 111 is free: VISA `TCPIP::<ip>::INSTR` |
 | HiSLIP | 4880 | on a computer only: the same SCPI interpreter, `TCPIP::<ip>::hislip0::INSTR` |
 | LXI identification | 8080 | `/lxi/identification` |
-| MCP | 8080 | `POST /mcp`: tools `scpi` and `screenshot` for AI assistants |
+| MCP | 8080 | `POST /mcp`: tools `scpi` and `screenshot` for AI assistants; **MCP** under Remote services: Full, Read only (queries and the screenshot, nothing that sets) or Off |
 | SSH | 22 | root shell with the scope's own password or a trusted key, off by default ([below](#ssh)) |
 | mDNS, DNS-SD | 5353 (UDP) | the scope by name, `http://dho924s-123456.local:8080`, and its services for browsing ([below](#ethernet)): the web remote (`_http._tcp`, path `/`), LXI discovery (`_lxi._tcp`, path `/lxi/identification`), the SCPI socket and VXI-11; on a computer (`--serve`) HiSLIP instead of VXI-11 |
 

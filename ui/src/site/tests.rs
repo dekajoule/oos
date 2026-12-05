@@ -903,6 +903,44 @@ fn mcp_session() {
     assert!((ui.m.time_per_div() - 1e-3).abs() < 1e-9);
 }
 
+// Break it catches: a setter run while MCP is read only, also one hidden after a `;` or a line break; queries and the
+// screenshot refused while it is read only; MCP that answers while it is off
+#[test]
+fn mcp_read_only_and_off() {
+    use crate::json::{parse, J};
+    use crate::sysconf::McpMode;
+    let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+    ui.sys.remote_mcp = McpMode::Read;
+    let scale = ui.m.time_per_div();
+    let mut call =
+        |b: &str| crate::site::mcp(b, &mut Ctx::new(&mut ui, &cv, &mut scpi)).map(|r| parse(&r.text()).unwrap());
+    let scpi_call = |c: &str| {
+        let args = J::obj(&[("command", J::s(c))]);
+        let params = J::obj(&[("name", J::s("scpi")), ("arguments", args)]);
+        J::obj(&[("jsonrpc", J::s("2.0")), ("id", J::Num(1.0)), ("method", J::s("tools/call")), ("params", params)])
+            .to_string()
+    };
+    let r = call(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+    assert!(r.to_string().contains("read only"), "the description says so: {r}");
+    for c in [":TIM:SCAL 0.5", ":TIM:SCAL?;:TIM:SCAL 0.5", ":TIM:SCAL?\n:TIM:SCAL 0.5", ":STOP", ""] {
+        let r = call(&scpi_call(c)).unwrap();
+        let res = r.get("result").unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(res.get("isError"), Some(&J::Bool(true)), "{c:?}: {r}");
+        assert!(r.to_string().contains("read only"), "{c:?}: {r}");
+    }
+    let r = call(&scpi_call(":TIM:SCAL?;*IDN?")).unwrap();
+    assert!(r.get("result").unwrap().get("isError").is_none() && r.to_string().contains("OOS,"), "queries run: {r}");
+    let r = call(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}"#);
+    assert!(r.unwrap().to_string().contains("iVBORw0KGgo"), "the screenshot only reads");
+    drop(call);
+    assert_eq!(ui.m.time_per_div(), scale, "nothing was set");
+    ui.sys.remote_mcp = McpMode::Off;
+    let body = r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}"#;
+    let r = parse(&crate::site::mcp(body, &mut Ctx::new(&mut ui, &cv, &mut scpi)).unwrap().text()).unwrap();
+    let e = r.get("error").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!((e.get("code"), r.get("id")), (Some(&J::Num(-32001.0)), Some(&J::Num(7.0))));
+}
+
 #[test]
 fn scpi_extensions() {
     let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
