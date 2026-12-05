@@ -9,6 +9,28 @@ use super::*;
 
 /// What an eye is made for (`eye_key`): source, clock, scale, offset, symbol rate and plot size.
 type EyeKey = (u8, usize, u8, usize, u32, u32, u64, i32, i32);
+type EyePair<'a> = (Cow<'a, [f32]>, Cow<'a, [f32]>, f64, f64);
+
+/// Synchronous input retains a reference owner only when it must outlive a UI borrow.
+pub(super) enum EyeInput<'a> {
+    Record(&'a [f32]),
+    Reference(Arc<Vec<f32>>),
+}
+
+impl AsRef<[f32]> for EyeInput<'_> {
+    fn as_ref(&self) -> &[f32] {
+        match self {
+            Self::Record(v) => v,
+            Self::Reference(v) => v,
+        }
+    }
+}
+
+impl EyeWave<EyeInput<'_>> {
+    pub(super) fn view(&self) -> EyeWave<Cow<'_, [f32]>> {
+        EyeWave { v: Cow::Borrowed(self.v.as_ref()), dt: self.dt, t0: self.t0 }
+    }
+}
 
 impl Ui {
     /// Generated and imported references are immutable records. Eye analysis reads
@@ -18,15 +40,19 @@ impl Ui {
         (r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0).then_some(r)
     }
 
-    pub(super) fn eye_samples(&self, rec: &Record, id: WaveId) -> Option<EyeWave<Cow<'static, [f32]>>> {
+    pub(super) fn eye_samples<'a>(&self, rec: &'a Record, id: WaveId) -> Option<EyeWave<EyeInput<'a>>> {
         match id {
             WaveId::Ref(i) => {
                 let r = self.eye_reference(i)?;
-                Some(EyeWave { v: Cow::Owned(r.v.as_ref().clone()), t0: self.source_time_origin(id, r.t0), dt: r.dt })
+                Some(EyeWave {
+                    v: EyeInput::Reference(Arc::clone(&r.v)),
+                    t0: self.source_time_origin(id, r.t0),
+                    dt: r.dt,
+                })
             }
             WaveId::Ch(c) => {
                 let (values, dt, t0) = self.eye_channel_samples(rec, c)?;
-                Some(EyeWave { v: Cow::Owned(values.to_vec()), dt, t0 })
+                Some(EyeWave { v: EyeInput::Record(values), dt, t0 })
             }
         }
     }
@@ -94,11 +120,9 @@ impl Ui {
     }
 
     /// Data and clock share the finest native grid within their physical overlap.
-    pub(super) fn eye_pair(&self, rec: &Record, id: WaveId, clock: WaveId) -> Option<(Vec<f32>, Vec<f32>, f64, f64)> {
-        let a = self.eye_samples(rec, id)?;
-        let b = self.eye_samples(rec, clock)?;
-        let (dt, t0, n) = eye_common_grid(&a, &b)?;
-        Some((eye_on_grid(a, t0, dt, n).into_owned(), eye_on_grid(b, t0, dt, n).into_owned(), dt, t0))
+    pub(super) fn eye_pair<'a>(a: &'a EyeWave<EyeInput<'_>>, b: &'a EyeWave<EyeInput<'_>>) -> Option<EyePair<'a>> {
+        let (dt, t0, n) = eye_common_grid(a, b)?;
+        Some((eye_on_grid(a.view(), t0, dt, n), eye_on_grid(b.view(), t0, dt, n), dt, t0))
     }
 
     /// Called after replacing a generated reference, including a same-grid record.
@@ -189,8 +213,13 @@ impl Ui {
         }
         let sim_capture = self.session_is_sim && id == WaveId::Ref(self.m.sim_slot) && self.replay.sim_revision > 0;
         let reference_changed = fp.is_some() && fp != self.azr.eye_ref && !sim_capture;
-        let (v, clk_v, dt, t0) = if let Some(b) = clk_id {
-            let Some((v, clock, dt, t0)) = self.eye_pair(rec, id, b) else {
+        let Some(source) = self.eye_samples(rec, id) else {
+            self.azr.page.status = [missing_wave(id), "Switch the source on".into()];
+            return;
+        };
+        let clock = clk_id.and_then(|b| self.eye_samples(rec, b));
+        let (v, clk_v, dt, t0) = if clk_id.is_some() {
+            let Some((v, clock, dt, t0)) = clock.as_ref().and_then(|clock| Self::eye_pair(&source, clock)) else {
                 self.azr.eye = None;
                 self.azr.eye_res = None;
                 self.azr.page = Page::default();
@@ -200,11 +229,7 @@ impl Ui {
             };
             (v, Some(clock), dt, t0)
         } else {
-            let Some(s) = self.eye_samples(rec, id) else {
-                self.azr.page.status = [missing_wave(id), "Switch the source on".into()];
-                return;
-            };
-            (s.v.into_owned(), None, s.dt, s.t0)
+            (source.view().v, None, source.dt, source.t0)
         };
         let recov = clk_v.as_deref().unwrap_or(&v);
         let recov_id = clk_id.unwrap_or(id);
@@ -243,8 +268,12 @@ impl Ui {
             }
             self.azr.page = Page { vstep: self.azr.page.vstep, ..Page::default() };
         }
-        let (fold, data) =
-            if clk_id.is_some() { Self::eye_strobe_fold(&v, dt, &clk, range) } else { (clk.clone(), v.clone()) };
+        let (fold, data) = if clk_id.is_some() {
+            let (fold, gated) = Self::eye_strobe_fold(&v, dt, &clk, range);
+            (fold, Cow::Owned(gated))
+        } else {
+            (clk.clone(), Cow::Borrowed(v.as_ref()))
+        };
         if sim_capture && self.azr.eye_sim_revision == Some((self.m.sim_slot, self.replay.sim_revision)) {
             let tie = eye::tie(&clk.edges, &clk);
             self.azr.eye_ref = fp;
@@ -425,14 +454,17 @@ impl Ui {
     fn eye_facts(&mut self, input: FactInput, t0: f64, rec: &Record) -> (Vec<Cell>, Vec<Cell>, Vec<Cell>) {
         let (wave, dt) = (input.wave, input.dt);
         let settings = FactSettings::from(&self.m);
-        let rail = self.m.eye_rail.and_then(|id| self.eye_samples(rec, id)).map(|s| eye_on_grid(s, t0, dt, wave.len()));
-        let companion = self.m.eye_b.and_then(|id| self.eye_pair(rec, self.m.eye_src, id));
+        let rail = self.m.eye_rail.and_then(|id| self.eye_samples(rec, id));
+        let rail = rail.as_ref().map(|s| eye_on_grid(s.view(), t0, dt, wave.len()));
+        let source = self.m.eye_b.and_then(|_| self.eye_samples(rec, self.m.eye_src));
+        let clock = self.m.eye_b.and_then(|id| self.eye_samples(rec, id));
+        let companion = source.as_ref().zip(clock.as_ref()).and_then(|(a, b)| Self::eye_pair(a, b));
         populate_eye_facts(
             &mut self.azr.page,
             settings,
             input,
             rail.as_ref().map(|v| (v.as_ref(), dt)),
-            companion.as_ref().map(|(a, b, dt, _)| (a.as_slice(), b.as_slice(), *dt)),
+            companion.as_ref().map(|(a, b, dt, _)| (a.as_ref(), b.as_ref(), *dt)),
         )
     }
 

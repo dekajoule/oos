@@ -527,7 +527,7 @@ impl Ui {
         }
         let Some(wave) = self.eye_samples(rec, self.m.eye_b.unwrap_or(self.m.eye_src)) else { return true };
         let Some(requested) = requested(self, wave.dt) else { return true };
-        match infer(&wave.v, wave.dt, requested, self.m.eye_b.is_some()) {
+        match infer(wave.v.as_ref(), wave.dt, requested, self.m.eye_b.is_some()) {
             Ok((mut summary, _)) => {
                 if self.m.eye_from_record {
                     // Noise changes the fitted mean slightly between captures;
@@ -775,8 +775,10 @@ mod performance_and_timing_tests {
         ui.select_workspace_source(WaveId::Ch(0));
         ui.m.eye_src = WaveId::Ch(0);
         let sampled = ui.eye_samples(ui.last[0].as_ref().unwrap(), WaveId::Ch(0)).unwrap();
-        assert_eq!((sampled.v.len(), sampled.dt), (NATIVE_POINTS, 5e-12));
+        assert_eq!((sampled.v.as_ref().len(), sampled.dt), (NATIVE_POINTS, 5e-12));
         assert!((sampled.t0 - (origin - 2e-12)).abs() < 1e-21);
+        assert_eq!(sampled.v.as_ref().as_ptr(), frame.ch[0].as_ptr());
+        let sampled_t0 = sampled.t0;
         let (worker, requests, results) = Worker::manual();
         ui.azr.eye_auto.worker = Some(worker);
         ui.eye_make();
@@ -786,8 +788,8 @@ mod performance_and_timing_tests {
         assert!(Arc::ptr_eq(owner, &frame));
         assert_eq!(*channel, 0);
         assert_eq!(owner.ch[1].len(), NATIVE_POINTS, "the owner also retains unselected channels");
-        assert_eq!(job.data.v.as_ref(), sampled.v.as_ref());
-        assert_eq!(job.data.t0, sampled.t0);
+        assert_eq!(job.data.v.as_ref(), frame.ch[0]);
+        assert_eq!(job.data.t0, sampled_t0);
         let key = ui.auto_eye_key();
         for pan in 0..20 {
             let screen = ui.last[0].as_mut().unwrap();
@@ -984,18 +986,49 @@ mod performance_and_timing_tests {
             let EyeSamples::Reference(owner) = &wave.v else { panic!("expected reference owner") };
             assert!(Arc::ptr_eq(owner, &ui.refs[slot].as_ref().unwrap().v));
         }
-        let (data, old_clock, dt, t0) = ui.eye_pair(&rec, ui.m.eye_src, ui.m.eye_b.unwrap()).unwrap();
+        let source = ui.eye_samples(&rec, ui.m.eye_src).unwrap();
+        let clock_input = ui.eye_samples(&rec, ui.m.eye_b.unwrap()).unwrap();
+        let (data, old_clock, dt, t0) = Ui::eye_pair(&source, &clock_input).unwrap();
         let n = data.len();
         assert_eq!(eye_common_grid(&job.data, clock), Some((dt, t0, n)));
-        assert_eq!(eye_on_grid(job.data.view(), t0, dt, n).as_ref(), data);
+        assert_eq!(eye_on_grid(job.data.view(), t0, dt, n).as_ref(), data.as_ref());
         let aligned_clock = eye_on_grid(clock.view(), t0, dt, n);
-        assert_eq!(aligned_clock.as_ref(), old_clock);
+        assert_eq!(aligned_clock.as_ref(), old_clock.as_ref());
+        assert_eq!(old_clock.as_ptr(), ui.refs[0].as_ref().unwrap().v.as_ptr());
         assert_eq!(aligned_clock.as_ptr(), clock.v.as_ref().as_ptr(), "a matching grid borrows the clock");
         let old_rail = ui.eye_samples(&rec, ui.m.eye_rail.unwrap()).unwrap();
-        let old_rail = eye_on_grid(old_rail, t0, dt, n);
+        let old_rail = eye_on_grid(old_rail.view(), t0, dt, n);
         let aligned_rail = eye_on_grid(rail.view(), t0, dt, n);
         assert!(aligned_rail.iter().any(|v| v.is_finite()) && aligned_rail[n - 1].is_nan());
         assert!(aligned_rail.iter().zip(old_rail.iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn synchronous_eye_borrows_reference_and_processed_inputs() {
+        let (mut ui, requests, _) = controlled(1);
+        let mut rec = Ui::blank_record();
+        rec.dt = 1e-12;
+        rec.ch[0] = (0..4000).map(|i| if i / 50 % 2 == 0 { -1.0 } else { 1.0 }).collect();
+        ui.refs[0] = Some(reference(rec.ch[0].clone(), rec.dt, rec.t0));
+        ui.m.ch[0].on = true;
+        ui.m.view = AView::Eye;
+        ui.m.eye_src = WaveId::Ref(0);
+        ui.m.eye_b = Some(WaveId::Ch(0));
+        ui.last[0] = Some(rec.clone());
+        let source = ui.eye_samples(&rec, WaveId::Ref(0)).unwrap();
+        let clock = ui.eye_samples(&rec, WaveId::Ch(0)).unwrap();
+        let (data, clock, _, _) = Ui::eye_pair(&source, &clock).unwrap();
+        assert_eq!(data.as_ptr(), ui.refs[0].as_ref().unwrap().v.as_ptr());
+        assert_eq!(clock.as_ptr(), rec.ch[0].as_ptr());
+        assert_eq!(data.as_ref(), clock.as_ref());
+        ui.azr.eye_auto.enabled = true;
+        ui.m.eye_from_record = true;
+        ui.eye_update(&rec);
+        assert!(ui.azr.eye_auto.summary.is_some());
+        assert!(ui.azr.eye_res.is_some());
+        assert!(requests.try_recv().is_err());
+        assert_eq!(ui.azr.eye_auto.submitted, 0);
+        assert!(ui.eye_samples(&Ui::blank_record(), WaveId::Ch(0)).is_none());
     }
 
     #[test]
@@ -1014,17 +1047,20 @@ mod performance_and_timing_tests {
         ui.m.deskew_ref[2] = 5e-9;
         assert_ne!(ui.auto_eye_key(), clock_changed);
         let blank = Ui::blank_record();
-        let (data, clock, dt, t0) = ui.eye_pair(&blank, WaveId::Ref(0), WaveId::Ref(1)).unwrap();
+        let source = ui.eye_samples(&blank, WaveId::Ref(0)).unwrap();
+        let clock_input = ui.eye_samples(&blank, WaveId::Ref(1)).unwrap();
+        let (data, clock, dt, t0) = Ui::eye_pair(&source, &clock_input).unwrap();
         assert!((t0 - 11e-9).abs() < 1e-22 && (dt - 1e-9).abs() < 1e-22);
         assert_eq!(data.len(), 49);
         assert_eq!(clock.len(), 49);
         assert!((data[0] - 1.0).abs() < 1e-5 && (clock[0] - 100.0).abs() < 1e-5);
         assert!((data[48] - 49.0).abs() < 1e-5 && (clock[48] - 124.0).abs() < 1e-5);
         let rail = ui.eye_samples(&blank, WaveId::Ref(2)).unwrap();
-        let aligned = eye_on_grid(rail, t0, dt, data.len());
+        let aligned = eye_on_grid(rail.view(), t0, dt, data.len());
+        assert!(matches!(aligned, Cow::Owned(_)));
         assert!((aligned[0] - 6.0).abs() < 1e-5 && aligned[48].is_nan());
         assert_eq!(ui.refs[1].as_ref().unwrap().t0, 14e-9, "native metadata is immutable");
         ui.m.deskew_ref[1] = 1000e-9;
-        assert!(ui.eye_pair(&blank, WaveId::Ref(0), WaveId::Ref(1)).is_none());
+        assert!(Ui::eye_pair(&source, &ui.eye_samples(&blank, WaveId::Ref(1)).unwrap()).is_none());
     }
 }
