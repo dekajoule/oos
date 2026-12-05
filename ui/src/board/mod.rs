@@ -275,10 +275,11 @@ pub struct Frame {
     /// stays the read's own (raw data, caches). None on every other frame. Accounting goes by this number when known,
     /// by `seq` otherwise (draw-pipeline plan, step 2a)
     pub origin: Option<u64>,
-    /// the deposit workers draw this record inside its batch (ADR 0098: the newest drawing joins its batch): set once
-    /// by the board's producer after its filters, only for a record the workers admit (`pipe::Workers::admits_newest`),
-    /// and never changed after; the screen hands this copy to the other readers without drawing or crediting it again.
-    /// False on every other frame (scan, roll, decoded, test fixtures)
+    /// the deposit workers draw this record inside its batch (ADR 0098: the newest drawing joins its batch): set by the
+    /// board's producer from its one admission before it feeds the batch (`pipe::Workers::admits_newest`), whose view
+    /// generation goes with the batch (`pipe::Feed::newest`), and never changed after; the screen hands this copy to
+    /// the other readers without drawing or crediting it again. False on every other frame (scan, roll, decoded, test
+    /// fixtures)
     pub drawn: bool,
 }
 

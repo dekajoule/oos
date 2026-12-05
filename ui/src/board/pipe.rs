@@ -208,6 +208,9 @@ pub struct Feed {
     pub stamp: u64,
     /// the number (`Frame::seq`) of frame 0 of the batch
     pub seq0: u64,
+    /// the frame of `raw` that is the batch's newest record, and the view generation that admitted it to be drawn
+    /// inside the batch (`Workers::admits_newest`); None where none did
+    pub newest: Option<(usize, u64)>,
     pub decode: DecodeInto,
     pub codes: Option<CodesInto>,
     /// the board's read-out buffers in all (its policy): the workers' ledger charges no more of them
@@ -223,12 +226,13 @@ pub struct Helper(pub Option<Box<dyn Any + Send>>);
 pub trait Workers: Sync {
     /// They take batches: the UI published a view the fast path applies to.
     fn accepting(&self) -> bool;
-    /// Their current view admits the newest record `f` of a batch they took to be drawn inside that batch (ADR 0098;
-    /// draw-pipeline plan, step 2a): the producer marks such a record `Frame::drawn`, once, after its filters. Without
-    /// a view of their own, never.
-    fn admits_newest(&self, f: &Frame) -> bool {
+    /// The generation of their current view when it admits the newest record `f` of a batch to be drawn inside that
+    /// batch (ADR 0098; draw-pipeline plan, step 2a), None when it does not. The producer asks once, after its filters
+    /// and before it feeds the batch, and that one answer marks the record `Frame::drawn` and goes with the batch
+    /// (`Feed::newest`): the workers draw the record under that generation only. Without a view of their own, None.
+    fn admits_newest(&self, f: &Frame) -> Option<u64> {
         let _ = f;
-        false
+        None
     }
     /// Frames they draw in about one picture, from 1 to `cap` (the batch's planned frames): what the next batch arms
     /// (ADR 0081). Without a measure of their own, `cap`.
@@ -373,11 +377,8 @@ mod cause_tests {
     // to be drawn inside its batch, so the producer would mark it drawn.
     #[test]
     fn workers_without_a_view_admit_no_newest_record() {
-        assert!(!Bare.admits_newest(&Frame::default()));
-        assert!(!Bare.admits_newest(&Frame {
-            seq: 3,
-            ch: [vec![0.0; 8], vec![], vec![], vec![]],
-            ..Default::default()
-        }));
+        assert_eq!(Bare.admits_newest(&Frame::default()), None);
+        let f = Frame { seq: 3, ch: [vec![0.0; 8], vec![], vec![], vec![]], ..Default::default() };
+        assert_eq!(Bare.admits_newest(&f), None);
     }
 }

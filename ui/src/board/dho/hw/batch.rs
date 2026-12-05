@@ -139,8 +139,7 @@ impl BatchRun {
         let pipe = crate::board::pipe::workers().filter(|x| after.is_none() && avail > 1 && x.accepting());
         // the raw newest frame stands for the newest compressed one (same record)
         let raw_frame = raw_frame.filter(|_| avail as u32 == count);
-        // the workers that took the batch, unless the raw read stands for its newest frame (`queue`)
-        let (mut fed, newest_raw) = (None, raw_frame.is_some());
+        let newest_raw = raw_frame.is_some();
         // frames left out by the acquisition's checks, and those the screen does not take (`queue` counts both)
         let mut left = Left::default();
         // frame 0 of a small batch: kept when its edge is at the trigger point (issue #220), so a batch
@@ -153,7 +152,7 @@ impl BatchRun {
             *seq_n += avail as u64;
             // the record of measurements: with the ADC-core correction, as on the path without batches
             let mc = lock(out).cores;
-            let newest = match raw_frame {
+            let mut newest = match raw_frame {
                 Some(f) => Frame { stamp, seq: *seq_n, ..f },
                 None => {
                     let last = &self.dma.data()[(avail - 1) * fb..avail * fb];
@@ -191,7 +190,7 @@ impl BatchRun {
                     if f1_fed {
                         frame1_left_out(frame1_left_out_unseen(avail, true));
                     }
-                    fed = (!newest_raw).then_some(pipe);
+                    let admitted = admit_newest(pipe, &mut newest, !newest_raw && !(avail == 2 && f1_off));
                     pipe.feed(crate::board::pipe::Feed {
                         raw: Box::new(full),
                         fb,
@@ -200,6 +199,7 @@ impl BatchRun {
                         stamp,
                         // the newest frame (avail - 1) has the number `seq_n`
                         seq0: *seq_n + 1 - avail as u64,
+                        newest: admitted.map(|g| (avail - 1, g)),
                         decode: Arc::new(move |c: &[u8], f: &mut Frame| decode_into(c, &bs, &ps, 0, f)),
                         codes: Some(codes),
                         pool: POOL,
@@ -245,7 +245,7 @@ impl BatchRun {
             self.single_done = Some(stamp);
             self.single_wait = Some((stamp, clock.now_us()));
         }
-        queue(out, frames, count, left, self.counters, fed);
+        queue(out, frames, count, left, self.counters);
     }
 
     /// One more read-out buffer while fewer than `POOL` are made (the bound the workers' ledger is given with each
@@ -556,20 +556,19 @@ impl Left {
     }
 }
 
+/// The newest record `f` of a batch for `pipe`, drawn inside that batch (ADR 0098) where `offered` (no filter left it
+/// out, no raw read stands for it) and their view admits it: asked once, before they have the batch, and that one answer marks it (`Frame::drawn`) and goes with the
+/// batch (`Feed::newest`), so the mark names the view generation the workers draw it under.
+fn admit_newest(pipe: &dyn crate::board::pipe::Workers, f: &mut Frame, offered: bool) -> Option<u64> {
+    let gen = offered.then(|| pipe.admits_newest(f)).flatten();
+    f.drawn = gen.is_some();
+    gen
+}
+
 /// The frames of a batch to the queue of the UI: the pipeline's counters `c` take the frames left out (`left`), those
 /// of settings the screen has left, and the oldest of a full queue, each under its cause; the newest frame stays
-/// whatever its size. `fed`: the workers that took the batch; its newest frame, when they admit it
-/// (`Workers::admits_newest`) and no filter left it out, is marked `Frame::drawn` here, once; no other frame is.
-fn queue(
-    out: &crate::board::HwShared,
-    frames: Vec<Frame>,
-    count: u32,
-    left: Left,
-    c: &crate::board::pipe::Counters,
-    fed: Option<&dyn crate::board::pipe::Workers>,
-) {
-    // asked before the lock the screen waits on: a batch the workers took brings no frame but its newest (`take`)
-    let admitted = fed.zip(frames.last()).is_some_and(|(w, f)| frames.len() == 1 && w.admits_newest(f));
+/// whatever its size.
+fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, left: Left, c: &crate::board::pipe::Counters) {
     let mut g = lock(out);
     // the pipeline's counters take every frame read that is neither queued nor lent to the workers:
     // the ones left out above, the ones the screen does not take, the oldest of a full queue
@@ -582,11 +581,8 @@ fn queue(
     // they count as dropped for an obsolete view, as the workers count theirs
     let stamp = g.stamp;
     let read = frames.len();
-    let mut fresh: Vec<Frame> = frames.into_iter().filter(|f| f.stamp == stamp).collect();
+    let fresh: Vec<Frame> = frames.into_iter().filter(|f| f.stamp == stamp).collect();
     let stale = (read - fresh.len()) as u64;
-    if let Some(f) = fresh.last_mut().filter(|_| admitted) {
-        f.drawn = true;
-    }
     g.dropped += stale;
     c.exclude(Cause::ObsoleteView, stale);
     g.queue.extend(fresh);
@@ -663,16 +659,16 @@ mod queue_tests {
         let c = Counters::default();
         c.acquire(6 + QUEUE_MAX as u64 + 2);
         let frames = |n: usize| (0..n).map(|_| Frame::default()).collect::<Vec<_>>();
-        queue(&out, frames(3), 6, Left { not_taken: 2, filtered: 1 }, &c, None);
+        queue(&out, frames(3), 6, Left { not_taken: 2, filtered: 1 }, &c);
         assert_eq!(c.by_cause(), ([0, 2, 1, 0, 0, 0], 3));
-        queue(&out, frames(QUEUE_MAX), QUEUE_MAX as u32, Left::default(), &c, None);
+        queue(&out, frames(QUEUE_MAX), QUEUE_MAX as u32, Left::default(), &c);
         // 3 + 256 queued, 256 kept: the 3 oldest made room
         assert_eq!(lock(&out).queue.len(), QUEUE_MAX);
         assert_eq!(c.by_cause(), ([0, 2, 1, 3, 0, 0], 6));
         assert_eq!((c.read().2, lock(&out).dropped), (6, 6));
         // frames of settings the screen has left are not queued, and count as dropped for an obsolete view
         lock(&out).stamp = 1;
-        queue(&out, frames(2), 2, Left::default(), &c, None);
+        queue(&out, frames(2), 2, Left::default(), &c);
         assert_eq!(c.by_cause(), ([0, 2, 1, 3, 2, 0], 8));
         let g = lock(&out);
         assert_eq!((c.read().2, g.dropped, g.queue.len()), (8, 8, QUEUE_MAX));
@@ -685,56 +681,5 @@ mod queue_tests {
         assert_eq!(Left::split(3, 3, 0), Left::default());
         // the order of the causes is the answer's (`Cause::ALL`)
         assert_eq!(Cause::ALL[1..4], [Cause::NotTaken, Cause::Filtered, Cause::QueueFull]);
-    }
-
-    /// Workers whose view admits a newest record or not, counting how often they are asked.
-    struct Admit(bool, std::sync::atomic::AtomicUsize);
-
-    impl crate::board::pipe::Workers for Admit {
-        fn accepting(&self) -> bool {
-            true
-        }
-        fn admits_newest(&self, _: &Frame) -> bool {
-            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.0
-        }
-        fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
-            None
-        }
-        fn feed(&self, _: crate::board::pipe::Feed) {}
-        fn help(&self, _: &mut crate::board::pipe::Helper) -> bool {
-            false
-        }
-        fn help_done(&self, _: &mut crate::board::pipe::Helper) {}
-    }
-
-    // Break it catches (draw-pipeline plan, step 2a): a record marked drawn that the workers did not take or admit, one
-    // a filter left out, a frame already queued marked again, or the workers asked more than once for a record.
-    #[test]
-    fn only_the_admitted_newest_of_a_fed_batch_is_marked_drawn_once() {
-        let out: crate::board::HwShared = Default::default();
-        let c = Counters::default();
-        let (yes, no) = (Admit(true, Default::default()), Admit(false, Default::default()));
-        let asked = |w: &Admit| w.1.load(std::sync::atomic::Ordering::Relaxed);
-        let one = |seq| vec![Frame { seq, ..Default::default() }];
-        let drawn = || lock(&out).queue.iter().map(|f| (f.seq, f.drawn)).collect::<Vec<_>>();
-        c.acquire(9);
-        // no workers took the batch: decoded on the thread, never marked
-        queue(&out, (1..=3).map(|seq| Frame { seq, ..Default::default() }).collect(), 3, Left::default(), &c, None);
-        // workers that took it and do not admit it
-        queue(&out, one(4), 2, Left::default(), &c, Some(&no));
-        assert_eq!(drawn(), [(1, false), (2, false), (3, false), (4, false)]);
-        // the admitted newest, asked once; the frames before it stay as they were
-        queue(&out, one(5), 2, Left::default(), &c, Some(&yes));
-        assert_eq!(drawn(), [(1, false), (2, false), (3, false), (4, false), (5, true)]);
-        assert_eq!((asked(&yes), asked(&no)), (1, 1));
-        // a newest of settings the screen has left: admitted, and left out, unmarked
-        lock(&out).stamp = 1;
-        queue(&out, one(6), 2, Left::default(), &c, Some(&yes));
-        assert_eq!((drawn().len(), asked(&yes)), (5, 2));
-        // a batch whose newest a filter took (two frames, frame 1 off the trigger): nothing to ask or mark
-        queue(&out, Vec::new(), 2, Left { not_taken: 0, filtered: 1 }, &c, Some(&yes));
-        assert_eq!((drawn().len(), asked(&yes)), (5, 2));
-        assert!(lock(&out).frame.drawn, "the record for the screen is the marked newest");
     }
 }
