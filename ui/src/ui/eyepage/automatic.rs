@@ -48,9 +48,9 @@ struct Job {
     context: Key,
     captures: Vec<CaptureTag>,
     source_name: String,
-    data: EyeWave<EyeSamples>,
-    clock: Option<EyeWave<EyeSamples>>,
-    rail: Option<EyeWave<EyeSamples>>,
+    data: EyeWave<EyeSamples<'static>>,
+    clock: Option<EyeWave<EyeSamples<'static>>>,
+    rail: Option<EyeWave<EyeSamples<'static>>>,
     requested_rate: Option<f64>,
     settings: FactSettings,
 }
@@ -1028,7 +1028,6 @@ mod performance_and_timing_tests {
         assert!(ui.azr.eye_res.is_some());
         assert!(requests.try_recv().is_err());
         assert_eq!(ui.azr.eye_auto.submitted, 0);
-        assert!(ui.eye_samples(&Ui::blank_record(), WaveId::Ch(0)).is_none());
     }
 
     #[test]

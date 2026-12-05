@@ -11,27 +11,6 @@ use super::*;
 type EyeKey = (u8, usize, u8, usize, u32, u32, u64, i32, i32);
 type EyePair<'a> = (Cow<'a, [f32]>, Cow<'a, [f32]>, f64, f64);
 
-/// Synchronous input retains a reference owner only when it must outlive a UI borrow.
-pub(super) enum EyeInput<'a> {
-    Record(&'a [f32]),
-    Reference(Arc<Vec<f32>>),
-}
-
-impl AsRef<[f32]> for EyeInput<'_> {
-    fn as_ref(&self) -> &[f32] {
-        match self {
-            Self::Record(v) => v,
-            Self::Reference(v) => v,
-        }
-    }
-}
-
-impl EyeWave<EyeInput<'_>> {
-    pub(super) fn view(&self) -> EyeWave<Cow<'_, [f32]>> {
-        EyeWave { v: Cow::Borrowed(self.v.as_ref()), dt: self.dt, t0: self.t0 }
-    }
-}
-
 impl Ui {
     /// Generated and imported references are immutable records. Eye analysis reads
     /// the whole record even when ordinary measurements follow the zoom window.
@@ -40,42 +19,35 @@ impl Ui {
         (r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0).then_some(r)
     }
 
-    pub(super) fn eye_samples<'a>(&self, rec: &'a Record, id: WaveId) -> Option<EyeWave<EyeInput<'a>>> {
-        match id {
-            WaveId::Ref(i) => {
-                let r = self.eye_reference(i)?;
-                Some(EyeWave {
-                    v: EyeInput::Reference(Arc::clone(&r.v)),
-                    t0: self.source_time_origin(id, r.t0),
-                    dt: r.dt,
-                })
-            }
-            WaveId::Ch(c) => {
-                let (values, dt, t0) = self.eye_channel_samples(rec, c)?;
-                Some(EyeWave { v: EyeInput::Record(values), dt, t0 })
-            }
-        }
-    }
-
-    pub(super) fn eye_snapshot(&self, rec: &Record, id: WaveId) -> Option<EyeWave<EyeSamples>> {
+    pub(super) fn eye_samples<'a>(&self, rec: &'a Record, id: WaveId) -> Option<EyeWave<EyeSamples<'a>>> {
         match id {
             WaveId::Ref(i) => {
                 let r = self.eye_reference(i)?;
                 Some(EyeWave {
                     v: EyeSamples::Reference(Arc::clone(&r.v)),
-                    dt: r.dt,
                     t0: self.source_time_origin(id, r.t0),
+                    dt: r.dt,
                 })
             }
             WaveId::Ch(c) => {
                 let (values, dt, t0) = self.eye_channel_samples(rec, c)?;
                 let v = match &rec.raw {
                     Some(raw) => EyeSamples::Native { frame: Arc::clone(&raw.frame), channel: c },
-                    None => EyeSamples::Processed(values.to_vec()),
+                    None => EyeSamples::Processed(Cow::Borrowed(values)),
                 };
                 Some(EyeWave { v, dt, t0 })
             }
         }
+    }
+
+    pub(super) fn eye_snapshot(&self, rec: &Record, id: WaveId) -> Option<EyeWave<EyeSamples<'static>>> {
+        let EyeWave { v, dt, t0 } = self.eye_samples(rec, id)?;
+        let v = match v {
+            EyeSamples::Reference(owner) => EyeSamples::Reference(owner),
+            EyeSamples::Native { frame, channel } => EyeSamples::Native { frame, channel },
+            EyeSamples::Processed(values) => EyeSamples::Processed(Cow::Owned(values.into_owned())),
+        };
+        Some(EyeWave { v, dt, t0 })
     }
 
     /// Eye timing always uses the entire retained native acquisition, never the
@@ -120,7 +92,7 @@ impl Ui {
     }
 
     /// Data and clock share the finest native grid within their physical overlap.
-    pub(super) fn eye_pair<'a>(a: &'a EyeWave<EyeInput<'_>>, b: &'a EyeWave<EyeInput<'_>>) -> Option<EyePair<'a>> {
+    pub(super) fn eye_pair<'a>(a: &'a EyeWave<EyeSamples<'_>>, b: &'a EyeWave<EyeSamples<'_>>) -> Option<EyePair<'a>> {
         let (dt, t0, n) = eye_common_grid(a, b)?;
         Some((eye_on_grid(a.view(), t0, dt, n), eye_on_grid(b.view(), t0, dt, n), dt, t0))
     }
