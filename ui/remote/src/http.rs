@@ -636,8 +636,9 @@ impl<U: Send + 'static> Http<U> {
                 true => (OK, "text/plain", b"ok".to_vec()),
                 false => refused(),
             },
-            // routes the program answers on the connection itself (`Site::take`): noVNC's script and its WebSocket
-            "/novnc.js" | "/websockify" => {
+            // routes the program answers on the connection itself (`Site::take`): the VNC page, noVNC's script and its
+            // WebSocket
+            "/vnc" | "/novnc.js" | "/websockify" if !post => {
                 if site.take(route, &text, req_body, s) {
                     self.pending.remove(i);
                     return false;

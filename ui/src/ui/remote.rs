@@ -536,6 +536,8 @@ mod tests {
     #[test]
     fn switches_stand_next_to_what_they_open() {
         let mut u = crate::ui::testkit::demo_ui();
+        assert!(!u.sys.remote_vnc, "VNC is off until the owner switches it on");
+        assert_eq!(u.remote_value(Item::RemVncInfo).as_deref(), Some("off"));
         u.open_menu(MenuId::Remote);
         let d = u.dlg_layout().unwrap();
         // two columns of eight: each switch has its address, port, settings or name on the same row, the address list

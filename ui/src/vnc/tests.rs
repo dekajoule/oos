@@ -6,6 +6,19 @@
 use super::*;
 use std::io::Read;
 
+/// `Instant::now()` that long ago; a machine started less than that long ago has no such instant, and the test that
+/// asks is skipped there.
+fn ago(d: Duration) -> Option<Instant> {
+    Instant::now().checked_sub(d)
+}
+
+/// A server with Remote services > VNC on, without opening the port.
+fn on() -> Vnc {
+    let vnc = Vnc::new();
+    vnc.sh.lock().on = true;
+    vnc
+}
+
 fn frame(w: usize, h: usize, fill: u32) -> Frame {
     Frame { w, h, px: vec![fill; w * h], seq: 1 }
 }
@@ -508,7 +521,7 @@ fn read_msg(c: &mut TcpStream) -> Vec<u8> {
 fn a_desktop_viewer_on_the_port() {
     let vnc = Vnc::new();
     let cv = Canvas::new(64, 32);
-    vnc.serve(Some(0));
+    vnc.serve(Some(0), &crate::netacl::Shared::default());
     let port = vnc.port().expect("the port is open");
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -551,7 +564,7 @@ fn a_desktop_viewer_on_the_port() {
     assert_eq!(cmds, ["context 10 12"]);
     assert!(crate::cmd::remote_ok(&cmds[0]));
     // Remote services > VNC off: the port closes and its viewer ends
-    vnc.serve(None);
+    vnc.serve(None, &crate::netacl::Shared::default());
     assert!(vnc.port().is_none());
     until("the viewer goes", &mut || vnc.viewers() == 0);
 }
@@ -564,7 +577,7 @@ fn a_viewer_from_request_to_goodbye() {
     let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let (s, _) = l.accept().unwrap();
-    let vnc = Vnc::new();
+    let vnc = on();
     let mut cv = Canvas::new(96, 64);
     cv.px.fill(0x202020);
     vnc.tick(&cv);
@@ -643,7 +656,7 @@ fn a_viewer_from_request_to_goodbye() {
 #[test]
 fn no_more_than_the_viewers_allowed_and_close_ends_them() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let vnc = Vnc::new();
+    let vnc = on();
     let mut clients = Vec::new();
     for i in 0..=MAX_VIEWERS {
         let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -680,7 +693,8 @@ fn a_ping_leaves_the_open_request_of_a_desktop_viewer_alone() {
     let (mut s, mut c) = pair(false, true);
     s.rfb.requested = true;
     s.rfb.continuous = true;
-    s.last_ping = Instant::now() - PING - Duration::from_secs(1);
+    let Some(due) = ago(PING + Duration::from_secs(1)) else { return };
+    s.last_ping = due;
     s.ping().unwrap();
     assert!(s.rfb.requested && s.rfb.continuous, "the request stays open");
     assert!(nothing_to_read(&mut c), "nothing is sent to a desktop viewer");
@@ -689,7 +703,7 @@ fn a_ping_leaves_the_open_request_of_a_desktop_viewer_alone() {
     w.ping().unwrap();
     assert!(nothing_to_read(&mut cw));
     // the web page gets a ping frame when one is due
-    w.last_ping = Instant::now() - PING - Duration::from_secs(1);
+    w.last_ping = due;
     w.ping().unwrap();
     let mut f = [0u8; 2];
     cw.read_exact(&mut f).unwrap();
@@ -698,15 +712,114 @@ fn a_ping_leaves_the_open_request_of_a_desktop_viewer_alone() {
 
 #[test]
 fn only_a_connection_without_probes_is_given_up_for_its_silence() {
+    let (Some(long_ago), Some(two_minutes)) = (ago(SILENT + Duration::from_secs(1)), ago(Duration::from_secs(120)))
+    else {
+        return;
+    };
     let (mut kept, _c1) = pair(false, true);
     let (mut bare, _c2) = pair(false, false);
+    (kept.rfb.stage, bare.rfb.stage) = (Stage::Run, Stage::Run);
     assert!(!kept.gone() && !bare.gone());
-    let long_ago = Instant::now() - SILENT - Duration::from_secs(1);
     (kept.last_rx, bare.last_rx) = (long_ago, long_ago);
     assert!(!kept.gone(), "a quiet viewer on a probed connection stays");
     assert!(bare.gone());
-    bare.last_rx = Instant::now() - Duration::from_secs(120);
+    bare.last_rx = two_minutes;
     assert!(!bare.gone(), "two minutes of a still screen are no reason");
+}
+
+/// A connection that does not finish the handshake in time goes, so silent connections cannot hold every place; one
+/// that has finished it stays however old it is.
+#[test]
+fn a_connection_has_its_time_for_the_handshake() {
+    let Some(late) = ago(HANDSHAKE + Duration::from_secs(1)) else { return };
+    let (mut s, _c) = pair(false, true);
+    assert!(!s.gone(), "a new connection has its time");
+    s.born = late;
+    s.last_rx = Instant::now();
+    assert!(s.gone(), "the handshake took too long");
+    s.rfb.stage = Stage::Run;
+    assert!(!s.gone(), "a viewer that has finished it stays");
+}
+
+/// The web page answers the pings: one that sends nothing, not even a pong, for `PINGS` of them and one more goes,
+/// although its connection has probes; a desktop viewer, which is not pinged, does not.
+#[test]
+fn the_web_page_answers_the_pings_or_goes() {
+    let (Some(quiet), Some(recent)) = (ago(PING * (PINGS + 1) + Duration::from_secs(1)), ago(PING * PINGS)) else {
+        return;
+    };
+    let (mut w, _cw) = pair(true, true);
+    let (mut d, _cd) = pair(false, true);
+    (w.rfb.stage, d.rfb.stage) = (Stage::Run, Stage::Run);
+    w.last_rx = recent;
+    assert!(!w.gone(), "a pong in time");
+    (w.last_rx, d.last_rx) = (quiet, quiet);
+    assert!(w.gone(), "no pong");
+    assert!(!d.gone(), "a desktop viewer is not pinged");
+}
+
+/// `net.allow` changed and leaves the viewer out: it goes; a change that keeps it does not end it.
+#[test]
+fn a_viewer_net_allow_leaves_out_goes() {
+    let (mut s, _c) = pair(false, true);
+    s.rfb.stage = Stage::Run;
+    s.acl.set(crate::netacl::Acl::parse("192.0.2.0/24").0);
+    assert!(!s.gone(), "loopback is always allowed");
+    s.acl.peers_as(Some("198.51.100.7".parse().unwrap()));
+    s.acl.set(crate::netacl::Acl::parse("192.0.2.0/24").0);
+    assert!(s.gone(), "left out after the change");
+}
+
+/// While Remote services > VNC is off no viewer is taken; switching it off ends the viewers of the page as well.
+#[test]
+fn off_takes_no_viewer_and_ends_those_there_are() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let vnc = Vnc::new();
+    let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, _) = l.accept().unwrap();
+    assert!(!vnc.on() && !vnc.adopt(s, "k", false, &[], (96, 64)), "off");
+    let acl = crate::netacl::Shared::default();
+    vnc.serve(Some(0), &acl);
+    assert!(vnc.on());
+    let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, _) = l.accept().unwrap();
+    assert!(vnc.adopt(s, "k", false, &[], (96, 64)));
+    vnc.serve(None, &acl);
+    assert!(!vnc.on() && vnc.port().is_none());
+    let t = Instant::now();
+    while vnc.viewers() > 0 {
+        assert!(t.elapsed() < Duration::from_secs(10), "the page's viewer stays");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// No screen is handed over while a viewer is still encoding the one it took: that would allocate and fill a buffer
+/// (or read one back from the GPU) for a screen replaced before anybody takes it. Once it is done and has let go of
+/// the screen, that buffer is the next screen's, without a new allocation.
+#[test]
+fn a_screen_waits_for_the_viewer_to_finish() {
+    let vnc = on();
+    let mut cv = Canvas::new(16, 8);
+    {
+        let mut st = vnc.sh.lock();
+        st.viewers = 1;
+        st.active = Some(Instant::now() + ACTIVE);
+    }
+    assert!(vnc.picture_wanted(), "the first screen");
+    vnc.hand_over(&mut cv, true, false);
+    let held = vnc.sh.lock().frame.clone().unwrap();
+    {
+        let mut st = vnc.sh.lock();
+        (st.taken, st.busy) = (true, 1);
+    }
+    std::thread::sleep(MIN_GAP);
+    assert!(!vnc.picture_wanted(), "the viewer is still encoding the newest screen");
+    let buf = held.px.as_ptr();
+    drop(held);
+    vnc.sh.lock().busy = 0;
+    assert!(vnc.picture_wanted(), "done");
+    vnc.hand_over(&mut cv, true, false);
+    assert_eq!(cv.px.as_ptr(), buf, "the canvas got the screen's buffer back, nothing new was allocated");
 }
 
 #[test]
@@ -743,7 +856,7 @@ fn a_refused_viewer_is_told_why() {
 
 #[test]
 fn a_viewer_beyond_the_limit_on_the_port_is_refused_not_dropped() {
-    let vnc = Vnc::new();
+    let vnc = on();
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let addr = l.local_addr().unwrap();

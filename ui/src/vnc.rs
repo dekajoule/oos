@@ -7,7 +7,9 @@
 //! What a viewer costs the scope:
 //!   - one thread (`web-vnc`), on the slower cores at nice 10 (`system::viewer_priority`): the comparison and the
 //!     encoding never run in the frame loop, which only hands a screen over, at most 50 times a second and only while a
-//!     viewer has asked within the last half second, so the next screen is there when its next request is;
+//!     viewer has asked within the last half second and no viewer is still encoding the last one, so the next screen
+//!     is there when its next request is, and none is handed over (a buffer allocated, or read back from the GPU) only
+//!     to be replaced before anybody takes it; after the first three screens no buffer is allocated;
 //!   - three screens of memory for the first viewer (the newest, the one the viewer has, a spare: 2.4 MB each at
 //!     1024x600) and one more for the second; all of it is given back when the last viewer leaves;
 //!   - only the tiles that changed are sent: as PNG (`store::png`, the encoder of the live picture) or one colour for
@@ -23,13 +25,17 @@
 //! a keyboard on the scope (`keysym`, `ui/pointer.rs`). The right button is the
 //! touch-hold context menu (`context`).
 //!
-//! Desktop viewers connect to a port of its own (`PORT`; Remote services > VNC, off by default): the same protocol
-//! without the WebSocket around it. A viewer beyond `MAX_VIEWERS` is told so in the protocol (`refuse`), not just
-//! closed.
+//! Desktop viewers connect to a port of its own (`PORT`): the same protocol without the WebSocket around it. All of it,
+//! the page, its WebSocket and the port, is there only while Remote services > VNC is on (off by default, `serve`);
+//! switching it off ends every viewer. A viewer connects only from an address `net.allow` permits (`netacl`), and one
+//! the list leaves out after a change is closed. A viewer beyond `MAX_VIEWERS` is told so in the protocol (`refuse`),
+//! not just closed.
 //!
 //! An open request stays open until the screen changes, however long that takes: nothing is sent to a desktop viewer
 //! to see whether it is there (an update of nothing would end its request). A viewer that is gone is seen by the TCP
-//! connection (`net::keep_alive`), by a ping for the web page, and by a long silence only where there are no probes.
+//! connection (`net::keep_alive`), by pings the web page leaves unanswered (`PINGS`), and by a long silence only where
+//! there are no probes. A connection that has not finished the handshake within `HANDSHAKE` is closed, so connections
+//! that send nothing do not hold the places of viewers.
 
 use crate::gfx::Canvas;
 use std::io::{Read, Write};
@@ -60,9 +66,13 @@ const WAIT: Duration = Duration::from_millis(10);
 const WAIT_ACTIVE: Duration = Duration::from_millis(3);
 /// The web page is pinged this often (a desktop viewer is not: the protocol has no ping).
 const PING: Duration = Duration::from_secs(20);
-/// A viewer that sent nothing for this long is gone, but only when its connection has no keep-alive probes (`Session::kept`):
-/// a still screen is a viewer that says nothing.
+/// The web page is gone when it sent nothing, not even a pong, for this many pings and one more.
+const PINGS: u32 = 3;
+/// A viewer that sent nothing for this long is gone, but only when its connection has no keep-alive probes
+/// (`Session::kept`): a still screen is a viewer that says nothing.
 const SILENT: Duration = Duration::from_secs(600);
+/// The time a connection has from its start to the end of the handshake (version, security, init).
+const HANDSHAKE: Duration = Duration::from_secs(10);
 /// What a viewer refused for `MAX_VIEWERS` is given to read its reason, and the refusals under way at once.
 const REFUSE_WAIT: Duration = Duration::from_secs(2);
 const MAX_REFUSALS: usize = 4;
@@ -102,6 +112,8 @@ struct State {
     active: Option<Instant>,
     /// a viewer has taken the newest screen (`Session::run`); until one has, the next is not made (`STALE`)
     taken: bool,
+    /// viewers that took a screen and are still comparing, encoding and sending it (`Session::update`)
+    busy: usize,
     /// screens in a row that were the same as the one before (the wait grows to `STILL`)
     still: u32,
     frame: Option<Arc<Frame>>,
@@ -117,9 +129,13 @@ struct State {
     cmds: Vec<String>,
     /// raised to end the viewers of before: [those of the port, those of the web page] (`Session::ws`)
     epoch: [u64; 2],
+    /// Remote services > VNC is on: the page and its WebSocket are served, the port is open (`serve`)
+    on: bool,
     /// the port for desktop viewers while Remote services > VNC is on, and when opening it was last tried
     listener: Option<TcpListener>,
     tried: Option<Instant>,
+    /// who may connect: `net.allow` (`netacl`), the list the other servers check
+    acl: crate::netacl::Shared,
 }
 
 struct Shared {
@@ -146,10 +162,30 @@ impl Vnc {
     fn wanted(st: &State, now: Instant) -> bool {
         st.viewers > 0
             && st.active.is_some_and(|t| now < t)
+            && Self::free(st)
             && st.at.is_none_or(|t| {
                 let age = now.saturating_duration_since(t);
                 age >= st.gap && (st.taken || age >= STALE)
             })
+    }
+
+    /// No viewer is still encoding the screen it took: before, a screen handed over would allocate and fill a buffer,
+    /// or on the GPU read one back, only to be replaced before anybody takes it. Once the viewer has sent its update,
+    /// the screen it had before is the spare (`Session::update`).
+    fn free(st: &State) -> bool {
+        st.busy == 0
+    }
+
+    /// A buffer for the next screen: the spare, else the newest screen when no viewer holds it (a viewer takes one only
+    /// under the lock, so the count cannot grow behind this look), else an empty one to be allocated (the first three
+    /// screens: the newest, the one a viewer compares with, the spare).
+    fn buffer(st: &mut State) -> Vec<u32> {
+        if st.spare.capacity() == 0 {
+            if let Some(Ok(f)) = st.frame.take().map(Arc::try_unwrap) {
+                return f.px;
+            }
+        }
+        std::mem::take(&mut st.spare)
     }
 
     fn give(st: &mut State, w: usize, h: usize, px: Vec<u32>, now: Instant) {
@@ -167,7 +203,7 @@ impl Vnc {
     }
 
     fn copy(&self, st: &mut State, cv: &Canvas, now: Instant) {
-        let mut px = std::mem::take(&mut st.spare);
+        let mut px = Self::buffer(st);
         px.clear();
         px.extend_from_slice(&cv.px);
         Self::give(st, cv.w as usize, cv.h as usize, px, now);
@@ -184,14 +220,11 @@ impl Vnc {
         }
         let mut new = Vec::new();
         if let Some(l) = &st.listener {
-            while let Ok((s, _)) = l.accept() {
-                new.push(s);
-            }
+            crate::net::accept_from(l, &st.acl, |s| new.push(s));
         }
         drop(st);
         for s in new {
             // the server speaks first: nothing is read here
-            let _ = s.set_nonblocking(false);
             if let Err(Some(s)) = self.start_or_back(s, None, &[], (cv.w as usize, cv.h as usize)) {
                 refuse_in_background(s);
             }
@@ -207,7 +240,7 @@ impl Vnc {
         if !whole || taken || !Self::wanted(&st, now) {
             return;
         }
-        let mut px = std::mem::take(&mut st.spare);
+        let mut px = Self::buffer(&mut st);
         px.resize(cv.px.len(), 0);
         std::mem::swap(&mut px, &mut cv.px);
         Self::give(&mut st, cv.w as usize, cv.h as usize, px, now);
@@ -243,6 +276,17 @@ impl Vnc {
         self.sh.lock().viewers
     }
 
+    /// Remote services > VNC is on: the page, its script and its WebSocket are served.
+    #[cfg(test)]
+    pub fn on(&self) -> bool {
+        self.sh.lock().on
+    }
+
+    /// Whether `net.allow` lets the peer of `s` connect (the WebSocket of the page; the port checks at its accept).
+    pub fn permits(&self, s: &TcpStream) -> bool {
+        self.sh.lock().acl.permits_peer(s.peer_addr())
+    }
+
     /// The web remote was switched off: the viewers of its page go.
     pub fn close(&self) {
         self.sh.lock().epoch[1] += 1;
@@ -254,7 +298,8 @@ impl Vnc {
     /// its own. False when there are `MAX_VIEWERS` already or no thread could be started (nothing was answered).
     pub fn adopt(&self, s: TcpStream, key: &str, binary: bool, early: &[u8], size: (usize, usize)) -> bool {
         let head = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{}\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {}\r\n{}\r\n",
             ws_accept(key),
             if binary { "Sec-WebSocket-Protocol: binary\r\n" } else { "" }
         );
@@ -278,13 +323,16 @@ impl Vnc {
         size: (usize, usize),
     ) -> Result<(), Option<TcpStream>> {
         let mut st = self.sh.lock();
+        if !st.on {
+            return Err(None);
+        }
         if st.viewers >= MAX_VIEWERS {
             return Err(Some(s));
         }
         st.viewers += 1;
         let ws = head.is_some();
         let kept = crate::net::keep_alive(&s);
-        let sess = Session::new(self.sh.clone(), s, st.epoch[ws as usize], ws, early, size, kept);
+        let sess = Session::new(self.sh.clone(), s, st.epoch[ws as usize], ws, early, size, kept).checked(&st.acl);
         eprintln!("oos-ui: VNC viewer {} of {}", st.viewers, MAX_VIEWERS);
         drop(st);
         // a thread that could not be started drops the session, which takes the viewer off the count again
@@ -294,25 +342,30 @@ impl Vnc {
         }
     }
 
-    /// Remote services > VNC: the port desktop viewers connect to, open on `port` or closed, which ends its viewers.
-    /// A port that is taken is tried again a second later, as the other listeners are (#212).
-    pub fn serve(&self, port: Option<u16>) {
+    /// Remote services > VNC, every frame: on (`Some`), the page is served and the port desktop viewers connect to is
+    /// open on `port`; off, both are gone and so is every viewer. A port that is taken is tried again a second later,
+    /// as the other listeners are (#212). `acl`: `net.allow`, which every new viewer is checked against.
+    pub fn serve(&self, port: Option<u16>, acl: &crate::netacl::Shared) {
         let mut st = self.sh.lock();
+        st.acl.clone_from(acl);
         match port {
             None => {
                 st.tried = None;
-                if st.listener.take().is_some() {
-                    st.epoch[0] += 1;
+                let open = st.listener.take().is_some();
+                if std::mem::replace(&mut st.on, false) || open {
+                    st.epoch = [st.epoch[0] + 1, st.epoch[1] + 1];
                     drop(st);
                     self.sh.wake.notify_all();
-                    eprintln!("oos-ui: VNC port off");
+                    eprintln!("oos-ui: VNC off");
                 }
             }
-            Some(p) if st.listener.is_none() && st.tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) => {
-                st.tried = Some(Instant::now());
-                st.listener = crate::net6::tcp_service(p, "VNC");
+            Some(p) => {
+                st.on = true;
+                if st.listener.is_none() && st.tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                    st.tried = Some(Instant::now());
+                    st.listener = crate::net6::tcp_service(p, "VNC");
+                }
             }
-            Some(_) => {}
         }
     }
 
@@ -1071,6 +1124,11 @@ struct Session {
     s: TcpStream,
     /// the connection has keep-alive probes (`net::keep_alive`): the TCP connection says that the viewer is gone
     kept: bool,
+    /// `net.allow`, and the changes of it looked at: a viewer the list leaves out after a change goes
+    acl: crate::netacl::Shared,
+    acl_seen: u64,
+    /// when the connection was taken (`HANDSHAKE`)
+    born: Instant,
     epoch: u64,
     /// the protocol comes in WebSocket frames (the web page); else the connection carries it as it is (the port)
     ws: bool,
@@ -1134,6 +1192,9 @@ impl Session {
             sh,
             s,
             kept,
+            acl: Default::default(),
+            acl_seen: 0,
+            born: now,
             epoch,
             ws,
             ws_in: early.to_vec(),
@@ -1151,10 +1212,22 @@ impl Session {
         }
     }
 
-    /// The viewer is gone for its silence: only a connection without keep-alive probes is judged by it, and a still
-    /// screen is a viewer that says nothing, so not soon.
-    fn gone(&self) -> bool {
-        !self.kept && self.last_rx.elapsed() > SILENT
+    /// The session checks `acl` (`net.allow`) from now on: a change of it that leaves the viewer out ends it.
+    fn checked(mut self, acl: &crate::netacl::Shared) -> Session {
+        self.acl = acl.clone();
+        self.acl.changed(&mut self.acl_seen);
+        self
+    }
+
+    /// The viewer is gone, or is to go: it has not finished the handshake within `HANDSHAKE`; the web page answered
+    /// none of the last `PINGS` pings; a connection without keep-alive probes was silent for `SILENT` (a still screen
+    /// is a viewer that says nothing, so not soon); or `net.allow` changed and leaves it out.
+    fn gone(&mut self) -> bool {
+        let quiet = self.last_rx.elapsed();
+        (self.rfb.stage != Stage::Run && self.born.elapsed() > HANDSHAKE)
+            || (self.ws && quiet > PING * (PINGS + 1))
+            || (!self.kept && quiet > SILENT)
+            || (self.acl.changed(&mut self.acl_seen) && !self.acl.permits_peer(self.s.peer_addr()))
     }
 
     /// A ping when one is due: the web page answers it. A desktop viewer is sent nothing: the protocol has no ping, and
@@ -1240,8 +1313,16 @@ impl Session {
         true
     }
 
-    /// A screen newer than the viewer's: what changed goes out. `Err`: the viewer is gone.
+    /// A screen newer than the viewer's, taken in `run`: what changed goes out, and the viewer is no longer busy with
+    /// it. `Err`: the viewer is gone.
     fn update(&mut self, f: Arc<Frame>) -> Result<(), ()> {
+        let r = self.send_update(f);
+        let mut st = self.sh.lock();
+        st.busy = st.busy.saturating_sub(1);
+        r
+    }
+
+    fn send_update(&mut self, f: Arc<Frame>) -> Result<(), ()> {
         let t0 = Instant::now();
         self.seen = f.seq;
         let resized = (f.w, f.h) != self.rfb.size;
@@ -1309,6 +1390,7 @@ impl Session {
             let newer = |st: &mut State, seen: u64| {
                 let f = st.frame.clone().filter(|f| f.seq > seen);
                 st.taken |= f.is_some();
+                st.busy += f.is_some() as usize;
                 f
             };
             if self.rfb.requested {
@@ -1349,7 +1431,8 @@ function go(){
 const rfb=new RFB(v,(location.protocol=='https:'?'wss://':'ws://')+location.host+'/websockify');
 rfb.scaleViewport=true;rfb.showDotCursor=true;
 rfb.addEventListener('connect',()=>{tries=0;say('connected');rfb.focus();});
-rfb.addEventListener('disconnect',e=>{say(e.detail.clean?'disconnected':'no connection',true);setTimeout(go,Math.min(5000,500<<tries++));});
+rfb.addEventListener('disconnect',e=>{say(e.detail.clean?'disconnected':'no connection',true);
+tries=Math.min(tries+1,4);setTimeout(go,500<<tries);});
 }
 go();
 </script></body></html>"#;

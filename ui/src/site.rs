@@ -49,8 +49,9 @@ impl oos_remote::http::Site for Ctx<'_> {
     fn pass(&mut self) {
         if let Some(live) = self.live {
             live.tick(self.cv);
-            // Remote services > VNC: the port for desktop viewers follows its switch
-            live.vnc.serve(self.ui.sys.remote_vnc.then(crate::vnc::configured_port));
+            // Remote services > VNC: the page and the port for desktop viewers follow its switch (`pass` runs at every
+            // poll of the web server, also while the web remote is off)
+            live.vnc.serve(self.ui.sys.remote_vnc.then(crate::vnc::configured_port), &self.ui.acl());
         }
     }
 
@@ -59,8 +60,10 @@ impl oos_remote::http::Site for Ctx<'_> {
         self.live.map(|l| l.vnc.take_cmds()).unwrap_or_default()
     }
 
-    /// noVNC as it lies in the program (gzip, which every browser takes), and the VNC page's WebSocket: from there on a
-    /// viewer's thread has the connection (`vnc.rs`).
+    /// The VNC page, noVNC as it lies in the program (gzip, which every browser takes), and the page's WebSocket: from
+    /// there on a viewer's thread has the connection (`vnc.rs`). None of them while Remote services > VNC is off (404).
+    /// The page may not be shown in a frame of another site, which would drive the scope through it; the WebSocket
+    /// takes only an address `net.allow` permits (403).
     fn take(&mut self, route: &str, head: &str, rest: &[u8], s: &TcpStream) -> bool {
         let header = |name: &str| {
             head.lines().skip(1).find_map(|l| {
@@ -68,8 +71,21 @@ impl oos_remote::http::Site for Ctx<'_> {
                 k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
             })
         };
-        let Some(live) = self.live else { return false };
+        let Some(live) = self.live.filter(|_| self.ui.sys.remote_vnc) else { return false };
         match route {
+            "/vnc" => {
+                let page = crate::vnc::PAGE.as_bytes();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+                     X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n\
+                     Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    page.len()
+                );
+                if !crate::net::send_in_background(s, head, page) {
+                    crate::net::busy_answer(s);
+                }
+                true
+            }
             "/novnc.js" => {
                 let gz = crate::vnc::NOVNC_GZ;
                 let head = format!(
@@ -85,6 +101,12 @@ impl oos_remote::http::Site for Ctx<'_> {
             "/websockify" if header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket")) => {
                 let binary =
                     header("sec-websocket-protocol").is_some_and(|p| p.split(',').any(|p| p.trim() == "binary"));
+                if !live.vnc.permits(s) {
+                    use std::io::Write;
+                    const REFUSED: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = (&*s).write_all(REFUSED);
+                    return true;
+                }
                 let size = (self.cv.w as usize, self.cv.h as usize);
                 let adopted = match (header("sec-websocket-key"), s.try_clone()) {
                     (Some(key), Ok(c)) => live.vnc.adopt(c, key, binary, rest, size),
@@ -122,8 +144,6 @@ impl oos_remote::http::Site for Ctx<'_> {
         let ui = &mut *self.ui;
         match route {
             "/ui-state" if !post => ok("application/json", ui.workflow_state().into_bytes()),
-            // the screen through noVNC (`vnc.rs`)
-            "/vnc" if !post => ok("text/html; charset=utf-8", crate::vnc::PAGE.as_bytes().to_vec()),
             // the scope's local time for the names of the page's downloads; empty while its clock is not set
             "/stamp" => ok("text/plain", ui.file_stamp().unwrap_or_default().into_bytes()),
             "/wave.csv" => file("text/csv; charset=utf-8", ui.web_wave_csv().map(String::into_bytes)),

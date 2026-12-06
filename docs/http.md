@@ -265,8 +265,10 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 - Mark: **experimental**
 - Request: nothing.
 - Answer: 200 `text/html; charset=utf-8`, the page that shows the screen through noVNC (`vnc::PAGE`). Its script
-  loads `/novnc.js` and opens the WebSocket `/websockify`; the mouse is a finger on the screen.
-- net.allow: no.
+  loads `/novnc.js` and opens the WebSocket `/websockify`; the mouse is a finger on the screen. `X-Frame-Options:
+  DENY` and `Content-Security-Policy: frame-ancestors 'none'`: no other site can show it in a frame and drive the
+  scope through it. 404 while Remote services > VNC is off (the default), as are `/novnc.js` and `/websockify`.
+- net.allow: no (the page; its WebSocket is checked).
 
 ### `GET /novnc.js`
 
@@ -274,14 +276,16 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 - Request: nothing.
 - Answer: 200 `text/javascript` with `Content-Encoding: gzip` and `Cache-Control: max-age=3600`: noVNC 1.7.0 as one
   module, as it lies in the program (`ui/web/novnc/`). Sent from a thread of the senders; 503 while two large
-  answers are being sent. 404 where the program has no live picture.
+  answers are being sent. Its first line names noVNC, its licence and where its source is. 404 while Remote services >
+  VNC is off, and where the program has no live picture.
 - net.allow: no.
 
 ### `GET /websockify`
 
 - Mark: **experimental**
 - Request: a WebSocket upgrade (`Upgrade: websocket`, `Sec-WebSocket-Key`), from the scope's own page: 403 for
-  another site's (`foreign`). Without the upgrade: 404.
+  another site's (`foreign`) and for an address `net.allow` leaves out. Without the upgrade, and while Remote
+  services > VNC is off: 404.
 - Answer: 101, then the connection stays and carries RFB 3.8 (VNC) in binary frames, security type None: the
   screen as rectangles of what changed: TightPNG for a viewer that takes it (noVNC), else ZRLE (every desktop
   viewer), else Raw. At most 50 updates a second, as many as the screen is drawn, and only while the viewer asks:
@@ -299,9 +303,12 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
   open until the screen changes, however long that takes, and a viewer with ContinuousUpdates is sent every change
   until it turns them off; a desktop viewer is sent nothing to see whether it is there. A viewer that is gone is seen
   by the TCP connection (keep-alive probes after 30 s, every 10 s, 6 of them), by a ping every 20 s for the web
-  page, and where a system has no such probes (the desktop builds) by 10 minutes without a byte from it. Remote
-  services > Web off ends them.
-- net.allow: no (the screen, keys and knobs, ADR 0025).
+  page, which is closed when it answered none of three pings and sent nothing else, and where a system has no such
+  probes (the desktop builds) by 10 minutes without a byte from it. A connection that has not finished the handshake
+  10 s after it began is closed, so connections that say nothing cannot hold the four places. Remote services > VNC
+  off ends every viewer, Web off those of the page.
+- net.allow: yes, on the upgrade and at the accept of port 5900; a viewer the list leaves out after a change is
+  closed. Through the pointer and the keys a viewer reaches every menu, as the panel does (ADR 0025).
 
 ### `GET /lxi/identification`
 

@@ -11,8 +11,9 @@
 //! tz.fallback = UTC0        # with tz = dhcp, while no lease names a valid zone
 //! eth.retry_10m = on        # System > Network > 10 Mbit retry
 //! net.show_addr = off       # System > Network > Show address: the address in the LAN and WLAN boxes of the top bar
-//! remote.web = on           # System > Network > Remote services (also remote.scpi, remote.vxi11, remote.vnc, remote.ssh,
-//!                           # remote.mdns; remote.telnet of an older version is read and dropped: no telnet, ADR 0054)
+//! remote.web = on           # System > Network > Remote services (also remote.scpi, remote.vxi11, remote.vnc,
+//!                           # remote.ssh, remote.mdns; remote.telnet of an older version is read and dropped: no
+//!                           # telnet, ADR 0054)
 //! usb.net = off            # System > Network > Remote services > USB network (docs/usb-device.md)
 //! ssh.password = on         # System > Network > Remote services > SSH settings > Password login
 //! net.name = dho924s-123456 # the scope's name on the network (host name, <name>.local); written at the first start
@@ -65,7 +66,8 @@ pub struct SysConf {
     pub remote_web: bool,
     pub remote_scpi: bool,
     pub remote_vxi11: bool,
-    /// the port for desktop VNC viewers (5900): the screen, touch and keys without the web page; off by default
+    /// VNC: the page of the web remote and the port for desktop viewers (5900), the screen, touch and keys; off by
+    /// default
     pub remote_vnc: bool,
     pub remote_ssh: bool,
     /// SSH login with the generated password as well as with a trusted key (`/bin/oos-ssh`)

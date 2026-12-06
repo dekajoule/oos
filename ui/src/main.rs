@@ -11,6 +11,8 @@
 //!   --store-dir DIR                storage directory for setups, CSV and PNG (default /tmp/oos; scripts: the script's dir)
 //!   --model NAME                   act as this model (DHO802 .. DHO924S), instead of /rigol/data/vendor.bin
 //!   --limits FILE                  experimental limits (default /oos/limits.conf, docs/models.md)
+//!   --web-port, --scpi-port, --hislip-port, --vnc-port N   other ports on a computer (8080, 5555, 4880 and 5900 for
+//!                                  desktop VNC viewers while Remote services > VNC is on)
 
 // SCPI, web remote, display and the live source only run on the scope (Linux); the host build is the test runner and
 // leaves them unused. The guard against dead code is the scope build (tools/check.sh target): what only the tests use
