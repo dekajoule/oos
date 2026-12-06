@@ -571,19 +571,41 @@ mod tests {
     }
 
     // Break it catches: a second start while the first run is between its take and its first progress: it would
-    // replace the request and clear the first run's cancel, and the page would offer Start instead of Cancel.
+    // replace the request and clear the first run's cancel, and the page would offer Start instead of Cancel, its
+    // status and the top bar would not show the run.
     #[test]
     fn a_second_self_cal_start_is_refused_while_one_is_owned() {
         let mut f = Fixture::new("cal2");
         let shared: crate::board::HwShared = Default::default();
         f.swap(Ui::new(Source::Hw { shared: shared.clone(), seen: 0 }));
-        f.ui.selfcal_remote("1", false);
+        // Start pressed twice on the page (the second press within 10 s starts), then the thread takes the request
+        f.ui.activate(Item::CalStart);
+        assert!(shared.lock().unwrap().cal_req.is_none(), "the first press only asks");
+        f.ui.now += 1.0;
+        f.ui.activate(Item::CalStart);
         let first = shared.lock().unwrap().cal_req.take();
         assert!(first.is_some());
+        // no progress yet: the run shows as starting
         assert!(f.ui.cal_items().contains(&Item::CalCancel), "Cancel while the run is owned");
+        assert!(!f.ui.cal_items().contains(&Item::CalStart));
+        assert_eq!(f.ui.cal_status(), "starting ...");
+        assert_eq!(f.ui.run_caption().0, "CAL");
+        // a double-tap now: twice more, as from the page, and once from the control FIFO or SCPI
+        for _ in 0..2 {
+            f.ui.now += 0.2;
+            f.ui.activate(Item::CalStart);
+            assert!(shared.lock().unwrap().cal_req.is_none(), "the first run's request is not replaced");
+            assert_eq!(testkit::toast_text(&f.ui), Some("Self-cal is running"));
+        }
         f.ui.selfcal_remote("2", false);
-        assert!(shared.lock().unwrap().cal_req.is_none(), "the first run's request is not replaced");
-        assert_eq!(testkit::toast_text(&f.ui), Some("Self-cal is running"));
+        assert!(shared.lock().unwrap().cal_req.is_none());
+        // Cancel reaches the first run; once its result is taken, Start is offered again
+        f.ui.activate(Item::CalCancel);
+        assert!(shared.lock().unwrap().cal_cancel);
+        shared.lock().unwrap().cal_result = Some(Err("cancelled".into()));
+        f.ui.cal_poll();
+        assert!(!f.ui.cal_owned() && f.ui.cal_items().contains(&Item::CalStart));
+        assert_eq!(f.ui.cal_status(), "failed: cancelled");
     }
 
     // Break it catches: a close that does not wait for oos-usb's answer, or waits for ever without it.

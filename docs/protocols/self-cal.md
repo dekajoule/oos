@@ -36,9 +36,11 @@ must be pressed twice within 10 s; the first press shows the preconditions (sect
 AFEs in the acquisition thread. A roll acquisition is stopped first. Status shows configurations done of total, the
 current channel and pass. Cancel ends the run at the next configuration and nothing is kept.
 
-At its start the run resolves the selection once (7.3); when that is not the selection its tables were read from, or
-it is not followed, the tables are read again from it first and the status line says `self-cal: calibration tables
-read again from <folder>`.
+From the second press until the result is taken the run is owned: the item is Cancel, Status shows `starting ...`
+until the first progress, the top bar shows CAL, and another start (the page, the control FIFO, `:CALibrate:STARt`) is
+refused with `Self-cal is running`. At its start the run resolves the selection once (7.3); when that is not the
+selection its tables were read from, or it is not followed, the tables are read again from it first and the status
+line says `self-cal: calibration tables read again from <folder>`.
 
 On success the results are published as a new calibration set in `/oos/cal` (7.3) and take effect at the next set-up.
 `oos-fpgad selfcal entry|probe|zero|vertical|all` does the same from the command line. `--save` publishes to
