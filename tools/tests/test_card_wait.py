@@ -106,10 +106,12 @@ class DataMountStartup(unittest.TestCase):
         warnings = [line.split("\t")[1:] for line in status if line.split("\t")[1] == "warn"]
         return result, (root / "trace").read_text().splitlines(), warnings
 
-    # Break it catches: a sysctl write or a kicker with the key off or after a one-shot that failed, or a watchdog
-    # step that moves the mounts around it
-    def test_the_watchdog_needs_the_key_and_a_restored_boot_selection(self):
-        for key, oneshot in (("", 0), ("off", 0), ("on", 1), ("on", 0)):
+    # Break it catches: a sysctl write or a kicker with the key off, after a one-shot that failed or after one whose
+    # shell fallback restored the selection without verifying it, or a watchdog step that moves the mounts around it
+    def test_the_watchdog_needs_the_key_and_a_verified_boot_selection(self):
+        not_verified = [["warn", "Watchdog", "Off: the boot selection was not verified"]]
+        not_restored = [["warn", "Watchdog", "Off: the boot selection was not restored"]]
+        for key, oneshot in (("", 0), ("off", 0), ("off", 2), ("on", 1), ("on", 2), ("on", 0)):
             with self.subTest(key=key, oneshot=oneshot), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 (root / "sys/kernel").mkdir(parents=True)
@@ -120,7 +122,7 @@ class DataMountStartup(unittest.TestCase):
                 self.assertEqual(trace, ["oneshot", "data", "update boot", *watchdog, "rigol"])
                 self.assertEqual((root / "sys/kernel/panic").exists(), on)
                 self.assertEqual((root / "sys/kernel/softlockup_panic").exists(), on)
-                expected = [["warn", "Watchdog", "Off: the boot selection was not restored"]] if key and oneshot else []
+                expected = [] if key != "on" or not oneshot else not_verified if oneshot == 2 else not_restored
                 self.assertEqual(warnings, expected)
 
     # Break it catches: an unchecked sysctl write, so the kicker starts with kernel.panic or softlockup_panic left

@@ -85,8 +85,11 @@ devices, including macOS raw readers.
 
 If `oos-update disarm` is missing or exits non-zero, `oos-oneshot` logs the failure and uses its independent shell
 fallback. It checks the whole card's controller and the stock PARM layout from `/etc/oos-board`, restores `KRNL`
-with whole-sector read-modify-write, syncs and verifies the sector. It refuses unknown selector bytes and leaves
-`misc` alone. Both paths log which ran. Host-tested; these checked write paths are not yet verified on hardware.
+with whole-sector read-modify-write, syncs and reads the sector back. It refuses unknown selector bytes and leaves
+`misc` alone. Both paths log which ran. `oos-oneshot` exits 0 only when `oos-update disarm` succeeded; a selection
+the shell fallback restored or found already `KRNL` exits 2, restored but not verified: BusyBox `sync` reports no
+error, and its readback may come from the page cache. It exits 1 when the selection was not restored. Host-tested;
+these checked write paths are not yet verified on hardware.
 
 ### Ramdisk length must be a multiple of 4
 
@@ -262,8 +265,9 @@ An update uses a kexec restart only when the running board script advertises saf
 
 Off by default (ADR 0010): `boot.watchdog = on` in `/oos/system.conf` switches it on, from the next start. Without the
 key rcS and `oos-update` do what they did before. With it, rcS (step 2, after `/oos` is mounted, so the key can be
-read; not in a kexec install start) does this only when `oos-oneshot` returned 0, that is when the stock boot magic
-`KRNL` is back and was read back:
+read; not in a kexec install start) does this only when `oos-oneshot` returned 0, that is when `oos-update disarm`
+verified the stock boot selection: `KRNL` written, flushed with its error checked and read back past the page cache
+([above](#how-the-stock-loader-chooses)):
 
 - `oos-panic-count` ([below](#panic-counter)) is asked whether this start may restart by itself;
 - if yes: `kernel.panic` 10 (a panic restarts the scope after 10 s, where today it halts: the image's command line has
@@ -272,7 +276,9 @@ read; not in a kexec install start) does this only when `oos-oneshot` returned 0
   /dev/watchdog`, starts it again when it exits (after 1 s, doubling up to 60 s, back to 1 s after a run of 600 s),
   and is the OOM killer's last choice. A system that hangs so that nothing pings any more is reset by the watchdog;
 - if not, or when `oos-oneshot` failed: neither, and a **Watchdog** warning on the start-up screen says why. Without
-  a restored boot selection a restart could start the same OOS again and again;
+  a restored boot selection a restart could start the same OOS again and again. The same holds when only the shell
+  fallback restored it (exit 2, warning "the boot selection was not verified"): `kernel.panic` stays 0 and the kicker
+  is not started;
 - when one of the two settings cannot be written (no `/proc/sys`, a kernel without the soft lockup detector): no
   kicker, `kernel.panic` back to 0, and the same warning (the write's error in `/tmp/oos-watchdog.log`).
 
