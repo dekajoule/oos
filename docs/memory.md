@@ -53,9 +53,11 @@ each start, to tell how long the run lasted.
 - `tools/device-deploy.sh` stops the loop by its process name as well: SIGTERM every second, SIGKILL after 10 s, and
   `/tmp/oos-ui.off` stays set when the loop is still there after 15 s. `--restore` starts `/bin/oos-ui-loop` again.
 - From the third abnormal exit in the count on, outside a trial, `oos-ui-loop` starts oos-ui with `--safe`: default
-  settings, and the saved setup on the card set aside as `oos-ui.setup.bad`
-  ([startup setup storage](architecture.md#automatic-startup-setup-storage)). A setup that makes oos-ui crash at
-  start-up therefore costs three starts, not every start. `limit_args` in `oos-ui-loop` is the one place that adds it.
+  settings, and the saved setup on the card set aside as `oos-ui.setup.bad` when `/oos` is mounted writable, the
+  update state can be read and no update trial is pending; otherwise the card's copy stays and that run keeps its
+  setups in RAM only ([startup setup storage](architecture.md#automatic-startup-setup-storage)). A setup that makes
+  oos-ui crash at start-up therefore costs three starts, not every start. `limit_args` in `oos-ui-loop` is the one
+  place that adds it.
 
 `tools/tests/test_ui_loop.py` runs the loop with a fake oos-ui that exits with scripted statuses and signals, and with
 injected uptime and boot id. It also covers faults in the ledger's write, rename and sync, a trial, a stop on purpose,
