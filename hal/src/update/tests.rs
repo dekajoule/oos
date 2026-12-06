@@ -468,6 +468,20 @@ fn busy_follows_the_lock() {
     assert!(!busy(&f.state()));
 }
 
+/// `try_lock` does not wait: None while another descriptor holds the lock, the lock itself once it is free. No
+/// timing: the other lock is held on purpose.
+#[test]
+fn try_lock_gives_way_to_a_held_lock() {
+    let f = Fake::new("trylock", Some(1));
+    let held = lock(&f.state()).unwrap();
+    assert!(try_lock(&f.state()).unwrap().is_none(), "held by another: not taken");
+    drop(held);
+    let mine = try_lock(&f.state()).unwrap().expect("free: taken");
+    assert!(busy(&f.state()));
+    drop(mine);
+    assert!(!busy(&f.state()));
+}
+
 /// A copy of the lock file's descriptor that outlives the lock (what a process started by another thread holds until
 /// its exec) keeps no lock: `Lock` and `busy` unlock, they do not only close. No timing: the copy is held on purpose.
 #[test]
