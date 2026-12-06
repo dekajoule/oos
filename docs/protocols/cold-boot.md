@@ -96,9 +96,11 @@ After these steps, write 0x1010 bit 31 = 0 (frame header on, `acquisition-start.
 | k | ADC core alignment | section 3.5; result 0x1020 = 0x1010, 0x1014 = 0x14f01301 (verified on the unit) |
 | l | ADC internal trim | section 3.6 |
 
-All files come from `/rigol/data/<name>` with fallback `/rigol/data/default/<name>`. Container: 20-byte header, u32
-length, u32 crc32, payload. Only steps d and g write hardware from file contents. OOS's cold boot
-(`boot::cal::CalFiles::load`) takes `cal_adc.hex` from its own self-calibration first, as `self-cal.md` 7.3 resolves it.
+The stock sequence takes every file from `/rigol/data/<name>` with fallback `/rigol/data/default/<name>`. Container:
+20-byte header, u32 length, u32 crc32, payload. Only steps d and g write hardware from file contents. OOS's cold boot
+(`boot::cal::CalFiles::load`) reads `cal_ddr.hex` the same way. It reads `cal_adc.hex` from its own self-calibration
+first, as `self-cal.md` 7.3 resolves it: while a set is selected, the file of that set and nothing else (no fallback);
+without one, OOS's flat file in `/oos/cal`, then `/rigol/data/<name>`, then `/rigol/data/default/<name>`.
 
 ## 2. Already in OOS / missing (per step)
 
