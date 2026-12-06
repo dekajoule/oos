@@ -99,7 +99,7 @@ fn results(r: u8) -> [(&'static str, Vec<u8>); 2] {
 fn run(u: &Unit, r: u8, at: &mut dyn FnMut(&str) -> std::io::Result<()>) -> Result<Published, Failed> {
     let res = results(r);
     let new: Vec<(&str, &[u8])> = res.iter().map(|(n, p)| (*n, p.as_slice())).collect();
-    publish_with(u.oos(), u.factory(), &new, STAMP, at)
+    publish_with(u.oos(), u.factory(), &new, STAMP, selection(u.oos()).selected, at)
 }
 
 /// The set a reader must find after round `r` completed on top of `before`.
@@ -290,12 +290,12 @@ fn nothing_is_written_for_results_that_fail_the_check_or_a_foreign_file() {
     let flat = u.flat();
     let short = [0u8; 10];
     for new in [[("cal_adc.hex", &short[..])], [("cal_lsb.hex", &[0u8; 128][..])]] {
-        assert!(publish_with(u.oos(), u.factory(), &new, STAMP, &mut |_| Ok(())).is_err());
+        assert!(publish_with(u.oos(), u.factory(), &new, STAMP, Selected::Legacy, &mut |_| Ok(())).is_err());
     }
-    assert!(publish_with(u.oos(), u.factory(), &[], STAMP, &mut |_| Ok(())).is_err());
+    assert!(publish_with(u.oos(), u.factory(), &[], STAMP, Selected::Legacy, &mut |_| Ok(())).is_err());
     assert!(u.sets().is_empty() && u.flat() == flat);
     let new = [("cal_adc.hex", &[0u8; 0x738][..])];
-    assert!(publish("/rigol/data", u.factory(), &new, STAMP).is_err());
+    assert!(publish("/rigol/data", u.factory(), &new, STAMP, Selected::Legacy).is_err());
 }
 
 #[test]
@@ -310,4 +310,22 @@ fn one_publication_at_a_time() {
     assert_eq!(u.sets(), ["set-0001"]);
     held.unlock().unwrap();
     assert_eq!(run(&u, 2, &mut |_| Ok(())).unwrap().set, 2);
+}
+
+/// Results whose tables were read from a selection another publication has replaced since are not published; a set
+/// removed after a reader resolved it is not filled in from the factory files.
+#[test]
+fn a_changed_selection_is_not_overwritten_and_a_set_is_read_whole() {
+    let u = Unit::new("stale", true);
+    let new = [("cal_adc.hex", &[9u8; 0x738][..])];
+    run(&u, 1, &mut |_| Ok(())).unwrap();
+    let stale = publish_with(u.oos(), u.factory(), &new, STAMP, Selected::Legacy, &mut |_| Ok(())).unwrap_err();
+    assert!(stale.error.contains("changed the selection"), "{stale}");
+    assert_eq!((stale.selected.selected, u.sets().len()), (Selected::Set(1), 1));
+    let own = own_dir(u.oos());
+    std::fs::remove_dir_all(&own).unwrap();
+    for name in SET_FILES {
+        assert_eq!(current_in(name, &own, u.factory()), None, "{name}");
+    }
+    assert_eq!(current_in("cal_lsb.hex", &own, u.factory()).unwrap().1, u.factory());
 }
