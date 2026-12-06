@@ -56,11 +56,23 @@ A record adds two difference entries per nonempty column (`add_spans_t`, `diff_s
 
 | Per screen step, worst case, all rows dirty | Any N |
 |---|---:|
+| Transfers beyond L1, assuming the running row stays in L1 | |
 | Difference plane read, `(h + 1) * w * 2` | 871,060 B |
-| Difference plane cleared | 871,060 B |
+| Difference plane cleared (written) | 871,060 B |
 | Map read and written, `w * h * 2` each | 869,120 B each |
-| Moved in total | 3,480,360 B (3.3 MiB) |
-| Vector steps, 8 pixels each, add and saturating add | about 54,000 each |
+| Transfers beyond L1, total | 3,480,360 B (3.3 MiB) |
+| Logical accesses of the running row (L1 hits) | |
+| Nonzero scan, 1 read of `w * 2` per row, 448 rows | 868,000 B |
+| Map add, reads the running row, 448 rows | 868,000 B |
+| Running update, reads and writes the running row, 448 rows | 1,736,000 B |
+| Logical accesses of the running row, total | 3,472,000 B |
+| Vector steps, 8 pixels each: scan, map add, running update | about 54,000 each |
+
+The first group counts bytes that cross the L1 boundary and holds only if the running row of a band (`2 * 243 = 486 B`)
+stays resident, which is **assumed**, not measured. The second group counts logical loads and stores of that row, which
+hit L1. All logical accesses, plane and map included, come to 6,952,960 B (8 accesses of `w * 2` per row, 448 rows),
+and the work is three vector sweeps over the screen. A step that fills the screen therefore costs about 2 times the
+transfer figure in load and store instructions.
 
 The fold is independent of N. Its share of a record is the step total divided by c, the records of the step. Rows with
 nothing running pass the map by, so a sparse picture costs less. The cost of the replaced interim accumulator is not
@@ -82,11 +94,13 @@ are split at band edges, so the total read stays 2 N and each worker reads about
 | Codes read, all four workers | 2,000,000 B | 20,000,000 B |
 | Row spans and edges of the band, `243 * 4 + 244 * 8` | 2,924 B | 2,924 B |
 | Difference entries written, `2 * 243` | 486 u16 | 486 u16 |
-| Lines touched, at most | 486 (30.4 KiB) | 486 (30.4 KiB) |
+| Difference-entry lines touched, at most (`486 * 64`) | 486 (31,104 B) | 486 (31,104 B) |
 | Difference plane kept, `243 * 449 * 2` | 218,214 B (213 KiB) | same |
 
-The touched set of a record fits the 32 KiB L1 with 1.6 KiB to spare; a second channel in the same band does not fit
-at the same time. Four bands hold 872,856 B, one picture, so the memory does not grow with the workers. Today's full
+The 486 lines count only the difference entries a record touches, 31,104 B, which is below 32,768 B. The codes
+streaming through L1, the spans and edges (2,924 B) and the stack and other state also use L1, so the whole pass does
+not fit and no whole-pass L1 residence is claimed. Whether the entry lines survive the code stream is not verified and
+needs a measurement on a unit (cache-miss counters). A second channel in the same band doubles the entry lines. Four bands hold 872,856 B, one picture, so the memory does not grow with the workers. Today's full
 picture per worker is 3.3 MiB for four channels, four copies. Bands move no more codes than step 4 and add one
 hand-over of spans per record (11,648 B in all bands), which is 0.6 % of the codes at 1 Mpt.
 
