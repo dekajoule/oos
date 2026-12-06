@@ -323,10 +323,14 @@ pub fn own_dir(oos_dir: &str) -> String {
 }
 
 /// The copy of `name` the readers use, with its folder: OOS's selected copy in `own` (`own_dir`), else `factory`,
-/// else `factory/default`, the first that passes `check`.
+/// else `factory/default`, the first that passes `check`. A file of the set in a set folder has no fallback: a set is
+/// read whole or not at all (a set removed after `own_dir` resolved it gives None, never a mix).
 pub fn current_in(name: &str, own: &str, factory: &str) -> Option<(Vec<u8>, String)> {
     let def = format!("{}/default", factory.trim_end_matches('/'));
-    load_first_with(name, &[own, factory, &def], |b| check(name, &b).ok().map(|_| b))
+    let in_set = SET_FILES.contains(&name)
+        && std::path::Path::new(own).file_name().and_then(|n| n.to_str()).and_then(set_number).is_some();
+    let dirs: &[&str] = if in_set { &[own] } else { &[own, factory, &def] };
+    load_first_with(name, dirs, |b| check(name, &b).ok().map(|_| b))
 }
 
 /// `current_in` with OOS's directory `oos_dir`, resolved through its record.
@@ -373,9 +377,18 @@ impl std::fmt::Display for Failed {
 /// own). The set is written to a new folder, synced, read back through `check`, and only then named in the record
 /// (temporary file, fsync, rename, directory fsync). Until the rename the previous set stays selected; the flat files
 /// of `oos_dir` are never written. Sets other than the new and the previous one are removed afterwards.
-pub fn publish(oos_dir: &str, factory: &str, new: &[(&str, &[u8])], stamp: Stamp) -> Result<Published, Failed> {
+///
+/// `based_on` is the selection the caller read its tables from before it measured (`selection(..).selected`): when
+/// another publication changed it meanwhile, nothing is published, so that no result of that one is overwritten.
+pub fn publish(
+    oos_dir: &str,
+    factory: &str,
+    new: &[(&str, &[u8])],
+    stamp: Stamp,
+    based_on: Selected,
+) -> Result<Published, Failed> {
     let pause = std::env::var(PAUSE_ENV).ok();
-    publish_with(oos_dir, factory, new, stamp, &mut |step| {
+    publish_with(oos_dir, factory, new, stamp, based_on, &mut |step| {
         if pause.as_deref() == Some(step) {
             eprintln!("calibration publish: paused before {step} for 120 s ({PAUSE_ENV}), pid {}", std::process::id());
             std::thread::sleep(std::time::Duration::from_secs(120));
@@ -391,10 +404,11 @@ fn publish_with(
     factory: &str,
     new: &[(&str, &[u8])],
     stamp: Stamp,
+    based_on: Selected,
     at: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<Published, Failed> {
     let oos = oos_dir.trim_end_matches('/');
-    publish_steps(oos, factory, new, stamp, at).map_err(|error| Failed { error, selected: selection(oos) })
+    publish_steps(oos, factory, new, stamp, based_on, at).map_err(|error| Failed { error, selected: selection(oos) })
 }
 
 fn publish_steps(
@@ -402,6 +416,7 @@ fn publish_steps(
     factory: &str,
     new: &[(&str, &[u8])],
     stamp: Stamp,
+    based_on: Selected,
     at: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<Published, String> {
     use std::{io::Write, path::Path};
@@ -429,6 +444,9 @@ fn publish_steps(
     }
     // the complete set in memory first: the new results, and the copies in use now for the rest
     let prior = selection(oos);
+    if prior.selected != based_on {
+        return Err(format!("another publication changed the selection since the results' tables were read: {prior}"));
+    }
     let (mut files, mut fresh, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     for name in SET_FILES {
         let bytes = match new.iter().find(|(n, _)| *n == name) {
