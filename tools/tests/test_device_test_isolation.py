@@ -1,3 +1,4 @@
+# Copyright (C) 2026 OOS contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """Offline tests of report directory selection in device-test.py."""
@@ -6,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -47,7 +49,8 @@ class ReportIsolation(unittest.TestCase):
             time=lambda: 0.0,
             sleep=Mock(),
         )
-        self.spawn = Mock(side_effect=lambda *args, **kwargs: Mock())
+        self.spawn = Mock(side_effect=self.child)
+        self.links = {}
         self.addCleanup(device_test.use_profile, "dho")
         for name, value in {
             "time": self.clock,
@@ -58,6 +61,19 @@ class ReportIsolation(unittest.TestCase):
             override = patch.object(device_test, name, value)
             override.start()
             self.addCleanup(override.stop)
+
+    def child(self, argv, **_kwargs):
+        """A stand-in for oos-ui --serve: it holds the ports it was given, as the real one listens on them, so a port
+        handed to it is not free for a run that starts later."""
+        for flag in ("--scpi-port", "--web-port"):
+            held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(held.close)
+            held.bind(("", int(argv[argv.index(flag) + 1])))
+        return Mock()
+
+    def ports(self, call):
+        argv = call.args[0]
+        return int(argv[argv.index("--scpi-port") + 1]), int(argv[argv.index("--web-port") + 1])
 
     def invoke(self, *args, build="fixture", serial="0"):
         stdout = io.StringIO()
@@ -74,6 +90,7 @@ class ReportIsolation(unittest.TestCase):
                 with self.assertRaises(SystemExit) as stopped:
                     device_test.main()
                 self.assertEqual(stopped.exception.code, 0, stdout.getvalue())
+        self.links[build] = [call.args[:2] for call in connect.call_args_list]
         return stdout.getvalue()
 
     def assert_evidence(self, directory, build, serial="0"):
@@ -103,6 +120,23 @@ class ReportIsolation(unittest.TestCase):
             self.assert_evidence(out, build)
             self.assertNotIn(f"OOS,DHO804,0,{other}", (out / "run.log").read_text())
         self.assertEqual(self.spawn.call_count, 2)
+        first, second = (self.ports(call) for call in self.spawn.call_args_list)
+        self.assertEqual(len({*first, *second}), 4, (first, second))
+        self.assertEqual(self.links["first"], [("127.0.0.1", first[0])])
+        self.assertEqual(self.links["second"], [("127.0.0.1", second[0])])
+
+    def test_simulator_keeps_ports_named_on_the_command_line(self):
+        scpi, web = device_test.free_ports(2)
+        self.invoke("--sim", "--scpi-port", str(scpi), "--web-port", str(web), build="named")
+        self.assertEqual(self.ports(self.spawn.call_args), (scpi, web))
+        self.assertEqual(self.links["named"], [("127.0.0.1", scpi)])
+
+    def test_free_ports_are_different_and_free(self):
+        ports = device_test.free_ports(3)
+        self.assertEqual(len(set(ports)), 3)
+        for port in ports:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as k:
+                k.bind(("", port))
 
     def test_explicit_output_reuses_the_requested_directory(self):
         out = Path("custom/reports")
@@ -115,6 +149,7 @@ class ReportIsolation(unittest.TestCase):
     def test_installed_device_uses_the_timestamp_directory(self):
         self.invoke("--host", "scope.invalid", serial="fixture")
         self.assert_evidence(Path("device-test") / self.stamp, "fixture", serial="fixture")
+        self.assertEqual(self.links["fixture"], [("scope.invalid", 5555)])
         self.spawn.assert_not_called()
 
     def test_save_known_writes_the_default_known_file_beside_reports(self):

@@ -23,9 +23,10 @@ computer, with the calibration files of the same unit.
 Each run writes `report.md`, `results.json`, `run.log` and the screenshots of its tests into one directory: the one
 `--out DIR` names, else `device-test/<time>/` (`<time>` as `20261206-143000`). `--sim` runs the tests against
 `oos-ui --serve` from `ui/target/debug` on this computer, with no scope. Without `--out` it writes to a new
-`device-test/<time>-<suffix>/` with a random suffix, made for that run alone and readable by its owner only, so two
-simulator runs started in the same second do not write into each other's report. A run against a scope and a run
-with `--out` keep the plain name.
+`device-test/<time>-<suffix>/` with a random suffix, made for that run alone and readable by its owner only. Its
+`oos-ui` listens on SCPI and web ports the system has free when the run starts (`--scpi-port` and `--web-port` name
+them instead), so two simulator runs at the same time each test their own simulator and do not write into each
+other's report. A run against a scope and a run with `--out` keep the plain name.
 
 ## SSH on a bench unit
 
