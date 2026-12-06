@@ -1,7 +1,9 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
 """oos-ui-loop and its exit ledger oos-ui-exits with a fake oos-ui that exits with scripted codes, injected uptime and
-boot id, and faults in the ledger's writes. No card, no scope."""
+boot id, and faults in the ledger's writes; the crash archive before the first start (oos-crash-save, its own tests in
+test_crash_save.py). No card, no scope."""
+import hashlib
 import os
 import shutil
 import subprocess
@@ -63,13 +65,15 @@ class Unit(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.d = d = Path(directory.name)
-        for sub in ("bin", "tmp", "oos", "proc"):
+        for sub in ("bin", "tmp", "oos", "proc", "pstore"):
             (d / sub).mkdir()
         self.mounts(True)
         (d / "proc/uptime").write_text("100.50 90.00\n")
         (d / "boot_id").write_text("1b2c3d4e-0000-4000-8000-00000000000a\n")
         (d / "tmp/oos-ui.args").write_text("--hw --afe\n")
-        fakes = {"oos-ui": FAKE_UI, "sleep": FAKE_SLEEP, "mv": FAKE_MV, "sync": 'exit "${SYNC_STATUS:-0}"'}
+        fakes = {"oos-ui": FAKE_UI, "sleep": FAKE_SLEEP, "mv": FAKE_MV, "sync": 'exit "${SYNC_STATUS:-0}"',
+                 "df": 'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                       'echo "/dev/mmcblk0p1 16384 4384 12000 27% $OOS_DATA"'}
         if not shutil.which("timeout"):
             fakes["timeout"] = 'shift\nexec "$@"'
         if not shutil.which("flock"):
@@ -81,7 +85,9 @@ class Unit(unittest.TestCase):
         self.env = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", DIR=str(d), OOS_TMP=str(d / "tmp"),
                         OOS_DATA=str(d / "oos"), OOS_PROC=str(d / "proc"), OOS_UI=str(d / "bin/oos-ui"),
                         OOS_UI_EXITS=str(BIN / "oos-ui-exits"), OOS_BOOT_ID=str(d / "boot_id"),
-                        OOS_UPTIME=str(d / "proc/uptime"), WAIT_STABLE="")
+                        OOS_UPTIME=str(d / "proc/uptime"), WAIT_STABLE="",
+                        OOS_CRASH_SAVE=str(BIN / "oos-crash-save"), OOS_CONF=str(BIN / "oos-conf"),
+                        OOS_CONF_FILES=str(d / "oos/system.conf"), OOS_PSTORE=str(d / "pstore"))
 
     def mounts(self, rw):
         line = f"/dev/mmcblk0p1 {self.d}/oos ext4 {'rw' if rw else 'ro'},noatime 0 0\n" if rw is not None else ""
@@ -305,6 +311,90 @@ class Loop(Unit):
             p.wait(timeout=30)
 
 
+PANIC = b"Panic#1 Part1\n<0>[   41.250000] Kernel panic - not syncing: sysrq triggered crash\n"
+# timeout as it would end oos-crash-save after its 20 s, with no real wait: EXPIRE is its status then (GNU 124,
+# BusyBox the stopped program's, 143 for its TERM)
+FAKE_TIMEOUT = r"""#!/bin/sh
+echo "timeout $*" >> "$DIR/trace"
+case $2 in *crash-save) [ -z "$EXPIRE" ] || exit "$EXPIRE" ;; esac
+shift
+exec "$@"
+"""
+
+
+class CrashArchive(Unit):
+    """oos-crash-save runs once before the first start, with boot.watchdog = on; it never holds the start up."""
+
+    def setUp(self):
+        super().setUp()
+        (self.d / "oos/system.conf").write_text("boot.watchdog = on\n")
+        (self.d / "pstore/dmesg-ramoops-0").write_bytes(PANIC)
+        # rcS ran the watchdog step's panic counter before the loop: it has seen the record
+        (self.d / "oos/panic-restarts").write_text(f"seen {hashlib.md5(PANIC).hexdigest()}\n")
+        self.key = hashlib.md5(PANIC).hexdigest()[:12]
+
+    def starts(self, trace):
+        return [t for t in trace if t.startswith("ui")]
+
+    def test_a_panic_and_a_stale_marker_count_once(self):
+        # a start before was cut after its count and before its mark: the archive is in place, the ledger has the
+        # count, pstore still has the record; and a copy it never finished lies beside it
+        crash = self.d / "oos/crash"
+        done = crash / f"1-19700101T000041Z-{self.key}"
+        done.mkdir(parents=True)
+        (done / "dmesg-ramoops-0").write_bytes(PANIC)
+        (done / "info").write_text("reason panic\n")
+        (crash / ".new").mkdir()
+        (crash / ".new/dmesg-ramoops-0").write_bytes(PANIC[:20])
+        (self.d / "oos/oos-ui.exits").write_text(f"panic 0ld-b00t 30 {self.key}\n")
+        _, trace = self.loop(["143 off"])
+        self.assertEqual(len(self.starts(trace)), 1)
+        self.assertEqual(self.ledger(), [["panic", "0ld-b00t", "30", self.key]])
+        self.assertEqual(sorted(p.name for p in crash.iterdir()), [done.name])
+        self.assertTrue((done / "counted").exists())
+        self.assertEqual(list((self.d / "pstore").iterdir()), [])
+        # the next start finds pstore empty: nothing more is counted
+        (self.d / "boot_id").write_text("next-boot\n")
+        _, trace = self.loop(["143 off"])
+        self.assertEqual(len(self.ledger()), 1)
+        self.assertIn("oos-crash-save: no panic or oops record", (self.d / "tmp/oos-ui.log").read_text())
+
+    def test_the_panic_counts_before_the_first_start(self):
+        (self.d / "oos/oos-ui.exits").write_text("exit b00t 50 1\nexit b00t 60 1\n")
+        sleeps, trace = self.loop([1, "143 off"])
+        # two exits and the panic before the first start, the exit after it is the fourth: the next start waits 30 s
+        self.assertEqual(sleeps, ["sleep 30"])
+        self.assertEqual([e[0] for e in self.ledger()], ["exit", "exit", "panic", "exit"])
+        self.assertEqual(len(self.starts(trace)), 2)
+
+    def test_with_the_key_off_the_record_stays_and_nothing_is_counted(self):
+        (self.d / "oos/system.conf").write_text("boot.watchdog = off\n")
+        _, trace = self.loop(["143 off"])
+        self.assertEqual(len(self.starts(trace)), 1)
+        self.assertEqual(self.ledger(), [])
+        self.assertFalse((self.d / "oos/crash").exists())
+        self.assertEqual([p.name for p in (self.d / "pstore").iterdir()], ["dmesg-ramoops-0"])
+
+    def test_a_failing_or_hanging_crash_save_does_not_hold_the_start_up(self):
+        failing = self.d / "bin/oos-crash-save"
+        failing.write_text("#!/bin/sh\nexit 3\n")
+        failing.chmod(0o755)
+        (self.d / "bin/timeout").write_text(FAKE_TIMEOUT)
+        (self.d / "bin/timeout").chmod(0o755)
+        stopped = "stopped after 20 s (status {})"
+        for crash, expire, said in ((failing, "", "ended with status 3"), (BIN / "oos-crash-save", "124",
+                                    stopped.format(124)), (BIN / "oos-crash-save", "143", stopped.format(143))):
+            with self.subTest(said=said):
+                (self.d / "trace").unlink(missing_ok=True)
+                (self.d / "tmp/oos-ui.log").unlink(missing_ok=True)
+                _, trace = self.loop(["143 off"], OOS_CRASH_SAVE=str(crash), EXPIRE=expire)
+                # bounded by 20 s, then oos-ui starts at once
+                self.assertEqual(trace[0], f"timeout 20 {crash}")
+                self.assertEqual(len(self.starts(trace)), 1)
+                self.assertEqual(self.log(), [f"oos-ui-loop: oos-crash-save {said}; oos-ui starts as without it"])
+        self.assertEqual([p.name for p in (self.d / "pstore").iterdir()], ["dmesg-ramoops-0"])
+
+
 # tools/device-deploy.sh with an ssh that runs its command here, /tmp/ moved into the test's directory, and stand-ins
 # on the scope's PATH: setsid writes down what would start, sleep is short.
 FAKE_SSH = r"""#!/bin/sh
@@ -484,6 +574,17 @@ class Ledger(Unit):
         (self.d / "boot_id").write_text("")
         self.assertEqual(self.exits("end", "1", "1").returncode, 1)
         self.assertFalse((self.d / "oos/oos-ui.exits").exists())
+
+    def test_a_panic_counts_once_per_key_and_a_long_run_clears_it(self):
+        self.assertEqual(self.exits("panic", "0123456789ab").stdout, "1\n")
+        self.assertEqual(self.exits("panic", "0123456789ab").stdout, "1\n")
+        self.assertEqual(self.exits("end", "1", "90").stdout, "2\n")
+        self.assertEqual(self.exits("panic", "ba9876543210").stdout, "3\n")
+        self.assertEqual([e[0] for e in self.ledger()], ["panic", "exit", "panic"])
+        self.assertEqual(self.exits("panic", "bad key").returncode, 1)
+        self.uptime(800)
+        self.exits("stable", "100")
+        self.assertEqual(self.exits("count").stdout, "0\n")
 
     @unittest.skipUnless(shutil.which("flock"), "no flock on this host")
     def test_writers_at_once_lose_no_entry(self):

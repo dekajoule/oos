@@ -33,12 +33,17 @@ containment, not a leak fix or proof that allocation cannot fail.
 exit with a status other than 0 in a ledger kept by `oos-ui-exits`: an error exit, exit 75 from memory recovery, and a
 signal (128 + its number) alike. The count is the number of abnormal exits since the last run that lasted 600 s of
 uptime. Such a run clears the ledger when it ends, or after 600 s while it still runs, so a later power cut keeps it
-clear. A run cut by a power loss or a panic is not counted. There is no wall clock; the loop notes the uptime at
-each start, to tell how long the run lasted.
+clear. A run cut by a power loss or a panic is not counted as an exit. A kernel panic or oops counts once through the
+crash archive instead, when `boot.watchdog = on` ([crash archive](boot.md#crash-archive)). There is no wall clock;
+the loop notes the uptime at each start, to tell how long the run lasted.
 
 - The file is `/oos/oos-ui.exits` while `/proc/mounts` shows `/oos` writable, else `/tmp/oos-ui.exits`. One line per
   exit: `exit BOOT_ID UPTIME STATUS`, with the boot id and the uptime in seconds at the exit. Damaged lines are
   ignored, and only the newest nine are kept.
+- `oos-crash-save` adds `panic BOOT_ID UPTIME KEY` before the first start of oos-ui, for a record of the last start it
+  archived in `/oos/crash/<n>-<record time>-<KEY>` (`oos-ui-exits panic KEY`). It counts as one abnormal exit. A
+  second `panic` with the same key adds nothing while the first entry is in the ledger, and the archive's `counted`
+  file keeps a later start from counting it again. `/oos/crash` holds at most 1 MiB.
 - Writers hold `flock` on `/tmp/oos-ui.exits.lock`, write a new file, rename it over the old one, and `sync` on `/oos`.
   The file is written only when an entry comes or goes, so a start without a crash writes nothing.
 - A stop on purpose (`touch /tmp/oos-ui.off`, as `oos-update` does before a kexec start) ends the loop without a write
