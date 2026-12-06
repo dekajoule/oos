@@ -6,10 +6,11 @@
 //! jump nothing pings until the next kernel's driver takes the counter over, so the age of the last ping counts
 //! against the margin, and 5 s do not fit (`budget.rs`). The updater therefore takes the device from the kicker before
 //! it stops anything (`take`: SIGUSR1, the kicker answers with `PAUSED` once the device is free), pings it after each
-//! long step and last of all right before the jump, and on any return gives it back (`give_back`: closed without the
-//! magic close, so the counter keeps running, then SIGUSR2). Without a running kicker (the key off) nothing happens.
-//! SIGUSR2 goes only to the kicker that was asked: its pid must still name `oos-watchdog` with the start time read at
-//! `take`, so a pid used again by another process after the kicker died is never signalled.
+//! long step and last of all right before the jump (`run`: a failed ping ends the start there), and on any return
+//! gives it back (`give_back`: closed without the magic close, so the counter keeps running, then SIGUSR2). Without a
+//! running kicker (the key off) nothing happens. SIGUSR2 goes only to the kicker that was asked: its pid must still
+//! name `oos-watchdog` with the start time read at `take`, so a pid used again by another process after the kicker
+//! died is never signalled.
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -108,6 +109,62 @@ impl<H: Host> Handoff<H> {
             resume(&self.host, self.kicker);
         }
     }
+}
+
+/// The steps of a kexec start between the handoff and the jump, in the order of the checkpoints (docs/update.md):
+/// `oos-update`'s `Start` on the unit, a fake on the host.
+pub trait Steps {
+    /// The watcher, oos-ui and its loop, the network links and the display stopped (checkpoint 2).
+    fn stop(&mut self);
+    /// The FPGA link down (checkpoint 3): Ok(true) when the board took it down, Ok(false) without a board script.
+    fn board(&mut self) -> Result<bool, String>;
+    /// The data partition closed (checkpoint 4 follows inside `jump`).
+    fn close(&mut self);
+    /// The jump (`kexec::start`), `last` the last ping right before it; returns only on failure.
+    fn jump(&mut self, last: impl FnOnce() -> Result<(), String>) -> String;
+}
+
+/// Why a kexec start did not jump, which names its way back; the device is given back in every case.
+#[derive(Debug, PartialEq)]
+pub enum Back {
+    /// The handoff or its first ping failed, nothing was stopped: the start is refused.
+    Refused(String),
+    /// `Steps::board` failed: the FPGA link may be half down, the scope restarts warm.
+    Board(String),
+    /// A later checkpoint ping or the jump failed with the system stopped: the failed start's path. `released`: the
+    /// FPGA link is down (the scope restarts warm), else what was stopped is brought back.
+    Failed { why: String, released: bool },
+}
+
+/// A kexec start's steps with the watchdog taken from its kicker before the first one: a ping after each step and
+/// the last right before the jump. A failed ping ends the start there; nothing after it runs.
+pub fn run<H: Host, S: Steps>(host: H, steps: &mut S) -> Back {
+    let wd = match take(host) {
+        Ok(wd) => wd,
+        Err(e) => return Back::Refused(e),
+    };
+    let ping = || wd.as_ref().map_or(Ok(()), |w| w.ping());
+    let back = checkpoints(steps, ping);
+    if let Some(w) = &wd {
+        w.give_back();
+    }
+    back
+}
+
+fn checkpoints<S: Steps>(steps: &mut S, ping: impl Fn() -> Result<(), String>) -> Back {
+    steps.stop();
+    if let Err(why) = ping() {
+        return Back::Failed { why, released: false };
+    }
+    let released = match steps.board() {
+        Ok(released) => released,
+        Err(why) => return Back::Board(why),
+    };
+    if let Err(why) = ping() {
+        return Back::Failed { why, released };
+    }
+    steps.close();
+    Back::Failed { why: steps.jump(ping), released }
 }
 
 /// The unit's files and devices; `signal` is the caller's (`kill`).
@@ -221,6 +278,82 @@ mod tests {
 
     fn log(f: &Fake) -> Vec<String> {
         f.log.borrow().clone()
+    }
+
+    /// A kexec start's steps into the kicker's log; `jump` does what `kexec::jump` does after the sync: the last
+    /// ping, then the jump, which returns.
+    struct Run {
+        log: Rc<RefCell<Vec<String>>>,
+        board: Result<bool, String>,
+    }
+
+    impl Steps for Run {
+        fn stop(&mut self) {
+            self.log.borrow_mut().push("stop".into());
+        }
+        fn board(&mut self) -> Result<bool, String> {
+            self.log.borrow_mut().push("board".into());
+            self.board.clone()
+        }
+        fn close(&mut self) {
+            self.log.borrow_mut().push("data close".into());
+        }
+        fn jump(&mut self, last: impl FnOnce() -> Result<(), String>) -> String {
+            match last() {
+                Ok(()) => {
+                    self.log.borrow_mut().push("jump".into());
+                    "returned".into()
+                }
+                Err(e) => e,
+            }
+        }
+    }
+
+    fn run_with(pings_ok: Option<usize>, board: Result<bool, String>) -> (Back, Vec<String>) {
+        let f = Fake { kicker: Some(7), answer_after: Some(0), pings_ok, ..Fake::default() };
+        let back = run(f.clone(), &mut Run { log: f.log.clone(), board });
+        (back, log(&f))
+    }
+
+    // Break it catches: a checkpoint ping whose failure is ignored, so the start goes on stopping the system (or
+    // jumps) with nothing pinging the watchdog, or a failed ping that takes the wrong way back: before anything was
+    // stopped the start is refused, with the system stopped it takes the failed start's path (docs/update.md)
+    #[test]
+    fn a_failed_checkpoint_ping_ends_the_start_there_and_gives_the_device_back() {
+        let (back, l) = run_with(Some(0), Ok(true));
+        assert!(matches!(back, Back::Refused(ref e) if e.contains("ping")), "{:?}", back);
+        assert_eq!(l, ["clear", "USR1 7", "open", "close", "USR2 7"]);
+        let (back, l) = run_with(Some(1), Ok(true));
+        assert!(matches!(back, Back::Failed { ref why, released: false } if why.contains("ping")), "{:?}", back);
+        assert_eq!(l, ["clear", "USR1 7", "open", "ping [0]", "stop", "close", "USR2 7"]);
+        for released in [true, false] {
+            let (back, l) = run_with(Some(2), Ok(released));
+            assert!(matches!(back, Back::Failed { ref why, released: r } if why.contains("ping") && r == released));
+            assert_eq!(l, ["clear", "USR1 7", "open", "ping [0]", "stop", "ping [0]", "board", "close", "USR2 7"]);
+        }
+        let (back, l) = run_with(Some(3), Ok(true));
+        assert!(matches!(back, Back::Failed { ref why, released: true } if why.contains("ping")), "{:?}", back);
+        assert!(!l.contains(&"jump".to_string()), "{:?}", l);
+        assert_eq!(l[l.len() - 2..], ["close", "USR2 7"]);
+    }
+
+    // Break it catches: steps out of the checkpoints' order, a ping missing between two of them, a device kept after
+    // the start returned, or a board that could not stop the FPGA link taken for a failed jump
+    #[test]
+    fn every_step_is_followed_by_a_ping_and_the_device_goes_back_on_any_return() {
+        let (back, l) = run_with(None, Ok(true));
+        assert_eq!(back, Back::Failed { why: "returned".into(), released: true });
+        let p = "ping [0]";
+        let want = ["clear", "USR1 7", "open", p, "stop", p, "board", p, "data close", p, "jump", "close", "USR2 7"];
+        assert_eq!(l, want);
+        let (back, l) = run_with(None, Err("busy".into()));
+        assert_eq!(back, Back::Board("busy".into()));
+        assert_eq!(l[l.len() - 3..], ["board", "close", "USR2 7"]);
+        // the key off: the same steps, no device
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let back = run(Fake::default(), &mut Run { log: log.clone(), board: Ok(false) });
+        assert_eq!(back, Back::Failed { why: "returned".into(), released: false });
+        assert_eq!(*log.borrow(), ["stop", "board", "data close", "jump"]);
     }
 
     // Break it catches: a handoff that opens the device while the kicker may still hold it, or one that does anything
