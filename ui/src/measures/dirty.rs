@@ -7,10 +7,9 @@
 //! half-open range. The ranges are merged into one [`DirtyCols`], and the consumer reads the union once. The
 //! union may cover columns that did not change between two ranges; it never leaves a changed column out.
 //!
-//! Cost: 8 bytes per picture, held by value and copied without allocation. A merge is two comparisons and
-//! two stores, independent of the width of the picture.
-
-#![cfg_attr(not(test), allow(dead_code))] // the runtime routing of the producers follows in a later change
+//! Cost: 8 bytes per record of changed columns, held by value without allocation. A merge checks for an
+//! empty range, then takes the minimum and maximum bounds (two comparisons and two stores), independent
+//! of picture width. The runtime does not use this type yet, so no bytes are added to the acquisition path.
 
 use std::ops::Range;
 

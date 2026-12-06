@@ -21,6 +21,8 @@
 use crate::model::{Model, WaveId, NCH};
 use oos_dsp::measure::Meas;
 
+#[cfg(test)] // Column producers will use this module when runtime routing is added.
+pub mod dirty;
 pub mod double_pulse;
 #[cfg(test)]
 pub mod example;
