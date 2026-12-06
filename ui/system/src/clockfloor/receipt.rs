@@ -1,7 +1,9 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::io::{self, ErrorKind};
+//! Atomic storage for clock minima that must survive a process restart.
+
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use oos_hal::fsutil::{write_atomic, Opts};
@@ -45,11 +47,10 @@ pub(super) fn load(file: &Path, root: &Path) -> io::Result<Entries> {
 }
 
 pub(super) fn store(file: &Path, root: &Path, entries: &[(PathBuf, u64)]) -> io::Result<()> {
-    use std::fmt::Write;
     if entries.is_empty() {
         return std::fs::remove_file(file);
     }
-    let mut text = String::new();
+    let mut text = Vec::new();
     for (path, value) in entries {
         let name = path
             .strip_prefix(root)
@@ -57,7 +58,7 @@ pub(super) fn store(file: &Path, root: &Path, entries: &[(PathBuf, u64)]) -> io:
             .and_then(Path::to_str)
             .filter(|s| !s.contains(['\n', '\r', '\t']))
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid clock path"))?;
-        writeln!(text, "{name}\t{value}").unwrap();
+        writeln!(text, "{name}\t{value}")?;
     }
-    write_atomic(file, text.as_bytes(), &Opts { mode: Some(0o600), ..Default::default() })
+    write_atomic(file, &text, &Opts { mode: Some(0o600), ..Default::default() })
 }
