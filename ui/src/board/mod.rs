@@ -269,7 +269,8 @@ pub struct Frame {
     /// the FPGA averaged this frame (Average mode with `Board::avg_hw`): the software average leaves it alone
     pub hw_avg: bool,
     /// read once more from a record already acquired (STOP's raw read of the newest frame): no new acquisition, so
-    /// the pipeline's counters count it neither acquired, nor used, nor dropped (ADR 0088 decision 7)
+    /// the pipeline's counters count it neither acquired nor dropped, and used only where the screen had not seen the
+    /// acquisition it reads again (`origin`; ADR 0088 decision 7)
     pub reread: bool,
     /// a `reread` frame: the number (`seq`) its record had when its batch delivered it, where the board knows it; `seq`
     /// stays the read's own (raw data, caches). None on every other frame. Accounting goes by this number when known,
@@ -281,6 +282,14 @@ pub struct Frame {
     /// the other readers without drawing or crediting it again. False on every other frame (scan, roll, decoded, test
     /// fixtures)
     pub drawn: bool,
+}
+
+impl Frame {
+    /// The queue to the screen counts this frame where it holds it or leaves it out (ADR 0088 decision 7): not a frame
+    /// read once more (`reread`), and not a record the deposit workers count with their batch (`drawn`).
+    pub fn queue_counts(&self) -> bool {
+        !self.reread && !self.drawn
+    }
 }
 
 /// Acquisition mode for slow time bases (roll-mode.md 1.2).
@@ -662,7 +671,7 @@ impl Queue {
                 pipe::Retain::Refused(counters) => counters,
             };
             let gone = self.items.pop_front();
-            if !gone.as_ref().map_or(f.reread, |k| k.frame.reread) {
+            if gone.as_ref().map_or(f.queue_counts(), |k| k.frame.queue_counts()) {
                 self.full += 1;
                 counters.exclude(pipe::Cause::QueueFull, 1);
             }
@@ -689,7 +698,7 @@ impl std::ops::Index<usize> for Queue {
 impl Shared {
     /// The queued frames in flight (`pipe::InFlight::queue`): all but the re-read ones, never an acquisition.
     pub fn queued(&self) -> u64 {
-        self.queue.iter().filter(|f| !f.reread).count() as u64
+        self.queue.iter().filter(|f| f.queue_counts()).count() as u64
     }
 
     /// `f`, read again from the stored record for the view of a STOP, becomes the record for the screen (`replay`),
@@ -719,7 +728,7 @@ impl Shared {
             if f.stamp == stamp {
                 return Some(f);
             }
-            if !f.reread {
+            if f.queue_counts() {
                 self.dropped += 1;
                 c.exclude(pipe::Cause::ObsoleteView, 1);
             }
@@ -761,6 +770,24 @@ mod queue_counts {
         assert_eq!((c.by_cause().0[Cause::NotTaken as usize], g.dropped), (1, 2));
         assert_eq!(c.by_cause().1, 2);
         assert!(g.pop_current(2, &c).is_none());
+    }
+
+    // Break it catches (draw-pipeline plan, step 2a): a record the deposit workers count with their batch
+    // (`Frame::drawn`) counted again by the queue: in flight there, an obsolete view on the way to the current frame,
+    // or discarded.
+    #[test]
+    fn the_workers_records_are_not_counted_by_the_queue() {
+        let c = Counters::default();
+        let mut g = Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp, drawn| Frame { stamp, drawn, ..Default::default() };
+        g.queue.extend([frame(1, true), frame(1, false), frame(2, true), frame(2, false)]);
+        assert_eq!(g.queued(), 2);
+        let f = g.pop_current(2, &c).unwrap();
+        assert!(f.drawn && f.stamp == 2);
+        assert_eq!((c.by_cause().0[Cause::ObsoleteView as usize], g.dropped), (1, 1));
+        g.queue.push_back(frame(2, true));
+        g.discard_queue(Cause::ObsoleteView, &c);
+        assert_eq!((c.by_cause().1, g.dropped, g.queued()), (2, 2, 0));
     }
 }
 
