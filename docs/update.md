@@ -255,6 +255,8 @@ trial rules. See [process memory containment](memory.md).
 - Powering off before "confirmed" (about 20 s after the start-up) counts as an unconfirmed start: the next OOS start
   rolls back. System > Update shows "on trial" until then.
 - `/tmp/oos-ui.off` (oos-ui stopped by hand): no verdict, the trial stays open.
+- While a trial is pending, `oos-ui-loop` restarts oos-ui 2 s after every exit. It does not apply its slower restarts
+  after repeated crashes ([exit ledger](memory.md#exit-ledger)), so the watcher sees the same restarts as before.
 - rcS `oos-update boot`: a trial image that starts a second time without confirmation is rolled back at that start, with
   a notice on the panel first; a running image that is not the one on trial (recovery written by hand) drops the trial
   instead.

@@ -1,0 +1,62 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# oos-ui-exits - the ledger of oos-ui's abnormal exits, for oos-ui-loop (docs/memory.md, "Exit ledger"):
+#   oos-ui-exits count          the number of abnormal exits since the last run that lasted 600 s
+#   oos-ui-exits end RC T0      a run that started at uptime T0 ended with status RC: a run of 600 s or more clears
+#                               the exits before it, an RC other than 0 counts; prints the count
+#   oos-ui-exits stable T0      the run that started at T0 is still going on: once it lasted 600 s, the exits before
+#                               it no longer count (so that a power cut during a long run still clears them)
+# One line per abnormal exit, `exit BOOT_ID UPTIME RC` (the boot id and the uptime in seconds at the exit): no wall
+# clock. The file is /oos/oos-ui.exits while /oos is mounted writable, else /tmp/oos-ui.exits; it is only written when
+# an entry comes or goes, under a flock of /tmp/oos-ui.exits.lock, as a new file renamed over the old one. Exit 1 when
+# the ledger could not be read or written: the caller goes on as without it.
+P=${OOS_PROC:-/proc}
+D=${OOS_DATA:-/oos}
+T=${OOS_TMP:-/tmp}
+STABLE_S=600
+# the newest entries kept: enough for any limit, and a crash loop of days does not grow the file
+KEEP=9
+fail() { echo "oos-ui-exits: $*" >&2; exit 1; }
+num() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; }
+
+op=${1:-count}
+case "$op" in
+count) ;;
+end) num "${2:-}" && num "${3:-}" || fail "usage: end RC T0" ;;
+stable) num "${2:-}" || fail "usage: stable T0" ;;
+*) fail "usage: count | end RC T0 | stable T0" ;;
+esac
+if awk -v d="$D" '$2 == d && $4 ~ /^rw(,|$)/ { w = 1 } END { exit !w }' "${OOS_MOUNTS:-$P/mounts}" 2>/dev/null; then
+	F=$D/oos-ui.exits
+else
+	F=$T/oos-ui.exits
+fi
+# well-formed entries only: a line cut by a power loss or written by hand is left out
+entries() { [ ! -e "$F" ] || grep -E '^exit [0-9A-Za-z-]+ [0-9]+ [0-9]+$' "$F" | tail -n $KEEP; }
+if [ "$op" = count ]; then
+	[ ! -e "$F" ] || [ -r "$F" ] || fail "$F not readable"
+	entries | grep -c '^exit ' || :
+	exit 0
+fi
+
+boot=$(cat "${OOS_BOOT_ID:-$P/sys/kernel/random/boot_id}" 2>/dev/null)
+case "$boot" in '' | *[!0-9A-Za-z-]*) fail "no boot id" ;; esac
+up=$(cut -d' ' -f1 "${OOS_UPTIME:-$P/uptime}" 2>/dev/null)
+up=${up%%.*}
+num "$up" || fail "no uptime"
+t0=${3:-$2}
+[ "$op" = end ] && rc=$2 || rc=0
+exec 9>>"$T/oos-ui.exits.lock" && flock 9 || fail "no lock"
+old=$(entries)
+new=$old
+[ $((up - t0)) -ge $STABLE_S ] && new=
+[ "$rc" = 0 ] || new=$(printf '%s\nexit %s %s %s\n' "$new" "$boot" "$up" "$rc" | grep '^exit ' | tail -n $KEEP)
+if [ "$new" != "$old" ]; then
+	{ [ -z "$new" ] || printf '%s\n' "$new"; } > "$F.new" && mv -f "$F.new" "$F" || {
+		rm -f "$F.new"
+		fail "$F not written"
+	}
+	[ "$F" = "$T/oos-ui.exits" ] || timeout 3 sync || fail "$F not synced"
+fi
+[ "$op" = stable ] || printf '%s\n' "$new" | grep -c '^exit ' || :

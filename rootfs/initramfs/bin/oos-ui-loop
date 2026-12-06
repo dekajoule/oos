@@ -1,0 +1,65 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# oos-ui-loop - runs oos-ui and starts it again when it exits: from rcS (step 5), and from oos-update after a kexec
+# start that failed. Its arguments come from /tmp/oos-ui.args, its output goes to /tmp/oos-ui.log.
+#   - `touch /tmp/oos-ui.off` before stopping oos-ui keeps it off: the loop ends, and that exit is not counted.
+#     SIGTERM ends the loop at once, also in the wait before a start (oos-update's stop before a kexec start)
+#   - the next start follows 2 s after an exit. Every exit with a status other than 0 goes into the exit ledger
+#     (oos-ui-exits, docs/memory.md); from the third since the last run of 600 s on, the next start waits 10 s, then
+#     30 s, and says so in the log. Not while an update is on trial (/oos/update/state): there the update watcher
+#     counts the restarts and decides, as before (docs/update.md)
+#   - the process is called oos-ui-loop, not oos-ui: the watcher and oos-update's stop follow oos-ui by that name
+T=${OOS_TMP:-/tmp}
+D=${OOS_DATA:-/oos}
+UI=${OOS_UI:-/bin/oos-ui}
+EXITS=${OOS_UI_EXITS:-/bin/oos-ui-exits}
+LIMIT=3
+STABLE_S=600
+log() { echo "oos-ui-loop: $*" >> "$T/oos-ui.log"; }
+now() {
+	u=$(cut -d' ' -f1 "${OOS_UPTIME:-${OOS_PROC:-/proc}/uptime}" 2>/dev/null)
+	case "${u%%.*}" in '' | *[!0-9]*) ;; *) echo "${u%%.*}" ;; esac
+}
+# the ledger, bounded in time: a card that hangs must not keep oos-ui down. Prints a count, or nothing after a failure
+ledger() {
+	c=$(timeout 10 "$EXITS" "$@" 2>> "$T/oos-ui.log") && case "$c" in '' | *[!0-9]*) ;; *) echo "$c" ;; esac
+}
+on_trial() { grep -q '^trial [0-9]' "$D/update/state" 2>/dev/null; }
+# Hook of the safe start (to come): the arguments added to a start once the limit is reached outside a trial. None
+# yet: today the limit only slows the restarts down.
+limit_args() { :; }
+# marks the run stable once it lasted STABLE_S, also when it never ends (a power cut); stopped when oos-ui exits
+timer() {
+	trap 'kill $s 2>/dev/null; exit 0' TERM
+	sleep $STABLE_S & s=$!
+	wait $s && ledger stable "$1" > /dev/null
+}
+
+n=$(ledger count)
+tp= sp=
+trap 'kill $tp $sp 2>/dev/null; exit 0' TERM
+while [ ! -e "$T/oos-ui.off" ]; do
+	set -- $(cat "$T/oos-ui.args")
+	[ "${n:-0}" -ge $LIMIT ] && ! on_trial && set -- "$@" $(limit_args)
+	t0=$(now) tp=
+	if [ -n "$t0" ]; then timer "$t0" & tp=$!; fi
+	"$UI" "$@" >> "$T/oos-ui.log" 2>&1
+	rc=$?
+	[ -z "$tp" ] || kill "$tp" 2>/dev/null
+	tp=
+	# stopped on purpose: nothing written, so a kexec start or a power-off that follows finds /oos idle
+	[ -e "$T/oos-ui.off" ] && break
+	if [ -n "$t0" ]; then n=$(ledger end $rc "$t0"); else n=; fi
+	[ -n "$n" ] || log "status $rc; the exit ledger is not available, the next start follows as without it"
+	delay=2
+	if [ "$rc" != 0 ] && [ "${n:-0}" -ge $LIMIT ] && ! on_trial; then
+		delay=10
+		[ "$n" -gt $LIMIT ] && delay=30
+		log "status $rc, abnormal exit $n since the last run of $STABLE_S s: the next start waits $delay s"
+	fi
+	# in the background: a TERM ends the wait at once
+	sleep $delay & sp=$!
+	wait $sp
+	sp=
+done

@@ -17,14 +17,48 @@ controls warnings and immediate RUN recovery; it is not the leak threshold.
 
 Before a memory exit, the UI atomically saves `/oos/memory-stop` and syncs the file and its directory. If saving
 fails, it logs the error and stays stopped. On success it closes normally and exits with
-`oos_system::memory::RECOVERY_EXIT_CODE` (75, defined in `ui/system/src/memory.rs`). The ordinary `rcS` loop restarts
-the UI. The latch is applied after settings restore and before the first acquisition step, so the saved setup
-cannot start acquisition, including an empty source's first record. It survives further process restarts and reboots.
+`oos_system::memory::RECOVERY_EXIT_CODE` (75, defined in `ui/system/src/memory.rs`). The ordinary restart loop
+(`oos-ui-loop`) restarts the UI and counts the exit as one abnormal exit in its [exit ledger](#exit-ledger). The
+latch is applied after settings restore and before the first acquisition step, so the saved setup cannot start
+acquisition, including an empty source's first record. It survives further process restarts and reboots.
 An accepted RUN or Single clears and syncs the latch; failure to clear it leaves STOP in effect.
 
 The growth window uses monotonic time. A blocked frame loop can delay checks, and a sudden allocation spike can
 still fail before a check. RSS excludes memory held only by other processes, including the GPU helper. This is
 containment, not a leak fix or proof that allocation cannot fail.
+
+## Exit ledger
+
+`oos-ui-loop` (`rootfs/initramfs/bin/`) runs oos-ui, from rcS and again after a failed kexec start. It records every
+exit with a status other than 0 in a ledger kept by `oos-ui-exits`: an error exit, exit 75 from memory recovery, and a
+signal (128 + its number) alike. The count is the number of abnormal exits since the last run that lasted 600 s of
+uptime. Such a run clears the ledger when it ends, or after 600 s while it still runs, so a later power cut keeps it
+clear. A run cut by a power loss or a panic is not counted. There is no wall clock; the loop notes the uptime at
+each start, to tell how long the run lasted.
+
+- The file is `/oos/oos-ui.exits` while `/proc/mounts` shows `/oos` writable, else `/tmp/oos-ui.exits`. One line per
+  exit: `exit BOOT_ID UPTIME STATUS`, with the boot id and the uptime in seconds at the exit. Damaged lines are
+  ignored, and only the newest nine are kept.
+- Writers hold `flock` on `/tmp/oos-ui.exits.lock`, write a new file, rename it over the old one, and `sync` on `/oos`.
+  The file is written only when an entry comes or goes, so a start without a crash writes nothing.
+- A stop on purpose (`touch /tmp/oos-ui.off`, as `oos-update` does before a kexec start) ends the loop without a write
+  and is not counted. Before a kexec start `oos-update` also stops the loop itself with SIGTERM, which ends it at once
+  in the wait before a start, so the loop that a failed kexec start launches again is the only one.
+- Restarts follow 2 s after an exit. After the third abnormal exit in the count, the next start waits 10 s, and from
+  the fourth on 30 s. Each slowed restart logs one line in `/tmp/oos-ui.log`.
+- While `/oos/update/state` names a trial, the delay stays at 2 s. The update watcher counts the restarts and decides
+  as before ([trial rules](update.md#trial-rules-ooshalupdatejudge)).
+- If the ledger cannot be read or written within 10 s, the loop logs that and restarts as without it. A missing or
+  read-only `/oos` never slows the restarts down by itself.
+- `tools/device-deploy.sh` stops the loop by its process name as well: SIGTERM every second, SIGKILL after 10 s, and
+  `/tmp/oos-ui.off` stays set when the loop is still there after 15 s. `--restore` starts `/bin/oos-ui-loop` again.
+- `limit_args` in `oos-ui-loop` is the single place where a safe start will add its arguments once the limit is
+  reached outside a trial. It adds none yet.
+
+`tools/tests/test_ui_loop.py` runs the loop with a fake oos-ui that exits with scripted statuses and signals, and with
+injected uptime and boot id. It also covers faults in the ledger's write, rename and sync, a trial, a stop on purpose,
+the process name the watcher must not mistake for oos-ui, and the deploy stop while the loop waits before a restart.
+The loop on a unit is **not yet verified on hardware**.
 
 ## Sizing
 
