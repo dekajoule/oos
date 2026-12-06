@@ -235,15 +235,21 @@ again by hand or load a saved setup. Among it:
 A restore is incomplete when no new connection can be made, a command is refused, a value read back differs, or the link
 drops or a second Ctrl-C stops it before every value is confirmed. The tool then names each such setting on stderr and
 in the result file (`"not_restored"`: one line each, the setting, what it should be and what it reads, or what was not
-confirmed), and exits 3, whatever the measurement did; set those settings by hand. With `--out` the result file is
-written however the run ends. The exit statuses of a measuring run:
+confirmed), and exits 3, whatever the measurement did; set those settings by hand. When the link is lost or Ctrl-C
+stops the restore, the first line says so and that the setup is only partly restored, with how many settings were
+confirmed; then the generator's output, when it is not confirmed (left off although it was on, or not confirmed off,
+so it may still be on); then the settings sent but not read back, and those not sent at all. A command the scope
+refuses with more than one error is named once; the errors behind it are read away, so the next command and the read
+back are not blamed for them. The error queue is also read empty before the snapshot, so an error left from before
+does not drop a setting from it. With `--out` the result file is written however the run ends. The exit statuses of a
+measuring run:
 
 | Exit | Meaning |
 |---|---|
 | 0 | complete, setup restored (with `--baseline`: no step back) |
 | 1 | the measurement failed (a triggered repeat, or a link error in Auto, one line `link lost: ...`) or, with `--baseline`, a step back; setup restored |
 | 2 | results that cannot be compared (`--check`, `--compare`) |
-| 3 | the setup is not restored in full: the lines under `not_restored` name what needs attention |
+| 3 | the setup is not restored in full: the lines under `not_restored` name what needs attention (a run that failed on a lost link first says `link lost: ...`) |
 | 130 | interrupted with Ctrl-C; setup restored, the result is written with `"valid": false` |
 
 It is not part of the run for a pull request. It runs when a release is prepared, before its pull request

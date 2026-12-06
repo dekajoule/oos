@@ -519,8 +519,11 @@ class Bench(unittest.TestCase):
         status, result, _, diagnostic, _ = self.fixture([], link=link)
         self.assertEqual(status, bench.NOT_RESTORED, "the second Ctrl-C stops the restore once the output is off")
         self.assertEqual(link.state[":SOUR:OUTP?"], "0", "the run's waveform does not stay on the output")
-        [line] = result["not_restored"]
-        self.assertTrue(line.startswith("restore stopped (interrupted); not confirmed: :CHAN1:VERN, :CHAN1:EXP"))
+        first, unsent = result["not_restored"]
+        total = len(bench.restore_steps(link.initial))
+        self.assertEqual(first, f"Ctrl-C stopped the restore: the setup is only partly restored; 1 of {total} settings "
+                         "confirmed, the rest is named here", "the output, read back off")
+        self.assertTrue(unsent.startswith("not sent: :CHAN1:VERN, :CHAN1:EXP"))
         self.assertIn("device-bench: interrupted (Ctrl-C)", diagnostic)
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler, "Ctrl-C works again")
 
@@ -597,11 +600,117 @@ class Bench(unittest.TestCase):
         self.assertEqual(status, bench.NOT_RESTORED, "not 130: the setup needs attention")
         self.assertIn("device-bench: interrupted (Ctrl-C)", diagnostic)
         self.assertEqual(result["failure"]["stage"], "interrupted")
-        [line] = result["not_restored"]
-        self.assertTrue(line.startswith("restore stopped (link lost: connection closed); not confirmed: :CHAN1:VERN"))
-        self.assertNotIn(":SOUR:OUTP", line, "the output read back off before the link was lost")
+        first, unsent = result["not_restored"]
+        self.assertTrue(first.startswith("the link to the scope was lost during the restore (connection closed): the "
+                                         "setup is only partly restored; 1 of "), first)
+        self.assertNotIn(":SOUR:OUTP", unsent, "the output read back off before the link was lost")
+        self.assertTrue(unsent.startswith("not sent: :CHAN1:VERN, :CHAN1:EXP"), "the lost command did not go out")
         for name in (":CHAN1:SCAL", ":TIM:SCAL", ":TRIG:SWE", ":SYST:GET mdepth", ":TRIG:STAT"):
-            self.assertIn(name, line)
+            self.assertIn(name, unsent)
+        self.assertIn(f"device-bench: not restored: {first}", diagnostic)
+
+    def test_a_link_lost_in_the_restore_says_what_was_sent_and_what_not(self):
+        lost = "the link to the scope was lost during the restore (connection closed): the setup is only partly restored"
+        total = len(bench.restore_steps(USER))
+        for was in ("0", "1"):
+            with self.subTest(output=was):
+                setup = dict(USER, **{":SOUR:OUTP?": was})
+                # the run fails on a lost link too: its message says so, not the name of an exception
+                link = BenchLink([], setup=setup, drop=":CHAN1:SCAL 0.5",
+                                 errors={":TIM:SCAL 1e-06": bench.LinkError("no reply to the time base")})
+                status, result, _, diagnostic, commands = self.fixture([], link=link)
+                self.assertEqual(status, bench.NOT_RESTORED)
+                self.assertTrue(diagnostic.startswith("device-bench: link lost: no reply to the time base\n"), diagnostic)
+                self.assertNotIn("LinkError", diagnostic)
+                lines = result["not_restored"]
+                # one setting a step, the output's either switched off (off before) or on again (on before)
+                self.assertEqual(lines[0], f"{lost}; {1 if was == '0' else 0} of {total} settings confirmed, the rest is "
+                                 "named here")
+                output = [":SOUR:OUTP: left off, it was on before the run"] if was == "1" else []
+                sent = [bench.setting(q) for q in (":CHAN1:VERN?", ":CHAN1:EXP?", ":CHAN1:DISP?", ":CHAN1:PROB?",
+                                                   ":CHAN1:UNIT?", ":CHAN1:COUP?", ":CHAN1:BWL?", ":CHAN1:INV?")]
+                self.assertEqual(lines[1:-1], output + ["sent, not read back: " + ", ".join(sent)])
+                self.assertTrue(lines[-1].startswith("not sent: :CHAN1:SCAL, :CHAN1:OFFS, :CHAN1:BIAS, :CHAN2:DISP"))
+                self.assertTrue(lines[-1].endswith(":TRIG:STAT"))
+                self.assertEqual(link.state[":SOUR:OUTP?"], "0", "the output went off before the link was lost")
+                self.assertIn(f"device-bench: not restored: {lines[0]}", diagnostic)
+
+    def test_a_link_lost_before_the_output_reads_off_says_it_may_be_on(self):
+        link = BenchLink([(40, 35)] * 4, setup=dict(USER, **{":SOUR:OUTP?": "1"}), drop=bench.GEN_OFF)
+        status, result, _, diagnostic, _ = self.fixture([], link=link)
+        self.assertEqual((status, link.state[":SOUR:OUTP?"]), (bench.NOT_RESTORED, "1"))
+        first, output, unsent = result["not_restored"]
+        self.assertTrue(first.startswith("the link to the scope was lost during the restore (connection closed): "
+                                         "the setup is only partly restored; 0 of "), first)
+        self.assertEqual(output, ":SOUR:OUTP: not confirmed off, the generator's output may still be on")
+        self.assertTrue(unsent.startswith("not sent: :CHAN1:VERN"))
+        self.assertIn(f"device-bench: not restored: {output}", diagnostic)
+
+    def test_a_link_lost_after_the_output_goes_on_again_says_it_may_be_on(self):
+        class OnDrop(BenchLink):
+            """The connection drops on the restore's `:SOUR:OUTP ON` (the run sent the first): the scope may have
+            taken it, so the output is no longer known to be off."""
+
+            def send(self, command):
+                if command == bench.GEN_ON and command in self.commands:
+                    self.commands.append(command)
+                    self.dead = True
+                    raise bench.LinkError("connection closed")
+                super().send(command)
+
+        link = OnDrop([(40, 35)] * 4, setup=dict(USER, **{":SOUR:OUTP?": "1"}))
+        status, result, _, _, _ = self.fixture([], link=link)
+        self.assertEqual(status, bench.NOT_RESTORED)
+        lines = result["not_restored"]
+        self.assertIn(":SOUR:OUTP: not confirmed off, the generator's output may still be on", lines)
+        self.assertNotIn(":SOUR:OUTP: left off, it was on before the run", lines)
+
+    def test_a_link_lost_in_the_read_back_names_what_was_sent_and_not_read(self):
+        class LateDrop(BenchLink):
+            """The connection drops on the second `:TRIG:STAT?`: the restore's last read-back, the first is the
+            snapshot's."""
+
+            def send(self, command):
+                if command == bench.RUN_STATE and command in self.commands:
+                    self.commands.append(command)
+                    self.dead = True
+                    raise bench.LinkError("connection closed")
+                super().send(command)
+
+        link = LateDrop([(40, 35)] * 4)
+        status, result, _, _, _ = self.fixture([], link=link)
+        self.assertEqual(status, bench.NOT_RESTORED)
+        total = len(bench.restore_steps(USER))
+        self.assertEqual(result["not_restored"], [
+            f"the link to the scope was lost during the restore (connection closed): the setup is only partly "
+            f"restored; {total - 1} of {total} settings confirmed, the rest is named here",
+            "sent, not read back: :TRIG:STAT"])
+
+    def test_a_stale_error_does_not_drop_a_setting_from_the_snapshot(self):
+        # an error left in the queue before the run (another client's, an earlier run's) is read away first; else
+        # `ask` would take it for the refusal of the first query, and that setting would be neither restored nor named
+        link = BenchLink([(40, 35)] * 4)
+        link.queue.append('-113,"Undefined header"')
+        status, result, _, diagnostic, commands = self.fixture([], link=link)
+        self.assertEqual((status, diagnostic), (0, ""))
+        self.assertNotIn("not_restored", result)
+        self.assertIn(":CHAN1:VERN 1", settings(restore_part(commands)))
+        self.assert_cleanup(commands)
+
+    def test_a_command_that_leaves_two_errors_is_the_only_one_named(self):
+        link = BenchLink([(40, 35)] * 4)
+        apply = link.apply
+
+        def twice(command):
+            if command == ":CHAN1:SCAL 0.5":
+                link.queue.extend(['-224,"Illegal parameter value"', '-221,"Settings conflict"'])
+            else:
+                apply(command)
+        link.apply = twice
+        status, result, _, _, _ = self.fixture([], link=link)
+        self.assertEqual(status, bench.NOT_RESTORED)
+        self.assertEqual(result["not_restored"], [':CHAN1:SCAL 0.5: refused: -224,"Illegal parameter value"'],
+                         "the second error is read away, not blamed on the next command or read back")
 
     def test_a_state_line_gives_its_counters(self):
         s = bench.parse_state(STATE)

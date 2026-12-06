@@ -292,7 +292,8 @@ def ask(link, query):
 
 
 def drain_errors(link):
-    """Reads the error queue empty, so `ask` and `restore` see only their own errors: the errors it held."""
+    """Reads the error queue empty, so `ask` and `restore` see only their own errors: the errors it held. `ask` takes
+    any error behind a query as that query's refusal, so a stale one would drop a valid answer."""
     errors = []
     for _ in range(50):
         error = link.query(":SYST:ERR?")
@@ -304,7 +305,9 @@ def drain_errors(link):
 
 def snapshot(link):
     """The values of `setup_items`, the generator's output and the run state, as the scope answers them, before the run
-    changes anything: {query: answer}, without the queries this scope refuses."""
+    changes anything: {query: answer}, without the queries this scope refuses. The error queue is read empty first:
+    an error left from before (another client, an earlier run) would drop the first answer as refused, and that setting
+    would be neither restored nor named."""
     drain_errors(link)
     values = {}
     for query in [q for q, _ in setup_items()] + [GEN_OUTPUT, RUN_STATE]:
@@ -408,18 +411,20 @@ def restore_anew(link, o, values):
 def restore(link, values, shield=None):
     """Sets the values of `snapshot` again (`restore_steps`), then reads every one back. What could not be restored, one
     line each: a command the scope refused, an answer read back that differs, and, when the link dropped or Ctrl-C
-    stopped the restore, every setting not confirmed by then. Empty when the setup is back in full. The generator is
-    set only once its output reads back off: otherwise its settings stay as the run left them, and they are named as
-    not restored. An output that was on goes on again last, and only when every setting of the generator was taken
-    and reads back as it was; else it stays off and is named as not restored."""
-    missing, settled, failed = [], set(), set()
+    stopped the restore, the lines of `stopped`. Empty when the setup is back in full. The generator is set only once
+    its output reads back off: otherwise its settings stay as the run left them, and they are named as not restored.
+    An output that was on goes on again last, and only when every setting of the generator was taken and reads back as
+    it was; else it stays off and is named as not restored."""
+    # settled: confirmed, or named in a line of its own; failed: named as refused or read back different; sent: its
+    # setter went out
+    missing, settled, failed, sent = [], set(), set(), set()
     steps = restore_steps(values)
     on = was_on(values)
     # every query the restore confirms, in the order of its steps; the output last when it goes on again
     queries = list(dict.fromkeys([q for q, _ in steps if q] + ([GEN_OUTPUT] if on else [])))
     generator = [q for q, _ in setup_items() if q.startswith(":SOUR:")]
     single = values.get(":TRIG:SWE?", "").upper().startswith("SING")
-    held = False
+    held = off = False
     try:
         if GEN_OUTPUT in values:
             # the first command on the connection, before the run's errors are read away: the output off, then the
@@ -428,7 +433,8 @@ def restore(link, values, shield=None):
             link.send(command)
             errors = drain_errors(link)
             got = ask(link, GEN_OUTPUT)
-            if got is None or not same("0", got):
+            off = got is not None and same("0", got)
+            if not off:
                 # the output may be on: a new waveform would reach whatever it is wired to
                 held = True
                 if errors:
@@ -450,11 +456,14 @@ def restore(link, values, shield=None):
             if held and query and query.startswith(":SOUR:"):
                 continue
             link.send(command)
+            sent.add(query)
             error = link.query(":SYST:ERR?")
             if not error.startswith("0,"):
                 settled.add(query)
                 failed.add(query)
                 missing.append(f"{command}: refused: {error}")
+                # a command may leave more than one error: the next command and the read-back see only their own
+                drain_errors(link)
         link.query("*OPC?")
         # an output that was on is confirmed below, after the generator
         for query in [q for q in queries if q not in settled and not (on and q == GEN_OUTPUT)]:
@@ -481,6 +490,8 @@ def restore(link, values, shield=None):
                 missing.append(f"{setting(GEN_OUTPUT)}: left off, the generator does not read back as it was: "
                                + ", ".join(setting(q) for q in wrong))
             else:
+                # from here the output may be on again, whether or not its read-back comes
+                off = False
                 link.send(GEN_ON)
                 error = link.query(":SYST:ERR?")
                 if not error.startswith("0,"):
@@ -492,10 +503,30 @@ def restore(link, values, shield=None):
                     if got is None or not same(values[GEN_OUTPUT], got):
                         missing.append(f"{setting(GEN_OUTPUT)}: wanted {values[GEN_OUTPUT]!r}, reads {got!r}")
     except (LinkError, KeyboardInterrupt) as error:
-        reason = "interrupted" if isinstance(error, KeyboardInterrupt) else f"link lost: {error}"
-        left = [setting(q) for q in queries if q not in settled]
-        missing.append(f"restore stopped ({reason}); not confirmed: {', '.join(left)}")
+        missing += stopped(error, queries, settled, failed, sent, off)
     return missing
+
+
+def stopped(error, queries, settled, failed, sent, off):
+    """The lines of a restore that a lost link or Ctrl-C stopped before every setting was confirmed: that it stopped
+    and why, how far it came, the generator's output, then the settings sent but not read back and those not sent.
+    The settings in `settled` have a line of their own already, or are back."""
+    why = ("Ctrl-C stopped the restore" if isinstance(error, KeyboardInterrupt)
+           else f"the link to the scope was lost during the restore ({error})")
+    confirmed = len([q for q in queries if q in settled and q not in failed])
+    lines = [f"{why}: the setup is only partly restored; {confirmed} of {len(queries)} settings confirmed, the rest "
+             "is named here"]
+    if GEN_OUTPUT in queries and GEN_OUTPUT not in settled:
+        lines.append(f"{setting(GEN_OUTPUT)}: left off, it was on before the run" if off
+                     else f"{setting(GEN_OUTPUT)}: not confirmed off, the generator's output may still be on")
+    left = [q for q in queries if q not in settled and q != GEN_OUTPUT]
+    unread = [setting(q) for q in left if q in sent]
+    unsent = [setting(q) for q in left if q not in sent]
+    if unread:
+        lines.append("sent, not read back: " + ", ".join(unread))
+    if unsent:
+        lines.append("not sent: " + ", ".join(unsent))
+    return lines
 
 
 def bench(o):
@@ -674,7 +705,12 @@ def main(argv=None):
         except RestoreIncomplete as error:
             cause = error.__cause__
             interrupted = isinstance(cause, KeyboardInterrupt)
-            what = "interrupted (Ctrl-C)" if interrupted else f"{type(cause).__name__}: {cause}"
+            if interrupted:
+                what = "interrupted (Ctrl-C)"
+            elif isinstance(cause, LinkError):
+                what = f"link lost: {cause}"
+            else:
+                what = f"{type(cause).__name__}: {cause}"
             print(f"device-bench: {what}", file=sys.stderr)
             report_not_restored(error.missing)
             return NOT_RESTORED
