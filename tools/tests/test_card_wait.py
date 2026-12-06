@@ -78,6 +78,73 @@ class DataMountStartup(unittest.TestCase):
                 expected = [["warn", "Data storage", "Mount failed. See /tmp/oos-data.log"]] if mount_status else []
                 self.assertEqual(warnings, expected)
 
+    @staticmethod
+    def start_watchdog_step(root, key, oneshot):
+        """Run rcS through the stock mount with the watchdog step; /proc is `root`, prepared by the caller."""
+        source = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
+        source = source[:source.index("# 0d)")]
+        source = source.replace("/bin/oos-", "./oos-").replace("ST=/tmp/oos-boot.status", "ST=boot.status")
+        source = source.replace("> /tmp/oos-", "> oos-").replace("/proc/uptime", "uptime").replace(" &)", ")")
+        (root / "uptime").write_text("1.0 0.0\n")
+        (root / "cmdline").write_text("\n")
+        for name, body in {
+            "oos-oneshot": f'echo oneshot >> trace\nexit {oneshot}',
+            "oos-mount-data": 'echo data >> trace',
+            "oos-update": 'echo "update $*" >> trace',
+            "oos-mount-rigol": 'echo rigol >> trace',
+            "oos-conf": f'[ "$1" = boot.watchdog ] && echo "{key}"',
+            "oos-panic-count": 'echo count >> trace',
+            "oos-watchdog": 'echo watchdog >> trace',
+            "setsid": 'exec "$@"',
+        }.items():
+            path = root / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o700)
+        env = dict(os.environ, PATH=str(root) + ":" + os.environ["PATH"], OOS_PROC=str(root))
+        result = subprocess.run(["sh", "-c", source], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        status = (root / "boot.status").read_text().splitlines()
+        warnings = [line.split("\t")[1:] for line in status if line.split("\t")[1] == "warn"]
+        return result, (root / "trace").read_text().splitlines(), warnings
+
+    # Break it catches: a sysctl write or a kicker with the key off, after a one-shot that failed or after one whose
+    # shell fallback restored the selection without verifying it, or a watchdog step that moves the mounts around it
+    def test_the_watchdog_needs_the_key_and_a_verified_boot_selection(self):
+        not_verified = [["warn", "Watchdog", "Off: the boot selection was not verified"]]
+        not_restored = [["warn", "Watchdog", "Off: the boot selection was not restored"]]
+        for key, oneshot in (("", 0), ("off", 0), ("off", 2), ("on", 1), ("on", 2), ("on", 0)):
+            with self.subTest(key=key, oneshot=oneshot), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "sys/kernel").mkdir(parents=True)
+                result, trace, warnings = self.start_watchdog_step(root, key, oneshot)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                on = key == "on" and oneshot == 0
+                watchdog = ["count", "watchdog"] if on else []
+                self.assertEqual(trace, ["oneshot", "data", "update boot", *watchdog, "rigol"])
+                self.assertEqual((root / "sys/kernel/panic").exists(), on)
+                self.assertEqual((root / "sys/kernel/softlockup_panic").exists(), on)
+                expected = [] if key != "on" or not oneshot else not_verified if oneshot == 2 else not_restored
+                self.assertEqual(warnings, expected)
+
+    # Break it catches: an unchecked sysctl write, so the kicker starts with kernel.panic or softlockup_panic left
+    # off, or kernel.panic left at 10 when the second write fails
+    def test_the_kicker_stays_off_when_a_panic_setting_cannot_be_written(self):
+        # A directory in place of a file refuses the write also for root; no sys/kernel stands for a missing /proc/sys.
+        for case in ("no /proc/sys", "panic refused", "softlockup_panic refused"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                kernel = root / "sys/kernel"
+                if case != "no /proc/sys":
+                    kernel.mkdir(parents=True)
+                    (kernel / case.split()[0]).mkdir()
+                result, trace, warnings = self.start_watchdog_step(root, "on", 0)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(trace, ["oneshot", "data", "update boot", "count", "rigol"])
+                self.assertEqual(warnings, [["warn", "Watchdog",
+                                             "Off: kernel.panic or kernel.softlockup_panic not written"]])
+                self.assertNotEqual((root / "oos-watchdog.log").read_text(), "")
+                if case == "softlockup_panic refused":
+                    self.assertEqual((kernel / "panic").read_text(), "0\n")
+
 
 class DataMount(unittest.TestCase):
     def setUp(self):

@@ -81,7 +81,8 @@ SD card (stock layout, boot.md)
  ├─ backup     copy of the stock boot image (fallback), rollback slot, /oos data partition (update.md)
  └─ rigol      stock data incl. /rigol/data/cal_*.hex; OOS mounts it read only (oos-mount-rigol)
 
-initramfs /etc/rcS:  oos-oneshot (KRNL back, next power-on = stock) + start count -> oos-board early (FPGA BOOT command) ->
+initramfs /etc/rcS:  oos-oneshot (KRNL back, next power-on = stock) + start count ->
+                     with boot.watchdog = on: panic restart + oos-watchdog (kicker) -> oos-board early (FPGA BOOT command) ->
                      network in the background -> SSH (when on: password or key) -> oos-board drivers (touch edt-ft5x06, beeper pwm-gpio) ->
                      oos-ui (start-up screen) -> in the background oos-mount-stock (read only) +
                      oos-board bring-up (oos-fpgad cold-boot --execute --power-on) (order and status: boot.md)

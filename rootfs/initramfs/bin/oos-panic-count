@@ -1,0 +1,66 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# oos-panic-count - may this start restart by itself after a kernel panic? rcS asks once per start with
+# `boot.watchdog = on`, before it sets kernel.panic and starts the kicker (docs/boot.md, "Watchdog and panic restart").
+# Exit 0: yes. Exit 1: no, with the reason on stdout: three panic restarts in a row within 10 minutes (the next panic
+# halts, and the owner sees it), or no writable /oos to count them in.
+# Evidence of a panic is a dmesg record in pstore whose header says `Panic`; its MD5 sum tells it from a record that
+# was counted already (pstore keeps a record until something clears it). No wall clock: the time between panics is
+# the uptime at each panic (the last kernel time stamp of its record) plus the 10 s before the restart.
+# The counter is /oos/panic-restarts (docs/boot.md, "Panic counter"): `seen SUM` per counted record, the newest eight,
+# and `chain UPTIME BOOT_ID` per panic restart in a row (the boot id of the start that counted it). A start without a
+# new record ends the chain; so does a start that says no, so that after the owner's power cycle the count begins again.
+# Written only when it changes, as a new file renamed over the old one, and only while /oos is mounted writable.
+P=${OOS_PROC:-/proc}
+D=${OOS_DATA:-/oos}
+PS=${OOS_PSTORE:-/sys/fs/pstore}
+F=$D/panic-restarts
+LIMIT=3
+WINDOW_S=600
+# panic=10: the seconds from a panic to the restart
+DELAY_S=10
+
+awk -v d="$D" '$2 == d && $4 ~ /^rw(,|$)/ { w = 1 } END { exit !w }' "$P/mounts" 2>/dev/null ||
+	{ echo "Off: no writable $D to count panics"; exit 1; }
+awk -v p="$PS" '$2 == p && $3 == "pstore" { m = 1 } END { exit !m }' "$P/mounts" 2>/dev/null ||
+	mount -t pstore pstore "$PS" 2>/dev/null
+boot=$(cat "${OOS_BOOT_ID:-$P/sys/kernel/random/boot_id}" 2>/dev/null)
+case "$boot" in '' | *[!0-9A-Za-z-]*) boot=- ;; esac
+
+old=$( [ ! -e "$F" ] || grep -E '^(seen [0-9a-f]+|chain [0-9]+ [0-9A-Za-z-]+)$' "$F")
+seen=$(printf '%s\n' "$old" | grep '^seen ')
+chain=$(printf '%s\n' "$old" | grep '^chain ')
+new=
+for r in "$PS"/dmesg-*; do
+	[ -f "$r" ] && head -n 1 "$r" | grep -q '^Panic#' || continue
+	sum=$(md5sum < "$r" | cut -d' ' -f1)
+	printf '%s\n' "$seen" | grep -qx "seen $sum" && continue
+	up=$(awk 'match($0, /\[ *[0-9]+\.[0-9]+\]/) { t = substr($0, RSTART + 1, RLENGTH - 2) + 0; if (t > m) m = t }
+		END { printf "%d\n", m }' "$r")
+	seen=$(printf '%s\nseen %s\n' "$seen" "$sum")
+	chain=$(printf '%s\nchain %s %s\n' "$chain" "$up" "$boot")
+	new=1
+done
+[ -n "$new" ] || chain=
+verdict=0
+n=$(printf '%s\n' "$chain" | grep -c '^chain ')
+if [ "$n" -ge $LIMIT ]; then
+	# from the first of the last three panics to the third: the two runs after it, each with its restart
+	t=$(printf '%s\n' "$chain" | grep '^chain ' | tail -n $((LIMIT - 1)) |
+		awk -v d=$DELAY_S '{ s += $2 + d } END { print s }')
+	if [ "$t" -le $WINDOW_S ]; then
+		echo "Off: $LIMIT panic restarts within $t s; the next panic halts"
+		verdict=1
+		chain=
+	fi
+fi
+want=$(printf '%s\n%s\n' "$(printf '%s\n' "$seen" | grep '^seen ' | tail -n 8)" "$chain" | grep -v '^$')
+if [ "$want" != "$old" ]; then
+	{ printf '%s\n' "$want" > "$F.new" && mv -f "$F.new" "$F" && timeout 3 sync; } 2>/dev/null || {
+		rm -f "$F.new"
+		echo "Off: $F not written"
+		exit 1
+	}
+fi
+exit $verdict

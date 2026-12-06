@@ -72,6 +72,65 @@ class KexecInstallStart(unittest.TestCase):
             if opted_in and restart_result:
                 self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
 
+    # Break it catches: panic restart or the kicker with the key off, after a one-shot that failed (a restart could
+    # start OOS again and again) or only restored the selection unverified, after the counter said no, or in an
+    # install start; and a call order that changes
+    def test_the_watchdog_starts_only_with_the_key_a_verified_selection_and_the_counter(self):
+        rcs = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
+        # the kicker in the foreground, so that its call is in order
+        source = rcs.split("# 1)")[0].replace("> /dev/null 2>&1 &)", "> /dev/null 2>&1)")
+        self.assertIn("/bin/oos-watchdog", source)
+        for key, oneshot, count, word, result in itertools.product(
+                ("", "off", "on"), (0, 1, 2), (0, 1), ("", "oos.kexec=install"), (0, 10)):
+            with self.subTest(key=key, oneshot=oneshot, count=count, word=word, result=result), \
+                    tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                for sub in ("bin", "tmp", "oos", "sys/kernel"):
+                    (d / sub).mkdir(parents=True)
+                (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
+                calls = d / "calls"
+                for name, code in (("oos-oneshot", oneshot), ("oos-mount-data", 0), ("oos-update", result),
+                                   ("oos-mount-rigol", 0), ("sync", 0), ("oos-panic-count", count),
+                                   ("oos-watchdog", 0)):
+                    f = d / "bin" / name
+                    f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\necho "Off: counted"\nexit {code}\n')
+                    f.chmod(0o755)
+                setsid = d / "bin/setsid"
+                setsid.write_text('#!/bin/sh\nexec "$@"\n')
+                setsid.chmod(0o755)
+                conf = d / "bin/oos-conf"
+                conf.write_text((ROOT / "rootfs/initramfs/bin/oos-conf").read_text())
+                conf.chmod(0o755)
+                settings = d / "system.conf"
+                settings.write_text(f"boot.watchdog = {key}\n" if key else "")
+                script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{d}/bin/oos-")
+                script = script.replace("/oos/", f"{d}/oos/")
+                r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
+                                   env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls),
+                                            OOS_PROC=str(d), OOS_CONF_FILES=str(settings)))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got = [line.strip() for line in calls.read_text().splitlines()]
+                install = result == 10 or word
+                asked = key == "on" and oneshot == 0 and not install
+                started = asked and count == 0
+                watchdog = ["oos-panic-count"] * asked + ["oos-watchdog"] * started
+                later = [] if install else ["oos-mount-rigol"]
+                self.assertEqual(got, ["oos-oneshot", "oos-mount-data", "oos-update boot", *watchdog, *later])
+                for name, value in (("panic", "10"), ("softlockup_panic", "1")):
+                    f = d / "sys/kernel" / name
+                    self.assertEqual(f.read_text() if f.exists() else None, value + "\n" if started else None)
+                status = d / "tmp/oos-boot.status"
+                warnings = [line.split("\t")[1:] for line in status.read_text().splitlines()
+                            if line.split("\t")[1] == "warn"] if status.exists() else []
+                expected = []
+                if key == "on" and not install and oneshot == 2:
+                    expected = [["warn", "Watchdog", "Off: the boot selection was not verified"]]
+                elif key == "on" and not install and oneshot:
+                    expected = [["warn", "Watchdog", "Off: the boot selection was not restored"]]
+                elif asked and count:
+                    expected = [["warn", "Watchdog", "Off: counted"]]
+                self.assertEqual(warnings, expected)
+
     def test_the_install_kernel_never_loads_or_starts_acquisition(self):
         source = (ROOT / "rootfs/board/dho/bin/oos-board").read_text()
         with tempfile.TemporaryDirectory() as tmp:

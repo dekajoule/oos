@@ -220,7 +220,8 @@ class Scripts(unittest.TestCase):
             for initial in (b"OOSK", b"KRNL"):
                 with self.subTest(update=update, initial=initial):
                     code, log, magic = self.oneshot(parm(), initial, update)
-                    self.assertEqual((code, magic), (0, b"KRNL"), log)
+                    # restored (or already stock) but not verified: rcS leaves panic restart off on 2
+                    self.assertEqual((code, magic), (2, b"KRNL"), log)
                     self.assertIn("disarm failed", log)
                     self.assertIn("shell fallback", log)
                     self.assertIn("stock", log)
