@@ -341,13 +341,53 @@ Measured on a DHO804 (2026-11-24) with a supervised watchdog: payload 89.1 MB, j
 The invariant is `last ping age + jump to first message + first message to takeover + 5 s <= watchdog period`.
 Allowing a 1 s last-ping age gives `1 + 7.7 + 5.13 + 5 = 18.83 s <= 21.5 s`, leaving 7.67 s before expiry.
 The 90 MiB ceiling is a growth guard just above that 89.1 MB, not a validated maximum.
+The kicker's own period does not fit: a last ping 5 s old gives `5 + 7.7 + 5.13 + 5 = 22.83 s`; the largest age that
+keeps the margin is 3.67 s. So a kexec start pings the watchdog itself, as its last step before the jump: after the
+jump's own sync, right before `reboot(KEXEC)` (`kexec::jump` in `hal/src/update/kexec.rs`).
 
-Whether the hardware watchdog runs under OOS at all is not verified yet. What the build shows: the kernel has the
-DesignWare watchdog driver with `CONFIG_DW_WATCHDOG=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` and
+The handoff (`hal/src/update/kexec/watchdog.rs`), only while the kicker `oos-watchdog` runs (`boot.watchdog = on`,
+[boot.md](boot.md#watchdog-and-panic-restart)); without it a kexec start does what it did before:
+
+1. Once the new kernel is loaded and before anything is stopped, `oos-update` sends the kicker SIGUSR1 and waits up
+   to 3 s for `/tmp/oos-watchdog.paused`: the kicker closed the device without the magic close, so the counter runs
+   on. Then it opens `/dev/watchdog` and pings it. A kicker that does not answer, a device that does not open, or a
+   first ping that fails refuses the start with nothing stopped, and the kicker is told to go on (SIGUSR2).
+2. Nothing pings the device in the background while `oos-update` holds it: it pings only at these checkpoints, and
+   the steps between them have these limits:
+
+   | Ping | After | Time since the ping before |
+   |---|---|---|
+   | 1 | the device was opened (step 1) | |
+   | 2 | the watcher, oos-ui and its loop, the network links and the display stopped | oos-ui: TERM, then KILL, at most 5 s; the rest has no time limit of its own |
+   | 3 | `oos-board kexec-quiesce` (the FPGA link down) | no time limit of its own |
+   | 4 | `oos-data-close close` and the jump's own sync; right before `reboot(KEXEC)`, nothing in between | at most 7 s (stick 1 s, sync 3 s, remount 3 s), then the jump's sync, which has no limit of its own and after the close finds nothing to write |
+
+   The longest gap with a time limit is the 7 s of the close, well below the kicker's 30 s timeout (`-T 30`), which
+   the device keeps: the kernel pings the hardware's shorter period on its own, up to 30 s after the last ping
+   (reported, not yet verified on hardware here: [boot.md](boot.md#watchdog-and-panic-restart);
+   `hal/tests/data_close.rs` keeps the order and the close's limits). A step that hangs longer than 30 s between
+   two checkpoints lets the watchdog expire and reset the scope; that is the intended safety net, not a keepalive
+   that is missing. A ping that fails at checkpoint 2 or 3 ends the start there, like a jump that returned: nothing
+   after it runs, nothing is installed; with the FPGA link still up what was stopped comes back, with it down the
+   scope restarts warm (`kexec::watchdog::run`, its unit tests).
+3. When the start returns, a checkpoint ping fails, or the FPGA link cannot be stopped, it closes the device without
+   the magic close and sends SIGUSR2; the kicker takes the device again at once, also out of a backoff sleep (after
+   60 s by itself, should the signal not come, and then it retries a failed open every second while `oos-update` may
+   still hold the device).
+   The signal goes only to the kicker that gave the device away: its pid must still name `oos-watchdog` with the
+   start time recorded at the hand-over (`/proc/<pid>/stat` field 22), else nothing is signalled. Should `oos-update`
+   die while it holds the device, the device is closed without the magic close and nothing pings it: the watchdog
+   resets the scope 30 s after the last ping, before the kicker's own 60 s are up.
+
+Whether the hardware watchdog runs under OOS without the key is not verified yet. What the build shows: the kernel has
+the DesignWare watchdog driver with `CONFIG_DW_WATCHDOG=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` and
 `CONFIG_WATCHDOG_OPEN_TIMEOUT=0` (`kernel/config`), so a watchdog found running at start-up is pinged by the kernel
-for as long as nothing opens it; and nothing in `rootfs/` opens `/dev/watchdog` (busybox's `watchdog` applet is built
-but never started). So on OOS the "watchdog userspace open" step of the measurement above does not exist; a running
-watchdog is taken over by the next kernel's driver. Whether the loader starts it is read on a unit from
+for as long as nothing opens it. Without the key nothing in `rootfs/` opens `/dev/watchdog`, so the "watchdog
+userspace open" step of the measurement above does not exist; a running watchdog is taken over by the next kernel's
+driver. With `boot.watchdog = on` userspace does open it: the kicker on an ordinary start, and `oos-update` from the
+hand-over to the jump of a kexec start (above). The kexec install start does not start the kicker
+([boot.md](boot.md#watchdog-and-panic-restart)), so there too the next kernel's driver pings the counter it finds
+running until the install restarts the scope. Whether the loader starts the watchdog is read on a unit from
 `/sys/class/watchdog/watchdog0/state` and `timeout`. Reading on a DHO804 running OOS build 20261130-073252
 (kernel 6.12.115), reported on 2026-11-30, from sysfs: `identity` Synopsys DesignWare Watchdog, `state` inactive,
 `timeout` 30, `min_timeout` 1, `max_timeout` 0, `timeleft` 0, `bootstatus` 0, `nowayout` 0. The kernel log has

@@ -486,17 +486,15 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
         undo(&e, None);
     }
     drop(s);
-    tell(&format!("build {} loaded; restarting into it by kexec, where it installs itself", short));
-    // under the update lock: a write of the start-up watcher (a rollback, the persist arm) finishes first, then the
-    // watcher is stopped, so no card write runs into the restart
-    stop_watcher();
-    stop_ui();
-    let q = quiesce();
-    // the FPGA link down before the next kernel reloads the FPGA; a driver that stays loaded refuses the kexec start,
-    // and with the link half down this build cannot go on: it restarts warm, nothing installed
-    let released = match board_quiesce() {
-        Ok(released) => released,
-        Err(why) => {
+    // the hardware watchdog from its kicker (`boot.watchdog = on`) before anything is stopped, pinged after each step
+    // and last right before the jump: a kicker that does not let go, or a failed first ping, refuses the start here
+    // with nothing changed; a later failed ping ends it like a failed jump
+    let mut steps = Start { short: short.clone(), stopped: None };
+    match kexec::watchdog::run(kexec::watchdog::System { signal }, &mut steps) {
+        kexec::watchdog::Back::Refused(e) => undo(&e, None),
+        // the FPGA link down before the next kernel reloads the FPGA; a driver that stays loaded refuses the kexec
+        // start, and with the link half down this build cannot go on: it restarts warm, nothing installed
+        kexec::watchdog::Back::Board(why) => {
             let _ = kexec::unload();
             let event = format!("kexec start of build {} refused ({}): nothing installed", short, why);
             let _ = update::kexec_refused(&lock, sp, &event);
@@ -507,30 +505,62 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
             ));
             restart()
         }
-    };
-    // The read-only lock descriptor keeps the staged slot protected across the remount and kexec start.
-    // the kernel does not sync or unmount on kexec: the stick unmounted, everything synced, /oos read only
-    match oos_hal::fsutil::data_close("close") {
-        Ok(l) => out!("{}", l),
-        Err(e) => {
-            unsafe { libc::sync() };
-            out!("warning: {}; synced", e);
+        kexec::watchdog::Back::Failed { why, released: false } => undo(&why, steps.stopped.as_ref()),
+        kexec::watchdog::Back::Failed { why: e, released: true } => {
+            // the FPGA link is down by now (`board_quiesce`): oos-ui cannot run on it again, a warm restart brings it
+            // back. /oos may have gone read only for the jump: writable again first, or the mark stays and the next
+            // start reports a hang
+            let _ = kexec::unload();
+            reopen_data();
+            let event = format!("kexec start of build {} failed ({}): nothing installed", short, e);
+            if let Err(c) = update::kexec_refused(&lock, sp, &event) {
+                out!("warning: {}", c);
+            }
+            notice(&format!("Update {}: the kexec start failed ({}); nothing installed, restarting", short, e));
+            restart()
         }
     }
-    let e = kexec::start();
-    if !released {
-        undo(&e, Some(&q));
+}
+
+/// The steps of a kexec start on the unit (`kexec::watchdog::Steps`); `stopped`: what `stop` stopped, for the undo.
+#[cfg(target_os = "linux")]
+struct Start {
+    short: String,
+    stopped: Option<Quiet>,
+}
+
+#[cfg(target_os = "linux")]
+impl kexec::watchdog::Steps for Start {
+    fn stop(&mut self) {
+        tell(&format!("build {} loaded; restarting into it by kexec, where it installs itself", self.short));
+        // under the update lock: a write of the start-up watcher (a rollback, the persist arm) finishes first, then
+        // the watcher is stopped, so no card write runs into the restart
+        stop_watcher();
+        stop_ui();
+        self.stopped = Some(quiesce());
     }
-    // the FPGA link is down by now (`board_quiesce`): oos-ui cannot run on it again, a warm restart brings it back.
-    // /oos went read only for the jump: writable again first, or the mark stays and the next start reports a hang
-    let _ = kexec::unload();
-    reopen_data();
-    let event = format!("kexec start of build {} failed ({}): nothing installed", short, e);
-    if let Err(c) = update::kexec_refused(&lock, sp, &event) {
-        out!("warning: {}", c);
+
+    fn board(&mut self) -> Result<bool, String> {
+        board_quiesce()
     }
-    notice(&format!("Update {}: the kexec start failed ({}); nothing installed, restarting", short, e));
-    restart()
+
+    fn close(&mut self) {
+        // The read-only lock descriptor keeps the staged slot protected across the remount and kexec start.
+        // the kernel does not sync or unmount on kexec: the stick unmounted, everything synced, /oos read only
+        match oos_hal::fsutil::data_close("close") {
+            Ok(l) => out!("{}", l),
+            Err(e) => {
+                unsafe { libc::sync() };
+                out!("warning: {}; synced", e);
+            }
+        }
+    }
+
+    // the watchdog's last ping after the jump's own sync, right before reboot(KEXEC): its age counts against the next
+    // kernel's takeover (budget.rs); a failed ping refuses the jump
+    fn jump(&mut self, last: impl FnOnce() -> Result<(), String>) -> String {
+        kexec::start(last)
+    }
 }
 
 /// Retry a failed orderly restart once with BusyBox's forced restart, as rcS does after an install.
@@ -660,10 +690,7 @@ fn stop_ui() {
         pids.extend(ui_pid(None));
         pids
     };
-    let kill = |pid: u32, sig| unsafe {
-        libc::kill(pid as i32, sig);
-    };
-    if !stop_all(find, kill, || std::thread::sleep(std::time::Duration::from_millis(100))) {
+    if !stop_all(find, signal, || std::thread::sleep(std::time::Duration::from_millis(100))) {
         tell("oos-ui or oos-ui-loop still runs after 5 s");
     }
 }
@@ -695,9 +722,15 @@ fn stop_watcher() {
         let args: Vec<&[u8]> = cmd.split(|&b| b == 0).collect();
         let is_update = args.first().is_some_and(|a0| a0.ends_with(b"oos-update"));
         if is_update && args.get(1) == Some(&&b"watch"[..]) {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            signal(pid, libc::SIGKILL);
         }
     }
+}
+
+/// Sends `sig` to `pid`; a process that is gone already is no error here.
+#[cfg(target_os = "linux")]
+fn signal(pid: u32, sig: i32) {
+    unsafe { libc::kill(pid as i32, sig) };
 }
 
 /// rcS, in the start by kexec: this kernel reached rcS and found the card and /oos. Now the package is installed for

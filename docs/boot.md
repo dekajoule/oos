@@ -298,9 +298,9 @@ device is closed without the magic close (the counter runs on from the last ping
 `/tmp/oos-watchdog.paused`; SIGUSR2 starts it again at once, also out of a backoff sleep, and without one it takes the
 device again after 60 s. For 60 s after a pause a start that fails (the other program may still hold the device) is
 tried again every second, not after a growing delay. SIGTERM (init at shutdown) ends it with the magic close.
-A kexec start of an update does not use the hand-over yet; that follows separately. Until then `boot.watchdog` stays
-off on a unit that installs updates by kexec: the kicker's last ping can be 5 s old at the jump, more than the margin
-of [update.md](update.md#kexec-payload-and-watchdog-margin) allows.
+A kexec start of an update uses it: `oos-update` takes the device before it stops anything, pings it at its
+checkpoints and last of all right before the jump, because the kicker's last ping can be 5 s old at the jump, more
+than the margin allows ([update.md](update.md#kexec-payload-and-watchdog-margin)).
 
 What the kernel does with the device, from the build (`kernel/config`): `CONFIG_DW_WATCHDOG=y`, without
 `CONFIG_WATCHDOG_NOWAYOUT`, so the magic close is honoured. Reported for a DHO804 in the public fork
