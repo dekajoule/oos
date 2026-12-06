@@ -44,6 +44,25 @@ const HDR: usize = 28;
 /// One block group of cal_vertical: four channels of 801 records.
 const GROUP_RECS: usize = 4 * 801;
 
+/// The smallest cal_vertical payload: one block group of 56-byte records.
+pub(crate) const VERTICAL_MIN: usize = GROUP_RECS * 56;
+
+/// What `calfile::check` asks of a cal_vertical.hex file beyond its container: scale keys in order and every gain code
+/// in range (issue #37: records read at the wrong place give both).
+pub(crate) fn check_vertical(file: &[u8]) -> Result<(), &'static str> {
+    if file.len() < HDR + VERTICAL_MIN {
+        return Err("too short");
+    }
+    let cal = Cal::from_bytes(&[0; HDR + 128], &[0; HDR + 320], &[0; HDR + 320], file.to_vec());
+    if !cal.keys_in_order() {
+        return Err("scale keys out of order");
+    }
+    if !cal.codes_in_range() {
+        return Err("a gain code out of range");
+    }
+    Ok(())
+}
+
 /// Bytes per cal_vertical record for a payload of `len` bytes. 56 on the units seen so far (three or four block groups);
 /// a DHO804 was reported with one group of 64-byte records, the 56 bytes and two more i32 (issue #37). A payload that is
 /// no whole number of either keeps 56, as before.
@@ -75,47 +94,33 @@ impl Cal {
         c
     }
 
-    /// Loads the four files, each from the first valid copy (both CRCs checked): OOS's own self-cal result
-    /// (`calfile::OOS_CAL_DIR`), then `dir` (the factory /rigol/data, read only), then `dir/default`.
+    /// Loads the four files, each from the first copy `calfile::check` accepts: OOS's own self-cal result (the
+    /// selected set of `calfile::OOS_CAL_DIR`, else its flat files), then `dir` (the factory /rigol/data, read only),
+    /// then `dir/default`.
     pub fn load(dir: &str) -> std::io::Result<Cal> {
         Ok(Self::load_from(dir)?.0)
     }
 
     /// `load` and where each file came from.
     pub fn load_from(dir: &str) -> std::io::Result<(Cal, Vec<(String, String)>)> {
-        let def = format!("{}/default", dir.trim_end_matches('/'));
-        let dirs = [crate::dho::calfile::OOS_CAL_DIR, dir, def.as_str()];
+        Self::load_with(&crate::dho::calfile::own_dir(crate::dho::calfile::OOS_CAL_DIR), dir)
+    }
+
+    /// `load_from` with OOS's own folder `own` (`calfile::selection(..).dir`).
+    pub fn load_with(own: &str, dir: &str) -> std::io::Result<(Cal, Vec<(String, String)>)> {
         let mut from = Vec::new();
         let mut rd = |n: &str| {
-            let (b, d) = crate::dho::calfile::load_first(n, &dirs).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, format!("{}: no valid copy in {:?}", n, dirs))
+            let (b, d) = crate::dho::calfile::current_in(n, own, dir).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, format!("{}: no valid copy in {}, {}", n, own, dir))
             })?;
             from.push((n.to_string(), d));
             Ok::<_, std::io::Error>(b)
         };
+        // the sizes `from_bytes` needs, the order of the scale keys and the range of the gain codes (issue #37: a file
+        // read at the wrong place is not used, the scope starts uncalibrated instead of stopping) are in the check
         let (lsb, zero, bw, vert) =
             (rd("cal_lsb.hex")?, rd("cal_afe_zero.hex")?, rd("cal_afe_bandwidth.hex")?, rd("cal_vertical.hex")?);
-        // a good CRC says nothing about the length: `from_bytes` needs these sizes
-        if lsb.len() < HDR + 128 || zero.len() < HDR + 320 || bw.len() < HDR + 320 || vert.len() < HDR + GROUP_RECS * 56
-        {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "calibration file too short"));
-        }
-        let cal = Cal::from_bytes(&lsb, &zero, &bw, vert);
-        // records read at the wrong place give scale keys out of order, and gain codes that index past their tables
-        // (issue #37): such a file is not used, the scope starts uncalibrated instead of stopping
-        if !cal.keys_in_order() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "cal_vertical.hex: scale keys out of order",
-            ));
-        }
-        if !cal.codes_in_range() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "cal_vertical.hex: a gain code out of range",
-            ));
-        }
-        Ok((cal, from))
+        Ok((Cal::from_bytes(&lsb, &zero, &bw, vert), from))
     }
 
     /// Record `idx` of channel `ch` in block group `var`. Older files have 12 blocks instead of 16: their last group

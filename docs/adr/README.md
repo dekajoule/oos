@@ -114,6 +114,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0095](system/0095-memory-pressure-stops-acquisition-before-exit.md) | system | High process memory (RSS) stops acquisition before a leak exit | proposed |
 | [0098](code/0098-every-draw-adapter-shares-one-batch-contract.md) | code | Every draw adapter shares one batch and ownership contract | accepted |
 | [0099](code/0099-idn-names-the-build-in-its-fourth-field-after-a-release-of-notice.md) | code | `*IDN?` names the build in its fourth field, after a release of notice | proposed |
+| [0101](hardware/0101-self-calibration-results-are-one-selected-set.md) | hardware | The self-calibration's results are one set, selected by a record that is written last | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents
