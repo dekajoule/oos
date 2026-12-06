@@ -106,6 +106,10 @@ case $cmd in
 	if [ -f "$STATE/watched" ]; then echo 40; echo 0; exit 1; else : > "$STATE/watched"; echo 20; echo 1; fi ;;
 *dmesg*)
 	case ${VERDICT:-good} in empty) exit 0 ;; down) exit 255 ;; esac
+	if [ "${VERDICT:-good}" = benign ]; then
+		echo "oos-update: selection restored after a checked flush; one write failed and was retried"
+		echo "start-up: 9.97 end"; exit 0
+	fi
 	if [ "${VERDICT:-good}" = rolledback ]; then
 		echo "oos-update: trial of build B not confirmed: build A restored, rolled back"; echo "start-up: 9.97 end"; exit 0
 	fi
@@ -388,6 +392,14 @@ class BenchPower(unittest.TestCase):
         rc, out, _ = self.run_tool("cycle", "--until-up", power="mcu", VERDICT="rolledback")
         self.assertEqual(rc, 3, out)
         self.assertIn("rolled back", out)
+
+    def test_a_word_alone_does_not_make_a_start_bad(self):
+        # `restored` and `failed` in a line that is no failure line of oos-update (a selection put back after a checked
+        # flush, a write that was retried): a good start, with either wait
+        for wait in ("--until-up", "--until-started"):
+            rc, out, _ = self.run_tool("cycle", wait, power="mcu", VERDICT="benign")
+            self.assertEqual(rc, 0, f"{wait}: {out}")
+            self.assertIn("selection restored", out)
 
     def test_a_restart_not_known_to_be_sent(self):
         # the session ended after `closed` and before `sent`: the tool does not know whether the frame went. Without a

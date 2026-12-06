@@ -316,7 +316,11 @@ judge() {
 		echo "bench-power.sh: the start could not be judged (no answer, or no start-up line)" >&2
 		exit 3
 	fi
-	if printf '%s\n' "$1" | grep -qiE 'failed|not clean|by hand|restored|rolled back|^start-up:.*abort'; then
+	# the failure lines of oos-update (fpgad/src/bin/oos-update.rs, hal/src/update/mod.rs), by their phrases: "failed its
+	# first start", "rollback FAILED", "rolled back from A to B", "start not clean", "oos-ui stopped by hand", and a
+	# start-up that ends in abort. A bare "restored" or "failed" is no failure: a healthy start may log it some day
+	if printf '%s\n' "$1" |
+		grep -qiE 'failed its first start|rollback failed|rolled back|start not clean|stopped by hand|^start-up:.*abort'; then
 		echo "bench-power.sh: the start was not good" >&2
 		exit 3
 	fi
