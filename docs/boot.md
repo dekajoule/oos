@@ -399,6 +399,14 @@ admitted, and runs `oos-data-close close`. The flush waits for the setup writer 
 write not finished by then is left behind, the close goes ahead, and the flush adds `not finished: startup setup` to the
 report and creates `/tmp/oos-data.unclean`.
 
+Owners still out when the action is handed on at the bound (the held save, a WLAN join or forget, the setup write the
+flush left behind) are told so and write nothing from their next access to the card on (`... not written: the card is
+closing` in the log); a self-calibration whose measurements end after the tap writes nothing either. A write already
+begun cannot be stopped: it finishes or is cut by the close. The startup setup, the saved WLAN networks and each
+calibration file are replaced in one step (a temporary file and a rename), so each keeps its old or its new content,
+never a part of both; the files of one self-calibration are replaced one after the other, not yet as one set. The
+report names the owners that did not finish, and the next start shows it.
+
 While the drain runs, `/oos/oos-close.report` holds `begun`; a clean drain removes it. A drain that gave up replaces it
 with the owners that did not finish (`not finished: WLAN save, self-cal`, or `USB stick (no answer from oos-usb)`) and
 creates `/tmp/oos-data.unclean`. `oos-data-close close` creates `/tmp/oos-closing` itself as well (the kexec start and

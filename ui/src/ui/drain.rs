@@ -9,11 +9,15 @@
 //! answered for the stick, or after `BOUND` of real time, whatever the frame rate. A drain that gave up is written to
 //! `/oos/oos-close.report` and marked unclean for `oos-data-close`, which then does not make /oos writable again; the
 //! next start reports the file once and removes it. Settings changed after the tap (system.conf, the greeting's mark)
-//! stay in RAM; the automatic setup writer promotes nothing, and its last flush is bounded (startup_store.rs).
+//! stay in RAM; the automatic setup writer promotes nothing, and its last flush is bounded (startup_store.rs). Owners
+//! still out when the action is handed on at the bound are told so (`Closing::handed`) and write nothing from their
+//! next card access on; a write already begun cannot be stopped.
 
 use super::*;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long the drain waits for the owners and oos-usb: real time, not the screen's clock, which moves at most 0.2 s
@@ -84,6 +88,9 @@ pub(super) struct Closing {
     held: Option<Receiver<std::io::Result<()>>>,
     /// a settings change was kept in RAM since close began, and the log says so
     kept: bool,
+    /// the action is handed on, to `oos-data-close close`: the owners' threads check it before they write the card
+    /// (the held save, the WLAN save) and skip the write. Cleared only by a clean return to Open.
+    handed: Arc<AtomicBool>,
 }
 
 impl Ui {
@@ -113,6 +120,11 @@ impl Ui {
             eprintln!("oos-ui: shutting down: {} kept in RAM, not written (also later changes)", what);
         }
         true
+    }
+
+    /// What an owner's thread checks right before it writes the card: set once the action is handed on.
+    pub(super) fn close_handed(&self) -> Arc<AtomicBool> {
+        self.close.handed.clone()
     }
 
     /// `activate` of `it`: refused when it is one of `SAVES` and close has begun.
@@ -220,6 +232,8 @@ impl Ui {
                 self.close.phase = if shut { Phase::Shut } else { Phase::Open };
                 startup_store::gate(if shut { startup_store::Gate::Shut } else { startup_store::Gate::Open });
                 self.close.kept &= shut;
+                // owners write again after a clean return
+                self.close.handed.store(shut, Ordering::SeqCst);
                 if shut {
                     eprintln!("oos-ui: power did not go; writes stay refused until the next start");
                 } else if let Some(d) = d {
@@ -259,6 +273,8 @@ impl Ui {
                 }
             }
         }
+        // an owner still out writes nothing from its next card access on
+        self.close.handed.store(true, Ordering::SeqCst);
         self.close.phase = Phase::Handed;
         self.power.action = Some(a);
     }
@@ -279,15 +295,26 @@ impl Ui {
             return eprintln!("oos-ui: held save refused: {}", if self.closing() { "closing" } else { "one is out" });
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let handed = self.close_handed();
         let job = move || {
             std::thread::sleep(std::time::Duration::from_secs_f64(secs.clamp(0.0, 600.0)));
-            let _ = tx.send(crate::store::write(&data.join("oos-holdsave.txt"), format!("{}\n", secs).as_bytes()));
+            let _ = tx.send(held_write(&data, secs, &handed));
         };
         if std::thread::Builder::new().name("holdsave".into()).spawn(job).is_ok() {
             eprintln!("oos-ui: held save admitted for {} s", secs);
             self.close.held = Some(rx);
         }
     }
+}
+
+/// The held save's write, after its wait: `oos-holdsave.txt` in `data`, nothing once the action was handed on
+/// (`handed`).
+fn held_write(data: &Path, secs: f64, handed: &AtomicBool) -> std::io::Result<()> {
+    if handed.load(Ordering::SeqCst) {
+        eprintln!("oos-ui: held save not written: the card is closing");
+        return Err(std::io::Error::other("not written: the card is closing"));
+    }
+    crate::store::write(&data.join("oos-holdsave.txt"), format!("{}\n", secs).as_bytes())
 }
 
 /// The report the last close left on the card (`data`), once: its lines in one, and the file removed.
@@ -410,10 +437,15 @@ mod tests {
         assert_eq!(f.ui.power.action, Some(PowerAction::Restart));
         assert_eq!(f.file("tmp/oos-data.unclean").as_deref(), Some(""), "oos-data-close will not reopen");
         assert_eq!(f.file("oos/oos-close.report").as_deref(), Some("not finished: held save\n"));
+        // the held save's thread, done waiting after the action was handed on, writes nothing
+        let handed = f.ui.close_handed();
+        assert!(held_write(&f.dir.join("oos"), 1.0, &handed).is_err());
+        assert_eq!(f.file("oos/oos-holdsave.txt"), None);
         // the power did not go: writes stay refused
         f.ui.power.action = None;
         f.frame(0.1);
         assert!(f.ui.closing());
+        assert!(handed.load(Ordering::SeqCst), "the owners left behind still write nothing");
         // the next start
         f.swap(testkit::demo_ui());
         f.frame(0.1);
@@ -514,8 +546,11 @@ mod tests {
         assert_eq!(f.ui.power.action.take(), Some(PowerAction::Off));
         // the main loop's close and reopen, as `oos-data-close` does them: the reopen removes the closing marks
         let _ = std::fs::remove_file(f.dir.join("tmp/oos-closing"));
+        assert!(f.ui.close_handed().load(Ordering::SeqCst));
         f.frame(0.1);
         assert!(!f.ui.closing());
+        assert!(!f.ui.close_handed().load(Ordering::SeqCst), "owners write again");
+        assert!(held_write(&f.dir.join("oos"), 1.0, &f.ui.close_handed()).is_ok());
         assert_eq!(startup_store::gate_now(), startup_store::Gate::Open, "the setup writer promotes again");
         assert_eq!(f.file("tmp/oos-usb.closed"), None, "oos-usb mounts again");
     }

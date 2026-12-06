@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const STABLE: Duration = Duration::from_secs(10);
@@ -189,41 +190,56 @@ pub(crate) struct Startup {
     persisted: Option<String>,
     retry_at: Duration,
     retry_delay: Duration,
+    /// the flush of a power action left the writer behind at the bound and the close goes ahead: the writer's job,
+    /// still in hand, writes nothing from here on (`setup_write`)
+    cut: Arc<AtomicBool>,
+}
+
+/// One job of the setup writer: `text` to the card copy (`card`), then to the RAM copy (`temporary`). Nothing once
+/// `cut` is set: the card is being closed. A write already begun cannot be stopped; it replaces the file in one step
+/// (`write_atomic`), so the card keeps the old setup or the new one.
+fn setup_write(card: Option<&Path>, temporary: &Path, text: String, cut: &AtomicBool) -> Saved {
+    if cut.load(Ordering::SeqCst) {
+        eprintln!("oos-ui: startup setup not written: the card is closing");
+        return Err(std::io::Error::other("startup setup not written: the card is closing"));
+    }
+    if !crate::store::setup_on_card(card, &text) {
+        return Err(std::io::Error::other("startup setup card write failed"));
+    }
+    let opts = oos_hal::fsutil::Opts { dir_sync: oos_hal::fsutil::DirSync::Required, ..Default::default() };
+    oos_hal::fsutil::write_atomic(temporary, text.as_bytes(), &opts)?;
+    Ok(text)
 }
 
 impl Startup {
     pub(crate) fn spawn(temporary: PathBuf, card: Option<PathBuf>) -> Self {
         let card = card_unless_unclean(card_of_run(card, CARD_KEPT.load(Ordering::Relaxed)), Path::new(UNCLEAN));
-        Self::spawn_with(temporary, |temporary| {
+        Self::spawn_with(temporary, |temporary, cut| {
             Worker::spawn("startup-store", move |text: String| {
                 let held = take_hold(&HOLD_MS);
                 if !held.is_zero() {
                     eprintln!("oos-ui: setup write held for {} s", held.as_secs_f64());
                     std::thread::sleep(held);
                 }
-                if !crate::store::setup_on_card(card.as_deref(), &text) {
-                    return Err(std::io::Error::other("startup setup card write failed"));
-                }
-                let opts = oos_hal::fsutil::Opts { dir_sync: oos_hal::fsutil::DirSync::Required, ..Default::default() };
-                oos_hal::fsutil::write_atomic(&temporary, text.as_bytes(), &opts)?;
-                Ok(text)
+                setup_write(card.as_deref(), &temporary, text, &cut)
             })
         })
     }
 
     fn spawn_with(
         temporary: PathBuf,
-        spawn_worker: impl FnOnce(PathBuf) -> std::io::Result<Worker<String, Saved>>,
+        spawn_worker: impl FnOnce(PathBuf, Arc<AtomicBool>) -> std::io::Result<Worker<String, Saved>>,
     ) -> Self {
         let persisted = std::fs::read_to_string(&temporary).ok();
-        let worker = match spawn_worker(temporary) {
+        let cut = Arc::new(AtomicBool::new(false));
+        let worker = match spawn_worker(temporary, cut.clone()) {
             Ok(w) => Some(w),
             Err(e) => {
                 eprintln!("oos-ui: automatic setup storage unavailable: {}", e);
                 None
             }
         };
-        Self { worker, candidate: None, persisted, retry_at: Duration::ZERO, retry_delay: Duration::ZERO }
+        Self { worker, candidate: None, persisted, retry_at: Duration::ZERO, retry_delay: Duration::ZERO, cut }
     }
 
     #[cfg(test)]
@@ -261,7 +277,8 @@ impl Startup {
     }
 
     /// `flush`, waiting at most `bound` for the writer (None: for as long as it takes). False: the writer did not
-    /// finish in time; it is left to itself, and no later write is admitted.
+    /// finish in time; it is left to itself, its job in hand writes nothing from then on (`cut`), and no later write
+    /// is admitted.
     fn flush_within(&mut self, text: String, bound: Option<Duration>) -> bool {
         let report = |e: &dyn std::fmt::Display| eprintln!("oos-ui: startup flush: {}", e);
         let needs_flush = |persisted: Option<&str>| text.len() <= MAX_TEXT && persisted != Some(text.as_str());
@@ -280,8 +297,10 @@ impl Startup {
                 r => Some(r.map_err(std::io::Error::other).and_then(|r| r)),
             },
         };
+        let cut = self.cut.clone();
         let late = || {
             report(&"not finished within the drain's bound, the close goes ahead");
+            cut.store(true, Ordering::SeqCst);
             false
         };
         if w.busy() {
@@ -370,6 +389,7 @@ mod tests {
                 persisted: None,
                 retry_at: Duration::ZERO,
                 retry_delay: Duration::ZERO,
+                cut: Default::default(),
             },
             jobs,
             results,
@@ -443,7 +463,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("setup");
         std::fs::write(&path, "previous setup").unwrap();
-        let mut s = Startup::spawn_with(path.clone(), |_| Err(std::io::Error::other("injected spawn failure")));
+        let mut s = Startup::spawn_with(path.clone(), |_, _| Err(std::io::Error::other("injected spawn failure")));
         s.flush("previous setup".into());
         s.flush("x".repeat(MAX_TEXT + 1));
         eprintln!("flushing changed setup");
@@ -773,6 +793,7 @@ mod tests {
         let lines = "not finished: held save\nnot finished: startup setup\n";
         assert_eq!(card.read("oos-close.report").as_deref(), Some(lines));
         assert!(unclean.exists(), "oos-data-close will not reopen");
+        assert!(s.cut.load(Ordering::SeqCst), "the job left behind writes nothing");
         drop(results);
         // the worker the main loop starts again when the power did not go: shut until the next start
         let (mut again, jobs, _results) = manual();
@@ -780,6 +801,37 @@ mod tests {
         at(&mut again, "c", 100);
         again.flush("c".into());
         assert!(jobs.try_recv().is_err());
+        gate(Gate::Open);
+    }
+
+    // Break it catches: the writer left behind at the bound still writing the card while `oos-data-close close` runs
+    // (a dropped worker finishes the job in hand).
+    #[test]
+    fn a_setup_write_left_behind_at_the_bound_writes_nothing() {
+        let card = Card::new("cut", Some("rw"));
+        let (ram, setup) = (card.dir.join("ram.setup"), card.setup());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = std::sync::mpsc::channel();
+        let mut s = Startup::spawn_with(ram.clone(), |temporary, cut| {
+            Worker::spawn("startup-cut", move |text: String| {
+                // the write hangs until the test lets it go, as `holdsetup` makes it on a unit
+                let _ = held.recv();
+                let r = setup_write(Some(&setup), &temporary, text, &cut);
+                let _ = ended.send(r.is_ok());
+                r
+            })
+        });
+        at(&mut s, "a", 0);
+        at(&mut s, "a", 10);
+        assert!(s.pending());
+        gate(Gate::Closing { until: Instant::now(), report: None, unclean: None });
+        s.flush("a".into());
+        assert!(s.worker.is_none(), "left behind");
+        release.send(()).unwrap();
+        let hang_guard = Duration::from_secs(60);
+        assert_eq!(end.recv_timeout(hang_guard), Ok(false), "the job ended without writing");
+        assert_eq!(card.read("oos-ui.setup"), None, "nothing on the card");
+        assert!(!ram.exists());
         gate(Gate::Open);
     }
 
