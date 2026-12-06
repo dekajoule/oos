@@ -269,12 +269,13 @@ pub struct Frame {
     /// the FPGA averaged this frame (Average mode with `Board::avg_hw`): the software average leaves it alone
     pub hw_avg: bool,
     /// read once more from a record already acquired (STOP's raw read of the newest frame): no new acquisition, so
-    /// the pipeline's counters count it neither acquired nor dropped, and used only where the screen had not seen the
-    /// acquisition it reads again (`origin`; ADR 0088 decision 7)
+    /// the pipeline's counters count it neither acquired, nor used, nor dropped (ADR 0088 decision 7)
     pub reread: bool,
     /// a `reread` frame: the number (`seq`) its record had when its batch delivered it, where the board knows it; `seq`
-    /// stays the read's own (raw data, caches). None on every other frame. Accounting goes by this number when known,
-    /// by `seq` otherwise (draw-pipeline plan, step 2a)
+    /// stays the read's own (raw data, caches). None on every other frame. The acquisition it names has its own
+    /// outcome, counted once where it happened (used by the screen or the workers, or left out under its cause),
+    /// whether the screen saw it or not, or none yet where the zone or protocol trigger refused it in software
+    /// (docs/scpi.md); the read again adds nothing to it (draw-pipeline plan, step 2a)
     pub origin: Option<u64>,
     /// the deposit workers draw this record inside its batch (ADR 0098: the newest drawing joins its batch): set by the
     /// board's producer from its one admission before it feeds the batch (`pipe::Workers::admits_newest`), whose view

@@ -80,7 +80,9 @@ pub struct Counts {
     pub wfm_rate: f32,
     /// every waveform acquired since the start (Clear resets it)
     pub wfm_total: u64,
-    /// acquisitions this screen counted used (`pipe::Counters::used`): each the first time it is seen (`Admitted`)
+    /// frames this screen counted used (`pipe::Counters::used`): those it drew or folded and the deposit workers'
+    /// frames it merged; never a frame read again (`Frame::reread`) nor its copy of a record the workers draw
+    /// (`Frame::drawn`)
     pub used: u64,
     /// what the picture of the last step showed (`:SYSTem:PIPeline:PICTures?`); None before the first step
     pub picture: Option<crate::stages::Picture>,
@@ -164,25 +166,6 @@ pub(super) struct Seen {
     pub avg: (HeldView, u32),
     /// the native records in the software average's native record since it started (`fold_native`)
     pub avg_native: u32,
-    /// the acquisitions the screen has seen (`Admitted`)
-    pub admitted: Admitted,
-}
-
-/// The acquisitions the screen has seen, by their number (`Frame::origin`, else `Frame::seq`; numbers grow): it counts
-/// each used once, the first time it sees it, a STOP's read again included when that is the first time (draw-pipeline
-/// plan, step 2a). A frame not read again is always a first sight; a read again is one only when its acquisition is
-/// newer than every one seen.
-#[derive(Default)]
-pub(super) struct Admitted(Option<u64>);
-
-impl Admitted {
-    /// `f` seen: true when it is the first sight of its acquisition.
-    fn first(&mut self, f: &crate::board::Frame) -> bool {
-        let key = f.origin.unwrap_or(f.seq);
-        let first = !f.reread || self.0.is_none_or(|k| key > k);
-        self.0 = Some(self.0.map_or(key, |k| k.max(key)));
-        first
-    }
 }
 
 /// The view a running picture was drawn at: time per division, delay, zoom on, zoom scale and zoom delay, and for each
@@ -227,7 +210,6 @@ impl Default for Seen {
             drawn: HeldView::none(),
             avg: (HeldView::none(), 0),
             avg_native: 0,
-            admitted: Admitted::default(),
         }
     }
 }
@@ -301,8 +283,7 @@ const POLLED_ELSEWHERE: [(&str, &str); 7] = [
 /// once done) and the newest raw deep record.
 struct StepTake {
     got: usize,
-    /// of `got`, the frames read once more from an acquisition the screen has already seen (`Admitted`): no use of
-    /// their own
+    /// of `got`, the frames read once more from a record already acquired (`Frame::reread`): no use of their own
     reread: usize,
     /// of `got`, the frames folded into the Average and not drawn (`step_average_frames`): they count as acquired, not
     /// in the picture's grading
@@ -712,9 +693,9 @@ impl Ui {
         if let Some(f) = frames.iter().rev().find(|f| !average && take.deep_raw && crate::deepmeas::deep_raw_frame(f)) {
             take.raw_rec = Some(crate::wave::hw_record(&self.m, f.clone()));
         }
-        let (frames, repeats) = self.own_frames(take, frames);
+        let frames = Self::own_frames(take, frames);
         if average {
-            self.step_average_frames(take, frames, repeats, t0);
+            self.step_average_frames(take, frames, t0);
             return;
         }
         let zoom = self.m.zoom.then(|| self.zoom_draw_model());
@@ -731,7 +712,7 @@ impl Ui {
             }
         }
         let n = frames.len();
-        take.reread += repeats;
+        take.reread += frames.iter().filter(|f| f.reread).count();
         if n > 0 && self.fast_draw_all(frames, fast_helpers()) > 0 {
             self.m.status = TrigStatus::Triggered;
         }
@@ -770,16 +751,11 @@ impl Ui {
     /// is blended and drawn as before (`condition_record`, `draw_channels`). The picture then shows one averaged trace a
     /// screen, not each step of the average one over the other. The deposit workers take no batches: the average needs
     /// the frames in order.
-    fn step_average_frames(
-        &mut self,
-        take: &mut StepTake,
-        frames: Vec<crate::board::Frame>,
-        rereads: usize,
-        t0: std::time::Instant,
-    ) {
+    fn step_average_frames(&mut self, take: &mut StepTake, frames: Vec<crate::board::Frame>, t0: std::time::Instant) {
         // the deposit workers fold the other frames of the batches in runs (`drawpipe::average`)
         let runs = crate::drawpipe::pipe().map(|p| self.average_runs(p)).unwrap_or_default();
         let n = frames.len() + runs.iter().map(|r| r.frames).sum::<usize>();
+        let rereads = frames.iter().filter(|f| f.reread).count();
         (take.reread, take.folded_reread) = (take.reread + rereads, take.folded_reread + rereads);
         if n > 0 && self.fold_average(frames, runs, fast_helpers()) > 0 {
             self.m.status = TrigStatus::Triggered;
@@ -919,8 +895,7 @@ impl Ui {
                         self.start_catalog_statistics();
                     }
                     catalog_pending = !reread;
-                    // a read again of an acquisition already seen is no use of its own (`Admitted`)
-                    take.reread += usize::from(rec.raw.as_ref().is_some_and(|r| !self.seen.admitted.first(&r.frame)));
+                    take.reread += usize::from(reread);
                     if self.step_commit(rec, take, hw_seg) {
                         break;
                     }
@@ -1106,7 +1081,8 @@ impl Ui {
         let rate = take.got as f32 / dt_wall.max(1e-3) as f32;
         self.counts.wfm_rate += 0.1 * (rate - self.counts.wfm_rate);
         self.counts.wfm_total += take.got as u64;
-        // a frame read once more of an acquisition already seen is no new use (`Admitted`, ADR 0088 decision 7)
+        // a frame read once more is no new use (`Frame::reread`, ADR 0088 decision 7): the acquisition it shows was
+        // counted once under its own outcome, used or left out, whether this screen saw it or not
         let used = (take.got - take.reread) as u64;
         self.counts.used += used;
         crate::board::pipe::Counters::add(&crate::board::pipe::counters().used, used);
@@ -1401,26 +1377,13 @@ impl Ui {
             && board().slow_mode(m) == crate::board::Slow::Off
     }
 
-    /// The queued frames the screen draws or folds itself, each seen first (`Admitted`), and how many of them read
-    /// again an acquisition already seen. Those the deposit workers draw with their batch (`Frame::drawn`) only count
-    /// in `take.tapped`.
-    fn own_frames(
-        &mut self,
-        take: &mut StepTake,
-        frames: Vec<crate::board::Frame>,
-    ) -> (Vec<crate::board::Frame>, usize) {
-        let mut repeats = 0;
-        let mut own = Vec::with_capacity(frames.len());
-        for f in frames {
-            let first = self.seen.admitted.first(&f);
-            if f.drawn {
-                take.tapped += 1;
-            } else {
-                repeats += usize::from(!first);
-                own.push(f);
-            }
-        }
-        (own, repeats)
+    /// The queued frames the screen draws or folds itself: those the deposit workers draw with their batch
+    /// (`Frame::drawn`) leave the vector in place and only count in `take.tapped`.
+    fn own_frames(take: &mut StepTake, mut frames: Vec<crate::board::Frame>) -> Vec<crate::board::Frame> {
+        let n = frames.len();
+        frames.retain(|f| !f.drawn);
+        take.tapped += n - frames.len();
+        frames
     }
 
     /// The fast path for the queued frames (every one but the newest): placed on several cores (trigger, columns or
