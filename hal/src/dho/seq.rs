@@ -83,6 +83,9 @@ pub struct State {
     /// qualification (None = off)
     pub zone_tabs: [Option<Vec<zone::Column>>; 2],
     pub zone_run: Option<(u32, u32, u32, u64)>,
+    /// `Clock::now_us` when `prearm` finished arming the next batch; taken by the `acquire_batch` that reads it, so its
+    /// first-trigger wait can poll finely around the earliest completion (cleared by `disarm`)
+    pub armed_at_us: Option<u64>,
 }
 
 /// The record parameters of `s` (delay, LA, hardware average), with their notes in `st`.
@@ -133,6 +136,7 @@ impl State {
             s1190: 0,
             zone_tabs: [None, None],
             zone_run: None,
+            armed_at_us: None,
         }
     }
 

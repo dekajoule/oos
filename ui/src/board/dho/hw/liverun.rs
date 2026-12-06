@@ -523,11 +523,12 @@ const CASES: &[Case] = &[
         freq_hz: 1e3,
         square: true,
         period_us: Some(1_000),
-        passes: 70,
+        passes: 80,
+        // the frequency phase spans at least two whole 0.25 s gates of simulated time, also with the fine first-trigger poll
         script: &[
             (2, Act::Counter(Some(CounterWant { ch: 0, mode: 0, digits: 3, clear: 0 }))),
-            (25, Act::Counter(Some(CounterWant { ch: 0, mode: 2, digits: 3, clear: 0 }))),
-            (55, Act::Counter(None)),
+            (35, Act::Counter(Some(CounterWant { ch: 0, mode: 2, digits: 3, clear: 0 }))),
+            (65, Act::Counter(None)),
         ],
         ..BASE
     },

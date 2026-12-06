@@ -92,8 +92,17 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
 ) -> Result<u32, Error> {
     let bar = &mut Grouped(bar);
     let nf = frames(s, p);
-    let arm = if armed { wait_steps(p) } else { st.arm_steps(s, p) };
-    execute_bus_on(&arm, bar, c2h, dma, clock, &mut log, &stop)?;
+    let (arm, armed_at) = if armed { (wait_steps(p), st.armed_at_us.take()) } else { (st.arm_steps(s, p), None) };
+    for step in &arm {
+        if is_first_trigger(step) {
+            // the earliest the first record can be complete: its samples after the trigger, counted from the arm
+            let armed_at = armed_at.unwrap_or_else(|| clock.now_us());
+            let estimate = armed_at + p.memsel.saturating_sub(p.pre) as u64 * 1_000_000 / p.rate.max(1);
+            poll_step(step, bar, clock, &mut log, &stop, Some(estimate))?;
+        } else {
+            plain_step(step, bar, c2h, dma, clock, &mut log, &stop)?;
+        }
+    }
     let t = clock.now_us();
     let mut count = bar.rd(0x4010).wrapping_add(1).min(nf);
     while count < nf && clock.now_us() - t < wait_ms * 1000 {
@@ -143,7 +152,10 @@ pub fn prearm<B: Bus, R: std::io::Read, C: Clock>(
     mut log: impl FnMut(String),
 ) -> Result<(), Error> {
     let mut dma = crate::dho::bus::DmaBuf::new();
-    execute_bus_on(&st.arm_only_steps(s, p), &mut Grouped(bar), c2h, &mut dma, clock, &mut log, &|| false)
+    st.armed_at_us = None;
+    execute_bus_on(&st.arm_only_steps(s, p), &mut Grouped(bar), c2h, &mut dma, clock, &mut log, &|| false)?;
+    st.armed_at_us = Some(clock.now_us());
+    Ok(())
 }
 
 /// Stops an acquisition armed by `prearm` that will not be read (`State::disarm_steps`), its poll on `clock`.
@@ -155,6 +167,7 @@ pub fn disarm<B: Bus, R: std::io::Read, C: Clock>(
     mut log: impl FnMut(String),
 ) -> Result<(), Error> {
     let bar = &mut Grouped(bar);
+    st.armed_at_us = None;
     execute_bus_on(&st.disarm_steps(), bar, c2h, &mut crate::dho::bus::DmaBuf::new(), clock, &mut log, &|| false)?;
     let start = clock.now_us();
     loop {
@@ -247,41 +260,7 @@ fn plain_step<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     match s {
         Step::Wr((off, v)) => bar.wr(*off, *v),
         Step::Afe(_) => return Err("AFE step without AFE bus".into()),
-        Step::Poll { reg, bit, ms, what } => {
-            let t = clock.now_us();
-            let ms_since = |clock: &mut C| (clock.now_us() - t) as f64 * 1e-3;
-            let mut last = bar.rd(*reg);
-            let mut k = 0u32;
-            while last & bit == 0 && clock.now_us() - t < *ms * 1000 {
-                clock.sleep_us(500);
-                last = bar.rd(*reg);
-                k += 1;
-                if k.is_multiple_of(20) && last & bit == 0 && stop() {
-                    log(format!("{} {} ({:.1} ms)", what, NEW_SETTINGS, ms_since(clock)));
-                    return Err(NEW_SETTINGS.into());
-                }
-            }
-            let ok = last & bit != 0;
-            log(format!(
-                "{} {} ({:#x} = {:#010x}, {:.1} ms)",
-                what,
-                if ok { "ok" } else { "TIMEOUT" },
-                reg,
-                last,
-                ms_since(clock)
-            ));
-            if !ok && *reg == 0x4080 {
-                // 0x4030 bit 20 = mask/zone read-back started, [3:0] = FSM state (5 = waiting for the column window)
-                let st = bar.rd(0x4030);
-                return Err(format!(
-                    "no acquisition (0x4080 bit30 not set; 0x4030 = {:#010x}, readback {}, state {})",
-                    st,
-                    st >> 20 & 1,
-                    st & 0xf
-                )
-                .into());
-            }
-        }
+        Step::Poll { .. } => poll_step(s, bar, clock, log, stop, None)?,
         Step::Read { frames, frame } => read_play((*frames, *frame, frame_stride(*frame)), bar, c2h, dma, log)?,
         Step::ReadPadded { frames, frame, stride } => read_play((*frames, *frame, *stride), bar, c2h, dma, log)?,
         Step::Peek(regs) => {
@@ -292,6 +271,88 @@ fn plain_step<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     }
     Ok(())
 }
+
+/// The poll of the first record of a batch (`wait_steps`): it alone gets an estimate in `poll_step`.
+fn is_first_trigger(s: &Step) -> bool {
+    matches!(s, Step::Poll { reg: 0x4080, bit, .. } if *bit == crate::dho::scu::PLAYINFO_DONE)
+}
+
+/// Poll steps: 500 us apart until `ms`, a stop request checked every 20 polls. With `first`, the estimated earliest
+/// completion of the first record (`Clock::now_us`), the poll sleeps until it (at most `FIRST_SLEEP_US`), polls every
+/// `FIRST_STEP_US` for `FIRST_WINDOW_US` after it, then goes on 500 us after the estimate: a record that completes just
+/// after a poll no longer costs most of the 500 us (fork release v0.2.2). An estimate less than `FIRST_WINDOW_US` old
+/// still gets the rest of its window (the record may complete any moment); an older one changes nothing. The writes
+/// and their order stay the same; at most five reads are added.
+fn poll_step<B: crate::dho::bus::Bus, C: Clock>(
+    s: &Step,
+    bar: &mut B,
+    clock: &mut C,
+    log: &mut impl FnMut(String),
+    stop: &impl Fn() -> bool,
+    first: Option<u64>,
+) -> Result<(), Error> {
+    let Step::Poll { reg, bit, ms, what } = s else { return Ok(()) };
+    let t = clock.now_us();
+    let ms_since = |clock: &mut C| (clock.now_us() - t) as f64 * 1e-3;
+    let mut last = bar.rd(*reg);
+    let mut delay = POLL_US;
+    if let Some(estimate) = first.filter(|e| last & bit == 0 && t < e + FIRST_WINDOW_US) {
+        let limit = t + FIRST_SLEEP_US;
+        let from = estimate.clamp(t, limit);
+        let end = (estimate + FIRST_WINDOW_US).min(limit);
+        // no stop check in here: the fine phase ends within `FIRST_SLEEP_US`, the time of the 20 coarse polls between
+        // two checks, and the first check comes as before after 20 coarse polls
+        loop {
+            let now = clock.now_us();
+            if last & bit != 0 || now >= end {
+                break;
+            }
+            clock.sleep_us(if now < from { from - now } else { FIRST_STEP_US.min(end - now) });
+            last = bar.rd(*reg);
+        }
+        // the coarse polls go on where the first one would have been, after the fine ones
+        delay = (from + POLL_US).saturating_sub(clock.now_us());
+    }
+    let mut k = 0u32;
+    while last & bit == 0 && clock.now_us() - t < *ms * 1000 {
+        if delay > 0 {
+            clock.sleep_us(delay);
+        }
+        delay = POLL_US;
+        last = bar.rd(*reg);
+        k += 1;
+        if k.is_multiple_of(20) && last & bit == 0 && stop() {
+            log(format!("{} {} ({:.1} ms)", what, NEW_SETTINGS, ms_since(clock)));
+            return Err(NEW_SETTINGS.into());
+        }
+    }
+    let ok = last & bit != 0;
+    log(format!(
+        "{} {} ({:#x} = {:#010x}, {:.1} ms)",
+        what,
+        if ok { "ok" } else { "TIMEOUT" },
+        reg,
+        last,
+        ms_since(clock)
+    ));
+    if !ok && *reg == 0x4080 {
+        // 0x4030 bit 20 = mask/zone read-back started, [3:0] = FSM state (5 = waiting for the column window)
+        let st = bar.rd(0x4030);
+        return Err(format!(
+            "no acquisition (0x4080 bit30 not set; 0x4030 = {:#010x}, readback {}, state {})",
+            st,
+            st >> 20 & 1,
+            st & 0xf
+        )
+        .into());
+    }
+    Ok(())
+}
+
+const POLL_US: u64 = 500;
+const FIRST_STEP_US: u64 = 50;
+const FIRST_WINDOW_US: u64 = 200;
+const FIRST_SLEEP_US: u64 = 10_000;
 
 /// The read of a play: `frames` frames of `frame` bytes, `stride` bytes apart in the stream, into `dma` without the
 /// bytes between them.
@@ -407,4 +468,99 @@ pub fn execute_on<B: Bus, A: AfeBus, R: std::io::Read, L: Lines, C: Clock>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod first_trigger_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A clock and a status register that share one time: 0x4080 shows PLAYINFO_DONE from `done_at` on.
+    struct T(Rc<Cell<u64>>);
+    impl Clock for T {
+        fn sleep_us(&mut self, us: u64) {
+            self.0.set(self.0.get() + us);
+        }
+        fn now_us(&mut self) -> u64 {
+            self.0.get()
+        }
+    }
+    struct B(Rc<Cell<u64>>, u64, u32);
+    impl Bus for B {
+        fn wr(&mut self, _: u32, _: u32) {}
+        fn rd(&mut self, off: u32) -> u32 {
+            if off == 0x4080 {
+                self.2 += 1;
+            }
+            if off == 0x4080 && self.0.get() >= self.1 {
+                crate::dho::scu::PLAYINFO_DONE
+            } else {
+                0
+            }
+        }
+    }
+    const POLL: Step = Step::Poll { reg: 0x4080, bit: crate::dho::scu::PLAYINFO_DONE, ms: 20, what: "test" };
+
+    fn run(done_at: u64, first: Option<u64>, stop: impl Fn() -> bool) -> (Result<(), Error>, u64, u32) {
+        let t = Rc::new(Cell::new(1000));
+        let mut bar = B(t.clone(), 1000 + done_at, 0);
+        let r = poll_step(&POLL, &mut bar, &mut T(t.clone()), &mut |_| {}, &stop, first.map(|f| 1000 + f));
+        (r, t.get() - 1000, bar.2)
+    }
+
+    #[test]
+    fn the_first_record_is_seen_within_fifty_us_of_its_completion() {
+        assert!(is_first_trigger(&POLL));
+        let (r, at, _) = run(330, Some(300), || false);
+        assert!(r.is_ok());
+        assert_eq!(at, 350);
+        // without the estimate the 500 us grid sees it only at 500
+        assert_eq!(run(330, None, || false).1, 500);
+    }
+
+    #[test]
+    fn after_the_window_the_polls_keep_the_500_us_grid_from_the_estimate() {
+        // estimate at 300: fine polls at 300..500, then coarse at 800, 1300, ...
+        let (r, at, reads) = run(1200, Some(300), || false);
+        assert!(r.is_ok());
+        assert_eq!(at, 1300);
+        // 1 at the start, 5 fine (300, 350, ..., 500), 2 coarse (800, 1300)
+        assert_eq!(reads, 8);
+        // without: 1 + 3 coarse (500, 1000, 1500)
+        assert_eq!(run(1200, None, || false), (Ok(()), 1500, 4));
+    }
+
+    #[test]
+    fn an_estimate_just_past_gets_the_rest_of_its_window() {
+        // poll starts at 1000, estimate 100 us before: fine reads at 1050, 1100 (the window ends at 1100), then the
+        // coarse grid as without the estimate, from the start of the poll (1500)
+        let t = Rc::new(Cell::new(1000));
+        let mut bar = B(t.clone(), 1300, 0);
+        assert!(poll_step(&POLL, &mut bar, &mut T(t.clone()), &mut |_| {}, &|| false, Some(900)).is_ok());
+        assert_eq!((t.get(), bar.2), (1500, 4));
+    }
+
+    #[test]
+    fn an_estimate_in_the_past_or_a_done_record_changes_nothing() {
+        let t = Rc::new(Cell::new(5000));
+        let mut bar = B(t.clone(), 5700, 0);
+        assert!(poll_step(&POLL, &mut bar, &mut T(t.clone()), &mut |_| {}, &|| false, Some(1000)).is_ok());
+        assert_eq!(t.get(), 6000);
+        assert_eq!(run(0, Some(300), || false), (Ok(()), 0, 1));
+    }
+
+    #[test]
+    fn a_far_estimate_sleeps_at_most_ten_ms_and_stops_keep_their_cadence() {
+        let (r, at, reads) = run(u64::MAX / 2, Some(1_000_000), || false);
+        assert!(r.is_err(), "no record: the timeout of the step");
+        assert_eq!(at, 20_000);
+        // 1 at the start, 1 after the 10 ms sleep, then every 500 us from 10.5 ms to 20 ms
+        assert_eq!(reads, 2 + 20);
+        // a stop request is seen at the 20th coarse poll, as without the estimate
+        let (r, at, _) = run(u64::MAX / 2, Some(1_000_000), || true);
+        assert_eq!(r.map_err(|e| e.to_string()), Err(NEW_SETTINGS.to_string()));
+        assert_eq!(at, FIRST_SLEEP_US + 20 * POLL_US);
+        assert_eq!(run(u64::MAX / 2, None, || true).1, 20 * POLL_US);
+    }
 }
