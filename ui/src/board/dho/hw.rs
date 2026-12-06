@@ -533,6 +533,8 @@ impl<P: port::Port> Loop<P> {
         }
         seg_abort(&mut self.segrun, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock, &self.out);
         self.slow.stop(&mut self.state, &mut self.bar);
+        let selected = || oos_hal::dho::calfile::selection(oos_hal::dho::calfile::OOS_CAL_DIR).selected;
+        let before = selected();
         let res = match (self.afe_bus.as_mut(), self.cal.as_ref()) {
             (Some(afe), Some(c)) => {
                 let cancel_out = self.out.clone();
@@ -562,8 +564,9 @@ impl<P: port::Port> Loop<P> {
                 Err(e) => format!("failed: {}", e),
             }
         ));
-        // the new tables take effect at the next set-up
-        if res.is_ok() {
+        // the new tables take effect at the next set-up; also after a publication that failed once its set was
+        // selected (the last directory sync), as every later reader takes that set
+        if res.is_ok() || selected() != before {
             self.cal = afe::Cal::load(&self.cal_dir).ok();
             self.cal_adc = adc::CalAdc::load(&self.cal_dir).ok();
             // the matched offsets over the new trims; every mode is matched again from there

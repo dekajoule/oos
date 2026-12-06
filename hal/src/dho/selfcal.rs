@@ -950,13 +950,17 @@ mod tests {
         let (oos, factory) = (root.join("oos"), root.join("factory"));
         fs::create_dir_all(&oos).unwrap();
         fs::create_dir_all(&factory).unwrap();
-        for name in calfile::SET_FILES {
+        for name in madeup::FILES {
             fs::write(factory.join(name), madeup::file([0, 1, 2, 3], name)).unwrap();
         }
         fs::write(oos.join("cal_afe_zero.hex"), madeup::file([1, 0, 2, 3], "cal_afe_zero.hex")).unwrap();
         let flat = fs::read(oos.join("cal_afe_zero.hex")).unwrap();
         let (o, f) = (oos.to_str().unwrap(), factory.to_str().unwrap());
-        let block: Vec<Rec> = madeup::afe_cal([0, 1, 2, 3]).block(1, 2);
+        let base = madeup::afe_cal([0, 1, 2, 3]);
+        let mut block: Vec<Rec> = base.block(1, 2);
+        for r in &mut block {
+            r.zero += 3;
+        }
         let results = Results { zero: vec![(3, [7; 20])], blocks: vec![(1, 2, block.clone())], ..Results::default() };
         let p = save_in(&results, o, f).unwrap();
         assert_eq!((p.set, p.new.clone()), (1, vec!["cal_afe_zero.hex", "cal_vertical.hex"]));
@@ -969,6 +973,14 @@ mod tests {
         let want = zero_payload(calfile::parse(&flat).unwrap(), 3, &[7; 20]);
         assert_eq!((calfile::parse(&zero).unwrap(), read("cal_afe_zero.hex").1), (&want[..], p.dir.clone()));
         assert_eq!(fs::read(oos.join("cal_afe_zero.hex")).unwrap(), flat, "the flat file is never written");
+        // the vertical table edited on the factory copy: the calibrated block new, every other block as it was
+        let (cal, from) = crate::dho::afe::Cal::load_with(&calfile::own_dir(o), f).unwrap();
+        assert!(from.contains(&("cal_vertical.hex".to_string(), p.dir.clone())));
+        assert_eq!(cal.block(1, 2), block);
+        assert_ne!(cal.block(1, 2), base.block(1, 2));
+        for (var, ch) in [(0, 0), (1, 1), (1, 3), (3, 2)] {
+            assert_eq!(cal.block(var, ch), base.block(var, ch), "group {var} CH{}", ch + 1);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
