@@ -360,9 +360,10 @@ fn not_reopened(d: &Dirs, failed: bool) -> Option<&'static str> {
 
 /// At start: `oos-closing` an earlier run of oos-ui left behind (/tmp survives its restart by oos-ui-loop, not a
 /// reboot), when it stopped between the tap and the close. Kept, as `close_poll` keeps it, when a close is behind it
-/// that did not come back cleanly (the screen is then shut as well); else removed with oos-usb's answer, so a stick is mounted again. `begun`: the
-/// card's report says the drain never ended, so no close of the main loop ran (a close that failed and left /oos
-/// writable leaves no such report). Whether it was kept, and the line for the log; None without a mark.
+/// that did not come back cleanly (the screen is then shut as well); else removed with oos-usb's answer, so a stick is
+/// mounted again. `begun`: the card's report says the drain never ended, so no close of the main loop ran (a close
+/// that failed and left /oos writable leaves no such report). Whether it was kept, and the line for the log; None
+/// without a mark.
 fn close_leftover(d: &Dirs, begun: bool) -> Option<(bool, String)> {
     if !d.tmp.join("oos-closing").exists() {
         return None;
