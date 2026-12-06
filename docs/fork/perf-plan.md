@@ -262,8 +262,9 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   OOS_FIFO=0 turns it off; a refusal is logged once and the thread stays at normal priority). While the hardware
   acquisition runs, `clockfloor` raises the first big core's cpufreq `scaling_min_freq` to the step at or above
   1416000 kHz and the `*.gpu` devfreq `min_freq` to the step at or above 600 MHz, never lowering a higher minimum; STOP
-  and the end of oos-ui write back the values from before (`perf.clocks = off` or OOS_CLOCKS=0 turns it off); a
-  minimum found at one of the floors that this run did not set (oos-ui ended while running) goes to the lowest step.
+  and the end of oos-ui write back the values from before (`perf.clocks = off` or OOS_CLOCKS=0 turns it off). Before raising a minimum,
+  oos-ui saves its prior value in a tmpfs receipt. A restart uses the receipt to recover the exact value. Failed
+  restores keep their entries for retry. Crash recovery has been tested with fake sysfs only.
   The GPU helper's 400 MHz floor goes through the same module. Thermal limits still win (the kernel caps a minimum at
   the cooling's maximum). Guard: plan and apply against a fake sysfs tree. Unit check: `chrt -p` of the hw thread (or
   `policy` in `/proc/<pid>/task/<tid>/sched`), `scaling_min_freq` of `cpu4` and `min_freq` of the GPU in RUN and after
