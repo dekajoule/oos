@@ -113,3 +113,28 @@ fn the_way_back_brings_back_only_what_was_stopped() {
     assert_eq!(back(&f, "failed", true, Some(&q), |_| panic!("nothing failed")), Ok(()));
     assert_eq!(*f.log.borrow(), ["unload", "reopen", "clear failed", "marker", "loop"]);
 }
+
+// Break it catches: a failed warm restart whose notice replaces the one before it (the undo steps that failed no
+// longer named), no forced restart after a failed orderly one, or a power-cycle request after a restart that worked
+#[test]
+fn a_failed_warm_restart_keeps_the_notice_before_it() {
+    let said = "Update abc: the kexec start failed (ping); nothing installed, restarting; undo failed in 1 of its \
+                steps: reopen /oos";
+    for (works, calls, power_cycle) in [
+        ([true, true], vec![false], false),
+        ([false, true], vec![false, true], false),
+        ([false, false], vec![false, true], true),
+    ] {
+        let mut tried = Vec::new();
+        let n = restart_notice(said, |force| {
+            tried.push(force);
+            works[usize::from(force)]
+        });
+        assert_eq!(tried, calls);
+        assert_eq!(n.is_some(), power_cycle, "works {:?}: {:?}", works, n);
+        if let Some(n) = n {
+            assert!(n.starts_with(said), "{}", n);
+            assert!(n.ends_with("; warm restart failed: power-cycle the scope, acquisition stays off"), "{}", n);
+        }
+    }
+}

@@ -118,7 +118,8 @@ log, `/tmp/oos-update.job`, from the GUI or the web) and to the kernel log as `o
 the notice ends with `undo failed in N of its steps: <step>, ...`, naming each in order (`kexec::undo` in
 `hal/src/update/kexec/undo.rs`, the steps in `back` of `fpgad/src/bin/oos-update.rs`; host-tested with every
 combination of failing steps, not yet verified on hardware). `oos-update` then exits with status 1, or restarts warm
-as above.
+as above. When the warm restart fails too (`reboot`, then `reboot -f`), the notice keeps all this and ends with
+`warm restart failed: power-cycle the scope, acquisition stays off` (`restart_notice`, host-tested).
 
 What it does not cover:
 

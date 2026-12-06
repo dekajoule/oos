@@ -585,8 +585,9 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
                 "Update {}: the FPGA link could not be stopped for the kexec start ({}); nothing installed, restarting",
                 short, why
             );
-            notice(&(said + &failed));
-            restart()
+            let said = said + &failed;
+            notice(&said);
+            restart(&said)
         }
         kexec::watchdog::Back::Failed { why, released: false } => undo(&why, steps.stopped.as_ref()),
         kexec::watchdog::Back::Failed { why: e, released: true } => {
@@ -595,11 +596,10 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
             // start reports a hang
             let failed =
                 undone(&format!("kexec start of build {} failed ({}): nothing installed", short, e), true, None);
-            notice(&format!(
-                "Update {}: the kexec start failed ({}); nothing installed, restarting{}",
-                short, e, failed
-            ));
-            restart()
+            let said =
+                format!("Update {}: the kexec start failed ({}); nothing installed, restarting{}", short, e, failed);
+            notice(&said);
+            restart(&said)
         }
     }
 }
@@ -645,9 +645,10 @@ impl kexec::watchdog::Steps for Start {
     }
 }
 
-/// Retry a failed orderly restart once with BusyBox's forced restart, as rcS does after an install.
+/// Retry a failed orderly restart once with BusyBox's forced restart, as rcS does after an install. `said`: the
+/// notice so far, which a failed restart keeps (`restart_notice`).
 #[cfg(target_os = "linux")]
-fn restart() -> ! {
+fn restart(said: &str) -> ! {
     let reboot = |force: bool| {
         let mut c = std::process::Command::new("reboot");
         if force {
@@ -655,10 +656,20 @@ fn restart() -> ! {
         }
         c.status().is_ok_and(|s| s.success())
     };
-    if !reboot(false) && !reboot(true) {
-        notice("Update: warm restart failed; power-cycle the scope, acquisition stays off");
+    if let Some(n) = restart_notice(said, reboot) {
+        notice(&n);
     }
     std::process::exit(1)
+}
+
+/// `reboot(false)`, then `reboot(true)` when that failed; when both failed, the notice: `said` (with the undo steps
+/// that failed) and the request to power-cycle after it.
+#[cfg(any(target_os = "linux", test))]
+fn restart_notice(said: &str, mut reboot: impl FnMut(bool) -> bool) -> Option<String> {
+    if reboot(false) || reboot(true) {
+        return None;
+    }
+    Some(format!("{}; warm restart failed: power-cycle the scope, acquisition stays off", said))
 }
 
 /// /oos writable again after `data_close("close")`, by a remount when the reopen fails; Err when both failed.
