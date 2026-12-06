@@ -51,17 +51,17 @@ fn every_way_out_of_the_system_closes_the_data_partition() {
 
 // Break it catches: a kexec start whose last ping of the hardware watchdog comes before the data partition's close
 // (up to 7 s older at the jump) or outside the jump, where it would precede the jump's own sync (`kexec::jump` runs
-// sync, the ping, reboot in that order; its unit test keeps that) (docs/update.md, "Kexec payload and watchdog
-// margin")
+// sync, the ping, reboot in that order, `kexec::watchdog::run` the close before the jump; their unit tests keep that)
+// (docs/update.md, "Kexec payload and watchdog margin")
 #[test]
 fn the_watchdog_is_pinged_after_the_close_and_right_before_the_jump() {
     let rel = "fpgad/src/bin/oos-update.rs";
     let s = read(rel);
     let close = s.find("data_close(\"close\")").unwrap_or_else(|| panic!("{}: no close", rel));
     let jump =
-        close + s[close..].find("kexec::start(ping)").unwrap_or_else(|| panic!("{}: no jump with the ping", rel));
-    assert!(!s[close..jump].contains("ping()"), "{}: no ping outside the jump after the close", rel);
-    assert!(s[..close].contains("watchdog::take("), "{}: the device is taken before the close", rel);
+        close + s[close..].find("kexec::start(last)").unwrap_or_else(|| panic!("{}: no jump with the ping", rel));
+    assert!(!s[close..jump].contains("ping("), "{}: no ping outside the jump after the close", rel);
+    assert!(s[..close].contains("watchdog::run("), "{}: the device is taken before the close", rel);
 }
 
 // Break it catches: a close whose time limits together reach the watchdog's timeout, so a kexec start with the
