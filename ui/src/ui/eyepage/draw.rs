@@ -224,7 +224,9 @@ impl Ui {
                 }
             }
         }
-        if p.img.is_empty() {
+        if let Some(missing) = &p.missing {
+            cv.text_in(&f.sb, r, 1, &missing[0], DIM);
+        } else if p.img.is_empty() {
             cv.text_in(&f.sb, r, 1, &p.status[0], DIM);
         }
         cv.rect(r, GRID_FRAME);

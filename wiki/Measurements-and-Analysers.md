@@ -267,7 +267,8 @@ See [noise and power definitions](../docs/reference-analysis.md#spectrum-noise-a
 
 ![Eye](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/eye.png)
 
-White figures are measured, amber ones come from a model. Where data is missing the page says what it needs. A bit
+White figures are measured, amber ones come from a model. Where data is missing the page says what it needs. When the source or the clock goes missing, the last result stays
+on the page with that notice until the input returns. A bit
 rate that the record holds under two samples a bit for (one kept from a faster time base) is found again from the
 record when it came from one; a rate that was set stays, and the page asks for a faster time base.
 

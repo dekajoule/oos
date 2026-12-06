@@ -170,7 +170,11 @@ job retains these inputs. The worker borrows samples already on the analysis
 grid and aligns other inputs there. Small accepted live/SIM captures accumulate.
 Large captures use completed native-record snapshots: the last result remains visible while the
 next snapshot is being analyzed, and the page labels that capture explicitly.
-Source or analysis-setting changes reject obsolete work. Moving the pane or
+Source or analysis-setting changes reject obsolete work. A missing source or clock is named on the page, in manual and
+automatic analysis alike. The last result and its readings stay until the input returns, and work in flight across
+the gap is discarded, so a late completion cannot replace what is shown. A clear, a source step or a new reference
+during the gap drops the retained result and the notice together. A missing rail is not covered by this notice.
+Moving the pane or
 panning a stopped record does not manufacture new captures or repeat the full
 analysis. Drawing uses a bounded raster while timing recovery retains native
 samples and edges.

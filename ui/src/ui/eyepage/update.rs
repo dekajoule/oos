@@ -84,11 +84,21 @@ impl Ui {
         None
     }
 
-    fn eye_source_ready(&self, rec: &Record, id: WaveId) -> bool {
-        match id {
+    /// The notice for a required input that cannot be analysed now, for every analysis path.
+    fn eye_missing_input(&self, rec: &Record, id: WaveId, role: &str) -> Option<[String; 2]> {
+        let ready = match id {
             WaveId::Ref(i) => self.eye_reference(i).is_some(),
             WaveId::Ch(i) => self.eye_channel_samples(rec, i).is_some(),
+        };
+        if ready {
+            return None;
         }
+        Some(match id {
+            WaveId::Ch(c) if c < n_ch() && self.m.ch[c].on => {
+                [format!("CH{} has no samples", c + 1), format!("Wait for a record on the {role}")]
+            }
+            _ => [missing_wave(id), format!("Switch the {role} on")],
+        })
     }
 
     /// Data and clock share the finest native grid within their physical overlap.
@@ -140,7 +150,7 @@ impl Ui {
                 let ch = &self.m.ch[c.min(NCH - 1)];
                 (ch.volts_per_div(), ch.offset)
             }
-            // an empty slot does not reach the page (`eye_source_ready`); any scale for one
+            // an empty slot does not reach the page (`eye_missing_input`); any scale for one
             WaveId::Ref(i) => self.refs[i].as_ref().map_or((1.0, 0.0), |r| (r.vpd, r.offset)),
         }
     }
@@ -152,16 +162,13 @@ impl Ui {
         }
         let id = self.m.eye_src;
         let clk_id = self.m.eye_b;
-        let missing = if !self.eye_source_ready(rec, id) {
-            Some((id, "Switch the source on"))
-        } else {
-            clk_id.filter(|&clock| !self.eye_source_ready(rec, clock)).map(|clock| (clock, "Switch the clock on"))
-        };
-        if let Some((wave, hint)) = missing {
-            self.azr.eye_auto.missing_input(&mut self.azr.page.status, [missing_wave(wave), hint.into()]);
+        self.azr.page.missing = self
+            .eye_missing_input(rec, id, "source")
+            .or_else(|| clk_id.and_then(|clock| self.eye_missing_input(rec, clock, "clock")));
+        if self.azr.page.missing.is_some() {
+            self.azr.eye_auto.input_gap();
             return;
         }
-        self.azr.eye_auto.restore_status(&mut self.azr.page.status);
         if self.eye_auto_update(rec) {
             return;
         }

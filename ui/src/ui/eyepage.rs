@@ -427,6 +427,8 @@ pub struct Page {
     short: usize,
     /// the note under the page head, and whether it speaks of a limit
     pub(super) status: [String; 2],
+    /// a required input is missing; the result stays until it returns, and a reset of the page drops this
+    pub(super) missing: Option<[String; 2]>,
     pub(super) title: String,
     /// the eye in colours, 0 where nothing was hit
     pub(super) img: Vec<u32>,
@@ -467,6 +469,7 @@ impl Default for Page {
             t: f64::NEG_INFINITY,
             short: 0,
             status: ["Waiting for edges".into(), String::new()],
+            missing: None,
             title: String::new(),
             img: Vec::new(),
             img_w: 0,

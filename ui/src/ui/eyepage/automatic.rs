@@ -86,7 +86,6 @@ pub(in crate::ui) struct State {
     pub summary: Option<Summary>,
     // The single worker slot stays busy until polled, even after its job is invalidated.
     pending_valid: bool,
-    status_before_missing: Option<[String; 2]>,
     applied: Option<Key>,
     applied_context: Option<Key>,
     completed_captures: Vec<CaptureTag>,
@@ -100,7 +99,6 @@ pub(in crate::ui) struct State {
 impl State {
     pub fn invalidate(&mut self) {
         self.pending_valid = false;
-        self.status_before_missing = None;
         self.applied = None;
         self.applied_context = None;
         self.completed_captures.clear();
@@ -109,17 +107,10 @@ impl State {
         self.failed = false;
     }
 
-    pub(super) fn missing_input(&mut self, status: &mut [String; 2], missing: [String; 2]) {
+    /// A required input is missing: work in flight is discarded, the displayed result stays.
+    pub(super) fn input_gap(&mut self) {
         self.pending_valid = false;
         self.updating = false;
-        let previous = std::mem::replace(status, missing);
-        self.status_before_missing.get_or_insert(previous);
-    }
-
-    pub(super) fn restore_status(&mut self, status: &mut [String; 2]) {
-        if let Some(previous) = self.status_before_missing.take() {
-            *status = previous;
-        }
     }
 
     pub(in crate::ui) fn snapshot_caption(&self) -> Option<String> {
@@ -617,6 +608,7 @@ mod performance_and_timing_tests {
         ui.eye_auto_poll();
         let period = ui.azr.eye_res.as_ref().unwrap().2;
         let published_status = ui.azr.page.status.clone();
+        assert!(ui.azr.page.missing.is_none());
         let blank = Ui::blank_record();
 
         for (background, automatic) in [(false, false), (false, true), (true, false)] {
@@ -626,7 +618,8 @@ mod performance_and_timing_tests {
                 ui.m.eye_src = if role == "source" { id } else { WaveId::Ref(source) };
                 ui.m.eye_b = Some(if role == "clock" { id } else { WaveId::Ref(source) });
                 ui.eye_update(&blank);
-                assert_eq!(ui.azr.page.status, [missing_wave(id), format!("Switch the {role} on")]);
+                assert_eq!(ui.azr.page.missing, Some([missing_wave(id), format!("Switch the {role} on")]));
+                assert_eq!(ui.azr.page.status, published_status);
                 assert!(ui.azr.eye.is_some());
                 assert_eq!(ui.azr.eye_res.as_ref().unwrap().2, period);
                 assert!(ui.azr.eye_auto.summary.is_some());
@@ -637,7 +630,42 @@ mod performance_and_timing_tests {
         ui.m.eye_b = None;
         ui.eye_update(&blank);
         assert_eq!(ui.azr.page.status, published_status);
+        assert!(ui.azr.page.missing.is_none());
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_page_reset_during_an_input_gap_drops_the_notice_with_the_result() {
+        let (mut ui, requests, results) = controlled(1);
+        ui.eye_make();
+        results.send(requests.try_recv().unwrap().finish()).unwrap();
+        ui.eye_auto_poll();
+        let blank = Ui::blank_record();
+        ui.m.eye_b = Some(WaveId::Ref(3));
+        ui.eye_update(&blank);
+        assert!(ui.azr.page.missing.is_some());
+        ui.azr.page = Page::default();
+        ui.m.eye_b = None;
+        ui.eye_update(&blank);
+        assert!(ui.azr.page.missing.is_none());
+        assert!(!ui.azr.page.status[0].contains("Auto NRZ"), "{:?}", ui.azr.page.status);
+    }
+
+    #[test]
+    fn an_enabled_channel_without_samples_is_not_reported_off() {
+        let (mut ui, requests, _results) = controlled(1);
+        ui.last[0] = None;
+        ui.m.ch[0].on = true;
+        ui.m.eye_src = WaveId::Ch(0);
+        for automatic in [false, true] {
+            ui.azr.eye_auto.enabled = automatic;
+            ui.eye_update(&Ui::blank_record());
+            assert_eq!(
+                ui.azr.page.missing,
+                Some(["CH1 has no samples".into(), "Wait for a record on the source".into()])
+            );
+            assert!(requests.try_recv().is_err());
+        }
     }
 
     #[test]

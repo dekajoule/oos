@@ -281,14 +281,14 @@ fn disabled_eye_source_and_clock_ignore_samples_retained_in_the_last_record() {
     let records = ui.azr.page.records;
     ui.m.ch[0].on = false;
     ui.eye_update(&rec);
-    assert_eq!(ui.azr.page.status[0], "CH1 is off");
+    assert_eq!(ui.azr.page.missing.as_ref().unwrap()[0], "CH1 is off");
     assert_eq!(ui.azr.page.records, records);
     ui.m.ch[0].on = true;
     rec.ch[1] = rec.ch[0].clone();
     ui.m.ch[1].on = false;
     ui.m.eye_b = Some(WaveId::Ch(1));
     ui.eye_update(&rec);
-    assert_eq!(ui.azr.page.status[0], "CH2 is off");
+    assert_eq!(ui.azr.page.missing.as_ref().unwrap()[0], "CH2 is off");
     assert_eq!(ui.azr.page.records, records);
 }
 
@@ -464,7 +464,7 @@ fn it_draws_at_every_height_and_with_the_source_off() {
     rec.ch[0].clear();
     ui.last[0] = Some(rec);
     ui.analyzer_update();
-    assert!(ui.azr.page.status[0].contains("off"));
+    assert_eq!(ui.azr.page.missing.as_ref().unwrap()[0], "CH1 has no samples");
     ui.draw_eye(&mut cv);
 }
 
