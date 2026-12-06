@@ -1991,3 +1991,6 @@ fn the_newest_record_is_drawn_only_under_the_view_that_admitted_it() {
         assert!((0..NCH).all(|c| got.map[c] == want.map[c]), "moved {}", moved);
     }
 }
+
+// The frame-loop tests of the newest record inside its batch (step 2a).
+mod newest;

@@ -82,6 +82,8 @@ pub struct Counts {
     pub wfm_total: u64,
     /// acquisitions this screen counted used (`pipe::Counters::used`): each the first time it is seen (`Admitted`)
     pub used: u64,
+    /// what the picture of the last step showed (`:SYSTem:PIPeline:PICTures?`); None before the first step
+    pub picture: Option<crate::stages::Picture>,
     /// the waveform rate under the run state in the top bar (capture_rate.rs)
     pub capture: super::capture_rate::CaptureRate,
 }
@@ -410,7 +412,9 @@ impl Ui {
         }
         // what this step's picture shows (`:SYSTem:PIPeline:PICTures?`, ADR 0088 decision 7)
         let shows = live && self.last[0].is_some();
-        crate::stages::pictures().add(crate::stages::Picture::of(session, drew.0, shows, drew.1), drew.2);
+        let picture = crate::stages::Picture::of(session, drew.0, shows, drew.1);
+        crate::stages::pictures().add(picture, drew.2);
+        self.counts.picture = Some(picture);
         if self.seen.view != self.m.view {
             self.seen.view = self.m.view;
             if self.m.view != AView::Scope {
@@ -654,7 +658,9 @@ impl Ui {
             self.step_fast_frames(&mut take);
         }
         self.step_records(&mut take, k, dt_wall, hw_seg);
-        self.redraw_held(take.got + take.tapped);
+        // a record the workers draw drew nothing here: under a new view the held picture is drawn again, as when no
+        // record came
+        self.redraw_held(take.got);
         if take.renew == Renew::Keep {
             self.seen.unaged = 0.0;
         }
@@ -936,11 +942,17 @@ impl Ui {
         self.bus_candidate_committed();
         self.m.status = if rec.triggered { TrigStatus::Triggered } else { TrigStatus::Auto };
         self.condition_record(&mut rec);
+        // the deposit workers draw this record with its batch (`Frame::drawn`): here it is the record for the other
+        // readers, and their merge brings it into the picture
+        let tapped = rec.raw.as_ref().is_some_and(|r| r.frame.drawn);
         // the picture of this step is every frame of it (the fast path's and this record), cleared or aged once
-        // before the first of them
-        let renew = std::mem::replace(&mut take.renew, Renew::Keep);
-        self.ph.renew(renew);
-        self.phz.renew(renew);
+        // before the first of them. Not for a record the workers draw: the merge that brings it renews the picture
+        // (`Pipe::merge`), and until then the picture held stays, as on a step without a record
+        if !tapped {
+            let renew = std::mem::replace(&mut take.renew, Renew::Keep);
+            self.ph.renew(renew);
+            self.phz.renew(renew);
+        }
         let zv = (tscales()[self.m.zscale], self.m.zdelay);
         let detail = self.captured_record_view(&rec, zv);
         let t1 = std::time::Instant::now();
@@ -952,9 +964,8 @@ impl Ui {
         // (in Average the record is the blended average, drawn as the record path draws it)
         let from_frame = self.fast_ok() && self.m.acq != AcqMode::Average;
         let frame = rec.raw.as_ref().filter(|_| from_frame).map(|r| r.frame.clone());
-        let tapped = rec.raw.as_ref().is_some_and(|r| r.frame.drawn);
         if tapped {
-            // the deposit workers draw it with its batch (`Frame::drawn`): here it is the record for the other readers
+            // their merge brings it (above)
         } else if let Some(f) = frame {
             let stats = crate::drawpipe::Stats { edges: &mut self.fast.edges, off: &mut self.fast.off };
             crate::drawpipe::draw_frame(&mut self.ph, &self.m, &f, Some(stats));
@@ -1848,14 +1859,16 @@ mod rate_tests {
 
     // Break it catches (draw-pipeline plan, step 2a): the frame loop drawing or counting a record the deposit workers
     // draw with its batch (`Frame::drawn`), queued behind others or as the newest, or not keeping it as the record for
-    // its other readers; a record of its own not drawn after it.
+    // its other readers; the picture held cleared or aged for it before the workers' merge brings it (minimum
+    // persistence: a blank step); a record of its own not drawn after it. Without workers (`keep_out`): no merge comes.
     #[test]
     fn a_record_the_workers_draw_is_kept_for_its_readers_and_not_drawn_again() {
+        let _out = crate::drawpipe::keep_out();
         let shared: crate::board::HwShared = Default::default();
         let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
         (ui.m.run, ui.m.trig_level, ui.m.ch[0].offset) = (RunState::Run, 0.0, 0.0);
         ui.step(0.02);
-        assert!(ui.fast_ok());
+        assert!(ui.fast_ok() && PERSIST[ui.m.persist].1 == 0.0);
         let frame = |ui: &Ui, seq, drawn| crate::board::Frame {
             seq,
             drawn,
@@ -1865,17 +1878,22 @@ mod rate_tests {
             ch: [(0..4096).map(|i| ((i as f32 - 2048.0) / 300.0).sin()).collect(), vec![], vec![], vec![]],
             ..Default::default()
         };
-        let lit = |ui: &Ui| ui.ph.map[0].iter().any(|&x| x > 0);
+        crate::board::lock(&shared).queue.push_back(frame(&ui, 1, false));
+        ui.step(0.02);
+        let held = ui.ph.map[0].clone();
+        assert!(held.iter().any(|&x| x > 0), "a record of its own drawn");
         let records = ui.counts.records;
-        let more = [frame(&ui, 1, true), frame(&ui, 2, true)];
+        let more = [frame(&ui, 2, true), frame(&ui, 3, true)];
         crate::board::lock(&shared).queue.extend(more);
         ui.step(0.02);
         let rec = ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| (r.frame.seq, r.frame.drawn));
-        assert_eq!((rec, ui.counts.records - records), (Some((2, true)), 1), "the record for its readers");
-        assert_eq!((ui.counts.used, ui.counts.wfm_total, lit(&ui)), (0, 0, false), "neither drawn nor counted");
+        assert_eq!((rec, ui.counts.records - records), (Some((3, true)), 1), "the record for its readers");
+        assert_eq!((ui.counts.used, ui.counts.wfm_total), (1, 1), "neither drawn nor counted");
+        assert!(ui.ph.map[0] == held, "the picture held stays until the workers' merge");
+        assert_eq!(ui.counts.picture, Some(crate::stages::Picture::NoBatch));
         assert_eq!(ui.m.status, TrigStatus::Triggered);
-        crate::board::lock(&shared).queue.push_back(frame(&ui, 3, false));
+        crate::board::lock(&shared).queue.push_back(frame(&ui, 4, false));
         ui.step(0.02);
-        assert_eq!((ui.counts.used, ui.counts.wfm_total, lit(&ui)), (1, 1, true));
+        assert_eq!((ui.counts.used, ui.counts.wfm_total, ui.counts.picture), (2, 2, Some(crate::stages::Picture::New)));
     }
 }

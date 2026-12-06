@@ -219,9 +219,10 @@ in the workers' range, and goes with the batch (`Feed::newest`). A drawer draws 
 and otherwise leaves it out once as an obsolete view, so a view change between admission and drawing never leaves a
 mark without its contribution. The screen keeps the marked copy as the record for measurements, history and
 decoders, draws and counts nothing of it, and the queue's counts skip it: the workers' merge or exclusion is its one
-outcome. A STOP read again keeps its own number for its data and carries the batch's (`Frame::origin`); the screen
-counts an acquisition used the first time it sees it, by `origin`, else `seq`, a read again included when that is
-the first sight. Changed: the newest dense channel-1 record is drawn by the workers, not on the frame loop; proof:
+outcome. The screen leaves the picture held as it is for that copy: the merge that brings the record renews it, as
+it does for the batch. A STOP read again keeps its own number for its data and carries the batch's
+(`Frame::origin`); the screen counts an acquisition used the first time it sees it, by `origin`, else `seq`, a read
+again included when that is the first sight. Changed: the newest dense channel-1 record is drawn by the workers, not on the frame loop; proof:
 host tests of the producer, the drawers and the frame loop (see the pull requests); unit run pending.
 
 ### Step 3b: whole-path grant
