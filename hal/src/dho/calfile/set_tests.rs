@@ -69,7 +69,7 @@ impl Unit {
             .flatten()
             .filter(|e| e.file_type().unwrap().is_file())
             .map(|e| (e.file_name().into_string().unwrap(), std::fs::read(e.path()).unwrap()))
-            .filter(|(n, _)| !n.starts_with(RECORD))
+            .filter(|(n, _)| !n.starts_with(RECORD) && n != LOCK)
             .collect()
     }
 
@@ -296,4 +296,18 @@ fn nothing_is_written_for_results_that_fail_the_check_or_a_foreign_file() {
     assert!(u.sets().is_empty() && u.flat() == flat);
     let new = [("cal_adc.hex", &[0u8; 0x738][..])];
     assert!(publish("/rigol/data", u.factory(), &new, STAMP).is_err());
+}
+
+#[test]
+fn one_publication_at_a_time() {
+    let u = Unit::new("lock", true);
+    run(&u, 1, &mut |_| Ok(())).unwrap();
+    let held = std::fs::File::open(Path::new(u.oos()).join(LOCK)).unwrap();
+    held.lock().unwrap();
+    let busy = run(&u, 2, &mut |_| Ok(())).unwrap_err();
+    assert!(busy.error.contains("another calibration publication"), "{busy}");
+    assert_eq!(busy.selected.selected, Selected::Set(1));
+    assert_eq!(u.sets(), ["set-0001"]);
+    held.unlock().unwrap();
+    assert_eq!(run(&u, 2, &mut |_| Ok(())).unwrap().set, 2);
 }

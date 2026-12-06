@@ -218,6 +218,9 @@ pub const SET_FILES: [&str; 3] = ["cal_adc.hex", "cal_afe_zero.hex", "cal_vertic
 /// The selection record in OOS's directory: one line, the folder name of the selected set (`set-0001`).
 pub const RECORD: &str = "selected";
 
+/// The lock file of a publication in OOS's directory (empty; an advisory lock on it, never a calibration file).
+pub const LOCK: &str = "publish.lock";
+
 /// A publication pauses for two minutes before the step this variable names (`record-rename`, ...; the names are
 /// those of `publish_with`'s steps), so that a test on the unit can cut it there. Unset, nothing pauses.
 pub const PAUSE_ENV: &str = "OOS_CAL_PUBLISH_PAUSE";
@@ -410,6 +413,20 @@ fn publish_steps(
     if new.is_empty() {
         return Err("no new results: nothing published".into());
     }
+    // one publication at a time (oos-ui and oos-fpgad may both publish): the lock is held until this function
+    // returns, and the kernel drops it with the process
+    std::fs::create_dir_all(oos).map_err(|e| io(oos, e))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(Path::new(oos).join(LOCK))
+        .map_err(|e| io(LOCK, e))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err("another calibration publication is running".into()),
+        Err(std::fs::TryLockError::Error(e)) => return Err(io(LOCK, e)),
+    }
     // the complete set in memory first: the new results, and the copies in use now for the rest
     let prior = selection(oos);
     let (mut files, mut fresh, mut kept) = (Vec::new(), Vec::new(), Vec::new());
@@ -429,7 +446,6 @@ fn publish_steps(
         check(name, &bytes)?;
         files.push((name, bytes));
     }
-    std::fs::create_dir_all(oos).map_err(|e| io(oos, e))?;
     let n = next_set(oos)?;
     let dir = Path::new(oos).join(set_name(n));
     at("mkdir").map_err(|e| io("mkdir", e))?;

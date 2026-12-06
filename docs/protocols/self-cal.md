@@ -321,6 +321,7 @@ Layout of `/oos/cal`:
 | `selected` | the selection record: one line with the folder name of the selected set, `set-0001` |
 | `set-NNNN/` | one complete set: the three files, each in the container of 7.1 |
 | `cal_adc.hex`, `cal_afe_zero.hex`, `cal_vertical.hex` (and `.bak`) | flat files of releases before sets; never written or removed again |
+| `publish.lock` | empty; a publication holds an advisory lock on it, so only one runs at a time |
 | `core_offsets.hex` | the core trim's file (not part of the set) |
 
 **One check.** `calfile::check(name, bytes)` decides whether a copy of a file is usable: both CRCs and the length of
@@ -339,8 +340,9 @@ data), is not followed: the flat files are read, and the selection carries a not
 
 **Publication** (`calfile::publish`). The new results and, for the files the run did not measure, the copies the
 readers use now (the selected set, else the flat file, else the factory file) form the new set in memory; each passes
-the check first. A set is always complete: copying a file in pins the values in use when the set was made. Then, in
-this order:
+the check first. A set is always complete: copying a file in pins the values in use when the set was made. One
+publication runs at a time: it holds a lock on `publish.lock` from before it reads the selection until it returns
+(the kernel drops the lock with the process); a second one meanwhile fails at once. Then, in this order:
 
 1. a new folder `set-NNNN`, its number above every set folder present and the record's;
 2. each file written and fsynced (`write-NAME`, `fsync-NAME`);
