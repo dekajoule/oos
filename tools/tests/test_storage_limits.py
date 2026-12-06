@@ -77,6 +77,27 @@ class StorageLimits(unittest.TestCase):
                 self.file.seek(offset)
                 self.assertEqual(self.file.read(512), b"s" * 8 + b"image" + b"s" * 499)
 
+    def test_image_writes_overlapping_a_selector_must_cover_it(self):
+        offset = int(self.board["OOS_BACKUP_LBA"]) * 512
+        original = b"BAKK" + b"s" * 508
+        for start, length in [(0, 1), (0, 3), (1, 3), (2, 8), (3, 1)]:
+            with self.subTest(start=start, length=length):
+                self.file.seek(offset)
+                self.file.write(original)
+                with self.assertRaises(ValueError):
+                    cardio.write_checked(self.card, "fallback", offset + start, b"x" * length, self.board)
+                self.file.seek(offset)
+                self.assertEqual(self.file.read(512), original)
+        for start, length in [(0, 4), (0, 16), (4, 8), (8, 5)]:
+            with self.subTest(valid=start, length=length):
+                self.file.seek(offset)
+                self.file.write(original)
+                cardio.write_checked(self.card, "fallback", offset + start, b"x" * length, self.board)
+                self.file.seek(offset)
+                expected = bytearray(original)
+                expected[start:start + length] = b"x" * length
+                self.assertEqual(self.file.read(512), bytes(expected))
+
     def test_forbidden_ranges_leave_image_untouched(self):
         board = boardconf.load()
         for area, off, data in [("misc", 0, b"x"), ("boot", int(board["OOS_BOOT_LBA"]) * 512, b"KRNLx"),

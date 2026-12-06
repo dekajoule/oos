@@ -69,6 +69,10 @@ def write_checked(f, area, offset, data, board):
             raise ValueError("selector write must cover the complete field")
     elif not data or offset < start or offset + len(data) > start + size:
         raise ValueError("write outside named storage range")
+    for field, width in ((boot, 4), (backup, 4)):
+        if offset < field + width and offset + len(data) > field and not (
+                offset <= field and offset + len(data) >= field + width):
+            raise ValueError("write must cover an overlapped selector completely")
     f.seek(int(board["OOS_PARM_LBA"]) * sector)
     if boardconf.check_parm(f.read(1024), board):
         raise ValueError("unexpected card layout: nothing written")
