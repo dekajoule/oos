@@ -18,6 +18,15 @@ tools/device-deploy.sh IP --restore                          # the installed oos
 `plan.txt` is `OOS_CAL_DIR=local/cal tools/plan-matrix.sh fpgad/target/release/oos-fpgad > plan.txt` on this
 computer, with the calibration files of the same unit.
 
+## The report, and a run without a scope
+
+Each run writes `report.md`, `results.json`, `run.log` and the screenshots of its tests into one directory: the one
+`--out DIR` names, else `device-test/<time>/` (`<time>` as `20261206-143000`). `--sim` runs the tests against
+`oos-ui --serve` from `ui/target/debug` on this computer, with no scope. Without `--out` it writes to a new
+`device-test/<time>-<suffix>/` with a random suffix, made for that run alone and readable by its owner only, so two
+simulator runs started in the same second do not write into each other's report. A run against a scope and a run
+with `--out` keep the plain name.
+
 ## SSH on a bench unit
 
 Both tools reach the scope's shell over SSH only, with a trusted key and strict host key checking; there is no telnet

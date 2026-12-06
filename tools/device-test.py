@@ -31,7 +31,9 @@ Tiers, in this order:
   rf  an HT008 signal source on --rf-ch (CH2) over --rf <port>: 23.5 MHz and up
 
 A test that cannot run for lack of wiring is SKIP. A result that needs a decision is INFO. The results go to
-device-test/<time>/ as report.md, results.json and screenshots.
+--out DIR as report.md, results.json, run.log and screenshots. Without --out a run against a scope writes to
+device-test/<time>/, a --sim run to a new device-test/<time>-<suffix>/ of its own (readable by its owner only), so two
+simulator runs started in the same second keep their reports apart.
 
 It only talks to the published interfaces, plus read-only commands on the shell over SSH (a trusted key, the host key
 known first: docs/ssh.md; OOS_SSH_IDENTITY, OOS_SSH_PORT). shell() refuses everything that could write the FPGA flash,
