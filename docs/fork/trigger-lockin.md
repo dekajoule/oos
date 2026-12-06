@@ -215,15 +215,24 @@ The FPGA's ADC measure unit (self-cal.md 2.4) gives every core's
   mode was refused on the unit (round 8), its cores 4/6 apart by one ADC lane's DC offset (~175 codes, 0.024 div), and the mean must lie between the extremes. Codes 0 or
   4095 mark clipping.
 
-The auto set-up (hardware source) asks the acquisition thread for 24 runs (about 40 ms of signal, the full swing
-from about 25 Hz) at the wide scale once that scale is applied, rescales on clipping or less than 0.4 div and asks
-once more, then fits and goes to the search. Fallback to the record stages: no answer within 0.5 s, a channel
-without a usable reading, or still out of range after the second request. The unit is opt-in: `autoset.levels =
-unit` in system.conf (or OOS_AUTOSET_LEVELS=unit); by default the record stages find the levels. On a DHO924S
-(2026-11-15) the unit answered every request with the levels of an earlier signal. The thread runs the unit while
-nothing is armed.
+The auto set-up (hardware source) used to ask the acquisition thread for 24 runs (about 40 ms of signal, the full
+swing from about 25 Hz) at the wide scale once that scale was applied, rescale on clipping or less than 0.4 div and ask
+once more, then fit and go to the search. Fallback to the record stages: no answer within 0.5 s, a channel without a
+usable reading, or still out of range after the second request. It was opt-in: `autoset.levels = unit` in system.conf
+(or OOS_AUTOSET_LEVELS=unit); by default the record stages found the levels. On a DHO924S (2026-11-15) the unit
+answered every request with the levels of an earlier signal.
 
-Verification on the unit:
+**The selector is ignored now: every auto set-up takes its levels from the records.** The route through the measure
+unit gave wrong scales on the unit, and an opt-in that only a few scopes have set makes Auto give two kinds of result
+for the same signal. A stored `autoset.levels = unit` stays in system.conf, so a build from before still reads it; this
+build writes `oos-ui auto: autoset.levels = unit is ignored, the levels come from the records` to the UI log once per
+process, at the first auto set-up on the hardware, when the system.conf line or OOS_AUTOSET_LEVELS says `unit`
+(OOS_AUTOSET_LEVELS wins, as before). The key and that line are removed after a same-input comparison on a DHO924S:
+the same signal and set-up, Auto on the build before and on this one, the resulting scales, time base and trigger level
+compared. The acquisition thread's levels request (`Shared::levels_want`, `hal::dho::levels`, run while nothing is
+armed), the DVM block and `:DEBug:SLOTs?` stay as they are.
+
+Verification on the unit (while the selector chose the route; Auto no longer reaches it):
 1. CH1 alone on the probe-comp output, `:AUToscale`: the UI log (`oos-ui auto: measure-unit levels`) shows about
    0..0.3 V, and the final 100 mV/div matches the record-based result (`autoset.levels = records`).
 2. Time it as before (8 runs): expected about 0.4-0.6 s less than 1.2-1.6 s.
@@ -282,8 +291,8 @@ crashes the unit (a user-chosen 1 M depth with 4 channels takes the same read). 
 ## Slot map cross-check (for unitlab)
 
 The slot table is assumed; since branch fix/meas-slots
-`hal::dho::levels::slots` follows it and the auto set-up uses the measure unit with any channel set again (a channel
-whose slots disagree still falls back to the records). This check confirms it on the unit without moving a cable.
+`hal::dho::levels::slots` follows it (the auto set-up used it with any channel set until the levels selector was
+retired; Auto reads the records now). This check confirms it on the unit without moving a cable.
 `:DEBug:SLOTs?` runs the unit once (2^18 samples per core) and answers the previous query: `<request>;min,max,mean;...`
 for slots 0..7 (12-bit min and max, mean on the 16-bit scale). Send it twice about 0.3 s apart and use the second
 answer; repeat 3 times per case.
@@ -302,10 +311,8 @@ carry the square. Restore the user's settings afterwards.
 | 5 | CH1, CH2, CH3 | 0, 2 s; 1, 3 s+; 4, 6 f (4-channel mode; 5 and 7 are CH4's, off) |
 | 6 | CH1-CH4 | 0, 2 s; 1, 3 s+; 4-7 f |
 
-Then `:AUToscale` once per case 2, 5 and 6: the log line `oos-ui auto: measure-unit levels` (not `measure unit
-[..], records`), about 0..0.3 V for CH1 and CH2, flat for the open channels, and the same final scales as with
-`autoset.levels = records`. A case that differs: note the slots that swing, and set `autoset.levels = records` until
-the table is fixed.
+A case that differs: note the slots that swing. (The check of `:AUToscale` per case is gone with the route: Auto
+reads the records whatever `autoset.levels` says.)
 
 ## Status (feat/trigger)
 
@@ -319,7 +326,7 @@ the table is fixed.
 | 8 autoset noise reject, opt-in (Trigger > Auto noise rej.) | done, 417a81c |
 | 5 status from 0x4034 | verified on the unit 2026-11-13; default on in fix/autoset-multich |
 | 6 counter for the time base | dropped (team-lead, 2026-11-13): after fix 2 a search stage costs one record (tens of ms below 2 ms/div), while the counter needs a 0.25 s gate plus 0.1 s and its threshold (0x2200/0x2204) is not understood (counter.md) |
-| (a) autoset levels from the measure unit | done, opt-in (`autoset.levels = unit`): on the unit (2026-11-15) it answered with stale levels, so Auto missed a 5 MHz sine of 0.2 Vpp; the records are the default again |
+| (a) autoset levels from the measure unit | retired: on the unit (2026-11-15) it answered with stale levels, so Auto missed a 5 MHz sine of 0.2 Vpp; every auto set-up uses the records and `autoset.levels = unit` is ignored (one log line); the key goes after a same-input comparison on a unit |
 | autoset search in at most three records | done; on-unit timing pending |
 | F1 flicker | done: at minimum persistence the picture is graded against the per-frame maximum times the frames in it (`picture_ref` in ui.rs), so equal frames give equal brightness whatever the batch size. F2 (fixed picture window) not needed |
 
