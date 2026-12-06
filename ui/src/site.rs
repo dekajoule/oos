@@ -8,7 +8,7 @@
 
 use crate::gfx::Canvas;
 use crate::scpi::Scpi;
-use crate::shots::Live;
+use crate::shots::{snapshot, Live};
 use crate::ui::Ui;
 use oos_remote::http::Body;
 use std::net::TcpStream;
@@ -20,11 +20,20 @@ pub struct Ctx<'a> {
     cv: &'a Canvas,
     scpi: &'a mut Scpi,
     live: Option<&'a Live>,
+    #[cfg(any(target_os = "linux", test))]
+    panel: Option<&'a crate::shots::panel::Panel>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(ui: &'a mut Ui, cv: &'a Canvas, scpi: &'a mut Scpi) -> Ctx<'a> {
-        Ctx { ui, cv, scpi, live: None }
+        Ctx {
+            ui,
+            cv,
+            scpi,
+            live: None,
+            #[cfg(any(target_os = "linux", test))]
+            panel: None,
+        }
     }
 
     /// With the live picture of the frame loop: without it `/screen.png` and `/screen.jpg` are answered 503 (tests
@@ -32,6 +41,13 @@ impl<'a> Ctx<'a> {
     pub fn with_live(mut self, live: &'a Live) -> Ctx<'a> {
         self.live = Some(live);
         self
+    }
+
+    /// Device screenshots take their pixels from the next eligible panel submission.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn with_panel(mut self, live: &'a Live) -> Self {
+        self.panel = Some(&live.panel);
+        self.with_live(live)
     }
 }
 
@@ -137,16 +153,7 @@ impl oos_remote::http::Site for Ctx<'_> {
     }
 }
 
-/// A copy of the screen's pixels, to be encoded off the frame loop.
-fn snapshot(cv: &Canvas) -> Canvas {
-    let mut shot = Canvas::new(cv.w, cv.h);
-    shot.px.copy_from_slice(&cv.px);
-    shot
-}
-
-/// One MCP JSON-RPC message; None for notifications (answered with 202 and no body). The answer of the tool
-/// `screenshot` is made later (`Body::Later`, on a sender thread of the web server), from a copy of the screen taken
-/// here (#205: encoding a PNG took the frame loop's time).
+/// One MCP JSON-RPC message. Notifications return no body. A sender thread encodes screenshots.
 pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
     let (ui, cv, scpi) = (&mut *cx.ui, cx.cv, &mut *cx.scpi);
     use crate::json::{parse, J};
@@ -188,7 +195,7 @@ pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
                     ]),
                     J::obj(&[
                         ("name", J::s("screenshot")),
-                        ("description", J::s("The current oscilloscope screen as a PNG image.")),
+                        ("description", J::s("PNG of the next eligible submitted panel frame on a scope, or a bounded busy/unavailable error; on the host, PNG of the canvas at the call.")),
                         ("inputSchema", schema(J::obj(&[]), vec![])),
                     ]),
                 ]),
@@ -210,9 +217,8 @@ pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
                 }
             }
             Some("screenshot") => {
-                let shot = snapshot(cv);
-                return Some(Body::Later(Box::new(move || {
-                    let png = crate::gfx::png::png_of(&shot);
+                let encode = |shot: &Canvas, id| {
+                    let png = crate::gfx::png::png_of(shot);
                     let result = J::obj(&[(
                         "content",
                         J::Arr(vec![J::obj(&[
@@ -222,7 +228,19 @@ pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
                         ])]),
                     )]);
                     J::obj(&[("jsonrpc", J::s("2.0")), ("id", id), ("result", result)]).to_string().into_bytes()
-                })));
+                };
+                #[cfg(any(target_os = "linux", test))]
+                if let Some(panel) = cx.panel {
+                    let Some(request) = panel.request() else {
+                        return Some(Body::Now(err(id, -32000.0, "panel capture busy").into_bytes()));
+                    };
+                    return Some(Body::Later(Box::new(move || match request.wait() {
+                        Some(shot) => encode(&shot, id),
+                        None => err(id, -32000.0, "panel capture unavailable").into_bytes(),
+                    })));
+                }
+                let shot = snapshot(cv);
+                return Some(Body::Later(Box::new(move || encode(&shot, id))));
             }
             _ => return Some(Body::Now(err(id, -32602.0, "unknown tool").into_bytes())),
         },
