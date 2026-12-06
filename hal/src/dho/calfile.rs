@@ -222,10 +222,15 @@ pub const RECORD: &str = "selected";
 /// those of `publish_with`'s steps), so that a test on the unit can cut it there. Unset, nothing pauses.
 pub const PAUSE_ENV: &str = "OOS_CAL_PUBLISH_PAUSE";
 
-/// Whether `file` is a usable copy of the calibration file `name`: both CRCs, and the payload size and content the
-/// readers need. The one check of every reader (`current`) and of the read-back of a publication.
+/// Whether `file` is a usable copy of the calibration file `name`: both CRCs, no byte after the payload, and the
+/// payload size and content the readers need. The one check of every reader (`current`) and of the read-back of a publication.
 pub fn check(name: &str, file: &[u8]) -> Result<(), String> {
     let p = parse(file).map_err(|e| format!("{name}: {e:?}"))?;
+    // the readers take the whole file (`afe::Cal` derives the record size of cal_vertical.hex from its length): bytes
+    // after the payload are not covered by a CRC
+    if file.len() != 28 + p.len() {
+        return Err(format!("{name}: {} bytes after the payload", file.len() - 28 - p.len()));
+    }
     let (min, max) = match name {
         "cal_adc.hex" => (crate::dho::adc::PAYLOAD_LEN, crate::dho::adc::PAYLOAD_LEN),
         "cal_lsb.hex" => (128, usize::MAX),
@@ -440,10 +445,12 @@ fn publish_steps(
         at(&format!("fsync-{name}")).map_err(|e| io(name, e))?;
         f.sync_all().map_err(|e| io(name, e))?;
     }
+    // a folder synced by itself (`fsutil::sync_dir` syncs the folder a path is in)
+    let sync = |folder: &Path| std::fs::File::open(folder).and_then(|f| f.sync_all());
     at("fsync-set").map_err(|e| io("fsync-set", e))?;
-    crate::fsutil::sync_dir(&dir.join(RECORD)).map_err(|e| io(&set_name(n), e))?;
+    sync(&dir).map_err(|e| io(&set_name(n), e))?;
     at("fsync-dir").map_err(|e| io("fsync-dir", e))?;
-    crate::fsutil::sync_dir(&dir).map_err(|e| io(oos, e))?;
+    sync(Path::new(oos)).map_err(|e| io(oos, e))?;
     // read back: what a reader will find, through the readers' own check
     at("read-back").map_err(|e| io("read-back", e))?;
     for (name, bytes) in &files {
@@ -472,7 +479,7 @@ fn publish_steps(
     at("record-rename").map_err(|e| io("record-rename", e))?;
     std::fs::rename(&tmp, &record).map_err(|e| io("record-rename", e))?;
     at("record-dir-fsync").map_err(|e| io("record-dir-fsync", e))?;
-    crate::fsutil::sync_dir(&record).map_err(|e| {
+    sync(Path::new(oos)).map_err(|e| {
         format!(
             "{} named in the record, but syncing {oos} failed ({e}): after a power cut the set before may be selected",
             set_name(n)
