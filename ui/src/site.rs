@@ -9,6 +9,7 @@
 use crate::gfx::Canvas;
 use crate::scpi::Scpi;
 use crate::shots::Live;
+use crate::sysconf::McpMode;
 use crate::ui::Ui;
 use oos_remote::http::Body;
 use std::net::TcpStream;
@@ -144,9 +145,30 @@ fn snapshot(cv: &Canvas) -> Canvas {
     shot
 }
 
+/// MCP while Remote services > MCP is Off, and the text of a call it refuses while it is Read only.
+const MCP_OFF: &str = "MCP is off on this scope (System > Network > Remote services > MCP)";
+const MCP_READ_ONLY: &str = "MCP is read only on this scope (System > Network > Remote services > MCP): a command \
+    that is not a query is refused, and nothing of the message ran";
+
+/// The description of the tool `scpi`, and the one while MCP is read only.
+const MCP_SCPI: &str = "Run one SCPI program message on the oscilloscope (commands separated by ';'); returns the \
+    response of the queries.";
+const MCP_SCPI_QUERIES: &str = "Run one SCPI program message of queries on the oscilloscope (MCP is read only on \
+    this scope: every command's header ends in '?', commands separated by ';'); returns their response.";
+
+/// While MCP is read only: whether a program message of the tool `scpi` only reads, each of its commands a query
+/// (its header ends in `?`). A line break, which could start a command of its own, is refused, and so is an empty
+/// message. The rule is lexical and holds because no query of the interpreter changes the scope: a query that ever
+/// gets a side effect has to be refused here as well.
+fn mcp_reads_only(message: &str) -> bool {
+    !message.contains(['\n', '\r'])
+        && message.split(';').all(|c| c.split_whitespace().next().is_some_and(|h| h.ends_with('?')))
+}
+
 /// One MCP JSON-RPC message; None for notifications (answered with 202 and no body). The answer of the tool
 /// `screenshot` is made later (`Body::Later`, on a sender thread of the web server), from a copy of the screen taken
-/// here (#205: encoding a PNG took the frame loop's time).
+/// here (#205: encoding a PNG took the frame loop's time). Remote services > MCP (`remote.mcp`) is read at each
+/// message: Off answers every one with an error, Read only runs `scpi` for queries alone.
 pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
     let (ui, cv, scpi) = (&mut *cx.ui, cx.cv, &mut *cx.scpi);
     use crate::json::{parse, J};
@@ -163,6 +185,17 @@ pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
     let method = req.get("method").and_then(J::str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(J::Null);
     let text = |s: &str| J::obj(&[("content", J::Arr(vec![J::obj(&[("type", J::s("text")), ("text", J::s(s))])]))]);
+    let failed = |s: &str| {
+        J::obj(&[
+            ("isError", J::Bool(true)),
+            ("content", J::Arr(vec![J::obj(&[("type", J::s("text")), ("text", J::s(s))])])),
+        ])
+    };
+    let read = match ui.sys.remote_mcp {
+        McpMode::Off => return Some(Body::Now(err(id, -32001.0, MCP_OFF).into_bytes())),
+        McpMode::Read => true,
+        McpMode::Full => false,
+    };
     let result = match method {
         "initialize" => {
             let ver = params.get("protocolVersion").and_then(J::str).unwrap_or("2025-06-18").to_string();
@@ -183,8 +216,11 @@ pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
                 J::Arr(vec![
                     J::obj(&[
                         ("name", J::s("scpi")),
-                        ("description", J::s("Run one SCPI program message on the oscilloscope (commands separated by ';'); returns the response of the queries.")),
-                        ("inputSchema", schema(J::obj(&[("command", J::obj(&[("type", J::s("string"))]))]), vec![J::s("command")])),
+                        ("description", J::s(if read { MCP_SCPI_QUERIES } else { MCP_SCPI })),
+                        (
+                            "inputSchema",
+                            schema(J::obj(&[("command", J::obj(&[("type", J::s("string"))]))]), vec![J::s("command")]),
+                        ),
                     ]),
                     J::obj(&[
                         ("name", J::s("screenshot")),
@@ -197,16 +233,17 @@ pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
         "tools/call" => match params.get("name").and_then(J::str) {
             Some("scpi") => {
                 let c = params.get("arguments").and_then(|a| a.get("command")).and_then(J::str).unwrap_or("");
-                match scpi.exec_message_checked(ui, cv, c) {
-                    Ok((r, has_reply)) => text(if r.is_empty() && !has_reply {
-                        "ok"
-                    } else {
-                        std::str::from_utf8(&r).unwrap_or("(binary response)")
-                    }),
-                    Err(error) => J::obj(&[
-                        ("isError", J::Bool(true)),
-                        ("content", J::Arr(vec![J::obj(&[("type", J::s("text")), ("text", J::s(error))])])),
-                    ]),
+                if read && !mcp_reads_only(c) {
+                    failed(MCP_READ_ONLY)
+                } else {
+                    match scpi.exec_message_checked(ui, cv, c) {
+                        Ok((r, has_reply)) => text(if r.is_empty() && !has_reply {
+                            "ok"
+                        } else {
+                            std::str::from_utf8(&r).unwrap_or("(binary response)")
+                        }),
+                        Err(error) => failed(error),
+                    }
                 }
             }
             Some("screenshot") => {
