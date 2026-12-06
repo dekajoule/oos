@@ -17,8 +17,12 @@ The wiring: the generator's output on CH1 (`--gen-ch`), the other inputs open. E
 dropped a second, the median step and render time; then the median and p90 of `*OPC?` and of a query
 (`:TIMebase:SCALe?`), timed on this computer. The 18 views of the set `fork` are those of the comparison with the fork
 yottabytesolutions/oos (issue #432); the set `extra` adds Peak below the full rate and Average with its count.
-Back to `*RST` with the generator off at the end. It writes settings, nothing else. It runs when a release is
-prepared and on request, not for every pull request (docs/device-testing.md, "Waveform performance").
+Before the first view it queries every setting a run changes (`setup_items`, the generator's output, Run or Stop);
+at the end, also after a failure or Ctrl-C, it sets them again (the generator's output off first, back on last if
+it was on) and reads them back. A setting it could not restore is named on stderr and under `not_restored` in the
+result, and the run ends with 3; an interrupted run whose setup is back ends with 130. It writes settings, nothing
+else. It runs when a release is prepared and on request, not for every pull request (docs/device-testing.md,
+"Waveform performance").
 """
 import argparse
 import json
@@ -222,26 +226,161 @@ def print_view(name, s):
           flush=True)
 
 
-def cleanup(link):
-    """Attempt generator-off even if resetting the scope failed."""
-    errors = []
-    for action, command in ((link.send, "*RST"), (link.send, ":SOUR:OUTP OFF"), (link.query, "*OPC?")):
-        try:
-            action(command)
-        except LinkError as error:
-            errors.append(f"{command}: {error}")
-    return errors
+# the exit status of a run whose setup could not be restored in full, whatever the measurement did (1 is a failed
+# measurement or a step back, 2 results that cannot be compared); an interrupted run with its setup restored ends
+# with 130, as a shell's Ctrl-C
+NOT_RESTORED = 3
+INTERRUPTED = 130
+# an answer of `:SYST:ERR?`: a number and a quoted text (`0,"No error"`, `-113,"Undefined header"`)
+ERROR_ANSWER = re.compile(r'^[+-]?\d+,"')
+
+
+class RestoreIncomplete(RuntimeError):
+    """A run ended with an exception and its setup could not be restored in full: `missing` names what."""
+
+    def __init__(self, missing):
+        super().__init__("; ".join(missing))
+        self.missing = missing
+
+
+def setup_items():
+    """Every setting a run changes, as (query, setter with `{}` for the value), in the order a restore sets them: the
+    fine switch before the scales, a probe before the scale it multiplies, a scale before the offset it limits, the
+    main time base before the zoom it bounds, the trigger source before its level. `*RST` at the start of each view
+    resets more than this (math, decoders, cursors, labels and the rest of the setup); that stays as `*RST` left it.
+    The generator's output is not here: `restore` switches it off first and back on last."""
+    items = [(":CHAN1:VERN?", ":CHAN1:VERN {}")]
+    for c in range(1, 5):
+        items += [(f":CHAN{c}:{k}?", f":CHAN{c}:{k} {{}}")
+                  for k in ("DISP", "PROB", "COUP", "BWL", "INV", "SCAL", "OFFS")]
+    items += [(f"{k}?", f"{k} {{}}") for k in (
+        ":TIM:HREF:MODE", ":TIM:SCAL", ":TIM:OFFS", ":TIM:DEL:ENAB", ":TIM:DEL:SCAL", ":TIM:DEL:OFFS", ":TIM:MODE",
+        ":TIM:ROLL", ":ACQ:TYPE", ":ACQ:AVER", ":TRIG:MODE", ":TRIG:EDGE:SOUR", ":TRIG:EDGE:LEV", ":TRIG:EDGE:SLOP",
+        ":TRIG:COUP", ":TRIG:HOLD", ":TRIG:NREJ", ":TRIG:SWE", ":DISP:GRAD:TIME")]
+    # the memory depth as configured (`:ACQ:MDEP?` answers the depth in use, not Auto) and the measurement rows
+    items += [(f":SYST:GET? {k}", f":SYST:SET {k} = {{}}") for k in ("mdepth", "meas", "meas2", "cat")]
+    items += [(f"{k}?", f"{k} {{}}") for k in (":SOUR:FUNC", ":SOUR:FREQ", ":SOUR:VOLT", ":SOUR:VOLT:OFFS")]
+    return items
+
+
+GEN_OUTPUT = ":SOUR:OUTP?"
+RUN_STATE = ":TRIG:STAT?"
+
+
+def ask(link, query):
+    """The answer to `query`, or None when the scope refuses it (a channel the model lacks, a generator that is not
+    fitted): the `:SYST:ERR?` sent right behind it answers first then, so a refusal costs no timeout."""
+    link.send(query)
+    link.send(":SYST:ERR?")
+    first = link.reply(what=repr(query)).decode(errors="replace").strip()
+    if ERROR_ANSWER.match(first):
+        return None
+    link.reply(what=":SYST:ERR?")
+    return first
+
+
+def drain_errors(link):
+    """Reads the error queue empty, so `ask` and `restore` see only their own errors."""
+    for _ in range(50):
+        if link.query(":SYST:ERR?").startswith("0,"):
+            return
+
+
+def snapshot(link):
+    """The values of `setup_items`, the generator's output and the run state, as the scope answers them, before the run
+    changes anything: {query: answer}, without the queries this scope refuses."""
+    drain_errors(link)
+    values = {}
+    for query in [q for q, _ in setup_items()] + [GEN_OUTPUT, RUN_STATE]:
+        answer = ask(link, query)
+        if answer is not None:
+            values[query] = answer
+    return values
+
+
+def same(want, got):
+    """An answer read back equals the one of the snapshot: numbers within rounding, words in any case."""
+    try:
+        return math.isclose(float(want), float(got), rel_tol=1e-6, abs_tol=1e-12)
+    except ValueError:
+        return want.strip().upper() == got.strip().upper()
+
+
+def restore_steps(values):
+    """The commands that put `values` back, in a safe order: the generator's output off, the settings, the run state,
+    the output as it was. Each with the query whose answer it restores (None for an output that goes on again)."""
+    steps = []
+    on = values.get(GEN_OUTPUT) not in (None, "0")
+    if GEN_OUTPUT in values:
+        steps.append((None if on else GEN_OUTPUT, ":SOUR:OUTP OFF"))
+    steps += [(query, setter.format(values[query])) for query, setter in setup_items() if query in values]
+    if RUN_STATE in values:
+        single = values.get(":TRIG:SWE?", "").upper().startswith("SING")
+        stopped = values[RUN_STATE].upper() == "STOP"
+        steps.append((RUN_STATE, ":STOP" if stopped else ":SING" if single else ":RUN"))
+    if on:
+        steps.append((GEN_OUTPUT, ":SOUR:OUTP ON"))
+    return steps
+
+
+def setting(query):
+    """The name of a setting in a line of the result: the command without `?` (`:CHAN1:SCAL`, `:SYST:GET mdepth`)."""
+    return query.replace("?", "")
+
+
+def restored(query, want, got, single):
+    if query != RUN_STATE:
+        return same(want, got)
+    if want.upper() == "STOP":
+        return got.upper() == "STOP"
+    # running again; an armed Single may have fired meanwhile
+    return single or got.upper() != "STOP"
+
+
+def restore(link, values):
+    """Sets the values of `snapshot` again (`restore_steps`), then reads every one back. What could not be restored, one
+    line each: a command the scope refused, an answer read back that differs, and, when the link dropped or Ctrl-C
+    stopped the restore, every setting not confirmed by then. Empty when the setup is back in full."""
+    missing, settled = [], set()
+    steps = restore_steps(values)
+    single = values.get(":TRIG:SWE?", "").upper().startswith("SING")
+    try:
+        drain_errors(link)
+        for query, command in steps:
+            link.send(command)
+            error = link.query(":SYST:ERR?")
+            if not error.startswith("0,"):
+                settled.add(query)
+                missing.append(f"{command}: refused: {error}")
+        link.query("*OPC?")
+        for query in dict.fromkeys(q for q, _ in steps if q and q not in settled):
+            got = ask(link, query)
+            settled.add(query)
+            if got is None or not restored(query, values[query], got, single):
+                missing.append(f"{setting(query)}: wanted {values[query]!r}, reads {got!r}")
+    except (LinkError, KeyboardInterrupt) as error:
+        reason = "interrupted" if isinstance(error, KeyboardInterrupt) else f"link lost: {error}"
+        left = [setting(q) for q in dict.fromkeys(q for q, _ in steps if q and q not in settled)]
+        missing.append(f"restore stopped ({reason}); not confirmed: {', '.join(left)}")
+    return missing
 
 
 def bench(o):
+    """Every view, between a snapshot of the setup and its restore. The restore runs however the run ends: complete,
+    failed or interrupted with Ctrl-C; with `--out` the result is written in each case, with `not_restored` when the
+    restore was incomplete. An exception of the run comes out after it (`RestoreIncomplete` from it then)."""
     views = pick(o.views)
     link = Link(o.host, o.port, timeout=30)
     result = {"label": o.label, "date": time.strftime("%Y-%m-%d %H:%M"), "model": "?", "version": "?",
               "settle_s": o.settle, "measure_s": o.measure, "runs": o.runs, "views": {}}
     if o.triggered:
         result["mode"] = "triggered"
+    values, pending, stage = None, None, "identification"
     try:
         result.update(build_of(link))
+        stage = "snapshot"
+        values = snapshot(link)
+        stage = "run"
         for view in views:
             runs = []
             try:
@@ -258,20 +397,30 @@ def bench(o):
             if not o.triggered:
                 print_view(view[0], s)
     except LinkError as error:
-        if not o.triggered:
-            raise
-        result.update(valid=False, failure={"stage": "identification",
-                                            "message": f"scope identification (*IDN?) failed: {error}"})
-    finally:
-        cleanup_errors = cleanup(link)
-    if cleanup_errors:
-        if not o.triggered:
-            raise LinkError("; ".join(cleanup_errors))
-        result["valid"] = False
-        failure = result.setdefault("failure", {"message": "scope cleanup failed"})
-        failure["cleanup_errors"] = cleanup_errors
+        if not o.triggered or values is not None:
+            pending = error
+        else:
+            what = "scope identification (*IDN?)" if stage == "identification" else "the snapshot of the setup"
+            result.update(valid=False, failure={"stage": stage, "message": f"{what} failed: {error}"})
+    except BaseException as error:  # Ctrl-C and any other end of the run: the setup goes back first
+        pending = error
+    # before the snapshot nothing was changed, so there is nothing to restore
+    missing = restore(link, values) if values is not None else []
+    if isinstance(pending, KeyboardInterrupt):
+        result.update(valid=False, failure={"stage": "interrupted", "message": "interrupted (Ctrl-C)"})
+    elif pending is not None:
+        result.update(valid=False, failure={"stage": stage, "message": f"{type(pending).__name__}: {pending}"})
+    if missing:
+        result["not_restored"] = missing
+        if o.triggered:
+            result["valid"] = False
+            result.setdefault("failure", {"message": "the setup was not restored in full"})
     if o.out:
         Path(o.out).write_text(json.dumps(result, indent=1) + "\n")
+    if pending is not None:
+        if missing:
+            raise RestoreIncomplete(missing) from pending
+        raise pending
     if o.triggered and result.get("valid", True):
         for name, view_result in result["views"].items():
             print_view(f"{name} (triggered)", view_result["summary"])
@@ -348,6 +497,12 @@ def regressions(run, base, subset=False):
     return out
 
 
+def report_not_restored(missing):
+    print("device-bench: the setup is not restored in full; set these by hand:", file=sys.stderr)
+    for line in missing:
+        print(f"device-bench: not restored: {line}", file=sys.stderr)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host")
@@ -381,15 +536,27 @@ def main(argv=None):
             a, b = (json.loads(Path(p).read_text()) for p in o.compare)
             print(compare(a, b))
             return 0
-        run = json.loads(Path(o.check).read_text()) if o.check else bench(o)
+        try:
+            run = json.loads(Path(o.check).read_text()) if o.check else bench(o)
+        except RestoreIncomplete as error:
+            cause = error.__cause__
+            print(f"device-bench: {'interrupted (Ctrl-C)' if isinstance(cause, KeyboardInterrupt) else cause}",
+                  file=sys.stderr)
+            report_not_restored(error.missing)
+            return NOT_RESTORED
+        except KeyboardInterrupt:
+            print("device-bench: interrupted (Ctrl-C); the setup is back as it was", file=sys.stderr)
+            return INTERRUPTED
         if not o.check and "failure" in run:
             failure = run["failure"]
             context = ""
             if "view" in failure:
                 context = f"{failure['view']} repeat {failure['repeat']}/{run['runs']}: "
             print(f"device-bench: {context}{failure['message']}", file=sys.stderr)
-            for error in failure.get("cleanup_errors", []):
-                print(f"device-bench: cleanup: {error}", file=sys.stderr)
+        if not o.check and "not_restored" in run:
+            report_not_restored(run["not_restored"])
+            return NOT_RESTORED
+        if not o.check and "failure" in run:
             return 1
         require_valid(run)
         if o.baseline:

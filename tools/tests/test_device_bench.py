@@ -32,39 +32,140 @@ class Clock:
         return self.now
 
 
-class BenchLink:
-    """SCPI replies use the settings choice and the counters of the OOS state line."""
+# the setup after `*RST` as the fake answers it: the queries of `setup_items`, the generator's output, the run state
+DEFAULTS = {":CHAN1:VERN?": "0", ":TIM:SCAL?": "1e-06", ":TIM:OFFS?": "0", ":TIM:DEL:ENAB?": "0",
+            ":TIM:DEL:SCAL?": "1e-07", ":TIM:DEL:OFFS?": "0", ":TIM:MODE?": "MAIN", ":ACQ:TYPE?": "NORM",
+            ":ACQ:AVER?": "2", ":TRIG:MODE?": "EDGE", ":TRIG:EDGE:SOUR?": "CHAN1", ":TRIG:EDGE:LEV?": "0",
+            ":TRIG:EDGE:SLOP?": "POS", ":TRIG:SWE?": "AUTO", ":DISP:GRAD:TIME?": "MIN", ":SYST:GET? mdepth": "0",
+            ":SYST:GET? meas": "", ":SYST:GET? meas2": "", ":SYST:GET? cat": "", ":SOUR:FUNC?": "SIN",
+            ":SOUR:FREQ?": "1000", ":SOUR:VOLT?": "1", ":SOUR:VOLT:OFFS?": "0", ":SOUR:OUTP?": "0",
+            ":TRIG:STAT?": "AUTO", ":TIM:HREF:MODE?": "CENT", ":TIM:ROLL?": "1", ":TRIG:COUP?": "DC",
+            ":TRIG:HOLD?": "0", ":TRIG:NREJ?": "0"}
+for _c in range(1, 5):
+    DEFAULTS.update({f":CHAN{_c}:DISP?": "1" if _c == 1 else "0", f":CHAN{_c}:PROB?": "1", f":CHAN{_c}:COUP?": "DC",
+                     f":CHAN{_c}:BWL?": "OFF", f":CHAN{_c}:INV?": "0", f":CHAN{_c}:SCAL?": "1",
+                     f":CHAN{_c}:OFFS?": "0"})
+# a user's setup before the run: a value of each kind differs from DEFAULTS, the generator's output off
+USER = dict(DEFAULTS, **{
+    ":CHAN1:VERN?": "1", ":CHAN1:PROB?": "10", ":CHAN1:COUP?": "AC", ":CHAN1:BWL?": "20M", ":CHAN1:SCAL?": "0.5",
+    ":CHAN1:OFFS?": "0.2", ":CHAN2:DISP?": "1", ":CHAN2:SCAL?": "2", ":CHAN4:OFFS?": "-1.5", ":TIM:SCAL?": "0.001",
+    ":TIM:OFFS?": "0.0001", ":TIM:DEL:ENAB?": "1", ":TIM:DEL:SCAL?": "1e-05", ":TIM:DEL:OFFS?": "2e-05",
+    ":TIM:MODE?": "XY", ":ACQ:TYPE?": "AVER", ":ACQ:AVER?": "16", ":TRIG:MODE?": "PULS", ":TRIG:EDGE:SOUR?": "CHAN2",
+    ":TRIG:EDGE:LEV?": "0.3", ":TRIG:EDGE:SLOP?": "NEG", ":TRIG:SWE?": "NORM", ":DISP:GRAD:TIME?": "INF",
+    ":SYST:GET? mdepth": "3", ":SYST:GET? meas": "Pk2Pk:CH1", ":SYST:GET? meas2": "0:CH1:CH2",
+    ":SYST:GET? cat": "", ":SOUR:FUNC?": "RAMP", ":SOUR:FREQ?": "2500", ":SOUR:VOLT?": "0.8",
+    ":SOUR:VOLT:OFFS?": "0.1", ":TRIG:STAT?": "STOP", ":CHAN3:INV?": "1", ":TIM:HREF:MODE?": "TRIG",
+    ":TIM:ROLL?": "0", ":TRIG:COUP?": "LFR", ":TRIG:HOLD?": "1e-06", ":TRIG:NREJ?": "1"})
+ON_OFF = {"ON": "1", "OFF": "0"}
 
-    def __init__(self, states, sweeps=(), errors=None):
+
+class BenchLink:
+    """A scope as the bench sees it over SCPI, with its settings as state: a setter changes the value its query
+    answers, `*RST` puts DEFAULTS back, a refused command or query leaves its error in the queue (and a query no
+    answer); a header in `absent` (a channel or generator the model lacks) is refused with its error, query or not.
+    The counters of the OOS state line come from `states`; `sweeps` answer `:TRIG:SWE?` between the first `*RST` and
+    the restore's `:SOUR:OUTP OFF`, the part the bench measures. Once `dead`, every call fails."""
+
+    def __init__(self, states, sweeps=(), errors=None, setup=None, refuse=(), absent=(), drop=None):
         self.states = iter(states)
         self.sweeps = iter(sweeps)
         self.errors = errors or {}
-        self.commands = []
-        self.sweep = "AUTO"
+        self.state = dict(USER if setup is None else setup)
+        self.initial = dict(self.state)
+        self.refuse, self.absent, self.drop = set(refuse), set(absent), drop
+        self.setters = [(setter.split("{}")[0], query) for query, setter in bench.setup_items()]
+        self.commands, self.out, self.queue = [], [], []
+        self.measuring = self.dead = False
 
     def send(self, command):
         self.commands.append(command)
+        if self.dead:
+            raise bench.LinkError("connection closed")
+        if command == self.drop:
+            self.dead = True
+            raise bench.LinkError("connection closed")
         if command in self.errors:
             raise self.errors[command]
-        if command in ("*RST", ":TRIG:SWE AUTO"):
-            self.sweep = "AUTO"
-        elif command == ":TRIG:SWE NORM":
-            self.sweep = "NORM"
+        if command.startswith(tuple(self.absent)):
+            self.queue.append('-241,"Hardware missing"')
+        elif command.endswith("?") or command.startswith(":SYST:GET?"):
+            answer = self.answer(command)
+            if answer is not None:
+                self.out.append(answer)
+        elif command in self.refuse:
+            self.queue.append('-224,"Illegal parameter value"')
+        else:
+            self.apply(command)
 
-    def query(self, command):
-        self.send(command)
-        if command == ":TRIG:SWE?":
-            return next(self.sweeps, self.sweep)
+    def apply(self, command):
+        if command == "*RST":
+            self.state.update({q: v for q, v in DEFAULTS.items() if not q.startswith(tuple(self.absent))})
+            self.measuring = True
+        elif command == "*CLS":
+            self.queue.clear()
+        elif command in (":RUN", ":STOP", ":SING"):
+            self.state[":TRIG:STAT?"] = {":RUN": "AUTO", ":STOP": "STOP", ":SING": "WAIT"}[command]
+        elif command.startswith(":SOUR:OUTP "):
+            self.measuring = self.measuring and command != ":SOUR:OUTP OFF"
+            self.state[":SOUR:OUTP?"] = ON_OFF[command.split()[1]]
+        elif command.startswith(":ACQ:MDEP "):
+            self.state[":SYST:GET? mdepth"] = {"AUTO": "0", "1k": "1", "10k": "2"}[command.split()[1]]
+        elif command.startswith(":MEAS:ITEM "):
+            item, source = command.split()[1].split(",")
+            self.state[":SYST:GET? meas"] = (self.state[":SYST:GET? meas"] + f" {item}:{source}").strip()
+        else:
+            for prefix, query in self.setters:
+                if command.startswith(prefix):
+                    value = command[len(prefix):]
+                    # the switches answer 1 or 0, whichever word set them
+                    switch = query.endswith((":DISP?", ":ENAB?", ":VERN?"))
+                    self.state[query] = ON_OFF.get(value, value) if switch else value
+                    return
+            # a command that changes a setting `setup_items` does not name: the restore would miss it
+            raise AssertionError(f"the bench changes what it does not restore: {command!r}")
+
+    def answer(self, command):
+        if command == ":SYST:ERR?":
+            return self.queue.pop(0) if self.queue else '0,"No error"'
+        if command == ":TRIG:SWE?" and self.measuring:
+            return next(self.sweeps, self.state[command])
         if command == ":SYST:STAT?":
             counts = next(self.states)
-            if isinstance(counts, bench.LinkError):
+            if isinstance(counts, BaseException):
                 raise counts
             counters = "" if counts is None else f"acquired {counts[0]}"
             if counts is not None and counts[1] is not None:
                 counters += f" used {counts[1]} dropped 0"
             return STATE.replace("acquired 289 used 281 dropped 7", counters)
-        return {"*IDN?": "OOS,DHO804,,test", "*OPC?": "1", ":TIM:SCAL?": "1e-6",
-                ":ACQ:SRAT?": "1250000000", ":ACQ:MDEP?": "1000"}[command]
+        if command in self.state:
+            return self.state[command]
+        return {"*IDN?": "OOS,DHO804,,test", "*OPC?": "1", ":ACQ:SRAT?": "1250000000", ":ACQ:MDEP?": "1000"}[command]
+
+    def reply(self, timeout=None, what="a command"):
+        if self.dead:
+            raise bench.LinkError("connection closed")
+        if not self.out:
+            raise bench.LinkError(f"no reply to {what} in 30 s")
+        return self.out.pop(0).encode()
+
+    def query(self, command):
+        self.send(command)
+        return self.reply(what=repr(command)).decode().strip()
+
+
+def restore_part(commands):
+    """The commands of the restore: from the generator's output off (the restore's first step) to the end."""
+    return commands[len(commands) - 1 - commands[::-1].index(":SOUR:OUTP OFF"):]
+
+
+def settings(commands):
+    """The commands that set something, without the queries."""
+    return [c for c in commands if not c.endswith("?") and not c.startswith(":SYST:GET?")]
+
+
+def run_part(commands):
+    """The commands of the measured views: from the first `*RST` to the restore."""
+    return commands[commands.index("*RST"):len(commands) - len(restore_part(commands))]
 
 
 def run(label, **views):
@@ -74,10 +175,11 @@ def run(label, **views):
 
 
 class Bench(unittest.TestCase):
-    def fixture(self, states, *options, sweeps=(), runs=1, link=None):
+    def fixture(self, states, *options, sweeps=(), runs=1, link=None, views="1ch-1us"):
         clock = Clock()
         if link is None:
             link = BenchLink(states, sweeps)
+        self.link = link
         stdout, stderr = StringIO(), StringIO()
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "run.json")
@@ -85,7 +187,7 @@ class Bench(unittest.TestCase):
                 bench.time, sleep=clock.sleep, monotonic=clock.read, time=clock.read, perf_counter=clock.read,
             ), redirect_stdout(stdout), redirect_stderr(stderr):
                 try:
-                    status = bench.main(["--host", "scope", "--views", "1ch-1us", "--measure", "2",
+                    status = bench.main(["--host", "scope", "--views", views, "--measure", "2",
                                          "--runs", str(runs), "--out", str(path), *options])
                 except SystemExit as exc:
                     status = exc.code if isinstance(exc.code, int) else 1
@@ -106,7 +208,10 @@ class Bench(unittest.TestCase):
         return status, stdout.getvalue(), stderr.getvalue()
 
     def assert_cleanup(self, commands):
-        self.assertEqual(commands[-3:], ["*RST", ":SOUR:OUTP OFF", "*OPC?"])
+        """The run changed the setup, and the restore put the snapshot back: the generator's output off first."""
+        self.assertIn("*RST", commands, "the run changes the setup")
+        self.assertNotIn("*RST", restore_part(commands), "the restore sets the snapshot, it does not reset")
+        self.assertEqual(self.link.state, self.link.initial)
 
     def assert_trigger_failure(self, states, reason, *options, sweeps=(), runs=1, view="1ch-1us"):
         status, result, output, diagnostic, commands = self.fixture(
@@ -131,8 +236,8 @@ class Bench(unittest.TestCase):
         self.assertNotIn("valid", result)
         self.assertEqual(result["views"]["1ch-1us"]["runs"][0]["used_s"], 0)
         self.assertTrue(output.startswith("1ch-1us "))
-        self.assertIn(":TRIG:SWE AUTO", commands)
-        self.assertNotIn(":TRIG:SWE?", commands)
+        self.assertIn(":TRIG:SWE AUTO", run_part(commands))
+        self.assertNotIn(":TRIG:SWE?", run_part(commands))
         self.assert_cleanup(commands)
 
     def test_triggered_requires_normal_and_records_progress_in_each_repeat(self):
@@ -144,7 +249,7 @@ class Bench(unittest.TestCase):
         self.assertTrue(output.startswith("1ch-1us (triggered)"))
         rates = result["views"]["1ch-1us"]["runs"]
         self.assertEqual([(r["acq_s"], r["used_s"]) for r in rates], [(2, 1.5)] * 2)
-        self.assertEqual([cmd for cmd in commands if cmd.startswith(":TRIG:SWE") or cmd == ":SYST:STAT?"],
+        self.assertEqual([cmd for cmd in run_part(commands) if cmd.startswith(":TRIG:SWE") or cmd == ":SYST:STAT?"],
                          ([":TRIG:SWE NORM", ":TRIG:SWE?"] + [":SYST:STAT?"] * 4 + [":TRIG:SWE?"]) * 2)
         self.assert_cleanup(commands)
 
@@ -181,57 +286,139 @@ class Bench(unittest.TestCase):
         self.assertEqual(completed["summary"]["used_s"]["median"], 1.5)
         self.assertEqual(result["failure"]["completed_runs"], completed["runs"][:1])
 
-    def test_triggered_preserves_results_and_attempts_cleanup_on_link_failure(self):
+    def test_triggered_preserves_results_and_restores_after_a_failed_reply(self):
         counts = [(40, 35), (41, 36), (43, 37), (44, 38)]
-        send = BenchLink.send
-
-        def fail_final_reset(link, command):
-            send(link, command)
-            if command == "*RST" and link.commands[-2] == ":SYST:STAT?":
-                raise bench.LinkError("could not reset")
-
-        with patch.object(BenchLink, "send", fail_final_reset):
-            result = self.assert_trigger_failure(counts + [bench.LinkError("lost state reply")], "lost state reply",
-                                                 runs=2)
+        result = self.assert_trigger_failure(counts + [bench.LinkError("lost state reply")], "lost state reply",
+                                             runs=2)
         self.assertEqual(result["failure"]["completed_runs"][0]["used_s"], 1.5)
-        self.assertEqual(result["failure"]["cleanup_errors"], ["*RST: could not reset"])
+        self.assertNotIn("not_restored", result)
 
-    def test_triggered_identification_failure_saves_invalid_result_and_attempts_cleanup(self):
-        for cleanup_fails in (False, True):
-            with self.subTest(cleanup_fails=cleanup_fails):
-                errors = {"*IDN?": bench.LinkError("lost identification reply")}
-                if cleanup_fails:
-                    errors["*RST"] = bench.LinkError("could not reset")
-                link = BenchLink([], errors=errors)
-                status, result, output, diagnostic, commands = self.fixture([], "--triggered", link=link)
-                self.assertEqual(status, 1)
-                self.assertEqual(commands[0], "*IDN?")
-                self.assertEqual(len(commands), 4)
-                self.assert_cleanup(commands)
-                self.assertEqual(output, "")
-                self.assertIsNotNone(result, "the failed run must write its result")
-                self.assertEqual(result["mode"], "triggered")
-                self.assertIs(result["valid"], False)
-                self.assertEqual(result["views"], {})
-                self.assertEqual(result["failure"]["stage"], "identification")
-                self.assertIn("lost identification reply", result["failure"]["message"])
-                self.assertIn("*IDN?", diagnostic)
-                self.assertIn("lost identification reply", diagnostic)
-                if cleanup_fails:
-                    self.assertEqual(result["failure"]["cleanup_errors"], ["*RST: could not reset"])
-                    self.assertIn("cleanup: *RST: could not reset", diagnostic)
+    def test_identification_failure_changes_nothing_and_restores_nothing(self):
+        for options in ((), ("--triggered",)):
+            with self.subTest(options=options):
+                error = bench.LinkError("lost identification reply")
+                link = BenchLink([], errors={"*IDN?": error})
+                if options:
+                    status, result, output, diagnostic, commands = self.fixture([], *options, link=link)
+                    self.assertEqual(status, 1)
+                    self.assertEqual(output, "")
+                    self.assertEqual(result["mode"], "triggered")
+                    self.assertIn("lost identification reply", diagnostic)
                 else:
-                    self.assertNotIn("cleanup_errors", result["failure"])
+                    with self.assertRaises(bench.LinkError) as raised:
+                        self.fixture([], link=link)
+                    self.assertIs(raised.exception, error)
+                    commands = link.commands
+                self.assertEqual(commands, ["*IDN?"], "before the snapshot nothing was changed")
 
-    def test_auto_identification_failure_propagates_original_error_after_cleanup(self):
-        error = bench.LinkError("lost identification reply")
-        link = BenchLink([], errors={"*IDN?": error, "*RST": bench.LinkError("could not reset")})
+    def test_triggered_identification_failure_saves_invalid_result(self):
+        link = BenchLink([], errors={"*IDN?": bench.LinkError("lost identification reply")})
+        status, result, _, diagnostic, _ = self.fixture([], "--triggered", link=link)
+        self.assertIs(result["valid"], False)
+        self.assertEqual(result["views"], {})
+        self.assertEqual(result["failure"]["stage"], "identification")
+        self.assertIn("*IDN?", diagnostic)
+
+    def test_a_normal_run_restores_the_snapshot(self):
+        status, result, _, diagnostic, commands = self.fixture([(40, 35)] * 8, views="4ch-1us-measure,4ch-1us-zoom")
+        self.assertEqual((status, diagnostic), (0, ""))
+        self.assertNotIn("not_restored", result)
+        self.assertNotIn("valid", result)
+        run = run_part(commands)
+        for changed in (":MEAS:ITEM VPP,CHAN1", ":TIM:DEL:ENAB ON", ":SOUR:OUTP ON", ":CHAN2:DISP ON", ":RUN"):
+            self.assertIn(changed, run)
+        self.assert_cleanup(commands)
+        restore = settings(restore_part(commands))
+        self.assertEqual(restore[0], ":SOUR:OUTP OFF")
+        self.assertNotIn(":SOUR:OUTP ON", restore, "an output that was off stays off")
+        self.assertEqual(restore[-1], ":STOP", "the run state after the settings")
+        self.assertLess(restore.index(":CHAN1:PROB 10"), restore.index(":CHAN1:SCAL 0.5"))
+        self.assertLess(restore.index(":CHAN1:SCAL 0.5"), restore.index(":CHAN1:OFFS 0.2"))
+        self.assertLess(restore.index(":TIM:SCAL 0.001"), restore.index(":TIM:DEL:SCAL 1e-05"))
+        self.assertLess(restore.index(":TRIG:EDGE:SOUR CHAN2"), restore.index(":TRIG:EDGE:LEV 0.3"))
+
+    def test_a_partial_setup_failure_restores_the_snapshot(self):
+        refused = bench.LinkError("no reply to the time base")
+        link = BenchLink([], errors={":TIM:SCAL 1e-06": refused})
         with self.assertRaises(bench.LinkError) as raised:
             self.fixture([], link=link)
-        self.assertIs(raised.exception, error)
-        self.assertEqual(link.commands[0], "*IDN?")
-        self.assertEqual(len(link.commands), 4)
+        self.assertIs(raised.exception, refused, "the run's own error comes out after the restore")
         self.assert_cleanup(link.commands)
+        link = BenchLink([], errors={":TIM:SCAL 1e-06": refused})
+        status, result, _, diagnostic, commands = self.fixture([], "--triggered", link=link)
+        self.assertEqual(status, 1)
+        self.assertIn("no reply to the time base", result["failure"]["message"])
+        self.assertNotIn("not_restored", result)
+        self.assert_cleanup(commands)
+
+    def test_ctrl_c_mid_run_restores_the_snapshot(self):
+        for options in ((), ("--triggered",)):
+            with self.subTest(options=options):
+                status, result, output, diagnostic, commands = self.fixture(
+                    [(40, 35), (41, 36), KeyboardInterrupt()], *options)
+                self.assertEqual(status, bench.INTERRUPTED)
+                self.assertIn("interrupted (Ctrl-C); the setup is back as it was", diagnostic)
+                self.assertIs(result["valid"], False, "an interrupted run is no result to compare")
+                self.assertEqual(result["failure"]["stage"], "interrupted")
+                self.assertNotIn("not_restored", result)
+                self.assert_cleanup(commands)
+
+    def test_an_initially_enabled_generator_output_is_restored(self):
+        setup = dict(USER, **{":SOUR:OUTP?": "1", ":TRIG:STAT?": "AUTO", ":TRIG:SWE?": "AUTO"})
+        link = BenchLink([(40, 35)] * 4, setup=setup)
+        status, result, _, _, commands = self.fixture([], link=link)
+        self.assertEqual(status, 0)
+        self.assert_cleanup(commands)
+        restore = settings(restore_part(commands))
+        self.assertEqual((restore[0], restore[-1]), (":SOUR:OUTP OFF", ":SOUR:OUTP ON"))
+        generator = [c for c in restore if c.startswith(":SOUR:")]
+        self.assertEqual(generator, [":SOUR:OUTP OFF", ":SOUR:FUNC RAMP", ":SOUR:FREQ 2500", ":SOUR:VOLT 0.8",
+                                     ":SOUR:VOLT:OFFS 0.1", ":SOUR:OUTP ON"], "set with its output off")
+        self.assertEqual(restore[-2], ":RUN")
+
+    def test_a_scope_without_generator_or_channels_three_and_four(self):
+        link = BenchLink([(40, 35)] * 4, absent=(":SOUR", ":CHAN3", ":CHAN4"))
+        status, result, _, diagnostic, commands = self.fixture([], link=link)
+        self.assertEqual((status, diagnostic), (0, ""))
+        self.assertEqual(link.state, link.initial)
+        restore = commands[commands.index(":SYST:STAT?"):]
+        restore = restore[len(restore) - restore[::-1].index(":SYST:STAT?"):]
+        self.assertFalse([c for c in restore if c.startswith((":SOUR", ":CHAN3", ":CHAN4"))],
+                         "what the scope lacks is neither asked nor set")
+
+    def test_a_refused_restore_names_what_needs_attention(self):
+        link = BenchLink([(40, 35)] * 4, refuse=(":CHAN1:SCAL 0.5",))
+        status, result, _, diagnostic, _ = self.fixture([], "--triggered", link=link)
+        self.assertEqual(status, bench.NOT_RESTORED)
+        line = ':CHAN1:SCAL 0.5: refused: -224,"Illegal parameter value"'
+        self.assertEqual(result["not_restored"], [line])
+        self.assertIn(f"device-bench: not restored: {line}", diagnostic)
+        self.assertIs(result["valid"], False, "a triggered result with a setup not restored is invalid")
+        self.assertNotEqual(link.state[":CHAN1:SCAL?"], "0.5")
+        auto = BenchLink([(40, 35)] * 4, refuse=(":CHAN1:SCAL 0.5",))
+        status, result, output, diagnostic, _ = self.fixture([], link=auto)
+        self.assertEqual(status, bench.NOT_RESTORED)
+        self.assertEqual(result["not_restored"], [line])
+        self.assertTrue(output.startswith("1ch-1us "), "the measurement itself is reported")
+
+    def test_a_read_back_that_differs_names_the_setting(self):
+        link = BenchLink([(40, 35)] * 4)
+        apply = link.apply
+        link.apply = lambda command: apply(":TRIG:EDGE:LEV 0.25" if command == ":TRIG:EDGE:LEV 0.3" else command)
+        status, result, _, _, _ = self.fixture([], link=link)
+        self.assertEqual(status, bench.NOT_RESTORED)
+        self.assertEqual(result["not_restored"], [":TRIG:EDGE:LEV: wanted '0.3', reads '0.25'"])
+
+    def test_a_link_lost_in_the_restore_names_everything_not_confirmed(self):
+        link = BenchLink([(40, 35), (41, 36), KeyboardInterrupt()], drop=":CHAN1:VERN 1")
+        status, result, _, diagnostic, _ = self.fixture([], link=link)
+        self.assertEqual(status, bench.NOT_RESTORED, "not 130: the setup needs attention")
+        self.assertIn("device-bench: interrupted (Ctrl-C)", diagnostic)
+        self.assertEqual(result["failure"]["stage"], "interrupted")
+        [line] = result["not_restored"]
+        self.assertTrue(line.startswith("restore stopped (link lost: connection closed); not confirmed: :SOUR:OUTP"))
+        for name in (":CHAN1:SCAL", ":TIM:SCAL", ":TRIG:SWE", ":SYST:GET mdepth", ":TRIG:STAT"):
+            self.assertIn(name, line)
 
     def test_a_state_line_gives_its_counters(self):
         s = bench.parse_state(STATE)

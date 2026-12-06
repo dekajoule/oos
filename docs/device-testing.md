@@ -180,12 +180,37 @@ Use `--triggered` to measure with Normal sweep on the same generator signal. Eve
 `:TRIGger:SWEep?` at the start and end of the timed interval. Both `acquired` and `used` must advance after
 settling. A missing or decreasing counter in any snapshot, a sweep other than Normal at either boundary, or a
 stalled counter fails the run with the view and repeat number. Check the generator wiring and trigger settings
-if acquisition stalls. The tool attempts to reset the scope and switch the generator off even on failure. With
-`--out`, a failed triggered repeat writes a result with `"valid": false`, complete views under `views`, and
-the failed view, one-based repeat number, reason and any earlier repeats of that view under `failure`.
-Cleanup errors are reported separately and also invalidate a triggered result. The failed run exits 1.
+if acquisition stalls. With `--out`, a failed triggered repeat writes a result with `"valid": false`, complete
+views under `views`, and the failed view, one-based repeat number, reason and any earlier repeats of that view
+under `failure`. A setup not restored in full (below) also invalidates a triggered result. The failed run exits 1.
 Successful output names the mode and its JSON adds `"mode": "triggered"`. Auto remains the default and supplies
 the release baseline.
+
+The run leaves the scope as it found it. Before the first view, before it changes anything, the tool queries every
+setting a run changes: per channel the display, probe, coupling, bandwidth limit, invert, scale and offset, and the
+fine scale switch; the time base's scale, delay, zoom (on, scale, delay), XY mode, expand point and Auto Roll; the
+acquisition type, the average count and the configured memory depth (`:SYSTem:GET? mdepth`); the trigger type, the
+edge source, level and slope, the coupling, holdoff, noise reject and sweep; the persistence; the selected
+measurements (`meas`, `meas2`, `cat`); the generator's function, frequency, amplitude, offset and output; and Run or
+Stop. A query the scope refuses (a channel or generator the model lacks) is left out, and the run does not touch
+it. At the end, after the last view, after a failure and after Ctrl-C, it sets those values again in a safe order:
+the generator's output off first, then the settings, then Run or Stop, and the output last, on only if it was on.
+Then it reads every value back. `*RST` at the start of each view resets more than this list (math, decoders,
+cursors, references, labels); those stay as `*RST` left them.
+
+A restore is incomplete when a command is refused, a value read back differs, or the link drops or a second Ctrl-C
+stops it before every value is confirmed. The tool then names each such setting on stderr and in the result file
+(`"not_restored"`: one line each, the setting, what it should be and what it reads, or what was not confirmed), and
+exits 3, whatever the measurement did; set those settings by hand. With `--out` the result file is written however
+the run ends. The exit statuses of a measuring run:
+
+| Exit | Meaning |
+|---|---|
+| 0 | complete, setup restored (with `--baseline`: no step back) |
+| 1 | the measurement failed (a triggered repeat, or a link error in Auto, which also shows a traceback) or, with `--baseline`, a step back; setup restored |
+| 2 | results that cannot be compared (`--check`, `--compare`) |
+| 3 | the setup is not restored in full: the lines under `not_restored` name what needs attention |
+| 130 | interrupted with Ctrl-C; setup restored, the result is written with `"valid": false` |
 
 It is not part of the run for a pull request. It runs when a release is prepared, before its pull request
 (`tools/changelog.py --release`), with the build of main against the baseline of the board, and whenever the
