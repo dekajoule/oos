@@ -74,15 +74,17 @@ fn read_first(
 }
 
 impl CalFiles {
-    /// Reads `cal_adc.hex` (OOS's own self-cal result first, as `adc::CalAdc::load` does) and `cal_ddr.hex` (OOS never
-    /// makes one) from `dir` (on the unit `/rigol/data`), read only.
+    /// Reads `cal_adc.hex` (OOS's own self-cal result first, its selected set or flat file, through the check
+    /// `adc::CalAdc::load` uses) and `cal_ddr.hex` (OOS never makes one) from `dir` (on the unit `/rigol/data`), read
+    /// only.
     pub fn load(dir: &str) -> CalFiles {
         let mut notes = Vec::new();
+        let own = crate::dho::calfile::own_dir(crate::dho::calfile::OOS_CAL_DIR);
         let adc = read_first(
-            Some(crate::dho::calfile::OOS_CAL_DIR),
+            Some(&own),
             dir,
             "cal_adc.hex",
-            |d| payload(d).is_some() && CalAdc::from_file_bytes(d).is_some(),
+            |d| crate::dho::calfile::check("cal_adc.hex", d).is_ok(),
             &mut notes,
         )
         .and_then(|d| CalAdc::from_file_bytes(&d));
