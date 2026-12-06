@@ -232,13 +232,16 @@ the same signal and set-up, Auto on the build before and on this one, the result
 compared. The acquisition thread's levels request (`Shared::levels_want`, `hal::dho::levels`, run while nothing is
 armed), the DVM block and `:DEBug:SLOTs?` stay as they are.
 
-Verification on the unit (while the selector chose the route; Auto no longer reaches it):
-1. CH1 alone on the probe-comp output, `:AUToscale`: the UI log (`oos-ui auto: measure-unit levels`) shows about
-   0..0.3 V, and the final 100 mV/div matches the record-based result (`autoset.levels = records`).
-2. Time it as before (8 runs): expected about 0.4-0.6 s less than 1.2-1.6 s.
-3. CH1 and CH2 on, a signal on CH1 only: CH2 must read flat and CH1 the swing (slot mapping of 2 channels); then all
-   four on (4-channel mapping). A refused channel logs `measure unit [..], records`.
-4. A 5 V signal: the first answer clips at 1 V/div, the second at 5 V/div fits.
+Verification of the route, historical: the plan for builds from before the selector was retired. None of it can be
+repeated on this build: Auto no longer asks the measure unit, so the log lines below are not written, and
+`autoset.levels = unit` only gives the line above. The check that stands for this build is the same-input comparison
+above, before the selector and its log line are removed.
+1. CH1 alone on the probe-comp output, `:AUToscale`: the UI log (`oos-ui auto: measure-unit levels`) was to show
+   about 0..0.3 V, and the final 100 mV/div to match the record-based result (`autoset.levels = records`).
+2. Timed as before (8 runs): expected about 0.4-0.6 s less than 1.2-1.6 s.
+3. CH1 and CH2 on, a signal on CH1 only: CH2 to read flat and CH1 the swing (slot mapping of 2 channels); then all
+   four on (4-channel mapping). A refused channel logged `measure unit [..], records`.
+4. A 5 V signal: the first answer to clip at 1 V/div, the second at 5 V/div to fit.
 
 ## Autoset search in fewer records
 
