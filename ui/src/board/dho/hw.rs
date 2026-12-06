@@ -871,7 +871,10 @@ fn load_cal(
 #[cfg(any(target_os = "linux", test))]
 fn report_rejected(out: &HwShared, sel: &oos_hal::dho::calfile::Selection) {
     if let Some(w) = sel.rejected() {
-        report(out, w);
+        eprintln!("oos-ui hw: {}", w);
+        // appended, so the line before it (the calibration sources, a self-calibration's result) stays readable
+        let mut o = lock(out);
+        o.status = if o.status.is_empty() { w } else { format!("{}; {}", o.status, w) };
     }
 }
 

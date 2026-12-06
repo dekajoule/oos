@@ -1890,8 +1890,15 @@ fn the_calibration_tables_carry_the_selection_they_were_read_from() {
     std::fs::remove_file(root.join("oos/set-0001/cal_adc.hex")).unwrap();
     let (sel, _, adc) = super::load_cal(oos, factory);
     assert!(sel.selected == Selected::Legacy && adc.is_some());
+    lock(&out).status = "calibration: cal_adc.hex from /oos/cal".into();
     super::report_rejected(&out, &sel);
     let status = lock(&out).status.clone();
-    assert!(status.starts_with("calibration selection rejected: set-0001 not complete"), "{status}");
+    // appended: the sources line before it stays readable
+    assert!(
+        status.starts_with(
+            "calibration: cal_adc.hex from /oos/cal; calibration selection rejected: set-0001 not complete"
+        ),
+        "{status}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
