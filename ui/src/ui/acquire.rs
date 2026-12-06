@@ -256,8 +256,9 @@ type Poll = fn(&mut Ui);
 /// What the frame loop takes on each frame from the services and the hardware probes, after the clock has moved, in
 /// this order (the order of the calls the list replaced). A new `*_poll` goes here, or into `POLLED_ELSEWHERE` with
 /// the place it is called from; `every_poll_is_in_polls` names one that is in neither.
-const POLLS: [(&str, Poll); 14] = [
+const POLLS: [(&str, Poll); 15] = [
     ("update_poll", Ui::update_poll),
+    ("close_poll", Ui::close_poll),
     ("wlan_poll", Ui::wlan_poll),
     ("ntp_poll", Ui::ntp_poll),
     ("ssh_poll", Ui::ssh_poll),

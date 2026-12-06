@@ -30,6 +30,7 @@ use super::card::check_image;
 
 pub mod budget;
 pub mod staged;
+pub mod undo;
 pub mod watchdog;
 
 /// The signed package line of an image that finishes its own install after a kexec start.

@@ -73,6 +73,26 @@ after 1 s, once also after about 1 MB of the record had arrived, where the uncha
 The extended recovery policy is not yet verified on hardware; see
 [acquisition-start.md](acquisition-start.md#recovery-after-a-failed-c2h-read).
 
+### DMA completion: polling, MSI, never INTx
+
+Without `xdma.params` the driver polls for the completion of a transfer (`poll_mode=1`): one A53 core is 5 to 20 %
+busy with it while the acquisition runs. The xdma driver's own default is `poll_mode=0`, so a setting that names only
+timeouts (`xdma.params = c2h_timeout=10`) already selects interrupts.
+
+| Completion | Parameters | State |
+|---|---|---|
+| polling | `poll_mode=1` | the default; verified on the unit (DHO924S) |
+| MSI | `poll_mode=0` (`interrupt_mode` unset or `1`) | verified on a DHO804 in a contributor's fork (release v0.2.2): MSI enabled on the endpoint, the interrupt counts rise, polling thread gone, record rates equal to polling within 2 %, one A53 5 to 20 points less busy, a 20-minute soak without a C2H time-out. **Not yet verified on a DHO924S**, so not the default (ADR 0010) |
+| legacy INTx | `poll_mode=0 interrupt_mode=2` | failed on a DHO804 in the same fork: about 230,000 interrupts/s on one core, C2H time-outs; the warm restart after it ended in a kernel panic, a power cycle recovered. Do not use it |
+| MSI after kexec | `poll_mode=0` in a kernel started by kexec | failed on a DHO804 in the same fork: every C2H read timed out, nothing acquired: the completion interrupts did not arrive. Suspected, not verified: the interrupt translation tables the GICv3 keeps from the previous kernel across kexec ([update.md](../update.md)) |
+
+So a kernel started by kexec (any `oos.kexec=` word on the command line) loads xdma with `poll_mode=1` whatever
+`xdma.params` says: the setting's `poll_mode` and `interrupt_mode` are left out, its timeouts kept, and the override is
+said in the log (`oos-fpgad`, `bringup::xdma_params_for_start`; `oos-fpga-up` the same). The install start of an
+update does not bring the FPGA up at all ([update.md](../update.md), step 4); the guard holds for a bring-up by hand
+in such a start, and for any later kexec start that acquires. Host-tested (`fpgad` and
+`tools/tests/test_xdma_kexec_guard.py`); not yet verified on hardware in OOS.
+
 ## Matched PCIe cold boots
 
 **Verified on the unit** (the maintainer's DHO924S, 2026-12-02). The maintainer cold-started both installed images

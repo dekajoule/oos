@@ -380,3 +380,50 @@ every command it runs; `tools/tests/test_ui_loop.py` covers the start of the loo
 
 See [automatic startup setup storage](architecture.md#automatic-startup-setup-storage) for the stability window,
 worker lifetime and shutdown ordering. This policy is host-tested, not yet verified on hardware.
+
+### Closing the card
+
+Power off and Restart in the power dialog do not go to the front-panel MCU at once. From the tap on, the storage owners
+of the screen refuse new writes: a WLAN join or forget, a self-calibration start, an update job (an uploaded package is
+not even written to `/tmp`), the held save of the control FIFO, a screenshot (also one asked for by the control FIFO or
+the web page), the Save actions of the menus, a log start, the overclock and an import or removal of SSH keys answer
+"Shutting down"; a running log ends and writes no further row. A settings change (backlight, time, remote services, a
+setting from SCPI or the web page) and the greeting's mark stay in RAM and are not written to the card; the log says so
+once. The automatic startup setup writer promotes nothing from the tap on. A self-calibration the acquisition thread has
+not taken yet is dropped; one still measuring is cancelled as its Cancel does, and writes nothing; one that writes its
+files finishes them. oos-ui creates `/tmp/oos-closing`: `oos-usb` mounts nothing new from then on, unmounts its stick
+and answers in `/tmp/oos-usb.closed` (`unmounted`, `idle` without a stick, `busy` when the unmount failed). The action
+goes to the main loop when every admitted write has its result and oos-usb has answered, or after 5 s of real time,
+whichever comes first, however slow the frames are. The main loop then flushes the startup setup, the last setup write
+admitted, and runs `oos-data-close close`. The flush waits for the setup writer only until the same 5 s after the tap: a
+write not finished by then is left behind, the close goes ahead, and the flush adds `not finished: startup setup` to the
+report and creates `/tmp/oos-data.unclean`.
+
+Owners still out when the action is handed on at the bound (the held save, a WLAN join or forget, the setup write the
+flush left behind) are told so and write nothing from their next access to the card on (`... not written: the card is
+closing` in the log); a self-calibration whose measurements end after the tap writes nothing either. A write already
+begun cannot be stopped: it finishes or is cut by the close. The startup setup and the saved WLAN networks are
+replaced in one step (a temporary file and a rename), so each keeps its old or its new content, never a part of both;
+a self-calibration is published as one set whose selection record is renamed last, so a cut keeps the set before it
+selected ([self-cal.md](protocols/self-cal.md)). The report names the owners that did not finish, and the next start
+shows it.
+
+While the drain runs, `/oos/oos-close.report` holds `begun`; a clean drain removes it. A drain that gave up replaces it
+with the owners that did not finish (`not finished: WLAN save, self-cal`, or `USB stick (no answer from oos-usb)`) and
+creates `/tmp/oos-data.unclean`. `oos-data-close close` creates `/tmp/oos-closing` itself as well (the kexec start and
+init's shutdown), and a stick it can only detach adds `stick: not unmounted, detached` to the report and creates the
+same mark. After an unclean close `oos-data-close reopen` refuses: when the power does not go, `/oos` stays as it is
+until the next start, oos-ui keeps refusing writes and keeps its startup setup in RAM, and a failed kexec start does not
+remount `/oos` read-write either ([update.md](update.md)). A clean reopen removes `/tmp/oos-closing`, so a stick is
+mounted again. A close that failed and left `/oos` writable (no reopen runs, `/tmp/oos-closing` stays) is not clean
+either for oos-ui: when the power does not go, it keeps refusing writes and oos-usb stays blocked until the next start.
+In that state a new Power off or Restart goes to the main loop at once. The next start of oos-ui reads the report once,
+logs `oos-ui: last shutdown: ...`, shows it as a toast (`Last power-off: ...`) and removes the file. A report still
+saying `begun` means the drain never ended (the power was cut, or oos-ui stopped during it).
+
+For a check on a unit, `holdsave S` on the control FIFO (`echo 'holdsave 3' > /tmp/oos-ui.ctl`) admits a save that waits
+`S` seconds and then writes `/oos/oos-holdsave.txt`; `holdsetup S` makes the startup setup writer's next write wait `S`
+seconds first, so the flush of a power action can be held past the bound. Nothing else uses them. The kexec start of
+`oos-update` and init's shutdown stop oos-ui without this drain (the startup setup is flushed as before). The drain, the
+report and oos-usb's answer are host-tested (`ui/src/ui/drain.rs`, `tools/tests/test_data_close.py`), not yet verified
+on hardware.

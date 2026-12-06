@@ -77,6 +77,9 @@ fn store(path: &str, hz: f64) -> std::io::Result<()> {
 impl Ui {
     /// One step up or down the list (`d` from the picker can be several).
     pub(super) fn overclock_step(&mut self, d: i32) {
+        if self.close_refuses("overclock not saved") {
+            return;
+        }
         let n = board().clock_steps().len() as i32;
         let i = board().clock_steps().iter().position(|&hz| hz == self.overclock.hz).unwrap_or(0) as i32;
         // no wrap: one step down from the standard clock must not land on the test clock

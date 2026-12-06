@@ -98,8 +98,8 @@ impl<J, R> Worker<J, R> {
         }
     }
 
-    /// Waits up to `timeout` for the result of the job that is out; the bound only turns a hang into a failure.
-    #[cfg(test)]
+    /// Waits up to `timeout` for the result of the job that is out; the bound turns a hang into a failure (the last
+    /// setup flush of a power action, startup_store.rs).
     pub(in crate::ui) fn wait(&mut self, timeout: std::time::Duration) -> Result<R, mpsc::RecvTimeoutError> {
         #[cfg(test)]
         if let Some(result) = self.ready.take() {

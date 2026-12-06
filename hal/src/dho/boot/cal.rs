@@ -1,9 +1,12 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Calibration files the cold boot reads (never writes): `cal_adc.hex` (ADC parameters of mode 0) and `cal_ddr.hex` (DDR skip
-//! taps). Search order: `<dir>/<name>`, then `<dir>/default/<name>` (cold-boot.md 1.3.1). Container:
-//! 20-byte header, u32 payload length, u32 crc32 (zlib/IEEE) of the payload, payload.
+//! Calibration files the cold boot reads (never writes): `cal_adc.hex` (ADC parameters of mode 0) and `cal_ddr.hex`
+//! (DDR skip taps). `cal_adc.hex` is OOS's own copy first, as its selection record in /oos/cal resolves it
+//! (`calfile::selection`, self-cal.md 7.3): the selected set's file only, with no fallback; without a selected set, the
+//! flat file in /oos/cal, then `<dir>/<name>`, then `<dir>/default/<name>`. `cal_ddr.hex` (OOS never makes one):
+//! `<dir>/<name>`, then `<dir>/default/<name>` (cold-boot.md 1.3.1). Container: 20-byte header, u32 payload length,
+//! u32 crc32 (zlib/IEEE) of the payload, payload.
 //! Only `std::fs::read` is used here: nothing under /rigol/data is ever created or modified.
 
 use crate::dho::adc::CalAdc;
@@ -50,16 +53,9 @@ pub struct CalFiles {
     pub notes: Vec<String>,
 }
 
-fn read_first(
-    own: Option<&str>,
-    dir: &str,
-    name: &str,
-    parse: impl Fn(&[u8]) -> bool,
-    notes: &mut Vec<String>,
-) -> Option<Vec<u8>> {
+fn read_first(dir: &str, name: &str, parse: impl Fn(&[u8]) -> bool, notes: &mut Vec<String>) -> Option<Vec<u8>> {
     let dir = dir.trim_end_matches('/');
-    let first = own.map(|d| format!("{}/{}", d, name));
-    for path in first.into_iter().chain([format!("{}/{}", dir, name), format!("{}/default/{}", dir, name)]) {
+    for path in [format!("{}/{}", dir, name), format!("{}/default/{}", dir, name)] {
         match std::fs::read(&path) {
             Ok(d) if parse(&d) => {
                 notes.push(format!("{}: {} bytes, crc ok", path, d.len()));
@@ -74,19 +70,31 @@ fn read_first(
 }
 
 impl CalFiles {
-    /// Reads `cal_adc.hex` (OOS's own self-cal result first, as `adc::CalAdc::load` does) and `cal_ddr.hex` (OOS never
-    /// makes one) from `dir` (on the unit `/rigol/data`), read only.
+    /// Reads `cal_adc.hex` (OOS's own self-cal result first, as `adc::CalAdc::load` does: from a selected set only,
+    /// else its flat file, `dir`, `dir/default`) and `cal_ddr.hex` (OOS never makes one) from `dir` (on the unit
+    /// `/rigol/data`), read only.
     pub fn load(dir: &str) -> CalFiles {
+        Self::load_with(&crate::dho::calfile::selection(crate::dho::calfile::OOS_CAL_DIR), dir)
+    }
+
+    /// `load` with OOS's selection `sel` already resolved.
+    fn load_with(sel: &crate::dho::calfile::Selection, dir: &str) -> CalFiles {
+        use crate::dho::calfile::{current_in, Selected};
         let mut notes = Vec::new();
-        let adc = read_first(
-            Some(crate::dho::calfile::OOS_CAL_DIR),
-            dir,
-            "cal_adc.hex",
-            |d| payload(d).is_some() && CalAdc::from_file_bytes(d).is_some(),
-            &mut notes,
-        )
-        .and_then(|d| CalAdc::from_file_bytes(&d));
-        let ddr = read_first(None, dir, "cal_ddr.hex", |d| DdrCal::from_file_bytes(d).is_some(), &mut notes)
+        let adc = match current_in("cal_adc.hex", &sel.dir, dir) {
+            Some((d, from)) => {
+                notes.push(format!("{}/cal_adc.hex: {} bytes, crc ok", from.trim_end_matches('/'), d.len()));
+                CalAdc::from_file_bytes(&d)
+            }
+            None => {
+                notes.push(match sel.selected {
+                    Selected::Set(_) => format!("cal_adc.hex: no valid copy in {} (a set is read whole)", sel.dir),
+                    Selected::Legacy => format!("cal_adc.hex: no valid copy in {}, {dir} or {dir}/default", sel.dir),
+                });
+                None
+            }
+        };
+        let ddr = read_first(dir, "cal_ddr.hex", |d| DdrCal::from_file_bytes(d).is_some(), &mut notes)
             .and_then(|d| DdrCal::from_file_bytes(&d));
         CalFiles { adc, ddr, notes }
     }
@@ -133,5 +141,39 @@ mod tests {
         }
         let none = CalFiles::load("/nonexistent-oos-dir");
         assert!(none.adc.is_none() && none.ddr.is_none() && none.notes.len() == 2);
+    }
+
+    /// A selected set whose cal_adc.hex is broken gives no ADC table: the factory's is not taken in its place
+    /// (self-cal.md 7.3); without a record the stock order holds.
+    #[test]
+    fn a_selected_set_is_read_whole() {
+        use crate::dho::calfile::{build, selection, RECORD};
+        let root = std::env::temp_dir().join(format!("oos-bootcal-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (oos, factory) = (root.join("oos"), root.join("factory"));
+        std::fs::create_dir_all(oos.join("set-0001")).unwrap();
+        std::fs::create_dir_all(factory.join("default")).unwrap();
+        for (name, p) in crate::dho::madeup::payloads([0, 1, 2, 3]) {
+            let file = build(&p, crate::dho::madeup::STAMP);
+            std::fs::write(factory.join(name), &file).unwrap();
+            std::fs::write(oos.join("set-0001").join(name), file).unwrap();
+        }
+        let (oos, factory) = (oos.to_str().unwrap(), factory.to_str().unwrap());
+        let legacy = CalFiles::load_with(&selection(oos), factory);
+        assert!(legacy.adc.is_some() && legacy.notes[0].starts_with(&format!("{factory}/cal_adc.hex")));
+        std::fs::write(format!("{oos}/{RECORD}"), "set-0001\n").unwrap();
+        let sel = selection(oos);
+        let set = CalFiles::load_with(&sel, factory);
+        assert!(set.adc.is_some() && set.notes[0].starts_with(&format!("{oos}/set-0001/cal_adc.hex")));
+        // the file breaks after the record was resolved (as when the set is pruned under a reader)
+        let adc = format!("{oos}/set-0001/cal_adc.hex");
+        let mut broken = std::fs::read(&adc).unwrap();
+        *broken.last_mut().unwrap() ^= 1;
+        std::fs::write(&adc, broken).unwrap();
+        let set = CalFiles::load_with(&sel, factory);
+        assert!(set.adc.is_none() && set.notes[0].contains("a set is read whole"), "{:?}", set.notes);
+        std::fs::remove_file(&adc).unwrap();
+        assert!(CalFiles::load_with(&sel, factory).adc.is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -11,7 +11,9 @@ use super::service::Service;
 use super::*;
 use oos_hal::wlan::{self, Ctrl, Net, Saved, Security, Status};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a join may take before it counts as failed.
@@ -32,8 +34,9 @@ pub(super) enum How {
 enum Job {
     /// true: in the background, the list stays as it is until the results come
     Scan(bool),
-    Join(Vec<u8>, How),
-    Forget(u32),
+    /// with the drain's mark of a power action handed on (drain.rs): set, the networks are not written to the card
+    Join(Vec<u8>, How, Arc<AtomicBool>),
+    Forget(u32, Arc<AtomicBool>),
 }
 
 pub(super) enum Report {
@@ -89,6 +92,8 @@ pub(super) struct WlanUi {
     scanning: bool,
     /// when the last scan ended or a background one started (`Ui::now`)
     scanned_at: f64,
+    /// a join or forget is out: it saves the networks to the card (drain.rs waits for its `Done`)
+    saving: bool,
     service: Service<Job, Report>,
 }
 
@@ -155,8 +160,18 @@ const RESCAN: f64 = 8.0;
 /// A network missing from this many scans in a row leaves the list.
 const MISSES: u8 = 2;
 
+/// Saves the networks for the next boot (`save`), unless the card was handed to `oos-data-close close` since the job
+/// was admitted (`handed`, drain.rs): then the change holds for this boot only. A save already begun is not stopped.
+fn save_unless_closing(handed: &AtomicBool, save: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if handed.load(Ordering::SeqCst) {
+        eprintln!("oos-ui: WLAN networks not written: the card is closing");
+        return Err("not written, the card is closing".into());
+    }
+    save()
+}
+
 /// Joins a network and keeps it only if that worked.
-fn join(ssid: &[u8], how: How) -> Result<String, String> {
+fn join(ssid: &[u8], how: How, handed: &AtomicBool) -> Result<String, String> {
     let name = wlan::name(ssid);
     with_ctrl(|c| {
         let (id, new) = match &how {
@@ -187,15 +202,15 @@ fn join(ssid: &[u8], how: How) -> Result<String, String> {
             return Err(format!("Could not join {}: {}", name, wrong));
         }
         // the link stands; only the next start would not know the network
-        c.save().map_err(|e| format!("Connected to {}, save: {}", name, e))?;
+        save_unless_closing(handed, || c.save()).map_err(|e| format!("Connected to {}, save: {}", name, e))?;
         Ok(format!("Connected to {}", name))
     })
 }
 
-fn forget(id: u32) -> Result<String, String> {
+fn forget(id: u32, handed: &AtomicBool) -> Result<String, String> {
     with_ctrl(|c| {
         c.remove(id)?;
-        c.save().map_err(|e| format!("Network removed, save: {}", e))?;
+        save_unless_closing(handed, || c.save()).map_err(|e| format!("Network removed, save: {}", e))?;
         Ok("Network forgotten".to_string())
     })
 }
@@ -210,11 +225,11 @@ fn worker(jobs: Receiver<Job>, out: Sender<Report>) {
             Ok(Job::Scan(quiet)) => {
                 let _ = out.send(Report::Scan(quiet, scan()));
             }
-            Ok(Job::Join(ssid, how)) => {
-                let _ = out.send(Report::Done(join(&ssid, how)));
+            Ok(Job::Join(ssid, how, handed)) => {
+                let _ = out.send(Report::Done(join(&ssid, how, &handed)));
             }
-            Ok(Job::Forget(id)) => {
-                let _ = out.send(Report::Done(forget(id)));
+            Ok(Job::Forget(id, handed)) => {
+                let _ = out.send(Report::Done(forget(id, &handed)));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -263,19 +278,37 @@ impl Ui {
             }
             Report::Done(r) => {
                 self.wlan.busy = None;
+                self.wlan.saving = false;
                 self.toast(r.as_ref().unwrap_or_else(|e| e));
             }
         }
     }
 
     fn wlan_send(&mut self, j: Job, what: &'static str) {
+        let saves = matches!(j, Job::Join(..) | Job::Forget(..));
+        if saves && self.closing() {
+            return self.toast("Shutting down: WLAN not changed");
+        }
         let sent = self.wlan.service.send(j);
         if sent {
+            self.wlan.saving |= saves;
             self.wlan.busy = Some(what);
             self.toast(&format!("{} ...", what));
         } else {
             self.toast("WLAN is not ready yet");
         }
+    }
+
+    /// A join or forget is out, whose result saves the networks to the card.
+    pub(super) fn wlan_saving(&self) -> bool {
+        self.wlan.saving
+    }
+
+    /// A forget as the page sends it; the tests have no WLAN thread, so one admitted counts as out.
+    #[cfg(test)]
+    pub(super) fn wlan_forget_for_test(&mut self) {
+        self.wlan_send(Job::Forget(0, self.close_handed()), "Forgetting");
+        self.wlan.saving |= !self.closing();
     }
 
     /// Why nothing can be done yet, for a toast.
@@ -396,7 +429,7 @@ impl Ui {
     fn wlan_join(&mut self, ssid: Vec<u8>, how: How) {
         match self.wlan_blocked() {
             Some(m) => self.toast(m),
-            None => self.wlan_send(Job::Join(ssid, how), "Connecting"),
+            None => self.wlan_send(Job::Join(ssid, how, self.close_handed()), "Connecting"),
         }
     }
 
@@ -413,7 +446,7 @@ impl Ui {
     pub(super) fn wlan_forget_pick(&mut self, k: usize) {
         if let Some(n) = self.wlan.link.saved.get(k) {
             let id = n.id;
-            self.wlan_send(Job::Forget(id), "Forgetting");
+            self.wlan_send(Job::Forget(id, self.close_handed()), "Forgetting");
         }
     }
 
@@ -1016,6 +1049,26 @@ impl Ui {
 mod tests {
     use super::*;
 
+    // Break it catches: a join or forget admitted before a power tap, whose save runs after the drain handed the action
+    // on, copying the networks to /oos while `oos-data-close close` runs.
+    #[test]
+    fn a_wlan_save_after_the_action_was_handed_on_writes_nothing() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        // what `wlan_send` hands the worker with a join or forget
+        let handed = ui.close_handed();
+        let mut saved = 0;
+        let mut save = || {
+            saved += 1;
+            Ok(())
+        };
+        assert_eq!(save_unless_closing(&handed, &mut save), Ok(()));
+        // nothing to wait for in the test (no card, no oos-usb): handed on at once, as at the bound
+        ui.close_begin(PowerAction::Off);
+        assert_eq!(ui.power.action, Some(PowerAction::Off));
+        assert!(save_unless_closing(&handed, &mut save).is_err());
+        assert_eq!(saved, 1, "the save after the hand-on never ran");
+    }
+
     fn net(name: &str, s: Security) -> Net {
         Net { ssid: name.as_bytes().to_vec(), signal: -50, freq: 2437, security: s }
     }
@@ -1503,7 +1556,8 @@ mod tests {
         assert_eq!(find("OOS-Open").security, Security::Open);
         assert!(!nets.iter().any(|x| x.ssid == b"OOS-Hidden"));
 
-        let e = join(b"OOS-Test", How::Pass("wrong-password".into())).unwrap_err();
+        let open = AtomicBool::new(false);
+        let e = join(b"OOS-Test", How::Pass("wrong-password".into()), &open).unwrap_err();
         println!("wrong password: {}", e);
         assert!(e.contains("wrong password"), "{}", e);
         assert!(link().1.saved.is_empty(), "a failed join must not stay");
@@ -1511,7 +1565,7 @@ mod tests {
         assert!(!conf.exists(), "a failed join must not be saved");
 
         // a password with the characters that would break a quoted file
-        assert_eq!(join(b"OOS-Test", How::Pass("se\"cr#t p\\ss".into())).unwrap(), "Connected to OOS-Test");
+        assert_eq!(join(b"OOS-Test", How::Pass("se\"cr#t p\\ss".into()), &open).unwrap(), "Connected to OOS-Test");
         let st = link().1;
         assert!(st.status.connected() && st.signal.is_some(), "{:?}", st);
         wait("address over DHCP", 30, &|| link().1.status.ip.starts_with("192.168.50."));
@@ -1521,15 +1575,15 @@ mod tests {
         assert!(!file.contains("cr#t"), "the password itself must not be stored");
 
         // a second network, then back to the first without a password
-        assert_eq!(join(b"OOS-Open", How::Open).unwrap(), "Connected to OOS-Open");
+        assert_eq!(join(b"OOS-Open", How::Open, &open).unwrap(), "Connected to OOS-Open");
         let l = link().1;
         assert_eq!(l.saved.len(), 2);
         assert!(l.saved.iter().all(|n| !n.disabled), "{:?}", l.saved);
         let id = l.saved.iter().find(|n| n.ssid == b"OOS-Test").unwrap().id;
-        assert_eq!(join(b"OOS-Test", How::Saved(id)).unwrap(), "Connected to OOS-Test");
+        assert_eq!(join(b"OOS-Test", How::Saved(id), &open).unwrap(), "Connected to OOS-Test");
 
         // a hidden network by name
-        assert_eq!(join(b"OOS-Hidden", How::Pass("hidden-pass".into())).unwrap(), "Connected to OOS-Hidden");
+        assert_eq!(join(b"OOS-Hidden", How::Pass("hidden-pass".into()), &open).unwrap(), "Connected to OOS-Hidden");
         assert_eq!(link().1.saved.len(), 3);
         // this one has no DHCP server: oos-wlan has to go on all the same, which the steps below need
         wait("oos-wlan on the network without DHCP", 15, &|| {
@@ -1539,7 +1593,7 @@ mod tests {
 
         // forgetting the current one
         let id = link().1.saved.iter().find(|n| n.ssid == b"OOS-Hidden").unwrap().id;
-        forget(id).unwrap();
+        forget(id, &open).unwrap();
         assert_eq!(link().1.saved.len(), 2);
         // wpa_supplicant writes a printable SSID in quotes
         assert!(saved().contains("ssid=\"OOS-Test\"") && !saved().contains("ssid=\"OOS-Hidden\""));

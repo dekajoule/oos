@@ -767,6 +767,9 @@ impl Ui {
     }
 
     pub(super) fn activate(&mut self, it: Item) {
+        if self.close_refuses_save(it) {
+            return;
+        }
         if Self::kind(it) == Kind::Action && PARTS.iter().any(|p| p.activate.is_some_and(|f| f(self, it))) {
             return;
         }

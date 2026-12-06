@@ -24,7 +24,11 @@ Later DHO804 measurements (2026-11-30) found acquisition failures after kexec:
 before board teardown, PCIe enumeration failed in 2 of about 8 installs with a custom FPGA image. With teardown,
 10 of 10 installs with that image acquired normally, but 10 of 10 with the stock image had DMA timeouts and no
 records despite a working link. A warm reboot restored acquisition. Stale interrupt mappings are a suspected cause
-of the remaining DMA failure, not a verified diagnosis.
+of the remaining DMA failure, not a verified diagnosis. With MSI completion (`xdma.params = poll_mode=0`) every C2H
+read in a kexec start timed out (a DHO804 in a contributor's fork): the completion interrupts did not arrive, and
+the kept tables are the suspected cause, not a verified one. A kernel started by kexec therefore loads xdma with
+`poll_mode=1` whatever the setting says
+([fpga-boot.md](protocols/fpga-boot.md#dma-completion-polling-msi-never-intx)).
 
 Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/src/bin/oos-update.rs` (command line),
 `ui/src/ui/update.rs` and `ui/remote/src/http.rs` (GUI, web upload), `rootfs/initramfs/etc/rcS` (start count, watcher).
@@ -84,7 +88,9 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    (`oos-update status`, last event).
    `oos-data-close close` unmounts a USB stick, syncs and remounts `/oos` read only (a plain sync when `/oos` is
    busy), then the kernel starts; a failed start makes `/oos` writable again (`reopen`) before the mark is cleared,
-   so the next start does not report a hang.
+   so the next start does not report a hang. After an unclean close (a stick only detached, `/tmp/oos-data.unclean`,
+   [Closing the card](boot.md#closing-the-card)) `/oos` stays read only: the mark stays in the state, and the next
+   start reports both the close and the start that did not finish.
 4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the install word and handoff and
    runs the ordinary install from there: rollback slot, `recovery`, read back, `OOSK`. This start is no trial start:
    its device tree and loader path are the old build's, and the display comes up from another state. The watcher
@@ -105,6 +111,23 @@ If the kernel hangs in step 4, the scope is power-cycled and the previous OOS bu
 as after every OOS start). The next OOS start finds the mark in the state and says that the update did not finish; so
 does a power cut during the install in step 4 (then stock starts, `KRNL` was set before the write). A failed load or
 start (step 3) puts everything back and starts oos-ui again.
+
+The way back from a start that did not jump has these steps, in this order: the loaded kernel is forgotten, `/oos` is
+made writable again (`reopen`, a remount when that fails for another reason, which then removes `/tmp/oos-closing` as
+the reopen does; only once it may have been closed; after an unclean close the step fails, is reported and `/oos` stays
+read only until the next start, so clearing the handoff fails too), the handoff is
+cleared from the state with the failure as its last event, then, with the FPGA link still up, what was stopped comes
+back: the display subsystem is bound, every link that went down goes up, every route is put back, `/tmp/oos-ui.off`
+is removed and `oos-ui-loop` starts again. The start-up watcher stays stopped, and the update lock is held through
+the way back. With the FPGA link down (or one the board could not stop) the way back ends after the state and the
+scope restarts warm. The watchdog went back to its kicker before the first step (below). Every step is tried, also
+after one before it failed: each failure is written as it happens to the output of `oos-update` (the update job's
+log, `/tmp/oos-update.job`, from the GUI or the web) and to the kernel log as `oos-update: undo <step>: <error>`, and
+the notice ends with `undo failed in N of its steps: <step>, ...`, naming each in order (`kexec::undo` in
+`hal/src/update/kexec/undo.rs`, the steps in `back` of `fpgad/src/bin/oos-update.rs`; host-tested with every
+combination of failing steps, not yet verified on hardware). `oos-update` then exits with status 1, or restarts warm
+as above. When the warm restart fails too (`reboot`, then `reboot -f`), the notice keeps all this and ends with
+`warm restart failed: power-cycle the scope, acquisition stays off` (`restart_notice`, host-tested).
 
 What it does not cover:
 
