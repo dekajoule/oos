@@ -15,11 +15,12 @@ Checks before anything is written:
   - the current recovery content is a Rockchip KRNL ramdisk, an ANDROID! image, or a saved OOS image
 --arm selects OOS through the four boot selector bytes (switch.py); misc is never written.
 """
-import argparse, datetime, hashlib, importlib.util, os, subprocess, sys
+import argparse, datetime, hashlib, importlib.util, os, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import boardconf
+import switch
 from cardio import open_card, write_checked
 
 SECTOR = 512
@@ -89,11 +90,15 @@ def main():
     if len(data) > RECOVERY_SECTORS * SECTOR:
         sys.exit("does not fit `recovery` (64 MiB)")
 
-    with open_card(a.target, "rb") as f:
-        check_parm(f)
-        cur = read(f, RECOVERY_LBA, RECOVERY_SECTORS)
-        stock_boot = read(f, BOOT_LBA, BOOT_SECTORS) if a.fallback_stock else None
-        backup_head = read(f, BACKUP_LBA, BOOT_SECTORS) if a.fallback_stock else None
+    with open_card(a.target, "r+b" if a.execute else "rb") as f:
+        install_or_restore(f, a, data)
+
+
+def install_or_restore(f, a, data):
+    check_parm(f)
+    cur = read(f, RECOVERY_LBA, RECOVERY_SECTORS)
+    stock_boot = read(f, BOOT_LBA, BOOT_SECTORS) if a.fallback_stock else None
+    backup_head = read(f, BACKUP_LBA, BOOT_SECTORS) if a.fallback_stock else None
     what = kind(cur[:4096])
     print(f"recovery now: {what or 'UNKNOWN content'}")
     if what is None:
@@ -126,22 +131,20 @@ def main():
     bfile = os.path.join(bdir, f"recovery-{datetime.datetime.now():%Y%m%d-%H%M%S}.bin")
     with open(bfile, "wb") as o:
         o.write(cur)
-    with open(bfile, "rb") as f:
-        if hashlib.sha256(f.read()).digest() != hashlib.sha256(cur).digest():
+    with open(bfile, "rb") as saved:
+        if hashlib.sha256(saved.read()).digest() != hashlib.sha256(cur).digest():
             sys.exit("backup of recovery failed; nothing written")
     print(f"saved current recovery to {os.path.abspath(bfile)}")
 
     padded = data + bytes(-len(data) % SECTOR)
     try:
-        with open_card(a.target, "r+b") as f:
-            write_checked(f, "recovery", RECOVERY_LBA * SECTOR, padded, BOARD)
+        write_checked(f, "recovery", RECOVERY_LBA * SECTOR, padded, BOARD)
     except (OSError, ValueError) as e:
         sys.exit(f"recovery write failed: {e}; restore with: card-install.py restore TARGET --backup {bfile}")
     print("recovery written and verified")
     if a.fallback_stock:
         try:
-            with open_card(a.target, "r+b") as f:
-                write_checked(f, "fallback", BACKUP_LBA * SECTOR, stock_boot, BOARD)
+            write_checked(f, "fallback", BACKUP_LBA * SECTOR, stock_boot, BOARD)
         except (OSError, ValueError) as e:
             sys.exit(f"backup write failed (recovery is verified): {e}; "
                      f"restore recovery with: card-install.py restore TARGET --backup {bfile}")
@@ -149,10 +152,10 @@ def main():
     if a.arm:
         sys.stdout.flush()
         try:
-            subprocess.run([sys.executable, "-I", os.path.join(HERE, "switch.py"), "oos", a.target, "--execute"],
-                           check=True)
-        except subprocess.CalledProcessError as e:
-            sys.exit(f"OOS selection failed (exit {e.returncode}); recovery is already written and verified")
+            switch.select_boot(f, "oos", execute=True)
+        except (OSError, ValueError, SystemExit) as e:
+            print(e, file=sys.stderr)
+            sys.exit("OOS selection failed (exit 1); recovery is already written and verified")
 
 
 if __name__ == "__main__":

@@ -149,6 +149,7 @@ fn mask_columns_of_the_board() {
 #[test]
 fn a_mask_keeps_live_compression_off() {
     let mut m = Model {
+        dots: Dots::Off,
         tscale: tscales().iter().position(|&t| (t as f64 - 10e-6).abs() < 1e-11).unwrap(),
         ..Default::default()
     };
@@ -933,12 +934,144 @@ fn short_time_bases_read_beyond_the_screen() {
     assert_eq!((p.rate, p.memsel, p.pre), (1_250_000_000, 80, 40), "depth {}", s.depth);
 }
 
+// Two records with the same min/max pairs have different sample dots. The periodic raw reread can only recover
+// the newest record, so compare every record with its raw picture.
+#[test]
+fn live_compression_dots_match_raw_in_every_batch_record() {
+    use crate::board::policy::compress;
+    use crate::drawpipe::draw_frame;
+    use crate::ui::Ui;
+    use crate::wave::{Phosphor, Source};
+    use oos_hal::dho::{pairs, seq};
+
+    let mut m = Model {
+        tscale: tscales().iter().position(|&t| (t as f64 - 10e-6).abs() < 1e-11).unwrap(),
+        trig_mode: TrigMode::Auto,
+        ..Default::default()
+    };
+    (m.ch[0].on, m.ch[0].offset) = (true, 0.0);
+    // Keep the samples below the trigger level so both representations use the nominal trigger origin.
+    m.trig_level = 3.0 * m.ch[0].volts_per_div();
+
+    let mut auto = Vec::new();
+    for (dots, expected_k) in [(Dots::On, 1), (Dots::Auto, 15), (Dots::Off, 15)] {
+        m.dots = dots;
+        let shared = crate::board::HwShared::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m = m.clone();
+        compress::force(Some(true));
+        ui.step(0.02);
+        compress::force(None);
+        let request = super::config::Request::read(
+            &shared,
+            &mut UnitGuard::default(),
+            0,
+            oos_hal::dho::la::Cal { zero: [0; 2] },
+            false,
+            None,
+        )
+        .expect("the UI published live settings");
+        let p = hz::prep(request.want.mask, seq::tdiv_fs(request.want.tdiv), request.want.depth, 0);
+        let batch = batch_plan(&request.want, &p);
+        let raw_settings = seq::raw_settings(&batch);
+        let k = seq::compress_k(&batch, &p);
+        assert_eq!((p.rate, p.memsel, batch.mask, batch.header), (625_000_000, 100_000, 1, false));
+        assert!(batch.frames >= 3);
+        let eligible_k = compress::k_for(p.rate, request.want.tdiv, p.memsel) as usize;
+        assert_eq!(eligible_k, 15);
+
+        let pattern = |middle| {
+            (0..p.memsel as usize)
+                .map(|i| match i % (2 * eligible_k) {
+                    0 => 25_268,
+                    29 => 40_268,
+                    _ => middle,
+                })
+                .collect::<Vec<u16>>()
+        };
+        let draw = |words: &[u16], s: &Settings, record| {
+            let bytes: Vec<_> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let frame = decode(&bytes, s, &p, record);
+            let mut ph = Phosphor::new(ui.ph.w, ui.ph.h);
+            assert!(!draw_frame(&mut ph, &m, &frame, None), "use the nominal trigger origin");
+            assert!(ph.map[0].iter().any(|&v| v != 0));
+            (std::mem::take(&mut ph.map[0]), frame.envelope)
+        };
+        let mut pictures = Vec::new();
+        for (record, middle) in [(1, 29_018), (2, 36_518), (3, 36_518)] {
+            let raw = pattern(middle);
+            let reread = record == 3 && raw_newest(&batch, &p);
+            let (picture, envelope) = if reread {
+                draw(&raw, &raw_settings, record)
+            } else if k > 1 {
+                let samples = seq::compressed_len(&batch, &p) as usize * k as usize;
+                let pairs = pairs::model(&raw[..samples], k as usize, pairs::LAYOUT);
+                draw(&pairs, &batch, record)
+            } else {
+                draw(&raw, &batch, record)
+            };
+            if dots == Dots::On {
+                let (reference, _) = draw(&raw, &raw_settings, record);
+                let changed = reference.iter().zip(&picture).filter(|(r, a)| r != a).count();
+                assert_eq!(changed, 0, "Dots On record {record}, planned factor {k}");
+            }
+            assert_eq!(envelope, expected_k > 1 && record < 3, "{dots:?} record {record}");
+            pictures.push(picture);
+        }
+        assert_eq!((request.asked.0.unwrap().compress, request.want.compress, k), (expected_k, expected_k, expected_k));
+        match dots {
+            Dots::On => assert!(pictures[0] != pictures[1], "the two raw patterns must draw differently"),
+            Dots::Auto => auto = pictures,
+            Dots::Off => assert!(pictures == auto, "dense Auto and Vectors have equal trace maps"),
+        }
+    }
+}
+
+#[test]
+fn live_compression_auto_marks_require_raw_at_every_supported_view() {
+    use crate::board::policy::compress::{MAX_DEPTH, SCREEN_COLUMNS};
+    use oos_hal::dho::seq;
+    let mut m = Model { dots: Dots::Auto, ..Default::default() };
+    for channels in 1..=NCH {
+        for (c, ch) in m.ch.iter_mut().enumerate() {
+            ch.on = c < channels;
+        }
+        let (mut marked, mut compressed, mut deep) = (0, 0, 0);
+        for tscale in 0..tscales().len() {
+            m.tscale = tscale;
+            for mdepth in 0..mdepths().len() {
+                m.mdepth = mdepth;
+                m.dots = Dots::Auto;
+                let mut s = settings(&m, false);
+                live_compress(&m, &mut s);
+                let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
+                let spacing = SCREEN_COLUMNS / (p.rate as f64 * s.tdiv * HDIV as f64);
+                if m.dots.marks(spacing) {
+                    assert_eq!(s.compress, 1, "{channels} channels, tscale {tscale}, mdepth {mdepth}");
+                    marked += 1;
+                }
+                if p.memsel > MAX_DEPTH {
+                    assert_eq!(s.compress, 1, "{channels} channels, tscale {tscale}, mdepth {mdepth}");
+                    deep += 1;
+                }
+                m.dots = Dots::Off;
+                let mut vectors = settings(&m, false);
+                live_compress(&m, &mut vectors);
+                assert_eq!(s.compress, vectors.compress, "{channels} channels, tscale {tscale}, mdepth {mdepth}");
+                compressed += usize::from(s.compress > 1);
+            }
+        }
+        assert!(marked > 0 && compressed > 0 && deep > 0, "{channels} channels: test covers all routes");
+    }
+}
+
 // Break it catches: live compression where the model needs every sample, a factor that leaves fewer than two
 // pairs per column, compression above 1 M points (the deep-memory read), a batch that does not grow with it.
 #[test]
 fn live_compression_plan_by_time_base() {
     let plan = |tdiv: f64, two: bool| {
         let mut m = Model {
+            dots: Dots::Off,
             tscale: tscales().iter().position(|&t| (t as f64 - tdiv).abs() < tdiv * 1e-6).unwrap(),
             ..Default::default()
         };
@@ -981,6 +1114,7 @@ fn live_compression_plan_by_time_base() {
     assert_eq!((fb, frames), (13_328, 300));
     // the model needs every sample
     let mut m = Model {
+        dots: Dots::Off,
         tscale: tscales().iter().position(|&t| (t as f64 - 10e-6).abs() < 1e-11).unwrap(),
         trig_mode: TrigMode::Single,
         ..Default::default()
@@ -1006,6 +1140,7 @@ fn modes_that_need_raw_frames_never_compress() {
     use crate::math::MathOp;
     let base = || {
         let m = Model {
+            dots: Dots::Off,
             tscale: tscales().iter().position(|&t| (t as f64 - 10e-6).abs() < 1e-11).unwrap(),
             ..Default::default()
         };
@@ -1080,6 +1215,7 @@ fn modes_that_need_raw_frames_never_compress() {
 #[test]
 fn final_replay_at_stop() {
     let mut m = Model {
+        dots: Dots::Off,
         tscale: tscales().iter().position(|&t| (t as f64 - 1e-3).abs() < 1e-9).unwrap(),
         mdepth: mdepths().iter().position(|d| d.1 == 10_000_000).unwrap(),
         ..Default::default()
