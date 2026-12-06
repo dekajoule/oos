@@ -107,7 +107,7 @@ impl Run {
     fn pass(&mut self, current: u32, next: u32) {
         self.u.borrow_mut().trace.clear();
         self.l.pass();
-        let (b, _, count, _, _) = self.l.batch.fresh.as_ref().expect("batch read");
+        let (b, _, count, _, _, _) = self.l.batch.fresh.as_ref().expect("batch read");
         assert_eq!((b.frames, *count), (current, current), "read the batch that was armed");
         assert_eq!(self.l.armed.as_ref().map(|a| a.0.frames), Some(next), "successor plan");
         let u = self.u.borrow();

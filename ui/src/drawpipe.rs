@@ -188,17 +188,21 @@ pub fn draw_frame_codes(
     stats: Option<Stats>,
 ) -> Option<bool> {
     let (w, h) = (ph.w, ph.h);
-    let tdiv = m.time_per_div() as f64;
-    let x_per_sample = f.dt / tdiv * w as f64 / HDIV as f64;
-    if x_per_sample > 0.5 || f.envelope || f.roll || f.scan || m.dots.yt() || crate::wave::drawn_as_record(f, m) {
-        return None;
-    }
+    let x_per_sample = codes_route(m, f, w)?;
     let present: [bool; NCH] = std::array::from_fn(|c| lay.channel(bytes, c).n > 0);
     let refine = refine::codes_refine(m, f, bytes, lay);
     let deposit = |c: usize, map: &mut [u16], xm: &crate::fastdraw::Map| {
         crate::fastdraw::deposit_codes(map, w, h, &lay.channel(bytes, c), xm, 24)
     };
     Some(dense(ph, m, f, Dense { x_per_sample, pairs: false, present }, stats, refine, deposit))
+}
+
+/// Columns a sample of `f` on a picture `w` wide, where `draw_frame_codes` draws it from its codes: dense, no envelope,
+/// roll, scan or Dots, not drawn as its record. None where that path does not apply.
+fn codes_route(m: &Model, f: &Frame, w: usize) -> Option<f64> {
+    let x_per_sample = f.dt / m.time_per_div() as f64 * w as f64 / HDIV as f64;
+    let off = x_per_sample > 0.5 || f.envelope || f.roll || f.scan || m.dots.yt() || crate::wave::drawn_as_record(f, m);
+    (!off).then_some(x_per_sample)
 }
 
 /// The buffer while the drawers have it, charged to `Owner::Samples` (`Pipe::lent`): back to the acquisition thread's
@@ -261,6 +265,9 @@ pub(crate) struct Batch {
     stamp: u64,
     /// the number (`Frame::seq`) of frame 0 of the batch: the order of the Average's runs (`average::Run`)
     seq0: u64,
+    /// the frame that is the batch's newest record and the view generation that admitted it to be drawn inside the
+    /// batch (`Pipe::admits_newest`): drawn under that generation only (`Batch::admitted`)
+    newest: Option<(usize, u64)>,
     /// when it was handed to the workers, right after the acquisition thread counted it acquired: the start of its
     /// latency (`stages::Pictures`)
     fed: Instant,
@@ -285,6 +292,20 @@ impl Batch {
         Counters::hand(&c.unclaimed, &c.drawing, (end - i) as u64);
         let share = if end == self.frames { lease.take() } else { lease.clone() };
         share.map(|s| (i..end, s))
+    }
+
+    /// Of the claimed frames `r`, those to draw under view generation `gen`: the newest record leaves when another
+    /// generation admitted it (the screen does not draw it, `Frame::drawn`), counted as an obsolete view. The
+    /// generation is the drawer's own view, under the lock it took the view with, so the mark and the drawing name one
+    /// mapping (ADR 0098: a changed mapping rejects old contributions once).
+    fn admitted(&self, r: Range<usize>, gen: u64) -> Range<usize> {
+        match self.newest {
+            Some((i, g)) if g != gen && r.contains(&i) => {
+                self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, 1);
+                r.start..i
+            }
+            _ => r,
+        }
     }
 }
 
@@ -636,6 +657,23 @@ impl Pipe {
         lock(&self.view).view.is_some()
     }
 
+    /// The generation of the current view when it admits the newest record `f` of a batch to be drawn inside that
+    /// batch (ADR 0098; draw-pipeline plan, step 2a), None when it does not: a view under `f`'s settings stamp or an
+    /// older one, as the workers take a batch; not the software Average; channel 1 alone, in the view and in the record
+    /// (several channels wait for the sparse service to be proven); drawn from its codes (`codes_route`). The workers
+    /// draw the record under that generation only (`Batch::newest`). Cost: the view's lock and a few comparisons,
+    /// nothing per sample.
+    pub fn admits_newest(&self, f: &Frame) -> Option<u64> {
+        let (v, stamp) = self.view_now();
+        v.filter(|v| {
+            f.stamp >= stamp
+                && v.m.acq != AcqMode::Average
+                && (0..NCH).all(|c| v.m.ch[c].on == (c == 0) && f.ch[c].is_empty() == (c != 0))
+                && codes_route(&v.m, f, v.w).is_some()
+        })
+        .map(|v| v.gen)
+    }
+
     /// Frames the workers draw in about one picture at what a frame cost them under the current mapping, from 1 to
     /// `cap`; `cap` before a batch of this mapping is measured.
     pub fn grant(&self, cap: u32) -> u32 {
@@ -697,16 +735,18 @@ impl Pipe {
         if self.pool.ledger().bound(Owner::Samples) == 0 {
             self.declare_pool(TEST_POOL);
         }
-        self.feed_batch(raw, (fb, first, frames, stamp, 0), decode, codes).expect("the tests' pool has room")
+        self.feed_batch(raw, (fb, first, frames, stamp, 0), None, decode, codes).expect("the tests' pool has room")
     }
 
-    /// `feed_codes` with the number of frame 0 (`seq0`, `Frame::seq`): the order of the Average's runs. None when the
+    /// `feed_codes` with the number of frame 0 (`seq0`, `Frame::seq`): the order of the Average's runs, and the
+    /// batch's newest record with the view generation that admitted it (`Batch::newest`). None when the
     /// readers already hold as many buffers as the board's pool allows (`declare_pool`): the frames are left out for
     /// want of a buffer, and the buffer goes straight back to the pool.
     fn feed_batch(
         &self,
         raw: Box<dyn RawBatch>,
         (fb, first, frames, stamp, seq0): (usize, usize, usize, u64, u64),
+        newest: Option<(usize, u64)>,
         decode: DecodeInto,
         codes: Option<CodesInto>,
     ) -> Option<Arc<Batch>> {
@@ -733,6 +773,7 @@ impl Pipe {
             codes,
             stamp,
             seq0,
+            newest,
             fed: Instant::now(),
             next,
             counters: self.counters,
@@ -778,6 +819,10 @@ impl Pipe {
         match v.filter(|_| b.stamp >= stamp) {
             None => self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, r.len() as u64),
             Some(v) => {
+                let r = b.admitted(r, v.gen);
+                if r.is_empty() {
+                    return true;
+                }
                 if h.acc.as_ref().is_some_and(|a| a.gen != v.gen) {
                     self.help_done(h);
                 }
@@ -1102,6 +1147,7 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
             let (t, mut drawn) = (std::time::Instant::now(), 0);
             let ledger = Mail::lock(mail).ledger.clone();
             while let Some((r, lease)) = b.claim(AVG_CLAIM) {
+                let r = b.admitted(r, v.gen);
                 // charged before it is folded; refused (the screen took none for a while), its frames are left out
                 let Some(charge) = ledger.charge(Owner::Contribution) else {
                     b.counters.exclude_from(&b.counters.drawing, Cause::NoBuffer, r.len() as u64);
@@ -1121,6 +1167,10 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
         // the maps only when there is something to draw: the others took every frame already
         let (mut a, t, mut drawn) = (None, std::time::Instant::now(), 0);
         while let Some((r, lease)) = b.claim(CLAIM) {
+            let r = b.admitted(r, v.gen);
+            if r.is_empty() {
+                continue;
+            }
             if a.is_none() {
                 a = take_set(mail, id, &mut spare, &v, b.counters);
             }
@@ -1270,6 +1320,9 @@ impl crate::board::pipe::Workers for Pipe {
     fn accepting(&self) -> bool {
         Pipe::accepting(self)
     }
+    fn admits_newest(&self, f: &Frame) -> Option<u64> {
+        Pipe::admits_newest(self, f)
+    }
     fn grant(&self, cap: u32) -> u32 {
         Pipe::grant(self, cap)
     }
@@ -1291,7 +1344,7 @@ impl crate::board::pipe::Workers for Pipe {
     }
     fn feed(&self, b: crate::board::pipe::Feed) {
         self.declare_pool(b.pool);
-        self.feed_batch(b.raw, (b.fb, b.first, b.frames, b.stamp, b.seq0), b.decode, b.codes);
+        self.feed_batch(b.raw, (b.fb, b.first, b.frames, b.stamp, b.seq0), b.newest, b.decode, b.codes);
     }
     fn help(&self, h: &mut crate::board::pipe::Helper) -> bool {
         own_helper(h).is_some_and(|h| Pipe::help(self, h))

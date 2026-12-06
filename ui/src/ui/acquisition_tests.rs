@@ -719,6 +719,8 @@ fn fast_path_draws_every_queued_frame() {
             .collect();
         crate::board::Frame {
             reread: false,
+            origin: None,
+            drawn: false,
             range: Default::default(),
             seq,
             dt,
@@ -779,6 +781,8 @@ fn fast_path_on_several_cores_draws_as_one_by_one() {
             });
             crate::board::Frame {
                 reread: false,
+                origin: None,
+                drawn: false,
                 range: Default::default(),
                 seq,
                 dt,
@@ -862,6 +866,8 @@ fn peak_and_high_res_draw_their_records_on_the_fast_path() {
             });
             crate::board::Frame {
                 reread: false,
+                origin: None,
+                drawn: false,
                 range: Default::default(),
                 seq,
                 dt,
@@ -932,6 +938,8 @@ fn the_zoom_picture_is_drawn_on_the_fast_path() {
             .collect();
         crate::board::Frame {
             reread: false,
+            origin: None,
+            drawn: false,
             range: Default::default(),
             seq,
             dt,
@@ -991,6 +999,8 @@ fn average_folds_the_queued_frames_and_draws_one_trace() {
             .collect();
         crate::board::Frame {
             reread: false,
+            origin: None,
+            drawn: false,
             range: Default::default(),
             seq,
             dt,
@@ -1223,6 +1233,8 @@ fn fast_path_bands_draw_as_the_whole_map() {
                     v[pre + 7] = if seq % 3 == 0 { 9.0 } else { -1.5 };
                     crate::board::Frame {
                         reread: false,
+                        origin: None,
+                        drawn: false,
                         range: Default::default(),
                         seq,
                         dt,
@@ -1280,6 +1292,8 @@ fn statistics_take_every_frame_of_the_fast_path() {
             .collect();
         crate::board::Frame {
             reread: false,
+            origin: None,
+            drawn: false,
             range: Default::default(),
             seq,
             dt,
@@ -1861,6 +1875,8 @@ fn average_starts_from_the_oldest_queued_frame_and_skips_fpga_averages() {
             .collect();
         crate::board::Frame {
             reread: false,
+            origin: None,
+            drawn: false,
             range: Default::default(),
             seq,
             dt,

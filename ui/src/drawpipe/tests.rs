@@ -1310,7 +1310,7 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     let acquire = |g: &mut crate::board::Shared, n: usize| {
         c.acquire(n as u64);
         let raw = Box::new(Bytes(bytes[..n * fb].to_vec()));
-        let b = pipe.feed_batch(raw, (fb, 0, n - 1, g.stamp, 0), dec(&s, &p), None).expect("room");
+        let b = pipe.feed_batch(raw, (fb, 0, n - 1, g.stamp, 0), None, dec(&s, &p), None).expect("room");
         g.queue.push_back(Frame { stamp: g.stamp, ..Default::default() });
         Counters::leave(&c.intake, 1);
         b
@@ -1344,7 +1344,7 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     // acquiring: ten frames in the thread's intake, eight fed, frame 0 left out, the newest queued
     c.acquire(10);
     assert_eq!(cut(&g, "acquired"), at(10, 0, 0, 0));
-    let b = pipe.feed_batch(Box::new(Bytes(bytes.clone())), (fb, 1, 9, 0, 0), dec(&s, &p), None).expect("room");
+    let b = pipe.feed_batch(Box::new(Bytes(bytes.clone())), (fb, 1, 9, 0, 0), None, dec(&s, &p), None).expect("room");
     assert_eq!(cut(&g, "fed"), at(2, 0, 8, 0));
     c.exclude_intake(Cause::Filtered, 1);
     g.queue.push_back(Frame::default());
@@ -1665,6 +1665,7 @@ fn the_pipe_charges_its_buffers_against_the_boards_pool() {
         frames: 3,
         stamp: 0,
         seq0: 0,
+        newest: None,
         decode: dec(&s, &p),
         codes: None,
         pool: 3,
@@ -1678,7 +1679,7 @@ fn the_pipe_charges_its_buffers_against_the_boards_pool() {
         .map(|_| {
             c.acquire(3);
             let f = feed();
-            pipe.feed_batch(f.raw, (fb, 0, 3, 0, 0), f.decode, None)
+            pipe.feed_batch(f.raw, (fb, 0, 3, 0, 0), None, f.decode, None)
         })
         .collect();
     assert_eq!((workers.lent(), workers.teardown()), (2, Err(2)));
@@ -1913,4 +1914,80 @@ fn teardown_waits_for_the_readers_and_reports_every_charge() {
     kept.release();
     assert_eq!(Owner::ALL.map(|o| l.charged(o)), [0, 0, 0, 1, 0]);
     assert!(Owner::ALL.iter().all(|o| o.blocks_start() == (*o == Owner::Samples)));
+}
+
+// Break it catches (draw-pipeline plan, step 2a): a newest record admitted to be drawn inside its batch without a view,
+// under a view newer than its settings, in the software Average, with a second channel in the view or in the record,
+// or where the workers do not draw it from its codes (sparse, Dots).
+#[test]
+fn only_a_dense_channel_one_newest_is_admitted() {
+    let (w, h) = (970, 448);
+    let record = |two: bool, stamp: u64| {
+        let (bytes, fb, s, p) = batch(1, 100_000, two);
+        let mut f = Frame::default();
+        crate::board::dho::hw::decode_into(&bytes[..fb], &s, &p, 0, &mut f);
+        Frame { stamp, ..f }
+    };
+    let pipe = Pipe::start(0, false, fresh());
+    assert_eq!(pipe.admits_newest(&record(false, 0)), None, "no view");
+    let mut m = model(1e-5, false, false);
+    m.hw_stamp = 2;
+    pipe.set_view(Some(&m), w, h);
+    let gen = lock(&pipe.view).gen;
+    assert_eq!(pipe.admits_newest(&record(false, 2)), Some(gen), "under the generation of the view");
+    assert_eq!(
+        pipe.admits_newest(&record(false, 3)),
+        Some(gen),
+        "settings newer than the view, as the workers take one"
+    );
+    assert_eq!(pipe.admits_newest(&record(false, 1)), None, "settings the view has left");
+    assert_eq!(pipe.admits_newest(&record(true, 2)), None, "two channels in the record");
+    let views = [
+        Model { acq: AcqMode::Average, ..m.clone() },
+        Model { hw_stamp: 2, ..model(1e-5, true, false) },
+        Model { hw_stamp: 2, ..model(1e-5, false, true) },
+        Model { hw_stamp: 2, ..model(1e-8, false, false) },
+    ];
+    for (k, v) in views.iter().enumerate() {
+        pipe.set_view(Some(v), w, h);
+        assert_eq!(pipe.admits_newest(&record(false, 2)), None, "view {}", k);
+    }
+    pipe.set_view(None, 0, 0);
+    assert_eq!(pipe.admits_newest(&record(false, 2)), None, "the fast path off");
+}
+
+// Break it catches (draw-pipeline plan, step 2a; review of #854): the newest record of a batch drawn under a view
+// other than the one that admitted it (the screen does not draw it, so that view's picture would hold a contribution
+// the admission never named), left uncounted or counted twice when it leaves, or the other frames of the batch held
+// back with it. The view moves between the admission and the drawing without a new settings stamp (a new picture size).
+#[test]
+fn the_newest_record_is_drawn_only_under_the_view_that_admitted_it() {
+    let (w, h) = (970, 448);
+    let m = model(1e-6, false, false);
+    let (bytes, fb, s, p) = batch(6, 12_512, false);
+    for moved in [false, true] {
+        let c = fresh();
+        let pipe = Pipe::start(0, false, c);
+        pipe.set_view(Some(&m), w, h);
+        let gen = lock(&pipe.view).gen;
+        // the newest frame of the six admitted under the view's generation (`Pipe::admits_newest`)
+        pipe.declare_pool(TEST_POOL);
+        Counters::add(&c.intake, 6);
+        let raw = Box::new(Bytes(bytes.clone()));
+        let b = pipe.feed_batch(raw, (fb, 0, 6, 0, 0), Some((5, gen)), dec(&s, &p), None).expect("room");
+        if moved {
+            pipe.set_view(Some(&m), w, h + 2);
+        }
+        let mut hp = Helper::default();
+        while pipe.help(&mut hp) {}
+        pipe.help_done(&mut hp);
+        drop(b);
+        let mut got = Phosphor::new(w, if moved { h + 2 } else { h });
+        let n = pipe.merge(&mut got, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0));
+        // the newest (frame 5) drawn under its own view, else left out once as an obsolete view, the others drawn
+        let left = c.by_cause().0[Cause::ObsoleteView as usize];
+        assert_eq!((n.frames, left, c.by_cause().1), if moved { (5, 1, 1) } else { (6, 0, 0) }, "moved {}", moved);
+        let (want, ..) = reference(&bytes[..if moved { 5 * fb } else { 6 * fb }], fb, &s, &p, &m, w, got.h);
+        assert!((0..NCH).all(|c| got.map[c] == want.map[c]), "moved {}", moved);
+    }
 }
