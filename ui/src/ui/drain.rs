@@ -8,7 +8,8 @@
 //! the startup setup and runs `oos-data-close close`, main.rs) once every admitted write has its result and oos-usb has
 //! answered for the stick, or after `BOUND` of real time, whatever the frame rate. A drain that gave up is written to
 //! `/oos/oos-close.report` and marked unclean for `oos-data-close`, which then does not make /oos writable again; the
-//! next start reports the file once and removes it.
+//! next start reports the file once and removes it. Settings changed after the tap (system.conf, the greeting's mark)
+//! stay in RAM; the automatic setup writer promotes nothing, and its last flush is bounded (startup_store.rs).
 
 use super::*;
 use std::path::{Path, PathBuf};
@@ -57,7 +58,8 @@ enum Phase {
     Draining(PowerAction, Instant),
     /// the action is with the main loop
     Handed,
-    /// the power did not go and the card did not come back cleanly: no writes until the next start
+    /// the power did not go and the card did not come back cleanly (an unclean close, a failed reopen, or a close that
+    /// left /oos writable): no writes until the next start
     Shut,
 }
 
@@ -80,6 +82,8 @@ pub(super) struct Closing {
     looked: bool,
     /// the held save of the control FIFO (`holdsave S`): its result once written
     held: Option<Receiver<std::io::Result<()>>>,
+    /// a settings change was kept in RAM since close began, and the log says so
+    kept: bool,
 }
 
 impl Ui {
@@ -99,6 +103,18 @@ impl Ui {
         true
     }
 
+    /// Close has begun: a settings change (`what`) is kept in RAM and not written; the log says so once. False while
+    /// writes are admitted.
+    pub(super) fn close_keeps(&mut self, what: &str) -> bool {
+        if !self.closing() {
+            return false;
+        }
+        if !std::mem::replace(&mut self.close.kept, true) {
+            eprintln!("oos-ui: shutting down: {} kept in RAM, not written (also later changes)", what);
+        }
+        true
+    }
+
     /// `activate` of `it`: refused when it is one of `SAVES` and close has begun.
     pub(super) fn close_refuses_save(&mut self, it: Item) -> bool {
         SAVES.contains(&it) && self.close_refuses("not saved")
@@ -106,6 +122,12 @@ impl Ui {
 
     /// Power off or Restart was chosen: the drain begins (`close_poll` hands the action on).
     pub(super) fn close_begin(&mut self, a: PowerAction) {
+        if self.close.phase == Phase::Shut {
+            // nothing can have been admitted since: the main loop tries the action again
+            self.close.phase = Phase::Handed;
+            self.power.action = Some(a);
+            return;
+        }
         if self.closing() {
             return;
         }
@@ -113,6 +135,12 @@ impl Ui {
         self.close_look();
         let t = (self.close.clock.0)();
         self.close.phase = Phase::Draining(a, t);
+        let d = self.close.dirs.as_ref();
+        startup_store::gate(startup_store::Gate::Closing {
+            until: t + BOUND,
+            report: d.and_then(|d| Some(d.data.as_ref()?.join(REPORT))),
+            unclean: d.map(|d| d.tmp.join("oos-data.unclean")),
+        });
         self.cal_close();
         self.log_stop("Shutting down: log ended");
         if let Some(d) = &self.close.dirs {
@@ -182,15 +210,20 @@ impl Ui {
                 let d = self.close.dirs.as_ref();
                 let shut = d.is_some_and(|d| {
                     let rw = d.data.as_ref().is_none_or(|data| {
-                        super::startup_store::writable(&std::fs::read_to_string(&d.mounts).unwrap_or_default(), data)
+                        startup_store::writable(&std::fs::read_to_string(&d.mounts).unwrap_or_default(), data)
                     });
-                    d.tmp.join("oos-data.unclean").exists() || !rw
+                    // `oos-data-close close` makes the mark and only a clean reopen removes it: still there with a
+                    // card, the close failed and left /oos writable (main.rs then only synced)
+                    let failed = d.data.is_some() && d.tmp.join("oos-closing").exists();
+                    d.tmp.join("oos-data.unclean").exists() || !rw || failed
                 });
                 self.close.phase = if shut { Phase::Shut } else { Phase::Open };
+                startup_store::gate(if shut { startup_store::Gate::Shut } else { startup_store::Gate::Open });
+                self.close.kept &= shut;
                 if shut {
                     eprintln!("oos-ui: power did not go; writes stay refused until the next start");
                 } else if let Some(d) = d {
-                    // also where no reopen ran (RAM only, a close that left /oos writable): oos-usb mounts again
+                    // also where no reopen ran (RAM only): oos-usb mounts again
                     let _ = std::fs::remove_file(d.tmp.join("oos-closing"));
                     let _ = std::fs::remove_file(d.tmp.join("oos-usb.closed"));
                 }
@@ -228,6 +261,12 @@ impl Ui {
         }
         self.close.phase = Phase::Handed;
         self.power.action = Some(a);
+    }
+
+    /// `holdsetup S` (control FIFO, a check on the unit): the startup setup writer's next write waits `S` seconds
+    /// first, so the flush of a power action can be held past the bound.
+    pub fn hold_setup(&mut self, secs: f64) {
+        startup_store::hold(secs);
     }
 
     /// `holdsave S` (control FIFO, a check on the unit): an admitted save that takes `S` seconds, then writes
@@ -292,6 +331,7 @@ mod tests {
             let mounts = dir.join("mounts");
             std::fs::write(&mounts, format!("/dev/mmcblk0p5 {} ext4 rw 0 0\n", dir.join("oos").display())).unwrap();
             ui.close.dirs = Some(Dirs { tmp: dir.join("tmp"), data: Some(dir.join("oos")), mounts, usb: true });
+            startup_store::gate(startup_store::Gate::Open);
             NOW.with(|n| n.set(Some(Instant::now())));
             ui.close.clock = Clock(fake_now);
             Fixture { ui, dir }
@@ -472,9 +512,69 @@ mod tests {
         std::fs::write(f.dir.join("tmp/oos-usb.closed"), "idle\n").unwrap();
         f.frame(0.1);
         assert_eq!(f.ui.power.action.take(), Some(PowerAction::Off));
+        // the main loop's close and reopen, as `oos-data-close` does them: the reopen removes the closing marks
+        let _ = std::fs::remove_file(f.dir.join("tmp/oos-closing"));
         f.frame(0.1);
         assert!(!f.ui.closing());
-        assert_eq!(f.file("tmp/oos-closing"), None, "oos-usb mounts again");
+        assert_eq!(startup_store::gate_now(), startup_store::Gate::Open, "the setup writer promotes again");
+        assert_eq!(f.file("tmp/oos-usb.closed"), None, "oos-usb mounts again");
+    }
+
+    // Break it catches: a close that failed and left /oos writable (`oos-data-close close` exit 1, main.rs only syncs,
+    // no reopen runs) taken for a clean one: writes admitted again and oos-usb mounting while the card was not closed.
+    #[test]
+    fn a_failed_close_that_left_the_card_writable_stays_shut_until_the_next_start() {
+        let mut f = Fixture::new("failed");
+        let tap = fake_now();
+        f.ui.close_begin(PowerAction::Restart);
+        let (report, unclean) = (Some(f.dir.join("oos").join(REPORT)), Some(f.dir.join("tmp/oos-data.unclean")));
+        let flush = startup_store::Gate::Closing { until: tap + BOUND, report, unclean };
+        assert_eq!(startup_store::gate_now(), flush, "the setup flush ends at the drain's bound");
+        std::fs::write(f.dir.join("tmp/oos-usb.closed"), "unmounted\n").unwrap();
+        f.frame(0.1);
+        assert_eq!(f.ui.power.action.take(), Some(PowerAction::Restart));
+        // the close failed: /oos still rw in the mount table, `/tmp/oos-closing` left by it, no unclean mark
+        assert_eq!(f.file("tmp/oos-data.unclean"), None);
+        f.frame(0.1);
+        assert!(f.ui.closing(), "writes stay refused");
+        assert_eq!(startup_store::gate_now(), startup_store::Gate::Shut, "no setup write either");
+        assert_eq!(f.file("tmp/oos-closing").as_deref(), Some(""), "oos-usb stays blocked");
+        assert_eq!(f.file("tmp/oos-usb.closed").as_deref(), Some("unmounted\n"));
+        f.ui.hold_save(1.0);
+        assert!(f.ui.close.held.is_none(), "no write admitted");
+        // a second tap tries the power again at once: nothing can have been admitted
+        f.ui.close_begin(PowerAction::Off);
+        assert_eq!(f.ui.power.action.take(), Some(PowerAction::Off));
+        f.frame(0.1);
+        assert!(f.ui.closing());
+    }
+
+    // Break it catches: a settings change after the tap (backlight, time, remote services, SCPI and web settings all
+    // go through `sys_save`) written to /oos/system.conf while the card is being closed.
+    #[test]
+    fn a_settings_change_after_the_tap_stays_in_ram() {
+        let mut f = Fixture::new("sys");
+        let conf = f.dir.join("oos/system.conf");
+        f.ui.sys_path = Some(conf.clone());
+        f.ui.sys.backlight = 40;
+        assert!(f.ui.sys_save());
+        let before = std::fs::read_to_string(&conf).unwrap();
+        f.ui.close_begin(PowerAction::Off);
+        f.ui.sys.backlight = 90;
+        assert!(f.ui.sys_save(), "the change is kept, in RAM");
+        assert_eq!(f.ui.sys.backlight, 90);
+        assert!(f.ui.sys_save());
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), before, "not written once close began");
+        assert!(f.ui.close.kept);
+        // a clean return admits the next save
+        std::fs::write(f.dir.join("tmp/oos-usb.closed"), "idle\n").unwrap();
+        f.frame(0.1);
+        f.ui.power.action = None;
+        let _ = std::fs::remove_file(f.dir.join("tmp/oos-closing"));
+        f.frame(0.1);
+        assert!(!f.ui.closing() && !f.ui.close.kept);
+        assert!(f.ui.sys_save());
+        assert_ne!(std::fs::read_to_string(&conf).unwrap(), before);
     }
 
     // Break it catches: a power tap the device loop takes before its first frame, which found no places for the marks

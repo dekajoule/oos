@@ -472,15 +472,16 @@ waits for storage in the frame loop.
 
 Clean quit and the power key flush the current setup, close worker admission and join the writer before storage closes.
 The power key drains the other storage owners first (the WLAN save, self-calibration, oos-usb's stick), for at most 5 s
-of real time ([closing the card](boot.md#closing-the-card)), and refuses new writes from the tap on. These deliberate
-exits wait for storage completion, without a timeout that could allow a write after `data_close`. A stalled write
-therefore delays shutdown. If the worker is unavailable, the diagnostic beginning with `oos-ui: startup flush:` goes to
-stderr when the skipped setup differs from the saved copy and is at most 64 KiB. If the MCU does not cut power, `power`
-reopens storage before a new persistence worker is started. A failed close leaves it writable, and RAM-only storage
-needs no reopen; after a close that was not clean the new worker keeps the setup in RAM. Only a failed reopen of mounted
-storage keeps writes disabled. A toast explains that changes cannot be saved.
-This policy is host-tested with injected time and event-controlled
-writes, not yet verified on hardware.
+of real time ([closing the card](boot.md#closing-the-card)), and refuses new writes from the tap on: from then the
+worker promotes nothing, and the flush waits for it only until the same 5 s after the tap. A write not finished by then
+is left behind, reported in `/oos/oos-close.report` and marked unclean, so `oos-data-close` does not reopen the card. A
+clean quit waits for storage completion; a stalled write delays it. If the worker is unavailable, the diagnostic
+beginning with `oos-ui: startup flush:` goes to stderr when the skipped setup differs from the saved copy and is at most
+64 KiB. If the MCU does not cut power, `power` reopens storage before a new persistence worker is started. A failed
+close leaves it writable, and RAM-only storage needs no reopen; after a close that was not clean, or one that failed,
+the new worker writes nothing until the next start. Only a failed reopen of mounted storage keeps writes disabled. A
+toast explains that changes cannot be saved. This policy is host-tested with injected time and event-controlled writes,
+not yet verified on hardware.
 
 `oos-ui --safe` starts with the default setup: neither `/tmp/oos-ui.setup` nor the card's copy is restored, and the
 toast "Safe start: defaults" says so (it may pass while the start-up screen shows; the line on stderr is the record).

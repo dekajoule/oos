@@ -5,11 +5,12 @@
 //! start (`oos-ui --safe`), which leaves the saved setup out and sets the card's copy aside.
 
 use super::worker::Worker;
+use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
 
 const STABLE: Duration = Duration::from_secs(10);
 const MAX_TEXT: usize = 64 * 1024;
@@ -138,6 +139,50 @@ pub(super) fn writable(mounts: &str, dir: &Path) -> bool {
     mounts.lines().rfind(at).and_then(|l| l.split_whitespace().nth(3)).is_some_and(|o| o.split(',').any(|o| o == "rw"))
 }
 
+/// What the drain (drain.rs) admits of the setup writer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum Gate {
+    /// automatic promotion, and a flush that waits for the writer
+    #[default]
+    Open,
+    /// close has begun: no automatic promotion; the next flush is the last write admitted and waits for the writer
+    /// until the drain's bound (`until`, real time). One that does not finish by then creates the mark `unclean` and
+    /// adds a line to `report`.
+    Closing { until: Instant, report: Option<PathBuf>, unclean: Option<PathBuf> },
+    /// the last flush was taken, or the close was not clean: no setup write until the next start
+    Shut,
+}
+
+thread_local! {
+    /// The drain and the setup writer run on the main loop's thread, which owns the `Ui` and the `Startup`.
+    static GATE: RefCell<Gate> = const { RefCell::new(Gate::Open) };
+}
+
+/// Sets what the setup writer admits (drain.rs).
+pub(super) fn gate(g: Gate) {
+    GATE.with(|c| *c.borrow_mut() = g);
+}
+
+/// What the setup writer admits now.
+#[cfg(test)]
+pub(super) fn gate_now() -> Gate {
+    GATE.with(|g| g.borrow().clone())
+}
+
+/// `holdsetup S` (control FIFO, a check on the unit): the setup writer's next write waits this long (ms) first.
+static HOLD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The next setup write waits `secs` first (`holdsetup S`); nothing else sets it.
+pub(super) fn hold(secs: f64) {
+    HOLD_MS.store((secs.clamp(0.0, 600.0) * 1000.0) as u64, Ordering::Relaxed);
+    eprintln!("oos-ui: the next setup write waits {} s", secs);
+}
+
+/// The wait `hold` asked for, once.
+fn take_hold(hold: &AtomicU64) -> Duration {
+    Duration::from_millis(hold.swap(0, Ordering::Relaxed))
+}
+
 pub(crate) struct Startup {
     worker: Option<Worker<String, Saved>>,
     candidate: Option<(String, Duration)>,
@@ -151,6 +196,11 @@ impl Startup {
         let card = card_unless_unclean(card_of_run(card, CARD_KEPT.load(Ordering::Relaxed)), Path::new(UNCLEAN));
         Self::spawn_with(temporary, |temporary| {
             Worker::spawn("startup-store", move |text: String| {
+                let held = take_hold(&HOLD_MS);
+                if !held.is_zero() {
+                    eprintln!("oos-ui: setup write held for {} s", held.as_secs_f64());
+                    std::thread::sleep(held);
+                }
                 if !crate::store::setup_on_card(card.as_deref(), &text) {
                     return Err(std::io::Error::other("startup setup card write failed"));
                 }
@@ -181,29 +231,76 @@ impl Startup {
         self.worker.as_ref().is_some_and(Worker::busy)
     }
 
-    /// Finish the latest candidate, close admission and join before the caller closes storage.
-    /// A deliberate exit can wait for storage; a timeout must never permit writes after data_close.
+    /// Finish the latest candidate, close admission and join before the caller closes storage. Outside a power
+    /// action a deliberate exit waits for storage; during one (`Gate::Closing`) the wait ends at the drain's bound,
+    /// and a flush that does not finish by then is reported and marks the close unclean, so no reopen follows it.
     pub(crate) fn flush(&mut self, text: String) {
+        let closing = match GATE.with(|g| g.borrow().clone()) {
+            Gate::Open => None,
+            Gate::Shut => return eprintln!("oos-ui: startup flush: refused, writes are shut until the next start"),
+            Gate::Closing { until, report, unclean } => {
+                gate(Gate::Shut);
+                Some((until, report, unclean))
+            }
+        };
+        let bound = closing.as_ref().map(|c| c.0.saturating_duration_since(Instant::now()));
+        if self.flush_within(text, bound) {
+            return;
+        }
+        let Some((_, report, unclean)) = closing else { return };
+        if let Some(u) = unclean {
+            let _ = std::fs::write(u, "");
+        }
+        if let Some(r) = report {
+            use std::io::Write;
+            let f = std::fs::OpenOptions::new().create(true).append(true).open(&r);
+            if let Err(e) = f.and_then(|mut f| writeln!(f, "not finished: startup setup")) {
+                eprintln!("oos-ui: {}: {}", r.display(), e);
+            }
+        }
+    }
+
+    /// `flush`, waiting at most `bound` for the writer (None: for as long as it takes). False: the writer did not
+    /// finish in time; it is left to itself, and no later write is admitted.
+    fn flush_within(&mut self, text: String, bound: Option<Duration>) -> bool {
         let report = |e: &dyn std::fmt::Display| eprintln!("oos-ui: startup flush: {}", e);
         let needs_flush = |persisted: Option<&str>| text.len() <= MAX_TEXT && persisted != Some(text.as_str());
         let Some(mut w) = self.worker.take() else {
             if needs_flush(self.persisted.as_deref()) {
                 report(&"latest setup skipped: storage worker unavailable");
             }
-            return;
+            return true;
         };
-        let finish = |w: &mut Worker<String, Saved>| w.finish().map_err(std::io::Error::other).and_then(|r| r);
+        let until = bound.map(|b| Instant::now() + b);
+        // the result of the job that is out; None: not within the bound
+        let finish = |w: &mut Worker<String, Saved>| match until {
+            None => Some(w.finish().map_err(std::io::Error::other).and_then(|r| r)),
+            Some(t) => match w.wait(t.saturating_duration_since(Instant::now())) {
+                Err(RecvTimeoutError::Timeout) => None,
+                r => Some(r.map_err(std::io::Error::other).and_then(|r| r)),
+            },
+        };
+        let late = || {
+            report(&"not finished within the drain's bound, the close goes ahead");
+            false
+        };
         if w.busy() {
             match finish(&mut w) {
-                Ok(saved) => self.persisted = Some(saved),
-                Err(e) => report(&e),
+                None => return late(),
+                Some(Ok(saved)) => self.persisted = Some(saved),
+                Some(Err(e)) => report(&e),
             }
         }
         if needs_flush(self.persisted.as_deref()) {
+            // past the bound already: a write handed over now would only race the close
+            if until.is_some_and(|t| t <= Instant::now()) {
+                return late();
+            }
             match w.submit(text) {
                 Ok(()) => match finish(&mut w) {
-                    Ok(saved) => self.persisted = Some(saved),
-                    Err(e) => report(&e),
+                    None => return late(),
+                    Some(Ok(saved)) => self.persisted = Some(saved),
+                    Some(Err(e)) => report(&e),
                 },
                 Err(e) => report(&e),
             }
@@ -211,10 +308,13 @@ impl Startup {
         if let Err(e) = w.stop() {
             eprintln!("oos-ui: startup storage shutdown: {}", e);
         }
+        true
     }
 
-    /// Every observed edit, even while a save runs, restarts the stability window.
+    /// Every observed edit, even while a save runs, restarts the stability window. From the power tap on (any `Gate`
+    /// but Open) nothing is promoted, and the window starts again after a clean return.
     pub(crate) fn observe(&mut self, text: String, now: Duration, startup_done: bool) {
+        let startup_done = startup_done && GATE.with(|g| *g.borrow() == Gate::Open);
         if text.len() > MAX_TEXT {
             self.candidate = None;
             return;
@@ -635,6 +735,91 @@ mod tests {
         let (m, bad) = crate::store::parse_setup_lenient("");
         assert!(bad.is_empty());
         assert!(m == crate::model::Model::default(), "an empty setup is the default setup");
+    }
+
+    // Break it catches: a candidate that crosses its window during the drain, promoted and written after the power tap.
+    #[test]
+    fn nothing_is_promoted_from_the_tap_on_and_the_window_restarts_after_a_clean_return() {
+        let (mut s, jobs, _results) = manual();
+        at(&mut s, "a", 0);
+        gate(Gate::Closing { until: Instant::now(), report: None, unclean: None });
+        at(&mut s, "a", 10);
+        at(&mut s, "a", 30);
+        assert!(jobs.try_recv().is_err(), "nothing submitted while closing");
+        gate(Gate::Open);
+        at(&mut s, "a", 31);
+        at(&mut s, "a", 40);
+        assert!(jobs.try_recv().is_err(), "the window starts again");
+        at(&mut s, "a", 41);
+        assert_eq!(jobs.try_recv().unwrap(), "a");
+    }
+
+    // Break it catches: the last flush of a power action joining a hung writer without a limit, which holds the
+    // power-off for ever, or a write admitted after it.
+    #[test]
+    fn the_flush_of_a_power_action_gives_up_at_the_drains_bound_and_reports_it() {
+        let card = Card::new("late", Some("rw"));
+        let (report, unclean) = (card.dir.join("oos-close.report"), card.dir.join("oos-data.unclean"));
+        std::fs::write(&report, "not finished: held save\n").unwrap();
+        let (mut s, jobs, results) = manual();
+        at(&mut s, "a", 0);
+        at(&mut s, "a", 10);
+        assert_eq!(jobs.try_recv().unwrap(), "a");
+        // the drain used its whole bound: the write that hangs gets no more time
+        gate(Gate::Closing { until: Instant::now(), report: Some(report), unclean: Some(unclean.clone()) });
+        s.flush("b".into());
+        assert!(s.worker.is_none(), "no later write admitted");
+        assert!(jobs.try_recv().is_err(), "the latest setup is not handed to the hung writer");
+        let lines = "not finished: held save\nnot finished: startup setup\n";
+        assert_eq!(card.read("oos-close.report").as_deref(), Some(lines));
+        assert!(unclean.exists(), "oos-data-close will not reopen");
+        drop(results);
+        // the worker the main loop starts again when the power did not go: shut until the next start
+        let (mut again, jobs, _results) = manual();
+        at(&mut again, "c", 0);
+        at(&mut again, "c", 100);
+        again.flush("c".into());
+        assert!(jobs.try_recv().is_err());
+        gate(Gate::Open);
+    }
+
+    // Break it catches: the latest setup handed to the writer when the drain used its whole bound, a write that would
+    // run into `oos-data-close close`.
+    #[test]
+    fn past_the_bound_the_latest_setup_is_not_handed_over() {
+        let (mut s, jobs, _results) = manual();
+        gate(Gate::Closing { until: Instant::now(), report: None, unclean: None });
+        s.flush("changed".into());
+        assert!(jobs.try_recv().is_err());
+        assert!(s.worker.is_none());
+        gate(Gate::Open);
+    }
+
+    // Break it catches: a bound that drops a flush the writer finishes in time.
+    #[test]
+    fn the_flush_of_a_power_action_within_the_bound_is_the_last_admitted_write() {
+        let card = Card::new("intime", Some("rw"));
+        let (mut s, jobs, results) = manual();
+        at(&mut s, "a", 0);
+        at(&mut s, "a", 10);
+        assert_eq!(jobs.try_recv().unwrap(), "a");
+        results.send(Ok("a".into())).unwrap();
+        let until = Instant::now() + Duration::from_secs(60); // only a hang guard: the result is there
+        gate(Gate::Closing { until, report: Some(card.dir.join("oos-close.report")), unclean: None });
+        s.flush("a".into());
+        assert_eq!(s.persisted.as_deref(), Some("a"));
+        assert!(s.worker.is_none());
+        assert_eq!(card.read("oos-close.report"), None, "nothing to report");
+        s.flush("b".into());
+        assert_eq!(s.persisted.as_deref(), Some("a"), "the flush before the close was the last one");
+        gate(Gate::Open);
+    }
+
+    #[test]
+    fn a_held_setup_write_waits_once() {
+        let hold = AtomicU64::new(1500);
+        assert_eq!(take_hold(&hold), Duration::from_millis(1500));
+        assert_eq!(take_hold(&hold), Duration::ZERO);
     }
 
     #[test]
