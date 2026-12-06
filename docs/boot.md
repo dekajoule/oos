@@ -426,10 +426,12 @@ the close (a crash, a kill), the oos-ui that oos-ui-loop starts next finds `/tmp
 no close behind it (no `/tmp/oos-data.unclean`, `/oos` mounted writable, and the report says `begun`; without a card
 the first two), it removes the mark and oos-usb's answer, so a stick is mounted again, and logs `oos-ui: closing mark of
 an earlier run removed: no close ran; USB sticks are mounted again`. When a close is behind it that did not bring the
-card back (unclean, `/oos` read only, or writable with no `begun` report: a close that failed), it keeps the mark, logs
-`oos-ui: closing mark kept: <why>; USB sticks stay unmounted until the next start` and adds the last part to the
-toast. A run that stopped after a clean drain but before `oos-data-close close` ran looks like a failed close here and
-keeps the mark too: sticks stay unmounted until the next start, and the log says why.
+card back (unclean, `/oos` read only, or writable with no `begun` report: a close that failed), it keeps the mark and
+starts as the run before ended: it refuses writes as after a power action that did not come, a new Power off or Restart
+goes to the main loop at once (also a tap before the first frame), and it logs `oos-ui: closing mark kept: <why>; card
+writes refused, USB sticks unmounted until the next start` and adds the last part to the toast. A run that stopped
+after a clean drain but before `oos-data-close close` ran looks like a failed close here and is treated as one: writes
+stay refused and sticks unmounted until the next start, and the log says why.
 
 For a check on a unit, `holdsave S` on the control FIFO (`echo 'holdsave 3' > /tmp/oos-ui.ctl`) admits a save that waits
 `S` seconds and then writes `/oos/oos-holdsave.txt`; `holdsetup S` makes the startup setup writer's next write wait `S`

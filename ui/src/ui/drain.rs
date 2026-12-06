@@ -40,6 +40,8 @@ const SAVES: [Item; 11] = [
 ];
 /// The report on the card for the next start; `oos-data-close` adds a stick it had to detach.
 const REPORT: &str = "oos-close.report";
+/// The start-up toast's part when a closing mark of a failed close is kept at start.
+const KEPT: &str = "card writes refused, USB sticks unmounted until the next start";
 
 /// Where the drain's marks go. None in `cargo test` unless a test sets them.
 pub(super) struct Dirs {
@@ -134,6 +136,9 @@ impl Ui {
 
     /// Power off or Restart was chosen: the drain begins (`close_poll` hands the action on).
     pub(super) fn close_begin(&mut self, a: PowerAction) {
+        // the device loop can take the tap before its first frame: the marks need their places first, and a closing
+        // mark an earlier run left after a failed close shuts the screen
+        self.close_look();
         if self.close.phase == Phase::Shut {
             // nothing can have been admitted since: the main loop tries the action again
             self.close.phase = Phase::Handed;
@@ -143,8 +148,6 @@ impl Ui {
         if self.closing() {
             return;
         }
-        // the device loop can take the tap before its first frame: the marks need their places first
-        self.close_look();
         let t = (self.close.clock.0)();
         self.close.phase = Phase::Draining(a, t);
         let d = self.close.dirs.as_ref();
@@ -213,7 +216,9 @@ impl Ui {
         if let Some((kept, line)) = mark {
             eprintln!("oos-ui: {}", line);
             if kept {
-                say.push("USB sticks stay unmounted until the next start".into());
+                // as after a power action that did not come in the run before
+                self.close_settle(true);
+                say.push(KEPT.into());
             }
         }
         if !say.is_empty() {
@@ -234,18 +239,17 @@ impl Ui {
             Phase::Draining(a, since) => self.close_drain(a, since),
             // the main loop took the action and the screen still runs: the power did not go
             Phase::Handed if self.power.action.is_none() => {
-                let d = self.close.dirs.as_ref();
                 // `oos-data-close close` makes the mark and only a clean reopen removes it: still there, the close
                 // failed and left /oos writable (main.rs then only synced)
-                let shut = d.is_some_and(|d| not_reopened(d, d.tmp.join("oos-closing").exists()).is_some());
-                self.close.phase = if shut { Phase::Shut } else { Phase::Open };
-                startup_store::gate(if shut { startup_store::Gate::Shut } else { startup_store::Gate::Open });
-                self.close.kept &= shut;
-                // owners write again after a clean return
-                self.close.handed.store(shut, Ordering::SeqCst);
+                let shut = self
+                    .close
+                    .dirs
+                    .as_ref()
+                    .is_some_and(|d| not_reopened(d, d.tmp.join("oos-closing").exists()).is_some());
+                self.close_settle(shut);
                 if shut {
                     eprintln!("oos-ui: power did not go; writes stay refused until the next start");
-                } else if let Some(d) = d {
+                } else if let Some(d) = &self.close.dirs {
                     // also where no reopen ran (RAM only): oos-usb mounts again
                     let _ = std::fs::remove_file(d.tmp.join("oos-closing"));
                     let _ = std::fs::remove_file(d.tmp.join("oos-usb.closed"));
@@ -253,6 +257,16 @@ impl Ui {
             }
             _ => {}
         }
+    }
+
+    /// The card did not come back from a close (`shut`): writes stay refused until the next start; else they are
+    /// admitted again.
+    fn close_settle(&mut self, shut: bool) {
+        self.close.phase = if shut { Phase::Shut } else { Phase::Open };
+        startup_store::gate(if shut { startup_store::Gate::Shut } else { startup_store::Gate::Open });
+        self.close.kept &= shut;
+        // owners write again after a clean return
+        self.close.handed.store(shut, Ordering::SeqCst);
     }
 
     fn close_drain(&mut self, a: PowerAction, since: Instant) {
@@ -346,7 +360,7 @@ fn not_reopened(d: &Dirs, failed: bool) -> Option<&'static str> {
 
 /// At start: `oos-closing` an earlier run of oos-ui left behind (/tmp survives its restart by oos-ui-loop, not a
 /// reboot), when it stopped between the tap and the close. Kept, as `close_poll` keeps it, when a close is behind it
-/// that did not come back cleanly; else removed with oos-usb's answer, so a stick is mounted again. `begun`: the
+/// that did not come back cleanly (the screen is then shut as well); else removed with oos-usb's answer, so a stick is mounted again. `begun`: the
 /// card's report says the drain never ended, so no close of the main loop ran (a close that failed and left /oos
 /// writable leaves no such report). Whether it was kept, and the line for the log; None without a mark.
 fn close_leftover(d: &Dirs, begun: bool) -> Option<(bool, String)> {
@@ -354,7 +368,7 @@ fn close_leftover(d: &Dirs, begun: bool) -> Option<(bool, String)> {
         return None;
     }
     if let Some(why) = not_reopened(d, !begun) {
-        return Some((true, format!("closing mark kept: {}; USB sticks stay unmounted until the next start", why)));
+        return Some((true, format!("closing mark kept: {}; {}", why, KEPT)));
     }
     let _ = std::fs::remove_file(d.tmp.join("oos-closing"));
     let _ = std::fs::remove_file(d.tmp.join("oos-usb.closed"));
@@ -495,8 +509,8 @@ mod tests {
         // the next start
         f.swap(testkit::demo_ui());
         f.frame(0.1);
-        let toast = "Last power-off: not finished: held save; USB sticks stay unmounted until the next start";
-        assert_eq!(testkit::toast_text(&f.ui), Some(toast));
+        let toast = format!("Last power-off: not finished: held save; {}", KEPT);
+        assert_eq!(testkit::toast_text(&f.ui), Some(toast.as_str()));
         assert_eq!(f.file("oos/oos-close.report"), None, "reported once");
         assert_eq!(f.file("tmp/oos-closing").as_deref(), Some(""), "an unclean close keeps oos-usb blocked");
     }
@@ -635,7 +649,36 @@ mod tests {
         f.frame(0.1);
         assert_eq!(f.file("tmp/oos-closing").as_deref(), Some(""), "oos-usb stays blocked after the restart");
         assert_eq!(f.file("tmp/oos-usb.closed").as_deref(), Some("unmounted\n"));
-        assert_eq!(testkit::toast_text(&f.ui), Some("USB sticks stay unmounted until the next start"));
+        assert_eq!(testkit::toast_text(&f.ui), Some(KEPT));
+        // the restarted screen is shut as the stopped one was: no write admitted
+        assert!(f.ui.closing());
+        assert_eq!(startup_store::gate_now(), startup_store::Gate::Shut, "no setup write");
+        assert!(f.ui.close_handed().load(Ordering::SeqCst), "the owners' threads write nothing");
+        f.ui.activate(Item::StoreCsv);
+        assert_eq!(testkit::toast_text(&f.ui), Some("Shutting down: not saved"));
+        f.ui.hold_save(1.0);
+        assert!(f.ui.close.held.is_none(), "no write admitted");
+        // a power tap goes to the main loop at once, without a new drain
+        f.ui.close_begin(PowerAction::Off);
+        assert_eq!(f.ui.power.action, Some(PowerAction::Off));
+        assert_eq!(f.file("oos/oos-close.report"), None, "no drain begun");
+    }
+
+    // Break it catches: a power tap the restarted oos-ui takes before its first frame, while a failed close's mark is
+    // there: a new drain would wait for an oos-usb answer that is already there and write "begun" on a card the last
+    // close failed on; the action goes to the main loop at once, as in the shut screen of the run before.
+    #[test]
+    fn a_tap_before_the_first_frame_with_a_kept_mark_hands_the_action_on_at_once() {
+        let mut f = Fixture::new("kept-tap");
+        std::fs::write(f.dir.join("tmp/oos-closing"), "").unwrap();
+        std::fs::write(f.dir.join("tmp/oos-usb.closed"), "busy\n").unwrap();
+        // no report: the drain of the run before ended, its close failed and left /oos writable
+        f.ui.close_begin(PowerAction::Restart);
+        assert_eq!(f.ui.power.action, Some(PowerAction::Restart));
+        assert_eq!(f.file("oos/oos-close.report"), None, "no drain begun");
+        assert_eq!(f.file("tmp/oos-usb.closed").as_deref(), Some("busy\n"));
+        assert_eq!(testkit::toast_text(&f.ui), Some(KEPT));
+        assert!(f.ui.closing());
     }
 
     // Break it catches: oos-ui stopping between the tap and the close (a crash, a kill) and started again by
@@ -677,7 +720,8 @@ mod tests {
         f.swap(testkit::demo_ui());
         f.frame(0.1);
         assert_eq!(f.file("tmp/oos-closing").as_deref(), Some(""));
-        assert_eq!(testkit::toast_text(&f.ui), Some("USB sticks stay unmounted until the next start"));
+        assert_eq!(testkit::toast_text(&f.ui), Some(KEPT));
+        assert!(f.ui.closing(), "writes stay refused");
     }
 
     // Break it catches: a settings change after the tap (backlight, time, remote services, SCPI and web settings all
