@@ -4,7 +4,12 @@
 # USB stick in the front port: mounted at /mnt/usb, every 2 s a look for a new or a pulled one. oos-ui saves screenshots
 # and CSV files to it while it is there (System > Storage) and syncs after each file, so a stick can be pulled when the
 # scope is not saving. Log in /tmp/oos-usb.log.
-MP=/mnt/usb
+# While the card is being closed (/tmp/oos-closing, oos-ui's power-off and oos-data-close make it) nothing new is
+# mounted; the stick is unmounted and the answer goes to /tmp/oos-usb.closed: `unmounted` (or `idle`, no stick), or
+# `busy` when the unmount failed (oos-data-close then detaches it). docs/boot.md, "Closing the card".
+MP=${OOS_USB:-/mnt/usb}
+T=${OOS_TMP:-/tmp}
+SYS=${OOS_SYS:-/sys}
 mkdir -p $MP
 dev=
 bad=
@@ -18,15 +23,28 @@ try() {
 	mount -t ext4 -o noatime,nodev,nosuid,noexec "/dev/$1" $MP 2>/dev/null
 }
 
+closing() {
+	if [ -z "$dev" ]; then ack=idle; elif umount $MP 2>/dev/null; then
+		echo "oos-usb: closing: $dev unmounted"
+		dev= ack=unmounted
+	else ack=busy; fi
+	echo $ack > "$T/oos-usb.closed"
+}
+
 while :; do
-	if [ -n "$dev" ] && [ ! -e "/sys/class/block/$dev" ]; then
+	if [ -e "$T/oos-closing" ]; then
+		closing
+		sleep "${OOS_USB_ROUND:-1}"
+		continue
+	fi
+	if [ -n "$dev" ] && [ ! -e "$SYS/class/block/$dev" ]; then
 		echo "oos-usb: $dev pulled"
 		umount -l $MP
 		dev=
 	fi
 	if [ -z "$dev" ]; then
 		found=
-		for b in /sys/block/sd?; do
+		for b in $SYS/block/sd?; do
 			[ -e "$b" ] || continue
 			n=${b##*/}
 			found="$found $n"

@@ -471,7 +471,8 @@ by the RAM copy. Failed publication stays dirty and retries with bounded backoff
 waits for storage in the frame loop.
 
 Clean quit and the power key flush the current setup, close worker admission and join the writer before storage
-closes. These deliberate exits wait for storage completion, without a timeout that could allow a write after
+closes. The power key drains the other storage owners first (the WLAN save, self-calibration, oos-usb's stick), for
+at most 5 s ([closing the card](boot.md#closing-the-card)). These deliberate exits wait for storage completion, without a timeout that could allow a write after
 `data_close`. A stalled write therefore delays shutdown. If the worker is unavailable, the diagnostic beginning
 with `oos-ui: startup flush:` goes to stderr when the skipped setup differs from the saved copy and is at most
 64 KiB. If the MCU does not cut power, `power` reopens storage before a new persistence worker is started. A failed

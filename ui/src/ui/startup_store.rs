@@ -124,7 +124,7 @@ fn quarantine_with(
 }
 
 /// `dir` is a mount point and mounted read-write: the last line for it in /proc/mounts counts.
-fn writable(mounts: &str, dir: &Path) -> bool {
+pub(super) fn writable(mounts: &str, dir: &Path) -> bool {
     let at = |l: &&str| l.split_whitespace().nth(1).is_some_and(|m| Path::new(m) == dir);
     mounts.lines().rfind(at).and_then(|l| l.split_whitespace().nth(3)).is_some_and(|o| o.split(',').any(|o| o == "rw"))
 }

@@ -89,6 +89,8 @@ pub(super) struct WlanUi {
     scanning: bool,
     /// when the last scan ended or a background one started (`Ui::now`)
     scanned_at: f64,
+    /// a join or forget is out: it saves the networks to the card (drain.rs waits for its `Done`)
+    saving: bool,
     service: Service<Job, Report>,
 }
 
@@ -263,19 +265,37 @@ impl Ui {
             }
             Report::Done(r) => {
                 self.wlan.busy = None;
+                self.wlan.saving = false;
                 self.toast(r.as_ref().unwrap_or_else(|e| e));
             }
         }
     }
 
     fn wlan_send(&mut self, j: Job, what: &'static str) {
+        let saves = matches!(j, Job::Join(..) | Job::Forget(_));
+        if saves && self.closing() {
+            return self.toast("Shutting down: WLAN not changed");
+        }
         let sent = self.wlan.service.send(j);
         if sent {
+            self.wlan.saving |= saves;
             self.wlan.busy = Some(what);
             self.toast(&format!("{} ...", what));
         } else {
             self.toast("WLAN is not ready yet");
         }
+    }
+
+    /// A join or forget is out, whose result saves the networks to the card.
+    pub(super) fn wlan_saving(&self) -> bool {
+        self.wlan.saving
+    }
+
+    /// A forget as the page sends it; the tests have no WLAN thread, so one admitted counts as out.
+    #[cfg(test)]
+    pub(super) fn wlan_forget_for_test(&mut self) {
+        self.wlan_send(Job::Forget(0), "Forgetting");
+        self.wlan.saving |= !self.closing();
     }
 
     /// Why nothing can be done yet, for a toast.

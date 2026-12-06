@@ -30,6 +30,7 @@ mod bus;
 mod busview;
 mod deskew;
 mod dpt;
+mod drain;
 mod eyepage;
 pub(crate) mod facts;
 #[cfg(test)]
@@ -904,6 +905,8 @@ pub struct Ui {
     pub asks: input::Asks,
     /// the power key's dialog and what it asked the main loop for (input.rs)
     pub power: input::Power,
+    /// closing the card: the drain of the storage owners before Power off or Restart (drain.rs)
+    close: drain::Closing,
     /// hex entry of the keypad picker (protocol trigger value)
     keypad: String,
     /// the decoded lines of the records shown, analog and LA, with times in s (render_derived.rs)

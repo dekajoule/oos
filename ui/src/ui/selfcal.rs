@@ -135,6 +135,7 @@ impl Ui {
 
     pub(super) fn cal_activate(&mut self, it: Item) -> bool {
         match it {
+            Item::CalStart if self.closing() => self.toast("Shutting down: self-cal not started"),
             Item::CalStart => {
                 let Some(sh) = self.cal_shared() else {
                     self.toast("Self-cal needs the hardware source");
@@ -197,6 +198,19 @@ impl Ui {
         self.cal.zero = zero;
         self.cal.armed = Some(self.now);
         self.cal_activate(Item::CalStart);
+    }
+
+    /// Close begins (drain.rs): a run the acquisition thread has not taken yet is dropped, one still measuring is
+    /// cancelled, as Cancel does, and writes nothing; one that has begun to write its files finishes them. The drain
+    /// waits for its result (`cal_running`).
+    pub(super) fn cal_close(&mut self) {
+        self.cal.armed = None;
+        if let Some(sh) = self.cal_shared() {
+            let mut g = crate::wave::hw(&sh);
+            g.cal_req = None;
+            // reset by the next start of a run, so a cancel with nothing running is harmless
+            g.cal_cancel = true;
+        }
     }
 
     /// Per frame: pick up a finished run.

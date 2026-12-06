@@ -203,6 +203,10 @@ impl Ui {
 
     /// Starts `oos-update`; false when that failed (toast).
     fn update_spawn(&mut self, args: &[&str], what: &str) -> bool {
+        if self.closing() {
+            self.toast("Shutting down: not started");
+            return false;
+        }
         let log = match std::fs::File::create(JOB_LOG) {
             Ok(f) => f,
             Err(e) => {
