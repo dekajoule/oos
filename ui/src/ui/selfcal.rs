@@ -142,8 +142,8 @@ impl Ui {
         match it {
             Item::CalStart if self.closing() => self.toast("Shutting down: self-cal not started"),
             // a second request would replace the first one's and clear its cancel (the control FIFO and SCPI do not
-            // look at the page)
-            Item::CalStart if self.cal_owned() => self.toast("Self-cal is running"),
+            // look at the page); also once the result is posted, until `cal_poll` takes it: the start would clear it
+            Item::CalStart if self.cal_owned() || self.cal.busy => self.toast("Self-cal is running"),
             Item::CalStart => {
                 let Some(sh) = self.cal_shared() else {
                     self.toast("Self-cal needs the hardware source");

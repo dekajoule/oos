@@ -603,6 +603,10 @@ mod tests {
         f.ui.activate(Item::CalCancel);
         assert!(shared.lock().unwrap().cal_cancel);
         shared.lock().unwrap().cal_result = Some(Err("cancelled".into()));
+        // a start between the posted result and the frame that takes it neither clears the result nor runs again
+        f.ui.selfcal_remote("2", false);
+        assert!(shared.lock().unwrap().cal_req.is_none(), "no second run before the result is taken");
+        assert!(shared.lock().unwrap().cal_result.is_some(), "the first run's result is kept");
         f.ui.cal_poll();
         assert!(!f.ui.cal_owned() && f.ui.cal_items().contains(&Item::CalStart));
         assert_eq!(f.ui.cal_status(), "failed: cancelled");
