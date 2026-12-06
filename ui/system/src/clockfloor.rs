@@ -5,10 +5,11 @@
 //! record's work comes in short bursts: the first frames after RUN, and each burst after a quiet spell, ran at the
 //! lowest steps. While the hardware acquisition runs, the big cores' `scaling_min_freq` is at least `CPU_RUN_KHZ` and
 //! the GPU's devfreq `min_freq` at least `GPU_RUN_HZ`; on STOP and when oos-ui ends, each minimum goes back to the
-//! value it had before. `perf.clocks = off` in system.conf (or OOS_CLOCKS=0) leaves them alone; on by default, verified
-//! on the unit (DHO924S, 2026-11-25; ADR 0010). While the GPU helper runs the GPU's floor is `GPU_HELPER_HZ` (`gpu.rs`), with or
-//! without the switch. Each floor is the lowest step of the device's table at or above it (the highest step where the
-//! table has none), never below the minimum already set. A tmpfs receipt keeps the prior minimum across a process restart.
+//! value it had before. `perf.clocks = off` in system.conf (or OOS_CLOCKS=0) leaves them alone; on by default,
+//! verified on the unit (DHO924S, 2026-11-25; ADR 0010). While the GPU helper runs the GPU's floor is `GPU_HELPER_HZ`
+//! (`gpu.rs`), with or without the switch. Each floor is the lowest step of the device's table at or above it (the
+//! highest step where the table has none), never below the minimum already set. A tmpfs receipt keeps the prior
+//! minimum across a process restart.
 //! Thermal limits still win: the kernel caps a minimum above the maximum the cooling leaves. A floor counts as set
 //! only when its minimum reads back as written; a capped one is said once and written again a second later.
 
@@ -90,7 +91,8 @@ fn step(steps: &[u64], floor: u64) -> Option<u64> {
 impl Floors {
     /// The writes (minimum file, value, the value before any raise) that bring the clocks under `root` to the floors
     /// of `want`: a raised minimum without a floor goes back to its value before; nothing for a clock already where it
-    /// should be, or without a table or a readable minimum. Reads only.
+    /// should be. A clock whose minimum cannot be read, or that has no table while a floor is wanted, gets no write;
+    /// `apply` reports it as an error, so the controller tries again a second later. Reads only.
     pub fn plan(&self, root: &Path, want: Want) -> Vec<(PathBuf, u64, u64)> {
         self.targets(root, want, &mut Vec::new())
             .into_iter()
