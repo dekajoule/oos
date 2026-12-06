@@ -187,24 +187,45 @@ Successful output names the mode and its JSON adds `"mode": "triggered"`. Auto r
 the release baseline.
 
 The run leaves the scope as it found it. Before the first view, before it changes anything, the tool queries every
-setting a run changes: per channel the display, probe, coupling, bandwidth limit, invert, scale and offset, and the fine
-scale switch; the time base's fine switch, scale, delay, zoom (on, scale, delay), XY mode, expand point and Auto Roll;
-the acquisition type, the average count and the configured memory depth (`:SYSTem:GET? mdepth`); the trigger type, the
-edge source, level and slope, the coupling, holdoff, noise reject and sweep; the persistence; the selected measurements
-(`meas`, `meas2`, `cat`); the generator's function, frequency, amplitude, offset and output; and Run or Stop. A query
-the scope refuses (a channel or generator the model lacks) is left out, and the run does not touch it. At the end, after
-the last view, after a failure and after Ctrl-C, it sets those values again in a safe order: the generator's output off
-first, then the settings, then Run or Stop, and the output last, on only if it was on. The generator's function,
-frequency, amplitude and offset are set only once its output reads back off; when the scope refuses to switch it off or
-it still reads on, they stay as the run left them, the output is not switched on again, and they are named as not
-restored, while the rest of the setup is restored. Then it reads every value back. `*RST` at the start of each view
-resets more than this list (math, decoders, cursors, references, labels); those stay as `*RST` left them.
+setting a run or its `*RST` changes that a remote command can set again: per channel the display, probe, unit, coupling,
+bandwidth limit, invert, scale, offset and bias, and the two switches of every channel, fine scale and the vertical
+expansion reference (`:CHANnel1:EXPand`); the time base's fine switch, scale, delay, zoom (on, scale, delay), XY mode
+and its Z input, expand point and Auto Roll; the acquisition type, the average count, the ADC cores and the configured
+memory depth (`:SYSTem:GET? mdepth`); the trigger type, the edge source, level and slope, the coupling, holdoff, noise
+reject and sweep; the display's persistence, waveform type, intensity, grid, grid brightness, grid frame and colour
+grade; the selected measurements (`meas`, `meas2`, `cat`); the generator's function, duty cycle, symmetry, frequency,
+amplitude, offset, modulation (depth, deviations, rate, shape, type, on or off) and output; and Run or Stop. A query the
+scope refuses (a channel or generator the model lacks) is left out, and the run does not touch it. At the end, after the
+last view, after a failure and after Ctrl-C, it opens a new connection (after a reply timeout the old one refuses every
+read, and after a Ctrl-C during a query it holds that query's late reply) and sets those values again in a safe order:
+the generator's output off first and read back, while a second Ctrl-C waits until it is, then the settings (the switches
+of every channel before the scales, a probe before its scale, a scale before its offset, the main time base before the
+zoom, the trigger source before its level), then Run or Stop. The generator's settings are set only once its output
+reads back off; when the scope refuses to switch it off or it still reads on, they stay as the run left them and are
+named as not restored, while the rest of the setup is restored. Then it reads every value back. An output that was on
+goes on again last, and only when every setting of the generator was taken and reads back as it was; otherwise it stays
+off and is named as not restored, so the run's waveform, or a part of it, never reaches what the output is wired to.
 
-A restore is incomplete when a command is refused, a value read back differs, or the link drops or a second Ctrl-C
-stops it before every value is confirmed. The tool then names each such setting on stderr and in the result file
-(`"not_restored"`: one line each, the setting, what it should be and what it reads, or what was not confirmed), and
-exits 3, whatever the measurement did; set those settings by hand. With `--out` the result file is written however
-the run ends. The exit statuses of a measuring run:
+`*RST` at the start of each view also resets everything this list leaves out; that stays as `*RST` left it, set it
+again by hand or load a saved setup. Among it:
+
+- math, decoders, cursors, references, the measurement settings (thresholds, gating, statistics), DVM and counter,
+  mask, histogram, the logic analyser, the rear AUX OUT, and the parameters of the trigger types other than Edge;
+- per channel the deskew (`:CHANnel<n>:TCALibrate`, refused above 10 us/div, where the views and the restored time
+  base may be) and the label (`:CHANnel<n>:LABel:SHOW`, `:CONTent`);
+- the views of Display > Views (`:DISPlay:VIEW`, `:COUNt`, `:MONitor`): each view keeps a setup of its own, which
+  `*RST` clears, so setting the count and the view back would show a setup that is not the user's;
+- the analyser page (`:VIEW`) and its settings;
+- segmented recording (`:ACQuire:SEGMents`, `:INTerval`, `:ULTRa:MAXFrame`) and the experimental hardware switches
+  `:ACQuire:AVERages:HARDware` and `:ACQuire:SEGMents:HARDware`: switching them back on starts a recording, or a
+  function not verified on the unit, that the user did not start;
+- the generator's arbitrary waveform (`:SOURce:ARB:DATA` has no query).
+
+A restore is incomplete when no new connection can be made, a command is refused, a value read back differs, or the link
+drops or a second Ctrl-C stops it before every value is confirmed. The tool then names each such setting on stderr and
+in the result file (`"not_restored"`: one line each, the setting, what it should be and what it reads, or what was not
+confirmed), and exits 3, whatever the measurement did; set those settings by hand. With `--out` the result file is
+written however the run ends. The exit statuses of a measuring run:
 
 | Exit | Meaning |
 |---|---|

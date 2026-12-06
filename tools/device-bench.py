@@ -17,10 +17,11 @@ The wiring: the generator's output on CH1 (`--gen-ch`), the other inputs open. E
 dropped a second, the median step and render time; then the median and p90 of `*OPC?` and of a query
 (`:TIMebase:SCALe?`), timed on this computer. The 18 views of the set `fork` are those of the comparison with the fork
 yottabytesolutions/oos (issue #432); the set `extra` adds Peak below the full rate and Average with its count.
-Before the first view it queries every setting a run changes (`setup_items`, the generator's output, Run or Stop);
-at the end, also after a failure or Ctrl-C, it sets them again (the generator's output off first, its settings only
-once the output reads back off, the output back on last if it was on) and reads them back. A setting it could not
-restore is named on stderr and under `not_restored` in the result, and the run ends with 3; an interrupted run whose
+Before the first view it queries every setting a run changes (`setup_items`, the generator's output, Run or Stop); at
+the end, also after a failure or Ctrl-C, it sets them again on a new connection (the generator's output off first, with
+Ctrl-C held back until it reads back off, its settings only then) and reads them back; an output that was on goes on
+again last, only once every setting of the generator reads back as it was, and stays off otherwise. A setting it could
+not restore is named on stderr and under `not_restored` in the result, and the run ends with 3; an interrupted run whose
 setup is back ends with 130. It writes settings, nothing else. It runs when a release is prepared and on request, not
 for every pull request (docs/device-testing.md, "Waveform performance").
 """
@@ -28,6 +29,7 @@ import argparse
 import json
 import math
 import re
+import signal
 import statistics
 import sys
 import time
@@ -244,27 +246,37 @@ class RestoreIncomplete(RuntimeError):
 
 
 def setup_items():
-    """Every setting a run changes, as (query, setter with `{}` for the value), in the order a restore sets them: the
-    fine switches before the scales, a probe before the scale it multiplies, a scale before the offset it limits, the
-    main time base before the zoom it bounds, the trigger source before its level. `*RST` at the start of each view
-    resets more than this (math, decoders, cursors, labels and the rest of the setup); that stays as `*RST` left it.
-    The generator's output is not here: `restore` switches it off first and back on last."""
-    items = [(":CHAN1:VERN?", ":CHAN1:VERN {}")]
+    """Every setting a run or its `*RST` changes, as (query, setter with `{}` for the value), in the order a restore
+    sets them: the fine switches and the vertical expansion reference before the scales, a probe before the scale it
+    multiplies, a scale before the offset it limits, the main time base before the zoom it bounds, the trigger source
+    before its level. `*RST` at the start of each view resets more than this (math, decoders, cursors and the rest
+    that docs/device-testing.md names); that stays as `*RST` left it. The generator's output is not here: `restore`
+    switches it off first and back on last."""
+    # the fine scale and the expansion reference are one switch for every channel, asked and set on CH1
+    items = [(":CHAN1:VERN?", ":CHAN1:VERN {}"), (":CHAN1:EXP?", ":CHAN1:EXP {}")]
     for c in range(1, 5):
         items += [(f":CHAN{c}:{k}?", f":CHAN{c}:{k} {{}}")
-                  for k in ("DISP", "PROB", "COUP", "BWL", "INV", "SCAL", "OFFS")]
+                  for k in ("DISP", "PROB", "UNIT", "COUP", "BWL", "INV", "SCAL", "OFFS", "BIAS")]
     items += [(f"{k}?", f"{k} {{}}") for k in (
         ":TIM:VERN", ":TIM:HREF:MODE", ":TIM:SCAL", ":TIM:OFFS", ":TIM:DEL:ENAB", ":TIM:DEL:SCAL", ":TIM:DEL:OFFS",
-        ":TIM:MODE", ":TIM:ROLL", ":ACQ:TYPE", ":ACQ:AVER", ":TRIG:MODE", ":TRIG:EDGE:SOUR", ":TRIG:EDGE:LEV",
-        ":TRIG:EDGE:SLOP", ":TRIG:COUP", ":TRIG:HOLD", ":TRIG:NREJ", ":TRIG:SWE", ":DISP:GRAD:TIME")]
+        ":TIM:XY:Z", ":TIM:MODE", ":TIM:ROLL", ":ACQ:TYPE", ":ACQ:AVER", ":ACQ:COR", ":TRIG:MODE", ":TRIG:EDGE:SOUR",
+        ":TRIG:EDGE:LEV", ":TRIG:EDGE:SLOP", ":TRIG:COUP", ":TRIG:HOLD", ":TRIG:NREJ", ":TRIG:SWE", ":DISP:GRAD:TIME",
+        ":DISP:TYPE", ":DISP:WBR", ":DISP:GRID", ":DISP:GBR", ":DISP:RUL", ":DISP:COL")]
     # the memory depth as configured (`:ACQ:MDEP?` answers the depth in use, not Auto) and the measurement rows
     items += [(f":SYST:GET? {k}", f":SYST:SET {k} = {{}}") for k in ("mdepth", "meas", "meas2", "cat")]
-    items += [(f"{k}?", f"{k} {{}}") for k in (":SOUR:FUNC", ":SOUR:FREQ", ":SOUR:VOLT", ":SOUR:VOLT:OFFS")]
+    # the generator: its waveform, then the modulation, its type only when it is on (`restore_steps`)
+    items += [(f"{k}?", f"{k} {{}}") for k in (
+        ":SOUR:FUNC", ":SOUR:FUNC:SQU:DUTY", ":SOUR:FUNC:RAMP:SYMM", ":SOUR:FREQ", ":SOUR:VOLT", ":SOUR:VOLT:OFFS",
+        ":SOUR:MOD:AM:DEPT", ":SOUR:MOD:FM:DEV", ":SOUR:MOD:PM:DEV", ":SOUR:MOD:AM:INT:FREQ", ":SOUR:MOD:AM:INT:FUNC",
+        MOD_TYPE[:-1], ":SOUR:MOD")]
     return items
 
 
+# the type of the generator's modulation: `NONE` while it is off, which the setter does not take
+MOD_TYPE = ":SOUR:MOD:TYP?"
 GEN_OUTPUT = ":SOUR:OUTP?"
 GEN_OFF = ":SOUR:OUTP OFF"
+GEN_ON = ":SOUR:OUTP ON"
 RUN_STATE = ":TRIG:STAT?"
 
 
@@ -281,10 +293,14 @@ def ask(link, query):
 
 
 def drain_errors(link):
-    """Reads the error queue empty, so `ask` and `restore` see only their own errors."""
+    """Reads the error queue empty, so `ask` and `restore` see only their own errors: the errors it held."""
+    errors = []
     for _ in range(50):
-        if link.query(":SYST:ERR?").startswith("0,"):
-            return
+        error = link.query(":SYST:ERR?")
+        if error.startswith("0,"):
+            break
+        errors.append(error)
+    return errors
 
 
 def snapshot(link):
@@ -308,20 +324,24 @@ def same(want, got):
 
 
 def restore_steps(values):
-    """The commands that put `values` back, in a safe order: the generator's output off, the settings, the run state,
-    the output as it was. Each with the query whose answer it restores (None for an output that goes on again)."""
+    """The commands that put `values` back, in a safe order: the generator's output off, the settings, the run state.
+    Each with the query whose answer it restores (None for the output off when it was on). The output goes on again
+    only in `restore`, once the generator reads back as it was."""
     steps = []
-    on = values.get(GEN_OUTPUT) not in (None, "0")
     if GEN_OUTPUT in values:
-        steps.append((None if on else GEN_OUTPUT, GEN_OFF))
-    steps += [(query, setter.format(values[query])) for query, setter in setup_items() if query in values]
+        steps.append((None if was_on(values) else GEN_OUTPUT, GEN_OFF))
+    steps += [(query, setter.format(values[query])) for query, setter in setup_items()
+              if query in values and not (query == MOD_TYPE and values[query].upper() == "NONE")]
     if RUN_STATE in values:
         single = values.get(":TRIG:SWE?", "").upper().startswith("SING")
         stopped = values[RUN_STATE].upper() == "STOP"
         steps.append((RUN_STATE, ":STOP" if stopped else ":SING" if single else ":RUN"))
-    if on:
-        steps.append((GEN_OUTPUT, ":SOUR:OUTP ON"))
     return steps
+
+
+def was_on(values):
+    """The generator's output was on before the run."""
+    return values.get(GEN_OUTPUT) not in (None, "0")
 
 
 def setting(query):
@@ -338,47 +358,133 @@ def restored(query, want, got, single):
     return single or got.upper() != "STOP"
 
 
-def restore(link, values):
+class Shield:
+    """Holds Ctrl-C back from its start until `release`: the restore's first step, the generator's output off and its
+    read-back, runs to its end, so a second Ctrl-C cannot leave the run's waveform on the output. Main thread only."""
+
+    def __init__(self):
+        self.deferred, self.active = False, True
+        self.previous = signal.signal(signal.SIGINT, self.defer)
+
+    def defer(self, signum, frame):
+        self.deferred = True
+
+    def close(self):
+        """Ctrl-C works again."""
+        if self.active:
+            signal.signal(signal.SIGINT, self.previous)
+            self.active = False
+
+    def release(self):
+        """Ctrl-C works again; one that came meanwhile comes out now."""
+        if self.active:
+            self.close()
+            if self.deferred:
+                raise KeyboardInterrupt
+
+
+def restore_anew(link, o, values):
+    """`restore` on a new connection: after a reply timeout the old socket's file refuses every read, and a Ctrl-C
+    during a query leaves its late reply there, which the restore would read as the answer to its own query. What
+    could not be restored, as `restore` gives it; one line when no new connection could be made."""
+    shield = Shield()
+    try:
+        try:
+            link.close()
+        except OSError:
+            pass
+        try:
+            fresh = Link(o.host, o.port, timeout=30)
+        except LinkError as error:
+            return [f"restore not started, no new connection: {error}; nothing was set again, the generator's output "
+                    "may still be on"]
+        try:
+            return restore(fresh, values, shield)
+        finally:
+            fresh.close()
+    finally:
+        shield.close()
+
+
+def restore(link, values, shield=None):
     """Sets the values of `snapshot` again (`restore_steps`), then reads every one back. What could not be restored, one
     line each: a command the scope refused, an answer read back that differs, and, when the link dropped or Ctrl-C
     stopped the restore, every setting not confirmed by then. Empty when the setup is back in full. The generator is
-    set only once its output reads back off: otherwise its function, frequency, amplitude and offset stay as the run
-    left them, its output is not switched on again, and they are named as not restored."""
-    missing, settled = [], set()
+    set only once its output reads back off: otherwise its settings stay as the run left them, and they are named as
+    not restored. An output that was on goes on again last, and only when every setting of the generator was taken
+    and reads back as it was; else it stays off and is named as not restored."""
+    missing, settled, failed = [], set(), set()
     steps = restore_steps(values)
+    on = was_on(values)
+    # every query the restore confirms, in the order of its steps; the output last when it goes on again
+    queries = list(dict.fromkeys([q for q, _ in steps if q] + ([GEN_OUTPUT] if on else [])))
+    generator = [q for q, _ in setup_items() if q.startswith(":SOUR:")]
     single = values.get(":TRIG:SWE?", "").upper().startswith("SING")
     held = False
     try:
+        if GEN_OUTPUT in values:
+            # the first command on the connection, before the run's errors are read away: the output off, then the
+            # errors (the last one, when there are any, may be its refusal) and its answer
+            query, command = steps.pop(0)
+            link.send(command)
+            errors = drain_errors(link)
+            got = ask(link, GEN_OUTPUT)
+            if got is None or not same("0", got):
+                # the output may be on: a new waveform would reach whatever it is wired to
+                held = True
+                if errors:
+                    settled.add(query)
+                    missing.append(f"{command}: refused: {errors[-1]}")
+                else:
+                    missing.append(f"{setting(GEN_OUTPUT)}: wanted '0' before the generator is set, reads {got!r}")
+                left = [q for q in queries if q.startswith(":SOUR:") and q not in settled]
+                settled.update(left)
+                missing.append("generator not set, its output not confirmed off; not restored: "
+                               + ", ".join(setting(q) for q in left))
+            elif query == GEN_OUTPUT:
+                settled.add(query)
+        # the output is off, or the generator held back: a Ctrl-C may stop the rest
+        if shield:
+            shield.release()
         drain_errors(link)
         for query, command in steps:
             if held and query and query.startswith(":SOUR:"):
                 continue
             link.send(command)
             error = link.query(":SYST:ERR?")
-            refused = not error.startswith("0,")
-            if refused:
+            if not error.startswith("0,"):
                 settled.add(query)
+                failed.add(query)
                 missing.append(f"{command}: refused: {error}")
-            if command == GEN_OFF:
-                got = None if refused else ask(link, GEN_OUTPUT)
-                if got is None or not same("0", got):
-                    # the output may be on: a new waveform would reach whatever it is wired to
-                    held = True
-                    if not refused:
-                        missing.append(f"{setting(GEN_OUTPUT)}: wanted '0' before the generator is set, reads {got!r}")
-                    left = [q for q, _ in steps if q and q.startswith(":SOUR:") and q not in settled]
-                    settled.update(left)
-                    missing.append("generator not set, its output not confirmed off; not restored: "
-                                   + ", ".join(setting(q) for q in dict.fromkeys(left)))
         link.query("*OPC?")
-        for query in dict.fromkeys(q for q, _ in steps if q and q not in settled):
+        # an output that was on is confirmed below, after the generator
+        for query in [q for q in queries if q not in settled and not (on and q == GEN_OUTPUT)]:
             got = ask(link, query)
             settled.add(query)
             if got is None or not restored(query, values[query], got, single):
+                failed.add(query)
                 missing.append(f"{setting(query)}: wanted {values[query]!r}, reads {got!r}")
+        if on and GEN_OUTPUT not in settled:
+            wrong = [q for q in generator if q not in values or q in failed]
+            if wrong:
+                # the run's waveform, or a part of it, would reach whatever the output is wired to
+                settled.add(GEN_OUTPUT)
+                missing.append(f"{setting(GEN_OUTPUT)}: left off, the generator does not read back as it was: "
+                               + ", ".join(setting(q) for q in wrong))
+            else:
+                link.send(GEN_ON)
+                error = link.query(":SYST:ERR?")
+                if not error.startswith("0,"):
+                    settled.add(GEN_OUTPUT)
+                    missing.append(f"{GEN_ON}: refused: {error}")
+                else:
+                    got = ask(link, GEN_OUTPUT)
+                    settled.add(GEN_OUTPUT)
+                    if got is None or not same(values[GEN_OUTPUT], got):
+                        missing.append(f"{setting(GEN_OUTPUT)}: wanted {values[GEN_OUTPUT]!r}, reads {got!r}")
     except (LinkError, KeyboardInterrupt) as error:
         reason = "interrupted" if isinstance(error, KeyboardInterrupt) else f"link lost: {error}"
-        left = [setting(q) for q in dict.fromkeys(q for q, _ in steps if q and q not in settled)]
+        left = [setting(q) for q in queries if q not in settled]
         missing.append(f"restore stopped ({reason}); not confirmed: {', '.join(left)}")
     return missing
 
@@ -423,7 +529,7 @@ def bench(o):
     except BaseException as error:  # Ctrl-C and any other end of the run: the setup goes back first
         pending = error
     # before the snapshot nothing was changed, so there is nothing to restore
-    missing = restore(link, values) if values is not None else []
+    missing = restore_anew(link, o, values) if values is not None else []
     if isinstance(pending, KeyboardInterrupt):
         result.update(valid=False, failure={"stage": "interrupted", "message": "interrupted (Ctrl-C)"})
     elif pending is not None:
@@ -558,8 +664,9 @@ def main(argv=None):
             run = json.loads(Path(o.check).read_text()) if o.check else bench(o)
         except RestoreIncomplete as error:
             cause = error.__cause__
-            print(f"device-bench: {'interrupted (Ctrl-C)' if isinstance(cause, KeyboardInterrupt) else cause}",
-                  file=sys.stderr)
+            interrupted = isinstance(cause, KeyboardInterrupt)
+            what = "interrupted (Ctrl-C)" if interrupted else f"{type(cause).__name__}: {cause}"
+            print(f"device-bench: {what}", file=sys.stderr)
             report_not_restored(error.missing)
             return NOT_RESTORED
         except KeyboardInterrupt:

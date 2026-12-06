@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """device-bench.py without a scope: the timing and trigger checks, output, and comparisons against a baseline."""
 from contextlib import redirect_stderr, redirect_stdout
+import copy
 import importlib.util
 from io import StringIO
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,11 +42,15 @@ DEFAULTS = {":CHAN1:VERN?": "0", ":TIM:VERN?": "0", ":TIM:SCAL?": "1e-06", ":TIM
             ":SYST:GET? meas": "", ":SYST:GET? meas2": "", ":SYST:GET? cat": "", ":SOUR:FUNC?": "SIN",
             ":SOUR:FREQ?": "1000", ":SOUR:VOLT?": "1", ":SOUR:VOLT:OFFS?": "0", ":SOUR:OUTP?": "0",
             ":TRIG:STAT?": "AUTO", ":TIM:HREF:MODE?": "CENT", ":TIM:ROLL?": "1", ":TRIG:COUP?": "DC",
-            ":TRIG:HOLD?": "0", ":TRIG:NREJ?": "0"}
+            ":TRIG:HOLD?": "0", ":TRIG:NREJ?": "0", ":CHAN1:EXP?": "CENT", ":TIM:XY:Z?": "NONE", ":ACQ:COR?": "MATC",
+            ":DISP:TYPE?": "DOTS", ":DISP:WBR?": "60", ":DISP:GRID?": "FULL", ":DISP:GBR?": "100", ":DISP:RUL?": "1",
+            ":DISP:COL?": "0", ":SOUR:FUNC:SQU:DUTY?": "50", ":SOUR:FUNC:RAMP:SYMM?": "50", ":SOUR:MOD:AM:DEPT?": "100",
+            ":SOUR:MOD:FM:DEV?": "100", ":SOUR:MOD:PM:DEV?": "90", ":SOUR:MOD:AM:INT:FREQ?": "100",
+            ":SOUR:MOD:AM:INT:FUNC?": "SIN", ":SOUR:MOD:TYP?": "NONE", ":SOUR:MOD?": "0"}
 for _c in range(1, 5):
     DEFAULTS.update({f":CHAN{_c}:DISP?": "1" if _c == 1 else "0", f":CHAN{_c}:PROB?": "1", f":CHAN{_c}:COUP?": "DC",
                      f":CHAN{_c}:BWL?": "OFF", f":CHAN{_c}:INV?": "0", f":CHAN{_c}:SCAL?": "1",
-                     f":CHAN{_c}:OFFS?": "0"})
+                     f":CHAN{_c}:OFFS?": "0", f":CHAN{_c}:UNIT?": "VOLT", f":CHAN{_c}:BIAS?": "0"})
 # a user's setup before the run: a value of each kind differs from DEFAULTS, the generator's output off
 USER = dict(DEFAULTS, **{
     ":CHAN1:VERN?": "1", ":CHAN1:PROB?": "10", ":CHAN1:COUP?": "AC", ":CHAN1:BWL?": "20M", ":CHAN1:SCAL?": "0.5",
@@ -56,8 +62,15 @@ USER = dict(DEFAULTS, **{
     ":SYST:GET? mdepth": "3", ":SYST:GET? meas": "Pk2Pk:CH1", ":SYST:GET? meas2": "0:CH1:CH2",
     ":SYST:GET? cat": "", ":SOUR:FUNC?": "RAMP", ":SOUR:FREQ?": "2500", ":SOUR:VOLT?": "0.8",
     ":SOUR:VOLT:OFFS?": "0.1", ":TRIG:STAT?": "STOP", ":CHAN3:INV?": "1", ":TIM:HREF:MODE?": "TRIG",
-    ":TIM:ROLL?": "0", ":TRIG:COUP?": "LFR", ":TRIG:HOLD?": "1e-06", ":TRIG:NREJ?": "1"})
+    ":TIM:ROLL?": "0", ":TRIG:COUP?": "LFR", ":TRIG:HOLD?": "1e-06", ":TRIG:NREJ?": "1", ":CHAN1:EXP?": "GND",
+    ":TIM:XY:Z?": "CHAN3", ":ACQ:COR?": "RAW", ":DISP:TYPE?": "VECT", ":DISP:WBR?": "80", ":DISP:GRID?": "HALF",
+    ":DISP:GBR?": "50", ":DISP:RUL?": "0", ":DISP:COL?": "1", ":CHAN1:UNIT?": "AMP", ":CHAN2:BIAS?": "0.01",
+    ":SOUR:FUNC:SQU:DUTY?": "30", ":SOUR:FUNC:RAMP:SYMM?": "20", ":SOUR:MOD:AM:DEPT?": "80", ":SOUR:MOD:FM:DEV?": "50",
+    ":SOUR:MOD:PM:DEV?": "45", ":SOUR:MOD:AM:INT:FREQ?": "10", ":SOUR:MOD:AM:INT:FUNC?": "TRI", ":SOUR:MOD:TYP?": "FM",
+    ":SOUR:MOD?": "1"})
 ON_OFF = {"ON": "1", "OFF": "0"}
+# in `states`: the answer is sent, but Ctrl-C stops the query before it is read, so it stays on the connection
+LATE = object()
 
 
 class BenchLink:
@@ -65,26 +78,50 @@ class BenchLink:
     answers, `*RST` puts DEFAULTS back, a refused command or query leaves its error in the queue (and a query no
     answer); a header in `absent` (a channel or generator the model lacks) is refused with its error, query or not.
     The counters of the OOS state line come from `states`; `sweeps` answer `:TRIG:SWE?` between the first `*RST` and
-    the restore's `:SOUR:OUTP OFF`, the part the bench measures. Once `dead`, every call fails."""
+    the restore's `:SOUR:OUTP OFF`, the part the bench measures. `connect` is the bench's `Link`: a new connection
+    to the same scope (its settings, error queue and log of commands), with replies of its own; with `connections`
+    set it fails once that many were made. A connection is `dead` once closed or once `drop` was sent on it (the
+    first time), as a socket after a lost link or a reply timeout: every call on it fails. A command in `interrupt`
+    (once) brings a Ctrl-C (SIGINT) before the scope takes it."""
 
-    def __init__(self, states, sweeps=(), errors=None, setup=None, refuse=(), absent=(), drop=None):
+    def __init__(self, states, sweeps=(), errors=None, setup=None, refuse=(), absent=(), drop=None, interrupt=(),
+                 connections=None):
         self.states = iter(states)
         self.sweeps = iter(sweeps)
         self.errors = errors or {}
         self.state = dict(USER if setup is None else setup)
         self.initial = dict(self.state)
-        self.refuse, self.absent, self.drop = set(refuse), set(absent), drop
+        self.refuse, self.absent = set(refuse), set(absent)
         self.setters = [(setter.split("{}")[0], query) for query, setter in bench.setup_items()]
+        self.interrupt, self.drops, self.connections, self.connected = set(interrupt), [drop], connections, 0
+        # where each connection's commands start in `commands`
+        self.starts = []
         self.commands, self.out, self.queue = [], [], []
         self.measuring = self.dead = False
+
+    def connect(self, *args, **kwargs):
+        if self.connections is not None and self.connected >= self.connections:
+            raise bench.LinkError("no SCPI on scope:5555: [Errno 61] Connection refused")
+        self.connected += 1
+        self.starts.append(len(self.commands))
+        connection = copy.copy(self)
+        connection.out, connection.dead = [], False
+        return connection
+
+    def close(self):
+        self.dead = True
 
     def send(self, command):
         self.commands.append(command)
         if self.dead:
             raise bench.LinkError("connection closed")
-        if command == self.drop:
+        if command in self.drops:
+            self.drops.remove(command)
             self.dead = True
             raise bench.LinkError("connection closed")
+        if command in self.interrupt:
+            self.interrupt.discard(command)
+            signal.raise_signal(signal.SIGINT)
         if command in self.errors:
             raise self.errors[command]
         if command.startswith(tuple(self.absent)):
@@ -134,6 +171,9 @@ class BenchLink:
             counts = next(self.states)
             if isinstance(counts, BaseException):
                 raise counts
+            if counts is LATE:
+                self.out.append(STATE)
+                raise KeyboardInterrupt
             counters = "" if counts is None else f"acquired {counts[0]}"
             if counts is not None and counts[1] is not None:
                 counters += f" used {counts[1]} dropped 0"
@@ -184,7 +224,7 @@ class Bench(unittest.TestCase):
         stdout, stderr = StringIO(), StringIO()
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "run.json")
-            with patch.object(bench, "Link", return_value=link), patch.multiple(
+            with patch.object(bench, "Link", side_effect=link.connect), patch.multiple(
                 bench.time, sleep=clock.sleep, monotonic=clock.read, time=clock.read, perf_counter=clock.read,
             ), redirect_stdout(stdout), redirect_stderr(stderr):
                 try:
@@ -212,6 +252,7 @@ class Bench(unittest.TestCase):
         """The run changed the setup, and the restore put the snapshot back: the generator's output off first."""
         self.assertIn("*RST", commands, "the run changes the setup")
         self.assertNotIn("*RST", restore_part(commands), "the restore sets the snapshot, it does not reset")
+        self.assertEqual(commands[self.link.starts[-1]], bench.GEN_OFF, "the restore's connection starts with it")
         self.assertEqual(self.link.state, self.link.initial)
 
     def assert_trigger_failure(self, states, reason, *options, sweeps=(), runs=1, view="1ch-1us"):
@@ -339,6 +380,12 @@ class Bench(unittest.TestCase):
         self.assertLess(restore.index(":CHAN1:SCAL 0.5"), restore.index(":CHAN1:OFFS 0.2"))
         self.assertLess(restore.index(":TIM:SCAL 0.001"), restore.index(":TIM:DEL:SCAL 1e-05"))
         self.assertLess(restore.index(":TRIG:EDGE:SOUR CHAN2"), restore.index(":TRIG:EDGE:LEV 0.3"))
+        # `*RST` puts the expansion reference back to the centre; the user's ground comes back before any scale moves
+        self.assertEqual(DEFAULTS[":CHAN1:EXP?"], "CENT")
+        vertical = [i for i, c in enumerate(restore)
+                    if c.startswith(":CHAN") and c.split()[0].endswith((":SCAL", ":OFFS"))]
+        self.assertEqual(len(vertical), 8)
+        self.assertLess(restore.index(":CHAN1:EXP GND"), min(vertical), "the expansion reference before the scales")
 
     def test_a_partial_setup_failure_restores_the_snapshot(self):
         refused = bench.LinkError("no reply to the time base")
@@ -375,12 +422,15 @@ class Bench(unittest.TestCase):
         restore = settings(restore_part(commands))
         self.assertEqual((restore[0], restore[-1]), (":SOUR:OUTP OFF", ":SOUR:OUTP ON"))
         generator = [c for c in restore if c.startswith(":SOUR:")]
-        self.assertEqual(generator, [":SOUR:OUTP OFF", ":SOUR:FUNC RAMP", ":SOUR:FREQ 2500", ":SOUR:VOLT 0.8",
-                                     ":SOUR:VOLT:OFFS 0.1", ":SOUR:OUTP ON"], "set with its output off")
+        self.assertEqual(generator, [":SOUR:OUTP OFF", ":SOUR:FUNC RAMP", ":SOUR:FUNC:SQU:DUTY 30",
+                                     ":SOUR:FUNC:RAMP:SYMM 20", ":SOUR:FREQ 2500", ":SOUR:VOLT 0.8",
+                                     ":SOUR:VOLT:OFFS 0.1", ":SOUR:MOD:AM:DEPT 80", ":SOUR:MOD:FM:DEV 50",
+                                     ":SOUR:MOD:PM:DEV 45", ":SOUR:MOD:AM:INT:FREQ 10", ":SOUR:MOD:AM:INT:FUNC TRI",
+                                     ":SOUR:MOD:TYP FM", ":SOUR:MOD 1", ":SOUR:OUTP ON"], "set with its output off")
         self.assertEqual(restore[-2], ":RUN")
 
     def test_an_output_not_confirmed_off_leaves_the_generator_alone(self):
-        generator = (":SOUR:FUNC", ":SOUR:FREQ", ":SOUR:VOLT", ":SOUR:VOLT:OFFS")
+        generator = tuple(bench.setting(q) for q, _ in bench.setup_items() if q.startswith(":SOUR:"))
         for was in ("1", "0"):
             for how in ("refused", "ignored"):
                 with self.subTest(output=was, off=how):
@@ -407,6 +457,77 @@ class Bench(unittest.TestCase):
                     left = ", ".join(output + generator + ((":SOUR:OUTP",) if was == "1" else ()))
                     self.assertEqual(result["not_restored"],
                                      [first, f"generator not set, its output not confirmed off; not restored: {left}"])
+
+    def test_a_modulation_that_was_off_is_switched_off_without_a_type(self):
+        setup = dict(USER, **{":SOUR:OUTP?": "1", ":SOUR:MOD:TYP?": "NONE", ":SOUR:MOD?": "0"})
+        link = BenchLink([(40, 35)] * 4, setup=setup)
+        status, result, _, _, commands = self.fixture([], link=link)
+        self.assertEqual(status, 0)
+        self.assertNotIn("not_restored", result)
+        restore = settings(restore_part(commands))
+        self.assertNotIn(":SOUR:MOD:TYP NONE", restore, "the setter does not take NONE")
+        self.assertEqual(restore[-3:], [":SOUR:MOD 0", ":STOP", ":SOUR:OUTP ON"])
+
+    def test_an_output_that_was_on_stays_off_when_the_generator_is_not_back(self):
+        setup = dict(USER, **{":SOUR:OUTP?": "1"})
+        cases = [("refused", ":SOUR:FREQ 2500", None, ':SOUR:FREQ 2500: refused: -224,"Illegal parameter value"'),
+                 ("differs", ":SOUR:FREQ 2500", ":SOUR:FREQ 2000", ":SOUR:FREQ: wanted '2500', reads '2000'"),
+                 ("clamped", ":SOUR:VOLT 0.8", ":SOUR:VOLT 0.5", ":SOUR:VOLT: wanted '0.8', reads '0.5'")]
+        for how, command, taken, first in cases:
+            with self.subTest(how=how):
+                link = BenchLink([(40, 35)] * 4, setup=setup, refuse=() if taken else (command,))
+                if taken:
+                    apply = link.apply
+                    link.apply = lambda c, apply=apply, command=command, taken=taken: apply(
+                        taken if c == command else c)
+                status, result, _, diagnostic, commands = self.fixture([], link=link)
+                self.assertEqual(status, bench.NOT_RESTORED)
+                self.assertNotIn(":SOUR:OUTP ON", settings(restore_part(commands)),
+                                 "the output is not switched on with a setting of the run's waveform")
+                self.assertEqual(link.state[":SOUR:OUTP?"], "0", "the output stays off")
+                name = command.split()[0]
+                line = f":SOUR:OUTP: left off, the generator does not read back as it was: {name}"
+                self.assertEqual(result["not_restored"], [first, line])
+                self.assertIn(f"device-bench: not restored: {line}", diagnostic)
+                left = (name + "?", ":SOUR:OUTP?")
+                self.assertEqual({q: v for q, v in link.state.items() if q not in left},
+                                 {q: v for q, v in link.initial.items() if q not in left},
+                                 "the rest of the setup, the other generator settings with it, is restored")
+
+    def test_a_reply_timeout_mid_run_restores_on_a_new_connection(self):
+        # the old socket refuses every read after the timeout: only a new connection can switch the output off
+        link = BenchLink([(40, 35), (41, 36)], drop=":SYST:STAT?")
+        status, result, _, diagnostic, commands = self.fixture([], "--triggered", link=link)
+        self.assertEqual(status, 1)
+        self.assertEqual(link.connected, 2)
+        self.assertNotIn("not_restored", result)
+        self.assertEqual(restore_part(commands)[0], bench.GEN_OFF)
+        self.assert_cleanup(commands)
+
+    def test_a_late_reply_after_ctrl_c_is_not_read_by_the_restore(self):
+        status, result, _, diagnostic, commands = self.fixture([], link=BenchLink([(40, 35), LATE]))
+        self.assertEqual(status, bench.INTERRUPTED)
+        self.assertNotIn("not_restored", result)
+        self.assert_cleanup(commands)
+
+    def test_a_second_ctrl_c_waits_until_the_output_is_off(self):
+        link = BenchLink([(40, 35), KeyboardInterrupt()], interrupt=(bench.GEN_OFF,))
+        status, result, _, diagnostic, _ = self.fixture([], link=link)
+        self.assertEqual(status, bench.NOT_RESTORED, "the second Ctrl-C stops the restore once the output is off")
+        self.assertEqual(link.state[":SOUR:OUTP?"], "0", "the run's waveform does not stay on the output")
+        [line] = result["not_restored"]
+        self.assertTrue(line.startswith("restore stopped (interrupted); not confirmed: :CHAN1:VERN, :CHAN1:EXP"))
+        self.assertIn("device-bench: interrupted (Ctrl-C)", diagnostic)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler, "Ctrl-C works again")
+
+    def test_no_new_connection_for_the_restore_ends_with_three(self):
+        link = BenchLink([(40, 35)] * 4, connections=1)
+        status, result, _, diagnostic, _ = self.fixture([], link=link)
+        self.assertEqual(status, bench.NOT_RESTORED)
+        line = ("restore not started, no new connection: no SCPI on scope:5555: [Errno 61] Connection refused; "
+                "nothing was set again, the generator's output may still be on")
+        self.assertEqual(result["not_restored"], [line])
+        self.assertIn(f"device-bench: not restored: {line}", diagnostic)
 
     def test_a_scope_without_generator_or_channels_three_and_four(self):
         link = BenchLink([(40, 35)] * 4, absent=(":SOUR", ":CHAN3", ":CHAN4"))
@@ -448,7 +569,8 @@ class Bench(unittest.TestCase):
         self.assertIn("device-bench: interrupted (Ctrl-C)", diagnostic)
         self.assertEqual(result["failure"]["stage"], "interrupted")
         [line] = result["not_restored"]
-        self.assertTrue(line.startswith("restore stopped (link lost: connection closed); not confirmed: :SOUR:OUTP"))
+        self.assertTrue(line.startswith("restore stopped (link lost: connection closed); not confirmed: :CHAN1:VERN"))
+        self.assertNotIn(":SOUR:OUTP", line, "the output read back off before the link was lost")
         for name in (":CHAN1:SCAL", ":TIM:SCAL", ":TRIG:SWE", ":SYST:GET mdepth", ":TRIG:STAT"):
             self.assertIn(name, line)
 
