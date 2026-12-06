@@ -9,6 +9,8 @@
 mod afg;
 #[cfg(any(target_os = "linux", test))]
 mod batch;
+#[cfg(test)]
+mod cal_tests;
 #[cfg(any(target_os = "linux", test))]
 mod config;
 mod decode;
