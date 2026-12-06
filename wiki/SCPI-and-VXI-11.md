@@ -44,7 +44,7 @@ All of them end in the same SCPI interpreter, so a command behaves the same whic
 
 `<scope>` is the scope's address or its name, e.g. `dho924s-123456.local` ([[Remote Control]] explains the name). Computers that browse for instruments find SCPI as `_scpi-raw._tcp` and VXI-11 as `_vxi-11._tcp`.
 
-**Switching them off:** System > Network > Remote services has a switch for SCPI and one for VXI-11 (and for the web remote, which carries MCP), and MCP itself is Full, Read only (queries only) or Off. A switched-off service closes its port at once.
+**Switching them off:** System > Network > Remote services has a switch for SCPI and one for VXI-11 (and for the web remote, which carries MCP); a switched-off service closes its port at once. MCP itself is Full, Read only (queries and the screenshot) or Off; Off closes no port, the web remote stays and `/mcp` answers every request with an error.
 
 **Who may connect:** the key `net.allow` in `/oos/system.conf` (address prefixes such as `192.168.1.0/24`) lets SCPI and VXI-11 accept only those computers; others are disconnected. Without a list the scope's firewall lets in this network only (the networks the scope is on and link-local; [[Remote Control]] has how to open it wider). Loopback always works. Details: [docs/network.md, section 6](https://github.com/dekajoule/oos/blob/main/docs/network.md#6-firewall-remote-access-and-the-mac-address).
 

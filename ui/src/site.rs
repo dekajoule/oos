@@ -158,7 +158,8 @@ const MCP_SCPI_QUERIES: &str = "Run one SCPI program message of queries on the o
 
 /// While MCP is read only: whether a program message of the tool `scpi` only reads, each of its commands a query
 /// (its header ends in `?`). A line break, which could start a command of its own, is refused, and so is an empty
-/// message.
+/// message. The rule is lexical and holds because no query of the interpreter changes the scope: a query that ever
+/// gets a side effect has to be refused here as well.
 fn mcp_reads_only(message: &str) -> bool {
     !message.contains(['\n', '\r'])
         && message.split(';').all(|c| c.split_whitespace().next().is_some_and(|h| h.ends_with('?')))

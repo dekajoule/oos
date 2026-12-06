@@ -904,7 +904,7 @@ fn mcp_session() {
 }
 
 // Break it catches: a setter run while MCP is read only, also one hidden after a `;` or a line break; queries and the
-// screenshot refused while it is read only; MCP that answers while it is off
+// screenshot no longer answered while it is read only; MCP that answers while it is off
 #[test]
 fn mcp_read_only_and_off() {
     use crate::json::{parse, J};
