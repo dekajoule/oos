@@ -74,6 +74,9 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     let var = get("--var").map_or(Ok(2), |v| v.parse::<usize>()).map_err(|e| e.to_string())?.min(3);
     let limit = get("--limit").map_or(Ok(usize::MAX), |v| v.parse::<usize>()).map_err(|e| e.to_string())?;
     let rigol = cal_dir();
+    // the selection the tables come from: a publication refuses to replace another one made meanwhile
+    #[cfg(target_os = "linux")]
+    let selected = oos_hal::dho::calfile::selection(oos_hal::dho::calfile::OOS_CAL_DIR).selected;
     let cal = afe::Cal::load(&rigol).map_err(|e| format!("{}: {}", rigol, e))?;
     let block = cal.block(var, ch);
     let entries = sc::entries_of(&block);
@@ -116,6 +119,7 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
             ch,
             var,
             rigol: &rigol,
+            selected,
             cal: &cal,
             block: &block,
             entries: &entries,
@@ -159,6 +163,7 @@ struct Job<'a> {
     ch: usize,
     var: usize,
     rigol: &'a str,
+    selected: oos_hal::dho::calfile::Selected,
     cal: &'a afe::Cal,
     block: &'a Vec<afe::Rec>,
     entries: &'a [oos_hal::dho::selfcal::Entry],
@@ -227,7 +232,13 @@ fn selfcal_adc(
             row(base, &|n| CalAdc::off_at(ch, n))
         );
         if has("--save") {
-            let p = calfile::publish(calfile::OOS_CAL_DIR, x.rigol, &[("cal_adc.hex", new.payload())], calfile::now())
+            let p = calfile::publish(
+                calfile::OOS_CAL_DIR,
+                x.rigol,
+                &[("cal_adc.hex", new.payload())],
+                calfile::now(),
+                x.selected,
+            )
                 .map_err(|e| e.to_string())?;
             println!("  published {}", p);
         }
@@ -263,7 +274,7 @@ fn selfcal_all(
         })?;
         println!("  {} configurations, largest change {:.2} %", r.measured, r.worst * 100.0);
         if has("--save") {
-            println!("  published {}", sc::save(&r, rigol)?);
+            println!("  published {}", sc::save(&r, rigol, x.selected)?);
         }
         Ok(())
     })
@@ -298,7 +309,7 @@ fn selfcal_zero(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::Insta
         let (b, from) =
             calfile::current("cal_afe_zero.hex", calfile::OOS_CAL_DIR, rigol).ok_or("no cal_afe_zero.hex")?;
         let p = sc::zero_payload(calfile::parse(&b).map_err(|e| format!("{:?}", e))?, ch, &z);
-        let set = calfile::publish(calfile::OOS_CAL_DIR, rigol, &[("cal_afe_zero.hex", &p)], calfile::now())
+        let set = calfile::publish(calfile::OOS_CAL_DIR, rigol, &[("cal_afe_zero.hex", &p)], calfile::now(), x.selected)
             .map_err(|e| e.to_string())?;
         println!("  published {} (base: {})", set, from);
     }
@@ -369,7 +380,7 @@ fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::I
         let (b, from) =
             calfile::current("cal_vertical.hex", calfile::OOS_CAL_DIR, rigol).ok_or("no cal_vertical.hex")?;
         let p = sc::vertical_payload(calfile::parse(&b).map_err(|e| format!("{:?}", e))?, &[(var, ch, nb)])?;
-        let set = calfile::publish(calfile::OOS_CAL_DIR, rigol, &[("cal_vertical.hex", &p)], calfile::now())
+        let set = calfile::publish(calfile::OOS_CAL_DIR, rigol, &[("cal_vertical.hex", &p)], calfile::now(), x.selected)
             .map_err(|e| e.to_string())?;
         println!("  published {} block group {} CH{} (base: {})", set, var, ch + 1, from);
     }

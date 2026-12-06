@@ -552,7 +552,7 @@ impl<P: port::Port> Loop<P> {
                     adc_new: None,
                 };
                 let adc_base = if adc_cores { self.cal_adc.as_ref() } else { None };
-                self_cal(&mut unit, c, adc_base, (chans, zero), &self.cal_dir, &self.out)
+                self_cal(&mut unit, c, adc_base, (chans, zero), (&self.cal_dir, before), &self.out)
             }
             _ => Err("self-cal needs the AFE bus (--afe) and the calibration files".into()),
         };
@@ -843,15 +843,15 @@ fn cut_wait(
 }
 
 /// Self-calibration (selfcal.rs) on `unit` with the tables `c`, the ADC cores first from `adc_base` when given, for
-/// the channels and the AFE zero of `req`; the result published as a new set in /oos/cal (`calfile::publish`). The
-/// progress goes to `out`; the line for the status when it is done.
+/// the channels and the AFE zero of `req`; the result published as a new set in /oos/cal (`calfile::publish`, based
+/// on the selection the tables were read from). The progress goes to `out`; the line for the status when it is done.
 #[cfg(any(target_os = "linux", test))]
 fn self_cal(
     unit: &mut dyn oos_hal::dho::selfcal::CalHw,
     c: &afe::Cal,
     adc_base: Option<&oos_hal::dho::adc::CalAdc>,
     req: (&[usize], bool),
-    cal_dir: &str,
+    (cal_dir, based_on): (&str, oos_hal::dho::calfile::Selected),
     out: &HwShared,
 ) -> Result<String, String> {
     let (chans, zero) = req;
@@ -860,7 +860,7 @@ fn self_cal(
         lock(&prog_out).cal_progress = Some((d, t, s.to_string()));
     });
     match r {
-        Ok(r) => oos_hal::dho::selfcal::save(&r, cal_dir).map(|set| {
+        Ok(r) => oos_hal::dho::selfcal::save(&r, cal_dir, based_on).map(|set| {
             format!("{} configurations, largest change {:.2} %, saved {}", r.measured, r.worst * 100.0, set)
         }),
         Err(e) => Err(e),

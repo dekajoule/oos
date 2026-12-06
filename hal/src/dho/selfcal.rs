@@ -148,12 +148,22 @@ pub fn run_all_with(
 
 /// Publishes the results as OOS's new calibration set (`calfile::publish`, self-cal.md 7.3). The tables are edited
 /// on the copies in use (the selected set, else the flat or the factory file) for the rows and channels not
-/// calibrated; the files the run did not make complete the set unchanged.
-pub fn save(r: &Results, rigol_dir: &str) -> Result<crate::dho::calfile::Published, String> {
-    save_in(r, crate::dho::calfile::OOS_CAL_DIR, rigol_dir)
+/// calibrated; the files the run did not make complete the set unchanged. `based_on`: the selection the run's tables
+/// were read from (`calfile::publish`).
+pub fn save(
+    r: &Results,
+    rigol_dir: &str,
+    based_on: crate::dho::calfile::Selected,
+) -> Result<crate::dho::calfile::Published, String> {
+    save_in(r, crate::dho::calfile::OOS_CAL_DIR, rigol_dir, based_on)
 }
 
-fn save_in(r: &Results, oos_dir: &str, rigol_dir: &str) -> Result<crate::dho::calfile::Published, String> {
+fn save_in(
+    r: &Results,
+    oos_dir: &str,
+    rigol_dir: &str,
+    based_on: crate::dho::calfile::Selected,
+) -> Result<crate::dho::calfile::Published, String> {
     use crate::dho::calfile;
     let own = calfile::own_dir(oos_dir);
     let base = |n: &str| -> Result<Vec<u8>, String> {
@@ -177,7 +187,7 @@ fn save_in(r: &Results, oos_dir: &str, rigol_dir: &str) -> Result<crate::dho::ca
         files.push(("cal_afe_zero.hex", p));
     }
     let payloads: Vec<_> = files.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
-    calfile::publish(oos_dir, rigol_dir, &payloads, stamp).map_err(|e| e.to_string())
+    calfile::publish(oos_dir, rigol_dir, &payloads, stamp, based_on).map_err(|e| e.to_string())
 }
 
 // ---- ADC core gain & offset (self-cal.md 14) -------------------------------------------------------------------
@@ -935,7 +945,7 @@ mod tests {
             ..Results::default()
         };
         let path = dir.0.to_str().unwrap();
-        let err = save_in(&results, path, path).unwrap_err();
+        let err = save_in(&results, path, path, calfile::Selected::Legacy).unwrap_err();
         assert_eq!(err, "cal_vertical.hex: group 0, CH2: expected 801 records, got 800");
         assert!(before == snapshot(), "a calibration file or sidecar changed");
     }
@@ -962,7 +972,7 @@ mod tests {
             r.zero += 3;
         }
         let results = Results { zero: vec![(3, [7; 20])], blocks: vec![(1, 2, block.clone())], ..Results::default() };
-        let p = save_in(&results, o, f).unwrap();
+        let p = save_in(&results, o, f, calfile::Selected::Legacy).unwrap();
         assert_eq!((p.set, p.new.clone()), (1, vec!["cal_afe_zero.hex", "cal_vertical.hex"]));
         assert_eq!(p.kept, vec![("cal_adc.hex", f.to_string())]);
         assert_eq!(calfile::selection(o).selected, calfile::Selected::Set(1));
