@@ -128,6 +128,24 @@ It writes `/oos/mho-report-<date>.txt` (and a copy on a USB stick in the front p
 analyser, roll, depth, peak detect and 50 ohm. Lines with a MAC address, a network address or the word "serial" are
 left out, so the file can be attached to the GitHub issue as it is: `scp root@<scope>:/oos/mho-report-*.txt .`.
 
+## Testing a build
+
+From mho-dev-71 on, one command on a computer tests a build in about 25 minutes, with generator 1 on CH1 through a
+BNC cable (or `--source comp`: a probe on the probe compensation output):
+
+```sh
+python3 mho-test.py <scope>
+```
+
+It starts the acquisition four times, with and without the ADCs' alignment measured in turns, and each time steps
+through eight time bases from 5 ns to 10 ms/div and through two, then four channels at 1 us/div. For each step it
+counts from the screen's log the frames on the wrong slope's edge and the frames dropped, reads the frequency, top,
+base and the extremes over SCPI, and judges the step: a spike beyond the square's levels, a wrong frequency (from
+1 ms/div), a frame on the wrong slope. The folder `mho-test-<date>` gets `summary.txt` (one row per step, the starts
+without a fault counted at the end), `raw.txt` and the scope's report; attach the summary and the report to the
+GitHub issue. `--no-restart` tests the running acquisition once, `--starts N` sets the starts of each kind. It uses
+ssh as root and SCPI (port 5555), and leaves the scope in the default: the alignment measured, the generator off.
+
 ## Working on the MHO900
 
 The MHO900 is not part of main and not part of the release builds yet: its code lives on the branch `oos-mho`, which
