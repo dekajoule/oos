@@ -399,7 +399,7 @@ fn c2h() -> Result<std::fs::File, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::bringup::{xdma_params, xdma_params_or_default};
+    use super::bringup::{kexec_start, xdma_params, xdma_params_for_start, xdma_params_or_default};
     use super::tool::{pll_dry, slot_lines, status_lines};
     use super::*;
 
@@ -484,6 +484,31 @@ mod tests {
             assert_eq!(xdma_params_or_default(Some(bad)), "poll_mode=1 c2h_timeout=1", "{}", bad);
         }
         assert_eq!(xdma_params_or_default(Some("poll_mode=0")), "poll_mode=0 c2h_timeout=1");
+    }
+
+    // Break it catches: a kernel started by kexec that loads xdma with interrupt completion (the MSIs never arrive
+    // there, every C2H read times out), also through the driver's own default when the setting names no poll_mode, or
+    // an ordinary start that loses the setting. The same cases as tools/tests/test_xdma_kexec_guard.py.
+    #[test]
+    fn a_kexec_start_polls_whatever_the_setting() {
+        for c in ["oos.kexec=install", "console=ttyFIQ0 oos.kexec=install,staged root=/dev/ram", "oos.kexec=other"] {
+            assert!(kexec_start(c), "{}", c);
+        }
+        for c in ["", "console=ttyFIQ0 root=/dev/ram", "x.oos.kexec=install", "oos.kexec"] {
+            assert!(!kexec_start(c), "{}", c);
+        }
+        for (setting, ordinary, kexec) in [
+            (None, "poll_mode=1 c2h_timeout=1", "poll_mode=1 c2h_timeout=1"),
+            (Some("poll_mode=0"), "poll_mode=0 c2h_timeout=1", "poll_mode=1 c2h_timeout=1"),
+            (Some("poll_mode=0 interrupt_mode=1"), "poll_mode=0 interrupt_mode=1 c2h_timeout=1", "poll_mode=1 c2h_timeout=1"),
+            (Some("interrupt_mode=2 h2c_timeout=3"), "interrupt_mode=2 h2c_timeout=3 c2h_timeout=1", "poll_mode=1 h2c_timeout=3 c2h_timeout=1"),
+            (Some("c2h_timeout=10"), "c2h_timeout=10", "poll_mode=1 c2h_timeout=10"),
+            (Some("poll_mode=1 c2h_timeout=4"), "poll_mode=1 c2h_timeout=4", "poll_mode=1 c2h_timeout=4"),
+            (Some("poll_mode=7"), "poll_mode=1 c2h_timeout=1", "poll_mode=1 c2h_timeout=1"),
+        ] {
+            assert_eq!(xdma_params_for_start(setting, false), ordinary, "{:?}", setting);
+            assert_eq!(xdma_params_for_start(setting, true), kexec, "{:?}", setting);
+        }
     }
 
     #[test]

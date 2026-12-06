@@ -24,7 +24,11 @@ Later DHO804 measurements (2026-11-30) found acquisition failures after kexec:
 before board teardown, PCIe enumeration failed in 2 of about 8 installs with a custom FPGA image. With teardown,
 10 of 10 installs with that image acquired normally, but 10 of 10 with the stock image had DMA timeouts and no
 records despite a working link. A warm reboot restored acquisition. Stale interrupt mappings are a suspected cause
-of the remaining DMA failure, not a verified diagnosis.
+of the remaining DMA failure, not a verified diagnosis. With MSI completion (`xdma.params = poll_mode=0`) every C2H
+read in a kexec start timed out (a DHO804 in a contributor's fork): the completion interrupts did not arrive, and
+the kept tables are the suspected cause, not a verified one. A kernel started by kexec therefore loads xdma with
+`poll_mode=1` whatever the setting says
+([fpga-boot.md](protocols/fpga-boot.md#dma-completion-polling-msi-never-intx)).
 
 Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/src/bin/oos-update.rs` (command line),
 `ui/src/ui/update.rs` and `ui/remote/src/http.rs` (GUI, web upload), `rootfs/initramfs/etc/rcS` (start count, watcher).
