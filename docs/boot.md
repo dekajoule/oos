@@ -15,6 +15,10 @@ whole removable media and built-in SD readers (Linux device type `SD`, macOS bus
 of 1 to 128 GiB. An internal fixed disk, eMMC, partition or device outside that range is
 refused. Regular image files remain supported. Reader classification is host-tested, not yet verified on hardware.
 
+The installer and boot selector open the target for reading and writing at the start of a card operation with
+`--execute`. They keep that card open for layout checks, backups, writes and readback, including the installer's
+optional fallback copy and boot selection. Dry runs and `switch.py show` open the target read-only.
+
 ## Card layout (Rockchip legacy "parameter" layout)
 
 Partition table: the stock PARM CMDLINE. Offsets there are relative to LBA 0x2000; the table below is absolute. Verified on
@@ -85,8 +89,11 @@ devices, including macOS raw readers.
 
 If `oos-update disarm` is missing or exits non-zero, `oos-oneshot` logs the failure and uses its independent shell
 fallback. It checks the whole card's controller and the stock PARM layout from `/etc/oos-board`, restores `KRNL`
-with whole-sector read-modify-write, syncs and verifies the sector. It refuses unknown selector bytes and leaves
-`misc` alone. Both paths log which ran. Host-tested; these checked write paths are not yet verified on hardware.
+with whole-sector read-modify-write, syncs and reads the sector back. It refuses unknown selector bytes and leaves
+`misc` alone. Both paths log which ran. `oos-oneshot` exits 0 only when `oos-update disarm` succeeded; a selection
+the shell fallback restored or found already `KRNL` exits 2, restored but not verified: BusyBox `sync` reports no
+error, and its readback may come from the page cache. It exits 1 when the selection was not restored. Host-tested;
+these checked write paths are not yet verified on hardware.
 
 ### Ramdisk length must be a multiple of 4
 
@@ -180,6 +187,8 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    before the clock trial and board start-up, waiting for a power cycle. With `update.warm_restart = on` it instead
    closes the data partition and restarts warm (not yet verified on hardware); that warm start is the first trial
    ([updates](update.md)). A failed install also ends rcS before the experimental ADC clock check or board start-up.
+   On an ordinary start with `boot.watchdog = on`, the hardware watchdog and panic restart come next
+   ([below](#watchdog-and-panic-restart)).
    An ordinary start continues with **`oos-fpgad fpga-boot`**: only the
    BOOT command (spidev1.0, slot 0x400000), its uptime to `/tmp/oos-fpga-booted`. The bitstream loads while the rest of
    rcS runs; the fixed 3 s FPGA wait is counted from this command.
@@ -187,8 +196,13 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    switched on (password or key, [network.md](network.md) 7), the network over the rear USB port when switched on
    (`oos-gadget`, [usb-device.md](usb-device.md)), banner, `/oos`, touch and beeper modules.
 4. **oos-ui** with `--hw --afe --start-up /tmp/oos-boot.status`: the start-up screen (`ui/src/ui/startup.rs`; logo or
-   `/oos/splash.ppm`, checklist with times) while its hardware thread waits for the `end` line. No demo signals and
-   no restart of oos-ui.
+   `/oos/splash.ppm`, checklist with times) while its hardware thread waits for the `end` line. No demo signals, and
+   no restart between the start-up screen and the hardware. rcS starts it through `/bin/oos-ui-loop`, which starts
+   oos-ui again 2 s after it exits; after the third abnormal exit since the last run of 600 s it waits 10 s, then
+   30 s, and starts oos-ui with `--safe`, outside an update's trial ([exit ledger](memory.md#exit-ledger)): default
+   settings, and the saved setup set aside when `/oos` is mounted writable, the update state can be read and no trial
+   is pending; otherwise the card's copy stays and that run keeps its setups in RAM only. `touch /tmp/oos-ui.off`
+   before stopping oos-ui keeps it off.
 4c. `oos-update boot` ([update.md](update.md)), early in rcS: finishes a staged kexec install from the rollback
    region or reconciles an interrupted completion before counting a trial; staged candidates are never rollback images.
    Otherwise counts the start of an image on trial; one that already started once
@@ -252,6 +266,115 @@ overrides it for trials.
 
 An update uses a kexec restart only when the running board script advertises safe teardown with
 `has-kexec-quiesce`. Otherwise it installs directly and requires a power-cycle. See [the update procedure](update.md).
+
+### Watchdog and panic restart
+
+Off by default (ADR 0010): `boot.watchdog = on` in `/oos/system.conf` switches it on, from the next start. Without the
+key rcS and `oos-update` do what they did before. With it, rcS (step 2, after `/oos` is mounted, so the key can be
+read; not in a kexec install start) does this only when `oos-oneshot` returned 0, that is when `oos-update disarm`
+verified the stock boot selection: `KRNL` written, flushed with its error checked and read back past the page cache
+([above](#how-the-stock-loader-chooses)):
+
+- `oos-panic-count` ([below](#panic-counter)) is asked whether this start may restart by itself;
+- if yes: `kernel.panic` 10 (a panic restarts the scope after 10 s, where today it halts: the image's command line has
+  no `panic=` and the kernel's default is 0) and `kernel.softlockup_panic` 1 (a soft lockup panics), then the kicker
+  `oos-watchdog` in the background (log `/tmp/oos-watchdog.log`). It runs BusyBox `watchdog -F -T 30 -t 5
+  /dev/watchdog`, starts it again when it exits (after 1 s, doubling up to 60 s, back to 1 s after a run of 600 s),
+  and is the OOM killer's last choice. A system that hangs so that nothing pings any more is reset by the watchdog;
+- if not, or when `oos-oneshot` failed: neither, and a **Watchdog** warning on the start-up screen says why. Without
+  a restored boot selection a restart could start the same OOS again and again. The same holds when only the shell
+  fallback restored it (exit 2, warning "the boot selection was not verified"): `kernel.panic` stays 0 and the kicker
+  is not started;
+- when one of the two settings cannot be written (no `/proc/sys`, a kernel without the soft lockup detector): no
+  kicker, `kernel.panic` back to 0, and the same warning (the write's error in `/tmp/oos-watchdog.log`).
+
+A restart, by a panic or by the watchdog, is a warm reset into the loader, which starts what the boot magic selects:
+stock Android after a one-shot start, OOS again once persist mode armed it ([updates](update.md)). With the
+watchdog started, oos-ui's own restarts ([exit ledger](memory.md#exit-ledger)) are not affected: the kicker does not
+follow oos-ui.
+
+The kicker can hand the device to another program for a while: SIGUSR1 makes it kill BusyBox `watchdog`, so the
+device is closed without the magic close (the counter runs on from the last ping), and write
+`/tmp/oos-watchdog.paused`; SIGUSR2 starts it again at once, also out of a backoff sleep, and without one it takes the
+device again after 60 s. For 60 s after a pause a start that fails (the other program may still hold the device) is
+tried again every second, not after a growing delay. SIGTERM (init at shutdown) ends it with the magic close.
+A kexec start of an update uses it: `oos-update` takes the device before it stops anything, pings it at its
+checkpoints and last of all right before the jump, because the kicker's last ping can be 5 s old at the jump, more
+than the margin allows ([update.md](update.md#kexec-payload-and-watchdog-margin)).
+
+What the kernel does with the device, from the build (`kernel/config`): `CONFIG_DW_WATCHDOG=y`, without
+`CONFIG_WATCHDOG_NOWAYOUT`, so the magic close is honoured. Reported for a DHO804 in the public fork
+yottabytesolutions/oos (release v0.2.2), not yet verified on hardware here: the hardware's longest period is 21.5 s,
+and the kernel pings in between for the 30 s that the kicker asks for; the watchdog's device tree node has no reset
+line, so once started the counter cannot be stopped: after the magic close the kernel goes on pinging it until the
+next restart; a warm restart clears it, so stock Android does not inherit it; a killed kicker reset the unit after
+41 s, and a panic came back after about 40 s. This step is host-tested only (`tools/tests/test_watchdog.py`,
+`tools/tests/test_card_wait.py`, `tools/tests/test_kexec_install_start.py`).
+
+### Panic counter
+
+Owner's rule: three panic restarts within 10 minutes switch panic restart and the kicker off for the start after the
+third: the next panic halts and stays on the screen, no endless restart loop. `oos-panic-count`
+(`rootfs/initramfs/bin/`) decides it once per start with the key on, and mounts pstore at `/sys/fs/pstore` if it is
+not mounted.
+
+- Evidence of a panic is a dmesg record in pstore whose first line says `Panic` (the device tree's `ramoops` area); its
+  MD5 sum tells a new record from one counted already, because pstore keeps a record until something clears it.
+  There is no wall clock: the time from the first of three panics to the third is the uptime at the second and third
+  panic (the last kernel time stamp of each record) plus 10 s each for the restart.
+- The file is `/oos/panic-restarts`: `seen SUM` per counted record (the newest eight), and `chain UPTIME BOOT_ID` per
+  panic restart in a row. A start without a new record ends the chain; so does the start that says no, so that the
+  count begins again after the owner's power cycle.
+- It is written only when it changes, as a new file renamed over the old one and synced, and only while
+  `/proc/mounts` shows `/oos` writable. Without a writable `/oos`, or when the write fails, the answer is no: a
+  restart that cannot be counted is not allowed.
+
+### Crash archive
+
+A kernel panic or oops leaves its record in ramoops (`ramoops@110000` in the device tree: one 128 KiB kernel-log
+record, 512 KiB of console), which survives a warm restart (`panic=`, the hardware watchdog) but not a power cut.
+`oos-crash-save` (`rootfs/initramfs/bin/`) keeps such a record on the card. It runs only with `boot.watchdog = on` in
+`/oos/system.conf` (default off, read with `oos-conf`); with the key off it does nothing and leaves pstore alone.
+Host-tested only; **not yet verified on hardware**.
+
+- `oos-ui-loop` runs it once, before the first start of oos-ui, under `timeout 20`, with its lines in
+  `/tmp/oos-ui.log`. Whatever it ends with, oos-ui starts after it; a status other than 0 is one `oos-ui-loop:` line
+  in the log (124 from GNU `timeout`, 143 from BusyBox's, which reports the stopped program's TERM: "stopped after
+  20 s"). A SIGTERM to the loop ends it too.
+- It mounts pstore at `/sys/fs/pstore` when nothing has. Only a `dmesg-ramoops-*` record whose first line says
+  `Panic` or `Oops` starts an archive; then every `dmesg-ramoops-*` record goes into it with the console, and all of
+  them leave pstore together. Without such a record pstore is left as it is.
+- It writes only while `/proc/mounts` shows `/oos` writable. Otherwise it logs "not archived" and pstore keeps the
+  record for the next start. It never mounts, checks or remounts `/oos`.
+- An archive is the folder `/oos/crash/<n>-<record time>-<checksum>`: the dmesg records whole, the console's last
+  64 KiB, and `info` (reason, the saving start's boot id, uptime and build). The checksum (MD5 of the dmesg records,
+  12 digits) identifies the crash, so a start that finds its archive (the same dmesg records and reason) does not make
+  a second one. The console is not part of that: after a restart pstore holds the console of the start before, not
+  the crash's, so a retry never compares or replaces the archived console. A record that could not be archived at the
+  first start after the crash (no writable `/oos`, no room) is archived later with the console pstore holds then.
+- An archive whose dmesg records no longer match pstore's (damaged after its rename) is made again beside it, with
+  the old archive's console and count, and the old one is removed only once the new one is in place; when the new one
+  does not fit, both the old archive and the record stay.
+- `/oos/crash` holds at most 1 MiB, and 4 MiB of `/oos` stay free (`df`). An archive that does not fit is not made,
+  and nothing is removed for it.
+- Order: copy into `/oos/crash/.new`, sync, read back and compare, rename into place, sync the folder; count the
+  panic once in the [exit ledger](memory.md#exit-ledger) (`oos-ui-exits panic <checksum>`) and mark the archive
+  `counted`; remove the copied records from pstore; remove the oldest archives beyond 1 MiB, never the new one.
+  pstore is cleared only after the archive is in place and counted, so a cut at any step leaves the record there and
+  the next start finishes the job, with one archive and one count. A `.new` left by a cut is removed and made again.
+- A `Panic` record is cleared only once the [panic counter](#panic-counter) has seen it (its `seen SUM` in
+  `/oos/panic-restarts`). rcS runs `oos-panic-count` in step 0b2, before it starts `oos-ui-loop`, so on a start with
+  the key on it normally has; when it did not run (`oos-oneshot` failed), pstore keeps the record and a later start
+  clears it, without a second archive or count.
+- Each archived (or not archived) record adds a **Crash record** warning to the start-up screen and System > About,
+  naming the archive or the reason.
+- Known limitation: a crash can be counted twice. When the ledger took the count but the start was cut (or the 20 s
+  ran out) before the `counted` mark, and an oos-ui run of 600 s on that same start cleared the ledger, the next
+  start counts the record again. The extra count is one abnormal exit in a fresh window: restarts slow down one exit
+  earlier, nothing is lost.
+
+`tools/tests/test_crash_save.py` runs it against a fake pstore and a 16 MiB fake `/oos` with a fake `df`, cut before
+every command it runs; `tools/tests/test_ui_loop.py` covers the start of the loop.
 
 ### Startup setup promotion
 

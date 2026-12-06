@@ -20,6 +20,10 @@ use std::ops::Range;
 
 use crate::kernels::word_extremes;
 
+mod dots;
+
+pub use dots::deposit_dots;
+
 /// One lane of an interleaved record in native unsigned words.
 #[derive(Clone, Copy, Debug)]
 pub struct Codes<'a> {

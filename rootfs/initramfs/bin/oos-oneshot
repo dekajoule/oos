@@ -3,6 +3,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Restore stock selection even if this image's updater is missing or fails (docs/boot.md).
 # Legacy misc commands are left alone: they are not used for normal power-on selection.
+# Exit status: 0 the updater restored the selection and read it back after a checked flush (verified); 2 the shell
+# fallback restored it or found it already stock (not verified: BusyBox sync reports no error, and the readback may
+# come from the page cache); 1 the selection was not restored.
 dev=${OOS_DEV:-/dev/mmcblk0}
 log=${OOS_LOG:-/dev/kmsg}
 for i in $(seq 1 50); do { [ -b "$dev" ] || [ -f "$dev" ]; } && break; sleep 0.2; done
@@ -53,3 +56,4 @@ case "$magic" in
 	KRNL) echo "oos-oneshot: shell fallback: boot already valid (stock boots next time)";;
 	*) fail "unexpected boot magic '$magic', left alone";;
 esac
+exit 2

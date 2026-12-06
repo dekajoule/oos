@@ -86,6 +86,12 @@ Each row says how its explanation is known, what the route needs and what shows 
 loader does is in
 [How the stock loader chooses](https://github.com/dekajoule/oos/blob/main/docs/boot.md#how-the-stock-loader-chooses).
 
+With `boot.watchdog = on` in `/oos/system.conf` (off by default, not yet verified on hardware) OOS restarts by
+itself 10 s after a kernel panic, and the hardware watchdog restarts a scope that hangs; the restart starts what the
+boot selection holds (stock after a one-shot start). After three panic restarts within 10 minutes the next panic stays
+on the screen until you switch off
+([watchdog and panic restart](https://github.com/dekajoule/oos/blob/main/docs/boot.md#watchdog-and-panic-restart)).
+
 Before you write anything to a card, keep what you have: the `OOS-rescue` folder of a USB stick install (your
 calibration and the stock `recovery`), and on a card route the image of the original card
 ([backing up the card](https://github.com/dekajoule/oos/blob/main/docs/sdcard-backup.md)). In the table, `rdiskM` is

@@ -16,8 +16,9 @@ pub struct CaptureRate {
 }
 
 impl CaptureRate {
-    /// Count waveforms that reached the screen at `at`. Read the latest record span (s) only when at least a
-    /// second has elapsed and the caption is due.
+    /// Count waveforms that reached the screen at `at`: once at least a second has passed since the last count, set
+    /// the caption of the waveform rate and the share of the time it captures, with the record span (s) read only
+    /// then.
     fn observe(&mut self, at: Instant, used: u64, span: impl FnOnce() -> Option<f64>) {
         let Some((t0, n0)) = self.start else {
             self.start = Some((at, used));
@@ -80,7 +81,8 @@ impl Ui {
 mod tests {
     use super::*;
 
-    // Break it catches: a rate from less than a second of counts, a share above 100 % or without a span, a caption
+    // Break it catches: a rate from less than a second of counts, a share above 100 % or without a span, a share from
+    // a span that is zero, infinite, NaN or negative, a rate that wraps when the `used` counter goes back, a caption
     // that does not shorten large rates.
     #[test]
     fn the_rate_is_counted_over_a_second_with_the_share_of_the_time() {
