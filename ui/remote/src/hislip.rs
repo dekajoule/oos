@@ -932,6 +932,87 @@ mod tests {
         }
     }
 
+    fn peer(role: Role) -> Peer<crate::Line> {
+        Peer { role, session: 1, pending: Vec::new(), msgid: 0, program: None }
+    }
+
+    /// Feeds `typ` to a peer in `role` with one open session. Returns the answer and whether the peer is closed.
+    fn feed(role: Role, typ: u8, param: u32, data: &[u8]) -> (Out, Peer<crate::Line>) {
+        let mut p = peer(role);
+        let mut live = vec![Live { id: 1, max_payload: MAX_PAYLOAD }];
+        let mut next = 2u16;
+        let m = Message { typ, control: 0, param, data: data.to_vec() };
+        let out = on_message(&mut p, &mut live, &mut next, &m, &mut |_| Vec::new());
+        (out, p)
+    }
+
+    /// A message type a peer may not send in its role is answered with an error, or a fatal error before
+    /// initialisation, and never reaches the interpreter or changes the role.
+    #[test]
+    fn a_message_of_the_wrong_type_is_rejected() {
+        for typ in [0xFEu8, ERROR, FATAL_ERROR, INITIALIZE_RESPONSE] {
+            let (out, p) = feed(Role::Sync, typ, 0, b"*IDN?");
+            assert_eq!(sent(&out), vec![encode(ERROR, ERR_TYPE, 0, b"")], "type {typ}");
+            assert!(!out.close && p.pending.is_empty() && p.role == Role::Sync);
+            let (out, _) = feed(Role::Async, typ, 0, b"");
+            assert_eq!(sent(&out), vec![encode(ERROR, ERR_TYPE, 0, b"")], "async type {typ}");
+        }
+        // an asynchronous peer sends no program data
+        let (out, p) = feed(Role::Async, DATA_END, 1, b"*IDN?\n");
+        assert_eq!(sent(&out), vec![encode(ERROR, ERR_TYPE, 0, b"")]);
+        assert!(p.pending.is_empty());
+    }
+
+    /// Anything but an initialisation before the connection has a role is fatal and closes it.
+    #[test]
+    fn a_message_before_initialisation_is_fatal() {
+        for typ in [DATA, DATA_END, DEVICE_CLEAR_COMPLETE, ASYNC_LOCK, ASYNC_STATUS_QUERY, 0xFE] {
+            let (out, p) = feed(Role::New, typ, 0, b"*IDN?\n");
+            assert_eq!(sent(&out), vec![encode(FATAL_ERROR, FATAL_BAD_INIT, 0, b"")], "type {typ}");
+            assert!(out.close && p.role == Role::New && p.pending.is_empty());
+        }
+    }
+
+    /// A second initialisation, an asynchronous one for a session that is not open, and an initialisation that
+    /// asks for another sub-address or an older version are refused without a state change.
+    #[test]
+    fn out_of_order_initialisation_is_refused() {
+        let (out, p) = feed(Role::Sync, INITIALIZE, 0x0100_0000, b"hislip0");
+        assert_eq!(sent(&out), vec![encode(ERROR, ERR_TYPE, 0, b"")]);
+        assert!(p.role == Role::Sync);
+        let (out, p) = feed(Role::Async, ASYNC_INITIALIZE, 1, b"");
+        assert_eq!(sent(&out), vec![encode(ERROR, ERR_TYPE, 0, b"")]);
+        assert!(p.role == Role::Async);
+        let (out, p) = feed(Role::New, ASYNC_INITIALIZE, 9, b"");
+        assert_eq!(sent(&out), vec![encode(FATAL_ERROR, FATAL_BAD_INIT, 0, b"")]);
+        assert!(out.close && p.role == Role::New);
+        let (out, _) = feed(Role::New, INITIALIZE, 0x0100_0000, b"other");
+        assert!(out.close);
+        let (out, _) = feed(Role::New, INITIALIZE, 0, b"hislip0");
+        assert!(out.close);
+    }
+
+    /// Program data that adds up past the limit is refused with an error, and what was collected is dropped, so
+    /// a peer cannot make the server hold more than MAX_PAYLOAD.
+    #[test]
+    fn pending_data_over_the_limit_is_dropped() {
+        let mut p = peer(Role::Sync);
+        let mut live = vec![Live { id: 1, max_payload: MAX_PAYLOAD }];
+        let mut next = 2u16;
+        let chunk = Message { typ: DATA, control: 0, param: 1, data: vec![b'A'; MAX_PAYLOAD / 2 + 1] };
+        let mut exec = |_: &str| Vec::new();
+        let out = on_message(&mut p, &mut live, &mut next, &chunk, &mut exec);
+        assert!(sent(&out).is_empty());
+        assert_eq!(p.pending.len(), chunk.data.len());
+        let out = on_message(&mut p, &mut live, &mut next, &chunk, &mut exec);
+        assert_eq!(sent(&out), vec![encode(ERROR, ERR_LARGE, 0, b"")]);
+        assert!(p.pending.is_empty() && !out.close);
+        // the session is usable afterwards
+        let end = Message { typ: DATA_END, control: 0, param: 2, data: b"*IDN?\n".to_vec() };
+        let out = on_message(&mut p, &mut live, &mut next, &end, &mut |_| b"OOS".to_vec());
+        assert_eq!(out.reply.map(|r| r.payload), Some(b"OOS\n".to_vec()));
+    }
+
     /// `take_message` and `on_message` (HiSLIP on TCP 4880), ADR 0047: return for any bytes, on a new connection, a
     /// synchronous and an asynchronous one; a header is refused only for its prologue or its length; a message taken
     /// is its header and its data and no more; every answer is a whole message; what a peer has pending and the
