@@ -183,6 +183,12 @@ The live path runs the stop sequence a second time before `set_run` (`record-pla
 So **done = 0x4080 bit30 set**, polled every ~9 ms. The number of frames is 0x4010 - 0x4014 + 1 (the FPGA updates the
 0x4010 read-back to the last written frame). The stop sequence clears it again (info clear, 0x4080 bit31 pulse).
 
+OOS polls bit 30 every 500 us (`hal/src/dho/seq/exec.rs`, `poll_step`). For the first record of a batch it first
+sleeps until the earliest time that record can be complete: the arm (or `prearm`) plus memsel - pre samples at the
+sample rate, at most 10 ms ahead. Around that time it reads every 50 us for 200 us, then goes on with the 500 us
+polls, timed from the estimate. That adds at most five reads per batch, and a stop request is still seen after 20
+coarse polls (a port from fork release v0.2.2). Checked on the host only; the gain on the unit is not measured yet.
+
 ### Per-frame cycle in RUN (summary)
 
 ```
