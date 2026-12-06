@@ -56,7 +56,7 @@ pub const VIEW: [Setting; 5] = [
         ),
         label: "Grid",
         #[cfg(test)]
-        doc: "The graticule: every division line, a lighter one, or none.",
+        doc: "Selects the graticule and preserves accumulated measurement statistics and an armed Single capture.",
         accept: None,
         step: None,
         get: |m, _| Val::Index(GRIDS.iter().position(|&g| g == m.grid).unwrap_or(0)),

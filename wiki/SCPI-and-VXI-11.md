@@ -135,6 +135,7 @@ print(scope.query('*IDN?'))
 | `:CHANnel<n>:COUPling[?]` | `DC\|AC\|GND` (`DC50` only where the board has 50 Ω) |
 | `:CHANnel<n>:BWLimit[?]` | `OFF\|20M\|AUTO` or another filter of the menu |
 | `:CHANnel<n>:PROBe[?]` | attenuation factor |
+| `:CHANnel<n>:CLIPping?` | `1` while the channel is on and its record reaches an end of the converter's range, else `0`; `0` in record mode and without a range (demo, replay); query only |
 | `:CHANnel<n>:INVert[?]`, `:VERNier[?]` | on/off |
 | `:CHANnel<n>:UNITs[?]` | the channel's unit |
 | `:CHANnel<n>:TCALibrate[?]` | deskew, seconds |
@@ -403,7 +404,8 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 |---|---|
 | `:DISPlay:TYPE[?]` | `DOTS\|VECTors\|AUTO` |
 | `:DISPlay:GRADing:TIME[?]` | `MIN`, `0.1`, `0.5`, `1`, `5`, `10`, `INFinite` |
-| `:DISPlay:WBRightness[?]`, `:GBRightness[?]`, `:GRID[?]`, `:RULers[?]`, `:COLor[?]` | waveform/grid brightness, grid, rulers, colour grading |
+| `:DISPlay:WBRightness[?]`, `:GBRightness[?]`, `:RULers[?]`, `:COLor[?]` | waveform/grid brightness, rulers, colour grading |
+| `:DISPlay:GRID[?]` | `FULL`, `HALF` (Light) or `NONE`. Changing the grid preserves accumulated measurement statistics and an armed Single capture. |
 | `:DISPlay:VIEW[?] <n>`, `:VIEW:COUNt[?] 1..4`, `:VIEW:MONitor[?] 0..4` | OOS: the views of Display > Views, and the one an HDMI monitor shows |
 | `:MASK:ENABle[?]`, `:SOURce[?]`, `:X[?]`, `:Y[?]`, `:CREate`, `:RESet`, `:OPERate[?]`, `:FAILed?`, `:PASSed?`, `:TOTal?` | mask test |
 | `:HISTogram:ENABle[?]`, `:TYPE[?]`, `:SOURce[?]`, `:STATistics:RESult?` | histogram of what is shown |

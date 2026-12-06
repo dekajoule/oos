@@ -8,6 +8,7 @@ st ok Linux "$(uname -r)"
 # 0) one-shot first, before any other OOS program runs: put the stock boot magic back, so a start that hangs from
 #    here on (also a new build on trial, docs/update.md) is followed by stock Android at the next power-on
 /bin/oos-oneshot
+oneshot=$?
 # 0b) OOS's own data partition at /oos (own calibration, setups, power-on picture; log in /tmp/oos-data.log) and the
 #     signed updates (oos-update, docs/update.md): count this start of an image on trial right here, so that a hang
 #     in anything below still counts; one that already started once without being confirmed is rolled back (log
@@ -29,6 +30,30 @@ if [ -x /bin/oos-update ]; then
 fi
 # Even a failed install is only an install start: no clock trial or board start-up can finish here.
 if grep -Eq '(^|[[:space:]])oos\.kexec=install(,|[[:space:]]|$)' "${OOS_PROC:-/proc}/cmdline"; then exit 0; fi
+# 0b2) hardware watchdog and panic restart (`boot.watchdog = on` in /oos/system.conf, mounted in 0b; off by default;
+#      docs/boot.md): only once 0) verified the stock boot selection (exit 0: read back after a checked flush), so
+#      that a restart starts what the boot selection holds; the shell fallback's unverified restore (exit 2) leaves
+#      it off. A panic restarts after 10 s, a soft lockup panics, and oos-watchdog (log /tmp/oos-watchdog.log) keeps
+#      the hardware watchdog fed; oos-panic-count says no after three panic restarts within 10 minutes
+if [ "$(/bin/oos-conf boot.watchdog)" = on ]; then
+	if [ "$oneshot" = 2 ]; then
+		st warn Watchdog "Off: the boot selection was not verified"
+	elif [ "$oneshot" != 0 ]; then
+		st warn Watchdog "Off: the boot selection was not restored"
+	elif why=$(/bin/oos-panic-count 2>&1); then
+		# all three or none: when a setting cannot be written (no /proc/sys, a kernel without the soft lockup
+		# detector) the kicker stays off and kernel.panic goes back to 0
+		k="${OOS_PROC:-/proc}/sys/kernel"
+		if { echo 10 > "$k/panic" && echo 1 > "$k/softlockup_panic"; } 2>> /tmp/oos-watchdog.log; then
+			(setsid sh -c '/bin/oos-watchdog >> /tmp/oos-watchdog.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+		else
+			{ echo 0 > "$k/panic"; } 2> /dev/null
+			st warn Watchdog "Off: kernel.panic or kernel.softlockup_panic not written"
+		fi
+	else
+		st warn Watchdog "$why"
+	fi
+fi
 # 0c) the stock partition, read only: oos-ui reads the model and the serial number from it when it starts
 /bin/oos-mount-rigol >> /tmp/oos-data.log 2>&1
 # 0d) experimental ADC clock (limits.conf adc.clock_hz): a start that did not reach the end leaves its mark, and the next
@@ -108,11 +133,12 @@ ip link set eth0 up 2>/dev/null
 [ -e /oos/splash.ppm ] && cp /oos/splash.ppm /tmp/oos-splash.ppm
 # 5) the scope screen oos-ui (the board's drivers first); log in /tmp/oos-ui.log, control FIFO /tmp/oos-ui.ctl
 /bin/oos-board drivers
-# restarted after a crash; `touch /tmp/oos-ui.off` before stopping it keeps it off; its arguments come from
-# /tmp/oos-ui.args. With the acquisition hardware it starts on it at once: the start-up screen shows the progress
-# from $ST and the hardware source waits for its `end` line (no demo signals, no restart)
+# restarted by oos-ui-loop when it exits, slower after repeated crashes; `touch /tmp/oos-ui.off` before stopping it
+# keeps it off; its arguments come from /tmp/oos-ui.args. With the acquisition hardware it starts on it at once: the
+# start-up screen shows the progress from $ST and the hardware source waits for its `end` line (no demo signals, no
+# restart)
 /bin/oos-board ui-args $ST > /tmp/oos-ui.args
-[ -x /bin/oos-ui ] && (setsid sh -c 'while [ ! -e /tmp/oos-ui.off ]; do /bin/oos-ui $(cat /tmp/oos-ui.args) >> /tmp/oos-ui.log 2>&1; sleep 2; done' < /dev/null > /dev/null 2>&1 &)
+[ -x /bin/oos-ui ] && (setsid /bin/oos-ui-loop < /dev/null > /dev/null 2>&1 &)
 # 5b) start-up watcher: confirms an image on trial once oos-ui ran 20 s and the start-up finished (persist mode: arms
 #     OOS again for the next power-on); a crash loop or no end in 180 s writes the previous image back at once
 [ -x /bin/oos-update ] && (setsid sh -c '/bin/oos-update watch --status /tmp/oos-boot.status >> /tmp/oos-update.log 2>&1' < /dev/null > /dev/null 2>&1 &)

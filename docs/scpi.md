@@ -73,6 +73,7 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 | `:CHANnel<n>:OFFSet[?]` | Volts; kept within what the vertical scale can reach (2, 12, 56 or 550 V at the BNC, by scale), also when `:SCALe` gets smaller. |
 | `:CHANnel<n>:COUPling[?]` | `DC|AC|GND`; `DC50` only on a board supporting it. |
 | `:CHANnel<n>:PROBe[?]` | Positive attenuation factor. |
+| `:CHANnel<n>:CLIPping?` | OOS extension, query only: `1` while channel n is on and its record reaches an end of the range its samples can read (the clipping that spoils measurements, under `:MEASure`), else `0`. `0` without such a range (demo, replay) and in record mode. The plot names the channel in red while it answers `1`. |
 | `:TIMebase[:MAIN]:SCALe[?]` | Seconds/div; nearest supported timebase. As the knob, the delay moves so the expand point of `:TIMebase:HREFerence:MODE` keeps its place, and the zoom stays inside the new time base. |
 | `:TIMebase[:MAIN]:OFFSet[?]` | Horizontal delay in seconds; `POSition` is an alias. |
 | `:ACQuire:SRATe?` | ADC/model sample rate, not a loaded reference's native rate. |
@@ -593,7 +594,7 @@ in `ui/model/src/settings/display.rs`; this table is written from there
 | --- | --- | --- | --- | --- |
 | `:DISPlay:GRADing:TIME[?]` | `MIN`, `INFinite`, or seconds, set to the nearest time of the persistence ladder; the query answers `MIN`, the seconds or `INF` | `persist` | Persistence | How long a drawn waveform stays on the screen. |
 | `:DISPlay:WBRightness[?]` | a whole number from 1 to 100, set within 10 to 100 % | `intensity` | Intensity | Brightness of the waveforms; 0 is refused, a value below 10 sets 10. |
-| `:DISPlay:GRID[?]` | `FULL`, `HALF`, `NONE` | `grid` | Grid | The graticule: every division line, a lighter one, or none. |
+| `:DISPlay:GRID[?]` | `FULL`, `HALF`, `NONE` | `grid` | Grid | Selects the graticule and preserves accumulated measurement statistics and an armed Single capture. |
 | `:DISPlay:GBRightness[?]` | a whole number from 0 to 100, set within 10 to 100 % | `grid_bright` | Grid bright. | Brightness of the graticule; a value below 10 sets 10. |
 | `:DISPlay:RULers[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `grid_frame` | Grid frame | A frame around the graticule with ticks every fifth of a division; none with the grid off. |
 | none | a choice of the screen's layout, not of the measurement | `density` | Density | On the Windows page: what the screen shows around the plot, the bars and cards, the plot alone, the plot over a lower pane or two stacked traces, or four panes; a change sets the windows and the lower pane up again. A setup without it takes it from its windows and pane. |

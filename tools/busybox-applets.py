@@ -239,7 +239,7 @@ class Shell:
                 continue
             start = self.i
             w, quoted, line = self.word()
-            if not w:
+            if not w and not quoted:  # an empty quoted word ('') is a word: `trap '' HUP` ignores HUP
                 self.i += 1 if self.i < len(t) and t[self.i] not in " \t\n;&|()<>" else 0
                 continue
             if redirect:
@@ -253,7 +253,7 @@ class Shell:
                 if w == "do":
                     listing, cmd = False, True
                 continue
-            if args == [] and name is None and re.fullmatch(r"[0-9]+", w) and self.peek() in "<>":
+            if not quoted and re.fullmatch(r"[0-9]+", w) and self.peek() in "<>":  # also after a wrapper (exec 9<F)
                 continue  # the file descriptor of a redirection
             if cmd:
                 if not quoted and w in STARTERS:
@@ -286,7 +286,7 @@ class Shell:
                     wrap = None
                 cmd = False
                 name, args = w, []
-                if not w.startswith("$"):
+                if w and not w.startswith("$"):
                     self.calls.append((line, w))
                 base = w.rsplit("/", 1)[-1]
                 if base in WRAPPERS:

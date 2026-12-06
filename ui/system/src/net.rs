@@ -292,6 +292,8 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    const HANG: Duration = Duration::from_secs(300);
+
     /// Nothing there: at once WouldBlock, also on a socket that blocks for writes; then the data; then 0 at the end.
     #[test]
     fn reads_without_waiting() {
@@ -306,20 +308,21 @@ mod tests {
         }
         c.write_all(b"*IDN?\n").unwrap();
         let t = std::time::Instant::now();
-        let n = loop {
+        let mut got = Vec::new();
+        while got.len() < 6 {
             match read_now(&s, &mut b) {
-                Ok(n) => break n,
-                Err(e) if later(&e) && t.elapsed().as_secs() < 2 => continue,
-                Err(e) => panic!("{:?}", e),
+                Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+                Err(e) if later(&e) && t.elapsed() < HANG => std::thread::yield_now(),
+                r => panic!("request did not arrive: {r:?}"),
             }
-        };
-        assert_eq!(&b[..n], b"*IDN?\n");
+        }
+        assert_eq!(got, b"*IDN?\n");
         drop(c);
         let t = std::time::Instant::now();
         loop {
             match read_now(&s, &mut b) {
                 Ok(0) => break,
-                Err(e) if later(&e) && t.elapsed().as_secs() < 2 => continue,
+                Err(e) if later(&e) && t.elapsed() < HANG => continue,
                 r => panic!("{:?}", r),
             }
         }
@@ -339,7 +342,8 @@ mod tests {
         c.write_all(&[7u8; 100]).unwrap();
         let t = Instant::now();
         let mut calls = 0;
-        while buf.len() < 100 && t.elapsed().as_secs() < 2 {
+        while buf.len() < 100 {
+            assert!(t.elapsed() < HANG, "data did not arrive");
             let before = buf.len();
             assert_eq!(read_some(&s, &mut buf, 1000, 10, 30), ReadEnd::default());
             assert!(buf.len() - before <= 30, "one call read {} of a budget of 30", buf.len() - before);
@@ -351,7 +355,8 @@ mod tests {
         let t = Instant::now();
         let end = loop {
             let e = read_some(&s, &mut buf, 1000, 10, 30);
-            if e != ReadEnd::default() || t.elapsed().as_secs() >= 2 {
+            assert!(t.elapsed() < HANG, "read did not finish");
+            if e != ReadEnd::default() {
                 break e;
             }
         };
@@ -361,11 +366,19 @@ mod tests {
         let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (s, _) = l.accept().unwrap();
         c.write_all(&[1u8; 64]).unwrap();
+        s.set_read_timeout(Some(HANG)).unwrap();
+        // TCP may deliver a prefix first. Wait until a whole piece is available.
+        let t = Instant::now();
+        while s.peek(&mut [0; 10]).unwrap_or(0) < 10 {
+            assert!(t.elapsed() < HANG, "cap test piece did not arrive");
+            std::thread::yield_now();
+        }
         let mut buf = vec![0u8; 40];
         let t = Instant::now();
         let end = loop {
             let e = read_some(&s, &mut buf, 45, 10, 30);
-            if e != ReadEnd::default() || t.elapsed().as_secs() >= 2 {
+            assert!(t.elapsed() < HANG, "read did not finish");
+            if e != ReadEnd::default() {
                 break e;
             }
         };
@@ -381,11 +394,13 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (s, _) = l.accept().unwrap();
+        c.set_read_timeout(Some(HANG)).unwrap();
+        let now = Instant::now();
         let reply: Vec<u8> = (0..16 << 20).map(|i| i as u8).collect();
         let mut out = Outbox::default();
         out.push(&reply);
         // the flush returns with the reply not out: nothing reads it yet
-        assert_eq!(out.flush(&s), Sent::Later);
+        assert_eq!(out.flush_at(&s, now), Sent::Later);
         assert!(!out.is_empty());
         let reader = std::thread::spawn(move || {
             let mut got = Vec::new();
@@ -393,8 +408,13 @@ mod tests {
             got
         });
         let t = Instant::now();
-        while out.flush(&s) == Sent::Later {
-            assert!(t.elapsed() < Duration::from_secs(20));
+        loop {
+            match out.flush_at(&s, now) {
+                Sent::Done => break,
+                Sent::Later => {}
+                Sent::Gone => panic!("reply abandoned"),
+            }
+            assert!(t.elapsed() < HANG, "reply did not drain");
             std::thread::yield_now();
         }
         assert!(out.is_empty());
@@ -409,6 +429,8 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (s, _) = l.accept().unwrap();
+        c.set_read_timeout(Some(HANG)).unwrap();
+        let now = Instant::now();
         let reader = std::thread::spawn(move || {
             let mut got = Vec::new();
             c.read_to_end(&mut got).unwrap();
@@ -417,15 +439,17 @@ mod tests {
         let mut out = Outbox::default();
         out.push(&vec![7u8; 4 * FLUSH_MAX]);
         let mut passes = 0;
+        let t = Instant::now();
         loop {
             let left = out.data.len() - out.at;
-            let sent = out.flush(&s);
+            let sent = out.flush_at(&s, now);
             assert!(left - (out.data.len().saturating_sub(out.at)) <= FLUSH_MAX, "one pass wrote more than its budget");
             passes += 1;
             if sent == Sent::Done {
                 break;
             }
             assert_ne!(sent, Sent::Gone);
+            assert!(t.elapsed() < HANG, "budgeted reply did not drain");
             std::thread::yield_now();
         }
         assert!(passes >= 4, "{} passes", passes);
@@ -438,7 +462,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (s, _) = l.accept().unwrap();
-        let mut out = Outbox::default();
+        let mut out = Outbox::with(Limits { total: Duration::MAX, ..Limits::default() });
         out.push(&vec![0u8; 16 << 20]);
         let t0 = Instant::now();
         // the socket takes what its buffers hold (on Linux several MB), then nothing. The kernel may still move bytes

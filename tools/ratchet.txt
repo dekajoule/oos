@@ -3,6 +3,6 @@
 0 allow hal
 4 allow ui
 0 unsafe dsp
-4 unsafe fpgad
+3 unsafe fpgad
 26 unsafe hal
 63 unsafe ui

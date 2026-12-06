@@ -48,7 +48,12 @@ mod tests {
 
     // The documented evidence (docs/update.md), pinned here so a change of it shows as a failing rule, not as a
     // silently larger ceiling: seconds from last ping to jump, jump to first message, then userspace watchdog open.
-    const MEASURED_GAP_S: [f64; 3] = [1.0, 7.7, 5.13];
+    const MEASURED_GAP_S: [f64; 3] = [PING_AGE_S, 7.7, 5.13];
+    // The age of the last ping at the jump: oos-update pings last of all, after the jump's final sync and right before
+    // reboot(KEXEC) (`kexec::jump`), which takes far less than this; the kicker's own period would be the age without
+    // that ping.
+    const PING_AGE_S: f64 = 1.0;
+    const KICKER_PERIOD_S: f64 = 5.0;
     const WATCHDOG_PERIOD_S: f64 = 21.5;
     const MIN_MARGIN_S: f64 = 5.0;
 
@@ -93,5 +98,17 @@ mod tests {
             assert!(!margin_ok(gap, WATCHDOG_PERIOD_S));
         }
         assert!(!margin_ok(MEASURED_GAP_S, f64::INFINITY));
+    }
+
+    // Break it catches: a kexec start that leaves the last ping to the kicker (5 + 7.7 + 5.13 + 5 = 22.83 s > 21.5 s),
+    // so the updater's own ping right before the jump is required, not optional
+    #[test]
+    fn the_ping_age_needs_the_handoff_ping() {
+        let gap = |age: f64| [age, MEASURED_GAP_S[1], MEASURED_GAP_S[2]];
+        assert!(margin_ok(gap(PING_AGE_S), WATCHDOG_PERIOD_S));
+        assert!(!margin_ok(gap(KICKER_PERIOD_S), WATCHDOG_PERIOD_S));
+        // the largest age that keeps the margin is 21.5 - 5 - 7.7 - 5.13 = 3.67 s
+        assert!(margin_ok(gap(3.66), WATCHDOG_PERIOD_S));
+        assert!(!margin_ok(gap(3.68), WATCHDOG_PERIOD_S));
     }
 }
