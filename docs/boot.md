@@ -421,6 +421,16 @@ In that state a new Power off or Restart goes to the main loop at once. The next
 logs `oos-ui: last shutdown: ...`, shows it as a toast (`Last power-off: ...`) and removes the file. A report still
 saying `begun` means the drain never ended (the power was cut, or oos-ui stopped during it).
 
+`/tmp` survives a restart of oos-ui by oos-ui-loop, not a new start of the scope. When oos-ui stops between the tap and
+the close (a crash, a kill), the oos-ui that oos-ui-loop starts next finds `/tmp/oos-closing` at its first frame. With
+no close behind it (no `/tmp/oos-data.unclean`, `/oos` mounted writable, and the report says `begun`; without a card
+the first two), it removes the mark and oos-usb's answer, so a stick is mounted again, and logs `oos-ui: closing mark of
+an earlier run removed: no close ran; USB sticks are mounted again`. When a close is behind it that did not bring the
+card back (unclean, `/oos` read only, or writable with no `begun` report: a close that failed), it keeps the mark, logs
+`oos-ui: closing mark kept: <why>; USB sticks stay unmounted until the next start` and adds the last part to the
+toast. A run that stopped after a clean drain but before `oos-data-close close` ran looks like a failed close here and
+keeps the mark too: sticks stay unmounted until the next start, and the log says why.
+
 For a check on a unit, `holdsave S` on the control FIFO (`echo 'holdsave 3' > /tmp/oos-ui.ctl`) admits a save that waits
 `S` seconds and then writes `/oos/oos-holdsave.txt`; `holdsetup S` makes the startup setup writer's next write wait `S`
 seconds first, so the flush of a power action can be held past the bound. Nothing else uses them. The kexec start of
