@@ -3,25 +3,26 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
-  mho-test.py HOST [--source gen|comp] [--starts N] [--no-restart]
+  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
-acquisition N times with the ADCs' alignment measured and N times without (`/oos/mho-adc-core-align-off`), in turns,
-and after each start steps through the time bases and the numbers of channels. For each step it reads the screen's log
-(the frames on the wrong slope's edge, those dropped) and four measurements over SCPI (frequency, top, base, min), and
-judges the step. The scope stays in the default at the end (the alignment measured, the generator off).
+acquisition N times in each of its variants, in turns: the default, without the ADCs' alignment measured
+(`align-off`), and each variant `--variants` names (`VARIANTS`: files in /oos the acquisition reads at its start).
+After each start it steps through the time bases, the numbers of channels, the falling slope and two other trigger
+levels. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
+measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
+generator off).
 
-Writes a folder mho-test-<date> with summary.txt (the table and the verdict), raw.txt (every log line and answer it
-used) and the scope's oos-mho-report; attach summary.txt and the report to the GitHub issue. Uses ssh and scp as root
-(as mho-setup.py install) and SCPI on port 5555; it changes the scope's settings and restarts its acquisition, and
-writes nothing but the one file above in /oos. Needs oosclient.py next to it (both in the release).
+Writes a folder mho-test-<date> with summary.txt (the table and the verdict), raw.txt (the screen's log of every step
+and every answer it used) and the scope's oos-mho-report; attach the three to the GitHub issue. Uses ssh and scp as
+root (as mho-setup.py install) and SCPI on port 5555; it changes the scope's settings and restarts its acquisition,
+and writes nothing in /oos but the variant files and the report. Needs oosclient.py next to it (both in the release).
 """
 
 import argparse
 import datetime
 import os
 import re
-import statistics
 import subprocess
 import sys
 import time
@@ -31,15 +32,24 @@ sys.path.insert(0, HERE)
 from oosclient import Link, LinkError  # noqa: E402
 
 SSH = ["-o", "ConnectTimeout=10", "-o", "BatchMode=yes"]
-ALIGN_OFF = "/oos/mho-adc-core-align-off"
 LOG = "/tmp/oos-ui.log"
+# a variant of the acquisition's start: the files in /oos it reads (ui/src/board/mho/hw.rs), with their content
+VARIANTS = {
+    "default": {},
+    "align-off": {"mho-adc-core-align-off": ""},
+    "fast": {"mho-fast": ""},
+    "arm-no-reset": {"mho-arm-no-reset": ""},
+    "arm-pause": {"mho-arm-pause-ms": "25"},
+    "s1000-stock": {"mho-s1000-stock": ""},
+    "no-adc-sync": {"mho-no-adc-sync": ""},
+}
+VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v})
 EDGE = re.compile(
     r"edge against the trigger point, last 50 frames: (\d+) found .*?samples of (\S+) s\), (\d+) without "
     r"\((\d+) of them with the other slope's edge at the trigger point\), (\d+) dropped .*?; (\d+) with the other")
 ALIGNED = re.compile(r"ADC core alignment measured: 0x1020 = (\S+ \S+)")
-# the time bases (s/div) with CH1 alone, then the channel sets at 1 us/div
-TIMEBASES = [5e-9, 2e-8, 1e-7, 1e-6, 1e-5, 1e-4, 2e-3, 1e-2]
-CHANNEL_SETS = [(1, 2), (1, 2, 3, 4)]
+# the time bases (s/div) with CH1 alone
+TIMEBASES = [5e-9, 2e-8, 1e-7, 1e-6, 2e-6, 5e-6, 1e-5, 1e-4, 2e-3, 1e-2]
 FREQ = 1000.0
 
 
@@ -63,6 +73,8 @@ class Scope:
         self.host, self.raw, self.link = host, raw, None
 
     def connect(self, tries=60):
+        if self.link:
+            self.link.close()
         self.link = Link(self.host, 5555, timeout=10, tries=tries, pause=2)
 
     def w(self, cmd):
@@ -87,14 +99,20 @@ class Scope:
         return not self.q(":SYSTem:ERRor?").startswith("-241")
 
 
-def start(host, scope, aligned, raw):
-    """Starts the acquisition with or without the alignment measured; returns the words it measured, or an error."""
-    ssh(host, f"rm -f {ALIGN_OFF}" if aligned else f"touch {ALIGN_OFF}")
+def set_variant(host, name):
+    files = VARIANTS[name]
+    cmds = [f"rm -f {' '.join('/oos/' + f for f in VARIANT_FILES)}"]
+    cmds += [f"printf '{v}' > /oos/{f}" for f, v in files.items()]
+    ssh(host, "; ".join(cmds))
+
+
+def start(host, scope, variant, raw):
+    """Starts the acquisition in `variant`; returns the alignment words it measured, or an error."""
+    set_variant(host, variant)
     since = log_length(host)
-    print(f"mho-test: starting the acquisition, alignment {'measured' if aligned else 'off'} (about a minute)",
-          flush=True)
+    print(f"mho-test: starting the acquisition, variant {variant} (about a minute)", flush=True)
     rc, out = ssh(host, "oos-mho-live", timeout=600)
-    raw.write(f"\n==== oos-mho-live, alignment {'on' if aligned else 'off'}\n{out}\n")
+    raw.write(f"\n==== oos-mho-live, variant {variant}\n{out}\n")
     if "RESULT: IT MEASURES" not in out and "RESULT: a frame was read" not in out:
         return None, "oos-mho-live read no frame"
     time.sleep(8)
@@ -104,6 +122,7 @@ def start(host, scope, aligned, raw):
 
 
 def setup(scope, gen, probe):
+    """CH1 alone at 1 V/div, the edge trigger in Normal at the middle of the square; returns the square's levels."""
     for c in (2, 3, 4):
         scope.w(f":CHANnel{c}:DISPlay OFF")
     for cmd in [":CHANnel1:DISPlay ON", f":CHANnel1:PROBe {probe}", ":CHANnel1:COUPling DC", ":CHANnel1:SCALe 1",
@@ -121,30 +140,46 @@ def setup(scope, gen, probe):
         return None
     scope.w(f":TRIGger:EDGE:LEVel {(top + base) / 2:.3f}")
     scope.w(":TRIGger:SWEep NORMal")
-    return top - base
+    return top, base
 
 
-def step(scope, host, raw, cmds, blocks=2, timeout=90):
+def steps(top, base):
+    """(name, s/div, commands) of one start: the time bases, the channel sets, the slope and the level."""
+    amp = top - base
+    channels = [f":CHANnel{c}:DISPlay OFF" for c in (2, 3, 4)]
+    out = [(f"{t:g} s/div", t, [f":TIMebase:MAIN:SCALe {t}"]) for t in TIMEBASES]
+    for cs in [(1, 2), (1, 2, 3, 4)]:
+        out.append((f"CH{''.join(map(str, cs))} 1us", 1e-6, [":TIMebase:MAIN:SCALe 1e-6"] +
+                    [f":CHANnel{c}:DISPlay {'ON' if c in cs else 'OFF'}" for c in (2, 3, 4)]))
+    for t in (1e-6, 1e-5, 1e-4):
+        out.append((f"fall {t:g}", t, channels + [f":TIMebase:MAIN:SCALe {t}", ":TRIGger:EDGE:SLOPe NEGative"]))
+    for frac in (0.25, 0.75):
+        out.append((f"lvl{int(frac * 100)} 1e-05", 1e-5, [":TRIGger:EDGE:SLOPe POSitive", ":TIMebase:MAIN:SCALe 1e-5",
+                                                          f":TRIGger:EDGE:LEVel {base + frac * amp:.3f}"]))
+    return out
+
+
+def step(scope, host, raw, name, cmds, blocks=2, timeout=90):
     """Applies `cmds`, waits for `blocks` blocks of 50 frames after the first one that may hold the change, and reads
-    the measurements."""
+    the measurements; the screen's log of the step goes to `raw`."""
+    raw.write(f"\n==== step {name}\n")
     for cmd in cmds:
         scope.w(cmd)
     time.sleep(1.5)
     since = log_length(host)
-    found = []
+    found, text = [], ""
     end = time.time() + timeout
     while time.time() < end:
-        found = EDGE.findall(log_since(host, since))
+        text = log_since(host, since)
+        found = EDGE.findall(text)
         if len(found) > blocks:
             break
         time.sleep(3)
-    for f in found:
-        raw.write(f"edge: {f}\n")
+    raw.write(text)
     kept = found[1:] if len(found) > 1 else found
     row = {
         "frames": 50 * len(kept),
         "wrong": sum(int(f[3]) + int(f[5]) for f in kept),
-        "missing": sum(int(f[2]) - int(f[3]) for f in kept),
         "dropped": sum(int(f[4]) for f in kept),
         "dt": kept[-1][1] if kept else "-",
         "status": scope.q(":TRIGger:STATus?"),
@@ -158,7 +193,7 @@ def judge(row, tdiv, amp):
     """What is wrong with a step, as a list of words (empty: right)."""
     bad = []
     if row["frames"] == 0:
-        bad.append("no frames")
+        bad.append(f"no frames ({row['status']})")
     if row["wrong"]:
         bad.append(f"{row['wrong']} wrong slope")
     if row["dropped"] > row["frames"] // 10:
@@ -172,8 +207,8 @@ def judge(row, tdiv, amp):
     return bad
 
 
-def fmt(v, unit="", spec=".4g"):
-    return "-" if v is None else f"{v:{spec}}{unit}"
+def fmt(v, spec=".3f"):
+    return "-" if v is None else f"{v:{spec}}"
 
 
 def main():
@@ -182,9 +217,16 @@ def main():
     p.add_argument("--source", choices=["gen", "comp"], default="gen",
                    help="gen: generator 1 into CH1 through a BNC cable (default); comp: the probe compensation signal")
     p.add_argument("--probe", type=float, help="CH1's probe factor (default 1 with gen, 10 with comp)")
-    p.add_argument("--starts", type=int, default=2, help="starts with and without the alignment each (default 2)")
+    p.add_argument("--starts", type=int, default=2, help="starts of each variant (default 2)")
+    p.add_argument("--variants", default="",
+                   help="more variants after default and align-off, comma-separated: " +
+                   ", ".join(v for v in VARIANTS if v not in ("default", "align-off")))
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
+    extra = [v for v in a.variants.split(",") if v]
+    unknown = [v for v in extra if v not in VARIANTS]
+    if unknown:
+        p.error(f"unknown variants {', '.join(unknown)}; known: {', '.join(VARIANTS)}")
     probe = a.probe or (1 if a.source == "gen" else 10)
     folder = os.path.abspath(f"mho-test-{datetime.datetime.now():%Y%m%d-%H%M%S}")
     os.makedirs(folder)
@@ -193,70 +235,70 @@ def main():
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
+    kinds = ["default", "align-off"] + [v for v in extra if v not in ("default", "align-off")]
+    runs = [None] if a.no_restart else [k for _ in range(a.starts) for k in kinds]
     print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else
                         "a probe from CH1 to the probe compensation output") + ", nothing else.")
-    input("Then press Enter (the run takes about 25 minutes with --starts 2) ")
+    input(f"Then press Enter ({len(runs)} starts, about {6 * len(runs)} minutes) ")
     scope = Scope(a.host, raw)
-    runs = [None] if a.no_restart else [m for _ in range(a.starts) for m in (False, True)]
     lines = [f"mho-test {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%MZ}", build.strip(),
              f"source {a.source}, probe {probe}x, {FREQ:.0f} Hz square on CH1", ""]
-    head = f"{'start':<6}{'align':<16}{'step':<14}{'rate':<10}{'frames':>7}{'wrong':>7}{'drop':>6}  " \
-           f"{'freq':<10}{'top':<9}{'base':<9}verdict"
-    lines.append(head)
+    lines.append(f"{'start':<6}{'variant':<14}{'align':<16}{'step':<14}{'rate':<10}{'frames':>7}{'wrong':>7}"
+                 f"{'drop':>6}  {'freq':<10}{'top':<8}{'base':<8}verdict")
     tally = {}
-    for n, aligned in enumerate(runs, 1):
-        if aligned is None:
+    for n, variant in enumerate(runs, 1):
+        name = variant or "running"
+        if variant is None:
             scope.connect(tries=3)
-            words = "running"
+            words = "-"
         else:
-            words, err = start(a.host, scope, aligned, raw)
+            words, err = start(a.host, scope, variant, raw)
             if err:
-                lines.append(f"{n:<6}{'on' if aligned else 'off':<16}{err}")
-                tally.setdefault(aligned, []).append(False)
+                lines.append(f"{n:<6}{name:<14}{err}")
+                tally.setdefault(name, []).append(False)
                 continue
         gen = a.source == "gen" and scope.has_generator()
         if a.source == "gen" and not gen:
             print("mho-test: this unit has no generator; use --source comp", file=sys.stderr)
             return 2
-        amp = setup(scope, gen, probe)
-        if amp is None:
-            lines.append(f"{n:<6}{str(words):<16}no square wave on CH1 (check the cable)")
-            tally.setdefault(aligned, []).append(False)
+        levels = setup(scope, gen, probe)
+        if levels is None:
+            lines.append(f"{n:<6}{name:<14}{words:<16}no square wave on CH1 (check the cable)")
+            tally.setdefault(name, []).append(False)
             continue
-        label = "-" if aligned is None else (words if aligned else "off")
-        steps = [(f"{t:g} s/div", t, [f":TIMebase:MAIN:SCALe {t}"]) for t in TIMEBASES]
-        steps += [(f"CH{''.join(map(str, cs))} 1us", 1e-6,
-                   [":TIMebase:MAIN:SCALe 1e-6"] + [f":CHANnel{c}:DISPlay {'ON' if c in cs else 'OFF'}"
-                                                    for c in (2, 3, 4)]) for cs in CHANNEL_SETS]
+        amp = levels[0] - levels[1]
         ok = True
-        for name, tdiv, cmds in steps:
-            print(f"mho-test: start {n} of {len(runs)}, {name}", flush=True)
+        for label, tdiv, cmds in steps(*levels):
+            print(f"mho-test: start {n} of {len(runs)} ({name}), {label}", flush=True)
             try:
-                row = step(scope, a.host, raw, cmds)
+                row = step(scope, a.host, raw, f"{n} {name} {label}", cmds)
             except LinkError as e:
-                row, bad = None, [f"SCPI: {e}"]
-            else:
-                bad = judge(row, tdiv, amp)
-            ok &= not bad
-            if row is None:
-                lines.append(f"{n:<6}{label:<16}{name:<14}" + "; ".join(bad))
+                lines.append(f"{n:<6}{name:<14}{words:<16}{label:<14}SCPI: {e}")
+                ok = False
                 break
-            rate = "-" if row["dt"] == "-" else f"{1 / float(row['dt']) / 1e9:g}G"
-            lines.append(f"{n:<6}{label:<16}{name:<14}{rate:<10}{row['frames']:>7}{row['wrong']:>7}"
-                         f"{row['dropped']:>6}  {fmt(row['freq'], 'Hz'):<10}{fmt(row['top'], '', '.3f'):<9}"
-                         f"{fmt(row['base'], '', '.3f'):<9}"
+            bad = judge(row, tdiv, amp)
+            ok &= not bad
+            rate = "-" if row["dt"] == "-" else f"{1 / float(row['dt']) / 1e6:g}M"
+            freq = fmt(row["freq"], ".1f") if tdiv >= 1e-3 else "-"
+            lines.append(f"{n:<6}{name:<14}{words:<16}{label:<14}{rate:<10}{row['frames']:>7}{row['wrong']:>7}"
+                         f"{row['dropped']:>6}  {freq:<10}{fmt(row['top']):<8}{fmt(row['base']):<8}"
                          + ("ok" if not bad else "; ".join(bad)))
-        for c in (2, 3, 4):
-            scope.w(f":CHANnel{c}:DISPlay OFF")
-        if gen:
-            scope.w(":SOURce1:OUTPut OFF")
-        tally.setdefault(aligned, []).append(ok)
+        try:
+            for c in (2, 3, 4):
+                scope.w(f":CHANnel{c}:DISPlay OFF")
+            scope.w(":TRIGger:EDGE:SLOPe POSitive")
+            if gen:
+                scope.w(":SOURce1:OUTPut OFF")
+        except LinkError:
+            pass
+        tally.setdefault(name, []).append(ok)
+        raw.flush()
     lines.append("")
-    for aligned, oks in tally.items():
-        what = "running acquisition" if aligned is None else f"alignment {'measured' if aligned else 'off'}"
-        lines.append(f"{what}: {sum(oks)} of {len(oks)} starts without a fault")
+    for name, oks in tally.items():
+        lines.append(f"{name}: {sum(oks)} of {len(oks)} starts without a fault")
     if not a.no_restart:
-        ssh(a.host, f"rm -f {ALIGN_OFF}")
+        set_variant(a.host, "default")
+        lines.append("the variant files are removed; the next start is the default")
     raw.close()
     summary = "\n".join(lines) + "\n"
     open(os.path.join(folder, "summary.txt"), "w").write(summary)
@@ -265,7 +307,7 @@ def main():
     path = out.strip().splitlines()[-1] if out.strip() else ""
     if path.startswith("/oos/"):
         subprocess.run(["scp"] + SSH + [f"root@{a.host}:{path}", folder])
-    print(f"mho-test: {folder} holds summary.txt and the report; attach both to your GitHub issue")
+    print(f"mho-test: {folder} holds summary.txt, raw.txt and the report; attach the three to your GitHub issue")
     return 0
 
 

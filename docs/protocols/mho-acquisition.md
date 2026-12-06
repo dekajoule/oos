@@ -980,7 +980,14 @@ writes them to both ADCs after every plan in place of the recording's (`/oos/mho
   with it the trace stayed clean;
 - both read the same codes (0x1030 at step 0: 0x00a200a2 for ADC 1, 0x00a100a1 for ADC 2) and wrote 0x1414 and 0x1111.
 
-On by default from mho-dev-71. The zoom slots
+On by default from mho-dev-71. **Seen on the unit** (skluehspies' MHO98, mho-dev-71, `tools/mho-test.py`, issue #491;
+generator 1's 1 kHz square on CH1, rising edge at the middle, four starts, two with the alignment and two without):
+from 5 ns to 1 us/div (4 and 1 GSa/s), with two and four channels at 1 us/div, no frame on the falling edge; at 10 us,
+100 us and 2 ms/div (50, 10 and 0.5 MSa/s, the stock system's decimation: 0x10d0 = 0, 0x1004 bit 2 set from 5 us/div)
+about half of the frames on the falling edge in every start, with and without the alignment (at 100 us and 2 ms/div
+the nearest rising edge then lies half a period away, so the frame is dropped); at 10 ms/div the test cannot tell (a
+half period is within the window the screen moves the trigger point by). So the frames on the other slope at these
+rates have another cause than the ADCs' alignment; not yet known. The zoom slots
 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
 
 **Seen on the unit** (JimmyPedersen's MHO934, mho-dev-51, issue #248; the probe compensation signal on all four

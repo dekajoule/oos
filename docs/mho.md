@@ -130,21 +130,24 @@ left out, so the file can be attached to the GitHub issue as it is: `scp root@<s
 
 ## Testing a build
 
-From mho-dev-71 on, one command on a computer tests a build in about 25 minutes, with generator 1 on CH1 through a
-BNC cable (or `--source comp`: a probe on the probe compensation output):
+From mho-dev-71 on, one command on a computer tests a build, with generator 1 on CH1 through a BNC cable (or
+`--source comp`: a probe on the probe compensation output):
 
 ```sh
-python3 mho-test.py <scope>
+python3 mho-test.py <scope> [--starts N] [--variants fast,arm-no-reset,...]
 ```
 
-It starts the acquisition four times, with and without the ADCs' alignment measured in turns, and each time steps
-through eight time bases from 5 ns to 10 ms/div and through two, then four channels at 1 us/div. For each step it
-counts from the screen's log the frames on the wrong slope's edge and the frames dropped, reads the frequency, top,
-base and the extremes over SCPI, and judges the step: a spike beyond the square's levels, a wrong frequency (from
-1 ms/div), a frame on the wrong slope. The folder `mho-test-<date>` gets `summary.txt` (one row per step, the starts
-without a fault counted at the end), `raw.txt` and the scope's report; attach the summary and the report to the
-GitHub issue. `--no-restart` tests the running acquisition once, `--starts N` sets the starts of each kind. It uses
-ssh as root and SCPI (port 5555), and leaves the scope in the default: the alignment measured, the generator off.
+It starts the acquisition N times (default 2) in each variant, in turns: the default, without the ADCs' alignment
+measured (`align-off`), and each variant named (`fast`, `arm-no-reset`, `arm-pause`, `s1000-stock`, `no-adc-sync`:
+the files in `/oos` the acquisition reads at its start, `VARIANTS` in the tool). After each start it steps through ten
+time bases from 5 ns to 10 ms/div, two and four channels at 1 us/div, the falling slope at three time bases and the
+trigger level at a quarter and three quarters of the square. For each step it counts from the screen's log the frames
+on the wrong slope's edge and the frames dropped, reads the frequency, top, base and the extremes over SCPI, and judges
+the step: a spike beyond the square's levels, a wrong frequency (from 1 ms/div), a frame on the wrong slope. The folder
+`mho-test-<date>` gets `summary.txt` (one row per step, the starts without a fault per variant at the end), `raw.txt`
+(the screen's log of every step) and the scope's report; attach the three to the GitHub issue. `--no-restart` tests
+the running acquisition once. It uses ssh as root and SCPI (port 5555), takes about six minutes per start, and leaves
+the scope in the default: no variant file, the generator off.
 
 ## Working on the MHO900
 
