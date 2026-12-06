@@ -8,10 +8,11 @@
 //! value it had before. `perf.clocks = off` in system.conf (or OOS_CLOCKS=0) leaves them alone; on by default, verified
 //! on the unit (DHO924S, 2026-11-25; ADR 0010). While the GPU helper runs the GPU's floor is `GPU_HELPER_HZ` (`gpu.rs`), with or
 //! without the switch. Each floor is the lowest step of the device's table at or above it (the highest step where the
-//! table has none), never below the minimum already set. A minimum found at one of these floors without this run
-//! having set it was left by an oos-ui that ended while running (a crash): it is taken as the table's lowest step.
+//! table has none), never below the minimum already set. A tmpfs receipt keeps the prior minimum across a process restart.
 //! Thermal limits still win: the kernel caps a minimum above the maximum the cooling leaves. A floor counts as set
 //! only when its minimum reads back as written; a capped one is said once and written again a second later.
+
+mod receipt;
 
 use std::path::{Path, PathBuf};
 
@@ -43,8 +44,6 @@ struct Clock {
     min: PathBuf,
     steps: Vec<u64>,
     floor: Option<u64>,
-    /// every floor this module sets on it
-    own: &'static [u64],
 }
 
 fn number(p: &Path) -> Option<u64> {
@@ -64,7 +63,7 @@ fn clocks(root: &Path, want: Want) -> Vec<Clock> {
         let d = cpu.join(format!("cpu{}/cpufreq", big));
         let steps = std::fs::read_to_string(d.join("scaling_available_frequencies")).unwrap_or_default();
         let floor = want.running.then_some(CPU_RUN_KHZ);
-        out.push(Clock { min: d.join("scaling_min_freq"), steps: parse(&steps), floor, own: &[CPU_RUN_KHZ] });
+        out.push(Clock { min: d.join("scaling_min_freq"), steps: parse(&steps), floor });
     }
     let mut gpus: Vec<PathBuf> = std::fs::read_dir(root.join("class/devfreq"))
         .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".gpu")).map(|e| e.path()).collect())
@@ -74,7 +73,7 @@ fn clocks(root: &Path, want: Want) -> Vec<Clock> {
         let steps = std::fs::read_to_string(d.join("available_frequencies")).unwrap_or_default();
         let floor =
             [want.running.then_some(GPU_RUN_HZ), want.gpu_helper.then_some(GPU_HELPER_HZ)].into_iter().flatten().max();
-        out.push(Clock { min: d.join("min_freq"), steps: parse(&steps), floor, own: &[GPU_RUN_HZ, GPU_HELPER_HZ] });
+        out.push(Clock { min: d.join("min_freq"), steps: parse(&steps), floor });
     }
     out
 }
@@ -93,16 +92,35 @@ impl Floors {
     /// of `want`: a raised minimum without a floor goes back to its value before; nothing for a clock already where it
     /// should be, or without a table or a readable minimum. Reads only.
     pub fn plan(&self, root: &Path, want: Want) -> Vec<(PathBuf, u64, u64)> {
+        self.targets(root, want, &mut Vec::new())
+            .into_iter()
+            .filter(|(_, now, target, _)| now != target)
+            .map(|(p, _, target, base)| (p, target, base))
+            .collect()
+    }
+
+    fn targets(&self, root: &Path, want: Want, errors: &mut Vec<String>) -> Vec<(PathBuf, u64, u64, u64)> {
         let mut out = Vec::new();
         for c in clocks(root, want) {
-            let (Some(now), Some(&lowest)) = (number(&c.min), c.steps.iter().min()) else { continue };
             let saved = self.saved.iter().find(|s| s.0 == c.min).map(|s| s.1);
-            let left = c.own.iter().any(|&f| step(&c.steps, f) == Some(now)) && now != lowest;
-            let base = saved.unwrap_or(if left { lowest } else { now });
-            let target = c.floor.and_then(|f| step(&c.steps, f)).map_or(base, |s| s.max(base));
-            if target != now {
-                out.push((c.min, target, base));
-            }
+            let Some(now) = number(&c.min) else {
+                if saved.is_some() || c.floor.is_some() {
+                    errors.push(format!("{}: cannot read minimum", c.min.display()));
+                }
+                continue;
+            };
+            let base = saved.unwrap_or(now);
+            let target = match c.floor {
+                Some(f) => match step(&c.steps, f) {
+                    Some(s) => base.max(s),
+                    None => {
+                        errors.push(format!("{}: missing clock steps", c.min.display()));
+                        continue;
+                    }
+                },
+                None => base,
+            };
+            out.push((c.min, now, target, base));
         }
         out
     }
@@ -123,33 +141,61 @@ impl Floors {
         mut write: impl FnMut(&Path, u64) -> std::io::Result<()>,
     ) -> Vec<String> {
         let mut errors = Vec::new();
-        self.saved.retain(|(path, _)| {
-            let there = path.exists();
-            if !there {
+        let file = receipt::path(root);
+        self.saved = match receipt::load(&file, root) {
+            Ok(saved) => saved,
+            Err(e) => return vec![format!("{}: {e}", file.display())],
+        };
+        let targets = self.targets(root, want, &mut errors);
+        let mut pending = self.saved.clone();
+        for (path, now, target, base) in &targets {
+            if now != target && !pending.iter().any(|s| &s.0 == path) {
+                pending.push((path.clone(), *base));
+            }
+        }
+        if pending != self.saved {
+            if let Err(e) = receipt::store(&file, root, &pending) {
+                return vec![format!("{}: {e}", file.display())];
+            }
+        }
+        self.saved = pending.clone();
+        pending.retain(|(path, _)| match path.try_exists() {
+            Ok(false) => {
                 errors.push(format!("{}: gone, its floor is dropped", path.display()));
+                false
             }
-            there
+            _ => {
+                if !targets.iter().any(|t| t.0 == *path) && errors.is_empty() {
+                    errors.push(format!("{}: clock unavailable", path.display()));
+                }
+                true
+            }
         });
-        for (path, v, base) in self.plan(root, want) {
-            if let Err(e) = write(&path, v) {
-                errors.push(format!("{}: {}", path.display(), e));
-                continue;
+        for (path, now, target, base) in targets {
+            if now != target {
+                if let Err(e) = write(&path, target) {
+                    errors.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+                let actual = number(&path);
+                if actual != Some(target) {
+                    errors.push(format!(
+                        "{}: wrote {}, reads {}",
+                        path.display(),
+                        target,
+                        actual.map_or("nothing".into(), |n| n.to_string())
+                    ));
+                    continue;
+                }
             }
-            let now = number(&path);
-            if now != Some(v) {
-                errors.push(format!(
-                    "{}: wrote {}, reads {}",
-                    path.display(),
-                    v,
-                    now.map_or("nothing".into(), |n| n.to_string())
-                ));
+            if target == base {
+                pending.retain(|entry| entry.0 != path);
             }
-            let at = self.saved.iter().position(|s| s.0 == path);
-            match (at, now) {
-                // back at the value before: no longer raised
-                (Some(i), Some(n)) if n == base => drop(self.saved.remove(i)),
-                (None, Some(n)) if n != base => self.saved.push((path, base)),
-                _ => {}
+        }
+        if pending != self.saved {
+            match receipt::store(&file, root, &pending) {
+                Ok(()) => self.saved = pending,
+                Err(e) => errors.push(format!("{}: {e}", file.display())),
             }
         }
         errors
@@ -161,32 +207,53 @@ const OFF: crate::sysconf::Flag = crate::sysconf::Flag { key: "perf.clocks", env
 
 /// The floors of the scope (`/sys`) and what they are for now.
 #[cfg(target_os = "linux")]
-static STATE: std::sync::Mutex<(Option<Want>, Floors, bool, Option<std::time::Instant>)> =
-    std::sync::Mutex::new((None, Floors { saved: Vec::new() }, false, None));
+static STATE: std::sync::Mutex<Controller> = std::sync::Mutex::new(Controller {
+    want: Want { running: false, gpu_helper: false },
+    applied: None,
+    retry: None,
+    floors: Floors { saved: Vec::new() },
+});
 
-/// `change` on what the floors are for; writes the minimums of `/sys` at the first call and when that changed. A write
-/// that failed is tried again a second later (a floor left raised by a failed restore is put back once it can be); the
-/// errors are said once. Not in the tests of oos-ui: they use `Floors` with a directory of their own.
+#[cfg(any(test, target_os = "linux"))]
+struct Controller {
+    want: Want,
+    applied: Option<Want>,
+    retry: Option<std::time::Instant>,
+    floors: Floors,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Controller {
+    fn update(&mut self, root: &Path, now: std::time::Instant, change: impl FnOnce(&mut Want)) -> Vec<String> {
+        let previous = self.want;
+        change(&mut self.want);
+        if self.applied == Some(self.want) || (previous == self.want && self.retry.is_some_and(|due| now < due)) {
+            return Vec::new();
+        }
+        let errors = self.floors.apply(root, self.want);
+        if errors.is_empty() {
+            self.applied = Some(self.want);
+            self.retry = None;
+        } else {
+            self.applied = None;
+            if self.retry.replace(now + std::time::Duration::from_secs(1)).is_some() {
+                return Vec::new();
+            }
+        }
+        errors
+    }
+}
+
 fn update(change: impl FnOnce(&mut Want)) {
     #[cfg(target_os = "linux")]
     if !cfg!(any(test, feature = "testkit")) {
-        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let (want, floors, said, retry) = &mut *g;
-        let mut new = want.unwrap_or_default();
-        change(&mut new);
-        let due = retry.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
-        if *want != Some(new) && due {
-            let errors = floors.apply(Path::new("/sys"), new);
-            if errors.is_empty() {
-                (*want, *retry) = (Some(new), None);
-            } else {
-                // `want` stays as it was, so the next call writes again
-                *retry = Some(std::time::Instant::now());
-                if !*said {
-                    eprintln!("oos-ui: clock floor: {}", errors.join(", "));
-                    *said = true;
-                }
-            }
+        let errors = STATE.lock().unwrap_or_else(|e| e.into_inner()).update(
+            Path::new("/sys"),
+            std::time::Instant::now(),
+            change,
+        );
+        if !errors.is_empty() {
+            eprintln!("oos-ui: clock floor: {}", errors.join(", "));
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -281,14 +348,69 @@ mod tests {
         f.apply(&root, Want::default());
         assert_eq!(mins(&root), (1800000, 800000000, 200000000));
         std::fs::remove_dir_all(&root).unwrap();
-        // floors left by an oos-ui that ended while running: the lowest steps once it stops, 400 MHz with the helper
-        let root = rk3399(1416000, 600000000);
-        let mut f = Floors::default();
-        f.apply(&root, HELPER);
-        assert_eq!(mins(&root), (408000, 400000000, 200000000));
-        f.apply(&root, Want::default());
-        assert_eq!(mins(&root), (408000, 200000000, 200000000));
+        // A fresh controller can restore a non-default minimum after a crash.
+        let root = rk3399(816000, 400000000);
+        Floors::default().apply(&root, RUN);
+        Floors::default().apply(&root, Want::default());
+        assert_eq!(mins(&root), (816000, 400000000, 200000000));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn failed_restores_survive_restart_until_verified() {
+        let root = rk3399(816000, 400000000);
+        let receipt = receipt::path(&root);
+        let mut f = Floors::default();
+        assert!(f
+            .apply_with(&root, RUN, |p, v| {
+                assert_eq!(super::receipt::load(&receipt, &root)?.len(), 2);
+                std::fs::write(p, v.to_string())
+            })
+            .is_empty());
+        let errors = f.apply_with(&root, Want::default(), |p, _| {
+            if p.ends_with("min_freq") {
+                return Err(std::io::Error::other("write failed"));
+            }
+            Ok(())
+        });
+        assert_eq!(errors.len(), 2);
+        let cpu = root.join("devices/system/cpu/cpu4/cpufreq/scaling_min_freq");
+        std::fs::write(&cpu, "?").unwrap();
+        let errors = Floors::default().apply(&root, Want::default());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("cannot read"));
+        assert!(receipt.exists());
+        std::fs::write(cpu, "1200000").unwrap();
+        assert!(Floors::default().apply(&root, Want::default()).is_empty());
+        assert_eq!(mins(&root), (816000, 400000000, 200000000));
+        assert!(!receipt.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_or_unpublishable_receipts_leave_minima_alone() {
+        let root = rk3399(CPU_RUN_KHZ, GPU_HELPER_HZ);
+        let file = receipt::path(&root);
+        let mut controller =
+            Controller { want: Want::default(), applied: None, retry: None, floors: Floors::default() };
+        let now = std::time::Instant::now();
+        std::fs::write(&file, "class/devfreq/ff9a0000.gpu/min_freq\t1\n../other\t1\n").unwrap();
+        assert_eq!(controller.update(&root, now, |w| *w = RUN).len(), 1);
+        std::fs::remove_file(&file).unwrap();
+        // Force publication to fail before the first raise.
+        let stage = root.join("oos-clockfloor.new");
+        std::fs::create_dir(&stage).unwrap();
+        assert!(controller.update(&root, now + std::time::Duration::from_secs(1), |_| {}).is_empty());
+        assert_eq!(mins(&root), (CPU_RUN_KHZ, GPU_HELPER_HZ, 200000000));
+        std::fs::remove_dir(stage).unwrap();
+        assert!(controller.update(&root, now + std::time::Duration::from_secs(1), |_| {}).is_empty());
+        assert!(!file.exists());
+        assert!(controller.update(&root, now + std::time::Duration::from_secs(2), |_| {}).is_empty());
+        assert_eq!(mins(&root).1, GPU_RUN_HZ);
+        assert!(controller.update(&root, now + std::time::Duration::from_secs(2), |w| *w = Want::default()).is_empty());
+        assert_eq!(mins(&root), (CPU_RUN_KHZ, GPU_HELPER_HZ, 200000000));
+        assert!(!file.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // Break it catches: a value outside the table written, a write on a SoC whose cores are all alike, a panic or a
