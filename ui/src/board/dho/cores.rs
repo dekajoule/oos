@@ -58,7 +58,10 @@ impl Window {
     fn of(&mut self, n: usize) -> &Window {
         if self.h.len() != n {
             let d = 2.0 * std::f64::consts::PI / (n - 1) as f64;
-            self.h = (0..n).map(|k| (0.5 - 0.5 * (d * k as f64).cos()) as f32).collect();
+            self.h.resize(n, 0.0);
+            for (k, h) in self.h.iter_mut().enumerate() {
+                *h = (0.5 - 0.5 * (d * k as f64).cos()) as f32;
+            }
             self.wt = [0.0; P];
             for (k, &h) in self.h.iter().enumerate() {
                 self.wt[k % P] += h as f64;
@@ -72,13 +75,19 @@ impl Cores {
     /// Takes the core offsets off the words `w` of channel `key.1`. Returns the turn applied (word k had the offset
     /// of phase (k + turn) % 8 of the learnt pattern), None when the frame was left as it is.
     pub fn apply(&mut self, key: Key, w: &mut [u16]) -> Option<usize> {
+        let correction = self.learn(key, w)?;
+        correction.apply(w);
+        Some(correction.turn)
+    }
+
+    /// Learn from unmodified words in acquisition order. The correction belongs only to this frame.
+    pub(super) fn learn(&mut self, key: Key, w: &[u16]) -> Option<Correction> {
         let (c, n) = estimate_with(w, &mut self.win)?;
         let e = self.learnt.entry(key).or_default();
         if e.n == 0.0 || e.misfit >= MISFITS {
             // the first frame is the pattern
             *e = Learnt { l: c, n, misfit: 0 };
-            take_off(w, &c, 0);
-            return Some(0);
+            return Some(Correction::new(&c, 0));
         }
         let score = |s: usize| (0..P).map(|p| c[p] * e.l[(p + s) % P]).sum::<f64>();
         let s = (0..P).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap_or(0);
@@ -103,9 +112,7 @@ impl Cores {
             }
             e.n = (e.n + n).min(MEMORY);
         }
-        let l = e.l;
-        take_off(w, &l, s);
-        Some(s)
+        Some(Correction::new(&e.l, s))
     }
 
     /// The learnt pattern of `key` (codes, phase 0 first) and the samples it stands for.
@@ -115,17 +122,29 @@ impl Cores {
     }
 }
 
-/// Word k less the offset of phase (k + turn) % 8, rounded to whole codes.
-fn take_off(w: &mut [u16], l: &[f64; P], turn: usize) {
-    let off: [i32; P] = std::array::from_fn(|k| l[(k + turn) % P].round() as i32);
-    let (blocks, rest) = w.as_chunks_mut::<P>();
-    for x in blocks {
-        for p in 0..P {
-            x[p] = (x[p] as i32 - off[p]).clamp(0, 65535) as u16;
-        }
+/// Rounded offsets in sample order, independent of subsequent learning.
+#[derive(Clone, Copy)]
+pub(super) struct Correction {
+    offsets: [i32; P],
+    turn: usize,
+}
+
+impl Correction {
+    fn new(pattern: &[f64; P], turn: usize) -> Self {
+        Self { offsets: std::array::from_fn(|k| pattern[(k + turn) % P].round() as i32), turn }
     }
-    for (p, x) in rest.iter_mut().enumerate() {
-        *x = (*x as i32 - off[p]).clamp(0, 65535) as u16;
+
+    /// Apply to the original frame in place, without access to the learner.
+    pub(super) fn apply(self, w: &mut [u16]) {
+        let (blocks, rest) = w.as_chunks_mut::<P>();
+        for x in blocks {
+            for p in 0..P {
+                x[p] = (x[p] as i32 - self.offsets[p]).clamp(0, 65535) as u16;
+            }
+        }
+        for (p, x) in rest.iter_mut().enumerate() {
+            *x = (*x as i32 - self.offsets[p]).clamp(0, 65535) as u16;
+        }
     }
 }
 
@@ -264,6 +283,42 @@ mod tests {
             }
         }
         assert!(fixed.is_some_and(|i| i <= MISFITS as usize + 2), "{fixed:?}");
+    }
+
+    #[test]
+    fn corrections_survive_relearning_and_shuffled_application() {
+        let key = (1, 0, 1_250_000_000);
+        let mut sequential = Cores::default();
+        let mut ordered = Cores::default();
+        let mut rng = Rng(5);
+        let mut jobs = Vec::new();
+        for i in 0..(MISFITS as usize + 8) {
+            let n = if i == 2 { MIN - 1 } else { 12503 };
+            let cyc = if i == 0 { 0.125 } else { 0.013 };
+            let raw = frame(&mut rng, n, 15000.0, cyc, i % P, &UNIT);
+            let mut expected = raw.clone();
+            let turn = sequential.apply(key, &mut expected);
+            let correction = ordered.learn(key, &raw);
+            assert_eq!(correction.map(|c| c.turn), turn);
+            assert_eq!(ordered.pattern(key), sequential.pattern(key));
+            if i == 1 || i == 2 || i == MISFITS as usize + 1 {
+                assert!(correction.is_none());
+            }
+            if i == MISFITS as usize + 2 {
+                assert_eq!(turn, Some(0));
+                assert_eq!(ordered.pattern(key).unwrap().1, n as f64);
+            }
+            jobs.push((raw, expected, correction));
+        }
+        drop(ordered);
+        // Apply odd-indexed frames backwards, then even-indexed frames forwards.
+        for i in (1..jobs.len()).step_by(2).rev().chain((0..jobs.len()).step_by(2)) {
+            let (raw, expected, correction) = &mut jobs[i];
+            if let Some(c) = correction {
+                c.apply(raw);
+            }
+            assert_eq!(raw, expected, "frame {i}");
+        }
     }
 
     /// Without a pattern (cores that match), the correction stays at the noise: it adds next to nothing.
