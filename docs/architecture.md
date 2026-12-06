@@ -478,3 +478,21 @@ close leaves it writable, and RAM-only storage needs no reopen. Only a failed re
 disabled. A toast explains that changes cannot be saved.
 This policy is host-tested with injected time and event-controlled
 writes, not yet verified on hardware.
+
+`oos-ui --safe` starts with the default setup: neither `/tmp/oos-ui.setup` nor the card's copy is restored, and the
+toast "Safe start: defaults" says so (it may pass while the start-up screen shows; the line on stderr is the record).
+The RAM copy is removed, so a later restart without `--safe` in the same boot does not load it again; when it cannot
+be removed, it is emptied instead (an empty setup restores the defaults), and stderr says which happened. When `/oos`
+is mounted read-write by `/proc/mounts`, the card's copy is renamed to `oos-ui.setup.bad`; earlier ones move on to
+`.bad.1` and `.bad.2`, and the oldest is dropped, so at most three are kept. Once that rename is done the copy counts
+as set aside, also when the directory sync after it fails (stderr says so). The defaults then take the card's place
+as any setup does: after the stability window, or earlier when a clean quit or the power key flushes them. The window
+guards against promoting a setup that crashes oos-ui while it runs; the crashing setup is already kept as `.bad`, and
+the defaults are safe to write. Without `/oos`, with `/oos` read-only, while the update state names an image on trial
+(or cannot be read: the start-up watcher judges a trial), or when moving the older copies on or renaming it fails, the
+card's copy is not renamed (older `.bad` copies may have moved on already), and the rest of the process keeps setups
+in RAM only, so the card's copy stays as it was. When the card may be written but holds no copy (a later safe start
+of the same crash series, after the first set it aside), there is nothing to keep, and the defaults reach the card
+after the window as usual. The system settings (`/oos/system.conf`) and the RUN latch of [memory.md](memory.md) are
+read as on every start. This is host-tested with temporary directories, injected mount tables and an injected sync
+failure, not yet verified on hardware.
