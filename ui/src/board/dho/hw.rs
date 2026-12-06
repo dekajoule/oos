@@ -840,8 +840,8 @@ fn cut_wait(
 }
 
 /// Self-calibration (selfcal.rs) on `unit` with the tables `c`, the ADC cores first from `adc_base` when given, for
-/// the channels and the AFE zero of `req`; the result saved to /oos/cal. The progress goes to `out`; the line for the
-/// status when it is done.
+/// the channels and the AFE zero of `req`; the result published as a new set in /oos/cal (`calfile::publish`). The
+/// progress goes to `out`; the line for the status when it is done.
 #[cfg(any(target_os = "linux", test))]
 fn self_cal(
     unit: &mut dyn oos_hal::dho::selfcal::CalHw,
@@ -857,13 +857,8 @@ fn self_cal(
         lock(&prog_out).cal_progress = Some((d, t, s.to_string()));
     });
     match r {
-        Ok(r) => oos_hal::dho::selfcal::save(&r, cal_dir).map(|files| {
-            format!(
-                "{} configurations, largest change {:.2} %, saved {}",
-                r.measured,
-                r.worst * 100.0,
-                files.join(", ")
-            )
+        Ok(r) => oos_hal::dho::selfcal::save(&r, cal_dir).map(|set| {
+            format!("{} configurations, largest change {:.2} %, saved {}", r.measured, r.worst * 100.0, set)
         }),
         Err(e) => Err(e),
     }

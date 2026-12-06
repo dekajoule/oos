@@ -6,7 +6,7 @@
 //! 801-row scale table of a bandwidth block (2.5). The algorithms run against `CalHw`, so the
 //! host tests drive them with a model of the AFE and ADC; on the unit `CalHw` applies the AFE ops over the GPIO SPI
 //! bus and reads the FPGA ADC measure unit. Results are kept in memory; the caller decides whether they are written,
-//! and only to OOS's own directory (`calfile::OOS_CAL_DIR`).
+//! and only as a new set in OOS's own directory (`calfile::OOS_CAL_DIR`, `calfile::publish`).
 //!
 //! Deviations from the stock system [A]: the DAC search measures both window ends first and bisects on the sign of the error
 //! (stock uses a fixed direction per input-gain path); the input mode is taken from the r07 shadow.
@@ -146,16 +146,18 @@ pub fn run_all_with(
     Ok(r)
 }
 
-/// Writes the results to OOS's own files (the current OOS file, else the factory file, as the base for the rows and
-/// channels not calibrated). Returns the files written.
-pub fn save(r: &Results, rigol_dir: &str) -> Result<Vec<String>, String> {
+/// Publishes the results as OOS's new calibration set (`calfile::publish`, self-cal.md 7.3). The tables are edited
+/// on the copies in use (the selected set, else the flat or the factory file) for the rows and channels not
+/// calibrated; the files the run did not make complete the set unchanged.
+pub fn save(r: &Results, rigol_dir: &str) -> Result<crate::dho::calfile::Published, String> {
     save_in(r, crate::dho::calfile::OOS_CAL_DIR, rigol_dir)
 }
 
-fn save_in(r: &Results, oos_dir: &str, rigol_dir: &str) -> Result<Vec<String>, String> {
+fn save_in(r: &Results, oos_dir: &str, rigol_dir: &str) -> Result<crate::dho::calfile::Published, String> {
     use crate::dho::calfile;
+    let own = calfile::own_dir(oos_dir);
     let base = |n: &str| -> Result<Vec<u8>, String> {
-        let (b, _) = calfile::load_first(n, &[oos_dir, rigol_dir]).ok_or(format!("no valid {}", n))?;
+        let (b, _) = calfile::current_in(n, &own, rigol_dir).ok_or(format!("no valid {}", n))?;
         Ok(calfile::parse(&b).map_err(|e| format!("{}: {:?}", n, e))?.to_vec())
     };
     let mut files = Vec::new();
@@ -175,8 +177,7 @@ fn save_in(r: &Results, oos_dir: &str, rigol_dir: &str) -> Result<Vec<String>, S
         files.push(("cal_afe_zero.hex", p));
     }
     let payloads: Vec<_> = files.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
-    calfile::save_all(oos_dir, &payloads, stamp).map_err(|e| e.to_string())?;
-    Ok(files.iter().map(|(name, _)| format!("{oos_dir}/{name}")).collect())
+    calfile::publish(oos_dir, rigol_dir, &payloads, stamp).map_err(|e| e.to_string())
 }
 
 // ---- ADC core gain & offset (self-cal.md 14) -------------------------------------------------------------------
@@ -913,9 +914,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("oos-selfcal-reject-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         let dir = TestDir(path);
-        let stamp = (2000, 1, 1, 0, 0, 0);
-        for (name, size) in [("cal_vertical.hex", 4 * 801 * 56), ("cal_adc.hex", 0x738), ("cal_afe_zero.hex", 320)] {
-            fs::write(dir.0.join(name), calfile::build(&vec![1; size], stamp)).unwrap();
+        for name in calfile::SET_FILES {
+            fs::write(dir.0.join(name), crate::dho::madeup::file([0, 1, 2, 3], name)).unwrap();
         }
         let snapshot = || -> BTreeMap<_, _> {
             fs::read_dir(&dir.0)
@@ -938,6 +938,38 @@ mod tests {
         let err = save_in(&results, path, path).unwrap_err();
         assert_eq!(err, "cal_vertical.hex: group 0, CH2: expected 801 records, got 800");
         assert!(before == snapshot(), "a calibration file or sidecar changed");
+    }
+
+    /// The self-cal's results become one new set: the tables edited on the copies in use, the file the run did not
+    /// make copied in; the flat files stay as they are.
+    #[test]
+    fn results_are_published_as_one_set() {
+        use crate::dho::{calfile, madeup};
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("oos-selfcal-set-{}", std::process::id()));
+        let (oos, factory) = (root.join("oos"), root.join("factory"));
+        fs::create_dir_all(&oos).unwrap();
+        fs::create_dir_all(&factory).unwrap();
+        for name in calfile::SET_FILES {
+            fs::write(factory.join(name), madeup::file([0, 1, 2, 3], name)).unwrap();
+        }
+        fs::write(oos.join("cal_afe_zero.hex"), madeup::file([1, 0, 2, 3], "cal_afe_zero.hex")).unwrap();
+        let flat = fs::read(oos.join("cal_afe_zero.hex")).unwrap();
+        let (o, f) = (oos.to_str().unwrap(), factory.to_str().unwrap());
+        let block: Vec<Rec> = madeup::afe_cal([0, 1, 2, 3]).block(1, 2);
+        let results = Results { zero: vec![(3, [7; 20])], blocks: vec![(1, 2, block.clone())], ..Results::default() };
+        let p = save_in(&results, o, f).unwrap();
+        assert_eq!((p.set, p.new.clone()), (1, vec!["cal_afe_zero.hex", "cal_vertical.hex"]));
+        assert_eq!(p.kept, vec![("cal_adc.hex", f.to_string())]);
+        assert_eq!(calfile::selection(o).selected, calfile::Selected::Set(1));
+        let read = |n: &str| calfile::current(n, o, f).unwrap();
+        assert_eq!(read("cal_adc.hex").0, fs::read(factory.join("cal_adc.hex")).unwrap());
+        // the zero table edited on OOS's flat copy, channel 4 only
+        let zero = read("cal_afe_zero.hex").0;
+        let want = zero_payload(calfile::parse(&flat).unwrap(), 3, &[7; 20]);
+        assert_eq!((calfile::parse(&zero).unwrap(), read("cal_afe_zero.hex").1), (&want[..], p.dir.clone()));
+        assert_eq!(fs::read(oos.join("cal_afe_zero.hex")).unwrap(), flat, "the flat file is never written");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -23,7 +23,7 @@ Register notation as in `afe-settings.md`: `rNN` = AFE shadow of register NN, `W
 - The AFE zero item does not use the ADC at all: it trims internal amplifier offsets by binary searches against
   comparators inside the AFE (status bits of AFE reg 0).
 - Results have the format of `cal_adc.hex`, `cal_afe_zero.hex`, `cal_vertical.hex`, in the checked container (7.1, 2 x
-  CRC32). OOS writes them to `/oos/cal` only.
+  CRC32). OOS writes them to `/oos/cal` only, as one set (7.3).
 - Never-do items: the *DDR* item (FPGA SPI-flash erase/program, then a forced power cycle), every write to `/rigol/data`,
   deleting calibration files (section 8).
 
@@ -36,8 +36,9 @@ must be pressed twice within 10 s; the first press shows the preconditions (sect
 AFEs in the acquisition thread. A roll acquisition is stopped first. Status shows configurations done of total, the
 current channel and pass. Cancel ends the run at the next configuration and nothing is kept.
 
-On success the results are saved to `/oos/cal` and take effect at the next set-up. `oos-fpgad selfcal
-entry|probe|zero|vertical|all` does the same from the command line. `--save` writes to `/oos/cal` only.
+On success the results are published as a new calibration set in `/oos/cal` (7.3) and take effect at the next set-up.
+`oos-fpgad selfcal entry|probe|zero|vertical|all` does the same from the command line. `--save` publishes to
+`/oos/cal` only.
 
 ### 1.2 Items and order
 
@@ -336,7 +337,8 @@ data), is not followed: the flat files are read, and the selection carries a not
 `afe::Cal::load_from` (it returns the folder of each file, which oos-ui shows at the start) and
 `boot::CalFiles::load`.
 
-**Publication** (`calfile::publish`). The new results and, for the files the run did not measure, the copies the
+**Publication** (`calfile::publish`; oos-ui's System > Self-cal, `:CALibrate:STARt` and `oos-fpgad selfcal ...
+--save` publish through it). The new results and, for the files the run did not measure, the copies the
 readers use now (the selected set, else the flat file, else the factory file) form the new set in memory; each passes
 the check first. A set is always complete: copying a file in pins the values in use when the set was made. Then, in
 this order:
@@ -414,11 +416,12 @@ of 7.3, else the flat file) and falls back to `/rigol/data`, then `/rigol/data/d
 
 See 1.1. The start dialog states the preconditions of section 9, about 5 min per channel and pass, and the target
 directory. The result line gives the configurations measured, the largest relative change of S against the active table, and
-the files saved. The status text is also available over SCPI.
+the set published (its folder, the files with new results and the files kept). The status text is also available over
+SCPI.
 
 ## 13. OOS implementation and unit results
 
-Code: `hal::dho::calfile` (container, atomic save to `/oos/cal`, refuses /rigol), `hal::dho::selfcal` (algorithms against the
+Code: `hal::dho::calfile` (container, the set of 7.3 in `/oos/cal`, refuses /rigol), `hal::dho::selfcal` (algorithms against the
 `CalHw` trait, host model tests, `Unit` on the unit, `run_all`, `save`), `hal::dho::adc::measure`,
 `oos-fpgad selfcal entry|probe|zero|vertical|all`, oos-ui System > Self-cal (runs in the acquisition thread). OOS's own
 data partition: the last 16 MiB of `backup` (`oos-mount-data`, `blkdevparts=` in the OOS bootargs).
@@ -651,7 +654,7 @@ fields (+0x40). Delay fields are usually 0. OOS: skip, keep 0.
    per mode (20 rounds, |e| > 1.5 LSB, results outside -1024..1023 are a failure); cancel = failure.
 4. Host model test: 8 simulated cores with gain/offset errors, a permuted slot order; checks convergence and that a
    cancel returns an error.
-5. Save with `calfile::save("/oos/cal", "cal_adc.hex", ..)`.
+5. Publish with `calfile::publish` (7.3): the new `cal_adc.hex` in a new set.
 6. UI (System > Self-cal): item "ADC cores", run before Vertical, because the vertical levels depend on the core gains.
 
 ### 14.14 Checks on the unit
@@ -682,7 +685,7 @@ Volatile writes only:
 - Offsets outside -1024..1023 end the loop as not converged.
 
 `adc_plan` = table 14.7. `run_all_with` runs it before the vertical passes and hands the new trims to `configure`
-(`CalHw::use_cal_adc`), `save` writes `/oos/cal/cal_adc.hex` and `CalAdc::load` prefers it. UI: System > Self-cal > ADC cores
+(`CalHw::use_cal_adc`), `save` publishes the new `cal_adc.hex` in a set (7.3) and `CalAdc::load` prefers it. UI: System > Self-cal > ADC cores
 (off by default), fpgad `selfcal all --adc`. Host test: an 8-core model with the permuted order 0,2,1,3,4,6,5,7, gain errors
 up to 1.2 % and offsets up to 40 LSB converges (gain spread < 0.2 %, every slot within 1.5 LSB of mid-scale). It needs every
 input of the channel set disconnected.

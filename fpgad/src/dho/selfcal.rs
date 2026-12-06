@@ -194,7 +194,7 @@ fn on_unit<T>(
     run(&mut unit)
 }
 
-/// `selfcal adc`: only the ADC core gains/offsets of the channel; --save writes /oos/cal.
+/// `selfcal adc`: only the ADC core gains/offsets of the channel; --save publishes a new set in /oos/cal.
 #[cfg(target_os = "linux")]
 fn selfcal_adc(
     x: &Job,
@@ -227,15 +227,16 @@ fn selfcal_adc(
             row(base, &|n| CalAdc::off_at(ch, n))
         );
         if has("--save") {
-            calfile::save(calfile::OOS_CAL_DIR, "cal_adc.hex", new.payload(), calfile::now())
+            let p = calfile::publish(calfile::OOS_CAL_DIR, x.rigol, &[("cal_adc.hex", new.payload())], calfile::now())
                 .map_err(|e| e.to_string())?;
-            println!("  saved {}/cal_adc.hex", calfile::OOS_CAL_DIR);
+            println!("  published {}", p);
         }
         Ok(())
     })
 }
 
-/// `selfcal all`: the whole self-cal of the channel through hal (as System > Self-cal); --save writes /oos/cal.
+/// `selfcal all`: the whole self-cal of the channel through hal (as System > Self-cal); --save publishes a new set in
+/// /oos/cal.
 #[cfg(target_os = "linux")]
 fn selfcal_all(
     x: &Job,
@@ -262,9 +263,7 @@ fn selfcal_all(
         })?;
         println!("  {} configurations, largest change {:.2} %", r.measured, r.worst * 100.0);
         if has("--save") {
-            for f in sc::save(&r, rigol)? {
-                println!("  saved {}", f);
-            }
+            println!("  published {}", sc::save(&r, rigol)?);
         }
         Ok(())
     })
@@ -287,7 +286,7 @@ fn selfcal_afe(x: &Job, bar: Bar1, afe_bus: afe::GpioAfe, state: &seq::State) ->
     Ok(())
 }
 
-/// `selfcal zero`: the AFE zero trims against the table; --save writes /oos/cal.
+/// `selfcal zero`: the AFE zero trims against the table; --save publishes a new set in /oos/cal.
 #[cfg(target_os = "linux")]
 fn selfcal_zero(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::Instant) -> Result<(), String> {
     use oos_hal::dho::{calfile, selfcal as sc};
@@ -297,10 +296,11 @@ fn selfcal_zero(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::Insta
     println!("  new  {:?}\n  table {:?}  ({:.1} s)", z, cal.zero_trims(ch), t0.elapsed().as_secs_f64());
     if has("--save") {
         let (b, from) =
-            calfile::load_first("cal_afe_zero.hex", &[calfile::OOS_CAL_DIR, rigol]).ok_or("no cal_afe_zero.hex")?;
+            calfile::current("cal_afe_zero.hex", calfile::OOS_CAL_DIR, rigol).ok_or("no cal_afe_zero.hex")?;
         let p = sc::zero_payload(calfile::parse(&b).map_err(|e| format!("{:?}", e))?, ch, &z);
-        calfile::save(calfile::OOS_CAL_DIR, "cal_afe_zero.hex", &p, calfile::now()).map_err(|e| e.to_string())?;
-        println!("  saved {}/cal_afe_zero.hex (base: {})", calfile::OOS_CAL_DIR, from);
+        let set = calfile::publish(calfile::OOS_CAL_DIR, rigol, &[("cal_afe_zero.hex", &p)], calfile::now())
+            .map_err(|e| e.to_string())?;
+        println!("  published {} (base: {})", set, from);
     }
     Ok(())
 }
@@ -331,7 +331,8 @@ fn selfcal_probe(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), Strin
     Ok(())
 }
 
-/// `selfcal entry|vertical`: the gain configurations against the table; vertical --save writes /oos/cal.
+/// `selfcal entry|vertical`: the gain configurations against the table; vertical --save publishes a new set in
+/// /oos/cal.
 #[cfg(target_os = "linux")]
 fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::Instant) -> Result<(), String> {
     use oos_hal::dho::{calfile, selfcal as sc};
@@ -366,10 +367,11 @@ fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::I
         let mut nb = block.clone();
         sc::rebuild_scales(&mut nb, &keys, &got);
         let (b, from) =
-            calfile::load_first("cal_vertical.hex", &[calfile::OOS_CAL_DIR, rigol]).ok_or("no cal_vertical.hex")?;
+            calfile::current("cal_vertical.hex", calfile::OOS_CAL_DIR, rigol).ok_or("no cal_vertical.hex")?;
         let p = sc::vertical_payload(calfile::parse(&b).map_err(|e| format!("{:?}", e))?, &[(var, ch, nb)])?;
-        calfile::save(calfile::OOS_CAL_DIR, "cal_vertical.hex", &p, calfile::now()).map_err(|e| e.to_string())?;
-        println!("  saved {}/cal_vertical.hex block group {} CH{} (base: {})", calfile::OOS_CAL_DIR, var, ch + 1, from);
+        let set = calfile::publish(calfile::OOS_CAL_DIR, rigol, &[("cal_vertical.hex", &p)], calfile::now())
+            .map_err(|e| e.to_string())?;
+        println!("  published {} block group {} CH{} (base: {})", set, var, ch + 1, from);
     }
     Ok(())
 }

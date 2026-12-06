@@ -34,7 +34,8 @@
 //!                                          [--execute] [--save]
 //!                                          self-calibration (docs/protocols/self-cal.md), inputs open: `entry` measures one
 //!                                          gain configuration and compares it with the table, `zero` the AFE zero trims,
-//!                                          `vertical` one bandwidth block; --save writes only to /oos/cal (never /rigol)
+//!                                          `vertical` one bandwidth block; --save publishes a new set in /oos/cal only
+//!                                          (never /rigol; self-cal.md 7.3; OOS_CAL_PUBLISH_PAUSE=<step> waits 120 s there)
 //!   oos-fpgad afg sine|square|ramp|pulse|noise|dc --freq 1000 --ampl 1 [--offset 0] [--duty 50] [--symmetry 50]
 //!                 [--edge s] [--mod am|fm|pm --mod-rate Hz --depth % --dev Hz|deg --mod-shape sine|square|triangle|up|down]
 //!                 [--execute] | afg off [--execute]
