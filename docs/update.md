@@ -106,6 +106,20 @@ as after every OOS start). The next OOS start finds the mark in the state and sa
 does a power cut during the install in step 4 (then stock starts, `KRNL` was set before the write). A failed load or
 start (step 3) puts everything back and starts oos-ui again.
 
+The way back from a start that did not jump has these steps, in this order: the loaded kernel is forgotten, `/oos`
+is made writable again (`reopen`, a remount when that fails; only once it may have been closed), the handoff is
+cleared from the state with the failure as its last event, then, with the FPGA link still up, what was stopped comes
+back: the display subsystem is bound, every link that went down goes up, every route is put back, `/tmp/oos-ui.off`
+is removed and `oos-ui-loop` starts again. The start-up watcher stays stopped, and the update lock is held through
+the way back. With the FPGA link down (or one the board could not stop) the way back ends after the state and the
+scope restarts warm. The watchdog went back to its kicker before the first step (below). Every step is tried, also
+after one before it failed: each failure is written as it happens to the output of `oos-update` (the update job's
+log, `/tmp/oos-update.job`, from the GUI or the web) and to the kernel log as `oos-update: undo <step>: <error>`, and
+the notice ends with `undo failed in N of its steps: <step>, ...`, naming each in order (`kexec::undo` in
+`hal/src/update/kexec/undo.rs`, the steps in `back` of `fpgad/src/bin/oos-update.rs`; host-tested with every
+combination of failing steps, not yet verified on hardware). `oos-update` then exits with status 1, or restarts warm
+as above.
+
 What it does not cover:
 
 - A device tree change before 0.1.7: those builds have no kexec-tools and refuse an image with another tree for this
