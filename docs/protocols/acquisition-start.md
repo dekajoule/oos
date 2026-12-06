@@ -186,8 +186,12 @@ So **done = 0x4080 bit30 set**, polled every ~9 ms. The number of frames is 0x40
 OOS polls bit 30 every 500 us (`hal/src/dho/seq/exec.rs`, `poll_step`). For the first record of a batch it first
 sleeps until the earliest time that record can be complete: the arm (or `prearm`) plus memsel - pre samples at the
 sample rate, at most 10 ms ahead. Around that time it reads every 50 us for 200 us, then goes on with the 500 us
-polls, timed from the estimate. That adds at most five reads per batch, and a stop request is still seen after 20
-coarse polls (a port from fork release v0.2.2). Checked on the host only; the gain on the unit is not measured yet.
+polls, timed from the estimate or, if that is already past, from the start of the poll. An estimate less than 200 us
+old still gets the rest of its window; an older one changes nothing. That adds at most five reads per batch, and a
+stop request is still seen after 20 coarse polls (a port from fork release v0.2.2). On the unit (DHO924S,
+2026-12-06) a RAM build ran nine views of `tools/device-bench.py` with the same pictures and records a second as the
+installed build and no DMA timeout, with the auto trigger and no signal; the gain with a triggered signal is not
+measured yet.
 
 ### Per-frame cycle in RUN (summary)
 

@@ -280,8 +280,9 @@ fn is_first_trigger(s: &Step) -> bool {
 /// Poll steps: 500 us apart until `ms`, a stop request checked every 20 polls. With `first`, the estimated earliest
 /// completion of the first record (`Clock::now_us`), the poll sleeps until it (at most `FIRST_SLEEP_US`), polls every
 /// `FIRST_STEP_US` for `FIRST_WINDOW_US` after it, then goes on 500 us after the estimate: a record that completes just
-/// after a poll no longer costs most of the 500 us (fork release v0.2.2). The writes and their order stay the same; at
-/// most five reads are added.
+/// after a poll no longer costs most of the 500 us (fork release v0.2.2). An estimate less than `FIRST_WINDOW_US` old
+/// still gets the rest of its window (the record may complete any moment); an older one changes nothing. The writes
+/// and their order stay the same; at most five reads are added.
 fn poll_step<B: crate::dho::bus::Bus, C: Clock>(
     s: &Step,
     bar: &mut B,
@@ -528,6 +529,16 @@ mod first_trigger_tests {
         assert_eq!(reads, 8);
         // without: 1 + 3 coarse (500, 1000, 1500)
         assert_eq!(run(1200, None, || false), (Ok(()), 1500, 4));
+    }
+
+    #[test]
+    fn an_estimate_just_past_gets_the_rest_of_its_window() {
+        // poll starts at 1000, estimate 100 us before: fine reads at 1050, 1100 (the window ends at 1100), then the
+        // coarse grid as without the estimate, from the start of the poll (1500)
+        let t = Rc::new(Cell::new(1000));
+        let mut bar = B(t.clone(), 1300, 0);
+        assert!(poll_step(&POLL, &mut bar, &mut T(t.clone()), &mut |_| {}, &|| false, Some(900)).is_ok());
+        assert_eq!((t.get(), bar.2), (1500, 4));
     }
 
     #[test]
