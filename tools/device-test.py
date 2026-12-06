@@ -31,7 +31,10 @@ Tiers, in this order:
   rf  an HT008 signal source on --rf-ch (CH2) over --rf <port>: 23.5 MHz and up
 
 A test that cannot run for lack of wiring is SKIP. A result that needs a decision is INFO. The results go to
-device-test/<time>/ as report.md, results.json and screenshots.
+--out DIR as report.md, results.json, run.log and screenshots. Without --out a run against a scope writes to
+device-test/<time>/, a --sim run to a new device-test/<time>-<suffix>/ of its own (readable by its owner only). A --sim
+run also starts its oos-ui on SCPI and web ports that are free (--scpi-port, --web-port name them), so two simulator
+runs at the same time test their own simulator and keep their reports apart.
 
 It only talks to the published interfaces, plus read-only commands on the shell over SSH (a trusted key, the host key
 known first: docs/ssh.md; OOS_SSH_IDENTITY, OOS_SSH_PORT). shell() refuses everything that could write the FPGA flash,
@@ -39,6 +42,7 @@ the calibration or the boot partitions, so a typo here cannot.
 """
 
 import argparse, base64, collections, json, math, os, random, re, signal, socket, statistics, struct, subprocess, sys, time, traceback, urllib.error, urllib.request
+from tempfile import mkdtemp
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from oosclient import Link, LinkError, NoBlock  # noqa: E402
@@ -99,6 +103,25 @@ class Skip(Exception):
 
 class Info(Exception):
     pass
+
+
+def free_ports(n, avoid=()):
+    """n different TCP ports this computer has free now, none of them in avoid (ports already named for the same
+    program): each bound to port 0, the system's choice read back, all held until the last is chosen so that none
+    repeats."""
+    held, ports = [], []
+    try:
+        while len(ports) < n:
+            k = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            held.append(k)
+            k.bind(("", 0))
+            port = k.getsockname()[1]
+            if port not in avoid:
+                ports.append(port)
+        return ports
+    finally:
+        for k in held:
+            k.close()
 
 
 class Scope:
@@ -2775,8 +2798,8 @@ def soak(s, o, minutes, log):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="192.168.177.64")
-    ap.add_argument("--scpi-port", type=int, default=5555)
-    ap.add_argument("--web-port", type=int, default=8080)
+    ap.add_argument("--scpi-port", type=int, help="default 5555, for --sim a port this computer has free")
+    ap.add_argument("--web-port", type=int, help="default 8080, for --sim a port this computer has free")
     ap.add_argument("--tier", help="a0, a1, a2, la (default: all the wiring allows)")
     ap.add_argument("--only", help="tests whose name contains this")
     ap.add_argument("--pico", help="serial port of the Pico on D0-D2")
@@ -2788,7 +2811,7 @@ def main():
     ap.add_argument("--soak-min", type=float, default=0)
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--sim", action="store_true", help="start oos-ui --serve from ui/target/debug, generator on CH1 and CH2")
-    ap.add_argument("--out")
+    ap.add_argument("--out", help="report directory (default: device-test/<timestamp>, with a unique suffix for --sim)")
     ap.add_argument("--changed", metavar="BASE", help="only the tests the changes since BASE reach (git), and the smoke tests")
     ap.add_argument("--list", action="store_true", help="name the tests that would run, and why, then stop")
     ap.add_argument("--retries", type=int, default=1, help="runs of a failed test again (default 1)")
@@ -2812,14 +2835,29 @@ def main():
         print(f"{len(names)} of {len(TESTS)} tests: " + " ".join(names))
         return
     known = device_select.load_known(o.known)
-    o.out = o.out or os.path.join("device-test", time.strftime("%Y%m%d-%H%M%S"))
-    os.makedirs(o.out, exist_ok=True)
+    if o.sim and not o.out:
+        os.makedirs("device-test", exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        o.out = os.path.relpath(mkdtemp(prefix=f"{stamp}-", dir="device-test"))
+    else:
+        o.out = o.out or os.path.join("device-test", time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(o.out, exist_ok=True)
     proc = None
     if o.sim:
+        # oos-ui does not stop when a port is taken, it waits for it: two runs on the same ports would test one
+        # simulator. Each run takes ports that are free, unless the command line names them.
+        named = [p for p in (o.scpi_port, o.web_port) if p is not None]
+        free = iter(free_ports(2 - len(named), avoid=named))
+        o.scpi_port = o.scpi_port if o.scpi_port is not None else next(free)
+        o.web_port = o.web_port if o.web_port is not None else next(free)
+        o.host = "127.0.0.1"
         here = os.path.dirname(os.path.abspath(__file__))
-        proc = subprocess.Popen([os.path.join(here, "../ui/target/debug/oos-ui"), "--serve", "--scpi-port", "15555", "--web-port", "18080"], env={**os.environ, "OOS_DEMO_LOOP": "3"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        o.host, o.scpi_port, o.web_port = "127.0.0.1", 15555, 18080
+        ports = ["--scpi-port", str(o.scpi_port), "--web-port", str(o.web_port)]
+        proc = subprocess.Popen([os.path.join(here, "../ui/target/debug/oos-ui"), "--serve", *ports], env={**os.environ, "OOS_DEMO_LOOP": "3"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1.5)
+    else:
+        o.scpi_port = 5555 if o.scpi_port is None else o.scpi_port
+        o.web_port = 8080 if o.web_port is None else o.web_port
 
     def log(t):
         line = f"{time.strftime('%H:%M:%S')} {t}"
