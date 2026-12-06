@@ -191,16 +191,48 @@ fn completed_recovery_with_pending_mark_remains_an_unstarted_trial() {
     let package = candidate();
     stage(&f, &package, Some(&tree(7)), None).unwrap();
     receive(&f, &package).unwrap();
-    // Simulate loss after successful write/read-back but before the completion state was synced.
-    let mut st = f.st();
-    st.kexec = Some(KX_BUILD.into());
-    st.save(&f.state()).unwrap();
+    // Simulate loss after successful write/read-back but before the completion state was synced and OOS selected.
+    cut_before_arm(&f);
     let r = reconciled(&f);
     assert!(!r.written && !r.lines.is_empty());
+    assert_eq!(&f.magic(), b"OOSK", "the completed install starts at the next power-on");
     assert_eq!(f.st().trial, Some(0));
     assert!(kexec_missed(&f.state(), false).unwrap().is_none());
     assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
     assert!(reconciled(&f).lines.is_empty());
+    assert_eq!(&f.magic(), b"OOSK");
+    assert_eq!(f.st().trial, Some(1), "a reconcile never counts the start");
+}
+
+/// The state and selector after a cut between the verified recovery write and `arm_oos`: the mark set, `KRNL`.
+fn cut_before_arm(f: &Fake) {
+    let mut st = f.st();
+    st.kexec = Some(KX_BUILD.into());
+    st.save(&f.state()).unwrap();
+    f.card().disarm_oos().unwrap();
+}
+
+// Break it catches: the mark cleared although OOS could not be selected. The completed install then never starts and
+// nothing brings the next start back here to select it.
+#[test]
+fn a_failed_selector_keeps_the_pending_mark_and_a_retry_completes() {
+    let f = ready("slot-reconcile-selector");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    receive(&f, &package).unwrap();
+    cut_before_arm(&f);
+    f.poke(BOOT_LBA, b"XXXX");
+    let failed = slot::reconcile(&f.state(), || Ok(f.card())).unwrap_err();
+    assert!(failed.pending && failed.why.contains("boot magic"), "{}", failed.why);
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "a failed selector keeps the mark");
+    assert_eq!(f.st().trial, Some(0));
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7));
+    f.poke(BOOT_LBA, b"KRNL");
+    assert!(!reconciled(&f).written);
+    assert_eq!(&f.magic(), b"OOSK");
+    assert!(f.st().kexec.is_none() && f.st().trial == Some(0));
+    assert!(reconciled(&f).lines.is_empty(), "a second reconcile has nothing left to do");
+    assert_eq!(&f.magic(), b"OOSK");
 }
 
 #[test]

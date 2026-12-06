@@ -161,7 +161,8 @@ pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Re
     settle(path, st, &cur, open).map_err(|why| Failed { pending: true, why })
 }
 
-/// `reconcile` with the install `cur` pending: the card checked, recovery kept or rolled back, the mark cleared.
+/// `reconcile` with the install `cur` pending: the card checked, a complete recovery selected for the next power-on
+/// or an incomplete one rolled back, then the mark cleared. A failure on the way keeps the mark.
 fn settle(
     path: &Path,
     mut st: State,
@@ -171,6 +172,11 @@ fn settle(
     let mut card = open()?;
     let mut report = Report::default();
     if pending_complete(&mut card, cur)? {
+        // the cut may have come before the install selected OOS: select it before the mark that brings us back here
+        // is cleared, so the trial starts at the next power-on as after an uncut install
+        if card.arm_oos()? {
+            report.say("OOS selected for the next power-on");
+        }
         st.event = "reconciled completed kexec install".into();
         report.say(&st.event);
     } else {
