@@ -60,6 +60,25 @@ static HOLD_STATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
 /// Set when `held_state` has given the state.
 static STATE_GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Release the test's hold even if an assertion unwinds before the normal release point.
+struct StateHold;
+
+impl StateHold {
+    fn new() -> Self {
+        let guard = Self;
+        *HOLD_STATE.0.lock().unwrap() = true;
+        STATE_GIVEN.store(false, std::sync::atomic::Ordering::SeqCst);
+        guard
+    }
+}
+
+impl Drop for StateHold {
+    fn drop(&mut self) {
+        *HOLD_STATE.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        HOLD_STATE.1.notify_all();
+    }
+}
+
 /// The state of the update of `Nothing`, once `HOLD_STATE` is clear (at most HANG, so a server that waits for it in
 /// `poll` fails the test instead of holding it).
 fn held_state() -> String {
@@ -67,6 +86,32 @@ fn held_state() -> String {
     let _held = HOLD_STATE.1.wait_timeout_while(held, HANG, |held| *held).unwrap();
     STATE_GIVEN.store(true, std::sync::atomic::Ordering::SeqCst);
     "state of the update".into()
+}
+
+#[test]
+fn the_update_state_is_released_on_unwind() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _one_at_a_time = senders();
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    let mut c = TcpStream::connect(("127.0.0.1", h.port().unwrap())).unwrap();
+    c.write_all(b"GET /update HTTP/1.1\r\n\r\n").unwrap();
+    c.set_read_timeout(Some(HANG)).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hold = StateHold::new();
+        let until = std::time::Instant::now() + HANG;
+        while oos_system::net::SENDERS.load(SeqCst) == 0 {
+            assert!(std::time::Instant::now() < until, "request did not reach a sender");
+            h.poll(&mut Nothing);
+        }
+        assert!(!STATE_GIVEN.load(SeqCst));
+        panic!("simulated assertion failure");
+    }));
+    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"simulated assertion failure"));
+    assert!(!*HOLD_STATE.0.lock().unwrap(), "the hold survived unwinding");
+    let mut got = String::new();
+    c.read_to_string(&mut got).unwrap();
+    assert!(got.starts_with("HTTP/1.1 200 OK\r\n") && got.contains("state of the update"), "{got}");
 }
 
 /// GET /update: the state comes from a program that takes a while (`oos-update status --quick`); `poll`, which runs
@@ -78,8 +123,7 @@ fn the_update_page_is_made_off_the_frame_loop() {
     let _one_at_a_time = senders();
     let mut h = Http::<()>::open(0);
     (h.idle, h.deadline) = (HANG, HANG);
-    *HOLD_STATE.0.lock().unwrap() = true;
-    STATE_GIVEN.store(false, SeqCst);
+    let hold = StateHold::new();
     let until = std::time::Instant::now() + HANG;
     let ask = || {
         let mut c = TcpStream::connect(("127.0.0.1", h.port().unwrap())).unwrap();
@@ -118,8 +162,7 @@ fn the_update_page_is_made_off_the_frame_loop() {
     let r = String::from_utf8_lossy(&got);
     assert!(r.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{r}");
     assert!(!STATE_GIVEN.load(SeqCst), "the state was given before it was let go");
-    *HOLD_STATE.0.lock().unwrap() = false;
-    HOLD_STATE.1.notify_all();
+    drop(hold);
     for mut c in [first, second] {
         let mut got = Vec::new();
         c.read_to_end(&mut got).unwrap();
