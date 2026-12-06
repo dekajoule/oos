@@ -52,7 +52,8 @@ All calibration files have a 28-byte header (`self-cal.md` 7.1). Payloads:
 | zero (offset) trim, 4 ch x 20 s32 | `cal_afe_zero.hex` (320 B) |
 
 File header (7 x u32): [0] header CRC32, [1] 0x14, [2] 0, [3] time, [4] date (0x7dd01 = January 2013), [5] payload size,
-[6] payload CRC32. Location order: `/oos/cal`, `/rigol/data`, `/rigol/data/default`.
+[6] payload CRC32. Location order: `/oos/cal` (its selected set, `self-cal.md` 7.3), `/rigol/data`,
+`/rigol/data/default`.
 
 A 12-block `cal_vertical.hex` has no group 3. `hal::dho::afe::Cal` reads the 16-block layout; a file with fewer groups
 uses its last group for the ones it lacks. The 64-byte layout was reported from a DHO804's factory file (issue #37, a

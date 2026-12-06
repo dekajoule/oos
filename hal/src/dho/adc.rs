@@ -41,7 +41,7 @@ const SWONP: [(u16, u16); 11] = [
 ];
 const REC: usize = 0x68;
 const FINE: usize = 0x478;
-const PAYLOAD_LEN: usize = 0x738;
+pub(crate) const PAYLOAD_LEN: usize = 0x738;
 
 /// Payload of a /rigol/data cal_*.hex container (20-byte header, u32 length, u32 crc32, payload), length checked.
 pub fn container(d: &[u8]) -> Option<&[u8]> {
@@ -61,18 +61,16 @@ impl CalAdc {
     fn from_payload_bytes(p: &[u8]) -> Option<CalAdc> {
         (p.len() == PAYLOAD_LEN).then(|| CalAdc { p: p.to_vec() })
     }
-    /// The first valid cal_adc.hex: OOS's own (`calfile::OOS_CAL_DIR`), then `dir`, then `dir/default`.
+    /// The first valid cal_adc.hex (`calfile::check`): OOS's own (the selected set of `calfile::OOS_CAL_DIR`, else
+    /// its flat file), then `dir`, then `dir/default`.
     pub fn load(dir: &str) -> std::io::Result<CalAdc> {
-        Self::load_from(crate::dho::calfile::OOS_CAL_DIR, dir)
+        Self::load_from(&crate::dho::calfile::own_dir(crate::dho::calfile::OOS_CAL_DIR), dir)
     }
 
-    fn load_from(own: &str, dir: &str) -> std::io::Result<CalAdc> {
-        let def = format!("{}/default", dir.trim_end_matches('/'));
-        crate::dho::calfile::load_first_with("cal_adc.hex", &[own, dir, &def], |bytes| {
-            Self::from_payload_bytes(crate::dho::calfile::parse(&bytes).ok()?)
-        })
-        .map(|(cal, _)| cal)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "cal_adc.hex: no valid copy"))
+    pub(crate) fn load_from(own: &str, dir: &str) -> std::io::Result<CalAdc> {
+        crate::dho::calfile::current_in("cal_adc.hex", own, dir)
+            .and_then(|(bytes, _)| Self::from_payload_bytes(crate::dho::calfile::parse(&bytes).ok()?))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "cal_adc.hex: no valid copy"))
     }
     /// The 0x738-byte payload (for the self-cal, which edits a copy and saves it with `calfile`).
     pub fn payload(&self) -> &[u8] {
