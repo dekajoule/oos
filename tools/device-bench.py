@@ -18,11 +18,11 @@ dropped a second, the median step and render time; then the median and p90 of `*
 (`:TIMebase:SCALe?`), timed on this computer. The 18 views of the set `fork` are those of the comparison with the fork
 yottabytesolutions/oos (issue #432); the set `extra` adds Peak below the full rate and Average with its count.
 Before the first view it queries every setting a run changes (`setup_items`, the generator's output, Run or Stop);
-at the end, also after a failure or Ctrl-C, it sets them again (the generator's output off first, back on last if
-it was on) and reads them back. A setting it could not restore is named on stderr and under `not_restored` in the
-result, and the run ends with 3; an interrupted run whose setup is back ends with 130. It writes settings, nothing
-else. It runs when a release is prepared and on request, not for every pull request (docs/device-testing.md,
-"Waveform performance").
+at the end, also after a failure or Ctrl-C, it sets them again (the generator's output off first, its settings only
+once the output reads back off, the output back on last if it was on) and reads them back. A setting it could not
+restore is named on stderr and under `not_restored` in the result, and the run ends with 3; an interrupted run whose
+setup is back ends with 130. It writes settings, nothing else. It runs when a release is prepared and on request, not
+for every pull request (docs/device-testing.md, "Waveform performance").
 """
 import argparse
 import json
@@ -245,7 +245,7 @@ class RestoreIncomplete(RuntimeError):
 
 def setup_items():
     """Every setting a run changes, as (query, setter with `{}` for the value), in the order a restore sets them: the
-    fine switch before the scales, a probe before the scale it multiplies, a scale before the offset it limits, the
+    fine switches before the scales, a probe before the scale it multiplies, a scale before the offset it limits, the
     main time base before the zoom it bounds, the trigger source before its level. `*RST` at the start of each view
     resets more than this (math, decoders, cursors, labels and the rest of the setup); that stays as `*RST` left it.
     The generator's output is not here: `restore` switches it off first and back on last."""
@@ -254,9 +254,9 @@ def setup_items():
         items += [(f":CHAN{c}:{k}?", f":CHAN{c}:{k} {{}}")
                   for k in ("DISP", "PROB", "COUP", "BWL", "INV", "SCAL", "OFFS")]
     items += [(f"{k}?", f"{k} {{}}") for k in (
-        ":TIM:HREF:MODE", ":TIM:SCAL", ":TIM:OFFS", ":TIM:DEL:ENAB", ":TIM:DEL:SCAL", ":TIM:DEL:OFFS", ":TIM:MODE",
-        ":TIM:ROLL", ":ACQ:TYPE", ":ACQ:AVER", ":TRIG:MODE", ":TRIG:EDGE:SOUR", ":TRIG:EDGE:LEV", ":TRIG:EDGE:SLOP",
-        ":TRIG:COUP", ":TRIG:HOLD", ":TRIG:NREJ", ":TRIG:SWE", ":DISP:GRAD:TIME")]
+        ":TIM:VERN", ":TIM:HREF:MODE", ":TIM:SCAL", ":TIM:OFFS", ":TIM:DEL:ENAB", ":TIM:DEL:SCAL", ":TIM:DEL:OFFS",
+        ":TIM:MODE", ":TIM:ROLL", ":ACQ:TYPE", ":ACQ:AVER", ":TRIG:MODE", ":TRIG:EDGE:SOUR", ":TRIG:EDGE:LEV",
+        ":TRIG:EDGE:SLOP", ":TRIG:COUP", ":TRIG:HOLD", ":TRIG:NREJ", ":TRIG:SWE", ":DISP:GRAD:TIME")]
     # the memory depth as configured (`:ACQ:MDEP?` answers the depth in use, not Auto) and the measurement rows
     items += [(f":SYST:GET? {k}", f":SYST:SET {k} = {{}}") for k in ("mdepth", "meas", "meas2", "cat")]
     items += [(f"{k}?", f"{k} {{}}") for k in (":SOUR:FUNC", ":SOUR:FREQ", ":SOUR:VOLT", ":SOUR:VOLT:OFFS")]
@@ -264,6 +264,7 @@ def setup_items():
 
 
 GEN_OUTPUT = ":SOUR:OUTP?"
+GEN_OFF = ":SOUR:OUTP OFF"
 RUN_STATE = ":TRIG:STAT?"
 
 
@@ -312,7 +313,7 @@ def restore_steps(values):
     steps = []
     on = values.get(GEN_OUTPUT) not in (None, "0")
     if GEN_OUTPUT in values:
-        steps.append((None if on else GEN_OUTPUT, ":SOUR:OUTP OFF"))
+        steps.append((None if on else GEN_OUTPUT, GEN_OFF))
     steps += [(query, setter.format(values[query])) for query, setter in setup_items() if query in values]
     if RUN_STATE in values:
         single = values.get(":TRIG:SWE?", "").upper().startswith("SING")
@@ -340,18 +341,35 @@ def restored(query, want, got, single):
 def restore(link, values):
     """Sets the values of `snapshot` again (`restore_steps`), then reads every one back. What could not be restored, one
     line each: a command the scope refused, an answer read back that differs, and, when the link dropped or Ctrl-C
-    stopped the restore, every setting not confirmed by then. Empty when the setup is back in full."""
+    stopped the restore, every setting not confirmed by then. Empty when the setup is back in full. The generator is
+    set only once its output reads back off: otherwise its function, frequency, amplitude and offset stay as the run
+    left them, its output is not switched on again, and they are named as not restored."""
     missing, settled = [], set()
     steps = restore_steps(values)
     single = values.get(":TRIG:SWE?", "").upper().startswith("SING")
+    held = False
     try:
         drain_errors(link)
         for query, command in steps:
+            if held and query and query.startswith(":SOUR:"):
+                continue
             link.send(command)
             error = link.query(":SYST:ERR?")
-            if not error.startswith("0,"):
+            refused = not error.startswith("0,")
+            if refused:
                 settled.add(query)
                 missing.append(f"{command}: refused: {error}")
+            if command == GEN_OFF:
+                got = None if refused else ask(link, GEN_OUTPUT)
+                if got is None or not same("0", got):
+                    # the output may be on: a new waveform would reach whatever it is wired to
+                    held = True
+                    if not refused:
+                        missing.append(f"{setting(GEN_OUTPUT)}: wanted '0' before the generator is set, reads {got!r}")
+                    left = [q for q, _ in steps if q and q.startswith(":SOUR:") and q not in settled]
+                    settled.update(left)
+                    missing.append("generator not set, its output not confirmed off; not restored: "
+                                   + ", ".join(setting(q) for q in dict.fromkeys(left)))
         link.query("*OPC?")
         for query in dict.fromkeys(q for q, _ in steps if q and q not in settled):
             got = ask(link, query)

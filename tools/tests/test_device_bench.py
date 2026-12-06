@@ -33,7 +33,7 @@ class Clock:
 
 
 # the setup after `*RST` as the fake answers it: the queries of `setup_items`, the generator's output, the run state
-DEFAULTS = {":CHAN1:VERN?": "0", ":TIM:SCAL?": "1e-06", ":TIM:OFFS?": "0", ":TIM:DEL:ENAB?": "0",
+DEFAULTS = {":CHAN1:VERN?": "0", ":TIM:VERN?": "0", ":TIM:SCAL?": "1e-06", ":TIM:OFFS?": "0", ":TIM:DEL:ENAB?": "0",
             ":TIM:DEL:SCAL?": "1e-07", ":TIM:DEL:OFFS?": "0", ":TIM:MODE?": "MAIN", ":ACQ:TYPE?": "NORM",
             ":ACQ:AVER?": "2", ":TRIG:MODE?": "EDGE", ":TRIG:EDGE:SOUR?": "CHAN1", ":TRIG:EDGE:LEV?": "0",
             ":TRIG:EDGE:SLOP?": "POS", ":TRIG:SWE?": "AUTO", ":DISP:GRAD:TIME?": "MIN", ":SYST:GET? mdepth": "0",
@@ -48,7 +48,8 @@ for _c in range(1, 5):
 # a user's setup before the run: a value of each kind differs from DEFAULTS, the generator's output off
 USER = dict(DEFAULTS, **{
     ":CHAN1:VERN?": "1", ":CHAN1:PROB?": "10", ":CHAN1:COUP?": "AC", ":CHAN1:BWL?": "20M", ":CHAN1:SCAL?": "0.5",
-    ":CHAN1:OFFS?": "0.2", ":CHAN2:DISP?": "1", ":CHAN2:SCAL?": "2", ":CHAN4:OFFS?": "-1.5", ":TIM:SCAL?": "0.001",
+    ":CHAN1:OFFS?": "0.2", ":CHAN2:DISP?": "1", ":CHAN2:SCAL?": "2", ":CHAN4:OFFS?": "-1.5", ":TIM:VERN?": "1",
+    ":TIM:SCAL?": "0.001",
     ":TIM:OFFS?": "0.0001", ":TIM:DEL:ENAB?": "1", ":TIM:DEL:SCAL?": "1e-05", ":TIM:DEL:OFFS?": "2e-05",
     ":TIM:MODE?": "XY", ":ACQ:TYPE?": "AVER", ":ACQ:AVER?": "16", ":TRIG:MODE?": "PULS", ":TRIG:EDGE:SOUR?": "CHAN2",
     ":TRIG:EDGE:LEV?": "0.3", ":TRIG:EDGE:SLOP?": "NEG", ":TRIG:SWE?": "NORM", ":DISP:GRAD:TIME?": "INF",
@@ -332,6 +333,8 @@ class Bench(unittest.TestCase):
         self.assertEqual(restore[0], ":SOUR:OUTP OFF")
         self.assertNotIn(":SOUR:OUTP ON", restore, "an output that was off stays off")
         self.assertEqual(restore[-1], ":STOP", "the run state after the settings")
+        self.assertLess(restore.index(":CHAN1:VERN 1"), restore.index(":CHAN1:SCAL 0.5"))
+        self.assertLess(restore.index(":TIM:VERN 1"), restore.index(":TIM:SCAL 0.001"), "the fine switches first")
         self.assertLess(restore.index(":CHAN1:PROB 10"), restore.index(":CHAN1:SCAL 0.5"))
         self.assertLess(restore.index(":CHAN1:SCAL 0.5"), restore.index(":CHAN1:OFFS 0.2"))
         self.assertLess(restore.index(":TIM:SCAL 0.001"), restore.index(":TIM:DEL:SCAL 1e-05"))
@@ -375,6 +378,35 @@ class Bench(unittest.TestCase):
         self.assertEqual(generator, [":SOUR:OUTP OFF", ":SOUR:FUNC RAMP", ":SOUR:FREQ 2500", ":SOUR:VOLT 0.8",
                                      ":SOUR:VOLT:OFFS 0.1", ":SOUR:OUTP ON"], "set with its output off")
         self.assertEqual(restore[-2], ":RUN")
+
+    def test_an_output_not_confirmed_off_leaves_the_generator_alone(self):
+        generator = (":SOUR:FUNC", ":SOUR:FREQ", ":SOUR:VOLT", ":SOUR:VOLT:OFFS")
+        for was in ("1", "0"):
+            for how in ("refused", "ignored"):
+                with self.subTest(output=was, off=how):
+                    setup = dict(USER, **{":SOUR:OUTP?": was})
+                    link = BenchLink([(40, 35)] * 4, setup=setup, refuse=(bench.GEN_OFF,) if how == "refused" else ())
+                    if how == "ignored":
+                        apply = link.apply
+                        link.apply = lambda command, apply=apply: None if command == bench.GEN_OFF else apply(command)
+                    status, result, _, _, commands = self.fixture([], link=link)
+                    self.assertEqual(status, bench.NOT_RESTORED)
+                    restore = settings(restore_part(commands))
+                    self.assertFalse([c for c in restore if c.startswith(":SOUR:") and c != bench.GEN_OFF],
+                                     "no waveform is set and the output is not switched on with the output maybe on")
+                    self.assertEqual(link.state[":SOUR:OUTP?"], "1")
+                    self.assertEqual(link.state[":SOUR:FUNC?"], "SQU", "the generator stays as the run left it")
+                    names = [q for q in link.initial if q.startswith(":SOUR:")]
+                    self.assertEqual({q: v for q, v in link.state.items() if q not in names},
+                                     {q: v for q, v in link.initial.items() if q not in names},
+                                     "the rest of the setup is restored")
+                    first = (f'{bench.GEN_OFF}: refused: -224,"Illegal parameter value"' if how == "refused"
+                             else ":SOUR:OUTP: wanted '0' before the generator is set, reads '1'")
+                    # the output in the order of its step: the switch off when it was off, on again when it was on
+                    output = (":SOUR:OUTP",) if how == "ignored" and was == "0" else ()
+                    left = ", ".join(output + generator + ((":SOUR:OUTP",) if was == "1" else ()))
+                    self.assertEqual(result["not_restored"],
+                                     [first, f"generator not set, its output not confirmed off; not restored: {left}"])
 
     def test_a_scope_without_generator_or_channels_three_and_four(self):
         link = BenchLink([(40, 35)] * 4, absent=(":SOUR", ":CHAN3", ":CHAN4"))

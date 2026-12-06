@@ -187,16 +187,18 @@ Successful output names the mode and its JSON adds `"mode": "triggered"`. Auto r
 the release baseline.
 
 The run leaves the scope as it found it. Before the first view, before it changes anything, the tool queries every
-setting a run changes: per channel the display, probe, coupling, bandwidth limit, invert, scale and offset, and the
-fine scale switch; the time base's scale, delay, zoom (on, scale, delay), XY mode, expand point and Auto Roll; the
-acquisition type, the average count and the configured memory depth (`:SYSTem:GET? mdepth`); the trigger type, the
-edge source, level and slope, the coupling, holdoff, noise reject and sweep; the persistence; the selected
-measurements (`meas`, `meas2`, `cat`); the generator's function, frequency, amplitude, offset and output; and Run or
-Stop. A query the scope refuses (a channel or generator the model lacks) is left out, and the run does not touch
-it. At the end, after the last view, after a failure and after Ctrl-C, it sets those values again in a safe order:
-the generator's output off first, then the settings, then Run or Stop, and the output last, on only if it was on.
-Then it reads every value back. `*RST` at the start of each view resets more than this list (math, decoders,
-cursors, references, labels); those stay as `*RST` left them.
+setting a run changes: per channel the display, probe, coupling, bandwidth limit, invert, scale and offset, and the fine
+scale switch; the time base's fine switch, scale, delay, zoom (on, scale, delay), XY mode, expand point and Auto Roll;
+the acquisition type, the average count and the configured memory depth (`:SYSTem:GET? mdepth`); the trigger type, the
+edge source, level and slope, the coupling, holdoff, noise reject and sweep; the persistence; the selected measurements
+(`meas`, `meas2`, `cat`); the generator's function, frequency, amplitude, offset and output; and Run or Stop. A query
+the scope refuses (a channel or generator the model lacks) is left out, and the run does not touch it. At the end, after
+the last view, after a failure and after Ctrl-C, it sets those values again in a safe order: the generator's output off
+first, then the settings, then Run or Stop, and the output last, on only if it was on. The generator's function,
+frequency, amplitude and offset are set only once its output reads back off; when the scope refuses to switch it off or
+it still reads on, they stay as the run left them, the output is not switched on again, and they are named as not
+restored, while the rest of the setup is restored. Then it reads every value back. `*RST` at the start of each view
+resets more than this list (math, decoders, cursors, references, labels); those stay as `*RST` left them.
 
 A restore is incomplete when a command is refused, a value read back differs, or the link drops or a second Ctrl-C
 stops it before every value is confirmed. The tool then names each such setting on stderr and in the result file
