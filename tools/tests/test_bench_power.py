@@ -32,9 +32,10 @@ esac
 '''
 # ssh ... COMMAND, by the command it is sent:
 # - the mcu restart (`sh -s`, the script on its input, which takes the lock): a scope whose lock is taken (exit 1) or
-#   busy (exit 3);
+#   busy (exit 3; SCOPE=watching: busy with only the start-up watcher);
 #   else `held`; MCU=other: not a dho board (exit 4), MCU=busycard: the card not closed (exit 6), MCU=dropped: the
-#   session drops before `closed` (255), MCU=closedonly: after `closed`, before the frame (255); else `closed`, the
+#   session drops before `closed` (255), MCU=closedonly: after `closed`, before the frame (255), MCU=closedcut: after
+#   `closed` the power goes but `sent` is lost on the way (255, a race of a good restart); else `closed`, the
 #   restart logged, `sent`, and the power goes (255; the time in $STATE/restarted), or MCU=stays (no cut, exit 5), or
 #   MCU=noreopen (no cut, the card not writable again, exit 7), or MCU=nowrite (the port not written, exit 9). A
 #   script without the frame's port is refused (exit 99).
@@ -48,6 +49,8 @@ esac
 #   NEWID=now answers `new` at once
 # - the probe: uptime and watchers (one watcher at the first look, none after; WATCH=never: none ever, 70 s up); the
 #   verdict: VERDICT=good or bad, VERDICT=empty says nothing, VERDICT=down does not answer (255)
+# - the ready probe of --until-up (the start-up list's last state, whether oos-ui runs): at the first look the list
+#   still runs and oos-ui does not; then READY=end (default), abort, or never (still running); the start-up line
 SSH = r'''#!/bin/sh
 for a; do cmd=$a; done
 [ "${SCOPE:-idle}" != down ] || exit 255
@@ -56,6 +59,7 @@ case $cmd in
 	case ${SCOPE:-idle} in
 	locked) exit 1 ;;
 	busy) echo 412; echo busy; exit 3 ;;
+	watching) echo 412; echo watching; echo busy; exit 3 ;;
 	esac
 	script=$(cat)
 	case $script in *ttyS0*) ;; *) exit 99 ;; esac
@@ -69,6 +73,7 @@ case $cmd in
 	esac
 	echo closed
 	[ "${MCU:-cuts}" != closedonly ] || exit 255
+	if [ "${MCU:-cuts}" = closedcut ]; then echo restart >> "$LOG"; date +%s > "$STATE/restarted"; exit 255; fi
 	[ "${MCU:-cuts}" != nowrite ] || { echo "the frame could not be written"; exit 9; }
 	echo restart >> "$LOG"
 	echo sent
@@ -80,6 +85,7 @@ case $cmd in
 	case ${SCOPE:-idle} in
 	locked) exit 1 ;;
 	busy) echo 412; echo busy; exit 3 ;;
+	watching) echo 412; echo watching; echo busy; exit 3 ;;
 	esac
 	echo "$cmd" > "$STATE/lockcmd"
 	case ${NEXT:-oos}:$cmd in stock:*"oos-update status"*) echo "next power-on: not OOS"; exit 8 ;; esac
@@ -87,6 +93,7 @@ case $cmd in
 	cat >/dev/null
 	: > "$STATE/released" ;;
 *boot_id*)
+	if [ "${FIRSTID:-}" = fail ] && [ ! -f "$STATE/idread" ]; then : > "$STATE/idread"; exit 255; fi
 	if [ -f "$STATE/restarted" ] && [ "${NEWID:-}" != never ]; then
 		[ "${NEWID:-}" = now ] || [ "$(date +%s)" -ge $(($(cat "$STATE/restarted") + 2)) ] || exit 255
 		echo new
@@ -99,6 +106,13 @@ case $cmd in
 	if [ -f "$STATE/watched" ]; then echo 40; echo 0; exit 1; else : > "$STATE/watched"; echo 20; echo 1; fi ;;
 *dmesg*)
 	case ${VERDICT:-good} in empty) exit 0 ;; down) exit 255 ;; esac
+	if [ "${VERDICT:-good}" = benign ]; then
+		echo "oos-update: selection restored after a checked flush; one write failed and was retried"
+		echo "start-up: 9.97 end"; exit 0
+	fi
+	if [ "${VERDICT:-good}" = rolledback ]; then
+		echo "oos-update: trial of build B not confirmed: build A restored, rolled back"; echo "start-up: 9.97 end"; exit 0
+	fi
 	if [ "${VERDICT:-good}" = good ]; then
 		echo "oos-update: build B on trial (start 1)"
 		echo "oos-update: build B confirmed (trial passed)"
@@ -107,7 +121,13 @@ case $cmd in
 		echo "oos-update: build B on trial (start 1)"
 		echo "Update B failed its first start (oos-ui did not run stable within 180 s). Build A restored: power-cycle."
 	fi
-	echo "start-up: 9.97 end" ;;
+	case ${READY:-end} in abort) echo "start-up: 9.10 abort AFE" ;; *) echo "start-up: 9.97 end" ;; esac ;;
+*"pidof oos-ui"*)
+	if [ ! -f "$STATE/looked" ]; then : > "$STATE/looked"; echo run; echo noui; exit 0; fi
+	case ${READY:-end} in end) echo end ;; abort) echo abort ;; never) echo run ;; esac
+	echo ui ;;
+*oos-boot.status*)
+	case ${READY:-end} in abort) echo "start-up: 9.10 abort AFE" ;; *) echo "start-up: 9.97 end" ;; esac ;;
 true) exit 0 ;;
 esac
 '''
@@ -165,7 +185,7 @@ class BenchPower(unittest.TestCase):
     def run_tool(self, *args, power="shelly:plug", scope="scope", **env):
         e = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}", LOG=str(self.log), OOS_POWER=power,
                  STATE=str(self.dir))
-        for name in ("restarted", "watched", "released"):
+        for name in ("restarted", "watched", "released", "looked", "idread"):
             (self.dir / name).unlink(missing_ok=True)
         e.pop("OOS_SCOPE", None)
         if scope:
@@ -218,11 +238,26 @@ class BenchPower(unittest.TestCase):
         self.assertEqual(self.run_tool("cycle", "--wait", "x")[0], 2)
         self.assertEqual(self.run_tool("reboot")[0], 2)
         # a leading zero is no number to the shell's arithmetic: refused, for every command
-        self.assertEqual(self.run_tool("status", "--wait", "09")[0], 2)
+        self.assertEqual(self.run_tool("cycle", "--wait", "09")[0], 2)
         self.assertEqual(self.run_tool("cycle", "--until-started", "--timeout", "08", power="mcu")[0], 2)
         # stock has no SSH: its start cannot be watched
         rc, out, calls = self.run_tool("cycle", "--to-stock", "--until-started", power="mcu")
         self.assertEqual((rc, calls), (2, []), out)
+        # --until-up waits for a cut or a power-on, not with --until-started, nor for stock (no SSH there)
+        for args in (("cycle", "--until-up", "--until-started"), ("cycle", "--until-up", "--to-stock"),
+                     ("off", "--until-up"), ("status", "--until-up")):
+            rc, out, calls = self.run_tool(*args, power="mcu")
+            self.assertEqual((rc, calls), (2, []), f"{args}: {out}")
+        # the same with an outlet, where off exists; --force only where a cut follows, --timeout only with a wait
+        for args in (("off", "--until-up"), ("status", "--force"), ("on", "--force"), ("cycle", "--timeout", "60"),
+                     ("off", "--timeout", "60")):
+            rc, out, calls = self.run_tool(*args, power=f"cmd:{self.dir / 'outlet'}")
+            self.assertEqual((rc, calls), (2, []), f"{args}: {out}")
+        # --wait is the off time of a cycle, at most 300 s; --to-stock only where a cut follows
+        for args in (("off", "--wait", "5"), ("on", "--wait", "5"), ("status", "--wait", "5"),
+                     ("cycle", "--wait", "301"), ("status", "--to-stock"), ("on", "--to-stock")):
+            rc, out, calls = self.run_tool(*args, power=f"cmd:{self.dir / 'outlet'}")
+            self.assertEqual((rc, calls), (2, []), f"{args}: {out}")
 
     def test_mcu_cycle_restarts_the_scope_inside_the_lock(self):
         rc, out, calls = self.run_tool("cycle", power="mcu")
@@ -294,6 +329,98 @@ class BenchPower(unittest.TestCase):
         rc, out, _ = self.run_tool("on", "--until-started", power=f"cmd:{self.dir / 'outlet'}")
         self.assertEqual(rc, 2, "on --until-started is for a scope that is off: " + out)
 
+    def test_until_up_ends_when_the_scope_is_ready(self):
+        # down, up, then ready: the start-up list says `end` and oos-ui runs; the watcher's verdict is not waited for
+        rc, out, calls = self.run_tool("cycle", "--until-up", power="mcu")
+        self.assertEqual((rc, calls), (0, ["restart"]), out)
+        for stage in ("down", "up", "ready"):
+            self.assertRegex(out, rf"(?m)^{stage} +\d+ s", out)
+        self.assertNotRegex(out, r"(?m)^done ", out)
+        self.assertIn("start-up: 9.97 end", out)
+        self.assertIn("confirms the start about 20 s later", out)
+        rc, out, calls = self.run_tool("cycle", "--wait", "0", "--until-up", power=f"cmd:{self.dir / 'outlet'}")
+        self.assertEqual((rc, calls), (0, ["outlet", "off", "outlet", "on"]), out)
+        self.assertRegex(out, r"(?m)^ready +\d+ s", out)
+        rc, out, _ = self.run_tool("cycle", "--until-up", power="mcu", READY="abort")
+        self.assertEqual(rc, 3, "a start-up that aborted is no good start: " + out)
+        self.assertIn("abort", out)
+        # the new boot answers at once, so the wait reaches `ready` long before the time runs out on any computer
+        rc, out, _ = self.run_tool("cycle", "--until-up", "--timeout", "10", power="mcu", READY="never", NEWID="now")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("still waiting for: ready", out)
+        rc, out, _ = self.run_tool("on", "--until-up", power=f"cmd:{self.dir / 'outlet'}")
+        self.assertEqual(rc, 2, "on --until-up is for a scope that is off: " + out)
+
+    def test_the_start_up_watcher_is_named(self):
+        # right after a start (also after --until-up) only the watcher runs: the refusal says so, not "an update"
+        for power in ("mcu", f"cmd:{self.dir / 'outlet'}"):
+            rc, out, calls = self.run_tool("cycle", "--wait", "0", power=power, SCOPE="watching") if power != "mcu" \
+                else self.run_tool("cycle", power=power, SCOPE="watching")
+            self.assertEqual((rc, calls), (2, []), f"{power}: {out}")
+            self.assertIn("start-up watcher", out)
+            self.assertNotIn("busy", out.split(), "the scope's own lines stay out of the message")
+
+    def test_the_busy_check_tells_the_watcher(self):
+        # the real busy check, run here: pidof and ps stand in for the scope's, with only the watcher running, or an
+        # install
+        busy = re.search(r"^busy_cmd='(.+)'$", TOOL, re.M).group(1)
+        script = restart_script()
+        for running, want in (("watch --status /tmp/oos-boot.status", ["watching", "busy"]),
+                              ("install /tmp/u.oosupd --execute", ["busy"])):
+            (self.dir / "pidof").write_text("#!/bin/sh\necho 412\n")
+            (self.dir / "ps").write_text(f'#!/bin/sh\necho "  412 root     /bin/oos-update {running}"\n')
+            for f in ("pidof", "ps"):
+                (self.dir / f).chmod(0o755)
+            env = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}")
+            for text in (busy, re.search(r"^\t(if pidof oos-update;.*fi)$", script, re.M).group(1)):
+                p = subprocess.run(["sh", "-c", text], capture_output=True, text=True, env=env)
+                self.assertEqual(p.returncode, 3, text)
+                self.assertEqual([w for w in p.stdout.split() if not w.isdigit()], want, text)
+
+    def test_no_wait_without_the_boot_id_before(self):
+        # a wait tells the new start by its boot id: when it cannot be read before the cut, the old boot could pass for
+        # the new one, so nothing is cut
+        for power in ("mcu", f"cmd:{self.dir / 'outlet'}"):
+            for wait in ("--until-up", "--until-started"):
+                rc, out, calls = self.run_tool("cycle", "--wait", "0", wait, power=power, FIRSTID="fail") \
+                    if power != "mcu" else self.run_tool("cycle", wait, power=power, FIRSTID="fail")
+                self.assertEqual((rc, calls), (2, []), f"{power} {wait}: {out}")
+                self.assertIn("boot id", out)
+
+    def test_until_up_shows_a_rollback(self):
+        # a start on which oos-update already rolled back is no good start, also before the watcher's verdict
+        rc, out, _ = self.run_tool("cycle", "--until-up", power="mcu", VERDICT="rolledback")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("rolled back", out)
+
+    def test_a_word_alone_does_not_make_a_start_bad(self):
+        # `restored` and `failed` in a line that is no failure line of oos-update (a selection put back after a checked
+        # flush, a write that was retried): a good start, with either wait
+        for wait in ("--until-up", "--until-started"):
+            rc, out, _ = self.run_tool("cycle", wait, power="mcu", VERDICT="benign")
+            self.assertEqual(rc, 0, f"{wait}: {out}")
+            self.assertIn("selection restored", out)
+
+    def test_a_restart_not_known_to_be_sent(self):
+        # the session ended after `closed` and before `sent`: the tool does not know whether the frame went. Without a
+        # wait it says how to tell, with the boot id from before; with one, the boot id of the wait settles it
+        rc, out, calls = self.run_tool("cycle", power="mcu", MCU="closedonly")
+        self.assertEqual((rc, calls), (2, []), out)
+        self.assertIn("not known whether the restart was sent", out)
+        self.assertIn("boot id was old", out)
+        self.assertIn("/proc/sys/kernel/random/boot_id", out)
+        rc, out, calls = self.run_tool("cycle", power="mcu", MCU="closedonly", FIRSTID="fail")
+        self.assertEqual((rc, calls), (2, []), out)
+        self.assertIn("/proc/uptime", out, "no boot id from before: the uptime tells")
+        rc, out, calls = self.run_tool("cycle", "--until-up", power="mcu", MCU="closedcut")
+        self.assertEqual((rc, calls), (0, ["restart"]), "the power went: the wait finds the new start: " + out)
+        self.assertIn("not known yet", out)
+        self.assertRegex(out, r"(?m)^ready +\d+ s", out)
+        rc, out, calls = self.run_tool("cycle", "--until-started", "--timeout", "4", power="mcu", MCU="closedonly")
+        self.assertEqual((rc, calls), (1, []), "no restart: the old boot stays, the wait ends without a start: " + out)
+        self.assertIn("still waiting for: down", out)
+        self.assertIn("read-only", out, "no restart: the card may not have been made writable again")
+
     def test_until_started_needs_a_verdict(self):
         # no answer, or no start-up line, after the watcher ended: the start is not known to be good
         for verdict in ("empty", "down"):
@@ -325,7 +452,11 @@ class BenchPower(unittest.TestCase):
     def test_the_lock_outlasts_the_wait(self):
         # the scope lets the lock go at the end of the session's input, and at the latest a minute after the wait: so
         # it is held while a cycle waits, and a bench computer that vanished does not keep it for ever
-        for args, bound in ((("off", "--wait", "121"), 181), (("off",), 90)):
+        # a stand-in sleep skips the long off time of the cycle (no test waits 2 minutes)
+        real = shutil.which("sleep")
+        (self.dir / "sleep").write_text(f'#!/bin/sh\ncase $1 in [0-9][0-9][0-9]*) exit 0 ;; esac\nexec {real} "$@"\n')
+        (self.dir / "sleep").chmod(0o755)
+        for args, bound in ((("cycle", "--wait", "121"), 181), (("cycle", "--wait", "300"), 360), (("off",), 90)):
             rc, out, _ = self.run_tool(*args, power=f"cmd:{self.dir / 'outlet'}")
             self.assertEqual(rc, 0, out)
             self.assertIn(f"read -t {bound} ", (self.dir / "lockcmd").read_text(), args)
@@ -410,7 +541,8 @@ class BenchPower(unittest.TestCase):
                  for p in d.iterdir()}
         progs |= {f"/bin/{p.stem}" for p in (ROOT / "fpgad" / "src" / "bin").glob("*.rs")}  # oos-update, built
         cmds = dict((m.group(1), m.group(3)) for m in re.finditer(r"^(\w+_cmd)=([\"'])(.+)\2$", TOOL, re.M))
-        names = {"lock_cmd", "busy_cmd", "mcu_cmd", "next_cmd", "probe_cmd", "id_cmd", "verdict_cmd"}
+        names = {"lock_cmd", "busy_cmd", "mcu_cmd", "next_cmd", "probe_cmd", "id_cmd", "verdict_cmd", "startup_cmd",
+                 "ready_cmd"}
         self.assertTrue(names <= set(cmds),
                         sorted(cmds))
         cmds["restart_sh"] = restart_script()
