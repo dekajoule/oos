@@ -120,7 +120,8 @@ cd ui && cargo run --release -- --serve
 
 The web remote shows the screen with demo signals: a click is a touch, a drag is a swipe, and the page has the keys
 and knobs of the front panel. The SCPI socket is on port 5555 and HiSLIP on 4880. `--offline` starts with the analog
-channels off for stored waveforms; `--web-port`, `--scpi-port` and `--hislip-port` choose other ports, and
+channels off for stored waveforms; `--web-port`, `--scpi-port`, `--hislip-port` and `--vnc-port` (desktop VNC viewers,
+while Remote services > VNC is on) choose other ports, and
 `--store-dir` the folder for setups, CSV and screenshots. There is no native Windows build
 ([ADR 0033](https://github.com/dekajoule/oos/blob/main/docs/adr/process/0033-development-on-linux-macos-and-wsl.md)).
 

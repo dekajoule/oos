@@ -155,13 +155,14 @@ System > Network > Remote services has a switch for each service, next to where 
 | Web remote | 8080 | live picture, keys and touch, downloads, LXI identification, MCP, **the update page** |
 | SCPI | 5555 (TCP) | the SCPI commands |
 | VXI-11 | 111 (portmapper, TCP and UDP) and 9009 | SCPI through VISA (LXI instruments) |
+| VNC | 5900 | the screen, touch, keys and the wheel for a desktop VNC viewer (RFB 3.8, no password), and the VNC page of the web remote, `/vnc` on 8080 ([http.md](http.md)); both only while this is on |
 | SSH | 22 | a root shell with the scope's own password or a trusted key (section 7); **SSH settings** next to it |
 | USB network | the rear USB port | a network link to the computer on the cable: the services above at the scope's address on it ([usb-device.md](usb-device.md)); **USB address** next to it |
 
 Every route of the web remote, with what it answers and its mark, is in [http.md](http.md).
 
-Web remote, SCPI and VXI-11 are on by default, SSH is off unless the image or the user switches it on, and USB
-network is off until it has run on more units (ADR 0010). A service
+Web remote, SCPI and VXI-11 are on by default, VNC is off, SSH is off unless the image or the user switches it on, and
+USB network is off until it has run on more units (ADR 0010). A service
 switched off closes its port at once, with the connections on it. Switching off the web remote also takes away the
 update page: an update then comes from a USB stick. SSH is the only shell on the network: `rcS` starts it at power-on
 (`/bin/oos-ssh`, which reads `remote.ssh` from `/oos/system.conf`), and oos-ui starts or stops it when its switch
@@ -209,6 +210,7 @@ address, a WLAN stick.
 | `_http._tcp.local` | PTR, SRV, TXT | web remote: port 8080, `path=/` |
 | `_scpi-raw._tcp.local` | PTR, SRV, TXT | SCPI: port 5555 |
 | `_vxi-11._tcp.local` | PTR, SRV, TXT | VXI-11: port 111 |
+| `_rfb._tcp.local` | PTR, SRV, TXT | VNC: port 5900, while Remote services > VNC is on |
 | `_ssh._tcp.local` | PTR, SRV, TXT | SSH (section 7): port 22, only while oos-ssh listens (`remote.ssh = on`, `net.allow` set, firewall loaded; looked at once a second, so it follows a change of Allowed) |
 
 The instance name a computer lists is `Rigol DHO924S OOS (123456)` (with a name of its own: `Rigol DHO924S OOS
@@ -272,6 +274,7 @@ net.show_addr = off           # System > Network > Show address: the LAN and WLA
 remote.web = on
 remote.scpi = on
 remote.vxi11 = on
+remote.vnc = off              # VNC: the page /vnc and the port for desktop viewers (4)
 remote.ssh = off
 ssh.password = on
 remote.mdns = on              # mDNS and DNS-SD (4.1)
@@ -291,7 +294,7 @@ setting on the scope.
 
 | Key | Default | What |
 |---|---|---|
-| `net.allow` | (none): this network only | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI and VXI-11 only from them. Without a list the firewall lets in link-local and the IPv4 and IPv6 prefixes on the link; `0.0.0.0/0 ::/0` lets in every address |
+| `net.allow` | (none): this network only | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI, VXI-11 and VNC only from them. Without a list the firewall lets in link-local and the IPv4 and IPv6 prefixes on the link; `0.0.0.0/0 ::/0` lets in every address |
 | `net.ipv6` | `off` | `on`: stable IPv6 addresses, the services and mDNS on IPv6 too; any other value: no IPv6 on any interface but `lo` (section 8) |
 | `eth.mac` | `cid` | `cid`: from the card's CID as before; `vendor`: the LAN MAC in vendor.bin, as the stock system uses it; or an address `02:00:00:00:00:01` |
 
@@ -327,17 +330,17 @@ The link-local fallback address (169.254.x.y) is reachable without a list; with 
 `net.allow` for a computer on a direct cable.
 
 **oos-ui** reads `net.allow` at the start; its servers share that list with Allowed, which sets it after a change
-(`netacl::Shared`). They apply it a second time per connection: `POST /update` and `/mcp` answer 403 to others as soon
-as the request head is in (the body is not read; each request is checked, so a change counts from the next one), SCPI,
-VXI-11 and HiSLIP (on a computer) close the connection. After a change they also close the connections they hold from
-an address the new list leaves out. The page, the live picture, `/cmd`, the downloads and `POST /waveform` (a
-reference upload, nothing written to storage) stay open to the firewall's prefixes. Loopback is always allowed, and so
-is the computer on the USB cable. Without a list oos-ui's own check admits this network only, as the firewall, so the
-services that change the scope stay closed to other addresses when the firewall failed to load: link-local
-(`169.254.0.0/16`, `fe80::/10`), the IPv4 networks of the addresses of the interfaces that are up (address and netmask,
-by the length rule above; the USB cable's interfaces have the scope's address alone) and the IPv6 prefixes in
-`/tmp/oos-net6.prefixes` (section 8; the firewall writes it, so without that file IPv6 is link-local only). Both
-are read at each check that needs them, no cache. Up to 0.2.3 oos-ui's own check let every
+(`netacl::Shared`). They apply it a second time per connection: `POST /update`, `/mcp` and the VNC page's WebSocket
+answer 403 to others as soon as the request head is in (the body is not read; each request is checked, so a change
+counts from the next one), SCPI, VXI-11, VNC's port and HiSLIP (on a computer) close the connection. After a change they
+also close the connections they hold from an address the new list leaves out. The page, the live picture, `/cmd`, the
+downloads and `POST /waveform` (a reference upload, nothing written to storage) stay open to the firewall's prefixes.
+Loopback is always allowed, and so is the computer on the USB cable. Without a list oos-ui's own check admits this
+network only, as the firewall, so the services that change the scope stay closed to other addresses when the firewall
+failed to load: link-local (`169.254.0.0/16`, `fe80::/10`), the IPv4 networks of the addresses of the interfaces that
+are up (address and netmask, by the length rule above; the USB cable's interfaces have the scope's address alone) and
+the IPv6 prefixes in `/tmp/oos-net6.prefixes` (section 8; the firewall writes it, so without that file IPv6 is
+link-local only). Both are read at each check that needs them, no cache. Up to 0.2.3 oos-ui's own check let every
 address in without a list.
 
 **On the scope**: System > Network > Remote services > **Allowed** shows the list in use (`this network` without

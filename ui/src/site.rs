@@ -49,6 +49,75 @@ impl oos_remote::http::Site for Ctx<'_> {
     fn pass(&mut self) {
         if let Some(live) = self.live {
             live.tick(self.cv);
+            // Remote services > VNC: the page and the port for desktop viewers follow its switch (`pass` runs at every
+            // poll of the web server, also while the web remote is off)
+            live.vnc.serve(self.ui.sys.remote_vnc.then(crate::vnc::configured_port), &self.ui.acl());
+        }
+    }
+
+    /// The pointer of the VNC viewers, as text commands (`vnc.rs`).
+    fn commands(&mut self) -> Vec<String> {
+        self.live.map(|l| l.vnc.take_cmds()).unwrap_or_default()
+    }
+
+    /// The VNC page, noVNC as it lies in the program (gzip, which every browser takes), and the page's WebSocket: from
+    /// there on a viewer's thread has the connection (`vnc.rs`). None of them while Remote services > VNC is off (404).
+    /// The page may not be shown in a frame of another site, which would drive the scope through it; the WebSocket
+    /// takes only an address `net.allow` permits (403).
+    fn take(&mut self, route: &str, head: &str, rest: &[u8], s: &TcpStream) -> bool {
+        let header = |name: &str| {
+            head.lines().skip(1).find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+            })
+        };
+        let Some(live) = self.live.filter(|_| self.ui.sys.remote_vnc) else { return false };
+        match route {
+            "/vnc" => {
+                let page = crate::vnc::PAGE.as_bytes();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+                     X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n\
+                     Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    page.len()
+                );
+                if !crate::net::send_in_background(s, head, page) {
+                    crate::net::busy_answer(s);
+                }
+                true
+            }
+            "/novnc.js" => {
+                let gz = crate::vnc::NOVNC_GZ;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\
+                     Cache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
+                    gz.len()
+                );
+                if !crate::net::send_in_background(s, head, gz) {
+                    crate::net::busy_answer(s);
+                }
+                true
+            }
+            "/websockify" if header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket")) => {
+                let binary =
+                    header("sec-websocket-protocol").is_some_and(|p| p.split(',').any(|p| p.trim() == "binary"));
+                if !live.vnc.permits(s) {
+                    use std::io::Write;
+                    const REFUSED: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = (&*s).write_all(REFUSED);
+                    return true;
+                }
+                let size = (self.cv.w as usize, self.cv.h as usize);
+                let adopted = match (header("sec-websocket-key"), s.try_clone()) {
+                    (Some(key), Ok(c)) => live.vnc.adopt(c, key, binary, rest, size),
+                    _ => false,
+                };
+                if !adopted {
+                    crate::net::busy_answer(s);
+                }
+                true
+            }
+            _ => false,
         }
     }
 

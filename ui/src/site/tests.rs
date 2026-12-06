@@ -1088,3 +1088,92 @@ fn each_route_takes_its_methods_and_a_head_gets_no_body() {
     let (head, body) = parts(&request(&mut h, &mut ui, &cv, &mut scpi, too_big("GET")));
     assert!(head.starts_with("HTTP/1.1 413") && body == "request too large", "{head} / {body}");
 }
+
+/// The VNC page, noVNC as it lies in the program, and the WebSocket: none of them while Remote services > VNC is off;
+/// the page in no frame of another site; a plain GET, a foreign site and an address outside `net.allow` get no viewer,
+/// the scope's own page gets one, and it goes when VNC is switched off.
+#[test]
+fn vnc_page_script_and_socket() {
+    let _one = sends();
+    let mut h = Web::open(0);
+    let mut ui = Ui::new(crate::wave::Source::Demo { t: 0.0 });
+    let cv = Canvas::new(crate::ui::PANEL_W, crate::ui::PANEL_H);
+    let mut scpi = crate::scpi::Scpi::open(0);
+    let live = Live::default();
+    let port = h.port().unwrap();
+    // one request; `until`: what ends the read (the whole answer, or the first bytes of a connection that stays)
+    let mut ask = |ui: &mut Ui, req: Vec<u8>, until: &'static [u8]| {
+        let t = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            c.write_all(&req).unwrap();
+            let (mut got, mut b) = (Vec::new(), [0u8; 1]);
+            while (until.is_empty() || !got.ends_with(until)) && c.read_exact(&mut b).is_ok() {
+                got.push(b[0]);
+            }
+            (c, got)
+        });
+        while !t.is_finished() {
+            h.poll(&mut Ctx::new(ui, &cv, &mut scpi).with_live(&live));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        t.join().unwrap()
+    };
+    let get = |path: &str| format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", path).into_bytes();
+    let ws = |extra: &str| {
+        format!(
+            "GET /websockify HTTP/1.1\r\nHost: 192.0.2.5:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{}\r\n",
+            extra
+        )
+        .into_bytes()
+    };
+    let own = "Origin: http://192.0.2.5:8080\r\n";
+    // off, as it is by default: no page, no script, no viewer
+    assert!(!ui.sys.remote_vnc);
+    for path in ["/vnc", "/novnc.js"] {
+        assert!(ask(&mut ui, get(path), b"").1.starts_with(b"HTTP/1.1 404"), "{path}");
+    }
+    assert!(ask(&mut ui, ws(own), b"").1.starts_with(b"HTTP/1.1 404"));
+    assert_eq!(live.vnc.viewers(), 0);
+    ui.sys.remote_vnc = true;
+    let r = String::from_utf8_lossy(&ask(&mut ui, get("/vnc"), b"").1).into_owned();
+    assert!(r.starts_with("HTTP/1.1 200") && r.contains("import RFB from '/novnc.js'"), "{}", &r[..200]);
+    assert!(r.contains("X-Frame-Options: DENY\r\n") && r.contains("frame-ancestors 'none'"), "{}", &r[..300]);
+    assert!(r.contains("'/websockify'"));
+    assert!(PAGE.contains(r#"<a href="/vnc">VNC</a>"#));
+    let r = ask(&mut ui, get("/novnc.js"), b"").1;
+    let at = r.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&r[..at]).into_owned();
+    assert!(head.starts_with("HTTP/1.1 200") && head.contains("Content-Encoding: gzip"), "{}", head);
+    let gz = crate::vnc::NOVNC_GZ;
+    assert!(r[at..] == *gz && gz[..2] == [0x1f, 0x8b], "{} of {} bytes", r.len() - at, gz.len());
+    assert!(gz.len() < 64 << 10, "noVNC grew: {} bytes", gz.len());
+    // no upgrade: not a page
+    assert!(ask(&mut ui, get("/websockify"), b"").1.starts_with(b"HTTP/1.1 404"));
+    // another site's page may not watch or touch the screen
+    assert!(ask(&mut ui, ws("Origin: https://evil.example\r\n"), b"").1.starts_with(b"HTTP/1.1 403"));
+    // nor an address net.allow leaves out
+    let acl = ui.acl();
+    acl.set(crate::netacl::Acl::parse("192.0.2.0/24").0);
+    acl.peers_as(Some("198.51.100.7".parse().unwrap()));
+    assert!(ask(&mut ui, ws(own), b"").1.starts_with(b"HTTP/1.1 403"));
+    assert_eq!(live.vnc.viewers(), 0);
+    acl.peers_as(None);
+    acl.set(crate::netacl::Acl::default());
+    // the scope's own page: the WebSocket answer, then the server's first word in a frame of its own
+    let (c, got) = ask(&mut ui, ws(own), b"RFB 003.008\n");
+    let got = String::from_utf8_lossy(&got).into_owned();
+    assert!(got.starts_with("HTTP/1.1 101 "), "{}", got);
+    assert!(got.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"), "{}", got);
+    assert_eq!(live.vnc.viewers(), 1);
+    // Remote services > VNC off ends the page's viewers too
+    ui.sys.remote_vnc = false;
+    let t0 = Instant::now();
+    while live.vnc.viewers() > 0 {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the viewer stays");
+        h.poll(&mut Ctx::new(&mut ui, &cv, &mut scpi).with_live(&live));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop(c);
+}

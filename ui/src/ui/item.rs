@@ -362,6 +362,9 @@ pub(super) enum Item {
     RemSsh,
     RemScpiInfo,
     RemVxiInfo,
+    /// the port for desktop VNC viewers (vnc.rs; `remote.vnc`, off by default), and its number
+    RemVnc,
+    RemVncInfo,
     /// System > Network > Bluetooth (ui/bt.rs): the state, the actions, and the pickers of found, paired and to be
     /// forgotten devices
     BtState,

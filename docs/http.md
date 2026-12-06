@@ -250,12 +250,65 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 
 - Mark: **experimental** (`tap` and `drag` name points of a screen whose layout changes)
 - Request: query `c`, once or more, each a front-panel command of `ui/src/cmd.rs` that `cmd::remote_ok` lets
-  through: `key <name|0xNN>`, `knob <name> <+n|-n|push>`, `tap <x> <y>`, `drag <x0> <y0> <x1> <y1> [hold]`,
-  `workflow live|sim|load|measure|settings`.
+  through: `key <name|0xNN>`, `knob <name> <+n|-n|push>`, `tap <x> <y>`, `down <x> <y>` and `up <x> <y>` (a
+  finger held on the screen), `move <x> <y>` (the held finger goes there), `wheel <x> <y> <n> [csa]` (n steps of a
+  mouse wheel at a point, with Ctrl, Shift or Alt held), `keysym <down|repeat|up> <hex>` (a key of a keyboard by its
+  X11 keysym), `context <x> <y>` (the touch-hold context menu at a point), `drag <x0> <y0> <x1> <y1> [hold]`,
+  `workflow live|sim|load|measure|settings`. The VNC viewers' pointer and keys come as the same commands (`vnc.rs`).
 - Answer: 200 `text/plain` `ok`; 403 `refused` when one `c` is another command, and then none of them runs (before
   0.1.15 the ones let through ran anyway). The commands of an `ok` run in the frame loop after the answer; `ok` says
   they were taken, not what they did. Without `c`: `ok`.
 - net.allow: no (keys and knobs, ADR 0025).
+
+### `GET /vnc`
+
+- Mark: **experimental**
+- Request: nothing.
+- Answer: 200 `text/html; charset=utf-8`, the page that shows the screen through noVNC (`vnc::PAGE`). Its script
+  loads `/novnc.js` and opens the WebSocket `/websockify`; the mouse is a finger on the screen. `X-Frame-Options:
+  DENY` and `Content-Security-Policy: frame-ancestors 'none'`: no other site can show it in a frame and drive the
+  scope through it. 404 while Remote services > VNC is off (the default), as are `/novnc.js` and `/websockify`.
+- net.allow: no (the page; its WebSocket is checked).
+
+### `GET /novnc.js`
+
+- Mark: **internal**
+- Request: nothing.
+- Answer: 200 `text/javascript` with `Content-Encoding: gzip` and `Cache-Control: max-age=3600`: noVNC 1.7.0 as one
+  module, as it lies in the program (`ui/web/novnc/`). Sent from a thread of the senders; 503 while two large
+  answers are being sent. Its first line names noVNC, its licence and where its source is. 404 while Remote services >
+  VNC is off, and where the program has no live picture.
+- net.allow: no.
+
+### `GET /websockify`
+
+- Mark: **experimental**
+- Request: a WebSocket upgrade (`Upgrade: websocket`, `Sec-WebSocket-Key`), from the scope's own page: 403 for
+  another site's (`foreign`) and for an address `net.allow` leaves out. Without the upgrade, and while Remote
+  services > VNC is off: 404.
+- Answer: 101, then the connection stays and carries RFB 3.8 (VNC) in binary frames, security type None: the
+  screen as rectangles of what changed: TightPNG for a viewer that takes it (noVNC), else ZRLE (every desktop
+  viewer), else Raw. At most 50 updates a second, as many as the screen is drawn, and only while the viewer asks:
+  screens are made ahead of its next request, and a viewer that names ContinuousUpdates and Fence (noVNC,
+  TigerVNC) gets updates with no request each. A still screen is looked at only every 200 ms. The left mouse button
+  is a finger: `down`, `move` and `up` of `/cmd`.
+  The wheel and the keys act as those of a mouse and a keyboard on the scope (`wheel`, `keysym`): the wheel pans,
+  with Shift the V/div, with Ctrl the zoom, with Alt the trigger level; the keys stand for the front panel and
+  type into the on-screen keyboard while it is open. The right button is the touch-hold context menu (`context`).
+  503 while four viewers are connected. A desktop VNC viewer gets the same protocol without the WebSocket on a port
+  of its own, 5900, while Remote services > VNC is on ([network.md](network.md) 4); it shares the four places, and a
+  fifth is refused in the protocol (the greeting, then no security type and the reason "Too many viewers ..."), not
+  just closed.
+- Limits: four viewers, each on a thread of its own on the slow cores at nice 10 (`vnc.rs`). An update request stays
+  open until the screen changes, however long that takes, and a viewer with ContinuousUpdates is sent every change
+  until it turns them off; a desktop viewer is sent nothing to see whether it is there. A viewer that is gone is seen
+  by the TCP connection (keep-alive probes after 30 s, every 10 s, 6 of them), by a ping every 20 s for the web
+  page, which is closed when it answered none of three pings and sent nothing else, and where a system has no such
+  probes (the desktop builds) by 10 minutes without a byte from it. A connection that has not finished the handshake
+  10 s after it began is closed, so connections that say nothing cannot hold the four places. Remote services > VNC
+  off ends every viewer, Web off those of the page.
+- net.allow: yes, on the upgrade and at the accept of port 5900; a viewer the list leaves out after a change is
+  closed. Through the pointer and the keys a viewer reaches every menu, as the panel does (ADR 0025).
 
 ### `GET /lxi/identification`
 

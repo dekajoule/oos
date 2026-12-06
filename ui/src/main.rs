@@ -11,6 +11,8 @@
 //!   --store-dir DIR                storage directory for setups, CSV and PNG (default /tmp/oos; scripts: the script's dir)
 //!   --model NAME                   act as this model (DHO802 .. DHO924S), instead of /rigol/data/vendor.bin
 //!   --limits FILE                  experimental limits (default /oos/limits.conf, docs/models.md)
+//!   --web-port, --scpi-port, --hislip-port, --vnc-port N   other ports on a computer (8080, 5555, 4880 and 5900 for
+//!                                  desktop VNC viewers while Remote services > VNC is on)
 
 // SCPI, web remote, display and the live source only run on the scope (Linux); the host build is the test runner and
 // leaves them unused. The guard against dead code is the scope build (tools/check.sh target): what only the tests use
@@ -49,6 +51,7 @@ mod stages;
 mod store;
 mod trig;
 mod ui;
+mod vnc;
 mod vpu;
 mod wave;
 
@@ -263,6 +266,7 @@ fn lan_servers(
     let mut scpi = scpi::Scpi::open(lan_port(args, "--scpi-port", 5555));
     let mut vxi = if scope { vxi11::Server::open() } else { vxi11::Server::closed() };
     let hislip_port = lan_port(args, "--hislip-port", hislip::PORT);
+    vnc::set_configured_port(lan_port(args, "--vnc-port", vnc::PORT));
     let mut hislip = if scope { hislip::Server::closed() } else { hislip::Server::open(hislip_port) };
     (web.acl, scpi.acl, vxi.acl, hislip.acl) = (acl.clone(), acl.clone(), acl.clone(), acl.clone());
     web.offer(http::Offer { scpi_port: scpi.port(), vxi11: vxi.service_port().is_some(), hislip_port: hislip.port() });
@@ -1167,6 +1171,9 @@ impl Device {
             let was = self.remote_now.unwrap_or([true, true, true, want[3], want[4], want[5]]);
             if want[0] != was[0] {
                 self.web.set_open(want[0].then_some(self.web_port));
+                if !want[0] {
+                    self.live.vnc.close();
+                }
             }
             if want[1] != was[1] {
                 self.scpi.set_open(want[1].then_some(self.scpi_port));

@@ -4,7 +4,7 @@
 //! Who may control the scope over the network: `net.allow` in `/oos/system.conf`, with the image default from
 //! `/etc/oos/system.conf` (docs/network.md 6). A list of address prefixes, `192.0.2.0/24 fd00::/8`. This check is the
 //! second line behind the firewall, which rcS builds from the same key (`oos-firewall`), for what can change the scope:
-//! `POST /update`, `/mcp`, SCPI, VXI-11 and HiSLIP; it holds when the firewall failed to load, and on a computer
+//! `POST /update`, `/mcp`, SCPI, VXI-11, HiSLIP and VNC; it holds when the firewall failed to load, and on a computer
 //! (`--serve`), which has none. Empty or absent: this network only, as the firewall: link-local (169.254.0.0/16,
 //! fe80::/10) and the prefixes on the link. IPv4: the networks of the addresses of the interfaces that are up
 //! (`mdns::ipv4_networks`), /16 or longer, or inside 10.0.0.0/8 or 172.16.0.0/12 with at least that length

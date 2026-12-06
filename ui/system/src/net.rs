@@ -41,6 +41,25 @@ pub fn read_now(s: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+/// Keep-alive probes on `s`: the first after 30 s without traffic, then every 10 s, the connection is dropped after 6
+/// unanswered ones (so a dead peer is seen after 90 s). True when all of that is set, which only the scope's Linux is
+/// (the other systems keep their own timing, hours); then the TCP connection, not the viewer's silence, says that a
+/// long-lived client is gone.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn keep_alive(s: &TcpStream) -> bool {
+    use crate::system::set_socket_option as set;
+    set(s, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1).is_ok()
+        && set(s, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 30).is_ok()
+        && set(s, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10).is_ok()
+        && set(s, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 6).is_ok()
+}
+
+/// Other systems (the desktop builds): no probes are set, the caller keeps its own limit for a silent client.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn keep_alive(_s: &TcpStream) -> bool {
+    false
+}
+
 /// Whether a read error only means "nothing now" (try again in the next pass).
 pub fn later(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
