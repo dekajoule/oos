@@ -66,7 +66,7 @@ accepted. It works with GPU and CPU drawing. Earlier submissions and separate HD
 The scope accepts up to two screenshot requests at once. If both capture slots are occupied, the tool returns
 `panel capture busy`. If the renderer changes, the capture is lost, or the sender waits five seconds without pixels,
 the tool returns `panel capture unavailable`. Both are JSON-RPC errors (`-32000`) carried in HTTP 200. A script can
-make a fresh call after either error or after HTTP 503.
+make a fresh call after either error or after HTTP 503. This scope behaviour is not yet verified on hardware.
 
 **From 0.2.4** the web remote answers every request it does not take: a request head over 16 KiB gets 431, more than
 eight requests at once (six from one client address) get 503, and an answer the scope has no memory for just now gets

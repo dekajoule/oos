@@ -328,6 +328,7 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 - A cancelled capture, such as a renderer change or a lost submission, returns HTTP 200 with JSON-RPC error
   `-32000` and message `panel capture unavailable`. The same error is returned if the sender waits five seconds
   without receiving pixels. A new call can request a fresh capture.
+- Scope capture behaviour is not yet verified on hardware.
 
 ### `GET /update`
 

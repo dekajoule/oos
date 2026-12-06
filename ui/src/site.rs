@@ -199,7 +199,7 @@ pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
                     ]),
                     J::obj(&[
                         ("name", J::s("screenshot")),
-                        ("description", J::s("The current oscilloscope screen as a PNG image.")),
+                        ("description", J::s("PNG of the next eligible submitted panel frame on a scope, or a bounded busy/unavailable error; on the host, PNG of the canvas at the call.")),
                         ("inputSchema", schema(J::obj(&[]), vec![])),
                     ]),
                 ]),
