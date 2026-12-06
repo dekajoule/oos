@@ -36,6 +36,10 @@ must be pressed twice within 10 s; the first press shows the preconditions (sect
 AFEs in the acquisition thread. A roll acquisition is stopped first. Status shows configurations done of total, the
 current channel and pass. Cancel ends the run at the next configuration and nothing is kept.
 
+At its start the run resolves the selection once (7.3); when that is not the selection its tables were read from, or
+it is not followed, the tables are read again from it first and the status line says `self-cal: calibration tables
+read again from <folder>`.
+
 On success the results are published as a new calibration set in `/oos/cal` (7.3) and take effect at the next set-up.
 `oos-fpgad selfcal entry|probe|zero|vertical|all` does the same from the command line. `--save` publishes to
 `/oos/cal` only.
@@ -349,9 +353,10 @@ the check first. A set is always complete: copying a file in pins the values in 
 publication runs at a time: it holds a lock on `publish.lock` from before it reads the selection until it returns
 (the kernel drops the lock with the process); a second one meanwhile fails at once. A publication names the
 selection its tables were read from: the caller resolves the selection once and reads all its tables from that
-folder (oos-ui at the start and at every reload, keeping it with the tables; `oos-fpgad selfcal` before the run), so
-they never come from two sets. When another publication has changed it since, nothing is published. Then, in this
-order:
+folder (oos-ui at the start and at every reload, keeping it with the tables, and again at the start of each
+self-calibration, reading its tables again when the selection changed since or is not followed; `oos-fpgad selfcal`
+before the run), so they never come from two sets, and a run measures against the set it names. When another
+publication has changed it since, nothing is published. Then, in this order:
 
 1. a new folder `set-NNNN`, its number above every set folder present and the record's;
 2. each file written and fsynced (`write-NAME`, `fsync-NAME`);
