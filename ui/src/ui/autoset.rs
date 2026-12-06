@@ -44,54 +44,52 @@ const MIN_VPP: f32 = 0.03;
 const SETTLE_RECORDS: u64 = 3;
 const SETTLE_S: f64 = 0.3;
 const GIVE_UP_S: f64 = 3.0;
-/// Measure-unit levels (hardware source): runs of 1.7 ms per request (about 40 ms of signal: the full swing of
-/// signals from about 25 Hz), the wait for an answer before the records take over, and the requests at most (the
-/// wide scale, then one other scale).
-const UNIT_RUNS: u32 = 24;
-const UNIT_GIVE_UP_S: f64 = 0.5;
-const UNIT_TRIES: u32 = 2;
-
-/// The auto set-up reads the levels with the FPGA's measure unit only when system.conf says `autoset.levels = unit`
-/// (or OOS_AUTOSET_LEVELS=unit); by default from the records, as before the fork. On the unit (DHO924S, 2026-11-15)
-/// the measure unit answered every request with the same levels, those of an earlier signal (-1.09..1.07 V for a 5 MHz
-/// sine of 0.2 Vpp), and Auto fitted the wrong scale. The tests run the unit path, which is what they check.
-fn unit_levels_on() -> bool {
-    if cfg!(test) {
-        return true;
+/// The retired selector of the levels (`autoset.levels` in system.conf, or OOS_AUTOSET_LEVELS): every auto set-up reads
+/// the levels from the records. `unit` used to take them from the FPGA's measure unit, which on the unit (DHO924S,
+/// 2026-11-15) answered every request with the levels of an earlier signal (-1.09..1.07 V for a 5 MHz sine of
+/// 0.2 Vpp), so Auto fitted the wrong scale. A stored `unit` stays stored, for a build from before, and is ignored; the
+/// first auto set-up on the hardware it would have sent to the measure unit says so in one line, once per process (the
+/// selector is read once, as before; a line per auto set-up would fill the log). The selector goes after a same-input
+/// comparison on a unit (docs/fork/trigger-lockin.md): then this function, `RETIRED_NOTE`, `note_retired_once`,
+/// `unit_levels_from`, the call in `auto_start` and the tests' `Selector` go. The tests read that fixture instead.
+fn note_retired_levels_selector() {
+    #[cfg(test)]
+    tests::SELECTOR.with(|s| {
+        let tests::Selector { noted, read, log } = &mut *s.borrow_mut();
+        note_retired_once(noted, || read.clone(), &mut |line| log.push(line.to_string()));
+    });
+    #[cfg(not(test))]
+    {
+        static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        note_retired_once(
+            &NOTED,
+            || (std::env::var("OOS_AUTOSET_LEVELS").ok(), crate::sysconf::fork_text()),
+            &mut |line| eprintln!("{}", line),
+        );
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let env = std::env::var("OOS_AUTOSET_LEVELS").ok();
-        let conf = crate::sysconf::fork_text();
-        unit_levels_from(env.as_deref(), &conf)
-    })
 }
 
-/// `env` if set, else the `autoset.levels` line of `conf`: the measure unit only with `unit`.
+/// The line of `note_retired_levels_selector`.
+const RETIRED_NOTE: &str = "oos-ui auto: autoset.levels = unit is ignored, the levels come from the records";
+
+/// Reads the selector (`read`: the environment variable, the text of system.conf) at the first call for `noted`, and
+/// writes `RETIRED_NOTE` to `log` when it says `unit`; later calls do nothing.
+fn note_retired_once(
+    noted: &std::sync::OnceLock<()>,
+    read: impl FnOnce() -> (Option<String>, String),
+    log: &mut dyn FnMut(&str),
+) {
+    noted.get_or_init(|| {
+        let (env, conf) = read();
+        if unit_levels_from(env.as_deref(), &conf) {
+            log(RETIRED_NOTE);
+        }
+    });
+}
+
+/// `env` if set, else the `autoset.levels` line of `conf`: whether the retired selector says `unit`.
 fn unit_levels_from(env: Option<&str>, conf: &str) -> bool {
     crate::sysconf::setting_of(env, conf, "autoset.levels") == Some("unit")
-}
-
-/// What the measure-unit step did (`Ui::auto_unit`).
-enum UnitStep {
-    /// waits for the answer, or asked again at another scale
-    Wait,
-    /// its levels gave the fit: on to the search
-    Fitted,
-    /// no channel worth a period
-    NoSignal,
-    /// the records take over: no answer in time, a channel without a usable reading, or still out of range after the
-    /// last try
-    Records,
-}
-
-/// A request for measure-unit levels under way: its number (the stage's settings stamp), how many were made, since
-/// when it waits.
-#[derive(Clone, Copy, Debug)]
-struct Unit {
-    id: u64,
-    tries: u32,
-    since: f64,
 }
 
 enum Stage {
@@ -133,8 +131,6 @@ pub struct AutoRun {
     /// the time bases of the search and their memory depths (points, 0 = Auto); `deep` = the hardware plan
     plan: Vec<(f32, u64)>,
     deep: bool,
-    /// the levels come from the measure unit (hardware source) until it answers, fails or takes too long
-    unit: Option<Unit>,
 }
 
 /// The smallest scale of `ch` with at least `vdiv` volts per division.
@@ -234,15 +230,13 @@ impl Ui {
         let id = self.ops.next();
         m.hw_stamp += 1;
         let stamp = m.hw_stamp;
-        // any channel set: the slots per channel follow the core table (`levels::slots`); a channel whose slots
-        // disagree falls back to the records (`auto_unit`)
-        let unit = (unit_levels_on() && self.src.hw_levels(Some((stamp, stamp, UNIT_RUNS))).is_some())
-            .then_some(Unit { id: stamp, tries: 1, since: self.now });
+        if self.src.is_hw() {
+            note_retired_levels_selector();
+        }
         self.auto.run = Some(AutoRun {
             id,
             back,
             stamp,
-            unit,
             plan: Vec::new(),
             deep: false,
             best: [None; NCH],
@@ -287,18 +281,6 @@ impl Ui {
 
     pub(super) fn auto_step(&mut self) {
         let Some(mut a) = self.auto.run.take() else { return };
-        if a.unit.is_some() {
-            match self.auto_unit(&mut a) {
-                UnitStep::Wait => {
-                    self.auto.run = Some(a);
-                    return;
-                }
-                UnitStep::Fitted => return self.auto_next(a),
-                UnitStep::NoSignal => return self.auto_end(a),
-                // the stage is Wide or, after a rescale, Fit
-                UnitStep::Records => {}
-            }
-        }
         // records of the time base before can still be under way, many of them at a high trigger rate: count from the
         // first one of this one
         if !a.fits && self.auto_record_fits() {
@@ -334,12 +316,12 @@ impl Ui {
                 }
                 if again {
                     a.stage = Stage::Fit;
-                } else if !self.auto_fit(&mut a, None) {
+                } else if !self.auto_fit(&mut a) {
                     return self.auto_end(a);
                 }
             }
             Stage::Fit => {
-                if !self.auto_fit(&mut a, None) {
+                if !self.auto_fit(&mut a) {
                     return self.auto_end(a);
                 }
             }
@@ -405,70 +387,6 @@ impl Ui {
         self.mark_changed();
     }
 
-    /// The measure-unit step (`a.unit`), levels in volts as the records show them (hal levels.rs).
-    fn auto_unit(&mut self, a: &mut AutoRun) -> UnitStep {
-        let Some(u) = a.unit else { return UnitStep::Records };
-        let ans = self.src.hw_levels(Some((u.id, a.stamp, UNIT_RUNS))).flatten().filter(|r| r.0 == u.id);
-        let Some((_, lv)) = ans else {
-            if self.now < u.since + UNIT_GIVE_UP_S {
-                return UnitStep::Wait;
-            }
-            eprintln!("oos-ui auto: no measure-unit answer in {} s, records", UNIT_GIVE_UP_S);
-            return self.auto_unit_off(a);
-        };
-        let on: Vec<usize> = (0..n_ch()).filter(|&c| a.back.ch[c].on).collect();
-        if on.iter().any(|&c| lv[c].is_none()) {
-            eprintln!("oos-ui auto: measure unit {:?}, records", lv);
-            return self.auto_unit_off(a);
-        }
-        // as the Wide stage: clipping or less than 0.4 div asks again at another scale
-        let mut again = false;
-        for &c in &on {
-            let l = lv[c].unwrap_or_default();
-            let ch = &mut self.m.ch[c];
-            let vpd = ch.volts_per_div();
-            let small = scale_for(ch, 0.1 * ch.probe);
-            if l.clipped || l.hi.max(-l.lo) >= 3.9 * vpd {
-                ch.vscale = scale_for(ch, 5.0 * ch.probe);
-                again = true;
-            } else if l.hi - l.lo < 0.4 * vpd && ch.vscale != small {
-                ch.vscale = small;
-                again = true;
-            }
-        }
-        if again {
-            self.m.hw_stamp += 1;
-            a.stamp = self.m.hw_stamp;
-            self.mark_changed();
-            if u.tries >= UNIT_TRIES {
-                // the records look at the new scale
-                a.stage = Stage::Fit;
-                return self.auto_unit_off(a);
-            }
-            a.unit = Some(Unit { id: a.stamp, tries: u.tries + 1, since: self.now });
-            let _ = self.src.hw_levels(Some((a.stamp, a.stamp, UNIT_RUNS)));
-            return UnitStep::Wait;
-        }
-        let levels: [(f32, f32); NCH] =
-            std::array::from_fn(|c| lv.get(c).copied().flatten().map_or((0.0, 0.0), |l| (l.lo, l.hi)));
-        eprintln!("oos-ui auto: measure-unit levels {:?}", levels);
-        a.unit = None;
-        let _ = self.src.hw_levels(None);
-        if self.auto_fit(a, Some(levels)) {
-            UnitStep::Fitted
-        } else {
-            UnitStep::NoSignal
-        }
-    }
-
-    /// The records take over from the measure unit: counted from now, on the stage set.
-    fn auto_unit_off(&mut self, a: &mut AutoRun) -> UnitStep {
-        a.unit = None;
-        let _ = self.src.hw_levels(None);
-        (a.records, a.since, a.fits) = (self.counts.records, self.now, false);
-        UnitStep::Records
-    }
-
     /// Opt-in (`Model::auto_nrej`): noise reject on when the noise on the trigger signal's two levels, about 6 sigma
     /// peak to peak, is more than the plain hysteresis of the final scale (0.3 div), else off. A signal without two
     /// clear levels leaves it as it is.
@@ -479,19 +397,13 @@ impl Ui {
         }
     }
 
-    /// Scale, offset and trigger level of every channel worth a period, from `levels` (the measure unit) or else the
-    /// last record; then the search. False when no channel is.
-    fn auto_fit(&mut self, a: &mut AutoRun, levels: Option<[(f32, f32); NCH]>) -> bool {
+    /// Scale, offset and trigger level of every channel worth a period, from the last record; then the search. False
+    /// when no channel is.
+    fn auto_fit(&mut self, a: &mut AutoRun) -> bool {
         for c in (0..n_ch()).filter(|&c| a.back.ch[c].on) {
-            let (lo, hi) = levels.map_or_else(|| self.auto_levels(c), |l| l[c]);
+            let (lo, hi) = self.auto_levels(c);
             a.lv[c] = (lo, hi);
-            // the extremes only from the unit: the trigger level is their middle until a record of the search has top
-            // and base (`place`)
-            a.st[c] = if levels.is_some() {
-                Stats { vmin: lo, vmax: hi, valid: true, ..Stats::default() }
-            } else {
-                crate::wave::stats(&self.record_volts(c), self.last[0].as_ref().map_or(1.0, |r| r.dt))
-            };
+            a.st[c] = crate::wave::stats(&self.record_volts(c), self.last[0].as_ref().map_or(1.0, |r| r.dt));
             let vpp = hi - lo;
             a.full[c] = vpp;
             a.want[c] =
@@ -680,7 +592,6 @@ mod tests {
             stamp: 0,
             plan: Vec::new(),
             deep: false,
-            unit: None,
         });
         assert_eq!(ui.m.mdepth, 1);
     }
@@ -1051,16 +962,26 @@ mod tests {
         (ui, shared)
     }
 
-    /// The thread's answer to the request in `shared`: CH1 from `lo` to `hi` V (None: no usable reading).
-    fn answer(shared: &crate::board::HwShared, ui: &Ui, ch1: Option<(f32, f32, bool)>) {
-        let mut g = shared.lock().unwrap();
-        let (id, need, runs) = g.levels_want.expect("a request");
-        assert_eq!((need, runs), (ui.auto.run.as_ref().unwrap().stamp, UNIT_RUNS));
-        let l = ch1.map(|(lo, hi, clipped)| crate::board::ChLevels { lo, hi, mean: (lo + hi) / 2.0, clipped });
-        g.levels = Some((id, [l, None, None, None]));
+    /// The retired selector as a test sets it (`note_retired_levels_selector`): what the process reads, and the lines
+    /// it wrote. Each test runs on a thread of its own, so each starts like a new process, without the selector.
+    #[derive(Default)]
+    pub(super) struct Selector {
+        pub noted: std::sync::OnceLock<()>,
+        pub read: (Option<String>, String),
+        pub log: Vec<String>,
     }
 
-    // Break it catches: the measure unit on by default again (it gave stale levels on the unit, 2026-11-15)
+    thread_local! {
+        pub(super) static SELECTOR: std::cell::RefCell<Selector> = Default::default();
+    }
+
+    /// A new process whose environment variable is `env` and whose system.conf is `conf`.
+    fn set_selector(env: Option<&str>, conf: &str) {
+        let read = (env.map(str::to_string), conf.to_string());
+        SELECTOR.with(|s| *s.borrow_mut() = Selector { read, ..Default::default() });
+    }
+
+    // Break it catches: the selector misread (the environment variable no longer winning over system.conf)
     #[test]
     fn measure_unit_levels_only_on_request() {
         assert!(!unit_levels_from(None, ""));
@@ -1070,56 +991,61 @@ mod tests {
         assert!(!unit_levels_from(Some("records"), "autoset.levels = unit\n"));
     }
 
-    // Break it catches: the measure-unit levels not used (the 20 ms/div records again), used from an answer to an
-    // earlier request, or a failed reading that stops the auto set-up instead of handing over to the records
+    // Break it catches: the selector read again for every auto set-up, or its line written more than once
     #[test]
-    fn measure_unit_levels_skip_the_level_records() {
-        let (mut ui, shared) = hw_ui();
-        ui.auto_start();
-        let now = ui.now;
-        assert!(ui.auto.run.as_ref().unwrap().unit.is_some());
-        // waiting: no answer yet, and an answer to another request does not count
-        ui.auto_step();
-        assert!(matches!(ui.auto.run.as_ref().unwrap().stage, Stage::Wide));
-        shared.lock().unwrap().levels = Some((0, [None; 4]));
-        ui.auto_step();
-        assert!(ui.auto.run.as_ref().unwrap().unit.is_some());
-        // the probe-comp output at 1 V/div: under 0.4 div, asked again at 0.1 V/div
-        answer(&shared, &ui, Some((0.0, 0.3, false)));
-        ui.auto_step();
-        assert_eq!(ui.m.ch[0].volts_per_div(), 0.1);
-        assert_eq!(ui.auto.run.as_ref().unwrap().unit.map(|u| u.tries), Some(2));
-        answer(&shared, &ui, Some((0.0, 0.3, false)));
-        ui.auto_step();
-        let a = ui.auto.run.as_ref().unwrap();
-        assert!(matches!(a.stage, Stage::Search(0)) && a.unit.is_none(), "no record was needed");
-        assert!((ui.m.trig_level - 0.15).abs() < 1e-6 && (ui.m.ch[0].offset + 0.15).abs() < 1e-6);
-        assert_eq!(ui.now, now);
-        assert_eq!(shared.lock().unwrap().levels_want, None);
-
-        // no usable reading for CH1: the records take over in the Wide stage
-        let (mut ui, shared) = hw_ui();
-        ui.auto_start();
-        answer(&shared, &ui, None);
-        ui.auto_step();
-        let a = ui.auto.run.as_ref().unwrap();
-        assert!(a.unit.is_none() && matches!(a.stage, Stage::Wide));
-        // no answer in time: the same
-        let (mut ui, _shared) = hw_ui();
-        ui.auto_start();
-        ui.now += UNIT_GIVE_UP_S + 0.01;
-        ui.auto_step();
-        assert!(ui.auto.run.as_ref().unwrap().unit.is_none());
-        // clipping at both tries: the records look at the last scale (Fit)
-        let (mut ui, shared) = hw_ui();
-        ui.auto_start();
-        for _ in 0..UNIT_TRIES {
-            answer(&shared, &ui, Some((-1.0, 30.0, true)));
-            ui.auto_step();
+    fn the_retired_selector_is_read_and_noted_once() {
+        let noted = std::sync::OnceLock::new();
+        let (mut reads, mut log) = (0, Vec::new());
+        for _ in 0..3 {
+            let read = || {
+                reads += 1;
+                (None, "autoset.levels = unit\n".to_string())
+            };
+            note_retired_once(&noted, read, &mut |line| log.push(line.to_string()));
         }
-        let a = ui.auto.run.as_ref().unwrap();
-        assert!(a.unit.is_none() && matches!(a.stage, Stage::Fit));
-        assert_eq!(ui.m.ch[0].volts_per_div(), 5.0);
+        assert_eq!((reads, log), (1, vec![RETIRED_NOTE.to_string()]));
+    }
+
+    // Break it catches: an auto set-up that asks the measure unit for its levels again (stale levels on the unit,
+    // 2026-11-15) when an old system.conf or the environment says `autoset.levels = unit`, a result that depends on the
+    // selector, or a note missing or written for every auto set-up
+    #[test]
+    fn every_autoset_takes_the_levels_from_the_records() {
+        let run = || {
+            let (mut ui, shared) = hw_ui();
+            ui.auto_start();
+            assert!(matches!(ui.auto.run.as_ref().unwrap().stage, Stage::Wide));
+            assert_eq!(shared.lock().unwrap().levels_want, None, "the measure unit was asked");
+            ui.auto.run = None;
+            // the probe-comp output: the wide stage rescales and looks again, from the records
+            let (mut ui, shared) = hw_ui();
+            let stages = run_hw(&mut ui, 0.0, 0.3);
+            assert_eq!(&stages[..2], ["wide", "fit"]);
+            assert!(ui.auto.run.is_none() && shared.lock().unwrap().levels_want.is_none());
+            (ui.m.ch[0].clone(), ui.m.tscale, ui.m.trig_level)
+        };
+        set_selector(None, "");
+        let want = run();
+        for (env, conf, noted) in [
+            (None, "", false),
+            (None, "autoset.levels = records\n", false),
+            (None, "autoset.levels = unit\n", true),
+            (Some("unit"), "", true),
+            (Some("unit"), "autoset.levels = records\n", true),
+            (Some("records"), "autoset.levels = unit\n", false),
+        ] {
+            set_selector(env, conf);
+            for _ in 0..2 {
+                assert_eq!(run(), want, "{:?} {:?}", env, conf);
+            }
+            let log = SELECTOR.with(|s| s.borrow().log.clone());
+            let lines = if noted { vec![RETIRED_NOTE.to_string()] } else { Vec::new() };
+            assert_eq!(log, lines, "{:?} {:?}: one line for four auto set-ups", env, conf);
+        }
+        // off the hardware the selector never mattered: no line
+        set_selector(None, "autoset.levels = unit\n");
+        run_hw(&mut crate::ui::testkit::demo_ui(), 0.0, 0.3);
+        assert!(SELECTOR.with(|s| s.borrow().log.is_empty()));
     }
 
     // Break it catches: the hardware search going through the five time bases again (a record each), a deep record
@@ -1130,10 +1056,9 @@ mod tests {
         for (f, want) in
             [(1e3, vec![FAST_TBASE, DEEP.0]), (50.0, vec![FAST_TBASE, DEEP.0, SLOW_TBASE]), (2e7, vec![FAST_TBASE])]
         {
-            let (mut ui, shared) = hw_ui();
+            let (mut ui, _shared) = hw_ui();
             ui.auto_start();
-            answer(&shared, &ui, Some((0.0, 3.0, false)));
-            ui.auto_step();
+            levels_record(&mut ui);
             assert!(matches!(ui.auto.run.as_ref().unwrap().stage, Stage::Search(0)));
             assert_eq!(tscales()[ui.m.tscale], tscales()[tscale_for(FAST_TBASE)], "the full rate first");
             let sig = square(f);
@@ -1167,36 +1092,35 @@ mod tests {
         }
     }
 
-    // Break it catches: the deep search record at 1 M points with several channels on (an 8 MB read: the unit rebooted);
-    // the measure unit left out with several channels (their slots are known now, `levels::slots`), or a channel the
-    // unit has no usable reading for kept instead of falling back to the records
+    /// The record of the levels stage: every channel from 0 to 3 V, read well at the wide scale, so the auto set-up
+    /// fits.
+    fn levels_record(ui: &mut Ui) {
+        let stamp = ui.auto.run.as_ref().unwrap().stamp;
+        let mut record = hw_record_of(ui, stamp, &|t| if ((t + 0.3e-3) % 1e-3) < 0.5e-3 { 3.0 } else { 0.0 });
+        let frame = std::sync::Arc::make_mut(&mut record.raw.as_mut().unwrap().frame);
+        frame.ch = std::array::from_fn(|_| frame.ch[0].clone());
+        record.ch = std::array::from_fn(|_| record.ch[0].clone());
+        ui.last[0] = Some(record);
+        ui.auto_step();
+    }
+
+    // Break it catches: the deep search record at 1 M points with several channels on (an 8 MB read: the unit rebooted)
     #[test]
-    fn several_channels_keep_the_deep_record_small_and_use_the_measure_unit() {
+    fn several_channels_keep_the_deep_record_small() {
         let shared: crate::board::HwShared = Default::default();
         let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
         for c in 0..NCH {
             ui.m.ch[c].on = c < 3;
         }
         ui.auto_start();
-        let id = ui.auto.run.as_ref().unwrap().unit.expect("the measure unit with three channels").id;
-        assert!(shared.lock().unwrap().levels_want.is_some());
-        // CH2's slots disagreed (`levels::channel_levels` refused it): the records take over
-        let lv = crate::board::ChLevels { lo: 0.0, hi: 0.3, mean: 0.15, clipped: false };
-        shared.lock().unwrap().levels = Some((id, [Some(lv), None, Some(lv), None]));
-        let mut a = ui.auto.run.take().unwrap();
-        assert!(matches!(ui.auto_unit(&mut a), UnitStep::Records));
-        assert!(a.unit.is_none() && shared.lock().unwrap().levels_want.is_none());
-        a.want[0] = true;
-        let levels = [(0.0f32, 3.0f32); NCH];
-        assert!(ui.auto_fit(&mut a, Some(levels)));
-        assert_eq!(a.plan[1], (DEEP.0, DEEP_MULTI));
-        // one channel: the deep record and the measure unit
-        let (mut ui, shared) = hw_ui();
+        levels_record(&mut ui);
+        assert_eq!(ui.auto.run.as_ref().unwrap().plan[1], (DEEP.0, DEEP_MULTI));
+        assert!(shared.lock().unwrap().levels_want.is_none());
+        // one channel: the deep record
+        let (mut ui, _shared) = hw_ui();
         ui.auto_start();
-        assert!(ui.auto.run.as_ref().unwrap().unit.is_some() && shared.lock().unwrap().levels_want.is_some());
-        let mut a = ui.auto.run.take().unwrap();
-        assert!(ui.auto_fit(&mut a, Some(levels)));
-        assert_eq!(a.plan[1], DEEP);
+        levels_record(&mut ui);
+        assert_eq!(ui.auto.run.as_ref().unwrap().plan[1], DEEP);
     }
 
     // Break it catches: the slot dump that does not reach the thread, answers with another request's slots, or loses
