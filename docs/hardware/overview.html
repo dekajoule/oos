@@ -86,7 +86,8 @@ svg text{font-family:inherit}
 
 <h2 id="buses">Who talks to whom</h2>
 <table><tr><th>Link</th><th>Between</th><th>Carries</th><th>More</th></tr>
-<tr><td>PCIe Gen2 x2 (XDMA)</td><td>RK3399, FPGA</td><td>registers and records</td><td><a href="https://github.com/dekajoule/oos/blob/main/docs/protocols/fpga-boot.md">fpga-boot.md</a></td></tr>
+<tr><td>PCIe: host requests Gen1, configured x4; historical negotiation Gen2 x2;
+candidate speed and width pending hardware verification</td><td>RK3399, FPGA</td><td>registers and records</td><td><a href="https://github.com/dekajoule/oos/blob/main/docs/protocols/fpga-boot.md">fpga-boot.md</a></td></tr>
 <tr><td>SPI1</td><td>RK3399, FPGA boot monitor</td><td>which image to start</td><td><a href="https://github.com/dekajoule/oos/blob/main/docs/protocols/fpga-image.md">fpga-image.md</a></td></tr>
 <tr><td>SPI by GPIO, about 100 kHz</td><td>RK3399, 4 x RT1642</td><td>front end settings</td><td><a href="https://github.com/dekajoule/oos/blob/main/docs/protocols/afe-spi.md">afe-spi.md</a></td></tr>
 <tr><td>SPI master in the FPGA</td><td>FPGA, ADC</td><td>ADC set-up</td><td><a href="https://github.com/dekajoule/oos/blob/main/docs/protocols/adc-spu-init.md">adc-spu-init.md</a></td></tr>

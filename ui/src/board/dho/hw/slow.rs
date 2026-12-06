@@ -77,7 +77,7 @@ impl SlowRun {
         }
         let hold = g.hold;
         if !hold {
-            g.queue.clear();
+            g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
         }
         if hold {
             g.final_ack = g.final_req;
@@ -98,8 +98,11 @@ impl SlowRun {
             return;
         }
         *n += 1;
+        // each published picture is an acquisition; one it replaces before the screen took it is left out unseen
+        let c = crate::board::pipe::counters();
+        crate::board::pipe::Counters::add(&c.acquired, 1);
         if f.roll || g.queue.back().is_none_or(|b| b.partial) {
-            g.queue.clear();
+            g.discard_queue(crate::board::pipe::Cause::NotTaken, c);
         }
         g.queue.push_back(f.clone());
         g.frame = f;
@@ -313,6 +316,7 @@ impl SlowRun {
                 dt: la_dt,
             });
             Frame {
+                reread: false,
                 seq: n,
                 dt,
                 pre: 0,
@@ -340,6 +344,7 @@ impl SlowRun {
                 dt: la_dt,
             });
             Frame {
+                reread: false,
                 seq: n,
                 dt,
                 pre,

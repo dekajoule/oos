@@ -12,6 +12,7 @@ scpi $S/scpi-answers.txt :CHANnel1:COUPling?
 scpi $S/scpi-answers.txt :CHANnel1:BWLimit?
 scpi $S/scpi-answers.txt :CHANnel1:PROBe?
 scpi $S/scpi-answers.txt :CHANnel1:INVert?
+scpi $S/scpi-answers.txt :CHANnel1:CLIPping?
 scpi $S/scpi-answers.txt :TIMebase:SCALe?
 scpi $S/scpi-answers.txt :TIMebase:OFFSet?
 scpi $S/scpi-answers.txt :ACQuire:SRATe?
@@ -133,6 +134,7 @@ scpi $S/scpi-answers.txt :MATH1:SOURce1?
 scpi $S/scpi-answers.txt :MATH1:SCALe?
 scpi $S/scpi-answers.txt :MATH1:FFT:SOURce?
 scpi $S/scpi-answers.txt :MATH1:FFT:WINDow?
+scpi $S/scpi-answers.txt :MATH1:FFT:UNIT?
 scpi $S/scpi-answers.txt :MATH1:FFT:HSCale?
 scpi $S/scpi-answers.txt :MATH1:FFT:HCENter?
 scpi $S/scpi-answers.txt :MATH1:FFT:FREQuency:STARt?
@@ -150,6 +152,8 @@ scpi $S/scpi-answers.txt :BUS1:SPI:DBITs?
 scpi $S/scpi-answers.txt :MATH1:EXPRession?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline:STAGes?
+scpi $S/scpi-answers.txt :SYSTem:PIPeline:COUNt?
+scpi $S/scpi-answers.txt :SYSTem:PIPeline:PICTures?
 scpi $S/scpi-answers.txt :SYSTem:GRAPhics?
 scpi $S/scpi-answers.txt :SYSTem:AOUTput?
 scpi $S/scpi-answers.txt :DEBug:SLOTs?

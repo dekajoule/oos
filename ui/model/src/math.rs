@@ -258,6 +258,11 @@ pub struct MathCh {
     /// band from 0 to half the sample rate, and the centre is then not used
     pub center: f64,
     pub span: f64,
+    /// FFT: the vertical unit is Vrms (a linear scale, `scale` an index into `math_scales`), else dBV (`FFT_DB`)
+    pub vrms: bool,
+    /// FFT: a new unit started the scale from the source channel (`Model::fft_put_unit`), and the screen refits it to
+    /// the source's own V/div on its next frame (a reference's too) unless a scale is set first; not stored
+    pub unit_fit: bool,
 }
 
 impl Default for MathCh {
@@ -274,6 +279,8 @@ impl Default for MathCh {
             lin: (1.0, 0.0),
             center: 0.0,
             span: 0.0,
+            vrms: false,
+            unit_fit: false,
         }
     }
 }
@@ -282,6 +289,22 @@ impl Default for MathCh {
 /// without an error as the stock firmware of a DHO804 does (verified on the unit): a new span keeps the centre and
 /// moves it only as far as the band needs, a new centre keeps itself and narrows the span.
 impl MathCh {
+    /// Whether `scale` is a step of `FFT_DB` (an FFT in dBV) rather than of `math_scales` (a waveform, an FFT in Vrms).
+    pub fn scale_in_db(&self) -> bool {
+        self.op == MathOp::Fft && !self.vrms
+    }
+
+    /// The scale per division: dB in dBV (`FFT_DB`), else volts (`math_scales`, Vrms for an FFT).
+    pub fn scale_value(&self) -> f64 {
+        if self.scale_in_db() {
+            let db = crate::model::FFT_DB;
+            f64::from(db[self.scale.min(db.len() - 1)])
+        } else {
+            let v = math_scales();
+            v[self.scale.min(v.len() - 1)]
+        }
+    }
+
     /// The band the FFT shows, start and stop in Hz: 0 to `nyquist` while the span is 0.
     pub fn fft_band(&self, nyquist: f64) -> (f64, f64) {
         if self.span > 0.0 {
@@ -318,6 +341,17 @@ impl MathCh {
         let lo = lo.clamp(0.0, hi - FFT_MIN_SPAN);
         (self.center, self.span) = ((lo + hi) / 2.0, hi - lo);
     }
+}
+
+/// The scale an FFT starts at in its unit (a new unit, Auto scale): 10 dB/div in dBV; in Vrms the step of
+/// `math_scales` nearest the source's `vpd` volts per division.
+pub fn fft_start_scale(vrms: bool, vpd: f64) -> usize {
+    if !vrms {
+        return MathCh::default().scale;
+    }
+    let steps = math_scales();
+    let far = |s: f64| (s.ln() - vpd.max(1e-12).ln()).abs();
+    (0..steps.len()).min_by(|&a, &b| far(steps[a]).total_cmp(&far(steps[b]))).unwrap_or(0)
 }
 
 /// The math waveform (not for FFT/Off); `fc` = filter corner/centre frequency, `bw` = band filter bandwidth.

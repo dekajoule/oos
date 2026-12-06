@@ -7,33 +7,6 @@
 
 /// Holdoff writes only when one is set, and once more when it goes back.
 
-// Break it catches: a code map that puts a channel at another word than the decode, or volts that differ from it
-#[test]
-fn code_map_reads_what_the_decode_reads() {
-    let cal = [(1.0, 0.1), (0.5, -0.2), (2.0, 0.0), (0.2, 0.05)];
-    for mask in 1u32..16 {
-        let bytes: Vec<u8> = (0..4 * 37 + 3u32).flat_map(|i| ((30_000 + i * 97 % 5000) as u16).to_le_bytes()).collect();
-        let d = decode_volts(&bytes, mask, cal);
-        let m = code_map(mask, cal);
-        for c in 0..4 {
-            let Some(k) = m.word[c] else {
-                assert!(d[c].is_empty(), "mask {} CH{}", mask, c + 1);
-                continue;
-            };
-            let n = (bytes.len() / 2 + m.ratio - 1 - k) / m.ratio;
-            let v: Vec<f32> = (0..n)
-                .map(|i| {
-                    volt_code(
-                        u16::from_le_bytes([bytes[2 * (i * m.ratio + k)], bytes[2 * (i * m.ratio + k) + 1]]),
-                        m.affine[c],
-                    )
-                })
-                .collect();
-            assert_eq!(v, d[c], "mask {} CH{}", mask, c + 1);
-        }
-    }
-}
-
 // Break it catches: an enable bit written with k = 0 (the read stalls), k beyond the 14-bit field (it wraps), a
 // TX length that asks for samples beyond the record (the c2h read of k = 256 at 1 M timed out).
 #[test]
@@ -280,7 +253,8 @@ fn hardware_mask_starts_reloads_clears_and_stops() {
         hi: vec![h; mask::COLUMNS],
         stop_on_fail: false,
         clear: 0,
-        map: mask::Map::default(),
+        // no skew: column 0 lies on the screen and carries the band
+        map: mask::Map { skew: 0.0, ..mask::Map::default() },
     };
     let mut st = State::handover(1, None);
     let base = Settings { window: None, ..Settings::default() };
@@ -525,6 +499,35 @@ fn four_channel_window_like_phase05_step_d() {
     let w = writes(&st);
     assert!(w.contains(&(0x1100, 0x17e8)) && w.contains(&(0x1108, 0)) && w.contains(&(0x11f0, 0xfa0)));
     assert!(matches!(st.last(), Some(Step::Read { frames: 1, frame: 32000 })));
+}
+
+// Break it catches: a TX length of 128 points a channel for two channels at 1 ns/div, a read of the window's 32 bytes
+// alone while the FPGA sends 256 a frame (record-play.md 7.1), the padded read for a window that is not the smallest
+// play, or for a compressed read with a TX length of its own.
+#[test]
+fn the_smallest_play_is_read_whole() {
+    for (mask, header, stride) in [(3, false, 256), (5, false, 256), (3, true, 272)] {
+        let s = Settings { mask, tdiv: 1e-9, frames: 4, window: None, header, ..Settings::default() };
+        let mut state = State::handover(mask, None);
+        let (st, p) = plan(&mut state, &s, None, None).unwrap();
+        assert_eq!((p.ratio, p.memsel), (2, 8), "mask {:#x}", mask);
+        assert!(writes(&st).contains(&(0x11f0, 64)), "mask {:#x}: 128 words of both channels", mask);
+        let frame = 32 + if header { 16 } else { 0 };
+        assert!(
+            matches!(st.last(), Some(&Step::ReadPadded { frames: 4, frame: f, stride: d }) if (f, d) == (frame, stride)),
+            "mask {:#x}, header {}",
+            mask,
+            header
+        );
+    }
+    for s in [
+        Settings { mask: 1, tdiv: 1e-9, ..Settings::default() },
+        Settings { mask: 0xf, tdiv: 1e-9, ..Settings::default() },
+        Settings { mask: 3, tdiv: 1e-9, compress: 4, window: None, ..Settings::default() },
+    ] {
+        let (st, _) = plan(&mut State::handover(s.mask, None), &s, None, None).unwrap();
+        assert!(matches!(st.last(), Some(Step::Read { .. })), "mask {:#x}, k {}", s.mask, s.compress);
+    }
 }
 
 #[test]

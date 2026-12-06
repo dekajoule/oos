@@ -75,6 +75,43 @@ not yet verified on hardware.
 
 OOS never writes the FPGA flash, `/rigol/data` or the `uboot`, `trust` and `parameter` partitions.
 
+## When OOS cannot be reached
+
+Use this table when neither the OOS screen nor its network (web page, SSH, SCPI) answers, so **System > Update** and
+**Roll back update** are out of reach. Switch off at the mains, wait 30 seconds and switch on, then go down the table
+and take the first row that matches. **Check USB first:** connect a computer to the scope over USB and see whether
+it lists a Rockchip device 2207:330c (`lsusb` on Linux, System Information on macOS). That row comes before the
+screen rows whatever the screen shows, because a loader that refused the image can leave the Rigol logo on screen.
+Each row says how its explanation is known, what the route needs and what shows that it worked. What the stock
+loader does is in
+[How the stock loader chooses](https://github.com/dekajoule/oos/blob/main/docs/boot.md#how-the-stock-loader-chooses).
+
+With `boot.watchdog = on` in `/oos/system.conf` (off by default, not yet verified on hardware) OOS restarts by
+itself 10 s after a kernel panic, and the hardware watchdog restarts a scope that hangs; the restart starts what the
+boot selection holds (stock after a one-shot start). After three panic restarts within 10 minutes the next panic stays
+on the screen until you switch off
+([watchdog and panic restart](https://github.com/dekajoule/oos/blob/main/docs/boot.md#watchdog-and-panic-restart)).
+
+Before you write anything to a card, keep what you have: the `OOS-rescue` folder of a USB stick install (your
+calibration and the stock `recovery`), and on a card route the image of the original card
+([backing up the card](https://github.com/dekajoule/oos/blob/main/docs/sdcard-backup.md)). In the table, `rdiskM` is
+the whole card in a reader (`/dev/sdX` on Linux), checked twice before every write; each command first runs without
+`--execute` (a dry run) and then with it.
+
+| What you see | What it means | Route | Needs | It worked when |
+|---|---|---|---|---|
+| A computer lists a Rockchip device 2207:330c, whether the screen is dark or shows the Rigol logo | The loader refused the image in `recovery` and found no stock copy in `backup` ([image refusal](https://github.com/dekajoule/oos/blob/main/docs/boot.md#image-refusal), verified on the unit) | Card in a reader: `sudo python3 boot/switch.py stock /dev/rdiskM --execute`. If the stock `recovery` is needed: `sudo python3 boot/card-install.py restore /dev/rdiskM --backup OOS-rescue/recovery.bin --execute` (or the `backups/recovery-<date>.bin` of a card install) | The card in a reader, the rescue set | The stock system starts |
+| The stock system (the Rigol screen with its menus) | OOS is one-shot and this start is stock ([How OOS starts](https://github.com/dekajoule/oos/wiki/Installation#how-oos-starts)); or an OOS start was never confirmed, which leaves the stock selection (seen on the unit); or the loader refused the OOS image and started the stock copy in `backup` ([image refusal](https://github.com/dekajoule/oos/blob/main/docs/boot.md#image-refusal)) | To run OOS again: the same install from the stock system (Storage > Upgrade with the `.GEL` on a stick). When `recovery` holds an OOS image the loader takes, it writes only the selection; when the stick's build is newer than the card's, or an empty `oos-reinstall.txt` lies next to the `.GEL`, it writes the stick's build too, also over an OOS build `recovery` would take ([docs/install-usb.md](https://github.com/dekajoule/oos/blob/main/docs/install-usb.md)). With the card in a reader, only the selection: `sudo python3 boot/switch.py oos /dev/rdiskM --execute` | The install stick (`oos-install.log` on it says what a run wrote), or the card in a reader | The next power-on shows the OOS start-up screen. If it falls back to stock every time, the image is refused: download or build it again, and read `oos-install.log` |
+| OOS's start-up screen stops at a step, or "Start-up stopped" | A hardware step failed, or OOS was restarted without a real power cycle. The start is not confirmed, so the next power-on starts stock, in persist mode too ([boot mode](https://github.com/dekajoule/oos/blob/main/docs/update.md#boot-mode); stock after an unconfirmed start was seen on the unit) | Switch off at the mains, wait 30 seconds, switch on. If it stops again, the power-on after that starts stock | Nothing | The stock system starts. Then see [[Troubleshooting]] for the step that failed |
+| A dark screen or a kernel panic during an update's restart into the new build | The kexec start of the new build failed; nothing of it has been confirmed ([trial start](https://github.com/dekajoule/oos/blob/main/docs/update.md#trial-start-by-kexec)). A panic that left the old build was seen with 0.1.13's oversized package (above); other failures are not yet verified on hardware | Switch off at the mains, wait 30 seconds, switch on | Nothing | The previous OOS build starts, or stock in one-shot mode |
+| The Rigol logo stays on every power-on, no USB device, nothing else | Possibly the OOS kernel hangs before its first script runs, which leaves OOS selected (assumed from the boot design, not verified on the unit). Nothing on the screen tells this apart from an earlier stop | First the read-only check: take the card out, back it up, and read the selection with `sudo python3 boot/switch.py show /dev/rdiskM`. If it shows OOS selected, `sudo python3 boot/switch.py stock /dev/rdiskM --execute`. On the second-card route, putting the original card back does the same. If the selection does not explain it, go to the last row | The card in a reader (on an install from the stick this means opening the scope); help from someone who can open the scope safely if you cannot | The stock system starts with the card back in. Install a working image before you select OOS again |
+| A dark screen, no logo, no USB device, and two power cycles change nothing | Nothing visible tells the boot stage apart | Stop here and escalate. Do not write to the card. Take it out, image it whole and check the selection with `sudo python3 boot/switch.py show /dev/rdiskM`. Bring that output, `oos-install.log` and the release you installed to an issue or to someone with a bench | The card in a reader for the backup and the `show` only; for more, bench help: the loader's messages are on the serial console ([serial console](https://github.com/dekajoule/oos/blob/main/docs/boot.md#serial-console)) | Someone with the backup and the selection's state can name the next step |
+
+Going back to stock for good without a card reader, a clearer explanation of what the stick install leaves on the
+card, and why roll back can say "No rollback image kept" after a stick install are open in issues
+[#612](https://github.com/dekajoule/oos/issues/612), [#613](https://github.com/dekajoule/oos/issues/613) and
+[#577](https://github.com/dekajoule/oos/issues/577).
+
 Closing a shell log reader no longer aborts `oos-update`: it finishes the update or cleanup and retains the
 command result. Further stdout is dropped after an output failure. This is covered by host pipe tests; the
 update path still needs acceptance on a unit.

@@ -5,6 +5,37 @@
 //! brightness per picture, hardware trigger status, hardware segments, the fast path for queued frames and hardware
 //! averaging. STOP and SINGLE are in `stop_tests.rs`, other tests of the screen in `tests.rs`.
 
+/// The variable `demo_step_disables_hardware_draw_workers` sets for its child; without it the child does nothing.
+const DEMO_GATE_CHILD: &str = "OOS_DEMO_GATE_CHILD";
+
+// Other screens change the process-wide worker gate. Run just the Demo step in a fresh test process.
+#[test]
+fn demo_step_disables_hardware_draw_workers() {
+    let child = "ui::acquisition_tests::demo_worker_gate_child";
+    let out = std::process::Command::new(std::env::current_exe().expect("the test program"))
+        .args(["--ignored", "--exact", child])
+        .env(DEMO_GATE_CHILD, "1")
+        .output()
+        .expect("start the isolated Demo test");
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{child} failed ({}):\n{log}", out.status);
+    assert!(log.contains("1 passed"), "{child} did not run:\n{log}");
+}
+
+#[test]
+#[ignore = "run in its own process by demo_step_disables_hardware_draw_workers"]
+fn demo_worker_gate_child() {
+    // A run of all ignored tests must not toggle the process-wide worker gate while other tests run.
+    if std::env::var_os(DEMO_GATE_CHILD).is_none() {
+        eprintln!("{DEMO_GATE_CHILD} is not set, nothing to do (see demo_step_disables_hardware_draw_workers)");
+        return;
+    }
+    let mut ui = super::testkit::demo_ui();
+    crate::drawpipe::set_enabled(true);
+    ui.step(0.02);
+    assert!(crate::drawpipe::pipe().is_none(), "Demo left the hardware draw workers enabled");
+}
+
 // Hardware frames already carry channel coupling and bandwidth conditioning. A setting on any one channel must
 // not send all channels back through the record loop or disable the deposit workers.
 #[test]
@@ -687,6 +718,7 @@ fn fast_path_draws_every_queued_frame() {
             .map(|k| (2.0 * std::f64::consts::PI * 200e3 * (k as f64 - pre as f64 + 0.3) * dt).sin() as f32)
             .collect();
         crate::board::Frame {
+            reread: false,
             range: Default::default(),
             seq,
             dt,
@@ -746,6 +778,7 @@ fn fast_path_on_several_cores_draws_as_one_by_one() {
                     .collect()
             });
             crate::board::Frame {
+                reread: false,
                 range: Default::default(),
                 seq,
                 dt,
@@ -828,6 +861,7 @@ fn peak_and_high_res_draw_their_records_on_the_fast_path() {
                     .collect()
             });
             crate::board::Frame {
+                reread: false,
                 range: Default::default(),
                 seq,
                 dt,
@@ -897,6 +931,7 @@ fn the_zoom_picture_is_drawn_on_the_fast_path() {
             .map(|k| (2.0 * std::f64::consts::PI * 2e6 * (k as f64 - pre as f64 + 0.1 * seq as f64) * dt).sin() as f32)
             .collect();
         crate::board::Frame {
+            reread: false,
             range: Default::default(),
             seq,
             dt,
@@ -955,6 +990,7 @@ fn average_folds_the_queued_frames_and_draws_one_trace() {
             })
             .collect();
         crate::board::Frame {
+            reread: false,
             range: Default::default(),
             seq,
             dt,
@@ -1186,6 +1222,7 @@ fn fast_path_bands_draw_as_the_whole_map() {
                         .collect();
                     v[pre + 7] = if seq % 3 == 0 { 9.0 } else { -1.5 };
                     crate::board::Frame {
+                        reread: false,
                         range: Default::default(),
                         seq,
                         dt,
@@ -1242,6 +1279,7 @@ fn statistics_take_every_frame_of_the_fast_path() {
             .map(|k| (0.25 + a * (2.0 * std::f64::consts::PI * 2e6 * (k as f64 - pre as f64) * dt).sin()) as f32)
             .collect();
         crate::board::Frame {
+            reread: false,
             range: Default::default(),
             seq,
             dt,
@@ -1822,6 +1860,7 @@ fn average_starts_from_the_oldest_queued_frame_and_skips_fpga_averages() {
             })
             .collect();
         crate::board::Frame {
+            reread: false,
             range: Default::default(),
             seq,
             dt,

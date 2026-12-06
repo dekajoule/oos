@@ -24,9 +24,7 @@ pub use frame::{
     compress_k, compress_word, compressed_len, frame_bytes, frame_stride, frames, read_len, record_frames, unpad,
     unpad_in, window, COMPRESS_K_MAX, STAMP_BYTES, STAMP_WORDS,
 };
-pub use samples::{
-    code_map, decode_volts, decode_volts_into, deinterleave, lane_volts_into, volt, volt_code, volts, CodeMap,
-};
+pub use samples::{code_map, decode_volts, decode_volts_into, deinterleave, volt, volts, CodeMap};
 pub use settings::{Chan, Couple, HwMask, HwZone, Segments, Settings, Trig, HOLDOFF_MIN};
 
 #[derive(Clone, Debug)]
@@ -47,6 +45,13 @@ pub enum Step {
     Read {
         frames: usize,
         frame: usize,
+    },
+    /// `frames` frames of `frame` bytes each, `stride` bytes apart in the stream: the smallest raw play sends more than
+    /// the window holds (record-play.md 7.1); the read takes it all and keeps the first `frame` bytes of each
+    ReadPadded {
+        frames: usize,
+        frame: usize,
+        stride: usize,
     },
     Sleep {
         us: u32,
@@ -665,7 +670,11 @@ impl State {
         }
         st.extend(ro.into_iter().map(Step::Wr));
         st.push(Step::Peek(&[0x4034, 0x4080]));
-        st.push(Step::Read { frames: nf as usize, frame: frame_bytes(s, p) });
+        let (frames, frame) = (nf as usize, frame_bytes(s, p));
+        st.push(match frame::min_play_stride(s, p) {
+            Some(stride) => Step::ReadPadded { frames, frame, stride },
+            None => Step::Read { frames, frame },
+        });
         st
     }
 }

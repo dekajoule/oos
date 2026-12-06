@@ -14,6 +14,7 @@ use super::*;
 #[cfg(test)]
 use crate::wave::autoset_shown;
 use crate::wave::{flat_noise, mid_level, periodic, place, Stats};
+use std::borrow::Cow;
 
 mod view_bar;
 #[cfg(test)]
@@ -276,6 +277,14 @@ impl Ui {
         (s.vmin, s.vmax)
     }
 
+    /// Search uses the whole retained channel when it has timed samples, otherwise the screen record.
+    fn auto_search_samples(&self, c: usize, dt: f64) -> (Cow<'_, [f32]>, f64) {
+        match self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| r.frame.as_ref()) {
+            Some(f) if f.ch[c].len() > 1 && !f.envelope => (Cow::Borrowed(&f.ch[c]), f.dt),
+            _ => (Cow::Owned(self.record_volts(c)), dt),
+        }
+    }
+
     pub(super) fn auto_step(&mut self) {
         let Some(mut a) = self.auto.run.take() else { return };
         if a.unit.is_some() {
@@ -336,17 +345,12 @@ impl Ui {
             }
             Stage::Search(i) => {
                 let dt = self.last[0].as_ref().map_or(0.0, |r| r.dt);
-                // the samples of the acquisition where the source has them (all of a deep record), else the record
-                let raw = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| r.frame.clone());
                 let mut slow = false;
                 for c in 0..n_ch() {
                     if dt == 0.0 || !a.want[c] {
                         continue;
                     }
-                    let (v, vdt) = match &raw {
-                        Some(f) if f.ch[c].len() > 1 && !f.envelope => (f.ch[c].clone(), f.dt),
-                        _ => (self.record_volts(c), dt),
-                    };
+                    let (v, vdt) = self.auto_search_samples(c, dt);
                     // a slow signal is flat here, and what rides on it looks regular: a window counts with most of the
                     // height, and one with clearly more height beats it. Not all of it: hum at a slow time base can
                     // stand higher than a weak fast signal
@@ -355,16 +359,13 @@ impl Ui {
                     if a.best[c].is_none_or(|b| swing > b.0) {
                         a.best[c] = Some((swing, self.m.tscale));
                     }
-                    let found = swing >= 0.4 * a.full[c] && swing >= 1.5 * a.swing[c] && {
-                        match periodic(&v, vdt) {
-                            Some(p) => {
-                                (a.period[c], a.swing[c], a.lv[c]) = (Some(p), swing, (lo, hi));
-                                a.st[c] = crate::wave::stats(&v, vdt);
-                                true
-                            }
-                            None => false,
-                        }
-                    };
+                    let found = swing >= 0.4 * a.full[c]
+                        && swing >= 1.5 * a.swing[c]
+                        && periodic(&v, vdt).is_some_and(|p| {
+                            (a.period[c], a.swing[c], a.lv[c]) = (Some(p), swing, (lo, hi));
+                            a.st[c] = crate::wave::stats(&v, vdt);
+                            true
+                        });
                     // the deep record missed it: fewer than three rises (or less than its height) is a slower signal;
                     // more without a steady period an irregular one, which no slower record times either
                     if a.deep && i == 1 && !found && a.period[c].is_none() {
@@ -869,6 +870,57 @@ mod tests {
             ..Default::default()
         });
         crate::wave::to_record(&f, &ui.m, 3600, window, ui.m.delay as f64 - window / 2.0)
+    }
+
+    #[test]
+    fn search_borrows_the_entire_retained_channel() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.last[0] = Some(hw_record_of(&ui, 1, &|t| if t % 1e-3 < 0.5e-3 { -1.0 } else { 1.0 }));
+        let record = ui.last[0].as_ref().unwrap();
+        let raw = record.raw.as_ref().unwrap();
+        let (samples, dt) = ui.auto_search_samples(0, record.dt);
+        assert!(raw.i1 - raw.i0 < raw.frame.ch[0].len() && record.dt != raw.frame.dt);
+        assert_eq!(samples.as_ptr(), raw.frame.ch[0].as_ptr());
+        assert_eq!(samples.len(), raw.frame.ch[0].len());
+        assert_eq!(dt, raw.frame.dt);
+    }
+
+    #[test]
+    fn search_uses_screen_volts_for_short_raw_channels_and_envelopes() {
+        for (raw_len, envelope) in [(0, false), (1, false), (8000, true)] {
+            let mut ui = crate::ui::testkit::demo_ui();
+            ui.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c == 0);
+            ui.auto_start();
+            ui.m.tscale = tscale_for(2e-3);
+            let run = ui.auto.run.as_mut().unwrap();
+            run.stage = Stage::Search(0);
+            run.plan = vec![(2e-3, 0), (20e-3, 0)];
+            run.want[0] = true;
+            run.full[0] = 4.0;
+
+            let stamp = run.stamp;
+            let mut record = hw_record_of(&ui, stamp, &|t| if t % 1e-3 < 0.5e-3 { -1.0 } else { 1.0 });
+            let frame = std::sync::Arc::make_mut(&mut record.raw.as_mut().unwrap().frame);
+            frame.ch[0].truncate(raw_len);
+            frame.envelope = envelope;
+            record.ch[0][..3].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+            ui.last[0] = Some(record);
+
+            let record = ui.last[0].as_ref().unwrap();
+            let (samples, dt) = ui.auto_search_samples(0, record.dt);
+            assert_eq!(dt, record.dt);
+            assert_eq!(samples.len(), record.ch[0].len());
+            assert_eq!(samples[..3], [0.0; 3]);
+            assert_eq!(samples[3..], record.ch[0][3..]);
+            let expected = periodic(&samples, record.dt).unwrap();
+
+            ui.auto_step();
+            let run = ui.auto.run.as_ref().unwrap();
+            assert!(matches!(run.stage, Stage::Search(1)));
+            assert_eq!(run.period[0], Some(expected));
+            assert_eq!(run.swing[0], 2.0);
+            assert_eq!(run.lv[0], (-1.0, 1.0));
+        }
     }
 
     /// Runs an auto set-up on hardware-like records (`hw_record_of`) without letting time pass; returns the stages seen.

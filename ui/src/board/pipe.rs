@@ -32,16 +32,80 @@ pub type VoltsFn = fn(&[u8], usize, usize, usize, usize, (f32, f32), &mut Vec<f3
 /// with a header).
 pub type CodesInto = Arc<dyn Fn(&[u8], &mut Frame) -> Option<CodeLayout> + Send + Sync>;
 
-/// Frames acquired, used (drawn into the picture) and dropped, since the start.
+/// Why a frame that was read was not drawn (ADR 0088 decision 7): each frame `dropped` counts is counted under one cause
+/// too, by the place that leaves it out (`Counters::exclude`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// the deposit workers still held every read-out buffer: the batch's frames before the newest were not drawn; or
+    /// the drawers' sets of maps (or the Average's runs) were at their bound in the ledger (drawpipe.rs: `Mail`)
+    NoBuffer,
+    /// the screen takes fewer of a batch's frames (`Shared::take`): the older ones are left out unseen
+    NotTaken,
+    /// left out by the acquisition's own checks: frame 0 held across the arm, a frame whose edge is not at the trigger
+    /// point, the first frame after a change of settings
+    Filtered,
+    /// the queue to the screen was full, or the ledger's retained records at their bound (`Retain::Refused`): its
+    /// oldest frame made room
+    QueueFull,
+    /// recorded, drawn or to be drawn under settings or a mapping the screen no longer shows
+    ObsoleteView,
+    /// left in a batch that ended before a worker claimed them
+    Unclaimed,
+}
+
+impl Cause {
+    pub const ALL: [Cause; 6] =
+        [Cause::NoBuffer, Cause::NotTaken, Cause::Filtered, Cause::QueueFull, Cause::ObsoleteView, Cause::Unclaimed];
+}
+
+/// Frames acquired, used (drawn into the picture) and dropped, since the start; the dropped ones also by cause; the
+/// places of the pipeline that count the frames they hold (`InFlight`), and the captures lost to a fault.
 #[derive(Default)]
 pub struct Counters {
     pub acquired: AtomicU64,
     pub used: AtomicU64,
-    pub dropped: AtomicU64,
+    /// every frame left out (`:SYSTem:STATe?` keeps it as it is, ADR 0088 decision 8). Private: a frame is left out
+    /// only through `exclude`, under its cause
+    dropped: AtomicU64,
+    /// the frames of `dropped` by cause, in the order of `Cause::ALL`
+    pub causes: [AtomicU64; Cause::ALL.len()],
     /// frames whose cheap measurements went into the statistics (framestats.rs)
     pub measured: AtomicU64,
     /// C2H reads of the live loop the FPGA did not finish (`hw::dmafault`)
     pub dma_timeouts: AtomicU64,
+    /// frames of a batch the acquisition thread counted acquired and has not handed on (fed, queued or left out) yet
+    pub intake: AtomicU64,
+    /// frames of the batches fed to the deposit workers that nobody has claimed yet (drawpipe.rs: `Batch`)
+    pub unclaimed: AtomicU64,
+    /// frames a drawer claimed and the screen has not merged yet: being drawn, in a drawer's maps, parked, in the
+    /// mailbox, or folded into a run of the software Average (drawpipe.rs)
+    pub drawing: AtomicU64,
+    /// acquisitions whose mandatory read failed (a batch, a roll or scan read, hardware segments): the FPGA recorded
+    /// frames that were never read, how many is unknown. Counted per failed read, never as frames, and not in
+    /// `acquired`
+    pub unknown: AtomicU64,
+}
+
+/// The frames counted acquired and neither used nor left out yet, by the place that holds them (ADR 0088 decision 7),
+/// each read from its place (`Counters::in_flight`), never worked out from the other counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InFlight {
+    /// `Counters::intake`
+    pub intake: u64,
+    /// in the queue to the screen (`Shared::queued`)
+    pub queue: u64,
+    /// `Counters::unclaimed`
+    pub unclaimed: u64,
+    /// `Counters::drawing`
+    pub drawing: u64,
+    /// a record the screen holds across its steps: the protocol trigger's candidate while its decode runs
+    pub held: u64,
+}
+
+impl InFlight {
+    pub fn total(&self) -> u64 {
+        self.intake + self.queue + self.unclaimed + self.drawing + self.held
+    }
 }
 
 /// The process's counters (the acquisition thread, the workers and the UI add to them).
@@ -54,9 +118,72 @@ impl Counters {
     pub fn add(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
     }
+    /// `n` frames left out for `cause`: counted as dropped and under their cause.
+    pub fn exclude(&self, cause: Cause, n: u64) {
+        Counters::add(&self.dropped, n);
+        Counters::add(&self.causes[cause as usize], n);
+    }
+    /// The dropped frames by cause (`Cause::ALL`'s order), each bucket read once, and their sum: one consistent
+    /// reply, whatever a producer adds meanwhile (`dropped` itself may already hold a frame whose bucket does not yet).
+    pub fn by_cause(&self) -> ([u64; Cause::ALL.len()], u64) {
+        let named: [u64; Cause::ALL.len()] = std::array::from_fn(|i| self.causes[i].load(Ordering::Relaxed));
+        (named, named.iter().sum())
+    }
     /// (acquired, used, dropped)
     pub fn read(&self) -> (u64, u64, u64) {
         (self.acquired.load(Ordering::Relaxed), self.used.load(Ordering::Relaxed), self.dropped.load(Ordering::Relaxed))
+    }
+    /// `n` frames of a batch acquired: into the acquisition thread's intake first, then counted (`acquired` read with
+    /// Acquire finds them in the intake or further on).
+    pub fn acquire(&self, n: u64) {
+        Counters::add(&self.intake, n);
+        self.acquired.fetch_add(n, Ordering::Release);
+    }
+    /// `n` frames move from the place `from` to the place `to`: added there before they are taken from here (Release),
+    /// so a reader of `from` and then `to` (`in_flight`) never finds them in neither.
+    pub fn hand(from: &AtomicU64, to: &AtomicU64, n: u64) {
+        Counters::add(to, n);
+        Counters::leave(from, n);
+    }
+    /// `n` frames of the place `from` handed on after they arrived where they go: to the queue, which counts its own,
+    /// to a cause, or to the screen's step, which counts them used.
+    pub fn leave(from: &AtomicU64, n: u64) {
+        let held = from.fetch_sub(n, Ordering::Release);
+        debug_assert!(held >= n, "a place gave {} frames and held {}", n, held);
+    }
+    /// `n` frames of the place `from` left out for `cause` (`exclude`), then taken from the place.
+    pub fn exclude_from(&self, from: &AtomicU64, cause: Cause, n: u64) {
+        self.exclude(cause, n);
+        Counters::leave(from, n);
+    }
+    /// `n` frames of the acquisition thread's intake left out for `cause`.
+    pub fn exclude_intake(&self, cause: Cause, n: u64) {
+        self.exclude_from(&self.intake, cause, n);
+    }
+    /// The frames in flight, the places read in the order frames pass them (`queue` reads the queue to the screen,
+    /// `held` is the screen's own). Read while the pipeline runs, a frame that moves on meanwhile can show in two
+    /// places, never in none (`hand`): with acquired read before them (Acquire) and used and dropped after them,
+    /// acquired is at most used plus dropped plus in flight, and equal when nothing moved, but for the routes not
+    /// counted yet (docs/scpi.md: records the zone or protocol trigger refuses in software, a protocol trigger
+    /// candidate dropped). The screen's step holds frames between taking them and counting them used, in no place: it
+    /// ends before the screen answers a query.
+    pub fn in_flight(&self, queue: impl FnOnce() -> u64, held: u64) -> InFlight {
+        let intake = self.intake.load(Ordering::Acquire);
+        let queue = queue();
+        let unclaimed = self.unclaimed.load(Ordering::Acquire);
+        InFlight { intake, queue, unclaimed, drawing: self.drawing.load(Ordering::Acquire), held }
+    }
+    /// The answer of `:SYSTem:PIPeline:COUNt?`: acquired, used, dropped, the causes, in flight (`in_flight`, read in
+    /// that order) and unknown.
+    pub fn answer(&self, queue: impl FnOnce() -> u64, held: u64) -> String {
+        let acquired = self.acquired.load(Ordering::Acquire);
+        let in_flight = self.in_flight(queue, held).total();
+        let used = self.used.load(Ordering::Relaxed);
+        // the dropped total of this reply is the sum of the causes it reads, so the two always agree
+        let (named, dropped) = self.by_cause();
+        let causes: Vec<String> = named.iter().map(u64::to_string).collect();
+        let unknown = self.unknown.load(Ordering::Relaxed);
+        format!("{},{},{},{},{},{}", acquired, used, dropped, causes.join(","), in_flight, unknown)
     }
 }
 
@@ -83,6 +210,8 @@ pub struct Feed {
     pub seq0: u64,
     pub decode: DecodeInto,
     pub codes: Option<CodesInto>,
+    /// the board's read-out buffers in all (its policy): the workers' ledger charges no more of them
+    pub pool: usize,
 }
 
 /// The acquisition thread's share of the deposit work, kept by the thread between batches: the workers' own state,
@@ -99,10 +228,24 @@ pub trait Workers: Sync {
     fn grant(&self, cap: u32) -> u32 {
         cap
     }
-    /// Read-out buffers they hold (fed and not back in the pool of `take_buffer` yet): while the next batch would find
-    /// none to swap in, the thread waits before it arms. Without a count of their own, none.
+    /// Read-out buffers they hold (fed and not back in the pool of `take_buffer` yet, charged to their readers in the
+    /// workers' ledger): while the next batch would find none to swap in, the thread waits before it arms. Without a
+    /// count of their own, none.
     fn lent(&self) -> usize {
         0
+    }
+    /// The START gate (ADR 0098): Ok when no read-out buffer of a stopped run is still with a reader, else how many
+    /// are. Without a ledger of their own, by `lent`.
+    fn teardown(&self) -> Result<(), usize> {
+        match self.lent() {
+            0 => Ok(()),
+            n => Err(n),
+        }
+    }
+    /// One record the board keeps beyond its batch (`Kept`: the queue to the screen, the record of a STOP), charged
+    /// in their ledger before it is kept (ADR 0098). Without a ledger of their own, `Retain::Free`.
+    fn retain(&self) -> Retain {
+        Retain::Free
     }
     /// A buffer back from the workers, to read the next batch into (None: all are still out).
     fn take_buffer(&self) -> Option<Box<dyn Any + Send>>;
@@ -112,6 +255,32 @@ pub trait Workers: Sync {
     fn help(&self, h: &mut Helper) -> bool;
     /// The wait is over: the thread hands on what it drew.
     fn help_done(&self, h: &mut Helper);
+}
+
+/// A charge of the workers' ledger for a record the board keeps (`Workers::retain`): given back by `release` when the
+/// record leaves; dropped without it, it stays charged.
+pub trait Held: Send {
+    fn release(self: Box<Self>);
+}
+
+/// What the workers' ledger says to a record the board would keep (`Workers::retain`).
+pub enum Retain {
+    /// charged to the retained records until it leaves
+    Charged(Box<dyn Held>),
+    /// the retained records are at their bound: room is made as in a full queue, counted in these counters
+    Refused(&'static Counters),
+    /// no ledger: kept without a charge
+    Free,
+}
+
+/// `Workers::retain` of the workers while the source is the hardware. In a test only of the ones `stand_in` gave the
+/// calling thread: a test's records are never charged to another test's ledger.
+pub fn retain() -> Retain {
+    #[cfg(test)]
+    let w = STAND_IN.with(|s| s.get());
+    #[cfg(not(test))]
+    let w = WORKERS.get().and_then(|get| get());
+    w.map_or(Retain::Free, |w| w.retain())
 }
 
 /// The workers' getter, registered by the draw pipeline (`register`).
@@ -153,5 +322,26 @@ pub struct StandIn(Option<&'static dyn Workers>);
 impl Drop for StandIn {
     fn drop(&mut self) {
         STAND_IN.with(|s| s.set(self.0));
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+
+    #[test]
+    fn the_total_of_a_reply_is_the_sum_of_its_causes() {
+        let c = Counters::default();
+        c.exclude(Cause::ObsoleteView, 4);
+        c.exclude(Cause::NoBuffer, 1);
+        assert_eq!(c.by_cause(), ([1, 0, 0, 0, 4, 0], 5));
+        assert_eq!(c.read(), (0, 0, 5));
+        // a producer between its two increments: the total of the reply follows the buckets it read, never the other
+        // way round (ichnograph's schedule on #771)
+        Counters::add(&c.dropped, 3);
+        let (named, total) = c.by_cause();
+        assert_eq!((named.iter().sum::<u64>(), total), (5, 5));
+        Counters::add(&c.causes[Cause::Unclaimed as usize], 3);
+        assert_eq!(c.by_cause(), ([1, 0, 0, 0, 4, 3], 8));
     }
 }

@@ -113,8 +113,8 @@ with the others.
 ![Statistics](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/meas-stats.png)
 
 The statistics begin again when a measurement is added or removed, the gate changes, a setting of the scope changes
-(time base, scale, trigger, most settings in a menu, Statistics itself; **Dock** not), or the display is cleared with
-**Clear**. So set up first, then let the statistics run.
+(time base, scale, trigger, most settings in a menu, Statistics itself; **Dock** and **Display > Grid** not), or the
+display is cleared with **Clear**. So set up first, then let the statistics run.
 
 Minimum, maximum and count stand in the **Results** pane, a table with one row per measurement:
 
@@ -130,6 +130,13 @@ see [[SCPI and VXI-11]].
 **Labels on trace** in the Measure settings draws what each measurement means, with level lines and arrows:
 
 ![Labels](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/labels.png)
+
+## Cursors
+
+The cursors read the selected trace: a channel or reference you tap, or a Math FFT whose label at the top right you
+tap (then in Hz and in dBV or Vrms, Track at its level). With the cursors on and the menu closed, **Multipurpose 1**
+moves the first cursor and **Multipurpose 2** the second; a push on either switches between vertical and horizontal
+cursors (in XY, between the two pairs).
 
 ## Frequency counter
 
@@ -236,6 +243,13 @@ The optional background spectrum worker is off by default and not yet verified o
 ![Spectrum](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/spectrum.png)
 
 Harmonics in the Spectrum menu sets how far the view follows the signal, All shows the whole band. For exact amplitudes choose the Flattop window. The default Blackman window resolves more.
+
+The numbered peaks and the rows of the peak list stay put on a noisy spectrum. A line that comes up is listed after it
+has been seen for about 1 s, and a listed line that is no longer found keeps its row and its last values for 1 s before
+it goes. A line is the same line from one spectrum to the next when it lies within two points of the trace or half the
+RBW. Sorted by level, two rows change places only when their levels differ by more than 1 dB. The values in the rows
+are those of the newest spectrum. A new source, span or view lists the lines of its first spectrum at once; after Stop
+or Single the list settles on the last spectrum within a second.
 
 FFT and stepped Bode need uniformly timed samples. A min/max or Peak record shows why analysis is unavailable.
 The Spectrum and Results panes request raw data when visible and available. HiRes uses its averaged points; free-sweep min/max

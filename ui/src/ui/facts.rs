@@ -5,7 +5,6 @@
 //! double-pulse and bandwidth pages. A source is a channel or a ref slot. A missing wave is an empty number.
 
 use super::*;
-use oos_dsp::bandwidth;
 use oos_dsp::dpt::{self, Fourth};
 use oos_dsp::magnetic::{self, Geom};
 use oos_dsp::measure::Meas;
@@ -420,13 +419,7 @@ impl Ui {
         if v.len() < 1000 || !(dt > 0.0) {
             return Ok(f64::NAN);
         }
-        let fs = 1.0 / dt;
-        let res = bandwidth::tone(&v, dt).and_then(|fa| {
-            let f = if self.m.bw_hint > 0.0 { bandwidth::unalias(fa, fs, self.m.bw_hint) } else { fa };
-            let (w, step) = bandwidth::fold(&v, dt, 1.0 / f, self.m.bw_bins)?;
-            bandwidth::step_response(&w, step)
-        });
-        let Some(r) = res else { return Ok(f64::NAN) };
+        let Some((_, _, r)) = self.bw_response(v, dt) else { return Ok(f64::NAN) };
         Ok(match item {
             "RISE" => r.rise,
             "BW" => r.bw_from_rise,
@@ -435,21 +428,11 @@ impl Ui {
         })
     }
 
-    fn bw_samples(&self, id: WaveId) -> Option<(Vec<f32>, f64)> {
+    /// The samples of a channel or a ref slot the bandwidth test folds, borrowed; None without a record or a ref.
+    pub(super) fn bw_samples(&self, id: WaveId) -> Option<(&[f32], f64)> {
         match id {
-            WaveId::Ref(i) => {
-                let r = self.refs.get(i)?.as_ref()?;
-                (r.v.len() >= 2 && r.dt > 0.0).then_some((r.v.as_ref().clone(), r.dt))
-            }
-            WaveId::Ch(c) => self.on_rec(|rec| match &rec.raw {
-                Some(r) if c < r.frame.ch.len() && !r.frame.ch[c].is_empty() && r.frame.dt > 0.0 => {
-                    Some((r.frame.ch[c].clone(), r.frame.dt))
-                }
-                _ => {
-                    let (v, dt) = self.meas_wave(rec, c);
-                    (v.len() >= 2 && dt > 0.0).then_some((v, dt))
-                }
-            }),
+            WaveId::Ref(i) => self.refs.get(i)?.as_ref().map(|r| (r.v.as_slice(), r.dt)),
+            WaveId::Ch(c) => Some(self.bw_wave(self.last[0].as_ref()?, c)),
         }
     }
 }

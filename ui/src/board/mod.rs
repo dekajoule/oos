@@ -268,6 +268,9 @@ pub struct Frame {
     pub fixed_ti: Option<f64>,
     /// the FPGA averaged this frame (Average mode with `Board::avg_hw`): the software average leaves it alone
     pub hw_avg: bool,
+    /// read once more from a record already acquired (STOP's raw read of the newest frame): no new acquisition, so
+    /// the pipeline's counters count it neither acquired, nor used, nor dropped (ADR 0088 decision 7)
+    pub reread: bool,
 }
 
 /// Acquisition mode for slow time bases (roll-mode.md 1.2).
@@ -399,12 +402,12 @@ pub struct Shared {
     pub rearm: bool,
     /// the latest frame (auto set-up and the replay of the screen look at it)
     pub frame: Frame,
-    /// frames not drawn yet, oldest first (one batch delivers many)
-    pub queue: std::collections::VecDeque<Frame>,
+    /// frames not drawn yet, oldest first (one batch delivers many), each charged while it is queued
+    pub queue: Queue,
     /// STOP: the view the UI shows (time per div, delay); the thread acquires nothing and reads the last record again
-    /// for it when it changes, into `replay` (`hw::stop_window`)
+    /// for it when it changes, into `replay` (`hw::stop_window`), charged until the screen takes it or RUN drops it
     pub stop_view: Option<(f64, f64)>,
-    pub replay: Option<Frame>,
+    pub replay: Option<Kept>,
     /// frames decoded, and those dropped from the queue unseen because the screen fell behind (`:SYSTem:STATe?`)
     pub decoded: u64,
     pub dropped: u64,
@@ -533,6 +536,188 @@ pub const QUEUE_SAMPLES: usize = 32 << 20;
 
 pub type HwShared = Arc<Mutex<Shared>>;
 
+/// A record the board keeps beyond its batch (ADR 0098: a retained input), with its charge in the workers' ledger
+/// (`pipe::retain`): the charge goes back when the record leaves, taken, dropped or left out, whatever the step,
+/// the settings or a STOP did meanwhile. Cost per record, both while the `Shared` lock is held (the board queues and
+/// the screen takes under it): to keep it, the registered getter and a dynamic call (`Workers::retain`), an atomic
+/// update of the ledger, its reference count taken and the charge boxed (one allocation); to let it go, a dynamic
+/// call (`Held::release`), an atomic update, the reference count dropped and the box freed. Nothing per sample.
+pub struct Kept {
+    frame: Frame,
+    held: Option<Box<dyn pipe::Held>>,
+}
+
+impl Kept {
+    /// `frame` kept, charged first; None when the ledger refuses it. The thread charges a record before it reads it
+    /// (`reserve`).
+    #[cfg(test)]
+    pub fn new(frame: Frame) -> Option<Kept> {
+        Kept::reserve().map(|r| r.keep(frame))
+    }
+
+    /// The charge of a record not read yet (`Reserved`), so a refusal costs no read; None when the ledger refuses it
+    /// (the retained records are at their bound).
+    pub fn reserve() -> Option<Reserved> {
+        match pipe::retain() {
+            pipe::Retain::Charged(held) => Some(Reserved(Some(held))),
+            pipe::Retain::Free => Some(Reserved(None)),
+            pipe::Retain::Refused(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
+    /// The record, its charge given back.
+    pub fn into_frame(mut self) -> Frame {
+        std::mem::take(&mut self.frame)
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            held.release();
+        }
+    }
+}
+
+/// A retained record's charge taken before the record is read (`Kept::reserve`): `keep` hands it to the record; dropped
+/// without it (the read failed), the charge goes back.
+pub struct Reserved(Option<Box<dyn pipe::Held>>);
+
+impl Reserved {
+    /// `frame` kept under this charge.
+    pub fn keep(mut self, frame: Frame) -> Kept {
+        Kept { frame, held: self.0.take() }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            held.release();
+        }
+    }
+}
+
+/// The frames for the screen, oldest first, each one `Kept`: a frame is charged before it is queued; when the ledger
+/// refuses, the oldest make room as in a full queue (`pipe::Cause::QueueFull`, `full`), the newest last.
+#[derive(Default)]
+pub struct Queue {
+    items: std::collections::VecDeque<Kept>,
+    /// frames left out because the ledger refused a charge (in the counters under `QueueFull`, not in `dropped`)
+    pub full: u64,
+}
+
+impl Queue {
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Frame> + ExactSizeIterator {
+        self.items.iter().map(|k| &k.frame)
+    }
+    #[cfg(test)]
+    pub fn front(&self) -> Option<&Frame> {
+        self.items.front().map(|k| &k.frame)
+    }
+    pub fn back(&self) -> Option<&Frame> {
+        self.items.back().map(|k| &k.frame)
+    }
+    pub fn pop_front(&mut self) -> Option<Frame> {
+        self.items.pop_front().map(Kept::into_frame)
+    }
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&Frame) -> bool) {
+        self.items.retain(|k| keep(&k.frame));
+    }
+    pub fn drain(&mut self, r: impl std::ops::RangeBounds<usize>) -> impl Iterator<Item = Frame> + '_ {
+        self.items.drain(r).map(Kept::into_frame)
+    }
+
+    /// `f` queued, charged first. Refused, the oldest frame makes room (counted under `QueueFull` but a re-read one)
+    /// and the charge is asked again; with none left, `f` itself is left out.
+    pub fn push_back(&mut self, f: Frame) {
+        loop {
+            let counters = match pipe::retain() {
+                pipe::Retain::Charged(held) => return self.items.push_back(Kept { frame: f, held: Some(held) }),
+                pipe::Retain::Free => return self.items.push_back(Kept { frame: f, held: None }),
+                pipe::Retain::Refused(counters) => counters,
+            };
+            let gone = self.items.pop_front();
+            if !gone.as_ref().map_or(f.reread, |k| k.frame.reread) {
+                self.full += 1;
+                counters.exclude(pipe::Cause::QueueFull, 1);
+            }
+            if gone.is_none() {
+                return;
+            }
+        }
+    }
+}
+
+impl Extend<Frame> for Queue {
+    fn extend<I: IntoIterator<Item = Frame>>(&mut self, frames: I) {
+        frames.into_iter().for_each(|f| self.push_back(f));
+    }
+}
+
+impl std::ops::Index<usize> for Queue {
+    type Output = Frame;
+    fn index(&self, i: usize) -> &Frame {
+        &self.items[i].frame
+    }
+}
+
+impl Shared {
+    /// The queued frames in flight (`pipe::InFlight::queue`): all but the re-read ones, never an acquisition.
+    pub fn queued(&self) -> u64 {
+        self.queue.iter().filter(|f| !f.reread).count() as u64
+    }
+
+    /// `f`, read again from the stored record for the view of a STOP, becomes the record for the screen (`replay`),
+    /// charged first (`Kept`). False when the ledger refuses it: the record before it stays, and `f` is counted only
+    /// as a refused charge (`Ledger::refused`), never as a frame left out: a view read again is no acquisition of its
+    /// own (ADR 0088 decision 7). The thread charges a view before it reads it (`Kept::reserve`, `hw::stop`).
+    #[cfg(test)]
+    pub fn keep_replay(&mut self, f: Frame) -> bool {
+        let Some(k) = Kept::new(f) else { return false };
+        self.replay = Some(k);
+        true
+    }
+
+    /// Leaves every queued frame out: counted in `dropped` and in the pipeline's counters `c` under `cause`, except
+    /// a re-read frame, which was never an acquisition of its own.
+    pub fn discard_queue(&mut self, cause: pipe::Cause, c: &pipe::Counters) {
+        let n = self.queued();
+        self.queue.clear();
+        self.dropped += n;
+        c.exclude(cause, n);
+    }
+
+    /// The oldest queued frame of settings stamp `stamp`; frames of other stamps before it are left out, counted as
+    /// an obsolete view (a re-read one not at all).
+    pub fn pop_current(&mut self, stamp: u64, c: &pipe::Counters) -> Option<Frame> {
+        while let Some(f) = self.queue.pop_front() {
+            if f.stamp == stamp {
+                return Some(f);
+            }
+            if !f.reread {
+                self.dropped += 1;
+                c.exclude(pipe::Cause::ObsoleteView, 1);
+            }
+        }
+        None
+    }
+}
+
 /// A state shared with a thread of the board (`HwShared` of the acquisition thread, `LiveShared` of the read-out of
 /// `--fpga-live`, the board's own cells), locked: the one place for every reader and writer of it, the threads' and the
 /// screen's (`wave::hw` is this). A lock fails only when another holder panicked while it held it, and the state may
@@ -540,6 +725,33 @@ pub type HwShared = Arc<Mutex<Shared>>;
 /// screen goes on with such a state.
 pub fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().expect("a holder of the shared state panicked while holding it: the state may be half written")
+}
+
+#[cfg(test)]
+mod queue_counts {
+    use super::pipe::{Cause, Counters};
+    use super::*;
+
+    /// Every frame taken off the queue without being used is counted once, under its cause; a re-read frame, never an
+    /// acquisition of its own, is not counted at all (ADR 0088 decision 7).
+    #[test]
+    fn frames_left_out_of_the_queue_are_counted_once() {
+        let c = Counters::default();
+        let mut g = Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp, reread| Frame { stamp, reread, ..Default::default() };
+        g.queue.extend([frame(1, false), frame(1, true), frame(2, false), frame(2, false)]);
+        // the oldest current frame: the stale one before it is an obsolete view, the stale re-read nothing
+        let f = g.pop_current(2, &c).unwrap();
+        assert_eq!((f.stamp, g.queue.len()), (2, 1));
+        assert_eq!((c.by_cause().0[Cause::ObsoleteView as usize], g.dropped), (1, 1));
+        // the rest discarded for a cause, a re-read among them not counted
+        g.queue.push_back(frame(2, true));
+        g.discard_queue(Cause::NotTaken, &c);
+        assert!(g.queue.is_empty());
+        assert_eq!((c.by_cause().0[Cause::NotTaken as usize], g.dropped), (1, 2));
+        assert_eq!(c.by_cause().1, 2);
+        assert!(g.pop_current(2, &c).is_none());
+    }
 }
 
 #[cfg(test)]

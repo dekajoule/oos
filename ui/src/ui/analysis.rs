@@ -23,6 +23,7 @@ mod measure;
 #[cfg(test)]
 mod measurement_gate_tests;
 mod menu;
+mod peaks;
 #[cfg(test)]
 mod spectrum_input_tests;
 mod update;
@@ -62,8 +63,10 @@ pub struct State {
     pub(super) bg: background::Background,
     pub wf: Option<spectrum::Waterfall>,
     pub dist: Option<spectrum::Distortion>,
-    /// the lines for table and markers, in the order of the table
+    /// the lines of the last update, in the order of the table
     pub peaks: Vec<spectrum::Marker>,
+    /// the rows of the table and the markers, kept from update to update (`peaks.rs`)
+    pub(super) peak_rows: peaks::Tracker,
     /// top of the band the pane follows (0 = none yet), and when the Results pane last had a spectrum
     pub spec_stop: f64,
     pub spec_t: f64,

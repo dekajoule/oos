@@ -231,6 +231,26 @@ fn the_fft_band_moves_as_on_the_stock() {
     assert_eq!(line(&mut s, &mut ui, &cv, ":MATH1:FFT:HSC?").parse::<f64>().ok(), Some(10.0));
 }
 
+/// `:MATH<n>:FFT:UNIT` as on the stock firmware (DB or VRMS, DB by default); `:FFT:SCALe` is in the unit's steps,
+/// and a new unit starts the scale over (10 dB/div, or the source's V/div).
+#[test]
+fn the_fft_unit_switches_the_scale_between_db_and_vrms() {
+    let (mut s, mut ui, cv) = session();
+    let num = |x: String| x.parse::<f64>().unwrap();
+    line(&mut s, &mut ui, &cv, "*CLS;:MATH1:FFT:SOUR CHAN1");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":MATH1:FFT:UNIT?"), "DB");
+    assert_eq!(num(line(&mut s, &mut ui, &cv, ":MATH1:FFT:SCAL?")), 10.0);
+    line(&mut s, &mut ui, &cv, ":MATH1:FFT:UNIT VRMS");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":MATH1:FFT:UNIT?"), "VRMS");
+    let vpd = num(line(&mut s, &mut ui, &cv, ":CHAN1:SCAL?"));
+    assert!((num(line(&mut s, &mut ui, &cv, ":MATH1:FFT:SCAL?")) - vpd).abs() < 1e-9 * vpd.max(1.0));
+    line(&mut s, &mut ui, &cv, ":MATH1:FFT:SCAL 0.2");
+    assert!((num(line(&mut s, &mut ui, &cv, ":MATH1:SCAL?")) - 0.2).abs() < 1e-9);
+    line(&mut s, &mut ui, &cv, ":MATH1:FFT:UNIT DB");
+    assert_eq!(num(line(&mut s, &mut ui, &cv, ":MATH1:FFT:SCAL?")), 10.0);
+    assert!(line(&mut s, &mut ui, &cv, ":SYST:ERR?").starts_with("0,"));
+}
+
 #[test]
 fn a_math_trace_sets_operator_scale_fft_and_filter() {
     let (mut s, mut ui, cv) = session();
@@ -322,6 +342,65 @@ fn display_type_persistence_brightness_and_grid() {
     assert_eq!(line(&mut s, &mut ui, &cv, ":CURS:MEAS:IND?"), "1");
     line(&mut s, &mut ui, &cv, ":CURS:MEAS:IND OFF");
     assert_eq!(line(&mut s, &mut ui, &cv, ":MEAS:IND?"), "0");
+}
+
+#[test]
+fn grid_style_keeps_measurement_statistics() {
+    use crate::board::{board, Board};
+    use oos_dsp::measure::Meas;
+
+    let (mut s, mut ui, mut cv) = session();
+    let source = WaveId::Ch(0);
+    let kinds = [Meas::Vpp, Meas::Vrms];
+    line(&mut s, &mut ui, &cv, ":DISP:GRID FULL;:MEAS:GAT SCREEN;:TIM:SCAL 1e-3;:MEAS:STAT:DISP ON");
+    ui.m.meas = kinds.map(|kind| (kind, source)).to_vec();
+    for _ in 0..4 {
+        ui.step(0.05);
+    }
+    let stats = |ui: &Ui| kinds.map(|kind| ui.meas_remote_stat(kind, source));
+    let before = stats(&ui);
+    for (count, current, min, max, mean, dev) in before {
+        assert!(count >= 2 && [current, min, max, mean, dev].into_iter().all(f64::is_finite), "{before:?}");
+    }
+    ui.m.trig_mode = TrigMode::Single;
+    ui.scpi_arm_operation();
+    let single = ui.scpi_operations();
+    let capture = board().want(&ui.m);
+    assert_eq!(single.state(&ui), crate::ui::OperationState::Pending);
+    ui.render(&mut cv);
+    let full = cv.px.clone();
+
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:GRID?"), "FULL");
+    assert!(line(&mut s, &mut ui, &cv, ":DISP:GRID NONE").is_empty());
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:GRID?"), "NONE");
+    assert_eq!(ui.m.grid, Grid::None);
+    assert_eq!(stats(&ui), before);
+    assert_eq!(single.state(&ui), crate::ui::OperationState::Pending);
+    assert_eq!(board().want(&ui.m), capture);
+    assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
+    ui.render(&mut cv);
+    assert!(cv.px != full, "the rendered graticule changes");
+
+    assert!(line(&mut s, &mut ui, &cv, ":DISP:GRID LIGHT").is_empty());
+    assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "-224,\"Illegal parameter value\" LIGHT");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:GRID?"), "NONE");
+    assert_eq!(stats(&ui), before);
+    assert_eq!(single.state(&ui), crate::ui::OperationState::Pending);
+
+    assert_eq!(line(&mut s, &mut ui, &cv, ":MEAS:GAT?"), "SCREEN");
+    let time_per_div = ui.m.time_per_div();
+    line(&mut s, &mut ui, &cv, ":TIM:SCAL 2e-3");
+    assert_ne!(ui.m.time_per_div(), time_per_div);
+    assert!(stats(&ui).iter().all(|row| row.0 == 0));
+
+    ui.m.trig_mode = TrigMode::Auto;
+    for _ in 0..4 {
+        ui.step(0.05);
+    }
+    assert!(stats(&ui).iter().all(|row| row.0 >= 2));
+    line(&mut s, &mut ui, &cv, ":DISP:GBR 50");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:GBR?"), "50");
+    assert!(stats(&ui).iter().all(|row| row.0 == 0), "grid brightness resets both statistics rows");
 }
 
 #[test]

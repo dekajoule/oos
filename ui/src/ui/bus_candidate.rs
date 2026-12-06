@@ -66,6 +66,14 @@ impl Ui {
             self.bus_candidate.force = false;
         }
     }
+    /// The candidate's hardware frame while it waits for its decode: in flight (`pipe::InFlight::held`), 0 or 1. A
+    /// candidate that the decode refuses, that is cancelled, or that is older than the arm is not counted when it is
+    /// dropped, neither used nor left out (ADR 0088 decision 7): a gap in the balance (docs/scpi.md,
+    /// `:SYSTem:PIPeline:COUNt?`).
+    pub(crate) fn held_candidate(&self) -> u64 {
+        let r = self.bus_candidate.record.as_ref().filter(|_| matches!(self.src, Source::Hw { .. }));
+        r.is_some_and(|r| !r.raw.as_ref().is_some_and(|raw| raw.frame.reread)) as u64
+    }
     pub(super) fn bus_candidate_waiting(&self) -> bool {
         self.bus_candidate.record.is_some()
     }
@@ -151,11 +159,13 @@ impl Ui {
             let frame = state.queue.pop_front()?;
             *seen = frame.seq;
             drop(state);
-            if frame.stamp != self.m.hw_stamp
-                || frame.stamp < self.bus_candidate.minimum_stamp
-                || !frame.dt.is_finite()
-                || frame.dt <= 0.0
-            {
+            // a frame not taken is counted under its cause: of settings left behind, or failing the time check
+            let stale = frame.stamp != self.m.hw_stamp || frame.stamp < self.bus_candidate.minimum_stamp;
+            if stale || !frame.dt.is_finite() || frame.dt <= 0.0 {
+                use crate::board::pipe::{counters, Cause};
+                if !frame.reread {
+                    counters().exclude(if stale { Cause::ObsoleteView } else { Cause::Filtered }, 1);
+                }
                 return None;
             }
             let window = self.m.time_per_div() as f64 * HDIV as f64;
@@ -425,13 +435,14 @@ mod tests {
         // after it, wait for that actual snapshot before testing stopped repaint.
         until(&mut ui, |ui| ui.azr.eye.is_some());
         assert_eq!((ui.counts.records, ui.counts.wfm_total), (before.0 + 1, before.1 + 1));
-        assert_eq!(shared.lock().unwrap().queue.len(), 1);
         assert!(ui.azr.eye_auto.snapshot_caption().unwrap().contains(&format!("CH1 #{}", ui.counts.records)));
         let stopped = (ui.counts.records, ui.counts.wfm_total, ui.azr.eye.as_ref().unwrap().records);
         for _ in 0..4 {
             ui.step(0.02);
         }
         assert_eq!((ui.counts.records, ui.counts.wfm_total, ui.azr.eye.as_ref().unwrap().records), stopped);
+        // the next candidate is never taken in STOP: left out as an obsolete view, nothing stays in flight
+        assert_eq!(shared.lock().unwrap().queue.len(), 0);
     }
 
     #[test]

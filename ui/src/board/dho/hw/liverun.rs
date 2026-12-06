@@ -423,7 +423,7 @@ const CASES: &[Case] = &[
     Case {
         name: "auto-ch1-200us-compressed-then-stop-raw",
         compress: true,
-        model: |m| (ch(m, &[0]), tdiv(m, 2e-4)).0,
+        model: |m| (ch(m, &[0]), tdiv(m, 2e-4), m.dots = Dots::Off).0,
         freq_hz: 1e3,
         square: true,
         period_us: Some(1_000),
@@ -643,12 +643,16 @@ struct Seen {
 const MASK_TOL: f32 = 0.1;
 
 /// The mask test of `Act::Mask` for the case's model `m`: CH1, each of the `MASK_COLUMNS` columns over the screen
-/// the scene's signal at its time less `shift` s, +-`MASK_TOL`.
+/// the scene's signal at its time less `shift` s, +-`MASK_TOL`. The simulated unit records the trigger at `pre`, the
+/// table puts it `mask::SKEW` samples later as on the unit (hwmask.md, round 20): the bands follow the record.
 fn mask_want(case: &Case, m: &Model, (shift, clear): (f64, u64)) -> MaskWant {
+    use oos_hal::dho::{hz, mask, seq};
     let volts = signal(case.freq_hz, case.square);
     let w = 10.0 * m.hw_time_per_div() as f64;
     let n = crate::board::MASK_COLUMNS;
-    let at = |j: usize| volts(0, m.delay as f64 - w / 2.0 + (j as f64 + 0.5) / n as f64 * w - shift) as f32;
+    let s = super::settings::settings(m, false);
+    let skew = mask::SKEW / hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0).rate.max(1) as f64;
+    let at = |j: usize| volts(0, m.delay as f64 - w / 2.0 + (j as f64 + 0.5) / n as f64 * w - shift + skew) as f32;
     let lo = (0..n).map(|j| at(j) - MASK_TOL).collect();
     let hi = (0..n).map(|j| at(j) + MASK_TOL).collect();
     MaskWant { ch: 0, lo, hi, stop: false, clear }
@@ -1451,7 +1455,7 @@ fn run_case(case: &Case) -> Ran {
         }
         // STOP: every view read again
         if let Some(f) = g.replay.take() {
-            replays.push(f);
+            replays.push(f.into_frame());
         }
         pass <= case.passes
     });

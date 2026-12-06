@@ -366,7 +366,12 @@ impl Ui {
 
     pub(super) fn draw_cursors(&self, cv: &mut Canvas) {
         let source = self.cursor_source();
-        if !self.workspace_source_visible_here(source)
+        let fft = self.cursor_fft();
+        if fft.is_some_and(|k| self.math_win_of(k) != self.plot.cur_win) {
+            return;
+        }
+        if fft.is_none()
+            && !self.workspace_source_visible_here(source)
             && !(self.m.cursor == CursorMode::Track && self.workspace_source_visible_here(self.cursor_b_source()))
         {
             return;
@@ -398,8 +403,12 @@ impl Ui {
                     let x = a.x + (frac * a.w as f32) as i32;
                     cv.dashed_vline(x, a.y, a.y + a.h - 1, 4, 3, CURSOR);
                     tagbox(cv, x + 2, a.y + a.h - 36, name);
-                    // Each tracking mark follows its own native source and lane.
-                    if self.m.cursor == CursorMode::Track {
+                    // Each tracking mark follows its own native source and lane; on an FFT, its level there.
+                    if let (CursorMode::Track, Some(k)) = (self.m.cursor, fft) {
+                        if let Some(y) = self.fft_cursor_mark_y(k, frac) {
+                            cv.dashed_hline(x - 10, x + 10, y, 2, 2, CURSOR);
+                        }
+                    } else if self.m.cursor == CursorMode::Track {
                         let id = if name == "X1" { source } else { self.cursor_b_source() };
                         if self.workspace_source_visible_here(id) {
                             if let Some(v) = self.wave_at_source(id, t) {
@@ -434,6 +443,9 @@ impl Ui {
 
     /// Cursor read-outs: (label, value) pairs.
     pub(super) fn cursor_values(&self) -> Vec<(String, String)> {
+        if let Some(k) = self.cursor_fft() {
+            return self.fft_cursor_values(k);
+        }
         let (source, scale, offset, unit) = match self.cursor_source_context() {
             Some(context) => context,
             None if self.m.cursor == CursorMode::Track => {
@@ -496,6 +508,14 @@ impl Ui {
         }
     }
 
+    /// The red note of the status line while channels clip (`channel_clipping`), naming them in order; None while none
+    /// does.
+    pub(super) fn clipping_note(&self) -> Option<String> {
+        let clip: Vec<String> =
+            (0..NCH).filter(|&c| self.channel_clipping(c)).map(|c| format!("CH{}", c + 1)).collect();
+        (!clip.is_empty()).then(|| format!("Clipping: {} \u{b7} raise V/div or move the trace", clip.join(" ")))
+    }
+
     /// Status line inside the top of the plot: touch lock, history position and search count on the left; a source that
     /// is not the live hardware on the right.
     pub(super) fn draw_info(&self, cv: &mut Canvas) {
@@ -520,6 +540,10 @@ impl Ui {
             backed_text(cv, &f.s, self.full_btn().0.x - 16 - f.s.width(src), y, src, DIM);
         }
         let mut x = g.x + 8;
+        // a channel at an end of the range its samples can read: said in red, first on the line
+        if let Some(note) = self.clipping_note() {
+            x = backed_text(cv, &f.sb, x, y, &note, RED) + 16;
+        }
         if self.m.touch_lock {
             x = backed_text(cv, &f.sb, x, y, "Touch locked \u{b7} tap Menu to unlock", AMBER) + 16;
         }

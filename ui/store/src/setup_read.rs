@@ -151,6 +151,13 @@ fn set_numbered(m: &mut Model, k: &str, v: &str, r: &dyn Registries) -> Result<b
                 "win" => c.win = p_enum(v, &WINDOWS)?,
                 "center" => c.fft_put_center(p_f64(v)?),
                 "span" => c.fft_put_span(p_f64(v)?),
+                "unit" => {
+                    c.vrms = match v {
+                        "dBV" => false,
+                        "Vrms" => true,
+                        _ => return Err("unit: dBV or Vrms".into()),
+                    }
+                }
                 "lin" => {
                     let (a, b) = v.split_once(' ').ok_or("lin: two numbers")?;
                     c.lin = (p_f32(a)?, p_f32(b)?);
@@ -350,7 +357,10 @@ fn set_meas_math(m: &mut Model, k: &str, v: &str, r: &dyn Registries) -> Result<
         "math_a" => m.math_a = p_idx(v, crate::math::MATH_SOURCES)?,
         "math_b" => m.math_b = p_idx(v, crate::math::MATH_SOURCES)?,
         "math_sel" => m.math_sel = p_idx(v, crate::math::NMATH)?,
-        "math_scale" => m.math_scale = p_idx(v, crate::math::math_scales().len())?,
+        "math_scale" => {
+            m.math_scale = p_idx(v, crate::math::math_scales().len())?;
+            m.fft_unit_fit = false;
+        }
         "log_ivl" => m.log_ivl = p_idx(v, crate::model::LOG_STEPS_N)?,
         k if k.starts_with("math_expr") => {
             let n = k[9..].parse::<usize>().map_err(|_| "math_expr: no number")?;

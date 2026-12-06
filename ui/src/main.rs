@@ -5,6 +5,7 @@
 //!
 //!   oos-ui                         on the scope: DRM/KMS display, touch, front panel, control FIFO
 //!   oos-ui --offline               start in offline mode: analog off, no demo on CH1-CH4
+//!   oos-ui --safe                  on the scope: start with the default setup, the card's copy set aside
 //!   oos-ui --script FILE           anywhere: run a command script off-screen and write screenshots (tests)
 //!   oos-ui --replay FRAME.bin --pre "<:WAV:PRE? string>"   show a captured raw frame (CH1) instead of the demo source
 //!   --store-dir DIR                storage directory for setups, CSV and PNG (default /tmp/oos; scripts: the script's dir)
@@ -47,7 +48,6 @@ mod sparse;
 mod stages;
 mod store;
 mod trig;
-mod trignear;
 mod ui;
 mod vpu;
 mod wave;
@@ -653,7 +653,7 @@ fn device_main(mut ui: Ui, args: &[String]) -> i32 {
     // start-up screen (ui/startup.rs) while the acquisition hardware starts; the own picture is its background
     let start_up = arg(args, "--start-up");
     power_on_picture(&mut ui, &mut disp, start_up.as_deref());
-    restore_settings(&mut ui);
+    restore_settings(&mut ui, args.iter().any(|a| a == "--safe"));
     let mut d = Device::new(ui, disp, inp, start_up, args);
     while !d.ui.asks.quit && !input::stop_requested() {
         d.pass();
@@ -705,10 +705,12 @@ fn power_on_picture(ui: &mut Ui, disp: &mut drm::Display, start_up: Option<&str>
 
 /// The settings of the last run in this boot, those of the scope itself and the SSH folder.
 #[cfg(target_os = "linux")]
-fn restore_settings(ui: &mut Ui) {
+fn restore_settings(ui: &mut Ui, safe: bool) {
     // settings survive a restart of oos-ui within one boot (rcS restarts it on the hardware after the cold boot)
     let setup_path = std::path::Path::new(SETUP_FILE);
-    if let Ok(t) = std::fs::read_to_string(setup_path) {
+    if safe {
+        ui::startup_store::safe_start(ui);
+    } else if let Ok(t) = std::fs::read_to_string(setup_path) {
         // what this build cannot take is left out, the rest stands (store::parse_setup_lenient)
         let (m, bad) = store::parse_setup_lenient(&t);
         for e in &bad {

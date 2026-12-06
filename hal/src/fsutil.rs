@@ -70,18 +70,26 @@ fn appended(path: &Path, ext: &str) -> PathBuf {
 
 /// Replaces `path` with `bytes` in one step (see the module). The directory must exist.
 pub fn write_atomic(path: &Path, bytes: &[u8], o: &Opts) -> std::io::Result<()> {
-    write_atomic_with(path, bytes, o, |from, to| std::fs::rename(from, to), sync_dir)
+    write_atomic_with(
+        path,
+        bytes,
+        o,
+        |from, to| std::fs::hard_link(from, to),
+        |from, to| std::fs::rename(from, to),
+        sync_dir,
+    )
 }
 
 fn write_atomic_with(
     path: &Path,
     bytes: &[u8],
     o: &Opts,
+    mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
     mut sync: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let staged = Prepared::new(path, bytes, o)?;
-    staged.backup_with(&mut rename, &mut sync)?;
+    staged.backup_with(&mut link, &mut rename, &mut sync)?;
     staged.publish(&mut rename)?;
     o.dir_sync.sync(path, &mut sync).map_err(|e| std::io::Error::other(Published(e)))
 }
@@ -128,11 +136,12 @@ impl Prepared {
     }
 
     pub fn backup(&self, rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
-        self.backup_with(rename, &mut sync_dir)
+        self.backup_with(&mut |from, to| std::fs::hard_link(from, to), rename, &mut sync_dir)
     }
 
     fn backup_with(
         &self,
+        link: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
         rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
         sync: &mut impl FnMut(&Path) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
@@ -140,7 +149,7 @@ impl Prepared {
             let pending = appended(&self.path, ".bak.new");
             remove_stale(&pending)?;
             // Linking preserves the live name if either this step or publication fails.
-            std::fs::hard_link(&self.path, &pending)?;
+            link(&self.path, &pending)?;
             let result = rename(&pending, &appended(&self.path, ".bak"));
             let _ = std::fs::remove_file(pending);
             result?;
@@ -223,6 +232,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn backup_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let d = dir(name);
+        let live = d.join("cal.hex");
+        std::fs::write(&live, b"old").unwrap();
+        std::fs::write(appended(&live, ".bak"), b"previous").unwrap();
+        (d, live)
+    }
+
+    #[test]
+    fn failed_backup_link_keeps_live_and_previous_backup() {
+        let (d, live) = backup_fixture("backup-link");
+        let pending = appended(&live, ".bak.new");
+        let error = write_atomic_with(
+            &live,
+            b"new",
+            &Opts { bak: true, ..Default::default() },
+            |from, to| {
+                assert_eq!(from, live);
+                assert_eq!(to, pending);
+                Err(std::io::Error::from_raw_os_error(libc::EMLINK))
+            },
+            |_, _| panic!("rename after a failed backup link"),
+            |_| panic!("directory sync after a failed backup link"),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EMLINK));
+        assert_eq!(std::fs::read(&live).unwrap(), b"old");
+        assert_eq!(std::fs::read(appended(&live, ".bak")).unwrap(), b"previous");
+        assert!(!pending.try_exists().unwrap());
+        assert!(!appended(&live, ".new").try_exists().unwrap());
+        assert_backup_retry(&live);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn failed_backup_rename_keeps_live_and_previous_backup() {
+        let (d, live) = backup_fixture("backup-rename");
+        let backup = appended(&live, ".bak");
+        let pending = appended(&live, ".bak.new");
+        let error = write_atomic_with(
+            &live,
+            b"new",
+            &Opts { bak: true, ..Default::default() },
+            |from, to| std::fs::hard_link(from, to),
+            |from, to| {
+                assert_eq!(from, pending);
+                assert_eq!(to, backup);
+                assert_eq!(std::fs::read(from).unwrap(), b"old");
+                assert_eq!(std::fs::read(&live).unwrap(), b"old");
+                assert_eq!(std::fs::read(to).unwrap(), b"previous");
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            },
+            |_| panic!("directory sync after a failed backup rename"),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert_eq!(std::fs::read(&live).unwrap(), b"old");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
+        assert!(!pending.try_exists().unwrap());
+        assert!(!appended(&live, ".new").try_exists().unwrap());
+        assert_backup_retry(&live);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn retry_replaces_stale_backup_staging_with_the_old_live_file() {
+        let (d, live) = backup_fixture("backup-retry");
+        let pending = appended(&live, ".bak.new");
+        std::fs::hard_link(appended(&live, ".bak"), &pending).unwrap();
+        assert_backup_retry(&live);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    fn assert_backup_retry(live: &Path) {
+        write_atomic(live, b"new", &Opts { bak: true, dir_sync: DirSync::Required, ..Default::default() }).unwrap();
+        assert_eq!(std::fs::read(live).unwrap(), b"new");
+        assert_eq!(std::fs::read(appended(live, ".bak")).unwrap(), b"old");
+        assert!(!appended(live, ".bak.new").try_exists().unwrap());
+        assert!(!appended(live, ".new").try_exists().unwrap());
+    }
+
     // Break it catches: a symbolic link in the temporary file's place (a foreign stick) followed, so the file it points
     // to is written over; a temporary file left by an earlier attempt that stops the next write
     #[test]
@@ -260,6 +350,7 @@ mod failure_tests {
                     &live,
                     b"new",
                     &Opts { bak: true, dir_sync: policy, ..Default::default() },
+                    |from, to| std::fs::hard_link(from, to),
                     |from, to| std::fs::rename(from, to),
                     |_| {
                         calls += 1;
@@ -304,6 +395,7 @@ mod failure_tests {
             &live,
             b"new",
             &Opts { bak: true, ..Default::default() },
+            |from, to| std::fs::hard_link(from, to),
             |from, to| {
                 if to == live {
                     Err(std::io::Error::other("injected publish failure"))

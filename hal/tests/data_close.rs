@@ -40,11 +40,48 @@ fn every_way_out_of_the_system_closes_the_data_partition() {
     let shutdown = read("rootfs/initramfs/etc/inittab");
     let line = format!("::shutdown:{} close", oos_hal::fsutil::DATA_CLOSE);
     assert!(shutdown.lines().any(|l| l == line), "inittab: {:?}", line);
-    for (rel, before) in [("ui/src/main.rs", "PanelCmd::PowerOff"), ("fpgad/src/bin/oos-update.rs", "kexec::start()")] {
+    for (rel, before) in [("ui/src/main.rs", "PanelCmd::PowerOff"), ("fpgad/src/bin/oos-update.rs", "kexec::start(")] {
         let s = read(rel);
         let close = s.find("data_close(\"close\")").unwrap_or_else(|| panic!("{}: no data_close(\"close\")", rel));
         let after = s[close..].find(before).unwrap_or_else(|| panic!("{}: {:?} after the close", rel, before));
         assert!(after > 0, "{}", rel);
         assert!(s.contains("data_close(\"reopen\")"), "{}: the way back when the power or the kexec did not come", rel);
     }
+}
+
+// Break it catches: a kexec start whose last ping of the hardware watchdog comes before the data partition's close
+// (up to 7 s older at the jump) or outside the jump, where it would precede the jump's own sync (`kexec::jump` runs
+// sync, the ping, reboot in that order, `kexec::watchdog::run` the close before the jump; their unit tests keep that)
+// (docs/update.md, "Kexec payload and watchdog margin")
+#[test]
+fn the_watchdog_is_pinged_after_the_close_and_right_before_the_jump() {
+    let rel = "fpgad/src/bin/oos-update.rs";
+    let s = read(rel);
+    let close = s.find("data_close(\"close\")").unwrap_or_else(|| panic!("{}: no close", rel));
+    let jump =
+        close + s[close..].find("kexec::start(last)").unwrap_or_else(|| panic!("{}: no jump with the ping", rel));
+    assert!(!s[close..jump].contains("ping("), "{}: no ping outside the jump after the close", rel);
+    assert!(s[..close].contains("watchdog::run("), "{}: the device is taken before the close", rel);
+}
+
+// Break it catches: a close whose time limits together reach the watchdog's timeout, so a kexec start with the
+// watchdog taken over (no keepalive between its checkpoints) could be reset while the card is still closing
+// (docs/update.md, "Kexec payload and watchdog margin": at most 7 s between the last two pings)
+#[test]
+fn the_close_takes_far_less_than_the_watchdog_timeout() {
+    let rel = format!("rootfs/initramfs{}", oos_hal::fsutil::DATA_CLOSE);
+    let s = read(&rel);
+    let close = &s[s.find("\nclose)").unwrap_or_else(|| panic!("{}: no close branch", rel))..];
+    let close = &close[..close.find(";;").unwrap_or_else(|| panic!("{}: close branch without an end", rel))];
+    let limits: Vec<u32> = close
+        .split("timeout ")
+        .skip(1)
+        .map(|t| t.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{}: {:?}", rel, t)))
+        .collect();
+    assert_eq!(limits.len(), 3, "{}: stick, sync and remount each have a time limit", rel);
+    let total: u32 = limits.iter().sum();
+    assert!(total <= 7, "{}: the close takes at most {} s, docs/update.md says 7 s", rel, total);
+    let kicker = read("rootfs/initramfs/bin/oos-watchdog");
+    assert!(kicker.contains("watchdog -F -T 30 "), "oos-watchdog: the watchdog's timeout is 30 s");
+    assert!(total < 30, "{}: below the watchdog's timeout", rel);
 }

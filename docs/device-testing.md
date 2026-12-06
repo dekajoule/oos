@@ -54,11 +54,14 @@ scope's update lock over SSH and holds it during the cut, so no update can begin
 `oos-update` runs, when the lock is taken, and when the scope does not answer. An install started by kexec has no SSH
 and must not lose power. `--force` only cuts a scope that does not answer at all. The lock is taken with busybox's
 `flock` on the scope (ADR 0092), which images up to 0.2.3 and builds of the tree before it do not have: against those
-the tool refuses every cut ("the update lock of the scope is taken, or flock is missing there"). With it, taking the
-lock, the call of the outlet's `off` while it is held, and the refusal when another session holds it ran on the unit
-(2026-11-29, with a stand-in outlet that switched nothing). A real outlet is not yet verified on hardware. The
-lock lasts as long as the tool: its end closes the SSH session, and the scope lets the lock go at once, also when no
-cut followed.
+the tool refuses every cut ("the update lock of the scope is taken, or flock or the lock file is missing there"). With
+it, taking the lock, the call of the outlet's `off` while it is held, and the refusal when another session holds it ran
+on the unit (2026-11-29, with a stand-in outlet that switched nothing). Since then the scope's shell holds the lock
+itself on a descriptor that the programs it starts do not get, so nothing they leave behind keeps it; in that form
+taking the lock, the `off` while it is held, the refusal when another session holds it (both paths), the refusals when
+the next power-on boots stock and the release at once ran on the unit (2026-12-01). A real outlet is not yet verified on
+hardware. The lock lasts as long as the tool: its end closes the SSH session, and the scope lets the lock go at once,
+also when no cut followed.
 
 Without an outlet, `OOS_POWER=mcu` power-cycles the scope through its own Restart (ADR 0093): under the update lock, the
 card brought to a clean state, then the restart frame to the front-panel MCU, which cuts the power and starts the
@@ -70,6 +73,22 @@ back, a start that was not clean or a start-up that aborted, so a run on the res
 the new one; `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle
 --until-started` took 38 s, down at once, up after 8 s, done after 29 s; a trial start made with the same restart by
 hand (the dialog through the web page) was confirmed.
+
+What the tool says when it cannot be sure (host-tested with stand-ins; on the unit, 2026-12-01, the restart and the
+next-boot check, and that a session that drops cannot stop the restart script half-way):
+
+- Every cut also needs the next power-on to be known to boot OOS (`oos-update status` on the scope). In one-shot
+  mode, the default, or after a start that was not confirmed, it boots stock, which has no SSH; a card that cannot be
+  read says nothing either. Then the tool refuses ("the next power-on is not known to boot OOS"). `--to-stock` cuts
+  anyway; the update lock and a running `oos-update` still refuse, and `--until-started` cannot go with it.
+- With `mcu`, a session that ends after the card was closed but before the scope said the frame was written gives
+  "not known whether the restart was sent". The scope finishes by itself, either the restart or the card writable
+  again after 3 s; `status` or `--until-started` tells which. A frame that could not be written to the port, and a
+  card that cannot be made writable again, are named (`/oos` then stays read-only until the next start).
+- `--until-started` counts a start as done only when it saw the start-up watcher run and end, and only with an
+  answer that holds the start-up's line; without one, exit 3, "the start could not be judged".
+- With an outlet, the scope keeps the lock until the tool ends, or at the latest the wait plus a minute, so a bench
+  computer that vanishes cannot keep it for ever.
 
 A run of the boot class with it:
 
@@ -97,21 +116,22 @@ the build on the unit, the kernel log, and where the generator reaches.
 | documents, CI, host tools, tests of the crates | the smoke tests only |
 | `hal/src/dho/roll*` | roll, acquisition, register sequences |
 | `hal/src/dho/la*` | logic analyser, register sequences |
-| trigger, mask, zone, AUX OUT in `hal/src/dho/` | trigger, register sequences |
+| trigger, mask, zone, AUX OUT in `hal/src/dho/` | trigger, mask, register sequences |
 | AFE, ADC, calibration, PLL in `hal/src/dho/` | front end, acquisition, deep record, register sequences |
 | other parts of `hal/src/dho/`, `hal/` | acquisition, deep record, register sequences |
-| `ui/src/board/` | acquisition, deep record, roll, trigger, front end, register sequences |
+| `ui/src/board/` | acquisition, deep record, roll, trigger, front end, mask, register sequences |
 | `fpgad/` | register sequences |
 | SCPI, web, VXI-11, MCP | remote |
 | storing, the logger | store |
 | `dsp/`, measurements, decoders | measure, decode |
 | the measurement code (`dsp/src/measure.rs`, the measurement paths of `ui/`) | measure, acquisition, deep record, roll, front end, generator, trigger |
 | `ui/src/deepmeas.rs` | deep record, acquisition, measure |
+| the mask test (`ui/src/ui/hwmask.rs`, `ui/src/scpi/mask.rs`, `dsp/src/mask.rs`) | mask, screen, remote |
 | other parts of `ui/`, `gpu/` | screen, remote |
 | `boot/`, `kernel/`, `rootfs/`, `hal/src/update/`, the cold boot, `Cargo.toml`/`Cargo.lock`, the test tools themselves, a file no rule knows | everything |
 
 `--list` prints the files with their areas and the tests that would run, and stops. The changes of the last pull
-requests chose between 6 tests (documents, CI) and 13 to 23 (one part of the hardware); all 90 run only when the
+requests chose between 6 tests (documents, CI) and 13 to 23 (one part of the hardware); all 91 run only when the
 image, the update path, the build or the tests themselves change.
 
 ## Noise and failures that were there before

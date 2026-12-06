@@ -18,12 +18,13 @@ need_docker_arm64
 image=$(oos_image oos-gpu-host-test linux/arm64 <<'EOF'
 FROM @UBUNTU@
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      gcc libc6-dev libegl-dev libgles-dev libegl-mesa0 libgles2 libegl1 mesa-libgallium \
+      python3 gcc libc6-dev libegl-dev libgles-dev libegl-mesa0 libgles2 libegl1 mesa-libgallium \
     && rm -rf /var/lib/apt/lists/*
 EOF
 )
 docker run --rm --platform linux/arm64 -v "$PWD:/o" -v "$out:/out" "$image" sh -euc '
 	gcc -std=gnu11 -O2 -Wall -o /tmp/oos-gpu /o/gpu/oos-gpu.c -lEGL -lGLESv2
+	OOS_GPU_SOFT=1 python3 /o/gpu/test-readback.py /tmp/oos-gpu
 	ui=/o/ui/target/aarch64-unknown-linux-musl/release/oos-ui
 	for t in /o/ui/tests/*.txt; do
 		n=$(basename "$t" .txt)

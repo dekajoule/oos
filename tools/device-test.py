@@ -904,7 +904,9 @@ def probe_ratio_scales_everything(s, o):
 def ac_coupling_blocks_dc(s, o):
     c = s.loop[0]
     s.gen("SIN", 1e4, 0.4, 2.0)
-    s.w(f":CHAN{c}:SCAL 0.05")
+    # 0.1 V/div: the generator's "0.4 Vpp" reads about 0.48 Vpp, more than the 8.74 divisions a sample reads at 50 mV,
+    # and a trace clipped at both ends answers 9.9E37 for Mean (#727, #803)
+    s.w(f":CHAN{c}:SCAL 0.1")
     s.w(":TIM:SCAL 0.00005")
     s.w(f":CHAN{c}:COUP AC")
     s.settle(extra=1.5)
@@ -2006,6 +2008,109 @@ def logger_writes(s, o):
     # the logger writes to a USB stick when one is in (its OOS folder), else to /tmp/oos or /oos
     t = s.shell("ls -t /mnt/usb/OOS/log-*.csv /tmp/oos/log-*.csv /oos/log-*.csv 2>/dev/null | head -1 | xargs wc -l")
     assert re.search(r"\b[4-9]\b", t), t
+
+
+def mask_debug(s):
+    """`:SYSTem:DEBug:MASK?` as a dict of its key=value fields (docs/scpi.md), "off" when the unit gives no reading."""
+    t = s.q(":SYST:DEB:MASK?")
+    d = dict(re.findall(r"(\w+)=([^,]+)", t))
+    d["off"] = t.startswith("off")
+    return d
+
+
+# (time base, delay shift in divisions that the mask must catch): 10k points, 20 us/div to 1 ms/div (docs/fork/
+# hwmask.md, "On the DHO924S" and "Rounds 19 and 20"); a shift of half a division is past the X tolerance everywhere
+MASK_TDIVS = (20e-6, 100e-6, 200e-6, 1e-3)
+MASK_SHIFT_DIV = 0.5
+# a verdict: at most this share of frames fails on the clean signal, at least 1 - this on the shifted one; taken only
+# over at least MASK_MIN_HW frames of the unit and MASK_MIN_SW records of the software test (with 10 records 2 % allows
+# no failure on the clean signal and asks every one to fail shifted)
+MASK_TOL = 0.02
+MASK_MIN_HW = 50
+MASK_MIN_SW = 10
+
+
+@test("a1", need=(1,))
+def hardware_mask_agrees_with_the_software_mask(s, o):
+    """With `mask.hw = on` (system.conf, read at start; this test does not change it) the FPGA's mask unit gives the
+    verdicts and the software test still runs on the records that reach the screen: a mask made from the generator's
+    square passes the clean signal and fails it shifted by half a division either way, in both, at 10k points from
+    20 us/div to 1 ms/div. Before the table skew (`mask.map` `skew`, 6.5 samples) 1 ms/div failed every clean frame in
+    hardware."""
+    d = mask_debug(s)
+    if d.get("enabled") == "0":
+        raise Skip("mask.hw is off on this unit (set `mask.hw = on` in system.conf and restart oos-ui)")
+    c = s.loop[0]
+    mapping = s.q(":SYST:DEB:MASK:MAP?")
+    s.w(f":CHAN{c}:SCAL 1")
+    s.w(f":TRIG:EDGE:SOUR CHAN{c}")
+    s.w(":TRIG:EDGE:LEV 0")
+    s.w(":TRIG:SWE NORM")
+    s.w(":ACQ:MDEP 10000")
+    s.gen("SQU", 1e3, 2.0)
+    s.w(f":MASK:SOUR CHAN{c}")
+    s.w(":MASK:X 0.2")
+    s.w(":MASK:Y 0.4")
+    s.w(":MASK:ENAB ON")
+
+    def counts(wait):
+        """(hw frames, hw fails), (sw records, sw fails) of one case: the counters cleared, then read every 0.25 s
+        for at least `wait` s and until both have their minimum. `n` (the readings since the unit was last switched
+        on) and the frame count only grow: a drop, or a poll without a reading, is a block or a restart of the unit
+        (a stall that lapsed after 5 s re-arms it with cleared counters), which fails the case."""
+        before = mask_debug(s)
+        s.w(":MASK:RES")
+        # the clear reaches the unit with its next set-up: wait until the frame count has dropped
+        end = time.time() + 5
+        while not before["off"] and int(before["frames"]) > 0:
+            d = mask_debug(s)
+            if d["off"] or int(d["frames"]) < int(before["frames"]):
+                break
+            assert time.time() < end, f"the counters were not cleared in 5 s: {before['frames']} -> {d['frames']}"
+            time.sleep(0.1)
+        t0, last, d = time.time(), None, None
+        while True:
+            d = mask_debug(s)
+            if d["off"] and last is None and time.time() - t0 < 5:
+                time.sleep(0.25)
+                continue
+            assert not d["off"], f"no reading of the mask unit (blocked={d.get('blocked')}): {d}"
+            now = (int(d["n"]), int(d["frames"]))
+            assert last is None or (now[0] >= last[0] and now[1] >= last[1]), f"the unit restarted: {last} -> {now}"
+            last = now
+            hw = (int(d["frames"]), int(d["fails"]))
+            sw = (int(d["sw_pass"]) + int(d["sw_fail"]), int(d["sw_fail"]))
+            if time.time() - t0 >= wait and hw[0] >= MASK_MIN_HW and sw[0] >= MASK_MIN_SW:
+                return hw, sw
+            assert time.time() - t0 < 30, f"too few frames in 30 s: hw {hw}, sw {sw}"
+            time.sleep(0.25)
+
+    bad, seen = [], []
+    try:
+        for tdiv in MASK_TDIVS:
+            s.w(f":TIM:SCAL {tdiv}")
+            s.w(":TIM:OFFS 0")
+            s.settle(n=5, extra=0.5)
+            s.w(":MASK:CRE")
+            s.settle(n=3, extra=0.5)
+            wait = max(3.0, 200 * tdiv)
+            # clean, then the delay half a division later and earlier
+            for shift in (0.0, MASK_SHIFT_DIV, -MASK_SHIFT_DIV):
+                s.w(f":TIM:OFFS {shift * tdiv}")
+                s.settle(n=3, extra=0.3)
+                hw, sw = counts(wait)
+                rates = (hw[1] / hw[0], sw[1] / sw[0])
+                seen.append(f"{tdiv * 1e6:g}us{shift:+g}div hw {hw[1]}/{hw[0]} sw {sw[1]}/{sw[0]}")
+                ok = all(r <= MASK_TOL for r in rates) if shift == 0 else all(r >= 1 - MASK_TOL for r in rates)
+                if not ok:
+                    bad.append(seen[-1])
+    finally:
+        s.w(":MASK:ENAB OFF")
+        s.w(":TIM:OFFS 0")
+        s.w(":ACQ:MDEP AUTO")
+        s.w(":TRIG:SWE AUTO")
+    assert not bad, f"hw and sw disagree ({mapping}): {'; '.join(bad)}"
+    return f"{mapping}: {'; '.join(seen)}"
 
 
 # ---------------------------------------------------------------------------------------------- a2: two channels

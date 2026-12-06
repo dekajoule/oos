@@ -1,0 +1,79 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# oos-ui-loop - runs oos-ui and starts it again when it exits: from rcS (step 5), and from oos-update after a kexec
+# start that failed. Its arguments come from /tmp/oos-ui.args, its output goes to /tmp/oos-ui.log.
+#   - `touch /tmp/oos-ui.off` before stopping oos-ui keeps it off: the loop ends, and that exit is not counted.
+#     SIGTERM ends the loop at once, also in the wait before a start (oos-update's stop before a kexec start)
+#   - the next start follows 2 s after an exit. Every exit with a status other than 0 goes into the exit ledger
+#     (oos-ui-exits, docs/memory.md); from the third since the last run of 600 s on, the next start waits 10 s, then
+#     30 s, says so in the log, and starts oos-ui with --safe (default settings). Not while an update is on trial
+#     (/oos/update/state): there the update watcher counts the restarts and decides, as before (docs/update.md)
+#   - the process is called oos-ui-loop, not oos-ui: the watcher and oos-update's stop follow oos-ui by that name
+#   - once, before the first start: oos-crash-save keeps a kernel panic of the last start in /oos/crash and counts it in
+#     the ledger (docs/boot.md, "Crash archive"); at most 20 s, and whatever it ends with, oos-ui starts after it
+T=${OOS_TMP:-/tmp}
+D=${OOS_DATA:-/oos}
+UI=${OOS_UI:-/bin/oos-ui}
+EXITS=${OOS_UI_EXITS:-/bin/oos-ui-exits}
+CRASH=${OOS_CRASH_SAVE:-/bin/oos-crash-save}
+LIMIT=3
+STABLE_S=600
+log() { echo "oos-ui-loop: $*" >> "$T/oos-ui.log"; }
+now() {
+	u=$(cut -d' ' -f1 "${OOS_UPTIME:-${OOS_PROC:-/proc}/uptime}" 2>/dev/null)
+	case "${u%%.*}" in '' | *[!0-9]*) ;; *) echo "${u%%.*}" ;; esac
+}
+# the ledger, bounded in time: a card that hangs must not keep oos-ui down. Prints a count, or nothing after a failure
+ledger() {
+	c=$(timeout 10 "$EXITS" "$@" 2>> "$T/oos-ui.log") && case "$c" in '' | *[!0-9]*) ;; *) echo "$c" ;; esac
+}
+on_trial() { grep -q '^trial [0-9]' "$D/update/state" 2>/dev/null; }
+# The arguments added to a start once the limit is reached outside a trial: oos-ui starts with default settings and
+# sets the saved setup aside (`--safe`, docs/architecture.md, "Automatic startup setup storage")
+limit_args() { echo --safe; }
+# marks the run stable once it lasted STABLE_S, also when it never ends (a power cut); stopped when oos-ui exits
+timer() {
+	trap 'kill $s 2>/dev/null; exit 0' TERM
+	sleep $STABLE_S & s=$!
+	wait $s && ledger stable "$1" > /dev/null
+}
+
+tp= sp= cp=
+trap 'kill $tp $sp $cp 2>/dev/null; exit 0' TERM
+# in the background: a TERM ends it at once, and the next start finishes what it left
+timeout 20 "$CRASH" >> "$T/oos-ui.log" 2>&1 & cp=$!
+wait $cp
+rc=$?
+cp=
+# GNU timeout ends with 124 when the time is up, BusyBox's with the status of the stopped program (143: TERM)
+case $rc in
+0) ;;
+124 | 143) log "oos-crash-save stopped after 20 s (status $rc); oos-ui starts as without it" ;;
+*) log "oos-crash-save ended with status $rc; oos-ui starts as without it" ;;
+esac
+n=$(ledger count)
+while [ ! -e "$T/oos-ui.off" ]; do
+	set -- $(cat "$T/oos-ui.args")
+	[ "${n:-0}" -ge $LIMIT ] && ! on_trial && set -- "$@" $(limit_args)
+	t0=$(now) tp=
+	if [ -n "$t0" ]; then timer "$t0" & tp=$!; fi
+	"$UI" "$@" >> "$T/oos-ui.log" 2>&1
+	rc=$?
+	[ -z "$tp" ] || kill "$tp" 2>/dev/null
+	tp=
+	# stopped on purpose: nothing written, so a kexec start or a power-off that follows finds /oos idle
+	[ -e "$T/oos-ui.off" ] && break
+	if [ -n "$t0" ]; then n=$(ledger end $rc "$t0"); else n=; fi
+	[ -n "$n" ] || log "status $rc; the exit ledger is not available, the next start follows as without it"
+	delay=2
+	if [ "$rc" != 0 ] && [ "${n:-0}" -ge $LIMIT ] && ! on_trial; then
+		delay=10
+		[ "$n" -gt $LIMIT ] && delay=30
+		log "status $rc, abnormal exit $n since the last run of $STABLE_S s: the next start waits $delay s"
+	fi
+	# in the background: a TERM ends the wait at once
+	sleep $delay & sp=$!
+	wait $sp
+	sp=
+done

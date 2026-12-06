@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Narrow-first trigger refinement (fork, docs/fork/perf-plan.md item 3). `fastdraw::edge_smooth` smooths and scans up
-//! to half a screen on each side of the hardware trigger point for every frame, although the hardware usually put the
-//! edge within a sample or two of it. `edge_smooth_near` first searches `NEAR_COLS` screen columns around the point and
-//! keeps that answer only when it provably equals the wide one; otherwise it runs the wide search.
+//! The trigger refinement of a record around its hardware trigger point, on volts. `edge_smooth` smooths and scans up
+//! to half a screen on each side of the hardware trigger point, although the hardware usually put the edge within a
+//! sample or two of it. `edge_smooth_near` (fork, docs/fork/perf-plan.md item 3) first searches `NEAR_COLS` screen
+//! columns around the point and keeps that answer only when it provably equals the wide one; otherwise it runs the
+//! wide search. `codes::refine_lane` runs the same search on a lane of codes, decoding only what it searches.
 //!
-//! Why the near answer is the wide one when it is accepted: `oos_dsp::edges::trigger_edges` keeps one armed flag per
+//! Why the near answer is the wide one when it is accepted: `edges::trigger_edges` keeps one armed flag per
 //! direction. A sample below level - h arms the rising comparator and disarms the falling one (it is below the level);
 //! a sample above level + h does the reverse. So both flags after such an out-of-band sample are the same whatever came
 //! before, and after the first out-of-band sample in the near window both windows see the same states and the same
@@ -15,44 +16,143 @@
 //! after `pre` + d, so that the firing samples of those edges lie inside the near window. The times can differ in the
 //! last bits (the running sum starts at another sample, the window offset is added in another order), far below 1e-6
 //! sample.
+//!
+//! A search whose span lies within the near window (the AC and LF-reject trigger coupling, `drawpipe::refine_edge` of
+//! oos-ui) is answered from the window alone, in the arithmetic of the wide search.
 
-use crate::fastdraw::{edge_smooth, smoothed, EdgeSeek};
-use oos_dsp::edges::Edge;
+use crate::edges::{trigger_edges, Edge};
+
+/// The edge `edge_smooth` (and `edge_near_window`) looks for: the trigger `level` with hysteresis `hyst`, the direction
+/// (`rising`, or `either`), +-`span` samples around the point, smoothed over `l` samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeSeek {
+    pub level: f32,
+    pub hyst: f32,
+    pub rising: bool,
+    pub either: bool,
+    pub span: usize,
+    pub l: usize,
+}
+
+impl EdgeSeek {
+    /// The fields in the order `edge_smooth` took them as arguments.
+    pub const fn new(level: f32, hyst: f32, rising: bool, either: bool, span: usize, l: usize) -> Self {
+        EdgeSeek { level, hyst, rising, either, span, l }
+    }
+}
+
+/// Where the edge of the set direction is, seen at the resolution of the screen: `v` around `pre` (+-`span` samples)
+/// smoothed by a centred moving average of `l` samples (one screen column), then the hardware's comparators with
+/// hysteresis `hyst` (`trigger_edges`: a rising edge arms below level - `hyst` and fires at the level), the edge of the
+/// set direction nearest to `pre`. Noise larger than the band (a slow sine at a high rate) cannot make an edge of the
+/// other direction look right, which a test on single samples cannot rule out. Only edges at times `fits` accepts
+/// count. Returns the edge and the nearest edge of either direction (for the statistics).
+pub fn edge_smooth(v: &[f32], pre: usize, seek: EdgeSeek, fits: impl Fn(f64) -> bool) -> (Option<f64>, Option<Edge>) {
+    edge_smooth_in(v, 0, v.len(), pre, seek, fits)
+}
+
+/// `edge_smooth` on `v` = samples `base..` of a frame of `len` samples, `pre` +-(`span` + `l`) among them: the same
+/// answer in the same arithmetic (`smoothed` works on the frame's indices).
+pub(crate) fn edge_smooth_in(
+    v: &[f32],
+    base: usize,
+    len: usize,
+    pre: usize,
+    seek: EdgeSeek,
+    fits: impl Fn(f64) -> bool,
+) -> (Option<f64>, Option<Edge>) {
+    let EdgeSeek { level, hyst, rising, either, span, l } = seek;
+    let l = l.max(1);
+    let Some((a, s)) = smoothed(v, base, len, pre, span, l, level) else {
+        return (None, None);
+    };
+    let edges = trigger_edges(&s, level, hyst);
+    let d = |e: &Edge| (a as f64 + e.t - pre as f64).abs();
+    let near = |ok: &dyn Fn(&Edge) -> bool| {
+        edges.iter().filter(|e| ok(e) && fits(a as f64 + e.t)).min_by(|p, q| d(p).total_cmp(&d(q))).copied()
+    };
+    let want = near(&|e| either || e.rising == rising).map(|e| a as f64 + e.t);
+    (want, near(&|_| true).map(|e| Edge { t: a as f64 + e.t, ..e }))
+}
+
+/// Centred means of `l` >= 1 samples at `pre` +-`span`; `v` = samples `base..` of `len`. First index, means (or NaN).
+fn smoothed(
+    v: &[f32],
+    base: usize,
+    len: usize,
+    pre: usize,
+    span: usize,
+    l: usize,
+    level: f32,
+) -> Option<(usize, Vec<f32>)> {
+    let a = pre.saturating_sub(span + l);
+    let b = (pre + span + l).min(len);
+    if b <= a + 2 * l {
+        return None;
+    }
+    // running sum over the window; NaN samples count as the level (none in hardware frames)
+    let x = |i: usize| {
+        let y = v[i - base];
+        if y.is_finite() {
+            y as f64
+        } else {
+            level as f64
+        }
+    };
+    let mut s = Vec::with_capacity(b - a);
+    let mut sum = 0.0;
+    let half = l / 2;
+    for i in a..(a + l).min(b) {
+        sum += x(i);
+    }
+    // s[j] = mean of v[a + j - half .. a + j - half + l], defined from j = half
+    for j in 0..(b - a) {
+        let lo = a + j;
+        if j >= half && lo + l - half <= b {
+            s.push((sum / l as f64) as f32);
+            if lo + l - half < b {
+                sum += x(lo + l - half) - x(lo - half);
+            }
+        } else {
+            s.push(f32::NAN);
+        }
+    }
+    Some((a, s))
+}
 
 /// Half width of the near search in screen columns (plus `NEAR_PAD` samples).
 pub const NEAR_COLS: usize = 16;
 pub const NEAR_PAD: usize = 64;
 
-/// `fastdraw::edge_smooth` with the same arguments and the same result, searched near `pre` first.
-#[allow(clippy::too_many_arguments)] // the arguments of `fastdraw::edge_smooth`, so either can stand for the other
+/// `edge_smooth` with the same arguments and the same result, searched near `pre` first.
 pub fn edge_smooth_near(
     v: &[f32],
     pre: usize,
-    level: f32,
-    hyst: f32,
-    rising: bool,
-    either: bool,
-    span: usize,
-    l: usize,
+    seek: EdgeSeek,
     fits: impl Fn(f64) -> bool,
 ) -> (Option<f64>, Option<Edge>) {
-    let seek = EdgeSeek::new(level, hyst, rising, either, span, l);
     if let Some(r) = edge_near_window(v, 0, v.len(), pre, seek, &fits) {
         return r;
     }
     edge_smooth(v, pre, seek, fits)
 }
 
+/// Half width of the near search in samples with a smoothing of `l` samples (a screen column).
+pub fn near_span(l: usize) -> usize {
+    NEAR_COLS * l.max(1) + NEAR_PAD
+}
+
 /// Samples `edge_near_window` needs of a frame of `len` samples: `near_window(pre, len, l)` = start..end.
 pub fn near_window(pre: usize, len: usize, l: usize) -> (usize, usize) {
     let l = l.max(1);
-    let near = NEAR_COLS * l + NEAR_PAD;
+    let near = near_span(l);
     (pre.saturating_sub(near + l), (pre + near + l).min(len))
 }
 
 /// The near search of `edge_smooth_near` alone, on a window of the samples: `v` holds samples `base..` of a frame of
 /// `len` samples and covers `near_window`. Some where `edge_smooth_near` answers from the near search (the same
-/// answer, the same arithmetic), None where it runs the wide search (then call it on all samples).
+/// answer, the same arithmetic), None where it runs the wide search (then call it on all samples). A `span` within the
+/// near window is always answered: by `edge_smooth_in` on the window.
 pub fn edge_near_window(
     v: &[f32],
     base: usize,
@@ -63,12 +163,12 @@ pub fn edge_near_window(
 ) -> Option<(Option<f64>, Option<Edge>)> {
     let EdgeSeek { level, hyst, rising, either, span, l } = seek;
     let l = l.max(1);
-    let near = NEAR_COLS * l + NEAR_PAD;
+    let near = near_span(l);
     if near >= span {
-        return None;
+        return Some(edge_smooth_in(v, base, len, pre, seek, fits));
     }
     let (a, s) = smoothed(v, base, len, pre, near, l, level)?;
-    let edges = oos_dsp::edges::trigger_edges(&s, level, hyst);
+    let edges = trigger_edges(&s, level, hyst);
     let d = |e: &Edge| (a as f64 + e.t - pre as f64).abs();
     let near = |ok: &dyn Fn(&Edge) -> bool| {
         edges.iter().filter(|e| ok(e) && fits(a as f64 + e.t)).min_by(|p, q| d(p).total_cmp(&d(q))).copied()
@@ -90,7 +190,7 @@ pub fn edge_near_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oos_dsp::sim;
+    use crate::sim;
 
     /// Frames of the guard corpus: name, samples.
     fn corpus() -> Vec<(String, Vec<f32>)> {
@@ -162,7 +262,7 @@ mod tests {
         let (mut cases, mut hits) = (0, 0);
         for (name, v) in corpus() {
             // anywhere, and where the hardware puts it: on or next to an edge
-            let at_edges = oos_dsp::edges::trigger_edges(&v, 0.0, 0.1)
+            let at_edges = trigger_edges(&v, 0.0, 0.1)
                 .into_iter()
                 .map(|e| e.t as usize)
                 .filter(|&t| t > 300 && t < v.len() - 300)
@@ -181,7 +281,12 @@ mod tests {
                                 let fits_some = |t: f64| t >= lo;
                                 let w =
                                     edge_smooth(&v, pre, EdgeSeek::new(level, hyst, rising, either, span, l), fits_all);
-                                let n = edge_smooth_near(&v, pre, level, hyst, rising, either, span, l, fits_all);
+                                let n = edge_smooth_near(
+                                    &v,
+                                    pre,
+                                    EdgeSeek::new(level, hyst, rising, either, span, l),
+                                    fits_all,
+                                );
                                 assert!(
                                     same(w, n),
                                     "{} pre {} l {} hyst {} level {} {:?}/{}: wide {:?} near {:?}",
@@ -201,7 +306,12 @@ mod tests {
                                     EdgeSeek::new(level, hyst, rising, either, span, l),
                                     fits_some,
                                 );
-                                let n = edge_smooth_near(&v, pre, level, hyst, rising, either, span, l, fits_some);
+                                let n = edge_smooth_near(
+                                    &v,
+                                    pre,
+                                    EdgeSeek::new(level, hyst, rising, either, span, l),
+                                    fits_some,
+                                );
                                 assert!(same(w, n), "{} (fits) pre {} l {}: wide {:?} near {:?}", name, pre, l, w, n);
                                 cases += 2;
                                 hits += edge_near_window(
@@ -269,8 +379,42 @@ mod tests {
             assert!(
                 edge_near_window(&v, 0, v.len(), pre, EdgeSeek::new(0.0, 0.3, true, true, 4000, 1), |_| true).is_none()
             );
-            assert!(same(wide, edge_smooth_near(&v, pre, 0.0, 0.3, true, true, 4000, 1, |_| true)));
+            assert!(same(wide, edge_smooth_near(&v, pre, EdgeSeek::new(0.0, 0.3, true, true, 4000, 1), |_| true)));
         }
+    }
+
+    // Break it catches (the AC and LF-reject trigger path): a search within the near window answered other than the
+    // wide search on the whole frame (in any bit), or not from the window the codes path decodes
+    #[test]
+    fn a_span_within_the_near_window_is_answered_from_the_window() {
+        let (mut cases, mut found) = (0, 0);
+        for (name, v) in corpus() {
+            for pre in (300..v.len() - 300).step_by(1733) {
+                for l in [1, 4, 16, 62] {
+                    let (a, b) = near_window(pre, v.len(), l);
+                    for (span, level) in [(near_span(l), 0.0f32), (near_span(l) / 3, 0.3), (near_span(l), -0.97)] {
+                        for (rising, either) in [(true, false), (false, false), (true, true)] {
+                            let seek = EdgeSeek::new(level, 0.06, rising, either, span, l);
+                            let wide = edge_smooth(&v, pre, seek, |_| true);
+                            let near = edge_near_window(&v[a..b], a, v.len(), pre, seek, |_| true);
+                            assert!(
+                                near == Some(wide),
+                                "{} pre {} l {} span {}: {:?} {:?}",
+                                name,
+                                pre,
+                                l,
+                                span,
+                                wide,
+                                near
+                            );
+                            found += wide.0.is_some() as usize;
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 3000 && found * 10 > cases, "{} cases, {} edges", cases, found);
     }
 
     /// Reference timing (run with --ignored --nocapture): near-first vs the wide search at 12.5 k and 100 k points with
@@ -297,9 +441,14 @@ mod tests {
             let wide = t0.elapsed();
             let t0 = std::time::Instant::now();
             for _ in 0..reps {
-                acc -= edge_smooth_near(std::hint::black_box(&v), pre, 0.0, 0.06, true, false, span, l, |_| true)
-                    .0
-                    .unwrap_or(0.0);
+                acc -= edge_smooth_near(
+                    std::hint::black_box(&v),
+                    pre,
+                    EdgeSeek::new(0.0, 0.06, true, false, span, l),
+                    |_| true,
+                )
+                .0
+                .unwrap_or(0.0);
             }
             let near = t0.elapsed();
             let r = near.as_secs_f64() / wide.as_secs_f64();

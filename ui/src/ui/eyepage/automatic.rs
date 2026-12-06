@@ -48,9 +48,9 @@ struct Job {
     context: Key,
     captures: Vec<CaptureTag>,
     source_name: String,
-    data: WaveSamp,
-    clock: Option<WaveSamp>,
-    rail: Option<WaveSamp>,
+    data: EyeWave<EyeSamples<'static>>,
+    clock: Option<EyeWave<EyeSamples<'static>>>,
+    rail: Option<EyeWave<EyeSamples<'static>>>,
     requested_rate: Option<f64>,
     settings: FactSettings,
 }
@@ -145,7 +145,7 @@ fn show_quality(page: &mut Page, summary: &Summary) {
     }
 }
 
-fn compute(mut job: Job) -> Result<Computed, String> {
+fn compute(job: Job) -> Result<Computed, String> {
     #[cfg(test)]
     let profile_start = std::time::Instant::now();
     macro_rules! checkpoint {
@@ -156,15 +156,15 @@ fn compute(mut job: Job) -> Result<Computed, String> {
             }
         }};
     }
-    checkpoint!(format!("start points={} raster={}x{}", job.data.v.len(), DENSITY_WIDTH, DENSITY_HEIGHT));
+    checkpoint!(format!("start points={} raster={}x{}", job.data.v.as_ref().len(), DENSITY_WIDTH, DENSITY_HEIGHT));
     let (dt, t0, n) = if let Some(clock) = &job.clock {
         eye_common_grid(&job.data, clock).ok_or("Eye data and clock have no overlapping sample interval")?
     } else {
-        (job.data.dt, job.data.t0, job.data.v.len())
+        (job.data.dt, job.data.t0, job.data.v.as_ref().len())
     };
-    let data = eye_on_grid(job.data, t0, dt, n);
-    let clock_wave = job.clock.take().map(|clock| eye_on_grid(clock, t0, dt, n));
-    let rail_wave = job.rail.take().map(|rail| eye_on_grid(rail, t0, dt, n));
+    let data = eye_on_grid(job.data.view(), t0, dt, n);
+    let clock_wave = job.clock.as_ref().map(|clock| eye_on_grid(clock.view(), t0, dt, n));
+    let rail_wave = job.rail.as_ref().map(|rail| eye_on_grid(rail.view(), t0, dt, n));
     checkpoint!("aligned");
     let recovery_wave = clock_wave.as_deref().unwrap_or(&data);
     let (summary, clock) = infer(recovery_wave, dt, job.requested_rate, clock_wave.is_some())?;
@@ -236,8 +236,8 @@ fn compute(mut job: Job) -> Result<Computed, String> {
         &mut page,
         job.settings,
         FactInput { clk: &clock, tie: &tie, trend: &trend, j: &jitter, meas: &meas, wave: &data, dt, means: &means },
-        rail_wave.as_ref().map(|wave| (wave.as_slice(), dt)),
-        clock_wave.as_ref().map(|wave| (data.as_slice(), wave.as_slice(), dt)),
+        rail_wave.as_ref().map(|wave| (wave.as_ref(), dt)),
+        clock_wave.as_ref().map(|wave| (data.as_ref(), wave.as_ref(), dt)),
     );
     page.measured.extend(measured);
     page.model.extend(model);
@@ -504,10 +504,10 @@ impl Ui {
                 self.auto_eye_waiting(&context, &captures);
                 return true;
             }
-            let Some(data) = self.eye_samples(rec, self.m.eye_src) else { return true };
+            let Some(data) = self.eye_snapshot(rec, self.m.eye_src) else { return true };
             let Some(requested) = requested(self, data.dt) else { return true };
-            let clock = self.m.eye_b.and_then(|id| self.eye_samples(rec, id));
-            let rail = self.m.eye_rail.and_then(|id| self.eye_samples(rec, id));
+            let clock = self.m.eye_b.and_then(|id| self.eye_snapshot(rec, id));
+            let rail = self.m.eye_rail.and_then(|id| self.eye_snapshot(rec, id));
             let job = Job {
                 key,
                 context: context.clone(),
@@ -527,7 +527,7 @@ impl Ui {
         }
         let Some(wave) = self.eye_samples(rec, self.m.eye_b.unwrap_or(self.m.eye_src)) else { return true };
         let Some(requested) = requested(self, wave.dt) else { return true };
-        match infer(&wave.v, wave.dt, requested, self.m.eye_b.is_some()) {
+        match infer(wave.v.as_ref(), wave.dt, requested, self.m.eye_b.is_some()) {
             Ok((mut summary, _)) => {
                 if self.m.eye_from_record {
                     // Noise changes the fitted mean slightly between captures;
@@ -622,8 +622,10 @@ mod performance_and_timing_tests {
         assert!(ui.auto_eye_large());
         ui.eye_make();
         let job = requests.try_recv().unwrap();
-        assert_eq!(job.data.v.len(), 300_000, "the full accepted record enters the worker");
-        let snapshot_sample = job.data.v[0];
+        assert_eq!(job.data.v.as_ref().len(), 300_000, "the full accepted record enters the worker");
+        let EyeSamples::Reference(owner) = &job.data.v else { panic!("expected reference owner") };
+        assert!(Arc::ptr_eq(owner, &ui.refs[0].as_ref().unwrap().v));
+        let snapshot_sample = job.data.v.as_ref()[0];
         for revision in 2..40 {
             ui.replay.sim_revision = revision;
             std::sync::Arc::make_mut(&mut ui.refs[0].as_mut().unwrap().v)[0] =
@@ -633,7 +635,11 @@ mod performance_and_timing_tests {
             assert!(ui.azr.eye_auto.summary.is_none(), "no synchronous full-record infer/fold ran on the UI path");
             assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
         }
-        assert_eq!(job.data.v[0], snapshot_sample, "fresh captures cannot mutate the accepted worker snapshot");
+        assert_eq!(
+            job.data.v.as_ref()[0],
+            snapshot_sample,
+            "fresh captures cannot mutate the accepted worker snapshot"
+        );
         results.send(job.finish()).unwrap();
         ui.eye_auto_poll();
         assert_eq!(
@@ -741,7 +747,7 @@ mod performance_and_timing_tests {
             seq: 17,
             dt: 5e-12,
             pre: NATIVE_POINTS / 2,
-            ch: [values, Vec::new(), Vec::new(), Vec::new()],
+            ch: [values, vec![0.25; NATIVE_POINTS], Vec::new(), Vec::new()],
             ..Default::default()
         });
         let origin = -2.5e-6;
@@ -769,13 +775,21 @@ mod performance_and_timing_tests {
         ui.select_workspace_source(WaveId::Ch(0));
         ui.m.eye_src = WaveId::Ch(0);
         let sampled = ui.eye_samples(ui.last[0].as_ref().unwrap(), WaveId::Ch(0)).unwrap();
-        assert_eq!((sampled.v.len(), sampled.dt), (NATIVE_POINTS, 5e-12));
+        assert_eq!((sampled.v.as_ref().len(), sampled.dt), (NATIVE_POINTS, 5e-12));
         assert!((sampled.t0 - (origin - 2e-12)).abs() < 1e-21);
+        assert_eq!(sampled.v.as_ref().as_ptr(), frame.ch[0].as_ptr());
+        let sampled_t0 = sampled.t0;
         let (worker, requests, results) = Worker::manual();
         ui.azr.eye_auto.worker = Some(worker);
         ui.eye_make();
         let job = requests.try_recv().unwrap();
-        assert_eq!((job.data.v.len(), job.data.dt), (NATIVE_POINTS, 5e-12));
+        assert_eq!((job.data.v.as_ref().len(), job.data.dt), (NATIVE_POINTS, 5e-12));
+        let EyeSamples::Native { frame: owner, channel } = &job.data.v else { panic!("expected native owner") };
+        assert!(Arc::ptr_eq(owner, &frame));
+        assert_eq!(*channel, 0);
+        assert_eq!(owner.ch[1].len(), NATIVE_POINTS, "the owner also retains unselected channels");
+        assert_eq!(job.data.v.as_ref(), frame.ch[0]);
+        assert_eq!(job.data.t0, sampled_t0);
         let key = ui.auto_eye_key();
         for pan in 0..20 {
             let screen = ui.last[0].as_mut().unwrap();
@@ -791,6 +805,10 @@ mod performance_and_timing_tests {
             assert_eq!(ui.azr.eye_auto.submitted, 1);
             assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
         }
+        let screen = ui.last[0].as_mut().unwrap();
+        let latest = Arc::make_mut(&mut screen.raw.as_mut().unwrap().frame);
+        latest.ch[0][0] = -0.75;
+        assert_eq!(job.data.v.as_ref()[0], -1.0, "replacing the native frame leaves the job immutable");
         ui.m.ch[0].bw = BW_20M;
         ui.step(0.01);
         results.send(job.finish()).unwrap();
@@ -798,6 +816,7 @@ mod performance_and_timing_tests {
         assert_eq!(ui.azr.eye_auto.applied_results, 0, "changed CH conditioning rejects the older native job");
         let current = requests.try_recv().unwrap();
         assert_eq!(ui.azr.eye_auto.submitted, 2);
+        assert_eq!(current.data.v.as_ref()[0], -0.75);
         results.send(current.finish()).unwrap();
         ui.eye_auto_poll();
         assert_eq!(ui.azr.page.edges, expected_edges as u64);
@@ -940,6 +959,78 @@ mod performance_and_timing_tests {
     }
 
     #[test]
+    fn large_job_preserves_processed_data_and_independently_timed_companions() {
+        let (mut ui, requests, _) = controlled(1);
+        let mut rec = Ui::blank_record();
+        rec.dt = 2e-12;
+        rec.t0 = -20e-12;
+        rec.ch[0] = (0..150_100).map(|i| (i % 5) as f32).collect();
+        ui.last[0] = Some(rec.clone());
+        ui.m.ch[0].on = true;
+        ui.m.deskew_ch[0] = 3e-12;
+        ui.m.view = AView::Eye;
+        ui.m.eye_src = WaveId::Ch(0);
+        ui.m.eye_b = Some(WaveId::Ref(0));
+        ui.m.eye_rail = Some(WaveId::Ref(2));
+        ui.m.deskew_ref[0] = 2e-12;
+        ui.m.deskew_ref[2] = 5e-12;
+        ui.refs[2] = Some(reference(vec![0.1, 0.2, f32::NAN, 0.3], 3e-12, 4e-12));
+        ui.eye_update(&rec);
+        let job = requests.try_recv().expect("the long clock sends all inputs to the worker");
+        let EyeSamples::Processed(values) = &job.data.v else { panic!("expected owned processed samples") };
+        assert_eq!(values, &rec.ch[0]);
+        assert_ne!(values.as_ptr(), rec.ch[0].as_ptr());
+        let clock = job.clock.as_ref().unwrap();
+        let rail = job.rail.as_ref().unwrap();
+        for (wave, slot) in [(clock, 0), (rail, 2)] {
+            let EyeSamples::Reference(owner) = &wave.v else { panic!("expected reference owner") };
+            assert!(Arc::ptr_eq(owner, &ui.refs[slot].as_ref().unwrap().v));
+        }
+        let source = ui.eye_samples(&rec, ui.m.eye_src).unwrap();
+        let clock_input = ui.eye_samples(&rec, ui.m.eye_b.unwrap()).unwrap();
+        let (data, old_clock, dt, t0) = Ui::eye_pair(&source, &clock_input).unwrap();
+        let n = data.len();
+        assert_eq!(eye_common_grid(&job.data, clock), Some((dt, t0, n)));
+        assert_eq!(eye_on_grid(job.data.view(), t0, dt, n).as_ref(), data.as_ref());
+        let aligned_clock = eye_on_grid(clock.view(), t0, dt, n);
+        assert_eq!(aligned_clock.as_ref(), old_clock.as_ref());
+        assert_eq!(old_clock.as_ptr(), ui.refs[0].as_ref().unwrap().v.as_ptr());
+        assert_eq!(aligned_clock.as_ptr(), clock.v.as_ref().as_ptr(), "a matching grid borrows the clock");
+        let old_rail = ui.eye_samples(&rec, ui.m.eye_rail.unwrap()).unwrap();
+        let old_rail = eye_on_grid(old_rail.view(), t0, dt, n);
+        let aligned_rail = eye_on_grid(rail.view(), t0, dt, n);
+        assert!(aligned_rail.iter().any(|v| v.is_finite()) && aligned_rail[n - 1].is_nan());
+        assert!(aligned_rail.iter().zip(old_rail.iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn synchronous_eye_borrows_reference_and_processed_inputs() {
+        let (mut ui, requests, _) = controlled(1);
+        let mut rec = Ui::blank_record();
+        rec.dt = 1e-12;
+        rec.ch[0] = (0..4000).map(|i| if i / 50 % 2 == 0 { -1.0 } else { 1.0 }).collect();
+        ui.refs[0] = Some(reference(rec.ch[0].clone(), rec.dt, rec.t0));
+        ui.m.ch[0].on = true;
+        ui.m.view = AView::Eye;
+        ui.m.eye_src = WaveId::Ref(0);
+        ui.m.eye_b = Some(WaveId::Ch(0));
+        ui.last[0] = Some(rec.clone());
+        let source = ui.eye_samples(&rec, WaveId::Ref(0)).unwrap();
+        let clock = ui.eye_samples(&rec, WaveId::Ch(0)).unwrap();
+        let (data, clock, _, _) = Ui::eye_pair(&source, &clock).unwrap();
+        assert_eq!(data.as_ptr(), ui.refs[0].as_ref().unwrap().v.as_ptr());
+        assert_eq!(clock.as_ptr(), rec.ch[0].as_ptr());
+        assert_eq!(data.as_ref(), clock.as_ref());
+        ui.azr.eye_auto.enabled = true;
+        ui.m.eye_from_record = true;
+        ui.eye_update(&rec);
+        assert!(ui.azr.eye_auto.summary.is_some());
+        assert!(ui.azr.eye_res.is_some());
+        assert!(requests.try_recv().is_err());
+        assert_eq!(ui.azr.eye_auto.submitted, 0);
+    }
+
+    #[test]
     fn companion_clock_and_rail_deskew_change_identity_and_align_only_the_physical_overlap() {
         let mut ui = crate::ui::testkit::demo_ui();
         ui.refs[0] = Some(reference((0..50).map(|v| v as f32).collect(), 1e-9, 10e-9));
@@ -955,17 +1046,20 @@ mod performance_and_timing_tests {
         ui.m.deskew_ref[2] = 5e-9;
         assert_ne!(ui.auto_eye_key(), clock_changed);
         let blank = Ui::blank_record();
-        let (data, clock, dt, t0) = ui.eye_pair(&blank, WaveId::Ref(0), WaveId::Ref(1)).unwrap();
+        let source = ui.eye_samples(&blank, WaveId::Ref(0)).unwrap();
+        let clock_input = ui.eye_samples(&blank, WaveId::Ref(1)).unwrap();
+        let (data, clock, dt, t0) = Ui::eye_pair(&source, &clock_input).unwrap();
         assert!((t0 - 11e-9).abs() < 1e-22 && (dt - 1e-9).abs() < 1e-22);
         assert_eq!(data.len(), 49);
         assert_eq!(clock.len(), 49);
         assert!((data[0] - 1.0).abs() < 1e-5 && (clock[0] - 100.0).abs() < 1e-5);
         assert!((data[48] - 49.0).abs() < 1e-5 && (clock[48] - 124.0).abs() < 1e-5);
         let rail = ui.eye_samples(&blank, WaveId::Ref(2)).unwrap();
-        let aligned = eye_on_grid(rail, t0, dt, data.len());
+        let aligned = eye_on_grid(rail.view(), t0, dt, data.len());
+        assert!(matches!(aligned, Cow::Owned(_)));
         assert!((aligned[0] - 6.0).abs() < 1e-5 && aligned[48].is_nan());
         assert_eq!(ui.refs[1].as_ref().unwrap().t0, 14e-9, "native metadata is immutable");
         ui.m.deskew_ref[1] = 1000e-9;
-        assert!(ui.eye_pair(&blank, WaveId::Ref(0), WaveId::Ref(1)).is_none());
+        assert!(Ui::eye_pair(&source, &ui.eye_samples(&blank, WaveId::Ref(1)).unwrap()).is_none());
     }
 }

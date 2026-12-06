@@ -3,15 +3,20 @@
 
 //! The stage clocks of the pipeline (ADR 0088, decisions 7 and 11): per stage the wall time, kept as a tail, so a
 //! stage that is fast on average but slow now and then shows in its 99th percentile. A stage is timed once per unit
-//! of work (a step of the screen), never per sample. The frame loop on the scope times its parts (`Device::frame` and
-//! `Device::show_finished_frame` in main.rs); the acquisition, the workers and the helper join with the later steps of
-//! the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them.
+//! of work (a step of the screen, a batch read), never per frame or sample. The frame loop on the scope times its parts
+//! (`Device::frame` and `Device::show_finished_frame` in main.rs), the acquisition thread each batch it reads and takes
+//! in (`Loop::batch_pass`), with the batch's payload (`Payload`), into one set of `Clocks`; the workers and the helper
+//! join with the later steps of the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them.
+//! Per step, what its picture shows (new, kept late, kept without a batch, blank) and the latency of the drawn
+//! batches: `Pictures`, read by `:SYSTem:PIPeline:PICTures?`.
 //!
-//! CPU time per stage is not taken yet: the kernel's run time in `/proc/thread-self/schedstat` moves only when the
-//! kernel accounts the thread (a tick or a switch), so a difference of two readings can hold time of an earlier stage.
-//! A valid per-thread clock comes in its own change.
+//! Next to the wall time each stage gets its CPU time: the thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`), read at
+//! the same marks. The kernel brings that clock up to date when it is read, so a difference of two readings holds only
+//! the time the thread ran between them; the run time in `/proc/thread-self/schedstat` moves only at a tick or a switch
+//! and would hand time of one stage to the next. A stage's marks are taken on one thread.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Buckets of a tail: four for each power of two of nanoseconds, so a percentile is known to within a quarter.
@@ -94,10 +99,17 @@ pub enum Stage {
     /// on the panel's vblank clock with the GPU: the helper's finished frame taken back and flipped to the panel and
     /// the monitor, between two steps
     Show,
+    /// on the acquisition thread, a batch read: from the call that arms the batch (or, armed ahead, waits for it) to
+    /// its bytes in the read buffer; the wait for the trigger and the ring's fill are in its wall time, the frames this
+    /// thread draws for the deposit workers meanwhile in its CPU time. Only reads that delivered a batch
+    Read,
+    /// on the acquisition thread, a batch's intake after its read: the LA and raw reads of its record, the units'
+    /// readings, arming ahead, decoding, and its frames handed to the deposit workers and queued to the screen
+    Intake,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 4] = [Stage::Step, Stage::Render, Stage::Present, Stage::Show];
+    pub const ALL: [Stage; 6] = [Stage::Step, Stage::Render, Stage::Present, Stage::Show, Stage::Read, Stage::Intake];
 
     /// The name in the remote answer.
     pub fn name(self) -> &'static str {
@@ -106,45 +118,237 @@ impl Stage {
             Stage::Render => "REND",
             Stage::Present => "PRES",
             Stage::Show => "SHOW",
+            Stage::Read => "READ",
+            Stage::Intake => "INTK",
         }
     }
 }
 
-static WALL: [Tail; Stage::ALL.len()] = [const { Tail::new() }; 4];
-
-/// The wall-time tail of stage `s` since the start.
-pub fn wall(s: Stage) -> &'static Tail {
-    &WALL[s as usize]
+/// One set of stage clocks: per stage the wall-time and CPU-time tails, and the payload of the batch reads. The
+/// program keeps one (`clocks`); a test gives the code it runs its own, so no test reads what another one adds.
+pub struct Clocks {
+    wall: [Tail; Stage::ALL.len()],
+    cpu: [Tail; Stage::ALL.len()],
+    payload: Payload,
 }
 
-/// A point in time, from which the next stage is timed (`lap`).
-pub struct Mark(Instant);
+impl Clocks {
+    pub const fn new() -> Clocks {
+        Clocks {
+            wall: [const { Tail::new() }; Stage::ALL.len()],
+            cpu: [const { Tail::new() }; Stage::ALL.len()],
+            payload: Payload::new(),
+        }
+    }
+
+    /// The wall-time tail of stage `s`.
+    pub fn wall(&self, s: Stage) -> &Tail {
+        &self.wall[s as usize]
+    }
+
+    /// The CPU-time tail of stage `s`: the time its thread ran.
+    pub fn cpu(&self, s: Stage) -> &Tail {
+        &self.cpu[s as usize]
+    }
+
+    /// The payload of the batch reads.
+    pub fn payload(&self) -> &Payload {
+        &self.payload
+    }
+
+    /// Per stage `<name>,<count>,<p50>,<p99>,<cpu p50>,<cpu p99>`, its wall and CPU time in seconds, the stages in the
+    /// order of `Stage::ALL` and separated by `;`, then the payload, `PAYL,<reads>,<frames>,<bytes>`.
+    pub fn answer(&self) -> String {
+        Stage::ALL
+            .iter()
+            .map(|&st| {
+                let (w, c) = (self.wall(st), self.cpu(st));
+                format!(
+                    "{},{},{},{},{},{}",
+                    st.name(),
+                    w.count(),
+                    secs(w, 0.5),
+                    secs(w, 0.99),
+                    secs(c, 0.5),
+                    secs(c, 0.99)
+                )
+            })
+            .chain([self.payload.answer()])
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+}
+
+impl Default for Clocks {
+    fn default() -> Clocks {
+        Clocks::new()
+    }
+}
+
+/// The program's stage clocks since the start: the frame loop's and the acquisition thread's.
+pub fn clocks() -> &'static Clocks {
+    static C: Clocks = Clocks::new();
+    &C
+}
+
+/// The CPU time this thread has run, in nanoseconds; None when the system has no such clock.
+fn thread_cpu_ns() -> Option<u64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid, writable timespec for the call, and the clock id is libc's constant (ADR 0086)
+    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    (r == 0).then(|| ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+}
+
+/// A point in time and in the thread's CPU time, from which the next stage is timed (`lap`) on the same thread.
+pub struct Mark(Instant, Option<u64>);
 
 impl Mark {
     pub fn now() -> Mark {
-        Mark(Instant::now())
+        Mark(Instant::now(), thread_cpu_ns())
     }
 
-    /// The stage that ran since this mark ends now: its time goes into its tail, and the mark moves on.
+    /// The stage that ran since this mark ends now: its wall and CPU time go into its tails of the program's clocks,
+    /// and the mark moves on.
     pub fn lap(&mut self, s: Stage) {
-        let next = Instant::now();
-        wall(s).add(next.duration_since(self.0).as_nanos() as u64);
-        self.0 = next;
+        self.lap_in(s, clocks());
+    }
+
+    /// `lap` into the clocks `c`.
+    pub fn lap_in(&mut self, s: Stage, c: &Clocks) {
+        let next = Mark::now();
+        c.wall(s).add(next.0.duration_since(self.0).as_nanos() as u64);
+        if let (Some(a), Some(b)) = (self.1, next.1) {
+            c.cpu(s).add(b.saturating_sub(a));
+        }
+        *self = next;
     }
 }
 
-/// The answer of `:SYSTem:PIPeline:STAGes?`: per stage `<name>,<count>,<p50>,<p99>` of its wall time in seconds, the
-/// stages separated by `;`. A percentile of a stage nothing timed yet is 9.9E37.
+/// The payload of the batch reads (ADR 0088 decision 7): reads that delivered a batch, their frames and their bytes,
+/// added once per read. Over an interval they give the read cadence (reads per second), the frames per read and the
+/// payload served (bytes per second and per read). The three move together under one lock, so an answer holds whole
+/// reads; the lock is taken once per batch read and once per answer.
+pub struct Payload(Mutex<[u64; 3]>);
+
+impl Payload {
+    pub const fn new() -> Payload {
+        Payload(Mutex::new([0; 3]))
+    }
+
+    /// One batch read of `frames` frames in `bytes` bytes.
+    pub fn add(&self, frames: u64, bytes: u64) {
+        let mut n = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        n[0] += 1;
+        n[1] += frames;
+        n[2] += bytes;
+    }
+
+    /// Reads, frames and bytes, of the same reads.
+    fn read(&self) -> [u64; 3] {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `PAYL,<reads>,<frames>,<bytes>`.
+    fn answer(&self) -> String {
+        let [reads, frames, bytes] = self.read();
+        format!("PAYL,{},{},{}", reads, frames, bytes)
+    }
+}
+
+impl Default for Payload {
+    fn default() -> Payload {
+        Payload::new()
+    }
+}
+
+/// The answer of `:SYSTem:PIPeline:STAGes?`: the program's clocks (`Clocks::answer`). A percentile of a stage nothing
+/// timed yet is 9.9E37.
 pub fn answer() -> String {
-    let s = |t: &Tail, q: f64| t.quantile(q).map_or("9.9E37".to_string(), |ns| format!("{:.3E}", ns as f64 * 1e-9));
-    Stage::ALL
-        .iter()
-        .map(|&st| {
-            let w = wall(st);
-            format!("{},{},{},{}", st.name(), w.count(), s(w, 0.5), s(w, 0.99))
-        })
-        .collect::<Vec<_>>()
-        .join(";")
+    clocks().answer()
+}
+
+/// Percentile `q` of tail `t` in seconds for a remote answer; 9.9E37 while the tail is empty.
+fn secs(t: &Tail, q: f64) -> String {
+    t.quantile(q).map_or("9.9E37".to_string(), |ns| format!("{:.3E}", ns as f64 * 1e-9))
+}
+
+/// What the picture of one step of the screen (`Ui::step`) shows (ADR 0088 decision 7). Every step is one of them;
+/// the two kinds of kept picture are disjoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picture {
+    /// at least one newly acquired frame was drawn into the picture (not one STOP reads again or one only folded into
+    /// the software Average)
+    New,
+    /// kept, late: no new frame drawn, while the deposit workers held a batch, fed before the step's merge, that they
+    /// had not drawn and handed on yet; or while newly acquired frames were only folded into the software Average and
+    /// wait for the next record to show
+    Late,
+    /// kept, no batch: no new frame and none waiting to be drawn; so is every step while stopped, and one whose
+    /// records the zone or protocol trigger refused
+    NoBatch,
+    /// blank: no new frame and no waveform to show: no channel and no logic analyser on, or no record held (the
+    /// start, after Clear)
+    Blank,
+    /// a step of a recording session (Offline waveforms, SIM, take-over): its player does not say whether it drew
+    Unknown,
+}
+
+impl Picture {
+    pub const ALL: [Picture; 5] = [Picture::New, Picture::Late, Picture::NoBatch, Picture::Blank, Picture::Unknown];
+
+    /// The picture of a step: `session` a recording session's; `fresh` a newly acquired frame drawn; `shows` a
+    /// waveform to show (a channel or the logic analyser on, and a record held); `late` the workers held a batch at
+    /// the merge.
+    pub fn of(session: bool, fresh: bool, shows: bool, late: bool) -> Picture {
+        match () {
+            _ if session => Picture::Unknown,
+            _ if fresh => Picture::New,
+            _ if !shows => Picture::Blank,
+            _ if late => Picture::Late,
+            _ => Picture::NoBatch,
+        }
+    }
+}
+
+/// The pictures of the steps by kind, and the latency of the frames the deposit workers drew: from the batch handed
+/// to them (right after it is counted acquired) to the step that merges it into the picture, for the oldest batch of
+/// each merge.
+pub struct Pictures {
+    n: [AtomicU64; Picture::ALL.len()],
+    latency: Tail,
+}
+
+impl Pictures {
+    pub const fn new() -> Pictures {
+        Pictures { n: [const { AtomicU64::new(0) }; Picture::ALL.len()], latency: Tail::new() }
+    }
+
+    /// One step's picture `p`, with the latency of its oldest merged batch in nanoseconds where it has one.
+    pub fn add(&self, p: Picture, latency_ns: Option<u64>) {
+        self.n[p as usize].fetch_add(1, Ordering::Relaxed);
+        if let Some(ns) = latency_ns {
+            self.latency.add(ns);
+        }
+    }
+
+    /// `<new>,<late>,<no batch>,<blank>,<unknown>,<latency count>,<latency p50>,<latency p99>`, times in seconds.
+    pub fn answer(&self) -> String {
+        let n: Vec<String> = self.n.iter().map(|c| c.load(Ordering::Relaxed).to_string()).collect();
+        let l = &self.latency;
+        format!("{},{},{},{}", n.join(","), l.count(), secs(l, 0.5), secs(l, 0.99))
+    }
+}
+
+impl Default for Pictures {
+    fn default() -> Pictures {
+        Pictures::new()
+    }
+}
+
+/// The pictures of the frame loop since the start (`:SYSTem:PIPeline:PICTures?`).
+pub fn pictures() -> &'static Pictures {
+    static P: Pictures = Pictures::new();
+    &P
 }
 
 #[cfg(test)]

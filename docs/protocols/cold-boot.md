@@ -33,6 +33,15 @@ the unit).
 | S4 | `spi2pll_lxm2582` | 46 LMX2582 words, R0 (FCAL) last, 50 ms apart; no read-back | `oos-hw pll-init`, verified on the unit |
 | S5 | register access | `/dev/xdma0_bypass`, 32 KiB mapped | |
 
+The default and UHS DHO board device trees request Gen1 (`max-link-speed = <1>`) and four lanes. Linux upstream
+[documents the RK3399 rating of 2.5 GT/s](https://github.com/torvalds/linux/commit/84d08ff902f1ec01177fef1a21a38934927f5aee).
+In the pinned OOS kernel, this property selects Gen1 in the Rockchip driver and skips its explicit 5.0 GT/s retrain
+after initial training. The driver still checks for a stable link in L0 before scanning the bus.
+
+**Verified on the unit:** in the maintainer's matched cold boots on one instrument, both PCIe ports negotiated
+2.5 GT/s x2 with the Gen1 candidate and 5.0 GT/s x2 with the Gen2 control. Acquisition advanced on the candidate
+with zero DMA timeouts. See the [link readings and acquisition comparison](fpga-boot.md#matched-pcie-cold-boots).
+
 ### 1.2 Order
 
 The steps of 1.3 run in one piece. Channel set-up, restored settings and the first RUN follow afterwards through the normal

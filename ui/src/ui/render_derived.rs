@@ -329,16 +329,28 @@ impl Ui {
         cv.text_in(&f.s, r, 1, &txt, col);
     }
 
+    /// The vertical scale of FFT `c`: (unit per division, the value on the centre line, the unit). dBV: +20 dBV on the
+    /// top line, moved by the offset (divisions); Vrms: 0 Vrms on the bottom line, moved the same way.
+    pub(super) fn fft_vertical(c: &MathCh) -> (f32, f32, &'static str) {
+        let step = c.scale_value() as f32;
+        if c.vrms {
+            (step, (VDIV * 0.5 + c.offset) * step, "Vrms")
+        } else {
+            (step, 20.0 + c.offset * step - VDIV * 0.5 * step, "dBV")
+        }
+    }
+
     pub(super) fn math_scale_text(&self) -> String {
         Self::math_scale_text_of(&self.m.math_ch(self.m.math_sel))
     }
 
     fn math_scale_text_of(c: &MathCh) -> String {
-        if c.op == MathOp::Fft {
-            format!("{} dB", FFT_DB[c.scale.min(FFT_DB.len() - 1)])
+        if c.scale_in_db() {
+            format!("{} dB", c.scale_value())
+        } else if c.op == MathOp::Fft {
+            si_short(c.scale_value(), "Vrms")
         } else {
-            let sc = math_scales();
-            si_short(sc[c.scale.min(sc.len() - 1)], c.op.unit())
+            si_short(c.scale_value(), c.op.unit())
         }
     }
 
@@ -372,7 +384,7 @@ impl Ui {
     pub(super) fn math_fit(&mut self, k: usize) {
         let mut c = self.m.math_ch(k);
         if c.op == MathOp::Fft {
-            (c.scale, c.offset) = (3, 0.0);
+            (c.scale, c.offset) = (crate::math::fft_start_scale(c.vrms, f64::from(self.math_source_vpd(k))), 0.0);
         } else {
             let w = self.math_wave_of(k);
             let (mn, mx) =
@@ -395,21 +407,18 @@ impl Ui {
 
     pub(super) fn draw_math(&self, cv: &mut Canvas) {
         // all traces first, then the labels on top of them
-        let on: Vec<usize> = (0..NMATH)
-            .filter(|&k| self.m.math_ch(k).op != MathOp::Off && self.math_win_of(k) == self.plot.cur_win)
-            .collect();
+        let on = self.maths_here();
         let labels: Vec<Option<String>> =
             on.iter().enumerate().map(|(row, &k)| self.draw_math_ch(cv, k, row as i32)).collect();
         let f = self.fonts();
         for (row, (label, &k)) in labels.iter().zip(&on).enumerate() {
             if let Some(label) = label {
-                // top right, under the status line, one row per math channel (the results panel goes below them)
-                let r = Rect::new(
-                    self.plot.area.x + self.plot.area.w - 12 - f.s.width(label) - 16,
-                    self.plot.area.y + 22 + 26 * row as i32,
-                    f.s.width(label) + 16,
-                    20,
-                );
+                // top right, under the status line, one row per math channel (the results panel goes below them); a
+                // selected FFT (its axes and gestures, `fft_axis`) has a white rim
+                let r = self.math_label_rect(row, label);
+                if self.workspace_fft() == Some(k) {
+                    cv.round(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), 6, ACCENT, 255);
+                }
                 cv.round(r, 4, rgb(0x1c, 0x16, 0x28), 230);
                 cv.text_in(&f.s, r, 1, label, MATH_COLORS[k % MATH_COLORS.len()]);
             }
@@ -430,7 +439,7 @@ impl Ui {
         let ppy = self.plot.area.h as f32 / VDIV;
         let cy = self.plot.area.y as f32 + self.plot.area.h as f32 / 2.0;
 
-        let label = if c.op == MathOp::Fft {
+        if c.op == MathOp::Fft {
             let Some(w) = self.math_record(k).ok().flatten() else {
                 cv.no_clip();
                 return None;
@@ -441,10 +450,9 @@ impl Ui {
                 cv.no_clip();
                 return None;
             }
-            let dbdiv = FFT_DB[c.scale.min(FFT_DB.len() - 1)];
-            // top of the grid = +20 dBV (moved by the offset), x: the band (0 .. fs/2 while the span is 0) over the
+            // the vertical scale of its unit (`fft_vertical`), x: the band (0 .. fs/2 while the span is 0) over the
             // full width
-            let top = 20.0 + c.offset * dbdiv;
+            let (step, centre, _) = Self::fft_vertical(&c);
             let n = db.len();
             let (lo, hi) = c.fft_band(df * (n - 1) as f64);
             let span = hi - lo;
@@ -473,7 +481,8 @@ impl Ui {
                     }
                 };
                 let (zoom, center) = self.zoom_vertical_transform(self.plot.area);
-                let d = VDIV * 0.5 - (top - v) / dbdiv;
+                let v = if c.vrms { 10f32.powf(v / 20.0) } else { v };
+                let d = (v - centre) / step;
                 let y = (cy - (d - center) * zoom * ppy).round() as i32;
                 let x = self.plot.area.x + px;
                 if let Some((x0, y0)) = prev {
@@ -481,16 +490,6 @@ impl Ui {
                 }
                 prev = Some((x, y));
             }
-            let centre = if c.span > 0.0 { format!("  centre {}", si_short(c.center, "Hz")) } else { String::new() };
-            format!(
-                "M{} FFT {} {}  {} dB/div  {}/div{}",
-                k + 1,
-                src_name(c.a),
-                c.win.name(),
-                dbdiv,
-                si_short(span / HDIV as f64, "Hz"),
-                centre
-            )
         } else {
             let result = self.math_record(k);
             let Some(rec) = result.as_ref().ok().and_then(|w| w.as_ref()) else {
@@ -535,11 +534,55 @@ impl Ui {
                 }
                 prev = Some((x, y));
             }
-            let name = if c.op == MathOp::Expr { self.m.math_expr[k].clone() } else { c.op.formula(c.a, c.b) };
-            format!("M{} = {}  {}/div", k + 1, name, Self::math_scale_text_of(&c))
-        };
+        }
         cv.no_clip();
-        Some(label)
+        self.math_label(k)
+    }
+
+    /// The label of math channel `k` at the top right, once it has a record: its source, window, scale and band for
+    /// an FFT, its formula and scale otherwise.
+    pub(super) fn math_label(&self, k: usize) -> Option<String> {
+        let c = self.m.math_ch(k);
+        let w = self.math_record(k).ok().flatten()?;
+        if c.op != MathOp::Fft {
+            let name = if c.op == MathOp::Expr { self.m.math_expr[k].clone() } else { c.op.formula(c.a, c.b) };
+            return Some(format!("M{} = {}  {}/div", k + 1, name, Self::math_scale_text_of(&c)));
+        }
+        let n = w.v.len();
+        if n == 0 {
+            return None;
+        }
+        let (lo, hi) = c.fft_band(w.dt * (n - 1) as f64);
+        let (step, _, unit) = Self::fft_vertical(&c);
+        let centre = if c.span > 0.0 { format!("  centre {}", si_short(c.center, "Hz")) } else { String::new() };
+        let per_div = if c.vrms { si_short(f64::from(step), unit) } else { format!("{step} dB") };
+        Some(format!(
+            "M{} FFT {} {}  {}/div  {}/div{}",
+            k + 1,
+            src_name(c.a),
+            c.win.name(),
+            per_div,
+            si_short((hi - lo) / HDIV as f64, "Hz"),
+            centre
+        ))
+    }
+
+    /// The math channels that are on in the window being drawn, in the order of their labels.
+    pub(super) fn maths_here(&self) -> Vec<usize> {
+        (0..NMATH)
+            .filter(|&k| self.m.math_ch(k).op != MathOp::Off && self.math_win_of(k) == self.plot.cur_win)
+            .collect()
+    }
+
+    /// The box of the label of the math channel in `row` (top right, under the status line, one row per channel).
+    pub(super) fn math_label_rect(&self, row: usize, label: &str) -> Rect {
+        let f = self.fonts();
+        Rect::new(
+            self.plot.area.x + self.plot.area.w - 12 - f.s.width(label) - 16,
+            self.plot.area.y + 22 + 26 * row as i32,
+            f.s.width(label) + 16,
+            20,
+        )
     }
 
     pub(super) fn y_of_volts(&self, c: usize, v: f32) -> i32 {

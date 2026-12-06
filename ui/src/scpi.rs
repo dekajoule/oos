@@ -298,8 +298,8 @@ impl Scpi {
         self.l.is_some()
     }
 
-    /// A row of the settings table (settings.rs) answers the query or takes the argument, which marks the model
-    /// changed; a value it does not take is refused with -224.
+    /// A row of the settings table (settings.rs) answers the query or takes the argument. A taken value marks settings
+    /// changed except for the grid style, which the renderer reads directly. An invalid value is refused with -224.
     fn setting_cmd(&mut self, ui: &mut Ui, row: &crate::settings::Setting, query: bool, arg: &str) -> Option<Vec<u8>> {
         if query {
             return Some(row.query(&ui.m, 0).into_bytes());
@@ -308,7 +308,9 @@ impl Scpi {
             self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
             return None;
         }
-        ui.mark_changed();
+        if row.key != "grid" {
+            ui.mark_changed();
+        }
         None
     }
 

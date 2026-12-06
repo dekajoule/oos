@@ -186,8 +186,10 @@ impl Ui {
         }
     }
 
-    /// Every step: takes a finished spectrum and shows it when it is still current.
+    /// Every step: takes a finished spectrum and shows it when it is still current; the rows of the peak list follow
+    /// the clock also without one.
     pub(in crate::ui) fn analysis_poll(&mut self) {
+        self.azr.peak_rows.tick(self.now, self.m.spec_sort != 0);
         match self.azr.bg.worker.as_mut().map(Worker::poll) {
             Some(Ok(done)) => self.spec_take(done),
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {

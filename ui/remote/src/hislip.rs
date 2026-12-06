@@ -497,11 +497,18 @@ impl<P: crate::Program> Server<P> {
                 self.conns[i].closing = true;
             }
             if closed {
-                if self.conns[i].peer.role == Role::Sync {
-                    let id = self.conns[i].peer.session;
-                    self.live.retain(|l| l.id != id);
+                let peer = self.conns.remove(i).peer;
+                if peer.role == Role::Sync {
+                    self.live.retain(|l| l.id != peer.session);
+                    for sibling in (0..self.conns.len()).rev() {
+                        let other = &self.conns[sibling].peer;
+                        if other.role == Role::Async && other.session == peer.session {
+                            self.conns.remove(sibling);
+                            // An earlier sibling shifts the next unpolled connection left.
+                            i -= usize::from(sibling < i);
+                        }
+                    }
                 }
-                self.conns.remove(i);
             } else {
                 i += 1;
             }
@@ -514,7 +521,7 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::io::{ErrorKind, Read};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// What the server sends for `out`, in order.
     fn sent(out: &Out) -> Vec<Vec<u8>> {
@@ -669,6 +676,245 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         t.join().unwrap();
+    }
+
+    fn loopback() -> (Server<crate::Line>, std::net::SocketAddr) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server = Server::closed();
+        server.l = Some(listener);
+        (server, addr)
+    }
+
+    fn connect(server: &mut Server<crate::Line>, addr: std::net::SocketAddr) -> TcpStream {
+        let client = TcpStream::connect(addr).unwrap();
+        let count = server.conns.len();
+        wait_for("server accepts loopback connection", |_| {
+            server.poll(&mut exec_idn);
+            (server.conns.len() > count).then_some(())
+        });
+        // Set the limits before the first request, including initialization and the short control replies.
+        let limits = oos_system::net::Limits { stall: Duration::MAX, total: Duration::MAX };
+        server.conns.last_mut().unwrap().out = oos_system::net::Outbox::with(limits);
+        client
+    }
+
+    const NO_PROGRESS: Duration = Duration::from_secs(10 * 60);
+
+    fn wait_for<T>(what: &str, step: impl FnMut(&mut bool) -> Option<T>) -> T {
+        wait_for_with_clock(what, step, Instant::now)
+    }
+
+    fn wait_for_with_clock<T>(
+        what: &str,
+        mut step: impl FnMut(&mut bool) -> Option<T>,
+        mut now: impl FnMut() -> Instant,
+    ) -> T {
+        let mut last_progress = now();
+        loop {
+            let mut progressed = false;
+            if let Some(result) = step(&mut progressed) {
+                return result;
+            }
+            // Give the step a chance to observe progress after the test was descheduled.
+            let now = now();
+            if progressed {
+                last_progress = now;
+            } else {
+                assert!(now - last_progress < NO_PROGRESS, "{what}: no progress for {NO_PROGRESS:?}");
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn receive(
+        read: impl FnOnce(&mut [u8]) -> std::io::Result<usize>,
+        bytes: &mut Vec<u8>,
+        progressed: &mut bool,
+    ) -> bool {
+        let mut chunk = [0; 8192];
+        match read(&mut chunk) {
+            Ok(0) => true,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                *progressed = true;
+                false
+            }
+            Err(e) if oos_system::net::later(&e) => false,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn partial_reply_refreshes_the_watchdog_until_it_stalls() {
+        let start = Instant::now();
+        let half = NO_PROGRESS / 2;
+        let mut times =
+            [start, start + half, start + NO_PROGRESS, start + NO_PROGRESS + half, start + 2 * NO_PROGRESS].into_iter();
+        let frame = encode(DATA_END, 0, 7, b"OOS,unit\n");
+        let mut arrivals = [Some(&frame[..1]), Some(&frame[1..2]), None, None].into_iter();
+        let mut bytes = Vec::new();
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_for_with_clock(
+                "partial reply",
+                |progressed| {
+                    let arrival = arrivals.next().expect("watchdog should have expired");
+                    assert!(!receive(
+                        |chunk| match arrival {
+                            Some(mut part) => part.read(chunk),
+                            None => Err(ErrorKind::WouldBlock.into()),
+                        },
+                        &mut bytes,
+                        progressed,
+                    ));
+                    assert!(take_message(&mut bytes).unwrap().is_none());
+                    None::<()>
+                },
+                || times.next().unwrap(),
+            );
+        }))
+        .unwrap_err();
+        assert_eq!(failure.downcast_ref::<String>(), Some(&format!("partial reply: no progress for {NO_PROGRESS:?}")));
+        assert_eq!(arrivals.len(), 0, "watchdog expired before the last byte had been idle for the full interval");
+        assert_eq!(bytes, frame[..2]);
+    }
+
+    fn exchange(
+        server: &mut Server<crate::Line>,
+        client: &mut TcpStream,
+        frame: Vec<u8>,
+        reply_type: u8,
+        what: &str,
+    ) -> Message {
+        client.write_all(&frame).unwrap();
+        let mut bytes = Vec::new();
+        let reply = wait_for(what, |progressed| {
+            server.poll(&mut exec_idn);
+            assert!(
+                !receive(|chunk| oos_system::net::read_now(client, chunk), &mut bytes, progressed),
+                "{what}: connection closed before its reply"
+            );
+            take_message(&mut bytes).unwrap()
+        });
+        assert_eq!(reply.typ, reply_type);
+        reply
+    }
+
+    fn initialize(server: &mut Server<crate::Line>, sync: &mut TcpStream) -> u16 {
+        let request = encode(INITIALIZE, 0, u32::from(VERSION) << 16, b"hislip0");
+        exchange(server, sync, request, INITIALIZE_RESPONSE, "sync initialization reply").param as u16
+    }
+
+    fn initialize_async(server: &mut Server<crate::Line>, asynchronous: &mut TcpStream, id: u16) {
+        let request = encode(ASYNC_INITIALIZE, 0, u32::from(id), b"");
+        exchange(server, asynchronous, request, ASYNC_INITIALIZE_RESPONSE, "async initialization reply");
+    }
+
+    #[test]
+    fn sync_close_reclaims_its_async_slot_after_the_reply_drains() {
+        let (mut h, addr) = loopback();
+        // Accept this async socket before the sync socket so removing it also moves the poll cursor.
+        let mut asynchronous = connect(&mut h, addr);
+        let mut other_sync = connect(&mut h, addr);
+        let other_id = initialize(&mut h, &mut other_sync);
+        let mut sync = connect(&mut h, addr);
+        let id = initialize(&mut h, &mut sync);
+        initialize_async(&mut h, &mut asynchronous, id);
+        let mut other_async = connect(&mut h, addr);
+        initialize_async(&mut h, &mut other_async, other_id);
+        assert_eq!(h.conns.len(), 4);
+
+        let mut payload = vec![b'x'; MAX_PAYLOAD];
+        payload.resize(2 * MAX_PAYLOAD, b'y');
+        let mut calls = 0;
+        let mut exec = |command: &str| {
+            assert_eq!(command, "*IDN?");
+            calls += 1;
+            payload.clone()
+        };
+        sync.write_all(&encode(DATA_END, 0, 7, b"*IDN?\n")).unwrap();
+        wait_for("sync reply is queued", |_| {
+            h.poll(&mut exec);
+            let conn = h
+                .conns
+                .iter()
+                .find(|c| c.peer.role == Role::Sync && c.peer.session == id)
+                .expect("sync connection closed before its reply was queued");
+            (!conn.out.is_empty()).then_some(())
+        });
+        sync.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut bytes = Vec::new();
+        let mut closing = false;
+        wait_for("sync reply drains and session is reclaimed", |progressed| {
+            h.poll(&mut exec);
+            let eof = receive(|chunk| oos_system::net::read_now(&sync, chunk), &mut bytes, progressed);
+            if h.live.iter().any(|l| l.id == id) {
+                assert!(!eof, "sync connection closed before the session was removed");
+                let sync_closing =
+                    h.conns.iter().any(|c| c.peer.role == Role::Sync && c.peer.session == id && c.closing);
+                *progressed |= sync_closing && !closing;
+                closing = sync_closing;
+                assert!(h.conns.iter().any(|c| c.peer.role == Role::Async && c.peer.session == id));
+                None
+            } else {
+                Some(())
+            }
+        });
+        assert_eq!(h.conns.len(), 2, "both connection slots must be reclaimed in the poll that removes the session");
+        assert!(h.conns.iter().all(|c| c.peer.session == other_id));
+        assert_eq!(h.live.len(), 1);
+        let mut async_bytes = Vec::new();
+        wait_for("paired async EOF", |progressed| {
+            receive(|chunk| oos_system::net::read_now(&asynchronous, chunk), &mut async_bytes, progressed).then_some(())
+        });
+        assert!(async_bytes.is_empty());
+
+        wait_for("sync EOF after the reply", |progressed| {
+            receive(|chunk| oos_system::net::read_now(&sync, chunk), &mut bytes, progressed).then_some(())
+        });
+        for part in payload.chunks(MAX_PAYLOAD) {
+            let frame =
+                take_message(&mut bytes).expect("valid reply header").expect("sync EOF before a complete DATA frame");
+            assert_eq!((frame.typ, frame.param, frame.data.len()), (DATA, 7, part.len()));
+            assert!(frame.data == part, "reply payload differs or arrived out of order");
+        }
+        let end = take_message(&mut bytes).expect("valid reply header").expect("sync EOF before DATA_END");
+        assert_eq!((end.typ, end.param, end.data.as_slice()), (DATA_END, 7, &b"\n"[..]));
+        assert!(bytes.is_empty());
+        assert_eq!(calls, 1);
+        exchange(
+            &mut h,
+            &mut other_async,
+            encode(ASYNC_STATUS_QUERY, 0, 0, b""),
+            ASYNC_STATUS_RESPONSE,
+            "other session async status reply",
+        );
+    }
+
+    #[test]
+    fn async_first_close_leaves_the_sync_session_usable() {
+        let (mut h, addr) = loopback();
+        let mut sync = connect(&mut h, addr);
+        let id = initialize(&mut h, &mut sync);
+        let mut asynchronous = connect(&mut h, addr);
+        initialize_async(&mut h, &mut asynchronous, id);
+        asynchronous.shutdown(std::net::Shutdown::Both).unwrap();
+        wait_for("async-first socket is reclaimed", |_| {
+            h.poll(&mut exec_idn);
+            (h.conns.len() == 1).then_some(())
+        });
+        assert_eq!(h.live.len(), 1);
+        assert_eq!(h.live[0].id, id);
+        let data = exchange(&mut h, &mut sync, encode(DATA_END, 0, 7, b"*IDN?\n"), DATA_END, "sync IDN reply");
+        assert_eq!((data.param, data.data.as_slice()), (7, &b"OOS,unit\n"[..]));
+        sync.shutdown(std::net::Shutdown::Write).unwrap();
+        wait_for("sync session is released after async-first close", |_| {
+            h.poll(&mut exec_idn);
+            h.live.is_empty().then_some(())
+        });
+        assert!(h.conns.is_empty());
     }
 
     fn read_one(c: &mut TcpStream, buf: &mut Vec<u8>) -> Message {

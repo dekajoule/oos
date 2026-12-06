@@ -14,10 +14,11 @@
 //! the page per record, `draw.rs` draws it, `automatic.rs` sets the eye up in one press. A new part goes into the file
 //! of its step.
 
-use super::magnetic::{missing_wave, WaveSamp};
+use super::magnetic::missing_wave;
 use super::*;
 use oos_dsp::eye::{self, Bathtub, EdgeMeans, Jitter, JitterFit};
 use page::{populate_eye_facts, FactInput, FactSettings};
+use std::{borrow::Cow, sync::Arc};
 
 pub(super) mod automatic;
 mod draw;
@@ -505,10 +506,39 @@ fn ref_fp(v: &[f32], dt: f64, t0: f64) -> u64 {
     h
 }
 
-/// Reference-only Eye alignment; ordinary analyser measurement gates are unchanged.
-fn eye_common_grid(a: &WaveSamp, b: &WaveSamp) -> Option<(f64, f64, usize)> {
-    if a.v.len() < 2
-        || b.v.len() < 2
+struct EyeWave<V> {
+    v: V,
+    dt: f64,
+    t0: f64,
+}
+
+enum EyeSamples<'a> {
+    Reference(Arc<Vec<f32>>),
+    Native { frame: Arc<crate::board::Frame>, channel: usize },
+    Processed(Cow<'a, [f32]>),
+}
+
+impl AsRef<[f32]> for EyeSamples<'_> {
+    fn as_ref(&self) -> &[f32] {
+        match self {
+            Self::Reference(v) => v,
+            Self::Native { frame, channel } => &frame.ch[*channel],
+            Self::Processed(v) => v,
+        }
+    }
+}
+
+impl EyeWave<EyeSamples<'_>> {
+    fn view(&self) -> EyeWave<Cow<'_, [f32]>> {
+        EyeWave { v: Cow::Borrowed(self.v.as_ref()), dt: self.dt, t0: self.t0 }
+    }
+}
+
+/// Data and strobe share the finest grid within their physical overlap.
+fn eye_common_grid<V: AsRef<[f32]>>(a: &EyeWave<V>, b: &EyeWave<V>) -> Option<(f64, f64, usize)> {
+    let (a_len, b_len) = (a.v.as_ref().len(), b.v.as_ref().len());
+    if a_len < 2
+        || b_len < 2
         || !a.dt.is_finite()
         || !b.dt.is_finite()
         || a.dt <= 0.0
@@ -518,42 +548,57 @@ fn eye_common_grid(a: &WaveSamp, b: &WaveSamp) -> Option<(f64, f64, usize)> {
     {
         return None;
     }
-    let grid = if a.dt <= b.dt { a } else { b };
+    let (grid, grid_len) = if a.dt <= b.dt { (a, a_len) } else { (b, b_len) };
     let start = a.t0.max(b.t0);
-    let stop = (a.t0 + (a.v.len() - 1) as f64 * a.dt).min(b.t0 + (b.v.len() - 1) as f64 * b.dt);
+    let stop = (a.t0 + (a_len - 1) as f64 * a.dt).min(b.t0 + (b_len - 1) as f64 * b.dt);
     let snap = |x: f64| if (x - x.round()).abs() <= 1e-7 { x.round() } else { x };
     let first = snap((start - grid.t0) / grid.dt).ceil().max(0.0);
-    let last = snap((stop - grid.t0) / grid.dt).floor().min((grid.v.len() - 1) as f64);
+    let last = snap((stop - grid.t0) / grid.dt).floor().min((grid_len - 1) as f64);
     if last < first + 1.0 {
         return None;
     }
     Some((grid.dt, grid.t0 + first * grid.dt, (last - first + 1.0) as usize))
 }
 
-fn eye_on_grid(mut source: WaveSamp, t0: f64, dt: f64, n: usize) -> Vec<f32> {
+fn eye_on_grid(source: EyeWave<Cow<'_, [f32]>>, t0: f64, dt: f64, n: usize) -> Cow<'_, [f32]> {
     if (source.dt - dt).abs() <= dt.abs() * 1e-9 && (source.t0 - t0).abs() <= dt.abs() * 1e-6 {
-        source.v.resize(n, f32::NAN);
-        return source.v;
+        return match source.v {
+            Cow::Borrowed(v) if n <= v.len() => Cow::Borrowed(&v[..n]),
+            Cow::Borrowed(v) => {
+                let mut padded = Vec::with_capacity(n);
+                padded.extend_from_slice(v);
+                padded.resize(n, f32::NAN);
+                Cow::Owned(padded)
+            }
+            Cow::Owned(mut v) => {
+                v.resize(n, f32::NAN);
+                Cow::Owned(v)
+            }
+        };
     }
-    (0..n)
-        .map(|k| {
-            let x = (t0 + k as f64 * dt - source.t0) / source.dt;
-            if x < 0.0 || x > source.v.len().saturating_sub(1) as f64 {
-                return f32::NAN;
-            }
-            let i = x as usize;
-            let a = source.v[i];
-            let b = source.v[(i + 1).min(source.v.len() - 1)];
-            let fraction = (x - i as f64) as f32;
-            if a.is_finite() && b.is_finite() {
-                a * (1.0 - fraction) + b * fraction
-            } else if a.is_finite() {
-                a
-            } else {
-                b
-            }
-        })
-        .collect()
+    let values = source.v.as_ref();
+    let last = values.len().saturating_sub(1);
+    Cow::Owned(
+        (0..n)
+            .map(|k| {
+                let x = (t0 + k as f64 * dt - source.t0) / source.dt;
+                if x < 0.0 || x > last as f64 {
+                    return f32::NAN;
+                }
+                let i = x as usize;
+                let a = values[i];
+                let b = values[(i + 1).min(last)];
+                let fraction = (x - i as f64) as f32;
+                if a.is_finite() && b.is_finite() {
+                    a * (1.0 - fraction) + b * fraction
+                } else if a.is_finite() {
+                    a
+                } else {
+                    b
+                }
+            })
+            .collect(),
+    )
 }
 
 /// The coloured hits into `r`. Same size is copied; a column that is mid-slide is scaled so the eye stays put. Both go

@@ -90,6 +90,8 @@ mod bus_candidate;
 mod capture_memory;
 mod capture_rate;
 mod features;
+mod fft_cursors;
+mod fft_touch;
 mod graphics;
 #[cfg(test)]
 mod interplay_tests;
@@ -619,6 +621,9 @@ enum Drag {
     ZoomBox,
     Offset(usize),
     RefOffset(usize),
+    /// the FFT of math channel k: its centre (horizontal) or its offset (vertical), `fft_touch.rs`
+    FftCentre(usize),
+    FftOffset(usize),
     Delay,
     Overview,
     ZoomLeft,
@@ -647,6 +652,8 @@ struct TouchState {
     start_delay: f32,
     start_level: f32,
     start_cur: f32,
+    /// the centre of the FFT a drag moves (Hz, `Drag::FftCentre`)
+    start_fft: f64,
     /// the waveform window the finger went down in
     win: usize,
 }

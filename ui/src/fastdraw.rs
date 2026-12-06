@@ -8,96 +8,8 @@
 //! trigger; the hardware already put the edge at `pre` to within a sample or two, so the crossing is only refined
 //! (sub-sample, by linear interpolation) near it.
 
-/// The edge `edge_smooth` (and `trignear::edge_near_window`) looks for: the trigger `level` with hysteresis `hyst`,
-/// the direction (`rising`, or `either`), +-`span` samples around the point, smoothed over `l` samples.
-#[derive(Clone, Copy)]
-pub struct EdgeSeek {
-    pub level: f32,
-    pub hyst: f32,
-    pub rising: bool,
-    pub either: bool,
-    pub span: usize,
-    pub l: usize,
-}
-
-impl EdgeSeek {
-    /// The fields in the order `edge_smooth` took them as arguments.
-    pub const fn new(level: f32, hyst: f32, rising: bool, either: bool, span: usize, l: usize) -> Self {
-        EdgeSeek { level, hyst, rising, either, span, l }
-    }
-}
-
-/// Where the edge of the set direction is, seen at the resolution of the screen: `v` around `pre` (+-`span` samples)
-/// smoothed by a centred moving average of `l` samples (one screen column), then the hardware's comparators with
-/// hysteresis `hyst` (`oos_dsp::edges::trigger_edges`: a rising edge arms below level - `hyst` and fires at the level),
-/// the edge of the set direction nearest to `pre`. Noise larger than the band
-/// (a slow sine at a high rate) cannot make an edge of the other direction look right, which a test on single samples
-/// cannot rule out. Only edges at times `fits` accepts count. Returns the edge and the nearest edge of either direction
-/// (for the statistics).
-pub fn edge_smooth(
-    v: &[f32],
-    pre: usize,
-    seek: EdgeSeek,
-    fits: impl Fn(f64) -> bool,
-) -> (Option<f64>, Option<oos_dsp::edges::Edge>) {
-    let EdgeSeek { level, hyst, rising, either, span, l } = seek;
-    let l = l.max(1);
-    let Some((a, s)) = smoothed(v, 0, v.len(), pre, span, l, level) else {
-        return (None, None);
-    };
-    let edges = oos_dsp::edges::trigger_edges(&s, level, hyst);
-    let d = |e: &oos_dsp::edges::Edge| (a as f64 + e.t - pre as f64).abs();
-    let near = |ok: &dyn Fn(&oos_dsp::edges::Edge) -> bool| {
-        edges.iter().filter(|e| ok(e) && fits(a as f64 + e.t)).min_by(|p, q| d(p).total_cmp(&d(q))).copied()
-    };
-    let want = near(&|e| either || e.rising == rising).map(|e| a as f64 + e.t);
-    (want, near(&|_| true).map(|e| oos_dsp::edges::Edge { t: a as f64 + e.t, ..e }))
-}
-
-/// Centred means of `l` >= 1 samples at `pre` +-`span`; `v` = samples `base..` of `len`. First index, means (or NaN).
-pub fn smoothed(
-    v: &[f32],
-    base: usize,
-    len: usize,
-    pre: usize,
-    span: usize,
-    l: usize,
-    level: f32,
-) -> Option<(usize, Vec<f32>)> {
-    let a = pre.saturating_sub(span + l);
-    let b = (pre + span + l).min(len);
-    if b <= a + 2 * l {
-        return None;
-    }
-    // running sum over the window; NaN samples count as the level (none in hardware frames)
-    let x = |i: usize| {
-        let y = v[i - base];
-        if y.is_finite() {
-            y as f64
-        } else {
-            level as f64
-        }
-    };
-    let mut s = Vec::with_capacity(b - a);
-    let mut sum = 0.0;
-    let half = l / 2;
-    for i in a..(a + l).min(b) {
-        sum += x(i);
-    }
-    // s[j] = mean of v[a + j - half .. a + j - half + l], defined from j = half
-    for j in 0..(b - a) {
-        let lo = a + j;
-        if j >= half && lo + l - half <= b {
-            s.push((sum / l as f64) as f32);
-            if lo + l - half < b {
-                sum += x(lo + l - half) - x(lo - half);
-            }
-        } else {
-            s.push(f32::NAN);
-        }
-    }
-    Some((a, s))
-}
+/// The trigger refinement on the volts of a dense frame (`oos_dsp::edges::near`).
+pub use oos_dsp::edges::near::{edge_smooth, EdgeSeek};
 
 /// Helper threads the fast path spreads a batch over, besides the frame loop itself: one per core of
 /// `helper_cores`; elsewhere all cores but two, at most four.
@@ -351,24 +263,24 @@ pub fn fold_t(map: &mut [u16], acc: &mut [u16], w: usize, h: usize, band_cols: u
     if r_lo >= r_end || band_cols == 0 {
         return;
     }
-    let mut run = vec![0u16; band_cols.min(w)];
     for (b, band) in acc.chunks_mut(band_cols * hp).enumerate() {
         let (c_lo, bw) = (b * band_cols, band.len() / hp);
-        let run = &mut run[..bw];
-        run.fill(0);
+        // Each packed band has hp whole rows. No span starts above r_lo, so its differences are the initial sums.
+        let (run, rest) = band[r_lo * bw..r_end * bw].split_at_mut(bw);
+        let mut following = rest.chunks_exact_mut(bw);
         for r in r_lo..r_end {
-            let mut o = 0u16;
-            for (v, x) in run.iter_mut().zip(band[r * bw..][..bw].iter_mut()) {
-                *v = v.wrapping_add(*x);
-                *x = 0;
-                o |= *v;
+            if r < h && run.iter().any(|&v| v != 0) {
+                for (pixel, &v) in map[r * w + c_lo..][..bw].iter_mut().zip(run.iter()) {
+                    *pixel = pixel.saturating_add(v);
+                }
             }
-            if o != 0 && r < h {
-                for (x, &v) in map[r * w + c_lo..][..bw].iter_mut().zip(run.iter()) {
-                    *x = x.saturating_add(v);
+            if let Some(row) = following.next() {
+                for (sum, diff) in run.iter_mut().zip(row) {
+                    *sum = sum.wrapping_add(std::mem::take(diff));
                 }
             }
         }
+        run.fill(0);
     }
 }
 
@@ -870,6 +782,102 @@ pub mod whole {
     mod tests {
         use super::*;
 
+        // Break it catches: the renderer and the portable column pass disagree on the bounds of any column.
+        #[test]
+        fn code_spans_match_the_portable_reference() {
+            fn volts(code: u16, (scale, offset): (f32, f32)) -> f32 {
+                (f32::from(code) - 32768.0) * scale - offset
+            }
+
+            // Word kernels cover all four strides. The byte adapter supports 2-, 4- and 8-byte groups.
+            for stride in 1..=4 {
+                for groups in [0, 1, 7, 8, 9, 17, 65] {
+                    let words: Vec<u16> = (0..groups * stride)
+                        .map(|i| match i % 11 {
+                            0 => 0,
+                            1 => u16::MAX,
+                            _ => (i as u16).wrapping_mul(12347),
+                        })
+                        .collect();
+                    let bytes: Vec<u8> = words.iter().flat_map(|code| code.to_le_bytes()).collect();
+                    for tail in 0..stride {
+                        let len = words.len().saturating_sub(tail);
+                        for lane in 0..stride {
+                            for view in [Some(&words[..len]), None] {
+                                if view.is_none() && stride == 3 {
+                                    continue;
+                                }
+                                let codes = Codes {
+                                    bytes: &bytes[..2 * len],
+                                    words: view,
+                                    stride,
+                                    word: lane,
+                                    n: len.saturating_sub(lane).div_ceil(stride),
+                                    affine: (1.0 / 8192.0, 0.125),
+                                    volt: volts,
+                                };
+                                compare_code_spans(codes, &words[..len]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn compare_code_spans(mut codes: Codes<'_>, words: &[u16]) {
+            use oos_dsp::columns;
+
+            let reference = columns::Codes { words, stride: codes.stride, lane: codes.word };
+            let mut portable = columns::Spans::default();
+            for (w, h, x_per_sample, ti, x0, y_per_volt, y0) in [
+                (0, 24, 0.375, 0.25, 0.0, 3.0, 11.5),
+                (1, 24, 0.375, 2.25, -0.5, 9.0, 11.5),
+                (9, 24, 0.125, 0.0, 1.0, 1.0, 11.5),
+                (9, 24, 0.0625, 0.0, 1.0, 1.0, 11.5),
+                (7, 24, 0.375, 2.25, -0.5, 9.0, 11.5),
+                (8, 24, 1.0, 0.0, 0.0, -3.0, 11.5),
+                (9, 24, 1.0, 0.0, 0.0, -3.0, 11.5),
+                (63, 24, 1.0, 0.0, 0.0, 1.0, 11.5),
+                (64, 24, 1.0, 0.0, 0.0, 1.0, 11.5),
+                (65, 24, 1.0, 0.0, 0.0, 1.0, 11.5),
+                (970, 24, 2.625, 0.375, 3.125, -3.0, 11.5),
+                (17, 24, 0.5, 0.0, 21.0, 3.0, 11.5),  // Entirely off the right edge.
+                (17, 24, 0.5, 0.0, -40.0, 3.0, 11.5), // Entirely off the left edge.
+                (17, 24, 0.5, 0.0, 3.0, 1.0, -8.0),   // All reached columns clipped out.
+                (17, 24, 0.5, 0.0, 3.0, 1.0, 32.0),
+                (17, 32768, 0.5, 0.0, 3.0, 1.0, 32767.5),
+            ] {
+                let map = Map { ti, x_per_sample, x0, y_per_volt, y0 };
+                let projection = columns::Projection { ti, x_per_sample, x0, y_per_volt, y0 };
+                for scale in [1.0 / 8192.0, -1.0 / 8192.0] {
+                    codes.affine.0 = scale;
+                    let volts = |code| (codes.volt)(code, codes.affine);
+                    assert!(columns::column_spans(reference, projection, w, h, volts, &mut portable));
+
+                    // Pre-fill with a distinct marker to see which columns were written even when spans returns None.
+                    let untouched = (0, -1);
+                    let mut rendered = Spans { lo: vec![untouched.0; w], hi: vec![untouched.1; w] };
+                    let result = spans(&codes, &map, w, h, &mut rendered);
+                    let first = portable.first_column();
+                    let end = first + portable.rows().len();
+                    let mut expected = vec![untouched; w];
+                    expected[first..end].copy_from_slice(portable.rows());
+                    let actual: Vec<_> = rendered.lo.into_iter().zip(rendered.hi).collect();
+                    let layout = if codes.words.is_some() { "words" } else { "bytes" };
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "{layout}, len={}, stride={}, lane={}, size={w}x{h}, map={map:?}, scale={scale}",
+                        words.len(),
+                        codes.stride,
+                        codes.word
+                    );
+                    let visible = portable.rows().iter().any(|&(lo, hi)| lo <= hi);
+                    assert_eq!(result.map(|(c0, c1, ..)| c0..c1), visible.then_some(first..end));
+                }
+            }
+        }
+
         /// Signals for the deposit equality: sine, noisy square, noise, a ramp, clipped beyond the map, NaN gaps, flat.
         fn signals(n: usize) -> Vec<Vec<f32>> {
             let mut x = 12345u32;
@@ -1072,6 +1080,38 @@ mod tests {
             assert!(m1 == m2, "{w}x{h} rows {lo}..{hi} bands of {bc}");
             assert!(acc.iter().all(|&x| x == 0) && cols.iter().all(|&x| x == 0));
         }
+    }
+
+    #[test]
+    fn fold_reuses_packed_bands_and_leaves_other_rows_alone() {
+        let (w, h, bc) = (5, 4, 3);
+        let hp = h + 1;
+        let mut acc = vec![0; w * hp];
+        let mut cols = acc.clone();
+        let mut map = vec![100; w * h];
+        let mut expected = map.clone();
+        // Row zero is outside both folds. The final column belongs to the short band.
+        acc[bc * hp + 1] = 77;
+        cols[4 * hp] = 77;
+        let clean = acc.clone();
+        for row in [1, h - 1] {
+            for weight in [u16::MAX, 10] {
+                diff_span(&mut acc[bc * hp..], w - bc, 1, row, row, weight);
+                diff_span(&mut cols[4 * hp..], 1, 0, row, row, weight);
+            }
+            diff_span(&mut acc[..bc * hp], bc, 0, row, row, u16::MAX);
+            diff_span(&mut cols[..hp], 1, 0, row, row, u16::MAX);
+            fold_t(&mut map, &mut acc, w, h, bc, row..row + 1);
+            fold_t_cols(&mut expected, &mut cols, w, h, row..row + 1);
+            assert_eq!(map, expected);
+            assert_eq!(acc, clean);
+        }
+        // The caller reports this range when no record touched a row.
+        let untouched = (usize::MAX, 0);
+        fold_t(&mut map, &mut acc, w, h, bc, untouched.0..untouched.1);
+        assert_eq!(map, expected);
+        assert_eq!(acc, clean);
+        fold_t(&mut [], &mut [], 0, h, 1, 0..h);
     }
 
     /// Time of a fold of a full map of tall spans (cargo test --release fold_speed -- --ignored --nocapture).

@@ -482,7 +482,7 @@ mod imp {
             Ok(())
         }
 
-        /// A target in the helper's own memory, read back after every frame (tests).
+        /// A target in the helper's own memory for host rendering.
         pub fn target_memory(&mut self, index: usize, w: i32, h: i32) -> Result<(), String> {
             let m = TargetMsg {
                 magic: MAGIC,
@@ -555,7 +555,7 @@ mod imp {
             let (recs, tail) = self.put_records(quads, base, tail, &mut f)?;
             let end = tail;
             at = self.put_quads(quads, half, at, end, &recs, &mut f)?;
-            // a memory target is always read back: its place in the arena is kept free
+            // Older version 2 helpers always write memory targets here, even without a read request.
             if read || memory {
                 at = (at + 63) & !63;
                 if at + (tw * th * 4) as usize > end {

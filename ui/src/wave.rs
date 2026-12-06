@@ -386,13 +386,21 @@ impl Source {
         false
     }
 
+    /// Stopped: the frames queued after the picture of the STOP are left out as an obsolete view, as RUN leaves them
+    /// out (`board::Shared::discard_queue`); none of them is shown before it.
+    pub fn hw_stopped(&self) {
+        if let Source::Hw { shared, .. } = self {
+            hw(shared).discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
+        }
+    }
+
     /// Invalidate work already in flight when CLEAR discards the accepted capture.
     pub fn hw_clear(&self, m: &mut Model) {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             m.hw_stamp = m.hw_stamp.wrapping_add(1);
             g.stamp = m.hw_stamp;
-            g.queue.clear();
+            g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             g.stop_view = None;
             g.replay = None;
         }
@@ -428,7 +436,7 @@ impl Source {
                 m.hw_stamp = m.hw_stamp.wrapping_add(1);
             }
             if (g.hold && !hold) || (!hold && g.stamp != m.hw_stamp) {
-                g.queue.clear();
+                g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             }
             publish_hw(&mut g, m);
             if !hold {
@@ -673,7 +681,7 @@ impl Source {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             g.stop_view = view;
-            return g.replay.take().filter(|_| view.is_some());
+            return g.replay.take().filter(|_| view.is_some()).map(crate::board::Kept::into_frame);
         }
         None
     }
@@ -688,27 +696,25 @@ impl Source {
     /// Hardware source: frames decoded and frames dropped unseen so far (`board::Shared`).
     pub fn hw_frames(&self) -> Option<(u64, u64)> {
         match self {
-            Source::Hw { shared, .. } => shared.lock().ok().map(|g| (g.decoded, g.dropped)),
+            Source::Hw { shared, .. } => shared.lock().ok().map(|g| (g.decoded, g.dropped + g.queue.full)),
             _ => None,
+        }
+    }
+
+    /// Hardware source: the queued frames in flight (`board::Shared::queued`); 0 for the other sources.
+    pub fn hw_queued(&self) -> u64 {
+        match self {
+            Source::Hw { shared, .. } => hw(shared).queued(),
+            _ => 0,
         }
     }
 
     /// Hardware source: takes the newest `max` queued frames but the newest one (the fast display path draws them;
     /// the newest stays for `acquire`, which makes the full record for measurements, decoding and history). Older
-    /// ones are dropped and counted.
+    /// ones, and those of settings the screen has left, are dropped and counted under their cause (`drain_queue`).
     pub fn drain_newest(&mut self, max: usize) -> Vec<crate::board::Frame> {
         if let Source::Hw { shared, .. } = self {
-            let mut g = hw(shared);
-            // the thread decodes no more than this of a batch (the record takes one more)
-            g.take = max + 1;
-            let stamp = g.stamp;
-            g.queue.retain(|f| f.stamp == stamp);
-            let n = g.queue.len().saturating_sub(1);
-            let skip = n.saturating_sub(max);
-            g.queue.drain(..skip);
-            g.dropped += skip as u64;
-            crate::board::pipe::Counters::add(&crate::board::pipe::counters().dropped, skip as u64);
-            return g.queue.drain(..n - skip).collect();
+            return drain_queue(&mut hw(shared), max, crate::board::pipe::counters());
         }
         Vec::new()
     }
@@ -797,12 +803,7 @@ fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Opt
     (g.stop_view, g.replay) = (None, None);
     // Only records of this accepted request can become a capture.
     // SINGLE takes nothing from before the key press
-    let fresh = loop {
-        match g.queue.pop_front() {
-            Some(f) if f.stamp != m.hw_stamp => continue,
-            f => break f,
-        }
-    };
+    let fresh = g.pop_current(m.hw_stamp, crate::board::pipe::counters());
     let Some(f) = fresh else {
         // a SINGLE scan is complete and SINGLE was pressed again: next sweep
         if g.halted {
@@ -999,6 +1000,7 @@ fn acquire_replay(
     let basic = std::array::from_fn(|c| crate::board::BasicStats::of(&native[c]));
     let native_len = native[0].len();
     let frame = std::sync::Arc::new(crate::board::Frame {
+        reread: false,
         range: Default::default(),
         seq: 1,
         dt: xinc,
@@ -1579,9 +1581,68 @@ mod tests {
     }
 }
 
+/// `Source::drain_newest` on the shared state `g`, counting into `c`: frames of settings the screen has left and the
+/// older ones it does not take this step are dropped, each under its cause.
+fn drain_queue(g: &mut crate::board::Shared, max: usize, c: &crate::board::pipe::Counters) -> Vec<crate::board::Frame> {
+    use crate::board::pipe::Cause;
+    // the thread decodes no more than this of a batch (the record takes one more)
+    g.take = max + 1;
+    let stamp = g.stamp;
+    // a re-read frame was never an acquisition of its own: it leaves uncounted (`Frame::reread`)
+    let stale = g.queue.iter().filter(|f| f.stamp != stamp && !f.reread).count() as u64;
+    g.queue.retain(|f| f.stamp == stamp);
+    let n = g.queue.len().saturating_sub(1);
+    let skip = n.saturating_sub(max);
+    let untaken = g.queue.drain(..skip).filter(|f| !f.reread).count() as u64;
+    g.dropped += stale + untaken;
+    c.exclude(Cause::ObsoleteView, stale);
+    c.exclude(Cause::NotTaken, untaken);
+    g.queue.drain(..n - skip).collect()
+}
+
 #[cfg(test)]
 mod request_tests {
     use super::*;
+
+    /// The screen's drain counts what it leaves out under its cause (ADR 0088 decision 7): frames of settings it has
+    /// left as an obsolete view, older frames it does not take this step as not taken. Own counters, so no other test
+    /// adds to them.
+    #[test]
+    fn the_drain_counts_stale_and_untaken_frames_by_cause() {
+        use crate::board::pipe::{Cause, Counters};
+        let c = Counters::default();
+        let mut g = crate::board::Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp| crate::board::Frame { stamp, ..Default::default() };
+        // two frames of the settings before, then six of the current ones
+        g.queue.extend([frame(1), frame(1)]);
+        g.queue.extend((0..6).map(|_| frame(2)));
+        // the screen takes 3 this step: of the 5 current ones before the newest, 2 are not taken
+        let got = drain_queue(&mut g, 3, &c);
+        assert_eq!((got.len(), g.queue.len(), g.take), (3, 1, 4));
+        assert!(got.iter().all(|f| f.stamp == 2));
+        let (named, total) = c.by_cause();
+        assert_eq!((named[Cause::ObsoleteView as usize], named[Cause::NotTaken as usize], total), (2, 2, 4));
+        assert_eq!((g.dropped, c.read().2), (4, 4));
+    }
+
+    /// A re-read frame (STOP's raw read of the newest frame) leaves the drain uncounted, stale or not taken: it was
+    /// never an acquisition of its own (a STOP held setting change can move the stamp past it).
+    #[test]
+    fn the_drain_never_counts_a_reread() {
+        use crate::board::pipe::Counters;
+        let c = Counters::default();
+        let mut g = crate::board::Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp, reread| crate::board::Frame { stamp, reread, ..Default::default() };
+        // a stale re-read, one current acquired frame: nothing is counted, the current frame stays as the newest
+        g.queue.extend([frame(1, true), frame(2, false)]);
+        assert!(drain_queue(&mut g, 3, &c).is_empty());
+        assert_eq!((c.by_cause().1, g.dropped, g.queue.len()), (0, 0, 1));
+        // a current re-read among frames the screen does not take: also not counted
+        g.queue.clear();
+        g.queue.extend([frame(2, true), frame(2, false), frame(2, false), frame(2, false)]);
+        assert_eq!(drain_queue(&mut g, 1, &c).len(), 1);
+        assert_eq!((c.by_cause().1, g.dropped), (1, 1));
+    }
 
     #[test]
     fn run_publishes_identity_before_release_and_rejects_late_old_records() {
