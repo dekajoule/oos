@@ -64,6 +64,8 @@ impl Ui {
         if self.closing() {
             return;
         }
+        // the device loop can take the tap before its first frame: the marks need their places first
+        self.close_look();
         self.close.phase = Phase::Draining(a, self.now);
         self.cal_close();
         if let Some(d) = &self.close.dirs {
@@ -93,26 +95,33 @@ impl Ui {
         }
         let open = [
             ("WLAN save", self.wlan_saving()),
-            ("self-cal", self.cal_running()),
+            ("self-cal", self.cal_owned()),
             ("held save", self.close.held.is_some()),
         ];
         open.into_iter().filter(|o| o.1).map(|o| o.0).collect()
     }
 
+    /// Once per start, from the first frame or the first close, whichever comes first: where the marks go, and the
+    /// last close's report.
+    fn close_look(&mut self) {
+        if self.close.looked {
+            return;
+        }
+        self.close.looked = true;
+        if !cfg!(test) {
+            let data = crate::sysconf::data_partition().then(|| PathBuf::from("/oos"));
+            let usb = Path::new("/bin/oos-usb").exists();
+            self.close.dirs = Some(Dirs { tmp: "/tmp".into(), data, mounts: "/proc/mounts".into(), usb });
+        }
+        if let Some(r) = self.close.dirs.as_ref().and_then(|d| last_report(d.data.as_deref()?)) {
+            eprintln!("oos-ui: last shutdown: {}", r);
+            self.toast(&format!("Last power-off: {}", r));
+        }
+    }
+
     /// Each frame: the last close's report once, and the drain.
     pub(super) fn close_poll(&mut self) {
-        if !self.close.looked {
-            self.close.looked = true;
-            if !cfg!(test) {
-                let data = crate::sysconf::data_partition().then(|| PathBuf::from("/oos"));
-                let usb = Path::new("/bin/oos-usb").exists();
-                self.close.dirs = Some(Dirs { tmp: "/tmp".into(), data, mounts: "/proc/mounts".into(), usb });
-            }
-            if let Some(r) = self.close.dirs.as_ref().and_then(|d| last_report(d.data.as_deref()?)) {
-                eprintln!("oos-ui: last shutdown: {}", r);
-                self.toast(&format!("Last power-off: {}", r));
-            }
-        }
+        self.close_look();
         match self.close.phase {
             Phase::Draining(a, since) => self.close_drain(a, since),
             // the main loop took the action and the screen still runs: the power did not go
@@ -327,6 +336,62 @@ mod tests {
         f.frame(0.1);
         assert!(!f.ui.closing());
         assert_eq!(f.file("tmp/oos-closing"), None, "oos-usb mounts again");
+    }
+
+    // Break it catches: a power tap the device loop takes before its first frame, which found no places for the marks
+    // (no /tmp/oos-closing, no wait for oos-usb) or wrote "begun" before the last close's report was read.
+    #[test]
+    fn a_tap_before_the_first_frame_asks_oos_usb_and_keeps_the_last_report() {
+        let mut f = Fixture::new("first");
+        std::fs::write(f.dir.join("oos").join(REPORT), "not finished: held save\n").unwrap();
+        f.ui.close_begin(PowerAction::Off);
+        assert_eq!(testkit::toast_text(&f.ui), Some("Last power-off: not finished: held save"));
+        assert_eq!(f.file("tmp/oos-closing").as_deref(), Some(""), "oos-usb is asked");
+        assert_eq!(f.file("oos/oos-close.report").as_deref(), Some("begun\n"));
+        f.frame(0.1);
+        assert_eq!(f.ui.power.action, None, "oos-usb has not answered");
+        std::fs::write(f.dir.join("tmp/oos-usb.closed"), "idle\n").unwrap();
+        f.frame(0.1);
+        assert_eq!(f.ui.power.action, Some(PowerAction::Off));
+        assert_eq!(f.file("oos/oos-close.report"), None);
+    }
+
+    // Break it catches: a close in the gap between the acquisition thread taking the request and its first progress,
+    // when neither `cal_req` nor `cal_progress` shows the run that will still write /oos/cal.
+    #[test]
+    fn a_self_cal_taken_but_without_progress_holds_the_close() {
+        let mut f = Fixture::new("cal");
+        let shared: crate::board::HwShared = Default::default();
+        let dirs = f.ui.close.dirs.take();
+        f.ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        f.ui.close.dirs = dirs;
+        f.ui.selfcal_remote("1", false);
+        // the acquisition thread takes the request (hw.rs) and has not reported progress yet
+        assert!(shared.lock().unwrap().cal_req.take().is_some());
+        f.ui.close_begin(PowerAction::Off);
+        std::fs::write(f.dir.join("tmp/oos-usb.closed"), "idle\n").unwrap();
+        f.frame(0.1);
+        assert_eq!(f.ui.power.action, None, "the run still owns the card");
+        shared.lock().unwrap().cal_result = Some(Err("self-cal: cancelled".into()));
+        f.frame(0.1);
+        assert_eq!(f.ui.power.action, Some(PowerAction::Off));
+        assert_eq!(f.file("oos/oos-close.report"), None, "a clean drain");
+    }
+
+    // Break it catches: a request the close dropped before the thread took it, waited for until the bound.
+    #[test]
+    fn a_self_cal_not_taken_yet_is_dropped_and_not_waited_for() {
+        let mut f = Fixture::new("caldrop");
+        let shared: crate::board::HwShared = Default::default();
+        let dirs = f.ui.close.dirs.take();
+        f.ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        f.ui.close.dirs = dirs;
+        f.ui.selfcal_remote("1", false);
+        f.ui.close_begin(PowerAction::Restart);
+        assert!(shared.lock().unwrap().cal_req.is_none(), "dropped");
+        std::fs::write(f.dir.join("tmp/oos-usb.closed"), "idle\n").unwrap();
+        f.frame(0.1);
+        assert_eq!(f.ui.power.action, Some(PowerAction::Restart));
     }
 
     #[test]

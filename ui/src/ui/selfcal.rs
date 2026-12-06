@@ -22,6 +22,8 @@ pub struct State {
     /// Start was pressed once at this UI time (the second press within 10 s starts)
     pub armed: Option<f64>,
     pub last: Option<String>,
+    /// a run was admitted and its result not yet taken (`cal_owned`)
+    pub busy: bool,
 }
 
 impl Ui {
@@ -109,6 +111,15 @@ impl Ui {
         })
     }
 
+    /// The acquisition thread owns a run, the close waits for it (drain.rs): from the admission until its result is
+    /// posted, also between taking the request and the first progress, when neither shows.
+    pub(super) fn cal_owned(&self) -> bool {
+        self.cal_shared().is_some_and(|sh| {
+            let g = crate::wave::hw(&sh);
+            g.cal_progress.is_some() || g.cal_req.is_some() || (self.cal.busy && g.cal_result.is_none())
+        })
+    }
+
     /// Progress or the last result.
     pub(super) fn cal_status(&self) -> String {
         let Some(sh) = self.cal_shared() else { return "needs the hardware source".into() };
@@ -147,6 +158,7 @@ impl Ui {
                     let mut g = crate::wave::hw(&sh);
                     (g.cal_req, g.cal_result, g.cal_cancel) = (Some((chans, self.cal.zero, self.cal.adc)), None, false);
                     drop(g);
+                    self.cal.busy = true;
                     self.toast("Self-cal started");
                 } else {
                     self.cal.armed = Some(self.now);
@@ -202,12 +214,15 @@ impl Ui {
 
     /// Close begins (drain.rs): a run the acquisition thread has not taken yet is dropped, one still measuring is
     /// cancelled, as Cancel does, and writes nothing; one that has begun to write its files finishes them. The drain
-    /// waits for its result (`cal_running`).
+    /// waits for its result (`cal_owned`).
     pub(super) fn cal_close(&mut self) {
         self.cal.armed = None;
         if let Some(sh) = self.cal_shared() {
             let mut g = crate::wave::hw(&sh);
-            g.cal_req = None;
+            // a request not taken yet never gets a result
+            if g.cal_req.take().is_some() {
+                self.cal.busy = false;
+            }
             // reset by the next start of a run, so a cancel with nothing running is harmless
             g.cal_cancel = true;
         }
@@ -218,6 +233,7 @@ impl Ui {
         let Some(sh) = self.cal_shared() else { return };
         let r = crate::wave::hw(&sh).cal_result.take();
         if let Some(r) = r {
+            self.cal.busy = false;
             let s = match r {
                 Ok(s) => format!("done: {}", s),
                 Err(e) => format!("failed: {}", e),
