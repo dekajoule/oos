@@ -182,6 +182,10 @@ impl Ui {
         if self.update_busy() {
             return Err("an update job is running".into());
         }
+        // nothing is written once the power action has begun (drain.rs)
+        if self.closing() {
+            return Err("the scope is shutting down, nothing written".into());
+        }
         let (h, _) = pkg::verify(body, &update::trusted_keys())?;
         std::fs::write(UPLOAD, body).map_err(|e| format!("{}: {}", UPLOAD, e))?;
         let b = update::short(&h.manifest.build).to_string();
@@ -203,6 +207,10 @@ impl Ui {
 
     /// Starts `oos-update`; false when that failed (toast).
     fn update_spawn(&mut self, args: &[&str], what: &str) -> bool {
+        if self.closing() {
+            self.toast("Shutting down: not started");
+            return false;
+        }
         let log = match std::fs::File::create(JOB_LOG) {
             Ok(f) => f,
             Err(e) => {
@@ -394,6 +402,17 @@ mod tests {
         let mut u = crate::ui::testkit::demo_ui();
         let e = u.update_upload(b"OOS-UPDATE 1\ntarget dho900-recovery\n\nxx").unwrap_err();
         assert!(e.contains("signature") || e.contains("header"), "{}", e);
+        assert!(u.upd.job.is_none());
+    }
+
+    // Break it catches: an upload that writes the package after Power off or Restart began, refused only at the spawn
+    #[test]
+    fn upload_after_the_power_tap_writes_nothing() {
+        let mut u = crate::ui::testkit::demo_ui();
+        u.close_begin(PowerAction::Off);
+        // refused before the package is even read, so before it could be written
+        let e = u.update_upload(b"OOS-UPDATE 1\ntarget dho900-recovery\n\nxx").unwrap_err();
+        assert!(e.contains("shutting down"), "{}", e);
         assert!(u.upd.job.is_none());
     }
 }

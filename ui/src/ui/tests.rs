@@ -817,6 +817,8 @@ fn power_key_dialog() {
     ui.key(key::POWER);
     ui.key(key::RUNSTOP);
     assert!(!ui.power.open && ui.power.action.is_none());
+    // the power did not go: the next frame admits writes and power actions again (drain.rs)
+    ui.close_poll();
     let b = ui.pwr_layout().1[1];
     ui.key(key::POWER);
     ui.tap(b.x + 5, b.y + 5);

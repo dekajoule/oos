@@ -500,7 +500,7 @@ impl Undo for System<'_> {
         kexec::unload()
     }
     fn reopen(&self) -> Result<(), String> {
-        reopen_data()
+        reopen_data(self)
     }
     fn clear(&self, event: &str) -> Result<(), String> {
         update::kexec_refused(self.lock, self.state, event)
@@ -526,6 +526,24 @@ impl Undo for System<'_> {
             .spawn()
             .map(drop)
             .map_err(|e| format!("setsid {}: {}", UI_LOOP, e))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Reopen for System<'_> {
+    fn data_reopen(&self) -> Result<String, String> {
+        oos_hal::fsutil::data_close("reopen")
+    }
+    fn unclean(&self) -> bool {
+        Path::new(UNCLEAN).exists()
+    }
+    fn remount(&self) -> Result<(), String> {
+        ran("mount -o remount,rw /oos", std::process::Command::new("mount").args(["-o", "remount,rw", "/oos"]).status())
+    }
+    fn open_marks(&self) {
+        for m in CLOSING {
+            let _ = std::fs::remove_file(m);
+        }
     }
 }
 
@@ -593,7 +611,7 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
         kexec::watchdog::Back::Failed { why: e, released: true } => {
             // the FPGA link is down by now (`board_quiesce`): oos-ui cannot run on it again, a warm restart brings it
             // back. /oos may have gone read only for the jump: writable again first, or the mark stays and the next
-            // start reports a hang
+            // start reports a hang (as it does after an unclean close, which leaves /oos read only, `reopen_data`)
             let failed =
                 undone(&format!("kexec start of build {} failed ({}): nothing installed", short, e), true, None);
             let said =
@@ -672,13 +690,43 @@ fn restart_notice(said: &str, mut reboot: impl FnMut(bool) -> bool) -> Option<St
     Some(format!("{}; warm restart failed: power-cycle the scope, acquisition stays off", said))
 }
 
-/// /oos writable again after `data_close("close")`, by a remount when the reopen fails; Err when both failed.
+/// The mark of a close that was not clean (`oos-data-close`, docs/boot.md "Closing the card").
 #[cfg(target_os = "linux")]
-fn reopen_data() -> Result<(), String> {
-    let Err(e) = oos_hal::fsutil::data_close("reopen") else { return Ok(()) };
+const UNCLEAN: &str = "/tmp/oos-data.unclean";
+/// The marks of a close under way: oos-usb mounts no stick while the first is there, the second is its answer.
+#[cfg(target_os = "linux")]
+const CLOSING: [&str; 2] = ["/tmp/oos-closing", "/tmp/oos-usb.closed"];
+
+/// What `reopen_data` does on the system: the unit's commands and files (`System`), a fake in `undo_tests.rs`.
+#[cfg(any(target_os = "linux", test))]
+trait Reopen {
+    /// `oos-data-close reopen`: its line, or its line as the error.
+    fn data_reopen(&self) -> Result<String, String>;
+    /// The close was not clean: `/tmp/oos-data.unclean` is there.
+    fn unclean(&self) -> bool;
+    /// `mount -o remount,rw /oos`.
+    fn remount(&self) -> Result<(), String>;
+    /// The closing marks removed: oos-usb mounts a stick again.
+    fn open_marks(&self);
+}
+
+/// /oos writable again after `data_close("close")`: by `oos-data-close reopen`, or by a remount when that failed for
+/// another reason than an unclean close; the remount removes the closing marks as the reopen does. After an unclean
+/// close nothing makes /oos writable: Err says so and the step is reported; /oos stays read only until the next
+/// start, the marks stay, and the next start reports the close (and the kexec mark this leaves in the state).
+#[cfg(any(target_os = "linux", test))]
+fn reopen_data(r: &impl Reopen) -> Result<(), String> {
+    let e = match r.data_reopen() {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+    if r.unclean() {
+        return Err(format!("{}; /oos stays read only until the next start, which reports it", e));
+    }
     out!("warning: {}", e);
-    ran("mount -o remount,rw /oos", std::process::Command::new("mount").args(["-o", "remount,rw", "/oos"]).status())
-        .map_err(|m| format!("{}; {}", e, m))
+    r.remount().map_err(|m| format!("{}; {}", e, m))?;
+    r.open_marks();
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -54,6 +54,7 @@ impl Ui {
             dialog: None,
             sysinfo: sysinfo::Page::default(),
             power: Default::default(),
+            close: Default::default(),
             upd: Default::default(),
             wlan: Default::default(),
             keypad: String::new(),

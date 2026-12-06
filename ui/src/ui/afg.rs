@@ -259,8 +259,11 @@ impl Ui {
         if !self.afg_arb_load(&v) {
             return Err(format!("CH{} has no data", c + 1));
         }
-        let text: String = v.iter().filter(|x| x.is_finite()).map(|x| format!("{}\n", x)).collect();
-        let _ = crate::store::write(&self.files.dir.join("arb.csv"), text.as_bytes());
+        // the copy in the storage directory, not once close has begun: the generator has the wave all the same
+        if !self.closing() {
+            let text: String = v.iter().filter(|x| x.is_finite()).map(|x| format!("{}\n", x)).collect();
+            let _ = crate::store::write(&self.files.dir.join("arb.csv"), text.as_bytes());
+        }
         Ok(v.len())
     }
 

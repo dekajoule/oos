@@ -131,6 +131,9 @@ impl Ui {
 
     fn greeting_close(&mut self) {
         let Some((o, _)) = self.greeting.open.take() else { return };
+        if self.close_keeps("greeting seen") {
+            return;
+        }
         if let Some(p) = self.greeting_seen_path() {
             use std::io::Write;
             let f = std::fs::OpenOptions::new().create(true).append(true).open(&p);
@@ -429,6 +432,23 @@ mod tests {
         ny.greeting_decide(&day(2027, 1, 1));
         assert!(ny.greeting.open.is_some(), "New Year is another greeting");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Break it catches: the greeting's mark written next to system.conf after the power tap.
+    #[test]
+    fn a_greeting_closed_after_the_power_tap_writes_no_mark() {
+        let dir = std::env::temp_dir().join(format!("oos-greeting-closing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut u = ui();
+        u.sys_path = Some(dir.join("system.conf"));
+        u.greeting_decide(&day(2026, 12, 25));
+        u.close_begin(crate::ui::PowerAction::Off);
+        u.now += SETTLE;
+        assert!(u.greeting_input(&tap()));
+        assert!(u.greeting.open.is_none(), "closed on the screen");
+        let written = dir.join(SEEN_FILE).exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!written, "kept in RAM");
     }
 
     #[test]

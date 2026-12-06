@@ -896,6 +896,8 @@ fn self_cal(
         lock(&prog_out).cal_progress = Some((d, t, s.to_string()));
     });
     match r {
+        // a Cancel, or the close of the card (drain.rs), after the last measurement: nothing is published
+        Ok(_) if lock(out).cal_cancel => Err("cancelled".into()),
         Ok(r) => oos_hal::dho::selfcal::save(&r, cal_dir, based_on).map(|set| {
             format!("{} configurations, largest change {:.2} %, saved {}", r.measured, r.worst * 100.0, set)
         }),

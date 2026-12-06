@@ -8,17 +8,31 @@
 # Callers: oos-ui's power-off and restart, oos-update before a kexec start, init at shutdown. Every step has a time
 # limit, so a card or a stick that hangs does not hold the power-off up. One line on stdout; exit 1 when /oos stays
 # writable (close) or was not made writable (reopen). A stick unmounted here is mounted again when it is put in again.
-DATA=/oos
-USB=/mnt/usb
+# The close begins with /tmp/oos-closing: oos-usb mounts nothing new from then on (oos-ui's power-off has made it and
+# waited for oos-usb's answer already, docs/boot.md "Closing the card"). A close that was not clean (a stick only
+# detached here, or oos-ui's drain gave up: /tmp/oos-data.unclean) is written to /oos/oos-close.report for the next
+# start, and no reopen follows it: /oos stays as it is until the next start.
+DATA=${OOS_DATA:-/oos}
+USB=${OOS_USB:-/mnt/usb}
+T=${OOS_TMP:-/tmp}
+MOUNTS=${OOS_PROC:-/proc}/mounts
+REPORT=$DATA/oos-close.report
 
-mounted() { grep -q " $1 " /proc/mounts; }
+mounted() { grep -q " $1 " "$MOUNTS"; }
 
 case "${1:-}" in
 close)
+	: > "$T/oos-closing"
 	usb=none
 	if mounted $USB; then
-		# a stick that does not answer is detached: its writes are lost, the card's are not held up
-		if timeout 1 umount $USB 2>/dev/null; then usb=unmounted; else umount -l $USB 2>/dev/null; usb=detached; fi
+		# a stick that does not answer is detached: its writes are lost, the card's are not held up. oos-usb may have
+		# unmounted it in the meantime
+		if timeout 1 umount $USB 2>/dev/null || ! mounted $USB; then usb=unmounted; else
+			umount -l $USB 2>/dev/null
+			usb=detached
+			: > "$T/oos-data.unclean"
+			mounted $DATA && echo "stick: not unmounted, detached" >> "$REPORT"
+		fi
 	fi
 	timeout 3 sync
 	data=absent
@@ -29,7 +43,12 @@ close)
 	case "$data" in "still writable"*) exit 1 ;; esac
 	;;
 reopen)
+	if [ -e "$T/oos-data.unclean" ]; then
+		echo "oos-data-close: $DATA not made writable: the close was not clean"
+		exit 1
+	fi
 	if mounted $DATA && timeout 3 mount -o remount,rw $DATA 2>/dev/null; then
+		rm -f "$T/oos-closing" "$T/oos-usb.closed"
 		echo "oos-data-close: $DATA writable again"
 	else
 		echo "oos-data-close: $DATA not made writable"

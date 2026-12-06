@@ -12,7 +12,7 @@ use super::*;
 pub struct Power {
     /// the dialog is open; it is drawn over everything and takes the next tap
     pub open: bool,
-    /// what the dialog asked for, taken by the main loop (main.rs)
+    /// what the dialog asked for once the storage owners are drained (drain.rs), taken by the main loop (main.rs)
     pub action: Option<PowerAction>,
 }
 
@@ -1380,7 +1380,7 @@ impl Ui {
         self.tap_top_bar(x, y);
     }
 
-    /// A tap while the power dialog is open: it closes; Power off or Restart is taken unless an update runs.
+    /// A tap while the power dialog is open: it closes; Power off or Restart begins the drain unless an update runs.
     fn power_tap(&mut self, x: i32, y: i32) {
         self.power.open = false;
         let (_, [off, restart, _]) = self.pwr_layout();
@@ -1388,10 +1388,11 @@ impl Ui {
             // a cut now leaves recovery half-written (docs/update.md)
             self.toast("Update running: wait until it is done");
         } else if off.contains(x, y) {
-            self.power.action = Some(PowerAction::Off);
+            // the drain first: a log it ends says so in the log, the screen says what comes
+            self.close_begin(PowerAction::Off);
             self.toast("Powering off ...");
         } else if restart.contains(x, y) {
-            self.power.action = Some(PowerAction::Restart);
+            self.close_begin(PowerAction::Restart);
             self.toast("Restarting ...");
         }
     }
