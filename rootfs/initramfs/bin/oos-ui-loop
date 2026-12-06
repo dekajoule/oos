@@ -7,8 +7,8 @@
 #     SIGTERM ends the loop at once, also in the wait before a start (oos-update's stop before a kexec start)
 #   - the next start follows 2 s after an exit. Every exit with a status other than 0 goes into the exit ledger
 #     (oos-ui-exits, docs/memory.md); from the third since the last run of 600 s on, the next start waits 10 s, then
-#     30 s, and says so in the log. Not while an update is on trial (/oos/update/state): there the update watcher
-#     counts the restarts and decides, as before (docs/update.md)
+#     30 s, says so in the log, and starts oos-ui with --safe (default settings). Not while an update is on trial
+#     (/oos/update/state): there the update watcher counts the restarts and decides, as before (docs/update.md)
 #   - the process is called oos-ui-loop, not oos-ui: the watcher and oos-update's stop follow oos-ui by that name
 #   - once, before the first start: oos-crash-save keeps a kernel panic of the last start in /oos/crash and counts it in
 #     the ledger (docs/boot.md, "Crash archive"); at most 20 s, and whatever it ends with, oos-ui starts after it
@@ -29,9 +29,9 @@ ledger() {
 	c=$(timeout 10 "$EXITS" "$@" 2>> "$T/oos-ui.log") && case "$c" in '' | *[!0-9]*) ;; *) echo "$c" ;; esac
 }
 on_trial() { grep -q '^trial [0-9]' "$D/update/state" 2>/dev/null; }
-# Hook of the safe start (to come): the arguments added to a start once the limit is reached outside a trial. None
-# yet: today the limit only slows the restarts down.
-limit_args() { :; }
+# The arguments added to a start once the limit is reached outside a trial: oos-ui starts with default settings and
+# sets the saved setup aside (`--safe`, docs/architecture.md, "Automatic startup setup storage")
+limit_args() { echo --safe; }
 # marks the run stable once it lasted STABLE_S, also when it never ends (a power cut); stopped when oos-ui exits
 timer() {
 	trap 'kill $s 2>/dev/null; exit 0' TERM

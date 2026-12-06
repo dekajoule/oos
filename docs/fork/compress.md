@@ -6,9 +6,11 @@ by default until the procedure below has passed on the unit.
 ## What it does
 
 At 1 us/div and slower a frame holds more samples than the screen has columns. Without compression every sample is
-read, decoded and deposited. With it the FPGA's play chain (0x1170, `seq::Settings::compress` = k) sends min/max pairs:
-one point per k samples, `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column. A frame is k times smaller, so
-a 4 MB read holds up to k times more frames, and each frame is cheaper to decode and draw.
+read, decoded and deposited. In an eligible view the FPGA's play chain (0x1170, `seq::Settings::compress` = k) sends
+min/max pairs at one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column.
+The compressed point count rounds down to a multiple of eight. At the same channel packing, an eligible raw record
+carries roughly k times the payload of a compressed record. For CH1 at 10 us/div and 100,000 samples, the plan carries
+200,000 bytes raw or 13,328 bytes at k = 15. The table gives planned payloads and batch caps.
 
 | time base, Auto depth | record | k | bytes per frame | frames per batch (4 MB read) |
 |---|---|---|---|---|
@@ -29,6 +31,9 @@ Host, release, one core: decode + draw of one 10 us/div frame 117 us raw, 12.9 u
 All of these (`board::policy::compress::allowed`, `hw::live_compress`):
 
 - `acq.compress = on`;
+- time-domain display is Vectors or Auto. Dots On preserves individual sample positions and dwell weights by keeping
+  the whole live batch raw. Auto uses the same factor policy as Vectors. Its real-sample marks appear at a spacing
+  of at least 8 pixels, where the factor is already 1;
 - not roll or scan (`hw::slow_mode`);
 - plain edge trigger, Normal acquisition, not Single, no segments, no mask, no zones, no zoom, no Z input, no LA, every
   shown channel DC (or DC 50 ohm) without the 20 MHz limit: the conditions of the dense fast path (`Ui::fast_ok`) plus
@@ -41,19 +46,19 @@ All of these (`board::policy::compress::allowed`, `hw::live_compress`):
 - at least `K_MIN` = 2 (8 samples per column), record at most `MAX_DEPTH` = 1 M points. Deeper records keep the
   deep-memory read of `hw::batch_plan` (screen window raw, or the whole record compressed to ~625 k points).
 
-Otherwise every sample is read, as before. `hw::tests::modes_that_need_raw_frames_never_compress` checks every mode
-that must stay raw (Single, zoom, FFT, math, decode, analyzer views, mask, zones, Peak, Average, High res, AC channel,
-20 MHz, trigger AC/LF/HF reject, non-edge trigger, segments, roll, scan, Z input, LA, protocol watch / XY); STOP keeps a
-raw final frame (docs/fork/stop-exact.md).
+The live compression factor is 1 when admission fails. `hw::tests::modes_that_need_raw_frames_never_compress`
+checks Single, zoom, FFT, math, decode, analyzer views, mask, zones, Peak, Average, High res, AC channel, 20 MHz,
+trigger AC/LF/HF reject, non-edge trigger, segments, roll, scan, Z input, LA, protocol watch and XY. STOP keeps a raw
+final frame (docs/fork/stop-exact.md).
 
 ## What stays raw
 
-Every record the UI measures is raw. At most once per `board::policy::compress::RAW_PERIOD` (200 ms) the acquisition
-thread plays the newest frame of a compressed batch once more without compression (`seq::read_raw_again`, before the
-next arm and before prearm), and that frame takes the newest frame's place in the queue. `acquire` makes the record from
-it: measurements, cursors, FFT, decode, history, autoset. If the second read fails, the compressed frame is used and the
-status line says so. A raw read after every batch cost 7-9 % of the frames at 1 channel, 1 and 100 us/div (unitlab round
-2); once per 200 ms it is a few reads a second.
+Every record the UI measures is raw. For compressed batches, at most once per
+`board::policy::compress::RAW_PERIOD` (200 ms) the acquisition thread plays the newest frame once more without
+compression (`seq::read_raw_again`, before the next arm and before prearm). That frame takes the newest frame's place
+in the queue. `acquire` makes the record from it for measurements, cursors, FFT, decode, history and autoset. If the
+second read fails, the compressed frame is used and the status line says so. A raw read after every batch cost 7-9 %
+of the frames at 1 channel, 1 and 100 us/div (unitlab round 2). A raw read once per 200 ms adds a few reads a second.
 
 Between two raw records the newest record is of pairs. While running the UI does not measure those
 (`compress::hold`): the measurement shown stays that of the last raw record, so every value belongs to one record and
@@ -71,8 +76,10 @@ per-frame statistics skip these frames, both those of the deposit workers (`fram
 (`Ui::fast_draw_all`, which also leaves out Mean, RMS, Std dev and AC RMS of deep pairs); the raw newest frame of each
 batch counts through the record path.
 
-Visible difference in dots mode: a raw frame deposits one dot per sample (brightness follows dwell), a pair frame one
-span per column (brightness uniform along the span), as the record path already draws pairs in dots mode.
+Min/max pairs preserve extremes and discard individual sample positions and dwell weights. A newest-record raw
+reread restores only that record. In a synthetic CH1 batch at 10 us/div and 625 MSa/s, both earlier Dots On records
+deposited spans at factor 15 before the admission fix. All three raw records now match their reference pixel positions
+and weights exactly. The separate deep-memory read still applies above 1 M points.
 
 ## Named constants (correct them from the unit test)
 
@@ -131,6 +138,10 @@ off.
   - `perf_guard_compressed_frame` (ignored, `tools/perf-guard.sh`): compressed frame <= 0.25 x raw frame.
 - `ui/src/board/dho/hw/tests.rs` `live_compression_plan_by_time_base`: k, frame bytes and frames per batch from 1 us/div to
   1 ms/div, 1 and 2 channels; off at 100 ns/div, in Single, above 1 M.
+- `live_compression_dots_match_raw_in_every_batch_record`: plans and draws three synthetic records, with a raw
+  reference for each Dots On record and compressed Auto and Vectors controls.
+- `live_compression_auto_marks_require_raw_at_every_supported_view`: checks every timebase and depth for one through
+  four enabled channels, including sparse Auto marks and the deep-memory cutoff.
 - `ui/src/ui.rs` `statistics_of_the_fast_path_leave_out_what_pairs_cannot_give`: frames of the fast path add Max but
   not Mean or Std dev of deep pairs, and nothing of live-compression pairs.
 - `fpgad/src/dho/compcheck.rs`: the report names PASS, a different layout, or FAIL.
@@ -162,16 +173,21 @@ Probe on the 1 kHz compensation output, CH1 and CH2 on the same probe or a secon
 5. Glitch: a pulse source with a narrow pulse (generator option if fitted, or a 20 ns pulse into CH1) at 1 ms/div, k =
    64: the compressed read holds the pulse top in the pair of its block (`compress-check` covers it when the pulse is
    in the compared middle of the record). Without a pulse source: skip and leave the glitch claim at host level.
-6. Waveform rate before / after (the batch draw path, the only one: ADR 0059). Per time base 1 us, 10 us, 100 us/div,
-   1 and 2 channels, Auto depth, probe comp on CH1 (CH2), Normal trigger: read `:SYSTem:STATe?` twice 10 s apart
+6. Waveform rate before / after (the batch draw path, ADR 0059). Select Vectors for both runs. Per time base
+   1 us, 10 us, 100 us/div, 1 and 2 channels, Auto depth, probe comp on CH1 (CH2), Normal trigger, read
+   `:SYSTem:STATe?` twice 10 s apart
    (frames acquired / used per second) with `acq.compress` absent, then with `acq.compress = on` and a restart.
    Record: frames per batch (`acquire_batch` log line), acquired/s, used/s, dropped/s, CPU of oos-ui (`top -H -d 1`).
-7. Picture: screenshots with and without compression at 10 us/div, lines and dots, probe comp on CH1. Edges at the
-   same columns, flat tops the same thickness. Then STOP: measurements (Vpp, Vavg, Freq) equal with and without
-   compression (the record is raw), and `:WAV:DATA?` in RAW mode returns the full record.
-8. Fall-backs: switch on zoom, the mask test, Single, Peak, 20 MHz limit, roll: `compress k` in `:SYSTem:STATe?`
-   (the factor of the last batch read, 1 = raw) drops to 1 at once, no `raw read of the newest frame` errors in
-   /tmp/oos-ui.log.
+7. Picture: at 10 us/div with probe comp on CH1, record applied depth, sample rate and `compress k` with the opt-in
+   enabled. Dots On should report 1 and preserve individual dot positions and weights in the earlier records as well
+   as the newest. Compare those deposits with their raw samples. Auto and Vectors should report the same factor
+   above 1 in an eligible view. Compare their pictures with compression disabled for edge columns and flat-top
+   thickness. Then STOP: measurements (Vpp, Vavg, Freq) should agree with and without compression, and
+   `:WAV:DATA?` in RAW mode should return the full record. This check is pending on hardware.
+8. Fall-backs: select Vectors in a compression-eligible view. Before each switch, confirm that `compress k` in
+   `:SYSTem:STATe?` (the factor of the last batch read) is above 1. Enable zoom, the mask test, Single, Peak, the
+   20 MHz limit and roll one at a time, restoring the eligible view between checks. After each switch, the factor
+   should drop to 1 and /tmp/oos-ui.log should show no `raw read of the newest frame` errors.
 
 Record the results here; flip the default only after steps 2, 6 and 7 pass.
 

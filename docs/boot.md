@@ -15,6 +15,10 @@ whole removable media and built-in SD readers (Linux device type `SD`, macOS bus
 of 1 to 128 GiB. An internal fixed disk, eMMC, partition or device outside that range is
 refused. Regular image files remain supported. Reader classification is host-tested, not yet verified on hardware.
 
+The installer and boot selector open the target for reading and writing at the start of a card operation with
+`--execute`. They keep that card open for layout checks, backups, writes and readback, including the installer's
+optional fallback copy and boot selection. Dry runs and `switch.py show` open the target read-only.
+
 ## Card layout (Rockchip legacy "parameter" layout)
 
 Partition table: the stock PARM CMDLINE. Offsets there are relative to LBA 0x2000; the table below is absolute. Verified on
@@ -195,8 +199,10 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    `/oos/splash.ppm`, checklist with times) while its hardware thread waits for the `end` line. No demo signals, and
    no restart between the start-up screen and the hardware. rcS starts it through `/bin/oos-ui-loop`, which starts
    oos-ui again 2 s after it exits; after the third abnormal exit since the last run of 600 s it waits 10 s, then
-   30 s, outside an update's trial ([exit ledger](memory.md#exit-ledger)). `touch /tmp/oos-ui.off` before stopping
-   oos-ui keeps it off.
+   30 s, and starts oos-ui with `--safe`, outside an update's trial ([exit ledger](memory.md#exit-ledger)): default
+   settings, and the saved setup set aside when `/oos` is mounted writable, the update state can be read and no trial
+   is pending; otherwise the card's copy stays and that run keeps its setups in RAM only. `touch /tmp/oos-ui.off`
+   before stopping oos-ui keeps it off.
 4c. `oos-update boot` ([update.md](update.md)), early in rcS: finishes a staged kexec install from the rollback
    region or reconciles an interrupted completion before counting a trial; staged candidates are never rollback images.
    Otherwise counts the start of an image on trial; one that already started once
