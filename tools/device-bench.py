@@ -282,14 +282,13 @@ RUN_STATE = ":TRIG:STAT?"
 
 def ask(link, query):
     """The answer to `query`, or None when the scope refuses it (a channel the model lacks, a generator that is not
-    fitted): the `:SYST:ERR?` sent right behind it answers first then, so a refusal costs no timeout."""
+    fitted). OOS answers a refused query too, with the error's text, and keeps the error in its queue: the
+    `:SYST:ERR?` sent right behind it always gives a second line, read here so the next answer is the next query's."""
     link.send(query)
     link.send(":SYST:ERR?")
     first = link.reply(what=repr(query)).decode(errors="replace").strip()
-    if ERROR_ANSWER.match(first):
-        return None
-    link.reply(what=":SYST:ERR?")
-    return first
+    error = link.reply(what=":SYST:ERR?").decode(errors="replace").strip()
+    return None if ERROR_ANSWER.match(first) or not error.startswith("0,") else first
 
 
 def drain_errors(link):
@@ -464,6 +463,16 @@ def restore(link, values, shield=None):
             if got is None or not restored(query, values[query], got, single):
                 failed.add(query)
                 missing.append(f"{setting(query)}: wanted {values[query]!r}, reads {got!r}")
+        # `*RST` cleared the table of the arbitrary waveform, and no query reads it: the function comes back, the
+        # waveform does not
+        arb = values.get(":SOUR:FUNC?", "").strip().upper().startswith("ARB")
+        if arb and not held:
+            missing.append(":SOUR:ARB:DATA: the arbitrary waveform, cleared by *RST and read by no query, is not "
+                           "restored; load it again")
+        if on and GEN_OUTPUT not in settled and arb:
+            # the default table, not the user's waveform, would reach whatever the output is wired to
+            settled.add(GEN_OUTPUT)
+            missing.append(f"{setting(GEN_OUTPUT)}: left off, the arbitrary waveform is not restored")
         if on and GEN_OUTPUT not in settled:
             wrong = [q for q in generator if q not in values or q in failed]
             if wrong:
@@ -672,6 +681,11 @@ def main(argv=None):
         except KeyboardInterrupt:
             print("device-bench: interrupted (Ctrl-C); the setup is back as it was", file=sys.stderr)
             return INTERRUPTED
+        except LinkError as error:
+            # an Auto run (a triggered one writes the failure into its result): the restore, on a new connection,
+            # brought the setup back, or it was not changed yet
+            print(f"device-bench: link lost: {error}; the setup is back as it was", file=sys.stderr)
+            return 1
         if not o.check and "failure" in run:
             failure = run["failure"]
             context = ""

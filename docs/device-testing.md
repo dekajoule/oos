@@ -229,7 +229,8 @@ again by hand or load a saved setup. Among it:
 - segmented recording (`:ACQuire:SEGMents`, `:INTerval`, `:ULTRa:MAXFrame`) and the experimental hardware switches
   `:ACQuire:AVERages:HARDware` and `:ACQuire:SEGMents:HARDware`: switching them back on starts a recording, or a
   function not verified on the unit, that the user did not start;
-- the generator's arbitrary waveform (`:SOURce:ARB:DATA` has no query).
+- the generator's arbitrary waveform (`:SOURce:ARB:DATA` has no query): when the saved function is `ARB`, the tool
+  names the waveform as not restored, and an output that was on stays off, since it would carry the default table.
 
 A restore is incomplete when no new connection can be made, a command is refused, a value read back differs, or the link
 drops or a second Ctrl-C stops it before every value is confirmed. The tool then names each such setting on stderr and
@@ -240,7 +241,7 @@ written however the run ends. The exit statuses of a measuring run:
 | Exit | Meaning |
 |---|---|
 | 0 | complete, setup restored (with `--baseline`: no step back) |
-| 1 | the measurement failed (a triggered repeat, or a link error in Auto, which also shows a traceback) or, with `--baseline`, a step back; setup restored |
+| 1 | the measurement failed (a triggered repeat, or a link error in Auto, one line `link lost: ...`) or, with `--baseline`, a step back; setup restored |
 | 2 | results that cannot be compared (`--check`, `--compare`) |
 | 3 | the setup is not restored in full: the lines under `not_restored` name what needs attention |
 | 130 | interrupted with Ctrl-C; setup restored, the result is written with `"valid": false` |

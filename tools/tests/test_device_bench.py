@@ -75,8 +75,9 @@ LATE = object()
 
 class BenchLink:
     """A scope as the bench sees it over SCPI, with its settings as state: a setter changes the value its query
-    answers, `*RST` puts DEFAULTS back, a refused command or query leaves its error in the queue (and a query no
-    answer); a header in `absent` (a channel or generator the model lacks) is refused with its error, query or not.
+    answers, `*RST` puts DEFAULTS back, a refused command leaves its error in the queue; a header in `absent` (a
+    channel or generator the model lacks) is refused with its error, query or not, and a refused query, as in OOS,
+    also answers with the error's text.
     The counters of the OOS state line come from `states`; `sweeps` answer `:TRIG:SWE?` between the first `*RST` and
     the restore's `:SOUR:OUTP OFF`, the part the bench measures. `connect` is the bench's `Link`: a new connection
     to the same scope (its settings, error queue and log of commands), with replies of its own; with `connections`
@@ -126,6 +127,8 @@ class BenchLink:
             raise self.errors[command]
         if command.startswith(tuple(self.absent)):
             self.queue.append('-241,"Hardware missing"')
+            if command.endswith("?") or command.startswith(":SYST:GET?"):
+                self.out.append('-241,"Hardware missing"')
         elif command.endswith("?") or command.startswith(":SYST:GET?"):
             answer = self.answer(command)
             if answer is not None:
@@ -347,10 +350,10 @@ class Bench(unittest.TestCase):
                     self.assertEqual(result["mode"], "triggered")
                     self.assertIn("lost identification reply", diagnostic)
                 else:
-                    with self.assertRaises(bench.LinkError) as raised:
-                        self.fixture([], link=link)
-                    self.assertIs(raised.exception, error)
-                    commands = link.commands
+                    status, _, _, diagnostic, commands = self.fixture([], link=link)
+                    self.assertEqual(status, 1)
+                    self.assertEqual(diagnostic, "device-bench: link lost: lost identification reply; the setup is "
+                                                 "back as it was\n", "one line, no traceback")
                 self.assertEqual(commands, ["*IDN?"], "before the snapshot nothing was changed")
 
     def test_triggered_identification_failure_saves_invalid_result(self):
@@ -390,10 +393,11 @@ class Bench(unittest.TestCase):
     def test_a_partial_setup_failure_restores_the_snapshot(self):
         refused = bench.LinkError("no reply to the time base")
         link = BenchLink([], errors={":TIM:SCAL 1e-06": refused})
-        with self.assertRaises(bench.LinkError) as raised:
-            self.fixture([], link=link)
-        self.assertIs(raised.exception, refused, "the run's own error comes out after the restore")
-        self.assert_cleanup(link.commands)
+        status, _, _, diagnostic, commands = self.fixture([], link=link)
+        self.assertEqual(status, 1)
+        self.assertEqual(diagnostic, "device-bench: link lost: no reply to the time base; the setup is back as it "
+                                     "was\n", "the run's own error comes out after the restore, as one line")
+        self.assert_cleanup(commands)
         link = BenchLink([], errors={":TIM:SCAL 1e-06": refused})
         status, result, _, diagnostic, commands = self.fixture([], "--triggered", link=link)
         self.assertEqual(status, 1)
@@ -538,6 +542,31 @@ class Bench(unittest.TestCase):
         restore = restore[len(restore) - restore[::-1].index(":SYST:STAT?"):]
         self.assertFalse([c for c in restore if c.startswith((":SOUR", ":CHAN3", ":CHAN4"))],
                          "what the scope lacks is neither asked nor set")
+
+    def test_a_refused_query_does_not_shift_the_answers_after_it(self):
+        # the refused query answers with its error and leaves it in the queue: two lines, both read by `ask`
+        link = BenchLink([(40, 35)] * 4, absent=(":TIM:XY:Z",))
+        status, result, _, diagnostic, commands = self.fixture([], link=link)
+        self.assertEqual((status, diagnostic), (0, ""))
+        self.assertNotIn("not_restored", result)
+        self.assertNotIn(":TIM:XY:Z CHAN3", commands, "what the scope refuses is not set")
+        self.assertIn(":TIM:MODE XY", settings(restore_part(commands)), "the next value is its own")
+        self.assert_cleanup(commands)
+
+    def test_an_arbitrary_waveform_is_named_and_its_output_stays_off(self):
+        for was in ("1", "0"):
+            with self.subTest(output=was):
+                link = BenchLink([(40, 35)] * 4, setup=dict(USER, **{":SOUR:FUNC?": "ARB", ":SOUR:OUTP?": was}))
+                status, result, _, _, commands = self.fixture([], link=link)
+                self.assertEqual(status, bench.NOT_RESTORED)
+                self.assertNotIn(":SOUR:OUTP ON", settings(restore_part(commands)))
+                self.assertEqual(link.state[":SOUR:OUTP?"], "0", "the default table does not reach the output")
+                self.assertEqual(link.state[":SOUR:FUNC?"], "ARB")
+                lines = [":SOUR:ARB:DATA: the arbitrary waveform, cleared by *RST and read by no query, is not "
+                         "restored; load it again"]
+                if was == "1":
+                    lines.append(":SOUR:OUTP: left off, the arbitrary waveform is not restored")
+                self.assertEqual(result["not_restored"], lines)
 
     def test_a_refused_restore_names_what_needs_attention(self):
         link = BenchLink([(40, 35)] * 4, refuse=(":CHAN1:SCAL 0.5",))
