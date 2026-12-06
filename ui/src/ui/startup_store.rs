@@ -48,10 +48,7 @@ enum Quarantined {
 /// `safe_start` on the files given; whether automatic storage may write the card for the rest of the process: after
 /// a setup was set aside, or when there was none to set aside.
 fn safe_start_in(ui: &mut super::Ui, ram: &Path, card: &Path, mounts: &str, state: &Path) -> bool {
-    if let Err(e) = std::fs::remove_file(ram).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
-    {
-        eprintln!("oos-ui: safe start: {}: {}", ram.display(), e);
-    }
+    drop_ram_copy(ram);
     ui.toast("Safe start: defaults");
     let kept = match quarantine(card, mounts, state) {
         Ok(Quarantined::SetAside(bad)) => {
@@ -69,11 +66,38 @@ fn safe_start_in(ui: &mut super::Ui, ram: &Path, card: &Path, mounts: &str, stat
     false
 }
 
+/// Removes the RAM copy, so a restart without `--safe` in this boot does not load it again. When it cannot be removed
+/// (its directory not writable), it is emptied instead: an empty setup restores the defaults. Both failures are
+/// logged; nothing else can be done about it.
+fn drop_ram_copy(ram: &Path) {
+    let Err(e) = std::fs::remove_file(ram) else { return };
+    if e.kind() == ErrorKind::NotFound {
+        return;
+    }
+    eprintln!("oos-ui: safe start: {}: not removed: {}", ram.display(), e);
+    match std::fs::write(ram, "") {
+        Ok(()) => eprintln!("oos-ui: safe start: {}: emptied instead", ram.display()),
+        Err(e) => eprintln!("oos-ui: safe start: {}: not emptied either: {}", ram.display(), e),
+    }
+}
+
 /// Renames `card` to `<card>.bad`, the older ones on to `.bad.1` and `.bad.2`, the oldest dropped; the directory
 /// synced. Kept when its directory is not mounted writable by the text of /proc/mounts (`mounts`), or the update
 /// state (`state`) names an image on trial or cannot be read: the start-up watcher judges a trial, and a set-aside
-/// setup must not count against the image. NoSetup when the card may be written but holds no `card`.
+/// setup must not count against the image. NoSetup when the card may be written but holds no `card`. An error
+/// leaves `card` itself in place (older `.bad` copies may have moved on already).
 fn quarantine(card: &Path, mounts: &str, state: &Path) -> std::io::Result<Quarantined> {
+    quarantine_with(card, mounts, state, oos_hal::fsutil::sync_dir)
+}
+
+/// `quarantine` with the directory sync given (`sync`). Once `card` is renamed it counts as set aside: a failed sync
+/// is only logged, since the rename is done and later writes to the card are fine.
+fn quarantine_with(
+    card: &Path,
+    mounts: &str,
+    state: &Path,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<Quarantined> {
     let Some(dir) = card.parent() else { return Ok(Quarantined::Kept) };
     if !writable(mounts, dir) || oos_hal::update::State::load(state).map_or(true, |s| s.trial.is_some()) {
         return Ok(Quarantined::Kept);
@@ -93,7 +117,9 @@ fn quarantine(card: &Path, mounts: &str, state: &Path) -> std::io::Result<Quaran
         }
     }
     std::fs::rename(card, bad(0))?;
-    oos_hal::fsutil::sync_dir(card)?;
+    if let Err(e) = sync(card) {
+        eprintln!("oos-ui: safe start: {}: directory not synced: {}", card.display(), e);
+    }
     Ok(Quarantined::SetAside(bad(0)))
 }
 
@@ -535,6 +561,60 @@ mod tests {
         assert_eq!(card.read("oos-ui.setup").as_deref(), Some("kept"));
         assert!(!safe_start_in(&mut ui, &ram, &card.setup(), &card.mounts, &card.dir.join("state")), "no RAM copy");
         assert_eq!(card_of_run(Some(card.setup()), true), None);
+    }
+
+    #[test]
+    fn a_failed_directory_sync_after_the_rename_still_counts_as_set_aside() {
+        let card = Card::new("sync", Some("rw"));
+        std::fs::write(card.setup(), "crashing").unwrap();
+        let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
+        let bad = card.dir.join("oos-ui.setup.bad");
+        assert_eq!(
+            quarantine_with(&card.setup(), &card.mounts, &card.dir.join("state"), failing).unwrap(),
+            Quarantined::SetAside(bad)
+        );
+        assert_eq!(card.read("oos-ui.setup"), None);
+        assert_eq!(card.read("oos-ui.setup.bad").as_deref(), Some("crashing"));
+    }
+
+    #[test]
+    fn a_failed_rotation_leaves_the_card_setup_in_place_and_keeps_to_ram() {
+        let card = Card::new("rotation", Some("rw"));
+        std::fs::write(card.setup(), "crashing").unwrap();
+        std::fs::write(card.dir.join("oos-ui.setup.bad.1"), "older").unwrap();
+        // `.bad.1` cannot move onto a directory that is not empty: the rotation fails before the card's rename
+        std::fs::create_dir(card.dir.join("oos-ui.setup.bad.2")).unwrap();
+        std::fs::write(card.dir.join("oos-ui.setup.bad.2").join("x"), "").unwrap();
+        assert!(quarantine(&card.setup(), &card.mounts, &card.dir.join("state")).is_err());
+        assert_eq!(card.read("oos-ui.setup").as_deref(), Some("crashing"));
+        let mut ui = crate::ui::Ui::new(crate::wave::Source::Demo { t: 0.0 });
+        let ram = card.dir.join("ram.setup");
+        assert!(!safe_start_in(&mut ui, &ram, &card.setup(), &card.mounts, &card.dir.join("state")), "RAM only");
+        assert_eq!(card.read("oos-ui.setup").as_deref(), Some("crashing"));
+    }
+
+    #[test]
+    fn a_ram_copy_that_cannot_be_removed_is_emptied() {
+        use std::os::unix::fs::PermissionsExt;
+        let card = Card::new("ram-locked", None);
+        let tmp = card.dir.join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let ram = tmp.join("oos-ui.setup");
+        std::fs::write(&ram, "crashing").unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        drop_ram_copy(&ram);
+        let left = std::fs::read_to_string(&ram);
+        mode(0o755);
+        match left {
+            // the directory refused the removal, the file itself could still be written
+            Ok(text) => assert_eq!(text, "", "an empty setup restores the defaults"),
+            // a user the directory's mode does not hold back (root) removed it
+            Err(e) => assert_eq!(e.kind(), ErrorKind::NotFound),
+        }
+        let (m, bad) = crate::store::parse_setup_lenient("");
+        assert!(bad.is_empty());
+        assert!(m == crate::model::Model::default(), "an empty setup is the default setup");
     }
 
     #[test]
