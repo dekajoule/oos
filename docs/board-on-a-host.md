@@ -61,7 +61,8 @@ executor.
 - **Calibration:** the folder of `Spawn::cal_dir` (`--cal`), read by `afe::Cal::load_from`, `adc::CalAdc::load`,
   `la::Cal::load` and `afg::Cal::load`, again after a self-calibration. The first two look in the constant `/oos/cal`
   first, through its selection record (`self-cal.md` 7.3).
-  `selfcal::save` and the core trim (`cal.core_offset = tight`) write to `/oos/cal`.
+  `selfcal::save` publishes a new set in `/oos/cal` (`self-cal.md` 7.3); the core trim (`cal.core_offset = tight`)
+  writes its own file there.
 - **Switches of `/oos/system.conf`**, each read once into a `static` (12 `OnceLock` in `hw/`): `acq.prearm`,
   `acq.frame0`, `zone.batch`, `trig.serial_hw`, `trig.hw_status`, `dvm.hw`, `mask.hw`, `zone.hw`, `mask.map.*`,
   `cal.core_offset`.

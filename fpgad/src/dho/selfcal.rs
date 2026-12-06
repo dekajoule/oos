@@ -74,7 +74,8 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     let var = get("--var").map_or(Ok(2), |v| v.parse::<usize>()).map_err(|e| e.to_string())?.min(3);
     let limit = get("--limit").map_or(Ok(usize::MAX), |v| v.parse::<usize>()).map_err(|e| e.to_string())?;
     let rigol = cal_dir();
-    let cal = afe::Cal::load(&rigol).map_err(|e| format!("{}: {}", rigol, e))?;
+    let sel = oos_hal::dho::calfile::selection(oos_hal::dho::calfile::OOS_CAL_DIR);
+    let (sel, cal, cal_adc) = tables(sel, &rigol, &mut std::io::stderr())?;
     let block = cal.block(var, ch);
     let entries = sc::entries_of(&block);
     let tuples: Vec<[i32; 7]> = match get("--tuple") {
@@ -104,7 +105,6 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
         let mut bar = bar_checked()?;
         let mut afe_bus = afe::GpioAfe::open().map_err(|e| format!("AFE GPIO: {}", e))?;
         // a full configuration of the channel first, so the AFE shadows match the unit (ADC mode = this channel only)
-        let cal_adc = adc::CalAdc::load(&rigol).ok();
         let mut state = seq::State::handover(1, cal_adc.as_ref());
         let st = Settings { mask: 1 << ch, trig_src: ch as u32 + 1, afe: true, ..Settings::default() };
         let (steps, _) = state.configure(&st, Some(&cal), cal_adc.as_ref())?;
@@ -116,6 +116,7 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
             ch,
             var,
             rigol: &rigol,
+            sel: &sel,
             cal: &cal,
             block: &block,
             entries: &entries,
@@ -131,7 +132,7 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (tuples, block);
+        let _ = (tuples, block, sel, cal_adc);
         Err("selfcal --execute needs the unit (Linux)".into())
     }
 }
@@ -151,6 +152,21 @@ fn selfcal_dry(what: &str, ch: usize, cal: &afe::Cal, entries: &[oos_hal::dho::s
     eprintln!("oos-fpgad: dry run; add --execute (writes AFE registers and the offset DAC of CH{} only)", ch + 1);
 }
 
+/// The tables a self-calibration runs on (the front ends', the ADC's), both read from the folder of OOS's selection
+/// `sel`, resolved once by the caller (else from `rigol`), with `sel`: a publication is based on it and refuses to
+/// replace another one made meanwhile (`calfile::publish`), and the two tables never come from different sets. A
+/// record that was not followed is said on `warn` first (`Selection::rejected`).
+type Tables = (oos_hal::dho::calfile::Selection, afe::Cal, Option<oos_hal::dho::adc::CalAdc>);
+
+fn tables(sel: oos_hal::dho::calfile::Selection, rigol: &str, warn: &mut dyn std::io::Write) -> Result<Tables, String> {
+    if let Some(w) = sel.rejected() {
+        let _ = writeln!(warn, "oos-fpgad: {w}");
+    }
+    let (cal, _) = afe::Cal::load_with(&sel.dir, rigol).map_err(|e| format!("{}: {}", rigol, e))?;
+    let cal_adc = oos_hal::dho::adc::CalAdc::load_from(&sel.dir, rigol).ok();
+    Ok((sel, cal, cal_adc))
+}
+
 /// What `selfcal` read from its options and the calibration files, for the runs on the unit.
 #[cfg(target_os = "linux")]
 struct Job<'a> {
@@ -159,6 +175,8 @@ struct Job<'a> {
     ch: usize,
     var: usize,
     rigol: &'a str,
+    /// the selection the tables were read from (`tables`): what a publication is based on
+    sel: &'a oos_hal::dho::calfile::Selection,
     cal: &'a afe::Cal,
     block: &'a Vec<afe::Rec>,
     entries: &'a [oos_hal::dho::selfcal::Entry],
@@ -194,7 +212,7 @@ fn on_unit<T>(
     run(&mut unit)
 }
 
-/// `selfcal adc`: only the ADC core gains/offsets of the channel; --save writes /oos/cal.
+/// `selfcal adc`: only the ADC core gains/offsets of the channel; --save publishes a new set in /oos/cal.
 #[cfg(target_os = "linux")]
 fn selfcal_adc(
     x: &Job,
@@ -227,15 +245,22 @@ fn selfcal_adc(
             row(base, &|n| CalAdc::off_at(ch, n))
         );
         if has("--save") {
-            calfile::save(calfile::OOS_CAL_DIR, "cal_adc.hex", new.payload(), calfile::now())
+            let p = calfile::publish(
+                calfile::OOS_CAL_DIR,
+                x.rigol,
+                &[("cal_adc.hex", new.payload())],
+                calfile::now(),
+                x.sel.selected,
+            )
                 .map_err(|e| e.to_string())?;
-            println!("  saved {}/cal_adc.hex", calfile::OOS_CAL_DIR);
+            println!("  published {}", p);
         }
         Ok(())
     })
 }
 
-/// `selfcal all`: the whole self-cal of the channel through hal (as System > Self-cal); --save writes /oos/cal.
+/// `selfcal all`: the whole self-cal of the channel through hal (as System > Self-cal); --save publishes a new set in
+/// /oos/cal.
 #[cfg(target_os = "linux")]
 fn selfcal_all(
     x: &Job,
@@ -262,9 +287,7 @@ fn selfcal_all(
         })?;
         println!("  {} configurations, largest change {:.2} %", r.measured, r.worst * 100.0);
         if has("--save") {
-            for f in sc::save(&r, rigol)? {
-                println!("  saved {}", f);
-            }
+            println!("  published {}", sc::save(&r, rigol, x.sel.selected)?);
         }
         Ok(())
     })
@@ -287,7 +310,7 @@ fn selfcal_afe(x: &Job, bar: Bar1, afe_bus: afe::GpioAfe, state: &seq::State) ->
     Ok(())
 }
 
-/// `selfcal zero`: the AFE zero trims against the table; --save writes /oos/cal.
+/// `selfcal zero`: the AFE zero trims against the table; --save publishes a new set in /oos/cal.
 #[cfg(target_os = "linux")]
 fn selfcal_zero(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::Instant) -> Result<(), String> {
     use oos_hal::dho::{calfile, selfcal as sc};
@@ -296,11 +319,12 @@ fn selfcal_zero(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::Insta
     let z = sc::afe_zero(hw, a, cal.zero_trims(ch))?;
     println!("  new  {:?}\n  table {:?}  ({:.1} s)", z, cal.zero_trims(ch), t0.elapsed().as_secs_f64());
     if has("--save") {
-        let (b, from) =
-            calfile::load_first("cal_afe_zero.hex", &[calfile::OOS_CAL_DIR, rigol]).ok_or("no cal_afe_zero.hex")?;
+        let (b, from) = calfile::current_in("cal_afe_zero.hex", &x.sel.dir, rigol).ok_or("no cal_afe_zero.hex")?;
         let p = sc::zero_payload(calfile::parse(&b).map_err(|e| format!("{:?}", e))?, ch, &z);
-        calfile::save(calfile::OOS_CAL_DIR, "cal_afe_zero.hex", &p, calfile::now()).map_err(|e| e.to_string())?;
-        println!("  saved {}/cal_afe_zero.hex (base: {})", calfile::OOS_CAL_DIR, from);
+        let set =
+            calfile::publish(calfile::OOS_CAL_DIR, rigol, &[("cal_afe_zero.hex", &p)], calfile::now(), x.sel.selected)
+            .map_err(|e| e.to_string())?;
+        println!("  published {} (base: {})", set, from);
     }
     Ok(())
 }
@@ -331,7 +355,8 @@ fn selfcal_probe(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), Strin
     Ok(())
 }
 
-/// `selfcal entry|vertical`: the gain configurations against the table; vertical --save writes /oos/cal.
+/// `selfcal entry|vertical`: the gain configurations against the table; vertical --save publishes a new set in
+/// /oos/cal.
 #[cfg(target_os = "linux")]
 fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::Instant) -> Result<(), String> {
     use oos_hal::dho::{calfile, selfcal as sc};
@@ -365,11 +390,54 @@ fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::I
         let keys: Vec<i64> = (0..801).map(|i| cal.key(i)).collect();
         let mut nb = block.clone();
         sc::rebuild_scales(&mut nb, &keys, &got);
-        let (b, from) =
-            calfile::load_first("cal_vertical.hex", &[calfile::OOS_CAL_DIR, rigol]).ok_or("no cal_vertical.hex")?;
+        let (b, from) = calfile::current_in("cal_vertical.hex", &x.sel.dir, rigol).ok_or("no cal_vertical.hex")?;
         let p = sc::vertical_payload(calfile::parse(&b).map_err(|e| format!("{:?}", e))?, &[(var, ch, nb)])?;
-        calfile::save(calfile::OOS_CAL_DIR, "cal_vertical.hex", &p, calfile::now()).map_err(|e| e.to_string())?;
-        println!("  saved {}/cal_vertical.hex block group {} CH{} (base: {})", calfile::OOS_CAL_DIR, var, ch + 1, from);
+        let set =
+            calfile::publish(calfile::OOS_CAL_DIR, rigol, &[("cal_vertical.hex", &p)], calfile::now(), x.sel.selected)
+            .map_err(|e| e.to_string())?;
+        println!("  published {} block group {} CH{} (base: {})", set, var, ch + 1, from);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use oos_hal::dho::calfile::{self, Selected};
+
+    /// The tables come from the selection resolved before them: a publication between the resolution and the reads
+    /// does not give AFE and ADC tables of different sets.
+    #[test]
+    fn the_tables_come_from_the_selection_resolved_once() {
+        let root = std::env::temp_dir().join(format!("oos-fpgad-selfcal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (oos, rigol) = (root.join("oos"), root.join("rigol"));
+        std::fs::create_dir_all(&oos).unwrap();
+        let (oos, rigol) = (oos.to_str().unwrap(), rigol.to_str().unwrap());
+        oos_hal::dho::madeup::write(rigol).unwrap();
+        let first = [7u8; 0x738];
+        calfile::publish(oos, rigol, &[("cal_adc.hex", &first)], calfile::now(), Selected::Legacy).unwrap();
+        let sel = calfile::selection(oos);
+        assert_eq!(sel.selected, Selected::Set(1));
+        // another publication after the selection was resolved, before the tables are read
+        let swapped = oos_hal::dho::madeup::payloads([1, 0, 2, 3]);
+        let zero = &swapped.iter().find(|(n, _)| *n == "cal_afe_zero.hex").unwrap().1;
+        let second = [9u8; 0x738];
+        let new = [("cal_adc.hex", &second[..]), ("cal_afe_zero.hex", &zero[..])];
+        calfile::publish(oos, rigol, &new, calfile::now(), Selected::Set(1)).unwrap();
+        let mut said = Vec::new();
+        let (sel, cal, adc) = super::tables(sel, rigol, &mut said).unwrap();
+        assert_eq!((sel.selected, adc.unwrap().payload()), (Selected::Set(1), &first[..]));
+        assert!(said.is_empty());
+        let (now, cal2, adc2) = super::tables(calfile::selection(oos), rigol, &mut said).unwrap();
+        assert_eq!((now.selected, adc2.unwrap().payload()), (Selected::Set(2), &second[..]));
+        assert_ne!(cal.zero_trims(0), cal2.zero_trims(0), "the AFE table of set 1, not of set 2");
+        // a selected set that is not complete is not followed, and selfcal says so before it reads the tables
+        std::fs::remove_file(root.join("oos/set-0002/cal_adc.hex")).unwrap();
+        let (sel, _, _) = super::tables(calfile::selection(oos), rigol, &mut said).unwrap();
+        assert_eq!(sel.selected, Selected::Legacy);
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.starts_with("oos-fpgad: calibration selection rejected: set-0002 not complete"), "{said}");
+        assert!(said.ends_with("; using the earlier files\n"), "{said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

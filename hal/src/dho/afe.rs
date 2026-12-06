@@ -106,8 +106,8 @@ impl Cal {
         Self::load_with(&crate::dho::calfile::own_dir(crate::dho::calfile::OOS_CAL_DIR), dir)
     }
 
-    /// `load_from` with OOS's own folder `own`.
-    pub(crate) fn load_with(own: &str, dir: &str) -> std::io::Result<(Cal, Vec<(String, String)>)> {
+    /// `load_from` with OOS's own folder `own` (`calfile::selection(..).dir`).
+    pub fn load_with(own: &str, dir: &str) -> std::io::Result<(Cal, Vec<(String, String)>)> {
         let mut from = Vec::new();
         let mut rd = |n: &str| {
             let (b, d) = crate::dho::calfile::current_in(n, own, dir).ok_or_else(|| {

@@ -209,6 +209,8 @@ struct Loop<P: port::Port> {
     out: HwShared,
     cal: Option<afe::Cal>,
     cal_adc: Option<oos_hal::dho::adc::CalAdc>,
+    /// the selection of OOS's calibration set `cal` and `cal_adc` were read from (`load_cal`)
+    cal_sel: oos_hal::dho::calfile::Selected,
     /// the core trim, with the matched core offsets (`trim.rs`)
     trim: TrimRun,
     /// LA pod zero codes (cal_la.hex, read only)
@@ -266,20 +268,22 @@ impl<P: port::Port> Loop<P> {
     /// parts of the loop with nothing done yet.
     fn new(hw: port::Hw<P>, app_mask: u32, program_afe: bool, cal_dir: String, out: HwShared) -> Loop<P> {
         use oos_hal::dho::boot::Clock;
-        use oos_hal::dho::{adc, seq};
+        use oos_hal::dho::seq;
         let status = |s: String| report(&out, s);
         let port::Hw { bar, c2h, afe: afe_bus, lines, mut clock, port: unit } = hw;
-        let cal = match afe::Cal::load_from(&cal_dir) {
-            Ok((c, from)) => {
+        let (sel, cal, mut cal_adc) = load_cal(oos_hal::dho::calfile::OOS_CAL_DIR, &cal_dir);
+        let cal = match cal {
+            Some((c, from)) => {
                 status(format!(
                     "calibration: {}",
                     from.iter().map(|(n, d)| format!("{} from {}", n, d)).collect::<Vec<_>>().join(", ")
                 ));
                 Some(c)
             }
-            Err(_) => None,
+            None => None,
         };
-        let mut cal_adc = adc::CalAdc::load(&cal_dir).ok();
+        report_rejected(&out, &sel);
+        let cal_sel = sel.selected;
         // the core trim, with the matched core offsets: only with `cal.core_offset = tight` (key off = the cal_adc.hex
         // above, unchanged; `trim.rs`)
         let trim = TrimRun::new(cal_adc.as_mut());
@@ -307,6 +311,7 @@ impl<P: port::Port> Loop<P> {
             out,
             cal,
             cal_adc,
+            cal_sel,
             trim,
             la_cal,
             state,
@@ -524,7 +529,6 @@ impl<P: port::Port> Loop<P> {
     /// `adc_cores`: nothing armed, no segments recorded, no stream; the new tables are loaded when it succeeded, and the
     /// next pass configures again. The result goes to `Shared::cal_result`.
     fn calibrate(&mut self, chans: &[usize], zero: bool, adc_cores: bool) {
-        use oos_hal::dho::adc;
         let status = |s: String| report(&self.out, s);
         disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
         if self.armed.unconfirmed {
@@ -533,6 +537,9 @@ impl<P: port::Port> Loop<P> {
         }
         seg_abort(&mut self.segrun, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock, &self.out);
         self.slow.stop(&mut self.state, &mut self.bar);
+        let oos = oos_hal::dho::calfile::OOS_CAL_DIR;
+        // the selection the tables in use came from: a set published by another since is not overwritten
+        let before = self.cal_sel;
         let res = match (self.afe_bus.as_mut(), self.cal.as_ref()) {
             (Some(afe), Some(c)) => {
                 let cancel_out = self.out.clone();
@@ -550,7 +557,7 @@ impl<P: port::Port> Loop<P> {
                     adc_new: None,
                 };
                 let adc_base = if adc_cores { self.cal_adc.as_ref() } else { None };
-                self_cal(&mut unit, c, adc_base, (chans, zero), &self.cal_dir, &self.out)
+                self_cal(&mut unit, c, adc_base, (chans, zero), (&self.cal_dir, before), &self.out)
             }
             _ => Err("self-cal needs the AFE bus (--afe) and the calibration files".into()),
         };
@@ -562,10 +569,13 @@ impl<P: port::Port> Loop<P> {
                 Err(e) => format!("failed: {}", e),
             }
         ));
-        // the new tables take effect at the next set-up
-        if res.is_ok() {
-            self.cal = afe::Cal::load(&self.cal_dir).ok();
-            self.cal_adc = adc::CalAdc::load(&self.cal_dir).ok();
+        // the new tables take effect at the next set-up; also after a publication that failed once its set was
+        // selected (the last directory sync), or when another publication changed the selection, as every later
+        // reader takes that set
+        if res.is_ok() || oos_hal::dho::calfile::selection(oos).selected != before {
+            let (sel, cal, cal_adc) = load_cal(oos, &self.cal_dir);
+            report_rejected(&self.out, &sel);
+            (self.cal_sel, self.cal, self.cal_adc) = (sel.selected, cal.map(|(c, _)| c), cal_adc);
             // the matched offsets over the new trims; every mode is matched again from there
             self.trim.recalibrated(self.cal_adc.as_mut());
         }
@@ -839,16 +849,45 @@ fn cut_wait(
     g.stop_view.is_some()
 }
 
+/// The front ends' calibration tables with the folder of each file (`afe::Cal::load_from`).
+#[cfg(any(target_os = "linux", test))]
+type AfeCal = (afe::Cal, Vec<(String, String)>);
+
+/// The calibration tables (the front ends', with the folder of each file, and the ADC's) of OOS's selected set in
+/// `oos_dir`, else of `cal_dir` (`afe::Cal::load`, `adc::CalAdc::load`), read from the selection resolved once, with
+/// that selection: what a self-calibration on these tables is based on (`calfile::publish`), and its note.
+#[cfg(any(target_os = "linux", test))]
+fn load_cal(
+    oos_dir: &str,
+    cal_dir: &str,
+) -> (oos_hal::dho::calfile::Selection, Option<AfeCal>, Option<oos_hal::dho::adc::CalAdc>) {
+    let sel = oos_hal::dho::calfile::selection(oos_dir);
+    let afe = afe::Cal::load_with(&sel.dir, cal_dir).ok();
+    let adc = oos_hal::dho::adc::CalAdc::load_from(&sel.dir, cal_dir).ok();
+    (sel, afe, adc)
+}
+
+/// A selection record that was not followed (`Selection::rejected`) on the status line, after the tables' sources.
+#[cfg(any(target_os = "linux", test))]
+fn report_rejected(out: &HwShared, sel: &oos_hal::dho::calfile::Selection) {
+    if let Some(w) = sel.rejected() {
+        eprintln!("oos-ui hw: {}", w);
+        // appended, so the line before it (the calibration sources, a self-calibration's result) stays readable
+        let mut o = lock(out);
+        o.status = if o.status.is_empty() { w } else { format!("{}; {}", o.status, w) };
+    }
+}
+
 /// Self-calibration (selfcal.rs) on `unit` with the tables `c`, the ADC cores first from `adc_base` when given, for
-/// the channels and the AFE zero of `req`; the result saved to /oos/cal. The progress goes to `out`; the line for the
-/// status when it is done.
+/// the channels and the AFE zero of `req`; the result published as a new set in /oos/cal (`calfile::publish`, based
+/// on the selection the tables were read from). The progress goes to `out`; the line for the status when it is done.
 #[cfg(any(target_os = "linux", test))]
 fn self_cal(
     unit: &mut dyn oos_hal::dho::selfcal::CalHw,
     c: &afe::Cal,
     adc_base: Option<&oos_hal::dho::adc::CalAdc>,
     req: (&[usize], bool),
-    cal_dir: &str,
+    (cal_dir, based_on): (&str, oos_hal::dho::calfile::Selected),
     out: &HwShared,
 ) -> Result<String, String> {
     let (chans, zero) = req;
@@ -857,13 +896,8 @@ fn self_cal(
         lock(&prog_out).cal_progress = Some((d, t, s.to_string()));
     });
     match r {
-        Ok(r) => oos_hal::dho::selfcal::save(&r, cal_dir).map(|files| {
-            format!(
-                "{} configurations, largest change {:.2} %, saved {}",
-                r.measured,
-                r.worst * 100.0,
-                files.join(", ")
-            )
+        Ok(r) => oos_hal::dho::selfcal::save(&r, cal_dir, based_on).map(|set| {
+            format!("{} configurations, largest change {:.2} %, saved {}", r.measured, r.worst * 100.0, set)
         }),
         Err(e) => Err(e),
     }
