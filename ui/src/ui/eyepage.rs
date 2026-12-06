@@ -512,13 +512,13 @@ struct EyeWave<V> {
     t0: f64,
 }
 
-enum EyeSamples {
+enum EyeSamples<'a> {
     Reference(Arc<Vec<f32>>),
     Native { frame: Arc<crate::board::Frame>, channel: usize },
-    Processed(Vec<f32>),
+    Processed(Cow<'a, [f32]>),
 }
 
-impl AsRef<[f32]> for EyeSamples {
+impl AsRef<[f32]> for EyeSamples<'_> {
     fn as_ref(&self) -> &[f32] {
         match self {
             Self::Reference(v) => v,
@@ -528,7 +528,7 @@ impl AsRef<[f32]> for EyeSamples {
     }
 }
 
-impl EyeWave<EyeSamples> {
+impl EyeWave<EyeSamples<'_>> {
     fn view(&self) -> EyeWave<Cow<'_, [f32]>> {
         EyeWave { v: Cow::Borrowed(self.v.as_ref()), dt: self.dt, t0: self.t0 }
     }

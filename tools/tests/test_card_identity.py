@@ -94,20 +94,23 @@ class CardIdentity(unittest.TestCase):
                 alias = Path(d) / "card"
                 alias.symlink_to(image)
                 original = image.read_bytes()
-                for denied in (["rb", "r+b"] if name == "switch" else ["rb"]):
-                    modes = []
+                modes = []
 
-                    def checked(path, mode):
-                        modes.append(mode)
-                        if mode == denied:
-                            raise ValueError("injected identity refusal")
-                        return cardio.open_card(path, mode)
+                def refuse(path, mode):
+                    self.assertEqual(Path(path), alias)
+                    modes.append(mode)
+                    raise ValueError("injected identity refusal")
 
-                    with mock.patch.object(script, "open_card", side_effect=checked), \
-                            mock.patch.object(sys, "argv", [name, action, str(alias)] +
-                                              (["--execute"] if name == "switch" else [])), \
-                            contextlib.redirect_stdout(io.StringIO()):
-                        with self.assertRaisesRegex(ValueError, "identity refusal"):
-                            script.main()
-                    self.assertEqual(modes, ["rb"] if denied == "rb" else ["rb", "r+b"])
-                    self.assertEqual(image.read_bytes(), original)
+                cases = [([], "rb")]
+                if name == "switch":
+                    cases.append((["--execute"], "r+b"))
+                for options, mode in cases:
+                    with self.subTest(script=name, mode=mode):
+                        modes.clear()
+                        with mock.patch.object(script, "open_card", side_effect=refuse), \
+                                mock.patch.object(sys, "argv", [name, action, str(alias), *options]), \
+                                contextlib.redirect_stdout(io.StringIO()):
+                            with self.assertRaisesRegex(ValueError, "identity refusal"):
+                                script.main()
+                        self.assertEqual(modes, [mode])
+                        self.assertEqual(image.read_bytes(), original)

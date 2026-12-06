@@ -267,9 +267,21 @@ impl Ui {
 }
 
 #[cfg(test)]
+impl Ui {
+    pub(in crate::ui) fn wait_reference_job(&self) -> bool {
+        let mut worker = self.azr.ref_measure_worker.borrow_mut();
+        if let Some(worker) = worker.as_mut().filter(|worker| worker.busy()) {
+            worker.wait_ready();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     fn reference(count: usize) -> Ui {
         let mut ui = crate::ui::testkit::demo_ui();
@@ -305,17 +317,22 @@ mod tests {
         ui.meas_own.rows.insert((kind, id), MeasOwn { refs_set: true, low, high, ..MeasOwn::shared(&ui.m) });
     }
 
-    fn wait(ui: &mut Ui, kinds: &[Meas]) -> Vec<f64> {
-        let end = Instant::now() + Duration::from_secs(15);
-        loop {
+    fn wait(ui: &mut Ui, kinds: &[Meas], release: Option<&std::sync::mpsc::Sender<()>>) -> Vec<f64> {
+        for _ in 0..=kinds.len() + NREF + 1 {
             ui.poll_reference_measurements();
             let values: Vec<_> = kinds.iter().map(|&kind| ui.meas_number(WaveId::Ref(0), kind)).collect();
             if values.iter().all(|v| v.is_finite()) {
                 return values;
             }
-            assert!(Instant::now() < end, "custom row jobs did not finish: {values:?}");
-            std::thread::sleep(Duration::from_millis(2));
+            let mut worker = ui.azr.ref_measure_worker.borrow_mut();
+            let worker = worker.as_mut().expect("custom row worker");
+            assert!(worker.busy(), "no job for pending rows: {values:?}");
+            if let Some(release) = release {
+                release.send(()).unwrap();
+            }
+            worker.wait_ready();
         }
+        panic!("custom row jobs did not finish");
     }
 
     #[test]
@@ -361,12 +378,13 @@ mod tests {
         let mut ui = reference(600_000);
         custom(&mut ui, Meas::Rise, 0.1, 0.9);
         custom(&mut ui, Meas::Fall, 0.2, 0.8);
-        let start = Instant::now();
+        let (worker, release) = RefMeasureWorker::paused();
+        *ui.azr.ref_measure_worker.borrow_mut() = Some(worker);
         assert!(ui.meas_number(WaveId::Ref(0), Meas::Rise).is_nan());
         assert!(ui.meas_number(WaveId::Ref(0), Meas::Fall).is_nan());
-        assert!(start.elapsed() < Duration::from_millis(250), "render reader blocked");
+        assert_eq!(ui.azr.ref_measure_worker.borrow().as_ref().unwrap().submitted, 1);
         assert!(ui.meas_rows().iter().all(|row| row.computing));
-        let values = wait(&mut ui, &[Meas::Rise, Meas::Fall]);
+        let values = wait(&mut ui, &[Meas::Rise, Meas::Fall], Some(&release));
         assert!((values[0] - 79.2e-9).abs() < 3e-9, "{values:?}");
         assert!((values[1] - 59.4e-9).abs() < 3e-9, "{values:?}");
         let submitted = ui.azr.ref_measure_worker.borrow().as_ref().unwrap().submitted;
@@ -394,7 +412,7 @@ mod tests {
         let original = ui.refs[0].as_ref().unwrap().v.clone();
         ui.refs[0].as_mut().unwrap().v = original;
         ui.workflow_epoch = ui.workflow_epoch.wrapping_add(1);
-        let value = wait(&mut ui, &[Meas::Rise])[0];
+        let value = wait(&mut ui, &[Meas::Rise], None)[0];
         assert!((value - 59.4e-9).abs() < 3e-9, "{value}");
         let state = ui.azr.own_measure.borrow();
         assert!(!state.cached.iter().any(|cache| cache.key == old), "stale result entered the cache");

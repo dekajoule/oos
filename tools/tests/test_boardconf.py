@@ -152,11 +152,13 @@ class Scripts(unittest.TestCase):
         argv = ["card-install.py", "restore", self.card(parm()), "--backup", source,
                 "--backup-dir", self.tmp.name, "--arm", "--execute"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(ci, "write_checked") as write, \
-                mock.patch.object(ci.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "switch.py")), \
-                contextlib.redirect_stdout(io.StringIO()):
+                mock.patch.object(ci.switch, "select_boot", side_effect=SystemExit("selector refused")) as select, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr:
             with self.assertRaises(SystemExit) as error:
                 ci.main()
         write.assert_called_once()
+        select.assert_called_once_with(write.call_args.args[0], "oos", execute=True)
+        self.assertIn("selector refused", stderr.getvalue())
         self.assertEqual(str(error.exception),
                          "OOS selection failed (exit 1); recovery is already written and verified")
 

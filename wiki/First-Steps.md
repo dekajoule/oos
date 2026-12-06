@@ -151,6 +151,8 @@ with the other preferences and across restarts; Default set-up and Recall keep i
 
 ## Display settings
 
+- **Display > Grid:** choose Full, Light or None. Changing only the grid preserves accumulated measurement statistics
+  and an armed Single capture.
 - **Display > Dots:** how the samples are drawn. On (the default) draws a dot for every sample; Off joins them with
   lines. Auto draws lines, and once the samples lie 8 pixels or more apart (the fast time bases, where the line between
   them is interpolated) marks the samples the scope really took over the line; in XY it draws dots. The idea of Auto

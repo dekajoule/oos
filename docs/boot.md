@@ -15,6 +15,10 @@ whole removable media and built-in SD readers (Linux device type `SD`, macOS bus
 of 1 to 128 GiB. An internal fixed disk, eMMC, partition or device outside that range is
 refused. Regular image files remain supported. Reader classification is host-tested, not yet verified on hardware.
 
+The installer and boot selector open the target for reading and writing at the start of a card operation with
+`--execute`. They keep that card open for layout checks, backups, writes and readback, including the installer's
+optional fallback copy and boot selection. Dry runs and `switch.py show` open the target read-only.
+
 ## Card layout (Rockchip legacy "parameter" layout)
 
 Partition table: the stock PARM CMDLINE. Offsets there are relative to LBA 0x2000; the table below is absolute. Verified on

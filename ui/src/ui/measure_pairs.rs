@@ -152,7 +152,7 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     fn fixture() -> Ui {
         let mut ui = Ui::new(Source::Demo { t: 0.0 });
         ui.m.ch.iter_mut().for_each(|ch| ch.on = false);
@@ -175,43 +175,47 @@ mod tests {
                 on: true,
             });
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        for _ in 0..=2 {
             ui.measure_refs();
             ui.poll_reference_measurements();
             if ui.meas_analysis(WaveId::Ref(0)).is_some() && ui.meas_analysis(WaveId::Ref(1)).is_some() {
-                break;
+                return ui;
             }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(2));
+            assert!(ui.wait_reference_job(), "no job for pending reference");
         }
-        ui
+        panic!("reference analyses did not finish");
     }
     fn wait(ui: &mut Ui, kind: usize) -> f64 {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        for _ in 0..=MEAS_MAX + NREF {
             ui.poll_reference_measurements();
             let value = ui.pair_at(kind, WaveId::Ref(0), WaveId::Ref(1));
             if !ui.pair_measurement_computing(kind, WaveId::Ref(0), WaveId::Ref(1)) && value.is_finite() {
                 return value;
             }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(2));
+            if !ui.wait_reference_job() {
+                let mut state = ui.azr.measure_pairs.borrow_mut();
+                let worker = state.worker.as_mut().expect("pair worker");
+                assert!(worker.busy(), "no job for pending pair");
+                worker.wait_ready().expect("pair completion event");
+            }
         }
+        panic!("pair measurement did not finish");
     }
     #[test]
     fn large_pair_is_background_cached_in_physical_time_and_full_pan_does_not_resubmit() {
         let mut ui = fixture();
         let before = ui.measurement_statistics_snapshot_for_test();
-        let start = Instant::now();
+        let (worker, jobs, results) = Worker::manual();
+        ui.azr.measure_pairs.borrow_mut().worker = Some(worker);
         assert!(ui.pair_at(0, WaveId::Ref(0), WaveId::Ref(1)).is_nan());
         for _ in 0..100 {
             assert!(ui.pair_at(0, WaveId::Ref(0), WaveId::Ref(1)).is_nan());
         }
-        assert!(start.elapsed() < Duration::from_millis(100));
         assert!(ui.measurement_busy());
         assert!(ui.meas_rows()[0].computing);
         assert_eq!(ui.azr.measure_pairs.borrow().submitted, 1);
+        let job = jobs.recv_timeout(Duration::from_secs(60)).expect("pair job submitted");
+        results.send((job.key, compute(&job))).unwrap();
         let value = wait(&mut ui, 0);
         assert!((value - 3e-9).abs() < 1e-15, "{value}");
         ui.m.delay = 123.0;

@@ -27,27 +27,22 @@ def rd(f, lba, n=1):
     return f.read(n * SECTOR)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["show", "oos", "stock"])
-    ap.add_argument("target")
-    ap.add_argument("--execute", action="store_true")
-    a = ap.parse_args()
-    with open_card(a.target, "rb") as f:
-        parm, boot, rec, bak = rd(f, PARM_LBA, 2), rd(f, BOOT_LBA), rd(f, RECOVERY_LBA), rd(f, BACKUP_LBA)
+def select_boot(f, action, execute):
+    """Check and select the boot image on the caller's open card."""
+    parm, boot, rec, bak = rd(f, PARM_LBA, 2), rd(f, BOOT_LBA), rd(f, RECOVERY_LBA), rd(f, BACKUP_LBA)
     missing = boardconf.check_parm(parm, BOARD)
     if missing:
         sys.exit(f"not a stock-layout card of this board (missing {', '.join(missing)})")
     state = {b"KRNL": "stock (boot valid)", b"OOSK": "OOS (boot disabled -> recovery)"}.get(boot[:4], f"unknown boot magic {boot[:4]!r}")
     print(f"boot: {state}; recovery: {rec[:8]!r}; backup: {bak[:4]!r}")
-    if a.action == "show":
+    if action == "show":
         return
-    want = b"OOSK" if a.action == "oos" else b"KRNL"
+    want = b"OOSK" if action == "oos" else b"KRNL"
     if boot[:4] not in (b"KRNL", b"OOSK"):
         sys.exit("unexpected boot content, refusing")
-    if a.action == "oos" and (rec[:8] != b"ANDROID!" or bak[:4] != b"KRNL"):
+    if action == "oos" and (rec[:8] != b"ANDROID!" or bak[:4] != b"KRNL"):
         sys.exit("refusing: recovery must hold the OOS image and backup the stock fallback copy")
-    fix_backup = a.action == "stock" and bak[:4] == b"BAKK"
+    fix_backup = action == "stock" and bak[:4] == b"BAKK"
     if boot[:4] == want and not fix_backup:
         print("already set")
         return
@@ -56,15 +51,25 @@ def main():
         writes.append((BOOT_LBA, want))
     if fix_backup:
         writes.append((BACKUP_LBA, b"KRNL"))
-    if not a.execute:
+    if not execute:
         for lba, sec in writes:
             print(f"dry run: would write {sec[:4]!r} at LBA {lba}")
         print("add --execute")
         return
-    with open_card(a.target, "r+b") as f:
-        for lba, sec in writes:
-            write_checked(f, "boot" if lba == BOOT_LBA else "fallback-selector", lba * SECTOR, sec, BOARD)
+    for lba, sec in writes:
+        write_checked(f, "boot" if lba == BOOT_LBA else "fallback-selector", lba * SECTOR, sec, BOARD)
     print("written and verified")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("action", choices=["show", "oos", "stock"])
+    ap.add_argument("target")
+    ap.add_argument("--execute", action="store_true")
+    a = ap.parse_args()
+    mode = "r+b" if a.execute and a.action != "show" else "rb"
+    with open_card(a.target, mode) as f:
+        select_boot(f, a.action, a.execute)
 
 
 if __name__ == "__main__":
