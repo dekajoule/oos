@@ -485,8 +485,9 @@ The RAM copy is removed, so a later restart without `--safe` in the same boot do
 mounted read-write by `/proc/mounts`, the card's copy is renamed to `oos-ui.setup.bad`; earlier ones move on to
 `.bad.1` and `.bad.2`, and the oldest is dropped, so at most three are kept. The defaults then follow the same
 stability window as any setup before they take the card's place. Without `/oos`, with `/oos` read-only, while the
-update state names an image on trial (or cannot be read: the start-up watcher judges a trial), or when there is no
-card copy or renaming it fails, nothing is renamed, and the rest of the process keeps setups in RAM only, so the card's
-copy stays as it was. The system settings (`/oos/system.conf`) and the RUN latch of [memory.md](memory.md) are read as
-on every start. Nothing passes `--safe` yet. This is host-tested with temporary directories and injected mount tables,
-not yet verified on hardware.
+update state names an image on trial (or cannot be read: the start-up watcher judges a trial), or when renaming it
+fails, nothing is renamed, and the rest of the process keeps setups in RAM only, so the card's copy stays as it was.
+When the card may be written but holds no copy (a later safe start of the same crash series, after the first set it
+aside), there is nothing to keep, and the defaults reach the card after the window as usual. The system settings
+(`/oos/system.conf`) and the RUN latch of [memory.md](memory.md) are read as on every start. Nothing passes `--safe`
+yet. This is host-tested with temporary directories and injected mount tables, not yet verified on hardware.

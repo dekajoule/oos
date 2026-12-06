@@ -34,7 +34,19 @@ fn card_of_run(card: Option<PathBuf>, kept: bool) -> Option<PathBuf> {
     card.filter(|_| !kept)
 }
 
-/// `safe_start` on the files given; whether the card's setup was set aside.
+/// What a safe start did with the card's setup.
+#[derive(Debug, PartialEq)]
+enum Quarantined {
+    /// Renamed to the path given.
+    SetAside(PathBuf),
+    /// The card may be written but holds no setup (one set aside before in the same crash series): nothing to keep.
+    NoSetup,
+    /// Left in place: the card is not mounted writable, or an image is on trial (or its state unreadable).
+    Kept,
+}
+
+/// `safe_start` on the files given; whether automatic storage may write the card for the rest of the process: after
+/// a setup was set aside, or when there was none to set aside.
 fn safe_start_in(ui: &mut super::Ui, ram: &Path, card: &Path, mounts: &str, state: &Path) -> bool {
     if let Err(e) = std::fs::remove_file(ram).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })
     {
@@ -42,11 +54,15 @@ fn safe_start_in(ui: &mut super::Ui, ram: &Path, card: &Path, mounts: &str, stat
     }
     ui.toast("Safe start: defaults");
     let kept = match quarantine(card, mounts, state) {
-        Ok(Some(bad)) => {
+        Ok(Quarantined::SetAside(bad)) => {
             eprintln!("oos-ui: safe start: card setup set aside as {}", bad.display());
             return true;
         }
-        Ok(None) => "left in place".to_string(),
+        Ok(Quarantined::NoSetup) => {
+            eprintln!("oos-ui: safe start: no card setup to set aside");
+            return true;
+        }
+        Ok(Quarantined::Kept) => "left in place".to_string(),
         Err(e) => format!("not set aside: {}", e),
     };
     eprintln!("oos-ui: safe start: card setup {}; setups of this run are kept in RAM only", kept);
@@ -54,16 +70,16 @@ fn safe_start_in(ui: &mut super::Ui, ram: &Path, card: &Path, mounts: &str, stat
 }
 
 /// Renames `card` to `<card>.bad`, the older ones on to `.bad.1` and `.bad.2`, the oldest dropped; the directory
-/// synced. Nothing when there is no `card`, its directory is not mounted writable by the text of /proc/mounts
-/// (`mounts`), or the update state (`state`) names an image on trial or cannot be read: the start-up watcher judges
-/// a trial, and a set-aside setup must not count against the image. Returns the new name.
-fn quarantine(card: &Path, mounts: &str, state: &Path) -> std::io::Result<Option<PathBuf>> {
-    let Some(dir) = card.parent() else { return Ok(None) };
+/// synced. Kept when its directory is not mounted writable by the text of /proc/mounts (`mounts`), or the update
+/// state (`state`) names an image on trial or cannot be read: the start-up watcher judges a trial, and a set-aside
+/// setup must not count against the image. NoSetup when the card may be written but holds no `card`.
+fn quarantine(card: &Path, mounts: &str, state: &Path) -> std::io::Result<Quarantined> {
+    let Some(dir) = card.parent() else { return Ok(Quarantined::Kept) };
     if !writable(mounts, dir) || oos_hal::update::State::load(state).map_or(true, |s| s.trial.is_some()) {
-        return Ok(None);
+        return Ok(Quarantined::Kept);
     }
     if !card.is_file() {
-        return Ok(None);
+        return Ok(Quarantined::NoSetup);
     }
     let bad = |n: usize| {
         let mut name = card.as_os_str().to_owned();
@@ -78,7 +94,7 @@ fn quarantine(card: &Path, mounts: &str, state: &Path) -> std::io::Result<Option
     }
     std::fs::rename(card, bad(0))?;
     oos_hal::fsutil::sync_dir(card)?;
-    Ok(Some(bad(0)))
+    Ok(Quarantined::SetAside(bad(0)))
 }
 
 /// `dir` is a mount point and mounted read-write: the last line for it in /proc/mounts counts.
@@ -399,7 +415,10 @@ mod tests {
             std::fs::read_to_string(self.dir.join(name)).ok()
         }
         fn safe(&self) -> Option<PathBuf> {
-            quarantine(&self.setup(), &self.mounts, &self.dir.join("state")).unwrap()
+            match quarantine(&self.setup(), &self.mounts, &self.dir.join("state")).unwrap() {
+                Quarantined::SetAside(bad) => Some(bad),
+                _ => None,
+            }
         }
     }
     impl Drop for Card {
@@ -442,7 +461,11 @@ mod tests {
         let card = Card::new("remounted", Some("rw"));
         std::fs::write(card.setup(), "kept").unwrap();
         let ro = format!("{}/dev/mmcblk1p5 {} ext4 ro 0 0\n", card.mounts, card.dir.display());
-        assert_eq!(quarantine(&card.setup(), &ro, &card.dir.join("state")).unwrap(), None, "the last line counts");
+        assert_eq!(
+            quarantine(&card.setup(), &ro, &card.dir.join("state")).unwrap(),
+            Quarantined::Kept,
+            "the last line counts"
+        );
         std::fs::write(card.dir.join("state"), "trial 0\n").unwrap();
         assert_eq!(card.safe(), None, "a trial not started yet is pending too");
         std::fs::write(card.dir.join("state"), "current.build 20261205-120000\nmode oneshot\n").unwrap();
@@ -479,6 +502,25 @@ mod tests {
             assert_eq!(card.read("oos-ui.setup").as_deref(), Some(card_now), "{}", name);
             assert_eq!(card.read("oos-ui.setup.bad").as_deref(), bad, "{}", name);
         }
+    }
+
+    #[test]
+    fn a_second_safe_start_of_a_crash_series_still_lets_the_defaults_reach_the_card() {
+        let card = Card::new("series", Some("rw"));
+        let ram = card.dir.join("ram.setup");
+        std::fs::write(card.setup(), "crashing").unwrap();
+        let state = card.dir.join("state");
+        let mut ui = crate::ui::Ui::new(crate::wave::Source::Demo { t: 0.0 });
+        assert!(safe_start_in(&mut ui, &ram, &card.setup(), &card.mounts, &state), "the first sets it aside");
+        assert_eq!(quarantine(&card.setup(), &card.mounts, &state).unwrap(), Quarantined::NoSetup);
+        assert!(safe_start_in(&mut ui, &ram, &card.setup(), &card.mounts, &state), "nothing to keep: card allowed");
+        assert_eq!(card.read("oos-ui.setup.bad").as_deref(), Some("crashing"), "the set-aside copy stays");
+        let mut s = Startup::spawn(ram.clone(), card_of_run(Some(card.setup()), false));
+        at(&mut s, "defaults", 0);
+        at(&mut s, "defaults", 10);
+        s.flush("defaults".into());
+        assert_eq!(card.read("oos-ui.setup").as_deref(), Some("defaults"));
+        assert_eq!(card.read("oos-ui.setup.bad").as_deref(), Some("crashing"));
     }
 
     #[test]
