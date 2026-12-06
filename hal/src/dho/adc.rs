@@ -61,8 +61,8 @@ impl CalAdc {
     fn from_payload_bytes(p: &[u8]) -> Option<CalAdc> {
         (p.len() == PAYLOAD_LEN).then(|| CalAdc { p: p.to_vec() })
     }
-    /// The first valid cal_adc.hex (`calfile::check`): OOS's own (the selected set of `calfile::OOS_CAL_DIR`, else
-    /// its flat file), then `dir`, then `dir/default`.
+    /// The first valid cal_adc.hex (`calfile::check`, `calfile::current_in`): the copy of the selected set of
+    /// `calfile::OOS_CAL_DIR` alone (no fallback); else OOS's flat file, then `dir`, then `dir/default`.
     pub fn load(dir: &str) -> std::io::Result<CalAdc> {
         Self::load_from(&crate::dho::calfile::own_dir(crate::dho::calfile::OOS_CAL_DIR), dir)
     }

@@ -194,9 +194,10 @@ recording's end, as the measure unit's DVM, levels and slots runs do), once per 
    cores start more than 8 steps apart (a slot grouping that mixes channels). The mode is then tried again at a later configuration, at most 5
    times per session.
 5. The new offsets go into the in-memory cal_adc payload, so later switches back to the mode apply them, and, when
-   some core moved by more than 4 register steps, into `/oos/cal/core_offsets.hex` (the trimmed modes only, a `calfile` container). That file is read only while the key
-   is on and is laid over the cal_adc.hex in use (Rigol's, or the self-cal's `/oos/cal/cal_adc.hex`). At the first
-   configuration of a mode the kept values are written to the ADC before the match starts.
+   some core moved by more than 4 register steps, into `/oos/cal/core_offsets.hex` (the trimmed modes only, a `calfile`
+   container). That file is read only while the key is on and is laid over the cal_adc.hex in use (Rigol's, or the
+   self-cal's in `/oos/cal` as self-cal.md 7.3 resolves it). At the first configuration of a mode the kept values are
+   written to the ADC before the match starts.
 
 What it never does: write or modify any Rigol file (`/rigol/data/cal_*.hex`, RKey, vendor data) or cal_adc.hex. The
 Rigol files are only read (`calfile::load_first`, `std::fs::read`); `calfile::save` refuses any path under /rigol.

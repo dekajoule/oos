@@ -94,9 +94,9 @@ impl Cal {
         c
     }
 
-    /// Loads the four files, each from the first copy `calfile::check` accepts: OOS's own self-cal result (the
-    /// selected set of `calfile::OOS_CAL_DIR`, else its flat files), then `dir` (the factory /rigol/data, read only),
-    /// then `dir/default`.
+    /// Loads the four files, each from the first copy `calfile::check` accepts (`calfile::current_in`): a file of the
+    /// selected set of `calfile::OOS_CAL_DIR` from that set alone (no fallback); else OOS's flat file, then `dir` (the
+    /// factory /rigol/data, read only), then `dir/default`.
     pub fn load(dir: &str) -> std::io::Result<Cal> {
         Ok(Self::load_from(dir)?.0)
     }

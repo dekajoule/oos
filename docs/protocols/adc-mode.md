@@ -122,11 +122,12 @@ Verified on the unit: after start in mode 0, 0x1058 holds the mode-0 fine word, 
 ## 3. cal_adc.hex
 
 Container as all `/rigol/data/cal_*.hex` (`self-cal.md` 7.1): 20-byte header part, u32 payload length, u32 crc32(payload),
-payload. The file holds exactly 1848 (0x738) payload bytes. The runtime loader looks in `/oos/cal` (its selected set, `self-cal.md`
-7.3), then `/rigol/data`, then `/rigol/data/default`. It selects the first readable copy that passes the container checks
-(header and payload CRCs and declared length) and has exactly 1848 payload bytes (`calfile::check`). It returns an error if no copy
-passes. When a different calibration directory is configured, it and its `default` subdirectory replace the last
-two locations.
+payload. The file holds exactly 1848 (0x738) payload bytes. The runtime loader (`adc::CalAdc::load`) reads OOS's own
+copy in `/oos/cal` first, as its selection record resolves it (`self-cal.md` 7.3): while a set is selected, the file of
+that set and nothing else (a selected set has no fallback); without one, OOS's flat file, then `/rigol/data`, then
+`/rigol/data/default`. A copy is used when it passes the container checks (header and payload CRCs and declared length)
+and has exactly 1848 payload bytes (`calfile::check`); the loader returns an error if no copy passes. When a different
+calibration directory is configured, it and its `default` subdirectory replace `/rigol/data` and `/rigol/data/default`.
 
 ### 3.1 Layout (offsets in the payload, little-endian)
 
