@@ -385,20 +385,22 @@ worker lifetime and shutdown ordering. This policy is host-tested, not yet verif
 
 Power off and Restart in the power dialog do not go to the front-panel MCU at once. From the tap on, the storage owners
 of the screen refuse new writes: a WLAN join or forget, a self-calibration start, an update job (an uploaded package is
-not even written to `/tmp`) and the held save of the control FIFO answer "Shutting down". A self-calibration the
-acquisition thread has not taken yet is dropped; one still measuring is cancelled as its Cancel does, and writes
-nothing; one that writes its files finishes them. oos-ui creates `/tmp/oos-closing`: `oos-usb` mounts nothing new from
-then on, unmounts its stick and answers in `/tmp/oos-usb.closed` (`unmounted`, `idle` without a stick, `busy` when the
-unmount failed). The action goes to the main loop when every admitted write has its result and oos-usb has answered, or
-after 5 s of the screen's clock, whichever comes first. The main loop then flushes the startup setup as before and runs
-`oos-data-close close`.
+not even written to `/tmp`), the held save of the control FIFO, a screenshot (also one asked for by the control FIFO or
+the web page), the Save actions of the menus, a log start and the overclock answer "Shutting down"; a running log ends
+and writes no further row. A self-calibration the acquisition thread has not taken yet is dropped; one still measuring
+is cancelled as its Cancel does, and writes nothing; one that writes its files finishes them. oos-ui creates
+`/tmp/oos-closing`: `oos-usb` mounts nothing new from then on, unmounts its stick and answers in `/tmp/oos-usb.closed`
+(`unmounted`, `idle` without a stick, `busy` when the unmount failed). The action goes to the main loop when every
+admitted write has its result and oos-usb has answered, or after 5 s of real time, whichever comes first, however slow
+the frames are. The main loop then flushes the startup setup as before and runs `oos-data-close close`.
 
-While the drain runs, `/oos/oos-close.report` holds `begun`; a clean drain removes it. A drain that gave up replaces
-it with the owners that did not finish (`not finished: WLAN save, self-cal`, or `USB stick (no answer from oos-usb)`)
-and creates `/tmp/oos-data.unclean`. `oos-data-close close` creates `/tmp/oos-closing` itself as well (the kexec start
-and init's shutdown), and a stick it can only detach adds `stick: not unmounted, detached` to the report and creates
-the same mark. After an unclean close `oos-data-close reopen` refuses: when the power does not go, `/oos` stays as it
-is until the next start, and oos-ui keeps refusing writes. A clean reopen removes `/tmp/oos-closing`, so a stick is
+While the drain runs, `/oos/oos-close.report` holds `begun`; a clean drain removes it. A drain that gave up replaces it
+with the owners that did not finish (`not finished: WLAN save, self-cal`, or `USB stick (no answer from oos-usb)`) and
+creates `/tmp/oos-data.unclean`. `oos-data-close close` creates `/tmp/oos-closing` itself as well (the kexec start and
+init's shutdown), and a stick it can only detach adds `stick: not unmounted, detached` to the report and creates the
+same mark. After an unclean close `oos-data-close reopen` refuses: when the power does not go, `/oos` stays as it is
+until the next start, oos-ui keeps refusing writes and keeps its startup setup in RAM, and a failed kexec start does not
+remount `/oos` read-write either ([update.md](update.md)). A clean reopen removes `/tmp/oos-closing`, so a stick is
 mounted again. The next start of oos-ui reads the report once, logs `oos-ui: last shutdown: ...`, shows it as a toast
 (`Last power-off: ...`) and removes the file. A report still saying `begun` means the drain never ended (the power was
 cut, or oos-ui stopped during it).

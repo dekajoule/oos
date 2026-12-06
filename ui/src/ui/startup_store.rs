@@ -34,6 +34,15 @@ fn card_of_run(card: Option<PathBuf>, kept: bool) -> Option<PathBuf> {
     card.filter(|_| !kept)
 }
 
+/// The mark of a close that was not clean (drain.rs, `oos-data-close`).
+const UNCLEAN: &str = "/tmp/oos-data.unclean";
+
+/// The card copy, none once the close was not clean (`unclean` there): the card stays as it is until the next start,
+/// also when the power did not go and the main loop starts the worker again.
+fn card_unless_unclean(card: Option<PathBuf>, unclean: &Path) -> Option<PathBuf> {
+    card.filter(|_| !unclean.exists())
+}
+
 /// What a safe start did with the card's setup.
 #[derive(Debug, PartialEq)]
 enum Quarantined {
@@ -139,7 +148,7 @@ pub(crate) struct Startup {
 
 impl Startup {
     pub(crate) fn spawn(temporary: PathBuf, card: Option<PathBuf>) -> Self {
-        let card = card_of_run(card, CARD_KEPT.load(Ordering::Relaxed));
+        let card = card_unless_unclean(card_of_run(card, CARD_KEPT.load(Ordering::Relaxed)), Path::new(UNCLEAN));
         Self::spawn_with(temporary, |temporary| {
             Worker::spawn("startup-store", move |text: String| {
                 if !crate::store::setup_on_card(card.as_deref(), &text) {
@@ -528,6 +537,17 @@ mod tests {
             assert_eq!(card.read("oos-ui.setup").as_deref(), Some(card_now), "{}", name);
             assert_eq!(card.read("oos-ui.setup.bad").as_deref(), bad, "{}", name);
         }
+    }
+
+    // Break it catches: the setup worker the main loop starts again after a power action that did not go, writing
+    // the card although the drain gave up (writes stay refused until the next start, drain.rs)
+    #[test]
+    fn after_an_unclean_close_the_setup_stays_in_ram() {
+        let card = Card::new("unclean", Some("rw"));
+        let mark = card.dir.join("oos-data.unclean");
+        assert_eq!(card_unless_unclean(Some(card.setup()), &mark), Some(card.setup()));
+        std::fs::write(&mark, "").unwrap();
+        assert_eq!(card_unless_unclean(Some(card.setup()), &mark), None);
     }
 
     #[test]

@@ -138,3 +138,58 @@ fn a_failed_warm_restart_keeps_the_notice_before_it() {
         }
     }
 }
+
+/// `oos-data-close reopen` answers `reopen`, the unclean mark is there or not, the remount answers `remount`; every
+/// call is logged.
+struct Card {
+    reopen: Result<String, String>,
+    unclean: bool,
+    remount: Result<(), String>,
+    log: RefCell<Vec<&'static str>>,
+}
+
+impl Reopen for Card {
+    fn data_reopen(&self) -> Result<String, String> {
+        self.log.borrow_mut().push("reopen");
+        self.reopen.clone()
+    }
+    fn unclean(&self) -> bool {
+        self.log.borrow_mut().push("unclean?");
+        self.unclean
+    }
+    fn remount(&self) -> Result<(), String> {
+        self.log.borrow_mut().push("remount");
+        self.remount.clone()
+    }
+    fn open_marks(&self) {
+        self.log.borrow_mut().push("open marks");
+    }
+}
+
+// Break it catches: the remount fallback after an unclean close (a failed kexec start that makes /oos writable
+// again although the close was not clean), a fallback remount that leaves the closing marks behind (oos-usb mounts
+// no stick for the rest of the boot), or an unclean refusal the way back does not report
+#[test]
+fn an_unclean_close_is_not_reopened_by_the_fallback() {
+    let refused = || Err::<String, _>("oos-data-close: /oos not made writable: the close was not clean".to_string());
+    let card = |reopen, unclean, remount| Card { reopen, unclean, remount, log: RefCell::new(Vec::new()) };
+    // a clean reopen: oos-data-close removed the marks itself
+    let c = card(Ok("oos-data-close: /oos writable again".into()), false, Err("not asked".into()));
+    assert_eq!(reopen_data(&c), Ok(()));
+    assert_eq!(*c.log.borrow(), ["reopen"]);
+    // unclean: no remount, the marks stay, Err says why
+    let c = card(refused(), true, Ok(()));
+    let e = reopen_data(&c).unwrap_err();
+    assert_eq!(*c.log.borrow(), ["reopen", "unclean?"], "no remount after an unclean close");
+    assert!(
+        e.contains("the close was not clean") && e.ends_with("stays read only until the next start, which reports it")
+    );
+    // another failure: the remount, and the marks go as with a clean reopen
+    let c = card(Err("oos-data-close: /oos not made writable".into()), false, Ok(()));
+    assert_eq!(reopen_data(&c), Ok(()));
+    assert_eq!(*c.log.borrow(), ["reopen", "unclean?", "remount", "open marks"]);
+    // both failed: both named, the marks stay
+    let c = card(Err("reopen broke".into()), false, Err("remount broke".into()));
+    assert_eq!(reopen_data(&c), Err("reopen broke; remount broke".into()));
+    assert_eq!(*c.log.borrow(), ["reopen", "unclean?", "remount"]);
+}

@@ -2,19 +2,37 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Closing the card (docs/boot.md, "Closing the card"): Power off and Restart first drain the storage owners of the
-//! screen. From the tap on, the WLAN page, the self-calibration and the held save of the control FIFO refuse new
-//! writes; a calibration still measuring is cancelled, as its Cancel does. The action goes to the main loop (which
-//! flushes the startup setup and runs `oos-data-close close`, main.rs) once every admitted write has its result and
-//! oos-usb has answered for the stick, or after `BOUND` seconds of the screen's clock. A drain that gave up is written
-//! to `/oos/oos-close.report` and marked unclean for `oos-data-close`, which then does not make /oos writable again;
-//! the next start reports the file once and removes it.
+//! screen. From the tap on, new writes are refused: the WLAN page, the self-calibration, the held save of the control
+//! FIFO, and the writers of the frame loop (a screenshot, the Save actions, the logger, `SAVES`); a calibration still
+//! measuring is cancelled, as its Cancel does, and a running log ends. The action goes to the main loop (which flushes
+//! the startup setup and runs `oos-data-close close`, main.rs) once every admitted write has its result and oos-usb has
+//! answered for the stick, or after `BOUND` of real time, whatever the frame rate. A drain that gave up is written to
+//! `/oos/oos-close.report` and marked unclean for `oos-data-close`, which then does not make /oos writable again; the
+//! next start reports the file once and removes it.
 
 use super::*;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
-/// How long the drain waits for the owners and oos-usb (s, `Ui::now`).
-pub(super) const BOUND: f64 = 5.0;
+/// How long the drain waits for the owners and oos-usb: real time, not the screen's clock, which moves at most 0.2 s
+/// a frame.
+pub(super) const BOUND: Duration = Duration::from_secs(5);
+/// The actions that write a file in the frame loop: refused once close has begun. A screenshot asked for in another
+/// way (a key, the control FIFO, the web page) is dropped in `close_poll`, before the main loop would save it.
+const SAVES: [Item; 11] = [
+    Item::StoreCsv,
+    Item::StorePng,
+    Item::StoreBin,
+    Item::StoreSaveSetup,
+    Item::StoreFfSave,
+    Item::Shot,
+    Item::BodeSave,
+    Item::DecExport,
+    Item::SearchSave,
+    Item::RefExport,
+    Item::MaskSave,
+];
 /// The report on the card for the next start; `oos-data-close` adds a stick it had to detach.
 const REPORT: &str = "oos-close.report";
 
@@ -35,17 +53,28 @@ enum Phase {
     /// writes are admitted
     #[default]
     Open,
-    /// close began at this time of the screen for this action: no new writes
-    Draining(PowerAction, f64),
+    /// close began at this time (`Clock`) for this action: no new writes
+    Draining(PowerAction, Instant),
     /// the action is with the main loop
     Handed,
     /// the power did not go and the card did not come back cleanly: no writes until the next start
     Shut,
 }
 
+/// The drain's clock: `Instant::now`, a fake one in tests.
+#[derive(Clone, Copy)]
+pub(super) struct Clock(pub(super) fn() -> Instant);
+
+impl Default for Clock {
+    fn default() -> Clock {
+        Clock(Instant::now)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Closing {
     phase: Phase,
+    pub(super) clock: Clock,
     pub(super) dirs: Option<Dirs>,
     /// the last close's report was looked for (once per start)
     looked: bool,
@@ -59,6 +88,22 @@ impl Ui {
         self.close.phase != Phase::Open
     }
 
+    /// Close has begun: `what` is refused, on the screen and in the log ("Shutting down: ..."). False while writes
+    /// are admitted.
+    pub(super) fn close_refuses(&mut self, what: &str) -> bool {
+        if !self.closing() {
+            return false;
+        }
+        eprintln!("oos-ui: shutting down: {}", what);
+        self.toast(&format!("Shutting down: {}", what));
+        true
+    }
+
+    /// `activate` of `it`: refused when it is one of `SAVES` and close has begun.
+    pub(super) fn close_refuses_save(&mut self, it: Item) -> bool {
+        SAVES.contains(&it) && self.close_refuses("not saved")
+    }
+
     /// Power off or Restart was chosen: the drain begins (`close_poll` hands the action on).
     pub(super) fn close_begin(&mut self, a: PowerAction) {
         if self.closing() {
@@ -66,8 +111,10 @@ impl Ui {
         }
         // the device loop can take the tap before its first frame: the marks need their places first
         self.close_look();
-        self.close.phase = Phase::Draining(a, self.now);
+        let t = (self.close.clock.0)();
+        self.close.phase = Phase::Draining(a, t);
         self.cal_close();
+        self.log_stop("Shutting down: log ended");
         if let Some(d) = &self.close.dirs {
             let _ = std::fs::remove_file(d.tmp.join("oos-usb.closed"));
             if d.usb {
@@ -79,7 +126,7 @@ impl Ui {
             }
         }
         // nothing to wait for: handed on at once
-        self.close_drain(a, self.now);
+        self.close_drain(a, t);
     }
 
     /// The owners whose admitted writes have no result yet.
@@ -119,9 +166,15 @@ impl Ui {
         }
     }
 
-    /// Each frame: the last close's report once, and the drain.
+    /// Each frame: the last close's report once, a screenshot asked for after close began, and the drain.
     pub(super) fn close_poll(&mut self) {
         self.close_look();
+        // the main loop saves a screenshot after the frame (`chores`), before it takes the action: once the stick is
+        // unmounted, its path would be the bare mount point in RAM
+        if self.closing() && self.asks.shot.is_some() {
+            self.asks.shot = None;
+            self.close_refuses("screenshot not saved");
+        }
         match self.close.phase {
             Phase::Draining(a, since) => self.close_drain(a, since),
             // the main loop took the action and the screen still runs: the power did not go
@@ -146,11 +199,11 @@ impl Ui {
         }
     }
 
-    fn close_drain(&mut self, a: PowerAction, since: f64) {
+    fn close_drain(&mut self, a: PowerAction, since: Instant) {
         let mut open = self.close_open();
         let usb = self.close.dirs.as_ref().filter(|d| d.usb).map(|d| d.tmp.join("oos-usb.closed"));
         let answered = usb.as_ref().is_none_or(|p| std::fs::read_to_string(p).is_ok_and(|t| !t.trim().is_empty()));
-        let waited = self.now - since;
+        let waited = (self.close.clock.0)().saturating_duration_since(since);
         if (!open.is_empty() || !answered) && waited < BOUND {
             return;
         }
@@ -159,13 +212,13 @@ impl Ui {
         }
         let d = self.close.dirs.as_ref();
         if open.is_empty() {
-            eprintln!("oos-ui: storage drained in {:.1} s", waited);
+            eprintln!("oos-ui: storage drained in {:.1} s", waited.as_secs_f64());
             if let Some(data) = d.and_then(|d| d.data.as_ref()) {
                 let _ = std::fs::remove_file(data.join(REPORT));
             }
         } else {
             let open = open.join(", ");
-            eprintln!("oos-ui: storage drain gave up after {:.1} s: {} not finished", waited, open);
+            eprintln!("oos-ui: storage drain gave up after {:.1} s: {} not finished", waited.as_secs_f64(), open);
             if let Some(d) = d {
                 let _ = std::fs::write(d.tmp.join("oos-data.unclean"), "");
                 if let Some(data) = &d.data {
@@ -219,6 +272,15 @@ mod tests {
         dir: PathBuf,
     }
 
+    thread_local! {
+        /// The drain's fake clock in this test's thread: moved by `Fixture::frame`.
+        static NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn fake_now() -> Instant {
+        NOW.with(|n| n.get().expect("the fixture sets the clock"))
+    }
+
     impl Fixture {
         fn new(name: &str) -> Fixture {
             let dir = std::env::temp_dir().join(format!("oos-drain-{}-{}", name, std::process::id()));
@@ -230,11 +292,20 @@ mod tests {
             let mounts = dir.join("mounts");
             std::fs::write(&mounts, format!("/dev/mmcblk0p5 {} ext4 rw 0 0\n", dir.join("oos").display())).unwrap();
             ui.close.dirs = Some(Dirs { tmp: dir.join("tmp"), data: Some(dir.join("oos")), mounts, usb: true });
+            NOW.with(|n| n.set(Some(Instant::now())));
+            ui.close.clock = Clock(fake_now);
             Fixture { ui, dir }
         }
-        /// One frame of `dt` seconds on the screen's clock.
+        /// `ui` in place of the fixture's, with its marks' places and the fake clock.
+        fn swap(&mut self, mut ui: Ui) {
+            ui.close.dirs = self.ui.close.dirs.take();
+            ui.close.clock = Clock(fake_now);
+            self.ui = ui;
+        }
+        /// One frame that takes `dt` seconds of real time; the screen's clock moves at most 0.2 s, as in main.rs.
         fn frame(&mut self, dt: f64) {
-            self.ui.now += dt;
+            NOW.with(|n| n.set(n.get().map(|t| t + Duration::from_secs_f64(dt))));
+            self.ui.now += dt.min(0.2);
             self.ui.close_poll();
         }
         fn file(&self, rel: &str) -> Option<String> {
@@ -285,15 +356,15 @@ mod tests {
         assert_eq!(f.file("tmp/oos-data.unclean"), None);
     }
 
-    // Break it catches: a stuck writer that holds the power-off forever, a bound that depends on the machine's
-    // speed, or a gave-up drain the next start does not hear about.
+    // Break it catches: a stuck writer that holds the power-off forever, or a gave-up drain the next start does not
+    // hear about.
     #[test]
     fn a_stuck_writer_lets_close_go_after_the_bound_and_the_next_start_reports_it() {
         let mut f = Fixture::new("stuck");
         let _held = f.hold();
         f.ui.close_begin(PowerAction::Restart);
         std::fs::write(f.dir.join("tmp/oos-usb.closed"), "idle\n").unwrap();
-        f.frame(BOUND - 0.01);
+        f.frame(BOUND.as_secs_f64() - 0.01);
         assert_eq!(f.ui.power.action, None);
         f.frame(0.01);
         assert_eq!(f.ui.power.action, Some(PowerAction::Restart));
@@ -304,12 +375,80 @@ mod tests {
         f.frame(0.1);
         assert!(f.ui.closing());
         // the next start
-        let dirs = f.ui.close.dirs.take();
-        f.ui = testkit::demo_ui();
-        f.ui.close.dirs = dirs;
+        f.swap(testkit::demo_ui());
         f.frame(0.1);
         assert_eq!(testkit::toast_text(&f.ui), Some("Last power-off: not finished: held save"));
         assert_eq!(f.file("oos/oos-close.report"), None, "reported once");
+    }
+
+    // Break it catches: a bound counted on the screen's clock, which moves at most 0.2 s a frame: at 1 s a frame
+    // the power-off would wait 25 s.
+    #[test]
+    fn the_bound_is_real_time_also_when_frames_are_slow() {
+        let mut f = Fixture::new("slow");
+        let _held = f.hold();
+        let screen = f.ui.now;
+        f.ui.close_begin(PowerAction::Off);
+        std::fs::write(f.dir.join("tmp/oos-usb.closed"), "unmounted\n").unwrap();
+        for _ in 0..4 {
+            f.frame(1.0);
+            assert_eq!(f.ui.power.action, None);
+        }
+        f.frame(1.0);
+        assert_eq!(f.ui.power.action, Some(PowerAction::Off), "after 5 s of real time");
+        assert!(f.ui.now - screen < 1.01, "while the screen's clock moved 1 s");
+        assert_eq!(f.file("oos/oos-close.report").as_deref(), Some("not finished: held save\n"));
+    }
+
+    // Break it catches: a screenshot, a Save action, a log row or a log start written after close began. Once
+    // oos-usb has unmounted the stick, the save directory is still the stick's mount point, now a bare directory in
+    // RAM, and the toast would say the file is on the stick.
+    #[test]
+    fn a_screenshot_a_csv_save_and_a_log_row_are_refused_once_close_began() {
+        let mut f = Fixture::new("saves");
+        let out = f.dir.join("saves");
+        f.ui.files.dir = out.clone();
+        f.ui.step(0.033);
+        assert!(f.ui.last[0].is_some(), "a waveform to save");
+        f.ui.m.meas.push((oos_dsp::measure::Meas::Vavg, crate::model::WaveId::Ch(0)));
+        f.ui.log_set(true);
+        let log = f.ui.log.file.clone().expect("a log runs");
+        let head = std::fs::read_to_string(&log).unwrap();
+        f.ui.close_begin(PowerAction::Off);
+        assert!(f.ui.log.file.is_none(), "close ends the log");
+        // as the control FIFO's or the web page's `shot` leaves it for the main loop, which saves after the frame
+        f.ui.asks.shot = Some(out.join("shot.png").to_string_lossy().into_owned());
+        f.frame(0.1);
+        assert_eq!(f.ui.asks.shot, None, "the main loop finds no screenshot to save");
+        assert_eq!(testkit::toast_text(&f.ui), Some("Shutting down: screenshot not saved"));
+        f.ui.activate(Item::StoreCsv);
+        assert_eq!(testkit::toast_text(&f.ui), Some("Shutting down: not saved"));
+        f.ui.activate(Item::StorePng);
+        assert_eq!(f.ui.asks.shot, None);
+        f.ui.log_set(true);
+        assert!(f.ui.log.file.is_none());
+        assert_eq!(testkit::toast_text(&f.ui), Some("Shutting down: log not started"));
+        f.ui.now += 3600.0;
+        f.ui.log_tick();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), head, "no row after close began");
+        let files: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(files, [log], "nothing but the log started before the tap");
+    }
+
+    // Break it catches: a second start while the first run is between its take and its first progress: it would
+    // replace the request and clear the first run's cancel, and the page would offer Start instead of Cancel.
+    #[test]
+    fn a_second_self_cal_start_is_refused_while_one_is_owned() {
+        let mut f = Fixture::new("cal2");
+        let shared: crate::board::HwShared = Default::default();
+        f.swap(Ui::new(Source::Hw { shared: shared.clone(), seen: 0 }));
+        f.ui.selfcal_remote("1", false);
+        let first = shared.lock().unwrap().cal_req.take();
+        assert!(first.is_some());
+        assert!(f.ui.cal_items().contains(&Item::CalCancel), "Cancel while the run is owned");
+        f.ui.selfcal_remote("2", false);
+        assert!(shared.lock().unwrap().cal_req.is_none(), "the first run's request is not replaced");
+        assert_eq!(testkit::toast_text(&f.ui), Some("Self-cal is running"));
     }
 
     // Break it catches: a close that does not wait for oos-usb's answer, or waits for ever without it.
@@ -319,7 +458,7 @@ mod tests {
         f.ui.close_begin(PowerAction::Off);
         f.frame(1.0);
         assert_eq!(f.ui.power.action, None, "no answer from oos-usb yet");
-        f.frame(BOUND);
+        f.frame(BOUND.as_secs_f64());
         assert_eq!(f.ui.power.action, Some(PowerAction::Off));
         let report = f.file("oos/oos-close.report").unwrap();
         assert_eq!(report, "not finished: USB stick (no answer from oos-usb)\n");
@@ -362,9 +501,7 @@ mod tests {
     fn a_self_cal_taken_but_without_progress_holds_the_close() {
         let mut f = Fixture::new("cal");
         let shared: crate::board::HwShared = Default::default();
-        let dirs = f.ui.close.dirs.take();
-        f.ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
-        f.ui.close.dirs = dirs;
+        f.swap(Ui::new(Source::Hw { shared: shared.clone(), seen: 0 }));
         f.ui.selfcal_remote("1", false);
         // the acquisition thread takes the request (hw.rs) and has not reported progress yet
         assert!(shared.lock().unwrap().cal_req.take().is_some());
@@ -383,9 +520,7 @@ mod tests {
     fn a_self_cal_not_taken_yet_is_dropped_and_not_waited_for() {
         let mut f = Fixture::new("caldrop");
         let shared: crate::board::HwShared = Default::default();
-        let dirs = f.ui.close.dirs.take();
-        f.ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
-        f.ui.close.dirs = dirs;
+        f.swap(Ui::new(Source::Hw { shared: shared.clone(), seen: 0 }));
         f.ui.selfcal_remote("1", false);
         f.ui.close_begin(PowerAction::Restart);
         assert!(shared.lock().unwrap().cal_req.is_none(), "dropped");

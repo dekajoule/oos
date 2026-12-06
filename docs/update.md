@@ -84,7 +84,9 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    (`oos-update status`, last event).
    `oos-data-close close` unmounts a USB stick, syncs and remounts `/oos` read only (a plain sync when `/oos` is
    busy), then the kernel starts; a failed start makes `/oos` writable again (`reopen`) before the mark is cleared,
-   so the next start does not report a hang.
+   so the next start does not report a hang. After an unclean close (a stick only detached, `/tmp/oos-data.unclean`,
+   [Closing the card](boot.md#closing-the-card)) `/oos` stays read only: the mark stays in the state, and the next
+   start reports both the close and the start that did not finish.
 4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the install word and handoff and
    runs the ordinary install from there: rollback slot, `recovery`, read back, `OOSK`. This start is no trial start:
    its device tree and loader path are the old build's, and the display comes up from another state. The watcher
@@ -106,8 +108,10 @@ as after every OOS start). The next OOS start finds the mark in the state and sa
 does a power cut during the install in step 4 (then stock starts, `KRNL` was set before the write). A failed load or
 start (step 3) puts everything back and starts oos-ui again.
 
-The way back from a start that did not jump has these steps, in this order: the loaded kernel is forgotten, `/oos`
-is made writable again (`reopen`, a remount when that fails; only once it may have been closed), the handoff is
+The way back from a start that did not jump has these steps, in this order: the loaded kernel is forgotten, `/oos` is
+made writable again (`reopen`, a remount when that fails for another reason, which then removes `/tmp/oos-closing` as
+the reopen does; only once it may have been closed; after an unclean close the step fails, is reported and `/oos` stays
+read only until the next start, so clearing the handoff fails too), the handoff is
 cleared from the state with the failure as its last event, then, with the FPGA link still up, what was stopped comes
 back: the display subsystem is bound, every link that went down goes up, every route is put back, `/tmp/oos-ui.off`
 is removed and `oos-ui-loop` starts again. The start-up watcher stays stopped, and the update lock is held through

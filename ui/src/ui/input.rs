@@ -1388,11 +1388,12 @@ impl Ui {
             // a cut now leaves recovery half-written (docs/update.md)
             self.toast("Update running: wait until it is done");
         } else if off.contains(x, y) {
-            self.toast("Powering off ...");
+            // the drain first: a log it ends says so in the log, the screen says what comes
             self.close_begin(PowerAction::Off);
+            self.toast("Powering off ...");
         } else if restart.contains(x, y) {
-            self.toast("Restarting ...");
             self.close_begin(PowerAction::Restart);
+            self.toast("Restarting ...");
         }
     }
 

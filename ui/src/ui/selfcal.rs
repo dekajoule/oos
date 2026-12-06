@@ -35,8 +35,8 @@ impl Ui {
     }
 
     pub(super) fn cal_items(&self) -> Vec<Item> {
-        // Start while nothing runs, Cancel only while it does
-        let run = self.cal_running();
+        // Start while nothing runs, Cancel only while it does (also between the take and the first progress)
+        let run = self.cal_owned();
         vec![
             Item::CalCh,
             Item::CalAdc,
@@ -147,6 +147,9 @@ impl Ui {
     pub(super) fn cal_activate(&mut self, it: Item) -> bool {
         match it {
             Item::CalStart if self.closing() => self.toast("Shutting down: self-cal not started"),
+            // a second request would replace the first one's and clear its cancel (the control FIFO and SCPI do not
+            // look at the page)
+            Item::CalStart if self.cal_owned() => self.toast("Self-cal is running"),
             Item::CalStart => {
                 let Some(sh) = self.cal_shared() else {
                     self.toast("Self-cal needs the hardware source");
