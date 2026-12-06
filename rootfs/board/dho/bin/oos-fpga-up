@@ -35,7 +35,7 @@ set +f
 [ -n "$p" ] || p=poll_mode=1
 case " $seen " in *" c2h_timeout "*) ;; *) p="$p c2h_timeout=1";; esac
 # a start by kexec (any oos.kexec= word) polls whatever the setting says, as oos-fpgad (bringup.rs
-# xdma_params_for_start): the MSI completions do not arrive in a kernel started by kexec (docs/update.md)
+# xdma_params_for_start): the MSI completions did not arrive in a kernel started by kexec (DHO804; docs/update.md)
 if grep -Eq '(^|[[:space:]])oos\.kexec=' "${OOS_PROC:-/proc}/cmdline" 2>/dev/null; then
 	k=poll_mode=1
 	for w in $p; do case "$w" in poll_mode=* | interrupt_mode=*) ;; *) k="$k $w";; esac; done

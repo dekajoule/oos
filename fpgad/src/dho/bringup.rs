@@ -68,8 +68,9 @@ pub(super) fn kexec_start(cmdline: &str) -> bool {
 
 /// The xdma.ko parameters of this start: `xdma_params_or_default` of the setting, except in a start by kexec, which
 /// polls whatever the setting says: `poll_mode=1` and the setting's timeouts, its `poll_mode` and `interrupt_mode`
-/// left out. The GICv3 keeps its interrupt translation tables across kexec (docs/update.md), and an MSI completion
-/// does not arrive in the started kernel: every C2H read timed out (fork, DHO804). The override is said on stderr.
+/// left out. In a kernel started by kexec the MSI completions did not arrive: every C2H read timed out (fork, DHO804;
+/// suspected cause the interrupt translation tables the GICv3 keeps across kexec, docs/update.md). The override is
+/// said on stderr.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn xdma_params_for_start(v: Option<&str>, kexec: bool) -> String {
     let p = xdma_params_or_default(v);
