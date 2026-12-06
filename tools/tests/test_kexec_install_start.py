@@ -73,14 +73,15 @@ class KexecInstallStart(unittest.TestCase):
                 self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
 
     # Break it catches: panic restart or the kicker with the key off, after a one-shot that failed (a restart could
-    # start OOS again and again), after the counter said no, or in an install start; and a call order that changes
-    def test_the_watchdog_starts_only_with_the_key_a_restored_selection_and_the_counter(self):
+    # start OOS again and again) or only restored the selection unverified, after the counter said no, or in an
+    # install start; and a call order that changes
+    def test_the_watchdog_starts_only_with_the_key_a_verified_selection_and_the_counter(self):
         rcs = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
         # the kicker in the foreground, so that its call is in order
         source = rcs.split("# 1)")[0].replace("> /dev/null 2>&1 &)", "> /dev/null 2>&1)")
         self.assertIn("/bin/oos-watchdog", source)
         for key, oneshot, count, word, result in itertools.product(
-                ("", "off", "on"), (0, 1), (0, 1), ("", "oos.kexec=install"), (0, 10)):
+                ("", "off", "on"), (0, 1, 2), (0, 1), ("", "oos.kexec=install"), (0, 10)):
             with self.subTest(key=key, oneshot=oneshot, count=count, word=word, result=result), \
                     tempfile.TemporaryDirectory() as tmp:
                 d = Path(tmp)
@@ -122,7 +123,9 @@ class KexecInstallStart(unittest.TestCase):
                 warnings = [line.split("\t")[1:] for line in status.read_text().splitlines()
                             if line.split("\t")[1] == "warn"] if status.exists() else []
                 expected = []
-                if key == "on" and not install and oneshot:
+                if key == "on" and not install and oneshot == 2:
+                    expected = [["warn", "Watchdog", "Off: the boot selection was not verified"]]
+                elif key == "on" and not install and oneshot:
                     expected = [["warn", "Watchdog", "Off: the boot selection was not restored"]]
                 elif asked and count:
                     expected = [["warn", "Watchdog", "Off: counted"]]
