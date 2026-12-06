@@ -212,8 +212,8 @@ settings are in `/oos/system.conf`, see [docs/network.md](https://github.com/dek
 
 **System > Self-cal.** Warm the scope up for 30 minutes and disconnect all inputs. It takes about 5 minutes per
 channel and pass, with 4 passes. Results go to `/oos/cal` as one complete set and are preferred over the factory files,
-which are never changed. A run that is cut off (power off, crash) keeps the set before; an older OOS release reads the
-calibration from before the first set.
+which are never changed. A run that is cut off (power off, crash) leaves either the set before or the new complete set
+in use, never a mix of the two; an older OOS release reads the calibration from before the first set.
 
 ## STOP and RUN
 
