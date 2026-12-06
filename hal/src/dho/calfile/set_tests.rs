@@ -160,6 +160,10 @@ fn the_shared_check() {
     let mut bad = build(&[0; 0x738], STAMP);
     bad[40] ^= 1;
     assert!(check("cal_adc.hex", &bad).unwrap_err().contains("PayloadCrc"));
+    // bytes after the payload: no CRC covers them, and the vertical reader would take its record size from them
+    let mut long = crate::dho::madeup::file([0, 1, 2, 3], "cal_vertical.hex");
+    long.extend([0xee; 8]);
+    assert!(check("cal_vertical.hex", &long).unwrap_err().contains("8 bytes after the payload"));
     // a vertical file whose records hold garbage: keys out of order, codes out of range
     assert!(ok("cal_vertical.hex", &vec![1; 4 * 801 * 56]).unwrap_err().contains("gain code"));
     assert!(ok("cal_vertical.hex", &vec![0; 4 * 801 * 56]).unwrap_err().contains("keys"));

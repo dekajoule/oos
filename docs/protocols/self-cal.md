@@ -324,9 +324,10 @@ Layout of `/oos/cal`:
 | `core_offsets.hex` | the core trim's file (not part of the set) |
 
 **One check.** `calfile::check(name, bytes)` decides whether a copy of a file is usable: both CRCs and the length of
-7.1, and what the readers need of the payload (`cal_adc.hex` exactly 1848 bytes, `cal_afe_zero.hex` and
-`cal_afe_bandwidth.hex` at least 320, `cal_lsb.hex` at least 128, `cal_vertical.hex` at least one block group, its scale
-keys in order and every gain code in range). Every reader and the read-back of a publication use this check.
+7.1, no byte after the payload, and what the readers need of the payload (`cal_adc.hex` exactly 1848 bytes,
+`cal_afe_zero.hex` and `cal_afe_bandwidth.hex` at least 320, `cal_lsb.hex` at least 128, `cal_vertical.hex` at least one
+block group, its scale keys in order and every gain code in range). Every reader and the read-back of a publication use
+this check.
 
 **Selection.** A reader resolves OOS's folder through the record (`calfile::selection`). The record names a set; the
 set is used when all three files pass the check. Without a record, the flat files of `/oos/cal` are read, each file on
