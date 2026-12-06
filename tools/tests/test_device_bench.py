@@ -646,6 +646,25 @@ class Bench(unittest.TestCase):
         self.assertTrue(unsent.startswith("not sent: :CHAN1:VERN"))
         self.assertIn(f"device-bench: not restored: {output}", diagnostic)
 
+    def test_a_link_lost_after_the_output_goes_on_again_says_it_may_be_on(self):
+        class OnDrop(BenchLink):
+            """The connection drops on the restore's `:SOUR:OUTP ON` (the run sent the first): the scope may have
+            taken it, so the output is no longer known to be off."""
+
+            def send(self, command):
+                if command == bench.GEN_ON and command in self.commands:
+                    self.commands.append(command)
+                    self.dead = True
+                    raise bench.LinkError("connection closed")
+                super().send(command)
+
+        link = OnDrop([(40, 35)] * 4, setup=dict(USER, **{":SOUR:OUTP?": "1"}))
+        status, result, _, _, _ = self.fixture([], link=link)
+        self.assertEqual(status, bench.NOT_RESTORED)
+        lines = result["not_restored"]
+        self.assertIn(":SOUR:OUTP: not confirmed off, the generator's output may still be on", lines)
+        self.assertNotIn(":SOUR:OUTP: left off, it was on before the run", lines)
+
     def test_a_link_lost_in_the_read_back_names_what_was_sent_and_not_read(self):
         class LateDrop(BenchLink):
             """The connection drops on the second `:TRIG:STAT?`: the restore's last read-back, the first is the

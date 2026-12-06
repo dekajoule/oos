@@ -490,6 +490,8 @@ def restore(link, values, shield=None):
                 missing.append(f"{setting(GEN_OUTPUT)}: left off, the generator does not read back as it was: "
                                + ", ".join(setting(q) for q in wrong))
             else:
+                # from here the output may be on again, whether or not its read-back comes
+                off = False
                 link.send(GEN_ON)
                 error = link.query(":SYST:ERR?")
                 if not error.startswith("0,"):
