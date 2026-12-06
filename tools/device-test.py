@@ -105,16 +105,20 @@ class Info(Exception):
     pass
 
 
-def free_ports(n):
-    """n different TCP ports this computer has free now: each bound to port 0, the system's choice read back, all held
-    until the last is chosen so that none repeats."""
-    held = []
+def free_ports(n, avoid=()):
+    """n different TCP ports this computer has free now, none of them in avoid (ports already named for the same
+    program): each bound to port 0, the system's choice read back, all held until the last is chosen so that none
+    repeats."""
+    held, ports = [], []
     try:
-        for _ in range(n):
+        while len(ports) < n:
             k = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             held.append(k)
             k.bind(("", 0))
-        return [k.getsockname()[1] for k in held]
+            port = k.getsockname()[1]
+            if port not in avoid:
+                ports.append(port)
+        return ports
     finally:
         for k in held:
             k.close()
@@ -2842,7 +2846,8 @@ def main():
     if o.sim:
         # oos-ui does not stop when a port is taken, it waits for it: two runs on the same ports would test one
         # simulator. Each run takes ports that are free, unless the command line names them.
-        free = iter(free_ports((o.scpi_port is None) + (o.web_port is None)))
+        named = [p for p in (o.scpi_port, o.web_port) if p is not None]
+        free = iter(free_ports(2 - len(named), avoid=named))
         o.scpi_port = o.scpi_port if o.scpi_port is not None else next(free)
         o.web_port = o.web_port if o.web_port is not None else next(free)
         o.host = "127.0.0.1"

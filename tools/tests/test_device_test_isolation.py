@@ -131,6 +131,32 @@ class ReportIsolation(unittest.TestCase):
         self.assertEqual(self.ports(self.spawn.call_args), (scpi, web))
         self.assertEqual(self.links["named"], [("127.0.0.1", scpi)])
 
+    def test_simulator_picks_the_other_port_apart_from_the_named_one(self):
+        named, other = device_test.free_ports(2)
+        offered = iter([named, other])
+
+        class System:
+            """The system's choice for port 0: first the port named on the command line, which is free until oos-ui
+            starts, then another."""
+
+            def __init__(self, *_args):
+                self.port = None
+
+            def bind(self, _address):
+                self.port = next(offered)
+
+            def getsockname(self):
+                return ("0.0.0.0", self.port)
+
+            def close(self):
+                pass
+
+        system = SimpleNamespace(socket=System, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM)
+        with patch.object(device_test, "socket", system):
+            self.invoke("--sim", "--scpi-port", str(named), build="one-named")
+        self.assertEqual(self.ports(self.spawn.call_args), (named, other))
+        self.assertEqual(self.links["one-named"], [("127.0.0.1", named)])
+
     def test_free_ports_are_different_and_free(self):
         ports = device_test.free_ports(3)
         self.assertEqual(len(set(ports)), 3)
