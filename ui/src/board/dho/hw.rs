@@ -271,7 +271,7 @@ impl<P: port::Port> Loop<P> {
         use oos_hal::dho::seq;
         let status = |s: String| report(&out, s);
         let port::Hw { bar, c2h, afe: afe_bus, lines, mut clock, port: unit } = hw;
-        let (cal_sel, cal, mut cal_adc) = load_cal(oos_hal::dho::calfile::OOS_CAL_DIR, &cal_dir);
+        let (sel, cal, mut cal_adc) = load_cal(oos_hal::dho::calfile::OOS_CAL_DIR, &cal_dir);
         let cal = match cal {
             Some((c, from)) => {
                 status(format!(
@@ -282,6 +282,8 @@ impl<P: port::Port> Loop<P> {
             }
             None => None,
         };
+        report_rejected(&out, &sel);
+        let cal_sel = sel.selected;
         // the core trim, with the matched core offsets: only with `cal.core_offset = tight` (key off = the cal_adc.hex
         // above, unchanged; `trim.rs`)
         let trim = TrimRun::new(cal_adc.as_mut());
@@ -572,7 +574,8 @@ impl<P: port::Port> Loop<P> {
         // reader takes that set
         if res.is_ok() || oos_hal::dho::calfile::selection(oos).selected != before {
             let (sel, cal, cal_adc) = load_cal(oos, &self.cal_dir);
-            (self.cal_sel, self.cal, self.cal_adc) = (sel, cal.map(|(c, _)| c), cal_adc);
+            report_rejected(&self.out, &sel);
+            (self.cal_sel, self.cal, self.cal_adc) = (sel.selected, cal.map(|(c, _)| c), cal_adc);
             // the matched offsets over the new trims; every mode is matched again from there
             self.trim.recalibrated(self.cal_adc.as_mut());
         }
@@ -852,18 +855,24 @@ type AfeCal = (afe::Cal, Vec<(String, String)>);
 
 /// The calibration tables (the front ends', with the folder of each file, and the ADC's) of OOS's selected set in
 /// `oos_dir`, else of `cal_dir` (`afe::Cal::load`, `adc::CalAdc::load`), read from the selection resolved once, with
-/// that selection: what a self-calibration on these tables is based on (`calfile::publish`).
+/// that selection: what a self-calibration on these tables is based on (`calfile::publish`), and its note.
 #[cfg(any(target_os = "linux", test))]
 fn load_cal(
     oos_dir: &str,
     cal_dir: &str,
-) -> (oos_hal::dho::calfile::Selected, Option<AfeCal>, Option<oos_hal::dho::adc::CalAdc>) {
+) -> (oos_hal::dho::calfile::Selection, Option<AfeCal>, Option<oos_hal::dho::adc::CalAdc>) {
     let sel = oos_hal::dho::calfile::selection(oos_dir);
-    (
-        sel.selected,
-        afe::Cal::load_with(&sel.dir, cal_dir).ok(),
-        oos_hal::dho::adc::CalAdc::load_from(&sel.dir, cal_dir).ok(),
-    )
+    let afe = afe::Cal::load_with(&sel.dir, cal_dir).ok();
+    let adc = oos_hal::dho::adc::CalAdc::load_from(&sel.dir, cal_dir).ok();
+    (sel, afe, adc)
+}
+
+/// A selection record that was not followed (`Selection::rejected`) on the status line, after the tables' sources.
+#[cfg(any(target_os = "linux", test))]
+fn report_rejected(out: &HwShared, sel: &oos_hal::dho::calfile::Selection) {
+    if let Some(w) = sel.rejected() {
+        report(out, w);
+    }
 }
 
 /// Self-calibration (selfcal.rs) on `unit` with the tables `c`, the ADC cores first from `adc_base` when given, for

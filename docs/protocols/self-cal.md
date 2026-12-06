@@ -334,10 +334,12 @@ this check.
 **Selection.** A reader resolves OOS's folder through the record (`calfile::selection`). The record names a set; the
 set is used when all three files pass the check. Without a record, the flat files of `/oos/cal` are read, each file on
 its own as before sets (legacy). A record that cannot be read, or one whose set does not pass the check (the card lost
-data), is not followed: the flat files are read, and the selection carries a note. Behind OOS's folder come
-`/rigol/data` and `/rigol/data/default`, as before (`calfile::current`), for the factory files and in the legacy case;
-a file of a selected set has no fallback, a set is read whole or not at all. The readers are `adc::CalAdc::load`,
-`afe::Cal::load_from` (it returns the folder of each file, which oos-ui shows at the start) and
+data), is not followed: the flat files are read, and the selection carries a note, which oos-ui's status line (at
+the start and after a reload) and `oos-fpgad selfcal` show as `calibration selection rejected: <note>; using the
+earlier files`. Behind OOS's folder come `/rigol/data` and `/rigol/data/default`, as before (`calfile::current`), for
+the factory files and in the legacy case; a file of a selected set has no fallback, a set is read whole or not at
+all. The readers are `adc::CalAdc::load`, `afe::Cal::load_from` (it returns the folder of each file, which oos-ui
+shows at the start) and
 `boot::CalFiles::load`.
 
 **Publication** (`calfile::publish`; oos-ui's System > Self-cal, `:CALibrate:STARt` and `oos-fpgad selfcal ...

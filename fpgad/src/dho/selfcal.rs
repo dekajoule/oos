@@ -74,7 +74,8 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     let var = get("--var").map_or(Ok(2), |v| v.parse::<usize>()).map_err(|e| e.to_string())?.min(3);
     let limit = get("--limit").map_or(Ok(usize::MAX), |v| v.parse::<usize>()).map_err(|e| e.to_string())?;
     let rigol = cal_dir();
-    let (sel, cal, cal_adc) = tables(oos_hal::dho::calfile::selection(oos_hal::dho::calfile::OOS_CAL_DIR), &rigol)?;
+    let sel = oos_hal::dho::calfile::selection(oos_hal::dho::calfile::OOS_CAL_DIR);
+    let (sel, cal, cal_adc) = tables(sel, &rigol, &mut std::io::stderr())?;
     let block = cal.block(var, ch);
     let entries = sc::entries_of(&block);
     let tuples: Vec<[i32; 7]> = match get("--tuple") {
@@ -153,10 +154,14 @@ fn selfcal_dry(what: &str, ch: usize, cal: &afe::Cal, entries: &[oos_hal::dho::s
 
 /// The tables a self-calibration runs on (the front ends', the ADC's), both read from the folder of OOS's selection
 /// `sel`, resolved once by the caller (else from `rigol`), with `sel`: a publication is based on it and refuses to
-/// replace another one made meanwhile (`calfile::publish`), and the two tables never come from different sets.
+/// replace another one made meanwhile (`calfile::publish`), and the two tables never come from different sets. A
+/// record that was not followed is said on `warn` first (`Selection::rejected`).
 type Tables = (oos_hal::dho::calfile::Selection, afe::Cal, Option<oos_hal::dho::adc::CalAdc>);
 
-fn tables(sel: oos_hal::dho::calfile::Selection, rigol: &str) -> Result<Tables, String> {
+fn tables(sel: oos_hal::dho::calfile::Selection, rigol: &str, warn: &mut dyn std::io::Write) -> Result<Tables, String> {
+    if let Some(w) = sel.rejected() {
+        let _ = writeln!(warn, "oos-fpgad: {w}");
+    }
     let (cal, _) = afe::Cal::load_with(&sel.dir, rigol).map_err(|e| format!("{}: {}", rigol, e))?;
     let cal_adc = oos_hal::dho::adc::CalAdc::load_from(&sel.dir, rigol).ok();
     Ok((sel, cal, cal_adc))
@@ -419,11 +424,20 @@ mod tests {
         let second = [9u8; 0x738];
         let new = [("cal_adc.hex", &second[..]), ("cal_afe_zero.hex", &zero[..])];
         calfile::publish(oos, rigol, &new, calfile::now(), Selected::Set(1)).unwrap();
-        let (sel, cal, adc) = super::tables(sel, rigol).unwrap();
+        let mut said = Vec::new();
+        let (sel, cal, adc) = super::tables(sel, rigol, &mut said).unwrap();
         assert_eq!((sel.selected, adc.unwrap().payload()), (Selected::Set(1), &first[..]));
-        let (now, cal2, adc2) = super::tables(calfile::selection(oos), rigol).unwrap();
+        assert!(said.is_empty());
+        let (now, cal2, adc2) = super::tables(calfile::selection(oos), rigol, &mut said).unwrap();
         assert_eq!((now.selected, adc2.unwrap().payload()), (Selected::Set(2), &second[..]));
         assert_ne!(cal.zero_trims(0), cal2.zero_trims(0), "the AFE table of set 1, not of set 2");
+        // a selected set that is not complete is not followed, and selfcal says so before it reads the tables
+        std::fs::remove_file(root.join("oos/set-0002/cal_adc.hex")).unwrap();
+        let (sel, _, _) = super::tables(calfile::selection(oos), rigol, &mut said).unwrap();
+        assert_eq!(sel.selected, Selected::Legacy);
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.starts_with("oos-fpgad: calibration selection rejected: set-0002 not complete"), "{said}");
+        assert!(said.ends_with("; using the earlier files\n"), "{said}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

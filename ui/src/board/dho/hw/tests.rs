@@ -1872,6 +1872,7 @@ fn the_calibration_tables_carry_the_selection_they_were_read_from() {
     let (oos, factory) = (oos.to_str().unwrap(), factory.to_str().unwrap());
     oos_hal::dho::madeup::write(factory).unwrap();
     let (sel, cal, adc) = super::load_cal(oos, factory);
+    let sel = sel.selected;
     assert_eq!(sel, Selected::Legacy);
     assert!(cal.is_some_and(|(_, from)| from.iter().all(|(_, d)| d == factory)));
     let adc = adc.unwrap();
@@ -1881,6 +1882,16 @@ fn the_calibration_tables_carry_the_selection_they_were_read_from() {
     let stale = calfile::publish(oos, factory, &[("cal_adc.hex", adc.payload())], calfile::now(), sel).unwrap_err();
     assert!(stale.error.contains("changed the selection"), "{stale}");
     let (sel, _, adc) = super::load_cal(oos, factory);
-    assert_eq!((sel, adc.unwrap().payload()), (Selected::Set(1), &other[..]));
+    assert_eq!((sel.selected, adc.unwrap().payload()), (Selected::Set(1), &other[..]));
+    // a selected set that is not complete is not followed: the status line says so with the tables' sources
+    let out = crate::board::HwShared::default();
+    super::report_rejected(&out, &sel);
+    assert_eq!(lock(&out).status, "");
+    std::fs::remove_file(root.join("oos/set-0001/cal_adc.hex")).unwrap();
+    let (sel, _, adc) = super::load_cal(oos, factory);
+    assert!(sel.selected == Selected::Legacy && adc.is_some());
+    super::report_rejected(&out, &sel);
+    let status = lock(&out).status.clone();
+    assert!(status.starts_with("calibration selection rejected: set-0001 not complete"), "{status}");
     let _ = std::fs::remove_dir_all(&root);
 }

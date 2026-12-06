@@ -279,6 +279,13 @@ impl std::fmt::Display for Selection {
     }
 }
 
+impl Selection {
+    /// The warning a reader shows when the record was not followed (`note`): the earlier files are read instead.
+    pub fn rejected(&self) -> Option<String> {
+        self.note.as_ref().map(|n| format!("calibration selection rejected: {n}; using the earlier files"))
+    }
+}
+
 /// The folder name of set `n`.
 pub fn set_name(n: u32) -> String {
     format!("set-{n:04}")
