@@ -125,7 +125,7 @@ fn reader_enters_recovery(route: &str) {
             } else {
                 let compressed = Settings { compress: 4, ..s };
                 l.armed.retained = Some((compressed.clone(), p, 0));
-                l.batch.fresh = Some((compressed, p, 1, false, g.stamp));
+                l.batch.fresh = Some((compressed, p, 1, false, g.stamp, None));
                 g.final_req = 1;
             }
         }
@@ -625,4 +625,105 @@ fn no_buffer_and_a_filtered_newest_frame_leave_the_intake_once() {
         causes = now;
     }
     panic!("the workers' buffers never ran out: {:?}", c.by_cause());
+}
+
+/// Workers that take every batch and give no buffer back (what they take ends unclaimed), and admit its newest record
+/// or not (`admits_newest`) under the generation of their view, which changes with every batch they take: the screen's
+/// view moved between the admission and the queueing. They keep every answer and the batches' `Feed::newest`.
+struct Admit {
+    c: &'static crate::board::pipe::Counters,
+    admit: bool,
+    gen: std::sync::atomic::AtomicU64,
+    asked: std::sync::Mutex<Vec<Option<u64>>>,
+    fed: std::sync::Mutex<Vec<Option<(usize, u64)>>>,
+}
+
+impl crate::board::pipe::Workers for Admit {
+    fn accepting(&self) -> bool {
+        true
+    }
+    fn admits_newest(&self, _: &crate::board::Frame) -> Option<u64> {
+        let g = self.admit.then(|| self.gen.load(std::sync::atomic::Ordering::Relaxed));
+        self.asked.lock().unwrap().push(g);
+        g
+    }
+    fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+    fn feed(&self, f: crate::board::pipe::Feed) {
+        self.fed.lock().unwrap().push(f.newest);
+        self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Hoard(self.c).feed(f)
+    }
+    fn help(&self, _: &mut crate::board::pipe::Helper) -> bool {
+        false
+    }
+    fn help_done(&self, _: &mut crate::board::pipe::Helper) {}
+}
+
+// Break it catches (draw-pipeline plan, step 2a; review of #854): the newest record of a fed batch marked drawn where
+// the workers do not admit it, or not where they do; an admission asked after the feed or again at the queueing, so
+// the mark follows a later view than the one the batch carries to the workers; the batch without the generation and
+// place of its admitted newest record; the number the batch gave its newest record not kept for a STOP's read again.
+#[test]
+fn the_admitted_newest_of_a_fed_batch_is_marked_and_its_number_kept() {
+    for admit in [true, false] {
+        let (mut l, _) = fixture();
+        let c = own_counters(&mut l);
+        let w: &'static Admit =
+            Box::leak(Box::new(Admit { c, admit, gen: 7.into(), asked: Default::default(), fed: Default::default() }));
+        let _workers = crate::board::pipe::stand_in(w);
+        l.pass();
+        assert!(c.by_cause().0[crate::board::pipe::Cause::Unclaimed as usize] > 0, "the loop fed the workers");
+        let g = lock(&l.out);
+        let newest = g.queue.back().expect("the newest frame queued");
+        assert_eq!((g.queue.len(), newest.drawn, newest.reread, newest.origin), (1, admit, false, None));
+        assert_eq!(l.batch.fresh.as_ref().and_then(|f| f.5), Some(newest.seq), "the newest's number kept");
+        // asked once, before the feed: the batch carries the generation of that answer, not the view after it
+        let (asked, fed) = (w.asked.lock().unwrap().clone(), w.fed.lock().unwrap().clone());
+        let (gen, place) = (admit.then_some(7), fed.first().copied().flatten().map(|n| n.0));
+        assert_eq!((asked, fed.len(), fed.first().copied().flatten().map(|n| n.1)), (vec![gen], 1, gen));
+        assert_eq!(w.gen.load(std::sync::atomic::Ordering::Relaxed), 8, "the view moved before the queueing");
+        // the batch's newest frame: the last of the read, one past the frames the workers take
+        let frames = l.batch.fresh.as_ref().map(|f| f.2 as usize);
+        assert_eq!(place, frames.filter(|_| admit).map(|n| n - 1));
+    }
+    // no workers: decoded on the thread, nothing marked, the newest's number kept all the same
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, _) = fixture();
+    l.pass();
+    let g = lock(&l.out);
+    assert!(!g.queue.is_empty() && g.queue.iter().all(|f| !f.drawn));
+    assert_eq!(l.batch.fresh.as_ref().and_then(|f| f.5), g.queue.back().map(|f| f.seq));
+}
+
+// Break it catches (draw-pipeline plan, step 2a): STOP's read again of the newest record losing the number its batch
+// gave it, taking that number as its own (raw data and caches go by the read's own), or inventing one where the batch
+// gave none.
+#[test]
+fn a_stop_read_again_carries_the_number_of_its_record_when_known() {
+    let _workers = crate::drawpipe::keep_out();
+    for known in [true, false] {
+        let (mut l, _) = fixture();
+        l.pass();
+        let origin = l.batch.fresh.as_ref().and_then(|f| f.5).filter(|_| known);
+        assert_eq!(origin.is_some(), known, "the batch kept its newest's number");
+        let (s, p) = l.config.current.clone().unwrap();
+        {
+            // the hold reads the newest frame of a compressed batch once more raw (`final_replay`)
+            let mut g = lock(&l.out);
+            g.hold = true;
+            let compressed = Settings { compress: 4, ..s };
+            l.armed.retained = Some((compressed.clone(), p, 0));
+            l.batch.fresh = Some((compressed, p, 1, false, g.stamp, origin));
+            g.final_req = 1;
+            g.queue.clear();
+        }
+        l.pass();
+        let g = lock(&l.out);
+        let f = g.queue.back().expect("the frame read again");
+        assert!(f.reread && !f.drawn);
+        assert_eq!(f.origin, origin);
+        assert!(origin.is_none_or(|o| f.seq > o), "its own number for its data: {} after {:?}", f.seq, origin);
+    }
 }

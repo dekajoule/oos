@@ -883,6 +883,8 @@ fn scan_picture_wraps_and_fills_the_screen() {
     let v: Vec<f32> = (0..1000).map(|i| i as f32).collect();
     let f = Frame {
         reread: false,
+        origin: None,
+        drawn: false,
         range: Default::default(),
         seq: 1,
         dt: 1e-3,

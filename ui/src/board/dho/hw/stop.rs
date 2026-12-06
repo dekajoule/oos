@@ -11,8 +11,7 @@ use super::slow::Io;
 use super::{execute, port};
 use crate::board::{lock, Frame, Kept};
 use oos_hal::dho::bus::{Bus, DmaBuf};
-use oos_hal::dho::hz;
-use oos_hal::dho::seq::{self, Settings};
+use oos_hal::dho::seq;
 
 /// The start of the line a RUN or SINGLE after a STOP logs while it waits for the stopped run (`StopRun::gate`).
 pub(super) const WAITS: &str = "RUN waits for the stopped run";
@@ -58,7 +57,7 @@ impl StopRun {
         &mut self,
         io: Io<'_, B, R, C>,
         armed: &mut super::plan::Armed,
-        last_read: Option<&(Settings, hz::Params, u32, bool, u64)>,
+        last_read: Option<&super::batch::Fresh>,
         raw_dma: &mut DmaBuf,
         cores: &mut crate::board::dho::cores::Cores,
         req: (u64, crate::board::DeepWant),
@@ -71,23 +70,25 @@ impl StopRun {
             return Ok(());
         }
         let replay = last_read
-            .filter(|(lb, _, count, _, read_stamp)| {
+            .filter(|(lb, _, count, _, read_stamp, _)| {
                 *read_stamp == stamp
                     && armed
                         .retained
                         .as_ref()
                         .is_some_and(|(saved, _, slot)| saved == lb && *count > 0 && *slot == count - 1)
             })
-            .and_then(|(lb, lp, count, raw, _)| {
-                final_replay(lb, lp, *count, *raw, ahead, deep_want).map(|ds| (ds, *lp, *count))
+            .and_then(|(lb, lp, count, raw, _, origin)| {
+                final_replay(lb, lp, *count, *raw, ahead, deep_want).map(|ds| (ds, *lp, *count, *origin))
             });
         let match_cores = lock(out).cores;
-        let last = if let Some((ds, lp, count)) = replay {
+        let last = if let Some((ds, lp, count, origin)) = replay {
             seq::read_raw_again(state, &ds, &lp, bar, c2h, raw_dma, count - 1, |_| {})?;
             *n += 1;
-            // the newest frame of a batch already read: no acquisition of its own (`Frame::reread`)
-            let f = decode_with(raw_dma.data(), &ds, &lp, *n, match_cores.then_some(cores));
-            Some(Frame { stamp, reread: true, ..f })
+            // the newest frame of a batch already read: no acquisition of its own (`Frame::reread`), its own number
+            // for its data, and the one the batch gave the record where it is known (`Frame::origin`)
+            let mut f = decode_with(raw_dma.data(), &ds, &lp, *n, match_cores.then_some(cores));
+            (f.stamp, f.reread, f.origin) = (stamp, true, origin);
+            Some(f)
         } else {
             None
         };

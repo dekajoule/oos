@@ -137,6 +137,8 @@ fn set_meta(s: &Settings, p: &hz::Params, seq: u64, f: &mut Frame) {
     let ch = std::mem::take(&mut f.ch);
     *f = Frame {
         reread: false,
+        origin: None,
+        drawn: false,
         seq,
         dt: k as f64 / p.rate as f64,
         pre,

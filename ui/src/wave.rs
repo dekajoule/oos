@@ -1001,6 +1001,8 @@ fn acquire_replay(
     let native_len = native[0].len();
     let frame = std::sync::Arc::new(crate::board::Frame {
         reread: false,
+        origin: None,
+        drawn: false,
         range: Default::default(),
         seq: 1,
         dt: xinc,

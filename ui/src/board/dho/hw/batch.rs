@@ -45,8 +45,8 @@ pub(super) struct BatchRun {
     /// the SINGLE stamp whose batch brought its frame (`single_wants_more`)
     pub(super) single_done: Option<u64>,
     pub(super) single_wait: Option<(u64, u64)>,
-    /// the batch read by the previous pass and nothing since (settings, parameters, frames, newest frame read raw)
-    pub(super) fresh: Option<(Settings, hz::Params, u32, bool, u64)>,
+    /// the batch read by the previous pass and nothing since, the record a STOP reads again (`Fresh`)
+    pub(super) fresh: Option<Fresh>,
     /// this thread's share of the deposit work while it waits (drawpipe.rs)
     pub(super) helper: crate::board::pipe::Helper,
     /// the pipeline's counters the batches (`take`, `queue`) and the failed captures (`Loop::capture_failed`) count
@@ -57,6 +57,11 @@ pub(super) struct BatchRun {
     /// `stages::clocks`, a test's own
     pub(super) clocks: &'static crate::stages::Clocks,
 }
+
+/// A batch as read (`BatchRun::fresh`): settings, parameters, frames, newest frame read raw, stamp, and the number
+/// (`Frame::seq`) the batch gave its newest frame (`take`: both of its ways end at it), None where it delivered no frame
+/// of that record (`stop.rs`, `Frame::origin`).
+pub(super) type Fresh = (Settings, hz::Params, u32, bool, u64, Option<u64>);
 
 impl Default for BatchRun {
     fn default() -> BatchRun {
@@ -106,7 +111,6 @@ impl BatchRun {
         guard.batch(false, false, unit_key(b, mask_map()));
         crate::board::policy::compress::note_batch_k(if raw_newest(b, &p) { b.compress } else { 1 });
         let (la_words, raw_frame, deep_want) = self.reads((state, bar, c2h), clock, out, (b, &p, count), cores);
-        self.fresh = Some((b.clone(), p, count, raw_frame.is_some(), stamp));
         unit_readings(state, bar, out, (b, &p), count, batch_ms);
         // hardware average: one frame, shown or not, the average cleared after a complete hold average
         let after = average(avg, (b, &p, count), self.dma.data(), bar);
@@ -127,12 +131,15 @@ impl BatchRun {
             _ => count,
         };
         let avail = self.dma.data().len().checked_div(fb).map_or(0, |n| (shown as usize).min(n));
+        let newest = (count > 0 && avail as u32 == count).then_some(*seq_n + avail as u64);
+        self.fresh = Some((b.clone(), p, count, raw_frame.is_some(), stamp, newest));
         self.counters.acquire(avail as u64);
         // batch mode (drawpipe.rs): the newest frame to the queue, the others with the buffer itself to the
         // deposit workers, the next batch read into a buffer they gave back
         let pipe = crate::board::pipe::workers().filter(|x| after.is_none() && avail > 1 && x.accepting());
         // the raw newest frame stands for the newest compressed one (same record)
         let raw_frame = raw_frame.filter(|_| avail as u32 == count);
+        let newest_raw = raw_frame.is_some();
         // frames left out by the acquisition's checks, and those the screen does not take (`queue` counts both)
         let mut left = Left::default();
         // frame 0 of a small batch: kept when its edge is at the trigger point (issue #220), so a batch
@@ -145,7 +152,7 @@ impl BatchRun {
             *seq_n += avail as u64;
             // the record of measurements: with the ADC-core correction, as on the path without batches
             let mc = lock(out).cores;
-            let newest = match raw_frame {
+            let mut newest = match raw_frame {
                 Some(f) => Frame { stamp, seq: *seq_n, ..f },
                 None => {
                     let last = &self.dma.data()[(avail - 1) * fb..avail * fb];
@@ -183,6 +190,7 @@ impl BatchRun {
                     if f1_fed {
                         frame1_left_out(frame1_left_out_unseen(avail, true));
                     }
+                    let admitted = admit_newest(pipe, &mut newest, !newest_raw && !(avail == 2 && f1_off));
                     pipe.feed(crate::board::pipe::Feed {
                         raw: Box::new(full),
                         fb,
@@ -191,6 +199,7 @@ impl BatchRun {
                         stamp,
                         // the newest frame (avail - 1) has the number `seq_n`
                         seq0: *seq_n + 1 - avail as u64,
+                        newest: admitted.map(|g| (avail - 1, g)),
                         decode: Arc::new(move |c: &[u8], f: &mut Frame| decode_into(c, &bs, &ps, 0, f)),
                         codes: Some(codes),
                         pool: POOL,
@@ -545,6 +554,15 @@ impl Left {
         let not_taken = avail - take;
         Left { not_taken, filtered: stale.saturating_sub(not_taken) }
     }
+}
+
+/// The newest record `f` of a batch for `pipe`, drawn inside that batch (ADR 0098) where `offered` (no filter left it
+/// out, no raw read stands for it) and their view admits it: asked once, before they have the batch, and that one answer marks it (`Frame::drawn`) and goes with the
+/// batch (`Feed::newest`), so the mark names the view generation the workers draw it under.
+fn admit_newest(pipe: &dyn crate::board::pipe::Workers, f: &mut Frame, offered: bool) -> Option<u64> {
+    let gen = offered.then(|| pipe.admits_newest(f)).flatten();
+    f.drawn = gen.is_some();
+    gen
 }
 
 /// The frames of a batch to the queue of the UI: the pipeline's counters `c` take the frames left out (`left`), those
