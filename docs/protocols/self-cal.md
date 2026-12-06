@@ -346,8 +346,8 @@ readers use now (the selected set, else the flat file, else the factory file) fo
 the check first. A set is always complete: copying a file in pins the values in use when the set was made. One
 publication runs at a time: it holds a lock on `publish.lock` from before it reads the selection until it returns
 (the kernel drops the lock with the process); a second one meanwhile fails at once. A publication names the
-selection its tables were read from before the run; when another publication has changed it since, nothing is
-published. Then, in this order:
+selection its tables were read from (oos-ui keeps the one its tables were loaded from, at the start and at every
+reload, with the tables); when another publication has changed it since, nothing is published. Then, in this order:
 
 1. a new folder `set-NNNN`, its number above every set folder present and the record's;
 2. each file written and fsynced (`write-NAME`, `fsync-NAME`);
