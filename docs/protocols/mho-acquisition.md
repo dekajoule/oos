@@ -969,11 +969,18 @@ another value.
 and one in bits 23:16. The stock start clears each ADC's 0x1020, reads 0x1030 at the four steps of 0x1014 bits 9:8 for
 each ADC, and writes 0x1020 bits 3:0 = (0x1030 bits 7:0 at step 0) mod 4 and bits 11:8 = (bits 23:16) mod 4, then sets
 bits 4 and 12. A field of 2 becomes 4 when that ADC's code is the larger of the two (the codes in the other order).
-**Assumed**; the trace agrees (0x1030 = 0x00650065 at step 0 gave 0x1111 on both restarts). From mho-dev-70 a file
-`/oos/mho-adc-core-align` makes OOS measure the words this way once at the start, after the data lines
-(`datalines::core_align`; the codes and words go to the log), and write them to both ADCs after every plan in place of
-the recording's (`/oos/mho-adc-align` still comes first). Off without the file: **not yet verified on hardware** that it
-ends the skew between the ADCs at 4 GSa/s. The zoom slots
+**Assumed**; the trace agrees (0x1030 = 0x00650065 at step 0 gave 0x1111 on both restarts). OOS measures the words
+this way once at the start, after the data lines (`datalines::core_align`; the codes and words go to the log), and
+writes them to both ADCs after every plan in place of the recording's (`/oos/mho-adc-align` still comes first;
+`/oos/mho-adc-core-align-off` keeps the recording's). **Verified on the unit** (mho-dev-70, opt-in there):
+- an MHO98 (issue #491), the generator's 1 kHz square on CH1 at 1 us/div (1 GSa/s): without the measurement two of
+  three starts put about half of the frames on the other slope's edge (2218 of 4350), the third none; with it two
+  starts had none in about 4100 frames;
+- an MHO934 (issue #4), the input open: without it single samples dropped to the ADC's lowest code (-6 V at 2 V/div),
+  with it the trace stayed clean;
+- both read the same codes (0x1030 at step 0: 0x00a200a2 for ADC 1, 0x00a100a1 for ADC 2) and wrote 0x1414 and 0x1111.
+
+On by default from mho-dev-71. The zoom slots
 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
 
 **Seen on the unit** (JimmyPedersen's MHO934, mho-dev-51, issue #248; the probe compensation signal on all four

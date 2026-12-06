@@ -94,8 +94,8 @@ impl Plan {
 /// goes to the ADC 0x1014 selects. **Verified on the unit** (an MHO98, mho-dev-49, issue #4): a plan replays 0x1020 once,
 /// with the recording's 0x1014, so only ADC 1 got it and the two ADCs were 12 to 14 ns apart at 4 GSa/s; the same
 /// value written to both ended the frames triggered on the other slope (50 of 50 at 100 Hz and 1 kHz). The stock start
-/// measures the best value at every start (through 0x1014 bits 9:8 and 0x1030, `datalines::core_align`); OOS takes the
-/// recording's unless `/oos/mho-adc-core-align` is there.
+/// measures the best value at every start (through 0x1014 bits 9:8 and 0x1030, `datalines::core_align`); so does OOS from
+/// mho-dev-71, and takes the recording's only with `/oos/mho-adc-core-align-off`.
 pub const ALIGN: u32 = 0x1020;
 const ALIGN_SELECT: u32 = 0x1014;
 const SELECT_FIELD: u32 = 0xff << 12;

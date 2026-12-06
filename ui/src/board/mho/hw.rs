@@ -52,10 +52,10 @@ const DELAY_ONE_LANE: &str = "/oos/mho-delay-one-lane";
 /// The ADCs' data lines are calibrated once at the start (`datalines::calibrate`; verified on an MHO934, mho-dev-57,
 /// issue #248), unless this file is there.
 const ADC_LINES_OFF: &str = "/oos/mho-adc-lines-off";
-/// With this file there, the ADCs' alignment words are measured once at the start, after the data lines, as the stock
-/// start does (`datalines::core_align`), and go to both ADCs after every plan in place of the recording's. Not yet
-/// verified on hardware, so only on the owner's word (ADR 0010).
-const ADC_CORE_ALIGN: &str = "/oos/mho-adc-core-align";
+/// The ADCs' alignment words are measured once at the start, after the data lines, as the stock start does
+/// (`datalines::core_align`), and go to both ADCs after every plan in place of the recording's (verified on an MHO98
+/// and an MHO934, mho-dev-70, issues #491 and #4), unless this file is there.
+const ADC_CORE_ALIGN_OFF: &str = "/oos/mho-adc-core-align-off";
 /// With this file there, every new setting writes its front ends' whole sequence again, as up to mho-dev-59 (`Front`):
 /// to compare on a unit.
 const AFE_EVERY_WORD: &str = "/oos/mho-afe-every-word";
@@ -418,10 +418,11 @@ fn adc_lines(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
     }
 }
 
-/// The ADCs' alignment words measured as the stock start does (`datalines::core_align`), with `ADC_CORE_ALIGN` only;
-/// the codes and the words go to the log.
+/// The ADCs' alignment words measured as the stock start does (`datalines::core_align`), unless `ADC_CORE_ALIGN_OFF`
+/// is there; the codes and the words go to the log.
 fn core_align(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) -> Option<[u32; 2]> {
-    if !std::path::Path::new(ADC_CORE_ALIGN).exists() {
+    if std::path::Path::new(ADC_CORE_ALIGN_OFF).exists() {
+        status("MHO900: ADC core alignment off (/oos/mho-adc-core-align-off); the recording's 0x1020".into());
         return None;
     }
     let Some(&base) = s.fpga.get(&datalines::SELECT) else {
