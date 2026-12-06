@@ -246,15 +246,22 @@ On Linux, on macOS, or on Windows inside WSL 2
 Windows build. On Windows:
 
 - Install WSL 2 with a current Ubuntu, and Rust inside it (`rustup`, with the target `aarch64-unknown-linux-musl`).
+- Install what a fresh WSL Ubuntu lacks and CI's runner has:
+
+  ```sh
+  sudo apt install build-essential jq ruby   # a C compiler for Rust, jq for the gate's tests, ruby for the workflows
+  ```
+
 - Clone into the Linux file system (`~/oos`), not under `/mnt/c`: builds there are much slower.
-- `tools/check.sh` and `cargo run -- --serve` are used as on Linux; the browser on Windows reaches the web remote at
-  `http://localhost:8080/`.
+- `tools/check.sh` and `cargo run -- --serve` are used as on Linux; Windows reaches the web remote at
+  `http://127.0.0.1:8080/`. With `localhost` a browser is as fast, but other programs (a script, `curl`, VISA) wait
+  about 2 s per connection: Windows tries `::1` first, and `oos-ui` listens on IPv4 only.
 - The sims (`tools/check.sh sim`) need Docker inside WSL.
 - A card reader is not a block device inside WSL: back up and write cards with the Windows tools of
   [docs/sdcard-backup.md](docs/sdcard-backup.md).
 
-WSL has not been tried by the maintainer yet. If a step fails there, open an issue with what you ran and what it
-printed.
+On WSL 2 with Ubuntu 24.04 and 22.04, `tools/check.sh` passes with these steps (#717). If a step fails there, open an
+issue with what you ran and what it printed.
 
 ## Before a pull request
 
