@@ -97,7 +97,8 @@ After these steps, write 0x1010 bit 31 = 0 (frame header on, `acquisition-start.
 | l | ADC internal trim | section 3.6 |
 
 All files come from `/rigol/data/<name>` with fallback `/rigol/data/default/<name>`. Container: 20-byte header, u32
-length, u32 crc32, payload. Only steps d and g write hardware from file contents.
+length, u32 crc32, payload. Only steps d and g write hardware from file contents. OOS's cold boot
+(`boot::cal::CalFiles::load`) takes `cal_adc.hex` from its own self-calibration first, as `self-cal.md` 7.3 resolves it.
 
 ## 2. Already in OOS / missing (per step)
 

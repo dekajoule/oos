@@ -1,9 +1,12 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Calibration files the cold boot reads (never writes): `cal_adc.hex` (ADC parameters of mode 0) and `cal_ddr.hex` (DDR skip
-//! taps). Search order: `<dir>/<name>`, then `<dir>/default/<name>` (cold-boot.md 1.3.1). Container:
-//! 20-byte header, u32 payload length, u32 crc32 (zlib/IEEE) of the payload, payload.
+//! Calibration files the cold boot reads (never writes): `cal_adc.hex` (ADC parameters of mode 0) and `cal_ddr.hex`
+//! (DDR skip taps). `cal_adc.hex` is OOS's own copy first, as its selection record in /oos/cal resolves it
+//! (`calfile::selection`, self-cal.md 7.3): the selected set's file only, with no fallback; without a selected set, the
+//! flat file in /oos/cal, then `<dir>/<name>`, then `<dir>/default/<name>`. `cal_ddr.hex` (OOS never makes one):
+//! `<dir>/<name>`, then `<dir>/default/<name>` (cold-boot.md 1.3.1). Container: 20-byte header, u32 payload length,
+//! u32 crc32 (zlib/IEEE) of the payload, payload.
 //! Only `std::fs::read` is used here: nothing under /rigol/data is ever created or modified.
 
 use crate::dho::adc::CalAdc;

@@ -401,8 +401,9 @@ For a test on the unit, `OOS_CAL_PUBLISH_PAUSE=STEP` makes a publication wait tw
 
 ## 11. OOS implementation
 
-Same file layout, but output only to `/oos/cal`, never `/rigol/data`. OOS reads its own file first (the selected set
-of 7.3, else the flat file) and falls back to `/rigol/data`, then `/rigol/data/default`, both read only.
+Same file layout, but output only to `/oos/cal`, never `/rigol/data`. OOS reads its own copy first, as the selection of
+7.3 resolves it: a file of the selected set comes from that set and has no fallback; without a selected set, the flat
+file comes first, then `/rigol/data`, then `/rigol/data/default`, both read only.
 
 ### 11.1 hal
 
@@ -419,8 +420,9 @@ of 7.3, else the flat file) and falls back to `/rigol/data`, then `/rigol/data/d
    Abortable between configurations; on abort or failure nothing is kept.
 6. `selfcal::adc_cores`: sections 14 and 15.
 7. The new tables take effect at the next set-up: the UI reloads the calibration after a successful run.
-8. `afe::Cal::load` order: OOS's copy (the selected set, 7.3), then `/rigol/data`, then `/rigol/data/default`, the
-   first that passes `calfile::check`. `load_from` reports the source of each file.
+8. `afe::Cal::load` reads each file through `calfile::current_in` (7.3): a file of the selected set from that set only;
+   otherwise OOS's flat copy, then `/rigol/data`, then `/rigol/data/default`, the first that passes `calfile::check`.
+   `load_from` reports the source of each file.
 
 ### 11.2 UI (oos-ui, System page)
 
@@ -435,7 +437,8 @@ Code: `hal::dho::calfile` (container, the set of 7.3 in `/oos/cal`, refuses /rig
 `CalHw` trait, host model tests, `Unit` on the unit, `run_all`, `save`), `hal::dho::adc::measure`,
 `oos-fpgad selfcal entry|probe|zero|vertical|all`, oos-ui System > Self-cal (runs in the acquisition thread). OOS's own
 data partition: the last 16 MiB of `backup` (`oos-mount-data`, `blkdevparts=` in the OOS bootargs).
-`afe::Cal::load` prefers a valid copy in `/oos/cal` (its selected set, 7.3), then `/rigol/data`, then `/rigol/data/default`.
+`afe::Cal::load` reads OOS's own copy first, as the selection of 7.3 resolves it (a file of a selected set has no
+fallback), then `/rigol/data`, then `/rigol/data/default`.
 
 Hardware facts found on the unit:
 - The comparator self-check and input-select register is **0x2a** (3.2).
@@ -631,7 +634,8 @@ Typical values: gains -16..15 (about +-0.75 %), offsets -74..52 ADC LSB.
 **OOS applies every stored value**: cold boot step 9 writes the parameters of mode 0 (`hal::dho::boot`, `adc::Adc::parameter`:
 reference, 0x1058, 8 gains, 8 offsets, delays), `seq::State::configure` writes `channel_mode` on every channel-set change
 (including the mode-9 exception), and 0x105c is written per mode. Nothing in the file is unused by OOS.
-`CalAdc::load` (`oos-fpgad`, `oos-ui`) and `boot::cal::CalFiles::load` prefer `/oos/cal` (its selected set, 7.3).
+`CalAdc::load` (`oos-fpgad`, `oos-ui`) and `boot::cal::CalFiles::load` read OOS's own copy first, as the selection of
+7.3 resolves it (the selected set's file has no fallback).
 
 ### 14.11 ADC phase (item 2), for completeness
 
