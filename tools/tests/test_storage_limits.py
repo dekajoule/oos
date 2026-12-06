@@ -33,20 +33,49 @@ class SectorFile:
 
 
 class StorageLimits(unittest.TestCase):
+    selectors = [("boot", "OOS_BOOT_LBA", b"OOSK"), ("fallback-selector", "OOS_BACKUP_LBA", b"BAKK")]
+
+    def setUp(self):
+        self.board = boardconf.load()
+        self.file = tempfile.TemporaryFile(buffering=0)
+        self.addCleanup(self.file.close)
+        self.card = SectorFile(self.file)
+        self.file.truncate((int(self.board["OOS_BACKUP_LBA"]) + 1) * 512)
+        self.file.seek(int(self.board["OOS_PARM_LBA"]) * 512)
+        self.file.write(("PARM " + self.board["OOS_PARM_MARKS"]).encode().ljust(1024, b"\0"))
+
     def test_selector_updates_preserve_the_rest_of_each_sector(self):
-        board = boardconf.load()
-        with tempfile.TemporaryFile(buffering=0) as file:
-            end = (int(board["OOS_BACKUP_LBA"]) + 1) * 512
-            file.truncate(end)
-            file.seek(int(board["OOS_PARM_LBA"]) * 512)
-            file.write(("PARM " + board["OOS_PARM_MARKS"]).encode().ljust(1024, b"\0"))
-            for area, key in [("boot", "OOS_BOOT_LBA"), ("fallback-selector", "OOS_BACKUP_LBA")]:
-                offset = int(board[key]) * 512
-                file.seek(offset)
-                file.write(b"OOSK" + b"s" * 508)
-                cardio.write_checked(SectorFile(file), area, offset, b"KRNL", board)
-                file.seek(offset)
-                self.assertEqual(file.read(512), b"KRNL" + b"s" * 508)
+        for area, key, initial in self.selectors:
+            with self.subTest(area=area):
+                offset = int(self.board[key]) * 512
+                self.file.seek(offset)
+                self.file.write(initial + b"s" * 508)
+                cardio.write_checked(self.card, area, offset, b"KRNL", self.board)
+                self.file.seek(offset)
+                self.assertEqual(self.file.read(512), b"KRNL" + b"s" * 508)
+
+    def test_incomplete_or_shifted_selectors_leave_the_sector_untouched(self):
+        for area, key, initial in self.selectors:
+            offset = int(self.board[key]) * 512
+            original = initial + b"s" * 508
+            for shift, length in [(0, n) for n in range(4)] + [(1, 3), (2, 2), (3, 1), (-1, 4), (1, 4)]:
+                with self.subTest(area=area, shift=shift, length=length):
+                    self.file.seek(offset)
+                    self.file.write(original)
+                    with self.assertRaises(ValueError):
+                        cardio.write_checked(self.card, area, offset + shift, b"x" * length, self.board)
+                    self.file.seek(offset)
+                    self.assertEqual(self.file.read(512), original)
+
+    def test_image_writes_accept_partial_ranges(self):
+        for area, key in [("recovery", "OOS_RECOVERY_LBA"), ("fallback", "OOS_BACKUP_LBA")]:
+            with self.subTest(area=area):
+                offset = int(self.board[key]) * 512
+                self.file.seek(offset)
+                self.file.write(b"s" * 512)
+                cardio.write_checked(self.card, area, offset + 8, b"image", self.board)
+                self.file.seek(offset)
+                self.assertEqual(self.file.read(512), b"s" * 8 + b"image" + b"s" * 499)
 
     def test_forbidden_ranges_leave_image_untouched(self):
         board = boardconf.load()
