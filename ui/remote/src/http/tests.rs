@@ -55,8 +55,15 @@ fn senders() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// While set, the state of the update is not given (`held_state` waits): the program that gives it is still running.
-static HOLD_STATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
-    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+struct UpdateHold {
+    held: bool,
+    waiting: bool,
+}
+
+static HOLD_STATE: (std::sync::Mutex<UpdateHold>, std::sync::Condvar) =
+    (std::sync::Mutex::new(UpdateHold { held: false, waiting: false }), std::sync::Condvar::new());
+/// Separate event for the test to observe a sender entering the hold.
+static STATE_WAITING: std::sync::Condvar = std::sync::Condvar::new();
 /// Set when `held_state` has given the state.
 static STATE_GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -66,7 +73,7 @@ struct StateHold;
 impl StateHold {
     fn new() -> Self {
         let guard = Self;
-        *HOLD_STATE.0.lock().unwrap() = true;
+        *HOLD_STATE.0.lock().unwrap() = UpdateHold { held: true, waiting: false };
         STATE_GIVEN.store(false, std::sync::atomic::Ordering::SeqCst);
         guard
     }
@@ -74,7 +81,7 @@ impl StateHold {
 
 impl Drop for StateHold {
     fn drop(&mut self) {
-        *HOLD_STATE.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        HOLD_STATE.0.lock().unwrap_or_else(|e| e.into_inner()).held = false;
         HOLD_STATE.1.notify_all();
     }
 }
@@ -82,8 +89,12 @@ impl Drop for StateHold {
 /// The state of the update of `Nothing`, once `HOLD_STATE` is clear (at most HANG, so a server that waits for it in
 /// `poll` fails the test instead of holding it).
 fn held_state() -> String {
-    let held = HOLD_STATE.0.lock().unwrap();
-    let _held = HOLD_STATE.1.wait_timeout_while(held, HANG, |held| *held).unwrap();
+    let mut held = HOLD_STATE.0.lock().unwrap();
+    if held.held {
+        held.waiting = true;
+        STATE_WAITING.notify_all();
+    }
+    let _held = HOLD_STATE.1.wait_timeout_while(held, HANG, |state| state.held).unwrap();
     STATE_GIVEN.store(true, std::sync::atomic::Ordering::SeqCst);
     "state of the update".into()
 }
@@ -96,7 +107,7 @@ fn the_update_state_is_released_on_unwind() {
     (h.idle, h.deadline) = (HANG, HANG);
     let mut c = TcpStream::connect(("127.0.0.1", h.port().unwrap())).unwrap();
     c.write_all(b"GET /update HTTP/1.1\r\n\r\n").unwrap();
-    c.set_read_timeout(Some(HANG)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _hold = StateHold::new();
         let until = std::time::Instant::now() + HANG;
@@ -104,11 +115,18 @@ fn the_update_state_is_released_on_unwind() {
             assert!(std::time::Instant::now() < until, "request did not reach a sender");
             h.poll(&mut Nothing);
         }
+        // Acquiring this mutex after the waiting marker is set proves the sender
+        // has released it in the condition-variable wait.
+        let held = HOLD_STATE.0.lock().unwrap();
+        let (held, _) = STATE_WAITING.wait_timeout_while(held, HANG, |state| !state.waiting).unwrap();
+        let waiting = held.waiting;
+        drop(held);
+        assert!(waiting, "sender did not enter the hold");
         assert!(!STATE_GIVEN.load(SeqCst));
         panic!("simulated assertion failure");
     }));
     assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"simulated assertion failure"));
-    assert!(!*HOLD_STATE.0.lock().unwrap(), "the hold survived unwinding");
+    assert!(!HOLD_STATE.0.lock().unwrap().held, "the hold survived unwinding");
     let mut got = String::new();
     c.read_to_string(&mut got).unwrap();
     assert!(got.starts_with("HTTP/1.1 200 OK\r\n") && got.contains("state of the update"), "{got}");
