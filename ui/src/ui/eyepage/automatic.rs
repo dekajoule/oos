@@ -84,7 +84,9 @@ impl Job {
 pub(in crate::ui) struct State {
     pub enabled: bool,
     pub summary: Option<Summary>,
-    wanted: Option<Key>,
+    // The single worker slot stays busy until polled, even after its job is invalidated.
+    pending_valid: bool,
+    status_before_missing: Option<[String; 2]>,
     applied: Option<Key>,
     applied_context: Option<Key>,
     completed_captures: Vec<CaptureTag>,
@@ -97,13 +99,27 @@ pub(in crate::ui) struct State {
 
 impl State {
     pub fn invalidate(&mut self) {
-        self.wanted = None;
+        self.pending_valid = false;
+        self.status_before_missing = None;
         self.applied = None;
         self.applied_context = None;
         self.completed_captures.clear();
         self.updating = false;
         self.summary = None;
         self.failed = false;
+    }
+
+    pub(super) fn missing_input(&mut self, status: &mut [String; 2], missing: [String; 2]) {
+        self.pending_valid = false;
+        self.updating = false;
+        let previous = std::mem::replace(status, missing);
+        self.status_before_missing.get_or_insert(previous);
+    }
+
+    pub(super) fn restore_status(&mut self, status: &mut [String; 2]) {
+        if let Some(previous) = self.status_before_missing.take() {
+            *status = previous;
+        }
     }
 
     pub(in crate::ui) fn snapshot_caption(&self) -> Option<String> {
@@ -255,7 +271,7 @@ impl Ui {
     fn auto_eye_identity(&self, id: WaveId, out: &mut Vec<u64>, snapshot: bool) -> bool {
         match id {
             WaveId::Ref(i) => {
-                let Some(r) = self.refs.get(i).and_then(Option::as_ref) else { return false };
+                let Some(r) = self.eye_reference(i) else { return false };
                 let sim = self.session_is_sim && i == self.m.sim_slot;
                 out.extend([
                     1,
@@ -425,10 +441,11 @@ impl Ui {
     pub(in crate::ui) fn eye_auto_poll(&mut self) {
         let finished = self.azr.eye_auto.worker.as_mut().and_then(|worker| worker.poll().ok());
         let Some(finished) = finished else { return };
+        let pending_valid = std::mem::take(&mut self.azr.eye_auto.pending_valid);
         if !self.eye_open() || (!self.azr.eye_auto.enabled && !self.auto_eye_large()) {
             return;
         }
-        if self.auto_eye_context_key().as_ref() != Some(&finished.context) {
+        if !pending_valid || self.auto_eye_context_key().as_ref() != Some(&finished.context) {
             #[cfg(test)]
             if std::env::var_os("OOS_EYE_PROFILE").is_some() {
                 eprintln!(
@@ -489,7 +506,6 @@ impl Ui {
             // panning or repainting request analysis of those same samples.
             return large || matches!(self.m.eye_src, WaveId::Ch(_)) || self.azr.eye_auto.failed;
         }
-        self.azr.eye_auto.wanted = Some(key.clone());
         // the rate set or found, unless it is of a faster record (`eye_rate_of_record`); a found rate is found again
         let requested = |ui: &mut Self, dt: f64| {
             let rate = ui.eye_rate_of_record(dt)?;
@@ -520,6 +536,7 @@ impl Ui {
                 settings: FactSettings::from(&self.m),
             };
             if self.azr.eye_auto.worker.as_mut().is_some_and(|worker| worker.submit(job).is_ok()) {
+                self.azr.eye_auto.pending_valid = true;
                 self.azr.eye_auto.submitted += 1;
             }
             self.auto_eye_waiting(&context, &captures);
@@ -590,6 +607,68 @@ mod performance_and_timing_tests {
         let (worker, requests, results) = Worker::manual();
         ui.azr.eye_auto.worker = Some(worker);
         (ui, requests, results)
+    }
+
+    #[test]
+    fn missing_required_inputs_keep_the_result_in_each_analysis_path() {
+        let (mut ui, requests, results) = controlled(1);
+        ui.eye_make();
+        results.send(requests.try_recv().unwrap().finish()).unwrap();
+        ui.eye_auto_poll();
+        let period = ui.azr.eye_res.as_ref().unwrap().2;
+        let published_status = ui.azr.page.status.clone();
+        let blank = Ui::blank_record();
+
+        for (background, automatic) in [(false, false), (false, true), (true, false)] {
+            let source = if background { 0 } else { 1 };
+            for (id, role) in [(WaveId::Ref(2), "source"), (WaveId::Ref(3), "clock")] {
+                ui.azr.eye_auto.enabled = automatic;
+                ui.m.eye_src = if role == "source" { id } else { WaveId::Ref(source) };
+                ui.m.eye_b = Some(if role == "clock" { id } else { WaveId::Ref(source) });
+                ui.eye_update(&blank);
+                assert_eq!(ui.azr.page.status, [missing_wave(id), format!("Switch the {role} on")]);
+                assert!(ui.azr.eye.is_some());
+                assert_eq!(ui.azr.eye_res.as_ref().unwrap().2, period);
+                assert!(ui.azr.eye_auto.summary.is_some());
+                assert!(requests.try_recv().is_err());
+            }
+        }
+        ui.m.eye_src = WaveId::Ref(0);
+        ui.m.eye_b = None;
+        ui.eye_update(&blank);
+        assert_eq!(ui.azr.page.status, published_status);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn invalidation_rejects_pending_work_even_with_the_same_reference_identity() {
+        let (mut ui, requests, results) = controlled(1);
+        ui.eye_make();
+        let old = requests.try_recv().unwrap();
+        let context = ui.auto_eye_context_key();
+        let saved = ui.refs[0].take();
+        ui.eye_update(&Ui::blank_record());
+        ui.refs[0] = saved;
+        assert_eq!(ui.auto_eye_context_key(), context);
+        ui.eye_update(&Ui::blank_record());
+        results.send(old.finish()).unwrap();
+        ui.eye_auto_poll();
+        assert_eq!(ui.azr.eye_auto.applied_results, 0);
+        assert!(ui.azr.eye_res.is_none());
+
+        // Replacing a reference explicitly discards its result and any pending work.
+        let old = requests.try_recv().unwrap();
+        let replacement = ui.refs[0].as_ref().unwrap().v.to_vec();
+        ui.refs[0] = Some(reference(replacement, 1e-12, 0.0));
+        ui.invalidate_reference_eye();
+        results.send(old.finish()).unwrap();
+        ui.eye_auto_poll();
+        assert_eq!(ui.azr.eye_auto.applied_results, 0);
+        assert!(ui.azr.eye_res.is_none());
+        results.send(requests.try_recv().unwrap().finish()).unwrap();
+        ui.eye_auto_poll();
+        assert_eq!(ui.azr.eye_auto.applied_results, 1);
+        assert!(ui.azr.eye_res.is_some());
     }
 
     #[test]

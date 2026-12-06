@@ -14,7 +14,7 @@ type EyePair<'a> = (Cow<'a, [f32]>, Cow<'a, [f32]>, f64, f64);
 impl Ui {
     /// Generated and imported references are immutable records. Eye analysis reads
     /// the whole record even when ordinary measurements follow the zoom window.
-    fn eye_reference(&self, i: usize) -> Option<&RefWave> {
+    pub(super) fn eye_reference(&self, i: usize) -> Option<&RefWave> {
         let r = self.refs.get(i)?.as_ref()?;
         (r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0).then_some(r)
     }
@@ -150,20 +150,20 @@ impl Ui {
         if self.eye_input_blocked(rec) {
             return;
         }
-        if self.eye_auto_update(rec) {
-            return;
-        }
         let id = self.m.eye_src;
         let clk_id = self.m.eye_b;
-        if !self.eye_source_ready(rec, id) {
-            self.azr.page.status = [missing_wave(id), "Switch the source on".into()];
+        let missing = if !self.eye_source_ready(rec, id) {
+            Some((id, "Switch the source on"))
+        } else {
+            clk_id.filter(|&clock| !self.eye_source_ready(rec, clock)).map(|clock| (clock, "Switch the clock on"))
+        };
+        if let Some((wave, hint)) = missing {
+            self.azr.eye_auto.missing_input(&mut self.azr.page.status, [missing_wave(wave), hint.into()]);
             return;
         }
-        if let Some(b) = clk_id {
-            if !self.eye_source_ready(rec, b) {
-                self.azr.page.status = [missing_wave(b), "Switch the clock on".into()];
-                return;
-            }
+        self.azr.eye_auto.restore_status(&mut self.azr.page.status);
+        if self.eye_auto_update(rec) {
+            return;
         }
         let (vpd, offset) = self.eye_scale(id);
         let lay = layout(self.eye_page_rect(), self.full_on());
