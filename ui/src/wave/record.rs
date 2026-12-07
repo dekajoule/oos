@@ -226,9 +226,9 @@ pub fn resample(
     // a Peak detect frame below the full rate holds minimum and maximum in turn (`frame_peak`): pairs at any number of
     // samples a point, or the points would interpolate between a minimum and a maximum (and miss a spike between
     // two points)
-    // Average point-samples a frame of samples at any density, as the stock firmware does: the mean of min/max pairs
-    // is a band as wide as the noise, not a thin trace (above the points' Nyquist rate a signal aliases). The pairs
-    // of an envelope (FPGA compression) stay pairs.
+    // Average point-samples a frame of samples at any density: the mean of min/max pairs is a band as wide as the
+    // noise, not a thin trace (above the points' Nyquist rate a signal aliases). That the stock firmware's Average
+    // does the same is assumed, not yet verified on hardware. The pairs of an envelope (FPGA compression) stay pairs.
     let peak = frame_peak(f, m);
     let average = m.acq == AcqMode::Average && !f.envelope;
     let pairs = (dt / f.dt >= 2.0 || peak) && m.acq != AcqMode::HiRes && !average;
