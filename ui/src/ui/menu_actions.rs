@@ -6,6 +6,7 @@
 //! settings they bring along. A new item gets its action here and its text in `menu_text.rs`.
 
 use super::*;
+use crate::settings::Resets;
 
 impl Ui {
     /// Switches the decoder protocol. The demo takes the sources, channels and trigger that match its bus traffic
@@ -752,7 +753,17 @@ impl Ui {
         self.reset_catalog_statistics();
     }
 
+    /// A change of what is measured: the picture, an armed Single and the statistics start over.
     pub(super) fn settings_changed(&mut self) {
+        self.settings_changed_by(Resets::Statistics);
+    }
+
+    /// A change that makes `resets` start over (a row's `Setting::resets`, settings.rs): `Statistics` the picture,
+    /// an armed Single and the statistics of the measurements, `Picture` the first two, `Nothing` nothing.
+    pub(super) fn settings_changed_by(&mut self, resets: Resets) {
+        if matches!(resets, Resets::Nothing { .. }) {
+            return;
+        }
         // whatever moved the upper level (50 %, SCPI's LEVel, a fit) leaves the two levels in order
         self.m.order_trigger_levels();
         self.cancel_bus_candidate(true);
@@ -763,7 +774,9 @@ impl Ui {
         if self.m.run == RunState::Run {
             self.dirty_map = true;
         }
-        self.clear_measurement_statistics();
+        if resets == Resets::Statistics {
+            self.clear_measurement_statistics();
+        }
     }
 
     pub(super) fn activate(&mut self, it: Item) {

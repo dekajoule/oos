@@ -207,3 +207,76 @@ fn hostile_dbus_messages() {
         Ok(())
     });
 }
+
+/// `bootcard::from_ios`, `ios_clock` and `log_card` (the SD host's `ios` file in debugfs and the kernel log): return
+/// for any text; a clock is above zero; `ios` names a timing, or a card being identified, only with the card powered
+/// on: the first `power mode:` line's first word the number 2 (no other number, no number that wraps to 2, no other
+/// line); a timing only at a clock of `IDENTIFICATION_HZ` or more, the identification only below it; the log's event
+/// is that of a line that names the host.
+#[test]
+fn hostile_bootcard_texts() {
+    use crate::bootcard::{self, LogCard, Source, IDENTIFICATION_HZ};
+    let ios = "clock:\t\t150000000 Hz\nactual clock:\t148500000 Hz\npower mode:\t2 (on)\nbus width:\t2 (4 bits)\n\
+        timing spec:\t6 (sd uhs SDR104)\n";
+    let log = "[    1.9] mmc0: new high speed SDHC card at address 0001\nmmc1: new HS200 MMC card at address 0001\n\
+        mmc0: card 0001 removed\n";
+    // power mode lines that do not say the card is on, each with a clock and a timing that would otherwise count
+    let digits = "2".repeat(5000);
+    let not_on = [
+        "power mode:\t0 (off)".to_string(),
+        "power mode:\t1 (up)".into(),
+        "power mode:\t(on)".into(),
+        "power mode:\ton".into(),
+        "power mode:".into(),
+        "power mode:\t-2 (on)".into(),
+        "power mode:\t2.0 (on)".into(),
+        "power mode:\t0x2 (on)".into(),
+        "power mode:\t2\0 (on)".into(),
+        // 2^32 + 2 and 2^64 + 2: a parse that wraps would read 2
+        "power mode:\t4294967298 (on)".into(),
+        "power mode:\t18446744073709551618 (on)".into(),
+        format!("power mode:\t{digits} (on)"),
+        // only the first line counts, and only the key at the start of a line
+        "power mode:\t0 (off)\npower mode:\t2 (on)".into(),
+        " power mode:\t2 (on)".into(),
+        "Power mode:\t2 (on)".into(),
+        "power mode 2 (on)".into(),
+        "xpower mode:\t2 (on)".into(),
+    ];
+    for line in &not_on {
+        let text = format!("clock:\t\t50000000 Hz\n{line}\ntiming spec:\t2 (sd high-speed)\n");
+        assert_eq!(bootcard::from_ios(&text, None).source, Source::Off, "{line:.60}");
+    }
+    // an oversized name after the number is ignored, as the timing's is
+    let long = format!("clock:\t\t50000000 Hz\npower mode:\t2 ({})\ntiming spec:\t2 (x)\n", "o".repeat(200 << 10));
+    assert_eq!(bootcard::from_ios(&long, None).answer(), "HS,50000000,UNKN,IOS");
+    let powered_seed = "clock:\t\t400000 Hz\npower mode:\t2 (on)\ntiming spec:\t0 (legacy)\n";
+    let malformed = format!("clock:\t\t50000000 Hz\n{}\ntiming spec:\t2 (sd high-speed)\n", not_on.join("\n"));
+    let seeds: [&[u8]; 4] = [ios.as_bytes(), log.as_bytes(), powered_seed.as_bytes(), malformed.as_bytes()];
+    run("bootcard::from_ios", &seeds, 1, |b| {
+        let text = String::from_utf8_lossy(b);
+        let r = bootcard::from_ios(&text, None);
+        if bootcard::ios_clock(&text) == Some(0) {
+            return Err("a clock of 0 Hz".into());
+        }
+        // read here without the parser: the first line with the key, its first word as a number that cannot wrap
+        let on = text.lines().find_map(|l| l.strip_prefix("power mode:")).and_then(|v| v.split_whitespace().next());
+        let on = on.and_then(|w| w.parse::<u128>().ok()) == Some(2);
+        let kept = match r.source {
+            Source::Off => r.timing.is_none() && r.clock.is_none(),
+            Source::Pending => on && r.timing.is_none() && r.clock.is_some_and(|hz| hz < IDENTIFICATION_HZ),
+            Source::Ios => on && r.clock.is_some_and(|hz| hz >= IDENTIFICATION_HZ),
+            _ => false,
+        };
+        if !kept {
+            return Err(format!("{} of a card {}", r.answer(), if on { "powered on" } else { "not shown powered on" }));
+        }
+        match bootcard::log_card(&text, "mmc0") {
+            Some(LogCard::Added(_)) if !text.contains("mmc0: new ") => {
+                Err("a card of a log that does not name the host".into())
+            }
+            Some(LogCard::Removed) if !text.contains("mmc0: card ") => Err("a removal the log does not name".into()),
+            _ => Ok(()),
+        }
+    });
+}

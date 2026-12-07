@@ -16,12 +16,16 @@
 //! `math_expr<N>`, `math_window`, and the other channels, `m<N>.*`: one block per channel under other keys (`op`,
 //! `win`, ...), which an indexed row would carry for three of their nine fields.
 
-use super::{spectrum, Arg, Choice, Scpi, Setting, Ty, Unknown, Val};
+use super::{spectrum, Arg, Choice, Resets, Scpi, Setting, Ty, Unknown, Val};
 use crate::math::{FFT_MAX_HZ, WINDOWS};
 use crate::model::{decades, ladder_step, si_short, step_index, time_ladder};
 
 /// The slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 4] = [&FFT_UNIT, &WINDOW_BW, &FFT_RANGE, &FC];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise: a math trace is measured like
+/// a channel.
+const RESETS: Resets = Resets::Statistics;
 
 /// Why the filters' frequencies have no command of their own.
 const CORNERS: &str = "set through `:MATH<n>:FILTer:W1` and `:W2`, the corner frequencies (below)";
@@ -50,6 +54,7 @@ pub const FFT_UNIT: [Setting; 1] = [Setting {
     doc: "The FFT's vertical unit: dBV (1 Vrms is 0 dBV, the scale in dB/div) or Vrms (linear, the scale in V/div, 0 \
           Vrms on the bottom line). A new unit starts the FFT's scale and offset over: 10 dB/div with +20 dBV on top, \
           or the source's V/div.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Index(usize::from(m.fft_vrms)),
@@ -65,6 +70,7 @@ pub const WINDOW_BW: [Setting; 2] = [
         label: "Window",
         #[cfg(test)]
         doc: "The window the FFT multiplies the record with before the transform.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Index(WINDOWS.iter().position(|&w| w == m.fft_win).unwrap_or(0)),
@@ -77,6 +83,7 @@ pub const WINDOW_BW: [Setting; 2] = [
         label: "Bandwidth",
         #[cfg(test)]
         doc: "The width of the band of the band-pass and band-stop filters. The menu steps 1-2-5 in periods.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::F32(m.math_bw),
@@ -111,6 +118,7 @@ pub const FFT_RANGE: [Setting; 2] = [
         label: "Centre",
         #[cfg(test)]
         doc: "The frequency at the middle of the FFT's screen, while a span is set. The menu steps 1-2-5.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(spectrum::freq_step(m.fft_center, d))),
         get: |m, _| Val::F64(m.fft_center),
@@ -124,6 +132,7 @@ pub const FFT_RANGE: [Setting; 2] = [
         #[cfg(test)]
         doc: "The band the FFT's screen spans around the centre; Full (0) shows 0 to half the sample rate. The menu \
               steps 1-2-5 from 10 Hz after Full, as the stock's commands do not go below 10 Hz.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(span_step(m.fft_span, d))),
         get: |m, _| Val::F64(m.fft_span),
@@ -140,6 +149,7 @@ pub const FC: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "The cut-off frequency of the low- and high-pass filters, the centre of the band filters. The menu steps \
           1-2-5 in periods.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::F32(m.math_fc),
