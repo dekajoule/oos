@@ -57,6 +57,7 @@ also holds the parts listed here. Each keeps its own licence.
 | musl | the one of Alpine 3.22 (C programs) and of Rust's musl target (Rust programs) | MIT | linked into `busybox`, `e2fsck`, `kexec`, `wpa_supplicant`, `wpa_cli`, `nft`, `dropbearmulti`, `sftp-server`, `dbus-daemon`, `bluetoothd`, `btmon`, `oos-ui`, `oos-fpgad`, `oos-update` | `musl.txt` | not required |
 | Rust standard library | the toolchain of the build | MIT OR Apache-2.0; parts under other permissive licences | linked into `oos-ui`, `oos-fpgad`, `oos-update` | `rust.txt`, `Apache-2.0.txt` | not required |
 | `libc` crate | as in `ui/Cargo.lock` | MIT OR Apache-2.0 | linked into `oos-ui`, `oos-fpgad`, `oos-update` | `rust.txt`, `Apache-2.0.txt` | not required |
+| Crates of the update: `ed25519-dalek`, `curve25519-dalek`, `subtle`; `sha2`, `digest`, `block-buffer`, `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cfg-if`, `ed25519`, `signature`; `miniz_oxide`, `adler2` ([tools/crates.txt](tools/crates.txt)) | as in `ui/Cargo.lock` and `fpgad/Cargo.lock` | BSD-3-Clause (the first three); MIT (taken from MIT OR Apache-2.0, MIT OR Zlib OR Apache-2.0); 0BSD (`adler2`) | linked into `oos-ui`, `oos-fpgad`, `oos-update` | `rust-crates.txt` | not required |
 | Roboto (roboto-classic) | as in `ui/tools/fonts/` | Apache-2.0 | its glyphs, drawn into `oos-ui` | `Apache-2.0.txt` ([ui/tools/fonts/LICENSE-Roboto.txt](ui/tools/fonts/LICENSE-Roboto.txt)) | not required |
 
 The versions are those of release 0.2.3. `rootfs/deps.lock` pins the archives the image builds from, with their

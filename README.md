@@ -33,8 +33,10 @@ OOS builds on the work of these projects. Thank you to everyone behind them:
 - **[wpa_supplicant](https://w1.fi/wpa_supplicant/)** by Jouni Malinen and contributors, for WLAN.
 - **[linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git)** and Realtek, for the
   firmware of the WLAN stick.
-- **[Rust](https://www.rust-lang.org)** and the **[libc](https://github.com/rust-lang/libc)** crate, the only dependency
-  of the OOS code on the scope.
+- **[Rust](https://www.rust-lang.org)** and the **[libc](https://github.com/rust-lang/libc)** crate; for the update's
+  signature check and unpacking **[ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek)**,
+  **[sha2](https://github.com/RustCrypto/hashes)** and **[miniz_oxide](https://github.com/Frommi/miniz_oxide)**
+  ([tools/crates.txt](tools/crates.txt)).
 - **[Roboto](https://github.com/googlefonts/roboto-classic)**, the typeface of the screen.
 
 Sources and licences of the kernel parts are listed in [kernel/README.md](kernel/README.md).
