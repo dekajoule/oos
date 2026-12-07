@@ -119,7 +119,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0103](system/0103-releases-carry-github-build-provenance-pinned-to-the-release-workflow.md) | system | Releases carry GitHub build provenance, and only the release workflow of dekajoule/oos counts as signer | proposed |
 | [0104](code/0104-auto-memory-depth-has-a-record-policy-extended-by-default-screen-at-the-same-rate.md) | code | Auto memory depth has a record policy, Extended by default, Screen at the same rate | proposed |
 | [0105](process/0105-the-update-checks-signatures-and-inflates-with-vetted-crates.md) | process | The update checks signatures, hashes and inflates with vetted crates | proposed |
-| [0106](code/0106-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md) | code | The remote transports share one reply budget, per link and in all | proposed |
+| [0107](code/0107-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md) | code | The remote transports share one reply budget, per link and in all | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents

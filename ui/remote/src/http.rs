@@ -19,7 +19,7 @@
 //!                     (ui/update.rs: the signature is checked before anything is written)
 //! Unauthenticated: bench LAN only (an update must carry a trusted signature, but the community key is public).
 //! `net.allow` (`netacl`, docs/network.md 6) limits `POST /update` and `/mcp` to the listed address prefixes.
-//! Every reply holds its room in the reply budget of the remote transports (`oos_system::replies`, ADR 0106) until it
+//! Every reply holds its room in the reply budget of the remote transports (`oos_system::replies`, ADR 0107) until it
 //! is sent; one that does not fit is 503, one larger than a client may hold at all 409.
 
 use oos_hal::update::hash::unhex;

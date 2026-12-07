@@ -1,7 +1,7 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The memory the remote transports hold for replies, in one account for the process (ADR 0106): per link and in
+//! The memory the remote transports hold for replies, in one account for the process (ADR 0107): per link and in
 //! all. The web server keeps it now; SCPI on TCP, VXI-11 and HiSLIP take the same account. It is apart from the
 //! acquisition's memory (docs/memory.md): records, queues and the RSS guard do not count here, and a reply does not
 //! count there.

@@ -39,7 +39,7 @@ the methods of its entries.
   loop writes from on every pass without waiting (ADR 0066). The connection closes when a client takes nothing for 2 s
   or has not taken the whole answer after 30 s; while eight answers wait, a ninth closes unanswered.
 - Every answer holds its room in the reply budget of the remote transports (`oos_system::replies`,
-  [ADR 0106](adr/code/0106-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md)) from before it is
+  [ADR 0107](adr/code/0107-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md)) from before it is
   made, when its size is known, until it is sent or its client is given up. Each connection is a link of its own. An
   answer that does not fit beside the others now is 503 `busy, try again`; one larger than a link may hold at all
   (64 MiB and 64 KiB) is 409 `reply too large for the web remote: use Storage on the scope`.

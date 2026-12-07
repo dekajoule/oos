@@ -162,7 +162,7 @@ System > Network > Remote services has a switch for each service, next to where 
 Every route of the web remote, with what it answers and its mark, is in [http.md](http.md).
 
 The replies of the remote services hold their memory in one account of oos-ui (`oos_system::replies`,
-[ADR 0106](adr/code/0106-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md)): at most 64 MiB and
+[ADR 0107](adr/code/0107-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md)): at most 64 MiB and
 64 KiB per client (a web connection; later an SCPI connection, a VXI-11 link, a HiSLIP session) and about 144 MiB
 for all clients together, apart from the memory of the acquisition ([memory.md](memory.md)). A reply that does not fit
 now is refused as busy (the web remote: 503), one larger than a client may hold at all as too large (409). The web

@@ -1,4 +1,4 @@
-# ADR 0106: The remote transports share one reply budget, per link and in all
+# ADR 0107: The remote transports share one reply budget, per link and in all
 
 - Status: proposed
 - Date: 2026-12-07
