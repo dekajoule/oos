@@ -229,6 +229,8 @@ pub struct Reservation(Option<Box<dyn Reserved>>);
 
 /// The workers' side of a `Reservation`.
 pub trait Reserved: Send {
+    /// funded before its batch is read: true once its charge is taken
+    fn fund(&mut self) -> bool;
     /// its batch was read and is not fed: given back, no cancellation
     fn unused(self: Box<Self>);
     /// the workers' own type again, with the batch (`Workers::feed`)
@@ -238,6 +240,11 @@ pub trait Reserved: Send {
 impl Reservation {
     pub fn new(r: Box<dyn Reserved>) -> Reservation {
         Reservation(Some(r))
+    }
+    /// Funded before its batch is read (a batch armed ahead is admitted unfunded): true once it is, and always
+    /// without a reservation of the workers.
+    pub fn fund(&mut self) -> bool {
+        self.0.as_mut().is_none_or(|r| r.fund())
     }
     /// Its batch was read and is not fed.
     pub fn unused(self) {
@@ -271,10 +278,12 @@ pub trait Workers: Sync {
     /// The admission of a batch before it is armed (ADR 0088 decision 2; draw-pipeline plan, step 3b): the frames
     /// they draw in one screen step less what they still have to claim, up to `cap` (the batch's planned frames) and
     /// not below the board's legal `floor` for it, with the reservation that funds the batch's buffer among the
-    /// board's `pool` of read-out buffers. None declines the batch: the board does not arm it on their account.
-    /// Without a measure and a ledger of their own, `cap` and an empty reservation.
-    fn admit(&self, cap: u32, floor: u32, pool: usize) -> Option<(u32, Reservation)> {
-        let _ = (floor, pool);
+    /// board's `pool` of read-out buffers. A batch armed `ahead` is read only once the readers hold a place for it,
+    /// after the batches they hold now: what those have still to claim does not count against it, and its
+    /// reservation comes unfunded, funded before the read (`Reservation::fund`). None declines the batch: the board
+    /// does not arm it on their account. Without a measure and a ledger of their own, `cap` and an empty reservation.
+    fn admit(&self, cap: u32, floor: u32, pool: usize, ahead: bool) -> Option<(u32, Reservation)> {
+        let _ = (floor, pool, ahead);
         Some((cap, Reservation::default()))
     }
     /// The board gave up an arm opportunity without a funded admission: counted as blocked (ADR 0088 decision 12),

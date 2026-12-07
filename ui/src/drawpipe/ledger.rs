@@ -15,7 +15,8 @@
 //!
 //! The same ledger admits the batches (draw-pipeline-plan.md, step 3b): before the board arms a long batch it asks for
 //! a `Reservation`, the records it may arm (`ceiling`) funded by the `Samples` charge its read-out buffer takes when it
-//! is lent. No arm follows a reservation the ledger did not fund.
+//! is lent. A fresh arm is funded before it is armed; a batch armed ahead, before it is read. No read follows a
+//! reservation the ledger did not fund.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -113,8 +114,15 @@ impl Ledger {
     /// One batch admitted with `granted` records (`ceiling`), funded by the `Samples` charge its read-out buffer takes
     /// when it is lent (`Home::lend_reserved`); None (refused, counted) while the readers hold `Samples` at its bound.
     pub fn reserve(self: &Arc<Self>, granted: u32) -> Option<Reservation> {
-        let charge = self.charge(Owner::Samples)?;
-        Some(Reservation { granted, charge: Some(charge), ledger: self.clone() })
+        let mut r = self.pending(granted);
+        // refused: never admitted, so no cancellation
+        r.open = r.fund();
+        r.open.then_some(r)
+    }
+
+    /// One batch armed ahead with `granted` records, funded later, before its read (`Reservation::fund`).
+    pub fn pending(self: &Arc<Self>, granted: u32) -> Reservation {
+        Reservation { granted, charge: None, ledger: self.clone(), open: true }
     }
 
     /// The latest admission: the board's `cap` and the records granted, 0 when declined.
@@ -193,13 +201,15 @@ pub fn ceiling(
     Some(ceiling.max(floor))
 }
 
-/// One batch admitted before its arm (`Ledger::reserve`): the records granted and the `Samples` charge its read-out
-/// buffer takes when it is lent. Dropped before its batch is read, it is cancelled: the charge goes back, counted;
-/// read and not lent, it goes back unused (`unused`).
+/// One batch admitted (`Ledger::reserve`, `Ledger::pending`): the records granted and, once funded, the `Samples`
+/// charge its read-out buffer takes when it is lent. Dropped before its batch is read, it is cancelled: a charge goes
+/// back, and the cancellation is counted; read and not lent, it goes back unused (`unused`).
 pub struct Reservation {
     granted: u32,
     charge: Option<Charge>,
     ledger: Arc<Ledger>,
+    /// not read yet: dropped, a cancellation
+    open: bool,
 }
 
 impl Reservation {
@@ -207,8 +217,18 @@ impl Reservation {
         self.granted
     }
 
+    /// Funded: its `Samples` charge taken now if it has none yet; false (refused, counted) while the readers hold
+    /// `Samples` at its bound.
+    pub fn fund(&mut self) -> bool {
+        if self.charge.is_none() {
+            self.charge = self.ledger.charge(Owner::Samples);
+        }
+        self.charge.is_some()
+    }
+
     /// Its batch was read and is not lent: the charge goes back, no cancellation.
     pub fn unused(mut self) {
+        self.open = false;
         if let Some(c) = self.charge.take() {
             c.release();
         }
@@ -216,6 +236,7 @@ impl Reservation {
 
     /// The charge, for the lent buffer of its batch (`Home::lend_reserved`).
     fn into_charge(mut self) -> Option<Charge> {
+        self.open = false;
         self.charge.take()
     }
 }
@@ -224,6 +245,8 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(c) = self.charge.take() {
             c.release();
+        }
+        if self.open {
             self.ledger.cancelled.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -231,6 +254,9 @@ impl Drop for Reservation {
 
 /// The board's view of a reservation (`board::pipe::Reservation`).
 impl crate::board::pipe::Reserved for Reservation {
+    fn fund(&mut self) -> bool {
+        Reservation::fund(self)
+    }
     fn unused(self: Box<Self>) {
         Reservation::unused(*self)
     }

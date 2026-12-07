@@ -29,19 +29,22 @@ struct Grants {
     fund: AtomicBool,
     /// the records granted by the reservation each fed batch brought (`fund`)
     fed: Mutex<Vec<u32>>,
+    /// readers that draw each batch while the next one is read: a batch fed is charged until the next comes
+    lag: AtomicBool,
 }
 
 impl pipe::Workers for Grants {
     fn accepting(&self) -> bool {
         true
     }
-    fn admit(&self, cap: u32, _: u32, _: usize) -> Option<(u32, pipe::Reservation)> {
+    fn admit(&self, cap: u32, _: u32, _: usize, ahead: bool) -> Option<(u32, pipe::Reservation)> {
         self.caps.lock().unwrap().push(cap);
         let n = self.grant.load(Relaxed).min(cap);
         if !self.fund.load(Relaxed) {
             return Some((n, Default::default()));
         }
-        self.ledger.reserve(n).map(|r| (n, pipe::Reservation::new(Box::new(r))))
+        let r = if ahead { Some(self.ledger.pending(n)) } else { self.ledger.reserve(n) };
+        r.map(|r| (n, pipe::Reservation::new(Box::new(r))))
     }
     fn blocked(&self) {
         self.ledger.block();
@@ -59,9 +62,14 @@ impl pipe::Workers for Grants {
             self.fed.lock().unwrap().push(r.granted());
             r.unused();
         }
-        if self.keep.load(Relaxed) {
-            self.held.lock().unwrap().extend(self.ledger.charge(Owner::Samples));
+        let mut held = self.held.lock().unwrap();
+        if self.lag.load(Relaxed) {
+            held.drain(..).for_each(Charge::release);
         }
+        if self.keep.load(Relaxed) || self.lag.load(Relaxed) {
+            held.extend(self.ledger.charge(Owner::Samples));
+        }
+        drop(held);
         self.back.lock().unwrap().push(feed.raw.into_any());
     }
     fn help(&self, _: &mut pipe::Helper) -> bool {
@@ -333,33 +341,74 @@ fn arms(u: &Rc<RefCell<Unit>>) -> (Vec<u32>, bool) {
     (played.collect(), u.trace.iter().any(|e| matches!(e, Event::Write { .. })))
 }
 
-// Break it catches (ADR 0088 decision 2; draw-pipeline plan, step 3b): a batch armed, ahead or fresh, although the
-// workers' ledger refused its charge (it would be read and left out for want of a buffer); an opportunity given up
-// uncounted; or a source that stays unarmed once a buffer is back.
+// Break it catches (ADR 0088 decision 2; draw-pipeline plan, step 3b): a fresh batch armed although the workers'
+// ledger refused its charge (it would be read and left out for want of a buffer); an opportunity given up uncounted;
+// or a source that stays unarmed once a buffer is back.
 #[test]
 fn a_withheld_charge_gives_zero_arms() {
     let mut r = Run::new(5);
+    plan::force_prearm(Some(false));
     r.workers.fund.store(true, Relaxed);
     r.workers.ledger.declare(Owner::Samples, 1);
-    // the fresh batch is funded and read; its successor finds the one charge taken by it: nothing armed ahead
     r.u.borrow_mut().trace.clear();
     r.l.pass();
     assert_eq!(arms(&r.u).0, vec![5]);
-    assert!(!r.l.armed.is_some(), "armed ahead without a funded admission");
-    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.charged(Owner::Samples)), ((1, 0), 0));
+    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.charged(Owner::Samples)), ((0, 0), 0));
     // a reader holds the one buffer: the pass waits its bound, arms nothing and counts the opportunity
     let held = r.workers.ledger.charge(Owner::Samples).expect("room");
     r.u.borrow_mut().trace.clear();
     let read = r.l.n;
     r.l.pass();
     assert_eq!((arms(&r.u), r.l.n), ((vec![], false), read), "armed without a funded admission");
-    assert_eq!(r.workers.ledger.admissions(), (2, 0));
+    assert_eq!(r.workers.ledger.admissions(), (1, 0));
     // back: the next pass arms and reads
     held.release();
     r.u.borrow_mut().trace.clear();
     r.l.pass();
     assert_eq!(arms(&r.u).0, vec![5]);
     assert_eq!(r.workers.ledger.failed(), 0);
+}
+
+// Break it catches (unit acceptance of #912, 1ch-1us 24 % fewer records a second): a batch armed ahead only when the
+// readers are already done with the one before, so arm and fill no longer overlap their drawing; or its read not held
+// while they still hold every buffer. The successor is armed with the batch just read, funded before its read.
+#[test]
+fn a_batch_armed_ahead_is_funded_before_its_read() {
+    let mut r = Run::new(5);
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 1);
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(arms(&r.u).0, vec![5]);
+    assert!(r.l.armed.is_some(), "armed ahead with the batch just read");
+    // a reader holds the one buffer: the batch armed ahead is not read and stays armed
+    let held = r.workers.ledger.charge(Owner::Samples).expect("room");
+    r.u.borrow_mut().trace.clear();
+    let read = r.l.n;
+    r.l.pass();
+    assert_eq!((arms(&r.u), r.l.n, r.l.armed.is_some()), ((vec![], false), read, true), "read unfunded");
+    assert_eq!(r.workers.ledger.admissions(), (1, 0));
+    held.release();
+    r.pass(5, 5);
+    assert_eq!((r.workers.fed.lock().unwrap().clone(), r.workers.ledger.admissions()), (vec![5, 5], (1, 0)));
+}
+
+// Break it catches (unit acceptance of #912): under steady dense CH1 load, with readers that draw each batch while the
+// next is read (the pool's two reader places in use), a prearm declined because the batch before still holds its
+// place, or a successor shortened by the backlog of a batch that is drawn before its own records arrive. As on main
+// before the ledger: every pass reads the batch armed ahead and arms the next, at the full grant.
+#[test]
+fn prearm_overlaps_the_drawing_of_the_batch_before() {
+    let mut r = Run::new(190);
+    r.workers.fund.store(true, Relaxed);
+    r.workers.lag.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    for _ in 0..8 {
+        r.pass(190, 190);
+        assert_eq!(r.workers.ledger.charged(Owner::Samples), 1, "the batch before still with its readers");
+    }
+    assert_eq!(*r.workers.fed.lock().unwrap(), vec![190; 8]);
+    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.failed()), ((0, 0), 0));
 }
 
 // Break it catches (review of #912): the successor's admission at prearm taking the place of the admission of the batch
@@ -374,7 +423,8 @@ fn a_prearm_keeps_the_reservation_of_the_batch_being_read() {
     r.workers.after_read.store(190, Relaxed);
     r.pass(5, 190);
     assert_eq!(*r.workers.fed.lock().unwrap(), vec![5], "the read batch fed with its own reservation");
-    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.charged(Owner::Samples)), ((0, 0), 1));
+    // the successor's is funded before its read
+    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.charged(Owner::Samples)), ((0, 0), 0));
     r.pass(190, 190);
     assert_eq!(*r.workers.fed.lock().unwrap(), vec![5, 190], "the batch armed ahead fed with the prearm's");
     assert_eq!(r.workers.ledger.admissions(), (0, 0), "nothing cancelled");
@@ -385,11 +435,13 @@ fn a_prearm_keeps_the_reservation_of_the_batch_being_read() {
 #[test]
 fn an_unfunded_pass_keeps_the_last_batch_for_the_stop_replay() {
     let mut r = Run::new(5);
+    plan::force_prearm(Some(false));
     lock(&r.l.out).want.as_mut().unwrap().compress = 4;
     r.workers.fund.store(true, Relaxed);
     r.workers.keep.store(true, Relaxed);
     r.workers.ledger.declare(Owner::Samples, 2);
-    // two batches read, the second armed ahead; their readers hold both charges, so nothing is armed after them
+    // two batches read, nothing armed ahead (a batch armed ahead writes the ring a STOP would read again); their
+    // readers hold both charges
     r.l.pass();
     r.l.pass();
     assert!(!r.l.armed.is_some() && r.l.batch.fresh.is_some());

@@ -770,10 +770,10 @@ impl<P: port::Port> Loop<P> {
         let asked = &req.asked;
         let (grace, held) = (plan::hold_grace_looks(&b, p), std::cell::Cell::new(0u32));
         let (changed, workers_changed) = cut_waits(self.out.clone(), asked, stamp, grace, &held);
-        // a fresh arm waits until the workers admit it; no arm follows a batch they did not fund
-        if let Some(x) = admitting.filter(|_| !ahead) {
+        // the read waits until the workers fund it: a fresh arm before it is armed, one armed ahead before its read
+        if let Some(x) = admitting {
             let (clock, helper) = (&mut self.clock, &mut self.batch.helper);
-            if !plan::fund(clock, helper, &mut self.armed, (x, &mut b), &workers_changed) {
+            if !plan::fund(clock, helper, &mut self.armed, (x, &mut b, ahead), &workers_changed) {
                 self.batch.fresh = last_read;
                 return;
             }

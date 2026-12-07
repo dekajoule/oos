@@ -453,22 +453,34 @@ These changes are a plan only. Whole-path capacity and timing have not been veri
 
 Step 3b can split at the admission interface: first grant and pre-arm charge, then step targets and output ownership.
 
-**3b-1, landed: grant and pre-arm charge.** The board asks `Workers::admit(cap, floor, pool)` for a fresh arm and
-again before prearm (`hw/plan.rs`). The ledger's `ceiling` is `min(cap, floor(W * P / c)) saturating_sub U`, with `P`
-from `pacing::period_ns`, `c` the view's measured cost (the plan while unmeasured) and `U` the live `unclaimed`
-count. A zero cap, a ceiling below the board's legal minimum while records are still unclaimed, or a refused
-`Samples` charge declines. An idle pipe admits the legal minimum even above one step's capacity: indivisible work
-that finishes in a later step, else such a view would never be armed and measured again. A funded admission is a
-`ledger::Reservation` holding the batch's `Samples` charge from before the arm. The board keeps it with the armed
+**3b-1, landed: grant and pre-read charge.** The board asks `Workers::admit(cap, floor, pool, ahead)` for a fresh
+arm and again before prearm (`hw/plan.rs`). The ledger's `ceiling` is `min(cap, floor(W * P / c)) saturating_sub U`,
+with `P` from `pacing::period_ns`, `c` the view's measured cost (the plan while unmeasured) and `U` the live
+`unclaimed` count. A zero cap, a ceiling below the board's legal minimum while records are still unclaimed, or a
+refused `Samples` charge declines. An idle pipe admits the legal minimum even above one step's capacity: indivisible
+work that finishes in a later step, else such a view would never be armed and measured again. An admission is a
+`ledger::Reservation` that holds the batch's `Samples` charge from before its read. The board keeps it with the armed
 range (`Armed`), through the read, and hands it on in `Feed::reservation`; `Home::lend_reserved` lends the buffer with
-that charge. This replaces the wait for `lent() + 2 <= POOL` before a fresh arm: the thread waits, bounded and
-helping, for a funded admission. When none comes, nothing is armed and one blocked opportunity is counted. A prearm
-the ledger declines is not armed; the next pass arms fresh. A reservation dropped before its batch is read (disarm,
-new settings, a failed read) is cancelled and counted; one read and not fed goes back unused, without a count, as
-in the ten-armed, one-read host case. The ledger keeps the latest cap and grant in one word and the blocked and
-cancelled counts; there is no new remote query. Proof: host tests
-`ui/src/drawpipe/grant_tests.rs` and `ui/src/board/dho/hw/grant_tests.rs` (zero arms without funding, the read
-batch's own reservation at prearm, the STOP replay after an unfunded pass); unit run pending. Changed on
+that charge. A fresh arm is funded before it is armed: the thread waits, bounded and helping, for a funded admission,
+which replaces the wait for `lent() + 2 <= POOL`. A batch armed ahead is admitted at prearm without a charge and
+funded before its read, with the same wait; its ceiling counts no `U`, because its charge needs the reader place of
+the batch the workers draw now, so everything unclaimed at prearm is drawn before its records arrive. When no funding
+comes, nothing is read (a fresh batch is not armed; one armed ahead stays armed) and one blocked opportunity is
+counted. A reservation dropped before its batch is read (disarm, new settings, a failed read) is cancelled and
+counted; one read and not fed goes back unused, without a count, as in the ten-armed, one-read host case. The ledger
+keeps the latest cap and grant in one word and the blocked and cancelled counts; there is no new remote query.
+
+A first version charged the batch armed ahead at its prearm. With the board's pool of three, two reader places, the
+batch being read held one from its arm, so the successor found a place only when the batch before was drawn to its
+end: the prearm was declined on nearly every pass of a dense view, each batch then waited for a place, was armed
+fresh and filled without overlap, and the fresh ceiling subtracted the batch just fed. The unit measured 15 to 24 %
+fewer records a second at 200 ns and 1 us/div (`fork` views, two runs). Funding before the read keeps main's overlap
+and main's guarantee: the read of a batch armed ahead still waits until the batch before is back, as
+`lent() + 2 <= POOL` did.
+
+Proof: host tests `ui/src/drawpipe/grant_tests.rs` and `ui/src/board/dho/hw/grant_tests.rs` (zero arms without
+funding, a batch armed ahead held before its read, a prearm on every pass while the readers draw the batch before,
+the read batch's own reservation at prearm, the STOP replay after an unfunded pass); unit run pending. Changed on
 hardware: batch sizes and when a batch arms.
 
 **3b-1, landed: no admission limit on the screen's drain.** `Ui::fast_max` is gone: the screen drains up to

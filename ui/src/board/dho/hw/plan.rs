@@ -126,8 +126,9 @@ pub(super) fn disarm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
 }
 
 /// Arms the successor from its uncapped plan with a fresh admission of the workers, while the batch just read keeps its
-/// own settings. Both growth and shrinkage follow ADR 0081's rule. When the workers decline it, nothing is armed
-/// ahead (counted blocked): the next pass arms it once they admit it.
+/// own settings. Both growth and shrinkage follow ADR 0081's rule. Its reservation is funded before its read, not
+/// now: the readers still hold the batch before, and the arm overlaps their drawing as it did before the ledger
+/// (`fund`). When the workers decline it, nothing is armed ahead (counted blocked).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
     io: super::slow::Io<'_, B, R, C>,
@@ -138,7 +139,7 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
     let reserved = match admitting(&next, false) {
-        Some(x) => match admit(next.frames, x) {
+        Some(x) => match admit(next.frames, x, true) {
             Some((frames, r)) => {
                 next.frames = frames;
                 r
@@ -225,47 +226,57 @@ pub(super) fn admitting(b: &Settings, average: bool) -> Option<&'static dyn crat
     crate::board::pipe::workers().filter(|x| b.frames as usize > FRAME0_CHECK_MAX_FRAMES && !average && x.accepting())
 }
 
-/// One admission by `x` of a long batch planned with `cap` frames (uncapped): the frames it arms (`admitted`) and the
-/// reservation it keeps through its read; None when they decline it, and it is not armed on their account (ADR 0088
-/// decision 2).
+/// One admission by `x` of a long batch planned with `cap` frames (uncapped), armed `ahead` or fresh
+/// (`Workers::admit`): the frames it arms (`admitted`) and the reservation it keeps through its read; None when they
+/// decline it, and it is not armed on their account (ADR 0088 decision 2).
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn admit(cap: u32, x: &dyn crate::board::pipe::Workers) -> Option<(u32, crate::board::pipe::Reservation)> {
-    let (granted, r) = x.admit(cap, FRAME0_CHECK_MAX_FRAMES as u32 + 1, super::decode::POOL)?;
+pub(super) fn admit(
+    cap: u32,
+    x: &dyn crate::board::pipe::Workers,
+    ahead: bool,
+) -> Option<(u32, crate::board::pipe::Reservation)> {
+    let (granted, r) = x.admit(cap, FRAME0_CHECK_MAX_FRAMES as u32 + 1, super::decode::POOL, ahead)?;
     Some((admitted(cap, granted), r))
 }
 
-/// The wait of a fresh arm of `b` until the workers `x` admit it (`admit`): while they hold the buffers the next batch
-/// needs (one to read into, one to swap in) or have a step's worth still to claim, the thread draws with them
-/// (`helper`) instead of reading a batch that would be dropped. Admitted: `b` takes their count, and `armed` their
-/// reservation. False when the wait ended unfunded (`changed`, or its bound: counted blocked).
+/// The wait before the read of `b` until the workers `x` fund it: a batch armed `ahead` its reservation from the
+/// prearm, a fresh arm a new admission (`admit`). While they hold the buffers the next batch needs (one to read into,
+/// one to swap in) or, before a fresh arm, have a step's worth still to claim, the thread draws with them (`helper`)
+/// instead of reading a batch that would be dropped. Funded fresh: `b` takes their count, and `armed` their
+/// reservation. False when the wait ended unfunded (`changed`, or its bound: counted blocked): nothing is read, and a
+/// batch armed ahead stays armed for the next pass.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     clock: &mut C,
     helper: &mut crate::board::pipe::Helper,
     armed: &mut Armed,
-    (x, b): (&dyn crate::board::pipe::Workers, &mut Settings),
+    (x, b, ahead): (&dyn crate::board::pipe::Workers, &mut Settings, bool),
     changed: impl Fn() -> bool,
 ) -> bool {
     let mut funded = None;
-    let free = || {
-        funded = admit(b.frames, x);
-        funded.is_some()
+    let free = || match ahead {
+        true => armed.reserved.fund(),
+        false => {
+            funded = admit(b.frames, x, false);
+            funded.is_some()
+        }
     };
-    wait_for_workers(clock, free, || x.help(helper), &changed);
-    let Some((frames, reserved)) = funded else {
+    if !wait_for_workers(clock, free, || x.help(helper), &changed) {
         if !changed() {
             x.blocked();
         }
         x.help_done(helper);
         return false;
-    };
-    b.frames = frames;
-    armed.fund(reserved);
+    }
+    if let Some((frames, reserved)) = funded {
+        b.frames = frames;
+        armed.fund(reserved);
+    }
     true
 }
 
 /// Longest wait for the deposit workers before a batch is armed (`wait_for_workers`): a stuck worker must not hold the
-/// acquisition thread. The pass then arms nothing, counted blocked, and the next one asks again.
+/// acquisition thread. The pass then reads nothing, counted blocked, and the next one asks again.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const ADMIT_WAIT_US: u64 = 200_000;
 

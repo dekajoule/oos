@@ -672,17 +672,19 @@ impl Pipe {
     /// The admission of a batch planned with `cap` frames, the board's legal minimum `floor`, before the board arms
     /// it (`Workers::admit`): the ledger's ceiling (`ledger::ceiling`) for the workers, one screen step
     /// (`pacing::period_ns`), what a frame cost them under the current mapping and the frames they have not claimed
-    /// yet, funded by a `Samples` charge among the board's `pool`. None (the decision published) when declined. Cost:
-    /// two locks and a few loads, nothing per frame.
-    pub fn admit(&self, cap: u32, floor: u32, pool: usize) -> Option<(u32, ledger::Reservation)> {
+    /// yet, funded by a `Samples` charge among the board's `pool`. A batch armed `ahead` is read only after the
+    /// batches the readers hold now are back (its charge before the read needs their place): their unclaimed frames
+    /// are drawn before its own arrive and do not count, and it is funded before its read. None (the decision
+    /// published) when declined. Cost: two locks and a few loads, nothing per frame.
+    pub fn admit(&self, cap: u32, floor: u32, pool: usize, ahead: bool) -> Option<(u32, ledger::Reservation)> {
         self.declare_pool(pool);
         let gen = lock(&self.view).gen;
         let cost = lock(&self.cost).per_frame(gen);
-        let unclaimed = self.counters.unclaimed.load(Ordering::Acquire);
+        let unclaimed = if ahead { 0 } else { self.counters.unclaimed.load(Ordering::Acquire) };
         let workers = self.workers.len();
         let granted = ledger::ceiling(cap, floor, workers, crate::pacing::period_ns(), cost, unclaimed);
         let ledger = self.pool.ledger();
-        let r = granted.and_then(|n| ledger.reserve(n));
+        let r = granted.and_then(|n| if ahead { Some(ledger.pending(n)) } else { ledger.reserve(n) });
         ledger.decide(cap, r.as_ref().map_or(0, ledger::Reservation::granted));
         r.map(|r| (r.granted(), r))
     }
@@ -1344,8 +1346,8 @@ impl crate::board::pipe::Workers for Pipe {
     fn admits_newest(&self, f: &Frame) -> Option<u64> {
         Pipe::admits_newest(self, f)
     }
-    fn admit(&self, cap: u32, floor: u32, pool: usize) -> Option<(u32, crate::board::pipe::Reservation)> {
-        Pipe::admit(self, cap, floor, pool).map(|(n, r)| (n, crate::board::pipe::Reservation::new(Box::new(r))))
+    fn admit(&self, cap: u32, floor: u32, pool: usize, ahead: bool) -> Option<(u32, crate::board::pipe::Reservation)> {
+        Pipe::admit(self, cap, floor, pool, ahead).map(|(n, r)| (n, crate::board::pipe::Reservation::new(Box::new(r))))
     }
     fn blocked(&self) {
         self.pool.ledger().block();

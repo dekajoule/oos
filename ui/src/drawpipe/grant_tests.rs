@@ -86,13 +86,13 @@ fn a_withheld_charge_funds_no_batch() {
     let w: &dyn Workers = &pipe;
     let ledger = pipe.pool.ledger().clone();
     let held: Vec<_> = (0..2).map(|_| feed(&pipe, c, 4, None).expect("room")).collect();
-    assert!(w.admit(300, 5, 3).is_none());
+    assert!(w.admit(300, 5, 3, false).is_none());
     assert_eq!((ledger.decision(), ledger.refused(Owner::Samples)), ((300, 0), 1));
     w.blocked();
     assert_eq!(ledger.admissions(), (1, 0));
     // one reader done: the next batch is funded, its charge taken before the arm
     drop(held);
-    let (n, r) = w.admit(300, 5, 3).expect("a buffer is back");
+    let (n, r) = w.admit(300, 5, 3, false).expect("a buffer is back");
     assert_eq!((n, ledger.decision(), ledger.charged(Owner::Samples)), (300, (300, 300), 1));
     // a cut before the read (STOP, new settings, a disarm): cancelled once, the charge back
     drop(r);
@@ -107,8 +107,8 @@ fn a_reserved_batch_lends_its_buffer_with_the_charge_reserved_before_its_arm() {
     let w: &dyn Workers = &pipe;
     let ledger = pipe.pool.ledger().clone();
     // a pool of two: one buffer to read into, one for the readers
-    let (_, r) = w.admit(10, 5, 2).expect("room");
-    assert!(w.admit(10, 5, 2).is_none(), "the readers' one buffer is reserved");
+    let (_, r) = w.admit(10, 5, 2, false).expect("room");
+    assert!(w.admit(10, 5, 2, false).is_none(), "the readers' one buffer is reserved");
     let r = r.into_any().and_then(|r| r.downcast::<ledger::Reservation>().ok()).map(|r| *r);
     let b = feed(&pipe, c, 6, r).expect("funded before its arm");
     assert_eq!((ledger.charged(Owner::Samples), ledger.admissions(), c.by_cause().1), (1, (0, 0), 0));
@@ -127,7 +127,7 @@ fn a_reserved_batch_lends_its_buffer_with_the_charge_reserved_before_its_arm() {
 fn ten_armed_and_one_read_return_nine_places_unused() {
     let (pipe, c) = pipe();
     let ledger = pipe.pool.ledger().clone();
-    let (n, r) = Workers::admit(&pipe, 10, 5, 3).expect("room");
+    let (n, r) = Workers::admit(&pipe, 10, 5, 3, false).expect("room");
     assert_eq!((n, ledger.charged(Owner::Samples)), (10, 1));
     // the read delivers one record: the board queues it as the newest and gives the admission back
     c.acquire(1);
@@ -143,7 +143,7 @@ fn ten_armed_and_one_read_return_nine_places_unused() {
 fn the_admission_follows_cost_backlog_and_view() {
     let (pipe, c) = pipe();
     let ledger = pipe.pool.ledger().clone();
-    let admit = |cap| Workers::admit(&pipe, cap, 5, 3).map(|(n, _)| n);
+    let admit = |cap| Workers::admit(&pipe, cap, 5, 3, false).map(|(n, _)| n);
     assert_eq!(admit(1000), Some(1000), "nothing measured: the plan");
     let gen = lock(&pipe.view).gen;
     // workers = 0 counts as one: one record of 33.333 ms / 100 a step's hundredth
@@ -170,4 +170,28 @@ fn the_boards_reservation_goes_back_unused_or_cancelled() {
     board.next().expect("one").unused();
     drop(board.next());
     assert_eq!((l.charged(Owner::Samples), l.admissions()), (0, (0, 1)));
+}
+
+// Break it catches (unit acceptance of #912): a batch armed ahead charged at its prearm, while the batch before still
+// holds its readers' place (the prearm declined, arm and fill no longer overlapping the drawing), or shortened by
+// the frames of the batches the readers hold now, which are drawn before its read can be funded.
+#[test]
+fn a_batch_armed_ahead_counts_no_backlog_and_is_funded_before_its_read() {
+    let (pipe, c) = pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note(gen, 1, crate::pacing::period_ns() / 100);
+    let held = feed(&pipe, c, 16, None).expect("room");
+    let admit = |ahead| Workers::admit(&pipe, 1000, 5, 3, ahead);
+    assert_eq!(admit(false).map(|(n, _)| n), Some(84), "fresh: the backlog counts");
+    let (n, mut ahead) = admit(true).expect("admitted");
+    assert_eq!((n, ledger.charged(Owner::Samples)), (100, 1), "ahead: the full step, nothing charged yet");
+    // funded before its read: a place for its buffer, then none for another
+    assert!(ahead.fund());
+    let (_, mut third) = admit(true).expect("admitted");
+    assert!(!third.fund(), "the readers' two places taken");
+    drop(third);
+    assert_eq!((ledger.charged(Owner::Samples), ledger.admissions()), (2, (0, 2)));
+    drop((ahead, held));
+    assert_eq!((ledger.charged(Owner::Samples), ledger.admissions(), ledger.failed()), (0, (0, 3), 0));
 }
