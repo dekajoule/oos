@@ -150,7 +150,7 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
     let reserved = match admitting(&next, false) {
-        Some(x) => match admit(&next, Some(p), x, true) {
+        Some(x) => match admit(&next, p, x, true) {
             Some((frames, r)) => {
                 next.frames = frames;
                 r
@@ -250,46 +250,44 @@ pub(super) fn admitting(b: &Settings, average: bool) -> Option<&'static dyn crat
     crate::board::pipe::workers().filter(|x| b.frames as usize > FRAME0_CHECK_MAX_FRAMES && !average && x.accepting())
 }
 
-/// One admission by `x` of a long batch `b` of the record `p` (None: none known; its planned frames uncapped), armed
+/// One admission by `x` of a long batch `b` (its planned frames uncapped) of the configured record `p`, armed
 /// `ahead` or fresh (`Workers::admit`), with the plan of its source (`source`) and the bytes of one of its records: the
 /// frames it arms (`admitted`) and the reservation it keeps through its read; None when they decline it, and it is
 /// not armed on their account (ADR 0088 decision 2).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn admit(
     b: &Settings,
-    p: Option<&hz::Params>,
+    p: &hz::Params,
     x: &dyn crate::board::pipe::Workers,
     ahead: bool,
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
     let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
-    let (source, bytes) = p.map_or((None, 0), |p| (Some(source(p)), seq::frame_bytes(b, p) as u64));
+    let (source, bytes) = (Some(source(p)), seq::frame_bytes(b, p) as u64);
     let ask = crate::board::pipe::Ask { cap: b.frames, floor, pool: super::decode::POOL, ahead, source, bytes };
     let (granted, r) = x.admit(ask)?;
     Some((admitted(b.frames, granted), r))
 }
 
 /// The wait before the read of `b` until the workers `x` fund it: a batch armed `ahead` its reservation from the
-/// prearm, a fresh arm a new admission (`admit`). While they hold the buffers the next batch needs (one to read into,
-/// one to swap in) or, before a fresh arm, have a step's worth still to claim, the thread draws with them (`helper`)
-/// instead of reading a batch that would be dropped. Funded fresh: `b` takes their count, and `armed` their
-/// reservation. False when the wait ended unfunded (`changed`, or its bound: counted blocked): nothing is read, and a
-/// batch armed ahead stays armed for the next pass.
+/// prearm, a fresh arm a new admission of the configured record `p` (`admit`, as `prearm` does: with the LA and an
+/// analog channel shown its rate is half the nominal one, `la::prep`). While they hold the buffers the next batch
+/// needs (one to read into, one to swap in) or, before a fresh arm, have a step's worth still to claim, the thread
+/// draws with them (`helper`) instead of reading a batch that would be dropped. Funded fresh: `b` takes their count,
+/// and `armed` their reservation. False when the wait ended unfunded (`changed`, or its bound: counted blocked):
+/// nothing is read, and a batch armed ahead stays armed for the next pass.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     clock: &mut C,
     helper: &mut crate::board::pipe::Helper,
     armed: &mut Armed,
-    (x, b, ahead): (&dyn crate::board::pipe::Workers, &mut Settings, bool),
+    (x, b, p, ahead): (&dyn crate::board::pipe::Workers, &mut Settings, &hz::Params, bool),
     changed: impl Fn() -> bool,
 ) -> bool {
     let mut funded = None;
-    // a fresh arm's record: the centred record of its settings (the configured parameters are not here; the delay,
-    // the LA and the hardware average change neither its duration nor its bytes much, assumed)
-    let geometry = if ahead { None } else { seq::record_geometry(b).ok() };
     let free = || match ahead {
         true => armed.reserved.fund(),
         false => {
-            funded = admit(b, geometry.as_ref(), x, false);
+            funded = admit(b, p, x, false);
             funded.is_some()
         }
     };
