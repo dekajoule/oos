@@ -318,10 +318,14 @@ def pattern(scope, host, raw, samples, label, records=4):
     for name, poke_text, adc in PATTERNS:
         poke(host, poke_text)
         ssh(host, f"printf '{adc}' > /oos/mho-adc-pattern" if adc else "rm -f /oos/mho-adc-pattern")
-        # a new plan reads both files
-        for c in [":TIMebase:MAIN:SCALe 1e-8", ":TIMebase:MAIN:SCALe 5e-9", ":RUN"]:
+        # a new plan reads both files; a stopped scope takes no new plan, so RUN comes first
+        since = log_length(host)
+        for c in [":RUN", ":TIMebase:MAIN:SCALe 1e-8", ":TIMebase:MAIN:SCALe 5e-9"]:
             scope.w(c)
             time.sleep(1.5)
+        log = log_since(host, since)
+        raw.write(f"\n==== pattern {name}\n" + "".join(f"{line}\n" for line in log.splitlines()
+                                                     if "poke" in line or "ADC pattern" in line or "s/div" in line))
         for k in range(records):
             scope.w(":RUN")
             time.sleep(0.6)
@@ -343,9 +347,9 @@ def pattern(scope, host, raw, samples, label, records=4):
             rows.append(f"{name:<6}first 32: {head}   values per phase: {' '.join(map(str, per))}")
     poke(host, "")
     ssh(host, "rm -f /oos/mho-adc-pattern")
-    for c in [":TIMebase:MAIN:SCALe 1e-8", ":TIMebase:MAIN:SCALe 5e-9", ":RUN"]:
+    for c in [":RUN", ":TIMebase:MAIN:SCALe 1e-8", ":TIMebase:MAIN:SCALe 5e-9"]:
         scope.w(c)
-    time.sleep(1.5)
+        time.sleep(1.5)
     return rows
 
 
