@@ -33,7 +33,8 @@ impl Timing {
         }
     }
 
-    /// The bus's nominal rate in MB/s, to compare two timings (DS and SDR12 are both 12.5).
+    /// The bus's nominal rate in MB/s (DS and SDR12 are both 12.5): whether the card fell back below high speed.
+    /// Not which timings a device tree allows, `allowed_by` tells that.
     pub fn rate(self) -> u8 {
         match self {
             Self::Ds | Self::Sdr12 => 12,
@@ -41,6 +42,23 @@ impl Timing {
             Self::Sdr50 | Self::Ddr50 => 50,
             Self::Sdr104 => 104,
         }
+    }
+
+    /// Its place in the device tree's capability order (`CAPS` from the end): DS 0, HS 1, SDR12 2, SDR25 3, DDR50 4,
+    /// SDR50 5, SDR104 6.
+    fn capability(self) -> usize {
+        CAPS.iter().rev().position(|&(_, t)| t == self).map_or(0, |i| i + 1)
+    }
+
+    /// Whether a host whose device tree's maximum (`dt_max`) is `max` can have agreed on this timing. The maximum is
+    /// the first property of `CAPS` the node has, so the node lacks every property before it, and the kernel offers no
+    /// timing whose property it lacks (`mmc_sd_switch_hs` needs `cap-sd-highspeed`; `sd_update_bus_speed_mode` takes
+    /// a UHS-I mode only with its own property or a faster one's, DDR50 only with its own). A timing at or below the
+    /// maximum in this order may still be one the node does not list (DDR50 under `sd-uhs-sdr50`): that is not known
+    /// from the maximum and counts as allowed. Equal rates do not make two timings alike: under a tree with only
+    /// `cap-sd-highspeed`, SDR25 is not allowed although it runs as fast as HS.
+    pub fn allowed_by(self, max: Timing) -> bool {
+        self.capability() <= max.capability()
     }
 
     /// The kernel's number of a timing (`timing spec:` in `ios`); the eMMC ones and SD Express are no SD bus timing.
@@ -80,11 +98,20 @@ pub fn ios_clock(ios: &str) -> Option<u64> {
     hz("actual clock").or_else(|| hz("clock"))
 }
 
+/// The card clock below which the bus is still identifying the card, Hz: the kernel identifies an SD card at 400 kHz
+/// (down to 100 kHz, `mmc_rescan_try_freq`) and sets the agreed timing's clock, 25 MHz and more, only afterwards.
+pub const IDENTIFICATION_HZ: u64 = 1_000_000;
+
 /// What an `ios` text says of the card now. Its timing only counts with the card powered (`power mode:\t2 (on)`) and
 /// clocked: a host that powered the card off keeps `timing spec: 0 (legacy)` and a clock of 0, which is no timing the
-/// card agreed on but `Source::Off`. A powered card with a number that is no SD timing is unknown, from `ios`.
+/// card agreed on but `Source::Off`. A clock below `IDENTIFICATION_HZ` is the card being identified, still at
+/// `timing spec: 0 (legacy)` before any timing is agreed: `Source::Pending` with the clock, not DS. A powered card
+/// with a number that is no SD timing is unknown, from `ios`.
 pub fn from_ios(ios: &str, max: Option<Timing>) -> Report {
     match ios_clock(ios).filter(|_| number(ios, "power mode") == Some(2)) {
+        Some(hz) if hz < IDENTIFICATION_HZ => {
+            Report { clock: Some(hz), max, source: Source::Pending, ..Report::UNKNOWN }
+        }
         Some(hz) => Report { timing: ios_timing(ios), clock: Some(hz), max, source: Source::Ios },
         None => Report { max, source: Source::Off, ..Report::UNKNOWN },
     }
@@ -136,11 +163,11 @@ pub fn log_card(log: &str, host: &str) -> Option<LogCard> {
 }
 
 /// What the kernel log says of the card on `host`: its timing (`Source::Log`), `Source::Removed` when the last event
-/// is a removal, `Source::Conflict` when the timing is faster than the device tree's maximum `max` lets the host
-/// offer (the line cannot be this card's), `Source::None` without a line of an SD card.
+/// is a removal, `Source::Conflict` when the timing is one the device tree's maximum `max` does not let the host offer
+/// (`Timing::allowed_by`: the line cannot be this card's), `Source::None` without a line of an SD card.
 pub fn from_log(log: &str, host: &str, max: Option<Timing>) -> Report {
     let source = match log_card(log, host) {
-        Some(LogCard::Added(Some(t))) if max.is_some_and(|m| t.rate() > m.rate()) => Source::Conflict,
+        Some(LogCard::Added(Some(t))) if max.is_some_and(|m| !t.allowed_by(m)) => Source::Conflict,
         Some(LogCard::Added(Some(t))) => return Report { timing: Some(t), clock: None, max, source: Source::Log },
         Some(LogCard::Removed) => Source::Removed,
         Some(LogCard::Added(None)) | None => Source::None,
@@ -148,20 +175,21 @@ pub fn from_log(log: &str, host: &str, max: Option<Timing>) -> Report {
     Report { max, source, ..Report::UNKNOWN }
 }
 
-/// The fastest timing the host's device tree node offers the card, `has` telling whether it has a property (the
-/// kernel's `mmc_of_parse`): a UHS-I mode, else high speed, else default speed.
+/// The device tree properties of the SD timings (the kernel's `mmc_of_parse`), the most capable first; default speed
+/// needs none. The capability order of `Timing::allowed_by`.
+const CAPS: [(&str, Timing); 6] = [
+    ("sd-uhs-sdr104", Timing::Sdr104),
+    ("sd-uhs-sdr50", Timing::Sdr50),
+    ("sd-uhs-ddr50", Timing::Ddr50),
+    ("sd-uhs-sdr25", Timing::Sdr25),
+    ("sd-uhs-sdr12", Timing::Sdr12),
+    ("cap-sd-highspeed", Timing::Hs),
+];
+
+/// The fastest timing the host's device tree node offers the card, `has` telling whether it has a property: a UHS-I
+/// mode, else high speed, else default speed.
 pub fn dt_max(has: impl Fn(&str) -> bool) -> Timing {
-    [
-        ("sd-uhs-sdr104", Timing::Sdr104),
-        ("sd-uhs-sdr50", Timing::Sdr50),
-        ("sd-uhs-ddr50", Timing::Ddr50),
-        ("sd-uhs-sdr25", Timing::Sdr25),
-        ("sd-uhs-sdr12", Timing::Sdr12),
-        ("cap-sd-highspeed", Timing::Hs),
-    ]
-    .into_iter()
-    .find(|(p, _)| has(p))
-    .map_or(Timing::Ds, |(_, t)| t)
+    CAPS.into_iter().find(|(p, _)| has(p)).map_or(Timing::Ds, |(_, t)| t)
 }
 
 /// Where the timing was read, or why there is none: only `Ios` and `Log` name a timing the card agreed on.
@@ -177,9 +205,10 @@ pub enum Source {
     Off,
     /// the kernel log's last card event on the host is a removal
     Removed,
-    /// the kernel log names a timing faster than the device tree lets the host offer
+    /// the kernel log names a timing the device tree does not let the host offer
     Conflict,
-    /// the kernel log is still being read
+    /// no timing agreed yet: the kernel log is still being read, or `ios` shows the card being identified (a clock
+    /// below `IDENTIFICATION_HZ`, which the report keeps)
     Pending,
 }
 
@@ -203,7 +232,7 @@ impl Source {
 pub struct Report {
     /// only with `Source::Ios` or `Source::Log`
     pub timing: Option<Timing>,
-    /// Hz, only from `ios`
+    /// Hz, only from `ios` (`Source::Ios`, or `Source::Pending` during the identification)
     pub clock: Option<u64>,
     /// the device tree's maximum
     pub max: Option<Timing>,
@@ -322,6 +351,45 @@ mod tests {
             "UNKN,0,HS,NONE"
         );
         assert_eq!(from_log("", "mmc0", Some(Timing::Hs)).answer(), "UNKN,0,HS,NONE");
+    }
+
+    // Break it catches: timings compared by their rate, so a UHS-I line under a tree without UHS-I (SDR25 under HS,
+    // SDR12 under DS) passes as the card's timing; DDR50 taken under SDR25, SDR50 under DDR50
+    #[test]
+    fn a_log_timing_the_device_tree_does_not_offer_is_a_conflict() {
+        let line = |t: &str| format!("[    1.9] mmc0: new {t}SDHC card at address 0001\n");
+        let answer = |t: &str, max| from_log(&line(t), "mmc0", Some(max)).answer();
+        // the equal-rate pairs: allowed one way, not the other
+        assert_eq!(answer("ultra high speed SDR25 ", Timing::Hs), "UNKN,0,HS,CONFLICT");
+        assert_eq!(answer("high speed ", Timing::Sdr25), "HS,0,SDR25,LOG");
+        assert_eq!(answer("ultra high speed SDR12 ", Timing::Ds), "UNKN,0,DS,CONFLICT");
+        assert_eq!(answer("", Timing::Sdr12), "DS,0,SDR12,LOG");
+        assert_eq!(answer("ultra high speed DDR50 ", Timing::Sdr25), "UNKN,0,SDR25,CONFLICT");
+        assert_eq!(answer("ultra high speed SDR50 ", Timing::Ddr50), "UNKN,0,DDR50,CONFLICT");
+        assert_eq!(answer("ultra high speed SDR12 ", Timing::Hs), "UNKN,0,HS,CONFLICT");
+        // the order is that of the properties: every timing at or below the maximum, none above it
+        let all = [Timing::Ds, Timing::Hs, Timing::Sdr12, Timing::Sdr25, Timing::Ddr50, Timing::Sdr50, Timing::Sdr104];
+        for (i, max) in all.iter().enumerate() {
+            for (j, t) in all.iter().enumerate() {
+                assert_eq!(t.allowed_by(*max), j <= i, "{} under {}", t.name(), max.name());
+            }
+        }
+    }
+
+    // Break it catches: the identification clock (400 kHz, legacy timing) reported as DS, its clock dropped, a slow
+    // but agreed clock taken for the identification
+    #[test]
+    fn a_card_being_identified_has_no_timing_yet() {
+        let max = Some(Timing::Hs);
+        let at = |hz: &str| from_ios(&IOS_DS.replace("25000000 Hz", hz), max).answer();
+        assert_eq!(at("400000 Hz"), "UNKN,400000,HS,PENDING");
+        assert_eq!(at("100000 Hz"), "UNKN,100000,HS,PENDING");
+        assert_eq!(at("999999 Hz"), "UNKN,999999,HS,PENDING");
+        assert_eq!(at("1000000 Hz"), "DS,1000000,HS,IOS");
+        // the host's own clock counts where it reports one
+        let actual = IOS_SDR104.replace("148500000 Hz", "400000 Hz");
+        assert_eq!(from_ios(&actual, Some(Timing::Sdr104)).answer(), "UNKN,400000,SDR104,PENDING");
+        assert!(!from_ios(&IOS_DS.replace("25000000 Hz", "400000 Hz"), max).below_hs());
     }
 
     #[test]
