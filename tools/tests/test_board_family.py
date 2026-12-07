@@ -119,7 +119,7 @@ class CheckPerFamily(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "tree"
-        for f in ("tools/check.sh", "tools/lib/board.sh"):
+        for f in ("tools/check.sh", "tools/lib/board.sh", "tools/crates.txt"):
             (self.root / f).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / f, self.root / f)
         for crate in ("hal", "dsp", "ui", "fpgad"):
