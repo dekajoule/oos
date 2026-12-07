@@ -16,21 +16,25 @@ What ran on which unit (details under Evidence):
 
 At 1 us/div and slower a frame holds more samples than the screen has columns. Without compression every sample is
 read, decoded and deposited. In an eligible view the FPGA's play chain (0x1170, `seq::Settings::compress` = k) sends
-min/max pairs at one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column.
+min/max pairs at one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column,
+from k = `K_MIN` = 12 (below it every sample is read, see "When it is on").
 The samples per column are those of the time/div on screen: with the fine time base the record is that of the step
-above, and k follows the screen (2.1 us/div, 1 ch, 1.25 GSa/s: k = 6, 4.4 points per column; the 5 us step's k = 15
-gave 1.75, and the frames left the pairs path of the drawing).
+above, and k follows the screen (4 us/div, 1 ch, 1.25 GSa/s: k = 12, 4.2 points per column; at 2.1 us/div the
+screen's k = 6 is below `K_MIN`, where the 5 us step's k = 15 gave 1.75 points per column and the frames left the
+pairs path of the drawing).
 The compressed point count rounds down to a multiple of eight. At the same channel packing, an eligible raw record
 carries roughly k times the payload of a compressed record. For CH1 at 10 us/div and 100,000 samples, the plan carries
 200,000 bytes raw or 13,328 bytes at k = 15. The table gives planned payloads and batch caps.
 
 | time base, Auto depth | record | k | bytes per frame | frames per batch (4 MB read) |
 |---|---|---|---|---|
-| 1 us/div, 1 ch | 14 k at 1.25 GSa/s | 3 | 28 k -> 9.4 k | 142 -> 426 |
-| 2 us/div, 1 ch | 28 k at 1.25 GSa/s | 6 | 56 k -> 9.4 k | 71 -> 426 |
+| 1 us/div, 1 ch | 14 k at 1.25 GSa/s | 3, below `K_MIN`: 1 | 28 k (raw) | 142 |
+| 2 us/div, 1 ch | 28 k at 1.25 GSa/s | 6, below `K_MIN`: 1 | 56 k (raw) | 71 |
+| 5 us/div, 1 ch | 70 k at 1.25 GSa/s | 15 | 141 k -> 9.4 k | 28 -> 427 |
 | 10 us/div, 1 ch | 100 k at 625 MSa/s | 15 | 200 k -> 13.3 k | 20 -> 300 |
 | 10 us/div, 2 ch | 70 k at 625 MSa/s | 15 | 281 k -> 18.8 k | 14 -> 213 |
 | 100 us/div .. 1 ms/div, 1 ch | 100 k | 15 | 200 k -> 13.3 k | 20 -> 300 |
+| 2 ms/div, 1 ch | 100 k at 2.5 MSa/s | 12 | 200 k -> 16.7 k | 20 -> 240 |
 
 From `live_compression_plan_by_time_base`. The frame ring (`max_frames`, 448 at 100 k points) and the trigger rate
 bound the batch too: a 1 kHz signal at 10 us/div gives 1 frame per ms whatever the read size.
@@ -55,8 +59,17 @@ All of these (`board::policy::compress::allowed`, `hw::live_compress`):
   take the software trigger level from the frame's samples);
 - the UI's own readers are off: protocol watch and XY publish `Shared::needs_raw`, which the acquisition thread
   honours (`hw::raw_for_ui`);
-- at least `K_MIN` = 2 (8 samples per column), record at most `MAX_DEPTH` = 1 M points. Deeper records keep the
+- at least `K_MIN` = 12 (48 samples per column), record at most `MAX_DEPTH` = 1 M points. Deeper records keep the
   deep-memory read of `hw::batch_plan` (screen window raw, or the whole record compressed to ~625 k points).
+
+Why `K_MIN` is 12: a compressed batch has costs a raw one has not. It is not armed ahead (`acq.prearm`, see "What
+stays raw"), its newest frame is read a second time raw every `RAW_PERIOD`, and the FPGA still plays every sample of
+the record (assumed); only the payload shrinks, by k. On the DHO924S (2026-12-07, Dots Auto, records used per second
+with compression on against `acq.compress = off`) k 3 lost 20 % (1 ch, 1 us/div, 14 k points: 5,698 against 7,091)
+and k 15 gained 56 % (2 ch, 10 us/div, 70 k points: 760 against 486). With `K_MIN` = 2 every k from 3 up compressed.
+12 keeps every view of k 15 and more and the 2 and 10 ms/div steps (k 12, 100 k points: 8 % of the raw payload against
+k 15's 7 %); it reads raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5 and
+10 us/div) until a sweep shows them gaining. A factor of 12 or more comes with at least 48 k samples on the screen.
 
 The live compression factor is 1 when admission fails. `hw::tests::modes_that_need_raw_frames_never_compress`
 checks Single, zoom, FFT, math, decode, analyzer views, mask, zones, Peak, Average, High res, AC channel, 20 MHz,
@@ -102,7 +115,7 @@ and weights exactly. The separate deep-memory read still applies above 1 M point
 | `LAYOUT.shift` | `hal/src/dho/pairs.rs` | 0 | points aligned with the record |
 | `POINTS_PER_COLUMN` | `ui/src/compress.rs` | 4 | sets k = floor(samples per column / 4) |
 | `SCREEN_COLUMNS` | `ui/src/compress.rs` | 1000 | columns k is computed for |
-| `K_MIN`, `K_MAX` | `ui/src/compress.rs` | 2, 16383 | smallest useful k; 0x1170 bits 13:0 (`seq::COMPRESS_K_MAX`) |
+| `K_MIN`, `K_MAX` | `ui/src/compress.rs` | 12, 16383 | smallest k that gains (DHO924S: k 3 -20 %, k 15 +56 %); 0x1170 bits 13:0 (`seq::COMPRESS_K_MAX`) |
 | `RAW_PERIOD` | `ui/src/compress.rs` | 200 ms | least time between two raw reads of a compressed batch's newest frame |
 | `MAX_DEPTH` | `ui/src/compress.rs` | 1 M | deepest record of the live compression |
 
@@ -215,8 +228,10 @@ For the next combined run on the DHO924S, with no `acq.compress` line in /oos/sy
 on CH1 (and CH2), Normal edge trigger, Auto depth:
 
 1. Display Auto and Vectors, each at 2 ch 10 us/div, 1 us/div and 200 ns/div: `:SYSTem:STATe?` twice 10 s apart,
-   records acquired and used per second and the drop counters, and `compress k` (above 1 at 10 us/div; 1 wherever a
-   screen column gets fewer than 8 samples, as at 200 ns/div). The same with `acq.compress = off` and a
+   records acquired and used per second and the drop counters, and `compress k` (above 1 at 10 us/div; 1 wherever
+   k would be below `K_MIN`, as at 1 us/div and 200 ns/div). Ran 2026-12-07 with `K_MIN` = 2: 1 ch 1 us/div (k 3)
+   lost 20 %, hence `K_MIN` = 12; the rerun sweeps 1 ch at 200 ns, 500 ns, 1, 2, 5 and 10 us/div and 2 ch at 1 and
+   10 us/div. The same with `acq.compress = off` and a
    restart, for the comparison with the DHO804 figures under Evidence.
 2. Dots On at the same settings: `compress k 1`, the same records/s as with `acq.compress = off` (nothing changes).
 3. The flicker meter (`flicker-meter.py`, pull request #938 until it is merged) in the gate view, compression on

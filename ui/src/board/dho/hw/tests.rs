@@ -1088,9 +1088,12 @@ fn live_compression_plan_by_time_base() {
         let (b, r) = (batch_plan(&s, &p), batch_plan(&raw, &p));
         (b.compress, oos_hal::dho::seq::frame_bytes(&b, &p), b.frames, r.frames, p)
     };
-    // every sample at 100 ns/div
-    assert_eq!(plan(100e-9, false).0, 1);
-    for (tdiv, two) in [(1e-6, false), (2e-6, false), (10e-6, false), (100e-6, false), (10e-6, true), (1e-3, false)] {
+    // every sample at 100 ns/div, and below K_MIN: 1 us/div (k 3, 20 % fewer records/s on the unit), 2 us/div (k 6),
+    // 2 channels at 5 us/div (k 7)
+    for (tdiv, two) in [(100e-9, false), (1e-6, false), (2e-6, false), (5e-6, true)] {
+        assert_eq!(plan(tdiv, two).0, 1, "{tdiv} s/div, two channels {two}");
+    }
+    for (tdiv, two) in [(5e-6, false), (10e-6, false), (100e-6, false), (10e-6, true), (1e-3, false), (2e-3, false)] {
         let (k, fb, frames, raw_frames, p) = plan(tdiv, two);
         let per_column = p.rate as f64 * tdiv * 10.0 / crate::board::policy::compress::SCREEN_COLUMNS;
         assert!(k >= crate::board::policy::compress::K_MIN, "{} s/div: k {}", tdiv, k);
@@ -1137,10 +1140,10 @@ fn live_compression_plan_by_time_base() {
 
 // Break it catches: a factor computed for the step of the fine time base (the record's time/div) instead of the
 // time/div on screen. At 2.1 us/div on the 5 us step that gave k = 15, under two points (one pair) per column, and the
-// frames left the pairs path of the drawing (x per point above 0.5).
+// frames left the pairs path of the drawing (x per point above 0.5); the screen's k 6 is below `K_MIN`, so every sample.
 #[test]
 fn live_compression_follows_the_fine_time_base() {
-    use crate::board::policy::compress::{k_for, POINTS_PER_COLUMN, SCREEN_COLUMNS};
+    use crate::board::policy::compress::{k_for, K_MIN, POINTS_PER_COLUMN, SCREEN_COLUMNS};
     let step = |t: f64| tscales().iter().position(|&x| (x as f64 - t).abs() < t * 1e-6).unwrap();
     let compressed = |tscale: usize, tfine: f32| {
         let m = Model { dots: Dots::Off, tscale, tfine, ..Default::default() };
@@ -1149,12 +1152,12 @@ fn live_compression_follows_the_fine_time_base() {
         let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
         (m, s, p)
     };
-    for (t, tfine) in [(5e-6, 0.42), (5e-6, 0.5), (2e-6, 0.6), (10e-6, 0.55), (100e-6, 0.21)] {
+    for (t, tfine) in [(5e-6, 0.8), (20e-6, 0.85), (100e-6, 0.85), (1e-3, 0.9)] {
         let (m, s, p) = compressed(step(t), tfine);
         assert_eq!(s.tdiv, m.hw_time_per_div() as f64, "the record stays that of the step");
         let per_column = p.rate as f64 * m.time_per_div() as f64 * HDIV as f64 / SCREEN_COLUMNS;
         let points = per_column / s.compress as f64;
-        assert!(s.compress >= 2, "{t} s/div x {tfine}: k {}", s.compress);
+        assert!(s.compress >= K_MIN, "{t} s/div x {tfine}: k {}", s.compress);
         assert!(
             (POINTS_PER_COLUMN..2.0 * POINTS_PER_COLUMN).contains(&points),
             "{t} s/div x {tfine}: k {}, {points} points per column",
@@ -1162,9 +1165,14 @@ fn live_compression_follows_the_fine_time_base() {
         );
         assert!(1.0 / points <= 0.5, "{t} s/div x {tfine}: the pairs path of drawpipe::draw_frame");
     }
-    // 2.1 us/div at 1.25 GSa/s: 26.25 samples per column, k = 6 (the 5 us step alone gave 15)
-    let (m, s, p) = compressed(step(5e-6), 0.42);
-    assert_eq!((p.rate, s.compress), (1_250_000_000, 6), "{} s/div", m.time_per_div());
+    // 4 us/div at 1.25 GSa/s: 50 samples per column, k = 12 (the 5 us step alone gives 15)
+    let (m, s, p) = compressed(step(5e-6), 0.8);
+    assert_eq!((p.rate, s.compress), (1_250_000_000, 12), "{} s/div", m.time_per_div());
+    // 2.1 us/div: 26.25 samples per column, k 6 is below K_MIN: every sample (the 5 us step alone gave 15)
+    for (t, tfine) in [(5e-6, 0.42), (5e-6, 0.5), (2e-6, 0.6), (10e-6, 0.55), (100e-6, 0.21)] {
+        let (m, s, _) = compressed(step(t), tfine);
+        assert_eq!(s.compress, 1, "{} s/div", m.time_per_div());
+    }
     // on the steps the factor is that of the step
     for tscale in 0..tscales().len() {
         let (m, s, p) = compressed(tscale, 1.0);

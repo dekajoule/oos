@@ -11,8 +11,15 @@ use crate::model::*;
 pub const POINTS_PER_COLUMN: f64 = 4.0;
 /// Screen columns the factor is computed for (the stock 1000; the trace map is at most this wide).
 pub const SCREEN_COLUMNS: f64 = 1000.0;
-/// Smallest factor worth a compressed read; below it every sample is read.
-pub const K_MIN: u32 = 2;
+/// Smallest factor worth a compressed read; below it every sample is read. A compressed batch has fixed costs a raw
+/// one has not: it is not armed ahead (`hw::prearm_keeps_replay`), its newest frame is read a second time raw every
+/// `RAW_PERIOD`, and the FPGA still plays every sample of the record (assumed). Only the payload shrinks, by k. On the DHO924S
+/// (2026-12-07, Dots Auto, records/s compression on against off) k 3 lost 20 % (1 ch, 1 us/div, 14 k points) and k 15
+/// gained 56 % (2 ch, 10 us/div, 70 k points). 12 keeps every view of k 15 and more, and the 2 and 10 ms/div steps
+/// (k 12, 100 k points: 8 % of the raw payload, k 15 7 %); it leaves raw the short records of k 3 to 7
+/// (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5 and 10 us/div) until a sweep shows that they gain. Every factor of
+/// 12 and more comes with at least 48 k samples on the screen (12 x 4 points x 1000 columns).
+pub const K_MIN: u32 = 12;
 /// Largest factor: 0x1170 holds k in bits 13:0 (`seq::COMPRESS_K_MAX`; larger values wrap, assumed).
 pub const K_MAX: u32 = 16383;
 /// Least time between two raw reads of a compressed batch's newest frame (`seq::read_raw_again`). A read after every
@@ -101,13 +108,20 @@ pub fn k_for(rate: u64, tdiv: f64, memsel: u32) -> u32 {
 mod tests {
     use super::*;
 
+    // Break it catches: compression of short records at a small factor (k 3 at 1 us/div lost 20 % of the records/s on
+    // the unit), or a threshold so high that the measured gain of k 15 is lost.
     #[test]
     fn factor_by_time_base() {
         // 1 GSa/s at 10 us/div: 100 samples per column, 4 points per column: k = 25
         assert_eq!(k_for(1_000_000_000, 10e-6, 100_000), 25);
-        // 1.25 GSa/s at 1 us/div: 12.5 samples per column: k = 3
-        assert_eq!(k_for(1_250_000_000, 1e-6, 12_512), 3);
-        // fewer than 8 samples per column: every sample
+        // 1.25 GSa/s at 5 us/div: 62.5 samples per column: k = 15; at 4 us/div (fine): 50, k = 12, the smallest
+        assert_eq!(k_for(1_250_000_000, 5e-6, 70_312), 15);
+        assert_eq!(k_for(1_250_000_000, 4e-6, 70_312), K_MIN);
+        // 1.25 GSa/s at 1 us/div: 12.5 samples per column, k 3 cost 20 % of the records/s on the unit: every sample.
+        // The same below K_MIN (2 us/div: k 6, 3.8 us/div: k 11), and with fewer than 8 samples per column.
+        assert_eq!(k_for(1_250_000_000, 1e-6, 14_064), 1);
+        assert_eq!(k_for(1_250_000_000, 2e-6, 28_128), 1);
+        assert_eq!(k_for(1_250_000_000, 3.8e-6, 70_312), 1);
         assert_eq!(k_for(1_250_000_000, 500e-9, 6_256), 1);
         // deep records keep the deep-memory read
         assert_eq!(k_for(1_250_000_000, 1e-3, 10_000_000), 1);
