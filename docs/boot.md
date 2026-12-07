@@ -201,8 +201,10 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    oos-ui again 2 s after it exits; after the third abnormal exit since the last run of 600 s it waits 10 s, then
    30 s, and starts oos-ui with `--safe`, outside an update's trial ([exit ledger](memory.md#exit-ledger)): default
    settings, and the saved setup set aside when `/oos` is mounted writable, the update state can be read and no trial
-   is pending; otherwise the card's copy stays and that run keeps its setups in RAM only. `touch /tmp/oos-ui.off`
-   before stopping oos-ui keeps it off.
+   is pending; otherwise the card's copy stays and that run keeps its setups in RAM only. The trial check and the
+   renames run under the update lock (`/oos/update/state.lock`), taken without waiting, so no install begins a trial
+   in between; while an install, a rollback or the watcher holds it, the card's copy stays as well.
+   `touch /tmp/oos-ui.off` before stopping oos-ui keeps it off.
 4c. `oos-update boot` ([update.md](update.md)), early in rcS: finishes a staged kexec install from the rollback
    region or reconciles an interrupted completion before counting a trial; staged candidates are never rollback images.
    Otherwise counts the start of an image on trial; one that already started once
