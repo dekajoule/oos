@@ -1043,6 +1043,15 @@ ADC cores' samples still come together out of step under OOS (the skew described
 but not gone), and a fast step from any source shows it; at 1 GSa/s and below the trigger sees it as crossings both
 ways. From mho-dev-75 on `tools/mho-test.py --skew` measures where each sample phase crosses such a step.
 
+**Seen on the unit** (skluehspies' MHO98, mho-dev-74's image, `--skew`, four starts, generator 1's square at 5 ns/div,
+4 GSa/s): in each record of 8-phase crossings (sample index modulo 8, against the phases' median) two or more groups
+of neighbouring phases crossed the step's middle 17 to 27 samples (4 to 7 ns) apart, and the whole stream crossed the
+middle 5 to 13 times near the step. The pattern was the same in every record of a start (turned by the record's first
+sample's phase) and another in each start: with the alignment measured (0x1414 0x1111 both times) phases 6 and 7 about
++11 and 2 to 5 about -21 in one start, two phases about +20 and one +27 in the other; without it two phases about +21
+and +23 in one start, three about +17 to +20 in the other. Many records triggered on the other slope's step, also at
+this rate. The alignment as measured does not make the cores agree.
+
 The zoom slots
 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
 

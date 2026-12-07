@@ -160,7 +160,9 @@ frames on the other slope follow the time the signal spends high or low. `--skew
 single records at 5 ns/div (4 GSa/s) on the square's rising edge and ten on its falling edge, reads their samples and
 writes for each of the eight sample phases (sample index modulo 8) where it crosses the middle of the step, against
 the phases' median, and how often the whole stream crosses it near the step (1 when the cores agree): the skew
-between the ADC cores, per start and variant (about 2 minutes per start, default and `align-off`).
+between the ADC cores, per start and variant (about 2 minutes per start, default and `align-off`). From mho-dev-76 on it
+also writes every record's samples to `samples.txt` (attach it too), and a record on the other slope's step is
+measured on that step.
 
 ## Working on the MHO900
 

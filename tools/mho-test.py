@@ -249,8 +249,9 @@ def skew_of(x, rising):
     return [a - med for a in at], both
 
 
-def skew(scope, raw, rising, records=10):
-    """Rows of --skew: `records` single records at 5 ns/div on the rising or falling edge, each phase's place."""
+def skew(scope, raw, rising, samples, label, records=10):
+    """Rows of --skew: `records` single records at 5 ns/div on the rising or falling edge, each phase's place; each
+    record's samples go to `samples` (one line `label k`, one line of hex bytes)."""
     rows = []
     scope.w(f":TRIGger:EDGE:SLOPe {'POSitive' if rising else 'NEGative'}")
     for _ in range(records):
@@ -264,12 +265,15 @@ def skew(scope, raw, rising, records=10):
             rows.append(f"no data: {e}")
             continue
         raw.write(f"> :WAVeform:DATA? ({len(data)} bytes)\n")
-        r = skew_of(list(data), rising)
+        samples.write(f"{label} {len(rows)}\n{bytes(data).hex()}\n")
+        r, other = skew_of(list(data), rising), ""
+        if r is None:
+            r, other = skew_of(list(data), not rising), "   (the other slope's step)"
         if r is None:
             rows.append(f"no step in {len(data)} samples")
             continue
         at, both = r
-        rows.append(" ".join(f"{a:+6.1f}" for a in at) + f"   crossings {both}")
+        rows.append(" ".join(f"{a:+6.1f}" for a in at) + f"   crossings {both}{other}")
     scope.w(":RUN")
     return rows
 
@@ -366,6 +370,7 @@ def main():
     folder = os.path.abspath(f"mho-test-{datetime.datetime.now():%Y%m%d-%H%M%S}")
     os.makedirs(folder)
     raw = open(os.path.join(folder, "raw.txt"), "w")
+    samples = open(os.path.join(folder, "samples.txt"), "w") if a.skew else None
     rc, build = ssh(a.host, "cat /etc/oos-build")
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
@@ -414,7 +419,7 @@ def main():
             lines.append(f"{n:<6}{name:<14}{words:<16}phases 0..{SKEW_PHASES - 1}: crossing of the step's middle "
                          f"against their median, in samples of {xinc[0] if xinc else '?'} s")
             for rising in (True, False):
-                for r in skew(scope, raw, rising):
+                for r in skew(scope, raw, rising, samples, f"{n} {name} {'rise' if rising else 'fall'}"):
                     lines.append(f"{n:<6}{name:<14}{words:<16}{'rise' if rising else 'fall':<6}{r}")
             scope.w(":CHANnel1:SCALe 1")
             plan = []
@@ -471,7 +476,12 @@ def main():
     path = out.strip().splitlines()[-1] if out.strip() else ""
     if path.startswith("/oos/"):
         subprocess.run(["scp"] + SSH + [f"root@{a.host}:{path}", folder])
-    print(f"mho-test: {folder} holds summary.txt, raw.txt and the report; attach the three to your GitHub issue")
+    if samples:
+        samples.close()
+        print(f"mho-test: {folder} holds summary.txt, raw.txt, samples.txt and the report; attach the four to your "
+              "GitHub issue")
+    else:
+        print(f"mho-test: {folder} holds summary.txt, raw.txt and the report; attach the three to your GitHub issue")
     return 0
 
 
