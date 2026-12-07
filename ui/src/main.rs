@@ -1557,13 +1557,13 @@ impl Device {
     /// "Closing oos-ui"): the setup flushed, goodbyes on the network, LEDs off, every worker asked to stop and waited
     /// for, then the monitor closed and the panel restored, once the GPU helper that draws into them is gone.
     fn close(self) {
-        let Device {
-            mut startup_store, mut mdns, mut inp, gpu, hdmi, mut disp, ui, live, web, scpi, vxi, hislip, ..
-        } = self;
+        let Device { mut startup_store, mut mdns, mut inp, gpu, hdmi, disp, ui, live, web, scpi, vxi, hislip, .. } =
+            self;
         let text = store::setup_text(ui.setup_model());
         shutdown::close(
             &shutdown::DEVICE,
-            |until| startup_store.flush_until(text, until),
+            // the writer is dropped with its flush, so a writer that has nothing left to do is not waited for
+            move |until| startup_store.flush_until(text, until),
             || {
                 // goodbyes on the network
                 let mut pending: Vec<_> = mdns.stopping().into_iter().collect();
@@ -1577,17 +1577,25 @@ impl Device {
                 pending.extend(gpu.map(gpu::Gpu::stopping));
                 pending
             },
-            || {
-                if let Some(h) = hdmi {
-                    h.close();
-                }
-                disp.restore();
-            },
+            disp,
+            hdmi,
         );
-        // the panel's DRM file and the inputs' descriptors are closed by the kernel when the process ends, after the
-        // other parts are dropped
-        disp.keep_open();
+        // the inputs' descriptors are closed by the kernel when the process ends, after the other parts are dropped
         inp.keep_open();
+    }
+}
+
+/// The panel and the monitor at the end of oos-ui (`shutdown::close`).
+#[cfg(target_os = "linux")]
+impl shutdown::Display for drm::Display {
+    fn close(self) {
+        drm::Display::close(self)
+    }
+    fn restore(&mut self) {
+        drm::Display::restore(self)
+    }
+    fn keep_open(self) {
+        drm::Display::keep_open(self)
     }
 }
 

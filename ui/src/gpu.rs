@@ -814,6 +814,7 @@ mod imp {
         pub fn stopping(mut self) -> crate::shutdown::Pending {
             let _ = self.child.kill();
             self.reap = false;
+            // an error of `waitpid(WNOHANG)` on our own child is ECHILD: it is gone already
             let reaped = move || !matches!(self.child.try_wait(), Ok(None));
             crate::shutdown::Pending::new("gpu-helper", reaped).display()
         }

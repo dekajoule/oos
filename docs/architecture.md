@@ -247,9 +247,9 @@ Threads:
 | ntp | SNTP exchange and clock step when Time from NTP is on (`ui/system/src/sntp.rs`, the page in `ui/src/ui/time.rs`; `network.md`) |
 
 A thread of `Worker` or `Service` (`ui/src/ui/worker.rs`, `ui/src/ui/service.rs`), the measurement thread, the live
-picture's encoder and the Bode generator hold a `shutdown::Running` while they run: the end of oos-ui asks them to
-stop and waits for them within its deadline, and names the ones it leaves running ([closing
-oos-ui](boot.md#closing-oos-ui)). A new long-lived thread does the same.
+picture's encoder, the Bode generator, the USB gadget's job and the held save of the control FIFO hold a
+`shutdown::Running` while they run: the end of oos-ui asks them to stop and waits for them within its deadline, and
+names the ones it leaves running ([closing oos-ui](boot.md#closing-oos-ui)). A new long-lived thread does the same.
 
 The device loop also polls the process memory (RSS) policy in `ui/system/src/memory.rs` before acquisition. High RSS
 requests STOP; only continued growth above the hard limit during STOP can cause a clean exit. A durable RUN latch

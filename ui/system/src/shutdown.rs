@@ -136,15 +136,27 @@ pub struct Report {
     pub released: bool,
 }
 
+/// A display whose scan-out buffers the GPU helper may draw into (`drm::Display`).
+pub trait Display {
+    /// The output turned off and freed (the monitor).
+    fn close(self);
+    /// The mode from before oos-ui set again, its buffers freed (the panel).
+    fn restore(&mut self);
+    /// Its DRM file left open until the process ends.
+    fn keep_open(self);
+}
+
 /// The close of oos-ui once its loop has ended: `flush` the setup (it is given the time to end by), `ask` every worker
-/// to stop (what it returns is waited for until `bounds.join`), then `release` the display, unless a worker that may
-/// use its buffers is still running: then the process exit releases it. Each step waits only until its part of the
-/// one deadline, so a slow one leaves the time of the others.
-pub fn close(
+/// to stop (what it returns is waited for until `bounds.join`), then the displays: the `monitor` closed and the
+/// `panel` restored, unless a worker that may use their buffers is still running; then both are left as they are to
+/// the process exit. Each step waits only until its part of the one deadline, so a slow one leaves the time of the
+/// others. The panel's DRM file stays open until the process ends in either case.
+pub fn close<D: Display>(
     bounds: &Bounds,
     flush: impl FnOnce(Instant),
     ask: impl FnOnce() -> Vec<Pending>,
-    release: impl FnOnce(),
+    mut panel: D,
+    mut monitor: Option<D>,
 ) -> Report {
     let start = Instant::now();
     flush(start + bounds.flush);
@@ -152,10 +164,17 @@ pub fn close(
     let names: Vec<String> = left.iter().map(|p| p.name.clone()).collect();
     let released = !left.iter().any(|p| p.display);
     if released {
-        release();
+        if let Some(m) = monitor.take() {
+            m.close();
+        }
+        panel.restore();
     } else {
-        eprintln!("oos-ui: shutdown: the display is left to the process exit, its buffers may still be in use");
+        eprintln!("oos-ui: shutdown: the displays are left to the process exit, their buffers may still be in use");
     }
+    if let Some(m) = monitor {
+        m.keep_open();
+    }
+    panel.keep_open();
     // dropped only now: a thread left running is detached, and keeps what it owns
     drop(left);
     let took = start.elapsed();
@@ -170,7 +189,47 @@ pub fn close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::mpsc;
+
+    /// A display that writes what is done with it into `log`; one dropped without `close` or `keep_open` says so.
+    struct Fake(&'static str, Rc<RefCell<Vec<String>>>);
+
+    impl Fake {
+        fn pair() -> (Fake, Option<Fake>, Rc<RefCell<Vec<String>>>) {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            (Fake("panel", log.clone()), Some(Fake("monitor", log.clone())), log)
+        }
+        fn say(&self, what: &str) {
+            self.1.borrow_mut().push(format!("{} {}", self.0, what));
+        }
+    }
+
+    impl Display for Fake {
+        fn close(self) {
+            self.say("closed");
+            std::mem::forget(self);
+        }
+        fn restore(&mut self) {
+            self.say("restored");
+        }
+        fn keep_open(self) {
+            self.say("kept open");
+            std::mem::forget(self);
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.say("dropped, its DRM file closed");
+        }
+    }
+
+    /// A panel nobody looks at, for the tests about the workers.
+    fn panel() -> Fake {
+        Fake("panel", Rc::default())
+    }
 
     /// Longer than any bound here: a wait that is not bounded shows as a close that takes this long.
     const STUBBORN: Duration = Duration::from_secs(20);
@@ -205,7 +264,8 @@ mod tests {
                 drop(quit);
                 registry.pending()
             },
-            || {},
+            panel(),
+            None,
         );
         assert_eq!(report.left, ["stubborn"]);
         assert!(report.took >= SHORT.join, "it waited until the deadline: {:?}", report.took);
@@ -218,6 +278,7 @@ mod tests {
         let registry = Registry::new();
         let _release = stubborn(&registry, "stubborn", Arc::new(vec![42]));
         let (start, mut flushed) = (Instant::now(), None);
+        let (panel, monitor, log) = Fake::pair();
         let report = close(
             &SHORT,
             |until| {
@@ -231,8 +292,11 @@ mod tests {
                 p.push(Pending::new("gpu-helper", move || start.elapsed() > STUBBORN).display());
                 p
             },
-            || panic!("the display is released under a running helper"),
+            panel,
+            monitor,
         );
+        // neither is released under a running helper: both DRM files stay open until the process exit
+        assert_eq!(*log.borrow(), ["monitor kept open", "panel kept open"]);
         assert!(flushed.unwrap() >= SHORT.flush);
         assert_eq!(report.left, ["stubborn", "gpu-helper"]);
         assert!(!report.released);
@@ -246,7 +310,7 @@ mod tests {
         let buffer = Arc::new(vec![42u8; 1 << 16]);
         let weak = Arc::downgrade(&buffer);
         let release = stubborn(&registry, "measure", buffer);
-        let report = close(&SHORT, |_| {}, || registry.pending(), || {});
+        let report = close(&SHORT, |_| {}, || registry.pending(), panel(), None);
         assert_eq!(report.left, ["measure"]);
         assert!(weak.upgrade().is_some(), "the worker left running keeps its buffer");
         release.send(()).unwrap();
@@ -267,7 +331,7 @@ mod tests {
         });
         let ended = registry.running("ended");
         drop(ended);
-        let mut released = false;
+        let (panel, monitor, log) = Fake::pair();
         let report = close(
             &SHORT,
             |_| {},
@@ -277,9 +341,11 @@ mod tests {
                 p.push(Pending::thread("mdns", handle));
                 p
             },
-            || released = true,
+            panel,
+            monitor,
         );
-        assert!(report.left.is_empty() && report.released && released);
+        assert!(report.left.is_empty() && report.released);
+        assert_eq!(*log.borrow(), ["monitor closed", "panel restored", "panel kept open"]);
     }
 
     #[test]
