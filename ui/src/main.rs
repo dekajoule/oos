@@ -60,8 +60,8 @@ use oos_remote::{announce, hislip, http, vxi11};
 // the model and the settings table (ADR 0064): their paths in this crate stay `crate::model` and the like
 use oos_model::{decode, logic, math, model, settings, words, zone};
 use oos_system::{
-    base64, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, shutdown, sntp, ssh,
-    sysconf, system, usbtmc,
+    base64, bootcard, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, shutdown,
+    sntp, ssh, sysconf, system, usbtmc,
 };
 
 use gfx::Canvas;
@@ -1100,15 +1100,12 @@ impl Device {
     fn frame_due(&mut self) -> bool {
         let now = std::time::Instant::now();
         if !self.flip_clock() {
-            pacing::set_period(None);
-            return pacing::timer_due(now, self.last);
+            return pacing::look(pacing::steps(), None, now, self.last, false);
         }
         self.disp.read_events(0);
         if let Some(seq) = self.disp.take_vblank() {
             self.pacer.vblank(seq, now);
         }
-        // the panel's period while its vblanks come, the timer's while the pacer has fallen back to it
-        pacing::set_period((!self.pacer.on_timer(now)).then(|| self.disp.refresh_hz()));
         self.disp.ask_vblank(self.pacer.next(), now);
         let fallbacks = self.pacer.fallbacks;
         // only the panel's flip holds a step: the GPU helper's last frame is waited for inside the step, after this
@@ -1116,7 +1113,9 @@ impl Device {
         // 10 us/div (19 ms) and its frame on the GPU (10 to 16 ms) no longer fitted into three vblanks (30.8 ms) and
         // the screen fell to 23 pictures a second (unit 2026-11-25)
         let busy = self.disp.flip_pending();
-        let due = self.pacer.due(now, self.last, busy);
+        // the step clock: the panel's period while its vblanks come, the timer's while the pacer has fallen back to it
+        let hz = self.disp.refresh_hz();
+        let due = pacing::look(pacing::steps(), Some((&mut self.pacer, hz)), now, self.last, busy);
         if self.pacer.fallbacks != fallbacks && self.pacer.fallbacks.is_power_of_two() {
             eprintln!("oos-ui: no vblank event for 50 ms: the frames on the timer ({} times)", self.pacer.fallbacks);
         }
@@ -1197,6 +1196,9 @@ impl Device {
             let was = self.remote_now.unwrap_or([true, true, true, want[3], want[4], want[5], want[6]]);
             if want[0] != was[0] {
                 self.web.set_open(want[0].then_some(self.web_port));
+                if !want[0] {
+                    self.live.web_closed();
+                }
             }
             if want[1] != was[1] {
                 self.scpi.set_open(want[1].then_some(self.scpi_port));
@@ -1269,6 +1271,7 @@ impl Device {
         use std::time::Instant;
         let dt = self.last.elapsed().as_secs_f64().min(0.2);
         self.last = Instant::now();
+        pacing::begin(pacing::steps(), self.flip_clock().then(|| (&self.pacer, self.disp.refresh_hz())), self.last);
         let t0 = Instant::now();
         // the stage clocks with their tails (`:SYSTem:PIPeline:STAGes?`, ADR 0088)
         let mut mark = stages::Mark::now();

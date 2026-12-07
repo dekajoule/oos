@@ -31,19 +31,22 @@ struct Grants {
     fed: Mutex<Vec<u32>>,
     /// readers that draw each batch while the next one is read: a batch fed is charged until the next comes
     lag: AtomicBool,
+    /// the board's source plan of each admission, armed ahead or not
+    sources: Mutex<Vec<(bool, Option<pipe::Source>)>>,
 }
 
 impl pipe::Workers for Grants {
     fn accepting(&self) -> bool {
         true
     }
-    fn admit(&self, cap: u32, _: u32, _: usize, ahead: bool) -> Option<(u32, pipe::Reservation)> {
-        self.caps.lock().unwrap().push(cap);
-        let n = self.grant.load(Relaxed).min(cap);
+    fn admit(&self, ask: pipe::Ask) -> Option<(u32, pipe::Reservation)> {
+        self.caps.lock().unwrap().push(ask.cap);
+        self.sources.lock().unwrap().push((ask.ahead, ask.source));
+        let n = self.grant.load(Relaxed).min(ask.cap);
         if !self.fund.load(Relaxed) {
             return Some((n, Default::default()));
         }
-        let r = if ahead { Some(self.ledger.pending(n)) } else { self.ledger.reserve(n) };
+        let r = if ask.ahead { Some(self.ledger.pending(n)) } else { self.ledger.reserve(n) };
         r.map(|r| (n, pipe::Reservation::new(Box::new(r))))
     }
     fn blocked(&self) {
@@ -474,4 +477,39 @@ fn an_unfunded_pass_keeps_the_last_batch_for_the_stop_replay() {
     r.l.pass();
     let g = lock(&r.l.out);
     assert!(g.frame.reread && g.queue.iter().any(|f| f.reread), "STOP kept the compressed pairs");
+}
+
+// Break it catches (review of #921): the board's source plan taking a record as long as the screen (a fixed depth holds
+// far more: 1 M points at 1 us/div are some 80 screens), a fill planned after records as long as the fill cut, or a
+// source time for the records planned instead of the ones granted (500 planned at 5 us/div are 25 ms with the fill,
+// a grant of five a few records).
+#[test]
+fn the_source_plan_follows_the_record_and_the_grant() {
+    let prep = |tdiv: f64, depth| oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(tdiv), depth, 0);
+    let (deep, slow, auto) = (prep(1e-6, 1_000_000), prep(5e-3, 0), prep(5e-6, 0));
+    let ns = plan::record_ns(&deep);
+    assert_eq!(ns, (deep.memsel as f64 * 1e9 / deep.rate as f64) as u64);
+    assert!(ns >= 50 * 10_000, "1 M points at 1 us/div: {} ns, not the screen's 10 us", ns);
+    assert_eq!(plan::source(&deep), pipe::Source { record_ns: ns, fill_ns: 25_000_000 });
+    let long = plan::source(&slow);
+    assert!(long.record_ns >= 25_000_000 && long.fill_ns == 0 && long.ns(10) == long.record_ns, "{:?}", long);
+    let short = plan::source(&auto);
+    assert_eq!(short.fill_ns, 25_000_000);
+    assert!(short.ns(500) >= 25_000_000 && short.ns(5) == 5 * short.record_ns, "{:?}", short);
+}
+
+// Break it catches: an admission without the board's source plan where the board knows the record (armed ahead, or
+// fresh after a batch of the same settings), or one with the plan of another record.
+#[test]
+fn every_admission_brings_the_plan_of_its_record() {
+    let mut r = Run::new(5);
+    r.pass(5, 5);
+    lock(&r.l.out).hold = true;
+    r.l.pass();
+    lock(&r.l.out).hold = false;
+    r.pass(5, 5);
+    let p = r.l.config.current.as_ref().map(|(_, p)| *p).expect("configured");
+    let sources = r.workers.sources.lock().unwrap().clone();
+    let known = Some(plan::source(&p));
+    assert_eq!(sources, [(false, None), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
 }

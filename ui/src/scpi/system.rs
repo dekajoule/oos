@@ -1,9 +1,9 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `:SYSTem`: the error queue (`ERRor?`), `STATe?`, `GRAPhics`, `PIPeline` (kept for scripts: Batch is the only draw
-//! path), `PIPeline:STAGes?` (the stage clocks), `PIPeline:COUNt?` (the frame counters) and `PIPeline:PICTures?` (the
-//! pictures of the steps), `AOUTput`, `LOG`, `SET` and `GET`, and the fork's
+//! `:SYSTem`: the error queue (`ERRor?`), `STATe?`, `CARD?` (the boot card's bus timing), `GRAPhics`, `PIPeline` (kept
+//! for scripts: Batch is the only draw path), `PIPeline:STAGes?` (the stage clocks), `PIPeline:COUNt?` (the frame
+//! counters) and `PIPeline:PICTures?` (the pictures of the steps), `AOUTput`, `LOG`, `SET` and `GET`, and the fork's
 //! `:SYSTem:DEBug:...` nodes with the raw state of the FPGA units and the error budget of the ADC cores. A new command
 //! goes into `system_cmd` here (a debug node into `system_debug_cmd`), with its line in docs/scpi.md and its query in
 //! ui/tests/scpi.txt (AGENTS.md).
@@ -72,6 +72,10 @@ impl Scpi {
             }
             if kw(nodes[1], "STATe") && query {
                 return t(crate::cmd::stat_text(ui).trim());
+            }
+            // the boot card's bus timing, its clock and the device tree's maximum (docs/boot.md), OOS's own
+            if kw(nodes[1], "CARD") && query {
+                return t(&crate::bootcard::report().answer());
             }
             // the draw path of earlier versions (ADR 0059): Batch is the only one. A released command, kept so a
             // script that sets or asks it goes on: the query answers BATC, BATCh is taken and changes nothing, the

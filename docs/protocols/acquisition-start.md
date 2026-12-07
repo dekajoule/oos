@@ -366,6 +366,14 @@ armed ahead stays armed for the next pass; the opportunity is counted as blocked
 one a STOP reads again. The successor itself is not declined: with no backlog in its grant, the workers admit at
 least the minimum of five. New settings or a STOP end the wait at once, as before.
 
+With each admission OOS also gives the workers the plan of the batch's source: how long one record lasts, all its
+points at its sample rate (a fixed depth can last far longer than the screen), and how long the fill may go on after
+the first record (25 ms, `FILL_MS`; none when one record lasts that long, as for the fill wait itself). A fresh arm
+takes the plan of the batch read last under the same settings; before one is read there is none. The workers apply it
+to the frames they grant, not the ones planned, and freeze the screen step the batch is meant for from it; the frame
+count is not changed by it. This is a plan, not a measurement: the arm, the read and a slower trigger come on top. Not
+yet verified on hardware.
+
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the
 read-out range, no write while a batch is unfunded, a prearm on every pass while the workers draw the batch before,

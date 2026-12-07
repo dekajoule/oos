@@ -48,7 +48,7 @@ All of them end in the same SCPI interpreter, so a command behaves the same whic
 
 **Who may connect:** the key `net.allow` in `/oos/system.conf` (address prefixes such as `192.168.1.0/24`) lets SCPI, VXI-11 and HiSLIP accept only those computers; others are disconnected. Without a list the scope's firewall lets in this network only (the networks the scope is on and link-local; [[Remote Control]] has how to open it wider). Loopback always works. Details: [docs/network.md, section 6](https://github.com/dekajoule/oos/blob/main/docs/network.md#6-firewall-remote-access-and-the-mac-address).
 
-**Limits:** 8 raw-socket clients and 8 VXI-11 connections (16 links) at once; a line can be up to 4 MiB.
+**Limits:** 8 connections at once each for the raw socket, VXI-11 and HiSLIP, at most 6 of them from one computer (VXI-11: 16 links, 12 for one computer; a HiSLIP session takes two connections, so 4 sessions, 3 from one computer); a line can be up to 4 MiB. From 0.2.4 the scope holds at most about 145 MiB of answers for all clients together: while other scripts have long answers they have not read yet, a long answer of yours waits until they have read (your client sees a slower reply, or over VXI-11 a read that finds nothing yet); a short answer such as `*IDN?` still comes at once. A message with several long answers (the waveforms of two channels in one line) that finds no room for the next one for 2 s beside the earlier ones gives up with error -363: send such queries one per message. Details: [docs/network.md, section 4](https://github.com/dekajoule/oos/blob/main/docs/network.md#4-remote-services).
 
 **Speed:** a script that keeps a connection open costs the scope no frames (from 0.1.6).
 
@@ -427,6 +427,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 | `:SYSTem:PIPeline:COUNt?` | frames acquired, drawn and left out, and why each left-out frame was left out, then the frames still on their way to the picture and the acquisitions lost to a failed read, whose number of frames is unknown (experimental); roll and scan pictures and hardware segments count as acquired, a frame STOP reads again counts neither as acquired nor as drawn |
 | `:SYSTem:PIPeline:PICTures?` | how many of the screen's steps showed a new picture, kept the last one because a batch was still being drawn, kept it because nothing new came, showed no waveform, or were steps of a recording session; and the time from handing a batch to the drawing workers until it is merged into the picture (not its acquisition, rendering or putting it on the panel): median and 99th percentile (experimental) |
 | `:SYSTem:GET? <key>`, `:SYSTem:SET <key> = <value>` | any setting by its setup key, also those without a command of their own (keys in [lib.rs of oos-store](https://github.com/dekajoule/oos/blob/main/ui/store/src/lib.rs)) |
+| `:SYSTem:CARD?` | the SD card's bus timing (such as `HS` or `SDR104`), its clock in Hz, the fastest timing the scope's device tree allows, and where it was read; the same as the lines Card bus and Card bus max in System info |
 | `:SYSTem:GRAPhics[?] CPU\|GPU` | System > Graphics |
 | `:SYSTem:AOUTput[?] TOUT\|PFAil\|OFF` | the rear AUX OUT: trigger out, pass/fail (where the mask or zone unit is there), or low |
 | `:SYSTem:LOG ON\|OFF` | measurement logger |

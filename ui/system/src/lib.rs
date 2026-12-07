@@ -8,6 +8,7 @@
 //! were.
 
 pub mod base64;
+pub mod bootcard;
 pub mod clock;
 pub mod clockfloor;
 pub mod ethlink;
@@ -23,6 +24,7 @@ pub mod netacl;
 pub mod placement;
 pub mod rdnss;
 pub mod remote;
+pub mod replies;
 pub mod shutdown;
 pub mod sntp;
 pub mod ssh;
