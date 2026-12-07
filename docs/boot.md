@@ -184,12 +184,14 @@ asks (`ui/system/src/bootcard.rs`, parsed by `hal/src/bootcard.rs`); the start d
   `actual clock:` the clock the host driver set, where it reports one (the one shown when it is there), and `timing
   spec:` a number with a name, `2 (sd high-speed)`. The numbers: 0 default speed (`DS`), 2 high speed (`HS`), 3 SDR12, 4
   SDR25, 5 SDR50, 6 SDR104, 7 DDR50; 1 and 8 to 12 are eMMC timings and SD Express, which an SD card on this host does
-  not take, and count as unknown. Assumed: read from the source of the kernel OOS builds (6.12.115,
+  not take, and count as unknown. A readable `ios` is the state now: a number it does not name is unknown, and the
+  kernel log is not asked. Assumed: read from the source of the kernel OOS builds (6.12.115,
   `drivers/mmc/core/debugfs.c`, `include/linux/mmc/host.h`).
-- **When `ios` cannot be read** (debugfs not mounted, the usual case now): the kernel log's last line of a new card on
-  the host, `mmc0: new high speed SDHC card at address 0001` or `mmc0: new ultra high speed SDR104 SDHC card at address
-  0001` (`DS` when no speed is named), read once with `dmesg`; it has no clock, and after a long run the line may have
-  left the log (assumed from the same source, `drivers/mmc/core/bus.c`).
+- **When `ios` cannot be read** (debugfs not mounted, the usual case now): the kernel log's last line of a card on the
+  host, `mmc0: new high speed SDHC card at address 0001` or `mmc0: new ultra high speed SDR104 SDHC card at address
+  0001` (`DS` when no speed is named); when the last one is `mmc0: card 0001 removed`, the timing is unknown. Read once
+  per run with `dmesg`, so a card removed or added later is not seen; it has no clock, and after a long run the line
+  may have left the log (assumed from the same source, `drivers/mmc/core/bus.c`).
 - **The device tree's maximum**: the properties of the host's node (`/sys/class/mmc_host/mmc0/device/of_node`), the
   first of `sd-uhs-sdr104`, `sd-uhs-sdr50`, `sd-uhs-ddr50`, `sd-uhs-sdr25`, `sd-uhs-sdr12`, `cap-sd-highspeed`, else
   `DS`. `rk3399-rigol-dho900.dts` has `cap-sd-highspeed` (`HS`), the UHS variant `sd-uhs-sdr104` (`SDR104`).

@@ -18,12 +18,12 @@ const DEBUGFS: &str = "/sys/kernel/debug";
 /// there): nothing is mounted. Otherwise the kernel log answers, read at most once per run of the program.
 pub fn report() -> Report {
     static LOG: OnceLock<Option<String>> = OnceLock::new();
-    // only the lines of new cards are kept, not the whole log
+    // only the lines of cards added and removed are kept, not the whole log
     let log = || {
         LOG.get_or_init(|| {
             let out = Command::new("dmesg").stderr(Stdio::null()).output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout);
-            Some(text.lines().filter(|l| l.contains(" card at address ")).collect::<Vec<_>>().join("\n"))
+            Some(text.lines().filter(|l| bootcard::log_card_line(l)).collect::<Vec<_>>().join("\n"))
         })
         .clone()
     };
@@ -46,11 +46,11 @@ fn read(hosts: &Path, debugfs: &Path, controller: &str, log: impl FnOnce() -> Op
     let Some((name, entry)) = host(hosts, controller) else { return Report::UNKNOWN };
     let node = entry.join("device/of_node");
     let max = node.is_dir().then(|| bootcard::dt_max(|p| node.join(p).exists()));
-    // without a mounted debugfs the file is not there and the read fails: the kernel log answers
-    let ios = std::fs::read_to_string(debugfs.join(&name).join("ios")).ok();
-    if let Some(timing) = ios.as_deref().and_then(bootcard::ios_timing) {
-        let clock = ios.as_deref().and_then(bootcard::ios_clock);
-        return Report { timing: Some(timing), clock, max, source: Source::Ios };
+    // `ios` is the state now: once it can be read, a timing it does not name is unknown, not the log's older card.
+    // Without a mounted debugfs the file is not there and the read fails: the kernel log answers
+    if let Ok(ios) = std::fs::read_to_string(debugfs.join(&name).join("ios")) {
+        let (timing, clock) = (bootcard::ios_timing(&ios), bootcard::ios_clock(&ios));
+        return Report { timing, clock, max, source: Source::Ios };
     }
     match log().and_then(|l| bootcard::log_timing(&l, &name)) {
         Some(t) => Report { timing: Some(t), clock: None, max, source: Source::Log },
@@ -62,8 +62,8 @@ fn read(hosts: &Path, debugfs: &Path, controller: &str, log: impl FnOnce() -> Op
 mod tests {
     use super::*;
 
-    // Break it catches: the eMMC host taken for the card's, the log read although `ios` could be read, the log not
-    // asked when debugfs is not mounted (no `ios` file)
+    // Break it catches: the eMMC host taken for the card's, the log read although `ios` could be read (also when it
+    // names no timing), the log not asked when debugfs is not mounted (no `ios` file)
     #[test]
     fn the_card_host_is_found_and_read() {
         let root = crate::testkit::Scratch::new("bootcard");
@@ -81,6 +81,9 @@ mod tests {
         std::fs::write(debugfs.join("mmc0/ios"), "clock:\t\t50000000 Hz\ntiming spec:\t2 (sd high-speed)\n").unwrap();
         let r = read(&hosts, &debugfs, "fe320000", || panic!("log read"));
         assert_eq!(r.answer(), "HS,50000000,HS,IOS");
+        // a timing `ios` does not name is unknown, the log is not asked
+        std::fs::write(debugfs.join("mmc0/ios"), "clock:\t\t50000000 Hz\ntiming spec:\t13 (new)\n").unwrap();
+        assert_eq!(read(&hosts, &debugfs, "fe320000", || panic!("log read")).answer(), "UNKN,50000000,HS,IOS");
         // debugfs not mounted: its mount point is empty
         std::fs::remove_dir_all(&debugfs).unwrap();
         std::fs::create_dir_all(&debugfs).unwrap();

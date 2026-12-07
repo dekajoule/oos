@@ -75,13 +75,23 @@ pub fn ios_clock(ios: &str) -> Option<u64> {
     hz("actual clock").or_else(|| hz("clock"))
 }
 
+/// Whether a kernel log line is one `log_timing` reads: a new card, or a card removed.
+pub fn log_card_line(line: &str) -> bool {
+    line.contains(" card at address ") || line.trim_end().ends_with(" removed")
+}
+
 /// The timing of the last card the kernel log reports on `host` (`mmc0: new ultra high speed SDR104 SDHC card at
-/// address 0001`); the log has no clock. None when it reports none, or an MMC or SDIO card.
+/// address 0001`); the log has no clock. None when it reports none, an MMC or SDIO card, or when its last card event
+/// on the host is a removal (`mmc0: card 0001 removed`).
 pub fn log_timing(log: &str, host: &str) -> Option<Timing> {
+    let prefix = format!("{}: ", host);
     let speed = log.lines().rev().find_map(|l| {
-        let (_, rest) = l.split_once(&format!("{}: new ", host))?;
-        rest.split_once(" card at address ").map(|(speed, _)| speed)
-    })?;
+        let (_, rest) = l.split_once(&prefix)?;
+        if rest.starts_with("card ") && rest.trim_end().ends_with(" removed") {
+            return Some(None);
+        }
+        rest.strip_prefix("new ")?.split_once(" card at address ").map(|(speed, _)| Some(speed))
+    })??;
     let words: Vec<&str> = speed.split_whitespace().collect();
     let (kind, speed) = words.split_last()?;
     if !kind.starts_with("SD") || kind.starts_with("SDIO") {
@@ -188,6 +198,17 @@ mod tests {
         assert_eq!(log_timing(log, "mmc1"), None);
         assert_eq!(log_timing("mmc0: new SD card at address 0002", "mmc0"), Some(Timing::Ds));
         assert_eq!(log_timing(log, "mmc2"), None);
+        // a removal ends what the log knows; a card added after it counts again
+        let removed =
+            format!("{}\n[   12.0] mmc0: card 59b4 removed\n[   12.1] mmc1: card 0001 removed", log.trim_end());
+        assert_eq!(log_timing(&removed, "mmc0"), None);
+        assert_eq!(
+            log_timing(&format!("{removed}\nmmc0: new high speed SDHC card at address 0002"), "mmc0"),
+            Some(Timing::Hs)
+        );
+        assert!(
+            removed.lines().all(log_card_line) && !log_card_line("mmc0: error -110 during resume (card was removed?)")
+        );
     }
 
     #[test]
