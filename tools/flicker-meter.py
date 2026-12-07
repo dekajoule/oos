@@ -53,9 +53,19 @@ RUN_STATE = re.compile(r"\brun (\w+) status (\w+)")
 CH_COLOURS = ((0xf0, 0xe4, 0x42), (0x2e, 0xc4, 0xa0), (0xe0, 0x8c, 0xc0), (0x56, 0xb4, 0xe9))
 TOLERANCE = 0.2
 DARK = 16
-# the graticule of the default layout (top bar 40 px, bottom bar 74 px, no measurement rows, menu or side strip), as
-# ui/src/ui/plot_layout.rs places it on the 1024 x 600 panel: x, y, width, height; assumed, not checked on a unit
-AREA = (0, 40, 1024, 480)
+# the plot of the default layout (no measurement rows, menu, side strip or logic analyser), as ui/src/ui/plot_layout.rs
+# places it on the panel: between the top bar and the bottom bar less 2 px, in whole eighths (8 divisions); and the
+# marker strips at its edges, which hold a channel's colour while the channel is on: the ground markers at the left
+# reach to x + GROUND_TIP, the trigger level marker sits in the last MARK_W px at the right with its value text to the
+# left of it. tools/tests/test_flicker_meter.py reads these numbers from ui/src and fails when one differs.
+PANEL_W, PANEL_H = 1024, 600  # ui/src/layout.rs
+TOP_H, BOTTOM_H = 40, 74  # METRICS of ui/src/layout.rs
+MARK_W = 26  # ui/src/ui.rs
+GROUND_TIP = 24  # the ground marker's triangle ends at a.x + 24 (draw_markers, ui/src/ui/render_marks.rs)
+PLOT_H = (PANEL_H - BOTTOM_H - 2 - TOP_H) // 8 * 8
+LEFT_STRIP, RIGHT_STRIP = GROUND_TIP + 1, MARK_W + 24
+# x, y, width, height of the screenshot the trace is counted in; assumed from the code, not checked on a unit
+AREA = (LEFT_STRIP, TOP_H, PANEL_W - LEFT_STRIP - RIGHT_STRIP, PLOT_H)
 ONE = bytes([0] + [1] * 255)  # bytes.translate: a pixel's value to 0 or 1
 SHOT_JITTER = 0.04  # a random delay up to this before each screenshot: shots a second apart never lock to the steps
 # the figures of a run, as the summary line and --compare show them: (key, label, format)
@@ -130,10 +140,9 @@ def bmp_pixels(bmp, area):
         yield zip(p[0::n], p[1::n], p[2::n])
 
 
-def trace_values(bmp, area=AREA, channels=(1,), exclude=None):
+def trace_values(bmp, area=AREA, channels=(1,)):
     """The trace in a screenshot: one byte a pixel of `area`, its brightness max(r, g, b) where its colour is that of
-    one of `channels` (CH_COLOURS, TOLERANCE), else 0; a pixel lit in `exclude` (the values of a shot taken with the
-    channels off) is 0 too."""
+    one of `channels` (CH_COLOURS, TOLERANCE), else 0."""
     refs = [tuple(c / max(col) for c in col) for col in (CH_COLOURS[c - 1] for c in channels)]
     out = bytearray()
     for row in bmp_pixels(bmp, area):
@@ -144,8 +153,6 @@ def trace_values(bmp, area=AREA, channels=(1,), exclude=None):
                 out.append(v)
             else:
                 out.append(0)
-    if exclude is not None:
-        out = bytearray(0 if e else v for v, e in zip(out, exclude))
     return bytes(out)
 
 
@@ -153,8 +160,8 @@ class Shots:
     """The screenshots of a run, each reduced at once to its trace pixels and their light (the sum of their
     brightness); of the one before only its pixels are kept, for the share that changed."""
 
-    def __init__(self, area=AREA, channels=(1,), exclude=None):
-        self.area, self.channels, self.exclude = area, channels, exclude
+    def __init__(self, area=AREA, channels=(1,)):
+        self.area, self.channels = area, channels
         self.px, self.light, self.diffs, self.ms, self.errors = [], [], [], [], []
         self.mask = None
 
@@ -162,7 +169,7 @@ class Shots:
         """A screenshot and the time its query took; a picture that cannot be read is named and left out."""
         self.ms.append(seconds * 1e3)
         try:
-            v = trace_values(bmp, self.area, self.channels, self.exclude)
+            v = trace_values(bmp, self.area, self.channels)
         except ValueError as e:
             self.errors.append(str(e))
             return
@@ -264,16 +271,15 @@ class Meter:
         return f
 
 
-def run(link, seconds=60.0, poll=0.01, shots=0.0, area=AREA, baseline=None, clock=None, sleep=None, rng=None):
-    """One run on the view the screen shows; the result as a dict, for the JSON file. `baseline`: a screenshot of the
-    same view with the channels off, whose lit pixels never count as trace. A lost link or counters that went back end
-    it early: the part measured, invalid, with `failure`."""
+def run(link, seconds=60.0, poll=0.01, shots=0.0, area=AREA, clock=None, sleep=None, rng=None):
+    """One run on the view the screen shows; the result as a dict, for the JSON file. A lost link or counters that went
+    back end it early: the part measured, invalid, with `failure`."""
     clock, sleep, rng = clock or time.monotonic, sleep or time.sleep, rng or random.Random()
     build = bench.build_of(link)
     queries = view_queries(build["model"])
     view = {q: query(link, q) for q in queries}
     channels = [c for c in range(1, 5) if view.get(f":CHAN{c}:DISP?", "0").strip() in ("1", "ON")]
-    shot = Shots(area, channels, baseline and trace_values(baseline, area, channels))
+    shot = Shots(area, channels)
     t0 = clock()
     meter = Meter(t0, parse_pictures(query(link, PICTURES)))
     first = RUN_STATE.search(query(link, STATE))
@@ -314,7 +320,7 @@ def run(link, seconds=60.0, poll=0.01, shots=0.0, area=AREA, baseline=None, cloc
     figures = {k: None if isinstance(v, float) and math.isnan(v) else v for k, v in figures.items()}
     result = {"tool": "flicker-meter", "model": build["model"], "version": build["version"], "view": view,
               "run": runs[0][1], "status": first[2] if first else "?", "seconds": seconds, "poll": poll,
-              "shots": shots, "area": list(area), "baseline_shot": baseline is not None, "channels": channels,
+              "shots": shots, "area": list(area), "channels": channels,
               "shots_used": len(shot.px), "valid": not changed and not failure, "figures": figures,
               "per_second": meter.seconds,
               "states": [{k: None if math.isnan(s[k]) else s[k] for k in ("fps", "step", "render", "present", "panel")}
@@ -361,7 +367,7 @@ def compare(a, b):
     """The figures of the runs `a` and of the runs `b` side by side: the median of each side, its lowest and highest
     with more than one run, and b / a of the medians; and why they may not be comparable."""
     warn = [f"{x.get('label', 'run')}: invalid" for x in a + b if not x["valid"]]
-    for k in ("model", "view", "poll", "shots", "area", "baseline_shot", "run"):
+    for k in ("model", "view", "poll", "shots", "area", "run"):
         values = [json.dumps(x.get(k), sort_keys=True) for x in a + b]
         if len(set(values)) > 1:
             warn.append(f"{k} differs: " + " / ".join(dict.fromkeys(values)))
@@ -397,9 +403,8 @@ def main(argv=None):
     ap.add_argument("--seconds", type=float, default=60.0)
     ap.add_argument("--poll", type=float, default=0.01, help="seconds between two PICTures queries")
     ap.add_argument("--shots", type=float, default=0.0, help="seconds between two screenshots, 0: none")
-    ap.add_argument("--area", type=area_arg, default=AREA, help="the screenshot's graticule: x,y,width,height")
-    ap.add_argument("--baseline-shot", metavar="BMP", help="a screenshot of the view with the channels off, taken by "
-                    "hand: what is lit there never counts as trace")
+    ap.add_argument("--area", type=area_arg, default=AREA,
+                    help="where the trace is counted: x,y,width,height (default: the plot without its marker strips)")
     ap.add_argument("--label", default="run")
     ap.add_argument("--out")
     ap.add_argument("--compare", nargs="+", metavar="A", help="runs of side A (two files without --against: A B)")
@@ -428,8 +433,7 @@ def main(argv=None):
         print(f"flicker-meter: {e}", file=sys.stderr)
         return FAILED
     try:
-        baseline = Path(o.baseline_shot).read_bytes() if o.baseline_shot else None
-        r = run(link, o.seconds, o.poll, o.shots, o.area, baseline)
+        r = run(link, o.seconds, o.poll, o.shots, o.area)
     except (LinkError, OSError, ValueError) as e:
         # before the measurement started: nothing to write
         print(f"flicker-meter: {type(e).__name__}: {e}", file=sys.stderr)

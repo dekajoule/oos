@@ -7,6 +7,7 @@ import importlib.util
 from io import StringIO
 import json
 import random
+import re
 from pathlib import Path
 import struct
 import tempfile
@@ -44,14 +45,12 @@ def bmp(rows):
         bytes(24) + data
 
 
-def picture(level=1.0, trace=range(2, 10), row=3, marker=False, noise=None):
-    """A 12 x 6 screen: a grid row, the badges, CH1's marker at the left edge when `marker`, and CH1's trace in `row`
+def picture(level=1.0, trace=range(2, 10), row=3, noise=None):
+    """A 12 x 6 screen: a grid row, the badges, and CH1's trace in `row`
     at `level` of its brightness, each pixel times 1 + noise[x] when `noise` is given."""
     rows = [[DARK] * 12 for _ in range(6)]
     rows[5] = [GRID] * 12
     rows[0][:3] = BADGES
-    if marker:
-        rows[3][0] = YELLOW
     for x in trace:
         k = level * (1 + (noise[x] if noise else 0))
         rows[row][x] = tuple(min(255, int(c * k)) for c in YELLOW)
@@ -62,8 +61,8 @@ def lit(values):
     return len(values) - values.count(0)
 
 
-def shots(pictures, exclude=None):
-    s = fm.Shots(SMALL, (1,), exclude)
+def shots(pictures):
+    s = fm.Shots(SMALL, (1,))
     for p in pictures:
         s.add(p, 0.2)
     return s.figures()
@@ -270,12 +269,39 @@ class FlickerMeterTest(unittest.TestCase):
         self.assertEqual(fm.trace_values(picture(), SMALL, ()), bytes(72), "no channel shown")
         self.assertEqual(lit(fm.trace_values(picture(), (0, 0, 12, 3), (1,))), 0, "outside the area")
 
-    def test_a_baseline_shot_leaves_the_marker_out(self):
-        marked = [picture(level, marker=True) for level in (1.0, 0.5)] * 3
-        self.assertEqual(lit(fm.trace_values(marked[0], SMALL, (1,))), 9, "CH1's marker has CH1's colour")
-        base = fm.trace_values(picture(trace=(), marker=True), SMALL, (1,))
-        self.assertEqual(lit(fm.trace_values(marked[0], SMALL, (1,), base)), 8)
-        self.assertGreater(shots(marked, base)["shot_light_cv"], shots(marked)["shot_light_cv"])
+    def test_the_area_follows_the_layout_of_the_ui(self):
+        def number(path, pattern):
+            m = re.search(pattern, (ROOT / path).read_text())
+            self.assertIsNotNone(m, f"{pattern} in {path}: the screenshot area needs it again")
+            return int(m[1])
+        self.assertEqual(fm.PANEL_W, number("ui/src/layout.rs", r"pub const PANEL_W: i32 = (\d+);"))
+        self.assertEqual(fm.PANEL_H, number("ui/src/layout.rs", r"pub const PANEL_H: i32 = (\d+);"))
+        self.assertEqual(fm.TOP_H, number("ui/src/layout.rs", r"METRICS: Metrics = Metrics \{ top_h: (\d+)"))
+        self.assertEqual(fm.BOTTOM_H, number("ui/src/layout.rs", r"METRICS: Metrics = Metrics \{.*bottom_h: (\d+)"))
+        self.assertEqual(fm.MARK_W, number("ui/src/ui.rs", r"const MARK_W: i32 = (\d+);"))
+        self.assertEqual(fm.GROUND_TIP, number("ui/src/ui/render_marks.rs", r"\(a\.x \+ (\d+), y\)"))
+        self.assertEqual(number("ui/src/ui/plot_layout.rs", r"self\.plot_bottom\(\) - (\d+) - self\.plot_top\(\)"), 2)
+        self.assertIn("/ 8 * 8", (ROOT / "ui/src/ui/plot_layout.rs").read_text())
+        self.assertEqual(fm.AREA, (25, 40, 949, 480))
+
+    def test_the_marker_strips_are_left_out(self):
+        w, h = fm.PANEL_W, fm.PANEL_H
+        px = bytearray(bytes((14, 12, 12)) * (w * h))  # b, g, r of the dark plot
+
+        def put(x, y, rgb):
+            px[(y * w + x) * 3: (y * w + x) * 3 + 3] = bytes(reversed(rgb))
+        for x in range(2, 25):  # CH1's ground marker: its colour, while CH1 is on
+            for y in range(192, 208):
+                put(x, y, YELLOW)
+        for x in range(w - fm.MARK_W + 2, w - fm.MARK_W + 24):  # the trigger level marker and its value
+            put(x, 300, YELLOW)
+        for x in range(100, 900):  # the trace
+            put(x, 250, YELLOW)
+        rows = b"".join(bytes(px[(y * w) * 3:(y * w + w) * 3]) for y in reversed(range(h)))
+        shot = b"BM" + struct.pack("<IHHI", 54 + len(rows), 0, 0, 54) + struct.pack("<IiiHH", 40, w, h, 1, 24) + \
+            bytes(24) + rows
+        self.assertEqual(lit(fm.trace_values(shot)), 800, "only the trace")
+        self.assertGreater(lit(fm.trace_values(shot, (0, fm.TOP_H, w, fm.PLOT_H))), 800, "the whole plot: the markers")
 
     def test_a_bad_screenshot_is_left_out_not_the_run(self):
         r, scope = run(seconds=6, shots=1, pictures=[picture(), b"not a picture", picture(0.5)])
