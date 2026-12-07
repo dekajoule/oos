@@ -293,12 +293,17 @@ fn rollback_checks_the_slot_first() {
 #[test]
 fn state_text_round_trip() {
     let s = State {
-        current: Some(Entry { build: "20261105-170000 kernel 6.12.115+".into(), sha256: [1; 32], len: 30689280 }),
-        previous: Some(Entry { build: "untracked-0123456789ab".into(), sha256: [2; 32], len: 1000 }),
+        current: Some(Entry {
+            build: "20261105-170000 kernel 6.12.115+".into(),
+            sha256: [1; 32],
+            len: 30689280,
+            release: Some("v0.3.0".into()),
+        }),
+        previous: Some(Entry { build: "untracked-0123456789ab".into(), sha256: [2; 32], len: 1000, release: None }),
         trial: Some(1),
         persist: true,
         kexec: Some("20261108-090000".into()),
-        staged: Some(Entry { build: "candidate".into(), sha256: [3; 32], len: 2048 }),
+        staged: Some(Entry { build: "candidate".into(), sha256: [3; 32], len: 2048, release: None }),
         slot_owned: true,
         kexec_payload: Some(50_000_000),
         event: "installed 20261105-170000".into(),

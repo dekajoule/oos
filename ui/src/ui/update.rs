@@ -64,6 +64,11 @@ fn again_step(busy: bool, persist: bool, now: f64, until: f64) -> Again {
     }
 }
 
+/// The provenance of the image in recovery, as the state keeps it (ADR 0106).
+fn release_line(e: &update::Entry) -> String {
+    e.release.as_ref().map_or("Not a checked release".into(), |t| format!("Release {} of dekajoule/oos", t))
+}
+
 impl Ui {
     /// Dialog lines of System > Update.
     pub(super) fn update_lines(&self) -> Vec<String> {
@@ -78,6 +83,9 @@ impl Ui {
                     e.as_ref().map_or("-".to_string(), |e| update::short(&e.build).to_string())
                 };
                 d.push(format!("Recovery {}{}", b(&st.current), if st.trial.is_some() { " (on trial)" } else { "" }));
+                if let Some(e) = &st.current {
+                    d.push(release_line(e));
+                }
                 d.push(format!("Rollback image {}", b(&st.previous)));
                 d.push(format!("Boot mode {}", if st.persist { "persist" } else { "one-shot" }));
                 if !st.event.is_empty() {
@@ -356,6 +364,13 @@ mod tests {
         let e = output_within(sh("exec sleep 600"), std::time::Duration::from_millis(50)).unwrap_err();
         assert!(e.starts_with("no answer within 0.05 s"), "{e}");
         assert!(output_within(std::process::Command::new("/no/such/program"), limit).is_err());
+    }
+
+    #[test]
+    fn the_update_page_names_the_release_of_recovery() {
+        let e = update::Entry { release: Some("v0.3.0".into()), ..Default::default() };
+        assert_eq!(release_line(&e), "Release v0.3.0 of dekajoule/oos");
+        assert_eq!(release_line(&update::Entry::default()), "Not a checked release");
     }
 
     #[test]

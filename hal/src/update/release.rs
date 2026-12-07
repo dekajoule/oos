@@ -190,6 +190,15 @@ mod tests {
     }
 
     #[test]
+    fn the_state_keeps_only_a_checked_release() {
+        let m = manifest(&release_pkg("v0.3.0"));
+        let e = crate::update::Entry::checked(&m, &[ed25519::public_key(&REL)]);
+        assert_eq!((e.release.as_deref(), e.len), (Some("v0.3.0"), 5));
+        assert_eq!(crate::update::Entry::checked(&m, &[ed25519::public_key(&[9; 32])]).release, None);
+        assert_eq!(crate::update::Entry::of(&m).release, None, "keys/release.pub does not hold the test key");
+    }
+
+    #[test]
     fn an_unknown_release_key_is_not_checked_and_not_a_release() {
         let m = manifest(&release_pkg("v0.3.0"));
         let other = [ed25519::public_key(&[9; 32])];

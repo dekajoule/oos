@@ -57,14 +57,31 @@ pub fn release_keys() -> Vec<[u8; 32]> {
 }
 
 /// One image the state knows.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub build: String,
     pub sha256: [u8; 32],
     pub len: u64,
+    /// The release whose statement checked when the image was installed (ADR 0106); None: not a checked release.
+    pub release: Option<String>,
 }
 
 impl Entry {
+    /// The image of a package whose header checked, with its release when the statement checks against this build's
+    /// release keys.
+    pub fn of(m: &pkg::Manifest) -> Entry {
+        Entry::checked(m, &release_keys())
+    }
+
+    /// `of` with these release keys.
+    pub(crate) fn checked(m: &pkg::Manifest, keys: &[[u8; 32]]) -> Entry {
+        let release = match release::provenance(m, keys) {
+            Ok(release::Provenance::Release { tag, .. }) => Some(tag),
+            _ => None,
+        };
+        Entry { build: m.build.clone(), sha256: m.sha256, len: m.size, release }
+    }
+
     fn build_key(&self) -> &str {
         self.build.split_whitespace().next().unwrap_or("")
     }
@@ -95,9 +112,9 @@ pub struct State {
 impl State {
     pub fn parse(text: &str) -> State {
         let mut s = State::default();
-        let mut cur = (String::new(), None, 0u64);
-        let mut prev = (String::new(), None, 0u64);
-        let mut staged = (String::new(), None, 0u64);
+        let mut cur = (String::new(), None, 0u64, None);
+        let mut prev = (String::new(), None, 0u64, None);
+        let mut staged = (String::new(), None, 0u64, None);
         for l in text.lines() {
             let Some((k, v)) = l.split_once(' ') else { continue };
             let v = v.trim();
@@ -105,12 +122,15 @@ impl State {
                 "current.build" => cur.0 = v.into(),
                 "current.sha256" => cur.1 = unhex(v).and_then(|b| b.try_into().ok()),
                 "current.len" => cur.2 = v.parse().unwrap_or(0),
+                "current.release" => cur.3 = Some(v.to_string()),
                 "previous.build" => prev.0 = v.into(),
                 "previous.sha256" => prev.1 = unhex(v).and_then(|b| b.try_into().ok()),
                 "previous.len" => prev.2 = v.parse().unwrap_or(0),
+                "previous.release" => prev.3 = Some(v.to_string()),
                 "staged.build" => staged.0 = v.into(),
                 "staged.sha256" => staged.1 = unhex(v).and_then(|b| b.try_into().ok()),
                 "staged.len" => staged.2 = v.parse().unwrap_or(0),
+                "staged.release" => staged.3 = Some(v.to_string()),
                 "slot-owned" => s.slot_owned = v == "yes",
                 "kexec-payload" => s.kexec_payload = v.parse().ok(),
                 "trial" => s.trial = v.parse().ok(),
@@ -120,8 +140,8 @@ impl State {
                 _ => {}
             }
         }
-        let entry = |(build, sha, len): (String, Option<[u8; 32]>, u64)| {
-            sha.filter(|_| len > 0).map(|sha256| Entry { build, sha256, len })
+        let entry = |(build, sha, len, release): (String, Option<[u8; 32]>, u64, Option<String>)| {
+            sha.filter(|_| len > 0).map(|sha256| Entry { build, sha256, len, release })
         };
         s.current = entry(cur);
         s.previous = entry(prev);
@@ -134,6 +154,9 @@ impl State {
         for (n, e) in [("current", &self.current), ("previous", &self.previous), ("staged", &self.staged)] {
             if let Some(e) = e {
                 t.push_str(&format!("{0}.build {1}\n{0}.sha256 {2}\n{0}.len {3}\n", n, e.build, hex(&e.sha256), e.len));
+                if let Some(r) = &e.release {
+                    t.push_str(&format!("{}.release {}\n", n, r.replace('\n', " ")));
+                }
             }
         }
         if self.slot_owned {
@@ -307,7 +330,7 @@ fn install_locked(
     r.say(format!("image: '{}', loader id {} ok", info.name, &hex(&info.id)[..16]));
     card.check_layout()?;
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
-    let new = Entry { build: m.build.clone(), sha256: m.sha256, len: m.size };
+    let new = Entry::of(m);
 
     if let Some(cur) = st.current.as_ref().filter(|c| !c.build.starts_with("untracked")) {
         if cur.build_key() > new.build_key() && !opt.downgrade {
@@ -355,6 +378,7 @@ fn install_locked(
                 },
                 sha256: *sha,
                 len: b.len() as u64,
+                release: st.current.as_ref().filter(|c| c.sha256 == *sha).and_then(|c| c.release.clone()),
             };
             if st.previous.as_ref().is_some_and(|p| p.sha256 == *sha) && slot_holds(card, &e)? {
                 r.say(format!("rollback slot already holds build {}", short(&e.build)));

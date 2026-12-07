@@ -241,7 +241,8 @@ every file it puts into the draft (`oos-<version>.img`, `oos-<version>.oosupd`, 
 archives of `rootfs/deps.lock`, each checked against its pinned SHA-256, which the maintainer attaches byte for byte; a
 missing or different archive fails the build). Only a push of the tag runs that job, not a workflow that calls
 `image.yml`. The certificate is short-lived and issued by Sigstore to that workflow run; there is no key of our own to
-keep or to lose. The attestation is stored on GitHub, and its bundle is attached as `oos-<version>.sigstore.json`; the
+keep or to lose. The attestation is stored on GitHub, and its bundle is attached as `oos-<version>.sigstore.json` (the
+image's own, which the [release statement](#release-statement) names, as `oos-<version>.img.sigstore.json`); the
 bundle itself is not a subject. The Ubuntu source packages (`*.dsc`, `*.orig.tar.*`, `*.debian.tar.*`) are not built or
 read by that job and carry none; their `.dsc` is signed by Ubuntu.
 
@@ -303,19 +304,27 @@ Host-tested (the statement's tests in `hal/src/update/release.rs`, `pack` and `v
 `fpgad/tests/update_output.rs`); not yet run on a unit. A package built before the release job signs reads as "not a
 release".
 
-Still to come (ADR 0106):
+How the release job makes it (`draft-release` of `.github/workflows/image.yml`, ADR 0106):
 
-1. Done 2026-12-07: the maintainer created the release key (id `23cf1546103e31fe`, its public line in
-   `keys/release.pub`) and stored its secret as `OOS_RELEASE_KEY` in the GitHub environment `release` (tags `v*`
-   only, the maintainer as required reviewer).
-2. The job `draft-release` takes `environment: release` and, before the attestation of ADR 0103: attests
-   `oos-<version>.img` alone, packs `oos-<version>.oosupd` again from that image with
-   `oos-update pack --release v<version> --attestation <SHA-256 of that bundle> --release-key ...` and the community
-   key, and checks it with `oos-update verify`. Then it attests every file as now, the new package among them; both
-   bundles go into `oos-<version>.sigstore.json`.
-3. `tools/release-verify.py` checks for a package that its `attestation` line is the SHA-256 of a bundle that attests
-   the package's image for the same tag, and says so.
-4. System > Update shows the provenance of the installed build, kept in the update state.
+1. The release key (id `23cf1546103e31fe`, created by the maintainer on 2026-12-07) has its public line in
+   `keys/release.pub`; its secret is only `OOS_RELEASE_KEY` of the GitHub environment `release`, which only tags `v*`
+   may use and the maintainer approves for each run. The key file never goes into the tree.
+2. The job runs in that environment on an arm64 runner. It attests `oos-<version>.img` alone first, then packs
+   `oos-<version>.oosupd` again from that image, with the build id and kernel of the package the image job made, the
+   community key and `oos-update pack --release v<version> --attestation <SHA-256 of that bundle> --release-key ...`
+   (the `oos-update` the image job built from the tag), and fails unless that build's `oos-update verify` names the
+   release as checked. Then it attests every file as before, the new package among them. The image's bundle is
+   attached as `oos-<version>.img.sigstore.json`, beside `oos-<version>.sigstore.json`. The install file `.GEL` keeps
+   the package the image job made, without a statement: the first install from the stock system does not read it.
+3. `tools/release-verify.py` holds a package with a statement to it: its `attestation` line has to be the SHA-256 of
+   `oos-<version>.img.sigstore.json` beside it (or `--image-bundle`), its image the one its header names, and that
+   bundle has to attest that image for the statement's tag, with the identity above. A statement made with a stolen
+   key fails there: there is no such attestation, or it is of another image.
+4. The update state keeps the release of a checked statement with the image (`current.release v0.3.0`); System >
+   Update shows "Release v0.3.0 of dekajoule/oos" or "Not a checked release" under Recovery, and `oos-update status`
+   a line `release`, and the release keys.
+
+Not yet run: the first tag after this is the first release with a statement.
 
 ## Use
 

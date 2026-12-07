@@ -1115,6 +1115,9 @@ fn status(a: &Args) {
         None => out!("trial        none"),
     }
     out!("mode         {}", if st.persist { "persist" } else { "oneshot" });
+    if let Some(e) = &st.current {
+        out!("release      {}", release_of(e));
+    }
     if let Some(e) = &st.staged {
         out!("staged       build {} (candidate, not rollback)", e.build);
     }
@@ -1128,6 +1131,14 @@ fn status(a: &Args) {
         out!("running      {}", b.trim());
     }
     out!("trusted keys {}", update::trusted_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
+    out!("release keys {}", update::release_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
+}
+
+/// What the state says about the provenance of the image in recovery (ADR 0106).
+fn release_of(e: &update::Entry) -> String {
+    e.release
+        .as_ref()
+        .map_or("not a checked release".into(), |t| format!("{} of dekajoule/oos (checked at install)", t))
 }
 
 fn boot(a: &Args, mut report: impl FnMut(&str), keep_tree: impl FnOnce(&Args, bool)) {
@@ -1454,8 +1465,8 @@ mod compatibility_tests {
     #[test]
     fn status_identifies_staged_candidates_without_claiming_a_hash_check_in_quick_mode() {
         use card::Region::{Recovery, Slot};
-        let candidate = update::Entry { build: "candidate".into(), sha256: [1; 32], len: 100 };
-        let installed = update::Entry { build: "installed".into(), sha256: [2; 32], len: 200 };
+        let candidate = update::Entry { build: "candidate".into(), sha256: [1; 32], len: 100, release: None };
+        let installed = update::Entry { build: "installed".into(), sha256: [2; 32], len: 200, release: None };
         let st = State { staged: Some(candidate), current: Some(installed.clone()), ..State::default() };
         assert_eq!(image_identity(&st, Slot, 100, Some([1; 32])), "staged candidate build candidate");
         assert_eq!(image_identity(&st, Slot, 100, None), "same size as staged candidate build candidate");

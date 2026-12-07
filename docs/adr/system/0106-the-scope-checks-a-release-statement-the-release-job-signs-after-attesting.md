@@ -104,18 +104,20 @@ package signature, and an update offered over the web page or from a USB stick s
 - `keys/release.pub` holds the release key (id `23cf1546103e31fe`, 2026-12-07); its secret is only in the
   environment `release` (secret `OOS_RELEASE_KEY`). Packages built before the release job signs read as "not a
   release", which is true.
-- The release job changes ([update.md](../../update.md#release-statement), plan): two attestation steps, the image's
-  first; `oos-update pack --release --attestation --release-key` on the runner; `tools/release-verify.py` checks that
-  the package's `attestation` line names the bundle of its image's attestation. These come in their own pull request
-  with the key.
+- The release job has two attestation steps, the image's first, and packs the package again with
+  `oos-update pack --release --attestation --release-key` on an arm64 runner in the environment `release`; the image's
+  bundle is attached as `oos-<v>.img.sigstore.json`. `tools/release-verify.py` checks that the package's `attestation`
+  line names that bundle and that it attests the package's image for the statement's tag
+  ([update.md](../../update.md#release-statement)). The install file `.GEL` keeps the package without a statement.
 - The first release built with a key in `keys/release.pub` is a release to the scopes that run it; the scopes before
   it see "not a release" (or "NOT CHECKED") for it.
 - A new release key comes in a release signed by the old one; the old key leaves `keys/release.pub` one release later.
 - With `update.releases_only = on`, a development build (`boot/build-dev-image.sh`, the device test) installs only with
   `--any-build` from the shell, not from the web page.
-- Not shown yet on the screen: System > Update could show the provenance of the installed build when the state keeps
-  it; the dialog after an install shows the job's last lines, which may leave out the provenance line.
-- Host-tested only (unit tests of the statement, a test of `oos-update pack` and `verify`); nothing of it ran on a
+- The update state keeps the checked release with the image; System > Update and `oos-update status` show it. The
+  dialog after an install shows the job's last lines, which may leave out the provenance line.
+- Host-tested only (unit tests of the statement and the state, a test of `oos-update pack` and `verify`, tests of
+  `tools/release-verify.py` and of the job's order); the release job runs first at the next tag; nothing of it ran on a
   unit yet.
 - Worth a second look when the Sigstore root can be brought to the scope with an update that the scope checks
   anyway, or when a small, maintained verifier crate for bundles exists: then (a) replaces the key.

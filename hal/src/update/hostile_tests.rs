@@ -244,7 +244,7 @@ fn hostile_device_trees() {
 /// state; an image entry has a length above zero; the segments start at a whole GiB at or above the first.
 #[test]
 fn hostile_update_state() {
-    let entry = |build: &str, tag: u8| Entry { build: build.into(), sha256: [tag; 32], len: 30_689_280 };
+    let entry = |build: &str, tag: u8| Entry { build: build.into(), sha256: [tag; 32], len: 30_689_280, release: None };
     let state = State {
         current: Some(entry("20261105-165012", 1)),
         previous: Some(entry("20261101-120000 older", 2)),
