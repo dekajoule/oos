@@ -59,7 +59,8 @@ refused as busy or delayed.**
   records. The other routes stay below the per-link limit (pictures up to 1.8 MB, `/wave.csv` up to 2 000 000 points).
   In practice the case is unreachable from the web page today: `/wave.bin` is the screen record, not the whole memory;
   on the DHO924S it was 14,440 bytes at 25 M and at 50 M memory depth (verified on the unit, 2026-12-07), so the 409
-  could not be provoked there.
+  could not be provoked there. Decided 2026-12-07: kept; the 409 above the per-link limit stays (practically
+  unreachable from the web page today, protects memory).
 - A transport keeps the `Reservation` with the reply (beside its `Outbox`, or on the sender thread) and must not build a
   large reply before it has reserved it. Where a reply is made before its size is known (the web server's record
   exports, made in the frame loop), the bytes exist before the refusal; docs/http.md lists that as a gap.
