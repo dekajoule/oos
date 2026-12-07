@@ -1027,6 +1027,13 @@ slope the board fires on follows the signal's state when it arms (high or low, h
 from mho-dev-74 on `tools/mho-test.py --duty` tries a pulse of 10 to 90 % duty, with which the share on the other
 slope would follow the duty.
 
+**Seen on the unit** (the same MHO934, mho-dev-74, `tools/mho-test.py --duty`, two starts): with generator 1's pulse
+(its wave from the table, 0x13007c = 0) every frame had the set slope's edge at the trigger point, at 10, 25, 50, 75
+and 90 % duty, rising at 2 and 10 us/div and falling at 10 us/div (1950 of 1950). So the split does not follow the
+signal's state when the board arms; it comes with generator 1's square (0x13007c = 1, the generator's own square
+with the step of about 15 ns described above) and not with the same 1 kHz, 1 Vpp and 50 % from the table. Not yet
+known: whether a fast step from another source (the probe compensation output, another generator) gives it too.
+
 The zoom slots
 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
 
