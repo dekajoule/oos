@@ -1,8 +1,9 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Set-up words to try on a unit without another build: the file `FILE`, read again whenever a plan is applied and
-//! written after the plan and after every trigger setting, so a test can change it between two time bases
+//! Set-up words to try on a unit without another build: the file `FILE`, read again and written whenever a plan is
+//! applied and after every trigger setting (read again there from mho-dev-81 on), so a test can change it between two
+//! time bases or two trigger levels
 //! (`tools/mho-test.py --pokes`). One word per line, `#` starts a comment:
 //!
 //! ```text
@@ -79,6 +80,54 @@ pub(super) fn read() -> Vec<(u32, Op)> {
     })
 }
 
+/// Parts of applying a plan to leave out (`SKIP_FILE`, words separated by blanks: `pre-reset`, `align`, `delays`,
+/// `adc`), to find on a unit which of them puts the ADCs' lanes out of step anew (mho-dev-81): a diagnostic.
+pub(super) const SKIP_FILE: &str = "/oos/mho-apply-skip";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Skip {
+    /// the pre-processing reset pulses (0x1000 bit 5) before and after the plan's words
+    pub pre_reset: bool,
+    /// the alignment words into both ADCs (`settings::align_each`)
+    pub align: bool,
+    /// the read-out delays into every lane (`settings::delays_every_lane`)
+    pub delays: bool,
+    /// the ADC registers of the plan, and the ADC pattern when it did not change
+    pub adc: bool,
+}
+
+impl Skip {
+    /// The parts `text` names; unknown words are left out of it and named in the second value.
+    pub(super) fn parse(text: &str) -> (Skip, Vec<String>) {
+        let (mut s, mut unknown) = (Skip::default(), Vec::new());
+        for w in text.split_whitespace() {
+            match w {
+                "pre-reset" => s.pre_reset = true,
+                "align" => s.align = true,
+                "delays" => s.delays = true,
+                "adc" => s.adc = true,
+                _ => unknown.push(w.to_string()),
+            }
+        }
+        (s, unknown)
+    }
+
+    /// The parts of `SKIP_FILE`; none without it.
+    pub(super) fn read() -> Skip {
+        let Ok(t) = std::fs::read_to_string(SKIP_FILE) else {
+            return Skip::default();
+        };
+        let (s, unknown) = Skip::parse(&t);
+        if !unknown.is_empty() {
+            eprintln!("oos-ui mho: {}: unknown words {:?}", SKIP_FILE, unknown);
+        }
+        if s != Skip::default() {
+            eprintln!("oos-ui mho: plan applied without {:?}", s);
+        }
+        s
+    }
+}
+
 /// Writes `pokes` in order; each line of the result says what was written and what reads back.
 pub(super) fn apply(bus: &mut impl Bus, pokes: &[(u32, Op)]) -> Vec<String> {
     pokes
@@ -133,5 +182,15 @@ mod tests {
             assert!(parse(bad).is_err(), "{}", bad);
         }
         assert_eq!(parse("").unwrap(), vec![]);
+    }
+
+    // Break it catches: a word of the skip file that sets another part than it names, or an unknown word taken.
+    #[test]
+    fn the_skip_file_names_the_parts_left_out() {
+        assert_eq!(Skip::parse(""), (Skip::default(), vec![]));
+        let (s, unknown) = Skip::parse("pre-reset adc\nalign  sync\n");
+        assert_eq!(s, Skip { pre_reset: true, align: true, delays: false, adc: true });
+        assert_eq!(unknown, vec!["sync".to_string()]);
+        assert_eq!(Skip::parse("delays").0, Skip { delays: true, ..Skip::default() });
     }
 }

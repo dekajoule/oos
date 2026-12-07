@@ -560,8 +560,6 @@ fn run(out: &HwShared) {
     let mut keep_1154 = s.fpga.get(&0x1154).copied().unwrap_or(0);
     // the plan's 0x1004, whose bit 14 the trigger sets with its slope
     let mut keep_1004 = None;
-    // the words of `poke::FILE`, read again with every plan
-    let mut pokes = Vec::new();
     // the ADC test pattern `ADC_PATTERN` set by the last plan
     let mut pattern: Option<u16> = None;
     // after a setting, the levels of every channel recorded go to the log once (which word holds which channel)
@@ -590,15 +588,15 @@ fn run(out: &HwShared) {
                 if !w.chans.is_empty() {
                     match plan_for(st, &w, fast, roll) {
                         Ok((p, k)) => {
-                            apply(&mut bar, afe.as_mut(), &mut front, &p, (sh.s1000, adc_sync), core, sync);
+                            let skip = poke::Skip::read();
+                            apply(&mut bar, afe.as_mut(), &mut front, &p, (sh.s1000, adc_sync, skip), core, sync);
                             // the plan wrote the recorded level words (the stock level, 0 V): the screen's again
                             trig_set = None;
                             keep_1154 = p.fpga.iter().find(|w| w.0 == 0x1154).map_or(keep_1154, |w| w.1);
                             keep_1004 = p.fpga.iter().find(|w| w.0 == 0x1004).map(|w| w.1);
                             keep_4020 = p.fpga.iter().find(|w| w.0 == sweep::MODE_4020).map_or(keep_4020, |w| w.1);
-                            pokes = poke::read();
-                            log_pokes(poke::apply(&mut bar, &pokes));
-                            pattern = adc_pattern(&mut bar, &s, pattern);
+                            log_pokes(poke::apply(&mut bar, &poke::read()));
+                            pattern = adc_pattern(&mut bar, &s, pattern, skip.adc);
                             // the plan wrote the recorded sweep and LA words too (the LA's rate block 0x12a4 = 0x8001 of
                             // the stock recording: words other than the probes' on an MHO98, mho-dev-60, issue #491)
                             (sweep_set, la_was) = (None, None);
@@ -619,7 +617,8 @@ fn run(out: &HwShared) {
             if let Some(c) = now.trigger_on(w.trig.ch) {
                 if trig_set != Some((w.trig, c)) {
                     trigger(&mut bar, &mut tsh, c, w.trig, keep_1004);
-                    log_pokes(poke::apply(&mut bar, &pokes));
+                    // read again, so a test can write a word at a trigger change without a new plan
+                    log_pokes(poke::apply(&mut bar, &poke::read()));
                     trig_set = Some((w.trig, c));
                 }
             }
@@ -745,11 +744,12 @@ fn align_override() -> Option<u32> {
 }
 
 /// Both ADCs' mode register with the pattern field of `ADC_PATTERN` (`datalines::mode_pattern`), or back at the
-/// recording's when the file went away after a pattern was set (`was`); the pattern set, to the log.
-fn adc_pattern(bar: &mut Bar1, s: &snapshot::Snapshot, was: Option<u16>) -> Option<u16> {
+/// recording's when the file went away after a pattern was set (`was`); the pattern set, to the log. With `keep` (the
+/// plan left the ADC registers alone) a pattern that did not change is not written again.
+fn adc_pattern(bar: &mut Bar1, s: &snapshot::Snapshot, was: Option<u16>, keep: bool) -> Option<u16> {
     let want = std::fs::read_to_string(ADC_PATTERN).ok().and_then(|t| u16::from_str_radix(t.trim(), 16).ok());
-    if want.is_none() && was.is_none() {
-        return None;
+    if want.is_none() && was.is_none() || keep && want == was {
+        return want;
     }
     let reg = datalines::ADC_MODE as u8;
     for n in 0..2 {
@@ -901,12 +901,13 @@ fn apply(
     afe: Option<&mut GpioAfe>,
     front: &mut Front,
     p: &Plan,
-    (s1000, adc_sync): (u32, bool),
+    (s1000, adc_sync, skip): (u32, bool, poke::Skip),
     core: Option<[u32; 2]>,
     sync: Option<[u16; 2]>,
 ) {
     let wait = || std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
-    for (n, regs) in p.adc.iter().enumerate() {
+    let adc = if skip.adc { &[][..] } else { &p.adc[..] };
+    for (n, regs) in adc.iter().enumerate() {
         for (&r, &v) in regs {
             // the searched sync delay, not the recording's (`ADC_SYNC_DELAY`)
             let v = match sync {
@@ -933,8 +934,10 @@ fn apply(
     // 4.1 steps 13-14) before the words and again after them: once the board ran at 4 GSa/s, the trigger and the record
     // of a slower rate no longer met without it (an MHO98, mho-dev-24, issue #491). **Assumed** to be what resyncs them.
     let reset = |bar: &mut Bar1| {
-        bar.wr(0x1000, s1000 | 0x20);
-        bar.wr(0x1000, s1000 & !0x20);
+        if !skip.pre_reset {
+            bar.wr(0x1000, s1000 | 0x20);
+            bar.wr(0x1000, s1000 & !0x20);
+        }
     };
     reset(bar);
     for &(a, v) in &p.fpga {
@@ -944,11 +947,11 @@ fn apply(
     // the file's, else the words measured at the start, else the recording's
     let word = |a: u32| p.fpga.iter().find(|w| w.0 == a).map(|w| w.1);
     let align = align_override().map(|v| [v, v]).or(core).or(word(settings::ALIGN).map(|v| [v, v]));
-    if let (Some(w1014), Some(v)) = (word(0x1014), align) {
+    if let (Some(w1014), Some(v), false) = (word(0x1014), align, skip.align) {
         bar.apply(&settings::align_each(w1014, v));
     }
     // the read-out delays into every lane in use, not only into the one the recording names
-    if !std::path::Path::new(DELAY_ONE_LANE).exists() {
+    if !std::path::Path::new(DELAY_ONE_LANE).exists() && !skip.delays {
         bar.apply(&settings::delays_every_lane(&p.fpga));
     }
     reset(bar);

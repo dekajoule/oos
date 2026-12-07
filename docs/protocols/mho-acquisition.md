@@ -238,6 +238,15 @@ the cores at a random phase. `tools/mho-test.py --lanes` applies six settings in
 and `sync-delay` and gives for each the lanes, how many phases of each ADC are out of step, and whether the lanes are
 those of the first setting.
 
+**Seen on the unit** (the same MHO98, mho-dev-80, `--lanes`, two starts each): in all three the lanes changed with
+every new setting, also without the sync pulse; three of 36 settings had both ADCs in step. So the sync pulse alone does
+not draw them. From mho-dev-81 on a file `/oos/mho-apply-skip` leaves parts of applying a setting out: `pre-reset` the
+pulses of 0x1000 bit 5 before and after the plan's words, `align` the alignment words into both ADCs, `delays` the
+read-out delays into every lane, `adc` the plan's ADC registers (and an ADC pattern that did not change). `--lanes`
+runs the default, all of them together with `no-adc-sync`, and each alone. The poke file is read again at every
+trigger change too, so a word can be tried at a new trigger level without a new setting. Not yet verified on
+hardware.
+
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
 14 to 27 (both bits and mask 0xffff: every line). A write with bit 28 or 29 loads the tap into the masked lines of the

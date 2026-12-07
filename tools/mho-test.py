@@ -20,8 +20,9 @@ tells for each of the sixteen sample phases where it crosses the middle of the s
 FPGA's ramp (0x1004 bit 12 through /oos/mho-poke) and the ADCs' two test patterns (/oos/mho-adc-pattern), reads their
 samples and tells for each of the sixteen phases how far the ramp's samples sit from a straight line and how far
 pattern 9's sits from phase 0's. With --slip it keeps pattern 9 on and writes the slip words of `SLIPS` into 0x101c,
-and gives the phases' shifts after each. With --lanes it applies six settings with pattern 9 on, in the default,
-`no-adc-sync` and `sync-delay`, and tells for each whether the lanes are in step and the same as at the first. For each
+and gives the phases' shifts after each. With --lanes it applies six settings with pattern 9 on, in the default
+and with each part of applying a setting left out (`skip-*`, `no-adc-sync`), and tells for each whether the lanes are
+in step and the same as at the first. For each
 step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
@@ -58,6 +59,12 @@ VARIANTS = {
     "sync-delay": {"mho-adc-sync-delay": ""},
     "capture": {"mho-adc-capture": ""},
     "core-cal": {"mho-adc-core-cal": ""},
+    # parts of applying a setting left out (mho-dev-81 or later, /oos/mho-apply-skip)
+    "skip-all": {"mho-apply-skip": "pre-reset align delays adc", "mho-no-adc-sync": ""},
+    "skip-pre-reset": {"mho-apply-skip": "pre-reset"},
+    "skip-align": {"mho-apply-skip": "align"},
+    "skip-delays": {"mho-apply-skip": "delays"},
+    "skip-adc": {"mho-apply-skip": "adc"},
 }
 VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v} | {"mho-poke", "mho-adc-pattern"})
 # set-up words to try at the rates where frames come on the wrong slope (`--pokes`): name, lines of /oos/mho-poke.
@@ -398,7 +405,8 @@ def pattern(scope, host, raw, samples, label, records=4, steps=None):
             time.sleep(1.5)
         log = log_since(host, since)
         raw.write(f"\n==== pattern {name}\n" + "".join(f"{line}\n" for line in log.splitlines()
-                                                     if "poke" in line or "ADC pattern" in line or "s/div" in line))
+                                                     if "poke" in line or "ADC pattern" in line or "s/div" in line
+                                                     or "applied without" in line))
         for k in range(records):
             scope.w(":RUN")
             time.sleep(0.6)
@@ -505,7 +513,7 @@ def main():
     p.add_argument("--source", choices=["gen", "comp"], default="gen",
                    help="gen: generator 1 into CH1 through a BNC cable (default); comp: the probe compensation signal")
     p.add_argument("--probe", type=float, help="CH1's probe factor (default 1 with gen, 10 with comp)")
-    p.add_argument("--starts", type=int, default=2, help="starts of each variant (default 2)")
+    p.add_argument("--starts", type=int, help="starts of each variant (default 2, with --lanes 1)")
     p.add_argument("--variants", default="",
                    help="more variants after default and align-off, comma-separated: " +
                    ", ".join(v for v in VARIANTS if v not in ("default", "align-off")))
@@ -518,8 +526,8 @@ def main():
     p.add_argument("--pattern", action="store_true",
                    help="records of the FPGA's ramp and the ADCs' test patterns at 4 GSa/s, no cable needed")
     p.add_argument("--lanes", action="store_true",
-                   help="the lanes of the ADCs' test pattern 9 after six new settings, in default, no-adc-sync and "
-                   "sync-delay; no cable needed")
+                   help="the lanes of the ADCs' test pattern 9 after six new settings, in the default and with each "
+                   "part of applying a setting left out (mho-dev-81 or later); no cable needed")
     p.add_argument("--slip", action="store_true",
                    help="the lanes' lags in the ADCs' test pattern 9 under slip words in 0x101c, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
@@ -542,9 +550,12 @@ def main():
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
-    first = ["default", "no-adc-sync", "sync-delay"] if a.lanes else ["default"] if a.pokes or a.duty or nocable else ["default", "align-off"] + (["core-cal"] if a.skew else [])
+    first = (["default", "skip-all", "no-adc-sync", "skip-pre-reset", "skip-align", "skip-delays", "skip-adc"]
+             if a.lanes else ["default"] if a.pokes or a.duty or nocable
+             else ["default", "align-off"] + (["core-cal"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
-    runs = [None] if a.no_restart else [k for _ in range(a.starts) for k in kinds]
+    starts = a.starts or (1 if a.lanes else 2)
+    runs = [None] if a.no_restart else [k for _ in range(starts) for k in kinds]
     if nocable:
         print("Nothing needs to be connected for --pattern, --slip and --lanes.")
     else:
