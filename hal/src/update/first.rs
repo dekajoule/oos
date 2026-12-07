@@ -212,6 +212,8 @@ pub fn first_install(
     let (h, img) = pkg::verify(package, keys)?;
     check_image(img)?;
     log(&format!("package ok: build {}", h.manifest.build));
+    // a false release statement is refused here too (ADR 0106); the stock system has no switch for releases only
+    log(&super::release::provenance(&h.manifest, &super::release_keys())?.line());
     card.check_layout()?;
     log("partition table: stock layout");
 

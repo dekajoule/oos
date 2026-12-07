@@ -121,10 +121,11 @@ package signature, and an update offered over the web page or from a USB stick s
   `--downgrade`, which only the shell gives. A genuine older release passes the statement check, so
   `update.releases_only` does not keep out a release with a known flaw; the build-time check does, while the state
   knows the installed build (update.md, "Not covered").
-- **First install from the stock system.** The USB stick's `.GEL` and `oos-update gel-install` do not read the
-  statement: the stock system runs that install, and the `.GEL` keeps the package the image job made. Its provenance
-  is checked on a computer (`gh attestation verify` or `tools/release-verify.py`, ADR 0103) before it goes on the
-  stick; from the first OOS start on, every update is checked on the scope.
+- **First install from the stock system.** `oos-update gel-install` from the USB stick refuses a false statement
+  too and writes the provenance into the stick's log, but has no switch for releases only, and the `.GEL` keeps the
+  package the image job made, without a statement. The `.GEL` is checked on a computer (`gh attestation verify` or
+  `tools/release-verify.py`, ADR 0103) before it goes on the stick; from the first OOS start on, every update is
+  checked on the scope.
 - With `update.releases_only = on`, a development build (`boot/build-dev-image.sh`, the device test) installs only with
   `--any-build` from the shell, not from the web page.
 - The update state keeps the checked release with the image; System > Update and `oos-update status` show it. The

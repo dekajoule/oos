@@ -317,7 +317,8 @@ How the release job makes it (`draft-release` of `.github/workflows/image.yml`, 
    (the `oos-update` the image job built from the tag), and fails unless that build's `oos-update verify` names the
    release as checked. Then it attests every file as before, the new package among them. The image's bundle is
    attached as `oos-<version>.img.sigstore.json`, beside `oos-<version>.sigstore.json`. The install file `.GEL` keeps
-   the package the image job made, without a statement: the first install from the stock system does not read it.
+   the package the image job made, without a statement; `gel-install` refuses a false statement like `install` does,
+   and has no switch for releases only.
 3. `tools/release-verify.py` holds a package with a statement to it: its `attestation` line has to be the SHA-256 of
    `oos-<version>.img.sigstore.json` beside it (or `--image-bundle`), its image the one its header names, and that
    bundle has to attest that image for the statement's tag, with the identity above. A statement made with a stolen

@@ -75,9 +75,9 @@ pub fn sign(seed: &[u8; 32], m: &Manifest) -> String {
 }
 
 /// A release tag as `tools/release-verify.py` takes it: `vX.Y.Z`, then optionally `-` or `+` and letters, digits, `.`
-/// and `-`.
+/// and `-`. No length of its own: the header's limit (`pkg::MAX_HEADER`) bounds it.
 pub fn tag_ok(tag: &str) -> bool {
-    let Some(v) = tag.strip_prefix('v').filter(|_| tag.len() <= 40) else { return false };
+    let Some(v) = tag.strip_prefix('v') else { return false };
     let (core, suffix) = match v.find(['-', '+']) {
         Some(i) => (&v[..i], Some(&v[i + 1..])),
         None => (v, None),
@@ -261,11 +261,13 @@ mod tests {
             assert!(e.contains("RELEASE STATEMENT INVALID") && e.contains(why), "{why}: {e}");
         }
         for t in
-            ["0.3.0", "v", "vx", "v0.3", "v0.3.0.1", "v0.3.0-", "v0.3.0 x", "v0/3", &format!("v1.2.{}", "1".repeat(40))]
+            ["0.3.0", "v", "vx", "v0.3", "v0.3.0.1", "v0.3.0-", "v0.3.0 x", "v0/3", "v0.3.0\u{0661}", "v\u{0661}.2.3"]
         {
             assert!(!tag_ok(t), "{t}");
         }
         assert!(tag_ok("v0.3.0") && tag_ok("v1.2.3-rc.1") && tag_ok("v10.0.0+b2"));
+        // as long as tools/release-verify.py takes it: the header bounds the length
+        assert!(tag_ok(&format!("v1.2.{}", "1".repeat(40))));
     }
 
     #[test]

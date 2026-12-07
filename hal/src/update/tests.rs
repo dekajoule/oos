@@ -698,6 +698,28 @@ fn first_install_refuses_and_writes_nothing() {
     check("first-pkg", &|_| {}, &bad, "");
 }
 
+/// The first install from the stock system refuses a false release statement before the card is written (ADR 0106).
+#[test]
+fn first_install_refuses_a_false_release_statement() {
+    let fk = stock_card("first-statement");
+    let p = package(1, "20260101-000000 kernel x");
+    let mut m = pkg::verify_header(&p, &[pk()]).unwrap().manifest;
+    // named after the tree's release key, without its signature, signed with the package key as anyone can
+    let rsig = format!("{} {}", hex(&pkg::key_id(&release_keys()[0])), "0".repeat(128));
+    m.extra.extend([
+        ("release".into(), "v0.3.0".into()),
+        ("attestation".into(), "ab".repeat(32)),
+        ("rsig".into(), rsig),
+    ]);
+    let forged = pkg::sign_manifest(&SEED, &m, &bootimg(1)).unwrap();
+    let before = card_bytes(&fk);
+    let e = run(&fk, &forged, &opt(true)).unwrap_err();
+    assert!(e.contains("RELEASE SIGNATURE INVALID"), "{}", e);
+    assert!(card_bytes(&fk) == before);
+    let lines = run(&fk, &p, &opt(true)).unwrap();
+    assert!(lines.iter().any(|l| l.contains("not a release of dekajoule/oos")), "{:?}", lines);
+}
+
 #[test]
 fn first_install_stops_when_the_stick_fails() {
     let fk = stock_card("first-stick");
