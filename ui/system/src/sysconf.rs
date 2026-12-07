@@ -189,7 +189,8 @@ fn word(b: bool) -> &'static str {
 }
 
 impl SysConf {
-    /// The settings of a file's text, and what was wrong in it (those keys keep their defaults).
+    /// The settings of a file's text, and what was wrong in it (those keys keep their defaults, except
+    /// `remote.hislip`, which is off then).
     pub fn parse(text: &str) -> (SysConf, Vec<String>) {
         SysConf::parse_over(SysConf::default(), text)
     }
@@ -222,7 +223,12 @@ impl SysConf {
                 "remote.web" => on_off(v).map(|b| c.remote_web = b).is_some(),
                 "remote.scpi" => on_off(v).map(|b| c.remote_scpi = b).is_some(),
                 "remote.vxi11" => on_off(v).map(|b| c.remote_vxi11 = b).is_some(),
-                "remote.hislip" => on_off(v).map(|b| c.remote_hislip = b).is_some(),
+                // any other word is off, also over an image default of on (ADR 0102); still reported as not taken
+                "remote.hislip" => {
+                    let b = on_off(v);
+                    c.remote_hislip = b == Some(true);
+                    b.is_some()
+                }
                 // the telnet shell of earlier versions (ADR 0054): taken with any value and dropped, so an older file
                 // loads without a refused line and the key is not written again
                 "remote.telnet" => true,
@@ -597,6 +603,19 @@ mod tests {
             assert!(c.text().contains(&format!("\nremote.hislip = {}\n", word(on))));
             assert_eq!(SysConf::parse(&c.text()).0, c);
         }
+    }
+
+    // Break it catches: a typo in /oos/system.conf that leaves HiSLIP on because an image default switched it on;
+    // every word other than on, true or 1 keeps it off (ADR 0102), and the bad line is still reported
+    #[test]
+    fn an_invalid_hislip_value_is_off_over_an_image_default_of_on() {
+        let image = SysConf { remote_hislip: true, ..Default::default() };
+        let (c, bad) = SysConf::parse_over(image.clone(), "remote.hislip = maybe\n");
+        assert!(!c.remote_hislip);
+        assert_eq!(bad, ["remote.hislip: \"maybe\" not taken"]);
+        // without the key the image default holds; with a valid word that word
+        assert!(SysConf::parse_over(image.clone(), "").0.remote_hislip);
+        assert!(!SysConf::parse_over(image, "remote.hislip = off\n").0.remote_hislip);
     }
 
     #[test]

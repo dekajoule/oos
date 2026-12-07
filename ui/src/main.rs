@@ -217,6 +217,7 @@ fn main() {
 /// channels, as a cable from the output would.
 fn serve(mut ui: Ui, args: &[String]) {
     let (mut web, mut scpi, mut vxi, mut hislip, mut ann) = lan(false, args, &ui.acl(), true);
+    ui.computer_listeners(vxi.service_port().is_some(), hislip.port());
     let mut cv = Canvas::new(ui.scr.w, ui.scr.h);
     let live = shots::Live::default();
     while !ui.asks.quit {
@@ -1168,13 +1169,14 @@ impl Device {
         }
     }
 
-    /// The ports the web page offers to the browser (SCPI, VXI-11, HiSLIP), as they are open now.
+    /// The ports the web page offers to the browser (SCPI, VXI-11, HiSLIP), as they are open now; on a computer the
+    /// Remote services page shows VXI-11 and HiSLIP as they are, since there they do not follow their switches.
     fn offer_ports(&mut self) {
-        self.web.offer(http::Offer {
-            scpi_port: self.scpi.port(),
-            vxi11: self.vxi.service_port().is_some(),
-            hislip_port: self.hislip.port(),
-        });
+        let (vxi11, hislip_port) = (self.vxi.service_port().is_some(), self.hislip.port());
+        self.web.offer(http::Offer { scpi_port: self.scpi.port(), vxi11, hislip_port });
+        if !self.scope {
+            self.ui.computer_listeners(vxi11, hislip_port);
+        }
     }
 
     /// The services follow their switches: the ports were opened at the start (HiSLIP as its switch was then), SSH

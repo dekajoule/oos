@@ -43,7 +43,8 @@ own screen does not slow down for it. Pause stops the pictures, and a tab in the
 
 **From 0.1.7** **System > Network > Remote services** switches the web remote, SCPI and VXI-11 on or off, each on its
 own. **From 0.2.4** HiSLIP has a switch there too, off by default: switch it on for VISA programs that want a
-`hislip0` resource. **From 0.1.8** the live picture can be a JPEG made by the scope's video encoder (the button JPEG next
+`hislip0` resource. On a computer the page shows HiSLIP with its actual port while it listens, or off while the port
+is unavailable; VXI-11 is off, and those two switches change nothing. **From 0.1.8** the live picture can be a JPEG made by the scope's video encoder (the button JPEG next
 to PNG): about 75 KB a picture against 115 KB, at under a third of the processor time of a PNG; text is a little less
 sharp, and screenshots stay PNG.
 
