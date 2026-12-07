@@ -48,7 +48,7 @@ const DELIVERED: u8 = 2;
 /// once at delivery: the number of its first record and the board's settings stamp, zero included (`delivery` says
 /// whether they are written), and the seal: the records it was granted and the M that were read, its members the
 /// first M (`sealed`). Written once each: the completion of each stage (0: not yet) and the publication, on time or
-/// with the first stage late (`outcome`): a batch merged by more than one merge before the barrier is accounted at its
+/// with the first stage late (`outcome`): a batch published more than once would be accounted at its
 /// first only.
 pub struct Record {
     pub id: u64,
@@ -155,6 +155,7 @@ impl Record {
     }
 
     /// Whether it was published (merged) already, on time or late.
+    #[cfg(test)]
     pub fn accounted(&self) -> bool {
         self.outcome.load(Ordering::Acquire) != UNPUBLISHED
     }
