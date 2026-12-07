@@ -555,6 +555,12 @@ impl Display {
         self.flips_out > 0
     }
 
+    /// The last charge found every buffer in use: this step's picture was not sent to the output, the one it shows
+    /// holds (a screenshot waits for a step whose picture was sent).
+    pub fn holding(&self) -> bool {
+        self.scan.holding
+    }
+
     /// The DRM file, readable when an event came (the frame loop's wait).
     pub fn fd(&self) -> i32 {
         self.fd.as_raw_fd()
@@ -801,12 +807,14 @@ mod tests {
             panel.flips_out += 1;
         }
         assert_eq!(panel.free(), None, "every buffer in use, no event yet: the picture holds");
+        assert!(panel.holding());
         // both flips complete; their events wait in the file
         tx.write_all(&flip_event()).unwrap();
         tx.write_all(&flip_event()).unwrap();
         assert!(monitor.free().is_some());
         assert_eq!(monitor.scan.held, 0);
         let b = panel.free().expect("the events read before the charge free the buffers they retire");
+        assert!(!panel.holding());
         assert_eq!((panel.flips_out, b), (0, first), "both events read by the panel, none by the monitor");
         assert!(panel.scan.shown().is_some_and(|s| s != first));
     }

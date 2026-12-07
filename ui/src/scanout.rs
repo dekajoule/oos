@@ -95,13 +95,15 @@ pub struct Scanout {
     pub held: u64,
     /// buffers released because the helper filling them was reaped before their picture was shown (a failed collect)
     pub abandoned: u64,
+    /// the last charge found no buffer: the step's picture was held
+    pub holding: bool,
 }
 
 impl Scanout {
     /// An output with `n` buffers, none in use, attached to no ledger.
     pub fn new(n: usize) -> Scanout {
         let slots = (0..n).map(|_| Slot { used: Use::Free, charge: None }).collect();
-        Scanout { slots, queue: VecDeque::new(), order: 0, ledger: None, held: 0, abandoned: 0 }
+        Scanout { slots, queue: VecDeque::new(), order: 0, ledger: None, held: 0, abandoned: 0, holding: false }
     }
 
     /// The draw path's ledger: the output's buffers widen its `Presentation` bound, and each buffer in use takes its
@@ -140,6 +142,12 @@ impl Scanout {
     /// A free buffer charged for `filler`'s picture, the one after the shown buffer first; None when every buffer is
     /// in use (the step's picture is held, counted, and refused at the output's owner in the ledger).
     pub fn charge(&mut self, filler: Filler) -> Option<usize> {
+        let i = self.charge_free(filler);
+        self.holding = i.is_none();
+        i
+    }
+
+    fn charge_free(&mut self, filler: Filler) -> Option<usize> {
         let n = self.slots.len();
         let from = self.shown().map_or(0, |s| s + 1);
         let free = (0..n).map(|k| (from + k) % n).find(|&i| self.slots[i].used == Use::Free);
@@ -327,6 +335,7 @@ mod tests {
             assert_eq!(out.charge(Filler::Helper(1)), None);
         }
         assert_eq!(out.held, 8, "each step without a buffer holds its picture, counted");
+        assert!(out.holding, "the step's picture was held");
         assert_eq!(ledger.refused(Owner::Presentation), 8, "counted at the output's owner");
         assert_eq!(out.shown(), Some(first), "the picture holds");
         assert_eq!((out.of(a), out.of(b)), (Use::Queued(2), Use::Fill(Filler::Helper(1))));
@@ -344,6 +353,7 @@ mod tests {
         assert_eq!(out.of(first), Use::Free, "retired by the flip after it");
         let next = out.charge(Filler::Cpu).expect("the retired buffer");
         assert_eq!(next, first, "never the buffer whose collect failed");
+        assert!(!out.holding, "a picture taken again");
         assert_eq!(out.of(b), Use::Fill(Filler::Helper(1)), "a failed collect stays charged");
         out.reaped(0);
         assert_eq!(out.of(b), Use::Fill(Filler::Helper(1)), "while its helper lives");

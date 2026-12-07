@@ -1385,8 +1385,13 @@ impl Device {
                 if let (Some(h), None) = (self.hdmi.as_ref(), self.hdmi_gpu) {
                     self.hdmi_gpu = Some(hdmi_targets(g, h, self.hdmi_base)?);
                 }
-                // 3. this frame to the GPU, into a buffer charged for it (else the picture holds); a shot waits for it
-                let Some(b) = self.disp.free() else { return Ok(()) };
+                // 3. this frame to the GPU, into a buffer charged for it; a shot waits for it. With every buffer in use
+                // the panel's picture holds, the monitor's too (not the CPU's copy of an older `cv`), and a shot waits
+                // for a step whose frame was sent (`chores`)
+                let Some(b) = self.disp.free() else {
+                    hdmi_done = true;
+                    return Ok(());
+                };
                 let full = gfx::Rect::new(0, 0, self.cv.w, self.cv.h);
                 let tp = g.submit(b, None, &[self.gl.quad(&self.ui, full, full, false, false)], read)?;
                 let copy = g.times.copy;
@@ -1512,7 +1517,8 @@ impl Device {
             self.led_mask = lm;
             self.led_t = Instant::now();
         }
-        if let Some(p) = self.ui.asks.shot.take() {
+        // of a step whose picture went to the panel: a held one waits (its `cv` may be older, from the GPU)
+        if let Some(p) = self.ui.asks.shot.take_if(|_| !self.disp.holding()) {
             save_shot(&mut self.ui, &self.cv, p, &mut self.shot_n);
         }
         for c in self.ui.asks.panel.drain(..) {
