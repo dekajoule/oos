@@ -52,7 +52,7 @@ oos_hash_tool() { # ALG: oos_hash_ALG names the backend for ALG, chosen once per
 		eval "oos_hash_$1=\$oos_hb"
 		return 0
 	done
-	echo "no tool for $1 on this computer: sha256sum, shasum, sha256, cksum -a or openssl" >&2
+	echo "no tool for $1 on this computer: ${1}sum, shasum, $1, cksum -a or openssl" >&2
 	return 1
 }
 

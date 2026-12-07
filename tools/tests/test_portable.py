@@ -132,6 +132,28 @@ class Hashes(unittest.TestCase):
                 self.assertNotEqual(got.returncode, 0)
                 self.assertEqual(got.stdout, b"")
 
+    def test_no_tool_names_the_tools_of_that_digest(self):
+        for alg, others in (("sha1", "sha256"), ("sha256", "sha1")):
+            with self.subTest(alg=alg):
+                got = self.sh(self.bin_dir(), f"oos_hash {alg} empty")
+                self.assertNotEqual(got.returncode, 0)
+                message = got.stderr.decode()
+                self.assertIn(f"no tool for {alg} on this computer: {alg}sum, shasum, {alg}, cksum -a or openssl",
+                              message)
+                self.assertNotIn(others, message)
+
+    def test_docker_image_without_a_hash_builds_nothing(self):
+        """oos_image of tools/lib/docker.sh stops at a failed hash instead of building a tag without one."""
+        path = self.bin_dir(tools=["sed", "cut"])
+        log = self.tmp / "docker.log"
+        (Path(path) / "docker").write_text(f'#!/bin/sh\necho "$*" >> "{log}"\nexit 1\n')
+        (Path(path) / "docker").chmod(0o755)
+        got = self.sh(path, f'. "{ROOT}/tools/lib/docker.sh"; oos_image oos-test linux/arm64 <<EOF\nFROM @UBUNTU@\nEOF')
+        self.assertNotEqual(got.returncode, 0)
+        self.assertEqual(got.stdout, b"")
+        self.assertIn(b"oos_image: no hash of the Dockerfile of oos-test", got.stderr)
+        self.assertFalse(log.exists(), "docker was called")
+
 
 # what GNU sort -uV (coreutils 9.4) prints for these lines
 GNU_ORDER = [".", "..", ".hidden", "1.0~rc1", "1.0", "1.0a", "1.0rc1", "1.0.1", "1.01", "1.2~", "1.2", "1.2.tar.bz2",

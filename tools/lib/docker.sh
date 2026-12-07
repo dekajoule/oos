@@ -32,6 +32,7 @@ need_docker_arm64() {
 oos_image() {
 	oos_df=$(sed -e "s|@ALPINE@|$OOS_ALPINE|g" -e "s|@UBUNTU@|$OOS_UBUNTU|g")
 	oos_h=$(printf '%s\n%s\n' "${2:-}" "$oos_df" | oos_hash sha256 | cut -c1-12)
+	[ -n "$oos_h" ] || { echo "oos_image: no hash of the Dockerfile of $1" >&2; return 1; }
 	oos_tag="$1:$oos_h"
 	if ! docker image inspect "$oos_tag" >/dev/null 2>&1; then
 		printf '%s\n' "$oos_df" | docker build ${2:+--platform "$2"} -t "$oos_tag" - >&2 || return 1
