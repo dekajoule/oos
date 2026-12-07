@@ -686,12 +686,19 @@ impl Source {
     }
 
     /// Hardware source in STOP: the view shown (time per div, delay; None: none to read for), and the frame the
-    /// thread has read again from the stored record for it, if a new one came (`board::Shared::stop_view`).
+    /// thread has read again from the stored record for it, if a new one came (`board::Shared::stop_view`). A frame
+    /// read for another view, or under another stamp (a settings change or a Clear meanwhile), is dropped, its charge
+    /// given back: the thread reads the view shown again.
     pub fn hw_stop(&mut self, view: Option<(f64, f64)>) -> Option<crate::board::Frame> {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             g.stop_view = view;
-            return g.replay.take().filter(|_| view.is_some()).map(crate::board::Kept::into_frame);
+            let stamp = g.stamp;
+            return g
+                .replay
+                .take()
+                .filter(|r| view == Some(r.view) && r.stamp == stamp)
+                .map(crate::board::Replay::into_frame);
         }
         None
     }
@@ -1744,5 +1751,29 @@ mod request_tests {
         assert_eq!(source.hw_trig_fired(), Some((3, Some(true))));
         assert_eq!(source.hw_mask(None).flatten().map(|r| r.fails), Some(3));
         assert_eq!(source.hw_zone(None).flatten().map(|r| r.frames), Some(5));
+    }
+
+    // Break it catches: a record the thread read again for the view of a STOP taken by the screen after it moved to
+    // another view, or to another stamp (a held settings change, a Clear): the picture of the view before shown for the
+    // new one. Or a record of the view shown withheld.
+    #[test]
+    fn a_replay_read_for_the_previous_view_is_not_shown() {
+        let shared: crate::board::HwShared = Default::default();
+        let mut source = Source::Hw { shared: shared.clone(), seen: 0 };
+        let (before, now) = ((1e-3, 0.0), (1e-6, 0.0));
+        let replay = |view, stamp, seq| {
+            let k = crate::board::Kept::new(crate::board::Frame { seq, ..Default::default() }).unwrap();
+            shared.lock().unwrap().replay = Some(crate::board::Replay::new(view, stamp, k));
+        };
+        shared.lock().unwrap().stamp = 4;
+        replay(before, 4, 1);
+        assert!(source.hw_stop(Some(now)).is_none(), "read for the view before");
+        assert!(shared.lock().unwrap().replay.is_none(), "dropped, its charge given back");
+        replay(now, 3, 2);
+        assert!(source.hw_stop(Some(now)).is_none(), "read under the stamp before");
+        replay(now, 4, 3);
+        assert!(source.hw_stop(None).is_none(), "no view: nothing shown");
+        replay(now, 4, 4);
+        assert_eq!(source.hw_stop(Some(now)).map(|f| f.seq), Some(4), "the view and stamp shown");
     }
 }
