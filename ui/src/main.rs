@@ -278,6 +278,12 @@ fn hislip_listens(scope: bool, switch: bool) -> bool {
     !scope || switch
 }
 
+/// HiSLIP's port tried again (`remote_services`, once a second) while it should listen and is not up: true when it
+/// came up, so the identification page and discovery are offered it.
+fn hislip_again(h: &mut hislip::Server<scpi::Program>, scope: bool, switch: bool, port: u16) -> bool {
+    hislip_listens(scope, switch) && h.listen_again(port)
+}
+
 fn lan_port(args: &[String], name: &str, d: u16) -> u16 {
     arg(args, name).and_then(|p| p.parse().ok()).unwrap_or(d)
 }
@@ -1202,12 +1208,14 @@ impl Device {
             self.remote_now = Some(want);
         }
         // a port the oos-ui before this one still held at the start is tried again once a second, while its switch
-        // is on: before, SCPI and the web page stayed off until the next start (#212)
+        // is on: before, SCPI, the web page and HiSLIP stayed off until the next start (#212)
         if self.listen_t.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             self.listen_t = Some(std::time::Instant::now());
             let web = want[0] && self.web.listen_again(self.web_port);
             let scpi = want[1] && self.scpi.listen_again(self.scpi_port);
-            if web || scpi {
+            // HiSLIP too; its mDNS service follows within a second (`mdns_names` reads the listener)
+            let hislip = hislip_again(&mut self.hislip, self.scope, want[6], self.hislip_port);
+            if web || scpi || hislip {
                 self.offer_ports();
             }
         }
@@ -1668,6 +1676,21 @@ mod tests {
     fn hislip_listens_on_a_computer_and_on_the_scope_only_with_its_switch() {
         assert!(hislip_listens(false, false) && hislip_listens(false, true));
         assert!(!hislip_listens(true, false) && hislip_listens(true, true));
+    }
+
+    // Break it catches: HiSLIP left closed after its port was held at the start (#212) while its switch says on, or
+    // opened by the retry on a scope whose switch is off
+    #[test]
+    fn hislip_is_tried_again_while_it_should_listen() {
+        let held = net6::tcp(0).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let mut h = hislip::Server::<scpi::Program>::closed();
+        h.set_open(hislip_listens(true, true).then_some(port));
+        assert!(h.port().is_none() && !hislip_again(&mut h, true, true, port), "held");
+        drop(held);
+        assert!(!hislip_again(&mut h, true, false, port) && h.port().is_none(), "switch off: stays closed");
+        assert!(hislip_again(&mut h, true, true, port) && h.port() == Some(port));
+        assert!(!hislip_again(&mut h, false, false, port), "up already");
     }
 
     #[test]

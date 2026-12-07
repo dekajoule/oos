@@ -369,8 +369,7 @@ impl<P: crate::Program> Server<P> {
     pub fn set_open(&mut self, port: Option<u16>) {
         match port {
             Some(p) if self.l.is_none() => {
-                self.l = oos_system::net6::tcp_service(p, "HiSLIP");
-                if self.l.is_none() {
+                if !self.listen_again(p) {
                     eprintln!("oos-ui: HiSLIP port {} not available", p);
                 }
             }
@@ -383,6 +382,16 @@ impl<P: crate::Program> Server<P> {
                 self.live.clear();
             }
         }
+    }
+
+    /// A port that was still taken when it was opened (the oos-ui before this one, ending, #212): taken now if it is
+    /// free. True when that happened; nothing is said when it is still taken (it is tried again).
+    pub fn listen_again(&mut self, port: u16) -> bool {
+        if self.l.is_some() {
+            return false;
+        }
+        self.l = oos_system::net6::tcp_service(port, "HiSLIP");
+        self.l.is_some()
     }
 
     pub fn port(&self) -> Option<u16> {
@@ -718,6 +727,23 @@ mod tests {
             }
             assert!(TcpStream::connect(addr).is_err(), "nothing listens on {port}");
         }
+    }
+
+    // Break it catches: a port still held at the start (the oos-ui before, #212) leaves HiSLIP closed for good while
+    // its switch says on
+    #[test]
+    fn a_port_taken_at_the_start_is_taken_once_it_is_free() {
+        let held = oos_system::net6::tcp(0).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let mut h = Server::<crate::Line>::closed();
+        h.set_open(Some(port));
+        assert_eq!(h.port(), None, "the port is held");
+        assert!(!h.listen_again(port) && h.port().is_none());
+        drop(held);
+        assert!(h.listen_again(port));
+        assert_eq!(h.port(), Some(port));
+        assert!(!h.listen_again(port), "open already: nothing new");
+        h.set_open(None);
     }
 
     fn loopback() -> (Server<crate::Line>, std::net::SocketAddr) {

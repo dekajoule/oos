@@ -178,7 +178,8 @@ which shows the state in force: `on`, `on: this network` (no list), `applying` w
 HiSLIP (`remote.hislip`) is a switch of its own, independent of SCPI and VXI-11: switched on, the scope listens on
 TCP 4880, announces `_hislip._tcp` and names the `hislip0` resource in its LXI identification; switched off (the
 default, and every value but `on`, `true` or `1`), the port closes with its connections and sessions and both
-entries go. The firewall has no port rule for it, as for the other services: a switch that is off is a closed port.
+entries go. A port still held at the start (the oos-ui before, ending) is tried again once a second while the switch
+is on, as for the web remote and SCPI. The firewall has no port rule for it, as for the other services: a switch that is off is a closed port.
 A computer (`--serve`, or oos-ui without the scope) always serves HiSLIP, on 4880 or `--hislip-port`, and no VXI-11
 ([ADR 0024](adr/system/0024-vxi11-on-the-scope-hislip-on-a-computer-own-discovery.md)). The switch is tested on the
 host; HiSLIP on a scope is not yet verified on hardware. When the synchronous connection finishes closing, the server releases its session and closes the paired asynchronous
@@ -523,7 +524,7 @@ its place before new ones are taken. There is no
 DHCPv6 and no static IPv6 address: a network that hands out addresses only by DHCPv6 leaves the scope with its
 link-local address.
 
-**Services.** The web remote (8080), SCPI (5555) and VXI-11 (111, 9009) listen on `[::]`, which takes IPv4 too
+**Services.** The web remote (8080), SCPI (5555), VXI-11 (111, 9009) and HiSLIP (4880, when on) listen on `[::]`, which takes IPv4 too
 (`net6.rs`; an IPv4 peer appears as `::ffff:a.b.c.d`, which `net.allow` maps back). Dropbear (22) listens on both
 too (`oos-ssh`). mDNS publishes an AAAA record for each IPv6 address of the interface asked on, link-local included, and
 answers questions over IPv6. Without `net.ipv6 = on` it has no IPv6 socket and no AAAA record. The web

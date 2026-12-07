@@ -4,6 +4,8 @@
 - Date: 2026-12-07
 - Category: system (touches code: ADR 0022)
 
+Amends ADR 0024 for the scope. When this record is accepted, ADR 0024 becomes "accepted, amended by ADR 0102".
+
 ## Context
 
 ADR 0024 keeps HiSLIP (IVI-6.1, TCP 4880) off the scope: VXI-11 is what older VISA installations and LXI tools
@@ -24,6 +26,8 @@ every network service its own switch and the `net.allow` check.
   value keeps it off.
 - **A computer always serves HiSLIP**, as before: it has no VXI-11 in its place (ADR 0024); the switch counts on the
   scope only.
+- **Tried again while its port is taken.** A port still held at the start (the oos-ui before, ending) is tried
+  again once a second while the switch is on, as for the web remote and SCPI; discovery follows when it comes up.
 - **The same limits as the other transports.** HiSLIP checks `net.allow` per connection and closes the connections a
   new list leaves out (ADR 0025). The firewall gets no port rule of its own: as for SCPI and VXI-11, a service switched
   off is a closed port, and the firewall limits by address.
