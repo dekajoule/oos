@@ -1,6 +1,6 @@
 # ADR 0024: VXI-11 on the scope, HiSLIP on a computer; found by mDNS / DNS-SD and LXI identification
 
-- Status: accepted
+- Status: accepted, amended by ADR 0102 (HiSLIP on the scope with its own switch, off by default)
 - Date: 2026-11-15
 - Category: system (touches code: ADR 0022)
 

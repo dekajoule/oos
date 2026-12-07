@@ -155,13 +155,15 @@ System > Network > Remote services has a switch for each service, next to where 
 | Web remote | 8080 | live picture, keys and touch, downloads, LXI identification, MCP, **the update page** |
 | SCPI | 5555 (TCP) | the SCPI commands |
 | VXI-11 | 111 (portmapper, TCP and UDP) and 9009 | SCPI through VISA (LXI instruments) |
+| HiSLIP | 4880 (TCP) | SCPI through VISA, `TCPIP::<name>.local::hislip0::INSTR`; **off by default** |
 | SSH | 22 | a root shell with the scope's own password or a trusted key (section 7); **SSH settings** next to it |
 | USB network | the rear USB port | a network link to the computer on the cable: the services above at the scope's address on it ([usb-device.md](usb-device.md)); **USB address** next to it |
 
 Every route of the web remote, with what it answers and its mark, is in [http.md](http.md).
 
-Web remote, SCPI and VXI-11 are on by default, SSH is off unless the image or the user switches it on, and USB
-network is off until it has run on more units (ADR 0010). A service
+Web remote, SCPI and VXI-11 are on by default, SSH is off unless the image or the user switches it on, HiSLIP is off
+until it has run on a unit ([ADR 0102](adr/system/0102-hislip-on-the-scope-is-a-switch-of-its-own-off-by-default.md)),
+and USB network is off until it has run on more units (ADR 0010). A service
 switched off closes its port at once, with the connections on it. Switching off the web remote also takes away the
 update page: an update then comes from a USB stick. SSH is the only shell on the network: `rcS` starts it at power-on
 (`/bin/oos-ssh`, which reads `remote.ssh` from `/oos/system.conf`), and oos-ui starts or stops it when its switch
@@ -173,8 +175,13 @@ The last row: **Allowed**, the addresses that may reach the scope (`net.allow`, 
 which shows the state in force: `on`, `on: this network` (no list), `applying` while a change is being put in force,
 `failed: see the log` when the firewall or SSH could not follow it.
 
-HiSLIP runs on a computer only ([ADR 0024](adr/system/0024-vxi11-on-the-scope-hislip-on-a-computer-own-discovery.md)).
-When the synchronous connection finishes closing, the server releases its session and closes the paired asynchronous
+HiSLIP (`remote.hislip`) is a switch of its own, independent of SCPI and VXI-11: switched on, the scope listens on
+TCP 4880, announces `_hislip._tcp` and names the `hislip0` resource in its LXI identification; switched off (the
+default, and every value but `on`, `true` or `1`), the port closes with its connections and sessions and both
+entries go. The firewall has no port rule for it, as for the other services: a switch that is off is a closed port.
+A computer (`--serve`, or oos-ui without the scope) always serves HiSLIP, on 4880 or `--hislip-port`, and no VXI-11
+([ADR 0024](adr/system/0024-vxi11-on-the-scope-hislip-on-a-computer-own-discovery.md)). The switch is tested on the
+host; HiSLIP on a scope is not yet verified on hardware. When the synchronous connection finishes closing, the server releases its session and closes the paired asynchronous
 connection in the same pass. If the client closes only its write side, accepted replies drain in order before the
 synchronous connection closes. Closing the asynchronous connection first leaves the synchronous connection usable.
 
@@ -272,6 +279,7 @@ net.show_addr = off           # System > Network > Show address: the LAN and WLA
 remote.web = on
 remote.scpi = on
 remote.vxi11 = on
+remote.hislip = off           # HiSLIP on TCP 4880 (section 4); off by default
 remote.ssh = off
 ssh.password = on
 remote.mdns = on              # mDNS and DNS-SD (4.1)
@@ -291,7 +299,7 @@ setting on the scope.
 
 | Key | Default | What |
 |---|---|---|
-| `net.allow` | (none): this network only | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI and VXI-11 only from them. Without a list the firewall lets in link-local and the IPv4 and IPv6 prefixes on the link; `0.0.0.0/0 ::/0` lets in every address |
+| `net.allow` | (none): this network only | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI, VXI-11 and HiSLIP only from them. Without a list the firewall lets in link-local and the IPv4 and IPv6 prefixes on the link; `0.0.0.0/0 ::/0` lets in every address |
 | `net.ipv6` | `off` | `on`: stable IPv6 addresses, the services and mDNS on IPv6 too; any other value: no IPv6 on any interface but `lo` (section 8) |
 | `eth.mac` | `cid` | `cid`: from the card's CID as before; `vendor`: the LAN MAC in vendor.bin, as the stock system uses it; or an address `02:00:00:00:00:01` |
 
@@ -329,7 +337,7 @@ The link-local fallback address (169.254.x.y) is reachable without a list; with 
 **oos-ui** reads `net.allow` at the start; its servers share that list with Allowed, which sets it after a change
 (`netacl::Shared`). They apply it a second time per connection: `POST /update` and `/mcp` answer 403 to others as soon
 as the request head is in (the body is not read; each request is checked, so a change counts from the next one), SCPI,
-VXI-11 and HiSLIP (on a computer) close the connection. After a change they also close the connections they hold from
+VXI-11 and HiSLIP close the connection. After a change they also close the connections they hold from
 an address the new list leaves out. The page, the live picture, `/cmd`, the downloads and `POST /waveform` (a
 reference upload, nothing written to storage) stay open to the firewall's prefixes. Loopback is always allowed, and so
 is the computer on the USB cable. Without a list oos-ui's own check admits this network only, as the firewall, so the

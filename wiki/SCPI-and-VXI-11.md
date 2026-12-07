@@ -40,13 +40,13 @@ All of them end in the same SCPI interpreter, so a command behaves the same whic
 | **Raw socket** | TCP 5555 | `TCPIP::<scope>::5555::SOCKET` | scripts; the most direct way, recommended |
 | **VXI-11** | 111 (portmapper, TCP and UDP), core channel 9009 | `TCPIP::<scope>::INSTR` | VISA programs that expect an LXI instrument (NI-VISA, Keysight IO, pyvisa) |
 | **MCP** | 8080, `POST /mcp` | (none) | AI agents: JSON-RPC 2.0, tools `scpi` and `screenshot` |
-| **HiSLIP** | 4880 | `TCPIP::<host>::hislip0::INSTR` | only the desktop build on a computer, not on the scope |
+| **HiSLIP** | 4880 | `TCPIP::<host>::hislip0::INSTR` | VISA programs that want HiSLIP; on the scope only with its switch (off by default, not yet tried on a scope), always on the desktop build |
 
-`<scope>` is the scope's address or its name, e.g. `dho924s-123456.local` ([[Remote Control]] explains the name). Computers that browse for instruments find SCPI as `_scpi-raw._tcp` and VXI-11 as `_vxi-11._tcp`.
+`<scope>` is the scope's address or its name, e.g. `dho924s-123456.local` ([[Remote Control]] explains the name). Computers that browse for instruments find SCPI as `_scpi-raw._tcp`, VXI-11 as `_vxi-11._tcp` and HiSLIP, while it is on, as `_hislip._tcp`.
 
-**Switching them off:** System > Network > Remote services has a switch for SCPI and one for VXI-11 (and for the web remote, which carries MCP). A switched-off service closes its port at once.
+**Switching them on and off:** System > Network > Remote services has a switch for SCPI, one for VXI-11 and one for HiSLIP (and for the web remote, which carries MCP). SCPI and VXI-11 are on by default, HiSLIP is off. A switched-off service closes its port at once, with its connections.
 
-**Who may connect:** the key `net.allow` in `/oos/system.conf` (address prefixes such as `192.168.1.0/24`) lets SCPI and VXI-11 accept only those computers; others are disconnected. Without a list the scope's firewall lets in this network only (the networks the scope is on and link-local; [[Remote Control]] has how to open it wider). Loopback always works. Details: [docs/network.md, section 6](https://github.com/dekajoule/oos/blob/main/docs/network.md#6-firewall-remote-access-and-the-mac-address).
+**Who may connect:** the key `net.allow` in `/oos/system.conf` (address prefixes such as `192.168.1.0/24`) lets SCPI, VXI-11 and HiSLIP accept only those computers; others are disconnected. Without a list the scope's firewall lets in this network only (the networks the scope is on and link-local; [[Remote Control]] has how to open it wider). Loopback always works. Details: [docs/network.md, section 6](https://github.com/dekajoule/oos/blob/main/docs/network.md#6-firewall-remote-access-and-the-mac-address).
 
 **Limits:** 8 raw-socket clients and 8 VXI-11 connections (16 links) at once; a line can be up to 4 MiB.
 
@@ -484,7 +484,7 @@ After configuring, read back the settings and check `:SYST:ERR?`: an OOS value c
 
 | Symptom | What to check |
 |---|---|
-| connection refused | System > Network > Remote services: SCPI or VXI-11 on? `net.allow` set and your computer not in it? |
+| connection refused | System > Network > Remote services: SCPI, VXI-11 or HiSLIP on? `net.allow` set and your computer not in it? |
 | VISA does not find the scope | VXI-11 uses ports 111 and 9009: a firewall between must let both through. Try the raw socket `TCPIP::<scope>::5555::SOCKET` |
 | `.local` name not found | mDNS on (Remote services)? Same network? Use the IP address from System > Network |
 | query hangs | the line must end in `\n`; for pyvisa set `read_termination = '\n'` on SOCKET resources |

@@ -7,7 +7,7 @@
 //! The HTTP service (`_http._tcp`) and the LXI service (`_lxi._tcp`) carry `path=/lxi/identification`,
 //! the identification page the web server already serves. Beside that, each listener that is actually
 //! up is announced: the SCPI socket (`_scpi-raw._tcp`), VXI-11 (`_vxi-11._tcp`, on the scope, where port
-//! 111 is free) and HiSLIP (`_hislip._tcp`, on a computer).
+//! 111 is free) and HiSLIP (`_hislip._tcp`, on a computer, and on the scope with its switch).
 
 use std::net::SocketAddrV4;
 use std::net::{Ipv4Addr, UdpSocket};
