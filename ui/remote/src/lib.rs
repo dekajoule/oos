@@ -1,8 +1,9 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! oos-remote: the remote transports of oos-ui (ADR 0064): VXI-11 on the scope, HiSLIP on a computer, the web server,
-//! and their announcement by mDNS / DNS-SD and LXI (ADR 0024). A transport only frames messages (ADR 0022). VXI-11 and
+//! oos-remote: the remote transports of oos-ui (ADR 0064): VXI-11 on the scope, HiSLIP on a computer (and on the
+//! scope with its switch, ADR 0102), the web server, and their announcement by mDNS / DNS-SD and LXI (ADR 0024). A
+//! transport only frames messages (ADR 0022). VXI-11 and
 //! HiSLIP take a program message from their client, hand it to the one SCPI interpreter of oos-ui as a `Program`, and
 //! send back what the interpreter answered. The web server reads HTTP requests, keeps their limits and sends the
 //! answers; what a route answers from the screen (its state, files, pictures, MCP) it asks oos-ui through

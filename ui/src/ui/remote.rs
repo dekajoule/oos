@@ -4,8 +4,8 @@
 //! System > Network > Remote services: which of the network services run, each switch next to the line that says
 //! where to reach it. The choice is a setting of the scope (`/oos/system.conf`, `remote.*`); `main.rs` opens and closes
 //! the ports from it, `crate::ssh` the SSH server, whose page is ui/ssh.rs. Web, SCPI and VXI-11 are on by default;
-//! SSH, the only shell on the network (there is no telnet, ADR 0054), is off unless the image or the user switches it
-//! on.
+//! HiSLIP is off until it ran on a unit (`remote.hislip`, ADR 0102); SSH, the only shell on the network (there is no
+//! telnet, ADR 0054), is off unless the image or the user switches it on.
 //!
 //! The last row: the mDNS responder (`crate::mdns`, on by default: it answers on the local link only) next to the
 //! scope's name on the network, `dho924s-123456.local` (`net.name`). The name is also the kernel's host name, which
@@ -71,6 +71,7 @@ impl Ui {
             Item::RemWeb,
             Item::RemScpi,
             Item::RemVxi,
+            Item::RemHislip,
             Item::RemSsh,
             Item::RemMdns,
             Item::RemUsb,
@@ -78,6 +79,7 @@ impl Ui {
             Item::NetWeb,
             Item::RemScpiInfo,
             Item::RemVxiInfo,
+            Item::RemHislipInfo,
             Item::Open(MenuId::Ssh),
             Item::RemName,
             Item::RemUsbAddr,
@@ -90,6 +92,7 @@ impl Ui {
             Item::RemWeb
             | Item::RemScpi
             | Item::RemVxi
+            | Item::RemHislip
             | Item::RemSsh
             | Item::RemMdns
             | Item::RemUsb
@@ -425,8 +428,15 @@ impl Ui {
 
     /// Rows that are only text.
     pub(super) fn remote_text(it: Item) -> bool {
-        matches!(it, Item::NetWeb | Item::RemScpiInfo | Item::RemVxiInfo | Item::RemUsbAddr | Item::RemFirewall)
-            || Self::ssh_text(it)
+        matches!(
+            it,
+            Item::NetWeb
+                | Item::RemScpiInfo
+                | Item::RemVxiInfo
+                | Item::RemHislipInfo
+                | Item::RemUsbAddr
+                | Item::RemFirewall
+        ) || Self::ssh_text(it)
     }
 
     pub(super) fn remote_label(it: Item) -> Option<&'static str> {
@@ -435,6 +445,7 @@ impl Ui {
             Item::RemWeb => "Web remote",
             Item::RemScpi => "SCPI",
             Item::RemVxi => "VXI-11",
+            Item::RemHislip => "HiSLIP",
             Item::RemSsh => "SSH",
             Item::RemMdns => "mDNS",
             Item::RemName => "Name",
@@ -443,7 +454,7 @@ impl Ui {
             Item::RemUsb => "USB network",
             Item::RemUsbAddr => "USB address",
             Item::NetWeb => "Address",
-            Item::RemScpiInfo | Item::RemVxiInfo => "Port",
+            Item::RemScpiInfo | Item::RemVxiInfo | Item::RemHislipInfo => "Port",
             _ => return Self::ssh_label(it),
         })
     }
@@ -455,6 +466,7 @@ impl Ui {
             Item::RemWeb => on_off(s.remote_web),
             Item::RemScpi => on_off(s.remote_scpi),
             Item::RemVxi => on_off(s.remote_vxi11),
+            Item::RemHislip => on_off(s.remote_hislip),
             Item::RemSsh => on_off(s.remote_ssh),
             Item::RemMdns => on_off(s.remote_mdns),
             Item::RemName => self.name_value(),
@@ -471,6 +483,7 @@ impl Ui {
             Item::NetWeb => format!("http://{}:8080", self.net.addr),
             Item::RemScpiInfo => port(s.remote_scpi, "5555 (TCP)".into()),
             Item::RemVxiInfo => port(s.remote_vxi11, format!("111 and {} (LXI)", crate::net::VXI11_CORE_PORT)),
+            Item::RemHislipInfo => port(s.remote_hislip, "4880 (TCP)".into()),
             _ => return self.ssh_value(it),
         })
     }
@@ -492,6 +505,7 @@ impl Ui {
             Item::RemWeb => (&mut s.remote_web, "Web remote"),
             Item::RemScpi => (&mut s.remote_scpi, "SCPI"),
             Item::RemVxi => (&mut s.remote_vxi11, "VXI-11"),
+            Item::RemHislip => (&mut s.remote_hislip, "HiSLIP"),
             Item::RemSsh => (&mut s.remote_ssh, "SSH"),
             Item::RemMdns => (&mut s.remote_mdns, "mDNS"),
             Item::RemUsb => (&mut s.usb_net, "USB network"),
@@ -523,12 +537,13 @@ mod tests {
         let mut u = crate::ui::testkit::demo_ui();
         u.open_menu(MenuId::Remote);
         let d = u.dlg_layout().unwrap();
-        // two columns of seven: each switch has its address, port, settings or name on the same row, the address list
+        // two columns of eight: each switch has its address, port, settings or name on the same row, the address list
         // its firewall
         for (sw, info) in [
             (Item::RemWeb, Item::NetWeb),
             (Item::RemScpi, Item::RemScpiInfo),
             (Item::RemVxi, Item::RemVxiInfo),
+            (Item::RemHislip, Item::RemHislipInfo),
             (Item::RemSsh, Item::Open(MenuId::Ssh)),
             (Item::RemMdns, Item::RemName),
             (Item::RemUsb, Item::RemUsbAddr),
@@ -562,6 +577,26 @@ mod tests {
         u.select_option(Item::RemUsb, "On");
         assert!(u.sys.usb_net);
         assert_ne!(u.value(Item::RemUsbAddr), "off");
+    }
+
+    // Break it catches: HiSLIP on the scope by default (not yet verified on a unit, ADR 0102), a switch that is not
+    // saved (main.rs would not open the port, and the next start would forget it), a port row that does not follow it
+    #[test]
+    fn hislip_is_off_until_switched_on_and_its_port_follows() {
+        let dir = crate::ui::testkit::Scratch::new("ui-hislip");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("system.conf");
+        let mut u = crate::ui::testkit::demo_ui();
+        u.sys_path = Some(path.clone());
+        assert!(!u.sys.remote_hislip, "HiSLIP off by default");
+        assert_eq!((u.value(Item::RemHislip), u.value(Item::RemHislipInfo)), ("Off".into(), "off".into()));
+        u.select_option(Item::RemHislip, "On");
+        assert!(u.sys.remote_hislip && crate::sysconf::SysConf::load(&path).remote_hislip);
+        assert_eq!(u.value(Item::RemHislipInfo), "4880 (TCP)");
+        assert_eq!(u.toast.as_ref().unwrap().0, "HiSLIP on");
+        u.select_option(Item::RemHislip, "Off");
+        assert!(!crate::sysconf::SysConf::load(&path).remote_hislip);
+        assert_eq!(u.value(Item::RemHislipInfo), "off");
     }
 
     #[test]

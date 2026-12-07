@@ -1590,12 +1590,13 @@ fn drain_queue(g: &mut crate::board::Shared, max: usize, c: &crate::board::pipe:
     // the thread decodes no more than this of a batch (the record takes one more)
     g.take = max + 1;
     let stamp = g.stamp;
-    // a re-read frame was never an acquisition of its own: it leaves uncounted (`Frame::reread`)
-    let stale = g.queue.iter().filter(|f| f.stamp != stamp && !f.reread).count() as u64;
+    // a re-read frame was never an acquisition of its own, the workers count a record they draw with its batch: they
+    // leave uncounted (`Frame::queue_counts`)
+    let stale = g.queue.iter().filter(|f| f.stamp != stamp && f.queue_counts()).count() as u64;
     g.queue.retain(|f| f.stamp == stamp);
     let n = g.queue.len().saturating_sub(1);
     let skip = n.saturating_sub(max);
-    let untaken = g.queue.drain(..skip).filter(|f| !f.reread).count() as u64;
+    let untaken = g.queue.drain(..skip).filter(|f| f.queue_counts()).count() as u64;
     g.dropped += stale + untaken;
     c.exclude(Cause::ObsoleteView, stale);
     c.exclude(Cause::NotTaken, untaken);
@@ -1644,6 +1645,20 @@ mod request_tests {
         g.queue.extend([frame(2, true), frame(2, false), frame(2, false), frame(2, false)]);
         assert_eq!(drain_queue(&mut g, 1, &c).len(), 1);
         assert_eq!((c.by_cause().1, g.dropped), (1, 1));
+    }
+
+    // Break it catches (draw-pipeline plan, step 2a): the drain counting a record the deposit workers count with their
+    // batch (`Frame::drawn`) as an obsolete view or as not taken.
+    #[test]
+    fn the_drain_never_counts_a_record_the_workers_draw() {
+        use crate::board::pipe::Counters;
+        let c = Counters::default();
+        let mut g = crate::board::Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp| crate::board::Frame { stamp, drawn: true, ..Default::default() };
+        g.queue.extend([frame(1), frame(2), frame(2), frame(2)]);
+        // one stale, one not taken, one taken, the newest stays: none of them counted here
+        let got = drain_queue(&mut g, 1, &c);
+        assert_eq!((got.len(), g.queue.len(), c.by_cause().1, g.dropped), (1, 1, 0, 0));
     }
 
     #[test]

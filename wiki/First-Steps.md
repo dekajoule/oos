@@ -222,6 +222,9 @@ channel and pass, with 4 passes. Results go to `/oos/cal` as one complete set an
 which are never changed. A run that is cut off (power off, crash) leaves either the set before or the new complete set
 in use, never a mix of the two; an older OOS release reads the calibration from before the first set.
 
+From the second press of Start the item is **Cancel** and the top bar shows CAL; a further Start is refused until
+the run ends. A run uses the newest set at its start, also one saved meanwhile by `oos-fpgad selfcal --save`.
+
 ## STOP and RUN
 
 STOP keeps the accepted capture for RAW export and full-record measurements while pan and zoom change the screen
