@@ -47,6 +47,7 @@ VARIANTS = {
     "arm-pause": {"mho-arm-pause-ms": "25"},
     "s1000-stock": {"mho-s1000-stock": ""},
     "no-adc-sync": {"mho-no-adc-sync": ""},
+    "sync-delay": {"mho-adc-sync-delay": ""},
 }
 VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v} | {"mho-poke"})
 # set-up words to try at the rates where frames come on the wrong slope (`--pokes`): name, lines of /oos/mho-poke.

@@ -304,9 +304,155 @@ pub fn core_align(bus: &mut dyn Bus, base_1014: u32) -> CoreAlign {
     CoreAlign { codes, words }
 }
 
+/// The ADC register whose bits 10:8 hold the ADC's sync delay (0 to 7), and the one whose bit 1 tells after a sync
+/// whether the ADC met it (protocols/mho-acquisition.md, "ADC sync delay"). Neither has a write mask.
+pub const SYNC_DELAY: u32 = 0x06;
+const SYNC_FIELD: u16 = 0x7 << 8;
+pub const SYNC_STATUS: u32 = 0x07;
+const SYNC_MET: u16 = 1 << 1;
+/// The wait after each new delay, in microseconds, and between the sync pulse's writes.
+const SYNC_SETTLE_US: u64 = 20_000;
+const SYNC_PULSE_US: u64 = 200;
+/// 0x1000 bit 1: the ADCs' sync, pulsed 0, 1, 0.
+const SYNC_BIT: u32 = 1 << 1;
+
+/// What the sync-delay search read and chose: per ADC the status bit after each delay 0..7, the delay taken (None
+/// when no step from 1 to 0 was found) and the register value written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncDelay {
+    pub met: [[bool; 8]; 2],
+    pub chosen: [Option<u16>; 2],
+    pub words: [u16; 2],
+}
+
+impl SyncDelay {
+    pub fn line(&self) -> String {
+        let bits = |m: &[bool; 8]| m.iter().map(|&b| if b { '1' } else { '0' }).collect::<String>();
+        format!(
+            "ADC sync delay: ADC 0 met {} -> {:?}, ADC 1 met {} -> {:?}; register {:#04x} = {:#06x} {:#06x}",
+            bits(&self.met[0]),
+            self.chosen[0],
+            bits(&self.met[1]),
+            self.chosen[1],
+            SYNC_DELAY,
+            self.words[0],
+            self.words[1]
+        )
+    }
+}
+
+/// The delay taken from the status bits: the last delay before the bit goes from 1 to 0, searched from `from`.
+pub fn sync_choice(met: &[bool; 8], from: usize) -> Option<u16> {
+    (from.max(1)..8).find(|&d| met[d - 1] && !met[d]).map(|d| d as u16 - 1)
+}
+
+/// Searches each ADC's sync delay as the stock start is assumed to (protocols/mho-acquisition.md, "ADC sync delay"):
+/// for each delay 0..7 the delay written into `SYNC_DELAY` bits 10:8 of `reg06` (the recording's), a wait, a sync pulse
+/// on 0x1000 bit 1 (`s1000` the shadow without it), and `SYNC_STATUS` bit 1 read. ADC 0 takes the last delay before the
+/// bit goes from 1 to 0, ADC 1 the same searched above ADC 0's; an ADC without such a step keeps the recording's value.
+/// A last sync pulse follows. The acquisition must be stopped.
+pub fn sync_delay(bus: &mut dyn Bus, reg06: [u16; 2], s1000: u32, sleep_us: &mut dyn FnMut(u64)) -> SyncDelay {
+    let spi = |bus: &mut dyn Bus, words: Option<[(u32, u32); 2]>, sleep_us: &mut dyn FnMut(u64)| {
+        for (o, w) in words.into_iter().flatten() {
+            bus.wr(o, w);
+            sleep_us(acq::ADC_SPI_WAIT_US);
+        }
+    };
+    let pulse = |bus: &mut dyn Bus, sleep_us: &mut dyn FnMut(u64)| {
+        for v in [s1000 & !SYNC_BIT, s1000 | SYNC_BIT, s1000 & !SYNC_BIT] {
+            bus.wr(0x1000, v);
+            sleep_us(SYNC_PULSE_US);
+        }
+    };
+    let with = |n: usize, d: u16| (reg06[n] & !SYNC_FIELD) | (d & 7) << 8;
+    let mut met = [[false; 8]; 2];
+    for (n, m) in met.iter_mut().enumerate() {
+        for (d, bit) in m.iter_mut().enumerate() {
+            spi(bus, acq::adc_write(n as u32, SYNC_DELAY, with(n, d as u16)), sleep_us);
+            sleep_us(SYNC_SETTLE_US);
+            pulse(bus, sleep_us);
+            spi(bus, acq::adc_read(n as u32, SYNC_STATUS), sleep_us);
+            let x = bus.rd(acq::ADC_SPI_READ);
+            *bit = x & acq::ADC_SPI_VALID != 0 && x as u16 & SYNC_MET != 0;
+        }
+    }
+    let first = sync_choice(&met[0], 1);
+    let chosen = [first, first.and_then(|d| sync_choice(&met[1], d as usize + 1))];
+    let words = [0, 1].map(|n| chosen[n].map_or(reg06[n], |d| with(n, d)));
+    for (n, &w) in words.iter().enumerate() {
+        spi(bus, acq::adc_write(n as u32, SYNC_DELAY, w), sleep_us);
+    }
+    pulse(bus, sleep_us);
+    SyncDelay { met, chosen, words }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Break it catches: the delay taken on the wrong side of the step from 1 to 0, ADC 1 searched from 0 instead of
+    // above ADC 0's delay, an ADC without a step given a delay.
+    #[test]
+    fn the_sync_delay_is_the_last_before_the_status_bit_drops() {
+        let m = |s: &str| -> [bool; 8] { std::array::from_fn(|i| s.as_bytes()[i] == b'1') };
+        assert_eq!(sync_choice(&m("11100000"), 1), Some(2));
+        assert_eq!(sync_choice(&m("00111000"), 1), Some(4));
+        assert_eq!(sync_choice(&m("11111111"), 1), None);
+        assert_eq!(sync_choice(&m("00000000"), 1), None);
+        // ADC 1 searched above ADC 0's delay 2: its step at 1 is not taken, the one at 6 is
+        assert_eq!(sync_choice(&m("10000011"), 3), None);
+        assert_eq!(sync_choice(&m("11001110"), 3), Some(6));
+    }
+
+    /// Two ADCs behind the SPI bridge whose sync status bit is 1 for the delays in `met[adc]`.
+    struct Adcs {
+        met: [[bool; 8]; 2],
+        reg06: [u16; 2],
+        answer: u32,
+        writes: Vec<(u32, u32)>,
+    }
+
+    impl Bus for Adcs {
+        fn wr(&mut self, off: u32, v: u32) {
+            self.writes.push((off, v));
+            if off == acq::ADC_SPI && v & (1 << 26) == 0 {
+                let n = if v & (1 << 25) != 0 { 1 } else { 0 };
+                let reg = (v >> 16) & 0x7f;
+                if v & (1 << 23) != 0 && reg == SYNC_STATUS {
+                    let d = ((self.reg06[n] >> 8) & 7) as usize;
+                    self.answer = acq::ADC_SPI_VALID | if self.met[n][d] { 2 } else { 0 };
+                } else if v & (1 << 23) == 0 && reg == SYNC_DELAY {
+                    self.reg06[n] = v as u16;
+                }
+            }
+        }
+        fn rd(&mut self, off: u32) -> u32 {
+            if off == acq::ADC_SPI_READ {
+                self.answer
+            } else {
+                0
+            }
+        }
+    }
+
+    // Break it catches: a delay written into other bits than 10:8 or the rest of the register lost, the status read
+    // before the sync pulse, the chosen delays not written back, no last sync pulse.
+    #[test]
+    fn the_sync_delay_search_writes_each_delay_and_keeps_the_chosen_one() {
+        let m = |s: &str| -> [bool; 8] { std::array::from_fn(|i| s.as_bytes()[i] == b'1') };
+        let mut b = Adcs { met: [m("11100000"), m("00011110")], reg06: [0, 0], answer: 0, writes: Vec::new() };
+        let r = sync_delay(&mut b, [0x1234, 0x0034], 0x80, &mut |_| {});
+        assert_eq!(r.chosen, [Some(2), Some(6)]);
+        assert_eq!(r.words, [0x1234 & !0x700 | 0x200, 0x0634]);
+        assert_eq!(b.reg06, r.words);
+        let pulses: Vec<u32> = b.writes.iter().filter(|w| w.0 == 0x1000).map(|w| w.1).collect();
+        assert_eq!(pulses.len(), 3 * 17);
+        assert_eq!(&pulses[pulses.len() - 3..], [0x80, 0x82, 0x80]);
+        // ADC 0 without a step: both keep the recording's value
+        let mut b = Adcs { met: [m("11111111"), m("11100000")], reg06: [0, 0], answer: 0, writes: Vec::new() };
+        let r = sync_delay(&mut b, [0x0300, 0x0500], 0, &mut |_| {});
+        assert_eq!((r.chosen, r.words), ([None, None], [0x0300, 0x0500]));
+    }
 
     // Break it catches: a field taken from another bit than the code's low two, the enable bits missing, the rule for
     // a field of 2 left out or applied in the wrong order.

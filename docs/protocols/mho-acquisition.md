@@ -165,6 +165,16 @@ At a cold start the application pulses 0x2003c (1, 5 ms, 0; assumed: the link re
 link takes the place of the DHO's lane alignment (adc-spu-init.md); the ADC bit slip words 0x101c and 0x102c point to a
 remaining alignment step.
 
+**ADC sync delay.** Each ADC has a sync delay in ADC register 0x06 bits 10:8 (0 to 7). **Assumed** (not traced): the
+stock start steps it from 0 to 7 for each ADC before the data lines' calibration: after each step 20 ms, a pulse of
+0x1000 bit 1 (0, 1, 0 with 200 us between), then ADC register 0x07 bit 1 read. The delay taken is the last one before
+that bit goes from 1 to 0; ADC 1's search starts above ADC 0's delay; a last pulse follows. Under OOS the recording's
+0x06 is written back unchanged, and ADC register 0x07 read 0x0000 or 0x0001 after the start where the stock system read
+0x0002 (skluehspies' MHO98, mho-dev-74 to -76, issue #491). **Assumed:** a sync delay that does not fit the start puts
+the lanes' words a few words apart (the pairs of sample positions out of step at 4 GSa/s, section 11). From
+mho-dev-77 on a file `/oos/mho-adc-sync-delay` makes the start search it so (`datalines::sync_delay`) and every setting
+keep it; the log shows the bit at each delay and the delay taken. Not yet verified on hardware, so not the default.
+
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
 14 to 27 (both bits and mask 0xffff: every line). A write with bit 28 or 29 loads the tap into the masked lines of the

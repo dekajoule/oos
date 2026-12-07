@@ -52,6 +52,10 @@ const DELAY_ONE_LANE: &str = "/oos/mho-delay-one-lane";
 /// The ADCs' data lines are calibrated once at the start (`datalines::calibrate`; verified on an MHO934, mho-dev-57,
 /// issue #248), unless this file is there.
 const ADC_LINES_OFF: &str = "/oos/mho-adc-lines-off";
+/// With this file there the start searches each ADC's sync delay before the data lines' calibration
+/// (`datalines::sync_delay`) and every setting keeps it; without it the recording's delay stays (mho-dev-77; not yet
+/// verified on hardware, so not the default, ADR 0010).
+const ADC_SYNC_DELAY: &str = "/oos/mho-adc-sync-delay";
 /// The ADCs' alignment words are measured once at the start, after the data lines, as the stock start does
 /// (`datalines::core_align`), and go to both ADCs after every plan in place of the recording's (verified on an MHO98
 /// and an MHO934, mho-dev-70, issues #491 and #4), unless this file is there.
@@ -418,6 +422,23 @@ fn adc_lines(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
     }
 }
 
+/// Each ADC's sync delay searched as the stock start is assumed to (`datalines::sync_delay`) when `ADC_SYNC_DELAY` is
+/// there; what it read and chose goes to the log. None (the recording's delay) otherwise.
+fn sync_delay(bar: &mut Bar1, s: &snapshot::Snapshot, s1000: u32, status: &dyn Fn(String)) -> Option<[u16; 2]> {
+    if !std::path::Path::new(ADC_SYNC_DELAY).exists() {
+        return None;
+    }
+    let reg = datalines::SYNC_DELAY as u8;
+    let [Some(&a), Some(&b)] = [0, 1].map(|n| s.adc[n].get(&reg)) else {
+        status("MHO900: ADC sync delay: register 0x06 not in the snapshot; the recording's".into());
+        return None;
+    };
+    let r = datalines::sync_delay(bar, [a, b], s1000, &mut |us| std::thread::sleep(Duration::from_micros(us)));
+    eprintln!("oos-ui mho: {}", r.line());
+    status(format!("MHO900: ADC sync delay searched: {:?} {:?}", r.chosen[0], r.chosen[1]));
+    Some(r.words)
+}
+
 /// The ADCs' alignment words measured as the stock start does (`datalines::core_align`), unless `ADC_CORE_ALIGN_OFF`
 /// is there; the codes and the words go to the log.
 fn core_align(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) -> Option<[u32; 2]> {
@@ -455,15 +476,16 @@ fn run(out: &HwShared) {
     };
     let Some((s, settings, mut bar, mut c2h)) = open(&status) else { return };
     let (settings, mut afe) = with_afe(settings, &status);
+    let mut sh = s.shadows();
+    if std::path::Path::new(S1000_STOCK).exists() {
+        sh.s1000 = snapshot::S1000;
+    }
+    let sync = sync_delay(&mut bar, &s, sh.s1000, &status);
     adc_lines(&mut bar, &s, &status);
     let core = core_align(&mut bar, &s, &status);
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
     let (mut now, mut front) = (Now::recorded(&s, depth), Front::default());
-    let mut sh = s.shadows();
-    if std::path::Path::new(S1000_STOCK).exists() {
-        sh.s1000 = snapshot::S1000;
-    }
     let adc_sync = !std::path::Path::new(NO_ADC_SYNC).exists();
     let variant = arm_variant();
     let mut applied: Option<super::Want> = None;
@@ -513,7 +535,7 @@ fn run(out: &HwShared) {
                 if !w.chans.is_empty() {
                     match plan_for(st, &w, fast, roll) {
                         Ok((p, k)) => {
-                            apply(&mut bar, afe.as_mut(), &mut front, &p, (sh.s1000, adc_sync), core);
+                            apply(&mut bar, afe.as_mut(), &mut front, &p, (sh.s1000, adc_sync), core, sync);
                             // the plan wrote the recorded level words (the stock level, 0 V): the screen's again
                             trig_set = None;
                             keep_1154 = p.fpga.iter().find(|w| w.0 == 0x1154).map_or(keep_1154, |w| w.1);
@@ -799,10 +821,16 @@ fn apply(
     p: &Plan,
     (s1000, adc_sync): (u32, bool),
     core: Option<[u32; 2]>,
+    sync: Option<[u16; 2]>,
 ) {
     let wait = || std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
     for (n, regs) in p.adc.iter().enumerate() {
         for (&r, &v) in regs {
+            // the searched sync delay, not the recording's (`ADC_SYNC_DELAY`)
+            let v = match sync {
+                Some(w) if r as u32 == datalines::SYNC_DELAY => w[n],
+                _ => v,
+            };
             let read = |bar: &mut Bar1| {
                 for (off, w) in acq::adc_read(n as u32, r as u32).into_iter().flatten() {
                     bar.wr(off, w);
