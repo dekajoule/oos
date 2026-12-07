@@ -1,4 +1,4 @@
 # Ed25519 public keys whose release statement marks an update package as a release of dekajoule/oos
 # (oos_hal::update::release, ADR 0106, docs/update.md "Release statement"): one 64-digit hex key per line. The secret
-# part lives only in the GitHub environment of the release job. No key yet: until the maintainer adds one, every
-# package reads as "not a release".
+# part lives only in the GitHub environment `release` of the release job (secret OOS_RELEASE_KEY), never in this tree.
+f6d11b6300abf6d1704bd712e32342f4154b2a193bab99a9d57c342a4a0a47e2  # id 23cf1546103e31fe, release key, 2026-12-07

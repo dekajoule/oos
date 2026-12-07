@@ -300,14 +300,14 @@ the shell; `oos-update install FILE --any-build` installs another signed package
 default and set by hand in a root shell (SSH): no menu, SCPI command or web page writes it.
 
 Host-tested (the statement's tests in `hal/src/update/release.rs`, `pack` and `verify` in
-`fpgad/tests/update_output.rs`); not yet run on a unit. `keys/release.pub` holds no key yet, so every package reads as
-"not a release" until the maintainer adds one.
+`fpgad/tests/update_output.rs`); not yet run on a unit. A package built before the release job signs reads as "not a
+release".
 
-Still to come, in the pull request that brings the key (ADR 0106):
+Still to come (ADR 0106):
 
-1. The maintainer creates the release key (`oos-update keygen --out ...`), adds its public line to
-   `keys/release.pub`, and stores the secret as `OOS_RELEASE_KEY` in a GitHub environment `release` that only tags
-   `v*` may use, with the maintainer as required reviewer.
+1. Done 2026-12-07: the maintainer created the release key (id `23cf1546103e31fe`, its public line in
+   `keys/release.pub`) and stored its secret as `OOS_RELEASE_KEY` in the GitHub environment `release` (tags `v*`
+   only, the maintainer as required reviewer).
 2. The job `draft-release` takes `environment: release` and, before the attestation of ADR 0103: attests
    `oos-<version>.img` alone, packs `oos-<version>.oosupd` again from that image with
    `oos-update pack --release v<version> --attestation <SHA-256 of that bundle> --release-key ...` and the community

@@ -28,6 +28,11 @@ What such a check has to live with:
 
 ## Decision
 
+The maintainer accepted this option (b) on 2026-12-07: a release key of our own (id `23cf1546103e31fe`, its public
+line in `keys/release.pub`), its secret `OOS_RELEASE_KEY` in the GitHub environment `release` (deployment policy: tags
+`v*` only; required reviewer: the maintainer), and packages without a checked statement warned about and installed,
+with `update.releases_only` off by default.
+
 **The release job signs a release statement with a release key, after attesting the image, and puts it into the
 package header; the scope checks that statement with the Ed25519 it already has.**
 
@@ -96,9 +101,9 @@ package signature, and an update offered over the web page or from a USB stick s
 
 ## Consequences
 
-- `keys/release.pub` is empty until the maintainer creates the release key (`oos-update keygen`), adds its public
-  line, and stores the secret in the environment `release` (secret `OOS_RELEASE_KEY`). Until then every package reads
-  as "not a release", which is true.
+- `keys/release.pub` holds the release key (id `23cf1546103e31fe`, 2026-12-07); its secret is only in the
+  environment `release` (secret `OOS_RELEASE_KEY`). Packages built before the release job signs read as "not a
+  release", which is true.
 - The release job changes ([update.md](../../update.md#release-statement), plan): two attestation steps, the image's
   first; `oos-update pack --release --attestation --release-key` on the runner; `tools/release-verify.py` checks that
   the package's `attestation` line names the bundle of its image's attestation. These come in their own pull request
