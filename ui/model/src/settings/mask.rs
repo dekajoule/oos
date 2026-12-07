@@ -11,10 +11,14 @@
 //! a new source drops the mask), and `mask_x` and `mask_y` (`:MASK:X` and `:MASK:Y` refuse a tolerance out of range,
 //! the menu steps by 0.04 div within it, and either builds the mask again).
 
-use super::{CustomIo, Scpi, Setting, Ty, Val};
+use super::{CustomIo, Resets, Scpi, Setting, Ty, Val};
 
 /// The slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 2] = [&ON, &TEST];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise: a failed mask test can stop
+/// the acquisition.
+const RESETS: Resets = Resets::Statistics;
 
 /// Written after `hist`.
 pub const ON: [Setting; 1] = [Setting {
@@ -25,6 +29,7 @@ pub const ON: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "The pass/fail test of the source against the mask. A mask needs accepted channel data; enabling it does \
           not prove a valid mask or a physical pass/fail result.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Bool(m.mask_on),
@@ -40,6 +45,7 @@ pub const TEST: [Setting; 2] = [
         label: "On fail",
         #[cfg(test)]
         doc: "What a failed waveform does: None goes on, Stop stops the acquisition.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.mask_stop),
@@ -53,6 +59,7 @@ pub const TEST: [Setting; 2] = [
         #[cfg(test)]
         doc: "Turns the mask round: the band becomes the forbidden region, and a waveform passes where it stays \
               outside it.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.mask_inv),

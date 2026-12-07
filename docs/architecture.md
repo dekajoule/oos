@@ -246,6 +246,7 @@ Threads:
 | bt | System > Network > Bluetooth's client of bluetoothd (`ui/src/ui/bt.rs` over `hal::bluez`): the state every 2 s, scan, pair, connect, forget, and the pairing agent's answers; started with the first look at the page, so the frame loop never waits on the radio |
 | analysis (opt-in) | not yet verified on hardware; enabled by `analysis.background = on` in `/oos/system.conf`. The live spectrum on the unit (`ui/src/ui/analysis/background.rs`, started next to `measure`): the FFTs of the newest record and the optional distortion, one job out and one record waiting, at most one result a frame and half of one core (`docs/reference-analysis.md`, live spectrum cadence); the frame loop folds the result into the trace and shows it. Slower cores (`placement::to_little_cores`) |
 | ntp | SNTP exchange and clock step when Time from NTP is on (`ui/system/src/sntp.rs`, the page in `ui/src/ui/time.rs`; `network.md`) |
+| bootcard-log | once at the start, on the scope only: runs `dmesg` and keeps the newest lines of SD cards added and removed for System info and `:SYSTem:CARD?` (`ui/system/src/bootcard.rs`, [boot.md](boot.md#the-boot-cards-bus-timing)); ends with that read, again only after a failed one when the page or the query asks |
 
 A thread of `Worker` or `Service` (`ui/src/ui/worker.rs`, `ui/src/ui/service.rs`), the measurement thread, the live
 picture's encoder, the Bode generator, the USB gadget's job and the held save of the control FIFO hold a

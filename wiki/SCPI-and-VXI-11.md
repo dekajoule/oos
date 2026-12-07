@@ -329,7 +329,7 @@ Values are in base units, phase in degrees from -180 to 180, duty and overshoot 
 | `:INVerter:ITEM? <item>[,src...]` | the inverter page's results |
 | `:DPT:ITEM? <item>[,V,I[,G]]` | double pulse: `VPEAK`, `IPEAK`, `EON`, `EOFF`, `TDON`, `TR`, `TDOFF`, `TF`, `QRR` |
 | `:BANDwidth:ITEM? <item>[,src]` | `RISE`, `BW`, `OVER` |
-| `:BODE:MODE[?] LOOP\|PSRR\|IMPedance`, `:BODE:UNIT[?] DB\|RATio`, `:BODE:AMPLitude[?] <Vpp>`, `:BODE:RUN ON\|OFF`, `:BODE:DATA?`, `:BODE:GENerator[?] "ip:port"` | Bode plot; RUN drives the generator |
+| `:BODE:MODE[?] LOOP\|PSRR\|IMPedance`, `:BODE:UNIT[?] DB\|RATio`, `:BODE:AMPLitude[?] <Vpp>`, `:BODE:RUN ON\|OFF`, `:BODE:DATA?`, `:BODE:GENerator[?] "ip:port"` | Bode plot; RUN drives the generator, a new MODE clears the points of the last sweep |
 | `:IDENtify?` | what Identify recognises in the signal |
 
 These are OOS functions, not stock Rigol commands. Their limits are in [reference analysis](https://github.com/dekajoule/oos/blob/main/docs/reference-analysis.md).
@@ -405,9 +405,9 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 |---|---|
 | `:DISPlay:TYPE[?]` | `DOTS\|VECTors\|AUTO` |
 | `:DISPlay:GRADing:TIME[?]` | `MIN`, `0.1`, `0.5`, `1`, `5`, `10`, `INFinite` |
-| `:DISPlay:WBRightness[?]`, `:GBRightness[?]`, `:RULers[?]`, `:COLor[?]` | waveform/grid brightness, rulers, colour grading |
+| `:DISPlay:WBRightness[?]`, `:GBRightness[?]`, `:RULers[?]`, `:COLor[?]` | waveform/grid brightness, rulers, colour grading; like `:DISPlay:TYPE` and `:GRADing:TIME` they keep the measurement statistics |
 | `:DISPlay:GRID[?]` | `FULL`, `HALF` (Light) or `NONE`. Changing the grid preserves accumulated measurement statistics and an armed Single capture. |
-| `:DISPlay:VIEW[?] <n>`, `:VIEW:COUNt[?] 1..4`, `:VIEW:MONitor[?] 0..4` | OOS: the views of Display > Views, and the one an HDMI monitor shows |
+| `:DISPlay:VIEW[?] <n>`, `:VIEW:COUNt[?] 1..4`, `:VIEW:MONitor[?] 0..4` | OOS: the views of Display > Views, and the one an HDMI monitor shows; a view of the same measurements over the same window keeps their statistics |
 | `:MASK:ENABle[?]`, `:SOURce[?]`, `:X[?]`, `:Y[?]`, `:CREate`, `:RESet`, `:OPERate[?]`, `:FAILed?`, `:PASSed?`, `:TOTal?` | mask test |
 | `:HISTogram:ENABle[?]`, `:TYPE[?]`, `:SOURce[?]`, `:STATistics:RESult?` | histogram of what is shown |
 
@@ -427,7 +427,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 | `:SYSTem:PIPeline:COUNt?` | frames acquired, drawn and left out, and why each left-out frame was left out, then the frames still on their way to the picture and the acquisitions lost to a failed read, whose number of frames is unknown (experimental); roll and scan pictures and hardware segments count as acquired, a frame STOP reads again counts neither as acquired nor as drawn |
 | `:SYSTem:PIPeline:PICTures?` | how many of the screen's steps showed a new picture, kept the last one because a batch was still being drawn, kept it because nothing new came, showed no waveform, or were steps of a recording session; and the time from handing a batch to the drawing workers until it is merged into the picture (not its acquisition, rendering or putting it on the panel): median and 99th percentile (experimental) |
 | `:SYSTem:GET? <key>`, `:SYSTem:SET <key> = <value>` | any setting by its setup key, also those without a command of their own (keys in [lib.rs of oos-store](https://github.com/dekajoule/oos/blob/main/ui/store/src/lib.rs)) |
-| `:SYSTem:CARD?` | the SD card's bus timing (such as `HS` or `SDR104`), its clock in Hz, the fastest timing the scope's device tree allows, and where it was read; the same as the lines Card bus and Card bus max in System info |
+| `:SYSTem:CARD?` | the SD card's bus timing (such as `HS` or `SDR104`), its clock in Hz, the fastest timing the scope's device tree allows, and where it was read; the same as the lines Card bus and Card bus max in System info. By default the timing comes from the kernel log (`LOG`) and the clock reads 0; the clock is there only when debugfs is mounted (`IOS`). Without a timing the answer is `UNKN` and the last field says why: `NONE`, `OFF`, `REMOVED`, `CONFLICT` or `PENDING` ([details](https://github.com/dekajoule/oos/blob/main/docs/scpi.md)) |
 | `:SYSTem:GRAPhics[?] CPU\|GPU` | System > Graphics |
 | `:SYSTem:AOUTput[?] TOUT\|PFAil\|OFF` | the rear AUX OUT: trigger out, pass/fail (where the mask or zone unit is there), or low |
 | `:SYSTem:LOG ON\|OFF` | measurement logger |

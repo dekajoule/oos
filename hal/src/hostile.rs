@@ -208,23 +208,32 @@ fn hostile_dbus_messages() {
     });
 }
 
-/// `bootcard::ios_timing`, `ios_clock` and `log_timing` (the SD host's `ios` file in debugfs and the kernel log): return
-/// for any text; a clock is above zero; the log's timing is that of a line that names the host.
+/// `bootcard::from_ios`, `ios_clock` and `log_card` (the SD host's `ios` file in debugfs and the kernel log): return
+/// for any text; a clock is above zero; `ios` names a timing only with the card powered on; the log's event is that of
+/// a line that names the host.
 #[test]
 fn hostile_bootcard_texts() {
-    use crate::bootcard;
-    let ios = "clock:\t\t150000000 Hz\nactual clock:\t148500000 Hz\nbus width:\t2 (4 bits)\ntiming spec:\t6 (sd uhs SDR104)\n";
-    let log = "[    1.9] mmc0: new high speed SDHC card at address 0001\nmmc1: new HS200 MMC card at address 0001\n";
+    use crate::bootcard::{self, LogCard, Source};
+    let ios = "clock:\t\t150000000 Hz\nactual clock:\t148500000 Hz\npower mode:\t2 (on)\nbus width:\t2 (4 bits)\n\
+        timing spec:\t6 (sd uhs SDR104)\n";
+    let log = "[    1.9] mmc0: new high speed SDHC card at address 0001\nmmc1: new HS200 MMC card at address 0001\n\
+        mmc0: card 0001 removed\n";
     let seeds: [&[u8]; 2] = [ios.as_bytes(), log.as_bytes()];
-    run("bootcard::ios_timing", &seeds, 1, |b| {
+    run("bootcard::from_ios", &seeds, 1, |b| {
         let text = String::from_utf8_lossy(b);
-        let _ = bootcard::ios_timing(&text);
+        let r = bootcard::from_ios(&text, None);
         if bootcard::ios_clock(&text) == Some(0) {
             return Err("a clock of 0 Hz".into());
         }
-        if bootcard::log_timing(&text, "mmc0").is_some() && !text.contains("mmc0: new ") {
-            return Err("a timing from a log that does not name the host".into());
+        if r.source == Source::Ios && !text.contains("power mode:") {
+            return Err("a timing of a card not shown powered on".into());
         }
-        Ok(())
+        match bootcard::log_card(&text, "mmc0") {
+            Some(LogCard::Added(_)) if !text.contains("mmc0: new ") => {
+                Err("a card of a log that does not name the host".into())
+            }
+            Some(LogCard::Removed) if !text.contains("mmc0: card ") => Err("a removal the log does not name".into()),
+            _ => Ok(()),
+        }
     });
 }

@@ -63,9 +63,14 @@ fn field<'a>(ios: &'a str, key: &str) -> Option<&'a str> {
     ios.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')).map(str::trim)
 }
 
+/// The number at the start of the line `key:` of an `ios` text (`2 (sd high-speed)`).
+fn number(ios: &str, key: &str) -> Option<u32> {
+    field(ios, key)?.split_whitespace().next()?.parse().ok()
+}
+
 /// The timing of an `ios` text: the number of its `timing spec:` line (`6 (sd uhs SDR104)`).
 pub fn ios_timing(ios: &str) -> Option<Timing> {
-    Timing::from_kernel(field(ios, "timing spec")?.split_whitespace().next()?.parse().ok()?)
+    Timing::from_kernel(number(ios, "timing spec")?)
 }
 
 /// The card clock of an `ios` text in Hz: `actual clock:` where the host driver reports it, else `clock:`; None when
@@ -75,15 +80,33 @@ pub fn ios_clock(ios: &str) -> Option<u64> {
     hz("actual clock").or_else(|| hz("clock"))
 }
 
-/// Whether a kernel log line is one `log_timing` reads: a new card, or a card removed.
+/// What an `ios` text says of the card now. Its timing only counts with the card powered (`power mode:\t2 (on)`) and
+/// clocked: a host that powered the card off keeps `timing spec: 0 (legacy)` and a clock of 0, which is no timing the
+/// card agreed on but `Source::Off`. A powered card with a number that is no SD timing is unknown, from `ios`.
+pub fn from_ios(ios: &str, max: Option<Timing>) -> Report {
+    match ios_clock(ios).filter(|_| number(ios, "power mode") == Some(2)) {
+        Some(hz) => Report { timing: ios_timing(ios), clock: Some(hz), max, source: Source::Ios },
+        None => Report { max, source: Source::Off, ..Report::UNKNOWN },
+    }
+}
+
+/// Whether a kernel log line is one `log_card` reads: a new card, or a card removed.
 pub fn log_card_line(line: &str) -> bool {
     line.contains(" card at address ") || line.trim_end().ends_with(" removed")
 }
 
-/// The timing of the last card the kernel log reports on `host` (`mmc0: new ultra high speed SDR104 SDHC card at
-/// address 0001`); the log has no clock. None when it reports none, an MMC or SDIO card, or when its last card event
-/// on the host is a removal (`mmc0: card 0001 removed`).
-pub fn log_timing(log: &str, host: &str) -> Option<Timing> {
+/// The last card event of a host in the kernel log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogCard {
+    /// a new card, with its SD timing; None for an MMC or SDIO card or a speed the log does not name
+    Added(Option<Timing>),
+    /// `mmc0: card 0001 removed`
+    Removed,
+}
+
+/// The last card event the kernel log reports on `host`: `mmc0: new ultra high speed SDR104 SDHC card at address
+/// 0001` or `mmc0: card 0001 removed`; None when it reports none. The log has no clock.
+pub fn log_card(log: &str, host: &str) -> Option<LogCard> {
     let prefix = format!("{}: ", host);
     let speed = log.lines().rev().find_map(|l| {
         let (_, rest) = l.split_once(&prefix)?;
@@ -91,22 +114,38 @@ pub fn log_timing(log: &str, host: &str) -> Option<Timing> {
             return Some(None);
         }
         rest.strip_prefix("new ")?.split_once(" card at address ").map(|(speed, _)| Some(speed))
-    })??;
+    })?;
+    let Some(speed) = speed else { return Some(LogCard::Removed) };
     let words: Vec<&str> = speed.split_whitespace().collect();
-    let (kind, speed) = words.split_last()?;
-    if !kind.starts_with("SD") || kind.starts_with("SDIO") {
-        return None;
-    }
-    Some(match speed.join(" ").as_str() {
-        "" => Timing::Ds,
-        "high speed" => Timing::Hs,
-        "ultra high speed SDR12" => Timing::Sdr12,
-        "ultra high speed SDR25" => Timing::Sdr25,
-        "ultra high speed SDR50" => Timing::Sdr50,
-        "ultra high speed DDR50" => Timing::Ddr50,
-        "ultra high speed SDR104" => Timing::Sdr104,
-        _ => return None,
-    })
+    let sd = |(kind, speed): (&&str, &[&str])| {
+        if !kind.starts_with("SD") || kind.starts_with("SDIO") {
+            return None;
+        }
+        Some(match speed.join(" ").as_str() {
+            "" => Timing::Ds,
+            "high speed" => Timing::Hs,
+            "ultra high speed SDR12" => Timing::Sdr12,
+            "ultra high speed SDR25" => Timing::Sdr25,
+            "ultra high speed SDR50" => Timing::Sdr50,
+            "ultra high speed DDR50" => Timing::Ddr50,
+            "ultra high speed SDR104" => Timing::Sdr104,
+            _ => return None,
+        })
+    };
+    Some(LogCard::Added(words.split_last().and_then(sd)))
+}
+
+/// What the kernel log says of the card on `host`: its timing (`Source::Log`), `Source::Removed` when the last event
+/// is a removal, `Source::Conflict` when the timing is faster than the device tree's maximum `max` lets the host
+/// offer (the line cannot be this card's), `Source::None` without a line of an SD card.
+pub fn from_log(log: &str, host: &str, max: Option<Timing>) -> Report {
+    let source = match log_card(log, host) {
+        Some(LogCard::Added(Some(t))) if max.is_some_and(|m| t.rate() > m.rate()) => Source::Conflict,
+        Some(LogCard::Added(Some(t))) => return Report { timing: Some(t), clock: None, max, source: Source::Log },
+        Some(LogCard::Removed) => Source::Removed,
+        Some(LogCard::Added(None)) | None => Source::None,
+    };
+    Report { max, source, ..Report::UNKNOWN }
 }
 
 /// The fastest timing the host's device tree node offers the card, `has` telling whether it has a property (the
@@ -125,17 +164,44 @@ pub fn dt_max(has: impl Fn(&str) -> bool) -> Timing {
     .map_or(Timing::Ds, |(_, t)| t)
 }
 
-/// Where the timing was read.
+/// Where the timing was read, or why there is none: only `Ios` and `Log` name a timing the card agreed on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
+    /// the host's `ios` file, the card powered and clocked; its timing may still be one that is no SD timing
     Ios,
+    /// the kernel log's last new card on the host
     Log,
+    /// nothing to read: no host, no `ios` and no line of an SD card in the kernel log, or the log could not be read
     None,
+    /// `ios` shows the card powered off or without a clock
+    Off,
+    /// the kernel log's last card event on the host is a removal
+    Removed,
+    /// the kernel log names a timing faster than the device tree lets the host offer
+    Conflict,
+    /// the kernel log is still being read
+    Pending,
+}
+
+impl Source {
+    /// Its word in the answer of `:SYSTem:CARD?`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ios => "IOS",
+            Self::Log => "LOG",
+            Self::None => "NONE",
+            Self::Off => "OFF",
+            Self::Removed => "REMOVED",
+            Self::Conflict => "CONFLICT",
+            Self::Pending => "PENDING",
+        }
+    }
 }
 
 /// What OOS reports of the boot card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
+    /// only with `Source::Ios` or `Source::Log`
     pub timing: Option<Timing>,
     /// Hz, only from `ios`
     pub clock: Option<u64>,
@@ -147,20 +213,16 @@ pub struct Report {
 impl Report {
     pub const UNKNOWN: Report = Report { timing: None, clock: None, max: None, source: Source::None };
 
-    /// Slower than the device tree allows: the card or the host fell back.
-    pub fn below_max(&self) -> bool {
-        matches!((self.timing, self.max), (Some(t), Some(m)) if t.rate() < m.rate())
+    /// Slower than high speed: the card or the host fell back. Below the device tree's maximum but at HS or faster is
+    /// no fault: HS is the timing the card is meant to run at, also where the device tree offers UHS-I (docs/boot.md).
+    pub fn below_hs(&self) -> bool {
+        self.timing.is_some_and(|t| t.rate() < Timing::Hs.rate())
     }
 
     /// The answer of `:SYSTem:CARD?`: `<timing>,<clock Hz>,<maximum>,<source>`, `UNKN` and 0 for what is not known.
     pub fn answer(&self) -> String {
         let name = |t: Option<Timing>| t.map_or("UNKN", Timing::name);
-        let source = match self.source {
-            Source::Ios => "IOS",
-            Source::Log => "LOG",
-            Source::None => "NONE",
-        };
-        format!("{},{},{},{}", name(self.timing), self.clock.unwrap_or(0), name(self.max), source)
+        format!("{},{},{},{}", name(self.timing), self.clock.unwrap_or(0), name(self.max), self.source.name())
     }
 }
 
@@ -176,6 +238,14 @@ mod tests {
         vdd:\t\t21 (3.3 ~ 3.4 V)\nbus mode:\t2 (push-pull)\nchip select:\t0 (don't care)\npower mode:\t2 (on)\n\
         bus width:\t2 (4 bits)\ntiming spec:\t6 (sd uhs SDR104)\nsignal voltage:\t1 (1.80 V)\n\
         driver type:\t0 (driver type B)\n";
+    /// The card powered off (`mmc_power_off` resets the bus state): legacy timing, no clock.
+    const IOS_OFF: &str = "clock:\t\t0 Hz\nvdd:\t\t0 (invalid)\nbus mode:\t2 (push-pull)\n\
+        chip select:\t0 (don't care)\npower mode:\t0 (off)\nbus width:\t0 (1 bits)\ntiming spec:\t0 (legacy)\n\
+        signal voltage:\t0 (3.30 V)\ndriver type:\t0 (driver type B)\n";
+    /// A powered card at default speed: legacy timing, 25 MHz.
+    const IOS_DS: &str = "clock:\t\t25000000 Hz\nvdd:\t\t21 (3.3 ~ 3.4 V)\nbus mode:\t2 (push-pull)\n\
+        chip select:\t0 (don't care)\npower mode:\t2 (on)\nbus width:\t2 (4 bits)\ntiming spec:\t0 (legacy)\n\
+        signal voltage:\t0 (3.30 V)\ndriver type:\t0 (driver type B)\n";
 
     // Break it catches: the timing taken from the name instead of the number, `actual clock` read as `clock`, an
     // eMMC timing reported as an SD one
@@ -188,27 +258,70 @@ mod tests {
         assert_eq!((ios_timing(""), ios_clock("")), (None, None));
     }
 
+    // Break it catches: a powered-off host's legacy timing reported as DS, a clock of 0 or a power mode other than on
+    // taken for a card that runs, a powered card at default speed not reported as DS
+    #[test]
+    fn ios_names_a_timing_only_for_a_powered_clocked_card() {
+        let max = Some(Timing::Hs);
+        assert_eq!(from_ios(IOS_OFF, max).answer(), "UNKN,0,HS,OFF");
+        assert_eq!(from_ios(IOS_DS, max).answer(), "DS,25000000,HS,IOS");
+        assert_eq!(from_ios(IOS_HS, max).answer(), "HS,50000000,HS,IOS");
+        // powering up (1), and on with the clock still 0
+        assert_eq!(from_ios(&IOS_DS.replace("2 (on)", "1 (up)"), max).source, Source::Off);
+        assert_eq!(from_ios(&IOS_DS.replace("25000000 Hz", "0 Hz"), max).source, Source::Off);
+        // no power mode line: not shown to be on
+        assert_eq!(from_ios("clock:\t\t50000000 Hz\ntiming spec:\t2 (sd high-speed)\n", max).source, Source::Off);
+        // powered, but a number that is no SD timing: unknown, with the clock
+        assert_eq!(
+            from_ios(&IOS_HS.replace("2 (sd high-speed)", "9 (mmc HS200)"), max).answer(),
+            "UNKN,50000000,HS,IOS"
+        );
+    }
+
     #[test]
     fn the_log_gives_the_last_card_of_the_host() {
         let log = "[    1.9] mmc0: new high speed SDHC card at address 0001\n\
                    [    2.0] mmc1: new HS200 MMC card at address 0001\n\
                    <6>[    9.1] mmc0: new ultra high speed SDR104 SDXC card at address 59b4\n";
-        assert_eq!(log_timing(log, "mmc0"), Some(Timing::Sdr104));
-        assert_eq!(log_timing(log.lines().next().unwrap(), "mmc0"), Some(Timing::Hs));
-        assert_eq!(log_timing(log, "mmc1"), None);
-        assert_eq!(log_timing("mmc0: new SD card at address 0002", "mmc0"), Some(Timing::Ds));
-        assert_eq!(log_timing(log, "mmc2"), None);
+        let added = |t| Some(LogCard::Added(Some(t)));
+        assert_eq!(log_card(log, "mmc0"), added(Timing::Sdr104));
+        assert_eq!(log_card(log.lines().next().unwrap(), "mmc0"), added(Timing::Hs));
+        assert_eq!(log_card(log, "mmc1"), Some(LogCard::Added(None)));
+        assert_eq!(log_card("mmc0: new SD card at address 0002", "mmc0"), added(Timing::Ds));
+        assert_eq!(log_card(log, "mmc2"), None);
         // a removal ends what the log knows; a card added after it counts again
         let removed =
             format!("{}\n[   12.0] mmc0: card 59b4 removed\n[   12.1] mmc1: card 0001 removed", log.trim_end());
-        assert_eq!(log_timing(&removed, "mmc0"), None);
+        assert_eq!(log_card(&removed, "mmc0"), Some(LogCard::Removed));
         assert_eq!(
-            log_timing(&format!("{removed}\nmmc0: new high speed SDHC card at address 0002"), "mmc0"),
-            Some(Timing::Hs)
+            log_card(&format!("{removed}\nmmc0: new high speed SDHC card at address 0002"), "mmc0"),
+            added(Timing::Hs)
         );
         assert!(
             removed.lines().all(log_card_line) && !log_card_line("mmc0: error -110 during resume (card was removed?)")
         );
+    }
+
+    // Break it catches: a removed card, a line above the device tree's maximum or a log without an SD card reported
+    // as a timing, or all three answered alike
+    #[test]
+    fn the_log_tells_a_timing_from_missing_or_doubtful_evidence() {
+        let hs = "[    1.9] mmc0: new high speed SDHC card at address 0001\n";
+        let sdr104 = "[    1.9] mmc0: new ultra high speed SDR104 SDHC card at address 0001\n";
+        assert_eq!(from_log(hs, "mmc0", Some(Timing::Hs)).answer(), "HS,0,HS,LOG");
+        assert_eq!(from_log(sdr104, "mmc0", Some(Timing::Sdr104)).answer(), "SDR104,0,SDR104,LOG");
+        assert_eq!(from_log(sdr104, "mmc0", Some(Timing::Hs)).answer(), "UNKN,0,HS,CONFLICT");
+        // without the device tree's maximum there is nothing to conflict with
+        assert_eq!(from_log(sdr104, "mmc0", None).answer(), "SDR104,0,UNKN,LOG");
+        assert_eq!(
+            from_log(&format!("{hs}mmc0: card 0001 removed\n"), "mmc0", Some(Timing::Hs)).answer(),
+            "UNKN,0,HS,REMOVED"
+        );
+        assert_eq!(
+            from_log("mmc0: new HS200 MMC card at address 0001", "mmc0", Some(Timing::Hs)).answer(),
+            "UNKN,0,HS,NONE"
+        );
+        assert_eq!(from_log("", "mmc0", Some(Timing::Hs)).answer(), "UNKN,0,HS,NONE");
     }
 
     #[test]
@@ -219,7 +332,16 @@ mod tests {
         let r =
             Report { timing: Some(Timing::Hs), clock: Some(50_000_000), max: Some(Timing::Sdr104), ..Report::UNKNOWN };
         assert_eq!(Report { source: Source::Ios, ..r }.answer(), "HS,50000000,SDR104,IOS");
-        assert!(r.below_max() && !Report { max: Some(Timing::Sdr25), ..r }.below_max());
         assert_eq!(Report::UNKNOWN.answer(), "UNKN,0,UNKN,NONE");
+        assert_eq!(Report { source: Source::Pending, ..Report::UNKNOWN }.answer(), "UNKN,0,UNKN,PENDING");
+    }
+
+    // Break it catches: HS below a UHS-I maximum taken for a fallback, DS or SDR12 not
+    #[test]
+    fn only_a_timing_below_high_speed_is_a_fallback() {
+        let at = |t| Report { timing: Some(t), max: Some(Timing::Sdr104), ..Report::UNKNOWN };
+        assert!(!at(Timing::Hs).below_hs() && !at(Timing::Sdr25).below_hs() && !at(Timing::Sdr104).below_hs());
+        assert!(at(Timing::Ds).below_hs() && at(Timing::Sdr12).below_hs());
+        assert!(!Report::UNKNOWN.below_hs());
     }
 }
