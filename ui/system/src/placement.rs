@@ -2,10 +2,10 @@
 
 //! Thread placement on a big.LITTLE SoC (fork, docs/fork/perf-plan.md item 6). Without it the frame loop and the
 //! acquisition thread share both A72 of the RK3399 (`pin_to_big_cores`) and the GPU helper goes to every core
-//! (`to_all_cores`). With `perf.place = on`:
+//! (`to_all_cores`). By default (`perf.place = off` is the way back):
 //! the frame loop (and the GPU helper it starts) on the first big core, the acquisition thread on the second. Workers
-//! already go to the little cores (`to_little_cores`). Opt-in until measured on the unit; Linux only, a no-op elsewhere and on SoCs whose cores are
-//! all alike. The xdma interrupt goes to a little core from the rootfs (`/proc/irq/<n>/smp_affinity`), not from here.
+//! already go to the little cores (`to_little_cores`). On by default since 2026-12-07, with the unit checks still to
+//! run (ADR 0010); Linux only, a no-op elsewhere and on SoCs whose cores are all alike. The xdma interrupt goes to a little core from the rootfs (`/proc/irq/<n>/smp_affinity`), not from here.
 
 use std::path::Path;
 
@@ -70,14 +70,14 @@ fn little_of(cap: &[(usize, u32)]) -> Option<usize> {
     Some(cap.iter().filter(|x| x.1 < max).count()).filter(|&n| n > 0)
 }
 
-/// `perf.place = on` in system.conf (it also moves the xdma interrupts: rootfs `oos-irq-place`), or OOS_PLACE set
-/// (any value but empty or 0; off with those).
+/// Placement is on unless `perf.place = off` in system.conf (it also keeps the xdma interrupts where they are: rootfs
+/// `oos-irq-place`) or OOS_PLACE is empty or 0; OOS_PLACE=1 forces it on.
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| FLAG.get())
+    *ON.get_or_init(|| !OFF.get())
 }
 
-const FLAG: crate::sysconf::Flag = crate::sysconf::Flag { key: "perf.place", env: Some("OOS_PLACE"), on: "on" };
+const OFF: crate::sysconf::Flag = crate::sysconf::Flag { key: "perf.place", env: Some("OOS_PLACE"), on: "off" };
 
 /// The calling thread (and the threads and processes it starts after this) onto the CPUs of `r`, when placement is on.
 pub fn place(r: Role) {
@@ -198,8 +198,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn placement_is_on_without_a_setting_and_off_with_one() {
+        let on = |env: Option<&str>, conf: &str| !OFF.of(env, conf);
+        assert!(on(None, ""), "default on");
+        assert!(on(None, "perf.place = on\n"), "the old value stays on");
+        assert!(!on(None, "perf.place = off  # way back\n"));
+        assert!(!on(Some("0"), ""));
+        assert!(!on(Some(""), ""));
+        assert!(on(Some("1"), "perf.place = off\n"), "the environment variable wins");
+    }
+
+    #[test]
     fn the_switch_reads_both_files() {
-        FLAG.check_both_files();
+        OFF.check_both_files();
         FIFO_OFF.check_both_files();
     }
 
