@@ -138,7 +138,7 @@ python3 mho-test.py <scope> [--starts N] [--variants fast,arm-no-reset,...]
 ```
 
 It starts the acquisition N times (default 2) in each variant, in turns: the default, without the ADCs' alignment
-measured (`align-off`), and each variant named (`fast`, `arm-no-reset`, `arm-pause`, `s1000-stock`, `no-adc-sync`, `sync-delay`:
+measured (`align-off`), and each variant named (`fast`, `arm-no-reset`, `arm-pause`, `s1000-stock`, `no-adc-sync`, `sync-delay`, `capture`:
 the files in `/oos` the acquisition reads at its start, `VARIANTS` in the tool). After each start it steps through ten
 time bases from 5 ns to 10 ms/div, two and four channels at 1 us/div, the falling slope at three time bases and the
 trigger level at a quarter and three quarters of the square. For each step it counts from the screen's log the frames
@@ -162,7 +162,8 @@ writes for each of the sixteen sample phases (sample index modulo 16, from mho-d
 the phases' median, and how often the whole stream crosses it near the step (1 when the cores agree): the skew
 between the ADC cores, per start and variant (about 2 minutes per start, default and `align-off`). From mho-dev-76 on it
 also writes every record's samples to `samples.txt` (attach it too), and a record on the other slope's step is
-measured on that step.
+measured on that step. From mho-dev-78 on `--skew` also runs the variant `capture`, whose start writes the capture of
+the ADCs' parallel samples (`/oos/mho-adc-capture`) to the log; `raw.txt` holds its lines.
 
 ## Working on the MHO900
 

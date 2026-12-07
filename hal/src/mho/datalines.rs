@@ -386,9 +386,118 @@ pub fn sync_delay(bus: &mut dyn Bus, reg06: [u16; 2], s1000: u32, sleep_us: &mut
     SyncDelay { met, chosen, words }
 }
 
+/// 0x1014 bit 1 arms a capture of the selected ADC's parallel samples, bits 7:4 pick a pair of them, which `CAPTURE`
+/// returns: the earlier sample in bits 31:16, the later in bits 15:0 (protocols/mho-acquisition.md, "ADC sample
+/// capture"; **assumed**, not yet verified on hardware).
+const CAPTURE_ARM: u32 = 1 << 1;
+const CAPTURE_PICK: u32 = 0xf << 4;
+pub const CAPTURE: u32 = 0x102c;
+/// The ADC mode register's bits 11:8 for the ADCs' second test pattern (the first: `MODE_TEST`).
+const MODE_TEST_2: u16 = 0x9 << 8;
+/// Samples per ADC in one capture: 16 pairs.
+pub const CAPTURED: usize = 32;
+
+/// One capture: its name (the ADC data it was taken with) and the 32 samples of each ADC.
+pub type Capture = (&'static str, [[u16; CAPTURED]; 2]);
+
+/// Reads the capture of both ADCs' parallel samples with the normal data and with the two test patterns, for the log:
+/// for each ADC the capture armed (0x1014 bit 1 cleared, then set) and the 16 pairs read. `adc_mode` the recording's
+/// ADC mode register of each ADC (bits 11:8 at the normal data, else nothing is done); it and 0x1014 (`base_1014`) are
+/// written back at the end. The acquisition must be stopped.
+pub fn capture(
+    bus: &mut dyn Bus,
+    base_1014: u32,
+    adc_mode: [u16; 2],
+    sleep_us: &mut dyn FnMut(u64),
+) -> Result<Vec<Capture>, String> {
+    if adc_mode.iter().any(|&v| v & MODE_FIELD != MODE_NORMAL) {
+        return Err(format!("ADC mode register {:#x} not at normal data: {:#06x?}", ADC_MODE, adc_mode));
+    }
+    let set_mode = |bus: &mut dyn Bus, field: u16, sleep_us: &mut dyn FnMut(u64)| {
+        for (n, &v) in adc_mode.iter().enumerate() {
+            for (o, w) in acq::adc_write(n as u32, ADC_MODE, (v & !MODE_FIELD) | field).into_iter().flatten() {
+                bus.wr(o, w);
+                sleep_us(acq::ADC_SPI_WAIT_US);
+            }
+        }
+        sleep_us(1000);
+    };
+    let mut out = Vec::new();
+    for (name, field) in [("data", MODE_NORMAL), ("test 0x5", MODE_TEST), ("test 0x9", MODE_TEST_2)] {
+        set_mode(bus, field, sleep_us);
+        let mut got = [[0u16; CAPTURED]; 2];
+        for (n, g) in got.iter_mut().enumerate() {
+            let sel = select(base_1014, n) & !(CAPTURE_ARM | CAPTURE_PICK);
+            bus.wr(SELECT, sel);
+            bus.wr(SELECT, sel | CAPTURE_ARM);
+            sleep_us(100);
+            for p in 0..CAPTURED / 2 {
+                bus.wr(SELECT, sel | CAPTURE_ARM | (p as u32) << 4);
+                let r = bus.rd(CAPTURE);
+                g[2 * p] = (r >> 16) as u16;
+                g[2 * p + 1] = r as u16;
+            }
+        }
+        out.push((name, got));
+    }
+    set_mode(bus, MODE_NORMAL, sleep_us);
+    bus.wr(SELECT, base_1014);
+    Ok(out)
+}
+
+/// A capture as log lines, one per ADC.
+pub fn capture_lines(c: &Capture) -> [String; 2] {
+    [0, 1].map(|n| {
+        let s: Vec<String> = c.1[n].iter().map(|v| format!("{:04x}", v)).collect();
+        format!("ADC capture {}, ADC {}: {}", c.0, n, s.join(" "))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A capture that returns the pick and the ADC in each pair, and records the writes.
+    struct Captured {
+        sel: u32,
+        writes: Vec<(u32, u32)>,
+    }
+
+    impl Bus for Captured {
+        fn wr(&mut self, off: u32, v: u32) {
+            self.writes.push((off, v));
+            if off == SELECT {
+                self.sel = v;
+            }
+        }
+        fn rd(&mut self, off: u32) -> u32 {
+            let (adc, p) = ((self.sel >> 12) & 0xff, (self.sel >> 4) & 0xf);
+            if off == CAPTURE {
+                ((adc << 8) | (p * 2)) << 16 | (adc << 8) | (p * 2 + 1)
+            } else {
+                0
+            }
+        }
+    }
+
+    // Break it catches: the capture not armed before the picks, a pair split the wrong way round or put at the wrong
+    // place, the ADC select wrong, the ADC mode or 0x1014 not written back.
+    #[test]
+    fn the_capture_reads_sixteen_pairs_of_each_adc_and_sets_everything_back() {
+        let mut b = Captured { sel: 0, writes: Vec::new() };
+        let c = capture(&mut b, 0x0400_0001, [0x0200, 0x0200], &mut |_| {}).unwrap();
+        assert_eq!(c.iter().map(|c| c.0).collect::<Vec<_>>(), ["data", "test 0x5", "test 0x9"]);
+        let want = |adc: u16| -> [u16; CAPTURED] { std::array::from_fn(|i| (adc + 1) << 8 | i as u16) };
+        assert_eq!(c[1].1, [want(0), want(1)]);
+        assert!(capture_lines(&c[0])[1].starts_with("ADC capture data, ADC 1: 0200 0201 "));
+        let sel: Vec<u32> = b.writes.iter().filter(|w| w.0 == SELECT).map(|w| w.1).collect();
+        assert_eq!(&sel[..3], [0x0400_1001, 0x0400_1003, 0x0400_1003]);
+        assert_eq!(sel.last(), Some(&0x0400_0001));
+        let modes: Vec<u32> =
+            b.writes.iter().filter(|w| w.0 == acq::ADC_SPI && w.1 & (1 << 26) == 0).map(|w| w.1 & 0xffff).collect();
+        assert_eq!(modes, [0x0200, 0x0200, 0x0500, 0x0500, 0x0900, 0x0900, 0x0200, 0x0200]);
+        assert!(capture(&mut b, 0, [0x0500, 0x0200], &mut |_| {}).is_err());
+    }
 
     // Break it catches: the delay taken on the wrong side of the step from 1 to 0, ADC 1 searched from 0 instead of
     // above ADC 0's delay, an ADC without a step given a delay.

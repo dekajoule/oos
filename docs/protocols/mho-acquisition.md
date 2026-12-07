@@ -112,7 +112,7 @@ table above that are new as a whole):
 
 | register | what the stock system does |
 |---|---|
-| 0x101c, 0x102c | ADC bit slip: set and read back |
+| 0x101c, 0x102c | ADC bit slip (0x101c) and a capture of the ADCs' parallel samples (0x102c), section 4 |
 | 0x1098 to 0x10a0 | a second output filter: control, coefficients, bypass |
 | 0x10dc | anti-alias setting of the acquisition |
 | 0x1104, 0x110c | wave range: start and end as two words each (assumed: 64-bit values for depths over 4 G) |
@@ -177,8 +177,19 @@ keep it; the log shows the bit at each delay and the delay taken. Not yet verifi
 **Seen on the unit** (skluehspies' MHO98, mho-dev-77, `tools/mho-test.py --skew --variants sync-delay`, two starts
 each): the bit over the delays 0 to 7 read 00110001 and 00110011 on ADC 0 and 11100110 on ADC 1 (no single step from 1
 to 0), the search took 3 and 6 both times, and the sample positions at 4 GSa/s were as far apart as without it (9 to 13
-crossings of a step's middle against 3 to 9 in the other starts). So the search as assumed does not set the lanes
-right; it stays off.
+crossings of a step's middle against 3 to 9 in the other starts). JimmyPedersen's MHO934 the same (bits 01100011 and
+10011000, delays 2 and 4; 11 and 17 crossings against 3 to 19, issue #248). So the search as assumed does not set the
+lanes right; it stays off.
+
+**ADC bit slip and sample capture.** **Assumed** (not traced; the settings recording holds 0x101c = 0 and
+0x102c = 0 at every setting, so the stock system runs with no slip): 0x101c holds a slip value in bits 3:0, a mask of
+16 lanes in bits 19:4 and two flags in bits 20 and 21. With an ADC selected in 0x1014 bits 19:12, clearing and then
+setting 0x1014 bit 1 arms a capture of that ADC's parallel samples; 0x1014 bits 7:4 pick a pair of them, which 0x102c
+returns (the earlier in bits 31:16). Besides the test pattern of the data lines' calibration (ADC register 0x0d bits
+11:8 = 0x5) the ADCs have a second one (0x9). From mho-dev-78 on a file `/oos/mho-adc-capture` makes the start
+read the 32 samples of each ADC with the normal data and with both test patterns (0x5 and 0x9) into the log
+(`datalines::capture`), after the alignment; the ADC mode register and 0x1014 are written back. If the test pattern
+comes in order there while the record at 4 GSa/s does not (section 11), the skew sits after the capture.
 
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines

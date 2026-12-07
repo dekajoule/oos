@@ -56,6 +56,10 @@ const ADC_LINES_OFF: &str = "/oos/mho-adc-lines-off";
 /// (`datalines::sync_delay`) and every setting keeps it; without it the recording's delay stays (mho-dev-77; not yet
 /// verified on hardware, so not the default, ADR 0010).
 const ADC_SYNC_DELAY: &str = "/oos/mho-adc-sync-delay";
+/// With this file there the start reads the capture of both ADCs' parallel samples after the alignment, with the normal
+/// data and the two test patterns, into the log (`datalines::capture`, mho-dev-78): a diagnostic, not yet verified on
+/// hardware.
+const ADC_CAPTURE: &str = "/oos/mho-adc-capture";
 /// The ADCs' alignment words are measured once at the start, after the data lines, as the stock start does
 /// (`datalines::core_align`), and go to both ADCs after every plan in place of the recording's (verified on an MHO98
 /// and an MHO934, mho-dev-70, issues #491 and #4), unless this file is there.
@@ -422,6 +426,27 @@ fn adc_lines(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
     }
 }
 
+/// The capture of both ADCs' parallel samples into the log when `ADC_CAPTURE` is there (`datalines::capture`).
+fn adc_capture(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
+    if !std::path::Path::new(ADC_CAPTURE).exists() {
+        return;
+    }
+    let base = s.fpga.get(&datalines::SELECT).copied();
+    let mode = [0, 1].map(|n| s.adc[n].get(&(datalines::ADC_MODE as u8)).copied());
+    let (Some(base), [Some(m0), Some(m1)]) = (base, mode) else {
+        return status("MHO900: ADC capture: 0x1014 or the ADC mode register not in the snapshot".into());
+    };
+    match datalines::capture(bar, base, [m0, m1], &mut |us| std::thread::sleep(Duration::from_micros(us))) {
+        Ok(c) => {
+            for l in c.iter().flat_map(datalines::capture_lines) {
+                eprintln!("oos-ui mho: {}", l);
+            }
+            status("MHO900: ADC capture read into the log".into());
+        }
+        Err(e) => status(format!("MHO900: ADC capture: {}", e)),
+    }
+}
+
 /// Each ADC's sync delay searched as the stock start is assumed to (`datalines::sync_delay`) when `ADC_SYNC_DELAY` is
 /// there; what it read and chose goes to the log. None (the recording's delay) otherwise.
 fn sync_delay(bar: &mut Bar1, s: &snapshot::Snapshot, s1000: u32, status: &dyn Fn(String)) -> Option<[u16; 2]> {
@@ -483,6 +508,7 @@ fn run(out: &HwShared) {
     let sync = sync_delay(&mut bar, &s, sh.s1000, &status);
     adc_lines(&mut bar, &s, &status);
     let core = core_align(&mut bar, &s, &status);
+    adc_capture(&mut bar, &s, &status);
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
     let (mut now, mut front) = (Now::recorded(&s, depth), Front::default());
