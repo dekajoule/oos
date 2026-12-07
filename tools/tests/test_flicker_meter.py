@@ -6,6 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 from io import StringIO
 import json
+import random
 from pathlib import Path
 import struct
 import tempfile
@@ -24,8 +25,10 @@ STATE = ("fps 32.5 frames 38655 records 6276 run Run status Auto t 1190.5 step 1
          "0.3 wait 0.0 (upload 0.5 draw 5.0 read 0.0) ms pipeline Batch interp Exact acquired 6277 used 6276 dropped 1 "
          "measured 0 compress k 1 dma timeouts 0 gpu panel 5.5 ms graphics gpu hdmi off")
 IDN = "RIGOL TECHNOLOGIES,DHO924S,SERIAL,oos-ui 0.2.3"
-GREY, YELLOW, BADGE = (60, 60, 60), (240, 228, 66), (46, 196, 160)
-SMALL = (0, 0, 8, 4)  # the whole of the test pictures
+DARK, GRID, YELLOW = (12, 12, 14), (60, 60, 60), (240, 228, 66)
+# what else the plot may show: a badge in CH2's colour (CH2 off), a white label, a red status mark
+BADGES = ((46, 196, 160), (255, 255, 255), (224, 64, 64))
+SMALL = (0, 0, 12, 6)  # the whole of the test pictures
 
 
 def counts(new=0, late=0, no_batch=0, blank=0, unknown=0):
@@ -41,13 +44,29 @@ def bmp(rows):
         bytes(24) + data
 
 
-def picture(level, trace=(1, 2, 3, 4, 5, 6), row=2):
-    """An 8 x 4 screen: a badge at the top left that never changes, the trace at `level` of its brightness."""
-    rows = [[GREY] * 8 for _ in range(4)]
-    rows[0][0] = BADGE
+def picture(level=1.0, trace=range(2, 10), row=3, marker=False, noise=None):
+    """A 12 x 6 screen: a grid row, the badges, CH1's marker at the left edge when `marker`, and CH1's trace in `row`
+    at `level` of its brightness, each pixel times 1 + noise[x] when `noise` is given."""
+    rows = [[DARK] * 12 for _ in range(6)]
+    rows[5] = [GRID] * 12
+    rows[0][:3] = BADGES
+    if marker:
+        rows[3][0] = YELLOW
     for x in trace:
-        rows[row][x] = tuple(int(c * level) for c in YELLOW)
+        k = level * (1 + (noise[x] if noise else 0))
+        rows[row][x] = tuple(min(255, int(c * k)) for c in YELLOW)
     return bmp(rows)
+
+
+def lit(values):
+    return len(values) - values.count(0)
+
+
+def shots(pictures, exclude=None):
+    s = fm.Shots(SMALL, (1,), exclude)
+    for p in pictures:
+        s.add(p, 0.2)
+    return s.figures()
 
 
 class Clock:
@@ -67,10 +86,10 @@ class Scope:
     seconds since the first query, or `stop_at` turns the run state to Stop."""
 
     def __init__(self, clock, kind=lambda n: "new", shot_s=0.2, answers=None, stop_at=None, drop_at=None,
-                 shots=None):
+                 pictures=None):
         self.clock, self.kind, self.shot_s, self.answers = clock, kind, shot_s, answers or {}
-        self.stop_at, self.drop_at, self.shots = stop_at, drop_at, shots or [picture(1.0)]
-        self.sent, self.n, self.steps, self.t0 = [], counts(), 0, clock.now
+        self.stop_at, self.drop_at, self.shots = stop_at, drop_at, pictures or [picture()]
+        self.sent, self.n, self.steps, self.t0, self.shot_at = [], counts(), 0, clock.now, []
 
     def query(self, q):
         self.sent.append(q)
@@ -86,12 +105,15 @@ class Scope:
                 self.n[self.kind(self.steps)] += 1
                 self.steps += 1
             return ",".join(str(self.n[k]) for k in fm.CLASSES) + ",0,9.9E37,9.9E37"
+        if q == ":CHAN1:DISP?":
+            return "1"
         if q == fm.STATE:
             return STATE.replace("run Run", "run Stop") if self.stop_at is not None and s >= self.stop_at else STATE
         return "0"
 
     def block(self, q):
         self.sent.append(q)
+        self.shot_at.append(self.clock.now - self.t0)
         self.clock.now += self.shot_s
         shot = self.shots[0]
         self.shots = self.shots[1:] + [shot]
@@ -101,7 +123,8 @@ class Scope:
 def run(seconds=10, shots=0, area=SMALL, **kw):
     clock = Clock()
     scope = Scope(clock, **kw)
-    r = fm.run(scope, seconds=seconds, poll=0.01, shots=shots, area=area, clock=clock.read, sleep=clock.sleep)
+    r = fm.run(scope, seconds=seconds, poll=0.01, shots=shots, area=area, clock=clock.read, sleep=clock.sleep,
+               rng=random.Random(7))
     return r, scope
 
 
@@ -216,35 +239,68 @@ class FlickerMeterTest(unittest.TestCase):
         self.assertIn("the run failed", err.getvalue())
         self.assertGreater(r["figures"]["steps"], 60, "the part before the drop")
 
-    def test_steady_and_varying_brightness(self):
-        steady = [picture(1.0, trace=t) for t in ((1, 2, 3, 4), (2, 3, 4, 5), (1, 3, 5, 6), (2, 4, 5, 6))]
-        varying = [picture(level) for level in (1.0, 0.5, 1.0, 0.5, 0.9, 0.45)]
-        s = fm.shot_figures([fm.trace_values(b, SMALL) for b in steady])
-        v = fm.shot_figures([fm.trace_values(b, SMALL) for b in varying])
-        self.assertAlmostEqual(s["shot_light_cv"], 0, msg="the same light where the trace moves")
-        self.assertEqual(s["shot_px_cv"], 0)
-        self.assertGreater(s["shot_diff_mean"], 0)
-        self.assertGreater(v["shot_light_cv"], 0.25, "a picture half as bright")
-        self.assertGreater(v["shot_bright_cv"], 0.25)
-        self.assertGreater(v["shot_light_dev_max"], 0.3, "a shot 0.45 against a median of 0.7")
-        self.assertEqual(s["shot_light_dev_max"], 0)
-        self.assertEqual(v["shot_px_cv"], 0, "the same pixels, only dimmer: the count alone does not see it")
+    def test_a_steady_trace_is_steady(self):
+        f = shots([picture()] * 6)
+        self.assertEqual((f["shot_light_cv"], f["shot_px_cv"], f["shot_drop_share"]), (0, 0, 0),
+                         "a trace that stays lit is still the trace")
+        self.assertEqual(f["shot_light_dev_max"], 0)
 
-    def test_the_badge_never_hides_a_blank_picture(self):
-        shots = [picture(1.0), picture(1.0, trace=()), picture(1.0), picture(1.0)]
-        f = fm.shot_figures([fm.trace_values(b, SMALL) for b in shots])
-        self.assertEqual(f["shot_drop_share"], 0.25, "the badge is the same in every shot and is left out")
-        values = fm.trace_values(picture(1.0), (0, 1, 8, 3))
-        self.assertEqual(len(values) - values.count(0), 6, "outside the area: the badge row")
-        self.assertEqual(fm.trace_values(bmp([[(128, 128, 0)]]), SMALL), bytes([128]), "a dim trace pixel counts")
-        self.assertEqual(fm.trace_values(bmp([[GREY]]), SMALL), bytes([0]))
+    def test_noise_scores_low_and_flicker_high(self):
+        rnd = random.Random(3)
+        noisy = [picture(row=rnd.choice((2, 3)), noise=[rnd.uniform(-0.05, 0.05) for _ in range(12)])
+                 for _ in range(10)]
+        flicker = [picture(level) for level in (1.0, 0.5, 1.0, 1.0, 0.5, 1.0, 0.5, 1.0, 1.0, 0.5)]
+        n, f = shots(noisy), shots(flicker)
+        self.assertLess(n["shot_light_cv"], 0.05)
+        self.assertEqual(n["shot_drop_share"], 0)
+        self.assertGreater(f["shot_light_cv"], 0.2)
+        self.assertGreater(f["shot_light_cv"], 5 * n["shot_light_cv"])
+        self.assertGreater(f["shot_bright_cv"], 0.2)
+        self.assertGreater(f["shot_light_dev_max"], 0.4, "a picture half as bright")
+        self.assertEqual(f["shot_px_cv"], 0, "the same pixels, only dimmer: the count alone does not see it")
+        blank = shots([picture(), picture(trace=()), picture(), picture()])
+        self.assertEqual(blank["shot_drop_share"], 0.25)
 
-    def test_screenshot_figures_in_a_run(self):
-        clock = Clock()
-        scope = Scope(clock, shots=[picture(level) for level in (1.0, 0.5)])
-        r = fm.run(scope, seconds=8, shots=1, area=SMALL, clock=clock.read, sleep=clock.sleep)
-        self.assertGreater(r["figures"]["shot_light_cv"], 0.25)
-        self.assertIn("light cv", fm.summary(r))
+    def test_only_the_colour_of_a_channel_shown_counts(self):
+        self.assertEqual(lit(fm.trace_values(picture(trace=()), SMALL, (1,))), 0,
+                         "grid, badges in other colours and CH2's colour with CH2 off are not trace")
+        self.assertEqual(lit(fm.trace_values(picture(trace=()), SMALL, (1, 2))), 1, "the teal badge, CH2 on")
+        self.assertEqual(lit(fm.trace_values(picture(), SMALL, (1,))), 8)
+        self.assertEqual(lit(fm.trace_values(picture(0.15), SMALL, (1,))), 8, "a dim trace pixel counts")
+        self.assertEqual(fm.trace_values(picture(), SMALL, ()), bytes(72), "no channel shown")
+        self.assertEqual(lit(fm.trace_values(picture(), (0, 0, 12, 3), (1,))), 0, "outside the area")
+
+    def test_a_baseline_shot_leaves_the_marker_out(self):
+        marked = [picture(level, marker=True) for level in (1.0, 0.5)] * 3
+        self.assertEqual(lit(fm.trace_values(marked[0], SMALL, (1,))), 9, "CH1's marker has CH1's colour")
+        base = fm.trace_values(picture(trace=(), marker=True), SMALL, (1,))
+        self.assertEqual(lit(fm.trace_values(marked[0], SMALL, (1,), base)), 8)
+        self.assertGreater(shots(marked, base)["shot_light_cv"], shots(marked)["shot_light_cv"])
+
+    def test_a_bad_screenshot_is_left_out_not_the_run(self):
+        r, scope = run(seconds=6, shots=1, pictures=[picture(), b"not a picture", picture(0.5)])
+        self.assertTrue(r["valid"])
+        self.assertEqual(len(r["shot_errors"]), 2, "every second shot of six")
+        self.assertIn("not a BMP", r["shot_errors"][0])
+        self.assertGreater(r["figures"]["shot_light_cv"], 0.2)
+        self.assertIn("unusable", fm.summary(r))
+        r, _ = run(seconds=3, shots=1, area=(0, 0, 1024, 480))
+        self.assertTrue(r["valid"])
+        self.assertIn("outside the 12 x 6 picture", r["shot_errors"][0])
+        self.assertIsNone(r["figures"]["shot_light_cv"])
+
+    def test_screenshots_are_not_on_a_fixed_grid(self):
+        r, scope = run(seconds=12, shots=1)
+        steps = [b - a for a, b in zip(scope.shot_at, scope.shot_at[1:])]
+        self.assertGreater(len({round(x, 3) for x in steps}), 2, "a random delay before each shot")
+        self.assertTrue(all(abs(x - 1.0) <= fm.SHOT_JITTER + 0.011 for x in steps), "a second apart, give or take")
+        self.assertEqual(round(r["figures"]["shot_ms_max"]), 200, "the time the screenshot query took")
+
+    def test_the_last_run_state_is_read_before_the_closing_view(self):
+        _, scope = run(seconds=2)
+        last_state = max(i for i, q in enumerate(scope.sent) if q == fm.STATE)
+        last_view = max(i for i, q in enumerate(scope.sent) if q == ":TIM:SCAL?")
+        self.assertLess(last_state, last_view)
 
     def test_compare_takes_runs_of_each_side(self):
         a = [run(seconds=3, kind=lambda n: "new" if n % 2 else "no_batch")[0] for _ in range(3)]

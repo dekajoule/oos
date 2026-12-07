@@ -21,6 +21,7 @@ import argparse
 import importlib.util
 import json
 import math
+import random
 import re
 import statistics
 import struct
@@ -44,13 +45,19 @@ FAILED = 3
 CLASSES = ("new", "late", "no_batch", "blank", "unknown")
 KIND = {"new": "new", "late": "kept", "no_batch": "kept", "blank": "blank", "unknown": "unknown"}
 RUN_STATE = re.compile(r"\brun (\w+) status (\w+)")
-# a screenshot pixel is a trace's when its colour is away from grey (the frame of the screen is neutral, ADR 0007);
-# low, so that a dim trace pixel still counts
-CHROMA = 16
+# a screenshot pixel is a trace's when it has the colour of a channel shown: the trace is drawn in its channel's colour
+# with an alpha from its density over the dark plot (ui/src/ui/render.rs, trace_lut), so its colour divided by its
+# brightest component stays the channel's. The colours of CH1..CH4 (PALETTE of ui/src/ui.rs), the tolerance of each
+# component of that ratio, and the brightness below which a pixel is background. Assumed from the code, not checked on
+# a screenshot of a unit; with colour grading (the heat palette) no pixel counts.
+CH_COLOURS = ((0xf0, 0xe4, 0x42), (0x2e, 0xc4, 0xa0), (0xe0, 0x8c, 0xc0), (0x56, 0xb4, 0xe9))
+TOLERANCE = 0.2
+DARK = 16
 # the graticule of the default layout (top bar 40 px, bottom bar 74 px, no measurement rows, menu or side strip), as
 # ui/src/ui/plot_layout.rs places it on the 1024 x 600 panel: x, y, width, height; assumed, not checked on a unit
 AREA = (0, 40, 1024, 480)
 ONE = bytes([0] + [1] * 255)  # bytes.translate: a pixel's value to 0 or 1
+SHOT_JITTER = 0.04  # a random delay up to this before each screenshot: shots a second apart never lock to the steps
 # the figures of a run, as the summary line and --compare show them: (key, label, format)
 FIGURES = [("flip_share", "flips", "{:.1%}"), ("new_share", "new", "{:.1%}"), ("late_share", "late", "{:.2%}"),
            ("blank_per_min", "blank/min", "{:.1f}"), ("new_per_s", "new/s", "{:.2f}"),
@@ -61,6 +68,7 @@ FIGURES = [("flip_share", "flips", "{:.1%}"), ("new_share", "new", "{:.1%}"), ("
            ("shot_light_cv", "light cv", "{:.3f}"), ("shot_light_dev_max", "light dev max", "{:.1%}"),
            ("shot_bright_cv", "bright cv", "{:.3f}"), ("shot_px_cv", "trace px cv", "{:.3f}"),
            ("shot_drop_share", "shot drops", "{:.1%}"), ("shot_diff_mean", "shot diff", "{:.3f}"),
+           ("shot_ms_max", "shot ms max", "{:.0f}"),
            ("shot_excluded_share", "shot polls", "{:.1%}"), ("ambiguous_share", "ambiguous", "{:.1%}")]
 
 
@@ -74,13 +82,14 @@ def query(link, q):
 def view_queries(model):
     """What makes two runs the same view, all queries the model answers (a refused one would queue an error): per
     channel it has (DHO8x4/9x4: 4, DHO8x2/9x2: 2, a model not recognised: 2) the display, scale and offset, the edge
-    trigger, the logic analyser only on a DHO900."""
+    trigger, the waveform brightness and colour grading (they set the light of the trace), the logic analyser only on
+    a DHO900."""
     m = re.search(r"DHO([89])\d([24])", model.upper())
     channels = int(m[2]) if m else 2
     la = [":LA:STAT?"] if m and m[1] == "9" else []
     return ([":TIM:SCAL?", ":TIM:MODE?", ":TIM:DEL:ENAB?", ":ACQ:TYPE?", ":ACQ:MDEP?", ":TRIG:SWE?", ":TRIG:MODE?",
              ":TRIG:EDGE:SOUR?", ":TRIG:EDGE:LEV?", ":TRIG:EDGE:SLOP?", ":DISP:TYPE?", ":DISP:GRAD:TIME?",
-             ":SYST:GRAP?"] + la
+             ":DISP:WBR?", ":DISP:COL?", ":SYST:GRAP?"] + la
             + [f":CHAN{c}:{k}?" for c in range(1, channels + 1) for k in ("DISP", "SCAL", "OFFS")])
 
 
@@ -99,52 +108,91 @@ def percentile(values, q):
     return s[min(len(s) - 1, int(q * len(s)))] if s else math.nan
 
 
-def trace_values(bmp, area=AREA):
-    """The trace of a 24- or 32-bit BMP inside `area` (x, y, w, h, clipped to the picture): one byte a pixel, its
-    brightness max(r, g, b) where its colour is away from grey, else 0."""
-    offset, = struct.unpack_from("<I", bmp, 10)
-    w, h, _, bpp = struct.unpack_from("<iiHH", bmp, 18)
-    if bpp not in (24, 32):
-        raise ValueError(f"a BMP of {bpp} bits a pixel")
+def bmp_pixels(bmp, area):
+    """The rows of `area` (x, y, w, h) of a 24- or 32-bit BMP, top first, as (b, g, r) tuples; ValueError for a picture
+    that is no such BMP or that `area` does not fit in."""
+    try:
+        offset, = struct.unpack_from("<I", bmp, 10)
+        w, h, _, bpp = struct.unpack_from("<iiHH", bmp, 18)
+    except struct.error:
+        raise ValueError(f"not a BMP ({len(bmp)} bytes)")
+    if bmp[:2] != b"BM" or bpp not in (24, 32):
+        raise ValueError(f"not a BMP of 24 or 32 bits a pixel ({bmp[:2]!r}, {bpp} bits)")
+    x, y, aw, ah = area
+    if x < 0 or y < 0 or x + aw > w or y + ah > abs(h):
+        raise ValueError(f"--area {x},{y},{aw},{ah} is outside the {w} x {abs(h)} picture")
     n, stride = bpp // 8, (w * bpp // 8 + 3) & ~3
-    x0, y0 = max(0, area[0]), max(0, area[1])
-    x1, y1 = min(w, area[0] + area[2]), min(abs(h), area[1] + area[3])
+    if offset + stride * abs(h) > len(bmp):
+        raise ValueError(f"a BMP cut short ({len(bmp)} bytes)")
+    for row in range(y, y + ah):
+        at = offset + ((abs(h) - 1 - row) if h > 0 else row) * stride + x * n  # a positive height: bottom row first
+        p = bmp[at: at + aw * n]
+        yield zip(p[0::n], p[1::n], p[2::n])
+
+
+def trace_values(bmp, area=AREA, channels=(1,), exclude=None):
+    """The trace in a screenshot: one byte a pixel of `area`, its brightness max(r, g, b) where its colour is that of
+    one of `channels` (CH_COLOURS, TOLERANCE), else 0; a pixel lit in `exclude` (the values of a shot taken with the
+    channels off) is 0 too."""
+    refs = [tuple(c / max(col) for c in col) for col in (CH_COLOURS[c - 1] for c in channels)]
     out = bytearray()
-    for y in range(y0, y1):
-        row = (abs(h) - 1 - y) if h > 0 else y  # a positive height is stored bottom row first
-        p = bmp[offset + row * stride + x0 * n: offset + row * stride + x1 * n]
-        out += bytes(v if v - min(b, g, r) >= CHROMA else 0
-                     for b, g, r, v in ((b, g, r, max(b, g, r)) for b, g, r in zip(p[0::n], p[1::n], p[2::n])))
+    for row in bmp_pixels(bmp, area):
+        for b, g, r in row:
+            v = max(r, g, b)
+            if v >= DARK and any(abs(r / v - rr) <= TOLERANCE and abs(g / v - rg) <= TOLERANCE
+                                 and abs(b / v - rb) <= TOLERANCE for rr, rg, rb in refs):
+                out.append(v)
+            else:
+                out.append(0)
+    if exclude is not None:
+        out = bytearray(0 if e else v for v, e in zip(out, exclude))
     return bytes(out)
 
 
-def shot_figures(shots):
-    """The trace of the screenshots, `trace_values` each: what is the same in every shot (a channel's marker, a
-    badge, text that does not change) is left out, then per shot the trace pixels and their light (the sum of their
-    brightness). light cv, light dev max (the largest distance of a shot's light from the median), bright cv (of the
-    mean brightness a pixel), trace px cv, the share of shots with less than half the median pixels, and the mean
-    share of the trace pixels that differ between two shots in a row."""
-    nan = dict.fromkeys(("shot_light_cv", "shot_light_dev_max", "shot_bright_cv", "shot_px_cv", "shot_drop_share",
-                         "shot_diff_mean"), math.nan)
-    if len(shots) < 2:
-        return nan
-    first = shots[0]
-    static = [j for j in range(len(first)) if first[j] and all(s[j] == first[j] for s in shots[1:])]
-    static_light = sum(first[j] for j in static)
-    px = [len(s) - s.count(0) - len(static) for s in shots]
-    light = [sum(s) - static_light for s in shots]
-    if statistics.fmean(px) <= 0 or statistics.fmean(light) <= 0:
-        return nan
-    bright = [lt / p for lt, p in zip(light, px) if p]
-    masks = [int.from_bytes(s.translate(ONE), "little") for s in shots]
-    med_px, med_light = statistics.median(px), statistics.median(light)
-    return {"shot_light_cv": statistics.pstdev(light) / statistics.fmean(light),
-            "shot_light_dev_max": max(abs(v - med_light) for v in light) / med_light if med_light else math.nan,
-            "shot_bright_cv": statistics.pstdev(bright) / statistics.fmean(bright) if len(bright) > 1 else math.nan,
-            "shot_px_cv": statistics.pstdev(px) / statistics.fmean(px),
-            "shot_drop_share": sum(p < med_px / 2 for p in px) / len(px),
-            "shot_diff_mean": statistics.fmean((a ^ b).bit_count() / max(1, (a | b).bit_count() - len(static))
-                                               for a, b in zip(masks, masks[1:]))}
+class Shots:
+    """The screenshots of a run, each reduced at once to its trace pixels and their light (the sum of their
+    brightness); of the one before only its pixels are kept, for the share that changed."""
+
+    def __init__(self, area=AREA, channels=(1,), exclude=None):
+        self.area, self.channels, self.exclude = area, channels, exclude
+        self.px, self.light, self.diffs, self.ms, self.errors = [], [], [], [], []
+        self.mask = None
+
+    def add(self, bmp, seconds):
+        """A screenshot and the time its query took; a picture that cannot be read is named and left out."""
+        self.ms.append(seconds * 1e3)
+        try:
+            v = trace_values(bmp, self.area, self.channels, self.exclude)
+        except ValueError as e:
+            self.errors.append(str(e))
+            return
+        mask = int.from_bytes(v.translate(ONE), "little")
+        if self.mask is not None:
+            self.diffs.append((mask ^ self.mask).bit_count() / max(1, (mask | self.mask).bit_count()))
+        self.mask = mask
+        self.px.append(len(v) - v.count(0))
+        self.light.append(sum(v))
+
+    def figures(self):
+        """light cv, light dev max (the largest distance of a shot's light from the median), bright cv (of the mean
+        brightness a pixel), trace px cv, the share of shots with less than half the median pixels, the mean share of
+        the trace pixels that differ between two shots in a row, and the longest screenshot query."""
+        f = dict.fromkeys(("shot_light_cv", "shot_light_dev_max", "shot_bright_cv", "shot_px_cv", "shot_drop_share",
+                           "shot_diff_mean"), math.nan)
+        f["shot_ms_max"] = max(self.ms) if self.ms else math.nan
+        px, light = self.px, self.light
+        if len(px) < 2 or statistics.median(light) <= 0:
+            return f
+        bright = [lt / p for lt, p in zip(light, px) if p]
+        med_light = statistics.median(light)
+        f.update({"shot_light_cv": statistics.pstdev(light) / statistics.fmean(light),
+                  "shot_light_dev_max": max(abs(v - med_light) for v in light) / med_light,
+                  "shot_bright_cv": statistics.pstdev(bright) / statistics.fmean(bright) if len(bright) > 1
+                  else math.nan,
+                  "shot_px_cv": statistics.pstdev(px) / statistics.fmean(px),
+                  "shot_drop_share": sum(p < statistics.median(px) / 2 for p in px) / len(px),
+                  "shot_diff_mean": statistics.fmean(self.diffs) if self.diffs else math.nan})
+        return f
 
 
 class Meter:
@@ -216,20 +264,25 @@ class Meter:
         return f
 
 
-def run(link, seconds=60.0, poll=0.01, shots=0.0, area=AREA, clock=None, sleep=None):
-    """One run on the view the screen shows; the result as a dict, for the JSON file. A lost link or counters that went
-    back end it early: the part measured, invalid, with `failure`."""
-    clock, sleep = clock or time.monotonic, sleep or time.sleep
+def run(link, seconds=60.0, poll=0.01, shots=0.0, area=AREA, baseline=None, clock=None, sleep=None, rng=None):
+    """One run on the view the screen shows; the result as a dict, for the JSON file. `baseline`: a screenshot of the
+    same view with the channels off, whose lit pixels never count as trace. A lost link or counters that went back end
+    it early: the part measured, invalid, with `failure`."""
+    clock, sleep, rng = clock or time.monotonic, sleep or time.sleep, rng or random.Random()
     build = bench.build_of(link)
     queries = view_queries(build["model"])
     view = {q: query(link, q) for q in queries}
+    channels = [c for c in range(1, 5) if view.get(f":CHAN{c}:DISP?", "0").strip() in ("1", "ON")]
+    shot = Shots(area, channels, baseline and trace_values(baseline, area, channels))
     t0 = clock()
     meter = Meter(t0, parse_pictures(query(link, PICTURES)))
     first = RUN_STATE.search(query(link, STATE))
     runs = [(0.0, first[1] if first else "?")]  # the run state of every STATe answer, with its time into the run
-    bmps, failure, after = [], None, view
+    failure, after = None, view
     try:
-        next_state, next_shot, spanned = t0 + 1, (t0 + shots if shots > 0 else math.inf), False
+        next_state, spanned = t0 + 1, False
+        base = t0 + shots if shots > 0 else math.inf
+        due = base + rng.uniform(0, SHOT_JITTER)
         while (t := clock()) < t0 + seconds:
             meter.pictures(t, parse_pictures(query(link, PICTURES)), spanned)
             spanned = False
@@ -239,25 +292,35 @@ def run(link, seconds=60.0, poll=0.01, shots=0.0, area=AREA, clock=None, sleep=N
                 m = RUN_STATE.search(text)
                 runs.append((t - t0, m[1] if m else "?"))
                 next_state += 1
-            if t >= next_shot:
-                bmps.append(link.block(SHOT))
-                spanned, next_shot = True, next_shot + shots
+            if t >= due:
+                asked = clock()
+                try:
+                    picture = link.block(SHOT)
+                    shot.add(picture, clock() - asked)
+                except NoBlock as e:
+                    shot.errors.append(f"a line, not a picture: {e}"[:200])
+                spanned, base = True, base + shots
+                due = base + rng.uniform(0, SHOT_JITTER)
             sleep(poll)
-        after = {q: query(link, q) for q in queries}
+        # the run state first, then the view: a Stop at the very end is still seen
         m = RUN_STATE.search(query(link, STATE))
         runs.append((clock() - t0, m[1] if m else "?"))
-    except (LinkError, NoBlock, OSError, ValueError) as e:
+        after = {q: query(link, q) for q in queries}
+    except (LinkError, OSError, ValueError) as e:
         failure = f"{type(e).__name__}: {e}"
     changed = [f"{q} {view[q]} -> {after[q]}" for q in queries if view[q] != after[q]]
     changed += [f"run state {runs[0][1]} -> {r} at {t:.0f} s" for t, r in runs if r != runs[0][1]][:1]
-    figures = dict(meter.figures(), **shot_figures([trace_values(b, area) for b in bmps]))
+    figures = dict(meter.figures(), **shot.figures())
     figures = {k: None if isinstance(v, float) and math.isnan(v) else v for k, v in figures.items()}
     result = {"tool": "flicker-meter", "model": build["model"], "version": build["version"], "view": view,
               "run": runs[0][1], "status": first[2] if first else "?", "seconds": seconds, "poll": poll,
-              "shots": shots, "area": list(area), "valid": not changed and not failure, "figures": figures,
+              "shots": shots, "area": list(area), "baseline_shot": baseline is not None, "channels": channels,
+              "shots_used": len(shot.px), "valid": not changed and not failure, "figures": figures,
               "per_second": meter.seconds,
               "states": [{k: None if math.isnan(s[k]) else s[k] for k in ("fps", "step", "render", "present", "panel")}
                          for s in meter.states]}
+    if shot.errors:
+        result["shot_errors"] = shot.errors
     if changed:
         result["view_changed"] = changed
     if failure:
@@ -281,6 +344,8 @@ def summary(r):
         note += " INVALID: " + "; ".join(r["view_changed"])
     if r["run"].upper() != "RUN":
         note += f" (run state {r['run']}: every step keeps its picture)"
+    if r.get("shot_errors"):
+        note += f" ({len(r['shot_errors'])} screenshots unusable: {r['shot_errors'][0]})"
     shown = [(k, label) for k, label, _ in FIGURES if not k.startswith("shot_") or f.get(k) is not None]
     return head + ": " + " ".join(f"{label} {fmt(k, f.get(k))}" for k, label in shown) + note
 
@@ -296,7 +361,7 @@ def compare(a, b):
     """The figures of the runs `a` and of the runs `b` side by side: the median of each side, its lowest and highest
     with more than one run, and b / a of the medians; and why they may not be comparable."""
     warn = [f"{x.get('label', 'run')}: invalid" for x in a + b if not x["valid"]]
-    for k in ("model", "view", "poll", "shots", "area", "run"):
+    for k in ("model", "view", "poll", "shots", "area", "baseline_shot", "run"):
         values = [json.dumps(x.get(k), sort_keys=True) for x in a + b]
         if len(set(values)) > 1:
             warn.append(f"{k} differs: " + " / ".join(dict.fromkeys(values)))
@@ -333,6 +398,8 @@ def main(argv=None):
     ap.add_argument("--poll", type=float, default=0.01, help="seconds between two PICTures queries")
     ap.add_argument("--shots", type=float, default=0.0, help="seconds between two screenshots, 0: none")
     ap.add_argument("--area", type=area_arg, default=AREA, help="the screenshot's graticule: x,y,width,height")
+    ap.add_argument("--baseline-shot", metavar="BMP", help="a screenshot of the view with the channels off, taken by "
+                    "hand: what is lit there never counts as trace")
     ap.add_argument("--label", default="run")
     ap.add_argument("--out")
     ap.add_argument("--compare", nargs="+", metavar="A", help="runs of side A (two files without --against: A B)")
@@ -361,7 +428,8 @@ def main(argv=None):
         print(f"flicker-meter: {e}", file=sys.stderr)
         return FAILED
     try:
-        r = run(link, o.seconds, o.poll, o.shots, o.area)
+        baseline = Path(o.baseline_shot).read_bytes() if o.baseline_shot else None
+        r = run(link, o.seconds, o.poll, o.shots, o.area, baseline)
     except (LinkError, OSError, ValueError) as e:
         # before the measurement started: nothing to write
         print(f"flicker-meter: {type(e).__name__}: {e}", file=sys.stderr)

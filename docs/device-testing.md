@@ -305,14 +305,14 @@ one unit, as #432 has it for 0.1.15, main and the fork.
 
 `tools/flicker-meter.py` puts numbers on how steadily the screen gets its pictures and, from screenshots, how steady
 their brightness is, so that two builds can be compared on the same view without a camera. It only asks:
-`:SYSTem:PIPeline:PICTures?` every 10 ms (`--poll`), `:SYSTem:STATe?` once a second, `*IDN?` and the setting queries
-of the view at the start and the end (time base, acquisition type and depth, sweep, the edge trigger's mode, source,
-level and slope, display type and persistence, graphics, the logic analyser of a DHO900, and per channel display,
-scale and offset), and with `--shots S` a screenshot (`:DISPlay:DATA?`) every S seconds. It sets nothing, and it
-does not read the error queue. The view is set by hand before the run. A run is invalid, and exits 1, when a setting
-query answers differently at the end or the run state of a `STATe?` answer (once a second and at the end) differs from
-the first. A lost link, or counters that go back (the program started again), end the run with exit 3; the part
-measured is written to `--out`, marked invalid.
+`:SYSTem:PIPeline:PICTures?` every 10 ms (`--poll`), `:SYSTem:STATe?` once a second, `*IDN?` and the setting queries of
+the view at the start and the end (time base, acquisition type and depth, sweep, the edge trigger's mode, source, level
+and slope, display type, persistence, waveform brightness and colour grading, graphics, the logic analyser of a DHO900,
+and per channel display, scale and offset), and with `--shots S` a screenshot (`:DISPlay:DATA?`) every S seconds. It
+sets nothing, and it does not read the error queue. The view is set by hand before the run. A run is invalid, and exits
+1, when a setting query answers differently at the end or the run state of a `STATe?` answer (once a second and at the
+end) differs from the first. A lost link, or counters that go back (the program started again), end the run with exit 3;
+the part measured is written to `--out`, marked invalid.
 
 ```sh
 tools/flicker-meter.py --host IP --shots 1 --label main --out main-1.json       # 60 s of the view the screen shows
@@ -337,24 +337,37 @@ figures of a run, one summary line and `figures` in the JSON file:
 | `light cv`, `light dev max` | with `--shots`: the light of each screenshot's trace (the sum of max(r, g, b) over its pixels), its coefficient of variation over the shots and the largest distance of a shot from the median: the brightness flicker of [fork/flicker.md](fork/flicker.md), where every step drew a new picture and the pictures differed in brightness up to two times |
 | `bright cv` | the mean brightness a trace pixel, its coefficient of variation |
 | `trace px cv`, `shot drops`, `shot diff` | the trace pixels of each shot, their coefficient of variation, the share of shots with less than half the median (a blank or partial picture caught), and the mean share of them that changed between two shots in a row |
-| `shot polls` | the share of steps in the polls across a screenshot, left out of `flips`, `ambiguous` and the gaps |
+| `shot polls`, `shot ms max` | the share of steps in the polls across a screenshot, left out of `flips`, `ambiguous` and the gaps; the longest screenshot query |
 
-A trace pixel is one whose colour is away from grey (the frame of the screen is neutral) inside `--area`, by default
-the graticule of the default layout, `0,40,1024,480` (as `ui/src/ui/plot_layout.rs` places it with no measurement
-rows, menu or side strip; assumed, not checked on a screenshot of the unit); a pixel the same in every shot (a
-channel's marker, a badge) is left out. Shots at least a second apart are samples of different pictures, so their
-spread is the spread from picture to picture.
+A trace pixel is one inside `--area` whose colour is that of a channel shown (`:CHANnel<n>:DISPlay?`): its colour,
+divided by its brightest component, within 0.2 of the channel's colour (yellow, teal, pink, sky blue for CH1 to CH4),
+and not darker than 16. The trace is drawn in its channel's colour with an alpha from its density over the dark plot
+(`ui/src/ui/render.rs`, `trace_lut`), so a dim trace pixel keeps its colour; the grid, grey text and the badges of
+other colours never count, and a trace that stays lit is counted every time. This is assumed from the code and not
+checked on a screenshot of the unit; with colour grading (the heat palette) no pixel counts, so the views below keep it
+off. `--area` is by default the graticule of the default layout, `0,40,1024,480` (as `ui/src/ui/plot_layout.rs`
+places it with no measurement rows, menu or side strip; assumed, not checked on a screenshot of the unit); an area
+outside the picture makes every shot unusable, which the summary line says. What has a channel's colour and stays in
+the area (the channel's marker at the left edge of the graticule, the trigger level marker) counts as a constant
+part: it lowers the spread a little. `--baseline-shot FILE` leaves it out: a 24-bit BMP of the same view with the
+channels off, taken by hand (the tool changes no setting); what is lit there in a channel's colour never counts.
+
+Each screenshot is reduced to its figures when it comes, and only the trace pixels of the one before are kept. It is
+taken a random 0 to 40 ms after its second, so shots a second apart do not lock to the phase of the steps and are
+samples of different pictures: their spread is the spread from picture to picture. A picture that cannot be read (not
+a BMP, cut short, a line instead of a block) is left out and named in `shot_errors`; the run goes on. `shot ms max`
+is the longest screenshot query, as this computer timed it.
 
 `--compare` takes one run a side, or several (`--against`): for each figure the median of each side, its lowest and
-highest, and the ratio of the medians. It exits 2 when the model, the view, the run state, `--poll`, `--shots` or
-`--area` differ, a run is invalid, or a side mixes builds. What the figures do not say: whether the panel showed what
-the step drew (a tear or a half-drawn buffer on the panel is not seen by the counters), and the screenshot is the
-picture the screen drew, not the panel's light. `flips` depends on the view: when records come slower than the steps,
-every new picture is followed by kept ones, so it is compared between builds on the same view, never as an absolute. A
-screenshot took about 0.2 s on the DHO924S (measured, 2026-12-07); the polls across it are left out of the order
-figures (`shot polls`), the class shares and counts a second stay exact, and the work the screenshot costs the scope
-can lower `fps` and raise the times: compare runs with the same `--shots`. The polls cost the scope about 100 short
-answers a second.
+highest, and the ratio of the medians. It exits 2 when the model, the view, the run state, `--poll`, `--shots`, `--area`
+or the use of a baseline shot differ, a run is invalid, or a side mixes builds. What the figures do not say: whether the
+panel showed what the step drew (a tear or a half-drawn buffer on the panel is not seen by the counters), and the
+screenshot is the picture the screen drew, not the panel's light. `flips` depends on the view: when records come slower
+than the steps, every new picture is followed by kept ones, so it is compared between builds on the same view, never as
+an absolute. A screenshot took about 0.2 s on the DHO924S (measured, 2026-12-07); the polls across it are left out of
+the order figures (`shot polls`), the class shares and counts a second stay exact, and the work the screenshot costs the
+scope can lower `fps` and raise the times: compare runs with the same `--shots`. The polls cost the scope about 100
+short answers a second.
 
 A fixed set of views keeps runs comparable; set each by hand (or load a saved setup) and run 60 s per view, three
 runs a side, with `--shots 1`:
