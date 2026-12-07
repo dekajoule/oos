@@ -235,8 +235,8 @@ fn square_spectrum() -> Ui {
     u
 }
 
-/// A change of a setting (`ana_restart`) keeps no empty rows from before: the rows kept free shrink to the lines listed
-/// now, which keep their numbers.
+/// A change of a setting of the Spectrum menu (`ana_restart`) keeps no empty rows from before: the rows kept free shrink
+/// to the lines listed now, which keep their numbers. One of another analyser's menu does not touch them.
 #[test]
 fn a_settings_restart_keeps_no_empty_peak_rows() {
     let mut u = square_spectrum();
@@ -250,8 +250,12 @@ fn a_settings_restart_keeps_no_empty_peak_rows() {
     }
     assert_eq!(u.azr.peak_rows.rows().count(), 1);
     assert_eq!(u.azr.peak_rows.kept(), all.len());
+    // a setting of another analyser leaves the rows as they are
     u.now = t0 + 2.5;
-    u.ana_restart();
+    u.ana_restart(Item::EyeBer);
+    assert_eq!(u.azr.peak_rows.kept(), all.len());
+    u.now = t0 + 2.6;
+    u.ana_restart(Item::SpecWin);
     let rows: Vec<_> = u.azr.peak_rows.rows().map(|r| (r.m.f, r.n)).collect();
     assert_eq!(rows, [(all[0].f, 1)], "the same spectrum: the fundamental keeps its row, the others qualify again");
     assert_eq!(u.azr.peak_rows.kept(), 1);

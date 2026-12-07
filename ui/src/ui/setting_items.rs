@@ -244,7 +244,7 @@ impl Ui {
             | Item::PowMode
             | Item::PowFline
             | Item::PowFsw => {
-                self.ana_restart();
+                self.ana_restart(it);
                 return true;
             }
             // a new place moves the eye: `eye_set_place` compares it with the old one, and keeps the eye beside the
