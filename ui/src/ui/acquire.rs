@@ -920,7 +920,7 @@ impl Ui {
         self.condition_record(&mut rec);
         // the deposit workers draw this record with its batch (`Frame::drawn`): here it is the record for the other
         // readers, and their merge brings it into the picture
-        let tapped = rec.raw.as_ref().is_some_and(|r| r.frame.drawn);
+        let tapped = super::records::drawn_by_workers(Some(&rec));
         // the picture of this step is every frame of it (the fast path's and this record), cleared or aged once
         // before the first of them. Not for a record the workers draw: the merge that brings it renews the picture
         // (`Pipe::merge`), and until then the picture held stays, as on a step without a record
@@ -1105,7 +1105,7 @@ impl Ui {
                         self.meas_bg.pending = Some(r);
                     } else {
                         self.measure_rec(&r);
-                        self.meas_bg.new = true;
+                        (self.meas_bg.new, self.meas_bg.drawn) = (true, super::records::drawn_by_workers(Some(&r)));
                     }
                 }
             } else if self.meas_bg.worker.is_some() {
@@ -1125,7 +1125,8 @@ impl Ui {
                 }
             } else {
                 self.measure_last();
-                self.meas_bg.new = true;
+                let drawn = super::records::drawn_by_workers(self.last[0].as_ref());
+                (self.meas_bg.new, self.meas_bg.drawn) = (true, drawn);
             }
             let p1 = std::time::Instant::now();
             self.analyzer_update_live();
@@ -1153,7 +1154,10 @@ impl Ui {
         }
     }
 
-    /// The rows of the newest measurement into the trends, the counter and the statistics.
+    /// The rows of the newest measurement into the trends, the counter and the statistics. Of a record the deposit
+    /// workers drew with its batch, the measurements they make on every frame are in their statistics already
+    /// (`framestats`, `mstat_fold`): those rows show its value and add nothing (ADR 0098: the screen's copy is the tap,
+    /// no second contribution).
     fn step_meas_rows(&mut self) {
         // the measurements of the newest record (in the background: when they are done, also after a stop)
         self.meas_poll();
@@ -1162,8 +1166,15 @@ impl Ui {
             self.trend_update(self.results.rows.is_empty(), &rows);
             self.results.rows.resize(rows.len(), MStat::default());
             self.counter_update();
+            let folded = if self.meas_bg.drawn { crate::framestats::folds_for(&self.m) } else { Vec::new() };
+            let by_workers: Vec<bool> = self
+                .m
+                .meas
+                .iter()
+                .map(|&(k, s)| s.ch().is_some_and(|c| folded.iter().any(|x| x.0 == (k, c))))
+                .collect();
             for (i, row) in rows.iter().take(self.m.meas.len() + self.m.meas2.len()).enumerate() {
-                if row.v.is_finite() {
+                if row.v.is_finite() && !by_workers.get(i).is_some_and(|&b| b) {
                     self.results.rows[i].add(row.v);
                 }
             }

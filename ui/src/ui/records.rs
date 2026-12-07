@@ -26,6 +26,16 @@ pub(super) struct MeasBackground {
     /// sent before is dropped; a new record does not count (in Run one comes nearly every frame, and every result
     /// would be dropped). The setup files and SCPI count it too
     pub n: u64,
+    /// whether the record of the measurement sent (`drawn_sent`) and of the one shown (`drawn`) is one the deposit
+    /// workers drew with its batch (`Frame::drawn`): they made its per-frame statistics (`step_meas_rows`)
+    pub drawn_sent: bool,
+    pub drawn: bool,
+}
+
+/// Whether the deposit workers drew `rec` with its batch (`Frame::drawn`, ADR 0098: the screen's copy is the tap for
+/// the other readers).
+pub(super) fn drawn_by_workers(rec: Option<&Record>) -> bool {
+    rec.and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.drawn)
 }
 
 /// History playback (ADR 0062): the last acquired records, newest last, and the one viewed. At most `HISTORY` records,
@@ -466,7 +476,7 @@ impl Ui {
             if n == self.meas_bg.n {
                 // of the record shown when it was sent: in Run a few frames old, the newest result there is
                 self.meas_set(done);
-                self.meas_bg.new = true;
+                (self.meas_bg.new, self.meas_bg.drawn) = (true, self.meas_bg.drawn_sent);
             }
         }
         let w = self.meas_bg.worker.as_mut().expect("worker");
@@ -495,14 +505,15 @@ impl Ui {
             })
             .collect();
         let w = self.meas_bg.worker.as_mut().expect("worker");
+        let drawn = drawn_by_workers(Some(rec));
         if w.tx.send((self.meas_bg.n, job)).is_ok() {
             w.busy = true;
-            self.meas_bg.env_sent = env;
+            (self.meas_bg.env_sent, self.meas_bg.drawn_sent) = (env, drawn);
         } else {
             // the thread is gone: measure here again
             self.meas_bg.worker = None;
             self.measure_last();
-            self.meas_bg.new = true;
+            (self.meas_bg.new, self.meas_bg.drawn) = (true, drawn_by_workers(self.last[0].as_ref()));
         }
     }
 
