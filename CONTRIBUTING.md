@@ -17,7 +17,7 @@ that whole hardware variant verified ([docs/models.md](docs/models.md) 2.1).
 - **No vendor code or vendor data.** No firmware images, no code or binaries from any stock or modified firmware, no
   calibration files, no `vendor.bin`. The four crates only depend on `libc` and, for the update's signature check and
   inflate, the crates of `tools/crates.txt`; it stays that way unless there is a strong reason
-  ([ADR 0013](docs/adr/process/0013-no-vendor-code-only-libc.md), ADR 0103).
+  ([ADR 0013](docs/adr/process/0013-no-vendor-code-only-libc.md), ADR 0105).
 - **No vendor material in the texts either.** Code, comments, documents, commit messages, pull request descriptions
   and issues describe the hardware as behaviour, in your own words: no listings, copied tables or strings from the
   stock or a modified firmware, and no names of its functions, classes or files. What the vendor publishes for users

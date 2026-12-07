@@ -37,7 +37,7 @@ of its own.
 The four crates depend on each other and on the crates of `tools/crates.txt` only: `libc`, and for the update
 `ed25519-dalek` (the signature check, in place of our own Ed25519), `sha2` (SHA-256 and SHA-512, in place of our own)
 and `miniz_oxide` (the deflate data of an image's ramdisk, in place of our own inflate), with what they pull in
-([ADR 0103](../adr/process/0103-the-update-checks-signatures-and-inflates-with-vetted-crates.md)). `tools/check.sh
+([ADR 0105](../adr/process/0105-the-update-checks-signatures-and-inflates-with-vetted-crates.md)). `tools/check.sh
 target` fails on a crate, or a licence of a crate, that the file does not list. The versions are pinned by the
 `Cargo.lock` of each crate; a new crate is the maintainer's decision. There is no build with
 platform crates any more: the Windows desktop build, which used `minifb` and `windows-sys`, is gone

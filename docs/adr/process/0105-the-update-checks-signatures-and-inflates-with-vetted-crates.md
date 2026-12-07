@@ -1,4 +1,4 @@
-# ADR 0103: The update checks signatures, hashes and inflates with vetted crates
+# ADR 0105: The update checks signatures, hashes and inflates with vetted crates
 
 - Status: proposed
 - Date: 2026-12-07
@@ -44,7 +44,7 @@ the tree unless there is a strong reason.
   input) run against the new version.
 - The crates are taken at their versions in the lock files; when one of them publishes a security advisory, the lock
   files are moved on.
-- When accepted, ADR 0013 reads "accepted, amended by ADR 0103".
+- When accepted, ADR 0013 reads "accepted, amended by ADR 0105".
 
 ## References
 

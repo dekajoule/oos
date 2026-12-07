@@ -1,9 +1,9 @@
-# The crates from crates.io the four crates may depend on (tools/check.sh target; ADR 0013, ADR 0103): the name, then
+# The crates from crates.io the four crates may depend on (tools/check.sh target; ADR 0013, ADR 0105): the name, then
 # the licence exactly as `cargo tree --format '{l}'` prints it. A crate or a licence that is not here fails the layer.
 # A new line is the maintainer's decision, in a pull request that says why; the versions are those of the Cargo.lock
 # files, and THIRD-PARTY-LICENSES.md and rootfs/initramfs/etc/licenses/ carry the licence texts.
 libc MIT OR Apache-2.0
-# the update's Ed25519 signature check, its SHA-256 and SHA-512 (ADR 0103)
+# the update's Ed25519 signature check, its SHA-256 and SHA-512 (ADR 0105)
 ed25519-dalek BSD-3-Clause
 curve25519-dalek BSD-3-Clause
 subtle BSD-3-Clause
@@ -17,7 +17,7 @@ hybrid-array MIT OR Apache-2.0
 typenum MIT OR Apache-2.0
 cpufeatures MIT OR Apache-2.0
 cfg-if MIT OR Apache-2.0
-# the deflate data of an image's ramdisk (ADR 0103)
+# the deflate data of an image's ramdisk (ADR 0105)
 miniz_oxide MIT OR Zlib OR Apache-2.0
 adler2 0BSD OR MIT OR Apache-2.0
 # named by curve25519-dalek for other machines only (the SIMD backend of x86-64, the fiat backend when chosen):

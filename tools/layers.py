@@ -65,7 +65,7 @@ ABOVE_HAL = ("oos_ui", "oos_dsp", "oos_fpgad")  # the crates of the tree that ma
 HARDWARE = ("oos_hal", "libc")  # crates dsp may not name
 SYSTEM = (("std", "fs"), ("std", "os"))  # modules of the standard library that reach files and the system
 CALLS = ("ioctl", "mmap")  # names of calls into the hardware
-# the crates of tools/crates.txt (ADR 0103): libc and the update's cryptography and inflate
+# the crates of tools/crates.txt (ADR 0105): libc and the update's cryptography and inflate
 LISTED = {line.split()[0] for line in open(os.path.join(TOOLS, "crates.txt")) if line.strip()[:1] not in ("", "#")}
 DEPENDS = {  # Cargo.toml: (its count, the dependencies it may have)
     "hal/Cargo.toml": ("hal-up", LISTED),

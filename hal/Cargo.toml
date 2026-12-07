@@ -11,7 +11,7 @@ name = "oos_hal"
 
 [dependencies]
 libc = "0.2"
-# The update package's signature, hashes and the image's ramdisk (docs/adr/process/0103): vetted crates instead of our
+# The update package's signature, hashes and the image's ramdisk (docs/adr/process/0105): vetted crates instead of our
 # own cryptography and inflate, default features off (no precomputed tables, no zeroize: only public data is checked)
 ed25519-dalek = { version = "3.0", default-features = false }
 miniz_oxide = { version = "0.9", default-features = false }

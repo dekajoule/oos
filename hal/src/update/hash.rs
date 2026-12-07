@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! SHA-1 (only for the image id the stock loader checks, written here) and SHA-256 (FIPS 180-4, streaming, through the
-//! crate `sha2`, ADR 0103). The tests check the FIPS / NIST example digests; SHA-512, which Ed25519 takes from the same
+//! crate `sha2`, ADR 0105). The tests check the FIPS / NIST example digests; SHA-512, which Ed25519 takes from the same
 //! crate, is checked with them.
 
 use sha2::Digest;

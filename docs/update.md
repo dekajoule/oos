@@ -219,7 +219,7 @@ starts with the UTC build time; an older build than the installed one is refused
   key) is added as another line; a key is retired by an update that no longer lists it.
 - Ed25519 is the crate `ed25519-dalek` with `verify_strict`, SHA-256 and SHA-512 the crate `sha2`, the image's ramdisk
   is unpacked by `miniz_oxide`
-  ([ADR 0103](adr/process/0103-the-update-checks-signatures-and-inflates-with-vetted-crates.md)). A signature is taken only when the key is the canonical encoding of a curve point, neither the key nor R is of
+  ([ADR 0105](adr/process/0105-the-update-checks-signatures-and-inflates-with-vetted-crates.md)). A signature is taken only when the key is the canonical encoding of a curve point, neither the key nor R is of
   small order, S is below the group order, R is canonical, and [S]B = R + [k]A. Tests: RFC 8032 vectors (TEST 1, 2,
   3, 1024, SHA(abc)), FIPS examples, a case for each refusal, hostile input; a cross-check against Python
   `cryptography` in both directions (Rust signs / Python verifies and the reverse).

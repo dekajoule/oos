@@ -1,7 +1,7 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Ed25519 signatures (RFC 8032) through the crate `ed25519-dalek` (ADR 0103). OOS only verifies update packages on
+//! Ed25519 signatures (RFC 8032) through the crate `ed25519-dalek` (ADR 0105). OOS only verifies update packages on
 //! the unit (a public operation); signing runs on the developer's machine.
 //!
 //! `verify` takes a signature only when all of these hold: the key is the canonical encoding of a curve point

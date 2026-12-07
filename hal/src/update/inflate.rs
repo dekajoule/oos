@@ -9,7 +9,7 @@ use miniz_oxide::inflate::core::{decompress, inflate_flags::TINFL_FLAG_USING_NON
 use miniz_oxide::inflate::{core::DecompressorOxide, TINFLStatus};
 
 /// Raw deflate data, at most `limit` bytes out. Also the number of input bytes it took (the end of the last block,
-/// rounded up to a byte). Unpacked by the crate `miniz_oxide` (ADR 0103) into a buffer that grows up to `limit`.
+/// rounded up to a byte). Unpacked by the crate `miniz_oxide` (ADR 0105) into a buffer that grows up to `limit`.
 pub fn inflate(b: &[u8], limit: usize) -> Result<(Vec<u8>, usize), String> {
     let mut state = Box::<DecompressorOxide>::default();
     let mut out = vec![0; b.len().saturating_mul(2).max(1).min(limit)];

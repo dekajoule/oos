@@ -260,7 +260,7 @@ layer_target() {
                 fail "target: $c for the board family $b"
         done
     done
-    # ADR 0013, ADR 0103: what runs on the scope depends on the crates of tools/crates.txt only, each under the
+    # ADR 0013, ADR 0105: what runs on the scope depends on the crates of tools/crates.txt only, each under the
     # licence named there; hal and dsp on every platform
     allowed=$(sed -e '/^#/d' tools/crates.txt)
     for c in hal dsp ui fpgad; do
@@ -268,7 +268,7 @@ layer_target() {
         other=$(cd "$c" && cargo tree --locked --target "$t" -e normal --prefix none --format '{p} {l}' |
             sed -e 's/ (\*)$//' -e 's/ (proc-macro)//' -e 's/^\([^ ]*\) v[^ ]* /\1 /' | sort -u |
             grep -v '^oos-' | grep -vxF "$allowed" | tr ' ' _) || true
-        [ -z "$other" ] || fail "target: $c depends on $(echo $other), not in tools/crates.txt (docs/adr/process/0103)"
+        [ -z "$other" ] || fail "target: $c depends on $(echo $other), not in tools/crates.txt (docs/adr/process/0105)"
     done
 }
 

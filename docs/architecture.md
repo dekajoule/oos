@@ -156,7 +156,7 @@ Drawn from: `ui/src/main.rs`, `ui/system/src/lib.rs`, `ui/remote/src/lib.rs`, `u
 `/tmp/oos-ui.ctl`, and takes its signal from one of four sources: Demo, Replay, Live or Hw (below).
 
 Rule for all crates: no vendor code is in the tree. Dependencies of the four crates: `libc`, and for the update's
-signature check and inflate the crates of `tools/crates.txt` (ADR 0013, ADR 0103, [fork/deps.md](fork/deps.md)).
+signature check and inflate the crates of `tools/crates.txt` (ADR 0013, ADR 0105, [fork/deps.md](fork/deps.md)).
 `ui/` is a Cargo workspace: a layer of `oos-ui` that names nothing above it leaves it as a crate of its own below
 `ui/`, with one lock file and one target folder for all of them
 ([ADR 0064](adr/code/0064-a-layer-of-oos-ui-without-crossings-becomes-a-crate-of-its-own.md)). The first is

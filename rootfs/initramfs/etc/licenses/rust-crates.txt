@@ -1,7 +1,7 @@
 Rust crates of the update's signature check, hashes and inflate
 
 The programs oos-ui, oos-fpgad and oos-update contain these crates from crates.io, at the versions of the Cargo.lock
-of their crate (tools/crates.txt lists them with their licences; docs/adr/process/0103). Where a crate offers a
+of their crate (tools/crates.txt lists them with their licences; docs/adr/process/0105). Where a crate offers a
 choice of licences, OOS takes it under the MIT licence (adler2: 0BSD).
 
 ed25519-dalek, curve25519-dalek, subtle: BSD-3-Clause, the text below.
