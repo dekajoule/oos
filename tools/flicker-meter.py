@@ -4,15 +4,18 @@
 """flicker-meter.py: how steadily a running OOS delivers its pictures, from SCPI queries only, comparable between
 builds.
 
-  tools/flicker-meter.py --host <ip> --label main --out main.json       60 s of the view on the screen
-  tools/flicker-meter.py --host <ip> --seconds 120 --shots 2 --out a.json   and a screenshot every 2 s
+  tools/flicker-meter.py --host <ip> --label main --out main-1.json      60 s of the view on the screen
+  tools/flicker-meter.py --host <ip> --shots 1 --out a.json              and a screenshot every second
   tools/flicker-meter.py --compare a.json b.json                         the figures of two runs and b / a
+  tools/flicker-meter.py --compare main-*.json --against fix-*.json      several runs a side: medians and spread
 
 It only asks: `:SYSTem:PIPeline:PICTures?` every `--poll` seconds (what each step of the screen showed: a new picture,
-a kept one, late or with no batch, or a blank one), `:SYSTem:STATe?` once a second (fps, step, render and present
-times), `*IDN?` and the queries of `view_queries` at the start and the end, and with `--shots` `:DISPlay:DATA?`. It sets
-nothing: the view is set by hand before the run, and a run whose view changed meanwhile is marked invalid. One summary
-line per run, the run as JSON with `--out` (docs/device-testing.md, "Picture steadiness").
+a kept one, late or with no batch, or a blank one), `:SYSTem:STATe?` once a second (run state, fps, step, render and
+present times), `*IDN?` and the queries of `view_queries` at the start and the end, and with `--shots`
+`:DISPlay:DATA?`. It sets nothing: the view is set by hand before the run, and a run whose view or run state changed
+meanwhile is marked invalid. One summary line per run, the run as JSON with `--out` (docs/device-testing.md, "Picture
+steadiness"). Exit 0: a valid run; 1: the view or the run state changed; 2: --compare found runs that cannot be
+compared; 3: the run failed (link lost, the program started again), the part measured is written as invalid.
 """
 import argparse
 import importlib.util
@@ -27,7 +30,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
-from oosclient import Link  # noqa: E402
+from oosclient import Link, LinkError, NoBlock  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("device_bench", TOOLS / "device-bench.py")
 bench = importlib.util.module_from_spec(_spec)
@@ -36,12 +39,18 @@ _spec.loader.exec_module(bench)
 PICTURES = ":SYST:PIP:PICT?"
 STATE = ":SYST:STAT?"
 SHOT = ":DISP:DATA?"
+FAILED = 3
 # the counters of a PICTures answer, in its order, and the kind of picture each one is
 CLASSES = ("new", "late", "no_batch", "blank", "unknown")
 KIND = {"new": "new", "late": "kept", "no_batch": "kept", "blank": "blank", "unknown": "unknown"}
 RUN_STATE = re.compile(r"\brun (\w+) status (\w+)")
-# a screenshot pixel is a trace's when its colour is far from grey (the frame of the screen is neutral, ADR 0007)
-CHROMA = 64
+# a screenshot pixel is a trace's when its colour is away from grey (the frame of the screen is neutral, ADR 0007);
+# low, so that a dim trace pixel still counts
+CHROMA = 16
+# the graticule of the default layout (top bar 40 px, bottom bar 74 px, no measurement rows, menu or side strip), as
+# ui/src/ui/plot_layout.rs places it on the 1024 x 600 panel: x, y, width, height; assumed, not checked on a unit
+AREA = (0, 40, 1024, 480)
+ONE = bytes([0] + [1] * 255)  # bytes.translate: a pixel's value to 0 or 1
 # the figures of a run, as the summary line and --compare show them: (key, label, format)
 FIGURES = [("flip_share", "flips", "{:.1%}"), ("new_share", "new", "{:.1%}"), ("late_share", "late", "{:.2%}"),
            ("blank_per_min", "blank/min", "{:.1f}"), ("new_per_s", "new/s", "{:.2f}"),
@@ -49,8 +58,10 @@ FIGURES = [("flip_share", "flips", "{:.1%}"), ("new_share", "new", "{:.1%}"), ("
            ("new_gap_max_ms", "gap max ms", "{:.0f}"), ("fps_mean", "fps", "{:.1f}"),
            ("step_p95_ms", "step p95 ms", "{:.1f}"), ("render_p95_ms", "render p95 ms", "{:.1f}"),
            ("present_p95_ms", "present p95 ms", "{:.2f}"), ("panel_p95_ms", "gpu panel p95 ms", "{:.1f}"),
-           ("shot_px_cv", "trace px cv", "{:.3f}"), ("shot_drop_share", "shot drops", "{:.1%}"),
-           ("shot_diff_mean", "shot diff", "{:.3f}"), ("ambiguous_share", "ambiguous", "{:.1%}")]
+           ("shot_light_cv", "light cv", "{:.3f}"), ("shot_light_dev_max", "light dev max", "{:.1%}"),
+           ("shot_bright_cv", "bright cv", "{:.3f}"), ("shot_px_cv", "trace px cv", "{:.3f}"),
+           ("shot_drop_share", "shot drops", "{:.1%}"), ("shot_diff_mean", "shot diff", "{:.3f}"),
+           ("shot_excluded_share", "shot polls", "{:.1%}"), ("ambiguous_share", "ambiguous", "{:.1%}")]
 
 
 def query(link, q):
@@ -61,13 +72,16 @@ def query(link, q):
 
 
 def view_queries(model):
-    """What makes two runs the same view, all queries the model answers (a refused one would queue an error): the
-    channels it has (DHO8x4/9x4: 4, DHO802: 2), the logic analyser only on a DHO900."""
-    digits = [c for c in model if c.isdigit()]
-    channels = int(digits[-1]) if digits and digits[-1] in "24" else 4
-    return ([":TIM:SCAL?", ":TIM:MODE?", ":TIM:DEL:ENAB?", ":ACQ:TYPE?", ":ACQ:MDEP?", ":TRIG:SWE?", ":DISP:TYPE?",
-             ":DISP:GRAD:TIME?", ":SYST:GRAP?"] + [":LA:STAT?"] * model.upper().startswith("DHO9")
-            + [f":CHAN{c}:DISP?" for c in range(1, channels + 1)])
+    """What makes two runs the same view, all queries the model answers (a refused one would queue an error): per
+    channel it has (DHO8x4/9x4: 4, DHO8x2/9x2: 2, a model not recognised: 2) the display, scale and offset, the edge
+    trigger, the logic analyser only on a DHO900."""
+    m = re.search(r"DHO([89])\d([24])", model.upper())
+    channels = int(m[2]) if m else 2
+    la = [":LA:STAT?"] if m and m[1] == "9" else []
+    return ([":TIM:SCAL?", ":TIM:MODE?", ":TIM:DEL:ENAB?", ":ACQ:TYPE?", ":ACQ:MDEP?", ":TRIG:SWE?", ":TRIG:MODE?",
+             ":TRIG:EDGE:SOUR?", ":TRIG:EDGE:LEV?", ":TRIG:EDGE:SLOP?", ":DISP:TYPE?", ":DISP:GRAD:TIME?",
+             ":SYST:GRAP?"] + la
+            + [f":CHAN{c}:{k}?" for c in range(1, channels + 1) for k in ("DISP", "SCAL", "OFFS")])
 
 
 def parse_pictures(text):
@@ -85,18 +99,52 @@ def percentile(values, q):
     return s[min(len(s) - 1, int(q * len(s)))] if s else math.nan
 
 
-def trace_mask(bmp):
-    """The pixels of a 24- or 32-bit BMP whose colour is far from grey, as an int with one bit per pixel."""
+def trace_values(bmp, area=AREA):
+    """The trace of a 24- or 32-bit BMP inside `area` (x, y, w, h, clipped to the picture): one byte a pixel, its
+    brightness max(r, g, b) where its colour is away from grey, else 0."""
     offset, = struct.unpack_from("<I", bmp, 10)
     w, h, _, bpp = struct.unpack_from("<iiHH", bmp, 18)
     if bpp not in (24, 32):
         raise ValueError(f"a BMP of {bpp} bits a pixel")
     n, stride = bpp // 8, (w * bpp // 8 + 3) & ~3
-    bits = bytearray()
-    for y in range(abs(h)):
-        row = bmp[offset + y * stride: offset + y * stride + w * n]
-        bits += bytes(max(b, g, r) - min(b, g, r) >= CHROMA for b, g, r in zip(row[0::n], row[1::n], row[2::n]))
-    return int.from_bytes(bits, "little")
+    x0, y0 = max(0, area[0]), max(0, area[1])
+    x1, y1 = min(w, area[0] + area[2]), min(abs(h), area[1] + area[3])
+    out = bytearray()
+    for y in range(y0, y1):
+        row = (abs(h) - 1 - y) if h > 0 else y  # a positive height is stored bottom row first
+        p = bmp[offset + row * stride + x0 * n: offset + row * stride + x1 * n]
+        out += bytes(v if v - min(b, g, r) >= CHROMA else 0
+                     for b, g, r, v in ((b, g, r, max(b, g, r)) for b, g, r in zip(p[0::n], p[1::n], p[2::n])))
+    return bytes(out)
+
+
+def shot_figures(shots):
+    """The trace of the screenshots, `trace_values` each: what is the same in every shot (a channel's marker, a
+    badge, text that does not change) is left out, then per shot the trace pixels and their light (the sum of their
+    brightness). light cv, light dev max (the largest distance of a shot's light from the median), bright cv (of the
+    mean brightness a pixel), trace px cv, the share of shots with less than half the median pixels, and the mean
+    share of the trace pixels that differ between two shots in a row."""
+    nan = dict.fromkeys(("shot_light_cv", "shot_light_dev_max", "shot_bright_cv", "shot_px_cv", "shot_drop_share",
+                         "shot_diff_mean"), math.nan)
+    if len(shots) < 2:
+        return nan
+    first = shots[0]
+    static = [j for j in range(len(first)) if first[j] and all(s[j] == first[j] for s in shots[1:])]
+    static_light = sum(first[j] for j in static)
+    px = [len(s) - s.count(0) - len(static) for s in shots]
+    light = [sum(s) - static_light for s in shots]
+    if statistics.fmean(px) <= 0 or statistics.fmean(light) <= 0:
+        return nan
+    bright = [lt / p for lt, p in zip(light, px) if p]
+    masks = [int.from_bytes(s.translate(ONE), "little") for s in shots]
+    med_px, med_light = statistics.median(px), statistics.median(light)
+    return {"shot_light_cv": statistics.pstdev(light) / statistics.fmean(light),
+            "shot_light_dev_max": max(abs(v - med_light) for v in light) / med_light if med_light else math.nan,
+            "shot_bright_cv": statistics.pstdev(bright) / statistics.fmean(bright) if len(bright) > 1 else math.nan,
+            "shot_px_cv": statistics.pstdev(px) / statistics.fmean(px),
+            "shot_drop_share": sum(p < med_px / 2 for p in px) / len(px),
+            "shot_diff_mean": statistics.fmean((a ^ b).bit_count() / max(1, (a | b).bit_count() - len(static))
+                                               for a, b in zip(masks, masks[1:]))}
 
 
 class Meter:
@@ -106,12 +154,14 @@ class Meter:
         self.t0, self.t_last, self.last = t, t, pictures
         self.seconds = []  # per whole second since the start: the steps of each class
         self.steps = dict.fromkeys(CLASSES, 0)
-        self.flips = self.ambiguous = 0
+        self.flips = self.ambiguous = self.excluded = 0
         self.kind = None  # the kind of the last step, None while unknown
         self.last_new, self.gaps = None, []
-        self.states, self.masks = [], []
+        self.states = []
 
-    def pictures(self, t, p):
+    def pictures(self, t, p, spanned=False):
+        """One poll's answer `p` at `t`; `spanned`: a screenshot was read since the poll before, when no poll was
+        made. Its steps count in the classes, not in the flips and gaps, whose order and times it does not show."""
         d = {k: p[k] - self.last[k] for k in CLASSES}
         if any(v < 0 for v in d.values()):
             raise ValueError("the PICTures counters went back: the program started again")
@@ -122,7 +172,10 @@ class Meter:
             self.seconds[sec][k] += d[k]
             self.steps[k] += d[k]
         kinds = {KIND[k] for k in CLASSES if d[k]}
-        if len(kinds) == 1:
+        if spanned:
+            self.excluded += sum(d.values())
+            self.kind = self.last_new = None
+        elif len(kinds) == 1:
             k, = kinds
             self.flips += self.kind is not None and k != self.kind
             self.kind = k
@@ -131,7 +184,7 @@ class Meter:
             self.ambiguous += sum(d.values())
             self.flips += len(kinds) - (self.kind is None or self.kind in kinds)
             self.kind = None
-        if d["new"]:
+        if d["new"] and not spanned:
             if self.last_new is not None:
                 self.gaps.append(t - self.last_new)
             # more new pictures in one poll came at most a poll apart
@@ -142,17 +195,16 @@ class Meter:
     def state(self, s):
         self.states.append(s)
 
-    def shot(self, bmp):
-        self.masks.append(trace_mask(bmp))
-
     def figures(self):
         total = sum(self.steps.values())
+        seen = total - self.excluded  # the steps whose order the polls show
         minutes = max(self.t_last - self.t0, 1e-9) / 60
         whole = [s["new"] for s in self.seconds[:int(self.t_last - self.t0)]]
-        share = (lambda n: n / total) if total else (lambda n: math.nan)  # noqa: E731
-        f = {"steps": total, "flip_share": share(self.flips), "new_share": share(self.steps["new"]),
+        share = (lambda n, of=total: n / of if of else math.nan)  # noqa: E731
+        f = {"steps": total, "flip_share": share(self.flips, seen), "new_share": share(self.steps["new"]),
              "late_share": share(self.steps["late"]), "blank_per_min": self.steps["blank"] / minutes,
-             "unknown_share": share(self.steps["unknown"]), "ambiguous_share": share(self.ambiguous),
+             "unknown_share": share(self.steps["unknown"]), "ambiguous_share": share(self.ambiguous, seen),
+             "shot_excluded_share": share(self.excluded) if self.excluded else math.nan,
              "new_per_s": statistics.fmean(whole) if whole else math.nan,
              "new_per_s_var": statistics.pvariance(whole) if len(whole) > 1 else math.nan,
              "new_gap_p95_ms": percentile(self.gaps, 0.95) * 1e3,
@@ -161,47 +213,55 @@ class Meter:
         f["fps_mean"] = statistics.fmean(fps) if fps else math.nan
         for k in ("step", "render", "present", "panel"):
             f[f"{k}_p95_ms"] = percentile([s[k] for s in self.states], 0.95)
-        counts = [m.bit_count() for m in self.masks]
-        if len(counts) > 1 and statistics.fmean(counts) > 0:
-            med = statistics.median(counts)
-            f["shot_px_cv"] = statistics.pstdev(counts) / statistics.fmean(counts)
-            f["shot_drop_share"] = sum(c < med / 2 for c in counts) / len(counts)
-            f["shot_diff_mean"] = statistics.fmean(
-                (a ^ b).bit_count() / max(1, (a | b).bit_count()) for a, b in zip(self.masks, self.masks[1:]))
-        else:
-            f["shot_px_cv"] = f["shot_drop_share"] = f["shot_diff_mean"] = math.nan
         return f
 
 
-def run(link, seconds=60.0, poll=0.01, shots=0.0, clock=time.monotonic, sleep=time.sleep):
-    """One run on the view the screen shows; the result as a dict, for the JSON file."""
+def run(link, seconds=60.0, poll=0.01, shots=0.0, area=AREA, clock=None, sleep=None):
+    """One run on the view the screen shows; the result as a dict, for the JSON file. A lost link or counters that went
+    back end it early: the part measured, invalid, with `failure`."""
+    clock, sleep = clock or time.monotonic, sleep or time.sleep
     build = bench.build_of(link)
     queries = view_queries(build["model"])
     view = {q: query(link, q) for q in queries}
     t0 = clock()
     meter = Meter(t0, parse_pictures(query(link, PICTURES)))
-    run_state = RUN_STATE.search(query(link, STATE))
-    next_state, next_shot = t0 + 1, (t0 + shots if shots > 0 else math.inf)
-    while (t := clock()) < t0 + seconds:
-        meter.pictures(t, parse_pictures(query(link, PICTURES)))
-        if t >= next_state:
-            meter.state(bench.parse_state(query(link, STATE)))
-            next_state += 1
-        if t >= next_shot:
-            meter.shot(link.block(SHOT))
-            next_shot += shots
-        sleep(poll)
-    after = {q: query(link, q) for q in queries}
+    first = RUN_STATE.search(query(link, STATE))
+    runs = [(0.0, first[1] if first else "?")]  # the run state of every STATe answer, with its time into the run
+    bmps, failure, after = [], None, view
+    try:
+        next_state, next_shot, spanned = t0 + 1, (t0 + shots if shots > 0 else math.inf), False
+        while (t := clock()) < t0 + seconds:
+            meter.pictures(t, parse_pictures(query(link, PICTURES)), spanned)
+            spanned = False
+            if t >= next_state:
+                text = query(link, STATE)
+                meter.state(bench.parse_state(text))
+                m = RUN_STATE.search(text)
+                runs.append((t - t0, m[1] if m else "?"))
+                next_state += 1
+            if t >= next_shot:
+                bmps.append(link.block(SHOT))
+                spanned, next_shot = True, next_shot + shots
+            sleep(poll)
+        after = {q: query(link, q) for q in queries}
+        m = RUN_STATE.search(query(link, STATE))
+        runs.append((clock() - t0, m[1] if m else "?"))
+    except (LinkError, NoBlock, OSError, ValueError) as e:
+        failure = f"{type(e).__name__}: {e}"
     changed = [f"{q} {view[q]} -> {after[q]}" for q in queries if view[q] != after[q]]
-    figures = {k: None if isinstance(v, float) and math.isnan(v) else v for k, v in meter.figures().items()}
+    changed += [f"run state {runs[0][1]} -> {r} at {t:.0f} s" for t, r in runs if r != runs[0][1]][:1]
+    figures = dict(meter.figures(), **shot_figures([trace_values(b, area) for b in bmps]))
+    figures = {k: None if isinstance(v, float) and math.isnan(v) else v for k, v in figures.items()}
     result = {"tool": "flicker-meter", "model": build["model"], "version": build["version"], "view": view,
-              "run": run_state[1] if run_state else "?", "status": run_state[2] if run_state else "?",
-              "seconds": seconds, "poll": poll, "shots": shots, "valid": not changed, "figures": figures,
+              "run": runs[0][1], "status": first[2] if first else "?", "seconds": seconds, "poll": poll,
+              "shots": shots, "area": list(area), "valid": not changed and not failure, "figures": figures,
               "per_second": meter.seconds,
               "states": [{k: None if math.isnan(s[k]) else s[k] for k in ("fps", "step", "render", "present", "panel")}
                          for s in meter.states]}
     if changed:
         result["view_changed"] = changed
+    if failure:
+        result["failure"] = failure
     return result
 
 
@@ -213,27 +273,56 @@ def fmt(key, value):
 def summary(r):
     """The run in one line, the figures that compare builds."""
     f = r["figures"]
-    shown = [k for k, _, _ in FIGURES if not k.startswith("shot_") or f[k] is not None]
     head = f"flicker {r.get('label', 'run')} {r['model']} {r['version']} {r['seconds']:.0f} s {f['steps']} steps"
-    note = "" if r["valid"] else " INVALID: the view changed during the run"
+    note = ""
+    if "failure" in r:
+        note += f" FAILED: {r['failure']}"
+    if r.get("view_changed"):
+        note += " INVALID: " + "; ".join(r["view_changed"])
     if r["run"].upper() != "RUN":
         note += f" (run state {r['run']}: every step keeps its picture)"
-    return head + ": " + " ".join(f"{label} {fmt(k, f[k])}" for k, label, _ in FIGURES if k in shown) + note
+    shown = [(k, label) for k, label, _ in FIGURES if not k.startswith("shot_") or f.get(k) is not None]
+    return head + ": " + " ".join(f"{label} {fmt(k, f.get(k))}" for k, label in shown) + note
+
+
+def spread(runs, key):
+    """The median, lowest and highest of a figure over runs, None where no run has it."""
+    v = [r["figures"].get(key) for r in runs]
+    v = [x for x in v if x is not None]
+    return (statistics.median(v), min(v), max(v)) if v else None
 
 
 def compare(a, b):
-    """The figures of `a` and `b` side by side with b / a, and why the two may not be comparable."""
-    warn = [f"{x.get('label', 'run')}: invalid, the view changed during the run" for x in (a, b) if not x["valid"]]
-    for k in ("model", "view", "poll", "shots", "run"):
-        if a.get(k) != b.get(k):
-            warn.append(f"{k} differs: {a.get(k)} / {b.get(k)}")
-    la, lb = a.get("label", "a"), b.get("label", "b")
-    rows = [f"| figure | {la} | {lb} | {lb} / {la} |", "|---|---|---|---|"]
+    """The figures of the runs `a` and of the runs `b` side by side: the median of each side, its lowest and highest
+    with more than one run, and b / a of the medians; and why they may not be comparable."""
+    warn = [f"{x.get('label', 'run')}: invalid" for x in a + b if not x["valid"]]
+    for k in ("model", "view", "poll", "shots", "area", "run"):
+        values = [json.dumps(x.get(k), sort_keys=True) for x in a + b]
+        if len(set(values)) > 1:
+            warn.append(f"{k} differs: " + " / ".join(dict.fromkeys(values)))
+    for side, name in ((a, "A"), (b, "B")):
+        if len({x.get("version") for x in side}) > 1:
+            warn.append(f"side {name} mixes builds")
+
+    def cell(key, s):
+        if s is None:
+            return "-"
+        return fmt(key, s[0]) + (f" ({fmt(key, s[1])} to {fmt(key, s[2])})" if s[1] != s[2] else "")
+
+    la, lb = a[0].get("label", "a"), b[0].get("label", "b")
+    rows = [f"| figure | {la} ({len(a)}) | {lb} ({len(b)}) | {lb} / {la} |", "|---|---|---|---|"]
     for k, label, _ in FIGURES:
-        x, y = a["figures"].get(k), b["figures"].get(k)
-        ratio = f"{y / x:.2f}x" if x and y is not None else "-"
-        rows.append(f"| {label} | {fmt(k, x)} | {fmt(k, y)} | {ratio} |")
+        x, y = spread(a, k), spread(b, k)
+        ratio = f"{y[0] / x[0]:.2f}x" if x and y and x[0] else "-"
+        rows.append(f"| {label} | {cell(k, x)} | {cell(k, y)} | {ratio} |")
     return "\n".join(rows), warn
+
+
+def area_arg(text):
+    v = [int(x) for x in text.split(",")]
+    if len(v) != 4 or v[2] <= 0 or v[3] <= 0:
+        raise argparse.ArgumentTypeError("x,y,width,height in pixels")
+    return tuple(v)
 
 
 def main(argv=None):
@@ -243,12 +332,20 @@ def main(argv=None):
     ap.add_argument("--seconds", type=float, default=60.0)
     ap.add_argument("--poll", type=float, default=0.01, help="seconds between two PICTures queries")
     ap.add_argument("--shots", type=float, default=0.0, help="seconds between two screenshots, 0: none")
+    ap.add_argument("--area", type=area_arg, default=AREA, help="the screenshot's graticule: x,y,width,height")
     ap.add_argument("--label", default="run")
     ap.add_argument("--out")
-    ap.add_argument("--compare", nargs=2, metavar=("A", "B"))
+    ap.add_argument("--compare", nargs="+", metavar="A", help="runs of side A (two files without --against: A B)")
+    ap.add_argument("--against", nargs="+", metavar="B", help="runs of side B")
     o = ap.parse_args(argv)
     if o.compare:
-        a, b = (json.loads(Path(p).read_text()) for p in o.compare)
+        if o.against:
+            sides = (o.compare, o.against)
+        elif len(o.compare) == 2:
+            sides = ([o.compare[0]], [o.compare[1]])
+        else:
+            ap.error("--compare A B, or --compare A... --against B...")
+        a, b = ([json.loads(Path(p).read_text()) for p in side] for side in sides)
         table, warn = compare(a, b)
         print(table)
         for w in warn:
@@ -258,15 +355,26 @@ def main(argv=None):
         ap.error("--host or --compare")
     if o.seconds < 2 or o.poll <= 0 or o.shots < 0 or (o.shots and o.shots < 1):
         ap.error("--seconds of at least 2, a positive --poll, --shots 0 or at least 1")
-    link = Link(o.host, o.port, timeout=10.0, nodelay=True)
     try:
-        r = run(link, o.seconds, o.poll, o.shots)
+        link = Link(o.host, o.port, timeout=10.0, nodelay=True)
+    except LinkError as e:
+        print(f"flicker-meter: {e}", file=sys.stderr)
+        return FAILED
+    try:
+        r = run(link, o.seconds, o.poll, o.shots, o.area)
+    except (LinkError, OSError, ValueError) as e:
+        # before the measurement started: nothing to write
+        print(f"flicker-meter: {type(e).__name__}: {e}", file=sys.stderr)
+        return FAILED
     finally:
         link.close()
     r["label"] = o.label
     print(summary(r))
     if o.out:
         Path(o.out).write_text(json.dumps(r, indent=1) + "\n")
+    if "failure" in r:
+        print(f"flicker-meter: the run failed ({r['failure']}); the part measured is marked invalid", file=sys.stderr)
+        return FAILED
     return 0 if r["valid"] else 1
 
 

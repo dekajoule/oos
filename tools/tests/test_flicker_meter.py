@@ -1,6 +1,7 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""flicker-meter.py without a scope: the two answers parsed, the figures, the screenshots, a run and the comparison."""
+"""flicker-meter.py without a scope: the two answers parsed, the figures, the screenshots, runs against a fake scope on
+a fake clock, and the comparison."""
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 from io import StringIO
@@ -9,6 +10,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("flicker_meter", ROOT / "tools/flicker-meter.py")
@@ -22,6 +24,8 @@ STATE = ("fps 32.5 frames 38655 records 6276 run Run status Auto t 1190.5 step 1
          "0.3 wait 0.0 (upload 0.5 draw 5.0 read 0.0) ms pipeline Batch interp Exact acquired 6277 used 6276 dropped 1 "
          "measured 0 compress k 1 dma timeouts 0 gpu panel 5.5 ms graphics gpu hdmi off")
 IDN = "RIGOL TECHNOLOGIES,DHO924S,SERIAL,oos-ui 0.2.3"
+GREY, YELLOW, BADGE = (60, 60, 60), (240, 228, 66), (46, 196, 160)
+SMALL = (0, 0, 8, 4)  # the whole of the test pictures
 
 
 def counts(new=0, late=0, no_batch=0, blank=0, unknown=0):
@@ -37,33 +41,13 @@ def bmp(rows):
         bytes(24) + data
 
 
-class Scope:
-    """A scope that answers the tool's queries; each PICTures query adds the next step of `steps` (a class name or
-    None) to the counters, and one query of `change` answers differently after the start."""
-
-    def __init__(self, steps, change=None):
-        self.steps, self.change, self.sent, self.n = list(steps), change, [], counts()
-        self.views = 0
-
-    def query(self, q):
-        self.sent.append(q)
-        if q == "*IDN?":
-            return IDN
-        if q == fm.PICTURES:
-            step = self.steps.pop(0) if self.steps else None
-            if step:
-                self.n[step] += 1
-            return ",".join(str(self.n[k]) for k in fm.CLASSES) + ",0,9.9E37,9.9E37"
-        if q == fm.STATE:
-            return STATE
-        if q == self.change:
-            self.views += 1
-            return "0" if self.views == 1 else "1"
-        return "0"
-
-    def block(self, q):
-        self.sent.append(q)
-        return bmp([[(255, 255, 0), (40, 40, 40)]])
+def picture(level, trace=(1, 2, 3, 4, 5, 6), row=2):
+    """An 8 x 4 screen: a badge at the top left that never changes, the trace at `level` of its brightness."""
+    rows = [[GREY] * 8 for _ in range(4)]
+    rows[0][0] = BADGE
+    for x in trace:
+        rows[row][x] = tuple(int(c * level) for c in YELLOW)
+    return bmp(rows)
 
 
 class Clock:
@@ -75,6 +59,50 @@ class Clock:
 
     def sleep(self, s):
         self.now += s
+
+
+class Scope:
+    """A scope on a fake clock that steps 30 times a second, each step of the kind `kind(n)` (n from 0), answers the
+    tool's queries, and costs `shot_s` of the clock for a screenshot. `answers` overrides a query: a function of the
+    seconds since the first query, or `stop_at` turns the run state to Stop."""
+
+    def __init__(self, clock, kind=lambda n: "new", shot_s=0.2, answers=None, stop_at=None, drop_at=None,
+                 shots=None):
+        self.clock, self.kind, self.shot_s, self.answers = clock, kind, shot_s, answers or {}
+        self.stop_at, self.drop_at, self.shots = stop_at, drop_at, shots or [picture(1.0)]
+        self.sent, self.n, self.steps, self.t0 = [], counts(), 0, clock.now
+
+    def query(self, q):
+        self.sent.append(q)
+        s = self.clock.now - self.t0
+        if self.drop_at is not None and s >= self.drop_at:
+            raise fm.LinkError("connection closed during the reply to ':SYST:PIP:PICT?'")
+        if q in self.answers:
+            return self.answers[q](s)
+        if q == "*IDN?":
+            return IDN
+        if q == fm.PICTURES:
+            while self.steps < int(s * 30):
+                self.n[self.kind(self.steps)] += 1
+                self.steps += 1
+            return ",".join(str(self.n[k]) for k in fm.CLASSES) + ",0,9.9E37,9.9E37"
+        if q == fm.STATE:
+            return STATE.replace("run Run", "run Stop") if self.stop_at is not None and s >= self.stop_at else STATE
+        return "0"
+
+    def block(self, q):
+        self.sent.append(q)
+        self.clock.now += self.shot_s
+        shot = self.shots[0]
+        self.shots = self.shots[1:] + [shot]
+        return shot
+
+
+def run(seconds=10, shots=0, area=SMALL, **kw):
+    clock = Clock()
+    scope = Scope(clock, **kw)
+    r = fm.run(scope, seconds=seconds, poll=0.01, shots=shots, area=area, clock=clock.read, sleep=clock.sleep)
+    return r, scope
 
 
 class FlickerMeterTest(unittest.TestCase):
@@ -120,66 +148,128 @@ class FlickerMeterTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.pictures(0.4, counts())
 
-    def test_a_screenshot_counts_its_coloured_pixels(self):
-        grey, yellow = (60, 60, 60), (255, 255, 0)
-        a = fm.trace_mask(bmp([[yellow, grey, grey], [grey, yellow, grey]]))
-        self.assertEqual(a.bit_count(), 2)
-        m = fm.Meter(0.0, counts())
-        full, part = [[yellow, yellow], [yellow, yellow]], [[yellow, grey], [grey, grey]]
-        for rows in (full, part, full, full):
-            m.shot(bmp(rows))
-        f = m.figures()
-        self.assertEqual(f["shot_drop_share"], 0.25, "the shot with a quarter of the trace")
-        self.assertAlmostEqual(f["shot_diff_mean"], (0.75 + 0.75 + 0) / 3)
-        self.assertGreater(f["shot_px_cv"], 0)
-
     def test_the_view_queries_follow_the_model(self):
         self.assertIn(":LA:STAT?", fm.view_queries("DHO924S"))
         self.assertNotIn(":LA:STAT?", fm.view_queries("DHO804"), "no logic analyser port: refused")
         self.assertNotIn(":CHAN3:DISP?", fm.view_queries("DHO802"))
-        self.assertIn(":CHAN4:DISP?", fm.view_queries("DHO814"))
+        self.assertIn(":CHAN4:OFFS?", fm.view_queries("DHO814"))
+        unknown = fm.view_queries("?")
+        self.assertNotIn(":CHAN3:SCAL?", unknown, "a model not recognised: the two channels every model has")
+        self.assertNotIn(":LA:STAT?", unknown)
+        for q in (":CHAN1:SCAL?", ":CHAN1:OFFS?", ":TRIG:MODE?", ":TRIG:EDGE:SOUR?", ":TRIG:EDGE:LEV?",
+                  ":TRIG:EDGE:SLOP?"):
+            self.assertIn(q, unknown)
 
     def test_a_run_only_asks(self):
-        scope, clock = Scope(["new", "no_batch", "no_batch"] * 100), Clock()
-        r = fm.run(scope, seconds=3, poll=0.01, shots=1, clock=clock.read, sleep=clock.sleep)
+        r, scope = run(seconds=3, shots=1)
         self.assertTrue(all(q.endswith("?") for q in scope.sent), "every command a query")
         self.assertIn(fm.SHOT, scope.sent)
         self.assertTrue(r["valid"])
         self.assertEqual((r["model"], r["version"], r["run"]), ("DHO924S", "oos-ui 0.2.3", "Run"))
         self.assertNotIn("SERIAL", json.dumps(r), "the serial number stays out of the result")
-        self.assertAlmostEqual(r["figures"]["new_share"], 1 / 3, places=2)
-        self.assertEqual(len(r["states"]), 2, "one state a second, after the first second")
         self.assertIn("flips", fm.summary(r))
         with self.assertRaises(ValueError):
             fm.query(scope, ":TIM:SCAL 1")
 
-    def test_a_view_changed_during_the_run_makes_it_invalid(self):
-        clock = Clock()
-        r = fm.run(Scope([], change=":CHAN2:DISP?"), seconds=2, clock=clock.read, sleep=clock.sleep)
+    def test_screenshots_leave_the_gaps_and_flips_as_they_are(self):
+        # a new picture every step (33 ms), a screenshot costs 0.2 s in which no poll is made
+        plain, _ = run(seconds=20)
+        shot, _ = run(seconds=20, shots=2)
+        for r in (plain, shot):
+            self.assertLessEqual(r["figures"]["new_gap_max_ms"], 41, "a poll of 10 ms past a step of 33 ms")
+            self.assertEqual(r["figures"]["flip_share"], 0)
+        self.assertEqual(plain["figures"]["new_gap_p95_ms"], shot["figures"]["new_gap_p95_ms"])
+        self.assertGreater(shot["figures"]["shot_excluded_share"], 0.05, "the polls across a screenshot are left out")
+        self.assertIsNone(plain["figures"]["shot_excluded_share"])
+        self.assertAlmostEqual(shot["figures"]["new_share"], 1.0)
+
+    def test_a_run_stopped_half_way_is_invalid(self):
+        r, _ = run(seconds=6, stop_at=3.0, kind=lambda n: "new" if n < 90 else "no_batch")
         self.assertFalse(r["valid"])
-        self.assertEqual(r["view_changed"], [":CHAN2:DISP? 0 -> 1"])
+        self.assertEqual(r["view_changed"], ["run state Run -> Stop at 3 s"])
         self.assertIn("INVALID", fm.summary(r))
 
-    def test_compare_prints_the_ratios(self):
+    def test_a_run_stopped_at_the_end_is_invalid(self):
+        r, _ = run(seconds=3, stop_at=3.0)
+        self.assertFalse(r["valid"], "the STATe answer after the last poll counts too")
+
+    def test_a_scale_or_trigger_changed_during_the_run_makes_it_invalid(self):
+        for q in (":CHAN1:SCAL?", ":CHAN2:OFFS?", ":TRIG:EDGE:LEV?", ":TRIG:EDGE:SOUR?", ":TRIG:EDGE:SLOP?",
+                  ":TRIG:MODE?"):
+            r, _ = run(seconds=2, answers={q: lambda s: "0.1" if s < 1 else "0.2"})
+            self.assertFalse(r["valid"], q)
+            self.assertEqual(r["view_changed"], [f"{q} 0.1 -> 0.2"])
+
+    def test_a_lost_link_ends_the_run_with_its_part_written(self):
+        with tempfile.TemporaryDirectory(prefix="flk2-") as d:
+            out, err = StringIO(), StringIO()
+            clock = Clock()
+            scope = Scope(clock, drop_at=2.5)
+            with patch.object(fm, "Link", lambda *a, **k: scope), patch.object(fm.time, "monotonic", clock.read), \
+                    patch.object(fm.time, "sleep", clock.sleep), redirect_stdout(out), redirect_stderr(err):
+                scope.close = lambda: None
+                status = fm.main(["--host", "scope", "--seconds", "10", "--out", str(Path(d, "r.json"))])
+            r = json.loads(Path(d, "r.json").read_text())
+        self.assertEqual(status, fm.FAILED, "not 1, the code of a changed view")
+        self.assertFalse(r["valid"])
+        self.assertIn("LinkError", r["failure"])
+        self.assertIn("the run failed", err.getvalue())
+        self.assertGreater(r["figures"]["steps"], 60, "the part before the drop")
+
+    def test_steady_and_varying_brightness(self):
+        steady = [picture(1.0, trace=t) for t in ((1, 2, 3, 4), (2, 3, 4, 5), (1, 3, 5, 6), (2, 4, 5, 6))]
+        varying = [picture(level) for level in (1.0, 0.5, 1.0, 0.5, 0.9, 0.45)]
+        s = fm.shot_figures([fm.trace_values(b, SMALL) for b in steady])
+        v = fm.shot_figures([fm.trace_values(b, SMALL) for b in varying])
+        self.assertAlmostEqual(s["shot_light_cv"], 0, msg="the same light where the trace moves")
+        self.assertEqual(s["shot_px_cv"], 0)
+        self.assertGreater(s["shot_diff_mean"], 0)
+        self.assertGreater(v["shot_light_cv"], 0.25, "a picture half as bright")
+        self.assertGreater(v["shot_bright_cv"], 0.25)
+        self.assertGreater(v["shot_light_dev_max"], 0.3, "a shot 0.45 against a median of 0.7")
+        self.assertEqual(s["shot_light_dev_max"], 0)
+        self.assertEqual(v["shot_px_cv"], 0, "the same pixels, only dimmer: the count alone does not see it")
+
+    def test_the_badge_never_hides_a_blank_picture(self):
+        shots = [picture(1.0), picture(1.0, trace=()), picture(1.0), picture(1.0)]
+        f = fm.shot_figures([fm.trace_values(b, SMALL) for b in shots])
+        self.assertEqual(f["shot_drop_share"], 0.25, "the badge is the same in every shot and is left out")
+        values = fm.trace_values(picture(1.0), (0, 1, 8, 3))
+        self.assertEqual(len(values) - values.count(0), 6, "outside the area: the badge row")
+        self.assertEqual(fm.trace_values(bmp([[(128, 128, 0)]]), SMALL), bytes([128]), "a dim trace pixel counts")
+        self.assertEqual(fm.trace_values(bmp([[GREY]]), SMALL), bytes([0]))
+
+    def test_screenshot_figures_in_a_run(self):
         clock = Clock()
-        a = fm.run(Scope(["new", "no_batch"] * 300), seconds=3, clock=clock.read, sleep=clock.sleep)
-        b = fm.run(Scope(["new"] * 600), seconds=3, clock=clock.read, sleep=clock.sleep)
-        a["label"], b["label"] = "main", "fix"
+        scope = Scope(clock, shots=[picture(level) for level in (1.0, 0.5)])
+        r = fm.run(scope, seconds=8, shots=1, area=SMALL, clock=clock.read, sleep=clock.sleep)
+        self.assertGreater(r["figures"]["shot_light_cv"], 0.25)
+        self.assertIn("light cv", fm.summary(r))
+
+    def test_compare_takes_runs_of_each_side(self):
+        a = [run(seconds=3, kind=lambda n: "new" if n % 2 else "no_batch")[0] for _ in range(3)]
+        b = [run(seconds=3)[0] for _ in range(3)]
+        for x in a:
+            x["label"] = "main"
         table, warn = fm.compare(a, b)
         self.assertEqual(warn, [])
-        self.assertIn("| new | 50.0% | 100.0% | 2.00x |", table)
-        self.assertRegex(table, r"\| flips \| 99\.\d% \| 0\.0% \| 0\.00x \|", "the first step has no flip")
-        b["poll"] = 0.05
-        with tempfile.TemporaryDirectory(prefix="flk-") as d:
-            pa, pb = Path(d, "a.json"), Path(d, "b.json")
-            pa.write_text(json.dumps(a))
-            pb.write_text(json.dumps(b))
+        self.assertRegex(table, r"\| new \| 4\d\.\d% \| 100\.0% \| 2\.0\dx \|", "three equal runs: no spread")
+        a[0]["figures"]["fps_mean"] = 30.0
+        table, _ = fm.compare(a, b)
+        self.assertIn("| fps | 32.5 (30.0 to 32.5) |", table)
+        b[1]["poll"] = 0.05
+        with tempfile.TemporaryDirectory(prefix="flk2-") as d:
+            paths = []
+            for i, x in enumerate(a + b):
+                paths.append(str(Path(d, f"{i}.json")))
+                Path(paths[-1]).write_text(json.dumps(x))
             out, err = StringIO(), StringIO()
             with redirect_stdout(out), redirect_stderr(err):
-                status = fm.main(["--compare", str(pa), str(pb)])
-        self.assertEqual(status, 2, "a different poll is not comparable")
-        self.assertIn("poll differs", err.getvalue())
-        self.assertIn("2.00x", out.getvalue())
+                status = fm.main(["--compare"] + paths[:3] + ["--against"] + paths[3:])
+            self.assertEqual(status, 2, "a different poll is not comparable")
+            self.assertIn("poll differs", err.getvalue())
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(fm.main(["--compare", paths[0], paths[3]]), 0, "one run a side")
 
 
 if __name__ == "__main__":
