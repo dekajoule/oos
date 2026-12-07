@@ -20,12 +20,15 @@
 //! (one word, `usb` or the address, which sets the connection too), and the sync channel (the menu offers the
 //! channels of the unit).
 
-use super::{Arg, Choice, Scpi, Setting, Ty, Unknown, Val, NO_COMMAND_YET};
+use super::{Arg, Choice, Resets, Scpi, Setting, Ty, Unknown, Val, NO_COMMAND_YET};
 use crate::model::{decades, ladder_step, si_short, Slope};
 use oos_dsp::bode::Mode;
 
 /// The slices, for the docs table and the SCPI handler.
 pub const SLICES: [&[Setting]; 6] = [&MODE, &UNIT, &AMP_UNIT, &SWEEP, &LINK, &FREE];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise.
+const RESETS: Resets = Resets::nothing("the Bode page sweeps on its own and keeps its points");
 
 /// The modes by their place in the list.
 const MODES: [Mode; 3] = [Mode::Loop, Mode::Psrr, Mode::Z];
@@ -48,6 +51,7 @@ pub const MODE: [Setting; 1] = [Setting {
     doc: "What a sweep stores in the middle field of each point: the gain of a control loop in dB, the power-supply \
           rejection (the negated gain) in dB, or for an impedance the linear ratio of output to input, not ohms. A \
           free sweep always measures the gain.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Index(MODES.iter().position(|&x| x == m.bode_mode).unwrap_or(0)),
@@ -68,6 +72,7 @@ pub const UNIT: [Setting; 1] = [Setting {
     doc: "How the plot, the cursor and the title show the gain: in dB, 20 log10(Vout/Vin), or as the linear ratio \
           Vout/Vin (for PSRR Vin/Vout), whatever the mode measures. The CSV file and `:BODE:DATA?` keep what the mode \
           stores. The menu changes it on an odd step.",
+    resets: RESETS,
     accept: None,
     step: Some(|m, _, d| odd(m.bode_vv, d)),
     get: |m, _| Val::Index(m.bode_vv as usize),
@@ -88,6 +93,7 @@ pub const AMP_UNIT: [Setting; 1] = [Setting {
     doc: "Whether the menu shows and the number pad takes the amplitude peak to peak or as RMS, Vrms = Vpp / \
           (2 sqrt 2) for the sine of the sweep. The generator gets Vpp either way. The menu changes it on an odd \
           step.",
+    resets: RESETS,
     accept: None,
     step: Some(|m, _, d| odd(m.bode_rms, d)),
     get: |m, _| Val::Index(m.bode_rms as usize),
@@ -149,6 +155,7 @@ pub const SWEEP: [Setting; 4] = [
         label: "Start freq",
         #[cfg(test)]
         doc: "The first frequency of the sweep. The menu steps 1-2-5 and keeps it at or below half the stop.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(freq(m.bode_start, d).min(m.bode_stop / 2.0))),
         get: |m, _| Val::F64(m.bode_start),
@@ -161,6 +168,7 @@ pub const SWEEP: [Setting; 4] = [
         label: "Stop freq",
         #[cfg(test)]
         doc: "The last frequency of the sweep. The menu steps 1-2-5 and keeps it at or above twice the start.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(freq(m.bode_stop, d).max(m.bode_start * 2.0))),
         get: |m, _| Val::F64(m.bode_stop),
@@ -174,6 +182,7 @@ pub const SWEEP: [Setting; 4] = [
         #[cfg(test)]
         doc: "The number of frequencies of the sweep, spaced as Sweep sets: logarithmically or linearly. The menu \
               steps by 5 from 5 to 200; a setup line keeps 2 to 1000.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::U32(m.bode_points as u32),
@@ -188,6 +197,7 @@ pub const SWEEP: [Setting; 4] = [
         doc: "The amplitude the generator puts out, peak to peak, 10 mVpp to 20 Vpp. The menu shows it in Vpp or Vrms \
               (Amp unit) and steps by 10 mV up to 100 mV and by 50 mV above; a tap on the value opens the number pad \
               for any value in that range. The command takes and answers Vpp.",
+        resets: RESETS,
         accept: Some(AMP_RANGE),
         step: Some(|m, _, d| Val::F64(amp_step(m.bode_amp, m.bode_rms, d))),
         get: |m, _| Val::F64(m.bode_amp),
@@ -208,6 +218,7 @@ pub const LINK: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "How an external generator is reached: on the network at its address, or on the USB-A port. The menu \
           changes it on an odd step.",
+    resets: RESETS,
     accept: None,
     step: Some(|m, _, d| odd(m.bode_usb, d)),
     get: |m, _| Val::Index(m.bode_usb as usize),
@@ -226,6 +237,7 @@ pub const FREE: [Setting; 5] = [
         label: "Sweep time",
         #[cfg(test)]
         doc: "How long the generator takes for one sweep. The menu steps 1-2-5 from 1 ms to 500 s.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(ladder(&decades(-3, 3, false), m.bode_sw_time, d))),
         get: |m, _| Val::F64(m.bode_sw_time),
@@ -245,6 +257,7 @@ pub const FREE: [Setting; 5] = [
         doc: "Whether the frequencies of the sweep are spaced linearly (equal steps) or logarithmically (equal \
               ratio), and the frequency axis of the plot with them; with the free sweep also how the generator \
               sweeps over the sweep time. The menu changes it on an odd step.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| odd(m.bode_sw_log, d)),
         get: |m, _| Val::Index(m.bode_sw_log as usize),
@@ -264,6 +277,7 @@ pub const FREE: [Setting; 5] = [
         label: "Sync edge",
         #[cfg(test)]
         doc: "The edge of the sync channel that marks the start of a sweep. The menu changes it on an odd step.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| odd(m.bode_sync_slope == Slope::Fall, d)),
         get: |m, _| Val::Index((m.bode_sync_slope == Slope::Fall) as usize),
@@ -276,6 +290,7 @@ pub const FREE: [Setting; 5] = [
         label: "Sync level",
         #[cfg(test)]
         doc: "The level of the sync edge. The menu steps by 0.1 V from -20 V to 20 V.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| {
             Val::F32((((m.bode_sync_level * 10.0).round() as i64 + d as i64).clamp(-200, 200) as f32) / 10.0)
@@ -291,6 +306,7 @@ pub const FREE: [Setting; 5] = [
         #[cfg(test)]
         doc: "The level the gain is measured against when the free sweep has no input channel, in dBV. The menu \
               steps by 1 dB from -80 to 40 dBV.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64((m.bode_ref.round() + d as f64).clamp(-80.0, 40.0))),
         get: |m, _| Val::F64(m.bode_ref),

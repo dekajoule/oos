@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The menu rows of the settings table (settings.rs): kind, label, value, options and a step, from the row of each
-//! item. What a change sets off besides `settings_changed` is here, per item.
+//! item. What a change sets off besides what its row makes start over (`Setting::resets`, `settings_changed_by`) is
+//! here, per item.
 
 use super::*;
 use crate::settings::Setting;
@@ -148,22 +149,16 @@ impl Ui {
         let before = (s.get)(&self.m, n);
         s.step(&mut self.m, n, d);
         match it {
-            // The renderer reads the grid style directly.
-            Item::GridStyle => return true,
-            // the statistics card follows the dock the strip uses; moving the strip does not change what was measured
-            // (no `settings_changed`)
+            // the statistics card follows the dock the strip uses
             Item::StripDock => {
                 self.workspace.measure_docked = true;
                 self.workspace.measure_float = None;
                 self.relayout();
-                return true;
             }
-            // a new density sets the windows, the lower pane and the panel bars up; the rest stays as it is (no
-            // `settings_changed`), as before the table
+            // a new density sets the windows, the lower pane and the panel bars up
             Item::WinLayout => {
                 self.full.asked = false;
                 self.apply_density();
-                return true;
             }
             // Split takes the new pane as the one it keeps, with two stacked traces for none
             Item::PaneSel => {
@@ -186,7 +181,7 @@ impl Ui {
                 if self.m.hdmi == HdmiMode::Layout {
                     self.toast("HDMI Layout: a second picture each monitor frame, the panel may get fewer frames");
                 }
-                self.settings_changed();
+                self.settings_changed_by(s.resets);
                 self.sync_full();
                 return true;
             }
@@ -208,25 +203,17 @@ impl Ui {
             Item::MaskInvert => self.build_mask(),
             // the menu's Single also starts the acquisition
             Item::TrigMode if self.m.trig_mode == TrigMode::Single => self.m.run = RunState::Run,
-            // the hardware switches of the Acquire menu leave the rest as it is (no `settings_changed`), as before
-            // the table
-            Item::AcqAvgHw => {
-                if self.m.avg_hw && !board().avg_hw(&self.m) {
-                    self.toast("HW average needs a count of 2..1024 and ordinary records: software average");
-                }
-                return true;
+            Item::AcqAvgHw if self.m.avg_hw && !board().avg_hw(&self.m) => {
+                self.toast("HW average needs a count of 2..1024 and ordinary records: software average")
             }
-            // the points of the last sweep are of the other mode; the Bode page leaves the rest as it is (no
-            // `settings_changed`), as before the table
+            // the points of the last sweep are of the other mode
             Item::BodeMode => {
                 if (s.get)(&self.m, n) != before {
                     self.bode.points.clear();
                     self.bode.cursor = 0;
                 }
-                return true;
             }
-            // an analyser page starts its averaging again and leaves the rest as it is (no `settings_changed`), as
-            // before the table
+            // an analyser page starts its averaging again
             Item::SpecCenter
             | Item::SpecWin
             | Item::SpecTrace
@@ -244,10 +231,7 @@ impl Ui {
             | Item::EyeHp
             | Item::PowMode
             | Item::PowFline
-            | Item::PowFsw => {
-                self.ana_restart(it);
-                return true;
-            }
+            | Item::PowFsw => self.ana_restart(it),
             // a new place moves the eye: `eye_set_place` compares it with the old one, and keeps the eye beside the
             // trace when there is no room under it; Full, Side and Under also bring a floated eye back into its place
             Item::EyePlace => {
@@ -255,31 +239,13 @@ impl Ui {
                 (s.put)(&mut self.m, n, before);
                 self.workspace.eye_float = None;
                 self.eye_set_place(place);
-                return true;
             }
-            // the rest of the Bode page, likewise
-            Item::BodeStart
-            | Item::BodeStop
-            | Item::BodePoints
-            | Item::BodeAmp
-            | Item::BodeLink
-            | Item::BodeSwTime
-            | Item::BodeSwLog
-            | Item::BodeUnit
-            | Item::BodeAmpUnit
-            | Item::BodeSyncEdge
-            | Item::BodeSyncLvl
-            | Item::BodeRef => return true,
-            // the bus on the plot is drawn from the record as it is (no `settings_changed`), as before the table
-            Item::BusOn | Item::BusPos | Item::BusRw => return true,
-            Item::AcqSegHw => {
-                // the other limit applies from now on
-                self.m.segments = self.seg_count();
-                return true;
-            }
+            // the other limit applies from now on
+            Item::AcqSegHw => self.m.segments = self.seg_count(),
             _ => {}
         }
-        self.settings_changed();
+        // what the row's change makes start over (settings.rs, `Setting::resets`), as its SCPI command does
+        self.settings_changed_by(s.resets);
         true
     }
 }
@@ -390,13 +356,17 @@ mod tests {
         })
     }
 
+    /// The menu item of a row; a numbered row by the item of its first instance.
+    fn item_of(s: &Setting) -> Item {
+        let it = ITEMS.iter().find(|(_, k)| *k == s.key).map(|(i, _)| *i);
+        let it = it.or_else(|| NUMBERED.iter().find(|(_, k)| *k == s.key).map(|(f, _)| f(0)));
+        it.unwrap_or_else(|| panic!("{}: no menu item in ITEMS or NUMBERED", s.key))
+    }
+
     #[test]
     fn every_row_has_its_item_and_a_step_changes_it() {
         for s in crate::settings::all() {
-            // a numbered row by the item of its first instance
-            let it = ITEMS.iter().find(|(_, k)| *k == s.key).map(|(i, _)| *i);
-            let it = it.or_else(|| NUMBERED.iter().find(|(_, k)| *k == s.key).map(|(f, _)| f(0)));
-            let it = it.unwrap_or_else(|| panic!("{}: no menu item in ITEMS or NUMBERED", s.key));
+            let it = item_of(s);
             assert!(in_a_menu(it), "{:?} is in no menu", it);
             let mut u = crate::ui::testkit::demo_ui();
             assert_eq!(u.item_label(it), s.label);
@@ -410,6 +380,56 @@ mod tests {
             if !s.is_number() {
                 assert!(u.options(it).contains(&u.value(it)), "{:?}", it);
             }
+        }
+    }
+
+    /// A change of a row starts over what the row says (`Setting::resets`), in the menu as over SCPI: the statistics
+    /// of the measurements stay for a row that keeps them and start over for the others.
+    #[test]
+    fn a_row_resets_the_statistics_alike_in_the_menu_and_over_scpi() {
+        use crate::settings::testkit::{changed, GROUPS};
+        use crate::ui::testkit::{q, scpi_session};
+        let counted = |ui: &mut Ui| ui.results.rows = vec![MStat { n: 7, ..MStat::default() }];
+        for (slices, root, _, _) in GROUPS {
+            for s in slices.iter().flat_map(|g| g.iter()) {
+                let keeps = s.resets != crate::settings::Resets::Statistics;
+                let mut ui = crate::ui::testkit::demo_ui();
+                counted(&mut ui);
+                assert!(ui.setting_adjust(item_of(s), 1), "{}", s.key);
+                assert_eq!(!ui.results.rows.is_empty(), keeps, "{}: the menu row", s.key);
+                let crate::settings::Scpi::Cmd(c) = s.scpi else { continue };
+                let (mut sc, mut ui, cv) = scpi_session();
+                counted(&mut ui);
+                let cmd = format!("{}:{} {}", root.replace("<n>", "1"), c, s.query(&changed(s, 0), 0));
+                assert_eq!(q(&mut sc, &mut ui, &cv, &cmd), "", "{}", cmd);
+                assert_eq!(!ui.results.rows.is_empty(), keeps, "{}: {}", s.key, cmd);
+            }
+        }
+    }
+
+    /// The pane, the grid, the layout of the windows, the dock of the strip and the bus keep the statistics; a new
+    /// scale or time base starts them over.
+    #[test]
+    fn a_change_of_the_screen_keeps_the_statistics_a_new_scale_clears_them() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.m.meas = vec![(Meas::Vpp, WaveId::Ch(0))];
+        let count = |ui: &mut Ui| {
+            for _ in 0..4 {
+                ui.step(0.05);
+            }
+            ui.results.rows.first().map_or(0, |r| r.n)
+        };
+        for it in [Item::PaneSel, Item::GridStyle, Item::GridBright, Item::WinLayout, Item::StripDock, Item::BusOn] {
+            let n = ui.results.rows.first().map_or(0, |r| r.n);
+            let more = count(&mut ui);
+            assert!(more > n, "{:?}: no new results", it);
+            assert!(ui.setting_adjust(it, 1));
+            assert_eq!(ui.results.rows.first().map_or(0, |r| r.n), more, "{:?} cleared the statistics", it);
+        }
+        for it in [Item::ChScale(0), Item::HScale] {
+            assert!(count(&mut ui) >= 2);
+            ui.adjust(it, 1);
+            assert!(ui.results.rows.iter().all(|r| r.n == 0), "{:?} kept the statistics", it);
         }
     }
 }

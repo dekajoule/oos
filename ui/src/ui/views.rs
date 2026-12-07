@@ -47,8 +47,10 @@ impl Ui {
         snapshot_of(&self.m, self.xy, self.full.on)
     }
 
-    /// Shows a kept view (empty: the plot alone, as after a reset).
+    /// Shows a kept view (empty: the plot alone, as after a reset). The picture starts over; the statistics stay
+    /// unless the view measures other measurements, whose rows they are.
     fn view_apply(&mut self, slot: &str) {
+        let measured = (self.m.meas.clone(), self.m.meas2.clone());
         let clean;
         let slot = if slot.trim().is_empty() {
             clean = snapshot_of(&Model::default(), false, false);
@@ -71,7 +73,11 @@ impl Ui {
         if self.m.zscale > self.m.tscale {
             self.m.zscale = self.m.tscale;
         }
-        self.settings_changed();
+        self.settings_changed_by(if measured.0 == self.m.meas && measured.1 == self.m.meas2 {
+            crate::settings::Resets::picture("a view shows the same measurements in another arrangement")
+        } else {
+            crate::settings::Resets::Statistics
+        });
     }
 
     /// Shows view `j` (0-based); the one shown so far keeps its state.
@@ -240,6 +246,32 @@ mod tests {
         u.view_step(1);
         u.view_step(1);
         assert_eq!(u.m.view_cur, 0);
+    }
+
+    /// A view of the same measurements keeps their statistics; one of other measurements starts them over, as the
+    /// rows are of the measurements shown.
+    #[test]
+    fn a_view_of_the_same_measurements_keeps_the_statistics() {
+        let mut u = ui();
+        u.views_set(2);
+        let meas = vec![(Meas::Vpp, WaveId::Ch(0))];
+        u.m.meas = meas.clone();
+        let count = |u: &mut Ui| {
+            for _ in 0..4 {
+                u.step(0.05);
+            }
+            u.results.rows.first().map_or(0, |r| r.n)
+        };
+        assert!(count(&mut u) >= 2);
+        // the new view has no measurements
+        u.view_go(1);
+        assert!(u.results.rows.is_empty());
+        u.m.meas = meas;
+        u.m.pane = 1;
+        let n = count(&mut u);
+        assert!(n >= 2);
+        u.view_go(0);
+        assert_eq!(u.results.rows.first().map_or(0, |r| r.n), n, "the same measurements in another view");
     }
 
     #[test]

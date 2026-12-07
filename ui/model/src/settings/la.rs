@@ -11,10 +11,14 @@
 //! lines shown (`:LA:DIGital<n>:DISPlay`, the menu's groups and Line select), the thresholds (`:LA:POD<n>:THReshold`,
 //! the menu's presets and a user value) and the lane height.
 
-use super::{Scpi, Setting, Ty, Val};
+use super::{Resets, Scpi, Setting, Ty, Val};
 
 /// The slice, for the docs table and the SCPI handler.
 pub const SLICES: [&[Setting]; 1] = [&ON];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise: the LA lines are recorded with
+/// the channels and share the memory.
+const RESETS: Resets = Resets::Statistics;
 
 pub const ON: [Setting; 1] = [Setting {
     key: "la on",
@@ -24,6 +28,7 @@ pub const ON: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "The logic analyser, where the model has the LA port: its 16 lines are recorded with the channels. `ENABle` \
           is another name of `STATe`.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Bool(m.la.on),

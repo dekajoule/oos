@@ -31,6 +31,13 @@ fn every_row_is_complete() {
             }
             Scpi::None { why } => assert!(!why.is_empty(), "{}: no command, and no reason", s.key),
         }
+        // a row without `resets` does not build; one that keeps the statistics says why
+        match s.resets {
+            Resets::Statistics => {}
+            Resets::Picture { why } | Resets::Nothing { why } => {
+                assert!(!why.is_empty(), "{}: keeps the statistics, and no reason", s.key)
+            }
+        }
         if let Ty::Real { .. } = s.ty {
             assert!(s.step.is_some(), "{}: a real number steps by its row's step", s.key);
         }

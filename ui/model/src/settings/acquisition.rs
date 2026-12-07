@@ -13,11 +13,15 @@
 //! `:ACQuire:MDEPth?` answers the depth of the record, not the setting). The record of Auto depth (`auto_depth`,
 //! `:ACQuire:MDEPth:AUTO`) is a row.
 
-use super::{Arg, Choice, CustomIo, Scpi, Setting, Ty, Unknown, Val};
+use super::{Arg, Choice, CustomIo, Resets, Scpi, Setting, Ty, Unknown, Val};
 use crate::model::{AcqMode, AutoDepth};
 
 /// The slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 3] = [&MODE, &SEG_HW, &AUTO_DEPTH];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise: the acquisition makes the
+/// record that is measured.
+const RESETS: Resets = Resets::Statistics;
 
 /// Written after `hold`.
 pub const MODE: [Setting; 4] = [
@@ -38,6 +42,7 @@ pub const MODE: [Setting; 4] = [
         #[cfg(test)]
         doc: "How a record is made: Normal, Peak, Average (over the count of `avg_count`) or High res (in software, \
               from more samples than screen points).",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Index(ACQ_MODES.iter().position(|&a| a == m.acq).unwrap_or(0)),
@@ -51,6 +56,7 @@ pub const MODE: [Setting; 4] = [
         #[cfg(test)]
         doc: "Matched takes the offsets of the interleaved ADC cores off in software (docs/protocols/adc-mode.md 6); \
               Raw leaves the words as they come.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.cores),
@@ -70,6 +76,7 @@ pub const MODE: [Setting; 4] = [
               records the screen takes one by one feed it, so after a change of the signal the measurements settle \
               in about the count divided by the screen's frame rate (estimated: tens of seconds at 1024), later than \
               the picture.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::U32(m.avg_count),
@@ -83,6 +90,7 @@ pub const MODE: [Setting; 4] = [
         #[cfg(test)]
         doc: "Average mode: the FPGA averages where the board can, else the software does; experimental, not verified \
               on the unit (docs/fork/upstream-audit.md). The menu offers it in Average mode with a hardware source.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.avg_hw),
@@ -99,6 +107,7 @@ pub const SEG_HW: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "Segments recorded by the FPGA instead of the software history; experimental, not verified on the unit \
           (docs/fork/upstream-audit.md). The menu offers it while segments are on.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Bool(m.seg_hw),
@@ -125,6 +134,7 @@ pub const AUTO_DEPTH: [Setting; 1] = [Setting {
           sample rate Extended takes, where that is shorter and the dividers allow it, so more records a second at \
           slow time bases; not with the LA on, nor in roll and scan. A fixed depth keeps the setting. The menu \
           offers it with a hardware source while Memory is Auto. Not yet verified on the unit.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Index(AUTO_DEPTHS.iter().position(|&a| a == m.auto_depth).unwrap_or(0)),

@@ -112,9 +112,16 @@ with the others.
 
 ![Statistics](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/meas-stats.png)
 
-The statistics begin again when a measurement is added or removed, the gate changes, a setting of the scope changes
-(time base, scale, trigger, most settings in a menu, Statistics itself; **Dock** and **Display > Grid** not), or the
-display is cleared with **Clear**. So set up first, then let the statistics run.
+The statistics begin again when a measurement is added or removed, the gate changes, a setting changes what is
+measured (time base, scale, trigger, the Acquire, Channel, Horizontal, Math, DVM and counter, Mask and LA menus), or
+the display is cleared with **Clear**. So set up first, then let the statistics run.
+
+A change of how the screen shows it keeps them: the settings of the **Display** menu (persistence, intensity, grid,
+grid brightness and frame, colour grade, dots, bottom bar, text size, HDMI, the histogram) and of its **Windows** page
+(density, lower pane), **Labels on trace** and **Dock** in the Measure settings, the bus on the plot, the settings of
+the Bode, spectrum, eye and power pages (which start their own results again), and a switch to another view that shows
+the same measurements (a view of other measurements begins them again). Over SCPI the same settings do the same. Each
+setting says this once, in its row of `ui/model/src/settings/`.
 
 Minimum, maximum and count stand in the **Results** pane, a table with one row per measurement:
 

@@ -50,7 +50,8 @@ change goes. Whatever you add brings its texts along (AGENTS.md, "Keeping the te
 ### A new setting
 
 - **Declare it** as one row in its group's file of `ui/model/src/settings/`: the key in setup files, the type with its
-  range or choices, the menu label, the SCPI command or why it has none, and its docs text. The setup file, the
+  range or choices, the menu label, the SCPI command or why it has none, its docs text, and what its change starts
+  over (`resets`: its table's `RESETS`, or the statistics, only the picture or nothing, and why). The setup file, the
   remote command, the menu row and the table in `docs/scpi.md` follow from the row
   ([ADR 0043](docs/adr/code/0043-one-declaration-per-setting.md),
   [ADR 0044](docs/adr/code/0044-settings-table-real-numbers-and-row-steps.md)). The groups with a table so far: Display,
@@ -63,10 +64,13 @@ change goes. Whatever you add brings its texts along (AGENTS.md, "Keeping the te
   `ui/src/store/settings_snapshot/scpi_probes.rs`).
 - **Generate** its line of the docs table with `(cd ui/model && OOS_BLESS=1 cargo test --locked -q settings::tests)` and
   its lines of `ui/tests/golden/settings.txt` with `(cd ui && OOS_BLESS=1 cargo test --locked -q settings_snapshot)`.
-- **The check:** `ui/model/src/settings/tests.rs::every_row_is_complete` fails on a row without its command or the reason,
-  its docs text or its query; `ui/src/ui/setting_items.rs::every_row_has_its_item_and_a_step_changes_it` on a row
-  that is in no menu; `ui/src/store/settings_snapshot/setup_probes.rs::every_key_the_setup_writes_or_reads_is_probed`
-  on a key without probes.
+- **The check:** a row without `resets` does not build; `ui/model/src/settings/tests.rs::every_row_is_complete` fails
+  on a row without its command or the reason, its docs text, its query, or the reason it keeps the statistics;
+  `ui/src/ui/setting_items.rs::every_row_has_its_item_and_a_step_changes_it` on a row that is in no menu,
+  `ui/src/ui/setting_items.rs::a_row_resets_the_statistics_alike_in_the_menu_and_over_scpi` on a menu row or command
+  that starts over something else than its row says;
+  `ui/src/store/settings_snapshot/setup_probes.rs::every_key_the_setup_writes_or_reads_is_probed` on a key without
+  probes.
 
 ### A new measurement
 

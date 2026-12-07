@@ -13,11 +13,14 @@
 //! bit rate, whose menu value says whether it was measured from the record, and a step clears that), the rail and
 //! the clock (optional waves, `-` for none).
 
-use super::{spectrum::freq_step, Arg, Choice, Scpi, Setting, Ty, Unknown, Val, NO_COMMAND_YET};
+use super::{spectrum::freq_step, Arg, Choice, Resets, Scpi, Setting, Ty, Unknown, Val, NO_COMMAND_YET};
 use crate::model::{si_short, step_index, EyePlace};
 
 /// The slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 2] = [&PLACE, &MORE];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise.
+const RESETS: Resets = Resets::nothing("the eye page starts its own pool again");
 
 /// The places by their place in the menu.
 const PLACES: [EyePlace; 3] = [EyePlace::Full, EyePlace::Side, EyePlace::Under];
@@ -39,6 +42,7 @@ pub const PLACE: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "Where the eye is drawn: over the whole plot, beside the trace, or under it (beside it when there is no \
           room under it). A choice also brings a floated eye back into its place.",
+    resets: Resets::nothing("where the eye is drawn"),
     accept: None,
     step: None,
     get: |m, _| Val::Index(PLACES.iter().position(|&p| p == m.eye_place).unwrap_or(0)),
@@ -63,6 +67,7 @@ pub const MORE: [Setting; 6] = [
         #[cfg(test)]
         doc: "The bit error ratio the total jitter is given for. The menu offers 1e-3 to 1e-15, a factor of 1000 a \
               step; a value on none starts from 1e-12.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| {
             let i = BERS.iter().position(|&x| (x - m.eye_ber).abs() < x * 0.01).unwrap_or(3);
@@ -78,6 +83,7 @@ pub const MORE: [Setting; 6] = [
         label: "Pn low",
         #[cfg(test)]
         doc: "The lower end of the band of the phase noise. The menu steps 1-2-5 from 1 Hz.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(band_step(m.eye_pn_lo, d))),
         get: |m, _| Val::F64(m.eye_pn_lo),
@@ -90,6 +96,7 @@ pub const MORE: [Setting; 6] = [
         label: "Pn high",
         #[cfg(test)]
         doc: "The upper end of the band of the phase noise. The menu steps 1-2-5 from 1 Hz.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(band_step(m.eye_pn_hi, d))),
         get: |m, _| Val::F64(m.eye_pn_hi),
@@ -102,6 +109,7 @@ pub const MORE: [Setting; 6] = [
         label: "NPJ",
         #[cfg(test)]
         doc: "The figure NPJ of the jitter model on the page; off leaves it out.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.eye_npj),
@@ -115,6 +123,7 @@ pub const MORE: [Setting; 6] = [
         #[cfg(test)]
         doc: "A frequency that is fitted as a sine and taken out of the TIE trend before the eye is measured again \
               (power-supply-induced jitter), off at 0. The menu steps 1-2-5 from 0.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(freq_step(m.eye_notch, d))),
         get: |m, _| Val::F64(m.eye_notch),
@@ -127,6 +136,7 @@ pub const MORE: [Setting; 6] = [
         label: "Highpass",
         #[cfg(test)]
         doc: "The 30 kHz high-pass on the common mode before its peak-to-peak is measured.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.eye_hp),

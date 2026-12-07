@@ -659,6 +659,12 @@ command does not take is refused with `-224`.
 | none | a choice of the screen's layout, not of the measurement | `strip_dock` | Dock | Where the strip of results docks to the plot; the menu steps to the end of the list and stops. |
 <!-- settings:measure:end -->
 
+A command that sets something starts the statistics over when it changes what is measured: the channels, the time
+base, the trigger, the acquisition, math, the DVM and the counter, the mask test and the LA. A row of the settings
+tables in this file says itself what its change starts over (`Setting::resets`, `ui/model/src/settings.rs`), the same
+for its command as for its menu row: the `:DISPlay` rows, `:HISTogram:TYPE`, `:MEASure:INDicator` and the `:BODE` rows
+keep the statistics. `:DISPlay:VIEW <n>` keeps them when view n shows the same measurements as the view before.
+
 Statistics count accepted observations. A stopped reference can have a valid current value with count0 after reset. Worker completion, polling and panning do not by themselves add observations. The existing SCREEN/NONE gate and per-row settings still determine each result; OPC does not wait for background analysis.
 
 ### Math and decoder slots
