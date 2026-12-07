@@ -188,7 +188,8 @@ impl Ui {
     /// A package from the web page: checked here (signature, image hash, release statement) before the child process
     /// writes the card.
     pub fn update_upload(&mut self, body: &[u8]) -> Result<String, String> {
-        self.update_upload_with(body, update::releases_only())
+        // a settings file that cannot be read may hold the switch: refused (fail closed)
+        self.update_upload_with(body, update::releases_only()?)
     }
 
     /// `update_upload` with the switch `update.releases_only` as given.

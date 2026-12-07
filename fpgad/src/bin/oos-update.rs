@@ -322,7 +322,9 @@ fn install(a: &Args) {
     let header = pkg::verify_header(&p, &keys);
     // a header that does not check is refused below, with its reason
     if let Ok(h) = &header {
-        provenance(&p, &h.manifest, !a.flag("--any-build") && update::releases_only());
+        // a settings file that cannot be read may hold the switch: refused, unless the shell says --any-build
+        let only = !a.flag("--any-build") && update::releases_only().unwrap_or_else(|e| die(&e));
+        provenance(&p, &h.manifest, only);
     }
     let announced = header.is_ok_and(|h| kexec::announced(&h.manifest));
     // a card file on the build machine cannot be started

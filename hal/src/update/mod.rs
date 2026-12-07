@@ -58,11 +58,29 @@ pub fn release_keys() -> Vec<[u8; 32]> {
 
 /// Whether this scope installs only checked releases: `RELEASES_ONLY = on` in the system settings, read as `oos-conf`
 /// reads them: the image's defaults, then /oos/system.conf, the last line of the key wins. `OOS_CONF_FILES` names
-/// other files, as for `oos-conf`.
-pub fn releases_only() -> bool {
+/// other files, as for `oos-conf`. Err when a settings file is there but cannot be read: the switch may be on in it,
+/// so the install is refused rather than taken as off (a missing file is the default, off).
+pub fn releases_only() -> Result<bool, String> {
     let files = std::env::var("OOS_CONF_FILES").unwrap_or_else(|_| "/etc/oos/system.conf /oos/system.conf".into());
-    let text: Vec<String> = files.split_whitespace().filter_map(|f| std::fs::read_to_string(f).ok()).collect();
-    crate::conf_value(&text.join("\n"), RELEASES_ONLY) == Some("on")
+    releases_only_in(&files)
+}
+
+/// `releases_only` with the files named in `files`, separated by blanks.
+fn releases_only_in(files: &str) -> Result<bool, String> {
+    let mut text = Vec::new();
+    for f in files.split_whitespace() {
+        match std::fs::read_to_string(f) {
+            Ok(t) => text.push(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "{}: {}: cannot tell whether this scope installs only releases ({}): refused",
+                    f, e, RELEASES_ONLY
+                ))
+            }
+        }
+    }
+    Ok(crate::conf_value(&text.join("\n"), RELEASES_ONLY) == Some("on"))
 }
 
 /// One image the state knows.

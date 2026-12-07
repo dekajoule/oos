@@ -698,6 +698,24 @@ fn first_install_refuses_and_writes_nothing() {
     check("first-pkg", &|_| {}, &bad, "");
 }
 
+/// `update.releases_only`: a missing settings file is the default (off); one that is there but cannot be read refuses,
+/// since the switch may be on in it (fail closed).
+#[test]
+fn releases_only_fails_closed_on_an_unreadable_settings_file() {
+    let dir = std::env::temp_dir().join(format!("oos-releases-only-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("a-directory")).unwrap();
+    std::fs::write(dir.join("on"), "update.releases_only = on\n").unwrap();
+    std::fs::write(dir.join("off"), "# nothing\n").unwrap();
+    let at = |names: &[&str]| names.iter().map(|n| dir.join(n).display().to_string()).collect::<Vec<_>>().join(" ");
+    assert_eq!(releases_only_in(&at(&["missing", "off"])), Ok(false));
+    assert_eq!(releases_only_in(&at(&["off", "on"])), Ok(true));
+    assert_eq!(releases_only_in(&at(&["on", "missing"])), Ok(true));
+    let e = releases_only_in(&at(&["off", "a-directory"])).unwrap_err();
+    assert!(e.contains("a-directory") && e.contains("refused"), "{}", e);
+    assert!(releases_only_in(&at(&["on", "a-directory"])).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The first install from the stock system refuses a false release statement before the card is written (ADR 0106).
 #[test]
 fn first_install_refuses_a_false_release_statement() {
