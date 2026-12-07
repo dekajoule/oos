@@ -3,7 +3,7 @@
 
 //! Tests of the software average's native record (#671): what the measurements read in Average, its alignment at the
 //! trigger, the depth limit and the start over at a new depth. The screen's average is in `acquisition_tests.rs`, its
-//! thin trace on a dense record here.
+//! thin trace on a dense record and the zone trigger on the records it folds here.
 
 /// A frame of a 1 V sine of `per` samples a period rising through 0 V at sample `pre`, plus `noise` volts at most of
 /// noise from `seed`: 12.5 k points at 0.8 ns (1 us/div).
@@ -168,4 +168,46 @@ fn average_of_a_dense_noisy_sine_is_a_thin_trace() {
     // min/max pairs: 0.19 V rms and 25 rows (half a division); point samples: 0.02 V and 3 rows
     assert!(off.len() > 3000 && rms < 0.06, "{rms} V rms off the sine");
     assert!(rows[w / 2] <= 8, "a band of {} rows", rows[w / 2]);
+}
+
+/// The zone trigger in Average reads the extremes of each record before the average folds it: a 5 ns pulse at 27.8
+/// samples a point (10 us/div at 1 ns) at another place in each of 100 records, a zone over its top. "Must intersect"
+/// takes all 100, "must not intersect" none, as in Normal; the picture of the Average stays point-sampled. Break it
+/// catches: the zone read the Average's point samples, which miss the pulse between two points, and "must intersect"
+/// took 18 of 100.
+#[test]
+fn a_zone_in_average_reads_the_extremes_of_each_record() {
+    use super::*;
+    let run = |acq: AcqMode, inside: bool| {
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.tscale = tscales().iter().position(|&x| (x - 10e-6).abs() < 1e-12).unwrap();
+        (ui.m.acq, ui.m.avg_count, ui.m.run, ui.m.trig_level) = (acq, 16, RunState::Run, 10.0);
+        // a box over the top of the pulse, 20.0 to 20.2 us after the trigger
+        ui.m.zones[0] = crate::zone::Zone { on: true, src: 0, inside, pts: vec![(19.9e-6, 1.5), (20.3e-6, 0.5)] };
+        for k in 0..100u64 {
+            let mut v = vec![0.0; 200_000];
+            let at = 120_000 + (k as usize * 11) % 200;
+            v[at..at + 5].fill(1.0);
+            let ch = [v, Vec::new(), Vec::new(), Vec::new()];
+            let f = crate::board::Frame {
+                seq: k + 1,
+                dt: 1e-9,
+                pre: 100_000,
+                ch,
+                acq: (1e9, 200_000),
+                ..Default::default()
+            };
+            shared.lock().unwrap().queue.push_back(f);
+            ui.step(0.05);
+        }
+        if let Some(r) = ui.last[0].as_ref() {
+            assert_eq!((r.point_sampled, r.pairs), (acq == AcqMode::Average, acq != AcqMode::Average), "{acq:?}");
+        }
+        (ui.counts.records, ui.zone_trig.drops)
+    };
+    for acq in [AcqMode::Normal, AcqMode::Average] {
+        assert_eq!(run(acq, true), (100, 0), "{acq:?}: must intersect");
+        assert_eq!(run(acq, false), (0, 100), "{acq:?}: must not intersect");
+    }
 }

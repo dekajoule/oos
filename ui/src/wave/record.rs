@@ -187,6 +187,23 @@ impl Taken {
     }
 }
 
+/// The points of record `rec` (taken under `m`) as what qualifies an acquisition by its extremes reads them, the zone
+/// trigger: where `rec` point-samples a dense frame (`Record::point_sampled`), the min/max pairs of the same samples at
+/// the same trigger point and window, as a record taken in Normal holds them, so a pulse between two point samples is
+/// still seen; else its own points. Only the picture and the fold of the Average take the point samples.
+pub fn extremes<'a>(rec: &'a crate::wave::Record, m: &Model) -> std::borrow::Cow<'a, [Vec<f32>; NCH]> {
+    let n = rec.ch.iter().map(Vec::len).max().unwrap_or(0);
+    match rec.raw.as_ref() {
+        Some(raw) if rec.point_sampled && n > 0 && rec.dt / raw.frame.dt >= 2.0 => {
+            // the trigger point as the redraw in STOP finds it again from the window (`captured_record_view`)
+            let ti = raw.i0 as f64 - raw.t0 / raw.frame.dt;
+            let taken = Taken { points: false, ..Taken::of(rec) };
+            std::borrow::Cow::Owned(resample(&raw.frame, m, n, rec.dt * n as f64, rec.t0, ti, taken).ch)
+        }
+        _ => std::borrow::Cow::Borrowed(&rec.ch),
+    }
+}
+
 /// Whether the fast display path draws frame `f` from its screen record (`to_record`) rather than from its samples:
 /// in High res each point is the mean of the samples behind it, and a Peak detect frame below the full rate holds
 /// minimum and maximum in turn (`frame_peak`), which are drawn as the record's pairs. Peak at the full rate holds plain
