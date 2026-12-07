@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! `:BANDwidth:ITEM?` of a record longer than the frame loop measures waits for its fold on the `bandwidth` worker
-//! (`ui::QueryFence`), parked as `*OPC?` is: it answers that fold's value, 9.9E37 when its 3 s are up, and never a
-//! value of another record or other settings. Nothing of it waits on the frame loop or holds reply room.
+//! (`ui::QueryFence`), parked as `*OPC?` is: it answers the fold of the record it asked about first, 9.9E37 when its
+//! 3 s of the screen's clock are up, and never a value of other settings. Nothing of it waits on the frame loop or
+//! holds reply room. The tests set the screen's clock (`Ui::now`) themselves: no result depends on the host's pace.
 
 use super::*;
+use oos_remote::{hislip, vxi11};
 use oos_system::replies::{Budget, Limits};
 use std::io::Read;
 
@@ -90,35 +92,109 @@ fn a_fold_that_does_not_come_in_time_answers_unavailable() {
     let (mut s, mut ui, cv, _) = deep();
     let mut query = Program::new(RISE);
     assert!(s.poll_program(&mut ui, &cv, &mut query).is_none());
-    query.expire_query_wait();
+    ui.now += 2.9;
+    assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "its time is not up");
+    ui.now += 0.1;
     assert_eq!(text(s.poll_program(&mut ui, &cv, &mut query)), "9.9E37");
     assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), "0,\"No error\"");
 }
 
-/// Break it catches: the value of the record asked first answered after a newer capture replaced it, or a value of
-/// the settings before. The query waits on for the new record's fold, and for that of the new settings.
+/// Break it catches: a query that follows every new capture in RUN and never answers (each fold done is of a record
+/// older than the newest by then). A new record comes every pass while the query waits: it answers the fold of the
+/// record it asked about, with one fold, long before its time is up.
 #[test]
-fn a_newer_capture_or_other_settings_are_answered_from_their_own_fold() {
+fn in_run_a_new_record_every_pass_still_answers_the_first_records_fold() {
     let (mut s, mut ui, cv, first) = deep();
     let mut query = Program::new(RISE);
     assert!(s.poll_program(&mut ui, &cv, &mut query).is_none());
-    let newer = ui.bw_load_square(LONG, 41.9);
-    assert!((newer - first).abs() > 1e-3 * first, "the two records answer apart");
-    ui.bw_settle();
-    assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "the first record's fold does not answer");
-    ui.bw_settle();
-    assert!(close(&text(s.poll_program(&mut ui, &cv, &mut query)), newer));
-    // the bins change while the query waits: the fold out stops, and the one of the new settings answers
+    let mut answer = None;
+    for pass in 0..90 {
+        // a frame of 33 ms: the fold is taken, then the next record comes, then the transports run
+        ui.now += 0.033;
+        ui.bw_poll_test();
+        ui.bw_load_square(LONG, 41.9 + pass as f64 * 0.01);
+        answer = s.poll_program(&mut ui, &cv, &mut query);
+        if answer.is_some() {
+            break;
+        }
+        // the worker's pace is not the test's: wait for the fold once it is out
+        if pass == 1 {
+            ui.bw_settle();
+        }
+    }
+    assert!(close(&text(answer), first), "the first record's value");
+    assert_eq!((ui.bw_folds_sent(), Ui::bw_frame_samples()), (1, 0));
+}
+
+/// Break it catches: a value of the settings before, a fold of old settings left running, a query that stays on a
+/// record whose samples are gone. A change of the bins stops the fold out and moves the query to the new settings'
+/// fold; a record dropped before its fold went out moves the query to the newest record.
+#[test]
+fn other_settings_or_samples_gone_move_the_query_to_the_newest_record() {
+    let (mut s, mut ui, cv, _) = deep();
     let mut query = Program::new(RISE);
-    ui.bw_load_square(LONG, 37.3);
     assert!(s.poll_program(&mut ui, &cv, &mut query).is_none());
+    let stopped = ui.bw_out_stop();
     ui.m.bw_bins = 1000;
     let wide = ui.bw_rise_of(LONG, 37.3);
+    ui.bw_poll_test();
+    assert!(stopped(), "the fold of 500 bins is told to stop");
     ui.bw_settle();
     assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "the fold of 500 bins does not answer");
     ui.bw_settle();
     assert!(close(&text(s.poll_program(&mut ui, &cv, &mut query)), wide));
+    // one query's fold is out; a second asks a newer record, which is dropped before its fold can go out
+    let first = ui.bw_load_square(LONG, 37.3);
+    let mut one = Program::new(RISE);
+    assert!(s.poll_program(&mut ui, &cv, &mut one).is_none());
+    ui.bw_load_square(LONG, 41.9);
+    let mut two = Program::new(RISE);
+    assert!(s.poll_program(&mut ui, &cv, &mut two).is_none());
+    let newest = ui.bw_load_square(LONG, 45.1);
+    ui.bw_settle();
+    assert!(close(&text(s.poll_program(&mut ui, &cv, &mut one)), first), "the first keeps its record");
+    assert!(s.poll_program(&mut ui, &cv, &mut two).is_none(), "the second moves to the newest record");
+    ui.bw_settle();
+    assert!(close(&text(s.poll_program(&mut ui, &cv, &mut two)), newest));
     assert_eq!(Ui::bw_frame_samples(), 0);
+}
+
+/// Break it catches: a query after an earlier answer that parks and holds that answer's room, or the MCP tool's
+/// query that waits (-221) instead of answering. Both answer at once, and the fold is still asked for a repeat.
+#[test]
+fn a_query_that_cannot_wait_answers_at_once_and_asks_the_fold() {
+    let (mut s, mut ui, cv, _) = deep();
+    let answer = text(s.poll_program(&mut ui, &cv, &mut Program::new(&format!("*IDN?;{RISE}"))));
+    let (idn, value) = answer.split_once(';').expect("both answers");
+    assert!(idn.starts_with("OOS,") && value == "9.9E37", "{answer}");
+    assert_eq!(ui.bw_folds_sent(), 1, "the fold is asked");
+    ui.bw_load_square(LONG, 41.9);
+    assert_eq!(s.exec_message_checked(&mut ui, &cv, RISE).map(|(a, _)| a), Ok(b"9.9E37".to_vec()));
+    assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), "0,\"No error\"");
+    ui.bw_settle();
+    ui.bw_settle();
+    assert_eq!(ui.bw_folds_sent(), 2);
+    assert!(close(&line(&mut s, &mut ui, &cv, RISE), ui.bw_rise_of(LONG, 41.9)), "a repeat reads the fold");
+}
+
+/// Break it catches: a parked query that only the raw TCP transport keeps. Over VXI-11 and HiSLIP it waits as
+/// `*OPC?` waits there and answers the fold's value.
+#[test]
+fn vxi11_and_hislip_keep_a_parked_query_and_answer_it() {
+    let (mut s, mut ui, cv, rise) = deep();
+    let mut link = vxi11::Link::<Program>::default();
+    link.write(RISE, &mut |p| s.poll_program(&mut ui, &cv, p));
+    assert!(link.out.is_empty() && link.waiting() == 1, "parked on the link");
+    ui.bw_settle();
+    link.pump(&mut |p| s.poll_program(&mut ui, &cv, p));
+    assert!(close(std::str::from_utf8(&link.out).unwrap(), rise), "{:?}", link.out);
+    let rise = ui.bw_load_square(LONG, 41.9);
+    let mut session = hislip::SyncSession::<Program>::default();
+    assert!(session.data_end(3, RISE, &mut |p| s.poll_program(&mut ui, &cv, p)).is_empty(), "parked");
+    let mut program = session.take_waiting().expect("the session keeps it");
+    assert!(program.parked());
+    ui.bw_settle();
+    assert!(close(&text(s.poll_program(&mut ui, &cv, &mut program)), rise));
 }
 
 /// Break it catches: a parked query that holds reply room, a client gone that keeps its program, a half-closed one
@@ -138,7 +214,7 @@ fn a_client_that_closes_while_its_query_waits() {
     ui.bw_settle();
     until(&mut s, &mut ui, &cv, "the half-closed client stayed", |s, _| s.clients.is_empty());
     assert!(close(&read_answer(&mut half), rise));
-    // gone completely: dropped with its program once its wait ends, nothing held
+    // gone completely: dropped once its answer is due (the fold, or its time up), nothing held meanwhile
     let mut gone = TcpStream::connect(("127.0.0.1", port)).unwrap();
     gone.write_all(format!("{RISE}\n").as_bytes()).unwrap();
     ui.bw_load_square(LONG, 41.9);

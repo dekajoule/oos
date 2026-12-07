@@ -33,6 +33,8 @@ pub(super) struct Ledger {
     pub completed: std::collections::VecDeque<OperationToken>,
     /// what the remote query being run found still to come for its record (`Ui::query_scope`)
     awaited: std::cell::RefCell<Option<Awaited>>,
+    /// what it waited for before, while it runs again
+    asked: std::cell::RefCell<Option<Awaited>>,
 }
 
 impl Ledger {
@@ -91,8 +93,9 @@ impl Operations {
         }
     }
 }
-/// The longest a remote query waits for a result the background computes for the record it asks about.
-pub(crate) const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// The longest a remote query waits for a result the background computes for the record it asks about, in seconds of
+/// the screen's clock (`Ui::now`, which tests set).
+pub(crate) const QUERY_WAIT: f64 = 3.0;
 
 /// A result the background computes for the record a query asks about, by its key: never samples, never reply room.
 #[derive(Clone, Debug)]
@@ -101,57 +104,51 @@ pub(in crate::ui) enum Awaited {
     Bandwidth(super::bwtest::Key),
 }
 
-/// What a remote query's program waits for (`scpi::Program`, parked as for `*OPC?`): the result of its record, at most
-/// until `until`. The frame loop never waits for it: each pass of the transport asks `waiting`, and the query runs again
-/// once the result is there, or answers 9.9E37 when its time is up. When the record or the settings change meanwhile
-/// the query runs again on the new ones and waits for their result in the time left: it never answers a value of
-/// other settings.
+/// What a remote query's program waits for (`scpi::Program`, parked as for `*OPC?`): the result of the record it asked
+/// about first, at most until `until` (`Ui::now`). The frame loop never waits for it: each pass of the transport asks
+/// `waiting`, and the query runs again once the result is there, or answers 9.9E37 when its time is up. It keeps that
+/// record while newer captures come (in RUN); only a change of the settings, or its samples gone before they were
+/// folded, moves it to the newest record, in the time left. It never answers a value of other settings.
 #[derive(Clone, Debug)]
 pub(crate) struct QueryFence {
     on: Awaited,
-    until: std::time::Instant,
+    until: f64,
 }
 
 impl QueryFence {
     /// The query still waits: its result is still to come, and its time is not up.
     pub(crate) fn waiting(&self, ui: &Ui) -> bool {
-        !self.expired()
+        !self.expired(ui)
             && match &self.on {
                 Awaited::Bandwidth(key) => ui.bw_pending(key),
             }
     }
 
-    pub(crate) fn expired(&self) -> bool {
-        std::time::Instant::now() >= self.until
-    }
-
-    pub(crate) fn until(&self) -> std::time::Instant {
-        self.until
-    }
-
-    /// The fence as one whose time is up.
-    #[cfg(test)]
-    pub(crate) fn expire(&mut self) {
-        self.until = std::time::Instant::now();
+    pub(crate) fn expired(&self, ui: &Ui) -> bool {
+        ui.now >= self.until
     }
 }
 
 impl Ui {
     /// Runs a remote query that may read a result still to come for its record: what it reads says so
     /// (`query_awaits`), the result is asked of its worker here, and the fence the query can wait on comes back with
-    /// the answer. `until`: the deadline of the fence it waited on before, which a new one keeps.
+    /// the answer. `before`: the fence it waited on, whose record the query keeps (`query_asked`) and whose deadline a
+    /// new fence keeps.
     pub(crate) fn query_scope<T>(
         &mut self,
-        until: Option<std::time::Instant>,
+        before: Option<QueryFence>,
         run: impl FnOnce(&mut Self) -> T,
     ) -> (T, Option<QueryFence>) {
+        let until = before.as_ref().map_or(self.now + QUERY_WAIT, |fence| fence.until);
+        self.ops.asked.replace(before.map(|fence| fence.on));
         self.ops.awaited.replace(None);
         let answer = run(self);
+        self.ops.asked.replace(None);
         let fence = self.ops.awaited.take().map(|on| {
             match &on {
                 Awaited::Bandwidth(key) => self.bw_ask(key.clone()),
             }
-            QueryFence { on, until: until.unwrap_or_else(|| std::time::Instant::now() + QUERY_WAIT) }
+            QueryFence { on, until }
         });
         (answer, fence)
     }
@@ -159,6 +156,11 @@ impl Ui {
     /// In a remote query: a value it reads is a result still to come for its record.
     pub(in crate::ui) fn query_awaits(&self, on: Awaited) {
         self.ops.awaited.replace(Some(on));
+    }
+
+    /// In a remote query that waited: the result it waited for.
+    pub(in crate::ui) fn query_asked(&self) -> Option<Awaited> {
+        self.ops.asked.borrow().clone()
     }
 
     pub(super) fn scpi_finish_operation(&mut self, token: OperationToken) {

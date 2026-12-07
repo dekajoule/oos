@@ -141,12 +141,6 @@ impl Program {
     pub(crate) fn parked(&self) -> bool {
         self.parked.is_some()
     }
-
-    /// The time of the result its query waits for is up.
-    #[cfg(test)]
-    pub(crate) fn expire_query_wait(&mut self) {
-        self.parked.as_mut().expect("a query that waits").expire();
-    }
 }
 
 // what a transport of oos-remote hands to this interpreter (ADR 0022, ADR 0064)
@@ -731,12 +725,12 @@ impl Scpi {
     /// before it), may wait (not the MCP tool), its time is not up and it queued no error; otherwise it answers what
     /// there is, 9.9E37 for a result still to come.
     fn exec_or_wait(&mut self, ui: &mut Ui, cv: &Canvas, program: &mut Program, cmd: &str) -> Option<Option<Vec<u8>>> {
-        let until = program.parked.take().map(|fence| fence.until());
+        let parked = program.parked.take();
         let before = self.error_serial;
-        let (reply, fence) = ui.query_scope(until, |ui| self.exec(ui, cv, cmd));
+        let (reply, fence) = ui.query_scope(parked, |ui| self.exec(ui, cv, cmd));
         match fence {
             Some(fence)
-                if !program.at_once && !program.has_reply && !fence.expired() && self.error_serial == before =>
+                if !program.at_once && !program.has_reply && !fence.expired(ui) && self.error_serial == before =>
             {
                 program.parked = Some(fence);
                 None

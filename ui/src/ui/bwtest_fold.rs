@@ -4,8 +4,9 @@
 //! The Bandwidth fold off the frame loop (bwtest.rs): one `bandwidth` thread (`Worker`) measures a record through the
 //! cancellable entry point `oos_dsp::bandwidth::measure`, for the page and for the remote queries that wait for it
 //! (`QueryFence`, scpi_operations.rs). A fold is keyed by its source, the record's samples by identity and the
-//! settings; its result is kept per source and read only for the same key, so no value of other settings or of
-//! another record ever answers. A fold whose settings are no longer the model's stops at its next checkpoint.
+//! settings (and the sample interval, which equality compares too); the last `KEPT` results are kept and read only for
+//! the same key, so no value of other settings or of another record ever answers. A fold whose settings are no longer
+//! the model's stops at its next checkpoint, and so does the page's fold of a source the page no longer shows.
 //!
 //! The SCPI facts measure on the frame loop only a record of at most `FACTS_SAMPLES`, within `FACTS_CHECKS`
 //! checkpoints of the entry point; a longer one is read from a fold of the same key, or its query waits for one.
@@ -20,6 +21,9 @@ use std::sync::{Arc, Weak};
 /// The most samples the SCPI facts measure on the frame loop. A longer record is read from a fold of the same key on
 /// the worker, which the query waits for.
 const FACTS_SAMPLES: usize = 1 << 16;
+/// The most folds queries wait for (asked, not yet out) and the most finished folds kept: keys and results, never
+/// samples. The oldest goes first.
+const KEPT: usize = 8;
 /// The checkpoints of `bandwidth::measure` the facts allow on the frame loop: a record of `FACTS_SAMPLES` needs 156
 /// (one per 4096 sample visits, and between the stages); past this the measurement is cancelled.
 const FACTS_CHECKS: usize = 192;
@@ -52,6 +56,15 @@ impl Key {
             && (self.bins, self.hint) == (m.bw_bins, m.bw_hint)
     }
 
+    /// Its samples still exist (a record or a ref slot still holds them).
+    fn alive(&self) -> bool {
+        match &self.held {
+            Some(Held::Frame(f, ..)) => f.strong_count() > 0,
+            Some(Held::Ref(v)) => v.strong_count() > 0,
+            None => false,
+        }
+    }
+
     /// The page's fold of the moment (its source and the model's settings).
     fn page(&self, m: &Model) -> bool {
         self.src == WaveId::Ch(m.bw_src.min(NCH - 1)) && self.current(m)
@@ -65,7 +78,7 @@ impl PartialEq for Key {
             (Some(Held::Ref(a)), Some(Held::Ref(b))) => Weak::ptr_eq(a, b),
             _ => false,
         };
-        held && (self.src, self.stamp, self.bins, self.hint) == (o.src, o.stamp, o.bins, o.hint)
+        held && (self.src, self.stamp, self.bins, self.hint, self.dt) == (o.src, o.stamp, o.bins, o.hint, o.dt)
     }
 }
 
@@ -106,8 +119,8 @@ struct Folded {
 }
 
 /// The folds in the background: the worker (started with the first fold), the key and stop flag of the job out and
-/// whether the page waits for it, the folds remote queries wait for (one per source, sent when the worker is free) and
-/// the last finished fold of each source. All of it is bounded by the number of sources.
+/// whether the page waits for it, the folds remote queries wait for (sent when the worker is free) and the last
+/// finished folds. Both lists hold at most `KEPT` keys.
 #[derive(Default)]
 pub(in crate::ui) struct Background {
     worker: Option<Worker<Job, Done>>,
@@ -243,8 +256,21 @@ impl Ui {
     /// most `FACTS_SAMPLES` samples within `FACTS_CHECKS` checkpoints, so the frame loop never scans a deep record.
     /// `Ok(None)`: no record, too short, or no edge; `Err(key)`: a longer record, whose fold of `key` is to come.
     pub(in crate::ui) fn bw_fact(&self, id: WaveId) -> Result<Option<Cow<'_, bandwidth::StepResponse>>, Key> {
+        let done = |key: &Key| self.azr.bw_bg.done.iter().find(|f| f.key == *key);
+        // a query that waited keeps the record it asked about first, while its settings are the model's: in RUN newer
+        // captures do not move it on. Only when its samples are gone before they were folded does it take the newest
+        if let Some(super::super::scpi_operations::Awaited::Bandwidth(key)) = self.query_asked() {
+            if key.src == id && key.current(&self.m) {
+                if let Some(f) = done(&key) {
+                    return Ok(f.out.as_ref().map(|m| Cow::Borrowed(&m.response)));
+                }
+                if key.alive() {
+                    return Err(key);
+                }
+            }
+        }
         let Some(key) = self.bw_key_of(id) else { return Ok(None) };
-        if let Some(f) = self.azr.bw_bg.done.iter().find(|f| f.key == key) {
+        if let Some(f) = done(&key) {
             return Ok(f.out.as_ref().map(|m| Cow::Borrowed(&m.response)));
         }
         let Some((v, dt)) = self.bw_samples(id) else { return Ok(None) };
@@ -268,13 +294,15 @@ impl Ui {
         self.query_awaits(super::super::scpi_operations::Awaited::Bandwidth(key));
     }
 
-    /// The fold of `key` is asked of the worker for a query, unless it is out, asked or done already; one asked
-    /// before for the same source is replaced (its record or settings are no longer the newest).
+    /// The fold of `key` is asked of the worker for a query, unless it is out, asked or done already. At most `KEPT`
+    /// wait; the oldest gives way (its query asks again, or answers when its time is up).
     pub(in crate::ui) fn bw_ask(&mut self, key: Key) {
         let bg = &mut self.azr.bw_bg;
         let out = bg.out.as_ref().is_some_and(|(k, _)| *k == key);
         if !out && !bg.asked.contains(&key) && !bg.done.iter().any(|f| f.key == key) {
-            bg.asked.retain(|k| k.src != key.src);
+            if bg.asked.len() >= KEPT {
+                bg.asked.remove(0);
+            }
             bg.asked.push(key);
         }
         bg.send_asked();
@@ -291,7 +319,9 @@ impl Ui {
         self.azr.bw = None;
         let m = &self.m;
         let bg = &mut self.azr.bw_bg;
-        bg.cancel_if(|k| !k.current(m));
+        // the page's fold of another source stops too; a query's fold of the same settings goes on
+        let page = bg.page;
+        bg.cancel_if(|k| !k.current(m) || (page && !k.page(m)));
         bg.asked.retain(|k| k.current(m));
         bg.page = false;
     }
@@ -338,7 +368,7 @@ impl Ui {
         }
     }
 
-    /// Every step: a fold of settings no longer the model's stops, the fold that is done is kept for its source (and
+    /// Every step: a fold of settings no longer the model's stops, the fold that is done is kept (and
     /// shown when the page waits for it and it is still the page's), and the next fold a query waits for goes out.
     pub(in crate::ui) fn bw_poll(&mut self) {
         let m = &self.m;
@@ -361,7 +391,7 @@ impl Ui {
         self.azr.bw_bg.send_asked();
     }
 
-    /// A fold the thread finished: kept as its source's last when it was not cancelled and its settings are still the
+    /// A fold the thread finished: kept among the last `KEPT` when it was not cancelled and its settings are still the
     /// model's, and shown when the page waited for it.
     fn bw_take(&mut self, done: Done, page: bool) {
         let Ok(out) = done.out else { return };
@@ -370,7 +400,10 @@ impl Ui {
         }
         let shown = page && done.key.page(&self.m);
         let done_list = &mut self.azr.bw_bg.done;
-        done_list.retain(|f| f.key.src != done.key.src);
+        done_list.retain(|f| f.key != done.key);
+        if done_list.len() >= KEPT {
+            done_list.remove(0);
+        }
         done_list.push(Folded { key: done.key, n: done.n, out });
         let last = done_list.len() - 1;
         if shown {
@@ -413,6 +446,17 @@ impl Ui {
             worker.wait_ready().expect("the bandwidth fold ends");
         }
         self.bw_poll();
+    }
+
+    /// The frame loop's poll of the folds (`POLLS`), for the tests outside the screen.
+    pub(crate) fn bw_poll_test(&mut self) {
+        self.bw_poll();
+    }
+
+    /// Whether the fold out now is told to stop, asked later (the worker may have finished it meanwhile).
+    pub(crate) fn bw_out_stop(&self) -> impl Fn() -> bool {
+        let stop = self.azr.bw_bg.out.as_ref().map(|(_, stop)| stop.clone()).expect("a fold out");
+        move || stop.load(Ordering::Relaxed)
     }
 
     /// The folds sent to the worker so far.

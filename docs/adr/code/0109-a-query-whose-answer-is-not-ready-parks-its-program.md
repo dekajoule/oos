@@ -23,14 +23,21 @@ transports keep it and poll it again), and the reply budget (ADR 0107) accounts 
   the samples by identity, bins and hint), and the result is asked of its worker. The fence holds that key, never
   samples.
 - Each pass of the transport only asks whether that result is still to come. When it is there the query runs again
-  and answers the value of exactly that key. When a newer capture or a changed setting replaced the record meanwhile,
-  the query runs again on the new key and waits for its result in the time left; a value of other settings is never
-  answered.
-- It is bounded: at most 3 s (`QUERY_WAIT`), then the query answers what there is, 9.9E37 for the missing value.
+  and answers the value of exactly that key: the record it asked about first, also when newer captures came meanwhile
+  (in RUN a fold of a deep record takes longer than a frame, so a query that followed the newest record would never
+  answer). It moves to the newest record, in the time left, only when the settings changed (the result of the old
+  ones would be of other settings) or when the samples it asked about are gone before their fold went out. A value of
+  other settings is never answered.
+- It is bounded: at most 3 s of the screen's clock (`QUERY_WAIT`, `Ui::now`, which the tests set), then the query
+  answers what there is, 9.9E37 for the missing value. At most 8 results wait to be computed and 8 finished ones are
+  kept, keys and values only; the oldest gives way.
 - It holds no reply room while parked: a query parks only while its program holds none (nothing answered before it
   in its message); after an answer in the same message it answers at once.
-- A client that closed its sending side gets the answer within the bound; one that closed completely is dropped with
-  its program. The MCP tool does not wait, it answers at once (and the result is still asked for).
+- On raw TCP a client that closed its sending side gets the answer within the bound; one that closed completely
+  looks the same to a read and is dropped once its answer is due, at most 3 s later, holding no reply room meanwhile.
+  Over VXI-11 and HiSLIP the parked program waits on the link or session as `*OPC?` does there, and goes with it when
+  the link or session is closed or cleared. The MCP tool does not wait: it answers at once, and the result is still
+  asked for, so a repeat can read it.
 - A new kind of such result is a new arm of `Awaited` (scpi_operations.rs); the fence of `:MEASure` queries will be
   the next one.
 
@@ -46,7 +53,9 @@ transports keep it and poll it again), and the reply budget (ADR 0107) accounts 
 
 ## Consequences
 
-- A long-record `:BANDwidth:ITEM?` takes up to 3 s instead of costing the frame loop the whole scan.
+- A long-record `:BANDwidth:ITEM?` takes up to 3 s instead of costing the frame loop the whole scan. A client whose
+  timeout is shorter (many VISA libraries default to 2 s) must raise it, or it reads that late answer as the reply to
+  its next query.
 - A query put after another answer in its message does not wait; the docs say to put it first.
 - Every waiting result needs an exact key and a worker that can be asked for it; a result without identity (a screen
   record without its frame) cannot be waited for.
