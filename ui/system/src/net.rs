@@ -46,11 +46,20 @@ pub fn later(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
 }
 
-/// Takes the connections waiting on `l`, without waiting. One from a peer `acl` leaves out is dropped, which closes it;
-/// the others are made blocking again, with no Nagle delay, and handed to `take` (which may drop one too, as when the
-/// server has all the connections it takes).
-pub fn accept_from(l: &TcpListener, acl: &crate::netacl::Shared, mut take: impl FnMut(TcpStream)) {
-    while let Ok((s, peer)) = l.accept() {
+/// Connections a server takes from its listener in one pass at most, the refused ones among them: a flood that keeps
+/// coming waits in the kernel's backlog for the next passes, and one pass stays short for the screen and the clients
+/// already held. The web remote (oos-remote's http.rs), SCPI, VXI-11 and HiSLIP (`accept_from`) keep it.
+pub const MAX_ACCEPTS: usize = 32;
+
+/// Takes the connections waiting on `l`, without waiting, at most `MAX_ACCEPTS` (the rest stays in the backlog for the
+/// next pass); the number taken. One from a peer `acl` leaves out is dropped, which closes it; the others are made
+/// blocking again, with no Nagle delay, and handed to `take` (which may drop one too, as when the server has all the
+/// connections it takes).
+pub fn accept_from(l: &TcpListener, acl: &crate::netacl::Shared, mut take: impl FnMut(TcpStream)) -> usize {
+    let mut taken = 0;
+    while taken < MAX_ACCEPTS {
+        let Ok((s, peer)) = l.accept() else { break };
+        taken += 1;
         if !acl.permits_peer(Ok(peer)) {
             continue;
         }
@@ -58,6 +67,7 @@ pub fn accept_from(l: &TcpListener, acl: &crate::netacl::Shared, mut take: impl 
         let _ = s.set_nodelay(true);
         take(s);
     }
+    taken
 }
 
 /// Connections one server of SCPI, VXI-11 or HiSLIP holds at once, and of them from one client (`client`), so two
@@ -616,6 +626,34 @@ mod tests {
                 r => panic!("{:?}", r),
             }
         }
+    }
+
+    /// Break it catches: a pass that takes, and refuses, every connection waiting at the listener, so a flood that keeps
+    /// coming holds the frame loop of SCPI, VXI-11 or HiSLIP in one pass for as long as it lasts. Refused ones count.
+    #[test]
+    fn one_pass_takes_at_most_max_accepts_and_the_next_the_rest() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let addr = l.local_addr().unwrap();
+        let acl = crate::netacl::Shared::default();
+        // all connected before the first pass (the kernel completed them): they wait in the listener's backlog
+        let flood: Vec<TcpStream> = (0..MAX_ACCEPTS + 8).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        let mut held = Vec::new();
+        // a server with all its places taken: every connection handed over is dropped again
+        let mut refuse = |s: TcpStream| held.push(s.peer_addr().is_ok());
+        assert_eq!(accept_from(&l, &acl, &mut refuse), MAX_ACCEPTS, "the first pass takes no more than its bound");
+        let until = std::time::Instant::now() + HANG;
+        let mut rest = 0;
+        while rest < 8 {
+            assert!(std::time::Instant::now() < until, "{rest} of the rest taken");
+            let n = accept_from(&l, &acl, &mut refuse);
+            assert!(n <= MAX_ACCEPTS);
+            rest += n;
+        }
+        assert_eq!(rest, 8, "the next passes take the rest from the backlog");
+        assert_eq!(accept_from(&l, &acl, &mut refuse), 0, "nothing more waits");
+        assert_eq!(held.len(), MAX_ACCEPTS + 8, "each one handed over once");
+        drop(flood);
     }
 
     /// `read_some` (the reads of SCPI, VXI-11 and HiSLIP): nothing there returns at once with no end; the data come in

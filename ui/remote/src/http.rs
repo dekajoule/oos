@@ -23,7 +23,7 @@
 //! is sent; one that does not fit is 503, one larger than a client may hold at all 409.
 
 use oos_hal::update::hash::unhex;
-use oos_system::net::{client, drain};
+use oos_system::net::{client, drain, MAX_ACCEPTS};
 use oos_system::replies::{Budget, Link, Refused, Reservation};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -41,8 +41,15 @@ pub trait Site {
     fn pass(&mut self);
     /// `GET /screen.png` or `/screen.jpg` on `s` (`have`: the ETag of If-None-Match): the program answers it, now or
     /// later, a large answer through a sender of `senders` (`net::send_in_background`), which the server closes when it
-    /// is switched off.
-    fn picture(&mut self, s: &TcpStream, have: Option<String>, jpeg: bool, senders: &Arc<oos_system::net::SenderGroup>);
+    /// is switched off. The answer holds its room on `link`, the connection's own in the reply budget (ADR 0107).
+    fn picture(
+        &mut self,
+        s: &TcpStream,
+        link: &Link,
+        have: Option<String>,
+        jpeg: bool,
+        senders: &Arc<oos_system::net::SenderGroup>,
+    );
     /// Whether `GET /cmd` may run the text command `line`.
     fn remote_ok(&self, line: &str) -> bool;
     /// The answer of a route of the program: (content type, body, whether the body is the reason it failed and not
@@ -75,10 +82,6 @@ const MAX_PENDING: usize = 8;
 const MAX_PER_PEER: usize = 6;
 /// The longest request head: no more is read before its end is in; a longer one is answered 431.
 const MAX_HEAD: usize = 16 << 10;
-/// Connections taken from the listener in one pass at most, the refused ones among them: a flood that keeps coming
-/// waits in the kernel's backlog for the next passes, and one pass stays short for the screen and the requests
-/// already being read.
-const MAX_ACCEPTS: usize = 32;
 /// Refused connections waiting for their client to close after the answer (`Http::closing`), and how long at most.
 const MAX_CLOSING: usize = 16;
 const LINGER: Duration = Duration::from_secs(2);
@@ -683,7 +686,7 @@ impl<U: Send + 'static> Http<U> {
             }
             "/screen.png" | "/screen.jpg" => {
                 let have = header(&text, "if-none-match").map(str::to_string);
-                site.picture(s, have, route == "/screen.jpg", &self.senders);
+                site.picture(s, link, have, route == "/screen.jpg", &self.senders);
                 self.pending.remove(i);
                 return false;
             }

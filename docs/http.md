@@ -62,7 +62,8 @@ Limits (constants at the top of `ui/remote/src/http.rs`):
 | any other body | 1 MiB | 413 |
 | a body above 1 MiB | one at a time (a waveform being parsed counts) | 503 as soon as the head is in |
 | requests being read | 8, of them 6 from one client (an IPv4 address, or an IPv6 /64; the IPv4 and IPv6 address of one computer count as two) | 503 at accept |
-| answers held for clients | the reply budget: 64 MiB and 320 KiB per connection, about 145 MiB for every remote transport together | 503 when it does not fit now, 409 when it never fits |
+| new connections taken in one pass | 32, the refused ones among them (`net::MAX_ACCEPTS`, as SCPI, VXI-11 and HiSLIP) | wait in the kernel's backlog for the next pass |
+| answers held for clients | the reply budget: 64 MiB and 320 KiB per connection (a live picture counts on the connection that asked for it), about 145 MiB for every remote transport together | 503 when it does not fit now, 409 when it never fits |
 | time | 10 s without data, 120 s for the whole request | connection closed, no answer |
 
 ### Memory and service bounds

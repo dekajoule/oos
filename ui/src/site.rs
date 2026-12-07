@@ -12,6 +12,7 @@ use crate::shots::Live;
 use crate::ui::Ui;
 use oos_remote::http::Body;
 use oos_system::net::SenderGroup;
+use oos_system::replies::Link;
 use std::net::TcpStream;
 use std::sync::Arc;
 
@@ -55,9 +56,9 @@ impl oos_remote::http::Site for Ctx<'_> {
     }
 
     /// The live picture answers it; 503 without one (tests that ask for no picture).
-    fn picture(&mut self, s: &TcpStream, have: Option<String>, jpeg: bool, senders: &Arc<SenderGroup>) {
+    fn picture(&mut self, s: &TcpStream, link: &Link, have: Option<String>, jpeg: bool, senders: &Arc<SenderGroup>) {
         match self.live {
-            Some(live) => live.request(s, have, self.cv, jpeg, senders),
+            Some(live) => live.request(s, link, have, self.cv, jpeg, senders),
             None => crate::net::busy_answer(s, "no live picture"),
         }
     }

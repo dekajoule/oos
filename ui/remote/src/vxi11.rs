@@ -481,7 +481,8 @@ impl<P: crate::Program> Server<P> {
         for (l, core) in [(&self.pm_tcp, false), (&self.core_tcp, true)] {
             if let Some(l) = l {
                 let (conns, budget, limits) = (&mut self.conns, &self.budget, self.send_limits);
-                // one over the limits in all and per client is closed at once (`net::admit`)
+                // one over the limits in all and per client is closed at once (`net::admit`); at most
+                // `net::MAX_ACCEPTS` are taken a pass on each listener, a flood waits in the backlog
                 oos_system::net::accept_from(l, &self.acl, |s| {
                     let client = oos_system::net::client_of(&s);
                     if let Err(why) = oos_system::net::admit(conns.iter().map(|c| c.client), client) {

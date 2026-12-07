@@ -438,7 +438,8 @@ impl Scpi {
         if let Some(l) = &self.l {
             let (clients, limits, budget) = (&mut self.clients, self.send_limits, &self.budget);
             // each connection costs a read per pass of the frame loop, one that does not wait (`net::read_some`); one
-            // over the limits in all and per client is closed at once (`net::admit`)
+            // over the limits in all and per client is closed at once (`net::admit`); at most `net::MAX_ACCEPTS` are
+            // taken a pass, a flood waits in the backlog
             crate::net::accept_from(l, &self.acl, |s| {
                 let peer = crate::net::client_of(&s);
                 if let Err(why) = crate::net::admit(clients.iter().map(|c| c.peer), peer) {

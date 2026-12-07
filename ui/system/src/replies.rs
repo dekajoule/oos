@@ -119,7 +119,8 @@ impl Budget {
     }
 
     /// `more` bytes more for the link counted in `link`, when both limits keep them; for a waiter (`turn`), also only
-    /// when the oldest waiter before it still finds the bytes it asks for beside them.
+    /// when every waiter before it still finds the bytes it asks for beside them: the account with `more` taken, and
+    /// the needs of all older waiters added up, stays within the limit in all.
     fn take(&self, link: &AtomicUsize, more: usize, turn: Option<&Waiter>) -> Result<(), Refused> {
         if more > self.limits.link.min(self.limits.total) {
             return Err(Refused::TooLarge);
@@ -133,8 +134,10 @@ impl Budget {
             return Err(Refused::Busy);
         };
         if let Some(turn) = turn {
-            let older = self.waiters().need.first_key_value().filter(|(t, _)| **t < turn.ticket).map(|(_, n)| *n);
-            if older.is_some_and(|need| all.checked_add(need).is_none_or(|n| n > self.limits.total)) {
+            // `all` already holds `more`: what is left beside it must take every older waiter's need at once, not
+            // only the oldest one's
+            let older = self.waiters().need.range(..turn.ticket).try_fold(all, |n, (_, need)| n.checked_add(*need));
+            if older.is_none_or(|n| n > self.limits.total) {
                 return Err(Refused::Busy);
             }
         }
@@ -256,7 +259,7 @@ impl Drop for Reservation {
 }
 
 /// A reply that waits for room, in the order it came (`Link::wait`): while it waits, a younger waiter gets room only
-/// when this one's still fits beside it. A reply that is not waiting is not held back by it. Dropping it leaves the
+/// when this one's, with those of all other older waiters, still fits beside it. A reply that is not waiting is not held back by it. Dropping it leaves the
 /// waiters.
 #[derive(Debug)]
 pub struct Waiter {
@@ -364,6 +367,24 @@ mod tests {
         let (a, b) = (old.wait(900), young.wait(10));
         drop(a);
         assert!(young.reserve_in_turn(1000, &b).is_ok(), "the waiter that left holds nobody back");
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// Break it catches: only the oldest waiter checked, so a younger one takes room the second-oldest needs. Every
+    /// older waiter's need counts, added up, beside the reservation asked for.
+    #[test]
+    fn a_younger_waiter_leaves_room_for_all_older_ones() {
+        let budget = Budget::new(Limits { total: 1000, link: 1000 });
+        let (first, second, young) = (budget.link(), budget.link(), budget.link());
+        let (one, two, three) = (first.wait(300), second.wait(400), young.wait(10));
+        assert_eq!(young.reserve_in_turn(301, &three).err(), Some(Refused::Busy), "300 + 400 + 301 > 1000");
+        assert_eq!(young.reserve_in_turn(400, &three).err(), Some(Refused::Busy), "fits beside the oldest alone");
+        let held = young.reserve_in_turn(300, &three).unwrap();
+        assert_eq!(second.reserve_in_turn(401, &two).err(), Some(Refused::Busy), "the oldest's 300 stays free");
+        let mid = second.reserve_in_turn(400, &two).unwrap();
+        drop(two);
+        assert_eq!(first.reserve_in_turn(300, &one).map(|r| r.bytes()), Ok(300), "the oldest finds its room");
+        drop((held, mid, one, three));
         assert_eq!(budget.used(), 0);
     }
 

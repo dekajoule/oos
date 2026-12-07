@@ -22,7 +22,7 @@ impl Site for Nothing {
     type Upload = ();
     const MAX_WAVEFORM: usize = 1 << 20;
     fn pass(&mut self) {}
-    fn picture(&mut self, s: &TcpStream, _: Option<String>, _: bool, _: &Arc<oos_system::net::SenderGroup>) {
+    fn picture(&mut self, s: &TcpStream, _: &Link, _: Option<String>, _: bool, _: &Arc<oos_system::net::SenderGroup>) {
         oos_system::net::busy_answer(s, "no picture in these tests");
     }
     fn remote_ok(&self, _: &str) -> bool {

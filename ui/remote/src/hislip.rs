@@ -456,7 +456,8 @@ impl<P: crate::Program> Server<P> {
     fn accept(&mut self) {
         if let Some(l) = &self.l {
             let (conns, budget, limits) = (&mut self.conns, &self.budget, self.send_limits);
-            // one over the limits in all and per client (`net::admit`) is told so with a fatal error and closed
+            // one over the limits in all and per client (`net::admit`) is told so with a fatal error and closed; at
+            // most `net::MAX_ACCEPTS` are taken a pass, a flood waits in the backlog
             oos_system::net::accept_from(l, &self.acl, |s| {
                 let client = oos_system::net::client_of(&s);
                 if let Err(why) = oos_system::net::admit(conns.iter().map(|c| c.client), client) {
