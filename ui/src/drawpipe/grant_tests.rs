@@ -235,6 +235,7 @@ fn a_new_views_first_grant_scales_the_last_views_cost() {
 fn the_boards_reservation_goes_back_unused_or_cancelled() {
     let l = Ledger::new();
     l.declare(Owner::Samples, 2);
+    l.declare(Owner::Retained, 2);
     let mut board = (0..2).map(|_| crate::board::pipe::Reservation::new(Box::new(l.reserve(7).expect("room"))));
     board.next().expect("one").unused();
     drop(board.next());
@@ -483,4 +484,107 @@ fn the_source_time_is_for_the_records_granted() {
     cost(10);
     steps.publish(Snapshot { step: 10, next_ns: 101 * MS, period_ns: 1000 });
     assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(100));
+}
+
+/// `pipe()` showing the software Average.
+fn average_pipe() -> (Pipe, &'static Counters) {
+    let (pipe, c) = pipe();
+    pipe.set_view(Some(&Model { acq: AcqMode::Average, ..Default::default() }), 970, 448);
+    (pipe, c)
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: withhold a charge, zero arms): an admission funded
+// while the readers hold every buffer, the queue to the screen every retained place, or the screen every Contribution
+// place the software Average's runs need; one that keeps a charge of another owner when it is refused; or one refused
+// for a full output (the output holds its picture, ADR 0098: the presentation does not hold the source).
+#[test]
+fn a_withheld_charge_of_each_owner_admits_nothing() {
+    for owner in [Owner::Samples, Owner::Retained, Owner::Contribution] {
+        let (pipe, _) = if owner == Owner::Contribution { average_pipe() } else { pipe() };
+        let ledger = pipe.pool.ledger().clone();
+        let full: Vec<Charge> = (0..ledger.bound(owner)).map(|_| ledger.charge(owner).expect("room")).collect();
+        let before = Owner::ALL.map(|o| ledger.charged(o));
+        assert!(Workers::admit(&pipe, ask(300, 3, false)).is_none(), "{:?} at its bound", owner);
+        assert_eq!(Owner::ALL.map(|o| ledger.charged(o)), before, "{:?}: nothing kept when refused", owner);
+        assert_eq!((ledger.decision(), ledger.admissions()), ((300, 0), (0, 0)));
+        // one place back: admitted, and funded with each owner's charge
+        let mut full = full;
+        full.pop().expect("one").release();
+        let (n, r) = Workers::admit(&pipe, ask(300, 3, false)).expect("a place is back");
+        let held = |o| 1 + (owner == o) as usize * full.len();
+        let charged = Owner::ALL.map(|o| ledger.charged(o));
+        assert_eq!(charged[..3], [0, held(Owner::Samples), held(Owner::Retained)], "{:?}", owner);
+        if owner == Owner::Contribution {
+            assert_eq!((n, charged[3]), (5, ledger.bound(owner)), "the Average: one run, the room the screen left");
+        }
+        drop(r);
+        full.into_iter().for_each(Charge::release);
+        assert_eq!(Owner::ALL.map(|o| ledger.charged(o)), [0; 5], "{:?}: every charge back", owner);
+    }
+    // a full output refuses nothing: the screen holds its picture, the source goes on within its own bounds
+    let (pipe, _) = pipe();
+    let ledger = pipe.pool.ledger().clone();
+    ledger.declare(Owner::Presentation, 1);
+    let shown = ledger.charge(Owner::Presentation).expect("room");
+    assert!(Workers::admit(&pipe, ask(300, 3, false)).is_some());
+    shown.release();
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: each owner's live slots within the fixture,
+// including the largest map/run mix): the Average's admissions funding more runs than the screen has room for, a batch
+// longer than its runs cover, the runs not handed to its drawers (charged twice) or not given back, or the drawers'
+// sets and the runs together beyond the Contribution bound across a change from the Average to maps.
+#[test]
+fn each_owner_stays_within_its_bound_with_the_largest_map_and_run_mix() {
+    let (pipe, c) = average_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let bound = |o| ledger.bound(o);
+    // admissions until the Contribution room is spent: every one funded with its runs, never beyond the bound
+    let mut held = Vec::new();
+    while let Some((n, mut r)) = Pipe::admit(&pipe, Ask { pool: 100, ..ask(1000, 3, false) }) {
+        assert!(r.fund() && n as usize <= 1000);
+        assert!(ledger.charged(Owner::Contribution) <= bound(Owner::Contribution));
+        held.push((n, r));
+    }
+    let runs: usize = held.iter().map(|(n, _)| (*n as usize).div_ceil(AVG_CLAIM)).sum();
+    assert_eq!((ledger.charged(Owner::Contribution), runs), (bound(Owner::Contribution), bound(Owner::Contribution)));
+    assert!(ledger.charged(Owner::Retained) <= bound(Owner::Retained) && ledger.charged(Owner::Samples) <= 99);
+    // a batch fed hands its runs to its drawers: the same charges, not new ones; unused they go back with it
+    let (n, r) = held.pop().expect("one");
+    c.acquire(n.min(1024) as u64);
+    let b = feed(&pipe, c, (n as usize).min(1024), Some(r)).expect("funded");
+    assert_eq!(lock(&b.runs).len(), (n as usize).div_ceil(AVG_CLAIM));
+    assert_eq!(ledger.charged(Owner::Contribution), bound(Owner::Contribution));
+    drop(b);
+    // its unused runs went back with it: admitted again until the room is spent, as the screen takes none
+    while let Some(admitted) = Pipe::admit(&pipe, Ask { pool: 100, ..ask(1000, 3, false) }) {
+        held.push(admitted);
+    }
+    assert_eq!(ledger.charged(Owner::Contribution), bound(Owner::Contribution));
+    // the view changes to maps while the runs funded still hold the room: the drawers' sets meet the one bound, their
+    // records are left out for want of a set (counted), never drawn beyond it
+    pipe.set_view(Some(&Model::default()), 970, 448);
+    let mut helper = Helper::default();
+    // records without samples, one a second apart: drawn as sparse records, nothing in the picture
+    let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
+    let mut maps = |what| {
+        c.acquire(64);
+        let b = pipe.feed_reserved(Box::new(Raw(64)), (1, 0, 64, 0, 0), None, decode.clone(), None, None);
+        while pipe.help(&mut helper) {
+            assert!(ledger.charged(Owner::Contribution) <= bound(Owner::Contribution), "{}", what);
+        }
+        drop(b);
+    };
+    let excluded = c.by_cause().0[Cause::NoBuffer as usize];
+    maps("runs and sets");
+    assert_eq!(c.by_cause().0[Cause::NoBuffer as usize] - excluded, 64, "no set beyond the bound");
+    // the runs given back: the sets have their room
+    held.clear();
+    maps("sets");
+    assert_eq!(c.by_cause().0[Cause::NoBuffer as usize] - excluded, 64);
+    assert!(
+        ledger.charged(Owner::Contribution) > 0 && ledger.charged(Owner::Contribution) <= bound(Owner::Contribution)
+    );
+    pipe.discard(true, true);
+    assert_eq!((ledger.charged(Owner::Samples), ledger.charged(Owner::Retained), ledger.failed()), (0, 0, 0));
 }

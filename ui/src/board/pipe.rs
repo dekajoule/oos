@@ -275,6 +275,10 @@ pub trait Reserved: Send {
     fn seal(&mut self, delivered: u32) {
         let _ = delivered;
     }
+    /// the charge in their ledger of the batch's newest record, taken when it was funded, for the queue to the screen
+    fn retained(&mut self) -> Option<Box<dyn Held>> {
+        None
+    }
     /// the workers' own type again, with the batch (`Workers::feed`)
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
@@ -300,6 +304,11 @@ impl Reservation {
         if let Some(r) = self.0.as_mut() {
             r.seal(delivered);
         }
+    }
+    /// The charge of its batch's newest record, funded with it, for the queue to the screen (`board::Kept`); None
+    /// without one (the queue charges the record itself).
+    pub fn retained(&mut self) -> Option<Box<dyn Held>> {
+        self.0.as_mut().and_then(|r| r.retained())
     }
     /// Its batch was read and is not fed.
     pub fn unused(self) {

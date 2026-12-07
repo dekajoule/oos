@@ -316,6 +316,9 @@ pub(crate) struct Batch {
     /// when it was handed to the workers, right after the acquisition thread counted it acquired: the start of its
     /// latency (`stages::Pictures`)
     fed: Instant,
+    /// the `Contribution` charges its admission funded for the software Average's runs (`run_charge`); those not
+    /// used go back when the batch goes
+    runs: Mutex<Vec<Charge>>,
     /// its record from its admission (`ledger::Reservation::record`), None without one
     record: Option<Arc<record::Record>>,
     /// the first frame nobody has claimed; written under `lease`
@@ -358,6 +361,7 @@ impl Batch {
 
 impl Drop for Batch {
     fn drop(&mut self) {
+        lock(&self.runs).drain(..).for_each(Charge::release);
         let left = self.frames.saturating_sub(self.next.load(Ordering::Relaxed));
         self.counters.exclude_from(&self.counters.unclaimed, Cause::Unclaimed, left as u64);
         self.live.fetch_sub(1, Ordering::Release);
@@ -764,10 +768,18 @@ impl Pipe {
         let (at, now) = (self.steps.read(), self.steps.now_ns());
         let period = at.map_or_else(|| self.steps.period_ns(), |at| at.period_ns);
         let backlog = if ask.ahead { 0 } else { unclaimed };
-        let granted = ledger::ceiling(ask.cap, ask.floor, workers, period, cost, backlog);
         let ledger = self.pool.ledger();
+        // the software Average folds a run per `AVG_CLAIM` records, each charged before it is folded: the batch no
+        // longer than the runs the screen has room for (`Owner::Contribution`), else declined below the legal minimum
+        let average = kind.is_some_and(|k| k.acq == AcqMode::Average);
+        let room = ledger.bound(Owner::Contribution).saturating_sub(ledger.charged(Owner::Contribution));
+        let cap = if average { ask.cap.min((room * AVG_CLAIM).min(u32::MAX as usize) as u32) } else { ask.cap };
+        let granted =
+            ledger::ceiling(cap, ask.floor, workers, period, cost, backlog).filter(|&n| n >= ask.floor.min(ask.cap));
         let before = unclaimed + ledger.reserved();
-        let r = granted.and_then(|n| if ask.ahead { Some(ledger.pending(n)) } else { ledger.reserve(n) });
+        let runs = |n: u32| if average { n.div_ceil(AVG_CLAIM as u32) } else { 0 };
+        let r = granted.map(|n| ledger.pending(n).needs(runs(n)));
+        let r = r.and_then(|r| if ask.ahead { Some(r) } else { r.funded() });
         ledger.decide(ask.cap, r.as_ref().map_or(0, ledger::Reservation::granted));
         let r = r.map(|r| {
             let n = r.granted();
@@ -869,6 +881,8 @@ impl Pipe {
         let next = AtomicUsize::new(first.min(frames));
         let c = self.counters;
         let record = reserved.as_ref().and_then(|r| r.record().cloned());
+        let mut reserved = reserved;
+        let runs = reserved.as_mut().map(ledger::Reservation::take_runs).unwrap_or_default();
         // charged to the readers before they can read it: the charge reserved before the arm, else one now
         let lease = match self.pool.lend_reserved(raw, reserved) {
             Ok(lease) => lease,
@@ -895,6 +909,7 @@ impl Pipe {
             seq0,
             newest,
             fed: Instant::now(),
+            runs: Mutex::new(runs),
             record,
             next,
             counters: self.counters,
@@ -1275,8 +1290,9 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
             let ledger = Mail::lock(mail).ledger.clone();
             while let Some((r, lease)) = b.claim(AVG_CLAIM) {
                 let r = b.admitted(r, v.gen);
-                // charged before it is folded; refused (the screen took none for a while), its frames are left out
-                let Some(charge) = ledger.charge(Owner::Contribution) else {
+                // charged before it is folded: funded with the batch, else now; refused (the screen took none for a
+                // while), its frames are left out
+                let Some(charge) = lock(&b.runs).pop().or_else(|| ledger.charge(Owner::Contribution)) else {
                     b.counters.exclude_from(&b.counters.drawing, Cause::NoBuffer, r.len() as u64);
                     continue;
                 };

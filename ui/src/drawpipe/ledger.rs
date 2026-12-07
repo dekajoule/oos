@@ -15,10 +15,13 @@
 //!
 //! The same ledger admits the batches (draw-pipeline-plan.md, step 3b): before the board arms a long batch it asks for
 //! a `Reservation`, the records it may arm (`ceiling`) funded by the `Samples` charge its read-out buffer takes when it
-//! is lent. A fresh arm is funded before it is armed; a batch armed ahead, before it is read. No read follows a
-//! reservation the ledger did not fund. The reservation carries the batch's record (`record::Record`): the screen
-//! step its batch is meant for (`target`) and each stage's deadline, frozen; later reads, clock changes and missed
-//! steps never renumber them, and a merge after the target is counted late under the first stage late.
+//! is lent, the `Retained` charge of its newest record in the queue to the screen and, in the software Average, the
+//! `Contribution` charges of its runs. A fresh arm is funded before it is armed; a batch armed ahead, before it is
+//! read. No read follows a reservation the ledger did not fund. `Presentation` is not funded by an admission: a full
+//! output holds its picture and does not hold the source (ADR 0098). The reservation carries the batch's record
+//! (`record::Record`): the screen step its batch is meant for (`target`) and each stage's deadline, frozen; later
+//! reads, clock changes and missed steps never renumber them, and a merge after the target is counted late under the
+//! first stage late.
 
 use super::record::{Record, Stage};
 use crate::pacing::Snapshot;
@@ -122,13 +125,12 @@ impl Ledger {
         }
     }
 
-    /// One batch admitted with `granted` records (`ceiling`), funded by the `Samples` charge its read-out buffer takes
-    /// when it is lent (`Home::lend_reserved`); None (refused, counted) while the readers hold `Samples` at its bound.
+    /// One batch admitted with `granted` records (`ceiling`), funded (`Reservation::fund`): the `Samples` charge its
+    /// read-out buffer takes when it is lent (`Home::lend_reserved`) and the `Retained` charge of its newest record;
+    /// None (refused, counted) while either owner is at its bound.
+    #[cfg(test)]
     pub fn reserve(self: &Arc<Self>, granted: u32) -> Option<Reservation> {
-        let mut r = self.pending(granted);
-        // refused: never admitted, so no cancellation
-        r.open = r.fund();
-        r.open.then_some(r)
+        self.pending(granted).funded()
     }
 
     /// One batch armed ahead with `granted` records, funded later, before its read (`Reservation::fund`).
@@ -139,6 +141,9 @@ impl Ledger {
             work: granted,
             record: None,
             charge: None,
+            retained: None,
+            runs: 0,
+            contribution: Vec::new(),
             ledger: self.clone(),
             open: true,
             sealed: false,
@@ -289,6 +294,11 @@ pub struct Reservation {
     work: u32,
     record: Option<Arc<Record>>,
     charge: Option<Charge>,
+    /// the `Retained` charge of its newest record, for the queue to the screen (`take_retained`)
+    retained: Option<Charge>,
+    /// the `Contribution` charges its drawing needs before it may be read (`needs`), and those taken (`take_runs`)
+    runs: u32,
+    contribution: Vec<Charge>,
     ledger: Arc<Ledger>,
     /// not read yet: dropped, a cancellation
     open: bool,
@@ -299,6 +309,19 @@ pub struct Reservation {
 impl Reservation {
     pub fn granted(&self) -> u32 {
         self.granted
+    }
+
+    /// Funded now (`fund`), or None: refused, never admitted, so no cancellation.
+    pub fn funded(mut self) -> Option<Reservation> {
+        self.open = self.fund();
+        self.open.then_some(self)
+    }
+
+    /// Its drawing needs `runs` `Contribution` charges (the software Average's runs, one per `AVG_CLAIM` records),
+    /// taken when it is funded.
+    pub fn needs(mut self, runs: u32) -> Reservation {
+        self.runs = runs;
+        self
     }
 
     /// With its batch's record, frozen at admission.
@@ -339,38 +362,69 @@ impl Reservation {
         self.ledger.reserved.fetch_sub(n, Ordering::Relaxed);
     }
 
-    /// Funded: its `Samples` charge taken now if it has none yet; false (refused, counted) while the readers hold
-    /// `Samples` at its bound.
+    /// Funded (draw-pipeline plan, step 3b: the whole path's storage before arm): its `Samples` charge (the buffer
+    /// lent to the readers), the `Retained` charge of its newest record (the queue to the screen) and the
+    /// `Contribution` charges its drawing needs (`needs`), all taken now, or none of what this call would take: false
+    /// (refused, counted per owner) while one of them is at its bound. What it took before stays.
     pub fn fund(&mut self) -> bool {
-        if self.charge.is_none() {
-            self.charge = self.ledger.charge(Owner::Samples);
+        let samples = if self.charge.is_none() { self.ledger.charge(Owner::Samples) } else { None };
+        let retained = if self.retained.is_none() { self.ledger.charge(Owner::Retained) } else { None };
+        let missing = (self.runs as usize).saturating_sub(self.contribution.len());
+        let mut runs = Vec::with_capacity(missing);
+        while runs.len() < missing {
+            let Some(c) = self.ledger.charge(Owner::Contribution) else { break };
+            runs.push(c);
         }
-        self.charge.is_some()
+        let whole = (self.charge.is_some() || samples.is_some())
+            && (self.retained.is_some() || retained.is_some())
+            && runs.len() == missing;
+        if !whole {
+            samples.into_iter().chain(retained).chain(runs).for_each(Charge::release);
+            return false;
+        }
+        self.charge = self.charge.take().or(samples);
+        self.retained = self.retained.take().or(retained);
+        self.contribution.extend(runs);
+        true
     }
 
-    /// Its batch was read and is not lent: the charge goes back, no cancellation.
+    /// The `Retained` charge of its batch's newest record, for the queue to the screen (`board::Kept`).
+    pub fn take_retained(&mut self) -> Option<Charge> {
+        self.retained.take()
+    }
+
+    /// The `Contribution` charges of its batch's drawing, for its drawers (`Batch::runs`).
+    pub fn take_runs(&mut self) -> Vec<Charge> {
+        std::mem::take(&mut self.contribution)
+    }
+
+    /// Every charge it still holds goes back.
+    fn release(&mut self) {
+        let (samples, retained) = (self.charge.take(), self.retained.take());
+        samples.into_iter().chain(retained).chain(self.contribution.drain(..)).for_each(Charge::release);
+    }
+
+    /// Its batch was read and is not lent: the charges go back, no cancellation.
     pub fn unused(mut self) {
         self.open = false;
         self.settle();
-        if let Some(c) = self.charge.take() {
-            c.release();
-        }
+        self.release();
     }
 
-    /// The charge, for the lent buffer of its batch (`Home::lend_reserved`).
+    /// The charge, for the lent buffer of its batch (`Home::lend_reserved`); what else it holds goes back.
     fn into_charge(mut self) -> Option<Charge> {
         self.open = false;
         self.settle();
-        self.charge.take()
+        let charge = self.charge.take();
+        self.release();
+        charge
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.settle();
-        if let Some(c) = self.charge.take() {
-            c.release();
-        }
+        self.release();
         if self.open {
             self.ledger.cancelled.fetch_add(1, Ordering::Relaxed);
         }
@@ -392,6 +446,9 @@ impl crate::board::pipe::Reserved for Reservation {
     }
     fn seal(&mut self, delivered: u32) {
         Reservation::seal(self, delivered)
+    }
+    fn retained(&mut self) -> Option<Box<dyn crate::board::pipe::Held>> {
+        self.take_retained().map(|c| Box::new(c) as Box<dyn crate::board::pipe::Held>)
     }
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
         self

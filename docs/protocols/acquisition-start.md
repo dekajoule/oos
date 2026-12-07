@@ -366,6 +366,12 @@ armed ahead stays armed for the next pass; the opportunity is counted as blocked
 one a STOP reads again. The successor itself is not declined: with no backlog in its grant, the workers admit at
 least the minimum of five. New settings or a STOP end the wait at once, as before.
 
+The funding of a batch takes, before its read, every place it needs or none: its read-out buffer with the readers,
+the place of its newest record in the queue to the screen and, in the software Average, the places of its runs the
+screen has not taken; an Average batch is no longer than those runs allow. A batch whose funding is refused is not
+armed (fresh) or not read (armed ahead), as for a buffer. Verified on the host against the simulated unit; not yet
+verified on hardware.
+
 With each admission OOS also gives the workers the plan of the batch's source: how long one record lasts, all its points
 at its sample rate (a fixed depth can last far longer than the screen), and how long the fill may go on after the first
 record (25 ms, `FILL_MS`; none when one record lasts that long, as for the fill wait itself), and the bytes of one
