@@ -12,7 +12,9 @@
 # With `sims` (the weekly run asks for it): the simulations run on what was built (tools/check.sh sim).
 #
 # For a tag `vX.Y.Z` the last job drafts the release: the image, the update package, the install file, SHA256SUMS
-# and the changelog of that version. A draft, not a publication.
+# and the changelog of that version. A draft, not a publication. It also signs a build-provenance attestation of these
+# files and of the source archives the build read (ADR 0103): the identity of this file at the tag is the only one
+# tools/release-verify.py and docs/update.md accept, so this file keeps its name.
 name: Image
 on:
   workflow_dispatch:
@@ -106,6 +108,10 @@ jobs:
         with:
           name: manifest-${{ runner.arch }}
           path: manifest.txt
+      # the checksums of the source archives this build read, which a release carries (tools/release-sources.sh);
+      # draft-release attests them. On every run, so a branch run of this file tests the step a tag needs
+      - name: Checksums of the sources a release carries
+        run: tools/release-sources.sh sums kernel/src rootfs/out > sources.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oos-image-${{ runner.arch }}
@@ -116,6 +122,7 @@ jobs:
             boot/out/*.GEL
             kernel/out/base/SHA256SUMS
             kernel/out/base/config
+            sources.sha256
           if-no-files-found: error
       # After the image: its scripts and programs in containers and virtual machines, without a scope. From the
       # weekly run or by hand with `sims`, and when this file changes on a branch (a test of this step); never for a
@@ -162,6 +169,8 @@ jobs:
   # For a tag `vX.Y.Z`: a DRAFT of the release with what was built here, its checksums and the changelog of that
   # version. Nothing is published: the maintainer looks at the draft, adds the sources that a release carries
   # (tools/release-sources.sh names them, and the notes of the draft list them), and publishes it.
+  # The attestation (ADR 0103) is signed with a token of this job only: id-token for the signing certificate of this
+  # workflow at the tag, attestations to store it on GitHub. No key of our own.
   draft-release:
     needs: image
     if: startsWith(github.ref, 'refs/tags/v')
@@ -169,6 +178,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,6 +210,10 @@ jobs:
           cp built/boot/out/oos-dev.oosupd "release/oos-$version.oosupd"
           cp built/boot/out/*.GEL release/
           (cd release && sha256sum -- * > SHA256SUMS)
+          # what the attestation names: every file of the draft, SHA256SUMS too, and the source archives the build
+          # read, which the maintainer adds to the release by hand (byte for byte the pinned ones)
+          (cd release && sha256sum -- *) > subjects.sha256
+          cat built/sources.sha256 >> subjects.sha256
           {
             # the section of this version in the changelog
             awk -v v="## $version" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md
@@ -206,6 +221,13 @@ jobs:
             echo "---"
             echo
             echo "Built by CI from the tag, on arm64, signed with the community key of the repository."
+            echo "Every file built here and every source archive but the Ubuntu packages has a build-provenance"
+            echo "attestation of this workflow; check a download with"
+            signer=$GITHUB_REPOSITORY/.github/workflows/image.yml
+            echo "\`gh attestation verify FILE --repo $GITHUB_REPOSITORY --signer-workflow $signer\`"
+            echo "or \`tools/release-verify.py FILE\`"
+            echo "([docs/update.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$TAG/docs/update.md#where-a-release-comes-from))."
+            echo
             echo "Still to add before this draft is published, the sources a release carries:"
             echo
             echo '```'
@@ -213,6 +235,16 @@ jobs:
             echo '```'
           } > notes.md
           cat release/SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: provenance
+        with:
+          subject-checksums: subjects.sha256
+      # the signed bundle goes with the release, for `gh attestation verify --bundle` without GitHub's list
+      - name: The attestation beside the files
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          TAG: ${{ github.ref_name }}
+        run: cp "$BUNDLE" "release/oos-${TAG#v}.sigstore.json"
       - name: The draft
         env:
           GH_TOKEN: ${{ github.token }}

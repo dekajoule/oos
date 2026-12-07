@@ -5,6 +5,8 @@
 # release on GitHub has them. Read only; `check` needs `gh` and the network.
 #   tools/release-sources.sh list          the file names and patterns, one per line
 #   tools/release-sources.sh check v0.1.13 exit 1 and the missing ones when the release lacks a file
+#   tools/release-sources.sh sums DIR...   `sha256  name` of each file in DIR... that the list names, as the release
+#                                          workflow attests them (ADR 0103); a name with no file goes to stderr
 # The names come from rootfs/deps.lock (the archives the image builds from) and kernel/base.sha256 (the kernel
 # base). The packages taken from Ubuntu (glibc, GCC's runtime, libdrm, zlib with the GPU helper) go with their source
 # packages, whose versions follow the container image: those are patterns. BusyBox is built from its line of deps.lock
@@ -55,6 +57,9 @@ has() {
     return 1
 }
 
+# sha256 FILE: its SHA-256 in hex
+sha256() { { sha256sum -- "$1" 2>/dev/null || shasum -a 256 -- "$1"; } | cut -d' ' -f1; }
+
 case "${1:-}" in
 list)
     names
@@ -70,8 +75,27 @@ check)
     [ "$missing" = 0 ] && echo "$tag: every source file is there"
     exit "$missing"
     ;;
+sums)
+    shift
+    [ $# -gt 0 ] || { echo "usage: release-sources.sh sums DIR..." >&2; exit 2; }
+    for n in $(names); do
+        found=0
+        for alt in $(echo "$n" | tr '|' ' '); do
+            for d in "$@"; do
+                set +f
+                for f in "$d"/$alt; do
+                    [ -f "$f" ] || continue
+                    echo "$(sha256 "$f")  ${f##*/}"
+                    found=1
+                done
+                set -f
+            done
+        done
+        [ "$found" = 1 ] || echo "release-sources.sh: no file for $n" >&2
+    done
+    ;;
 *)
-    sed -n '4,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

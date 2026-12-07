@@ -225,6 +225,36 @@ starts with the UTC build time; an older build than the installed one is refused
   a damaged package, or one not made for OOS, is never installed by the web page or the GUI. Keeping foreign packages
   out takes a build without the community key.
 
+## Where a release comes from
+
+The signature above says that a package is meant for OOS; with the community key it does not say who built it. A
+release on GitHub says that too, with a build-provenance attestation (ADR 0103): the job `draft-release` of the
+workflow `.github/workflows/image.yml`, started by the release tag, signs one with GitHub's
+`actions/attest-build-provenance` for every file it puts into the draft (`oos-<version>.img`, `oos-<version>.oosupd`,
+`DHO800_DHO900_OOS_Install.GEL`, `SHA256SUMS`) and for the source archives the build read
+(`tools/release-sources.sh sums`: the kernel base and the archives of `rootfs/deps.lock`, which the maintainer
+attaches byte for byte). The certificate is short-lived and issued by Sigstore to that workflow run; there is no key of
+our own to keep or to lose. The attestation is stored on GitHub, and its bundle is attached as
+`oos-<version>.sigstore.json`. The Ubuntu source packages (`*.dsc`, `*.orig.tar.*`, `*.debian.tar.*`) are not built
+or read by that job and carry none; their `.dsc` is signed by Ubuntu.
+
+One identity counts, and nothing else: the workflow `image.yml` of `dekajoule/oos` at a tag `refs/tags/vX.Y.Z`, on
+GitHub's own runners. With the GitHub CLI, logged in:
+
+```sh
+gh attestation verify oos-<version>.oosupd --repo dekajoule/oos \
+  --signer-workflow dekajoule/oos/.github/workflows/image.yml --deny-self-hosted-runners
+tools/release-verify.py --tag v<version> oos-<version>.oosupd SHA256SUMS   # the same, held to exactly that identity
+```
+
+`gh` checks the signature, the transparency log and that the attestation names the file's SHA-256.
+`--signer-workflow` alone also lets through a run of `image.yml` on a branch; `tools/release-verify.py` also refuses
+that, a run called from another workflow, another repository (a fork's own release workflow among them) and, with
+`--tag`, the run of another tag. `--bundle oos-<version>.sigstore.json` verifies with the attached bundle instead of
+GitHub's list. The attestation is checked on a computer, before the file goes to the scope; the scope itself checks
+only the Ed25519 signature, which stays as it is. Releases before the first one built with ADR 0103 have no
+attestation.
+
 ## Use
 
 Build (host): `boot/build-dev-image.sh` writes `boot/out/oos-dev.img` and, when the key exists,

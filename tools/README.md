@@ -54,7 +54,8 @@ takes the family as `--board`, by default the one whose models match the scope's
 | `gel-sim.sh [do_update.sh]` | no; Docker | the USB install file through the steps of the stock update, on a file laid out like a stock card; the file's name, the stock partition table and the places of boot, recovery and backup are those of the family `OOS_BOARD` (its `etc/oos-board`) |
 | `image-manifest.py IMAGE DTB INITRAMFS` | no | what an image build put into the image, one line per file, to compare two builds; the DTB is `boot/out/<OOS_IMAGE_NAME>.dtb` of the family |
 | `deps-check.sh` | no; network | the pinned sources of `rootfs/deps.lock` against their upstream release listings |
-| `release-sources.sh list / check TAG` | no | the source files a release carries next to its image, from `rootfs/deps.lock` and `kernel/base.sha256`; `check` compares a release on GitHub with the list ([THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md)) |
+| `release-sources.sh list / check TAG / sums DIR...` | no | the source files a release carries next to its image, from `rootfs/deps.lock` and `kernel/base.sha256`; `check` compares a release on GitHub with the list ([THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md)); `sums` prints the SHA-256 of the listed files found in the folders, which the release workflow attests (ADR 0103) |
+| `release-verify.py [--tag vX.Y.Z] [--bundle FILE] FILE...` | no; GitHub only (reads attestations) | a downloaded release file has a build-provenance attestation of `.github/workflows/image.yml` of dekajoule/oos at a release tag, and no other signer: `gh attestation verify` with the signer pinned, then the verified certificate held to exactly that identity ([update.md](../docs/update.md#where-a-release-comes-from), ADR 0103) |
 
 ## Models of the hardware
 
