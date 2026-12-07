@@ -318,7 +318,7 @@ Additional OOS families accept item names defined by their analysis page/source 
 | Magnetic | `:MAGnetic:ITEM? <item>[,V,I]`: `L`, `B`, `H`, `MUR`, `LOSS`. Requires the configured geometry/calibration. |
 | Inverter | `:INVerter:ITEM? <item>[,sources...]`: configured inverter result, numeric or text. |
 | Double pulse | `:DPT:ITEM? <item>[,V,I[,G]]`: e.g. `VPEAK`, `IPEAK`, `EON`, `EOFF`, `TDON`, `TR`, `TDOFF`, `TF`, `QRR`. |
-| Bandwidth | `:BANDwidth:ITEM? <item>[,source]`: `RISE`, `BW`, `OVER`. Estimator limits apply. |
+| Bandwidth | `:BANDwidth:ITEM? <item>[,source]`: `RISE`, `BW`, `OVER`. Estimator limits apply. A channel's answer is the Bandwidth page's result when the page has measured the same record with the same settings; otherwise a record of up to 65536 samples is measured at once, and a longer one answers `9.9E37` (the frame loop never measures a deep record; open Analysers > Bandwidth on the source for it). |
 | Bode | `:BODE:MODE[?] LOOP|PSRR|IMPedance`, `:BODE:UNIT[?] DB|RATio`, `:BODE:AMPLitude[?] <Vpp>`, `:BODE:RUN ON|OFF`, `:BODE:DATA?`, `:BODE:GENerator[?] "ip:port"`. RUN can control the configured generator/acquisition. |
 
 See [reference analysis](reference-analysis.md) for sampling, model-derived jitter, physical alignment and C-PHY limits. These extensions are not stock Rigol/DPOJET compatibility claims.

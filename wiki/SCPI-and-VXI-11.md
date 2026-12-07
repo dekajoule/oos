@@ -328,7 +328,7 @@ Values are in base units, phase in degrees from -180 to 180, duty and overshoot 
 | `:MAGnetic:ITEM? <item>[,V,I]` | `L`, `B`, `H`, `MUR`, `LOSS` (needs the core geometry) |
 | `:INVerter:ITEM? <item>[,src...]` | the inverter page's results |
 | `:DPT:ITEM? <item>[,V,I[,G]]` | double pulse: `VPEAK`, `IPEAK`, `EON`, `EOFF`, `TDON`, `TR`, `TDOFF`, `TF`, `QRR` |
-| `:BANDwidth:ITEM? <item>[,src]` | `RISE`, `BW`, `OVER` |
+| `:BANDwidth:ITEM? <item>[,src]` | `RISE`, `BW`, `OVER`; for a record of more than 65536 points, the Bandwidth page's result of the same record (`9.9E37` until the page has one) |
 | `:BODE:MODE[?] LOOP\|PSRR\|IMPedance`, `:BODE:UNIT[?] DB\|RATio`, `:BODE:AMPLitude[?] <Vpp>`, `:BODE:RUN ON\|OFF`, `:BODE:DATA?`, `:BODE:GENerator[?] "ip:port"` | Bode plot; RUN drives the generator, a new MODE clears the points of the last sweep |
 | `:IDENtify?` | what Identify recognises in the signal |
 
