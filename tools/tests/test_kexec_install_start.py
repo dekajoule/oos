@@ -10,6 +10,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
+# The receiver accepts each permutation of a subset of the three flags, exactly once.
+INSTALL_CASES = [
+    (",".join(("oos.kexec=install", *flags)), True)
+    for n in range(4)
+    for flags in itertools.permutations(("downgrade", "force", "staged"), n)
+] + [(word, False) for word in (
+    "", "x.oos.kexec=install", "oos.kexec=other", "oos.kexec=installation",
+    "oos.kexec=install,unknown", "oos.kexec=install,force,force",
+    "oos.kexec=install,staged,staged", "oos.kexec=install,downgrade,downgrade",
+    "oos.kexec=install,", "oos.kexec=install,,force", "oos.kexec=staged,install",
+    "oos.kexec=install oos.kexec=install,staged", "oos.kexec=other oos.kexec=install",
+    "oos.kexec=install oos.kexec=", "oos.kexec=install,force=1",
+)]
+
 
 class KexecInstallStart(unittest.TestCase):
     def test_only_a_completed_install_requests_a_restart_before_board_startup(self):
@@ -21,11 +35,10 @@ class KexecInstallStart(unittest.TestCase):
         self.assertEqual(len(loop), 1)
         source += "\n__LATER__\n" + loop[0].replace(" &)", ")") + "\n"
         for result, restart_result, setting in itertools.product((0, 1, 10), (0, 1), ("", "off", "on", "true")):
-            for word in ("", "oos.kexec=install", "oos.kexec=install,force,downgrade",
-                         "x.oos.kexec=install", "oos.kexec=installation"):
-                self.check_start(source, result, restart_result, word, setting)
+            for word, install in INSTALL_CASES:
+                self.check_start(source, result, restart_result, word, setting, install)
 
-    def check_start(self, source, result, restart_result, word, setting):
+    def check_start(self, source, result, restart_result, word, setting, install):
         with self.subTest(result=result, restart=restart_result, word=word, setting=setting), \
                 tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -62,7 +75,6 @@ class KexecInstallStart(unittest.TestCase):
             got = [line.strip() for line in calls.read_text().splitlines()]
             self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
             restart = ["reboot", "reboot -f"] if restart_result else ["reboot"]
-            install = word.startswith("oos.kexec=install") and word != "oos.kexec=installation"
             # an install start never reaches the oos-ui loop
             expected = [] if result == 10 or install else ["oos-mount-rigol", "sync", "oos-board early", "oos-ui-loop"]
             opted_in = result == 10 and setting == "on"
@@ -144,8 +156,9 @@ class KexecInstallStart(unittest.TestCase):
             board = d / "oos-board"
             board.write_text(source.replace("/bin/oos-fpgad", str(fpgad)).replace("/etc/oos-autoacq", str(auto)))
             env = dict(os.environ, OOS_PROC=str(d), CALLS=str(calls))
-            for word in ("oos.kexec=install", "oos.kexec=install,force,downgrade",
-                         "oos.kexec=install,staged", "oos.kexec=install,staged,force,downgrade"):
+            for word, install in INSTALL_CASES:
+                if not install:
+                    continue
                 (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
                 for command in ("early", "bring-up", "has-hardware", "ui-args"):
                     r = subprocess.run(["sh", str(board), command, "status"], env=env,
@@ -154,12 +167,15 @@ class KexecInstallStart(unittest.TestCase):
                     self.assertEqual(r.stdout, "")
                 self.assertFalse(calls.exists(), "install-only start touched acquisition")
             # Exact command-line word: a normal start and lookalikes still start the board.
-            for word in ("", "x.oos.kexec=install", "oos.kexec=other", "oos.kexec=installation"):
+            for word, install in INSTALL_CASES:
+                if install:
+                    continue
                 (d / "cmdline").write_text(f"console=ttyS2 {word}\n")
                 for command in ("early", "bring-up"):
                     r = subprocess.run(["sh", str(board), command, "status"], env=env,
                                        capture_output=True, text=True, timeout=30)
                     self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(calls.exists(), f"ordinary start skipped acquisition: {word!r}")
                 self.assertEqual(calls.read_text().splitlines(), [
                     "fpga-boot --progress status", "cold-boot --execute --power-on --booted --progress status"])
                 calls.unlink()
