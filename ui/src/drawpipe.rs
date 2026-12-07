@@ -786,6 +786,10 @@ impl Pipe {
         let average = kind.is_some_and(|k| k.acq == AcqMode::Average);
         let room = ledger.bound(Owner::Contribution).saturating_sub(ledger.charged(Owner::Contribution));
         let cap = if average { ask.cap.min((room * AVG_CLAIM).min(u32::MAX as usize) as u32) } else { ask.cap };
+        if average && room == 0 {
+            // declined before any charge is tried: counted for the owner that is full, as a refused charge would be
+            ledger.refuse(Owner::Contribution);
+        }
         let granted =
             ledger::ceiling(cap, ask.floor, workers, period, cost, backlog).filter(|&n| n >= ask.floor.min(ask.cap));
         let before = unclaimed + ledger.reserved();

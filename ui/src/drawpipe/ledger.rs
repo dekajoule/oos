@@ -106,6 +106,12 @@ impl Ledger {
         self.refused[owner as usize].load(Ordering::Relaxed)
     }
 
+    /// A charge of `owner` refused without being tried: the admission saw its owner already at its bound (the
+    /// Average's Contribution room), counted as `charge` counts a refusal.
+    pub fn refuse(&self, owner: Owner) {
+        self.refused[owner as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Releases that failed: their charges stay.
     #[cfg(test)]
     pub fn failed(&self) -> u64 {

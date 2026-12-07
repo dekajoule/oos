@@ -576,7 +576,10 @@ fn a_withheld_charge_of_each_owner_admits_nothing() {
         let ledger = pipe.pool.ledger().clone();
         let full: Vec<Charge> = (0..ledger.bound(owner)).map(|_| ledger.charge(owner).expect("room")).collect();
         let before = Owner::ALL.map(|o| ledger.charged(o));
+        let refused = ledger.refused(owner);
         assert!(Workers::admit(&pipe, ask(300, 3, false)).is_none(), "{:?} at its bound", owner);
+        // counted for the owner that is full, also when the admission declines before it tries a charge
+        assert_eq!(ledger.refused(owner), refused + 1, "{:?}: the refusal counted for it", owner);
         assert_eq!(Owner::ALL.map(|o| ledger.charged(o)), before, "{:?}: nothing kept when refused", owner);
         assert_eq!((ledger.decision(), ledger.admissions()), ((300, 0), (0, 0)));
         // one place back: admitted, and funded with each owner's charge
