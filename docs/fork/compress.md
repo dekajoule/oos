@@ -8,6 +8,9 @@ by default until the procedure below has passed on the unit.
 At 1 us/div and slower a frame holds more samples than the screen has columns. Without compression every sample is
 read, decoded and deposited. In an eligible view the FPGA's play chain (0x1170, `seq::Settings::compress` = k) sends
 min/max pairs at one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column.
+The samples per column are those of the time/div on screen: with the fine time base the record is that of the step
+above, and k follows the screen (2.1 us/div, 1 ch, 1.25 GSa/s: k = 6, 4.4 points per column; the 5 us step's k = 15
+gave 1.75, and the frames left the pairs path of the drawing).
 The compressed point count rounds down to a multiple of eight. At the same channel packing, an eligible raw record
 carries roughly k times the payload of a compressed record. For CH1 at 10 us/div and 100,000 samples, the plan carries
 200,000 bytes raw or 13,328 bytes at k = 15. The table gives planned payloads and batch caps.
