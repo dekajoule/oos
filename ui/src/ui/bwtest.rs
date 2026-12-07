@@ -6,7 +6,9 @@
 //! above Nyquist with a frequency hint), then `oos_dsp::bandwidth::measure` gives the 10-90 % rise time, the
 //! overshoot and |H(f)| with its -3 dB point. Left: the edge, right: the magnitude response. Updated at most twice a
 //! second. The record is measured on the `bandwidth` thread, through the cancellable entry point, for the page and for
-//! `:BANDwidth:ITEM?` (bwtest_fold.rs); the page shows the last result, marked `updating` while the next one is out.
+//! `:BANDwidth:ITEM?` (bwtest_fold.rs); the newest record goes out when the thread is free, also when no record
+//! follows (STOP, end of Single), and the page shows the last result, marked `updating` while a newer record's fold is
+//! out or waits.
 
 use super::menu_text::on_off;
 use super::*;
@@ -304,7 +306,8 @@ mod tests {
     /// its info line, RISE, BW and OVER of CH1 and of R1. The numbers as bits.
     fn observe(ui: &mut Ui, rec: Option<Record>) -> (Option<[u64; 5]>, String, [u64; 3], [u64; 3]) {
         let facts = |ui: &Ui, id| ["RISE", "BW", "OVER"].map(|k| ui.fact_bandwidth(k, &[id]).unwrap().to_bits());
-        ui.azr.bw = None;
+        // each input on its own, as after a setting of the page (no cadence from the last one)
+        ui.bw_settings_changed();
         ui.azr.bw_info.clear();
         if let Some(rec) = &rec {
             ui.bw_update(rec);

@@ -6,7 +6,9 @@
 //! (`QueryFence`, scpi_operations.rs). A fold is keyed by its source, the record's samples by identity and the
 //! settings (and the sample interval, which equality compares too); the last `KEPT` results are kept and read only for
 //! the same key, so no value of other settings or of another record ever answers. A fold whose settings are no longer
-//! the model's stops at its next checkpoint, and so does the page's fold of a source the page no longer shows.
+//! the model's stops at its next checkpoint, and so does the page's fold of a source the page no longer shows. The
+//! page's newest record waits with its samples and goes out when the thread is free, also when no record follows
+//! (STOP, end of Single).
 //!
 //! The SCPI facts measure on the frame loop only a record of at most `FACTS_SAMPLES`, within `FACTS_CHECKS`
 //! checkpoints of the entry point; a longer one is read from a fold of the same key, or its query waits for one.
@@ -119,13 +121,17 @@ struct Folded {
 }
 
 /// The folds in the background: the worker (started with the first fold), the key and stop flag of the job out and
-/// whether the page waits for it, the folds remote queries wait for (sent when the worker is free) and the last
-/// finished folds. Both lists hold at most `KEPT` keys.
+/// whether the page waits for it, the page's newest record waiting for the worker (its samples held, so it goes out
+/// also when no record follows), whether the page shows a result (one without an edge too: the cadence holds from
+/// it), the folds remote queries wait for (sent when the worker is free) and the last finished folds. Both lists hold
+/// at most `KEPT` keys.
 #[derive(Default)]
 pub(in crate::ui) struct Background {
     worker: Option<Worker<Job, Done>>,
     out: Option<(Key, Arc<AtomicBool>)>,
     page: bool,
+    newest: Option<Job>,
+    shown: bool,
     asked: Vec<Key>,
     done: Vec<Folded>,
     /// the folds sent to the worker
@@ -134,9 +140,9 @@ pub(in crate::ui) struct Background {
 }
 
 impl Background {
-    /// A fold the page waits for is out: it shows the last result as `updating`.
+    /// A fold of a newer record than the one shown is out or waits: the page shows the last result as `updating`.
     pub(super) fn busy(&self) -> bool {
-        self.page && self.out.is_some()
+        (self.page && self.out.is_some()) || self.newest.is_some()
     }
 
     /// The job out stops at its next checkpoint, when `stale` says so of its key.
@@ -149,12 +155,13 @@ impl Background {
         }
     }
 
-    /// Hands `job` to the thread when it is free; false when it is not, or gone (the next fold starts another).
-    fn send(&mut self, job: Job, page: bool) -> bool {
+    /// Hands `job` to the thread when it is free; the job back (`Some`) when it is not, or gone (the next fold starts
+    /// another).
+    fn send(&mut self, job: Job, page: bool) -> Option<Job> {
         let worker =
             self.worker.get_or_insert_with(|| Worker::spawn("bandwidth", run).expect("start the bandwidth worker"));
         if worker.busy() {
-            return false;
+            return Some(job);
         }
         let (key, stop) = (job.key.clone(), job.stop.clone());
         match worker.submit(job) {
@@ -164,11 +171,11 @@ impl Background {
                 {
                     self.sent += 1;
                 }
-                true
+                None
             }
-            Err(_) => {
+            Err(std::sync::mpsc::TrySendError::Full(job) | std::sync::mpsc::TrySendError::Disconnected(job)) => {
                 self.worker = None;
-                false
+                Some(job)
             }
         }
     }
@@ -186,7 +193,8 @@ impl Background {
                 _ => None,
             };
             if let Some(src) = src {
-                self.send(Job { key, src, stop: Arc::new(AtomicBool::new(false)) }, false);
+                // a job the thread did not take is asked again by its query
+                let _ = self.send(Job { key, src, stop: Arc::new(AtomicBool::new(false)) }, false);
             }
         }
     }
@@ -323,16 +331,13 @@ impl Ui {
         let page = bg.page;
         bg.cancel_if(|k| !k.current(m) || (page && !k.page(m)));
         bg.asked.retain(|k| k.current(m));
-        bg.page = false;
+        bg.newest = bg.newest.take().filter(|j| j.key.page(m));
+        (bg.page, bg.shown) = (false, false);
     }
 
-    /// Per record (analyzer_update), at most twice a second: the page's fold of the whole record of the source. A fold
-    /// of the same key that is done or out (a query's) is taken; else the record goes to the `bandwidth` thread when it
-    /// is free, and one that comes while a fold is out waits for the next update. A record too short is said at once.
+    /// Per record (analyzer_update): the page's fold of the whole record of the source becomes the newest it wants, and
+    /// goes out when it can (`bw_send_page`). A record too short is said at once.
     pub(super) fn bw_update(&mut self, rec: &Record) {
-        if self.now - self.azr.bw_t < 0.5 && self.azr.bw.is_some() {
-            return;
-        }
         let c = self.m.bw_src.min(NCH - 1);
         let range = self.bw_range(rec, c);
         let n = range.map_or(rec.ch[c].len(), |(i0, i1)| i1 - i0);
@@ -342,34 +347,52 @@ impl Ui {
             let bg = &mut self.azr.bw_bg;
             let page = bg.page;
             bg.cancel_if(|_| page);
+            (bg.newest, bg.shown) = (None, false);
             self.azr.bw_info = format!("CH{}: record too short ({} points)", c + 1, n);
             return;
         }
         let key = self.bw_key(rec, c);
-        if let Some(i) = self.azr.bw_bg.done.iter().position(|f| f.key == key) {
-            self.azr.bw_t = self.now;
-            self.bw_show(i);
-            return;
-        }
-        let bg = &mut self.azr.bw_bg;
-        if bg.out.as_ref().is_some_and(|(k, _)| *k == key) {
-            bg.page = true;
-            return;
-        }
-        if bg.worker.as_ref().is_some_and(Worker::busy) {
-            return;
-        }
         let src = match (range, &rec.raw) {
             (Some((i0, i1)), Some(r)) => MeasSrc::Frame(r.frame.clone(), c, i0, i1),
             _ => MeasSrc::Own(rec.ch[c].clone()),
         };
-        if bg.send(Job { key, src: Samples::Record(src), stop: Arc::new(AtomicBool::new(false)) }, true) {
+        self.azr.bw_bg.newest = Some(Job { key, src: Samples::Record(src), stop: Arc::new(AtomicBool::new(false)) });
+        self.bw_send_page();
+    }
+
+    /// The page's newest fold: taken when a fold of its key is done (a query's too) or out; else it goes to the
+    /// `bandwidth` thread when the thread is free, once a result is shown not sooner than half a second after the
+    /// last one went out. Until then it waits, and a newer record takes its place; one of settings no longer the
+    /// page's is dropped.
+    fn bw_send_page(&mut self) {
+        let m = &self.m;
+        let bg = &mut self.azr.bw_bg;
+        bg.newest = bg.newest.take().filter(|j| j.key.page(m));
+        let Some(key) = bg.newest.as_ref().map(|j| j.key.clone()) else { return };
+        if let Some(i) = bg.done.iter().position(|f| f.key == key) {
+            bg.newest = None;
+            self.azr.bw_t = self.now;
+            self.bw_show(i);
+            return;
+        }
+        if bg.out.as_ref().is_some_and(|(k, _)| *k == key) {
+            (bg.newest, bg.page) = (None, true);
+            return;
+        }
+        let throttled = bg.shown && self.now - self.azr.bw_t < 0.5;
+        if throttled || bg.worker.as_ref().is_some_and(Worker::busy) {
+            return;
+        }
+        let Some(job) = bg.newest.take() else { return };
+        bg.newest = bg.send(job, true);
+        if bg.newest.is_none() {
             self.azr.bw_t = self.now;
         }
     }
 
     /// Every step: a fold of settings no longer the model's stops, the fold that is done is kept (and
-    /// shown when the page waits for it and it is still the page's), and the next fold a query waits for goes out.
+    /// shown when the page waits for it and it is still the page's), the next fold a query waits for goes out, and
+    /// then the page's newest.
     pub(in crate::ui) fn bw_poll(&mut self) {
         let m = &self.m;
         let bg = &mut self.azr.bw_bg;
@@ -389,17 +412,24 @@ impl Ui {
             }
         }
         self.azr.bw_bg.send_asked();
+        self.bw_send_page();
     }
 
     /// A fold the thread finished: kept among the last `KEPT` when it was not cancelled and its settings are still the
-    /// model's, and shown when the page waited for it.
+    /// model's, and shown when the page waited for it (`updating` while a newer record's fold is out or waits).
     fn bw_take(&mut self, done: Done, page: bool) {
         let Ok(out) = done.out else { return };
         if !done.key.current(&self.m) {
             return;
         }
-        let shown = page && done.key.page(&self.m);
-        let done_list = &mut self.azr.bw_bg.done;
+        let bg = &mut self.azr.bw_bg;
+        // a query's fold of the record the page waits for is the page's too
+        let newest = bg.newest.as_ref().is_some_and(|j| j.key == done.key);
+        if newest {
+            bg.newest = None;
+        }
+        let shown = (page || newest) && done.key.page(&self.m);
+        let done_list = &mut bg.done;
         done_list.retain(|f| f.key != done.key);
         if done_list.len() >= KEPT {
             done_list.remove(0);
@@ -414,6 +444,7 @@ impl Ui {
     /// The finished fold `i` on the page.
     fn bw_show(&mut self, i: usize) {
         let azr = &mut self.azr;
+        azr.bw_bg.shown = true;
         let f = &azr.bw_bg.done[i];
         let c = match f.key.src {
             WaveId::Ch(c) => c,
@@ -569,6 +600,105 @@ mod tests {
         results.send(run(job)).unwrap();
         ui.bw_poll();
         assert!(ui.azr.bw.is_none() && !ui.azr.bw_bg.busy());
+    }
+
+    /// The rise time a fold of `v` at 1 GSa/s gives with the page's settings, and the one the page shows.
+    fn rise_of(v: &[f32]) -> f64 {
+        bandwidth::measure(v, 1e-9, 0.0, 500, || false).unwrap().unwrap().response.rise
+    }
+
+    fn shown_rise(ui: &Ui) -> Option<f64> {
+        ui.azr.bw.as_ref().map(|r| r.rise)
+    }
+
+    /// Record A is out, B comes meanwhile, A finishes and no record follows (STOP, end of Single): B goes out once the
+    /// thread is free, A stays shown as `updating` until then, and the page then shows B.
+    #[test]
+    fn the_newest_record_is_folded_when_no_record_follows() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
+        let (jobs, results) = manual(&mut ui);
+        let (a, b) = (square(8192, 37.3), square(8192, 61.1));
+        let (rise_a, rise_b) = (rise_of(&a), rise_of(&b));
+        assert!((rise_a - rise_b).abs() > 0.1 * rise_a, "{rise_a} {rise_b}");
+        ui.bw_update(&record(square(2000, 50.7), 1e-9, Some((a, 1e-9))));
+        let job_a = jobs.try_recv().unwrap();
+        ui.now += 0.1;
+        let rec_b = record(square(2000, 50.7), 1e-9, Some((b, 1e-9)));
+        ui.bw_update(&rec_b);
+        assert!(jobs.try_recv().is_err(), "the thread is busy");
+        results.send(run(job_a)).unwrap();
+        ui.bw_poll();
+        assert_eq!(shown_rise(&ui), Some(rise_a));
+        assert!(ui.azr.bw_bg.busy(), "A is shown as updating: B waits");
+        let mut job_b = None;
+        for _ in 0..20 {
+            ui.now += 0.05;
+            ui.bw_poll();
+            if let Ok(job) = jobs.try_recv() {
+                assert!(job_b.is_none(), "one fold of B");
+                job_b = Some(job);
+            }
+        }
+        let job_b = job_b.expect("B went out without another record");
+        assert!(job_b.key == ui.bw_key(&rec_b, 0));
+        results.send(run(job_b)).unwrap();
+        ui.bw_poll();
+        assert_eq!(shown_rise(&ui), Some(rise_b));
+        assert!(!ui.azr.bw_bg.busy());
+        // the same record again (STOP): its fold is there, no other
+        ui.now += 1.0;
+        ui.bw_update(&rec_b);
+        ui.bw_poll();
+        assert!(jobs.try_recv().is_err() && ui.bw_folds_sent() == 2);
+    }
+
+    /// B comes within half a second of A's fold while the thread is free: it waits for the cadence, then goes out
+    /// without another record, and the page shows B. Screen records (no frame) of the same settings: A's result is
+    /// never taken for B.
+    #[test]
+    fn a_record_within_the_cadence_waits_and_goes_out_after_it() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
+        let (jobs, results) = manual(&mut ui);
+        let (a, b) = (square(4000, 37.3), square(4000, 61.1));
+        let (rise_a, rise_b) = (rise_of(&a), rise_of(&b));
+        ui.bw_update(&record(a, 1e-9, None));
+        let job_a = jobs.try_recv().unwrap();
+        results.send(run(job_a)).unwrap();
+        ui.now += 0.1;
+        ui.bw_poll();
+        assert_eq!(shown_rise(&ui), Some(rise_a));
+        ui.now += 0.1;
+        ui.bw_update(&record(b, 1e-9, None));
+        assert!(jobs.try_recv().is_err() && ui.azr.bw_bg.busy(), "throttled, B waits");
+        ui.now += 0.2;
+        ui.bw_poll();
+        assert!(jobs.try_recv().is_err(), "still within half a second");
+        ui.now += 0.2;
+        ui.bw_poll();
+        let job_b = jobs.try_recv().expect("B went out after the cadence");
+        results.send(run(job_b)).unwrap();
+        ui.bw_poll();
+        assert_eq!(shown_rise(&ui), Some(rise_b));
+        assert!(!ui.azr.bw_bg.busy());
+    }
+
+    /// A result without an edge keeps the cadence too: the next record waits half a second.
+    #[test]
+    fn a_record_without_an_edge_keeps_the_cadence() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        let (jobs, results) = manual(&mut ui);
+        ui.bw_update(&record(vec![0.0; 4000], 1e-9, None));
+        results.send(run(jobs.try_recv().unwrap())).unwrap();
+        ui.bw_poll();
+        assert!(ui.azr.bw.is_none() && ui.azr.bw_bg.shown, "{}", ui.azr.bw_info);
+        ui.now += 0.1;
+        ui.bw_update(&record(vec![0.0; 4000], 1e-9, None));
+        assert!(jobs.try_recv().is_err(), "throttled after a result without an edge");
+        ui.now += 0.5;
+        ui.bw_poll();
+        assert!(jobs.try_recv().is_ok());
     }
 
     /// The facts never measure more than their bound on the frame loop: a deep record is read from a fold of the same
