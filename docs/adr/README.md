@@ -115,6 +115,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0098](code/0098-every-draw-adapter-shares-one-batch-contract.md) | code | Every draw adapter shares one batch and ownership contract | accepted |
 | [0099](code/0099-idn-names-the-build-in-its-fourth-field-after-a-release-of-notice.md) | code | `*IDN?` names the build in its fourth field, after a release of notice | proposed |
 | [0101](hardware/0101-self-calibration-results-are-one-selected-set.md) | hardware | The self-calibration's results are one set, selected by a record that is written last | proposed |
+| [0103](code/0103-auto-memory-depth-has-a-record-policy-extended-by-default-screen-at-the-same-rate.md) | code | Auto memory depth has a record policy, Extended by default, Screen at the same rate | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents

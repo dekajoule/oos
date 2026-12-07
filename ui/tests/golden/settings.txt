@@ -52,6 +52,18 @@ scpi :ACQuire:MDEPth "7" -> query: 5.000000E+05; errors: -224,"Illegal parameter
 scpi :ACQuire:MDEPth "AUTO" -> query: 5.000000E+05; errors: none
 scpi :ACQuire:MDEPth "x" -> query: 5.000000E+05; errors: -224,"Illegal parameter value" x
 scpi :ACQuire:MDEPth default -> query: 5.000000E+05; errors: none
+scpi :ACQuire:MDEPth:AUTO "" -> query: EXT; errors: -224,"Illegal parameter value"
+scpi :ACQuire:MDEPth:AUTO "-1" -> query: EXT; errors: -224,"Illegal parameter value" -1
+scpi :ACQuire:MDEPth:AUTO "1M" -> query: EXT; errors: -224,"Illegal parameter value" 1M
+scpi :ACQuire:MDEPth:AUTO "1e9" -> query: EXT; errors: -224,"Illegal parameter value" 1e9
+scpi :ACQuire:MDEPth:AUTO "AUTO" -> query: EXT; errors: -224,"Illegal parameter value" AUTO
+scpi :ACQuire:MDEPth:AUTO "EXT" -> query: EXT; errors: none
+scpi :ACQuire:MDEPth:AUTO "EXTended" -> query: EXT; errors: none
+scpi :ACQuire:MDEPth:AUTO "SCR" -> query: SCR; errors: none
+scpi :ACQuire:MDEPth:AUTO "SCReen" -> query: SCR; errors: none
+scpi :ACQuire:MDEPth:AUTO "screen" -> query: SCR; errors: none
+scpi :ACQuire:MDEPth:AUTO "x" -> query: EXT; errors: -224,"Illegal parameter value" x
+scpi :ACQuire:MDEPth:AUTO default -> query: EXT; errors: none
 scpi :ACQuire:SEGMents "" -> query: 0; errors: -224,"Illegal parameter value"
 scpi :ACQuire:SEGMents "-1" -> query: 0; errors: -224,"Illegal parameter value" -1
 scpi :ACQuire:SEGMents "0" -> query: 0; errors: none
@@ -1892,6 +1904,15 @@ setup active "3" -> 3
 setup active "4" -> 0; error: line 2: active: 4 out of range (< 4)
 setup active "x" -> 0; error: line 2: active: not an index: x
 setup active default -> 0
+setup auto_depth "" -> Extended; error: "line 2: auto_depth: unknown value: "
+setup auto_depth "-1" -> Extended; error: line 2: auto_depth: unknown value: -1
+setup auto_depth "1e9" -> Extended; error: line 2: auto_depth: unknown value: 1e9
+setup auto_depth "Extended" -> Extended
+setup auto_depth "Full" -> Extended; error: line 2: auto_depth: unknown value: Full
+setup auto_depth "Screen" -> Screen
+setup auto_depth "screen" -> Extended; error: line 2: auto_depth: unknown value: screen
+setup auto_depth "x" -> Extended; error: line 2: auto_depth: unknown value: x
+setup auto_depth default -> Extended
 setup auto_nrej "" -> false; error: "line 2: auto_nrej: not a boolean: "
 setup auto_nrej "-1" -> false; error: line 2: auto_nrej: not a boolean: -1
 setup auto_nrej "0" -> false

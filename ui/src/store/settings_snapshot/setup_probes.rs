@@ -209,6 +209,7 @@ const KEYS: &[(&str, P)] = &[
     ("seg_hw", Bool),
     ("seg_interval", Num(&["10", "10.5", "-0.5"])),
     ("mdepth", Idx(11)),
+    ("auto_depth", Is(&["Extended", "Screen", "screen", "Full"])),
     ("persist", Idx(7)),
     ("intensity", Int(&["10", "100", "9", "101"])),
     ("grid", Is(&["Full", "Light", "None", "full"])),

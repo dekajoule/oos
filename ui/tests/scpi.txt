@@ -100,6 +100,8 @@ scpi $S/scpi-answers.txt :ACQuire:AVERages?
 scpi $S/scpi-answers.txt :ACQuire:CORes?
 scpi $S/scpi-answers.txt :ACQuire:AVERages:HARDware?
 scpi $S/scpi-answers.txt :ACQuire:SEGMents:HARDware?
+scpi $S/scpi-answers.txt :ACQuire:MDEPth:AUTO?
+scpi $S/scpi-answers.txt :ACQuire:MDEPth:AUTO SCReen;:ACQuire:MDEPth:AUTO?;:ACQuire:MDEPth:AUTO EXTended;:ACQuire:MDEPth:AUTO?
 scpi $S/scpi-answers.txt :ACQuire:ULTRa:MAXFrame?
 scpi $S/scpi-answers.txt :ACQuire:SEGMents?
 scpi $S/scpi-answers.txt :ACQuire:SEGMents:INTerval?

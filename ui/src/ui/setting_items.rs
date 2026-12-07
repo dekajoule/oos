@@ -8,7 +8,7 @@ use super::*;
 use crate::settings::Setting;
 
 /// The items the table answers for, by setup key.
-const ITEMS: [(Item, &str); 92] = [
+const ITEMS: [(Item, &str); 93] = [
     (Item::Persist, "persist"),
     (Item::Intensity, "intensity"),
     (Item::GridStyle, "grid"),
@@ -44,6 +44,7 @@ const ITEMS: [(Item, &str); 92] = [
     (Item::AcqAvg, "avg_count"),
     (Item::AcqAvgHw, "avg_hw"),
     (Item::AcqSegHw, "seg_hw"),
+    (Item::AcqAutoDepth, "auto_depth"),
     (Item::FftWin, "fft_win"),
     (Item::FftUnit, "fft_unit"),
     (Item::FftCenter, "fft_center"),
@@ -330,7 +331,7 @@ mod tests {
     /// The item is in the Display menu, in its Windows page (with the Split density, so the lower pane shows), in the
     /// Horizontal menu, in the Measure settings, in the DVM menu, in the Mask menu, in the LA menu, in the Bus menu, in
     /// a menu of an analyser page, in the Acquire menu (in Average mode with segments, so their rows show; HW average
-    /// shows only with a hardware source, which the demo is not), in a Channel menu or its More page, in the Bode menu
+    /// and Auto memory show only with a hardware source, which the demo is not), in a Channel menu or its More page, in the Bode menu
     /// of a generator, in the Math menu of an operator, or in the Trigger menu of a trigger type (with a time range, so
     /// both limits show, and the video trigger on line n, so its line shows).
     fn in_a_menu(it: Item) -> bool {
@@ -338,6 +339,7 @@ mod tests {
         (u.m.acq, u.m.segments, u.m.density) = (AcqMode::Average, 10, Density::Split);
         let channels = (0..NCH).flat_map(|c| [MenuId::Channel(c), MenuId::ChMore(c)]);
         if it == Item::AcqAvgHw
+            || it == Item::AcqAutoDepth
             || [
                 MenuId::Display,
                 MenuId::Windows,

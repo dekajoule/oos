@@ -123,6 +123,8 @@ pub(super) enum Item {
     AcqMode,
     AcqAvg,
     AcqDepth,
+    /// the record of Auto memory depth on the hardware (`Model::auto_depth`)
+    AcqAutoDepth,
     AcqSeg,
     /// software matching of the ADC cores' offsets (`board::dho::cores`)
     AcqCores,

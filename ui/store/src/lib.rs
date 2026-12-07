@@ -197,6 +197,7 @@ fn acquire_window_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
     crate::settings::write(&crate::settings::acquisition::SEG_HW, m, 0, kv);
     kv("seg_interval", m.seg_ivl.to_string());
     kv("mdepth", m.mdepth.to_string());
+    crate::settings::write(&crate::settings::acquisition::AUTO_DEPTH, m, 0, kv);
     crate::settings::write(&crate::settings::display::VIEW, m, 0, kv);
     kv("windows", name(m.win_layout));
     crate::settings::write(&crate::settings::display::DENSITY, m, 0, kv);

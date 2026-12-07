@@ -72,6 +72,7 @@ impl Default for Model {
             seg_hw: false,
             seg_ivl: 0.0,
             mdepth: 0,
+            auto_depth: AutoDepth::Extended,
             persist: 0,
             intensity: 60,
             grid: Grid::Full,

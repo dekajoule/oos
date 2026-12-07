@@ -77,7 +77,7 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 | `:TIMebase[:MAIN]:SCALe[?]` | Seconds/div; nearest supported timebase. As the knob, the delay moves so the expand point of `:TIMebase:HREFerence:MODE` keeps its place, and the zoom stays inside the new time base. |
 | `:TIMebase[:MAIN]:OFFSet[?]` | Horizontal delay in seconds; `POSition` is an alias. |
 | `:ACQuire:SRATe?` | ADC/model sample rate, not a loaded reference's native rate. |
-| `:ACQuire:MDEPth[?]` | Set `AUTO` or a supported menu depth, e.g. `1000000`, `1M`. Query returns the numeric configured/effective acquisition depth. In Average a depth above 1 M is taken as 1 M (the average folds samples, and deeper records come as min/max pairs); the stock firmware limits it to 10 M with one channel and 1 M with two or four (measured on a DHO804, stock 00.01.05). |
+| `:ACQuire:MDEPth[?]` | Set `AUTO` or a supported menu depth, e.g. `1000000`, `1M`. Query returns the numeric configured/effective acquisition depth: the depth of the latest record, so with Auto and `:ACQuire:MDEPth:AUTO SCReen` the shorter Screen record once it arrives (before the first record, the model's estimate). In Average a depth above 1 M is taken as 1 M (the average folds samples, and deeper records come as min/max pairs); the stock firmware limits it to 10 M with one channel and 1 M with two or four (measured on a DHO804, stock 00.01.05). |
 | `:TRIGger:MODE[?]` | Actual trigger type. Same OOS handler as `:TRIGger:TYPe[?]`. As in the menu, a type chosen again gets back the values it was left with, and the source stays. |
 | `:TRIGger:STATus?` | `STOP|TD|AUTO|WAIT`. A completed Single reports STOP. |
 | `:TRIGger:EDGE:SOURce[?]` | `CHANn|Rn`; available LA inputs can use `D0` through `D15`. As in the menu, a channel chosen again gets back the level it was left with. |
@@ -174,7 +174,7 @@ The settings of the Acquire menu, their `:ACQuire` commands and their keys in a 
 in `ui/model/src/settings/acquisition.rs`; this table is written from there
 (`OOS_BLESS=1 cargo test --locked -q settings::tests` in `ui/model/`), and a test fails when the two differ. A value
 a command does not take is refused with `-224`. The memory depth
-(`:ACQuire:MDEPth`, above) and the segment count (`:ACQuire:ULTRa:MAXFrame`, below) are written by hand.
+(`:ACQuire:MDEPth`, above; its record with Auto is `:ACQuire:MDEPth:AUTO`, below) and the segment count (`:ACQuire:ULTRa:MAXFrame`, below) are written by hand.
 
 <!-- settings:acquisition:begin -->
 | Command | Takes | Setup key | Acquire menu | What it does |
@@ -184,6 +184,7 @@ a command does not take is refused with `-224`. The memory depth
 | `:ACQuire:AVERages[?]` | a whole number from 2, set to the step at or below it: 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 | `avg_count` | Averages | How many records the Average mode averages. A Clear, a new time base, delay, zoom, vertical scale, offset or channel, or another mode (also one chosen in STOP) starts the average over, as a plain mean of the records up to this count; a new trigger level does not. The measurements and `:WAVeform:DATA?` read the average of the records' samples, which a new memory depth also starts over. After the count only the records the screen takes one by one feed it, so after a change of the signal the measurements settle in about the count divided by the screen's frame rate (estimated: tens of seconds at 1024), later than the picture. |
 | `:ACQuire:AVERages:HARDware[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `avg_hw` | HW average | Average mode: the FPGA averages where the board can, else the software does; experimental, not verified on the unit (docs/fork/upstream-audit.md). The menu offers it in Average mode with a hardware source. |
 | `:ACQuire:SEGMents:HARDware[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `seg_hw` | HW segments | Segments recorded by the FPGA instead of the software history; experimental, not verified on the unit (docs/fork/upstream-audit.md). The menu offers it while segments are on. |
+| `:ACQuire:MDEPth:AUTO[?]` | `EXTended`, `SCReen` | `auto_depth` | Auto memory | The record of Auto memory depth on the hardware (docs/adr/code/0103). Extended (the default): the record the time base gives, up to 100 k points, more with a trigger delay. Screen: the screen and an eighth at the sample rate Extended takes, where that is shorter and the dividers allow it, so more records a second at slow time bases; not with the LA on, nor in roll and scan. A fixed depth keeps the setting. The menu offers it with a hardware source while Memory is Auto. Not yet verified on the unit. |
 <!-- settings:acquisition:end -->
 
 ## Waveform transfer
