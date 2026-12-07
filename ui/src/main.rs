@@ -142,6 +142,9 @@ fn main() {
         Some(_) => args.iter().filter(|a| !matches!(a.as_str(), "--hw" | "--fpga-live" | "--afe")).cloned().collect(),
         None => args,
     };
+    // the boot card's lines of the kernel log, read once on a helper thread (System info, :SYSTem:CARD?); started
+    // before the frame loop takes the A72, so it and its `dmesg` may run on any core
+    bootcard::start();
     // on the unit the frame loop and the acquisition thread (started with the source) keep the two A72 for themselves
     #[cfg(target_os = "linux")]
     if args.iter().any(|a| a == "--hw") {

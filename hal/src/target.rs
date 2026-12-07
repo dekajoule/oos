@@ -122,6 +122,18 @@ pub const FAMILIES: &[Target] = &[crate::dho::target::DHO];
 #[cfg(oos_board = "dho")]
 pub const DEPTHS: &[(&str, u64)] = &crate::dho::target::DEPTHS;
 
+/// Whether a resolved sysfs path lies on the device of the card controller `controller` (`Target::card_controller`):
+/// one of its components is `fe320000` or `fe320000.<driver>` (`fe320000.mmc`), not `fe320000-other`. The update's
+/// check of the card (`update/card/identity.rs`) and the boot card's bus timing (oos-system's `bootcard`) ask it.
+pub fn on_card_controller(path: &std::path::Path, controller: &str) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .strip_prefix(controller)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
