@@ -118,7 +118,7 @@ impl Shots {
         }
         if st.waiting.len() >= SHOT_WAITING {
             drop(st);
-            return crate::net::busy_answer(s);
+            return crate::net::busy_answer(s, "8 requests wait for a picture");
         }
         if !st.thread {
             let (me, running) = (self.clone(), crate::shutdown::running("web-png"));
@@ -166,7 +166,7 @@ impl Shots {
                 if ok {
                     answer_shot(&c, have.as_deref(), png.clone(), &tag);
                 } else {
-                    crate::net::busy_answer(&c);
+                    crate::net::busy_answer(&c, "no picture in the format asked for");
                 }
             }
             st = self.lock();
@@ -337,10 +337,10 @@ fn answer_shot(s: &TcpStream, have: Option<&str>, png: Arc<[u8]>, tag: &str) {
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nConnection: close\r\n\r\n", ctype, png.len(), etag);
     // a link of its own in the reply budget, as every connection of the web remote
     let Ok(reply) = oos_system::replies::shared().link().reserve(head.len() + png.len()) else {
-        return crate::net::busy_answer(s);
+        return crate::net::busy_answer(s, "no room in the reply budget now");
     };
     if !crate::net::send_in_background(s, head, png, reply) {
-        crate::net::busy_answer(s);
+        crate::net::busy_answer(s, "both sender threads busy");
     }
 }
 

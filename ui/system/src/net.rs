@@ -279,11 +279,9 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
                     crate::replies::Refused::TooLarge => ("409 Conflict", TOO_LARGE),
                     crate::replies::Refused::Busy => ("503 Service Unavailable", "busy, try again"),
                 };
-                eprintln!(
-                    "oos-ui: web remote: a reply of {} bytes is over the reply budget, {status}",
-                    body.as_ref().len()
-                );
+                let why = format!("a reply of {} bytes is over the reply budget", body.as_ref().len());
                 drop(body);
+                log_refusal(status, peer_of(&c), &why);
                 plain_answer(&c, status, msg);
             }
         }
@@ -301,8 +299,88 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
 pub const TOO_LARGE: &str = "reply too large for the web remote: use Storage on the scope";
 
 /// 503 on a connection nothing was written to yet: under 200 bytes, which its empty send buffer takes at once.
-pub fn busy_answer(s: &TcpStream) {
+/// `why` goes to the log (`log_refusal`).
+pub fn busy_answer(s: &TcpStream, why: &str) {
+    log_refusal("503 Service Unavailable", peer_of(s), why);
     plain_answer(s, "503 Service Unavailable", "busy, try again");
+}
+
+/// The address of the client of `s`, an IPv4 address in IPv6 form as IPv4; None when the connection is gone.
+pub fn peer_of(s: &TcpStream) -> Option<std::net::IpAddr> {
+    s.peer_addr().ok().map(|a| a.ip().to_canonical())
+}
+
+/// The log lines of the web remote's refusals (403, 409, 413, 431, 503), for the whole process: the web server, the
+/// live pictures and the sender threads. Each status writes at most one line a second; the refusals left out meanwhile
+/// are counted, and their number is written with the next line of that status, or on its own once a second has passed
+/// without one (`flush`, which the web server calls on every pass).
+#[derive(Debug, Default)]
+pub struct RefusalLog {
+    /// per status code: when its last line was written, and how many were left out since
+    kinds: Vec<(u16, Instant, usize)>,
+}
+
+/// One line a second per status.
+const REFUSAL_EVERY: Duration = Duration::from_secs(1);
+
+impl RefusalLog {
+    pub const fn new() -> RefusalLog {
+        RefusalLog { kinds: Vec::new() }
+    }
+
+    /// A refusal at `now`: the line to write, or None when one of its status was written less than a second ago.
+    pub fn note(&mut self, status: &str, peer: Option<std::net::IpAddr>, why: &str, now: Instant) -> Option<String> {
+        let code = status.split(' ').next().and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
+        let peer = peer.map_or("a client gone".to_string(), |p| p.to_string());
+        let line = |more: usize| {
+            let more =
+                if more > 0 { format!(" ({more} more {code} left out since the last line)") } else { String::new() };
+            format!("oos-ui: web remote: {code} to {peer}: {why}{more}")
+        };
+        match self.kinds.iter_mut().find(|k| k.0 == code) {
+            Some(k) if now.duration_since(k.1) < REFUSAL_EVERY => {
+                k.2 += 1;
+                None
+            }
+            Some(k) => {
+                let more = std::mem::take(&mut k.2);
+                k.1 = now;
+                Some(line(more))
+            }
+            None => {
+                self.kinds.push((code, now, 0));
+                Some(line(0))
+            }
+        }
+    }
+
+    /// The lines for the refusals left out whose status has written nothing for a second, at `now`.
+    pub fn flush(&mut self, now: Instant) -> Vec<String> {
+        let mut lines = Vec::new();
+        for k in self.kinds.iter_mut().filter(|k| k.2 > 0 && now.duration_since(k.1) >= REFUSAL_EVERY) {
+            lines.push(format!("oos-ui: web remote: {} more {} left out since the last line", k.2, k.0));
+            (k.1, k.2) = (now, 0);
+        }
+        lines
+    }
+}
+
+static REFUSALS: std::sync::Mutex<RefusalLog> = std::sync::Mutex::new(RefusalLog::new());
+
+/// Logs a refusal of the web remote through the process's `RefusalLog`.
+pub fn log_refusal(status: &str, peer: Option<std::net::IpAddr>, why: &str) {
+    let line = REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).note(status, peer, why, Instant::now());
+    if let Some(line) = line {
+        eprintln!("{line}");
+    }
+}
+
+/// Writes the counts of the refusals left out whose status has been quiet for a second (the web server, every pass).
+pub fn flush_refusals() {
+    let lines = REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).flush(Instant::now());
+    for line in lines {
+        eprintln!("{line}");
+    }
 }
 
 /// `status` with the text `msg` on a connection nothing was written to yet (a short answer, which its empty send
@@ -527,7 +605,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (s, _) = l.accept().unwrap();
-        busy_answer(&s);
+        busy_answer(&s, "a test");
         drop(s);
         let mut got = String::new();
         c.read_to_string(&mut got).unwrap();
@@ -537,5 +615,31 @@ mod tests {
             assert!(head.lines().any(|l| l == h), "{h} in {head}");
         }
         assert_eq!(body, "busy, try again");
+    }
+
+    /// Break it catches: a refusal of another status within a second of the first left out (the 413 after a 431);
+    /// refusals left out with no later line never counted in the log.
+    #[test]
+    fn every_refusal_status_is_logged_once_a_second_and_the_left_out_are_counted() {
+        let mut log = RefusalLog::new();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let peer = Some(std::net::IpAddr::from([10, 0, 0, 1]));
+        let first = log.note("431 Request Header Fields Too Large", peer, "request head over 16 KiB", at(0));
+        assert_eq!(first.as_deref(), Some("oos-ui: web remote: 431 to 10.0.0.1: request head over 16 KiB"));
+        assert!(log.note("413 Payload Too Large", peer, "body over its limit", at(100)).is_some(), "another status");
+        assert!(log.note("503 Service Unavailable", peer, "8 requests", at(200)).is_some());
+        for ms in 0..29 {
+            assert_eq!(log.note("503 Service Unavailable", peer, "8 requests", at(300 + ms)), None);
+        }
+        assert!(log.flush(at(1100)).is_empty(), "the 503s are not quiet for a second yet");
+        assert_eq!(log.flush(at(1200)), ["oos-ui: web remote: 29 more 503 left out since the last line"]);
+        assert!(log.flush(at(5000)).is_empty(), "counted once");
+        // left out again, then a line of its status: the count goes with it
+        assert!(log.note("503 Service Unavailable", peer, "busy", at(5000)).is_some());
+        assert_eq!(log.note("503 Service Unavailable", peer, "busy", at(5500)), None);
+        let line = log.note("503 Service Unavailable", None, "busy", at(6000)).unwrap();
+        assert_eq!(line, "oos-ui: web remote: 503 to a client gone: busy (1 more 503 left out since the last line)");
+        assert!(log.flush(at(9000)).is_empty());
     }
 }

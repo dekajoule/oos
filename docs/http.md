@@ -45,8 +45,10 @@ the methods of its entries.
   (64 MiB and 64 KiB) is 409 `reply too large for the web remote: use Storage on the scope`.
 - A refusal before the request is read (403, 413, 431, 503) is written at once and not kept; the connection then
   waits up to 2 s for the client to close its side (16 such connections at most), reading away what it still sends,
-  so the close does not reset the connection under the answer. Each refusal is logged (`oos-ui: web remote: 431 to
-  <address>: ...`), at most one line a second with the number left out since.
+  so the close does not reset the connection under the answer. Every refusal is logged (`oos-ui: web remote: 431 to
+  <address>: ...`), also the 503 of the live pictures and of busy sender threads: at most one line a second per
+  status, with the number left out written on the next line of that status, or on a line of its own once the status
+  has been quiet for a second (`net::RefusalLog`).
 
 Limits (constants at the top of `ui/remote/src/http.rs`):
 

@@ -23,7 +23,7 @@ impl Site for Nothing {
     const MAX_WAVEFORM: usize = 1 << 20;
     fn pass(&mut self) {}
     fn picture(&mut self, s: &TcpStream, _: Option<String>, _: bool) {
-        oos_system::net::busy_answer(s);
+        oos_system::net::busy_answer(s, "no picture in these tests");
     }
     fn remote_ok(&self, _: &str) -> bool {
         false

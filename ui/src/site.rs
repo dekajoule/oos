@@ -56,7 +56,7 @@ impl oos_remote::http::Site for Ctx<'_> {
     fn picture(&mut self, s: &TcpStream, have: Option<String>, jpeg: bool) {
         match self.live {
             Some(live) => live.request(s, have, self.cv, jpeg),
-            None => crate::net::busy_answer(s),
+            None => crate::net::busy_answer(s, "no live picture"),
         }
     }
 

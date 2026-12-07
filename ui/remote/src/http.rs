@@ -181,8 +181,6 @@ pub struct Http<U> {
     sending: Vec<(TcpStream, oos_system::net::Outbox, Reservation)>,
     /// the reply budget (`oos_system::replies::shared`; a test gives its own)
     budget: Arc<Budget>,
-    /// the log lines of the refusals
-    refusals: Refusals,
     /// refused connections, answered, until their client closes or `LINGER` is over (`refuse_now`)
     closing: Vec<(TcpStream, Instant)>,
     /// who may install an update or use MCP (empty: this network); checked per request, so a change counts at once
@@ -400,7 +398,6 @@ impl<U: Send + 'static> Http<U> {
             idle: std::time::Duration::from_secs(IDLE_S),
             deadline: std::time::Duration::from_secs(DEADLINE_S),
             budget: oos_system::replies::shared().clone(),
-            refusals: Refusals::default(),
             closing: Vec::new(),
         }
     }
@@ -451,6 +448,7 @@ impl<U: Send + 'static> Http<U> {
     /// Accepts connections, answers complete requests; text commands are returned for the caller to run.
     pub fn poll<S: Site<Upload = U>>(&mut self, site: &mut S) -> Vec<String> {
         let mut cmds = Vec::new();
+        oos_system::net::flush_refusals();
         self.sending.retain_mut(|(s, out, _)| out.flush(s) == oos_system::net::Sent::Later);
         self.closing.retain(|(s, at)| !drain(s) && at.elapsed() < LINGER);
         site.pass();
@@ -581,8 +579,7 @@ impl<U: Send + 'static> Http<U> {
         drain(&s);
         let _ = oos_system::net::write_now(&s, &early_answer(status, msg, head_only));
         let _ = s.shutdown(std::net::Shutdown::Write);
-        let peer = s.peer_addr().map_or(IpAddr::from([0, 0, 0, 0]), |a| a.ip().to_canonical());
-        self.refusals.log(status, peer, why);
+        oos_system::net::log_refusal(status, oos_system::net::peer_of(&s), why);
         if self.closing.len() < MAX_CLOSING {
             self.closing.push((s, Instant::now()));
         }
@@ -681,12 +678,12 @@ impl<U: Send + 'static> Http<U> {
                         (head, if head_only { Vec::new() } else { page })
                     });
                     if !made {
-                        oos_system::net::busy_answer(s);
+                        oos_system::net::busy_answer(s, "both sender threads busy");
                     }
                     self.pending.remove(i);
                     return false;
                 }
-                Err(why) => over_budget(why, &mut self.refusals, peer),
+                Err(why) => over_budget(why, peer),
             },
             "/lxi/identification" => {
                 (OK, "text/xml", lxi_identification(&self.offer, &oos_hal::model::platform().caps.name).into_bytes())
@@ -706,12 +703,12 @@ impl<U: Send + 'static> Http<U> {
                             (answer_head(status, ctype, body.len(), ""), if head_only { Vec::new() } else { body })
                         });
                         if !made {
-                            oos_system::net::busy_answer(s);
+                            oos_system::net::busy_answer(s, "both sender threads busy");
                         }
                         self.pending.remove(i);
                         return false;
                     }
-                    Err(why) => over_budget(why, &mut self.refusals, peer),
+                    Err(why) => over_budget(why, peer),
                 },
                 // the route says the body is why it failed, not the data asked for
                 Some((ctype, Body::Now(body), true)) => ("409 Conflict", ctype, body),
@@ -731,13 +728,13 @@ impl<U: Send + 'static> Http<U> {
             match link.reserve(head.len() + body.len()) {
                 Ok(reply) => {
                     if !oos_system::net::send_in_background(s, head, body, reply) {
-                        oos_system::net::busy_answer(s);
+                        oos_system::net::busy_answer(s, "both sender threads busy");
                     }
                     return true;
                 }
                 // the answer made is dropped here; the refusal goes the way of a small answer
                 Err(why) => {
-                    let (status, ctype, msg) = over_budget(why, &mut self.refusals, peer);
+                    let (status, ctype, msg) = over_budget(why, peer);
                     let mut bytes = answer_head(status, ctype, msg.len(), "").into_bytes();
                     bytes.extend_from_slice(if head_only { &[][..] } else { &msg[..] });
                     let p = self.pending.remove(i);
@@ -765,7 +762,7 @@ impl<U: Send + 'static> Http<U> {
     ) {
         let Pending { s, req, .. } = &mut self.pending[i];
         if self.wave.is_some() {
-            oos_system::net::busy_answer(s);
+            oos_system::net::busy_answer(s, "a waveform upload is being parsed");
             self.pending.remove(i);
         } else {
             // the request goes to the parser whole, its body is not copied out
@@ -980,14 +977,14 @@ fn admit(pending: usize, same_peer: usize) -> Result<(), &'static str> {
 
 /// The answer to `peer`'s reply the budget refused, and its log line: 409 when it is larger than a client may hold at
 /// all (asking again does not help), else 503.
-fn over_budget(why: Refused, refusals: &mut Refusals, peer: IpAddr) -> (&'static str, &'static str, Vec<u8>) {
+fn over_budget(why: Refused, peer: IpAddr) -> (&'static str, &'static str, Vec<u8>) {
     let (status, msg, log) = match why {
         Refused::TooLarge => {
             ("409 Conflict", oos_system::net::TOO_LARGE, "reply over the per-link limit of the reply budget")
         }
         Refused::Busy => ("503 Service Unavailable", "busy, try again", "no room in the reply budget now"),
     };
-    refusals.log(status, peer, log);
+    oos_system::net::log_refusal(status, Some(peer), log);
     (status, "text/plain", msg.as_bytes().to_vec())
 }
 
@@ -1005,27 +1002,4 @@ fn drain(s: &TcpStream) -> bool {
         }
     }
     false
-}
-
-/// The log lines of the refusals (431, 413, 403 before the body, 503): at most one a second, with the number left
-/// out since, so a flood does not fill the log.
-#[derive(Default)]
-struct Refusals {
-    last: Option<Instant>,
-    quiet: usize,
-}
-
-impl Refusals {
-    fn log(&mut self, status: &str, peer: IpAddr, why: &str) {
-        let now = Instant::now();
-        if self.last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
-            self.quiet += 1;
-            return;
-        }
-        let more =
-            if self.quiet > 0 { format!(" ({} more refused since the last line)", self.quiet) } else { String::new() };
-        let code = status.split(' ').next().unwrap_or(status);
-        eprintln!("oos-ui: web remote: {code} to {peer}: {why}{more}");
-        (self.last, self.quiet) = (Some(now), 0);
-    }
 }
