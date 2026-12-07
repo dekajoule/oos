@@ -23,6 +23,7 @@ pub mod netacl;
 pub mod placement;
 pub mod rdnss;
 pub mod remote;
+pub mod shutdown;
 pub mod sntp;
 pub mod ssh;
 pub mod sysconf;

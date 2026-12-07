@@ -715,9 +715,11 @@ impl MeasWorker {
     fn start() -> Option<MeasWorker> {
         let (tx, jobs) = std::sync::mpsc::channel::<MeasJob>();
         let (done, rx) = std::sync::mpsc::channel::<MeasDone>();
+        let running = crate::shutdown::running("measure");
         std::thread::Builder::new()
             .name("measure".into())
             .spawn(move || {
+                let _running = running;
                 crate::placement::to_little_cores();
                 while let Ok((n, work)) = jobs.recv() {
                     let w: Vec<MeasWork> =

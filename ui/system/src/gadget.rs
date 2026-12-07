@@ -85,14 +85,19 @@ impl Serial {
         if self.running.swap(true, SeqCst) {
             return;
         }
-        std::thread::spawn(move || loop {
-            while self.pending.swap(false, SeqCst) {
-                job();
-            }
-            self.running.store(false, SeqCst);
-            // a request between the last look and the store above: run it here, unless a new thread took it
-            if !self.pending.load(SeqCst) || self.running.swap(true, SeqCst) {
-                break;
+        // the end of oos-ui waits for a job in hand until its deadline (`shutdown::close`)
+        let running = crate::shutdown::running("gadget");
+        std::thread::spawn(move || {
+            let _running = running;
+            loop {
+                while self.pending.swap(false, SeqCst) {
+                    job();
+                }
+                self.running.store(false, SeqCst);
+                // a request between the last look and the store above: run it here, unless a new thread took it
+                if !self.pending.load(SeqCst) || self.running.swap(true, SeqCst) {
+                    break;
+                }
             }
         });
     }

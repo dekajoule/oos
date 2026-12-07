@@ -184,7 +184,9 @@ impl Slot {
 /// The generator thread: connects, sends every line it receives (a message with `\n` as several commands).
 fn gen_thread(usb: bool, addr: String, err: Slot, note: Slot) -> mpsc::Sender<String> {
     let (tx, rx) = mpsc::channel::<String>();
+    let running = crate::shutdown::running("bode-generator");
     std::thread::spawn(move || {
+        let _running = running;
         let (mut link, what) = match Link::open(usb, &addr) {
             Ok((l, w, n)) => {
                 note.put(n);

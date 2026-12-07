@@ -29,7 +29,10 @@ impl<J: Send + 'static, R: Send + 'static> Worker<J, R> {
     pub(in crate::ui) fn spawn(name: &str, mut run: impl FnMut(J) -> R + Send + 'static) -> std::io::Result<Self> {
         let (jobs, requests) = mpsc::sync_channel::<J>(1);
         let (finished, results) = mpsc::sync_channel(1);
+        // the end of oos-ui waits for the thread until its deadline (`shutdown::close`)
+        let running = crate::shutdown::running(name);
         let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let _running = running;
             while let Ok(job) = requests.recv() {
                 if finished.send(run(job)).is_err() {
                     break;
@@ -89,13 +92,19 @@ impl<J, R> Worker<J, R> {
         Ok(result)
     }
 
-    /// Close admission and join the thread before the caller can close storage.
-    pub(in crate::ui) fn stop(self) -> Result<(), &'static str> {
+    /// Close admission and join the thread before the caller can close storage. With `until`, only until then: a
+    /// thread that has not ended by then is left running, and the end of oos-ui names it (`shutdown::close`).
+    pub(in crate::ui) fn stop(self, until: Option<std::time::Instant>) -> Result<(), &'static str> {
         drop(self.jobs);
-        match self.thread {
-            Some(thread) => thread.join().map_err(|_| "worker panicked"),
-            None => Ok(()),
+        let Some(thread) = self.thread else { return Ok(()) };
+        while let Some(t) = until.filter(|_| !thread.is_finished()) {
+            let now = std::time::Instant::now();
+            if now >= t {
+                return Err("the writer has not ended within the bound, left running");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2).min(t - now));
         }
+        thread.join().map_err(|_| "worker panicked")
     }
 
     /// Waits up to `timeout` for the result of the job that is out; the bound turns a hang into a failure (the last

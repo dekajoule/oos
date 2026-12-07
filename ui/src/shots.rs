@@ -121,8 +121,12 @@ impl Shots {
             return crate::net::busy_answer(s);
         }
         if !st.thread {
-            let me = self.clone();
-            if std::thread::Builder::new().name("web-png".into()).spawn(move || me.encoder()).is_err() {
+            let (me, running) = (self.clone(), crate::shutdown::running("web-png"));
+            let encoder = move || {
+                let _running = running;
+                me.encoder()
+            };
+            if std::thread::Builder::new().name("web-png".into()).spawn(encoder).is_err() {
                 // no thread: the old way, in the frame loop
                 drop(st);
                 return answer_shot(s, None, crate::gfx::png::png_of(cv).into(), "");

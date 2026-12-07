@@ -318,8 +318,9 @@ impl Ui {
             return eprintln!("oos-ui: held save refused: {}", if self.closing() { "closing" } else { "one is out" });
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let handed = self.close_handed();
+        let (handed, running) = (self.close_handed(), crate::shutdown::running("holdsave"));
         let job = move || {
+            let _running = running;
             std::thread::sleep(std::time::Duration::from_secs_f64(secs.clamp(0.0, 600.0)));
             let _ = tx.send(held_write(&data, secs, &handed));
         };

@@ -446,3 +446,29 @@ seconds first, so the flush of a power action can be held past the bound. Nothin
 `oos-update` and init's shutdown stop oos-ui without this drain (the startup setup is flushed as before). The drain, the
 report and oos-usb's answer are host-tested (`ui/src/ui/drain.rs`, `tools/tests/test_data_close.py`), not yet verified
 on hardware.
+
+### Closing oos-ui
+
+When oos-ui itself ends (the `quit` command, SIGTERM from `oos-update` before a kexec start, from init's shutdown or
+from `oos-ui-loop`'s stop, and the memory exit), its close has one deadline of 2.5 s from its start, below the 3 s of
+SIGTERM that `oos-update` gives oos-ui before SIGKILL (`ui/system/src/shutdown.rs`). The count starts once the loop has
+ended: the loop's last pass after the signal and the setup's text taken for the flush come before it, out of the
+0.5 s left below the 3 s. The startup setup is flushed first, waiting for the setup writer until 1.5 s at most: a write
+not finished by then is left behind as at the drain's bound and writes nothing from its next card access on (`oos-ui:
+startup flush: not finished within the bound, the close goes ahead`). During a power action the drain's bound ends
+that wait sooner, as before. The writer's thread is joined only until the same time, and is let go with its flush,
+so an idle one is not waited for. Then every worker is asked to stop: mDNS sends its goodbyes and ends, the job
+workers and services of the screen (`Worker`, `Service`),
+the measurement thread, the live picture's encoder and the Bode generator find their channels closed, the USB gadget's
+job and the held save of the control FIFO finish what they have in hand, and the GPU helper is killed. They are waited
+for until 2.2 s; one that has not stopped by then is left running, and the log names it (`oos-ui: shutdown in 2.21 s;
+not stopped, left running: startup-store`). A worker owns what it works on, so nothing it may still use is freed under
+it; the process exit ends it. The monitor is closed and the panel's mode restored only once the GPU helper has been
+reaped: while it may still draw into their scan-out buffers, both DRM files stay open and both displays are left as
+they are to the process exit (`oos-ui: shutdown: the displays are left to the process exit, their buffers may still
+be in use`). The last line says how long the close took (`oos-ui: shutdown in 0.08 s`). The acquisition thread and the
+draw pipeline's workers are not asked: the process exit ends them, as before. Power off and Restart do not end oos-ui
+(the MCU cuts the power after [closing the card](#closing-the-card)), so this close does not run for them. Verified
+on the unit (DHO924S, 2026-12-07) on f2fd2444e: `quit` in 0.05 s, and a held setup write and a held save (`holdsave`)
+each named `left running` at 2.21 s; the monitor with the GPU helper was not run. The bounded last join of the setup
+writer came after that run and is host-tested (`ui/system/src/shutdown.rs`, `ui/src/ui/startup_store.rs`).
