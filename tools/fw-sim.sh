@@ -421,6 +421,7 @@ ip link set lo up
 echo "== net.ipv6 = on: IPv6 stays on"
 ip link add eth0 type dummy
 /bin/oos-net6 2> /c/net6.log || fail "on: $(cat /c/net6.log)"
+grep -q 'not taken' /c/net6.log && fail "on: a sysctl refused: $(cat /c/net6.log)"
 ip link set eth0 up
 ip link add d1 type dummy && ip link set d1 up
 for c in default eth0 d1 lo; do [ "$(dis $c)" = 0 ] || fail "on: disable_ipv6 on $c"; done
@@ -434,6 +435,7 @@ echo "== net.ipv6 = off: IPv6 on lo only, on the interfaces there and on those t
 ip link add d2 type dummy
 /bin/oos-net6 off 2> /c/net6.log || fail "off: $(cat /c/net6.log)"
 grep -q 'off: IPv6 on lo only' /c/net6.log || fail "off: no log: $(cat /c/net6.log)"
+grep -q 'not taken' /c/net6.log && fail "off: a sysctl refused: $(cat /c/net6.log)"
 ip link set d2 up
 ip link add d3 type dummy && ip link set d3 up
 for c in default eth0 d1 d2 d3; do [ "$(dis $c)" = 1 ] || fail "off: disable_ipv6 on $c = $(dis $c)"; done
@@ -461,8 +463,11 @@ docker run --rm --platform linux/arm64 --cap-add NET_ADMIN --sysctl net.ipv6.con
 	sh /w/test
 '
 
-# the sysctls of the container's own network namespace are written here, so /proc/sys is not mounted read-only
+# the sysctls of the container's own network namespace are written here, so /proc/sys is not mounted read-only, and
+# AppArmor's docker-default profile is off: it denies writes below /proc/sys but kernel/ on hosts that have AppArmor
+# (the Ubuntu runners of CI; Docker Desktop has none), and oos-net6 would only log that each sysctl was not taken
 docker run --rm --platform linux/arm64 --network none --cap-add NET_ADMIN --security-opt systempaths=unconfined \
+	--security-opt apparmor=unconfined \
 	--sysctl net.ipv6.conf.all.disable_ipv6=0 --sysctl net.ipv6.conf.default.disable_ipv6=0 \
 	-v "$w:/w:ro" -v "$root/rootfs/initramfs:/src:ro" "$OOS_ALPINE" sh -euc '
 	cp /w/busybox /bin/busybox
