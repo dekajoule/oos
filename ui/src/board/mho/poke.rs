@@ -80,6 +80,58 @@ pub(super) fn read() -> Vec<(u32, Op)> {
     })
 }
 
+/// ADC registers to write on a unit without another build (mho-dev-82): the file `ADC_FILE`, read and written like
+/// `FILE`, one register per line: `0`, `1` or `both` for the ADC, the register in hex, and the value in hex or nothing
+/// for the snapshot's (`both 0x07`, `1 0x68 0x1000`): a diagnostic, to find which write puts the ADCs' lanes out of
+/// step.
+pub(super) const ADC_FILE: &str = "/oos/mho-adc-poke";
+
+/// The ADC writes of `text` (ADC, register, value or None for the snapshot's), in order; Err names the first line
+/// that is not one.
+pub(super) fn parse_adc(text: &str) -> Result<Vec<(usize, u8, Option<u16>)>, String> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let l = line.split('#').next().unwrap_or("").trim();
+        if l.is_empty() {
+            continue;
+        }
+        let bad = |why: &str| format!("{} line {}: {}: {:?}", ADC_FILE, n + 1, why, line);
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let (adcs, reg, val) = match f[..] {
+            [a, r] => (a, r, None),
+            [a, r, v] => (a, r, Some(v)),
+            _ => return Err(bad("not `adc register [value]`")),
+        };
+        let adcs: &[usize] = match adcs {
+            "0" => &[0],
+            "1" => &[1],
+            "both" => &[0, 1],
+            _ => return Err(bad("the ADC is 0, 1 or both")),
+        };
+        let reg = number(reg).map_err(|e| bad(&e))?;
+        if reg > 0x7f {
+            return Err(bad("an ADC register is 0x00 to 0x7f"));
+        }
+        let val = match val.map(number).transpose().map_err(|e| bad(&e))? {
+            Some(v) if v > 0xffff => return Err(bad("an ADC register holds 16 bits")),
+            v => v.map(|v| v as u16),
+        };
+        out.extend(adcs.iter().map(|&a| (a, reg as u8, val)));
+    }
+    Ok(out)
+}
+
+/// The ADC writes of `ADC_FILE`: none without it; none, and the reason in the log, when a line is wrong.
+pub(super) fn read_adc() -> Vec<(usize, u8, Option<u16>)> {
+    let Ok(t) = std::fs::read_to_string(ADC_FILE) else {
+        return Vec::new();
+    };
+    parse_adc(&t).unwrap_or_else(|e| {
+        eprintln!("oos-ui mho: ADC poke: {}; nothing written", e);
+        Vec::new()
+    })
+}
+
 /// Parts of applying a plan to leave out (`SKIP_FILE`, words separated by blanks: `pre-reset`, `align`, `delays`,
 /// `adc`), to find on a unit which of them puts the ADCs' lanes out of step anew (mho-dev-81): a diagnostic.
 pub(super) const SKIP_FILE: &str = "/oos/mho-apply-skip";
@@ -192,5 +244,15 @@ mod tests {
         assert_eq!(s, Skip { pre_reset: true, align: true, delays: false, adc: true });
         assert_eq!(unknown, vec!["sync".to_string()]);
         assert_eq!(Skip::parse("delays").0, Skip { delays: true, ..Skip::default() });
+    }
+
+    // Break it catches: an ADC write to another ADC or register than the line names, or a line out of range taken.
+    #[test]
+    fn adc_pokes_name_the_adc_the_register_and_the_value() {
+        let p = parse_adc("both 0x07  # sync\n1 0x68 0x1000\n\n0 0x0d\n").unwrap();
+        assert_eq!(p, vec![(0, 0x07, None), (1, 0x07, None), (1, 0x68, Some(0x1000)), (0, 0x0d, None)]);
+        for bad in ["2 0x07", "both 0x80", "0 0x07 0x10000", "0", "0 0x07 1 2", "both x"] {
+            assert!(parse_adc(bad).is_err(), "{}", bad);
+        }
     }
 }

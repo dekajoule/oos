@@ -244,8 +244,21 @@ not draw them. From mho-dev-81 on a file `/oos/mho-apply-skip` leaves parts of a
 pulses of 0x1000 bit 5 before and after the plan's words, `align` the alignment words into both ADCs, `delays` the
 read-out delays into every lane, `adc` the plan's ADC registers (and an ADC pattern that did not change). `--lanes`
 runs the default, all of them together with `no-adc-sync`, and each alone. The poke file is read again at every
-trigger change too, so a word can be tried at a new trigger level without a new setting. Not yet verified on
-hardware.
+trigger change too, so a word can be tried at a new trigger level without a new setting.
+
+**Seen on the unit** (JimmyPedersen's MHO934, mho-dev-81, `--lanes`, one start each, issue #248): with everything left
+out (`skip-all`) and with only the ADC registers left out (`skip-adc`) the lanes stayed the same over all six settings;
+in the default, without the sync pulse alone, and with only the reset pulses, the alignment words or the delays left
+out they changed with every setting. So writing the plan's ADC registers again draws the lanes anew; the sync pulse
+does not. A setting writes every ADC register of the plan that reads back otherwise than the plan holds, and some
+always do (0x07 and from 0x68 on, mho-start's diagnostics), so every setting writes them. In `skip-all` the lanes were
+nearly in step from the start, in `skip-adc` not (one start each).
+
+From mho-dev-82 on, the log names the ADC registers each setting writes, and a file `/oos/mho-adc-on-change` makes a
+setting write an ADC register only when its value differs from the one OOS wrote last (the snapshot's at first). A
+file `/oos/mho-adc-poke` writes ADC registers (`both 0x07`: the snapshot's value into both ADCs) after each setting
+and at each trigger change; `tools/mho-test.py --adcreg` writes the registers above one per trigger change, with
+`/oos/mho-adc-on-change` and pattern 9, and tells after each whether the lanes moved. Not yet verified on hardware.
 
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines

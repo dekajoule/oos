@@ -67,6 +67,11 @@ const ADC_CORE_CAL: &str = "/oos/mho-adc-core-cal";
 /// plan puts both ADCs' mode register to it, so the records hold the ADCs' test pattern; read again with every plan,
 /// and without it the recording's mode comes back (mho-dev-80): a diagnostic, not yet verified on hardware.
 const ADC_PATTERN: &str = "/oos/mho-adc-pattern";
+/// With this file there a plan writes an ADC register only when its value differs from the one OOS wrote last (the
+/// snapshot's at first), not whenever the register reads back otherwise: every setting rewrote the registers that read
+/// back otherwise, and each such setting drew the ADCs' lanes anew (an MHO934, mho-dev-81, `skip-adc`, issue #248).
+/// mho-dev-82; not yet verified on hardware, so not the default (ADR 0010).
+const ADC_ON_CHANGE: &str = "/oos/mho-adc-on-change";
 /// The ADCs' alignment words are measured once at the start, after the data lines, as the stock start does
 /// (`datalines::core_align`), and go to both ADCs after every plan in place of the recording's (verified on an MHO98
 /// and an MHO934, mho-dev-70, issues #491 and #4), unless this file is there.
@@ -560,6 +565,8 @@ fn run(out: &HwShared) {
     let mut keep_1154 = s.fpga.get(&0x1154).copied().unwrap_or(0);
     // the plan's 0x1004, whose bit 14 the trigger sets with its slope
     let mut keep_1004 = None;
+    // the ADC registers as OOS wrote them last (`ADC_ON_CHANGE`), the snapshot's at first
+    let mut adc_shadow = s.adc.clone();
     // the ADC test pattern `ADC_PATTERN` set by the last plan
     let mut pattern: Option<u16> = None;
     // after a setting, the levels of every channel recorded go to the log once (which word holds which channel)
@@ -589,14 +596,25 @@ fn run(out: &HwShared) {
                     match plan_for(st, &w, fast, roll) {
                         Ok((p, k)) => {
                             let skip = poke::Skip::read();
-                            apply(&mut bar, afe.as_mut(), &mut front, &p, (sh.s1000, adc_sync, skip), core, sync);
+                            let on_change = std::path::Path::new(ADC_ON_CHANGE).exists();
+                            let shadow = on_change.then_some(&mut adc_shadow);
+                            apply(
+                                &mut bar,
+                                afe.as_mut(),
+                                &mut front,
+                                &p,
+                                (sh.s1000, adc_sync, skip),
+                                core,
+                                (sync, shadow),
+                            );
                             // the plan wrote the recorded level words (the stock level, 0 V): the screen's again
                             trig_set = None;
                             keep_1154 = p.fpga.iter().find(|w| w.0 == 0x1154).map_or(keep_1154, |w| w.1);
                             keep_1004 = p.fpga.iter().find(|w| w.0 == 0x1004).map(|w| w.1);
                             keep_4020 = p.fpga.iter().find(|w| w.0 == sweep::MODE_4020).map_or(keep_4020, |w| w.1);
                             log_pokes(poke::apply(&mut bar, &poke::read()));
-                            pattern = adc_pattern(&mut bar, &s, pattern, skip.adc);
+                            adc_pokes(&mut bar, &s, &poke::read_adc());
+                            pattern = adc_pattern(&mut bar, &s, pattern, skip.adc || on_change);
                             // the plan wrote the recorded sweep and LA words too (the LA's rate block 0x12a4 = 0x8001 of
                             // the stock recording: words other than the probes' on an MHO98, mho-dev-60, issue #491)
                             (sweep_set, la_was) = (None, None);
@@ -619,6 +637,7 @@ fn run(out: &HwShared) {
                     trigger(&mut bar, &mut tsh, c, w.trig, keep_1004);
                     // read again, so a test can write a word at a trigger change without a new plan
                     log_pokes(poke::apply(&mut bar, &poke::read()));
+                    adc_pokes(&mut bar, &s, &poke::read_adc());
                     trig_set = Some((w.trig, c));
                 }
             }
@@ -770,6 +789,27 @@ fn adc_pattern(bar: &mut Bar1, s: &snapshot::Snapshot, was: Option<u16>, keep: b
     want
 }
 
+/// Writes the ADC registers of `poke::ADC_FILE` (the snapshot's value where a line names none) and logs each with what
+/// reads back.
+fn adc_pokes(bar: &mut Bar1, s: &snapshot::Snapshot, list: &[(usize, u8, Option<u16>)]) {
+    let wait = || std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
+    for &(n, r, v) in list {
+        let Some(v) = v.or_else(|| s.adc[n].get(&r).copied()) else {
+            eprintln!("oos-ui mho: ADC poke {}:{:02x}: not in the snapshot; not written", n, r);
+            continue;
+        };
+        for (off, w) in acq::adc_write(n as u32, r as u32, v).into_iter().flatten() {
+            bar.wr(off, w);
+            wait();
+        }
+        for (off, w) in acq::adc_read(n as u32, r as u32).into_iter().flatten() {
+            bar.wr(off, w);
+            wait();
+        }
+        eprintln!("oos-ui mho: ADC poke {}:{:02x} = {:04x} (reads {:08x})", n, r, v, bar.rd(acq::ADC_SPI_READ));
+    }
+}
+
 /// The words `poke::apply` wrote, to the screen's log.
 fn log_pokes(lines: Vec<String>) {
     for l in lines {
@@ -894,6 +934,9 @@ fn roll_sweep(bar: &mut Bar1, roll: bool, before: &mut Option<[u32; 3]>) {
     }
 }
 
+/// Both ADCs' registers by address.
+type AdcRegs = [BTreeMap<u8, u16>; 2];
+
 /// Sets the board to a plan: the ADCs' registers that read otherwise, the FPGA's words, the front end's words and
 /// select lines (the MHO900's channel n on the bus's chip select 4 - n).
 fn apply(
@@ -903,10 +946,11 @@ fn apply(
     p: &Plan,
     (s1000, adc_sync, skip): (u32, bool, poke::Skip),
     core: Option<[u32; 2]>,
-    sync: Option<[u16; 2]>,
+    (sync, mut shadow): (Option<[u16; 2]>, Option<&mut AdcRegs>),
 ) {
     let wait = || std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
     let adc = if skip.adc { &[][..] } else { &p.adc[..] };
+    let mut written = Vec::new();
     for (n, regs) in adc.iter().enumerate() {
         for (&r, &v) in regs {
             // the searched sync delay, not the recording's (`ADC_SYNC_DELAY`)
@@ -914,6 +958,17 @@ fn apply(
                 Some(w) if r as u32 == datalines::SYNC_DELAY => w[n],
                 _ => v,
             };
+            // `ADC_ON_CHANGE`: only a value other than the one written last
+            if let Some(sh) = shadow.as_deref_mut() {
+                if sh[n].insert(r, v) != Some(v) {
+                    for (off, w) in acq::adc_write(n as u32, r as u32, v).into_iter().flatten() {
+                        bar.wr(off, w);
+                        wait();
+                    }
+                    written.push(format!("{}:{:02x}={:04x}", n, r, v));
+                }
+                continue;
+            }
             let read = |bar: &mut Bar1| {
                 for (off, w) in acq::adc_read(n as u32, r as u32).into_iter().flatten() {
                     bar.wr(off, w);
@@ -927,8 +982,12 @@ fn apply(
                     bar.wr(off, w);
                     wait();
                 }
+                written.push(format!("{}:{:02x}={:04x}", n, r, v));
             }
         }
+    }
+    if !written.is_empty() {
+        eprintln!("oos-ui mho: ADC registers written: {}", written.join(" "));
     }
     // the pre-processing reset of the DHO800/DHO900's horizontal set-up (0x1000 bit 5, horizontal-config.md section
     // 4.1 steps 13-14) before the words and again after them: once the board ran at 4 GSa/s, the trigger and the record
