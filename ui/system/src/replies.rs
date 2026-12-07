@@ -125,18 +125,21 @@ impl Budget {
             return Err(Refused::TooLarge);
         }
         let mut used = self.lock();
-        let mine = link.load(Relaxed);
-        if mine.saturating_add(more) > self.limits.link || used.saturating_add(more) > self.limits.total {
+        // both new counts are made, and checked, before either is changed: with limits near usize::MAX a sum that
+        // overflows is refused, never wrapped
+        let fits = |count: usize, limit: usize| count.checked_add(more).filter(|n| *n <= limit);
+        let (Some(mine), Some(all)) = (fits(link.load(Relaxed), self.limits.link), fits(*used, self.limits.total))
+        else {
             return Err(Refused::Busy);
-        }
+        };
         if let Some(turn) = turn {
             let older = self.waiters().need.first_key_value().filter(|(t, _)| **t < turn.ticket).map(|(_, n)| *n);
-            if older.is_some_and(|need| used.saturating_add(more).saturating_add(need) > self.limits.total) {
+            if older.is_some_and(|need| all.checked_add(need).is_none_or(|n| n > self.limits.total)) {
                 return Err(Refused::Busy);
             }
         }
-        *used += more;
-        link.store(mine + more, Relaxed);
+        *used = all;
+        link.store(mine, Relaxed);
         Ok(())
     }
 
@@ -362,6 +365,26 @@ mod tests {
         drop(a);
         assert!(young.reserve_in_turn(1000, &b).is_ok(), "the waiter that left holds nobody back");
         assert_eq!(budget.used(), 0);
+    }
+
+    /// Break it catches: counts added with a check that saturates and then without one, so with limits near
+    /// usize::MAX a reservation passes and the count wraps (or panics). A sum that would overflow is refused as busy,
+    /// and neither count changes.
+    #[test]
+    fn a_reservation_whose_count_would_overflow_is_refused() {
+        let budget = Budget::new(Limits { total: usize::MAX, link: usize::MAX });
+        let (a, b) = (budget.link(), budget.link());
+        let mut most = a.reserve(usize::MAX - 10).unwrap();
+        assert_eq!(a.reserve(20).err(), Some(Refused::Busy), "the link's count would overflow");
+        assert_eq!(b.reserve(20).err(), Some(Refused::Busy), "the count in all would overflow");
+        assert_eq!(most.resize(usize::MAX - 5), Ok(()));
+        assert_eq!(most.resize(usize::MAX), Ok(()), "up to the limit itself");
+        let turn = b.wait(1);
+        assert_eq!(b.reserve_in_turn(1, &turn).err(), Some(Refused::Busy));
+        assert_eq!((a.used(), b.used(), budget.used()), (usize::MAX, 0, usize::MAX));
+        drop((most, turn));
+        assert_eq!(budget.used(), 0);
+        assert!(b.reserve(20).is_ok());
     }
 
     /// Reservations from many threads at once never take the account over its limit, and all of it comes back.

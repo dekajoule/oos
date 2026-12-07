@@ -409,11 +409,17 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
                 let _ = c.write_all(body.as_ref());
             }
             Err(why) => {
-                let (status, msg) = match why {
-                    crate::replies::Refused::TooLarge => ("409 Conflict", TOO_LARGE),
-                    crate::replies::Refused::Busy => ("503 Service Unavailable", "busy, try again"),
+                let bytes = body.as_ref().len();
+                let (status, msg, why) = match why {
+                    crate::replies::Refused::TooLarge => {
+                        ("409 Conflict", TOO_LARGE, format!("a reply of {bytes} bytes is over the reply budget"))
+                    }
+                    crate::replies::Refused::Busy => (
+                        "503 Service Unavailable",
+                        "busy, try again",
+                        format!("the reply budget is full: no room for a reply of {bytes} bytes now"),
+                    ),
                 };
-                let why = format!("a reply of {} bytes is over the reply budget", body.as_ref().len());
                 drop(body);
                 log_refusal(status, peer_of(&c), &why);
                 plain_answer(&c, status, msg);
