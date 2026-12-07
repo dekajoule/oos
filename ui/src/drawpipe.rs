@@ -466,7 +466,8 @@ struct Acc {
     off: (f64, f64),
     /// when the oldest batch of the frames was fed (`Batch::fed`)
     oldest: Option<Instant>,
-    /// the record of their batch with the earliest target step (`Batch::record`)
+    /// the record of one of their batches, the one a merge publishes (`earliest`, `Batch::record`): of those not
+    /// published when the sets were drawn or folded, the earliest target step
     record: Option<Arc<record::Record>>,
     /// its charge to `Owner::Contribution` while it is a set drawn into (`take_set`) and not merged, folded or left
     /// out yet; None for maps kept for reuse
@@ -519,9 +520,11 @@ impl Acc {
     }
 }
 
-/// Of two batches' records the one with the earlier target step (one without a target counts as later).
+/// Of two batches' records the one a merge publishes: one not published yet before one published already (a batch
+/// split across merges must not hide another's first publication), then the earlier target step (one without a
+/// target counts as later).
 fn earliest(a: Option<Arc<record::Record>>, b: Option<&Arc<record::Record>>) -> Option<Arc<record::Record>> {
-    let key = |r: &record::Record| r.target.unwrap_or(u64::MAX);
+    let key = |r: &record::Record| (r.accounted(), r.target.unwrap_or(u64::MAX));
     match (a, b) {
         (Some(a), Some(b)) if key(b) < key(&a) => Some(b.clone()),
         (a, b) => a.or_else(|| b.cloned()),
@@ -651,8 +654,8 @@ pub struct Pipe {
 
 /// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
 /// pixels the merge added on the caller's thread (none when the maps were swapped in; else the blocks of the maps
-/// of the channels on that hold counts, `add_map`), when the oldest batch of them was fed (`Batch::fed`), and the
-/// earliest step their batches were meant for (`record::Record::target`; one set reports its oldest target until the
+/// of the channels on that hold counts, `add_map`), when the oldest batch of them was fed (`Batch::fed`), and the step
+/// the batch it publishes was meant for (`record::Record::target`, `earliest`; one set publishes one batch until the
 /// barrier commits each batch against its own, draw-pipeline plan, step 3b).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Merged {

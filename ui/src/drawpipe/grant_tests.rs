@@ -336,7 +336,8 @@ fn timed_pipe() -> (Pipe, &'static Counters, &'static Steps) {
 
 // Break it catches (draw-pipeline plan, step 3b, `late_batch_keeps_target`, its first part): a target that ignores the
 // board's source time, the workers' backlog or the records reserved before it; a target renumbered by later steps or
-// reads; a merge after its target not counted late, or counted with the wrong slip, or a merge in time counted.
+// reads; a merge after its target not counted late, or counted with the wrong slip, or a merge in time counted; a late
+// read not named.
 #[test]
 fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     let (pipe, c, steps) = timed_pipe();
@@ -347,7 +348,7 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
         Pipe::admit(&pipe, ask).expect("admitted").1
     };
     // 50 records at 10 us: 0.5 ms before the merge, the next start 1 ms away
-    let a = admit(50, 0, false);
+    let mut a = admit(50, 0, false);
     assert_eq!((a.steps(), ledger.reserved()), ((10, Some(11)), 50));
     // a record of 1.5 ms on top: past the start of step 11 (that admission dropped at once: one cancellation)
     assert_eq!(admit(50, 1_500_000, false).steps(), (10, Some(12)));
@@ -360,7 +361,8 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     steps.publish(Snapshot { step: 12, next_ns: 168 * MS, period_ns: 33_333_333 });
     assert_eq!((a.steps(), b.steps()), ((10, Some(11)), (10, Some(12))));
     drop(fed);
-    // a fed with its reservation and drawn; merged in step 13: two steps late
+    // a read (late), fed with its reservation and drawn; merged in step 13: two steps late, the read named
+    crate::board::pipe::Reserved::read(&mut a);
     // records without samples, one a second apart: drawn as sparse records, nothing in the picture
     let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
     c.acquire(10);
@@ -373,13 +375,14 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     let mut ph = crate::wave::Phosphor::new(970, 448);
     let got = pipe.merge(&mut ph, None, &mut crate::wave::Renew::Keep, &mut [0; 4], &mut (0.0, 0.0));
     assert_eq!((got.frames, got.target, ledger.lateness()), (10, Some(11), (1, 2)));
+    assert_eq!(ledger.late_by(), [1, 0, 0, 0, 0]);
     // b cut before its read: cancelled, its records no longer reserved
     drop(b);
     assert_eq!((ledger.reserved(), ledger.admissions().1), (0, 2));
     // a merge in its step, or without a target, is not late
     ledger.presented(Some(&Record::new((99, 12, 0), Some(13), [0; 5], steps)), 13);
     ledger.presented(None, 13);
-    assert_eq!(ledger.lateness(), (1, 2));
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 2), [1, 0, 0, 0, 0]));
 }
 
 // Break it catches (draw-pipeline plan, step 3b, proposed readings): deadlines not worked back from the target (the
@@ -431,21 +434,106 @@ fn a_batch_is_accounted_at_its_first_publication_only() {
     let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
     let at = Snapshot { step: 10, next_ns: 101 * MS, period_ns: 30 * MS };
     let ledger = Ledger::new();
-    // late: published in step 12 and again in 13, counted once with the first slip, under the first stage late
+    // late: its source and intake in time, its drawing late; published in step 12 and again in 13, counted once with
+    // the first slip, under the first stage late
     let late = Record::new((1, 10, 0), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    steps.set_now(98 * MS);
+    late.done(Stage::Source);
+    late.done(Stage::Intake);
     steps.set_now(103 * MS);
     late.done(Stage::Draw);
     ledger.presented(Some(&late), 12);
-    steps.set_now(104 * MS);
-    late.done(Stage::Source);
     ledger.presented(Some(&late), 13);
     assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 1), [0, 0, 1, 0, 0]));
     assert_eq!((late.first_late(), late.published(14)), (Some(Stage::Draw), None), "the first publication's stage");
+    // published while its drawing is not due yet (the merge named), its drawing late after: the first stays
+    let early = Record::new((3, 10, 0), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    steps.set_now(98 * MS);
+    early.done(Stage::Source);
+    early.done(Stage::Intake);
+    assert_eq!(early.published(12), Some((1, Stage::Merge)));
+    steps.set_now(103 * MS);
+    early.done(Stage::Draw);
+    assert_eq!((early.published(13), early.first_late()), (None, Some(Stage::Merge)));
     // on time: published in its step, then again after it, never counted late
     let on_time = Record::new((2, 10, 0), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
     ledger.presented(Some(&on_time), 11);
     ledger.presented(Some(&on_time), 12);
     assert_eq!((ledger.lateness(), on_time.first_late()), ((1, 1), None));
+}
+
+/// Admits `cap` records on `pipe` now, and reads (source) and feeds (intake) them at once: their record and batch.
+fn admit_and_feed(pipe: &Pipe, c: &Counters, cap: u32) -> (Arc<Record>, Arc<Batch>) {
+    let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
+    let (_, r) = Pipe::admit(pipe, crate::board::pipe::Ask { source, ..ask(cap, 3, false) }).expect("admitted");
+    let rec = r.record().cloned().expect("a record");
+    let mut board = crate::board::pipe::Reservation::new(Box::new(r));
+    board.read();
+    let r = board.into_any().and_then(|r| r.downcast::<ledger::Reservation>().ok()).map(|r| *r);
+    let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
+    let n = cap as usize;
+    c.acquire(n as u64);
+    let fed = pipe.feed_reserved(Box::new(Raw(n)), (1, 0, n, 0, 0), None, decode, None, r).expect("funded");
+    (rec, fed)
+}
+
+/// The frame loop's merge into a picture of its own.
+fn merge_once(pipe: &Pipe) -> Merged {
+    let mut ph = crate::wave::Phosphor::new(970, 448);
+    pipe.merge(&mut ph, None, &mut crate::wave::Renew::Keep, &mut [0; 4], &mut (0.0, 0.0))
+}
+
+// Break it catches: a batch half drawn and handed on while a drawer still holds its last share, merged after its
+// target, blamed on the merge because nobody has stamped its drawing yet (the first publication is final: the later
+// stamp cannot correct it).
+#[test]
+fn a_batch_handed_on_before_its_last_share_is_drawn_is_late_under_the_drawing() {
+    let (pipe, c, steps) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let (rec, fed) = admit_and_feed(&pipe, c, 10);
+    assert_eq!((rec.target, rec.deadline[2]), (Some(11), 101 * MS), "the draw due at step 11's start");
+    // five drawn and handed on, the other five claimed by a drawer that is still at them
+    let mut helper = Helper::default();
+    for _ in 0..5 {
+        assert!(pipe.help(&mut helper));
+    }
+    pipe.help_done(&mut helper);
+    let share = fed.claim(5).expect("the last five");
+    steps.set_now(168 * MS);
+    steps.publish(Snapshot { step: 12, next_ns: 201 * MS, period_ns: 33_333_333 });
+    assert_eq!(merge_once(&pipe).frames, 5);
+    assert_eq!((rec.completed(Stage::Draw), rec.first_late()), (None, Some(Stage::Draw)));
+    drop(share);
+    assert_eq!((rec.completed(Stage::Draw), rec.first_late()), (Some(168 * MS), Some(Stage::Draw)));
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 1), [0, 0, 1, 0, 0]));
+}
+
+// Break it catches: a set holding the rest of a batch published by an earlier merge keeping that batch's record, so
+// the first publication of another batch drawn into the same set is never accounted.
+#[test]
+fn a_batch_merged_in_two_parts_does_not_hide_another_batchs_first_publication() {
+    let (pipe, c, steps) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let (a, fed_a) = admit_and_feed(&pipe, c, 10);
+    // a's first five merged in step 12: a published, one step late
+    let mut helper = Helper::default();
+    for _ in 0..5 {
+        assert!(pipe.help(&mut helper));
+    }
+    pipe.help_done(&mut helper);
+    steps.set_now(168 * MS);
+    steps.publish(Snapshot { step: 12, next_ns: 201 * MS, period_ns: 33_333_333 });
+    assert_eq!((merge_once(&pipe).frames, a.first_late()), (5, Some(Stage::Draw)));
+    // b admitted in step 12 for step 13, drawn into one set with the rest of a, merged in step 16
+    let (b, fed_b) = admit_and_feed(&pipe, c, 10);
+    assert_eq!(b.target, Some(13));
+    while pipe.help(&mut helper) {}
+    drop((fed_a, fed_b));
+    steps.set_now(300 * MS);
+    steps.publish(Snapshot { step: 16, next_ns: 301 * MS, period_ns: 33_333_333 });
+    let got = merge_once(&pipe);
+    assert_eq!((got.frames, got.target, b.first_late()), (15, Some(13), Some(Stage::Merge)));
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((2, 4), [0, 0, 1, 1, 0]), "a once, b three steps late");
 }
 
 // Break it catches: the first batch of a run (its first record number 0) or a settings stamp of 0 reported as 1, a
