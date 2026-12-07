@@ -648,3 +648,28 @@ fn two_read_off_the_trigger_point_give_their_reservation_back_unfed() {
     let ledger = &r.workers.ledger;
     assert_eq!((ledger.reserved(), ledger.admissions(), ledger.charged(Owner::Samples)), (0, (0, 0), 0));
 }
+
+// Break it catches (draw-pipeline plan, step 3c: the queue route is gone): a short batch the workers take (two frames
+// of 1 M points) armed without their funded admission, so that its read can find no buffer to swap in and its records
+// would go to the screen's queue or be left out; or armed with fewer frames than planned (a short batch keeps its
+// count, `plan::admitted`, as the workers' ceiling never grants it less: `ledger::ceiling`).
+#[test]
+fn a_short_batch_the_workers_take_is_funded_and_keeps_its_count() {
+    let one_m = crate::model::mdepths().iter().position(|d| d.1 == 1_000_000).unwrap();
+    let mut r = Run::with_model(5, 1_000_000_000, |m| m.mdepth = one_m);
+    plan::force_prearm(Some(false));
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    for _ in 0..3 {
+        r.u.borrow_mut().trace.clear();
+        r.l.pass();
+        assert_eq!(arms(&r.u).0, vec![2], "armed as planned");
+    }
+    let caps = r.workers.caps.lock().unwrap().clone();
+    assert_eq!(caps, vec![2; 3], "each fresh arm admitted");
+    assert_eq!((plan::admitted(2, 1), plan::admitted(4, 0)), (2, 4), "a short batch keeps its count");
+    let records = r.workers.records.lock().unwrap().clone();
+    assert!(records.len() == 3 && records.iter().all(|r| r.members() == Some((0..2, 2))), "funded, sealed");
+    let ledger = &r.workers.ledger;
+    assert_eq!((ledger.reserved(), ledger.charged(Owner::Samples)), (0, 0), "every admission back");
+}

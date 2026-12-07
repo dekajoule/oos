@@ -578,14 +578,15 @@ filled leave `Ledger::reserved` at once, with no exclusion; the members stay res
 An empty delivery seals two empty sets. The post-read `avail - 1` NoBuffer debit is gone: the workers take a batch with
 its buffer only when the board has another to read the next one into (`BatchRun::swap_buffer`). A batch funded before
 its read always has one, its readers' place; one without (a short plan of up to four records, which is not admitted, or
-workers without a ledger) takes the queue route instead, every record kept or filtered once. Changed: such a batch's
-records reach the screen instead of being left out under NoBuffer. Proof: host tests
+workers without a ledger) takes the queue route instead, every record kept or filtered once (3c PR 1 removes that
+route: a short plan is funded, and the share of one without a buffer is left out under NoBuffer, below). Changed: such
+a batch's records reach the screen instead of being left out under NoBuffer. Proof: host tests
 `ui/src/board/dho/hw/grant_tests.rs::ten_armed_and_one_read_seal_one_and_give_nine_places_back` (`whole_path_fits`, ten
 armed and one read on the simulated unit: armed with ten, one read, sealed with one member of ten places, nothing left
 out, nothing reserved, no cancellation; `a_successor_armed_ahead_sees_the_places_the_seal_gave_back`: with arming ahead,
 the successor is asked with the one member reserved, not the ten places), `ui/src/drawpipe/grant_tests.rs` (the seal
-gives the nine places back at once and once; an empty delivery) and
-`ui/src/board/dho/hw/recovery_tests.rs::a_batch_without_a_buffer_to_swap_takes_the_queue_route`. The record grows to 160
+gives the nine places back at once and once; an empty delivery) and the queue route's test in
+`ui/src/board/dho/hw/recovery_tests.rs`, which 3c PR 1 replaces. The record grows to 160
 bytes with the seal (granted and delivered, eight bytes). Not verified on hardware.
 
 **3b-2, landed: a new view's first grant.** The board also gives the bytes of one record as read (`Ask::bytes`,
@@ -695,6 +696,54 @@ Left for 3b-2, in this order, one pull request each:
 2. Progress under full pools (`full_pools_make_progress`).
 
 The output's service in the target and the `Output` stage stamp follow with the barrier (3c).
+
+### Step 3c: whole-batch hold and clear
+
+**3c PR 1: the barrier.** A drawer draws the frames it claims of a batch into a set of its own and stages that set
+under the batch when it is done with the batch (`stage`), folded on its core into what the other drawers staged of it.
+The batch's last holder lets it go only after that (each worker stages before it drops the batch; the helper holds its
+batch until it stages, `Helper::batch`), so the batch's end (`Batch`'s `Drop`) is the barrier: its buffer goes back,
+its drawing is stamped complete, and its staged maps are folded into the set for the screen (`publish`). The screen's
+merge takes that set once a step and nothing else: a batch some of whose frames are still drawn is not in it and
+comes whole with a later step, the picture held meanwhile (ADR 0088 decisions 3 and 4). There are no parked sets any
+more, and no fallback that merged a drawer's set without the rest of its batch. A set carries the records of all its
+batches; the merge accounts each against its own target (`Ledger::presented`), which replaces the oldest target of a
+merged set. A mapping change still rejects old contributions once at the merge (an obsolete view), and the presenter's
+clear and the held record's redraw (`Ui::redraw_held`) are as before.
+
+The maintainer's decisions for 3c apply as follows. STOP: the first stopped step commits the whole batches of the view
+it stopped at that the screen has not merged (`Pipe::commit_stopped`): used, their statistics folded, each batch
+accounted, not drawn, since the stopped picture is the newest record's; a batch not whole by then is left out by a
+later stopped step. A due batch waiting for output capacity: while every scan-out buffer the outputs declared is in use
+(`ledger::output_full`), the merge leaves the whole batches in the mailbox and the picture holds, the step counted
+(`Ledger::wait_for_output`, the sub-reason); a batch merged after its target then counts late under the merge. The
+queue route is gone for a batch the workers take: every batch of more than one frame they take is admitted and funded
+before its read (`plan::admitting`; a short batch keeps its planned count), so its buffer is there to swap in; one read
+without (workers without a ledger) leaves their share out once under `NoBuffer`, and its newest goes to the screen.
+Batches the workers do not take (no fast path, one frame, the hardware average) still go to the screen's queue; those
+modes join the barrier when they move onto the workers. Included: a batch with nothing for the workers is not fed
+(`BatchRun::take` decides their share before it swaps a buffer; prepared by ichnograph on `prep/r23-empty-batch`).
+
+Folds: each drawer folds its part of a batch once, into what the others staged, and the whole batch is folded once
+into the set for the screen; before, a drawer folded once a screen. With batches sized to a step's work (3b) that is a
+few folds a step more; to be checked on a unit (records a second at 4 channels), and replaced by the dirty fold (step
+5). Not in the barrier yet: the software Average's runs, which the screen folds in order as before. Changed: a batch
+shows in one picture, a step later when its last share is drawn after the merge; short batches are funded before their
+read; at STOP a whole batch counts used instead of an obsolete view. Proof: host tests
+`ui/src/drawpipe/grant_tests.rs` (`a_batch_is_published_whole_once_its_last_share_is_drawn`: a chunk delayed, the
+picture held, the batch published once, late under the drawing;
+`batches_merged_together_are_each_accounted_against_their_own_target`;
+`a_whole_batch_waits_for_the_output_and_counts_late`), `ui/src/drawpipe/tests/barrier.rs` (through `Ui::step`: a step
+shows a batch whole or holds its picture; STOP commits the whole batch and leaves out the one whole after it),
+`ui/src/drawpipe/tests.rs::the_drawers_fold_a_batch_once_each`, `ui/src/board/dho/hw/grant_tests.rs`
+(`a_short_batch_the_workers_take_is_funded_and_keeps_its_count`,
+`two_read_off_the_trigger_point_give_their_reservation_back_unfed`) and `ui/src/board/dho/hw/recovery_tests.rs` (`a_batch_without_a_buffer_to_swap_leaves_the_workers_share_out`,
+`a_batch_with_nothing_for_the_workers_is_not_fed`). Not verified on hardware.
+
+Left for 3c, one pull request: the newest record drawn inside its batch in every view the workers take (the
+early-newest route, still for views other than channel 1 dense, removed); Single and stopped records through the same
+publication; a `tools/compare-base.sh` case with workers; the planned fill wait in place of the fixed 25 ms
+(`plan::fill_wait_ms`); the fresh arm's backlog rule under live compression.
 
 ## Open questions
 

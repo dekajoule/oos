@@ -598,22 +598,20 @@ impl crate::board::pipe::Workers for Hoard {
     fn help_done(&self, _: &mut crate::board::pipe::Helper) {}
 }
 
-// Break it catches (draw-pipeline plan, step 3b: delivery replaces the post-read NoBuffer debit): a batch read while
-// the workers hold every buffer left out for want of a buffer (all but its newest), or counted twice or not at all on
-// its way through `BatchRun::take`. Without a buffer to swap in it takes the queue route: its records are kept or
-// filtered once, the intake returns to zero and the balance holds. The trigger is AC coupled, which the edge check
-// cannot judge: the flat signal's frame 1 is not left out, and the workers admit the newest, so each batch has a frame
-// for them and asks for a buffer. With DC coupling, as before, frame 1 was off the trigger point and the batch had
-// nothing for the workers: it now keeps its buffer and never asks for one
-// (`a_batch_with_nothing_for_the_workers_is_not_fed`), and this test would end on its first batch, not when the
-// buffers ran out.
+// Break it catches (draw-pipeline plan, step 3c: the queue route is gone): a batch the workers take, read while they
+// hold every buffer (not funded: workers without a ledger), sent to the screen's queue to be drawn there over several
+// steps, split from its newest, or its records counted twice or not at all on their way through `BatchRun::take`.
+// Without a buffer to swap in the workers' share is left out for want of one, once; its newest goes to the screen,
+// drawn there, and frames 0 and 1 are filtered as in any long batch; the intake returns to zero and the balance holds.
+// The trigger is AC coupled, which the edge check cannot judge, and the workers admit the newest, so each batch has
+// frames for them and asks for a buffer.
 #[test]
-fn a_batch_without_a_buffer_to_swap_takes_the_queue_route() {
+fn a_batch_without_a_buffer_to_swap_leaves_the_workers_share_out() {
     use crate::board::pipe::Cause;
     let (mut l, _) = fixture();
-    // 1 M points of one channel: two frames fill a read (`plan::batch_plan`)
+    // 100 k points of one channel: a long batch of twenty frames (`plan::batch_plan`)
     let m = crate::model::Model {
-        mdepth: crate::model::mdepths().iter().position(|d| d.1 == 1_000_000).unwrap(),
+        mdepth: crate::model::mdepths().iter().position(|d| d.1 == 100_000).unwrap(),
         trig_coup: crate::model::TrigCoup::Ac,
         ..Default::default()
     };
@@ -622,16 +620,22 @@ fn a_batch_without_a_buffer_to_swap_takes_the_queue_route() {
     let _workers = crate::board::pipe::stand_in(Box::leak(Box::new(Hoard(c))));
     for _ in 0..12 {
         let (before, fed) = (counts(c, &l)[0], c.by_cause().0[Cause::Unclaimed as usize]);
+        let (nobuf, filtered) = (c.by_cause().0[Cause::NoBuffer as usize], c.by_cause().0[Cause::Filtered as usize]);
         l.pass();
         let [acquired, used, dropped, in_flight, _] = counts(c, &l);
         assert_eq!((c.intake.load(std::sync::atomic::Ordering::Relaxed), used), (0, 0));
         assert_eq!(acquired, dropped + in_flight, "{:?}", c.by_cause());
-        assert_eq!(c.by_cause().0[Cause::NoBuffer as usize], 0, "no record left out for want of a buffer");
         if acquired > before && c.by_cause().0[Cause::Unclaimed as usize] == fed {
-            // read and not fed: both records through the queue route, each kept or filtered once
-            assert_eq!(acquired - before, 2);
+            // read and not fed: frames 0 and 1 filtered, the newest queued, the rest left out once for want of a buffer
+            let read = acquired - before;
+            let nobuf = c.by_cause().0[Cause::NoBuffer as usize] - nobuf;
+            let filtered = c.by_cause().0[Cause::Filtered as usize] - filtered;
+            assert!(read > 4, "a long batch: {}", read);
+            assert_eq!((filtered, nobuf), (2, read - 3), "{:?}", c.by_cause());
+            assert!(lock(&l.out).queue.back().is_some_and(|f| !f.drawn), "its newest queued, drawn by the screen");
             return;
         }
+        assert_eq!(c.by_cause().0[Cause::NoBuffer as usize], nobuf, "fed: no record left out for want of a buffer");
     }
     panic!("the workers' buffers never ran out: {:?}", c.by_cause());
 }

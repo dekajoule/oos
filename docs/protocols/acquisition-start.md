@@ -349,7 +349,9 @@ A-D only use 0x1000, 0x4004, 0x4008, 0x400c, 0x4010-0x4018, 0x4068, 0x406c, 0x40
 ## Frame grants when arming ahead
 
 A long batch arms at most what the deposit workers admit (ADR 0088 decision 2), with the existing minimum of five
-frames for the validity checks: what they draw in one screen step less the frames they have yet to claim. The
+frames for the validity checks: what they draw in one screen step less the frames they have yet to claim. A short
+batch the workers take (two to four frames, at slow time bases or deep records) is admitted too and keeps its planned
+count: it is funded as a long one, so the read-out buffer the workers take it in is there when it has been read. The
 admission is a reservation of the read-out buffer the batch is lent in, funded before the batch is read: a fresh
 batch before its arm, the successor armed ahead before its read. An already armed batch keeps its count and its
 reservation through the wait and read-out. Its successor starts from the uncapped batch plan for the configured
@@ -384,9 +386,12 @@ they grant, not the ones planned, and freeze the screen step the batch is meant 
 changed by it. When a batch has been read, OOS marks its source complete in the workers' record of it, without a
 register access, and seals the records the read delivered: the places armed that no record filled are given back to the
 workers' admission at once and counted nowhere, before the next batch is armed ahead, so its admission does not count
-them. A batch read while no read-out buffer is free to read the next one into goes to the screen's queue, its records
-kept, instead of all but its newest being left out; a batch funded before its read always has one. Verified on the host
-against the simulated unit (ten armed, one read); not yet verified on hardware. A batch with nothing for the workers
+them. A batch the workers take goes to them whole: none of its records goes to the screen's queue but its newest, so
+the screen never draws part of a batch on its own. Every such batch is funded before its read and so has a read-out
+buffer free to read the next one into; one read without (workers without a ledger of their own) leaves the records it
+would have lent to them out, counted once under `NoBuffer`, and its newest goes to the screen. Verified on the host
+against the simulated unit (ten armed, one read; a short batch of two funded; a batch of twenty without a buffer); not
+yet verified on hardware. A batch with nothing for the workers
 (every frame before its newest left out by the checks of frame 0 and frame 1, and its newest not drawn inside the
 batch, as in a batch of two with frame 1 off the trigger point) is not handed to them: it keeps its read-out buffer, its
 admission goes back unused, and its records are counted as they were. Verified on the host against the simulated unit

@@ -142,12 +142,13 @@ impl BatchRun {
         // batch mode (drawpipe.rs): the newest frame to the queue, the others with the buffer itself to the deposit
         // workers, the next batch read into a buffer they gave back. Their share is decided before a buffer is swapped
         // in: a batch with nothing for them (`Share::lends`) keeps its buffer and is not fed, its reservation goes back
-        // unused (`Loop::batch_pass`). Without a buffer to swap in (a batch funded before its read always has one: its
-        // readers' place) the batch takes the queue route, every record kept
+        // unused (`Loop::batch_pass`). A batch the workers take goes to them whole or not at all: none of its frames goes
+        // to the screen's queue but its newest (draw-pipeline plan, step 3c; the queue route is gone). Every batch they
+        // take is funded before its read (`plan::admitting`), which keeps a buffer to swap in (its readers' place);
+        // one read without (workers without a ledger) leaves their share out for want of a buffer
         let pipe = crate::board::pipe::workers().filter(|x| after.is_none() && avail > 1 && x.accepting());
         // the raw newest frame stands for the newest compressed one (same record)
         let raw_frame = raw_frame.filter(|_| avail as u32 == count);
-        let newest_raw = raw_frame.is_some();
         // frames left out by the acquisition's checks, and those the screen does not take (`queue` counts both)
         let mut left = Left::default();
         // frame 0 of a small batch: kept when its edge is at the trigger point (issue #220), so a batch
@@ -165,7 +166,7 @@ impl BatchRun {
         };
         let swap = pipe.zip(share.as_ref()).filter(|(_, s)| s.lends()).and_then(|(x, _)| self.swap_buffer(x));
         let mut frames: Vec<Frame> = match (pipe, share) {
-            (Some(pipe), Some(s)) if swap.is_some() || !s.lends() => {
+            (Some(pipe), Some(mut s)) => {
                 *seq_n += avail as u64;
                 // frame 0 left out as on the path without batches (issue #5; unit 2026-11-16: the
                 // one stray frame of 7,075 in batch mode was frame 0 of its batch), unless its edge
@@ -174,6 +175,11 @@ impl BatchRun {
                 left.filtered = s.first;
                 if s.f1_off && avail > 2 {
                     frame1_left_out(frame1_left_out_unseen(avail, true));
+                }
+                if s.lends() && swap.is_none() {
+                    // not funded: the share the workers would draw (the newest drawn by the screen instead) left out
+                    left.no_buffer = s.end - s.first - s.admitted.is_some() as usize;
+                    s.newest.drawn = false;
                 }
                 if let Some(next) = swap {
                     let full = std::mem::replace(&mut self.dma, next);
@@ -204,10 +210,7 @@ impl BatchRun {
                     vec![s.newest]
                 }
             }
-            (_, share) => {
-                // the raw read the share took stands for the newest frame on the queue route too; a newest the share
-                // decoded is decoded again here (no buffer to swap in: a batch funded before its read always has one)
-                let raw_frame = raw_frame.or_else(|| share.filter(|_| newest_raw).map(|s| s.newest));
+            _ => {
                 let (all, l) = self.decoded(
                     (b, &p, stamp),
                     (avail, fb, f0_left, f0_drop),
@@ -598,13 +601,15 @@ impl Share {
     }
 }
 
-/// Frames of a batch left out before the queue: those the screen does not take (`Shared::take`), and those the
+/// Frames of a batch left out before the queue: those the screen does not take (`Shared::take`), those the
 /// acquisition's own checks leave out (frame 0 held across the arm, a frame off the trigger point, the first frame
-/// after new settings). Named fields, so the two causes cannot change places unseen on their way to `queue`.
+/// after new settings), and the workers' share of a batch read without a buffer to swap in (`BatchRun::take`). Named
+/// fields, so the causes cannot change places unseen on their way to `queue`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Left {
     pub not_taken: usize,
     pub filtered: usize,
+    pub no_buffer: usize,
 }
 
 impl Left {
@@ -612,7 +617,7 @@ impl Left {
     /// frame 0 among the ones not taken counts as not taken.
     fn split(avail: usize, take: usize, stale: usize) -> Left {
         let not_taken = avail - take;
-        Left { not_taken, filtered: stale.saturating_sub(not_taken) }
+        Left { not_taken, filtered: stale.saturating_sub(not_taken), no_buffer: 0 }
     }
 }
 
@@ -638,9 +643,11 @@ fn queue(out: &crate::board::HwShared, batch: Kept, count: u32, left: Left, c: &
     // the ones left out above, the ones the screen does not take, the oldest of a full queue
     use crate::board::pipe::Cause;
     g.decoded += count as u64;
-    g.dropped += (left.not_taken + left.filtered) as u64;
+    let out = left.not_taken + left.filtered + left.no_buffer;
+    g.dropped += out as u64;
     c.exclude(Cause::NotTaken, left.not_taken as u64);
     c.exclude(Cause::Filtered, left.filtered as u64);
+    c.exclude(Cause::NoBuffer, left.no_buffer as u64);
     // frames recorded under settings the screen has left (STOP or a change while the batch was read) are not queued;
     // they count as dropped for an obsolete view, as the workers count theirs. A record the workers took with their
     // batch (`Frame::drawn`) left the intake with it and is theirs to count (`Frame::queue_counts`)
@@ -675,7 +682,7 @@ fn queue(out: &crate::board::HwShared, batch: Kept, count: u32, left: Left, c: &
     }
     // the batch's frames are queued or counted left out: none of them is the thread's any more (those fed to the
     // workers left its intake when they were fed)
-    crate::board::pipe::Counters::leave(&c.intake, (read - fed + left.not_taken + left.filtered) as u64);
+    crate::board::pipe::Counters::leave(&c.intake, (read - fed + out) as u64);
     drop(g);
 }
 
@@ -731,7 +738,7 @@ mod queue_tests {
         let c = Counters::default();
         c.acquire(6 + QUEUE_MAX as u64 + 2);
         let frames = |n: usize| (0..n).map(|_| Frame::default()).collect::<Vec<_>>();
-        queue(&out, (frames(3), None), 6, Left { not_taken: 2, filtered: 1 }, &c);
+        queue(&out, (frames(3), None), 6, Left { not_taken: 2, filtered: 1, no_buffer: 0 }, &c);
         assert_eq!(c.by_cause(), ([0, 2, 1, 0, 0, 0], 3));
         queue(&out, (frames(QUEUE_MAX), None), QUEUE_MAX as u32, Left::default(), &c);
         // 3 + 256 queued, 256 kept: the 3 oldest made room
@@ -748,8 +755,8 @@ mod queue_tests {
         let inv = c.in_flight(|| g.queued(), 0);
         assert_eq!((inv.intake, c.read().0), (0, c.read().2 + inv.total()));
         // the batch's split: frames the screen does not take, and a frame 0 left out on its own (`decoded`)
-        assert_eq!(Left::split(10, 4, 1), Left { not_taken: 6, filtered: 0 });
-        assert_eq!(Left::split(10, 10, 1), Left { not_taken: 0, filtered: 1 });
+        assert_eq!(Left::split(10, 4, 1), Left { not_taken: 6, filtered: 0, no_buffer: 0 });
+        assert_eq!(Left::split(10, 10, 1), Left { not_taken: 0, filtered: 1, no_buffer: 0 });
         assert_eq!(Left::split(3, 3, 0), Left::default());
         // the order of the causes is the answer's (`Cause::ALL`)
         assert_eq!(Cause::ALL[1..4], [Cause::NotTaken, Cause::Filtered, Cause::QueueFull]);
@@ -767,7 +774,7 @@ mod queue_tests {
         // three frames: frame 0 filtered, frames 1 and 2 (the newest) fed, the newest's copy queued
         c.acquire(3);
         crate::board::pipe::Counters::hand(&c.intake, &c.unclaimed, 2);
-        queue(&out, (drawn(0), None), 3, Left { not_taken: 0, filtered: 1 }, &c);
+        queue(&out, (drawn(0), None), 3, Left { not_taken: 0, filtered: 1, no_buffer: 0 }, &c);
         let g = lock(&out);
         assert_eq!((intake(), c.by_cause().1, g.queue.len(), g.queued()), (0, 1, 1, 0));
         drop(g);
