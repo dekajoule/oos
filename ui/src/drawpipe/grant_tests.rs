@@ -229,6 +229,40 @@ fn a_new_views_first_grant_scales_the_last_views_cost() {
     assert_eq!(admit(4000), Some(10));
 }
 
+// Break it catches: a view whose picture or zoom draws at another cost taken as comparable to the last one measured,
+// its first grant scaled from a cost that does not fit: the picture resized, or with the zoom on its channels, its time
+// base or its size changed while the main view stays the same.
+#[test]
+fn a_view_with_another_picture_or_zoom_is_not_comparable() {
+    let (pipe, _) = pipe();
+    let admit = |bytes| Workers::admit(&pipe, Ask { bytes, ..ask(1000, 3, false) }).map(|(n, _)| n);
+    let kind = || lock(&pipe.view).view.as_deref().map(Kind::of);
+    let m = Model::default();
+    let z = Model { tscale: m.tscale.saturating_sub(1), ..m.clone() };
+    pipe.set_view_zoom(Some(&m), 970, 448, Some((&z, 970, 200)));
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, kind(), 4000), 1, crate::pacing::period_ns() / 10);
+    // the same picture and zoom under a new mapping (another delay): comparable, scaled by the bytes
+    let moved = Model { delay: 1e-6, ..m.clone() };
+    pipe.set_view_zoom(Some(&moved), 970, 448, Some((&z, 970, 200)));
+    assert_ne!(lock(&pipe.view).gen, gen);
+    assert_eq!(admit(2000), Some(20));
+    let mut z_ch = z.clone();
+    z_ch.ch[1].on = true;
+    let z_wide = Model { tscale: z.tscale + 1, ..z.clone() };
+    let others: [(usize, usize, &Model, usize, usize); 5] = [
+        (800, 448, &z, 970, 200),
+        (970, 300, &z, 970, 200),
+        (970, 448, &z_ch, 970, 200),
+        (970, 448, &z_wide, 970, 200),
+        (970, 448, &z, 970, 120),
+    ];
+    for (w, h, zm, zw, zh) in others {
+        pipe.set_view_zoom(Some(&moved), w, h, Some((zm, zw, zh)));
+        assert_eq!(admit(4000), Some(5), "{:?}", kind());
+    }
+}
+
 // Break it catches: a ledger whose admissions do not reach the board's view of them (`board::pipe::Reservation`):
 // one read and not fed, given back unused, counted as a cancellation.
 #[test]

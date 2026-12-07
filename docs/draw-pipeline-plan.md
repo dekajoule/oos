@@ -520,8 +520,7 @@ The board asks with `pipe::Ask`: the planned records, the legal minimum, the poo
 its source (`pipe::Source`, `plan::source`): how long one record lasts (`plan::record_ns`: all its points at its
 rate, a fixed depth included, the same duration as `fill_wait_ms` uses) and the fill after the first record (25 ms, none
 when a record lasts that long). A fresh arm takes the plan of the centred record of its settings
-(`seq::record_geometry`; first the batch read last under the same settings, none before one was read). The workers
-apply it to the records they grant, not the ones
+(`seq::record_geometry`). The workers apply it to the records they grant, not the ones
 planned (`Source::ns`): the first record, the others back to back up to the end of the fill; the arm, the read and a
 slower trigger are not planned yet. `Pipe::admit` freezes the target into the reservation (`ledger::target`): the
 source time, then the workers draw their unclaimed records, the records reserved before it (`Ledger::reserved`) and
@@ -583,8 +582,9 @@ nine places back at once and once; an empty delivery) and
 **3b-2, landed: a new view's first grant.** The board also gives the bytes of one record as read (`Ask::bytes`,
 `seq::frame_bytes` of the batch, from the configured record before a prearm and from the record of the settings,
 `seq::record_geometry`, before a fresh arm). The workers keep with their measured cost the kind of drawing it was
-measured on (`Kind`: the channels drawn, lines or dots, the acquisition mode, the zoom drawing each record a second
-time) and the bytes of a record (`Cost::note`, from each worker batch). A new mapping of the same kind takes the last
+measured on (`Kind`: the channels drawn, lines or dots, the acquisition mode, the picture's size, and with the zoom on
+the zoom picture's channels, time base and size, as it draws each record a second time) and the bytes of a record
+(`Cost::note`, from each worker batch). A new mapping of the same kind takes the last
 cost scaled by the ratio of record bytes until its own is measured (`Cost::per_frame`); without a comparable sample
 (another kind, a record's bytes unknown, nothing measured yet) the admission grants the smallest legal batch, five
 records, whatever the backlog (`ledger::ceiling`), and its drawing measures the view: ADR 0088 decision 4's
@@ -593,7 +593,8 @@ measured. The scaling is an assumption to check against the costs measured on a 
 a change of view to another kind, and the first ever, arms five records; with the same kind it follows the scaled
 cost. Proof: host tests `ui/src/drawpipe/grant_tests.rs::a_new_views_first_grant_scales_the_last_views_cost`
 (`whole_path_fits`, record bytes across view changes: twice the bytes half the grant, half the bytes twice, unknown
-bytes, other channels, the Average, dots and the zoom the legal minimum, the new view's own cost once measured), the
+bytes, other channels, the Average, dots, the zoom, a resized picture and another zoom time base, zoom channels or
+zoom size the legal minimum, the new view's own cost once measured), the
 ceiling and admission tests, and `ui/src/board/dho/hw/grant_tests.rs::every_admission_brings_the_plan_of_its_record`
 (the plan and the bytes with every admission, fresh ones included). Not verified on hardware.
 
