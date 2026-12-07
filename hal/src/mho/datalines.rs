@@ -453,9 +453,132 @@ pub fn capture_lines(c: &Capture) -> [String; 2] {
     })
 }
 
+/// Each ADC's eight cores have a bank of eight registers from 0x10 (core k at 0x10 + 8k): bit 14 of the bank's fourth
+/// register starts the core's own calibration, bit 6 of its seventh tells it is done (protocols/mho-acquisition.md,
+/// "ADC core calibration"; **assumed**, not yet verified on hardware). Neither bit is under a write mask.
+const CORES: usize = 8;
+const CORE_START: u32 = 0x13;
+const CORE_DONE: u32 = 0x16;
+const CORE_START_BIT: u16 = 1 << 14;
+const CORE_DONE_BIT: u16 = 1 << 6;
+/// How long a core may take, in polls of 1 ms.
+const CORE_POLLS: u32 = 2000;
+
+/// What the core calibration saw: per ADC and core the polls until done, None when it did not finish in time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreCal {
+    pub polls: [[Option<u32>; CORES]; 2],
+}
+
+impl CoreCal {
+    pub fn line(&self) -> String {
+        let f = |p: &Option<u32>| p.map_or("-".to_string(), |n| n.to_string());
+        format!(
+            "ADC core calibration: polls until done, ADC 0: {}; ADC 1: {}",
+            self.polls[0].iter().map(f).collect::<Vec<_>>().join(" "),
+            self.polls[1].iter().map(f).collect::<Vec<_>>().join(" ")
+        )
+    }
+}
+
+/// Runs each ADC core's own calibration: bit 14 set in every core's start register (`start`, the recording's values of
+/// 0x13, 0x1b, ... 0x4b of each ADC), then for each core in turn its done bit polled every millisecond for up to two
+/// seconds and its start bit cleared again once done. A core that does not finish keeps its bit set; the ones after it
+/// are not waited for. The acquisition must be stopped.
+pub fn core_cal(bus: &mut dyn Bus, start: [[u16; CORES]; 2], sleep_us: &mut dyn FnMut(u64)) -> CoreCal {
+    let spi = |bus: &mut dyn Bus, words: Option<[(u32, u32); 2]>, sleep_us: &mut dyn FnMut(u64)| {
+        for (o, w) in words.into_iter().flatten() {
+            bus.wr(o, w);
+            sleep_us(acq::ADC_SPI_WAIT_US);
+        }
+    };
+    let reg = |base: u32, k: usize| base + 8 * k as u32;
+    for (n, regs) in start.iter().enumerate() {
+        for (k, &v) in regs.iter().enumerate() {
+            spi(bus, acq::adc_write(n as u32, reg(CORE_START, k), v | CORE_START_BIT), sleep_us);
+        }
+    }
+    let mut polls = [[None; CORES]; 2];
+    'all: for (n, regs) in start.iter().enumerate() {
+        for (k, &v) in regs.iter().enumerate() {
+            let mut done = None;
+            for p in 0..CORE_POLLS {
+                spi(bus, acq::adc_read(n as u32, reg(CORE_DONE, k)), sleep_us);
+                let x = bus.rd(acq::ADC_SPI_READ);
+                if x & acq::ADC_SPI_VALID != 0 && x as u16 & CORE_DONE_BIT != 0 {
+                    done = Some(p);
+                    break;
+                }
+                sleep_us(1000);
+            }
+            polls[n][k] = done;
+            if done.is_none() {
+                break 'all;
+            }
+            spi(bus, acq::adc_write(n as u32, reg(CORE_START, k), v & !CORE_START_BIT), sleep_us);
+        }
+    }
+    CoreCal { polls }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two ADCs whose cores report done after `after` reads of their done register once their start bit is set.
+    struct Cores {
+        start: [[u16; CORES]; 2],
+        reads: [[u32; CORES]; 2],
+        after: u32,
+        answer: u32,
+    }
+
+    impl Bus for Cores {
+        fn wr(&mut self, off: u32, v: u32) {
+            if off != acq::ADC_SPI || v & (1 << 26) != 0 {
+                return;
+            }
+            let n = if v & (1 << 25) != 0 { 1 } else { 0 };
+            let reg = ((v >> 16) & 0x7f) as usize;
+            if !(0x10..0x50).contains(&reg) {
+                return;
+            }
+            let (k, r) = ((reg - 0x10) / 8, (reg - 0x10) % 8);
+            if v & (1 << 23) == 0 && r == 3 {
+                self.start[n][k] = v as u16;
+            } else if v & (1 << 23) != 0 && r == 6 {
+                let started = self.start[n][k] & CORE_START_BIT != 0;
+                if started {
+                    self.reads[n][k] += 1;
+                }
+                let done = started && self.reads[n][k] > self.after;
+                self.answer = acq::ADC_SPI_VALID | if done { 0x40 } else { 0 };
+            }
+        }
+        fn rd(&mut self, off: u32) -> u32 {
+            if off == acq::ADC_SPI_READ {
+                self.answer
+            } else {
+                0
+            }
+        }
+    }
+
+    // Break it catches: the start bit not set in every core first, the done bit read from another register or bit, the
+    // start bit not cleared after done, a core that never finishes waited for without end.
+    #[test]
+    fn each_core_is_started_and_its_start_bit_cleared_when_done() {
+        let rec = [[0x1b9bu16; CORES], [0x0b9b; CORES]];
+        let mut b = Cores { start: [[0; CORES]; 2], reads: [[0; CORES]; 2], after: 2, answer: 0 };
+        let c = core_cal(&mut b, rec, &mut |_| {});
+        assert_eq!(c.polls, [[Some(2); CORES]; 2]);
+        assert_eq!(b.start, rec);
+        assert!(c.line().starts_with("ADC core calibration: polls until done, ADC 0: 2 2 2"));
+        let mut b = Cores { start: [[0; CORES]; 2], reads: [[0; CORES]; 2], after: u32::MAX, answer: 0 };
+        let c = core_cal(&mut b, rec, &mut |_| {});
+        assert_eq!(c.polls[0][0], None);
+        assert_eq!(b.start[1][7], 0x0b9b | CORE_START_BIT);
+    }
 
     /// A capture that returns the pick and the ADC in each pair, and records the writes.
     struct Captured {

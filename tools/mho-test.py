@@ -49,6 +49,7 @@ VARIANTS = {
     "no-adc-sync": {"mho-no-adc-sync": ""},
     "sync-delay": {"mho-adc-sync-delay": ""},
     "capture": {"mho-adc-capture": ""},
+    "core-cal": {"mho-adc-core-cal": ""},
 }
 VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v} | {"mho-poke"})
 # set-up words to try at the rates where frames come on the wrong slope (`--pokes`): name, lines of /oos/mho-poke.
@@ -139,7 +140,7 @@ def start(host, scope, variant, raw):
     time.sleep(8)
     scope.connect()
     log = log_since(host, since)
-    raw.write("".join(f"{line}\n" for line in log.splitlines() if "ADC capture" in line or "ADC sync delay" in line))
+    raw.write("".join(f"{line}\n" for line in log.splitlines() if "ADC capture" in line or "ADC sync delay" in line or "ADC core cal" in line))
     words = ALIGNED.search(log)
     return (words.group(1) if words else "-"), None
 
@@ -379,7 +380,7 @@ def main():
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
-    first = ["default"] if a.pokes or a.duty else ["default", "align-off"] + (["capture"] if a.skew else [])
+    first = ["default"] if a.pokes or a.duty else ["default", "align-off"] + (["core-cal"] if a.skew else [])
     kinds = first + [v for v in extra if v not in first]
     runs = [None] if a.no_restart else [k for _ in range(a.starts) for k in kinds]
     print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else

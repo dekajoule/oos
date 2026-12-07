@@ -60,6 +60,9 @@ const ADC_SYNC_DELAY: &str = "/oos/mho-adc-sync-delay";
 /// data and the two test patterns, into the log (`datalines::capture`, mho-dev-78): a diagnostic, not yet verified on
 /// hardware.
 const ADC_CAPTURE: &str = "/oos/mho-adc-capture";
+/// With this file there the start runs each ADC core's own calibration after the alignment (`datalines::core_cal`,
+/// mho-dev-79): not yet verified on hardware, so not the default (ADR 0010).
+const ADC_CORE_CAL: &str = "/oos/mho-adc-core-cal";
 /// The ADCs' alignment words are measured once at the start, after the data lines, as the stock start does
 /// (`datalines::core_align`), and go to both ADCs after every plan in place of the recording's (verified on an MHO98
 /// and an MHO934, mho-dev-70, issues #491 and #4), unless this file is there.
@@ -426,6 +429,25 @@ fn adc_lines(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
     }
 }
 
+/// Each ADC core's own calibration when `ADC_CORE_CAL` is there (`datalines::core_cal`); the polls go to the log.
+fn adc_core_cal(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
+    if !std::path::Path::new(ADC_CORE_CAL).exists() {
+        return;
+    }
+    let start = [0, 1].map(|n| {
+        let r: [Option<u16>; 8] = std::array::from_fn(|k| s.adc[n].get(&(0x13 + 8 * k as u8)).copied());
+        r
+    });
+    if start.iter().flatten().any(|v| v.is_none()) {
+        return status("MHO900: ADC core calibration: registers 0x13 + 8k not in the snapshot".into());
+    }
+    let start = start.map(|r| r.map(|v| v.unwrap_or(0)));
+    let c = datalines::core_cal(bar, start, &mut |us| std::thread::sleep(Duration::from_micros(us)));
+    eprintln!("oos-ui mho: {}", c.line());
+    let done = c.polls.iter().flatten().filter(|p| p.is_some()).count();
+    status(format!("MHO900: ADC core calibration: {} of 16 cores done", done));
+}
+
 /// The capture of both ADCs' parallel samples into the log when `ADC_CAPTURE` is there (`datalines::capture`).
 fn adc_capture(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
     if !std::path::Path::new(ADC_CAPTURE).exists() {
@@ -508,6 +530,7 @@ fn run(out: &HwShared) {
     let sync = sync_delay(&mut bar, &s, sh.s1000, &status);
     adc_lines(&mut bar, &s, &status);
     let core = core_align(&mut bar, &s, &status);
+    adc_core_cal(&mut bar, &s, &status);
     adc_capture(&mut bar, &s, &status);
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);

@@ -189,7 +189,17 @@ returns (the earlier in bits 31:16). Besides the test pattern of the data lines'
 11:8 = 0x5) the ADCs have a second one (0x9). From mho-dev-78 on a file `/oos/mho-adc-capture` makes the start
 read the 32 samples of each ADC with the normal data and with both test patterns (0x5 and 0x9) into the log
 (`datalines::capture`), after the alignment; the ADC mode register and 0x1014 are written back. If the test pattern
-comes in order there while the record at 4 GSa/s does not (section 11), the skew sits after the capture.
+comes in order there while the record at 4 GSa/s does not (section 11), the skew sits after the capture. **Seen on the
+unit** (skluehspies' MHO98, mho-dev-78, two starts): every sample of both ADCs read 0 with the normal data and with
+both test patterns, so 0x102c does not return a capture this way.
+
+**ADC core calibration.** Each ADC has eight cores, each with a bank of eight ADC registers from 0x10 (core k at
+0x10 + 8k). **Assumed** (not traced): the stock start, after the alignment, sets bit 14 of every core's register
+0x13 + 8k, then waits for each core in turn until bit 6 of its register 0x16 + 8k is set (at most 2 s) and clears its
+bit 14 again: the cores' own calibration, which OOS's start never ran. Two ADCs of eight cores are sixteen sample
+positions, as many as the positions modulo 16 that cross a step apart at 4 GSa/s (section 11). From mho-dev-79 on a
+file `/oos/mho-adc-core-cal` makes the start run it (`datalines::core_cal`); the log shows how many polls each core took.
+Not yet verified on hardware, so not the default.
 
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
