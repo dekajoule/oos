@@ -292,7 +292,7 @@ impl Startup {
             (a, b) => a.or(b),
         };
         let bound = end.map(|t| t.saturating_duration_since(Instant::now()));
-        if self.flush_within(text, bound) {
+        if self.flush_within(text, bound, until) {
             return;
         }
         let Some((_, report, unclean)) = closing else { return };
@@ -310,8 +310,9 @@ impl Startup {
 
     /// `flush`, waiting at most `bound` for the writer (None: for as long as it takes). False: the writer did not
     /// finish in time; it is left to itself, its job in hand writes nothing from then on (`cut`), and no later write
-    /// is admitted.
-    fn flush_within(&mut self, text: String, bound: Option<Duration>) -> bool {
+    /// is admitted. Its thread is then joined until `join_until` at the end of oos-ui, else for as long as it takes
+    /// (before the card is closed).
+    fn flush_within(&mut self, text: String, bound: Option<Duration>, join_until: Option<Instant>) -> bool {
         let report = |e: &dyn std::fmt::Display| eprintln!("oos-ui: startup flush: {}", e);
         let needs_flush = |persisted: Option<&str>| text.len() <= MAX_TEXT && persisted != Some(text.as_str());
         let Some(mut w) = self.worker.take() else {
@@ -356,7 +357,8 @@ impl Startup {
                 Err(e) => report(&e),
             }
         }
-        if let Err(e) = w.stop() {
+        // at the end of oos-ui the join too ends at the bound: a thread that does not return is left to the close's wait
+        if let Err(e) = w.stop(join_until) {
             eprintln!("oos-ui: startup storage shutdown: {}", e);
         }
         true
@@ -597,6 +599,32 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(10), "it waited for the writer: {:?}", t.elapsed());
         assert!(s.cut.load(Ordering::SeqCst), "the job in hand writes nothing from now on");
         assert!(s.worker.is_none() && jobs.try_recv().is_err(), "no later write is admitted");
+    }
+
+    #[test]
+    fn the_last_join_of_the_writer_ends_at_the_bound_too() {
+        // a writer whose thread does not return after its last job: what it holds takes 20 s to let go
+        struct Stall(std::sync::mpsc::Receiver<()>);
+        impl Drop for Stall {
+            fn drop(&mut self) {
+                let _ = self.0.recv_timeout(Duration::from_secs(20));
+            }
+        }
+        let (release, gate) = std::sync::mpsc::channel();
+        let stall = Stall(gate);
+        let mut s = manual().0;
+        s.worker = Some(
+            Worker::spawn("startup-stall", move |text: String| -> Saved {
+                let _ = &stall;
+                Ok(text)
+            })
+            .unwrap(),
+        );
+        let t = Instant::now();
+        s.flush_until("b".into(), t + Duration::from_millis(200));
+        assert!(t.elapsed() < Duration::from_secs(10), "it joined the writer without a bound: {:?}", t.elapsed());
+        assert_eq!(s.persisted.as_deref(), Some("b"), "the flush itself finished");
+        let _ = release.send(());
     }
 
     /// A card directory of its own, mounted as `options` says (None: not mounted), and an update state.

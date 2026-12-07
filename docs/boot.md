@@ -456,8 +456,9 @@ ended: the loop's last pass after the signal and the setup's text taken for the 
 0.5 s left below the 3 s. The startup setup is flushed first, waiting for the setup writer until 1.5 s at most: a write
 not finished by then is left behind as at the drain's bound and writes nothing from its next card access on (`oos-ui:
 startup flush: not finished within the bound, the close goes ahead`). During a power action the drain's bound ends
-that wait sooner, as before. The writer is let go with its flush, so an idle one is not waited for. Then every worker
-is asked to stop: mDNS sends its goodbyes and ends, the job workers and services of the screen (`Worker`, `Service`),
+that wait sooner, as before. The writer's thread is joined only until the same time, and is let go with its flush,
+so an idle one is not waited for. Then every worker is asked to stop: mDNS sends its goodbyes and ends, the job
+workers and services of the screen (`Worker`, `Service`),
 the measurement thread, the live picture's encoder and the Bode generator find their channels closed, the USB gadget's
 job and the held save of the control FIFO finish what they have in hand, and the GPU helper is killed. They are waited
 for until 2.2 s; one that has not stopped by then is left running, and the log names it (`oos-ui: shutdown in 2.21 s;
@@ -468,6 +469,6 @@ they are to the process exit (`oos-ui: shutdown: the displays are left to the pr
 be in use`). The last line says how long the close took (`oos-ui: shutdown in 0.08 s`). The acquisition thread and the
 draw pipeline's workers are not asked: the process exit ends them, as before. Power off and Restart do not end oos-ui
 (the MCU cuts the power after [closing the card](#closing-the-card)), so this close does not run for them. Verified
-on the unit (DHO924S, 2026-12-07) for `quit`, SIGTERM with the live spectrum running, and a held setup write (the
-writer named at 2.21 s); the monitor with the GPU helper is host-tested only (`ui/system/src/shutdown.rs`,
-`ui/src/ui/startup_store.rs`).
+on the unit (DHO924S, 2026-12-07) on f2fd2444e: `quit` in 0.05 s, and a held setup write and a held save (`holdsave`)
+each named `left running` at 2.21 s; the monitor with the GPU helper was not run. The bounded last join of the setup
+writer came after that run and is host-tested (`ui/system/src/shutdown.rs`, `ui/src/ui/startup_store.rs`).
