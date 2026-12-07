@@ -1020,8 +1020,8 @@ the log still counts these frames.
 **Seen on the unit** (JimmyPedersen's MHO934, mho-dev-72 and mho-dev-73, issue #248): the same split from 2 us/div
 (500 MSa/s) on, with both slopes and in every start, and the same level sweep. None of mho-dev-73's set-up words
 (0x1004 bits 9 and 11, 0x1008 and 0x1010 bit 9, the three together, 0x226c bit 1, 0x1174 = 0x40000000, 0x1328 = 0x18:
-the bits that read back otherwise than under the stock system after the start) changed it. With mho-dev-73 the screen
-showed a steady trace on the set slope at these rates (his videos). In one of two starts of mho-dev-73 1 us/div
+the bits that read back otherwise than under the stock system after the start) changed it. He called mho-dev-73's
+screen at these rates "a great improvement" over mho-dev-72's (his videos of both on the issue). In one of two starts of mho-dev-73 1 us/div
 (1 GSa/s) had the split too, with the same alignment words as the start without it (0x1414 0x1111). **Assumed:** the
 slope the board fires on follows the signal's state when it arms (high or low, half the time each with a square);
 from mho-dev-74 on `tools/mho-test.py --duty` tries a pulse of 10 to 90 % duty, with which the share on the other
