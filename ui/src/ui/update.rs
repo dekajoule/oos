@@ -187,15 +187,18 @@ impl Ui {
             return Err("the scope is shutting down, nothing written".into());
         }
         let (h, _) = pkg::verify(body, &update::trusted_keys())?;
+        // the release statement (ADR 0106): a false one never, with the switch on only a release (checked again later)
+        let only = crate::sysconf::value(&crate::sysconf::fork_text(), update::RELEASES_ONLY) == Some("on");
+        let pv = update::release::admit(&h.manifest, &update::release_keys(), only)?.line();
         std::fs::write(UPLOAD, body).map_err(|e| format!("{}: {}", UPLOAD, e))?;
         let b = update::short(&h.manifest.build).to_string();
         if !self.update_spawn(&["install", UPLOAD, "--execute"], "Install") {
             return Err(format!("{} could not be started, nothing installed", BIN));
         }
         Ok(if update::kexec::announced(&h.manifest) {
-            format!("signature ok, build {}: the scope restarts into it by kexec and installs it from there, unless a check refuses it (about a minute; System > Update shows the result). Then power-cycle the scope: that start is its trial", b)
+            format!("signature ok, build {}: the scope restarts into it by kexec and installs it from there, unless a check refuses it (about a minute; System > Update shows the result). Then power-cycle the scope: that start is its trial\n{}", b, pv)
         } else {
-            format!("signature ok, installing build {} (the result shows on the scope and on this page)", b)
+            format!("signature ok, installing build {} (the result shows on the scope and on this page)\n{}", b, pv)
         })
     }
 

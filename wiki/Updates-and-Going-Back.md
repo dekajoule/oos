@@ -54,6 +54,10 @@ makes nor replaces a rollback image: **System > Roll back update** offers the on
 any, and says "No rollback image kept" when there is none. `oos-install.log` on the stick tells what a run did ("kept, only selected" or written).
 
 Signatures protect against damaged files, not against an attacker: the community key is public. Details: [docs/update.md](https://github.com/dekajoule/oos/blob/main/docs/update.md).
+The web page's answer and `oos-update install` say on a line of their own whether a package is a release of
+dekajoule/oos (`provenance: release v...`) or not; a package that claims to be a release and is not is refused.
+`update.releases_only = on` in `/oos/system.conf` takes only releases
+([release statement](https://github.com/dekajoule/oos/blob/main/docs/update.md#release-statement)).
 
 ## Going back to stock
 

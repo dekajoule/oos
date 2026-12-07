@@ -87,6 +87,40 @@ pub fn build_with(
     image: &[u8],
     extra: &[(&str, &str)],
 ) -> Result<Vec<u8>, String> {
+    assemble(seed, build, kernel, image, extra, None)
+}
+
+/// The release statement a release job adds (`release`, ADR 0106): the tag, the SHA-256 of the Sigstore bundle that
+/// attests the image, and the release key that signs both with the header.
+pub struct Release<'a> {
+    pub seed: [u8; 32],
+    pub tag: &'a str,
+    pub attestation: [u8; 32],
+}
+
+/// `build_with`, and the release statement as the last further lines.
+pub fn build_release(
+    seed: &[u8; 32],
+    rel: &Release,
+    build: &str,
+    kernel: &str,
+    image: &[u8],
+    extra: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
+    if !super::release::tag_ok(rel.tag) {
+        return Err(format!("release '{}' is not a tag vX.Y.Z", rel.tag));
+    }
+    assemble(seed, build, kernel, image, extra, Some(rel))
+}
+
+fn assemble(
+    seed: &[u8; 32],
+    build: &str,
+    kernel: &str,
+    image: &[u8],
+    extra: &[(&str, &str)],
+    rel: Option<&Release>,
+) -> Result<Vec<u8>, String> {
     for (n, v) in [("build", build), ("kernel", kernel)] {
         if v.is_empty() || v.contains('\n') {
             return Err(format!("{} must be one non-empty line", n));
@@ -94,12 +128,17 @@ pub fn build_with(
     }
     let fixed = ["target", "build", "kernel", "size", "sha256", "key", "sig"];
     for (k, v) in extra {
-        if k.is_empty() || k.contains([' ', '\n']) || v.contains('\n') || fixed.contains(k) {
+        if k.is_empty()
+            || k.contains([' ', '\n'])
+            || v.contains('\n')
+            || fixed.contains(k)
+            || super::release::LINES.contains(k)
+        {
             return Err(format!("bad extra header line '{} {}'", k, v));
         }
     }
     let pk = ed25519::public_key(seed);
-    let m = Manifest {
+    let mut m = Manifest {
         target: TARGET.into(),
         build: build.into(),
         kernel: kernel.into(),
@@ -108,6 +147,12 @@ pub fn build_with(
         key: key_id(&pk),
         extra: extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
     };
+    if let Some(r) = rel {
+        m.extra.push(("release".into(), r.tag.into()));
+        m.extra.push(("attestation".into(), hex(&r.attestation)));
+        let rsig = super::release::sign(&r.seed, &m);
+        m.extra.push(("rsig".into(), rsig));
+    }
     let text = m.signed_text();
     let sig = ed25519::sign(seed, text.as_bytes());
     let mut out = format!("{}sig {}\n\n", text, hex(&sig)).into_bytes();

@@ -45,22 +45,7 @@ fn install_with_both_readers_closed_still_writes_verifies_and_arms() {
     use std::io::{Read, Seek, SeekFrom, Write};
     let dir = std::env::temp_dir().join(format!("oos-output-install-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut image = vec![0u8; 8192];
-    image[..8].copy_from_slice(b"ANDROID!");
-    for (at, value) in [(8, 4096u32), (12, 0x0028_0000), (16, 4), (20, 0x04bf_0000), (36, 2048)] {
-        image[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
-    image[2048 + 0x38..2048 + 0x3c].copy_from_slice(b"ARM\x64");
-    let id = hash::sha1(&[
-        &image[2048..6144],
-        &4096u32.to_le_bytes(),
-        &image[6144..6148],
-        &4u32.to_le_bytes(),
-        &[],
-        &0u32.to_le_bytes(),
-        &image[32..576],
-    ]);
-    image[576..596].copy_from_slice(&id);
+    let image = boot_image();
     let seed = [9; 32];
     std::fs::write(dir.join("package"), pkg::build(&seed, "20261130-test", "test", &image).unwrap()).unwrap();
     std::fs::write(dir.join("keys"), format!("{}\n", hash::hex(&ed25519::public_key(&seed)))).unwrap();
@@ -97,5 +82,65 @@ fn install_with_both_readers_closed_still_writes_verifies_and_arms() {
     card.read_exact(&mut magic).unwrap();
     assert_eq!(&magic, b"OOSK");
     assert!(!oos_hal::update::busy(&dir.join("state")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The smallest boot image the update's image check takes.
+fn boot_image() -> Vec<u8> {
+    use oos_hal::update::hash;
+    let mut image = vec![0u8; 8192];
+    image[..8].copy_from_slice(b"ANDROID!");
+    for (at, value) in [(8, 4096u32), (12, 0x0028_0000), (16, 4), (20, 0x04bf_0000), (36, 2048)] {
+        image[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    image[2048 + 0x38..2048 + 0x3c].copy_from_slice(b"ARM\x64");
+    let id = hash::sha1(&[
+        &image[2048..6144],
+        &4096u32.to_le_bytes(),
+        &image[6144..6148],
+        &4u32.to_le_bytes(),
+        &[],
+        &0u32.to_le_bytes(),
+        &image[32..576],
+    ]);
+    image[576..596].copy_from_slice(&id);
+    image
+}
+
+/// `pack` writes the release statement (ADR 0106), and `verify` names it and the package's SHA-256.
+#[test]
+fn verify_names_the_release_statement_and_the_package_digest() {
+    use oos_hal::update::{ed25519, hash};
+    let dir = std::env::temp_dir().join(format!("oos-output-release-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("image"), boot_image()).unwrap();
+    std::fs::write(dir.join("key"), format!("{}\n", hash::hex(&[9; 32]))).unwrap();
+    std::fs::write(dir.join("release-key"), format!("{}\n", hash::hex(&[5; 32]))).unwrap();
+    std::fs::write(dir.join("keys"), format!("{}\n", hash::hex(&ed25519::public_key(&[9; 32])))).unwrap();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_oos-update")).current_dir(&dir).args(args).output().unwrap();
+        assert!(o.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let pack = ["pack", "--image", "image", "--build", "20261207-test", "--key", "key"];
+    let att = hash::hex(&[0xab; 32]);
+    run(&[
+        &pack[..],
+        &["--out", "release", "--release", "v0.3.0", "--attestation", &att, "--release-key", "release-key"],
+    ]
+    .concat());
+    run(&[&pack[..], &["--out", "plain"]].concat());
+    // keys/release.pub does not list this release key: the statement is shown, not checked
+    let out = run(&["verify", "release", "--keys", "keys"]);
+    assert!(out.contains("NOT CHECKED: says release v0.3.0"), "{}", out);
+    let digest = hash::hex(&hash::sha256(&std::fs::read(dir.join("release")).unwrap()));
+    assert!(out.contains(&format!("package sha256 {}", digest)), "{}", out);
+    assert!(run(&["verify", "plain", "--keys", "keys"]).contains("not a release of dekajoule/oos"));
+    let o = Command::new(env!("CARGO_BIN_EXE_oos-update"))
+        .current_dir(&dir)
+        .args([&pack[..], &["--out", "x", "--release", "v0.3.0"]].concat())
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "a release without its attestation and key");
     std::fs::remove_dir_all(dir).unwrap();
 }

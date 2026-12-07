@@ -4,6 +4,7 @@
 //! Signed OOS updates with rollback (docs/update.md).
 //!
 //! - `pkg`: the signed package `.oosupd` (Ed25519 over a text header that names the image's SHA-256).
+//! - `release`: the release statement in that header: whether a package is a release of dekajoule/oos (ADR 0106).
 //! - `card`: the card layout, the image regions (`recovery` and the rollback slot in `backup`) and the boot magic.
 //! - `first`: the first install from the running stock system, without opening the scope.
 //! - `kexec`: the trial start of a new image by kexec, before recovery is written.
@@ -31,6 +32,7 @@ pub mod inflate;
 pub mod kexec;
 pub mod output;
 pub mod pkg;
+pub mod release;
 
 pub use card::Card;
 use card::{check_image, Region};
@@ -44,6 +46,14 @@ pub const TRUSTED_KEYS: &str = include_str!("../../../keys/update.pub");
 
 pub fn trusted_keys() -> Vec<[u8; 32]> {
     pkg::parse_keys(TRUSTED_KEYS)
+}
+/// The keys whose release statement marks a package as a release of dekajoule/oos (oos/keys/release.pub, ADR 0106).
+pub const RELEASE_KEYS: &str = include_str!("../../../keys/release.pub");
+/// The system.conf switch: `on` installs only checked releases from the web page and the shell (`release::admit`).
+pub const RELEASES_ONLY: &str = "update.releases_only";
+
+pub fn release_keys() -> Vec<[u8; 32]> {
+    pkg::parse_keys(RELEASE_KEYS)
 }
 
 /// One image the state knows.
