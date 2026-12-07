@@ -118,12 +118,6 @@ impl BatchRun {
         // hardware average: one frame, shown or not, the average cleared after a complete hold average
         let after = average(avg, (b, &p, count), self.dma.data(), bar);
         armed.took(b, &p, count);
-        // the next batch records while this one is decoded (after the LA read, which needs this record);
-        // not in average mode, where a clear may have to come first, and not where the deep measurements
-        // read the newest frame raw (its ring must stay for the replay at STOP)
-        if prearm_on() && avg.is_none() && !b.single && prearm_keeps_replay(b, &p, deep_want) {
-            super::plan::prearm(Io { state, bar, c2h, clock, out, n: seq_n, stamp }, next, &p, armed);
-        }
         let fb = seq::frame_bytes(b, &p);
         // decode before taking the lock: the UI must not wait for 100 k-point conversions;
         // every recorded frame was read; in average mode only the newest goes to the screen
@@ -135,7 +129,14 @@ impl BatchRun {
         let newest = (count > 0 && avail as u32 == count).then_some(*seq_n + avail as u64);
         self.fresh = Some((b.clone(), p, count, raw_frame.is_some(), stamp, newest));
         self.counters.acquire(avail as u64);
+        // sealed before the prearm: the successor's admission must not count the places no record filled
         self.reserved.seal(avail as u32);
+        // the next batch records while this one is decoded (after the LA read, which needs this record);
+        // not in average mode, where a clear may have to come first, and not where the deep measurements
+        // read the newest frame raw (its ring must stay for the replay at STOP)
+        if prearm_on() && avg.is_none() && !b.single && prearm_keeps_replay(b, &p, deep_want) {
+            super::plan::prearm(Io { state, bar, c2h, clock, out, n: seq_n, stamp }, next, &p, armed);
+        }
         // the newest record's place in the queue, funded with the batch (taken before the batch goes to the workers)
         let kept = self.reserved.retained();
         // batch mode (drawpipe.rs): the newest frame to the queue, the others with the buffer itself to the deposit

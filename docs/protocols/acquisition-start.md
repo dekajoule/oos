@@ -377,17 +377,17 @@ at its sample rate (a fixed depth can last far longer than the screen), and how 
 record (25 ms, `FILL_MS`; none when one record lasts that long, as for the fill wait itself), and the bytes of one
 record as read; a fresh arm takes them from the record of its settings (`seq::record_geometry`, before delay, LA and
 hardware average), an arm ahead from the configured record. The first batch of a view whose drawing is of another kind
-than the last measured (other channels, dots or lines, another acquisition mode, another picture size, the zoom
-switched or its channels, time base or size changed) arms the minimum of five
-frames; a view of the same kind is granted from the last cost scaled by the bytes of a record. Not yet verified on
-hardware. The workers apply the source plan to the frames they grant, not the ones planned, and freeze the screen step
-the batch is meant for from it; the frame count is not changed by it. When a batch has been read, OOS marks its source
-complete in the workers' record of it, without a register access, and seals the records the read delivered: the places
-armed that no record filled are given back to the workers' admission at once and counted nowhere. A batch read while no
-read-out buffer is free to read the next one into goes to the screen's queue, its records kept, instead of all but its
-newest being left out; a batch funded before its read always has one. Verified on the host against the simulated unit
-(ten armed, one read); not yet verified on hardware. This is a plan, not a measurement: the arm, the read and a slower
-trigger come on top. Not yet verified on hardware.
+than the last measured (other channels, dots or lines, another acquisition mode, another picture size, the zoom switched
+or its channels, time base or size changed) arms the minimum of five frames; a view of the same kind is granted from the
+last cost scaled by the bytes of a record. Not yet verified on hardware. The workers apply the source plan to the frames
+they grant, not the ones planned, and freeze the screen step the batch is meant for from it; the frame count is not
+changed by it. When a batch has been read, OOS marks its source complete in the workers' record of it, without a
+register access, and seals the records the read delivered: the places armed that no record filled are given back to the
+workers' admission at once and counted nowhere, before the next batch is armed ahead, so its admission does not count
+them. A batch read while no read-out buffer is free to read the next one into goes to the screen's queue, its records
+kept, instead of all but its newest being left out; a batch funded before its read always has one. Verified on the host
+against the simulated unit (ten armed, one read); not yet verified on hardware. This is a plan, not a measurement: the
+arm, the read and a slower trigger come on top. Not yet verified on hardware.
 
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the
