@@ -51,7 +51,8 @@ predates the fork. The fork's batch pipeline and sparse path neither cause nor f
 In dots mode a peak-detect pair is not two samples but the range of the samples it stands for. It is drawn as one
 vertical span over the columns it covers, from its minimum to its maximum.
 
-- `wave::Record::pairs`, set by `to_record` when it builds the pairs (not in High Res, which averages).
+- `wave::Record::pairs`, set by `to_record` when it builds the pairs (not in High Res, which averages, nor in Average,
+  which point-samples a frame of samples).
 - `Phosphor::draw_ex(.., pairs)`: with `m.dots && pairs` one span per pair. Vectors and plain dots unchanged.
 - Callers pass `rec.pairs`: `drawpipe::draw_frame`, `ui.rs` (main and zoom, running and stopped). `sparse::draw` passes
   false (interpolated points).

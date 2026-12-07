@@ -226,8 +226,12 @@ pub fn resample(
     // a Peak detect frame below the full rate holds minimum and maximum in turn (`frame_peak`): pairs at any number of
     // samples a point, or the points would interpolate between a minimum and a maximum (and miss a spike between
     // two points)
+    // Average point-samples a frame of samples at any density, as the stock firmware does: the mean of min/max pairs
+    // is a band as wide as the noise, not a thin trace (above the points' Nyquist rate a signal aliases). The pairs
+    // of an envelope (FPGA compression) stay pairs.
     let peak = frame_peak(f, m);
-    let pairs = (dt / f.dt >= 2.0 || peak) && m.acq != AcqMode::HiRes;
+    let average = m.acq == AcqMode::Average && !f.envelope;
+    let pairs = (dt / f.dt >= 2.0 || peak) && m.acq != AcqMode::HiRes && !average;
     let mut ch: [Vec<f32>; NCH] = Default::default();
     for c in 0..NCH {
         let v = &f.ch[c];
@@ -523,6 +527,41 @@ mod peak_below_the_full_rate {
         for p in pts.chunks(2).filter(|p| p.iter().all(|x| x.is_finite())) {
             assert!(p[0] < p[1], "{p:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dense_average {
+    use super::*;
+
+    // Break it catches: a record of several samples a point in Average made of min/max pairs, whose average is a band
+    // as wide as the noise instead of a thin trace; and an envelope (FPGA compression) point-sampled in Average.
+    #[test]
+    fn a_dense_average_record_holds_point_samples_not_min_max_pairs() {
+        // 1 us/div at 0.8 ns: 3.5 samples a point; no edge at the level, so the window stays at the hardware point
+        let mut m = Model { trig_level: 5.0, ..Model::default() };
+        m.tscale = tscales().iter().position(|&x| (x as f64 - 1e-6).abs() < 1e-9).unwrap();
+        let (n, dt, mut x) = (20_000usize, 0.8e-9, 99u32);
+        let v: Vec<f32> = (0..n)
+            .map(|k| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (k as f32 / 900.0).sin() + ((x >> 8) as f32 / (1 << 24) as f32 - 0.5) * 0.5
+            })
+            .collect();
+        let f = Arc::new(Frame { seq: 1, dt, pre: n / 2, ch: [v.clone(), vec![], vec![], vec![]], ..Frame::default() });
+        let (window, t_first) = (m.time_per_div() as f64 * HDIV as f64, -(m.time_per_div() as f64) * HDIV as f64 / 2.0);
+        assert!(window / 3600.0 / dt > 3.0);
+        assert!(to_record(&f, &m, 3600, window, t_first).pairs, "Normal: min/max pairs");
+        m.acq = AcqMode::Average;
+        let r = to_record(&f, &m, 3600, window, t_first);
+        assert!(!r.pairs && r.input == crate::wave::SampleKind::Raw);
+        // each point the linear interpolation of the samples at its place, bit for bit
+        for (k, y) in r.ch[0].iter().enumerate() {
+            let want = oos_dsp::interp::linear(&v, (n / 2) as f64 + (t_first + k as f64 * r.dt) / dt).unwrap();
+            assert_eq!(y.to_bits(), want.to_bits(), "point {k}");
+        }
+        let env = Arc::new(Frame { envelope: true, ..(*f).clone() });
+        assert!(to_record(&env, &m, 3600, window, t_first).pairs, "an envelope keeps its pairs");
     }
 }
 

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Tests of the software average's native record (#671): what the measurements read in Average, its alignment at the
-//! trigger, the depth limit and the start over at a new depth. The screen's average is in `acquisition_tests.rs`.
+//! trigger, the depth limit and the start over at a new depth. The screen's average is in `acquisition_tests.rs`, its
+//! thin trace on a dense record here.
 
 /// A frame of a 1 V sine of `per` samples a period rising through 0 V at sample `pre`, plus `noise` volts at most of
 /// noise from `seed`: 12.5 k points at 0.8 ns (1 us/div).
@@ -127,4 +128,44 @@ fn average_starts_the_native_record_over_at_a_new_depth() {
     let (vpp, _) = measured_vpp(&ui);
     assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.ch[0].len(), 6250);
     assert!(vpp < 2.2, "Pk-pk {vpp} V after 16 records at the new depth");
+}
+
+/// A noisy sine in Average at 1 us/div (3.5 samples a point) is drawn as a thin trace: the points are point samples, so
+/// their noise falls with the count, on the record path and on the queued frames' fold alike. Break it catches: a dense
+/// record folded into min/max pairs on any route, whose average is a band as wide as the noise.
+#[test]
+fn average_of_a_dense_noisy_sine_is_a_thin_trace() {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x - 1e-6).abs() < 1e-12).unwrap();
+    (ui.m.acq, ui.m.avg_count, ui.m.run, ui.m.trig_level) = (AcqMode::Average, 16, RunState::Run, 0.0);
+    // CH1 a 1 MHz sine with 0.25 V of noise, CH2 the same sine clean: the trigger on CH2 does not move with the noise
+    (ui.m.trig_src, ui.m.ch[1].on) = (1, true);
+    let mut seed = 5;
+    for k in 1..=48u64 {
+        let mut f = sine_frame(k, 6250, 1250.0, 0.25, &mut seed);
+        f.ch[1] = sine_frame(k, 6250, 1250.0, 0.0, &mut seed).ch[0].clone();
+        shared.lock().unwrap().queue.push_back(f);
+        // the first 16 one by one, then 8 a step
+        if k <= 16 || k % 8 == 0 {
+            ui.step(0.05);
+        }
+    }
+    let rec = ui.last[0].as_ref().unwrap();
+    assert!(!rec.pairs, "min/max pairs");
+    let off: Vec<f64> = rec.ch[0]
+        .iter()
+        .enumerate()
+        .filter(|(_, y)| y.is_finite())
+        .map(|(k, &y)| y as f64 - (std::f64::consts::TAU * (rec.t0 + k as f64 * rec.dt) / 1e-6).sin())
+        .collect();
+    let rms = (off.iter().map(|d| d * d).sum::<f64>() / off.len() as f64).sqrt();
+    // the lit rows of each column of the picture
+    let (w, h) = (ui.ph.w, ui.ph.h);
+    let mut rows: Vec<usize> = (0..w).map(|x| (0..h).filter(|&r| ui.ph.map[0][r * w + x] > 0).count()).collect();
+    rows.sort_unstable();
+    // min/max pairs: 0.19 V rms and 25 rows (half a division); point samples: 0.02 V and 3 rows
+    assert!(off.len() > 3000 && rms < 0.06, "{rms} V rms off the sine");
+    assert!(rows[w / 2] <= 8, "a band of {} rows", rows[w / 2]);
 }
