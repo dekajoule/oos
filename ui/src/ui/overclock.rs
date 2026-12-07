@@ -62,10 +62,7 @@ fn store(path: &str, hz: f64) -> std::io::Result<()> {
     };
     let new = with_adc_clock(&old, hz);
     if new.trim().is_empty() {
-        return match fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => oos_hal::fsutil::sync_dir(path.as_ref()),
-        };
+        return oos_hal::fsutil::remove_durable(path.as_ref());
     }
     oos_hal::fsutil::write_atomic(
         path.as_ref(),
