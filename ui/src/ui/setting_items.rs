@@ -522,8 +522,9 @@ mod tests {
         }
     }
 
-    /// The pane, the grid, the layout of the windows, the dock of the strip and the bus keep the statistics; a new
-    /// scale or time base starts them over.
+    /// The pane, the grid, the layout of the windows, the dock of the strip and the bus keep the statistics; what is
+    /// measured starts them over: a channel's scale and offset, the time base and its delay, the trigger level (not
+    /// rows of the settings table) and the acquisition mode.
     #[test]
     fn a_change_of_the_screen_keeps_the_statistics_a_new_scale_clears_them() {
         let mut ui = crate::ui::testkit::demo_ui();
@@ -541,7 +542,7 @@ mod tests {
             assert!(ui.setting_adjust(it, 1));
             assert_eq!(ui.results.rows.first().map_or(0, |r| r.n), more, "{:?} cleared the statistics", it);
         }
-        for it in [Item::ChScale(0), Item::HScale] {
+        for it in [Item::ChScale(0), Item::ChOffset(0), Item::HScale, Item::HDelay, Item::TrigLevel, Item::AcqMode] {
             assert!(count(&mut ui) >= 2);
             ui.adjust(it, 1);
             assert!(ui.results.rows.iter().all(|r| r.n == 0), "{:?} kept the statistics", it);
