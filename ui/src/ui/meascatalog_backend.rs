@@ -134,6 +134,7 @@ pub(in crate::ui) struct State {
     pending: VecDeque<(Key, Row)>,
     worker: Option<Worker<Job, Finished>>,
     submitted: usize,
+    prefer_pending: bool,
     stats_epoch: u64,
     sampled_capture: u64,
     stats: Vec<Job>,
@@ -160,10 +161,11 @@ impl State {
         self.versions.push(Version { id, owner, version: self.next_version });
         self.next_version
     }
-    fn submit(&mut self, mut job: Job) {
+    fn submit(&mut self, mut job: Job, statistics: bool) {
         job.cached = self.cache.iter().find(|old| old.key == job.key).map(|old| old.result.clone());
         if self.worker.get_or_insert_with(open_worker).submit(job).is_ok() {
             self.submitted += 1;
+            self.prefer_pending = statistics;
         }
     }
 
@@ -341,19 +343,22 @@ impl Ui {
     }
     fn submit_catalog_job(&self, state: &mut State, key: Key, tuple: Row, inputs: Vec<Input>) {
         if !state.worker.as_ref().is_some_and(Worker::busy) {
-            state.submit(Job {
-                row: tuple,
-                inputs,
-                model: state
-                    .stats
-                    .iter()
-                    .find(|job| job.key == key)
-                    .map_or_else(|| Arc::new(self.m.clone()), |job| job.model.clone()),
-                key,
-                cached: None,
-                capture: state.sampled_capture,
-                stats_epoch: state.stats_epoch,
-            });
+            state.submit(
+                Job {
+                    row: tuple,
+                    inputs,
+                    model: state
+                        .stats
+                        .iter()
+                        .find(|job| job.key == key)
+                        .map_or_else(|| Arc::new(self.m.clone()), |job| job.model.clone()),
+                    key,
+                    cached: None,
+                    capture: state.sampled_capture,
+                    stats_epoch: state.stats_epoch,
+                },
+                false,
+            );
         }
     }
     pub(in crate::ui) fn catalog_measurement_busy(&self) -> bool {
@@ -450,20 +455,24 @@ impl Ui {
                 self.accept_catalog_stat(row, value);
             }
         }
-        {
-            let mut state = self.azr.catalog_measurements.borrow_mut();
-            if !state.worker.as_ref().is_some_and(Worker::busy) {
-                if let Some(job) = state.stats.first().cloned() {
-                    state.submit(job);
-                }
-            }
-        }
         let pending = self.azr.catalog_measurements.borrow().pending.iter().map(|(_, row)| *row).collect::<Vec<_>>();
         for row @ (id, a, b, c, d) in pending {
             let current =
                 cat_from(id).and_then(|cat| self.catalog_snapshot(cat, [a, b, c, d]).ok().map(|(key, _)| key));
             let mut state = self.azr.catalog_measurements.borrow_mut();
             state.pending.retain(|(key, stored)| *stored != row || Some(key) == current.as_ref());
+        }
+        // Captures replace the statistics list, so always admitting its first job can strand an
+        // unchanged display key forever. Alternate successful admissions while both queues have
+        // work. A stable pending key gets a turn within two admissions per FIFO position,
+        // independent of capture replacement. Statistics also get at least every other turn.
+        {
+            let mut state = self.azr.catalog_measurements.borrow_mut();
+            if !state.worker.as_ref().is_some_and(Worker::busy) && (!state.prefer_pending || state.pending.is_empty()) {
+                if let Some(job) = state.stats.first().cloned() {
+                    state.submit(job, true);
+                }
+            }
         }
         let next = self.azr.catalog_measurements.borrow().pending.front().cloned();
         if let Some((_, (id, a, b, c, d))) = next {
@@ -997,6 +1006,40 @@ mod tests {
             assert_eq!(ui.results.rows[0].n, 2, "a final raw reread only replaces the view");
             assert!(jobs.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn catalog_pending_reference_progresses_during_live_replacement() {
+        let (mut ui, shared) = live_catalog();
+        let cat = tile(measures::power::RIPPLE);
+        put(&mut ui, 0, vec![0., 2., 0., 2.], 0., 1e-9);
+        ui.m.cat.push(row(cat));
+        let (worker, jobs, send) = Worker::manual();
+        ui.azr.catalog_measurements.borrow_mut().worker = Some(worker);
+        deliver(&mut ui, &shared, 3.);
+        let mut held = jobs.try_recv().unwrap();
+        let refs = [WaveId::Ref(0), WaveId::Ref(1), WaveId::Ref(2), WaveId::Ref(3)];
+        assert!(ui.catalog_reading(cat, refs).computing);
+        for peak in 4..=7 {
+            deliver(&mut ui, &shared, peak as f32);
+            assert!(jobs.try_recv().is_err(), "only one job may be outstanding");
+            assert!(send.send(held.finish()).is_ok());
+            ui.poll_catalog_measurements();
+            let reading = ui.catalog_reading(cat, refs);
+            if !reading.computing {
+                assert_eq!(reading.value, 2.);
+                assert_eq!(ui.results.rows[0].n, 0, "no superseded live capture counted");
+                let current = jobs.try_recv().expect("statistics must get a turn after the display");
+                assert_eq!(current.row, ui.m.cat[0]);
+                assert_eq!(current.capture, ui.counts.records);
+                assert!(send.send(current.finish()).is_ok());
+                ui.poll_catalog_measurements();
+                assert_eq!((ui.results.rows[0].n, ui.results.rows[0].sum), (1, peak as f64));
+                return;
+            }
+            held = jobs.try_recv().expect("pending work must be admitted");
+        }
+        panic!("stable reference still computing after four admissions");
     }
 
     fn manual_catalog_worker(ui: &mut Ui) -> impl Fn(&mut Ui) + use<> {

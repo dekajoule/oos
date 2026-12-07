@@ -885,6 +885,7 @@ fn scan_picture_wraps_and_fills_the_screen() {
         reread: false,
         origin: None,
         drawn: false,
+        full_rate: false,
         range: Default::default(),
         seq: 1,
         dt: 1e-3,
@@ -1130,6 +1131,45 @@ fn live_compression_plan_by_time_base() {
     let mut s = settings(&m, false);
     live_compress(&m, &mut s);
     assert_eq!(s.compress, 1);
+}
+
+// Break it catches: a factor computed for the step of the fine time base (the record's time/div) instead of the
+// time/div on screen. At 2.1 us/div on the 5 us step that gave k = 15, under two points (one pair) per column, and the
+// frames left the pairs path of the drawing (x per point above 0.5).
+#[test]
+fn live_compression_follows_the_fine_time_base() {
+    use crate::board::policy::compress::{k_for, POINTS_PER_COLUMN, SCREEN_COLUMNS};
+    let step = |t: f64| tscales().iter().position(|&x| (x as f64 - t).abs() < t * 1e-6).unwrap();
+    let compressed = |tscale: usize, tfine: f32| {
+        let m = Model { dots: Dots::Off, tscale, tfine, ..Default::default() };
+        let mut s = settings(&m, false);
+        live_compress(&m, &mut s);
+        let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
+        (m, s, p)
+    };
+    for (t, tfine) in [(5e-6, 0.42), (5e-6, 0.5), (2e-6, 0.6), (10e-6, 0.55), (100e-6, 0.21)] {
+        let (m, s, p) = compressed(step(t), tfine);
+        assert_eq!(s.tdiv, m.hw_time_per_div() as f64, "the record stays that of the step");
+        let per_column = p.rate as f64 * m.time_per_div() as f64 * HDIV as f64 / SCREEN_COLUMNS;
+        let points = per_column / s.compress as f64;
+        assert!(s.compress >= 2, "{t} s/div x {tfine}: k {}", s.compress);
+        assert!(
+            (POINTS_PER_COLUMN..2.0 * POINTS_PER_COLUMN).contains(&points),
+            "{t} s/div x {tfine}: k {}, {points} points per column",
+            s.compress
+        );
+        assert!(1.0 / points <= 0.5, "{t} s/div x {tfine}: the pairs path of drawpipe::draw_frame");
+    }
+    // 2.1 us/div at 1.25 GSa/s: 26.25 samples per column, k = 6 (the 5 us step alone gave 15)
+    let (m, s, p) = compressed(step(5e-6), 0.42);
+    assert_eq!((p.rate, s.compress), (1_250_000_000, 6), "{} s/div", m.time_per_div());
+    // on the steps the factor is that of the step
+    for tscale in 0..tscales().len() {
+        let (m, s, p) = compressed(tscale, 1.0);
+        if s.compress > 1 {
+            assert_eq!(s.compress, k_for(p.rate, tscales()[tscale] as f64, p.memsel), "{} s/div", m.time_per_div());
+        }
+    }
 }
 
 // Break it catches: with compression the unit default, a mode that must see every sample (or the records as raw
@@ -1619,6 +1659,43 @@ fn live_batches_need_no_stream_padding() {
     }
     assert!(checked > 1000 && la_seen, "{} set-ups checked, LA among them: {}", checked, la_seen);
     assert!(bad.is_empty(), "{} padded set-ups, e.g. {:?}", bad.len(), &bad[..bad.len().min(8)]);
+}
+
+// Break it catches: a decimated read flagged as one at the full rate (its trigger refinement would no longer search
+// up to half a screen), a full-rate read, raw or through the live compression, of one, two or four channels not
+// flagged, or the codes path's frame (`codes_into`) flagged otherwise than the decode's.
+#[test]
+fn a_read_at_the_full_rate_says_so() {
+    for (mask, rate, compress, full) in [
+        (1, 1_250_000_000u64, 1, true),
+        (1, 1_250_000_000, 4, true),
+        (3, 625_000_000, 1, true),
+        (0xf, 312_500_000, 8, true),
+        (1, 625_000_000, 1, false),
+        (1, 625_000_000, 4, false),
+        (3, 312_500_000, 1, false),
+        (0xf, 1_000_000, 1, false),
+    ] {
+        let r = hz::ratio(mask);
+        let p = hz::Params {
+            ratio: r,
+            rate,
+            memsel: 8000,
+            dot_fs: (1e15 / rate as f64) as u64,
+            seg: 0,
+            max_frames: 1,
+            pre: 4000,
+            post: 4000,
+        };
+        let s = Settings { mask, window: None, compress, header: false, ..Settings::default() };
+        let bytes = vec![0x5au8; oos_hal::dho::seq::frame_bytes(&s, &p)];
+        let f = decode(&bytes, &s, &p, 1);
+        assert_eq!((f.full_rate, f.envelope), (full, compress > 1), "mask {mask:#x} {rate} Sa/s k {compress}");
+        let mut g = Frame::default();
+        if super::decode::codes_into(&bytes, &s, &p, 1, &mut g).is_some() {
+            assert_eq!(g.full_rate, full, "codes path: mask {mask:#x} {rate} Sa/s");
+        }
+    }
 }
 
 #[test]

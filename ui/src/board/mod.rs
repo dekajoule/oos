@@ -283,6 +283,11 @@ pub struct Frame {
     /// the other readers without drawing or crediting it again. False on every other frame (scan, roll, decoded, test
     /// fixtures)
     pub drawn: bool,
+    /// read at the full ADC rate of the channel set (no decimation): the record's samples as they are, or the live
+    /// compression's min/max pairs of them (`envelope`). Its `pre` is the sample the trigger fired on, or its pair
+    /// (trigger.md 7), so the software edge trigger looks only near it (`wave::trig_near_only`). False on a decimated
+    /// read and wherever no record of the ADC stands behind the frame (roll, scan, demo, replay, capture memory)
+    pub full_rate: bool,
 }
 
 impl Frame {

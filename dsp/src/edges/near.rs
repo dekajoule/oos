@@ -17,8 +17,8 @@
 //! last bits (the running sum starts at another sample, the window offset is added in another order), far below 1e-6
 //! sample.
 //!
-//! A search whose span lies within the near window (the AC and LF-reject trigger coupling, `drawpipe::refine_edge` of
-//! oos-ui) is answered from the window alone, in the arithmetic of the wide search.
+//! A search whose span lies within the near window (`EdgeSeek::near`: `wave::trig_near_only` of oos-ui) is answered
+//! from the window alone, in the arithmetic of the wide search.
 
 use crate::edges::{trigger_edges, Edge};
 
@@ -38,6 +38,12 @@ impl EdgeSeek {
     /// The fields in the order `edge_smooth` took them as arguments.
     pub const fn new(level: f32, hyst: f32, rising: bool, either: bool, span: usize, l: usize) -> Self {
         EdgeSeek { level, hyst, rising, either, span, l }
+    }
+
+    /// The same search kept to the near window (`near_span`): a crossing further from the point is not taken. Where
+    /// oos-ui's `wave::trig_near_only` says so: AC and LF-reject coupling, a deep raw window, a full-rate read.
+    pub fn near(self) -> Self {
+        EdgeSeek { span: self.span.min(near_span(self.l)), ..self }
     }
 }
 
