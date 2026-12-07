@@ -85,7 +85,7 @@ in the README. How to use it: the guides listed on [[Home]].
 - Sine, square, ramp, pulse, noise, DC, arbitrary wave (also captured from a channel), AM, FM, PM
 
 **Remote control**
-- Web remote, SCPI over TCP, VXI-11, HiSLIP (on a computer), LXI identification, MCP for AI
+- Web remote, SCPI over TCP, VXI-11, HiSLIP (on the scope when switched on), LXI identification, MCP for AI
   assistants, SSH, mDNS and DNS-SD: every interface with its port is on [[Remote Control]], the commands on
   [[SCPI and VXI-11]]
 - None of them slows the scope down; all of them run over Ethernet and over WLAN with a TP-Link Archer TX10UB Nano, a TP-Link Archer T2U Nano or an RTL8188EU stick

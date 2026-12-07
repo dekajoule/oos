@@ -82,7 +82,7 @@ Installing OOS means that you accept in particular the following risks:
   the mains and all probes before you open it, and close it again before you connect mains. Only open it if you know
   how to do this safely.
 - **Network security.** Apart from SSH (password or key, [docs/network.md](docs/network.md) 7), the only shell on the
-  network, OOS has no authentication: SCPI, VXI-11, HiSLIP (on a computer), the web remote and MCP are open to everyone
+  network, OOS has no authentication: SCPI, VXI-11, HiSLIP (on the scope when switched on), the web remote and MCP are open to everyone
   who can reach the scope. The community signing key is public, so anyone on the network can also install an update.
   This holds for WLAN as well. **Connect the scope to a trusted bench network only, never directly to the internet.**
 - **Experimental settings.** System > Overclock (with `adc.overclock = on`) and `/oos/limits.conf` can change the sample

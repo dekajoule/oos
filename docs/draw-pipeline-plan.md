@@ -210,6 +210,22 @@ Every step removes what it replaces and declares `Behaviour: unchanged` with an 
 names changed timing, pictures, rounding or register sequences and their proof. Deterministic host tests use injected
 time and events. Unit acceptance measures the complete path; a worker-only gain cannot pass a source-service cell.
 
+### Step 2a: the newest record inside its batch, channel 1 dense
+
+The producer asks the workers once per batch, after its frame filters and before it feeds them, whether their view
+admits the newest record: channel 1 alone in view and record, not the software Average, the codes route
+(`Pipe::admits_newest`). The answer is the view's generation. It marks the queued copy `Frame::drawn`, puts the record
+in the workers' range, and goes with the batch (`Feed::newest`). A drawer draws that frame under that generation only
+and otherwise leaves it out once as an obsolete view, so a view change between admission and drawing never leaves a
+mark without its contribution. The screen keeps the marked copy as the record for measurements, history and
+decoders, draws and counts nothing of it, and the queue's counts skip it: the workers' merge or exclusion is its one
+outcome. The screen leaves the picture held as it is for that copy: the merge that brings the record renews it, as
+it does for the batch. A STOP read again keeps its own number for its data and carries the batch's
+(`Frame::origin`); it earns no credit, with or without `origin`: the acquisition it names has its own outcome
+wherever it was counted, used or left out, also where the screen never saw it. Changed: the newest dense channel-1
+record is drawn by the workers, not on the frame loop; proof: host tests of the producer, the drawers and the frame
+loop (see the pull requests); unit run pending.
+
 ### Step 3b: whole-path grant
 
 **What the planner can read today.**

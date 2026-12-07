@@ -101,7 +101,6 @@ impl Ui {
             self.azr.spec_reason = Some(reason);
             self.azr.spec = None;
             self.spec_restart();
-            self.azr.dist = None;
             self.azr.wf = None;
             self.azr.peaks.clear();
             self.azr.peak_rows.clear();

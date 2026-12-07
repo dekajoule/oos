@@ -176,6 +176,54 @@ fn the_pane_follows_a_square_wave_and_finds_its_harmonics() {
     assert!((u.strongest_line().unwrap().f - 200e3).abs() < 1e3);
 }
 
+/// The peak list keeps its rows and its facts in place while lines come and go: a row once listed stays free when its
+/// line goes, a line still being seen takes none, and a value not known yet keeps its row as a dash.
+#[test]
+fn the_peak_list_keeps_its_rows_and_facts_in_place() {
+    let mut u = crate::ui::testkit::demo_ui();
+    u.m.view = AView::Spectrum;
+    u.m.spec_dist = true;
+    u.step(0.04);
+    square_on_ch1(&mut u);
+    u.relayout();
+    u.analyzer_update();
+    let sp = u.azr.spec.clone().expect("a spectrum");
+    assert!(u.azr.dist.is_some());
+    let labels = |u: &Ui, pane: bool| u.spec_facts(&sp, pane).into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+    let known = labels(&u, false);
+    u.azr.dist = None;
+    assert_eq!(labels(&u, false), known, "distortion not measured yet: the same rows, with dashes");
+    assert!(labels(&u, true).len() < known.len(), "the pane shows no distortion");
+    let lines = |k: usize| -> Vec<_> {
+        (1..=k).map(|k| oos_dsp::spectrum::Marker { f: 200e3 * (2 * k - 1) as f64, dbv: -10.0 * k as f64 }).collect()
+    };
+    for pane in [false, true] {
+        if pane {
+            (u.m.view, u.m.pane) = (AView::Scope, tables::PANE_SPECTRUM);
+            u.relayout();
+        }
+        let b = if pane { u.spec_box(u.pane_rect(), true) } else { u.spec_box(u.plot.area, false) };
+        let facts = u.spec_facts(&sp, pane).len();
+        let rows = &mut u.azr.peak_rows;
+        rows.clear();
+        rows.update(WaveId::Ch(0), pane, &sp, &lines(3), 0.0);
+        let three = u.peak_list(&b, facts, pane);
+        assert_eq!(three.rows, 3, "pane {}", pane);
+        // one line goes for good, and a fourth one flickers without being listed: the list stays as it is
+        for k in 1..40 {
+            let found = if k % 2 == 0 { lines(2) } else { [lines(2), vec![lines(4)[3]]].concat() };
+            u.azr.peak_rows.update(WaveId::Ch(0), pane, &sp, &found, k as f64 * 0.1);
+            assert_eq!(u.peak_list(&b, facts, pane), three, "pane {} at {:.1} s", pane, k as f64 * 0.1);
+        }
+        assert_eq!(u.azr.peak_rows.rows().count(), 2, "released");
+        // a new start lists afresh
+        u.azr.peak_rows.clear();
+        u.azr.peak_rows.update(WaveId::Ch(0), pane, &sp, &lines(1), 5.0);
+        assert_eq!(u.peak_list(&b, facts, pane).rows, 1);
+        assert!(pane || three.facts > 0, "{:?}", three);
+    }
+}
+
 #[test]
 fn the_sort_button_works_by_touch_in_pane_and_view() {
     let mut u = crate::ui::testkit::demo_ui();

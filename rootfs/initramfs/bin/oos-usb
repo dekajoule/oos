@@ -5,15 +5,20 @@
 # and CSV files to it while it is there (System > Storage) and syncs after each file, so a stick can be pulled when the
 # scope is not saving. Log in /tmp/oos-usb.log.
 # While the card is being closed (/tmp/oos-closing, oos-ui's power-off and oos-data-close make it) nothing new is
-# mounted; the stick is unmounted and the answer goes to /tmp/oos-usb.closed: `unmounted` (or `idle`, no stick), or
-# `busy` when the unmount failed (oos-data-close then detaches it). docs/boot.md, "Closing the card".
+# mounted; the stick is unmounted and the answer goes to /tmp/oos-usb.closed: `unmounted` (or `idle`, no stick),
+# `busy` when the unmount failed (oos-data-close then detaches it), or `detached` when the unmount did not end within
+# WAIT and the stick was detached instead (oos-data-close reports it). docs/boot.md, "Closing the card".
 MP=${OOS_USB:-/mnt/usb}
 T=${OOS_TMP:-/tmp}
 SYS=${OOS_SYS:-/sys}
+# How long the unmount of a closing may take, in tenths of a second: oos-ui's drain waits 5 s for the answer, and the
+# mark is seen within one round of 2 s
+WAIT=${OOS_USB_WAIT:-20}
 mkdir -p $MP
 dev=
 bad=
 seen=
+ack=
 
 try() {
 	# the codepage has to be named: the kernel's default one is not built in
@@ -23,12 +28,40 @@ try() {
 	mount -t ext4 -o noatime,nodev,nosuid,noexec "/dev/$1" $MP 2>/dev/null
 }
 
+# umount ARGS within WAIT: 0 unmounted, 1 failed, 2 still running. A stick that hangs (a dead device, I/O that does
+# not end) keeps umount waiting in the kernel, where no signal ends it, and `timeout` would keep this script waiting
+# with it: the umount runs in the background, and only its result file is waited for.
+unmount() {
+	rm -f "$T/oos-usb.umount"
+	(umount "$@" 2>/dev/null; echo $? > "$T/oos-usb.umount") < /dev/null > /dev/null 2>&1 &
+	i=0
+	until [ -s "$T/oos-usb.umount" ]; do
+		[ $i -ge "$WAIT" ] && return 2
+		i=$((i + 1))
+		sleep 0.1
+	done
+	[ "$(cat "$T/oos-usb.umount")" = 0 ]
+}
+
+# The answer stays until the close ends: a later round without a stick does not turn `detached` into `idle`
 closing() {
-	if [ -z "$dev" ]; then ack=idle; elif umount $MP 2>/dev/null; then
-		echo "oos-usb: closing: $dev unmounted"
-		dev= ack=unmounted
-	else ack=busy; fi
-	echo $ack > "$T/oos-usb.closed"
+	if [ -n "$dev" ]; then
+		unmount $MP
+		case $? in
+		0)
+			echo "oos-usb: closing: $dev unmounted"
+			dev= ack=unmounted
+			;;
+		2)
+			# its writes may be lost; the lazy unmount can hang as well and is not waited for
+			echo "oos-usb: closing: $dev not unmounted within $((WAIT / 10)).$((WAIT % 10)) s, detached"
+			(umount -l $MP) < /dev/null > /dev/null 2>&1 &
+			dev= ack=detached
+			;;
+		*) ack=busy ;;
+		esac
+	fi
+	echo "${ack:-idle}" > "$T/oos-usb.closed"
 }
 
 while :; do
@@ -37,6 +70,8 @@ while :; do
 		sleep "${OOS_USB_ROUND:-1}"
 		continue
 	fi
+	# the close ended (a reopen): the next one answers anew
+	ack=
 	if [ -n "$dev" ] && [ ! -e "$SYS/class/block/$dev" ]; then
 		echo "oos-usb: $dev pulled"
 		umount -l $MP
