@@ -37,12 +37,7 @@ fn controller(sys: &Path, expected: &str) -> io::Result<()> {
         return Err(io::Error::other("card is a partition, not the whole SD device"));
     }
     let device = fs::canonicalize(sys.join("device"))?;
-    if device.components().any(|part| {
-        part.as_os_str()
-            .to_string_lossy()
-            .strip_prefix(expected)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    }) {
+    if crate::target::on_card_controller(&device, expected) {
         Ok(())
     } else {
         Err(io::Error::other("card is not on the board's SD controller"))

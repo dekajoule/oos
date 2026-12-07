@@ -17,11 +17,15 @@
 //! menu edits it on the keyboard, `:LABel:SHOW` sets a default label) and the old keys `ch<n>.vscale` and
 //! `ch<n>.bw20`.
 
-use super::{Arg, Choice, CustomIo, Scpi, Setting, Ty, Unknown, Val};
+use super::{Arg, Choice, CustomIo, Resets, Scpi, Setting, Ty, Unknown, Val};
 use crate::model::{AmpUnit, BWS, BW_20M, BW_FULL};
 
 /// The slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 6] = [&ON, &BW, &INVERT, &FINE, &UNIT, &EXPAND];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise: a channel's input and scale
+/// are what is measured.
+const RESETS: Resets = Resets::Statistics;
 
 /// Written first of a channel.
 pub const ON: [Setting; 1] = [Setting {
@@ -31,6 +35,7 @@ pub const ON: [Setting; 1] = [Setting {
     label: "Display",
     #[cfg(test)]
     doc: "Shows the channel. The menu switches on only the inputs the model has.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, n| Val::Bool(m.ch[n].on),
@@ -54,6 +59,7 @@ pub const UNIT: [Setting; 1] = [Setting {
     label: "Unit",
     #[cfg(test)]
     doc: "Supported channel unit. Use the configured unit when interpreting cursor/readout values.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, n| Val::Index(m.ch[n].unit as usize),
@@ -68,6 +74,7 @@ pub const BW: [Setting; 1] = [Setting {
     label: "Bandwidth",
     #[cfg(test)]
     doc: "The channel's bandwidth limit. OOS filtering extends stock choices.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, n| Val::Index(m.ch[n].bw),
@@ -82,6 +89,7 @@ pub const INVERT: [Setting; 1] = [Setting {
     label: "Invert",
     #[cfg(test)]
     doc: "Inverts the channel.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, n| Val::Bool(m.ch[n].invert),
@@ -97,6 +105,7 @@ pub const FINE: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "Fine vertical control, one switch for every channel: the scale steps through the rows of the calibration \
           instead of 1-2-5. Off keeps a fine scale until the next coarse step.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Bool(m.fine_v),
@@ -112,6 +121,7 @@ pub const EXPAND: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "Vertical expansion reference supported by the model, one switch for every channel: a change of scale keeps \
           the ground line or the screen centre in place.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Bool(m.v_expand_gnd),
