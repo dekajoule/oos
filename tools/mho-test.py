@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
-  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes] [--no-restart]
+  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty] [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
 acquisition N times in each of its variants, in turns: the default, without the ADCs' alignment measured
@@ -11,7 +11,8 @@ acquisition N times in each of its variants, in turns: the default, without the 
 After each start it steps through the time bases, the numbers of channels, the falling slope and two other trigger
 levels. With --pokes it runs instead, in the default only unless --variants names more, the experiments of `POKES`
 (set-up words written over the plan's through /oos/mho-poke, ui/src/board/mho/poke.rs, each at 1, 2 and 10 us/div)
-and a sweep of the trigger level at 1 and 10 us/div. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
+and a sweep of the trigger level at 1 and 10 us/div. With --duty (generator 1 only) it runs instead generator 1's
+pulse at five duty cycles, the rising slope at 2 and 10 us/div and the falling one at 10 us/div. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
 
@@ -195,6 +196,19 @@ def level_sweep(top, base):
     return out
 
 
+def duty_sweep():
+    """(name, s/div, commands, poke file) of one start with --duty: generator 1's 1 kHz pulse at 10 to 90 % duty, the
+    trigger at its middle. If the slope the board fires on below 1 GSa/s follows the signal's state when it arms
+    (issue #491), the frames on the wrong slope follow the duty; if it is chance, they stay about half."""
+    out = []
+    for duty in (10, 25, 50, 75, 90):
+        for slope, t in (("POSitive", 2e-6), ("POSitive", 1e-5), ("NEGative", 1e-5)):
+            out.append((f"duty{duty} {slope[:4].lower()} {t:g}", t,
+                        [":SOURce1:FUNCtion PULSe", f":SOURce1:FUNCtion:PULSe:DUTY {duty}", ":TRIGger:EDGE:LEVel 0",
+                         f":TRIGger:EDGE:SLOPe {slope}", f":TIMebase:MAIN:SCALe {t}"], None))
+    return out
+
+
 def poke(host, text):
     """Writes the poke file (removes it for none); the next plan reads it."""
     if text:
@@ -269,8 +283,12 @@ def main():
                    ", ".join(v for v in VARIANTS if v not in ("default", "align-off")))
     p.add_argument("--pokes", action="store_true",
                    help="try set-up words and trigger levels at the rates with frames on the wrong slope")
+    p.add_argument("--duty", action="store_true",
+                   help="generator 1's pulse at five duty cycles at the rates with frames on the wrong slope")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
+    if a.duty and (a.pokes or a.source != "gen"):
+        p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
     extra = [v for v in a.variants.split(",") if v]
     unknown = [v for v in extra if v not in VARIANTS]
     if unknown:
@@ -283,12 +301,12 @@ def main():
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
-    first = ["default"] if a.pokes else ["default", "align-off"]
+    first = ["default"] if a.pokes or a.duty else ["default", "align-off"]
     kinds = first + [v for v in extra if v not in first]
     runs = [None] if a.no_restart else [k for _ in range(a.starts) for k in kinds]
     print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else
                         "a probe from CH1 to the probe compensation output") + ", nothing else.")
-    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 6) * len(runs)} minutes) ")
+    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 10 if a.duty else 6) * len(runs)} minutes) ")
     scope = Scope(a.host, raw)
     lines = [f"mho-test {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%MZ}", build.strip(),
              f"source {a.source}, probe {probe}x, {FREQ:.0f} Hz square on CH1", ""]
@@ -318,7 +336,12 @@ def main():
         amp = levels[0] - levels[1]
         ok = True
         # every step of --pokes changes the time base from the one before, so the plan reads the poke file again
-        plan = pokes() + level_sweep(*levels) if a.pokes else [s + (None,) for s in steps(*levels)]
+        if a.pokes:
+            plan = pokes() + level_sweep(*levels)
+        elif a.duty:
+            plan = duty_sweep()
+        else:
+            plan = [s + (None,) for s in steps(*levels)]
         for label, tdiv, cmds, text in plan:
             if text is not None:
                 poke(a.host, text)
@@ -339,7 +362,10 @@ def main():
         try:
             if a.pokes:
                 poke(a.host, "")
+            if a.pokes or a.duty:
                 scope.w(":TIMebase:MAIN:SCALe 1e-6")
+            if a.duty:
+                scope.w(":SOURce1:FUNCtion SQUare")
             for c in (2, 3, 4):
                 scope.w(f":CHANnel{c}:DISPlay OFF")
             scope.w(":TRIGger:EDGE:SLOPe POSitive")

@@ -154,6 +154,9 @@ From mho-dev-72 on, `--pokes` runs one start of the default instead and tries se
 the square at 1 and 10 us/div (about 25 minutes). The summary counts the frames with the right edge at the trigger
 point, with the other one and with none. From mho-dev-73 on the screen does not show a frame with the other slope's
 edge at the trigger point (below 1 GSa/s about half of them on an MHO98, issue #491); the summary still counts them.
+`--duty` (generator 1 only) runs one start of the default with generator 1's 1 kHz pulse at 10, 25, 50, 75 and 90 %
+duty, the rising slope at 2 and 10 us/div and the falling one at 10 us/div (about 10 minutes per start): whether the
+frames on the other slope follow the time the signal spends high or low.
 
 ## Working on the MHO900
 
