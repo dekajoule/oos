@@ -300,3 +300,46 @@ pull request (`--runs 3`, the medians). The first release run with the tool writ
 `tools/bench-builds.sh` builds each ref (a commit, branch or tag, or `installed`) in a worktree of its own, deploys it
 to RAM, measures it, restores the installed oos-ui and prints the table of the two: the comparison of two builds on
 one unit, as #432 has it for 0.1.15, main and the fork.
+
+## Picture steadiness
+
+`tools/flicker-meter.py` puts numbers on the flicker of the screen without a camera, so that two builds can be
+compared on the same view. It only asks: `:SYSTem:PIPeline:PICTures?` every 10 ms (`--poll`), `:SYSTem:STATe?` once a
+second, `*IDN?` and a few setting queries (time base, acquisition type and depth, sweep, display type and persistence,
+graphics, the logic analyser of a DHO900, the channels shown) at the start and the end, and with `--shots S` a screenshot
+(`:DISPlay:DATA?`) every S seconds. It sets nothing, and it does not drain the error queue. The view is set by hand
+before the run; a run whose setting queries answer differently at the end is marked invalid and exits 1.
+
+```sh
+tools/flicker-meter.py --host IP --label main --out main.json          # 60 s of the view the screen shows
+tools/flicker-meter.py --host IP --shots 2 --label main --out main.json  # and a screenshot every 2 s
+tools/flicker-meter.py --compare main.json fix.json                    # the figures side by side, and fix / main
+```
+
+Each step of the screen is counted once by `PICTures?` ([scpi.md](scpi.md)): new, kept (late or no batch), blank or
+unknown. Polled faster than the steps come (about 30 a second), most polls see one step or none, which gives the
+sequence of picture kinds. The figures of a run, one summary line and `figures` in the JSON file:
+
+| Figure | What it is |
+|---|---|
+| `flips` | the share of steps whose kind differs from the step before (new, kept, blank); a poll that saw steps of several kinds counts the fewest changes they need |
+| `ambiguous` | the share of steps seen in such a mixed poll: how far `flips` is a lower bound |
+| `new`, `late` | the shares of steps with a new picture, and of steps that kept the picture while a batch waited |
+| `blank/min` | blank steps a minute: a picture with no waveform between drawn ones is the plainest flicker |
+| `new/s`, `new/s var` | new pictures a second, the mean and the variance over the whole seconds of the run |
+| `gap p95 ms`, `gap max ms` | the time between two new pictures, to the poll's resolution: a long gap is a visible stall |
+| `fps`, `step`, `render`, `present`, `gpu panel` | the mean frame rate and the 95th percentile of the smoothed times `:SYSTem:STATe?` gives once a second (`gpu panel` only while the GPU draws) |
+| `trace px cv`, `shot drops`, `shot diff` | with `--shots`: the pixels far from grey (the traces) in each screenshot, their coefficient of variation, the share of shots with less than half the median (a blank or partial picture caught), and the mean share of those pixels that changed between two shots |
+
+`--compare` prints every figure of both runs and the ratio b / a, and exits 2 when the model, the view, the run state,
+`--poll` or `--shots` differ or a run is invalid. What the figures do not say: whether the panel showed what the step
+drew (a tear or a half-drawn buffer on the panel is not seen by the counters), and the screenshot is the picture the
+screen drew, not the panel's light. `flips` depends on the view: when records come slower than the steps, every new
+picture is followed by kept ones, so it is compared between builds on the same view, never as an absolute. A
+screenshot takes about 0.2 s, during which no poll is made, so `--shots` raises `ambiguous`; compare runs with the same
+`--shots`. The polls cost the scope about 100 short answers a second.
+
+A fixed set of views keeps runs comparable; set each by hand (or load a saved setup) with the generator's square on
+CH1, as the bench does, and run 60 s per view: 1 channel at 1 us/div, 200 us/div and 1 ms/div, 4 channels at 1 us/div,
+Peak at 100 us/div, and one view with persistence on. Run it for a build that should change the delivery of pictures,
+before and after, and put the two summary lines and the table of `--compare` into the pull request.
