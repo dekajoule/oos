@@ -643,16 +643,20 @@ charged is never flipped. With every buffer in use the output takes no new pictu
 the step is counted at the output and as a refused `Presentation` charge, and the GPU route sends no frame that step.
 Acquisition is not held: `Presentation` does not block START and refuses no admission.
 
-A held step: before each charge the panel reads the flip events already in its DRM file, without waiting, so a late
-event retires its buffers even on the timer clock, where nothing else reads them between steps (`Display::charge`);
-only the panel reads them, as the monitor asks for no flip events and its copy of the file carries the panel's. When
-the panel still finds no free buffer on the GPU route, the monitor's picture holds too that step: it is not copied by
-the CPU from `cv`, which holds the last picture read back, not this step's. A screenshot asked for is kept until a
-step whose picture went to the panel (`Display::holding`; `Device::chores`), so it never saves an older `cv`. A
-monitor unplugged while the helper still makes a frame in one of its buffers (its ticket pending, or a collect failed
-and the helper not reaped) is closed only once that frame is collected or the helper reaped (`Display::in_gpu_work`;
-`Device::hdmi_watch` looks again the next frame), so its buffers are neither unmapped nor their charges given back
-while the helper may write them.
+A held step: on the timer clock the panel reads the flip events already in its DRM file before each charge, without
+waiting, so a late event retires its buffers, as nothing else reads them between steps (`Display::charge`). On the flip
+clock it does not: the frame loop's wait wakes on the file and `frame_due` reads it, flips and vblank alike, and a read
+inside the step would take the vblank event from both, delaying the next step and moving the pacer's anchor (`Device`
+says which clock runs, `Display::read_in_step`). Only the panel reads, as the monitor asks for no flip events and its
+copy of the file carries the panel's. When the panel still finds no free buffer on the GPU route, a monitor whose
+picture the GPU makes holds too that step, as no frame is sent; one the CPU draws (its own layout, the workspace, or
+the panel's picture read back every frame) goes on as in any step. A screenshot asked for is kept until a step whose
+picture went to the panel (`Display::holding`; `Device::chores`), so it never saves an older `cv`. A monitor unplugged
+while the helper still makes a frame in one of its buffers (its ticket pending, or a collect failed and the helper not
+reaped) is closed only once that frame is collected or the helper reaped (`Display::in_gpu_work`; `Device::hdmi_watch`
+looks again the next frame), so its buffers are neither unmapped nor their charges given back while the helper may
+write them. The two guards in `Device` (the screenshot's and the close's) are one condition each on these `Display`
+answers, which the tests below drive; `Device` itself needs the DRM device and the helper, and no host test reaches it.
 
 The helper's input lifetime, read before wiring retirement (`gpu/oos-gpu.c`): its layers and trace maps are copied
 into its half of the arena at `Gpu::submit`, so oos-ui's own maps are free when `submit` returns; the arena half is not
@@ -677,8 +681,10 @@ START's teardown passes with three `Presentation` charges; the delayed flip reti
 takes next, never the buffer whose collect failed; that one stays charged until its helper is reaped; the late event
 after a mode set, the monitor's proof by a later accepted flip, a buffer not filled never shown, a ledger found
 later, `a_buffer_in_helper_work_keeps_its_output`) and `ui/src/drm.rs` on a pipe in place of the DRM file, run in
-CI's Linux build (`free_reads_the_flip_events_that_came`: two flip events waiting and no buffer free, `free` takes
-the retired one, the monitor leaves the events to the panel; `an_output_with_a_frame_in_helper_work_is_not_closable`).
+CI's Linux build (`free_reads_the_flip_events_that_came`: on the timer clock, two flip events waiting and no buffer
+free, `free` takes the retired one, the monitor leaves the events to the panel;
+`on_the_flip_clock_free_leaves_the_events_to_the_frame_loop`: the flips' and the vblank's events stay in the file for
+the wait and `frame_due`; `an_output_with_a_frame_in_helper_work_is_not_closable`).
 Not verified on hardware.
 
 Left for 3b-2, in this order, one pull request each:

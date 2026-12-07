@@ -1100,6 +1100,8 @@ impl Device {
     /// asked for first.
     fn frame_due(&mut self) -> bool {
         let now = std::time::Instant::now();
+        // the panel's flip events: read by its charges on the timer, here and in the wait on the flip clock
+        self.disp.read_in_step(!self.flip_clock());
         if !self.flip_clock() {
             return pacing::look(pacing::steps(), None, now, self.last, false);
         }
@@ -1386,10 +1388,10 @@ impl Device {
                     self.hdmi_gpu = Some(hdmi_targets(g, h, self.hdmi_base)?);
                 }
                 // 3. this frame to the GPU, into a buffer charged for it; a shot waits for it. With every buffer in use
-                // the panel's picture holds, the monitor's too (not the CPU's copy of an older `cv`), and a shot waits
-                // for a step whose frame was sent (`chores`)
+                // the panel's picture holds, the monitor's too when the GPU makes it (not the CPU's copy of an older
+                // `cv`), and a shot waits for a step whose frame was sent (`chores`)
                 let Some(b) = self.disp.free() else {
-                    hdmi_done = true;
+                    hdmi_done = self.hdmi_gpu == Some(true) && hdmi_frame;
                     return Ok(());
                 };
                 let full = gfx::Rect::new(0, 0, self.cv.w, self.cv.h);

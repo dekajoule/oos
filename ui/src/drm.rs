@@ -216,6 +216,9 @@ pub struct Display {
     flips_out: u32,
     /// how often a flip event came later than `wait_flip` waited (said on stderr at 1, 2, 4, ...)
     flips_late: u32,
+    /// a charge reads the flip events that came (`read_in_step`): on the timer clock, where nothing else reads them
+    /// between steps; not on the flip clock, where the frame loop's wait wakes on them and `frame_due` reads them
+    read_in_step: bool,
     use_flip: bool,
     /// the vblank event asked for (`ask_vblank`) and not read yet: when it was asked for
     vblank_asked: Option<std::time::Instant>,
@@ -279,6 +282,7 @@ impl Display {
             scan: Scanout::new(0),
             flips_out: 0,
             flips_late: 0,
+            read_in_step: true,
             use_flip: true,
             vblank_asked: None,
             vblank: None,
@@ -454,11 +458,13 @@ impl Display {
                 self.scan.attach(l);
             }
         }
-        // the flips whose events have come retire their buffers first, without waiting: on the timer clock nothing
+        // on the timer clock the flips whose events have come retire their buffers first, without waiting: nothing
         // else reads them before the GPU route's next charge, and a late event read only by `wait_flip` would leave
-        // the shown buffer and two queued ones charged for ever. Only an output with flip events asked for reads
-        // the file: the monitor's flips ask for none, and the events on its copy of the file are the panel's
-        while self.flips_out > 0 && self.read_events(0) {}
+        // the shown buffer and two queued ones charged for ever. Not on the flip clock: the vblank event read here
+        // would no longer wake the frame loop's wait nor be timed by `frame_due`, which reads the flips' events too.
+        // Only an output with flip events asked for reads the file: the monitor's flips ask for none, and the events
+        // on its copy of the file are the panel's
+        while self.read_in_step && self.flips_out > 0 && self.read_events(0) {}
         let abandoned = self.scan.abandoned;
         self.scan.reaped(HELPERS.reaped());
         let (i, held) = (self.scan.charge(filler), self.scan.held);
@@ -548,6 +554,12 @@ impl Display {
     /// The number of the last vblank event read since the last call.
     pub fn take_vblank(&mut self) -> Option<u64> {
         self.vblank.take()
+    }
+
+    /// Whether a charge reads the flip events that came: on (the default) while the frame clock is on its timer, off
+    /// on the flip clock, whose wait and `frame_due` read the DRM file (`Device::frame_due`).
+    pub fn read_in_step(&mut self, on: bool) {
+        self.read_in_step = on;
     }
 
     /// A page flip whose event has not come yet: the panel takes no new picture before it.
@@ -778,6 +790,7 @@ mod tests {
             scan: Scanout::new(3),
             flips_out: 0,
             flips_late: 0,
+            read_in_step: true,
             use_flip: true,
             vblank_asked: None,
             vblank: None,
@@ -785,6 +798,28 @@ mod tests {
             fit: None,
             bars: 0,
         }
+    }
+
+    /// A DRM_EVENT_CRTC_SEQUENCE for vblank `seq` (`drm_event_crtc_sequence`, 32 bytes).
+    fn vblank_event(seq: u64) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[..4].copy_from_slice(&3u32.to_ne_bytes());
+        e[4..8].copy_from_slice(&32u32.to_ne_bytes());
+        e[24..].copy_from_slice(&seq.to_ne_bytes());
+        e
+    }
+
+    /// The panel: the first picture shown, then `flips` flips asked for with their events, every buffer in use.
+    fn full_panel(fd: File, flips: u32) -> Display {
+        let mut panel = output(fd);
+        let first = panel.charge(Filler::Cpu).unwrap();
+        panel.scan.show(first);
+        for _ in 0..flips {
+            let i = panel.charge(Filler::Cpu).unwrap();
+            assert!(panel.scan.queue(i));
+            panel.flips_out += 1;
+        }
+        panel
     }
 
     /// A DRM_EVENT_FLIP_COMPLETE as the kernel writes it (`drm_event_vblank`, 32 bytes).
@@ -804,15 +839,10 @@ mod tests {
         let (rx, mut tx) = std::io::pipe().unwrap();
         let rx = File::from(std::os::fd::OwnedFd::from(rx));
         let mut monitor = output(rx.try_clone().unwrap());
-        let mut panel = output(rx);
-        // the first picture by the mode set; a flip whose event was late, then the next one accepted
-        let first = panel.charge(Filler::Cpu).unwrap();
-        panel.scan.show(first);
-        for _ in 0..2 {
-            let i = panel.charge(Filler::Cpu).unwrap();
-            assert!(panel.scan.queue(i));
-            panel.flips_out += 1;
-        }
+        // on the timer clock (the default): the first picture by the mode set; a flip whose event was late, then
+        // the next one accepted
+        let mut panel = full_panel(rx, 2);
+        let first = panel.scan.shown().unwrap();
         assert_eq!(panel.free(), None, "every buffer in use, no event yet: the picture holds");
         assert!(panel.holding());
         // both flips complete; their events wait in the file
@@ -824,6 +854,25 @@ mod tests {
         assert!(!panel.holding());
         assert_eq!((panel.flips_out, b), (0, first), "both events read by the panel, none by the monitor");
         assert!(panel.scan.shown().is_some_and(|s| s != first));
+    }
+
+    // Break it catches (review of #932, round 2): on the flip clock a charge that reads the DRM file takes the
+    // vblank event asked for with the flip's: the frame loop's wait no longer wakes on it, and `frame_due` times it
+    // only at the next wake-up, which delays the step and moves the pacer's anchor.
+    #[test]
+    fn on_the_flip_clock_free_leaves_the_events_to_the_frame_loop() {
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let mut panel = full_panel(File::from(std::os::fd::OwnedFd::from(rx)), 2);
+        panel.read_in_step(false);
+        tx.write_all(&flip_event()).unwrap();
+        tx.write_all(&vblank_event(42)).unwrap();
+        tx.write_all(&flip_event()).unwrap();
+        assert_eq!(panel.free(), None, "the picture holds this step");
+        assert_eq!((panel.flips_out, panel.take_vblank()), (2, None), "nothing read in the step");
+        // `frame_due` on the flip clock: the events are still there, the vblank with them
+        assert!(panel.read_events(0), "the file still wakes the frame loop's wait");
+        assert_eq!((panel.flips_out, panel.take_vblank()), (0, Some(42)));
+        assert!(panel.free().is_some(), "the retired buffers are free for the next step");
     }
 
     // Break it catches (review of #932): a monitor unplugged while the helper still makes a frame in one of its
