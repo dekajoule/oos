@@ -8,6 +8,7 @@
 //! injected (`Steps::set_now`).
 
 use super::ledger::{ceiling, target, Ledger, Owner};
+use super::record::{Record, Stage};
 use super::*;
 use crate::board::pipe::Workers;
 use crate::pacing::{Snapshot, Steps};
@@ -269,7 +270,7 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
     c.acquire(10);
     let fed = pipe.feed_reserved(Box::new(Raw(10)), (1, 0, 10, 0, 0), None, decode, None, Some(a)).expect("funded");
-    assert_eq!((fed.target, ledger.reserved()), (Some(11), 50));
+    assert_eq!((fed.record.as_ref().and_then(|r| r.target), ledger.reserved()), (Some(11), 50));
     let mut helper = Helper::default();
     while pipe.help(&mut helper) {}
     drop(fed);
@@ -281,9 +282,90 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     drop(b);
     assert_eq!((ledger.reserved(), ledger.admissions().1), (0, 2));
     // a merge in its step, or without a target, is not late
-    ledger.presented(Some(13), 13);
+    ledger.presented(Some(&Record::new((99, 12, 0), Some(13), [0; 5], steps)), 13);
     ledger.presented(None, 13);
     assert_eq!(ledger.lateness(), (1, 2));
+}
+
+// Break it catches (draw-pipeline plan, step 3b, proposed readings): deadlines not worked back from the target (the
+// draw's at the target's start, the source's and the intake's the batch's drawing earlier, the merge's and the
+// output's at its end), a late stage found out of dependency order, or a late publication named after a stage that
+// was in time.
+#[test]
+fn the_stage_deadlines_work_back_from_the_target_and_the_first_late_stage_names_the_delay() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Record>(), 152, "the layout the plan states");
+    let at = Snapshot { step: 10, next_ns: 101 * MS, period_ns: 30 * MS };
+    assert_eq!(Record::deadlines(at, 11, 2 * MS), [99 * MS, 99 * MS, 101 * MS, 131 * MS, 131 * MS]);
+    assert_eq!(Record::deadlines(at, 13, 2 * MS)[2], 161 * MS, "two steps on: two periods later");
+    let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+    let r = Record::new((1, 10, 3), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    for (stage, t) in [(Stage::Source, 98), (Stage::Intake, 100), (Stage::Draw, 102)] {
+        steps.set_now(t * MS);
+        r.done(stage);
+    }
+    steps.set_now(103 * MS);
+    r.done(Stage::Source);
+    assert_eq!(r.completed(Stage::Source), Some(98 * MS), "the first completion stays");
+    assert_eq!(r.published(11), None, "published in its step: not late");
+    // the source in time, the intake and the drawing both late: the earlier of the two
+    let late = Record::new((2, 10, 3), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    steps.set_now(98 * MS);
+    late.done(Stage::Source);
+    steps.set_now(103 * MS);
+    late.done(Stage::Intake);
+    late.done(Stage::Draw);
+    assert_eq!(
+        (late.published(12), late.first_late()),
+        (Some((1, Stage::Intake)), Some(Stage::Intake)),
+        "ties: the earlier"
+    );
+    let in_time = Record::new((3, 10, 3), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    steps.set_now(99 * MS);
+    for stage in [Stage::Source, Stage::Intake, Stage::Draw] {
+        in_time.done(stage);
+    }
+    assert_eq!(in_time.published(13), Some((2, Stage::Merge)), "nothing before it late: the merge");
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `late_batch_keeps_target`, the part before the barrier): a batch whose
+// drawing is withheld across steps losing its identity or its target, its successor admitted as if it were drawn, its
+// late publication not named after the stage that was late, or published or counted twice.
+#[test]
+fn late_batch_keeps_target() {
+    let (pipe, c, steps) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
+    let ask = crate::board::pipe::Ask { source, ..ask(50, 3, false) };
+    let (_, r) = Pipe::admit(&pipe, ask).expect("admitted");
+    let rec = r.record().cloned().expect("a record");
+    let frozen = (rec.id, rec.step, rec.gen, rec.target, rec.deadline);
+    assert_eq!((rec.step, rec.target, rec.deadline[2]), (10, Some(11), 101 * MS), "the draw due at step 11's start");
+    // the board reads it (source) and feeds it (intake), both in time; nobody draws it yet
+    let mut board = crate::board::pipe::Reservation::new(Box::new(r));
+    steps.set_now(100_200_000);
+    board.read();
+    let r = board.into_any().and_then(|r| r.downcast::<ledger::Reservation>().ok()).map(|r| *r);
+    let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
+    c.acquire(10);
+    steps.set_now(100_400_000);
+    let fed = pipe.feed_reserved(Box::new(Raw(10)), (1, 0, 10, 7, 41), None, decode, None, r).expect("funded");
+    assert_eq!((rec.identity(), rec.completed(Stage::Draw)), ((41, 7), None));
+    // two steps pass with its drawing withheld: the successor is admitted less what is still to draw, the record stays
+    steps.set_now(168 * MS);
+    steps.publish(Snapshot { step: 12, next_ns: 201 * MS, period_ns: 33_333_333 });
+    assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(40), "50 less the 10 not drawn");
+    assert_eq!((rec.id, rec.step, rec.gen, rec.target, rec.deadline), frozen);
+    // drawn now, merged in step 12: one step late, the drawing named
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    drop(fed);
+    assert_eq!(rec.completed(Stage::Draw), Some(168 * MS));
+    let mut ph = crate::wave::Phosphor::new(970, 448);
+    let mut merge = || pipe.merge(&mut ph, None, &mut crate::wave::Renew::Keep, &mut [0; 4], &mut (0.0, 0.0));
+    assert_eq!((merge().frames, rec.first_late()), (10, Some(Stage::Draw)));
+    assert_eq!(merge(), Merged::default(), "published once");
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 1), [0, 0, 1, 0, 0]));
 }
 
 // Break it catches: a target guessed while the view's cost is not measured (the draw time unknown), or none taken from

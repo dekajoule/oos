@@ -371,7 +371,8 @@ points at its sample rate (a fixed depth can last far longer than the screen), a
 the first record (25 ms, `FILL_MS`; none when one record lasts that long, as for the fill wait itself). A fresh arm
 takes the plan of the batch read last under the same settings; before one is read there is none. The workers apply it
 to the frames they grant, not the ones planned, and freeze the screen step the batch is meant for from it; the frame
-count is not changed by it. This is a plan, not a measurement: the arm, the read and a slower trigger come on top. Not
+count is not changed by it. When a batch has been read, OOS marks its source complete in the workers' record of it,
+without a register access. This is a plan, not a measurement: the arm, the read and a slower trigger come on top. Not
 yet verified on hardware.
 
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
