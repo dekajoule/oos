@@ -75,7 +75,7 @@ impl Run {
             ch.on = c == 0;
         }
         let want = settings(&m, false);
-        let p = oos_hal::dho::hz::prep(want.mask, oos_hal::dho::seq::tdiv_fs(want.tdiv), want.depth, 0);
+        let p = oos_hal::dho::seq::record_geometry(&want).unwrap();
         let scene = Scene {
             volts: Box::new(|_, _| 0.0),
             la: None,

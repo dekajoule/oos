@@ -10,7 +10,8 @@ With Memory on Auto the hardware source records what `board::dho::hw::settings` 
 it is short, else 100,000 points (`LIVE_DEPTH`), longer with a trigger delay. From 10 us/div on that record spans 1.0
 to 2.5 screens, because `hz::prep` sets the rate from the depth and the 1-2-5 grid of `modify_rate` rounds it down.
 At slow time bases the record length then caps the waveform rate: 8 ms per record at 500 us/div, of which 5 ms are on
-screen.
+screen. The 8 ms are computed from the depth and the rate (100,000 points at 12.5 MSa/s), not measured; how far they
+limit the waveform rate on the unit is not measured either (ADR 0015).
 
 A record of the screen and the margin of `screen_margin` at the same rate would be shorter, but `hz::prep` gives a
 shorter depth another rate, mostly one the SPU dividers cannot make (70,312 points at 500 us/div ask for
