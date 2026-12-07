@@ -609,14 +609,31 @@ ceiling and admission tests, and `ui/src/board/dho/hw/grant_tests.rs::every_admi
 `ui/src/board/dho/hw/grant_tests.rs::a_fresh_admission_with_the_la_plans_the_configured_record` (with the LA and CH1
 shown, a fresh admission's plan is that of the configured record, at half the rate). Not verified on hardware.
 
+**3b-2, landed: the admission funds the path's storage.** A reservation is funded (`Reservation::fund`) with every
+charge its batch needs before it is read, or with none of them: the `Samples` charge of its buffer as before, the
+`Retained` charge of its newest record, which the queue to the screen takes for it
+(`board::pipe::Reservation::retained`, `Queue::push_back_held`), and in the software Average the `Contribution` charges
+of its runs, one per `AVG_CLAIM` records, which go with the batch to its drawers (`Batch::runs`) and back with it when
+unused. The Average's batch is no longer than the runs the screen has room for, and is declined below the legal minimum.
+A refusal of any owner leaves the batch unarmed (a fresh arm) or unread (one armed ahead) and is counted per owner; what
+the call would have taken goes back. The drawers' sets need no charge per batch: one per drawer, one it folds and the
+screen's two are bounded by the drawers, not by the batches (`Mail::bound`); the runs may take their room, and a set
+refused there leaves its records out under NoBuffer, counted. `Presentation` is not funded by an admission: a full
+output holds its picture (overload policy), and its owner comes with the output's ownership. The reader-place bound of
+3b-1 stays: a batch armed ahead is funded only before its read. Changed: in the Average, a batch waits for the screen's
+room for its runs instead of being read and left out under NoBuffer; a record queued as the newest of its batch is
+charged before the read. Proof: host tests `ui/src/drawpipe/grant_tests.rs` (`whole_path_fits`: a withheld charge of
+`Samples`, `Retained` or `Contribution` admits nothing and keeps no other charge, a full output refuses nothing; each
+owner within its bound with the largest map and run mix, runs and sets across a change from the Average to maps) and
+`ui/src/board/dho/hw/grant_tests.rs::a_withheld_charge_gives_zero_arms` (zero arms with the readers' buffer or the
+queue's last place withheld). Not verified on hardware.
+
 Left for 3b-2, in this order, one pull request each:
 
-1. The Retained, Contribution and Presentation charges inside the admission (`whole_path_fits`: a withheld charge
-   arms nothing; each owner's live slots within the fixture).
-2. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
+1. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
    the output's service joins the target (`scanout_retires_after_flip`).
-3. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
-4. Progress under full pools (`full_pools_make_progress`).
+2. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
+3. Progress under full pools (`full_pools_make_progress`).
 
 ## Open questions
 
