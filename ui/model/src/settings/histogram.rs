@@ -6,13 +6,17 @@
 //! `store::setup_text` that writes it, so the keys of a setup file keep their order.
 //!
 //! Still written out by hand: `:HISTogram:ENABle` (a switch on the same setting: on keeps the direction and starts
-//! with Vertical from Off), and `:HISTogram:SOURce` (the measurement source; setting it switches the channel on).
+//! with Vertical from Off; it starts over what the row does), and `:HISTogram:SOURce` (the measurement source;
+//! setting it switches the channel on, and starts the statistics over).
 
-use super::{CustomIo, Scpi, Setting, Ty, Val};
+use super::{CustomIo, Resets, Scpi, Setting, Ty, Val};
 use crate::model::Hist;
 
 /// The slice, for the docs table and the SCPI handler.
 pub const SLICES: [&[Setting]; 1] = [&HIST];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise.
+const RESETS: Resets = Resets::picture("the histogram is drawn over the trace; the measurements do not read it");
 
 /// The histograms by their place in the menu.
 const ALL: [Hist; 3] = [Hist::Off, Hist::Vertical, Hist::Horizontal];
@@ -25,6 +29,7 @@ pub const HIST: [Setting; 1] = [Setting {
     label: "Histogram",
     #[cfg(test)]
     doc: "The waveform histogram of the Display menu: off, vertical or horizontal.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Index(ALL.iter().position(|&h| h == m.hist).unwrap_or(0)),

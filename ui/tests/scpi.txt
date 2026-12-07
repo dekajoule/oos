@@ -157,6 +157,7 @@ scpi $S/scpi-answers.txt :SYSTem:PIPeline:STAGes?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline:COUNt?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline:PICTures?
 scpi $S/scpi-answers.txt :SYSTem:GRAPhics?
+scpi $S/scpi-answers.txt :SYSTem:CARD?
 scpi $S/scpi-answers.txt :SYSTem:AOUTput?
 scpi $S/scpi-answers.txt :DEBug:SLOTs?
 scpi $S/scpi-answers.txt :SYSTem:DEBug:UART?

@@ -118,12 +118,6 @@ impl BatchRun {
         // hardware average: one frame, shown or not, the average cleared after a complete hold average
         let after = average(avg, (b, &p, count), self.dma.data(), bar);
         armed.took(b, &p, count);
-        // the next batch records while this one is decoded (after the LA read, which needs this record);
-        // not in average mode, where a clear may have to come first, and not where the deep measurements
-        // read the newest frame raw (its ring must stay for the replay at STOP)
-        if prearm_on() && avg.is_none() && !b.single && prearm_keeps_replay(b, &p, deep_want) {
-            super::plan::prearm(Io { state, bar, c2h, clock, out, n: seq_n, stamp }, next, &p, armed);
-        }
         let fb = seq::frame_bytes(b, &p);
         // decode before taking the lock: the UI must not wait for 100 k-point conversions;
         // every recorded frame was read; in average mode only the newest goes to the screen
@@ -135,9 +129,19 @@ impl BatchRun {
         let newest = (count > 0 && avail as u32 == count).then_some(*seq_n + avail as u64);
         self.fresh = Some((b.clone(), p, count, raw_frame.is_some(), stamp, newest));
         self.counters.acquire(avail as u64);
-        // batch mode (drawpipe.rs): the newest frame to the queue, the others with the buffer itself to the
-        // deposit workers, the next batch read into a buffer they gave back
+        // sealed before the prearm: the successor's admission must not count the places no record filled
+        self.reserved.seal(avail as u32);
+        // the next batch records while this one is decoded (after the LA read, which needs this record);
+        // not in average mode, where a clear may have to come first, and not where the deep measurements
+        // read the newest frame raw (its ring must stay for the replay at STOP)
+        if prearm_on() && avg.is_none() && !b.single && prearm_keeps_replay(b, &p, deep_want) {
+            super::plan::prearm(Io { state, bar, c2h, clock, out, n: seq_n, stamp }, next, &p, armed);
+        }
+        // batch mode (drawpipe.rs): the newest frame to the queue, the others with the buffer itself to the deposit
+        // workers, the next batch read into a buffer they gave back. Without one to swap in (a batch funded before
+        // its read always has one: its readers' place) the batch takes the queue route, every record kept
         let pipe = crate::board::pipe::workers().filter(|x| after.is_none() && avail > 1 && x.accepting());
+        let swap = pipe.and_then(|x| self.swap_buffer(x));
         // the raw newest frame stands for the newest compressed one (same record)
         let raw_frame = raw_frame.filter(|_| avail as u32 == count);
         let newest_raw = raw_frame.is_some();
@@ -149,7 +153,7 @@ impl BatchRun {
         let f0_edge = frame0_check_wanted(avail, f0_drop, p.memsel)
             .then(|| edge_check(&decode(&self.dma.data()[..fb], b, &p, 0), b));
         let f0_left = frame0_left_out(avail, f0_drop, f0_edge);
-        let mut frames: Vec<Frame> = if let Some(pipe) = pipe {
+        let mut frames: Vec<Frame> = if let (Some(pipe), Some(next)) = (pipe, swap) {
             *seq_n += avail as u64;
             // the record of measurements: with the ADC-core correction, as on the path without batches
             let mc = lock(out).cores;
@@ -173,41 +177,34 @@ impl BatchRun {
                                 && frame1_off_trigger(&decode(&self.dma.data()[fb..2 * fb], b, &p, 0), b))
                     }
                 };
-            let next = pipe.take_buffer().and_then(|x| x.downcast::<oos_hal::dho::bus::DmaBuf>().ok()).map(|x| *x);
-            let next = next.or_else(|| self.new_buffer());
-            match next {
-                Some(next) => {
-                    let full = std::mem::replace(&mut self.dma, next);
-                    let ((bs, ps), (cs, cp)) = ((b.clone(), p), (b.clone(), p));
-                    let codes: crate::board::pipe::CodesInto =
-                        Arc::new(move |c: &[u8], f: &mut Frame| codes_into(c, &cs, &cp, 0, f));
-                    // frame 0 left out as on the path without batches (issue #5; unit 2026-11-16: the
-                    // one stray frame of 7,075 in batch mode was frame 0 of its batch), unless its edge
-                    // check kept it; a frame 1 off the trigger takes frame 0 with it (the workers take a
-                    // run of frames); frame 1 itself is counted here only when the workers hold it
-                    let f1_fed = f1_off && avail > 2;
-                    left.filtered = (f0_left || f1_off) as usize + f1_fed as usize;
-                    if f1_fed {
-                        frame1_left_out(frame1_left_out_unseen(avail, true));
-                    }
-                    let admitted = admit_newest(pipe, &mut newest, !newest_raw && !(avail == 2 && f1_off));
-                    pipe.feed(crate::board::pipe::Feed {
-                        raw: Box::new(full),
-                        fb,
-                        first: left.filtered,
-                        frames: if admitted.is_some() { avail } else { avail - 1 },
-                        stamp,
-                        // the newest frame (avail - 1) has the number `seq_n`
-                        seq0: *seq_n + 1 - avail as u64,
-                        newest: admitted.map(|g| (avail - 1, g)),
-                        decode: Arc::new(move |c: &[u8], f: &mut Frame| decode_into(c, &bs, &ps, 0, f)),
-                        codes: Some(codes),
-                        pool: POOL,
-                        reservation: std::mem::take(&mut self.reserved),
-                    });
-                }
-                None => self.counters.exclude_intake(crate::board::pipe::Cause::NoBuffer, avail as u64 - 1),
+            let full = std::mem::replace(&mut self.dma, next);
+            let ((bs, ps), (cs, cp)) = ((b.clone(), p), (b.clone(), p));
+            let codes: crate::board::pipe::CodesInto =
+                Arc::new(move |c: &[u8], f: &mut Frame| codes_into(c, &cs, &cp, 0, f));
+            // frame 0 left out as on the path without batches (issue #5; unit 2026-11-16: the
+            // one stray frame of 7,075 in batch mode was frame 0 of its batch), unless its edge
+            // check kept it; a frame 1 off the trigger takes frame 0 with it (the workers take a
+            // run of frames); frame 1 itself is counted here only when the workers hold it
+            let f1_fed = f1_off && avail > 2;
+            left.filtered = (f0_left || f1_off) as usize + f1_fed as usize;
+            if f1_fed {
+                frame1_left_out(frame1_left_out_unseen(avail, true));
             }
+            let admitted = admit_newest(pipe, &mut newest, !newest_raw && !(avail == 2 && f1_off));
+            pipe.feed(crate::board::pipe::Feed {
+                raw: Box::new(full),
+                fb,
+                first: left.filtered,
+                frames: if admitted.is_some() { avail } else { avail - 1 },
+                stamp,
+                // the newest frame (avail - 1) has the number `seq_n`
+                seq0: *seq_n + 1 - avail as u64,
+                newest: admitted.map(|g| (avail - 1, g)),
+                decode: Arc::new(move |c: &[u8], f: &mut Frame| decode_into(c, &bs, &ps, 0, f)),
+                codes: Some(codes),
+                pool: POOL,
+                reservation: std::mem::take(&mut self.reserved),
+            });
             // two frames: the newest is frame 1
             if avail == 2 && f1_off {
                 frame1_left_out(false);
@@ -247,6 +244,13 @@ impl BatchRun {
             self.single_wait = Some((stamp, clock.now_us()));
         }
         queue(out, frames, count, left, self.counters);
+    }
+
+    /// A buffer to read the next batch into while `x` have this one: one back from them, else one more while fewer
+    /// than `POOL` are made; None when every buffer is still with them.
+    fn swap_buffer(&mut self, x: &dyn crate::board::pipe::Workers) -> Option<DmaBuf> {
+        let back = x.take_buffer().and_then(|b| b.downcast::<DmaBuf>().ok()).map(|b| *b);
+        back.or_else(|| self.new_buffer())
     }
 
     /// One more read-out buffer while fewer than `POOL` are made (the bound the workers' ledger is given with each

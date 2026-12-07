@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The menu rows of the settings table (settings.rs): kind, label, value, options and a step, from the row of each
-//! item. What a change sets off besides `settings_changed` is here, per item.
+//! item. What a change sets off besides what its row makes start over (`Setting::resets`, `settings_changed_by`) is
+//! here, per item.
 
 use super::*;
 use crate::settings::Setting;
@@ -146,24 +147,19 @@ impl Ui {
     pub(super) fn setting_adjust(&mut self, it: Item, d: i32) -> bool {
         let Some((s, n)) = row(it) else { return false };
         let before = (s.get)(&self.m, n);
+        let bode_mode = self.m.bode_mode;
         s.step(&mut self.m, n, d);
         match it {
-            // The renderer reads the grid style directly.
-            Item::GridStyle => return true,
-            // the statistics card follows the dock the strip uses; moving the strip does not change what was measured
-            // (no `settings_changed`)
+            // the statistics card follows the dock the strip uses
             Item::StripDock => {
                 self.workspace.measure_docked = true;
                 self.workspace.measure_float = None;
                 self.relayout();
-                return true;
             }
-            // a new density sets the windows, the lower pane and the panel bars up; the rest stays as it is (no
-            // `settings_changed`), as before the table
+            // a new density sets the windows, the lower pane and the panel bars up
             Item::WinLayout => {
                 self.full.asked = false;
                 self.apply_density();
-                return true;
             }
             // Split takes the new pane as the one it keeps, with two stacked traces for none
             Item::PaneSel => {
@@ -186,7 +182,7 @@ impl Ui {
                 if self.m.hdmi == HdmiMode::Layout {
                     self.toast("HDMI Layout: a second picture each monitor frame, the panel may get fewer frames");
                 }
-                self.settings_changed();
+                self.settings_changed_by(s.resets);
                 self.sync_full();
                 return true;
             }
@@ -208,25 +204,12 @@ impl Ui {
             Item::MaskInvert => self.build_mask(),
             // the menu's Single also starts the acquisition
             Item::TrigMode if self.m.trig_mode == TrigMode::Single => self.m.run = RunState::Run,
-            // the hardware switches of the Acquire menu leave the rest as it is (no `settings_changed`), as before
-            // the table
-            Item::AcqAvgHw => {
-                if self.m.avg_hw && !board().avg_hw(&self.m) {
-                    self.toast("HW average needs a count of 2..1024 and ordinary records: software average");
-                }
-                return true;
+            Item::AcqAvgHw if self.m.avg_hw && !board().avg_hw(&self.m) => {
+                self.toast("HW average needs a count of 2..1024 and ordinary records: software average")
             }
-            // the points of the last sweep are of the other mode; the Bode page leaves the rest as it is (no
-            // `settings_changed`), as before the table
-            Item::BodeMode => {
-                if (s.get)(&self.m, n) != before {
-                    self.bode.points.clear();
-                    self.bode.cursor = 0;
-                }
-                return true;
-            }
-            // an analyser page starts its averaging again and leaves the rest as it is (no `settings_changed`), as
-            // before the table
+            // the points of the last sweep are of the other mode, as with `:BODE:MODE`
+            Item::BodeMode => self.bode_mode_changed_from(bode_mode),
+            // an analyser page starts its averaging again
             Item::SpecCenter
             | Item::SpecWin
             | Item::SpecTrace
@@ -244,10 +227,7 @@ impl Ui {
             | Item::EyeHp
             | Item::PowMode
             | Item::PowFline
-            | Item::PowFsw => {
-                self.ana_restart(it);
-                return true;
-            }
+            | Item::PowFsw => self.ana_restart(it),
             // a new place moves the eye: `eye_set_place` compares it with the old one, and keeps the eye beside the
             // trace when there is no room under it; Full, Side and Under also bring a floated eye back into its place
             Item::EyePlace => {
@@ -255,31 +235,13 @@ impl Ui {
                 (s.put)(&mut self.m, n, before);
                 self.workspace.eye_float = None;
                 self.eye_set_place(place);
-                return true;
             }
-            // the rest of the Bode page, likewise
-            Item::BodeStart
-            | Item::BodeStop
-            | Item::BodePoints
-            | Item::BodeAmp
-            | Item::BodeLink
-            | Item::BodeSwTime
-            | Item::BodeSwLog
-            | Item::BodeUnit
-            | Item::BodeAmpUnit
-            | Item::BodeSyncEdge
-            | Item::BodeSyncLvl
-            | Item::BodeRef => return true,
-            // the bus on the plot is drawn from the record as it is (no `settings_changed`), as before the table
-            Item::BusOn | Item::BusPos | Item::BusRw => return true,
-            Item::AcqSegHw => {
-                // the other limit applies from now on
-                self.m.segments = self.seg_count();
-                return true;
-            }
+            // the other limit applies from now on
+            Item::AcqSegHw => self.m.segments = self.seg_count(),
             _ => {}
         }
-        self.settings_changed();
+        // what the row's change makes start over (settings.rs, `Setting::resets`), as its SCPI command does
+        self.settings_changed_by(s.resets);
         true
     }
 }
@@ -390,13 +352,17 @@ mod tests {
         })
     }
 
+    /// The menu item of a row; a numbered row by the item of its first instance.
+    fn item_of(s: &Setting) -> Item {
+        let it = ITEMS.iter().find(|(_, k)| *k == s.key).map(|(i, _)| *i);
+        let it = it.or_else(|| NUMBERED.iter().find(|(_, k)| *k == s.key).map(|(f, _)| f(0)));
+        it.unwrap_or_else(|| panic!("{}: no menu item in ITEMS or NUMBERED", s.key))
+    }
+
     #[test]
     fn every_row_has_its_item_and_a_step_changes_it() {
         for s in crate::settings::all() {
-            // a numbered row by the item of its first instance
-            let it = ITEMS.iter().find(|(_, k)| *k == s.key).map(|(i, _)| *i);
-            let it = it.or_else(|| NUMBERED.iter().find(|(_, k)| *k == s.key).map(|(f, _)| f(0)));
-            let it = it.unwrap_or_else(|| panic!("{}: no menu item in ITEMS or NUMBERED", s.key));
+            let it = item_of(s);
             assert!(in_a_menu(it), "{:?} is in no menu", it);
             let mut u = crate::ui::testkit::demo_ui();
             assert_eq!(u.item_label(it), s.label);
@@ -410,6 +376,176 @@ mod tests {
             if !s.is_number() {
                 assert!(u.options(it).contains(&u.value(it)), "{:?}", it);
             }
+        }
+    }
+
+    /// A running Single that has seen its trigger, a drawn picture and counted statistics.
+    fn armed(ui: &mut Ui) {
+        (ui.m.trig_mode, ui.m.run) = (TrigMode::Single, RunState::Run);
+        ui.single_armed = true;
+        ui.dirty_map = false;
+        ui.results.rows = vec![MStat { n: 7, ..MStat::default() }];
+    }
+
+    /// What started over since `armed`: the picture, the Single (while it is still a running Single), the statistics.
+    fn started_over(ui: &Ui) -> (bool, Option<bool>, bool) {
+        let single = ui.m.trig_mode == TrigMode::Single && ui.m.run == RunState::Run;
+        (ui.dirty_map, single.then_some(!ui.single_armed), ui.results.rows.is_empty())
+    }
+
+    /// A change of a row starts over what the row says (`Setting::resets`), in the menu as over SCPI: `Statistics`
+    /// the picture, an armed Single and the statistics of the measurements, `Picture` the first two, `Nothing` none
+    /// of them.
+    #[test]
+    fn a_row_resets_alike_in_the_menu_and_over_scpi() {
+        use crate::settings::testkit::{changed, GROUPS};
+        use crate::settings::Resets;
+        use crate::ui::testkit::{q, scpi_session};
+        // a row whose menu action draws the plot anew by itself: the dock of the strip resizes the plot, and
+        // `relayout` makes new phosphor maps for the new size (the Single and the statistics stay)
+        const REDRAWS_ITSELF: [&str; 1] = ["strip_dock"];
+        let expected = |s: &Setting, ui: &Ui, menu: bool| {
+            let single = ui.m.trig_mode == TrigMode::Single && ui.m.run == RunState::Run;
+            match s.resets {
+                Resets::Statistics => (true, single.then_some(true), true),
+                Resets::Picture { .. } => (true, single.then_some(true), false),
+                Resets::Nothing { .. } => (menu && REDRAWS_ITSELF.contains(&s.key), single.then_some(false), false),
+            }
+        };
+        for (slices, root, _, _) in GROUPS {
+            for s in slices.iter().flat_map(|g| g.iter()) {
+                let mut ui = crate::ui::testkit::demo_ui();
+                armed(&mut ui);
+                assert!(ui.setting_adjust(item_of(s), 1), "{}", s.key);
+                assert_eq!(started_over(&ui), expected(s, &ui, true), "{}: the menu row", s.key);
+                let crate::settings::Scpi::Cmd(c) = s.scpi else { continue };
+                let (mut sc, mut ui, cv) = scpi_session();
+                armed(&mut ui);
+                let cmd = format!("{}:{} {}", root.replace("<n>", "1"), c, s.query(&changed(s, 0), 0));
+                assert_eq!(q(&mut sc, &mut ui, &cv, &cmd), "", "{}", cmd);
+                assert_eq!(started_over(&ui), expected(s, &ui, false), "{}: {}", s.key, cmd);
+            }
+        }
+    }
+
+    /// A row whose value a measurement reads (the settings key of its module, `MeasModule::settings` in measures/,
+    /// which the catalog keeps its results by) changes what is measured: its change starts the statistics over. The
+    /// rows are found from the readers, each instance changed by a step of its menu.
+    #[test]
+    fn a_row_a_measurement_reads_starts_the_statistics_over() {
+        use crate::settings::testkit::{changed, instances};
+        use crate::settings::Resets;
+        let read = |m: &Model| {
+            let key = |module: &&dyn crate::measures::MeasModule| {
+                let mut v = vec![];
+                module.settings(m, &mut v);
+                v
+            };
+            crate::measures::MODULES.iter().map(key).collect::<Vec<_>>()
+        };
+        let default = read(&Model::default());
+        let mut found = vec![];
+        for s in crate::settings::all() {
+            if instances(s).any(|n| read(&changed(s, n)) != default) {
+                assert_eq!(
+                    s.resets,
+                    Resets::Statistics,
+                    "{}: a measurement reads it, its change keeps the statistics",
+                    s.key
+                );
+                found.push(s.key);
+            }
+        }
+        // the inputs of the jitter and the power measurements of the catalog; the list only shows that the readers
+        // were found, the rule above holds for any row
+        let expected = [
+            "eye_more ber",
+            "eye_more pn_lo",
+            "eye_more pn_hi",
+            "eye_more npj",
+            "eye_more notch",
+            "eye_more hp",
+            "power_more fline",
+            "power_more fsw",
+        ];
+        assert_eq!(found, expected);
+    }
+
+    /// `:HISTogram:ENABle` is a switch on the row of `:HISTogram:TYPE`: on and off start over what the menu's
+    /// Histogram does (the picture and a Single, not the statistics). `:HISTogram:SOURce` sets the measurement source
+    /// and starts them over.
+    #[test]
+    fn the_histogram_switch_resets_as_its_menu_row() {
+        use crate::ui::testkit::{q, scpi_session};
+        let picture = (true, Some(true), false);
+        for (from, d, to) in [(Hist::Off, 1, Hist::Vertical), (Hist::Vertical, -1, Hist::Off)] {
+            let mut ui = crate::ui::testkit::demo_ui();
+            ui.m.hist = from;
+            armed(&mut ui);
+            assert!(ui.setting_adjust(Item::Histogram, d));
+            assert_eq!(ui.m.hist, to);
+            assert_eq!(started_over(&ui), picture, "the menu from {:?}", from);
+        }
+        let commands = [
+            (Hist::Off, ":HIST:ENAB ON", Hist::Vertical, picture),
+            (Hist::Horizontal, ":HIST:ENAB OFF", Hist::Off, picture),
+            (Hist::Vertical, ":HIST:SOUR CHAN2", Hist::Vertical, (true, Some(true), true)),
+        ];
+        for (from, cmd, to, expected) in commands {
+            let (mut sc, mut ui, cv) = scpi_session();
+            ui.m.hist = from;
+            armed(&mut ui);
+            assert_eq!(q(&mut sc, &mut ui, &cv, cmd), "", "{}", cmd);
+            assert_eq!(ui.m.hist, to, "{}", cmd);
+            assert_eq!(started_over(&ui), expected, "{}", cmd);
+        }
+    }
+
+    /// A new Bode mode clears the points of the last sweep, which are of the mode before, in the menu as with
+    /// `:BODE:MODE`; the same mode set again keeps them.
+    #[test]
+    fn a_new_bode_mode_clears_the_last_sweep_in_the_menu_and_over_scpi() {
+        use crate::ui::testkit::{q, scpi_session};
+        let swept = |ui: &mut Ui| {
+            ui.bode.points = vec![(1e3, -3.0, 45.0), (1e4, -20.0, 90.0)];
+            ui.bode.cursor = 1;
+        };
+        let mut ui = crate::ui::testkit::demo_ui();
+        swept(&mut ui);
+        assert!(ui.setting_adjust(Item::BodeMode, 1));
+        assert!(ui.bode.points.is_empty() && ui.bode.cursor == 0, "the menu kept the points");
+        for (cmd, cleared) in [(":BODE:MODE LOOP", false), (":BODE:MODE PSRR", true)] {
+            let (mut sc, mut ui, cv) = scpi_session();
+            swept(&mut ui);
+            assert_eq!(q(&mut sc, &mut ui, &cv, cmd), "", "{}", cmd);
+            assert_eq!((ui.bode.points.is_empty(), ui.bode.cursor == 0), (cleared, cleared), "{}", cmd);
+        }
+    }
+
+    /// The pane, the grid, the layout of the windows, the dock of the strip and the bus keep the statistics; what is
+    /// measured starts them over: a channel's scale and offset, the time base and its delay, the trigger level (not
+    /// rows of the settings table) and the acquisition mode.
+    #[test]
+    fn a_change_of_the_screen_keeps_the_statistics_a_new_scale_clears_them() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.m.meas = vec![(Meas::Vpp, WaveId::Ch(0))];
+        let count = |ui: &mut Ui| {
+            for _ in 0..4 {
+                ui.step(0.05);
+            }
+            ui.results.rows.first().map_or(0, |r| r.n)
+        };
+        for it in [Item::PaneSel, Item::GridStyle, Item::GridBright, Item::WinLayout, Item::StripDock, Item::BusOn] {
+            let n = ui.results.rows.first().map_or(0, |r| r.n);
+            let more = count(&mut ui);
+            assert!(more > n, "{:?}: no new results", it);
+            assert!(ui.setting_adjust(it, 1));
+            assert_eq!(ui.results.rows.first().map_or(0, |r| r.n), more, "{:?} cleared the statistics", it);
+        }
+        for it in [Item::ChScale(0), Item::ChOffset(0), Item::HScale, Item::HDelay, Item::TrigLevel, Item::AcqMode] {
+            assert!(count(&mut ui) >= 2);
+            ui.adjust(it, 1);
+            assert!(ui.results.rows.iter().all(|r| r.n == 0), "{:?} kept the statistics", it);
         }
     }
 }

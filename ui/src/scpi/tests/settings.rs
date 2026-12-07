@@ -398,9 +398,12 @@ fn grid_style_keeps_measurement_statistics() {
         ui.step(0.05);
     }
     assert!(stats(&ui).iter().all(|row| row.0 >= 2));
+    let counted = stats(&ui);
     line(&mut s, &mut ui, &cv, ":DISP:GBR 50");
     assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:GBR?"), "50");
-    assert!(stats(&ui).iter().all(|row| row.0 == 0), "grid brightness resets both statistics rows");
+    assert_eq!(stats(&ui), counted, "grid brightness keeps the statistics rows");
+    line(&mut s, &mut ui, &cv, ":CHAN1:SCAL 2");
+    assert!(stats(&ui).iter().all(|row| row.0 == 0), "a new V/div resets both statistics rows");
 }
 
 #[test]
