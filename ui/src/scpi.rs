@@ -329,7 +329,7 @@ impl Scpi {
     }
 
     /// A row of the settings table (settings.rs) answers the query or takes the argument. A taken value marks settings
-    /// changed except for the grid style, which the renderer reads directly. An invalid value is refused with -224.
+    /// changed as far as the row says (`Setting::resets`), as its menu row does. An invalid value is refused with -224.
     fn setting_cmd(&mut self, ui: &mut Ui, row: &crate::settings::Setting, query: bool, arg: &str) -> Option<Vec<u8>> {
         if query {
             return Some(row.query(&ui.m, 0).into_bytes());
@@ -338,19 +338,30 @@ impl Scpi {
             self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
             return None;
         }
-        if row.key != "grid" {
-            ui.mark_changed();
-        }
+        ui.mark_changed_by(row.resets);
         None
     }
 
     /// A command that sets one value: `v` is its argument parsed, which `set` takes into `ui` and marks the model
     /// changed; an argument that did not parse (`None`) is refused with -224 and changes nothing.
     fn set_arg<T>(&mut self, ui: &mut Ui, arg: &str, v: Option<T>, set: impl FnOnce(&mut Ui, T)) -> Option<Vec<u8>> {
+        self.set_arg_by(ui, arg, v, crate::settings::Resets::Statistics, set)
+    }
+
+    /// `set_arg` of a command that sets a row of the settings table another way than its own command (an alias):
+    /// the change starts over what the row's does (`Setting::resets`).
+    fn set_arg_by<T>(
+        &mut self,
+        ui: &mut Ui,
+        arg: &str,
+        v: Option<T>,
+        resets: crate::settings::Resets,
+        set: impl FnOnce(&mut Ui, T),
+    ) -> Option<Vec<u8>> {
         match v {
             Some(v) => {
                 set(ui, v);
-                ui.mark_changed();
+                ui.mark_changed_by(resets);
             }
             None => self.push_err(format!("-224,\"Illegal parameter value\" {}", arg)),
         }

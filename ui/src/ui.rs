@@ -943,6 +943,12 @@ impl Ui {
         self.settings_changed();
     }
 
+    /// `mark_changed` of a row of the settings table: what its change makes start over (`Setting::resets`), as the
+    /// menu row does.
+    pub fn mark_changed_by(&mut self, resets: crate::settings::Resets) {
+        self.settings_changed_by(resets);
+    }
+
     pub fn toast(&mut self, s: &str) {
         self.toast = Some((s.to_string(), self.now + 2.5));
     }

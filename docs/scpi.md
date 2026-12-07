@@ -332,7 +332,7 @@ input, the output, the generator with its address and `:BODE:GENerator`, and the
 <!-- settings:bode:begin -->
 | Command | Takes | Setup key | Bode menu | What it does |
 | --- | --- | --- | --- | --- |
-| `:BODE:MODE[?]` | `LOOP`, `PSRR`, `IMPedance` | `bode_mode` | Mode | What a sweep stores in the middle field of each point: the gain of a control loop in dB, the power-supply rejection (the negated gain) in dB, or for an impedance the linear ratio of output to input, not ohms. A free sweep always measures the gain. |
+| `:BODE:MODE[?]` | `LOOP`, `PSRR`, `IMPedance` | `bode_mode` | Mode | What a sweep stores in the middle field of each point: the gain of a control loop in dB, the power-supply rejection (the negated gain) in dB, or for an impedance the linear ratio of output to input, not ohms. A free sweep always measures the gain. A new mode clears the points of the last sweep. |
 | `:BODE:UNIT[?]` | `DB`, `RATio` | `bode_unit` | Gain unit | How the plot, the cursor and the title show the gain: in dB, 20 log10(Vout/Vin), or as the linear ratio Vout/Vin (for PSRR Vin/Vout), whatever the mode measures. The CSV file and `:BODE:DATA?` keep what the mode stores. The menu changes it on an odd step. |
 | none | a choice of the menu: `:BODE:AMPLitude` is always Vpp | `bode_amp_unit` | Amp unit | Whether the menu shows and the number pad takes the amplitude peak to peak or as RMS, Vrms = Vpp / (2 sqrt 2) for the sine of the sweep. The generator gets Vpp either way. The menu changes it on an odd step. |
 | none | none yet: the page is set in its menu and by a setup file | `bode` (start) | Start freq | The first frequency of the sweep. The menu steps 1-2-5 and keeps it at or below half the stop. |
@@ -659,6 +659,16 @@ command does not take is refused with `-224`.
 | `:MEASure:INDicator[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `meas_labels` | Labels on trace | Draws the labels of the measurements on the trace; `:CURSor:MEASure:INDicator[?]` is the same switch. |
 | none | a choice of the screen's layout, not of the measurement | `strip_dock` | Dock | Where the strip of results docks to the plot; the menu steps to the end of the list and stops. |
 <!-- settings:measure:end -->
+
+A command that sets something starts the statistics over when it changes what is measured: the channels, the time
+base, the trigger, the acquisition, math, the DVM and the counter, the mask test and the LA. A row of the settings
+tables in this file says itself what its change starts over (`Setting::resets`, `ui/model/src/settings.rs`), the same
+for its command as for its menu row: the `:DISPlay` rows, `:HISTogram:TYPE`, `:MEASure:INDicator` and the `:BODE` rows
+keep the statistics, and so does `:HISTogram:ENABle`, a switch on the row of `:HISTogram:TYPE`; `:HISTogram:SOURce`
+sets the measurement source and starts them over. A row whose value a measurement of the catalog reads (the eye
+page's BER, phase noise band, NPJ, notch and high-pass, the power page's line and switching frequency) starts them
+over too. `:DISPlay:VIEW <n>` keeps them when view n shows the same measurements as the view before, over
+the same window (the zoom, while the measurements read the screen).
 
 Statistics count accepted observations. A stopped reference can have a valid current value with count0 after reset. Worker completion, polling and panning do not by themselves add observations. The existing SCREEN/NONE gate and per-row settings still determine each result; OPC does not wait for background analysis.
 

@@ -9,11 +9,14 @@
 //! (wave sources), their thresholds (the menu steps by a 25th of the scale of the line, which for a reference slot is
 //! not in the model) and the kind (I2C is the only one, the menu has no row for it).
 
-use super::{CustomIo, Scpi, Setting, Ty, Val};
+use super::{CustomIo, Resets, Scpi, Setting, Ty, Val};
 use crate::model::{BUS_POS_MAX, BUS_POS_MIN};
 
 /// The slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 3] = [&ON, &POS, &RW];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise.
+const RESETS: Resets = Resets::nothing("the bus is drawn from the record as it is");
 
 /// Written first of the bus.
 pub const ON: [Setting; 1] = [Setting {
@@ -23,6 +26,7 @@ pub const ON: [Setting; 1] = [Setting {
     label: "Bus",
     #[cfg(test)]
     doc: "Draws the bus on the plot: the words of I2C from a clock and a data line, in hex.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Bool(m.bus.on),
@@ -37,6 +41,7 @@ pub const POS: [Setting; 1] = [Setting {
     label: "Position",
     #[cfg(test)]
     doc: "Where the bus is drawn, in divisions above the centre; the menu steps by a tenth of a division.",
+    resets: RESETS,
     accept: None,
     step: Some(|m, _, d| Val::F32((m.bus.pos + 0.1 * d as f32).clamp(BUS_POS_MIN, BUS_POS_MAX))),
     get: |m, _| Val::F32(m.bus.pos),
@@ -51,6 +56,7 @@ pub const RW: [Setting; 1] = [Setting {
     label: "R/W bit",
     #[cfg(test)]
     doc: "Whether the address byte shows the read/write bit or only the seven bits of the address.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Bool(m.bus.addr_rw),

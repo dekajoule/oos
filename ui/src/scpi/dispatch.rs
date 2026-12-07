@@ -673,9 +673,13 @@ impl Scpi {
             if kw(nodes[1], "DATA") && query {
                 return Some(t(&ui.bode_text()));
             }
-            // the mode of the settings table (settings/bode.rs)
+            // the rows of the settings table (settings/bode.rs); a new mode clears the points of the last sweep, as
+            // its menu row does
             if let Some(row) = crate::settings::command(&crate::settings::bode::SLICES, &nodes[1..]) {
-                return Some(self.setting_cmd(ui, row, query, arg));
+                let mode = ui.m.bode_mode;
+                let answer = self.setting_cmd(ui, row, query, arg);
+                ui.bode_mode_changed_from(mode);
+                return Some(answer);
             }
             if kw(nodes[1], "GENerator") {
                 // "usb": the generator on the USB-A port; anything else is its LAN address (kept while on USB)
