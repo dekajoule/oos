@@ -376,6 +376,10 @@ without a register access, and seals the records the read delivered: the places 
 back to the workers' admission at once and counted nowhere. A batch read while no read-out buffer is free to read the
 next one into goes to the screen's queue, its records kept, instead of all but its newest being left out; a batch
 funded before its read always has one. Verified on the host against the simulated unit (ten armed, one read); not yet
+verified on hardware. A batch with nothing for the workers (every frame before its newest left out by the checks of
+frame 0 and frame 1, and its newest not drawn inside the batch, as in a batch of two with frame 1 off the trigger
+point) is not handed to them: it keeps its read-out buffer, its admission goes back unused, and its records are counted
+as they were. Verified on the host against the simulated unit (two of ten read, both off the trigger point); not yet
 verified on hardware. This is a plan, not a measurement: the arm, the read and a slower trigger come on top. Not
 yet verified on hardware.
 

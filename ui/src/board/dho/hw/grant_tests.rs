@@ -554,3 +554,28 @@ fn ten_armed_and_one_read_seal_one_and_give_nine_places_back() {
     let ledger = &r.workers.ledger;
     assert_eq!((ledger.reserved(), ledger.admissions(), ledger.charged(Owner::Samples)), (0, (0, 0), 0));
 }
+
+// Break it catches: a batch granted ten that read two records, both off the trigger point (the flat signal never
+// crosses the level), fed to the workers with nothing in their range: its reservation lent with it instead of given
+// back unused, its places kept reserved, or its records counted otherwise than as filtered.
+#[test]
+fn two_read_off_the_trigger_point_give_their_reservation_back_unfed() {
+    // a trigger every 20 ms: the fill (25 ms after the first) ends with two of the ten places filled
+    let mut r = Run::with_period(10, 20_000_000_000_000);
+    plan::force_prearm(Some(false));
+    let c: &'static pipe::Counters = Box::leak(Box::default());
+    r.l.batch.counters = c;
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    for _ in 0..3 {
+        r.l.pass();
+    }
+    assert_eq!(r.l.batch.fresh.as_ref().map(|f| (f.0.frames, f.2)), Some((10, 2)), "ten armed, two read");
+    let records = r.workers.records.lock().unwrap().clone();
+    assert_eq!(records.last().and_then(|r| r.members()), Some((0..2, 10)), "sealed: two members of ten places");
+    assert!(r.workers.fed.lock().unwrap().is_empty(), "never fed");
+    let filtered = c.by_cause().0[pipe::Cause::Filtered as usize];
+    assert_eq!((filtered, c.read().0), (c.read().2, filtered), "every record read filtered: {:?}", c.by_cause());
+    let ledger = &r.workers.ledger;
+    assert_eq!((ledger.reserved(), ledger.admissions(), ledger.charged(Owner::Samples)), (0, (0, 0), 0));
+}
