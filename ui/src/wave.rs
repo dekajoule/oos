@@ -17,7 +17,9 @@ mod record;
 
 pub use levels::*;
 pub use record::resample as resample_record;
-pub use record::{drawn_as_record, edge_near, places, sw_trig_level, to_record, trig_mean, trigger_point};
+pub use record::{
+    avg_points, drawn_as_record, edge_near, extremes, places, sw_trig_level, to_record, trig_mean, trigger_point, Taken,
+};
 
 pub use oos_hal::Rng;
 
@@ -41,6 +43,10 @@ pub struct Record {
     /// full rate there is nothing to detect over). Kept with the record, so a later change of the mode does not
     /// change how it is read.
     pub peak: bool,
+    /// the acquisition was taken in the software Average (`wave::avg_points`): a view of it point-samples its samples
+    /// at any number a point, no min/max pairs. Kept with the record, so a later change of the mode does not change how
+    /// it is drawn.
+    pub point_sampled: bool,
     /// Provenance of the acquisition, retained in history after its native frame is dropped.
     pub input: SampleKind,
 }
@@ -870,6 +876,7 @@ fn acquire_demo(m: &Model, t: &mut f64, dt_wall: f64, rng: &mut Rng, g: &ScreenG
         la,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     })
 }
@@ -1031,6 +1038,7 @@ fn acquire_replay(
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     })
 }

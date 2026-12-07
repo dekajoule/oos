@@ -307,6 +307,7 @@ mod tests {
             }),
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         }
     }

@@ -824,7 +824,7 @@ impl<P: port::Port> Loop<P> {
         // the read waits until the workers fund it: a fresh arm before it is armed, one armed ahead before its read
         if let Some(x) = admitting {
             let (clock, helper) = (&mut self.clock, &mut self.batch.helper);
-            if !plan::fund(clock, helper, &mut self.armed, (x, &mut b, ahead), &workers_changed) {
+            if !plan::fund(clock, helper, &mut self.armed, (x, &mut b, p, ahead), &workers_changed) {
                 self.batch.fresh = last_read;
                 return;
             }
