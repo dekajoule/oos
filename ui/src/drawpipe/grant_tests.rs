@@ -817,7 +817,7 @@ fn a_funded_average_batch_folds_every_run_on_the_charges_its_admission_funded() 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         tx.send(b.expect("funded")).expect("the worker's queue");
         drop(tx);
-        work(0, rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
         let runs = delivered.div_ceil(AVG_CLAIM);
         assert_eq!(Mail::lock(&pipe.mail).avg.len(), runs, "{}: every run folded", what);
         assert_eq!(ledger.charged(Owner::Contribution), runs, "{}: one funded charge a run, the unused back", what);
