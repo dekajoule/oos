@@ -463,8 +463,12 @@ work that finishes in a later step, else such a view would never be armed and me
 range (`Armed`), through the read, and hands it on in `Feed::reservation`; `Home::lend_reserved` lends the buffer with
 that charge. A fresh arm is funded before it is armed: the thread waits, bounded and helping, for a funded admission,
 which replaces the wait for `lent() + 2 <= POOL`. A batch armed ahead is admitted at prearm without a charge and
-funded before its read, with the same wait; its ceiling counts no `U`, because its charge needs the reader place of
-the batch the workers draw now, so everything unclaimed at prearm is drawn before its records arrive. When no funding
+funded before its read, with the same wait. Its ceiling subtracts no `U`: the reader places bound its backlog
+instead. Its read is funded only when one of the `Samples` places (`pool - 1`, two with the DHO's pool of three) is
+free, so the readers then hold at most the batch fed just before it, at most one grant; with its own records at
+most two grants are in flight. That is the contract 3b-2 builds on: a batch armed ahead meets at most `pool - 2`
+grants of backlog. What is unclaimed at prearm belongs to the batch whose place it takes, and subtracting it would
+shorten the successor below one step's work without lowering that bound. When no funding
 comes, nothing is read (a fresh batch is not armed; one armed ahead stays armed) and one blocked opportunity is
 counted. A reservation dropped before its batch is read (disarm, new settings, a failed read) is cancelled and
 counted; one read and not fed goes back unused, without a count, as in the ten-armed, one-read host case. The ledger
@@ -480,14 +484,18 @@ and main's guarantee: the read of a batch armed ahead still waits until the batc
 
 Proof: host tests `ui/src/drawpipe/grant_tests.rs` and `ui/src/board/dho/hw/grant_tests.rs` (zero arms without
 funding, a batch armed ahead held before its read, a prearm on every pass while the readers draw the batch before,
-the read batch's own reservation at prearm, the STOP replay after an unfunded pass); unit run pending. Changed on
-hardware: batch sizes and when a batch arms.
+the read batch's own reservation at prearm, the STOP replay after an unfunded pass). Verified on the unit,
+2026-12-07: arm and fill overlap the drawing again, records a second at main's level in the dense CH1 views and
+4ch-1us, the raw read again at STOP under load, and no growth of `NotTaken` or `NoBuffer` while the screen lags. Not
+verified on hardware: a STOP inside a funding wait (not observable on the unit) and a pass that reads nothing after
+the 200 ms wait. Changed on hardware: batch sizes and when a batch arms.
 
 **3b-1, landed: no admission limit on the screen's drain.** `Ui::fast_max` is gone: the screen drains up to
 `board::QUEUE_MAX` a step, oldest first, and leaves the rest queued for the next step; draining leaves no record out
 as `NotTaken`. `fast_take_next` still measures what fits a step, as a presentation service input. The thread decodes
 up to `QUEUE_MAX + 1` records of a batch on the queue route (`Shared::take`). Proof: host tests in `ui/src/wave.rs`
-and `ui/src/ui/acquisition_tests.rs`; unit run pending.
+and `ui/src/ui/acquisition_tests.rs`; verified on the unit, 2026-12-07: no growth of `NotTaken` while the screen
+lags.
 
 Left for 3b-2: the batch record with identity, original target step and stage deadlines; sealing the delivered
 membership and the newest-only fallback after the bounded wait; first grants of a new view scaled from the last; the

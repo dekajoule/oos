@@ -672,9 +672,9 @@ impl Pipe {
     /// The admission of a batch planned with `cap` frames, the board's legal minimum `floor`, before the board arms
     /// it (`Workers::admit`): the ledger's ceiling (`ledger::ceiling`) for the workers, one screen step
     /// (`pacing::period_ns`), what a frame cost them under the current mapping and the frames they have not claimed
-    /// yet, funded by a `Samples` charge among the board's `pool`. A batch armed `ahead` is read only after the
-    /// batches the readers hold now are back (its charge before the read needs their place): their unclaimed frames
-    /// are drawn before its own arrive and do not count, and it is funded before its read. None (the decision
+    /// yet, funded by a `Samples` charge among the board's `pool`. A batch armed `ahead` is funded before its read and
+    /// subtracts no unclaimed frames: the readers' places bound its backlog instead (`Workers::admit`: when its read
+    /// is funded, at most `pool - 2` other batches are with the readers, each at most one grant). None (the decision
     /// published) when declined. Cost: two locks and a few loads, nothing per frame.
     pub fn admit(&self, cap: u32, floor: u32, pool: usize, ahead: bool) -> Option<(u32, ledger::Reservation)> {
         self.declare_pool(pool);

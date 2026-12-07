@@ -278,10 +278,13 @@ pub trait Workers: Sync {
     /// The admission of a batch before it is armed (ADR 0088 decision 2; draw-pipeline plan, step 3b): the frames
     /// they draw in one screen step less what they still have to claim, up to `cap` (the batch's planned frames) and
     /// not below the board's legal `floor` for it, with the reservation that funds the batch's buffer among the
-    /// board's `pool` of read-out buffers. A batch armed `ahead` is read only once the readers hold a place for it,
-    /// after the batches they hold now: what those have still to claim does not count against it, and its
-    /// reservation comes unfunded, funded before the read (`Reservation::fund`). None declines the batch: the board
-    /// does not arm it on their account. Without a measure and a ledger of their own, `cap` and an empty reservation.
+    /// board's `pool` of read-out buffers. A batch armed `ahead` comes with an unfunded reservation, funded before its
+    /// read (`Reservation::fund`), and its ceiling subtracts no backlog: the readers' places (`pool - 1`) bound it
+    /// instead. Its read is funded only when one is free, so the readers then hold at most `pool - 2` other batches
+    /// (the one fed just before it, with the board's pool of three), each at most one grant: with its own records at
+    /// most `pool - 1` grants are in flight. What is unclaimed at its prearm belongs to the batch whose place it takes.
+    /// None declines the batch: the board does not arm it on their account. Without a measure and a ledger of their
+    /// own, `cap` and an empty reservation.
     fn admit(&self, cap: u32, floor: u32, pool: usize, ahead: bool) -> Option<(u32, Reservation)> {
         let _ = (floor, pool, ahead);
         Some((cap, Reservation::default()))

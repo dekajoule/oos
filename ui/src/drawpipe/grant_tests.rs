@@ -173,8 +173,8 @@ fn the_boards_reservation_goes_back_unused_or_cancelled() {
 }
 
 // Break it catches (unit acceptance of #912): a batch armed ahead charged at its prearm, while the batch before still
-// holds its readers' place (the prearm declined, arm and fill no longer overlapping the drawing), or shortened by
-// the frames of the batches the readers hold now, which are drawn before its read can be funded.
+// holds its readers' place (the prearm declined, arm and fill no longer overlapping the drawing), or shortened by the
+// unclaimed frames at its prearm, although the readers' places already bound its backlog to the batch fed before it.
 #[test]
 fn a_batch_armed_ahead_counts_no_backlog_and_is_funded_before_its_read() {
     let (pipe, c) = pipe();

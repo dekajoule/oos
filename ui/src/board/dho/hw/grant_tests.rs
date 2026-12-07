@@ -395,7 +395,8 @@ fn a_batch_armed_ahead_is_funded_before_its_read() {
 
 // Break it catches (unit acceptance of #912): under steady dense CH1 load, with readers that draw each batch while the
 // next is read (the pool's two reader places in use), a prearm declined because the batch before still holds its
-// place, or a successor shortened by the backlog of a batch that is drawn before its own records arrive. As on main
+// place, or a successor shortened by a backlog the reader places already bound: its read is funded while the batch
+// fed before it is still with the readers (one charge held), at most two grants in flight. As on main
 // before the ledger: every pass reads the batch armed ahead and arms the next, at the full grant.
 #[test]
 fn prearm_overlaps_the_drawing_of_the_batch_before() {
@@ -435,13 +436,12 @@ fn a_prearm_keeps_the_reservation_of_the_batch_being_read() {
 #[test]
 fn an_unfunded_pass_keeps_the_last_batch_for_the_stop_replay() {
     let mut r = Run::new(5);
-    plan::force_prearm(Some(false));
     lock(&r.l.out).want.as_mut().unwrap().compress = 4;
     r.workers.fund.store(true, Relaxed);
     r.workers.keep.store(true, Relaxed);
     r.workers.ledger.declare(Owner::Samples, 2);
-    // two batches read, nothing armed ahead (a batch armed ahead writes the ring a STOP would read again); their
-    // readers hold both charges
+    // two batches read, nothing armed ahead (live compression arms none: a batch armed ahead would write the ring a
+    // STOP reads again, `plan::prearm_keeps_replay`); their readers hold both charges
     r.l.pass();
     r.l.pass();
     assert!(!r.l.armed.is_some() && r.l.batch.fresh.is_some());
