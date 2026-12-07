@@ -12,6 +12,10 @@
 //! drawers' sets of maps and the Average's runs the screen has not taken, charged to `Contribution` (`Mail`). The
 //! presentation is declared with no bound: the picture handed to the screen is made outside the draw pipeline so far
 //! (the frame loop and the GPU helper), so nothing in it can produce one yet (draw-pipeline-plan.md, step 3b).
+//!
+//! The same ledger admits the batches (draw-pipeline-plan.md, step 3b): before the board arms a long batch it asks for
+//! a `Reservation`, the records it may arm (`ceiling`) funded by the `Samples` charge its read-out buffer takes when it
+//! is lent. No arm follows a reservation the ledger did not fund.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -46,13 +50,19 @@ impl Owner {
     }
 }
 
-/// The ledger: per owner its bound, what is charged, and the charges it refused; the releases that failed.
+/// The ledger: per owner its bound, what is charged, and the charges it refused; the releases that failed; what its
+/// admissions decided (draw-pipeline plan, step 3b, the proposed readings): the latest cap and grant (two `u32` in
+/// one word, the grant 0 when declined), the arm opportunities the board gave up unfunded (`block`) and the
+/// reservations cancelled before their batch was read.
 #[derive(Default)]
 pub struct Ledger {
     bound: [AtomicUsize; Owner::ALL.len()],
     charged: [AtomicUsize; Owner::ALL.len()],
     refused: [AtomicU64; Owner::ALL.len()],
     failed: AtomicU64,
+    decision: AtomicU64,
+    blocked: AtomicU64,
+    cancelled: AtomicU64,
 }
 
 impl Ledger {
@@ -100,6 +110,36 @@ impl Ledger {
         }
     }
 
+    /// One batch admitted with `granted` records (`ceiling`), funded by the `Samples` charge its read-out buffer takes
+    /// when it is lent (`Home::lend_reserved`); None (refused, counted) while the readers hold `Samples` at its bound.
+    pub fn reserve(self: &Arc<Self>, granted: u32) -> Option<Reservation> {
+        let charge = self.charge(Owner::Samples)?;
+        Some(Reservation { granted, charge: Some(charge), ledger: self.clone() })
+    }
+
+    /// The latest admission: the board's `cap` and the records granted, 0 when declined.
+    pub fn decide(&self, cap: u32, granted: u32) {
+        self.decision.store((cap as u64) << 32 | granted as u64, Ordering::Relaxed);
+    }
+
+    /// The board gave up an arm opportunity: the batch it would have armed found no funded admission.
+    pub fn block(&self) {
+        self.blocked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The latest admission (cap, granted).
+    #[cfg(test)]
+    pub fn decision(&self) -> (u32, u32) {
+        let d = self.decision.load(Ordering::Relaxed);
+        ((d >> 32) as u32, d as u32)
+    }
+
+    /// Arm opportunities given up unfunded, and reservations cancelled before their batch was read.
+    #[cfg(test)]
+    pub fn admissions(&self) -> (u64, u64) {
+        (self.blocked.load(Ordering::Relaxed), self.cancelled.load(Ordering::Relaxed))
+    }
+
     /// The proof that a stopped run is torn down: no owner that `blocks_start` holds a charge. Else the first that
     /// does, with how many.
     pub fn teardown(&self) -> Result<(), (Owner, usize)> {
@@ -128,6 +168,75 @@ impl Charge {
 
     /// The allocation could not be given back: its charge stays.
     pub fn fail(self) {}
+}
+
+/// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in one screen step of
+/// `period_ns` at `cost_ns` a record (all of `cap` while the view's cost is not measured), less the `unclaimed`
+/// records already fed to them, within the board's `cap`. None, the worker route declined, when `cap` is zero or the
+/// ceiling is below the board's legal minimum `floor` (at most `cap`). An idle pipe (nothing unclaimed) admits that
+/// minimum even when one step's capacity is less: indivisible work that finishes in a later step (ADR 0088 decision
+/// 3), else a view whose cost is above it would never be armed and never measured again.
+pub fn ceiling(
+    cap: u32,
+    floor: u32,
+    workers: usize,
+    period_ns: u64,
+    cost_ns: Option<u64>,
+    unclaimed: u64,
+) -> Option<u32> {
+    let capacity = cost_ns.map_or(cap as u64, |c| workers.max(1) as u64 * period_ns / c.max(1));
+    let ceiling = capacity.min(cap as u64).saturating_sub(unclaimed) as u32;
+    let floor = floor.min(cap);
+    if cap == 0 || (ceiling < floor && unclaimed > 0) {
+        return None;
+    }
+    Some(ceiling.max(floor))
+}
+
+/// One batch admitted before its arm (`Ledger::reserve`): the records granted and the `Samples` charge its read-out
+/// buffer takes when it is lent. Dropped before its batch is read, it is cancelled: the charge goes back, counted;
+/// read and not lent, it goes back unused (`unused`).
+pub struct Reservation {
+    granted: u32,
+    charge: Option<Charge>,
+    ledger: Arc<Ledger>,
+}
+
+impl Reservation {
+    pub fn granted(&self) -> u32 {
+        self.granted
+    }
+
+    /// Its batch was read and is not lent: the charge goes back, no cancellation.
+    pub fn unused(mut self) {
+        if let Some(c) = self.charge.take() {
+            c.release();
+        }
+    }
+
+    /// The charge, for the lent buffer of its batch (`Home::lend_reserved`).
+    fn into_charge(mut self) -> Option<Charge> {
+        self.charge.take()
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(c) = self.charge.take() {
+            c.release();
+            self.ledger.cancelled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The board's view of a reservation (`board::pipe::Reservation`).
+impl crate::board::pipe::Reserved for Reservation {
+    fn unused(self: Box<Self>) {
+        Reservation::unused(*self)
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
+    }
 }
 
 /// The board's view of a charge (`board::pipe::Held`): a retained record gives it back when it leaves.
@@ -180,8 +289,15 @@ impl<T> Home<T> {
 
     /// `item` lent to readers, charged to `Samples` before any can read it; back with it when `Samples` is at its
     /// bound.
+    #[cfg(test)]
     pub fn lend(self: &Arc<Self>, item: T) -> Result<Lent<T>, T> {
-        match self.ledger.charge(Owner::Samples) {
+        self.lend_reserved(item, None)
+    }
+
+    /// `item` lent to readers with the `Samples` charge of its batch's reservation, taken before the arm; without one,
+    /// charged now, and back with it when `Samples` is at its bound.
+    pub fn lend_reserved(self: &Arc<Self>, item: T, reserved: Option<Reservation>) -> Result<Lent<T>, T> {
+        match reserved.and_then(Reservation::into_charge).or_else(|| self.ledger.charge(Owner::Samples)) {
             Some(charge) => Ok(Lent { item: Some(item), charge: Some(charge), home: Arc::downgrade(self) }),
             None => Err(item),
         }

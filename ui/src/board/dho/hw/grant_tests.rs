@@ -25,15 +25,24 @@ struct Grants {
     held: Mutex<Vec<Charge>>,
     /// what happens meanwhile, injected into the next `help` (the thread draws while it waits for the workers)
     inject: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// each admission funded from `ledger` (`Ledger::reserve`), declined while its readers' bound is full
+    fund: AtomicBool,
 }
 
 impl pipe::Workers for Grants {
     fn accepting(&self) -> bool {
         true
     }
-    fn grant(&self, cap: u32) -> u32 {
+    fn admit(&self, cap: u32, _: u32, _: usize) -> Option<(u32, pipe::Reservation)> {
         self.caps.lock().unwrap().push(cap);
-        self.grant.load(Relaxed).min(cap)
+        let n = self.grant.load(Relaxed).min(cap);
+        if !self.fund.load(Relaxed) {
+            return Some((n, Default::default()));
+        }
+        self.ledger.reserve(n).map(|r| (n, pipe::Reservation::new(Box::new(r))))
+    }
+    fn blocked(&self) {
+        self.ledger.block();
     }
     fn lent(&self) -> usize {
         self.ledger.charged(Owner::Samples)
@@ -42,6 +51,8 @@ impl pipe::Workers for Grants {
         self.back.lock().unwrap().pop()
     }
     fn feed(&self, feed: pipe::Feed) {
+        // drawn at once: its buffer goes back with the charge reserved for it
+        feed.reservation.unused();
         if self.keep.load(Relaxed) {
             self.held.lock().unwrap().extend(self.ledger.charge(Owner::Samples));
         }
@@ -304,4 +315,43 @@ fn a_start_clears_the_line_of_a_wait_before_an_earlier_stop() {
     lock(&r.l.out).hold = false;
     r.pass(5, 5);
     assert!(r.l.n > read && lock(&r.l.out).status.is_empty(), "started, the line of the earlier wait cleared");
+}
+
+/// The hardware read-out counts of the last pass: (played, registers written).
+fn arms(u: &Rc<RefCell<Unit>>) -> (Vec<u32>, bool) {
+    let u = u.borrow();
+    let played = u.trace.iter().filter_map(|e| match e {
+        Event::Played { first, last, .. } => Some(last - first + 1),
+        _ => None,
+    });
+    (played.collect(), u.trace.iter().any(|e| matches!(e, Event::Write { .. })))
+}
+
+// Break it catches (ADR 0088 decision 2; draw-pipeline plan, step 3b): a batch armed, ahead or fresh, although the
+// workers' ledger refused its charge (it would be read and left out for want of a buffer); an opportunity given up
+// uncounted; or a source that stays unarmed once a buffer is back.
+#[test]
+fn a_withheld_charge_gives_zero_arms() {
+    let mut r = Run::new(5);
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 1);
+    // the fresh batch is funded and read; its successor finds the one charge taken by it: nothing armed ahead
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(arms(&r.u).0, vec![5]);
+    assert!(!r.l.armed.is_some(), "armed ahead without a funded admission");
+    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.charged(Owner::Samples)), ((1, 0), 0));
+    // a reader holds the one buffer: the pass waits its bound, arms nothing and counts the opportunity
+    let held = r.workers.ledger.charge(Owner::Samples).expect("room");
+    r.u.borrow_mut().trace.clear();
+    let read = r.l.n;
+    r.l.pass();
+    assert_eq!((arms(&r.u), r.l.n), ((vec![], false), read), "armed without a funded admission");
+    assert_eq!(r.workers.ledger.admissions(), (2, 0));
+    // back: the next pass arms and reads
+    held.release();
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(arms(&r.u).0, vec![5]);
+    assert_eq!(r.workers.ledger.failed(), 0);
 }

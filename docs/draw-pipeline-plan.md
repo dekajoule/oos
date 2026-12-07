@@ -232,8 +232,8 @@ loop (see the pull requests); unit run pending.
 
 - In `ui/src/drawpipe.rs`, workers update `Cost` once per worker batch with work drawn. Its two `u64` fields
   hold the view generation and smoothed elapsed nanoseconds per frame. A different generation starts a new average.
-  `Pipe::grant` uses worker count and a fixed 33 ms period, returning the caller's cap without a matching sample.
-  The DHO board refreshes this grant before arm or prearm and applies its trigger minimum in `hw/plan.rs`.
+  Before 3b-1, `Pipe::grant` used the worker count and a fixed 33 ms period, returning the caller's cap without a
+  matching sample; 3b-1 replaced it with the admission below.
 - In `ui/src/stages.rs`, the acquisition thread times Read and Intake per delivered batch and adds its payload
   (three cumulative `u64` counts of reads, frames and bytes). The frame loop times Step, Render and Present per
   screen step and Show at asynchronous presentation. Each stage has process-lifetime wall and thread-CPU tails,
@@ -452,6 +452,27 @@ These changes are a plan only. Whole-path capacity and timing have not been veri
   analysis result and a newly presented whole picture within the fixture's reserved steps while demand continues.
 
 Step 3b can split at the admission interface: first grant and pre-arm charge, then step targets and output ownership.
+
+**3b-1, landed: grant and pre-arm charge.** The board asks `Workers::admit(cap, floor, pool)` for a fresh arm and
+again before prearm (`hw/plan.rs`). The ledger's `ceiling` is `min(cap, floor(W * P / c)) saturating_sub U`, with `P`
+from `pacing::period_ns`, `c` the view's measured cost (the plan while unmeasured) and `U` the live `unclaimed`
+count. A zero cap, a ceiling below the board's legal minimum while records are still unclaimed, or a refused
+`Samples` charge declines. An idle pipe admits the legal minimum even above one step's capacity: indivisible work
+that finishes in a later step, else such a view would never be armed and measured again. A funded admission is a
+`ledger::Reservation` holding the batch's `Samples` charge from before the arm. The board keeps it with the armed
+range (`Armed`), through the read, and hands it on in `Feed::reservation`; `Home::lend_reserved` lends the buffer with
+that charge. This replaces the wait for `lent() + 2 <= POOL` before a fresh arm: the thread waits, bounded and
+helping, for a funded admission. When none comes, nothing is armed and one blocked opportunity is counted. A prearm
+the ledger declines is not armed; the next pass arms fresh. A reservation dropped before its batch is read (disarm,
+new settings, a failed read) is cancelled and counted; one read and not fed goes back unused, without a count, as
+in the ten-armed, one-read host case. The ledger keeps the latest cap and grant in one word and the blocked and
+cancelled counts; there is no new remote query. Proof: host tests
+`drawpipe/grant_tests.rs` and `hw/grant_tests.rs::a_withheld_charge_gives_zero_arms`; unit run pending. Changed on
+hardware: batch sizes and when a batch arms.
+
+Left for 3b-2: the batch record with identity, original target step and stage deadlines; sealing the delivered
+membership and the newest-only fallback after the bounded wait; first grants of a new view scaled from the last; the
+Retained, Contribution and Presentation charges in the admission; the step clock snapshot.
 Three decisions for the maintainer remain before implementing the barrier:
 
 - Does the queue route without workers survive step 3c?

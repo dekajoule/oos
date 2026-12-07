@@ -1742,7 +1742,7 @@ fn the_thread_waits_for_busy_workers_and_not_for_ever() {
     // busy, then free: it helped while there were frames to draw, slept only after
     let (free, looks, us) = wait_for(10, 4, usize::MAX);
     assert!(free && looks == 10 && us == 6 * 250, "{} looks, {} us", looks, us);
-    // a stuck worker: the wait ends after its time, and the batch goes on as before
+    // a stuck worker: the wait ends after its time, and the pass arms nothing (counted blocked)
     let (free, _, us) = wait_for(usize::MAX, 0, usize::MAX);
     assert!(!free && (ADMIT_WAIT_US..ADMIT_WAIT_US + 250).contains(&us), "{} us", us);
     // new settings or STOP while it waits: at once to them

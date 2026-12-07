@@ -216,6 +216,39 @@ pub struct Feed {
     pub codes: Option<CodesInto>,
     /// the board's read-out buffers in all (its policy): the workers' ledger charges no more of them
     pub pool: usize,
+    /// the batch's admission, taken before its arm (`Workers::admit`): its buffer is lent with the charge reserved
+    /// then; empty where the batch was armed without one
+    pub reservation: Reservation,
+}
+
+/// The workers' admission of one batch (`Workers::admit`), opaque to the board (ADR 0074): kept from before the arm
+/// through the read and handed on with the batch (`Feed::reservation`). Dropped before its batch is read, the batch is
+/// cancelled and the workers count it; read and not fed, it goes back unused (`unused`).
+#[derive(Default)]
+pub struct Reservation(Option<Box<dyn Reserved>>);
+
+/// The workers' side of a `Reservation`.
+pub trait Reserved: Send {
+    /// its batch was read and is not fed: given back, no cancellation
+    fn unused(self: Box<Self>);
+    /// the workers' own type again, with the batch (`Workers::feed`)
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
+}
+
+impl Reservation {
+    pub fn new(r: Box<dyn Reserved>) -> Reservation {
+        Reservation(Some(r))
+    }
+    /// Its batch was read and is not fed.
+    pub fn unused(self) {
+        if let Some(r) = self.0 {
+            r.unused();
+        }
+    }
+    /// The workers' own reservation, None where there is none.
+    pub fn into_any(self) -> Option<Box<dyn Any + Send>> {
+        self.0.map(Reserved::into_any)
+    }
 }
 
 /// The acquisition thread's share of the deposit work, kept by the thread between batches: the workers' own state,
@@ -235,14 +268,20 @@ pub trait Workers: Sync {
         let _ = f;
         None
     }
-    /// Frames they draw in about one picture, from 1 to `cap` (the batch's planned frames): what the next batch arms
-    /// (ADR 0081). Without a measure of their own, `cap`.
-    fn grant(&self, cap: u32) -> u32 {
-        cap
+    /// The admission of a batch before it is armed (ADR 0088 decision 2; draw-pipeline plan, step 3b): the frames
+    /// they draw in one screen step less what they still have to claim, up to `cap` (the batch's planned frames) and
+    /// not below the board's legal `floor` for it, with the reservation that funds the batch's buffer among the
+    /// board's `pool` of read-out buffers. None declines the batch: the board does not arm it on their account.
+    /// Without a measure and a ledger of their own, `cap` and an empty reservation.
+    fn admit(&self, cap: u32, floor: u32, pool: usize) -> Option<(u32, Reservation)> {
+        let _ = (floor, pool);
+        Some((cap, Reservation::default()))
     }
+    /// The board gave up an arm opportunity without a funded admission: counted as blocked (ADR 0088 decision 12),
+    /// apart from the records read and left out.
+    fn blocked(&self) {}
     /// Read-out buffers they hold (fed and not back in the pool of `take_buffer` yet, charged to their readers in the
-    /// workers' ledger): while the next batch would find none to swap in, the thread waits before it arms. Without a
-    /// count of their own, none.
+    /// workers' ledger). Without a count of their own, none.
     fn lent(&self) -> usize {
         0
     }
