@@ -135,11 +135,7 @@ impl RunLatch {
     /// Only an accepted RUN or Single clears the durable hold, after RSS recovery.
     pub fn run(&mut self) -> std::io::Result<()> {
         if self.held {
-            match std::fs::remove_file(&self.path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-            oos_hal::fsutil::sync_dir(&self.path)?;
+            oos_hal::fsutil::remove_durable(&self.path)?;
             self.held = false;
         }
         Ok(())
