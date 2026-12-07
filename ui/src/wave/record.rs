@@ -159,6 +159,33 @@ pub fn frame_peak(f: &Frame, m: &Model) -> bool {
     m.acq == AcqMode::Peak && 1.0 / f.dt < m.max_srate() * 0.999
 }
 
+/// Whether frame `f`, taken under `m`, is point-sampled at any number of samples a point instead of folded into min/max
+/// pairs: a frame of samples in Average, not an envelope (FPGA compression). Its record keeps it
+/// (`Record::point_sampled`): a stopped capture is drawn again in the mode it was taken in, whatever the mode is now.
+pub fn avg_points(f: &Frame, m: &Model) -> bool {
+    m.acq == AcqMode::Average && !f.envelope
+}
+
+/// How the acquisition behind a frame was taken, for reading the frame again (`resample`): whether a trigger was found
+/// in it, and whether it is point-sampled (`avg_points`).
+#[derive(Clone, Copy, Debug)]
+pub struct Taken {
+    pub triggered: bool,
+    pub points: bool,
+}
+
+impl Taken {
+    /// Frame `f` taken now, under `m`.
+    pub fn now(f: &Frame, m: &Model, triggered: bool) -> Taken {
+        Taken { triggered, points: avg_points(f, m) }
+    }
+
+    /// As record `rec` was taken, whatever the mode is now.
+    pub fn of(rec: &crate::wave::Record) -> Taken {
+        Taken { triggered: rec.triggered, points: rec.point_sampled }
+    }
+}
+
 /// Whether the fast display path draws frame `f` from its screen record (`to_record`) rather than from its samples:
 /// in High res each point is the mean of the samples behind it, and a Peak detect frame below the full rate holds
 /// minimum and maximum in turn (`frame_peak`), which are drawn as the record's pairs. Peak at the full rate holds plain
@@ -206,7 +233,7 @@ pub fn to_record(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64)
     } else {
         found.unwrap_or(f.pre as f64)
     };
-    resample(f, m, n, window, t_first, ti, found.is_some())
+    resample(f, m, n, window, t_first, ti, Taken::now(f, m, found.is_some()))
 }
 
 /// Rebuild a display window from the retained acquisition without retriggering.
@@ -218,7 +245,7 @@ pub fn resample(
     window: f64,
     t_first: f64,
     ti: f64,
-    triggered: bool,
+    taken: Taken,
 ) -> crate::wave::Record {
     let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
     let dt = window / n.max(1) as f64;
@@ -229,9 +256,10 @@ pub fn resample(
     // Average point-samples a frame of samples at any density: the mean of min/max pairs is a band as wide as the
     // noise, not a thin trace (above the points' Nyquist rate a signal aliases). That the stock firmware's Average
     // does the same is assumed, not yet verified on hardware. The pairs of an envelope (FPGA compression) stay pairs.
+    // Whether the frame was taken in Average comes with it (`Taken::points`), not from the mode now: a capture taken
+    // in Normal or Peak and drawn again in STOP after a switch to Average keeps its pairs
     let peak = frame_peak(f, m);
-    let average = m.acq == AcqMode::Average && !f.envelope;
-    let pairs = (dt / f.dt >= 2.0 || peak) && m.acq != AcqMode::HiRes && !average;
+    let pairs = (dt / f.dt >= 2.0 || peak) && m.acq != AcqMode::HiRes && !taken.points;
     let mut ch: [Vec<f32>; NCH] = Default::default();
     for c in 0..NCH {
         let v = &f.ch[c];
@@ -323,7 +351,20 @@ pub fn resample(
     } else {
         crate::wave::SampleKind::Raw
     };
-    crate::wave::Record { t0: t_first, dt, ch, triggered, partial: f.partial, raw, la, pairs, peak, input }
+    let (triggered, point_sampled) = (taken.triggered, taken.points);
+    crate::wave::Record {
+        t0: t_first,
+        dt,
+        ch,
+        triggered,
+        partial: f.partial,
+        raw,
+        la,
+        pairs,
+        peak,
+        point_sampled,
+        input,
+    }
 }
 
 #[cfg(test)]

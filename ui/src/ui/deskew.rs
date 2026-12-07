@@ -260,6 +260,7 @@ mod tests {
             triggered: true,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         };
         ui.last[0] = Some(record);
@@ -293,6 +294,7 @@ mod tests {
             triggered: true,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         });
         ui.m.deskew_ch[2] = 9e-9;

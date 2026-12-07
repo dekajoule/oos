@@ -1154,8 +1154,8 @@ fn average_frame(run: &mut average::Run, f: &mut Frame, m: &Model) {
     let window = m.time_per_div() as f64 * HDIV as f64;
     let (t_first, dt) = (m.delay as f64 - window / 2.0, window / n as f64);
     {
-        // Average point-samples a frame of samples at any density (`wave::resample`)
-        let dense = m.acq != AcqMode::Average && dt / f.dt >= 2.0;
+        // Average point-samples a frame of samples at any density (`wave::resample`, `wave::avg_points`)
+        let dense = !crate::wave::avg_points(f, m) && dt / f.dt >= 2.0;
         let linear = !f.roll && !f.scan && !f.envelope && !dense && f.dt <= 2.0 * dt;
         if linear && m.acq != AcqMode::HiRes {
             let found = crate::wave::trigger_point(f, m, n, window, t_first);

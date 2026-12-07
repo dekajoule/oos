@@ -1203,6 +1203,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         });
         ui.m.run = RunState::Stop;
