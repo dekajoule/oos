@@ -501,6 +501,9 @@ mod tests {
                 p.vblank(k, now);
             }
             if look(s, Some((&mut p, hz)), now, last, k == 9) {
+                // between the due check and the step's start, as main.rs runs it: still the step before, and the
+                // start of the step that is about to begin, not of the one after it
+                seen.push(s.read().expect("one writer, no reader in its way"));
                 last = now;
                 begin(s, Some((&p, hz)), now);
                 starts.push(Steps::ns(now));
