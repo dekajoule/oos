@@ -154,7 +154,9 @@ pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> O
 }
 
 /// Whether the samples of frame `f` are minimum and maximum in turn: taken in Peak detect below the full rate (at the
-/// full rate there is nothing to detect over). A frame is turned into a record with the mode it was taken in.
+/// full rate there is nothing to detect over). A frame is turned into a record with the mode it was taken in; its
+/// record keeps it (`Record::peak`), and a stopped capture is read again by that (`Taken::of`), whatever the mode is
+/// now.
 pub fn frame_peak(f: &Frame, m: &Model) -> bool {
     m.acq == AcqMode::Peak && 1.0 / f.dt < m.max_srate() * 0.999
 }
@@ -168,22 +170,24 @@ pub fn avg_points(f: &Frame, m: &Model) -> bool {
 }
 
 /// How the acquisition behind a frame was taken, for reading the frame again (`resample`): whether a trigger was found
-/// in it, and whether it is point-sampled (`avg_points`).
+/// in it, whether it is point-sampled (`avg_points`), and whether its samples are minimum and maximum in turn
+/// (`frame_peak`).
 #[derive(Clone, Copy, Debug)]
 pub struct Taken {
     pub triggered: bool,
     pub points: bool,
+    pub peak: bool,
 }
 
 impl Taken {
     /// Frame `f` taken now, under `m`.
     pub fn now(f: &Frame, m: &Model, triggered: bool) -> Taken {
-        Taken { triggered, points: avg_points(f, m) }
+        Taken { triggered, points: avg_points(f, m), peak: frame_peak(f, m) }
     }
 
     /// As record `rec` was taken, whatever the mode is now.
     pub fn of(rec: &crate::wave::Record) -> Taken {
-        Taken { triggered: rec.triggered, points: rec.point_sampled }
+        Taken { triggered: rec.triggered, points: rec.point_sampled, peak: rec.peak }
     }
 }
 
@@ -275,9 +279,12 @@ pub fn resample(
     // noise, not a thin trace (above the points' Nyquist rate a signal aliases). That the stock firmware's Average
     // does the same is assumed, not yet verified on hardware. The pairs of an envelope (FPGA compression) stay pairs.
     // Whether the frame was taken in Average comes with it (`Taken::points`), not from the mode now: a capture taken
-    // in Normal or Peak and drawn again in STOP after a switch to Average keeps its pairs
-    let peak = frame_peak(f, m);
-    let pairs = (dt / f.dt >= 2.0 || peak) && m.acq != AcqMode::HiRes && !taken.points;
+    // in Normal or Peak and drawn again in STOP after a switch to Average keeps its pairs. The same for Peak
+    // (`Taken::peak`): a Peak capture drawn again after a switch to another mode keeps its pairs at any density, and a
+    // Normal capture drawn again in Peak gets none it does not hold; High res does not average its minima and maxima
+    let peak = taken.peak;
+    let hires = m.acq == AcqMode::HiRes && !peak;
+    let pairs = (dt / f.dt >= 2.0 || peak) && !hires && !taken.points;
     let mut ch: [Vec<f32>; NCH] = Default::default();
     for c in 0..NCH {
         let v = &f.ch[c];
@@ -286,7 +293,7 @@ pub fn resample(
         }
         let per = dt / f.dt; // samples per output point
         let sparse = !f.envelope && f.dt > 2.0 * dt;
-        if per >= 2.0 && m.acq == AcqMode::HiRes {
+        if per >= 2.0 && hires {
             // high res: the mean of the samples behind each point. A software mode: the hardware has no such filter,
             // so it only gains where the record holds more samples than the screen has points.
             ch[c] = (0..n)
