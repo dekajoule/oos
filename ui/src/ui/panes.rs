@@ -220,7 +220,7 @@ impl Ui {
         cv.set_clip(Rect::new(g.x, g.y, g.w + 8, g.h));
         let mut placed: Vec<Rect> = Vec::new();
         for row in self.azr.peak_rows.rows().take(self.peaks_shown(b)) {
-            let (m, color) = (row.m, if row.held { DIM } else { ACCENT });
+            let (m, color) = (row.m, row.ink(ACCENT));
             let x = g.x + ((m.f - sp.f0) / span * (g.w - 1) as f64).round() as i32;
             let y = (g.y as f32 + (top - m.dbv as f32) / DB_PER_DIV * (g.h as f32 / VDIV)) as i32;
             let mut r = Rect::new(x - 7, (y - 20).max(g.y + 1), 15, 14);
@@ -294,7 +294,7 @@ impl Ui {
         let top = self.azr.peak_rows.rows().take(n as usize).map(|p| p.m.dbv).fold(f64::MIN, f64::max);
         let strongest = self.azr.peak_rows.rows().map(|p| p.m.dbv).fold(f64::MIN, f64::max);
         for (k, p) in self.azr.peak_rows.rows().take(n as usize).enumerate() {
-            let (m, color) = (p.m, if p.held { DIM } else { ACCENT });
+            let (m, color) = (p.m, p.ink(ACCENT));
             let y = r.y + k as i32 * pitch;
             let row = Rect::new(r.x, y, r.w, pitch);
             if k % 2 == 1 {
@@ -304,9 +304,9 @@ impl Ui {
             cv.round(tag, 3, color, 255);
             cv.text_in(&f.sb, tag, 1, &format!("{}", p.n), DARK_TEXT);
             let ty = tag.y + 12;
-            cv.text(&f.sb, r.x + 22, ty, &si_digits(m.f, "Hz", 5), if p.held { DIM } else { TEXT });
+            cv.text(&f.sb, r.x + 22, ty, &si_digits(m.f, "Hz", 5), p.ink(TEXT));
             let s = format!("{:.1} dBV", m.dbv);
-            cv.text(&f.s, r.x + r.w - 4 - f.s.width(&s), ty, &s, if p.held { DIM } else { LABEL });
+            cv.text(&f.s, r.x + r.w - 4 - f.s.width(&s), ty, &s, p.ink(LABEL));
             // height over the noise on the scale of the list
             let span = (top - sp.floor_dbv).max(1.0);
             let w = (((m.dbv - sp.floor_dbv) / span).clamp(0.0, 1.0) * (r.w - 26) as f64) as i32;
@@ -653,11 +653,11 @@ impl Ui {
         for (i, row) in p.iter().enumerate() {
             let (x, y) = (s.x + (i / per) as i32 * half, line(y0 + 1 + (i % per) as i32));
             let tag = Rect::new(x, y - 11, 15, 14);
-            cv.round(tag, 3, if row.held { DIM } else { ACCENT }, 255);
+            cv.round(tag, 3, row.ink(ACCENT), 255);
             cv.text_in(&f.sb, tag, 1, &format!("{}", row.n), DARK_TEXT);
-            cv.text(&f.s, x + 19, y, &si_digits(row.m.f, "Hz", 4), if row.held { DIM } else { LABEL });
+            cv.text(&f.s, x + 19, y, &si_digits(row.m.f, "Hz", 4), row.ink(LABEL));
             let v = format!("{:.1}", row.m.dbv);
-            cv.text(&f.sb, x + half - 8 - f.sb.width(&v), y, &v, if row.held { DIM } else { TEXT });
+            cv.text(&f.sb, x + half - 8 - f.sb.width(&v), y, &v, row.ink(TEXT));
         }
     }
 }

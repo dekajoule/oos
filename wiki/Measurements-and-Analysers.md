@@ -255,8 +255,9 @@ A held line is drawn dim, in the list, on the trace and beside the Results table
 the rows from the top and change only when a line is listed or goes; sorted by level a line keeps its number while it is
 listed, also when its row moves, so a marker stays with its line. A new line takes the smallest free number. A row stays
 in the list, empty, when its line has gone, so the facts under the list (ACPR, noise floor, band and the others) keep
-their places until the source, span or view changes. The facts depend on the settings only: with Distortion or a limit
-line on, their rows are there from the start and show a dash until a value is measured.
+their places until the source, span or view changes; a change in the Spectrum menu drops the empty rows. The facts
+depend on the settings only: with Distortion or a limit line on, their rows are there from the start and show a dash
+until a value is measured.
 
 FFT and stepped Bode need uniformly timed samples. A min/max or Peak record shows why analysis is unavailable.
 The Spectrum and Results panes request raw data when visible and available. HiRes uses its averaged points; free-sweep min/max

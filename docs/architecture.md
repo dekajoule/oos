@@ -155,9 +155,10 @@ Drawn from: `ui/src/main.rs`, `ui/system/src/lib.rs`, `ui/remote/src/lib.rs`, `u
 `ui/src/measures/mod.rs`, `fpgad/src/main.rs`, `hal/src/dho/`. `oos-ui` also offers the control FIFO
 `/tmp/oos-ui.ctl`, and takes its signal from one of four sources: Demo, Replay, Live or Hw (below).
 
-Rule for all crates: no vendor code is in the tree. Only dependency of the four crates: `libc` (ADR 0013,
-[fork/deps.md](fork/deps.md)). `ui/` is a Cargo workspace: a layer of `oos-ui` that names nothing above it leaves it
-as a crate of its own below `ui/`, with one lock file and one target folder for all of them
+Rule for all crates: no vendor code is in the tree. Dependencies of the four crates: `libc`, and for the update's
+signature check and inflate the crates of `tools/crates.txt` (ADR 0013, ADR 0105, [fork/deps.md](fork/deps.md)).
+`ui/` is a Cargo workspace: a layer of `oos-ui` that names nothing above it leaves it as a crate of its own below
+`ui/`, with one lock file and one target folder for all of them
 ([ADR 0064](adr/code/0064-a-layer-of-oos-ui-without-crossings-becomes-a-crate-of-its-own.md)). The first is
 `oos-system` (`ui/system/`): the system services, on `libc` and `oos-hal`; the second `oos-remote`
 (`ui/remote/`): VXI-11, HiSLIP, the web server and their announcement, generic over the program they hand to the

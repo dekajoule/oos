@@ -17,7 +17,7 @@ of hal/Cargo.toml and dsp/Cargo.toml. Comments do not count; strings only where 
           ui/src/board/dho/, the same rule as the test `board::boundary` of ui/src/board/mod.rs, read here from
           tokens instead of lines.
   hal-up  hal naming a crate above it: `oos_ui`, `oos_dsp` or `oos_fpgad` in hal/src, and every dependency of
-          hal/Cargo.toml but `libc`.
+          hal/Cargo.toml but the crates of tools/crates.txt.
   dsp-hw  dsp naming hardware: `oos_hal`, `libc`, `std::fs`, `std::os`, `ioctl` or `mmap` in a path of dsp/src, `/dev/`
           in a string of it, and every dependency of dsp/Cargo.toml (dsp works on `&[f32]` and depends on nothing).
 A path is counted as written, `a::b::c` once, and a `use` tree as its leaves written out (`use oos_hal::dho::{hz,
@@ -65,8 +65,10 @@ ABOVE_HAL = ("oos_ui", "oos_dsp", "oos_fpgad")  # the crates of the tree that ma
 HARDWARE = ("oos_hal", "libc")  # crates dsp may not name
 SYSTEM = (("std", "fs"), ("std", "os"))  # modules of the standard library that reach files and the system
 CALLS = ("ioctl", "mmap")  # names of calls into the hardware
+# the crates of tools/crates.txt (ADR 0105): libc and the update's cryptography and inflate
+LISTED = {line.split()[0] for line in open(os.path.join(TOOLS, "crates.txt")) if line.strip()[:1] not in ("", "#")}
 DEPENDS = {  # Cargo.toml: (its count, the dependencies it may have)
-    "hal/Cargo.toml": ("hal-up", {"libc"}),
+    "hal/Cargo.toml": ("hal-up", LISTED),
     "dsp/Cargo.toml": ("dsp-hw", set()),
 }
 UI = "ui/src/"  # the sources of oos-ui
