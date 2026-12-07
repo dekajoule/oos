@@ -36,6 +36,9 @@ struct Grants {
     sources: Mutex<Vec<(bool, Option<pipe::Source>)>>,
     /// the record of each funded admission (`fund`)
     records: Mutex<Vec<Arc<Record>>>,
+    /// the places reserved in `ledger` when each admission was asked: the work before it its target is worked back
+    /// from (`Pipe::admit`)
+    before: Mutex<Vec<u64>>,
 }
 
 impl pipe::Workers for Grants {
@@ -45,6 +48,7 @@ impl pipe::Workers for Grants {
     fn admit(&self, ask: pipe::Ask) -> Option<(u32, pipe::Reservation)> {
         self.caps.lock().unwrap().push(ask.cap);
         self.sources.lock().unwrap().push((ask.ahead, ask.source));
+        self.before.lock().unwrap().push(self.ledger.reserved());
         let n = self.grant.load(Relaxed).min(ask.cap);
         if !self.fund.load(Relaxed) {
             return Some((n, Default::default()));
@@ -553,4 +557,25 @@ fn ten_armed_and_one_read_seal_one_and_give_nine_places_back() {
     assert_eq!(lock(&r.l.out).queued(), 1, "the one record on its way, through the queue");
     let ledger = &r.workers.ledger;
     assert_eq!((ledger.reserved(), ledger.admissions(), ledger.charged(Owner::Samples)), (0, (0, 0), 0));
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`, ten armed and one read, with arming ahead): the
+// successor armed ahead while the batch just read still holds its nine empty places, so its target and deadlines are
+// frozen behind work that will never come (a five-record successor at 100 us a record aimed at step 12, not 11).
+#[test]
+fn a_successor_armed_ahead_sees_the_places_the_seal_gave_back() {
+    let mut r = Run::with_period(10, 32_000_000_000_000);
+    let c: &'static pipe::Counters = Box::leak(Box::default());
+    r.l.batch.counters = c;
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    // the first batch after the settings (left out by the board's own rule), its successor armed ahead with ten
+    r.l.pass();
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(arms(&r.u).0, vec![1], "one of ten read");
+    assert_eq!(r.workers.records.lock().unwrap()[1].members(), Some((0..1, 10)));
+    // the next successor asked with the one member still reserved (it is not fed yet), not the ten places
+    let (sources, before) = (r.workers.sources.lock().unwrap().clone(), r.workers.before.lock().unwrap().clone());
+    assert_eq!((sources.len(), sources[2].0, before[2]), (3, true, 1), "{:?}", before);
 }

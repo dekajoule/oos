@@ -373,7 +373,8 @@ takes the plan of the batch read last under the same settings; before one is rea
 to the frames they grant, not the ones planned, and freeze the screen step the batch is meant for from it; the frame
 count is not changed by it. When a batch has been read, OOS marks its source complete in the workers' record of it,
 without a register access, and seals the records the read delivered: the places armed that no record filled are given
-back to the workers' admission at once and counted nowhere. A batch read while no read-out buffer is free to read the
+back to the workers' admission at once and counted nowhere, before the next batch is armed ahead, so its admission
+does not count them. A batch read while no read-out buffer is free to read the
 next one into goes to the screen's queue, its records kept, instead of all but its newest being left out; a batch
 funded before its read always has one. Verified on the host against the simulated unit (ten armed, one read); not yet
 verified on hardware. This is a plan, not a measurement: the arm, the read and a slower trigger come on top. Not
