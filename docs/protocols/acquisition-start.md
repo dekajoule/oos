@@ -369,8 +369,8 @@ least the minimum of five. New settings or a STOP end the wait at once, as befor
 With each admission OOS also gives the workers the plan of the batch's source: how long one record lasts, all its points
 at its sample rate (a fixed depth can last far longer than the screen), and how long the fill may go on after the first
 record (25 ms, `FILL_MS`; none when one record lasts that long, as for the fill wait itself), and the bytes of one
-record as read; a fresh arm takes them from the record of its settings (`seq::record_geometry`, before delay, LA and
-hardware average), an arm ahead from the configured record. The first batch of a view whose drawing is of another kind
+record as read; a fresh arm and an arm ahead alike take them from the configured record (with the LA and an analog
+channel shown at half the nominal rate, `la::prep`). The first batch of a view whose drawing is of another kind
 than the last measured (other channels, dots or lines, another acquisition mode, another picture size, the zoom switched
 or its channels, time base or size changed) arms the minimum of five frames; a view of the same kind is granted from the
 last cost scaled by the bytes of a record. Not yet verified on hardware. The workers apply the source plan to the frames

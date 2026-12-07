@@ -519,9 +519,9 @@ ceiling and for its target. The period replaces `pacing::PERIOD_US`.
 The board asks with `pipe::Ask`: the planned records, the legal minimum, the pool, armed ahead or not, and the plan of
 its source (`pipe::Source`, `plan::source`): how long one record lasts (`plan::record_ns`: all its points at its
 rate, a fixed depth included, the same duration as `fill_wait_ms` uses) and the fill after the first record (25 ms, none
-when a record lasts that long). A fresh arm takes the plan of the centred record of its settings
-(`seq::record_geometry`). The workers apply it to the records they grant, not the ones
-planned (`Source::ns`): the first record, the others back to back up to the end of the fill; the arm, the read and a
+when a record lasts that long). A fresh arm takes the plan of the configured record, as the prearm does (with the LA
+and an analog channel shown at half the nominal rate, `la::prep`). The workers apply it to the records they grant, not
+the ones planned (`Source::ns`): the first record, the others back to back up to the fill's end; the arm, the read and a
 slower trigger are not planned yet. `Pipe::admit` freezes the target into the reservation (`ledger::target`): the
 source time, then the workers draw their unclaimed records, the records reserved before it (`Ledger::reserved`) and
 its own, at the view's measured cost over the drawer count; of steps S+1+k, starting at D+kP, the earliest whose start
@@ -589,8 +589,8 @@ gives the nine places back at once and once; an empty delivery) and
 bytes with the seal (granted and delivered, eight bytes). Not verified on hardware.
 
 **3b-2, landed: a new view's first grant.** The board also gives the bytes of one record as read (`Ask::bytes`,
-`seq::frame_bytes` of the batch, from the configured record before a prearm and from the record of the settings,
-`seq::record_geometry`, before a fresh arm). The workers keep with their measured cost the kind of drawing it was
+`seq::frame_bytes` of the batch, from the configured record before a prearm and before a fresh arm alike). The
+workers keep with their measured cost the kind of drawing it was
 measured on (`Kind`: the channels drawn, lines or dots, the acquisition mode, the picture's size, and with the zoom on
 the zoom picture's channels, time base and size, as it draws each record a second time) and the bytes of a record
 (`Cost::note`, from each worker batch). A new mapping of the same kind takes the last
@@ -605,7 +605,9 @@ cost. Proof: host tests `ui/src/drawpipe/grant_tests.rs::a_new_views_first_grant
 bytes, other channels, the Average, dots, the zoom, a resized picture and another zoom time base, zoom channels or
 zoom size the legal minimum, the new view's own cost once measured), the
 ceiling and admission tests, and `ui/src/board/dho/hw/grant_tests.rs::every_admission_brings_the_plan_of_its_record`
-(the plan and the bytes with every admission, fresh ones included). Not verified on hardware.
+(the plan and the bytes with every admission, fresh ones included) and
+`ui/src/board/dho/hw/grant_tests.rs::a_fresh_admission_with_the_la_plans_the_configured_record` (with the LA and CH1
+shown, a fresh admission's plan is that of the configured record, at half the rate). Not verified on hardware.
 
 Left for 3b-2, in this order, one pull request each:
 
