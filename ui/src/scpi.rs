@@ -55,7 +55,7 @@ use crate::gfx::Canvas;
 use crate::model::*;
 use crate::ui::Ui;
 
-pub use display::bmp;
+pub use display::{bmp, bmp_len};
 
 mod analysis;
 mod counter;

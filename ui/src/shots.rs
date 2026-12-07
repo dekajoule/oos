@@ -335,7 +335,11 @@ fn answer_shot(s: &TcpStream, have: Option<&str>, png: Arc<[u8]>, tag: &str) {
     }
     let ctype = if png.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nConnection: close\r\n\r\n", ctype, png.len(), etag);
-    if !crate::net::send_in_background(s, head, png) {
+    // a link of its own in the reply budget, as every connection of the web remote
+    let Ok(reply) = oos_system::replies::shared().link().reserve(head.len() + png.len()) else {
+        return crate::net::busy_answer(s);
+    };
+    if !crate::net::send_in_background(s, head, png, reply) {
         crate::net::busy_answer(s);
     }
 }

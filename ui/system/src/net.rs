@@ -237,16 +237,25 @@ pub const MAX_SENDERS: usize = 2;
 pub const SEND_TIMEOUT_S: u64 = 30;
 pub static SENDERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// A large answer in the background. False when too many run already, or no thread could be started.
-pub fn send_in_background(s: &TcpStream, head: String, body: impl AsRef<[u8]> + Send + 'static) -> bool {
-    answer_in_background(s, move || (head, body))
+/// A large answer in the background; `reply` is its room in the reply budget (`replies`), given back when it is
+/// written or the write fails. False when too many run already, or no thread could be started.
+pub fn send_in_background(
+    s: &TcpStream,
+    head: String,
+    body: impl AsRef<[u8]> + Send + 'static,
+    reply: crate::replies::Reservation,
+) -> bool {
+    answer_in_background(s, reply, move || (head, body))
 }
 
 /// An answer made and sent in the background, one of the `MAX_SENDERS`: `make` gives its head and body there (an
-/// answer that takes a while to make, as GET /update's state). False when too many run already, or no thread could
-/// be started; then `make` is not called.
+/// answer that takes a while to make, as GET /update's state). `reply` is the room reserved for it before it was made
+/// (`replies`); an answer that comes out larger asks for the rest, and is answered 503 when the budget refuses it. The
+/// room is given back when the answer is written or the write fails. False when too many run already, or no thread
+/// could be started; then `make` is not called.
 pub fn answer_in_background<B: AsRef<[u8]>>(
     s: &TcpStream,
+    mut reply: crate::replies::Reservation,
     make: impl FnOnce() -> (String, B) + Send + 'static,
 ) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
@@ -258,10 +267,17 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
     let t = std::thread::Builder::new().name("web-send".into()).spawn(move || {
         crate::system::lower_priority();
         let (head, body) = make();
-        let _ = c.set_write_timeout(Some(Duration::from_secs(SEND_TIMEOUT_S)));
-        use std::io::Write;
-        let _ = c.write_all(head.as_bytes());
-        let _ = c.write_all(body.as_ref());
+        if reply.resize(head.len() + body.as_ref().len()).is_ok() {
+            let _ = c.set_write_timeout(Some(Duration::from_secs(SEND_TIMEOUT_S)));
+            use std::io::Write;
+            let _ = c.write_all(head.as_bytes());
+            let _ = c.write_all(body.as_ref());
+        } else {
+            eprintln!("oos-ui: web remote: a reply of {} bytes is over the reply budget, 503", body.as_ref().len());
+            drop(body);
+            busy_answer(&c);
+        }
+        drop(reply);
         SENDERS.fetch_sub(1, SeqCst);
     });
     if t.is_err() {

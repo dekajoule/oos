@@ -62,6 +62,10 @@ In the Allowed picker, the fill shows the saved list and the border follows focu
 frame loop as well. While two large answers are being sent at once, the next one gets "busy, try again" (503); the
 page asks again by itself, a script of your own should too.
 
+**From 0.2.4** the web remote answers every request it does not take: a request head over 16 KiB gets 431, more than
+eight requests at once (six from one computer) get 503, and an answer the scope has no memory for just now gets 503
+too; one larger than 64 MiB (a `/wave.bin` of a very long record) gets 409: use Storage on the scope for it.
+
 ## Ethernet
 
 Tap the network box at the top right: it shows the addresses of Ethernet and WLAN and the address of the web remote. The box itself shows only its name and a green dot (or a dash without a link) by default, so a picture of the screen does not pass the address on; **System > Network > Show address** shows the address in the box.

@@ -9,6 +9,11 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 const HANG: Duration = Duration::from_secs(300);
+/// The answers of `/big` and `/huge`, and the reply budget of the tests that ask for them: `/big` fits a client
+/// alone, `/huge` never.
+const BIG: usize = 150 << 10;
+const HUGE: usize = 200 << 10;
+const SMALL_BUDGET: oos_system::replies::Limits = oos_system::replies::Limits { total: 256 << 10, link: 192 << 10 };
 
 /// A program that answers nothing of its own: every route of it is 404, no picture, no command, no upload.
 struct Nothing;
@@ -24,8 +29,16 @@ impl Site for Nothing {
         false
     }
     fn answer(&mut self, route: &str, _: bool, _: &[u8]) -> Option<(&'static str, Body, bool)> {
-        // a body made on a sender thread (as the screenshots of the program)
-        (route == "/later").then(|| ("text/plain", Body::Later(Box::new(|| b"made later".to_vec())), false))
+        match route {
+            // a body made on a sender thread (as the screenshots of the program)
+            "/later" => {
+                Some(("text/plain", Body::Later { most: 10, make: Box::new(|| b"made later".to_vec()) }, false))
+            }
+            // answers above `SEND_INLINE`, as a record export
+            "/big" => Some(("application/octet-stream", Body::Now(vec![b'x'; BIG]), false)),
+            "/huge" => Some(("application/octet-stream", Body::Now(vec![b'x'; HUGE]), false)),
+            _ => None,
+        }
     }
     fn update_state(&mut self) -> (fn() -> String, String) {
         (held_state, "last <upload>".into())
@@ -253,11 +266,13 @@ fn switching_the_web_remote_off_drops_the_answers_that_wait() {
         let (c, s) = pair();
         let mut out = oos_system::net::Outbox::default();
         out.push(b"an answer still waiting");
-        h.sending.push((s, out));
+        let reply = h.budget.link().reserve(23).unwrap();
+        h.sending.push((s, out, reply));
         clients.push(c);
     }
     let (mut ninth, s) = pair();
-    h.send(s, b"HTTP/1.1 200 OK\r\n\r\nshort".to_vec());
+    let link = h.budget.link();
+    h.send(s, &link, b"HTTP/1.1 200 OK\r\n\r\nshort".to_vec());
     assert_eq!(h.sending.len(), MAX_SENDING, "the ninth is not kept");
     ninth.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
     let mut got = Vec::new();
@@ -324,7 +339,8 @@ fn an_answer_the_client_does_not_take_waits_and_does_not_hold_the_loop() {
     // far more than the socket buffers hold, also on Linux
     let answer: Vec<u8> = (0..32u32 << 20).map(|i| i as u8).collect();
     let (_c, s) = pair();
-    h.send(s, answer.clone());
+    let link = h.budget.link();
+    h.send(s, &link, answer.clone());
     assert_eq!(h.sending.len(), 1, "the rest waits");
     h.sending.clear();
 
@@ -334,7 +350,8 @@ fn an_answer_the_client_does_not_take_waits_and_does_not_hold_the_loop() {
     c.set_read_timeout(Some(HANG)).unwrap();
     let mut out = oos_system::net::Outbox::with(oos_system::net::Limits { stall: HANG * 2, total: HANG * 2 });
     out.push(&answer);
-    h.sending.push((s, out));
+    let reply = link.reserve(answer.len()).unwrap();
+    h.sending.push((s, out, reply));
     h.poll(&mut Nothing);
     assert_eq!(h.sending.len(), 1, "a pass takes what the socket takes and goes on");
     let reader = std::thread::spawn(move || {
@@ -475,4 +492,180 @@ fn a_slow_upload_holds_its_own_room_and_lets_another_client_through() {
     wait(&mut h, &mut |h| h.pending.first().is_some_and(|p| p.need.is_some()));
     h.set_open(None);
     assert!(h.pending.is_empty() && h.sending.is_empty());
+}
+
+/// One request on a new connection to `h`, polled until the server has closed it; the whole answer.
+fn ask(h: &mut Http<()>, req: &[u8]) -> String {
+    let mut c = TcpStream::connect(("127.0.0.1", h.port().unwrap())).unwrap();
+    c.write_all(req).unwrap();
+    c.set_nonblocking(true).unwrap();
+    let (mut got, until) = (Vec::new(), std::time::Instant::now() + HANG);
+    loop {
+        assert!(std::time::Instant::now() < until, "no answer to {:?}", String::from_utf8_lossy(&req[..40]));
+        h.poll(&mut Nothing);
+        assert!(h.pending.iter().all(|p| p.need.is_some() || p.req.len() <= MAX_HEAD), "a head beyond MAX_HEAD read");
+        match c.read_to_end(&mut got) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::yield_now(),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// Break it catches: a head that never ends closed without a word; a head that ends inside the first read taken
+/// whatever its size (up to 2 MiB were read before the head was looked at).
+#[test]
+fn a_head_over_16_kib_is_431_and_no_more_of_it_is_read() {
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    let unended = format!("GET / HTTP/1.1\r\nX: {}", "a".repeat(MAX_HEAD - 19));
+    assert_eq!(unended.len(), MAX_HEAD);
+    let r = ask(&mut h, unended.as_bytes());
+    assert!(r.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"), "{r}");
+    assert!(r.ends_with("\r\n\r\nrequest head too large"), "{r}");
+    // the end of the head comes in the same write, 32 KiB on
+    let ended = format!("GET /style.css HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(32 << 10));
+    let r = ask(&mut h, ended.as_bytes());
+    assert!(r.starts_with("HTTP/1.1 431 "), "{}", &r[..r.len().min(200)]);
+    // a head of an ordinary size is answered
+    let r = ask(&mut h, format!("GET /style.css HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(8 << 10)).as_bytes());
+    assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "{r}");
+}
+
+/// A body above its limit is refused from its head, before any of it is read.
+#[test]
+fn a_body_over_its_limit_is_413_before_it_is_read() {
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    for req in [
+        format!("POST /mcp HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_OTHER + 1),
+        format!("POST /update HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_UPDATE + 1),
+    ] {
+        let r = ask(&mut h, req.as_bytes());
+        assert!(r.starts_with("HTTP/1.1 413 Payload Too Large\r\n") && r.ends_with("request too large"), "{r}");
+    }
+}
+
+/// Which connection is taken: up to `MAX_PENDING` in all and `MAX_PER_PEER` from one address.
+#[test]
+fn intake_is_bounded_in_all_and_per_client() {
+    assert!(admit(0, 0).is_ok() && admit(MAX_PENDING - 1, MAX_PER_PEER - 1).is_ok());
+    assert!(admit(MAX_PENDING, 0).is_err(), "eight others from other addresses");
+    assert!(admit(MAX_PER_PEER, MAX_PER_PEER).is_err(), "six from the same address");
+    const { assert!(MAX_PER_PEER < MAX_PENDING, "room stays for another client") };
+}
+
+/// Break it catches: connections over the limit closed without an answer, and one client taking every place.
+#[test]
+fn a_flood_of_connections_is_bounded_and_answered_503() {
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    let port = h.port().unwrap();
+    // connected (the kernel completed them, so one pass takes them all), nothing sent yet
+    let mut flood: Vec<TcpStream> = (0..20).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+    let until = std::time::Instant::now() + HANG;
+    for c in &mut flood {
+        c.set_nonblocking(true).unwrap();
+    }
+    // per client: what it read, and whether the server closed it after that
+    let mut got: Vec<(Vec<u8>, bool)> = vec![(Vec::new(), false); flood.len()];
+    loop {
+        assert!(std::time::Instant::now() < until, "{} held, {:?}", h.pending.len(), got);
+        h.poll(&mut Nothing);
+        assert!(h.pending.len() <= MAX_PER_PEER, "{} requests of one client held", h.pending.len());
+        for (c, (bytes, closed)) in flood.iter_mut().zip(&mut got).filter(|(_, g)| !g.1) {
+            match c.read_to_end(bytes) {
+                Ok(_) => *closed = true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}: {bytes:?}"),
+            }
+        }
+        // every one not held was answered and closed
+        if h.pending.len() == MAX_PER_PEER && got.iter().filter(|g| g.1).count() == flood.len() - MAX_PER_PEER {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    for (bytes, _) in got.iter().filter(|g| g.1) {
+        let r = String::from_utf8_lossy(bytes);
+        assert!(r.starts_with("HTTP/1.1 503 Service Unavailable\r\n") && r.ends_with("busy, try again"), "{r:?}");
+    }
+    assert!(got.iter().filter(|g| !g.1).all(|g| g.0.is_empty()), "the held ones got no answer");
+    // the held ones go away: an ordinary request is answered again
+    drop(flood);
+    while !h.pending.is_empty() {
+        assert!(std::time::Instant::now() < until, "the held connections were not closed");
+        h.poll(&mut Nothing);
+    }
+    let r = ask(&mut h, b"GET /style.css HTTP/1.1\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "{r}");
+}
+
+/// Break it catches: a large reply built and held whatever the others hold; a reply that can never fit answered 503,
+/// so the client asks again for ever; a small reply of another client refused beside a large one refused.
+#[test]
+fn a_reply_over_the_budget_is_refused_and_another_clients_small_one_goes_through() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _one_at_a_time = senders();
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    h.budget = oos_system::replies::Budget::new(SMALL_BUDGET);
+    // another client's reply of BIG in flight: what is left is less than BIG
+    let held = h.budget.link().reserve(BIG).unwrap();
+    let r = ask(&mut h, b"GET /big HTTP/1.1\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 503 Service Unavailable\r\n") && r.ends_with("busy, try again"), "{r}");
+    let r = ask(&mut h, b"GET /style.css HTTP/1.1\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 200 OK\r\n") && r.ends_with(STYLE), "the small one goes through: {r}");
+    // more than one client may hold at all: 409, waiting does not help
+    let r = ask(&mut h, b"GET /huge HTTP/1.1\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 409 Conflict\r\n") && r.contains("reply too large"), "{r}");
+    assert_eq!(h.budget.used(), BIG, "the refused replies hold nothing");
+    drop(held);
+    let r = ask(&mut h, b"GET /big HTTP/1.1\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 200 OK\r\n") && r.ends_with(&"x".repeat(BIG)), "{}", &r[..r.len().min(200)]);
+    // the sender gives its room back once it has written the reply
+    let until = std::time::Instant::now() + HANG;
+    while oos_system::net::SENDERS.load(SeqCst) != 0 || h.budget.used() != 0 {
+        assert!(std::time::Instant::now() < until, "{} bytes still reserved", h.budget.used());
+        std::thread::yield_now();
+    }
+}
+
+/// The room of an answer in the outbox is given back when the client goes away before taking it, and when the web
+/// remote is switched off; while held it counts against the budget.
+#[test]
+fn the_budget_is_given_back_when_a_reply_is_aborted_or_the_remote_switched_off() {
+    let mut h = Http::<()>::open(0);
+    h.budget = oos_system::replies::Budget::new(oos_system::replies::Limits { total: 48 << 20, link: 48 << 20 });
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pair = || {
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (c, l.accept().unwrap().0)
+    };
+    // far more than the socket buffers hold: the answer waits in the outbox
+    let answer = vec![7u8; 32 << 20];
+    let (c, s) = pair();
+    let link = h.budget.link();
+    h.send(s, &link, answer.clone());
+    assert_eq!((h.sending.len(), h.budget.used(), link.used()), (1, answer.len(), answer.len()));
+    // a second client's answer does not fit beside it now
+    let (_c2, s2) = pair();
+    let other = h.budget.link();
+    h.send(s2, &other, answer.clone());
+    assert_eq!((h.sending.len(), other.used()), (1, 0), "refused, nothing kept");
+    // the first client goes away: its answer is given up and its room comes back
+    drop(c);
+    let until = std::time::Instant::now() + HANG;
+    while !h.sending.is_empty() {
+        assert!(std::time::Instant::now() < until, "the answer of a client that went away is kept");
+        h.poll(&mut Nothing);
+    }
+    assert_eq!(h.budget.used(), 0);
+    // switched off with an answer waiting
+    let (_c3, s3) = pair();
+    h.send(s3, &link, answer);
+    assert_eq!(h.budget.used(), 32 << 20);
+    h.set_open(None);
+    assert_eq!(h.budget.used(), 0);
 }
