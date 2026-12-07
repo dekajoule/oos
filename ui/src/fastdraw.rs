@@ -207,8 +207,7 @@ pub fn add_spans(band: &mut [u16], w: usize, r_lo: usize, s: &Spans, wgt: u16) {
 /// go down a row at a time over all its columns.
 #[inline(always)]
 pub fn diff_span(band: &mut [u16], bw: usize, x: usize, r0: usize, r1: usize, wgt: u16) {
-    band[r0 * bw + x] = band[r0 * bw + x].wrapping_add(wgt);
-    band[(r1 + 1) * bw + x] = band[(r1 + 1) * bw + x].wrapping_sub(wgt);
+    oos_dsp::columns::diff_span(band, bw, x, r0, r1, wgt);
 }
 
 /// `add_spans` into a band of the collecting differences (`diff_span`): `band` holds the columns `c_lo ..`, `h + 1`
@@ -257,31 +256,7 @@ pub fn deposit_dots_t(band: &mut [u16], h: usize, c_lo: usize, v: &[f32], m: &Ma
 /// row-major `map` (`w` x `h`) and clears them: down each band a row at a time, its columns side by side (vector
 /// instructions), rows with nothing running pass the map by.
 pub fn fold_t(map: &mut [u16], acc: &mut [u16], w: usize, h: usize, band_cols: usize, rows: std::ops::Range<usize>) {
-    let hp = h + 1;
-    // the entry below the last row touched holds its -w
-    let (r_lo, r_end) = (rows.start.min(h), (rows.end.min(h) + 1).min(hp));
-    if r_lo >= r_end || band_cols == 0 {
-        return;
-    }
-    for (b, band) in acc.chunks_mut(band_cols * hp).enumerate() {
-        let (c_lo, bw) = (b * band_cols, band.len() / hp);
-        // Each packed band has hp whole rows. No span starts above r_lo, so its differences are the initial sums.
-        let (run, rest) = band[r_lo * bw..r_end * bw].split_at_mut(bw);
-        let mut following = rest.chunks_exact_mut(bw);
-        for r in r_lo..r_end {
-            if r < h && run.iter().any(|&v| v != 0) {
-                for (pixel, &v) in map[r * w + c_lo..][..bw].iter_mut().zip(run.iter()) {
-                    *pixel = pixel.saturating_add(v);
-                }
-            }
-            if let Some(row) = following.next() {
-                for (sum, diff) in run.iter_mut().zip(row) {
-                    *sum = sum.wrapping_add(std::mem::take(diff));
-                }
-            }
-        }
-        run.fill(0);
-    }
+    oos_dsp::columns::fold_packed_bands(map, acc, w, h, band_cols, rows).expect("invalid packed fold geometry");
 }
 
 /// The first fold: differences column by column (`h + 1` a column), summed down the columns in tiles (the reference
