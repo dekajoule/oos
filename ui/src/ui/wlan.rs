@@ -29,6 +29,8 @@ pub(super) enum How {
     Saved(u32),
     Open,
     Pass(String),
+    /// a WPA3-only network: the password itself goes to wpa_supplicant (`wlan::Key::Sae`)
+    Sae(String),
 }
 
 enum Job {
@@ -176,8 +178,9 @@ fn join(ssid: &[u8], how: How, handed: &AtomicBool) -> Result<String, String> {
     with_ctrl(|c| {
         let (id, new) = match &how {
             How::Saved(id) => (*id, false),
-            How::Open => (c.add(ssid, None)?, true),
-            How::Pass(p) => (c.add(ssid, Some(&wlan::psk(p, ssid)))?, true),
+            How::Open => (c.add(ssid, wlan::Key::Open)?, true),
+            How::Pass(p) => (c.add(ssid, wlan::Key::Psk(&wlan::psk(p, ssid)))?, true),
+            How::Sae(p) => (c.add(ssid, wlan::Key::Sae(p))?, true),
         };
         let wrong = if how == How::Open { "no answer" } else { "wrong password?" };
         c.select(id)?;
@@ -397,6 +400,7 @@ impl Ui {
                     _ if self.wlan_saved_id(&n.ssid).is_some() => " \u{b7} saved".to_string(),
                     Security::Open => " \u{b7} open".to_string(),
                     Security::Psk => String::new(),
+                    Security::Sae => " \u{b7} WPA3".to_string(),
                     Security::Other(s) => format!(" \u{b7} {}", s),
                 };
                 format!("{}  {} dBm{}", short(&n.name()), n.signal, tag)
@@ -421,8 +425,17 @@ impl Ui {
         }
         match n.security {
             Security::Open => self.wlan_join(n.ssid, How::Open),
-            Security::Psk => self.wlan.osk = Some(Osk::new(OskFor::Pass(n.ssid))),
+            Security::Psk | Security::Sae => self.wlan.osk = Some(Osk::new(OskFor::Pass(n.ssid))),
             Security::Other(s) => self.toast(&format!("{} networks are not supported", s)),
+        }
+    }
+
+    /// A password for this network: SAE for one of the scan that takes only that, WPA/WPA2 otherwise (a hidden
+    /// network too, whose kind the scan does not show).
+    fn wlan_pass_how(&self, ssid: &[u8], pass: String) -> How {
+        match self.wlan.nets.iter().any(|n| n.ssid == ssid && n.security == Security::Sae) {
+            true => How::Sae(pass),
+            false => How::Pass(pass),
         }
     }
 
@@ -918,7 +931,8 @@ impl Ui {
                     return self.toast(&m);
                 }
                 self.wlan.osk = None;
-                self.wlan_join(ssid, How::Pass(p));
+                let how = self.wlan_pass_how(&ssid, p);
+                self.wlan_join(ssid, how);
             }
         }
     }
@@ -1335,7 +1349,7 @@ mod tests {
         let list = vec![
             net("Labor", Security::Psk),
             net("Gast", Security::Open),
-            net("Neu", Security::Other("WPA3")),
+            net("Neu", Security::Sae),
             net("Bekannt", Security::Psk),
         ];
         ui.wlan_report(Report::Scan(false, Ok(list)));
@@ -1350,10 +1364,15 @@ mod tests {
         assert_eq!(ui.menu, MenuId::Network);
         assert_eq!(ui.wlan.osk.as_ref().unwrap().what, OskFor::Pass(b"Labor".to_vec()));
         ui.wlan.osk = None;
+        // WPA3 only: the password too
+        ui.wlan_pick(2);
+        assert_eq!(ui.wlan.osk.as_ref().unwrap().what, OskFor::Pass(b"Neu".to_vec()));
+        ui.wlan.osk = None;
         // not supported: says so
+        ui.wlan.nets[2].security = Security::Other("enterprise");
         ui.wlan_pick(2);
         assert!(ui.wlan.osk.is_none());
-        assert!(ui.toast.as_ref().is_some_and(|t| t.0.contains("WPA3")));
+        assert!(ui.toast.as_ref().is_some_and(|t| t.0.contains("enterprise")));
         // a hidden network: name first, then the password
         ui.wlan_pick(4);
         assert_eq!(ui.wlan.osk.as_ref().unwrap().what, OskFor::Name);
@@ -1363,6 +1382,16 @@ mod tests {
         // a worker that is not running (host): a message, no crash
         ui.osk_press(Key::Ok);
         assert!(ui.wlan.osk.is_none());
+    }
+
+    /// Break it catches: a WPA3-only network joined with a derived WPA2 key, which its access point refuses.
+    #[test]
+    fn a_wpa3_only_network_joins_with_sae() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.wlan.nets = vec![net("Labor", Security::Psk), net("Neu", Security::Sae)];
+        assert_eq!(ui.wlan_pass_how(b"Neu", "geheim12".into()), How::Sae("geheim12".into()));
+        assert_eq!(ui.wlan_pass_how(b"Labor", "geheim12".into()), How::Pass("geheim12".into()));
+        assert_eq!(ui.wlan_pass_how(b"Versteckt", "geheim12".into()), How::Pass("geheim12".into()));
     }
 
     #[test]
@@ -1554,6 +1583,7 @@ mod tests {
         };
         assert_eq!(find("OOS-Test").security, Security::Psk);
         assert_eq!(find("OOS-Open").security, Security::Open);
+        assert_eq!(find("OOS-WPA3").security, Security::Sae);
         assert!(!nets.iter().any(|x| x.ssid == b"OOS-Hidden"));
 
         let open = AtomicBool::new(false);
@@ -1581,6 +1611,18 @@ mod tests {
         assert!(l.saved.iter().all(|n| !n.disabled), "{:?}", l.saved);
         let id = l.saved.iter().find(|n| n.ssid == b"OOS-Test").unwrap().id;
         assert_eq!(join(b"OOS-Test", How::Saved(id), &open).unwrap(), "Connected to OOS-Test");
+
+        // WPA3 only, and hash-to-element only: SAE, protected management frames, both PWE methods
+        let e = join(b"OOS-WPA3", How::Sae("wrong-password".into()), &open).unwrap_err();
+        assert!(e.contains("wrong password"), "{}", e);
+        assert_eq!(link().1.saved.len(), 2, "a failed join must not stay");
+        assert_eq!(join(b"OOS-WPA3", How::Sae("wpa3-only-pass".into()), &open).unwrap(), "Connected to OOS-WPA3");
+        let file = saved();
+        assert!(file.contains("sae_pwe=2\n") && file.contains("sae_password=\"wpa3-only-pass\""), "{}", file);
+        assert!(file.contains("key_mgmt=SAE\n") && file.contains("ieee80211w=2\n"), "{}", file);
+        let id = link().1.saved.iter().find(|n| n.ssid == b"OOS-WPA3").unwrap().id;
+        forget(id, &open).unwrap();
+        assert!(!saved().contains("wpa3-only-pass"));
 
         // a hidden network by name
         assert_eq!(join(b"OOS-Hidden", How::Pass("hidden-pass".into()), &open).unwrap(), "Connected to OOS-Hidden");
@@ -1628,7 +1670,7 @@ mod tests {
             net("Labor", Security::Psk),
             net("Gast", Security::Open),
             net("Ein sehr langer Netzname mit 32 Zeichen", Security::Psk),
-            net("Neu", Security::Other("WPA3")),
+            net("Neu", Security::Sae),
         ];
         let mut many = list.clone();
         for i in 0..30 {

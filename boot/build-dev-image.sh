@@ -75,7 +75,7 @@ if dep_stale "$o/busybox" "$root/rootfs/build-busybox.sh" "$root/rootfs/busybox.
 	"$root/rootfs/build-busybox.sh"
 fi
 if [ ! -x "$o/wpa_cli" ] || dep_stale "$o/wpa_supplicant" "$root/rootfs/build-wlan-tools.sh" wpa_supplicant libnl \
-	libnl-musl-patch; then
+	libnl-musl-patch openssl; then
 	"$root/rootfs/build-wlan-tools.sh"
 fi
 # Bluetooth: dbus-daemon, bluetoothd and btmon (docs/bluetooth.md)

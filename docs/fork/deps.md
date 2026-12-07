@@ -7,8 +7,9 @@ of its own.
 - Every build script that downloads a source reads its lines through `rootfs/deps.sh`: `rootfs/build-busybox.sh`
   (BusyBox, with `rootfs/busybox.config`), `rootfs/build-dropbear.sh` (Dropbear), `rootfs/build-sftp-server.sh`
   (OpenSSH, `sftp-server` only), `rootfs/build-nft.sh` (libmnl, libnftnl, nftables), `rootfs/build-kexec.sh`
-  (kexec-tools), `rootfs/build-fsck.sh` (e2fsprogs), `rootfs/build-wlan-tools.sh` (wpa_supplicant, libnl),
-  `gpu/build.sh` (Mesa). `dep_fetch` verifies an existing archive in `rootfs/out/` before reusing it.
+  (kexec-tools), `rootfs/build-fsck.sh` (e2fsprogs), `rootfs/build-wlan-tools.sh` (wpa_supplicant, libnl,
+  OpenSSL's libcrypto), `gpu/build.sh` (Mesa). `dep_fetch` verifies an existing archive in `rootfs/out/` before
+  reusing it.
   If the archive is missing or its SHA-256 differs from the lock, the helper makes up to three transfer attempts
   with no delay between failures. Each attempt allows 20 seconds to connect and 900 seconds for the whole transfer.
   It stages the download beside the cache entry and replaces the entry atomically

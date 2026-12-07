@@ -25,8 +25,8 @@ long runs.
 |---|---|
 | Sticks | RTL8851BU with `rtw89` (TP-Link Archer TX10UB Nano, USB id 3625:010b, and the other ids of `rtw89_8851bu`); RTL8821AU and RTL8811AU with `rtw88` (TP-Link Archer T2U Nano, USB id 2357:011e, and the other ids of `rtw88_8821au`); RTL8188EU with `rtl8xxxu` (USB id 0bda:8179 and the other ids of `rtl8xxxu` that need `rtl8188eufw.bin`) |
 | Band | what the stick has: 2.4 and 5 GHz for the RTL8851BU and the RTL8821AU/RTL8811AU, 2.4 GHz for the RTL8188EU |
-| Networks | open, WPA and WPA2 personal, WPA2/WPA3 mixed, hidden names |
-| Not supported | WPA3 only, enterprise (802.1X), WEP. The list says so, a join is refused |
+| Networks | open, WPA and WPA2 personal, WPA2/WPA3 mixed, WPA3 personal only (SAE), hidden names (WPA/WPA2 or open) |
+| Not supported | enterprise (802.1X), WEP, OWE, a hidden WPA3-only network. The list says so, a join is refused |
 | Address | DHCP only |
 
 The TX10UB first shows up as a driver CD; `oos-usbmode` (started by `oos-bt`, [bluetooth.md](bluetooth.md)) switches it,
@@ -42,7 +42,8 @@ option `RTL8XXXU_UNTESTED`. Another driver needs its modules in `boot/build-dev-
 
 The network box at the top right, or System > Network:
 
-- **Find WLAN networks:** lists every name found with its signal, the strongest first (a long list scrolls). The list
+- **Find WLAN networks:** lists every name found with its signal, the strongest first (a long list scrolls), and
+  `open` or `WPA3` behind the networks that are so (no mark: WPA/WPA2 or mixed). The list
   of the last scan shows at once; a new scan runs in the background and the list follows it while it is open (every
   8 s). A scan waits for wpa_supplicant's result or failure event, for at most 15 s, then reads the whole
   BSS table (`BSS FIRST`/`BSS NEXT`): `SCAN_RESULTS` ends at 4096 bytes, about 45 lines. Scans merge: a
@@ -72,7 +73,7 @@ Back on a WLAN password or hidden-name keyboard returns to the previous network 
 | kernel | `rtw89_core`, `rtw89_usb`, `rtw89_8851b`, `rtw89_8851bu` | `kernel/modules/rtw89/` with `rtw89-linux-6.12.patch`, in `updates/` |
 | kernel | `rtw88_core`, `rtw88_usb`, `rtw88_88xxa`, `rtw88_8821a`, `rtw88_8821au` | `kernel/modules/rtw88/` with `rtw88-linux-6.12.patch`, in `updates/` |
 | firmware | `lib/firmware/rtlwifi/rtl8188eufw.bin`, `lib/firmware/rtw89/rtw8851b_fw.bin`, `lib/firmware/rtw88/rtw8821a_fw.bin` | from linux-firmware, unchanged, with its licence beside it |
-| `/bin/wpa_supplicant`, `/bin/wpa_cli` | `rootfs/build-wlan-tools.sh`, into `rootfs/out/` | version 2.11, static, internal crypto, no EAP, no SAE, no P2P |
+| `/bin/wpa_supplicant`, `/bin/wpa_cli` | `rootfs/build-wlan-tools.sh`, into `rootfs/out/` | version 2.11, static, with SAE on OpenSSL's libcrypto (built there, trimmed), no EAP, no P2P |
 | `/bin/oos-wlan` | started by `rcS` (5c) | driver, wpa_supplicant, DHCP, section 4 |
 | `oos_hal::wlan` | `hal/src/wlan.rs` | control socket, parsers, key derivation |
 | GUI | `ui/src/ui/wlan.rs` | worker thread, menu, keyboard |
@@ -104,7 +105,23 @@ stays quiet for 2 s sends `ATTACH` again; without an `OK` it opens a fresh attac
 ## 5. Stored data
 
 `/oos/wlan/wpa_supplicant.conf`, mode 0600. It holds the names and the 256-bit key derived from each password, not the
-password. That key is enough to join that network, so treat the card as you would the password.
+password. That key is enough to join that network, so treat the card as you would the password. A WPA3-only network is
+the exception: SAE proves the password itself in every handshake, so the file holds that password (`sae_password`).
+
+## 5a. WPA3
+
+A network whose scan flags offer SAE and no PSK (`[WPA2-SAE-CCMP]`) is WPA3-only. oos-ui adds it with
+`key_mgmt=SAE`, `ieee80211w=2` (protected management frames required, as WPA3 asks) and the password as
+`sae_password`, and sets `sae_pwe=2` for the whole file: hash-to-element where the access point offers it (on 6 GHz
+always), hunting and pecking otherwise. A mixed WPA2/WPA3 network (`[WPA2-PSK+SAE-CCMP]`) joins as WPA2 with the
+derived key, as before. A hidden network does not show its kind and joins as WPA/WPA2.
+
+SAE needs elliptic-curve arithmetic that wpa_supplicant's internal crypto does not have: `rootfs/build-wlan-tools.sh`
+builds OpenSSL's libcrypto from `rootfs/deps.lock`, static, without TLS and without the algorithms wpa_supplicant does
+not use, and links it in (wpa_supplicant 0.86 MB before, 2.5 MB with it). The kernel side is in the base kernel already:
+mac80211 does SAE through wpa_supplicant, `CRYPTO_CMAC` protects the management frames, and `rtw89`, `rtw88` and
+`rtl8xxxu` declare protected management frames (`MFP_CAPABLE`). **Tested only in the simulation** (section 6); **not
+yet verified on hardware**.
 
 wpa_supplicant works on a copy in RAM, `/run/oos-wlan/wpa_supplicant.conf`. The first start of a boot copies the saved
 file there; later starts (the stick again, a start that failed) keep the copy, with what was saved since. When oos-ui
@@ -120,8 +137,8 @@ parser refuses the saved file (its log says `Failed to read or parse configurati
 RAM, does WLAN start without saved networks. The file stays on the card until the next save replaces it. Without
 `/oos` the networks last until power-off. `wpa_cli save_config` by hand only writes the copy in RAM.
 
-oos-ui passes only hexadecimal forms to wpa_supplicant (SSID bytes, the key), so a name or password cannot break a command
-or the file. Names from a scan are untrusted: they are cut, and control characters are replaced on the screen.
+oos-ui passes only hexadecimal forms to wpa_supplicant (SSID bytes, the key, a WPA3 password), so a name or password
+cannot break a command or the file. Names from a scan are untrusted: they are cut, and control characters are replaced on the screen.
 
 **Everything open on Ethernet is open on the WLAN too:** SSH (when on: password or key), SCPI, VXI-11, HiSLIP
 on a computer, the web remote, the LAN announcement, MCP and the update page. SSH keys do not add authentication to
@@ -129,13 +146,14 @@ the other interfaces. Join only networks in which you trust every device. See [S
 
 ## 6. Test
 
-`tools/wlan-sim.sh` (Docker and qemu-system-aarch64) boots Linux 6.12.115 in a virtual machine with four `mac80211_hwsim`
-radios and three access points on hostapd, then runs the test `live_radio` of `ui/src/ui/wlan.rs` with the image's busybox,
+`tools/wlan-sim.sh` (Docker and qemu-system-aarch64) boots Linux 6.12.115 in a virtual machine with five `mac80211_hwsim`
+radios and four access points on hostapd, then runs the test `live_radio` of `ui/src/ui/wlan.rs` with the image's busybox,
 wpa_supplicant, `oos-wlan` and `udhcpc.script`:
 
 scan with security types and no hidden name, a wrong password (found, not saved), WPA2 with `"`, `#`, a space and `\` in
-the password, DHCP, the file holding the key and not the password, a second network, back without a password, a hidden
-network, forgetting the current one and falling back to a saved one, wpa_supplicant killed and rejoining by itself, the stick
+the password, DHCP, the file holding the key and not the password, a second network, back without a password, a WPA3-only
+network that takes hash-to-element only (a wrong password, then the right one, the file holding `key_mgmt=SAE`,
+`ieee80211w=2`, `sae_pwe=2` and the password, forgotten again), a hidden network, forgetting the current one and falling back to a saved one, wpa_supplicant killed and rejoining by itself, the stick
 pulled.
 
 Not covered: the drivers, the firmware load, the USB port, radio conditions, the on-screen steps on the panel (unit tests only).
@@ -144,6 +162,7 @@ Not covered: the drivers, the firmware load, the USB port, radio conditions, the
 
 1. Stick in the front port, start OOS. `/tmp/oos-wlan.log`: "driver loaded", "wpa_supplicant runs". `dmesg`: firmware loaded.
 2. Network box > Find WLAN networks, join a WPA2 network; Status shows the address; SCPI and the web remote work over it.
+   Then a WPA3-only network (marked `WPA3` in the list): it joins, gets an address, and joins again after a power cycle.
 3. A wrong password; a pulled and replugged stick; a power cycle (joins by itself).
 4. Stock had sticks missing after some reboots: count how often it happens here.
 5. Acquisition rate with WLAN traffic against without (USB interrupts on the same SoC).

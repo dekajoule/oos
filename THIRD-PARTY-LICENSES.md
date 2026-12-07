@@ -43,6 +43,7 @@ also holds the parts listed here. Each keeps its own licence.
 | kexec-tools | 2.0.32 | GPL-2.0-only | `/bin/kexec`, static | `kexec-tools` | `kexec-tools-2.0.32.tar.xz` |
 | wpa_supplicant (`wpa_supplicant`, `wpa_cli`) | 2.11 | BSD-3-Clause | `/bin`, static | `wpa_supplicant` | `wpa_supplicant-2.11.tar.gz` |
 | libnl | 3.11.0 (Alpine `libnl3-static` 3.11.0-r0) | LGPL-2.1-or-later | linked into `wpa_supplicant` and `wpa_cli` | `LGPL-2.1.txt` | `libnl-3.11.0.tar.gz`, `libnl3-musl.patch` (Alpine's one patch) |
+| OpenSSL (`libcrypto` only) | 3.5.10 | Apache-2.0 | linked into `wpa_supplicant` | `Apache-2.0.txt` | `openssl-3.5.10.tar.gz`; build options in `rootfs/build-wlan-tools.sh` |
 | BlueZ (`bluetoothd`, `btmon`) | 5.82 | GPL-2.0-or-later; its libraries LGPL-2.1-or-later | `/bin`, static | `bluez`, `GPL-2.0.txt`, `LGPL-2.1.txt` | `bluez-5.82.tar.xz` |
 | D-Bus (`dbus-daemon`) | 1.16.2 | AFL-2.1 OR GPL-2.0-or-later | `/bin/dbus-daemon`, static | `dbus` | `dbus-1.16.2.tar.xz` |
 | expat | 2.11.0 (Alpine `expat-static` 2.11.0-r0) | MIT | linked into `dbus-daemon` | `expat` | `expat-2.11.0.tar.xz` |
