@@ -9,9 +9,9 @@
 //! Wired: the read-out buffers of the batches, charged to `Samples` while the deposit workers read them and to
 //! `Transport` while they wait, back from the readers, for the board's next read (`Home`, `Lent`, drawpipe.rs); the
 //! records the board keeps beyond their batch, charged to `Retained` (`board::Kept`, through `Workers::retain`); the
-//! drawers' sets of maps and the Average's runs the screen has not taken, charged to `Contribution` (`Mail`). The
-//! presentation is declared with no bound: the picture handed to the screen is made outside the draw pipeline so far
-//! (the frame loop and the GPU helper), so nothing in it can produce one yet (draw-pipeline-plan.md, step 3b).
+//! drawers' sets of maps and the Average's runs the screen has not taken, charged to `Contribution` (`Mail`); the
+//! scan-out buffers of the outputs, charged to `Presentation` from before a picture is made in one until the flip
+//! after it retires it (scanout.rs). Each output widens the `Presentation` bound by the buffers it has.
 //!
 //! The same ledger admits the batches (draw-pipeline-plan.md, step 3b): before the board arms a long batch it asks for
 //! a `Reservation`, the records it may arm (`ceiling`) funded by the `Samples` charge its read-out buffer takes when it
@@ -40,7 +40,7 @@ pub enum Owner {
     Retained,
     /// a drawer's maps not merged into the picture yet, the Average's runs not taken (drawpipe.rs: `Mail`)
     Contribution,
-    /// the picture handed to the screen: not wired yet
+    /// an output's scan-out buffer, from before its picture is made until the flip after it completed (scanout.rs)
     Presentation,
 }
 
@@ -89,6 +89,17 @@ impl Ledger {
     /// At most `n` allocations of `owner` live at once (the owner's policy). Charges already taken stay.
     pub fn declare(&self, owner: Owner, n: usize) {
         self.bound[owner as usize].store(n, Ordering::Relaxed);
+    }
+
+    /// `n` more allocations of `owner` may live at once: an output's scan-out buffers come with it (scanout.rs).
+    pub fn widen(&self, owner: Owner, n: usize) {
+        self.bound[owner as usize].fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// `n` fewer: the output is gone, its charges released.
+    pub fn narrow(&self, owner: Owner, n: usize) {
+        let _ =
+            self.bound[owner as usize].try_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(n)));
     }
 
     pub fn bound(&self, owner: Owner) -> usize {
@@ -280,8 +291,8 @@ pub fn ceiling(
 /// one (`at.step`, the next beginning at `at.next_ns`, one `at.period_ns` apart), the earliest whose start can accept
 /// all its work before the merge, done `pre_ns` after `now_ns`. Step S+1+k begins at D+kP; work done after that start
 /// waits for the next one, spare time after it cannot repair a missed start. None without a published step clock.
-/// The merge and the output are assumed to fit their step: the output's service joins this when the output is owned
-/// (draw-pipeline plan, step 3b, presentation owner).
+/// The merge and the output are assumed to fit their step: the output is owned (scanout.rs), its service joins this
+/// in a later step (draw-pipeline plan, step 3b, presentation owner).
 pub fn target(at: Snapshot, now_ns: u64, pre_ns: u64) -> Option<u64> {
     if at.next_ns == 0 || at.period_ns == 0 {
         return None;
@@ -467,6 +478,30 @@ impl crate::board::pipe::Reserved for Reservation {
 impl crate::board::pipe::Held for Charge {
     fn release(self: Box<Self>) {
         Charge::release(*self)
+    }
+}
+
+/// The `Presentation` owner of a ledger, as the outputs charge their scan-out buffers in it (scanout.rs).
+pub struct Presentation(pub Arc<Ledger>);
+
+impl crate::scanout::Charges for Presentation {
+    fn widen(&self, n: usize) {
+        self.0.widen(Owner::Presentation, n);
+    }
+    fn narrow(&self, n: usize) {
+        self.0.narrow(Owner::Presentation, n);
+    }
+    fn charge(&self) -> Option<Box<dyn crate::scanout::Held>> {
+        self.0.charge(Owner::Presentation).map(|c| Box::new(c) as Box<dyn crate::scanout::Held>)
+    }
+    fn refuse(&self) {
+        self.0.refuse(Owner::Presentation);
+    }
+}
+
+impl crate::scanout::Held for Charge {
+    fn release(self: Box<Self>) {
+        Charge::release(*self);
     }
 }
 

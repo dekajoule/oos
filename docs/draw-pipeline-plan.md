@@ -248,8 +248,8 @@ loop (see the pull requests); unit run pending.
 - In `drawpipe/ledger.rs`, each of Transport, Samples, Retained, Contribution and Presentation has a bound and a
   live allocation count (two atomic `usize` fields per owner for the life of the ledger). A producer charges before
   production, and the returning owner releases after last use. Refusals per owner and failed releases are cumulative
-  atomic `u64` diagnostics. Presentation has zero declared slots. The frame loop and GPU helper own output outside
-  the ledger today. Allocation counts alone say nothing about the bytes held by a deep retained record.
+  atomic `u64` diagnostics. Presentation had zero declared slots until 3b-2, which charges the outputs' scan-out
+  buffers there (below). Allocation counts alone say nothing about the bytes held by a deep retained record.
 
 **Proposed grant.** Open one reservation per batch and view before arm. Through the injected board interface, the
 shared scheduler on the acquisition thread receives the planned record count, bytes per record, planned source time
@@ -617,12 +617,53 @@ owner within its bound with the largest map and run mix, runs and sets across a 
 `ui/src/board/dho/hw/grant_tests.rs::a_withheld_charge_gives_zero_arms` (zero arms with the readers' buffer or the
 queue's last place withheld). Not verified on hardware.
 
+**3b-2, landed: a scan-out buffer stays charged until its flip retires it.** Each output (`drm::Display`: the panel, and
+a monitor on HDMI) keeps who uses each of its buffers (`scanout::Scanout`) and declares the buffers it allocated, three
+each, as the `Presentation` bound of the ledger once the pipe has started (`Ledger::widen`; `narrow` when a monitor is
+unplugged), through `scanout::Charges`, which the draw path registers: the display is below it (ADR 0049). A free buffer
+is charged before the CPU copies a picture into it (`Display::present`, `present_scaled`) or the helper is sent a frame
+for it (`Display::free`, now `Option`); the one after the shown buffer first. It stays charged while it is filled, while
+its flip is asked for and while it is on the screen. The panel's flip event retires the buffer shown before it; flips
+complete in the order asked for, and an event that comes after a mode set showed a later picture (a late event, then
+EBUSY and SETCRTC) retires only its own buffer, which stays charged until then. A mode set that returns retires the
+buffer shown before it. The monitor asks for no flip events (they come on the panel's file): the kernel accepting its
+next flip or mode set proves the one before completed, as it refuses a flip while one is in work (EBUSY; assumed from
+the kernel's atomic helpers, not verified on hardware); a refused flip releases its unshown picture. The monitor's black
+bars are written into a buffer when it is charged, no longer into every buffer, the shown one included. A buffer nobody
+charged is never flipped. With every buffer in use the output takes no new picture: the screen holds the one it shows,
+the step is counted at the output and as a refused `Presentation` charge, and the GPU route sends no frame that step.
+Acquisition is not held: `Presentation` does not block START and refuses no admission.
+
+The helper's input lifetime, read before wiring retirement (`gpu/oos-gpu.c`): its layers and trace maps are copied
+into its half of the arena at `Gpu::submit`, so oos-ui's own maps are free when `submit` returns; the arena half is not
+written again before the frame is collected; the helper answers after `glFinish`, so a collected frame is done writing
+its target and reading the arena. The flip follows the collect. A collect that fails releases nothing: its buffer
+stays charged while the helper lives. The helpers are numbered as they start and counted when reaped
+(`scanout::HELPERS`, gpu.rs); a buffer charged for helper `n` and never shown is released once `n` are reaped (the
+GPU route ends on a failure, dropping and reaping the helper; its GPU work is assumed done then, not verified on
+hardware).
+
+Not in this step: the output's service joining the target and the `Output` stage's completion stamp, which need the
+batch shown in a picture tied to its flip; they come with the barrier. No remote query for the held steps yet.
+Before, the buffer to fill was chosen by index (the one after the front, or neither front nor the one before it),
+which the strict rotation of three buffers kept apart from the ones in use without checking it. Changed: the
+monitor's bars no longer blacken the buffer on the screen when the picture's size changes; a mode set that fails
+leaves the picture before it as the one shown; when every buffer is in use (a helper frame given up while a flip
+event is late) the picture holds instead of a buffer in use being filled. Proof: host tests
+`ui/src/scanout.rs` (`scanout_retires_after_flip`: the first picture by a mode set, a helper frame collected and its
+flip delayed, the next helper frame held uncollected; every buffer in use, so eight further charges are refused and
+counted at the output, the shown picture holds, the source is funded up to its own `Samples` bound and refused there,
+START's teardown passes with three `Presentation` charges; the delayed flip retires the first picture, which the CPU
+takes next, never the buffer whose collect failed; that one stays charged until its helper is reaped; the late event
+after a mode set, the monitor's proof by a later accepted flip, a buffer not filled never shown, a ledger found
+later). Not verified on hardware.
+
 Left for 3b-2, in this order, one pull request each:
 
-1. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
-   the output's service joins the target (`scanout_retires_after_flip`).
-2. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
-3. Progress under full pools (`full_pools_make_progress`).
+1. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
+2. Progress under full pools (`full_pools_make_progress`).
+
+The output's service in the target and the `Output` stage stamp follow with the barrier (3c).
 
 ## Open questions
 

@@ -39,6 +39,7 @@ mod pacing;
 mod perfguard;
 mod platform;
 mod protocols;
+mod scanout;
 mod scpi;
 mod shots;
 mod site;
@@ -1384,16 +1385,14 @@ impl Device {
                 if let (Some(h), None) = (self.hdmi.as_ref(), self.hdmi_gpu) {
                     self.hdmi_gpu = Some(hdmi_targets(g, h, self.hdmi_base)?);
                 }
-                // 3. this frame to the GPU (into the buffer neither shown nor waiting to be); a screenshot waits for
-                // it, so it is of this frame
-                let b = self.disp.free();
+                // 3. this frame to the GPU, into a buffer charged for it (else the picture holds); a shot waits for it
+                let Some(b) = self.disp.free() else { return Ok(()) };
                 let full = gfx::Rect::new(0, 0, self.cv.w, self.cv.h);
                 let tp = g.submit(b, None, &[self.gl.quad(&self.ui, full, full, false, false)], read)?;
                 let copy = g.times.copy;
-                let th = match (self.hdmi.as_ref(), self.hdmi_gpu, hdmi_frame) {
-                    (Some(h), Some(true), true) => {
-                        let b2 = h.free();
-                        Some((
+                let th = match (self.hdmi.as_mut(), self.hdmi_gpu, hdmi_frame) {
+                    (Some(h), Some(true), true) => match h.free() {
+                        Some(b2) => Some((
                             hdmi_gpu_frame(
                                 &mut self.ui,
                                 g,
@@ -1404,8 +1403,9 @@ impl Device {
                                 (self.hdmi_base + b2, false),
                             )?,
                             b2,
-                        ))
-                    }
+                        )),
+                        None => None,
+                    },
                     _ => None,
                 };
                 hdmi_done = th.is_some() || (self.hdmi_gpu == Some(true) && hdmi_frame);

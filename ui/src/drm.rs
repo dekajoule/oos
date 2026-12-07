@@ -1,13 +1,15 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Minimal DRM/KMS output without libdrm: two dumb buffers, mode set on the DSI panel (else the first connected
-//! connector), page flips (vsync) with a fallback to SETCRTC. The previous CRTC state is restored on exit. An HDMI
-//! monitor gets a second output on the same DRM file (one DRM master) and its own CRTC (`Display::hdmi`), showing
-//! the panel picture scaled to its mode. In the board's DTS the panel (DSI) is wired to VOP-little only and HDMI
-//! to VOP-big only, so the two never compete for a CRTC.
+//! Minimal DRM/KMS output without libdrm: three dumb buffers, mode set on the DSI panel (else the first connected
+//! connector), page flips (vsync) with a fallback to SETCRTC. Each buffer is charged before a picture is made in it
+//! and released only once the flip after it retired it (`scanout::Scanout`); with every buffer in use the picture
+//! holds. The previous CRTC state is restored on exit. An HDMI monitor gets a second output on the same DRM file (one
+//! DRM master) and its own CRTC (`Display::hdmi`), showing the panel picture scaled to its mode. In the board's DTS
+//! the panel (DSI) is wired to VOP-little only and HDMI to VOP-big only, so the two never compete for a CRTC.
 
 use crate::gfx::Canvas;
+use crate::scanout::{Filler, Scanout, HELPERS};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, IntoRawFd};
@@ -207,9 +209,8 @@ pub struct Display {
     mode: ModeInfo,
     saved: Option<Crtc>,
     bufs: Vec<Buf>,
-    front: usize,
-    /// the buffer shown before `front`: still on the screen until the flip to `front` is done
-    prev: usize,
+    /// who uses each buffer: the one shown, those waiting for their flip, those being filled
+    scan: Scanout,
     /// page flips asked for with an event whose event has not been read yet (normally 0 or 1; more only after a late
     /// event, which must not count for the flip after it)
     flips_out: u32,
@@ -224,6 +225,8 @@ pub struct Display {
     vblank_ok: bool,
     /// scaled output (HDMI): the map from the canvas, built for the first canvas size
     fit: Option<crate::gfx::Fit>,
+    /// scaled output: the buffers whose bars are black for `fit` (a bit each)
+    bars: u32,
 }
 
 /// DRM connector types (drm_mode.h).
@@ -273,8 +276,7 @@ impl Display {
             mode,
             saved,
             bufs: Vec::new(),
-            front: 0,
-            prev: 0,
+            scan: Scanout::new(0),
             flips_out: 0,
             flips_late: 0,
             use_flip: true,
@@ -282,9 +284,10 @@ impl Display {
             vblank: None,
             vblank_ok: true,
             fit: None,
+            bars: 0,
         };
         // on any error the buffers made so far are freed again (the HDMI search retries)
-        match d.alloc().and_then(|_| d.set_crtc(0)) {
+        match d.alloc().and_then(|_| d.show_first()) {
             Ok(()) => Ok(d),
             Err(e) => {
                 d.saved = None;
@@ -430,7 +433,36 @@ impl Display {
                 map: map as *mut u32,
             });
         }
+        self.scan = Scanout::new(self.bufs.len());
         Ok(())
+    }
+
+    /// The mode set with the first buffer, black.
+    fn show_first(&mut self) -> io::Result<()> {
+        let i = self.charge(Filler::Cpu).ok_or_else(|| io::Error::other("no free buffer"))?;
+        self.set_crtc(i)?;
+        self.scan.show(i);
+        Ok(())
+    }
+
+    /// A free buffer charged for `filler`'s picture (`Scanout::charge`), once the ledger of the draw path is found
+    /// and the buffers of reaped helpers are back; None: every buffer is in use, the picture holds.
+    fn charge(&mut self, filler: Filler) -> Option<usize> {
+        if !self.scan.attached() {
+            if let Some(l) = crate::scanout::ledger() {
+                self.scan.attach(l);
+            }
+        }
+        self.scan.reaped(HELPERS.reaped());
+        let abandoned = self.scan.abandoned;
+        let (i, held) = (self.scan.charge(filler), self.scan.held);
+        if i.is_none() && held.is_power_of_two() {
+            eprintln!("oos-ui: every scan-out buffer in use, the picture held ({} times)", held);
+        }
+        if self.scan.abandoned != abandoned && self.scan.abandoned.is_power_of_two() {
+            eprintln!("oos-ui: scan-out buffers of a reaped GPU helper released ({} so far)", self.scan.abandoned);
+        }
+        i
     }
 
     fn set_crtc(&mut self, i: usize) -> io::Result<()> {
@@ -477,6 +509,10 @@ impl Display {
         };
         let (flips, vblank) = crate::pacing::drm_events(&buf[..n]);
         self.flips_out = self.flips_out.saturating_sub(flips);
+        // flips complete in the order they were asked for: each retires the buffer shown before it
+        for _ in 0..flips {
+            self.scan.flipped();
+        }
         if vblank.is_some() {
             (self.vblank, self.vblank_asked) = (vblank, None);
         }
@@ -524,9 +560,11 @@ impl Display {
         m.clock as f64 * 1000.0 / (m.htotal as f64 * m.vtotal as f64).max(1.0)
     }
 
-    /// Copies the canvas into the back buffer and shows it at the next vblank.
+    /// Copies the canvas into a free buffer, once the last flip is done, and shows it at the next vblank; with every
+    /// buffer in use the picture holds.
     pub fn present(&mut self, cv: &Canvas) {
-        let back = self.back();
+        self.wait_flip();
+        let Some(back) = self.charge(Filler::Cpu) else { return };
         let b = &self.bufs[back];
         let stride = (b.pitch / 4) as usize;
         let w = (cv.w.min(self.width)) as usize;
@@ -553,20 +591,20 @@ impl Display {
         self.bufs.len()
     }
 
-    /// The buffer the next picture goes into, once the last flip is done.
-    pub fn back(&mut self) -> usize {
-        self.wait_flip();
-        (self.front + 1) % self.bufs.len()
+    /// A buffer neither shown nor waiting to be nor being filled, charged for the running GPU helper's next frame: it
+    /// fills it without waiting for the flip. None: every buffer is in use, the picture holds. A frame the helper
+    /// does not finish keeps its buffer charged until the helper is reaped.
+    pub fn free(&mut self) -> Option<usize> {
+        self.charge(Filler::Helper(HELPERS.started()))
     }
 
-    /// A buffer neither shown nor waiting to be: the GPU fills it without waiting for the flip.
-    pub fn free(&self) -> usize {
-        (0..self.bufs.len()).find(|&i| i != self.front && i != self.prev).unwrap_or((self.front + 1) % self.bufs.len())
-    }
-
-    /// Shows buffer `back` (filled by `present` or by the GPU) at the next vblank, once the last flip is done.
+    /// Shows buffer `back` (filled by `present` or by the GPU, charged) at the next vblank, once the last flip is done.
+    /// A buffer not charged for a picture is not shown.
     pub fn flip(&mut self, back: usize) {
         self.wait_flip();
+        if !self.scan.filled(back) {
+            return;
+        }
         let b = &self.bufs[back];
         if self.use_flip {
             let mut pf =
@@ -574,7 +612,7 @@ impl Display {
             match ioc(&self.fd, PAGE_FLIP, &mut pf) {
                 Ok(()) => {
                     self.flips_out += 1;
-                    (self.prev, self.front) = (self.front, back);
+                    self.scan.queue(back);
                     return;
                 }
                 // the last flip still in the kernel (its event late): this frame by SETCRTC, flips go on after it
@@ -585,8 +623,11 @@ impl Display {
                 }
             }
         }
-        let _ = self.set_crtc(back);
-        (self.prev, self.front) = (self.front, back);
+        // a mode set returns with its buffer on the screen; a late flip's buffer stays charged until its event
+        match self.set_crtc(back) {
+            Ok(()) => _ = self.scan.show(back),
+            Err(_) => self.scan.unshown(back),
+        }
     }
 
     /// HDMI: the canvas scaled into the mode with its aspect ratio (black bars), shown at the next vblank. The flip
@@ -594,13 +635,15 @@ impl Display {
     pub fn present_scaled(&mut self, cv: &Canvas) {
         if self.fit.as_ref().is_none_or(|f| f.src != (cv.w, cv.h)) {
             self.fit = Some(crate::gfx::Fit::new(cv.w, cv.h, self.width, self.height));
-            // the bars: both buffers black once
-            for b in &self.bufs {
-                unsafe { std::ptr::write_bytes(b.map as *mut u8, 0, b.size) };
-            }
+            self.bars = 0;
         }
-        let back = self.free();
+        let Some(back) = self.charge(Filler::Cpu) else { return };
         let b = &self.bufs[back];
+        // the bars: each buffer black once, when it is charged (never one in use)
+        if self.bars & 1 << back == 0 {
+            unsafe { std::ptr::write_bytes(b.map as *mut u8, 0, b.size) };
+            self.bars |= 1 << back;
+        }
         // made just above when there was none
         let Some(fit) = self.fit.as_ref() else { return };
         let stride = (b.pitch / 4) as usize;
@@ -616,15 +659,26 @@ impl Display {
         self.flip_quiet(back);
     }
 
+    /// Without flip events, the kernel accepting a flip or a mode set proves the flip before it completed (it refuses
+    /// a flip while one is in work: EBUSY); assumed from the kernel's atomic helpers, not verified on hardware.
     fn flip_quiet(&mut self, back: usize) {
+        if !self.scan.filled(back) {
+            return;
+        }
         let b = &self.bufs[back];
         let mut pf = PageFlip { crtc_id: self.crtc_id, fb_id: b.fb, flags: 0, reserved: 0, user_data: 0 };
         match ioc(&self.fd, PAGE_FLIP, &mut pf) {
-            Ok(()) => (self.prev, self.front) = (self.front, back),
-            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
+            Ok(()) => {
+                self.scan.settled();
+                self.scan.queue(back);
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => self.scan.unshown(back),
             Err(_) => {
                 if self.set_crtc(back).is_ok() {
-                    (self.prev, self.front) = (self.front, back);
+                    self.scan.settled();
+                    self.scan.show(back);
+                } else {
+                    self.scan.unshown(back);
                 }
             }
         }
@@ -675,6 +729,7 @@ impl Display {
                 let _ = ioc(&self.fd, SETCRTC, &mut s);
             }
         }
+        self.scan.close();
         for b in self.bufs.drain(..) {
             unsafe { libc::munmap(b.map as *mut libc::c_void, b.size) };
             let mut fb = b.fb;
