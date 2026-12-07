@@ -10,10 +10,11 @@
                                                         GitHub's list of attestations
 
 `gh attestation verify` checks the signature, the certificate, the transparency log and the digest of the file, with
-the signer pinned to the workflow `.github/workflows/image.yml` of dekajoule/oos on GitHub's own runners. This script
-then reads the certificate gh verified and refuses every other identity: the signing workflow and the workflow that
-was started are exactly that file at a release tag `refs/tags/vX.Y.Z` of dekajoule/oos, the tag that was pushed.
-A fork's workflow, a run on a branch and a run called from another workflow all fail. It adds to the Ed25519
+the certificate's identity pinned to the workflow `.github/workflows/image.yml` of dekajoule/oos at a release tag
+(`--cert-identity-regex`; with `--tag` exactly that tag, `--cert-identity` and `--source-ref`) on GitHub's own runners.
+This script then reads the certificate gh verified and refuses every other identity: the signing workflow and the
+workflow that was started are exactly that file at a release tag `refs/tags/vX.Y.Z` of dekajoule/oos, the tag that was
+pushed. A fork's workflow, a run on a branch and a run called from another workflow all fail. It adds to the Ed25519
 signature of an update package (docs/update.md), which the scope checks itself; it does not replace it.
 
 Exit 0 when every file passes, 1 when one does not, 2 for a wrong call or no `gh`. Needs the GitHub CLI, logged in
@@ -29,9 +30,11 @@ import sys
 REPO = "dekajoule/oos"
 WORKFLOW = ".github/workflows/image.yml"
 ISSUER = "https://token.actions.githubusercontent.com"
-TAG = r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?"
+# ASCII digits only; the same pattern serves Python here and Go's RE2 in gh
+TAG = r"v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?"
+PREFIX = f"https://github.com/{REPO}/{WORKFLOW}@refs/tags/"
 # the one identity a release is signed with: the release workflow at a release tag
-IDENTITY = re.compile(re.escape(f"https://github.com/{REPO}/{WORKFLOW}@refs/tags/") + f"({TAG})")
+IDENTITY = re.compile(re.escape(PREFIX) + f"({TAG})")
 
 
 def refusal(cert, tag):
@@ -59,10 +62,12 @@ def refusal(cert, tag):
 
 def verify(gh, path, tag=None, bundle=None):
     """(True, what signed it) or (False, why not) for one file."""
-    cmd = [gh, "attestation", "verify", path, "--repo", REPO, "--signer-workflow", f"{REPO}/{WORKFLOW}",
-           "--cert-oidc-issuer", ISSUER, "--deny-self-hosted-runners", "--format", "json"]
+    cmd = [gh, "attestation", "verify", path, "--repo", REPO, "--cert-oidc-issuer", ISSUER,
+           "--deny-self-hosted-runners", "--format", "json"]
     if tag:
-        cmd += ["--source-ref", f"refs/tags/{tag}"]
+        cmd += ["--cert-identity", PREFIX + tag, "--source-ref", f"refs/tags/{tag}"]
+    else:
+        cmd += ["--cert-identity-regex", f"^{IDENTITY.pattern}$"]
     if bundle:
         cmd += ["--bundle", bundle]
     r = subprocess.run(cmd, capture_output=True, text=True, check=False)

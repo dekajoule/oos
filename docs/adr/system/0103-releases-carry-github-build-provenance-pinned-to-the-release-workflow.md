@@ -22,12 +22,16 @@ transparency log and the file's digest, and can be held to one signing workflow.
 
 - **Every tag build attests its release.** The job `draft-release` of `.github/workflows/image.yml` signs one
   build-provenance attestation (`actions/attest-build-provenance`, pinned by commit) for every file of the draft and
-  SHA256SUMS, and for the source archives the build read (`tools/release-sources.sh sums`). The signing token exists
-  only in that job (`id-token: write`, `attestations: write`); the bundle is attached to the release.
+  SHA256SUMS, and for the source archives the build read, each checked against its pin (`tools/release-sources.sh
+  sums`, which fails on a missing or different one). The signing token exists only in that job (`id-token: write`,
+  `attestations: write`), which runs only for the push of a tag, never in a call from another workflow; the bundle is
+  attached to the release.
 - **One signer identity is accepted:** the workflow `dekajoule/oos/.github/workflows/image.yml` at a tag
   `refs/tags/vX.Y.Z` of `dekajoule/oos`, started by that tag, on GitHub's own runners. `tools/release-verify.py` holds
   a download to exactly that and refuses every other identity; the docs give the matching `gh attestation verify`
-  command. A fork's release workflow, its signing identities and a run on a branch are not accepted.
+  command, with the full identity at the tag (`--cert-identity`, `--source-ref`), never `--signer-workflow` alone,
+  which accepts a run on any branch. A fork's release workflow, its signing identities and a run on a branch are not
+  accepted.
 - **No key of our own.** Nothing is kept secret for the provenance, and nothing can be lost.
 - **The scope does not check it.** The attestation is checked on a computer before a file goes to a scope; the scope
   keeps checking the Ed25519 signature only.
@@ -38,6 +42,8 @@ transparency log and the file's digest, and can be held to one signing workflow.
   offline and to rotate, and a scope or user would have to learn a new key. Rejected by the maintainer.
 - **Accepting any attestation of the repository** (`gh attestation verify --repo` alone, as the fork documents it):
   every workflow of the repository could then vouch for a release file, a pull request check among them.
+- **`--signer-workflow` with the release workflow**: also accepts a run of that file on a branch, which anyone who can
+  push a branch can start with the permissions the pushed file asks for.
 - **Attesting only the files CI builds:** the source archives that a release has to carry would have no provenance,
   although the build reads exactly those bytes.
 
@@ -50,6 +56,9 @@ transparency log and the file's digest, and can be held to one signing workflow.
   attestation. Releases before the first tag built with this record have none either.
 - Verifying needs the GitHub CLI and the network (or a trusted root for offline use); `SHA256SUMS` stays for people
   without it.
+- The identity is as strong as the control over who creates `v*` tags: a tag on any commit, an unreviewed one with a
+  changed `image.yml` among them, yields an accepted attestation. The repository has no tag ruleset yet; one that
+  lets only the maintainer create `v*` tags should come with this record.
 - Not yet run: the first tag after this record is the first real attestation.
 
 ## References

@@ -31,17 +31,19 @@ sha256sum DHO800_DHO900_OOS_Install.GEL                      # Linux
 certutil -hashfile DHO800_DHO900_OOS_Install.GEL SHA256      # Windows
 ```
 
-To also check that a file was built by the release workflow of this repository and nobody else, use the GitHub CLI
-(`gh`, logged in) on the file:
+To also check that a file was built by this repository's release workflow for that release's tag, use the GitHub
+CLI (`gh`, logged in) on the file, with the release's version for `<version>`:
 
 ```sh
 gh attestation verify DHO800_DHO900_OOS_Install.GEL --repo dekajoule/oos \
-  --signer-workflow dekajoule/oos/.github/workflows/image.yml --deny-self-hosted-runners
+  --cert-identity https://github.com/dekajoule/oos/.github/workflows/image.yml@refs/tags/v<version> \
+  --source-ref refs/tags/v<version> --deny-self-hosted-runners
 ```
 
-In a terminal it says `Verification succeeded!`; an error means the file did not come from that workflow. From a
-clone of the source, `tools/release-verify.py --tag v<version> FILE...` is stricter: it also refuses a run of that
-workflow on a branch or for another tag. Which files carry an attestation, and since which release:
+In a terminal it says `Verification succeeded!`. An error means the file could not be verified: either it was not
+built by that workflow for that tag, or `gh` could not check (not logged in, no network); the message says which. From
+a clone of the source, `tools/release-verify.py --tag v<version> FILE...` runs the same check and also refuses a run
+called from another workflow. Which files carry an attestation, and since which release:
 [Where a release comes from](https://github.com/dekajoule/oos/blob/main/docs/update.md#where-a-release-comes-from).
 
 ## From a USB stick

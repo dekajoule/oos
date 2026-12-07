@@ -170,10 +170,12 @@ jobs:
   # version. Nothing is published: the maintainer looks at the draft, adds the sources that a release carries
   # (tools/release-sources.sh names them, and the notes of the draft list them), and publishes it.
   # The attestation (ADR 0103) is signed with a token of this job only: id-token for the signing certificate of this
-  # workflow at the tag, attestations to store it on GitHub. No key of our own.
+  # workflow at the tag, attestations to store it on GitHub. No key of our own. Only a tag push of this file signs: in
+  # a call from weekly.yml github.ref and the event are the caller's, and a Weekly started by hand on a tag would pass
+  # a test of the ref alone (a re-run keeps the event push)
   draft-release:
     needs: image
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -221,11 +223,13 @@ jobs:
             echo "---"
             echo
             echo "Built by CI from the tag, on arm64, signed with the community key of the repository."
-            echo "Every file built here and every source archive but the Ubuntu packages has a build-provenance"
-            echo "attestation of this workflow; check a download with"
-            signer=$GITHUB_REPOSITORY/.github/workflows/image.yml
-            echo "\`gh attestation verify FILE --repo $GITHUB_REPOSITORY --signer-workflow $signer\`"
-            echo "or \`tools/release-verify.py FILE\`"
+            echo "Every file built here (not the attached .sigstore.json bundle) and every source archive but"
+            echo "the Ubuntu source packages has a build-provenance attestation of this workflow at this tag;"
+            echo "check a download with"
+            identity=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/image.yml@refs/tags/$TAG
+            echo "\`gh attestation verify FILE --repo $GITHUB_REPOSITORY --cert-identity $identity"
+            echo "--source-ref refs/tags/$TAG --deny-self-hosted-runners\`"
+            echo "or \`tools/release-verify.py --tag $TAG FILE\`"
             echo "([docs/update.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$TAG/docs/update.md#where-a-release-comes-from))."
             echo
             echo "Still to add before this draft is published, the sources a release carries:"

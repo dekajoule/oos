@@ -1,11 +1,13 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The provenance of a release (ADR 0103): tools/release-verify.py against a stand-in for `gh` that verifies only for
-the workflow it was told signed, and answers with a certificate made up here; tools/release-sources.sh sums, which
-names the source archives the release workflow attests. No network."""
+"""The provenance of a release (ADR 0103): tools/release-verify.py against a stand-in for `gh` that verifies only when
+the identity asked for is the one it was told signed, and answers with a certificate made up here;
+tools/release-sources.sh sums, which names the source archives the release workflow attests, in a tree made up here;
+the guard of the job that signs. No network."""
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -16,20 +18,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 VERIFY = ROOT / "tools/release-verify.py"
 SOURCES = ROOT / "tools/release-sources.sh"
-SIGNER = "dekajoule/oos/.github/workflows/image.yml"
+IMAGE_YML = ROOT / ".github/workflows/image.yml"
 GOOD = "https://github.com/dekajoule/oos/.github/workflows/image.yml@refs/tags/v0.2.4"
-# `gh attestation verify ... --signer-workflow W ...`: fails unless W is the workflow in $FAKE_GH/signer, as gh does for
-# an attestation another workflow signed; else prints $FAKE_GH/cert.json as what it verified. Every call goes to
-# $FAKE_GH/calls, one argument per line, an empty line after each call.
+IDENTITY_RE = r"^https://github\.com/dekajoule/oos/\.github/workflows/image\.yml@refs/tags/" \
+    r"(v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$"
+# `gh attestation verify ...`: the attestation's certificate names the identity in $FAKE_GH/signer. It fails, as gh
+# does, unless `--cert-identity` is that identity or `--cert-identity-regex` matches it (as an ERE), and
+# `--source-ref`, when given, is its ref; `--signer-workflow` is never expected. Else it prints $FAKE_GH/answer.json as
+# what it verified. Every call goes to $FAKE_GH/calls, one argument per line, an empty line after each call.
 FAKE_GH = r'''#!/bin/sh
 printf '%s\n' "$@" "" >> "$FAKE_GH/calls"
 [ "$1 $2" = "attestation verify" ] || exit 9
-want=
+san=$(cat "$FAKE_GH/signer")
+ok=0
 while [ $# -gt 0 ]; do
-	case $1 in --signer-workflow) want=$2; shift ;; esac
+	case $1 in
+	--signer-workflow) exit 8 ;;
+	--cert-identity) [ "$2" = "$san" ] && ok=1; shift ;;
+	--cert-identity-regex) printf '%s\n' "$san" | grep -Eq -- "$2" && ok=1; shift ;;
+	--source-ref) [ "${san##*@}" = "$2" ] || ok=-9; shift ;;
+	esac
 	shift
 done
-[ "$want" = "$(cat "$FAKE_GH/signer")" ] || { echo 'Error: verifying with issuer "sigstore.dev"' >&2; exit 1; }
+[ "$ok" = 1 ] || { echo 'Error: verifying with issuer "sigstore.dev"' >&2; exit 1; }
 cat "$FAKE_GH/answer.json"
 '''
 
@@ -60,10 +71,10 @@ class ReleaseVerifyTests(unittest.TestCase):
         gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
         self.file = self.dir / "oos-0.2.4.oosupd"
         self.file.write_bytes(b"package\n")
-        self.attested(SIGNER, [cert()])
+        self.attested(GOOD, [cert()])
 
     def attested(self, signer, certs):
-        """The stand-in's attestation: signed by `signer`, with these certificates."""
+        """The stand-in's attestation: signed by the identity `signer`, gh answering with these certificates."""
         (self.dir / "signer").write_text(signer)
         answer = [{"verificationResult": {"signature": {"certificate": c}}} for c in certs]
         (self.dir / "answer.json").write_text(json.dumps(answer))
@@ -84,16 +95,18 @@ class ReleaseVerifyTests(unittest.TestCase):
         self.assertIn("OK", r.stdout)
         args = self.calls()[0]
         self.assertEqual(args[:3], ["attestation", "verify", str(self.file)])
-        for flag, value in (("--repo", "dekajoule/oos"), ("--signer-workflow", SIGNER),
+        for flag, value in (("--repo", "dekajoule/oos"), ("--cert-identity-regex", IDENTITY_RE),
                             ("--cert-oidc-issuer", "https://token.actions.githubusercontent.com"),
                             ("--format", "json")):
             self.assertEqual(args[args.index(flag) + 1], value)
         self.assertIn("--deny-self-hosted-runners", args)
         self.assertNotIn("--source-ref", args)
 
-    def test_another_signing_workflow_fails_in_gh(self):
-        for signer in ("yottabytesolutions/oos/.github/workflows/release.yml",
-                       "dekajoule/oos/.github/workflows/ci.yml"):
+    def test_another_signing_identity_fails_in_gh(self):
+        for signer in ("https://github.com/yottabytesolutions/oos/.github/workflows/release.yml@refs/tags/v0.2.2",
+                       "https://github.com/dekajoule/oos/.github/workflows/ci.yml@refs/tags/v0.2.4",
+                       "https://github.com/dekajoule/oos/.github/workflows/image.yml@refs/heads/main",
+                       "https://github.com/dekajoule/oos/.github/workflows/image.yml@refs/tags/v0.2.4x"):
             self.attested(signer, [cert()])
             r = self.run_verify(str(self.file))
             self.assertEqual(r.returncode, 1, signer)
@@ -106,19 +119,20 @@ class ReleaseVerifyTests(unittest.TestCase):
             "a fork": cert("https://github.com/yottabytesolutions/oos/.github/workflows/release.yml@refs/tags/v0.2.2"),
             "another file": cert("https://github.com/dekajoule/oos/.github/workflows/image.yml.bak@refs/tags/v0.2.4"),
             "a caller": cert(buildConfigURI=GOOD.replace("image.yml", "weekly.yml")),
+            "another signer": cert(buildSignerURI=GOOD.replace("image.yml", "weekly.yml")),
             "another repository": cert(sourceRepositoryURI="https://github.com/someone/oos"),
             "a self-hosted runner": cert(runnerEnvironment="self-hosted"),
             "another issuer": cert(issuer="https://example.invalid"),
             "another ref": cert(sourceRepositoryRef="refs/heads/main"),
         }
         for what, c in wrong.items():
-            self.attested(SIGNER, [cert(), c])
+            self.attested(GOOD, [cert(), c])
             r = self.run_verify(str(self.file))
             self.assertEqual(r.returncode, 1, what)
             self.assertIn("FAIL", r.stdout, what)
 
     def test_no_attestation_fails(self):
-        self.attested(SIGNER, [])
+        self.attested(GOOD, [])
         r = self.run_verify(str(self.file))
         self.assertEqual(r.returncode, 1)
         self.assertIn("no attestation", r.stdout)
@@ -127,13 +141,20 @@ class ReleaseVerifyTests(unittest.TestCase):
         r = self.run_verify("--tag", "v0.2.4", "--bundle", "b.sigstore.json", str(self.file))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         args = self.calls()[0]
+        self.assertEqual(args[args.index("--cert-identity") + 1], GOOD)
+        self.assertNotIn("--cert-identity-regex", args)
         self.assertEqual(args[args.index("--source-ref") + 1], "refs/tags/v0.2.4")
         self.assertEqual(args[args.index("--bundle") + 1], "b.sigstore.json")
+        # gh refuses the identity of another tag; should it not, the certificate's tag is held too
+        r = self.run_verify("--tag", "v0.2.5", str(self.file))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("verifying with issuer", r.stdout)
+        self.attested(GOOD.replace("v0.2.4", "v0.2.5"), [cert()])
         r = self.run_verify("--tag", "v0.2.5", str(self.file))
         self.assertEqual(r.returncode, 1)
         self.assertIn("not of v0.2.5", r.stdout)
-        r = self.run_verify("--tag", "main", str(self.file))
-        self.assertEqual(r.returncode, 2)
+        for wrong in ("main", "v1.2", "v\u0661.2.3"):
+            self.assertEqual(self.run_verify("--tag", wrong, str(self.file)).returncode, 2, wrong)
 
     def test_every_file_is_checked_and_one_failure_fails(self):
         other = self.dir / "SHA256SUMS"
@@ -141,7 +162,7 @@ class ReleaseVerifyTests(unittest.TestCase):
         r = self.run_verify(str(self.file), str(other))
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertEqual(len(self.calls()), 2)
-        self.attested(SIGNER, [cert("https://github.com/dekajoule/oos/.github/workflows/image.yml@refs/heads/x")])
+        self.attested(GOOD, [cert("https://github.com/dekajoule/oos/.github/workflows/image.yml@refs/heads/x")])
         r = self.run_verify(str(self.file), str(other))
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.count("FAIL"), 2)
@@ -153,25 +174,67 @@ class ReleaseVerifyTests(unittest.TestCase):
 
 
 class ReleaseSourcesSumsTests(unittest.TestCase):
-    def test_sums_name_only_the_listed_files(self):
-        listed = subprocess.run([str(SOURCES), "list"], capture_output=True, text=True, check=True).stdout.split()
-        plain = [n for n in listed if not any(c in n for c in "*?[|") and n != "SHA256SUMS"]
-        mesa = next(n for n in listed if n.startswith("mesa_"))
-        mesa_file = mesa.split("|")[1].replace("*", "xz")
-        with tempfile.TemporaryDirectory() as work:
-            a, b = Path(work, "a"), Path(work, "b")
-            a.mkdir()
-            b.mkdir()
-            files = {a / plain[0]: b"kernel", b / plain[1]: b"one", b / mesa_file: b"mesa"}
-            for f, data in files.items():
-                f.write_bytes(data)
-            (b / "stray-1.0.tar.gz").write_bytes(b"not listed")
-            r = subprocess.run([str(SOURCES), "sums", str(a), str(b)], capture_output=True, text=True, check=False)
+    """`sums` in a tree of its own: the script, a kernel base and a deps.lock with made-up archives and checksums."""
+
+    ARCHIVES = {"linux-6.1-base.tar.xz": b"kernel", "one-1.0.tar.gz": b"one", "mesa-26.0.8.tar.xz": b"mesa",
+                "fix.patch": b"patch"}
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        for d in ("tools", "kernel", "rootfs", "a", "b"):
+            (self.root / d).mkdir()
+        shutil.copy2(SOURCES, self.root / "tools")
+        h = {n: hashlib.sha256(d).hexdigest() for n, d in self.ARCHIVES.items()}
+        (self.root / "kernel/base.sha256").write_text(f"{h['linux-6.1-base.tar.xz']}  src/linux-6.1-base.tar.xz\n")
+        (self.root / "rootfs/deps.lock").write_text(
+            "# name version sha256 url\n"
+            f"one 1.0 {h['one-1.0.tar.gz']} https://example.invalid/one-1.0.tar.gz\n"
+            f"mesa 26.0.8 {h['mesa-26.0.8.tar.xz']} https://example.invalid/mesa-26.0.8.tar.xz\n"
+            f"fix 1.0 {h['fix.patch']} https://example.invalid/fix.patch\n"
+            f"hostapd 2.11 {'0' * 64} https://example.invalid/hostapd-2.11.tar.gz\n")
+        for n, d in self.ARCHIVES.items():
+            (self.root / ("a" if n.startswith("linux") else "b") / n).write_bytes(d)
+        # neither is the release's: a stray archive and a SHA256SUMS of the folder
+        (self.root / "b/stray-1.0.tar.gz").write_bytes(b"not listed")
+        (self.root / "b/SHA256SUMS").write_text("not the release's\n")
+
+    def sums(self):
+        return subprocess.run([str(self.root / "tools/release-sources.sh"), "sums", str(self.root / "a"),
+                               str(self.root / "b")], capture_output=True, text=True, check=False)
+
+    def test_every_pinned_archive_with_its_checksum(self):
+        r = self.sums()
         self.assertEqual(r.returncode, 0, r.stderr)
-        want = sorted(f"{hashlib.sha256(d).hexdigest()}  {f.name}" for f, d in files.items())
+        want = sorted(f"{hashlib.sha256(d).hexdigest()}  {n}" for n, d in self.ARCHIVES.items())
         self.assertEqual(sorted(r.stdout.splitlines()), want)
-        self.assertIn(f"no file for {plain[2]}", r.stderr)
-        self.assertNotIn("stray", r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "")
+
+    def test_a_missing_archive_fails(self):
+        (self.root / "b/fix.patch").unlink()
+        r = self.sums()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no file for fix.patch", r.stderr)
+
+    def test_an_archive_unlike_its_pin_fails(self):
+        (self.root / "b/one-1.0.tar.gz").write_bytes(b"other bytes")
+        r = self.sums()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("one-1.0.tar.gz has SHA-256", r.stderr)
+        self.assertNotIn("one-1.0.tar.gz", r.stdout)
+
+
+class SigningJobTests(unittest.TestCase):
+    def test_only_a_tag_push_of_image_yml_signs(self):
+        """draft-release holds the signing token: in a call from weekly.yml github.ref is the caller's, so a Weekly
+        started by hand on a tag would meet a test of the ref alone; the event of a call is the caller's too."""
+        text = IMAGE_YML.read_text()
+        job = text[text.index("\n  draft-release:\n"):]
+        guard = next(line.strip() for line in job.splitlines() if line.startswith("    if:"))
+        self.assertEqual(guard, "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
+        self.assertIn("id-token: write", job)
+        self.assertIn("tags: ['v*']", text)
 
 
 if __name__ == "__main__":
