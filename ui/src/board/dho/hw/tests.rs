@@ -1132,6 +1132,45 @@ fn live_compression_plan_by_time_base() {
     assert_eq!(s.compress, 1);
 }
 
+// Break it catches: a factor computed for the step of the fine time base (the record's time/div) instead of the
+// time/div on screen. At 2.1 us/div on the 5 us step that gave k = 15, under two points (one pair) per column, and the
+// frames left the pairs path of the drawing (x per point above 0.5).
+#[test]
+fn live_compression_follows_the_fine_time_base() {
+    use crate::board::policy::compress::{k_for, POINTS_PER_COLUMN, SCREEN_COLUMNS};
+    let step = |t: f64| tscales().iter().position(|&x| (x as f64 - t).abs() < t * 1e-6).unwrap();
+    let compressed = |tscale: usize, tfine: f32| {
+        let m = Model { dots: Dots::Off, tscale, tfine, ..Default::default() };
+        let mut s = settings(&m, false);
+        live_compress(&m, &mut s);
+        let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
+        (m, s, p)
+    };
+    for (t, tfine) in [(5e-6, 0.42), (5e-6, 0.5), (2e-6, 0.6), (10e-6, 0.55), (100e-6, 0.21)] {
+        let (m, s, p) = compressed(step(t), tfine);
+        assert_eq!(s.tdiv, m.hw_time_per_div() as f64, "the record stays that of the step");
+        let per_column = p.rate as f64 * m.time_per_div() as f64 * HDIV as f64 / SCREEN_COLUMNS;
+        let points = per_column / s.compress as f64;
+        assert!(s.compress >= 2, "{t} s/div x {tfine}: k {}", s.compress);
+        assert!(
+            (POINTS_PER_COLUMN..2.0 * POINTS_PER_COLUMN).contains(&points),
+            "{t} s/div x {tfine}: k {}, {points} points per column",
+            s.compress
+        );
+        assert!(1.0 / points <= 0.5, "{t} s/div x {tfine}: the pairs path of drawpipe::draw_frame");
+    }
+    // 2.1 us/div at 1.25 GSa/s: 26.25 samples per column, k = 6 (the 5 us step alone gave 15)
+    let (m, s, p) = compressed(step(5e-6), 0.42);
+    assert_eq!((p.rate, s.compress), (1_250_000_000, 6), "{} s/div", m.time_per_div());
+    // on the steps the factor is that of the step
+    for tscale in 0..tscales().len() {
+        let (m, s, p) = compressed(tscale, 1.0);
+        if s.compress > 1 {
+            assert_eq!(s.compress, k_for(p.rate, tscales()[tscale] as f64, p.memsel), "{} s/div", m.time_per_div());
+        }
+    }
+}
+
 // Break it catches: with compression the unit default, a mode that must see every sample (or the records as raw
 // samples) getting min/max pairs. Every row must leave the frames raw; the base set-up must compress, so the table
 // tests something. STOP: the record left on screen is a raw final frame (`ui::tests::

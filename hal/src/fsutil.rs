@@ -189,6 +189,18 @@ impl Drop for Prepared {
     }
 }
 
+/// Removes `path` for good: unlinks it, then syncs its directory (like `DirSync::Required`), so a power cut afterwards
+/// does not bring the file back. A missing file is not an error, and the directory is synced all the same: an earlier
+/// unlink may have been cut off before its directory sync, and only the sync makes the absence durable.
+pub fn remove_durable(path: &Path) -> std::io::Result<()> {
+    remove_durable_with(path, sync_dir)
+}
+
+fn remove_durable_with(path: &Path, mut sync: impl FnMut(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    remove_stale(path)?;
+    DirSync::Required.sync(path, &mut sync)
+}
+
 /// Makes a rename or a removal of `path` durable: syncs the directory it is in.
 pub fn sync_dir(path: &Path) -> std::io::Result<()> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -336,6 +348,47 @@ mod tests {
 #[cfg(test)]
 mod failure_tests {
     use super::*;
+
+    // Break it catches: the unlink not followed by a directory sync, so the file comes back after a power cut
+    #[test]
+    fn a_removed_file_is_gone_and_its_directory_synced() {
+        let root = std::env::temp_dir().join(format!("oos-remove-durable-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("hold");
+        std::fs::write(&file, b"x").unwrap();
+        let mut synced = Vec::new();
+        remove_durable_with(&file, |p| {
+            assert!(!p.try_exists().unwrap(), "directory synced before the unlink");
+            synced.push(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced, std::slice::from_ref(&file));
+        // a missing file is fine, and its directory is still synced
+        remove_durable_with(&file, |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced.len(), 2);
+        remove_durable(&file).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_directory_sync_after_a_remove_is_an_error() {
+        let root = std::env::temp_dir().join(format!("oos-remove-sync-fails-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("limits.conf");
+        std::fs::write(&file, b"x").unwrap();
+        let error = remove_durable_with(&file, |_| Err(std::io::Error::from_raw_os_error(libc::EIO))).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert!(!file.try_exists().unwrap());
+        // a file that cannot be unlinked (here: a directory) is an error before any sync
+        let error = remove_durable_with(&root, |_| panic!("directory sync after a failed unlink")).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn backup_and_publication_follow_the_requested_directory_sync_policy() {

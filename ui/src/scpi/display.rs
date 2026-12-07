@@ -10,11 +10,16 @@ use super::Scpi;
 use crate::gfx::Canvas;
 use crate::ui::Ui;
 
+/// The length of `bmp(cv)`: the header and the rows, each padded to 4 bytes.
+pub fn bmp_len(cv: &Canvas) -> usize {
+    54 + ((cv.w as usize * 3 + 3) & !3) * cv.h as usize
+}
+
 /// 24-bit BMP of the canvas (what :DISPlay:DATA? returns on the stock firmware).
 pub fn bmp(cv: &Canvas) -> Vec<u8> {
     let (w, h) = (cv.w as usize, cv.h as usize);
     let row = (w * 3 + 3) & !3;
-    let size = 54 + row * h;
+    let size = bmp_len(cv);
     let mut b = Vec::with_capacity(size);
     b.extend_from_slice(b"BM");
     b.extend_from_slice(&(size as u32).to_le_bytes());
