@@ -212,6 +212,24 @@ below 256 MiB only, like the stock system.
   - **Assumed** for every DHO800/DHO900 unit, since they all load the same FPGA image (fpga-image.md); measured on
     one DHO924S only.
 
+### 1.9 A record at a chosen rate
+
+The rule of 1.2 sets the rate from the depth. A record shorter than the 1.2 record at the same rate therefore needs
+the rate as an input of its own (`hz::at_rate`, `seq::Settings::sample_rate`). The rate is written as in 1.7. memsel,
+the segment of 1.4, the frame ring of 1.5 and pre/post of 1.6 follow from the chosen depth as for a fixed depth:
+
+- the rate must be one the dividers of 1.7 make: `maxrate(ratio) / N` above 62.5 MSa/s, `62.5 M / N` at and below;
+- the depth is a multiple of 8 points, and the segment of 1.4 holds it (`segsize * 10 >= memsel * ratio`);
+- the trigger offset is clamped to half the record, as for 1.2 records.
+
+Example: 1 ch, 500 us/div. 100,000 points give 20 MSa/s asked, 12.5 MSa/s made (1.2). The screen (62,500 points at
+12.5 MSa/s) plus an eighth is 70,312 points; by the rule of 1.2 these would ask for 14.06 MSa/s, which no divider
+makes. At a chosen 12.5 MSa/s: 0x10d0 = 0, 0x10d8 = 5, 0x10e4 = 70,312, 0x10e0 = 0x2000, pre = post = 35,156.
+
+Not yet verified on hardware: the registers are those of 1.4 to 1.7 for a depth and rate each of which 1.2 also
+produces, only in a combination 1.2 does not. Not used with the LA on (its rate rule of `la.md` 3.1 comes after this
+one).
+
 ## 2. Channel set -> mask, interleave, ADC mode, stream layout
 
 ### 2.1 Mask, ratio, lanes

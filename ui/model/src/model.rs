@@ -322,7 +322,9 @@ pub struct Model {
     pub seg_hw: bool,
     /// hardware segments: wait after each segment before the next arm, seconds (0 = back to back)
     pub seg_ivl: f32,
-    pub mdepth: usize,  // index into `mdepths()` (0 = auto)
+    pub mdepth: usize, // index into `mdepths()` (0 = auto)
+    /// the record length of Auto memory depth on the hardware (`AutoDepth`); kept with a fixed depth too
+    pub auto_depth: AutoDepth,
     pub persist: usize, // index into PERSIST
     pub intensity: u32, // 10..100 %
     pub grid: Grid,

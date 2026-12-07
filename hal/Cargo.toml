@@ -11,6 +11,11 @@ name = "oos_hal"
 
 [dependencies]
 libc = "0.2"
+# The update package's signature, hashes and the image's ramdisk (docs/adr/process/0105): vetted crates instead of our
+# own cryptography and inflate, default features off (no precomputed tables, no zeroize: only public data is checked)
+ed25519-dalek = { version = "3.0", default-features = false }
+miniz_oxide = { version = "0.9", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 # `sim`: the simulated unit and the encoder of the read-out, for host runs of the board code (ADR 0053). Only tests
 # switch it on (also allowing sparse card images on Linux arm64), hal's own through the dev-dependency below;
@@ -20,6 +25,8 @@ sim = []
 
 [dev-dependencies]
 oos-hal = { path = ".", features = ["sim"] }
+# the curve itself, for the tests of signatures the crate must refuse (small order, the equation by hand)
+curve25519-dalek = { version = "5.1", default-features = false }
 
 # The tests run optimised a little (docs/adr/process/0040): the tests of updates and pictures take seconds instead
 # of minutes. Debug assertions and overflow checks stay on.

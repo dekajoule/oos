@@ -1,7 +1,8 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The acquisition settings: the mode, the averages, the ADC cores and the hardware switches of the Acquire menu.
+//! The acquisition settings: the mode, the averages, the ADC cores, the hardware switches and the record of Auto
+//! depth of the Acquire menu.
 //! Their commands are `:ACQuire:...` (the `:ACQuire` branches of scpi/dispatch.rs), their rows the Acquire menu
 //! (ui/setting_items.rs). The slices are the places of `store::setup_text` that write them, so the keys of a setup
 //! file keep their order.
@@ -9,13 +10,14 @@
 //! Still written out by hand: `segments` (the menu offers and shows what the source can record, `Ui::seg_options`,
 //! and `:ACQuire:ULTRa:MAXFrame` sets it too, to the nearest menu step), `seg_interval` (the menu offers a list of
 //! times, a setup and SCPI take any seconds within the range) and `mdepth` (its choices are the board's depths, and
-//! `:ACQuire:MDEPth?` answers the depth of the record, not the setting).
+//! `:ACQuire:MDEPth?` answers the depth of the record, not the setting). The record of Auto depth (`auto_depth`,
+//! `:ACQuire:MDEPth:AUTO`) is a row.
 
 use super::{Arg, Choice, CustomIo, Scpi, Setting, Ty, Unknown, Val};
-use crate::model::AcqMode;
+use crate::model::{AcqMode, AutoDepth};
 
-/// Both slices, in the order of the docs table.
-pub const SLICES: [&[Setting]; 2] = [&MODE, &SEG_HW];
+/// The slices, in the order of the docs table.
+pub const SLICES: [&[Setting]; 3] = [&MODE, &SEG_HW, &AUTO_DEPTH];
 
 /// Written after `hold`.
 pub const MODE: [Setting; 4] = [
@@ -102,6 +104,34 @@ pub const SEG_HW: [Setting; 1] = [Setting {
     get: |m, _| Val::Bool(m.seg_hw),
     put: |m, _, v| m.seg_hw = v.index() != 0,
 }];
+
+/// Written after `mdepth`.
+pub const AUTO_DEPTH: [Setting; 1] = [Setting {
+    key: "auto_depth",
+    scpi: Scpi::Cmd("MDEPth:AUTO"),
+    ty: Ty::Choice(
+        &[
+            Choice { store: "Extended", scpi: "EXTended", label: "Extended" },
+            Choice { store: "Screen", scpi: "SCReen", label: "Screen" },
+        ],
+        Unknown::Value,
+        Arg::Keyword,
+    ),
+    label: "Auto memory",
+    #[cfg(test)]
+    doc:
+        "The record of Auto memory depth on the hardware (docs/adr/code/0104). Extended (the default): the record the \
+          time base gives, up to 100 k points, more with a trigger delay. Screen: the screen and an eighth at the \
+          sample rate Extended takes, where that is shorter and the dividers allow it, so more records a second at \
+          slow time bases; not with the LA on, nor in roll and scan. A fixed depth keeps the setting. The menu \
+          offers it with a hardware source while Memory is Auto. Not yet verified on the unit.",
+    accept: None,
+    step: None,
+    get: |m, _| Val::Index(AUTO_DEPTHS.iter().position(|&a| a == m.auto_depth).unwrap_or(0)),
+    put: |m, _, v| m.auto_depth = AUTO_DEPTHS[v.index()],
+}];
+
+const AUTO_DEPTHS: [AutoDepth; 2] = [AutoDepth::Extended, AutoDepth::Screen];
 
 const ACQ_MODES: [AcqMode; 4] = [AcqMode::Normal, AcqMode::Peak, AcqMode::Average, AcqMode::HiRes];
 
