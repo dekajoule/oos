@@ -138,6 +138,8 @@ struct Pending {
 /// frame loop puts the traces into the slot (`Ui::commit_waveform_traces_at`) and answers the client, which waits.
 struct WaveJob<U> {
     s: TcpStream,
+    /// the connection's link in the reply budget (`Pending::link`): its answer is charged to it
+    link: Link,
     name: String,
     /// R1 is 0
     slot: usize,
@@ -147,16 +149,16 @@ struct WaveJob<U> {
 }
 
 impl<U: Send + 'static> WaveJob<U> {
-    /// Starts parsing `req[body..]`; None when no thread could be started.
+    /// Starts parsing the body of the request read on `p`, from `body`; None when no thread could be started.
     fn start(
-        s: TcpStream,
-        req: Vec<u8>,
+        p: Pending,
         body: usize,
         name: String,
         slot: usize,
         epoch: u64,
         parse: fn(&[u8], &str) -> Result<U, String>,
     ) -> Option<WaveJob<U>> {
+        let Pending { s, link, req, .. } = p;
         let (tx, parsed) = std::sync::mpsc::channel();
         let file = name.clone();
         std::thread::Builder::new()
@@ -166,7 +168,7 @@ impl<U: Send + 'static> WaveJob<U> {
                 let _ = tx.send(parse(&req[body..], &file));
             })
             .ok()?;
-        Some(WaveJob { s, name, slot, epoch, parsed })
+        Some(WaveJob { s, link, name, slot, epoch, parsed })
     }
 
     /// The answer once the parse is done: the traces in the slot, or why not. None while it runs.
@@ -566,8 +568,7 @@ impl<U: Send + 'static> Http<U> {
                 Cache-Control: no-store\r\nConnection: close\r\n\r\n{text}",
                 text.len()
             );
-            let link = self.budget.link();
-            self.send(job.s, &link, head.into_bytes());
+            self.send(job.s, &job.link, head.into_bytes());
         }
     }
 
@@ -793,8 +794,7 @@ impl<U: Send + 'static> Http<U> {
         } else {
             // the request goes to the parser whole, its body is not copied out
             let (body, epoch) = (hdr_end.unwrap_or(req.len()), site.waveform_epoch());
-            let Pending { s, req, .. } = self.pending.remove(i);
-            match WaveJob::start(s, req, body, waveform_name(query), slot - 1, epoch, S::parse_upload) {
+            match WaveJob::start(self.pending.remove(i), body, waveform_name(query), slot - 1, epoch, S::parse_upload) {
                 Some(job) => self.wave = Some(job),
                 None => eprintln!("oos-ui: no thread for a waveform upload"),
             }

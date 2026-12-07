@@ -709,6 +709,42 @@ fn the_budget_is_given_back_when_a_reply_is_aborted_or_the_remote_switched_off()
     assert_eq!(h.budget.used(), 0);
 }
 
+/// Break it catches: the answer to a waveform upload sent on a fresh link of its own, so a client got a new per-link
+/// allowance for it instead of its connection's (ADR 0107). The account in all has plenty here: only the uploading
+/// connection's own link can refuse.
+#[test]
+fn a_waveform_answer_is_charged_to_the_link_of_its_connection() {
+    let mut h = Http::<()>::open(0);
+    h.budget = oos_system::replies::Budget::new(oos_system::replies::Limits { total: 1 << 20, link: 300 });
+    let (full, other) = (h.budget.link(), h.budget.link());
+    let held = full.reserve(250).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    // the answer of an upload on `link` whose parse has ended
+    let answer = |h: &mut Http<()>, link: &Link| {
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        c.set_read_timeout(Some(HANG)).unwrap();
+        let s = l.accept().unwrap().0;
+        let (tx, parsed) = std::sync::mpsc::channel();
+        tx.send(Err("parsed".into())).unwrap();
+        let name = "clock.csv".into();
+        h.wave = Some(WaveJob { s, link: link.clone(), name, slot: 0, epoch: 0, parsed });
+        h.finish_wave(&mut Nothing);
+        assert!(h.wave.is_none() && h.sending.is_empty(), "answered at once");
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).unwrap();
+        String::from_utf8_lossy(&got).into_owned()
+    };
+    // its answer (over 100 bytes of head) does not fit in the 50 bytes the connection's link has left
+    let r = answer(&mut h, &full);
+    assert!(r.starts_with("HTTP/1.1 503 ") && r.ends_with("busy, try again"), "{r}");
+    // the same answer on the link of another connection
+    let r = answer(&mut h, &other);
+    assert!(r.starts_with("HTTP/1.1 409 Conflict\r\n"), "{r}");
+    assert_eq!((full.used(), other.used(), h.budget.used()), (250, 0, 250), "nothing kept, nothing charged elsewhere");
+    drop(held);
+    assert_eq!(h.budget.used(), 0);
+}
+
 /// Break it catches: a body made later that comes out larger than a client may hold answered 503 (asked again for
 /// ever) instead of 409; its room comes back.
 #[test]

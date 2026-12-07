@@ -78,11 +78,13 @@ pub struct Budget {
     waiters: Mutex<Waiters>,
 }
 
-/// The replies that wait for room, oldest first: by ticket, the bytes more each one asks for.
+/// The replies that wait for room, oldest first: by ticket, the count of the link each one waits on (the one a
+/// `Link` and its clones share, kept alive here so that no other link takes its address while it waits) and the bytes
+/// more it asks for.
 #[derive(Debug, Default)]
 struct Waiters {
     next: u64,
-    need: BTreeMap<u64, usize>,
+    need: BTreeMap<u64, (Arc<AtomicUsize>, usize)>,
 }
 
 /// The process's account, which every remote transport uses.
@@ -120,7 +122,9 @@ impl Budget {
 
     /// `more` bytes more for the link counted in `link`, when both limits keep them; for a waiter (`turn`), also only
     /// when every waiter before it still finds the bytes it asks for beside them: the account with `more` taken, and
-    /// the needs of all older waiters added up, stays within the limit in all.
+    /// the needs of all older waiters added up, stays within the limit in all, and the link's count with `more` taken,
+    /// and the needs of the older waiters on the same link (a clone: the VXI-11 links of one connection, the two
+    /// channels of a HiSLIP session) added up, within the per-link limit.
     fn take(&self, link: &AtomicUsize, more: usize, turn: Option<&Waiter>) -> Result<(), Refused> {
         if more > self.limits.link.min(self.limits.total) {
             return Err(Refused::TooLarge);
@@ -134,10 +138,14 @@ impl Budget {
             return Err(Refused::Busy);
         };
         if let Some(turn) = turn {
-            // `all` already holds `more`: what is left beside it must take every older waiter's need at once, not
-            // only the oldest one's
-            let older = self.waiters().need.range(..turn.ticket).try_fold(all, |n, (_, need)| n.checked_add(*need));
-            if older.is_none_or(|n| n > self.limits.total) {
+            // `all` and `mine` already hold `more`: what is left beside them must take every older waiter's need at
+            // once, not only the oldest one's; on this link, the needs of the older waiters on it as well
+            let older =
+                self.waiters().need.range(..turn.ticket).try_fold((all, mine), |(all, mine), (_, (on, need))| {
+                    let same = std::ptr::eq(Arc::as_ptr(on), link);
+                    Some((all.checked_add(*need)?, if same { mine.checked_add(*need)? } else { mine }))
+                });
+            if older.is_none_or(|(all, mine)| all > self.limits.total || mine > self.limits.link) {
                 return Err(Refused::Busy);
             }
         }
@@ -184,7 +192,7 @@ impl Link {
         let mut w = self.budget.waiters();
         let ticket = w.next;
         w.next += 1;
-        w.need.insert(ticket, bytes);
+        w.need.insert(ticket, (self.used.clone(), bytes));
         Waiter { budget: self.budget.clone(), ticket }
     }
 
@@ -259,8 +267,8 @@ impl Drop for Reservation {
 }
 
 /// A reply that waits for room, in the order it came (`Link::wait`): while it waits, a younger waiter gets room only
-/// when this one's, with those of all other older waiters, still fits beside it. A reply that is not waiting is not held back by it. Dropping it leaves the
-/// waiters.
+/// when this one's, with those of all other older waiters, still fits beside it, in all and on its link. A reply that
+/// is not waiting is not held back by it. Dropping it leaves the waiters.
 #[derive(Debug)]
 pub struct Waiter {
     budget: Arc<Budget>,
@@ -386,6 +394,31 @@ mod tests {
         assert_eq!(first.reserve_in_turn(300, &one).map(|r| r.bytes()), Ok(300), "the oldest finds its room");
         drop((held, mid, one, three));
         assert_eq!(budget.used(), 0);
+    }
+
+    /// Break it catches: the needs of older waiters added only to the count in all, so a younger waiter on the same link
+    /// (a clone: the VXI-11 links of one connection, the two channels of a HiSLIP session) takes the per-link room an
+    /// older one needs. A waiter on another link is not held back by them.
+    #[test]
+    fn a_younger_waiter_leaves_its_link_room_for_the_older_ones_on_it() {
+        let budget = Budget::new(Limits { total: 10_000, link: 1000 });
+        let (a, other) = (budget.link(), budget.link());
+        let channel = a.clone();
+        let held = a.reserve(600).unwrap();
+        let (old, young, apart) = (a.wait(300), channel.wait(400), other.wait(400));
+        assert_eq!(
+            channel.reserve_in_turn(400, &young).err(),
+            Some(Refused::Busy),
+            "600 + 300 + 400 > 1000 on the link"
+        );
+        assert_eq!(channel.reserve_in_turn(100, &young).map(|r| r.bytes()), Ok(100), "600 + 300 + 100 fit");
+        let theirs = other.reserve_in_turn(400, &apart).expect("another link is not held back");
+        let mine = a.reserve_in_turn(300, &old).expect("the older one finds its room on the link");
+        drop((held, old));
+        let late = channel.reserve_in_turn(400, &young).expect("nobody older waits on the link");
+        assert_eq!((a.used(), other.used(), budget.used()), (700, 400, 1100));
+        drop((mine, late, theirs, young, apart));
+        assert_eq!((a.used(), other.used(), budget.used()), (0, 0, 0));
     }
 
     /// Break it catches: counts added with a check that saturates and then without one, so with limits near
