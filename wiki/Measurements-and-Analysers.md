@@ -112,9 +112,19 @@ with the others.
 
 ![Statistics](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/meas-stats.png)
 
-The statistics begin again when a measurement is added or removed, the gate changes, a setting of the scope changes
-(time base, scale, trigger, most settings in a menu, Statistics itself; **Dock** and **Display > Grid** not), or the
-display is cleared with **Clear**. So set up first, then let the statistics run.
+The statistics begin again when a measurement is added or removed, the gate changes, a setting changes what is
+measured (time base, scale, trigger, the Acquire, Channel, Horizontal, Math, DVM and counter, Mask and LA menus, and
+the settings of the eye and power pages that the jitter and power measurements read: BER, Pn low and high, NPJ,
+Notch, Highpass, Line f and Switch f), or the display is cleared with **Clear**. So set up first, then let the
+statistics run.
+
+A change of how the screen shows it keeps them: the settings of the **Display** menu (persistence, intensity, grid,
+grid brightness and frame, colour grade, dots, bottom bar, text size, HDMI, the histogram) and of its **Windows** page
+(density, lower pane), **Labels on trace** and **Dock** in the Measure settings, the bus on the plot, the other
+settings of the Bode, spectrum, eye and power pages (which start their own results again), and a switch to another
+view that shows the same measurements over the same window (a view of other measurements, or of another zoom window
+while they read the screen, begins them again). Over SCPI the same settings do the same, `:HISTogram:ENABle` as the
+menu's Histogram. Each setting says this once, in its row of `ui/model/src/settings/`.
 
 Minimum, maximum and count stand in the **Results** pane, a table with one row per measurement:
 
@@ -177,7 +187,7 @@ whatever the mode measures; the phase is always in degrees. An output of 0 has n
 curve. Both axes carry their values at round steps; the title line of each half names its whole range. Once a
 sweep has points, **Save CSV** in the Bode menu writes them where **Storage > Save to** points, as `bode-....csv`:
 frequency in Hz, gain in dB (or Vout/Vin) and phase in degrees, one line a point. Over SCPI `:BODE:DATA?` returns the
-same points. With the menu closed, the **Multipurpose 2** knob moves the cursor from point to point, so the menu
+same points. A new **Mode**, in the menu or by `:BODE:MODE`, clears the points of the last sweep. With the menu closed, the **Multipurpose 2** knob moves the cursor from point to point, so the menu
 does not cover the plot while you read it.
 
 ### Bode with an external generator
@@ -286,6 +296,10 @@ the count grows. The memory depth is at most 1M in Average; a deeper choice show
 starts the average over. Once the count is reached the measurements follow a change of the signal later than the
 picture: only the records the screen takes one by one feed their average, so they settle in about the count divided
 by the screen's frame rate, tens of seconds at 1024.
+The trace is a thin line also where the record holds several samples a screen point (from about 1 us/div at Auto
+depth): each point is the sample at its place, so the noise falls with the count. A signal faster than half the
+points' rate aliases in Average; Normal or Peak detect show it as a band. The stock firmware is assumed to draw its
+Average the same way; that is not yet verified on hardware.
 
 ## High resolution
 

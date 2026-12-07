@@ -751,3 +751,38 @@ fn each_owner_stays_within_its_bound_with_the_largest_map_and_run_mix() {
     pipe.discard(true, true);
     assert_eq!((ledger.charged(Owner::Samples), ledger.charged(Owner::Retained), ledger.failed()), (0, 0, 0));
 }
+
+// Break it catches (review of #927, the production path of a funded software Average): the drawers (`work`) not taking
+// the `Contribution` charges the batch's admission funded (`Batch::runs`) and charging each run again: at a bound equal
+// to the runs funded every run is refused and its records left out for want of a place (NoBuffer), where each should
+// fold on a funded charge; or the runs a short delivery leaves unused kept charged after the batch goes, or the runs'
+// charges kept once the screen takes them (`take_average`).
+#[test]
+fn a_funded_average_batch_folds_every_run_on_the_charges_its_admission_funded() {
+    let n = 3 * AVG_CLAIM;
+    for (delivered, what) in [(n, "full delivery"), (AVG_CLAIM + 1, "short delivery")] {
+        let (pipe, c) = average_pipe();
+        let ledger = pipe.pool.ledger().clone();
+        // the screen's room: exactly the three runs the admission funds
+        ledger.declare(Owner::Contribution, 3);
+        let (granted, r) = Pipe::admit(&pipe, Ask { floor: n as u32, ..ask(n as u32, 3, false) }).expect("room");
+        assert_eq!((granted as usize, ledger.charged(Owner::Contribution)), (n, 3), "{}: three runs funded", what);
+        let refused = ledger.refused(Owner::Contribution);
+        c.acquire(delivered as u64);
+        let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
+        let b = pipe.feed_reserved(Box::new(Raw(delivered)), (1, 0, delivered, 0, 0), None, decode, None, Some(r));
+        // a worker (`work`, on this thread) folds the batch; the batch goes with it
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(b.expect("funded")).expect("the worker's queue");
+        drop(tx);
+        work(0, rx, &pipe.view, &pipe.mail, &pipe.cost);
+        let runs = delivered.div_ceil(AVG_CLAIM);
+        assert_eq!(Mail::lock(&pipe.mail).avg.len(), runs, "{}: every run folded", what);
+        assert_eq!(ledger.charged(Owner::Contribution), runs, "{}: one funded charge a run, the unused back", what);
+        let no_buffer = c.by_cause().0[Cause::NoBuffer as usize];
+        assert_eq!((ledger.refused(Owner::Contribution), no_buffer), (refused, 0), "{}: nothing refused", what);
+        // the screen takes the runs: every record folded, every charge back
+        assert_eq!(pipe.take_average().iter().map(|r| r.frames).sum::<usize>(), delivered, "{}", what);
+        assert_eq!((ledger.charged(Owner::Contribution), ledger.failed()), (0, 0), "{}: released", what);
+    }
+}

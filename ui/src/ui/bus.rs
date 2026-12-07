@@ -499,6 +499,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         });
         u.m.bus.on = true;
@@ -540,6 +541,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         });
         let slow: Vec<f32> = sda.iter().step_by(2).copied().collect();
