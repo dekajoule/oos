@@ -1034,6 +1034,14 @@ signal's state when the board arms; it comes with generator 1's square (0x13007c
 with the step of about 15 ns described above) and not with the same 1 kHz, 1 Vpp and 50 % from the table. Not yet
 known: whether a fast step from another source (the probe compensation output, another generator) gives it too.
 
+**Seen on the unit** (the same MHO934, mho-dev-73, issue #248, screenshots at 10 ns/div, 4 GSa/s): under OOS the step
+of generator 1's square and the step of an external generator's square (rising in about 10 ns under the stock
+system, smooth) both come as a burst of samples jumping between the two levels over about 10 ns, under the stock
+system as one smooth step. Generator 1's square into a 100 MHz oscilloscope gave the same smooth step under both systems. So the
+ADC cores' samples still come together out of step under OOS (the skew described above, smaller since the alignment
+but not gone), and a fast step from any source shows it; at 1 GSa/s and below the trigger sees it as crossings both
+ways. From mho-dev-75 on `tools/mho-test.py --skew` measures where each sample phase crosses such a step.
+
 The zoom slots
 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
 

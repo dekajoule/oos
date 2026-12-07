@@ -156,7 +156,11 @@ point, with the other one and with none. From mho-dev-73 on the screen does not 
 edge at the trigger point (below 1 GSa/s about half of them on an MHO98, issue #491); the summary still counts them.
 `--duty` (generator 1 only) runs one start of the default with generator 1's 1 kHz pulse at 10, 25, 50, 75 and 90 %
 duty, the rising slope at 2 and 10 us/div and the falling one at 10 us/div (about 10 minutes per start): whether the
-frames on the other slope follow the time the signal spends high or low.
+frames on the other slope follow the time the signal spends high or low. `--skew` (from mho-dev-75 on) stops ten
+single records at 5 ns/div (4 GSa/s) on the square's rising edge and ten on its falling edge, reads their samples and
+writes for each of the eight sample phases (sample index modulo 8) where it crosses the middle of the step, against
+the phases' median, and how often the whole stream crosses it near the step (1 when the cores agree): the skew
+between the ADC cores, per start and variant (about 2 minutes per start, default and `align-off`).
 
 ## Working on the MHO900
 

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
-  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty] [--no-restart]
+  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty | --skew] [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
 acquisition N times in each of its variants, in turns: the default, without the ADCs' alignment measured
@@ -12,7 +12,9 @@ After each start it steps through the time bases, the numbers of channels, the f
 levels. With --pokes it runs instead, in the default only unless --variants names more, the experiments of `POKES`
 (set-up words written over the plan's through /oos/mho-poke, ui/src/board/mho/poke.rs, each at 1, 2 and 10 us/div)
 and a sweep of the trigger level at 1 and 10 us/div. With --duty (generator 1 only) it runs instead generator 1's
-pulse at five duty cycles, the rising slope at 2 and 10 us/div and the falling one at 10 us/div. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
+pulse at five duty cycles, the rising slope at 2 and 10 us/div and the falling one at 10 us/div. With --skew it
+stops single records at 4 GSa/s on the square's rising and falling edge, reads their samples (:WAVeform:DATA?) and
+tells for each of the eight sample phases where it crosses the middle of the step: the ADC cores' skew. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
 
@@ -209,6 +211,69 @@ def duty_sweep():
     return out
 
 
+SKEW_PHASES = 8
+
+
+def crossings(x, mid, rising):
+    """Where the samples `x` cross `mid` in the step's direction, in samples (interpolated): the last crossing before
+    the end, or None."""
+    sign = 1 if rising else -1
+    last = None
+    for j in range(1, len(x)):
+        a, b = sign * (x[j - 1] - mid), sign * (x[j] - mid)
+        if a < 0 <= b:
+            last = j - 1 + (-a / (b - a) if b != a else 0)
+    return last
+
+
+def skew_of(x, rising):
+    """(each phase's crossing against their median, in samples; crossings of the middle in the whole stream within 200
+    samples of the step) of a record `x` with one step, or None when it holds no step."""
+    n = len(x)
+    if n < 40 * SKEW_PHASES:
+        return None
+    before, after = sorted(x[: n // 3])[n // 6], sorted(x[-n // 3:])[n // 6]
+    if (after - before if rising else before - after) < 10:
+        return None
+    mid = (before + after) / 2
+    at = []
+    for p in range(SKEW_PHASES):
+        c = crossings(x[p::SKEW_PHASES], mid, rising)
+        if c is None:
+            return None
+        at.append(c * SKEW_PHASES + p)
+    med = sorted(at)[len(at) // 2]
+    centre = int(med)
+    w = x[max(0, centre - 200): centre + 200]
+    both = sum(1 for j in range(1, len(w)) if (w[j - 1] - mid) * (w[j] - mid) < 0)
+    return [a - med for a in at], both
+
+
+def skew(scope, raw, rising, records=10):
+    """Rows of --skew: `records` single records at 5 ns/div on the rising or falling edge, each phase's place."""
+    rows = []
+    scope.w(f":TRIGger:EDGE:SLOPe {'POSitive' if rising else 'NEGative'}")
+    for _ in range(records):
+        scope.w(":RUN")
+        time.sleep(0.6)
+        scope.w(":STOP")
+        time.sleep(0.4)
+        try:
+            data = scope.link.block(":WAVeform:DATA?", timeout=20)
+        except Exception as e:  # noqa: BLE001 -- the reason goes to the summary
+            rows.append(f"no data: {e}")
+            continue
+        raw.write(f"> :WAVeform:DATA? ({len(data)} bytes)\n")
+        r = skew_of(list(data), rising)
+        if r is None:
+            rows.append(f"no step in {len(data)} samples")
+            continue
+        at, both = r
+        rows.append(" ".join(f"{a:+6.1f}" for a in at) + f"   crossings {both}")
+    scope.w(":RUN")
+    return rows
+
+
 def poke(host, text):
     """Writes the poke file (removes it for none); the next plan reads it."""
     if text:
@@ -285,10 +350,14 @@ def main():
                    help="try set-up words and trigger levels at the rates with frames on the wrong slope")
     p.add_argument("--duty", action="store_true",
                    help="generator 1's pulse at five duty cycles at the rates with frames on the wrong slope")
+    p.add_argument("--skew", action="store_true",
+                   help="where each sample phase crosses the square's step at 4 GSa/s: the ADC cores' skew")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
     if a.duty and (a.pokes or a.source != "gen"):
         p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
+    if a.skew and (a.pokes or a.duty):
+        p.error("--skew goes without --pokes and --duty")
     extra = [v for v in a.variants.split(",") if v]
     unknown = [v for v in extra if v not in VARIANTS]
     if unknown:
@@ -306,7 +375,7 @@ def main():
     runs = [None] if a.no_restart else [k for _ in range(a.starts) for k in kinds]
     print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else
                         "a probe from CH1 to the probe compensation output") + ", nothing else.")
-    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 10 if a.duty else 6) * len(runs)} minutes) ")
+    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 10 if a.duty else 2 if a.skew else 6) * len(runs)} minutes) ")
     scope = Scope(a.host, raw)
     lines = [f"mho-test {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%MZ}", build.strip(),
              f"source {a.source}, probe {probe}x, {FREQ:.0f} Hz square on CH1", ""]
@@ -336,7 +405,20 @@ def main():
         amp = levels[0] - levels[1]
         ok = True
         # every step of --pokes changes the time base from the one before, so the plan reads the poke file again
-        if a.pokes:
+        if a.skew:
+            for c in [":CHANnel1:SCALe 0.2", ":TIMebase:MAIN:SCALe 5e-9", ":WAVeform:SOURce CHAN1",
+                      ":WAVeform:MODE RAW", ":WAVeform:FORMat BYTE"]:
+                scope.w(c)
+            time.sleep(2)
+            xinc = scope.q(":WAVeform:PREamble?").split(",")[4:5]
+            lines.append(f"{n:<6}{name:<14}{words:<16}phases 0..{SKEW_PHASES - 1}: crossing of the step's middle "
+                         f"against their median, in samples of {xinc[0] if xinc else '?'} s")
+            for rising in (True, False):
+                for r in skew(scope, raw, rising):
+                    lines.append(f"{n:<6}{name:<14}{words:<16}{'rise' if rising else 'fall':<6}{r}")
+            scope.w(":CHANnel1:SCALe 1")
+            plan = []
+        elif a.pokes:
             plan = pokes() + level_sweep(*levels)
         elif a.duty:
             plan = duty_sweep()
