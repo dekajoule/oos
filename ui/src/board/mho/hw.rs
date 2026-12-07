@@ -18,7 +18,7 @@
 //! the board measures at the snapshot's setting (three units, issues #4, #248, #491) and that the keys set the scale
 //! and the time base up to 500 MSa/s (two MHO98, #4 and #491); the trigger and 1 GSa/s and above not yet.
 
-use super::{roll, units};
+use super::{poke, roll, units};
 use crate::board::{lock, BasicStats, Frame, HwShared, Shared};
 use oos_hal::mho::afe_bus::{AfeBus, GpioAfe, Line};
 use oos_hal::mho::bus::{Bar1, Bus, DmaBuf};
@@ -485,6 +485,8 @@ fn run(out: &HwShared) {
     let mut keep_1154 = s.fpga.get(&0x1154).copied().unwrap_or(0);
     // the plan's 0x1004, whose bit 14 the trigger sets with its slope
     let mut keep_1004 = None;
+    // the words of `poke::FILE`, read again with every plan
+    let mut pokes = Vec::new();
     // after a setting, the levels of every channel recorded go to the log once (which word holds which channel)
     let mut show = false;
     let mut units = units::Units::default();
@@ -517,6 +519,8 @@ fn run(out: &HwShared) {
                             keep_1154 = p.fpga.iter().find(|w| w.0 == 0x1154).map_or(keep_1154, |w| w.1);
                             keep_1004 = p.fpga.iter().find(|w| w.0 == 0x1004).map(|w| w.1);
                             keep_4020 = p.fpga.iter().find(|w| w.0 == sweep::MODE_4020).map_or(keep_4020, |w| w.1);
+                            pokes = poke::read();
+                            log_pokes(poke::apply(&mut bar, &pokes));
                             // the plan wrote the recorded sweep and LA words too (the LA's rate block 0x12a4 = 0x8001 of
                             // the stock recording: words other than the probes' on an MHO98, mho-dev-60, issue #491)
                             (sweep_set, la_was) = (None, None);
@@ -537,6 +541,7 @@ fn run(out: &HwShared) {
             if let Some(c) = now.trigger_on(w.trig.ch) {
                 if trig_set != Some((w.trig, c)) {
                     trigger(&mut bar, &mut tsh, c, w.trig, keep_1004);
+                    log_pokes(poke::apply(&mut bar, &pokes));
                     trig_set = Some((w.trig, c));
                 }
             }
@@ -659,6 +664,13 @@ fn set_sweep(
 fn align_override() -> Option<u32> {
     let t = std::fs::read_to_string(ALIGN_FILE).ok()?;
     u32::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// The words `poke::apply` wrote, to the screen's log.
+fn log_pokes(lines: Vec<String>) {
+    for l in lines {
+        eprintln!("oos-ui mho: poke {}", l);
+    }
 }
 
 /// The arm's variant from `ARM_PAUSE` and `ARM_NO_RESET`, logged when it is not the plain one.

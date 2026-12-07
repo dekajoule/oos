@@ -987,7 +987,24 @@ from 5 ns to 1 us/div (4 and 1 GSa/s), with two and four channels at 1 us/div, n
 about half of the frames on the falling edge in every start, with and without the alignment (at 100 us and 2 ms/div
 the nearest rising edge then lies half a period away, so the frame is dropped); at 10 ms/div the test cannot tell (a
 half period is within the window the screen moves the trigger point by). So the frames on the other slope at these
-rates have another cause than the ADCs' alignment; not yet known. The zoom slots
+rates have another cause than the ADCs' alignment; not yet known.
+
+**Seen on the unit** (the same MHO98, mho-dev-71, `tools/mho-test.py`, one start per variant): the frames on the other
+slope begin at 2 us/div (500 MSa/s, 0x10d0 = 0x8008), the first rate below 1 GSa/s, in every variant: the default,
+without the alignment, the arm without the reset pulses (`/oos/mho-arm-no-reset`) and with a 25 ms pause
+(`/oos/mho-arm-pause-ms`). Recorded at 4 GSa/s and thinned (`/oos/mho-fast`) 2 us/div was right (1 frame of 150) but
+5 and 10 us/div (records of 320 k and 800 k points at 4 GSa/s) were not. Every frame of these rates had an edge
+within one sample of the trigger point, so the board fires on an edge; which one depends on the level: with the
+rising slope at the square's middle about half of the frames had the rising edge and half the falling one, at a
+quarter of its height none had the rising edge (half the falling one, half no edge near the trigger point), at
+three quarters the rising one and nearly never the falling one (7 of 150 to 13 of 150). The falling slope at the
+middle gave the same split the other way round. **Assumed:** at these rates the trigger's comparator sees the signal
+otherwise than the read-out does. From mho-dev-72 on a file `/oos/mho-poke` holds set-up words written over each
+plan and after each trigger setting (`ui/src/board/mho/poke.rs`, the SPU's and the TPU's words only), and
+`tools/mho-test.py --pokes` tries a list of them and the trigger level in tenths of the square, at 1, 2 and
+10 us/div, in one start.
+
+The zoom slots
 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
 
 **Seen on the unit** (JimmyPedersen's MHO934, mho-dev-51, issue #248; the probe compensation signal on all four

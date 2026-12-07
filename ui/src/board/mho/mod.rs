@@ -13,6 +13,8 @@ mod hw;
 #[cfg(target_os = "linux")]
 mod live;
 #[cfg(target_os = "linux")]
+mod poke;
+#[cfg(target_os = "linux")]
 mod roll;
 #[cfg(target_os = "linux")]
 mod units;

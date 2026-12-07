@@ -149,6 +149,11 @@ the step: a spike beyond the square's levels, a wrong frequency (from 1 ms/div),
 the running acquisition once. It uses ssh as root and SCPI (port 5555), takes about six minutes per start, and leaves
 the scope in the default: no variant file, the generator off.
 
+From mho-dev-72 on, `--pokes` runs one start of the default instead and tries set-up words at 1, 2 and 10 us/div
+(`POKES` in the tool, written over each plan through the file `/oos/mho-poke`), then the trigger level in tenths of
+the square at 1 and 10 us/div (about 25 minutes). The summary counts the frames with the right edge at the trigger
+point, with the other one and with none.
+
 ## Working on the MHO900
 
 The MHO900 is not part of main and not part of the release builds yet: its code lives on the branch `oos-mho`, which

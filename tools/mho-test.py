@@ -3,20 +3,22 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
-  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--no-restart]
+  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes] [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
 acquisition N times in each of its variants, in turns: the default, without the ADCs' alignment measured
 (`align-off`), and each variant `--variants` names (`VARIANTS`: files in /oos the acquisition reads at its start).
 After each start it steps through the time bases, the numbers of channels, the falling slope and two other trigger
-levels. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
+levels. With --pokes it runs instead, in the default only unless --variants names more, the experiments of `POKES`
+(set-up words written over the plan's through /oos/mho-poke, ui/src/board/mho/poke.rs, each at 1, 2 and 10 us/div)
+and a sweep of the trigger level at 1 and 10 us/div. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
 
 Writes a folder mho-test-<date> with summary.txt (the table and the verdict), raw.txt (the screen's log of every step
 and every answer it used) and the scope's oos-mho-report; attach the three to the GitHub issue. Uses ssh and scp as
 root (as mho-setup.py install) and SCPI on port 5555; it changes the scope's settings and restarts its acquisition,
-and writes nothing in /oos but the variant files and the report. Needs oosclient.py next to it (both in the release).
+and writes nothing in /oos but the variant files, the poke file and the report. Needs oosclient.py next to it (both in the release).
 """
 
 import argparse
@@ -43,7 +45,19 @@ VARIANTS = {
     "s1000-stock": {"mho-s1000-stock": ""},
     "no-adc-sync": {"mho-no-adc-sync": ""},
 }
-VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v})
+VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v} | {"mho-poke"})
+# set-up words to try at the rates where frames come on the wrong slope (`--pokes`): name, lines of /oos/mho-poke
+POKES = [
+    ("none", ""),
+    ("1004^4000", "0x1004 ^ 0x4000"),
+    ("1004^4", "0x1004 ^ 0x4"),
+    ("1004|1000", "0x1004 | 0x1000"),
+    ("1574=10", "0x1574 = 0x10"),
+    ("1128=c0010006", "0x1128 = 0xc0010006"),
+    ("10dc=1", "0x10dc = 1"),
+    ("205c=1000", "0x205c = 0x1000"),
+    ("208c=0", "0x208c = 0"),
+]
 EDGE = re.compile(
     r"edge against the trigger point, last 50 frames: (\d+) found .*?samples of (\S+) s\), (\d+) without "
     r"\((\d+) of them with the other slope's edge at the trigger point\), (\d+) dropped .*?; (\d+) with the other")
@@ -159,6 +173,34 @@ def steps(top, base):
     return out
 
 
+def pokes():
+    """(name, s/div, commands, poke file) of one start with --pokes: each of `POKES` at 1, 2 and 10 us/div, then the
+    trigger level from a tenth to nine tenths of the square at 1 and 10 us/div."""
+    out = []
+    for name, text in POKES:
+        for t in (1e-6, 2e-6, 1e-5):
+            out.append((f"{name} {t:g}", t, [f":TIMebase:MAIN:SCALe {t}"], text))
+    return out
+
+
+def level_sweep(top, base):
+    amp = top - base
+    out = []
+    for t in (1e-6, 1e-5):
+        for k in range(1, 10):
+            out.append((f"lvl{k * 10} {t:g}", t, [f":TIMebase:MAIN:SCALe {t}",
+                                                  f":TRIGger:EDGE:LEVel {base + k / 10 * amp:.3f}"], ""))
+    return out
+
+
+def poke(host, text):
+    """Writes the poke file (removes it for none); the next plan reads it."""
+    if text:
+        ssh(host, f"printf '%s\\n' '{text}' > /oos/mho-poke")
+    else:
+        ssh(host, "rm -f /oos/mho-poke")
+
+
 def step(scope, host, raw, name, cmds, blocks=2, timeout=90):
     """Applies `cmds`, waits for `blocks` blocks of 50 frames after the first one that may hold the change, and reads
     the measurements; the screen's log of the step goes to `raw`."""
@@ -179,6 +221,8 @@ def step(scope, host, raw, name, cmds, blocks=2, timeout=90):
     kept = found[1:] if len(found) > 1 else found
     row = {
         "frames": 50 * len(kept),
+        "found": sum(int(f[0]) for f in kept),
+        "none": sum(int(f[2]) - int(f[3]) for f in kept),
         "wrong": sum(int(f[3]) + int(f[5]) for f in kept),
         "dropped": sum(int(f[4]) for f in kept),
         "dt": kept[-1][1] if kept else "-",
@@ -221,6 +265,8 @@ def main():
     p.add_argument("--variants", default="",
                    help="more variants after default and align-off, comma-separated: " +
                    ", ".join(v for v in VARIANTS if v not in ("default", "align-off")))
+    p.add_argument("--pokes", action="store_true",
+                   help="try set-up words and trigger levels at the rates with frames on the wrong slope")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
     extra = [v for v in a.variants.split(",") if v]
@@ -235,16 +281,17 @@ def main():
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
-    kinds = ["default", "align-off"] + [v for v in extra if v not in ("default", "align-off")]
+    first = ["default"] if a.pokes else ["default", "align-off"]
+    kinds = first + [v for v in extra if v not in first]
     runs = [None] if a.no_restart else [k for _ in range(a.starts) for k in kinds]
     print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else
                         "a probe from CH1 to the probe compensation output") + ", nothing else.")
-    input(f"Then press Enter ({len(runs)} starts, about {6 * len(runs)} minutes) ")
+    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 6) * len(runs)} minutes) ")
     scope = Scope(a.host, raw)
     lines = [f"mho-test {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%MZ}", build.strip(),
              f"source {a.source}, probe {probe}x, {FREQ:.0f} Hz square on CH1", ""]
-    lines.append(f"{'start':<6}{'variant':<14}{'align':<16}{'step':<14}{'rate':<10}{'frames':>7}{'wrong':>7}"
-                 f"{'drop':>6}  {'freq':<10}{'top':<8}{'base':<8}verdict")
+    lines.append(f"{'start':<6}{'variant':<14}{'align':<16}{'step':<22}{'rate':<10}{'frames':>7}{'right':>7}"
+                 f"{'wrong':>7}{'none':>6}{'drop':>6}  {'freq':<10}{'top':<8}{'base':<8}verdict")
     tally = {}
     for n, variant in enumerate(runs, 1):
         name = variant or "running"
@@ -268,22 +315,29 @@ def main():
             continue
         amp = levels[0] - levels[1]
         ok = True
-        for label, tdiv, cmds in steps(*levels):
+        # every step of --pokes changes the time base from the one before, so the plan reads the poke file again
+        plan = pokes() + level_sweep(*levels) if a.pokes else [s + (None,) for s in steps(*levels)]
+        for label, tdiv, cmds, text in plan:
+            if text is not None:
+                poke(a.host, text)
             print(f"mho-test: start {n} of {len(runs)} ({name}), {label}", flush=True)
             try:
                 row = step(scope, a.host, raw, f"{n} {name} {label}", cmds)
             except LinkError as e:
-                lines.append(f"{n:<6}{name:<14}{words:<16}{label:<14}SCPI: {e}")
+                lines.append(f"{n:<6}{name:<14}{words:<16}{label:<22}SCPI: {e}")
                 ok = False
                 break
             bad = judge(row, tdiv, amp)
             ok &= not bad
             rate = "-" if row["dt"] == "-" else f"{1 / float(row['dt']) / 1e6:g}M"
             freq = fmt(row["freq"], ".1f") if tdiv >= 1e-3 else "-"
-            lines.append(f"{n:<6}{name:<14}{words:<16}{label:<14}{rate:<10}{row['frames']:>7}{row['wrong']:>7}"
-                         f"{row['dropped']:>6}  {freq:<10}{fmt(row['top']):<8}{fmt(row['base']):<8}"
+            lines.append(f"{n:<6}{name:<14}{words:<16}{label:<22}{rate:<10}{row['frames']:>7}{row['found']:>7}"
+                         f"{row['wrong']:>7}{row['none']:>6}{row['dropped']:>6}  {freq:<10}{fmt(row['top']):<8}{fmt(row['base']):<8}"
                          + ("ok" if not bad else "; ".join(bad)))
         try:
+            if a.pokes:
+                poke(a.host, "")
+                scope.w(":TIMebase:MAIN:SCALe 1e-6")
             for c in (2, 3, 4):
                 scope.w(f":CHANnel{c}:DISPlay OFF")
             scope.w(":TRIGger:EDGE:SLOPe POSitive")
