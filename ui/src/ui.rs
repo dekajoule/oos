@@ -85,7 +85,7 @@ mod wlan;
 mod worker;
 mod workflow;
 mod workspace;
-pub(crate) use scpi_operations::{OperationState, OperationToken, Operations};
+pub(crate) use scpi_operations::{OperationState, OperationToken, Operations, QueryFence};
 mod backlight;
 mod bus_candidate;
 mod capture_memory;

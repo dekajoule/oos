@@ -5,138 +5,22 @@
 //! square wave (pulse generator) on one channel. The record is folded over the signal period (equivalent time, also
 //! above Nyquist with a frequency hint), then `oos_dsp::bandwidth::measure` gives the 10-90 % rise time, the
 //! overshoot and |H(f)| with its -3 dB point. Left: the edge, right: the magnitude response. Updated at most twice a
-//! second; the page's fold runs on the `bandwidth` thread (`Worker`), cancelled at the entry point's checkpoints when
-//! its settings change, and the page shows the last result, marked `updating` while the next one is out. The SCPI
-//! facts take the page's result when it is of the same frame and settings, else measure on the frame loop within a
-//! fixed bound (`FACTS_SAMPLES`, `FACTS_CHECKS`) and are unavailable (9.9E37) beyond it.
+//! second. The record is measured on the `bandwidth` thread, through the cancellable entry point, for the page and for
+//! `:BANDwidth:ITEM?` (bwtest_fold.rs); the page shows the last result, marked `updating` while the next one is out.
 
 use super::menu_text::on_off;
-use super::worker::Worker;
 use super::*;
-use oos_dsp::bandwidth::{self, Cancelled, Measurement};
-use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use oos_dsp::bandwidth;
+
+#[path = "bwtest_fold.rs"]
+mod fold;
+pub(in crate::ui) use fold::{Background, Key};
 
 /// Frequency hints: 0 = Auto (the signal is below Nyquist, its tone is taken as it is).
 const HINTS: [f64; 16] =
     [0.0, 1e6, 2e6, 5e6, 10e6, 20e6, 50e6, 100e6, 150e6, 200e6, 250e6, 300e6, 400e6, 500e6, 750e6, 1e9];
 /// Bins per period of the folded picture.
 const BINS: [usize; 5] = [250, 500, 1000, 2000, 5000];
-
-/// The most samples the SCPI facts measure on the frame loop. A longer record is answered from the page's result of
-/// the same frame and settings, or not at all.
-const FACTS_SAMPLES: usize = 1 << 16;
-/// The checkpoints of `bandwidth::measure` the facts allow on the frame loop: a record of `FACTS_SAMPLES` needs about
-/// 160 (one per 4096 sample visits, and between the stages), past this the measurement is cancelled.
-const FACTS_CHECKS: usize = 192;
-
-/// What a fold is of: the source, the settings stamp of the hardware, the frame and its window (None for the screen
-/// record) and the test's settings. A result whose key is not the one sent last, or whose settings are no longer the
-/// model's, is dropped. The frame is held weakly: it keeps its identity, not its samples.
-#[derive(Clone, Debug)]
-struct Key {
-    src: usize,
-    stamp: u64,
-    frame: Option<(Weak<crate::board::Frame>, usize, usize)>,
-    bins: usize,
-    hint: f64,
-}
-
-impl Key {
-    fn settings(&self) -> (usize, u64, usize, f64) {
-        (self.src, self.stamp, self.bins, self.hint)
-    }
-}
-
-impl PartialEq for Key {
-    fn eq(&self, o: &Key) -> bool {
-        let frame = match (&self.frame, &o.frame) {
-            (Some((a, i0, i1)), Some((b, j0, j1))) => Weak::ptr_eq(a, b) && (i0, i1) == (j0, j1),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        frame && self.settings() == o.settings()
-    }
-}
-
-/// One fold: the samples where the record keeps them (the frame's `Arc`, no copy) or the screen record's own copy,
-/// and the flag that cancels it.
-struct Job {
-    key: Key,
-    src: MeasSrc,
-    dt: f64,
-    stop: Arc<AtomicBool>,
-}
-
-/// The thread's answer: the points folded, their interval and the measurement.
-struct Done {
-    key: Key,
-    n: usize,
-    dt: f64,
-    out: Result<Option<Measurement>, Cancelled>,
-}
-
-/// The fold in the background: the worker (started with the first fold), the key and the stop flag of the job out
-/// (None once the frame loop decided otherwise), and the key of the result shown (`azr.bw`, None there: no edge).
-#[derive(Default)]
-pub(in crate::ui) struct Background {
-    worker: Option<Worker<Job, Done>>,
-    want: Option<Key>,
-    stop: Option<Arc<AtomicBool>>,
-    shown: Option<Key>,
-}
-
-impl Background {
-    /// A fold the page waits for is out: it shows the last result as `updating`.
-    fn busy(&self) -> bool {
-        self.want.is_some() && self.worker.as_ref().is_some_and(Worker::busy)
-    }
-
-    /// The job out is no longer wanted: it stops at its next checkpoint.
-    fn cancel(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
-        self.want = None;
-    }
-}
-
-impl Drop for Background {
-    /// The end of oos-ui does not wait for a deep fold.
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What `measure` was handed on this thread: (samples, checkpoints). The frame loop is the test's thread.
-    static TOUCHED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-/// `bandwidth::measure`, counted in tests.
-fn measure(
-    v: &[f32],
-    dt: f64,
-    hint: f64,
-    bins: usize,
-    mut stop: impl FnMut() -> bool,
-) -> Result<Option<Measurement>, Cancelled> {
-    #[cfg(test)]
-    TOUCHED.with(|t| t.set((t.get().0 + v.len(), t.get().1)));
-    bandwidth::measure(v, dt, hint, bins, || {
-        #[cfg(test)]
-        TOUCHED.with(|t| t.set((t.get().0, t.get().1 + 1)));
-        stop()
-    })
-}
-
-/// The thread's side.
-fn run(job: Job) -> Done {
-    let v = job.src.samples();
-    let out = measure(v, job.dt, job.key.hint, job.key.bins, || job.stop.load(Ordering::Relaxed));
-    Done { key: job.key, n: v.len(), dt: job.dt, out }
-}
 
 impl Ui {
     pub(super) fn bw_items(&self) -> Vec<Item> {
@@ -205,9 +89,7 @@ impl Ui {
             }
             _ => return false,
         }
-        self.azr.bw = None;
-        self.azr.bw_bg.cancel();
-        self.azr.bw_bg.shown = None;
+        self.bw_settings_changed();
         true
     }
 
@@ -228,124 +110,6 @@ impl Ui {
             (Some((i0, i1)), Some(r)) => (&r.frame.ch[c][i0..i1], r.frame.dt),
             _ => (&rec.ch[c], rec.dt),
         }
-    }
-
-    /// The key of a fold of channel `c` of `rec` with the test's settings.
-    fn bw_key(&self, rec: &Record, c: usize) -> Key {
-        let frame = self.bw_range(rec, c).zip(rec.raw.as_ref()).map(|((i0, i1), r)| (Arc::downgrade(&r.frame), i0, i1));
-        Key { src: c, stamp: self.m.hw_stamp, frame, bins: self.m.bw_bins, hint: self.m.bw_hint }
-    }
-
-    /// The step response the facts read for `id`. The page's result when it is of the same frame and settings;
-    /// else measured here on at most `FACTS_SAMPLES` samples and `FACTS_CHECKS` checkpoints, so the frame loop never
-    /// scans a deep record. None: no edge, no record, or a record beyond the bound without the page's result.
-    pub(super) fn bw_fact(&self, id: WaveId) -> Option<Cow<'_, bandwidth::StepResponse>> {
-        if let (WaveId::Ch(c), Some(rec), Some(shown)) = (id, self.last[0].as_ref(), &self.azr.bw_bg.shown) {
-            if shown.frame.is_some() && *shown == self.bw_key(rec, c) {
-                return self.azr.bw.as_ref().map(Cow::Borrowed);
-            }
-        }
-        let (v, dt) = self.bw_samples(id)?;
-        if v.len() < 1000 || !(dt > 0.0) || v.len() > FACTS_SAMPLES {
-            return None;
-        }
-        let mut checks = 0;
-        let stop = || {
-            checks += 1;
-            checks > FACTS_CHECKS
-        };
-        let m = measure(v, dt, self.m.bw_hint, self.m.bw_bins, stop).ok()??;
-        Some(Cow::Owned(m.response))
-    }
-
-    /// Per record (analyzer_update), at most twice a second: the whole record of the source goes to the `bandwidth`
-    /// thread, one fold at a time; a record that comes while one is out waits for the next update, and a fold out of
-    /// settings no longer the model's is cancelled. A record too short is said at once.
-    pub(super) fn bw_update(&mut self, rec: &Record) {
-        if self.now - self.azr.bw_t < 0.5 && self.azr.bw.is_some() {
-            return;
-        }
-        let c = self.m.bw_src.min(NCH - 1);
-        let range = self.bw_range(rec, c);
-        let n = range.map_or(rec.ch[c].len(), |(i0, i1)| i1 - i0);
-        if n < 1000 {
-            self.azr.bw_t = self.now;
-            self.azr.bw = None;
-            self.azr.bw_bg.cancel();
-            self.azr.bw_bg.shown = None;
-            self.azr.bw_info = format!("CH{}: record too short ({} points)", c + 1, n);
-            return;
-        }
-        let key = self.bw_key(rec, c);
-        let bg = &mut self.azr.bw_bg;
-        if bg.worker.as_ref().is_some_and(Worker::busy) {
-            if bg.want.as_ref().is_some_and(|w| w.settings() != key.settings()) {
-                bg.cancel();
-            }
-            return;
-        }
-        self.azr.bw_t = self.now;
-        let (src, dt) = match (range, &rec.raw) {
-            (Some((i0, i1)), Some(r)) => (MeasSrc::Frame(r.frame.clone(), c, i0, i1), r.frame.dt),
-            _ => (MeasSrc::Own(rec.ch[c].clone()), rec.dt),
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker = bg
-            .worker
-            .get_or_insert_with(|| Worker::spawn("bandwidth", run).expect("start the bandwidth test's worker"));
-        match worker.submit(Job { key: key.clone(), src, dt, stop: stop.clone() }) {
-            Ok(()) => (bg.want, bg.stop) = (Some(key), Some(stop)),
-            // the thread is gone: the next update starts another
-            Err(_) => bg.worker = None,
-        }
-    }
-
-    /// Every step: takes the fold that is done and shows it when its key is still the one wanted.
-    pub(in crate::ui) fn bw_poll(&mut self) {
-        let bg = &mut self.azr.bw_bg;
-        let Some(worker) = bg.worker.as_mut() else { return };
-        let done = match worker.poll() {
-            Ok(done) => done,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                bg.worker = None;
-                return;
-            }
-        };
-        let m = &self.m;
-        let settings = (m.bw_src.min(NCH - 1), m.hw_stamp, m.bw_bins, m.bw_hint);
-        if bg.want.as_ref() != Some(&done.key) || done.key.settings() != settings {
-            return;
-        }
-        (bg.want, bg.stop) = (None, None);
-        let Ok(out) = done.out else { return };
-        bg.shown = Some(done.key.clone());
-        match out {
-            Some(r) => {
-                self.azr.bw_info = format!(
-                    "{} at {}, {} points, picture step {}",
-                    si(r.frequency_hz, "Hz"),
-                    si_short(1.0 / done.dt, "Sa/s"),
-                    fmt_count(done.n as f64),
-                    si(r.picture_step, "s")
-                );
-                self.azr.bw = Some(r.response);
-            }
-            None => {
-                self.azr.bw = None;
-                self.azr.bw_info =
-                    format!("CH{}: no periodic edge found (square wave from a pulse generator?)", done.key.src + 1);
-            }
-        }
-    }
-
-    /// Waits for the fold that is out and takes it (tests: the thread's pace is not theirs).
-    #[cfg(test)]
-    pub(super) fn bw_settle(&mut self) {
-        if let Some(worker) = self.azr.bw_bg.worker.as_mut().filter(|w| w.busy()) {
-            worker.wait_ready().expect("the bandwidth fold ends");
-        }
-        self.bw_poll();
     }
 
     pub(super) fn draw_bw(&self, cv: &mut Canvas) {
@@ -507,11 +271,11 @@ mod tests {
     }
 
     /// A square wave of `n` points, period `period` points, edges about two points wide.
-    fn square(n: usize, period: f64) -> Vec<f32> {
+    pub(super) fn square(n: usize, period: f64) -> Vec<f32> {
         (0..n).map(|k| (4.0 * (std::f64::consts::TAU * k as f64 / period).sin()).tanh() as f32).collect()
     }
 
-    fn record(screen: Vec<f32>, dt: f64, frame: Option<(Vec<f32>, f64)>) -> Record {
+    pub(super) fn record(screen: Vec<f32>, dt: f64, frame: Option<(Vec<f32>, f64)>) -> Record {
         Record {
             t0: 0.0,
             dt,
@@ -652,125 +416,6 @@ mod tests {
         }
         assert_eq!(ui.fact_bandwidth("BAND", &[]), Err(()));
         assert_eq!(ui.fact_bandwidth("RISE", &[WaveId::Ch(0), WaveId::Ch(1)]), Err(()));
-    }
-
-    /// A 10M-point record goes to the thread as the frame's `Arc`: the frame loop measures nothing and copies no
-    /// sample.
-    #[test]
-    fn a_deep_record_is_folded_off_the_frame_loop() {
-        let mut ui = crate::ui::testkit::demo_ui();
-        let (worker, jobs, _results) = Worker::manual();
-        ui.azr.bw_bg.worker = Some(worker);
-        let rec = record(square(2000, 50.7), 1e-9, Some((vec![0.0; 10_000_000], 1e-9)));
-        let frame = &rec.raw.as_ref().unwrap().frame;
-        TOUCHED.with(|t| t.set((0, 0)));
-        ui.bw_update(&rec);
-        let job = jobs.try_recv().expect("the record went to the thread");
-        assert!(matches!(&job.src, MeasSrc::Frame(f, 0, 0, 10_000_000) if Arc::ptr_eq(f, frame)));
-        assert!(job.dt == 1e-9 && job.key == ui.bw_key(&rec, 0));
-        // a record that comes while the fold is out waits for the next update
-        ui.now += 1.0;
-        ui.bw_update(&rec);
-        assert!(jobs.try_recv().is_err() && ui.azr.bw_bg.busy());
-        assert_eq!(TOUCHED.with(std::cell::Cell::get), (0, 0), "no measurement on the frame loop");
-        assert!(ui.azr.bw.is_none());
-    }
-
-    /// The fold of the thread is the one the frame loop made; while the next is out the last one stays shown
-    /// (`updating`), a fold of settings no longer in force is dropped, and a setting of the test cancels the fold out.
-    #[test]
-    fn a_stale_fold_is_dropped_and_the_last_one_stays() {
-        let mut ui = crate::ui::testkit::demo_ui();
-        (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
-        let (worker, jobs, results) = Worker::manual();
-        ui.azr.bw_bg.worker = Some(worker);
-        let frame = square(8192, 37.3);
-        let rec = record(square(2000, 50.7), 1e-9, Some((frame.clone(), 1e-9)));
-        let inline = bandwidth::measure(&frame, 1e-9, 0.0, 500, || false).unwrap().unwrap().response;
-        ui.bw_update(&rec);
-        results.send(run(jobs.try_recv().unwrap())).unwrap();
-        ui.bw_poll();
-        let rise = |ui: &Ui| ui.azr.bw.as_ref().map(|r| (r.rise.to_bits(), r.edge_at));
-        assert_eq!(rise(&ui), Some((inline.rise.to_bits(), inline.edge_at)));
-        assert_eq!(ui.azr.bw_info, "26.8 MHz at 1 GSa/s, 8.19k points, picture step 74.6 ps");
-        // throttled within half a second, then the next fold goes out with the last result shown
-        ui.now += 0.4;
-        ui.bw_update(&rec);
-        assert!(jobs.try_recv().is_err());
-        ui.now += 0.2;
-        ui.bw_update(&rec);
-        let job = jobs.try_recv().unwrap();
-        assert!(ui.azr.bw_bg.busy() && rise(&ui).is_some(), "updating");
-        // the hardware settings moved meanwhile: the next update cancels the fold out, its result is dropped and the
-        // last one stays
-        ui.m.hw_stamp += 1;
-        ui.now += 1.0;
-        ui.bw_update(&rec);
-        assert!(job.stop.load(Ordering::Relaxed) && !ui.azr.bw_bg.busy());
-        let mut stale = Done { key: job.key.clone(), n: 0, dt: job.dt, out: Ok(None) };
-        assert_eq!(run(job).out, Err(Cancelled), "stopped at its first checkpoint");
-        stale.out = Ok(Some(bandwidth::measure(&frame, 1e-9, 0.0, 500, || false).unwrap().unwrap()));
-        stale.out.as_mut().unwrap().as_mut().unwrap().response.rise = 1.0;
-        results.send(stale).unwrap();
-        ui.bw_poll();
-        assert_eq!(rise(&ui), Some((inline.rise.to_bits(), inline.edge_at)));
-        // a setting of the test while a fold is out: the fold is cancelled and dropped, the page starts again
-        ui.now += 1.0;
-        ui.bw_update(&rec);
-        let job = jobs.try_recv().unwrap();
-        ui.adjust(Item::BwBins, 1);
-        assert!(job.stop.load(Ordering::Relaxed));
-        results.send(run(job)).unwrap();
-        ui.bw_poll();
-        assert!(ui.azr.bw.is_none() && ui.azr.bw_bg.want.is_none() && ui.azr.bw_bg.shown.is_none());
-    }
-
-    /// The facts never measure more than their bound on the frame loop: a deep record is answered from the page's
-    /// result of the same frame and settings without touching a sample, else it is unavailable; a record within the
-    /// bound is measured here, within `FACTS_CHECKS`.
-    #[test]
-    fn the_facts_stay_within_their_bound_on_the_frame_loop() {
-        let mut ui = crate::ui::testkit::demo_ui();
-        (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
-        let (worker, jobs, results) = Worker::manual();
-        ui.azr.bw_bg.worker = Some(worker);
-        let touched = |ui: &Ui| {
-            TOUCHED.with(|t| t.set((0, 0)));
-            let rise = ui.fact_bandwidth("RISE", &[WaveId::Ch(0)]).unwrap();
-            (rise, TOUCHED.with(std::cell::Cell::get))
-        };
-        // 10M points, no result of the page: unavailable, nothing measured
-        ui.last[0] = Some(record(square(2000, 50.7), 1e-9, Some((vec![0.0; 10_000_000], 1e-9))));
-        let (rise, seen) = touched(&ui);
-        assert!(rise.is_nan() && seen == (0, 0), "{seen:?}");
-        // the page's result of this frame: answered from it
-        let rec = ui.last[0].take().unwrap();
-        ui.bw_update(&rec);
-        let job = jobs.try_recv().unwrap();
-        let small = bandwidth::measure(&square(8192, 37.3), 1e-9, 0.0, 500, || false).unwrap();
-        let page = small.as_ref().unwrap().response.rise;
-        results.send(Done { key: job.key.clone(), n: 10_000_000, dt: 1e-9, out: Ok(small) }).unwrap();
-        ui.bw_poll();
-        ui.last[0] = Some(rec);
-        let (rise, seen) = touched(&ui);
-        assert!(rise.to_bits() == page.to_bits() && seen == (0, 0), "{seen:?}");
-        // the same frame under other hardware settings, or another frame: not the page's, unavailable
-        ui.m.hw_stamp += 1;
-        assert_eq!(touched(&ui).1, (0, 0));
-        assert!(touched(&ui).0.is_nan());
-        ui.m.hw_stamp -= 1;
-        ui.last[0] = Some(record(square(2000, 50.7), 1e-9, Some((vec![0.0; 10_000_000], 1e-9))));
-        assert!(touched(&ui).0.is_nan());
-        // at the bound: measured here, as many samples as the record has and within the checkpoints
-        let edge = square(FACTS_SAMPLES, 37.3);
-        ui.last[0] = Some(record(square(2000, 50.7), 1e-9, Some((edge.clone(), 1e-9))));
-        let (rise, (samples, checks)) = touched(&ui);
-        let want = bandwidth::measure(&edge, 1e-9, 0.0, 500, || false).unwrap().unwrap().response.rise;
-        assert_eq!(rise.to_bits(), want.to_bits());
-        assert!(samples == FACTS_SAMPLES && checks <= FACTS_CHECKS, "{samples} samples, {checks} checks");
-        // one sample more: unavailable, nothing measured
-        ui.last[0] = Some(record(square(2000, 50.7), 1e-9, Some((square(FACTS_SAMPLES + 1, 37.3), 1e-9))));
-        assert_eq!(touched(&ui).1, (0, 0));
     }
 
     /// Both consumers fold the samples where the record and the ref slot keep them.
