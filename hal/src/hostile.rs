@@ -207,3 +207,24 @@ fn hostile_dbus_messages() {
         Ok(())
     });
 }
+
+/// `bootcard::ios_timing`, `ios_clock` and `log_timing` (the SD host's `ios` file in debugfs and the kernel log): return
+/// for any text; a clock is above zero; the log's timing is that of a line that names the host.
+#[test]
+fn hostile_bootcard_texts() {
+    use crate::bootcard;
+    let ios = "clock:\t\t150000000 Hz\nactual clock:\t148500000 Hz\nbus width:\t2 (4 bits)\ntiming spec:\t6 (sd uhs SDR104)\n";
+    let log = "[    1.9] mmc0: new high speed SDHC card at address 0001\nmmc1: new HS200 MMC card at address 0001\n";
+    let seeds: [&[u8]; 2] = [ios.as_bytes(), log.as_bytes()];
+    run("bootcard::ios_timing", &seeds, 1, |b| {
+        let text = String::from_utf8_lossy(b);
+        let _ = bootcard::ios_timing(&text);
+        if bootcard::ios_clock(&text) == Some(0) {
+            return Err("a clock of 0 Hz".into());
+        }
+        if bootcard::log_timing(&text, "mmc0").is_some() && !text.contains("mmc0: new ") {
+            return Err("a timing from a log that does not name the host".into());
+        }
+        Ok(())
+    });
+}
