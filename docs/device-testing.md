@@ -300,3 +300,89 @@ pull request (`--runs 3`, the medians). The first release run with the tool writ
 `tools/bench-builds.sh` builds each ref (a commit, branch or tag, or `installed`) in a worktree of its own, deploys it
 to RAM, measures it, restores the installed oos-ui and prints the table of the two: the comparison of two builds on
 one unit, as #432 has it for 0.1.15, main and the fork.
+
+## Picture steadiness
+
+`tools/flicker-meter.py` puts numbers on how steadily the screen gets its pictures and, from screenshots, how steady
+their brightness is, so that two builds can be compared on the same view without a camera. It only asks:
+`:SYSTem:PIPeline:PICTures?` every 10 ms (`--poll`), `:SYSTem:STATe?` once a second, `*IDN?` and the setting queries of
+the view at the start and the end (time base and its offset, the zoom and its scale and offset, acquisition type and
+depth, sweep, the edge trigger's mode, source, level and slope, display type, persistence, waveform brightness and
+colour grading, graphics, the logic analyser of a DHO900, and per channel display, scale and offset), and with `--shots
+S` a screenshot (`:DISPlay:DATA?`) every S seconds. It sets nothing, and it does not read the error queue. The view is
+set by hand before the run. A run is invalid, and exits 1, when a setting query answers differently at the end or the
+run state of a `STATe?` answer (once a second and at the end) differs from the first. A lost link, or counters that go
+back (the program started again), end the run with exit 3; the part measured is written to `--out`, marked invalid.
+
+```sh
+tools/flicker-meter.py --host IP --shots 1 --label main --out main-1.json       # 60 s of the view the screen shows
+tools/flicker-meter.py --compare main-1.json fix-1.json                         # one run a side, and fix / main
+tools/flicker-meter.py --compare main-*.json --against fix-*.json               # medians, lowest and highest
+```
+
+Each step of the screen is counted once by `PICTures?` ([scpi.md](scpi.md)): new, kept (late or no batch), blank or
+unknown. Polled faster than the steps come (32.5 a second measured on a DHO924S with the GPU drawing, 2026-12-07;
+other units and views not measured), most polls see one step or none, which gives the sequence of picture kinds. The
+figures of a run, one summary line and `figures` in the JSON file:
+
+| Figure | What it is |
+|---|---|
+| `flips` | the share of steps whose kind differs from the step before (new, kept, blank); a poll that saw steps of several kinds counts the fewest changes they need |
+| `ambiguous` | the share of steps seen in such a mixed poll: how far `flips` is a lower bound |
+| `new`, `late` | the shares of steps with a new picture, and of steps that kept the picture while a batch waited |
+| `blank/min` | blank steps a minute: a picture with no waveform between drawn ones |
+| `new/s`, `new/s var` | new pictures a second, the mean and the variance over the whole seconds of the run |
+| `gap p95 ms`, `gap max ms` | the time between two new pictures, to the poll's resolution: a long gap is a visible stall |
+| `fps`, `step`, `render`, `present`, `gpu panel` | the mean frame rate and the 95th percentile of the smoothed times `:SYSTem:STATe?` gives once a second (`gpu panel` only while the GPU draws) |
+| `light cv`, `light dev max` | with `--shots`: the light of each screenshot's trace (the sum of max(r, g, b) over its pixels), its coefficient of variation over the shots and the largest distance of a shot from the median: the brightness flicker of [fork/flicker.md](fork/flicker.md), where every step drew a new picture and the pictures differed in brightness up to two times |
+| `bright cv` | the mean brightness a trace pixel, its coefficient of variation |
+| `trace px cv`, `shot drops`, `shot diff` | the trace pixels of each shot, their coefficient of variation, the share of shots with less than half the median (a blank or partial picture caught), and the mean share of them that changed between two shots in a row |
+| `shot polls`, `shot ms max` | the share of steps in the polls across a screenshot, left out of `flips`, `ambiguous` and the gaps; the longest screenshot query |
+
+A trace pixel is one inside `--area` whose colour is that of a channel shown (`:CHANnel<n>:DISPlay?`): its colour,
+divided by its brightest component, within 0.2 of the channel's colour (yellow, teal, pink, sky blue for CH1 to CH4),
+and not darker than 16. The trace is drawn in its channel's colour with an alpha from its density over the dark plot
+(`ui/src/ui/render.rs`, `trace_lut`), so a dim trace pixel keeps its colour; the grid, grey text and the badges of other
+colours never count, and a trace that stays lit is counted every time. Not counted either: a trace pixel on a grid line
+or where two traces overlap, whose blended colour is no channel's. Over the plot background a pixel counts from an alpha
+of about 29 of 255 for CH1, 32 for CH2, 19 for CH4 and 11 for CH3; the dimmest pixel `trace_lut` draws has an alpha of
+(30 + 140 x intensity) / 2, so below about 20 % (CH1) and 25 % (CH2) waveform intensity their dimmest pixels are lost.
+All of this is assumed from the code and not checked on a screenshot of the unit; with colour grading (the heat palette)
+no pixel counts, so the views below keep it off.
+
+`--area` is by default the plot of the default layout without its two marker strips: from y 40, 480 px high (between the
+top bar and the bottom bar, as `ui/src/ui/plot_layout.rs` places it with no measurement rows, menu, side strip or logic
+analyser), from x 25 to 974. The strips are left out because they hold a channel's colour while the channel is on: at
+the left the ground markers, 25 px (they end at x + 24, `draw_markers` in `ui/src/ui/render_marks.rs`), at the right the
+trigger level marker in the last `MARK_W` (26) px with its value beside it, `MARK_W` + 24 px. The tool names these
+numbers, and its test reads them from `ui/src` and fails when the layout changes. An area outside the picture makes
+every shot unusable, which the summary line says. With another layout (measurement rows, a menu open) give `--area` by
+hand.
+
+Each screenshot is reduced to its figures when it comes, and only the trace pixels of the one before are kept. It is
+taken a random 0 to 40 ms after its second, so shots a second apart do not lock to the phase of the steps and are
+samples of different pictures: their spread is the spread from picture to picture. A picture that cannot be read (not
+a BMP, cut short, a line instead of a block) is left out and named in `shot_errors`; the run goes on. `shot ms max`
+is the longest screenshot query, as this computer timed it.
+
+`--compare` takes one run a side, or several (`--against`): for each figure the median of each side, its lowest and
+highest, and the ratio of the medians. It exits 2 when the model, the view, the run state, `--poll`, `--shots` or
+`--area` differ, a run is invalid, or a side mixes builds. What the figures do not say: whether the panel showed what
+the step drew (a tear or a half-drawn buffer on the panel is not seen by the counters), and the screenshot is the
+picture the screen drew, not the panel's light. `flips` depends on the view: when records come slower than the steps,
+every new picture is followed by kept ones, so it is compared between builds on the same view, never as an absolute. A
+screenshot took about 0.2 s on the DHO924S (measured, 2026-12-07); the polls across it are left out of the order figures
+(`shot polls`), the class shares and counts a second stay exact, and the work the screenshot costs the scope can lower
+`fps` and raise the times: compare runs with the same `--shots`. The polls cost the scope about 100 short answers a
+second.
+
+A fixed set of views keeps runs comparable; set each by hand (or load a saved setup) and run 60 s per view, three
+runs a side, with `--shots 1`:
+
+- the brightness case of [fork/flicker.md](fork/flicker.md): the 1 kHz probe compensation signal on CH1, 100 mV/div,
+  500 us/div, Auto sweep, 100k points, minimum persistence;
+- the generator's square on CH1, as the bench has it: 1 channel at 1 us/div, 200 us/div and 1 ms/div, 4 channels at
+  1 us/div, Peak at 100 us/div, and one view with persistence on.
+
+Run it for a build that should change the delivery or the brightness of pictures, before and after, and put the
+summary lines and the table of `--compare` into the pull request.

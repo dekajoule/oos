@@ -109,7 +109,8 @@ def parse_state(text):
     return {"t": time.monotonic(), "fps": num(r"fps ([\d.]+)"), "frames": num(r"frames (\d+)"),
             "acq": num(r"\bacquired (\d+)(?= |$)", int), "used": num(r"\bacquired \d+ used (\d+)(?= |$)", int),
             "dropped": num(r"acquired \d+ used \d+ dropped (\d+)"), "step": num(r"step ([\d.]+) ms"),
-            "render": num(r"render ([\d.]+) ms")}
+            "render": num(r"render ([\d.]+) ms"), "present": num(r"present ([\d.]+) ms"),
+            "panel": num(r"gpu panel ([\d.]+)")}
 
 
 def rates(a, b, steps, renders):
