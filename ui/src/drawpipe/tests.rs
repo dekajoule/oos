@@ -64,7 +64,7 @@ fn batch(frames: usize, memsel: u32, two: bool) -> (Vec<u8>, usize, Settings, hz
     (bytes, fb, s, p)
 }
 
-fn model(tdiv: f64, two: bool, dots: bool) -> Model {
+pub(super) fn model(tdiv: f64, two: bool, dots: bool) -> Model {
     let mut m = Model {
         tscale: tscales().iter().position(|&t| (t as f64 - tdiv).abs() < tdiv * 1e-3).unwrap(),
         ..Default::default()
@@ -78,7 +78,7 @@ fn model(tdiv: f64, two: bool, dots: bool) -> Model {
 
 /// Frames of channels `mask` (ratio from the mask), `n` points each: per channel a signal from `sig(frame, channel,
 /// point)` in volts at 1 V/div (7500 codes per volt).
-fn frames_of(
+pub(super) fn frames_of(
     mask: u32,
     n: u32,
     frames: usize,
@@ -1086,8 +1086,12 @@ fn a_filtered_trigger_path_stays_near_the_hardware_point() {
             }
         }
     };
-    let draw = |m: &Model, sig: &dyn Fn(usize, usize, usize) -> f64| {
-        let (bytes, fb, s, p) = frames_of(1, 100_000, 1, sig);
+    // read at the full rate, or at half of it (decimated: `Frame::full_rate` false)
+    let read = |m: &Model, sig: &dyn Fn(usize, usize, usize) -> f64, full: bool| {
+        let (bytes, fb, s, mut p) = frames_of(1, 100_000, 1, sig);
+        if !full {
+            (p.rate, p.dot_fs) = (p.rate / 2, p.dot_fs * 2);
+        }
         let f = crate::board::dho::hw::decode(&bytes, &s, &p, 0);
         assert_eq!(f.pre, 50_000);
         let (mut a, mut b) = (Phosphor::new(w, h), Phosphor::new(w, h));
@@ -1100,6 +1104,7 @@ fn a_filtered_trigger_path_stays_near_the_hardware_point() {
         assert!(tb == Some(ta) && a.map[0] == b.map[0] && sa == sb, "{:?}: the codes path differs or refused", coup);
         (ta, a, sa)
     };
+    let draw = |m: &Model, sig: &dyn Fn(usize, usize, usize) -> f64| read(m, sig, true);
     // a falling step at the hardware point (1.2 V to -1 V), rising to +1 V at sample 70,000 (software level about
     // 0.7 V): only the other slope near the hardware point, the set one 2 div away
     let fall = |_k: usize, _c: usize, i: usize| match i {
@@ -1130,10 +1135,10 @@ fn a_filtered_trigger_path_stays_near_the_hardware_point() {
         let (t, ph, _) = draw(&m, &other);
         assert!(!t && ph.map[0].iter().all(|&x| x == 0), "{:?}: the other slope drawn", coup);
     }
-    // DC and HF reject: the step, 20,000 samples away, is the edge
+    // DC and HF reject on a decimated read: the step, 20,000 samples away, is the edge
     for coup in [TrigCoup::Dc, TrigCoup::HfReject] {
         m.trig_coup = coup;
-        let (_, _, (edges, off)) = draw(&m, &ripple(0.3));
+        let (_, _, (edges, off)) = read(&m, &ripple(0.3), false);
         assert!(edges == [0, 0, 1, 0] && (off.1 - 20_000.0).abs() < 100.0, "{:?}: {:?} off {:?}", coup, edges, off);
     }
 }

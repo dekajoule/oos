@@ -17,8 +17,8 @@
 //! last bits (the running sum starts at another sample, the window offset is added in another order), far below 1e-6
 //! sample.
 //!
-//! A search whose span lies within the near window (the AC and LF-reject trigger coupling, `drawpipe::refine_edge` of
-//! oos-ui) is answered from the window alone, in the arithmetic of the wide search.
+//! A search whose span lies within the near window (`EdgeSeek::near`: `wave::trig_near_only` of oos-ui) is answered
+//! from the window alone, in the arithmetic of the wide search.
 
 use crate::edges::{trigger_edges, Edge};
 
@@ -43,9 +43,9 @@ impl EdgeSeek {
     /// The same search kept to the near window of a screen column of `col` samples: the span is at most
     /// `near_span(col)`, the smoothing `l` stays. The edge found then lies at most the span plus half a smoothing from
     /// the point (the smoothed samples reach that far, `smoothed`). `col` is the caller's screen column, not its
-    /// smoothing, so that consumers smoothing differently search one window (oos-ui: the AC and LF-reject trigger
-    /// coupling and the raw window of a deep record, `wave::near_col`). A span within `near_span(l)` is answered from
-    /// the near window alone (`edge_near_window`).
+    /// smoothing, so that consumers smoothing differently search one window (oos-ui's `wave::trig_near_only` says where:
+    /// AC and LF-reject coupling, the raw window of a deep record, an edge trigger read at the full rate; the column is
+    /// `wave::near_col`). A span within `near_span(l)` is answered from the near window alone (`edge_near_window`).
     pub fn near(self, col: usize) -> Self {
         EdgeSeek { span: self.span.min(near_span(col)), ..self }
     }

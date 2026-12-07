@@ -27,7 +27,8 @@ pub struct Trigger {
 
 /// The trigger of the dense frame `f`, smoothed to `col` samples. `refine` (level, hysteresis, rising, either, half a
 /// screen in samples as the span, `col` as the smoothing) finds the edge on the source channel: the workers and the
-/// frame loop's fast path each keep their own choice of search. With AC or LF-reject trigger coupling the span is the
+/// frame loop's fast path each keep their own choice of search. Where `wave::trig_near_only` says so (AC or LF-reject
+/// trigger coupling, the raw window of a deep record, an edge trigger on a frame read at the full rate) the span is the
 /// near window of a screen column (`EdgeSeek::near` with `wave::near_col`, the one of the record path), and half a
 /// screen only to confirm a frame of the other slope (`wrong`).
 pub fn refine_edge(
@@ -48,15 +49,17 @@ pub fn refine_edge(
     // AC and LF reject: the comparators decided on the filtered signal, which the samples do not hold; the software
     // level (the set one around the frame mean) only comes close to it. A crossing of that level far from the hardware
     // point is not the one the hardware fired on, and moving the frame there made the trace jump. Within the near window
-    // lies the error of the decimation the refinement is for (section 7 of trigger.md).
-    let filtered = crate::wave::trig_filtered(m);
+    // lies the error of the decimation the refinement is for (section 7 of trigger.md). At the full rate there is no
+    // decimation: the hardware point is the sample the trigger fired on (or its min/max pair), and the near window
+    // holds the blur of the smoothing; a crossing farther away is not the one it fired on either.
+    let near_only = crate::wave::trig_near_only(m, f);
     let (edge, class, wrong) = if on_la {
         (None, None, false)
     } else {
         let seek = EdgeSeek::new(crate::wave::sw_trig_level(m, f), hyst, rising, either, half, col);
         // the near window of a screen column (`wave::near_col`), not of `col`: the record path takes the same one
         let narrow = seek.near(crate::wave::near_col(tdiv * HDIV as f64 / f.dt));
-        let (e, any) = refine(if filtered { narrow } else { seek });
+        let (e, any) = refine(if near_only { narrow } else { seek });
         let class = match (e, any) {
             (None, _) => (3, 0.0),
             (Some(t), _) if near(t) => (0, 0.0),
@@ -71,9 +74,9 @@ pub fn refine_edge(
         let other = |(e, any): (Option<f64>, Option<oos_dsp::edges::Edge>)| {
             e.is_none() && !either && any.is_some_and(|n| n.rising != rising && (triggered_frame || near(n.t)))
         };
-        // the filtered path saw the near window only, where the comparators of a slow slope need not arm: a crossing
-        // of the other direction there (without hysteresis) is decided as on DC, over half a screen
-        let wrong = if filtered {
+        // the near search saw the near window only, where the comparators of a slow slope need not arm: a crossing
+        // of the other direction there (without hysteresis) is decided as on the wide search, over half a screen
+        let wrong = if near_only {
             e.is_none()
                 && !either
                 && refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some()
@@ -83,10 +86,13 @@ pub fn refine_edge(
         };
         (e, Some(class), wrong)
     };
-    // a filtered trigger path (coupling): the hardware point stands where the samples show no crossing
-    let triggered = edge.is_some() || on_la || m.trig_coupling() != TrigCoup::Dc;
+    // the hardware point stands where the samples show no crossing (`wave::trig_point_stands`, as `wave::edge_near`)
+    let triggered = edge.is_some() || on_la || crate::wave::trig_point_stands(m, f);
     Trigger { ti: edge.unwrap_or(f.pre as f64), class, triggered: triggered && !wrong, wrong }
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 thread_local! {

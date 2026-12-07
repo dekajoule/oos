@@ -886,6 +886,7 @@ fn scan_picture_wraps_and_fills_the_screen() {
         reread: false,
         origin: None,
         drawn: false,
+        full_rate: false,
         range: Default::default(),
         seq: 1,
         dt: 1e-3,
