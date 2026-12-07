@@ -57,6 +57,7 @@ impl Samples for Record {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         }
     }
