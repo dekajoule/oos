@@ -830,9 +830,8 @@ fn fast_path_on_several_cores_draws_as_one_by_one() {
         }
         // through `step`: 41 queued frames, 40 by the fast path, the newest as the record; nothing left
         shared.lock().unwrap().queue.extend((1..=41).map(frame));
-        // the take handed to the thread is the one before the step: the step then adapts it to the time it
-        // measured, which under load (tests in parallel) is less
-        let take = ui.fast_max() + 1;
+        // the take handed to the thread is the queue's bound and the record, whatever the step's time
+        let take = crate::board::QUEUE_MAX + 1;
         ui.step(0.05);
         assert_eq!(ui.counts.wfm_total, 41);
         assert_eq!(ui.counts.records, 1);
@@ -1398,7 +1397,8 @@ fn statistics_of_the_fast_path_leave_out_what_pairs_cannot_give() {
     crate::deepmeas::force(None);
 }
 
-/// The fast path takes what fits into its time budget: the newest frames, the older ones are counted as dropped.
+/// The fast path takes the queued frames oldest first up to the queue's bound and leaves the rest for the next step,
+/// none counted as dropped (draw-pipeline plan, step 3b); what fits into its time budget is measured, not a limit.
 #[test]
 fn fast_path_keeps_to_its_budget() {
     use super::*;
@@ -1412,13 +1412,12 @@ fn fast_path_keeps_to_its_budget() {
     };
     shared.lock().unwrap().queue.extend((1..=100).map(frame));
     let mut src = Source::Hw { shared: shared.clone(), seen: 0 };
-    let got = src.drain_newest(30);
-    assert_eq!(got.iter().map(|f| f.seq).collect::<Vec<_>>(), (70..=99).collect::<Vec<_>>());
+    let got = src.drain_newest();
+    assert_eq!(got.iter().map(|f| f.seq).collect::<Vec<_>>(), (1..=99).collect::<Vec<_>>());
     let g = shared.lock().unwrap();
-    assert_eq!((g.queue.len(), g.queue[0].seq, g.dropped), (1, 100, 69));
+    assert_eq!((g.queue.len(), g.queue[0].seq, g.dropped, g.take), (1, 100, 0, crate::board::QUEUE_MAX + 1));
     drop(g);
     let mut ui = crate::ui::testkit::demo_ui();
-    assert_eq!(ui.fast_max(), crate::board::QUEUE_MAX);
     // nothing else in the screen: 28 ms; a slow screen leaves at least 5
     assert_eq!(ui.fast_budget(), 28.0);
     ui.times.render = 40.0;
