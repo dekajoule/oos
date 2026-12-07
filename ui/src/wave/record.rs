@@ -281,7 +281,8 @@ pub fn resample(
     // Whether the frame was taken in Average comes with it (`Taken::points`), not from the mode now: a capture taken
     // in Normal or Peak and drawn again in STOP after a switch to Average keeps its pairs. The same for Peak
     // (`Taken::peak`): a Peak capture drawn again after a switch to another mode keeps its pairs at any density, and a
-    // Normal capture drawn again in Peak gets none it does not hold; High res does not average its minima and maxima
+    // Normal capture below two samples a point drawn again in Peak gets none it does not hold (a denser one gets
+    // them by its density, in any mode); High res does not average its minima and maxima
     let peak = taken.peak;
     let hires = m.acq == AcqMode::HiRes && !peak;
     let pairs = (dt / f.dt >= 2.0 || peak) && !hires && !taken.points;

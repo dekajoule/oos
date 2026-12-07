@@ -56,8 +56,10 @@ vertical span over the columns it covers, from its minimum to its maximum.
   and a frame the FPGA averaged keep their pairs in Average. The record keeps the mode it was taken in
   (`Record::point_sampled`): a capture stopped in Normal or Peak detect keeps its pairs when it is drawn again in
   Average. So does a Peak detect capture below the full rate (`Record::peak`, `wave::Taken`): drawn again in STOP after
-  a switch to another mode it keeps its pairs at any number of samples a point, and a capture stopped in Normal gets
-  none in Peak detect. The zone trigger reads the pairs of a point-sampled record (`wave::extremes`).
+  a switch to another mode it keeps its pairs at any number of samples a point, and a capture stopped in Normal with
+  fewer than two samples a point gets none in Peak detect (a denser one has pairs by its density, in any mode). The
+  zone trigger reads the minima and maxima of a point-sampled record with at least two samples a point
+  (`wave::extremes`); below that it reads the points, which are the samples.
 - `Phosphor::draw_ex(.., pairs)`: with `m.dots && pairs` one span per pair. Vectors and plain dots unchanged.
 - Callers pass `rec.pairs`: `drawpipe::draw_frame`, `ui.rs` (main and zoom, running and stopped). `sparse::draw` passes
   false (interpolated points).
