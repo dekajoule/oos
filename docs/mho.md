@@ -158,7 +158,7 @@ edge at the trigger point (below 1 GSa/s about half of them on an MHO98, issue #
 duty, the rising slope at 2 and 10 us/div and the falling one at 10 us/div (about 10 minutes per start): whether the
 frames on the other slope follow the time the signal spends high or low. `--skew` (from mho-dev-75 on) stops ten
 single records at 5 ns/div (4 GSa/s) on the square's rising edge and ten on its falling edge, reads their samples and
-writes for each of the eight sample phases (sample index modulo 8) where it crosses the middle of the step, against
+writes for each of the sixteen sample phases (sample index modulo 16, from mho-dev-77 on; modulo 8 before) where it crosses the middle of the step, against
 the phases' median, and how often the whole stream crosses it near the step (1 when the cores agree): the skew
 between the ADC cores, per start and variant (about 2 minutes per start, default and `align-off`). From mho-dev-76 on it
 also writes every record's samples to `samples.txt` (attach it too), and a record on the other slope's step is

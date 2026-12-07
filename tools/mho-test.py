@@ -14,7 +14,7 @@ levels. With --pokes it runs instead, in the default only unless --variants name
 and a sweep of the trigger level at 1 and 10 us/div. With --duty (generator 1 only) it runs instead generator 1's
 pulse at five duty cycles, the rising slope at 2 and 10 us/div and the falling one at 10 us/div. With --skew it
 stops single records at 4 GSa/s on the square's rising and falling edge, reads their samples (:WAVeform:DATA?) and
-tells for each of the eight sample phases where it crosses the middle of the step: the ADC cores' skew. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
+tells for each of the sixteen sample phases where it crosses the middle of the step: the ADC cores' skew. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
 
@@ -211,7 +211,7 @@ def duty_sweep():
     return out
 
 
-SKEW_PHASES = 8
+SKEW_PHASES = 16
 
 
 def crossings(x, mid, rising):

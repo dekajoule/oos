@@ -1052,6 +1052,16 @@ sample's phase) and another in each start: with the alignment measured (0x1414 0
 and +23 in one start, three about +17 to +20 in the other. Many records triggered on the other slope's step, also at
 this rate. The alignment as measured does not make the cores agree.
 
+**Seen on the unit** (the same MHO98, mho-dev-76's `--skew` with the samples, four starts, 80 records): taken modulo 16
+instead of 8, the sample positions fall into eight pairs (positions 2k and 2k+1), and each pair crosses the step at its
+own place, the same in every record of a start (turned by the record's first sample) and another in each start. In one
+start without the alignment the pairs crossed at about 0, +5, -1, +28, 0, -9, +1 and -9 samples (positions 0-1, 2-3,
+... 14-15, against the median); in the others one to three pairs lay about +27 to +29 samples behind the rest and the
+others within -9 to +5. The data lines' bit calibration of the same starts found every line's window (taps 16 to 25).
+**Assumed:** the pairs are the lanes that carry the samples from the ADCs into the FPGA, and their words are put
+together a few words apart at each start: a word alignment between the lanes that the start does not set as the stock
+system does, not a delay inside a sample. Not yet found which words set it.
+
 The zoom slots
 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
 
