@@ -550,16 +550,24 @@ go, the merge at the merge; the output when the output is owned. Only the batch'
 time or late (a publication state, written once): a batch split across drawers reaches more than one merge before the
 barrier, and the later ones count nothing. At a merge after the target the first stage past its deadline, in dependency
 order (a tie goes to the earlier stage), is kept in the record and counted (`Ledger::late_by`; the merge itself when no
-stage before it was late), with the late merge and its slip; the 1st, 2nd, 4th, 8th, ... late merge is logged with the
-batch's number, admission step, view generation and first late stage. Until the barrier, a merged set carries the record
-of its batch with the earliest target; the other batches of the set get no merge stamp. A late batch's backlog stays in
-the unclaimed records and the reserved work, so the admissions after it are smaller. The record takes 152 bytes on
-64-bit targets, checked at compile time against 176 (identity and steps 40, target 16, five deadlines and five
+stage before it was late), with the late merge and its slip. A stage before the merge that has not completed by then
+counts as past its deadline once that has passed: a drawer hands its part of a batch on before the last share of the
+batch is drawn, so a merge can publish a batch whose drawing nobody has stamped yet, and its later stamp cannot correct
+the first publication. The 1st, 2nd, 4th, 8th, ... late merge is logged with the batch's number, admission step, view
+generation and first late stage. Until the barrier, a merged set carries the record of one of its batches: of those not
+published yet when the set was drawn or folded, the one with the earliest target, so a batch split across merges does
+not hide another's first publication. The other batches of the set get no merge stamp and stay unaccounted until the
+barrier: those with a later target than the one published, and all of them when that one was published by an earlier
+merge after the set chose it (a drawer's set chooses as it draws and folds, not at the merge). A late batch's backlog
+stays in the unclaimed records and the reserved work, so the admissions after it are smaller. The record takes 152
+bytes on 64-bit targets, checked at compile time against 176 (identity and steps 40, target 16, five deadlines and five
 completions 80, delivery 16, the delivery flag and the publication state 1 each, the clock 8, padding). Proof: host
 tests `ui/src/drawpipe/grant_tests.rs` (`late_batch_keeps_target`
 without the barrier's parts: a drawing withheld across two steps keeps the record's identity, target and deadlines,
 the successor is granted 40 of 50 with the 10 not drawn, the late merge is counted once under the drawing; the
-deadlines worked back from the target and the first late stage in dependency order). Not verified on hardware.
+deadlines worked back from the target and the first late stage in dependency order; a batch half drawn and handed on
+while its last share is still drawn is late under the drawing; a batch merged in two parts does not hide the first
+publication of a batch merged with its second part). Not verified on hardware.
 
 Left for 3b-2, in this order, one pull request each:
 
