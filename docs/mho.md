@@ -218,8 +218,11 @@ install still changes the card. What keeps it small:
   boot selection and the `recovery` and `backup` partitions of the card it runs on; the original stays untouched.
 - The first install starts OOS **once** (one-shot): the next power-on starts the stock system again. An OOS that hangs
   is left by switching off.
-- The stock MHO900 update may not take the `.GEL` file: it is not known which file names it accepts. Over ADB the
-  same install runs without it (`oos-update gel-install ... --any-model`, docs/install-usb.md).
+- The stock MHO900 update takes `MHO900_OOS_Install.GEL` from a USB stick (Storage > Upgrade): **seen on the unit**
+  (an MHO954, mho-dev-80, issue #4), where it ran the installer, which wrote `oos-install.log` on the stick. The first
+  install needs an empty `oos-any-model.txt` next to it, as the model cannot be read from vendor.bin yet; without it
+  the installer stops before writing anything and the screen says the update failed. Over ADB the same install runs
+  without the stock update (`oos-update gel-install ... --any-model`, docs/install-usb.md).
 - What to look for: the panel lights up and shows OOS, touch works, Ethernet gets an address, the fan runs, and
   `dmesg` from a shell (SSH) says what did not come up.
 - One setting of the stock system whole, for the first acquisition under OOS: `tools/mho-check.py <scope-ip> --snapshot`
