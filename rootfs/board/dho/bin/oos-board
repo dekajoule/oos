@@ -45,7 +45,7 @@ drivers)
 	exit 0;;
 ui-args) hw && echo "--hw --afe --start-up $2"; exit 0;;
 bring-up)
-	kexec_install && exit 0
+	/bin/oos-kexec-install && exit 0
 	/bin/oos-fpgad cold-boot --execute --power-on --booted --progress "$2" || exit
 	# fork: the xdma interrupts to the little cores with `perf.place = on` (docs/fork/perf-plan.md item 6)
 	[ -x /bin/oos-irq-place ] && /bin/oos-irq-place
