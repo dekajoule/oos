@@ -11,7 +11,8 @@
 # The close begins with /tmp/oos-closing: oos-usb mounts nothing new from then on (oos-ui's power-off has made it and
 # waited for oos-usb's answer already, docs/boot.md "Closing the card"). A close that was not clean (a stick only
 # detached here, or oos-ui's drain gave up: /tmp/oos-data.unclean) is written to /oos/oos-close.report for the next
-# start, and no reopen follows it: /oos stays as it is until the next start.
+# start, and no reopen follows it: /oos stays as it is until the next start. So is a stick oos-usb could only detach
+# (its answer `detached` in /tmp/oos-usb.closed).
 DATA=${OOS_DATA:-/oos}
 USB=${OOS_USB:-/mnt/usb}
 T=${OOS_TMP:-/tmp}
@@ -30,9 +31,13 @@ close)
 		if timeout 1 umount $USB 2>/dev/null || ! mounted $USB; then usb=unmounted; else
 			umount -l $USB 2>/dev/null
 			usb=detached
-			: > "$T/oos-data.unclean"
-			mounted $DATA && echo "stick: not unmounted, detached" >> "$REPORT"
 		fi
+	fi
+	# oos-usb gave up an unmount that did not end and detached the stick itself
+	[ "$(cat "$T/oos-usb.closed" 2>/dev/null)" = detached ] && usb=detached
+	if [ $usb = detached ]; then
+		: > "$T/oos-data.unclean"
+		mounted $DATA && echo "stick: not unmounted, detached" >> "$REPORT"
 	fi
 	timeout 3 sync
 	data=absent
