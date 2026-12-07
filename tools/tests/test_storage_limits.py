@@ -67,6 +67,26 @@ class StorageLimits(unittest.TestCase):
                     self.file.seek(offset)
                     self.assertEqual(self.file.read(512), original)
 
+    def test_full_image_writes_preserve_neighbours(self):
+        for area, key, size_key in [("recovery", "OOS_RECOVERY_LBA", "OOS_IMAGE_SECTORS"),
+                                    ("fallback", "OOS_BACKUP_LBA", "OOS_BOOT_SECTORS")]:
+            with self.subTest(area=area):
+                offset = int(self.board[key]) * 512
+                size = int(self.board[size_key]) * 512
+                # A padded synthetic KRNL image with distinct header and tail sectors.
+                image = (b"KRNL" + b"i" * (size - 516) + b"end").ljust(size, b"\0")
+                before, after = b"b" * 512, b"a" * 512
+                self.file.truncate(offset + size + 512)
+                self.file.seek(offset - 512)
+                self.file.write(before)
+                self.file.seek(offset + size)
+                self.file.write(after)
+                cardio.write_checked(self.card, area, offset, image, self.board)
+                self.file.seek(offset - 512)
+                self.assertEqual(self.file.read(512), before)
+                self.assertEqual(self.file.read(size), image)
+                self.assertEqual(self.file.read(512), after)
+
     def test_image_writes_accept_partial_ranges(self):
         for area, key in [("recovery", "OOS_RECOVERY_LBA"), ("fallback", "OOS_BACKUP_LBA")]:
             with self.subTest(area=area):
