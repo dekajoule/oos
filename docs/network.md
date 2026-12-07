@@ -163,10 +163,23 @@ Every route of the web remote, with what it answers and its mark, is in [http.md
 
 The replies of the remote services hold their memory in one account of oos-ui (`oos_system::replies`,
 [ADR 0107](adr/code/0107-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md)): at most 64 MiB and
-64 KiB per client (a web connection; later an SCPI connection, a VXI-11 link, a HiSLIP session) and about 144 MiB
-for all clients together, apart from the memory of the acquisition ([memory.md](memory.md)). A reply that does not fit
-now is refused as busy (the web remote: 503), one larger than a client may hold at all as too large (409). The web
-remote keeps it from 0.2.4 on; SCPI, VXI-11 and HiSLIP follow.
+64 KiB per client (a web connection, an SCPI connection, a VXI-11 connection with the links it made, a HiSLIP session
+with both its channels) and about 144 MiB for all clients together, apart from the memory of the acquisition
+([memory.md](memory.md)). A reply holds its room at its length, from when it is made until its last byte is written
+or its client is given up. The web remote refuses a reply that does not fit now as busy (503), one larger than a
+client may hold at all as too large (409). SCPI, VXI-11 and HiSLIP wait instead: a program whose answer has no room
+now waits, as behind a `*OPC?`, and goes on once the clients that hold long replies have taken them. Its answers so
+far stay; a short answer (up to 64 KiB, such as `*ESR?`) is kept while it waits, a long one (a waveform, a picture)
+is made again then, from the state at that time, so no long answer is held outside the account
+(`ui/remote/src/room.rs`). What the client sends meanwhile waits behind it; a VXI-11 device_read finds nothing yet
+(error 15). An answer larger than a client may hold ends its program with -363 ([scpi.md](scpi.md#errors-and-compatibility-limits)).
+Every service has it from 0.2.4 on.
+
+Each of these services takes at most 8 connections at once, and 6 of them from one client (an IPv4 address, an IPv6
+/64), so two places stay for the others. The web remote answers one more with 503 ([http.md](http.md)); SCPI and
+VXI-11 close it at once; HiSLIP sends FatalError 4 ("maximum number of clients exceeded") and closes it. VXI-11 keeps at
+most 16 links, 12 of one client: create_link answers more with error 9 ("out of resources"). Each refusal is logged,
+at most one line a second per service.
 
 Web remote, SCPI and VXI-11 are on by default, SSH is off unless the image or the user switches it on, HiSLIP is off
 until it has run on a unit ([ADR 0102](adr/system/0102-hislip-on-the-scope-is-a-switch-of-its-own-off-by-default.md)),

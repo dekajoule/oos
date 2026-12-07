@@ -2,27 +2,32 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The memory the remote transports hold for replies, in one account for the process (ADR 0107): per link and in
-//! all. The web server keeps it now; SCPI on TCP, VXI-11 and HiSLIP take the same account. It is apart from the
+//! all. Every remote transport keeps it: the web server, SCPI on TCP, VXI-11 and HiSLIP. It is apart from the
 //! acquisition's memory (docs/memory.md): records, queues and the RSS guard do not count here, and a reply does not
 //! count there.
 //!
 //! How a transport uses it:
 //!
-//! - One `Link` per client: an HTTP connection, an SCPI connection, a VXI-11 link, a HiSLIP session (`shared().link()`
-//!   when it is accepted or created). Clones of a `Link` share its count (the two channels of a HiSLIP session).
+//! - One `Link` per client: an HTTP connection, an SCPI connection, a VXI-11 connection (the links it makes take
+//!   clones), a HiSLIP session (`shared().link()` when it is accepted or created). Clones of a `Link` share its count
+//!   (the two channels of a HiSLIP session).
 //! - An answer the frame loop makes at once (an SCPI, VXI-11 or HiSLIP reply, a page): `Link::reserve` with its exact
-//!   length (and its framing) once it exists, before it is queued. Never `RESP_MAX` as a bound: two large replies
-//!   held by slow clients would leave no room for any query, not even `*IDN?`.
+//!   length (and its framing) once it exists, before it is queued; an interpreter's answer as each command answers
+//!   (oos-remote's `Room`). Never `RESP_MAX` as a bound: two large replies held by slow clients would leave no room
+//!   for any query, not even `*IDN?`.
 //! - An answer built off the frame loop (a picture encoded on a sender thread): `Link::reserve` with a bound before it
 //!   is handed on (the exact length when it is known, as for a BMP), and `Reservation::resize` to its length once
 //!   built, which gives back the rest; one that came out larger asks for the rest the same way.
 //! - The `Reservation` stays with the reply until its last byte is written, or the client is given up, or the service
 //!   is switched off: dropping it gives the bytes back. A reply in an `Outbox` keeps it beside the outbox; a reply on a
-//!   sender thread takes it there (`net::answer_in_background`).
+//!   sender thread takes it there (`net::answer_in_background`). A part of it that moves on (the data a VXI-11
+//!   device_read takes from its link) is split off with its room (`Reservation::split`), and rooms of one client that
+//!   go out together are joined (`Reservation::absorb`), without asking the budget again.
 //! - `Refused::TooLarge`: more than one link may hold at all. Waiting does not help; the transport answers with its
 //!   error (HTTP 409, SCPI the error the interpreter gives a reply over `RESP_MAX`).
 //! - `Refused::Busy`: it does not fit now, beside what this link or the others hold. A transport that can wait keeps the
-//!   request and asks again on a later pass (delay); one that cannot answers busy (HTTP 503 "busy, try again").
+//!   request and asks again on a later pass (delay: SCPI, VXI-11, HiSLIP); one that cannot answers busy (HTTP 503
+//!   "busy, try again").
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -170,6 +175,23 @@ impl Reservation {
     }
 }
 
+impl Reservation {
+    /// `bytes` of this room (at most what it has) as a room of their own, of the same link: a part of a reply that
+    /// moves on (a VXI-11 device_read takes the start of what its link holds). Nothing is asked of the budget.
+    pub fn split(&mut self, bytes: usize) -> Reservation {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        Reservation { budget: self.budget.clone(), link: self.link.clone(), bytes }
+    }
+
+    /// The room of `other`, a reservation of the same link (or of one of its clones), joined to this one: two parts of
+    /// what one client holds, counted once. Nothing is asked of the budget.
+    pub fn absorb(&mut self, mut other: Reservation) {
+        assert!(Arc::ptr_eq(&self.link, &other.link), "a reservation joins only one of its own link");
+        self.bytes += std::mem::take(&mut other.bytes);
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.budget.give(&self.link, self.bytes);
@@ -229,6 +251,23 @@ mod tests {
         let _r = a.reserve(400).unwrap();
         assert_eq!(again.reserve(400).unwrap_err(), Refused::Busy);
         assert_eq!(again.used(), 400);
+    }
+
+    /// A part split off and joined again moves room between two holders of one link without asking the budget: a
+    /// link at its limit can still hand on part of what it holds, and nothing is counted twice or lost.
+    #[test]
+    fn a_room_splits_and_joins_without_asking_the_budget() {
+        let budget = Budget::new(SMALL);
+        let a = budget.link();
+        let mut whole = a.reserve(600).unwrap();
+        let mut part = whole.split(250);
+        assert_eq!((whole.bytes(), part.bytes(), a.used(), budget.used()), (350, 250, 600, 600));
+        assert_eq!(whole.split(1000).bytes(), 350, "at most what it has; the part dropped gives it back");
+        assert_eq!((whole.bytes(), a.used()), (0, 250));
+        part.absorb(a.clone().reserve(100).unwrap());
+        assert_eq!((part.bytes(), a.used(), budget.used()), (350, 350, 350));
+        drop((whole, part));
+        assert_eq!((a.used(), budget.used()), (0, 0));
     }
 
     /// Reservations from many threads at once never take the account over its limit, and all of it comes back.

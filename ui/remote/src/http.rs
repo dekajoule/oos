@@ -23,6 +23,7 @@
 //! is sent; one that does not fit is 503, one larger than a client may hold at all 409.
 
 use oos_hal::update::hash::unhex;
+use oos_system::net::{client, drain, Refusals};
 use oos_system::replies::{Budget, Link, Refused, Reservation};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -400,7 +401,7 @@ impl<U: Send + 'static> Http<U> {
             idle: std::time::Duration::from_secs(IDLE_S),
             deadline: std::time::Duration::from_secs(DEADLINE_S),
             budget: oos_system::replies::shared().clone(),
-            refusals: Refusals::default(),
+            refusals: Refusals::new("web remote"),
             closing: Vec::new(),
         }
     }
@@ -954,18 +955,6 @@ fn early_answer(status: &str, msg: &str, head_only: bool) -> Vec<u8> {
     format!("{head}{body}").into_bytes()
 }
 
-/// The client a connection counts for in `MAX_PER_PEER`: an IPv4 address (also in IPv6 form) itself, an IPv6 address
-/// by its /64, which a computer's temporary addresses share, so it cannot take more places by taking more addresses.
-/// The IPv4 and IPv6 address of one computer stay two clients: nothing in the addresses ties them together, and
-/// asking the neighbour tables for it is more than this bound is worth; such a computer can hold all 8 places, and
-/// the bound in all still holds.
-fn client(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(v6.to_bits() & !((1u128 << 64) - 1))),
-        v4 => v4,
-    }
-}
-
 /// Whether a new connection is taken, beside `pending` requests being read of which `same_peer` are from its address;
 /// Err: why not, for the log.
 fn admit(pending: usize, same_peer: usize) -> Result<(), &'static str> {
@@ -989,43 +978,4 @@ fn over_budget(why: Refused, refusals: &mut Refusals, peer: IpAddr) -> (&'static
     };
     refusals.log(status, peer, log);
     (status, "text/plain", msg.as_bytes().to_vec())
-}
-
-/// Reads away, without waiting, what a refused client sent and was not read (at most 64 KiB a call, so 16 lingering
-/// connections cost a pass at most 1 MiB of reading); true when the client has closed its side or the connection
-/// failed.
-fn drain(s: &TcpStream) -> bool {
-    let mut buf = [0u8; 16 << 10];
-    let mut left = 64usize << 10;
-    while left > 0 {
-        match oos_system::net::read_now(s, &mut buf) {
-            Ok(0) => return true,
-            Ok(n) => left = left.saturating_sub(n),
-            Err(e) => return !oos_system::net::later(&e),
-        }
-    }
-    false
-}
-
-/// The log lines of the refusals (431, 413, 403 before the body, 503): at most one a second, with the number left
-/// out since, so a flood does not fill the log.
-#[derive(Default)]
-struct Refusals {
-    last: Option<Instant>,
-    quiet: usize,
-}
-
-impl Refusals {
-    fn log(&mut self, status: &str, peer: IpAddr, why: &str) {
-        let now = Instant::now();
-        if self.last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
-            self.quiet += 1;
-            return;
-        }
-        let more =
-            if self.quiet > 0 { format!(" ({} more refused since the last line)", self.quiet) } else { String::new() };
-        let code = status.split(' ').next().unwrap_or(status);
-        eprintln!("oos-ui: web remote: {code} to {peer}: {why}{more}");
-        (self.last, self.quiet) = (Some(now), 0);
-    }
 }

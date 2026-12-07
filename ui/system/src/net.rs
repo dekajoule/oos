@@ -5,7 +5,7 @@
 //! waiting: nothing in the loop may block on the network (#192).
 
 use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 /// A reply that moves no byte for this long gives its client up: it takes no data.
@@ -57,6 +57,92 @@ pub fn accept_from(l: &TcpListener, acl: &crate::netacl::Shared, mut take: impl 
         let _ = s.set_nonblocking(false);
         let _ = s.set_nodelay(true);
         take(s);
+    }
+}
+
+/// Connections one server of SCPI, VXI-11 or HiSLIP holds at once, and of them from one client (`client`), so two
+/// places stay for every other client (the web remote has its own, the same numbers: oos-remote's http.rs). One more is
+/// refused at accept (`admit`): SCPI and VXI-11 close it at once, HiSLIP sends its fatal error first.
+pub const MAX_CONNECTIONS: usize = 8;
+pub const MAX_PER_CLIENT: usize = 6;
+
+/// Whether a server that holds connections of the clients `held` takes one more from `peer` (`client`); Err: why
+/// not, for the log.
+pub fn admit(held: impl IntoIterator<Item = IpAddr>, peer: IpAddr) -> Result<(), &'static str> {
+    let (mut all, mut same) = (0, 0);
+    for c in held {
+        all += 1;
+        same += usize::from(c == peer);
+    }
+    if all >= MAX_CONNECTIONS {
+        Err("8 connections")
+    } else if same >= MAX_PER_CLIENT {
+        Err("6 connections from this client")
+    } else {
+        Ok(())
+    }
+}
+
+/// The client a connection counts for in a limit per client: an IPv4 address (also in IPv6 form) itself, an IPv6
+/// address by its /64, which a computer's temporary addresses share, so it cannot take more places by taking more
+/// addresses. The IPv4 and IPv6 address of one computer stay two clients: nothing in the addresses ties them
+/// together, and asking the neighbour tables for it is more than this bound is worth; such a computer can hold all 8
+/// places, and the bound in all still holds.
+pub fn client(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(v6.to_bits() & !((1u128 << 64) - 1))),
+        v4 => v4,
+    }
+}
+
+/// The client of the connection `s` (`client`); the unspecified address when its peer is not known any more.
+pub fn client_of(s: &TcpStream) -> IpAddr {
+    s.peer_addr().map_or(IpAddr::from([0, 0, 0, 0]), |a| client(a.ip()))
+}
+
+/// Reads away, without waiting, what a refused client sent and was not read (at most 64 KiB a call, so 16 lingering
+/// connections cost a pass at most 1 MiB of reading); true when the client has closed its side or the connection
+/// failed.
+pub fn drain(s: &TcpStream) -> bool {
+    let mut buf = [0u8; 16 << 10];
+    let mut left = 64usize << 10;
+    while left > 0 {
+        match read_now(s, &mut buf) {
+            Ok(0) => return true,
+            Ok(n) => left = left.saturating_sub(n),
+            Err(e) => return !later(&e),
+        }
+    }
+    false
+}
+
+/// The log lines of a service's refusals (the web remote's 431, 413, 403 before the body, 503; a connection SCPI,
+/// VXI-11 or HiSLIP do not take): at most one a second, with the number left out since, so a flood does not fill the
+/// log.
+pub struct Refusals {
+    service: &'static str,
+    last: Option<Instant>,
+    quiet: usize,
+}
+
+impl Refusals {
+    /// The refusals of `service`, as its log lines name it ("web remote", "SCPI").
+    pub fn new(service: &'static str) -> Refusals {
+        Refusals { service, last: None, quiet: 0 }
+    }
+
+    /// `status` (its first word goes into the line: "503", "closed") to `peer`, and why.
+    pub fn log(&mut self, status: &str, peer: IpAddr, why: &str) {
+        let now = Instant::now();
+        if self.last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            self.quiet += 1;
+            return;
+        }
+        let more =
+            if self.quiet > 0 { format!(" ({} more refused since the last line)", self.quiet) } else { String::new() };
+        let code = status.split(' ').next().unwrap_or(status);
+        eprintln!("oos-ui: {}: {code} to {peer}: {why}{more}", self.service);
+        (self.last, self.quiet) = (Some(now), 0);
     }
 }
 
@@ -518,6 +604,20 @@ mod tests {
         assert!(gone_at.duration_since(moved) < SEND_STALL + SEND_STALL / 4, "not given up a step after the stall");
         let mut empty = Outbox::default();
         assert_eq!(empty.flush(&s), Sent::Done);
+    }
+
+    /// Break it catches: a server of SCPI, VXI-11 or HiSLIP that takes a ninth connection, or a seventh from one
+    /// client, which leaves no place for any other.
+    #[test]
+    fn connections_are_bounded_in_all_and_per_client() {
+        let (a, b) = (IpAddr::from([192, 0, 2, 1]), IpAddr::from([192, 0, 2, 2]));
+        assert!(admit([], a).is_ok());
+        assert!(admit([a; MAX_PER_CLIENT - 1], a).is_ok());
+        assert_eq!(admit([a; MAX_PER_CLIENT], a), Err("6 connections from this client"));
+        assert!(admit([a; MAX_PER_CLIENT], b).is_ok(), "another client still has its places");
+        let full = [a, a, a, a, a, a, b, b];
+        assert_eq!(admit(full, IpAddr::from([192, 0, 2, 3])), Err("8 connections"));
+        const { assert!(MAX_PER_CLIENT < MAX_CONNECTIONS, "room stays for another client") };
     }
 
     /// The 503 has the headers of every other answer of the web server: its type, its length, `no-store`.
