@@ -53,6 +53,17 @@ fn every_row_is_complete() {
     }
 }
 
+/// The rows that change what is measured start the statistics over, pinned by key: `every_row_is_complete` asks a
+/// row that keeps them for a reason, but would not see a reason on one of these. The channel scale and offset, the
+/// time base and the trigger level are not rows; ui/setting_items.rs tests them through the menu.
+#[test]
+fn the_rows_of_what_is_measured_start_the_statistics_over() {
+    for key in ["acq", "avg_count", "ch<n>.bw", "ch<n>.invert", "slope", "holdoff", "trig_coup"] {
+        let s = find(key).unwrap_or_else(|| panic!("{}: no such row", key));
+        assert_eq!(s.resets, Resets::Statistics, "{}: keeps the statistics", key);
+    }
+}
+
 /// A real number reads back what its row writes, with the precision of its field: an f64 field keeps a value an
 /// f32 cannot hold and reads `inf` as the setup lines do; an f32 field refuses it.
 #[test]
