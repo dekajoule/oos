@@ -10,7 +10,9 @@
 //! acknowledged. What is here is the header, the initial exchange that lets a client send that payload, and the
 //! reply that carries the SCPI response back.
 
-use std::net::{TcpListener, TcpStream};
+use oos_system::replies::{Budget, Reservation};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 
 pub const PORT: u16 = 4880;
 const HEADER: usize = 16;
@@ -19,7 +21,6 @@ const MAX_PAYLOAD: usize = 4 << 20;
 /// Smallest reply payload of one message, whatever AsyncMaximumMessageSize asks: a smaller one only multiplies the
 /// messages (one byte each made a message per byte of the reply).
 const MIN_PAYLOAD: usize = 4 << 10;
-const MAX_CONNS: usize = 8;
 /// Protocol 1.0. 2.0 (secure connection) is not spoken, so the negotiated version stays 1.0.
 const VERSION: u16 = 0x0100;
 
@@ -48,6 +49,8 @@ const ASYNC_LOCK_INFO_RESPONSE: u8 = 25;
 
 const FATAL_BAD_HEADER: u8 = 1;
 const FATAL_BAD_INIT: u8 = 3;
+/// "Server refused connection due to maximum number of clients exceeded" (IVI-6.1): to a connection over the limits.
+const FATAL_MAX_CLIENTS: u8 = 4;
 const ERR_TYPE: u8 = 1;
 const ERR_LARGE: u8 = 4;
 
@@ -127,6 +130,8 @@ struct Out {
     /// The SCPI response, sent after `msgs` as DATA messages and a DATA_END (`Reply::messages`).
     reply: Option<Reply>,
     close: bool,
+    /// the room of `reply` in the reply budget, exactly its messages (`Room`)
+    room: Option<Reservation>,
 }
 
 /// A response and how it is split: each message is made as it is sent, so a long reply is not held twice.
@@ -149,16 +154,16 @@ impl Reply {
 
 /// One message back.
 fn answer(m: Vec<u8>) -> Out {
-    Out { msgs: vec![m], reply: None, close: false }
+    Out { msgs: vec![m], reply: None, close: false, room: None }
 }
 
 /// Nothing back.
 fn quiet() -> Out {
-    Out { msgs: Vec::new(), reply: None, close: false }
+    Out { msgs: Vec::new(), reply: None, close: false, room: None }
 }
 
 fn fatal(code: u8) -> Out {
-    Out { msgs: vec![encode(FATAL_ERROR, code, 0, b"")], reply: None, close: true }
+    Out { msgs: vec![encode(FATAL_ERROR, code, 0, b"")], reply: None, close: true, room: None }
 }
 
 fn error(code: u8) -> Out {
@@ -180,11 +185,20 @@ fn alloc_id(live: &[Live], next: &mut u16) -> u16 {
     }
 }
 
+/// The framing of an answer to a session whose messages carry `max_payload` (`Reply::messages`): a newline, a header
+/// per message.
+fn framing(max_payload: usize) -> crate::Framing {
+    crate::Framing { end: 1, head: HEADER, piece: max_payload.max(MIN_PAYLOAD) }
+}
+
+/// One message of a client. `budget`: the session's account in the reply budget, on which a program's answer holds
+/// its room, and how long it waits for it (`Room`; None: without the budget, as in tests of the protocol alone).
 fn on_program_message<P: crate::Program>(
     peer: &mut Peer<P>,
     live: &mut Vec<Live>,
     next: &mut u16,
     msg: &Message,
+    budget: Option<(&oos_system::replies::Link, std::time::Duration)>,
     exec: &mut dyn FnMut(&mut P) -> Option<Vec<u8>>,
 ) -> Out {
     match msg.typ {
@@ -221,6 +235,10 @@ fn on_program_message<P: crate::Program>(
             }
             let payload = std::mem::take(&mut peer.pending);
             let mut program = P::new(&String::from_utf8_lossy(&payload));
+            let max = live.iter().find(|l| l.id == peer.session).map(|l| l.max_payload).unwrap_or(MAX_PAYLOAD);
+            if let Some((link, patience)) = budget {
+                *program.room() = Some(crate::Room::new(link.clone(), framing(max), patience));
+            }
             let Some(mut resp) = exec(&mut program) else {
                 peer.program = Some(program);
                 return quiet();
@@ -229,9 +247,8 @@ fn on_program_message<P: crate::Program>(
                 return quiet();
             }
             resp.push(b'\n');
-            let max = live.iter().find(|l| l.id == peer.session).map(|l| l.max_payload).unwrap_or(MAX_PAYLOAD);
             let reply = Reply { msgid: peer.msgid, payload: resp, max_payload: max };
-            Out { msgs: Vec::new(), reply: Some(reply), close: false }
+            Out { msgs: Vec::new(), reply: Some(reply), close: false, room: program.take_room() }
         }
         ASYNC_MAXIMUM_MESSAGE_SIZE if peer.role != Role::New => {
             let n = msg.data.get(..8).map_or(0, be);
@@ -278,7 +295,7 @@ fn on_message(
     msg: &Message,
     exec: &mut dyn FnMut(&str) -> Vec<u8>,
 ) -> Out {
-    on_program_message(peer, live, next, msg, &mut |program| Some(program.immediate(exec)))
+    on_program_message(peer, live, next, msg, None, &mut |program| Some(program.immediate(exec)))
 }
 
 #[cfg(test)]
@@ -309,7 +326,7 @@ impl<P: crate::Program> SyncSession<P> {
     /// The messages the server sends for a DATA_END with message id `id` and `text`, in order.
     pub fn data_end(&mut self, id: u32, text: &str, exec: &mut dyn FnMut(&mut P) -> Option<Vec<u8>>) -> Vec<Message> {
         let msg = Message { typ: DATA_END, control: 0, param: id, data: text.as_bytes().to_vec() };
-        let out = on_program_message(&mut self.peer, &mut self.live, &mut self.next, &msg, exec);
+        let out = on_program_message(&mut self.peer, &mut self.live, &mut self.next, &msg, None, exec);
         let sent = out.msgs.into_iter().chain(out.reply.iter().flat_map(Reply::messages));
         sent.map(|mut m| take_message(&mut m).expect("a message").expect("a whole one")).collect()
     }
@@ -331,12 +348,28 @@ struct Conn<P> {
     out: oos_system::net::Outbox,
     /// the connection ends once its messages are out (the client closed its side, or a fatal error was sent)
     closing: bool,
+    /// the client (`net::client`), for `net::MAX_PER_CLIENT`
+    client: IpAddr,
+    /// the account of its session in the reply budget: the synchronous channel's, which the asynchronous one takes
+    /// when it joins the session; and the room of the answer that waits in `out` (a control message, at most 24 bytes
+    /// and one at a time, needs none: a message that clears a session is never kept from running by the budget)
+    link: oos_system::replies::Link,
+    held: Vec<Reservation>,
 }
 
 impl<P> Conn<P> {
-    /// Writes what the socket takes now of the replies not yet written.
+    /// Writes what the socket takes now of the replies not yet written; the room of what is out is given back.
     fn flush(&mut self) -> oos_system::net::Sent {
-        self.out.flush(&self.s)
+        let sent = self.out.flush(&self.s);
+        if self.out.is_empty() {
+            self.held.clear();
+        }
+        sent
+    }
+
+    /// `room` beside what waits in `out`.
+    fn hold(&mut self, room: Option<Reservation>) {
+        self.held.extend(room);
     }
 }
 
@@ -350,6 +383,10 @@ pub struct Server<P> {
     pub acl: oos_system::netacl::Shared,
     /// the changes of `acl` looked at (`netacl::Shared::changed`)
     acl_seen: u64,
+    /// the reply budget of the remote services (`oos_system::replies::shared`; a test gives its own)
+    budget: Arc<Budget>,
+    /// when a client that does not take its replies is given up (`net::Limits`); a test sets them far out
+    send_limits: oos_system::net::Limits,
 }
 
 impl<P: crate::Program> Server<P> {
@@ -361,7 +398,16 @@ impl<P: crate::Program> Server<P> {
 
     pub fn closed() -> Self {
         let acl = oos_system::netacl::Shared::default();
-        Server { l: None, conns: Vec::new(), live: Vec::new(), next: 1, acl, acl_seen: 0 }
+        Server {
+            l: None,
+            conns: Vec::new(),
+            live: Vec::new(),
+            next: 1,
+            acl,
+            acl_seen: 0,
+            budget: oos_system::replies::shared().clone(),
+            send_limits: Default::default(),
+        }
     }
 
     /// System > Network > Remote services > HiSLIP: the port open (`Some`), or closed with its connections and their
@@ -406,21 +452,62 @@ impl<P: crate::Program> Server<P> {
         out.extend(self.conns.iter().filter(|c| !c.closing).map(|c| c.s.as_raw_fd()));
     }
 
-    pub fn poll_async(&mut self, exec: &mut dyn FnMut(&mut P) -> Option<Vec<u8>>) {
+    /// Takes the connections waiting at the listener, as far as the limits in all and per client let it (`net::admit`).
+    fn accept(&mut self) {
         if let Some(l) = &self.l {
-            let conns = &mut self.conns;
+            let (conns, budget, limits) = (&mut self.conns, &self.budget, self.send_limits);
+            // one over the limits in all and per client (`net::admit`) is told so with a fatal error and closed
             oos_system::net::accept_from(l, &self.acl, |s| {
-                if conns.len() < MAX_CONNS {
-                    conns.push(Conn {
-                        s,
-                        buf: Vec::new(),
-                        peer: Peer { role: Role::New, session: 0, pending: Vec::new(), msgid: 0, program: None },
-                        out: Default::default(),
-                        closing: false,
-                    });
+                let client = oos_system::net::client_of(&s);
+                if let Err(why) = oos_system::net::admit(conns.iter().map(|c| c.client), client) {
+                    oos_system::net::log_refusal_of("HiSLIP", "FatalError 4", Some(client), why);
+                    return refuse(&s);
                 }
+                conns.push(Conn {
+                    s,
+                    buf: Vec::new(),
+                    peer: Peer { role: Role::New, session: 0, pending: Vec::new(), msgid: 0, program: None },
+                    out: oos_system::net::Outbox::with(limits),
+                    closing: false,
+                    client,
+                    link: budget.link(),
+                    held: Vec::new(),
+                });
             });
+            // the count of refusals the log left out, once they have been quiet for a second
+            oos_system::net::flush_refusals();
         }
+    }
+
+    /// The program of connection `i` that waits (for an operation, or for the room of its answer) is run as far as it
+    /// gets now; its answer goes out. True when the connection is gone.
+    fn resume(&mut self, i: usize, exec: &mut dyn FnMut(&mut P) -> Option<Vec<u8>>) -> bool {
+        let Some(mut program) = self.conns[i].peer.program.take() else { return false };
+        let Some(mut response) = exec(&mut program) else {
+            self.conns[i].peer.program = Some(program);
+            return false;
+        };
+        if !program.has_reply() {
+            return false;
+        }
+        response.push(b'\n');
+        let peer = &self.conns[i].peer;
+        // split as its room was counted when the program was taken
+        let max = match program.room() {
+            Some(room) => room.framing().piece,
+            None => self.live.iter().find(|live| live.id == peer.session).map_or(MAX_PAYLOAD, |live| live.max_payload),
+        };
+        let reply = Reply { msgid: peer.msgid, payload: response, max_payload: max };
+        let c = &mut self.conns[i];
+        for message in reply.messages() {
+            c.out.push(&message);
+        }
+        c.hold(program.take_room());
+        c.flush() == oos_system::net::Sent::Gone
+    }
+
+    pub fn poll_async(&mut self, exec: &mut dyn FnMut(&mut P) -> Option<Vec<u8>>) {
+        self.accept();
         // net.allow changed on the screen: a connection the list now leaves out is closed with its session
         let recheck = self.acl.changed(&mut self.acl_seen);
         let mut i = 0;
@@ -435,38 +522,22 @@ impl<P: crate::Program> Server<P> {
                 left_out,
                 MAX_PAYLOAD + HEADER,
             );
+            if c.out.is_empty() {
+                c.held.clear();
+            }
             let (eof, mut closed) = (end.eof, end.closed);
             let clearing =
                 self.conns[i].buf.get(2).is_some_and(|typ| matches!(*typ, DEVICE_CLEAR_COMPLETE | ASYNC_DEVICE_CLEAR));
             // the messages of a connection are taken once the replies before them are out, also those a client sent
             // before it closed its side; a program that waits (`*OPC?`) is not resumed after the end of the input
             let mut stop = false;
+            // nor one that waits for the room of its answer: it is dropped with the room of its answers so far
             if eof {
                 self.conns[i].peer.program = None;
             }
             let ready = !closed && self.conns[i].out.is_empty();
             if ready && !clearing {
-                if let Some(mut program) = self.conns[i].peer.program.take() {
-                    if let Some(mut response) = exec(&mut program) {
-                        if program.has_reply() {
-                            response.push(b'\n');
-                            let peer = &self.conns[i].peer;
-                            let max = self
-                                .live
-                                .iter()
-                                .find(|live| live.id == peer.session)
-                                .map(|live| live.max_payload)
-                                .unwrap_or(MAX_PAYLOAD);
-                            let reply = Reply { msgid: peer.msgid, payload: response, max_payload: max };
-                            for message in reply.messages() {
-                                self.conns[i].out.push(&message);
-                            }
-                            closed = self.conns[i].flush() == oos_system::net::Sent::Gone;
-                        }
-                    } else {
-                        self.conns[i].peer.program = Some(program);
-                    }
-                }
+                closed = self.resume(i, exec);
             }
             while ready && !closed && !stop && self.conns[i].out.is_empty() {
                 if self.conns[i].peer.program.is_some()
@@ -487,7 +558,19 @@ impl<P: crate::Program> Server<P> {
                     }
                 };
                 let clear = matches!(msg.typ, DEVICE_CLEAR_COMPLETE | ASYNC_DEVICE_CLEAR);
-                let out = on_program_message(&mut self.conns[i].peer, &mut self.live, &mut self.next, &msg, exec);
+                let was = self.conns[i].peer.role;
+                let link = self.conns[i].link.clone();
+                let c = &mut self.conns[i];
+                let budget = Some((&link, self.send_limits.stall));
+                let out = on_program_message(&mut c.peer, &mut self.live, &mut self.next, &msg, budget, exec);
+                // the asynchronous channel joins its session: both count on the synchronous channel's account
+                if was == Role::New && self.conns[i].peer.role == Role::Async {
+                    let id = self.conns[i].peer.session;
+                    let sync = self.conns.iter().find(|c| c.peer.role == Role::Sync && c.peer.session == id);
+                    if let Some(link) = sync.map(|c| c.link.clone()) {
+                        self.conns[i].link = link;
+                    }
+                }
                 if clear {
                     let id = self.conns[i].peer.session;
                     for c in &mut self.conns {
@@ -498,9 +581,12 @@ impl<P: crate::Program> Server<P> {
                         }
                     }
                 }
+                // the answer holds its own room; the control messages need none
+                let c = &mut self.conns[i];
+                c.hold(out.room);
                 let replies = out.reply.iter().flat_map(Reply::messages);
                 for m in out.msgs.into_iter().chain(replies) {
-                    self.conns[i].out.push(&m);
+                    c.out.push(&m);
                 }
                 closed |= self.conns[i].flush() == oos_system::net::Sent::Gone;
                 stop |= out.close;
@@ -534,6 +620,18 @@ impl<P: crate::Program> Server<P> {
         }
     }
 }
+
+/// A connection over the limits (`net::admit`): what it sent is read away, the fatal error "maximum number of clients
+/// exceeded" goes out in one write that does not wait (16 bytes, which an empty send buffer takes), and it is closed.
+fn refuse(s: &TcpStream) {
+    oos_system::net::drain(s);
+    let _ = oos_system::net::write_now(s, &encode(FATAL_ERROR, FATAL_MAX_CLIENTS, 0, b""));
+    let _ = s.shutdown(std::net::Shutdown::Write);
+}
+
+// the reply budget and the limits of the connections, apart from the tests of the protocol below
+#[cfg(test)]
+mod budget_tests;
 
 #[cfg(test)]
 mod tests {
