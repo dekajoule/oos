@@ -383,26 +383,49 @@ mod tests {
         }
     }
 
-    /// A change of a row starts over what the row says (`Setting::resets`), in the menu as over SCPI: the statistics
-    /// of the measurements stay for a row that keeps them and start over for the others.
+    /// A change of a row starts over what the row says (`Setting::resets`), in the menu as over SCPI: `Statistics`
+    /// the picture, an armed Single and the statistics of the measurements, `Picture` the first two, `Nothing` none
+    /// of them.
     #[test]
-    fn a_row_resets_the_statistics_alike_in_the_menu_and_over_scpi() {
+    fn a_row_resets_alike_in_the_menu_and_over_scpi() {
         use crate::settings::testkit::{changed, GROUPS};
+        use crate::settings::Resets;
         use crate::ui::testkit::{q, scpi_session};
-        let counted = |ui: &mut Ui| ui.results.rows = vec![MStat { n: 7, ..MStat::default() }];
+        // a running Single that has seen its trigger, a drawn picture and counted statistics
+        let armed = |ui: &mut Ui| {
+            (ui.m.trig_mode, ui.m.run) = (TrigMode::Single, RunState::Run);
+            ui.single_armed = true;
+            ui.dirty_map = false;
+            ui.results.rows = vec![MStat { n: 7, ..MStat::default() }];
+        };
+        // what started over: the picture, the Single (while it is still a running Single), the statistics
+        let started_over = |ui: &Ui| {
+            let single = ui.m.trig_mode == TrigMode::Single && ui.m.run == RunState::Run;
+            (ui.dirty_map, single.then_some(!ui.single_armed), ui.results.rows.is_empty())
+        };
+        // a row whose menu action draws the plot anew by itself: the dock of the strip resizes the plot, and
+        // `relayout` makes new phosphor maps for the new size (the Single and the statistics stay)
+        const REDRAWS_ITSELF: [&str; 1] = ["strip_dock"];
+        let expected = |s: &Setting, ui: &Ui, menu: bool| {
+            let single = ui.m.trig_mode == TrigMode::Single && ui.m.run == RunState::Run;
+            match s.resets {
+                Resets::Statistics => (true, single.then_some(true), true),
+                Resets::Picture { .. } => (true, single.then_some(true), false),
+                Resets::Nothing { .. } => (menu && REDRAWS_ITSELF.contains(&s.key), single.then_some(false), false),
+            }
+        };
         for (slices, root, _, _) in GROUPS {
             for s in slices.iter().flat_map(|g| g.iter()) {
-                let keeps = s.resets != crate::settings::Resets::Statistics;
                 let mut ui = crate::ui::testkit::demo_ui();
-                counted(&mut ui);
+                armed(&mut ui);
                 assert!(ui.setting_adjust(item_of(s), 1), "{}", s.key);
-                assert_eq!(!ui.results.rows.is_empty(), keeps, "{}: the menu row", s.key);
+                assert_eq!(started_over(&ui), expected(s, &ui, true), "{}: the menu row", s.key);
                 let crate::settings::Scpi::Cmd(c) = s.scpi else { continue };
                 let (mut sc, mut ui, cv) = scpi_session();
-                counted(&mut ui);
+                armed(&mut ui);
                 let cmd = format!("{}:{} {}", root.replace("<n>", "1"), c, s.query(&changed(s, 0), 0));
                 assert_eq!(q(&mut sc, &mut ui, &cv, &cmd), "", "{}", cmd);
-                assert_eq!(!ui.results.rows.is_empty(), keeps, "{}: {}", s.key, cmd);
+                assert_eq!(started_over(&ui), expected(s, &ui, false), "{}: {}", s.key, cmd);
             }
         }
     }

@@ -38,7 +38,7 @@ there are no lists of exceptions beside the table.
 
 - A new setting states its scope with its row (CONTRIBUTING, "A new setting"). It does not build without one;
   `ui/model/src/settings/tests.rs::every_row_is_complete` fails on a row that keeps the statistics without a reason,
-  and `ui/src/ui/setting_items.rs::a_row_resets_the_statistics_alike_in_the_menu_and_over_scpi` on a menu row and a
+  and `ui/src/ui/setting_items.rs::a_row_resets_alike_in_the_menu_and_over_scpi` on a menu row and a
   command that start over different things.
 - The tables of what is measured (acquisition, channel, trigger, time base, math, LA, DVM and counter, mask) default
   to `Statistics`; display, histogram and the measure view rows to `picture`; bus, Bode, spectrum, eye and power to
@@ -46,8 +46,9 @@ there are no lists of exceptions beside the table.
 - The settings that are not rows yet (V/div, time/div, sources and the like) still call `settings_changed` and clear
   the statistics; they get a scope when they become rows. Their SCPI paths in `model_cmd` mark every change as
   `Statistics`, which the agreement test holds true for the rows routed there.
-- A view switch is no row: it keeps the statistics when the view shows the same measurements, because the statistics
-  rows are by position of the measurements shown.
+- A view switch is no row: it keeps the statistics when the view shows the same measurements over the same stretch of
+  the record, because the statistics rows are by position of the measurements shown, and a view's zoom window is what
+  they read while the gate is the screen (`measurement_bounds`).
 - Resets of other results (spectrum averaging, the eye pool) stay with the item that does them, beside the scope.
 - Worth a second look when a row needs a scope between these three (a setting that changes the statistics of some
   measurements only).

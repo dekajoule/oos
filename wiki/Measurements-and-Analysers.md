@@ -120,7 +120,8 @@ A change of how the screen shows it keeps them: the settings of the **Display** 
 grid brightness and frame, colour grade, dots, bottom bar, text size, HDMI, the histogram) and of its **Windows** page
 (density, lower pane), **Labels on trace** and **Dock** in the Measure settings, the bus on the plot, the settings of
 the Bode, spectrum, eye and power pages (which start their own results again), and a switch to another view that shows
-the same measurements (a view of other measurements begins them again). Over SCPI the same settings do the same. Each
+the same measurements over the same window (a view of other measurements, or of another zoom window while they read
+the screen, begins them again). Over SCPI the same settings do the same. Each
 setting says this once, in its row of `ui/model/src/settings/`.
 
 Minimum, maximum and count stand in the **Results** pane, a table with one row per measurement:

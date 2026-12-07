@@ -68,7 +68,7 @@ change goes. Whatever you add brings its texts along (AGENTS.md, "Keeping the te
 - **The check:** a row without `resets` does not build; `ui/model/src/settings/tests.rs::every_row_is_complete` fails
   on a row without its command or the reason, its docs text, its query, or the reason it keeps the statistics;
   `ui/src/ui/setting_items.rs::every_row_has_its_item_and_a_step_changes_it` on a row that is in no menu,
-  `ui/src/ui/setting_items.rs::a_row_resets_the_statistics_alike_in_the_menu_and_over_scpi` on a menu row or command
+  `ui/src/ui/setting_items.rs::a_row_resets_alike_in_the_menu_and_over_scpi` on a menu row or command
   that starts over something else than its row says;
   `ui/src/store/settings_snapshot/setup_probes.rs::every_key_the_setup_writes_or_reads_is_probed` on a key without
   probes.

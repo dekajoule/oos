@@ -407,7 +407,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 | `:DISPlay:GRADing:TIME[?]` | `MIN`, `0.1`, `0.5`, `1`, `5`, `10`, `INFinite` |
 | `:DISPlay:WBRightness[?]`, `:GBRightness[?]`, `:RULers[?]`, `:COLor[?]` | waveform/grid brightness, rulers, colour grading; like `:DISPlay:TYPE` and `:GRADing:TIME` they keep the measurement statistics |
 | `:DISPlay:GRID[?]` | `FULL`, `HALF` (Light) or `NONE`. Changing the grid preserves accumulated measurement statistics and an armed Single capture. |
-| `:DISPlay:VIEW[?] <n>`, `:VIEW:COUNt[?] 1..4`, `:VIEW:MONitor[?] 0..4` | OOS: the views of Display > Views, and the one an HDMI monitor shows; a view of the same measurements keeps their statistics |
+| `:DISPlay:VIEW[?] <n>`, `:VIEW:COUNt[?] 1..4`, `:VIEW:MONitor[?] 0..4` | OOS: the views of Display > Views, and the one an HDMI monitor shows; a view of the same measurements over the same window keeps their statistics |
 | `:MASK:ENABle[?]`, `:SOURce[?]`, `:X[?]`, `:Y[?]`, `:CREate`, `:RESet`, `:OPERate[?]`, `:FAILed?`, `:PASSed?`, `:TOTal?` | mask test |
 | `:HISTogram:ENABle[?]`, `:TYPE[?]`, `:SOURce[?]`, `:STATistics:RESult?` | histogram of what is shown |
 

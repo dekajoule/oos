@@ -663,7 +663,8 @@ A command that sets something starts the statistics over when it changes what is
 base, the trigger, the acquisition, math, the DVM and the counter, the mask test and the LA. A row of the settings
 tables in this file says itself what its change starts over (`Setting::resets`, `ui/model/src/settings.rs`), the same
 for its command as for its menu row: the `:DISPlay` rows, `:HISTogram:TYPE`, `:MEASure:INDicator` and the `:BODE` rows
-keep the statistics. `:DISPlay:VIEW <n>` keeps them when view n shows the same measurements as the view before.
+keep the statistics. `:DISPlay:VIEW <n>` keeps them when view n shows the same measurements as the view before, over
+the same window (the zoom, while the measurements read the screen).
 
 Statistics count accepted observations. A stopped reference can have a valid current value with count0 after reset. Worker completion, polling and panning do not by themselves add observations. The existing SCREEN/NONE gate and per-row settings still determine each result; OPC does not wait for background analysis.
 

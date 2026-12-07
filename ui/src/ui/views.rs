@@ -22,6 +22,15 @@ const SWIPE: i32 = 70;
 /// Width of a number in the top bar's view buttons.
 const NUM_W: i32 = 28;
 
+/// What the statistics of the measurements are of: the measurements, and the stretch of the record they read.
+#[derive(PartialEq)]
+struct MeasuredAs {
+    meas: Vec<(Meas, WaveId)>,
+    meas2: Vec<(usize, WaveId, WaveId)>,
+    /// the shown window as `measurement_bounds` takes it (s/div and delay); none with the gate on the full record
+    window: Option<(u32, u32)>,
+}
+
 /// A view not set up yet: the plot alone.
 pub(super) fn plot_alone() -> String {
     snapshot_of(&Model::default(), false, false)
@@ -48,9 +57,10 @@ impl Ui {
     }
 
     /// Shows a kept view (empty: the plot alone, as after a reset). The picture starts over; the statistics stay
-    /// unless the view measures other measurements, whose rows they are.
+    /// unless the view measures other measurements, whose rows they are, or measures them over another stretch of
+    /// the record (the zoom, `measurement_bounds`, while the gate is the screen).
     fn view_apply(&mut self, slot: &str) {
-        let measured = (self.m.meas.clone(), self.m.meas2.clone());
+        let measured = self.measured_as();
         let clean;
         let slot = if slot.trim().is_empty() {
             clean = snapshot_of(&Model::default(), false, false);
@@ -73,11 +83,21 @@ impl Ui {
         if self.m.zscale > self.m.tscale {
             self.m.zscale = self.m.tscale;
         }
-        self.settings_changed_by(if measured.0 == self.m.meas && measured.1 == self.m.meas2 {
+        self.settings_changed_by(if measured == self.measured_as() {
             crate::settings::Resets::picture("a view shows the same measurements in another arrangement")
         } else {
             crate::settings::Resets::Statistics
         });
+    }
+
+    /// What the statistics are of.
+    fn measured_as(&self) -> MeasuredAs {
+        let (scale, delay) = self.view();
+        MeasuredAs {
+            meas: self.m.meas.clone(),
+            meas2: self.m.meas2.clone(),
+            window: (!self.m.meas_full_record).then(|| (scale.to_bits(), delay.to_bits())),
+        }
     }
 
     /// Shows view `j` (0-based); the one shown so far keeps its state.
@@ -272,6 +292,37 @@ mod tests {
         assert!(n >= 2);
         u.view_go(0);
         assert_eq!(u.results.rows.first().map_or(0, |r| r.n), n, "the same measurements in another view");
+    }
+
+    /// A view of the same measurements over another zoom window measures another stretch of the record while the
+    /// gate is the screen: the statistics start over. With the gate on the full record the stretch is the same, and
+    /// they stay.
+    #[test]
+    fn a_view_of_the_same_measurements_over_another_window_starts_the_statistics_over() {
+        let mut u = ui();
+        u.views_set(2);
+        let meas = vec![(Meas::Vpp, WaveId::Ch(0))];
+        u.m.meas = meas.clone();
+        u.m.meas_full_record = false;
+        let count = |u: &mut Ui| {
+            for _ in 0..4 {
+                u.step(0.05);
+            }
+            u.results.rows.first().map_or(0, |r| r.n)
+        };
+        u.view_go(1);
+        // the same measurements, measured in a zoom window of a tenth of the screen
+        u.m.meas = meas;
+        u.m.zoom = true;
+        u.m.zscale = u.m.tscale.saturating_sub(3);
+        assert!(count(&mut u) >= 2);
+        u.view_go(0);
+        assert!(u.results.rows.iter().all(|r| r.n == 0), "the statistics of the zoom window stayed");
+        u.set_measurement_full_record(true);
+        let n = count(&mut u);
+        assert!(n >= 2);
+        u.view_go(1);
+        assert_eq!(u.results.rows.first().map_or(0, |r| r.n), n, "the full record is the same in either view");
     }
 
     #[test]
