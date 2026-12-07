@@ -46,17 +46,19 @@ VARIANTS = {
     "no-adc-sync": {"mho-no-adc-sync": ""},
 }
 VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v} | {"mho-poke"})
-# set-up words to try at the rates where frames come on the wrong slope (`--pokes`): name, lines of /oos/mho-poke
+# set-up words to try at the rates where frames come on the wrong slope (`--pokes`): name, lines of /oos/mho-poke.
+# mho-dev-72 tried 0x1004 bits 14, 2 and 12 (12 puts a test pattern in place of the samples), 0x1574, 0x1128, 0x10dc,
+# 0x205c and 0x208c without a change (issue #491); these are the bits that read back otherwise than under the stock
+# system after the start.
 POKES = [
     ("none", ""),
-    ("1004^4000", "0x1004 ^ 0x4000"),
-    ("1004^4", "0x1004 ^ 0x4"),
-    ("1004|1000", "0x1004 | 0x1000"),
-    ("1574=10", "0x1574 = 0x10"),
-    ("1128=c0010006", "0x1128 = 0xc0010006"),
-    ("10dc=1", "0x10dc = 1"),
-    ("205c=1000", "0x205c = 0x1000"),
-    ("208c=0", "0x208c = 0"),
+    ("1004|a00", "0x1004 | 0xa00"),
+    ("1008|200", "0x1008 | 0x200"),
+    ("1010|200", "0x1010 | 0x200"),
+    ("100x|200", "0x1004 | 0xa00\n0x1008 | 0x200\n0x1010 | 0x200"),
+    ("226c|2", "0x226c | 2"),
+    ("1174=40000000", "0x1174 = 0x40000000"),
+    ("1328=18", "0x1328 = 0x18"),
 ]
 EDGE = re.compile(
     r"edge against the trigger point, last 50 frames: (\d+) found .*?samples of (\S+) s\), (\d+) without "
@@ -239,7 +241,7 @@ def judge(row, tdiv, amp):
     if row["frames"] == 0:
         bad.append(f"no frames ({row['status']})")
     if row["wrong"]:
-        bad.append(f"{row['wrong']} wrong slope")
+        bad.append(f"{row['wrong']} wrong slope (not shown)")
     if row["dropped"] > row["frames"] // 10:
         bad.append(f"{row['dropped']} dropped")
     if row["base"] is not None and row["min"] is not None and row["base"] - row["min"] > 0.3 * amp:

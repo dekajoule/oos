@@ -934,7 +934,10 @@ fn publish(out: &HwShared, mut f: Frame, seq: u64) {
 /// (a software trigger on the board's frames; a frame without such an edge keeps the record's trigger point). A frame
 /// whose nearest edge lies farther than `FAR` from the trigger point is dropped: on an MHO98 (mho-dev-40, issue #4)
 /// such frames came at 50 to 200 us/div with the edge half a period of the 1 kHz signal away, so moved onto it the
-/// screen showed their first 0.5 ms empty. Returns whether to show the frame.
+/// screen showed their first 0.5 ms empty. A frame without the slope's edge but with the other slope's edge at the
+/// trigger point is dropped too: below 1 GSa/s about half the frames came so, at every level between the signal's
+/// base and top with both edges in reach (an MHO98, mho-dev-71 and mho-dev-72, issue #491), and none of the set-up
+/// words tried changed it. Returns whether to show the frame.
 #[derive(Default)]
 struct EdgeLog {
     offsets: Vec<i64>,
@@ -977,7 +980,10 @@ impl EdgeLog {
             None => {
                 self.missing += 1;
                 let o = edge_near(&f.ch[ch], f.pre, t.level as f32, h, flip);
-                self.other += o.is_some_and(|i| i.abs_diff(f.pre) <= 4) as u32;
+                if o.is_some_and(|i| i.abs_diff(f.pre) <= 4) {
+                    self.other += 1;
+                    show = false;
+                }
             }
         }
         self.at = (f.ch[ch].len(), f.pre);
@@ -1251,5 +1257,27 @@ mod tests {
         assert_eq!(edge_near(&v, 250, 0.15, 0.03, tpu::Slope::Falling), Some(300));
         assert_eq!(edge_near(&v, 280, 0.15, 0.03, tpu::Slope::Either), Some(300));
         assert_eq!(edge_near(&[0.3; 50], 25, 0.15, 0.03, tpu::Slope::Rising), None);
+    }
+
+    // Break it catches: a frame the board triggered on the other slope's edge shown as if it were the set one (below
+    // 1 GSa/s on an MHO98, issue #491), or a frame without any edge at the trigger point (the auto trigger's) dropped.
+    #[test]
+    fn a_frame_with_the_other_slopes_edge_at_the_trigger_point_is_dropped() {
+        let t = super::super::Trig { ch: 1, level: 0.0, slope: tpu::Slope::Rising };
+        let at = |v: Vec<f32>| Frame {
+            dt: 1e-8,
+            pre: 500,
+            ch: std::array::from_fn(|c| if c == 0 { v.clone() } else { vec![] }),
+            ..Frame::default()
+        };
+        let mut log = EdgeLog::default();
+        let mut rising = at((0..1000).map(|i| if i < 501 { -0.5 } else { 0.5 }).collect());
+        assert!(log.align(&mut rising, 0, t, 1.0, 0));
+        assert_eq!(rising.pre, 501);
+        let mut falling = at((0..1000).map(|i| if i < 501 { 0.5 } else { -0.5 }).collect());
+        assert!(!log.align(&mut falling, 0, t, 1.0, 1));
+        let mut flat = at(vec![0.5; 1000]);
+        assert!(log.align(&mut flat, 0, t, 1.0, 2));
+        assert_eq!((log.missing, log.other), (2, 1));
     }
 }

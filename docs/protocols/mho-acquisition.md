@@ -1004,6 +1004,19 @@ plan and after each trigger setting (`ui/src/board/mho/poke.rs`, the SPU's and t
 `tools/mho-test.py --pokes` tries a list of them and the trigger level in tenths of the square, at 1, 2 and
 10 us/div, in one start.
 
+**Seen on the unit** (the same MHO98, mho-dev-72, `tools/mho-test.py --pokes`, two starts): none of 0x1004 bit 14
+or bit 2 flipped, 0x1574 = 0x10, 0x1128 = 0xc0010006, 0x10dc = 1 (reads 0), 0x205c = 0x1000 or 0x208c = 0 changed the
+split at 2 and 10 us/div (about half the frames on the other slope); 1 us/div stayed right with each. 0x1004 bit 12
+puts a test pattern in place of the samples (codes 0x0000 to 0xffff, a period of 256 ns at every rate), on which the
+trigger was right at every rate. The level in tenths of the square: at 1 us/div the rising slope fired on its edge from
+three tenths up, at two tenths mostly away from any edge and at one tenth never (the trigger's hysteresis, 0.3
+division here, reaches below the square's base); at 10 us/div from three to seven tenths half the frames came on the
+falling edge, at eight and nine tenths half on the rising one and half from the auto trigger, never on the falling
+edge. **Assumed:** at these rates each acquisition's comparator works with one of the two slopes, about half of them
+the other one. From mho-dev-73 on the screen drops a frame without the set slope's edge but with the other one at
+the trigger point (`EdgeLog` in `ui/src/board/mho/hw.rs`), so the screen shows the set slope at half the frame rate;
+the log still counts these frames.
+
 The zoom slots
 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
 

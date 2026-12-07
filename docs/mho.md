@@ -152,7 +152,8 @@ the scope in the default: no variant file, the generator off.
 From mho-dev-72 on, `--pokes` runs one start of the default instead and tries set-up words at 1, 2 and 10 us/div
 (`POKES` in the tool, written over each plan through the file `/oos/mho-poke`), then the trigger level in tenths of
 the square at 1 and 10 us/div (about 25 minutes). The summary counts the frames with the right edge at the trigger
-point, with the other one and with none.
+point, with the other one and with none. From mho-dev-73 on the screen does not show a frame with the other slope's
+edge at the trigger point (below 1 GSa/s about half of them on an MHO98, issue #491); the summary still counts them.
 
 ## Working on the MHO900
 
