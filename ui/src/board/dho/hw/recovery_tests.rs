@@ -567,16 +567,13 @@ fn a_failed_display_read_of_a_segment_is_no_lost_capture() {
     assert_eq!(counts(c, &l)[4], 0);
 }
 
-/// Workers that grant two frames a batch and give no buffer back: the loop runs out of them (`Cause::NoBuffer`).
+/// Workers that give no buffer back: the loop runs out of them (`Cause::NoBuffer`).
 /// What they take ends unclaimed, as a pipe's batch that nobody draws.
 struct Hoard(&'static crate::board::pipe::Counters);
 
 impl crate::board::pipe::Workers for Hoard {
     fn accepting(&self) -> bool {
         true
-    }
-    fn grant(&self, cap: u32) -> u32 {
-        cap.min(2)
     }
     fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
         None

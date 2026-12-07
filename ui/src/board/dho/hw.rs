@@ -43,7 +43,7 @@ mod units;
 #[cfg(any(target_os = "linux", test))]
 use self::afg::AfgRun;
 #[cfg(any(target_os = "linux", test))]
-use self::batch::BatchRun;
+use self::batch::{BatchRun, Fresh};
 #[cfg(any(target_os = "linux", test))]
 use self::config::{ConfigRun, Request};
 #[cfg(test)]
@@ -490,7 +490,7 @@ impl<P: port::Port> Loop<P> {
             self.step_segments(&s, &p, stamp);
             return;
         }
-        self.batch_pass((&s, &p), &req, (hold, final_req), stamp);
+        self.batch_pass((&s, &p), &req, (hold, final_req), (stamp, last_read));
     }
 
     fn step_segments(&mut self, s: &Settings, p: &hz::Params, stamp: u64) {
@@ -698,11 +698,13 @@ impl<P: port::Port> Loop<P> {
     /// A pass of normal acquisitions with the settings `s` configured as `p` (`sp`), as `req` asked for them, with
     /// `hold` and the final-frame request of STOP read at the top of the pass: in STOP nothing is armed; else, when
     /// SINGLE wants more, the average cleared when asked, one batch armed (or armed ahead), waited for and read.
-    fn batch_pass(&mut self, sp: (&Settings, &hz::Params), req: &Request, stop: (bool, u64), stamp: u64) {
+    /// `last_read`: the batch the previous pass read (`BatchRun::fresh`), still the one a STOP reads again when this
+    /// pass arms and reads nothing because the workers did not fund it.
+    fn batch_pass(&mut self, sp: (&Settings, &hz::Params), req: &Request, stop: (bool, u64), at: (u64, Option<Fresh>)) {
         use oos_hal::dho::boot::Clock;
         use oos_hal::dho::seq;
         let status = |s: String| report(&self.out, s);
-        let ((s, p), (hold, final_req), avg_clear) = (sp, stop, req.avg_clear);
+        let ((s, p), (hold, final_req), avg_clear, (stamp, last_read)) = (sp, stop, req.avg_clear, at);
         // STOP, after the hold above: no arming until RUN or SINGLE (the UI's final-frame request is answered there)
         if hold {
             lock(&self.out).final_ack = final_req;
@@ -741,38 +743,42 @@ impl<P: port::Port> Loop<P> {
             tr.reset();
             (*seen, *logged) = (avg_clear, 0);
         }
-        // the deposit workers' grant (ADR 0081): a long batch arms no more frames than they draw in about one
-        // picture; a batch armed ahead with these settings keeps the count it was armed with
+        // the deposit workers' admission (ADR 0088 decision 2, ADR 0081): a long batch arms no more frames than they
+        // draw in a screen step less what they have yet to claim; a batch armed ahead with these settings keeps the
+        // count and the admission it was armed with
         let pipe = crate::board::pipe::workers();
-        let admit = plan::admit(&mut b, self.config.avg.is_some());
-        if let Some((a, _)) =
-            self.armed.as_ref().filter(|(a, st)| *st == stamp && Settings { frames: a.frames, ..b.clone() } == *a)
-        {
-            b.frames = a.frames;
-        }
+        let admitting = plan::admitting(&b, self.config.avg.is_some());
+        let kept =
+            self.armed.as_ref().filter(|(a, st)| *st == stamp && Settings { frames: a.frames, ..b.clone() } == *a);
         // one batch: arm, let the ring fill for up to 25 ms after the first frame (none when a record is that long,
         // `plan::fill_wait_ms`), one play, one read
         // armed ahead with these settings and since the last SINGLE press: only the wait is left
-        let ahead = self.armed.as_ref().is_some_and(|(a, st)| *a == b && *st == stamp);
+        let ahead = kept.map(|(a, _)| a.frames);
+        if let Some(frames) = ahead {
+            b.frames = frames;
+        }
+        let ahead = ahead.is_some();
         if !ahead {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
         }
         if self.armed.unconfirmed {
             return;
         }
-        self.armed.track(b.clone(), stamp);
         // new settings, a view read in STOP, or the STOP itself (`hold`): a wait for a trigger ends at once. The
         // UI waits for the thread to hold before it takes the record of the STOP as its last (#24); in Normal
         // without a trigger that wait was the whole `STOP_FINAL_WAIT`
         let asked = &req.asked;
         let (grace, held) = (plan::hold_grace_looks(&b, p), std::cell::Cell::new(0u32));
         let (changed, workers_changed) = cut_waits(self.out.clone(), asked, stamp, grace, &held);
-        // the workers still hold the buffers the next batch needs (one to read into, one to swap in): wait for them
-        // and draw with them instead of reading a batch that would be dropped
-        if let Some(x) = admit {
-            let free = || x.lent() + 2 <= decode::POOL;
-            plan::wait_for_workers(&mut self.clock, free, || x.help(&mut self.batch.helper), workers_changed);
+        // the read waits until the workers fund it: a fresh arm before it is armed, one armed ahead before its read
+        if let Some(x) = admitting {
+            let (clock, helper) = (&mut self.clock, &mut self.batch.helper);
+            if !plan::fund(clock, helper, &mut self.armed, (x, &mut b, ahead), &workers_changed) {
+                self.batch.fresh = last_read;
+                return;
+            }
         }
+        self.armed.track(b.clone(), stamp);
         // while the FPGA's ring fills this thread draws frames of the last batch (drawpipe.rs), one per look at
         // the frame count, so the read waits at most one frame longer
         let idle = || pipe.is_some_and(|x| x.help(&mut self.batch.helper));
@@ -808,7 +814,7 @@ impl<P: port::Port> Loop<P> {
                 self.batch.clocks.payload().add(count as u64, self.batch.dma.data().len() as u64);
                 // the intake from here: what this thread drew for the workers, handed on above, is not part of it
                 let mut intake = crate::stages::Mark::now();
-                self.armed.consumed();
+                self.batch.reserved = self.armed.consumed();
                 let held = batch::Held {
                     armed: &mut self.armed,
                     avg: &mut self.config.avg,
@@ -816,6 +822,8 @@ impl<P: port::Port> Loop<P> {
                     guard: &mut self.guard,
                 };
                 self.batch.take::<P>(io!(self, stamp), &mut self.lines, (&b, p, count, batch_ms), &next, held);
+                // read and not fed: the admission goes back unused
+                std::mem::take(&mut self.batch.reserved).unused();
                 intake.lap_in(crate::stages::Stage::Intake, self.batch.clocks);
                 self.dma.read_ok();
             }

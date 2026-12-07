@@ -16,9 +16,10 @@
 //! The picture is the one of `draw_frame` on every frame, one by one: the workers run it on the frames of a batch but
 //! the newest, which takes the UI's path. A batch whose workers are still busy, frames of older settings and maps of
 //! an older mapping are dropped and counted (`board::pipe::Counters`). So that the first of these stays rare, the
-//! workers measure what a frame costs them and grant the acquisition thread as many frames as they draw in about one
-//! picture (`grant`); it arms no more and waits while they still hold the buffers it needs (`lent`, ADR 0081). The
-//! buffers are charged in the one ledger (`ledger`, ADR 0098) while the workers read them and until the board takes
+//! workers measure what a frame costs them and admit a batch before the acquisition thread arms it (`admit`, ADR
+//! 0088): as many frames as they draw in one screen step less those they have yet to claim, funded by the charge its
+//! buffer takes when it is lent; the thread arms no more, and waits while they decline (ADR 0081). The buffers are
+//! charged in the one ledger (`ledger`, ADR 0098) while the workers read them and until the board takes
 //! them back, and a START waits until it proves none is still with a reader (`teardown`). The same ledger charges the
 //! drawers' sets until the screen merges or leaves them, the Average's runs until it takes them (`Mail`), and the
 //! records the board keeps for the screen (`Workers::retain`), each within its own bound. Where
@@ -222,9 +223,6 @@ const RETAINED: usize = 2 * crate::board::QUEUE_MAX + 2;
 #[cfg(test)]
 const TEST_POOL: usize = 64;
 
-/// The time a grant is for (`Pipe::grant`): about one picture at 30 screens a second.
-const GRANT_PERIOD_NS: u64 = 33_000_000;
-
 /// What a frame costs a worker under the current mapping: a moving average over its batches of the time from taking
 /// a batch to handing its maps on, per frame it drew (folds included), in nanoseconds; 0 while none is measured.
 #[derive(Default)]
@@ -241,12 +239,9 @@ impl Cost {
         self.gen = gen;
     }
 
-    /// Frames `workers` draw in `GRANT_PERIOD_NS` under view `gen`: from 1 to `cap`, `cap` while nothing is measured.
-    fn grant(&self, gen: u64, workers: usize, cap: u32) -> u32 {
-        if gen != self.gen || self.ns == 0 {
-            return cap;
-        }
-        (GRANT_PERIOD_NS * workers.max(1) as u64 / self.ns).clamp(1, cap.max(1) as u64) as u32
+    /// What a frame costs under view `gen` (ns), None while nothing of it is measured (`ledger::ceiling`).
+    fn per_frame(&self, gen: u64) -> Option<u64> {
+        (gen == self.gen && self.ns > 0).then_some(self.ns)
     }
 }
 
@@ -564,7 +559,7 @@ pub struct Pipe {
     open: Mutex<std::collections::VecDeque<std::sync::Weak<Batch>>>,
     /// batches fed and not done (drawn and handed on, or dropped)
     live: Arc<AtomicUsize>,
-    /// what a frame costs the workers (`grant`)
+    /// what a frame costs the workers (`admit`)
     cost: Arc<Mutex<Cost>>,
     /// the read-out buffers back for the next read, in the ledger that charges them while they are fed and not back
     /// yet (`Owner::Samples`) and while they wait here (`Owner::Transport`), bounded by the board's pool
@@ -674,11 +669,24 @@ impl Pipe {
         .map(|v| v.gen)
     }
 
-    /// Frames the workers draw in about one picture at what a frame cost them under the current mapping, from 1 to
-    /// `cap`; `cap` before a batch of this mapping is measured.
-    pub fn grant(&self, cap: u32) -> u32 {
+    /// The admission of a batch planned with `cap` frames, the board's legal minimum `floor`, before the board arms
+    /// it (`Workers::admit`): the ledger's ceiling (`ledger::ceiling`) for the workers, one screen step
+    /// (`pacing::period_ns`), what a frame cost them under the current mapping and the frames they have not claimed
+    /// yet, funded by a `Samples` charge among the board's `pool`. A batch armed `ahead` is funded before its read and
+    /// subtracts no unclaimed frames: the readers' places bound its backlog instead (`Workers::admit`: when its read
+    /// is funded, at most `pool - 2` other batches are with the readers, each at most one grant). None (the decision
+    /// published) when declined. Cost: two locks and a few loads, nothing per frame.
+    pub fn admit(&self, cap: u32, floor: u32, pool: usize, ahead: bool) -> Option<(u32, ledger::Reservation)> {
+        self.declare_pool(pool);
         let gen = lock(&self.view).gen;
-        lock(&self.cost).grant(gen, self.workers.len(), cap)
+        let cost = lock(&self.cost).per_frame(gen);
+        let unclaimed = if ahead { 0 } else { self.counters.unclaimed.load(Ordering::Acquire) };
+        let workers = self.workers.len();
+        let granted = ledger::ceiling(cap, floor, workers, crate::pacing::period_ns(), cost, unclaimed);
+        let ledger = self.pool.ledger();
+        let r = granted.and_then(|n| if ahead { Some(ledger.pending(n)) } else { ledger.reserve(n) });
+        ledger.decide(cap, r.as_ref().map_or(0, ledger::Reservation::granted));
+        r.map(|r| (r.granted(), r))
     }
 
     /// Read-out buffers fed and not given back yet: charged to their readers in the ledger.
@@ -738,23 +746,38 @@ impl Pipe {
         self.feed_batch(raw, (fb, first, frames, stamp, 0), None, decode, codes).expect("the tests' pool has room")
     }
 
-    /// `feed_codes` with the number of frame 0 (`seq0`, `Frame::seq`): the order of the Average's runs, and the
-    /// batch's newest record with the view generation that admitted it (`Batch::newest`). None when the
-    /// readers already hold as many buffers as the board's pool allows (`declare_pool`): the frames are left out for
-    /// want of a buffer, and the buffer goes straight back to the pool.
+    /// `feed_reserved` without a reservation (tests).
+    #[cfg(test)]
     fn feed_batch(
+        &self,
+        raw: Box<dyn RawBatch>,
+        batch: (usize, usize, usize, u64, u64),
+        newest: Option<(usize, u64)>,
+        decode: DecodeInto,
+        codes: Option<CodesInto>,
+    ) -> Option<Arc<Batch>> {
+        self.feed_reserved(raw, batch, newest, decode, codes, None)
+    }
+
+    /// `feed_codes` with the number of frame 0 (`seq0`, `Frame::seq`): the order of the Average's runs, the batch's
+    /// newest record with the view generation that admitted it (`Batch::newest`), and the batch's reservation (`admit`),
+    /// whose charge its buffer takes. None when, without one, the readers already hold as many buffers as the board's
+    /// pool allows (`declare_pool`): the frames are left out for want of a buffer, and the buffer goes straight back to
+    /// the pool.
+    fn feed_reserved(
         &self,
         raw: Box<dyn RawBatch>,
         (fb, first, frames, stamp, seq0): (usize, usize, usize, u64, u64),
         newest: Option<(usize, u64)>,
         decode: DecodeInto,
         codes: Option<CodesInto>,
+        reserved: Option<ledger::Reservation>,
     ) -> Option<Arc<Batch>> {
         let frames = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
         let next = AtomicUsize::new(first.min(frames));
         let c = self.counters;
-        // charged to the readers before they can read it
-        let lease = match self.pool.lend(raw) {
+        // charged to the readers before they can read it: the charge reserved before the arm, else one now
+        let lease = match self.pool.lend_reserved(raw, reserved) {
             Ok(lease) => lease,
             Err(raw) => {
                 c.exclude_intake(Cause::NoBuffer, (frames - first.min(frames)) as u64);
@@ -1323,8 +1346,11 @@ impl crate::board::pipe::Workers for Pipe {
     fn admits_newest(&self, f: &Frame) -> Option<u64> {
         Pipe::admits_newest(self, f)
     }
-    fn grant(&self, cap: u32) -> u32 {
-        Pipe::grant(self, cap)
+    fn admit(&self, cap: u32, floor: u32, pool: usize, ahead: bool) -> Option<(u32, crate::board::pipe::Reservation)> {
+        Pipe::admit(self, cap, floor, pool, ahead).map(|(n, r)| (n, crate::board::pipe::Reservation::new(Box::new(r))))
+    }
+    fn blocked(&self) {
+        self.pool.ledger().block();
     }
     fn lent(&self) -> usize {
         Pipe::lent(self)
@@ -1344,7 +1370,9 @@ impl crate::board::pipe::Workers for Pipe {
     }
     fn feed(&self, b: crate::board::pipe::Feed) {
         self.declare_pool(b.pool);
-        self.feed_batch(b.raw, (b.fb, b.first, b.frames, b.stamp, b.seq0), b.newest, b.decode, b.codes);
+        let reserved = b.reservation.into_any().and_then(|r| r.downcast::<ledger::Reservation>().ok()).map(|r| *r);
+        let batch = (b.fb, b.first, b.frames, b.stamp, b.seq0);
+        self.feed_reserved(b.raw, batch, b.newest, b.decode, b.codes, reserved);
     }
     fn help(&self, h: &mut crate::board::pipe::Helper) -> bool {
         own_helper(h).is_some_and(|h| Pipe::help(self, h))
@@ -1381,3 +1409,6 @@ pub mod average;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod grant_tests;
