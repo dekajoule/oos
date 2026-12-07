@@ -465,7 +465,7 @@ mod tests {
             ui.m.math = MathOp::Lin;
             ui.m.math_a = 0;
             ui.m.math_lin = (1.0, 0.0);
-            assert_eq!(ui.math_record(0).unwrap().unwrap().v.as_slice(), expected.ch[0].as_slice());
+            assert_eq!(&ui.math_record(0).unwrap().unwrap().v[..], expected.ch[0].as_slice());
             let display = ui.captured_view((ui.m.time_per_div(), ui.m.delay)).unwrap();
             assert!(
                 display.ch[0].iter().zip(&original_display).all(|(a, b)| a.to_bits() == b.to_bits()),

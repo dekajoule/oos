@@ -82,6 +82,32 @@ fn bytes(b: u64) -> String {
     si_short(b as f64, "B")
 }
 
+/// The boot card's bus timing and the device tree's maximum (docs/boot.md): amber when the card runs slower than high
+/// speed. Without a timing the line says why: the card off, removed, a log line the device tree contradicts, the log
+/// still being read; `-` when there is nothing to read.
+fn card_rows(r: &oos_hal::bootcard::Report) -> [Row; 2] {
+    use oos_hal::bootcard::Source;
+    let now = match (r.timing, r.source, r.clock) {
+        (Some(t), Source::Ios, Some(hz)) => format!("{} {}", t.name(), si_trimmed(hz as f64, "Hz", 5)),
+        (Some(t), Source::Log, _) => format!("{} (kernel log)", t.name()),
+        (Some(t), ..) => t.name().to_string(),
+        (None, Source::Ios, _) => "unknown (ios)".to_string(),
+        (None, Source::Off, _) => "card off (ios)".to_string(),
+        (None, Source::Removed, _) => "removed (kernel log)".to_string(),
+        (None, Source::Conflict, _) => "log above max".to_string(),
+        (None, Source::Pending, Some(_)) => "identifying card".to_string(),
+        (None, Source::Pending, None) => "reading log".to_string(),
+        (None, Source::Log | Source::None, _) => "-".to_string(),
+    };
+    let colour = match (r.timing, r.source) {
+        (Some(_), _) if r.below_hs() => AMBER,
+        (Some(_), _) => TEXT,
+        (None, Source::Conflict) => AMBER,
+        (None, _) => DIM,
+    };
+    [kvc("Card bus", now, colour), kvc("Card bus max", r.max.map_or("-", |t| t.name()), TEXT)]
+}
+
 /// Colour of a temperature against a warning and a limit.
 fn temp_col(t: f32, warn: f32, limit: f32) -> Rgb {
     if t >= limit {
@@ -157,6 +183,7 @@ impl Ui {
             Some((v, _)) => kvc("FPGA", format!("{:#010x} (unexpected)", v), RED),
             None => kv("FPGA", "-"),
         });
+        a.extend(card_rows(&crate::bootcard::report()));
         a.push(kv("Uptime", uptime().unwrap_or("-".into())));
         a.push(if self.net.addr.is_empty() {
             kvc("Network", "not connected", DIM)
@@ -258,9 +285,10 @@ impl Ui {
         cv.text_in(&f.s, top, 2, "updated every second \u{b7} tap to close", DIM);
         let gap = 18;
         // line heights from the fonts (19, 20 and 17 px at the normal text size)
-        let (kv_h, head_h, note_h) = (f.m.size + 5, f.mb.size + 6, f.s.size + 5);
+        let (head_h, note_h) = (f.mb.size + 6, f.s.size + 5);
         for (i, col) in cols.iter().enumerate() {
             let (cw, kw) = self.sysinfo_room(col);
+            let kv_h = self.sysinfo_kv_h(col);
             let x = r.x + 16 + i as i32 * (cw + gap);
             let mut y = r.y + 44;
             cv.set_clip(Rect::new(x, r.y, cw, r.h - 4));
@@ -284,19 +312,7 @@ impl Ui {
                         y += kv_h;
                     }
                     Row::Note(t, c) => {
-                        // word wrap to the column width
-                        let mut line = String::new();
-                        for w in t.split(' ') {
-                            let cand = if line.is_empty() { w.to_string() } else { format!("{} {}", line, w) };
-                            if f.s.width(&cand) > cw && !line.is_empty() {
-                                cv.text_in(&f.s, Rect::new(x, y, cw, note_h), 0, &line, *c);
-                                y += note_h;
-                                line = w.to_string();
-                            } else {
-                                line = cand;
-                            }
-                        }
-                        if !line.is_empty() {
+                        for line in note_lines(&f.s, t, cw) {
                             cv.text_in(&f.s, Rect::new(x, y, cw, note_h), 0, &line, *c);
                             y += note_h;
                         }
@@ -306,6 +322,51 @@ impl Ui {
             cv.no_clip();
         }
     }
+
+    /// A column of System info as `draw_sysinfo` lays it out: its key-value rows, the height of its other rows
+    /// (headings, wrapped notes), and the room below its top before the page's clip.
+    fn sysinfo_extent(&self, col: &[Row]) -> (i32, i32, i32) {
+        let f = self.fonts();
+        let (cw, _) = self.sysinfo_room(col);
+        let (kvs, other) = col.iter().fold((0, 0), |(kvs, other), row| match row {
+            Row::Head(_) => (kvs, other + f.mb.size + 6 + 12),
+            Row::Kv(..) => (kvs + 1, other),
+            Row::Note(t, _) => (kvs, other + (f.s.size + 5) * note_lines(&f.s, t, cw).len() as i32),
+        });
+        // the rows start 44 px below the frame's top; the clip ends 4 px above its bottom
+        (kvs, other, self.scr.rect().inset(10).h - 4 - 44)
+    }
+
+    /// The line height of a column's key-value rows: the text size's own, closed up as far as the normal size's when
+    /// the column would otherwise reach below the page's clip and lose its last rows (on a unit at Larger the
+    /// temperatures column, with its two thermal zones, the FPGA's voltage, the load and the clocks).
+    fn sysinfo_kv_h(&self, col: &[Row]) -> i32 {
+        let own = self.fonts().m.size + 5;
+        let least = crate::font::Fonts::get(0).m.size + 5;
+        let (kvs, other, room) = self.sysinfo_extent(col);
+        if kvs == 0 || other + kvs * own <= room {
+            return own;
+        }
+        ((room - other) / kvs).clamp(least.min(own), own)
+    }
+}
+
+/// A note's lines, wrapped at words to a column `cw` wide.
+fn note_lines(font: &crate::font::Font, t: &str, cw: i32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for w in t.split(' ') {
+        let cand = if line.is_empty() { w.to_string() } else { format!("{} {}", line, w) };
+        if font.width(&cand) > cw && !line.is_empty() {
+            lines.push(std::mem::replace(&mut line, w.to_string()));
+        } else {
+            line = cand;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 /// Column 2 of System info: temperatures with their limits, and the load.
@@ -513,6 +574,142 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_card_rows_say_timing_clock_and_max() {
+        use oos_hal::bootcard::{Report, Source, Timing};
+        let val = |rows: &[Row; 2], i: usize| match &rows[i] {
+            Row::Kv(_, v, c) => (v.clone(), *c),
+            _ => unreachable!(),
+        };
+        let ios = Report {
+            timing: Some(Timing::Sdr104),
+            clock: Some(148_500_000),
+            max: Some(Timing::Sdr104),
+            source: Source::Ios,
+        };
+        assert_eq!(val(&card_rows(&ios), 0), ("SDR104 148.5 MHz".to_string(), TEXT));
+        // HS below a UHS-I maximum is the timing meant, no fallback; DS is one
+        let log = Report { timing: Some(Timing::Hs), clock: None, source: Source::Log, ..ios };
+        assert_eq!(val(&card_rows(&log), 0), ("HS (kernel log)".to_string(), TEXT));
+        let ds = Report { timing: Some(Timing::Ds), ..log };
+        assert_eq!(val(&card_rows(&ds), 0), ("DS (kernel log)".to_string(), AMBER));
+        let rows = card_rows(&Report::UNKNOWN);
+        assert_eq!((val(&rows, 0), val(&rows, 1).0), (("-".to_string(), DIM), "-".to_string()));
+        // no timing: each reason its own text
+        let why = |source| val(&card_rows(&Report { source, max: Some(Timing::Hs), ..Report::UNKNOWN }), 0);
+        assert_eq!(why(Source::Off), ("card off (ios)".to_string(), DIM));
+        assert_eq!(why(Source::Removed), ("removed (kernel log)".to_string(), DIM));
+        assert_eq!(why(Source::Conflict), ("log above max".to_string(), AMBER));
+        assert_eq!(why(Source::Pending), ("reading log".to_string(), DIM));
+        assert_eq!(why(Source::Ios), ("unknown (ios)".to_string(), DIM));
+        // the card being identified (400 kHz): no timing, not amber
+        let identifying = Report { clock: Some(400_000), source: Source::Pending, ..ios };
+        let identifying = Report { timing: None, ..identifying };
+        assert_eq!(val(&card_rows(&identifying), 0), ("identifying card".to_string(), DIM));
+    }
+
+    /// The columns as a unit shows them at their longest: with the rows a computer lacks or has otherwise (the
+    /// unit's two thermal zones, the FPGA's temperature and voltage, the load and the clocks, the image's unit
+    /// defaults, the pipeline's frame counts, an ADC clock waiting for a power cycle) and the longest card text. Not
+    /// the notes of experimental limits and warnings, which have no bound.
+    fn unit_columns(ui: &Ui) -> [Vec<Row>; 3] {
+        let [mut a, _, mut d] = ui.sysinfo_rows();
+        let mut b = sysinfo_temps(Some((0, Some((60.0, 1.0)))));
+        let fpga = b.iter().position(|r| matches!(r, Row::Kv(k, ..) if k == "FPGA die")).unwrap();
+        b.splice(1..fpga, [kv("SoC (CPU)", "45.0 \u{b0}C"), kv("SoC (GPU)", "44.4 \u{b0}C")]);
+        let ensure = |col: &mut Vec<Row>, after: &str, rows: Vec<Row>| {
+            let has = |k: &str| col.iter().any(|r| matches!(r, Row::Kv(x, ..) | Row::Head(x) if x == k));
+            if rows.iter().all(|r| matches!(r, Row::Kv(k, ..) if !has(k))) {
+                let at = col.iter().position(|r| matches!(r, Row::Kv(k, ..) | Row::Head(k) if k == after)).unwrap();
+                col.splice(at + 1..at + 1, rows);
+            }
+        };
+        ensure(&mut a, "Identified", vec![kv("Unit defaults", "la, gen")]);
+        ensure(&mut b, "Load", vec![kv("CPU load", "1.23  1.05  0.98"), kv("CPU clock", "A53 1.42 GHz  A72 1.8 GHz")]);
+        ensure(
+            &mut d,
+            "Waveforms",
+            vec![kv("Frames used", "1.23 M of 1.25 M (12.3 k dropped)"), kv("Frames in statistics", "1.2 M of 1.23 M")],
+        );
+        ensure(&mut d, "ADC clock", vec![kvc("after power off and on", "1.5 GHz", AMBER)]);
+        [a, b, d]
+    }
+
+    /// Every column of System info, as a unit shows it at its longest, ends above the page's clip at every text
+    /// size; the normal size keeps its own line height.
+    // Break it catches: rows added to a column (the card's two) that push its last rows below the page at Larger,
+    // the line height closed up at the normal size
+    #[test]
+    fn every_column_fits_the_page() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        for size in crate::model::TEXT_SIZES {
+            ui.m.text_size = size;
+            for (i, col) in unit_columns(&ui).iter().enumerate() {
+                let (kvs, other, room) = ui.sysinfo_extent(col);
+                let kv_h = ui.sysinfo_kv_h(col);
+                assert!(
+                    other + kvs * kv_h <= room,
+                    "{size:?}, column {}: {} px, room {room}",
+                    i + 1,
+                    other + kvs * kv_h
+                );
+                assert!(
+                    kv_h >= crate::font::Fonts::get(0).m.size + 5,
+                    "{size:?}, column {}: lines of {kv_h} px",
+                    i + 1
+                );
+                if size == TextSize::Normal {
+                    assert_eq!(kv_h, ui.fonts().m.size + 5, "column {}", i + 1);
+                }
+            }
+        }
+    }
+
+    /// Every text the card rows can show fits its cell at every text size, with the font the page picks.
+    #[test]
+    fn every_card_text_fits_its_cell() {
+        use oos_hal::bootcard::{Report, Source, Timing};
+        let mut ui = crate::ui::testkit::demo_ui();
+        let [col, ..] = unit_columns(&ui);
+        let reports = [
+            Report {
+                timing: Some(Timing::Sdr104),
+                clock: Some(148_500_000),
+                max: Some(Timing::Sdr104),
+                source: Source::Ios,
+            },
+            Report { timing: Some(Timing::Sdr104), max: Some(Timing::Sdr104), source: Source::Log, ..Report::UNKNOWN },
+            Report { clock: Some(400_000), source: Source::Pending, ..Report::UNKNOWN },
+            Report { source: Source::Removed, ..Report::UNKNOWN },
+            Report { source: Source::Conflict, ..Report::UNKNOWN },
+            Report { source: Source::Pending, ..Report::UNKNOWN },
+            Report { source: Source::Off, ..Report::UNKNOWN },
+            Report { source: Source::Ios, ..Report::UNKNOWN },
+        ];
+        for size in crate::model::TEXT_SIZES {
+            ui.m.text_size = size;
+            let f = ui.fonts();
+            let (cw, kw) = ui.sysinfo_room(&col);
+            for r in &reports {
+                for row in card_rows(r) {
+                    let Row::Kv(k, v, _) = row else { unreachable!() };
+                    let font = if size == TextSize::Normal {
+                        &f.m
+                    } else {
+                        super::super::fit_font(&[&f.m, &f.s, &crate::font::Fonts::get(0).m], cw - kw, &v)
+                    };
+                    assert!(
+                        font.width(&v) <= cw - kw,
+                        "{size:?}: {k} = {v} is {} px, room {}",
+                        font.width(&v),
+                        cw - kw
+                    );
+                    assert!(f.s.width(&k) <= kw, "{size:?}: the key {k}");
                 }
             }
         }
