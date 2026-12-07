@@ -17,7 +17,9 @@ mod record;
 
 pub use levels::*;
 pub use record::resample as resample_record;
-pub use record::{drawn_as_record, edge_near, places, sw_trig_level, to_record, trig_mean, trigger_point};
+pub use record::{
+    drawn_as_record, edge_near, places, sw_trig_level, to_record, trig_filtered, trig_mean, trigger_point,
+};
 
 pub use oos_hal::Rng;
 

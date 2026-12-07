@@ -424,6 +424,17 @@ moved 4 % by 0.66 div on average to a crossing of noise, and 9 to 37 % of the fr
 workers; after, a frame cost 0.29 to 0.31 of the time, none were dropped and none moved beyond the near window. Not yet
 verified on a unit with this code. DC and HF reject keep the search up to half a screen.
 
+The record path (`wave::to_record`, also the record read again in STOP) and the sparse path of short time bases
+(`sparse::draw`) take the same rule (`wave::edge_near`, `EdgeSeek::near`): with AC or LF-reject coupling only the near
+window, and `pre` without an edge there. Before, they searched up to half a screen, so a frame whose only crossing of
+the software level lay far from `pre` moved there (on the host from sample 704 to 903.4 of a frame of 1408), and STOP
+kept that origin for every view of the record. The raw screen window of a deep record (`deepmeas::deep_raw_frame`, the
+samples read for the measurements, millions of them) takes the near window alone as well and keeps `pre` without an edge
+there, whatever the coupling: its picture comes from the record's pair frames, and the wide search over the window
+without an edge near `pre` (a flat source in Auto) cost about 160 ms of the UI thread per read on a DHO804 in the fork.
+Such a window counts as triggered. Tested on the host only (`sparse::tests`, `wave::record::tests`, `ui::stop_tests`);
+not yet verified on a unit with this code.
+
 `OOS_FRAME_HEADER=1` makes oos-ui read the header and
 log it per frame with the edge offsets to `/tmp/oos-hdr.log`; `:SYSTem:STATe?` ends with the fast-path counts
 `edges <at pre> <other direction nearest> <further away> <none> off <sum> <max>`.
