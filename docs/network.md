@@ -177,12 +177,14 @@ which shows the state in force: `on`, `on: this network` (no list), `applying` w
 
 HiSLIP (`remote.hislip`) is a switch of its own, independent of SCPI and VXI-11: switched on, the scope listens on
 TCP 4880, announces `_hislip._tcp` and names the `hislip0` resource in its LXI identification; switched off (the
-default, and every value but `on`, `true` or `1`), the port closes with its connections and sessions and both
-entries go. A port still held at the start (the oos-ui before, ending) is tried again once a second while the switch
+default, and every value but `on`, `true` or `1`, also over an image default of `on`), the port closes with its
+connections and sessions and both entries go. A port still held at the start (the oos-ui before, ending) is tried again once a second while the switch
 is on, as for the web remote and SCPI. The firewall has no port rule for it, as for the other services: a switch that is off is a closed port.
 A computer (`--serve`, or oos-ui without the scope) always serves HiSLIP, on 4880 or `--hislip-port`, and no VXI-11
-([ADR 0024](adr/system/0024-vxi11-on-the-scope-hislip-on-a-computer-own-discovery.md)). The switch is tested on the
-host; HiSLIP on a scope is not yet verified on hardware. When the synchronous connection finishes closing, the server releases its session and closes the paired asynchronous
+([ADR 0024](adr/system/0024-vxi11-on-the-scope-hislip-on-a-computer-own-discovery.md)); its Remote services page
+shows both rows as they listen there (HiSLIP with its port, or off while the port is held; VXI-11 off), and the two
+switches change nothing but say why. The switch is tested on the host; HiSLIP on a scope is not yet verified on
+hardware. When the synchronous connection finishes closing, the server releases its session and closes the paired asynchronous
 connection in the same pass. If the client closes only its write side, accepted replies drain in order before the
 synchronous connection closes. Closing the asynchronous connection first leaves the synchronous connection usable.
 
