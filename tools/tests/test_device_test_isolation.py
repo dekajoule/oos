@@ -25,8 +25,9 @@ with patch.object(sys, "path", sys.path.copy()):
 
 
 class FixtureLink:
-    """A simulator's SCPI link that answers *IDN? with IDENTITY, and keeps what it was sent; with IDENTITY an exception,
-    *IDN? raises it (Ctrl-C while the run waits for the answer)."""
+    """A simulator's SCPI link that answers *IDN? with IDENTITY, and keeps what it was sent. With IDENTITY an exception,
+    *IDN? raises it (Ctrl-C, or no answer, while the run waits for it); with a function, the answer is what it
+    returns."""
 
     def __init__(self, identity):
         self.identity = identity
@@ -40,16 +41,19 @@ class FixtureLink:
     def text_reply(self, _timeout):
         if isinstance(self.identity, BaseException) and self.command == "*IDN?":
             raise self.identity
+        if callable(self.identity) and self.command == "*IDN?":
+            return self.identity()
         return {"*IDN?": self.identity, ":SYST:ERR?": '0,"No error"'}[self.command]
 
     def close(self):
         self.closed = True
 
 
-def identification(model, *sockets):
-    """The identification page of an oos-ui (`/lxi/identification`) with its model and SCPI sockets."""
+def identification(model, firmware, *sockets):
+    """The identification page of an oos-ui (`/lxi/identification`) with its model, firmware and SCPI sockets."""
     addrs = "".join(f"<InstrumentAddressString>TCPIP::{p}::SOCKET</InstrumentAddressString>" for p in sockets)
-    return f"<LXIDevice><Manufacturer>OOS</Manufacturer><Model>{model}</Model>{addrs}</LXIDevice>".encode()
+    head = f"<Manufacturer>OOS</Manufacturer><Model>{model}</Model><FirmwareRevision>{firmware}</FirmwareRevision>"
+    return f"<LXIDevice>{head}{addrs}</LXIDevice>".encode()
 
 
 class ReportIsolation(unittest.TestCase):
@@ -71,7 +75,7 @@ class ReportIsolation(unittest.TestCase):
         self.links = {}
         # the build of the run in progress: what the script asks the oos-ui binary, and what its simulator answers
         self.build = None
-        self.web = lambda scope: (200, identification("DHO804", scope.port))
+        self.web = lambda scope: (200, identification("DHO804", self.build, scope.port))
         self.addCleanup(device_test.use_profile, "dho")
         for name, value in {
             "time": self.clock,
@@ -82,7 +86,8 @@ class ReportIsolation(unittest.TestCase):
                 SubprocessError=subprocess.SubprocessError,
                 TimeoutExpired=subprocess.TimeoutExpired,
             ),
-            "signal": SimpleNamespace(signal=Mock(), SIGTERM=device_test.signal.SIGTERM),
+            "signal": SimpleNamespace(signal=Mock(), SIGTERM=device_test.signal.SIGTERM,
+                                      SIGINT=device_test.signal.SIGINT),
             "TESTS": [test for test in device_test.TESTS if test[2] is device_test.identity],
         }.items():
             override = patch.object(device_test, name, value)
@@ -232,17 +237,43 @@ class ReportIsolation(unittest.TestCase):
         """The same build behind both ports, but the web port names another SCPI socket: a second oos-ui, which
         another run started, holds it."""
         scpi, web = device_test.free_ports(2)
-        self.web = lambda scope: (200, identification("DHO804", 1234))
+        self.web = lambda scope: (200, identification("DHO804", "mine", 1234))
         stdout = self.invoke("--sim", "--scpi-port", str(scpi), "--web-port", str(web), build="mine", code=1)
-        self.assert_foreign(stdout, f"web port {web} names HTTP 200, OOS,DHO804 with SCPI socket 1234, "
-                                    f"this build OOS,DHO804 with {scpi}")
+        self.assert_foreign(stdout, f"web port {web} names HTTP 200, OOS,DHO804,mine with SCPI socket 1234, "
+                                    f"this build OOS,DHO804,mine with {scpi}")
+
+    def test_a_web_port_of_another_version_fails_the_run(self):
+        scpi, web = device_test.free_ports(2)
+        self.web = lambda scope: (200, identification("DHO804", "oos-ui 0.1.0", scope.port))
+        stdout = self.invoke("--sim", "--scpi-port", str(scpi), "--web-port", str(web), build="oos-ui 0.2.4", code=1)
+        self.assert_foreign(stdout, f"web port {web} names HTTP 200, OOS,DHO804,oos-ui 0.1.0 with SCPI socket {scpi}, "
+                                    f"this build OOS,DHO804,oos-ui 0.2.4 with {scpi}")
 
     def test_a_simulator_that_lost_its_scpi_port_fails_the_run(self):
         """The oos-ui of this run did not get its SCPI port: its identification names no SCPI socket."""
         scpi, web = device_test.free_ports(2)
-        self.web = lambda scope: (200, identification("DHO804"))
+        self.web = lambda scope: (200, identification("DHO804", "mine"))
         stdout = self.invoke("--sim", "--scpi-port", str(scpi), "--web-port", str(web), build="mine", code=1)
-        self.assert_foreign(stdout, f"web port {web} names HTTP 200, OOS,DHO804 with SCPI socket none")
+        self.assert_foreign(stdout, f"web port {web} names HTTP 200, OOS,DHO804,mine with SCPI socket none")
+
+    def test_a_silent_scpi_holder_fails_the_run(self):
+        """A holder of the named SCPI port that takes the connection and never answers: FAIL with a row, not GONE."""
+        scpi, web = device_test.free_ports(2)
+        silent = device_test.LinkError("SCPI read: timed out")
+        stdout = self.invoke("--sim", "--scpi-port", str(scpi), "--web-port", str(web), build="mine",
+                             answers=[silent], code=1)
+        self.assert_foreign(stdout, f"SCPI port {scpi} gives no answer to *IDN? (SCPI read: timed out)")
+        self.assertNotIn("GONE:", stdout)
+
+    def test_a_silent_holder_of_chosen_ports_is_left_for_other_ports(self):
+        stdout = self.invoke("--sim", build="mine", answers=[device_test.LinkError("SCPI read: timed out"),
+                                                             "OOS,DHO804,0,mine"])
+        first, second = (self.ports(call) for call in self.spawn.call_args_list)
+        self.assertIn(f"INFO  SCPI port {first[0]} gives no answer to *IDN? (SCPI read: timed out): oos-ui again, on "
+                      f"SCPI port {second[0]} and web port {second[1]}", stdout)
+        results = json.loads((next(Path("device-test").iterdir()) / "results.json").read_text())
+        self.assertEqual([(r["test"], r["result"]) for r in results],
+                         [("simulator_is_this_build", "INFO"), ("identity", "PASS")])
 
     def test_chosen_ports_held_by_another_program_are_chosen_again_once(self):
         """The run passes on the second simulator, and its report keeps the first one's port and answer."""
@@ -280,7 +311,7 @@ class ReportIsolation(unittest.TestCase):
         self.started[0].terminate.assert_called()
 
     def test_ctrl_c_while_asking_the_identity_sends_nothing_more(self):
-        stdout = self.invoke("--sim", build="mine", answers=[KeyboardInterrupt()])
+        stdout = self.invoke("--sim", build="mine", answers=[KeyboardInterrupt()], code=130)
         self.assert_nothing_sent_after_interrupt(stdout)
 
     def test_ctrl_c_while_reading_the_web_identification_sends_nothing_more(self):
@@ -288,8 +319,43 @@ class ReportIsolation(unittest.TestCase):
             raise KeyboardInterrupt
 
         self.web = interrupted
-        stdout = self.invoke("--sim", build="mine")
+        stdout = self.invoke("--sim", build="mine", code=130)
         self.assert_nothing_sent_after_interrupt(stdout)
+
+    def test_sigterm_ends_the_run_with_143(self):
+        """SIGTERM goes through the handler the run installs: the same stop as Ctrl-C, with the shell's code for it."""
+        def terminated():
+            handler = device_test.signal.signal.call_args.args[1]
+            handler(device_test.signal.SIGTERM, None)
+
+        stdout = self.invoke("--sim", build="mine", answers=[terminated], code=143)
+        self.assert_nothing_sent_after_interrupt(stdout)
+
+    def test_an_interrupted_run_exits_with_130_and_keeps_no_known_run(self):
+        """Ctrl-C during the tests on the run's own simulator: its set-up goes back, the exit code is 130, and the
+        partial results do not become the known run."""
+        with patch.object(device_test, "TESTS", [("a0", "identity", Mock(side_effect=KeyboardInterrupt), ())]):
+            stdout = self.invoke("--sim", "--save-known", build="mine", code=130)
+        self.assertIn("stopped: back to the waveform view", stdout)
+        self.assertFalse(Path("device-test/known.json").exists())
+
+    def test_ctrl_c_while_a_simulator_starts_stops_it(self):
+        """Ctrl-C in the wait for the listeners, of the first start and of the start on other ports: the oos-ui
+        just started is stopped as well."""
+        for wait, answers in ((1, ["OOS,DHO804,0,mine"]), (2, ["OOS,DHO804,0,theirs"])):
+            with self.subTest(wait=wait):
+                self.started.clear()
+                waits = iter(range(1, 3))
+
+                def sleep(_seconds, wait=wait, waits=waits):
+                    if next(waits) == wait:
+                        raise KeyboardInterrupt
+
+                self.clock.sleep.side_effect = sleep
+                self.invoke("--sim", build="mine", answers=answers, code=130)
+                self.assertEqual(len(self.started), wait)
+                for proc in self.started:
+                    proc.terminate.assert_called()
 
     def test_free_ports_are_different_and_free(self):
         ports = device_test.free_ports(3)
