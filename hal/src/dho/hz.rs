@@ -232,7 +232,38 @@ fn prep_nominal(mask: u32, tdiv_fs: i128, depth: i128, offset_fs: i128) -> Param
         }
     }
     // a few points over a very long screen: the integer rate would be 0
-    let rate = rate.max(1);
+    geometry(ratio, rate.max(1), memsel, offset_fs)
+}
+
+/// Parameters for channel `mask` at a sample rate the time base did not choose: `rate` real Sa/s, `depth` points
+/// per channel, trigger offset `offset_fs` (clamped to half the record). The depth then no longer sets the rate,
+/// so a record shorter than `prep`'s keeps `prep`'s rate (horizontal-config.md, "A record at a chosen rate"). None
+/// when the SPU dividers cannot make the rate, the depth is not a multiple of 8, or the segment cannot hold it.
+pub fn at_rate(mask: u32, rate: u64, depth: i128, offset_fs: i128) -> Option<Params> {
+    use crate::dho::clock;
+    let ratio = ratio(mask) as i128;
+    let max = NOMINAL_HZ / ratio;
+    let nominal = clock::to_nominal_rate(rate as i128);
+    if !(1..=max).contains(&nominal)
+        || legal_rate(nominal, max) != nominal
+        || clock::from_nominal_rate(nominal) != rate as i128
+        || !(8..=u32::MAX as i128).contains(&depth)
+        || depth % 8 != 0
+    {
+        return None;
+    }
+    let half = FS / nominal * depth / 2;
+    let mut p = geometry(ratio, nominal, depth, clock::to_nominal_fs(offset_fs).clamp(-half, half));
+    if p.seg as i128 * 10 < depth * ratio {
+        return None;
+    }
+    p.rate = rate;
+    p.dot_fs = clock::from_nominal_fs(p.dot_fs as i128) as u64;
+    Some(p)
+}
+
+/// The memory layout and trigger position of a record of `memsel` points at nominal `rate`, in the nominal domain.
+fn geometry(ratio: i128, rate: i128, memsel: i128, offset_fs: i128) -> Params {
     let dot = FS / rate;
     let seg = mem_size(memsel * ratio);
     // frame ring for batches: kept at the stock memory size (verified on the unit; more frames would fit)
@@ -278,6 +309,33 @@ mod tests {
         let p = prep(1, 1_000_000_000_000_000, 12_500, 0);
         assert!(max_record_frames(p.seg) > 2 * p.max_frames);
         assert_eq!(max_record_frames(0), RECORD_BURSTS);
+    }
+
+    // Break it catches: a rate that follows the depth again (prep's rule), a rate the SPU dividers cannot make, a depth
+    // off the 8-point grid, a segment too small for the record, a trigger offset outside the record.
+    #[test]
+    fn a_record_at_a_chosen_rate_keeps_the_rate() {
+        // 500 us/div with 100,000 points: 20 MSa/s asked, 12.5 MSa/s made; the same record at that rate is prep's
+        let tdiv = 500_000_000_000;
+        let p = prep(1, tdiv, 100_000, 0);
+        assert_eq!((p.rate, p.memsel), (12_500_000, 100_000));
+        assert_eq!(at_rate(1, p.rate, 100_000, 0), Some(p));
+        // the screen and an eighth at that rate: prep would take 14.06 MSa/s, which no divider makes
+        assert_eq!(prep(1, tdiv, 70_312, 0).rate, 14_062_400);
+        let q = at_rate(1, 12_500_000, 70_312, 0).unwrap();
+        assert_eq!((q.rate, q.memsel, q.dot_fs, q.pre, q.post), (12_500_000, 70_312, 80_000_000, 35_156, 35_156));
+        assert_eq!(q.seg, 0x2000);
+        // two and four channels: the divider rates of 625 and 312.5 MSa/s
+        assert_eq!(at_rate(3, 625_000_000, 7_032, 0).map(|p| p.ratio), Some(2));
+        assert_eq!(at_rate(15, 312_500_000, 3_520, 0).map(|p| p.ratio), Some(4));
+        assert_eq!(at_rate(15, 625_000_000, 3_520, 0), None);
+        for (rate, depth) in [(14_062_400, 70_312), (703_120_000, 70_312), (0, 70_312), (12_500_000, 70_313)] {
+            assert_eq!(at_rate(1, rate, depth, 0), None, "{depth} points at {rate} Sa/s");
+        }
+        assert_eq!(at_rate(1, 12_500_000, 0, 0), None);
+        // a record centred far after the trigger is clamped to start at the trigger
+        let far = at_rate(1, 12_500_000, 70_312, 10 * FS).unwrap();
+        assert_eq!((far.pre, far.post), (0, 70_312));
     }
 
     // Break it catches: the normal layout in average mode, a missing 32-burst floor or cap, rounding above 25 M points,

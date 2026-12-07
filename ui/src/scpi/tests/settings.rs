@@ -489,6 +489,22 @@ fn a_changed_value_set_over_scpi_reads_back() {
     }
 }
 
+// Break it catches: :ACQuire:MDEPth:AUTO taken as the memory depth itself (a fixed or Auto depth set by the word),
+// the record of Auto depth lost when a fixed depth is chosen, a bad word changing it instead of -224
+#[test]
+fn auto_memory_is_its_own_command_beside_the_memory_depth() {
+    let (mut s, mut ui, cv) = session();
+    assert_eq!(line(&mut s, &mut ui, &cv, ":ACQuire:MDEPth:AUTO?"), "EXT");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":ACQ:MDEP 1M;:ACQ:MDEP:AUTO SCR;:ACQ:MDEP:AUTO?"), "SCR");
+    assert_eq!((mdepths()[ui.m.mdepth].1, ui.m.auto_depth), (1_000_000, AutoDepth::Screen));
+    assert_eq!(line(&mut s, &mut ui, &cv, ":ACQ:MDEP AUTO;:ACQ:MDEP:AUTO?"), "SCR");
+    assert_eq!(mdepths()[ui.m.mdepth].1, 0);
+    line(&mut s, &mut ui, &cv, ":ACQ:MDEP:AUTO 1M");
+    assert!(line(&mut s, &mut ui, &cv, ":SYST:ERR?").starts_with("-224,"));
+    assert_eq!(line(&mut s, &mut ui, &cv, ":ACQ:MDEP:AUTO?;:ACQuire:MDEPth:AUTO EXTended;:ACQ:MDEP:AUTO?"), "SCR;EXT");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
+}
+
 // Break it catches: a known header whose value was bad answered -113 "Undefined header" (#120): its setter answered
 // None for the value as for a header it did not know, and the dispatcher went on to the end of its branches. By IEEE
 // 488.2 -113 is a header that is not known; a bad value of a known one is -224 with the value, and changes nothing

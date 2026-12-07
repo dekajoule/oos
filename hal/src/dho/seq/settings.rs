@@ -128,6 +128,9 @@ pub struct Settings {
     pub tdiv: f64,
     /// memory depth (points per channel), 0 = Auto
     pub depth: i128,
+    /// sample rate in real Sa/s for a record whose depth does not set it (`hz::at_rate`); None: the time base and
+    /// the depth choose it (`hz::prep`)
+    pub sample_rate: Option<std::num::NonZeroU64>,
     pub ch: [Chan; 4],
     /// program the AFEs of the enabled channels (else they keep the stock set-up)
     pub afe: bool,
@@ -236,6 +239,7 @@ impl Default for Settings {
             mask: 1,
             tdiv: 200e-6,
             depth: 0,
+            sample_rate: None,
             ch: [c; 4],
             afe: false,
             trig_src: 1,
