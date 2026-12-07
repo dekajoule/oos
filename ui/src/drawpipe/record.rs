@@ -34,14 +34,22 @@ impl Stage {
 /// Not sealed yet (`Record::seal`).
 const UNSEALED: u64 = u64::MAX;
 
-/// No stage was late (`Record::first_late`).
-const NONE: u8 = u8::MAX;
+/// The publication (`Record::outcome`): not yet, or on time; else the index of the first stage late.
+const UNPUBLISHED: u8 = u8::MAX;
+const ON_TIME: u8 = u8::MAX - 1;
+
+/// The delivery (`Record::delivery`): not yet, being written by the one delivery that won it, or written.
+const UNDELIVERED: u8 = 0;
+const DELIVERING: u8 = 1;
+const DELIVERED: u8 = 2;
 
 /// One admitted batch. Frozen at admission: its number, the step it was admitted in, the mapping generation it was
 /// admitted under, the step it is meant for and the deadline of each stage (ns on the step clock, 0: none). Written
-/// once at delivery: the number of its first record and the board's settings stamp, and the seal: the records it was
-/// granted and the M that were read, its members the first M (`sealed`). Written once each: the completion
-/// of each stage (0: not yet) and, at a late publication, the first stage late.
+/// once at delivery: the number of its first record and the board's settings stamp, zero included (`delivery` says
+/// whether they are written), and the seal: the records it was granted and the M that were read, its members the
+/// first M (`sealed`). Written once each: the completion of each stage (0: not yet) and the publication, on time or
+/// with the first stage late (`outcome`): a batch merged by more than one merge before the barrier is accounted at its
+/// first only.
 pub struct Record {
     pub id: u64,
     pub step: u64,
@@ -53,7 +61,8 @@ pub struct Record {
     /// granted << 32 | delivered, `UNSEALED` before the delivery
     seal: AtomicU64,
     done: [AtomicU64; Stage::ALL.len()],
-    first_late: AtomicU8,
+    delivery: AtomicU8,
+    outcome: AtomicU8,
     clock: &'static Steps,
 }
 
@@ -77,7 +86,8 @@ impl Record {
             stamp: AtomicU64::new(0),
             seal: AtomicU64::new(UNSEALED),
             done: Default::default(),
-            first_late: AtomicU8::new(NONE),
+            delivery: AtomicU8::new(UNDELIVERED),
+            outcome: AtomicU8::new(UNPUBLISHED),
             clock,
         }
     }
@@ -92,16 +102,20 @@ impl Record {
         [before, before, start, end, end]
     }
 
-    /// Delivered: the number of its first record and the board's settings stamp (identity, once).
+    /// Delivered: the number of its first record and the board's settings stamp (identity, once; both may be zero).
     pub fn delivered(&self, seq0: u64, stamp: u64) {
-        let _ = self.seq0.compare_exchange(0, seq0.max(1), Ordering::AcqRel, Ordering::Relaxed);
-        let _ = self.stamp.compare_exchange(0, stamp.max(1), Ordering::AcqRel, Ordering::Relaxed);
+        if self.delivery.compare_exchange(UNDELIVERED, DELIVERING, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            self.seq0.store(seq0, Ordering::Relaxed);
+            self.stamp.store(stamp, Ordering::Relaxed);
+            self.delivery.store(DELIVERED, Ordering::Release);
+        }
     }
 
-    /// The number of its first record and the settings stamp, as delivered (0: not yet).
+    /// The number of its first record and the settings stamp, as delivered (None: not yet).
     #[cfg(test)]
-    pub fn identity(&self) -> (u64, u64) {
-        (self.seq0.load(Ordering::Acquire), self.stamp.load(Ordering::Acquire))
+    pub fn identity(&self) -> Option<(u64, u64)> {
+        (self.delivery.load(Ordering::Acquire) == DELIVERED)
+            .then(|| (self.seq0.load(Ordering::Relaxed), self.stamp.load(Ordering::Relaxed)))
     }
 
     /// Sealed at delivery (draw-pipeline plan, step 3b, reservation and delivery), once: of the `granted` records,
@@ -137,19 +151,21 @@ impl Record {
         })
     }
 
-    /// Published (merged) in screen step `step`: the merge stamped; when that is after its target, the steps it
-    /// slipped and the first stage late (the merge itself when no stage before it shows the delay), kept once.
+    /// Published (merged) in screen step `step`: the merge stamped. Only its first publication counts, on time or
+    /// not: when that is after its target, the steps it slipped and the first stage late (the merge itself when no
+    /// stage before it shows the delay), kept; a later publication of the same batch (None) accounts nothing.
     pub fn published(&self, step: u64) -> Option<(u64, Stage)> {
         self.done(Stage::Merge);
-        let slip = self.target.and_then(|t| step.checked_sub(t)).filter(|&n| n > 0)?;
-        let first = self.late_stage().unwrap_or(Stage::Merge);
-        let _ = self.first_late.compare_exchange(NONE, first as u8, Ordering::AcqRel, Ordering::Relaxed);
-        Some((slip, first))
+        let late = self.target.and_then(|t| step.checked_sub(t)).filter(|&n| n > 0);
+        let late = late.map(|slip| (slip, self.late_stage().unwrap_or(Stage::Merge)));
+        let outcome = late.map_or(ON_TIME, |(_, first)| first as u8);
+        self.outcome.compare_exchange(UNPUBLISHED, outcome, Ordering::AcqRel, Ordering::Relaxed).ok()?;
+        late
     }
 
     /// The first stage late, once it was published late.
     #[cfg(test)]
     pub fn first_late(&self) -> Option<Stage> {
-        Stage::ALL.get(self.first_late.load(Ordering::Acquire) as usize).copied()
+        Stage::ALL.get(self.outcome.load(Ordering::Acquire) as usize).copied()
     }
 }
