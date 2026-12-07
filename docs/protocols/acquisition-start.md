@@ -348,15 +348,32 @@ A-D only use 0x1000, 0x4004, 0x4008, 0x400c, 0x4010-0x4018, 0x4068, 0x406c, 0x40
 
 ## Frame grants when arming ahead
 
-The acquisition follows ADR 0081: a long batch arms at most the deposit workers' grant, with the existing minimum
-of five frames for the validity checks. An already armed batch keeps its count through the wait and read-out.
-Its successor starts from the uncapped batch plan for the configured settings and refreshes the workers' grant
-immediately before prearm. Both a larger and a smaller grant therefore reach the next arm, without changing the
-count or decoding settings of the batch just read. STOP disarms the successor; RUN and changed settings plan anew.
+A long batch arms at most what the deposit workers admit (ADR 0088 decision 2), with the existing minimum of five
+frames for the validity checks: what they draw in one screen step less the frames they have yet to claim. The
+admission is a reservation of the read-out buffer the batch is lent in, funded before the batch is read: a fresh
+batch before its arm, the successor armed ahead before its read. An already armed batch keeps its count and its
+reservation through the wait and read-out. Its successor starts from the uncapped batch plan for the configured
+settings and is admitted again immediately before prearm. Its grant does not subtract the frames the workers still
+have to claim: its read is funded only when a reader place is free, so at that read the workers hold at most the
+batch read before it, and with its own at most two grants are in flight. Both a larger and a smaller grant
+therefore reach the next arm, without
+changing the count or decoding settings of the batch just read, and the arm overlaps the drawing of the batch
+before as it did. STOP disarms the successor and gives its reservation back; RUN and changed settings plan anew.
 
-This fixes grant adaptation within ADR 0081's rule; it introduces no new hardware operation. Verified on the host
-against the simulated unit (ADR 0053), including the frame count written to 0x4018 and the read-out range. This fix
-is not yet verified on hardware.
+The read waits for the funding, drawing frames for the workers meanwhile, at most 200 ms (`ADMIT_WAIT_US`), as the
+wait for a free buffer did before. When none comes, that pass reads nothing: a fresh batch is not armed, a batch
+armed ahead stays armed for the next pass; the opportunity is counted as blocked, and the batch read last stays the
+one a STOP reads again. The successor itself is not declined: with no backlog in its grant, the workers admit at
+least the minimum of five. New settings or a STOP end the wait at once, as before.
+
+No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
+Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the
+read-out range, no write while a batch is unfunded, a prearm on every pass while the workers draw the batch before,
+and the raw read again at STOP after an unfunded pass. Verified on the unit, 2026-12-07: arm and fill overlap the
+drawing again, records a second at the level before the admission in the dense CH1 views and with four channels at
+1 us/div, the raw read again at STOP under load, and no growth of the records left out for want of a buffer while
+the screen lags. Not yet verified on hardware: a STOP inside the funding wait (not observable on the unit) and a
+pass that reads nothing after the 200 ms wait.
 
 ## Write spacing of the batch sequences
 

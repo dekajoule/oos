@@ -431,7 +431,7 @@ pub struct Shared {
     /// frames decoded, and those dropped from the queue unseen because the screen fell behind (`:SYSTem:STATe?`)
     pub decoded: u64,
     pub dropped: u64,
-    /// frames the screen takes at most (`Ui::fast_max` and the record, 0 = all): the thread decodes no more of the
+    /// frames the screen takes at most (`QUEUE_MAX` and the record, 0 = all): the thread decodes no more of the
     /// newest frames of a batch, the older ones count as dropped without costing the fast cores their decoding
     pub take: usize,
     /// the offsets of the ADC cores taken off the frames (`Model::cores`, `dho::cores`)
@@ -548,8 +548,8 @@ pub struct HwSeg {
     pub shown: Option<(u32, Frame)>,
 }
 
-/// Frames kept for the UI; older ones are dropped when the screen cannot keep up. The screen itself takes no more
-/// than its time budget allows (`Ui::fast_max`), so the queue only has to hold a few screens' worth.
+/// Frames kept for the UI; older ones are dropped when the screen cannot keep up (`QueueFull`). The screen takes up to
+/// this many a step and leaves the rest queued for the next (`Source::drain_newest`).
 pub const QUEUE_MAX: usize = 256;
 /// Samples (all channels) the queue holds at most: deep frames are hundreds of MB each.
 pub const QUEUE_SAMPLES: usize = 32 << 20;

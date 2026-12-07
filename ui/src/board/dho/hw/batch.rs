@@ -49,6 +49,8 @@ pub(super) struct BatchRun {
     pub(super) fresh: Option<Fresh>,
     /// this thread's share of the deposit work while it waits (drawpipe.rs)
     pub(super) helper: crate::board::pipe::Helper,
+    /// the workers' admission of the batch just read (`plan::Armed::consumed`), for its feed
+    pub(super) reserved: crate::board::pipe::Reservation,
     /// the pipeline's counters the batches (`take`, `queue`) and the failed captures (`Loop::capture_failed`) count
     /// into: `pipe::counters`, a test's own. Segments, roll and scan and the loop's queue discards count into
     /// `pipe::counters` still
@@ -78,6 +80,7 @@ impl Default for BatchRun {
             single_wait: None,
             fresh: None,
             helper: Default::default(),
+            reserved: Default::default(),
             counters: counters(),
             clocks: crate::stages::clocks(),
         }
@@ -177,8 +180,7 @@ impl BatchRun {
             match next {
                 Some(next) => {
                     let full = std::mem::replace(&mut self.dma, next);
-                    let (bs, ps) = (b.clone(), p);
-                    let (cs, cp) = (b.clone(), p);
+                    let ((bs, ps), (cs, cp)) = ((b.clone(), p), (b.clone(), p));
                     let codes: crate::board::pipe::CodesInto =
                         Arc::new(move |c: &[u8], f: &mut Frame| codes_into(c, &cs, &cp, 0, f));
                     // frame 0 left out as on the path without batches (issue #5; unit 2026-11-16: the
@@ -203,6 +205,7 @@ impl BatchRun {
                         decode: Arc::new(move |c: &[u8], f: &mut Frame| decode_into(c, &bs, &ps, 0, f)),
                         codes: Some(codes),
                         pool: POOL,
+                        reservation: std::mem::take(&mut self.reserved),
                     });
                 }
                 None => self.counters.exclude_intake(crate::board::pipe::Cause::NoBuffer, avail as u64 - 1),

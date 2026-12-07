@@ -213,9 +213,6 @@ impl crate::board::pipe::Workers for Retained {
     fn accepting(&self) -> bool {
         false
     }
-    fn grant(&self, cap: u32) -> u32 {
-        cap
-    }
     fn retain(&self) -> crate::board::pipe::Retain {
         self.asked.fetch_add(1, Relaxed);
         if self.full.load(Relaxed) {
