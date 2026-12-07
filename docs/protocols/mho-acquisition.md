@@ -199,7 +199,18 @@ both test patterns, so 0x102c does not return a capture this way.
 bit 14 again: the cores' own calibration, which OOS's start never ran. Two ADCs of eight cores are sixteen sample
 positions, as many as the positions modulo 16 that cross a step apart at 4 GSa/s (section 11). From mho-dev-79 on a
 file `/oos/mho-adc-core-cal` makes the start run it (`datalines::core_cal`); the log shows how many polls each core took.
-Not yet verified on hardware, so not the default.
+Not yet verified on hardware, so not the default. **Seen on the unit** (skluehspies' MHO98, mho-dev-79,
+`tools/mho-test.py --skew`, two starts each): every core of both ADCs had bit 6 set at the first poll, and the sample
+positions at 4 GSa/s were as far apart as without it (4 to 11 crossings of a step's middle against 5 to 11 in the
+default and without the alignment). So it stays off.
+
+**ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
+into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
+ADCs' test pattern in place of the signal; without the file the next plan writes the recording's mode back.
+`tools/mho-test.py --pattern` reads records at 4 GSa/s of these patterns and of the FPGA's ramp (0x1004 bit 12,
+section 11), which takes the samples' place inside the FPGA. **Assumed:** if the ramp's sixteen phases lie on one line
+while the ADCs' patterns come out of step as a step does, the skew sits between the ADCs and the place where the ramp
+comes in; if the ramp is out of step too, it sits after. Not yet verified on hardware.
 
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines

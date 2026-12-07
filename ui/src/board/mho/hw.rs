@@ -63,6 +63,10 @@ const ADC_CAPTURE: &str = "/oos/mho-adc-capture";
 /// With this file there the start runs each ADC core's own calibration after the alignment (`datalines::core_cal`,
 /// mho-dev-79): not yet verified on hardware, so not the default (ADR 0010).
 const ADC_CORE_CAL: &str = "/oos/mho-adc-core-cal";
+/// With this file there (it holds the ADC mode's pattern field in hex, 0 to f: 5 or 9 for the two test patterns) every
+/// plan puts both ADCs' mode register to it, so the records hold the ADCs' test pattern; read again with every plan,
+/// and without it the recording's mode comes back (mho-dev-80): a diagnostic, not yet verified on hardware.
+const ADC_PATTERN: &str = "/oos/mho-adc-pattern";
 /// The ADCs' alignment words are measured once at the start, after the data lines, as the stock start does
 /// (`datalines::core_align`), and go to both ADCs after every plan in place of the recording's (verified on an MHO98
 /// and an MHO934, mho-dev-70, issues #491 and #4), unless this file is there.
@@ -558,6 +562,8 @@ fn run(out: &HwShared) {
     let mut keep_1004 = None;
     // the words of `poke::FILE`, read again with every plan
     let mut pokes = Vec::new();
+    // the ADC test pattern `ADC_PATTERN` set by the last plan
+    let mut pattern: Option<u16> = None;
     // after a setting, the levels of every channel recorded go to the log once (which word holds which channel)
     let mut show = false;
     let mut units = units::Units::default();
@@ -592,6 +598,7 @@ fn run(out: &HwShared) {
                             keep_4020 = p.fpga.iter().find(|w| w.0 == sweep::MODE_4020).map_or(keep_4020, |w| w.1);
                             pokes = poke::read();
                             log_pokes(poke::apply(&mut bar, &pokes));
+                            pattern = adc_pattern(&mut bar, &s, pattern);
                             // the plan wrote the recorded sweep and LA words too (the LA's rate block 0x12a4 = 0x8001 of
                             // the stock recording: words other than the probes' on an MHO98, mho-dev-60, issue #491)
                             (sweep_set, la_was) = (None, None);
@@ -735,6 +742,32 @@ fn set_sweep(
 fn align_override() -> Option<u32> {
     let t = std::fs::read_to_string(ALIGN_FILE).ok()?;
     u32::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// Both ADCs' mode register with the pattern field of `ADC_PATTERN` (`datalines::mode_pattern`), or back at the
+/// recording's when the file went away after a pattern was set (`was`); the pattern set, to the log.
+fn adc_pattern(bar: &mut Bar1, s: &snapshot::Snapshot, was: Option<u16>) -> Option<u16> {
+    let want = std::fs::read_to_string(ADC_PATTERN).ok().and_then(|t| u16::from_str_radix(t.trim(), 16).ok());
+    if want.is_none() && was.is_none() {
+        return None;
+    }
+    let reg = datalines::ADC_MODE as u8;
+    for n in 0..2 {
+        let Some(&v) = s.adc[n].get(&reg) else {
+            eprintln!("oos-ui mho: ADC pattern: the mode register not in the snapshot");
+            return None;
+        };
+        let v = want.map_or(v, |p| datalines::mode_pattern(v, p));
+        for (off, w) in acq::adc_write(n as u32, reg as u32, v).into_iter().flatten() {
+            bar.wr(off, w);
+            std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
+        }
+    }
+    match want {
+        Some(p) => eprintln!("oos-ui mho: ADC pattern 0x{:x} in both ADCs' mode register", p & 0xf),
+        None => eprintln!("oos-ui mho: ADC pattern off, the recording's mode register"),
+    }
+    want
 }
 
 /// The words `poke::apply` wrote, to the screen's log.

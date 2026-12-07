@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
-  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty | --skew] [--no-restart]
+  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty | --skew | --pattern]
+              [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
 acquisition N times in each of its variants, in turns: the default, without the ADCs' alignment measured
@@ -14,7 +15,10 @@ levels. With --pokes it runs instead, in the default only unless --variants name
 and a sweep of the trigger level at 1 and 10 us/div. With --duty (generator 1 only) it runs instead generator 1's
 pulse at five duty cycles, the rising slope at 2 and 10 us/div and the falling one at 10 us/div. With --skew it
 stops single records at 4 GSa/s on the square's rising and falling edge, reads their samples (:WAVeform:DATA?) and
-tells for each of the sixteen sample phases where it crosses the middle of the step: the ADC cores' skew. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
+tells for each of the sixteen sample phases where it crosses the middle of the step: the ADC cores' skew. With
+--pattern (no cable needed) it stops single records at 4 GSa/s of three known patterns in place of the signal: the
+FPGA's ramp (0x1004 bit 12 through /oos/mho-poke) and the ADCs' two test patterns (/oos/mho-adc-pattern), reads their
+samples and tells for each of the sixteen phases how far the ramp's samples sit from a straight line. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
 
@@ -51,7 +55,7 @@ VARIANTS = {
     "capture": {"mho-adc-capture": ""},
     "core-cal": {"mho-adc-core-cal": ""},
 }
-VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v} | {"mho-poke"})
+VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v} | {"mho-poke", "mho-adc-pattern"})
 # set-up words to try at the rates where frames come on the wrong slope (`--pokes`): name, lines of /oos/mho-poke.
 # mho-dev-72 tried 0x1004 bits 14, 2 and 12 (12 puts a test pattern in place of the samples), 0x1574, 0x1128, 0x10dc,
 # 0x205c and 0x208c without a change (issue #491); these are the bits that read back otherwise than under the stock
@@ -217,6 +221,8 @@ def duty_sweep():
 
 
 SKEW_PHASES = 16
+# the patterns of --pattern: name, poke file text, ADC pattern file text (empty: none)
+PATTERNS = [("data", "", ""), ("ramp", "0x1004 | 0x1000", ""), ("adc5", "", "5"), ("adc9", "", "9")]
 
 
 def crossings(x, mid, rising):
@@ -280,6 +286,66 @@ def skew(scope, raw, rising, samples, label, records=10):
         at, both = r
         rows.append(" ".join(f"{a:+6.1f}" for a in at) + f"   crossings {both}{other}")
     scope.w(":RUN")
+    return rows
+
+
+def ramp_of(x):
+    """Each phase's median distance from a straight rising line through the record `x` (bytes of a ramp that wraps from
+    255 to 0), in samples of the line's slope, and the slope in codes per sample; None when `x` does not rise."""
+    if len(x) < 4 * SKEW_PHASES:
+        return None
+    u, k = [x[0]], 0
+    for j in range(1, len(x)):
+        d = x[j] - x[j - 1]
+        k += 256 if d < -128 else -256 if d > 128 else 0
+        u.append(x[j] + k)
+    slope = (u[-1] - u[0]) / (len(u) - 1)
+    # a ramp rises by at least a code every 20 samples; noise on a flat signal does not
+    if slope < 0.05:
+        return None
+    off = sorted(u[j] - slope * j for j in range(len(u)))[len(u) // 2]
+    dev = []
+    for p in range(SKEW_PHASES):
+        d = sorted((u[j] - slope * j - off) / slope for j in range(p, len(u), SKEW_PHASES))
+        dev.append(d[len(d) // 2])
+    return dev, slope
+
+
+def pattern(scope, host, raw, samples, label, records=4):
+    """Rows of --pattern: for each of `PATTERNS`, `records` single records at 5 ns/div; each record's samples go to
+    `samples` (one line `label pattern k`, one line of hex bytes)."""
+    rows = []
+    for name, poke_text, adc in PATTERNS:
+        poke(host, poke_text)
+        ssh(host, f"printf '{adc}' > /oos/mho-adc-pattern" if adc else "rm -f /oos/mho-adc-pattern")
+        # a new plan reads both files
+        for c in [":TIMebase:MAIN:SCALe 1e-8", ":TIMebase:MAIN:SCALe 5e-9", ":RUN"]:
+            scope.w(c)
+            time.sleep(1.5)
+        for k in range(records):
+            scope.w(":RUN")
+            time.sleep(0.6)
+            scope.w(":STOP")
+            time.sleep(0.4)
+            try:
+                data = list(scope.link.block(":WAVeform:DATA?", timeout=20))
+            except Exception as e:  # noqa: BLE001 -- the reason goes to the summary
+                rows.append(f"{name:<6}no data: {e}")
+                continue
+            raw.write(f"> :WAVeform:DATA? ({len(data)} bytes)\n")
+            samples.write(f"{label} {name} {k}\n{bytes(data).hex()}\n")
+            head = " ".join(f"{v:02x}" for v in data[:32])
+            r = ramp_of(data) if name == "ramp" else None
+            if r:
+                dev, slope = r
+                rows.append(f"{name:<6}" + " ".join(f"{d:+6.1f}" for d in dev) + f"   slope {slope:.3f}")
+            per = [len(set(data[p::SKEW_PHASES])) for p in range(SKEW_PHASES)]
+            rows.append(f"{name:<6}first 32: {head}   values per phase: {' '.join(map(str, per))}")
+    poke(host, "")
+    ssh(host, "rm -f /oos/mho-adc-pattern")
+    for c in [":TIMebase:MAIN:SCALe 1e-8", ":TIMebase:MAIN:SCALe 5e-9", ":RUN"]:
+        scope.w(c)
+    time.sleep(1.5)
     return rows
 
 
@@ -361,12 +427,14 @@ def main():
                    help="generator 1's pulse at five duty cycles at the rates with frames on the wrong slope")
     p.add_argument("--skew", action="store_true",
                    help="where each sample phase crosses the square's step at 4 GSa/s: the ADC cores' skew")
+    p.add_argument("--pattern", action="store_true",
+                   help="records of the FPGA's ramp and the ADCs' test patterns at 4 GSa/s, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
     if a.duty and (a.pokes or a.source != "gen"):
         p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
-    if a.skew and (a.pokes or a.duty):
-        p.error("--skew goes without --pokes and --duty")
+    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern))) > 1:
+        p.error("--pokes, --duty, --skew and --pattern go one at a time")
     extra = [v for v in a.variants.split(",") if v]
     unknown = [v for v in extra if v not in VARIANTS]
     if unknown:
@@ -375,17 +443,20 @@ def main():
     folder = os.path.abspath(f"mho-test-{datetime.datetime.now():%Y%m%d-%H%M%S}")
     os.makedirs(folder)
     raw = open(os.path.join(folder, "raw.txt"), "w")
-    samples = open(os.path.join(folder, "samples.txt"), "w") if a.skew else None
+    samples = open(os.path.join(folder, "samples.txt"), "w") if a.skew or a.pattern else None
     rc, build = ssh(a.host, "cat /etc/oos-build")
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
-    first = ["default"] if a.pokes or a.duty else ["default", "align-off"] + (["core-cal"] if a.skew else [])
+    first = ["default"] if a.pokes or a.duty or a.pattern else ["default", "align-off"] + (["core-cal"] if a.skew else [])
     kinds = first + [v for v in extra if v not in first]
     runs = [None] if a.no_restart else [k for _ in range(a.starts) for k in kinds]
-    print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else
-                        "a probe from CH1 to the probe compensation output") + ", nothing else.")
-    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 10 if a.duty else 2 if a.skew else 6) * len(runs)} minutes) ")
+    if a.pattern:
+        print("Nothing needs to be connected for --pattern.")
+    else:
+        print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else
+                            "a probe from CH1 to the probe compensation output") + ", nothing else.")
+    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 10 if a.duty else 2 if a.skew or a.pattern else 6) * len(runs)} minutes) ")
     scope = Scope(a.host, raw)
     lines = [f"mho-test {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%MZ}", build.strip(),
              f"source {a.source}, probe {probe}x, {FREQ:.0f} Hz square on CH1", ""]
@@ -403,6 +474,18 @@ def main():
                 lines.append(f"{n:<6}{name:<14}{err}")
                 tally.setdefault(name, []).append(False)
                 continue
+        if a.pattern:
+            for c in [":CHANnel2:DISPlay OFF", ":CHANnel3:DISPlay OFF", ":CHANnel4:DISPlay OFF", ":CHANnel1:DISPlay ON",
+                      ":ACQuire:TYPE NORMal", ":TRIGger:SWEep AUTO", ":TIMebase:MAIN:OFFSet 0",
+                      ":WAVeform:SOURce CHAN1", ":WAVeform:MODE RAW", ":WAVeform:FORMat BYTE"]:
+                scope.w(c)
+            lines.append(f"{n:<6}{name:<14}{words:<16}ramp: each phase's distance from a straight line, in samples; "
+                         "first 32 bytes and distinct values per phase of each pattern")
+            for r in pattern(scope, a.host, raw, samples, f"{n} {name}"):
+                lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
+            tally.setdefault(name, []).append(True)
+            raw.flush()
+            continue
         gen = a.source == "gen" and scope.has_generator()
         if a.source == "gen" and not gen:
             print("mho-test: this unit has no generator; use --source comp", file=sys.stderr)

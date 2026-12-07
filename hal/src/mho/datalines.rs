@@ -66,6 +66,12 @@ pub fn mode(v: u16, test: bool) -> u16 {
     (v & !MODE_FIELD) | if test { MODE_TEST } else { MODE_NORMAL }
 }
 
+/// The ADC mode register's value `v` with its pattern field (bits 11:8) at `pattern`: 0x2 the normal data, 0x5 and
+/// 0x9 the two test patterns; only the low four bits of `pattern` count.
+pub fn mode_pattern(v: u16, pattern: u16) -> u16 {
+    (v & !MODE_FIELD) | ((pattern & 0xf) << 8)
+}
+
 /// The runs of equal bits in `bits` (taps 0..TAPS) with a change on both sides: (first tap, length, bit).
 fn bounded_runs(bits: &[bool; TAPS]) -> Vec<(usize, usize, bool)> {
     let mut runs = Vec::new();
@@ -871,6 +877,8 @@ mod tests {
         assert_eq!(select(0x1400_2301, 1), 0x1400_2301);
         assert_eq!(mode(0x520f, true), 0x550f);
         assert_eq!(mode(0x550f, false), 0x520f);
+        assert_eq!(mode_pattern(0x520f, 0x9), 0x590f);
+        assert_eq!(mode_pattern(0x590f, 0x12), 0x520f);
     }
 
     /// A unit whose lines pass from tap 5 to 24 on ADC 0 and 8 to 27 on ADC 1 (check bit clear), and keep what was loaded.
