@@ -353,7 +353,7 @@ impl Ui {
         if !self.auto_eye_identity(self.m.eye_src, &mut key, snapshot) {
             return None;
         }
-        // A selected rail is optional for timing but part of the automatic analysis identity.
+        // A selected rail is optional for timing but part of the automatic/background analysis identity.
         for companion in [self.m.eye_b, self.m.eye_rail] {
             key.push(companion.is_some() as u64);
             if let Some(id) = companion {
@@ -431,6 +431,17 @@ impl Ui {
     }
 
     pub(in crate::ui) fn eye_auto_poll(&mut self) {
+        // Observe a stopped channel gap even when no record is delivered.
+        if self.eye_open() && self.azr.eye_auto.pending_valid {
+            if let Some(missing) = self.eye_current_missing() {
+                self.azr.page.missing = Some(self.eye_missing_notice(missing));
+                self.azr.eye_auto.input_gap();
+            }
+        }
+        self.eye_auto_complete();
+    }
+
+    fn eye_auto_complete(&mut self) {
         let finished = self.azr.eye_auto.worker.as_mut().and_then(|worker| worker.poll().ok());
         let Some(finished) = finished else { return };
         let pending_valid = std::mem::take(&mut self.azr.eye_auto.pending_valid);
@@ -449,7 +460,10 @@ impl Ui {
             }
             // Keep only metadata while old work finishes, then submit the latest
             // source/settings without requiring another click or acquisition.
-            self.analyzer_update();
+            // Do not let the generic analyser update switch away from a missing channel.
+            if self.eye_current_missing().is_none() {
+                self.analyzer_update();
+            }
             return;
         }
         let newer_capture = self.auto_eye_key().as_ref() != Some(&finished.key);
@@ -482,7 +496,7 @@ impl Ui {
         if !self.azr.eye_auto.enabled && !large {
             return false;
         }
-        self.eye_auto_poll();
+        self.eye_auto_complete();
         let Some(key) = self.auto_eye_key() else {
             self.auto_eye_failure("No samples on the selected source; choose a loaded or active source".into());
             return true;

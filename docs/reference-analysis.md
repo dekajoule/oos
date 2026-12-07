@@ -173,10 +173,11 @@ next snapshot is being analyzed, and the page labels that capture explicitly.
 Source or analysis-setting changes reject obsolete work. In manual and automatic analysis, a missing source or clock
 is named on the page. The last plot and figures stay visible, marked Held; current remote Eye readings are unavailable
 (`9.9E37`). Work in flight across the gap is discarded, so a late completion cannot replace what is shown. A clear,
-a source step or a new reference during the gap drops the retained result and the notice together. A selected rail is part
-of the automatic analysis identity, so its absence invalidates the automatic result. Manual analysis can proceed
-without rail measurements. Moving the pane or panning a stopped record does not manufacture new captures or repeat
-the full analysis. Drawing uses a bounded raster while timing recovery retains native samples and edges.
+a source step or a new reference during the gap drops the retained result and the notice together. A selected rail is
+part of the analysis identity for automatic analysis and large records (analysed in the background, even in manual
+mode). Its absence invalidates those results. Only small manual analysis can proceed without rail measurements.
+Moving the pane or panning a stopped record does not manufacture new captures or repeat the full analysis. Drawing
+uses a bounded raster while timing recovery retains native samples and edges.
 
 An immutable reference's full-record Eye remains a snapshot of that file.
 Replaying successive viewports does not create independent full-record BER

@@ -269,8 +269,8 @@ See [noise and power definitions](../docs/reference-analysis.md#spectrum-noise-a
 
 White figures are measured, amber ones come from a model. Where data is missing the page says what it needs. When the
 source or clock goes missing, the last plot and figures stay on the page marked Held until the input returns. Remote
-Eye readings report unavailable (`9.9E37`) during that gap. A missing selected rail invalidates automatic analysis; manual analysis
-can proceed without rail measurements.
+Eye readings report unavailable (`9.9E37`) during that gap. A missing selected rail invalidates automatic analysis and
+large-record analysis (also in manual mode). Only small manual analysis can proceed without rail measurements.
 A bit rate that the record holds under two samples a bit for (one kept from a faster time base) is found again from the
 record when it came from one; a rate that was set stays, and the page asks for a faster time base.
 

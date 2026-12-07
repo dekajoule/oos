@@ -98,7 +98,7 @@ impl Ui {
     /// Current Eye figures, in page order. Empty before analysis or while a required input is missing.
     /// The page may still display the last result during that gap.
     pub fn eye_readings(&self) -> &[(&'static str, f64)] {
-        if self.azr.page.missing.is_some() {
+        if self.eye_current_missing().is_some() {
             &[]
         } else {
             &self.azr.page.readings

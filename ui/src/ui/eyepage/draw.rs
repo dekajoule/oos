@@ -78,7 +78,7 @@ impl Ui {
         btn(cv, settings, BTN, BTN_BORDER);
         cv.set_clip(Rect::new(settings.x + 5, settings.y, (settings.w - 23).max(1), settings.h));
         let scope = self.azr.eye_auto.snapshot_caption().unwrap_or_else(|| self.eye_source_mode_label().into());
-        let held = self.azr.page.missing.is_some() && !self.azr.page.readings.is_empty();
+        let held = self.eye_current_missing().is_some() && !self.azr.page.readings.is_empty();
         let caption = if held { format!("Held · {scope} · {rate}") } else { format!("{scope} · {rate}") };
         cv.text(&self.fonts().s, settings.x + 5, a.y + 18, &caption, if held { AMBER } else { TEXT });
         cv.no_clip();
@@ -226,7 +226,11 @@ impl Ui {
                 }
             }
         }
-        if let Some(missing) = &p.missing {
+        if let Some(missing) = self
+            .eye_current_missing()
+            .filter(|_| !p.readings.is_empty() || p.missing.is_some())
+            .map(|missing| self.eye_missing_notice(missing))
+        {
             let caption = if p.readings.is_empty() { missing[0].clone() } else { format!("Held: {}", missing[0]) };
             let width = (f.sb.width(&caption).max(f.s.width(&missing[1])) + 8).min(r.w);
             let row = f.sb.size.max(f.s.size) + 4;
