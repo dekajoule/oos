@@ -7,6 +7,7 @@ the guard of the job that signs. No network."""
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -225,16 +226,59 @@ class ReleaseSourcesSumsTests(unittest.TestCase):
         self.assertNotIn("one-1.0.tar.gz", r.stdout)
 
 
+def guard_of(job):
+    """The `if:` of a job in image.yml's text, a plain line or a folded block (`>-`), as one expression."""
+    lines = job.splitlines()
+    i = next(n for n, line in enumerate(lines) if line.startswith("    if:"))
+    head = lines[i][len("    if:"):].strip()
+    if head != ">-":
+        return head
+    block = []
+    for line in lines[i + 1:]:
+        if not line.startswith("      "):
+            break
+        block.append(line.strip())
+    return " ".join(block)
+
+
+def evaluate(expr, github):
+    """The guard's expression with GitHub's `==`, `&&`, `startsWith` and `format` for a made-up github context; only
+    these, so a new construct fails the test instead of being guessed."""
+    py = re.sub(r"\bgithub\.([a-z_]+)", r'github["\1"]', expr).replace("&&", " and ")
+    if re.search(r"\|\||!|\$\{\{", py):
+        raise ValueError(f"not understood: {expr}")
+    funcs = {"startsWith": lambda s, p: s.lower().startswith(p.lower()),
+             "format": lambda f, *a: re.sub(r"\{(\d+)\}", lambda m: str(a[int(m.group(1))]), f)}
+    return eval(py, {"__builtins__": {}}, {"github": github, **funcs})  # noqa: S307 - the tree's own text
+
+
 class SigningJobTests(unittest.TestCase):
-    def test_only_a_tag_push_of_image_yml_signs(self):
-        """draft-release holds the signing token: in a call from weekly.yml github.ref is the caller's, so a Weekly
-        started by hand on a tag would meet a test of the ref alone; the event of a call is the caller's too."""
-        text = IMAGE_YML.read_text()
-        job = text[text.index("\n  draft-release:\n"):]
-        guard = next(line.strip() for line in job.splitlines() if line.startswith("    if:"))
-        self.assertEqual(guard, "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
-        self.assertIn("id-token: write", job)
-        self.assertIn("tags: ['v*']", text)
+    """draft-release holds the signing token. In a call (workflow_call) the github context is the caller's: its event,
+    ref and workflow_ref. So only the push of a tag to image.yml itself may pass the guard."""
+
+    def setUp(self):
+        self.text = IMAGE_YML.read_text()
+        self.job = self.text[self.text.index("\n  draft-release:\n"):]
+        self.guard = guard_of(self.job)
+
+    def run_of(self, event, ref, workflow):
+        return evaluate(self.guard, {"event_name": event, "ref": ref, "repository": "dekajoule/oos",
+                                     "workflow_ref": f"dekajoule/oos/.github/workflows/{workflow}@{ref}"})
+
+    def test_the_tag_push_of_image_yml_signs(self):
+        self.assertTrue(self.run_of("push", "refs/tags/v0.2.4", "image.yml"))
+        self.assertIn("id-token: write", self.job)
+        self.assertIn("tags: ['v*']", self.text)
+
+    def test_nothing_else_signs(self):
+        for event, ref, workflow in (
+            ("workflow_dispatch", "refs/tags/v0.2.4", "weekly.yml"),  # Weekly by hand on a tag
+            ("push", "refs/tags/v0.2.4", "other.yml"),                # a caller started by the push of a tag
+            ("push", "refs/heads/main", "image.yml"),                 # a branch push of image.yml
+            ("workflow_dispatch", "refs/tags/v0.2.4", "image.yml"),   # image.yml by hand on a tag
+            ("schedule", "refs/heads/main", "weekly.yml"),            # the weekly run
+        ):
+            self.assertFalse(self.run_of(event, ref, workflow), (event, ref, workflow))
 
 
 if __name__ == "__main__":

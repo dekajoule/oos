@@ -170,12 +170,15 @@ jobs:
   # version. Nothing is published: the maintainer looks at the draft, adds the sources that a release carries
   # (tools/release-sources.sh names them, and the notes of the draft list them), and publishes it.
   # The attestation (ADR 0103) is signed with a token of this job only: id-token for the signing certificate of this
-  # workflow at the tag, attestations to store it on GitHub. No key of our own. Only a tag push of this file signs: in
-  # a call from weekly.yml github.ref and the event are the caller's, and a Weekly started by hand on a tag would pass
-  # a test of the ref alone (a re-run keeps the event push)
+  # workflow at the tag, attestations to store it on GitHub. No key of our own. Only a tag push of this file itself
+  # signs: in a call (workflow_call) the github context is the caller's, its event, ref and workflow_ref, so a Weekly
+  # started by hand on a tag fails the event, and a caller started by the push of a tag fails workflow_ref, which then
+  # names the caller's file (a re-run keeps all three)
   draft-release:
     needs: image
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      github.workflow_ref == format('{0}/.github/workflows/image.yml@{1}', github.repository, github.ref)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
