@@ -20,7 +20,8 @@ mod record;
 pub use levels::*;
 pub use record::resample as resample_record;
 pub use record::{
-    drawn_as_record, edge_near, places, sw_trig_level, to_record, trig_filtered, trig_mean, trigger_point,
+    drawn_as_record, edge_near, places, sw_trig_level, to_record, trig_filtered, trig_mean, trig_near_only,
+    trig_point_stands, trigger_point,
 };
 
 pub use oos_hal::Rng;
@@ -1023,6 +1024,7 @@ fn acquire_replay(
         reread: false,
         origin: None,
         drawn: false,
+        full_rate: false,
         range: Default::default(),
         seq: 1,
         dt: xinc,

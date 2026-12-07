@@ -47,6 +47,25 @@ pub fn trig_filtered(m: &Model) -> bool {
     matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject)
 }
 
+/// Whether the software trigger of frame `f` takes an edge only in the near window of the hardware point
+/// (`EdgeSeek::near`) instead of up to half a screen: the one rule of the record path (`edge_near`) and the fast path
+/// (`drawpipe::refine_edge`, trigger.md 7). With AC or LF-reject coupling (`trig_filtered`) a farther crossing of the
+/// software level is not the one the comparators fired on; the raw window of a deep record holds millions of samples;
+/// an edge trigger on a frame read at the full rate (`Frame::full_rate`) fired on the sample at the hardware point.
+pub fn trig_near_only(m: &Model, f: &Frame) -> bool {
+    trig_filtered(m) || crate::deepmeas::deep_raw_frame(f) || (f.full_rate && m.trig_type == TrigType::Edge)
+}
+
+/// Whether the hardware trigger point of frame `f` stands as its trigger where the samples show no edge (trigger.md 7):
+/// a filtered trigger path (coupling) can fire there, a deep raw window counts as triggered, and where only the near
+/// window counts every frame of Normal and Single was triggered (in Auto a frame read at the full rate may come from
+/// the timeout). For `edge_near` and `drawpipe::refine_edge`.
+pub fn trig_point_stands(m: &Model, f: &Frame) -> bool {
+    m.trig_coupling() != TrigCoup::Dc
+        || crate::deepmeas::deep_raw_frame(f)
+        || trig_near_only(m, f) && m.trig_mode != TrigMode::Auto
+}
+
 /// The software trigger of `to_record`: the event nearest the hardware trigger point as a fractional sample index
 /// of `f`, None without one (or in roll and scan).
 pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
@@ -78,20 +97,20 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
     let inp = oos_dsp::trigger::Input { ch: refs, dt: f.dt, hyst };
     let usable = m.trig_channels().iter().enumerate().all(|(c, &u)| !u || !refs[c].is_empty());
     // plain edge trigger on a channel
-    let smooth = (m.trig_type == TrigType::Edge
+    let plain = m.trig_type == TrigType::Edge
         && m.trig_line().is_none()
         && !f.roll
         && !f.scan
         && f.fixed_ti.is_none()
-        && f.ch[m.trig_src].len() > 1)
-        .then(|| edge_near(f, m, n, window, t_first))
-        .flatten();
+        && f.ch[m.trig_src].len() > 1;
+    let smooth = plain.then(|| edge_near(f, m, n, window, t_first)).flatten();
     let found = if let Some(t) = f.fixed_ti {
         // read again in STOP: the trigger of the record as it was shown
         Some(t)
     } else if f.roll || f.scan {
         None
-    } else if smooth.is_some() {
+    } else if smooth.is_some() || plain && trig_near_only(m, f) {
+        // the near window alone (`trig_near_only`): without an edge there, none farther away either
         smooth
     } else if let Some(n) = m.trig_line() {
         // the hardware trigger on an LA line: the analog samples cannot refine it. Without any edge on the line the
@@ -143,8 +162,9 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
 /// The plain edge trigger on a channel, for `trigger_point` and the sparse path: the edge of the set direction nearest
 /// the hardware point, on the signal smoothed to one screen point (fastdraw::edge_smooth; the hardware point is not
 /// always on the right edge, trigger.md 8), with the hysteresis of the hardware comparators. None without one. With AC
-/// or LF-reject coupling and on the raw window of a deep record only the near window counts (`EdgeSeek::near`, as the
-/// fast path's `drawpipe::refine_edge`), and without an edge there the hardware point stands (trigger.md 7).
+/// or LF-reject coupling, on the raw window of a deep record and on a frame read at the full rate only the near window
+/// counts (`trig_near_only`, as the fast path's `drawpipe::refine_edge`); without an edge there the hardware point
+/// stands (trigger.md 7), for a full-rate frame in Auto not: it may be a frame of the timeout.
 pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
     let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
     let screen = (window / f.dt).ceil() as usize;
@@ -155,15 +175,12 @@ pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> O
     let (first, last) = (-t_first / f.dt, len as f64 - 1.0 - (t_first + window) / f.dt);
     let fits = |t: f64| first > last || (first..=last).contains(&t);
     let seek = oos_dsp::edges::near::EdgeSeek::new(sw_trig_level(m, f), hyst, rising, either, screen / 2, col);
-    // a crossing of the software level far from the hardware point is not the one a filtered path fired on (moving
-    // there made the trace jump, and STOP kept that origin); a deep raw window holds millions of samples, of which the
-    // wide search read up to half a screen when no edge was near
-    let near_only = trig_filtered(m) || crate::deepmeas::deep_raw_frame(f);
-    let seek = if near_only { seek.near() } else { seek };
+    // a crossing of the software level far from the hardware point is not the one a filtered path or a full-rate read
+    // fired on (moving there made the trace jump, and STOP kept that origin); a deep raw window holds millions of
+    // samples, of which the wide search read up to half a screen when no edge was near
+    let seek = if trig_near_only(m, f) { seek.near() } else { seek };
     let found = oos_dsp::edges::near::edge_smooth_near(&f.ch[m.trig_src], f.pre, seek, fits).0;
-    // a filtered trigger path (coupling) can fire where the samples show no crossing of that level: the hardware
-    // point stands
-    found.or((near_only || m.trig_coupling() != TrigCoup::Dc).then_some(f.pre as f64))
+    found.or(trig_point_stands(m, f).then_some(f.pre as f64))
 }
 
 /// Whether the samples of frame `f` are minimum and maximum in turn: taken in Peak detect below the full rate (at the
@@ -351,6 +368,7 @@ mod tests {
             reread: false,
             origin: None,
             drawn: false,
+            full_rate: false,
             range: Default::default(),
             seq: 1,
             dt,
@@ -432,6 +450,7 @@ mod tests {
             reread: false,
             origin: None,
             drawn: false,
+            full_rate: false,
             range: Default::default(),
             seq: 1,
             dt: 1e-9,
@@ -477,6 +496,7 @@ mod tests {
             reread: false,
             origin: None,
             drawn: false,
+            full_rate: false,
             range: Default::default(),
             seq: 1,
             dt: 1e-9,
@@ -512,6 +532,7 @@ mod peak_detect {
             reread: false,
             origin: None,
             drawn: false,
+            full_rate: false,
             range: Default::default(),
             seq: 1,
             dt: 20e-9,
@@ -679,6 +700,7 @@ mod bench {
                 reread: false,
                 origin: None,
                 drawn: false,
+                full_rate: false,
                 range: Default::default(),
                 seq: 1,
                 dt,

@@ -885,6 +885,7 @@ fn scan_picture_wraps_and_fills_the_screen() {
         reread: false,
         origin: None,
         drawn: false,
+        full_rate: false,
         range: Default::default(),
         seq: 1,
         dt: 1e-3,
@@ -1658,6 +1659,43 @@ fn live_batches_need_no_stream_padding() {
     }
     assert!(checked > 1000 && la_seen, "{} set-ups checked, LA among them: {}", checked, la_seen);
     assert!(bad.is_empty(), "{} padded set-ups, e.g. {:?}", bad.len(), &bad[..bad.len().min(8)]);
+}
+
+// Break it catches: a decimated read flagged as one at the full rate (its trigger refinement would no longer search
+// up to half a screen), a full-rate read, raw or through the live compression, of one, two or four channels not
+// flagged, or the codes path's frame (`codes_into`) flagged otherwise than the decode's.
+#[test]
+fn a_read_at_the_full_rate_says_so() {
+    for (mask, rate, compress, full) in [
+        (1, 1_250_000_000u64, 1, true),
+        (1, 1_250_000_000, 4, true),
+        (3, 625_000_000, 1, true),
+        (0xf, 312_500_000, 8, true),
+        (1, 625_000_000, 1, false),
+        (1, 625_000_000, 4, false),
+        (3, 312_500_000, 1, false),
+        (0xf, 1_000_000, 1, false),
+    ] {
+        let r = hz::ratio(mask);
+        let p = hz::Params {
+            ratio: r,
+            rate,
+            memsel: 8000,
+            dot_fs: (1e15 / rate as f64) as u64,
+            seg: 0,
+            max_frames: 1,
+            pre: 4000,
+            post: 4000,
+        };
+        let s = Settings { mask, window: None, compress, header: false, ..Settings::default() };
+        let bytes = vec![0x5au8; oos_hal::dho::seq::frame_bytes(&s, &p)];
+        let f = decode(&bytes, &s, &p, 1);
+        assert_eq!((f.full_rate, f.envelope), (full, compress > 1), "mask {mask:#x} {rate} Sa/s k {compress}");
+        let mut g = Frame::default();
+        if super::decode::codes_into(&bytes, &s, &p, 1, &mut g).is_some() {
+            assert_eq!(g.full_rate, full, "codes path: mask {mask:#x} {rate} Sa/s");
+        }
+    }
 }
 
 #[test]
