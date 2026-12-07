@@ -246,3 +246,14 @@ fn by_frequency_the_numbers_are_the_rows_and_change_only_with_the_lines() {
     t.order(false);
     assert_eq!(numbers(&t), [(1000.0, 1), (2000.0, 2), (3000.0, 3)]);
 }
+
+#[test]
+fn fit_shrinks_the_rows_kept_to_the_lines_listed() {
+    let mut t = Tracker::default();
+    t.update(CH1, false, &grid(), &[m(1000.0, -10.0), m(2000.0, -20.0), m(3000.0, -30.0)], 0.0);
+    repeat(&mut t, &[m(1000.0, -10.0), m(3000.0, -30.0)], 0.1, 0.25 + RELEASE_S, 0.1);
+    assert_eq!((t.rows().count(), t.kept()), (2, 3), "the row of the line gone stays free");
+    t.fit();
+    assert_eq!(t.kept(), 2);
+    assert_eq!(numbers(&t), [(1000.0, 1), (3000.0, 2)]);
+}

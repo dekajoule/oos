@@ -224,6 +224,53 @@ fn the_peak_list_keeps_its_rows_and_facts_in_place() {
     }
 }
 
+/// The square's spectrum in the full view, computed at once.
+fn square_spectrum() -> Ui {
+    let mut u = crate::ui::testkit::demo_ui();
+    u.m.view = AView::Spectrum;
+    u.step(0.04);
+    square_on_ch1(&mut u);
+    u.relayout();
+    u.analyzer_update();
+    u
+}
+
+/// A change of a setting (`ana_restart`) keeps no empty rows from before: the rows kept free shrink to the lines listed
+/// now, which keep their numbers.
+#[test]
+fn a_settings_restart_keeps_no_empty_peak_rows() {
+    let mut u = square_spectrum();
+    let sp = u.azr.spec.clone().expect("a spectrum");
+    let all: Vec<_> = u.azr.peak_rows.rows().map(|r| r.m).collect();
+    assert!(all.len() >= 3, "{:?}", all);
+    // the fundamental alone for longer than a line is held: the rows of the others stay free
+    let t0 = u.now;
+    for k in 1..=20 {
+        u.azr.peak_rows.update(WaveId::Ch(0), false, &sp, &all[..1], t0 + 0.1 * k as f64);
+    }
+    assert_eq!(u.azr.peak_rows.rows().count(), 1);
+    assert_eq!(u.azr.peak_rows.kept(), all.len());
+    u.now = t0 + 2.5;
+    u.ana_restart();
+    let rows: Vec<_> = u.azr.peak_rows.rows().map(|r| (r.m.f, r.n)).collect();
+    assert_eq!(rows, [(all[0].f, 1)], "the same spectrum: the fundamental keeps its row, the others qualify again");
+    assert_eq!(u.azr.peak_rows.kept(), 1);
+}
+
+/// With a limit line the list has a Worst row from the start: a dash until a trace went over.
+#[test]
+fn the_worst_of_a_limit_line_is_a_dash_until_a_trace_went_over() {
+    let mut u = square_spectrum();
+    let sp = u.azr.spec.clone().expect("a spectrum");
+    let worst = |u: &Ui| u.spec_facts(&sp, false).into_iter().find(|(l, _)| l == "Worst").map(|(_, v)| v);
+    assert_eq!(worst(&u), None, "no limit line");
+    u.azr.limit = Some(oos_dsp::spectrum::limit_from(&sp, 10.0, 8));
+    (u.azr.limit_n, u.azr.limit_over, u.azr.limit_worst) = (0, 0, None);
+    assert_eq!(worst(&u).as_deref(), Some("-"));
+    u.azr.limit_worst = Some((600e3, 2.5));
+    assert!(worst(&u).is_some_and(|v| v.starts_with("+2.5 dB 600")), "{:?}", worst(&u));
+}
+
 #[test]
 fn the_sort_button_works_by_touch_in_pane_and_view() {
     let mut u = crate::ui::testkit::demo_ui();

@@ -213,9 +213,11 @@ impl Ui {
         true
     }
 
-    /// After a change of an analyser's setting: the averaging and the waterfall start again, the page updates.
+    /// After a change of an analyser's setting: the averaging and the waterfall start again, the peak list keeps no
+    /// empty rows from before, the page updates.
     pub(in crate::ui) fn ana_restart(&mut self) {
         self.spec_restart();
+        self.azr.peak_rows.fit();
         if let Some(w) = &mut self.azr.wf {
             w.clear();
         }

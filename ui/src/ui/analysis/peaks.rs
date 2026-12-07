@@ -20,6 +20,7 @@
 //! The time is the UI's clock (`Ui::now`), handed in; `Ui::azr.peaks` keeps the raw lines of the last update.
 
 use super::WaveId;
+use crate::{gfx::Rgb, ui::DIM};
 use oos_dsp::spectrum::{Marker, Spectrum};
 
 /// A line is seen this long before it is listed, s.
@@ -54,6 +55,17 @@ pub(in crate::ui) struct Row {
     pub(in crate::ui) held: bool,
 }
 
+impl Row {
+    /// `c` for a line that is there, dim for a held one.
+    pub(in crate::ui) fn ink(&self, c: Rgb) -> Rgb {
+        if self.held {
+            DIM
+        } else {
+            c
+        }
+    }
+}
+
 /// What the lines belong to: the source, the pane (or the view), the start and the step of the frequency grid.
 type Key = (WaveId, bool, f64, f64);
 
@@ -79,6 +91,11 @@ impl Tracker {
     /// Rows the list keeps free: the most it listed at once since the start, empty rows included.
     pub(in crate::ui) fn kept(&self) -> usize {
         self.kept
+    }
+
+    /// The settings changed: the rows kept free shrink to the lines listed now, which keep their rows and numbers.
+    pub(in crate::ui) fn fit(&mut self) {
+        self.kept = self.rows().count();
     }
 
     /// The rows of the list in its order, a line that went missing a moment ago with its last values.
