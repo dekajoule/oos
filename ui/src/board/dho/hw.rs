@@ -399,7 +399,7 @@ impl<P: port::Port> Loop<P> {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
             return;
         }
-        let Some((hold, final_req)) = self.hold_step(last_read.as_ref(), stamp) else { return };
+        let Some((hold, final_req)) = self.hold_step(last_read.as_ref(), &req.want, stamp) else { return };
         if self.armed.unconfirmed {
             self.clock.sleep_us(20_000);
             return;
@@ -479,24 +479,35 @@ impl<P: port::Port> Loop<P> {
         self.batch_pass((&s, &p), &req, (hold, final_req), (stamp, last_read));
     }
 
-    /// STOP (`stop.rs`) at the top of a pass: the hold, once, with the newest frame read raw where it is wanted (the
-    /// views are read again from the stored record later in the pass), and what the hardware confirmed of it; a hold
-    /// also ends a completed SINGLE's takeover deadline. The screen's hold and final-frame request as read; None when
-    /// a failed read ends the pass.
-    fn hold_step(&mut self, last_read: Option<&batch::Fresh>, stamp: u64) -> Option<(bool, u64)> {
+    /// STOP (`stop.rs`) at the top of a pass, in every mode: the hold, once, with the newest frame read raw where it is
+    /// wanted (the views are read again from the stored record later in the pass), and what the hardware confirmed of
+    /// it; a hold also ends the takeover deadline of the SINGLE completed under `stamp`, and a request (`want`) that no
+    /// longer shows that SINGLE ends its takeover. The screen's hold and final-frame request as read; None when a
+    /// failed read ends the pass.
+    fn hold_step(&mut self, last_read: Option<&batch::Fresh>, want: &Settings, stamp: u64) -> Option<(bool, u64)> {
         let (hold, final_req, deep_want) = {
             let g = lock(&self.out);
             (g.hold, g.final_req, g.deep_raw)
         };
         if hold {
-            // the screen holds: it took a completed SINGLE's record, whose deadline ends here (also on the passes that
-            // only read views again)
-            if self.batch.single_wait.take().is_some() {
+            // the screen holds: it took the record of the SINGLE completed under this press, whose deadline ends here
+            // (also on the passes that only read views again)
+            if self.batch.single_wait.take().is_some_and(|(st, _)| st == stamp) {
                 self.stop.set_takeover(Takeover::Taken);
             }
         } else {
-            // a RUN or SINGLE taken: what the hardware confirmed of the STOP before is over
+            // a RUN or SINGLE taken: what the hardware confirmed of the STOP before is over, and so is the takeover of
+            // a SINGLE the request no longer shows (roll, scan and segments included)
             self.stop.running();
+            if single_wants_more(want, self.batch.single_done, stamp) {
+                self.batch.single_wait = None;
+                self.stop.set_takeover(Takeover::None);
+            }
+        }
+        if hold && self.stop.paused && !self.armed.unconfirmed {
+            // a STOP while arming is still paused from the one before (roll, scan, segments, or a RUN that waited at
+            // the start gate): nothing was armed since, so nothing to stop
+            self.stop.confirm(false, false, &self.out);
         }
         if hold && (!self.stop.paused || self.armed.unconfirmed) {
             let pulse = self.armed.is_some() || self.armed.unconfirmed;
@@ -522,7 +533,8 @@ impl<P: port::Port> Loop<P> {
     fn single_complete(&mut self, b: &Settings, stamp: u64) -> bool {
         use oos_hal::dho::boot::Clock;
         if single_wants_more(b, self.batch.single_done, stamp) {
-            // a RUN or SINGLE arms: the takeover of an earlier SINGLE is over
+            // a RUN or SINGLE arms: the takeover of an earlier SINGLE is over, and so is its deadline
+            self.batch.single_wait = None;
             self.stop.set_takeover(Takeover::None);
             return false;
         }

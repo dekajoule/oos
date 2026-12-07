@@ -506,9 +506,10 @@ timeouts enter recovery. Other I/O errors do not increment this counter.
 
 `:SYSTem:STATe?`'s `acq stop` is what the hardware confirmed of a STOP the screen holds: `running` (no STOP held),
 `observed` (the stop pulse went out and the FSM's STOPPED status was seen), `unarmed` (nothing was armed, so nothing
-was stopped or polled), `unconfirmed` (the stop pulse went out and STOPPED was not seen: asked, not confirmed). Its
+was stopped or polled; always so in roll, scan and hardware segments, which the thread does not track as armed, and
+for a STOP while a RUN still waits for the stopped run), `unconfirmed` (the stop pulse went out and STOPPED was not seen: asked, not confirmed). Its
 `single takeover` is the screen taking the record of a completed SINGLE: `none`, `waiting`, `taken`, `missed` (not
-within 3 s; the record stays queued and nothing is armed). Both end at the next RUN or SINGLE
+within 3 s; the record stays queued and nothing is armed). Both end at the next RUN or SINGLE, in every mode
 ([acquisition-start.md](protocols/acquisition-start.md#retained-slots-and-stop-confirmation)). Demo and replay answer
 `running` and `none`.
 

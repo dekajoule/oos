@@ -511,7 +511,9 @@ seen, on the first poll or a retry; `unarmed` when nothing was armed, so no puls
 `unconfirmed` when a pulse went out and STOPPED was not seen within the poll's bound. An unconfirmed STOP is logged
 at its first failed poll (`STOP not confirmed: ...`), not only after the retries; a retry that sees STOPPED logs
 `STOP observed after a retry`. A recovery that reconfigures ends the retries and acknowledges the STOP, which stays
-`unconfirmed`, as STOPPED was never seen. The state ends at the next RUN or SINGLE the thread takes.
+`unconfirmed`, as STOPPED was never seen. Roll, scan and hardware segments are not tracked as armed, so a STOP there is
+`unarmed`; so is a STOP that comes while a RUN still waits for the stopped run (nothing was armed since). The state
+ends at the next RUN or SINGLE the thread takes, in every mode.
 `:TRIGger:STATus?` answers `STOP` in all three, as the stock firmware does for the screen's run state;
 `:SYSTem:STATe?` tells them apart (`acq stop running|observed|unarmed|unconfirmed`, [scpi.md](../scpi.md)). Host
 policy, not yet verified on hardware.
@@ -530,7 +532,9 @@ measurements use it, and RUN restores it until a new eligible record arrives. A 
 diagnostic deadline for UI takeover without a deadline for an absent trigger. Its queued record stays available and
 it stays unarmed after the diagnostic. Every pass the screen holds ends the deadline, also one that only reads a view
 again, so a hold released under the same press reports nothing. `:SYSTem:STATe?` shows the takeover as
-`single takeover none|waiting|taken|missed`; a late hold keeps `missed`, and the next RUN or SINGLE that arms ends it.
+`single takeover none|waiting|taken|missed`; a late hold keeps `missed`. A RUN or SINGLE ends the takeover and its
+deadline, in every mode, as soon as the request no longer shows the completed SINGLE, so a STOP after `:SINGle;:RUN`
+is no takeover.
 The automatic ADC core trim writes offsets, so it waits while a completed SINGLE's record is the one shown, as it does
 in STOP, until the next RUN or SINGLE. These policies are host-tested, not yet verified on hardware.
 
