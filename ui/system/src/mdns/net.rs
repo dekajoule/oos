@@ -11,8 +11,17 @@ use std::io;
 use std::net::UdpSocket;
 use std::os::fd::{AsRawFd, FromRawFd};
 
+/// The IPv4 socket options that put the receiving interface and the destination address of each packet into the
+/// control messages of `recvmsg` (`v4_info` reads them). Linux and macOS send both in one IP_PKTINFO message.
+/// FreeBSD, DragonFly, OpenBSD and NetBSD have no IP_PKTINFO to receive with: they send the destination
+/// (IP_RECVDSTADDR) and the interface (IP_RECVIF) as two messages.
+#[cfg(not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd")))]
+const V4_INFO: &[libc::c_int] = &[libc::IP_PKTINFO];
+#[cfg(any(target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd"))]
+const V4_INFO: &[libc::c_int] = &[libc::IP_RECVDSTADDR, libc::IP_RECVIF];
+
 /// A UDP socket on port 5353 that the system's own responder (a host with one) may share: SO_REUSEADDR and
-/// SO_REUSEPORT before the bind, the receiving interface with each packet (PKTINFO).
+/// SO_REUSEPORT before the bind, the receiving interface and destination with each packet (`V4_INFO`, PKTINFO).
 fn open(v6: bool) -> io::Result<UdpSocket> {
     let fam = if v6 { libc::AF_INET6 } else { libc::AF_INET };
     // SAFETY: plain system calls on a descriptor owned here; the address structures are fully initialised
@@ -32,7 +41,9 @@ fn open(v6: bool) -> io::Result<UdpSocket> {
             a.sin6_port = PORT.to_be();
             libc::bind(fd, &a as *const _ as *const libc::sockaddr, std::mem::size_of_val(&a) as libc::socklen_t)
         } else {
-            opt(&s, libc::IPPROTO_IP, libc::IP_PKTINFO, 1)?;
+            for &o in V4_INFO {
+                opt(&s, libc::IPPROTO_IP, o, 1)?;
+            }
             let mut a: libc::sockaddr_in = std::mem::zeroed();
             a.sin_family = libc::AF_INET as libc::sa_family_t;
             a.sin_port = PORT.to_be();
@@ -209,7 +220,64 @@ pub(super) fn wait(wake: &UnixStream, [v4, v6]: [std::os::fd::RawFd; 2], ms: i32
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
 }
 
-/// One packet with the interface it came in on and its destination (IP_PKTINFO / IPV6_PKTINFO).
+/// Where an IPv4 packet went, from one IPPROTO_IP control message of type `kind` with its `data`: the interface it
+/// came in on (`index`) and whether its destination was a group (`group`). The data is read as bytes at the offsets of
+/// the `libc` structs, so a message shorter than its struct is left alone instead of read past; a message of another
+/// type changes nothing. macOS has both forms, which lets its tests read the BSD form from its own kernel.
+fn v4_info(kind: libc::c_int, data: &[u8], index: &mut u32, group: &mut bool) {
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd")))]
+    v4_pktinfo(kind, data, index, group);
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    v4_dstaddr_recvif(kind, data, index, group);
+}
+
+/// `N` bytes of `data` at `offset`, if it has them.
+fn bytes_at<const N: usize>(data: &[u8], offset: usize) -> Option<[u8; N]> {
+    data.get(offset..offset.checked_add(N)?)?.try_into().ok()
+}
+
+/// IP_PKTINFO: an `in_pktinfo` with the interface and the destination in the IP header.
+#[cfg(not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd")))]
+fn v4_pktinfo(kind: libc::c_int, data: &[u8], index: &mut u32, group: &mut bool) {
+    if kind != libc::IP_PKTINFO {
+        return;
+    }
+    // ipi_ifindex is an int on Linux, an unsigned int on macOS: four bytes either way
+    let i = bytes_at::<4>(data, std::mem::offset_of!(libc::in_pktinfo, ipi_ifindex));
+    let a = bytes_at::<4>(data, std::mem::offset_of!(libc::in_pktinfo, ipi_addr));
+    if let (Some(i), Some(a)) = (i, a) {
+        *index = u32::from_ne_bytes(i);
+        *group = Ipv4Addr::from(a).is_multicast();
+    }
+}
+
+/// IP_RECVDSTADDR: the destination, an `in_addr`; IP_RECVIF: the interface, a `sockaddr_dl` with a 16-bit index.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn v4_dstaddr_recvif(kind: libc::c_int, data: &[u8], index: &mut u32, group: &mut bool) {
+    if kind == libc::IP_RECVDSTADDR {
+        if let Some(a) = bytes_at::<4>(data, 0) {
+            *group = Ipv4Addr::from(a).is_multicast();
+        }
+    } else if kind == libc::IP_RECVIF {
+        if let Some(i) = bytes_at::<2>(data, std::mem::offset_of!(libc::sockaddr_dl, sdl_index)) {
+            *index = u32::from(u16::from_ne_bytes(i));
+        }
+    }
+}
+
+/// One packet with the interface it came in on and its destination (`v4_info` / IPV6_PKTINFO).
 fn recv_on(s: &UdpSocket, buf: &mut [u8]) -> Option<Got> {
     // SAFETY: recvmsg fills the buffers given; the control messages are read within the length it reports
     unsafe {
@@ -247,10 +315,14 @@ fn recv_on(s: &UdpSocket, buf: &mut [u8]) -> Option<Got> {
         let mut c = libc::CMSG_FIRSTHDR(&mh);
         while !c.is_null() {
             let h = &*c;
-            if h.cmsg_level == libc::IPPROTO_IP && h.cmsg_type == libc::IP_PKTINFO {
-                let pi = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const libc::in_pktinfo);
-                index = pi.ipi_ifindex as u32;
-                group = Ipv4Addr::from(u32::from_be(pi.ipi_addr.s_addr)).is_multicast();
+            if h.cmsg_level == libc::IPPROTO_IP {
+                // the message's own length, but not past what recvmsg wrote into the buffer
+                let data = libc::CMSG_DATA(c);
+                let end = (ctl.as_ptr() as usize).saturating_add(mh.msg_controllen as usize);
+                let len = (h.cmsg_len as usize)
+                    .saturating_sub(libc::CMSG_LEN(0) as usize)
+                    .min(end.saturating_sub(data as usize));
+                v4_info(h.cmsg_type, std::slice::from_raw_parts(data, len), &mut index, &mut group);
             } else if h.cmsg_level == libc::IPPROTO_IPV6 && h.cmsg_type == libc::IPV6_PKTINFO {
                 let pi = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const libc::in6_pktinfo);
                 index = pi.ipi6_ifindex as u32;
@@ -269,9 +341,129 @@ fn recv_on(s: &UdpSocket, buf: &mut [u8]) -> Option<Got> {
 
 #[cfg(test)]
 mod tests {
-    use super::v6_socket;
+    use super::{opt, recv_on, v4_info, v6_socket};
     use std::io;
-    use std::net::UdpSocket;
+    use std::mem::offset_of;
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    /// Runs `v4_info` over messages in order, from interface 9 and a group destination.
+    fn read(msgs: &[(libc::c_int, &[u8])]) -> (u32, bool) {
+        let (mut index, mut group) = (9, true);
+        for &(kind, data) in msgs {
+            v4_info(kind, data, &mut index, &mut group);
+        }
+        (index, group)
+    }
+
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd")))]
+    fn pktinfo(index: u32, dst: [u8; 4]) -> Vec<u8> {
+        let mut b = vec![0u8; std::mem::size_of::<libc::in_pktinfo>()];
+        let i = offset_of!(libc::in_pktinfo, ipi_ifindex);
+        b[i..i + 4].copy_from_slice(&index.to_ne_bytes());
+        let a = offset_of!(libc::in_pktinfo, ipi_addr);
+        b[a..a + 4].copy_from_slice(&dst);
+        b
+    }
+
+    /// A `sockaddr_dl` of the interface `index`, cut after the index as a short one from a kernel may be.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    fn sockaddr_dl(index: u16) -> Vec<u8> {
+        let i = offset_of!(libc::sockaddr_dl, sdl_index);
+        let mut b = vec![0u8; i + 2];
+        b[i..].copy_from_slice(&index.to_ne_bytes());
+        b
+    }
+
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "openbsd", target_os = "netbsd")))]
+    #[test]
+    fn one_pktinfo_message_gives_the_interface_and_the_destination() {
+        assert_eq!(read(&[(libc::IP_PKTINFO, &pktinfo(3, [192, 0, 2, 7]))]), (3, false));
+        assert_eq!(read(&[(libc::IP_PKTINFO, &pktinfo(4, [224, 0, 0, 251]))]), (4, true));
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    #[test]
+    fn recvdstaddr_and_recvif_give_the_destination_and_the_interface_apart() {
+        let dl = sockaddr_dl(5);
+        assert_eq!(read(&[(libc::IP_RECVIF, &dl), (libc::IP_RECVDSTADDR, &[192, 0, 2, 7])]), (5, false));
+        assert_eq!(read(&[(libc::IP_RECVDSTADDR, &[224, 0, 0, 251]), (libc::IP_RECVIF, &dl)]), (5, true));
+    }
+
+    #[test]
+    fn a_short_message_or_one_of_another_type_changes_nothing() {
+        for &kind in super::V4_INFO {
+            assert_eq!(read(&[(kind, &[])]), (9, true));
+            assert_eq!(read(&[(kind, &[1])]), (9, true));
+        }
+        assert_eq!(read(&[(libc::IP_TTL, &[0; 64])]), (9, true));
+    }
+
+    /// The index of the interface with 127.0.0.1.
+    fn loopback() -> u32 {
+        let lo = crate::ifaddrs::list().into_iter().find(|e| e.v4() == Some(Ipv4Addr::LOCALHOST));
+        lo.expect("no interface with 127.0.0.1").index
+    }
+
+    /// Sends one packet from 127.0.0.1 to `to` (the port of `rx`, at 127.0.0.1 or the mDNS group joined on loopback)
+    /// and reads it on `rx`, which asked for `opts`: its interface and whether it went to the group, as `recv_on`
+    /// reads them from this host's kernel.
+    fn round_trip(opts: &[libc::c_int], to_group: bool) -> (u32, bool) {
+        let rx = UdpSocket::bind("0.0.0.0:0").unwrap();
+        for &o in opts {
+            opt(&rx, libc::IPPROTO_IP, o, 1).unwrap();
+        }
+        let port = rx.local_addr().unwrap().port();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = if to_group {
+            rx.join_multicast_v4(&super::GROUP4, &Ipv4Addr::LOCALHOST).unwrap();
+            tx.set_multicast_loop_v4(true).unwrap();
+            opt(&tx, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, i32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()))
+                .unwrap();
+            super::GROUP4
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        tx.send_to(b"oos", (to, port)).unwrap();
+        let mut buf = [0u8; 16];
+        for _ in 0..200 {
+            if let Some((n, from, index, group)) = recv_on(&rx, &mut buf) {
+                assert_eq!((&buf[..n], from), (&b"oos"[..], tx.local_addr().unwrap()));
+                return (index, group);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the packet to {} did not come back", to);
+    }
+
+    /// The options the responder asks for, with this host's kernel: a packet to this host's own address is no group
+    /// packet, and it names the interface it came in on.
+    #[test]
+    fn the_kernel_names_interface_and_destination_of_a_packet() {
+        assert_eq!(round_trip(super::V4_INFO, false), (loopback(), false));
+    }
+
+    /// The same for a packet to the mDNS group, and for the BSD form (IP_RECVDSTADDR and IP_RECVIF), which macOS
+    /// sends too: so a Mac proves the path of FreeBSD, DragonFly, OpenBSD and NetBSD against a real kernel.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_names_interface_and_destination_in_both_forms_on_macos() {
+        let bsd = [libc::IP_RECVDSTADDR, libc::IP_RECVIF];
+        assert_eq!(round_trip(super::V4_INFO, true), (loopback(), true));
+        assert_eq!(round_trip(&bsd, false), (loopback(), false));
+        assert_eq!(round_trip(&bsd, true), (loopback(), true));
+    }
 
     #[test]
     fn no_ipv6_socket_is_opened_while_ipv6_is_off() {
