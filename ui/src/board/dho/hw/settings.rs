@@ -81,7 +81,7 @@ fn points_in(span_fs: i128, rate: u64) -> i128 {
     (span_fs * rate as i128 + hz::FS - 1) / hz::FS
 }
 
-/// Auto memory Screen (ADR 0103): the Auto record `s` (Extended) shortened to the screen and its margin of
+/// Auto memory Screen (ADR 0104): the Auto record `s` (Extended) shortened to the screen and its margin of
 /// `screen_margin`, at the rate Extended takes (`Settings::sample_rate`, `hz::at_rate`: by `hz::prep`'s rule the
 /// shorter record would ask for another rate, mostly one no divider makes). A trigger delay lengthens it to reach from
 /// a division beyond the trigger to the delayed screen, as `delay_depth` does. `s` stays as it is where the record

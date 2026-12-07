@@ -35,7 +35,7 @@ pub enum AcqMode {
     HiRes,
 }
 
-/// How long the record of Auto memory depth is (`Model::auto_depth`, ADR 0103). Extended: the record the time base
+/// How long the record of Auto memory depth is (`Model::auto_depth`, ADR 0104). Extended: the record the time base
 /// gives (at most 100 k points live, more with a trigger delay). Screen: the screen and an eighth at the same sample
 /// rate, where that is shorter, for more records a second at slow time bases.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

@@ -120,7 +120,7 @@ pub const AUTO_DEPTH: [Setting; 1] = [Setting {
     label: "Auto memory",
     #[cfg(test)]
     doc:
-        "The record of Auto memory depth on the hardware (docs/adr/code/0103). Extended (the default): the record the \
+        "The record of Auto memory depth on the hardware (docs/adr/code/0104). Extended (the default): the record the \
           time base gives, up to 100 k points, more with a trigger delay. Screen: the screen and an eighth at the \
           sample rate Extended takes, where that is shorter and the dividers allow it, so more records a second at \
           slow time bases; not with the LA on, nor in roll and scan. A fixed depth keeps the setting. The menu \

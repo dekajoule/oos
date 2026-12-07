@@ -1,4 +1,4 @@
-# ADR 0103: Auto memory depth has a record policy, Extended by default, Screen at the same rate
+# ADR 0104: Auto memory depth has a record policy, Extended by default, Screen at the same rate
 
 - Status: proposed
 - Date: 2026-12-07
