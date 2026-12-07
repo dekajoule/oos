@@ -615,6 +615,32 @@ fn a_flood_of_connections_is_bounded_and_answered_503() {
     assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "{r}");
 }
 
+/// Break it catches: a pass that takes, and refuses, every connection waiting at the listener, so a flood that keeps
+/// coming holds the frame loop in one pass for as long as it lasts.
+#[test]
+fn one_pass_takes_at_most_max_accepts_and_the_next_the_rest() {
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    let port = h.port().unwrap();
+    // all connected before the first pass (the kernel completed them): they wait in the listener's backlog
+    let flood: Vec<TcpStream> =
+        (0..MAX_ACCEPTS + 8).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+    assert_eq!(h.accept_new(), MAX_ACCEPTS, "the first pass takes no more than its bound");
+    assert_eq!(h.pending.len(), MAX_PER_PEER, "the ones held, the others refused");
+    let until = std::time::Instant::now() + HANG;
+    let mut rest = 0;
+    while rest < 8 {
+        assert!(std::time::Instant::now() < until, "{rest} of the rest taken");
+        let n = h.accept_new();
+        assert!(n <= MAX_ACCEPTS);
+        rest += n;
+    }
+    assert_eq!(rest, 8, "the next passes take the rest from the backlog");
+    assert_eq!(h.accept_new(), 0, "nothing more waits");
+    assert_eq!(h.pending.len(), MAX_PER_PEER);
+    drop(flood);
+}
+
 /// Break it catches: a large reply built and held whatever the others hold; a reply that can never fit answered 503,
 /// so the client asks again for ever; a small reply of another client refused beside a large one refused.
 #[test]

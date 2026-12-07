@@ -291,6 +291,11 @@ impl SenderGroup {
         self.lock().conns.len()
     }
 
+    /// The server was switched off (`close`): an answer through this group is not given any more.
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
     /// The server is switched off: no more senders, and the connections of those running are shut.
     pub fn close(&self) {
         let mut g = self.lock();

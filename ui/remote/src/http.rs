@@ -74,6 +74,10 @@ const MAX_PENDING: usize = 8;
 const MAX_PER_PEER: usize = 6;
 /// The longest request head: no more is read before its end is in; a longer one is answered 431.
 const MAX_HEAD: usize = 16 << 10;
+/// Connections taken from the listener in one pass at most, the refused ones among them: a flood that keeps coming
+/// waits in the kernel's backlog for the next passes, and one pass stays short for the screen and the requests
+/// already being read.
+const MAX_ACCEPTS: usize = 32;
 /// Refused connections waiting for their client to close after the answer (`Http::closing`), and how long at most.
 const MAX_CLOSING: usize = 16;
 const LINGER: Duration = Duration::from_secs(2);
@@ -597,11 +601,14 @@ impl<U: Send + 'static> Http<U> {
     }
 
     /// Takes the connections waiting at the listener, up to `MAX_PENDING` and `MAX_PER_PEER` (`admit`); 503 to the
-    /// others.
-    fn accept_new(&mut self) {
-        let Some(l) = &self.l else { return };
+    /// others. At most `MAX_ACCEPTS` a pass, the rest stays in the backlog; the number taken.
+    fn accept_new(&mut self) -> usize {
+        let Some(l) = &self.l else { return 0 };
         let mut refused = Vec::new();
-        while let Ok((s, peer)) = l.accept() {
+        let mut taken = 0;
+        while taken < MAX_ACCEPTS {
+            let Ok((s, peer)) = l.accept() else { break };
+            taken += 1;
             let _ = s.set_nonblocking(false);
             let peer = client(peer.ip());
             let same = self.pending.iter().filter(|p| p.peer == peer).count();
@@ -616,6 +623,7 @@ impl<U: Send + 'static> Http<U> {
         for (s, why) in refused {
             self.refuse_now(s, "503 Service Unavailable", "busy, try again", false, why);
         }
+        taken
     }
 
     /// Answers the complete request of connection `i`; false when the connection was handed on and is gone.
