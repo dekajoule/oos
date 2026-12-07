@@ -199,7 +199,10 @@ own that uses `poll` to wait for packets, timers, settings changes or shutdown w
 channel while off. There is no avahi on the image. It listens on UDP port 5353 at 224.0.0.251 and, with
 `net.ipv6 = on` (section 8), at ff02::fb, on every interface that is up, has an address and takes
 multicast (eth0, wlan0), and looks at the interfaces every 2 s: a cable plugged in later, DHCP after the link-local
-address, a WLAN stick.
+address, a WLAN stick. With each packet it reads the interface it came in on and whether it was sent to the group or
+to the scope itself: on Linux (the scope) and macOS from one IP_PKTINFO message, on FreeBSD, DragonFly, OpenBSD and
+NetBSD (oos-ui on such a computer) from IP_RECVDSTADDR and IP_RECVIF, which those systems send instead
+(`ui/system/src/mdns/net.rs`).
 
 | name | type | data |
 |---|---|---|
@@ -248,8 +251,10 @@ over IPv4 as well. With mDNS the web remote is at `http://<name>.local:8080` (th
 rebinding guard takes `.local` host names); the unit's name is `dho924s-<last six digits of the serial>`.
 
 **Verified on the host only** (macOS): the packets, compression, probing, conflicts, the answers (unit tests), and the
-responder on en0 with mDNSResponder (`dns-sd -G` and `-B` found the test name and its services). **Not verified on
-hardware:** the responder on the scope, the host name in the DHCP request.
+responder on en0 with mDNSResponder (`dns-sd -G` and `-B` found the test name and its services), and both forms of
+reading a packet's interface and destination against the macOS kernel, which sends both (unit tests in
+`mdns/net.rs`). FreeBSD and NetBSD: built only (`cargo check`), not run. **Not verified on hardware:** the responder
+on the scope, the host name in the DHCP request.
 
 ## 5. `/oos/system.conf`
 
