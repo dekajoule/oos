@@ -15,6 +15,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
+. "$root/tools/lib/portable.sh"
 . "$root/tools/lib/docker.sh"
 . "$root/tools/lib/board.sh"
 board=$(oos_board "$root") || exit 1

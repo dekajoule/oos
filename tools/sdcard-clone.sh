@@ -19,16 +19,13 @@ set -eu
 
 die() { echo "error: $*" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/lib/portable.sh"
 . "$here/lib/docker.sh"
 
 os=$(uname -s)
 case "$os" in Darwin|Linux) ;; *) die "macOS or Linux only, not $os";; esac
 
 dev_name() { echo "${1#/dev/}"; } # disk4, /dev/disk4, sdX and /dev/sdX all name the disk
-
-# shasum where Perl brings it (macOS, most Linux), else sha256sum of coreutils (#67)
-sha256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi | cut -d' ' -f1; }
-sha256_check() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 -c "$1"; else sha256sum -c "$1"; fi; }
 
 if [ "$os" = Darwin ]; then
 	info() { diskutil info "/dev/$1" 2>/dev/null; }
@@ -177,8 +174,8 @@ read)
 	sudo chown "$(id -u):$(id -g)" "$out"
 	[ "$(file_bytes "$out")" -eq "$bytes" ] || die "image size differs from the card size"
 	echo "hashing image and card ..."
-	h_img=$(sha256 "$out")
-	h_dev=$(sudo dd if="$raw" bs=4194304 2>/dev/null | sha256)
+	h_img=$(oos_hash sha256 "$out")
+	h_dev=$(sudo dd if="$raw" bs=4194304 2>/dev/null | oos_hash sha256)
 	[ "$h_img" = "$h_dev" ] || die "sha256 mismatch: image $h_img, card $h_dev"
 	echo "$h_img  $(basename "$out")" > "$out.sha256"
 	echo "ok: sha256 $h_img"
@@ -194,7 +191,8 @@ write)
 	[ "$ib" -le "$db" ] || die "image ($ib bytes) is larger than the card ($db bytes); for a smaller card: $0 fit $img $d fitted.img"
 	if [ -f "$img.sha256" ] && [ "${IMAGE_VERIFIED:-0}" != 1 ]; then
 		echo "checking $img against $img.sha256 ..."
-		(cd "$(dirname "$img")" && sha256_check "$(basename "$img").sha256") || die "image does not match its .sha256"
+		(cd "$(dirname "$img")" && oos_check sha256 <"$(basename "$img").sha256") ||
+			die "image does not match its .sha256"
 	fi
 	echo "ALL DATA ON $d WILL BE REPLACED by $img."
 	printf "type the disk id (%s) to continue: " "$d"; read -r answer
@@ -219,8 +217,13 @@ verify)
 	# a card still mounted stops the check: a file system on it could change it while it is read
 	unmount_disk "$d"
 	drop_cache "$d"
-	if [ -f "$img.sha256" ] && [ "${IMAGE_VERIFIED:-0}" = 1 ]; then h_img=$(cut -d' ' -f1 "$img.sha256"); else h_img=$(sha256 "$img"); fi
-	h_dev=$(sudo dd if="$(raw_dev "$d")" bs=4194304 count=$(( (ib + 4194303) / 4194304 )) 2>/dev/null | head -c "$ib" | sha256)
+	if [ -f "$img.sha256" ] && [ "${IMAGE_VERIFIED:-0}" = 1 ]; then
+		h_img=$(cut -d' ' -f1 "$img.sha256")
+	else
+		h_img=$(oos_hash sha256 "$img")
+	fi
+	h_dev=$(sudo dd if="$(raw_dev "$d")" bs=4194304 count=$(( (ib + 4194303) / 4194304 )) 2>/dev/null | head -c "$ib" |
+		oos_hash sha256)
 	[ "$h_img" = "$h_dev" ] && echo "verify ok: $h_img" || die "verify FAILED: image $h_img, card $h_dev"
 	;;
 fit)
@@ -290,7 +293,7 @@ EOF
 	' || { rm -f "$out"; die "fit failed, $img is unchanged"; }
 	ob=$(file_bytes "$out")
 	[ "$ob" -le "$tb" ] || die "$out came out larger than the card ($ob > $tb)"
-	h=$(sha256 "$out")
+	h=$(oos_hash sha256 "$out")
 	echo "$h  $(basename "$out")" > "$out.sha256"
 	echo "ok: $out ($ob bytes, sha256 $h). Next: $0 write $out DISK"
 	;;

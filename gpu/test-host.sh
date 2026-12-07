@@ -13,6 +13,7 @@ out=$PWD/ui/target/gpu-check
 rm -rf "$out"
 mkdir -p "$out/cpu" "$out/gpu"
 # arm64 whatever the host is: the scope's oos-ui runs in it (on x86-64 through QEMU)
+. tools/lib/portable.sh
 . tools/lib/docker.sh
 need_docker_arm64
 image=$(oos_image oos-gpu-host-test linux/arm64 <<'EOF'
