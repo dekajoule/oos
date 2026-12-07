@@ -561,6 +561,12 @@ impl Display {
         self.scan.holding
     }
 
+    /// A GPU helper may still be making a picture in one of the buffers (its frame not collected, the helper not
+    /// reaped): the output is not closed before (`Device::hdmi_watch`).
+    pub fn in_gpu_work(&self) -> bool {
+        self.scan.helper_filling(HELPERS.reaped())
+    }
+
     /// The DRM file, readable when an event came (the frame loop's wait).
     pub fn fd(&self) -> i32 {
         self.fd.as_raw_fd()
@@ -706,7 +712,8 @@ impl Display {
         ioc(&self.fd, GETCONNECTOR, &mut gc).is_ok() && gc.connection == 1
     }
 
-    /// Turns the output off and frees it (HDMI unplugged or oos-ui ending).
+    /// Turns the output off and frees it (HDMI unplugged or oos-ui ending). Not while a helper may still write one of
+    /// its buffers (`in_gpu_work`): the caller waits for that (the monitor), or the helper is gone (the end).
     pub fn close(mut self) {
         let mut c = Crtc {
             set_connectors_ptr: 0,
@@ -817,5 +824,22 @@ mod tests {
         assert!(!panel.holding());
         assert_eq!((panel.flips_out, b), (0, first), "both events read by the panel, none by the monitor");
         assert!(panel.scan.shown().is_some_and(|s| s != first));
+    }
+
+    // Break it catches (review of #932): a monitor unplugged while the helper still makes a frame in one of its
+    // buffers, closed at once: its charge given back and its buffers unmapped while the helper may write them.
+    #[test]
+    fn an_output_with_a_frame_in_helper_work_is_not_closable() {
+        let (rx, _tx) = std::io::pipe().unwrap();
+        let mut monitor = output(File::from(std::os::fd::OwnedFd::from(rx)));
+        let first = monitor.charge(Filler::Cpu).unwrap();
+        monitor.scan.show(first);
+        assert!(!monitor.in_gpu_work());
+        // sent to a helper that is never reaped in this test
+        let b = monitor.charge(Filler::Helper(u64::MAX)).unwrap();
+        assert!(monitor.in_gpu_work(), "its frame not collected: the helper may still write the buffer");
+        // collected and flipped (`flip_scaled`): the helper is done with it
+        assert!(monitor.scan.queue(b));
+        assert!(!monitor.in_gpu_work());
     }
 }

@@ -1481,11 +1481,14 @@ impl Device {
         if self.hdmi_on && self.hdmi_t.is_none_or(|t| t.elapsed().as_secs() >= 3) {
             self.hdmi_t = Some(Instant::now());
             match self.hdmi.take() {
+                // a frame the helper still makes in it: closed once that is collected or the helper reaped, looked at
+                // again next frame
+                Some(h) if !h.connected() && h.in_gpu_work() => (self.hdmi, self.hdmi_t) = (Some(h), None),
                 Some(h) if !h.connected() => {
                     eprintln!("oos-ui: HDMI disconnected");
                     h.close();
                     self.hdmi_cv = None;
-                    // a frame of it still in work is collected, not shown
+                    // its buffers are no GPU targets any more
                     self.hdmi_gpu = None;
                 }
                 Some(h) => self.hdmi = Some(h),

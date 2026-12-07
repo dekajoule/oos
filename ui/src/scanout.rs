@@ -239,6 +239,12 @@ impl Scanout {
         }
     }
 
+    /// A helper not reaped yet (numbered above `reaped`) was sent a frame for a buffer and its picture is not
+    /// collected: it may still write the buffer, which is therefore neither freed nor given back.
+    pub fn helper_filling(&self, reaped: u64) -> bool {
+        self.slots.iter().any(|s| matches!(s.used, Use::Fill(Filler::Helper(n)) if n > reaped))
+    }
+
     /// The output is turned off and its buffers freed: every charge goes back, and its bound leaves the ledger.
     pub fn close(&mut self) {
         for i in 0..self.slots.len() {
@@ -355,16 +361,37 @@ mod tests {
         assert_eq!(next, first, "never the buffer whose collect failed");
         assert!(!out.holding, "a picture taken again");
         assert_eq!(out.of(b), Use::Fill(Filler::Helper(1)), "a failed collect stays charged");
+        assert!(out.helper_filling(0), "its helper may still write it");
         out.reaped(0);
         assert_eq!(out.of(b), Use::Fill(Filler::Helper(1)), "while its helper lives");
         assert_eq!(ledger.charged(Owner::Presentation), 3);
         // the helper is reaped: the buffer it never got to show goes back
         out.reaped(1);
         assert_eq!((out.of(b), out.abandoned), (Use::Free, 1));
+        assert!(!out.helper_filling(1));
         assert_eq!(ledger.charged(Owner::Presentation), 2);
         out.close();
         assert_eq!((ledger.charged(Owner::Presentation), ledger.bound(Owner::Presentation)), (0, 0));
         assert_eq!(ledger.failed(), 0, "every charge released, none dropped");
+    }
+
+    // Break it catches (review of #932): an output closed, its buffers unmapped and its charges given back, while the
+    // helper may still write the frame it was sent for it (a monitor unplugged with its frame in work).
+    #[test]
+    fn a_buffer_in_helper_work_keeps_its_output() {
+        let (_, mut out) = output();
+        let first = out.charge(Filler::Cpu).unwrap();
+        out.show(first);
+        assert!(!out.helper_filling(0), "nothing sent to a helper");
+        let sent = out.charge(Filler::Helper(2)).unwrap();
+        assert!(out.helper_filling(1), "helper 2 lives: its frame may still be written");
+        // collected and flipped: the helper is done with it
+        out.queue(sent);
+        assert!(!out.helper_filling(1));
+        // a frame given up: done only once its helper is reaped
+        let given_up = out.charge(Filler::Helper(2)).unwrap();
+        assert!(out.helper_filling(1) && !out.helper_filling(2));
+        assert_eq!(out.of(given_up), Use::Fill(Filler::Helper(2)));
     }
 
     // Break it catches: a late flip event that puts its older picture back on the screen after a mode set showed a
