@@ -634,6 +634,17 @@ charged is never flipped. With every buffer in use the output takes no new pictu
 the step is counted at the output and as a refused `Presentation` charge, and the GPU route sends no frame that step.
 Acquisition is not held: `Presentation` does not block START and refuses no admission.
 
+A held step: before each charge the panel reads the flip events already in its DRM file, without waiting, so a late
+event retires its buffers even on the timer clock, where nothing else reads them between steps (`Display::charge`);
+only the panel reads them, as the monitor asks for no flip events and its copy of the file carries the panel's. When
+the panel still finds no free buffer on the GPU route, the monitor's picture holds too that step: it is not copied by
+the CPU from `cv`, which holds the last picture read back, not this step's. A screenshot asked for is kept until a
+step whose picture went to the panel (`Display::holding`; `Device::chores`), so it never saves an older `cv`. A
+monitor unplugged while the helper still makes a frame in one of its buffers (its ticket pending, or a collect failed
+and the helper not reaped) is closed only once that frame is collected or the helper reaped (`Display::in_gpu_work`;
+`Device::hdmi_watch` looks again the next frame), so its buffers are neither unmapped nor their charges given back
+while the helper may write them.
+
 The helper's input lifetime, read before wiring retirement (`gpu/oos-gpu.c`): its layers and trace maps are copied
 into its half of the arena at `Gpu::submit`, so oos-ui's own maps are free when `submit` returns; the arena half is not
 written again before the frame is collected; the helper answers after `glFinish`, so a collected frame is done writing
@@ -656,7 +667,10 @@ counted at the output, the shown picture holds, the source is funded up to its o
 START's teardown passes with three `Presentation` charges; the delayed flip retires the first picture, which the CPU
 takes next, never the buffer whose collect failed; that one stays charged until its helper is reaped; the late event
 after a mode set, the monitor's proof by a later accepted flip, a buffer not filled never shown, a ledger found
-later). Not verified on hardware.
+later, `a_buffer_in_helper_work_keeps_its_output`) and `ui/src/drm.rs` on a pipe in place of the DRM file, run in
+CI's Linux build (`free_reads_the_flip_events_that_came`: two flip events waiting and no buffer free, `free` takes
+the retired one, the monitor leaves the events to the panel; `an_output_with_a_frame_in_helper_work_is_not_closable`).
+Not verified on hardware.
 
 Left for 3b-2, in this order, one pull request each:
 
