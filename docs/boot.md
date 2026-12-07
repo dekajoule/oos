@@ -172,11 +172,12 @@ reserved for its logo and differs from unit to unit: 0x6b208 bytes, "Freeing drm
 
 System > System info (`Card bus`, `Card bus max`) and `:SYSTem:CARD?` ([scpi.md](scpi.md)) report the timing the SD
 host and the boot card agreed on, its clock, and the fastest timing the device tree lets the host offer. Below high
-speed (`DS`, `SDR12`) the line is amber: the card or the host fell back. `HS` below a UHS-I maximum is not amber: HS is
-the timing the card is meant to run at, also with a device tree that lists `sd-uhs-sdr104`. `oos-ui` reads `ios` and
-the device tree when the page or the query asks (`ui/system/src/bootcard.rs`, parsed by `hal/src/bootcard.rs`); the
-kernel log it reads once, on a helper thread it starts at its start, so the frame loop never waits for it. Nothing is
-mounted, not even once: without a mounted debugfs the kernel log is the only source.
+speed (`DS`, `SDR12`) the line is amber: the card or the host fell back. `CONFLICT` (`log above max`) is amber too: the
+kernel log names a timing the device tree does not allow. `HS` below a UHS-I maximum is not amber: HS is the timing the
+card is meant to run at, also with a device tree that lists `sd-uhs-sdr104`. `oos-ui` reads `ios` and the device tree
+when the page or the query asks (`ui/system/src/bootcard.rs`, parsed by `hal/src/bootcard.rs`); the kernel log it reads
+once, on a helper thread it starts at its start, so the frame loop never waits for it. Nothing is mounted, not even
+once: without a mounted debugfs the kernel log is the only source.
 
 - **The host**: the entry of `/sys/class/mmc_host/` whose device lies on the board's card controller
   (`OOS_CARD_CONTROLLER` of `/etc/oos-board`, `fe320000` on the DHO800/DHO900; the same test as the update's check of
@@ -190,16 +191,28 @@ mounted, not even once: without a mounted debugfs the kernel log is the only sou
   high speed (`HS`), 3 SDR12, 4 SDR25, 5 SDR50, 6 SDR104, 7 DDR50; 1 and 8 to 12 are eMMC timings and SD Express, which
   an SD card on this host does not take, and count as unknown. A timing counts only with `power mode` on and a clock
   above 0: a host that powered the card off resets its bus state to `timing spec: 0 (legacy)` and a clock of 0, which
-  is no timing the card agreed on, and the answer is `OFF`. A readable `ios` is the state now: the card off or a number
-  it does not name is unknown, and the kernel log is not asked. Assumed: read from the source of the kernel OOS builds
+  is no timing the card agreed on, and the answer is `OFF`. A clock below 1 MHz is the card being identified: the
+  kernel identifies an SD card at 400 kHz (down to 100 kHz, `mmc_rescan_try_freq` in `drivers/mmc/core/core.c`) with
+  `timing spec: 0 (legacy)` and sets the agreed timing's clock, 25 MHz and more, only afterwards; the answer is
+  `UNKN,<clock>,<max>,PENDING` (`identifying card`), not `DS`. A readable `ios` is the state now: the card off, being
+  identified or a number it does not name is unknown, and the kernel log is not asked. Assumed: read from the source of the kernel OOS builds
   (6.12.115, `drivers/mmc/core/debugfs.c`, `drivers/mmc/core/core.c`, `include/linux/mmc/host.h`); not yet verified on
   hardware.
 - **When `ios` cannot be read** (debugfs not mounted, the default): the kernel log's last line of a card on the host,
   `mmc0: new high speed SDHC card at address 0001` or `mmc0: new ultra high speed SDR104 SDHC card at address 0001`
   (`DS` when no speed is named). The clock is then 0 (not known). When the last one is `mmc0: card 0001 removed`, the
-  answer is `REMOVED`; a timing faster than the device tree's maximum cannot be this host's and the answer is
-  `CONFLICT`. The log is read with `dmesg` on the helper thread, keeping only the newest 64 lines of cards added and
-  removed; until that read ends the answer is `PENDING`, and a read that failed is tried again at the next ask. Read
+  answer is `REMOVED`; a timing the device tree does not allow cannot be this host's and the answer is `CONFLICT`.
+  Allowed is compared by the order of the properties below, not by speed: the maximum is the first property the node
+  has, so it lacks every one before it, and the kernel offers no timing whose property it lacks (`mmc_sd_switch_hs`
+  needs `cap-sd-highspeed`, `sd_update_bus_speed_mode` in `drivers/mmc/core/sd.c` a UHS-I mode's own property or a
+  faster one's, DDR50 its own). So `SDR25` under a tree with only `cap-sd-highspeed` and `SDR12` under one with none
+  are `CONFLICT`, although they run as fast as `HS` and `DS`; a timing at or below the maximum in that order (`DDR50`
+  under `sd-uhs-sdr50`) counts as allowed, the maximum does not tell. The log is read with `dmesg` on the helper
+  thread, keeping only the newest 64 lines of cards added and removed; until that read ends the answer is `PENDING`. A
+  read counts only when it reaches the end of `dmesg`'s output and `dmesg` ends with success; a read that broke off,
+  or a `dmesg` that failed or was ended by a signal (SIGPIPE), is a failed read and keeps nothing. A failed read is
+  tried again at the next ask, at most once every 10 s, on a new helper thread that first moves to the A53 (a thread
+  started by the frame loop or the SCPI thread would otherwise run on their A72). Read
   once per run, so a card removed or added later is not seen, and after a long run the line may have left the log
   (assumed from the same source, `drivers/mmc/core/bus.c`). The line `mmc0: new high speed SDHC card at address ...`
   is verified on the unit (DHO924S, 2026-12-07).
