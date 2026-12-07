@@ -6,7 +6,8 @@
 # family OOS_BOARD (dho by default, tools/lib/board.sh), boot/out/<OOS_GEL_STEM>_Install.GEL, through the steps of the
 # stock update. The name of the file, the stock partition table (the loader's uboot and trust, then the marks of
 # OOS_PARM_MARKS) and where boot, recovery and backup lie come from the family's rootfs/board/<name>/etc/oos-board.
-# Needs Docker and a finished boot/build-dev-image.sh of the same family.
+# Needs Docker that runs privileged containers with loop devices, and a finished boot/build-dev-image.sh of the same
+# family.
 #
 #   tools/gel-sim.sh [stock do_update.sh]    the real script of a stock update file, if at hand; else the same steps here
 #
@@ -43,9 +44,17 @@ with open(card, "wb") as f:
         f.seek(lba * S); f.write(b)
 PY
 
-docker run --rm --platform linux/arm64 -v "$w:/w" -e G="$G" -e PARM="$OOS_PARM_LBA" -e BOOT="$OOS_BOOT_LBA" \
-	-e BOOTN="$OOS_BOOT_SECTORS" -e REC="$OOS_RECOVERY_LBA" -e BAK="$OOS_BACKUP_LBA" "$OOS_UBUNTU" bash -euc '
+# privileged for the loop device: the scope's oos-update takes only a whole card on the board's SD controller, not a
+# file (hal/src/update/card/identity.rs), so the card file is a loop device here, and a sysfs entry of its own puts that
+# on the controller of OOS_CARD_CONTROLLER. Every read and write of the card goes through the loop device.
+docker run --rm --platform linux/arm64 --privileged -v "$w:/w" -e G="$G" -e PARM="$OOS_PARM_LBA" \
+	-e BOOT="$OOS_BOOT_LBA" -e BOOTN="$OOS_BOOT_SECTORS" -e REC="$OOS_RECOVERY_LBA" -e BAK="$OOS_BACKUP_LBA" \
+	-e CTRL="$OOS_CARD_CONTROLLER" "$OOS_UBUNTU" bash -euc '
 	apt-get update >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mksh >/dev/null
+	C=$(losetup -f --show /w/card); trap "losetup -d $C" EXIT
+	n=$((0x$(stat -c %t $C))):$((0x$(stat -c %T $C)))
+	mount -t tmpfs sim /sys/dev/block; mkdir -p /sys/dev/block/$n /tmp/sd/$CTRL.mmc
+	ln -s /tmp/sd/$CTRL.mmc /sys/dev/block/$n/device
 	mkdir -p /system/bin /rigol/shell /mnt/media_rw/ABCD-1234 /rigol
 	ln -s /usr/bin/mksh /system/bin/sh; ln -s /bin/bash /system/bin/bash
 	# the busybox of the stock system unpacks gzip by itself
@@ -61,31 +70,31 @@ UPD
 	chmod +x /rigol/shell/do_update.sh
 	S=/mnt/media_rw/ABCD-1234; cp /w/$G $S/
 	[ -f /rigol/data/vendor.bin ] || touch $S/oos-any-model.txt
-	export OOS_GEL_CARD=/w/card
-	magic() { dd if=/w/card bs=512 skip=$1 count=1 2>/dev/null | head -c 4; echo; }
-	upd() { su -s /bin/sh -c "OOS_GEL_CARD=/w/card /rigol/shell/do_update.sh $S/$G" root; }
-	sums() { dd if=/w/card bs=512 skip=$1 count=$2 2>/dev/null | sha256sum | cut -c1-16; }
+	export OOS_GEL_CARD=$C
+	magic() { dd if=$C bs=512 skip=$1 count=1 2>/dev/null | head -c 4; echo; }
+	upd() { su -s /bin/sh -c "OOS_GEL_CARD=$C /rigol/shell/do_update.sh $S/$G" root; }
+	sums() { dd if=$C bs=512 skip=$1 count=$2 2>/dev/null | sha256sum | cut -c1-16; }
 
 	if [ -f /w/old.GEL ]; then
 		echo "== an older build first"; cp /w/old.GEL $S/$G; upd >/dev/null; echo "exit $?"
-		printf KRNL | dd of=/w/card bs=512 seek=$BOOT conv=notrunc 2>/dev/null; cp /w/$G $S/
+		printf KRNL | dd of=$C bs=512 seek=$BOOT conv=notrunc 2>/dev/null; cp /w/$G $S/
 	fi
-	echo "== dry run"; touch $S/oos-dry-run.txt; h0=$(sha256sum < /w/card); upd; echo "exit $?"; rm $S/oos-dry-run.txt
-	[ "$h0" = "$(sha256sum < /w/card)" ] && echo "card unchanged"
+	echo "== dry run"; touch $S/oos-dry-run.txt; h0=$(sha256sum < $C); upd; echo "exit $?"; rm $S/oos-dry-run.txt
+	[ "$h0" = "$(sha256sum < $C)" ] && echo "card unchanged"
 	[ -f $S/OOS-rescue/SHA256SUMS ] && (cd $S/OOS-rescue && sha256sum -c SHA256SUMS)
 	ls /rigol/data $S/OOS-rescue/rigol-data | head -8
 
 	echo "== install"; b=$(sums $BOOT $BOOTN); upd; echo "exit $?"
 	echo "boot magic: $(magic $BOOT)"; echo "backup magic: $(magic $BAK)"
 	[ "$b" = "$(sums $BAK $BOOTN)" ] && echo "backup = stock boot"
-	echo "recovery: $(dd if=/w/card bs=512 skip=$REC count=1 2>/dev/null | head -c 8)"
+	echo "recovery: $(dd if=$C bs=512 skip=$REC count=1 2>/dev/null | head -c 8)"
 	grep -E "newer|kept, only" $S/oos-install.log || true
 	ls /mnt/tmp
 
-	echo "== after a start of OOS (one-shot), the file selects it again"; printf KRNL | dd of=/w/card bs=512 seek=$BOOT conv=notrunc 2>/dev/null
+	echo "== after a start of OOS (one-shot), the file selects it again"; printf KRNL | dd of=$C bs=512 seek=$BOOT conv=notrunc 2>/dev/null
 	upd; echo "exit $?"; echo "boot magic: $(magic $BOOT)"
 
-	echo "== a card that is not stock"; dd if=/dev/zero of=/w/card bs=512 seek=$PARM count=4 conv=notrunc 2>/dev/null
+	echo "== a card that is not stock"; dd if=/dev/zero of=$C bs=512 seek=$PARM count=4 conv=notrunc 2>/dev/null
 	set +e; upd; echo "exit $?"; set -e
 	echo "== log"; tail -22 $S/oos-install.log
 '
