@@ -33,7 +33,10 @@ transports keep it and poll it again), and the reply budget (ADR 0107) accounts 
   kept, keys and values only; the oldest gives way.
 - A result a query waits for goes before one a page computes on the same worker: the page's computation of another
   record stops and runs again after the query's, and a page that waits for the same record takes the query's result.
-  So a query waits for one computation, not for the page's and then its own. The bound holds only while one
+  A computation a query waits for (the page's of the record the query asked, or a query's the page took) never stops
+  for another query. So a query waits for one computation, not for the page's and then its own. After its computation
+  stopped, the page shows a query's result of its source and settings, also when a newer record came meanwhile, so a
+  client that polls in RUN does not keep the page from showing a result. The bound holds only while one
   computation fits into it: the Bandwidth fold of a 10M record took about 4.9 s on the DHO924S before its sine fit was
   made faster (verified on the unit, 2026-12-07); the time after it is not yet verified on hardware.
 - It holds no reply room while parked: a query parks only while its program holds none (nothing answered before it

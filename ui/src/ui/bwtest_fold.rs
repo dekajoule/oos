@@ -8,8 +8,9 @@
 //! the same key, so no value of other settings or of another record ever answers. A fold whose settings are no longer
 //! the model's stops at its next checkpoint, and so does the page's fold of a source the page no longer shows. The
 //! page's newest record waits with its samples and goes out when the thread is free, also when no record follows
-//! (STOP, end of Single). A fold a query waits for goes first: the page's fold of another record stops, and its
-//! record goes out again after the query's, so a query waits for one fold, not for the page's and then its own.
+//! (STOP, end of Single). A fold a query waits for goes first: the page's fold of another record stops (unless a query
+//! waits for it too), and its record goes out again after the query's, so a query waits for one fold, not for the
+//! page's and then its own; meanwhile the page shows a query's fold of its source and settings.
 //!
 //! The SCPI facts measure on the frame loop only a record of at most `FACTS_SAMPLES`, within `FACTS_CHECKS`
 //! checkpoints of the entry point; a longer one is read from a fold of the same key, or its query waits for one.
@@ -133,7 +134,8 @@ struct Folded {
 }
 
 /// The folds in the background: the worker (started with the first fold), the key and stop flag of the job out and
-/// whether the page waits for it, the page's newest record waiting for the worker (its samples held, so it goes out
+/// whether the page waits for it or a query does, whether the page's fold gave way to a query's since the page last
+/// showed a result, the page's newest record waiting for the worker (its samples held, so it goes out
 /// also when no record follows), whether the page shows a result (one without an edge too: the cadence holds from
 /// it), the folds remote queries wait for (sent when the worker is free) and the last finished folds. Both lists hold
 /// at most `KEPT` keys.
@@ -142,6 +144,8 @@ pub(in crate::ui) struct Background {
     worker: Option<Worker<Job, Done>>,
     out: Option<(Key, Arc<AtomicBool>)>,
     page: bool,
+    queried: bool,
+    yielded: bool,
     newest: Option<Job>,
     shown: bool,
     asked: Vec<Key>,
@@ -175,12 +179,13 @@ impl Background {
     /// A fold a query waits for goes before the page's: the page's fold out stops at its next checkpoint, and its
     /// record waits again as the page's newest unless a newer one waits already. Without it a query of a deep record
     /// waited for the page's fold and then for its own, two folds within its bound. A screen record's fold (no
-    /// samples to fold again, at most a screen long) ends instead.
+    /// samples to fold again, at most a screen long) ends instead, and so does a fold a query waits for (one the page
+    /// took over, or of the record a query asked while it was out): it never gives way to another query's.
     fn page_yields(&mut self) {
-        let Some((key, stop)) = self.out.clone().filter(|_| self.page) else { return };
+        let Some((key, stop)) = self.out.clone().filter(|_| self.page && !self.queried) else { return };
         let Some(src) = key.samples() else { return };
         stop.store(true, Ordering::Relaxed);
-        self.page = false;
+        (self.page, self.yielded) = (false, true);
         if self.newest.is_none() {
             self.newest = Some(Job { key, src, stop: Arc::new(AtomicBool::new(false)) });
         }
@@ -197,7 +202,8 @@ impl Background {
         let (key, stop) = (job.key.clone(), job.stop.clone());
         match worker.submit(job) {
             Ok(()) => {
-                (self.out, self.page) = (Some((key, stop)), page);
+                // only the page's own fold goes out with `page`; the others are the folds queries wait for
+                (self.out, self.page, self.queried) = (Some((key, stop)), page, !page);
                 #[cfg(test)]
                 {
                     self.sent += 1;
@@ -328,10 +334,12 @@ impl Ui {
 
     /// The fold of `key` is asked of the worker for a query, unless it is out, asked or done already. At most `KEPT`
     /// wait; the oldest gives way (its query asks again, or answers when its time is up). The page's fold of another
-    /// record gives way to it (`page_yields`).
+    /// record gives way to it (`page_yields`); the fold out of `key` is marked as one a query waits for.
     pub(in crate::ui) fn bw_ask(&mut self, key: Key) {
         let bg = &mut self.azr.bw_bg;
-        if !bg.out_is(&key) && !bg.asked.contains(&key) && !bg.done.iter().any(|f| f.key == key) {
+        if bg.out_is(&key) {
+            bg.queried = true;
+        } else if !bg.asked.contains(&key) && !bg.done.iter().any(|f| f.key == key) {
             if bg.asked.len() >= KEPT {
                 bg.asked.remove(0);
             }
@@ -359,7 +367,7 @@ impl Ui {
         bg.cancel_if(|k| !k.current(m) || (page && !k.page(m)));
         bg.asked.retain(|k| k.current(m));
         bg.newest = bg.newest.take().filter(|j| j.key.page(m));
-        (bg.page, bg.shown) = (false, false);
+        (bg.page, bg.shown, bg.yielded) = (false, false, false);
     }
 
     /// Per record (analyzer_update): the page's fold of the whole record of the source becomes the newest it wants, and
@@ -443,7 +451,9 @@ impl Ui {
     }
 
     /// A fold the thread finished: kept among the last `KEPT` when it was not cancelled and its settings are still the
-    /// model's, and shown when the page waited for it (`updating` while a newer record's fold is out or waits).
+    /// model's, and shown when the page waited for it (`updating` while a newer record's fold is out or waits). After the
+    /// page's fold gave way, a query's fold of the page's source and settings is shown too, also when a newer record
+    /// came meanwhile: so a polling client cannot keep the page from showing a result in RUN.
     fn bw_take(&mut self, done: Done, page: bool) {
         let Ok(out) = done.out else { return };
         if !done.key.current(&self.m) {
@@ -455,7 +465,7 @@ impl Ui {
         if newest {
             bg.newest = None;
         }
-        let shown = (page || newest) && done.key.page(&self.m);
+        let shown = (page || newest || bg.yielded) && done.key.page(&self.m);
         let done_list = &mut bg.done;
         done_list.retain(|f| f.key != done.key);
         if done_list.len() >= KEPT {
@@ -471,7 +481,7 @@ impl Ui {
     /// The finished fold `i` on the page.
     fn bw_show(&mut self, i: usize) {
         let azr = &mut self.azr;
-        azr.bw_bg.shown = true;
+        (azr.bw_bg.shown, azr.bw_bg.yielded) = (true, false);
         let f = &azr.bw_bg.done[i];
         let c = match f.key.src {
             WaveId::Ch(c) => c,
@@ -730,8 +740,9 @@ mod tests {
 
     /// Break it catches: a query that waits for the page's fold of another record and then for its own (on the unit
     /// two folds of a deep record did not fit into the query's 3 s). The page's fold of A stops at its next
-    /// checkpoint, the query's fold of B goes out as soon as the thread is free, and A goes out again after it, so
-    /// the page still settles on its record (STOP: no record follows).
+    /// checkpoint, the query's fold of B goes out as soon as the thread is free and is shown meanwhile (the page's
+    /// source and settings), and A goes out again after it, so the page still settles on its record (STOP: no record
+    /// follows).
     #[test]
     fn a_query_goes_before_the_pages_fold_of_another_record() {
         let mut ui = crate::ui::testkit::demo_ui();
@@ -752,6 +763,9 @@ mod tests {
         let job_b = jobs.try_recv().expect("the query's fold goes out next");
         assert!(job_b.key == key_b && ui.azr.bw.is_none() && ui.azr.bw_bg.busy(), "A waits, the page is updating");
         results.send(run(job_b)).unwrap();
+        ui.bw_poll();
+        assert!(shown_rise(&ui) == Some(rise_of(&b)) && ui.azr.bw_bg.busy(), "B shown, A waits for the cadence");
+        ui.now += 0.5;
         ui.bw_poll();
         let job_a = jobs.try_recv().expect("A goes out again without another record");
         assert!(job_a.key == key_a && !ui.bw_pending(&key_b));
@@ -808,6 +822,88 @@ mod tests {
         ui.now += 1.0;
         ui.bw_poll();
         assert!(jobs.try_recv().is_err(), "C, older than B, does not go out again");
+    }
+
+    /// Break it catches: a fold a query waits for, stopped for a second query of another record, so the first query
+    /// waits for two folds. Query 1 waits for the page's fold of A; query 2 then asks for X: A goes on, X waits.
+    #[test]
+    fn a_fold_a_query_waits_for_never_gives_way_to_another_query() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
+        let (jobs, results) = manual(&mut ui);
+        let (a, x) = (square(8192, 37.3), square(8192, 61.1));
+        let rec_a = record(square(2000, 50.7), 1e-9, Some((a.clone(), 1e-9)));
+        let rec_x = record(square(2000, 50.7), 1e-9, Some((x.clone(), 1e-9)));
+        let (key_a, key_x) = (ui.bw_key(&rec_a, 0), ui.bw_key(&rec_x, 0));
+        ui.bw_update(&rec_a);
+        let job_a = jobs.try_recv().expect("the page's fold of A");
+        ui.bw_ask(key_a.clone());
+        ui.bw_ask(key_x.clone());
+        assert!(!job_a.stop.load(Ordering::Relaxed), "query 1 waits for A");
+        assert!(ui.bw_pending(&key_a) && ui.bw_pending(&key_x) && jobs.try_recv().is_err());
+        results.send(run(job_a)).unwrap();
+        ui.bw_poll();
+        assert_eq!(shown_rise(&ui), Some(rise_of(&a)));
+        let job_x = jobs.try_recv().expect("X goes out next");
+        assert!(job_x.key == key_x && !ui.bw_pending(&key_a) && ui.bw_folds_sent() == 2);
+    }
+
+    /// Break it catches: the same as above when the page took over query 1's fold of B (B is the page's newest record).
+    #[test]
+    fn a_query_fold_the_page_took_over_never_gives_way_to_another_query() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
+        let (jobs, results) = manual(&mut ui);
+        let (b, x) = (square(8192, 37.3), square(8192, 61.1));
+        let rec_b = record(square(2000, 50.7), 1e-9, Some((b.clone(), 1e-9)));
+        let rec_x = record(square(2000, 50.7), 1e-9, Some((x.clone(), 1e-9)));
+        let (key_b, key_x) = (ui.bw_key(&rec_b, 0), ui.bw_key(&rec_x, 0));
+        ui.bw_ask(key_b.clone());
+        let job_b = jobs.try_recv().expect("query 1's fold of B");
+        ui.bw_update(&rec_b);
+        assert!(ui.azr.bw_bg.page, "the page takes the query's fold");
+        ui.bw_ask(key_x.clone());
+        assert!(!job_b.stop.load(Ordering::Relaxed), "query 1 waits for B");
+        assert!(ui.bw_pending(&key_b) && ui.bw_pending(&key_x) && jobs.try_recv().is_err());
+        results.send(run(job_b)).unwrap();
+        ui.bw_poll();
+        assert_eq!(shown_rise(&ui), Some(rise_of(&b)));
+        let job_x = jobs.try_recv().expect("X goes out next");
+        assert!(job_x.key == key_x && !ui.bw_pending(&key_b) && ui.bw_folds_sent() == 2);
+    }
+
+    /// Break it catches: the page starving in RUN under a polling client. The page's fold of P gives way to a query of
+    /// R1, and R2 comes before the stopped fold returns: the query's fold of R1 (the page's source and settings) is
+    /// shown on the page, and R2 waits as its newest.
+    #[test]
+    fn the_page_shows_the_query_fold_it_gave_way_to() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
+        let (jobs, results) = manual(&mut ui);
+        let (p, r1, r2) = (square(8192, 37.3), square(8192, 61.1), square(8192, 45.9));
+        let rec_p = record(square(2000, 50.7), 1e-9, Some((p, 1e-9)));
+        let rec_1 = record(square(2000, 50.7), 1e-9, Some((r1.clone(), 1e-9)));
+        let rec_2 = record(square(2000, 50.7), 1e-9, Some((r2.clone(), 1e-9)));
+        ui.bw_update(&rec_p);
+        let job_p = jobs.try_recv().expect("the page's fold of P");
+        ui.now += 0.2;
+        ui.bw_update(&rec_1);
+        ui.bw_ask(ui.bw_key(&rec_1, 0));
+        assert!(job_p.stop.load(Ordering::Relaxed), "P gives way to the query");
+        ui.now += 0.2;
+        ui.bw_update(&rec_2);
+        results.send(run(job_p)).unwrap();
+        ui.bw_poll();
+        let job_1 = jobs.try_recv().expect("the query's fold of R1");
+        results.send(run(job_1)).unwrap();
+        ui.now += 0.2;
+        ui.bw_poll();
+        assert_eq!(shown_rise(&ui), Some(rise_of(&r1)), "the page shows the query's fold");
+        let job_2 = jobs.try_recv().expect("R2 goes out next");
+        results.send(run(job_2)).unwrap();
+        ui.bw_poll();
+        assert_eq!(shown_rise(&ui), Some(rise_of(&r2)));
+        assert!(!ui.azr.bw_bg.busy());
     }
 
     /// The facts never measure more than their bound on the frame loop: a deep record is read from a fold of the same
