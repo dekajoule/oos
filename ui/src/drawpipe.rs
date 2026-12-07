@@ -1288,7 +1288,13 @@ fn average_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, f: &mut Fr
     let bytes = lease.get().bytes();
     let mut run = average::Run::new(b.seq0 + r.start as u64, v.m.avg_count, v.gen);
     for i in r {
-        (b.decode)(&bytes[i * b.fb..(i + 1) * b.fb], f);
+        let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
+        // from the read-out words where the board has a view of them (`average_codes`): the same run
+        let lay = b.codes.as_ref().and_then(|c| c(chunk, f));
+        if lay.is_some_and(|l| average_codes::fold(&mut run, f, &v.m, chunk, &l)) {
+            continue;
+        }
+        (b.decode)(chunk, f);
         average_frame(&mut run, f, &v.m);
     }
     (run.frames > 0).then_some(run)
@@ -1663,6 +1669,7 @@ pub fn status() -> &'static str {
 }
 
 pub mod average;
+mod average_codes;
 
 #[cfg(test)]
 mod tests;

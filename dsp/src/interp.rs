@@ -13,7 +13,8 @@ pub fn linear(v: &[f32], x: f64) -> Option<f32> {
     linear_from(v.len(), x, |i| v[i])
 }
 
-fn linear_from(len: usize, x: f64, sample: impl Fn(usize) -> f32) -> Option<f32> {
+/// `linear` of the `len` samples `sample(i)` (read from their codes, for one): the same value, bit for bit.
+pub fn linear_from(len: usize, x: f64, sample: impl Fn(usize) -> f32) -> Option<f32> {
     if x < 0.0 || x > (len as f64 - 1.0) || len < 2 {
         return None;
     }

@@ -1977,3 +1977,7 @@ mod newest;
 
 // The frame-loop tests of the whole-batch barrier (step 3c).
 mod barrier;
+
+// The software Average folded from the read-out words (step 10); test-only for the board boundary check.
+#[cfg(test)]
+mod average_codes;
