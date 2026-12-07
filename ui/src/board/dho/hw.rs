@@ -481,9 +481,9 @@ impl<P: port::Port> Loop<P> {
 
     /// STOP (`stop.rs`) at the top of a pass, in every mode: the hold, once, with the newest frame read raw where it is
     /// wanted (the views are read again from the stored record later in the pass), and what the hardware confirmed of
-    /// it; a hold also ends the takeover deadline of the SINGLE completed under `stamp`, and a request (`want`), held or
-    /// not, that no longer shows that SINGLE ends its takeover and its deadline. The screen's hold and final-frame request as read; None when a
-    /// failed read ends the pass.
+    /// it; a hold also ends the takeover deadline of the SINGLE completed under `stamp`, and a request (`want`), held
+    /// or not, that no longer shows that SINGLE ends its takeover and its deadline. The screen's hold and final-frame
+    /// request as read; None when a failed read ends the pass.
     fn hold_step(&mut self, last_read: Option<&batch::Fresh>, want: &Settings, stamp: u64) -> Option<(bool, u64)> {
         let (hold, final_req, deep_want) = {
             let g = lock(&self.out);
