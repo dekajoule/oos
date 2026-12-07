@@ -213,10 +213,11 @@ Not changed, for the next step:
 
 ## Status of item 7 (branch feat/compress)
 
-Done, opt-in `acq.compress = on` (`docs/fork/compress.md`): FPGA compression at k = floor(samples per column / 4) for
-records up to 1 M points where the dense fast path applies; the newest frame of each batch is read again raw
-(`seq::read_raw_again`) for the record; pairs drawn by `compress::deposit_pairs`. Host: 10 us/div 1 ch 20 -> 299
-frames per batch, decode + draw 117 -> 12.9 us per frame. Unit procedure in compress.md, not run.
+Done, on by default since 2026-12-07 (`acq.compress = off` switches it off, `docs/fork/compress.md`): FPGA
+compression at k = floor(samples per column / 4) for records up to 1 M points where the dense fast path applies; the
+newest frame of each batch is read again raw (`seq::read_raw_again`) for the record; pairs drawn by
+`compress::deposit_pairs`. Host: 10 us/div 1 ch 20 -> 299 frames per batch, decode + draw 117 -> 12.9 us per frame.
+Unit procedure in compress.md: passed on a DHO804 2026-11-13 (fork rounds 5 and 8); the DHO924S run is pending.
 
 ## Status of the UI items (branch perf/ui)
 

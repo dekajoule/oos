@@ -1,7 +1,16 @@
 # Live display compression (next round 2.2, perf plan item 7)
 
-Branch `feat/compress`. Opt-in: `acq.compress = on` in /oos/system.conf, or `OOS_COMPRESS=1` for oos-ui alone. Off
-by default until the procedure below has passed on the unit.
+Status: **on by default** since 2026-12-07, the maintainer's decision, as in the fork's release v0.2.2, whose image
+set `acq.compress = on`. The way back: `acq.compress = off` in /oos/system.conf, or `OOS_COMPRESS=0` (or empty) for
+oos-ui alone; `OOS_COMPRESS=1` switches it on over a file that says off. Each view still has to qualify (`When it is
+on` below); Dots On never compresses.
+
+What ran on which unit (details under Evidence):
+
+- **Verified on the unit**, a DHO804, 2026-11-13, with the fork's code of that day: steps 2, 6 and 7 of the procedure
+  below passed (fork rounds 5 and 8, release v0.2.2), and the fall-backs of step 8 read `compress k 1`.
+- **Not yet verified on hardware**: this tree's code on the DHO924S with compression on by default (the factor for
+  the time/div on screen, Dots On kept raw, `RAW_PERIOD`). Its checks are in "Unit run with the default on" below.
 
 ## What it does
 
@@ -33,7 +42,7 @@ Host, release, one core: decode + draw of one 10 us/div frame 117 us raw, 12.9 u
 
 All of these (`board::policy::compress::allowed`, `hw::live_compress`):
 
-- `acq.compress = on`;
+- `acq.compress` not `off` (the default; `OOS_COMPRESS=0` or empty also switches it off);
 - time-domain display is Vectors or Auto. Dots On preserves individual sample positions and dwell weights by keeping
   the whole live batch raw. Auto uses the same factor policy as Vectors. Its real-sample marks appear at a spacing
   of at least 8 pixels, where the factor is already 1;
@@ -119,7 +128,10 @@ off.
 | a frame of the ring can be played again after a batch read | unit: the raw replay returns the same record (round 2) |
 | k down to 3 (1 us/div) | unit (round 2) |
 | picture of pairs = software min/max of the raw record | host model only |
-| wfm/s and CPU | unit round 2, raw read every batch: 2 ch 10 us/div 341 -> 409 frames/s, drops 18 -> 0, A53 92 % -> 23 %; 1 ch 1 and 100 us/div -7 to -9 %. With `RAW_PERIOD`: not measured |
+| wfm/s and CPU | unit round 2, raw read every batch: 2 ch 10 us/div 341 -> 409 frames/s, drops 18 -> 0, A53 92 % -> 23 %; 1 ch 1 and 100 us/div -7 to -9 %. With `RAW_PERIOD`: not measured in this tree |
+| procedure steps 2, 6, 7 | unit, a DHO804, 2026-11-13 (fork rounds 5 and 8, release v0.2.2): `compress-check` PASS at k 4, 16, 64, 256 and with 2 ch, k = 256 at 1 M without time-out; 1 ch 10 us/div 451 -> 502-510 frames/s, 2 ch 10 us/div 354 -> 436 (0 drops), 1 us/div level, A53 ~85 % -> ~16 % |
+| fall-backs (step 8) | unit, a DHO804, 2026-11-13 (fork round 8): `compress k 1` in Peak, Average, HiRes, AC, 20 MHz, trigger AC/LF reject, zoom, FFT, decoder, spectrum, mask, zone, segments, XY, Single |
+| default on with this tree's code (DHO924S) | not yet verified on hardware; "Unit run with the default on" |
 
 ## Host tests
 
@@ -179,20 +191,37 @@ Probe on the 1 kHz compensation output, CH1 and CH2 on the same probe or a secon
 6. Waveform rate before / after (the batch draw path, ADR 0059). Select Vectors for both runs. Per time base
    1 us, 10 us, 100 us/div, 1 and 2 channels, Auto depth, probe comp on CH1 (CH2), Normal trigger, read
    `:SYSTem:STATe?` twice 10 s apart
-   (frames acquired / used per second) with `acq.compress` absent, then with `acq.compress = on` and a restart.
+   (frames acquired / used per second) with `acq.compress = off`, then with the line removed (the default) and a
+   restart.
    Record: frames per batch (`acquire_batch` log line), acquired/s, used/s, dropped/s, CPU of oos-ui (`top -H -d 1`).
-7. Picture: at 10 us/div with probe comp on CH1, record applied depth, sample rate and `compress k` with the opt-in
-   enabled. Dots On should report 1 and preserve individual dot positions and weights in the earlier records as well
-   as the newest. Compare those deposits with their raw samples. Auto and Vectors should report the same factor
-   above 1 in an eligible view. Compare their pictures with compression disabled for edge columns and flat-top
-   thickness. Then STOP: measurements (Vpp, Vavg, Freq) should agree with and without compression, and
-   `:WAV:DATA?` in RAW mode should return the full record. This check is pending on hardware.
+7. Picture: at 10 us/div with probe comp on CH1, record applied depth, sample rate and `compress k` with
+   compression on. Dots On should report 1 and preserve individual dot positions and weights in the earlier records
+   as well as the newest. Compare those deposits with their raw samples. Auto and Vectors should report the same
+   factor above 1 in an eligible view. Compare their pictures with compression disabled for edge columns and
+   flat-top thickness. Then STOP: measurements (Vpp, Vavg, Freq) should agree with and without compression, and
+   `:WAV:DATA?` in RAW mode should return the full record. The earlier form of this step (pictures with lines and
+   dots, STOP measurements) passed on a DHO804 2026-11-13; the Dots On and Auto parts are pending on hardware.
 8. Fall-backs: select Vectors in a compression-eligible view. Before each switch, confirm that `compress k` in
    `:SYSTem:STATe?` (the factor of the last batch read) is above 1. Enable zoom, the mask test, Single, Peak, the
    20 MHz limit and roll one at a time, restoring the eligible view between checks. After each switch, the factor
    should drop to 1 and /tmp/oos-ui.log should show no `raw read of the newest frame` errors.
 
-Record the results here; flip the default only after steps 2, 6 and 7 pass.
+Record the results here. Steps 2, 6 and 7 passed on a DHO804 on 2026-11-13 (fork rounds 5 and 8); the default was
+flipped on 2026-12-07.
+
+## Unit run with the default on
+
+For the next combined run on the DHO924S, with no `acq.compress` line in /oos/system.conf (the default), probe comp
+on CH1 (and CH2), Normal edge trigger, Auto depth:
+
+1. Display Auto and Vectors, each at 2 ch 10 us/div, 1 us/div and 200 ns/div: `:SYSTem:STATe?` twice 10 s apart,
+   records acquired and used per second and the drop counters, and `compress k` (above 1 at 10 us/div; 1 wherever a
+   screen column gets fewer than 8 samples, as at 200 ns/div). The same with `acq.compress = off` and a
+   restart, for the comparison with the DHO804 figures under Evidence.
+2. Dots On at the same settings: `compress k 1`, the same records/s as with `acq.compress = off` (nothing changes).
+3. The flicker meter (`flicker-meter.py`, pull request #938 until it is merged) in the gate view, compression on
+   and off: no more flicker with it on.
+4. Step 8 above (fall-backs to `compress k 1`) and no `raw read of the newest frame` errors in /tmp/oos-ui.log.
 
 ## Risks and open points
 

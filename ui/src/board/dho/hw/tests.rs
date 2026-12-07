@@ -1078,7 +1078,10 @@ fn live_compression_plan_by_time_base() {
             ..Default::default()
         };
         m.ch[1].on = two;
+        // the raw plan to compare with: the switch off for this thread (on by default)
+        crate::board::policy::compress::force(Some(false));
         let mut s = settings(&m, false);
+        crate::board::policy::compress::force(None);
         let raw = s.clone();
         live_compress(&m, &mut s);
         let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
@@ -1255,6 +1258,8 @@ fn modes_that_need_raw_frames_never_compress() {
 // the deep measurements, or of a batch that was not read through the compression
 #[test]
 fn final_replay_at_stop() {
+    // the live compression only where the test adds it (`live_compress`); on by default
+    crate::board::policy::compress::force(Some(false));
     let mut m = Model {
         dots: Dots::Off,
         tscale: tscales().iter().position(|&t| (t as f64 - 1e-3).abs() < 1e-9).unwrap(),
@@ -1296,6 +1301,7 @@ fn final_replay_at_stop() {
     assert_eq!((r.compress, r.window), (1, None));
     assert!(final_replay(&b, &p, 3, true, false, None).is_none(), "newest frame already raw");
     assert!(!prearm_keeps_replay(&b, &p, None));
+    crate::board::policy::compress::force(None);
 }
 
 // Break it catches: a raw deep read of the wrong part of the record (screen or trigger point outside it), one

@@ -30,15 +30,16 @@ pub fn force(on: Option<bool>) {
     ON.force(on);
 }
 
-/// `acq.compress = on` in system.conf, or OOS_COMPRESS set (any value but empty or 0). Off by default until the unit
-/// has passed the procedure in docs/fork/compress.md.
+/// On unless `acq.compress = off` in system.conf, or OOS_COMPRESS set to empty or 0: on by default since 2026-12-07
+/// (docs/fork/compress.md says what ran on which unit). `allowed` still decides for each view.
 pub fn enabled() -> bool {
     ON.get()
 }
 
-static ON: super::Switch = super::Switch::new(|| FLAG.get());
+static ON: super::Switch = super::Switch::new(|| !OFF.get());
 
-const FLAG: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.compress", env: Some("OOS_COMPRESS"), on: "on" };
+/// Off: the switch of `enabled` reads `off`.
+const OFF: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.compress", env: Some("OOS_COMPRESS"), on: "off" };
 
 /// The live-compression factor of the last batch read: 1 for raw frames (`:SYSTem:STATe?` `compress k`).
 static LAST_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -113,9 +114,29 @@ mod tests {
         assert_eq!(k_for(u64::MAX, 1.0, 1000), K_MAX);
     }
 
+    // Break it catches: compression back to opt-in (no line reads off), or a way back that no longer works
+    // (`acq.compress = off` or OOS_COMPRESS=0 still compressing).
     #[test]
-    fn opt_in_and_the_model_conditions() {
-        FLAG.check_both_files();
+    fn on_by_default_off_by_the_key_or_the_variable() {
+        OFF.check_both_files();
+        let on = |env: Option<&str>, conf: &str| !OFF.of(env, conf);
+        assert!(on(None, ""), "no line: on");
+        assert!(on(None, "# unit image\nacq.prearm = off\n"), "other keys only: on");
+        assert!(!on(None, "acq.compress = off\n"), "acq.compress = off: off");
+        assert!(!on(None, "acq.compress = off  # by hand\n"), "with a comment: off");
+        assert!(on(None, "acq.compress = on\n"), "an old opt-in line: on");
+        assert!(!on(None, "acq.compress = on\nacq.compress = off\n"), "the last line wins");
+        assert!(
+            !on(None, &crate::sysconf::fork_text_of("acq.compress = off\n", "acq.compress = on\n")),
+            "settings over image"
+        );
+        assert!(!on(Some("0"), "acq.compress = on\n"), "OOS_COMPRESS=0: off");
+        assert!(!on(Some(""), ""), "OOS_COMPRESS empty: off");
+        assert!(on(Some("1"), "acq.compress = off\n"), "OOS_COMPRESS=1 over the file: on");
+    }
+
+    #[test]
+    fn the_model_conditions() {
         let mut m = Model::default();
         m.ch[0].on = true;
         assert!(!allowed(&m));

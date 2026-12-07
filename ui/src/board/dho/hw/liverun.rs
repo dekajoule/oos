@@ -115,7 +115,7 @@ struct Case {
     la: bool,
     /// the loop starts with the made-up calibration set in its folder (else with none)
     cal: bool,
-    /// the live compression on (`policy::compress::enabled`, a switch of the unit that is off by default)
+    /// the live compression on (`policy::compress::enabled`, on by default on the unit; a case sets it either way)
     compress: bool,
     /// the switches of system.conf on for this case (all others off, as by default)
     switches: &'static [Switch],
