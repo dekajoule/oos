@@ -29,7 +29,10 @@ impl<J: Send + 'static, R: Send + 'static> Worker<J, R> {
     pub(in crate::ui) fn spawn(name: &str, mut run: impl FnMut(J) -> R + Send + 'static) -> std::io::Result<Self> {
         let (jobs, requests) = mpsc::sync_channel::<J>(1);
         let (finished, results) = mpsc::sync_channel(1);
+        // the end of oos-ui waits for the thread until its deadline (`shutdown::close`)
+        let running = crate::shutdown::running(name);
         let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let _running = running;
             while let Ok(job) = requests.recv() {
                 if finished.send(run(job)).is_err() {
                     break;

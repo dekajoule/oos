@@ -246,6 +246,11 @@ Threads:
 | analysis (opt-in) | not yet verified on hardware; enabled by `analysis.background = on` in `/oos/system.conf`. The live spectrum on the unit (`ui/src/ui/analysis/background.rs`, started next to `measure`): the FFTs of the newest record and the optional distortion, one job out and one record waiting, at most one result a frame and half of one core (`docs/reference-analysis.md`, live spectrum cadence); the frame loop folds the result into the trace and shows it. Slower cores (`placement::to_little_cores`) |
 | ntp | SNTP exchange and clock step when Time from NTP is on (`ui/system/src/sntp.rs`, the page in `ui/src/ui/time.rs`; `network.md`) |
 
+A thread of `Worker` or `Service` (`ui/src/ui/worker.rs`, `ui/src/ui/service.rs`), the measurement thread, the live
+picture's encoder and the Bode generator hold a `shutdown::Running` while they run: the end of oos-ui asks them to
+stop and waits for them within its deadline, and names the ones it leaves running ([closing
+oos-ui](boot.md#closing-oos-ui)). A new long-lived thread does the same.
+
 The device loop also polls the process memory (RSS) policy in `ui/system/src/memory.rs` before acquisition. High RSS
 requests STOP; only continued growth above the hard limit during STOP can cause a clean exit. A durable RUN latch
 in `/oos/memory-stop` prevents acquisition after restart until RUN. Host-tested wiring in `ui/src/main.rs` applies it
@@ -474,14 +479,15 @@ Clean quit and the power key flush the current setup, close worker admission and
 The power key drains the other storage owners first (the WLAN save, self-calibration, oos-usb's stick), for at most 5 s
 of real time ([closing the card](boot.md#closing-the-card)), and refuses new writes from the tap on: from then the
 worker promotes nothing, and the flush waits for it only until the same 5 s after the tap. A write not finished by then
-is left behind, reported in `/oos/oos-close.report` and marked unclean, so `oos-data-close` does not reopen the card. A
-clean quit waits for storage completion; a stalled write delays it. If the worker is unavailable, the diagnostic
-beginning with `oos-ui: startup flush:` goes to stderr when the skipped setup differs from the saved copy and is at most
-64 KiB. If the MCU does not cut power, `power` reopens storage before a new persistence worker is started. A failed
-close leaves it writable, and RAM-only storage needs no reopen; after a close that was not clean, or one that failed,
-the new worker writes nothing until the next start. Only a failed reopen of mounted storage keeps writes disabled. A
-toast explains that changes cannot be saved. This policy is host-tested with injected time and event-controlled writes,
-not yet verified on hardware.
+is left behind, reported in `/oos/oos-close.report` and marked unclean, so `oos-data-close` does not reopen the card.
+The end of oos-ui (quit, SIGTERM, the memory exit) waits for it until 1.5 s at most, within the one deadline of its
+close ([closing oos-ui](boot.md#closing-oos-ui)); a job not finished by then writes nothing more. If the worker is
+unavailable, the diagnostic beginning with `oos-ui: startup flush:` goes to stderr when the skipped setup differs from
+the saved copy and is at most 64 KiB. If the MCU does not cut power, `power` reopens storage before a new persistence
+worker is started. A failed close leaves it writable, and RAM-only storage needs no reopen; after a close that was not
+clean, or one that failed, the new worker writes nothing until the next start. Only a failed reopen of mounted storage
+keeps writes disabled. A toast explains that changes cannot be saved. This policy is host-tested with injected time and
+event-controlled writes, not yet verified on hardware.
 
 `oos-ui --safe` starts with the default setup: neither `/tmp/oos-ui.setup` nor the card's copy is restored, and the
 toast "Safe start: defaults" says so (it may pass while the start-up screen shows; the line on stderr is the record).

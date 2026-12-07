@@ -439,3 +439,23 @@ seconds first, so the flush of a power action can be held past the bound. Nothin
 `oos-update` and init's shutdown stop oos-ui without this drain (the startup setup is flushed as before). The drain, the
 report and oos-usb's answer are host-tested (`ui/src/ui/drain.rs`, `tools/tests/test_data_close.py`), not yet verified
 on hardware.
+
+### Closing oos-ui
+
+When oos-ui itself ends (the `quit` command, SIGTERM from `oos-update` before a kexec start, from init's shutdown or
+from `oos-ui-loop`'s stop, and the memory exit), its close has one deadline of 2.5 s from its start, below the 3 s of
+SIGTERM that `oos-update` gives oos-ui before SIGKILL (`ui/system/src/shutdown.rs`). The startup setup is flushed
+first, waiting for the setup writer until 1.5 s at most: a write not finished by then is left behind as at the drain's
+bound and writes nothing from its next card access on (`oos-ui: startup flush: not finished within the bound, the close
+goes ahead`). During a power action the drain's bound ends that wait sooner, as before. Then every worker is asked to
+stop: mDNS sends its goodbyes and ends, the job workers and services of the screen (`Worker`, `Service`), the
+measurement thread, the live picture's encoder and the Bode generator find their channels closed, and the GPU helper
+is killed. They are waited for until 2.2 s; one that has not stopped by then is left running, and the log names it
+(`oos-ui: shutdown in 2.20 s; not stopped, left running: measure`). A worker owns what it works on, so nothing it may
+still use is freed under it; the process exit ends it. The monitor is closed and the panel's mode restored only once
+the GPU helper has been reaped: while it may still draw into the scan-out buffers, they are left to the process exit
+(`oos-ui: shutdown: the display is left to the process exit, its buffers may still be in use`). The last line says how
+long the close took (`oos-ui: shutdown in 0.12 s`). The acquisition thread and the draw pipeline's workers are not
+asked: the process exit ends them, as before. Power off and Restart do not end oos-ui (the MCU cuts the power after
+[closing the card](#closing-the-card)), so this close does not run for them. Host-tested
+(`ui/system/src/shutdown.rs`, `ui/src/ui/startup_store.rs`), not yet verified on hardware.

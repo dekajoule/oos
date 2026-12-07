@@ -60,8 +60,8 @@ use oos_remote::{announce, hislip, http, vxi11};
 // the model and the settings table (ADR 0064): their paths in this crate stay `crate::model` and the like
 use oos_model::{decode, logic, math, model, settings, words, zone};
 use oos_system::{
-    base64, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, sntp, ssh, sysconf,
-    system, usbtmc,
+    base64, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, shutdown, sntp, ssh,
+    sysconf, system, usbtmc,
 };
 
 use gfx::Canvas;
@@ -1528,22 +1528,41 @@ impl Device {
         self.startup_store.flush(store::setup_text(self.ui.setup_model()));
     }
 
-    /// Goodbyes on the network (SIGTERM, quit), LEDs off, the monitor closed and the panel restored.
-    fn close(mut self) {
-        self.flush_setup();
-        // goodbyes on the network (SIGTERM, quit)
-        self.mdns.stop();
-        self.inp.set_leds(0);
-        // the clocks' minimums as they were before RUN
-        clockfloor::running(false);
-        if let Some(h) = self.hdmi.take() {
-            h.close();
-        }
-        self.disp.restore();
+    /// The end of oos-ui (quit, SIGTERM, the memory exit) within one deadline (`shutdown::close`, docs/boot.md
+    /// "Closing oos-ui"): the setup flushed, goodbyes on the network, LEDs off, every worker asked to stop and waited
+    /// for, then the monitor closed and the panel restored, once the GPU helper that draws into them is gone.
+    fn close(self) {
+        let Device {
+            mut startup_store, mut mdns, mut inp, gpu, hdmi, mut disp, ui, live, web, scpi, vxi, hislip, ..
+        } = self;
+        let text = store::setup_text(ui.setup_model());
+        shutdown::close(
+            &shutdown::DEVICE,
+            |until| startup_store.flush_until(text, until),
+            || {
+                // goodbyes on the network
+                let mut pending: Vec<_> = mdns.stopping().into_iter().collect();
+                inp.set_leds(0);
+                // the clocks' minimums as they were before RUN
+                clockfloor::running(false);
+                // the screen's job workers and services see their channels closed, the live picture's encoder its
+                // end; a worker owns what it works on, so nothing it uses is freed here
+                drop((ui, live, web, scpi, vxi, hislip));
+                pending.extend(shutdown::workers());
+                pending.extend(gpu.map(gpu::Gpu::stopping));
+                pending
+            },
+            || {
+                if let Some(h) = hdmi {
+                    h.close();
+                }
+                disp.restore();
+            },
+        );
         // the panel's DRM file and the inputs' descriptors are closed by the kernel when the process ends, after the
         // other parts are dropped
-        self.disp.keep_open();
-        self.inp.keep_open();
+        disp.keep_open();
+        inp.keep_open();
     }
 }
 

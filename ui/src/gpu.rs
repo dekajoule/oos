@@ -310,6 +310,8 @@ mod imp {
         atlas: Vec<(usize, u32)>,
         atlas_rows: usize,
         pub times: Times,
+        /// dropping waits until the killed helper is reaped; not after `stopping`, which leaves that to the close
+        reap: bool,
     }
 
     // SAFETY: the arena pointer is only used by the thread that owns the Gpu
@@ -429,6 +431,7 @@ mod imp {
                 atlas: Vec::new(),
                 atlas_rows: 0,
                 times: Times::default(),
+                reap: true,
             };
             // the GPU's lowest clock while the helper runs (`clockfloor::GPU_HELPER_HZ`)
             crate::clockfloor::gpu_helper(true);
@@ -804,11 +807,25 @@ mod imp {
         }
     }
 
+    impl Gpu {
+        /// At the end of oos-ui: the helper killed; the close waits until it is reaped, only until its deadline
+        /// (`shutdown::close`). Until then it may still use the scan-out buffers it imported, so the display is
+        /// released only after it.
+        pub fn stopping(mut self) -> crate::shutdown::Pending {
+            let _ = self.child.kill();
+            self.reap = false;
+            let reaped = move || !matches!(self.child.try_wait(), Ok(None));
+            crate::shutdown::Pending::new("gpu-helper", reaped).display()
+        }
+    }
+
     impl Drop for Gpu {
         fn drop(&mut self) {
             crate::clockfloor::gpu_helper(false);
             let _ = self.child.kill();
-            let _ = self.child.wait();
+            if self.reap {
+                let _ = self.child.wait();
+            }
             unsafe { libc::munmap(self.arena as *mut libc::c_void, ARENA) };
         }
     }

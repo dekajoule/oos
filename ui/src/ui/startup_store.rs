@@ -251,6 +251,17 @@ impl Startup {
     /// action a deliberate exit waits for storage; during one (`Gate::Closing`) the wait ends at the drain's bound,
     /// and a flush that does not finish by then is reported and marks the close unclean, so no reopen follows it.
     pub(crate) fn flush(&mut self, text: String) {
+        self.flush_by(text, None)
+    }
+
+    /// `flush` at the end of oos-ui (quit, SIGTERM, the memory exit): the wait ends at `until` as well, the setup
+    /// flush's part of the close's deadline (`shutdown::close`). A writer not finished by then is left behind as at
+    /// the drain's bound: its job writes nothing from then on.
+    pub(crate) fn flush_until(&mut self, text: String, until: Instant) {
+        self.flush_by(text, Some(until))
+    }
+
+    fn flush_by(&mut self, text: String, until: Option<Instant>) {
         let closing = match GATE.with(|g| g.borrow().clone()) {
             Gate::Open => None,
             Gate::Shut => return eprintln!("oos-ui: startup flush: refused, writes are shut until the next start"),
@@ -259,7 +270,11 @@ impl Startup {
                 Some((until, report, unclean))
             }
         };
-        let bound = closing.as_ref().map(|c| c.0.saturating_duration_since(Instant::now()));
+        let end = match (closing.as_ref().map(|c| c.0), until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let bound = end.map(|t| t.saturating_duration_since(Instant::now()));
         if self.flush_within(text, bound) {
             return;
         }
@@ -299,7 +314,7 @@ impl Startup {
         };
         let cut = self.cut.clone();
         let late = || {
-            report(&"not finished within the drain's bound, the close goes ahead");
+            report(&"not finished within the bound, the close goes ahead");
             cut.store(true, Ordering::SeqCst);
             false
         };
@@ -547,6 +562,24 @@ mod tests {
         assert_eq!(written.recv_timeout(bound).unwrap(), "latest");
         completion.recv_timeout(bound).expect("shutdown did not finish");
         closing.join().unwrap();
+    }
+
+    #[test]
+    fn the_flush_at_the_end_of_oos_ui_ends_at_its_part_of_the_deadline() {
+        let (mut s, jobs, results) = manual();
+        at(&mut s, "a", 0);
+        at(&mut s, "a", 10);
+        assert_eq!(jobs.try_recv().unwrap(), "a", "the writer hangs on this one");
+        // a flush without a bound would wait for the hung write: it answers only after 20 s
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            let _ = results.send(Err(std::io::Error::other("too late")));
+        });
+        let t = Instant::now();
+        s.flush_until("b".into(), t + Duration::from_millis(100));
+        assert!(t.elapsed() < Duration::from_secs(10), "it waited for the writer: {:?}", t.elapsed());
+        assert!(s.cut.load(Ordering::SeqCst), "the job in hand writes nothing from now on");
+        assert!(s.worker.is_none() && jobs.try_recv().is_err(), "no later write is admitted");
     }
 
     /// A card directory of its own, mounted as `options` says (None: not mounted), and an update state.
