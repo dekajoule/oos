@@ -10,7 +10,7 @@
 use super::ledger::{ceiling, target, Ledger, Owner};
 use super::record::{Record, Stage};
 use super::*;
-use crate::board::pipe::Workers;
+use crate::board::pipe::{Ask, Workers};
 use crate::pacing::{Snapshot, Steps};
 
 /// A read-out buffer of `frames` empty frames of one byte.
@@ -37,7 +37,7 @@ fn pipe() -> (Pipe, &'static Counters) {
 /// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, a source of no time.
 fn ask(cap: u32, pool: usize, ahead: bool) -> crate::board::pipe::Ask {
     let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
-    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, source }
+    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, source, bytes: 0 }
 }
 
 /// `frames` acquired records fed as one batch, with `reserved` (None: charged as it is lent); the batch while the
@@ -58,15 +58,16 @@ fn the_ceiling_is_a_steps_work_less_the_backlog() {
     assert_eq!([at(timer, Some(625_000), 0), at(flip, Some(625_000), 0)], [Some(213), Some(197)]);
     assert_eq!([at(timer, Some(625_000), 100), at(timer, Some(1_250_000), 6)], [Some(113), Some(100)]);
     assert_eq!(ceiling(100, 5, 4, timer, Some(625_000), 0), Some(100), "never beyond the plan");
-    assert_eq!(at(timer, None, 0), Some(1000), "nothing measured: the plan");
-    assert_eq!(at(timer, None, 300), Some(700), "nothing measured: the plan less the backlog");
+    assert_eq!(at(timer, None, 0), Some(5), "nothing comparable measured: the legal minimum");
+    assert_eq!(at(timer, None, 300), Some(5), "nothing comparable measured: the legal minimum, whatever the backlog");
+    assert_eq!((ceiling(3, 5, 4, timer, None, 0), ceiling(0, 5, 4, timer, None, 0)), (Some(3), None));
     // what a record costs follows the view's batches by a quarter each, a new mapping starts over
     let mut cost = Cost::default();
-    cost.note(1, 8, 8 * 625_000);
-    cost.note(1, 4, 4 * 1_250_000);
-    assert_eq!((cost.per_frame(1), cost.per_frame(2)), (Some(781_250), None));
-    cost.note(2, 2, 2 * 33_000_000);
-    assert_eq!((cost.per_frame(1), cost.per_frame(2)), (None, Some(33_000_000)));
+    cost.note((1, None, 0), 8, 8 * 625_000);
+    cost.note((1, None, 0), 4, 4 * 1_250_000);
+    assert_eq!((cost.per_frame(1, None, 0), cost.per_frame(2, None, 0)), (Some(781_250), None));
+    cost.note((2, None, 0), 2, 2 * 33_000_000);
+    assert_eq!((cost.per_frame(1, None, 0), cost.per_frame(2, None, 0)), (None, Some(33_000_000)));
 }
 
 // Break it catches (draw-pipeline plan, step 3b): a batch admitted with a zero cap, with the workers' service exhausted
@@ -102,7 +103,7 @@ fn a_withheld_charge_funds_no_batch() {
     // one reader done: the next batch is funded, its charge taken before the arm
     drop(held);
     let (n, r) = w.admit(ask(300, 3, false)).expect("a buffer is back");
-    assert_eq!((n, ledger.decision(), ledger.charged(Owner::Samples)), (300, (300, 300), 1));
+    assert_eq!((n, ledger.decision(), ledger.charged(Owner::Samples)), (5, (300, 5), 1), "nothing measured: five");
     // a cut before the read (STOP, new settings, a disarm): cancelled once, the charge back
     drop(r);
     assert_eq!((ledger.admissions(), ledger.charged(Owner::Samples), ledger.failed()), ((1, 1), 0, 0));
@@ -170,26 +171,96 @@ fn pipe_record(r: &mut crate::board::pipe::Reservation) -> Arc<Record> {
 }
 
 // Break it catches: an admission that does not follow what a record costs, the records the workers have not claimed,
-// or a change of view (a new mapping has no cost yet: its plan, less what is still to claim).
+// or a change of view (a view of another kind has no comparable cost: the legal minimum).
 #[test]
 fn the_admission_follows_cost_backlog_and_view() {
     let (pipe, c) = pipe();
     let ledger = pipe.pool.ledger().clone();
     let admit = |cap| Workers::admit(&pipe, ask(cap, 3, false)).map(|(n, _)| n);
-    assert_eq!(admit(1000), Some(1000), "nothing measured: the plan");
+    assert_eq!(admit(1000), Some(5), "nothing measured: the legal minimum");
     let gen = lock(&pipe.view).gen;
     // workers = 0 counts as one: one record of 33.333 ms / 100 a step's hundredth
-    lock(&pipe.cost).note(gen, 1, crate::pacing::period_ns() / 100);
+    lock(&pipe.cost).note((gen, None, 0), 1, crate::pacing::period_ns() / 100);
     assert_eq!(admit(1000), Some(100));
     let b = feed(&pipe, c, 16, None).expect("room");
     assert_eq!((admit(1000), ledger.decision()), (Some(84), (1000, 84)));
     let mut m = Model::default();
     m.ch[1].on = true;
     pipe.set_view(Some(&m), 970, 448);
-    assert_eq!(admit(1000), Some(984), "another view: the plan less the backlog");
+    assert_eq!(admit(1000), Some(5), "another view, nothing comparable: the legal minimum");
     drop(b);
-    assert_eq!(admit(1000), Some(1000));
+    assert_eq!(admit(1000), Some(5));
     assert_eq!((ledger.charged(Owner::Samples), ledger.admissions().1), (0, 5));
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: record bytes across view changes): a new view's
+// first grant taken from the plan instead of the last view's cost, that cost not scaled by the bytes of a record, or
+// scaled across views of another kind (other channels, dots instead of lines, another acquisition mode, the zoom),
+// where no sample is comparable and the smallest legal batch is tried.
+#[test]
+fn a_new_views_first_grant_scales_the_last_views_cost() {
+    let (pipe, _) = pipe();
+    let admit = |bytes| Workers::admit(&pipe, Ask { bytes, ..ask(1000, 3, false) }).map(|(n, _)| n);
+    let kind = || lock(&pipe.view).view.as_deref().map(Kind::of);
+    // the view measured: 100 records a step with records of 4000 bytes
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, kind(), 4000), 1, crate::pacing::period_ns() / 100);
+    assert_eq!(admit(4000), Some(100));
+    // a new mapping of the same kind (another delay): its records twice as long cost twice as much, half as long half
+    let m = Model { delay: 1e-6, ..Default::default() };
+    pipe.set_view(Some(&m), 970, 448);
+    assert_ne!(lock(&pipe.view).gen, gen);
+    assert_eq!((admit(8000), admit(2000), admit(4000)), (Some(50), Some(200), Some(100)));
+    assert_eq!(admit(0), Some(5), "the record's bytes not known: the legal minimum");
+    // another kind: nothing comparable, the legal minimum
+    let kinds: [fn(&mut Model); 3] =
+        [|m| m.ch[1].on = true, |m| m.acq = AcqMode::Average, |m| m.dots = crate::model::Dots::Off];
+    for change in kinds {
+        let mut other = m.clone();
+        change(&mut other);
+        pipe.set_view(Some(&other), 970, 448);
+        assert_eq!(admit(4000), Some(5), "{:?}", kind());
+    }
+    pipe.set_view_zoom(Some(&m), 970, 448, Some((&m, 970, 200)));
+    assert_eq!(admit(4000), Some(5), "the zoom draws every record a second time");
+    // measured under the new view: its own cost from then on
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, kind(), 4000), 1, crate::pacing::period_ns() / 10);
+    assert_eq!(admit(4000), Some(10));
+}
+
+// Break it catches: a view whose picture or zoom draws at another cost taken as comparable to the last one measured,
+// its first grant scaled from a cost that does not fit: the picture resized, or with the zoom on its channels, its time
+// base or its size changed while the main view stays the same.
+#[test]
+fn a_view_with_another_picture_or_zoom_is_not_comparable() {
+    let (pipe, _) = pipe();
+    let admit = |bytes| Workers::admit(&pipe, Ask { bytes, ..ask(1000, 3, false) }).map(|(n, _)| n);
+    let kind = || lock(&pipe.view).view.as_deref().map(Kind::of);
+    let m = Model::default();
+    let z = Model { tscale: m.tscale.saturating_sub(1), ..m.clone() };
+    pipe.set_view_zoom(Some(&m), 970, 448, Some((&z, 970, 200)));
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, kind(), 4000), 1, crate::pacing::period_ns() / 10);
+    // the same picture and zoom under a new mapping (another delay): comparable, scaled by the bytes
+    let moved = Model { delay: 1e-6, ..m.clone() };
+    pipe.set_view_zoom(Some(&moved), 970, 448, Some((&z, 970, 200)));
+    assert_ne!(lock(&pipe.view).gen, gen);
+    assert_eq!(admit(2000), Some(20));
+    let mut z_ch = z.clone();
+    z_ch.ch[1].on = true;
+    let z_wide = Model { tscale: z.tscale + 1, ..z.clone() };
+    let others: [(usize, usize, &Model, usize, usize); 5] = [
+        (800, 448, &z, 970, 200),
+        (970, 300, &z, 970, 200),
+        (970, 448, &z_ch, 970, 200),
+        (970, 448, &z_wide, 970, 200),
+        (970, 448, &z, 970, 120),
+    ];
+    for (w, h, zm, zw, zh) in others {
+        pipe.set_view_zoom(Some(&moved), w, h, Some((zm, zw, zh)));
+        assert_eq!(admit(4000), Some(5), "{:?}", kind());
+    }
 }
 
 // Break it catches: a ledger whose admissions do not reach the board's view of them (`board::pipe::Reservation`):
@@ -212,7 +283,7 @@ fn a_batch_armed_ahead_counts_no_backlog_and_is_funded_before_its_read() {
     let (pipe, c) = pipe();
     let ledger = pipe.pool.ledger().clone();
     let gen = lock(&pipe.view).gen;
-    lock(&pipe.cost).note(gen, 1, crate::pacing::period_ns() / 100);
+    lock(&pipe.cost).note((gen, None, 0), 1, crate::pacing::period_ns() / 100);
     let held = feed(&pipe, c, 16, None).expect("room");
     let admit = |ahead| Workers::admit(&pipe, ask(1000, 3, ahead));
     assert_eq!(admit(false).map(|(n, _)| n), Some(84), "fresh: the backlog counts");
@@ -258,7 +329,7 @@ fn timed_pipe() -> (Pipe, &'static Counters, &'static Steps) {
     steps.publish(Snapshot { step: 10, next_ns: 101 * MS, period_ns: 33_333_333 });
     pipe.steps = steps;
     let gen = lock(&pipe.view).gen;
-    lock(&pipe.cost).note(gen, 1, 10_000);
+    lock(&pipe.cost).note((gen, None, 0), 1, 10_000);
     (pipe, c, steps)
 }
 
@@ -523,7 +594,7 @@ fn late_batch_keeps_target() {
 fn without_a_cost_or_a_step_clock_the_admission_has_no_target() {
     let (pipe, _) = pipe();
     let (n, r) = Pipe::admit(&pipe, ask(1000, 3, false)).expect("admitted");
-    assert_eq!((n, r.steps()), (1000, (0, None)), "the global clock in a test is not published, no cost either");
+    assert_eq!((n, r.steps()), (5, (0, None)), "the global clock in a test is not published, no cost either");
     let (pipe, _, steps) = timed_pipe();
     steps.publish(Snapshot { step: 4, next_ns: 0, period_ns: 33_333_333 });
     assert_eq!(Pipe::admit(&pipe, ask(10, 3, false)).map(|(n, r)| (n, r.steps())), Some((10, (4, None))));
@@ -557,7 +628,7 @@ fn the_source_time_is_for_the_records_granted() {
     let gen = lock(&pipe.view).gen;
     let cost = |ns| {
         *lock(&pipe.cost) = Cost::default();
-        lock(&pipe.cost).note(gen, 1, ns);
+        lock(&pipe.cost).note((gen, None, 0), 1, ns);
     };
     cost(1);
     let source = crate::board::pipe::Source { record_ns: 50_000, fill_ns: 25 * MS };
