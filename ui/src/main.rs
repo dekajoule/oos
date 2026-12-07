@@ -60,8 +60,8 @@ use oos_remote::{announce, hislip, http, vxi11};
 // the model and the settings table (ADR 0064): their paths in this crate stay `crate::model` and the like
 use oos_model::{decode, logic, math, model, settings, words, zone};
 use oos_system::{
-    base64, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, shutdown, sntp, ssh,
-    sysconf, system, usbtmc,
+    base64, bootcard, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, shutdown,
+    sntp, ssh, sysconf, system, usbtmc,
 };
 
 use gfx::Canvas;
