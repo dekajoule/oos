@@ -246,6 +246,52 @@ mod tests {
         Frame { seq: 1, dt, pre: len / 2, ch, ..Default::default() }
     }
 
+    // Break it catches: an AC or LF-reject trigger that moves the frame to a crossing of the software level far from
+    // the hardware point (the comparators decided on the filtered signal, trigger.md 7), a near slow crossing not
+    // found, a far edge taken over a near one, the unfiltered DC search changed, or the sparse path and `to_record`
+    // placing the frame differently. Rising edge, level 0, 1408 samples at 50 ns/div: the near window is 80 samples.
+    #[test]
+    fn filtered_coupling_takes_the_edge_near_the_hardware_point() {
+        let (w, h) = (970, 448);
+        let base = model(5e-8, 1);
+        let (len, pre) = (1408usize, 704usize);
+        let at = |v: Vec<f32>| Frame { ch: [v, Vec::new(), Vec::new(), Vec::new()], ..frame(len, 1, 1e7, 1) };
+        // steps of +-1 V: (sample, high from there)
+        let steps = |s: &[(usize, bool)]| {
+            at((0..len)
+                .map(|i| if s.iter().rev().find(|e| i >= e.0).is_some_and(|e| e.1) { 1.0 } else { -1.0 })
+                .collect())
+        };
+        // the only crossing 200 samples after the hardware point
+        let distant = steps(&[(pre + 200, true)]);
+        // a ramp over 60 samples around 30 samples after it
+        let slow = at((0..len).map(|i| ((i as f32 - (pre + 30) as f32) / 30.0).clamp(-1.0, 1.0)).collect());
+        // a rising edge 100 samples before it (followed by a fall) and one 60 samples after it
+        let both = steps(&[(pre - 100, true), (pre - 60, false), (pre + 60, true)]);
+        for (coup, f, want, tol) in [
+            (TrigCoup::Ac, &distant, pre as f64, 0.0),
+            (TrigCoup::LfReject, &distant, pre as f64, 0.0),
+            (TrigCoup::Dc, &distant, (pre + 200) as f64, 1.5),
+            (TrigCoup::Ac, &slow, (pre + 30) as f64, 3.0),
+            (TrigCoup::Ac, &both, (pre + 60) as f64, 1.5),
+        ] {
+            let mut m = base.clone();
+            (m.trig_coup, m.trig_level) = (coup, 0.0);
+            let window = m.time_per_div() as f64 * HDIV as f64;
+            let t_first = m.delay as f64 - window / 2.0;
+            // `to_record`'s origin and the sparse path's
+            let rec = crate::wave::trigger_point(f, &m, POINTS, window, t_first);
+            let sparse = trigger(f, &m, POINTS, window, t_first);
+            assert_eq!(rec, sparse, "{coup:?}");
+            let t = rec.unwrap_or_else(|| panic!("{coup:?}: no trigger"));
+            assert!((t - want).abs() <= tol, "{coup:?}: origin {t} instead of {want}");
+            let (mut a, mut b) = (Phosphor::new(w, h), Phosphor::new(w, h));
+            let triggered = reference(&mut a, &m, f);
+            assert_eq!(draw_with(&mut b, &m, f, 24, Interp::Exact), Some(triggered), "{coup:?}");
+            assert!(a.map[0] == b.map[0], "{coup:?}: pixels differ");
+        }
+    }
+
     /// From the review of #598: a Peak detect frame below the full rate holds minimum and maximum in turn; drawn here
     /// they would be interpolated as plain samples. It goes to the record path (None), a Peak frame at the full rate
     /// (plain samples) stays here.

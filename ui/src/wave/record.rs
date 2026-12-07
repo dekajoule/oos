@@ -41,6 +41,12 @@ pub fn trig_mean(m: &Model, v: &[f32]) -> f32 {
     }
 }
 
+/// Whether the trigger's coupling filters the source before its comparators (AC, LF reject): the software level then
+/// only comes close to the one the hardware decided on (`trig_mean`).
+pub fn trig_filtered(m: &Model) -> bool {
+    matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject)
+}
+
 /// The software trigger of `to_record`: the event nearest the hardware trigger point as a fractional sample index
 /// of `f`, None without one (or in roll and scan).
 pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
@@ -136,7 +142,9 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
 
 /// The plain edge trigger on a channel, for `trigger_point` and the sparse path: the edge of the set direction nearest
 /// the hardware point, on the signal smoothed to one screen point (fastdraw::edge_smooth; the hardware point is not
-/// always on the right edge, trigger.md 8), with the hysteresis of the hardware comparators. None without one.
+/// always on the right edge, trigger.md 8), with the hysteresis of the hardware comparators. None without one. With AC
+/// or LF-reject coupling and on the raw window of a deep record only the near window counts (`EdgeSeek::near`, as the
+/// fast path's `drawpipe::refine_edge`), and without an edge there the hardware point stands (trigger.md 7).
 pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
     let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
     let screen = (window / f.dt).ceil() as usize;
@@ -147,10 +155,15 @@ pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> O
     let (first, last) = (-t_first / f.dt, len as f64 - 1.0 - (t_first + window) / f.dt);
     let fits = |t: f64| first > last || (first..=last).contains(&t);
     let seek = oos_dsp::edges::near::EdgeSeek::new(sw_trig_level(m, f), hyst, rising, either, screen / 2, col);
+    // a crossing of the software level far from the hardware point is not the one a filtered path fired on (moving
+    // there made the trace jump, and STOP kept that origin); a deep raw window holds millions of samples, of which the
+    // wide search read up to half a screen when no edge was near
+    let near_only = trig_filtered(m) || crate::deepmeas::deep_raw_frame(f);
+    let seek = if near_only { seek.near() } else { seek };
     let found = oos_dsp::edges::near::edge_smooth_near(&f.ch[m.trig_src], f.pre, seek, fits).0;
     // a filtered trigger path (coupling) can fire where the samples show no crossing of that level: the hardware
     // point stands
-    found.or((m.trig_coupling() != TrigCoup::Dc).then_some(f.pre as f64))
+    found.or((near_only || m.trig_coupling() != TrigCoup::Dc).then_some(f.pre as f64))
 }
 
 /// Whether the samples of frame `f` are minimum and maximum in turn: taken in Peak detect below the full rate (at the
@@ -366,6 +379,42 @@ mod tests {
             crate::trig::decode(&m, std::array::from_fn(|c| if c == 0 { &means[..] } else { &[][..] }), dt).unwrap();
         let want = crate::trig::points(&m, &p);
         assert!(want.iter().any(|w| (w - t).abs() < 1.0), "at the field: {t} of {want:?}");
+    }
+
+    // Break it catches: the raw screen window of a deep record (`deepmeas::deep_raw_frame`, millions of samples)
+    // searched up to half a screen for its trigger when no edge is near the hardware point, or a near edge not taken.
+    // The deep window takes the near search alone and keeps the hardware point otherwise; the same frame of a record
+    // that is not deep searches as before.
+    #[test]
+    fn a_deep_raw_window_searches_near_the_hardware_point_only() {
+        let m = Model { trig_level: 0.5, ..Default::default() };
+        let (n, dt, pre) = (200_000usize, 1e-9, 100_000usize);
+        let window = 160_000.0 * dt;
+        // a rising edge `after` samples after the hardware point (none: flat), from a record of `depth` points
+        let frame = |after: Option<usize>, depth: usize| Frame {
+            seq: 1,
+            dt,
+            pre,
+            ch: [(0..n).map(|i| after.is_some_and(|a| i >= pre + a) as u8 as f32).collect(), vec![], vec![], vec![]],
+            acq: (1.0 / dt, depth),
+            ..Default::default()
+        };
+        let (deep, shallow) = (10_000_000, 1_000_000);
+        assert!(
+            crate::deepmeas::deep_raw_frame(&frame(None, deep))
+                && !crate::deepmeas::deep_raw_frame(&frame(None, shallow))
+        );
+        let t = |f: &Frame| trigger_point(f, &m, 3600, window, -window / 2.0);
+        let near = |t: Option<f64>, want: usize| t.is_some_and(|t| (t - want as f64).abs() < 50.0);
+        // near (100 samples): found either way
+        assert!(near(t(&frame(Some(100), deep)), pre + 100));
+        assert_eq!(t(&frame(Some(100), deep)), t(&frame(Some(100), shallow)));
+        // far (15 000 samples, beyond the near window of 768): the deep window keeps the hardware point
+        assert!(near(t(&frame(Some(15_000), shallow)), pre + 15_000));
+        assert_eq!(t(&frame(Some(15_000), deep)), Some(pre as f64));
+        // no edge: the hardware point of the deep window, none found in the other
+        assert_eq!(t(&frame(None, deep)), Some(pre as f64));
+        assert_eq!(t(&frame(None, shallow)), None);
     }
 
     #[test]
