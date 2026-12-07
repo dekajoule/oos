@@ -216,8 +216,8 @@ class FlickerMeterTest(unittest.TestCase):
         self.assertFalse(r["valid"], "the STATe answer after the last poll counts too")
 
     def test_a_scale_or_trigger_changed_during_the_run_makes_it_invalid(self):
-        for q in (":CHAN1:SCAL?", ":CHAN2:OFFS?", ":TRIG:EDGE:LEV?", ":TRIG:EDGE:SOUR?", ":TRIG:EDGE:SLOP?",
-                  ":TRIG:MODE?"):
+        for q in (":TIM:OFFS?", ":TIM:DEL:SCAL?", ":TIM:DEL:OFFS?", ":CHAN1:SCAL?", ":CHAN2:OFFS?", ":TRIG:EDGE:LEV?",
+                  ":TRIG:EDGE:SOUR?", ":TRIG:EDGE:SLOP?", ":TRIG:MODE?"):
             r, _ = run(seconds=2, answers={q: lambda s: "0.1" if s < 1 else "0.2"})
             self.assertFalse(r["valid"], q)
             self.assertEqual(r["view_changed"], [f"{q} 0.1 -> 0.2"])

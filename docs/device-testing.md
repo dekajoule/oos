@@ -306,13 +306,13 @@ one unit, as #432 has it for 0.1.15, main and the fork.
 `tools/flicker-meter.py` puts numbers on how steadily the screen gets its pictures and, from screenshots, how steady
 their brightness is, so that two builds can be compared on the same view without a camera. It only asks:
 `:SYSTem:PIPeline:PICTures?` every 10 ms (`--poll`), `:SYSTem:STATe?` once a second, `*IDN?` and the setting queries of
-the view at the start and the end (time base, acquisition type and depth, sweep, the edge trigger's mode, source, level
-and slope, display type, persistence, waveform brightness and colour grading, graphics, the logic analyser of a DHO900,
-and per channel display, scale and offset), and with `--shots S` a screenshot (`:DISPlay:DATA?`) every S seconds. It
-sets nothing, and it does not read the error queue. The view is set by hand before the run. A run is invalid, and exits
-1, when a setting query answers differently at the end or the run state of a `STATe?` answer (once a second and at the
-end) differs from the first. A lost link, or counters that go back (the program started again), end the run with exit 3;
-the part measured is written to `--out`, marked invalid.
+the view at the start and the end (time base and its offset, the zoom and its scale and offset, acquisition type and
+depth, sweep, the edge trigger's mode, source, level and slope, display type, persistence, waveform brightness and
+colour grading, graphics, the logic analyser of a DHO900, and per channel display, scale and offset), and with `--shots
+S` a screenshot (`:DISPlay:DATA?`) every S seconds. It sets nothing, and it does not read the error queue. The view is
+set by hand before the run. A run is invalid, and exits 1, when a setting query answers differently at the end or the
+run state of a `STATe?` answer (once a second and at the end) differs from the first. A lost link, or counters that go
+back (the program started again), end the run with exit 3; the part measured is written to `--out`, marked invalid.
 
 ```sh
 tools/flicker-meter.py --host IP --shots 1 --label main --out main-1.json       # 60 s of the view the screen shows

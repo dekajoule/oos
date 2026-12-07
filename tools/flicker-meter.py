@@ -97,9 +97,9 @@ def view_queries(model):
     m = re.search(r"DHO([89])\d([24])", model.upper())
     channels = int(m[2]) if m else 2
     la = [":LA:STAT?"] if m and m[1] == "9" else []
-    return ([":TIM:SCAL?", ":TIM:MODE?", ":TIM:DEL:ENAB?", ":ACQ:TYPE?", ":ACQ:MDEP?", ":TRIG:SWE?", ":TRIG:MODE?",
-             ":TRIG:EDGE:SOUR?", ":TRIG:EDGE:LEV?", ":TRIG:EDGE:SLOP?", ":DISP:TYPE?", ":DISP:GRAD:TIME?",
-             ":DISP:WBR?", ":DISP:COL?", ":SYST:GRAP?"] + la
+    return ([":TIM:SCAL?", ":TIM:OFFS?", ":TIM:MODE?", ":TIM:DEL:ENAB?", ":TIM:DEL:SCAL?", ":TIM:DEL:OFFS?",
+             ":ACQ:TYPE?", ":ACQ:MDEP?", ":TRIG:SWE?", ":TRIG:MODE?", ":TRIG:EDGE:SOUR?", ":TRIG:EDGE:LEV?",
+             ":TRIG:EDGE:SLOP?", ":DISP:TYPE?", ":DISP:GRAD:TIME?", ":DISP:WBR?", ":DISP:COL?", ":SYST:GRAP?"] + la
             + [f":CHAN{c}:{k}?" for c in range(1, channels + 1) for k in ("DISP", "SCAL", "OFFS")])
 
 
