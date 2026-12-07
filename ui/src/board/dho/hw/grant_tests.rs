@@ -6,6 +6,7 @@
 use super::{liverun::SimPort, plan, port::Hw, settings, Loop};
 use crate::board::{lock, pipe, HwShared, Shared, Slow};
 use crate::drawpipe::ledger::{Charge, Ledger, Owner, Reservation};
+use crate::drawpipe::record::Record;
 use crate::model::{tscales, Model};
 use oos_hal::dho::sim::{unit, Event, Scene, Unit, View};
 use std::cell::RefCell;
@@ -33,6 +34,11 @@ struct Grants {
     lag: AtomicBool,
     /// the board's source plan of each admission, armed ahead or not
     sources: Mutex<Vec<(bool, Option<pipe::Source>)>>,
+    /// the record of each funded admission (`fund`)
+    records: Mutex<Vec<Arc<Record>>>,
+    /// the places reserved in `ledger` when each admission was asked: the work before it its target is worked back
+    /// from (`Pipe::admit`)
+    before: Mutex<Vec<u64>>,
 }
 
 impl pipe::Workers for Grants {
@@ -42,11 +48,14 @@ impl pipe::Workers for Grants {
     fn admit(&self, ask: pipe::Ask) -> Option<(u32, pipe::Reservation)> {
         self.caps.lock().unwrap().push(ask.cap);
         self.sources.lock().unwrap().push((ask.ahead, ask.source));
+        self.before.lock().unwrap().push(self.ledger.reserved());
         let n = self.grant.load(Relaxed).min(ask.cap);
         if !self.fund.load(Relaxed) {
             return Some((n, Default::default()));
         }
         let r = if ask.ahead { Some(self.ledger.pending(n)) } else { self.ledger.reserve(n) };
+        let r = r.map(|r| r.aim(Record::new((0, 0, 0), None, [0; 5], crate::pacing::steps())));
+        self.records.lock().unwrap().extend(r.as_ref().and_then(|r| r.record().cloned()));
         r.map(|r| (n, pipe::Reservation::new(Box::new(r))))
     }
     fn blocked(&self) {
@@ -98,6 +107,11 @@ struct Run {
 
 impl Run {
     fn new(grant: u32) -> Self {
+        Self::with_period(grant, 1_000_000_000)
+    }
+
+    /// `new` with a trigger every `period_fs`.
+    fn with_period(grant: u32, period_fs: i128) -> Self {
         let mut m = Model { tscale: tscales().iter().position(|&t| t == 5e-9).unwrap(), ..Default::default() };
         for (c, ch) in m.ch.iter_mut().enumerate() {
             ch.on = c == 0;
@@ -108,7 +122,7 @@ impl Run {
             volts: Box::new(|_, _| 0.0),
             la: None,
             first_fs: 1_000_000_000,
-            period_fs: Some(1_000_000_000),
+            period_fs: Some(period_fs),
             auto_fs: None,
             view: View {
                 cal: std::array::from_fn(|c| (want.ch[c].scale, want.ch[c].offset)),
@@ -512,4 +526,56 @@ fn every_admission_brings_the_plan_of_its_record() {
     let sources = r.workers.sources.lock().unwrap().clone();
     let known = Some(plan::source(&p));
     assert_eq!(sources, [(false, None), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: ten armed, one read; the HAL host case
+// `without_work_the_wait_is_unchanged`): a batch granted ten whose ring holds one record at its read sealed as ten, its
+// nine empty places kept reserved, cancelled or counted as left out, or its one record lost.
+#[test]
+fn ten_armed_and_one_read_seal_one_and_give_nine_places_back() {
+    // a trigger every 32 ms: the fill (25 ms after the first) ends with one of the ten places filled
+    let mut r = Run::with_period(10, 32_000_000_000_000);
+    plan::force_prearm(Some(false));
+    let c: &'static pipe::Counters = Box::leak(Box::default());
+    r.l.batch.counters = c;
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    // the first batch after the settings is left out by the board's own rule (`first_of_settings`): the second
+    r.l.pass();
+    let (acquired, excluded) = (c.read().0, c.by_cause().1);
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    // the arm's frame count, the first write of 0x4018
+    let armed = r.u.borrow().trace.iter().find_map(|e| match e {
+        Event::Write { off: 0x4018, v, .. } => Some(*v + 1),
+        _ => None,
+    });
+    assert_eq!((armed, arms(&r.u).0), (Some(10), vec![1]), "ten armed, one read");
+    let record = r.workers.records.lock().unwrap()[1].clone();
+    assert_eq!(record.members(), Some((0..1, 10)), "sealed: one member of ten places");
+    assert_eq!((c.read().0 - acquired, c.by_cause().1 - excluded), (1, 0), "one acquired, nothing left out");
+    assert_eq!(lock(&r.l.out).queued(), 1, "the one record on its way, through the queue");
+    let ledger = &r.workers.ledger;
+    assert_eq!((ledger.reserved(), ledger.admissions(), ledger.charged(Owner::Samples)), (0, (0, 0), 0));
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`, ten armed and one read, with arming ahead): the
+// successor armed ahead while the batch just read still holds its nine empty places, so its target and deadlines are
+// frozen behind work that will never come (a five-record successor at 100 us a record aimed at step 12, not 11).
+#[test]
+fn a_successor_armed_ahead_sees_the_places_the_seal_gave_back() {
+    let mut r = Run::with_period(10, 32_000_000_000_000);
+    let c: &'static pipe::Counters = Box::leak(Box::default());
+    r.l.batch.counters = c;
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    // the first batch after the settings (left out by the board's own rule), its successor armed ahead with ten
+    r.l.pass();
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(arms(&r.u).0, vec![1], "one of ten read");
+    assert_eq!(r.workers.records.lock().unwrap()[1].members(), Some((0..1, 10)));
+    // the next successor asked with the one member still reserved (it is not fed yet), not the ten places
+    let (sources, before) = (r.workers.sources.lock().unwrap().clone(), r.workers.before.lock().unwrap().clone());
+    assert_eq!((sources.len(), sources[2].0, before[2]), (3, true, 1), "{:?}", before);
 }

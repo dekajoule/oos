@@ -134,7 +134,15 @@ impl Ledger {
     /// One batch armed ahead with `granted` records, funded later, before its read (`Reservation::fund`).
     pub fn pending(self: &Arc<Self>, granted: u32) -> Reservation {
         self.reserved.fetch_add(granted as u64, Ordering::Relaxed);
-        Reservation { granted, work: granted, record: None, charge: None, ledger: self.clone(), open: true }
+        Reservation {
+            granted,
+            work: granted,
+            record: None,
+            charge: None,
+            ledger: self.clone(),
+            open: true,
+            sealed: false,
+        }
     }
 
     /// The records of the reservations not fed or given back yet: admitted, not with the readers.
@@ -161,10 +169,8 @@ impl Ledger {
             self.late_by[first as usize].fetch_add(1, Ordering::Relaxed);
             if n.is_power_of_two() {
                 let (id, admitted, gen) = (r.id, r.step, r.gen);
-                eprintln!(
-                    "oos-ui: batch {} (admitted in step {}, view {}) merged {} step(s) late, first {:?}: {} late so far",
-                    id, admitted, gen, slip, first, n
-                );
+                let what = format!("batch {} (admitted in step {}, view {})", id, admitted, gen);
+                eprintln!("oos-ui: {} merged {} step(s) late, first {:?}: {} late so far", what, slip, first, n);
             }
         }
     }
@@ -273,9 +279,10 @@ pub fn target(at: Snapshot, now_ns: u64, pre_ns: u64) -> Option<u64> {
 
 /// One batch admitted (`Ledger::reserve`, `Ledger::pending`): the records granted, its record (`Record`: the screen
 /// step it was admitted in, the one it is meant for, the stages' deadlines, frozen from then on), and, once funded, the
-/// `Samples` charge its read-out buffer takes when it is lent. Dropped before its batch is read, it is cancelled: a charge goes back, and the
-/// cancellation is counted; read and not lent, it goes back unused (`unused`). Its records count in
-/// `Ledger::reserved` until it is lent, given back or dropped.
+/// `Samples` charge its read-out buffer takes when it is lent. Dropped before its batch is read, it is cancelled: a
+/// charge goes back, and the cancellation is counted; read and not lent, it goes back unused (`unused`). Its records
+/// count in `Ledger::reserved` until they are delivered (`seal`: the places no record filled), lent, given back or
+/// dropped.
 pub struct Reservation {
     granted: u32,
     /// its records still in `Ledger::reserved`
@@ -285,6 +292,8 @@ pub struct Reservation {
     ledger: Arc<Ledger>,
     /// not read yet: dropped, a cancellation
     open: bool,
+    /// its delivery sealed (`seal`)
+    sealed: bool,
 }
 
 impl Reservation {
@@ -307,6 +316,21 @@ impl Reservation {
     #[cfg(test)]
     pub fn steps(&self) -> (u64, Option<u64>) {
         self.record.as_ref().map_or((0, None), |r| (r.step, r.target))
+    }
+
+    /// Its batch delivered `delivered` of its granted records (draw-pipeline plan, step 3b, reservation and delivery),
+    /// sealed once: the places no record filled leave `Ledger::reserved` now, with no exclusion; the records delivered
+    /// stay reserved until they are lent or given back. The record keeps what was granted and what was delivered.
+    pub fn seal(&mut self, delivered: u32) {
+        if std::mem::replace(&mut self.sealed, true) {
+            return;
+        }
+        let unused = self.work.saturating_sub(delivered);
+        self.work -= unused;
+        self.ledger.reserved.fetch_sub(unused as u64, Ordering::Relaxed);
+        if let Some(r) = &self.record {
+            r.sealed(self.granted, delivered);
+        }
     }
 
     /// Its records leave `Ledger::reserved` (once).
@@ -365,6 +389,9 @@ impl crate::board::pipe::Reserved for Reservation {
         if let Some(r) = &self.record {
             r.done(Stage::Source);
         }
+    }
+    fn seal(&mut self, delivered: u32) {
+        Reservation::seal(self, delivered)
     }
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
         self

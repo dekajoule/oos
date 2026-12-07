@@ -31,6 +31,9 @@ impl Stage {
     pub const ALL: [Stage; 5] = [Stage::Source, Stage::Intake, Stage::Draw, Stage::Merge, Stage::Output];
 }
 
+/// Not sealed yet (`Record::seal`).
+const UNSEALED: u64 = u64::MAX;
+
 /// The publication (`Record::outcome`): not yet, or on time; else the index of the first stage late.
 const UNPUBLISHED: u8 = u8::MAX;
 const ON_TIME: u8 = u8::MAX - 1;
@@ -43,9 +46,10 @@ const DELIVERED: u8 = 2;
 /// One admitted batch. Frozen at admission: its number, the step it was admitted in, the mapping generation it was
 /// admitted under, the step it is meant for and the deadline of each stage (ns on the step clock, 0: none). Written
 /// once at delivery: the number of its first record and the board's settings stamp, zero included (`delivery` says
-/// whether they are written). Written once each: the completion of each stage (0: not yet) and the publication, on
-/// time or with the first stage late (`outcome`): a batch merged by more than one merge before the barrier is
-/// accounted at its first only.
+/// whether they are written), and the seal: the records it was granted and the M that were read, its members the
+/// first M (`sealed`). Written once each: the completion of each stage (0: not yet) and the publication, on time or
+/// with the first stage late (`outcome`): a batch merged by more than one merge before the barrier is accounted at its
+/// first only.
 pub struct Record {
     pub id: u64,
     pub step: u64,
@@ -54,6 +58,8 @@ pub struct Record {
     pub deadline: [u64; Stage::ALL.len()],
     seq0: AtomicU64,
     stamp: AtomicU64,
+    /// granted << 32 | delivered, `UNSEALED` before the delivery
+    seal: AtomicU64,
     done: [AtomicU64; Stage::ALL.len()],
     delivery: AtomicU8,
     outcome: AtomicU8,
@@ -78,6 +84,7 @@ impl Record {
             deadline,
             seq0: AtomicU64::new(0),
             stamp: AtomicU64::new(0),
+            seal: AtomicU64::new(UNSEALED),
             done: Default::default(),
             delivery: AtomicU8::new(UNDELIVERED),
             outcome: AtomicU8::new(UNPUBLISHED),
@@ -109,6 +116,21 @@ impl Record {
     pub fn identity(&self) -> Option<(u64, u64)> {
         (self.delivery.load(Ordering::Acquire) == DELIVERED)
             .then(|| (self.seq0.load(Ordering::Relaxed), self.stamp.load(Ordering::Relaxed)))
+    }
+
+    /// Sealed at delivery (draw-pipeline plan, step 3b, reservation and delivery), once: of the `granted` records,
+    /// `delivered` were read. Its members are the first `delivered` (a full batch); the places no record filled are
+    /// neither acquired nor excluded.
+    pub fn sealed(&self, granted: u32, delivered: u32) {
+        let v = (granted as u64) << 32 | delivered.min(granted) as u64;
+        let _ = self.seal.compare_exchange(UNSEALED, v, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    /// Its members, once sealed: the records 0..M of its delivery, of the granted places (None: not sealed yet).
+    #[cfg(test)]
+    pub fn members(&self) -> Option<(std::ops::Range<u32>, u32)> {
+        let v = Some(self.seal.load(Ordering::Acquire)).filter(|&v| v != UNSEALED)?;
+        Some((0..v as u32, (v >> 32) as u32))
     }
 
     /// `stage` complete now: the first completion stays.

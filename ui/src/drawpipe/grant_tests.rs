@@ -129,21 +129,44 @@ fn a_reserved_batch_lends_its_buffer_with_the_charge_reserved_before_its_arm() {
     assert_eq!((ledger.charged(Owner::Samples), ledger.charged(Owner::Transport)), (0, 1));
 }
 
-// Break it catches: the host case of ten armed and one read (hal/tests/idle_during_ring_fill.rs,
-// `without_work_the_wait_is_unchanged`) cancelling its admission or leaving records out for the nine places no
-// record filled: a batch of one is not fed, its admission goes back unused, nothing is excluded.
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`, reservation and delivery): the host case of ten
+// armed and one read (hal/tests/idle_during_ring_fill.rs, `without_work_the_wait_is_unchanged`) cancelling its
+// admission, keeping the nine places no record filled reserved until the batch is handed on, or leaving records out
+// for them: sealed at delivery with one member, nine places given back at once, the batch of one not fed, its
+// admission given back unused, nothing excluded. An empty delivery seals two empty sets.
 #[test]
 fn ten_armed_and_one_read_return_nine_places_unused() {
-    let (pipe, c) = pipe();
+    let (pipe, c, _) = timed_pipe();
     let ledger = pipe.pool.ledger().clone();
     let (n, r) = Workers::admit(&pipe, ask(10, 3, false)).expect("room");
-    assert_eq!((n, ledger.charged(Owner::Samples)), (10, 1));
-    // the read delivers one record: the board queues it as the newest and gives the admission back
+    let mut board = r;
+    assert_eq!((n, ledger.charged(Owner::Samples), ledger.reserved()), (10, 1, 10));
+    // the read delivers one record: sealed with one member, the nine places back at once, before the batch moves on
     c.acquire(1);
-    r.unused();
+    board.seal(1);
+    board.seal(5);
+    assert_eq!(ledger.reserved(), 1, "nine places back, once");
+    let record = pipe_record(&mut board);
+    assert_eq!(record.members(), Some((0..1, 10)));
+    // the board queues it as the newest and gives the admission back
+    board.unused();
     Counters::leave(&c.intake, 1);
     assert_eq!((ledger.charged(Owner::Samples), ledger.admissions(), ledger.failed()), (0, (0, 0), 0));
-    assert_eq!((c.by_cause().1, c.in_flight(|| 0, 0).total()), (0, 0));
+    assert_eq!((c.by_cause().1, c.in_flight(|| 0, 0).total(), ledger.reserved()), (0, 0, 0));
+    // nothing delivered: no member, every place back, nothing acquired or left out
+    let (_, mut empty) = Workers::admit(&pipe, ask(10, 3, false)).expect("room");
+    empty.seal(0);
+    assert_eq!((pipe_record(&mut empty).members(), ledger.reserved()), (Some((0..0, 10)), 0));
+    empty.unused();
+    assert_eq!((c.by_cause().1, ledger.admissions()), (0, (0, 0)));
+}
+
+/// The workers' record of the board's reservation `r`.
+fn pipe_record(r: &mut crate::board::pipe::Reservation) -> Arc<Record> {
+    let inner = std::mem::take(r).into_any().and_then(|x| x.downcast::<ledger::Reservation>().ok()).expect("ours");
+    let record = inner.record().cloned().expect("a record");
+    *r = crate::board::pipe::Reservation::new(inner);
+    record
 }
 
 // Break it catches: an admission that does not follow what a record costs, the records the workers have not claimed,
@@ -297,7 +320,7 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
 #[test]
 fn the_stage_deadlines_work_back_from_the_target_and_the_first_late_stage_names_the_delay() {
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Record>(), 152, "the layout the plan states");
+    assert_eq!(std::mem::size_of::<Record>(), 160, "the layout the plan states");
     let at = Snapshot { step: 10, next_ns: 101 * MS, period_ns: 30 * MS };
     assert_eq!(Record::deadlines(at, 11, 2 * MS), [99 * MS, 99 * MS, 101 * MS, 131 * MS, 131 * MS]);
     assert_eq!(Record::deadlines(at, 13, 2 * MS)[2], 161 * MS, "two steps on: two periods later");
