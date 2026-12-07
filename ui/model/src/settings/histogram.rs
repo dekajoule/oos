@@ -6,7 +6,8 @@
 //! `store::setup_text` that writes it, so the keys of a setup file keep their order.
 //!
 //! Still written out by hand: `:HISTogram:ENABle` (a switch on the same setting: on keeps the direction and starts
-//! with Vertical from Off), and `:HISTogram:SOURce` (the measurement source; setting it switches the channel on).
+//! with Vertical from Off; it starts over what the row does), and `:HISTogram:SOURce` (the measurement source;
+//! setting it switches the channel on, and starts the statistics over).
 
 use super::{CustomIo, Resets, Scpi, Setting, Ty, Val};
 use crate::model::Hist;

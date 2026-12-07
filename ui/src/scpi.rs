@@ -345,10 +345,23 @@ impl Scpi {
     /// A command that sets one value: `v` is its argument parsed, which `set` takes into `ui` and marks the model
     /// changed; an argument that did not parse (`None`) is refused with -224 and changes nothing.
     fn set_arg<T>(&mut self, ui: &mut Ui, arg: &str, v: Option<T>, set: impl FnOnce(&mut Ui, T)) -> Option<Vec<u8>> {
+        self.set_arg_by(ui, arg, v, crate::settings::Resets::Statistics, set)
+    }
+
+    /// `set_arg` of a command that sets a row of the settings table another way than its own command (an alias):
+    /// the change starts over what the row's does (`Setting::resets`).
+    fn set_arg_by<T>(
+        &mut self,
+        ui: &mut Ui,
+        arg: &str,
+        v: Option<T>,
+        resets: crate::settings::Resets,
+        set: impl FnOnce(&mut Ui, T),
+    ) -> Option<Vec<u8>> {
         match v {
             Some(v) => {
                 set(ui, v);
-                ui.mark_changed();
+                ui.mark_changed_by(resets);
             }
             None => self.push_err(format!("-224,\"Illegal parameter value\" {}", arg)),
         }

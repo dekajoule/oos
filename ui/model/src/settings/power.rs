@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The settings of the power analysis page: their rows in the Power menu (ui/setting_items.rs, where a change starts
-//! the averaging again and updates the page, as before the table). No command sets them yet; `:POWer:ITEM?` and
-//! `:POWer:HARMonics?` read the results (scpi/dispatch.rs).
+//! the averaging again and updates the page, as before the table). The power measurements of the catalog read the
+//! line and the switching frequency, so their change starts the statistics over. No command sets them yet;
+//! `:POWer:ITEM?` and `:POWer:HARMonics?` read the results (scpi/dispatch.rs).
 //!
 //! The page keeps its settings in setup lines of several values (`power = <voltage> <current> <page>`, `power_more =
 //! <line f> <switch f> <input> <reference> <clock>`), so the keys of the rows name a field of a line (`power mode`).
@@ -76,7 +77,8 @@ pub const POWER: [Setting; 3] = [
         #[cfg(test)]
         doc: "The line frequency of the pages that need one, measured from the record when 0 (auto). The menu \
               steps 1-2-5 from 0.",
-        resets: RESETS,
+        // the catalog's power quality, harmonics, line ripple and PSRR/impedance read it (measures/power.rs)
+        resets: Resets::Statistics,
         accept: None,
         step: Some(|m, _, d| Val::F64(freq_step(m.pw_fline, d))),
         get: |m, _| Val::F64(m.pw_fline),
@@ -90,7 +92,8 @@ pub const POWER: [Setting; 3] = [
         #[cfg(test)]
         doc: "The switching frequency of the ripple page, measured from the record when 0 (auto). The menu steps \
               1-2-5 from 0.",
-        resets: RESETS,
+        // the catalog's switching ripple reads it (measures/power.rs)
+        resets: Resets::Statistics,
         accept: None,
         step: Some(|m, _, d| Val::F64(freq_step(m.pw_fsw, d))),
         get: |m, _| Val::F64(m.pw_fsw),

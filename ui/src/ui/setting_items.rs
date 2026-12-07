@@ -147,6 +147,7 @@ impl Ui {
     pub(super) fn setting_adjust(&mut self, it: Item, d: i32) -> bool {
         let Some((s, n)) = row(it) else { return false };
         let before = (s.get)(&self.m, n);
+        let bode_mode = self.m.bode_mode;
         s.step(&mut self.m, n, d);
         match it {
             // the statistics card follows the dock the strip uses
@@ -206,13 +207,8 @@ impl Ui {
             Item::AcqAvgHw if self.m.avg_hw && !board().avg_hw(&self.m) => {
                 self.toast("HW average needs a count of 2..1024 and ordinary records: software average")
             }
-            // the points of the last sweep are of the other mode
-            Item::BodeMode => {
-                if (s.get)(&self.m, n) != before {
-                    self.bode.points.clear();
-                    self.bode.cursor = 0;
-                }
-            }
+            // the points of the last sweep are of the other mode, as with `:BODE:MODE`
+            Item::BodeMode => self.bode_mode_changed_from(bode_mode),
             // an analyser page starts its averaging again
             Item::SpecCenter
             | Item::SpecWin
@@ -383,6 +379,20 @@ mod tests {
         }
     }
 
+    /// A running Single that has seen its trigger, a drawn picture and counted statistics.
+    fn armed(ui: &mut Ui) {
+        (ui.m.trig_mode, ui.m.run) = (TrigMode::Single, RunState::Run);
+        ui.single_armed = true;
+        ui.dirty_map = false;
+        ui.results.rows = vec![MStat { n: 7, ..MStat::default() }];
+    }
+
+    /// What started over since `armed`: the picture, the Single (while it is still a running Single), the statistics.
+    fn started_over(ui: &Ui) -> (bool, Option<bool>, bool) {
+        let single = ui.m.trig_mode == TrigMode::Single && ui.m.run == RunState::Run;
+        (ui.dirty_map, single.then_some(!ui.single_armed), ui.results.rows.is_empty())
+    }
+
     /// A change of a row starts over what the row says (`Setting::resets`), in the menu as over SCPI: `Statistics`
     /// the picture, an armed Single and the statistics of the measurements, `Picture` the first two, `Nothing` none
     /// of them.
@@ -391,18 +401,6 @@ mod tests {
         use crate::settings::testkit::{changed, GROUPS};
         use crate::settings::Resets;
         use crate::ui::testkit::{q, scpi_session};
-        // a running Single that has seen its trigger, a drawn picture and counted statistics
-        let armed = |ui: &mut Ui| {
-            (ui.m.trig_mode, ui.m.run) = (TrigMode::Single, RunState::Run);
-            ui.single_armed = true;
-            ui.dirty_map = false;
-            ui.results.rows = vec![MStat { n: 7, ..MStat::default() }];
-        };
-        // what started over: the picture, the Single (while it is still a running Single), the statistics
-        let started_over = |ui: &Ui| {
-            let single = ui.m.trig_mode == TrigMode::Single && ui.m.run == RunState::Run;
-            (ui.dirty_map, single.then_some(!ui.single_armed), ui.results.rows.is_empty())
-        };
         // a row whose menu action draws the plot anew by itself: the dock of the strip resizes the plot, and
         // `relayout` makes new phosphor maps for the new size (the Single and the statistics stay)
         const REDRAWS_ITSELF: [&str; 1] = ["strip_dock"];
@@ -427,6 +425,100 @@ mod tests {
                 assert_eq!(q(&mut sc, &mut ui, &cv, &cmd), "", "{}", cmd);
                 assert_eq!(started_over(&ui), expected(s, &ui, false), "{}: {}", s.key, cmd);
             }
+        }
+    }
+
+    /// A row whose value a measurement reads (the settings key of its module, `MeasModule::settings` in measures/,
+    /// which the catalog keeps its results by) changes what is measured: its change starts the statistics over. The
+    /// rows are found from the readers, each instance changed by a step of its menu.
+    #[test]
+    fn a_row_a_measurement_reads_starts_the_statistics_over() {
+        use crate::settings::testkit::{changed, instances};
+        use crate::settings::Resets;
+        let read = |m: &Model| {
+            let key = |module: &&dyn crate::measures::MeasModule| {
+                let mut v = vec![];
+                module.settings(m, &mut v);
+                v
+            };
+            crate::measures::MODULES.iter().map(key).collect::<Vec<_>>()
+        };
+        let default = read(&Model::default());
+        let mut found = vec![];
+        for s in crate::settings::all() {
+            if instances(s).any(|n| read(&changed(s, n)) != default) {
+                assert_eq!(
+                    s.resets,
+                    Resets::Statistics,
+                    "{}: a measurement reads it, its change keeps the statistics",
+                    s.key
+                );
+                found.push(s.key);
+            }
+        }
+        // the inputs of the jitter and the power measurements of the catalog; the list only shows that the readers
+        // were found, the rule above holds for any row
+        let expected = [
+            "eye_more ber",
+            "eye_more pn_lo",
+            "eye_more pn_hi",
+            "eye_more npj",
+            "eye_more notch",
+            "eye_more hp",
+            "power_more fline",
+            "power_more fsw",
+        ];
+        assert_eq!(found, expected);
+    }
+
+    /// `:HISTogram:ENABle` is a switch on the row of `:HISTogram:TYPE`: on and off start over what the menu's
+    /// Histogram does (the picture and a Single, not the statistics). `:HISTogram:SOURce` sets the measurement source
+    /// and starts them over.
+    #[test]
+    fn the_histogram_switch_resets_as_its_menu_row() {
+        use crate::ui::testkit::{q, scpi_session};
+        let picture = (true, Some(true), false);
+        for (from, d, to) in [(Hist::Off, 1, Hist::Vertical), (Hist::Vertical, -1, Hist::Off)] {
+            let mut ui = crate::ui::testkit::demo_ui();
+            ui.m.hist = from;
+            armed(&mut ui);
+            assert!(ui.setting_adjust(Item::Histogram, d));
+            assert_eq!(ui.m.hist, to);
+            assert_eq!(started_over(&ui), picture, "the menu from {:?}", from);
+        }
+        let commands = [
+            (Hist::Off, ":HIST:ENAB ON", Hist::Vertical, picture),
+            (Hist::Horizontal, ":HIST:ENAB OFF", Hist::Off, picture),
+            (Hist::Vertical, ":HIST:SOUR CHAN2", Hist::Vertical, (true, Some(true), true)),
+        ];
+        for (from, cmd, to, expected) in commands {
+            let (mut sc, mut ui, cv) = scpi_session();
+            ui.m.hist = from;
+            armed(&mut ui);
+            assert_eq!(q(&mut sc, &mut ui, &cv, cmd), "", "{}", cmd);
+            assert_eq!(ui.m.hist, to, "{}", cmd);
+            assert_eq!(started_over(&ui), expected, "{}", cmd);
+        }
+    }
+
+    /// A new Bode mode clears the points of the last sweep, which are of the mode before, in the menu as with
+    /// `:BODE:MODE`; the same mode set again keeps them.
+    #[test]
+    fn a_new_bode_mode_clears_the_last_sweep_in_the_menu_and_over_scpi() {
+        use crate::ui::testkit::{q, scpi_session};
+        let swept = |ui: &mut Ui| {
+            ui.bode.points = vec![(1e3, -3.0, 45.0), (1e4, -20.0, 90.0)];
+            ui.bode.cursor = 1;
+        };
+        let mut ui = crate::ui::testkit::demo_ui();
+        swept(&mut ui);
+        assert!(ui.setting_adjust(Item::BodeMode, 1));
+        assert!(ui.bode.points.is_empty() && ui.bode.cursor == 0, "the menu kept the points");
+        for (cmd, cleared) in [(":BODE:MODE LOOP", false), (":BODE:MODE PSRR", true)] {
+            let (mut sc, mut ui, cv) = scpi_session();
+            swept(&mut ui);
+            assert_eq!(q(&mut sc, &mut ui, &cv, cmd), "", "{}", cmd);
+            assert_eq!((ui.bode.points.is_empty(), ui.bode.cursor == 0), (cleared, cleared), "{}", cmd);
         }
     }
 

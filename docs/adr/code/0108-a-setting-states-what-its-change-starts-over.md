@@ -38,11 +38,17 @@ there are no lists of exceptions beside the table.
 
 - A new setting states its scope with its row (CONTRIBUTING, "A new setting"). It does not build without one;
   `ui/model/src/settings/tests.rs::every_row_is_complete` fails on a row that keeps the statistics without a reason,
-  and `ui/src/ui/setting_items.rs::a_row_resets_alike_in_the_menu_and_over_scpi` on a menu row and a
-  command that start over different things.
+  `ui/src/ui/setting_items.rs::a_row_resets_alike_in_the_menu_and_over_scpi` on a menu row and a
+  command that start over different things, and
+  `ui/src/ui/setting_items.rs::a_row_a_measurement_reads_starts_the_statistics_over` on a row that a measurement
+  reads (the settings key of its module, `MeasModule::settings`) and that is not `Statistics`.
 - The tables of what is measured (acquisition, channel, trigger, time base, math, LA, DVM and counter, mask) default
-  to `Statistics`; display, histogram and the measure view rows to `picture`; bus, Bode, spectrum, eye and power to
-  `nothing`.
+  to `Statistics`, and so does the eye table, whose fields the jitter measurements of the catalog read (its Place is
+  `nothing`); display, histogram and the measure view rows to `picture`; bus, Bode, spectrum and power to `nothing`,
+  except the power page's line and switching frequency, which the power measurements of the catalog read
+  (`Statistics`).
+- A command that sets a row another way than its own command (`:HISTogram:ENABle` beside `:HISTogram:TYPE`) passes
+  that row's scope too (`Scpi::set_arg_by`).
 - The settings that are not rows yet (V/div, time/div, sources and the like) still call `settings_changed` and clear
   the statistics; they get a scope when they become rows. Their SCPI paths in `model_cmd` mark every change as
   `Statistics`, which the agreement test holds true for the rows routed there.

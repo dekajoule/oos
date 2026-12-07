@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The settings of the eye and jitter page: their rows in the Eye menu (ui/setting_items.rs, where a change starts the
-//! averaging again and updates the page, and a new place moves the eye, as before the table). No command sets them
-//! yet; `:EYE:ITEM?` reads the figures (scpi/analysis.rs).
+//! averaging again and updates the page, and a new place moves the eye, as before the table). The jitter
+//! measurements of the catalog read the fields of `eye_more` too, so their change starts the statistics over. No
+//! command sets them yet; `:EYE:ITEM?` reads the figures (scpi/analysis.rs).
 //!
 //! `eye_place` is a key of its own, written by its slice where the key was. The other rows are fields of the setup
 //! line `eye_more = <ber> <pn low> <pn high> <npj> <rail> <notch> <clock> <highpass>`, which store.rs writes and reads
@@ -19,8 +20,10 @@ use crate::model::{si_short, step_index, EyePlace};
 /// The slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 2] = [&PLACE, &MORE];
 
-/// What a change of a row of this table makes start over, unless the row says otherwise.
-const RESETS: Resets = Resets::nothing("the eye page starts its own pool again");
+/// What a change of a row of this table makes start over, unless the row says otherwise: the jitter measurements of
+/// the catalog read the fields of `eye_more` (their settings key, measures/jitter.rs), so a change starts their
+/// statistics over, besides the pool of the eye page.
+const RESETS: Resets = Resets::Statistics;
 
 /// The places by their place in the menu.
 const PLACES: [EyePlace; 3] = [EyePlace::Full, EyePlace::Side, EyePlace::Under];

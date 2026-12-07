@@ -50,7 +50,7 @@ pub const MODE: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "What a sweep stores in the middle field of each point: the gain of a control loop in dB, the power-supply \
           rejection (the negated gain) in dB, or for an impedance the linear ratio of output to input, not ohms. A \
-          free sweep always measures the gain.",
+          free sweep always measures the gain. A new mode clears the points of the last sweep.",
     resets: RESETS,
     accept: None,
     step: None,
