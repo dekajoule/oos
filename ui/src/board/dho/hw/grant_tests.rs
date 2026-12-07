@@ -276,6 +276,22 @@ fn run_after_stop_waits_until_every_buffer_is_released() {
     }
 }
 
+// Break it catches: a STOP while a RUN waits at the start gate (arming still paused from the STOP before) read as
+// running, in normal mode and in roll
+#[test]
+fn a_stop_while_run_waits_at_the_start_gate_is_not_running() {
+    use crate::board::policy::capture::Stop;
+    for roll in [false, true] {
+        let mut r = Run::new(5);
+        let read = r.stop_with_a_buffer_held(roll);
+        r.passes_wait(1, read);
+        assert_eq!(r.l.stop.stop_seen(), Stop::Running, "roll {roll}: the RUN was taken");
+        lock(&r.l.out).hold = true;
+        r.l.pass();
+        assert_eq!(r.l.stop.stop_seen(), Stop::Unarmed, "roll {roll}: nothing armed since the STOP before");
+    }
+}
+
 /// The wait holds when the RUN after the STOP is in roll mode too, which does not go through the batches.
 #[test]
 fn roll_after_stop_waits_until_every_buffer_is_released() {
