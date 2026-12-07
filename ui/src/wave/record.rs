@@ -160,10 +160,11 @@ pub fn frame_peak(f: &Frame, m: &Model) -> bool {
 }
 
 /// Whether frame `f`, taken under `m`, is point-sampled at any number of samples a point instead of folded into min/max
-/// pairs: a frame of samples in Average, not an envelope (FPGA compression). Its record keeps it
+/// pairs: a frame of samples in the software Average, not an envelope (FPGA compression) and not one the FPGA averaged
+/// (`Frame::hw_avg`, which the software average leaves alone and which keeps its pairs). Its record keeps it
 /// (`Record::point_sampled`): a stopped capture is drawn again in the mode it was taken in, whatever the mode is now.
 pub fn avg_points(f: &Frame, m: &Model) -> bool {
-    m.acq == AcqMode::Average && !f.envelope
+    m.acq == AcqMode::Average && !f.envelope && !f.hw_avg
 }
 
 /// How the acquisition behind a frame was taken, for reading the frame again (`resample`): whether a trigger was found
@@ -576,7 +577,8 @@ mod dense_average {
     use super::*;
 
     // Break it catches: a record of several samples a point in Average made of min/max pairs, whose average is a band
-    // as wide as the noise instead of a thin trace; and an envelope (FPGA compression) point-sampled in Average.
+    // as wide as the noise instead of a thin trace; and an envelope (FPGA compression) or a frame the FPGA averaged
+    // point-sampled in Average.
     #[test]
     fn a_dense_average_record_holds_point_samples_not_min_max_pairs() {
         // 1 us/div at 0.8 ns: 3.5 samples a point; no edge at the level, so the window stays at the hardware point
@@ -603,6 +605,9 @@ mod dense_average {
         }
         let env = Arc::new(Frame { envelope: true, ..(*f).clone() });
         assert!(to_record(&env, &m, 3600, window, t_first).pairs, "an envelope keeps its pairs");
+        let hw = Arc::new(Frame { hw_avg: true, ..(*f).clone() });
+        let r = to_record(&hw, &m, 3600, window, t_first);
+        assert!(r.pairs && !r.point_sampled, "a frame the FPGA averaged keeps its pairs");
     }
 }
 
