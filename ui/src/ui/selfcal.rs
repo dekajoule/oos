@@ -103,16 +103,9 @@ impl Ui {
         })
     }
 
-    /// A self-calibration is requested or running.
-    pub(super) fn cal_running(&self) -> bool {
-        self.cal_shared().is_some_and(|sh| {
-            let g = crate::wave::hw(&sh);
-            g.cal_progress.is_some() || g.cal_req.is_some()
-        })
-    }
-
-    /// The acquisition thread owns a run, the close waits for it (drain.rs): from the admission until its result is
-    /// posted, also between taking the request and the first progress, when neither shows.
+    /// The acquisition thread owns a run, the close waits for it (drain.rs), the page offers Cancel and the top bar
+    /// shows CAL: from the admission until its result is posted, also between taking the request and the first
+    /// progress, when neither shows.
     pub(super) fn cal_owned(&self) -> bool {
         self.cal_shared().is_some_and(|sh| {
             let g = crate::wave::hw(&sh);
@@ -127,7 +120,8 @@ impl Ui {
         if let Some((d, t, s)) = &g.cal_progress {
             return format!("{:.0} % {}", 100.0 * *d as f64 / (*t).max(1) as f64, s);
         }
-        if g.cal_req.is_some() {
+        // also after the take, until the first progress or the result
+        if g.cal_req.is_some() || (self.cal.busy && g.cal_result.is_none()) {
             return "starting ...".into();
         }
         self.cal.last.clone().unwrap_or_else(|| "idle".into())
@@ -148,8 +142,8 @@ impl Ui {
         match it {
             Item::CalStart if self.closing() => self.toast("Shutting down: self-cal not started"),
             // a second request would replace the first one's and clear its cancel (the control FIFO and SCPI do not
-            // look at the page)
-            Item::CalStart if self.cal_owned() => self.toast("Self-cal is running"),
+            // look at the page); also once the result is posted, until `cal_poll` takes it: the start would clear it
+            Item::CalStart if self.cal_owned() || self.cal.busy => self.toast("Self-cal is running"),
             Item::CalStart => {
                 let Some(sh) = self.cal_shared() else {
                     self.toast("Self-cal needs the hardware source");
