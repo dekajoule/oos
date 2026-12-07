@@ -142,6 +142,35 @@ fn a_result_of_an_older_key_is_dropped() {
     }
 }
 
+// Break it catches: the distortion of the spectrum before a restart or a key change still shown while the new one is
+// out, so the list shows old f1, THD and SNR values instead of dashes.
+#[test]
+fn the_distortion_of_an_older_key_is_not_shown() {
+    let mut plan = spectrum::Plan::default();
+    for change in 0..2 {
+        let (mut ui, jobs, results) = live();
+        ui.m.spec_dist = true;
+        ui.analyzer_update_live();
+        finish(&jobs, &results, &mut plan, 0.0);
+        ui.analysis_poll();
+        assert!(ui.azr.dist.is_some(), "change {change}: measured");
+        ui.now += 1.0;
+        match change {
+            // the frame loop meets the new key
+            0 => ui.m.spec_win = oos_dsp::math::Window::Flattop,
+            _ => ui.spec_restart(),
+        }
+        ui.analyzer_update_live();
+        assert!(ui.azr.dist.is_none(), "change {change}: the old distortion is gone while the new one is out");
+        let sp = ui.azr.spec.clone().expect("the last spectrum stays on the screen");
+        let facts = ui.spec_facts(&sp, false);
+        assert!(facts.iter().any(|(l, v)| l == "THD" && v == "-"), "change {change}: {facts:?}");
+        finish(&jobs, &results, &mut plan, 0.0);
+        ui.analysis_poll();
+        assert!(ui.azr.dist.is_some(), "change {change}: the new result brings its distortion");
+    }
+}
+
 // Break it catches: a live cadence above one spectrum a frame, or a thread kept busier than half of a core.
 #[test]
 fn the_live_cadence_keeps_its_budget() {
