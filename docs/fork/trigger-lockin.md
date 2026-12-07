@@ -181,6 +181,9 @@ Implementation: `trig.hw_status = on` in system.conf (or OOS_TRIG_HW_STATUS=1). 
 acquisition thread reads 0x4034, writes the stock clear (`scu::clear_status`: the read value with bits 31:30
 set, then clear) before the next arm, and reports TPU fired / forced only / nothing. The UI shows Trig'd or
 Auto from it whenever frames came. Off by default: the status then comes from the software refinement (fix 4).
+The status is published with the mask and zone units' readings of the same batch and the stamp of the settings the
+batch was read under; the UI takes none of them while that stamp is not its current one, so a batch still read under
+settings it has left neither sets the lamp nor counts a mask failure (host only; not yet verified on hardware).
 
 Verification on the unit, before turning it on by default:
 1. Add `trig.hw_status = on` to /oos/system.conf, restart oos-ui. CH1 on the probe-comp output, edge rising,
