@@ -125,6 +125,24 @@ fn average_settings_round_trip() {
     assert!(parse_setup("avg_hw = maybe\n").is_err());
 }
 
+// Break it catches: the record of Auto depth lost in a setup or dropped with a fixed depth, an old setup without the
+// key loading as anything but Extended, the key written somewhere other than after `mdepth`.
+#[test]
+fn auto_memory_round_trips_and_old_setups_keep_extended() {
+    for policy in [AutoDepth::Extended, AutoDepth::Screen] {
+        for mdepth in [0, 3] {
+            let m = Model { mdepth, auto_depth: policy, ..Model::default() };
+            let text = setup_text(&m);
+            assert!(text.contains(&format!("mdepth = {mdepth}\nauto_depth = {policy:?}\n")), "{text}");
+            let back = parse_setup(&text).unwrap();
+            assert_eq!((back.mdepth, back.auto_depth), (mdepth, policy));
+        }
+    }
+    assert_eq!(parse_setup("mdepth = 0\n").unwrap().auto_depth, AutoDepth::Extended);
+    assert_eq!(parse_setup("auto_depth = Screen\n").unwrap().auto_depth, AutoDepth::Screen);
+    assert!(parse_setup("auto_depth = screen\n").is_err());
+}
+
 // Break it catches: hardware segment settings lost in a setup, a count clamped to the software limit, a negative
 // or absurd interval reaching 0x4068.
 #[test]

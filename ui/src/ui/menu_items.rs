@@ -93,7 +93,7 @@ impl Ui {
         v
     }
 
-    /// The acquire menu: mode, average, depth, segments, cores, alias.
+    /// The acquire menu: mode, average, depth and the record of Auto depth, segments, cores, alias.
     pub(super) fn acquire_items(&self) -> Vec<Item> {
         let mut v = vec![Item::AcqMode];
         if self.m.acq == AcqMode::Average {
@@ -103,6 +103,10 @@ impl Ui {
             }
         }
         v.push(Item::AcqDepth);
+        // the record of Auto depth is the hardware's (`board::dho::hw::settings`)
+        if mdepths()[self.m.mdepth].1 == 0 && self.src.is_hw() {
+            v.push(Item::AcqAutoDepth);
+        }
         v.push(Item::AcqSeg);
         if self.m.segments > 0 {
             v.push(Item::AcqSegHw);

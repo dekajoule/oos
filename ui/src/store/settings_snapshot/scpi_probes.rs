@@ -69,6 +69,7 @@ const SETTERS: &[(&str, &[&str])] = &[
     (":TIMebase:XY:Y", &["CHAN2", "CHAN1"]),
     (":TIMebase:XY:Z", &["NONE", "OFF", "CHAN3", "CHAN4", "CHAN5"]),
     (":ACQuire:MDEPth", &["AUTO", "1k", "1000", "10k", "1M", "1000000", "125M", "200M", "7"]),
+    (":ACQuire:MDEPth:AUTO", &["SCReen", "EXTended", "SCR", "EXT", "screen", "AUTO", "1M"]),
     (":ACQuire:TYPE", &["NORMal", "PEAK", "AVERages", "HRESolution", "HRES"]),
     (":ACQuire:AVERages", &["16", "2", "1", "3", "1024", "65536"]),
     (":ACQuire:ULTRa:MAXFrame", &["10", "1", "100000", "100001", "0"]),

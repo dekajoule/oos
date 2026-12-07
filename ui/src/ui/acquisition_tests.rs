@@ -1970,3 +1970,28 @@ fn spectrum_panes_request_native_and_deep_raw_samples() {
     assert!(!ui.needs_raw(), "a stored source does not need hardware reads");
     crate::deepmeas::force(None);
 }
+
+// Break it catches: Auto memory offered where it does nothing (a fixed depth, the demo) or missing on the hardware with
+// Auto depth, and a menu step that does not reach the settings of the acquisition thread.
+#[test]
+fn auto_memory_shows_with_auto_depth_on_the_hardware_and_reaches_the_acquisition() {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x - 500e-6).abs() < 1e-9).unwrap();
+    ui.m.run = RunState::Run;
+    assert!(ui.items(MenuId::Acquire).contains(&Item::AcqAutoDepth));
+    let want = |ui: &mut Ui| {
+        ui.step(0.02);
+        let g = shared.lock().unwrap();
+        let s = g.want.as_ref().unwrap();
+        (s.depth, s.sample_rate.map(|r| r.get()))
+    };
+    assert_eq!(want(&mut ui), (100_000, None));
+    ui.adjust(Item::AcqAutoDepth, 1);
+    assert_eq!(ui.m.auto_depth, AutoDepth::Screen);
+    assert_eq!(want(&mut ui), (70_312, Some(12_500_000)));
+    ui.m.mdepth = mdepths().iter().position(|d| d.1 == 100_000).unwrap();
+    assert!(!ui.items(MenuId::Acquire).contains(&Item::AcqAutoDepth));
+    assert!(!crate::ui::testkit::demo_ui().items(MenuId::Acquire).contains(&Item::AcqAutoDepth));
+}
