@@ -427,7 +427,7 @@ pub struct Page {
     short: usize,
     /// the note under the page head, and whether it speaks of a limit
     pub(super) status: [String; 2],
-    /// a required input is missing; the result stays until it returns, and a reset of the page drops this
+    /// a required input is missing; the displayed result is held, but current readings are unavailable
     pub(super) missing: Option<[String; 2]>,
     pub(super) title: String,
     /// the eye in colours, 0 where nothing was hit

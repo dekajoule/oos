@@ -78,7 +78,9 @@ impl Ui {
         btn(cv, settings, BTN, BTN_BORDER);
         cv.set_clip(Rect::new(settings.x + 5, settings.y, (settings.w - 23).max(1), settings.h));
         let scope = self.azr.eye_auto.snapshot_caption().unwrap_or_else(|| self.eye_source_mode_label().into());
-        cv.text(&self.fonts().s, settings.x + 5, a.y + 18, &format!("{} · {}", scope, rate), TEXT);
+        let held = self.azr.page.missing.is_some() && !self.azr.page.readings.is_empty();
+        let caption = if held { format!("Held · {scope} · {rate}") } else { format!("{scope} · {rate}") };
+        cv.text(&self.fonts().s, settings.x + 5, a.y + 18, &caption, if held { AMBER } else { TEXT });
         cv.no_clip();
         chevron_down(cv, settings.x + settings.w - 14, settings.y + settings.h / 2 - 2, DIM);
         btn(cv, close, BTN, BTN_BORDER);
@@ -225,7 +227,15 @@ impl Ui {
             }
         }
         if let Some(missing) = &p.missing {
-            cv.text_in(&f.sb, r, 1, &missing[0], DIM);
+            let caption = if p.readings.is_empty() { missing[0].clone() } else { format!("Held: {}", missing[0]) };
+            let width = (f.sb.width(&caption).max(f.s.width(&missing[1])) + 8).min(r.w);
+            let row = f.sb.size.max(f.s.size) + 4;
+            let notice = Rect::new(r.x + (r.w - width) / 2, r.y + r.h / 2 - row, width, row * 2);
+            cv.set_clip(r);
+            cv.fill(notice, BAR);
+            cv.text_in(&f.sb, Rect::new(notice.x, notice.y, width, row), 1, &caption, AMBER);
+            cv.text_in(&f.s, Rect::new(notice.x, notice.y + row, width, row), 1, &missing[1], TEXT);
+            cv.no_clip();
         } else if p.img.is_empty() {
             cv.text_in(&f.sb, r, 1, &p.status[0], DIM);
         }

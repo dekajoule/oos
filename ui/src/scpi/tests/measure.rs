@@ -134,6 +134,25 @@ fn a_remote_eye_view_analyzes_a_stopped_reference_without_another_capture() {
     assert!(edges > 1000.0, "Eye needs the full reference, got {edges} edges");
     assert_eq!(captures(&ui), acquired, "opening Eye must not acquire another window");
     assert_eq!(ui.m.run, RunState::Stop);
+
+    let source = ui.m.eye_src;
+    let before = line(&mut s, &mut ui, &cv, ":EYE:ITEM? UI");
+    for (src, clock) in [(WaveId::Ref(3), None), (source, Some(WaveId::Ref(3)))] {
+        ui.m.eye_src = src;
+        ui.m.eye_b = clock;
+        line(&mut s, &mut ui, &cv, ":VIEW EYE");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":EYE:ITEM? UI"), "9.9E37");
+        let readout = line(&mut s, &mut ui, &cv, ":MEAS:READOUT?");
+        for name in crate::ui::EYE_ITEMS {
+            assert!(readout.split(';').any(|part| part == format!("{},9.9E37", name.to_ascii_uppercase())));
+        }
+        ui.m.eye_src = source;
+        ui.m.eye_b = None;
+        line(&mut s, &mut ui, &cv, ":VIEW EYE");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":EYE:ITEM? UI"), before);
+        let readout = line(&mut s, &mut ui, &cv, ":MEAS:READOUT?");
+        assert!(readout.split(';').any(|part| part == format!("UI,{before}")));
+    }
 }
 
 #[test]

@@ -353,6 +353,7 @@ impl Ui {
         if !self.auto_eye_identity(self.m.eye_src, &mut key, snapshot) {
             return None;
         }
+        // A selected rail is optional for timing but part of the automatic analysis identity.
         for companion in [self.m.eye_b, self.m.eye_rail] {
             key.push(companion.is_some() as u64);
             if let Some(id) = companion {
@@ -620,6 +621,8 @@ mod performance_and_timing_tests {
                 ui.eye_update(&blank);
                 assert_eq!(ui.azr.page.missing, Some([missing_wave(id), format!("Switch the {role} on")]));
                 assert_eq!(ui.azr.page.status, published_status);
+                assert!(!ui.azr.page.readings.is_empty());
+                assert!(ui.eye_readings().is_empty());
                 assert!(ui.azr.eye.is_some());
                 assert_eq!(ui.azr.eye_res.as_ref().unwrap().2, period);
                 assert!(ui.azr.eye_auto.summary.is_some());
