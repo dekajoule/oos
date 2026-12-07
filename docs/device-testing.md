@@ -28,6 +28,20 @@ Each run writes `report.md`, `results.json`, `run.log` and the screenshots of it
 them instead), so two simulator runs at the same time each test their own simulator and do not write into each
 other's report. A run against a scope and a run with `--out` keep the plain name.
 
+The ports are free when the run picks them, and `oos-ui` binds them a moment later; a port taken in between it waits
+for instead of failing. So right after the start the run checks that the simulator on its ports is its own: `*IDN?`
+on the SCPI port must answer exactly as the binary answers a script with no port (`oos-ui --script`, its version and
+build), and the identification page on the web port (`/lxi/identification`) must name the same model and the run's
+SCPI port as its only SCPI socket. An `oos-ui` lists only the SCPI listener it holds, so a second simulator of the same
+build on either port is caught too; the page's firmware field is not compared, as it names the version of the crate
+that forms the page, not `oos-ui`'s. When the check fails, the run stops the `oos-ui` it started; where it chose a port
+itself it starts once more on other free ports, and the first attempt stays in the report as `INFO` of
+`simulator_is_this_build`. A second failure, or one on ports the command line named, ends the run as `FAIL` of
+`simulator_is_this_build`. Each row names the port and the foreign answer, in `run.log`, `results.json` and
+`report.md`. Until the check has passed, the simulator gets nothing but `*IDN?`: Ctrl-C or SIGTERM then closes the link
+and stops the `oos-ui` without putting the set-up back. Not caught: an `oos-ui` of the same build that holds both ports,
+in practice one started on the same two named ports.
+
 ## SSH on a bench unit
 
 Both tools reach the scope's shell over SSH only, with a trusted key and strict host key checking; there is no telnet

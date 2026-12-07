@@ -34,7 +34,10 @@ A test that cannot run for lack of wiring is SKIP. A result that needs a decisio
 --out DIR as report.md, results.json, run.log and screenshots. Without --out a run against a scope writes to
 device-test/<time>/, a --sim run to a new device-test/<time>-<suffix>/ of its own (readable by its owner only). A --sim
 run also starts its oos-ui on SCPI and web ports that are free (--scpi-port, --web-port name them), so two simulator
-runs at the same time test their own simulator and keep their reports apart.
+runs at the same time test their own simulator and keep their reports apart. Right after the start it checks that
+the simulator on those ports is the one it started: *IDN? on the SCPI port answers as this build does, and the web
+port's identification names that SCPI port; another program on a port stops the run (FAIL), after one more start on
+other free ports where the run chose them.
 
 It only talks to the published interfaces, plus read-only commands on the shell over SSH (a trusted key, the host key
 known first: docs/ssh.md; OOS_SSH_IDENTITY, OOS_SSH_PORT). shell() refuses everything that could write the FPGA flash,
@@ -42,7 +45,7 @@ the calibration or the boot partitions, so a typo here cannot.
 """
 
 import argparse, base64, collections, json, math, os, random, re, signal, socket, statistics, struct, subprocess, sys, time, traceback, urllib.error, urllib.request
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from oosclient import Link, LinkError, NoBlock  # noqa: E402
@@ -122,6 +125,73 @@ def free_ports(n, avoid=()):
     finally:
         for k in held:
             k.close()
+
+
+class Foreign(Exception):
+    """A --sim run talks to a simulator it did not start: another program holds one of its ports."""
+
+
+def own_identity(binary):
+    """The *IDN? answer of BINARY itself, asked through a script and no port (`oos-ui --script`, its command `scpi`):
+    what the simulator a --sim run starts from it answers on its SCPI port, whatever its version and build."""
+    with TemporaryDirectory() as d:
+        script, answers = os.path.join(d, "idn.txt"), os.path.join(d, "answers.txt")
+        with open(script, "w") as f:
+            f.write(f"scpi {answers} *IDN?\n")
+        try:
+            quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            subprocess.run([binary, "--script", script], timeout=120, check=True, **quiet)
+            with open(answers) as f:
+                lines = f.read().splitlines()  # the message, then its answer
+        except (OSError, subprocess.SubprocessError) as e:
+            lines = [str(e)]
+    if len(lines) < 2 or not lines[1].strip():
+        sys.exit(f"device-test.py: {binary} did not answer *IDN? to a script: {lines}")
+    return lines[1].strip()
+
+
+def start_simulator(binary, given):
+    """oos-ui --serve from BINARY on the SCPI and web ports GIVEN (None: one this computer has free now), the
+    generator on CH1 and CH2: the process and its two ports."""
+    named = [p for p in given if p is not None]
+    free = iter(free_ports(2 - len(named), avoid=named))
+    scpi, web = (p if p is not None else next(free) for p in given)
+    ports = ["--scpi-port", str(scpi), "--web-port", str(web)]
+    env, quiet = {**os.environ, "OOS_DEMO_LOOP": "3"}, {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    proc = subprocess.Popen([binary, "--serve", *ports], env=env, **quiet)
+    time.sleep(1.5)
+    return proc, scpi, web
+
+
+def stop_simulator(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def foreign_simulator(s, own, idn):
+    """None when the simulator behind the Scope S is the one the run started from a build whose *IDN? is OWN, else
+    why not. The run releases its free ports when it starts oos-ui, which binds them a moment later and waits for one
+    that is taken: in between another program can take one. So its SCPI port must answer *IDN? (IDN) as this build
+    does, and the identification page on its web port name the same maker and model and, as the only SCPI socket,
+    that port: an oos-ui lists the SCPI listener it holds itself, none when another program had the port. The page's
+    firmware field is not compared: it names the version of the crate that forms the page (oos-remote), not oos-ui's."""
+    if idn != own:
+        return f"SCPI port {s.port} answers *IDN? with {idn!r}, this build with {own!r}"
+    want = own.split(",")[:2]
+    try:
+        status, body = s.http("/lxi/identification", timeout=10)
+    except Exception as e:  # refused, a timeout, or no HTTP at all: not the web server of this build
+        return f"web port {s.web} gives no identification ({e!r})"
+    text = body.decode(errors="replace")
+    got = [(re.findall(f"<{k}>([^<]*)</{k}>", text) or ["?"])[0] for k in ("Manufacturer", "Model")]
+    socks = re.findall(r"TCPIP::(\d+)::SOCKET", text)
+    if status != 200 or got != want or socks != [str(s.port)]:
+        named = f"HTTP {status}, {','.join(got)} with SCPI socket {', '.join(socks) or 'none'}"
+        return f"web port {s.web} names {named}, this build {','.join(want)} with {s.port}"
+    return None
 
 
 class Scope:
@@ -2845,16 +2915,13 @@ def main():
     proc = None
     if o.sim:
         # oos-ui does not stop when a port is taken, it waits for it: two runs on the same ports would test one
-        # simulator. Each run takes ports that are free, unless the command line names them.
-        named = [p for p in (o.scpi_port, o.web_port) if p is not None]
-        free = iter(free_ports(2 - len(named), avoid=named))
-        o.scpi_port = o.scpi_port if o.scpi_port is not None else next(free)
-        o.web_port = o.web_port if o.web_port is not None else next(free)
+        # simulator. Each run takes ports that are free, unless the command line names them, and checks after the
+        # start that the simulator there is its own (foreign_simulator).
+        given = (o.scpi_port, o.web_port)
         o.host = "127.0.0.1"
-        here = os.path.dirname(os.path.abspath(__file__))
-        ports = ["--scpi-port", str(o.scpi_port), "--web-port", str(o.web_port)]
-        proc = subprocess.Popen([os.path.join(here, "../ui/target/debug/oos-ui"), "--serve", *ports], env={**os.environ, "OOS_DEMO_LOOP": "3"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(1.5)
+        binary = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../ui/target/debug/oos-ui")
+        own = own_identity(binary)
+        proc, o.scpi_port, o.web_port = start_simulator(binary, given)
     else:
         o.scpi_port = 5555 if o.scpi_port is None else o.scpi_port
         o.web_port = 8080 if o.web_port is None else o.web_port
@@ -2868,6 +2935,8 @@ def main():
     results = []
     gone = None
     s = None
+    # a simulator gets the tests' settings (s.base(), also on Ctrl-C) only once it is known to be the run's own
+    owned = not o.sim
 
     def stop(*_):
         raise KeyboardInterrupt
@@ -2876,6 +2945,21 @@ def main():
     try:
         s = Scope(o.host, o.scpi_port, o.web_port, sim=o.sim)
         idn = s.q("*IDN?")
+        why = foreign_simulator(s, own, idn) if o.sim else None
+        if why and None in given:
+            s.s.close()
+            stop_simulator(proc)
+            proc, o.scpi_port, o.web_port = start_simulator(binary, given)
+            again = f"oos-ui again, on SCPI port {o.scpi_port} and web port {o.web_port}"
+            first = {"tier": "start", "test": "simulator_is_this_build", "result": "INFO", "s": 0}
+            results.append({**first, "detail": f"{why}: {again}"})
+            log(f"INFO  {why}: {again}")
+            s = Scope(o.host, o.scpi_port, o.web_port, sim=o.sim)
+            idn = s.q("*IDN?")
+            why = foreign_simulator(s, own, idn)
+        if why:
+            raise Foreign(f"not the simulator this run started, another program holds a port: {why}")
+        owned = True
         if not o.board:
             o.board = family_of(idn)
         use_profile(o.board, idn)
@@ -2943,14 +3027,26 @@ def main():
     except Gone as e:
         gone = gone or "start"
         log(f"GONE: {e}")
+    except Foreign as e:
+        gone = "start"
+        results.append({"tier": "start", "test": "simulator_is_this_build", "result": "FAIL", "s": 0, "detail": str(e)})
+        log(f"FAIL: {e}")
+        s.s.close()
     except KeyboardInterrupt:
-        # never leave the unit in a test's state: an analyser view or a running generator looks like a fault
-        log("stopped: back to the waveform view")
-        if s:
+        if s and owned:
+            # never leave the unit in a test's state: an analyser view or a running generator looks like a fault
+            log("stopped: back to the waveform view")
             s.base()
+        else:
+            # perhaps somebody else's simulator: nothing more is sent to it
+            log("stopped before the simulator was known to be this run's: nothing sent to it")
+            if s:
+                s.s.close()
     finally:
         if proc:
-            proc.terminate()
+            stop_simulator(proc)
+    with open(os.path.join(o.out, "results.json"), "w") as fh:
+        json.dump(results, fh, indent=1)
     count = {k: sum(1 for r in results if r["result"] == k) for k in ("PASS", "FLAKY", "KNOWN", "FAIL", "ERROR", "INFO", "SKIP", "GONE")}
     with open(os.path.join(o.out, "report.md"), "w") as f:
         f.write(f"# OOS device test {os.path.basename(o.out)}\n\n{count}\n\n| Result | Tier | Test | s | Detail |\n|---|---|---|---|---|\n")
