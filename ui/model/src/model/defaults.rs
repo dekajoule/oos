@@ -158,8 +158,8 @@ impl Default for Model {
             zscale: 0,
             zdelay: 0.0,
             color_grade: false,
-            // samples as dots by default
-            dots: Dots::On,
+            // lines, with the samples marked at the sparse time bases (Auto, as the fork's release 0.2.2)
+            dots: Dots::Auto,
             hdmi: HdmiMode::Waveform,
             bar_compact: false,
             hdmi_view: 0,
