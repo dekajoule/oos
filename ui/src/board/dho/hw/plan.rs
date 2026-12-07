@@ -76,10 +76,12 @@ impl Armed {
         self.read = Some((b.clone(), source(p)));
     }
 
-    /// The armed batch was read: its admission, for its feed (`BatchRun::reserved`).
+    /// The armed batch was read: its admission, its source stamped complete, for its feed (`BatchRun::reserved`).
     pub(super) fn consumed(&mut self) -> crate::board::pipe::Reservation {
         self.next = None;
-        std::mem::take(&mut self.reserved)
+        let mut r = std::mem::take(&mut self.reserved);
+        r.read();
+        r
     }
 
     /// The workers' admission of the batch being armed (`track`).

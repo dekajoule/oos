@@ -267,6 +267,8 @@ pub trait Reserved: Send {
     fn fund(&mut self) -> bool;
     /// its batch was read and is not fed: given back, no cancellation
     fn unused(self: Box<Self>);
+    /// its batch was read: the source's stage complete
+    fn read(&mut self) {}
     /// the workers' own type again, with the batch (`Workers::feed`)
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
@@ -279,6 +281,12 @@ impl Reservation {
     /// without a reservation of the workers.
     pub fn fund(&mut self) -> bool {
         self.0.as_mut().is_none_or(|r| r.fund())
+    }
+    /// Its batch was read: its source complete, stamped in the workers' record of it.
+    pub fn read(&mut self) {
+        if let Some(r) = self.0.as_mut() {
+            r.read();
+        }
     }
     /// Its batch was read and is not fed.
     pub fn unused(self) {

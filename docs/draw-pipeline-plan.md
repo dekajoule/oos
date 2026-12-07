@@ -536,20 +536,51 @@ and fall-back steps, whole snapshots under a concurrent writer, a read that does
 `ui/src/board/dho/hw/grant_tests.rs` (the source plan of a fixed depth, of a long and of a short record, the plan
 with each admission). Not verified on hardware: the projection on the panel's vblanks and the late counts on a unit.
 
+**3b-2, landed: the batch record.** Each admission makes one record (`drawpipe/record.rs`), shared by the
+reservation, the batch, its buffer's lease and the drawers' maps; one allocation per batch, none per record. Frozen at
+admission: its number (`Ledger::next_id`), the step it was admitted in, the mapping generation it was admitted under,
+its target step, and a deadline per stage, worked back from the target (`Record::deadlines`): the drawing by the
+target's start, the source and the intake earlier by the drawing the projection gave it, the merge and the output by
+the target's end. The intake's own service and the merge's and output's are not planned yet: the stage clocks measure
+them, and the output's joins with its ownership. Written once at delivery: the number of its first record and the
+board's settings stamp, zero included (a delivery flag says whether they are written). Each stage's owner stamps its
+completion once on the step clock: the source when the board has read the batch (`board::pipe::Reservation::read`, from
+`Armed::consumed`), the intake when the batch reaches the drawers, the drawing when the last share of its buffer is let
+go, the merge at the merge; the output when the output is owned. Only the batch's first publication is accounted, on
+time or late (a publication state, written once): a batch split across drawers reaches more than one merge before the
+barrier, and the later ones count nothing. At a merge after the target the first stage past its deadline, in dependency
+order (a tie goes to the earlier stage), is kept in the record and counted (`Ledger::late_by`; the merge itself when no
+stage before it was late), with the late merge and its slip. A stage before the merge that has not completed by then
+counts as past its deadline once that has passed: a drawer hands its part of a batch on before the last share of the
+batch is drawn, so a merge can publish a batch whose drawing nobody has stamped yet, and its later stamp cannot correct
+the first publication. The 1st, 2nd, 4th, 8th, ... late merge is logged with the batch's number, admission step, view
+generation and first late stage. Until the barrier, a merged set carries the record of one of its batches: of those not
+published yet when the set was drawn or folded, the one with the earliest target, so a batch split across merges does
+not hide another's first publication. The other batches of the set get no merge stamp and stay unaccounted until the
+barrier: those with a later target than the one published, and all of them when that one was published by an earlier
+merge after the set chose it (a drawer's set chooses as it draws and folds, not at the merge). A late batch's backlog
+stays in the unclaimed records and the reserved work, so the admissions after it are smaller. The record takes 152
+bytes on 64-bit targets, checked at compile time against 176 (identity and steps 40, target 16, five deadlines and five
+completions 80, delivery 16, the delivery flag and the publication state 1 each, the clock 8, padding). Proof: host
+tests `ui/src/drawpipe/grant_tests.rs` (`late_batch_keeps_target`
+without the barrier's parts: a drawing withheld across two steps keeps the record's identity, target and deadlines,
+the successor is granted 40 of 50 with the 10 not drawn, the late merge is counted once under the drawing; the
+deadlines worked back from the target and the first late stage in dependency order; a batch half drawn and handed on
+while its last share is still drawn is late under the drawing; a batch merged in two parts does not hide the first
+publication of a batch merged with its second part). Not verified on hardware.
+
 Left for 3b-2, in this order, one pull request each:
 
-1. The batch record: identity, original target step, stage deadlines worked back from the target, completion stamps
-   per stage, the first late stage (`late_batch_keeps_target`, the part without the barrier).
-2. Sealing the delivered membership; it replaces the post-read `avail - 1` NoBuffer debit in `hw/batch.rs`
+1. Sealing the delivered membership; it replaces the post-read `avail - 1` NoBuffer debit in `hw/batch.rs`
    (`whole_path_fits`: ten armed, one read).
-3. A new view's first grant scaled from the last comparable view, by record bytes (`whole_path_fits`: record bytes
+2. A new view's first grant scaled from the last comparable view, by record bytes (`whole_path_fits`: record bytes
    across view changes).
-4. The Retained, Contribution and Presentation charges inside the admission (`whole_path_fits`: a withheld charge
+3. The Retained, Contribution and Presentation charges inside the admission (`whole_path_fits`: a withheld charge
    arms nothing; each owner's live slots within the fixture).
-5. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
+4. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
    the output's service joins the target (`scanout_retires_after_flip`).
-6. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
-7. Progress under full pools (`full_pools_make_progress`).
+5. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
+6. Progress under full pools (`full_pools_make_progress`).
 
 ## Open questions
 

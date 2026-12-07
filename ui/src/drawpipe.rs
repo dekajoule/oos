@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub mod ledger;
+pub mod record;
 mod refine;
 use ledger::{Charge, Home, Ledger, Owner};
 pub use refine::refine_edge;
@@ -207,8 +208,26 @@ fn codes_route(m: &Model, f: &Frame, w: usize) -> Option<f64> {
 }
 
 /// The buffer while the drawers have it, charged to `Owner::Samples` (`Pipe::lent`): back to the acquisition thread's
-/// pool when the last share is drawn, and charged to `Owner::Transport` there until the thread takes it.
-type Lease = ledger::Lent<Box<dyn RawBatch>>;
+/// pool when the last share is drawn, and charged to `Owner::Transport` there until the thread takes it. With it the
+/// batch's record: when the last share is let go, the batch's drawing is complete (`record::Stage::Draw`).
+struct Lease {
+    lent: ledger::Lent<Box<dyn RawBatch>>,
+    record: Option<Arc<record::Record>>,
+}
+
+impl Lease {
+    fn get(&self) -> &dyn RawBatch {
+        self.lent.get().as_ref()
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(r) = &self.record {
+            r.done(record::Stage::Draw);
+        }
+    }
+}
 
 /// Records the board may keep at once (`Owner::Retained`, `board::Kept`): the queue to the screen at its bound
 /// (`board::QUEUE_MAX`), a batch of up to `QUEUE_MAX + 1` frames queued before its oldest make room (the board extends
@@ -266,8 +285,8 @@ pub(crate) struct Batch {
     /// when it was handed to the workers, right after the acquisition thread counted it acquired: the start of its
     /// latency (`stages::Pictures`)
     fed: Instant,
-    /// the screen step its admission meant it for (`ledger::Reservation::steps`), None without one
-    target: Option<u64>,
+    /// its record from its admission (`ledger::Reservation::record`), None without one
+    record: Option<Arc<record::Record>>,
     /// the first frame nobody has claimed; written under `lease`
     next: AtomicUsize,
     counters: &'static Counters,
@@ -400,8 +419,9 @@ struct Acc {
     off: (f64, f64),
     /// when the oldest batch of the frames was fed (`Batch::fed`)
     oldest: Option<Instant>,
-    /// the earliest target step of their batches (`Batch::target`)
-    target: Option<u64>,
+    /// the record of one of their batches, the one a merge publishes (`earliest`, `Batch::record`): of those not
+    /// published when the sets were drawn or folded, the earliest target step
+    record: Option<Arc<record::Record>>,
     /// its charge to `Owner::Contribution` while it is a set drawn into (`take_set`) and not merged, folded or left
     /// out yet; None for maps kept for reuse
     charge: Option<Charge>,
@@ -411,7 +431,7 @@ impl Acc {
     fn new(gen: u64, ((w, h), (zw, zh)): Dims) -> Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
         let (used, folds, edges, off) = ([false; NCH], Vec::new(), [0; 4], (0.0, 0.0));
-        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, target: None, charge: None }
+        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, record: None, charge: None }
     }
     /// Its frames have left it (merged, folded into another set, left out): its charge goes back.
     fn release(&mut self) {
@@ -432,7 +452,7 @@ impl Acc {
         }
         self.folds.clear();
         (self.gen, self.frames, self.triggered, self.edges, self.off) = (gen, 0, 0, [0; 4], (0.0, 0.0));
-        (self.oldest, self.target) = (None, None);
+        (self.oldest, self.record) = (None, None);
     }
     /// `o` added: its maps (the ones it uses), statistics and counts.
     fn add(&mut self, o: &Acc) {
@@ -449,13 +469,19 @@ impl Acc {
         }
         self.off = (self.off.0 + o.off.0, self.off.1.max(o.off.1));
         self.oldest = oldest(self.oldest, o.oldest);
-        self.target = earliest(self.target, o.target);
+        self.record = earliest(self.record.take(), o.record.as_ref());
     }
 }
 
-/// The earlier of two target steps.
-fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    a.into_iter().chain(b).min()
+/// Of two batches' records the one a merge publishes: one not published yet before one published already (a batch
+/// split across merges must not hide another's first publication), then the earlier target step (one without a
+/// target counts as later).
+fn earliest(a: Option<Arc<record::Record>>, b: Option<&Arc<record::Record>>) -> Option<Arc<record::Record>> {
+    let key = |r: &record::Record| (r.accounted(), r.target.unwrap_or(u64::MAX));
+    match (a, b) {
+        (Some(a), Some(b)) if key(b) < key(&a) => Some(b.clone()),
+        (a, b) => a.or_else(|| b.cloned()),
+    }
 }
 
 /// The earlier of two feed times.
@@ -581,9 +607,9 @@ pub struct Pipe {
 
 /// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
 /// pixels the merge added on the caller's thread (none when the maps were swapped in; else the blocks of the maps
-/// of the channels on that hold counts, `add_map`), when the oldest batch of them was fed (`Batch::fed`), and the
-/// earliest step their batches were meant for (`Batch::target`; one set reports its oldest target until the barrier
-/// commits each batch against its own, draw-pipeline plan, step 3b).
+/// of the channels on that hold counts, `add_map`), when the oldest batch of them was fed (`Batch::fed`), and the step
+/// the batch it publishes was meant for (`record::Record::target`, `earliest`; one set publishes one batch until the
+/// barrier commits each batch against its own, draw-pipeline plan, step 3b).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Merged {
     pub frames: u64,
@@ -715,7 +741,9 @@ impl Pipe {
             let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
             let pre = draw.zip(ask.source).map(|(d, s)| s.ns(n).saturating_add(d));
             let target = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre));
-            r.aim(at.map_or(0, |at| at.step), target)
+            let deadline = at.zip(target).zip(draw).map(|((at, t), d)| record::Record::deadlines(at, t, d));
+            let id = (ledger.next_id(), at.map_or(0, |at| at.step), gen);
+            r.aim(record::Record::new(id, target, deadline.unwrap_or_default(), self.steps))
         });
         r.map(|r| (r.granted(), r))
     }
@@ -807,7 +835,7 @@ impl Pipe {
         let frames = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
         let next = AtomicUsize::new(first.min(frames));
         let c = self.counters;
-        let target = reserved.as_ref().and_then(|r| r.steps().1);
+        let record = reserved.as_ref().and_then(|r| r.record().cloned());
         // charged to the readers before they can read it: the charge reserved before the arm, else one now
         let lease = match self.pool.lend_reserved(raw, reserved) {
             Ok(lease) => lease,
@@ -820,8 +848,12 @@ impl Pipe {
         };
         // the frames to claim leave the acquisition thread's intake (those before `first` it leaves out itself)
         Counters::hand(&c.intake, &c.unclaimed, (frames - first.min(frames)) as u64);
+        if let Some(r) = &record {
+            r.delivered(seq0, stamp);
+            r.done(record::Stage::Intake);
+        }
         let b = Arc::new(Batch {
-            lease: Mutex::new(Some(Arc::new(lease))),
+            lease: Mutex::new(Some(Arc::new(Lease { lent: lease, record: record.clone() }))),
             fb,
             frames,
             decode,
@@ -830,7 +862,7 @@ impl Pipe {
             seq0,
             newest,
             fed: Instant::now(),
-            target,
+            record,
             next,
             counters: self.counters,
             live: self.live.clone(),
@@ -993,10 +1025,10 @@ impl Pipe {
             got.frames += a.frames;
             got.triggered += a.triggered;
             got.oldest = oldest(got.oldest, a.oldest);
-            got.target = earliest(got.target, a.target);
+            got.target = a.record.as_ref().and_then(|r| r.target);
             // on the frame loop, the step clock's writer: its snapshot is whole here
             if let Some(at) = self.steps.read() {
-                self.pool.ledger().presented(got.target, at.step);
+                self.pool.ledger().presented(a.record.as_deref(), at.step);
             }
             crate::framestats::add_folds(&mut got.folds, &a.folds);
             // the step counts them used
@@ -1078,7 +1110,7 @@ fn hand(mail: &Mutex<Mail>, id: usize, seen: &mut Option<u64>, a: Option<Acc>, c
 fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, f: &mut Frame, counters: &Counters) {
     let bytes = lease.get().bytes();
     a.oldest = oldest(a.oldest, Some(b.fed));
-    a.target = earliest(a.target, b.target);
+    a.record = earliest(a.record.take(), b.record.as_ref());
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
         // without per-frame measurements a large frame is drawn from its read-out words where the board has a view of them
