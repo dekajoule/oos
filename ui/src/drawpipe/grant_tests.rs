@@ -17,7 +17,7 @@ struct Raw(usize);
 
 impl RawBatch for Raw {
     fn bytes(&self) -> &[u8] {
-        &[0; 16][..self.0]
+        &[0; 1024][..self.0]
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
         self
@@ -33,9 +33,10 @@ fn pipe() -> (Pipe, &'static Counters) {
     (pipe, c)
 }
 
-/// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, no source time.
+/// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, a source of no time.
 fn ask(cap: u32, pool: usize, ahead: bool) -> crate::board::pipe::Ask {
-    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, source_ns: 0 }
+    let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
+    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, source }
 }
 
 /// `frames` acquired records fed as one batch, with `reserved` (None: charged as it is lent); the batch while the
@@ -244,14 +245,15 @@ fn timed_pipe() -> (Pipe, &'static Counters, &'static Steps) {
 fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     let (pipe, c, steps) = timed_pipe();
     let ledger = pipe.pool.ledger().clone();
-    let admit = |cap, source_ns, ahead| {
-        let ask = crate::board::pipe::Ask { source_ns, ..ask(cap, 3, ahead) };
+    let admit = |cap, record_ns, ahead| {
+        let source = Some(crate::board::pipe::Source { record_ns, fill_ns: 0 });
+        let ask = crate::board::pipe::Ask { source, ..ask(cap, 3, ahead) };
         Pipe::admit(&pipe, ask).expect("admitted").1
     };
     // 50 records at 10 us: 0.5 ms before the merge, the next start 1 ms away
     let a = admit(50, 0, false);
     assert_eq!((a.steps(), ledger.reserved()), ((10, Some(11)), 50));
-    // 1.5 ms of the source on top: past the start of step 11 (that admission dropped at once: one cancellation)
+    // a record of 1.5 ms on top: past the start of step 11 (that admission dropped at once: one cancellation)
     assert_eq!(admit(50, 1_500_000, false).steps(), (10, Some(12)));
     // the records reserved before (a's 50) and the backlog fed (16) come first: 50 + 16 + 50 records, 1.16 ms
     let fed = feed(&pipe, c, 16, None).expect("room");
@@ -294,4 +296,49 @@ fn without_a_cost_or_a_step_clock_the_admission_has_no_target() {
     let (pipe, _, steps) = timed_pipe();
     steps.publish(Snapshot { step: 4, next_ns: 0, period_ns: 33_333_333 });
     assert_eq!(Pipe::admit(&pipe, ask(10, 3, false)).map(|(n, r)| (n, r.steps())), Some((10, (4, None))));
+    // the board without a plan of its source (a fresh arm before any batch of its settings was read)
+    steps.publish(Snapshot { step: 4, next_ns: 101 * MS, period_ns: 33_333_333 });
+    let ask = crate::board::pipe::Ask { source: None, ..ask(10, 3, false) };
+    assert_eq!(Pipe::admit(&pipe, ask).map(|(n, r)| (n, r.steps())), Some((10, (4, None))));
+}
+
+// Break it catches (review of #921): an admission that waits for the frame loop's write of the step clock (preempted
+// in its middle by the acquisition thread, it would not finish while the reader spins), one whose grant changes when
+// the snapshot is not there, or a target from a snapshot read in parts.
+#[test]
+fn a_write_of_the_step_clock_in_the_way_keeps_the_grant_without_a_target() {
+    let (pipe, _, steps) = timed_pipe();
+    let admit = || Pipe::admit(&pipe, ask(5000, 3, false)).map(|(n, r)| (n, r.steps()));
+    let free = admit();
+    assert_eq!(free, Some((3333, (10, Some(12)))), "a step's work at 10 us a record: past the next start, S+2");
+    steps.stall(true);
+    assert_eq!(admit(), Some((3333, (0, None))), "the same grant, from the period published last; no target");
+    steps.stall(false);
+    assert_eq!(admit(), free);
+}
+
+// Break it catches (review of #921): the board's source time taken for the records it planned, not the ones granted:
+// 500 records of 50 us planned (25 ms, the fill) put a grant of five (0.25 ms) two steps on instead of one; and
+// the ceiling and the target from two reads of the period.
+#[test]
+fn the_source_time_is_for_the_records_granted() {
+    let (pipe, c, steps) = timed_pipe();
+    let gen = lock(&pipe.view).gen;
+    let cost = |ns| {
+        *lock(&pipe.cost) = Cost::default();
+        lock(&pipe.cost).note(gen, 1, ns);
+    };
+    cost(1);
+    let source = crate::board::pipe::Source { record_ns: 50_000, fill_ns: 25 * MS };
+    assert_eq!((source.ns(500), source.ns(5), source.ns(1)), (25_000_000, 250_000, 50_000));
+    // 495 records still to draw: a fresh batch is granted the legal minimum, five
+    let held = feed(&pipe, c, 495, None).expect("room");
+    let ask = crate::board::pipe::Ask { source: Some(source), ..ask(500, 3, false) };
+    let (n, r) = Pipe::admit(&pipe, ask).expect("admitted");
+    assert_eq!((n, r.steps()), (5, (10, Some(11))), "0.25 ms of source and 500 ns of drawing: S+1");
+    // the period of the snapshot, not another read: a step of 1 us at 10 ns a record grants 100
+    drop((r, held));
+    cost(10);
+    steps.publish(Snapshot { step: 10, next_ns: 101 * MS, period_ns: 1000 });
+    assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(100));
 }

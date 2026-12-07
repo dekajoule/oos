@@ -686,31 +686,36 @@ impl Pipe {
     }
 
     /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
-    /// ceiling (`ledger::ceiling`) for the workers, one screen step (`pacing::period_ns`), what a frame cost them under
-    /// the current mapping and the frames they have not claimed yet, funded by a `Samples` charge among the board's
-    /// pool. A batch armed ahead is funded before its read and subtracts no unclaimed frames: the readers' places bound
-    /// its backlog instead (`Workers::admit`: when its read is funded, at most `pool - 2` other batches are with the
-    /// readers, each at most one grant). The reservation is frozen for the step its batch is meant for
-    /// (`ledger::target`): the board's planned source time, then the workers draw what they have not claimed, what is
-    /// reserved before it and its own records, at the measured cost spread over them; none while the cost is not
-    /// measured. None (the decision published) when declined. Cost: two locks, the step clock's snapshot and a few
-    /// loads, nothing per frame.
+    /// ceiling (`ledger::ceiling`) for the workers, one screen step, what a frame cost them under the current mapping
+    /// and the frames they have not claimed yet, funded by a `Samples` charge among the board's pool. A batch armed
+    /// ahead is funded before its read and subtracts no unclaimed frames: the readers' places bound its backlog instead
+    /// (`Workers::admit`: when its read is funded, at most `pool - 2` other batches are with the readers, each at most
+    /// one grant). The reservation is frozen for the step its batch is meant for (`ledger::target`): the board's
+    /// source time for the records granted, then the workers draw what they have not claimed, what is reserved before
+    /// it and its own records, at the measured cost spread over them. The step clock is read once, for the step's
+    /// period and the target; without a whole snapshot (a write in the way), a measured cost or the board's source plan
+    /// there is no target, and the period is the one published last. None (the decision published) when declined.
+    /// Cost: two locks, the step clock's snapshot and a few loads, nothing per frame.
     pub fn admit(&self, ask: crate::board::pipe::Ask) -> Option<(u32, ledger::Reservation)> {
         self.declare_pool(ask.pool);
         let gen = lock(&self.view).gen;
         let cost = lock(&self.cost).per_frame(gen);
         let unclaimed = self.counters.unclaimed.load(Ordering::Acquire);
         let workers = self.workers.len();
+        let (at, now) = (self.steps.read(), self.steps.now_ns());
+        let period = at.map_or_else(|| self.steps.period_ns(), |at| at.period_ns);
         let backlog = if ask.ahead { 0 } else { unclaimed };
-        let granted = ledger::ceiling(ask.cap, ask.floor, workers, crate::pacing::period_ns(), cost, backlog);
+        let granted = ledger::ceiling(ask.cap, ask.floor, workers, period, cost, backlog);
         let ledger = self.pool.ledger();
-        let (at, now, before) = (self.steps.read(), self.steps.now_ns(), unclaimed + ledger.reserved());
+        let before = unclaimed + ledger.reserved();
         let r = granted.and_then(|n| if ask.ahead { Some(ledger.pending(n)) } else { ledger.reserve(n) });
         ledger.decide(ask.cap, r.as_ref().map_or(0, ledger::Reservation::granted));
         let r = r.map(|r| {
-            let draw = cost.map(|c| (before + r.granted() as u64).saturating_mul(c) / workers.max(1) as u64);
-            let target = draw.and_then(|d| ledger::target(at, now, ask.source_ns.saturating_add(d)));
-            r.aim(at.step, target)
+            let n = r.granted();
+            let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
+            let pre = draw.zip(ask.source).map(|(d, s)| s.ns(n).saturating_add(d));
+            let target = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre));
+            r.aim(at.map_or(0, |at| at.step), target)
         });
         r.map(|r| (r.granted(), r))
     }
@@ -989,7 +994,10 @@ impl Pipe {
             got.triggered += a.triggered;
             got.oldest = oldest(got.oldest, a.oldest);
             got.target = earliest(got.target, a.target);
-            self.pool.ledger().presented(got.target, self.steps.read().step);
+            // on the frame loop, the step clock's writer: its snapshot is whole here
+            if let Some(at) = self.steps.read() {
+                self.pool.ledger().presented(got.target, at.step);
+            }
             crate::framestats::add_folds(&mut got.folds, &a.folds);
             // the step counts them used
             Counters::leave(&self.counters.drawing, a.frames);

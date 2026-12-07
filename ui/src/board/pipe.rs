@@ -232,9 +232,27 @@ pub struct Ask {
     pub pool: usize,
     /// armed ahead, while the batch before is read: funded before its own read
     pub ahead: bool,
-    /// the board's planned source time: from the arm until its frames are recorded and can be read (ns); the screen
-    /// step the batch is meant for follows from it and the workers' own projection
-    pub source_ns: u64,
+    /// the board's plan of its source, from which with the workers' own projection follows the screen step the batch
+    /// is meant for; None where the board has none
+    pub source: Option<Source>,
+}
+
+/// The board's plan of a batch's source (`Ask::source`): how long one record lasts, and how long after the first the
+/// fill may go on for more (0: none, the read follows the first), in ns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub record_ns: u64,
+    pub fill_ns: u64,
+}
+
+impl Source {
+    /// The planned source time of `frames` records (ns): the first, then the others back to back, the trigger at its
+    /// fastest, up to the end of the fill. For the records the workers grant, not the ones planned: a short grant is
+    /// read early. A slower trigger, the arm and the read come on top.
+    pub fn ns(&self, frames: u32) -> u64 {
+        let more = (frames.saturating_sub(1) as u64).saturating_mul(self.record_ns);
+        self.record_ns.saturating_add(more.min(self.fill_ns))
+    }
 }
 
 /// The workers' admission of one batch (`Workers::admit`), opaque to the board (ADR 0074): kept from before the arm

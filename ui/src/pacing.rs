@@ -26,24 +26,24 @@ pub const FALLBACK: Duration = Duration::from_millis(50);
 /// Vblanks per step on the flip clock.
 pub const DIVISOR: u64 = 3;
 
-/// The period of a step: on the flip clock `DIVISOR` vblanks of a panel of `refresh_hz`, else (None, or a refresh that
-/// is not one) the timer's. What the screen's work may take in a step follows from it (`Ui::fast_budget`), and what the
-/// deposit workers admit (`period_ns`). The frame loop's own (`Steps`).
-pub fn set_period(refresh_hz: Option<f64>) {
-    steps().set_period(period_us_of(refresh_hz) as u64 * 1000);
+/// The period of a step (ns): on the flip clock `DIVISOR` vblanks of a panel of `refresh_hz`, else (None, or a refresh
+/// that is not one) the timer's, `TIMER` exactly. What the screen's work may take in a step follows from it
+/// (`Ui::fast_budget`), and what the deposit workers admit (`period_ns`).
+pub fn period_ns_of(refresh_hz: Option<f64>) -> u64 {
+    match refresh_hz.filter(|&hz| (20.0..=240.0).contains(&hz)) {
+        Some(hz) => (DIVISOR as f64 * 1e9 / hz) as u64,
+        None => TIMER.as_nanos() as u64,
+    }
 }
 
-/// `set_period`'s period (µs).
-pub fn period_us_of(refresh_hz: Option<f64>) -> u32 {
-    match refresh_hz.filter(|&hz| (20.0..=240.0).contains(&hz)) {
-        Some(hz) => (DIVISOR as f64 * 1e6 / hz) as u32,
-        None => TIMER.as_micros() as u32,
-    }
+/// `period_ns_of` in ms.
+pub fn period_ms_of(refresh_hz: Option<f64>) -> f32 {
+    period_ns_of(refresh_hz) as f32 / 1e6
 }
 
 /// A vblank of a panel of `refresh_hz` (`Pacer::next_start`): a step's period on the flip clock over `DIVISOR`.
 pub fn vblank_of(refresh_hz: f64) -> Duration {
-    Duration::from_nanos(period_us_of(Some(refresh_hz)) as u64 * 1000 / DIVISOR)
+    Duration::from_nanos(period_ns_of(Some(refresh_hz)) / DIVISOR)
 }
 
 /// The period of a step now (ms).
@@ -51,9 +51,42 @@ pub fn period_ms() -> f32 {
     period_ns() as f32 / 1e6
 }
 
-/// The period of a step now (ns): the time the deposit workers' admission is for (`drawpipe::Pipe::admit`).
+/// The period of a step now (ns), as the frame loop published it (`Steps`).
 pub fn period_ns() -> u64 {
-    steps().period_ns.load(Ordering::Relaxed)
+    steps().period_ns()
+}
+
+/// The period of a step and when the next one begins, the last one having begun at `last`: on the vblanks while their
+/// events come (`flip`: the pacer and the panel's refresh, `Pacer::next_start`), else on the timer, `TIMER` after
+/// `last`.
+pub fn clock_of(flip: Option<(&Pacer, f64)>, now: Instant, last: Instant) -> (u64, Instant) {
+    match flip {
+        Some((p, hz)) if !p.on_timer(now) => (period_ns_of(Some(hz)), p.next_start(now, last, vblank_of(hz))),
+        _ => (period_ns_of(None), last + TIMER),
+    }
+}
+
+/// One look of the frame loop at its clock (main.rs `frame_due`): whether a step begins now, on the vblanks (`flip`;
+/// `busy`: the panel's flip still in work) or on the timer, the last one having begun at `last`. While none begins, the
+/// period and the next start are published together (`Steps::clock`); a step that begins publishes them with its number
+/// (`begin`). So the next start published is always the one of the step after the step published.
+pub fn look(steps: &Steps, mut flip: Option<(&mut Pacer, f64)>, now: Instant, last: Instant, busy: bool) -> bool {
+    let due = match flip.as_mut() {
+        Some((p, _)) => p.due(now, last, busy),
+        None => timer_due(now, last),
+    };
+    if !due {
+        let (period, next) = clock_of(flip.as_ref().map(|(p, hz)| (&**p, *hz)), now, last);
+        steps.clock(period, next);
+    }
+    due
+}
+
+/// A step begins at `now` (main.rs `frame`, after `look` found it due): its number, the period and the start of the
+/// step after it, published together (`Steps::started`).
+pub fn begin(steps: &Steps, flip: Option<(&Pacer, f64)>, now: Instant) {
+    let (period, next) = clock_of(flip, now, now);
+    steps.started(period, next);
 }
 
 /// What the frame loop publishes of its steps (draw-pipeline plan, step 3b, original target): the number of the step
@@ -66,9 +99,9 @@ pub struct Snapshot {
     pub period_ns: u64,
 }
 
-/// The step clock: the frame loop writes it, the admission on the acquisition thread reads it (`Snapshot`), as one
-/// coherent snapshot without a lock: a write makes `seq` odd while it lasts, and a read that saw it odd or changed reads
-/// again. One writer: the frame loop's thread (a test its own `Steps`).
+/// The step clock: the frame loop writes it (`look`, `begin`), the admission on the acquisition thread reads it
+/// (`Snapshot`), as one snapshot without a lock: a write makes `seq` odd while it lasts, and a read that saw it odd or
+/// changed looks again, a few times at most (`read`). One writer: the frame loop's thread (a test its own `Steps`).
 pub struct Steps {
     seq: AtomicU64,
     step: AtomicU64,
@@ -91,6 +124,9 @@ fn epoch() -> Instant {
     *E.get_or_init(Instant::now)
 }
 
+/// Looks of `Steps::read` at a snapshot being written before it gives up.
+const READ_TRIES: usize = 4;
+
 impl Steps {
     /// Nothing published, the timer's period.
     pub const fn new() -> Steps {
@@ -98,7 +134,7 @@ impl Steps {
             seq: AtomicU64::new(0),
             step: AtomicU64::new(0),
             next_ns: AtomicU64::new(0),
-            period_ns: AtomicU64::new(TIMER.as_micros() as u64 * 1000),
+            period_ns: AtomicU64::new(TIMER.as_nanos() as u64),
             #[cfg(test)]
             now: AtomicU64::new(0),
         }
@@ -124,22 +160,39 @@ impl Steps {
         self.now.store(ns, Ordering::Relaxed);
     }
 
-    /// The last snapshot published, whole.
-    pub fn read(&self) -> Snapshot {
-        loop {
+    /// The period published last: one field, whole by itself, also while a write is in the way of `read`.
+    pub fn period_ns(&self) -> u64 {
+        self.period_ns.load(Ordering::Relaxed)
+    }
+
+    /// The last snapshot published, whole; None when a write was in the way at each of `READ_TRIES` looks. The reader
+    /// never waits for the writer: the acquisition thread runs at a real-time priority and can preempt the frame loop
+    /// in the middle of a write on the same core, which then would not finish while the reader spins.
+    ///
+    /// Ordering: the first load of `seq` acquires the release store that ended the write it reads. The second may be
+    /// relaxed: when a field load reads a value of a later write, the writer's release fence (after it made `seq` odd)
+    /// synchronizes with the acquire fence below, so that odd `seq` is visible to the second load, which then differs.
+    pub fn read(&self) -> Option<Snapshot> {
+        for _ in 0..READ_TRIES {
             let s = self.seq.load(Ordering::Acquire);
             if s & 1 == 0 {
-                let snap = Snapshot {
-                    step: self.step.load(Ordering::Relaxed),
-                    next_ns: self.next_ns.load(Ordering::Relaxed),
-                    period_ns: self.period_ns.load(Ordering::Relaxed),
-                };
+                let snap = self.fields();
                 std::sync::atomic::fence(Ordering::Acquire);
                 if self.seq.load(Ordering::Relaxed) == s {
-                    return snap;
+                    return Some(snap);
                 }
             }
             std::hint::spin_loop();
+        }
+        None
+    }
+
+    /// The fields as they are; whole for the writer, the only one that changes them.
+    fn fields(&self) -> Snapshot {
+        Snapshot {
+            step: self.step.load(Ordering::Relaxed),
+            next_ns: self.next_ns.load(Ordering::Relaxed),
+            period_ns: self.period_ns.load(Ordering::Relaxed),
         }
     }
 
@@ -154,26 +207,20 @@ impl Steps {
         self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
-    /// A step began; the next one is to begin at `next`. Every step counts, one without a merge too.
-    pub fn started(&self, next: Instant) {
-        let s = self.read();
-        self.write(Snapshot { step: s.step + 1, next_ns: Steps::ns(next), ..s });
+    /// A step began: its number, the period and the start of the step after it, together. Every step counts, one
+    /// without a merge too.
+    pub fn started(&self, period_ns: u64, next: Instant) {
+        let s = self.fields();
+        self.write(Snapshot { step: s.step + 1, next_ns: Steps::ns(next), period_ns });
     }
 
-    /// The next step is now projected to begin at `next` (a vblank event, the flip done, the timer instead of the
-    /// vblanks): written only when that changes it.
-    pub fn project(&self, next: Instant) {
-        let s = self.read();
-        if s.step > 0 && s.next_ns != Steps::ns(next) {
-            self.write(Snapshot { next_ns: Steps::ns(next), ..s });
-        }
-    }
-
-    /// The period of a step is now `ns` (`set_period`): written only when that changes it.
-    fn set_period(&self, ns: u64) {
-        let s = self.read();
-        if s.period_ns != ns {
-            self.write(Snapshot { period_ns: ns, ..s });
+    /// No step began: the period and the next start as projected now (a vblank event, the flip done, the timer instead
+    /// of the vblanks), together, written only when that changes them. Before the first step only the period.
+    pub fn clock(&self, period_ns: u64, next: Instant) {
+        let s = self.fields();
+        let next_ns = if s.step > 0 { Steps::ns(next) } else { 0 };
+        if (s.next_ns, s.period_ns) != (next_ns, period_ns) {
+            self.write(Snapshot { next_ns, period_ns, ..s });
         }
     }
 
@@ -182,11 +229,15 @@ impl Steps {
     pub fn publish(&self, snap: Snapshot) {
         self.write(snap);
     }
-}
 
-/// `period_ms` for a refresh (`set_period`).
-pub fn period_ms_of(refresh_hz: Option<f64>) -> f32 {
-    period_us_of(refresh_hz) as f32 / 1000.0
+    /// Tests: a write begun and not finished (the writer preempted in its middle), or finished again.
+    #[cfg(test)]
+    pub fn stall(&self, stalled: bool) {
+        let s = self.seq.load(Ordering::Relaxed);
+        if (s & 1 == 1) != stalled {
+            self.seq.store(s.wrapping_add(1), Ordering::Release);
+        }
+    }
 }
 
 /// The clock `pacing.clock` chooses.
@@ -395,25 +446,27 @@ mod tests {
         p.vblank(101, ms(t0, 11));
         assert_eq!(p.next_start(ms(t0, 11), ms(t0, 1), v), ms(t0, 31), "refreshed by each event");
         assert_eq!(p.next_start(ms(t0, 70), ms(t0, 1), v), ms(t0, 1) + TIMER, "no event for 50 ms: the timer");
-        assert_eq!(vblank_of(97.4), Duration::from_nanos(10_266_666));
+        assert_eq!(vblank_of(97.4), Duration::from_nanos(10_266_940));
     }
 
-    // Break it catches: a step not counted, a projection that counts a step, a period lost by a later write, or a
-    // reader that sees a step with the next start of another (the snapshot read in parts while it is written)
+    // Break it catches: a step not counted, a projection that counts a step, a period and a next start published
+    // apart, a reader that waits for a write that does not finish (the writer preempted by the reader's real-time
+    // thread), or one that sees a step with the next start of another (the snapshot read in parts while it is written)
     #[test]
-    fn the_step_clock_publishes_whole_snapshots() {
+    fn the_step_clock_publishes_whole_snapshots_and_never_waits() {
         let s: &'static Steps = Box::leak(Box::new(Steps::new()));
-        assert_eq!(s.read(), Snapshot { step: 0, next_ns: 0, period_ns: 33_333_000 });
+        assert_eq!(s.read(), Some(Snapshot { step: 0, next_ns: 0, period_ns: 33_333_333 }), "the timer, exactly");
         let t = epoch() + Duration::from_millis(5);
-        s.project(t);
-        assert_eq!(s.read().next_ns, 0, "nothing projected before the first step");
-        s.started(t);
-        s.set_period(30_800_000);
-        s.project(t + Duration::from_millis(2));
-        let at = s.read();
-        assert_eq!(at, Snapshot { step: 1, next_ns: Steps::ns(t) + 2_000_000, period_ns: 30_800_000 });
-        s.started(t + Duration::from_millis(33));
-        assert_eq!((s.read().step, s.read().period_ns), (2, 30_800_000));
+        s.clock(30_800_821, t);
+        assert_eq!(s.read(), Some(Snapshot { step: 0, next_ns: 0, period_ns: 30_800_821 }), "no next before a step");
+        s.started(30_800_821, t);
+        s.clock(33_333_333, t + Duration::from_millis(2));
+        let at = Snapshot { step: 1, next_ns: Steps::ns(t) + 2_000_000, period_ns: 33_333_333 };
+        assert_eq!(s.read(), Some(at), "a clock change: period and next start together");
+        s.stall(true);
+        assert_eq!((s.read(), s.period_ns()), (None, 33_333_333), "a write in the way: no snapshot, the period whole");
+        s.stall(false);
+        assert_eq!(s.read(), Some(at));
         s.set_now(7);
         assert_eq!(s.now_ns(), 7);
         // one writer, one reader: every snapshot read is one that was written (next and period follow the step)
@@ -423,10 +476,51 @@ mod tests {
             }
         });
         for _ in 0..20_000 {
-            let r = s.read();
-            assert!(r.step < 3 || (r.next_ns, r.period_ns) == (r.step * 1000, r.step * 7), "{:?}", r);
+            if let Some(r) = s.read() {
+                assert!(r.step < 3 || (r.next_ns, r.period_ns) == (r.step * 1000, r.step * 7), "{:?}", r);
+            }
         }
         writer.join().expect("the writer");
+    }
+
+    // Break it catches (review of #921): the loop publishing, on a due vblank, the start of the step after next while
+    // the snapshot still names the step before (the projection written after the pacer took the due vblank, before the
+    // step began), a step not counted, or a held step, the fall back to the timer and the way back breaking the pair.
+    // The loop's order of main.rs: events, `look`, and `begin` when a step is due; a pass at every vblank.
+    #[test]
+    fn the_next_start_published_is_the_one_of_the_step_after_it() {
+        let (t0, hz) = (Instant::now(), 97.4);
+        let v = vblank_of(hz);
+        let s: &'static Steps = Box::leak(Box::new(Steps::new()));
+        let mut p = Pacer::new(DIVISOR);
+        let (mut last, mut starts, mut seen) = (t0, Vec::new(), Vec::new());
+        for k in 0..60u64 {
+            let now = t0 + v * k as u32;
+            // vblank events stop for ten vblanks (the timer after 50 ms) and come back; one flip still in work
+            if !(31..41).contains(&k) {
+                p.vblank(k, now);
+            }
+            if look(s, Some((&mut p, hz)), now, last, k == 9) {
+                last = now;
+                begin(s, Some((&p, hz)), now);
+                starts.push(Steps::ns(now));
+            }
+            let snap = s.read().expect("one writer, no reader in its way");
+            assert_eq!(snap.step, starts.len() as u64, "every step counted, at {}", k);
+            seen.push(snap);
+        }
+        assert!(starts.len() > 15, "{} steps", starts.len());
+        for snap in seen.iter().filter(|x| x.step > 0) {
+            let n = snap.step as usize;
+            let (this, after_next) = (starts[n - 1], starts.get(n + 1).copied().unwrap_or(u64::MAX));
+            assert!(this < snap.next_ns && snap.next_ns < after_next, "step {}: {:?} of {:?}", n, snap, starts);
+            // on the steady vblanks the projection is the start itself; step 4, held for the flip at its due vblank,
+            // is projected there until the flip holds it, then at the vblank after it (`the_next_start_is_projected`)
+            if n < 8 && n != 3 {
+                assert_eq!(snap.next_ns, starts[n], "step {}", n);
+            }
+        }
+        assert_eq!(p.fallbacks, 1);
     }
 
     #[test]
