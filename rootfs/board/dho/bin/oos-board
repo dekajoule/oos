@@ -17,23 +17,7 @@
 #   oos-board kexec-quiesce      before a kexec start (oos-update): the FPGA's drivers and the PCIe host driver unloaded,
 #                                PERST held low. Exit 1, with what is still loaded, when a module stays: no kexec then
 # An install kernel only writes the checked image and restarts warm: no FPGA reload or acquisition on stale IRQs.
-# Match kexec::receive and the rcS guard.
-kexec_install() {
-	awk -F '[[:space:]]+' '
-		{
-			for (i = 1; i <= NF; i++) {
-				if ($i !~ /^oos\.kexec=/) continue
-				words++
-				n = split($i, parts, ",")
-				if (parts[1] != "oos.kexec=install") bad = 1
-				for (j = 2; j <= n; j++)
-					if (parts[j] !~ /^(downgrade|force|staged)$/ || seen[parts[j]]++) bad = 1
-			}
-		}
-		END { exit !(words == 1 && !bad) }
-	' "${OOS_PROC:-/proc}/cmdline"
-}
-hw() { ! kexec_install && [ -e /etc/oos-autoacq ] && [ -x /bin/oos-fpgad ]; }
+hw() { ! /bin/oos-kexec-install && [ -e /etc/oos-autoacq ] && [ -x /bin/oos-fpgad ]; }
 # The PCIe root port's PERST (ep-gpios, GPIO2_C2) held low: the next kernel's BOOT command reloads the FPGA, which must
 # not train against the root port this kernel left up; the host driver's probe in the next kernel releases it.
 perst_low() {

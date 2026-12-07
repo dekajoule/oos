@@ -3,6 +3,7 @@
 """An install kernel restarts before acquisition. Fake board commands and update outcomes, no card or hardware."""
 import itertools
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -11,10 +12,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 # The receiver accepts each permutation of a subset of the three flags, exactly once.
+INSTALL_FLAGS = ("downgrade", "force", "staged")
+HELPER = ROOT / "rootfs/initramfs/bin/oos-kexec-install"
 INSTALL_CASES = [
     (",".join(("oos.kexec=install", *flags)), True)
     for n in range(4)
-    for flags in itertools.permutations(("downgrade", "force", "staged"), n)
+    for flags in itertools.permutations(INSTALL_FLAGS, n)
 ] + [(word, False) for word in (
     "", "x.oos.kexec=install", "oos.kexec=other", "oos.kexec=installation",
     "oos.kexec=install,unknown", "oos.kexec=install,force,force",
@@ -26,6 +29,18 @@ INSTALL_CASES = [
 
 
 class KexecInstallStart(unittest.TestCase):
+    def test_case_table_covers_the_receiver_flags(self):
+        receiver = (ROOT / "hal/src/update/kexec.rs").read_text().split("pub fn receive(", 1)[1]
+        match = receiver.split("let flag = match p {", 1)[1].split("};", 1)[0]
+        self.assertEqual(set(INSTALL_FLAGS), set(re.findall(r'"([^"]+)" =>', match)))
+
+    @staticmethod
+    def install_helper(directory):
+        helper = directory / "oos-kexec-install"
+        helper.write_bytes(HELPER.read_bytes())
+        helper.chmod(0o755)
+        return helper
+
     def test_only_a_completed_install_requests_a_restart_before_board_startup(self):
         # Exercise the real clock guard too; later startup is represented by a fake board command.
         rcs = (ROOT / "rootfs/initramfs/etc/rcS").read_text()
@@ -43,6 +58,7 @@ class KexecInstallStart(unittest.TestCase):
                 tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / "bin").mkdir()
+            self.install_helper(d / "bin")
             (d / "tmp").mkdir()
             (d / "oos").mkdir()
             (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
@@ -99,6 +115,7 @@ class KexecInstallStart(unittest.TestCase):
                 d = Path(tmp)
                 for sub in ("bin", "tmp", "oos", "sys/kernel"):
                     (d / sub).mkdir(parents=True)
+                self.install_helper(d / "bin")
                 (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
                 calls = d / "calls"
                 for name, code in (("oos-oneshot", oneshot), ("oos-mount-data", 0), ("oos-update", result),
@@ -154,7 +171,8 @@ class KexecInstallStart(unittest.TestCase):
             auto = d / "autoacq"
             auto.touch()
             board = d / "oos-board"
-            board.write_text(source.replace("/bin/oos-fpgad", str(fpgad)).replace("/etc/oos-autoacq", str(auto)))
+            board.write_text(source.replace("/bin/oos-fpgad", str(fpgad)).replace("/etc/oos-autoacq", str(auto))
+                             .replace("/bin/oos-kexec-install", str(self.install_helper(d))))
             env = dict(os.environ, OOS_PROC=str(d), CALLS=str(calls))
             for word, install in INSTALL_CASES:
                 if not install:
