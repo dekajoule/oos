@@ -12,7 +12,10 @@ A build makes three files in `boot/out/`: `oos-dev.img` for a second card, `oos-
 | Linux on arm64 | the same, natively |
 | Linux on x86-64, an ordinary PC | the kernel and `oos-hw` cross-compiled in the build container, the Rust programs through rustup's target, busybox, wpa_supplicant and e2fsck from arm64 containers through QEMU |
 
-Windows: in a Linux virtual machine or WSL 2 with Docker, as on x86-64 Linux (untested).
+Windows: in a Linux virtual machine or WSL 2 with Docker, as on x86-64 Linux. On WSL 2 with Ubuntu 24.04 and 22.04 the
+host checks pass with the packages that [CONTRIBUTING.md](https://github.com/dekajoule/oos/blob/main/CONTRIBUTING.md)
+names for Windows; the image builds there once Docker has buildx and the arm64 emulation comes from
+`tonistiigi/binfmt` ([#717](https://github.com/dekajoule/oos/issues/717)).
 
 Everything that needs a Linux tool chain runs in Docker. You need on the computer itself: Docker, [Rust from rustup](https://rustup.rs), Python 3, git and curl.
 
@@ -112,7 +115,8 @@ If a step fails, the previous image stays in `boot/out/`: check the time of the 
 ## Try it without a scope
 
 On Linux, on macOS, or on Windows inside WSL 2, with Rust installed, start OOS without a display and without hardware
-and open `http://localhost:8080/`. You need no Docker, no kernel and no image for this:
+and open `http://localhost:8080/` (from Windows, programs other than the browser use `http://127.0.0.1:8080/`: with
+`localhost` they wait about 2 s per connection). You need no Docker, no kernel and no image for this:
 
 ```sh
 cd ui && cargo run --release -- --serve
