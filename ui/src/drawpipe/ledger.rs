@@ -238,11 +238,13 @@ impl Charge {
 }
 
 /// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in one screen step of
-/// `period_ns` at `cost_ns` a record (all of `cap` while the view's cost is not measured), less the `unclaimed`
-/// records already fed to them, within the board's `cap`. None, the worker route declined, when `cap` is zero or the
-/// ceiling is below the board's legal minimum `floor` (at most `cap`). An idle pipe (nothing unclaimed) admits that
-/// minimum even when one step's capacity is less: indivisible work that finishes in a later step (ADR 0088 decision
-/// 3), else a view whose cost is above it would never be armed and never measured again.
+/// `period_ns` at `cost_ns` a record, less the `unclaimed` records already fed to them, within the board's `cap`. None,
+/// the worker route declined, when `cap` is zero or the ceiling is below the board's legal minimum `floor` (at most
+/// `cap`). An idle pipe (nothing unclaimed) admits that minimum even when one step's capacity is less: indivisible work
+/// that finishes in a later step (ADR 0088 decision 3), else a view whose cost is above it would never be armed and
+/// never measured again. Without a cost (no comparable sample: a new view of another kind, nothing measured yet) the
+/// legal minimum, whatever the backlog: the first grant of a view is conservative (ADR 0088 decision 4), and its
+/// drawing measures the view.
 pub fn ceiling(
     cap: u32,
     floor: u32,
@@ -251,7 +253,8 @@ pub fn ceiling(
     cost_ns: Option<u64>,
     unclaimed: u64,
 ) -> Option<u32> {
-    let capacity = cost_ns.map_or(cap as u64, |c| workers.max(1) as u64 * period_ns / c.max(1));
+    let Some(c) = cost_ns else { return (cap > 0).then_some(floor.min(cap)) };
+    let capacity = workers.max(1) as u64 * period_ns / c.max(1);
     let ceiling = capacity.min(cap as u64).saturating_sub(unclaimed) as u32;
     let floor = floor.min(cap);
     if cap == 0 || (ceiling < floor && unclaimed > 0) {

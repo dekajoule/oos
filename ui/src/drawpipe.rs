@@ -243,24 +243,55 @@ const RETAINED: usize = 2 * crate::board::QUEUE_MAX + 2;
 const TEST_POOL: usize = 64;
 
 /// What a frame costs a worker under the current mapping: a moving average over its batches of the time from taking
-/// a batch to handing its maps on, per frame it drew (folds included), in nanoseconds; 0 while none is measured.
+/// a batch to handing its maps on, per frame it drew (folds included), in nanoseconds; 0 while none is measured. With
+/// it what it was measured on: the kind of drawing and the bytes of a record, for a new view's first grant.
 #[derive(Default)]
 struct Cost {
     gen: u64,
     ns: u64,
+    kind: Option<Kind>,
+    bytes: u64,
+}
+
+/// What a record's drawing cost depends on besides its bytes (draw-pipeline plan, step 3b: a new view's first grant):
+/// the channels drawn, lines or dots, the acquisition mode, and whether the zoom draws it a second time. Two views of
+/// one kind draw a record at a cost in proportion to its bytes (assumed; the measured cost takes over after a batch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kind {
+    channels: [bool; NCH],
+    dots: bool,
+    acq: AcqMode,
+    zoom: bool,
+}
+
+impl Kind {
+    fn of(v: &View) -> Kind {
+        let m = &v.m;
+        Kind { channels: std::array::from_fn(|c| m.ch[c].on), dots: m.dots.yt(), acq: m.acq, zoom: v.zoom.is_some() }
+    }
 }
 
 impl Cost {
-    /// A worker's batch of view `gen`: `frames` drawn in `ns`. A new mapping starts the average over.
-    fn note(&mut self, gen: u64, frames: usize, ns: u64) {
+    /// A worker's batch of view `gen` of `kind`, records of `bytes`: `frames` drawn in `ns`. A new mapping starts the
+    /// average over.
+    fn note(&mut self, (gen, kind, bytes): (u64, Option<Kind>, u64), frames: usize, ns: u64) {
         let per = ns / frames.max(1) as u64;
         self.ns = if gen == self.gen && self.ns > 0 { (3 * self.ns + per) / 4 } else { per.max(1) };
-        self.gen = gen;
+        (self.gen, self.kind, self.bytes) = (gen, kind, bytes);
     }
 
-    /// What a frame costs under view `gen` (ns), None while nothing of it is measured (`ledger::ceiling`).
-    fn per_frame(&self, gen: u64) -> Option<u64> {
-        (gen == self.gen && self.ns > 0).then_some(self.ns)
+    /// What a frame costs under view `gen` of `kind`, records of `bytes` (ns, `ledger::ceiling`): measured under that
+    /// view; under another of the same kind the last view's cost scaled by the bytes of a record (both known); None
+    /// without a comparable sample.
+    fn per_frame(&self, gen: u64, kind: Option<Kind>, bytes: u64) -> Option<u64> {
+        if self.ns == 0 {
+            return None;
+        }
+        if gen == self.gen {
+            return Some(self.ns);
+        }
+        let comparable = kind.is_some() && kind == self.kind && bytes > 0 && self.bytes > 0;
+        comparable.then(|| (self.ns as u128 * bytes as u128 / self.bytes as u128).clamp(1, u64::MAX as u128) as u64)
     }
 }
 
@@ -710,7 +741,9 @@ impl Pipe {
 
     /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
     /// ceiling (`ledger::ceiling`) for the workers, one screen step, what a frame cost them under the current mapping
-    /// and the frames they have not claimed yet, funded by a `Samples` charge among the board's pool. A batch armed
+    /// (`Cost::per_frame`: under a new one of the same kind the last cost scaled by the bytes of a record, else none and
+    /// the legal minimum) and the frames they have not claimed yet, funded by a `Samples` charge among the board's
+    /// pool. A batch armed
     /// ahead is funded before its read and subtracts no unclaimed frames: the readers' places bound its backlog instead
     /// (`Workers::admit`: when its read is funded, at most `pool - 2` other batches are with the readers, each at most
     /// one grant). The reservation is frozen for the step its batch is meant for (`ledger::target`): the board's
@@ -721,8 +754,11 @@ impl Pipe {
     /// Cost: two locks, the step clock's snapshot and a few loads, nothing per frame.
     pub fn admit(&self, ask: crate::board::pipe::Ask) -> Option<(u32, ledger::Reservation)> {
         self.declare_pool(ask.pool);
-        let gen = lock(&self.view).gen;
-        let cost = lock(&self.cost).per_frame(gen);
+        let (gen, kind) = {
+            let v = lock(&self.view);
+            (v.gen, v.view.as_deref().map(Kind::of))
+        };
+        let cost = lock(&self.cost).per_frame(gen, kind, ask.bytes);
         let unclaimed = self.counters.unclaimed.load(Ordering::Acquire);
         let workers = self.workers.len();
         let (at, now) = (self.steps.read(), self.steps.now_ns());
@@ -1251,7 +1287,11 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
                 }
             }
             if drawn > 0 {
-                lock(cost).note(v.gen, drawn, t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                lock(cost).note(
+                    (v.gen, Some(Kind::of(&v)), b.fb as u64),
+                    drawn,
+                    t.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
             }
             continue;
         }
@@ -1278,7 +1318,11 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
             spare = Some(s);
         }
         if drawn > 0 {
-            lock(cost).note(v.gen, drawn, t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            lock(cost).note(
+                (v.gen, Some(Kind::of(&v)), b.fb as u64),
+                drawn,
+                t.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            );
         }
     }
 }

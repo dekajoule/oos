@@ -32,8 +32,8 @@ struct Grants {
     fed: Mutex<Vec<u32>>,
     /// readers that draw each batch while the next one is read: a batch fed is charged until the next comes
     lag: AtomicBool,
-    /// the board's source plan of each admission, armed ahead or not
-    sources: Mutex<Vec<(bool, Option<pipe::Source>)>>,
+    /// the board's source plan of each admission, armed ahead or not, and the bytes of its records
+    sources: Mutex<Vec<(bool, Option<pipe::Source>, u64)>>,
     /// the record of each funded admission (`fund`)
     records: Mutex<Vec<Arc<Record>>>,
 }
@@ -44,7 +44,7 @@ impl pipe::Workers for Grants {
     }
     fn admit(&self, ask: pipe::Ask) -> Option<(u32, pipe::Reservation)> {
         self.caps.lock().unwrap().push(ask.cap);
-        self.sources.lock().unwrap().push((ask.ahead, ask.source));
+        self.sources.lock().unwrap().push((ask.ahead, ask.source, ask.bytes));
         let n = self.grant.load(Relaxed).min(ask.cap);
         if !self.fund.load(Relaxed) {
             return Some((n, Default::default()));
@@ -508,8 +508,9 @@ fn the_source_plan_follows_the_record_and_the_grant() {
     assert!(short.ns(500) >= 25_000_000 && short.ns(5) == 5 * short.record_ns, "{:?}", short);
 }
 
-// Break it catches: an admission without the board's source plan where the board knows the record (armed ahead, or
-// fresh after a batch of the same settings), or one with the plan of another record.
+// Break it catches: an admission without the board's source plan or the bytes of its records (armed ahead with the
+// configured record, or fresh with the record of its settings, `seq::record_geometry`), or one with those of another
+// record.
 #[test]
 fn every_admission_brings_the_plan_of_its_record() {
     let mut r = Run::new(5);
@@ -520,8 +521,11 @@ fn every_admission_brings_the_plan_of_its_record() {
     r.pass(5, 5);
     let p = r.l.config.current.as_ref().map(|(_, p)| *p).expect("configured");
     let sources = r.workers.sources.lock().unwrap().clone();
-    let known = Some(plan::source(&p));
-    assert_eq!(sources, [(false, None), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
+    let (b, ..) = r.l.batch.fresh.clone().expect("read");
+    let known = (Some(plan::source(&p)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
+    assert!(known.1 > 0);
+    let ahead: Vec<_> = sources.iter().map(|&(ahead, s, bytes)| (ahead, (s, bytes))).collect();
+    assert_eq!(ahead, [(false, known), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
 }
 
 // Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: ten armed, one read; the HAL host case
