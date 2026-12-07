@@ -144,20 +144,30 @@ impl Record {
         Some(self.done[stage as usize].load(Ordering::Acquire)).filter(|&t| t > 0)
     }
 
-    /// The first stage, in dependency order, that completed after its deadline.
-    fn late_stage(&self) -> Option<Stage> {
+    /// The first stage, in dependency order, past its deadline at `now`: completed after it, or, before the merge, not
+    /// completed while its deadline has passed (a drawer hands its part of a batch on before the last share of the
+    /// batch is drawn: the drawing is late though nobody stamped it yet).
+    fn late_stage(&self, now: u64) -> Option<Stage> {
         Stage::ALL.into_iter().find(|&s| {
-            self.completed(s).is_some_and(|t| self.deadline[s as usize] > 0 && t > self.deadline[s as usize])
+            let due = self.deadline[s as usize];
+            due > 0 && self.completed(s).map_or((s as usize) < Stage::Merge as usize && now > due, |t| t > due)
         })
+    }
+
+    /// Whether it was published (merged) already, on time or late.
+    pub fn accounted(&self) -> bool {
+        self.outcome.load(Ordering::Acquire) != UNPUBLISHED
     }
 
     /// Published (merged) in screen step `step`: the merge stamped. Only its first publication counts, on time or
     /// not: when that is after its target, the steps it slipped and the first stage late (the merge itself when no
-    /// stage before it shows the delay), kept; a later publication of the same batch (None) accounts nothing.
+    /// stage before it shows the delay; a stage before the merge not complete yet counts once its deadline is past),
+    /// kept; a later publication of the same batch (None) accounts nothing.
     pub fn published(&self, step: u64) -> Option<(u64, Stage)> {
+        let now = self.clock.now_ns();
         self.done(Stage::Merge);
         let late = self.target.and_then(|t| step.checked_sub(t)).filter(|&n| n > 0);
-        let late = late.map(|slip| (slip, self.late_stage().unwrap_or(Stage::Merge)));
+        let late = late.map(|slip| (slip, self.late_stage(now).unwrap_or(Stage::Merge)));
         let outcome = late.map_or(ON_TIME, |(_, first)| first as u8);
         self.outcome.compare_exchange(UNPUBLISHED, outcome, Ordering::AcqRel, Ordering::Relaxed).ok()?;
         late

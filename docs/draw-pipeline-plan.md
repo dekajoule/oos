@@ -551,33 +551,42 @@ go, the merge at the merge; the output when the output is owned. Only the batch'
 time or late (a publication state, written once): a batch split across drawers reaches more than one merge before the
 barrier, and the later ones count nothing. At a merge after the target the first stage past its deadline, in dependency
 order (a tie goes to the earlier stage), is kept in the record and counted (`Ledger::late_by`; the merge itself when no
-stage before it was late), with the late merge and its slip; the 1st, 2nd, 4th, 8th, ... late merge is logged with the
-batch's number, admission step, view generation and first late stage. Until the barrier, a merged set carries the record
-of its batch with the earliest target; the other batches of the set get no merge stamp. A late batch's backlog stays in
-the unclaimed records and the reserved work, so the admissions after it are smaller. The record took 152 bytes on 64-bit
-targets, checked at compile time against 176 (identity and steps 40, target 16, five deadlines and five completions 80,
-delivery 16, the delivery flag and the publication state 1 each, the clock 8, padding); 160 with the seal below. Proof:
-host tests `ui/src/drawpipe/grant_tests.rs` (`late_batch_keeps_target`
+stage before it was late), with the late merge and its slip. A stage before the merge that has not completed by then
+counts as past its deadline once that has passed: a drawer hands its part of a batch on before the last share of the
+batch is drawn, so a merge can publish a batch whose drawing nobody has stamped yet, and its later stamp cannot correct
+the first publication. The 1st, 2nd, 4th, 8th, ... late merge is logged with the batch's number, admission step, view
+generation and first late stage. Until the barrier, a merged set carries the record of one of its batches: of those not
+published yet when the set was drawn or folded, the one with the earliest target, so a batch split across merges does
+not hide another's first publication. The other batches of the set get no merge stamp and stay unaccounted until the
+barrier: those with a later target than the one published, and all of them when that one was published by an earlier
+merge after the set chose it (a drawer's set chooses as it draws and folds, not at the merge). A late batch's backlog
+stays in the unclaimed records and the reserved work, so the admissions after it are smaller. The record took 152
+bytes on 64-bit targets, checked at compile time against 176 (identity and steps 40, target 16, five deadlines and five
+completions 80, delivery 16, the delivery flag and the publication state 1 each, the clock 8, padding); 160 with the
+seal below. Proof: host tests `ui/src/drawpipe/grant_tests.rs` (`late_batch_keeps_target`
 without the barrier's parts: a drawing withheld across two steps keeps the record's identity, target and deadlines,
 the successor is granted 40 of 50 with the 10 not drawn, the late merge is counted once under the drawing; the
-deadlines worked back from the target and the first late stage in dependency order). Not verified on hardware.
+deadlines worked back from the target and the first late stage in dependency order; a batch half drawn and handed on
+while its last share is still drawn is late under the drawing; a batch merged in two parts does not hide the first
+publication of a batch merged with its second part). Not verified on hardware.
 
 **3b-2, landed: delivery seals the membership.** At delivery the acquisition thread seals the observed count M once
-(`Reservation::seal`, from `BatchRun::take` right after the records are counted acquired): the record keeps the
-places granted and M, its members the records 0..M (a full batch; the newest-only kind comes with its fallback), and
-the places no record filled leave `Ledger::reserved` at once, with no exclusion; the members stay reserved until they
-are lent or given back. An empty delivery seals two empty sets. The post-read `avail - 1` NoBuffer debit is gone: the
-workers take a batch with its buffer only when the board has another to read the next one into
-(`BatchRun::swap_buffer`). A batch funded before its read always has one, its readers' place; one without (a short
-plan of up to four records, which is not admitted, or workers without a ledger) takes the queue route instead, every
-record kept or filtered once. Changed: such a batch's records reach the screen instead of being left out under
-NoBuffer. Proof: host tests
-`ui/src/board/dho/hw/grant_tests.rs::ten_armed_and_one_read_seal_one_and_give_nine_places_back` (`whole_path_fits`,
-ten armed and one read on the simulated unit: armed with ten, one read, sealed with one member of
-ten places, nothing left out, nothing reserved, no cancellation), `ui/src/drawpipe/grant_tests.rs` (the seal gives the
-nine places back at once and once; an empty delivery) and
-`ui/src/board/dho/hw/recovery_tests.rs::a_batch_without_a_buffer_to_swap_takes_the_queue_route`. The record grows to
-160 bytes with the seal (granted and delivered, eight bytes). Not verified on hardware.
+(`Reservation::seal`, from `BatchRun::take` right after the records are counted acquired, before the successor is armed
+ahead, whose admission freezes its target behind the places still reserved): the record keeps the places granted and M,
+its members the records 0..M (a full batch; the newest-only kind comes with its fallback), and the places no record
+filled leave `Ledger::reserved` at once, with no exclusion; the members stay reserved until they are lent or given back.
+An empty delivery seals two empty sets. The post-read `avail - 1` NoBuffer debit is gone: the workers take a batch with
+its buffer only when the board has another to read the next one into (`BatchRun::swap_buffer`). A batch funded before
+its read always has one, its readers' place; one without (a short plan of up to four records, which is not admitted, or
+workers without a ledger) takes the queue route instead, every record kept or filtered once. Changed: such a batch's
+records reach the screen instead of being left out under NoBuffer. Proof: host tests
+`ui/src/board/dho/hw/grant_tests.rs::ten_armed_and_one_read_seal_one_and_give_nine_places_back` (`whole_path_fits`, ten
+armed and one read on the simulated unit: armed with ten, one read, sealed with one member of ten places, nothing left
+out, nothing reserved, no cancellation; `a_successor_armed_ahead_sees_the_places_the_seal_gave_back`: with arming ahead,
+the successor is asked with the one member reserved, not the ten places), `ui/src/drawpipe/grant_tests.rs` (the seal
+gives the nine places back at once and once; an empty delivery) and
+`ui/src/board/dho/hw/recovery_tests.rs::a_batch_without_a_buffer_to_swap_takes_the_queue_route`. The record grows to 160
+bytes with the seal (granted and delivered, eight bytes). Not verified on hardware.
 
 **3b-2, landed: a new view's first grant.** The board also gives the bytes of one record as read (`Ask::bytes`,
 `seq::frame_bytes` of the batch, from the configured record before a prearm and from the record of the settings,
