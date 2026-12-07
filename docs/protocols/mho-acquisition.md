@@ -174,6 +174,11 @@ that bit goes from 1 to 0; ADC 1's search starts above ADC 0's delay; a last pul
 the lanes' words a few words apart (the pairs of sample positions out of step at 4 GSa/s, section 11). From
 mho-dev-77 on a file `/oos/mho-adc-sync-delay` makes the start search it so (`datalines::sync_delay`) and every setting
 keep it; the log shows the bit at each delay and the delay taken. Not yet verified on hardware, so not the default.
+**Seen on the unit** (skluehspies' MHO98, mho-dev-77, `tools/mho-test.py --skew --variants sync-delay`, two starts
+each): the bit over the delays 0 to 7 read 00110001 and 00110011 on ADC 0 and 11100110 on ADC 1 (no single step from 1
+to 0), the search took 3 and 6 both times, and the sample positions at 4 GSa/s were as far apart as without it (9 to 13
+crossings of a step's middle against 3 to 9 in the other starts). So the search as assumed does not set the lanes
+right; it stays off.
 
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
@@ -1068,6 +1073,9 @@ own place, the same in every record of a start (turned by the record's first sam
 start without the alignment the pairs crossed at about 0, +5, -1, +28, 0, -9, +1 and -9 samples (positions 0-1, 2-3,
 ... 14-15, against the median); in the others one to three pairs lay about +27 to +29 samples behind the rest and the
 others within -9 to +5. The data lines' bit calibration of the same starts found every line's window (taps 16 to 25).
+In six more starts (mho-dev-77) the groups were not always pairs: runs of one to eight neighbouring positions modulo 16
+lay apart, by about +17 to +29 or -7 to -13 samples; one start without the alignment had only three single positions
+off and three crossings.
 **Assumed:** the pairs are the lanes that carry the samples from the ADCs into the FPGA, and their words are put
 together a few words apart at each start: a word alignment between the lanes that the start does not set as the stock
 system does, not a delay inside a sample. Not yet found which words set it.
