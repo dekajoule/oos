@@ -269,22 +269,35 @@ fn switching_the_web_remote_off_drops_the_answers_that_wait() {
 
 #[test]
 fn identification_names_custom_hislip_port_without_advertising_the_default() {
-    let xml = lxi_identification(&Offer { scpi_port: Some(5555), vxi11: false, hislip_port: Some(14880) }, "DHO924S");
+    let xml = lxi_identification(
+        &Offer { scpi_port: Some(5555), vxi11: false, hislip_port: Some(14880), version: "0.2.3" },
+        "DHO924S",
+    );
     assert!(xml.contains("TCPIP::hislip0,14880::INSTR"), "{xml}");
     assert!(!xml.contains("TCPIP::hislip0::INSTR"), "{xml}");
-    let closed = lxi_identification(&Offer { scpi_port: None, vxi11: false, hislip_port: None }, "DHO924S");
+    let closed =
+        lxi_identification(&Offer { scpi_port: None, vxi11: false, hislip_port: None, version: "0.2.3" }, "DHO924S");
     assert!(!closed.contains("InstrumentAddressString"), "{closed}");
 }
 
 // Break it catches: the identification named every unit a DHO924S (#205); a DHO804 answered so on LXI discovery.
 #[test]
 fn identification_names_the_units_model() {
-    let offer = Offer { scpi_port: Some(5555), vxi11: true, hislip_port: None };
+    let offer = Offer { scpi_port: Some(5555), vxi11: true, hislip_port: None, version: "0.2.3" };
     let xml = lxi_identification(&offer, "DHO804");
     assert!(xml.contains("<Model>DHO804</Model>") && !xml.contains("DHO924S"), "{xml}");
     assert!(xml.contains("<SerialNumber>0</SerialNumber>"), "the serial stays out: {xml}");
     let odd = lxi_identification(&offer, "A<B&C");
     assert!(odd.contains("<Model>A&lt;B&amp;C</Model>"), "{odd}");
+}
+
+// Break it catches: the firmware revision was this crate's package version, so every unit answered `oos-ui 0.0.0`.
+#[test]
+fn identification_names_the_version_it_is_given() {
+    let offer = Offer { version: "9.8.7", ..Offer::default() };
+    let xml = lxi_identification(&offer, "DHO924S");
+    assert!(xml.contains("<FirmwareRevision>oos-ui 9.8.7</FirmwareRevision>"), "{xml}");
+    assert!(!xml.contains(env!("CARGO_PKG_VERSION")), "not oos-remote's own version: {xml}");
 }
 
 #[test]

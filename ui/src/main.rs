@@ -241,6 +241,9 @@ fn on_scope() -> bool {
         || matches!(oos_hal::model::platform().source, oos_hal::model::Source::Vendor)
 }
 
+/// oos-ui's version, which the identification page and the announcement name: oos-remote's own is not released.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// SCPI, the web server, and whichever of VXI-11 and HiSLIP this machine accepts, plus the announcement. `acl`: the
 /// address list they check, the one the screen sets (`Ui::acl`); `hislip`: `remote.hislip` (`hislip_listens`).
 fn lan(
@@ -251,7 +254,7 @@ fn lan(
 ) -> (site::Web, scpi::Scpi, vxi11::Server<scpi::Program>, hislip::Server<scpi::Program>, announce::Announcer) {
     let (web, scpi, vxi, hislip) = lan_servers(scope, args, acl, hislip);
     let services = announce::listening(web.port(), scpi.port(), vxi.service_port(), hislip.port());
-    let ann = announce::Announcer::open(&services);
+    let ann = announce::Announcer::open(&services, VERSION);
     (web, scpi, vxi, hislip, ann)
 }
 
@@ -269,7 +272,12 @@ fn lan_servers(
     let mut hislip = hislip::Server::closed();
     hislip.set_open(hislip_listens(scope, hislip_on).then_some(hislip_port));
     (web.acl, scpi.acl, vxi.acl, hislip.acl) = (acl.clone(), acl.clone(), acl.clone(), acl.clone());
-    web.offer(http::Offer { scpi_port: scpi.port(), vxi11: vxi.service_port().is_some(), hislip_port: hislip.port() });
+    web.offer(http::Offer {
+        scpi_port: scpi.port(),
+        vxi11: vxi.service_port().is_some(),
+        hislip_port: hislip.port(),
+        version: VERSION,
+    });
     (web, scpi, vxi, hislip)
 }
 
@@ -1173,7 +1181,7 @@ impl Device {
     /// Remote services page shows VXI-11 and HiSLIP as they are, since there they do not follow their switches.
     fn offer_ports(&mut self) {
         let (vxi11, hislip_port) = (self.vxi.service_port().is_some(), self.hislip.port());
-        self.web.offer(http::Offer { scpi_port: self.scpi.port(), vxi11, hislip_port });
+        self.web.offer(http::Offer { scpi_port: self.scpi.port(), vxi11, hislip_port, version: VERSION });
         if !self.scope {
             self.ui.computer_listeners(vxi11, hislip_port);
         }

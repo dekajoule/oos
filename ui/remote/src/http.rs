@@ -77,17 +77,21 @@ const DEADLINE_S: u64 = 120;
 /// frame loop, and with it the scope's own screen and keys. A screen as PNG is 60 to 175 KB (a BMP 1.8 MB), so it
 /// goes the same way; the page and the small answers fit into the socket's buffer and go at once.
 pub const SEND_INLINE: usize = 48 << 10;
-/// Which instrument addresses the identification page lists. The default is the scope: VXI-11 and the SCPI socket.
+/// Which instrument addresses the identification page lists, and the version it names. The default is the scope:
+/// VXI-11 and the SCPI socket.
 #[derive(Clone, Debug)]
 pub struct Offer {
     pub scpi_port: Option<u16>,
     pub vxi11: bool,
     pub hislip_port: Option<u16>,
+    /// oos-ui's version, the page's firmware revision `oos-ui <version>`: the program passes its own, since this
+    /// crate's package version is not the one released.
+    pub version: &'static str,
 }
 
 impl Default for Offer {
     fn default() -> Offer {
-        Offer { scpi_port: Some(5555), vxi11: true, hislip_port: None }
+        Offer { scpi_port: Some(5555), vxi11: true, hislip_port: None, version: "" }
     }
 }
 
@@ -793,7 +797,7 @@ pub fn lxi_identification(o: &Offer, model: &str) -> String {
 </LXIDevice>
 "#,
         xml_text(model),
-        env!("CARGO_PKG_VERSION")
+        xml_text(o.version)
     )
 }
 

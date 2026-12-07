@@ -263,8 +263,9 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 - Request: nothing.
 - Answer: 200 `text/xml`, the LXI identification (LXI Device Specification 2011, 10.2; `lxi_identification`):
   manufacturer `OOS`, the unit's model as `*IDN?` names it (before 0.1.15 always `DHO924S`), serial number `0`,
-  firmware `oos-ui <version>`, and an instrument address per service offered: `TCPIP::INSTR` (VXI-11),
-  `TCPIP::<port>::SOCKET` (the SCPI socket), `TCPIP::hislip0[,<port>]::INSTR` (HiSLIP). LXI version 1.5.
+  firmware `oos-ui <version>` with the version of the oos-ui that runs (up to 0.2.3 always `oos-ui 0.0.0`), and an
+  instrument address per service offered: `TCPIP::INSTR` (VXI-11), `TCPIP::<port>::SOCKET` (the SCPI socket),
+  `TCPIP::hislip0[,<port>]::INSTR` (HiSLIP). LXI version 1.5.
 - net.allow: no.
 
 ### `POST /mcp`

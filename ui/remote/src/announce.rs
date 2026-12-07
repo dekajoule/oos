@@ -70,7 +70,8 @@ pub struct Identity {
 }
 
 impl Identity {
-    pub fn now(addresses: Vec<[u8; 4]>) -> Identity {
+    /// `version`: oos-ui's, put in the records as `oos-ui <version>` (this crate's package version is not released).
+    pub fn now(addresses: Vec<[u8; 4]>, version: &str) -> Identity {
         let p = oos_hal::model::platform();
         let model = p.caps.name.to_string();
         let serial = p.serial.clone().unwrap_or_else(|| "0".into());
@@ -81,7 +82,7 @@ impl Identity {
             manufacturer: "OOS".into(),
             model,
             serial,
-            firmware: format!("oos-ui {}", env!("CARGO_PKG_VERSION")),
+            firmware: format!("oos-ui {version}"),
             addresses,
         }
     }
@@ -397,6 +398,8 @@ fn send_mcast(sock: &UdpSocket, pkt: &[u8], iface: Option<[u8; 4]>) {
 pub struct Announcer {
     sock: Option<UdpSocket>,
     services: Vec<Svc>,
+    /// oos-ui's version
+    version: &'static str,
     joined: Vec<[u8; 4]>,
     last: Vec<[u8; 4]>,
     burst: u8,
@@ -406,7 +409,8 @@ pub struct Announcer {
 }
 
 impl Announcer {
-    pub fn open(services: &[Svc]) -> Announcer {
+    /// `version`: oos-ui's, for the firmware version of the records (`Identity::now`).
+    pub fn open(services: &[Svc], version: &'static str) -> Announcer {
         let sock = mcast_socket();
         let names: Vec<&str> = services.iter().map(|s| s.typ).collect();
         match &sock {
@@ -416,6 +420,7 @@ impl Announcer {
         Announcer {
             sock,
             services: services.to_vec(),
+            version,
             joined: Vec::new(),
             last: Vec::new(),
             burst: 2,
@@ -451,7 +456,7 @@ impl Announcer {
             self.burst = self.burst.max(1);
             self.next = Instant::now();
         }
-        let id = Identity::now(self.last.clone());
+        let id = Identity::now(self.last.clone(), self.version);
         let due = (self.burst > 0 && Instant::now() >= self.next) || Instant::now() >= self.refresh;
         if due {
             let pkt = advertisement(&id, &self.services);
@@ -499,7 +504,7 @@ impl Drop for Announcer {
         if self.services.is_empty() {
             return;
         }
-        let id = Identity::now(self.last.clone());
+        let id = Identity::now(self.last.clone(), self.version);
         let mut answer = Vec::new();
         for s in &self.services {
             answer.extend(service_rrs(&id, s, 0));
@@ -542,6 +547,15 @@ mod tests {
 
     fn srv_port(data: &[u8]) -> u16 {
         u16::from_be_bytes([data[4], data[5]])
+    }
+
+    // Break it catches: the records carried this crate's package version, `FirmwareVersion=oos-ui 0.0.0`.
+    #[test]
+    fn records_carry_the_version_they_are_given() {
+        let id = Identity::now(vec![[192, 168, 1, 9]], "9.8.7");
+        assert_eq!(id.firmware, "oos-ui 9.8.7");
+        let lxi = Svc { typ: "_lxi._tcp", port: 8080, page: true };
+        assert!(txt_of(&id, &lxi).contains(&"FirmwareVersion=oos-ui 9.8.7".to_string()), "{:?}", txt_of(&id, &lxi));
     }
 
     #[test]
@@ -698,7 +712,7 @@ mod tests {
     #[test]
     fn a_query_to_the_socket_is_answered() {
         let services = listening(Some(8080), Some(5555), None, Some(4880));
-        let mut a = Announcer::open(&services);
+        let mut a = Announcer::open(&services, "0.2.3");
         // Give this responder its own port so another mDNS service cannot consume the test query.
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
