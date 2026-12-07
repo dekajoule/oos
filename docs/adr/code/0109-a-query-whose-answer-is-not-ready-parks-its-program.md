@@ -31,6 +31,11 @@ transports keep it and poll it again), and the reply budget (ADR 0107) accounts 
 - It is bounded: at most 3 s of the screen's clock (`QUERY_WAIT`, `Ui::now`, which the tests set), then the query
   answers what there is, 9.9E37 for the missing value. At most 8 results wait to be computed and 8 finished ones are
   kept, keys and values only; the oldest gives way.
+- A result a query waits for goes before one a page computes on the same worker: the page's computation of another
+  record stops and runs again after the query's, and a page that waits for the same record takes the query's result.
+  So a query waits for one computation, not for the page's and then its own. The bound holds only while one
+  computation fits into it: the Bandwidth fold of a 10M record took about 4.9 s on the DHO924S before its sine fit was
+  made faster (verified on the unit, 2026-12-07); the time after it is not yet verified on hardware.
 - It holds no reply room while parked: a query parks only while its program holds none (nothing answered before it
   in its message); after an answer in the same message it answers at once.
 - On raw TCP a client that closed its sending side gets the answer within the bound; one that closed completely
