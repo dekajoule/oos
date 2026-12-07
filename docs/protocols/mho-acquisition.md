@@ -210,7 +210,23 @@ ADCs' test pattern in place of the signal; without the file the next plan writes
 `tools/mho-test.py --pattern` reads records at 4 GSa/s of these patterns and of the FPGA's ramp (0x1004 bit 12,
 section 11), which takes the samples' place inside the FPGA. **Assumed:** if the ramp's sixteen phases lie on one line
 while the ADCs' patterns come out of step as a step does, the skew sits between the ADCs and the place where the ramp
-comes in; if the ramp is out of step too, it sits after. Not yet verified on hardware.
+comes in; if the ramp is out of step too, it sits after.
+
+**Seen on the unit** (skluehspies' MHO98, mho-dev-80, `tools/mho-test.py --pattern`, two starts, four records each;
+the bytes at 1 V/div clip the test patterns to 0x00 and 0xff):
+- the ramp: each of the sixteen phases within half a sample of one straight line, in both starts;
+- pattern 5: each phase holds one value over the whole record, and which phases hold which changed between the starts;
+- pattern 9: every phase holds the same sequence, four of its samples high and four low, shifted against phase 0 by
+  whole samples of its own (16 samples at 4 GSa/s, 4 ns). The shifts in the two starts (phases 0 to 15):
+  `0 -3 0 -3 -1 -2 0 -2 0 -4 -2 -4 -2 -4 -1 -4` and `0 2 0 2 0 2 1 2 1 0 -1 0 -1 1 -1 1`; every record of a start the
+  same.
+
+So the even and the odd phases are the two ADCs, and within an ADC groups of neighbouring cores sit one to three of
+their own samples (16 to 48 samples at 4 GSa/s) apart, differently at each start: what the step showed (section 11).
+The FPGA puts the phases together in step behind the place where the ramp comes in; the shifts come before it, from
+the ADCs' cores up to the FPGA's lanes. **Assumed:** 0x101c (bit slip, above) is the knob that moves a lane by one of
+its samples. `tools/mho-test.py --slip` writes slip words through `/oos/mho-poke` with pattern 9 on and reads the
+shifts after each; not yet verified on hardware.
 
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines

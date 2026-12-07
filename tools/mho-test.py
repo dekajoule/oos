@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
-  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty | --skew | --pattern]
+  mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty | --skew | --pattern | --slip]
               [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
@@ -18,7 +18,9 @@ stops single records at 4 GSa/s on the square's rising and falling edge, reads t
 tells for each of the sixteen sample phases where it crosses the middle of the step: the ADC cores' skew. With
 --pattern (no cable needed) it stops single records at 4 GSa/s of three known patterns in place of the signal: the
 FPGA's ramp (0x1004 bit 12 through /oos/mho-poke) and the ADCs' two test patterns (/oos/mho-adc-pattern), reads their
-samples and tells for each of the sixteen phases how far the ramp's samples sit from a straight line. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
+samples and tells for each of the sixteen phases how far the ramp's samples sit from a straight line and how far
+pattern 9's sits from phase 0's. With --slip it keeps pattern 9 on and writes the slip words of `SLIPS` into 0x101c,
+and gives the phases' shifts after each. For each step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
 
@@ -223,6 +225,26 @@ def duty_sweep():
 SKEW_PHASES = 16
 # the patterns of --pattern: name, poke file text, ADC pattern file text (empty: none)
 PATTERNS = [("data", "", ""), ("ramp", "0x1004 | 0x1000", ""), ("adc5", "", "5"), ("adc9", "", "9")]
+# the steps of --slip, each with the ADCs' test pattern 9 on: name, poke file text. 0x101c is assumed to hold a slip
+# value in bits 3:0, a mask of the sixteen lanes in bits 19:4 and two flags in bits 20 and 21; a pulse writes the
+# value and then 0; "adcN" selects one ADC in 0x1014 bits 19:12 first.
+SEL = "0x1014 & 0xfff00fff\n0x1014 | {}\n"
+SLIPS = [
+    ("none", ""),
+    ("all 1", "0x101c = 0xffff1"),
+    ("all 1 pulse", "0x101c = 0xffff1\n0x101c = 0"),
+    ("all 1 b20", "0x101c = 0x10ffff1"),
+    ("all 1 b20 pulse", "0x101c = 0x10ffff1\n0x101c = 0"),
+    ("all 1 b21", "0x101c = 0x20ffff1"),
+    ("all 1 b21 pulse", "0x101c = 0x20ffff1\n0x101c = 0"),
+    ("all 1 b20 b21", "0x101c = 0x30ffff1"),
+    ("lane0 1 b20 b21", "0x101c = 0x300011"),
+    ("adc0 all 1 b20 pulse", SEL.format("0x1000") + "0x101c = 0x10ffff1\n0x101c = 0"),
+    ("adc1 all 1 b20 pulse", SEL.format("0x2000") + "0x101c = 0x10ffff1\n0x101c = 0"),
+    ("adc0 all 1 b21 pulse", SEL.format("0x1000") + "0x101c = 0x20ffff1\n0x101c = 0"),
+    ("adc1 all 1 b21 pulse", SEL.format("0x2000") + "0x101c = 0x20ffff1\n0x101c = 0"),
+    ("none again", ""),
+]
 
 
 def crossings(x, mid, rising):
@@ -311,11 +333,28 @@ def ramp_of(x):
     return dev, slope
 
 
-def pattern(scope, host, raw, samples, label, records=4):
-    """Rows of --pattern: for each of `PATTERNS`, `records` single records at 5 ns/div; each record's samples go to
-    `samples` (one line `label pattern k`, one line of hex bytes)."""
+def lags_of(x):
+    """Each phase's lag against phase 0 in whole samples of its own (16 samples at 4 GSa/s, from -4 to 3) in a record
+    `x` of the ADCs' test pattern 9, whose every phase repeats after eight of its samples; with the share of samples
+    that agree at that lag (1.00: the same sequence). None when the record is too short."""
+    b = [1 if v > 0x80 else 0 for v in x]
+    s = [b[p::SKEW_PHASES] for p in range(SKEW_PHASES)]
+    n = min(len(q) for q in s) - 8
+    if n < 32:
+        return None
+    out = []
+    for p in range(SKEW_PHASES):
+        agree = {lag: sum(s[0][i] == s[p][i + lag] for i in range(4, n)) / (n - 4) for lag in (0, 1, -1, 2, -2, 3, -3, -4)}
+        best = max(agree, key=agree.get)
+        out.append((best, agree[best]))
+    return out
+
+
+def pattern(scope, host, raw, samples, label, records=4, steps=None):
+    """Rows of --pattern: for each of `steps` (name, poke text, ADC pattern; `PATTERNS` by default), `records` single
+    records at 5 ns/div; each record's samples go to `samples` (one line `label pattern k`, one line of hex bytes)."""
     rows = []
-    for name, poke_text, adc in PATTERNS:
+    for name, poke_text, adc in steps or PATTERNS:
         poke(host, poke_text)
         ssh(host, f"printf '{adc}' > /oos/mho-adc-pattern" if adc else "rm -f /oos/mho-adc-pattern")
         # a new plan reads both files; a stopped scope takes no new plan, so RUN comes first
@@ -334,7 +373,7 @@ def pattern(scope, host, raw, samples, label, records=4):
             try:
                 data = list(scope.link.block(":WAVeform:DATA?", timeout=20))
             except Exception as e:  # noqa: BLE001 -- the reason goes to the summary
-                rows.append(f"{name:<6}no data: {e}")
+                rows.append(f"{name:<22}no data: {e}")
                 continue
             raw.write(f"> :WAVeform:DATA? ({len(data)} bytes)\n")
             samples.write(f"{label} {name} {k}\n{bytes(data).hex()}\n")
@@ -342,9 +381,13 @@ def pattern(scope, host, raw, samples, label, records=4):
             r = ramp_of(data) if name == "ramp" else None
             if r:
                 dev, slope = r
-                rows.append(f"{name:<6}" + " ".join(f"{d:+6.1f}" for d in dev) + f"   slope {slope:.3f}")
+                rows.append(f"{name:<22}" + " ".join(f"{d:+6.1f}" for d in dev) + f"   slope {slope:.3f}")
+            lags = lags_of(data) if adc == "9" else None
+            if lags:
+                rows.append(f"{name:<22}lags " + " ".join(f"{g:+d}" for g, _ in lags)
+                            + f"   agree min {min(a for _, a in lags):.2f}")
             per = [len(set(data[p::SKEW_PHASES])) for p in range(SKEW_PHASES)]
-            rows.append(f"{name:<6}first 32: {head}   values per phase: {' '.join(map(str, per))}")
+            rows.append(f"{name:<22}first 32: {head}   values per phase: {' '.join(map(str, per))}")
     poke(host, "")
     ssh(host, "rm -f /oos/mho-adc-pattern")
     for c in [":RUN", ":TIMebase:MAIN:SCALe 1e-8", ":TIMebase:MAIN:SCALe 5e-9"]:
@@ -433,12 +476,15 @@ def main():
                    help="where each sample phase crosses the square's step at 4 GSa/s: the ADC cores' skew")
     p.add_argument("--pattern", action="store_true",
                    help="records of the FPGA's ramp and the ADCs' test patterns at 4 GSa/s, no cable needed")
+    p.add_argument("--slip", action="store_true",
+                   help="the lanes' lags in the ADCs' test pattern 9 under slip words in 0x101c, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
     if a.duty and (a.pokes or a.source != "gen"):
         p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
-    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern))) > 1:
-        p.error("--pokes, --duty, --skew and --pattern go one at a time")
+    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern, a.slip))) > 1:
+        p.error("--pokes, --duty, --skew, --pattern and --slip go one at a time")
+    nocable = a.pattern or a.slip
     extra = [v for v in a.variants.split(",") if v]
     unknown = [v for v in extra if v not in VARIANTS]
     if unknown:
@@ -447,20 +493,20 @@ def main():
     folder = os.path.abspath(f"mho-test-{datetime.datetime.now():%Y%m%d-%H%M%S}")
     os.makedirs(folder)
     raw = open(os.path.join(folder, "raw.txt"), "w")
-    samples = open(os.path.join(folder, "samples.txt"), "w") if a.skew or a.pattern else None
+    samples = open(os.path.join(folder, "samples.txt"), "w") if a.skew or nocable else None
     rc, build = ssh(a.host, "cat /etc/oos-build")
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
-    first = ["default"] if a.pokes or a.duty or a.pattern else ["default", "align-off"] + (["core-cal"] if a.skew else [])
+    first = ["default"] if a.pokes or a.duty or nocable else ["default", "align-off"] + (["core-cal"] if a.skew else [])
     kinds = first + [v for v in extra if v not in first]
     runs = [None] if a.no_restart else [k for _ in range(a.starts) for k in kinds]
-    if a.pattern:
-        print("Nothing needs to be connected for --pattern.")
+    if nocable:
+        print("Nothing needs to be connected for --pattern and --slip.")
     else:
         print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else
                             "a probe from CH1 to the probe compensation output") + ", nothing else.")
-    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 10 if a.duty else 2 if a.skew or a.pattern else 6) * len(runs)} minutes) ")
+    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 10 if a.duty else 2 if a.skew or a.pattern else 3 if a.slip else 6) * len(runs)} minutes) ")
     scope = Scope(a.host, raw)
     lines = [f"mho-test {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%MZ}", build.strip(),
              f"source {a.source}, probe {probe}x, {FREQ:.0f} Hz square on CH1", ""]
@@ -478,14 +524,15 @@ def main():
                 lines.append(f"{n:<6}{name:<14}{err}")
                 tally.setdefault(name, []).append(False)
                 continue
-        if a.pattern:
+        if nocable:
             for c in [":CHANnel2:DISPlay OFF", ":CHANnel3:DISPlay OFF", ":CHANnel4:DISPlay OFF", ":CHANnel1:DISPlay ON",
                       ":ACQuire:TYPE NORMal", ":TRIGger:SWEep AUTO", ":TIMebase:MAIN:OFFSet 0",
                       ":WAVeform:SOURce CHAN1", ":WAVeform:MODE RAW", ":WAVeform:FORMat BYTE"]:
                 scope.w(c)
             lines.append(f"{n:<6}{name:<14}{words:<16}ramp: each phase's distance from a straight line, in samples; "
                          "first 32 bytes and distinct values per phase of each pattern")
-            for r in pattern(scope, a.host, raw, samples, f"{n} {name}"):
+            steps = [(s, text, "9") for s, text in SLIPS] if a.slip else None
+            for r in pattern(scope, a.host, raw, samples, f"{n} {name}", records=2 if a.slip else 4, steps=steps):
                 lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
             tally.setdefault(name, []).append(True)
             raw.flush()

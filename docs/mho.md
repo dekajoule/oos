@@ -167,7 +167,9 @@ own calibration (`/oos/mho-adc-core-cal`); `raw.txt` holds its log line. `--patt
 needed) stops four records at 4 GSa/s of each of four sources: the normal data, the FPGA's ramp in place of the samples
 (0x1004 bit 12 through `/oos/mho-poke`) and the ADCs' two test patterns (`/oos/mho-adc-pattern` with 5 or 9). For the
 ramp it gives each of the sixteen phases' distance from a straight line in samples (0 when the phases are in step), for
-each record the first 32 bytes and how many values each phase holds; `samples.txt` holds every record.
+each record the first 32 bytes and how many values each phase holds, and for pattern 9 each phase's shift against
+phase 0 in samples of its own; `samples.txt` holds every record. `--slip` (no cable either) keeps pattern 9 on and
+writes a list of slip words into 0x101c through `/oos/mho-poke`, two records each, and gives the shifts after each.
 
 ## Working on the MHO900
 
