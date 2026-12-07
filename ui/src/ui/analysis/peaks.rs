@@ -9,6 +9,14 @@
 //! rows change places only when their levels differ by more than `LEVEL_DB`. The first update of a source, a view and
 //! a frequency grid lists its lines at once: there is no row yet that could jump.
 //!
+//! A listed line has a number, the one of its marker on the trace. Sorted by frequency the numbers are the rows from the
+//! top, so they read from left to right and change only when a line is listed or goes. Sorted by level a line keeps its
+//! number while it is listed, also when its row moves or the order is switched to level: the marker stays with its
+//! line. A new line takes the smallest number that is free.
+//!
+//! The list keeps a row free for as many lines as were listed at once since the start (`kept`): a line that goes leaves
+//! its row empty, so what is drawn under the rows does not move up and down with the lines.
+//!
 //! The time is the UI's clock (`Ui::now`), handed in; `Ui::azr.peaks` keeps the raw lines of the last update.
 
 use super::WaveId;
@@ -24,15 +32,26 @@ const LEVEL_DB: f64 = 1.0;
 const ROWS: usize = crate::ui::panes::PEAKS_MAX;
 /// Lines kept at most, listed or still being seen.
 const KEEP: usize = 2 * ROWS;
+/// The number of a line listed just now, until `sort` gives it its own.
+const NEW: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug)]
 struct Line {
     m: Marker,
     /// first seen
     since: f64,
-    listed: bool,
+    /// its number while listed (`1..=ROWS`), 0 while still being seen
+    n: usize,
     /// missing since
     gone: Option<f64>,
+}
+
+/// A row of the list: the number of its marker, its values, and whether it is held (missing, with its last values).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) struct Row {
+    pub(in crate::ui) n: usize,
+    pub(in crate::ui) m: Marker,
+    pub(in crate::ui) held: bool,
 }
 
 /// What the lines belong to: the source, the pane (or the view), the start and the step of the frequency grid.
@@ -45,6 +64,8 @@ pub(in crate::ui) struct Tracker {
     key: Option<Key>,
     now: f64,
     by_level: bool,
+    /// the most rows listed at once since the start
+    kept: usize,
 }
 
 impl Tracker {
@@ -52,11 +73,17 @@ impl Tracker {
     pub(in crate::ui) fn clear(&mut self) {
         self.lines.clear();
         self.key = None;
+        self.kept = 0;
+    }
+
+    /// Rows the list keeps free: the most it listed at once since the start, empty rows included.
+    pub(in crate::ui) fn kept(&self) -> usize {
+        self.kept
     }
 
     /// The rows of the list in its order, a line that went missing a moment ago with its last values.
-    pub(in crate::ui) fn rows(&self) -> impl Iterator<Item = Marker> + '_ {
-        self.lines.iter().filter(|l| l.listed).map(|l| l.m)
+    pub(in crate::ui) fn rows(&self) -> impl Iterator<Item = Row> + '_ {
+        self.lines.iter().filter(|l| l.listed()).map(|l| Row { n: l.n, m: l.m, held: l.gone.is_some() })
     }
 
     /// The order of the list: by frequency or by level. A new order sorts the rows at once.
@@ -72,7 +99,7 @@ impl Tracker {
         let key = (source, pane, sp.f0, sp.df);
         let fresh = self.key != Some(key) || now < self.now;
         if fresh {
-            self.lines.clear();
+            self.clear();
             self.key = Some(key);
         }
         self.now = now;
@@ -84,7 +111,7 @@ impl Tracker {
             for (j, m) in found.iter().enumerate().filter(|(_, m)| valid(m)) {
                 let d = (l.m.f - m.f).abs();
                 if d <= reach {
-                    pairs.push((!l.listed, d, i, j));
+                    pairs.push((!l.listed(), d, i, j));
                 }
             }
         }
@@ -104,12 +131,12 @@ impl Tracker {
             if !hit {
                 l.gone.get_or_insert(now);
             }
-            hit || l.listed
+            hit || l.listed()
         });
         for (_, m) in found.iter().enumerate().filter(|(j, m)| !used[*j] && valid(m)) {
             if self.lines.len() < KEEP {
                 let since = if fresh { now - QUALIFY_S } else { now };
-                self.lines.push(Line { m: *m, since, listed: false, gone: None });
+                self.lines.push(Line { m: *m, since, n: 0, gone: None });
             }
         }
         self.settle(fresh);
@@ -131,22 +158,28 @@ impl Tracker {
         self.lines.retain(|l| l.gone.is_none_or(|t| now - t < RELEASE_S));
     }
 
-    /// Lists the lines seen long enough while there is a row for them, and sorts.
+    /// Lists the lines seen long enough while there is a row for them, sorts, and numbers the rows.
     fn settle(&mut self, force: bool) {
-        let mut n = self.lines.iter().filter(|l| l.listed).count();
-        for l in self.lines.iter_mut().filter(|l| !l.listed) {
-            if n < ROWS && self.now - l.since >= QUALIFY_S {
-                l.listed = true;
-                n += 1;
+        let mut rows = self.lines.iter().filter(|l| l.listed()).count();
+        for l in self.lines.iter_mut() {
+            if !l.listed() && rows < ROWS && self.now - l.since >= QUALIFY_S {
+                // listed; its number follows once its row is known
+                l.n = NEW;
+                rows += 1;
             }
         }
+        self.kept = self.kept.max(rows);
         self.sort(force);
     }
 
-    /// By frequency; by level with `LEVEL_DB` between neighbours that change places, none when `force`.
+    /// By frequency; by level with `LEVEL_DB` between neighbours that change places, none when `force`. Then the
+    /// numbers: by frequency the rows from the top, by level the smallest free one for a line listed just now.
     fn sort(&mut self, force: bool) {
         if !self.by_level {
             self.lines.sort_by(|a, b| a.m.f.total_cmp(&b.m.f));
+            for (k, l) in self.lines.iter_mut().filter(|l| l.listed()).enumerate() {
+                l.n = k + 1;
+            }
             return;
         }
         let margin = if force { 0.0 } else { LEVEL_DB };
@@ -161,6 +194,21 @@ impl Tracker {
                 }
             }
         }
+        let mut taken = [false; ROWS + 1];
+        for l in self.lines.iter().filter(|l| (1..=ROWS).contains(&l.n)) {
+            taken[l.n] = true;
+        }
+        for l in self.lines.iter_mut().filter(|l| l.n == NEW) {
+            // at most `ROWS` lines are listed, so a number is free
+            let free = (1..=ROWS).find(|&k| !taken[k]).unwrap_or(ROWS);
+            (l.n, taken[free]) = (free, true);
+        }
+    }
+}
+
+impl Line {
+    fn listed(&self) -> bool {
+        self.n > 0
     }
 }
 

@@ -93,10 +93,11 @@ fn drop_ram_copy(ram: &Path) {
 }
 
 /// Renames `card` to `<card>.bad`, the older ones on to `.bad.1` and `.bad.2`, the oldest dropped; the directory
-/// synced. Kept when its directory is not mounted writable by the text of /proc/mounts (`mounts`), or the update
-/// state (`state`) names an image on trial or cannot be read: the start-up watcher judges a trial, and a set-aside
-/// setup must not count against the image. NoSetup when the card may be written but holds no `card`. An error
-/// leaves `card` itself in place (older `.bad` copies may have moved on already).
+/// synced. Kept when its directory is not mounted writable by the text of /proc/mounts (`mounts`), the update lock
+/// of `state` is held by another or cannot be taken, or the update state names an image on trial or cannot be read:
+/// the start-up watcher judges a trial, and a set-aside setup must not count against the image. NoSetup when the
+/// card may be written but holds no `card`. An error leaves `card` itself in place (older `.bad` copies may have
+/// moved on already).
 fn quarantine(card: &Path, mounts: &str, state: &Path) -> std::io::Result<Quarantined> {
     quarantine_with(card, mounts, state, oos_hal::fsutil::sync_dir)
 }
@@ -110,7 +111,23 @@ fn quarantine_with(
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<Quarantined> {
     let Some(dir) = card.parent() else { return Ok(Quarantined::Kept) };
-    if !writable(mounts, dir) || oos_hal::update::State::load(state).map_or(true, |s| s.trial.is_some()) {
+    if !writable(mounts, dir) {
+        return Ok(Quarantined::Kept);
+    }
+    // Held from the trial check through the renames, so no install can begin a trial in between; taken without
+    // waiting, since its holder (an install, a rollback, the watcher) may be about to start one.
+    let _update = match oos_hal::update::try_lock(state) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            eprintln!("oos-ui: safe start: the update state is locked");
+            return Ok(Quarantined::Kept);
+        }
+        Err(e) => {
+            eprintln!("oos-ui: safe start: {}", e);
+            return Ok(Quarantined::Kept);
+        }
+    };
+    if oos_hal::update::State::load(state).map_or(true, |s| s.trial.is_some()) {
         return Ok(Quarantined::Kept);
     }
     if !card.is_file() {
@@ -627,7 +644,9 @@ mod tests {
         assert_eq!(card.read("oos-ui.setup.bad").as_deref(), Some("setup 4"));
         assert_eq!(card.read("oos-ui.setup.bad.1").as_deref(), Some("setup 3"));
         assert_eq!(card.read("oos-ui.setup.bad.2").as_deref(), Some("setup 2"));
-        assert_eq!(std::fs::read_dir(&card.dir).unwrap().count(), 3, "the oldest is dropped");
+        let setups = std::fs::read_dir(&card.dir).unwrap().flatten();
+        let setups = setups.filter(|e| e.file_name().to_string_lossy().starts_with("oos-ui.setup")).count();
+        assert_eq!(setups, 3, "the oldest is dropped");
     }
 
     #[test]
@@ -748,6 +767,41 @@ mod tests {
         );
         assert_eq!(card.read("oos-ui.setup"), None);
         assert_eq!(card.read("oos-ui.setup.bad").as_deref(), Some("crashing"));
+    }
+
+    // Break it catches: the trial check read without the update lock, so an install could begin a trial between the
+    // check and the rename and the setup was set aside during that trial
+    #[test]
+    fn safe_start_leaves_the_card_alone_while_an_update_holds_the_lock() {
+        let card = Card::new("locked", Some("rw"));
+        std::fs::write(card.setup(), "kept").unwrap();
+        let state = card.dir.join("state");
+        // an install in the middle of its transaction: it holds the lock and writes the trial only later
+        let install = oos_hal::update::lock(&state).unwrap();
+        assert_eq!(quarantine(&card.setup(), &card.mounts, &state).unwrap(), Quarantined::Kept);
+        assert_eq!(card.read("oos-ui.setup").as_deref(), Some("kept"));
+        assert_eq!(card.read("oos-ui.setup.bad"), None);
+        std::fs::write(&state, "current.build 20261205-120000\ntrial 0\nmode oneshot\n").unwrap();
+        drop(install);
+        assert_eq!(card.safe(), None, "the trial it wrote counts");
+        assert_eq!(card.read("oos-ui.setup").as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn safe_start_holds_the_update_lock_from_the_trial_check_through_the_rename() {
+        let card = Card::new("held", Some("rw"));
+        std::fs::write(card.setup(), "crashing").unwrap();
+        let state = card.dir.join("state");
+        // the sync runs after the rename: an install that tries to begin a trial now finds the lock taken
+        let during = |_: &Path| {
+            assert!(oos_hal::update::try_lock(&state).unwrap().is_none(), "the lock is held through the rename");
+            Ok(())
+        };
+        assert_eq!(
+            quarantine_with(&card.setup(), &card.mounts, &state, during).unwrap(),
+            Quarantined::SetAside(card.dir.join("oos-ui.setup.bad"))
+        );
+        assert!(!oos_hal::update::busy(&state), "given back once the setup is set aside");
     }
 
     #[test]

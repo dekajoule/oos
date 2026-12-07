@@ -17,7 +17,16 @@ fn m(f: f64, dbv: f64) -> Marker {
 }
 
 fn freqs(t: &Tracker) -> Vec<f64> {
-    t.rows().map(|m| m.f).collect()
+    t.rows().map(|r| r.m.f).collect()
+}
+
+fn values(t: &Tracker) -> Vec<Marker> {
+    t.rows().map(|r| r.m).collect()
+}
+
+/// (frequency, number of the marker) of each row, from the top
+fn numbers(t: &Tracker) -> Vec<(f64, usize)> {
+    t.rows().map(|r| (r.m.f, r.n)).collect()
 }
 
 /// `found` at `t0`, `t0 + dt`, ... up to `t1`.
@@ -65,7 +74,7 @@ fn a_missing_line_keeps_its_row_and_values_until_release_s() {
     t.update(CH1, false, &grid(), &[m(1000.0, -10.0), m(2000.0, -25.0)], 0.0);
     t.update(CH1, false, &grid(), &[m(1000.0, -11.0), m(2000.0, -26.0)], 0.1);
     repeat(&mut t, &[m(1000.0, -11.0)], 0.2, 0.2 + RELEASE_S - 0.05, 0.1);
-    assert_eq!(t.rows().collect::<Vec<_>>(), [m(1000.0, -11.0), m(2000.0, -26.0)], "held with its last values");
+    assert_eq!(values(&t), [m(1000.0, -11.0), m(2000.0, -26.0)], "held with its last values");
     t.update(CH1, false, &grid(), &[m(1000.0, -11.0)], 0.21 + RELEASE_S);
     assert_eq!(freqs(&t), [1000.0]);
 }
@@ -119,7 +128,7 @@ fn listed_lines_choose_first() {
     t.update(CH1, false, &grid(), &[m(1000.0, -10.0), m(1025.0, -40.0)], 0.1);
     t.update(CH1, false, &grid(), &[m(1018.0, -10.0)], 0.2);
     // ... but the listed line takes it, and the other one is dropped
-    assert_eq!(t.rows().collect::<Vec<_>>(), [m(1018.0, -10.0)]);
+    assert_eq!(values(&t), [m(1018.0, -10.0)]);
     t.tick(0.2 + QUALIFY_S + RELEASE_S, false);
     assert_eq!(freqs(&t), [1018.0]);
 }
@@ -176,4 +185,64 @@ fn rows_are_at_most_peaks_max_and_lines_without_a_value_are_left_out() {
     t.clear();
     t.update(CH1, false, &grid(), &[m(f64::NAN, -10.0), m(0.0, -10.0), m(1000.0, f64::NEG_INFINITY)], 0.0);
     assert_eq!(t.rows().count(), 0);
+}
+
+#[test]
+fn a_held_row_says_so_until_its_line_is_back() {
+    let mut t = Tracker::default();
+    let both = [m(1000.0, -10.0), m(2000.0, -25.0)];
+    t.update(CH1, false, &grid(), &both, 0.0);
+    assert!(t.rows().all(|r| !r.held));
+    t.update(CH1, false, &grid(), &[m(1000.0, -10.0)], 0.1);
+    assert_eq!(t.rows().map(|r| r.held).collect::<Vec<_>>(), [false, true]);
+    t.update(CH1, false, &grid(), &both, 0.2);
+    assert!(t.rows().all(|r| !r.held), "back before release");
+}
+
+#[test]
+fn by_level_a_marker_keeps_its_number_when_its_row_moves() {
+    let mut t = Tracker::default();
+    t.order(true);
+    t.update(CH1, false, &grid(), &[m(2000.0, -12.0), m(1000.0, -10.0)], 0.0);
+    assert_eq!(numbers(&t), [(1000.0, 1), (2000.0, 2)], "the first update numbers the rows from the top");
+    // the levels cross by 2 dB: the rows change places, the markers stay with their lines
+    t.update(CH1, false, &grid(), &[m(1000.0, -12.0), m(2000.0, -10.0)], 0.1);
+    assert_eq!(numbers(&t), [(2000.0, 2), (1000.0, 1)]);
+    // a stronger line comes up: it gets the next free number, the others keep theirs
+    let three = [m(1000.0, -12.0), m(2000.0, -10.0), m(3000.0, -5.0)];
+    repeat(&mut t, &three, 0.2, 0.2 + QUALIFY_S - 0.05, 0.1);
+    t.update(CH1, false, &grid(), &three, 0.21 + QUALIFY_S);
+    assert_eq!(numbers(&t), [(3000.0, 3), (2000.0, 2), (1000.0, 1)]);
+    // line 1 goes; a new line takes its number, not a fourth one
+    let two = [m(2000.0, -10.0), m(3000.0, -5.0)];
+    repeat(&mut t, &two, 1.3, 1.3 + RELEASE_S + 0.15, 0.1);
+    assert_eq!(numbers(&t), [(3000.0, 3), (2000.0, 2)]);
+    let next = [m(2000.0, -10.0), m(3000.0, -5.0), m(4000.0, -20.0)];
+    repeat(&mut t, &next, 2.5, 2.5 + QUALIFY_S - 0.05, 0.1);
+    t.update(CH1, false, &grid(), &next, 2.51 + QUALIFY_S);
+    assert_eq!(numbers(&t), [(3000.0, 3), (2000.0, 2), (4000.0, 1)]);
+}
+
+#[test]
+fn by_frequency_the_numbers_are_the_rows_and_change_only_with_the_lines() {
+    let mut t = Tracker::default();
+    t.update(CH1, false, &grid(), &[m(1000.0, -10.0), m(3000.0, -20.0)], 0.0);
+    assert_eq!(numbers(&t), [(1000.0, 1), (3000.0, 2)]);
+    // a line between them is seen: nothing changes while it qualifies, levels may move as they like
+    let mut now = 0.1;
+    while now < 0.1 + QUALIFY_S - 0.05 {
+        let level = if (now * 10.0).round() as i32 % 2 == 0 { -10.0 } else { -30.0 };
+        t.update(CH1, false, &grid(), &[m(1000.0, level), m(2000.0, -15.0), m(3000.0, -20.0)], now);
+        assert_eq!(numbers(&t), [(1000.0, 1), (3000.0, 2)], "at {:.1} s", now);
+        now += 0.1;
+    }
+    t.update(CH1, false, &grid(), &[m(1000.0, -10.0), m(2000.0, -15.0), m(3000.0, -20.0)], 0.11 + QUALIFY_S);
+    assert_eq!(numbers(&t), [(1000.0, 1), (2000.0, 2), (3000.0, 3)]);
+    // by level the markers keep their numbers; back to frequency they are the rows again
+    t.order(true);
+    assert_eq!(numbers(&t), [(1000.0, 1), (2000.0, 2), (3000.0, 3)]);
+    t.update(CH1, false, &grid(), &[m(1000.0, -30.0), m(2000.0, -15.0), m(3000.0, -10.0)], 1.2);
+    assert_eq!(numbers(&t), [(3000.0, 3), (2000.0, 2), (1000.0, 1)]);
+    t.order(false);
+    assert_eq!(numbers(&t), [(1000.0, 1), (2000.0, 2), (3000.0, 3)]);
 }

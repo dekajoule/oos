@@ -222,6 +222,25 @@ impl Drop for Lock {
 const SLOT_WRITING: &str = "writing the rollback slot";
 
 pub fn lock(state_path: &Path) -> Result<Lock, String> {
+    let f = lock_file(state_path)?;
+    // flock(LOCK_EX)
+    f.lock().map_err(|e| format!("locking the update state: {}", e))?;
+    Ok(Lock(f))
+}
+
+/// `lock` without waiting (flock(LOCK_EX | LOCK_NB)): None while another holds it, an install, a rollback or the
+/// start-up watcher, also of another process.
+pub fn try_lock(state_path: &Path) -> Result<Option<Lock>, String> {
+    let f = lock_file(state_path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(Lock(f))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("locking the update state: {}", e)),
+    }
+}
+
+/// The lock file, created when missing, open for `lock` and `try_lock`.
+fn lock_file(state_path: &Path) -> Result<std::fs::File, String> {
     if let Some(d) = state_path.parent() {
         std::fs::create_dir_all(d).map_err(io("creating the update state directory"))?;
     }
@@ -233,10 +252,7 @@ pub fn lock(state_path: &Path) -> Result<Lock, String> {
         .write(true)
         .open(&path)
         .map_err(io("creating the update lock"))?;
-    let f = std::fs::File::open(path).map_err(io("opening the update lock"))?;
-    // flock(LOCK_EX)
-    f.lock().map_err(|e| format!("locking the update state: {}", e))?;
-    Ok(Lock(f))
+    std::fs::File::open(path).map_err(io("opening the update lock"))
 }
 
 /// The build id of the running image (/etc/oos-build, the same text `pack --build` puts into the package).

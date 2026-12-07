@@ -195,7 +195,7 @@ impl BatchRun {
                         raw: Box::new(full),
                         fb,
                         first: left.filtered,
-                        frames: avail - 1,
+                        frames: if admitted.is_some() { avail } else { avail - 1 },
                         stamp,
                         // the newest frame (avail - 1) has the number `seq_n`
                         seq0: *seq_n + 1 - avail as u64,
@@ -578,11 +578,12 @@ fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, left: Lef
     c.exclude(Cause::NotTaken, left.not_taken as u64);
     c.exclude(Cause::Filtered, left.filtered as u64);
     // frames recorded under settings the screen has left (STOP or a change while the batch was read) are not queued;
-    // they count as dropped for an obsolete view, as the workers count theirs
+    // they count as dropped for an obsolete view, as the workers count theirs. A record the workers took with their
+    // batch (`Frame::drawn`) left the intake with it and is theirs to count (`Frame::queue_counts`)
     let stamp = g.stamp;
-    let read = frames.len();
-    let fresh: Vec<Frame> = frames.into_iter().filter(|f| f.stamp == stamp).collect();
-    let stale = (read - fresh.len()) as u64;
+    let (read, fed) = (frames.len(), frames.iter().filter(|f| f.drawn).count());
+    let (fresh, gone): (Vec<Frame>, Vec<Frame>) = frames.into_iter().partition(|f| f.stamp == stamp);
+    let stale = gone.iter().filter(|f| f.queue_counts()).count() as u64;
     g.dropped += stale;
     c.exclude(Cause::ObsoleteView, stale);
     g.queue.extend(fresh);
@@ -593,8 +594,8 @@ fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, left: Lef
     while g.queue.len() > 1 && (g.queue.len() > QUEUE_MAX || held > QUEUE_SAMPLES) {
         if let Some(f) = g.queue.pop_front() {
             held -= size(&f);
+            full += u64::from(!f.drawn);
         }
-        full += 1;
     }
     g.dropped += full;
     c.exclude(Cause::QueueFull, full);
@@ -603,7 +604,7 @@ fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, left: Lef
     }
     // the batch's frames are queued or counted left out: none of them is the thread's any more (those fed to the
     // workers left its intake when they were fed)
-    crate::board::pipe::Counters::leave(&c.intake, (read + left.not_taken + left.filtered) as u64);
+    crate::board::pipe::Counters::leave(&c.intake, (read - fed + left.not_taken + left.filtered) as u64);
     drop(g);
 }
 
@@ -681,5 +682,36 @@ mod queue_tests {
         assert_eq!(Left::split(3, 3, 0), Left::default());
         // the order of the causes is the answer's (`Cause::ALL`)
         assert_eq!(Cause::ALL[1..4], [Cause::NotTaken, Cause::Filtered, Cause::QueueFull]);
+    }
+
+    // Break it catches (draw-pipeline plan, step 2a): the queued copy of a record the workers took with their batch
+    // (`Frame::drawn`) taken from the intake a second time, counted as an obsolete view or as making room in a full
+    // queue, or counted in flight in the queue.
+    #[test]
+    fn a_record_the_workers_took_is_counted_by_them_only() {
+        let out: crate::board::HwShared = Default::default();
+        let c = Counters::default();
+        let drawn = |stamp| vec![Frame { stamp, drawn: true, ..Default::default() }];
+        let intake = || c.intake.load(std::sync::atomic::Ordering::Relaxed);
+        // three frames: frame 0 filtered, frames 1 and 2 (the newest) fed, the newest's copy queued
+        c.acquire(3);
+        crate::board::pipe::Counters::hand(&c.intake, &c.unclaimed, 2);
+        queue(&out, drawn(0), 3, Left { not_taken: 0, filtered: 1 }, &c);
+        let g = lock(&out);
+        assert_eq!((intake(), c.by_cause().1, g.queue.len(), g.queued()), (0, 1, 1, 0));
+        drop(g);
+        // of settings the screen has left: not queued, not counted here
+        lock(&out).stamp = 1;
+        c.acquire(2);
+        crate::board::pipe::Counters::hand(&c.intake, &c.unclaimed, 2);
+        queue(&out, drawn(0), 2, Left::default(), &c);
+        assert_eq!((intake(), c.by_cause().1, lock(&out).queue.len()), (0, 1, 1));
+        // a full queue lets the workers' copies go uncounted
+        for _ in 0..QUEUE_MAX {
+            c.acquire(2);
+            crate::board::pipe::Counters::hand(&c.intake, &c.unclaimed, 2);
+            queue(&out, drawn(1), 2, Left::default(), &c);
+        }
+        assert_eq!((intake(), c.by_cause().1, lock(&out).queue.len()), (0, 1, QUEUE_MAX));
     }
 }

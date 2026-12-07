@@ -115,6 +115,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0098](code/0098-every-draw-adapter-shares-one-batch-contract.md) | code | Every draw adapter shares one batch and ownership contract | accepted |
 | [0099](code/0099-idn-names-the-build-in-its-fourth-field-after-a-release-of-notice.md) | code | `*IDN?` names the build in its fourth field, after a release of notice | proposed |
 | [0101](hardware/0101-self-calibration-results-are-one-selected-set.md) | hardware | The self-calibration's results are one set, selected by a record that is written last | proposed |
+| [0102](system/0102-hislip-on-the-scope-is-a-switch-of-its-own-off-by-default.md) | system | HiSLIP on the scope is a switch of its own under Remote services, off by default | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents
