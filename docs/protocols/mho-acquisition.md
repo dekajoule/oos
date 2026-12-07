@@ -226,7 +226,17 @@ their own samples (16 to 48 samples at 4 GSa/s) apart, differently at each start
 The FPGA puts the phases together in step behind the place where the ramp comes in; the shifts come before it, from
 the ADCs' cores up to the FPGA's lanes. **Assumed:** 0x101c (bit slip, above) is the knob that moves a lane by one of
 its samples. `tools/mho-test.py --slip` writes slip words through `/oos/mho-poke` with pattern 9 on and reads the
-shifts after each; not yet verified on hardware.
+shifts after each.
+
+**Seen on the unit** (the same MHO98, mho-dev-80, `--slip`, two starts, fourteen settings each with two records):
+0x101c read back 0 after every write. The two records of a setting always showed the same lanes (once the phase a
+record starts on is taken into account), but every new setting showed others, the settings without a slip word too,
+and only one of the 28 had both ADCs in step. So the lanes do not settle at the start: they settle anew, at random,
+whenever a setting is applied, and 0x101c written this way does not move them. **Assumed:** the ADC sync pulse that
+OOS gives after every setting (0x1000 bit 1, section 11), which the stock system is not seen to give there, restarts
+the cores at a random phase. `tools/mho-test.py --lanes` applies six settings in each of the default, `no-adc-sync`
+and `sync-delay` and gives for each the lanes, how many phases of each ADC are out of step, and whether the lanes are
+those of the first setting.
 
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines

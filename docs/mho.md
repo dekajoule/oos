@@ -170,6 +170,9 @@ ramp it gives each of the sixteen phases' distance from a straight line in sampl
 each record the first 32 bytes and how many values each phase holds, and for pattern 9 each phase's shift against
 phase 0 in samples of its own; `samples.txt` holds every record. `--slip` (no cable either) keeps pattern 9 on and
 writes a list of slip words into 0x101c through `/oos/mho-poke`, two records each, and gives the shifts after each.
+`--lanes` (no cable) applies six settings with pattern 9 on in each of the default, `no-adc-sync` and `sync-delay`,
+and gives for each setting the lanes, how many phases of each ADC are out of step (0 + 0: in step) and whether the lanes
+stayed those of the first setting.
 
 ## Working on the MHO900
 
