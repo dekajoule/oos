@@ -139,6 +139,9 @@ mod tests {
     fn the_model_conditions() {
         let mut m = Model::default();
         m.ch[0].on = true;
+        // the default view (Dots Auto) is allowed; Dots On never is
+        assert!(allowed(&m));
+        m.dots = Dots::On;
         assert!(!allowed(&m));
         m.dots = Dots::Auto;
         assert!(allowed(&m));
