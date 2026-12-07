@@ -107,6 +107,17 @@ class Hashes(unittest.TestCase):
                     self.assertEqual(ok.returncode, 0, ok.stderr)
                     self.assertEqual(ok.stdout.decode(), "a file: OK\nempty: OK\na file: OK\n")
 
+    def test_a_last_line_without_a_newline_counts(self):
+        path = self.bin_dir(fakes=["sha256sum"])
+        want, empty = hashlib.sha256(DATA).hexdigest(), hashlib.sha256(b"").hexdigest()
+        sums = self.sh(path, "oos_sums sha256", b"a file\nempty")
+        self.assertEqual(sums.stdout.decode(), f"{want}  a file\n{empty}  empty\n")
+        ok = self.sh(path, "oos_check sha256", f"{want}  a file".encode())
+        self.assertEqual((ok.returncode, ok.stdout), (0, b"a file: OK\n"), ok.stderr)
+        bad = self.sh(path, "oos_check sha256", f"{want}  a file\n{want}  empty".encode())
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(bad.stdout, b"a file: OK\nempty: FAILED\n")
+
     def test_check_fails_on_a_wrong_or_missing_file_and_on_no_line(self):
         path = self.bin_dir(fakes=["sha256sum"])
         empty = hashlib.sha256(b"").hexdigest()

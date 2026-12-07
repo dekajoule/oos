@@ -70,7 +70,7 @@ oos_hash() {
 
 oos_sums() {
 	oos_hash_tool "$1" || return 1
-	while IFS= read -r oos_sf; do
+	while IFS= read -r oos_sf || [ -n "$oos_sf" ]; do  # a last line without a newline counts
 		oos_sd=$(oos_hash "$1" "$oos_sf") || return 1
 		printf '%s  %s\n' "$oos_sd" "$oos_sf"
 	done
@@ -79,7 +79,7 @@ oos_sums() {
 oos_check() {
 	oos_hash_tool "$1" || return 1
 	oos_cn=0 oos_cbad=0
-	while read -r oos_cw oos_cf; do
+	while read -r oos_cw oos_cf || [ -n "$oos_cw" ]; do
 		[ -n "$oos_cw" ] || continue
 		oos_cf=${oos_cf#\*}
 		oos_cn=$((oos_cn + 1))
