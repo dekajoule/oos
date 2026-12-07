@@ -8,11 +8,11 @@
 | Web remote | 8080 | live screen, keys, knobs, touch in the browser; saves screenshots and CSV to your computer |
 | SCPI over TCP | 5555 | [[SCPI and VXI-11]]: the DHO800/DHO900 subset and OOS extensions; RAW reads retained native CH memory, and references retain their own native timing |
 | VXI-11 | 111, 9009 | on the scope, where port 111 is free: VISA `TCPIP::<ip>::INSTR` |
-| HiSLIP | 4880 | on a computer only: the same SCPI interpreter, `TCPIP::<ip>::hislip0::INSTR` |
+| HiSLIP | 4880 | the same SCPI interpreter, `TCPIP::<ip>::hislip0::INSTR`; on the scope off by default (**System > Network > Remote services > HiSLIP**, not yet tried on a scope), on a computer always on |
 | LXI identification | 8080 | `/lxi/identification` |
 | MCP | 8080 | `POST /mcp`: tools `scpi` and `screenshot` for AI assistants |
 | SSH | 22 | root shell with the scope's own password or a trusted key, off by default ([below](#ssh)) |
-| mDNS, DNS-SD | 5353 (UDP) | the scope by name, `http://dho924s-123456.local:8080`, and its services for browsing ([below](#ethernet)): the web remote (`_http._tcp`, path `/`), LXI discovery (`_lxi._tcp`, path `/lxi/identification`), the SCPI socket and VXI-11; on a computer (`--serve`) HiSLIP instead of VXI-11 |
+| mDNS, DNS-SD | 5353 (UDP) | the scope by name, `http://dho924s-123456.local:8080`, and its services for browsing ([below](#ethernet)): the web remote (`_http._tcp`, path `/`), LXI discovery (`_lxi._tcp`, path `/lxi/identification`), the SCPI socket and VXI-11, and HiSLIP while its switch is on; on a computer (`--serve`) HiSLIP instead of VXI-11 |
 
 **A program for the desktop:** [oos-desktop](https://github.com/dekajoule/oos-desktop) shows and controls the scope
 from Windows, macOS or Linux: the live waveforms, Run/Stop, the settings, cursors, measurements, screenshots and
@@ -42,7 +42,8 @@ own screen does not slow down for it. Pause stops the pictures, and a tab in the
 **From 0.1.6** the web remote, SCPI and VXI-11 no longer slow the scope down: on a DHO924S its screen stays at 30 frames a second with two browsers open (0.1.5: 16 with one), and the browser gets about 13 new pictures a second over Ethernet instead of 4 to 5. A script that keeps an SCPI connection open costs no frames either.
 
 **From 0.1.7** **System > Network > Remote services** switches the web remote, SCPI and VXI-11 on or off, each on its
-own. **From 0.1.8** the live picture can be a JPEG made by the scope's video encoder (the button JPEG next
+own. **From 0.2.4** HiSLIP has a switch there too, off by default: switch it on for VISA programs that want a
+`hislip0` resource. **From 0.1.8** the live picture can be a JPEG made by the scope's video encoder (the button JPEG next
 to PNG): about 75 KB a picture against 115 KB, at under a third of the processor time of a PNG; text is a little less
 sharp, and screenshots stay PNG.
 
@@ -64,7 +65,7 @@ page asks again by itself, a script of your own should too.
 
 Tap the network box at the top right: it shows the addresses of Ethernet and WLAN and the address of the web remote. The box itself shows only its name and a green dot (or a dash without a link) by default, so a picture of the screen does not pass the address on; **System > Network > Show address** shows the address in the box.
 
-**From 0.1.12 the scope has a name:** `http://dho924s-123456.local:8080` (model and serial number) reaches it on any computer that speaks mDNS (macOS, Linux with Avahi, Windows 10 and later), also when it only has a link-local address on a cable straight to the computer. Computers that browse find the web remote, SCPI and VXI-11 (DNS-SD). **System > Network > Remote services** switches mDNS off and changes the Name, which is also the host name the scope sends to DHCP, so a router lists it. When another device has the name already, the scope takes `<name>-2`.
+**From 0.1.12 the scope has a name:** `http://dho924s-123456.local:8080` (model and serial number) reaches it on any computer that speaks mDNS (macOS, Linux with Avahi, Windows 10 and later), also when it only has a link-local address on a cable straight to the computer. Computers that browse find the web remote, SCPI and VXI-11 (DNS-SD), and HiSLIP while it is on. **System > Network > Remote services** switches mDNS off and changes the Name, which is also the host name the scope sends to DHCP, so a router lists it. When another device has the name already, the scope takes `<name>-2`.
 
 The Name picker marks the chosen name, including the default when no custom name is set, even if the picker
 label is shortened. With mDNS on, the Name row adds `.local` and shows the announced name after a conflict

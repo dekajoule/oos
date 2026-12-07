@@ -1,9 +1,9 @@
 // Copyright (C) 2026 OOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! IPv6 for the services (fork, docs/network.md 8): with `net.ipv6 = on` the web remote, SCPI and VXI-11 listen on
-//! `[::]` (both families: rcS sets `bindv6only = 0`, IPv4 peers arrive as `::ffff:a.b.c.d`, which `netacl` maps back)
-//! and mDNS publishes the IPv6 addresses. Off (the default of other images): IPv4 only, as upstream, and no IPv6 on any
+//! IPv6 for the services (fork, docs/network.md 8): with `net.ipv6 = on` the web remote, SCPI, VXI-11 and HiSLIP
+//! listen on `[::]` (both families: rcS sets `bindv6only = 0`, IPv4 peers arrive as `::ffff:a.b.c.d`, which `netacl`
+//! maps back) and mDNS publishes the IPv6 addresses. Off (the default of other images): IPv4 only, as upstream, and no IPv6 on any
 //! interface but lo (`oos-net6 off`). The addresses themselves are the kernel's SLAAC addresses (`oos-net6`);
 //! `onlink6` in `net.allow` admits the prefixes on the link, which `oos-firewall watch` keeps in `PREFIX_FILE`.
 

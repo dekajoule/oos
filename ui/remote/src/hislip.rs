@@ -1,7 +1,8 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! HiSLIP (IVI-6.1) on TCP 4880, for a computer. The scope keeps VXI-11, where port 111 is free.
+//! HiSLIP (IVI-6.1) on TCP 4880, on a computer always, on the scope with its switch (`remote.hislip`, off by default,
+//! ADR 0102); the scope keeps VXI-11, where port 111 is free.
 //!
 //! A connection is accepted (from the addresses of `net.allow`, `netacl`) and the data payload is handed to the same
 //! SCPI interpreter as the raw socket.
@@ -339,7 +340,7 @@ impl<P> Conn<P> {
     }
 }
 
-/// The listener. `closed` is the scope, which does not accept HiSLIP.
+/// The listener. `closed` until `set_open`: the scope opens it only with `remote.hislip` (ADR 0102).
 pub struct Server<P> {
     l: Option<TcpListener>,
     conns: Vec<Conn<P>>,
@@ -353,26 +354,44 @@ pub struct Server<P> {
 
 impl<P: crate::Program> Server<P> {
     pub fn open(port: u16) -> Self {
-        let l = TcpListener::bind(("0.0.0.0", port)).ok();
-        if let Some(l) = &l {
-            let _ = l.set_nonblocking(true);
-            eprintln!("oos-ui: HiSLIP on port {}", l.local_addr().map(|a| a.port()).unwrap_or(port));
-        } else {
-            eprintln!("oos-ui: HiSLIP port {} not available", port);
-        }
-        Server {
-            l,
-            conns: Vec::new(),
-            live: Vec::new(),
-            next: 1,
-            acl: oos_system::netacl::Shared::default(),
-            acl_seen: 0,
-        }
+        let mut server = Self::closed();
+        server.set_open(Some(port));
+        server
     }
 
     pub fn closed() -> Self {
         let acl = oos_system::netacl::Shared::default();
         Server { l: None, conns: Vec::new(), live: Vec::new(), next: 1, acl, acl_seen: 0 }
+    }
+
+    /// System > Network > Remote services > HiSLIP: the port open (`Some`), or closed with its connections and their
+    /// sessions.
+    pub fn set_open(&mut self, port: Option<u16>) {
+        match port {
+            Some(p) if self.l.is_none() => {
+                if !self.listen_again(p) {
+                    eprintln!("oos-ui: HiSLIP port {} not available", p);
+                }
+            }
+            Some(_) => {}
+            None => {
+                if self.l.take().is_some() {
+                    eprintln!("oos-ui: HiSLIP off");
+                }
+                self.conns.clear();
+                self.live.clear();
+            }
+        }
+    }
+
+    /// A port that was still taken when it was opened (the oos-ui before this one, ending, #212): taken now if it is
+    /// free. True when that happened; nothing is said when it is still taken (it is tried again).
+    pub fn listen_again(&mut self, port: u16) -> bool {
+        if self.l.is_some() {
+            return false;
+        }
+        self.l = oos_system::net6::tcp_service(port, "HiSLIP");
+        self.l.is_some()
     }
 
     pub fn port(&self) -> Option<u16> {
@@ -676,6 +695,55 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         t.join().unwrap();
+    }
+
+    // Break it catches: the switch turned off while a session runs, and the session or the port stays (the scope
+    // would answer HiSLIP with `remote.hislip = off`), or a closed server that cannot be opened again
+    #[test]
+    fn switched_off_it_closes_the_port_and_its_sessions_and_opens_again() {
+        let mut h = Server::<crate::Line>::closed();
+        assert_eq!(h.port(), None);
+        for _ in 0..2 {
+            h.set_open(Some(0));
+            let port = h.port().expect("port");
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let mut c = connect(&mut h, addr);
+            c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            c.write_all(&encode(INITIALIZE, 0, 0x0100_4F53, b"hislip0")).unwrap();
+            let mut buf = Vec::new();
+            let t = std::thread::spawn(move || (read_one(&mut c, &mut buf).typ, c));
+            while !t.is_finished() {
+                h.poll(&mut exec_idn);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (typ, mut c) = t.join().unwrap();
+            assert_eq!((typ, h.live.len()), (INITIALIZE_RESPONSE, 1));
+            h.set_open(None);
+            assert_eq!((h.port(), h.conns.len(), h.live.len()), (None, 0, 0));
+            match c.read(&mut [0; 1]) {
+                Ok(0) => {}
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+                other => panic!("the session stayed: {other:?}"),
+            }
+            assert!(TcpStream::connect(addr).is_err(), "nothing listens on {port}");
+        }
+    }
+
+    // Break it catches: a port still held at the start (the oos-ui before, #212) leaves HiSLIP closed for good while
+    // its switch says on
+    #[test]
+    fn a_port_taken_at_the_start_is_taken_once_it_is_free() {
+        let held = oos_system::net6::tcp(0).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let mut h = Server::<crate::Line>::closed();
+        h.set_open(Some(port));
+        assert_eq!(h.port(), None, "the port is held");
+        assert!(!h.listen_again(port) && h.port().is_none());
+        drop(held);
+        assert!(h.listen_again(port));
+        assert_eq!(h.port(), Some(port));
+        assert!(!h.listen_again(port), "open already: nothing new");
+        h.set_open(None);
     }
 
     fn loopback() -> (Server<crate::Line>, std::net::SocketAddr) {

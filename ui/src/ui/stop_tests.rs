@@ -503,3 +503,70 @@ fn raw_fallback_and_no_trigger_run_retain_the_accepted_envelope_capture() {
     assert!(ui.stop.raw.is_none());
     assert!(shared.lock().unwrap().queue.is_empty());
 }
+
+/// The origin of STOP's read again in the probes below: the record the screen saw, one the queue left out (an obsolete
+/// view) before the screen saw it, or none (the batch gave its newest no number).
+#[derive(Clone, Copy)]
+enum Origin {
+    Seen,
+    LeftOut,
+    Absent,
+}
+
+/// Records while running (1, and 2 as `origin` says), STOP's read again of record 2 (its own number 3), record 4 after
+/// RUN, through the frame loop without the deposit workers (draw-pipeline plan, step 2a). Per delivery: the screen's
+/// share of `used`, the balance of what the test acquired against used, left out by the queue and still queued, and
+/// what the step's picture showed.
+fn stop_reread_probe(origin: Origin) -> Vec<(u64, bool, Option<crate::stages::Picture>)> {
+    use super::*;
+    let _out = crate::drawpipe::keep_out();
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let wave = (0..4096).map(|i| ((i as f32 - 2048.0) / 300.0).sin()).collect();
+    let f = crate::board::Frame { dt: 1e-9, pre: 2048, ch: [wave, vec![], vec![], vec![]], ..Default::default() };
+    let mut acquired = 0;
+    let mut out = Vec::new();
+    for run in [true, false, true] {
+        ui.m.run = if run { RunState::Run } else { RunState::Stop };
+        ui.step(0.02);
+        let mut hw = crate::board::lock(&shared);
+        let stamp = ui.m.hw_stamp;
+        let frame = |seq, stamp| crate::board::Frame { seq, stamp, ..f.clone() };
+        if !run {
+            let known = !matches!(origin, Origin::Absent);
+            hw.queue.push_back(crate::board::Frame { reread: true, origin: known.then_some(2), ..frame(3, stamp) });
+            hw.final_ack = hw.final_req;
+        } else if acquired == 0 {
+            hw.queue.push_back(frame(1, stamp));
+            match origin {
+                Origin::Seen => hw.queue.push_back(frame(2, stamp)),
+                // of settings the screen has left: counted an obsolete view when the screen takes from the queue
+                Origin::LeftOut => hw.queue.push_back(frame(2, stamp.wrapping_sub(1))),
+                Origin::Absent => {}
+            }
+        } else {
+            hw.queue.push_back(frame(4, stamp));
+        }
+        acquired += hw.queued();
+        drop(hw);
+        ui.step(0.02);
+        assert!(run || ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.reread));
+        let hw = crate::board::lock(&shared);
+        let balanced = acquired == ui.counts.used + hw.dropped + hw.queued();
+        out.push((ui.counts.used, balanced, ui.counts.picture));
+    }
+    out
+}
+
+// Break it catches: STOP's read again counted used, of a record the screen saw, of one the queue left out before the
+// screen saw it (used and left out both), or without the number of its record; a step that shows only the read again
+// classed as a new picture (`:SYSTem:PIPeline:PICTures?`).
+#[test]
+fn a_stop_read_again_earns_no_use_whatever_its_origin() {
+    use crate::stages::Picture::{New, NoBatch};
+    for (origin, used) in [(Origin::Seen, [2, 2, 3]), (Origin::LeftOut, [1, 1, 2]), (Origin::Absent, [1, 1, 2])] {
+        let got = stop_reread_probe(origin);
+        let want: Vec<_> = used.iter().zip([New, NoBatch, New]).map(|(&u, p)| (u, true, Some(p))).collect();
+        assert_eq!(got, want, "origin {}", ["seen", "left out", "absent"][origin as usize]);
+    }
+}

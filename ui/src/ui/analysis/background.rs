@@ -121,9 +121,11 @@ impl Ui {
         self.azr.bg.live = false;
     }
 
-    /// The averaging starts again, and a result still out is no longer this spectrum.
+    /// The averaging starts again, and a result still out is no longer this spectrum. Nor is the distortion of the last
+    /// one: until the next result the list shows dashes, not values of other settings or another source.
     pub(in crate::ui) fn spec_restart(&mut self) {
         self.azr.spec_avg = None;
+        self.azr.dist = None;
         self.spec_none();
     }
 

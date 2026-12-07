@@ -697,6 +697,27 @@ fn the_admitted_newest_of_a_fed_batch_is_marked_and_its_number_kept() {
     assert_eq!(l.batch.fresh.as_ref().and_then(|f| f.5), g.queue.back().map(|f| f.seq));
 }
 
+// Break it catches (draw-pipeline plan, step 2a): the workers' range leaving out the newest record they admitted, or
+// taking it when they did not; its queued copy counted a second time, in flight in the queue or as left out there.
+#[test]
+fn the_workers_take_the_newest_record_they_admit_and_count_it_once() {
+    let mut unclaimed = Vec::new();
+    for admit in [true, false] {
+        let (mut l, _) = fixture();
+        let c = own_counters(&mut l);
+        let w: &'static Admit =
+            Box::leak(Box::new(Admit { c, admit, gen: 1.into(), asked: Default::default(), fed: Default::default() }));
+        let _workers = crate::board::pipe::stand_in(w);
+        l.pass();
+        let [acquired, used, dropped, in_flight, _] = counts(c, &l);
+        let count = l.batch.fresh.as_ref().map_or(0, |f| f.2 as u64);
+        assert_eq!((acquired, used, in_flight), (count, 0, u64::from(!admit)), "admit {}", admit);
+        assert_eq!(acquired, used + dropped + in_flight, "admit {}", admit);
+        unclaimed.push(c.by_cause().0[crate::board::pipe::Cause::Unclaimed as usize]);
+    }
+    assert_eq!(unclaimed[0], unclaimed[1] + 1, "the admitted newest in the workers' range");
+}
+
 // Break it catches (draw-pipeline plan, step 2a): STOP's read again of the newest record losing the number its batch
 // gave it, taking that number as its own (raw data and caches go by the read's own), or inventing one where the batch
 // gave none.

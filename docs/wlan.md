@@ -124,7 +124,7 @@ oos-ui passes only hexadecimal forms to wpa_supplicant (SSID bytes, the key), so
 or the file. Names from a scan are untrusted: they are cut, and control characters are replaced on the screen.
 
 **Everything open on Ethernet is open on the WLAN too:** SSH (when on: password or key), SCPI, VXI-11, HiSLIP
-on a computer, the web remote, the LAN announcement, MCP and the update page. SSH keys do not add authentication to
+(when on), the web remote, the LAN announcement, MCP and the update page. SSH keys do not add authentication to
 the other interfaces. Join only networks in which you trust every device. See [SSH provisioning](ssh.md).
 
 ## 6. Test
