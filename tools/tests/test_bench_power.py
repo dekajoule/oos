@@ -48,7 +48,8 @@ esac
 # - the boot id: `old` until 2 s after a restart (nothing answers in between), then `new`; NEWID=never keeps `old`,
 #   NEWID=now answers `new` at once
 # - the probe: uptime and watchers (one watcher at the first look, none after; WATCH=never: none ever, 70 s up); the
-#   verdict: VERDICT=good or bad, VERDICT=empty says nothing, VERDICT=down does not answer (255)
+#   verdict: VERDICT=good or bad, VERDICT=said the one line of oos-update in $SAID, VERDICT=empty says nothing,
+#   VERDICT=down does not answer (255)
 # - the ready probe of --until-up (the start-up list's last state, whether oos-ui runs): at the first look the list
 #   still runs and oos-ui does not; then READY=end (default), abort, or never (still running); the start-up line
 SSH = r'''#!/bin/sh
@@ -110,6 +111,9 @@ case $cmd in
 		echo "oos-update: selection restored after a checked flush; one write failed and was retried"
 		echo "start-up: 9.97 end"; exit 0
 	fi
+	if [ "${VERDICT:-good}" = said ]; then
+		echo "oos-update: $SAID"; echo "start-up: 9.97 end"; exit 0
+	fi
 	if [ "${VERDICT:-good}" = rolledback ]; then
 		echo "oos-update: trial of build B not confirmed: build A restored, rolled back"; echo "start-up: 9.97 end"; exit 0
 	fi
@@ -142,6 +146,11 @@ PANEL = (ROOT / "hal" / "src" / "dho" / "panel.rs").read_text()
 RESTART = bytes(int(x, 16) for x in re.search(r"pub const RESTART: \[u8; 5\] = \[([^\]]+)\]", PANEL).group(1)
                 .replace(" ", "").split(","))
 TOOL = (ROOT / "tools" / "bench-power.sh").read_text()
+
+
+def judge_function():
+    # `judge` of the tool: the lines from `judge() {` to the `}` at the start of a line
+    return re.search(r"^judge\(\) \{\n.*?^\}$", TOOL, re.M | re.S).group(0)
 
 
 def restart_script():
@@ -400,6 +409,78 @@ class BenchPower(unittest.TestCase):
             rc, out, _ = self.run_tool("cycle", wait, power="mcu", VERDICT="benign")
             self.assertEqual(rc, 0, f"{wait}: {out}")
             self.assertIn("selection restored", out)
+
+    # What oos-update writes in a start that is not good, as it reaches the verdict (a line of the kernel log, or the
+    # notice file), each with the words of its source it stands on: a reworded message fails the test of its source,
+    # and a pattern of `judge` that does not match it fails the other.
+    BAD = (
+        ("Update B failed its first start (oos-ui did not run stable within 180 s). Build A restored: power-cycle the"
+         " scope.", "failed its first start ("),
+        ("Update failed its first start (a), rollback FAILED: b", "), rollback FAILED: "),
+        ("Update on trial did not confirm, rollback FAILED: b", "did not confirm, rollback FAILED: "),
+        ("Update rolled back from A to B: it started a second time without having been confirmed. Power-cycle the"
+         " scope to start the restored build.", "rolled back from {} to {}: {}"),
+        ("start not clean (a); OOS not armed again, the next power-on boots stock", "start not clean ({}); OOS not"),
+        ("oos-ui stopped by hand (/tmp/oos-ui.off): start not judged, trial left open (oos-update confirm)",
+         "oos-ui stopped by hand (/tmp/oos-ui.off)"),
+        ("update reconciliation failed: reading pending recovery: a", "update reconciliation failed: {}"),
+        ("Update started by kexec, but /oos is not there: not installed. The next power-on starts the previous build",
+         "but /oos is not there: not installed. The next power-on starts the previous build"),
+        ("Update started by kexec, but its package did not arrive: not installed",
+         "but its package did not arrive: not installed"),
+        ("Update B did not finish when started by kexec (its kernel or start-up hung, or the power went off): not"
+         " installed", "did not finish when started by kexec (its kernel or start-up hung, or the power went off): not"
+         " installed"),
+        ("Update B ran when started by kexec, but its install failed: a; the previous build was written back, it"
+         " starts at the next power-on", "ran when started by kexec, but its install failed: {}; {}"),
+        ("Update B: the kexec start failed (a); nothing installed, restarting", "); nothing installed, restarting"),
+        ("Update B: the kexec start failed (a); nothing installed, this build keeps running",
+         "); nothing installed, this build keeps running"),
+        ("Update B: the FPGA link could not be stopped for the kexec start (a); nothing installed, restarting",
+         "could not be stopped for the kexec start ({}); nothing installed, restarting"),
+    )
+    # and what it writes in a start that is good
+    GOOD = (
+        ("build B on trial (start 1)", "on trial (start {})"),
+        ("build B confirmed (trial passed)", "confirmed (trial passed)"),
+        ("persist mode: OOS armed for the next power-on", "persist mode: OOS armed for the next power-on"),
+        ("kexec start: not judged, the next power-on is the trial start", "kexec start: not judged"),
+        ("build B started by kexec: kernel, card and /oos work; installing it", "started by kexec: kernel, card and"),
+        ("reconciled completed kexec install", "reconciled completed kexec install"),
+        ("selection restored after a checked flush; one write failed and was retried", None),
+    )
+
+    def judged(self, said):
+        # `judge` of the tool on its own, with the start-up line the scope ended with
+        out = subprocess.run(["sh", "-c", judge_function() + '\njudge "$1"', "sh", said + "\nstart-up: 9.97 end"],
+                             capture_output=True, text=True)
+        return out.returncode, out.stdout + out.stderr
+
+    def test_every_failure_line_of_oos_update_makes_a_start_bad(self):
+        for said, _ in self.BAD:
+            rc, out = self.judged("oos-update: " + said)
+            self.assertEqual(rc, 3, f"{said!r} is no good start: {out}")
+            self.assertIn("the start was not good", out, said)
+        for said, _ in self.GOOD:
+            rc, out = self.judged("oos-update: " + said)
+            self.assertEqual((rc, out.strip()), (0, "oos-update: " + said + "\n  start-up: 9.97 end"), said)
+
+    def test_the_lines_the_judge_knows_are_the_ones_oos_update_writes(self):
+        # oos-update and the update library are the source of every line above
+        src = "".join(p.read_text() for p in [ROOT / "fpgad" / "src" / "bin" / "oos-update.rs",
+                                                *sorted((ROOT / "hal" / "src" / "update").rglob("*.rs"))])
+        for said, words in (*self.BAD, *self.GOOD):
+            if words:
+                self.assertIn(words, src, f"{said!r}: oos-update does not say this any more; change the line here and"
+                                          " the phrases of `judge` in tools/bench-power.sh with it")
+
+    def test_a_failed_reconciliation_is_no_good_start(self):
+        # the whole wait: with either, the tool ends with exit 3 and shows the line
+        said = "update reconciliation failed: reading pending recovery: a"
+        for wait in ("--until-up", "--until-started"):
+            rc, out, _ = self.run_tool("cycle", wait, power="mcu", VERDICT="said", SAID=said)
+            self.assertEqual(rc, 3, f"{wait}: {out}")
+            self.assertIn(said, out)
 
     def test_a_restart_not_known_to_be_sent(self):
         # the session ended after `closed` and before `sent`: the tool does not know whether the frame went. Without a

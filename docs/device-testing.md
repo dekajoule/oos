@@ -69,7 +69,8 @@ again ([board.md](protocols/board.md) 8.3: a real power cut, verified on the uni
 it; it needs a scope that answers, of the board family `dho`. `--until-started` (with `on` or `cycle`) waits until the
 scope has started and its start-up watcher has ended, prints when it went down, came up and was done and what
 `oos-update` and the start-up said, and judges the start: exit 3 for a trial that failed or was rolled back, a start
-that was not clean or a start-up that aborted, so a run on the restored older build is not taken for the new one;
+that was not clean, a start-up that aborted or an update started by kexec that was not installed, so a run on the
+restored older build is not taken for the new one;
 `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle --until-started` took 38 s, down
 at once, up after 8 s, done after 29 s; a trial start made with the same restart by hand (the dialog through the web
 page) was confirmed. The watcher confirms a start once oos-ui has run stably for 20 s (`UI_STABLE_S`), so the traces are

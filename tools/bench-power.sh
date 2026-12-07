@@ -18,8 +18,9 @@
 #                                               judged it (down, up with a new boot id, done: about 30 s after the
 #                                               power-on), print what oos-update and the start-up said, and judge
 #                                               it: exit 0 for a good start; 3 for one that was not good (a trial
-#                                               rolled back, a start not clean, the start-up aborted) or that could
-#                                               not be judged (no answer, no start-up line); 1 when S seconds
+#                                               rolled back, a start not clean, the start-up aborted, an update
+#                                               started by kexec that was not installed) or that could not be
+#                                               judged (no answer, no start-up line); 1 when S seconds
 #                                               (default 240) run out, naming the stage, also a watcher never seen
 #   ... on | cycle --until-up [--timeout S]     the same, but end once the scope can be used (ready: the start-up
 #                                               list says end and oos-ui runs; on the unit 20 s for a cycle
@@ -316,11 +317,15 @@ judge() {
 		echo "bench-power.sh: the start could not be judged (no answer, or no start-up line)" >&2
 		exit 3
 	fi
-	# the failure lines of oos-update (fpgad/src/bin/oos-update.rs, hal/src/update/mod.rs), by their phrases: "failed its
-	# first start", "rollback FAILED", "rolled back from A to B", "start not clean", "oos-ui stopped by hand", and a
-	# start-up that ends in abort. A bare "restored" or "failed" is no failure: a healthy start may log it some day
-	if printf '%s\n' "$1" |
-		grep -qiE 'failed its first start|rollback failed|rolled back|start not clean|stopped by hand|^start-up:.*abort'; then
+	# the failure lines of oos-update (fpgad/src/bin/oos-update.rs, hal/src/update/), by their phrases: "failed its first
+	# start", "rollback FAILED", "rolled back from A to B", "start not clean", "oos-ui stopped by hand", "update
+	# reconciliation failed", "not installed" (a start by kexec without /oos or package, or one that did not finish),
+	# "nothing installed" (a kexec start that was refused), "its install failed" (a start by kexec whose install
+	# failed), and a start-up that ends in abort. A bare "restored" or "failed" is no failure: a healthy start may log
+	# it some day (tools/tests/test_bench_power.py has the lines)
+	failures='failed its first start|rollback failed|rolled back|start not clean|stopped by hand'
+	failures="$failures|reconciliation failed|not installed|nothing installed|install failed|^start-up:.*abort"
+	if printf '%s\n' "$1" | grep -qiE "$failures"; then
 		echo "bench-power.sh: the start was not good" >&2
 		exit 3
 	fi
