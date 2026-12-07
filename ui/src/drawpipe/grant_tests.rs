@@ -229,6 +229,40 @@ fn a_new_views_first_grant_scales_the_last_views_cost() {
     assert_eq!(admit(4000), Some(10));
 }
 
+// Break it catches: a view whose picture or zoom draws at another cost taken as comparable to the last one measured,
+// its first grant scaled from a cost that does not fit: the picture resized, or with the zoom on its channels, its time
+// base or its size changed while the main view stays the same.
+#[test]
+fn a_view_with_another_picture_or_zoom_is_not_comparable() {
+    let (pipe, _) = pipe();
+    let admit = |bytes| Workers::admit(&pipe, Ask { bytes, ..ask(1000, 3, false) }).map(|(n, _)| n);
+    let kind = || lock(&pipe.view).view.as_deref().map(Kind::of);
+    let m = Model::default();
+    let z = Model { tscale: m.tscale.saturating_sub(1), ..m.clone() };
+    pipe.set_view_zoom(Some(&m), 970, 448, Some((&z, 970, 200)));
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, kind(), 4000), 1, crate::pacing::period_ns() / 10);
+    // the same picture and zoom under a new mapping (another delay): comparable, scaled by the bytes
+    let moved = Model { delay: 1e-6, ..m.clone() };
+    pipe.set_view_zoom(Some(&moved), 970, 448, Some((&z, 970, 200)));
+    assert_ne!(lock(&pipe.view).gen, gen);
+    assert_eq!(admit(2000), Some(20));
+    let mut z_ch = z.clone();
+    z_ch.ch[1].on = true;
+    let z_wide = Model { tscale: z.tscale + 1, ..z.clone() };
+    let others: [(usize, usize, &Model, usize, usize); 5] = [
+        (800, 448, &z, 970, 200),
+        (970, 300, &z, 970, 200),
+        (970, 448, &z_ch, 970, 200),
+        (970, 448, &z_wide, 970, 200),
+        (970, 448, &z, 970, 120),
+    ];
+    for (w, h, zm, zw, zh) in others {
+        pipe.set_view_zoom(Some(&moved), w, h, Some((zm, zw, zh)));
+        assert_eq!(admit(4000), Some(5), "{:?}", kind());
+    }
+}
+
 // Break it catches: a ledger whose admissions do not reach the board's view of them (`board::pipe::Reservation`):
 // one read and not fed, given back unused, counted as a cancellation.
 #[test]
@@ -389,6 +423,44 @@ fn the_stage_deadlines_work_back_from_the_target_and_the_first_late_stage_names_
     assert_eq!(in_time.published(13), Some((2, Stage::Merge)), "nothing before it late: the merge");
 }
 
+// Break it catches: a batch split across drawers, which reaches more than one merge before the barrier, counted late,
+// with its slip and first stage, at each merge; a later merge counting it late after an on-time first publication; or
+// its first stage late renamed by a later merge.
+#[test]
+fn a_batch_is_accounted_at_its_first_publication_only() {
+    let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+    let at = Snapshot { step: 10, next_ns: 101 * MS, period_ns: 30 * MS };
+    let ledger = Ledger::new();
+    // late: published in step 12 and again in 13, counted once with the first slip, under the first stage late
+    let late = Record::new((1, 10, 0), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    steps.set_now(103 * MS);
+    late.done(Stage::Draw);
+    ledger.presented(Some(&late), 12);
+    steps.set_now(104 * MS);
+    late.done(Stage::Source);
+    ledger.presented(Some(&late), 13);
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 1), [0, 0, 1, 0, 0]));
+    assert_eq!((late.first_late(), late.published(14)), (Some(Stage::Draw), None), "the first publication's stage");
+    // on time: published in its step, then again after it, never counted late
+    let on_time = Record::new((2, 10, 0), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    ledger.presented(Some(&on_time), 11);
+    ledger.presented(Some(&on_time), 12);
+    assert_eq!((ledger.lateness(), on_time.first_late()), ((1, 1), None));
+}
+
+// Break it catches: the first batch of a run (its first record number 0) or a settings stamp of 0 reported as 1, a
+// zero identity taken for one not delivered yet, or a later delivery overwriting the first.
+#[test]
+fn a_record_keeps_a_zero_identity() {
+    let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+    let r = Record::new((1, 10, 0), Some(11), [0; 5], steps);
+    assert_eq!(r.identity(), None, "not delivered yet");
+    r.delivered(0, 0);
+    assert_eq!(r.identity(), Some((0, 0)));
+    r.delivered(5, 6);
+    assert_eq!(r.identity(), Some((0, 0)), "delivered once");
+}
+
 // Break it catches (draw-pipeline plan, step 3b, `late_batch_keeps_target`, the part before the barrier): a batch whose
 // drawing is withheld across steps losing its identity or its target, its successor admitted as if it were drawn, its
 // late publication not named after the stage that was late, or published or counted twice.
@@ -411,7 +483,7 @@ fn late_batch_keeps_target() {
     c.acquire(10);
     steps.set_now(100_400_000);
     let fed = pipe.feed_reserved(Box::new(Raw(10)), (1, 0, 10, 7, 41), None, decode, None, r).expect("funded");
-    assert_eq!((rec.identity(), rec.completed(Stage::Draw)), ((41, 7), None));
+    assert_eq!((rec.identity(), rec.completed(Stage::Draw)), (Some((41, 7)), None));
     // two steps pass with its drawing withheld: the successor is admitted less what is still to draw, the record stays
     steps.set_now(168 * MS);
     steps.publish(Snapshot { step: 12, next_ns: 201 * MS, period_ns: 33_333_333 });

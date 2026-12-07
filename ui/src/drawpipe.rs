@@ -254,20 +254,32 @@ struct Cost {
 }
 
 /// What a record's drawing cost depends on besides its bytes (draw-pipeline plan, step 3b: a new view's first grant):
-/// the channels drawn, lines or dots, the acquisition mode, and whether the zoom draws it a second time. Two views of
-/// one kind draw a record at a cost in proportion to its bytes (assumed; the measured cost takes over after a batch).
+/// the channels drawn, lines or dots, the acquisition mode, the picture's size, and with the zoom on the second
+/// drawing into the zoom picture (`ZoomKind`). Two views of one kind draw a record at a cost in proportion to its bytes
+/// (assumed; the measured cost takes over after a batch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Kind {
     channels: [bool; NCH],
     dots: bool,
     acq: AcqMode,
-    zoom: bool,
+    size: (usize, usize),
+    zoom: Option<ZoomKind>,
+}
+
+/// What the zoom picture adds to a record's cost: its channels, its time base (the part of the record it draws) and
+/// its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ZoomKind {
+    channels: [bool; NCH],
+    tscale: usize,
+    size: (usize, usize),
 }
 
 impl Kind {
     fn of(v: &View) -> Kind {
-        let m = &v.m;
-        Kind { channels: std::array::from_fn(|c| m.ch[c].on), dots: m.dots.yt(), acq: m.acq, zoom: v.zoom.is_some() }
+        let (m, on) = (&v.m, |m: &Model| -> [bool; NCH] { std::array::from_fn(|c| m.ch[c].on) });
+        let zoom = v.zoom.as_ref().map(|(z, w, h)| ZoomKind { channels: on(z), tscale: z.tscale, size: (*w, *h) });
+        Kind { channels: on(m), dots: m.dots.yt(), acq: m.acq, size: (v.w, v.h), zoom }
     }
 }
 
