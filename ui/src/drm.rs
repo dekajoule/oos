@@ -445,16 +445,22 @@ impl Display {
         Ok(())
     }
 
-    /// A free buffer charged for `filler`'s picture (`Scanout::charge`), once the ledger of the draw path is found
-    /// and the buffers of reaped helpers are back; None: every buffer is in use, the picture holds.
+    /// A free buffer charged for `filler`'s picture (`Scanout::charge`), once the ledger of the draw path is found,
+    /// the flip events already there are read and the buffers of reaped helpers are back; None: every buffer is in
+    /// use, the picture holds.
     fn charge(&mut self, filler: Filler) -> Option<usize> {
         if !self.scan.attached() {
             if let Some(l) = crate::scanout::ledger() {
                 self.scan.attach(l);
             }
         }
-        self.scan.reaped(HELPERS.reaped());
+        // the flips whose events have come retire their buffers first, without waiting: on the timer clock nothing
+        // else reads them before the GPU route's next charge, and a late event read only by `wait_flip` would leave
+        // the shown buffer and two queued ones charged for ever. Only an output with flip events asked for reads
+        // the file: the monitor's flips ask for none, and the events on its copy of the file are the panel's
+        while self.flips_out > 0 && self.read_events(0) {}
         let abandoned = self.scan.abandoned;
+        self.scan.reaped(HELPERS.reaped());
         let (i, held) = (self.scan.charge(filler), self.scan.held);
         if i.is_none() && held.is_power_of_two() {
             eprintln!("oos-ui: every scan-out buffer in use, the picture held ({} times)", held);
@@ -737,5 +743,71 @@ impl Display {
             let mut h = b.handle;
             let _ = ioc(&self.fd, DESTROY_DUMB, &mut h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// An output on `fd` with no DRM behind it: three buffers' uses, nothing mapped.
+    fn output(fd: File) -> Display {
+        Display {
+            fd,
+            width: 0,
+            height: 0,
+            crtc_id: 0,
+            conn_id: 0,
+            mode: ModeInfo::default(),
+            saved: None,
+            bufs: Vec::new(),
+            scan: Scanout::new(3),
+            flips_out: 0,
+            flips_late: 0,
+            use_flip: true,
+            vblank_asked: None,
+            vblank: None,
+            vblank_ok: true,
+            fit: None,
+            bars: 0,
+        }
+    }
+
+    /// A DRM_EVENT_FLIP_COMPLETE as the kernel writes it (`drm_event_vblank`, 32 bytes).
+    fn flip_event() -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[..4].copy_from_slice(&2u32.to_ne_bytes());
+        e[4..8].copy_from_slice(&32u32.to_ne_bytes());
+        e
+    }
+
+    // Break it catches (review of #932): on the timer clock nothing reads the panel's flip events between steps; a
+    // flip that completed after `wait_flip` gave up, and the one accepted after it, keep the shown buffer and two
+    // queued ones charged, so `free` finds none, the GPU route sends no frame, nothing flips and the screen holds for
+    // ever. Also: the monitor, on a copy of the same DRM file, reading (and losing) the panel's events.
+    #[test]
+    fn free_reads_the_flip_events_that_came() {
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let rx = File::from(std::os::fd::OwnedFd::from(rx));
+        let mut monitor = output(rx.try_clone().unwrap());
+        let mut panel = output(rx);
+        // the first picture by the mode set; a flip whose event was late, then the next one accepted
+        let first = panel.charge(Filler::Cpu).unwrap();
+        panel.scan.show(first);
+        for _ in 0..2 {
+            let i = panel.charge(Filler::Cpu).unwrap();
+            assert!(panel.scan.queue(i));
+            panel.flips_out += 1;
+        }
+        assert_eq!(panel.free(), None, "every buffer in use, no event yet: the picture holds");
+        // both flips complete; their events wait in the file
+        tx.write_all(&flip_event()).unwrap();
+        tx.write_all(&flip_event()).unwrap();
+        assert!(monitor.free().is_some());
+        assert_eq!(monitor.scan.held, 0);
+        let b = panel.free().expect("the events read before the charge free the buffers they retire");
+        assert_eq!((panel.flips_out, b), (0, first), "both events read by the panel, none by the monitor");
+        assert!(panel.scan.shown().is_some_and(|s| s != first));
     }
 }
