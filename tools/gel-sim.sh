@@ -96,7 +96,7 @@ UPD
 	grep -E "newer|kept, only" $S/oos-install.log || true
 	ls /mnt/tmp
 
-	echo "== after a start of OOS (one-shot), the file selects it again"; printf KRNL | dd of=$C bs=512 seek=$BOOT conv=notrunc 2>/dev/null
+	echo "== after a start of OOS (one-shot) the card starts stock again; the install file selects OOS again"; printf KRNL | dd of=$C bs=512 seek=$BOOT conv=notrunc 2>/dev/null
 	upd; echo "exit $?"; echo "boot magic: $(magic $BOOT)"
 
 	echo "== a card that is not stock"; dd if=/dev/zero of=$C bs=512 seek=$PARM count=4 conv=notrunc 2>/dev/null
