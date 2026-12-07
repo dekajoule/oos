@@ -8,10 +8,16 @@
 #[cfg(target_os = "linux")]
 use oos_hal::dho::afe;
 
-/// Parameters of xdma.ko without `xdma.params`: DMA completion by polling the write-back word, what OOS was verified
-/// with. The stock system loads it with interrupts.
+/// Parameters of xdma.ko without `xdma.params`: DMA completion by MSI, as the stock system loads it. `interrupt_mode=1`
+/// names MSI, so the driver's automatic choice never comes into play; a start by kexec and an endpoint without an MSI
+/// capability poll instead (`XDMA_POLL`, `xdma_params_for_start`, `xdma_params_for_endpoint`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const XDMA_DEFAULT: &str = "poll_mode=1";
+const XDMA_DEFAULT: &str = "poll_mode=0 interrupt_mode=1";
+
+/// DMA completion by polling the write-back word: a start by kexec, and an endpoint whose interrupts would be legacy
+/// INTx.
+#[cfg(any(target_os = "linux", test))]
+const XDMA_POLL: &str = "poll_mode=1";
 
 /// The xdma.ko parameters of `xdma.params` in the system settings (`oos-conf`; None or empty = `XDMA_DEFAULT`), with
 /// `c2h_timeout=1` unless they set it. Only `poll_mode=0|1`, `interrupt_mode=0..3` (0 auto, 1 MSI,
@@ -20,7 +26,7 @@ const XDMA_DEFAULT: &str = "poll_mode=1";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn xdma_params(v: Option<&str>) -> Result<String, String> {
     let v = v.map(str::trim).unwrap_or("");
-    let mut words: Vec<&str> = if v.is_empty() { vec![XDMA_DEFAULT] } else { v.split_whitespace().collect() };
+    let mut words: Vec<&str> = if v.is_empty() { XDMA_DEFAULT } else { v }.split_whitespace().collect();
     let mut seen = Vec::new();
     for w in &words {
         let (key, value) = w.split_once('=').unwrap_or((w, ""));
@@ -77,11 +83,89 @@ pub(super) fn xdma_params_for_start(v: Option<&str>, kexec: bool) -> String {
     if !kexec {
         return p;
     }
-    let keep = p.split_whitespace().filter(|w| !w.starts_with("poll_mode=") && !w.starts_with("interrupt_mode="));
-    let k = std::iter::once(XDMA_DEFAULT).chain(keep).collect::<Vec<_>>().join(" ");
+    let k = polling(&p);
     if k != p {
         eprintln!("oos-fpgad: started by kexec, MSI does not arrive here: loading xdma with {} instead of {}", k, p);
     }
+    k
+}
+
+/// `p` with polling completion: `poll_mode=1` and the timeouts of `p`, its `poll_mode` and `interrupt_mode` left out.
+#[cfg(any(target_os = "linux", test))]
+fn polling(p: &str) -> String {
+    let keep = p.split_whitespace().filter(|w| !w.starts_with("poll_mode=") && !w.starts_with("interrupt_mode="));
+    std::iter::once(XDMA_POLL).chain(keep).collect::<Vec<_>>().join(" ")
+}
+
+/// How xdma.ko completes a DMA transfer with these parameters on an endpoint with these capabilities: the choice of
+/// the driver's `enable_msi_msix` (interrupt mode 0 = MSI-X if the endpoint has it, else MSI if it has it; 1 = MSI;
+/// 3 = MSI-X; anything not available, and 2, = legacy INTx).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Completion {
+    Poll,
+    MsiX,
+    Msi,
+    Intx,
+}
+
+/// The completion xdma.ko chooses with parameters `p` on an endpoint with `caps` (`Completion`).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn completion(p: &str, caps: Caps) -> Completion {
+    let word = |k: &str| p.split_whitespace().find_map(|w| w.strip_prefix(k)).unwrap_or("0");
+    let mode = word("interrupt_mode=");
+    match (word("poll_mode="), mode) {
+        ("1", _) => Completion::Poll,
+        (_, "0" | "3") if caps.msix => Completion::MsiX,
+        (_, "0" | "1") if caps.msi => Completion::Msi,
+        _ => Completion::Intx,
+    }
+}
+
+/// The interrupt capabilities of a PCI endpoint, from its configuration space.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Caps {
+    pub msi: bool,
+    pub msix: bool,
+}
+
+/// The MSI (ID 0x05) and MSI-X (ID 0x11) capabilities in the capability list of a configuration space (status 0x06
+/// bit 4 = there is a list, its first entry at 0x34; each entry: ID, next pointer). A list that runs past `config`
+/// or loops ends the walk; a space shorter than the header has neither.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn caps(config: &[u8]) -> Caps {
+    let mut c = Caps::default();
+    if config.len() < 0x40 || config[0x06] & 0x10 == 0 {
+        return c;
+    }
+    let mut at = (config[0x34] & 0xfc) as usize;
+    for _ in 0..48 {
+        if at < 0x40 || at + 1 >= config.len() {
+            break;
+        }
+        match config[at] {
+            0x05 => c.msi = true,
+            0x11 => c.msix = true,
+            _ => {}
+        }
+        at = (config[at + 1] & 0xfc) as usize;
+    }
+    c
+}
+
+/// The xdma.ko parameters for the endpoint with configuration space `config` (None: it could not be read):
+/// `xdma_params_for_start`'s, except that interrupt completion the endpoint could only give as legacy INTx polls
+/// instead. INTx flooded one core and timed out C2H reads, and the warm restart after it panicked (fpga-boot.md);
+/// only `interrupt_mode=2` named in `xdma.params` still selects it. The override is said on stderr.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn xdma_params_for_endpoint(p: String, config: Option<&[u8]>) -> String {
+    let asked = p.split_whitespace().any(|w| w == "interrupt_mode=2");
+    if asked || completion(&p, config.map(caps).unwrap_or_default()) != Completion::Intx {
+        return p;
+    }
+    let k = polling(&p);
+    eprintln!("oos-fpgad: the FPGA endpoint has no MSI here: loading xdma with {} instead of {}", k, p);
     k
 }
 
@@ -121,7 +205,8 @@ pub(super) fn pcie_up() -> std::io::Result<oos_hal::dho::bus::Bar1> {
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
         let kexec = kexec_start(&oos_hal::update::kexec::running_cmdline());
-        let params = xdma_params_for_start(conf.as_deref(), kexec);
+        let config = std::fs::read("/sys/bus/pci/devices/0000:01:00.0/config").ok();
+        let params = xdma_params_for_endpoint(xdma_params_for_start(conf.as_deref(), kexec), config.as_deref());
         eprintln!("oos-fpgad: insmod xdma.ko {}", params);
         if !sh(&format!("insmod {}/updates/xdma.ko {}", m, params)) {
             return Err(std::io::Error::other("insmod xdma failed"));
