@@ -266,6 +266,8 @@ pub(crate) struct Batch {
     /// when it was handed to the workers, right after the acquisition thread counted it acquired: the start of its
     /// latency (`stages::Pictures`)
     fed: Instant,
+    /// the screen step its admission meant it for (`ledger::Reservation::steps`), None without one
+    target: Option<u64>,
     /// the first frame nobody has claimed; written under `lease`
     next: AtomicUsize,
     counters: &'static Counters,
@@ -398,6 +400,8 @@ struct Acc {
     off: (f64, f64),
     /// when the oldest batch of the frames was fed (`Batch::fed`)
     oldest: Option<Instant>,
+    /// the earliest target step of their batches (`Batch::target`)
+    target: Option<u64>,
     /// its charge to `Owner::Contribution` while it is a set drawn into (`take_set`) and not merged, folded or left
     /// out yet; None for maps kept for reuse
     charge: Option<Charge>,
@@ -407,7 +411,7 @@ impl Acc {
     fn new(gen: u64, ((w, h), (zw, zh)): Dims) -> Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
         let (used, folds, edges, off) = ([false; NCH], Vec::new(), [0; 4], (0.0, 0.0));
-        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, charge: None }
+        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, target: None, charge: None }
     }
     /// Its frames have left it (merged, folded into another set, left out): its charge goes back.
     fn release(&mut self) {
@@ -428,7 +432,7 @@ impl Acc {
         }
         self.folds.clear();
         (self.gen, self.frames, self.triggered, self.edges, self.off) = (gen, 0, 0, [0; 4], (0.0, 0.0));
-        self.oldest = None;
+        (self.oldest, self.target) = (None, None);
     }
     /// `o` added: its maps (the ones it uses), statistics and counts.
     fn add(&mut self, o: &Acc) {
@@ -445,7 +449,13 @@ impl Acc {
         }
         self.off = (self.off.0 + o.off.0, self.off.1.max(o.off.1));
         self.oldest = oldest(self.oldest, o.oldest);
+        self.target = earliest(self.target, o.target);
     }
+}
+
+/// The earlier of two target steps.
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.into_iter().chain(b).min()
 }
 
 /// The earlier of two feed times.
@@ -561,6 +571,8 @@ pub struct Pipe {
     live: Arc<AtomicUsize>,
     /// what a frame costs the workers (`admit`)
     cost: Arc<Mutex<Cost>>,
+    /// the frame loop's step clock (`pacing::steps`; a test's own): the admission's target step, the merge's step
+    steps: &'static crate::pacing::Steps,
     /// the read-out buffers back for the next read, in the ledger that charges them while they are fed and not back
     /// yet (`Owner::Samples`) and while they wait here (`Owner::Transport`), bounded by the board's pool
     /// (`declare_pool`)
@@ -569,7 +581,9 @@ pub struct Pipe {
 
 /// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
 /// pixels the merge added on the caller's thread (none when the maps were swapped in; else the blocks of the maps
-/// of the channels on that hold counts, `add_map`), and when the oldest batch of them was fed (`Batch::fed`).
+/// of the channels on that hold counts, `add_map`), when the oldest batch of them was fed (`Batch::fed`), and the
+/// earliest step their batches were meant for (`Batch::target`; one set reports its oldest target until the barrier
+/// commits each batch against its own, draw-pipeline plan, step 3b).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Merged {
     pub frames: u64,
@@ -577,6 +591,7 @@ pub struct Merged {
     pub folds: crate::framestats::Folds,
     pub px: u64,
     pub oldest: Option<Instant>,
+    pub target: Option<u64>,
 }
 
 impl Pipe {
@@ -615,6 +630,7 @@ impl Pipe {
             open: Default::default(),
             live: Default::default(),
             cost,
+            steps: crate::pacing::steps(),
             pool: Home::new(ledger),
         }
     }
@@ -669,23 +685,38 @@ impl Pipe {
         .map(|v| v.gen)
     }
 
-    /// The admission of a batch planned with `cap` frames, the board's legal minimum `floor`, before the board arms
-    /// it (`Workers::admit`): the ledger's ceiling (`ledger::ceiling`) for the workers, one screen step
-    /// (`pacing::period_ns`), what a frame cost them under the current mapping and the frames they have not claimed
-    /// yet, funded by a `Samples` charge among the board's `pool`. A batch armed `ahead` is funded before its read and
-    /// subtracts no unclaimed frames: the readers' places bound its backlog instead (`Workers::admit`: when its read
-    /// is funded, at most `pool - 2` other batches are with the readers, each at most one grant). None (the decision
-    /// published) when declined. Cost: two locks and a few loads, nothing per frame.
-    pub fn admit(&self, cap: u32, floor: u32, pool: usize, ahead: bool) -> Option<(u32, ledger::Reservation)> {
-        self.declare_pool(pool);
+    /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
+    /// ceiling (`ledger::ceiling`) for the workers, one screen step, what a frame cost them under the current mapping
+    /// and the frames they have not claimed yet, funded by a `Samples` charge among the board's pool. A batch armed
+    /// ahead is funded before its read and subtracts no unclaimed frames: the readers' places bound its backlog instead
+    /// (`Workers::admit`: when its read is funded, at most `pool - 2` other batches are with the readers, each at most
+    /// one grant). The reservation is frozen for the step its batch is meant for (`ledger::target`): the board's
+    /// source time for the records granted, then the workers draw what they have not claimed, what is reserved before
+    /// it and its own records, at the measured cost spread over them. The step clock is read once, for the step's
+    /// period and the target; without a whole snapshot (a write in the way), a measured cost or the board's source plan
+    /// there is no target, and the period is the one published last. None (the decision published) when declined.
+    /// Cost: two locks, the step clock's snapshot and a few loads, nothing per frame.
+    pub fn admit(&self, ask: crate::board::pipe::Ask) -> Option<(u32, ledger::Reservation)> {
+        self.declare_pool(ask.pool);
         let gen = lock(&self.view).gen;
         let cost = lock(&self.cost).per_frame(gen);
-        let unclaimed = if ahead { 0 } else { self.counters.unclaimed.load(Ordering::Acquire) };
+        let unclaimed = self.counters.unclaimed.load(Ordering::Acquire);
         let workers = self.workers.len();
-        let granted = ledger::ceiling(cap, floor, workers, crate::pacing::period_ns(), cost, unclaimed);
+        let (at, now) = (self.steps.read(), self.steps.now_ns());
+        let period = at.map_or_else(|| self.steps.period_ns(), |at| at.period_ns);
+        let backlog = if ask.ahead { 0 } else { unclaimed };
+        let granted = ledger::ceiling(ask.cap, ask.floor, workers, period, cost, backlog);
         let ledger = self.pool.ledger();
-        let r = granted.and_then(|n| if ahead { Some(ledger.pending(n)) } else { ledger.reserve(n) });
-        ledger.decide(cap, r.as_ref().map_or(0, ledger::Reservation::granted));
+        let before = unclaimed + ledger.reserved();
+        let r = granted.and_then(|n| if ask.ahead { Some(ledger.pending(n)) } else { ledger.reserve(n) });
+        ledger.decide(ask.cap, r.as_ref().map_or(0, ledger::Reservation::granted));
+        let r = r.map(|r| {
+            let n = r.granted();
+            let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
+            let pre = draw.zip(ask.source).map(|(d, s)| s.ns(n).saturating_add(d));
+            let target = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre));
+            r.aim(at.map_or(0, |at| at.step), target)
+        });
         r.map(|r| (r.granted(), r))
     }
 
@@ -776,6 +807,7 @@ impl Pipe {
         let frames = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
         let next = AtomicUsize::new(first.min(frames));
         let c = self.counters;
+        let target = reserved.as_ref().and_then(|r| r.steps().1);
         // charged to the readers before they can read it: the charge reserved before the arm, else one now
         let lease = match self.pool.lend_reserved(raw, reserved) {
             Ok(lease) => lease,
@@ -798,6 +830,7 @@ impl Pipe {
             seq0,
             newest,
             fed: Instant::now(),
+            target,
             next,
             counters: self.counters,
             live: self.live.clone(),
@@ -960,6 +993,11 @@ impl Pipe {
             got.frames += a.frames;
             got.triggered += a.triggered;
             got.oldest = oldest(got.oldest, a.oldest);
+            got.target = earliest(got.target, a.target);
+            // on the frame loop, the step clock's writer: its snapshot is whole here
+            if let Some(at) = self.steps.read() {
+                self.pool.ledger().presented(got.target, at.step);
+            }
             crate::framestats::add_folds(&mut got.folds, &a.folds);
             // the step counts them used
             Counters::leave(&self.counters.drawing, a.frames);
@@ -1040,6 +1078,7 @@ fn hand(mail: &Mutex<Mail>, id: usize, seen: &mut Option<u64>, a: Option<Acc>, c
 fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, f: &mut Frame, counters: &Counters) {
     let bytes = lease.get().bytes();
     a.oldest = oldest(a.oldest, Some(b.fed));
+    a.target = earliest(a.target, b.target);
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
         // without per-frame measurements a large frame is drawn from its read-out words where the board has a view of them
@@ -1346,8 +1385,8 @@ impl crate::board::pipe::Workers for Pipe {
     fn admits_newest(&self, f: &Frame) -> Option<u64> {
         Pipe::admits_newest(self, f)
     }
-    fn admit(&self, cap: u32, floor: u32, pool: usize, ahead: bool) -> Option<(u32, crate::board::pipe::Reservation)> {
-        Pipe::admit(self, cap, floor, pool, ahead).map(|(n, r)| (n, crate::board::pipe::Reservation::new(Box::new(r))))
+    fn admit(&self, ask: crate::board::pipe::Ask) -> Option<(u32, crate::board::pipe::Reservation)> {
+        Pipe::admit(self, ask).map(|(n, r)| (n, crate::board::pipe::Reservation::new(Box::new(r))))
     }
     fn blocked(&self) {
         self.pool.ledger().block();

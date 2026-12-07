@@ -258,7 +258,7 @@ arm or prearm. Keep that geometry for the subsequent read.
 
 For a measured worker route, the ceiling in records is `min(cap, floor(W * P / c) saturating_sub U)`.
 `W` is the drawer count fixed at pipe startup. Express the current screen period `P` and worker cost per record `c` in
-nanoseconds. The frame loop sets `pacing::PERIOD_US` (process-wide atomic `u32`) for timer or flip pacing.
+nanoseconds. The frame loop publishes `P` in its step clock (`pacing::Steps`, below) for timer or flip pacing.
 `U` is the live `unclaimed` count. Feed adds records and claimers subtract them. The `drawing` count includes maps
 already waiting for merge. At a view change, scale the previous cost by the ratio of record bytes only for the same
 channel set, drawing kind and acquisition mode. Without a comparable sample, try the smallest legal batch using
@@ -497,15 +497,59 @@ up to `QUEUE_MAX + 1` records of a batch on the queue route (`Shared::take`). Pr
 and `ui/src/ui/acquisition_tests.rs`; verified on the unit, 2026-12-07: no growth of `NotTaken` while the screen
 lags.
 
-Left for 3b-2: the batch record with identity, original target step and stage deadlines; sealing the delivered
-membership and the newest-only fallback after the bounded wait; first grants of a new view scaled from the last; the
-Retained, Contribution and Presentation charges in the admission; the step clock snapshot.
-Three decisions for the maintainer remain before implementing the barrier:
+The maintainer's decisions for 3b and 3c (2026-12-05): the queue route without workers does not survive step 3c; when
+STOP arrives with a complete same-mapping batch, the barrier commits it; a due batch waiting for output capacity counts
+under Late.
 
-- Does the queue route without workers survive step 3c?
-- When STOP arrives with a complete same-mapping batch, does the barrier commit or cancel it?
-- Should a due batch waiting for output capacity count under Late, or should an ADR 0088 amendment add a third
-  disjoint cause to its invariant that kept pictures equal late steps plus steps without a batch?
+**3b-2, landed: the step clock and the original target.** The frame loop publishes the step clock
+(`pacing::Steps`): the number of the step that began last, when the next one is to begin and the period (`TIMER`
+exactly on the timer), nanoseconds on one monotonic clock, as one snapshot without a lock (a sequence count the reader
+checks). The three are written together: a step that begins publishes its number with the period and its successor's
+start (`pacing::begin`); between steps a look at the clock publishes the period and the projected next start together
+(`pacing::look`), never a projection past the step the snapshot names. Every started step counts, one without a merge
+too. On the timer the next start is the last start plus `pacing::TIMER`; on the flip clock the pacer projects it from
+the vblank the next step is due at, its last vblank event and the panel's vblank period, or the next vblank while a
+due step is held for the flip; each vblank event and a fall back to the timer refresh it. The reader never waits: the
+acquisition thread runs at a real-time priority and can preempt the frame loop in the middle of a write, so a read
+that finds a write in the way four times gives up; the admission then keeps its grant, from the period published last
+(one field, whole by itself), and takes no target. The admission reads the snapshot once, for the period of its
+ceiling and for its target. The period replaces `pacing::PERIOD_US`.
+
+The board asks with `pipe::Ask`: the planned records, the legal minimum, the pool, armed ahead or not, and the plan of
+its source (`pipe::Source`, `plan::source`): how long one record lasts (`plan::record_ns`: all its points at its
+rate, a fixed depth included, the same duration as `fill_wait_ms` uses) and the fill after the first record (25 ms, none
+when a record lasts that long). A fresh arm takes the plan of the batch read last under the same settings
+(`Armed::read`); before one is read there is none. The workers apply it to the records they grant, not the ones
+planned (`Source::ns`): the first record, the others back to back up to the end of the fill; the arm, the read and a
+slower trigger are not planned yet. `Pipe::admit` freezes the target into the reservation (`ledger::target`): the
+source time, then the workers draw their unclaimed records, the records reserved before it (`Ledger::reserved`) and
+its own, at the view's measured cost over the drawer count; of steps S+1+k, starting at D+kP, the earliest whose start
+that work reaches. Without a whole snapshot, a measured cost or the board's source plan there is no target; the merge
+and the output are assumed to fit their step until the output is owned. The ceiling and the funding are 3b-1's: no arm
+changes. The batch carries the target to its drawers; a merged set reports its oldest target, and a merge in a later
+step counts as late with its slip (`Ledger::presented`, no remote query yet). Proof: host tests
+`ui/src/drawpipe/grant_tests.rs` (both timer examples, the target frozen across later steps and reads, the slip of a
+late merge, no target without a cost, a clock or a source plan, the grant kept with a write of the clock in the way,
+the source time of a sharply reduced grant, one period for ceiling and target), `ui/src/pacing.rs` (the projection
+from the due vblank, the next start published always the one of the step after the step published through due, held
+and fall-back steps, whole snapshots under a concurrent writer, a read that does not wait) and
+`ui/src/board/dho/hw/grant_tests.rs` (the source plan of a fixed depth, of a long and of a short record, the plan
+with each admission). Not verified on hardware: the projection on the panel's vblanks and the late counts on a unit.
+
+Left for 3b-2, in this order, one pull request each:
+
+1. The batch record: identity, original target step, stage deadlines worked back from the target, completion stamps
+   per stage, the first late stage (`late_batch_keeps_target`, the part without the barrier).
+2. Sealing the delivered membership; it replaces the post-read `avail - 1` NoBuffer debit in `hw/batch.rs`
+   (`whole_path_fits`: ten armed, one read).
+3. A new view's first grant scaled from the last comparable view, by record bytes (`whole_path_fits`: record bytes
+   across view changes).
+4. The Retained, Contribution and Presentation charges inside the admission (`whole_path_fits`: a withheld charge
+   arms nothing; each owner's live slots within the fixture).
+5. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
+   the output's service joins the target (`scanout_retires_after_flip`).
+6. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
+7. Progress under full pools (`full_pools_make_progress`).
 
 ## Open questions
 
