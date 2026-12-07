@@ -1101,6 +1101,7 @@ impl Device {
         let now = std::time::Instant::now();
         if !self.flip_clock() {
             pacing::set_period(None);
+            pacing::steps().project(self.next_start(now));
             return pacing::timer_due(now, self.last);
         }
         self.disp.read_events(0);
@@ -1117,10 +1118,20 @@ impl Device {
         // the screen fell to 23 pictures a second (unit 2026-11-25)
         let busy = self.disp.flip_pending();
         let due = self.pacer.due(now, self.last, busy);
+        pacing::steps().project(self.next_start(now));
         if self.pacer.fallbacks != fallbacks && self.pacer.fallbacks.is_power_of_two() {
             eprintln!("oos-ui: no vblank event for 50 ms: the frames on the timer ({} times)", self.pacer.fallbacks);
         }
         due
+    }
+
+    /// When the next step is to begin (`pacing::Steps`, the deposit workers' admission reads it): on the panel's
+    /// vblanks projected from the one it is due at, else `pacing::TIMER` after the last step began.
+    fn next_start(&self, now: std::time::Instant) -> std::time::Instant {
+        match self.flip_clock() {
+            true => self.pacer.next_start(now, self.last, pacing::vblank_of(self.disp.refresh_hz())),
+            false => self.last + pacing::TIMER,
+        }
     }
 
     /// The start-up file, every 250 ms while the screen is up.
@@ -1269,6 +1280,7 @@ impl Device {
         use std::time::Instant;
         let dt = self.last.elapsed().as_secs_f64().min(0.2);
         self.last = Instant::now();
+        pacing::steps().started(self.next_start(self.last));
         let t0 = Instant::now();
         // the stage clocks with their tails (`:SYSTem:PIPeline:STAGes?`, ADR 0088)
         let mut mark = stages::Mark::now();

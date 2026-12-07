@@ -37,13 +37,13 @@ impl pipe::Workers for Grants {
     fn accepting(&self) -> bool {
         true
     }
-    fn admit(&self, cap: u32, _: u32, _: usize, ahead: bool) -> Option<(u32, pipe::Reservation)> {
-        self.caps.lock().unwrap().push(cap);
-        let n = self.grant.load(Relaxed).min(cap);
+    fn admit(&self, ask: pipe::Ask) -> Option<(u32, pipe::Reservation)> {
+        self.caps.lock().unwrap().push(ask.cap);
+        let n = self.grant.load(Relaxed).min(ask.cap);
         if !self.fund.load(Relaxed) {
             return Some((n, Default::default()));
         }
-        let r = if ahead { Some(self.ledger.pending(n)) } else { self.ledger.reserve(n) };
+        let r = if ask.ahead { Some(self.ledger.pending(n)) } else { self.ledger.reserve(n) };
         r.map(|r| (n, pipe::Reservation::new(Box::new(r))))
     }
     fn blocked(&self) {
@@ -458,4 +458,16 @@ fn an_unfunded_pass_keeps_the_last_batch_for_the_stop_replay() {
     r.l.pass();
     let g = lock(&r.l.out);
     assert!(g.frame.reread && g.queue.iter().any(|f| f.reread), "STOP kept the compressed pairs");
+}
+
+// Break it catches (draw-pipeline plan, step 3b, original target): the board's planned source time without the fill
+// cut of `plan::FILL_MS`, a fill planned for frames as long as that cut (none follows them), or the first frame counted
+// as fill.
+#[test]
+fn the_planned_source_time_follows_the_fill() {
+    let at = |tdiv, frames| plan::source_ns(&oos_hal::dho::seq::Settings { tdiv, frames, ..Default::default() });
+    assert_eq!(at(1e-6, 1), 10_000, "1 us/div: frames of 10 us");
+    assert_eq!(at(1e-6, 100), 1_000_000, "back to back");
+    assert_eq!(at(1e-6, 5000), 25_010_000, "the fill cut 25 ms after the first frame");
+    assert_eq!(at(5e-3, 10), 50_000_000, "50 ms frames: no fill after the first");
 }

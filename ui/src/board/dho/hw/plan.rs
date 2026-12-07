@@ -139,7 +139,7 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
     let reserved = match admitting(&next, false) {
-        Some(x) => match admit(next.frames, x, true) {
+        Some(x) => match admit(&next, x, true) {
             Some((frames, r)) => {
                 next.frames = frames;
                 r
@@ -226,17 +226,31 @@ pub(super) fn admitting(b: &Settings, average: bool) -> Option<&'static dyn crat
     crate::board::pipe::workers().filter(|x| b.frames as usize > FRAME0_CHECK_MAX_FRAMES && !average && x.accepting())
 }
 
-/// One admission by `x` of a long batch planned with `cap` frames (uncapped), armed `ahead` or fresh
-/// (`Workers::admit`): the frames it arms (`admitted`) and the reservation it keeps through its read; None when they
-/// decline it, and it is not armed on their account (ADR 0088 decision 2).
+/// One admission by `x` of a long batch `b` (its planned frames uncapped), armed `ahead` or fresh (`Workers::admit`):
+/// the frames it arms (`admitted`) and the reservation it keeps through its read; None when they decline it, and it is
+/// not armed on their account (ADR 0088 decision 2).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn admit(
-    cap: u32,
+    b: &Settings,
     x: &dyn crate::board::pipe::Workers,
     ahead: bool,
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
-    let (granted, r) = x.admit(cap, FRAME0_CHECK_MAX_FRAMES as u32 + 1, super::decode::POOL, ahead)?;
-    Some((admitted(cap, granted), r))
+    let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
+    let ask =
+        crate::board::pipe::Ask { cap: b.frames, floor, pool: super::decode::POOL, ahead, source_ns: source_ns(b) };
+    let (granted, r) = x.admit(ask)?;
+    Some((admitted(b.frames, granted), r))
+}
+
+/// The planned source time of batch `b` (ns, `pipe::Ask::source_ns`): its frames recorded back to back, the trigger
+/// at its fastest, each as long as the screen (assumed: a batch's record covers the screen), the fill cut `FILL_MS`
+/// after the first frame and none when one frame lasts that long (`fill_wait_ms`). A slower trigger, the arm and the
+/// read come on top; the stage clocks measure them (`stages`), the plan does not hold them yet.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn source_ns(b: &Settings) -> u64 {
+    let (frame, fill) = ((b.tdiv.max(0.0) * crate::model::HDIV as f64 * 1e9) as u64, FILL_MS * 1_000_000);
+    let more = if frame >= fill { 0 } else { (b.frames.saturating_sub(1) as u64).saturating_mul(frame).min(fill) };
+    frame + more
 }
 
 /// The wait before the read of `b` until the workers `x` fund it: a batch armed `ahead` its reservation from the
@@ -257,7 +271,7 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     let free = || match ahead {
         true => armed.reserved.fund(),
         false => {
-            funded = admit(b.frames, x, false);
+            funded = admit(b, x, false);
             funded.is_some()
         }
     };
