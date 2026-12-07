@@ -25,17 +25,25 @@ with patch.object(sys, "path", sys.path.copy()):
 
 
 class FixtureLink:
+    """A simulator's SCPI link that answers *IDN? with IDENTITY, and keeps what it was sent; with IDENTITY an exception,
+    *IDN? raises it (Ctrl-C while the run waits for the answer)."""
+
     def __init__(self, identity):
         self.identity = identity
+        self.sent = []
+        self.closed = False
 
     def send(self, command):
         self.command = command
+        self.sent.append(command)
 
     def text_reply(self, _timeout):
+        if isinstance(self.identity, BaseException) and self.command == "*IDN?":
+            raise self.identity
         return {"*IDN?": self.identity, ":SYST:ERR?": '0,"No error"'}[self.command]
 
     def close(self):
-        pass
+        self.closed = True
 
 
 def identification(model, *sockets):
@@ -109,7 +117,7 @@ class ReportIsolation(unittest.TestCase):
         BUILD's)."""
         stdout = io.StringIO()
         answers = answers or [f"OOS,DHO804,{serial},{build}"]
-        links = [FixtureLink(a) for a in answers]
+        self.fixtures = links = [FixtureLink(a) for a in answers]
         outer, self.build = self.build, build
         try:
             with (
@@ -193,16 +201,22 @@ class ReportIsolation(unittest.TestCase):
         self.assertEqual(self.ports(self.spawn.call_args), (named, other))
         self.assertEqual(self.links["one-named"], [("127.0.0.1", named)])
 
-    def assert_foreign(self, stdout, message):
-        """The run failed on the simulator check alone, naming MESSAGE; every oos-ui it started is stopped."""
+    def assert_foreign(self, stdout, message, before=()):
+        """The run failed on the simulator check alone, naming MESSAGE, after the INFO rows BEFORE (the attempts it
+        gave up); every oos-ui it started is stopped, and the foreign simulator got nothing but *IDN?."""
         out = next(Path("device-test").iterdir())
         results = json.loads((out / "results.json").read_text())
-        self.assertEqual([(r["test"], r["result"]) for r in results], [("simulator_is_this_build", "FAIL")])
-        self.assertIn(message, results[0]["detail"])
+        rows = [(r["test"], r["result"]) for r in results]
+        self.assertEqual(rows, [("simulator_is_this_build", r) for r in ["INFO"] * len(before) + ["FAIL"]])
+        for row, detail in zip(results, [*before, message]):
+            self.assertIn(detail, row["detail"])
         self.assertIn(f"FAIL: not the simulator this run started, another program holds a port: {message}", stdout)
         self.assertIn("| FAIL | start | simulator_is_this_build |", (out / "report.md").read_text())
         for proc in self.started:
             proc.terminate.assert_called()
+        for link in self.fixtures:
+            self.assertEqual(link.sent, ["*IDN?"])
+            self.assertTrue(link.closed)
 
     def test_a_foreign_answer_on_the_named_scpi_port_fails_the_run(self):
         scpi, web = device_test.free_ports(2)
@@ -231,20 +245,51 @@ class ReportIsolation(unittest.TestCase):
         self.assert_foreign(stdout, f"web port {web} names HTTP 200, OOS,DHO804 with SCPI socket none")
 
     def test_chosen_ports_held_by_another_program_are_chosen_again_once(self):
+        """The run passes on the second simulator, and its report keeps the first one's port and answer."""
         stdout = self.invoke("--sim", build="mine", answers=["OOS,DHO804,0,theirs", "OOS,DHO804,0,mine"])
         self.assertEqual(self.spawn.call_count, 2)
         first, second = (self.ports(call) for call in self.spawn.call_args_list)
         self.assertEqual(self.links["mine"], [("127.0.0.1", first[0]), ("127.0.0.1", second[0])])
-        self.assertIn(f"SCPI port {first[0]} answers *IDN? with 'OOS,DHO804,0,theirs', this build with "
-                      "'OOS,DHO804,0,mine': oos-ui again, on other free ports", stdout)
+        evidence = (f"SCPI port {first[0]} answers *IDN? with 'OOS,DHO804,0,theirs', this build with "
+                    f"'OOS,DHO804,0,mine': oos-ui again, on SCPI port {second[0]} and web port {second[1]}")
+        self.assertIn(f"INFO  {evidence}", stdout)
         self.started[0].terminate.assert_called()
-        self.assert_evidence(next(Path("device-test").iterdir()), "mine")
+        self.assertEqual(self.fixtures[0].sent, ["*IDN?"])
+        self.assertTrue(self.fixtures[0].closed)
+        out = next(Path("device-test").iterdir())
+        results = json.loads((out / "results.json").read_text())
+        self.assertEqual(results[0], {"tier": "start", "test": "simulator_is_this_build", "result": "INFO", "s": 0,
+                                      "detail": evidence})
+        self.assertEqual([r["test"] for r in results[1:]], ["identity"])
+        self.assertIn(f"| INFO | start | simulator_is_this_build | 0 | {evidence} |", (out / "report.md").read_text())
 
     def test_chosen_ports_held_twice_fail_the_run(self):
         stdout = self.invoke("--sim", build="mine", answers=["OOS,DHO804,0,theirs"] * 2, code=1)
-        second = self.ports(self.spawn.call_args)
-        self.assert_foreign(stdout, f"SCPI port {second[0]} answers *IDN? with 'OOS,DHO804,0,theirs'")
+        first, second = (self.ports(call) for call in self.spawn.call_args_list)
+        self.assert_foreign(stdout, f"SCPI port {second[0]} answers *IDN? with 'OOS,DHO804,0,theirs'",
+                            before=[f"SCPI port {first[0]} answers *IDN? with 'OOS,DHO804,0,theirs'"])
         self.assertEqual(self.spawn.call_count, 2)
+
+    def assert_nothing_sent_after_interrupt(self, stdout):
+        """Ctrl-C (or SIGTERM) before the simulator was known to be the run's own: no set-up sent, link closed,
+        oos-ui stopped."""
+        self.assertIn("stopped before the simulator was known to be this run's: nothing sent to it", stdout)
+        self.assertNotIn("back to the waveform view", stdout)
+        self.assertEqual(self.fixtures[0].sent, ["*IDN?"])
+        self.assertTrue(self.fixtures[0].closed)
+        self.started[0].terminate.assert_called()
+
+    def test_ctrl_c_while_asking_the_identity_sends_nothing_more(self):
+        stdout = self.invoke("--sim", build="mine", answers=[KeyboardInterrupt()])
+        self.assert_nothing_sent_after_interrupt(stdout)
+
+    def test_ctrl_c_while_reading_the_web_identification_sends_nothing_more(self):
+        def interrupted(_scope):
+            raise KeyboardInterrupt
+
+        self.web = interrupted
+        stdout = self.invoke("--sim", build="mine")
+        self.assert_nothing_sent_after_interrupt(stdout)
 
     def test_free_ports_are_different_and_free(self):
         ports = device_test.free_ports(3)

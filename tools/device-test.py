@@ -2935,6 +2935,8 @@ def main():
     results = []
     gone = None
     s = None
+    # a simulator gets the tests' settings (s.base(), also on Ctrl-C) only once it is known to be the run's own
+    owned = not o.sim
 
     def stop(*_):
         raise KeyboardInterrupt
@@ -2945,18 +2947,19 @@ def main():
         idn = s.q("*IDN?")
         why = foreign_simulator(s, own, idn) if o.sim else None
         if why and None in given:
-            # never send the tests' settings to a simulator of somebody else, not even on Ctrl-C
             s.s.close()
-            s = None
-            log(f"{why}: oos-ui again, on other free ports")
             stop_simulator(proc)
             proc, o.scpi_port, o.web_port = start_simulator(binary, given)
+            again = f"oos-ui again, on SCPI port {o.scpi_port} and web port {o.web_port}"
+            first = {"tier": "start", "test": "simulator_is_this_build", "result": "INFO", "s": 0}
+            results.append({**first, "detail": f"{why}: {again}"})
+            log(f"INFO  {why}: {again}")
             s = Scope(o.host, o.scpi_port, o.web_port, sim=o.sim)
             idn = s.q("*IDN?")
             why = foreign_simulator(s, own, idn)
         if why:
-            s = None
             raise Foreign(f"not the simulator this run started, another program holds a port: {why}")
+        owned = True
         if not o.board:
             o.board = family_of(idn)
         use_profile(o.board, idn)
@@ -3028,16 +3031,22 @@ def main():
         gone = "start"
         results.append({"tier": "start", "test": "simulator_is_this_build", "result": "FAIL", "s": 0, "detail": str(e)})
         log(f"FAIL: {e}")
-        with open(os.path.join(o.out, "results.json"), "w") as fh:
-            json.dump(results, fh, indent=1)
+        s.s.close()
     except KeyboardInterrupt:
-        # never leave the unit in a test's state: an analyser view or a running generator looks like a fault
-        log("stopped: back to the waveform view")
-        if s:
+        if s and owned:
+            # never leave the unit in a test's state: an analyser view or a running generator looks like a fault
+            log("stopped: back to the waveform view")
             s.base()
+        else:
+            # perhaps somebody else's simulator: nothing more is sent to it
+            log("stopped before the simulator was known to be this run's: nothing sent to it")
+            if s:
+                s.s.close()
     finally:
         if proc:
             stop_simulator(proc)
+    with open(os.path.join(o.out, "results.json"), "w") as fh:
+        json.dump(results, fh, indent=1)
     count = {k: sum(1 for r in results if r["result"] == k) for k in ("PASS", "FLAKY", "KNOWN", "FAIL", "ERROR", "INFO", "SKIP", "GONE")}
     with open(os.path.join(o.out, "report.md"), "w") as f:
         f.write(f"# OOS device test {os.path.basename(o.out)}\n\n{count}\n\n| Result | Tier | Test | s | Detail |\n|---|---|---|---|---|\n")

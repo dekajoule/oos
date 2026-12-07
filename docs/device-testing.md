@@ -35,9 +35,12 @@ build), and the identification page on the web port (`/lxi/identification`) must
 SCPI port as its only SCPI socket. An `oos-ui` lists only the SCPI listener it holds, so a second simulator of the same
 build on either port is caught too; the page's firmware field is not compared, as it names the version of the crate
 that forms the page, not `oos-ui`'s. When the check fails, the run stops the `oos-ui` it started; where it chose a port
-itself it starts once more on other free ports. A second failure, or one on ports the command line named, ends the run
-as `FAIL` of `simulator_is_this_build`, with the port and the foreign answer in `run.log` and the report. Not caught:
-an `oos-ui` of the same build that holds both ports, in practice one started on the same two named ports.
+itself it starts once more on other free ports, and the first attempt stays in the report as `INFO` of
+`simulator_is_this_build`. A second failure, or one on ports the command line named, ends the run as `FAIL` of
+`simulator_is_this_build`. Each row names the port and the foreign answer, in `run.log`, `results.json` and
+`report.md`. Until the check has passed, the simulator gets nothing but `*IDN?`: Ctrl-C or SIGTERM then closes the link
+and stops the `oos-ui` without putting the set-up back. Not caught: an `oos-ui` of the same build that holds both ports,
+in practice one started on the same two named ports.
 
 ## SSH on a bench unit
 
