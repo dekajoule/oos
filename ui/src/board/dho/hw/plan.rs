@@ -48,6 +48,9 @@ pub(super) struct Armed {
     failed_disarms: u8,
     disarm_error: Option<seq::Error>,
     pub(super) retained: Option<(Settings, hz::Params, u32)>,
+    /// the settings of the batch read last and the plan of their source (`source`), for a fresh arm, whose record
+    /// parameters the admission does not have (`fund`); kept across disarms, which do not change a record's duration
+    pub(super) read: Option<(Settings, crate::board::pipe::Source)>,
 }
 
 impl Armed {
@@ -61,6 +64,16 @@ impl Armed {
 
     pub(super) fn track(&mut self, settings: Settings, stamp: u64) -> &Settings {
         &self.next.insert((settings, stamp)).0
+    }
+
+    /// A batch of `count` frames of the settings `b`, record `p`, was read: its newest record in the ring for a
+    /// STOP's read again (`retained`, when there is one), its source plan for the next fresh arm (`read`).
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn took(&mut self, b: &Settings, p: &hz::Params, count: u32) {
+        if count > 0 {
+            self.retained = Some((b.clone(), *p, count - 1));
+        }
+        self.read = Some((b.clone(), source(p)));
     }
 
     /// The armed batch was read: its admission, for its feed (`BatchRun::reserved`).
@@ -139,7 +152,7 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
     let reserved = match admitting(&next, false) {
-        Some(x) => match admit(next.frames, x, true) {
+        Some(x) => match admit(&next, Some(source(p)), x, true) {
             Some((frames, r)) => {
                 next.frames = frames;
                 r
@@ -203,12 +216,25 @@ pub(super) const FILL_MS: u64 = 25;
 /// (fumingcaps, release v0.2.2) shortens this wait at slow time bases the same way.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn fill_wait_ms(p: &hz::Params) -> u64 {
-    let record_ms = p.memsel as f64 * 1e3 / p.rate.max(1) as f64;
-    if record_ms >= FILL_MS as f64 {
+    if record_ns(p) >= FILL_MS * 1_000_000 {
         0
     } else {
         FILL_MS
     }
+}
+
+/// How long one record of `p` lasts (ns): all its points at its sample rate, not only the screen's (a fixed depth can
+/// hold far more).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn record_ns(p: &hz::Params) -> u64 {
+    (p.memsel as f64 * 1e9 / p.rate.max(1) as f64) as u64
+}
+
+/// The board's plan of the source of a batch of the record `p` (`pipe::Source`): one record's duration and the fill
+/// after the first (`fill_wait_ms`).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn source(p: &hz::Params) -> crate::board::pipe::Source {
+    crate::board::pipe::Source { record_ns: record_ns(p), fill_ns: fill_wait_ms(p) * 1_000_000 }
 }
 
 /// Frames a batch arms with the deposit workers' grant (`pipe::Workers::admit`, ADR 0081): a batch planned with up to
@@ -226,17 +252,20 @@ pub(super) fn admitting(b: &Settings, average: bool) -> Option<&'static dyn crat
     crate::board::pipe::workers().filter(|x| b.frames as usize > FRAME0_CHECK_MAX_FRAMES && !average && x.accepting())
 }
 
-/// One admission by `x` of a long batch planned with `cap` frames (uncapped), armed `ahead` or fresh
-/// (`Workers::admit`): the frames it arms (`admitted`) and the reservation it keeps through its read; None when they
-/// decline it, and it is not armed on their account (ADR 0088 decision 2).
+/// One admission by `x` of a long batch `b` (its planned frames uncapped), armed `ahead` or fresh (`Workers::admit`),
+/// with the plan of its source (`source`; None: none): the frames it arms (`admitted`) and the reservation it keeps
+/// through its read; None when they decline it, and it is not armed on their account (ADR 0088 decision 2).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn admit(
-    cap: u32,
+    b: &Settings,
+    source: Option<crate::board::pipe::Source>,
     x: &dyn crate::board::pipe::Workers,
     ahead: bool,
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
-    let (granted, r) = x.admit(cap, FRAME0_CHECK_MAX_FRAMES as u32 + 1, super::decode::POOL, ahead)?;
-    Some((admitted(cap, granted), r))
+    let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
+    let ask = crate::board::pipe::Ask { cap: b.frames, floor, pool: super::decode::POOL, ahead, source };
+    let (granted, r) = x.admit(ask)?;
+    Some((admitted(b.frames, granted), r))
 }
 
 /// The wait before the read of `b` until the workers `x` fund it: a batch armed `ahead` its reservation from the
@@ -254,10 +283,13 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     changed: impl Fn() -> bool,
 ) -> bool {
     let mut funded = None;
+    // a fresh arm's record: the one read last, when that was under these settings (its parameters are not here)
+    let same = |(r, _): &&(Settings, crate::board::pipe::Source)| Settings { frames: r.frames, ..b.clone() } == *r;
+    let plan = if ahead { None } else { armed.read.as_ref().filter(same).map(|(_, s)| *s) };
     let free = || match ahead {
         true => armed.reserved.fund(),
         false => {
-            funded = admit(b.frames, x, false);
+            funded = admit(b, plan, x, false);
             funded.is_some()
         }
     };

@@ -117,9 +117,7 @@ impl BatchRun {
         unit_readings(state, bar, out, (b, &p), count, batch_ms);
         // hardware average: one frame, shown or not, the average cleared after a complete hold average
         let after = average(avg, (b, &p, count), self.dma.data(), bar);
-        if count > 0 {
-            armed.retained = Some((b.clone(), p, count - 1));
-        }
+        armed.took(b, &p, count);
         // the next batch records while this one is decoded (after the LA read, which needs this record);
         // not in average mode, where a clear may have to come first, and not where the deep measurements
         // read the newest frame raw (its ring must stay for the replay at STOP)

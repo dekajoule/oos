@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::ui::testkit::{q as line, scpi_session as session};
 
+mod budget;
 mod decode;
 mod measure;
 mod reference;
@@ -608,7 +609,8 @@ fn generic_model_queries_preserve_statistics_configuration_and_pending_requests(
     let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (stream, _) = listener.accept().unwrap();
     let pending = b":MEAS:ITEM? VPP,CHAN1".to_vec();
-    s.clients.push(Client { s: stream, buf: pending.clone(), program: None, out: Default::default(), closing: false });
+    let peer = crate::net::client_of(&stream);
+    s.clients.push(Client { buf: pending.clone(), ..Client::new(stream, peer, s.budget.link(), Default::default()) });
     for query in [":TRIG:STAT?", ":TIM:SCAL?", ":CHAN1:DISP?", ":CHAN1:OFFS?", ":ACQ:SRAT?", ":ACQ:MDEP?"] {
         assert!(!line(&mut s, &mut ui, &cv, query).is_empty(), "{query} must return its existing reply");
         assert_eq!(

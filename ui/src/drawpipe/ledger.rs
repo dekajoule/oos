@@ -16,8 +16,10 @@
 //! The same ledger admits the batches (draw-pipeline-plan.md, step 3b): before the board arms a long batch it asks for
 //! a `Reservation`, the records it may arm (`ceiling`) funded by the `Samples` charge its read-out buffer takes when it
 //! is lent. A fresh arm is funded before it is armed; a batch armed ahead, before it is read. No read follows a
-//! reservation the ledger did not fund.
+//! reservation the ledger did not fund. The reservation freezes the screen step its batch is meant for (`target`):
+//! later reads, clock changes and missed steps never renumber it, and a merge after it is counted late.
 
+use crate::pacing::Snapshot;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -54,7 +56,9 @@ impl Owner {
 /// The ledger: per owner its bound, what is charged, and the charges it refused; the releases that failed; what its
 /// admissions decided (draw-pipeline plan, step 3b, the proposed readings): the latest cap and grant (two `u32` in
 /// one word, the grant 0 when declined), the arm opportunities the board gave up unfunded (`block`) and the
-/// reservations cancelled before their batch was read.
+/// reservations cancelled before their batch was read; the records of the reservations not fed or given back yet
+/// (`reserved`, work admitted ahead of the next admission); the merges after their batches' target step and the steps
+/// they slipped in all (`presented`).
 #[derive(Default)]
 pub struct Ledger {
     bound: [AtomicUsize; Owner::ALL.len()],
@@ -64,6 +68,9 @@ pub struct Ledger {
     decision: AtomicU64,
     blocked: AtomicU64,
     cancelled: AtomicU64,
+    reserved: AtomicU64,
+    late: AtomicU64,
+    slip: AtomicU64,
 }
 
 impl Ledger {
@@ -122,7 +129,28 @@ impl Ledger {
 
     /// One batch armed ahead with `granted` records, funded later, before its read (`Reservation::fund`).
     pub fn pending(self: &Arc<Self>, granted: u32) -> Reservation {
-        Reservation { granted, charge: None, ledger: self.clone(), open: true }
+        self.reserved.fetch_add(granted as u64, Ordering::Relaxed);
+        Reservation { granted, work: granted, step: 0, target: None, charge: None, ledger: self.clone(), open: true }
+    }
+
+    /// The records of the reservations not fed or given back yet: admitted, not with the readers.
+    pub fn reserved(&self) -> u64 {
+        self.reserved.load(Ordering::Relaxed)
+    }
+
+    /// Drawn maps merged in screen step `step` with the earliest target step of their batches (`Reservation::target`;
+    /// None: none had one): counted late when the step is past it, with the steps it slipped.
+    pub fn presented(&self, target: Option<u64>, step: u64) {
+        if let Some(slip) = target.and_then(|t| step.checked_sub(t)).filter(|&n| n > 0) {
+            self.late.fetch_add(1, Ordering::Relaxed);
+            self.slip.fetch_add(slip, Ordering::Relaxed);
+        }
+    }
+
+    /// Merges after their target step, and the steps they slipped in all.
+    #[cfg(test)]
+    pub fn lateness(&self) -> (u64, u64) {
+        (self.late.load(Ordering::Relaxed), self.slip.load(Ordering::Relaxed))
     }
 
     /// The latest admission: the board's `cap` and the records granted, 0 when declined.
@@ -201,11 +229,31 @@ pub fn ceiling(
     Some(ceiling.max(floor))
 }
 
-/// One batch admitted (`Ledger::reserve`, `Ledger::pending`): the records granted and, once funded, the `Samples`
-/// charge its read-out buffer takes when it is lent. Dropped before its batch is read, it is cancelled: a charge goes
-/// back, and the cancellation is counted; read and not lent, it goes back unused (`unused`).
+/// The screen step a batch is meant for (draw-pipeline plan, step 3b, original target): of the steps after the current
+/// one (`at.step`, the next beginning at `at.next_ns`, one `at.period_ns` apart), the earliest whose start can accept
+/// all its work before the merge, done `pre_ns` after `now_ns`. Step S+1+k begins at D+kP; work done after that start
+/// waits for the next one, spare time after it cannot repair a missed start. None without a published step clock.
+/// The merge and the output are assumed to fit their step: the output's service joins this when the output is owned
+/// (draw-pipeline plan, step 3b, presentation owner).
+pub fn target(at: Snapshot, now_ns: u64, pre_ns: u64) -> Option<u64> {
+    if at.next_ns == 0 || at.period_ns == 0 {
+        return None;
+    }
+    let k = now_ns.saturating_add(pre_ns).saturating_sub(at.next_ns).div_ceil(at.period_ns);
+    Some(at.step + 1 + k)
+}
+
+/// One batch admitted (`Ledger::reserve`, `Ledger::pending`): the records granted, the screen step it was admitted in
+/// and the one it is meant for (`target`), frozen from then on, and, once funded, the `Samples` charge its read-out
+/// buffer takes when it is lent. Dropped before its batch is read, it is cancelled: a charge goes back, and the
+/// cancellation is counted; read and not lent, it goes back unused (`unused`). Its records count in
+/// `Ledger::reserved` until it is lent, given back or dropped.
 pub struct Reservation {
     granted: u32,
+    /// its records still in `Ledger::reserved`
+    work: u32,
+    step: u64,
+    target: Option<u64>,
     charge: Option<Charge>,
     ledger: Arc<Ledger>,
     /// not read yet: dropped, a cancellation
@@ -215,6 +263,23 @@ pub struct Reservation {
 impl Reservation {
     pub fn granted(&self) -> u32 {
         self.granted
+    }
+
+    /// Frozen for screen step `target` (`target`), admitted in step `step`.
+    pub fn aim(mut self, step: u64, target: Option<u64>) -> Reservation {
+        (self.step, self.target) = (step, target);
+        self
+    }
+
+    /// The step it was admitted in, and the one its batch is meant for.
+    pub fn steps(&self) -> (u64, Option<u64>) {
+        (self.step, self.target)
+    }
+
+    /// Its records leave `Ledger::reserved` (once).
+    fn settle(&mut self) {
+        let n = std::mem::take(&mut self.work) as u64;
+        self.ledger.reserved.fetch_sub(n, Ordering::Relaxed);
     }
 
     /// Funded: its `Samples` charge taken now if it has none yet; false (refused, counted) while the readers hold
@@ -229,6 +294,7 @@ impl Reservation {
     /// Its batch was read and is not lent: the charge goes back, no cancellation.
     pub fn unused(mut self) {
         self.open = false;
+        self.settle();
         if let Some(c) = self.charge.take() {
             c.release();
         }
@@ -237,12 +303,14 @@ impl Reservation {
     /// The charge, for the lent buffer of its batch (`Home::lend_reserved`).
     fn into_charge(mut self) -> Option<Charge> {
         self.open = false;
+        self.settle();
         self.charge.take()
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        self.settle();
         if let Some(c) = self.charge.take() {
             c.release();
         }
