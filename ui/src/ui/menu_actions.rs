@@ -749,6 +749,7 @@ impl Ui {
 
     pub(super) fn clear_measurement_statistics(&mut self) {
         self.results.rows.clear();
+        self.meas_bg.tally.clear();
         self.replay.clear_deferred_statistics();
         self.reset_catalog_statistics();
     }

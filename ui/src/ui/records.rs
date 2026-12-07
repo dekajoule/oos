@@ -26,16 +26,18 @@ pub(super) struct MeasBackground {
     /// sent before is dropped; a new record does not count (in Run one comes nearly every frame, and every result
     /// would be dropped). The setup files and SCPI count it too
     pub n: u64,
-    /// whether the record of the measurement sent (`drawn_sent`) and of the one shown (`drawn`) is one the deposit
-    /// workers drew with its batch (`Frame::drawn`): they made its per-frame statistics (`step_meas_rows`)
-    pub drawn_sent: bool,
-    pub drawn: bool,
+    /// the number (`Frame::seq`) of the record of the measurement sent (`drawn_sent`) and of the one shown (`drawn`)
+    /// when the deposit workers drew it with its batch (`Frame::drawn`): they measure it too (`Tally`)
+    pub drawn_sent: Option<u64>,
+    pub drawn: Option<u64>,
+    /// the rows those records counted in, and the workers' statistics waiting for the rows (`step_meas_rows`)
+    pub tally: super::acquire::Tally,
 }
 
-/// Whether the deposit workers drew `rec` with its batch (`Frame::drawn`, ADR 0098: the screen's copy is the tap for
-/// the other readers).
-pub(super) fn drawn_by_workers(rec: Option<&Record>) -> bool {
-    rec.and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.drawn)
+/// The number of `rec` (`Frame::seq`) when the deposit workers drew it with its batch (`Frame::drawn`, ADR 0098: the
+/// screen's copy is the tap for the other readers), else None.
+pub(super) fn drawn_by_workers(rec: Option<&Record>) -> Option<u64> {
+    rec.and_then(|r| r.raw.as_ref()).filter(|r| r.frame.drawn).map(|r| r.frame.seq)
 }
 
 /// History playback (ADR 0062): the last acquired records, newest last, and the one viewed. At most `HISTORY` records,
