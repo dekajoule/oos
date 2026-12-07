@@ -549,27 +549,43 @@ drawers, the drawing when the last share of its buffer is let go, the merge at t
 owned. At a merge after the target the first stage past its deadline, in dependency order (a tie goes to the earlier
 stage), is kept in the record and counted (`Ledger::late_by`; the merge itself when no stage before it was late), with
 the late merge and its slip; the 1st, 2nd, 4th, 8th, ... late merge is logged with the batch's number, admission step,
-view generation and first late stage. Until the barrier, a merged set carries the record of its batch with the earliest target;
-the other batches of the set get no merge stamp. A late batch's backlog stays in the unclaimed records and the
-reserved work, so the admissions after it are smaller. The record takes 152 bytes on 64-bit targets, checked at
-compile time against 176 (identity and steps 40, target 16, five deadlines and five completions 80, delivery 16, first
-late stage 1, the clock 8, padding). Proof: host tests `ui/src/drawpipe/grant_tests.rs` (`late_batch_keeps_target`
+view generation and first late stage. Until the barrier, a merged set carries the record of its batch with the
+earliest target; the other batches of the set get no merge stamp. A late batch's backlog stays in the unclaimed
+records and the reserved work, so the admissions after it are smaller. The record took 152 bytes on 64-bit targets,
+checked at compile time against 176 (identity and steps 40, target 16, five deadlines and five completions 80,
+delivery 16, first late stage 1, the clock 8, padding); 160 with the seal below. Proof: host tests
+`ui/src/drawpipe/grant_tests.rs` (`late_batch_keeps_target`
 without the barrier's parts: a drawing withheld across two steps keeps the record's identity, target and deadlines,
 the successor is granted 40 of 50 with the 10 not drawn, the late merge is counted once under the drawing; the
 deadlines worked back from the target and the first late stage in dependency order). Not verified on hardware.
 
+**3b-2, landed: delivery seals the membership.** At delivery the acquisition thread seals the observed count M once
+(`Reservation::seal`, from `BatchRun::take` right after the records are counted acquired): the record keeps the
+places granted and M, its members the records 0..M (a full batch; the newest-only kind comes with its fallback), and
+the places no record filled leave `Ledger::reserved` at once, with no exclusion; the members stay reserved until they
+are lent or given back. An empty delivery seals two empty sets. The post-read `avail - 1` NoBuffer debit is gone: the
+workers take a batch with its buffer only when the board has another to read the next one into
+(`BatchRun::swap_buffer`). A batch funded before its read always has one, its readers' place; one without (a short
+plan of up to four records, which is not admitted, or workers without a ledger) takes the queue route instead, every
+record kept or filtered once. Changed: such a batch's records reach the screen instead of being left out under
+NoBuffer. Proof: host tests
+`ui/src/board/dho/hw/grant_tests.rs::ten_armed_and_one_read_seal_one_and_give_nine_places_back` (`whole_path_fits`,
+ten armed and one read on the simulated unit: armed with ten, one read, sealed with one member of
+ten places, nothing left out, nothing reserved, no cancellation), `ui/src/drawpipe/grant_tests.rs` (the seal gives the
+nine places back at once and once; an empty delivery) and
+`ui/src/board/dho/hw/recovery_tests.rs::a_batch_without_a_buffer_to_swap_takes_the_queue_route`. The record grows to
+160 bytes with the seal (granted and delivered, eight bytes). Not verified on hardware.
+
 Left for 3b-2, in this order, one pull request each:
 
-1. Sealing the delivered membership; it replaces the post-read `avail - 1` NoBuffer debit in `hw/batch.rs`
-   (`whole_path_fits`: ten armed, one read).
-2. A new view's first grant scaled from the last comparable view, by record bytes (`whole_path_fits`: record bytes
+1. A new view's first grant scaled from the last comparable view, by record bytes (`whole_path_fits`: record bytes
    across view changes).
-3. The Retained, Contribution and Presentation charges inside the admission (`whole_path_fits`: a withheld charge
+2. The Retained, Contribution and Presentation charges inside the admission (`whole_path_fits`: a withheld charge
    arms nothing; each owner's live slots within the fixture).
-4. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
+3. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
    the output's service joins the target (`scanout_retires_after_flip`).
-5. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
-6. Progress under full pools (`full_pools_make_progress`).
+4. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
+5. Progress under full pools (`full_pools_make_progress`).
 
 ## Open questions
 

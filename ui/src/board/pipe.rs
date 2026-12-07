@@ -269,6 +269,10 @@ pub trait Reserved: Send {
     fn unused(self: Box<Self>);
     /// its batch was read: the source's stage complete
     fn read(&mut self) {}
+    /// its batch delivered `delivered` records: its membership sealed, the places no record filled given back
+    fn seal(&mut self, delivered: u32) {
+        let _ = delivered;
+    }
     /// the workers' own type again, with the batch (`Workers::feed`)
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
@@ -286,6 +290,13 @@ impl Reservation {
     pub fn read(&mut self) {
         if let Some(r) = self.0.as_mut() {
             r.read();
+        }
+    }
+    /// Its batch delivered `delivered` records (counted acquired): sealed once, the places no record filled given back
+    /// with no exclusion (draw-pipeline plan, step 3b, reservation and delivery).
+    pub fn seal(&mut self, delivered: u32) {
+        if let Some(r) = self.0.as_mut() {
+            r.seal(delivered);
         }
     }
     /// Its batch was read and is not fed.
