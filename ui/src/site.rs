@@ -11,7 +11,9 @@ use crate::scpi::Scpi;
 use crate::shots::Live;
 use crate::ui::Ui;
 use oos_remote::http::Body;
+use oos_system::net::SenderGroup;
 use std::net::TcpStream;
+use std::sync::Arc;
 
 /// What an answer of the web server may use: the screen, its last picture, the SCPI interpreter and the live picture,
 /// for one pass of the frame loop.
@@ -53,9 +55,9 @@ impl oos_remote::http::Site for Ctx<'_> {
     }
 
     /// The live picture answers it; 503 without one (tests that ask for no picture).
-    fn picture(&mut self, s: &TcpStream, have: Option<String>, jpeg: bool) {
+    fn picture(&mut self, s: &TcpStream, have: Option<String>, jpeg: bool, senders: &Arc<SenderGroup>) {
         match self.live {
-            Some(live) => live.request(s, have, self.cv, jpeg),
+            Some(live) => live.request(s, have, self.cv, jpeg, senders),
             None => crate::net::busy_answer(s, "no live picture"),
         }
     }

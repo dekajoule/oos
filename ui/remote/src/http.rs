@@ -39,8 +39,9 @@ pub trait Site {
     /// Every pass, before the requests (the live picture's turn).
     fn pass(&mut self);
     /// `GET /screen.png` or `/screen.jpg` on `s` (`have`: the ETag of If-None-Match): the program answers it, now or
-    /// later.
-    fn picture(&mut self, s: &TcpStream, have: Option<String>, jpeg: bool);
+    /// later, a large answer through a sender of `senders` (`net::send_in_background`), which the server closes when it
+    /// is switched off.
+    fn picture(&mut self, s: &TcpStream, have: Option<String>, jpeg: bool, senders: &Arc<oos_system::net::SenderGroup>);
     /// Whether `GET /cmd` may run the text command `line`.
     fn remote_ok(&self, line: &str) -> bool;
     /// The answer of a route of the program: (content type, body, whether the body is the reason it failed and not
@@ -183,6 +184,8 @@ pub struct Http<U> {
     budget: Arc<Budget>,
     /// refused connections, answered, until their client closes or `LINGER` is over (`refuse_now`)
     closing: Vec<(TcpStream, Instant)>,
+    /// the sender threads of the large answers and the pictures; closed when the web remote is switched off
+    senders: Arc<oos_system::net::SenderGroup>,
     /// who may install an update or use MCP (empty: this network); checked per request, so a change counts at once
     pub acl: oos_system::netacl::Shared,
     /// the addresses the identification page names
@@ -399,6 +402,7 @@ impl<U: Send + 'static> Http<U> {
             deadline: std::time::Duration::from_secs(DEADLINE_S),
             budget: oos_system::replies::shared().clone(),
             closing: Vec::new(),
+            senders: Arc::default(),
         }
     }
 
@@ -441,6 +445,9 @@ impl<U: Send + 'static> Http<U> {
                 self.pending.clear();
                 self.sending.clear();
                 self.closing.clear();
+                // the answers on sender threads end with their connections, and give their room back
+                self.senders.close();
+                self.senders = Arc::new(oos_system::net::SenderGroup::with(self.senders.timeout));
             }
         }
     }
@@ -542,6 +549,10 @@ impl<U: Send + 'static> Http<U> {
         let Some((ok, text)) = self.wave.as_ref().and_then(|job| job.finish(site)) else { return };
         if let Some(job) = self.wave.take() {
             let status = if ok { "200 OK" } else { "409 Conflict" };
+            if !ok {
+                let why = format!("POST /waveform: {}", text.chars().take(120).collect::<String>());
+                oos_system::net::log_refusal(status, oos_system::net::peer_of(&job.s), &why);
+            }
             let head = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\
                 Cache-Control: no-store\r\nConnection: close\r\n\r\n{text}",
@@ -663,7 +674,7 @@ impl<U: Send + 'static> Http<U> {
             }
             "/screen.png" | "/screen.jpg" => {
                 let have = header(&text, "if-none-match").map(str::to_string);
-                site.picture(s, have, route == "/screen.jpg");
+                site.picture(s, have, route == "/screen.jpg", &self.senders);
                 self.pending.remove(i);
                 return false;
             }
@@ -672,7 +683,7 @@ impl<U: Send + 'static> Http<U> {
             "/update" if !post => match link.reserve(SEND_INLINE) {
                 Ok(reply) => {
                     let (status, last) = site.update_state();
-                    let made = oos_system::net::answer_in_background(s, reply, move || {
+                    let made = oos_system::net::answer_in_background(s, &self.senders, reply, move || {
                         let page = update_page(&status(), &last).into_bytes();
                         let head = answer_head(OK, "text/html; charset=utf-8", page.len(), "");
                         (head, if head_only { Vec::new() } else { page })
@@ -683,7 +694,7 @@ impl<U: Send + 'static> Http<U> {
                     self.pending.remove(i);
                     return false;
                 }
-                Err(why) => over_budget(why, peer),
+                Err(why) => over_budget(why),
             },
             "/lxi/identification" => {
                 (OK, "text/xml", lxi_identification(&self.offer, &oos_hal::model::platform().caps.name).into_bytes())
@@ -698,7 +709,8 @@ impl<U: Send + 'static> Http<U> {
                 Some((ctype, Body::Later { most, make }, failed)) => match link.reserve(most) {
                     Ok(reply) => {
                         let status = if failed { "409 Conflict" } else { OK };
-                        let made = oos_system::net::answer_in_background(s, reply, move || {
+                        log_answer(status, &text, route, post, b"the route's answer, made later", peer);
+                        let made = oos_system::net::answer_in_background(s, &self.senders, reply, move || {
                             let body = make();
                             (answer_head(status, ctype, body.len(), ""), if head_only { Vec::new() } else { body })
                         });
@@ -708,7 +720,7 @@ impl<U: Send + 'static> Http<U> {
                         self.pending.remove(i);
                         return false;
                     }
-                    Err(why) => over_budget(why, peer),
+                    Err(why) => over_budget(why),
                 },
                 // the route says the body is why it failed, not the data asked for
                 Some((ctype, Body::Now(body), true)) => ("409 Conflict", ctype, body),
@@ -718,6 +730,7 @@ impl<U: Send + 'static> Http<U> {
                 None => ("404 Not Found", "text/plain", b"not found".to_vec()),
             },
         };
+        log_answer(status, &text, route, post, &body, peer);
         let allowed = match allow {
             Some(a) if status.starts_with("405") => format!("Allow: {}\r\n", a),
             _ => String::new(),
@@ -727,14 +740,15 @@ impl<U: Send + 'static> Http<U> {
         if body.len() > SEND_INLINE {
             match link.reserve(head.len() + body.len()) {
                 Ok(reply) => {
-                    if !oos_system::net::send_in_background(s, head, body, reply) {
+                    if !oos_system::net::send_in_background(s, &self.senders, head, body, reply) {
                         oos_system::net::busy_answer(s, "both sender threads busy");
                     }
                     return true;
                 }
                 // the answer made is dropped here; the refusal goes the way of a small answer
                 Err(why) => {
-                    let (status, ctype, msg) = over_budget(why, peer);
+                    let (status, ctype, msg) = over_budget(why);
+                    log_answer(status, &text, route, post, &msg, peer);
                     let mut bytes = answer_head(status, ctype, msg.len(), "").into_bytes();
                     bytes.extend_from_slice(if head_only { &[][..] } else { &msg[..] });
                     let p = self.pending.remove(i);
@@ -963,6 +977,29 @@ fn client(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The log line of an answer of `Http::answer` to the request with the head `head` that is a refusal (400, 403, 405,
+/// 409; a 404 is none, a browser asks for its icon): the method, the route and why, for a 403 the check that refused
+/// it, else the first line of `body`, which says why.
+fn log_answer(status: &str, head: &str, route: &str, post: bool, body: &[u8], peer: IpAddr) {
+    if status.starts_with('2') || status.starts_with("404") {
+        return;
+    }
+    let why: String = if status.starts_with("503") {
+        // the only 503 that comes this way: the reply budget's
+        "no room in the reply budget now".into()
+    } else if !status.starts_with("403") {
+        String::from_utf8_lossy(body).lines().next().unwrap_or("").chars().take(120).collect()
+    } else if foreign(head, route, post) {
+        "a request another site made through a browser".into()
+    } else if route == "/cmd" {
+        "a command the web remote may not give".into()
+    } else {
+        "not in net.allow".into()
+    };
+    let method = head.split_whitespace().next().unwrap_or("");
+    oos_system::net::log_refusal(status, Some(peer), &format!("{method} {route}: {why}"));
+}
+
 /// Whether a new connection is taken, beside `pending` requests being read of which `same_peer` are from its address;
 /// Err: why not, for the log.
 fn admit(pending: usize, same_peer: usize) -> Result<(), &'static str> {
@@ -975,16 +1012,13 @@ fn admit(pending: usize, same_peer: usize) -> Result<(), &'static str> {
     }
 }
 
-/// The answer to `peer`'s reply the budget refused, and its log line: 409 when it is larger than a client may hold at
+/// The answer to a reply the budget refused (`log_answer` logs it): 409 when it is larger than a client may hold at
 /// all (asking again does not help), else 503.
-fn over_budget(why: Refused, peer: IpAddr) -> (&'static str, &'static str, Vec<u8>) {
-    let (status, msg, log) = match why {
-        Refused::TooLarge => {
-            ("409 Conflict", oos_system::net::TOO_LARGE, "reply over the per-link limit of the reply budget")
-        }
-        Refused::Busy => ("503 Service Unavailable", "busy, try again", "no room in the reply budget now"),
+fn over_budget(why: Refused) -> (&'static str, &'static str, Vec<u8>) {
+    let (status, msg) = match why {
+        Refused::TooLarge => ("409 Conflict", oos_system::net::TOO_LARGE),
+        Refused::Busy => ("503 Service Unavailable", "busy, try again"),
     };
-    oos_system::net::log_refusal(status, Some(peer), log);
     (status, "text/plain", msg.as_bytes().to_vec())
 }
 

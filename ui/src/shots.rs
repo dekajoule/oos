@@ -7,7 +7,7 @@
 //! http.rs) hands it the requests through `site`.
 
 use crate::gfx::Canvas;
-use std::io::Write;
+use oos_system::net::SenderGroup;
 use std::net::TcpStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -47,15 +47,18 @@ pub struct Shots {
     wake: Condvar,
 }
 
+/// A connection waiting for a picture: the ETag it has, since when, in which format (JPEG; PNG once the VPU failed),
+/// and the senders of its web server.
+pub(crate) type Waiter = (TcpStream, Option<String>, Instant, bool, Arc<SenderGroup>);
+
 #[derive(Default)]
 pub(crate) struct ShotState {
     /// a copy of the screen for the encoder: width, height, pixels
     next: Option<(u32, u32, Vec<u32>)>,
     /// the encoder works on a copy
     busy: bool,
-    /// connections waiting for a picture newer than the ETag they have, since when, and in which format (JPEG; PNG
-    /// once the VPU failed)
-    pub(crate) waiting: Vec<(TcpStream, Option<String>, Instant, bool)>,
+    /// connections waiting for a picture newer than the ETag they have
+    pub(crate) waiting: Vec<Waiter>,
     /// the last picture: its pixels (taken out by the encoder while it compares), size, PNG, ETag
     px: Vec<u32>,
     size: (u32, u32),
@@ -96,7 +99,14 @@ impl Shots {
     }
 
     /// The answer to one `GET /screen.png` (`have`: the ETag of If-None-Match); the frame loop never encodes here.
-    fn request(self: &Arc<Self>, s: &TcpStream, have: Option<String>, cv: &Canvas, jpeg: bool) {
+    fn request(
+        self: &Arc<Self>,
+        s: &TcpStream,
+        have: Option<String>,
+        cv: &Canvas,
+        jpeg: bool,
+        senders: &Arc<SenderGroup>,
+    ) {
         let mut st = self.lock();
         st.asked = Some(Instant::now());
         if st.no_jpeg && st.no_jpeg_at.is_some_and(|t| t.elapsed() >= VPU_RETRY) {
@@ -114,7 +124,7 @@ impl Shots {
         {
             let tag = st.tag.clone();
             drop(st);
-            return answer_shot(s, have.as_deref(), png, &tag);
+            return answer_shot(s, have.as_deref(), png, &tag, senders);
         }
         if st.waiting.len() >= SHOT_WAITING {
             drop(st);
@@ -129,13 +139,13 @@ impl Shots {
             if std::thread::Builder::new().name("web-png".into()).spawn(encoder).is_err() {
                 // no thread: the old way, in the frame loop
                 drop(st);
-                return answer_shot(s, None, crate::gfx::png::png_of(cv).into(), "");
+                return answer_shot(s, None, crate::gfx::png::png_of(cv).into(), "", senders);
             }
             st.thread = true;
         }
         let Ok(c) = s.try_clone() else { return };
         let want = st.jpeg;
-        st.waiting.push((c, have, Instant::now(), want));
+        st.waiting.push((c, have, Instant::now(), want, senders.clone()));
         drop(st);
         self.tick(cv);
     }
@@ -161,10 +171,10 @@ impl Shots {
             let fit = |w: bool| Self::fits(w, st.pic_jpeg, st.no_jpeg);
             let fits: Vec<bool> = old.iter().map(|w| fit(w.3)).collect();
             drop(st);
-            for ((c, have, _, _), ok) in old.into_iter().zip(fits) {
+            for ((c, have, _, _, senders), ok) in old.into_iter().zip(fits) {
                 // the last picture in the format asked for, else "busy" (the page asks again)
                 if ok {
-                    answer_shot(&c, have.as_deref(), png.clone(), &tag);
+                    answer_shot(&c, have.as_deref(), png.clone(), &tag, &senders);
                 } else {
                     crate::net::busy_answer(&c, "no picture in the format asked for");
                 }
@@ -284,8 +294,8 @@ impl Shots {
                 st.waiting = keep;
                 let png = st.png.clone().unwrap_or_else(|| Arc::from(&[][..]));
                 drop(st);
-                for (c, have, _, _) in lack {
-                    answer_shot(&c, have.as_deref(), png.clone(), &tag);
+                for (c, have, _, _, senders) in lack {
+                    answer_shot(&c, have.as_deref(), png.clone(), &tag, &senders);
                 }
                 continue;
             };
@@ -304,8 +314,8 @@ impl Shots {
             st.waiting = other;
             let tag = st.tag.clone();
             drop(st);
-            for (c, have, _, _) in waiting {
-                answer_shot(&c, have.as_deref(), png.clone(), &tag);
+            for (c, have, _, _, senders) in waiting {
+                answer_shot(&c, have.as_deref(), png.clone(), &tag, &senders);
             }
         }
     }
@@ -322,24 +332,27 @@ pub fn same_pixels(a: &[u32], b: &[u32]) -> bool {
     ca.iter().zip(cb).all(|(x, y)| x.iter().zip(y).fold(0u32, |d, (p, q)| d | (p ^ q)) == 0) && ra == rb
 }
 
-/// 304 when the viewer has this picture, else the PNG through a sender thread (503 when all are busy).
-fn answer_shot(s: &TcpStream, have: Option<&str>, png: Arc<[u8]>, tag: &str) {
+/// 304 when the viewer has this picture, else the PNG through a sender of `senders` (503 when all are busy). The 304
+/// is a head of under 200 bytes on a connection nothing was written to: one write that does not wait takes it, so the
+/// frame loop never waits for the client. Both hold their room in the reply budget while they are written.
+fn answer_shot(s: &TcpStream, have: Option<&str>, png: Arc<[u8]>, tag: &str, senders: &Arc<SenderGroup>) {
     let etag = if tag.is_empty() { String::new() } else { format!("ETag: {}\r\n", tag) };
+    // a link of its own in the reply budget, as every connection of the web remote
+    let link = oos_system::replies::shared().link();
     if !tag.is_empty() && have == Some(tag) {
-        let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-        let _ = (&*s).write_all(
-            format!("HTTP/1.1 304 Not Modified\r\n{}Cache-Control: no-store\r\nConnection: close\r\n\r\n", etag)
-                .as_bytes(),
-        );
+        let head = format!("HTTP/1.1 304 Not Modified\r\n{}Cache-Control: no-store\r\nConnection: close\r\n\r\n", etag);
+        let Ok(_reply) = link.reserve(head.len()) else {
+            return crate::net::busy_answer(s, "no room in the reply budget now");
+        };
+        let _ = crate::net::write_now(s, head.as_bytes());
         return;
     }
     let ctype = if png.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nConnection: close\r\n\r\n", ctype, png.len(), etag);
-    // a link of its own in the reply budget, as every connection of the web remote
-    let Ok(reply) = oos_system::replies::shared().link().reserve(head.len() + png.len()) else {
+    let Ok(reply) = link.reserve(head.len() + png.len()) else {
         return crate::net::busy_answer(s, "no room in the reply budget now");
     };
-    if !crate::net::send_in_background(s, head, png, reply) {
+    if !crate::net::send_in_background(s, senders, head, png, reply) {
         crate::net::busy_answer(s, "both sender threads busy");
     }
 }
@@ -365,8 +378,8 @@ impl Drop for Live {
 impl Live {
     /// The answer to one `GET /screen.png` or `/screen.jpg` (`have`: the ETag of If-None-Match); it never encodes in
     /// the frame loop.
-    pub fn request(&self, s: &TcpStream, have: Option<String>, cv: &Canvas, jpeg: bool) {
-        self.shots.request(s, have, cv, jpeg);
+    pub fn request(&self, s: &TcpStream, have: Option<String>, cv: &Canvas, jpeg: bool, senders: &Arc<SenderGroup>) {
+        self.shots.request(s, have, cv, jpeg, senders);
     }
 
     /// Every pass of the frame loop, before the requests: a copy for the encoder when it is time, 304 to who waited
@@ -418,5 +431,26 @@ mod tests {
         assert!(!Shots::fits(false, true, false) && !Shots::fits(false, true, true), "PNG asked, JPEG made");
         assert!(!Shots::fits(true, false, false), "JPEG asked, PNG made while the VPU works: wait for the JPEG");
         assert!(Shots::fits(true, false, true), "the VPU failed: PNG for everyone");
+    }
+
+    /// Break it catches: the 304 of an unchanged picture written with a blocking write and a timeout of 1 s, which a
+    /// client that reads nothing paid for in the frame loop.
+    #[test]
+    fn a_304_is_written_without_waiting() {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let senders = Arc::new(SenderGroup::default());
+        answer_shot(&s, Some("\"t-1\""), Arc::from(&b"png"[..]), "\"t-1\"", &senders);
+        assert_eq!(s.write_timeout().unwrap(), None, "no blocking write with a timeout");
+        assert_eq!(senders.running(), 0, "no sender for a 304");
+        drop(s);
+        let mut got = String::new();
+        c.read_to_string(&mut got).unwrap();
+        assert!(
+            got.starts_with("HTTP/1.1 304 Not Modified\r\nETag: \"t-1\"\r\n") && got.ends_with("\r\n\r\n"),
+            "{got}"
+        );
     }
 }

@@ -237,24 +237,92 @@ pub const MAX_SENDERS: usize = 2;
 pub const SEND_TIMEOUT_S: u64 = 30;
 pub static SENDERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// A large answer in the background; `reply` is its room in the reply budget (`replies`), given back when it is
-/// written or the write fails. False when too many run already, or no thread could be started.
+/// The sender threads of one server (the web remote): `close`, when the server is switched off, shuts their
+/// connections, so each one's write fails at once and the thread ends, giving back its body and its room in the reply
+/// budget. A closed group starts no more senders; the server takes a new one when it opens again.
+#[derive(Debug)]
+pub struct SenderGroup {
+    state: std::sync::Mutex<Running>,
+    /// how long one write may block (`SEND_TIMEOUT_S`; a test sets it far out, so the time a loaded computer takes
+    /// does not decide it, ADR 0020)
+    pub timeout: Duration,
+}
+
+/// The senders of a `SenderGroup`.
+#[derive(Debug, Default)]
+struct Running {
+    closed: bool,
+    next: u64,
+    /// the connection of each sender running, by its id
+    conns: Vec<(u64, TcpStream)>,
+}
+
+impl Default for SenderGroup {
+    fn default() -> SenderGroup {
+        SenderGroup::with(Duration::from_secs(SEND_TIMEOUT_S))
+    }
+}
+
+impl SenderGroup {
+    pub fn with(timeout: Duration) -> SenderGroup {
+        SenderGroup { state: std::sync::Mutex::new(Running::default()), timeout }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Running> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A sender for `s` joins; None when the group is closed or the socket cannot be shared.
+    fn join(&self, s: &TcpStream) -> Option<u64> {
+        let mut g = self.lock();
+        let c = s.try_clone().ok().filter(|_| !g.closed)?;
+        g.next += 1;
+        let id = g.next;
+        g.conns.push((id, c));
+        Some(id)
+    }
+
+    fn leave(&self, id: u64) {
+        self.lock().conns.retain(|(i, _)| *i != id);
+    }
+
+    /// The senders running now.
+    pub fn running(&self) -> usize {
+        self.lock().conns.len()
+    }
+
+    /// The server is switched off: no more senders, and the connections of those running are shut.
+    pub fn close(&self) {
+        let mut g = self.lock();
+        g.closed = true;
+        for (_, c) in g.conns.drain(..) {
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// A large answer in the background, a sender of `group`; `reply` is its room in the reply budget (`replies`), given
+/// back when it is written, the write fails or the group is closed. False when too many run already, the group is
+/// closed, or no thread could be started.
 pub fn send_in_background(
     s: &TcpStream,
+    group: &std::sync::Arc<SenderGroup>,
     head: String,
     body: impl AsRef<[u8]> + Send + 'static,
     reply: crate::replies::Reservation,
 ) -> bool {
-    answer_in_background(s, reply, move || (head, body))
+    answer_in_background(s, group, reply, move || (head, body))
 }
 
 /// An answer made and sent in the background, one of the `MAX_SENDERS`: `make` gives its head and body there (an
 /// answer that takes a while to make, as GET /update's state). `reply` is the room reserved for it before it was made
-/// (`replies`); an answer that comes out larger asks for the rest, and is answered 503 when the budget refuses it. The
-/// room is given back when the answer is written or the write fails. False when too many run already, or no thread
-/// could be started; then `make` is not called.
+/// (`replies`); an answer that comes out larger asks for the rest, and is answered 409 or 503 when the budget refuses
+/// it. The room is given back when the answer is written, the write fails or `group` is closed (which shuts the
+/// connection). False when too many run already, the group is closed, or no thread could be started; then `make` is
+/// not called.
 pub fn answer_in_background<B: AsRef<[u8]>>(
     s: &TcpStream,
+    group: &std::sync::Arc<SenderGroup>,
     mut reply: crate::replies::Reservation,
     make: impl FnOnce() -> (String, B) + Send + 'static,
 ) -> bool {
@@ -264,12 +332,17 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
         SENDERS.fetch_sub(1, SeqCst);
         return false;
     }
+    let Some(id) = group.join(s) else {
+        SENDERS.fetch_sub(1, SeqCst);
+        return false;
+    };
+    let (group, mine) = (group.clone(), group.clone());
     let t = std::thread::Builder::new().name("web-send".into()).spawn(move || {
         crate::system::lower_priority();
         let (head, body) = make();
         match reply.resize(head.len() + body.as_ref().len()) {
             Ok(()) => {
-                let _ = c.set_write_timeout(Some(Duration::from_secs(SEND_TIMEOUT_S)));
+                let _ = c.set_write_timeout(Some(group.timeout));
                 use std::io::Write;
                 let _ = c.write_all(head.as_bytes());
                 let _ = c.write_all(body.as_ref());
@@ -286,9 +359,11 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
             }
         }
         drop(reply);
+        group.leave(id);
         SENDERS.fetch_sub(1, SeqCst);
     });
     if t.is_err() {
+        mine.leave(id);
         SENDERS.fetch_sub(1, SeqCst);
         return false;
     }
@@ -367,8 +442,14 @@ impl RefusalLog {
 
 static REFUSALS: std::sync::Mutex<RefusalLog> = std::sync::Mutex::new(RefusalLog::new());
 
+/// Every refusal `log_refusal` was given, also those the log left out, as "<code> <why>" (for the tests).
+#[cfg(any(test, feature = "testkit"))]
+pub static NOTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Logs a refusal of the web remote through the process's `RefusalLog`.
 pub fn log_refusal(status: &str, peer: Option<std::net::IpAddr>, why: &str) {
+    #[cfg(any(test, feature = "testkit"))]
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{} {why}", status.split(' ').next().unwrap_or("")));
     let line = REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).note(status, peer, why, Instant::now());
     if let Some(line) = line {
         eprintln!("{line}");
@@ -383,12 +464,11 @@ pub fn flush_refusals() {
     }
 }
 
-/// `status` with the text `msg` on a connection nothing was written to yet (a short answer, which its empty send
-/// buffer takes at once).
+/// `status` with the text `msg` on a connection nothing was written to yet, in one write that does not wait (a short
+/// answer, which its empty send buffer takes at once; what it does not take is lost, the frame loop never waits).
 fn plain_answer(s: &TcpStream, status: &str, msg: &str) {
-    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-    use std::io::Write;
-    let _ = (&*s).write_all(
+    let _ = write_now(
+        s,
         format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
             Cache-Control: no-store\r\nConnection: close\r\n\r\n{}",
