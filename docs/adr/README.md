@@ -120,6 +120,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0104](code/0104-auto-memory-depth-has-a-record-policy-extended-by-default-screen-at-the-same-rate.md) | code | Auto memory depth has a record policy, Extended by default, Screen at the same rate | proposed |
 | [0105](process/0105-the-update-checks-signatures-and-inflates-with-vetted-crates.md) | process | The update checks signatures, hashes and inflates with vetted crates | proposed |
 | [0106](system/0106-the-scope-checks-a-release-statement-the-release-job-signs-after-attesting.md) | system | The scope checks a release statement that the release job signs after attesting the image | proposed |
+| [0107](code/0107-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md) | code | The remote transports share one reply budget, per link and in all | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents
