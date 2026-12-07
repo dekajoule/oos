@@ -1411,6 +1411,7 @@ static PIPE: OnceLock<Pipe> = OnceLock::new();
 /// that stays in flight while another source runs, until the first step with the hardware drops it (another view).
 pub fn set_enabled(on: bool) {
     crate::board::pipe::register(workers);
+    crate::scanout::register(presentation);
     let was = ENABLED.swap(on, std::sync::atomic::Ordering::Relaxed);
     if was && !on {
         if let Some(p) = PIPE.get() {
@@ -1479,6 +1480,12 @@ pub fn pipe() -> Option<&'static Pipe> {
         return None;
     }
     Some(PIPE.get_or_init(|| Pipe::start(crate::placement::little_count().unwrap_or(WORKERS), true, counters())))
+}
+
+/// The ledger of the pipe once it was started, without starting it: the outputs charge their scan-out buffers in it
+/// (scanout.rs, `scanout::register`).
+fn presentation() -> Option<Arc<dyn crate::scanout::Charges>> {
+    PIPE.get().map(|p| Arc::new(ledger::Presentation(p.pool.ledger().clone())) as Arc<dyn crate::scanout::Charges>)
 }
 
 /// `pipe` as the acquisition thread sees it (`board::pipe::workers`).

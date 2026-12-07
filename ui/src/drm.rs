@@ -1,13 +1,15 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Minimal DRM/KMS output without libdrm: two dumb buffers, mode set on the DSI panel (else the first connected
-//! connector), page flips (vsync) with a fallback to SETCRTC. The previous CRTC state is restored on exit. An HDMI
-//! monitor gets a second output on the same DRM file (one DRM master) and its own CRTC (`Display::hdmi`), showing
-//! the panel picture scaled to its mode. In the board's DTS the panel (DSI) is wired to VOP-little only and HDMI
-//! to VOP-big only, so the two never compete for a CRTC.
+//! Minimal DRM/KMS output without libdrm: three dumb buffers, mode set on the DSI panel (else the first connected
+//! connector), page flips (vsync) with a fallback to SETCRTC. Each buffer is charged before a picture is made in it
+//! and released only once the flip after it retired it (`scanout::Scanout`); with every buffer in use the picture
+//! holds. The previous CRTC state is restored on exit. An HDMI monitor gets a second output on the same DRM file (one
+//! DRM master) and its own CRTC (`Display::hdmi`), showing the panel picture scaled to its mode. In the board's DTS
+//! the panel (DSI) is wired to VOP-little only and HDMI to VOP-big only, so the two never compete for a CRTC.
 
 use crate::gfx::Canvas;
+use crate::scanout::{Filler, Scanout, HELPERS};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, IntoRawFd};
@@ -207,14 +209,16 @@ pub struct Display {
     mode: ModeInfo,
     saved: Option<Crtc>,
     bufs: Vec<Buf>,
-    front: usize,
-    /// the buffer shown before `front`: still on the screen until the flip to `front` is done
-    prev: usize,
+    /// who uses each buffer: the one shown, those waiting for their flip, those being filled
+    scan: Scanout,
     /// page flips asked for with an event whose event has not been read yet (normally 0 or 1; more only after a late
     /// event, which must not count for the flip after it)
     flips_out: u32,
     /// how often a flip event came later than `wait_flip` waited (said on stderr at 1, 2, 4, ...)
     flips_late: u32,
+    /// a charge reads the flip events that came (`read_in_step`): on the timer clock, where nothing else reads them
+    /// between steps; not on the flip clock, where the frame loop's wait wakes on them and `frame_due` reads them
+    read_in_step: bool,
     use_flip: bool,
     /// the vblank event asked for (`ask_vblank`) and not read yet: when it was asked for
     vblank_asked: Option<std::time::Instant>,
@@ -224,6 +228,8 @@ pub struct Display {
     vblank_ok: bool,
     /// scaled output (HDMI): the map from the canvas, built for the first canvas size
     fit: Option<crate::gfx::Fit>,
+    /// scaled output: the buffers whose bars are black for `fit` (a bit each)
+    bars: u32,
 }
 
 /// DRM connector types (drm_mode.h).
@@ -273,18 +279,19 @@ impl Display {
             mode,
             saved,
             bufs: Vec::new(),
-            front: 0,
-            prev: 0,
+            scan: Scanout::new(0),
             flips_out: 0,
             flips_late: 0,
+            read_in_step: true,
             use_flip: true,
             vblank_asked: None,
             vblank: None,
             vblank_ok: true,
             fit: None,
+            bars: 0,
         };
         // on any error the buffers made so far are freed again (the HDMI search retries)
-        match d.alloc().and_then(|_| d.set_crtc(0)) {
+        match d.alloc().and_then(|_| d.show_first()) {
             Ok(()) => Ok(d),
             Err(e) => {
                 d.saved = None;
@@ -430,7 +437,44 @@ impl Display {
                 map: map as *mut u32,
             });
         }
+        self.scan = Scanout::new(self.bufs.len());
         Ok(())
+    }
+
+    /// The mode set with the first buffer, black.
+    fn show_first(&mut self) -> io::Result<()> {
+        let i = self.charge(Filler::Cpu).ok_or_else(|| io::Error::other("no free buffer"))?;
+        self.set_crtc(i)?;
+        self.scan.show(i);
+        Ok(())
+    }
+
+    /// A free buffer charged for `filler`'s picture (`Scanout::charge`), once the ledger of the draw path is found,
+    /// the flip events already there are read and the buffers of reaped helpers are back; None: every buffer is in
+    /// use, the picture holds.
+    fn charge(&mut self, filler: Filler) -> Option<usize> {
+        if !self.scan.attached() {
+            if let Some(l) = crate::scanout::ledger() {
+                self.scan.attach(l);
+            }
+        }
+        // on the timer clock the flips whose events have come retire their buffers first, without waiting: nothing
+        // else reads them before the GPU route's next charge, and a late event read only by `wait_flip` would leave
+        // the shown buffer and two queued ones charged for ever. Not on the flip clock: the vblank event read here
+        // would no longer wake the frame loop's wait nor be timed by `frame_due`, which reads the flips' events too.
+        // Only an output with flip events asked for reads the file: the monitor's flips ask for none, and the events
+        // on its copy of the file are the panel's
+        while self.read_in_step && self.flips_out > 0 && self.read_events(0) {}
+        let abandoned = self.scan.abandoned;
+        self.scan.reaped(HELPERS.reaped());
+        let (i, held) = (self.scan.charge(filler), self.scan.held);
+        if i.is_none() && held.is_power_of_two() {
+            eprintln!("oos-ui: every scan-out buffer in use, the picture held ({} times)", held);
+        }
+        if self.scan.abandoned != abandoned && self.scan.abandoned.is_power_of_two() {
+            eprintln!("oos-ui: scan-out buffers of a reaped GPU helper released ({} so far)", self.scan.abandoned);
+        }
+        i
     }
 
     fn set_crtc(&mut self, i: usize) -> io::Result<()> {
@@ -477,6 +521,10 @@ impl Display {
         };
         let (flips, vblank) = crate::pacing::drm_events(&buf[..n]);
         self.flips_out = self.flips_out.saturating_sub(flips);
+        // flips complete in the order they were asked for: each retires the buffer shown before it
+        for _ in 0..flips {
+            self.scan.flipped();
+        }
         if vblank.is_some() {
             (self.vblank, self.vblank_asked) = (vblank, None);
         }
@@ -508,9 +556,27 @@ impl Display {
         self.vblank.take()
     }
 
+    /// Whether a charge reads the flip events that came: on (the default) while the frame clock is on its timer, off
+    /// on the flip clock, whose wait and `frame_due` read the DRM file (`Device::frame_due`).
+    pub fn read_in_step(&mut self, on: bool) {
+        self.read_in_step = on;
+    }
+
     /// A page flip whose event has not come yet: the panel takes no new picture before it.
     pub fn flip_pending(&self) -> bool {
         self.flips_out > 0
+    }
+
+    /// The last charge found every buffer in use: this step's picture was not sent to the output, the one it shows
+    /// holds (a screenshot waits for a step whose picture was sent).
+    pub fn holding(&self) -> bool {
+        self.scan.holding
+    }
+
+    /// A GPU helper may still be making a picture in one of the buffers (its frame not collected, the helper not
+    /// reaped): the output is not closed before (`Device::hdmi_watch`).
+    pub fn in_gpu_work(&self) -> bool {
+        self.scan.helper_filling(HELPERS.reaped())
     }
 
     /// The DRM file, readable when an event came (the frame loop's wait).
@@ -524,9 +590,11 @@ impl Display {
         m.clock as f64 * 1000.0 / (m.htotal as f64 * m.vtotal as f64).max(1.0)
     }
 
-    /// Copies the canvas into the back buffer and shows it at the next vblank.
+    /// Copies the canvas into a free buffer, once the last flip is done, and shows it at the next vblank; with every
+    /// buffer in use the picture holds.
     pub fn present(&mut self, cv: &Canvas) {
-        let back = self.back();
+        self.wait_flip();
+        let Some(back) = self.charge(Filler::Cpu) else { return };
         let b = &self.bufs[back];
         let stride = (b.pitch / 4) as usize;
         let w = (cv.w.min(self.width)) as usize;
@@ -553,20 +621,20 @@ impl Display {
         self.bufs.len()
     }
 
-    /// The buffer the next picture goes into, once the last flip is done.
-    pub fn back(&mut self) -> usize {
-        self.wait_flip();
-        (self.front + 1) % self.bufs.len()
+    /// A buffer neither shown nor waiting to be nor being filled, charged for the running GPU helper's next frame: it
+    /// fills it without waiting for the flip. None: every buffer is in use, the picture holds. A frame the helper
+    /// does not finish keeps its buffer charged until the helper is reaped.
+    pub fn free(&mut self) -> Option<usize> {
+        self.charge(Filler::Helper(HELPERS.started()))
     }
 
-    /// A buffer neither shown nor waiting to be: the GPU fills it without waiting for the flip.
-    pub fn free(&self) -> usize {
-        (0..self.bufs.len()).find(|&i| i != self.front && i != self.prev).unwrap_or((self.front + 1) % self.bufs.len())
-    }
-
-    /// Shows buffer `back` (filled by `present` or by the GPU) at the next vblank, once the last flip is done.
+    /// Shows buffer `back` (filled by `present` or by the GPU, charged) at the next vblank, once the last flip is done.
+    /// A buffer not charged for a picture is not shown.
     pub fn flip(&mut self, back: usize) {
         self.wait_flip();
+        if !self.scan.filled(back) {
+            return;
+        }
         let b = &self.bufs[back];
         if self.use_flip {
             let mut pf =
@@ -574,7 +642,7 @@ impl Display {
             match ioc(&self.fd, PAGE_FLIP, &mut pf) {
                 Ok(()) => {
                     self.flips_out += 1;
-                    (self.prev, self.front) = (self.front, back);
+                    self.scan.queue(back);
                     return;
                 }
                 // the last flip still in the kernel (its event late): this frame by SETCRTC, flips go on after it
@@ -585,8 +653,11 @@ impl Display {
                 }
             }
         }
-        let _ = self.set_crtc(back);
-        (self.prev, self.front) = (self.front, back);
+        // a mode set returns with its buffer on the screen; a late flip's buffer stays charged until its event
+        match self.set_crtc(back) {
+            Ok(()) => _ = self.scan.show(back),
+            Err(_) => self.scan.unshown(back),
+        }
     }
 
     /// HDMI: the canvas scaled into the mode with its aspect ratio (black bars), shown at the next vblank. The flip
@@ -594,13 +665,15 @@ impl Display {
     pub fn present_scaled(&mut self, cv: &Canvas) {
         if self.fit.as_ref().is_none_or(|f| f.src != (cv.w, cv.h)) {
             self.fit = Some(crate::gfx::Fit::new(cv.w, cv.h, self.width, self.height));
-            // the bars: both buffers black once
-            for b in &self.bufs {
-                unsafe { std::ptr::write_bytes(b.map as *mut u8, 0, b.size) };
-            }
+            self.bars = 0;
         }
-        let back = self.free();
+        let Some(back) = self.charge(Filler::Cpu) else { return };
         let b = &self.bufs[back];
+        // the bars: each buffer black once, when it is charged (never one in use)
+        if self.bars & 1 << back == 0 {
+            unsafe { std::ptr::write_bytes(b.map as *mut u8, 0, b.size) };
+            self.bars |= 1 << back;
+        }
         // made just above when there was none
         let Some(fit) = self.fit.as_ref() else { return };
         let stride = (b.pitch / 4) as usize;
@@ -616,15 +689,26 @@ impl Display {
         self.flip_quiet(back);
     }
 
+    /// Without flip events, the kernel accepting a flip or a mode set proves the flip before it completed (it refuses
+    /// a flip while one is in work: EBUSY); assumed from the kernel's atomic helpers, not verified on hardware.
     fn flip_quiet(&mut self, back: usize) {
+        if !self.scan.filled(back) {
+            return;
+        }
         let b = &self.bufs[back];
         let mut pf = PageFlip { crtc_id: self.crtc_id, fb_id: b.fb, flags: 0, reserved: 0, user_data: 0 };
         match ioc(&self.fd, PAGE_FLIP, &mut pf) {
-            Ok(()) => (self.prev, self.front) = (self.front, back),
-            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
+            Ok(()) => {
+                self.scan.settled();
+                self.scan.queue(back);
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => self.scan.unshown(back),
             Err(_) => {
                 if self.set_crtc(back).is_ok() {
-                    (self.prev, self.front) = (self.front, back);
+                    self.scan.settled();
+                    self.scan.show(back);
+                } else {
+                    self.scan.unshown(back);
                 }
             }
         }
@@ -640,7 +724,8 @@ impl Display {
         ioc(&self.fd, GETCONNECTOR, &mut gc).is_ok() && gc.connection == 1
     }
 
-    /// Turns the output off and frees it (HDMI unplugged or oos-ui ending).
+    /// Turns the output off and frees it (HDMI unplugged or oos-ui ending). Not while a helper may still write one of
+    /// its buffers (`in_gpu_work`): the caller waits for that (the monitor), or the helper is gone (the end).
     pub fn close(mut self) {
         let mut c = Crtc {
             set_connectors_ptr: 0,
@@ -675,6 +760,7 @@ impl Display {
                 let _ = ioc(&self.fd, SETCRTC, &mut s);
             }
         }
+        self.scan.close();
         for b in self.bufs.drain(..) {
             unsafe { libc::munmap(b.map as *mut libc::c_void, b.size) };
             let mut fb = b.fb;
@@ -682,5 +768,127 @@ impl Display {
             let mut h = b.handle;
             let _ = ioc(&self.fd, DESTROY_DUMB, &mut h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// An output on `fd` with no DRM behind it: three buffers' uses, nothing mapped.
+    fn output(fd: File) -> Display {
+        Display {
+            fd,
+            width: 0,
+            height: 0,
+            crtc_id: 0,
+            conn_id: 0,
+            mode: ModeInfo::default(),
+            saved: None,
+            bufs: Vec::new(),
+            scan: Scanout::new(3),
+            flips_out: 0,
+            flips_late: 0,
+            read_in_step: true,
+            use_flip: true,
+            vblank_asked: None,
+            vblank: None,
+            vblank_ok: true,
+            fit: None,
+            bars: 0,
+        }
+    }
+
+    /// A DRM_EVENT_CRTC_SEQUENCE for vblank `seq` (`drm_event_crtc_sequence`, 32 bytes).
+    fn vblank_event(seq: u64) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[..4].copy_from_slice(&3u32.to_ne_bytes());
+        e[4..8].copy_from_slice(&32u32.to_ne_bytes());
+        e[24..].copy_from_slice(&seq.to_ne_bytes());
+        e
+    }
+
+    /// The panel: the first picture shown, then `flips` flips asked for with their events, every buffer in use.
+    fn full_panel(fd: File, flips: u32) -> Display {
+        let mut panel = output(fd);
+        let first = panel.charge(Filler::Cpu).unwrap();
+        panel.scan.show(first);
+        for _ in 0..flips {
+            let i = panel.charge(Filler::Cpu).unwrap();
+            assert!(panel.scan.queue(i));
+            panel.flips_out += 1;
+        }
+        panel
+    }
+
+    /// A DRM_EVENT_FLIP_COMPLETE as the kernel writes it (`drm_event_vblank`, 32 bytes).
+    fn flip_event() -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[..4].copy_from_slice(&2u32.to_ne_bytes());
+        e[4..8].copy_from_slice(&32u32.to_ne_bytes());
+        e
+    }
+
+    // Break it catches (review of #932): on the timer clock nothing reads the panel's flip events between steps; a
+    // flip that completed after `wait_flip` gave up, and the one accepted after it, keep the shown buffer and two
+    // queued ones charged, so `free` finds none, the GPU route sends no frame, nothing flips and the screen holds for
+    // ever. Also: the monitor, on a copy of the same DRM file, reading (and losing) the panel's events.
+    #[test]
+    fn free_reads_the_flip_events_that_came() {
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let rx = File::from(std::os::fd::OwnedFd::from(rx));
+        let mut monitor = output(rx.try_clone().unwrap());
+        // on the timer clock (the default): the first picture by the mode set; a flip whose event was late, then
+        // the next one accepted
+        let mut panel = full_panel(rx, 2);
+        let first = panel.scan.shown().unwrap();
+        assert_eq!(panel.free(), None, "every buffer in use, no event yet: the picture holds");
+        assert!(panel.holding());
+        // both flips complete; their events wait in the file
+        tx.write_all(&flip_event()).unwrap();
+        tx.write_all(&flip_event()).unwrap();
+        assert!(monitor.free().is_some());
+        assert_eq!(monitor.scan.held, 0);
+        let b = panel.free().expect("the events read before the charge free the buffers they retire");
+        assert!(!panel.holding());
+        assert_eq!((panel.flips_out, b), (0, first), "both events read by the panel, none by the monitor");
+        assert!(panel.scan.shown().is_some_and(|s| s != first));
+    }
+
+    // Break it catches (review of #932, round 2): on the flip clock a charge that reads the DRM file takes the
+    // vblank event asked for with the flip's: the frame loop's wait no longer wakes on it, and `frame_due` times it
+    // only at the next wake-up, which delays the step and moves the pacer's anchor.
+    #[test]
+    fn on_the_flip_clock_free_leaves_the_events_to_the_frame_loop() {
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let mut panel = full_panel(File::from(std::os::fd::OwnedFd::from(rx)), 2);
+        panel.read_in_step(false);
+        tx.write_all(&flip_event()).unwrap();
+        tx.write_all(&vblank_event(42)).unwrap();
+        tx.write_all(&flip_event()).unwrap();
+        assert_eq!(panel.free(), None, "the picture holds this step");
+        assert_eq!((panel.flips_out, panel.take_vblank()), (2, None), "nothing read in the step");
+        // `frame_due` on the flip clock: the events are still there, the vblank with them
+        assert!(panel.read_events(0), "the file still wakes the frame loop's wait");
+        assert_eq!((panel.flips_out, panel.take_vblank()), (0, Some(42)));
+        assert!(panel.free().is_some(), "the retired buffers are free for the next step");
+    }
+
+    // Break it catches (review of #932): a monitor unplugged while the helper still makes a frame in one of its
+    // buffers, closed at once: its charge given back and its buffers unmapped while the helper may write them.
+    #[test]
+    fn an_output_with_a_frame_in_helper_work_is_not_closable() {
+        let (rx, _tx) = std::io::pipe().unwrap();
+        let mut monitor = output(File::from(std::os::fd::OwnedFd::from(rx)));
+        let first = monitor.charge(Filler::Cpu).unwrap();
+        monitor.scan.show(first);
+        assert!(!monitor.in_gpu_work());
+        // sent to a helper that is never reaped in this test
+        let b = monitor.charge(Filler::Helper(u64::MAX)).unwrap();
+        assert!(monitor.in_gpu_work(), "its frame not collected: the helper may still write the buffer");
+        // collected and flipped (`flip_scaled`): the helper is done with it
+        assert!(monitor.scan.queue(b));
+        assert!(!monitor.in_gpu_work());
     }
 }
