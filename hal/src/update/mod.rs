@@ -56,6 +56,15 @@ pub fn release_keys() -> Vec<[u8; 32]> {
     pkg::parse_keys(RELEASE_KEYS)
 }
 
+/// Whether this scope installs only checked releases: `RELEASES_ONLY = on` in the system settings, read as `oos-conf`
+/// reads them: the image's defaults, then /oos/system.conf, the last line of the key wins. `OOS_CONF_FILES` names
+/// other files, as for `oos-conf`.
+pub fn releases_only() -> bool {
+    let files = std::env::var("OOS_CONF_FILES").unwrap_or_else(|_| "/etc/oos/system.conf /oos/system.conf".into());
+    let text: Vec<String> = files.split_whitespace().filter_map(|f| std::fs::read_to_string(f).ok()).collect();
+    crate::conf_value(&text.join("\n"), RELEASES_ONLY) == Some("on")
+}
+
 /// One image the state knows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {

@@ -52,10 +52,13 @@ package signature, and an update offered over the web page or from a USB stick s
 |---|---|---|
 | a release: the statement checks against a key of `keys/release.pub` | `provenance: release v0.3.0 of dekajoule/oos (release key ..., attestation ...)` | goes on |
 | no statement (a build of anyone, every release before this record) | `provenance: not a release of dekajoule/oos (no release signature); install it only if you know who built it` | goes on; refused when `update.releases_only = on` |
-| a statement by a release key this build does not know (a newer key) | `provenance: NOT CHECKED: says release v..., signed by release key ..., which this build does not know` | as no statement |
+| a statement by a release key this build does not know (a newer key) | `provenance: NOT CHECKED: a release statement by release key ..., which this build does not know (its release is not shown)` | as no statement |
 | a statement that does not hold: changed, malformed, or not signed by the known key it names | `REFUSED: RELEASE SIGNATURE INVALID ...` or `RELEASE STATEMENT INVALID (...)` | always refused |
 
+- A tag that no known release key vouches for is never repeated: the scope shows the key id, not the claimed release.
 - The shell and the job log also print `package sha256 <64 hex digits>`, the line of `SHA256SUMS` to compare with.
+  `oos-update verify` says what a package is and refuses a false statement, but does not apply the switch below:
+  whether this scope would install it is what `oos-update install` (a dry run without `--execute`) says.
   The web page keeps its first line (`signature ok, ...`) and adds the provenance as the second; a refusal is its
   409 `REFUSED: <reason>`. From a USB stick the dry run (`oos-update install FILE` without `--execute`) shows both
   lines before anything is written.
@@ -85,8 +88,10 @@ package signature, and an update offered over the web page or from a USB stick s
     timestamps where the SET was. A scope whose root is older than a release's signing material cannot check it, and
     the update that brings the new root is that release: a hard check locks the scope out, a soft one is the
     unchecked path again.
-  - **Two files.** The attestation names the package's digest, so the bundle cannot be in the package: the web page
-    and the shell would need a second file (or a new package format the old scopes refuse).
+  - **Carrying the bundle.** The scope gets one file. The bundle could ride inside the package only if the image
+    were attested instead of the package and the bundle appended outside the signed header, which the package format
+    of the scopes in the field refuses (the image has to end where the header says); otherwise it is a second file
+    to upload and to keep with the package on a stick.
 - **(b) The release statement (taken).** One Ed25519 check more with the crates of ADR 0105, no new crate, about 250
   lines with the packer; older scopes keep the further lines and ignore them. What it costs: a key of our own, which
   ADR 0103 avoided. Its secret lives only in the release environment; losing it costs nothing that a new key in the
@@ -112,6 +117,14 @@ package signature, and an update offered over the web page or from a USB stick s
 - The first release built with a key in `keys/release.pub` is a release to the scopes that run it; the scopes before
   it see "not a release" (or "NOT CHECKED") for it.
 - A new release key comes in a release signed by the old one; the old key leaves `keys/release.pub` one release later.
+- **Downgrade.** The statement does not change the downgrade check: an older build, release or not, still needs
+  `--downgrade`, which only the shell gives. A genuine older release passes the statement check, so
+  `update.releases_only` does not keep out a release with a known flaw; the build-time check does, while the state
+  knows the installed build (update.md, "Not covered").
+- **First install from the stock system.** The USB stick's `.GEL` and `oos-update gel-install` do not read the
+  statement: the stock system runs that install, and the `.GEL` keeps the package the image job made. Its provenance
+  is checked on a computer (`gh attestation verify` or `tools/release-verify.py`, ADR 0103) before it goes on the
+  stick; from the first OOS start on, every update is checked on the scope.
 - With `update.releases_only = on`, a development build (`boot/build-dev-image.sh`, the device test) installs only with
   `--any-build` from the shell, not from the web page.
 - The update state keeps the checked release with the image; System > Update and `oos-update status` show it. The

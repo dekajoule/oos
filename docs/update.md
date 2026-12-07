@@ -289,10 +289,12 @@ covers these lines too. Its public part is in `keys/release.pub`, apart from the
 |---|---|---|
 | statement checks against `keys/release.pub` | `provenance: release v0.3.0 of dekajoule/oos (release key ..., attestation ...)` | goes on |
 | no statement | `provenance: not a release of dekajoule/oos (no release signature); install it only if you know who built it` | goes on, unless only releases are taken |
-| statement by a release key this build does not know | `provenance: NOT CHECKED: says release v..., signed by release key ..., which this build does not know` | as no statement |
+| statement by a release key this build does not know | `provenance: NOT CHECKED: a release statement by release key ..., which this build does not know (its release is not shown)` | as no statement |
 | statement changed, malformed, or not signed by the known key it names | `RELEASE SIGNATURE INVALID ...`, `RELEASE STATEMENT INVALID (...)` | refused, always |
 
-`oos-update install` and `verify` also print `package sha256 <hex>`, to compare with the release's `SHA256SUMS`. The web
+`oos-update install` and `verify` also print `package sha256 <hex>`, to compare with the release's `SHA256SUMS`.
+`verify` says what a package is and refuses a false statement, but does not apply `update.releases_only`; the dry run of
+`install` says whether this scope would take it. A release an unknown key claims is not repeated. The web
 page answers with the provenance on its second line, or 409 `REFUSED: <reason>`. From a USB stick, the dry run
 `oos-update install /mnt/usb/FILE` shows both lines before `--execute` writes anything.
 

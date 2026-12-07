@@ -153,6 +153,14 @@ fn assemble(
         let rsig = super::release::sign(&r.seed, &m);
         m.extra.push(("rsig".into(), rsig));
     }
+    sign_manifest(seed, &m, image)
+}
+
+/// The package of `m` and `image`, its header signed with `seed` as it stands (`m.key` is the id of `seed`'s key).
+/// Anyone who holds a trusted key can do this with any lines: what a reader takes from such a header is held by its
+/// own checks (`verify_header`, `release::provenance`).
+pub fn sign_manifest(seed: &[u8; 32], m: &Manifest, image: &[u8]) -> Result<Vec<u8>, String> {
+    let m = Manifest { key: key_id(&ed25519::public_key(seed)), ..m.clone() };
     let text = m.signed_text();
     let sig = ed25519::sign(seed, text.as_bytes());
     let mut out = format!("{}sig {}\n\n", text, hex(&sig)).into_bytes();

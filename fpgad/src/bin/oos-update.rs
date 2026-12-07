@@ -200,18 +200,12 @@ fn need_data(a: &Args) {
 }
 
 /// The release statement of a checked header, and the package's SHA-256 to compare with a release's SHA256SUMS. Exits
-/// on a false statement, and on any package but a checked release when the scope takes only releases.
-fn provenance(a: &Args, p: &[u8], m: &pkg::Manifest) {
-    let only = !a.flag("--any-build") && conf(update::RELEASES_ONLY).as_deref() == Some("on");
+/// on a false statement, and with `only` (an install while the scope takes only releases) on anything but a checked
+/// release.
+fn provenance(p: &[u8], m: &pkg::Manifest, only: bool) {
     let pv = update::release::admit(m, &update::release_keys(), only).unwrap_or_else(|e| die(&e));
     out!("{}", pv.line());
     out!("package sha256 {}", hex(&update::hash::sha256(p)));
-}
-
-/// A key of the system settings (`oos-conf`: the image's defaults, then /oos/system.conf); None without it.
-fn conf(key: &str) -> Option<String> {
-    let o = std::process::Command::new("/bin/oos-conf").arg(key).output().ok()?;
-    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 fn read_file(p: &str) -> Vec<u8> {
@@ -230,7 +224,8 @@ fn main() {
                 Ok((h, img)) => {
                     let m = &h.manifest;
                     out!("{}: signature ok (key {}), build {}, {} bytes", f, hex(&m.key), m.build, m.size);
-                    provenance(&a, &p, m);
+                    // what the package is, not whether this scope would install it (`install` says that)
+                    provenance(&p, m, false);
                     match card::check_image(img) {
                         Ok(i) => out!("image '{}', loader id {} ok", i.name, hex(&i.id)),
                         Err(e) => die(&format!("image: {}", e)),
@@ -327,7 +322,7 @@ fn install(a: &Args) {
     let header = pkg::verify_header(&p, &keys);
     // a header that does not check is refused below, with its reason
     if let Ok(h) = &header {
-        provenance(a, &p, &h.manifest);
+        provenance(&p, &h.manifest, !a.flag("--any-build") && update::releases_only());
     }
     let announced = header.is_ok_and(|h| kexec::announced(&h.manifest));
     // a card file on the build machine cannot be started

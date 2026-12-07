@@ -28,8 +28,9 @@ pub const LINES: [&str; 3] = ["release", "attestation", "rsig"];
 pub enum Provenance {
     /// No release statement: a package signed for OOS, built by anyone who holds a trusted key.
     None,
-    /// A statement signed by a release key this build does not list (a newer release key): not checked.
-    UnknownKey { tag: String, key: [u8; 8] },
+    /// A statement signed by a release key this build does not list (a newer release key): not checked, so its tag
+    /// is not repeated.
+    UnknownKey { key: [u8; 8] },
     /// A release of dekajoule/oos: the statement checked against a release key of this build.
     Release { tag: String, attestation: [u8; 32], key: [u8; 8] },
 }
@@ -43,9 +44,9 @@ impl Provenance {
                                  you know who built it"
                     .into()
             }
-            Provenance::UnknownKey { tag, key } => format!(
-                "provenance: NOT CHECKED: says release {}, signed by release key {}, which this build does not know",
-                tag,
+            Provenance::UnknownKey { key } => format!(
+                "provenance: NOT CHECKED: a release statement by release key {}, which this build does not know (its \
+                 release is not shown)",
                 hex(key)
             ),
             Provenance::Release { tag, attestation, key } => format!(
@@ -120,7 +121,7 @@ pub fn provenance(m: &Manifest, keys: &[[u8; 32]]) -> Result<Provenance, String>
         return bad("rsig is not a key id and a signature");
     };
     let Some(pk) = keys.iter().find(|pk| key_id(pk) == key) else {
-        return Ok(Provenance::UnknownKey { tag, key });
+        return Ok(Provenance::UnknownKey { key });
     };
     if !ed25519::verify(pk, text(m).as_bytes(), &sig) {
         return Err(format!(
@@ -167,10 +168,7 @@ mod tests {
 
     /// The package's own signature again (the community key is public: anyone can do this after a change).
     fn resign(m: &Manifest) -> Manifest {
-        let text = m.signed_text();
-        let sig = ed25519::sign(&SEED, text.as_bytes());
-        let p = [format!("{}sig {}\n\n", text, hex(&sig)).as_bytes(), b"image"].concat();
-        manifest(&p)
+        manifest(&crate::update::pkg::sign_manifest(&SEED, m, b"image").unwrap())
     }
 
     #[test]
@@ -206,6 +204,21 @@ mod tests {
         assert!(matches!(p, Provenance::UnknownKey { .. }) && p.line().contains("NOT CHECKED"));
         assert!(admit(&m, &other, true).is_err());
         assert!(provenance(&m, &[]).is_ok_and(|p| matches!(p, Provenance::UnknownKey { .. })));
+        assert!(!p.line().contains("v0.3.0"), "a tag nothing checked is not repeated: {}", p.line());
+    }
+
+    #[test]
+    fn a_statement_signed_with_the_package_key_is_no_release() {
+        // the community key's secret is public: a statement it signs is a statement by an unknown release key
+        let r = Release { seed: SEED, tag: "v0.3.0", attestation: ATT };
+        let p = build_release(&SEED, &r, "20261207-120000", "6.12.115+", b"image", &[]).unwrap();
+        let rk = [ed25519::public_key(&REL)];
+        let key = key_id(&ed25519::public_key(&SEED));
+        assert_eq!(provenance(&manifest(&p), &rk), Ok(Provenance::UnknownKey { key }));
+        // and the tree never lists a package key as a release key
+        let package_keys = crate::update::trusted_keys();
+        assert!(crate::update::release_keys().iter().all(|k| !package_keys.contains(k)));
+        assert!(!crate::update::release_keys().is_empty());
     }
 
     #[test]
