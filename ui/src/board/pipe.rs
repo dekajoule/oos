@@ -235,6 +235,8 @@ pub struct Ask {
     /// the board's plan of its source, from which with the workers' own projection follows the screen step the batch
     /// is meant for; None where the board has none
     pub source: Option<Source>,
+    /// the bytes of one of its records as read (0: not known): a new view's cost follows the last one's by them
+    pub bytes: u64,
 }
 
 /// The board's plan of a batch's source (`Ask::source`): how long one record lasts, and how long after the first the

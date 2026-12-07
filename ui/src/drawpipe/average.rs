@@ -184,4 +184,40 @@ mod tests {
             }
         }
     }
+
+    // Break it catches: a dense frame in Average folded on the workers other than the record path folds its screen
+    // record (min/max pairs on one route, point samples on the other), or not point-sampled at all.
+    #[test]
+    fn a_dense_average_run_equals_the_record_paths_fold() {
+        use crate::model::{tscales, AcqMode, Model, HDIV};
+        let mut m = Model { acq: AcqMode::Average, avg_count: 16, trig_level: 0.0, ..Model::default() };
+        m.tscale = tscales().iter().position(|&x| (x as f64 - 1e-6).abs() < 1e-9).unwrap();
+        let window = m.time_per_div() as f64 * HDIV as f64;
+        let mut seed = 3u64;
+        for per in [4.0, 16.0] {
+            let (dt, len) = (window / 3600.0 / per, (3600.0 * per) as usize + 4000);
+            let (mut fused, mut recs) = (Run::new(0, 16, 0), Run::new(0, 16, 0));
+            for k in 0..6 {
+                let v = (0..len)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let ph = (i as f64 - len as f64 / 2.0 + k as f64 * 0.3) / (900.0 * per);
+                        ph.sin() as f32 + ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.3
+                    })
+                    .collect();
+                let ch = [v, Vec::new(), Vec::new(), Vec::new()];
+                let mut f = crate::board::Frame { seq: k + 1, dt, pre: len / 2, ch, ..Default::default() };
+                let rec = crate::wave::to_record(&std::sync::Arc::new(f.clone()), &m, 3600, window, -window / 2.0);
+                assert!(!rec.pairs, "{per} samples a point: min/max pairs");
+                recs.push(&rec.ch, rec.triggered);
+                super::super::average_frame(&mut fused, &mut f, &m);
+            }
+            assert_eq!((fused.frames, fused.triggered), (recs.frames, recs.triggered));
+            let (mut a, mut b): ([Vec<f32>; NCH], [Vec<f32>; NCH]) = Default::default();
+            (a[0], b[0]) = (vec![0.1; 3600], vec![0.1; 3600]);
+            fused.apply(&mut a);
+            recs.apply(&mut b);
+            assert!(a[0].iter().zip(&b[0]).all(|(x, y)| x.to_bits() == y.to_bits()), "{per} samples a point");
+        }
+    }
 }

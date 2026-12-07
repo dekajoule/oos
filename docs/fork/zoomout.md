@@ -51,7 +51,11 @@ predates the fork. The fork's batch pipeline and sparse path neither cause nor f
 In dots mode a peak-detect pair is not two samples but the range of the samples it stands for. It is drawn as one
 vertical span over the columns it covers, from its minimum to its maximum.
 
-- `wave::Record::pairs`, set by `to_record` when it builds the pairs (not in High Res, which averages).
+- `wave::Record::pairs`, set by `to_record` when it builds the pairs (not in High Res, which averages, nor for a frame
+  of samples in the software Average, which is point-sampled: `wave::avg_points`). An envelope (FPGA compression, roll)
+  and a frame the FPGA averaged keep their pairs in Average. The record keeps the mode it was taken in
+  (`Record::point_sampled`): a capture stopped in Normal or Peak detect keeps its pairs when it is drawn again in
+  Average. The zone trigger reads the pairs of a point-sampled record (`wave::extremes`).
 - `Phosphor::draw_ex(.., pairs)`: with `m.dots && pairs` one span per pair. Vectors and plain dots unchanged.
 - Callers pass `rec.pairs`: `drawpipe::draw_frame`, `ui.rs` (main and zoom, running and stopped). `sparse::draw` passes
   false (interpolated points).

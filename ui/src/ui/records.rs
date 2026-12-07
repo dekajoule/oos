@@ -439,6 +439,7 @@ impl Ui {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         }
     }

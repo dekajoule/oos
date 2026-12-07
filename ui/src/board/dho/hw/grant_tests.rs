@@ -32,8 +32,8 @@ struct Grants {
     fed: Mutex<Vec<u32>>,
     /// readers that draw each batch while the next one is read: a batch fed is charged until the next comes
     lag: AtomicBool,
-    /// the board's source plan of each admission, armed ahead or not
-    sources: Mutex<Vec<(bool, Option<pipe::Source>)>>,
+    /// the board's source plan of each admission, armed ahead or not, and the bytes of its records
+    sources: Mutex<Vec<(bool, Option<pipe::Source>, u64)>>,
     /// the record of each funded admission (`fund`)
     records: Mutex<Vec<Arc<Record>>>,
     /// the places reserved in `ledger` when each admission was asked: the work before it its target is worked back
@@ -47,7 +47,7 @@ impl pipe::Workers for Grants {
     }
     fn admit(&self, ask: pipe::Ask) -> Option<(u32, pipe::Reservation)> {
         self.caps.lock().unwrap().push(ask.cap);
-        self.sources.lock().unwrap().push((ask.ahead, ask.source));
+        self.sources.lock().unwrap().push((ask.ahead, ask.source, ask.bytes));
         self.before.lock().unwrap().push(self.ledger.reserved());
         let n = self.grant.load(Relaxed).min(ask.cap);
         if !self.fund.load(Relaxed) {
@@ -112,15 +112,21 @@ impl Run {
 
     /// `new` with a trigger every `period_fs`.
     fn with_period(grant: u32, period_fs: i128) -> Self {
+        Self::with_model(grant, period_fs, |_| {})
+    }
+
+    /// `with_period` with CH1 alone at 5 ns/div, then `f`.
+    fn with_model(grant: u32, period_fs: i128, f: impl FnOnce(&mut Model)) -> Self {
         let mut m = Model { tscale: tscales().iter().position(|&t| t == 5e-9).unwrap(), ..Default::default() };
         for (c, ch) in m.ch.iter_mut().enumerate() {
             ch.on = c == 0;
         }
+        f(&mut m);
         let want = settings(&m, false);
         let p = oos_hal::dho::seq::record_geometry(&want).unwrap();
         let scene = Scene {
             volts: Box::new(|_, _| 0.0),
-            la: None,
+            la: want.la.is_some().then(|| Box::new(|_| 0x1234u16) as Box<dyn Fn(f64) -> u16>),
             first_fs: 1_000_000_000,
             period_fs: Some(period_fs),
             auto_fs: None,
@@ -512,8 +518,8 @@ fn the_source_plan_follows_the_record_and_the_grant() {
     assert!(short.ns(500) >= 25_000_000 && short.ns(5) == 5 * short.record_ns, "{:?}", short);
 }
 
-// Break it catches: an admission without the board's source plan where the board knows the record (armed ahead, or
-// fresh after a batch of the same settings), or one with the plan of another record.
+// Break it catches: an admission without the board's source plan or the bytes of its records (armed ahead or fresh,
+// both with the configured record), or one with those of another record.
 #[test]
 fn every_admission_brings_the_plan_of_its_record() {
     let mut r = Run::new(5);
@@ -524,8 +530,31 @@ fn every_admission_brings_the_plan_of_its_record() {
     r.pass(5, 5);
     let p = r.l.config.current.as_ref().map(|(_, p)| *p).expect("configured");
     let sources = r.workers.sources.lock().unwrap().clone();
-    let known = Some(plan::source(&p));
-    assert_eq!(sources, [(false, None), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
+    let (b, ..) = r.l.batch.fresh.clone().expect("read");
+    let known = (Some(plan::source(&p)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
+    assert!(known.1 > 0);
+    let ahead: Vec<_> = sources.iter().map(|&(ahead, s, bytes)| (ahead, (s, bytes))).collect();
+    assert_eq!(ahead, [(false, known), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
+}
+
+// Break it catches (review of #926): a fresh arm's admission planned with the nominal record of its settings
+// (`seq::record_geometry`) instead of the configured one. With the LA and an analog channel shown the rate is half
+// (`la::prep`, the points the same): the grant took records half as long as they are, aimed at steps too early and
+// planned the fill after the wrong record.
+#[test]
+fn a_fresh_admission_with_the_la_plans_the_configured_record() {
+    let mut r = Run::with_model(5, 1_000_000_000, |m| m.la.on = true);
+    plan::force_prearm(Some(false));
+    r.l.pass();
+    r.l.pass();
+    let (s, p) = r.l.config.current.clone().expect("configured");
+    assert!(s.la.as_ref().is_some_and(|l| l.analog_shown), "the LA with CH1 shown");
+    let nominal = oos_hal::dho::seq::record_geometry(&s).unwrap();
+    assert_eq!((p.memsel, p.rate * 2), (nominal.memsel, nominal.rate), "the configured record at half the rate");
+    assert_eq!(plan::source(&p).record_ns, 2 * plan::source(&nominal).record_ns);
+    let (b, ..) = r.l.batch.fresh.clone().expect("read");
+    let known = (false, Some(plan::source(&p)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
+    assert_eq!(*r.workers.sources.lock().unwrap(), [known, known], "two fresh admissions of the configured record");
 }
 
 // Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: ten armed, one read; the HAL host case

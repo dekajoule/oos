@@ -159,6 +159,51 @@ pub fn frame_peak(f: &Frame, m: &Model) -> bool {
     m.acq == AcqMode::Peak && 1.0 / f.dt < m.max_srate() * 0.999
 }
 
+/// Whether frame `f`, taken under `m`, is point-sampled at any number of samples a point instead of folded into min/max
+/// pairs: a frame of samples in the software Average, not an envelope (FPGA compression) and not one the FPGA averaged
+/// (`Frame::hw_avg`, which the software average leaves alone and which keeps its pairs). Its record keeps it
+/// (`Record::point_sampled`): a stopped capture is drawn again in the mode it was taken in, whatever the mode is now.
+pub fn avg_points(f: &Frame, m: &Model) -> bool {
+    m.acq == AcqMode::Average && !f.envelope && !f.hw_avg
+}
+
+/// How the acquisition behind a frame was taken, for reading the frame again (`resample`): whether a trigger was found
+/// in it, and whether it is point-sampled (`avg_points`).
+#[derive(Clone, Copy, Debug)]
+pub struct Taken {
+    pub triggered: bool,
+    pub points: bool,
+}
+
+impl Taken {
+    /// Frame `f` taken now, under `m`.
+    pub fn now(f: &Frame, m: &Model, triggered: bool) -> Taken {
+        Taken { triggered, points: avg_points(f, m) }
+    }
+
+    /// As record `rec` was taken, whatever the mode is now.
+    pub fn of(rec: &crate::wave::Record) -> Taken {
+        Taken { triggered: rec.triggered, points: rec.point_sampled }
+    }
+}
+
+/// The points of record `rec` (taken under `m`) as what qualifies an acquisition by its extremes reads them, the zone
+/// trigger: where `rec` point-samples a dense frame (`Record::point_sampled`), the min/max pairs of the same samples at
+/// the same trigger point and window, as a record taken in Normal holds them, so a pulse between two point samples is
+/// still seen; else its own points. Only the picture and the fold of the Average take the point samples.
+pub fn extremes<'a>(rec: &'a crate::wave::Record, m: &Model) -> std::borrow::Cow<'a, [Vec<f32>; NCH]> {
+    let n = rec.ch.iter().map(Vec::len).max().unwrap_or(0);
+    match rec.raw.as_ref() {
+        Some(raw) if rec.point_sampled && n > 0 && rec.dt / raw.frame.dt >= 2.0 => {
+            // the trigger point as the redraw in STOP finds it again from the window (`captured_record_view`)
+            let ti = raw.i0 as f64 - raw.t0 / raw.frame.dt;
+            let taken = Taken { points: false, ..Taken::of(rec) };
+            std::borrow::Cow::Owned(resample(&raw.frame, m, n, rec.dt * n as f64, rec.t0, ti, taken).ch)
+        }
+        _ => std::borrow::Cow::Borrowed(&rec.ch),
+    }
+}
+
 /// Whether the fast display path draws frame `f` from its screen record (`to_record`) rather than from its samples:
 /// in High res each point is the mean of the samples behind it, and a Peak detect frame below the full rate holds
 /// minimum and maximum in turn (`frame_peak`), which are drawn as the record's pairs. Peak at the full rate holds plain
@@ -206,7 +251,7 @@ pub fn to_record(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64)
     } else {
         found.unwrap_or(f.pre as f64)
     };
-    resample(f, m, n, window, t_first, ti, found.is_some())
+    resample(f, m, n, window, t_first, ti, Taken::now(f, m, found.is_some()))
 }
 
 /// Rebuild a display window from the retained acquisition without retriggering.
@@ -218,7 +263,7 @@ pub fn resample(
     window: f64,
     t_first: f64,
     ti: f64,
-    triggered: bool,
+    taken: Taken,
 ) -> crate::wave::Record {
     let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
     let dt = window / n.max(1) as f64;
@@ -226,8 +271,13 @@ pub fn resample(
     // a Peak detect frame below the full rate holds minimum and maximum in turn (`frame_peak`): pairs at any number of
     // samples a point, or the points would interpolate between a minimum and a maximum (and miss a spike between
     // two points)
+    // Average point-samples a frame of samples at any density: the mean of min/max pairs is a band as wide as the
+    // noise, not a thin trace (above the points' Nyquist rate a signal aliases). That the stock firmware's Average
+    // does the same is assumed, not yet verified on hardware. The pairs of an envelope (FPGA compression) stay pairs.
+    // Whether the frame was taken in Average comes with it (`Taken::points`), not from the mode now: a capture taken
+    // in Normal or Peak and drawn again in STOP after a switch to Average keeps its pairs
     let peak = frame_peak(f, m);
-    let pairs = (dt / f.dt >= 2.0 || peak) && m.acq != AcqMode::HiRes;
+    let pairs = (dt / f.dt >= 2.0 || peak) && m.acq != AcqMode::HiRes && !taken.points;
     let mut ch: [Vec<f32>; NCH] = Default::default();
     for c in 0..NCH {
         let v = &f.ch[c];
@@ -319,7 +369,20 @@ pub fn resample(
     } else {
         crate::wave::SampleKind::Raw
     };
-    crate::wave::Record { t0: t_first, dt, ch, triggered, partial: f.partial, raw, la, pairs, peak, input }
+    let (triggered, point_sampled) = (taken.triggered, taken.points);
+    crate::wave::Record {
+        t0: t_first,
+        dt,
+        ch,
+        triggered,
+        partial: f.partial,
+        raw,
+        la,
+        pairs,
+        peak,
+        point_sampled,
+        input,
+    }
 }
 
 #[cfg(test)]
@@ -523,6 +586,45 @@ mod peak_below_the_full_rate {
         for p in pts.chunks(2).filter(|p| p.iter().all(|x| x.is_finite())) {
             assert!(p[0] < p[1], "{p:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dense_average {
+    use super::*;
+
+    // Break it catches: a record of several samples a point in Average made of min/max pairs, whose average is a band
+    // as wide as the noise instead of a thin trace; and an envelope (FPGA compression) or a frame the FPGA averaged
+    // point-sampled in Average.
+    #[test]
+    fn a_dense_average_record_holds_point_samples_not_min_max_pairs() {
+        // 1 us/div at 0.8 ns: 3.5 samples a point; no edge at the level, so the window stays at the hardware point
+        let mut m = Model { trig_level: 5.0, ..Model::default() };
+        m.tscale = tscales().iter().position(|&x| (x as f64 - 1e-6).abs() < 1e-9).unwrap();
+        let (n, dt, mut x) = (20_000usize, 0.8e-9, 99u32);
+        let v: Vec<f32> = (0..n)
+            .map(|k| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (k as f32 / 900.0).sin() + ((x >> 8) as f32 / (1 << 24) as f32 - 0.5) * 0.5
+            })
+            .collect();
+        let f = Arc::new(Frame { seq: 1, dt, pre: n / 2, ch: [v.clone(), vec![], vec![], vec![]], ..Frame::default() });
+        let (window, t_first) = (m.time_per_div() as f64 * HDIV as f64, -(m.time_per_div() as f64) * HDIV as f64 / 2.0);
+        assert!(window / 3600.0 / dt > 3.0);
+        assert!(to_record(&f, &m, 3600, window, t_first).pairs, "Normal: min/max pairs");
+        m.acq = AcqMode::Average;
+        let r = to_record(&f, &m, 3600, window, t_first);
+        assert!(!r.pairs && r.input == crate::wave::SampleKind::Raw);
+        // each point the linear interpolation of the samples at its place, bit for bit
+        for (k, y) in r.ch[0].iter().enumerate() {
+            let want = oos_dsp::interp::linear(&v, (n / 2) as f64 + (t_first + k as f64 * r.dt) / dt).unwrap();
+            assert_eq!(y.to_bits(), want.to_bits(), "point {k}");
+        }
+        let env = Arc::new(Frame { envelope: true, ..(*f).clone() });
+        assert!(to_record(&env, &m, 3600, window, t_first).pairs, "an envelope keeps its pairs");
+        let hw = Arc::new(Frame { hw_avg: true, ..(*f).clone() });
+        let r = to_record(&hw, &m, 3600, window, t_first);
+        assert!(r.pairs && !r.point_sampled, "a frame the FPGA averaged keeps its pairs");
     }
 }
 
