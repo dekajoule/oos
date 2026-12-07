@@ -532,9 +532,9 @@ measurements use it, and RUN restores it until a new eligible record arrives. A 
 diagnostic deadline for UI takeover without a deadline for an absent trigger. Its queued record stays available and
 it stays unarmed after the diagnostic. Every pass the screen holds ends the deadline, also one that only reads a view
 again, so a hold released under the same press reports nothing. `:SYSTem:STATe?` shows the takeover as
-`single takeover none|waiting|taken|missed`; a late hold keeps `missed`. A RUN or SINGLE ends the takeover and its
-deadline, in every mode, as soon as the request no longer shows the completed SINGLE, so a STOP after `:SINGle;:RUN`
-is no takeover.
+`single takeover none|waiting|taken|missed`; a late hold keeps `missed`. A request that no longer shows the completed
+SINGLE (a RUN, a SINGLE, or an edit that publishes a new stamp while held, such as CLEAR) ends the takeover and its
+deadline, in every mode, so a STOP after `:SINGle;:RUN` is no takeover and a held edit leaves no `waiting` behind.
 The automatic ADC core trim writes offsets, so it waits while a completed SINGLE's record is the one shown, as it does
 in STOP, until the next RUN or SINGLE. These policies are host-tested, not yet verified on hardware.
 

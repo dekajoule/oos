@@ -481,28 +481,28 @@ impl<P: port::Port> Loop<P> {
 
     /// STOP (`stop.rs`) at the top of a pass, in every mode: the hold, once, with the newest frame read raw where it is
     /// wanted (the views are read again from the stored record later in the pass), and what the hardware confirmed of
-    /// it; a hold also ends the takeover deadline of the SINGLE completed under `stamp`, and a request (`want`) that no
-    /// longer shows that SINGLE ends its takeover. The screen's hold and final-frame request as read; None when a
+    /// it; a hold also ends the takeover deadline of the SINGLE completed under `stamp`, and a request (`want`), held or
+    /// not, that no longer shows that SINGLE ends its takeover and its deadline. The screen's hold and final-frame request as read; None when a
     /// failed read ends the pass.
     fn hold_step(&mut self, last_read: Option<&batch::Fresh>, want: &Settings, stamp: u64) -> Option<(bool, u64)> {
         let (hold, final_req, deep_want) = {
             let g = lock(&self.out);
             (g.hold, g.final_req, g.deep_raw)
         };
-        if hold {
+        if single_wants_more(want, self.batch.single_done, stamp) {
+            // the request no longer shows the completed SINGLE (a RUN, a SINGLE, an edit with a new stamp, held or not;
+            // roll, scan and segments included): its takeover and its deadline are over
+            self.batch.single_wait = None;
+            self.stop.set_takeover(Takeover::None);
+        } else if hold && self.batch.single_wait.is_some_and(|(st, _)| st == stamp) {
             // the screen holds: it took the record of the SINGLE completed under this press, whose deadline ends here
             // (also on the passes that only read views again)
-            if self.batch.single_wait.take().is_some_and(|(st, _)| st == stamp) {
-                self.stop.set_takeover(Takeover::Taken);
-            }
-        } else {
-            // a RUN or SINGLE taken: what the hardware confirmed of the STOP before is over, and so is the takeover of
-            // a SINGLE the request no longer shows (roll, scan and segments included)
+            self.batch.single_wait = None;
+            self.stop.set_takeover(Takeover::Taken);
+        }
+        if !hold {
+            // a RUN or SINGLE taken: what the hardware confirmed of the STOP before is over
             self.stop.running();
-            if single_wants_more(want, self.batch.single_done, stamp) {
-                self.batch.single_wait = None;
-                self.stop.set_takeover(Takeover::None);
-            }
         }
         if hold && self.stop.paused && !self.armed.unconfirmed {
             // a STOP while arming is still paused from the one before (roll, scan, segments, or a RUN that waited at

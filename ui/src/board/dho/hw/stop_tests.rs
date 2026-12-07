@@ -723,3 +723,27 @@ fn every_stop_of_segments_has_its_state_and_every_run_ends_it() {
         assert_eq!(l.stop.stop_seen(), Stop::Running, "RUN {round}");
     }
 }
+
+// Break it catches: a held edit that publishes a new stamp before the first hold pass consuming the completed SINGLE's
+// deadline while the takeover stays `waiting` for as long as the screen stays stopped
+#[test]
+fn a_held_edit_before_the_first_hold_pass_leaves_no_stale_takeover() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    lock(&l.out).want.as_mut().unwrap().single = true;
+    l.pass();
+    assert_eq!(l.stop.takeover(), Takeover::Waiting);
+    {
+        let mut g = lock(&l.out);
+        (g.hold, g.stamp) = (true, 1);
+    }
+    l.pass();
+    assert_eq!(l.stop.takeover(), Takeover::None, "the request no longer shows the SINGLE");
+    assert!(l.batch.single_wait.is_none());
+    oos_hal::dho::boot::Clock::sleep_us(&mut l.clock, 3_000_000);
+    for _ in 0..3 {
+        l.pass();
+        assert_eq!(l.stop.takeover(), Takeover::None, "held: nothing stale");
+    }
+    assert!(!lock(&l.out).status.contains("takeover"));
+}
