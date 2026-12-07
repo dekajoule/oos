@@ -78,7 +78,7 @@ fn acquire_demo(job: DemoJob) -> DemoResult {
             window,
             job.model.delay as f64 - window * 0.5,
             ti,
-            rec.triggered,
+            crate::wave::Taken::now(&frame, &job.model, rec.triggered),
         )
     });
     let time = match source {
@@ -232,6 +232,8 @@ impl Ui {
             return Some(Arc::clone(cached));
         }
         let window = view.0 as f64 * HDIV as f64;
+        // the samples are the same acquisition's: read as taken in Peak detect or in Average or not, whatever the mode
+        // is now (`Taken::of`)
         let mut display = crate::wave::resample_record(
             &raw.frame,
             &self.m,
@@ -239,10 +241,8 @@ impl Ui {
             window,
             view.1 as f64 - window * 0.5,
             -origin / raw.frame.dt,
-            rec.triggered,
+            crate::wave::Taken::of(rec),
         );
-        // the samples are the same acquisition's: taken in Peak detect or not, whatever the mode is now
-        display.peak = rec.peak;
         if !self.src.is_hw() && !raw.conditioned {
             for c in 0..NCH {
                 condition(&self.m, c, &mut display.ch[c], display.dt);
@@ -331,6 +331,98 @@ mod tests {
         let first = ui.captured_view((ui.m.time_per_div(), ui.m.delay)).unwrap();
         assert!(Arc::ptr_eq(&first, &ui.captured_view((ui.m.time_per_div(), ui.m.delay)).unwrap()));
     }
+    /// A capture taken in Normal or Peak detect and drawn again in STOP after a switch to Average (a new delay, the
+    /// zoom) keeps its min/max pairs, and a capture taken in Average stays point-sampled: how a stopped capture is drawn
+    /// follows the mode it was taken in (`Record::point_sampled`). Break it catches: the mode now decided it, and a 1 V
+    /// glitch of a Normal or Peak capture showed as 0.08 V after the delay moved in Average.
+    #[test]
+    fn a_stopped_capture_is_drawn_in_the_mode_it_was_taken_in() {
+        let top = |v: &[f32]| v.iter().filter(|y| y.is_finite()).fold(f32::MIN, |a, &y| a.max(y));
+        for taken in [AcqMode::Normal, AcqMode::Peak, AcqMode::Average] {
+            let mut ui = crate::ui::testkit::demo_ui();
+            (ui.m.run, ui.m.ch[0].on, ui.m.ch[0].bw, ui.m.ch[0].coupling) =
+                (RunState::Stop, true, BW_FULL, Coupling::Dc);
+            ui.m.trig_level = 10.0;
+            // 10 us/div at 1 ns: 27.8 samples a point; a glitch of one sample 20.013 us after the trigger
+            ui.m.tscale = tscales().iter().position(|&t| (t - 10e-6).abs() < 1e-12).unwrap();
+            ui.m.acq = taken;
+            let mut data = vec![0.0; 200_000];
+            data[120_013] = 1.0;
+            let ch = [data, Vec::new(), Vec::new(), Vec::new()];
+            let frame = Arc::new(crate::board::Frame { seq: 3, dt: 1e-9, pre: 100_000, ch, ..Default::default() });
+            let rec = crate::wave::to_record(&frame, &ui.m, 3600, 100e-6, -50e-6);
+            assert_eq!((rec.pairs, rec.point_sampled), (taken != AcqMode::Average, taken == AcqMode::Average));
+            ui.last[0] = Some(rec);
+            ui.m.acq = AcqMode::Average;
+            ui.m.delay = 1e-6;
+            ui.step(0.02);
+            let rec = ui.last[0].as_ref().unwrap();
+            assert!((rec.t0 + 49e-6).abs() < 1e-10, "{taken:?}: not drawn again at the new delay");
+            // the zoom pane at 1 us/div (2.8 samples a point) the same way
+            let detail = ui.captured_record_view(rec, (1e-6, 20e-6)).unwrap();
+            for (what, r) in [("main", rec), ("zoom", detail.as_ref())] {
+                if taken == AcqMode::Average {
+                    assert!(r.point_sampled && !r.pairs, "{what}: an Average capture as min/max pairs");
+                } else {
+                    assert!(r.pairs && !r.point_sampled, "{taken:?} {what}: point-sampled in Average");
+                    assert_eq!(top(&r.ch[0]), 1.0, "{taken:?} {what}: the glitch");
+                }
+            }
+        }
+    }
+
+    /// A Peak detect capture below the full rate with fewer than two samples a point, drawn again in STOP after a
+    /// switch to Normal, Average or High res (a new delay, the zoom), keeps its min/max pairs and a one-sample glitch
+    /// its full height; a Normal capture of the same samples drawn again in Peak gets no pairs: whether the samples are
+    /// minimum and maximum in turn follows the mode the capture was taken in (`Record::peak`, `Taken::peak`). Break it
+    /// catches: the mode now decided it (`frame_peak`), the glitch was interpolated away, or a Normal capture became
+    /// pairs.
+    #[test]
+    fn a_stopped_peak_capture_keeps_its_pairs_in_another_mode() {
+        let top = |v: &[f32]| v.iter().filter(|y| y.is_finite()).fold(f32::MIN, |a, &y| a.max(y));
+        for (taken, now) in [
+            (AcqMode::Peak, AcqMode::Normal),
+            (AcqMode::Peak, AcqMode::Average),
+            (AcqMode::Peak, AcqMode::HiRes),
+            (AcqMode::Normal, AcqMode::Peak),
+        ] {
+            let mut ui = crate::ui::testkit::demo_ui();
+            (ui.m.run, ui.m.ch[0].on, ui.m.ch[0].bw, ui.m.ch[0].coupling) =
+                (RunState::Stop, true, BW_FULL, Coupling::Dc);
+            for c in 1..NCH {
+                ui.m.ch[c].on = false;
+            }
+            ui.m.trig_level = 10.0;
+            // 1 us/div at 1.6 ns (625 MSa/s, below the full rate): 1.74 samples a point
+            ui.m.tscale = tscales().iter().position(|&t| (t - 1e-6).abs() < 1e-14).unwrap();
+            ui.m.acq = taken;
+            // minimum and maximum in turn, a glitch of one sample (a maximum) 1.6016 us after the trigger
+            let (n, dt) = (20_000usize, 1.6e-9);
+            let mut data: Vec<f32> = (0..n).map(|k| if k % 2 == 1 { 0.25 } else { 0.0 }).collect();
+            data[n / 2 + 1001] = 1.0;
+            let ch = [data, Vec::new(), Vec::new(), Vec::new()];
+            let frame = Arc::new(crate::board::Frame { seq: 3, dt, pre: n / 2, ch, ..Default::default() });
+            let rec = crate::wave::to_record(&frame, &ui.m, 3600, 10e-6, -5e-6);
+            assert_eq!((rec.pairs, rec.peak), (taken == AcqMode::Peak, taken == AcqMode::Peak), "{taken:?}");
+            ui.last[0] = Some(rec);
+            ui.m.acq = now;
+            ui.m.delay = 1e-6;
+            ui.step(0.02);
+            let rec = ui.last[0].as_ref().unwrap();
+            assert!((rec.t0 + 4e-6).abs() < 1e-10, "{taken:?} in {now:?}: not drawn again at the new delay");
+            // the zoom pane at 200 ns/div (0.35 samples a point) the same way
+            let detail = ui.captured_record_view(rec, (200e-9, 1.6e-6)).unwrap();
+            for (what, r) in [("main", rec), ("zoom", detail.as_ref())] {
+                if taken == AcqMode::Peak {
+                    assert!(r.pairs && r.peak, "{taken:?} in {now:?} {what}: the pairs are lost");
+                    assert_eq!(top(&r.ch[0]), 1.0, "{taken:?} in {now:?} {what}: the glitch");
+                } else {
+                    assert!(!r.pairs && !r.peak, "{taken:?} in {now:?} {what}: pairs a Normal capture does not hold");
+                }
+            }
+        }
+    }
+
     #[test]
     fn detail_rebuilds_from_native_samples_and_keeps_the_accepted_trigger() {
         let mut ui = long_capture();

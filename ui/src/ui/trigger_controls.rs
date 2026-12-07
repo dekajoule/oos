@@ -384,4 +384,40 @@ mod acquisition_source_tests {
         assert_eq!((ui.m.run, ui.m.status, ui.m.trigger_wave(), ui.record_mode()), before);
         assert!(ui.m.ch[0].on);
     }
+    /// A new trigger source changes what is captured: in the menu of every trigger type that has a source (and a
+    /// second one), it starts the measurement statistics over, as `:TRIGger:...:SOURce` and `:TRIGger:SOURce2` do.
+    #[test]
+    fn a_new_trigger_source_starts_the_statistics_over_in_the_menu_as_over_scpi() {
+        use crate::ui::testkit::{q, scpi_session};
+        let (mut sc, mut ui, cv) = scpi_session();
+        ui.m.meas = vec![(Meas::Vpp, WaveId::Ch(0))];
+        let counted = |ui: &mut Ui| {
+            for _ in 0..4 {
+                ui.step(0.05);
+            }
+            assert!(ui.results.rows.first().is_some_and(|r| r.n > 0), "{:?}: no results", ui.m.trig_type);
+        };
+        let cleared = |ui: &Ui| ui.results.rows.iter().all(|r| r.n == 0);
+        let mut tried = 0;
+        for t in TRIG_TYPES {
+            ui.set_trig_type(t);
+            for it in ui.trigger_items().into_iter().filter(|&it| matches!(it, Item::TrigSrc | Item::TrigSrc2)) {
+                let secondary = it == Item::TrigSrc2;
+                counted(&mut ui);
+                ui.adjust(it, 1);
+                assert!(cleared(&ui), "{:?} {:?}: the menu kept the statistics", t, it);
+                counted(&mut ui);
+                let WaveId::Ch(c) = (if secondary { ui.m.trigger_wave2() } else { ui.m.trigger_wave() }) else {
+                    panic!("{:?} {:?}: a channel as the source", t, it)
+                };
+                let cmd = format!(":TRIGger:{} CHAN{}", if secondary { "SOURce2" } else { "EDGE:SOURce" }, 2 - c % 2);
+                assert_eq!(q(&mut sc, &mut ui, &cv, &cmd), "", "{}", cmd);
+                assert!(cleared(&ui), "{:?}: {} kept the statistics", t, cmd);
+                tried += 1;
+            }
+        }
+        // the types with a source of their own: all but Bus, whose sources are the decoder's; Delay and Setup/Hold
+        // have a second one
+        assert_eq!(tried, TRIG_TYPES.len() - 1 + 2);
+    }
 }

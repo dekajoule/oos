@@ -872,8 +872,13 @@ impl Ui {
             }
             // a hardware record the zone or protocol trigger refuses below is not yet counted, neither used nor left
             // out (ADR 0088 decision 7): a gap in the balance of `:SYSTem:PIPeline:COUNt?` (docs/scpi.md)
+            // the zone trigger reads the extremes of each record, before the Average folds it (`wave::extremes`)
+            let (m, zones) = (&self.m, self.m.zones.iter().any(|z| z.usable()));
+            let refused = |rec: &Record| {
+                zones && !crate::zone::pass(&m.zones, &crate::wave::extremes(rec, m)[..], rec.t0, rec.dt)
+            };
             match r {
-                Some(mut rec) if !crate::zone::pass(&self.m.zones, &rec.ch, rec.t0, rec.dt) => {
+                Some(mut rec) if refused(&rec) => {
                     // zone trigger: not a qualifying record
                     let _ = &mut rec;
                     self.zone_trig.drops += 1;

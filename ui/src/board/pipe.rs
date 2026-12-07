@@ -235,6 +235,8 @@ pub struct Ask {
     /// the board's plan of its source, from which with the workers' own projection follows the screen step the batch
     /// is meant for; None where the board has none
     pub source: Option<Source>,
+    /// the bytes of one of its records as read (0: not known): a new view's cost follows the last one's by them
+    pub bytes: u64,
 }
 
 /// The board's plan of a batch's source (`Ask::source`): how long one record lasts, and how long after the first the
@@ -267,6 +269,16 @@ pub trait Reserved: Send {
     fn fund(&mut self) -> bool;
     /// its batch was read and is not fed: given back, no cancellation
     fn unused(self: Box<Self>);
+    /// its batch was read: the source's stage complete
+    fn read(&mut self) {}
+    /// its batch delivered `delivered` records: its membership sealed, the places no record filled given back
+    fn seal(&mut self, delivered: u32) {
+        let _ = delivered;
+    }
+    /// the charge in their ledger of the batch's newest record, taken when it was funded, for the queue to the screen
+    fn retained(&mut self) -> Option<Box<dyn Held>> {
+        None
+    }
     /// the workers' own type again, with the batch (`Workers::feed`)
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
@@ -279,6 +291,24 @@ impl Reservation {
     /// without a reservation of the workers.
     pub fn fund(&mut self) -> bool {
         self.0.as_mut().is_none_or(|r| r.fund())
+    }
+    /// Its batch was read: its source complete, stamped in the workers' record of it.
+    pub fn read(&mut self) {
+        if let Some(r) = self.0.as_mut() {
+            r.read();
+        }
+    }
+    /// Its batch delivered `delivered` records (counted acquired): sealed once, the places no record filled given back
+    /// with no exclusion (draw-pipeline plan, step 3b, reservation and delivery).
+    pub fn seal(&mut self, delivered: u32) {
+        if let Some(r) = self.0.as_mut() {
+            r.seal(delivered);
+        }
+    }
+    /// The charge of its batch's newest record, funded with it, for the queue to the screen (`board::Kept`); None
+    /// without one (the queue charges the record itself).
+    pub fn retained(&mut self) -> Option<Box<dyn Held>> {
+        self.0.as_mut().and_then(|r| r.retained())
     }
     /// Its batch was read and is not fed.
     pub fn unused(self) {

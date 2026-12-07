@@ -302,6 +302,10 @@ the count grows. The memory depth is at most 1M in Average; a deeper choice show
 starts the average over. Once the count is reached the measurements follow a change of the signal later than the
 picture: only the records the screen takes one by one feed their average, so they settle in about the count divided
 by the screen's frame rate, tens of seconds at 1024.
+The trace is a thin line also where the record holds several samples a screen point (from about 1 us/div at Auto
+depth): each point is the sample at its place, so the noise falls with the count. A signal faster than half the
+points' rate aliases in Average; Normal or Peak detect show it as a band. The stock firmware is assumed to draw its
+Average the same way; that is not yet verified on hardware.
 
 ## High resolution
 

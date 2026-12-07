@@ -512,6 +512,7 @@ mod tests {
                 la: None,
                 pairs,
                 peak: rec_peak,
+                point_sampled: false,
                 input: Default::default(),
             });
             ui.counts.wfm_total += 1;
@@ -555,6 +556,7 @@ mod tests {
                 la: None,
                 pairs: false,
                 peak: rec_peak,
+                point_sampled: false,
                 input: Default::default(),
             });
             ui.search_events().len()
@@ -709,6 +711,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         };
         rec.ch[1] = clock.v.as_ref().clone();
@@ -773,6 +776,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         };
         ui.m.dec_src = 0;

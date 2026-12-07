@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub mod ledger;
+pub mod record;
 mod refine;
 use ledger::{Charge, Home, Ledger, Owner};
 pub use refine::refine_edge;
@@ -207,8 +208,26 @@ fn codes_route(m: &Model, f: &Frame, w: usize) -> Option<f64> {
 }
 
 /// The buffer while the drawers have it, charged to `Owner::Samples` (`Pipe::lent`): back to the acquisition thread's
-/// pool when the last share is drawn, and charged to `Owner::Transport` there until the thread takes it.
-type Lease = ledger::Lent<Box<dyn RawBatch>>;
+/// pool when the last share is drawn, and charged to `Owner::Transport` there until the thread takes it. With it the
+/// batch's record: when the last share is let go, the batch's drawing is complete (`record::Stage::Draw`).
+struct Lease {
+    lent: ledger::Lent<Box<dyn RawBatch>>,
+    record: Option<Arc<record::Record>>,
+}
+
+impl Lease {
+    fn get(&self) -> &dyn RawBatch {
+        self.lent.get().as_ref()
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(r) = &self.record {
+            r.done(record::Stage::Draw);
+        }
+    }
+}
 
 /// Records the board may keep at once (`Owner::Retained`, `board::Kept`): the queue to the screen at its bound
 /// (`board::QUEUE_MAX`), a batch of up to `QUEUE_MAX + 1` frames queued before its oldest make room (the board extends
@@ -224,24 +243,67 @@ const RETAINED: usize = 2 * crate::board::QUEUE_MAX + 2;
 const TEST_POOL: usize = 64;
 
 /// What a frame costs a worker under the current mapping: a moving average over its batches of the time from taking
-/// a batch to handing its maps on, per frame it drew (folds included), in nanoseconds; 0 while none is measured.
+/// a batch to handing its maps on, per frame it drew (folds included), in nanoseconds; 0 while none is measured. With
+/// it what it was measured on: the kind of drawing and the bytes of a record, for a new view's first grant.
 #[derive(Default)]
 struct Cost {
     gen: u64,
     ns: u64,
+    kind: Option<Kind>,
+    bytes: u64,
+}
+
+/// What a record's drawing cost depends on besides its bytes (draw-pipeline plan, step 3b: a new view's first grant):
+/// the channels drawn, lines or dots, the acquisition mode, the picture's size, and with the zoom on the second
+/// drawing into the zoom picture (`ZoomKind`). Two views of one kind draw a record at a cost in proportion to its bytes
+/// (assumed; the measured cost takes over after a batch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kind {
+    channels: [bool; NCH],
+    dots: bool,
+    acq: AcqMode,
+    size: (usize, usize),
+    zoom: Option<ZoomKind>,
+}
+
+/// What the zoom picture adds to a record's cost: its channels, its time base (the part of the record it draws) and
+/// its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ZoomKind {
+    channels: [bool; NCH],
+    tscale: usize,
+    size: (usize, usize),
+}
+
+impl Kind {
+    fn of(v: &View) -> Kind {
+        let (m, on) = (&v.m, |m: &Model| -> [bool; NCH] { std::array::from_fn(|c| m.ch[c].on) });
+        let zoom = v.zoom.as_ref().map(|(z, w, h)| ZoomKind { channels: on(z), tscale: z.tscale, size: (*w, *h) });
+        Kind { channels: on(m), dots: m.dots.yt(), acq: m.acq, size: (v.w, v.h), zoom }
+    }
 }
 
 impl Cost {
-    /// A worker's batch of view `gen`: `frames` drawn in `ns`. A new mapping starts the average over.
-    fn note(&mut self, gen: u64, frames: usize, ns: u64) {
+    /// A worker's batch of view `gen` of `kind`, records of `bytes`: `frames` drawn in `ns`. A new mapping starts the
+    /// average over.
+    fn note(&mut self, (gen, kind, bytes): (u64, Option<Kind>, u64), frames: usize, ns: u64) {
         let per = ns / frames.max(1) as u64;
         self.ns = if gen == self.gen && self.ns > 0 { (3 * self.ns + per) / 4 } else { per.max(1) };
-        self.gen = gen;
+        (self.gen, self.kind, self.bytes) = (gen, kind, bytes);
     }
 
-    /// What a frame costs under view `gen` (ns), None while nothing of it is measured (`ledger::ceiling`).
-    fn per_frame(&self, gen: u64) -> Option<u64> {
-        (gen == self.gen && self.ns > 0).then_some(self.ns)
+    /// What a frame costs under view `gen` of `kind`, records of `bytes` (ns, `ledger::ceiling`): measured under that
+    /// view; under another of the same kind the last view's cost scaled by the bytes of a record (both known); None
+    /// without a comparable sample.
+    fn per_frame(&self, gen: u64, kind: Option<Kind>, bytes: u64) -> Option<u64> {
+        if self.ns == 0 {
+            return None;
+        }
+        if gen == self.gen {
+            return Some(self.ns);
+        }
+        let comparable = kind.is_some() && kind == self.kind && bytes > 0 && self.bytes > 0;
+        comparable.then(|| (self.ns as u128 * bytes as u128 / self.bytes as u128).clamp(1, u64::MAX as u128) as u64)
     }
 }
 
@@ -266,8 +328,11 @@ pub(crate) struct Batch {
     /// when it was handed to the workers, right after the acquisition thread counted it acquired: the start of its
     /// latency (`stages::Pictures`)
     fed: Instant,
-    /// the screen step its admission meant it for (`ledger::Reservation::steps`), None without one
-    target: Option<u64>,
+    /// the `Contribution` charges its admission funded for the software Average's runs (`run_charge`); those not
+    /// used go back when the batch goes
+    runs: Mutex<Vec<Charge>>,
+    /// its record from its admission (`ledger::Reservation::record`), None without one
+    record: Option<Arc<record::Record>>,
     /// the first frame nobody has claimed; written under `lease`
     next: AtomicUsize,
     counters: &'static Counters,
@@ -308,6 +373,7 @@ impl Batch {
 
 impl Drop for Batch {
     fn drop(&mut self) {
+        lock(&self.runs).drain(..).for_each(Charge::release);
         let left = self.frames.saturating_sub(self.next.load(Ordering::Relaxed));
         self.counters.exclude_from(&self.counters.unclaimed, Cause::Unclaimed, left as u64);
         self.live.fetch_sub(1, Ordering::Release);
@@ -400,8 +466,9 @@ struct Acc {
     off: (f64, f64),
     /// when the oldest batch of the frames was fed (`Batch::fed`)
     oldest: Option<Instant>,
-    /// the earliest target step of their batches (`Batch::target`)
-    target: Option<u64>,
+    /// the record of one of their batches, the one a merge publishes (`earliest`, `Batch::record`): of those not
+    /// published when the sets were drawn or folded, the earliest target step
+    record: Option<Arc<record::Record>>,
     /// its charge to `Owner::Contribution` while it is a set drawn into (`take_set`) and not merged, folded or left
     /// out yet; None for maps kept for reuse
     charge: Option<Charge>,
@@ -411,7 +478,7 @@ impl Acc {
     fn new(gen: u64, ((w, h), (zw, zh)): Dims) -> Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
         let (used, folds, edges, off) = ([false; NCH], Vec::new(), [0; 4], (0.0, 0.0));
-        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, target: None, charge: None }
+        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, record: None, charge: None }
     }
     /// Its frames have left it (merged, folded into another set, left out): its charge goes back.
     fn release(&mut self) {
@@ -432,7 +499,7 @@ impl Acc {
         }
         self.folds.clear();
         (self.gen, self.frames, self.triggered, self.edges, self.off) = (gen, 0, 0, [0; 4], (0.0, 0.0));
-        (self.oldest, self.target) = (None, None);
+        (self.oldest, self.record) = (None, None);
     }
     /// `o` added: its maps (the ones it uses), statistics and counts.
     fn add(&mut self, o: &Acc) {
@@ -449,13 +516,19 @@ impl Acc {
         }
         self.off = (self.off.0 + o.off.0, self.off.1.max(o.off.1));
         self.oldest = oldest(self.oldest, o.oldest);
-        self.target = earliest(self.target, o.target);
+        self.record = earliest(self.record.take(), o.record.as_ref());
     }
 }
 
-/// The earlier of two target steps.
-fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    a.into_iter().chain(b).min()
+/// Of two batches' records the one a merge publishes: one not published yet before one published already (a batch
+/// split across merges must not hide another's first publication), then the earlier target step (one without a
+/// target counts as later).
+fn earliest(a: Option<Arc<record::Record>>, b: Option<&Arc<record::Record>>) -> Option<Arc<record::Record>> {
+    let key = |r: &record::Record| (r.accounted(), r.target.unwrap_or(u64::MAX));
+    match (a, b) {
+        (Some(a), Some(b)) if key(b) < key(&a) => Some(b.clone()),
+        (a, b) => a.or_else(|| b.cloned()),
+    }
 }
 
 /// The earlier of two feed times.
@@ -581,9 +654,9 @@ pub struct Pipe {
 
 /// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
 /// pixels the merge added on the caller's thread (none when the maps were swapped in; else the blocks of the maps
-/// of the channels on that hold counts, `add_map`), when the oldest batch of them was fed (`Batch::fed`), and the
-/// earliest step their batches were meant for (`Batch::target`; one set reports its oldest target until the barrier
-/// commits each batch against its own, draw-pipeline plan, step 3b).
+/// of the channels on that hold counts, `add_map`), when the oldest batch of them was fed (`Batch::fed`), and the step
+/// the batch it publishes was meant for (`record::Record::target`, `earliest`; one set publishes one batch until the
+/// barrier commits each batch against its own, draw-pipeline plan, step 3b).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Merged {
     pub frames: u64,
@@ -687,7 +760,9 @@ impl Pipe {
 
     /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
     /// ceiling (`ledger::ceiling`) for the workers, one screen step, what a frame cost them under the current mapping
-    /// and the frames they have not claimed yet, funded by a `Samples` charge among the board's pool. A batch armed
+    /// (`Cost::per_frame`: under a new one of the same kind the last cost scaled by the bytes of a record, else none and
+    /// the legal minimum) and the frames they have not claimed yet, funded by a `Samples` charge among the board's
+    /// pool. A batch armed
     /// ahead is funded before its read and subtracts no unclaimed frames: the readers' places bound its backlog instead
     /// (`Workers::admit`: when its read is funded, at most `pool - 2` other batches are with the readers, each at most
     /// one grant). The reservation is frozen for the step its batch is meant for (`ledger::target`): the board's
@@ -698,24 +773,41 @@ impl Pipe {
     /// Cost: two locks, the step clock's snapshot and a few loads, nothing per frame.
     pub fn admit(&self, ask: crate::board::pipe::Ask) -> Option<(u32, ledger::Reservation)> {
         self.declare_pool(ask.pool);
-        let gen = lock(&self.view).gen;
-        let cost = lock(&self.cost).per_frame(gen);
+        let (gen, kind) = {
+            let v = lock(&self.view);
+            (v.gen, v.view.as_deref().map(Kind::of))
+        };
+        let cost = lock(&self.cost).per_frame(gen, kind, ask.bytes);
         let unclaimed = self.counters.unclaimed.load(Ordering::Acquire);
         let workers = self.workers.len();
         let (at, now) = (self.steps.read(), self.steps.now_ns());
         let period = at.map_or_else(|| self.steps.period_ns(), |at| at.period_ns);
         let backlog = if ask.ahead { 0 } else { unclaimed };
-        let granted = ledger::ceiling(ask.cap, ask.floor, workers, period, cost, backlog);
         let ledger = self.pool.ledger();
+        // the software Average folds a run per `AVG_CLAIM` records, each charged before it is folded: the batch no
+        // longer than the runs the screen has room for (`Owner::Contribution`), else declined below the legal minimum
+        let average = kind.is_some_and(|k| k.acq == AcqMode::Average);
+        let room = ledger.bound(Owner::Contribution).saturating_sub(ledger.charged(Owner::Contribution));
+        let cap = if average { ask.cap.min((room * AVG_CLAIM).min(u32::MAX as usize) as u32) } else { ask.cap };
+        if average && room == 0 {
+            // declined before any charge is tried: counted for the owner that is full, as a refused charge would be
+            ledger.refuse(Owner::Contribution);
+        }
+        let granted =
+            ledger::ceiling(cap, ask.floor, workers, period, cost, backlog).filter(|&n| n >= ask.floor.min(ask.cap));
         let before = unclaimed + ledger.reserved();
-        let r = granted.and_then(|n| if ask.ahead { Some(ledger.pending(n)) } else { ledger.reserve(n) });
+        let runs = |n: u32| if average { n.div_ceil(AVG_CLAIM as u32) } else { 0 };
+        let r = granted.map(|n| ledger.pending(n).needs(runs(n)));
+        let r = r.and_then(|r| if ask.ahead { Some(r) } else { r.funded() });
         ledger.decide(ask.cap, r.as_ref().map_or(0, ledger::Reservation::granted));
         let r = r.map(|r| {
             let n = r.granted();
             let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
             let pre = draw.zip(ask.source).map(|(d, s)| s.ns(n).saturating_add(d));
             let target = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre));
-            r.aim(at.map_or(0, |at| at.step), target)
+            let deadline = at.zip(target).zip(draw).map(|((at, t), d)| record::Record::deadlines(at, t, d));
+            let id = (ledger.next_id(), at.map_or(0, |at| at.step), gen);
+            r.aim(record::Record::new(id, target, deadline.unwrap_or_default(), self.steps))
         });
         r.map(|r| (r.granted(), r))
     }
@@ -807,7 +899,9 @@ impl Pipe {
         let frames = raw.bytes().len().checked_div(fb).map_or(0, |n| frames.min(n));
         let next = AtomicUsize::new(first.min(frames));
         let c = self.counters;
-        let target = reserved.as_ref().and_then(|r| r.steps().1);
+        let record = reserved.as_ref().and_then(|r| r.record().cloned());
+        let mut reserved = reserved;
+        let runs = reserved.as_mut().map(ledger::Reservation::take_runs).unwrap_or_default();
         // charged to the readers before they can read it: the charge reserved before the arm, else one now
         let lease = match self.pool.lend_reserved(raw, reserved) {
             Ok(lease) => lease,
@@ -820,8 +914,12 @@ impl Pipe {
         };
         // the frames to claim leave the acquisition thread's intake (those before `first` it leaves out itself)
         Counters::hand(&c.intake, &c.unclaimed, (frames - first.min(frames)) as u64);
+        if let Some(r) = &record {
+            r.delivered(seq0, stamp);
+            r.done(record::Stage::Intake);
+        }
         let b = Arc::new(Batch {
-            lease: Mutex::new(Some(Arc::new(lease))),
+            lease: Mutex::new(Some(Arc::new(Lease { lent: lease, record: record.clone() }))),
             fb,
             frames,
             decode,
@@ -830,7 +928,8 @@ impl Pipe {
             seq0,
             newest,
             fed: Instant::now(),
-            target,
+            runs: Mutex::new(runs),
+            record,
             next,
             counters: self.counters,
             live: self.live.clone(),
@@ -993,10 +1092,10 @@ impl Pipe {
             got.frames += a.frames;
             got.triggered += a.triggered;
             got.oldest = oldest(got.oldest, a.oldest);
-            got.target = earliest(got.target, a.target);
+            got.target = a.record.as_ref().and_then(|r| r.target);
             // on the frame loop, the step clock's writer: its snapshot is whole here
             if let Some(at) = self.steps.read() {
-                self.pool.ledger().presented(got.target, at.step);
+                self.pool.ledger().presented(a.record.as_deref(), at.step);
             }
             crate::framestats::add_folds(&mut got.folds, &a.folds);
             // the step counts them used
@@ -1078,7 +1177,7 @@ fn hand(mail: &Mutex<Mail>, id: usize, seen: &mut Option<u64>, a: Option<Acc>, c
 fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, f: &mut Frame, counters: &Counters) {
     let bytes = lease.get().bytes();
     a.oldest = oldest(a.oldest, Some(b.fed));
-    a.target = earliest(a.target, b.target);
+    a.record = earliest(a.record.take(), b.record.as_ref());
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
         // without per-frame measurements a large frame is drawn from its read-out words where the board has a view of them
@@ -1107,7 +1206,7 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
 
 /// Frames `r` of batch `b` (in `lease`) decoded into `f`, their screen records as `wave::hw_record` makes them folded
 /// into one run (`average::Run`) for the software Average of view `v`; None without frames. Where the record's points
-/// are the linear interpolation of the samples (fewer than two a point, more than half a point a sample), they are
+/// are the linear interpolation of the samples (in Average at any density down to half a point a sample), they are
 /// folded as they are worked out, with `wave::resample`'s expressions, without the record.
 fn average_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, f: &mut Frame) -> Option<average::Run> {
     let bytes = lease.get().bytes();
@@ -1125,7 +1224,9 @@ fn average_frame(run: &mut average::Run, f: &mut Frame, m: &Model) {
     let window = m.time_per_div() as f64 * HDIV as f64;
     let (t_first, dt) = (m.delay as f64 - window / 2.0, window / n as f64);
     {
-        let linear = !f.roll && !f.scan && !f.envelope && dt / f.dt < 2.0 && f.dt <= 2.0 * dt;
+        // Average point-samples a frame of samples at any density (`wave::resample`, `wave::avg_points`)
+        let dense = !crate::wave::avg_points(f, m) && dt / f.dt >= 2.0;
+        let linear = !f.roll && !f.scan && !f.envelope && !dense && f.dt <= 2.0 * dt;
         if linear && m.acq != AcqMode::HiRes {
             let found = crate::wave::trigger_point(f, m, n, window, t_first);
             let ti = found.unwrap_or(f.pre as f64);
@@ -1210,8 +1311,9 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
             let ledger = Mail::lock(mail).ledger.clone();
             while let Some((r, lease)) = b.claim(AVG_CLAIM) {
                 let r = b.admitted(r, v.gen);
-                // charged before it is folded; refused (the screen took none for a while), its frames are left out
-                let Some(charge) = ledger.charge(Owner::Contribution) else {
+                // charged before it is folded: funded with the batch, else now; refused (the screen took none for a
+                // while), its frames are left out
+                let Some(charge) = lock(&b.runs).pop().or_else(|| ledger.charge(Owner::Contribution)) else {
                     b.counters.exclude_from(&b.counters.drawing, Cause::NoBuffer, r.len() as u64);
                     continue;
                 };
@@ -1222,7 +1324,11 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
                 }
             }
             if drawn > 0 {
-                lock(cost).note(v.gen, drawn, t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                lock(cost).note(
+                    (v.gen, Some(Kind::of(&v)), b.fb as u64),
+                    drawn,
+                    t.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
             }
             continue;
         }
@@ -1249,7 +1355,11 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
             spare = Some(s);
         }
         if drawn > 0 {
-            lock(cost).note(v.gen, drawn, t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            lock(cost).note(
+                (v.gen, Some(Kind::of(&v)), b.fb as u64),
+                drawn,
+                t.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            );
         }
     }
 }
