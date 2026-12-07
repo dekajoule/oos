@@ -232,8 +232,8 @@ loop (see the pull requests); unit run pending.
 
 - In `ui/src/drawpipe.rs`, workers update `Cost` once per worker batch with work drawn. Its two `u64` fields
   hold the view generation and smoothed elapsed nanoseconds per frame. A different generation starts a new average.
-  `Pipe::grant` uses worker count and a fixed 33 ms period, returning the caller's cap without a matching sample.
-  The DHO board refreshes this grant before arm or prearm and applies its trigger minimum in `hw/plan.rs`.
+  Before 3b-1, `Pipe::grant` used the worker count and a fixed 33 ms period, returning the caller's cap without a
+  matching sample; 3b-1 replaced it with the admission below.
 - In `ui/src/stages.rs`, the acquisition thread times Read and Intake per delivered batch and adds its payload
   (three cumulative `u64` counts of reads, frames and bytes). The frame loop times Step, Render and Present per
   screen step and Show at asynchronous presentation. Each stage has process-lifetime wall and thread-CPU tails,
@@ -452,6 +452,54 @@ These changes are a plan only. Whole-path capacity and timing have not been veri
   analysis result and a newly presented whole picture within the fixture's reserved steps while demand continues.
 
 Step 3b can split at the admission interface: first grant and pre-arm charge, then step targets and output ownership.
+
+**3b-1, landed: grant and pre-read charge.** The board asks `Workers::admit(cap, floor, pool, ahead)` for a fresh
+arm and again before prearm (`hw/plan.rs`). The ledger's `ceiling` is `min(cap, floor(W * P / c)) saturating_sub U`,
+with `P` from `pacing::period_ns`, `c` the view's measured cost (the plan while unmeasured) and `U` the live
+`unclaimed` count. A zero cap, a ceiling below the board's legal minimum while records are still unclaimed, or a
+refused `Samples` charge declines. An idle pipe admits the legal minimum even above one step's capacity: indivisible
+work that finishes in a later step, else such a view would never be armed and measured again. An admission is a
+`ledger::Reservation` that holds the batch's `Samples` charge from before its read. The board keeps it with the armed
+range (`Armed`), through the read, and hands it on in `Feed::reservation`; `Home::lend_reserved` lends the buffer with
+that charge. A fresh arm is funded before it is armed: the thread waits, bounded and helping, for a funded admission,
+which replaces the wait for `lent() + 2 <= POOL`. A batch armed ahead is admitted at prearm without a charge and
+funded before its read, with the same wait. Its ceiling subtracts no `U`: the reader places bound its backlog
+instead. Its read is funded only when one of the `Samples` places (`pool - 1`, two with the DHO's pool of three) is
+free, so the readers then hold at most the batch fed just before it, at most one grant; with its own records at
+most two grants are in flight. That is the contract 3b-2 builds on: a batch armed ahead meets at most `pool - 2`
+grants of backlog. What is unclaimed at prearm belongs to the batch whose place it takes, and subtracting it would
+shorten the successor below one step's work without lowering that bound. When no funding
+comes, nothing is read (a fresh batch is not armed; one armed ahead stays armed) and one blocked opportunity is
+counted. A reservation dropped before its batch is read (disarm, new settings, a failed read) is cancelled and
+counted; one read and not fed goes back unused, without a count, as in the ten-armed, one-read host case. The ledger
+keeps the latest cap and grant in one word and the blocked and cancelled counts; there is no new remote query.
+
+A first version charged the batch armed ahead at its prearm. With the board's pool of three, two reader places, the
+batch being read held one from its arm, so the successor found a place only when the batch before was drawn to its
+end: the prearm was declined on nearly every pass of a dense view, each batch then waited for a place, was armed
+fresh and filled without overlap, and the fresh ceiling subtracted the batch just fed. The unit measured 15 to 24 %
+fewer records a second at 200 ns and 1 us/div (`fork` views, two runs). Funding before the read keeps main's overlap
+and main's guarantee: the read of a batch armed ahead still waits until the batch before is back, as
+`lent() + 2 <= POOL` did.
+
+Proof: host tests `ui/src/drawpipe/grant_tests.rs` and `ui/src/board/dho/hw/grant_tests.rs` (zero arms without
+funding, a batch armed ahead held before its read, a prearm on every pass while the readers draw the batch before,
+the read batch's own reservation at prearm, the STOP replay after an unfunded pass). Verified on the unit,
+2026-12-07: arm and fill overlap the drawing again, records a second at main's level in the dense CH1 views and
+4ch-1us, the raw read again at STOP under load, and no growth of `NotTaken` or `NoBuffer` while the screen lags. Not
+verified on hardware: a STOP inside a funding wait (not observable on the unit) and a pass that reads nothing after
+the 200 ms wait. Changed on hardware: batch sizes and when a batch arms.
+
+**3b-1, landed: no admission limit on the screen's drain.** `Ui::fast_max` is gone: the screen drains up to
+`board::QUEUE_MAX` a step, oldest first, and leaves the rest queued for the next step; draining leaves no record out
+as `NotTaken`. `fast_take_next` still measures what fits a step, as a presentation service input. The thread decodes
+up to `QUEUE_MAX + 1` records of a batch on the queue route (`Shared::take`). Proof: host tests in `ui/src/wave.rs`
+and `ui/src/ui/acquisition_tests.rs`; verified on the unit, 2026-12-07: no growth of `NotTaken` while the screen
+lags.
+
+Left for 3b-2: the batch record with identity, original target step and stage deadlines; sealing the delivered
+membership and the newest-only fallback after the bounded wait; first grants of a new view scaled from the last; the
+Retained, Contribution and Presentation charges in the admission; the step clock snapshot.
 Three decisions for the maintainer remain before implementing the barrier:
 
 - Does the queue route without workers survive step 3c?

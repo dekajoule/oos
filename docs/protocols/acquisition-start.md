@@ -348,15 +348,32 @@ A-D only use 0x1000, 0x4004, 0x4008, 0x400c, 0x4010-0x4018, 0x4068, 0x406c, 0x40
 
 ## Frame grants when arming ahead
 
-The acquisition follows ADR 0081: a long batch arms at most the deposit workers' grant, with the existing minimum
-of five frames for the validity checks. An already armed batch keeps its count through the wait and read-out.
-Its successor starts from the uncapped batch plan for the configured settings and refreshes the workers' grant
-immediately before prearm. Both a larger and a smaller grant therefore reach the next arm, without changing the
-count or decoding settings of the batch just read. STOP disarms the successor; RUN and changed settings plan anew.
+A long batch arms at most what the deposit workers admit (ADR 0088 decision 2), with the existing minimum of five
+frames for the validity checks: what they draw in one screen step less the frames they have yet to claim. The
+admission is a reservation of the read-out buffer the batch is lent in, funded before the batch is read: a fresh
+batch before its arm, the successor armed ahead before its read. An already armed batch keeps its count and its
+reservation through the wait and read-out. Its successor starts from the uncapped batch plan for the configured
+settings and is admitted again immediately before prearm. Its grant does not subtract the frames the workers still
+have to claim: its read is funded only when a reader place is free, so at that read the workers hold at most the
+batch read before it, and with its own at most two grants are in flight. Both a larger and a smaller grant
+therefore reach the next arm, without
+changing the count or decoding settings of the batch just read, and the arm overlaps the drawing of the batch
+before as it did. STOP disarms the successor and gives its reservation back; RUN and changed settings plan anew.
 
-This fixes grant adaptation within ADR 0081's rule; it introduces no new hardware operation. Verified on the host
-against the simulated unit (ADR 0053), including the frame count written to 0x4018 and the read-out range. This fix
-is not yet verified on hardware.
+The read waits for the funding, drawing frames for the workers meanwhile, at most 200 ms (`ADMIT_WAIT_US`), as the
+wait for a free buffer did before. When none comes, that pass reads nothing: a fresh batch is not armed, a batch
+armed ahead stays armed for the next pass; the opportunity is counted as blocked, and the batch read last stays the
+one a STOP reads again. The successor itself is not declined: with no backlog in its grant, the workers admit at
+least the minimum of five. New settings or a STOP end the wait at once, as before.
+
+No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
+Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the
+read-out range, no write while a batch is unfunded, a prearm on every pass while the workers draw the batch before,
+and the raw read again at STOP after an unfunded pass. Verified on the unit, 2026-12-07: arm and fill overlap the
+drawing again, records a second at the level before the admission in the dense CH1 views and with four channels at
+1 us/div, the raw read again at STOP under load, and no growth of the records left out for want of a buffer while
+the screen lags. Not yet verified on hardware: a STOP inside the funding wait (not observable on the unit) and a
+pass that reads nothing after the 200 ms wait.
 
 ## Write spacing of the batch sequences
 
@@ -488,6 +505,19 @@ pending. While held, recovery reapplies the last applied settings, leaving edits
 disarm or a successful recovery configuration clears the failure. These software policies are host-tested and not
 yet verified on hardware.
 
+The screen's STOP and the hardware's are kept apart (`board::policy::capture::Stop`). A STOP held by the screen is
+`observed` when a stop pulse went out (the STOP's own, or the one of a trigger wait the STOP cut) and STOPPED was
+seen, on the first poll or a retry; `unarmed` when nothing was armed, so no pulse went out and STOPPED was not polled;
+`unconfirmed` when a pulse went out and STOPPED was not seen within the poll's bound. An unconfirmed STOP is logged
+at its first failed poll (`STOP not confirmed: ...`), not only after the retries; a retry that sees STOPPED logs
+`STOP observed after a retry`. A recovery that reconfigures ends the retries and acknowledges the STOP, which stays
+`unconfirmed`, as STOPPED was never seen. Roll, scan and hardware segments are not tracked as armed, so a STOP there is
+`unarmed`; so is a STOP that comes while a RUN still waits for the stopped run (nothing was armed since). The state
+ends at the next RUN or SINGLE the thread takes, in every mode.
+`:TRIGger:STATus?` answers `STOP` in all three, as the stock firmware does for the screen's run state;
+`:SYSTem:STATe?` tells them apart (`acq stop running|observed|unarmed|unconfirmed`, [scpi.md](../scpi.md)). Host
+policy, not yet verified on hardware.
+
 While held, ordinary acquisition edits wait for RUN. DVM and level requests use the applied configuration before
 any stopped-view reread. With no applied configuration after calibration, the held loop configures once. Automatic
 ADC trim waits for RUN. These are software policies, covered by virtual-time tests.
@@ -500,7 +530,13 @@ that count over. Clear invalidates in-flight work immediately, including a final
 `Ui::stop.raw` retains the accepted capture independently of stopped-view windows. RAW export and full-record
 measurements use it, and RUN restores it until a new eligible record arrives. A completed SINGLE gets a three-second
 diagnostic deadline for UI takeover without a deadline for an absent trigger. Its queued record stays available and
-it stays unarmed after the diagnostic. These policies are host-tested, not yet verified on hardware.
+it stays unarmed after the diagnostic. Every pass the screen holds ends the deadline, also one that only reads a view
+again, so a hold released under the same press reports nothing. `:SYSTem:STATe?` shows the takeover as
+`single takeover none|waiting|taken|missed`; a late hold keeps `missed`. A request that no longer shows the completed
+SINGLE (a RUN, a SINGLE, or an edit that publishes a new stamp while held, such as CLEAR) ends the takeover and its
+deadline, in every mode, so a STOP after `:SINGle;:RUN` is no takeover and a held edit leaves no `waiting` behind.
+The automatic ADC core trim writes offsets, so it waits while a completed SINGLE's record is the one shown, as it does
+in STOP, until the next RUN or SINGLE. These policies are host-tested, not yet verified on hardware.
 
 ## Memory depth beyond 50 M on the unit
 

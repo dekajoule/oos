@@ -22,8 +22,8 @@ impl Site for Nothing {
     type Upload = ();
     const MAX_WAVEFORM: usize = 1 << 20;
     fn pass(&mut self) {}
-    fn picture(&mut self, s: &TcpStream, _: Option<String>, _: bool) {
-        oos_system::net::busy_answer(s);
+    fn picture(&mut self, s: &TcpStream, _: Option<String>, _: bool, _: &Arc<oos_system::net::SenderGroup>) {
+        oos_system::net::busy_answer(s, "no picture in these tests");
     }
     fn remote_ok(&self, _: &str) -> bool {
         false
@@ -37,6 +37,10 @@ impl Site for Nothing {
             // answers above `SEND_INLINE`, as a record export
             "/big" => Some(("application/octet-stream", Body::Now(vec![b'x'; BIG]), false)),
             "/huge" => Some(("application/octet-stream", Body::Now(vec![b'x'; HUGE]), false)),
+            // far more than the socket buffers hold: its sender waits for a client that does not read
+            "/large" => Some(("application/octet-stream", Body::Now(vec![b'x'; 32 << 20]), false)),
+            // a route that says why it could not answer
+            "/conflict-918" => Some(("text/plain", Body::Now(b"no record here, route 918".to_vec()), true)),
             // made later, and larger than it said
             "/huge-later" => Some(("text/plain", Body::Later { most: 10, make: Box::new(|| vec![b'x'; HUGE]) }, false)),
             _ => None,
@@ -611,6 +615,32 @@ fn a_flood_of_connections_is_bounded_and_answered_503() {
     assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "{r}");
 }
 
+/// Break it catches: a pass that takes, and refuses, every connection waiting at the listener, so a flood that keeps
+/// coming holds the frame loop in one pass for as long as it lasts.
+#[test]
+fn one_pass_takes_at_most_max_accepts_and_the_next_the_rest() {
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    let port = h.port().unwrap();
+    // all connected before the first pass (the kernel completed them): they wait in the listener's backlog
+    let flood: Vec<TcpStream> =
+        (0..MAX_ACCEPTS + 8).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+    assert_eq!(h.accept_new(), MAX_ACCEPTS, "the first pass takes no more than its bound");
+    assert_eq!(h.pending.len(), MAX_PER_PEER, "the ones held, the others refused");
+    let until = std::time::Instant::now() + HANG;
+    let mut rest = 0;
+    while rest < 8 {
+        assert!(std::time::Instant::now() < until, "{rest} of the rest taken");
+        let n = h.accept_new();
+        assert!(n <= MAX_ACCEPTS);
+        rest += n;
+    }
+    assert_eq!(rest, 8, "the next passes take the rest from the backlog");
+    assert_eq!(h.accept_new(), 0, "nothing more waits");
+    assert_eq!(h.pending.len(), MAX_PER_PEER);
+    drop(flood);
+}
+
 /// Break it catches: a large reply built and held whatever the others hold; a reply that can never fit answered 503,
 /// so the client asks again for ever; a small reply of another client refused beside a large one refused.
 #[test]
@@ -695,4 +725,54 @@ fn a_body_made_later_over_the_per_link_limit_is_409() {
         assert!(std::time::Instant::now() < until, "{} bytes still reserved", h.budget.used());
         std::thread::yield_now();
     }
+}
+
+/// Break it catches: switching the web remote off left a sender thread writing to a client that does not read, with
+/// its body and its room in the process's reply budget, until the write timed out.
+#[test]
+fn switching_the_web_remote_off_ends_its_senders_and_gives_their_room_back() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _one_at_a_time = senders();
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    // a write may block far longer than the test waits: only the switch-off can end it
+    h.senders = Arc::new(oos_system::net::SenderGroup::with(HANG));
+    h.budget = oos_system::replies::Budget::new(oos_system::replies::Limits { total: 48 << 20, link: 48 << 20 });
+    let mut c = TcpStream::connect(("127.0.0.1", h.port().unwrap())).unwrap();
+    c.write_all(b"GET /large HTTP/1.1\r\n\r\n").unwrap();
+    let until = std::time::Instant::now() + HANG / 2;
+    while h.senders.running() == 0 {
+        assert!(std::time::Instant::now() < until, "the answer did not reach a sender");
+        h.poll(&mut Nothing);
+    }
+    assert!(h.budget.used() >= 32 << 20, "the sender holds its room");
+    let group = h.senders.clone();
+    h.set_open(None);
+    while oos_system::net::SENDERS.load(SeqCst) != 0 || h.budget.used() != 0 || group.running() != 0 {
+        assert!(std::time::Instant::now() < until, "{} bytes still held after the switch-off", h.budget.used());
+        std::thread::yield_now();
+    }
+    drop(c);
+}
+
+/// Break it catches: refusals of a route (403 of another site and of /cmd, 405, 409 with the route's reason) not
+/// logged, while the early ones were.
+#[test]
+fn a_routes_refusals_are_logged_with_their_reason() {
+    let _one_at_a_time = senders();
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    let noted = |what: &str| oos_system::net::NOTED.lock().unwrap().iter().any(|l| l == what);
+    let r = ask(&mut h, b"GET /conflict-918 HTTP/1.1\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 409 Conflict\r\n"), "{r}");
+    assert!(noted("409 GET /conflict-918: no record here, route 918"));
+    let r = ask(&mut h, b"GET /conflict-918 HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{r}");
+    assert!(noted("403 GET /conflict-918: a request another site made through a browser"));
+    let r = ask(&mut h, b"GET /cmd?c=key%20runstop HTTP/1.1\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{r}");
+    assert!(noted("403 GET /cmd: a command the web remote may not give"));
+    let r = ask(&mut h, b"DELETE /style.css HTTP/1.1\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 405 "), "{r}");
+    assert!(noted("405 DELETE /style.css: method not allowed"));
 }

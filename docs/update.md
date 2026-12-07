@@ -203,7 +203,9 @@ sig <Ed25519 over every byte above this line>
 ```
 
 `head -9 file.oosupd` shows it. The signature covers the header, the header names the image's SHA-256. The `build`
-starts with the UTC build time; an older build than the installed one is refused unless `--downgrade`.
+starts with the UTC build time; an older build than the installed one is refused unless `--downgrade`. Further
+`name value` lines stand between `sha256` and `key` (`trial kexec`, the kexec lines, a
+[release statement](#release-statement)); a build keeps the ones it does not know and ignores them.
 
 ## Keys
 
@@ -239,7 +241,8 @@ every file it puts into the draft (`oos-<version>.img`, `oos-<version>.oosupd`, 
 archives of `rootfs/deps.lock`, each checked against its pinned SHA-256, which the maintainer attaches byte for byte; a
 missing or different archive fails the build). Only a push of the tag runs that job, not a workflow that calls
 `image.yml`. The certificate is short-lived and issued by Sigstore to that workflow run; there is no key of our own to
-keep or to lose. The attestation is stored on GitHub, and its bundle is attached as `oos-<version>.sigstore.json`; the
+keep or to lose. The attestation is stored on GitHub, and its bundle is attached as `oos-<version>.sigstore.json` (the
+image's own, which the [release statement](#release-statement) names, as `oos-<version>.img.sigstore.json`); the
 bundle itself is not a subject. The Ubuntu source packages (`*.dsc`, `*.orig.tar.*`, `*.debian.tar.*`) are not built or
 read by that job and carry none; their `.dsc` is signed by Ubuntu.
 
@@ -261,8 +264,71 @@ release workflow fails), and without `--tag` it accepts any release tag. `--bund
 with the attached bundle instead of GitHub's list. A failed check says that the file could not be verified: a missing
 `gh auth login`, no network or an old `gh` give an error too; only an answer about the identity or the digest says that
 the file is not the release's. The attestation is checked on a computer, before the file goes to the scope; the scope
-itself checks only the Ed25519 signature, which stays as it is. Releases before the first one built with ADR 0103 have
-no attestation.
+checks the Ed25519 signature, which stays as it is, and the release statement below. Releases before the first one
+built with ADR 0103 have no attestation.
+
+## Release statement
+
+The scope cannot check a Sigstore attestation itself: it has no network, and the checker would bring hundreds of
+crates and a trust root that changes ([ADR 0106](adr/system/0106-the-scope-checks-a-release-statement-the-release-job-signs-after-attesting.md)).
+Instead the release job adds three signed lines to the package header, the last further lines before `key`:
+
+```
+release v0.3.0
+attestation <SHA-256 of the Sigstore bundle that attests oos-<version>.img>
+rsig <release key id, 16 hex digits> <Ed25519 by the release key, 128 hex digits>
+```
+
+The release key signs `OOS-RELEASE 1`, a newline, and the header from `target` to the line before `rsig`: build,
+kernel, size, the image's SHA-256, the other further lines, the tag and the attestation. The package signature (`sig`)
+covers these lines too. Its public part is in `keys/release.pub`, apart from the keys a scope installs with
+(`keys/update.pub`); its secret part only in the GitHub environment of the release job. `oos-update install`,
+`oos-update verify` and the web page `/update` say what a package is (`oos_hal::update::release`):
+
+| The package | They say | Install |
+|---|---|---|
+| statement checks against `keys/release.pub` | `provenance: release v0.3.0 of dekajoule/oos (release key ..., attestation ...)` | goes on |
+| no statement | `provenance: not a release of dekajoule/oos (no release signature); install it only if you know who built it` | goes on, unless only releases are taken |
+| statement by a release key this build does not know | `provenance: NOT CHECKED: a release statement by release key ..., which this build does not know (its release is not shown)` | as no statement |
+| statement changed, malformed, or not signed by the known key it names | `RELEASE SIGNATURE INVALID ...`, `RELEASE STATEMENT INVALID (...)` | refused, always |
+
+`oos-update install` and `verify` also print `package sha256 <hex>`, to compare with the release's `SHA256SUMS`.
+`verify` says what a package is and refuses a false statement, but does not apply `update.releases_only`; the dry run of
+`install` says whether this scope would take it. A release an unknown key claims is not repeated. The web
+page answers with the provenance on its second line, or 409 `REFUSED: <reason>`. From a USB stick, the dry run
+`oos-update install /mnt/usb/FILE` shows both lines before `--execute` writes anything.
+
+`update.releases_only = on` in `/oos/system.conf` takes only releases whose statement checks, from the web page and
+the shell; `oos-update install FILE --any-build` installs another signed package in spite of it. The switch is off by
+default and set by hand in a root shell (SSH): no menu, SCPI command or web page writes it. A settings file that is
+there but cannot be read refuses the install (it may hold the switch); a missing one counts as off.
+
+Host-tested (the statement's tests in `hal/src/update/release.rs`, `pack` and `verify` in
+`fpgad/tests/update_output.rs`); not yet run on a unit. A package built before the release job signs reads as "not a
+release".
+
+How the release job makes it (`draft-release` of `.github/workflows/image.yml`, ADR 0106):
+
+1. The release key (id `23cf1546103e31fe`, created by the maintainer on 2026-12-07) has its public line in
+   `keys/release.pub`; its secret is only `OOS_RELEASE_KEY` of the GitHub environment `release`, which only tags `v*`
+   may use and the maintainer approves for each run. The key file never goes into the tree.
+2. The job runs in that environment on an arm64 runner. It attests `oos-<version>.img` alone first, then packs
+   `oos-<version>.oosupd` again from that image, with the build id and kernel of the package the image job made, the
+   community key and `oos-update pack --release v<version> --attestation <SHA-256 of that bundle> --release-key ...`
+   (the `oos-update` the image job built from the tag), and fails unless that build's `oos-update verify` names the
+   release as checked. Then it attests every file as before, the new package among them. The image's bundle is
+   attached as `oos-<version>.img.sigstore.json`, beside `oos-<version>.sigstore.json`. The install file `.GEL` keeps
+   the package the image job made, without a statement; `gel-install` refuses a false statement like `install` does,
+   and has no switch for releases only.
+3. `tools/release-verify.py` holds a package with a statement to it: its `attestation` line has to be the SHA-256 of
+   `oos-<version>.img.sigstore.json` beside it (or `--image-bundle`), its image the one its header names, and that
+   bundle has to attest that image for the statement's tag, with the identity above. A statement made with a stolen
+   key fails there: there is no such attestation, or it is of another image.
+4. The update state keeps the release of a checked statement with the image (`current.release v0.3.0`); System >
+   Update shows "Release v0.3.0 of dekajoule/oos" or "Not a checked release" under Recovery, and `oos-update status`
+   a line `release`, and the release keys.
+
+Not yet run: the first tag after this is the first release with a statement.
 
 ## Use
 
@@ -291,14 +357,14 @@ and `--new-dt` write the image directly: then power-cycle to start it on trial.
 | command | |
 |---|---|
 | `oos-update status` | boot magic, recovery and slot (build, SHA-256, loader id), trial, mode, last event |
-| `oos-update install FILE [--execute] [--downgrade] [--force] [--no-kexec \| --new-dt]` | see above |
+| `oos-update install FILE [--execute] [--downgrade] [--force] [--no-kexec \| --new-dt] [--any-build]` | see above; `--any-build`: also when only releases are taken ([release statement](#release-statement)) |
 | `oos-update kexec-check FILE` | load and unload the package's kernel for a kexec start; nothing written |
 | `oos-update rollback [--execute]` | slot -> recovery (checked against its SHA-256 first), arm OOS |
 | `oos-update disarm` | early boot: restore stock selection without reading or changing update state; used by `oos-oneshot` after waiting up to ten seconds for the card node |
 | `oos-update confirm` | end a trial by hand (after stopping oos-ui for development, `/tmp/oos-ui.off`) |
 | `oos-update mode persist` / `oneshot` | persist: OOS arms itself again after each confirmed start, and is selected for the next power-on at once; oneshot: stock is selected at once. The GUI has this as System > Boot mode |
-| `oos-update verify FILE` | signature and image check, anywhere (`--keys` only here and for card-file tests) |
-| `oos-update pack ...`, `keygen` | host side |
+| `oos-update verify FILE` | signature, release statement and image check, anywhere (`--keys` only here and for card-file tests) |
+| `oos-update pack ...`, `keygen` | host side; `pack --release vX.Y.Z --attestation SHA256 --release-key FILE` adds the release statement |
 
 Logs: `/tmp/oos-update.log` (start count, watcher), `/tmp/oos-update.job` (GUI / web job), state `/oos/update/state`.
 

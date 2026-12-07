@@ -45,8 +45,12 @@ the methods of its entries.
   (64 MiB and 320 KiB) is 409 `reply too large for the web remote: use Storage on the scope`.
 - A refusal before the request is read (403, 413, 431, 503) is written at once and not kept; the connection then
   waits up to 2 s for the client to close its side (16 such connections at most), reading away what it still sends,
-  so the close does not reset the connection under the answer. Each refusal is logged (`oos-ui: web remote: 431 to
-  <address>: ...`), at most one line a second with the number left out since.
+  so the close does not reset the connection under the answer. Every refusal is logged (`oos-ui: web remote: 431 to
+  <address>: ...`), also the 503 of the live pictures and of busy sender threads, and a route's own refusals (400,
+  403 of another site, of `/cmd` or outside `net.allow`, 405, 409) with the method, the route and the reason (the first
+  line of the answer); a 404 is not a refusal and is not logged. At most one line a second per
+  status, with the number left out written on the next line of that status, or on a line of its own once the status
+  has been quiet for a second (`net::RefusalLog`).
 
 Limits (constants at the top of `ui/remote/src/http.rs`):
 
@@ -80,7 +84,7 @@ The rows follow the path an answer takes, not its size: every `Body::Later` answ
 | Waveform being parsed (`wave`) | The whole request, moved to the parser thread without a copy, and the traces the parser makes from it | One. It leaves `pending` when it starts, so 8 new connections can come in meanwhile, none of them with a large body | None while parsing (its own thread, low priority). Then the frame loop puts the traces into the reference slot (`take_upload`, which commits every trace and makes the summary) and answers | When the frame loop has answered. Not when the client goes away, and not when the web remote is switched off: the parse runs to its end and its answer goes to whatever socket is left |
 | `POST /update` | The package (up to 70 MiB) as read, then a copy of it in the staged file `/tmp/oos-update.upload`, on tmpfs | One; a second is refused while an update job runs | All of it: the signature and image hash are checked over the whole package, and the staged file is written, before the frame loop goes on | The request when answered; the staged file when the frame loop sees the install job end (`update_poll`). When the job cannot be started, the file stays until the next install job ends |
 | Answer in the outbox (`sending`) | Head and body of an answer the server makes itself and keeps at most 48 KiB, with its room in the reply budget | 8 answers waiting; a 9th connection closes unanswered; 503 when the budget has no room | Up to 1 MiB written per connection and pass (`FLUSH_MAX`) | Out, client idle 2 s, not out after 30 s, or the web remote switched off |
-| Answer on a sender thread | The whole head and body: an answer above 48 KiB, every `Body::Later` of the program, the page of `GET /update`; its room in the reply budget, reserved before it goes there (a `Body::Later` for its `most`, set to its length once made) | 2 sender threads for the whole process, shared with the live pictures (`ui/src/shots.rs`); one more is 503; the reply budget, 503 or 409 | The body of a `Body::Now` answer is made in the frame loop before it goes there (below) | Written, or a write fails or blocks for 30 s, and its room with it. Not when the web remote is switched off: the thread holds its own copy of the socket |
+| Answer on a sender thread | The whole head and body: an answer above 48 KiB, every `Body::Later` of the program, the page of `GET /update`; its room in the reply budget, reserved before it goes there (a `Body::Later` for its `most`, set to its length once made) | 2 sender threads for the whole process, shared with the live pictures (`ui/src/shots.rs`); one more is 503; the reply budget, 503 or 409 | The body of a `Body::Now` answer is made in the frame loop before it goes there (below) | Written, or a write fails or blocks for 30 s, or the web remote is switched off, which shuts the connections of its senders (`net::SenderGroup`): the thread ends and its room comes back with it |
 
 So in all, apart from the parsed traces and the staged update: 8 requests of up to 1 MiB + 16 KiB each, plus one
 large body of up to 128 MiB + 16 KiB of head, either being read or being parsed; about 137 MiB for the requests. The answers are
@@ -103,8 +107,8 @@ Gaps, each reproducible from the code:
   reply budget (64 MiB and 320 KiB with its head), 409 above it.
 - **`POST /update` works in the frame loop.** Checking a 70 MiB package and writing it to tmpfs stops the screen and
   the keys for as long as that takes.
-- **What outlives the client.** A waveform parse and the sender threads run on after the client went away and after
-  the web remote is switched off.
+- **What outlives the client.** A waveform parse runs on after the client went away and after the web remote is
+  switched off. (The sender threads end when the web remote is switched off.)
 - **The parsed upload is outside the transport's account,** and **the requests have no byte count**: their bounds
   follow from the constants. The answers do (`Budget::used`), but nothing reports it yet.
 
@@ -182,7 +186,8 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 - Request: optional header `If-None-Match` with the `ETag` of the picture the client has.
 - Answer: 200 `image/png` with an `ETag`, the screen (60 to 175 KB). A client without the newest picture gets it at
   once when it is at most 300 ms old, else after a fresh copy. A client that has the newest one waits until the
-  screen changes, at most 2 s (long poll), then gets 304 with no body. 503 while 8 requests wait for a picture or
+  screen changes, at most 2 s (long poll), then gets 304 with no body, written in one write that does not wait (a
+  head of under 200 bytes, which the empty send buffer takes). 503 while 8 requests wait for a picture or
   two large answers are being sent.
 - Limits: pictures are made off the frame loop, only of a changed screen, at most 20 a second (`Shots`,
   `ui/src/shots.rs`).
@@ -333,9 +338,11 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 - Mark: **stable**
 - Request: body: a signed package (`.oosupd`, [update.md](update.md)) as it is, for example `curl --data-binary
   @oos-dev.oosupd http://<scope>:8080/update`.
-- Answer: 200 `text/plain` that says what happens (`signature ok, installing build ...`, or the start by kexec), or
-  409 `REFUSED: <reason>` (status 200 before 0.1.15) when a job runs, the signature or the image hash does not hold,
-  or the package cannot be written or `oos-update` started (`Ui::update_upload`). The signature is checked before
-  anything is written.
+- Answer: 200 `text/plain` that says what happens (`signature ok, installing build ...`, or the start by kexec), and
+  on its second line the package's provenance (`provenance: release v... of dekajoule/oos`, or that it is not a
+  release, [update.md](update.md#release-statement)), or 409 `REFUSED: <reason>` (status 200 before 0.1.15) when a job
+  runs, the signature or the image hash does not hold, the release statement is false, the scope takes only releases
+  and this is none, or the package cannot be written or `oos-update` started (`Ui::update_upload`). The signature is
+  checked before anything is written.
 - Limits: 70 MiB.
 - net.allow: yes, as soon as the head is in.

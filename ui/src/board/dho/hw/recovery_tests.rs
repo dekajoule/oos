@@ -567,16 +567,13 @@ fn a_failed_display_read_of_a_segment_is_no_lost_capture() {
     assert_eq!(counts(c, &l)[4], 0);
 }
 
-/// Workers that grant two frames a batch and give no buffer back: the loop runs out of them (`Cause::NoBuffer`).
+/// Workers that give no buffer back: the loop runs out of them (`Cause::NoBuffer`).
 /// What they take ends unclaimed, as a pipe's batch that nobody draws.
 struct Hoard(&'static crate::board::pipe::Counters);
 
 impl crate::board::pipe::Workers for Hoard {
     fn accepting(&self) -> bool {
         true
-    }
-    fn grant(&self, cap: u32) -> u32 {
-        cap.min(2)
     }
     fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
         None
@@ -747,4 +744,26 @@ fn a_stop_read_again_carries_the_number_of_its_record_when_known() {
         assert_eq!(f.origin, origin);
         assert!(origin.is_none_or(|o| f.seq > o), "its own number for its data: {} after {:?}", f.seq, origin);
     }
+}
+
+// Break it catches: the stop pulse of a trigger wait the STOP cut (a SINGLE or Normal without a trigger) not counted
+// as the STOP's, so a STOP that the FSM confirmed reads as one with nothing armed
+#[test]
+fn a_stop_that_cuts_a_trigger_wait_is_observed() {
+    use crate::board::policy::capture::Stop;
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, f) = fixture();
+    l.pass();
+    let out = l.out.clone();
+    f.borrow_mut().no_trigger = Some(Box::new(move || {
+        let mut g = lock(&out);
+        (g.hold, g.final_req) = (true, 1);
+    }));
+    l.pass();
+    f.borrow_mut().no_trigger = None;
+    assert!(lock(&l.out).hold, "the STOP came during the wait");
+    assert_eq!(l.stop.stop_seen(), Stop::Observed, "the cut wait's stop pulse is the STOP's");
+    l.pass();
+    assert_eq!(l.stop.stop_seen(), Stop::Observed, "the hold with nothing left to stop keeps it");
+    assert_eq!(lock(&l.out).final_ack, 1);
 }

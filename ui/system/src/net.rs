@@ -116,36 +116,6 @@ pub fn drain(s: &TcpStream) -> bool {
     false
 }
 
-/// The log lines of a service's refusals (the web remote's 431, 413, 403 before the body, 503; a connection SCPI,
-/// VXI-11 or HiSLIP do not take): at most one a second, with the number left out since, so a flood does not fill the
-/// log.
-pub struct Refusals {
-    service: &'static str,
-    last: Option<Instant>,
-    quiet: usize,
-}
-
-impl Refusals {
-    /// The refusals of `service`, as its log lines name it ("web remote", "SCPI").
-    pub fn new(service: &'static str) -> Refusals {
-        Refusals { service, last: None, quiet: 0 }
-    }
-
-    /// `status` (its first word goes into the line: "503", "closed") to `peer`, and why.
-    pub fn log(&mut self, status: &str, peer: IpAddr, why: &str) {
-        let now = Instant::now();
-        if self.last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
-            self.quiet += 1;
-            return;
-        }
-        let more =
-            if self.quiet > 0 { format!(" ({} more refused since the last line)", self.quiet) } else { String::new() };
-        let code = status.split(' ').next().unwrap_or(status);
-        eprintln!("oos-ui: {}: {code} to {peer}: {why}{more}", self.service);
-        (self.last, self.quiet) = (Some(now), 0);
-    }
-}
-
 /// What `read_some` saw: the peer closed its side (`eof`), or the connection is to be closed (`closed`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReadEnd {
@@ -323,24 +293,97 @@ pub const MAX_SENDERS: usize = 2;
 pub const SEND_TIMEOUT_S: u64 = 30;
 pub static SENDERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// A large answer in the background; `reply` is its room in the reply budget (`replies`), given back when it is
-/// written or the write fails. False when too many run already, or no thread could be started.
+/// The sender threads of one server (the web remote): `close`, when the server is switched off, shuts their
+/// connections, so each one's write fails at once and the thread ends, giving back its body and its room in the reply
+/// budget. A closed group starts no more senders; the server takes a new one when it opens again.
+#[derive(Debug)]
+pub struct SenderGroup {
+    state: std::sync::Mutex<Running>,
+    /// how long one write may block (`SEND_TIMEOUT_S`; a test sets it far out, so the time a loaded computer takes
+    /// does not decide it, ADR 0020)
+    pub timeout: Duration,
+}
+
+/// The senders of a `SenderGroup`.
+#[derive(Debug, Default)]
+struct Running {
+    closed: bool,
+    next: u64,
+    /// the connection of each sender running, by its id
+    conns: Vec<(u64, TcpStream)>,
+}
+
+impl Default for SenderGroup {
+    fn default() -> SenderGroup {
+        SenderGroup::with(Duration::from_secs(SEND_TIMEOUT_S))
+    }
+}
+
+impl SenderGroup {
+    pub fn with(timeout: Duration) -> SenderGroup {
+        SenderGroup { state: std::sync::Mutex::new(Running::default()), timeout }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Running> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A sender for `s` joins; None when the group is closed or the socket cannot be shared.
+    fn join(&self, s: &TcpStream) -> Option<u64> {
+        let mut g = self.lock();
+        let c = s.try_clone().ok().filter(|_| !g.closed)?;
+        g.next += 1;
+        let id = g.next;
+        g.conns.push((id, c));
+        Some(id)
+    }
+
+    fn leave(&self, id: u64) {
+        self.lock().conns.retain(|(i, _)| *i != id);
+    }
+
+    /// The senders running now.
+    pub fn running(&self) -> usize {
+        self.lock().conns.len()
+    }
+
+    /// The server was switched off (`close`): an answer through this group is not given any more.
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// The server is switched off: no more senders, and the connections of those running are shut.
+    pub fn close(&self) {
+        let mut g = self.lock();
+        g.closed = true;
+        for (_, c) in g.conns.drain(..) {
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// A large answer in the background, a sender of `group`; `reply` is its room in the reply budget (`replies`), given
+/// back when it is written, the write fails or the group is closed. False when too many run already, the group is
+/// closed, or no thread could be started.
 pub fn send_in_background(
     s: &TcpStream,
+    group: &std::sync::Arc<SenderGroup>,
     head: String,
     body: impl AsRef<[u8]> + Send + 'static,
     reply: crate::replies::Reservation,
 ) -> bool {
-    answer_in_background(s, reply, move || (head, body))
+    answer_in_background(s, group, reply, move || (head, body))
 }
 
 /// An answer made and sent in the background, one of the `MAX_SENDERS`: `make` gives its head and body there (an
 /// answer that takes a while to make, as GET /update's state). `reply` is the room reserved for it before it was made
-/// (`replies`); an answer that comes out larger asks for the rest, and is answered 503 when the budget refuses it. The
-/// room is given back when the answer is written or the write fails. False when too many run already, or no thread
-/// could be started; then `make` is not called.
+/// (`replies`); an answer that comes out larger asks for the rest, and is answered 409 or 503 when the budget refuses
+/// it. The room is given back when the answer is written, the write fails or `group` is closed (which shuts the
+/// connection). False when too many run already, the group is closed, or no thread could be started; then `make` is
+/// not called.
 pub fn answer_in_background<B: AsRef<[u8]>>(
     s: &TcpStream,
+    group: &std::sync::Arc<SenderGroup>,
     mut reply: crate::replies::Reservation,
     make: impl FnOnce() -> (String, B) + Send + 'static,
 ) -> bool {
@@ -350,12 +393,17 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
         SENDERS.fetch_sub(1, SeqCst);
         return false;
     }
+    let Some(id) = group.join(s) else {
+        SENDERS.fetch_sub(1, SeqCst);
+        return false;
+    };
+    let (group, mine) = (group.clone(), group.clone());
     let t = std::thread::Builder::new().name("web-send".into()).spawn(move || {
         crate::system::lower_priority();
         let (head, body) = make();
         match reply.resize(head.len() + body.as_ref().len()) {
             Ok(()) => {
-                let _ = c.set_write_timeout(Some(Duration::from_secs(SEND_TIMEOUT_S)));
+                let _ = c.set_write_timeout(Some(group.timeout));
                 use std::io::Write;
                 let _ = c.write_all(head.as_bytes());
                 let _ = c.write_all(body.as_ref());
@@ -365,18 +413,18 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
                     crate::replies::Refused::TooLarge => ("409 Conflict", TOO_LARGE),
                     crate::replies::Refused::Busy => ("503 Service Unavailable", "busy, try again"),
                 };
-                eprintln!(
-                    "oos-ui: web remote: a reply of {} bytes is over the reply budget, {status}",
-                    body.as_ref().len()
-                );
+                let why = format!("a reply of {} bytes is over the reply budget", body.as_ref().len());
                 drop(body);
+                log_refusal(status, peer_of(&c), &why);
                 plain_answer(&c, status, msg);
             }
         }
         drop(reply);
+        group.leave(id);
         SENDERS.fetch_sub(1, SeqCst);
     });
     if t.is_err() {
+        mine.leave(id);
         SENDERS.fetch_sub(1, SeqCst);
         return false;
     }
@@ -387,16 +435,132 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
 pub const TOO_LARGE: &str = "reply too large for the web remote: use Storage on the scope";
 
 /// 503 on a connection nothing was written to yet: under 200 bytes, which its empty send buffer takes at once.
-pub fn busy_answer(s: &TcpStream) {
+/// `why` goes to the log (`log_refusal`).
+pub fn busy_answer(s: &TcpStream, why: &str) {
+    log_refusal("503 Service Unavailable", peer_of(s), why);
     plain_answer(s, "503 Service Unavailable", "busy, try again");
 }
 
-/// `status` with the text `msg` on a connection nothing was written to yet (a short answer, which its empty send
-/// buffer takes at once).
+/// The address of the client of `s`, an IPv4 address in IPv6 form as IPv4; None when the connection is gone.
+pub fn peer_of(s: &TcpStream) -> Option<std::net::IpAddr> {
+    s.peer_addr().ok().map(|a| a.ip().to_canonical())
+}
+
+/// The log lines of the refusals of the remote services, for the whole process: the web remote's (403, 409, 413, 431,
+/// 503) from the web server, the live pictures and the sender threads, and the connections SCPI, VXI-11 and HiSLIP do
+/// not take. Each status of a service writes at most one line a second; the refusals left out meanwhile are counted,
+/// and their number is written with the next line of that status, or on its own once a second has passed without one
+/// (`flush`, which every server calls on every pass).
+#[derive(Debug, Default)]
+pub struct RefusalLog {
+    /// per service and status: when its last line was written, and how many were left out since
+    kinds: Vec<(&'static str, String, Instant, usize)>,
+}
+
+/// One line a second per status.
+const REFUSAL_EVERY: Duration = Duration::from_secs(1);
+
+/// The service of `log_refusal`, as the lines name it.
+const WEB_REMOTE: &str = "web remote";
+
+/// What a line names of `status`: an HTTP status by its code ("503"), any other whole ("closed", "FatalError 4").
+fn status_code(status: &str) -> String {
+    match status.split(' ').next() {
+        Some(code) if code.parse::<u16>().is_ok() => code.to_string(),
+        _ => status.to_string(),
+    }
+}
+
+impl RefusalLog {
+    pub const fn new() -> RefusalLog {
+        RefusalLog { kinds: Vec::new() }
+    }
+
+    /// A refusal of the web remote at `now` (`note_of`).
+    pub fn note(&mut self, status: &str, peer: Option<std::net::IpAddr>, why: &str, now: Instant) -> Option<String> {
+        self.note_of(WEB_REMOTE, status, peer, why, now)
+    }
+
+    /// A refusal of `service` at `now`: the line to write, or None when one of its status was written less than a
+    /// second ago.
+    pub fn note_of(
+        &mut self,
+        service: &'static str,
+        status: &str,
+        peer: Option<std::net::IpAddr>,
+        why: &str,
+        now: Instant,
+    ) -> Option<String> {
+        let code = status_code(status);
+        let peer = peer.map_or("a client gone".to_string(), |p| p.to_string());
+        let line = |more: usize| {
+            let more =
+                if more > 0 { format!(" ({more} more {code} left out since the last line)") } else { String::new() };
+            format!("oos-ui: {service}: {code} to {peer}: {why}{more}")
+        };
+        match self.kinds.iter_mut().find(|k| k.0 == service && k.1 == code) {
+            Some(k) if now.duration_since(k.2) < REFUSAL_EVERY => {
+                k.3 += 1;
+                None
+            }
+            Some(k) => {
+                let more = std::mem::take(&mut k.3);
+                k.2 = now;
+                Some(line(more))
+            }
+            None => {
+                self.kinds.push((service, code.clone(), now, 0));
+                Some(line(0))
+            }
+        }
+    }
+
+    /// The lines for the refusals left out whose status has written nothing for a second, at `now`.
+    pub fn flush(&mut self, now: Instant) -> Vec<String> {
+        let mut lines = Vec::new();
+        for k in self.kinds.iter_mut().filter(|k| k.3 > 0 && now.duration_since(k.2) >= REFUSAL_EVERY) {
+            lines.push(format!("oos-ui: {}: {} more {} left out since the last line", k.0, k.3, k.1));
+            (k.2, k.3) = (now, 0);
+        }
+        lines
+    }
+}
+
+static REFUSALS: std::sync::Mutex<RefusalLog> = std::sync::Mutex::new(RefusalLog::new());
+
+/// Every refusal `log_refusal` was given, also those the log left out, as "<code> <why>" (for the tests).
+#[cfg(any(test, feature = "testkit"))]
+pub static NOTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Logs a refusal of the web remote through the process's `RefusalLog`.
+pub fn log_refusal(status: &str, peer: Option<std::net::IpAddr>, why: &str) {
+    log_refusal_of(WEB_REMOTE, status, peer, why);
+}
+
+/// Logs a refusal of `service` ("SCPI", "VXI-11", "HiSLIP") through the process's `RefusalLog`: `status` is an HTTP
+/// status, or what became of a connection ("closed", "FatalError 4").
+pub fn log_refusal_of(service: &'static str, status: &str, peer: Option<std::net::IpAddr>, why: &str) {
+    #[cfg(any(test, feature = "testkit"))]
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{} {why}", status_code(status)));
+    let line = REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).note_of(service, status, peer, why, Instant::now());
+    if let Some(line) = line {
+        eprintln!("{line}");
+    }
+}
+
+/// Writes the counts of the refusals left out whose status has been quiet for a second (every server, every pass).
+pub fn flush_refusals() {
+    let lines = REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).flush(Instant::now());
+    for line in lines {
+        eprintln!("{line}");
+    }
+}
+
+/// `status` with the text `msg` on a connection nothing was written to yet, in one write that does not wait (a short
+/// answer, which its empty send buffer takes at once; what it does not take is lost, the frame loop never waits).
 fn plain_answer(s: &TcpStream, status: &str, msg: &str) {
-    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-    use std::io::Write;
-    let _ = (&*s).write_all(
+    let _ = write_now(
+        s,
         format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
             Cache-Control: no-store\r\nConnection: close\r\n\r\n{}",
@@ -627,7 +791,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (s, _) = l.accept().unwrap();
-        busy_answer(&s);
+        busy_answer(&s, "a test");
         drop(s);
         let mut got = String::new();
         c.read_to_string(&mut got).unwrap();
@@ -637,5 +801,50 @@ mod tests {
             assert!(head.lines().any(|l| l == h), "{h} in {head}");
         }
         assert_eq!(body, "busy, try again");
+    }
+
+    /// Break it catches: a refusal of another status within a second of the first left out (the 413 after a 431);
+    /// refusals left out with no later line never counted in the log.
+    #[test]
+    fn every_refusal_status_is_logged_once_a_second_and_the_left_out_are_counted() {
+        let mut log = RefusalLog::new();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let peer = Some(std::net::IpAddr::from([10, 0, 0, 1]));
+        let first = log.note("431 Request Header Fields Too Large", peer, "request head over 16 KiB", at(0));
+        assert_eq!(first.as_deref(), Some("oos-ui: web remote: 431 to 10.0.0.1: request head over 16 KiB"));
+        assert!(log.note("413 Payload Too Large", peer, "body over its limit", at(100)).is_some(), "another status");
+        assert!(log.note("503 Service Unavailable", peer, "8 requests", at(200)).is_some());
+        for ms in 0..29 {
+            assert_eq!(log.note("503 Service Unavailable", peer, "8 requests", at(300 + ms)), None);
+        }
+        assert!(log.flush(at(1100)).is_empty(), "the 503s are not quiet for a second yet");
+        assert_eq!(log.flush(at(1200)), ["oos-ui: web remote: 29 more 503 left out since the last line"]);
+        assert!(log.flush(at(5000)).is_empty(), "counted once");
+        // left out again, then a line of its status: the count goes with it
+        assert!(log.note("503 Service Unavailable", peer, "busy", at(5000)).is_some());
+        assert_eq!(log.note("503 Service Unavailable", peer, "busy", at(5500)), None);
+        let line = log.note("503 Service Unavailable", None, "busy", at(6000)).unwrap();
+        assert_eq!(line, "oos-ui: web remote: 503 to a client gone: busy (1 more 503 left out since the last line)");
+        assert!(log.flush(at(9000)).is_empty());
+    }
+
+    /// Break it catches: a refusal of SCPI, VXI-11 or HiSLIP counted with the web remote's, or one that does not say
+    /// which service refused. Each service's lines name it and count apart; a status that is no HTTP code is named
+    /// whole.
+    #[test]
+    fn the_refusals_of_each_service_are_counted_apart() {
+        let mut log = RefusalLog::new();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let peer = Some(std::net::IpAddr::from([10, 0, 0, 1]));
+        let first = log.note_of("SCPI", "closed", peer, "8 connections", at(0));
+        assert_eq!(first.as_deref(), Some("oos-ui: SCPI: closed to 10.0.0.1: 8 connections"));
+        assert!(log.note_of("VXI-11", "closed", peer, "8 connections", at(10)).is_some(), "another service");
+        let hislip = log.note_of("HiSLIP", "FatalError 4", peer, "6 connections from this client", at(20));
+        assert_eq!(hislip.as_deref(), Some("oos-ui: HiSLIP: FatalError 4 to 10.0.0.1: 6 connections from this client"));
+        assert!(log.note("503 Service Unavailable", peer, "8 requests", at(30)).is_some());
+        assert_eq!(log.note_of("SCPI", "closed", peer, "8 connections", at(40)), None);
+        assert_eq!(log.flush(at(1040)), ["oos-ui: SCPI: 1 more closed left out since the last line"]);
     }
 }

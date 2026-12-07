@@ -293,12 +293,17 @@ fn rollback_checks_the_slot_first() {
 #[test]
 fn state_text_round_trip() {
     let s = State {
-        current: Some(Entry { build: "20261105-170000 kernel 6.12.115+".into(), sha256: [1; 32], len: 30689280 }),
-        previous: Some(Entry { build: "untracked-0123456789ab".into(), sha256: [2; 32], len: 1000 }),
+        current: Some(Entry {
+            build: "20261105-170000 kernel 6.12.115+".into(),
+            sha256: [1; 32],
+            len: 30689280,
+            release: Some("v0.3.0".into()),
+        }),
+        previous: Some(Entry { build: "untracked-0123456789ab".into(), sha256: [2; 32], len: 1000, release: None }),
         trial: Some(1),
         persist: true,
         kexec: Some("20261108-090000".into()),
-        staged: Some(Entry { build: "candidate".into(), sha256: [3; 32], len: 2048 }),
+        staged: Some(Entry { build: "candidate".into(), sha256: [3; 32], len: 2048, release: None }),
         slot_owned: true,
         kexec_payload: Some(50_000_000),
         event: "installed 20261105-170000".into(),
@@ -691,6 +696,46 @@ fn first_install_refuses_and_writes_nothing() {
     let n = bad.len();
     bad[n - 100] ^= 1;
     check("first-pkg", &|_| {}, &bad, "");
+}
+
+/// `update.releases_only`: a missing settings file is the default (off); one that is there but cannot be read refuses,
+/// since the switch may be on in it (fail closed).
+#[test]
+fn releases_only_fails_closed_on_an_unreadable_settings_file() {
+    let dir = std::env::temp_dir().join(format!("oos-releases-only-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("a-directory")).unwrap();
+    std::fs::write(dir.join("on"), "update.releases_only = on\n").unwrap();
+    std::fs::write(dir.join("off"), "# nothing\n").unwrap();
+    let at = |names: &[&str]| names.iter().map(|n| dir.join(n).display().to_string()).collect::<Vec<_>>().join(" ");
+    assert_eq!(releases_only_in(&at(&["missing", "off"])), Ok(false));
+    assert_eq!(releases_only_in(&at(&["off", "on"])), Ok(true));
+    assert_eq!(releases_only_in(&at(&["on", "missing"])), Ok(true));
+    let e = releases_only_in(&at(&["off", "a-directory"])).unwrap_err();
+    assert!(e.contains("a-directory") && e.contains("refused"), "{}", e);
+    assert!(releases_only_in(&at(&["on", "a-directory"])).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The first install from the stock system refuses a false release statement before the card is written (ADR 0106).
+#[test]
+fn first_install_refuses_a_false_release_statement() {
+    let fk = stock_card("first-statement");
+    let p = package(1, "20260101-000000 kernel x");
+    let mut m = pkg::verify_header(&p, &[pk()]).unwrap().manifest;
+    // named after the tree's release key, without its signature, signed with the package key as anyone can
+    let rsig = format!("{} {}", hex(&pkg::key_id(&release_keys()[0])), "0".repeat(128));
+    m.extra.extend([
+        ("release".into(), "v0.3.0".into()),
+        ("attestation".into(), "ab".repeat(32)),
+        ("rsig".into(), rsig),
+    ]);
+    let forged = pkg::sign_manifest(&SEED, &m, &bootimg(1)).unwrap();
+    let before = card_bytes(&fk);
+    let e = run(&fk, &forged, &opt(true)).unwrap_err();
+    assert!(e.contains("RELEASE SIGNATURE INVALID"), "{}", e);
+    assert!(card_bytes(&fk) == before);
+    let lines = run(&fk, &p, &opt(true)).unwrap();
+    assert!(lines.iter().any(|l| l.contains("not a release of dekajoule/oos")), "{:?}", lines);
 }
 
 #[test]

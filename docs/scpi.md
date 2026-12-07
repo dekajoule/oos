@@ -81,7 +81,7 @@ The synchronous command/HTTP adapter cannot retain a pending `*OPC?` and reports
 | `:ACQuire:SRATe?` | ADC/model sample rate, not a loaded reference's native rate. |
 | `:ACQuire:MDEPth[?]` | Set `AUTO` or a supported menu depth, e.g. `1000000`, `1M`. Query returns the numeric configured/effective acquisition depth: the depth of the latest record, so with Auto and `:ACQuire:MDEPth:AUTO SCReen` the shorter Screen record once it arrives (before the first record, the model's estimate). In Average a depth above 1 M is taken as 1 M (the average folds samples, and deeper records come as min/max pairs); the stock firmware limits it to 10 M with one channel and 1 M with two or four (measured on a DHO804, stock 00.01.05). |
 | `:TRIGger:MODE[?]` | Actual trigger type. Same OOS handler as `:TRIGger:TYPe[?]`. As in the menu, a type chosen again gets back the values it was left with, and the source stays. |
-| `:TRIGger:STATus?` | `STOP|TD|AUTO|WAIT`. A completed Single reports STOP. |
+| `:TRIGger:STATus?` | `STOP|TD|AUTO|WAIT`. A completed Single reports STOP. The screen's run state: STOP also while the hardware has not confirmed the stop; `:SYSTem:STATe?`'s `acq stop` tells. |
 | `:TRIGger:EDGE:SOURce[?]` | `CHANn|Rn`; available LA inputs can use `D0` through `D15`. As in the menu, a channel chosen again gets back the level it was left with. |
 | `:TRIGger:EDGE:LEVel[?]` | Volts. |
 | `:TRIGger:RUNT:UPPer[?]` / `:LOWer[?]` | Absolute high/low thresholds; aliases `:TRIGger:RUNT:ALEVel` / `:BLEVel`. A threshold past the other one is refused with `-224`, as `:MEASure:SETup:MAX` / `MIN`. |
@@ -505,6 +505,15 @@ The switch of the logic analyser, its command and its place in a setup file. It 
 raw replays, STOP views and final reads, roll/scan chunks, segment stamps and waveforms, and optional LA,
 live-compression and deep-window raw re-reads. Optional-read timeouts retain the analog batch; mandatory-read
 timeouts enter recovery. Other I/O errors do not increment this counter.
+
+`:SYSTem:STATe?`'s `acq stop` is what the hardware confirmed of a STOP the screen holds: `running` (no STOP held),
+`observed` (the stop pulse went out and the FSM's STOPPED status was seen), `unarmed` (nothing was armed, so nothing
+was stopped or polled; always so in roll, scan and hardware segments, which the thread does not track as armed, and
+for a STOP while a RUN still waits for the stopped run), `unconfirmed` (the stop pulse went out and STOPPED was not seen: asked, not confirmed). Its
+`single takeover` is the screen taking the record of a completed SINGLE: `none`, `waiting`, `taken`, `missed` (not
+within 3 s; the record stays queued and nothing is armed). Both end at the next RUN or SINGLE, in every mode
+([acquisition-start.md](protocols/acquisition-start.md#retained-slots-and-stop-confirmation)). Demo and replay answer
+`running` and `none`.
 
 `:SYSTem:STATe?` returns app diagnostic state. `:SYSTem:GET? <key>` and `:SYSTem:SET <key> = <value>` access the explicit setup schema, including Math configuration that has no dedicated stock-compatible command subtree here. Key names and internal indices are implementation-specific: see [setup serialization](../ui/store/src/lib.rs), rather than assuming a Rigol syntax. `:SYSTem:LOG ON|OFF` controls the measurement logger.
 

@@ -422,7 +422,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 | Command | What it does |
 |---|---|
 | `:SYSTem:ERRor?` | the next error, see [Errors](#errors) |
-| `:SYSTem:STATe?` | diagnostic state of the application (also whether the GPU draws) |
+| `:SYSTem:STATe?` | diagnostic state of the application (also whether the GPU draws, and with `acq stop` whether the hardware confirmed a STOP) |
 | `:SYSTem:PIPeline:STAGes?` | how long the screen's step, its picture and putting it on the panel take, and on the acquisition side reading a batch and taking it in, in wall time and in CPU time: median and 99th percentile; then how many batches were read with how many frames and bytes, for reads per second and bytes per second (experimental) |
 | `:SYSTem:PIPeline:COUNt?` | frames acquired, drawn and left out, and why each left-out frame was left out, then the frames still on their way to the picture and the acquisitions lost to a failed read, whose number of frames is unknown (experimental); roll and scan pictures and hardware segments count as acquired, a frame STOP reads again counts neither as acquired nor as drawn |
 | `:SYSTem:PIPeline:PICTures?` | how many of the screen's steps showed a new picture, kept the last one because a batch was still being drawn, kept it because nothing new came, showed no waveform, or were steps of a recording session; and the time from handing a batch to the drawing workers until it is merged into the picture (not its acquisition, rendering or putting it on the panel): median and 99th percentile (experimental) |

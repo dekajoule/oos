@@ -203,8 +203,6 @@ pub struct Scpi {
     send_limits: crate::net::Limits,
     /// the reply budget of the remote services (`oos_system::replies::shared`; a test gives its own)
     budget: std::sync::Arc<oos_system::replies::Budget>,
-    /// the log lines of the connections not taken
-    refusals: crate::net::Refusals,
     /// :WAVeform:SOURce, a channel or a reference slot
     wav_src: WaveId,
     wav_fmt: u8, // 0 BYTE, 1 WORD, 2 ASCII
@@ -297,7 +295,6 @@ impl Scpi {
             clients: Vec::new(),
             send_limits: Default::default(),
             budget: oos_system::replies::shared().clone(),
-            refusals: crate::net::Refusals::new("SCPI"),
             wav_src: WAV_DEFAULT.0,
             wav_fmt: WAV_DEFAULT.1,
             wav_mode: WAV_DEFAULT.2,
@@ -439,17 +436,18 @@ impl Scpi {
 
     pub fn poll(&mut self, ui: &mut Ui, cv: &Canvas) {
         if let Some(l) = &self.l {
-            let (clients, limits, budget, refusals) =
-                (&mut self.clients, self.send_limits, &self.budget, &mut self.refusals);
+            let (clients, limits, budget) = (&mut self.clients, self.send_limits, &self.budget);
             // each connection costs a read per pass of the frame loop, one that does not wait (`net::read_some`); one
             // over the limits in all and per client is closed at once (`net::admit`)
             crate::net::accept_from(l, &self.acl, |s| {
                 let peer = crate::net::client_of(&s);
                 if let Err(why) = crate::net::admit(clients.iter().map(|c| c.peer), peer) {
-                    return refusals.log("closed", peer, why);
+                    return crate::net::log_refusal_of("SCPI", "closed", Some(peer), why);
                 }
                 clients.push(Client::new(s, peer, budget.link(), crate::net::Outbox::with(limits)));
             });
+            // the count of refusals the log left out, once they have been quiet for a second
+            crate::net::flush_refusals();
         }
         // net.allow changed on the screen: a client the list now leaves out is closed, as at `accept`
         if self.acl.changed(&mut self.acl_seen) {

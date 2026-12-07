@@ -186,7 +186,8 @@ Each of these services takes at most 8 connections at once, and 6 of them from o
 channel: that is 4 sessions, 3 from one client. The web remote answers one more with 503 ([http.md](http.md)); SCPI
 and VXI-11 close it at once; HiSLIP sends FatalError 4 ("maximum number of clients exceeded") and closes it. VXI-11
 keeps at most 16 links, 12 of one client: create_link answers more with error 9 ("out of resources"). Each refusal is
-logged, at most one line a second per service.
+logged in one log of the process (`net::log_refusal_of`), its line naming the service: at most one line a second per
+service and status, with the number left out since.
 
 Web remote, SCPI and VXI-11 are on by default, SSH is off unless the image or the user switches it on, HiSLIP is off
 until it has run on a unit ([ADR 0102](adr/system/0102-hislip-on-the-scope-is-a-switch-of-its-own-off-by-default.md)),

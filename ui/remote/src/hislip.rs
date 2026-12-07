@@ -387,8 +387,6 @@ pub struct Server<P> {
     budget: Arc<Budget>,
     /// when a client that does not take its replies is given up (`net::Limits`); a test sets them far out
     send_limits: oos_system::net::Limits,
-    /// the log lines of the connections not taken
-    refusals: oos_system::net::Refusals,
 }
 
 impl<P: crate::Program> Server<P> {
@@ -409,7 +407,6 @@ impl<P: crate::Program> Server<P> {
             acl_seen: 0,
             budget: oos_system::replies::shared().clone(),
             send_limits: Default::default(),
-            refusals: oos_system::net::Refusals::new("HiSLIP"),
         }
     }
 
@@ -458,13 +455,12 @@ impl<P: crate::Program> Server<P> {
     /// Takes the connections waiting at the listener, as far as the limits in all and per client let it (`net::admit`).
     fn accept(&mut self) {
         if let Some(l) = &self.l {
-            let (conns, budget, refusals, limits) =
-                (&mut self.conns, &self.budget, &mut self.refusals, self.send_limits);
+            let (conns, budget, limits) = (&mut self.conns, &self.budget, self.send_limits);
             // one over the limits in all and per client (`net::admit`) is told so with a fatal error and closed
             oos_system::net::accept_from(l, &self.acl, |s| {
                 let client = oos_system::net::client_of(&s);
                 if let Err(why) = oos_system::net::admit(conns.iter().map(|c| c.client), client) {
-                    refusals.log("FatalError 4", client, why);
+                    oos_system::net::log_refusal_of("HiSLIP", "FatalError 4", Some(client), why);
                     return refuse(&s);
                 }
                 conns.push(Conn {
@@ -478,6 +474,8 @@ impl<P: crate::Program> Server<P> {
                     held: Vec::new(),
                 });
             });
+            // the count of refusals the log left out, once they have been quiet for a second
+            oos_system::net::flush_refusals();
         }
     }
 

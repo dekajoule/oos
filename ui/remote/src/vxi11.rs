@@ -405,8 +405,6 @@ pub struct Server<P> {
     budget: Arc<Budget>,
     /// when a client that does not take its replies is given up (`net::Limits`); a test sets them far out
     send_limits: oos_system::net::Limits,
-    /// the log lines of the connections not taken
-    refusals: oos_system::net::Refusals,
 }
 
 impl<P: crate::Program> Server<P> {
@@ -422,7 +420,6 @@ impl<P: crate::Program> Server<P> {
             acl_seen: 0,
             budget: oos_system::replies::shared().clone(),
             send_limits: Default::default(),
-            refusals: oos_system::net::Refusals::new("VXI-11"),
         }
     }
 
@@ -483,13 +480,12 @@ impl<P: crate::Program> Server<P> {
         }
         for (l, core) in [(&self.pm_tcp, false), (&self.core_tcp, true)] {
             if let Some(l) = l {
-                let (conns, budget, refusals, limits) =
-                    (&mut self.conns, &self.budget, &mut self.refusals, self.send_limits);
+                let (conns, budget, limits) = (&mut self.conns, &self.budget, self.send_limits);
                 // one over the limits in all and per client is closed at once (`net::admit`)
                 oos_system::net::accept_from(l, &self.acl, |s| {
                     let client = oos_system::net::client_of(&s);
                     if let Err(why) = oos_system::net::admit(conns.iter().map(|c| c.client), client) {
-                        return refusals.log("closed", client, why);
+                        return oos_system::net::log_refusal_of("VXI-11", "closed", Some(client), why);
                     }
                     conns.push(Conn {
                         s,
@@ -505,6 +501,8 @@ impl<P: crate::Program> Server<P> {
                 });
             }
         }
+        // the count of refusals the log left out, once they have been quiet for a second
+        oos_system::net::flush_refusals();
         // net.allow changed on the screen: a connection the list now leaves out is closed with its links
         let recheck = self.acl.changed(&mut self.acl_seen);
         let mut i = 0;
