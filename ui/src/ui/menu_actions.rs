@@ -748,6 +748,8 @@ impl Ui {
 
     pub(super) fn clear_measurement_statistics(&mut self) {
         self.results.rows.clear();
+        // a background result still out, or a record waiting for the worker, is from before: never counted here
+        self.meas_bg.stats = self.meas_bg.stats.wrapping_add(1);
         self.replay.clear_deferred_statistics();
         self.reset_catalog_statistics();
     }

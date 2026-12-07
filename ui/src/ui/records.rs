@@ -8,6 +8,10 @@
 
 use super::*;
 
+/// What a background measurement is sent with and comes back with: `MeasBackground::n` and the statistics epoch of
+/// the record measured (`MeasBackground::stats`).
+pub(super) type MeasTag = (u64, u64);
+
 /// The measurements in the background (`Ui::measure_in_background`, ADR 0062): the worker, while there is one; the
 /// record shown is still to be measured (`want`); new results for the statistics, the trend and the counter (`new`);
 /// per channel, whether the measurement sent (`env_sent`) and the one shown (`env`) ran on min/max pairs
@@ -20,12 +24,17 @@ pub(super) struct MeasBackground {
     pub env_sent: [bool; NCH],
     pub env: [bool; NCH],
     /// the record a background measurement is wanted of (`want`), when it must not be the newest at the time the
-    /// worker is free: with raw deep reads (deepmeas.rs) the newest is then often a pair record, held
-    pub pending: Option<Record>,
+    /// worker is free: with raw deep reads (deepmeas.rs) the newest is then often a pair record, held; with the
+    /// statistics epoch it came in
+    pub pending: Option<(Record, u64)>,
     /// counts what makes a background result still out wrong (a clear, a measurement made here at once), a result
     /// sent before is dropped; a new record does not count (in Run one comes nearly every frame, and every result
     /// would be dropped). The setup files and SCPI count it too
     pub n: u64,
+    /// the statistics epoch: `clear_measurement_statistics` counts it. A result of a record from an older epoch (a
+    /// settings change came while it was measured) is still shown when `n` allows it, but it is not added to the
+    /// statistics, the trend or the counter that were cleared after it
+    pub stats: u64,
 }
 
 /// History playback (ADR 0062): the last acquired records, newest last, and the one viewed. At most `HISTORY` records,
@@ -461,12 +470,12 @@ impl Ui {
     /// The background's side, every frame: takes a finished result, and gives it the record shown when it wants one.
     pub(super) fn meas_poll(&mut self) {
         let Some(w) = self.meas_bg.worker.as_mut() else { return };
-        if let Ok((n, done)) = w.rx.try_recv() {
+        if let Ok(((n, stats), done)) = w.rx.try_recv() {
             w.busy = false;
             if n == self.meas_bg.n {
                 // of the record shown when it was sent: in Run a few frames old, the newest result there is
                 self.meas_set(done);
-                self.meas_bg.new = true;
+                self.meas_bg.new |= stats == self.meas_bg.stats;
             }
         }
         let w = self.meas_bg.worker.as_mut().expect("worker");
@@ -475,7 +484,8 @@ impl Ui {
         }
         self.meas_bg.want = false;
         let pending = self.meas_bg.pending.take();
-        let Some(rec) = pending.as_ref().or(self.last[0].as_ref()) else { return };
+        let stats = pending.as_ref().map_or(self.meas_bg.stats, |p| p.1);
+        let Some(rec) = pending.as_ref().map(|p| &p.0).or(self.last[0].as_ref()) else { return };
         // a held pair record (deepmeas.rs) is never measured: the measurement stays that of the last raw one
         if crate::deepmeas::hold(&self.m, rec.raw.as_ref().map(|r| &*r.frame)) {
             return;
@@ -495,7 +505,7 @@ impl Ui {
             })
             .collect();
         let w = self.meas_bg.worker.as_mut().expect("worker");
-        if w.tx.send((self.meas_bg.n, job)).is_ok() {
+        if w.tx.send(((self.meas_bg.n, stats), job)).is_ok() {
             w.busy = true;
             self.meas_bg.env_sent = env;
         } else {
@@ -597,4 +607,46 @@ fn copy_page(v: &[f32], dt: f64, t0: f64, start: u64, stop: u64) -> (Vec<f32>, f
     let hi = b as usize;
     let page = v[lo..hi].iter().map(|x| if x.is_finite() { *x } else { 0.0 }).collect();
     (page, dt, t0 + lo as f64 * dt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Break it catches: a background result for a record from before a settings change came after the change had
+    // cleared the statistics and was counted in them, so fresh statistics started with a value of the old setup.
+    #[test]
+    fn a_result_from_before_a_statistics_clear_is_not_counted() {
+        let mut ui = Ui::new(Source::Demo { t: 0.0 });
+        ui.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c == 0);
+        ui.m.meas = vec![(Meas::Vpp, WaveId::Ch(0))];
+        ui.m.meas2.clear();
+        let (tx, jobs) = std::sync::mpsc::channel::<MeasJob>();
+        let (done, rx) = std::sync::mpsc::channel();
+        ui.meas_bg.worker = Some(MeasWorker { tx, rx, busy: false });
+        let finish = |(tag, work): MeasJob| {
+            let inputs: Vec<MeasWork> =
+                work.iter().map(|(c, v, dt, min, p)| (*c, v.samples(), *dt, *min, *p)).collect();
+            done.send((tag, measure_channels(&inputs))).unwrap();
+        };
+        let counted = |ui: &Ui| ui.results.rows.first().map_or(0, |r| r.n);
+        // a record of the old setup is out at the worker when the setup changes
+        ui.m.run = RunState::Run;
+        ui.step(0.02);
+        let old = jobs.try_recv().expect("a job for the record of the old setup");
+        ui.m.run = RunState::Stop;
+        ui.mark_changed();
+        finish(old);
+        ui.step(0.02);
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(counted(&ui), 0, "a result from before the clear was counted");
+        assert!(ui.meas(0, Meas::Vpp).is_finite(), "the result is still shown");
+        // the next record is of the new setup: its result counts
+        ui.m.run = RunState::Run;
+        ui.step(0.02);
+        ui.m.run = RunState::Stop;
+        finish(jobs.try_recv().expect("a job for the record of the new setup"));
+        ui.step(0.02);
+        assert_eq!(counted(&ui), 1);
+    }
 }

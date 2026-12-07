@@ -1102,7 +1102,7 @@ impl Ui {
                 if let Some(r) = take.raw_rec.take() {
                     if self.meas_bg.worker.is_some() {
                         self.meas_bg.want = true;
-                        self.meas_bg.pending = Some(r);
+                        self.meas_bg.pending = Some((r, self.meas_bg.stats));
                     } else {
                         self.measure_rec(&r);
                         self.meas_bg.new = true;
@@ -1110,7 +1110,8 @@ impl Ui {
                 }
             } else if self.meas_bg.worker.is_some() {
                 // the result for the last record is still good when it comes after this one: `meas_bg.n` only
-                // changes where a result out becomes wrong (a clear, measuring here at once)
+                // changes where a result out becomes wrong (a clear, measuring here at once); one from before a
+                // statistics clear is shown but not counted (`meas_bg.stats`)
                 self.meas_bg.want = true;
                 // raw deep reads: this raw record is the one to measure, even when pair records (held) follow
                 // before the worker is free; measuring the newest then measured a pair record (Mean NaN live)
@@ -1121,7 +1122,7 @@ impl Ui {
                     .and_then(|r| r.raw.as_ref())
                     .is_some_and(|r| crate::deepmeas::deep_raw_frame(&r.frame));
                 if raw_deep && crate::deepmeas::want(&self.m).is_some() {
-                    self.meas_bg.pending = self.last[0].clone();
+                    self.meas_bg.pending = self.last[0].clone().map(|r| (r, self.meas_bg.stats));
                 }
             } else {
                 self.measure_last();
