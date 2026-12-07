@@ -5,7 +5,7 @@
 
 use super::{liverun::SimPort, plan, port::Hw, settings, Loop};
 use crate::board::{lock, pipe, HwShared, Shared, Slow};
-use crate::drawpipe::ledger::{Charge, Ledger, Owner};
+use crate::drawpipe::ledger::{Charge, Ledger, Owner, Reservation};
 use crate::model::{tscales, Model};
 use oos_hal::dho::sim::{unit, Event, Scene, Unit, View};
 use std::cell::RefCell;
@@ -27,6 +27,8 @@ struct Grants {
     inject: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// each admission funded from `ledger` (`Ledger::reserve`), declined while its readers' bound is full
     fund: AtomicBool,
+    /// the records granted by the reservation each fed batch brought (`fund`)
+    fed: Mutex<Vec<u32>>,
 }
 
 impl pipe::Workers for Grants {
@@ -52,7 +54,11 @@ impl pipe::Workers for Grants {
     }
     fn feed(&self, feed: pipe::Feed) {
         // drawn at once: its buffer goes back with the charge reserved for it
-        feed.reservation.unused();
+        let reserved = feed.reservation.into_any().and_then(|r| r.downcast::<Reservation>().ok());
+        if let Some(r) = reserved {
+            self.fed.lock().unwrap().push(r.granted());
+            r.unused();
+        }
         if self.keep.load(Relaxed) {
             self.held.lock().unwrap().extend(self.ledger.charge(Owner::Samples));
         }
@@ -354,4 +360,50 @@ fn a_withheld_charge_gives_zero_arms() {
     r.l.pass();
     assert_eq!(arms(&r.u).0, vec![5]);
     assert_eq!(r.workers.ledger.failed(), 0);
+}
+
+// Break it catches (review of #912): the successor's admission at prearm taking the place of the admission of the batch
+// being read, so that batch's reservation would be cancelled and the successor's fed with it. The order in a pass:
+// `Armed::consumed` hands the read batch's reservation to `BatchRun::reserved` before `BatchRun::take` arms ahead.
+#[test]
+fn a_prearm_keeps_the_reservation_of_the_batch_being_read() {
+    let mut r = Run::new(5);
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    // admitted with 5 before the arm, its successor with 190 before the prearm
+    r.workers.after_read.store(190, Relaxed);
+    r.pass(5, 190);
+    assert_eq!(*r.workers.fed.lock().unwrap(), vec![5], "the read batch fed with its own reservation");
+    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.charged(Owner::Samples)), ((0, 0), 1));
+    r.pass(190, 190);
+    assert_eq!(*r.workers.fed.lock().unwrap(), vec![5, 190], "the batch armed ahead fed with the prearm's");
+    assert_eq!(r.workers.ledger.admissions(), (0, 0), "nothing cancelled");
+}
+
+// Break it catches (review of #912): a pass the workers did not fund losing the batch the pass before read, so a STOP
+// during its wait found nothing to read again and kept the compressed pairs instead of the raw newest record.
+#[test]
+fn an_unfunded_pass_keeps_the_last_batch_for_the_stop_replay() {
+    let mut r = Run::new(5);
+    lock(&r.l.out).want.as_mut().unwrap().compress = 4;
+    r.workers.fund.store(true, Relaxed);
+    r.workers.keep.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    // two batches read, the second armed ahead; their readers hold both charges, so nothing is armed after them
+    r.l.pass();
+    r.l.pass();
+    assert!(!r.l.armed.is_some() && r.l.batch.fresh.is_some());
+    assert_eq!(r.workers.ledger.charged(Owner::Samples), 2);
+    // STOP during the wait of the next pass, which arms and reads nothing
+    let out = r.l.out.clone();
+    *r.workers.inject.lock().unwrap() = Some(Box::new(move || lock(&out).hold = true));
+    let read = r.l.n;
+    r.l.pass();
+    assert_eq!((r.l.n, r.workers.ledger.charged(Owner::Samples)), (read, 2), "armed or read without funding");
+    assert!(r.l.batch.fresh.is_some(), "the last batch read is still the one a STOP reads again");
+    // the STOP reads the newest record of that batch again, raw
+    lock(&r.l.out).queue.clear();
+    r.l.pass();
+    let g = lock(&r.l.out);
+    assert!(g.frame.reread && g.queue.iter().any(|f| f.reread), "STOP kept the compressed pairs");
 }

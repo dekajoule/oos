@@ -43,7 +43,7 @@ mod units;
 #[cfg(any(target_os = "linux", test))]
 use self::afg::AfgRun;
 #[cfg(any(target_os = "linux", test))]
-use self::batch::BatchRun;
+use self::batch::{BatchRun, Fresh};
 #[cfg(any(target_os = "linux", test))]
 use self::config::{ConfigRun, Request};
 #[cfg(test)]
@@ -490,7 +490,7 @@ impl<P: port::Port> Loop<P> {
             self.step_segments(&s, &p, stamp);
             return;
         }
-        self.batch_pass((&s, &p), &req, (hold, final_req), stamp);
+        self.batch_pass((&s, &p), &req, (hold, final_req), (stamp, last_read));
     }
 
     fn step_segments(&mut self, s: &Settings, p: &hz::Params, stamp: u64) {
@@ -698,11 +698,13 @@ impl<P: port::Port> Loop<P> {
     /// A pass of normal acquisitions with the settings `s` configured as `p` (`sp`), as `req` asked for them, with
     /// `hold` and the final-frame request of STOP read at the top of the pass: in STOP nothing is armed; else, when
     /// SINGLE wants more, the average cleared when asked, one batch armed (or armed ahead), waited for and read.
-    fn batch_pass(&mut self, sp: (&Settings, &hz::Params), req: &Request, stop: (bool, u64), stamp: u64) {
+    /// `last_read`: the batch the previous pass read (`BatchRun::fresh`), still the one a STOP reads again when this
+    /// pass arms and reads nothing because the workers did not fund it.
+    fn batch_pass(&mut self, sp: (&Settings, &hz::Params), req: &Request, stop: (bool, u64), at: (u64, Option<Fresh>)) {
         use oos_hal::dho::boot::Clock;
         use oos_hal::dho::seq;
         let status = |s: String| report(&self.out, s);
-        let ((s, p), (hold, final_req), avg_clear) = (sp, stop, req.avg_clear);
+        let ((s, p), (hold, final_req), avg_clear, (stamp, last_read)) = (sp, stop, req.avg_clear, at);
         // STOP, after the hold above: no arming until RUN or SINGLE (the UI's final-frame request is answered there)
         if hold {
             lock(&self.out).final_ack = final_req;
@@ -772,6 +774,7 @@ impl<P: port::Port> Loop<P> {
         if let Some(x) = admitting.filter(|_| !ahead) {
             let (clock, helper) = (&mut self.clock, &mut self.batch.helper);
             if !plan::fund(clock, helper, &mut self.armed, (x, &mut b), &workers_changed) {
+                self.batch.fresh = last_read;
                 return;
             }
         }

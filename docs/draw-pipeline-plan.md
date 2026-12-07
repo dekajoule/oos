@@ -467,14 +467,15 @@ the ledger declines is not armed; the next pass arms fresh. A reservation droppe
 new settings, a failed read) is cancelled and counted; one read and not fed goes back unused, without a count, as
 in the ten-armed, one-read host case. The ledger keeps the latest cap and grant in one word and the blocked and
 cancelled counts; there is no new remote query. Proof: host tests
-`drawpipe/grant_tests.rs` and `hw/grant_tests.rs::a_withheld_charge_gives_zero_arms`; unit run pending. Changed on
+`ui/src/drawpipe/grant_tests.rs` and `ui/src/board/dho/hw/grant_tests.rs` (zero arms without funding, the read
+batch's own reservation at prearm, the STOP replay after an unfunded pass); unit run pending. Changed on
 hardware: batch sizes and when a batch arms.
 
 **3b-1, landed: no admission limit on the screen's drain.** `Ui::fast_max` is gone: the screen drains up to
 `board::QUEUE_MAX` a step, oldest first, and leaves the rest queued for the next step; draining leaves no record out
 as `NotTaken`. `fast_take_next` still measures what fits a step, as a presentation service input. The thread decodes
-up to `QUEUE_MAX + 1` records of a batch on the queue route (`Shared::take`). Proof: host tests in `wave.rs` and
-`ui/acquisition_tests.rs`; unit run pending.
+up to `QUEUE_MAX + 1` records of a batch on the queue route (`Shared::take`). Proof: host tests in `ui/src/wave.rs`
+and `ui/src/ui/acquisition_tests.rs`; unit run pending.
 
 Left for 3b-2: the batch record with identity, original target step and stage deadlines; sealing the delivered
 membership and the newest-only fallback after the bounded wait; first grants of a new view scaled from the last; the
