@@ -267,15 +267,25 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
     let t = std::thread::Builder::new().name("web-send".into()).spawn(move || {
         crate::system::lower_priority();
         let (head, body) = make();
-        if reply.resize(head.len() + body.as_ref().len()).is_ok() {
-            let _ = c.set_write_timeout(Some(Duration::from_secs(SEND_TIMEOUT_S)));
-            use std::io::Write;
-            let _ = c.write_all(head.as_bytes());
-            let _ = c.write_all(body.as_ref());
-        } else {
-            eprintln!("oos-ui: web remote: a reply of {} bytes is over the reply budget, 503", body.as_ref().len());
-            drop(body);
-            busy_answer(&c);
+        match reply.resize(head.len() + body.as_ref().len()) {
+            Ok(()) => {
+                let _ = c.set_write_timeout(Some(Duration::from_secs(SEND_TIMEOUT_S)));
+                use std::io::Write;
+                let _ = c.write_all(head.as_bytes());
+                let _ = c.write_all(body.as_ref());
+            }
+            Err(why) => {
+                let (status, msg) = match why {
+                    crate::replies::Refused::TooLarge => ("409 Conflict", TOO_LARGE),
+                    crate::replies::Refused::Busy => ("503 Service Unavailable", "busy, try again"),
+                };
+                eprintln!(
+                    "oos-ui: web remote: a reply of {} bytes is over the reply budget, {status}",
+                    body.as_ref().len()
+                );
+                drop(body);
+                plain_answer(&c, status, msg);
+            }
         }
         drop(reply);
         SENDERS.fetch_sub(1, SeqCst);
@@ -287,14 +297,22 @@ pub fn answer_in_background<B: AsRef<[u8]>>(
     true
 }
 
+/// The text of the web remote's 409 for an answer larger than a client may hold in the reply budget (`replies`).
+pub const TOO_LARGE: &str = "reply too large for the web remote: use Storage on the scope";
+
 /// 503 on a connection nothing was written to yet: under 200 bytes, which its empty send buffer takes at once.
 pub fn busy_answer(s: &TcpStream) {
+    plain_answer(s, "503 Service Unavailable", "busy, try again");
+}
+
+/// `status` with the text `msg` on a connection nothing was written to yet (a short answer, which its empty send
+/// buffer takes at once).
+fn plain_answer(s: &TcpStream, status: &str, msg: &str) {
     let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-    let msg = "busy, try again";
     use std::io::Write;
     let _ = (&*s).write_all(
         format!(
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
             Cache-Control: no-store\r\nConnection: close\r\n\r\n{}",
             msg.len(),
             msg

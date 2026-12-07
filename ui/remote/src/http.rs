@@ -67,7 +67,7 @@ pub trait Site {
 /// Longest request: `POST /update` (a package is ~31 MB, the image at most 64 MiB), every other request.
 const MAX_UPDATE: usize = 70 << 20;
 const MAX_OTHER: usize = 1 << 20;
-/// Requests being read at once, and from one client address (more are answered 503 at accept). Six is what a browser
+/// Requests being read at once, and from one client (more are answered 503 at accept; `client`). Six is what a browser
 /// opens to one host at most, so the page never meets the second; two connections stay for every other client.
 const MAX_PENDING: usize = 8;
 const MAX_PER_PEER: usize = 6;
@@ -109,7 +109,7 @@ impl Default for Offer {
 /// A request being read.
 struct Pending {
     s: TcpStream,
-    /// the client's address (an IPv4 address in IPv6 form as IPv4), for `MAX_PER_PEER`
+    /// the client (`client`), for `MAX_PER_PEER`
     peer: IpAddr,
     /// what its reply holds in the reply budget
     link: Link,
@@ -595,7 +595,7 @@ impl<U: Send + 'static> Http<U> {
         let mut refused = Vec::new();
         while let Ok((s, peer)) = l.accept() {
             let _ = s.set_nonblocking(false);
-            let peer = peer.ip().to_canonical();
+            let peer = client(peer.ip());
             let same = self.pending.iter().filter(|p| p.peer == peer).count();
             if let Err(why) = admit(self.pending.len(), same) {
                 refused.push((s, why));
@@ -954,13 +954,25 @@ fn early_answer(status: &str, msg: &str, head_only: bool) -> Vec<u8> {
     format!("{head}{body}").into_bytes()
 }
 
+/// The client a connection counts for in `MAX_PER_PEER`: an IPv4 address (also in IPv6 form) itself, an IPv6 address
+/// by its /64, which a computer's temporary addresses share, so it cannot take more places by taking more addresses.
+/// The IPv4 and IPv6 address of one computer stay two clients: nothing in the addresses ties them together, and
+/// asking the neighbour tables for it is more than this bound is worth; such a computer can hold all 8 places, and
+/// the bound in all still holds.
+fn client(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(v6.to_bits() & !((1u128 << 64) - 1))),
+        v4 => v4,
+    }
+}
+
 /// Whether a new connection is taken, beside `pending` requests being read of which `same_peer` are from its address;
 /// Err: why not, for the log.
 fn admit(pending: usize, same_peer: usize) -> Result<(), &'static str> {
     if pending >= MAX_PENDING {
         Err("8 requests being read")
     } else if same_peer >= MAX_PER_PEER {
-        Err("6 requests being read from this address")
+        Err("6 requests being read from this client")
     } else {
         Ok(())
     }
@@ -970,11 +982,9 @@ fn admit(pending: usize, same_peer: usize) -> Result<(), &'static str> {
 /// all (asking again does not help), else 503.
 fn over_budget(why: Refused, refusals: &mut Refusals, peer: IpAddr) -> (&'static str, &'static str, Vec<u8>) {
     let (status, msg, log) = match why {
-        Refused::TooLarge => (
-            "409 Conflict",
-            "reply too large for the web remote: use Storage on the scope",
-            "reply over the per-link limit of the reply budget",
-        ),
+        Refused::TooLarge => {
+            ("409 Conflict", oos_system::net::TOO_LARGE, "reply over the per-link limit of the reply budget")
+        }
         Refused::Busy => ("503 Service Unavailable", "busy, try again", "no room in the reply budget now"),
     };
     refusals.log(status, peer, log);

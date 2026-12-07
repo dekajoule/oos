@@ -63,8 +63,8 @@ frame loop as well. While two large answers are being sent at once, the next one
 page asks again by itself, a script of your own should too.
 
 **From 0.2.4** the web remote answers every request it does not take: a request head over 16 KiB gets 431, more than
-eight requests at once (six from one computer) get 503, and an answer the scope has no memory for just now gets 503
-too; one larger than 64 MiB (a `/wave.bin` of a very long record) gets 409: use Storage on the scope for it.
+eight requests at once (six from one client address) get 503, and an answer the scope has no memory for just now gets
+503 too; one larger than 64 MiB (a `/wave.bin` of a very long record) gets 409: use Storage on the scope for it.
 
 ## Ethernet
 

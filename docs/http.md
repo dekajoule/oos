@@ -57,7 +57,7 @@ Limits (constants at the top of `ui/remote/src/http.rs`):
 | body of `POST /waveform` | 128 MiB (`store::MAX_WAVEFORM_BYTES`) | 413 |
 | any other body | 1 MiB | 413 |
 | a body above 1 MiB | one at a time (a waveform being parsed counts) | 503 as soon as the head is in |
-| requests being read | 8, of them 6 from one client address | 503 at accept |
+| requests being read | 8, of them 6 from one client (an IPv4 address, or an IPv6 /64; the IPv4 and IPv6 address of one computer count as two) | 503 at accept |
 | answers held for clients | the reply budget: 64 MiB and 64 KiB per connection, about 144 MiB for every remote transport together | 503 when it does not fit now, 409 when it never fits |
 | time | 10 s without data, 120 s for the whole request | connection closed, no answer |
 
@@ -76,7 +76,7 @@ The rows follow the path an answer takes, not its size: every `Body::Later` answ
 
 | Stage | Per client | In all | Work in the frame loop | Given back |
 |---|---|---|---|---|
-| Request being read (`pending`) | Before its head is in: up to 16 KiB. Once the head is in, room for head plus `Content-Length`: up to 1 MiB of body, or one large body up to 70 MiB (`/update`) or 128 MiB (`/waveform`) | 8 connections, 6 from one address; at most one large body among these and the parser (checked when a head comes in) | Up to 2 MiB read per connection and pass (16 MiB for 8), one head copy per pass | Answered, refused, idle 10 s, older than 120 s, closed by the client, or the web remote switched off |
+| Request being read (`pending`) | Before its head is in: up to 16 KiB. Once the head is in, room for head plus `Content-Length`: up to 1 MiB of body, or one large body up to 70 MiB (`/update`) or 128 MiB (`/waveform`) | 8 connections, 6 from one client; at most one large body among these and the parser (checked when a head comes in) | Up to 2 MiB read per connection and pass (16 MiB for 8), one head copy per pass | Answered, refused, idle 10 s, older than 120 s, closed by the client, or the web remote switched off |
 | Waveform being parsed (`wave`) | The whole request, moved to the parser thread without a copy, and the traces the parser makes from it | One. It leaves `pending` when it starts, so 8 new connections can come in meanwhile, none of them with a large body | None while parsing (its own thread, low priority). Then the frame loop puts the traces into the reference slot (`take_upload`, which commits every trace and makes the summary) and answers | When the frame loop has answered. Not when the client goes away, and not when the web remote is switched off: the parse runs to its end and its answer goes to whatever socket is left |
 | `POST /update` | The package (up to 70 MiB) as read, then a copy of it in the staged file `/tmp/oos-update.upload`, on tmpfs | One; a second is refused while an update job runs | All of it: the signature and image hash are checked over the whole package, and the staged file is written, before the frame loop goes on | The request when answered; the staged file when the frame loop sees the install job end (`update_poll`). When the job cannot be started, the file stays until the next install job ends |
 | Answer in the outbox (`sending`) | Head and body of an answer the server makes itself and keeps at most 48 KiB, with its room in the reply budget | 8 answers waiting; a 9th connection closes unanswered; 503 when the budget has no room | Up to 1 MiB written per connection and pass (`FLUSH_MAX`) | Out, client idle 2 s, not out after 30 s, or the web remote switched off |
@@ -130,16 +130,20 @@ Proposal for a following change, with a test for each limit:
 
 Every route can answer these; the body is `text/plain`.
 
+409 has one meaning on every route: the scope could not give what was asked, and the body says why. That is either
+the route's own reason (a refused package, no record, a record too long for the browser) or the reply budget's (an
+answer larger than a connection may hold). Asking again with the scope as it is gives 409 again; a 503 may not.
+
 | Status | Body | When |
 |---|---|---|
 | 403 | `refused` | a request another site made through a browser (`foreign`, below), on every route |
 | 403 | `refused` | `POST /update` and `/mcp` from a peer outside `net.allow`, when the head is in (body not read) |
 | 404 | `not found` | a path that is no route, whatever the method |
 | 405 | `method not allowed` | a route asked with a method it does not take; `Allow` names the ones it takes |
-| 409 | `reply too large for the web remote: use Storage on the scope` | an answer larger than one connection may hold in the reply budget |
+| 409 | `reply too large for the web remote: use Storage on the scope` | an answer larger than one connection may hold in the reply budget (also when it comes out larger on a sender thread) |
 | 413 | `request too large` | a body above its limit (announced or sent) |
 | 431 | `request head too large` | no end of the head in its first 16 KiB |
-| 503 | `busy, try again` | a 9th request being read or a 7th from one address, a 2nd body above 1 MiB or waveform upload, a 3rd answer above 48 KiB, a 9th picture asked, an answer the reply budget has no room for now |
+| 503 | `busy, try again` | a 9th request being read or a 7th from one client, a 2nd body above 1 MiB or waveform upload, a 3rd answer above 48 KiB, a 9th picture asked, an answer the reply budget has no room for now |
 
 **Foreign** (`foreign` in `ui/remote/src/http.rs`): a request is refused when its `Host` names the scope neither by an
 address nor by `localhost`, a single label or a `.local` name (DNS rebinding); when it has an `Origin` whose host and

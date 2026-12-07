@@ -10,9 +10,12 @@
 //!
 //! - One `Link` per client: an HTTP connection, an SCPI connection, a VXI-11 link, a HiSLIP session (`shared().link()`
 //!   when it is accepted or created). Clones of a `Link` share its count (the two channels of a HiSLIP session).
-//! - Before a reply is built, `Link::reserve` takes the most it can take: the exact length when it is known (a BMP),
-//!   a bound when not (`RESP_MAX` and the framing for an SCPI answer). Once it is built, `Reservation::resize` gives
-//!   back what it did not take; a reply that came out larger asks for the rest the same way.
+//! - An answer the frame loop makes at once (an SCPI, VXI-11 or HiSLIP reply, a page): `Link::reserve` with its exact
+//!   length (and its framing) once it exists, before it is queued. Never `RESP_MAX` as a bound: two large replies
+//!   held by slow clients would leave no room for any query, not even `*IDN?`.
+//! - An answer built off the frame loop (a picture encoded on a sender thread): `Link::reserve` with a bound before it
+//!   is handed on (the exact length when it is known, as for a BMP), and `Reservation::resize` to its length once
+//!   built, which gives back the rest; one that came out larger asks for the rest the same way.
 //! - The `Reservation` stays with the reply until its last byte is written, or the client is given up, or the service
 //!   is switched off: dropping it gives the bytes back. A reply in an `Outbox` keeps it beside the outbox; a reply on a
 //!   sender thread takes it there (`net::answer_in_background`).
@@ -28,8 +31,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// room for its framing.
 pub const LINK_MAX: usize = crate::net::RESP_MAX + (64 << 10);
 /// The most all links hold at once: two of the longest replies, and 16 MiB beside them for every other client's
-/// replies (pictures of 0.1 to 1.8 MB, pages, short answers). About 144 MiB, below the room docs/memory.md leaves
-/// under its warning.
+/// replies (pictures of 0.1 to 1.8 MB, pages, short answers), which therefore always fit while replies are reserved
+/// at their length. About 144 MiB, below the room docs/memory.md leaves under its warning.
 pub const TOTAL_MAX: usize = 2 * LINK_MAX + (16 << 20);
 
 /// The limits of a `Budget`: in all, and per link.
@@ -250,6 +253,20 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(budget.used(), 0);
+    }
+
+    /// Break it catches: replies reserved at a bound of `RESP_MAX` each; two large replies held by slow clients then
+    /// left no room for a short answer on any other link.
+    #[test]
+    fn two_held_large_replies_leave_room_for_a_short_answer_on_another_link() {
+        let budget = Budget::new(Limits::default());
+        let (a, b, scpi) = (budget.link(), budget.link(), budget.link());
+        let _held = (a.reserve(LINK_MAX).unwrap(), b.reserve(LINK_MAX).unwrap());
+        let idn = scpi.reserve(b"OOS,DHO924S,0,0.2.4\n".len()).expect("a short answer fits beside two long ones");
+        assert_eq!(budget.used(), 2 * LINK_MAX + idn.bytes());
+        // many short answers of other clients at once still fit
+        let pages: Vec<_> = (0..64).map(|_| budget.link().reserve(48 << 10).unwrap()).collect();
+        assert_eq!(pages.len(), 64);
     }
 
     #[test]

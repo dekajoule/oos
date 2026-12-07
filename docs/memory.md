@@ -79,8 +79,9 @@ budget. Deep raw measurement reads are capped at 24 MiB of input (`ui/src/board/
 1536 MiB leaves space above these working sets, and the hard limit at 2048 MiB leaves another 512 MiB for recovery.
 These are budget estimates, not simultaneous allocation bounds; workers, history, allocators and exports add memory.
 The replies of the remote services are counted apart, in their own account of at most about 144 MiB
-(`oos_system::replies`, [network.md](network.md) 4); neither account counts the other's memory, and both stay under the
-RSS warning together with the working sets above.
+(`oos_system::replies`, [network.md](network.md) 4); neither account counts the other's memory. The web server's
+requests being read add at most about 137 MiB ([http.md](http.md#memory-and-service-bounds)). Together with the
+working sets above: about 1192 + 144 + 137 = 1473 MiB, under the warning at 1536 MiB.
 
 On main `7c184205`, a host release build replaying 125 M synthetic zero-valued 16-bit samples with the DHO804
 model peaked at about 965 MiB RSS on macOS (`resource.getrusage(RUSAGE_CHILDREN).ru_maxrss`). The script requested

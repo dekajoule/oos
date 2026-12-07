@@ -37,6 +37,8 @@ impl Site for Nothing {
             // answers above `SEND_INLINE`, as a record export
             "/big" => Some(("application/octet-stream", Body::Now(vec![b'x'; BIG]), false)),
             "/huge" => Some(("application/octet-stream", Body::Now(vec![b'x'; HUGE]), false)),
+            // made later, and larger than it said
+            "/huge-later" => Some(("text/plain", Body::Later { most: 10, make: Box::new(|| vec![b'x'; HUGE]) }, false)),
             _ => None,
         }
     }
@@ -554,6 +556,13 @@ fn intake_is_bounded_in_all_and_per_client() {
     assert!(admit(MAX_PENDING, 0).is_err(), "eight others from other addresses");
     assert!(admit(MAX_PER_PEER, MAX_PER_PEER).is_err(), "six from the same address");
     const { assert!(MAX_PER_PEER < MAX_PENDING, "room stays for another client") };
+    // IPv4, also in IPv6 form, by its address; IPv6 by its /64
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    assert_eq!(client(ip("192.0.2.7")), ip("192.0.2.7"));
+    assert_eq!(client(ip("::ffff:192.0.2.7")), ip("192.0.2.7"));
+    assert_eq!(client(ip("2001:db8:5:7:1d2e:3f4a:5b6c:7d8e")), client(ip("2001:db8:5:7::99")));
+    assert_ne!(client(ip("2001:db8:5:7::1")), client(ip("2001:db8:5:8::1")));
+    assert_eq!(client(ip("fe80::1234")), ip("fe80::"));
 }
 
 /// Break it catches: connections over the limit closed without an answer, and one client taking every place.
@@ -668,4 +677,22 @@ fn the_budget_is_given_back_when_a_reply_is_aborted_or_the_remote_switched_off()
     assert_eq!(h.budget.used(), 32 << 20);
     h.set_open(None);
     assert_eq!(h.budget.used(), 0);
+}
+
+/// Break it catches: a body made later that comes out larger than a client may hold answered 503 (asked again for
+/// ever) instead of 409; its room comes back.
+#[test]
+fn a_body_made_later_over_the_per_link_limit_is_409() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _one_at_a_time = senders();
+    let mut h = Http::<()>::open(0);
+    (h.idle, h.deadline) = (HANG, HANG);
+    h.budget = oos_system::replies::Budget::new(SMALL_BUDGET);
+    let r = ask(&mut h, b"GET /huge-later HTTP/1.1\r\n\r\n");
+    assert!(r.starts_with("HTTP/1.1 409 Conflict\r\n") && r.ends_with(oos_system::net::TOO_LARGE), "{r}");
+    let until = std::time::Instant::now() + HANG;
+    while oos_system::net::SENDERS.load(SeqCst) != 0 || h.budget.used() != 0 {
+        assert!(std::time::Instant::now() < until, "{} bytes still reserved", h.budget.used());
+        std::thread::yield_now();
+    }
 }

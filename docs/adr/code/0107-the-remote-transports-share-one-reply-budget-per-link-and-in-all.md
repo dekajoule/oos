@@ -20,16 +20,22 @@ transport, apart from the acquisition's own accounting, inside the existing proc
 
 ## Decision
 
-**Every reply of a remote transport holds room in one account of the process (`oos_system::replies`), reserved before
-the reply is built and given back when it is sent, its client is given up or the service is switched off. The account
+**Every reply of a remote transport holds room in one account of the process (`oos_system::replies`), reserved at
+its length before it is queued (a reply built off the frame loop: at a bound before it is handed on) and given back
+when it is sent, its client is given up or the service is switched off. The account
 has a limit per link (one client: an HTTP connection, an SCPI connection, a VXI-11 link, a HiSLIP session) and one for
 all links together; a reply over the per-link limit is refused as too large, a reply that does not fit now is
 refused as busy or delayed.**
 
 - The limits: `LINK_MAX`, the longest interpreter answer with its framing (64 MiB and 64 KiB), and `TOTAL_MAX`, two of
   those and 16 MiB beside them (about 144 MiB).
-- The API: `shared().link()` per client; `Link::reserve(bytes)` before a reply is built (its length, or a bound),
-  `Reservation::resize` once it is built; dropping the `Reservation` gives the room back. `Refused::TooLarge` never
+- The API: `shared().link()` per client; `Link::reserve(bytes)`, `Reservation::resize`; dropping the `Reservation`
+  gives the room back. An answer the frame loop makes at once (SCPI, VXI-11, HiSLIP, the web server's pages and
+  exports) reserves its exact length, with its framing, once it exists and before it is queued, never `RESP_MAX` as a
+  bound: two large replies held by slow clients would otherwise leave every query of every transport busy, even
+  `*IDN?`. Only an answer built off the frame loop (a picture encoded on a sender thread) reserves a bound before it is
+  handed on and resizes to its length once built. With replies reserved at their length, the 16 MiB beside two of the
+  longest always hold the short ones. `Refused::TooLarge` never
   fits (HTTP 409); `Refused::Busy` fits later (HTTP 503; a transport that can wait keeps the request for a later pass).
 - The web server keeps it from this record on; SCPI, VXI-11 and HiSLIP take it on in their own changes.
 - The account is not the acquisition's: records, queues and the RSS guard of docs/memory.md do not count in it, and
@@ -47,7 +53,10 @@ refused as busy or delayed.**
 ## Consequences
 
 - A client gets a defined answer when the scope cannot hold its reply: 409 or 503 on the web remote, where it used to
-  be answered whatever it cost. `/wave.bin` of a record over 64 MiB is 409; Storage on the scope writes such records.
+  be answered whatever it cost.
+- **Behaviour change, for the maintainer:** `GET /wave.bin` of a record over 64 MiB (with its head) was answered in
+  full and is now 409 `reply too large for the web remote: use Storage on the scope`; Storage on the scope writes such
+  records. The other routes stay below the per-link limit (pictures up to 1.8 MB, `/wave.csv` up to 2 000 000 points).
 - A transport keeps the `Reservation` with the reply (beside its `Outbox`, or on the sender thread) and must not build a
   large reply before it has reserved it. Where a reply is made before its size is known (the web server's record
   exports, made in the frame loop), the bytes exist before the refusal; docs/http.md lists that as a gap.
