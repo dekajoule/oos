@@ -1228,6 +1228,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         });
         let ids = [WaveId::Ch(0), WaveId::Ref(1), WaveId::Ref(2), WaveId::Ref(3)];
