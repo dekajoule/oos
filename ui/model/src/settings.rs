@@ -175,7 +175,8 @@ impl Scpi {
 }
 
 /// What a change of a setting makes start over, besides what the menu row or the command does for it itself
-/// (`Ui::settings_changed_by` in oos-ui). Each table names its own (`RESETS`), and a row takes it or another.
+/// (`Ui::settings_changed_by` in oos-ui, docs/adr/code/0108). Each table names its own (`RESETS`), and a row takes it
+/// or another.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Resets {
     /// what is measured changes: the picture is drawn anew from the next record, a Single waits for a new trigger and

@@ -51,7 +51,8 @@ change goes. Whatever you add brings its texts along (AGENTS.md, "Keeping the te
 
 - **Declare it** as one row in its group's file of `ui/model/src/settings/`: the key in setup files, the type with its
   range or choices, the menu label, the SCPI command or why it has none, its docs text, and what its change starts
-  over (`resets`: its table's `RESETS`, or the statistics, only the picture or nothing, and why). The setup file, the
+  over (`resets`: its table's `RESETS`, or the statistics, only the picture or nothing, and why;
+  [ADR 0108](docs/adr/code/0108-a-setting-states-what-its-change-starts-over.md)). The setup file, the
   remote command, the menu row and the table in `docs/scpi.md` follow from the row
   ([ADR 0043](docs/adr/code/0043-one-declaration-per-setting.md),
   [ADR 0044](docs/adr/code/0044-settings-table-real-numbers-and-row-steps.md)). The groups with a table so far: Display,
