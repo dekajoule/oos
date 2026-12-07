@@ -108,13 +108,21 @@ stays quiet for 2 s sends `ATTACH` again; without an `OK` it opens a fresh attac
 password. That key is enough to join that network, so treat the card as you would the password. A WPA3-only network is
 the exception: SAE proves the password itself in every handshake, so the file holds that password (`sae_password`).
 
+**Going back to an older build:** builds before WPA3 support have wpa_supplicant without SAE. Their parser refuses
+`key_mgmt=SAE`, and with it the whole file, so WLAN starts there with no saved networks (WPA2 ones too) and the first
+join replaces the file on the card. Forget a WPA3-only network before going back, also before an update whose trial
+could fail and roll back by itself (wiki, Updates and going back). A separate file for the SAE networks, loaded only
+by builds that know SAE, would keep the rest readable; it is not done (oos-ui would need its own writer for that file).
+
 ## 5a. WPA3
 
-A network whose scan flags offer SAE and no PSK (`[WPA2-SAE-CCMP]`) is WPA3-only. oos-ui adds it with
-`key_mgmt=SAE`, `ieee80211w=2` (protected management frames required, as WPA3 asks) and the password as
+A network whose scan flags offer SAE or SAE-EXT-KEY and no PSK (`[WPA2-SAE-CCMP]`, `[WPA2-SAE-EXT-KEY-CCMP]`) is
+WPA3-only; one that offers SAE only with fast transition (`FT/SAE`) is shown as not supported. oos-ui adds it with
+`key_mgmt=SAE SAE-EXT-KEY`, `ieee80211w=2` (protected management frames required, as WPA3 asks) and the password as
 `sae_password`, and sets `sae_pwe=2` for the whole file: hash-to-element where the access point offers it (on 6 GHz
 always), hunting and pecking otherwise. A mixed WPA2/WPA3 network (`[WPA2-PSK+SAE-CCMP]`) joins as WPA2 with the
-derived key, as before. A hidden network does not show its kind and joins as WPA/WPA2.
+derived key, as before. A hidden network does not show its kind and joins as WPA/WPA2. The kind is taken when the
+network is tapped, so a scan while the password is typed does not change it.
 
 SAE needs elliptic-curve arithmetic that wpa_supplicant's internal crypto does not have: `rootfs/build-wlan-tools.sh`
 builds OpenSSL's libcrypto from `rootfs/deps.lock`, static, without TLS and without the algorithms wpa_supplicant does
@@ -138,7 +146,11 @@ RAM, does WLAN start without saved networks. The file stays on the card until th
 `/oos` the networks last until power-off. `wpa_cli save_config` by hand only writes the copy in RAM.
 
 oos-ui passes only hexadecimal forms to wpa_supplicant (SSID bytes, the key, a WPA3 password), so a name or password
-cannot break a command or the file. Names from a scan are untrusted: they are cut, and control characters are replaced on the screen.
+cannot break a command. SAVE_CONFIG writes a printable value in quotes, and its reader ends a line at a `#` outside a
+pair of quotes: a name or WPA3 password with a `"` and a `#` after it would read back short, or the whole file would be
+refused. `rootfs/build-wlan-tools.sh` patches the writer to write a value with a `"` in hex, which the reader takes for
+every string field, and checks the round trip through wpa_supplicant's own reader on every build
+(`rootfs/wpa-config-roundtrip.c`). oos-ui also refuses to put a file on the card that has a line the reader would cut. Names from a scan are untrusted: they are cut, and control characters are replaced on the screen.
 
 **Everything open on Ethernet is open on the WLAN too:** SSH (when on: password or key), SCPI, VXI-11, HiSLIP
 on a computer, the web remote, the LAN announcement, MCP and the update page. SSH keys do not add authentication to
@@ -146,14 +158,16 @@ the other interfaces. Join only networks in which you trust every device. See [S
 
 ## 6. Test
 
-`tools/wlan-sim.sh` (Docker and qemu-system-aarch64) boots Linux 6.12.115 in a virtual machine with five `mac80211_hwsim`
-radios and four access points on hostapd, then runs the test `live_radio` of `ui/src/ui/wlan.rs` with the image's busybox,
+`tools/wlan-sim.sh` (Docker and qemu-system-aarch64) boots Linux 6.12.115 in a virtual machine with seven `mac80211_hwsim`
+radios and six access points on hostapd, then runs the test `live_radio` of `ui/src/ui/wlan.rs` with the image's busybox,
 wpa_supplicant, `oos-wlan` and `udhcpc.script`:
 
 scan with security types and no hidden name, a wrong password (found, not saved), WPA2 with `"`, `#`, a space and `\` in
 the password, DHCP, the file holding the key and not the password, a second network, back without a password, a WPA3-only
-network that takes hash-to-element only (a wrong password, then the right one, the file holding `key_mgmt=SAE`,
-`ieee80211w=2`, `sae_pwe=2` and the password, forgotten again), a hidden network, forgetting the current one and falling back to a saved one, wpa_supplicant killed and rejoining by itself, the stick
+network that takes hash-to-element only (a wrong password, then a right one with a `"` before a `#`, the file holding
+`key_mgmt=SAE SAE-EXT-KEY`, `ieee80211w=2`, `sae_pwe=2` and the password in hex, wpa_supplicant restarted with only this
+network enabled and joining it again from the file, forgotten), one that takes hunting and pecking only, one with
+SAE-EXT-KEY only, a hidden network, forgetting the current one and falling back to a saved one, wpa_supplicant killed and rejoining by itself, the stick
 pulled.
 
 Not covered: the drivers, the firmware load, the USB port, radio conditions, the on-screen steps on the panel (unit tests only).
@@ -162,7 +176,10 @@ Not covered: the drivers, the firmware load, the USB port, radio conditions, the
 
 1. Stick in the front port, start OOS. `/tmp/oos-wlan.log`: "driver loaded", "wpa_supplicant runs". `dmesg`: firmware loaded.
 2. Network box > Find WLAN networks, join a WPA2 network; Status shows the address; SCPI and the web remote work over it.
-   Then a WPA3-only network (marked `WPA3` in the list): it joins, gets an address, and joins again after a power cycle.
+   Then a WPA3-only network (marked `WPA3` in the list, PMF required on the access point): a wrong password is refused
+   and not saved; the right one joins, and `wpa_cli status` shows `key_mgmt=SAE`, `pmf=2`, `sae_group=19` and
+   `sae_h2e` 1 or 0; it joins again after a stick replug and a power cycle, also with a password that has a `"` before a
+   `#`. Name the stick (an `rtl8xxxu` one and an `rtw8x` one).
 3. A wrong password; a pulled and replugged stick; a power cycle (joins by itself).
 4. Stock had sticks missing after some reboots: count how often it happens here.
 5. Acquisition rate with WLAN traffic against without (USB interrupts on the same SoC).

@@ -4,8 +4,8 @@
 //! The network page (network box in the top bar, or System > Network): overview of the interfaces, and finding, joining
 //! and forgetting WLAN networks through a USB stick (docs/wlan.md). `/bin/oos-wlan`
 //! runs the driver, wpa_supplicant and DHCP; a worker thread here talks to wpa_supplicant, so that nothing waits on
-//! the radio in the frame loop. Passwords come from the on-screen keyboard (`Osk`) and only their derived key leaves
-//! this file. `Network` keeps what the main loop last read of the interfaces, for this page and the top bar.
+//! the radio in the frame loop. Passwords come from the on-screen keyboard (`Osk`); only their derived key leaves
+//! this file, except for a WPA3-only network, whose password goes to wpa_supplicant itself (SAE has no derived key). `Network` keeps what the main loop last read of the interfaces, for this page and the top bar.
 
 use super::service::Service;
 use super::*;
@@ -96,6 +96,9 @@ pub(super) struct WlanUi {
     scanned_at: f64,
     /// a join or forget is out: it saves the networks to the card (drain.rs waits for its `Done`)
     saving: bool,
+    /// the network of the list whose password the keyboard asks for takes only SAE: kept from the tap, as the list
+    /// may drop it while the password is typed
+    pass_sae: Option<Vec<u8>>,
     service: Service<Job, Report>,
 }
 
@@ -416,6 +419,7 @@ impl Ui {
 
     /// A line of the scan list was picked.
     pub(super) fn wlan_pick(&mut self, k: usize) {
+        self.wlan.pass_sae = None;
         let Some(n) = self.wlan.nets.get(k).cloned() else {
             self.wlan.osk = Some(Osk::new(OskFor::Name));
             return;
@@ -425,15 +429,18 @@ impl Ui {
         }
         match n.security {
             Security::Open => self.wlan_join(n.ssid, How::Open),
-            Security::Psk | Security::Sae => self.wlan.osk = Some(Osk::new(OskFor::Pass(n.ssid))),
+            Security::Psk | Security::Sae => {
+                self.wlan.pass_sae = (n.security == Security::Sae).then(|| n.ssid.clone());
+                self.wlan.osk = Some(Osk::new(OskFor::Pass(n.ssid)))
+            }
             Security::Other(s) => self.toast(&format!("{} networks are not supported", s)),
         }
     }
 
-    /// A password for this network: SAE for one of the scan that takes only that, WPA/WPA2 otherwise (a hidden
+    /// A password for this network: SAE for one tapped in the list that takes only that, WPA/WPA2 otherwise (a hidden
     /// network too, whose kind the scan does not show).
     fn wlan_pass_how(&self, ssid: &[u8], pass: String) -> How {
-        match self.wlan.nets.iter().any(|n| n.ssid == ssid && n.security == Security::Sae) {
+        match self.wlan.pass_sae.as_deref() == Some(ssid) {
             true => How::Sae(pass),
             false => How::Pass(pass),
         }
@@ -1388,8 +1395,14 @@ mod tests {
     #[test]
     fn a_wpa3_only_network_joins_with_sae() {
         let mut ui = crate::ui::testkit::demo_ui();
+        ui.wlan.link.stick = true;
         ui.wlan.nets = vec![net("Labor", Security::Psk), net("Neu", Security::Sae)];
+        ui.wlan_pick(1);
+        assert_eq!(ui.wlan.osk.as_ref().unwrap().what, OskFor::Pass(b"Neu".to_vec()));
+        // a scan while the password is typed drops the network: still SAE
+        ui.wlan.nets.truncate(1);
         assert_eq!(ui.wlan_pass_how(b"Neu", "geheim12".into()), How::Sae("geheim12".into()));
+        ui.wlan_pick(0);
         assert_eq!(ui.wlan_pass_how(b"Labor", "geheim12".into()), How::Pass("geheim12".into()));
         assert_eq!(ui.wlan_pass_how(b"Versteckt", "geheim12".into()), How::Pass("geheim12".into()));
     }
@@ -1575,6 +1588,14 @@ mod tests {
             println!("ok: {}", what);
         };
         wait("control socket", 40, &|| link().1.ctrl);
+        // kills wpa_supplicant; oos-wlan starts it again from its file in RAM
+        let restart_supplicant = || {
+            let pid = std::fs::read_to_string("/run/wpa_supplicant.pid").unwrap();
+            std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+            let _ = std::fs::remove_file(wlan::CTRL);
+            std::thread::sleep(Duration::from_secs(3));
+            wait("control socket after the restart", 40, &|| link().1.ctrl);
+        };
 
         let nets = scan().unwrap();
         println!("scan: {:?}", nets);
@@ -1583,7 +1604,9 @@ mod tests {
         };
         assert_eq!(find("OOS-Test").security, Security::Psk);
         assert_eq!(find("OOS-Open").security, Security::Open);
-        assert_eq!(find("OOS-WPA3").security, Security::Sae);
+        for n in ["OOS-WPA3", "OOS-WPA3-HP", "OOS-WPA3-EXT"] {
+            assert_eq!(find(n).security, Security::Sae, "{}", n);
+        }
         assert!(!nets.iter().any(|x| x.ssid == b"OOS-Hidden"));
 
         let open = AtomicBool::new(false);
@@ -1612,17 +1635,45 @@ mod tests {
         let id = l.saved.iter().find(|n| n.ssid == b"OOS-Test").unwrap().id;
         assert_eq!(join(b"OOS-Test", How::Saved(id), &open).unwrap(), "Connected to OOS-Test");
 
-        // WPA3 only, and hash-to-element only: SAE, protected management frames, both PWE methods
+        // WPA3 only, and hash-to-element only: SAE, protected management frames, both PWE methods. A " and a # after
+        // it in the password: a quoted line would lose the rest, so wpa_supplicant writes it in hex (build-wlan-tools.sh)
+        let pass = "w\"pa3#only pass";
         let e = join(b"OOS-WPA3", How::Sae("wrong-password".into()), &open).unwrap_err();
         assert!(e.contains("wrong password"), "{}", e);
         assert_eq!(link().1.saved.len(), 2, "a failed join must not stay");
-        assert_eq!(join(b"OOS-WPA3", How::Sae("wpa3-only-pass".into()), &open).unwrap(), "Connected to OOS-WPA3");
+        assert_eq!(join(b"OOS-WPA3", How::Sae(pass.into()), &open).unwrap(), "Connected to OOS-WPA3");
         let file = saved();
-        assert!(file.contains("sae_pwe=2\n") && file.contains("sae_password=\"wpa3-only-pass\""), "{}", file);
-        assert!(file.contains("key_mgmt=SAE\n") && file.contains("ieee80211w=2\n"), "{}", file);
+        assert!(
+            file.contains("sae_pwe=2\n") && file.contains(&format!("sae_password={}\n", wlan::hex(pass.as_bytes())))
+        );
+        assert!(file.contains("key_mgmt=SAE SAE-EXT-KEY\n") && file.contains("ieee80211w=2\n"), "{}", file);
+        // read back by a restarted wpa_supplicant with only this network enabled: a password that came back wrong
+        // could not join
+        let ctrl = Ctrl::open(Path::new(wlan::CTRL)).unwrap();
+        for n in link().1.saved.iter().filter(|n| n.ssid != b"OOS-WPA3") {
+            assert_eq!(ctrl.ask(&format!("DISABLE_NETWORK {}", n.id)).unwrap().trim(), "OK");
+        }
+        ctrl.save().unwrap();
+        drop(ctrl);
+        restart_supplicant();
+        wait("OOS-WPA3 joined again from the file", 40, &|| {
+            let s = link().1.status;
+            s.connected() && s.ssid == b"OOS-WPA3"
+        });
+        let ctrl = Ctrl::open(Path::new(wlan::CTRL)).unwrap();
+        ctrl.enable_all().unwrap();
+        ctrl.save().unwrap();
+        drop(ctrl);
         let id = link().1.saved.iter().find(|n| n.ssid == b"OOS-WPA3").unwrap().id;
         forget(id, &open).unwrap();
-        assert!(!saved().contains("wpa3-only-pass"));
+        assert!(!saved().contains(&wlan::hex(pass.as_bytes())));
+        // hunting and pecking only, and SAE-EXT-KEY only
+        for (name, pass) in [("OOS-WPA3-HP", "hunt-and-peck"), ("OOS-WPA3-EXT", "extended-key")] {
+            assert_eq!(join(name.as_bytes(), How::Sae(pass.into()), &open).unwrap(), format!("Connected to {}", name));
+            let id = link().1.saved.iter().find(|n| n.ssid == name.as_bytes()).unwrap().id;
+            forget(id, &open).unwrap();
+        }
+        assert_eq!(link().1.saved.len(), 2);
 
         // a hidden network by name
         assert_eq!(join(b"OOS-Hidden", How::Pass("hidden-pass".into()), &open).unwrap(), "Connected to OOS-Hidden");
@@ -1642,10 +1693,7 @@ mod tests {
         wait("back on a saved network by itself", 40, &|| link().1.status.connected());
 
         // wpa_supplicant dies: oos-wlan starts it again and the saved network comes back
-        let pid = std::fs::read_to_string("/run/wpa_supplicant.pid").unwrap();
-        std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
-        let _ = std::fs::remove_file(wlan::CTRL);
-        std::thread::sleep(Duration::from_secs(3));
+        restart_supplicant();
         wait("restart and rejoin", 40, &|| link().1.status.connected());
         wait("address after the restart", 30, &|| link().1.status.ip.starts_with("192.168.50."));
         println!("LIVE RADIO TEST PASSED");

@@ -47,6 +47,12 @@ The new build runs on trial. If it crashes in a loop or never becomes stable, th
 **System > Update** shows the state, **System > Roll back update** (or `oos-update rollback --execute` in a shell)
 returns to the previous image.
 
+**A saved WPA3-only WLAN network and an older build:** builds before the one that brought WPA3-only networks cannot read
+such an entry and then start WLAN with no saved networks at all, WPA2 ones included; the first join there replaces the
+list on the card. Before you go back to such a build, forget the WPA3-only network (System > Network > Forget WLAN
+network). The automatic return after a failed trial does the same, so on a scope reached only over WLAN keep Ethernet or
+a WPA2 network at hand while a new build is on trial. Details: [docs/wlan.md](https://github.com/dekajoule/oos/blob/main/docs/wlan.md).
+
 **Back to an older build with the USB stick:** the stick install keeps a build in `recovery` that is as new as its
 own or newer, writes only the selection and still reports "Upgrade complete". The newer build then starts again. To
 write the older build, put an empty file `oos-reinstall.txt` next to the `.GEL` on the stick. Such an install neither

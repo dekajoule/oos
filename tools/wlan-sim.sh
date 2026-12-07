@@ -36,7 +36,7 @@ export PATH=/bin
 mkdir -p /proc /sys /dev /run /tmp /oos/setups
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
 for m in /mods/*.ko; do
-	case $m in *mac80211_hwsim.ko) insmod $m radios=5 ;; *) insmod $m ;; esac
+	case $m in *mac80211_hwsim.ko) insmod $m radios=7 ;; *) insmod $m ;; esac
 done
 sleep 1
 ls /sys/class/net
@@ -55,13 +55,28 @@ wpa=2
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
 wpa_passphrase=hidden-pass'
-# WPA3 only, and hash-to-element only: a station that tries hunting and pecking is refused
+# WPA3 only, and hash-to-element only: a station that tries hunting and pecking is refused. The password has a " and
+# a # after it, which a quoted line of wpa_supplicant.conf would lose
 ap wlan4 OOS-WPA3 3 'wpa=2
 wpa_key_mgmt=SAE
 rsn_pairwise=CCMP
 ieee80211w=2
 sae_pwe=1
-sae_password=wpa3-only-pass'
+sae_password=w"pa3#only pass'
+# WPA3 only with hunting and pecking only, as older WPA3 routers do
+ap wlan5 OOS-WPA3-HP 4 'wpa=2
+wpa_key_mgmt=SAE
+rsn_pairwise=CCMP
+ieee80211w=2
+sae_pwe=0
+sae_password=hunt-and-peck'
+# WPA3 with SAE-EXT-KEY only (the Wi-Fi 7 form), which takes hash-to-element
+ap wlan6 OOS-WPA3-EXT 9 'wpa=2
+wpa_key_mgmt=SAE-EXT-KEY
+rsn_pairwise=CCMP
+ieee80211w=2
+sae_pwe=2
+sae_password=extended-key'
 n=1
 for i in wlan1 wlan2 wlan3; do
 	ip addr add 192.168.5$n.1/24 dev $i 2>/dev/null
@@ -71,7 +86,7 @@ ip addr flush dev wlan2; ip addr flush dev wlan3
 ip addr add 192.168.50.1/24 dev wlan1
 ip addr add 192.168.50.2/24 dev wlan2
 ip addr add 192.168.50.3/24 dev wlan3
-# no DHCP server on wlan3 and wlan4 (no address either): a network that does not answer must not stop oos-wlan
+# no DHCP server on wlan3 to wlan6 (no address on wlan4 to wlan6 either): a network that does not answer must not stop oos-wlan
 k=4
 for i in wlan1 wlan2; do
 	printf 'interface %s\nstart 192.168.50.1%s0\nend 192.168.50.1%s9\nlease_file /tmp/%s.leases\npidfile /tmp/%s.pid\nopt router 192.168.50.1\nopt subnet 255.255.255.0\n' $i $k $k $i $i > /tmp/$i.dhcp

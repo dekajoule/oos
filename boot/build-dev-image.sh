@@ -74,8 +74,8 @@ if dep_stale "$o/busybox" "$root/rootfs/build-busybox.sh" "$root/rootfs/busybox.
 	busybox; then
 	"$root/rootfs/build-busybox.sh"
 fi
-if [ ! -x "$o/wpa_cli" ] || dep_stale "$o/wpa_supplicant" "$root/rootfs/build-wlan-tools.sh" wpa_supplicant libnl \
-	libnl-musl-patch openssl; then
+if [ ! -x "$o/wpa_cli" ] || dep_stale "$o/wpa_supplicant" "$root/rootfs/build-wlan-tools.sh" \
+	"$root/rootfs/wpa-config-roundtrip.c" wpa_supplicant libnl libnl-musl-patch openssl; then
 	"$root/rootfs/build-wlan-tools.sh"
 fi
 # Bluetooth: dbus-daemon, bluetoothd and btmon (docs/bluetooth.md)

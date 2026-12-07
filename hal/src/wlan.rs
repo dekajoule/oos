@@ -57,8 +57,12 @@ impl Security {
     pub fn of(flags: &str) -> Security {
         if flags.contains("PSK") {
             Security::Psk
-        } else if flags.contains("SAE") {
+        } else if flags.contains("-SAE") || flags.contains("+SAE") {
+            // SAE or SAE-EXT-KEY among the key managements (`WPA2-SAE+SAE-EXT-KEY-CCMP`), not only `FT/SAE`
             Security::Sae
+        } else if flags.contains("SAE") {
+            // fast transition only: not built into wpa_supplicant
+            Security::Other("WPA3 FT")
         } else if flags.contains("EAP") {
             Security::Other("enterprise")
         } else if flags.contains("WEP") {
@@ -263,7 +267,8 @@ pub enum Key<'a> {
     Open,
     /// WPA/WPA2 personal: the key of `psk`
     Psk(&'a [u8; 32]),
-    /// WPA3 personal (SAE): the password itself, with management frame protection required as WPA3 asks
+    /// WPA3 personal (SAE, also its Wi-Fi 7 form SAE-EXT-KEY): the password itself, with management frame protection
+    /// required as WPA3 asks
     Sae(&'a str),
 }
 
@@ -438,7 +443,7 @@ impl Ctrl {
                     // both ways to the password element: hash-to-element where the access point offers it (always
                     // on 6 GHz), else hunting and pecking. A setting of the whole file, saved with it.
                     self.ok("SET sae_pwe 2")?;
-                    self.ok(&format!("SET_NETWORK {} key_mgmt SAE", id))?;
+                    self.ok(&format!("SET_NETWORK {} key_mgmt SAE SAE-EXT-KEY", id))?;
                     self.ok(&format!("SET_NETWORK {} ieee80211w 2", id))?;
                     self.ok(&format!("SET_NETWORK {} sae_password {}", id, hex(pass.as_bytes())))
                 }
@@ -525,7 +530,32 @@ fn whole(conf: &[u8], networks: usize) -> Result<(), String> {
     if networks > 0 && !conf.ends_with(b"\n}\n") {
         return Err("cut short".into());
     }
+    if let Some(n) = lines().position(cut_on_reading) {
+        return Err(format!("line {} would not read back", n + 1));
+    }
     Ok(())
+}
+
+/// Whether wpa_supplicant 2.11 would cut this line when it reads the file (`wpa_config_get_line`): at the first `#`
+/// outside a pair of quotes. It writes no comments, so a cut is a value that would read back short or not at all, as
+/// a quoted value with a `"` and a `#` in it would. rootfs/build-wlan-tools.sh makes it write such a value in hex.
+fn cut_on_reading(line: &[u8]) -> bool {
+    let s = line.trim_ascii_start();
+    if s.first() == Some(&b'#') {
+        return false;
+    }
+    let find = |from: usize, c: u8| s.get(from..)?.iter().position(|&b| b == c).map(|i| from + i);
+    // the same steps as the C: skip each pair of quotes that opens before the `#`
+    let (mut end, mut from) = (find(0, b'#'), 0);
+    while let Some(e) = end {
+        let Some(open) = find(from, b'"').filter(|&o| o < e) else { break };
+        let Some(close) = find(open + 1, b'"') else { break };
+        from = close + 1;
+        if from > e {
+            end = find(from, b'#');
+        }
+    }
+    end.is_some()
 }
 
 #[cfg(test)]
@@ -586,6 +616,23 @@ mod tests {
         assert_eq!(v[3].security, Security::Sae);
     }
 
+    /// The reader's rule (wpa_config_get_line): `#` ends a line outside a pair of quotes only.
+    #[test]
+    fn lines_the_reader_would_cut() {
+        for line in ["\tsae_password=\"se\"cr#t p\\ss\"", "\tssid=\"a\"#b\"", "\tpsk=ab # note"] {
+            assert!(cut_on_reading(line.as_bytes()), "{}", line);
+        }
+        for line in [
+            "\tsae_password=\"ab#cd\"",
+            "\tsae_password=\"ab\"cd\"",
+            "\tsae_password=7365226372237420705c7373",
+            "# a comment",
+            "\tssid=\"Gast\"",
+        ] {
+            assert!(!cut_on_reading(line.as_bytes()), "{}", line);
+        }
+    }
+
     #[test]
     fn mixed_wpa2_wpa3_counts_as_psk() {
         assert_eq!(Security::of("[WPA2-PSK+SAE-CCMP][ESS]"), Security::Psk);
@@ -595,9 +642,15 @@ mod tests {
     /// The flags wpa_supplicant 2.11 shows for a network that takes only SAE (`wpa_supplicant_ie_txt`).
     #[test]
     fn wpa3_only_is_sae() {
-        for flags in ["[WPA2-SAE-CCMP][ESS]", "[WPA2-SAE+SAE-EXT-KEY-CCMP][ESS]", "[WPA2-FT/SAE+SAE-CCMP][WPS][ESS]"] {
+        for flags in [
+            "[WPA2-SAE-CCMP][ESS]",
+            "[WPA2-SAE+SAE-EXT-KEY-CCMP][ESS]",
+            "[WPA2-SAE-EXT-KEY-GCMP-256][ESS]",
+            "[WPA2-FT/SAE+SAE-CCMP][WPS][ESS]",
+        ] {
             assert_eq!(Security::of(flags), Security::Sae, "{}", flags);
         }
+        assert_eq!(Security::of("[WPA2-FT/SAE-CCMP][ESS]"), Security::Other("WPA3 FT"));
         assert_eq!(Security::of("[WPA2-EAP-CCMP][ESS]"), Security::Other("enterprise"));
         assert_eq!(Security::of("[WPA2-OWE-CCMP][ESS]"), Security::Other("OWE"));
     }
@@ -709,6 +762,11 @@ mod tests {
         assert_eq!(save("fail", &[("SAVE_CONFIG", "FAIL\n")]).unwrap_err(), "SAVE_CONFIG: FAIL");
         std::fs::write(&ram, &CONF[..CONF.len() - 20]).unwrap();
         assert!(save("short", ok).unwrap_err().ends_with("ram.conf: cut short"));
+        // a quoted value that the reader would cut at its `#`: the saved list stays
+        let cut = String::from_utf8_lossy(CONF).replacen("ssid=", "sae_password=\"se\"cr#t p\\ss\"\n\tssid=", 1);
+        std::fs::write(&ram, &cut).unwrap();
+        assert!(save("cut", ok).unwrap_err().ends_with("would not read back"), "{}", cut);
+        assert_eq!(std::fs::read(&saved).unwrap(), CONF);
         assert_eq!(std::fs::read(&saved).unwrap(), CONF, "the saved networks were replaced");
 
         // Forgetting the last entry must not publish an empty RAM file after a failed list request.
@@ -840,7 +898,7 @@ mod tests {
                 "SET_NETWORK 3 ssid 612062220a",
                 "SET_NETWORK 3 scan_ssid 1",
                 "SET sae_pwe 2",
-                "SET_NETWORK 3 key_mgmt SAE",
+                "SET_NETWORK 3 key_mgmt SAE SAE-EXT-KEY",
                 "SET_NETWORK 3 ieee80211w 2",
                 "SET_NETWORK 3 sae_password 7365226372237420705c7373",
                 "SELECT_NETWORK 3",
