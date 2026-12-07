@@ -455,7 +455,8 @@ Step 3b can split at the admission interface: first grant and pre-arm charge, th
 
 **3b-1, landed: grant and pre-read charge.** The board asks `Workers::admit(cap, floor, pool, ahead)` for a fresh
 arm and again before prearm (`hw/plan.rs`). The ledger's `ceiling` is `min(cap, floor(W * P / c)) saturating_sub U`,
-with `P` from `pacing::period_ns`, `c` the view's measured cost (the plan while unmeasured) and `U` the live
+with `P` from `pacing::period_ns`, `c` the view's measured cost (the plan while unmeasured; since 3b-2 the last
+comparable view's, else the legal minimum, below) and `U` the live
 `unclaimed` count. A zero cap, a ceiling below the board's legal minimum while records are still unclaimed, or a
 refused `Samples` charge declines. An idle pipe admits the legal minimum even above one step's capacity: indivisible
 work that finishes in a later step, else such a view would never be armed and measured again. An admission is a
@@ -518,8 +519,8 @@ ceiling and for its target. The period replaces `pacing::PERIOD_US`.
 The board asks with `pipe::Ask`: the planned records, the legal minimum, the pool, armed ahead or not, and the plan of
 its source (`pipe::Source`, `plan::source`): how long one record lasts (`plan::record_ns`: all its points at its
 rate, a fixed depth included, the same duration as `fill_wait_ms` uses) and the fill after the first record (25 ms, none
-when a record lasts that long). A fresh arm takes the plan of the batch read last under the same settings
-(`Armed::read`); before one is read there is none. The workers apply it to the records they grant, not the ones
+when a record lasts that long). A fresh arm takes the plan of the centred record of its settings
+(`seq::record_geometry`). The workers apply it to the records they grant, not the ones
 planned (`Source::ns`): the first record, the others back to back up to the end of the fill; the arm, the read and a
 slower trigger are not planned yet. `Pipe::admit` freezes the target into the reservation (`ledger::target`): the
 source time, then the workers draw their unclaimed records, the records reserved before it (`Ledger::reserved`) and
@@ -578,16 +579,50 @@ nine places back at once and once; an empty delivery) and
 `ui/src/board/dho/hw/recovery_tests.rs::a_batch_without_a_buffer_to_swap_takes_the_queue_route`. The record grows to
 160 bytes with the seal (granted and delivered, eight bytes). Not verified on hardware.
 
+**3b-2, landed: a new view's first grant.** The board also gives the bytes of one record as read (`Ask::bytes`,
+`seq::frame_bytes` of the batch, from the configured record before a prearm and from the record of the settings,
+`seq::record_geometry`, before a fresh arm). The workers keep with their measured cost the kind of drawing it was
+measured on (`Kind`: the channels drawn, lines or dots, the acquisition mode, the picture's size, and with the zoom on
+the zoom picture's channels, time base and size, as it draws each record a second time) and the bytes of a record
+(`Cost::note`, from each worker batch). A new mapping of the same kind takes the last
+cost scaled by the ratio of record bytes until its own is measured (`Cost::per_frame`); without a comparable sample
+(another kind, a record's bytes unknown, nothing measured yet) the admission grants the smallest legal batch, five
+records, whatever the backlog (`ledger::ceiling`), and its drawing measures the view: ADR 0088 decision 4's
+conservative first grant. That replaces the planned count, which armed a whole plan before anything of the view was
+measured. The scaling is an assumption to check against the costs measured on a unit. Changed: the first batch after
+a change of view to another kind, and the first ever, arms five records; with the same kind it follows the scaled
+cost. Proof: host tests `ui/src/drawpipe/grant_tests.rs::a_new_views_first_grant_scales_the_last_views_cost`
+(`whole_path_fits`, record bytes across view changes: twice the bytes half the grant, half the bytes twice, unknown
+bytes, other channels, the Average, dots, the zoom, a resized picture and another zoom time base, zoom channels or
+zoom size the legal minimum, the new view's own cost once measured), the
+ceiling and admission tests, and `ui/src/board/dho/hw/grant_tests.rs::every_admission_brings_the_plan_of_its_record`
+(the plan and the bytes with every admission, fresh ones included). Not verified on hardware.
+
+**3b-2, landed: the admission funds the path's storage.** A reservation is funded (`Reservation::fund`) with every
+charge its batch needs before it is read, or with none of them: the `Samples` charge of its buffer as before, the
+`Retained` charge of its newest record, which the queue to the screen takes for it
+(`board::pipe::Reservation::retained`, `Queue::push_back_held`), and in the software Average the `Contribution` charges
+of its runs, one per `AVG_CLAIM` records, which go with the batch to its drawers (`Batch::runs`) and back with it when
+unused. The Average's batch is no longer than the runs the screen has room for, and is declined below the legal minimum.
+A refusal of any owner leaves the batch unarmed (a fresh arm) or unread (one armed ahead) and is counted per owner; what
+the call would have taken goes back. The drawers' sets need no charge per batch: one per drawer, one it folds and the
+screen's two are bounded by the drawers, not by the batches (`Mail::bound`); the runs may take their room, and a set
+refused there leaves its records out under NoBuffer, counted. `Presentation` is not funded by an admission: a full
+output holds its picture (overload policy), and its owner comes with the output's ownership. The reader-place bound of
+3b-1 stays: a batch armed ahead is funded only before its read. Changed: in the Average, a batch waits for the screen's
+room for its runs instead of being read and left out under NoBuffer; a record queued as the newest of its batch is
+charged before the read. Proof: host tests `ui/src/drawpipe/grant_tests.rs` (`whole_path_fits`: a withheld charge of
+`Samples`, `Retained` or `Contribution` admits nothing and keeps no other charge, a full output refuses nothing; each
+owner within its bound with the largest map and run mix, runs and sets across a change from the Average to maps) and
+`ui/src/board/dho/hw/grant_tests.rs::a_withheld_charge_gives_zero_arms` (zero arms with the readers' buffer or the
+queue's last place withheld). Not verified on hardware.
+
 Left for 3b-2, in this order, one pull request each:
 
-1. A new view's first grant scaled from the last comparable view, by record bytes (`whole_path_fits`: record bytes
-   across view changes).
-2. The Retained, Contribution and Presentation charges inside the admission (`whole_path_fits`: a withheld charge
-   arms nothing; each owner's live slots within the fixture).
-3. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
+1. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
    the output's service joins the target (`scanout_retires_after_flip`).
-4. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
-5. Progress under full pools (`full_pools_make_progress`).
+2. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
+3. Progress under full pools (`full_pools_make_progress`).
 
 ## Open questions
 

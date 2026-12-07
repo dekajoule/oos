@@ -136,6 +136,8 @@ impl BatchRun {
         self.fresh = Some((b.clone(), p, count, raw_frame.is_some(), stamp, newest));
         self.counters.acquire(avail as u64);
         self.reserved.seal(avail as u32);
+        // the newest record's place in the queue, funded with the batch (taken before the batch goes to the workers)
+        let kept = self.reserved.retained();
         // batch mode (drawpipe.rs): the newest frame to the queue, the others with the buffer itself to the deposit
         // workers, the next batch read into a buffer they gave back. Their share is decided before a buffer is swapped
         // in: a batch with nothing for them (`Share::lends`) keeps its buffer and is not fed, its reservation goes back
@@ -235,7 +237,7 @@ impl BatchRun {
             self.single_done = Some(stamp);
             self.single_wait = Some((stamp, clock.now_us()));
         }
-        queue(out, frames, count, left, self.counters);
+        queue(out, (frames, kept), count, left, self.counters);
     }
 
     /// A buffer to read the next batch into while `x` have this one: one back from them, else one more while fewer
@@ -625,7 +627,11 @@ fn admit_newest(pipe: &dyn crate::board::pipe::Workers, f: &mut Frame, offered: 
 /// The frames of a batch to the queue of the UI: the pipeline's counters `c` take the frames left out (`left`), those
 /// of settings the screen has left, and the oldest of a full queue, each under its cause; the newest frame stays
 /// whatever its size.
-fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, left: Left, c: &crate::board::pipe::Counters) {
+/// A batch's frames for the queue, newest last, and the charge funded for its newest record (`Reservation::retained`).
+type Kept = (Vec<Frame>, Option<Box<dyn crate::board::pipe::Held>>);
+
+fn queue(out: &crate::board::HwShared, batch: Kept, count: u32, left: Left, c: &crate::board::pipe::Counters) {
+    let (frames, kept) = batch;
     let mut g = lock(out);
     // the pipeline's counters take every frame read that is neither queued nor lent to the workers:
     // the ones left out above, the ones the screen does not take, the oldest of a full queue
@@ -643,7 +649,14 @@ fn queue(out: &crate::board::HwShared, frames: Vec<Frame>, count: u32, left: Lef
     let stale = gone.iter().filter(|f| f.queue_counts()).count() as u64;
     g.dropped += stale;
     c.exclude(Cause::ObsoleteView, stale);
+    // the newest under the charge funded with the batch, the others charged as they are queued
+    let mut fresh = fresh;
+    let newest = fresh.pop();
     g.queue.extend(fresh);
+    match newest {
+        Some(f) => g.queue.push_back_held(f, kept),
+        None => drop(kept.map(crate::board::pipe::Held::release)),
+    }
     let size = |f: &Frame| f.ch.iter().map(Vec::len).sum::<usize>();
     let mut held: usize = g.queue.iter().map(size).sum();
     // the newest frame stays whatever its size
@@ -717,16 +730,16 @@ mod queue_tests {
         let c = Counters::default();
         c.acquire(6 + QUEUE_MAX as u64 + 2);
         let frames = |n: usize| (0..n).map(|_| Frame::default()).collect::<Vec<_>>();
-        queue(&out, frames(3), 6, Left { not_taken: 2, filtered: 1 }, &c);
+        queue(&out, (frames(3), None), 6, Left { not_taken: 2, filtered: 1 }, &c);
         assert_eq!(c.by_cause(), ([0, 2, 1, 0, 0, 0], 3));
-        queue(&out, frames(QUEUE_MAX), QUEUE_MAX as u32, Left::default(), &c);
+        queue(&out, (frames(QUEUE_MAX), None), QUEUE_MAX as u32, Left::default(), &c);
         // 3 + 256 queued, 256 kept: the 3 oldest made room
         assert_eq!(lock(&out).queue.len(), QUEUE_MAX);
         assert_eq!(c.by_cause(), ([0, 2, 1, 3, 0, 0], 6));
         assert_eq!((c.read().2, lock(&out).dropped), (6, 6));
         // frames of settings the screen has left are not queued, and count as dropped for an obsolete view
         lock(&out).stamp = 1;
-        queue(&out, frames(2), 2, Left::default(), &c);
+        queue(&out, (frames(2), None), 2, Left::default(), &c);
         assert_eq!(c.by_cause(), ([0, 2, 1, 3, 2, 0], 8));
         let g = lock(&out);
         assert_eq!((c.read().2, g.dropped, g.queue.len()), (8, 8, QUEUE_MAX));
@@ -753,7 +766,7 @@ mod queue_tests {
         // three frames: frame 0 filtered, frames 1 and 2 (the newest) fed, the newest's copy queued
         c.acquire(3);
         crate::board::pipe::Counters::hand(&c.intake, &c.unclaimed, 2);
-        queue(&out, drawn(0), 3, Left { not_taken: 0, filtered: 1 }, &c);
+        queue(&out, (drawn(0), None), 3, Left { not_taken: 0, filtered: 1 }, &c);
         let g = lock(&out);
         assert_eq!((intake(), c.by_cause().1, g.queue.len(), g.queued()), (0, 1, 1, 0));
         drop(g);
@@ -761,13 +774,13 @@ mod queue_tests {
         lock(&out).stamp = 1;
         c.acquire(2);
         crate::board::pipe::Counters::hand(&c.intake, &c.unclaimed, 2);
-        queue(&out, drawn(0), 2, Left::default(), &c);
+        queue(&out, (drawn(0), None), 2, Left::default(), &c);
         assert_eq!((intake(), c.by_cause().1, lock(&out).queue.len()), (0, 1, 1));
         // a full queue lets the workers' copies go uncounted
         for _ in 0..QUEUE_MAX {
             c.acquire(2);
             crate::board::pipe::Counters::hand(&c.intake, &c.unclaimed, 2);
-            queue(&out, drawn(1), 2, Left::default(), &c);
+            queue(&out, (drawn(1), None), 2, Left::default(), &c);
         }
         assert_eq!((intake(), c.by_cause().1, lock(&out).queue.len()), (0, 1, QUEUE_MAX));
     }

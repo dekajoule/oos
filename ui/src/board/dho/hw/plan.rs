@@ -48,9 +48,6 @@ pub(super) struct Armed {
     failed_disarms: u8,
     disarm_error: Option<seq::Error>,
     pub(super) retained: Option<(Settings, hz::Params, u32)>,
-    /// the settings of the batch read last and the plan of their source (`source`), for a fresh arm, whose record
-    /// parameters the admission does not have (`fund`); kept across disarms, which do not change a record's duration
-    pub(super) read: Option<(Settings, crate::board::pipe::Source)>,
 }
 
 impl Armed {
@@ -67,13 +64,12 @@ impl Armed {
     }
 
     /// A batch of `count` frames of the settings `b`, record `p`, was read: its newest record in the ring for a
-    /// STOP's read again (`retained`, when there is one), its source plan for the next fresh arm (`read`).
+    /// STOP's read again (`retained`, when there is one).
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn took(&mut self, b: &Settings, p: &hz::Params, count: u32) {
         if count > 0 {
             self.retained = Some((b.clone(), *p, count - 1));
         }
-        self.read = Some((b.clone(), source(p)));
     }
 
     /// The armed batch was read: its admission, its source stamped complete, for its feed (`BatchRun::reserved`).
@@ -154,7 +150,7 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
     let reserved = match admitting(&next, false) {
-        Some(x) => match admit(&next, Some(source(p)), x, true) {
+        Some(x) => match admit(&next, Some(p), x, true) {
             Some((frames, r)) => {
                 next.frames = frames;
                 r
@@ -254,18 +250,20 @@ pub(super) fn admitting(b: &Settings, average: bool) -> Option<&'static dyn crat
     crate::board::pipe::workers().filter(|x| b.frames as usize > FRAME0_CHECK_MAX_FRAMES && !average && x.accepting())
 }
 
-/// One admission by `x` of a long batch `b` (its planned frames uncapped), armed `ahead` or fresh (`Workers::admit`),
-/// with the plan of its source (`source`; None: none): the frames it arms (`admitted`) and the reservation it keeps
-/// through its read; None when they decline it, and it is not armed on their account (ADR 0088 decision 2).
+/// One admission by `x` of a long batch `b` of the record `p` (None: none known; its planned frames uncapped), armed
+/// `ahead` or fresh (`Workers::admit`), with the plan of its source (`source`) and the bytes of one of its records: the
+/// frames it arms (`admitted`) and the reservation it keeps through its read; None when they decline it, and it is
+/// not armed on their account (ADR 0088 decision 2).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn admit(
     b: &Settings,
-    source: Option<crate::board::pipe::Source>,
+    p: Option<&hz::Params>,
     x: &dyn crate::board::pipe::Workers,
     ahead: bool,
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
     let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
-    let ask = crate::board::pipe::Ask { cap: b.frames, floor, pool: super::decode::POOL, ahead, source };
+    let (source, bytes) = p.map_or((None, 0), |p| (Some(source(p)), seq::frame_bytes(b, p) as u64));
+    let ask = crate::board::pipe::Ask { cap: b.frames, floor, pool: super::decode::POOL, ahead, source, bytes };
     let (granted, r) = x.admit(ask)?;
     Some((admitted(b.frames, granted), r))
 }
@@ -285,13 +283,13 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     changed: impl Fn() -> bool,
 ) -> bool {
     let mut funded = None;
-    // a fresh arm's record: the one read last, when that was under these settings (its parameters are not here)
-    let same = |(r, _): &&(Settings, crate::board::pipe::Source)| Settings { frames: r.frames, ..b.clone() } == *r;
-    let plan = if ahead { None } else { armed.read.as_ref().filter(same).map(|(_, s)| *s) };
+    // a fresh arm's record: the centred record of its settings (the configured parameters are not here; the delay,
+    // the LA and the hardware average change neither its duration nor its bytes much, assumed)
+    let geometry = if ahead { None } else { seq::record_geometry(b).ok() };
     let free = || match ahead {
         true => armed.reserved.fund(),
         false => {
-            funded = admit(b, plan, x, false);
+            funded = admit(b, geometry.as_ref(), x, false);
             funded.is_some()
         }
     };

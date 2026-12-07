@@ -235,6 +235,8 @@ pub struct Ask {
     /// the board's plan of its source, from which with the workers' own projection follows the screen step the batch
     /// is meant for; None where the board has none
     pub source: Option<Source>,
+    /// the bytes of one of its records as read (0: not known): a new view's cost follows the last one's by them
+    pub bytes: u64,
 }
 
 /// The board's plan of a batch's source (`Ask::source`): how long one record lasts, and how long after the first the
@@ -273,6 +275,10 @@ pub trait Reserved: Send {
     fn seal(&mut self, delivered: u32) {
         let _ = delivered;
     }
+    /// the charge in their ledger of the batch's newest record, taken when it was funded, for the queue to the screen
+    fn retained(&mut self) -> Option<Box<dyn Held>> {
+        None
+    }
     /// the workers' own type again, with the batch (`Workers::feed`)
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
@@ -298,6 +304,11 @@ impl Reservation {
         if let Some(r) = self.0.as_mut() {
             r.seal(delivered);
         }
+    }
+    /// The charge of its batch's newest record, funded with it, for the queue to the screen (`board::Kept`); None
+    /// without one (the queue charges the record itself).
+    pub fn retained(&mut self) -> Option<Box<dyn Held>> {
+        self.0.as_mut().and_then(|r| r.retained())
     }
     /// Its batch was read and is not fed.
     pub fn unused(self) {

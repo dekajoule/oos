@@ -32,8 +32,8 @@ struct Grants {
     fed: Mutex<Vec<u32>>,
     /// readers that draw each batch while the next one is read: a batch fed is charged until the next comes
     lag: AtomicBool,
-    /// the board's source plan of each admission, armed ahead or not
-    sources: Mutex<Vec<(bool, Option<pipe::Source>)>>,
+    /// the board's source plan of each admission, armed ahead or not, and the bytes of its records
+    sources: Mutex<Vec<(bool, Option<pipe::Source>, u64)>>,
     /// the record of each funded admission (`fund`)
     records: Mutex<Vec<Arc<Record>>>,
 }
@@ -44,7 +44,7 @@ impl pipe::Workers for Grants {
     }
     fn admit(&self, ask: pipe::Ask) -> Option<(u32, pipe::Reservation)> {
         self.caps.lock().unwrap().push(ask.cap);
-        self.sources.lock().unwrap().push((ask.ahead, ask.source));
+        self.sources.lock().unwrap().push((ask.ahead, ask.source, ask.bytes));
         let n = self.grant.load(Relaxed).min(ask.cap);
         if !self.fund.load(Relaxed) {
             return Some((n, Default::default()));
@@ -132,6 +132,8 @@ impl Run {
         let out: HwShared = Arc::new(Mutex::new(Shared { want: Some(want.clone()), ..Default::default() }));
         let workers = Box::leak(Box::new(Grants::default()));
         workers.grant.store(grant, Relaxed);
+        // room for the newest record of each batch, funded with it (the tests declare `Samples` as they need it)
+        workers.ledger.declare(Owner::Retained, 64);
         let stand_in = pipe::stand_in(workers);
         plan::force_prearm(Some(true));
         let mut l = Loop::new(hw, want.mask, false, "/nonexistent".into(), out);
@@ -375,27 +377,40 @@ fn arms(u: &Rc<RefCell<Unit>>) -> (Vec<u32>, bool) {
 // or a source that stays unarmed once a buffer is back.
 #[test]
 fn a_withheld_charge_gives_zero_arms() {
-    let mut r = Run::new(5);
-    plan::force_prearm(Some(false));
-    r.workers.fund.store(true, Relaxed);
-    r.workers.ledger.declare(Owner::Samples, 1);
-    r.u.borrow_mut().trace.clear();
-    r.l.pass();
-    assert_eq!(arms(&r.u).0, vec![5]);
-    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.charged(Owner::Samples)), ((0, 0), 0));
-    // a reader holds the one buffer: the pass waits its bound, arms nothing and counts the opportunity
-    let held = r.workers.ledger.charge(Owner::Samples).expect("room");
-    r.u.borrow_mut().trace.clear();
-    let read = r.l.n;
-    r.l.pass();
-    assert_eq!((arms(&r.u), r.l.n), ((vec![], false), read), "armed without a funded admission");
-    assert_eq!(r.workers.ledger.admissions(), (1, 0));
-    // back: the next pass arms and reads
-    held.release();
-    r.u.borrow_mut().trace.clear();
-    r.l.pass();
-    assert_eq!(arms(&r.u).0, vec![5]);
-    assert_eq!(r.workers.ledger.failed(), 0);
+    // the readers' buffer, and the newest record's place in the queue (draw-pipeline plan, step 3b, `whole_path_fits`)
+    for owner in [Owner::Samples, Owner::Retained] {
+        let mut r = Run::new(5);
+        plan::force_prearm(Some(false));
+        r.workers.fund.store(true, Relaxed);
+        // one buffer for the readers; two places in the queue, one of them its record the screen has not taken
+        r.workers.ledger.declare(Owner::Samples, 1);
+        r.workers.ledger.declare(Owner::Retained, 2);
+        r.u.borrow_mut().trace.clear();
+        r.l.pass();
+        assert_eq!(arms(&r.u).0, vec![5]);
+        let ledger = &r.workers.ledger;
+        assert_eq!(
+            (ledger.admissions(), ledger.charged(Owner::Samples), ledger.charged(Owner::Retained)),
+            ((0, 0), 0, 1)
+        );
+        // the owner's last place held elsewhere: the pass waits its bound, arms nothing and counts the opportunity
+        let held = ledger.charge(owner).expect("room");
+        r.u.borrow_mut().trace.clear();
+        let read = r.l.n;
+        r.l.pass();
+        assert_eq!((arms(&r.u), r.l.n), ((vec![], false), read), "{:?}: armed without a funded admission", owner);
+        let ledger = &r.workers.ledger;
+        assert_eq!(
+            (ledger.admissions(), ledger.charged(Owner::Samples) + ledger.charged(Owner::Retained)),
+            ((1, 0), 2)
+        );
+        // back: the next pass arms and reads
+        held.release();
+        r.u.borrow_mut().trace.clear();
+        r.l.pass();
+        assert_eq!(arms(&r.u).0, vec![5]);
+        assert_eq!(r.workers.ledger.failed(), 0);
+    }
 }
 
 // Break it catches (unit acceptance of #912, 1ch-1us 24 % fewer records a second): a batch armed ahead only when the
@@ -508,8 +523,9 @@ fn the_source_plan_follows_the_record_and_the_grant() {
     assert!(short.ns(500) >= 25_000_000 && short.ns(5) == 5 * short.record_ns, "{:?}", short);
 }
 
-// Break it catches: an admission without the board's source plan where the board knows the record (armed ahead, or
-// fresh after a batch of the same settings), or one with the plan of another record.
+// Break it catches: an admission without the board's source plan or the bytes of its records (armed ahead with the
+// configured record, or fresh with the record of its settings, `seq::record_geometry`), or one with those of another
+// record.
 #[test]
 fn every_admission_brings_the_plan_of_its_record() {
     let mut r = Run::new(5);
@@ -520,8 +536,11 @@ fn every_admission_brings_the_plan_of_its_record() {
     r.pass(5, 5);
     let p = r.l.config.current.as_ref().map(|(_, p)| *p).expect("configured");
     let sources = r.workers.sources.lock().unwrap().clone();
-    let known = Some(plan::source(&p));
-    assert_eq!(sources, [(false, None), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
+    let (b, ..) = r.l.batch.fresh.clone().expect("read");
+    let known = (Some(plan::source(&p)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
+    assert!(known.1 > 0);
+    let ahead: Vec<_> = sources.iter().map(|&(ahead, s, bytes)| (ahead, (s, bytes))).collect();
+    assert_eq!(ahead, [(false, known), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
 }
 
 // Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: ten armed, one read; the HAL host case
