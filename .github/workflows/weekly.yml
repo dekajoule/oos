@@ -99,10 +99,14 @@ jobs:
     # not for a pull request: the workflow Image runs by itself when its file changes
     if: github.event_name != 'pull_request'
     # GitHub checks the permissions of every job of a called workflow when the run starts, the skipped ones too:
-    # image.yml's draft-release asks for contents: write, so the call must allow it, or the run does not start. The
-    # jobs of image.yml keep its own contents: read; draft-release runs only for a tag, never here.
+    # image.yml's draft-release asks for contents: write, id-token: write and attestations: write (the provenance of
+    # a release, ADR 0103), so the call must allow them, or the run does not start. The jobs of image.yml keep its own
+    # contents: read; draft-release runs only for the push of a tag to image.yml itself, never in this call, also not
+    # when this workflow is started by hand on a tag.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/image.yml
     with:
       sims: true

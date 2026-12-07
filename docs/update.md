@@ -229,6 +229,41 @@ starts with the UTC build time; an older build than the installed one is refused
   a damaged package, or one not made for OOS, is never installed by the web page or the GUI. Keeping foreign packages
   out takes a build without the community key.
 
+## Where a release comes from
+
+The signature above says that a package is meant for OOS; with the community key it does not say who built it. A release
+on GitHub says that too, with a build-provenance attestation (ADR 0103): the job `draft-release` of the workflow
+`.github/workflows/image.yml`, started by the release tag, signs one with GitHub's `actions/attest-build-provenance` for
+every file it puts into the draft (`oos-<version>.img`, `oos-<version>.oosupd`, `DHO800_DHO900_OOS_Install.GEL`,
+`SHA256SUMS`) and for the source archives the build read (`tools/release-sources.sh sums`: the kernel base and the
+archives of `rootfs/deps.lock`, each checked against its pinned SHA-256, which the maintainer attaches byte for byte; a
+missing or different archive fails the build). Only a push of the tag runs that job, not a workflow that calls
+`image.yml`. The certificate is short-lived and issued by Sigstore to that workflow run; there is no key of our own to
+keep or to lose. The attestation is stored on GitHub, and its bundle is attached as `oos-<version>.sigstore.json`; the
+bundle itself is not a subject. The Ubuntu source packages (`*.dsc`, `*.orig.tar.*`, `*.debian.tar.*`) are not built or
+read by that job and carry none; their `.dsc` is signed by Ubuntu.
+
+One identity counts, and nothing else: the workflow `image.yml` of `dekajoule/oos` at the release's tag
+`refs/tags/v<version>`, on GitHub's own runners. With the GitHub CLI, logged in:
+
+```sh
+gh attestation verify oos-<version>.oosupd --repo dekajoule/oos \
+  --cert-identity https://github.com/dekajoule/oos/.github/workflows/image.yml@refs/tags/v<version> \
+  --source-ref refs/tags/v<version> --deny-self-hosted-runners
+tools/release-verify.py --tag v<version> oos-<version>.oosupd SHA256SUMS   # the same, and the checks below
+```
+
+`gh` checks the signature, the transparency log, the certificate's identity and that the attestation names the file's
+SHA-256. Do not shorten the identity to `--signer-workflow dekajoule/oos/.github/workflows/image.yml`: that also accepts
+a run of `image.yml` on a branch, which anyone who can push a branch can start. `tools/release-verify.py` also checks
+that the workflow that was started is `image.yml` itself, not one that called it, in `dekajoule/oos` (a fork's own
+release workflow fails), and without `--tag` it accepts any release tag. `--bundle oos-<version>.sigstore.json` verifies
+with the attached bundle instead of GitHub's list. A failed check says that the file could not be verified: a missing
+`gh auth login`, no network or an old `gh` give an error too; only an answer about the identity or the digest says that
+the file is not the release's. The attestation is checked on a computer, before the file goes to the scope; the scope
+itself checks only the Ed25519 signature, which stays as it is. Releases before the first one built with ADR 0103 have
+no attestation.
+
 ## Use
 
 Build (host): `boot/build-dev-image.sh` writes `boot/out/oos-dev.img` and, when the key exists,
