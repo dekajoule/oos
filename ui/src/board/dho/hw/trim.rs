@@ -210,6 +210,12 @@ impl TrimRun {
         });
     }
 
+    /// A core trim still waits (tests).
+    #[cfg(test)]
+    pub(super) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// The core trim of the current configuration, with nothing armed, once it is due; not while roll or scan runs
     /// (`mode`), a hardware segment recording (`seg_recording`) or the generator (`gen_on`).
     pub(super) fn step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(

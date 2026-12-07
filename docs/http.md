@@ -316,9 +316,11 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 - Mark: **stable**
 - Request: body: a signed package (`.oosupd`, [update.md](update.md)) as it is, for example `curl --data-binary
   @oos-dev.oosupd http://<scope>:8080/update`.
-- Answer: 200 `text/plain` that says what happens (`signature ok, installing build ...`, or the start by kexec), or
-  409 `REFUSED: <reason>` (status 200 before 0.1.15) when a job runs, the signature or the image hash does not hold,
-  or the package cannot be written or `oos-update` started (`Ui::update_upload`). The signature is checked before
-  anything is written.
+- Answer: 200 `text/plain` that says what happens (`signature ok, installing build ...`, or the start by kexec), and
+  on its second line the package's provenance (`provenance: release v... of dekajoule/oos`, or that it is not a
+  release, [update.md](update.md#release-statement)), or 409 `REFUSED: <reason>` (status 200 before 0.1.15) when a job
+  runs, the signature or the image hash does not hold, the release statement is false, the scope takes only releases
+  and this is none, or the package cannot be written or `oos-update` started (`Ui::update_upload`). The signature is
+  checked before anything is written.
 - Limits: 70 MiB.
 - net.allow: yes, as soon as the head is in.

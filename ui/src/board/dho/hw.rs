@@ -68,6 +68,8 @@ use self::trim::TrimRun;
 use self::units::{counter_tick, unit_key, UnitGuard, UnitJobs};
 pub use self::units::{dvm_hw_on, mask_hw_on, mask_map, mask_map_set, zone_hw_on};
 use super::cores;
+#[cfg(any(target_os = "linux", test))]
+use crate::board::policy::capture::Takeover;
 #[cfg(target_os = "linux")]
 use crate::board::Shared;
 #[cfg(any(target_os = "linux", test))]
@@ -397,25 +399,7 @@ impl<P: port::Port> Loop<P> {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
             return;
         }
-        // STOP (`stop.rs`): the hold, once, with the newest frame read raw where it is wanted; then the views
-        // read again from the stored record (normal acquisitions only)
-        let (hold, final_req, deep_want) = {
-            let g = lock(&self.out);
-            (g.hold, g.final_req, g.deep_raw)
-        };
-        if hold && (!self.stop.paused || self.armed.unconfirmed) {
-            if let Err(e) = self.stop.hold(
-                io!(self, stamp),
-                &mut self.armed,
-                last_read.as_ref(),
-                &mut self.batch.raw_dma,
-                &mut self.cores,
-                (final_req, deep_want),
-            ) {
-                self.read_failed(e);
-                return;
-            }
-        }
+        let Some((hold, final_req)) = self.hold_step(last_read.as_ref(), &req.want, stamp) else { return };
         if self.armed.unconfirmed {
             self.clock.sleep_us(20_000);
             return;
@@ -440,7 +424,9 @@ impl<P: port::Port> Loop<P> {
         // the levels for the auto set-up, the core trim of the current configuration, the debug slots and :TFORce
         self.units.dvm(io!(self, applied_stamp), &mut self.armed, &s, self.config.configs, seg_recording);
         self.units.levels(io!(self, applied_stamp), &mut self.armed, &s, mode, seg_recording);
-        if !hold {
+        // The core trim writes ADC offsets: it waits in STOP and while a completed SINGLE's record is the one shown and
+        // read again, for the next RUN or SINGLE, as the record was taken with the offsets before it.
+        if !hold && single_wants_more(&s, self.batch.single_done, stamp) {
             self.trim.step(
                 io!(self, stamp),
                 &mut self.armed,
@@ -491,6 +477,75 @@ impl<P: port::Port> Loop<P> {
             return;
         }
         self.batch_pass((&s, &p), &req, (hold, final_req), (stamp, last_read));
+    }
+
+    /// STOP (`stop.rs`) at the top of a pass, in every mode: the hold, once, with the newest frame read raw where it is
+    /// wanted (the views are read again from the stored record later in the pass), and what the hardware confirmed of
+    /// it; a hold also ends the takeover deadline of the SINGLE completed under `stamp`, and a request (`want`), held
+    /// or not, that no longer shows that SINGLE ends its takeover and its deadline. The screen's hold and final-frame
+    /// request as read; None when a failed read ends the pass.
+    fn hold_step(&mut self, last_read: Option<&batch::Fresh>, want: &Settings, stamp: u64) -> Option<(bool, u64)> {
+        let (hold, final_req, deep_want) = {
+            let g = lock(&self.out);
+            (g.hold, g.final_req, g.deep_raw)
+        };
+        if single_wants_more(want, self.batch.single_done, stamp) {
+            // the request no longer shows the completed SINGLE (a RUN, a SINGLE, an edit with a new stamp, held or not;
+            // roll, scan and segments included): its takeover and its deadline are over
+            self.batch.single_wait = None;
+            self.stop.set_takeover(Takeover::None);
+        } else if hold && self.batch.single_wait.is_some_and(|(st, _)| st == stamp) {
+            // the screen holds: it took the record of the SINGLE completed under this press, whose deadline ends here
+            // (also on the passes that only read views again)
+            self.batch.single_wait = None;
+            self.stop.set_takeover(Takeover::Taken);
+        }
+        if !hold {
+            // a RUN or SINGLE taken: what the hardware confirmed of the STOP before is over
+            self.stop.running();
+        }
+        if hold && self.stop.paused && !self.armed.unconfirmed {
+            // a STOP while arming is still paused from the one before (roll, scan, segments, or a RUN that waited at
+            // the start gate): nothing was armed since, so nothing to stop
+            self.stop.confirm(false, false, &self.out);
+        }
+        if hold && (!self.stop.paused || self.armed.unconfirmed) {
+            let pulse = self.armed.is_some() || self.armed.unconfirmed;
+            let held = self.stop.hold(
+                io!(self, stamp),
+                &mut self.armed,
+                last_read,
+                &mut self.batch.raw_dma,
+                &mut self.cores,
+                (final_req, deep_want),
+            );
+            self.stop.confirm(pulse, self.armed.unconfirmed, &self.out);
+            if let Err(e) = held {
+                self.read_failed(e);
+                return None;
+            }
+        }
+        Some((hold, final_req))
+    }
+
+    /// A completed SINGLE (`single_wants_more` false for `b`): nothing armed while the screen takes its record, one
+    /// diagnosis of a missed takeover (`BatchRun::check_single_wait`). False when the pass arms.
+    fn single_complete(&mut self, b: &Settings, stamp: u64) -> bool {
+        use oos_hal::dho::boot::Clock;
+        if single_wants_more(b, self.batch.single_done, stamp) {
+            // a RUN or SINGLE arms: the takeover of an earlier SINGLE is over, and so is its deadline
+            self.batch.single_wait = None;
+            self.stop.set_takeover(Takeover::None);
+            return false;
+        }
+        let waiting = self.batch.single_wait.is_some();
+        self.batch.check_single_wait(self.clock.now_us(), &self.out);
+        if waiting && self.batch.single_wait.is_none() {
+            self.stop.set_takeover(Takeover::Missed);
+        }
+        disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
+        self.clock.sleep_us(2000);
+        true
     }
 
     fn step_segments(&mut self, s: &Settings, p: &hz::Params, stamp: u64) {
@@ -703,12 +758,10 @@ impl<P: port::Port> Loop<P> {
     fn batch_pass(&mut self, sp: (&Settings, &hz::Params), req: &Request, stop: (bool, u64), at: (u64, Option<Fresh>)) {
         use oos_hal::dho::boot::Clock;
         use oos_hal::dho::seq;
-        let status = |s: String| report(&self.out, s);
         let ((s, p), (hold, final_req), avg_clear, (stamp, last_read)) = (sp, stop, req.avg_clear, at);
         // STOP, after the hold above: no arming until RUN or SINGLE (the UI's final-frame request is answered there)
         if hold {
             lock(&self.out).final_ack = final_req;
-            self.batch.single_wait = None;
             self.clock.sleep_us(5000);
             return;
         }
@@ -718,12 +771,10 @@ impl<P: port::Port> Loop<P> {
         }
         let next = batch_plan(s, p);
         let mut b = next.clone();
-        if !single_wants_more(&b, self.batch.single_done, stamp) {
-            self.batch.check_single_wait(self.clock.now_us(), &self.out);
-            disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
-            self.clock.sleep_us(2000);
+        if self.single_complete(&b, stamp) {
             return;
         }
+        let status = |s: String| report(&self.out, s);
         // hardware average: CLEAR, RUN or SINGLE start it over (nothing is armed ahead in this mode)
         if let Some((tr, seen, logged)) = self.config.avg.as_mut().filter(|a| a.1 != avg_clear) {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
@@ -822,6 +873,9 @@ impl<P: port::Port> Loop<P> {
                     guard: &mut self.guard,
                 };
                 self.batch.take::<P>(io!(self, stamp), &mut self.lines, (&b, p, count, batch_ms), &next, held);
+                if self.batch.single_wait.is_some_and(|(st, _)| st == stamp) {
+                    self.stop.set_takeover(Takeover::Waiting);
+                }
                 // read and not fed: the admission goes back unused
                 std::mem::take(&mut self.batch.reserved).unused();
                 intake.lap_in(crate::stages::Stage::Intake, self.batch.clocks);
@@ -829,7 +883,12 @@ impl<P: port::Port> Loop<P> {
             }
             // A cancelled wait may already have written any programmed slot, even when DONE was cleared.
             Err(seq::Error::Other(e)) if e == seq::NEW_SETTINGS => {
+                let pulse = self.armed.is_some() || self.armed.unconfirmed;
                 disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
+                // a wait the STOP cut: this stop pulse is the STOP's
+                if lock(&self.out).hold {
+                    self.stop.confirm(pulse, self.armed.unconfirmed, &self.out);
+                }
             }
             // the FPGA did not deliver the play: counted, logged now and then, configured anew; the next arm
             // starts with the stop sequence

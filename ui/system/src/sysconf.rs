@@ -23,6 +23,9 @@
 //! ```
 
 use crate::clock::Tz;
+use oos_hal::conf_uncomment as uncomment;
+/// The value of a key in the text of system.conf, by its one rule (`oos_hal::conf_value`).
+pub use oos_hal::conf_value as value;
 use std::path::{Path, PathBuf};
 
 /// On OOS's own data partition.
@@ -412,20 +415,6 @@ fn id_list(k: &str, v: &str, bad: &mut Vec<String>) -> Vec<String> {
         bad.push(format!("{}: {:?} left out, no id starts with '#'", k, hash.join(" ")));
     }
     ids.into_iter().map(str::to_string).collect()
-}
-
-/// The end of a value: a comment starts with `#` after a space or a tab.
-fn uncomment(v: &str) -> &str {
-    v.split(" #").next().unwrap_or("").split("\t#").next().unwrap_or("").trim()
-}
-
-/// The value of `key` in the text of a `key = value` file, by the one rule of system.conf (`SysConf::parse`, `oos-conf`
-/// for the scripts): a line that starts with `#` is a comment, so is the rest of a line from a `#` after a space or a
-/// tab, and of several lines of one key the last wins.
-pub fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    oos_hal::key_value_lines(text, str::trim)
-        .filter_map(|(_, _, kv)| kv.filter(|(k, _)| k.trim() == key).map(|(_, v)| uncomment(v)))
-        .last()
 }
 
 /// `env` if set (an environment variable's value), else the value of `key` in `conf`.

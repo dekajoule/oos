@@ -8,8 +8,10 @@
 //! On the unit:
 //!   oos-update status [--quick]            what recovery and the rollback slot hold, trial state, boot mode
 //!                                          (--quick: headers only, no SHA-256 over the images)
-//!   oos-update install FILE.oosupd [--execute] [--downgrade] [--force] [--no-kexec | --new-dt]
-//!                                          check the signature and the image (dry run without --execute), then start
+//!   oos-update install FILE.oosupd [--execute] [--downgrade] [--force] [--no-kexec | --new-dt] [--any-build]
+//!                                          check the signature, the release statement (ADR 0106; with
+//!                                          update.releases_only = on only releases, unless --any-build) and the image
+//!                                          (dry run without --execute), then start
 //!                                          the new image by kexec with recovery untouched; a capable image is staged
 //!                                          in the rollback slot first. That start
 //!                                          installs it (rollback slot, recovery, read back, OOS armed), then restarts
@@ -39,10 +41,11 @@
 //!                                          finished = good; 3 oos-ui crashes or no end in 180 s = bad), then confirm
 //!                                          (+ arm in persist mode) or roll back; message in /tmp/oos-update.notice
 //! Anywhere:
-//!   oos-update verify FILE.oosupd [--keys FILE]   signature and image check, no card access
+//!   oos-update verify FILE.oosupd [--keys FILE]   signature, release statement and image check, no card access
 //!   oos-update keygen [--out FILE]         new signing key (default ~/.config/oos/update-signing.key, mode 0600),
 //!                                          prints the public key line for oos/keys/update.pub
 //!   oos-update pack --image IMG --build ID [--kernel REL] [--key FILE] --out FILE.oosupd
+//!                   [--release vX.Y.Z --attestation SHA256 --release-key FILE]   the release statement (ADR 0106)
 //!
 //! Common options: --card /dev/mmcblk0, --state /oos/update/state, --keys FILE (extra trusted keys: verify, and
 //! install on a card file for tests; refused for the unit's card).
@@ -76,7 +79,7 @@ impl Args {
         while let Some(s) = it.next() {
             match s.as_str() {
                 "--execute" | "--downgrade" | "--force" | "--quick" | "--any-model" | "--reinstall" | "--no-kexec"
-                | "--new-dt" => a.flags.push(s),
+                | "--new-dt" | "--any-build" => a.flags.push(s),
                 _ if s.starts_with("--") => {
                     let v = it.next().unwrap_or_else(|| die(&format!("{} needs a value", s)));
                     a.vals.push((s, v));
@@ -196,6 +199,15 @@ fn need_data(a: &Args) {
     }
 }
 
+/// The release statement of a checked header, and the package's SHA-256 to compare with a release's SHA256SUMS. Exits
+/// on a false statement, and with `only` (an install while the scope takes only releases) on anything but a checked
+/// release.
+fn provenance(p: &[u8], m: &pkg::Manifest, only: bool) {
+    let pv = update::release::admit(m, &update::release_keys(), only).unwrap_or_else(|e| die(&e));
+    out!("{}", pv.line());
+    out!("package sha256 {}", hex(&update::hash::sha256(p)));
+}
+
 fn read_file(p: &str) -> Vec<u8> {
     std::fs::read(p).unwrap_or_else(|e| die(&format!("{}: {}", p, e)))
 }
@@ -212,6 +224,8 @@ fn main() {
                 Ok((h, img)) => {
                     let m = &h.manifest;
                     out!("{}: signature ok (key {}), build {}, {} bytes", f, hex(&m.key), m.build, m.size);
+                    // what the package is, not whether this scope would install it (`install` says that)
+                    provenance(&p, m, false);
                     match card::check_image(img) {
                         Ok(i) => out!("image '{}', loader id {} ok", i.name, hex(&i.id)),
                         Err(e) => die(&format!("image: {}", e)),
@@ -305,7 +319,14 @@ fn install(a: &Args) {
     let test_card = c.is_file().unwrap_or_else(|e| die(&e.to_string()));
     let keys = keys(a, test_card);
     let sp = state_path(a);
-    let announced = pkg::verify_header(&p, &keys).is_ok_and(|h| kexec::announced(&h.manifest));
+    let header = pkg::verify_header(&p, &keys);
+    // a header that does not check is refused below, with its reason
+    if let Ok(h) = &header {
+        // a settings file that cannot be read may hold the switch: refused, unless the shell says --any-build
+        let only = !a.flag("--any-build") && update::releases_only().unwrap_or_else(|e| die(&e));
+        provenance(&p, &h.manifest, only);
+    }
+    let announced = header.is_ok_and(|h| kexec::announced(&h.manifest));
     // a card file on the build machine cannot be started
     let requested = !test_card && !a.flag("--no-kexec") && !a.flag("--new-dt") && announced;
     let by_kexec = requested && board_can_quiesce(Path::new("/bin/oos-board"));
@@ -1091,6 +1112,9 @@ fn status(a: &Args) {
         None => out!("trial        none"),
     }
     out!("mode         {}", if st.persist { "persist" } else { "oneshot" });
+    if let Some(e) = &st.current {
+        out!("release      {}", release_of(e));
+    }
     if let Some(e) = &st.staged {
         out!("staged       build {} (candidate, not rollback)", e.build);
     }
@@ -1104,6 +1128,14 @@ fn status(a: &Args) {
         out!("running      {}", b.trim());
     }
     out!("trusted keys {}", update::trusted_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
+    out!("release keys {}", update::release_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
+}
+
+/// What the state says about the provenance of the image in recovery (ADR 0106).
+fn release_of(e: &update::Entry) -> String {
+    e.release
+        .as_ref()
+        .map_or("not a checked release".into(), |t| format!("{} of dekajoule/oos (checked at install)", t))
 }
 
 fn boot(a: &Args, mut report: impl FnMut(&str), keep_tree: impl FnOnce(&Args, bool)) {
@@ -1385,7 +1417,22 @@ fn pack(a: &Args) {
     if kexec::staged::image_keys(&img).contains(&pk) {
         extra.extend([kexec::staged::LINE, (kexec::staged::KEY, key_text.as_str())]);
     }
-    let p = pkg::build_with(&seed, build, &kernel, &img, &extra).unwrap_or_else(|e| die(&e));
+    let p = match (a.val("--release"), a.val("--attestation"), a.val("--release-key")) {
+        (None, None, None) => pkg::build_with(&seed, build, &kernel, &img, &extra),
+        (Some(tag), Some(att), Some(key)) => {
+            let attestation = update::hash::unhex(att)
+                .and_then(|b| b.try_into().ok())
+                .unwrap_or_else(|| die("--attestation needs the 64 hex digits of the bundle's SHA-256"));
+            let rel = pkg::Release { seed: load_seed(Path::new(key)), tag, attestation };
+            let rk = oos_hal::update::ed25519::public_key(&rel.seed);
+            if !update::release_keys().contains(&rk) {
+                err!("oos-update: WARNING: release key {} is not in oos/keys/release.pub", hex(&pkg::key_id(&rk)));
+            }
+            pkg::build_release(&seed, &rel, build, &kernel, &img, &extra)
+        }
+        _ => die("pack: --release, --attestation and --release-key go together"),
+    }
+    .unwrap_or_else(|e| die(&e));
     pkg::verify(&p, &[pk]).unwrap_or_else(|e| die(&format!("self-check: {}", e)));
     std::fs::write(out, &p).unwrap_or_else(|e| die(&format!("{}: {}", out, e)));
     out!("{}: build {}, {} bytes, key {}", out, build, p.len(), hex(&pkg::key_id(&pk)));
@@ -1415,8 +1462,8 @@ mod compatibility_tests {
     #[test]
     fn status_identifies_staged_candidates_without_claiming_a_hash_check_in_quick_mode() {
         use card::Region::{Recovery, Slot};
-        let candidate = update::Entry { build: "candidate".into(), sha256: [1; 32], len: 100 };
-        let installed = update::Entry { build: "installed".into(), sha256: [2; 32], len: 200 };
+        let candidate = update::Entry { build: "candidate".into(), sha256: [1; 32], len: 100, release: None };
+        let installed = update::Entry { build: "installed".into(), sha256: [2; 32], len: 200, release: None };
         let st = State { staged: Some(candidate), current: Some(installed.clone()), ..State::default() };
         assert_eq!(image_identity(&st, Slot, 100, Some([1; 32])), "staged candidate build candidate");
         assert_eq!(image_identity(&st, Slot, 100, None), "same size as staged candidate build candidate");

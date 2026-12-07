@@ -9,6 +9,7 @@ use super::decode::decode_with;
 use super::plan::{disarm, final_replay, stop_plan};
 use super::slow::Io;
 use super::{execute, port};
+use crate::board::policy::capture::{self, Stop, Takeover};
 use crate::board::{lock, Frame, Kept};
 use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::seq;
@@ -24,6 +25,10 @@ pub(super) struct StopRun {
     pub(super) paused: bool,
     /// a RUN or SINGLE after this STOP had to wait (`gate`), and said so
     reported: bool,
+    /// what the hardware confirmed of the STOP held (`confirm`), kept apart from the screen's STOP
+    stop: Stop,
+    /// the screen's takeover of a completed SINGLE's record (`takeover`)
+    takeover: Takeover,
 }
 
 impl StopRun {
@@ -41,6 +46,72 @@ impl StopRun {
         let first = !std::mem::replace(&mut self.reported, true);
         let s = if n == 1 { "" } else { "s" };
         Err(first.then(|| format!("{}: {} read-out buffer{} still in use", WAITS, n, s)))
+    }
+
+    /// What the hardware confirmed of the STOP held (`Stop`; tests).
+    #[cfg(test)]
+    pub(super) fn stop_seen(&self) -> Stop {
+        self.stop
+    }
+
+    /// A stop pulse of the STOP held: `pulse` when one went out (something was armed or unconfirmed), `unconfirmed`
+    /// when its STOPPED poll ran out. STOPPED seen, on the first poll or a retry, makes the STOP observed; a pass with
+    /// nothing to stop changes nothing once the STOP has its state. A reconfiguration that ends the retries leaves it
+    /// unconfirmed: STOPPED was never seen. Each change is logged, an unconfirmed STOP on the status line too.
+    pub(super) fn confirm(&mut self, pulse: bool, unconfirmed: bool, out: &crate::board::HwShared) {
+        let next = match (self.stop, pulse, unconfirmed) {
+            (_, _, true) => Stop::Unconfirmed,
+            (_, true, false) => Stop::Observed,
+            (Stop::Running, false, false) => Stop::Unarmed,
+            (seen, ..) => seen,
+        };
+        if next == self.stop {
+            return;
+        }
+        match (self.stop, next) {
+            (Stop::Unconfirmed, _) => {
+                super::report(out, "STOP observed after a retry: the FSM reported STOPPED".into())
+            }
+            (_, Stop::Observed) => eprintln!("oos-ui hw: STOP observed: the FSM reported STOPPED"),
+            (_, Stop::Unarmed) => eprintln!("oos-ui hw: STOP with nothing armed: no stop pulse, STOPPED not polled"),
+            _ => super::report(
+                out,
+                "STOP not confirmed: the FSM did not report STOPPED after the stop pulse; retrying".into(),
+            ),
+        }
+        self.set_stop(next);
+    }
+
+    /// A disarm retry saw STOPPED (`Loop::recover_disarm`): an unconfirmed STOP is observed now; else nothing.
+    pub(super) fn retried(&mut self, out: &crate::board::HwShared) {
+        if self.stop == Stop::Unconfirmed {
+            self.confirm(true, false, out);
+        }
+    }
+
+    /// No STOP held: a RUN or SINGLE was taken, and a STOP's state is over.
+    pub(super) fn running(&mut self) {
+        if self.stop != Stop::Running {
+            self.set_stop(Stop::Running);
+        }
+    }
+
+    fn set_stop(&mut self, s: Stop) {
+        self.stop = s;
+        capture::note_stop(s);
+    }
+
+    /// The takeover of a completed SINGLE's record as the loop saw it (`Takeover`; tests).
+    #[cfg(test)]
+    pub(super) fn takeover(&self) -> Takeover {
+        self.takeover
+    }
+
+    pub(super) fn set_takeover(&mut self, t: Takeover) {
+        if self.takeover != t {
+            self.takeover = t;
+            capture::note_takeover(t);
+        }
     }
 
     /// STOP (again) while arming is paused: a RUN or SINGLE after it reports its own wait.

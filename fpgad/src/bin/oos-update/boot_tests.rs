@@ -56,7 +56,12 @@ fn two_starts(confirmed: bool) {
     };
     let candidate = image(2);
     let previous = image(1);
-    let entry = |build: String, bytes: &[u8]| Entry { build, sha256: hash::sha256(bytes), len: bytes.len() as u64 };
+    let entry = |build: String, bytes: &[u8]| Entry {
+        build,
+        sha256: hash::sha256(bytes),
+        len: bytes.len() as u64,
+        release: None,
+    };
     let current = entry(update::running_build().unwrap_or("20261130-000000".into()), &candidate);
     let previous = (entry("20261129-000000".into(), &previous), previous);
     State {
