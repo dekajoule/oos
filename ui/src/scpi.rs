@@ -75,7 +75,6 @@ mod sim;
 mod system;
 mod timebase;
 mod waveform;
-use oos_remote::Program as _;
 #[cfg(test)]
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -473,9 +472,9 @@ impl Scpi {
                 let end = crate::net::read_some(&c.s, &mut c.buf, MAX_LINE, 4096, 65536);
                 (eof, closed) = (end.eof, end.closed);
             }
-            // a program waiting for an operation (`*OPC?`) when the client went is not resumed: no later command of it
-            // runs. One waiting for the room of its answer goes on: what the client sent before is still answered
-            if eof && self.clients[i].program.as_mut().is_some_and(|p| !p.waits_for_room()) {
+            // a program waiting for an operation (`*OPC?`) or for the room of its answer when the client went is not
+            // resumed: no later command of it runs, and the room of its answers so far is given back
+            if eof && self.clients[i].program.is_some() {
                 closed = true;
             }
             // a client still taking a reply gets its next one after it, so its replies keep their order and do not pile up
@@ -487,16 +486,17 @@ impl Scpi {
                     let c = &mut self.clients[i];
                     let line: Vec<u8> = c.buf.drain(..=p).collect();
                     let mut program = Program::new(&String::from_utf8_lossy(&line));
-                    // its answer holds its room on the client's link, at its length with the newline
-                    program.room = Some(oos_remote::Room::new(c.link.clone(), oos_remote::Framing::LINE));
+                    // its answer holds its room on the client's link, at its length with the newline; it waits for
+                    // room as long as the client may take no reply
+                    let framing = oos_remote::Framing::LINE;
+                    program.room = Some(oos_remote::Room::new(c.link.clone(), framing, self.send_limits.stall));
                     c.program = Some(program);
                 }
                 // there is one: kept from before, or made from the line just taken
                 let Some(mut program) = self.clients[i].program.take() else { break };
                 let Some(mut response) = self.poll_program(ui, cv, &mut program) else {
-                    // after the end of the input a program that waits for an operation is dropped, and no later line
-                    // runs; one that waits for the room of its answer is kept
-                    if eof && !program.waits_for_room() {
+                    // after the end of the input a program that would have to wait is dropped, and no later line runs
+                    if eof {
                         self.clients[i].buf.clear();
                     } else {
                         self.clients[i].program = Some(program);
@@ -514,7 +514,7 @@ impl Scpi {
             }
             let c = &mut self.clients[i];
             // at the end of its input a client leaves once every line it sent is answered and the replies are out
-            let ended = eof && (!c.out.is_empty() || c.buf.contains(&b'\n') || c.program.is_some());
+            let ended = eof && (!c.out.is_empty() || c.buf.contains(&b'\n'));
             if closed || c.buf.len() > MAX_LINE || (eof && !ended) {
                 self.clients.remove(i);
             } else {
@@ -605,10 +605,20 @@ impl Scpi {
             self.push_err("-363,\"Program message too large or too many commands\"".into());
             return Some(Vec::new());
         }
-        // an answer the reply budget had no room for waits: its room is asked for again, nothing runs before it is there
+        // an answer the reply budget had no room for waits: its room is asked for again, nothing runs before it is
+        // there; one that finds none for too long ends the program with what it answered so far
         if let Some(room) = &mut program.room {
-            if !room.ready() {
-                return None;
+            match room.ready() {
+                oos_remote::Ready::Wait => return None,
+                oos_remote::Ready::GiveUp => {
+                    // the client waits for an answer: it gets what there is, an empty line when nothing
+                    self.push_err("-363,\"Output buffer overrun; remaining commands dropped\"".into());
+                    program.commands.clear();
+                    program.waiting = None;
+                    program.has_reply = true;
+                    return Some(std::mem::take(&mut program.out));
+                }
+                oos_remote::Ready::Go => {}
             }
             if let Some(kept) = room.kept() {
                 program.append(&kept);

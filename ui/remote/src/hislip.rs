@@ -21,9 +21,6 @@ const MAX_PAYLOAD: usize = 4 << 20;
 /// Smallest reply payload of one message, whatever AsyncMaximumMessageSize asks: a smaller one only multiplies the
 /// messages (one byte each made a message per byte of the reply).
 const MIN_PAYLOAD: usize = 4 << 10;
-/// The room a control message back takes (the largest, AsyncMaximumMessageSizeResponse, is 24 bytes): reserved before
-/// a message is taken, and then shrunk to what went back.
-const CONTROL_ROOM: usize = 64;
 /// Protocol 1.0. 2.0 (secure connection) is not spoken, so the negotiated version stays 1.0.
 const VERSION: u16 = 0x0100;
 
@@ -194,14 +191,14 @@ fn framing(max_payload: usize) -> crate::Framing {
     crate::Framing { end: 1, head: HEADER, piece: max_payload.max(MIN_PAYLOAD) }
 }
 
-/// One message of a client. `link`: the session's account in the reply budget, on which a program's answer holds its
-/// room (None: without the budget, as in tests of the protocol alone).
+/// One message of a client. `budget`: the session's account in the reply budget, on which a program's answer holds
+/// its room, and how long it waits for it (`Room`; None: without the budget, as in tests of the protocol alone).
 fn on_program_message<P: crate::Program>(
     peer: &mut Peer<P>,
     live: &mut Vec<Live>,
     next: &mut u16,
     msg: &Message,
-    link: Option<&oos_system::replies::Link>,
+    budget: Option<(&oos_system::replies::Link, std::time::Duration)>,
     exec: &mut dyn FnMut(&mut P) -> Option<Vec<u8>>,
 ) -> Out {
     match msg.typ {
@@ -239,8 +236,8 @@ fn on_program_message<P: crate::Program>(
             let payload = std::mem::take(&mut peer.pending);
             let mut program = P::new(&String::from_utf8_lossy(&payload));
             let max = live.iter().find(|l| l.id == peer.session).map(|l| l.max_payload).unwrap_or(MAX_PAYLOAD);
-            if let Some(link) = link {
-                *program.room() = Some(crate::Room::new(link.clone(), framing(max)));
+            if let Some((link, patience)) = budget {
+                *program.room() = Some(crate::Room::new(link.clone(), framing(max), patience));
             }
             let Some(mut resp) = exec(&mut program) else {
                 peer.program = Some(program);
@@ -354,7 +351,8 @@ struct Conn<P> {
     /// the client (`net::client`), for `net::MAX_PER_CLIENT`
     client: IpAddr,
     /// the account of its session in the reply budget: the synchronous channel's, which the asynchronous one takes
-    /// when it joins the session; and the room of what waits in `out`
+    /// when it joins the session; and the room of the answer that waits in `out` (a control message, at most 24 bytes
+    /// and one at a time, needs none: a message that clears a session is never kept from running by the budget)
     link: oos_system::replies::Link,
     held: Vec<Reservation>,
 }
@@ -369,7 +367,7 @@ impl<P> Conn<P> {
         sent
     }
 
-    /// `room` beside what waits in `out` (a room of the account the connection had before it joined its session, too).
+    /// `room` beside what waits in `out`.
     fn hold(&mut self, room: Option<Reservation>) {
         self.held.extend(room);
     }
@@ -535,8 +533,8 @@ impl<P: crate::Program> Server<P> {
             // the messages of a connection are taken once the replies before them are out, also those a client sent
             // before it closed its side; a program that waits (`*OPC?`) is not resumed after the end of the input
             let mut stop = false;
-            // one that waits for the room of its answer is kept: what the client sent before is still answered
-            if eof && !self.conns[i].peer.program.as_mut().is_some_and(|p| p.waits_for_room()) {
+            // nor one that waits for the room of its answer: it is dropped with the room of its answers so far
+            if eof {
                 self.conns[i].peer.program = None;
             }
             let ready = !closed && self.conns[i].out.is_empty();
@@ -552,20 +550,11 @@ impl<P: crate::Program> Server<P> {
                 {
                     break;
                 }
-                // the room of what goes back is asked for before a message is taken: one that cannot have it now waits
-                // in the buffer for a later pass, nothing of it is run
-                if self.conns[i].buf.len() < HEADER {
-                    break;
-                }
-                let Ok(mut room) = self.conns[i].link.reserve(CONTROL_ROOM) else { break };
                 let msg = match take_message(&mut self.conns[i].buf) {
                     Ok(Some(m)) => m,
                     Ok(None) => break,
                     Err(BadHeader) => {
-                        let fatal = encode(FATAL_ERROR, FATAL_BAD_HEADER, 0, b"");
-                        let _ = room.resize(fatal.len());
-                        self.conns[i].hold(Some(room));
-                        self.conns[i].out.push(&fatal);
+                        self.conns[i].out.push(&encode(FATAL_ERROR, FATAL_BAD_HEADER, 0, b""));
                         stop = true;
                         break;
                     }
@@ -574,7 +563,8 @@ impl<P: crate::Program> Server<P> {
                 let was = self.conns[i].peer.role;
                 let link = self.conns[i].link.clone();
                 let c = &mut self.conns[i];
-                let out = on_program_message(&mut c.peer, &mut self.live, &mut self.next, &msg, Some(&link), exec);
+                let budget = Some((&link, self.send_limits.stall));
+                let out = on_program_message(&mut c.peer, &mut self.live, &mut self.next, &msg, budget, exec);
                 // the asynchronous channel joins its session: both count on the synchronous channel's account
                 if was == Role::New && self.conns[i].peer.role == Role::Async {
                     let id = self.conns[i].peer.session;
@@ -593,10 +583,8 @@ impl<P: crate::Program> Server<P> {
                         }
                     }
                 }
-                // the control messages hold their length (never more than CONTROL_ROOM), the answer its own room
-                let _ = room.resize(out.msgs.iter().map(Vec::len).sum());
+                // the answer holds its own room; the control messages need none
                 let c = &mut self.conns[i];
-                c.hold(Some(room));
                 c.hold(out.room);
                 let replies = out.reply.iter().flat_map(Reply::messages);
                 for m in out.msgs.into_iter().chain(replies) {
@@ -612,8 +600,7 @@ impl<P: crate::Program> Server<P> {
             }
             if (eof || stop) && !closed {
                 self.conns[i].flush();
-                // a program kept for the room of its answer (`waits_for_room`) is answered first
-                closed = self.conns[i].out.is_empty() && (stop || self.conns[i].peer.program.is_none());
+                closed = self.conns[i].out.is_empty();
                 self.conns[i].closing = true;
             }
             if closed {

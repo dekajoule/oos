@@ -173,6 +173,31 @@ fn a_slow_client_holds_its_reply_while_another_client_makes_progress() {
     until(&mut server, "the room was not given back", |_| (budget.used() == 0).then_some(()));
 }
 
+/// Break it catches: a call that needs room in the budget before it is taken (the RPC answer around it), so a budget
+/// filled to within a few bytes by an answer on a link keeps the device_read that would hand it out, and the
+/// device_clear and destroy_link that would drop it, from ever running. With 32 bytes left beside a held answer, all
+/// three are answered, and the room comes back each time.
+#[test]
+fn calls_that_hand_out_or_drop_an_answer_need_no_room() {
+    let (mut server, budget, addr) = server(Limits { total: BIG + 33, link: BIG + 33 });
+    let (mut c, lid) = linked(&mut server, addr);
+    write(&mut server, &mut c, lid, b":BIG?\n");
+    assert_eq!(budget.used(), BIG + 1, "the answer and its newline wait on the link");
+    read(&mut c, lid, 1 << 30);
+    let reader = read_data(c.try_clone().unwrap());
+    until(&mut server, "the device_read was not answered", |_| reader.is_finished().then_some(()));
+    assert_eq!(reader.join().unwrap().1.len(), BIG + 1);
+    until(&mut server, "the room was not given back", |_| (budget.used() == 0).then_some(()));
+    // device_clear, then destroy_link
+    for (proc_, args) in [(15, vec![lid, 0, 1000, 1000]), (23, vec![lid])] {
+        write(&mut server, &mut c, lid, b":BIG?\n");
+        assert_eq!(budget.used(), BIG + 1);
+        call(&mut c, proc_, &args, None);
+        assert_eq!(Xdr::new(&answer(&mut server, &mut c)).u32(), Some(0), "procedure {proc_} answered");
+        assert_eq!(budget.used(), 0, "procedure {proc_} gave the room back");
+    }
+}
+
 /// Break it catches: one client that makes every link there is, so no other client can make one. Twelve links of one
 /// client are made, its thirteenth is "out of resources" (9); another client still makes its own.
 #[test]

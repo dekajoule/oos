@@ -11,6 +11,7 @@
 use oos_system::replies::{Budget, Reservation};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const PMAP_PROG: u32 = 100_000;
 pub const CORE_PROG: u32 = 0x0607AF;
@@ -110,13 +111,22 @@ pub struct Link<P> {
     /// for a link a test drives alone
     budget: Option<oos_system::replies::Link>,
     held: Option<Reservation>,
+    /// how long a program waits for the room of its answer (`Caller::patience`)
+    patience: Duration,
     /// the client that made it (`net::client`), for `MAX_LINKS_PER_CLIENT`
     client: Option<IpAddr>,
 }
 
 impl<P> Default for Link<P> {
     fn default() -> Self {
-        Link { out: Vec::new(), programs: Default::default(), budget: None, held: None, client: None }
+        Link {
+            out: Vec::new(),
+            programs: Default::default(),
+            budget: None,
+            held: None,
+            patience: Duration::MAX,
+            client: None,
+        }
     }
 }
 
@@ -125,7 +135,7 @@ impl<P: crate::Program> Link<P> {
     fn queue(&mut self, text: &[u8]) {
         let mut program = P::new(&String::from_utf8_lossy(text));
         if let Some(link) = &self.budget {
-            *program.room() = Some(crate::Room::new(link.clone(), crate::Framing::LINE));
+            *program.room() = Some(crate::Room::new(link.clone(), crate::Framing::LINE, self.patience));
         }
         self.programs.push_back(program);
     }
@@ -139,13 +149,15 @@ impl<P: crate::Program> Link<P> {
 }
 
 /// Who makes a core call: the client of the connection (`net::client`) and its account in the reply budget, which the
-/// links it makes share; `took` is the room of the data a device_read took from a link, which goes with its answer.
-/// The default: a call of a test, without the budget.
+/// links it makes share; `took` is the room of the data a device_read took from a link, which goes with its answer;
+/// `patience`: how long a program of a link it makes waits for the room of its answer (`Room`), the time the server
+/// gives a client that takes no reply. The default: a call of a test, without the budget.
 #[derive(Default)]
 pub struct Caller {
     pub link: Option<oos_system::replies::Link>,
     pub client: Option<IpAddr>,
     pub took: Option<Reservation>,
+    pub patience: Duration,
 }
 
 /// Core channel procedures; `exec` runs one program message (may contain several ';'-separated commands) and
@@ -166,7 +178,12 @@ pub fn core_async<P: crate::Program>(
         // create_link(clientId, lockDevice, lock_timeout, device) -> error, lid, abortPort, maxRecvSize
         10 => {
             let mine = links.iter().flatten().filter(|l| caller.client.is_some() && l.client == caller.client).count();
-            let new = || Link { budget: caller.link.clone(), client: caller.client, ..Link::default() };
+            let new = || Link {
+                budget: caller.link.clone(),
+                client: caller.client,
+                patience: caller.patience,
+                ..Link::default()
+            };
             let lid = match links.iter().position(|l| l.is_none()) {
                 // one client takes at most MAX_LINKS_PER_CLIENT: the others keep links to make
                 _ if mine >= MAX_LINKS_PER_CLIENT => {
@@ -227,8 +244,10 @@ pub fn core_async<P: crate::Program>(
                 Some(l) if !l.out.is_empty() => {
                     let n = req.max(1).min(l.out.len());
                     let chunk: Vec<u8> = l.out.drain(..n).collect();
-                    // the room of these bytes goes with them into the answer
-                    caller.took = l.held.as_mut().map(|held| held.split(n));
+                    // the room of these bytes goes with them into the answer; the last of them take all that is left,
+                    // so no room stays on an empty link
+                    caller.took =
+                        if l.out.is_empty() { l.held.take() } else { l.held.as_mut().map(|held| held.split(n)) };
                     put(&mut o, 0);
                     put(&mut o, if l.out.is_empty() { 4 } else { 1 }); // END, or REQCNT (more to come)
                     put_opaque(&mut o, &chunk);
@@ -342,10 +361,6 @@ pub fn device_read<P: crate::Program>(
 /// the others (the connections are bounded as for SCPI: `net::admit`).
 const MAX_LINKS: usize = 16;
 const MAX_LINKS_PER_CLIENT: usize = 12;
-/// The room an RPC answer takes besides the data of a device_read: the record mark, the reply header, its fields and
-/// the padding (create_link's 44 bytes are the most). It is reserved before the call is taken, and the answer then
-/// holds its exact length.
-const RPC_ROOM: usize = 64;
 
 struct Conn {
     s: TcpStream,
@@ -357,7 +372,8 @@ struct Conn {
     /// the client closed its side: the connection goes once its replies are out
     closing: bool,
     /// the client (`net::client`), its account in the reply budget (the links it makes share it), and the room of the
-    /// reply in `out`
+    /// data of a device_read in `out` (the RPC answer around it, at most 64 bytes and one at a time, needs none: a call
+    /// that hands data out or clears it is never kept from running by the budget)
     client: IpAddr,
     link: oos_system::replies::Link,
     held: Vec<Reservation>,
@@ -503,17 +519,16 @@ impl<P: crate::Program> Server<P> {
             // RPC record marking: 4-byte header (bit31 = last fragment, length), fragments joined; the next call once the
             // replies before it are out, also the calls a client sent before it closed its side
             while !closed && self.conns[i].out.is_empty() {
-                // the room of the answer is asked for before the call is taken: one that cannot have it now waits in
-                // the buffer for a later pass, nothing of it is run
-                if self.conns[i].buf.len() < 4 {
-                    break;
-                }
-                let Ok(mut room) = self.conns[i].link.reserve(RPC_ROOM) else { break };
                 let Some(msg) = take_record(&mut self.conns[i].buf) else {
                     break;
                 };
                 let conn = &self.conns[i];
-                let mut caller = Caller { link: Some(conn.link.clone()), client: Some(conn.client), took: None };
+                let mut caller = Caller {
+                    link: Some(conn.link.clone()),
+                    client: Some(conn.client),
+                    took: None,
+                    patience: self.send_limits.stall,
+                };
                 let r = match parse_call(&msg) {
                     Some(c) if self.conns[i].core => {
                         let response = core_async(&c, &mut self.links, &mut caller, exec);
@@ -533,12 +548,9 @@ impl<P: crate::Program> Server<P> {
                 };
                 let mut out = ((r.len() as u32) | 1 << 31).to_be_bytes().to_vec();
                 out.extend_from_slice(&r);
-                // the answer holds its length: the data a device_read carries keep the room they had on their link (a
-                // client may read a link another connection made), the rest is never more than RPC_ROOM, so this
-                // only shrinks
-                let data = caller.took.as_ref().map_or(0, Reservation::bytes);
-                let _ = room.resize(out.len().saturating_sub(data));
-                self.conns[i].held.extend([Some(room), caller.took].into_iter().flatten());
+                // the data a device_read carries keep the room they had on their link (a client may read a link another
+                // connection made)
+                self.conns[i].held.extend(caller.took);
                 self.conns[i].out.push(&out);
                 if self.conns[i].flush() == oos_system::net::Sent::Gone {
                     closed = true;

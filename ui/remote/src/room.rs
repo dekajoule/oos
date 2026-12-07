@@ -8,17 +8,24 @@
 //! The answer is reserved at its length as each command answers, with what the transport puts around it (`Framing`),
 //! never at a bound before. An answer the budget has no room for now (`Refused::Busy`) waits, and the program with
 //! it: the transport keeps the program and asks again on its next pass, which costs one reservation and runs
-//! nothing. A short answer (at most `KEEP_MAX`) is kept while it waits, because a query such as `*ESR?` or
-//! `:SYSTem:ERRor?` must not be asked twice; a longer one (a waveform, a picture) is dropped, and its command runs
-//! again once the room it took is there, so no long answer is held outside the budget. One larger than a client may
-//! hold at all (`Refused::TooLarge`) never fits: the interpreter drops the rest of the program with the error it gives
-//! an answer over `RESP_MAX`.
+//! nothing; the programs that wait are served oldest first (`replies::Waiter`). A short answer (at most `KEEP_MAX`)
+//! is kept while it waits, because a query such as `*ESR?` or `:SYSTem:ERRor?` must not be asked twice; a longer one
+//! (a waveform, a picture) is dropped, and its command runs again once the room it took is there, so no long answer
+//! is held outside the budget. One larger than a client may hold at all (`Refused::TooLarge`) never fits: the
+//! interpreter drops the rest of the program with the error it gives an answer over `RESP_MAX`.
+//!
+//! A program keeps the room of its answers so far while it waits for more, so two programs can each hold part of the
+//! budget and wait for the rest. A wait therefore ends: one that finds no room for `patience` (the transport's
+//! `net::Limits::stall`, the time it gives a client that takes no reply) gives up (`Ready::GiveUp`), and the
+//! interpreter answers what it has with -363, which gives the room back once it is written. A transport also drops a
+//! waiting program, and its room, when its client closes its side.
 
-use oos_system::replies::{Link, Refused, Reservation};
+use oos_system::replies::{Link, Refused, Reservation, Waiter};
+use std::time::{Duration, Instant};
 
 /// The longest answer of a command that is kept while it waits for its room (a query of state such as `*ESR?`, which
 /// must not be asked twice); a longer one is made again. At most this much per waiting program is held outside the
-/// budget: 64 KiB, the room `LINK_MAX` leaves beside `RESP_MAX`.
+/// budget: 64 KiB, the room `LINK_MAX` leaves beside `RESP_MAX` and its framing (`FRAMING_MAX`).
 pub const KEEP_MAX: usize = 64 << 10;
 
 /// What a transport puts around an answer: `end` bytes after it (the newline), and `head` bytes before each piece of
@@ -55,21 +62,44 @@ pub enum Fit {
     Again,
 }
 
+/// What `Room::ready` says of a program that waited for room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ready {
+    /// The room is there (or it did not wait): the program goes on.
+    Go,
+    /// Still no room: nothing runs.
+    Wait,
+    /// No room for longer than its patience: the rest of the program is dropped (-363), what it answered goes out.
+    GiveUp,
+}
+
+/// An answer refused as busy, which `Room::ready` asks room for again.
+#[derive(Debug)]
+struct Wait {
+    /// its length
+    answer: usize,
+    since: Instant,
+    /// its place among the budget's waiters
+    turn: Waiter,
+}
+
 /// The room of one program's answer on its client's `Link`.
 #[derive(Debug)]
 pub struct Room {
     link: Link,
     framing: Framing,
+    /// how long an answer waits for its room before the program gives up
+    patience: Duration,
     held: Option<Reservation>,
-    /// the length of the answer that was refused as busy, which `ready` asks for again
-    wait: Option<usize>,
+    wait: Option<Wait>,
     /// that answer's newest part, when it was short (`Fit::Keep`)
     kept: Option<Vec<u8>>,
 }
 
 impl Room {
-    pub fn new(link: Link, framing: Framing) -> Room {
-        Room { link, framing, held: None, wait: None, kept: None }
+    /// The room of a program on `link`, its answer framed with `framing`, which waits at most `patience` for room.
+    pub fn new(link: Link, framing: Framing, patience: Duration) -> Room {
+        Room { link, framing, patience, held: None, wait: None, kept: None }
     }
 
     pub fn framing(&self) -> Framing {
@@ -79,11 +109,12 @@ impl Room {
     /// Room for an answer that is `answer` bytes long now, `reply` of them the newest command's: reserved at that
     /// length with the framing (the room grows, or shrinks to it).
     pub fn fit(&mut self, answer: usize, reply: usize) -> Fit {
-        match self.reserve(answer) {
+        match self.reserve(answer, None) {
             Ok(()) => Fit::Taken,
             Err(Refused::TooLarge) => Fit::TooLarge,
             Err(Refused::Busy) => {
-                self.wait = Some(answer);
+                let more = self.framing.of(answer).saturating_sub(self.held.as_ref().map_or(0, Reservation::bytes));
+                self.wait = Some(Wait { answer, since: Instant::now(), turn: self.link.wait(more) });
                 if reply <= KEEP_MAX {
                     Fit::Keep
                 } else {
@@ -93,12 +124,17 @@ impl Room {
         }
     }
 
-    fn reserve(&mut self, answer: usize) -> Result<(), Refused> {
+    /// The room set to an answer of `answer` bytes; `turn`: in the turn of a waiter.
+    fn reserve(&mut self, answer: usize, turn: Option<&Waiter>) -> Result<(), Refused> {
         let bytes = self.framing.of(answer);
-        match &mut self.held {
-            Some(r) => r.resize(bytes),
-            None => {
-                self.held = Some(self.link.reserve(bytes)?);
+        match (&mut self.held, turn) {
+            (Some(r), Some(turn)) => r.resize_in_turn(bytes, turn),
+            (Some(r), None) => r.resize(bytes),
+            (None, turn) => {
+                self.held = Some(match turn {
+                    Some(turn) => self.link.reserve_in_turn(bytes, turn)?,
+                    None => self.link.reserve(bytes)?,
+                });
                 Ok(())
             }
         }
@@ -114,17 +150,23 @@ impl Room {
         self.wait.is_some()
     }
 
-    /// Whether the program may go on: false while an answer refused as busy has no room yet, which is asked for here,
-    /// once a call (a pass of the transport): nothing is run for it. One that has become too large for the budget's
-    /// limits goes on, and `fit` refuses it again.
-    pub fn ready(&mut self) -> bool {
-        let Some(answer) = self.wait else { return true };
-        match self.reserve(answer) {
-            Err(Refused::Busy) => false,
-            _ => {
-                self.wait = None;
-                true
+    /// Whether the program may go on: `Wait` while an answer refused as busy has no room yet, which is asked for here
+    /// in its turn among the waiters, once a call (a pass of the transport): nothing is run for it. One that has
+    /// waited longer than its patience gives up: its room for that answer is not asked for any more, the answer kept
+    /// for it is dropped, and the room of the answers before it stays with them. One that has become too large for
+    /// the budget's limits goes on, and `fit` refuses it again.
+    pub fn ready(&mut self) -> Ready {
+        let Some(wait) = self.wait.take() else { return Ready::Go };
+        match self.reserve(wait.answer, Some(&wait.turn)) {
+            Err(Refused::Busy) if wait.since.elapsed() >= self.patience => {
+                self.kept = None;
+                Ready::GiveUp
             }
+            Err(Refused::Busy) => {
+                self.wait = Some(wait);
+                Ready::Wait
+            }
+            _ => Ready::Go,
         }
     }
 
@@ -161,31 +203,55 @@ mod tests {
     fn an_answer_without_room_waits_and_goes_on_once_room_is_there() {
         let budget = Budget::new(Limits { total: 1000, link: 1000 });
         let (mine, other) = (budget.link(), budget.link());
-        let mut room = Room::new(mine.clone(), Framing::LINE);
+        let mut room = Room::new(mine.clone(), Framing::LINE, Duration::MAX);
         assert_eq!(room.fit(10, 10), Fit::Taken);
         assert_eq!(mine.used(), 11);
         let held = other.reserve(980).unwrap();
         assert_eq!(room.fit(30, 20), Fit::Keep, "20 more bytes do not fit beside the other link's 980");
         room.keep(b"twenty bytes answer!".to_vec());
-        assert!(room.waiting() && !room.ready(), "still no room");
+        assert!(room.waiting() && room.ready() == Ready::Wait, "still no room");
         assert_eq!(budget.used(), 991, "a refused growth changes nothing");
         drop(held);
-        assert!(room.ready() && !room.waiting());
+        assert!(room.ready() == Ready::Go && !room.waiting());
         assert_eq!(room.kept().as_deref(), Some(&b"twenty bytes answer!"[..]));
         assert_eq!(mine.used(), 31);
         let held = other.reserve(950).unwrap();
         assert_eq!(room.fit(30 + KEEP_MAX + 1, KEEP_MAX + 1), Fit::TooLarge, "more than a link may hold at all");
         assert_eq!(room.fit(130, 100), Fit::Keep);
         drop(held);
-        assert!(room.ready());
+        assert_eq!(room.ready(), Ready::Go);
         let big = Budget::new(Limits { total: 3 * KEEP_MAX, link: 3 * KEEP_MAX });
-        let mut long = Room::new(big.link(), Framing::LINE);
+        let mut long = Room::new(big.link(), Framing::LINE, Duration::MAX);
         let _held = big.link().reserve(2 * KEEP_MAX).unwrap();
         assert_eq!(long.fit(KEEP_MAX + 1, KEEP_MAX + 1), Fit::Again, "a long answer is made again, not kept");
         assert!(long.kept().is_none());
         let r = room.into_reservation().unwrap();
         assert_eq!((r.bytes(), mine.used()), (131, 131));
         drop(r);
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// Break it catches: a program that waits for room for ever, holding the room of its answers so far (two such
+    /// programs hold the budget and each wait for the other). Past its patience it gives up: the answer it waited
+    /// for is dropped and asked for no more, the room of the answers before it stays with them until they are
+    /// written; and it leaves the waiters, so it holds no younger one back.
+    #[test]
+    fn a_wait_past_its_patience_gives_up() {
+        let budget = Budget::new(Limits { total: 100, link: 100 });
+        let (mine, other) = (budget.link(), budget.link());
+        let mut room = Room::new(mine.clone(), Framing::LINE, Duration::ZERO);
+        assert_eq!(room.fit(40, 40), Fit::Taken);
+        let held = other.reserve(50).unwrap();
+        assert_eq!(room.fit(80, 40), Fit::Keep);
+        room.keep(vec![b'x'; 40]);
+        assert_eq!(room.ready(), Ready::GiveUp);
+        assert!(!room.waiting() && room.kept().is_none());
+        assert_eq!(room.ready(), Ready::Go, "nothing waits any more");
+        let turn = other.wait(9);
+        let young = other.reserve_in_turn(9, &turn).expect("41 and 50 of 100 held: the 9 fit, nobody older waits");
+        assert!(other.reserve(1).is_err(), "the room of the answers so far stays");
+        drop((held, young, turn));
+        assert_eq!(room.into_reservation().map(|r| r.bytes()), Some(41));
         assert_eq!(budget.used(), 0);
     }
 }

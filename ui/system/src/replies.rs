@@ -27,17 +27,23 @@
 //!   error (HTTP 409, SCPI the error the interpreter gives a reply over `RESP_MAX`).
 //! - `Refused::Busy`: it does not fit now, beside what this link or the others hold. A transport that can wait keeps the
 //!   request and asks again on a later pass (delay: SCPI, VXI-11, HiSLIP); one that cannot answers busy (HTTP 503
-//!   "busy, try again").
+//!   "busy, try again"). One that waits says so (`Link::wait`) and asks again in its turn (`Link::reserve_in_turn`,
+//!   `Reservation::resize_in_turn`): the waiters are served oldest first, whatever order the transports ask in.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The most one link holds in replies at once: the longest answer of the interpreter (`net::RESP_MAX`, 64 MiB) with
-/// room for its framing.
-pub const LINK_MAX: usize = crate::net::RESP_MAX + (64 << 10);
+/// room for its framing: `FRAMING_MAX`, and 64 KiB beside it.
+pub const LINK_MAX: usize = crate::net::RESP_MAX + FRAMING_MAX + (64 << 10);
+/// The most a transport puts around the longest answer: HiSLIP's header of 16 bytes on every message of at least
+/// 4 KiB (the smallest message size it splits an answer into), 256 KiB for 64 MiB; a newline and a record mark are
+/// less.
+pub const FRAMING_MAX: usize = crate::net::RESP_MAX / (4 << 10) * 16;
 /// The most all links hold at once: two of the longest replies, and 16 MiB beside them for every other client's
 /// replies (pictures of 0.1 to 1.8 MB, pages, short answers), which therefore always fit while replies are reserved
-/// at their length. About 144 MiB, below the room docs/memory.md leaves under its warning.
+/// at their length. About 145 MiB, below the room docs/memory.md leaves under its warning.
 pub const TOTAL_MAX: usize = 2 * LINK_MAX + (16 << 20);
 
 /// The limits of a `Budget`: in all, and per link.
@@ -68,6 +74,15 @@ pub struct Budget {
     limits: Limits,
     /// the bytes reserved by every link; the count of each link changes only while this is locked
     used: Mutex<usize>,
+    /// the replies that wait for room (`Link::wait`); locked only after `used`, or alone
+    waiters: Mutex<Waiters>,
+}
+
+/// The replies that wait for room, oldest first: by ticket, the bytes more each one asks for.
+#[derive(Debug, Default)]
+struct Waiters {
+    next: u64,
+    need: BTreeMap<u64, usize>,
 }
 
 /// The process's account, which every remote transport uses.
@@ -78,7 +93,7 @@ pub fn shared() -> &'static Arc<Budget> {
 
 impl Budget {
     pub fn new(limits: Limits) -> Arc<Budget> {
-        Arc::new(Budget { limits, used: Mutex::new(0) })
+        Arc::new(Budget { limits, used: Mutex::new(0), waiters: Mutex::default() })
     }
 
     pub fn limits(&self) -> Limits {
@@ -99,8 +114,13 @@ impl Budget {
         self.used.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `more` bytes more for the link counted in `link`, when both limits keep them.
-    fn take(&self, link: &AtomicUsize, more: usize) -> Result<(), Refused> {
+    fn waiters(&self) -> std::sync::MutexGuard<'_, Waiters> {
+        self.waiters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `more` bytes more for the link counted in `link`, when both limits keep them; for a waiter (`turn`), also only
+    /// when the oldest waiter before it still finds the bytes it asks for beside them.
+    fn take(&self, link: &AtomicUsize, more: usize, turn: Option<&Waiter>) -> Result<(), Refused> {
         if more > self.limits.link.min(self.limits.total) {
             return Err(Refused::TooLarge);
         }
@@ -108,6 +128,12 @@ impl Budget {
         let mine = link.load(Relaxed);
         if mine.saturating_add(more) > self.limits.link || used.saturating_add(more) > self.limits.total {
             return Err(Refused::Busy);
+        }
+        if let Some(turn) = turn {
+            let older = self.waiters().need.first_key_value().filter(|(t, _)| **t < turn.ticket).map(|(_, n)| *n);
+            if older.is_some_and(|need| used.saturating_add(more).saturating_add(need) > self.limits.total) {
+                return Err(Refused::Busy);
+            }
         }
         *used += more;
         link.store(mine + more, Relaxed);
@@ -133,8 +159,27 @@ pub struct Link {
 impl Link {
     /// Room for a reply of `bytes`, before it is built; held until the `Reservation` is dropped.
     pub fn reserve(&self, bytes: usize) -> Result<Reservation, Refused> {
-        self.budget.take(&self.used, bytes)?;
+        self.reserve_with(bytes, None)
+    }
+
+    /// `reserve` for a reply that waits (`wait`): it gets the room only in its turn, once every older waiter's fits.
+    pub fn reserve_in_turn(&self, bytes: usize, turn: &Waiter) -> Result<Reservation, Refused> {
+        self.reserve_with(bytes, Some(turn))
+    }
+
+    fn reserve_with(&self, bytes: usize, turn: Option<&Waiter>) -> Result<Reservation, Refused> {
+        self.budget.take(&self.used, bytes, turn)?;
         Ok(Reservation { budget: self.budget.clone(), link: self.used.clone(), bytes })
+    }
+
+    /// A reply of this link that waits for `bytes` more room (it was refused as `Refused::Busy`) joins the waiters of
+    /// the budget, after every one already there; it leaves them when the `Waiter` is dropped.
+    pub fn wait(&self, bytes: usize) -> Waiter {
+        let mut w = self.budget.waiters();
+        let ticket = w.next;
+        w.next += 1;
+        w.need.insert(ticket, bytes);
+        Waiter { budget: self.budget.clone(), ticket }
     }
 
     /// What this link holds now.
@@ -161,12 +206,21 @@ impl Reservation {
     /// The room set to `bytes`, once the reply is built: less gives the rest back at once; more is asked for as
     /// `Link::reserve` asks, and on a refusal the room stays as it was.
     pub fn resize(&mut self, bytes: usize) -> Result<(), Refused> {
+        self.resize_with(bytes, None)
+    }
+
+    /// `resize` for a reply that waits (`Link::wait`): more room only in its turn, as `Link::reserve_in_turn`.
+    pub fn resize_in_turn(&mut self, bytes: usize, turn: &Waiter) -> Result<(), Refused> {
+        self.resize_with(bytes, Some(turn))
+    }
+
+    fn resize_with(&mut self, bytes: usize, turn: Option<&Waiter>) -> Result<(), Refused> {
         if bytes > self.bytes {
             let more = bytes - self.bytes;
             if bytes > self.budget.limits.link.min(self.budget.limits.total) {
                 return Err(Refused::TooLarge);
             }
-            self.budget.take(&self.link, more)?;
+            self.budget.take(&self.link, more, turn)?;
         } else {
             self.budget.give(&self.link, self.bytes - bytes);
         }
@@ -195,6 +249,21 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.budget.give(&self.link, self.bytes);
+    }
+}
+
+/// A reply that waits for room, in the order it came (`Link::wait`): while it waits, a younger waiter gets room only
+/// when this one's still fits beside it. A reply that is not waiting is not held back by it. Dropping it leaves the
+/// waiters.
+#[derive(Debug)]
+pub struct Waiter {
+    budget: Arc<Budget>,
+    ticket: u64,
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.budget.waiters().need.remove(&self.ticket);
     }
 }
 
@@ -268,6 +337,31 @@ mod tests {
         assert_eq!((part.bytes(), a.used(), budget.used()), (350, 350, 350));
         drop((whole, part));
         assert_eq!((a.used(), budget.used()), (0, 0));
+    }
+
+    /// Break it catches: waiters served in the order the transports ask (a client's index), so a large reply that waits
+    /// is overtaken again and again. A younger waiter gets room only when the oldest one's still fits; one that does
+    /// not wait is not held back; a waiter that is dropped holds nobody back any more.
+    #[test]
+    fn waiters_are_served_oldest_first() {
+        let budget = Budget::new(Limits { total: 1000, link: 1000 });
+        let (old, young, other) = (budget.link(), budget.link(), budget.link());
+        let full = other.reserve(900).unwrap();
+        let (first, second) = (old.wait(300), young.wait(50));
+        drop(full);
+        assert_eq!(young.reserve_in_turn(800, &second).err(), Some(Refused::Busy), "the older one's 300 would not fit");
+        let mut part = young.reserve_in_turn(700, &second).unwrap();
+        assert_eq!(part.resize_in_turn(701, &second), Err(Refused::Busy));
+        assert!(other.reserve(250).is_ok(), "a reply that does not wait is not held back");
+        let mine = old.reserve_in_turn(300, &first).unwrap();
+        drop(first);
+        part.resize_in_turn(700, &second).unwrap();
+        assert!(young.reserve_in_turn(0, &second).is_ok());
+        drop((mine, part, second));
+        let (a, b) = (old.wait(900), young.wait(10));
+        drop(a);
+        assert!(young.reserve_in_turn(1000, &b).is_ok(), "the waiter that left holds nobody back");
+        assert_eq!(budget.used(), 0);
     }
 
     /// Reservations from many threads at once never take the account over its limit, and all of it comes back.

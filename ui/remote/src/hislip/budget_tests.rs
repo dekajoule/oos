@@ -141,7 +141,7 @@ fn a_slow_session_holds_its_answer_while_another_is_answered_and_a_third_waits()
 /// sees, so two channels cannot each hold the limit of a client.
 #[test]
 fn both_channels_of_a_session_share_its_account() {
-    let (mut server, _budget, addr) = server(Limits::default());
+    let (mut server, budget, addr) = server(Limits::default());
     let (mut sync, id) = session(&mut server, addr);
     let mut asynchronous = TcpStream::connect(addr).unwrap();
     asynchronous.write_all(&encode(ASYNC_INITIALIZE, 0, id as u32, b"")).unwrap();
@@ -156,6 +156,63 @@ fn both_channels_of_a_session_share_its_account() {
     drop(sync);
     until(&mut server, "the session did not end", |s| s.conns.is_empty().then_some(()));
     assert_eq!(async_link.used(), 0, "the room goes with the session");
+    assert_eq!(budget.used(), 0, "nothing stays on an account of either channel");
+}
+
+/// Break it catches: a message that needs room in the budget before it is taken (the control message back), so a
+/// budget filled to within a few bytes by a session's answer keeps AsyncDeviceClear and DeviceClearComplete, the
+/// client's way out, from ever running. With 32 bytes left beside the answer the client does not read, AsyncDeviceClear
+/// is acknowledged at once; the answer goes out whole once read, DeviceClearComplete after it is acknowledged, and the
+/// room comes back.
+#[test]
+fn clearing_a_session_needs_no_room() {
+    let answer = framing(MAX_PAYLOAD).of(BIG);
+    let (mut server, budget, addr) = server(Limits { total: answer + 32, link: answer + 32 });
+    let (mut sync, id) = session(&mut server, addr);
+    let mut asynchronous = TcpStream::connect(addr).unwrap();
+    asynchronous.write_all(&encode(ASYNC_INITIALIZE, 0, id as u32, b"")).unwrap();
+    let mut buf = Vec::new();
+    let m = until(&mut server, "no AsyncInitializeResponse", |_| try_message(&mut asynchronous, &mut buf));
+    assert_eq!(m.typ, ASYNC_INITIALIZE_RESPONSE);
+    sync.write_all(&encode(DATA_END, 0, 1, b":BIG?\n")).unwrap();
+    until(&mut server, "the long answer was not held", |_| (budget.used() == answer).then_some(()));
+    asynchronous.write_all(&encode(ASYNC_DEVICE_CLEAR, 0, 0, b"")).unwrap();
+    let m = until(&mut server, "AsyncDeviceClear was not acknowledged", |_| try_message(&mut asynchronous, &mut buf));
+    assert_eq!(m.typ, ASYNC_DEVICE_CLEAR_ACKNOWLEDGE);
+    let reader = read_answer(sync.try_clone().unwrap());
+    until(&mut server, "the answer did not drain", |_| reader.is_finished().then_some(()));
+    assert_eq!(reader.join().unwrap().len(), BIG + 1);
+    // sent once the answer is read, so the reader does not take the acknowledgement with its last bytes
+    sync.write_all(&encode(DEVICE_CLEAR_COMPLETE, 0, 0, b"")).unwrap();
+    let m = until(&mut server, "DeviceClearComplete was not acknowledged", |_| try_message(&mut sync, &mut buf));
+    assert_eq!(m.typ, DEVICE_CLEAR_ACKNOWLEDGE);
+    until(&mut server, "the room was not given back", |_| (budget.used() == 0).then_some(()));
+}
+
+/// Break it catches: a program that waits for the room of its answer kept after its client closed, holding the room
+/// of its answers so far for good. The session's program waits beside a blocker; the client closes, and the session
+/// goes with its program at once.
+#[test]
+fn a_program_waiting_for_room_goes_when_its_client_closes() {
+    let (mut server, budget, addr) = server(Limits { total: BIG, link: BIG });
+    let blocker = budget.link().reserve(BIG).unwrap();
+    let (mut sync, _) = session(&mut server, addr);
+    sync.write_all(&encode(DATA_END, 0, 1, b"*IDN?\n")).unwrap();
+    until(&mut server, "the program does not wait", |s| {
+        s.conns.iter_mut().any(|c| c.peer.program.as_mut().is_some_and(|p| p.waits_for_room())).then_some(())
+    });
+    drop(sync);
+    until(&mut server, "the session was kept", |s| s.conns.is_empty().then_some(()));
+    assert_eq!(budget.used(), blocker.bytes());
+}
+
+/// Break it catches: a client whose messages are small getting -363 for an answer the interpreter gives: at messages
+/// of 4 KiB the headers of the longest answer are 256 KiB, which the room a client may hold has to take as well.
+#[test]
+fn the_longest_answer_fits_at_the_smallest_message_size() {
+    let framed = framing(MIN_PAYLOAD).of(oos_system::net::RESP_MAX);
+    assert!(framed <= oos_system::replies::LINK_MAX, "{framed} bytes");
+    assert!(framed > oos_system::net::RESP_MAX + (64 << 10), "more than the 64 KiB beside it");
 }
 
 /// Break it catches: a seventh connection from one client taken (it leaves the others one place), or one over the

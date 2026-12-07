@@ -42,7 +42,7 @@ the methods of its entries.
   [ADR 0107](adr/code/0107-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md)) from before it is
   made, when its size is known, until it is sent or its client is given up. Each connection is a link of its own. An
   answer that does not fit beside the others now is 503 `busy, try again`; one larger than a link may hold at all
-  (64 MiB and 64 KiB) is 409 `reply too large for the web remote: use Storage on the scope`.
+  (64 MiB and 320 KiB) is 409 `reply too large for the web remote: use Storage on the scope`.
 - A refusal before the request is read (403, 413, 431, 503) is written at once and not kept; the connection then
   waits up to 2 s for the client to close its side (16 such connections at most), reading away what it still sends,
   so the close does not reset the connection under the answer. Each refusal is logged (`oos-ui: web remote: 431 to
@@ -58,7 +58,7 @@ Limits (constants at the top of `ui/remote/src/http.rs`):
 | any other body | 1 MiB | 413 |
 | a body above 1 MiB | one at a time (a waveform being parsed counts) | 503 as soon as the head is in |
 | requests being read | 8, of them 6 from one client (an IPv4 address, or an IPv6 /64; the IPv4 and IPv6 address of one computer count as two) | 503 at accept |
-| answers held for clients | the reply budget: 64 MiB and 64 KiB per connection, about 144 MiB for every remote transport together | 503 when it does not fit now, 409 when it never fits |
+| answers held for clients | the reply budget: 64 MiB and 320 KiB per connection, about 145 MiB for every remote transport together | 503 when it does not fit now, 409 when it never fits |
 | time | 10 s without data, 120 s for the whole request | connection closed, no answer |
 
 ### Memory and service bounds
@@ -84,7 +84,7 @@ The rows follow the path an answer takes, not its size: every `Body::Later` answ
 
 So in all, apart from the parsed traces and the staged update: 8 requests of up to 1 MiB + 16 KiB each, plus one
 large body of up to 128 MiB + 16 KiB of head, either being read or being parsed; about 137 MiB for the requests. The answers are
-in the reply budget (at most about 144 MiB, shared with SCPI, VXI-11 and HiSLIP as they take it on).
+in the reply budget (at most about 145 MiB, shared with SCPI, VXI-11 and HiSLIP as they take it on).
 
 `tests::a_slow_upload_holds_its_own_room_and_lets_another_client_through` (`ui/remote/src/http/tests.rs`) follows
 one slow upload on loopback, with the request deadlines set far out so the time the computer takes does not decide
@@ -100,7 +100,7 @@ Gaps, each reproducible from the code:
 - **Some large bodies are made before admission.** `/wave.csv` (up to 2 000 000 points), `/la.csv` and `/wave.bin`
   are made in the frame loop (`Body::Now`) before the server knows whether a sender thread is free or the reply
   budget has room. A 503 or 409 then throws away that work. `/wave.bin` is answered up to the per-link limit of the
-  reply budget (64 MiB and 64 KiB with its head), 409 above it.
+  reply budget (64 MiB and 320 KiB with its head), 409 above it.
 - **`POST /update` works in the frame loop.** Checking a 70 MiB package and writing it to tmpfs stops the screen and
   the keys for as long as that takes.
 - **What outlives the client.** A waveform parse and the sender threads run on after the client went away and after

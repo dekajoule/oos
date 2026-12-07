@@ -27,8 +27,8 @@ has a limit per link (one client: an HTTP connection, an SCPI connection, a VXI-
 all links together; a reply over the per-link limit is refused as too large, a reply that does not fit now is
 refused as busy or delayed.**
 
-- The limits: `LINK_MAX`, the longest interpreter answer with its framing (64 MiB and 64 KiB), and `TOTAL_MAX`, two of
-  those and 16 MiB beside them (about 144 MiB).
+- The limits: `LINK_MAX`, the longest interpreter answer with its framing (64 MiB and 320 KiB: 256 KiB for HiSLIP's
+  headers on messages of 4 KiB, 64 KiB beside), and `TOTAL_MAX`, two of those and 16 MiB beside them (about 145 MiB).
 - The API: `shared().link()` per client; `Link::reserve(bytes)`, `Reservation::resize`; dropping the `Reservation`
   gives the room back. An answer the frame loop makes at once (SCPI, VXI-11, HiSLIP, the web server's pages and
   exports) reserves its exact length, with its framing, once it exists and before it is queued, never `RESP_MAX` as a

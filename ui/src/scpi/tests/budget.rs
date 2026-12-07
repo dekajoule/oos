@@ -7,6 +7,7 @@
 //! of one client.
 
 use super::*;
+use oos_remote::Program as _;
 use oos_system::replies::{Budget, Limits};
 use std::io::Read;
 
@@ -16,7 +17,7 @@ const HANG: Duration = Duration::from_secs(300);
 /// `text` as a transport takes it: its answer holds its room on `link`, with a newline.
 fn program(text: &str, link: &oos_system::replies::Link) -> Program {
     let mut p = Program::new(text);
-    p.room = Some(oos_remote::Room::new(link.clone(), oos_remote::Framing::LINE));
+    p.room = Some(oos_remote::Room::new(link.clone(), oos_remote::Framing::LINE, Duration::MAX));
     p
 }
 
@@ -153,6 +154,74 @@ fn a_slow_client_holds_its_reply_while_another_client_makes_progress() {
     assert_eq!((answers(&slow), answers(&third)), (320, 320), "both replies whole");
     assert!(third.ends_with(b"\n") && third.windows(4).any(|w| w == b"OOS,"));
     until(&mut s, &mut ui, &cv, "the room was not given back", |_| budget.used() == 0);
+}
+
+/// How many programs wait for the room of their answer.
+fn waiting(s: &mut Scpi) -> usize {
+    s.clients.iter_mut().filter_map(|c| c.program.as_mut()).map(|p| usize::from(p.waits_for_room())).sum()
+}
+
+/// Two clients A and B (connected in that order) with `program`, whose answer is `size` bytes, in a budget of 1.2
+/// `size`, as they come to wait for each other: a blocker holds 0.6 `size`, B waits holding nearly all the rest, A
+/// waits holding nothing. B's program waits for room as long as `s.send_limits.stall` says, A's at most `patience`.
+/// The blocker is handed back.
+fn wait_for_each_other(
+    s: &mut Scpi,
+    ui: &mut Ui,
+    cv: &Canvas,
+    program: &str,
+    size: usize,
+    patience: Duration,
+) -> (TcpStream, TcpStream, oos_system::replies::Reservation) {
+    let port = s.port().unwrap();
+    let mut a = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    until(s, ui, cv, "A was not taken", |s| s.clients.len() == 1);
+    let mut b = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    until(s, ui, cv, "B was not taken", |s| s.clients.len() == 2);
+    let blocker = s.budget.link().reserve(size * 3 / 5).unwrap();
+    b.write_all(program.as_bytes()).unwrap();
+    until(s, ui, cv, "B does not wait", |s| waiting(s) == 1);
+    assert!(s.clients[1].link.used() > size / 2, "B holds the room of its answers so far");
+    // the clients take their replies as slowly as they like (their outboxes are made); only A's wait for room is short
+    let stall = std::mem::replace(&mut s.send_limits.stall, patience);
+    a.write_all(program.as_bytes()).unwrap();
+    // seen in the pass A starts to wait: its patience runs out at a later pass at the earliest
+    until(s, ui, cv, "A does not wait", |s| waiting(s) == 2);
+    s.send_limits.stall = stall;
+    assert_eq!(s.clients[0].link.used(), 0);
+    (a, b, blocker)
+}
+
+/// Break it catches: a program that waits for room for ever, holding the room of its answers so far, also after its
+/// client closed (two such programs held the budget, each waiting for the other, and every `*IDN?` after them waited
+/// as well). Two programs of 320 waveforms come to wait for each other in a budget of 1.2 of one: closed, both clients
+/// are dropped at once and their room comes back. Sent again, A's with a short patience, they take the budget between
+/// them once the blocker is gone and wait for each other: past its patience A gives up with -363 and the answers it
+/// has (an empty line when it has none), then B's answer comes whole, and all the room comes back.
+#[test]
+fn programs_waiting_for_each_others_room_give_up_and_a_closed_client_gives_it_back() {
+    let (mut s, mut ui, cv) = super::reference_session();
+    s.send_limits = crate::net::Limits { stall: Duration::from_secs(3600), total: Duration::from_secs(3600) };
+    line(&mut s, &mut ui, &cv, ":WAV:SOUR R1;:WAV:FORM ASC");
+    let big = format!("{}*IDN?\n", ":WAV:DATA?;".repeat(320));
+    let size = s.exec_line(&mut ui, &cv, &big).len() + 1;
+    s.budget = Budget::new(Limits { total: size + size / 5, link: size + (64 << 10) });
+    let budget = s.budget.clone();
+    let (a, b, blocker) = wait_for_each_other(&mut s, &mut ui, &cv, &big, size, Duration::from_secs(3600));
+    drop((a, b));
+    until(&mut s, &mut ui, &cv, "the closed clients were kept", |s| s.clients.is_empty());
+    assert_eq!(budget.used(), blocker.bytes(), "their room came back");
+    drop(blocker);
+    let (a, b, blocker) = wait_for_each_other(&mut s, &mut ui, &cv, &big, size, Duration::from_millis(100));
+    drop(blocker);
+    let (a, b) = (read_line(a), read_line(b));
+    until(&mut s, &mut ui, &cv, "the programs still wait for each other", |_| a.is_finished() && b.is_finished());
+    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+    assert!(a.len() < size && a.ends_with(b"\n"), "A gave up: {} of {size} bytes", a.len());
+    assert_eq!(b.len(), size, "B's answer whole");
+    assert!(line(&mut s, &mut ui, &cv, ":SYST:ERR?").starts_with("-363,\"Output buffer overrun"));
+    until(&mut s, &mut ui, &cv, "the room was not given back", |_| budget.used() == 0);
+    assert_eq!(waiting(&mut s), 0);
 }
 
 /// Break it catches: a seventh connection from one client taken, which leaves the others one place. Six are taken,
