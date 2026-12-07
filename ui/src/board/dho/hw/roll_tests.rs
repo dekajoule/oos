@@ -21,7 +21,7 @@ fn fixture(mode: Slow, la: bool) -> (Loop<SimPort>, Rc<RefCell<Unit>>) {
     m.ch.iter_mut().for_each(|c| c.on = true);
     m.la.on = la;
     let s = super::settings(&m, false);
-    let p = oos_hal::dho::hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
+    let p = oos_hal::dho::seq::record_geometry(&s).unwrap();
     let scene = Scene {
         volts: Box::new(|c, _| 0.1 * (c + 1) as f64),
         la: la.then(|| Box::new(|_| 0x1234u16) as Box<dyn Fn(f64) -> u16>),

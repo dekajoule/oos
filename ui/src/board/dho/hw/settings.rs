@@ -107,9 +107,11 @@ fn screen_record(s: &mut Settings) {
     }
 }
 
-/// The centred record of `s` as `seq::State::configure` makes it, before LA and hardware average.
+/// The centred record of `s` as `seq::State::configure` makes it, before LA and hardware average. It cannot fail:
+/// without `Settings::sample_rate` it is `hz::prep`'s record, and `screen_record` sets a rate only for a record
+/// `hz::at_rate` accepted. A fallback here would hide a record `configure` refuses.
 fn record(s: &Settings) -> hz::Params {
-    seq::record_geometry(s).unwrap_or_else(|_| hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0))
+    seq::record_geometry(s).expect("screen_record sets a sample rate only for a record hz::at_rate accepts")
 }
 
 /// The hardware settings for the UI model.
