@@ -5,6 +5,7 @@
 
 use super::liverun::SimPort;
 use super::*;
+use crate::board::policy::capture::{Stop, Takeover};
 use crate::board::{DvmWant, Frame, Shared};
 use crate::model::Model;
 use oos_hal::dho::sim::{unit, Scene, View};
@@ -523,4 +524,134 @@ fn start_after_a_clean_stop_passes_at_once_and_a_wait_is_logged_once_a_stop() {
     assert_eq!(stop.gate(Err(1)), line("1 read-out buffer"));
     stop.held();
     assert_eq!(stop.gate(Err(1)), line("1 read-out buffer"));
+}
+
+/// A STOP held from the next pass on, with a final-frame request and a batch armed: the STOP's stop pulse is the hold's.
+fn stop_with_a_batch_armed(l: &mut Loop<FaultPort>) {
+    let want = lock(&l.out).want.clone().unwrap();
+    l.armed.track(want, 0);
+    let mut g = lock(&l.out);
+    (g.hold, g.final_req) = (true, 1);
+}
+
+// Break it catches: a STOP whose STOPPED never comes acknowledged or shown as an observed one, reported only after the
+// retries ran out, or turned into an observed one by the reconfiguration that ends them
+#[test]
+fn a_stop_whose_stopped_never_comes_is_unconfirmed_not_observed() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    stop_with_a_batch_armed(&mut l);
+    l.bar.hide_stopped = true;
+    l.pass();
+    assert_eq!(l.stop.stop_seen(), Stop::Unconfirmed);
+    assert_eq!(lock(&l.out).final_ack, 0, "not acknowledged");
+    assert!(lock(&l.out).status.starts_with("STOP not confirmed"), "reported at the first failure");
+    for _ in 0..3 {
+        l.pass();
+        assert_eq!(l.stop.stop_seen(), Stop::Unconfirmed);
+    }
+    assert_eq!(l.bar.stops, 3, "retried, then reconfigured");
+    assert_eq!(lock(&l.out).final_ack, 1, "acknowledged after the reconfiguration");
+    assert_eq!(l.stop.stop_seen(), Stop::Unconfirmed, "STOPPED was never seen");
+    lock(&l.out).hold = false;
+    l.pass();
+    assert_eq!(l.stop.stop_seen(), Stop::Running, "RUN ends the STOP's state");
+}
+
+// Break it catches: an observed STOP reported as unconfirmed, a STOP with nothing armed claimed as observed, or a
+// retry that saw STOPPED leaving the STOP unconfirmed
+#[test]
+fn an_observed_stop_is_told_apart_from_an_unconfirmed_and_an_unarmed_one() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    stop_with_a_batch_armed(&mut l);
+    l.pass();
+    assert_eq!(l.stop.stop_seen(), Stop::Observed);
+    assert_eq!(lock(&l.out).final_ack, 1);
+    assert!(!lock(&l.out).status.contains("STOP"), "an observed STOP is no notice");
+    l.pass();
+    assert_eq!(l.stop.stop_seen(), Stop::Observed, "a held pass with nothing to stop keeps it");
+
+    let mut l = fixture();
+    {
+        let mut g = lock(&l.out);
+        (g.hold, g.final_req) = (true, 1);
+    }
+    l.pass();
+    assert_eq!(l.stop.stop_seen(), Stop::Unarmed, "no stop pulse, no STOPPED poll");
+    assert_eq!(lock(&l.out).final_ack, 1);
+
+    let mut l = fixture();
+    stop_with_a_batch_armed(&mut l);
+    l.bar.hide_stopped = true;
+    l.pass();
+    assert_eq!(l.stop.stop_seen(), Stop::Unconfirmed);
+    l.bar.hide_stopped = false;
+    l.pass();
+    assert_eq!(l.stop.stop_seen(), Stop::Observed, "STOPPED seen on the retry");
+    assert_eq!(lock(&l.out).final_ack, 1);
+}
+
+// Break it catches: the core trim writing ADC offsets while a completed SINGLE's record is the one shown and read
+// again, before the screen took it
+#[test]
+fn the_core_trim_waits_while_a_completed_single_is_shown() {
+    let _workers = crate::drawpipe::keep_out();
+    super::trim::force_core_offset(Some(true));
+    let mut l = fixture();
+    lock(&l.out).want.as_mut().unwrap().single = true;
+    l.pass();
+    assert_eq!(l.batch.single_done, Some(0));
+    assert!(l.trim.pending(), "the trim waits for its configuration to stand");
+    // past the trim's wait, within the takeover's bound
+    oos_hal::dho::boot::Clock::sleep_us(&mut l.clock, 2_500_000);
+    l.pass();
+    assert!(l.trim.pending(), "deferred after the SINGLE completed");
+    lock(&l.out).stamp = 1;
+    l.pass();
+    assert!(!l.trim.pending(), "the next SINGLE takes it");
+    super::trim::force_core_offset(None);
+}
+
+// Break it catches: a takeover on a pass that only reads a view again leaving the deadline running, so a hold released
+// under the same press reports a missed takeover; or a missed takeover forgotten at the late hold
+#[test]
+fn the_takeover_of_a_completed_single_ends_its_deadline_on_every_held_pass() {
+    let _workers = crate::drawpipe::keep_out();
+    let mut l = fixture();
+    lock(&l.out).want.as_mut().unwrap().single = true;
+    l.pass();
+    assert_eq!(l.stop.takeover(), Takeover::Waiting);
+    assert!(l.armed.retained.is_some(), "the record stays in the ring");
+    {
+        let mut g = lock(&l.out);
+        (g.hold, g.stop_view) = (true, Some((1e-6, 0.0)));
+    }
+    l.pass();
+    assert_eq!(l.stop.takeover(), Takeover::Taken);
+    {
+        let mut g = lock(&l.out);
+        (g.hold, g.stop_view) = (false, None);
+    }
+    oos_hal::dho::boot::Clock::sleep_us(&mut l.clock, 3_000_000);
+    l.pass();
+    assert!(!lock(&l.out).status.contains("takeover"), "taken: no missed takeover");
+    assert_eq!(l.stop.takeover(), Takeover::Taken);
+
+    let mut l = fixture();
+    lock(&l.out).want.as_mut().unwrap().single = true;
+    l.pass();
+    oos_hal::dho::boot::Clock::sleep_us(&mut l.clock, 3_000_000);
+    l.pass();
+    assert_eq!(l.stop.takeover(), Takeover::Missed);
+    lock(&l.out).hold = true;
+    l.pass();
+    assert_eq!(l.stop.takeover(), Takeover::Missed, "a late hold keeps the diagnosis");
+    {
+        let mut g = lock(&l.out);
+        (g.hold, g.stamp) = (false, 1);
+    }
+    l.pass();
+    assert_eq!(l.batch.single_done, Some(1));
+    assert_eq!(l.stop.takeover(), Takeover::Waiting, "the next SINGLE starts over");
 }

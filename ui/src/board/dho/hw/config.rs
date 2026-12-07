@@ -103,6 +103,8 @@ impl<P: port::Port> Loop<P> {
         }
         disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
         if !self.armed.unconfirmed {
+            // STOPPED seen on a retry: a STOP that was not confirmed is observed now
+            self.stop.retried(&self.out);
             return true;
         }
         if self.armed.needs_configure() {

@@ -488,6 +488,17 @@ pending. While held, recovery reapplies the last applied settings, leaving edits
 disarm or a successful recovery configuration clears the failure. These software policies are host-tested and not
 yet verified on hardware.
 
+The screen's STOP and the hardware's are kept apart (`board::policy::capture::Stop`). A STOP held by the screen is
+`observed` when a stop pulse went out (the STOP's own, or the one of a trigger wait the STOP cut) and STOPPED was
+seen, on the first poll or a retry; `unarmed` when nothing was armed, so no pulse went out and STOPPED was not polled;
+`unconfirmed` when a pulse went out and STOPPED was not seen within the poll's bound. An unconfirmed STOP is logged
+at its first failed poll (`STOP not confirmed: ...`), not only after the retries; a retry that sees STOPPED logs
+`STOP observed after a retry`. A recovery that reconfigures ends the retries and acknowledges the STOP, which stays
+`unconfirmed`, as STOPPED was never seen. The state ends at the next RUN or SINGLE the thread takes.
+`:TRIGger:STATus?` answers `STOP` in all three, as the stock firmware does for the screen's run state;
+`:SYSTem:STATe?` tells them apart (`acq stop running|observed|unarmed|unconfirmed`, [scpi.md](../scpi.md)). Host
+policy, not yet verified on hardware.
+
 While held, ordinary acquisition edits wait for RUN. DVM and level requests use the applied configuration before
 any stopped-view reread. With no applied configuration after calibration, the held loop configures once. Automatic
 ADC trim waits for RUN. These are software policies, covered by virtual-time tests.
@@ -500,7 +511,11 @@ that count over. Clear invalidates in-flight work immediately, including a final
 `Ui::stop.raw` retains the accepted capture independently of stopped-view windows. RAW export and full-record
 measurements use it, and RUN restores it until a new eligible record arrives. A completed SINGLE gets a three-second
 diagnostic deadline for UI takeover without a deadline for an absent trigger. Its queued record stays available and
-it stays unarmed after the diagnostic. These policies are host-tested, not yet verified on hardware.
+it stays unarmed after the diagnostic. Every pass the screen holds ends the deadline, also one that only reads a view
+again, so a hold released under the same press reports nothing. `:SYSTem:STATe?` shows the takeover as
+`single takeover none|waiting|taken|missed`; a late hold keeps `missed`, and the next RUN or SINGLE that arms ends it.
+The automatic ADC core trim writes offsets, so it waits while a completed SINGLE's record is the one shown, as it does
+in STOP, until the next RUN or SINGLE. These policies are host-tested, not yet verified on hardware.
 
 ## Memory depth beyond 50 M on the unit
 
