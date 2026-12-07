@@ -279,6 +279,11 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
   and no `Content-Type`.
 - Limits: 1 MiB.
 - net.allow: yes, as soon as the head is in, for every method.
+- Mode (System > Network > Remote services > MCP, `remote.mcp`, [network.md](network.md) 4), read at each message:
+  **Full** (the default) as above. **Read only**: the description of `scpi` in `tools/list` says so, and `tools/call`
+  of `scpi` with a message that holds a command whose header does not end in `?`, a line break, or no command at all
+  answers `isError: true` with a text that says MCP is read only, and runs nothing of it; `screenshot` is answered.
+  **Off**: every message with an `id` gets the JSON-RPC error -32001.
 
 ### MCP tool `scpi`
 
