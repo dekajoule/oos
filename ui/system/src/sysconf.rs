@@ -13,6 +13,7 @@
 //! net.show_addr = off       # System > Network > Show address: the address in the LAN and WLAN boxes of the top bar
 //! remote.web = on           # System > Network > Remote services (also remote.scpi, remote.vxi11, remote.ssh,
 //!                           # remote.mdns; remote.telnet of an older version is read and dropped: no telnet, ADR 0054)
+//! remote.hislip = off       # System > Network > Remote services > HiSLIP on the scope (off by default, ADR 0102)
 //! usb.net = off            # System > Network > Remote services > USB network (docs/usb-device.md)
 //! ssh.password = on         # System > Network > Remote services > SSH settings > Password login
 //! net.name = dho924s-123456 # the scope's name on the network (host name, <name>.local); written at the first start
@@ -65,6 +66,8 @@ pub struct SysConf {
     pub remote_web: bool,
     pub remote_scpi: bool,
     pub remote_vxi11: bool,
+    /// HiSLIP (4880) on the scope: off by default, not yet verified on hardware (ADR 0102); a computer always serves it
+    pub remote_hislip: bool,
     pub remote_ssh: bool,
     /// SSH login with the generated password as well as with a trusted key (`/bin/oos-ssh`)
     pub ssh_password: bool,
@@ -104,6 +107,7 @@ impl Default for SysConf {
             remote_web: true,
             remote_scpi: true,
             remote_vxi11: true,
+            remote_hislip: false,
             remote_ssh: false,
             ssh_password: true,
             usb_net: false,
@@ -218,6 +222,7 @@ impl SysConf {
                 "remote.web" => on_off(v).map(|b| c.remote_web = b).is_some(),
                 "remote.scpi" => on_off(v).map(|b| c.remote_scpi = b).is_some(),
                 "remote.vxi11" => on_off(v).map(|b| c.remote_vxi11 = b).is_some(),
+                "remote.hislip" => on_off(v).map(|b| c.remote_hislip = b).is_some(),
                 // the telnet shell of earlier versions (ADR 0054): taken with any value and dropped, so an older file
                 // loads without a refused line and the key is not written again
                 "remote.telnet" => true,
@@ -275,6 +280,7 @@ impl SysConf {
         s.push_str(&format!("remote.web = {}\n", word(self.remote_web)));
         s.push_str(&format!("remote.scpi = {}\n", word(self.remote_scpi)));
         s.push_str(&format!("remote.vxi11 = {}\n", word(self.remote_vxi11)));
+        s.push_str(&format!("remote.hislip = {}\n", word(self.remote_hislip)));
         s.push_str(&format!("remote.ssh = {}\n", word(self.remote_ssh)));
         s.push_str(&format!("ssh.password = {}\n", word(self.ssh_password)));
         s.push_str(&format!("remote.mdns = {}\n", word(self.remote_mdns)));
@@ -520,6 +526,8 @@ mod tests {
         assert!(!c.remote_ssh && c.ssh_password);
         // the rear USB port stays a plain port until it ran on a unit (ADR 0010)
         assert!(!c.usb_net);
+        // HiSLIP on the scope stays closed until it ran on a unit (ADR 0102)
+        assert!(!c.remote_hislip);
         assert_eq!(SysConf::parse("").0, c);
     }
 
@@ -534,6 +542,7 @@ mod tests {
             ..Default::default()
         };
         (c.remote_web, c.remote_ssh, c.ssh_password, c.remote_mdns, c.usb_net) = (false, true, false, false, true);
+        c.remote_hislip = true;
         c.net_name = "lab-scope-3".into();
         let (back, bad) = SysConf::parse(&c.text());
         assert!(bad.is_empty(), "{:?}", bad);
@@ -571,6 +580,22 @@ mod tests {
         for bad_name in ["lab scope", "-x", "a.b", "x_y", &"x".repeat(64)] {
             let (e, bad) = SysConf::parse(&format!("net.name = {}\n", bad_name));
             assert_eq!((e.net_name.as_str(), bad.len()), ("", 1), "{}", bad_name);
+        }
+    }
+
+    // Break it catches: HiSLIP on the scope without an explicit `on` (a file of an older version, a typo), or a
+    // switch that is not written back and so is lost at the next save
+    #[test]
+    fn hislip_needs_an_explicit_on_and_is_kept() {
+        for text in ["", "remote.hislip = off\n", "remote.hislip = maybe\n", "remote.vxi11 = on\n"] {
+            assert!(!SysConf::parse(text).0.remote_hislip, "{text:?}");
+        }
+        assert_eq!(SysConf::parse("remote.hislip = maybe\n").1, ["remote.hislip: \"maybe\" not taken"]);
+        for (v, on) in [("on", true), ("true", true), ("1", true), ("off", false), ("false", false), ("0", false)] {
+            let (c, bad) = SysConf::parse(&format!("remote.hislip = {v}\n"));
+            assert!(bad.is_empty() && c.remote_hislip == on, "{v}");
+            assert!(c.text().contains(&format!("\nremote.hislip = {}\n", word(on))));
+            assert_eq!(SysConf::parse(&c.text()).0, c);
         }
     }
 
