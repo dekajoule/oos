@@ -478,6 +478,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         });
         u.refs[3] = Some(RefWave { color: 1, vpd: 0.2, ..RefWave::test(square(80), 1e-9, 0.0) });

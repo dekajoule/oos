@@ -7,40 +7,57 @@
 
 use std::f64::consts::PI;
 
+pub(crate) const SAMPLE_BATCH: usize = 4096;
+type SineFit = (f64, f64, f64);
+
 /// Least-squares fit of `a sin(wt) + b cos(wt) + c` at frequency `f` over whole periods of `v` (sample period `dt`):
 /// returns (amplitude, phase in radians, offset). None if fewer than one period or no samples.
 pub fn sine_fit(v: &[f32], dt: f64, f: f64) -> Option<(f64, f64, f64)> {
+    sine_fit_checked(v, dt, f, &mut || Ok::<_, ()>(())).ok().flatten()
+}
+
+pub(crate) fn sine_fit_checked<E>(
+    v: &[f32],
+    dt: f64,
+    f: f64,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<SineFit>, E> {
     if f <= 0.0 || dt <= 0.0 || v.len() < 8 {
-        return None;
+        return Ok(None);
     }
     let per = 1.0 / (f * dt); // samples per period
     let periods = (v.len() as f64 / per).floor();
     if periods < 1.0 {
-        return None;
+        return Ok(None);
     }
     let n = (periods * per).floor() as usize;
     let w = 2.0 * std::f64::consts::PI * f * dt;
     // normal equations of [sin, cos, 1]
     let (mut ss, mut sc, mut s1, mut cc, mut c1, mut nn) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     let (mut ys, mut yc, mut y1) = (0.0, 0.0, 0.0);
-    for (k, &y) in v[..n].iter().enumerate() {
-        if !y.is_finite() {
-            continue;
+    for (batch, samples) in v[..n].chunks(SAMPLE_BATCH).enumerate() {
+        checkpoint()?;
+        let start = batch * SAMPLE_BATCH;
+        for (i, &y) in samples.iter().enumerate() {
+            let k = start + i;
+            if !y.is_finite() {
+                continue;
+            }
+            let (s, c) = (w * k as f64).sin_cos();
+            let y = y as f64;
+            ss += s * s;
+            sc += s * c;
+            s1 += s;
+            cc += c * c;
+            c1 += c;
+            nn += 1.0;
+            ys += y * s;
+            yc += y * c;
+            y1 += y;
         }
-        let (s, c) = (w * k as f64).sin_cos();
-        let y = y as f64;
-        ss += s * s;
-        sc += s * c;
-        s1 += s;
-        cc += c * c;
-        c1 += c;
-        nn += 1.0;
-        ys += y * s;
-        yc += y * c;
-        y1 += y;
     }
-    let [a, b, c] = solve3([[ss, sc, s1], [sc, cc, c1], [s1, c1, nn]], [ys, yc, y1])?;
-    Some(((a * a + b * b).sqrt(), b.atan2(a), c))
+    Ok(solve3([[ss, sc, s1], [sc, cc, c1], [s1, c1, nn]], [ys, yc, y1])
+        .map(|[a, b, c]| ((a * a + b * b).sqrt(), b.atan2(a), c)))
 }
 
 /// Solves the 3x3 system `m x = r` by Cramer's rule; None if it is singular.

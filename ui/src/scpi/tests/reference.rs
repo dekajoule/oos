@@ -143,6 +143,7 @@ fn load_and_import_csv_bin_and_wfm() {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         };
         crate::store::wave_bin(&rec, &m)

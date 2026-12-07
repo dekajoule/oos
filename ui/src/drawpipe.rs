@@ -1250,7 +1250,7 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
 
 /// Frames `r` of batch `b` (in `lease`) decoded into `f`, their screen records as `wave::hw_record` makes them folded
 /// into one run (`average::Run`) for the software Average of view `v`; None without frames. Where the record's points
-/// are the linear interpolation of the samples (fewer than two a point, more than half a point a sample), they are
+/// are the linear interpolation of the samples (in Average at any density down to half a point a sample), they are
 /// folded as they are worked out, with `wave::resample`'s expressions, without the record.
 fn average_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, f: &mut Frame) -> Option<average::Run> {
     let bytes = lease.get().bytes();
@@ -1268,7 +1268,9 @@ fn average_frame(run: &mut average::Run, f: &mut Frame, m: &Model) {
     let window = m.time_per_div() as f64 * HDIV as f64;
     let (t_first, dt) = (m.delay as f64 - window / 2.0, window / n as f64);
     {
-        let linear = !f.roll && !f.scan && !f.envelope && dt / f.dt < 2.0 && f.dt <= 2.0 * dt;
+        // Average point-samples a frame of samples at any density (`wave::resample`, `wave::avg_points`)
+        let dense = !crate::wave::avg_points(f, m) && dt / f.dt >= 2.0;
+        let linear = !f.roll && !f.scan && !f.envelope && !dense && f.dt <= 2.0 * dt;
         if linear && m.acq != AcqMode::HiRes {
             let found = crate::wave::trigger_point(f, m, n, window, t_first);
             let ti = found.unwrap_or(f.pre as f64);

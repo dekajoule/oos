@@ -61,8 +61,8 @@ use oos_remote::{announce, hislip, http, vxi11};
 // the model and the settings table (ADR 0064): their paths in this crate stay `crate::model` and the like
 use oos_model::{decode, logic, math, model, settings, words, zone};
 use oos_system::{
-    base64, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, shutdown, sntp, ssh,
-    sysconf, system, usbtmc,
+    base64, bootcard, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, shutdown,
+    sntp, ssh, sysconf, system, usbtmc,
 };
 
 use gfx::Canvas;
@@ -143,6 +143,9 @@ fn main() {
         Some(_) => args.iter().filter(|a| !matches!(a.as_str(), "--hw" | "--fpga-live" | "--afe")).cloned().collect(),
         None => args,
     };
+    // the boot card's lines of the kernel log, read once on a helper thread (System info, :SYSTem:CARD?); it moves
+    // itself to the A53 first, also when a failed read is tried again from the frame loop or the SCPI thread
+    bootcard::start();
     // on the unit the frame loop and the acquisition thread (started with the source) keep the two A72 for themselves
     #[cfg(target_os = "linux")]
     if args.iter().any(|a| a == "--hw") {

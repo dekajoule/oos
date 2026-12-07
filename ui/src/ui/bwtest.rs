@@ -3,7 +3,7 @@
 
 //! Bandwidth test page (Analysers > Bandwidth, docs/bandwidth-test.md): the front end's step response from a fast
 //! square wave (pulse generator) on one channel. The record is folded over the signal period (equivalent time, also
-//! above Nyquist with a frequency hint), then `oos_dsp::bandwidth::step_response` gives the 10-90 % rise time, the
+//! above Nyquist with a frequency hint), then `oos_dsp::bandwidth::measure` gives the 10-90 % rise time, the
 //! overshoot and |H(f)| with its -3 dB point. Left: the edge, right: the magnitude response. Updated twice a second.
 
 use super::menu_text::on_off;
@@ -99,10 +99,8 @@ impl Ui {
     /// The tone of `v`, the record folded over its period and the step response: (signal frequency, picture step,
     /// response). The fold is the one copy: `bins` points per period.
     pub(super) fn bw_response(&self, v: &[f32], dt: f64) -> Option<(f64, f64, bandwidth::StepResponse)> {
-        let fa = bandwidth::tone(v, dt)?;
-        let f = if self.m.bw_hint > 0.0 { bandwidth::unalias(fa, 1.0 / dt, self.m.bw_hint) } else { fa };
-        let (w, step) = bandwidth::fold(v, dt, 1.0 / f, self.m.bw_bins)?;
-        Some((f, step, bandwidth::step_response(&w, step)?))
+        let m = bandwidth::measure(v, dt, self.m.bw_hint, self.m.bw_bins, || false).ok()??;
+        Some((m.frequency_hz, m.picture_step, m.response))
     }
 
     /// Per record (analyzer_update), at most twice a second: fold the whole record of the source, step response.
@@ -309,6 +307,7 @@ mod tests {
             }),
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         }
     }
