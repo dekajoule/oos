@@ -11,7 +11,10 @@ use crate::scpi::Scpi;
 use crate::shots::Live;
 use crate::ui::Ui;
 use oos_remote::http::Body;
+use oos_system::net::SenderGroup;
+use oos_system::replies::Link;
 use std::net::TcpStream;
+use std::sync::Arc;
 
 /// What an answer of the web server may use: the screen, its last picture, the SCPI interpreter and the live picture,
 /// for one pass of the frame loop.
@@ -53,10 +56,10 @@ impl oos_remote::http::Site for Ctx<'_> {
     }
 
     /// The live picture answers it; 503 without one (tests that ask for no picture).
-    fn picture(&mut self, s: &TcpStream, have: Option<String>, jpeg: bool) {
+    fn picture(&mut self, s: &TcpStream, link: &Link, have: Option<String>, jpeg: bool, senders: &Arc<SenderGroup>) {
         match self.live {
-            Some(live) => live.request(s, have, self.cv, jpeg),
-            None => crate::net::busy_answer(s),
+            Some(live) => live.request(s, link, have, self.cv, jpeg, senders),
+            None => crate::net::busy_answer(s, "no live picture"),
         }
     }
 
@@ -88,7 +91,8 @@ impl oos_remote::http::Site for Ctx<'_> {
             // the screen copied here, encoded on a sender thread
             "/screen.bmp" => {
                 let shot = snapshot(self.cv);
-                Some(("image/bmp", Body::Later(Box::new(move || crate::scpi::bmp(&shot))), false))
+                let most = crate::scpi::bmp_len(&shot);
+                Some(("image/bmp", Body::Later { most, make: Box::new(move || crate::scpi::bmp(&shot)) }, false))
             }
             "/mcp" => match mcp(&String::from_utf8_lossy(body), self) {
                 Some(b) => Some(("application/json", b, false)),
@@ -211,18 +215,23 @@ pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
             }
             Some("screenshot") => {
                 let shot = snapshot(cv);
-                return Some(Body::Later(Box::new(move || {
-                    let png = crate::gfx::png::png_of(&shot);
-                    let result = J::obj(&[(
-                        "content",
-                        J::Arr(vec![J::obj(&[
-                            ("type", J::s("image")),
-                            ("mimeType", J::s("image/png")),
-                            ("data", J::Str(crate::base64::encode(&png))),
-                        ])]),
-                    )]);
-                    J::obj(&[("jsonrpc", J::s("2.0")), ("id", id), ("result", result)]).to_string().into_bytes()
-                })));
+                // a PNG of the screen is far below its pixels' 4 bytes each; base64 makes it 4/3 of that
+                let most = (shot.px.len() * 4).div_ceil(3) * 4 + 1024;
+                return Some(Body::Later {
+                    most,
+                    make: Box::new(move || {
+                        let png = crate::gfx::png::png_of(&shot);
+                        let result = J::obj(&[(
+                            "content",
+                            J::Arr(vec![J::obj(&[
+                                ("type", J::s("image")),
+                                ("mimeType", J::s("image/png")),
+                                ("data", J::Str(crate::base64::encode(&png))),
+                            ])]),
+                        )]);
+                        J::obj(&[("jsonrpc", J::s("2.0")), ("id", id), ("result", result)]).to_string().into_bytes()
+                    }),
+                });
             }
             _ => return Some(Body::Now(err(id, -32602.0, "unknown tool").into_bytes())),
         },
