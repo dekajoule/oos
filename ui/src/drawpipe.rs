@@ -1132,11 +1132,7 @@ impl Pipe {
                 }
             }
             *renew = Renew::Keep;
-            for (x, y) in edges.iter_mut().zip(a.edges) {
-                *x += y;
-            }
-            *off = (off.0 + a.off.0, off.1.max(a.off.1));
-            self.commit(&a, &mut got);
+            self.commit(&a, &mut got, edges, off);
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
@@ -1150,12 +1146,12 @@ impl Pipe {
     /// stopped screen draws the newest record itself (`Ui::step_stopped_redraw`), the newest complete data. Those of
     /// another mapping are left out as an obsolete view. A batch not whole yet is not: a later stopped step leaves it out
     /// (`discard`).
-    pub fn commit_stopped(&self) -> Merged {
+    pub fn commit_stopped(&self, edges: &mut [u64; 4], off: &mut (f64, f64)) -> Merged {
         let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
         let mut got = Merged::default();
         let Some(a) = Mail::lock(&self.mail).full.take() else { return got };
         if Some(a.gen) == gen {
-            self.commit(&a, &mut got);
+            self.commit(&a, &mut got, edges, off);
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
@@ -1164,8 +1160,13 @@ impl Pipe {
     }
 
     /// The whole batches of `a` published: their frames, statistics and latency into `got`, each batch accounted once
-    /// against its own target (`Ledger::presented`), the frames counted used by the step.
-    fn commit(&self, a: &Acc, got: &mut Merged) {
+    /// against its own target (`Ledger::presented`), the frames counted used by the step, the trigger statistics added
+    /// to `edges` and `off`.
+    fn commit(&self, a: &Acc, got: &mut Merged, edges: &mut [u64; 4], off: &mut (f64, f64)) {
+        for (x, y) in edges.iter_mut().zip(a.edges) {
+            *x += y;
+        }
+        *off = (off.0 + a.off.0, off.1.max(a.off.1));
         got.frames += a.frames;
         got.triggered += a.triggered;
         got.oldest = oldest(got.oldest, a.oldest);

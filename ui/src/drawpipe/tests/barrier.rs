@@ -16,10 +16,10 @@ fn stop_commits_the_whole_batches_of_the_view_it_stopped_at() {
     let c = fresh();
     let pipe: &'static Pipe = Box::leak(Box::new(Pipe::start(0, false, c)));
     let _own = own(pipe);
-    let (bytes, fb, s, p) = batch(10, 1408, false);
+    let (bytes, fb, s, p) = batch(10, 12_512, false);
     let shared: crate::board::HwShared = Default::default();
     let mut ui = crate::ui::Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
-    let m = model(1e-7, false, false);
+    let m = model(1e-6, false, false);
     (ui.m.tscale, ui.m.ch, ui.m.trig_level, ui.m.run) = (m.tscale, m.ch.clone(), 0.0, RunState::Run);
     let queue = |stamp| {
         let mut newest = Frame::default();
@@ -54,9 +54,11 @@ fn stop_commits_the_whole_batches_of_the_view_it_stopped_at() {
     }
     pipe.help_done(&mut hp);
     // the first stopped step: the whole batch committed, used, not drawn; the half one stays in flight
-    let used = ui.counts.used;
+    let (used, wfm, edges) = (ui.counts.used, ui.counts.wfm_total, ui.fast.edges.iter().sum::<u64>());
     ui.step(1.0 / 30.0);
     assert_eq!((ui.counts.used - used, obsolete(), held()), (9, 0, 9), "the whole batch committed at the STOP");
+    assert_eq!(ui.counts.wfm_total - wfm, 9, "the waveform total follows");
+    assert_eq!(ui.fast.edges.iter().sum::<u64>() - edges, 9, "their trigger statistics reach the stat line");
     // the half batch whole after the STOP: left out by the next stopped step
     while pipe.help(&mut hp) {}
     drop(half);

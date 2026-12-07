@@ -386,7 +386,10 @@ impl Ui {
         {
             drew = self.step_live(dt_wall, persist, hw_seg);
             self.seen.live = true;
-        } else if !session {
+        } else if session {
+            // a record session: no live step before it counts for a later stopped one
+            self.seen.live = false;
+        } else {
             // stopped: what the thread queues or the drawers hand on after the STOP is never shown (RUN starts from new
             // frames): left out at once, so nothing stays in flight at rest (ADR 0088 decision 7); the whole batches of
             // the view stopped at are committed first
@@ -761,9 +764,10 @@ impl Ui {
     /// accounted, without drawing them, as the stopped picture is the newest record's (`step_stopped_redraw`). A batch
     /// not whole yet is left out by a later stopped step, as one of another view.
     fn commit_stopped(&mut self, p: &crate::drawpipe::Pipe) {
-        let d = p.commit_stopped();
+        let d = p.commit_stopped(&mut self.fast.edges, &mut self.fast.off);
         self.mstat_fold(&d.folds);
         self.counts.used += d.frames;
+        self.counts.wfm_total += d.frames;
         crate::board::pipe::Counters::add(&crate::board::pipe::counters().used, d.frames);
     }
 
