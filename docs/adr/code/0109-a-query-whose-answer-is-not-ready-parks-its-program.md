@@ -1,0 +1,60 @@
+# ADR 0109: A remote query whose answer is not ready yet parks its program, bounded, with no reply room
+
+- Status: proposed
+- Date: 2026-12-07
+- Category: code
+
+## Context
+
+Some remote queries read a result that is computed off the frame loop: the Bandwidth facts of a record longer than
+the frame loop may measure (`:BANDwidth:ITEM?`, more than 65536 samples), and the measurements of a deep record on
+the measurement worker (`:MEASure`). Answering such a query at once leaves two bad choices: compute the result on the
+frame loop, an unbounded scan of a record of up to millions of samples inside one frame, or answer 9.9E37 (or the
+value of an earlier record) although the result would be there a moment later. The interpreter already lets a
+program wait without holding the frame loop: `*OPC?` parks it until its operation ends (`scpi::Program`, the
+transports keep it and poll it again), and the reply budget (ADR 0107) accounts for the answers a program holds.
+
+## Decision
+
+**A query whose answer is a result still to come for the record it asks about parks its program as `*OPC?` does, on a
+`ui::QueryFence`, through the existing program lifecycle: no new queue, no thread, and the frame loop never waits.**
+
+- What the query reads names the result it needs by an exact key (for the Bandwidth fold: source, hardware stamp,
+  the samples by identity, bins and hint), and the result is asked of its worker. The fence holds that key, never
+  samples.
+- Each pass of the transport only asks whether that result is still to come. When it is there the query runs again
+  and answers the value of exactly that key. When a newer capture or a changed setting replaced the record meanwhile,
+  the query runs again on the new key and waits for its result in the time left; a value of other settings is never
+  answered.
+- It is bounded: at most 3 s (`QUERY_WAIT`), then the query answers what there is, 9.9E37 for the missing value.
+- It holds no reply room while parked: a query parks only while its program holds none (nothing answered before it
+  in its message); after an answer in the same message it answers at once.
+- A client that closed its sending side gets the answer within the bound; one that closed completely is dropped with
+  its program. The MCP tool does not wait, it answers at once (and the result is still asked for).
+- A new kind of such result is a new arm of `Awaited` (scpi_operations.rs); the fence of `:MEASure` queries will be
+  the next one.
+
+## Alternatives
+
+- **Compute on the frame loop at once.** Unbounded on a deep record; it stalls the screen and every other client.
+- **Answer 9.9E37 at once beyond a bound, and the result only when a page computed it.** No frame loop cost, but a
+  remote client depends on which page is open; the owner decided against this loss of availability.
+- **A queue of waiting queries beside the programs.** A second lifecycle to bound and to close with the client; the
+  parked program already is that state, bounded by the transports' limits.
+- **Hold the reply room of earlier answers while parked.** Would let one slow result keep others from the reply
+  budget; a query after an earlier answer in its message answers at once instead.
+
+## Consequences
+
+- A long-record `:BANDwidth:ITEM?` takes up to 3 s instead of costing the frame loop the whole scan.
+- A query put after another answer in its message does not wait; the docs say to put it first.
+- Every waiting result needs an exact key and a worker that can be asked for it; a result without identity (a screen
+  record without its frame) cannot be waited for.
+- Worth a second look when a client needs longer waits, or when many queries of different keys wait at once and the
+  worker becomes the bottleneck.
+
+## References
+
+- `ui/src/ui/scpi_operations.rs` (`QueryFence`, `Awaited`, `Ui::query_scope`), `ui/src/scpi.rs`
+  (`Program::parked`, `Scpi::exec_or_wait`), `ui/src/ui/bwtest_fold.rs` (the Bandwidth fold and its key).
+- ADR 0107 (the reply budget), `docs/scpi.md` (Bandwidth), `ui/src/scpi/tests/bandwidth.rs`.
