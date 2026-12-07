@@ -25,8 +25,48 @@ pub(super) struct Signal {
 #[derive(Clone)]
 pub(super) enum Samples {
     Owned(Arc<Vec<f32>>),
-    /// channel `.1` of the frame, whole
+    /// Channel `.1` of the frame, whole. A job that shares the frame keeps all of it alive until it is computed, also
+    /// after a newer record replaced it; so it shares the frame only while the part it does not read (the other
+    /// channels and the logic words) is no larger than the channels it reads, and copies those otherwise, as it did
+    /// before (`shares_frame`). Sharing then never holds more than the copy it saves: the sizing of docs/memory.md
+    /// (about 1474 MiB of working sets under the warning at 1536 MiB) leaves no room for a second full record of 477
+    /// MiB, nor for the 357 MiB the three unread channels of a 31.25 M point frame would add to a one-channel job. A
+    /// frame a job holds also costs one allocation where a step takes it back: `Arc::make_mut` (the average) copies it
+    /// and `Arc::try_unwrap` fails, so the next frame gets new vectors. The frame itself is never changed.
     Frame(Arc<crate::board::Frame>, usize),
+}
+/// Whether a job that reads the channels `read` of `frame` shares it rather than copying them: while the samples it
+/// would keep alive without reading them are at most as many bytes as copies of the ones it reads (`Samples::Frame`).
+fn shares_frame(frame: &crate::board::Frame, read: &[bool; NCH]) -> bool {
+    let words = frame.la.as_ref().map_or(0, |la| std::mem::size_of_val(la.words.as_slice()));
+    let (mut used, mut unused) = (0, words);
+    for (v, &r) in frame.ch.iter().zip(read) {
+        *if r { &mut used } else { &mut unused } += std::mem::size_of_val(v.as_slice());
+    }
+    unused <= used
+}
+/// The inputs of a job with the channels of a frame copied where sharing it would hold too much (`shares_frame`).
+fn share_or_copy(inputs: &mut [(usize, Arc<Signal>)]) {
+    let frame = |w: &Signal| match &w.v {
+        Samples::Frame(f, c) => Some((Arc::clone(f), *c)),
+        Samples::Owned(_) => None,
+    };
+    let copy: Vec<Option<Vec<f32>>> = inputs
+        .iter()
+        .map(|(_, w)| {
+            let (f, c) = frame(w)?;
+            let mut read = [false; NCH];
+            for (g, d) in inputs.iter().filter_map(|(_, w)| frame(w)) {
+                read[d] |= Arc::ptr_eq(&f, &g);
+            }
+            (!shares_frame(&f, &read)).then(|| f.ch[c].clone())
+        })
+        .collect();
+    for ((_, w), v) in inputs.iter_mut().zip(copy) {
+        if let Some(v) = v {
+            *w = Arc::new(Signal { input: w.input, t0: w.t0, dt: w.dt, v: v.into() });
+        }
+    }
 }
 impl std::ops::Deref for Samples {
     type Target = [f32];
@@ -472,8 +512,8 @@ impl Ui {
         signal.map(Some)
     }
 
-    /// The job that computes math channel `k` for `key`, its sources shared, not copied (`Samples`); none while a
-    /// source has no record.
+    /// The job that computes math channel `k` for `key`, its sources shared, not copied, while the frame it shares
+    /// holds no more than the copies would (`Samples::Frame`); none while a source has no record.
     fn math_job(&self, k: usize, key: u64, fft: Option<u64>) -> Result<Option<Job>, &'static str> {
         let mut inputs = Vec::new();
         for id in self.math_inputs(k)? {
@@ -485,6 +525,7 @@ impl Ui {
             }
             inputs.push((id, w));
         }
+        share_or_copy(&mut inputs);
         let (config, expr) = (self.m.math_ch(k), self.m.math_expr[k].clone());
         Ok(Some(Job { slot: k, key, fft, config, expr, inputs }))
     }
@@ -667,13 +708,16 @@ mod tests {
         assert_eq!((s.input, s.dt, s.v.len()), (crate::wave::SampleKind::HiRes, 1e-3, 128));
     }
 
-    /// The newest record over a frame of channels 1 and 2 (`a`, `b`, `dt` apart), as the hardware hands it over.
-    fn frame_record(ui: &mut Ui, a: Vec<f32>, b: Vec<f32>, dt: f64) -> Arc<crate::board::Frame> {
-        let n = a.len();
-        let frame = Arc::new(crate::board::Frame { ch: [a, b, Vec::new(), Vec::new()], dt, ..Default::default() });
+    /// The newest record over a frame of the channels `chs` from channel 1 on (`dt` apart), as the hardware hands it
+    /// over.
+    fn frame_record(ui: &mut Ui, chs: Vec<Vec<f32>>, dt: f64) -> Arc<crate::board::Frame> {
+        let (n, on) = (chs[0].len(), chs.len());
+        let mut chs = chs.into_iter();
+        let ch = std::array::from_fn(|_| chs.next().unwrap_or_default());
+        let frame = Arc::new(crate::board::Frame { ch, dt, ..Default::default() });
         let mut rec = Ui::blank_record();
         rec.dt = dt * n as f64 / 100.0;
-        rec.ch[..2].fill(vec![0.0; 100]);
+        rec.ch[..on].fill(vec![0.0; 100]);
         rec.raw = Some(crate::wave::Raw { frame: Arc::clone(&frame), i0: 0, i1: n, t0: 0.0, conditioned: true });
         ui.last[0] = Some(rec);
         frame
@@ -684,7 +728,7 @@ mod tests {
     fn math_over_a_deep_record_shares_the_frame_with_its_job() {
         let mut ui = refs();
         let n = 10_000_000;
-        let frame = frame_record(&mut ui, vec![1.5; n], vec![0.5; n], 1e-9);
+        let frame = frame_record(&mut ui, vec![vec![1.5; n], vec![0.5; n]], 1e-9);
         (ui.m.math, ui.m.math_a, ui.m.math_b) = (MathOp::Sub, 0, 1);
         let job = ui.math_job(0, ui.math_key(0).unwrap(), None).unwrap().unwrap();
         assert_eq!(job.inputs.len(), 2);
@@ -699,20 +743,54 @@ mod tests {
         assert!(w.v.len() == n && w.v.iter().all(|&v| v == 1.0));
     }
 
+    // Break it catches: a one-input job on a deep four-channel frame keeps the three channels it does not read alive
+    // after a newer record replaced the frame (docs/memory.md), where a copy of its one channel holds a quarter of that.
+    #[test]
+    fn a_job_shares_the_frame_only_while_it_holds_no_more_than_copies() {
+        let n = 1_000_000;
+        for (on, op, shared) in
+            [(4, MathOp::Lin, false), (4, MathOp::Sub, true), (2, MathOp::Lin, true), (1, MathOp::Lin, true)]
+        {
+            let mut ui = refs();
+            let chs = (0..on).map(|c| vec![c as f32 + 0.25; n]).collect();
+            let frame = frame_record(&mut ui, chs, 1e-9);
+            (ui.m.math, ui.m.math_a, ui.m.math_b, ui.m.math_lin) = (op, 0, 1, (2.0, -0.5));
+            let alone = Arc::strong_count(&frame);
+            let job = ui.math_job(0, ui.math_key(0).unwrap(), None).unwrap().unwrap();
+            for (id, w) in &job.inputs {
+                let on_frame = matches!(&w.v, Samples::Frame(f, c) if Arc::ptr_eq(f, &frame) && c == id);
+                assert_eq!(on_frame, shared, "{on} channels, {op:?}");
+                assert!(w.v.iter().map(|v| v.to_bits()).eq(frame.ch[*id].iter().map(|v| v.to_bits())));
+            }
+            assert_eq!(Arc::strong_count(&frame) > alone, shared, "{on} channels, {op:?}: the job holds the frame");
+            drop(job);
+            assert!(ui.math_record(0).unwrap().is_none(), "computed in the background");
+            ui.math.state.borrow_mut().worker.as_mut().unwrap().wait_ready().unwrap();
+            let w = ui.math_record(0).unwrap().unwrap();
+            let want = if op == MathOp::Sub { -1.0 } else { 0.25f32 * 2.0 - 0.5 };
+            assert!(w.v.len() == n && w.v.iter().all(|&v| v == want), "{on} channels, {op:?}");
+        }
+    }
+
     /// Math on the frame's channels gives, bit for bit, what it gave on copies of them.
     #[test]
     fn math_on_the_shared_frame_equals_math_on_a_copy() {
         let mut ui = refs();
         let a: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.05).sin() + 1.2).collect();
         let b: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.02).cos() * 0.5 + 1.0).collect();
-        frame_record(&mut ui, a, b, 1e-6);
         ui.m.math_lin = (2.0, -0.5);
         let ops = [MathOp::Add, MathOp::Sub, MathOp::Mul, MathOp::Div, MathOp::Lin, MathOp::Diff, MathOp::Intg];
-        for op in ops.into_iter().chain([MathOp::Lpf, MathOp::Sqrt, MathOp::Fft, MathOp::Expr]) {
+        let ops = ops.into_iter().chain([MathOp::Lpf, MathOp::Sqrt, MathOp::Fft, MathOp::Expr]);
+        // two channels: every job shares the frame; four: a job of one input copies its channel (`shares_frame`)
+        for (op, on) in ops.flat_map(|op| [(op, 2), (op, 4)]) {
+            let more = (2..on).map(|c| vec![c as f32; 4096]);
+            frame_record(&mut ui, [a.clone(), b.clone()].into_iter().chain(more).collect(), 1e-6);
             (ui.m.math, ui.m.math_a, ui.m.math_b) = (op, 0, 1);
             ui.m.math_expr[0] = "2*CH1-CH2".into();
             let shared = ui.math_job(0, 0, None).unwrap().unwrap();
-            assert!(shared.inputs.iter().all(|(_, w)| matches!(w.v, Samples::Frame(..))), "{op:?}");
+            let one = shared.inputs.len() == 1;
+            let on_frame = |w: &Signal| matches!(w.v, Samples::Frame(..));
+            assert!(shared.inputs.iter().all(|(_, w)| on_frame(w) == (on == 2 || !one)), "{op:?}, {on} channels");
             let copy = |w: &Signal| Signal { input: w.input, t0: w.t0, dt: w.dt, v: w.v.to_vec().into() };
             let copied = Job {
                 inputs: shared.inputs.iter().map(|(id, w)| (*id, Arc::new(copy(w)))).collect(),
@@ -720,8 +798,9 @@ mod tests {
                 ..shared
             };
             let (x, y) = (compute_job(&shared).unwrap(), compute_job(&copied).unwrap());
-            assert_eq!((x.input, x.t0.to_bits(), x.dt.to_bits()), (y.input, y.t0.to_bits(), y.dt.to_bits()), "{op:?}");
-            assert!(x.v.len() > 1 && x.v.iter().map(|v| v.to_bits()).eq(y.v.iter().map(|v| v.to_bits())), "{op:?}");
+            let at = format!("{op:?}, {on} channels");
+            assert_eq!((x.input, x.t0.to_bits(), x.dt.to_bits()), (y.input, y.t0.to_bits(), y.dt.to_bits()), "{at}");
+            assert!(x.v.len() > 1 && x.v.iter().map(|v| v.to_bits()).eq(y.v.iter().map(|v| v.to_bits())), "{at}");
         }
     }
 
