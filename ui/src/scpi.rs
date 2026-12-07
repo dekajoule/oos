@@ -609,7 +609,11 @@ impl Scpi {
             match room.ready() {
                 oos_remote::Ready::Wait => return None,
                 oos_remote::Ready::GiveUp => {
-                    // the client waits for an answer: it gets what there is, an empty line when nothing
+                    // the client waits for an answer: it gets what there is, with the short answer kept for the
+                    // command that waited (a value `*ESR?` cleared is not lost), an empty line when nothing
+                    if let Some(kept) = room.kept() {
+                        program.append(&kept);
+                    }
                     self.push_err("-363,\"Output buffer overrun; remaining commands dropped\"".into());
                     program.commands.clear();
                     program.waiting = None;

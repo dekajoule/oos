@@ -82,7 +82,8 @@ impl Program for Line {
 impl Line {
     /// Runs it as the transports run a program with the reply budget: the whole answer at once, reserved at its
     /// length; one without room waits until `Room::ready`, a short answer kept, a long one dropped and its commands
-    /// run again (the interpreter of oos-ui does this per command); one that gives up answers an empty line.
+    /// run again (the interpreter of oos-ui does this per command); one that gives up answers what it kept, or an empty
+    /// line.
     pub(crate) fn run(&mut self, exec: &mut dyn FnMut(&str) -> Vec<u8>) -> Option<Vec<u8>> {
         if let Some(room) = &mut self.room {
             match room.ready() {
@@ -90,7 +91,7 @@ impl Line {
                 Ready::GiveUp => {
                     self.commands.clear();
                     self.has_reply = true;
-                    return Some(Vec::new());
+                    return Some(room.kept().unwrap_or_default());
                 }
                 Ready::Go => {}
             }

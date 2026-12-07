@@ -15,10 +15,12 @@
 //! interpreter drops the rest of the program with the error it gives an answer over `RESP_MAX`.
 //!
 //! A program keeps the room of its answers so far while it waits for more, so two programs can each hold part of the
-//! budget and wait for the rest. A wait therefore ends: one that finds no room for `patience` (the transport's
-//! `net::Limits::stall`, the time it gives a client that takes no reply) gives up (`Ready::GiveUp`), and the
-//! interpreter answers what it has with -363, which gives the room back once it is written. A transport also drops a
-//! waiting program, and its room, when its client closes its side.
+//! budget and wait for the rest. Such a wait therefore ends: one that holds room and finds no more for `patience` (the
+//! transport's `net::Limits::stall`, the time it gives a client that takes no reply) gives up (`Ready::GiveUp`), and
+//! the interpreter answers what it has with -363, which gives the room back once it is written. One that holds no room
+//! (a single long answer behind another client's slow reader) blocks nobody and waits until the room is there: what
+//! holds it ahead of it is written, or given up by its own `Outbox` limits. A transport also drops a waiting program,
+//! and its room, when its client closes its side.
 
 use oos_system::replies::{Link, Refused, Reservation, Waiter};
 use std::time::{Duration, Instant};
@@ -151,17 +153,16 @@ impl Room {
     }
 
     /// Whether the program may go on: `Wait` while an answer refused as busy has no room yet, which is asked for here
-    /// in its turn among the waiters, once a call (a pass of the transport): nothing is run for it. One that has
-    /// waited longer than its patience gives up: its room for that answer is not asked for any more, the answer kept
-    /// for it is dropped, and the room of the answers before it stays with them. One that has become too large for
-    /// the budget's limits goes on, and `fit` refuses it again.
+    /// in its turn among the waiters, once a call (a pass of the transport): nothing is run for it. One that holds
+    /// room for its answers so far and has waited longer than its patience gives up: its room for that answer is not
+    /// asked for any more, the room of the answers before it stays with them, and the short answer kept for it is
+    /// still there (`kept`), to go out with them outside the budget (at most `KEEP_MAX`). One that holds no room
+    /// waits on: it keeps nobody else from room. One that has become too large for the budget's limits goes on, and
+    /// `fit` refuses it again.
     pub fn ready(&mut self) -> Ready {
         let Some(wait) = self.wait.take() else { return Ready::Go };
         match self.reserve(wait.answer, Some(&wait.turn)) {
-            Err(Refused::Busy) if wait.since.elapsed() >= self.patience => {
-                self.kept = None;
-                Ready::GiveUp
-            }
+            Err(Refused::Busy) if self.holds() && wait.since.elapsed() >= self.patience => Ready::GiveUp,
             Err(Refused::Busy) => {
                 self.wait = Some(wait);
                 Ready::Wait
@@ -170,7 +171,12 @@ impl Room {
         }
     }
 
-    /// The answer kept while it waited, once `ready`: it goes on the program's answer now.
+    /// Whether it holds room in the budget for its answers so far: only then can it keep another program from room.
+    fn holds(&self) -> bool {
+        self.held.as_ref().is_some_and(|r| r.bytes() > 0)
+    }
+
+    /// The answer kept while it waited, once `ready` (also when it gave up): it goes on the program's answer now.
     pub fn kept(&mut self) -> Option<Vec<u8>> {
         self.kept.take()
     }
@@ -232,20 +238,29 @@ mod tests {
     }
 
     /// Break it catches: a program that waits for room for ever, holding the room of its answers so far (two such
-    /// programs hold the budget and each wait for the other). Past its patience it gives up: the answer it waited
-    /// for is dropped and asked for no more, the room of the answers before it stays with them until they are
-    /// written; and it leaves the waiters, so it holds no younger one back.
+    /// programs hold the budget and each wait for the other), or one that gives up holding nothing (a long answer
+    /// behind a slow reader, which blocks nobody). Holding nothing, it waits whatever its patience; holding room, past
+    /// its patience it gives up: the answer it waited for is asked for no more, the short one kept for it is handed on,
+    /// the room of the answers before it stays with them until they are written; and it leaves the waiters, so it
+    /// holds no younger one back.
     #[test]
     fn a_wait_past_its_patience_gives_up() {
         let budget = Budget::new(Limits { total: 100, link: 100 });
         let (mine, other) = (budget.link(), budget.link());
+        let mut empty = Room::new(mine.clone(), Framing::LINE, Duration::ZERO);
+        let all = other.reserve(100).unwrap();
+        assert_eq!(empty.fit(40, 40), Fit::Keep);
+        empty.keep(vec![b'x'; 40]);
+        assert_eq!(empty.ready(), Ready::Wait, "it holds no room: it waits, whatever its patience");
+        drop((all, empty));
         let mut room = Room::new(mine.clone(), Framing::LINE, Duration::ZERO);
         assert_eq!(room.fit(40, 40), Fit::Taken);
         let held = other.reserve(50).unwrap();
         assert_eq!(room.fit(80, 40), Fit::Keep);
         room.keep(vec![b'x'; 40]);
         assert_eq!(room.ready(), Ready::GiveUp);
-        assert!(!room.waiting() && room.kept().is_none());
+        assert!(!room.waiting());
+        assert_eq!(room.kept().map(|k| k.len()), Some(40), "the short answer it had goes out with the others");
         assert_eq!(room.ready(), Ready::Go, "nothing waits any more");
         let turn = other.wait(9);
         let young = other.reserve_in_turn(9, &turn).expect("41 and 50 of 100 held: the 9 fit, nobody older waits");

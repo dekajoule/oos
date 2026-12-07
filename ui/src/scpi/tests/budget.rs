@@ -56,6 +56,27 @@ fn an_answer_without_room_waits_short_ones_kept_long_ones_asked_again() {
     assert_eq!(budget.used(), 0);
 }
 
+/// Break it catches: a give-up that throws away the short answer kept for the command that waited (the value
+/// `*ESR?` read and cleared is lost). A program that holds the room of `*IDN?` and waits for that of `*ESR?` gives up at
+/// once (no patience): it answers both, and queues -363.
+#[test]
+fn a_give_up_answers_the_short_answer_it_kept() {
+    let (mut s, mut ui, cv) = session();
+    let idn = line(&mut s, &mut ui, &cv, "*IDN?");
+    line(&mut s, &mut ui, &cv, ":NO:SUCH:COMMand");
+    let budget = Budget::new(Limits { total: 1000, link: 1000 });
+    // another client leaves room for *IDN? and its newline, not for ";32" beside it
+    let _other = budget.link().reserve(1000 - idn.len() - 2).unwrap();
+    let mut p = Program::new("*IDN?;*ESR?");
+    p.room = Some(oos_remote::Room::new(budget.link(), oos_remote::Framing::LINE, Duration::ZERO));
+    assert_eq!(s.poll_program(&mut ui, &cv, &mut p), None, "*ESR? finds no room beside *IDN?");
+    assert!(p.waits_for_room());
+    let answer = s.poll_program(&mut ui, &cv, &mut p).expect("it gives up");
+    assert_eq!(String::from_utf8(answer).unwrap(), format!("{idn};32"));
+    assert!(line(&mut s, &mut ui, &cv, ":SYST:ERR?").starts_with("-113"));
+    assert!(line(&mut s, &mut ui, &cv, ":SYST:ERR?").starts_with("-363,\"Output buffer overrun"));
+}
+
 /// An answer larger than a client may hold in the budget at all is refused as an answer over `RESP_MAX` is: -363 in
 /// the error queue, the rest of the program dropped.
 #[test]
@@ -156,6 +177,49 @@ fn a_slow_client_holds_its_reply_while_another_client_makes_progress() {
     until(&mut s, &mut ui, &cv, "the room was not given back", |_| budget.used() == 0);
 }
 
+/// Break it catches: a program that gives up after its patience although it holds no room (a single long answer
+/// behind another client's slow reader, which can be in no deadlock): over WLAN a reply of 16 to 64 MiB takes far
+/// longer to read than the patience. A slow client holds a long reply; another client's `:WAV:DATA?` finds no room,
+/// waits with a short patience well past it, and gets its whole answer once the slow client has read, with no -363.
+#[test]
+fn an_answer_that_holds_no_room_waits_past_its_patience() {
+    let (mut s, mut ui, cv) = super::reference_session();
+    s.send_limits = crate::net::Limits { stall: Duration::from_secs(3600), total: Duration::from_secs(3600) };
+    line(&mut s, &mut ui, &cv, ":WAV:SOUR R1;:WAV:FORM ASC");
+    let one = s.exec_line(&mut ui, &cv, ":WAV:DATA?").len() + 1;
+    let big = format!("{}*IDN?\n", ":WAV:DATA?;".repeat(320));
+    let size = s.exec_line(&mut ui, &cv, &big).len() + 1;
+    // beside the slow client's reply there is room for short answers, not for one waveform
+    s.budget = Budget::new(Limits { total: size + one / 2, link: size + (64 << 10) });
+    let budget = s.budget.clone();
+    let port = s.port().unwrap();
+    let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    slow.write_all(big.as_bytes()).unwrap();
+    until(&mut s, &mut ui, &cv, "the long reply was not held", |s| {
+        s.clients.iter().any(|c| c.held.as_ref().is_some_and(|r| r.bytes() == size))
+    });
+    let mut waiter = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    until(&mut s, &mut ui, &cv, "the second client was not taken", |s| s.clients.len() == 2);
+    // its outbox is made: only its wait for room is short
+    let patience = Duration::from_millis(50);
+    s.send_limits.stall = patience;
+    waiter.write_all(b":WAV:DATA?\n").unwrap();
+    until(&mut s, &mut ui, &cv, "the waveform does not wait", |s| waiting(s) == 1);
+    let t = std::time::Instant::now();
+    while t.elapsed() < 10 * patience {
+        s.poll(&mut ui, &cv);
+        assert_eq!(waiting(&mut s), 1, "it still waits, holding nothing");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(s.clients[1].link.used(), 0);
+    let (slow, waiter) = (read_line(slow), read_line(waiter));
+    until(&mut s, &mut ui, &cv, "the replies did not drain", |_| slow.is_finished() && waiter.is_finished());
+    assert_eq!(slow.join().unwrap().len(), size);
+    assert_eq!(waiter.join().unwrap().len(), one, "the whole waveform");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
+    until(&mut s, &mut ui, &cv, "the room was not given back", |_| budget.used() == 0);
+}
+
 /// How many programs wait for the room of their answer.
 fn waiting(s: &mut Scpi) -> usize {
     s.clients.iter_mut().filter_map(|c| c.program.as_mut()).map(|p| usize::from(p.waits_for_room())).sum()
@@ -196,8 +260,8 @@ fn wait_for_each_other(
 /// client closed (two such programs held the budget, each waiting for the other, and every `*IDN?` after them waited
 /// as well). Two programs of 320 waveforms come to wait for each other in a budget of 1.2 of one: closed, both clients
 /// are dropped at once and their room comes back. Sent again, A's with a short patience, they take the budget between
-/// them once the blocker is gone and wait for each other: past its patience A gives up with -363 and the answers it
-/// has (an empty line when it has none), then B's answer comes whole, and all the room comes back.
+/// them once the blocker is gone and wait for each other: past its patience A, holding room now, gives up with -363
+/// and the answers it has, then B's answer comes whole, and all the room comes back.
 #[test]
 fn programs_waiting_for_each_others_room_give_up_and_a_closed_client_gives_it_back() {
     let (mut s, mut ui, cv) = super::reference_session();

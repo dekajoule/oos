@@ -174,10 +174,14 @@ instead: a program whose answer has no room now waits, as behind a `*OPC?`, and 
 long replies have taken them; the programs that wait get the room oldest first. Its answers so far stay; a short
 answer (up to 64 KiB, such as `*ESR?`) is kept while it waits, a long one (a waveform, a picture) is made again then,
 from the state at that time, so no long answer is held outside the account (`ui/remote/src/room.rs`). What the client
-sends meanwhile waits behind it; a VXI-11 device_read finds nothing yet (error 15). A program that finds no room for
-2 s (the time a client that takes no reply is given) gives up: it answers what it has, an empty line when nothing, and
-queues -363; so two programs that each hold part of the account and wait for the rest do not wait for each other for
-good. One whose client closes its side while it waits is dropped with its room at once. An answer larger than a client
+sends meanwhile waits behind it; a VXI-11 device_read finds nothing yet (error 15). A program that holds room for
+answers it has made and finds no room for the next one for 2 s (the time a client that takes no reply is given) gives
+up: it answers what it has, the short answer it kept included, and queues -363; so two programs that each hold part
+of the account and wait for the rest do not wait for each other for good. A program with several long answers behind
+a slow reader (`:WAVeform:DATA?` of two channels in one message) can therefore end so. One that holds no room (a
+single long answer) keeps nobody from room and waits as long as it takes: the replies ahead of it are written, or
+given up by their own limits. A program whose client closes its side while it waits is dropped with its room at
+once. An answer larger than a client
 may hold ends its program with -363 ([scpi.md](scpi.md#errors-and-compatibility-limits)). Every service has it from
 0.2.4 on.
 
