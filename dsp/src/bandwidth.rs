@@ -96,18 +96,7 @@ fn tone_checked(
     fft(&mut re, &mut im);
     checkpoint()?;
     let mag = |i: usize| (re[i] * re[i] + im[i] * im[i]).sqrt();
-    // Two magnitudes per comparison. As in max_by, the last equal peak wins.
-    let mut k = 2;
-    let end = m / 2 - 1;
-    let peak_batch = SAMPLE_BATCH / 2;
-    for start in (3..end).step_by(peak_batch) {
-        checkpoint()?;
-        for i in start..(start + peak_batch).min(end) {
-            if mag(k).total_cmp(&mag(i)).is_le() {
-                k = i;
-            }
-        }
-    }
+    let k = peak_bin(m, mag, checkpoint)?;
     checkpoint()?;
     let (a, b, c) = (mag(k - 1).ln(), mag(k).ln(), mag(k + 1).ln());
     let d = if (a - 2.0 * b + c).abs() > 1e-30 { 0.5 * (a - c) / (a - 2.0 * b + c) } else { 0.0 };
@@ -134,6 +123,27 @@ fn tone_checked(
         len = (len * 2).min(v.len());
     }
     Ok(Some(f))
+}
+
+/// The strongest bin of an FFT of `m` points in 2..m/2-1, the last of equal ones (as `max_by`), with a checkpoint per
+/// 2048 bins (two magnitudes per comparison).
+fn peak_bin(
+    m: usize,
+    mag: impl Fn(usize) -> f64,
+    checkpoint: &mut impl FnMut() -> Result<(), Cancelled>,
+) -> Result<usize, Cancelled> {
+    let mut k = 2;
+    let end = m / 2 - 1;
+    let peak_batch = SAMPLE_BATCH / 2;
+    for start in (3..end).step_by(peak_batch) {
+        checkpoint()?;
+        for i in start..(start + peak_batch).min(end) {
+            if mag(k).total_cmp(&mag(i)).is_le() {
+                k = i;
+            }
+        }
+    }
+    Ok(k)
 }
 
 /// True frequency of a tone seen at the alias `f_alias` when sampled at `fs`: the candidate `n fs +- f_alias` nearest
@@ -401,15 +411,20 @@ mod tests {
             for hint in [0.0, 1.0 / dt - 10e6] {
                 let frequency_hz = if hint > 0.0 { unalias(alias, 1.0 / dt, hint) } else { alias };
                 assert_eq!(frequency_hz > 0.5 / dt, hint > 0.0);
-                let (picture, picture_step) = fold(&v, dt, 1.0 / frequency_hz, MAX_BINS).unwrap();
-                let response = step_response(&picture, picture_step).unwrap();
-                assert_eq!(response.edge.len(), 2500);
-                assert_eq!(response.mag.len(), 16385);
-                assert_eq!(
-                    measure(&v, dt, hint, MAX_BINS, || false),
-                    Ok(Some(Measurement { frequency_hz, picture_step, response })),
-                    "{n} samples, hint {hint}"
-                );
+                for bins in [4, 250, 2000, MAX_BINS] {
+                    let expected = fold(&v, dt, 1.0 / frequency_hz, bins).and_then(|(picture, picture_step)| {
+                        Some(Measurement {
+                            frequency_hz,
+                            picture_step,
+                            response: step_response(&picture, picture_step)?,
+                        })
+                    });
+                    if bins == MAX_BINS {
+                        let response = &expected.as_ref().unwrap().response;
+                        assert_eq!((response.edge.len(), response.mag.len()), (2500, 16385));
+                    }
+                    assert_eq!(measure(&v, dt, hint, bins, || false), Ok(expected), "{n} samples, hint {hint}, {bins}");
+                }
             }
         }
         let short = [0.0; 10];
@@ -467,20 +482,38 @@ mod tests {
         .is_some());
         assert_eq!(count, stages.iter().map(|(_, checks)| checks).sum::<usize>());
 
+        // a cancel at every single checkpoint, not only at the end of each stage, stops right there
         let mut cancel_at = 0;
         for (stage, checks) in stages {
-            cancel_at += checks;
-            let mut count = 0;
-            assert_eq!(
-                measure(&v, dt, 0.0, MAX_BINS, || {
-                    count += 1;
-                    count == cancel_at
-                }),
-                Err(Cancelled),
-                "{stage}"
-            );
-            assert_eq!(count, cancel_at, "{stage}");
+            for _ in 0..checks {
+                cancel_at += 1;
+                let mut count = 0;
+                assert_eq!(
+                    measure(&v, dt, 0.0, MAX_BINS, || {
+                        count += 1;
+                        count == cancel_at
+                    }),
+                    Err(Cancelled),
+                    "{stage}"
+                );
+                assert_eq!(count, cancel_at, "{stage}");
+            }
         }
+    }
+
+    /// The batched peak search is `max_by`'s: the last of equal maxima wins, also across a batch boundary.
+    #[test]
+    fn the_seed_peak_is_the_last_equal_maximum() {
+        let none = &mut || Ok(());
+        let reference =
+            |m: usize, mag: &dyn Fn(usize) -> f64| (2..m / 2 - 1).max_by(|&a, &b| mag(a).total_cmp(&mag(b)));
+        let ties = |i: usize| if i == 8 || i == 26 || i == 5000 { 1.0 } else { 0.0 };
+        assert_eq!(peak_bin(16384, ties, none), Ok(5000));
+        assert_eq!(peak_bin(256, ties, none), Ok(26));
+        let flat = |_| 0.5;
+        assert_eq!(peak_bin(16384, flat, none).ok(), reference(16384, &flat));
+        let wavy = |i: usize| ((i as f64 * 0.37).sin() * 1e3).round();
+        assert_eq!(peak_bin(65536, wavy, none).ok(), reference(65536, &wavy));
     }
 
     #[test]
