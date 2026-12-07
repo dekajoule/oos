@@ -23,6 +23,11 @@ of its own.
   deleting anything by hand. Mesa's own build is kept in `rootfs/out/mesa`, stamped with its line; a change of its
   build options in `gpu/build.sh` needs that directory removed.
 - `hostapd` is not in the image: `tools/wlan-sim.sh` builds it for the access points of its test, from the same file.
+- `wpa_supplicant` is built with one change of its source, a patch in `rootfs/build-wlan-tools.sh`:
+  `wpa_config_write_string` (`wpa_supplicant/config.c`) writes a value with a `"` in hex, so that a password or a
+  network name with a `"` and a `#` reads back whole (docs/wlan.md 5). `rootfs/wpa-config-roundtrip.c` checks the round
+  trip on every build. At a version bump (2.12) check that the hunk still applies at its line and whether upstream
+  writes such values safely by itself; drop the patch then.
 - `libnl` and `libnl-musl-patch` are not built: `wpa_supplicant` links the `libnl3-static` of the
   Alpine image. The two lines are the files Alpine builds that package from. `rootfs/build-wlan-tools.sh` fetches them
   into `rootfs/out/` for the release and stops when Alpine installs another version.
@@ -87,5 +92,5 @@ candidates); exit status 1 when one is newer. It only reads public listing pages
 ## Pending updates (2026-11-13)
 
 `tools/deps-check.sh` found newer releases that were not taken in this round: libnftnl 1.2.9 -> 1.3.2, nftables
-1.1.3 -> 1.1.7, e2fsprogs 1.47.2 -> 1.47.4, wpa_supplicant 2.11 -> 2.12, Mesa 26.0.8 -> 26.3.0. Dropbear,
-OpenSSH, libmnl and kexec-tools were current.
+1.1.3 -> 1.1.7, e2fsprogs 1.47.2 -> 1.47.4, wpa_supplicant 2.11 -> 2.12 (check its patch, above), Mesa 26.0.8 ->
+26.3.0. Dropbear, OpenSSH, libmnl and kexec-tools were current.

@@ -5,7 +5,8 @@
 //! and forgetting WLAN networks through a USB stick (docs/wlan.md). `/bin/oos-wlan`
 //! runs the driver, wpa_supplicant and DHCP; a worker thread here talks to wpa_supplicant, so that nothing waits on
 //! the radio in the frame loop. Passwords come from the on-screen keyboard (`Osk`); only their derived key leaves
-//! this file, except for a WPA3-only network, whose password goes to wpa_supplicant itself (SAE has no derived key). `Network` keeps what the main loop last read of the interfaces, for this page and the top bar.
+//! this file, except for a WPA3-only network, whose password goes to wpa_supplicant itself (SAE has no derived key).
+//! `Network` keeps what the main loop last read of the interfaces, for this page and the top bar.
 
 use super::service::Service;
 use super::*;
@@ -1636,7 +1637,8 @@ mod tests {
         assert_eq!(join(b"OOS-Test", How::Saved(id), &open).unwrap(), "Connected to OOS-Test");
 
         // WPA3 only, and hash-to-element only: SAE, protected management frames, both PWE methods. A " and a # after
-        // it in the password: a quoted line would lose the rest, so wpa_supplicant writes it in hex (build-wlan-tools.sh)
+        // it in the password: a quoted line would lose the rest, so wpa_supplicant writes it in hex
+        // (build-wlan-tools.sh)
         let pass = "w\"pa3#only pass";
         let e = join(b"OOS-WPA3", How::Sae("wrong-password".into()), &open).unwrap_err();
         assert!(e.contains("wrong password"), "{}", e);

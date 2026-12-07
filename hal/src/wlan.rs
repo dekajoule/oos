@@ -766,7 +766,6 @@ mod tests {
         let cut = String::from_utf8_lossy(CONF).replacen("ssid=", "sae_password=\"se\"cr#t p\\ss\"\n\tssid=", 1);
         std::fs::write(&ram, &cut).unwrap();
         assert!(save("cut", ok).unwrap_err().ends_with("would not read back"), "{}", cut);
-        assert_eq!(std::fs::read(&saved).unwrap(), CONF);
         assert_eq!(std::fs::read(&saved).unwrap(), CONF, "the saved networks were replaced");
 
         // Forgetting the last entry must not publish an empty RAM file after a failed list request.
