@@ -78,7 +78,7 @@ pub(in crate::update) fn write_candidate(
         return Err("rollback slot holds unknown data: nothing staged".into());
     }
     st.previous = None;
-    st.staged = Some(Entry { build: m.build.clone(), sha256: m.sha256, len: m.size });
+    st.staged = Some(Entry::of(m));
     st.slot_owned = true;
     st.event = format!("staging build {} in the rollback slot", crate::update::short(&m.build));
     // Persist ownership before the first write. Even a torn header is then safe to overwrite on retry.

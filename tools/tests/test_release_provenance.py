@@ -61,7 +61,9 @@ def cert(san=GOOD, **over):
     return c
 
 
-class ReleaseVerifyTests(unittest.TestCase):
+class GhStandIn(unittest.TestCase):
+    """release-verify.py against the stand-in for `gh`, on a file of a temporary directory."""
+
     def setUp(self):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
@@ -90,6 +92,8 @@ class ReleaseVerifyTests(unittest.TestCase):
         text = (self.dir / "calls").read_text()
         return [c.split("\n") for c in text.split("\n\n") if c]
 
+
+class ReleaseVerifyTests(GhStandIn):
     def test_the_release_workflow_at_a_tag_passes(self):
         r = self.run_verify(str(self.file))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -172,6 +176,65 @@ class ReleaseVerifyTests(unittest.TestCase):
         r = self.run_verify(str(self.file), path=str(self.dir / "nothing"))
         self.assertEqual(r.returncode, 2)
         self.assertIn("gh", r.stderr)
+
+
+class ReleaseStatementTests(GhStandIn):
+    """A package with a release statement (ADR 0106): its attestation line names the bundle of its image, which has to
+    attest that image for the statement's tag."""
+
+    def setUp(self):
+        super().setUp()
+        self.image = b"ANDROID! an image"
+        self.bundle = self.dir / "oos-0.2.4.img.sigstore.json"
+        self.bundle.write_text('{"made": "up"}')
+        self.package()
+
+    def package(self, release="v0.2.4", attestation=None, image=None):
+        att = attestation or hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        header = (f"OOS-UPDATE 1\ntarget dho900-recovery\nbuild 20261207-120000\nkernel 6.12.115+\n"
+                  f"size {len(self.image)}\nsha256 {hashlib.sha256(self.image).hexdigest()}\ntrial kexec\n"
+                  f"release {release}\nattestation {att}\nrsig {'0' * 16} {'0' * 128}\nkey {'1' * 16}\n"
+                  f"sig {'2' * 128}\n\n")
+        self.file.write_bytes(header.encode() + (image or self.image))
+
+    def test_the_statement_is_held_to_the_image_bundle(self):
+        r = self.run_verify(str(self.file))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("release statement v0.2.4: its attestation attests the image", r.stdout)
+        package, image = self.calls()
+        self.assertEqual(package[2], str(self.file))
+        self.assertTrue(image[2].endswith("oos-0.2.4.img"), image)
+        self.assertEqual(image[image.index("--bundle") + 1], str(self.bundle))
+        self.assertEqual(image[image.index("--cert-identity") + 1], GOOD)
+
+    def test_a_statement_that_does_not_hold_fails(self):
+        for what, kwargs, why in (
+            ("another bundle", {"attestation": "ab" * 32}, "names attestation abababab"),
+            ("another image", {"image": b"ANDROID! other"}, "not the one the header names"),
+            ("another tag", {"release": "v0.2.5"}, "no bundle"),
+            ("no tag", {"release": "main"}, "not a release tag"),
+        ):
+            self.package(**kwargs)
+            r = self.run_verify(str(self.file))
+            self.assertEqual(r.returncode, 1, what)
+            self.assertIn(why, r.stdout, what)
+        self.package()
+        self.assertIn("says v0.2.4, not v0.2.5", self.run_verify("--tag", "v0.2.5", str(self.file)).stdout)
+        # a bundle given by hand, of another tag's run: gh refuses the identity of the statement's tag
+        other = self.dir / "other.json"
+        other.write_bytes(self.bundle.read_bytes())
+        self.attested(GOOD.replace("v0.2.4", "v0.2.5"), [cert()])
+        r = self.run_verify("--image-bundle", str(other), str(self.file))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAIL", r.stdout)
+        self.assertIn(str(other), self.calls()[-1])
+
+    def test_a_package_without_a_statement_is_checked_as_before(self):
+        self.file.write_bytes(b"OOS-UPDATE 1\ntarget dho900-recovery\nkey 1\nsig 2\n\nimage")
+        r = self.run_verify(str(self.file))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertNotIn("statement", r.stdout)
 
 
 class ReleaseSourcesSumsTests(unittest.TestCase):
@@ -269,6 +332,14 @@ class SigningJobTests(unittest.TestCase):
         self.assertTrue(self.run_of("push", "refs/tags/v0.2.4", "image.yml"))
         self.assertIn("id-token: write", self.job)
         self.assertIn("tags: ['v*']", self.text)
+
+    def test_the_release_statement_is_signed_in_the_release_environment_after_the_image_attestation(self):
+        self.assertIn("    environment: release\n", self.job)
+        steps = [self.job.index(s) for s in ("id: image-provenance", "secrets.OOS_RELEASE_KEY", "--release-key",
+                                             '"$upd" verify', "id: provenance")]
+        self.assertEqual(steps, sorted(steps), "image attestation, statement, check, then every file")
+        self.assertNotIn("secrets.OOS_RELEASE_KEY", self.text[:self.text.index("\n  draft-release:\n")])
+        self.assertNotIn("cp built/boot/out/oos-dev.oosupd", self.job, "the package of the release is the re-packed one")
 
     def test_nothing_else_signs(self):
         for event, ref, workflow in (

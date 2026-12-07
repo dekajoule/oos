@@ -123,6 +123,7 @@ jobs:
             kernel/out/base/SHA256SUMS
             kernel/out/base/config
             sources.sha256
+            fpgad/target/release/oos-update
           if-no-files-found: error
       # After the image: its scripts and programs in containers and virtual machines, without a scope. From the
       # weekly run or by hand with `sims`, and when this file changes on a branch (a test of this step); never for a
@@ -170,17 +171,21 @@ jobs:
   # version. Nothing is published: the maintainer looks at the draft, adds the sources that a release carries
   # (tools/release-sources.sh names them, and the notes of the draft list them), and publishes it.
   # The attestation (ADR 0103) is signed with a token of this job only: id-token for the signing certificate of this
-  # workflow at the tag, attestations to store it on GitHub. No key of our own. Only a tag push of this file itself
+  # workflow at the tag, attestations to store it on GitHub; no key of ours for it. Only a tag push of this file itself
   # signs: in a call (workflow_call) the github context is the caller's, its event, ref and workflow_ref, so a Weekly
   # started by hand on a tag fails the event, and a caller started by the push of a tag fails workflow_ref, which then
   # names the caller's file (a re-run keeps all three)
+  # The release statement (ADR 0106) is signed with the release key, the secret OOS_RELEASE_KEY of the environment
+  # `release`, which only tags v* may use and the maintainer approves. On arm64, so the oos-update the image job built
+  # for its host runs here
   draft-release:
     needs: image
     if: >-
       github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
       github.workflow_ref == format('{0}/.github/workflows/image.yml@{1}', github.repository, github.ref)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
+    environment: release
     permissions:
       contents: write
       id-token: write
@@ -193,6 +198,40 @@ jobs:
         with:
           name: oos-image-ARM64
           path: built
+      - name: The image of the release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir release
+          cp built/boot/out/oos-dev.img "release/oos-${TAG#v}.img"
+      # the image's own attestation first: the release statement names its bundle (ADR 0106)
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: image-provenance
+        with:
+          subject-path: release/oos-*.img
+      # the package again from the same image, the same build id and the community key, now with the release
+      # statement; checked by the oos-update of this build, whose keys/release.pub must take it
+      - name: The update package with its release statement
+        env:
+          TAG: ${{ github.ref_name }}
+          BUNDLE: ${{ steps.image-provenance.outputs.bundle-path }}
+          OOS_RELEASE_KEY: ${{ secrets.OOS_RELEASE_KEY }}
+        run: |
+          version=${TAG#v}
+          upd=built/fpgad/target/release/oos-update
+          chmod +x "$upd"
+          [ -n "$OOS_RELEASE_KEY" ] || { echo "::error::no OOS_RELEASE_KEY in the environment release"; exit 1; }
+          key=$RUNNER_TEMP/release.key
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$OOS_RELEASE_KEY" > "$key")
+          header() { head -c 4096 built/boot/out/oos-dev.oosupd | sed -n "s/^$1 //p" | head -1; }
+          "$upd" pack --image "release/oos-$version.img" --build "$(header build)" --kernel "$(header kernel)" \
+            --key keys/community-signing.key --release "$TAG" \
+            --attestation "$(sha256sum "$BUNDLE" | cut -d' ' -f1)" --release-key "$key" \
+            --out "release/oos-$version.oosupd"
+          "$upd" verify "release/oos-$version.oosupd" | tee verify.txt
+          grep -q "^provenance: release $TAG of dekajoule/oos (.*, attestation $(sha256sum "$BUNDLE" | cut -c1-16))$" \
+            verify.txt || { echo "::error::the release statement does not check with keys/release.pub"; exit 1; }
       - name: The files of the release, their checksums, the notes
         env:
           TAG: ${{ github.ref_name }}
@@ -210,9 +249,6 @@ jobs:
               exit 1
             }
           done
-          mkdir release
-          cp built/boot/out/oos-dev.img "release/oos-$version.img"
-          cp built/boot/out/oos-dev.oosupd "release/oos-$version.oosupd"
           cp built/boot/out/*.GEL release/
           (cd release && sha256sum -- * > SHA256SUMS)
           # what the attestation names: every file of the draft, SHA256SUMS too, and the source archives the build
@@ -225,7 +261,9 @@ jobs:
             echo
             echo "---"
             echo
-            echo "Built by CI from the tag, on arm64, signed with the community key of the repository."
+            echo "Built by CI from the tag, on arm64, signed with the community key of the repository. The update"
+            echo "package carries a release statement signed with the release key (ADR 0106), which OOS checks"
+            echo "itself; oos-$version.img.sigstore.json is the attestation of the image it names."
             echo "Every file built here (not the attached .sigstore.json bundle) and every source archive but"
             echo "the Ubuntu source packages has a build-provenance attestation of this workflow at this tag;"
             echo "check a download with"
@@ -246,12 +284,16 @@ jobs:
         id: provenance
         with:
           subject-checksums: subjects.sha256
-      # the signed bundle goes with the release, for `gh attestation verify --bundle` without GitHub's list
-      - name: The attestation beside the files
+      # the signed bundles go with the release, for `gh attestation verify --bundle` without GitHub's list, the
+      # image's for tools/release-verify.py to hold the package's release statement to
+      - name: The attestations beside the files
         env:
           BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          IMAGE_BUNDLE: ${{ steps.image-provenance.outputs.bundle-path }}
           TAG: ${{ github.ref_name }}
-        run: cp "$BUNDLE" "release/oos-${TAG#v}.sigstore.json"
+        run: |
+          cp "$BUNDLE" "release/oos-${TAG#v}.sigstore.json"
+          cp "$IMAGE_BUNDLE" "release/oos-${TAG#v}.img.sigstore.json"
       - name: The draft
         env:
           GH_TOKEN: ${{ github.token }}
