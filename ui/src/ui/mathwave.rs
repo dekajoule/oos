@@ -18,7 +18,29 @@ pub(super) struct Signal {
     pub input: crate::wave::SampleKind,
     pub t0: f64,
     pub dt: f64,
-    pub v: Arc<Vec<f32>>,
+    pub v: Samples,
+}
+/// The samples of a math source or result. A channel of the acquired frame stays in the frame (`Raw::frame`): the job
+/// shares the frame, so the frame loop does not copy a deep record (10 M points) for each math step.
+#[derive(Clone)]
+pub(super) enum Samples {
+    Owned(Arc<Vec<f32>>),
+    /// channel `.1` of the frame, whole
+    Frame(Arc<crate::board::Frame>, usize),
+}
+impl std::ops::Deref for Samples {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        match self {
+            Samples::Owned(v) => v,
+            Samples::Frame(f, c) => &f.ch[*c],
+        }
+    }
+}
+impl From<Vec<f32>> for Samples {
+    fn from(v: Vec<f32>) -> Samples {
+        Samples::Owned(Arc::new(v))
+    }
 }
 struct Job {
     slot: usize,
@@ -163,7 +185,7 @@ fn compute_job(job: &Job) -> Result<Signal, &'static str> {
                 input: crate::wave::SampleKind::Raw,
                 t0: 0.0,
                 dt: df,
-                v: Arc::new(spectrum.iter().map(|&v| oos_dsp::math::dbv(v) as f32).collect()),
+                v: spectrum.iter().map(|&v| oos_dsp::math::dbv(v) as f32).collect::<Vec<_>>().into(),
             });
         }
         let b = aligned.get(1).map_or(&[][..], |x| x.1.as_slice());
@@ -175,7 +197,7 @@ fn compute_job(job: &Job) -> Result<Signal, &'static str> {
         }
         v
     };
-    Ok(Signal { input, t0: start, dt, v: Arc::new(v) })
+    Ok(Signal { input, t0: start, dt, v: v.into() })
 }
 
 impl Ui {
@@ -360,14 +382,14 @@ impl Ui {
                     input: if r.peak { crate::wave::SampleKind::Peak } else { r.input },
                     t0: self.source_time_origin(WaveId::Ch(id), raw.t0 - raw.i0 as f64 * raw.frame.dt),
                     dt: raw.frame.dt,
-                    v: Arc::new(raw.frame.ch[id].clone()),
+                    v: Samples::Frame(Arc::clone(&raw.frame), id),
                 }));
             }
             return Some(Arc::new(Signal {
                 input: self.wave_input(r, WaveId::Ch(id)),
                 t0: self.source_time_origin(WaveId::Ch(id), r.t0),
                 dt: r.dt,
-                v: Arc::new(r.ch[id].clone()),
+                v: r.ch[id].clone().into(),
             }));
         }
         if id < MATH_REF_BASE {
@@ -378,7 +400,7 @@ impl Ui {
             input: r.input,
             t0: self.source_time_origin(WaveId::Ref(id - MATH_REF_BASE), r.t0),
             dt: r.dt,
-            v: Arc::clone(&r.v),
+            v: Samples::Owned(Arc::clone(&r.v)),
         }))
     }
 
@@ -433,26 +455,10 @@ impl Ui {
             }
         }
         let key = key?;
-        let mut inputs = Vec::new();
-        for id in self.math_inputs(k)? {
-            let Some(w) = self.math_source_record(id, k) else {
-                return Ok(None);
-            };
-            if w.v.is_empty() || !w.dt.is_finite() || w.dt <= 0.0 {
-                return Err("Source has no data");
-            }
-            inputs.push((id, w));
-        }
-        let large = inputs.iter().any(|(_, w)| w.v.len() > BACKGROUND);
-        let job = Job {
-            slot: k,
-            key,
-            fft: fft.then_some(settings),
-            config: self.m.math_ch(k),
-            expr: self.m.math_expr[k].clone(),
-            inputs,
+        let Some(job) = self.math_job(k, key, fft.then_some(settings))? else {
+            return Ok(None);
         };
-        if large {
+        if job.inputs.iter().any(|(_, w)| w.v.len() > BACKGROUND) {
             let mut state = self.math.state.borrow_mut();
             let _ = state.worker.get_or_insert_with(open_worker).submit(job);
             return Ok(last(&state));
@@ -464,6 +470,23 @@ impl Ui {
             state.last_fft[k] = Some((settings, s.clone()));
         }
         signal.map(Some)
+    }
+
+    /// The job that computes math channel `k` for `key`, its sources shared, not copied (`Samples`); none while a
+    /// source has no record.
+    fn math_job(&self, k: usize, key: u64, fft: Option<u64>) -> Result<Option<Job>, &'static str> {
+        let mut inputs = Vec::new();
+        for id in self.math_inputs(k)? {
+            let Some(w) = self.math_source_record(id, k) else {
+                return Ok(None);
+            };
+            if w.v.is_empty() || !w.dt.is_finite() || w.dt <= 0.0 {
+                return Err("Source has no data");
+            }
+            inputs.push((id, w));
+        }
+        let (config, expr) = (self.m.math_ch(k), self.m.math_expr[k].clone());
+        Ok(Some(Job { slot: k, key, fft, config, expr, inputs }))
     }
 
     /// The settings that make math channel `k`'s samples, without the record they are made from, with those of the
@@ -519,7 +542,7 @@ mod tests {
         let ui = refs();
         let w = ui.math_record(0).unwrap().unwrap();
         assert_eq!((w.t0, w.dt), (-1.5, 1.0));
-        assert_eq!(w.v.as_slice(), &[0.5, -0.5, -1.5, -2.5]);
+        assert_eq!(&w.v[..], &[0.5, -0.5, -1.5, -2.5]);
         let same = ui.math_record(0).unwrap().unwrap();
         assert!(Arc::ptr_eq(&w, &same));
     }
@@ -642,6 +665,64 @@ mod tests {
         ui.last[0] = Some(rec);
         let s = ui.math_source_record(0, 0).unwrap();
         assert_eq!((s.input, s.dt, s.v.len()), (crate::wave::SampleKind::HiRes, 1e-3, 128));
+    }
+
+    /// The newest record over a frame of channels 1 and 2 (`a`, `b`, `dt` apart), as the hardware hands it over.
+    fn frame_record(ui: &mut Ui, a: Vec<f32>, b: Vec<f32>, dt: f64) -> Arc<crate::board::Frame> {
+        let n = a.len();
+        let frame = Arc::new(crate::board::Frame { ch: [a, b, Vec::new(), Vec::new()], dt, ..Default::default() });
+        let mut rec = Ui::blank_record();
+        rec.dt = dt * n as f64 / 100.0;
+        rec.ch[..2].fill(vec![0.0; 100]);
+        rec.raw = Some(crate::wave::Raw { frame: Arc::clone(&frame), i0: 0, i1: n, t0: 0.0, conditioned: true });
+        ui.last[0] = Some(rec);
+        frame
+    }
+
+    // Break it catches: the frame loop copies a channel of a 10 M point record into the math job on every step.
+    #[test]
+    fn math_over_a_deep_record_shares_the_frame_with_its_job() {
+        let mut ui = refs();
+        let n = 10_000_000;
+        let frame = frame_record(&mut ui, vec![1.5; n], vec![0.5; n], 1e-9);
+        (ui.m.math, ui.m.math_a, ui.m.math_b) = (MathOp::Sub, 0, 1);
+        let job = ui.math_job(0, ui.math_key(0).unwrap(), None).unwrap().unwrap();
+        assert_eq!(job.inputs.len(), 2);
+        for (c, (id, w)) in job.inputs.iter().enumerate() {
+            assert!(*id == c && matches!(&w.v, Samples::Frame(f, i) if Arc::ptr_eq(f, &frame) && *i == c));
+            assert_eq!(w.v.as_ptr(), frame.ch[c].as_ptr(), "the job reads the frame's own samples");
+        }
+        drop(job);
+        assert!(ui.math_record(0).unwrap().is_none(), "computed in the background");
+        ui.math.state.borrow_mut().worker.as_mut().unwrap().wait_ready().unwrap();
+        let w = ui.math_record(0).unwrap().unwrap();
+        assert!(w.v.len() == n && w.v.iter().all(|&v| v == 1.0));
+    }
+
+    /// Math on the frame's channels gives, bit for bit, what it gave on copies of them.
+    #[test]
+    fn math_on_the_shared_frame_equals_math_on_a_copy() {
+        let mut ui = refs();
+        let a: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.05).sin() + 1.2).collect();
+        let b: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.02).cos() * 0.5 + 1.0).collect();
+        frame_record(&mut ui, a, b, 1e-6);
+        ui.m.math_lin = (2.0, -0.5);
+        let ops = [MathOp::Add, MathOp::Sub, MathOp::Mul, MathOp::Div, MathOp::Lin, MathOp::Diff, MathOp::Intg];
+        for op in ops.into_iter().chain([MathOp::Lpf, MathOp::Sqrt, MathOp::Fft, MathOp::Expr]) {
+            (ui.m.math, ui.m.math_a, ui.m.math_b) = (op, 0, 1);
+            ui.m.math_expr[0] = "2*CH1-CH2".into();
+            let shared = ui.math_job(0, 0, None).unwrap().unwrap();
+            assert!(shared.inputs.iter().all(|(_, w)| matches!(w.v, Samples::Frame(..))), "{op:?}");
+            let copy = |w: &Signal| Signal { input: w.input, t0: w.t0, dt: w.dt, v: w.v.to_vec().into() };
+            let copied = Job {
+                inputs: shared.inputs.iter().map(|(id, w)| (*id, Arc::new(copy(w)))).collect(),
+                expr: shared.expr.clone(),
+                ..shared
+            };
+            let (x, y) = (compute_job(&shared).unwrap(), compute_job(&copied).unwrap());
+            assert_eq!((x.input, x.t0.to_bits(), x.dt.to_bits()), (y.input, y.t0.to_bits(), y.dt.to_bits()), "{op:?}");
+            assert!(x.v.len() > 1 && x.v.iter().map(|v| v.to_bits()).eq(y.v.iter().map(|v| v.to_bits())), "{op:?}");
+        }
     }
 
     #[test]
