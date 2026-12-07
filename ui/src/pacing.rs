@@ -22,7 +22,8 @@ pub const FALLBACK: Duration = Duration::from_millis(50);
 pub const DIVISOR: u64 = 3;
 
 /// The period of a step now (µs): `TIMER` on the timer, `DIVISOR` vblanks on the flip clock (`set_period`). What the
-/// screen's work may take in a step follows from it (`Ui::fast_budget`).
+/// screen's work may take in a step follows from it (`Ui::fast_budget`), and what the deposit workers admit
+/// (`period_ns`).
 static PERIOD_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(33_333);
 
 /// The period of a step: on the flip clock `DIVISOR` vblanks of a panel of `refresh_hz`, else (None, or a refresh that
@@ -42,6 +43,11 @@ pub fn period_us_of(refresh_hz: Option<f64>) -> u32 {
 /// The period of a step now (ms).
 pub fn period_ms() -> f32 {
     PERIOD_US.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0
+}
+
+/// The period of a step now (ns): the time the deposit workers' admission is for (`drawpipe::Pipe::admit`).
+pub fn period_ns() -> u64 {
+    PERIOD_US.load(std::sync::atomic::Ordering::Relaxed) as u64 * 1000
 }
 
 /// `period_ms` for a refresh (`set_period`).

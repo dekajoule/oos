@@ -244,7 +244,7 @@ fn hostile_device_trees() {
 /// state; an image entry has a length above zero; the segments start at a whole GiB at or above the first.
 #[test]
 fn hostile_update_state() {
-    let entry = |build: &str, tag: u8| Entry { build: build.into(), sha256: [tag; 32], len: 30_689_280 };
+    let entry = |build: &str, tag: u8| Entry { build: build.into(), sha256: [tag; 32], len: 30_689_280, release: None };
     let state = State {
         current: Some(entry("20261105-165012", 1)),
         previous: Some(entry("20261101-120000 older", 2)),
@@ -278,5 +278,57 @@ fn hostile_update_state() {
             return Err(format!("segments from {from:#x}"));
         }
         Ok(())
+    });
+}
+
+/// `release::provenance` (ADR 0106): the statement lines of a header signed with a package key, which anyone can do
+/// with the public community key. It returns for any lines, a refusal says why, and it names a release only for the
+/// statement the release key signed.
+#[test]
+fn hostile_release_statements() {
+    use super::release::{provenance, Provenance};
+    let rk = [ed25519::public_key(&[7; 32])];
+    let rel = pkg::Release { seed: [7; 32], tag: "v0.3.0", attestation: [0xab; 32] };
+    let good =
+        pkg::build_release(&SEED, &rel, "20261207-120000", "6.12.115+", b"image", &[("trial", "kexec")]).unwrap();
+    let base = pkg::verify(&good, &[pk()]).unwrap().0.manifest;
+    let lines = |m: &pkg::Manifest| m.extra.iter().map(|(k, v)| format!("{} {}\n", k, v)).collect::<String>();
+    let statement = lines(&base);
+    let (head, rsig) = statement.split_at(statement.find("rsig ").unwrap());
+    let seeds: Vec<String> = vec![
+        statement.clone(),
+        format!("{}{}", statement, statement),                      // duplicated
+        format!("{}{}", rsig, head),                                // reordered
+        format!("{}{}", head, &rsig[..rsig.len() / 2]),             // truncated signature
+        format!("{}rsig {}\n", head, rsig[5..].replace(' ', "  ")), // a second space
+        statement.replace("release v0.3.0", &format!("release v1.2.{}", "9".repeat(3000))), // oversized
+        statement.replace("release v0.3.0", "release v0.3.0\u{202e}x"),
+        statement.replace("release v0.3.0", "release "),
+        statement.replace("release v0.3.0", "release v0.3.0 v0.4.0"),
+        statement.replace("attestation ", "attestation  "),
+        format!("trial kexec\nrelease v0.3.0\n{}", rsig),
+    ];
+    let seeds: Vec<&[u8]> = seeds.iter().map(|s| s.as_bytes()).collect();
+    run("update::release::provenance", &seeds, 8, |b| {
+        let Ok(text) = std::str::from_utf8(b) else { return Ok(()) };
+        let mut m = base.clone();
+        m.extra.clear();
+        for l in text.lines() {
+            // a header line as verify_header reads it: a name, a space, the value
+            let Some((k, v)) = l.split_once(' ') else { return Ok(()) };
+            m.extra.push((k.into(), v.into()));
+        }
+        let Ok(p) = pkg::sign_manifest(&SEED, &m, b"image") else { return Ok(()) };
+        let Ok(h) = pkg::verify_header(&p, &[pk()]) else { return Ok(()) };
+        let signed = lines(&h.manifest) == statement;
+        match provenance(&h.manifest, &rk) {
+            Ok(Provenance::Release { .. }) if !signed => {
+                Err(format!("named a release the release key never signed: {:?}", h.manifest.extra))
+            }
+            Ok(Provenance::Release { .. }) => Ok(()),
+            _ if signed => Err("did not take the statement the release key signed".into()),
+            Err(e) if e.is_empty() => Err("refused without a message".into()),
+            _ => Ok(()),
+        }
     });
 }

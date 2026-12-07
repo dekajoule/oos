@@ -5,7 +5,7 @@
 
 use super::{liverun::SimPort, plan, port::Hw, settings, Loop};
 use crate::board::{lock, pipe, HwShared, Shared, Slow};
-use crate::drawpipe::ledger::{Charge, Ledger, Owner};
+use crate::drawpipe::ledger::{Charge, Ledger, Owner, Reservation};
 use crate::model::{tscales, Model};
 use oos_hal::dho::sim::{unit, Event, Scene, Unit, View};
 use std::cell::RefCell;
@@ -25,15 +25,29 @@ struct Grants {
     held: Mutex<Vec<Charge>>,
     /// what happens meanwhile, injected into the next `help` (the thread draws while it waits for the workers)
     inject: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// each admission funded from `ledger` (`Ledger::reserve`), declined while its readers' bound is full
+    fund: AtomicBool,
+    /// the records granted by the reservation each fed batch brought (`fund`)
+    fed: Mutex<Vec<u32>>,
+    /// readers that draw each batch while the next one is read: a batch fed is charged until the next comes
+    lag: AtomicBool,
 }
 
 impl pipe::Workers for Grants {
     fn accepting(&self) -> bool {
         true
     }
-    fn grant(&self, cap: u32) -> u32 {
+    fn admit(&self, cap: u32, _: u32, _: usize, ahead: bool) -> Option<(u32, pipe::Reservation)> {
         self.caps.lock().unwrap().push(cap);
-        self.grant.load(Relaxed).min(cap)
+        let n = self.grant.load(Relaxed).min(cap);
+        if !self.fund.load(Relaxed) {
+            return Some((n, Default::default()));
+        }
+        let r = if ahead { Some(self.ledger.pending(n)) } else { self.ledger.reserve(n) };
+        r.map(|r| (n, pipe::Reservation::new(Box::new(r))))
+    }
+    fn blocked(&self) {
+        self.ledger.block();
     }
     fn lent(&self) -> usize {
         self.ledger.charged(Owner::Samples)
@@ -42,9 +56,20 @@ impl pipe::Workers for Grants {
         self.back.lock().unwrap().pop()
     }
     fn feed(&self, feed: pipe::Feed) {
-        if self.keep.load(Relaxed) {
-            self.held.lock().unwrap().extend(self.ledger.charge(Owner::Samples));
+        // drawn at once: its buffer goes back with the charge reserved for it
+        let reserved = feed.reservation.into_any().and_then(|r| r.downcast::<Reservation>().ok());
+        if let Some(r) = reserved {
+            self.fed.lock().unwrap().push(r.granted());
+            r.unused();
         }
+        let mut held = self.held.lock().unwrap();
+        if self.lag.load(Relaxed) {
+            held.drain(..).for_each(Charge::release);
+        }
+        if self.keep.load(Relaxed) || self.lag.load(Relaxed) {
+            held.extend(self.ledger.charge(Owner::Samples));
+        }
+        drop(held);
         self.back.lock().unwrap().push(feed.raw.into_any());
     }
     fn help(&self, _: &mut pipe::Helper) -> bool {
@@ -251,6 +276,22 @@ fn run_after_stop_waits_until_every_buffer_is_released() {
     }
 }
 
+// Break it catches: a STOP while a RUN waits at the start gate (arming still paused from the STOP before) read as
+// running, in normal mode and in roll
+#[test]
+fn a_stop_while_run_waits_at_the_start_gate_is_not_running() {
+    use crate::board::policy::capture::Stop;
+    for roll in [false, true] {
+        let mut r = Run::new(5);
+        let read = r.stop_with_a_buffer_held(roll);
+        r.passes_wait(1, read);
+        assert_eq!(r.l.stop.stop_seen(), Stop::Running, "roll {roll}: the RUN was taken");
+        lock(&r.l.out).hold = true;
+        r.l.pass();
+        assert_eq!(r.l.stop.stop_seen(), Stop::Unarmed, "roll {roll}: nothing armed since the STOP before");
+    }
+}
+
 /// The wait holds when the RUN after the STOP is in roll mode too, which does not go through the batches.
 #[test]
 fn roll_after_stop_waits_until_every_buffer_is_released() {
@@ -304,4 +345,133 @@ fn a_start_clears_the_line_of_a_wait_before_an_earlier_stop() {
     lock(&r.l.out).hold = false;
     r.pass(5, 5);
     assert!(r.l.n > read && lock(&r.l.out).status.is_empty(), "started, the line of the earlier wait cleared");
+}
+
+/// The hardware read-out counts of the last pass: (played, registers written).
+fn arms(u: &Rc<RefCell<Unit>>) -> (Vec<u32>, bool) {
+    let u = u.borrow();
+    let played = u.trace.iter().filter_map(|e| match e {
+        Event::Played { first, last, .. } => Some(last - first + 1),
+        _ => None,
+    });
+    (played.collect(), u.trace.iter().any(|e| matches!(e, Event::Write { .. })))
+}
+
+// Break it catches (ADR 0088 decision 2; draw-pipeline plan, step 3b): a fresh batch armed although the workers'
+// ledger refused its charge (it would be read and left out for want of a buffer); an opportunity given up uncounted;
+// or a source that stays unarmed once a buffer is back.
+#[test]
+fn a_withheld_charge_gives_zero_arms() {
+    let mut r = Run::new(5);
+    plan::force_prearm(Some(false));
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 1);
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(arms(&r.u).0, vec![5]);
+    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.charged(Owner::Samples)), ((0, 0), 0));
+    // a reader holds the one buffer: the pass waits its bound, arms nothing and counts the opportunity
+    let held = r.workers.ledger.charge(Owner::Samples).expect("room");
+    r.u.borrow_mut().trace.clear();
+    let read = r.l.n;
+    r.l.pass();
+    assert_eq!((arms(&r.u), r.l.n), ((vec![], false), read), "armed without a funded admission");
+    assert_eq!(r.workers.ledger.admissions(), (1, 0));
+    // back: the next pass arms and reads
+    held.release();
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(arms(&r.u).0, vec![5]);
+    assert_eq!(r.workers.ledger.failed(), 0);
+}
+
+// Break it catches (unit acceptance of #912, 1ch-1us 24 % fewer records a second): a batch armed ahead only when the
+// readers are already done with the one before, so arm and fill no longer overlap their drawing; or its read not held
+// while they still hold every buffer. The successor is armed with the batch just read, funded before its read.
+#[test]
+fn a_batch_armed_ahead_is_funded_before_its_read() {
+    let mut r = Run::new(5);
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 1);
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(arms(&r.u).0, vec![5]);
+    assert!(r.l.armed.is_some(), "armed ahead with the batch just read");
+    // a reader holds the one buffer: the batch armed ahead is not read and stays armed
+    let held = r.workers.ledger.charge(Owner::Samples).expect("room");
+    r.u.borrow_mut().trace.clear();
+    let read = r.l.n;
+    r.l.pass();
+    assert_eq!((arms(&r.u), r.l.n, r.l.armed.is_some()), ((vec![], false), read, true), "read unfunded");
+    assert_eq!(r.workers.ledger.admissions(), (1, 0));
+    held.release();
+    r.pass(5, 5);
+    assert_eq!((r.workers.fed.lock().unwrap().clone(), r.workers.ledger.admissions()), (vec![5, 5], (1, 0)));
+}
+
+// Break it catches (unit acceptance of #912): under steady dense CH1 load, with readers that draw each batch while the
+// next is read (the pool's two reader places in use), a prearm declined because the batch before still holds its
+// place, or a successor shortened by a backlog the reader places already bound: its read is funded while the batch
+// fed before it is still with the readers (one charge held), at most two grants in flight. As on main
+// before the ledger: every pass reads the batch armed ahead and arms the next, at the full grant.
+#[test]
+fn prearm_overlaps_the_drawing_of_the_batch_before() {
+    let mut r = Run::new(190);
+    r.workers.fund.store(true, Relaxed);
+    r.workers.lag.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    for _ in 0..8 {
+        r.pass(190, 190);
+        assert_eq!(r.workers.ledger.charged(Owner::Samples), 1, "the batch before still with its readers");
+    }
+    assert_eq!(*r.workers.fed.lock().unwrap(), vec![190; 8]);
+    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.failed()), ((0, 0), 0));
+}
+
+// Break it catches (review of #912): the successor's admission at prearm taking the place of the admission of the batch
+// being read, so that batch's reservation would be cancelled and the successor's fed with it. The order in a pass:
+// `Armed::consumed` hands the read batch's reservation to `BatchRun::reserved` before `BatchRun::take` arms ahead.
+#[test]
+fn a_prearm_keeps_the_reservation_of_the_batch_being_read() {
+    let mut r = Run::new(5);
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    // admitted with 5 before the arm, its successor with 190 before the prearm
+    r.workers.after_read.store(190, Relaxed);
+    r.pass(5, 190);
+    assert_eq!(*r.workers.fed.lock().unwrap(), vec![5], "the read batch fed with its own reservation");
+    // the successor's is funded before its read
+    assert_eq!((r.workers.ledger.admissions(), r.workers.ledger.charged(Owner::Samples)), ((0, 0), 0));
+    r.pass(190, 190);
+    assert_eq!(*r.workers.fed.lock().unwrap(), vec![5, 190], "the batch armed ahead fed with the prearm's");
+    assert_eq!(r.workers.ledger.admissions(), (0, 0), "nothing cancelled");
+}
+
+// Break it catches (review of #912): a pass the workers did not fund losing the batch the pass before read, so a STOP
+// during its wait found nothing to read again and kept the compressed pairs instead of the raw newest record.
+#[test]
+fn an_unfunded_pass_keeps_the_last_batch_for_the_stop_replay() {
+    let mut r = Run::new(5);
+    lock(&r.l.out).want.as_mut().unwrap().compress = 4;
+    r.workers.fund.store(true, Relaxed);
+    r.workers.keep.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    // two batches read, nothing armed ahead (live compression arms none: a batch armed ahead would write the ring a
+    // STOP reads again, `plan::prearm_keeps_replay`); their readers hold both charges
+    r.l.pass();
+    r.l.pass();
+    assert!(!r.l.armed.is_some() && r.l.batch.fresh.is_some());
+    assert_eq!(r.workers.ledger.charged(Owner::Samples), 2);
+    // STOP during the wait of the next pass, which arms and reads nothing
+    let out = r.l.out.clone();
+    *r.workers.inject.lock().unwrap() = Some(Box::new(move || lock(&out).hold = true));
+    let read = r.l.n;
+    r.l.pass();
+    assert_eq!((r.l.n, r.workers.ledger.charged(Owner::Samples)), (read, 2), "armed or read without funding");
+    assert!(r.l.batch.fresh.is_some(), "the last batch read is still the one a STOP reads again");
+    // the STOP reads the newest record of that batch again, raw
+    lock(&r.l.out).queue.clear();
+    r.l.pass();
+    let g = lock(&r.l.out);
+    assert!(g.frame.reread && g.queue.iter().any(|f| f.reread), "STOP kept the compressed pairs");
 }

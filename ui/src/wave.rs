@@ -709,12 +709,13 @@ impl Source {
         }
     }
 
-    /// Hardware source: takes the newest `max` queued frames but the newest one (the fast display path draws them;
-    /// the newest stays for `acquire`, which makes the full record for measurements, decoding and history). Older
-    /// ones, and those of settings the screen has left, are dropped and counted under their cause (`drain_queue`).
-    pub fn drain_newest(&mut self, max: usize) -> Vec<crate::board::Frame> {
+    /// Hardware source: takes the queued frames but the newest one, oldest first and at most the queue's bound
+    /// `board::QUEUE_MAX` (the fast display path draws them; the newest stays for `acquire`, which makes the full
+    /// record for measurements, decoding and history). Those of settings the screen has left are dropped and counted
+    /// as an obsolete view (`drain_queue`); none is left out for the screen's pace.
+    pub fn drain_newest(&mut self) -> Vec<crate::board::Frame> {
         if let Source::Hw { shared, .. } = self {
-            return drain_queue(&mut hw(shared), max, crate::board::pipe::counters());
+            return drain_queue(&mut hw(shared), crate::board::QUEUE_MAX, crate::board::pipe::counters());
         }
         Vec::new()
     }
@@ -1583,10 +1584,10 @@ mod tests {
     }
 }
 
-/// `Source::drain_newest` on the shared state `g`, counting into `c`: frames of settings the screen has left and the
-/// older ones it does not take this step are dropped, each under its cause.
+/// `Source::drain_newest` on the shared state `g`, counting into `c`: frames of settings the screen has left are
+/// dropped as an obsolete view; of the others but the newest it takes the oldest `max`, and the rest stays queued for
+/// the next step (draw-pipeline plan, step 3b: draining never leaves an admitted record out as not taken).
 fn drain_queue(g: &mut crate::board::Shared, max: usize, c: &crate::board::pipe::Counters) -> Vec<crate::board::Frame> {
-    use crate::board::pipe::Cause;
     // the thread decodes no more than this of a batch (the record takes one more)
     g.take = max + 1;
     let stamp = g.stamp;
@@ -1594,13 +1595,10 @@ fn drain_queue(g: &mut crate::board::Shared, max: usize, c: &crate::board::pipe:
     // leave uncounted (`Frame::queue_counts`)
     let stale = g.queue.iter().filter(|f| f.stamp != stamp && f.queue_counts()).count() as u64;
     g.queue.retain(|f| f.stamp == stamp);
-    let n = g.queue.len().saturating_sub(1);
-    let skip = n.saturating_sub(max);
-    let untaken = g.queue.drain(..skip).filter(|f| f.queue_counts()).count() as u64;
-    g.dropped += stale + untaken;
-    c.exclude(Cause::ObsoleteView, stale);
-    c.exclude(Cause::NotTaken, untaken);
-    g.queue.drain(..n - skip).collect()
+    g.dropped += stale;
+    c.exclude(crate::board::pipe::Cause::ObsoleteView, stale);
+    let n = g.queue.len().saturating_sub(1).min(max);
+    g.queue.drain(..n).collect()
 }
 
 #[cfg(test)]
@@ -1608,28 +1606,29 @@ mod request_tests {
     use super::*;
 
     /// The screen's drain counts what it leaves out under its cause (ADR 0088 decision 7): frames of settings it has
-    /// left as an obsolete view, older frames it does not take this step as not taken. Own counters, so no other test
-    /// adds to them.
+    /// left as an obsolete view. Frames beyond what it takes this step stay queued, oldest first, none left out as not
+    /// taken (draw-pipeline plan, step 3b). Own counters, so no other test adds to them.
     #[test]
-    fn the_drain_counts_stale_and_untaken_frames_by_cause() {
+    fn the_drain_counts_stale_frames_and_keeps_the_overflow() {
         use crate::board::pipe::{Cause, Counters};
         let c = Counters::default();
         let mut g = crate::board::Shared { stamp: 2, ..Default::default() };
-        let frame = |stamp| crate::board::Frame { stamp, ..Default::default() };
+        let frame = |stamp, seq| crate::board::Frame { stamp, seq, ..Default::default() };
         // two frames of the settings before, then six of the current ones
-        g.queue.extend([frame(1), frame(1)]);
-        g.queue.extend((0..6).map(|_| frame(2)));
-        // the screen takes 3 this step: of the 5 current ones before the newest, 2 are not taken
+        g.queue.extend([frame(1, 0), frame(1, 1)]);
+        g.queue.extend((2..8).map(|s| frame(2, s)));
+        // the screen takes 3 this step: the oldest 3 of the 5 current ones before the newest, 2 stay for the next
         let got = drain_queue(&mut g, 3, &c);
-        assert_eq!((got.len(), g.queue.len(), g.take), (3, 1, 4));
-        assert!(got.iter().all(|f| f.stamp == 2));
+        assert_eq!((got.iter().map(|f| f.seq).collect::<Vec<_>>(), g.queue.len(), g.take), (vec![2, 3, 4], 3, 4));
         let (named, total) = c.by_cause();
-        assert_eq!((named[Cause::ObsoleteView as usize], named[Cause::NotTaken as usize], total), (2, 2, 4));
-        assert_eq!((g.dropped, c.read().2), (4, 4));
+        assert_eq!((named[Cause::ObsoleteView as usize], named[Cause::NotTaken as usize], total), (2, 0, 2));
+        assert_eq!((g.dropped, c.read().2), (2, 2));
+        let got = drain_queue(&mut g, 3, &c);
+        assert_eq!((got.iter().map(|f| f.seq).collect::<Vec<_>>(), g.queue.len(), c.by_cause().1), (vec![5, 6], 1, 2));
     }
 
-    /// A re-read frame (STOP's raw read of the newest frame) leaves the drain uncounted, stale or not taken: it was
-    /// never an acquisition of its own (a STOP held setting change can move the stamp past it).
+    /// A re-read frame (STOP's raw read of the newest frame) leaves the drain uncounted, stale or taken: it was never
+    /// an acquisition of its own (a STOP held setting change can move the stamp past it).
     #[test]
     fn the_drain_never_counts_a_reread() {
         use crate::board::pipe::Counters;
@@ -1640,15 +1639,15 @@ mod request_tests {
         g.queue.extend([frame(1, true), frame(2, false)]);
         assert!(drain_queue(&mut g, 3, &c).is_empty());
         assert_eq!((c.by_cause().1, g.dropped, g.queue.len()), (0, 0, 1));
-        // a current re-read among frames the screen does not take: also not counted
+        // a current re-read taken, the frames beyond the take left queued: none counted
         g.queue.clear();
         g.queue.extend([frame(2, true), frame(2, false), frame(2, false), frame(2, false)]);
         assert_eq!(drain_queue(&mut g, 1, &c).len(), 1);
-        assert_eq!((c.by_cause().1, g.dropped), (1, 1));
+        assert_eq!((c.by_cause().1, g.dropped, g.queue.len()), (0, 0, 3));
     }
 
     // Break it catches (draw-pipeline plan, step 2a): the drain counting a record the deposit workers count with their
-    // batch (`Frame::drawn`) as an obsolete view or as not taken.
+    // batch (`Frame::drawn`) as an obsolete view.
     #[test]
     fn the_drain_never_counts_a_record_the_workers_draw() {
         use crate::board::pipe::Counters;
@@ -1656,9 +1655,9 @@ mod request_tests {
         let mut g = crate::board::Shared { stamp: 2, ..Default::default() };
         let frame = |stamp| crate::board::Frame { stamp, drawn: true, ..Default::default() };
         g.queue.extend([frame(1), frame(2), frame(2), frame(2)]);
-        // one stale, one not taken, one taken, the newest stays: none of them counted here
+        // one stale, one taken, one left for the next step, the newest stays: none of them counted here
         let got = drain_queue(&mut g, 1, &c);
-        assert_eq!((got.len(), g.queue.len(), c.by_cause().1, g.dropped), (1, 1, 0, 0));
+        assert_eq!((got.len(), g.queue.len(), c.by_cause().1, g.dropped), (1, 2, 0, 0));
     }
 
     #[test]

@@ -153,8 +153,10 @@ pub fn stat_text(ui: &Ui) -> String {
     let (acq, used, dropped) = crate::board::pipe::counters().read();
     let measured = crate::board::pipe::counters().measured.load(std::sync::atomic::Ordering::Relaxed);
     let dma_timeouts = crate::board::pipe::counters().dma_timeouts.load(std::sync::atomic::Ordering::Relaxed);
+    // the acquisition thread's STOP and SINGLE takeover, apart from the screen's run state above
+    let capture = crate::board::policy::capture::line(crate::board::policy::capture::last());
     let gpu = format!(
-        "{} pipeline {} interp {:?} acquired {} used {} dropped {} measured {} compress k {} dma timeouts {}",
+        "{} pipeline {} interp {:?} acquired {} used {} dropped {} measured {} compress k {} dma timeouts {}{}",
         gpu,
         crate::drawpipe::status(),
         crate::sparse::interp(),
@@ -163,7 +165,8 @@ pub fn stat_text(ui: &Ui) -> String {
         dropped,
         measured,
         crate::board::policy::compress::last_k(),
-        dma_timeouts
+        dma_timeouts,
+        capture
     );
     // the graphics chosen (the GPU part above only while the GPU really draws) and the monitor
     let hdmi = ui.hdmi.out.map_or(" hdmi off".to_string(), |(w, h)| format!(" hdmi {}x{} {:?}", w, h, ui.m.hdmi));

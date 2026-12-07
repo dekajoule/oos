@@ -64,6 +64,11 @@ fn again_step(busy: bool, persist: bool, now: f64, until: f64) -> Again {
     }
 }
 
+/// The provenance of the image in recovery, as the state keeps it (ADR 0106).
+fn release_line(e: &update::Entry) -> String {
+    e.release.as_ref().map_or("Not a checked release".into(), |t| format!("Release {} of dekajoule/oos", t))
+}
+
 impl Ui {
     /// Dialog lines of System > Update.
     pub(super) fn update_lines(&self) -> Vec<String> {
@@ -78,6 +83,9 @@ impl Ui {
                     e.as_ref().map_or("-".to_string(), |e| update::short(&e.build).to_string())
                 };
                 d.push(format!("Recovery {}{}", b(&st.current), if st.trial.is_some() { " (on trial)" } else { "" }));
+                if let Some(e) = &st.current {
+                    d.push(release_line(e));
+                }
                 d.push(format!("Rollback image {}", b(&st.previous)));
                 d.push(format!("Boot mode {}", if st.persist { "persist" } else { "one-shot" }));
                 if !st.event.is_empty() {
@@ -177,8 +185,15 @@ impl Ui {
         self.update_spawn(&["rollback", "--execute"], "Roll back");
     }
 
-    /// A package from the web page: checked here (signature, image hash) before the child process writes the card.
+    /// A package from the web page: checked here (signature, image hash, release statement) before the child process
+    /// writes the card.
     pub fn update_upload(&mut self, body: &[u8]) -> Result<String, String> {
+        // a settings file that cannot be read may hold the switch: refused (fail closed)
+        self.update_upload_with(body, update::releases_only()?)
+    }
+
+    /// `update_upload` with the switch `update.releases_only` as given.
+    fn update_upload_with(&mut self, body: &[u8], releases_only: bool) -> Result<String, String> {
         if self.update_busy() {
             return Err("an update job is running".into());
         }
@@ -187,15 +202,17 @@ impl Ui {
             return Err("the scope is shutting down, nothing written".into());
         }
         let (h, _) = pkg::verify(body, &update::trusted_keys())?;
+        // the release statement (ADR 0106): a false one never, with the switch on only a release (checked again later)
+        let pv = update::release::admit(&h.manifest, &update::release_keys(), releases_only)?.line();
         std::fs::write(UPLOAD, body).map_err(|e| format!("{}: {}", UPLOAD, e))?;
         let b = update::short(&h.manifest.build).to_string();
         if !self.update_spawn(&["install", UPLOAD, "--execute"], "Install") {
             return Err(format!("{} could not be started, nothing installed", BIN));
         }
         Ok(if update::kexec::announced(&h.manifest) {
-            format!("signature ok, build {}: the scope restarts into it by kexec and installs it from there, unless a check refuses it (about a minute; System > Update shows the result). Then power-cycle the scope: that start is its trial", b)
+            format!("signature ok, build {}: the scope restarts into it by kexec and installs it from there, unless a check refuses it (about a minute; System > Update shows the result). Then power-cycle the scope: that start is its trial\n{}", b, pv)
         } else {
-            format!("signature ok, installing build {} (the result shows on the scope and on this page)", b)
+            format!("signature ok, installing build {} (the result shows on the scope and on this page)\n{}", b, pv)
         })
     }
 
@@ -356,6 +373,13 @@ mod tests {
     }
 
     #[test]
+    fn the_update_page_names_the_release_of_recovery() {
+        let e = update::Entry { release: Some("v0.3.0".into()), ..Default::default() };
+        assert_eq!(release_line(&e), "Release v0.3.0 of dekajoule/oos");
+        assert_eq!(release_line(&update::Entry::default()), "Not a checked release");
+    }
+
+    #[test]
     fn wraps_at_words() {
         let l =
             wrap_lines("Update 20261105-170000 failed its first start (oos-ui crashed 3 times). Build x restored.", 30);
@@ -403,6 +427,30 @@ mod tests {
         let e = u.update_upload(b"OOS-UPDATE 1\ntarget dho900-recovery\n\nxx").unwrap_err();
         assert!(e.contains("signature") || e.contains("header"), "{}", e);
         assert!(u.upd.job.is_none());
+    }
+
+    // Break it catches: an upload that takes a false release statement, or anything but a release while the scope takes
+    // only releases, and writes it (ADR 0106)
+    #[test]
+    fn upload_refuses_a_false_statement_and_takes_only_releases_when_asked() {
+        // signed with the community key, whose secret is public: anyone can make these
+        let seed = pkg::parse_keys(include_str!("../../../keys/community-signing.key"))[0];
+        let plain = pkg::build(&seed, "20261207-120000", "6.12.115+", b"image").unwrap();
+        let mut m = pkg::verify_header(&plain, &update::trusted_keys()).unwrap().manifest;
+        // named after the tree's release key, without its signature
+        let rsig = format!("{} {}", update::hash::hex(&pkg::key_id(&update::release_keys()[0])), "0".repeat(128));
+        for (k, v) in [("release", "v0.3.0".to_string()), ("attestation", "ab".repeat(32)), ("rsig", rsig)] {
+            m.extra.push((k.into(), v));
+        }
+        let forged = pkg::sign_manifest(&seed, &m, b"image").unwrap();
+        let mut u = crate::ui::testkit::demo_ui();
+        for only in [false, true] {
+            let e = u.update_upload_with(&forged, only).unwrap_err();
+            assert!(e.contains("RELEASE SIGNATURE INVALID"), "{}", e);
+        }
+        let e = u.update_upload_with(&plain, true).unwrap_err();
+        assert!(e.contains("installs only releases"), "{}", e);
+        assert!(u.upd.job.is_none(), "refused before the package is written");
     }
 
     // Break it catches: an upload that writes the package after Power off or Restart began, refused only at the spawn

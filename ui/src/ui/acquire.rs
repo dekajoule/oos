@@ -40,8 +40,9 @@ pub(crate) struct FastPath {
     /// (the point is off); none found. And the offsets of the last kind in samples: sum, largest (`stat`, trigger.md 8)
     pub edges: [u64; 4],
     pub off: (f64, f64),
-    /// frames the fast path takes in one screen (`fast_max`), its time in the last screens (ms, smoothed) and that of
-    /// its two phases (placing, drawing; `:SYSTem:STATe?`)
+    /// frames that fit into the fast path's time budget at the pace of the last screens (`fast_take_next`, a
+    /// presentation service input, not a limit on what it takes), its time in the last screens (ms, smoothed) and that
+    /// of its two phases (placing, drawing; `:SYSTem:STATe?`)
     pub take: f32,
     pub t: f32,
     pub t_ab: (f32, f32),
@@ -687,7 +688,7 @@ impl Ui {
         let t0 = std::time::Instant::now();
         // read before the merge: a batch fed later was not there when the step looked
         take.late = crate::drawpipe::pipe().is_some_and(|p| p.busy());
-        let frames = self.src.drain_newest(self.fast_max());
+        let frames = self.src.drain_newest();
         // the newest raw deep record, also of a frame the workers draw (its readers are the screen's)
         let average = self.m.acq == AcqMode::Average;
         if let Some(f) = frames.iter().rev().find(|f| !average && take.deep_raw && crate::deepmeas::deep_raw_frame(f)) {
@@ -1220,12 +1221,6 @@ impl Ui {
         parts.join("   \u{b7}   ")
     }
 
-    /// Frames the fast path takes in one screen: as many as fit into `fast_budget` at the pace of the last screens.
-    /// Beyond that the frame rate would drop (and with it the time the newest frame waits to be seen).
-    pub(super) fn fast_max(&self) -> usize {
-        (self.fast.take as usize).clamp(4, crate::board::QUEUE_MAX)
-    }
-
     /// Time of a screen the fast path may spend (ms): what a step of the frame clock leaves (`pacing::period_ms`: 33.3 ms
     /// on the timer, 30.8 ms on the flip clock of a 97.4 Hz panel) after the rest of the step, drawing and showing the
     /// screen, less about 2.3 ms of slack; from 5 ms to the period less about 5.3 ms. A step that ran over its period waited for
@@ -1483,7 +1478,8 @@ impl Ui {
     }
 }
 
-/// The fast path's take for the next screen after drawing `n` frames in `ms` with `budget` ms (`Ui::fast_max`).
+/// The frames that fit into the fast path's next screen after drawing `n` frames in `ms` with `budget` ms
+/// (`FastPath::take`).
 pub(super) fn fast_take_next(take: f32, n: usize, ms: f32, budget: f32) -> f32 {
     let est = n as f32 * budget / ms;
     let limited = n >= (take as usize).clamp(4, crate::board::QUEUE_MAX);
