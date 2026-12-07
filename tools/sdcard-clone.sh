@@ -26,6 +26,9 @@ os=$(uname -s)
 case "$os" in Darwin|Linux) ;; *) die "macOS or Linux only, not $os";; esac
 
 dev_name() { echo "${1#/dev/}"; } # disk4, /dev/disk4, sdX and /dev/sdX all name the disk
+# the free bytes of the file system of DIR. -P keeps a long device name from wrapping the line; printf, as mawk
+# prints a product above 2^31 as 1.48428e+11, which [ cannot compare (also fsbytes below)
+free_bytes() { df -Pk "$1" | awk 'NR==2 {printf "%.0f\n", $4 * 1024}'; }
 
 if [ "$os" = Darwin ]; then
 	info() { diskutil info "/dev/$1" 2>/dev/null; }
@@ -161,7 +164,7 @@ read)
 	check_disk "$d"; describe "$d"
 	[ ! -e "$out" ] || die "$out exists, refusing to overwrite"
 	bytes=$(disk_bytes "$d")
-	free=$(df -k "$(dirname "$out")" | awk 'NR==2 {print $4 * 1024}')
+	free=$(free_bytes "$(dirname "$out")")
 	[ "$free" -gt "$bytes" ] || die "not enough free space for $bytes bytes next to $out"
 	unmount_disk "$d"
 	raw=$(raw_dev "$d")
@@ -260,7 +263,7 @@ EOF
 	# whole 4 MiB below the end of the new card
 	avail=$(( (tb - off) / 4194304 * 4194304 ))
 	[ "$avail" -gt 0 ] || die "$name starts at $off bytes, past the end of $tb bytes"
-	free=$(df -k "$(dirname "$out")" | awk 'NR==2 {print $4 * 1024}')
+	free=$(free_bytes "$(dirname "$out")")
 	[ "$free" -gt "$tb" ] || die "not enough free space for $tb bytes next to $out"
 	docker info >/dev/null 2>&1 || die "Docker is not running"
 	echo "$name at LBA $lba: its ext4 shrunk to $avail bytes, for a card of $tb bytes"
@@ -273,7 +276,7 @@ EOF
 		p=/w/part; rm -f $p
 		trap "rm -f $p" EXIT
 		dd if="/in/$IMG" of=$p bs=4M iflag=skip_bytes skip="$OFF" conv=sparse status=none
-		fsbytes() { dumpe2fs -h $p 2>/dev/null | awk -F: "/^Block count:/ {c=\$2} /^Block size:/ {s=\$2} END {print c * s}"; }
+		fsbytes() { dumpe2fs -h $p 2>/dev/null | awk -F: "/^Block count:/ {c=\$2} /^Block size:/ {s=\$2} END {printf \"%.0f\n\", c * s}"; }
 		[ "$(fsbytes)" -gt 0 ] || { echo "$NAME holds no ext2/3/4 file system"; exit 1; }
 		# resize2fs wants a freshly checked file system; this changes only the copy
 		rc=0; e2fsck -f -y $p >/w/fsck.log 2>&1 || rc=$?
