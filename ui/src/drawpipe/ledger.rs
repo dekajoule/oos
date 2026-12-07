@@ -148,8 +148,10 @@ impl Ledger {
     }
 
     /// Drawn maps merged in screen step `step`, `record` the batch among them with the earliest target step (None:
-    /// none had one; `Record::published`): counted late when the step is past it, with the steps it slipped and under
-    /// the first stage late; logged with the batch's identity at the 1st, 2nd, 4th, 8th, ... late merge.
+    /// none had one; `Record::published`): at the batch's first publication only, counted late when the step is past
+    /// it, with the steps it slipped and under the first stage late; logged with the batch's identity at the 1st, 2nd,
+    /// 4th, 8th, ... late merge. A batch split across drawers reaches more than one merge before the barrier: the
+    /// later ones count nothing.
     pub fn presented(&self, record: Option<&Record>, step: u64) {
         let Some(r) = record else { return };
         if let Some((slip, first)) = r.published(step) {
