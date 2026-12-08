@@ -421,9 +421,10 @@ const CASES: &[Case] = &[
     },
     Case { name: "auto-ch1-1us-calibrated", model: |m| (ch(m, &[0]), tdiv(m, 1e-6)).0, cal: true, ..BASE },
     Case {
-        name: "auto-ch1-200us-compressed-then-stop-raw",
+        // 50 us/div: the slowest step of 1 ch, Auto depth, that compresses (`policy::compress::gains`)
+        name: "auto-ch1-50us-compressed-then-stop-raw",
         compress: true,
-        model: |m| (ch(m, &[0]), tdiv(m, 2e-4), m.dots = Dots::Off).0,
+        model: |m| (ch(m, &[0]), tdiv(m, 5e-5), m.dots = Dots::Off).0,
         freq_hz: 1e3,
         square: true,
         period_us: Some(1_000),
@@ -1760,7 +1761,8 @@ fn the_edge_check_judges_min_max_pairs() {
 // the frame the FPGA kept across the arm and one more, and frame 0's edge check could not judge min/max pairs, so frame
 // 0 went every time. Break it catches: a compressed batch that leaves out a record at the trigger point which the same
 // view without compression keeps, at 100 kpts (frame 0 checked on the pairs) and 1 M (6.4 k points read, k 156: short
-// enough for the check, where every sample is not).
+// enough for the check, where every sample is not). Since 2026-12-08 the 100 kpts view reads every sample (6.25 MSa/s,
+// 12.5 MB/s: the raw read keeps pace, `policy::compress::gains`), so there it must leave none out raw.
 #[test]
 fn compressed_slow_batches_keep_every_record_at_the_trigger_point() {
     let models: [fn(&mut Model); 2] = [
@@ -1778,7 +1780,8 @@ fn compressed_slow_batches_keep_every_record_at_the_trigger_point() {
             (g.decoded, g.dropped, seqs, ran.frames.iter().filter(|f| f.envelope).count())
         };
         let (on, off) = (run(true), run(false));
-        assert!(on.3 > 0 && on.0 >= 20, "{}: {} frames read, {} of pairs", name, on.0, on.3);
+        let pairs = name.ends_with("1m");
+        assert!((on.3 > 0) == pairs && on.0 >= 20, "{}: {} frames read, {} of pairs", name, on.0, on.3);
         assert_eq!(on.1, 0, "{}: {} of {} records left out with compression on: {:?}", name, on.1, on.0, on.2);
         assert!(on.1 <= off.1, "{}: compression on left out {}, off {}", name, on.1, off.1);
     }

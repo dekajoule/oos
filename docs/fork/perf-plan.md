@@ -219,7 +219,11 @@ newest frame of each batch is read again raw (`seq::read_raw_again`) for the rec
 `compress::deposit_pairs`. Host: 10 us/div 1 ch 20 -> 299 frames per batch, decode + draw 117 -> 12.9 us per frame.
 Unit procedure in compress.md: passed on a DHO804 2026-11-13 (fork rounds 5 and 8). DHO924S 2026-12-08: +23 to +51 %
 at 5 to 50 us/div; the slow time bases lost records (1 ms/div 100 k -50 %) because frame 0's edge check left frames of
-pairs out, fixed since (compress.md, "Why `K_MIN` is 12"); their rerun is pending.
+pairs out, fixed since (compress.md, "Why `K_MIN` is 12"). The rerun: 1 ch 5, 10, 50 us/div +56, +45, +35 %, 2 ch
+10 us/div +74 %, 1 ms/div 1 M +53 %, 1 ms/div 100 k level, but 100 and 200 us/div -2.3 and -11.5 % (in the
+acquisition, where the raw read keeps pace with the record). Since then compression is engaged only where it gains
+(`policy::compress::gains`: raw bytes a second of recording above 200 MB/s, or a raw record over 100 k points;
+compress.md "Where it gains"); that rule's own unit run is pending.
 
 ## Status of the UI items (branch perf/ui)
 

@@ -15,10 +15,10 @@ pub const SCREEN_COLUMNS: f64 = 1000.0;
 /// has not: it is not armed ahead (`hw::prearm_keeps_replay`), its newest frame is read a second time raw every
 /// `RAW_PERIOD`, and the FPGA still plays every sample of the record (assumed). Only the payload shrinks, by k. On the
 /// DHO924S (2026-12-07, Dots Auto, records/s compression on against off) k 3 lost 20 % (1 ch, 1 us/div, 14 k points)
-/// and k 15 gained 56 % (2 ch, 10 us/div, 70 k points). 12 keeps every view of k 15 and more, and the 2 and 10 ms/div
-/// steps (k 12, 100 k points: 8 % of the raw payload, k 15 7 %); it leaves raw the short records of k 3 to 7 (1 ch 1
-/// and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5 and 10 us/div) until a sweep shows that they gain. Every factor of 12 and
-/// more comes with at least 48 k samples on the screen (12 x 4 points x 1000 columns).
+/// and k 15 gained 56 % (2 ch, 10 us/div, 70 k points). 12 keeps every view of k 15 and more (k 12, 8 % of the raw
+/// payload, k 15 7 %); it leaves raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5
+/// and 10 us/div) until a sweep shows that they gain. Every factor of 12 and more comes with at least 48 k samples on
+/// the screen (12 x 4 points x 1000 columns). A factor above 1 also needs `gains`.
 pub const K_MIN: u32 = 12;
 /// Largest factor: 0x1170 holds k in bits 13:0 (`seq::COMPRESS_K_MAX`; larger values wrap, assumed).
 pub const K_MAX: u32 = 16383;
@@ -30,6 +30,30 @@ pub const RAW_PERIOD: std::time::Duration = std::time::Duration::from_millis(200
 /// Deepest record compressed this way. Deeper records keep the deep-memory read of `hw::batch_plan` (a screen window
 /// raw, or the whole record compressed to ~625 k points).
 pub const MAX_DEPTH: u32 = 1_000_000;
+/// Raw bytes a second of recording above which the raw read cannot keep up and a compressed read gains (`gains`). The
+/// raw read carried 156 to 181 MB/s on the DHO924S (2026-12-08, compression off, records acquired x frame bytes: 1 ch
+/// 5 and 10 us/div, 2 ch 10 us/div); a view below that is bound by its record length, not by its read. Measured on
+/// either side (1 ch, records used/s on against off): 50 us/div, 312.5 MB/s, +35 %; 100 us/div, 125 MB/s, -2.3 %;
+/// 200 us/div, 62.5 MB/s, -11.5 %. 200 MB/s lies between them, above the read's throughput.
+pub const READ_BOUND_BYTES_PER_S: u64 = 200_000_000;
+/// Longest raw record (points per channel) whose frames 0 and 1 the batch path checks at the trigger point
+/// (`hw::plan::FRAME1_CHECK_MAX`, `read_points`). A longer raw record leaves them out unchecked in a small batch; read
+/// as pairs it is short enough for the check (`gains`).
+pub const CHECKED_POINTS_MAX: u32 = 100_000;
+
+/// Whether the live compression gains for a record of `memsel` points per channel that a raw read carries at
+/// `raw_bytes_per_s` (2 bytes a sample of each played channel, `seq::frame_bytes`, times the sample rate), measured in
+/// records used per second against `acq.compress = off`:
+/// - the record comes in faster than the raw read carries it (`READ_BOUND_BYTES_PER_S`): only then does the smaller
+///   payload buy records. Below it the view is bound by its record length, and a compressed batch keeps its costs (not
+///   armed ahead, `hw::prearm_keeps_replay`; the raw read of the newest frame every `RAW_PERIOD`): on the DHO924S
+///   (2026-12-08) 1 ch 200 us/div acquired 226 records/s with it against 247 without, 100 us/div lost 2.3 %;
+/// - or the raw record is too long for the frame checks (`CHECKED_POINTS_MAX`): its pairs are checked, every sample
+///   is not, so a small batch keeps frames 0 and 1 at the trigger point (1 ch 1 ms/div 1 M: 29 used of 29 against 19
+///   of 37, +53 %, though it acquired fewer).
+pub fn gains(raw_bytes_per_s: u64, memsel: u32) -> bool {
+    raw_bytes_per_s > READ_BOUND_BYTES_PER_S || memsel > CHECKED_POINTS_MAX
+}
 
 /// Sets `enabled` for the calling thread (tests).
 #[cfg(test)]
@@ -126,6 +150,27 @@ mod tests {
         // deep records keep the deep-memory read
         assert_eq!(k_for(1_250_000_000, 1e-3, 10_000_000), 1);
         assert_eq!(k_for(u64::MAX, 1.0, 1000), K_MAX);
+    }
+
+    // Break it catches: compression where the raw read keeps pace with the recording (1 ch 100 and 200 us/div, Auto
+    // depth: -2.3 and -11.5 % records used/s on the DHO924S), or a lost measured gain (1 ch 5, 10, 50 us/div, 2 ch
+    // 10 us/div, 1 ch 1 ms/div at 1 M points).
+    #[test]
+    fn gains_only_where_the_read_or_the_frame_check_is_the_bound() {
+        // raw bytes a second: 2 x channels of the play x sample rate per channel; memsel per channel
+        let views = [
+            ("1 ch 5 us/div", 2 * 1_250_000_000, 70_312, true),
+            ("1 ch 10 us/div", 2 * 625_000_000, 100_000, true),
+            ("2 ch 10 us/div", 2 * 2 * 625_000_000, 70_312, true),
+            ("1 ch 50 us/div", 2 * 156_250_000, 100_000, true),
+            ("1 ch 100 us/div", 2 * 62_500_000, 100_000, false),
+            ("1 ch 200 us/div", 2 * 31_250_000, 100_000, false),
+            ("1 ch 1 ms/div 100 k", 2 * 6_250_000, 100_000, false),
+            ("1 ch 1 ms/div 1 M", 2 * 62_500_000, 1_000_000, true),
+        ];
+        for (name, bytes, memsel, on) in views {
+            assert_eq!(gains(bytes, memsel), on, "{name}");
+        }
     }
 
     // Break it catches: compression back to opt-in (no line reads off), or a way back that no longer works

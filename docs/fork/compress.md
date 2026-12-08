@@ -33,8 +33,9 @@ carries roughly k times the payload of a compressed record. For CH1 at 10 us/div
 | 5 us/div, 1 ch | 70 k at 1.25 GSa/s | 15 | 141 k -> 9.4 k | 28 -> 427 |
 | 10 us/div, 1 ch | 100 k at 625 MSa/s | 15 | 200 k -> 13.3 k | 20 -> 300 |
 | 10 us/div, 2 ch | 70 k at 625 MSa/s | 15 | 281 k -> 18.8 k | 14 -> 213 |
-| 100 us/div .. 1 ms/div, 1 ch | 100 k | 15 | 200 k -> 13.3 k | 20 -> 300 |
-| 2 ms/div, 1 ch | 100 k at 2.5 MSa/s | 12 | 200 k -> 16.7 k | 20 -> 240 |
+| 50 us/div, 1 ch | 100 k at 156 MSa/s | 19 | 200 k -> 10.5 k | 20 -> 380 |
+| 100 us/div and slower, 1 ch | 100 k at 62.5 MSa/s or less | not `gains`: 1 | 200 k (raw) | 20 |
+| 1 ms/div, 1 ch, 1 M | 1 M at 62.5 MSa/s | 156 | 2 M -> 12.8 k | 2 -> the frame ring |
 
 From `live_compression_plan_by_time_base`. The frame ring (`max_frames`, 448 at 100 k points) and the trigger rate
 bound the batch too: a 1 kHz signal at 10 us/div gives 1 frame per ms whatever the read size.
@@ -60,7 +61,10 @@ All of these (`board::policy::compress::allowed`, `hw::live_compress`):
 - the UI's own readers are off: protocol watch and XY publish `Shared::needs_raw`, which the acquisition thread
   honours (`hw::raw_for_ui`);
 - at least `K_MIN` = 12 (48 samples per column), record at most `MAX_DEPTH` = 1 M points. Deeper records keep the
-  deep-memory read of `hw::batch_plan` (screen window raw, or the whole record compressed to ~625 k points).
+  deep-memory read of `hw::batch_plan` (screen window raw, or the whole record compressed to ~625 k points);
+- it gains (`board::policy::compress::gains`, "Where it gains" below): the record comes in faster than the raw read
+  carries it (2 bytes a sample of each played channel x the sample rate above `READ_BOUND_BYTES_PER_S`, 200 MB/s), or
+  the raw record is longer than the frame checks decode (`CHECKED_POINTS_MAX`, 100 k points per channel).
 
 Why `K_MIN` is 12: a compressed batch has costs a raw one has not. It is not armed ahead (`acq.prearm`, see "What
 stays raw"), its newest frame is read a second time raw every `RAW_PERIOD`, and the FPGA still plays every sample of
@@ -70,6 +74,37 @@ and k 15 gained 56 % (2 ch, 10 us/div, 70 k points: 760 against 486). With `K_MI
 12 keeps every view of k 15 and more and the 2 and 10 ms/div steps (k 12, 100 k points: 8 % of the raw payload against
 k 15's 7 %); it reads raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5 and
 10 us/div) until a sweep shows them gaining. A factor of 12 or more comes with at least 48 k samples on the screen.
+
+### Where it gains
+
+The DHO924S run of 2026-12-08 (1 ch unless stated, 100 kHz square, Normal edge, Dots Auto, Auto depth; records used
+a second, compression on against `acq.compress = off`, 15 s windows; three builds alike), with the raw read's bytes a
+second of recording (2 bytes x channels of the play x sample rate):
+
+| view | raw MB/s | record | k | on | off | on / off |
+|---|---|---|---|---|---|---|
+| 5 us/div | 2,500 | 70 k, 56 us | 15 | 1,858 | 1,193 | +56 % |
+| 10 us/div | 1,250 | 100 k, 160 us | 15 | 1,137 | 785 | +45 % |
+| 2 ch 10 us/div | 2,500 | 70 k, 112 us | 15 | 827 | 476 | +74 % |
+| 50 us/div | 312.5 | 100 k, 0.64 ms | 19 | 685 | 508 | +35 % |
+| 100 us/div | 125 | 100 k, 1.6 ms | 15 | 360 | 368 | -2.3 % |
+| 200 us/div | 62.5 | 100 k, 3.2 ms | 15 | 169 (226 acquired) | 191 (247 acquired) | -11.5 % |
+| 1 ms/div, 100 k | 12.5 | 100 k, 16 ms | 15 | 45 | 46 | -2 % (one record) |
+| 1 ms/div, 1 M | 125 | 1 M, 16 ms | 156 | 29 of 29 | 19 of 37 (`filtered` 279) | +53 % |
+
+The loss at 100 and 200 us/div is in the acquisition (226 against 247 acquired a second at 200 us/div), not in
+`filtered` (844 against 834 in 15 s). The raw read carried 156 to 181 MB/s where it was the bound (compression off,
+records acquired x frame bytes at 1 ch 5 and 10 us/div, 2 ch 10 us/div); at 125 MB/s and below the record length is
+the bound, and the smaller payload buys nothing while a compressed batch keeps its costs. Which of them costs the
+records is assumed, not measured: most likely that it is not armed ahead (`hw::prearm_keeps_replay`), so the next
+batch's arm and pre-trigger fill (1.6 ms at 200 us/div) wait for the decode, at about 56 batches a second; the raw read
+of the newest frame every `RAW_PERIOD` is at most 5 x 200 kB a second, under 1 % of the read; the compressed read is
+13 k against 200 k bytes, not larger. Hence `gains`: compress where the raw bytes a second exceed
+`READ_BOUND_BYTES_PER_S` = 200 MB/s (above the read's throughput, between the 125 MB/s that lost and the 312.5 MB/s
+that gained), or where the raw record is longer than `CHECKED_POINTS_MAX`: the 1 M view at 1 ms/div acquired fewer
+records with pairs (29 against 37), but raw its frames 0 and 1 cannot be checked and half of them are left out, while
+its pairs (6.4 k points) are checked. Not measured yet and expected to gain by the rule: 2 ch 100 us/div (250 MB/s),
+4 ch 200 us/div (250 MB/s); expected unchanged (now raw): 1 ch 500 us/div and the 100 k views of 1 ms/div and slower.
 
 Frame 0 of a small batch (issue #220, `plan::frame0_left_out`) is kept when its edge is at the trigger point. The
 edge check (`plan::edge_check`) judges frames of pairs on their points: an edge in the trigger's direction between two
@@ -84,7 +119,8 @@ unchecked means left out: on the DHO924S (2026-12-08, 1 ch, 100 kHz square, Norm
 100 k lost every second record under `filtered` (23 of 45 against 46 of 46, -50 %), 1 ms/div 1 M -26 % (14 of 29
 against 19 of 37), 200 us/div -12 %, 100 us/div -3 %, while 50 us/div gained 23 % and 1 ch 5 and 10 us/div 34 and
 29 %, 2 ch 10 us/div 51 %. The simulated unit gives the same halving at 1 ms/div 100 k (20 of 40 records) and none
-after the fix (`hw::liverun::compressed_slow_batches_keep_every_record_at_the_trigger_point`).
+after the fix (`hw::liverun::compressed_slow_batches_keep_every_record_at_the_trigger_point`). The rerun with the fix
+("Where it gains") left none out at 1 ms/div; 100 us/div and slower at 100 k read raw since (`gains`).
 
 The live compression factor is 1 when admission fails. `hw::tests::modes_that_need_raw_frames_never_compress`
 checks Single, zoom, FFT, math, decode, analyzer views, mask, zones, Peak, Average, High res, AC channel, 20 MHz,
@@ -133,6 +169,8 @@ and weights exactly. The separate deep-memory read still applies above 1 M point
 | `K_MIN`, `K_MAX` | `ui/src/compress.rs` | 12, 16383 | smallest k that gains (DHO924S: k 3 -20 %, k 15 +56 %); 0x1170 bits 13:0 (`seq::COMPRESS_K_MAX`) |
 | `RAW_PERIOD` | `ui/src/compress.rs` | 200 ms | least time between two raw reads of a compressed batch's newest frame |
 | `MAX_DEPTH` | `ui/src/compress.rs` | 1 M | deepest record of the live compression |
+| `READ_BOUND_BYTES_PER_S` | `ui/src/board/policy/compress.rs` | 200 MB/s | raw bytes a second of recording above which compression gains (read 156-181 MB/s) |
+| `CHECKED_POINTS_MAX` | `ui/src/board/policy/compress.rs` | 100 k | longest raw record whose frames 0 and 1 are checked (`FRAME1_CHECK_MAX`); longer ones compress at any rate |
 
 Hardware guards in `hal/src/dho/seq.rs`: `compress_word` never writes the enable bit with k = 0 (the read stalls) and
 clamps k to 16383 (larger values wrap); `compress_k` keeps k <= memsel / 8; `compressed_len` asks for the most
@@ -159,7 +197,7 @@ off.
 | wfm/s and CPU | unit round 2, raw read every batch: 2 ch 10 us/div 341 -> 409 frames/s, drops 18 -> 0, A53 92 % -> 23 %; 1 ch 1 and 100 us/div -7 to -9 %. With `RAW_PERIOD`: not measured in this tree |
 | procedure steps 2, 6, 7 | unit, a DHO804, 2026-11-13 (fork rounds 5 and 8, release v0.2.2): `compress-check` PASS at k 4, 16, 64, 256 and with 2 ch, k = 256 at 1 M without time-out; 1 ch 10 us/div 451 -> 502-510 frames/s, 2 ch 10 us/div 354 -> 436 (0 drops), 1 us/div level, A53 ~85 % -> ~16 % |
 | fall-backs (step 8) | unit, a DHO804, 2026-11-13 (fork round 8): `compress k 1` in Peak, Average, HiRes, AC, 20 MHz, trigger AC/LF reject, zoom, FFT, decoder, spectrum, mask, zone, segments, XY, Single |
-| default on with this tree's code (DHO924S) | not yet verified on hardware; "Unit run with the default on" |
+| default on with this tree's code (DHO924S) | unit 2026-12-08 at head 05b4662ca: gains from 5 to 50 us/div and at 1 ms/div 1 M, losses at 100 and 200 us/div ("Where it gains"); the `gains` rule that leaves those raw: not yet verified on hardware |
 
 ## Host tests
 
@@ -256,11 +294,10 @@ on CH1 (and CH2), Normal edge trigger, Auto depth:
 3. The flicker meter (`flicker-meter.py`, pull request #938 until it is merged) in the gate view, compression on
    and off: no more flicker with it on.
 4. Step 8 above (fall-backs to `compress k 1`) and no `raw read of the newest frame` errors in /tmp/oos-ui.log.
-5. The slow time bases (after the 2026-12-08 run, see "Why `K_MIN` is 12"): 1 ch, Normal edge trigger, 50, 100 and
-   200 us/div with Auto depth and 1 ms/div with 100 k and 1 M points, on against off: used/s and `filtered` of
-   `:SYSTem:PIPeline:COUNt?`. Passes when no view uses fewer records with it on and `filtered` is no higher; a view
-   that still loses (no arming ahead and the raw read every `RAW_PERIOD` are the costs left) gets compression capped
-   in the policy, with these numbers.
+5. The slow time bases (after the 2026-12-08 runs, "Where it gains"): 1 ch 5, 10, 50, 100, 200 and 500 us/div with
+   Auto depth and 1 ms/div with 100 k and 1 M points, 2 ch 10 and 100 us/div, on against off: used/s, `compress k`
+   and `filtered` of `:SYSTem:PIPeline:COUNt?`. Passes when every view uses at least as many records with it on
+   (within the 2 % spread) and `filtered` is no higher; 100 us/div and slower at 100 k read `compress k 1`.
 
 ## Risks and open points
 
