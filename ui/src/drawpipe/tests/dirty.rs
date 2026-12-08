@@ -66,7 +66,8 @@ fn the_drawing_reports_the_rows_it_adds_to() {
                         }
                     }
                     for c in (0..NCH).filter(|&c| !m.ch[c].on) {
-                        assert!(!any_count(&pc.map[c]) && rc[c].is_empty(), "{at}: CH{} is off", c + 1);
+                        assert!(rc[c].is_empty() && rd[c].is_empty(), "{at}: CH{} is off", c + 1);
+                        assert!(!any_count(&pc.map[c]) && !any_count(&pd.map[c]), "{at}: CH{} is off", c + 1);
                     }
                 }
             }

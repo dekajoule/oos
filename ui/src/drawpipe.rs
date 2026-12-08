@@ -89,7 +89,8 @@ fn draw_rows(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>, rows
     // min/max pairs of the live compression (compress.rs) take the dense path with a pair deposit
     let pairs = crate::compress::live(f) && x_per_sample <= 0.5;
     if !pairs && (x_per_sample > 0.5 || f.envelope || f.roll || f.scan || crate::wave::drawn_as_record(f, m)) {
-        *rows = [Rows::all(h); NCH];
+        // every row of the channels on: the record and sparse paths draw no other
+        rows.iter_mut().zip(&m.ch).filter(|(_, ch)| ch.on).for_each(|(r, _)| *r = Rows::all(h));
         if let Some(t) = crate::sparse::draw(ph, m, f, 24) {
             return t;
         }
