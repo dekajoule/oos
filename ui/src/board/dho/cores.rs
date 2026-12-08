@@ -138,19 +138,7 @@ impl Correction {
     /// of that lane loses the offset of phase k % 8. `S` is the words of an interleave group (1 for one channel's own
     /// words); the other lanes are not written. Panics unless `lane < S`.
     pub(super) fn apply<const S: usize>(self, w: &mut [u16], lane: usize) {
-        assert!(lane < S);
-        let off = |x: &mut u16, p: usize| *x = (*x as i32 - self.offsets[p]).clamp(0, 65535) as u16;
-        let (groups, cut) = w.as_chunks_mut::<S>();
-        let (blocks, rest) = groups.as_chunks_mut::<P>();
-        for block in blocks {
-            for p in 0..P {
-                off(&mut block[p][lane], p);
-            }
-        }
-        // fewer than 8 whole groups, then the lane's word of a group the record cuts short
-        for (p, x) in rest.iter_mut().map(|g| &mut g[lane]).chain(cut.get_mut(lane)).enumerate() {
-            off(x, p);
-        }
+        (super::kernels::KERNELS.correct_lane)(w, S, lane, &self.offsets);
     }
 }
 

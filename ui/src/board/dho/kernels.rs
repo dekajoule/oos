@@ -10,10 +10,41 @@ use oos_dsp::kernels::{Kernels, TAPS};
 
 /// The table of this board.
 #[cfg(target_arch = "aarch64")]
-pub static KERNELS: Kernels =
-    Kernels { min_max, word_extremes, lane_extremes, dot16_fixed, dot16_fixed2, ..oos_dsp::kernels::REFERENCE };
+pub static KERNELS: Kernels = Kernels {
+    min_max,
+    word_extremes,
+    lane_extremes,
+    correct_lane,
+    dot16_fixed,
+    dot16_fixed2,
+    ..oos_dsp::kernels::REFERENCE
+};
 #[cfg(not(target_arch = "aarch64"))]
-pub static KERNELS: Kernels = Kernels { dot16_fixed, dot16_fixed2, ..oos_dsp::kernels::REFERENCE };
+pub static KERNELS: Kernels = Kernels { correct_lane, dot16_fixed, dot16_fixed2, ..oos_dsp::kernels::REFERENCE };
+
+/// Specialise the native interleave widths once per record, not once per sample.
+fn correct_lane(w: &mut [u16], stride: usize, lane: usize, offsets: &[i32; 8]) {
+    fn apply<const S: usize>(w: &mut [u16], lane: usize, offsets: &[i32; 8]) {
+        assert!(lane < S);
+        let off = |x: &mut u16, p: usize| *x = (*x as i32).saturating_sub(offsets[p]).clamp(0, 65535) as u16;
+        let (groups, cut) = w.as_chunks_mut::<S>();
+        let (blocks, rest) = groups.as_chunks_mut::<8>();
+        for block in blocks {
+            for p in 0..8 {
+                off(&mut block[p][lane], p);
+            }
+        }
+        for (p, x) in rest.iter_mut().map(|g| &mut g[lane]).chain(cut.get_mut(lane)).enumerate() {
+            off(x, p);
+        }
+    }
+    match stride {
+        1 => apply::<1>(w, lane, offsets),
+        2 => apply::<2>(w, lane, offsets),
+        4 => apply::<4>(w, lane, offsets),
+        _ => oos_dsp::kernels::correct_lane(w, stride, lane, offsets),
+    }
+}
 
 /// `oos_dsp::kernels::min_max` with four NEON accumulators of four lanes each (16 samples per step) instead of one
 /// compare chain per sample, which bound the loop by the compare latency (fminnm/fmaxnm skip NaN as `f32::min`/`max`
@@ -203,6 +234,23 @@ fn dot16_fixed2(s: [&[i16; TAPS]; 2], w: [&[i16; TAPS]; 2]) -> [i32; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn correction_matches_reference() {
+        let offsets = [i32::MIN, -65536, -71, 0, 1, 90, 65536, i32::MAX];
+        let codes = [0, 1, 40, 32768, 65500, 65534, 65535];
+        for stride in 1..=4 {
+            for lane in 0..stride {
+                for n in (0..=17 * stride).chain([1003]) {
+                    let mut actual: Vec<u16> = (0..n).map(|i| codes[i % codes.len()]).collect();
+                    let mut expected = actual.clone();
+                    (oos_dsp::kernels::REFERENCE.correct_lane)(&mut expected, stride, lane, &offsets);
+                    (super::KERNELS.correct_lane)(&mut actual, stride, lane, &offsets);
+                    assert_eq!(actual, expected, "stride {stride}, lane {lane}, length {n}");
+                }
+            }
+        }
+    }
+
     use super::KERNELS;
     use oos_dsp::kernels::{REFERENCE, TAPS};
 
