@@ -843,7 +843,9 @@ mod tests {
     // Break it catches (review of #952: the output's capacity read before the flips are retired): on the timer clock
     // nothing read the panel's flip events between the GPU route's frame and the next step, so the step's merge found
     // the shown buffer, the one whose flip had completed (its event unread) and the one the helper fills charged, every
-    // buffer in use, and held whole batches every step for an output that had a free buffer.
+    // buffer in use, and held whole batches every step for an output that had a free buffer. This pins what `retire`
+    // does, not where it is called: that `Device::frame` calls it for each output before `Ui::step` needs a DRM device
+    // and is not exercised on the host.
     #[test]
     fn retire_before_the_step_reads_the_flips_that_completed() {
         use crate::drawpipe::ledger::{output_full, Ledger, Presentation};
