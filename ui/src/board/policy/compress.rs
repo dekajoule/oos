@@ -307,6 +307,25 @@ mod tests {
     }
 
     #[test]
+    fn every_enabled_math_channel_blocks_compression() {
+        for selected in 0..crate::math::NMATH {
+            let mut m = eligible();
+            m.math_select(selected);
+            m.math = crate::math::MathOp::Add;
+            assert!(!allowed(&m), "selected channel {selected}");
+
+            for channel in 0..crate::math::NMATH {
+                if channel != selected {
+                    let mut m = eligible();
+                    m.math_select(selected);
+                    m.maths[channel].op = crate::math::MathOp::Add;
+                    assert!(!allowed(&m), "selected {selected}, enabled {channel}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_second_reader_of_the_record_blocks_compression() {
         for f in [
             |m: &mut Model| m.trig_coup = TrigCoup::Ac,
