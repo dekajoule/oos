@@ -436,8 +436,17 @@ static void tex_ensure(struct tex *t, int w, int h, GLenum ifmt) {
 	t->ifmt = ifmt;
 }
 
+/* A half-open range fits without forming its possibly unrepresentable end.
+ * Constant expressions let the arithmetic be checked independently of the protocol and GL. */
+#define RANGE_FITS(start, count, limit) ((start) <= (limit) && (count) <= (limit) - (start))
+_Static_assert(RANGE_FITS(0u, 16u, 16u), "whole range");
+_Static_assert(RANGE_FITS(16u, 0u, 16u), "empty range at end");
+_Static_assert(RANGE_FITS(15u, 1u, 16u), "last element");
+_Static_assert(!RANGE_FITS(15u, 2u, 16u), "past end");
+_Static_assert(!RANGE_FITS(17u, 0u, 16u), "start past end");
+
 static int in_arena(uint64_t off, uint64_t len) {
-	return off != NONE && off <= arena_size && len <= arena_size - off;
+	return off != NONE && RANGE_FITS(off, len, arena_size);
 }
 
 /* Rows y0..y1 of arena bytes at `off` (rows of `row` bytes) into a texture: all of it when it holds other bytes, or
@@ -644,18 +653,18 @@ static int do_frame(const struct frame *f, struct done *d) {
 		tex_ensure(&img_tex, ATLAS_W, 64, GL_RGBA8);
 	}
 	if (f->atlas_rows) {
-		if (f->atlas_row + f->atlas_rows > ATLAS_H || !in_arena(f->atlas_off, (uint64_t)f->atlas_rows * ATLAS_W))
+		if (!RANGE_FITS(f->atlas_row, f->atlas_rows, ATLAS_H) || !in_arena(f->atlas_off, (uint64_t)f->atlas_rows * ATLAS_W))
 			return 22;
 		glBindTexture(GL_TEXTURE_2D, atlas_tex.id);
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, f->atlas_row, ATLAS_W, f->atlas_rows, GL_RED, GL_UNSIGNED_BYTE, arena + f->atlas_off);
 	}
-	/* uploads: layers, maps, LUTs */
+	/* uploads: layers, maps, LUTs. Each job range is checked before either job loop uses it. */
 	for (uint32_t qi = 0; qi < f->n_quads; qi++) {
 		const struct quad *q = &f->q[qi];
-		size_t ln = (size_t)q->lw * q->lh * 4;
 		if (q->lw <= 0 || q->lh <= 0 || q->lw > 8192 || q->lh > 8192)
 			return 2;
-		if (q->first_job + q->n_jobs > f->n_jobs)
+		size_t ln = (size_t)q->lw * q->lh * 4;
+		if (!RANGE_FITS(q->first_job, q->n_jobs, f->n_jobs))
 			return 4;
 		if (q->reuse)
 			continue;
@@ -762,7 +771,8 @@ static int do_frame(const struct frame *f, struct done *d) {
 		for (uint32_t k = 0; k < q->n_jobs; k++) {
 			uint32_t ji = q->first_job + k;
 			const struct job *j = &f->j[ji];
-			float x = q->dx + (j->x - q->sx) * kx, y = q->dy + (j->y - q->sy) * ky, w = j->w * kx, h = j->h * ky;
+			float x = q->dx + ((int64_t)j->x - q->sx) * kx, y = q->dy + ((int64_t)j->y - q->sy) * ky;
+			float w = j->w * kx, h = j->h * ky;
 			int lin = q->filter && (w != j->mw || h != j->mh);
 			int shown = 0;
 			for (int c = 0; c < NCH; c++)

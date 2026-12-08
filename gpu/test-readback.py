@@ -12,6 +12,7 @@ import tempfile
 MAGIC = 0x47534F4F
 W, H = 17, 9
 SIZE = W * H * 4
+ARENA_SIZE = 2 * SIZE
 
 
 def done(reply):
@@ -23,16 +24,17 @@ def done(reply):
 def frames(sock, reply, arena):
     sock.sendall(struct.pack("=8I", MAGIC, 2, 0, W, H, 4 * W, 0x34325258, 1))
     done(reply)
-    expected = bytes(SIZE)  # A new shared file reads as zeros.
+    expected = bytes(ARENA_SIZE)  # A new shared file reads as zeros.
     for frame in range(1, 19):
         read = frame in (16, 18)
         colour = 0x123400 + frame
-        # A clear and no quads or jobs. The readback block starts at byte zero.
-        sock.sendall(struct.pack("=8I2192x", MAGIC, 4, 0, 0x01000000 | colour, 0, 0, read, 0))
+        # A clear and no quads or jobs. Read at the beginning and at the exact end of the arena.
+        off = SIZE if frame >= 18 else 0
+        sock.sendall(struct.pack("=8I2192x", MAGIC, 4, 0, 0x01000000 | colour, 0, 0, read, off))
         done(reply)
         previous = expected
         if read:
-            expected = struct.pack("=I", colour) * (W * H)
+            expected = expected[:off] + struct.pack("=I", colour) * (W * H) + expected[off + SIZE:]
         pixels = arena[:]
         if pixels != expected:
             raise AssertionError(f"frame {frame}, read={read}: unexpected readback pixels")
@@ -42,15 +44,15 @@ def frames(sock, reply, arena):
 
 def main():
     with tempfile.TemporaryFile() as backing:
-        backing.truncate(SIZE)
+        backing.truncate(ARENA_SIZE)
         ours, theirs = socket.socketpair()
-        with ours, theirs, mmap.mmap(backing.fileno(), SIZE) as arena:
+        with ours, theirs, mmap.mmap(backing.fileno(), ARENA_SIZE) as arena:
             with subprocess.Popen([sys.argv[1]], stdin=theirs) as helper:
                 theirs.close()
                 try:
                     ours.settimeout(60)
                     with ours.makefile("rb") as reply:
-                        hello = struct.pack("=4IQ", MAGIC, 2, 1, 0, SIZE)
+                        hello = struct.pack("=4IQ", MAGIC, 2, 1, 0, ARENA_SIZE)
                         socket.send_fds(ours, [hello], [backing.fileno()])
                         done(reply)
                         frames(ours, reply, arena)
