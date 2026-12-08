@@ -91,13 +91,16 @@ pub fn draw_frame(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>)
     let src = &f.ch[m.trig_src];
     let present: [bool; NCH] = std::array::from_fn(|c| !f.ch[c].is_empty());
     let refine = |s: EdgeSeek| oos_dsp::edges::near::edge_smooth_near(src, f.pre, s, |_| true);
-    let deposit = |c: usize, map: &mut [u16], xm: &crate::fastdraw::Map| {
-        if pairs {
-            crate::compress::deposit_pairs(map, w, h, &f.ch[c], xm, 24, m.dots.yt());
-        } else if m.dots.yt() {
-            crate::fastdraw::deposit_dots(map, w, h, &f.ch[c], xm, 24);
-        } else {
-            crate::fastdraw::deposit(map, w, h, &f.ch[c], xm, 24);
+    let deposit = |maps: &mut [Vec<u16>; NCH], xm: [Option<crate::fastdraw::Map>; NCH]| {
+        for ((map, xm), v) in maps.iter_mut().zip(&xm).zip(&f.ch) {
+            let Some(xm) = xm else { continue };
+            if pairs {
+                crate::compress::deposit_pairs(map, w, h, v, xm, 24, m.dots.yt());
+            } else if m.dots.yt() {
+                crate::fastdraw::deposit_dots(map, w, h, v, xm, 24);
+            } else {
+                crate::fastdraw::deposit(map, w, h, v, xm, 24);
+            }
         }
     };
     dense(ph, m, f, Dense { x_per_sample, pairs, present }, stats, refine, deposit)
@@ -112,7 +115,8 @@ struct Dense {
 }
 
 /// The dense fast path of `draw_frame` for the frame `f` (its samples reached only through `refine`, the trigger
-/// refinement on the source channel, and `deposit`, one channel into its map): trigger statistics, mapping, channels.
+/// refinement on the source channel, and `deposit`, the channels into their maps, each where its mapping is given):
+/// trigger statistics, mapping, channels.
 fn dense(
     ph: &mut Phosphor,
     m: &Model,
@@ -120,7 +124,7 @@ fn dense(
     lay: Dense,
     stats: Option<Stats>,
     refine: impl FnMut(EdgeSeek) -> (Option<f64>, Option<oos_dsp::edges::Edge>),
-    mut deposit: impl FnMut(usize, &mut [u16], &crate::fastdraw::Map),
+    deposit: impl FnOnce(&mut [Vec<u16>; NCH], [Option<crate::fastdraw::Map>; NCH]),
 ) -> bool {
     let Dense { x_per_sample, pairs, present } = lay;
     let (w, h) = (ph.w, ph.h);
@@ -139,11 +143,8 @@ fn dense(
     if t.wrong {
         return false;
     }
-    for c in 0..NCH {
-        if m.ch[c].on && present[c] {
-            deposit(c, &mut ph.map[c], &screen_map(m, w, h, c, x_per_sample, t.ti));
-        }
-    }
+    let maps = std::array::from_fn(|c| (m.ch[c].on && present[c]).then(|| screen_map(m, w, h, c, x_per_sample, t.ti)));
+    deposit(&mut ph.map, maps);
     t.triggered
 }
 
@@ -167,10 +168,6 @@ pub fn screen_map(m: &Model, w: usize, h: usize, c: usize, x_per_sample: f64, ti
 /// Smallest read-out the workers draw from its words (`draw_frame_codes`): 64 kB. Below it the f32 copy stays in the
 /// caches and decoding first was as fast or faster on the host (12.5 k points, 1 channel: 1.08x the time from the words).
 pub const CODES_MIN_BYTES: usize = 64 << 10;
-
-/// Most words per group the workers draw from the words: each channel's deposit reads every group, so with four
-/// channels the read-out is read four times; on the host that was 0.95x the decode path, too little to rely on.
-pub const CODES_MAX_STRIDE: usize = 2;
 
 impl CodeLayout {
     /// Channel `c` of the read-out `bytes` (empty when not in it).
@@ -203,8 +200,11 @@ pub fn draw_frame_codes(
     let x_per_sample = codes_route(m, f, w)?;
     let present: [bool; NCH] = std::array::from_fn(|c| lay.channel(bytes, c).n > 0);
     let refine = refine::codes_refine(m, f, bytes, lay);
-    let deposit = |c: usize, map: &mut [u16], xm: &crate::fastdraw::Map| {
-        crate::fastdraw::deposit_codes(map, w, h, &lay.channel(bytes, c), xm, 24)
+    // every channel in one walk over the read-out's groups (step 4 of the draw pipeline plan)
+    let deposit = |maps: &mut [Vec<u16>; NCH], xm: [Option<crate::fastdraw::Map>; NCH]| {
+        let lanes: [Option<crate::fastdraw::Lane>; NCH] =
+            std::array::from_fn(|c| xm[c].map(|map| crate::fastdraw::Lane { codes: lay.channel(bytes, c), map }));
+        crate::fastdraw::deposit_lanes(maps, w, h, &lanes, 24)
     };
     Some(dense(ph, m, f, Dense { x_per_sample, pairs: false, present }, stats, refine, deposit))
 }
@@ -1495,7 +1495,7 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
         // a large frame is drawn from its read-out words where the board has a view of them, and measured from them
         // (not with the zoom, which draws the decoded frame a second time)
         if v.zoom.is_none() && chunk.len() >= CODES_MIN_BYTES {
-            let lay = b.codes.as_ref().and_then(|c| c(chunk, f)).filter(|l| l.stride <= CODES_MAX_STRIDE);
+            let lay = b.codes.as_ref().and_then(|c| c(chunk, f));
             let st = Stats { edges: &mut a.edges, off: &mut a.off };
             if let Some((t, l)) =
                 lay.and_then(|l| Some((draw_frame_codes(&mut a.ph, &v.m, f, chunk, &l, Some(st))?, l)))

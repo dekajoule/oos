@@ -3,8 +3,9 @@
 
 //! Portable dense column geometry and row spans (ADR 0083).
 //! The renderer test compares reached columns and inclusive rows on identical finite inputs.
-//! Step 4 of the draw pipeline plan follows step 3c. The caller shares one projection and source pass per
-//! lane and keeps capture identity, calibration and refinement provenance with the result (ADR 0098).
+//! Step 4 of the draw pipeline plan: the workers walk a frame's groups once for all its lanes (the kernel
+//! `kernels::lane_extremes`, oos-ui `fastdraw::deposit_lanes`) with one horizontal projection, and keep capture
+//! identity, calibration and refinement provenance with the result (ADR 0098).
 //! Compare the complete deposit maps through `draw_frame_codes` and the pictures with `tools/compare-base.sh`
 //! before replacing renderer work. Compare full-path throughput on a unit against the preceding step.
 //!

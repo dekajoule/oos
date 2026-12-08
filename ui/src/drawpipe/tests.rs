@@ -123,8 +123,11 @@ fn batch_picture_from_the_codes_equals_each_frame_drawn() {
             .sin()
             + if k.is_multiple_of(5) { 0.05 } else { 0.0 }
     };
-    for (mask, n) in [(1u32, 100_000u32), (3, 70_312)] {
-        let mut m = model(1e-5, mask == 3, false);
+    for (mask, n) in [(1u32, 100_000u32), (3, 70_312), (15, 30_000)] {
+        let mut m = model(1e-5, false, false);
+        for c in 0..NCH {
+            m.ch[c].on = mask & (1 << c) != 0;
+        }
         m.meas = Vec::new();
         let (bytes, fb, s, p) = frames_of(mask, n, 9, &sig);
         assert!(fb >= CODES_MIN_BYTES);
@@ -248,7 +251,8 @@ fn drawing_from_the_codes_equals_drawing_the_decoded_frame() {
 }
 
 // Timing guard (tools/perf-guard.sh): a worker frame drawn from the read-out words against decode + draw, lines,
-// no per-frame measurements. The A53 gains more than the host (the f32 copy is 2x the read-out per channel).
+// no per-frame measurements, up to four channels (one walk over the groups for all of them, step 4). The A53 gains
+// more than the host (the f32 copy is 2x the read-out per channel).
 #[test]
 #[ignore]
 fn perf_guard_codes_per_frame() {
@@ -257,7 +261,14 @@ fn perf_guard_codes_per_frame() {
         0.9 * (((i as f64 + (k % 7) as f64 * 0.13) / 400.0) * (1.0 + c as f64 * 0.5) * std::f64::consts::TAU).sin()
     };
     let mut worst: f64 = 0.0;
-    for (mask, n, tdiv) in [(1u32, 100_000u32, 1e-5), (3, 70_312, 1e-5), (5, 50_000, 1e-5), (1, 40_000, 2e-6)] {
+    for (mask, n, tdiv) in [
+        (1u32, 100_000u32, 1e-5),
+        (3, 70_312, 1e-5),
+        (5, 50_000, 1e-5),
+        (1, 40_000, 2e-6),
+        (15, 30_000, 1e-5),
+        (7, 30_000, 1e-5),
+    ] {
         let mut m = model(tdiv, false, false);
         for c in 0..NCH {
             m.ch[c].on = mask & (1 << c) != 0;
@@ -286,7 +297,7 @@ fn perf_guard_codes_per_frame() {
         let (old, new) = (old / frames as u32, new / frames as u32);
         let r = new.as_secs_f64() / old.as_secs_f64();
         worst = worst.max(r);
-        assert!(fb >= CODES_MIN_BYTES && hz::ratio(mask) as usize <= CODES_MAX_STRIDE);
+        assert!(fb >= CODES_MIN_BYTES);
         println!(
             "codes mask {:#x} {} pt: decode + draw {:?}/frame, from the codes {:?}/frame (ratio {:.2})",
             mask, n, old, new, r
