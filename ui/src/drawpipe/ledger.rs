@@ -64,8 +64,10 @@ impl Owner {
 /// reservations cancelled before their batch was read; the records of the reservations not fed or given back yet
 /// (`reserved`, work admitted ahead of the next admission); the records numbered; the merges after their batches'
 /// target step, the steps they slipped in all, and the late merges by the first stage late (`presented`); the steps
-/// whose merge held whole batches while every scan-out buffer was in use (`wait_for_output`); the records of the
-/// batches merged into the picture no output has taken yet (`to_show`, `shown`).
+/// whose merge held whole batches while every scan-out buffer was in use, and the records of the batches held then
+/// (`wait_for_output`); the steps whose merge waited for a batch due in them, those whose batch came in the wait, and
+/// the time waited (`merge_waited`); the records of the batches merged into the picture no output has taken yet
+/// (`to_show`, `shown`).
 #[derive(Default)]
 pub struct Ledger {
     bound: [AtomicUsize; Owner::ALL.len()],
@@ -81,7 +83,9 @@ pub struct Ledger {
     slip: AtomicU64,
     late_by: [AtomicU64; Stage::ALL.len()],
     output_waits: AtomicU64,
+    merge_waits: [AtomicU64; 3],
     showing: Mutex<Vec<Arc<Record>>>,
+    output_records: AtomicUsize,
 }
 
 impl Ledger {
@@ -205,15 +209,48 @@ impl Ledger {
 
     /// A step's merge held its whole batches for the output (`output_full`): they wait in the mailbox, and one merged
     /// after its target counts late (the maintainer's decision for step 3c: a due batch waiting for output capacity is
-    /// Late), its first stage late the merge; this count is the sub-reason.
-    /// Logged, with the late merges so far, at the 1st, 2nd, 4th, 8th, ... held step, so a unit's log tells a wait for
-    /// the output apart from late drawing.
-    pub fn wait_for_output(&self) {
+    /// Late), its first stage late the merge; this count is the sub-reason. `records`: the records of the batches held
+    /// (`Acc::records`), retained in the set for the screen until a merge takes it (`wait_for_output_ends`; at most
+    /// `drawpipe::OUTPUT_HOLD` steps). Logged, with the records waiting and the late merges so far, at the 1st, 2nd,
+    /// 4th, 8th, ... held step, so a unit's log tells a wait for the output apart from late drawing (a late merge's
+    /// line names the steps held for the output so far).
+    pub fn wait_for_output(&self, records: usize) {
+        self.output_records.store(records, Ordering::Relaxed);
         let n = self.output_waits.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             let late = self.late.load(Ordering::Relaxed);
-            eprintln!("oos-ui: merge held for the output: {} step(s) so far, {} late merge(s)", n, late);
+            let what = format!("{} step(s) so far, {} record(s) waiting, {} late merge(s)", n, records, late);
+            eprintln!("oos-ui: merge held for the output: {}", what);
         }
+    }
+
+    /// A merge held nothing for the output: no record waits for it.
+    pub fn wait_for_output_ends(&self) {
+        self.output_records.store(0, Ordering::Relaxed);
+    }
+
+    /// A step's merge waited `ns` for a batch due in it (`Pipe::await_due`); `whole`: a batch came in the wait. Logged
+    /// at the 1st, 2nd, 4th, ... with the share that came and the mean wait, so a unit's log tells the waits that pay
+    /// from those that only delay the picture.
+    pub fn merge_waited(&self, whole: bool, ns: u64) {
+        let [n, came, total] = &self.merge_waits;
+        let n = n.fetch_add(1, Ordering::Relaxed) + 1;
+        let came = came.fetch_add(whole as u64, Ordering::Relaxed) + whole as u64;
+        let total = total.fetch_add(ns, Ordering::Relaxed) + ns;
+        if n.is_power_of_two() {
+            let ms = total as f64 / n as f64 / 1e6;
+            eprintln!(
+                "oos-ui: merge waited for a due batch: {} step(s), {} came in the wait, {:.2} ms a wait",
+                n, came, ms
+            );
+        }
+    }
+
+    /// The steps whose merge waited for a batch due in them, and those whose batch came in the wait.
+    #[cfg(test)]
+    pub fn merge_waits(&self) -> (u64, u64) {
+        let [n, came, _] = &self.merge_waits;
+        (n.load(Ordering::Relaxed), came.load(Ordering::Relaxed))
     }
 
     /// The batches of a merge, in the picture the outputs take next: an output taking it (`shown`) stamps their
@@ -241,6 +278,12 @@ impl Ledger {
     #[cfg(test)]
     pub fn output_waits(&self) -> u64 {
         self.output_waits.load(Ordering::Relaxed)
+    }
+
+    /// The records of the batches the last merge held for the output (0: it held none).
+    #[cfg(test)]
+    pub fn held_for_output(&self) -> usize {
+        self.output_records.load(Ordering::Relaxed)
     }
 
     /// Merges after their target step, and the steps they slipped in all.
@@ -308,8 +351,18 @@ impl Charge {
     pub fn fail(self) {}
 }
 
-/// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in one screen step of
-/// `period_ns` at `cost_ns` a record, less the `unclaimed` records already fed to them, within the board's `cap`. None,
+/// The share of a screen step one batch's drawing may fill (`ceiling`, numerator and denominator). A batch takes time
+/// besides the drawing its records' cost measures (its fill and read, the barrier's tail), and while batches come
+/// further apart than the steps, every step the batches fall behind keeps its picture (Late) however long the merge
+/// waits: a step can show only the batches there are. On the unit (DHO924S, 2026-12-08, 4 ch 1 us, the merge waiting
+/// for a due batch) 5.3 % of the steps kept their picture and a wait took 1.5 to 1.9 ms: batches about 1.7 ms (5.5 %)
+/// further apart than the 30.8 ms steps. An eighth of the step holds that time with its scatter. Where the workers
+/// limit the records a second they draw as many as before, in a seventh more batches a second.
+pub const STEP_SHARE: (u64, u64) = (7, 8);
+
+/// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in seven eighths of a screen step
+/// (`STEP_SHARE`) of `period_ns` at `cost_ns` a record, less the `unclaimed` records already fed to them, within the
+/// board's `cap`. None,
 /// the worker route declined, when `cap` is zero or the ceiling is below the board's legal minimum `floor` (at most
 /// `cap`). An idle pipe (nothing unclaimed) admits that minimum even when one step's capacity is less: indivisible work
 /// that finishes in a later step (ADR 0088 decision 3), else a view whose cost is above it would never be armed and
@@ -325,7 +378,8 @@ pub fn ceiling(
     unclaimed: u64,
 ) -> Option<u32> {
     let Some(c) = cost_ns else { return (cap > 0).then_some(floor.min(cap)) };
-    let capacity = workers.max(1) as u64 * period_ns / c.max(1);
+    let share = period_ns.saturating_mul(STEP_SHARE.0) / STEP_SHARE.1;
+    let capacity = workers.max(1) as u64 * share / c.max(1);
     let ceiling = capacity.min(cap as u64).saturating_sub(unclaimed) as u32;
     let floor = floor.min(cap);
     if cap == 0 || (ceiling < floor && unclaimed > 0) {

@@ -349,7 +349,9 @@ A-D only use 0x1000, 0x4004, 0x4008, 0x400c, 0x4010-0x4018, 0x4068, 0x406c, 0x40
 ## Frame grants when arming ahead
 
 A long batch arms at most what the deposit workers admit (ADR 0088 decision 2), with the existing minimum of five
-frames for the validity checks: what they draw in one screen step less the frames they have yet to claim. A short
+frames for the validity checks: what they draw in seven eighths of a screen step less the frames they have yet to
+claim (a whole batch takes time besides its drawing: its fill, its read and the wait for its slowest drawer; a batch
+that took longer than a step would leave steps without a new picture). A short
 batch the workers take (two to four frames, at slow time bases or deep records) is admitted too and keeps its planned
 count: it is funded as a long one, so the read-out buffer the workers take it in is there when it has been read. The
 admission is a reservation of the read-out buffer the batch is lent in, funded before the batch is read: a fresh
@@ -398,8 +400,11 @@ the screen never draws part of a batch on its own. The workers draw that newest 
 they draw (not the software Average, whose newest record the screen blends into the average); the copy in the queue,
 or the newest frame's raw read where live compression or the deep window reads one, is the record for the screen's
 measurements and other readers; the screen draws it only as the stand-in for its batch, in a step whose merge brings
-no batch while the workers still draw it (minimum persistence; draw-pipeline plan, step 3c). Verified on the host against the simulated unit (a batch of
-compression 4: its newest in the workers' range, the raw read queued and marked); not yet verified on hardware. Every such batch is funded before its read and so has a read-out
+no batch while the workers still draw it (minimum persistence, one channel shown; draw-pipeline plan, step 3c). Before
+that, a step whose merge would bring nothing while a batch due in it is still drawn waits for that batch, asleep,
+within the step's room and one flip at most, and shows it in that step.
+Verified on the host against the simulated unit (a batch of compression 4: its newest in the workers' range, the raw
+read queued and marked); not yet verified on hardware. Every such batch is funded before its read and so has a read-out
 buffer free to read the next one into; one read without (workers without a ledger of their own) leaves the records it
 would have lent to them out, counted once under `NoBuffer`, and its newest goes to the screen. Verified on the host
 against the simulated unit (ten armed, one read; a short batch of two funded; a batch of twenty without a buffer); not
