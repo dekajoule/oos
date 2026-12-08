@@ -251,3 +251,85 @@ fn invalid_inputs_and_empty_records_clear_reused_output() {
         check_empty(&spans);
     }
 }
+
+// Break it catches (draw-pipeline plan, step 6): a band rounding its sample boundaries on its own (a projection shifted
+// by its first column) instead of in global columns, a band losing the join of its first column, or a band's first
+// column or rows placed off the whole picture's.
+#[test]
+fn bands_put_together_give_the_whole_picture() {
+    let height = 40;
+    let (mut whole, mut part) = (Spans::default(), Spans::default());
+    let mut random = 7u32;
+    let signal: Vec<u16> = (0..600)
+        .map(|i| {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            [16, (random >> 20) as u16, 4000 - i as u16 * 6][i / 5 % 3]
+        })
+        .collect();
+    let volts = |code: u16| (f32::from(code) - 2048.0) / 128.0;
+    let mut cases = 0;
+    for (stride, lane) in [(1, 0), (2, 1), (4, 2)] {
+        let mut words = vec![2048; signal.len() * stride];
+        for (group, &code) in words.chunks_exact_mut(stride).zip(&signal) {
+            group[lane] = code;
+        }
+        for len in [0, 1, 2, 7, signal.len()] {
+            let codes = Codes { words: &words[..len * stride], stride, lane };
+            for (ti, x_per_sample, x0, width) in [
+                (0.0, 2.03, -0.03, 3),
+                (0.0, 0.1, -0.03, 97),
+                (300.3, 0.37, 48.5, 97),
+                (17.0, 0.0625, -0.7, 61),
+                (0.0, 1.0 / 3.0, 0.1, 243),
+                (599.9, 0.49, 970.0, 970),
+            ] {
+                let m = Projection { ti, x_per_sample, x0, y_per_volt: -3.0, y0: 20.5 };
+                assert!(column_spans(codes, m, width, height, volts, &mut whole));
+                let (first, end) = (whole.first_column(), whole.first_column() + whole.rows().len());
+                let edges: Vec<_> = whole.sources().collect();
+                // every cut into two bands, and four bands of about a quarter
+                let quarter = width.div_ceil(4);
+                let mut cuts: Vec<Vec<usize>> = (0..=width).map(|c| vec![0, c, width]).collect();
+                cuts.push((0..4).map(|k| (k * quarter).min(width)).chain([width]).collect());
+                for cut in cuts {
+                    let (mut rows, mut sources) = (Vec::new(), Vec::new());
+                    for band in cut.windows(2).map(|b| b[0]..b[1]) {
+                        assert!(band_spans(codes, m, band.clone(), height, volts, &mut part));
+                        let reached = band.start.max(first)..band.end.min(end);
+                        let context = format!("stride {stride} len {len} {m:?} width {width} band {band:?}");
+                        if reached.is_empty() {
+                            assert!(part.rows().is_empty(), "{context}");
+                            continue;
+                        }
+                        assert_eq!(part.first_column(), reached.start, "{context}");
+                        assert_eq!(part.rows().len(), reached.len(), "{context}");
+                        rows.extend_from_slice(part.rows());
+                        sources.extend(part.sources());
+                    }
+                    assert_eq!(rows, whole.rows(), "stride {stride} len {len} {m:?} cut {cut:?}");
+                    assert_eq!(sources, edges, "stride {stride} len {len} {m:?} cut {cut:?}");
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(cases > 3000, "{cases} cases");
+}
+
+// Break it catches: the shared boundary drifting from the walk of `column_spans` (the band kernels and the Dots take
+// their boundaries from it).
+#[test]
+fn the_column_edge_is_the_walks_boundary() {
+    let m = Projection { ti: 0.0, x_per_sample: 2.03, x0: -0.03, ..MAP };
+    // ichnograph's case: in global columns the second sample is column 2's (edges 1 and 2 around it); a band from
+    // column 1 drawn with the projection shifted by one column puts the edge of its column 1 (global 2) after it
+    assert_eq!((0..4).map(|c| m.column_edge(c, 2)).collect::<Vec<_>>(), [1, 1, 1, 2]);
+    let shifted = Projection { x0: m.x0 - 1.0, ..m };
+    assert_eq!(shifted.column_edge(1, 2), 2);
+    assert_eq!(m.reached(2, 0..3), Some(0..3));
+    assert_eq!(m.reached(2, 1..2), Some(1..2));
+    assert_eq!(Projection { x0: f64::NAN, ..m }.reached(2, 0..3), None);
+    // clamped to the record at both ends
+    assert_eq!(Projection { ti: 5.0, ..m }.column_edge(0, 2), 2);
+    assert_eq!(Projection { x0: 10.0, ..m }.column_edge(0, 2), 0);
+}
