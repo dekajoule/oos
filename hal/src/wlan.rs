@@ -6,8 +6,9 @@
 //! and tells it which one to join. The configuration is wpa_supplicant's own file in RAM, written by its SAVE_CONFIG;
 //! `Ctrl::save` then puts it on the data partition in one step.
 //!
-//! Only the hexadecimal forms reach wpa_supplicant (SSID bytes, the 256-bit key derived here), so no name or password
-//! can break out of a command or of the saved file, and the password itself is never stored.
+//! Only the hexadecimal forms reach wpa_supplicant (SSID bytes, the 256-bit key derived here, a WPA3 password), so no
+//! name or password can break out of a command or of the saved file. The password itself is stored only for a WPA3
+//! network: SAE proves the password in every handshake, there is no derived key that would do.
 
 mod monitor;
 pub use monitor::Monitor;
@@ -46,7 +47,9 @@ pub enum Security {
     Open,
     /// WPA or WPA2 personal, also a WPA2/WPA3 mixed network
     Psk,
-    /// not supported here: WPA3 only, enterprise, WEP
+    /// WPA3 personal only (SAE)
+    Sae,
+    /// not supported here: enterprise, WEP, OWE
     Other(&'static str),
 }
 
@@ -54,8 +57,12 @@ impl Security {
     pub fn of(flags: &str) -> Security {
         if flags.contains("PSK") {
             Security::Psk
+        } else if flags.contains("-SAE") || flags.contains("+SAE") {
+            // SAE or SAE-EXT-KEY among the key managements (`WPA2-SAE+SAE-EXT-KEY-CCMP`), not only `FT/SAE`
+            Security::Sae
         } else if flags.contains("SAE") {
-            Security::Other("WPA3")
+            // fast transition only: not built into wpa_supplicant
+            Security::Other("WPA3 FT")
         } else if flags.contains("EAP") {
             Security::Other("enterprise")
         } else if flags.contains("WEP") {
@@ -254,6 +261,17 @@ pub fn pass_problem(p: &str) -> Option<String> {
     None
 }
 
+/// What a new network is joined with (`Ctrl::add`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key<'a> {
+    Open,
+    /// WPA/WPA2 personal: the key of `psk`
+    Psk(&'a [u8; 32]),
+    /// WPA3 personal (SAE, also its Wi-Fi 7 form SAE-EXT-KEY): the password itself, with management frame protection
+    /// required as WPA3 asks
+    Sae(&'a str),
+}
+
 /// Access points of a BSS listing at most, so a peer that never ends its list cannot keep the caller here.
 const BSS_MAX: usize = 512;
 
@@ -411,16 +429,24 @@ impl Ctrl {
         Ok(all)
     }
 
-    /// A new network, not saved yet and not selected; `key` None = open. Also found hidden.
-    pub fn add(&self, ssid: &[u8], key: Option<&[u8; 32]>) -> Result<u32, String> {
+    /// A new network, not saved yet and not selected. Also found hidden.
+    pub fn add(&self, ssid: &[u8], key: Key) -> Result<u32, String> {
         let a = self.ask("ADD_NETWORK").map_err(|e| e.to_string())?;
         let id: u32 = a.trim().parse().map_err(|_| format!("ADD_NETWORK: {}", a.trim()))?;
         let set = || -> Result<(), String> {
             self.ok(&format!("SET_NETWORK {} ssid {}", id, hex(ssid)))?;
             self.ok(&format!("SET_NETWORK {} scan_ssid 1", id))?;
             match key {
-                Some(k) => self.ok(&format!("SET_NETWORK {} psk {}", id, hex(k))),
-                None => self.ok(&format!("SET_NETWORK {} key_mgmt NONE", id)),
+                Key::Psk(k) => self.ok(&format!("SET_NETWORK {} psk {}", id, hex(k))),
+                Key::Open => self.ok(&format!("SET_NETWORK {} key_mgmt NONE", id)),
+                Key::Sae(pass) => {
+                    // both ways to the password element: hash-to-element where the access point offers it (always
+                    // on 6 GHz), else hunting and pecking. A setting of the whole file, saved with it.
+                    self.ok("SET sae_pwe 2")?;
+                    self.ok(&format!("SET_NETWORK {} key_mgmt SAE SAE-EXT-KEY", id))?;
+                    self.ok(&format!("SET_NETWORK {} ieee80211w 2", id))?;
+                    self.ok(&format!("SET_NETWORK {} sae_password {}", id, hex(pass.as_bytes())))
+                }
             }
         };
         if let Err(e) = set() {
@@ -504,7 +530,32 @@ fn whole(conf: &[u8], networks: usize) -> Result<(), String> {
     if networks > 0 && !conf.ends_with(b"\n}\n") {
         return Err("cut short".into());
     }
+    if let Some(n) = lines().position(cut_on_reading) {
+        return Err(format!("line {} would not read back", n + 1));
+    }
     Ok(())
+}
+
+/// Whether wpa_supplicant 2.11 would cut this line when it reads the file (`wpa_config_get_line`): at the first `#`
+/// outside a pair of quotes. It writes no comments, so a cut is a value that would read back short or not at all, as
+/// a quoted value with a `"` and a `#` in it would. rootfs/build-wlan-tools.sh makes it write such a value in hex.
+fn cut_on_reading(line: &[u8]) -> bool {
+    let s = line.trim_ascii_start();
+    if s.first() == Some(&b'#') {
+        return false;
+    }
+    let find = |from: usize, c: u8| s.get(from..)?.iter().position(|&b| b == c).map(|i| from + i);
+    // the same steps as the C: skip each pair of quotes that opens before the `#`
+    let (mut end, mut from) = (find(0, b'#'), 0);
+    while let Some(e) = end {
+        let Some(open) = find(from, b'"').filter(|&o| o < e) else { break };
+        let Some(close) = find(open + 1, b'"') else { break };
+        from = close + 1;
+        if from > e {
+            end = find(from, b'#');
+        }
+    }
+    end.is_some()
 }
 
 #[cfg(test)]
@@ -562,12 +613,46 @@ mod tests {
         assert_eq!((v[1].signal, v[1].freq, v[1].security), (-48, 2437, Security::Psk));
         assert_eq!(v[0].security, Security::Other("enterprise"));
         assert_eq!(v[2].security, Security::Open);
-        assert_eq!(v[3].security, Security::Other("WPA3"));
+        assert_eq!(v[3].security, Security::Sae);
+    }
+
+    /// The reader's rule (wpa_config_get_line): `#` ends a line outside a pair of quotes only.
+    #[test]
+    fn lines_the_reader_would_cut() {
+        for line in ["\tsae_password=\"se\"cr#t p\\ss\"", "\tssid=\"a\"#b\"", "\tpsk=ab # note"] {
+            assert!(cut_on_reading(line.as_bytes()), "{}", line);
+        }
+        for line in [
+            "\tsae_password=\"ab#cd\"",
+            "\tsae_password=\"ab\"cd\"",
+            "\tsae_password=7365226372237420705c7373",
+            "# a comment",
+            "\tssid=\"Gast\"",
+        ] {
+            assert!(!cut_on_reading(line.as_bytes()), "{}", line);
+        }
     }
 
     #[test]
     fn mixed_wpa2_wpa3_counts_as_psk() {
         assert_eq!(Security::of("[WPA2-PSK+SAE-CCMP][ESS]"), Security::Psk);
+        assert_eq!(Security::of("[WPA2-PSK-CCMP][RSN-PSK+SAE-CCMP][ESS]"), Security::Psk);
+    }
+
+    /// The flags wpa_supplicant 2.11 shows for a network that takes only SAE (`wpa_supplicant_ie_txt`).
+    #[test]
+    fn wpa3_only_is_sae() {
+        for flags in [
+            "[WPA2-SAE-CCMP][ESS]",
+            "[WPA2-SAE+SAE-EXT-KEY-CCMP][ESS]",
+            "[WPA2-SAE-EXT-KEY-GCMP-256][ESS]",
+            "[WPA2-FT/SAE+SAE-CCMP][WPS][ESS]",
+        ] {
+            assert_eq!(Security::of(flags), Security::Sae, "{}", flags);
+        }
+        assert_eq!(Security::of("[WPA2-FT/SAE-CCMP][ESS]"), Security::Other("WPA3 FT"));
+        assert_eq!(Security::of("[WPA2-EAP-CCMP][ESS]"), Security::Other("enterprise"));
+        assert_eq!(Security::of("[WPA2-OWE-CCMP][ESS]"), Security::Other("OWE"));
     }
 
     #[test]
@@ -677,6 +762,10 @@ mod tests {
         assert_eq!(save("fail", &[("SAVE_CONFIG", "FAIL\n")]).unwrap_err(), "SAVE_CONFIG: FAIL");
         std::fs::write(&ram, &CONF[..CONF.len() - 20]).unwrap();
         assert!(save("short", ok).unwrap_err().ends_with("ram.conf: cut short"));
+        // a quoted value that the reader would cut at its `#`: the saved list stays
+        let cut = String::from_utf8_lossy(CONF).replacen("ssid=", "sae_password=\"se\"cr#t p\\ss\"\n\tssid=", 1);
+        std::fs::write(&ram, &cut).unwrap();
+        assert!(save("cut", ok).unwrap_err().ends_with("would not read back"), "{}", cut);
         assert_eq!(std::fs::read(&saved).unwrap(), CONF, "the saved networks were replaced");
 
         // Forgetting the last entry must not publish an empty RAM file after a failed list request.
@@ -757,10 +846,9 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A fake wpa_supplicant on a socket: the commands a join sends, with only hex in them.
-    #[test]
-    fn join_commands() {
-        let dir = std::env::temp_dir().join(format!("oos-wlan-test-{}", std::process::id()));
+    /// A fake wpa_supplicant on a socket: the commands of `add`, a select and `enable_all`.
+    fn commands(name: &str, key: Key) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("oos-wlan-test-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("wlan0");
         let srv = UnixDatagram::bind(&p).unwrap();
@@ -780,13 +868,42 @@ mod tests {
             }
         });
         let c = Ctrl::open(&p).unwrap();
-        let id = c.add(b"a b\"\n", Some(&[0xab; 32])).unwrap();
+        let id = c.add(b"a b\"\n", key).unwrap();
         c.select(id).unwrap();
         c.enable_all().unwrap();
         let seen = t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        seen
+    }
+
+    /// The commands a join sends, with only hex in them.
+    #[test]
+    fn join_commands() {
+        let seen = commands("psk", Key::Psk(&[0xab; 32]));
         assert_eq!(seen[1], "SET_NETWORK 3 ssid 612062220a");
         assert_eq!(seen[3], format!("SET_NETWORK 3 psk {}", "ab".repeat(32)));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!seen.iter().any(|c| c.contains("key_mgmt") || c.contains("ieee80211w")), "{:?}", seen);
+        assert_eq!(commands("open", Key::Open)[3], "SET_NETWORK 3 key_mgmt NONE");
+    }
+
+    /// WPA3 only: SAE with management frame protection required, both PWE methods, the password in hex.
+    #[test]
+    fn sae_join_commands() {
+        let seen = commands("sae", Key::Sae("se\"cr#t p\\ss"));
+        assert_eq!(
+            seen,
+            [
+                "ADD_NETWORK",
+                "SET_NETWORK 3 ssid 612062220a",
+                "SET_NETWORK 3 scan_ssid 1",
+                "SET sae_pwe 2",
+                "SET_NETWORK 3 key_mgmt SAE SAE-EXT-KEY",
+                "SET_NETWORK 3 ieee80211w 2",
+                "SET_NETWORK 3 sae_password 7365226372237420705c7373",
+                "SELECT_NETWORK 3",
+                "ENABLE_NETWORK all",
+            ]
+        );
     }
 }
 

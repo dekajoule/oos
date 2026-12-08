@@ -243,6 +243,8 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    before the clock trial and board start-up, waiting for a power cycle. With `update.warm_restart = on` it instead
    closes the data partition and restarts warm (not yet verified on hardware); that warm start is the first trial
    ([updates](update.md)). A failed install also ends rcS before the experimental ADC clock check or board start-up.
+   Only an accepted [install word](update.md#install-word) makes an install start; with a rejected one rcS continues
+   as an ordinary start.
    On an ordinary start with `boot.watchdog = on`, the hardware watchdog and panic restart come next
    ([below](#watchdog-and-panic-restart)).
    An ordinary start continues with **`oos-fpgad fpga-boot`**: only the

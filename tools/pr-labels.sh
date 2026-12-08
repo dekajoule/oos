@@ -21,7 +21,7 @@
 # never its code. Needs gh (GH_TOKEN) and jq. OOS_REPO names another repository (default $GITHUB_REPOSITORY).
 set -eu
 repo=${OOS_REPO:-${GITHUB_REPOSITORY:-dekajoule/oos}}
-hardware='^(hal/src/dho/|hal/src/update/|ui/src/board/|fpgad/|boot/|kernel/|rootfs/|rust-toolchain\.toml$)'
+hardware='^(hal/src/dho/|hal/src/update/|ui/src/board/|ui/system/src/|fpgad/|boot/|kernel/|rootfs/|rust-toolchain\.toml$)'
 dry=0
 
 one() {
@@ -48,7 +48,8 @@ one() {
 	Lints | Refactor) labels="$labels type/refactor" ;;
 	esac
 	[ "$(printf '%s' "$pr" | jq -r .user.type)" != Bot ] || labels="$labels agent"
-	! printf '%s\n' "$files" | grep -Eq "$hardware" || labels="$labels risk/hardware"
+	! printf '%s\n' "$files" | grep -Ev '^ui/system/src/(.*/)?([a-z][a-z0-9_]*_)?tests\.rs$' |
+		grep -Eq "$hardware" || labels="$labels risk/hardware"
 	# a stale `unit-tested` (ADR 0069): times are ISO 8601 in UTC, so they compare as text
 	stale=
 	if printf '%s' "$pr" | jq -e 'any(.labels[]; .name == "unit-tested")' >/dev/null; then

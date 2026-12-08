@@ -11,6 +11,10 @@ struct Moments {
 }
 
 impl Moments {
+    fn merge(&self, other: &Self) -> Self {
+        Self { count: self.count + other.count, sum: self.sum + other.sum, squares: self.squares + other.squares }
+    }
+
     fn add(&mut self, code: u16, count: u64) {
         self.count += count;
         self.sum += u64::from(code) * count;
@@ -28,6 +32,11 @@ fn full_scale_at_the_record_and_grant_limits() {
     for _ in 0..1000 {
         m.add(u16::MAX, 125_000_000);
     }
+    let mut left = Moments::default();
+    let mut right = Moments::default();
+    left.add(u16::MAX, limit + 1);
+    right.add(u16::MAX, m.count - left.count);
+    assert_eq!(left.merge(&right), m);
     assert_eq!(m.count, 125_000_000_000);
     assert_eq!(m.sum, 8_191_875_000_000_000);
     assert_eq!(m.squares, 536_854_528_125_000_000_000);
@@ -61,8 +70,7 @@ fn moments(codes: &[u16]) -> Moments {
     m
 }
 
-fn check(codes: &[u16], s: Scale) {
-    let m = moments(codes);
+fn check(codes: &[u16], s: Scale, m: Moments) {
     let Some((min, max, avg, rms)) = reference(codes, s) else {
         assert!(m.count < 4);
         return;
@@ -107,8 +115,41 @@ fn integer_statistics_bound_the_volts_route() {
         for offset in [0.25, 10000.0] {
             let s = Scale { zero: 32768, per_code, offset };
             for record in [&[][..], &[32768; 9], &[32767, 32768, 32769, 32768], &[0, 65535, 65535, 0], &noise] {
-                check(record, s);
+                check(record, s, moments(record));
             }
+        }
+    }
+}
+
+#[test]
+fn split_moments_match_one_pass() {
+    // Uneven length and both code limits exercise the sums independently.
+    let mixed = [0, u16::MAX, 32767, 32768, 32769, 11, 1, 65534, 385, 52001, 32770];
+    for record in [&mixed[..], &[u16::MAX; 11], &[]] {
+        let whole = moments(record);
+        for first in 0..=record.len() {
+            let a = moments(&record[..first]);
+            assert_eq!(a.merge(&moments(&record[first..])), whole, "split at {first}");
+            for second in first..=record.len() {
+                let b = moments(&record[first..second]);
+                let c = moments(&record[second..]);
+                assert_eq!(a.merge(&b).merge(&c), whole, "splits at {first}, {second}");
+                assert_eq!(a.merge(&b.merge(&c)), whole, "splits at {first}, {second}");
+            }
+        }
+    }
+}
+
+#[test]
+fn merged_statistics_bound_the_volts_route_near_cancellation() {
+    let record = [59998, 60000, 60001, 59999, 60002, 59997, 60003];
+    for per_code in [0.001, -0.001] {
+        let offset = 60000.0 * per_code;
+        let s = Scale { zero: 0, per_code, offset };
+        assert_eq!(volt(60000, s), 0.0);
+        for split in 0..=record.len() {
+            let merged = moments(&record[..split]).merge(&moments(&record[split..]));
+            check(&record, s, merged);
         }
     }
 }
@@ -119,6 +160,6 @@ fn equal_moments_can_give_different_volts_means() {
     let s = Scale { zero: 0, per_code: 0.001, offset: 1.0 };
     assert_eq!(moments(&a), moments(&b));
     assert_ne!(reference(&a, s).unwrap().2, reference(&b, s).unwrap().2);
-    check(&a, s);
-    check(&b, s);
+    check(&a, s, moments(&a));
+    check(&b, s, moments(&b));
 }
