@@ -65,7 +65,10 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   of the displayed raw record within the view; Full record measures the accepted capture. A
   view adds nothing to the statistics (`stop_reads_the_record_again_without_counting_it`); a time base or delay change
   clears them, as every setting does. RUN restores the accepted capture before releasing the STOP pair. Clear
-  discards it; history uses its own record.
+  discards it; history uses its own record. A view read again goes to the screen with the view and the settings stamp
+  it was read for: the thread keeps it only while the STOP, the view and the stamp are still the screen's after the
+  read, and the screen takes it only for the view and stamp it holds; else it is dropped and the view shown is read
+  again (`a_stop_view_read_while_the_screen_moved_on_is_not_kept`; host only, not yet verified on the unit).
 
 ## Host tests
 
