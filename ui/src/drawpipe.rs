@@ -12,7 +12,8 @@
 //! others staged of it (`stage`); when the batch is whole, its maps are folded into the set for the screen (`publish`,
 //! the barrier, draw-pipeline plan, step 3c); once per screen refresh the UI takes that set (`merge`): it swaps the
 //! maps in for minimum persistence, else adds those of the channels on. A picture holds whole batches (ADR 0088
-//! decision 3). It never iterates the frames, and never waits for the workers.
+//! decision 3). It never iterates the frames; it waits for the workers only for a batch due in its step whose last
+//! share is still drawn, within the room of the step (`await_due`), asleep, and never longer than one flip.
 //!
 //! The picture is the one of `draw_frame` on every frame, one by one: the workers run it on the frames of a batch, its
 //! newest included (`Pipe::admits_newest`; the UI keeps a copy of the newest as the record for its other readers, and
@@ -41,8 +42,8 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub mod ledger;
 pub mod record;
@@ -350,6 +351,8 @@ pub(crate) struct Batch {
     id: u64,
     /// the mailbox its drawers stage their maps in, which publishes them when the batch is whole (`Drop`)
     mail: Arc<Mutex<Mail>>,
+    /// rung when it is whole and published (`Drop`): a merge waiting for it (`Pipe::await_due`) wakes
+    whole: Arc<Condvar>,
     /// the first frame nobody has claimed; written under `lease`
     next: AtomicUsize,
     counters: &'static Counters,
@@ -400,10 +403,17 @@ impl Drop for Batch {
         let left = self.frames.saturating_sub(self.next.load(Ordering::Relaxed));
         self.counters.exclude_from(&self.counters.unclaimed, Cause::Unclaimed, left as u64);
         let staged = Mail::lock(&self.mail).unstage(self.id);
-        if let Some(s) = staged.and_then(|a| publish(&self.mail, a, self.counters)) {
-            Mail::lock(&self.mail).keep(s);
+        let spare = staged.and_then(|a| publish(&self.mail, a, self.counters));
+        {
+            // out of flight only once published: a merge waiting for it finds its maps in the set for the screen
+            let mut mb = Mail::lock(&self.mail);
+            if let Some(s) = spare {
+                mb.keep(s);
+            }
+            mb.flight.retain(|f| f.0 != self.id);
         }
         self.live.fetch_sub(1, Ordering::Release);
+        self.whole.notify_all();
     }
 }
 
@@ -413,6 +423,25 @@ const CLAIM: usize = 4;
 /// Steps in a row a merge waits for a free scan-out buffer (`Pipe::merge`): a flip retires a buffer within a panel
 /// period or two, so eight steps (a quarter of a second at 32 steps a second) mean a buffer that stays in use.
 const OUTPUT_HOLD: u32 = 8;
+
+/// What a step's picture keeps besides its own measured work before the flip it goes out with (`grace_until`): the
+/// scatter of the step's own time around its smoothed value.
+const GRACE_MARGIN: u64 = 1_000_000;
+
+/// Until when (ns on the step clock `at`, now `now_ns`) a step's merge may wait for a batch due in it
+/// (`Pipe::await_due`): one flip (a vblank of the flip clock, `pacing::DIVISOR` to a step) after now at most, and early
+/// enough that the step's own work after the wait (`own_ns`: the rest of the step, drawing and showing the picture) and
+/// `GRACE_MARGIN` end one flip before the next step begins. The flip the picture goes out with is then never later
+/// than the one before the next step, which the pacer would otherwise hold for it, so the steps a second stay. None
+/// without a published step clock, or with no room left.
+pub fn grace_until(at: crate::pacing::Snapshot, now_ns: u64, own_ns: u64) -> Option<u64> {
+    if at.next_ns == 0 || at.period_ns == 0 {
+        return None;
+    }
+    let flip = at.period_ns / crate::pacing::DIVISOR;
+    let until = at.next_ns.checked_sub(flip + own_ns + GRACE_MARGIN)?.min(now_ns + flip);
+    (until > now_ns).then_some(until)
+}
 
 /// Frames a worker claims at a time in the software Average: one run each (`average::Run`, the points of every
 /// channel in f64), which the frame loop applies to the average.
@@ -579,6 +608,10 @@ struct Mail {
     full: Option<Acc>,
     /// the maps of each batch not whole yet, under its number (`Batch::id`); None while a drawer folds into them
     staged: Vec<(u64, Option<Acc>)>,
+    /// the batches fed and not published yet, under their number, with the latest completion of their drawing their
+    /// record froze (`record::Stage::Draw`, ns on the step clock; 0: none): what a merge may wait for
+    /// (`Pipe::await_due`)
+    flight: Vec<(u64, u64)>,
     spare: Vec<Acc>,
     /// the software Average's runs of frames, folded by the drawers (`average::Run`), for the UI, each with its charge
     avg: Vec<(average::Run, Charge)>,
@@ -684,6 +717,11 @@ pub struct Pipe {
     workers: Vec<SyncSender<Arc<Batch>>>,
     /// the mailbox of the workers and the helper
     mail: Arc<Mutex<Mail>>,
+    /// rung by each batch once it is whole and published (`Batch`'s `Drop`), for a merge that waits (`await_due`)
+    whole: Arc<Condvar>,
+    /// tests: the waits `await_due` began (a test's drawer finishes a batch only once the merge waits for it)
+    #[cfg(test)]
+    waits: AtomicUsize,
     /// batches fed so far: the next one's number (`Batch::id`)
     fed: std::sync::atomic::AtomicU64,
     /// batches the helper may take frames of, oldest first
@@ -746,6 +784,9 @@ impl Pipe {
             counters,
             workers,
             mail,
+            whole: Default::default(),
+            #[cfg(test)]
+            waits: Default::default(),
             fed: Default::default(),
             open: Default::default(),
             live: Default::default(),
@@ -964,6 +1005,10 @@ impl Pipe {
             r.delivered(seq0, stamp);
             r.done(record::Stage::Intake);
         }
+        let id = self.fed.fetch_add(1, Ordering::Relaxed);
+        // in flight before a drawer can take it (and let it go)
+        let due = record.as_ref().map_or(0, |r| r.deadline[record::Stage::Draw as usize]);
+        Mail::lock(&self.mail).flight.push((id, due));
         let b = Arc::new(Batch {
             lease: Mutex::new(Some(Arc::new(Lease { lent: lease, record: record.clone() }))),
             fb,
@@ -976,8 +1021,9 @@ impl Pipe {
             fed: Instant::now(),
             runs: Mutex::new(runs),
             record,
-            id: self.fed.fetch_add(1, Ordering::Relaxed),
+            id,
             mail: self.mail.clone(),
+            whole: self.whole.clone(),
             next,
             counters: self.counters,
             live: self.live.clone(),
@@ -1109,6 +1155,46 @@ impl Pipe {
     fn view_now(&self) -> (Option<Arc<View>>, u64) {
         let s = lock(&self.view);
         (s.view.clone(), s.stamp)
+    }
+
+    /// Before the step's merge, when it would bring nothing (no whole batch) while a batch due in this step is still
+    /// drawn: the frame loop waits for it, asleep, until it is whole or the step's room ends (`grace_until`), and the
+    /// merge then shows it in this step instead of keeping the last picture one step longer (the barrier shows a batch
+    /// only whole; a batch whose last share is drawn after the merge showed a step later). Due: its record froze the
+    /// latest completion of its drawing at the next step's start or before (`record::Stage::Draw`; a batch without a
+    /// record too). A batch meant for a later step is not waited for, and none while every scan-out buffer is in use
+    /// (the merge holds then anyway). `own_ns`: what the step's work after the wait, drawing and showing its picture
+    /// take. Draws nothing and takes no core from the drawers; a step that waits is counted with the wait and whether
+    /// its batch came (`Ledger::merge_waited`). Returns whether a batch became whole during the wait.
+    pub fn await_due(&self, own_ns: u64) -> bool {
+        let Some(at) = self.steps.read() else { return false };
+        let now = self.steps.now_ns();
+        let Some(until) = grace_until(at, now, own_ns) else { return false };
+        let ledger = self.pool.ledger();
+        if ledger::output_full(ledger) {
+            return false;
+        }
+        let t0 = Instant::now();
+        let end = t0 + Duration::from_nanos(until - now);
+        let mut mb = Mail::lock(&self.mail);
+        let mut waited = false;
+        loop {
+            let due = mb.flight.iter().any(|&(_, d)| d == 0 || d <= at.next_ns);
+            let left = end.saturating_duration_since(Instant::now());
+            if mb.full.is_some() || !due || left.is_zero() {
+                break;
+            }
+            waited = true;
+            #[cfg(test)]
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            mb = self.whole.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+        let whole = waited && mb.full.is_some();
+        drop(mb);
+        if waited {
+            ledger.merge_waited(whole, t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
+        whole
     }
 
     /// Adds the whole batches the workers drew under the current mapping to `ph` and the trigger statistics to
