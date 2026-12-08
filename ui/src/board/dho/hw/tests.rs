@@ -981,7 +981,7 @@ fn live_compression_dots_match_raw_in_every_batch_record() {
         let k = seq::compress_k(&batch, &p);
         assert_eq!((p.rate, p.memsel, batch.mask, batch.header), (625_000_000, 100_000, 1, false));
         assert!(batch.frames >= 3);
-        let eligible_k = compress::k_for(p.rate, request.want.tdiv, p.memsel) as usize;
+        let eligible_k = compress::k_for(p.rate, request.want.tdiv, p.memsel, compress::K_MIN) as usize;
         assert_eq!(eligible_k, 15);
 
         let pattern = |middle| {
@@ -1090,14 +1090,13 @@ fn live_compression_plan_by_time_base() {
         let (b, r) = (batch_plan(&s, &p), batch_plan(&raw, &p));
         (b.compress, oos_hal::dho::seq::frame_bytes(&b, &p), b.frames, r.frames, p)
     };
-    // every sample at 100 ns/div, and below K_MIN: 1 us/div (k 3, 20 % fewer records/s on the unit), 2 us/div (k 6),
-    // 2 channels at 5 us/div (k 7); and where the raw read keeps pace with the recording (`compress::gains`): 1 channel
-    // from 100 us/div (125 MB/s; -2.3 % at 100 us/div, -11.5 % at 200 us/div on the unit), 2 channels from 200 us/div
+    // every sample at 100 ns/div, and below K_MIN: 1 us/div (k 3, 20 % fewer records/s on the unit), 2 us/div (k 6);
+    // and where the raw read keeps pace with the recording (`compress::gains`): 1 channel from 100 us/div (125 MB/s;
+    // -2.3 % at 100 us/div, -11.5 % at 200 us/div on the unit), 2 channels from 200 us/div
     for (tdiv, two) in [
         (100e-9, false),
         (1e-6, false),
         (2e-6, false),
-        (5e-6, true),
         (100e-6, false),
         (200e-6, false),
         (1e-3, false),
@@ -1106,10 +1105,11 @@ fn live_compression_plan_by_time_base() {
     ] {
         assert_eq!(plan(tdiv, two).0, 1, "{tdiv} s/div, two channels {two}");
     }
-    for (tdiv, two) in [(5e-6, false), (10e-6, false), (50e-6, false), (10e-6, true), (100e-6, true)] {
+    // 2 channels at 5 us/div: k 7, below K_MIN, for a large raw frame (`compress::k_min`)
+    for (tdiv, two) in [(5e-6, false), (10e-6, false), (50e-6, false), (5e-6, true), (10e-6, true), (100e-6, true)] {
         let (k, fb, frames, raw_frames, p) = plan(tdiv, two);
         let per_column = p.rate as f64 * tdiv * 10.0 / crate::board::policy::compress::SCREEN_COLUMNS;
-        assert!(k >= crate::board::policy::compress::K_MIN, "{} s/div: k {}", tdiv, k);
+        assert!(k >= crate::board::policy::compress::K_MIN_LARGE, "{} s/div: k {}", tdiv, k);
         // at least POINTS_PER_COLUMN points per column, less than twice that
         let points = per_column / k as f64;
         assert!(
@@ -1164,7 +1164,7 @@ fn live_compression_plan_by_time_base() {
 // frames left the pairs path of the drawing (x per point above 0.5); the screen's k 6 is below `K_MIN`, so every sample.
 #[test]
 fn live_compression_follows_the_fine_time_base() {
-    use crate::board::policy::compress::{k_for, K_MIN, POINTS_PER_COLUMN, SCREEN_COLUMNS};
+    use crate::board::policy::compress::{k_for, k_min, K_MIN, POINTS_PER_COLUMN, SCREEN_COLUMNS};
     let step = |t: f64| tscales().iter().position(|&x| (x as f64 - t).abs() < t * 1e-6).unwrap();
     let compressed = |tscale: usize, tfine: f32| {
         let m = Model { dots: Dots::Off, tscale, tfine, ..Default::default() };
@@ -1190,16 +1190,28 @@ fn live_compression_follows_the_fine_time_base() {
     // 4 us/div at 1.25 GSa/s: 50 samples per column, k = 12 (the 5 us step alone gives 15)
     let (m, s, p) = compressed(step(5e-6), 0.8);
     assert_eq!((p.rate, s.compress), (1_250_000_000, 12), "{} s/div", m.time_per_div());
-    // 2.1 us/div: 26.25 samples per column, k 6 is below K_MIN: every sample (the 5 us step alone gave 15)
-    for (t, tfine) in [(5e-6, 0.42), (5e-6, 0.5), (2e-6, 0.6), (10e-6, 0.55), (100e-6, 0.21)] {
+    // 2.1 us/div: 26.25 samples per column, k 6 is below K_MIN_LARGE (the record of the 5 us step is large, 141 kB):
+    // every sample (the 5 us step alone gave 15); a short record (2 us step) below K_MIN, a slow one not `gains`
+    for (t, tfine) in [(5e-6, 0.42), (2e-6, 0.6), (100e-6, 0.21)] {
         let (m, s, _) = compressed(step(t), tfine);
         assert_eq!(s.compress, 1, "{} s/div", m.time_per_div());
+    }
+    // 2.5 us/div on the 5 us step (k 7), 5.5 us/div on the 10 us step (k 8): large records, from K_MIN_LARGE
+    for (t, tfine, k) in [(5e-6, 0.5, 7), (10e-6, 0.55, 8)] {
+        let (m, s, _) = compressed(step(t), tfine);
+        assert_eq!(s.compress, k, "{} s/div", m.time_per_div());
     }
     // on the steps the factor is that of the step
     for tscale in 0..tscales().len() {
         let (m, s, p) = compressed(tscale, 1.0);
         if s.compress > 1 {
-            assert_eq!(s.compress, k_for(p.rate, tscales()[tscale] as f64, p.memsel), "{} s/div", m.time_per_div());
+            let floor = k_min(oos_hal::dho::seq::frame_bytes(&oos_hal::dho::seq::raw_settings(&s), &p));
+            assert_eq!(
+                s.compress,
+                k_for(p.rate, tscales()[tscale] as f64, p.memsel, floor),
+                "{} s/div",
+                m.time_per_div()
+            );
         }
     }
 }

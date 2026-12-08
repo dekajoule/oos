@@ -281,7 +281,9 @@ pub(super) fn live_compress(m: &Model, s: &mut Settings) {
     let p = record(s);
     // the raw read's bytes per sample of each played channel (`seq::frame_bytes`: 2 x ratio a sample time)
     if compress::gains(2 * u64::from(p.ratio) * p.rate, p.memsel) {
-        s.compress = compress::k_for(p.rate, m.time_per_div() as f64, p.memsel);
+        // the raw frame's bytes, whatever factor `s` holds already
+        let floor = compress::k_min(seq::frame_bytes(&seq::raw_settings(s), &p));
+        s.compress = compress::k_for(p.rate, m.time_per_div() as f64, p.memsel, floor);
     }
 }
 
