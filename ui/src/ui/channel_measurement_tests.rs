@@ -262,6 +262,23 @@ fn a_running_capture_of_settings_left_does_not_stand_in_for_the_new_ones() {
     assert!((freq(&u) - 25e6).abs() < 1e3, "a capture of the new settings stands in: {}", freq(&u));
 }
 
+/// A SINGLE pressed again: until the step arms it, the record shown is the capture of the SINGLE before, under the
+/// same settings stamp; a remote query does not take it for the capture the new SINGLE brings (ADR 0109).
+#[test]
+fn a_single_pressed_again_is_not_measured_on_the_capture_before() {
+    let mut u = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+    u.m.run = RunState::Run;
+    u.m.trig_mode = TrigMode::Single;
+    u.m.meas.clear();
+    u.m.meas2.clear();
+    u.meas_publish_request();
+    u.meas_load_capture(2000, 0.25, u.m.hw_stamp);
+    u.single_armed = false;
+    assert!(!u.measured_capture_current(), "the capture of the SINGLE before stands in");
+    u.single_armed = true;
+    assert!(u.measured_capture_current());
+}
+
 /// The trigger of a running acquisition falls at another sample from record to record, so each record starts at
 /// another time: still the same settings, the value of the record before stands in. A 250 kHz square, slow enough for
 /// the trigger to find its edge (a faster one is smoothed away and the hardware point stands).

@@ -127,7 +127,7 @@ fn pair_token(k: usize) -> &'static str {
 fn meas_strip(ui: &Ui) -> String {
     let mut p = Vec::new();
     for &(k, id) in &ui.m.meas {
-        p.push(format!("{},{},{}", meas_token(k), wave_tok(id), e(ui.fact_meas(k, id))));
+        p.push(format!("{},{},{}", meas_token(k), wave_tok(id), e(ui.fact_meas_now(k, id))));
     }
     for &(k, a, b) in &ui.m.meas2 {
         p.push(format!("{},{},{},{}", pair_token(k), wave_tok(a), wave_tok(b), e(ui.pair_at(k, a, b))));

@@ -51,6 +51,12 @@ impl Ui {
         value
     }
 
+    /// Measurement `k` of `id` as the strip shows it, for a remote query that never waits (`:MEASure:STRip?`,
+    /// `:MEASure:READout?`): what there is now, 9.9E37 for a value still on the worker.
+    pub(crate) fn fact_meas_now(&self, k: Meas, id: WaveId) -> f64 {
+        self.meas_number(id, k)
+    }
+
     /// Pair measurement `k` (an entry of `PAIRS`) of `a` and `b` for a remote query: a channel's only of a capture of
     /// the current settings, as `fact_meas`; a value still on the pair worker is answered as 9.9E37 at once.
     pub(crate) fn fact_pair(&self, k: usize, a: WaveId, b: WaveId) -> f64 {

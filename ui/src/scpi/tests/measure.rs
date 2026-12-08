@@ -541,6 +541,24 @@ mod fence {
         assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), "0,\"No error\"");
     }
 
+    /// Break it catches: the strip and the readout parking their program like `:MEASure:ITEM?` (they answer what
+    /// there is at once, as before), and a row of the strip losing the value of the record shown while it waits.
+    #[test]
+    fn the_strip_and_the_readout_never_wait() {
+        for query in [":MEASure:STRip?", ":MEASure:READout?"] {
+            let (mut s, mut ui, cv) = deep();
+            let mut program = Program::new(query);
+            let answer = s.poll_program(&mut ui, &cv, &mut program);
+            assert!(answer.is_some() && !program.parked(), "{query} parked");
+            let (mut s, mut ui, cv) = running();
+            ui.m.meas = vec![(Meas::Vpp, WaveId::Ch(0))];
+            let mut program = Program::new(&format!(":CHANnel1:SCALe 0.5;{query}"));
+            let answer = text(s.poll_program(&mut ui, &cv, &mut program));
+            assert!(!program.parked(), "{query} parked after a change");
+            assert!(answer.starts_with("VPP,CHAN1,"), "{answer}");
+        }
+    }
+
     /// Break it catches: a STOPped record waited for after a setting change, which no capture follows (ADR 0109: in
     /// STOP the record shown is the one measured).
     #[test]
