@@ -1742,7 +1742,8 @@ fn the_edge_check_judges_min_max_pairs() {
     let s = oos_hal::dho::seq::Settings { level: 0.0, ..Default::default() };
     // a step through 0 V as pairs: low before the pair that holds it, high after
     let pairs = |edge: usize| {
-        let mut f = Frame { pre: 500, envelope: true, ..Frame::default() };
+        // k 15: 15 samples a point
+        let mut f = Frame { pre: 500, envelope: true, dt: 15e-9, acq: (1e9, 0), ..Frame::default() };
         f.ch[0] = (0..1000).map(|i| if i > edge || i == edge && i % 2 == 1 { 1.0 } else { -1.0 }).collect();
         f
     };
@@ -1750,6 +1751,8 @@ fn the_edge_check_judges_min_max_pairs() {
     assert_eq!(edge_check(&pairs(503), &s), Edge::At);
     assert!(!frame0_left_out(2, true, Some(edge_check(&pairs(500), &s))), "a batch of two keeps frame 0");
     assert_eq!(edge_check(&pairs(400), &s), Edge::Off);
+    // the frame of issue #5: its edge about 90 samples (6 to 7 points at k 15) before the trigger point is not at it
+    assert_eq!(edge_check(&pairs(493), &s), Edge::Off);
 }
 
 // PR #950's unit run (2026-12-08, 1 ch, 100 kHz square, Normal): with the live compression at 1 ms/div every second

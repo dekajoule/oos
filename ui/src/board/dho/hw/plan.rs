@@ -442,7 +442,8 @@ pub(super) fn frame1_off_trigger(f: &Frame, s: &Settings) -> bool {
 /// pairs (`Frame::envelope`, the live compression) is checked on its points: a crossing in the trigger's direction
 /// between two samples always shows as one between two points (the point before stays on the old side, the pair that
 /// holds the edge reaches over the level), so a record at the trigger point is never left out; a pair that holds an
-/// edge of the other direction can show one too, so the check passes a little more than on raw samples. Left
+/// edge of the other direction can show one too, so the check passes a little more than on raw samples. The window is
+/// `FRAME1_SPAN` samples wide for pairs too (`FRAME1_SPAN / k + 2` points, k samples a point). Left
 /// unchecked, frame 0 of every batch of two at 1 ms/div was left out (unit 2026-12-08, 1 ch 100 kpts k 15: 23 of 45
 /// records a second against 46 of 46 raw).
 pub(super) fn edge_check(f: &Frame, s: &Settings) -> Edge {
@@ -461,10 +462,15 @@ pub(super) fn edge_check(f: &Frame, s: &Settings) -> Edge {
     // a fifth of a division: an edge the trigger took crosses it, noise on a flat level near the level does not
     let hyst = (0.2 * s.ch[tc].scale) as f32;
     let level = s.level as f32;
+    // pairs count in points, k samples each (`dt` is k sample periods of the acquisition): the window stays 32 samples
+    // wide, as on raw samples. For pairs `SLOW_EDGE_SPAN` is in points too, so it covers the whole record and
+    // `slow_slope` never applies to them; the slow cases still come out `At` through the in-band crossing.
+    let k = if f.envelope { (f.dt * f.acq.0).round().max(1.0) as usize } else { 1 };
+    let span1 = if f.envelope { FRAME1_SPAN.div_ceil(k) + 2 } else { FRAME1_SPAN };
     let near = |span| {
         oos_dsp::edges::edge_near(v, f.pre, level, hyst, s.slope != Slope::Falling, s.slope == Slope::Either, span)
     };
-    if near(FRAME1_SPAN).is_some() {
+    if near(span1).is_some() {
         return Edge::At;
     }
     // a slow edge: the comparator does not fire exactly at the level, and a slow slope takes many samples between the

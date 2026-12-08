@@ -74,8 +74,10 @@ k 15's 7 %); it reads raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 
 Frame 0 of a small batch (issue #220, `plan::frame0_left_out`) is kept when its edge is at the trigger point. The
 edge check (`plan::edge_check`) judges frames of pairs on their points: an edge in the trigger's direction between two
 samples always shows as one between two points, so a record at the trigger point is kept; a pair that holds an edge
-of the other direction can show one too, so the check passes a little more than on raw samples (assumed harmless:
-issue #5's frames have no crossing near the trigger point at all). The check decodes the frame as read, so its size
+of the other direction can show one too, so the check passes a little more than on raw samples. The window is 32 samples wide as on raw
+samples, so for pairs of k samples it is `32 / k + 2` points (a frame of issue #5, whose edge lies about 90 samples
+before the trigger point, stays out at every k; the widest offset kept is 79 samples at k 15 and 702 at k 156, the
+granularity of the pairs). The check decodes the frame as read, so its size
 limit (`FRAME1_CHECK_MAX`, 100 k points) counts the points read (`plan::read_points`): a 1 M record at k 156 is 6.4 k
 points and is checked, where every sample is not. Until 2026-12-08 the check left frames of pairs unchecked, and
 unchecked means left out: on the DHO924S (2026-12-08, 1 ch, 100 kHz square, Normal, used/s on against off) 1 ms/div
