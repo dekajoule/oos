@@ -211,6 +211,13 @@ The set `fork` holds the 18 views of the comparison with the fork yottabytesolut
 below the full rate, Average with a count of 64 and a zoom at 1 ms/div (`--list`). One run of both takes about 9
 minutes; `--runs 3` shows the spread.
 
+Each run also notes the waveform type the view drew with (`:DISPlay:TYPE?`, `display`) and the live-compression factor
+of the last state line (`compress k`, `compress_k`; 1 for raw reads). Two builds whose `*RST` defaults differ draw other
+work in the same view: Dots On from raw reads costs more than lines from compressed reads. `--compare` lists such views
+under the table ("Not the same work"), so their ratios are not read as a speed-up or a step back. `--display DOTS`,
+`VECT` or `AUTO` sets the type after each view's `*RST`, for a like-for-like run against a build with another default;
+the result names it (`"display"`), and the restore sets the user's type back with the rest.
+
 Use `--triggered` to measure with Normal sweep on the same generator signal. Every repeat checks
 `:TRIGger:SWEep?` at the start and end of the timed interval. Both `acquired` and `used` must advance after
 settling. A missing or decreasing counter in any snapshot, a sweep other than Normal at either boundary, or a

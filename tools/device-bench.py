@@ -7,6 +7,7 @@
   tools/device-bench.py --host <ip> --runs 3 --out main.json     three runs a view: median and spread
   tools/device-bench.py --host <ip> --views 4ch-1us-peak,4ch-1us-zoom
   tools/device-bench.py --host <ip> --triggered --out normal.json   require trigger delivery
+  tools/device-bench.py --host <ip> --display DOTS --out dots.json  every view with Dots On instead of `*RST`'s type
   tools/device-bench.py --compare installed.json main.json       the two side by side, as a table
   tools/device-bench.py --check main.json --baseline tools/bench/dho924s.json   exit 1 on a step back
   tools/device-bench.py --list                                   the views
@@ -15,8 +16,11 @@ The wiring: the generator's output on CH1 (`--gen-ch`), the other inputs open. E
 `device-test.py` does, with the generator's 100 kHz square of 0 to 3.3 V, settles (`--settle`, 6 s) and is measured
 (`--measure`, 12 s) from the counters of `:SYSTem:STATe?`: pictures a second, records shown (`used`), acquired and
 dropped a second, the median step and render time; then the median and p90 of `*OPC?` and of a query
-(`:TIMebase:SCALe?`), timed on this computer. The 18 views of the set `fork` are those of the comparison with the fork
-yottabytesolutions/oos (issue #432); the set `extra` adds Peak below the full rate and Average with its count.
+(`:TIMebase:SCALe?`), timed on this computer. With each run it notes the waveform type the view drew with
+(`:DISPlay:TYPE?`) and the live-compression factor (`compress k`); `--compare` names the views where the two results
+differ in either, since their rates do not measure the same work. The 18 views of the set `fork` are those of the
+comparison with the fork yottabytesolutions/oos (issue #432); the set `extra` adds Peak below the full rate and Average
+with its count.
 Before the first view it queries every setting a run changes (`setup_items`, the generator's output, Run or Stop); at
 the end, also after a failure or Ctrl-C, it sets them again on a new connection (the generator's output off first, with
 Ctrl-C held back until it reads back off, its settings only then) and reads them back; an output that was on goes on
@@ -107,6 +111,7 @@ def parse_state(text):
         m = re.search(pattern, text)
         return convert(m[1]) if m else math.nan
     return {"t": time.monotonic(), "fps": num(r"fps ([\d.]+)"), "frames": num(r"frames (\d+)"),
+            "k": num(r"\bcompress k (\d+)", int),
             "acq": num(r"\bacquired (\d+)(?= |$)", int), "used": num(r"\bacquired \d+ used (\d+)(?= |$)", int),
             "dropped": num(r"acquired \d+ used \d+ dropped (\d+)"), "step": num(r"step ([\d.]+) ms"),
             "render": num(r"render ([\d.]+) ms"), "present": num(r"present ([\d.]+) ms"),
@@ -138,7 +143,7 @@ def timed(link, command, n, pause=0.03):
     return out
 
 
-def setup(link, gen_ch, view, sweep="AUTO"):
+def setup(link, gen_ch, view, sweep="AUTO", display=None):
     name, nch, tdiv, typ, zoom, depth, extra = view
     for c in ["*RST", "*CLS", ":SOUR:FUNC SQU", ":SOUR:FREQ 100000", ":SOUR:VOLT 3.3", ":SOUR:VOLT:OFFS 1.65",
               ":SOUR:OUTP ON", f":CHAN{gen_ch}:SCAL 1", f":CHAN{gen_ch}:OFFS -1.65", f":TRIG:EDGE:SOUR CHAN{gen_ch}",
@@ -155,6 +160,8 @@ def setup(link, gen_ch, view, sweep="AUTO"):
         link.send(f":TIM:DEL:SCAL {zoom}")
     for c in extra:
         link.send(c)
+    if display:
+        link.send(f":DISP:TYPE {display}")
     link.send(":RUN")
     link.query("*OPC?")
 
@@ -174,8 +181,8 @@ def check_counters(state, previous):
             raise ValueError(f"{name} counter reset ({previous[key]} to {value})")
 
 
-def measure(link, view, gen_ch, settle, length, triggered=False):
-    setup(link, gen_ch, view, "NORM" if triggered else "AUTO")
+def measure(link, view, gen_ch, settle, length, triggered=False, display=None):
+    setup(link, gen_ch, view, "NORM" if triggered else "AUTO", display)
     time.sleep(settle)
     if triggered:
         require_normal(link, "start")
@@ -206,6 +213,8 @@ def measure(link, view, gen_ch, settle, length, triggered=False):
     query = timed(link, ":TIM:SCAL?", 20)
     r.update(opc_ms=statistics.median(opc), opc_p90_ms=p90(opc), query_ms=statistics.median(query))
     r.update(srate=link.query(":ACQ:SRAT?"), mdep=link.query(":ACQ:MDEP?"))
+    # what the view drew with: a waveform type or a compression that differs between two builds is other work
+    r.update(display=link.query(":DISP:TYPE?"), compress_k=None if math.isnan(b["k"]) else b["k"])
     return r
 
 
@@ -540,6 +549,8 @@ def bench(o):
               "settle_s": o.settle, "measure_s": o.measure, "runs": o.runs, "views": {}}
     if o.triggered:
         result["mode"] = "triggered"
+    if o.display:
+        result["display"] = o.display
     values, pending, stage = None, None, "identification"
     try:
         result.update(build_of(link))
@@ -550,7 +561,7 @@ def bench(o):
             runs = []
             try:
                 for repeat in range(1, o.runs + 1):
-                    runs.append(measure(link, view, o.gen_ch, o.settle, o.measure, o.triggered))
+                    runs.append(measure(link, view, o.gen_ch, o.settle, o.measure, o.triggered, o.display))
             except (ValueError, LinkError) as error:
                 if not o.triggered:
                     raise
@@ -620,8 +631,31 @@ def require_matching_sweeps(a, b):
         raise IncompatibleResults(f"unknown sweep mode {mode_a!r}")
 
 
+def drew_with(r, view):
+    """The waveform types and compression factors the runs of `view` noted, each as a sorted tuple; None for a result
+    written before the tool noted them."""
+    runs = r["views"].get(view, {}).get("runs") or []
+    if not runs or "display" not in runs[0]:
+        return None
+    return tuple(tuple(sorted({str(x.get(k)) for x in runs})) for k in ("display", "compress_k"))
+
+
+def unlike(a, b):
+    """One line for each view of both results whose runs drew with another waveform type or compression factor."""
+    out = []
+    for view in [v for v in a["views"] if v in b["views"]]:
+        x, y = drew_with(a, view), drew_with(b, view)
+        if x is None or y is None or x == y:
+            continue
+        parts = [f"{name} {'/'.join(p)} vs {'/'.join(q)}" for name, p, q in zip(("display", "compress k"), x, y)
+                 if p != q]
+        out.append(f"{view}: {', '.join(parts)}")
+    return out
+
+
 def compare(a, b, fields=("pics_s", "used_s", "step_ms", "opc_ms")):
-    """A markdown table of `a` against `b`, view by view: both values and the ratio b / a."""
+    """A markdown table of `a` against `b`, view by view: both values and the ratio b / a; below it the views whose
+    runs drew with another waveform type or compression factor (`unlike`)."""
     require_matching_sweeps(a, b)
     la, lb = a["label"], b["label"]
     head = "| View | " + " | ".join(f"{f} {la} / {lb} ({lb} ÷ {la})" for f in fields) + " |"
@@ -633,6 +667,9 @@ def compare(a, b, fields=("pics_s", "used_s", "step_ms", "opc_ms")):
             ratio = f"{y / x:.2f}x" if x and y is not None else "-"
             cells.append(f"{x if x is None else round(x, 1)} / {y if y is None else round(y, 1)} ({ratio})")
         rows.append(f"| {view} | " + " | ".join(cells) + " |")
+    differ = unlike(a, b)
+    if differ:
+        rows += ["", f"Not the same work ({la} vs {lb}):"] + [f"- {line}" for line in differ]
     return "\n".join(rows)
 
 
@@ -678,6 +715,8 @@ def main(argv=None):
     ap.add_argument("--measure", type=float, default=12.0)
     ap.add_argument("--triggered", action="store_true", help="use Normal sweep and require acquired and used progress")
     ap.add_argument("--gen-ch", type=int, default=1, help="the input the generator's output is wired to")
+    ap.add_argument("--display", choices=("DOTS", "VECT", "AUTO"),
+                    help="the waveform type of every view, set after *RST (default: what *RST gives)")
     ap.add_argument("--label", default="run")
     ap.add_argument("--out")
     ap.add_argument("--compare", nargs=2, metavar=("A", "B"))
