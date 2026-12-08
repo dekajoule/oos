@@ -232,3 +232,132 @@ fn full_eye_owns_plot_input_and_keeps_close_clear_of_the_corner_button() {
     assert!(!ui.eye_open());
     assert!(ui.m.zoom);
 }
+
+#[test]
+fn stop_replay_keeps_capture_mode_and_clear_rejects_old_pairs() {
+    let shared: crate::board::HwShared = Default::default();
+    let mut u = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    u.m.acq = AcqMode::Normal;
+    u.step(0.05);
+    let stamp = u.m.hw_stamp;
+    let frame = |seq| crate::board::Frame {
+        seq,
+        stamp,
+        dt: 0.8e-9,
+        pre: 6250,
+        ch: [(0..12500).map(|i| (i % 2) as f32).collect(), Vec::new(), Vec::new(), Vec::new()],
+        acq: (1.25e9, 10_000_000),
+        envelope: true,
+        ..Default::default()
+    };
+    shared.lock().unwrap().queue.push_back(frame(1));
+    u.step(0.05);
+    u.m.run = RunState::Stop;
+    u.step(0.05);
+    {
+        let mut g = shared.lock().unwrap();
+        g.final_ack = g.final_req;
+    }
+    u.step(0.05);
+    u.m.acq = AcqMode::Average;
+    u.step(0.05);
+    {
+        let mut g = shared.lock().unwrap();
+        assert!(g.stop_view.is_some());
+        assert!(g.keep_replay(crate::board::Frame { fixed_ti: Some(6250.0), ..frame(2) }));
+    }
+    u.step(0.05);
+    let pic = u.stop_picture().unwrap();
+    assert_eq!(pic.raw.as_ref().unwrap().frame.seq, 2);
+    assert!(pic.pairs && !pic.point_sampled, "the view retains the captured envelope");
+    let (view, stamp) = {
+        let g = shared.lock().unwrap();
+        (g.stop_view.unwrap(), g.stamp)
+    };
+    u.clear_display();
+    {
+        let mut g = shared.lock().unwrap();
+        g.replay = Some(crate::board::Replay::new(view, stamp, crate::board::Kept::new(frame(3)).unwrap()));
+    }
+    u.step(0.05);
+    assert!(u.stop_picture().is_none() && u.last[0].is_none());
+}
+
+#[test]
+fn bode_wait_counts_only_records_from_its_stage() {
+    let mut u = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+    u.bode.running = true;
+    u.bode.stamp = 2;
+    u.bode.wait = 1;
+    for stamp in [1, 2] {
+        u.last[0] = Some(crate::wave::hw_record(
+            &u.m,
+            crate::board::Frame {
+                stamp,
+                dt: 0.8e-9,
+                pre: 6250,
+                ch: [vec![0.5; 12500], Vec::new(), Vec::new(), Vec::new()],
+                ..Default::default()
+            },
+        ));
+        u.bode_update();
+        assert_eq!(u.bode.wait, u32::from(stamp == 1));
+        assert_eq!(u.bode.idx, 0);
+    }
+}
+
+#[test]
+fn stopped_whole_record_is_resampled_in_its_captured_mode() {
+    let shared: crate::board::HwShared = Default::default();
+    let mut u = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    u.m.acq = AcqMode::Normal;
+    u.step(0.05);
+    let dt = u.m.time_per_div() as f64 * HDIV as f64 / 10000.0;
+    shared.lock().unwrap().queue.push_back(crate::board::Frame {
+        stamp: u.m.hw_stamp,
+        seq: 1,
+        dt,
+        pre: 10000,
+        ch: [(0..20000).map(|i| (i % 2) as f32).collect(), Vec::new(), Vec::new(), Vec::new()],
+        acq: (1.0 / dt, 20000),
+        ..Default::default()
+    });
+    u.step(0.05);
+    assert!(!u.last[0].as_ref().unwrap().point_sampled);
+    u.m.run = RunState::Stop;
+    u.step(0.05);
+    {
+        let mut g = shared.lock().unwrap();
+        g.final_ack = g.final_req;
+    }
+    u.step(0.05);
+    u.m.acq = AcqMode::Average;
+    u.adjust(Item::HScale, -1);
+    u.step(0.05);
+    let rec = u.last[0].as_ref().unwrap();
+    assert_eq!(rec.raw.as_ref().unwrap().frame.seq, 1);
+    assert!(!rec.point_sampled, "the stopped Normal record must not become an Average record");
+}
+
+#[test]
+fn autoset_does_not_advance_on_the_previous_stage_record() {
+    let mut u = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+    u.auto_start();
+    let stamp = u.m.hw_stamp;
+    let dt = u.m.time_per_div() as f64 * HDIV as f64 / 8000.0;
+    let frame = |stamp| crate::board::Frame {
+        stamp,
+        dt,
+        pre: 4000,
+        ch: [vec![0.0; 8000], Vec::new(), Vec::new(), Vec::new()],
+        acq: (1.0 / dt, 8000),
+        ..Default::default()
+    };
+    u.last[0] = Some(crate::wave::hw_record(&u.m, frame(stamp - 1)));
+    u.auto_step();
+    assert_eq!(u.m.hw_stamp, stamp);
+    assert!(u.auto_running());
+    u.last[0] = Some(crate::wave::hw_record(&u.m, frame(stamp)));
+    u.auto_step();
+    assert!(u.m.hw_stamp > stamp, "the current stage's record advances autoset");
+}
