@@ -175,8 +175,8 @@ fn the_screen_moves_the_epoch_where_it_clears_its_statistics() {
         (v.gen, v.stats)
     };
     let (gen, epoch) = after(":MEASure:ITEM VPP,CHANnel1");
-    // Dots is on by default: Off is the change
-    let (g, e) = after(":DISPlay:TYPE VECTors");
+    // Dots is Auto by default, drawn as lines in the time domain: On is the change
+    let (g, e) = after(":DISPlay:TYPE DOTS");
     assert!(g > gen && e == epoch, "Dots: a new view, the same epoch: {:?}", (gen, g, epoch, e));
     let (g2, e) = after(":MEASure:STATistic:RESet");
     assert!(g2 == g && e > epoch, "Reset statistics: the same view, a new epoch: {:?}", (g, g2, epoch, e));

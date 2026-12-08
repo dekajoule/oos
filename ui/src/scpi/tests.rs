@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::ui::testkit::{q as line, scpi_session as session};
 
+mod bandwidth;
 mod budget;
 mod decode;
 mod measure;
@@ -720,6 +721,16 @@ fn reset_restores_the_waveform_transfer() {
     assert_ne!(line(&mut s, &mut ui, &cv, ask), before);
     line(&mut s, &mut ui, &cv, "*RST");
     assert_eq!(line(&mut s, &mut ui, &cv, ask), before);
+}
+
+// Break it catches: `*RST` leaving Dots as a client set it, or restoring On instead of the default Auto
+#[test]
+fn reset_draws_dots_auto() {
+    let (mut s, mut ui, cv) = reference_session();
+    line(&mut s, &mut ui, &cv, ":DISP:TYPE DOTS");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:TYPE?"), "DOTS");
+    line(&mut s, &mut ui, &cv, "*RST");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":DISP:TYPE?"), "AUTO");
 }
 
 #[test]

@@ -1201,10 +1201,12 @@ fn average_starts_over_after_another_mode_chosen_while_stopped() {
         ui.m.acq = acq;
         ui.step(0.05);
     }
-    // RUN drops what was queued before it: the first frame after it
+    // RUN drops what was queued before it: the first frame after it, of the settings now in force (Normal with
+    // live compression and Average are different hardware settings, so the stamp moved)
     ui.m.run = RunState::Run;
     ui.step(0.05);
-    shared.lock().unwrap().queue.push_back(flat_frame(3, 0.0));
+    let stamp = ui.m.hw_stamp;
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp, ..flat_frame(3, 0.0) });
     ui.step(0.05);
     assert_eq!(mid(&ui), 0.0, "the first record after the mode change blended into the old average");
 }
