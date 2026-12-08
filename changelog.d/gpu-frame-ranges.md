@@ -1,1 +1,3 @@
-GPU: check frame ranges before accessing drawing buffers.
+Fixed:
+
+- GPU drawing checks frame ranges before accessing drawing buffers.
