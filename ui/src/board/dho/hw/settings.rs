@@ -301,6 +301,27 @@ pub(super) fn raw_newest(b: &Settings, p: &hz::Params) -> bool {
     b.compress > 1 && p.memsel <= crate::board::policy::compress::MAX_DEPTH
 }
 
+/// The crop of a batch of the live compression (`raw_newest`) while `acq.play_window = on`: the window of
+/// `policy::compress::crop` for the screen of `b.tdiv` (the record's step; a fine time base shows less of it) around
+/// the trigger point moved by `b.delay`, when `seq::crop_ok` plays it. None without the switch, for a batch that is
+/// not compressed, already has a window (a deep record), is Single, or whose crop would save nothing; a refused crop is
+/// counted (`:SYSTem:STATe?`) and the whole record is read. STOP, the raw read again and the views after a STOP read
+/// the whole record (`seq::raw_settings`, `stop_plan`).
+pub(super) fn play_window(b: &Settings, p: &hz::Params) -> Option<(u32, i64)> {
+    use crate::board::policy::{compress, deep};
+    if !compress::play_window_on() || !raw_newest(b, p) || b.window.is_some() || b.single || p.rate == 0 {
+        return None;
+    }
+    let k = seq::compress_k(b, p);
+    let centre = p.pre as i64 + (b.delay * p.rate as f64).round() as i64;
+    let screen = deep::screen(b.tdiv, p.rate as f64);
+    let (lo, n) = compress::crop(screen, p.memsel as i64, p.pre as i64, centre, k as i64)?;
+    let w = (n as u32, lo - p.pre as i64);
+    let ok = seq::crop_ok(&Settings { window: Some(w), ..b.clone() }, p).is_ok();
+    compress::note_crop(ok.then_some((lo, n, k)));
+    ok.then_some(w)
+}
+
 /// The AUX OUT set-up of the menu choice. Pass/fail takes the default pulse of `auxout::PassFail` (docs/fork/auxout.md).
 pub(super) fn aux_out(a: AuxOut) -> auxout::AuxOut {
     match a {
