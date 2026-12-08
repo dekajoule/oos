@@ -39,6 +39,12 @@ impl EdgeSeek {
     pub const fn new(level: f32, hyst: f32, rising: bool, either: bool, span: usize, l: usize) -> Self {
         EdgeSeek { level, hyst, rising, either, span, l }
     }
+
+    /// The same search kept to the near window (`near_span`): a crossing further from the point is not taken. For the
+    /// AC and LF-reject trigger coupling and the raw window of a deep record (oos-ui).
+    pub fn near(self) -> Self {
+        EdgeSeek { span: self.span.min(near_span(self.l)), ..self }
+    }
 }
 
 /// Where the edge of the set direction is, seen at the resolution of the screen: `v` around `pre` (+-`span` samples)

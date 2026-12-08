@@ -1977,3 +1977,6 @@ mod newest;
 
 // The frame-loop tests of the whole-batch barrier (step 3c).
 mod barrier;
+
+// The workers' trigger and the record path's on one frame (step 4: one refinement provenance).
+mod near;

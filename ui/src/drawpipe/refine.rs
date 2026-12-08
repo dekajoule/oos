@@ -49,12 +49,12 @@ pub fn refine_edge(
     // level (the set one around the frame mean) only comes close to it. A crossing of that level far from the hardware
     // point is not the one the hardware fired on, and moving the frame there made the trace jump. Within the near window
     // lies the error of the decimation the refinement is for (section 7 of trigger.md).
-    let filtered = matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject);
+    let filtered = crate::wave::trig_filtered(m);
     let (edge, class, wrong) = if on_la {
         (None, None, false)
     } else {
         let seek = EdgeSeek::new(crate::wave::sw_trig_level(m, f), hyst, rising, either, half, col);
-        let narrow = EdgeSeek { span: half.min(oos_dsp::edges::near::near_span(col)), ..seek };
+        let narrow = seek.near();
         let (e, any) = refine(if filtered { narrow } else { seek });
         let class = match (e, any) {
             (None, _) => (3, 0.0),
@@ -109,7 +109,7 @@ pub(super) fn codes_refine<'a>(
     lay: &'a CodeLayout,
 ) -> impl Fn(EdgeSeek) -> (Option<f64>, Option<oos_dsp::edges::Edge>) + 'a {
     // the frame's channel vectors are empty: `refine_edge` saw no frame mean
-    let filtered = matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject);
+    let filtered = crate::wave::trig_filtered(m);
     let level = filtered.then(|| m.trig_level + trig_mean_codes(m, &lay.channel(bytes, m.trig_src)));
     move |s: EdgeSeek| {
         let src = lay.channel(bytes, m.trig_src);
