@@ -3,7 +3,8 @@
 
 //! Allocation guards for batch read and decode, in their own binary for the counting allocator. The full read also
 //! checks the requested slice at reader entry and the exact payload after compaction. These assertions detect logical
-//! changes to those bytes, such as a prefill, without measuring elapsed time or counting stores.
+//! changes to those bytes, such as a prefill, without measuring elapsed time or counting stores. On musl, allocations
+//! of at least 128 KiB use a fresh mmap and incur page faults.
 
 use oos_hal::dho::bus::{DmaBuf, Recorder};
 use oos_hal::dho::seq::{decode_volts, decode_volts_into, execute_bus, Step};
@@ -50,18 +51,6 @@ fn allocs<T>(f: impl FnOnce() -> T) -> (usize, T) {
     (ALLOCS.with(|n| n.get()) - before, r)
 }
 
-/// The C2H stream of the tests: hands out a fixed buffer, allocates nothing.
-struct Mem<'a>(&'a [u8], usize);
-
-impl std::io::Read for Mem<'_> {
-    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        let k = b.len().min(self.0.len() - self.1);
-        b[..k].copy_from_slice(&self.0[self.1..self.1 + k]);
-        self.1 += k;
-        Ok(k)
-    }
-}
-
 fn bytes(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 31 % 251) as u8).collect()
 }
@@ -72,10 +61,10 @@ const CAL: [(f64, f64); 4] = [(1.0, 0.0), (0.5, 0.1), (2.0, -0.3), (1.0, 0.0)];
 fn dma_buf_reads_allocate_nothing_after_the_first() {
     let data = bytes(4_000_000);
     let mut dma = DmaBuf::new();
-    dma.read(&mut Mem(&data, 0), data.len(), |_, _| {}).unwrap();
+    dma.read(&mut data.as_slice(), data.len(), |_, _| {}).unwrap();
     for n in [data.len(), 2816 * 1420, 1000] {
         let (k, _) = allocs(|| {
-            dma.read(&mut Mem(&data, 0), n, |_, _| {}).unwrap();
+            dma.read(&mut data.as_slice(), n, |_, _| {}).unwrap();
         });
         assert_eq!(k, 0, "read of {} bytes", n);
     }
@@ -118,7 +107,7 @@ fn retained_full_read_preserves_seed_and_compacts_each_frame() {
         let steps = [Step::Read { frames, frame }];
         let (mut bar, mut dma) = (Recorder::default(), DmaBuf::new());
         // Seed the whole request once. Compaction replaces its payload prefix and leaves the wire tail in place.
-        execute_bus(&warm, &mut bar, &mut Mem(&seed, 0), &mut dma, |_| {}).unwrap();
+        execute_bus(&warm, &mut bar, &mut seed.as_slice(), &mut dma, |_| {}).unwrap();
         let destination = dma.data().as_ptr();
         let mut compacted = stream.clone();
         compacted[..expected.len()].copy_from_slice(&expected);
