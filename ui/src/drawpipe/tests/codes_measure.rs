@@ -95,6 +95,51 @@ fn measuring_from_the_codes_equals_measuring_the_decoded_frame() {
     );
 }
 
+// Break it catches: the codes path's edge search (`CodeSamples::edge_smooth_near`) dropping the nearest edge of either
+// direction, so that a full-rate DC frame whose only crossing near the hardware point has the other slope is measured
+// from the codes as triggered (drawn mirrored) while the decoded frame has no trigger; or the wide confirmation of
+// `wave::other_slope` (the whole source decoded) taking another edge than on the decoded frame.
+#[test]
+fn a_full_rate_frame_of_the_other_slope_has_no_trigger_from_the_codes() {
+    let pre = 50_000usize;
+    // a fall 3 samples after the hardware point; with `rise` a rise 20,000 samples later too
+    let step = |rise: bool| {
+        move |_k: usize, _c: usize, i: usize| {
+            if i < pre + 3 || rise && i >= pre + 20_000 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+    };
+    for (rise, mode, slope, want) in [
+        (false, TrigMode::Normal, Slope::Rise, None),
+        (false, TrigMode::Auto, Slope::Rise, None),
+        (false, TrigMode::Normal, Slope::Fall, Some(pre + 3)),
+        // the set slope within half a screen: not the other slope, the hardware point stands (Normal)
+        (true, TrigMode::Normal, Slope::Rise, Some(pre)),
+    ] {
+        let (bytes, _, s, p) = frames_of(1, 2 * pre as u32, 1, &step(rise));
+        let mut m = measured(1e-5, 1);
+        (m.trig_coup, m.trig_mode, m.slope) = (TrigCoup::Dc, mode, slope);
+        let f = crate::board::dho::hw::decode(&bytes, &s, &p, 0);
+        let mut g = Frame::default();
+        let lay = crate::board::dho::hw::codes_into(&bytes, &s, &p, 0, &mut g).expect("raw frame");
+        assert!(f.full_rate && g.full_rate);
+        let cs = CodeSamples { bytes: &bytes, lay: &lay };
+        let window = m.time_per_div() as f64 * HDIV as f64;
+        let t_first = m.delay as f64 - window / 2.0;
+        let a = crate::wave::trigger_point(&f, &m, 3600, window, t_first);
+        let b = crate::wave::trigger_point_in(&g, &cs, &m, 3600, window, t_first);
+        let what = format!("rise far {rise} {mode:?} {slope:?}");
+        assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "{what}: decoded {a:?}, codes {b:?}");
+        match want {
+            None => assert_eq!(b, None, "{what}"),
+            Some(t) => assert!(b.is_some_and(|b| (b - t as f64).abs() <= 1.5), "{what}: {b:?}"),
+        }
+    }
+}
+
 // Break it catches (step 8): a measurement view turning the workers' codes path off again (every frame decoded), or
 // statistics of a frame drawn from its codes that differ from the decoded frame's, leave frames out or count them
 // twice. The decode given to the pipe adds 1 V to every sample: a frame measured from it would show.

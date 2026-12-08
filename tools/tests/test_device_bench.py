@@ -717,6 +717,33 @@ class Bench(unittest.TestCase):
         self.assertEqual((s["frames"], s["acq"], s["used"], s["dropped"]), (1623, 289, 281, 7))
         self.assertEqual((s["step"], s["render"], s["fps"]), (2.2, 4.8, 29.9))
         self.assertTrue(bench.math.isnan(bench.parse_state("fps 30")["used"]), "a missing counter is NaN")
+        self.assertEqual(s["k"], 1, "the live-compression factor")
+        self.assertTrue(bench.math.isnan(bench.parse_state("fps 30")["k"]))
+
+    def test_each_run_notes_the_waveform_type_and_the_compression_it_drew_with(self):
+        status, result, _, _, commands = self.fixture([(40, 35)] * 4)
+        self.assertEqual(status, 0)
+        r = result["views"]["1ch-1us"]["runs"][0]
+        self.assertEqual((r["display"], r["compress_k"]), ("DOTS", 1), "as `*RST` left it, from the last state line")
+        self.assertNotIn(":DISP:TYPE AUTO", run_part(commands), "without --display the type stays as *RST set it")
+        self.assertNotIn("display", result)
+        self.assert_cleanup(commands)
+
+    def test_display_sets_the_waveform_type_of_every_view_and_the_restore_puts_it_back(self):
+        status, result, _, _, commands = self.fixture([(40, 35)] * 8, "--display", "AUTO", views="1ch-1us,4ch-1us")
+        self.assertEqual(status, 0)
+        run = settings(run_part(commands))
+        resets = [i for i, c in enumerate(run) if c == "*RST"]
+        starts = [i for i, c in enumerate(run) if c == ":RUN"]
+        pins = [i for i, c in enumerate(run) if c == ":DISP:TYPE AUTO"]
+        self.assertEqual(len(pins), 2, "once a view")
+        for reset, pin, start in zip(resets, pins, starts):
+            self.assertLess(reset, pin, "after *RST, which would undo it")
+            self.assertLess(pin, start, "before the view runs")
+        self.assertEqual([x["display"] for v in result["views"].values() for x in v["runs"]], ["AUTO", "AUTO"])
+        self.assertEqual(result["display"], "AUTO")
+        self.assertIn(":DISP:TYPE VECT", settings(restore_part(commands)), "the user's waveform type comes back")
+        self.assert_cleanup(commands)
 
     def test_rates_are_counts_over_the_time_between(self):
         a = {"t": 10.0, "frames": 100, "used": 1000, "acq": 2000, "dropped": 50}
@@ -744,6 +771,26 @@ class Bench(unittest.TestCase):
         table = bench.compare(a, b, fields=("pics_s", "used_s"))
         self.assertIn("| 4ch-1us-peak | 13.2 / 29.9 (2.27x) | 632 / 3642 (5.76x) |", table)
         self.assertIn("pics_s installed / main (main ÷ installed)", table, "the header names the ratio's direction")
+
+    def test_the_comparison_names_views_that_drew_with_other_work(self):
+        def drew(label, display, k, **views):
+            r = run(label, **views)
+            for name in r["views"]:
+                r["views"][name]["runs"] = [{"display": display, "compress_k": k}]
+            return r
+        fork = drew("fork", "AUTO", 4, v={"used_s": 3600}, w={"used_s": 30})
+        main = drew("main", "DOTS", 1, v={"used_s": 3000}, w={"used_s": 30})
+        main["views"]["w"]["runs"] = [{"display": "AUTO", "compress_k": 4}]
+        table = bench.compare(fork, main, fields=("used_s",))
+        self.assertIn("Not the same work (fork vs main):", table)
+        self.assertIn("- v: display AUTO vs DOTS, compress k 4 vs 1", table)
+        self.assertNotIn("- w:", table, "a view that drew alike is not named")
+        unknown = drew("unknown", "DOTS", None, v={"used_s": 3000})
+        self.assertNotIn("Not the same work", bench.compare(fork, unknown, fields=("used_s",)),
+                         "an unknown compression factor is not judged")
+        older = run("older", v={"used_s": 3000})
+        self.assertNotIn("Not the same work", bench.compare(fork, older, fields=("used_s",)),
+                         "a result written before the tool noted it is not judged")
 
     def test_unlike_sweeps_are_refused_in_either_order(self):
         auto = run("auto", v={"pics_s": 30.0})
