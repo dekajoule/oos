@@ -83,3 +83,45 @@ fn empty_range_and_zero_width_are_no_ops() {
     assert_eq!(acc, [0; 3]);
     assert_eq!(fold_packed_bands(&mut [], &mut [], 0, 2, 1, 0..2), Ok(()));
 }
+
+#[test]
+fn every_band_width_matches_full_width_fold() {
+    let (width, height) = (11, 8);
+    for dirty in [0..1, 2..6, height - 1..height, 0..height] {
+        let initial: Vec<u16> = (0..width * height).map(|i| (i * 1703) as u16).collect();
+        let mut full = vec![0; width * (height + 1)];
+        for column in 0..width {
+            // Leave one quiet column and put distinct weights on both sides of
+            // every possible band boundary. Overlap at the last dirty row.
+            if column == width / 2 {
+                continue;
+            }
+            diff_span(&mut full, width, column, dirty.start, dirty.end - 1, 30_000 + column as u16);
+            diff_span(&mut full, width, column, dirty.end - 1, dirty.end - 1, 35_000);
+        }
+        let mut expected = initial.clone();
+        let mut reference_acc = full.clone();
+        fold_packed_bands(&mut expected, &mut reference_acc, width, height, width, dirty.clone()).unwrap();
+        assert!(reference_acc.iter().all(|&diff| diff == 0));
+        assert_ne!(expected, initial);
+
+        for band_cols in 1..=width + 1 {
+            let mut acc = vec![0; full.len()];
+            // Repack the same differences into views of a single plane,
+            // including the closing row and any short final band.
+            for start in (0..width).step_by(band_cols) {
+                let count = band_cols.min(width - start);
+                let offset = start * (height + 1);
+                for row in 0..=height {
+                    let from = row * width + start;
+                    let to = offset + row * count;
+                    acc[to..to + count].copy_from_slice(&full[from..from + count]);
+                }
+            }
+            let mut actual = initial.clone();
+            fold_packed_bands(&mut actual, &mut acc, width, height, band_cols, dirty.clone()).unwrap();
+            assert_eq!(actual, expected, "band width {band_cols}, dirty {dirty:?}");
+            assert!(acc.iter().all(|&diff| diff == 0), "band width {band_cols}, dirty {dirty:?}");
+        }
+    }
+}
