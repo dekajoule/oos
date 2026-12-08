@@ -304,24 +304,30 @@ fn lanczos8_fixed_from<I: Iterator<Item = f32>>(
         // the phase: the position's fraction rounded to 1 / PHASES
         let shift = POS_BITS - PHASES.trailing_zeros();
         let (mid, frac, half_phase) = (mid as f32, (1i64 << POS_BITS) - 1, 1i64 << (shift - 1));
+        let phase = |p: i64| ((((p & frac) + half_phase) >> shift) as usize).min(PHASES);
+        // the points in runs that read the same 16 samples (up to the next sample): the window is looked up once a
+        // run, the points written in place, two at a time (two chains side by side). At 5 ns/div a run holds about
+        // 58 points of one channel, at 50 ns/div about 6.
         let (mut p, dp) = (pos(k0), dp as i64);
-        let at = |p: i64| -> (&[i16; 2 * A], usize) {
-            let i = (p >> POS_BITS) as usize;
-            let s = q[i + 1 - A - a..].first_chunk().expect("an inner point has all its neighbours");
-            (s, (((p & frac) + half_phase) >> shift) as usize)
-        };
-        let mut k = k0;
-        while k + 2 <= k1 {
-            let ((sa, pa), (sb, pb)) = (at(p), at(p + dp));
-            let [ya, yb] = dot16_fixed2([sa, sb], [&tf[pa], &tf[pb]]);
-            out.push(mid + ya as f32 * back);
-            out.push(mid + yb as f32 * back);
-            p += 2 * dp;
-            k += 2;
-        }
-        if k < k1 {
-            let (s, ph) = at(p);
-            out.push(mid + dot16_fixed(s, &tf[ph]) as f32 * back);
+        let start = out.len();
+        out.resize(start + (k1 - k0), 0.0);
+        let mut rest = &mut out[start..];
+        while !rest.is_empty() {
+            let i = p >> POS_BITS;
+            let s = q[i as usize + 1 - A - a..].first_chunk().expect("an inner point has all its neighbours");
+            let ahead = (((i + 1) << POS_BITS) - p) as u64;
+            let (run, tail) = rest.split_at_mut((ahead.div_ceil(dp as u64) as usize).min(rest.len()));
+            let (pairs, last) = run.as_chunks_mut::<2>();
+            for pt in pairs {
+                let [ya, yb] = dot16_fixed2([s, s], [&tf[phase(p)], &tf[phase(p + dp)]]);
+                *pt = [mid + ya as f32 * back, mid + yb as f32 * back];
+                p += 2 * dp;
+            }
+            for pt in last {
+                *pt = mid + dot16_fixed(s, &tf[phase(p)]) as f32 * back;
+                p += dp;
+            }
+            rest = tail;
         }
     });
     out.extend((k1..n).map(exact));
@@ -330,6 +336,67 @@ fn lanczos8_fixed_from<I: Iterator<Item = f32>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The inner points of `lanczos8_fixed` (all 16 neighbours there) one by one, as the grid computed them before it
+    /// went in runs: each point looks up its own 16 samples. The first inner point and the points from there; the
+    /// reference of `runs_are_the_point_by_point_grid_bit_for_bit`.
+    fn pointwise(v: &[f32], x0: f64, step: f64, n: usize) -> (usize, Vec<f32>) {
+        let mut out = Vec::new();
+        let unit = (1u64 << POS_BITS) as f64;
+        let (p0, dp) = ((x0 * unit).round() as i64, (step * unit).round() as i64);
+        let (lo, hi) = (((A - 1) as i64) << POS_BITS, (v.len().saturating_sub(A) as i64) << POS_BITS);
+        let inner: Vec<usize> = (0..n).filter(|&k| (lo..hi).contains(&(p0 + dp * k as i64))).collect();
+        let (Some(&k0), Some(&k1)) = (inner.first(), inner.last()) else { return (0, out) };
+        let a = ((p0 + dp * k0 as i64) >> POS_BITS) as usize + 1 - A;
+        let b = ((p0 + dp * k1 as i64) >> POS_BITS) as usize + 1 + A;
+        let (lo_v, hi_v) = v[a..b].iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), &y| (l.min(y), h.max(y)));
+        let (mid, half) = ((lo_v as f64 + hi_v as f64) / 2.0, (hi_v as f64 - lo_v as f64) / 2.0);
+        let scale = if half > 0.0 { 32767.0 / half } else { 1.0 };
+        let back = (1.0 / (scale * (1i32 << Q_BITS) as f64)) as f32;
+        let q: Vec<i16> = v[a..b].iter().map(|&y| ((y as f64 - mid) * scale).round() as i16).collect();
+        let shift = POS_BITS - PHASES.trailing_zeros();
+        for k in k0..=k1 {
+            let p = p0 + dp * k as i64;
+            let i = (p >> POS_BITS) as usize;
+            let s = q[i + 1 - A - a..].first_chunk().unwrap();
+            let ph = (((p & ((1i64 << POS_BITS) - 1)) + (1i64 << (shift - 1))) >> shift) as usize;
+            out.push(mid as f32 + kernels::dot16_fixed(s, &table_fixed()[ph]) as f32 * back);
+        }
+        (k0, out)
+    }
+
+    // Break it catches: a run that reads the wrong 16 samples (a point on a sample, the last point before the next
+    // one, a step longer than a sample), a phase rounded differently, a point left out or written twice, the pairs
+    // and the single point at a run's end mixed up, or the points before and after the inner part moved.
+    #[test]
+    fn runs_are_the_point_by_point_grid_bit_for_bit() {
+        let mut v: Vec<f32> = (0..700).map(|k| (k as f32 * 0.37).sin() * 1.7 + (k as f32 * 0.051).cos()).collect();
+        v[333] = 4.0;
+        for (x0, step, n) in [
+            (-3.3, 0.0173, 3600),
+            (5.0, 1.0 / 58.0, 3600),
+            (100.0, 0.1736, 3600),
+            (7.0, 0.25, 2000),
+            (6.999, 1.0, 600),
+            (20.5, 3.7, 150),
+            (0.0, 0.5, 1),
+            (300.25, 1.0 / 230.0, 3600),
+        ] {
+            let mut got = Vec::new();
+            lanczos8_fixed(&v, x0, step, n, &mut got);
+            let (k0, want) = pointwise(&v, x0, step, n);
+            assert_eq!(got.len(), n);
+            assert!(!want.is_empty() || n == 1, "x0 {x0} step {step}: no inner point");
+            for (k, (g, w)) in got[k0..].iter().zip(&want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "x0 {x0} step {step}: point {}", k0 + k);
+            }
+            // the points outside the inner part are `lanczos8`'s
+            for (k, g) in got.iter().enumerate().filter(|&(k, _)| k < k0 || k >= k0 + want.len()) {
+                let w = lanczos8(&v, x0 + k as f64 * step).unwrap_or(f32::NAN);
+                assert!(g.to_bits() == w.to_bits() || g.is_nan() && w.is_nan(), "x0 {x0} step {step}: point {k}");
+            }
+        }
+    }
 
     #[test]
     fn native_fixed_grid_matches_independently_decoded_volts() {
