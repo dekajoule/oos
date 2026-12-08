@@ -2,7 +2,8 @@
 
 //! Live display compression (fork, docs/fork/compress.md): when a record holds many more samples than the screen has
 //! columns, the FPGA delivers min/max pairs (0x1170, `seq::Settings::compress` = k) instead of every sample, so a batch
-//! holds k times more frames for the same read. Opt-in: `acq.compress = on` in system.conf or OOS_COMPRESS.
+//! holds k times more frames for the same read. On by default; `acq.compress = off` in system.conf or OOS_COMPRESS=0
+//! switch it off (`board::policy::compress::enabled`).
 //!
 //! Every record the UI keeps stays raw: the acquisition thread reads the newest frame of each compressed batch a
 //! second time without compression (`seq::read_raw_again`), and that frame is the one `acquire` makes the record of

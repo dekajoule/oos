@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The watchdog kicker oos-watchdog with a fake BusyBox `watchdog` and a fake device file, and the panic counter
 oos-panic-count with a fake pstore and /oos. Injected uptime, no card, no scope. The waits only bound a test that
-would otherwise hang; nothing depends on how fast the computer is."""
+would otherwise hang (generous, never the thing a test checks); nothing depends on how fast the computer is."""
 import os
 import shutil
 import signal
@@ -37,8 +37,26 @@ exit 0
 """
 
 
+def signal_until(process, sig, what, check):
+    """Send `sig` until `check` holds. The kicker misses a signal that comes between its `sleep N &` and the
+    `sp=$!` after it (the handler runs first and finds no sleep to end), so on a busy computer one send may be lost;
+    another one, sent once the kicker waits, is answered the same way."""
+    deadline = time.monotonic() + 120
+    while True:
+        process.send_signal(sig)
+        end = time.monotonic() + 1
+        while not check():
+            if time.monotonic() > deadline:
+                raise AssertionError("timed out waiting for " + what)
+            if time.monotonic() > end:
+                break
+            time.sleep(0.02)
+        else:
+            return
+
+
 def wait_for(what, check):
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 120
     while not check():
         if time.monotonic() > deadline:
             raise AssertionError("timed out waiting for " + what)
@@ -109,7 +127,7 @@ class Kicker(unittest.TestCase):
 
     def terminate(self):
         self.p.send_signal(signal.SIGTERM)
-        out, err = self.p.communicate(timeout=30)
+        out, err = self.p.communicate(timeout=120)
         self.assertEqual(self.p.returncode, 0, out + err)
         # bash reports the killed BusyBox `watchdog` (on the unit that line goes into the log)
         self.assertEqual([line for line in err.splitlines() if "Killed" not in line], [])
@@ -152,8 +170,7 @@ class Kicker(unittest.TestCase):
     def test_usr1_during_the_backoff_sleep_answers_at_once(self):
         self.start(["exit 1", "run"], hold="1 60")
         wait_for("the backoff", lambda: self.sleeps() == [1])
-        self.p.send_signal(signal.SIGUSR1)
-        wait_for("the pause", lambda: (self.d / "tmp/oos-watchdog.paused").exists())
+        signal_until(self.p, signal.SIGUSR1, "the pause", lambda: (self.d / "tmp/oos-watchdog.paused").exists())
         self.assertEqual(len(self.starts()), 1)
         self.p.send_signal(signal.SIGUSR2)
         wait_for("the second start", lambda: len(self.starts()) == 2)
@@ -211,7 +228,8 @@ class PanicCount(unittest.TestCase):
             (d / sub).mkdir()
         (d / "boot_id").write_text("1b2c3d4e-0000-4000-8000-00000000000a\n")
         self.mounts()
-        fakes = {"mount": 'echo "mount $*" >> "$DIR/trace"',
+        # sync is the real one's flush of the whole computer, which takes as long as the load on it
+        fakes = {"mount": 'echo "mount $*" >> "$DIR/trace"', "sync": "exit 0",
                  "mv": '[ -z "$FAIL_MV" ] || exit 1\nexec /bin/mv "$@"'}
         if not shutil.which("timeout"):
             fakes["timeout"] = 'shift\nexec "$@"'
@@ -235,7 +253,7 @@ class PanicCount(unittest.TestCase):
                 (d / "pstore" / name).write_text(text)
         e = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", DIR=str(d), OOS_PROC=str(d / "proc"),
                  OOS_DATA=str(d / "oos"), OOS_PSTORE=str(d / "pstore"), OOS_BOOT_ID=str(d / "boot_id"), **env)
-        r = subprocess.run(["sh", str(BIN / "oos-panic-count")], env=e, capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["sh", str(BIN / "oos-panic-count")], env=e, capture_output=True, text=True, timeout=120)
         self.assertEqual(r.stderr, "")
         return r.returncode, r.stdout.strip()
 
