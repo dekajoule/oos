@@ -11,6 +11,8 @@ mod afg;
 mod batch;
 #[cfg(test)]
 mod cal_tests;
+#[cfg(test)]
+mod compress_tests;
 #[cfg(any(target_os = "linux", test))]
 mod config;
 mod decode;

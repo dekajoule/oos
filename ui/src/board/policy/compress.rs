@@ -16,10 +16,21 @@ pub const SCREEN_COLUMNS: f64 = 1000.0;
 /// `RAW_PERIOD`, and the FPGA still plays every sample of the record (assumed). Only the payload shrinks, by k. On the
 /// DHO924S (2026-12-07, Dots Auto, records/s compression on against off) k 3 lost 20 % (1 ch, 1 us/div, 14 k points)
 /// and k 15 gained 56 % (2 ch, 10 us/div, 70 k points). 12 keeps every view of k 15 and more (k 12, 8 % of the raw
-/// payload, k 15 7 %); it leaves raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5
-/// and 10 us/div) until a sweep shows that they gain. Every factor of 12 and more comes with at least 48 k samples on
-/// the screen (12 x 4 points x 1000 columns). A factor above 1 also needs `gains`.
+/// payload, k 15 7 %); it leaves raw the short records of k 3 to 6 (1 ch 1 and 2 us/div, 2 ch 2 us/div, 4 ch
+/// 5 us/div) until a sweep shows that they gain. A large raw frame has its own floor (`K_MIN_LARGE`, `k_min`). Every
+/// factor of 12 and more comes with at least 48 k samples on the screen (12 x 4 points x 1000 columns). A factor above
+/// 1 also needs `gains`.
 pub const K_MIN: u32 = 12;
+/// Smallest factor for a record whose raw frames are large (`LARGE_FRAME_BYTES`): there a raw batch holds few frames,
+/// each with the batch's fixed costs, and the factor buys frames per read. The fork's release v0.2.2 compressed 4 ch
+/// 10 us/div at k 7 and used 887 records/s on the DHO924S (2026-12-08, parity gate, Dots Auto), this tree read it raw
+/// (k 7 below `K_MIN`) and used 478; its raw frame is 281 kB, 14 a batch. A short record keeps `K_MIN`: 1 ch 1 us/div
+/// (28 kB, 142 a batch) lost 20 % at k 3.
+pub const K_MIN_LARGE: u32 = 7;
+/// Raw frame bytes from which a record counts as large for `K_MIN_LARGE`: a batch read (4 MB, `hw::batch_plan`)
+/// holds at most 32 such frames. Between the 56 kB of 1 ch 2 us/div (71 a batch, raw) and the 141 kB of 1 ch 5 us/div
+/// (28 a batch, +56 % compressed).
+pub const LARGE_FRAME_BYTES: usize = 125_000;
 /// Largest factor: 0x1170 holds k in bits 13:0 (`seq::COMPRESS_K_MAX`; larger values wrap, assumed).
 pub const K_MAX: u32 = 16383;
 /// Least time between two raw reads of a compressed batch's newest frame (`seq::read_raw_again`). A read after every
@@ -116,12 +127,22 @@ pub fn raw_consumers_off(m: &Model) -> bool {
         && m.trig_coupling() == TrigCoup::Dc
 }
 
+/// The smallest factor worth a compressed read of a record whose raw frame is `raw_frame_bytes` long: `K_MIN_LARGE`
+/// from `LARGE_FRAME_BYTES`, else `K_MIN`.
+pub fn k_min(raw_frame_bytes: usize) -> u32 {
+    if raw_frame_bytes >= LARGE_FRAME_BYTES {
+        K_MIN_LARGE
+    } else {
+        K_MIN
+    }
+}
+
 /// The compression factor for a record of `memsel` points at `rate` samples/s per channel and `tdiv` s/div:
-/// `POINTS_PER_COLUMN` points per screen column, 1 (off) below `K_MIN` or above `MAX_DEPTH`.
-pub fn k_for(rate: u64, tdiv: f64, memsel: u32) -> u32 {
+/// `POINTS_PER_COLUMN` points per screen column, 1 (off) below `floor` (`k_min`) or above `MAX_DEPTH`.
+pub fn k_for(rate: u64, tdiv: f64, memsel: u32, floor: u32) -> u32 {
     let per_column = rate as f64 * tdiv * HDIV as f64 / SCREEN_COLUMNS;
     let k = (per_column / POINTS_PER_COLUMN).floor().min(K_MAX as f64) as u32;
-    if k < K_MIN || memsel > MAX_DEPTH {
+    if k < floor.max(2) || memsel > MAX_DEPTH {
         1
     } else {
         k
@@ -137,19 +158,37 @@ mod tests {
     #[test]
     fn factor_by_time_base() {
         // 1 GSa/s at 10 us/div: 100 samples per column, 4 points per column: k = 25
-        assert_eq!(k_for(1_000_000_000, 10e-6, 100_000), 25);
+        assert_eq!(k_for(1_000_000_000, 10e-6, 100_000, K_MIN), 25);
         // 1.25 GSa/s at 5 us/div: 62.5 samples per column: k = 15; at 4 us/div (fine): 50, k = 12, the smallest
-        assert_eq!(k_for(1_250_000_000, 5e-6, 70_312), 15);
-        assert_eq!(k_for(1_250_000_000, 4e-6, 70_312), K_MIN);
+        assert_eq!(k_for(1_250_000_000, 5e-6, 70_312, K_MIN), 15);
+        assert_eq!(k_for(1_250_000_000, 4e-6, 70_312, K_MIN), K_MIN);
         // 1.25 GSa/s at 1 us/div: 12.5 samples per column, k 3 cost 20 % of the records/s on the unit: every sample.
         // The same below K_MIN (2 us/div: k 6, 3.8 us/div: k 11), and with fewer than 8 samples per column.
-        assert_eq!(k_for(1_250_000_000, 1e-6, 14_064), 1);
-        assert_eq!(k_for(1_250_000_000, 2e-6, 28_128), 1);
-        assert_eq!(k_for(1_250_000_000, 3.8e-6, 70_312), 1);
-        assert_eq!(k_for(1_250_000_000, 500e-9, 6_256), 1);
+        assert_eq!(k_for(1_250_000_000, 1e-6, 14_064, K_MIN), 1);
+        assert_eq!(k_for(1_250_000_000, 2e-6, 28_128, K_MIN), 1);
+        assert_eq!(k_for(1_250_000_000, 3.8e-6, 70_312, K_MIN), 1);
+        assert_eq!(k_for(1_250_000_000, 500e-9, 6_256, K_MIN), 1);
+        // a large raw frame from k 7: 312.5 MSa/s at 10 us/div, 78 samples per column
+        assert_eq!(k_for(312_500_000, 10e-6, 35_156, K_MIN_LARGE), 7);
+        assert_eq!(k_for(312_500_000, 5e-6, 35_156, K_MIN_LARGE), 1);
+        // never below 2, whatever the floor
+        assert_eq!(k_for(1_250_000_000, 1e-6, 14_064, 0), 3);
+        assert_eq!(k_for(1_250_000_000, 500e-9, 6_256, 0), 1);
         // deep records keep the deep-memory read
-        assert_eq!(k_for(1_250_000_000, 1e-3, 10_000_000), 1);
-        assert_eq!(k_for(u64::MAX, 1.0, 1000), K_MAX);
+        assert_eq!(k_for(1_250_000_000, 1e-3, 10_000_000, K_MIN), 1);
+        assert_eq!(k_for(u64::MAX, 1.0, 1000, K_MIN), K_MAX);
+    }
+
+    // Break it catches: a short record compressed at a small factor again (1 ch 1 and 2 us/div, 28 and 56 kB a frame,
+    // 142 and 71 a batch read), or a large one left raw where a batch read holds few of its frames.
+    #[test]
+    fn a_large_raw_frame_compresses_from_a_smaller_factor() {
+        assert_eq!(k_min(28_128), K_MIN, "1 ch 1 us/div");
+        assert_eq!(k_min(56_256), K_MIN, "1 ch 2 us/div");
+        assert_eq!(k_min(LARGE_FRAME_BYTES - 1), K_MIN);
+        assert_eq!(k_min(LARGE_FRAME_BYTES), K_MIN_LARGE);
+        assert_eq!(k_min(140_624), K_MIN_LARGE, "1 ch 5 us/div");
+        const { assert!(4_000_000 / LARGE_FRAME_BYTES <= 32 && K_MIN_LARGE < K_MIN) };
     }
 
     // Break it catches: compression where the raw read keeps pace with the recording (1 ch 100 and 200 us/div, Auto
