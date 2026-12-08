@@ -73,10 +73,14 @@ System > Features leaves decoders out at run time; it writes them to `decoders.o
 
 ## The view and its memory
 
-`view` is called once for every new record that the Bus view looks at (a few times a second), with that record's
-packets. While a decode is pending, the pane keeps its previous view. A later tick on the same record feeds the
-completed packets, including an empty list. Changing the software history position feeds the selected record into
-the same module memory again, so revisiting a record can increase a running total.
+The Bus view looks at the current record a few times a second. It feeds completed packets, including an empty list,
+once per observed acquisition. A final STOP read with a known origin is not fed again if that acquisition was
+already fed; an unknown origin is treated as a new observation. While a decode is pending, the pane keeps its
+previous view (or shows that the decode is computing). A record replaced before its decode completes is not fed;
+the rows can therefore be from an earlier record. Changing the software history position feeds the selected
+record into the same module memory again, so revisiting a record can increase a running total.
+The pane checks a record counter, history position and optional acquisition sequence per decoder. It copies no
+sample data for this identity check; the decode cache still uses the read's own identity.
 To show more than one record holds, for example every device seen on a bus, keep the state in `mem`:
 `protocols::memory::<T>(mem)` gives the module's own type, made with `T::default()` the first time. The scope empties
 the memory when the decoder changes protocol or is switched off, and on Clear. Return `None` for a protocol without a

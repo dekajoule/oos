@@ -12,8 +12,10 @@ use crate::protocols::{Memory, Tone, View};
 pub struct ViewSlot {
     /// the protocol the memory belongs to
     proto: Option<Proto>,
-    /// last record fed to the module and its history selection
+    /// last handled record counter and software history selection
     rec: Option<(u64, Option<usize>)>,
+    /// acquisition sequence last fed, independent of the raw reread sequence
+    fed_seq: Option<u64>,
     mem: Memory,
     view: Option<View>,
 }
@@ -29,6 +31,9 @@ impl Ui {
     pub(super) fn bus_views(&mut self) -> Vec<(String, View)> {
         let mut v = Vec::new();
         let rec = (self.counts.records, self.history.pos);
+        let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &r.frame);
+        let origin = frame.filter(|f| f.reread).and_then(|f| f.origin);
+        let seq = frame.map(|f| origin.unwrap_or(f.seq));
         for k in 0..DECODERS {
             let m = self.m.dec_view(k);
             let module = m.dec_proto.module().filter(|_| self.m.dec_is_on(k));
@@ -40,13 +45,25 @@ impl Ui {
                 self.pn.view_slots[k] = ViewSlot { proto: Some(m.dec_proto), ..ViewSlot::default() };
             }
             if self.pn.view_slots[k].rec != Some(rec) {
-                match self.decode_packets_of(&m) {
-                    Err(super::reference_decode::COMPUTING) => {}
-                    result => {
-                        let pk = result.unwrap_or_default();
-                        let slot = &mut self.pn.view_slots[k];
-                        slot.view = p.view(&pk, &m.dec_opts(), &mut slot.mem);
-                        slot.rec = Some(rec);
+                if origin.is_some() && self.pn.view_slots[k].fed_seq == origin && rec.1.is_none() {
+                    self.pn.view_slots[k].rec = Some(rec);
+                } else {
+                    match self.decode_packets_of(&m) {
+                        Err(super::reference_decode::COMPUTING) => {
+                            if self.pn.view_slots[k].view.is_none() {
+                                if let Some(mut view) = p.view(&[], &m.dec_opts(), &mut Memory::default()) {
+                                    view.status = Some((super::reference_decode::COMPUTING.into(), Tone::Neutral));
+                                    v.push((format!("D{} {}", k + 1, p.name()), view));
+                                }
+                            }
+                        }
+                        result => {
+                            let pk = result.unwrap_or_default();
+                            let slot = &mut self.pn.view_slots[k];
+                            slot.view = p.view(&pk, &m.dec_opts(), &mut slot.mem);
+                            slot.rec = Some(rec);
+                            slot.fed_seq = seq;
+                        }
                     }
                 }
             }
@@ -231,6 +248,27 @@ mod tests {
     }
 
     #[test]
+    fn bus_view_first_pending_keeps_the_decoder_entry() {
+        let _workers = crate::drawpipe::keep_out();
+        let (mut ui, shared) = hw_bus();
+        ui.m.dec_on = false;
+        ui.step(0.3);
+        ui.m.dec_on = true;
+        let mut deep = byte_frame(1, b'A', ui.m.hw_stamp);
+        deep.ch[0].resize(262_145, 3.3);
+        deep.acq.1 = deep.ch[0].len();
+        crate::board::lock(&shared).queue.push_back(deep);
+        ui.step(0.3);
+        assert_eq!(ui.pn.views[0].0, "D1 Example");
+        assert_eq!(ui.pn.views[0].1.status.as_ref().unwrap().0, super::super::reference_decode::COMPUTING);
+        assert!(ui.pn.view_slots[0].rec.is_none());
+        assert!(ui.pn.view_slots[0].mem.is_none());
+        ui.decoder_wait_ready_for_test();
+        ui.step(0.3);
+        assert_byte(&ui, b'A', 1);
+    }
+
+    #[test]
     fn bus_view_clear_during_decode_starts_the_module_memory_over() {
         let _workers = crate::drawpipe::keep_out();
         let (mut ui, shared) = hw_bus();
@@ -242,10 +280,13 @@ mod tests {
         crate::board::lock(&shared).queue.push_back(deep);
         ui.step(0.3);
         assert_byte(&ui, b'A', 1);
-        ui.bus_views_clear();
+        ui.clear_display();
         ui.decoder_wait_ready_for_test();
         ui.step(0.3);
-        assert_byte(&ui, b'B', 1);
+        assert!(ui.last[0].is_none());
+        let view = &ui.pn.views[0].1;
+        assert!(view.sections[0].rows.is_empty());
+        assert_eq!(view.status.as_ref().unwrap().0, "0 bytes");
 
         // A missing reference still feeds empty packets and consumes the new record.
         ui.m.dec_src = DEC_REF_BASE;
@@ -254,8 +295,61 @@ mod tests {
         assert_eq!(ui.decode_packets_of(&ui.m).unwrap_err(), "Reference source empty");
         let view = &ui.pn.views[0].1;
         assert!(view.sections[0].rows.is_empty());
-        assert_eq!(view.status.as_ref().unwrap().0, "1 bytes");
+        assert_eq!(view.status.as_ref().unwrap().0, "0 bytes");
         assert_eq!(ui.pn.view_slots[0].rec, Some((3, None)));
+        ui.m.dec_src = 0;
+        crate::board::lock(&shared).queue.push_back(byte_frame(4, b'D', ui.m.hw_stamp));
+        ui.step(0.3);
+        assert_byte(&ui, b'D', 1);
+    }
+
+    #[test]
+    fn bus_view_stop_final_origin() {
+        let _workers = crate::drawpipe::keep_out();
+        for (seen, pending, known) in
+            [(true, false, true), (false, false, true), (true, true, true), (true, false, false)]
+        {
+            let (mut ui, shared) = hw_bus();
+            crate::board::lock(&shared).queue.push_back(byte_frame(1, b'A', ui.m.hw_stamp));
+            ui.step(0.3);
+            assert_byte(&ui, b'A', 1);
+            if seen {
+                let mut b = byte_frame(2, b'B', ui.m.hw_stamp);
+                if pending {
+                    b.ch[0].resize(262_145, 3.3);
+                    b.acq.1 = b.ch[0].len();
+                }
+                crate::board::lock(&shared).queue.push_back(b);
+                ui.step(0.3);
+                assert_byte(&ui, if pending { b'A' } else { b'B' }, if pending { 1 } else { 2 });
+            }
+            assert!(ui.stop_wants_final());
+            ui.m.run = RunState::Stop;
+            // Request STOP without another pane tick that could feed the pending original.
+            ui.step(0.01);
+            if pending {
+                ui.decoder_wait_ready_for_test();
+            }
+            {
+                let mut hw = crate::board::lock(&shared);
+                hw.queue.push_back(crate::board::Frame {
+                    reread: true,
+                    origin: known.then_some(2),
+                    ..byte_frame(3, b'B', ui.m.hw_stamp)
+                });
+                hw.final_ack = hw.final_req;
+            }
+            ui.step(0.3);
+            let raw = &ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame;
+            assert_eq!((raw.seq, raw.reread), (3, true));
+            let total = if seen && !pending && !known { 3 } else { 2 };
+            assert_byte(&ui, b'B', total);
+            ui.m.run = RunState::Run;
+            ui.step(0.3);
+            crate::board::lock(&shared).queue.push_back(byte_frame(4, b'C', ui.m.hw_stamp));
+            ui.step(0.3);
+            assert_byte(&ui, b'C', total + 1);
+        }
     }
 
     #[test]
@@ -271,7 +365,8 @@ mod tests {
         let delay = ui.m.delay;
         for (seq, window) in [(2, delay + 1e-3), (3, delay)] {
             ui.m.delay = window;
-            crate::board::lock(&shared).replay = crate::board::Kept::new(byte_frame(seq, b'A', ui.m.hw_stamp));
+            ui.step(0.3);
+            assert!(crate::board::lock(&shared).keep_replay(byte_frame(seq, b'A', ui.m.hw_stamp)));
             ui.step(0.3);
             assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, seq);
             assert_byte(&ui, b'A', 1);
