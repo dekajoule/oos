@@ -802,7 +802,8 @@ impl<P: port::Port> Loop<P> {
         let kept =
             self.armed.as_ref().filter(|(a, st)| *st == stamp && Settings { frames: a.frames, ..b.clone() } == *a);
         // one batch: arm, let the ring fill for up to 25 ms after the first frame (none when a record is that long;
-        // sooner where its step needs it, `plan::planned_fill_ms`), one play, one read
+        // sooner where its step needs it, `plan::planned_fill_ms`, measured from this call, not from the first
+        // record: #998), one play, one read
         // armed ahead with these settings and since the last SINGLE press: only the wait is left
         let ahead = kept.map(|(a, _)| a.frames);
         if let Some(frames) = ahead {
