@@ -16,7 +16,7 @@ fn header(typ: u8, len: u64) -> Vec<u8> {
 }
 
 #[test]
-fn an_oversize_length_is_a_bad_header_before_any_payload_arrives() {
+fn hostile_an_oversize_length_is_a_bad_header_before_any_payload_arrives() {
     for len in [MAX_PAYLOAD + 1, u32::MAX as u64, 1 << 40, u64::MAX] {
         let mut buf = header(6, len);
         let before = buf.clone();
@@ -27,14 +27,14 @@ fn an_oversize_length_is_a_bad_header_before_any_payload_arrives() {
 }
 
 #[test]
-fn the_largest_accepted_length_waits_for_its_payload() {
+fn hostile_the_largest_accepted_length_waits_for_its_payload() {
     let mut buf = header(7, MAX_PAYLOAD);
     assert_eq!(take_message(&mut buf), Ok(None));
     assert_eq!(buf.len(), 16);
 }
 
 #[test]
-fn a_truncated_header_waits_at_every_length() {
+fn hostile_a_truncated_header_waits_at_every_length() {
     let whole = encode(7, 0, 1, b"*IDN?");
     for n in 0..16 {
         let mut buf = whole[..n].to_vec();
@@ -44,7 +44,7 @@ fn a_truncated_header_waits_at_every_length() {
 }
 
 #[test]
-fn a_truncated_payload_waits_and_the_rest_completes_it() {
+fn hostile_a_truncated_payload_waits_and_the_rest_completes_it() {
     let whole = encode(7, 0, 1, b"*IDN?");
     for n in 16..whole.len() {
         let mut buf = whole[..n].to_vec();
@@ -59,7 +59,7 @@ fn a_truncated_payload_waits_and_the_rest_completes_it() {
 }
 
 #[test]
-fn a_wrong_start_of_header_is_a_bad_header_at_once() {
+fn hostile_a_wrong_start_of_header_is_a_bad_header_at_once() {
     for start in [*b"XX", *b"hs", *b"\0\0", *b"H\0", *b"\0S"] {
         let mut buf = encode(7, 0, 1, b"x");
         buf[..2].copy_from_slice(&start);
@@ -71,7 +71,7 @@ fn a_wrong_start_of_header_is_a_bad_header_at_once() {
 }
 
 #[test]
-fn a_message_type_the_framing_does_not_know_is_passed_on_intact() {
+fn hostile_a_message_type_the_framing_does_not_know_is_passed_on_intact() {
     // the type is judged by the session, not by the framing: every value frames the same way
     for typ in [0u8, 12, 13, 14, 20, 26, 127, 128, 255] {
         let mut buf = encode(typ, 0xa5, 0xdead_beef, b"abc");
@@ -82,7 +82,7 @@ fn a_message_type_the_framing_does_not_know_is_passed_on_intact() {
 }
 
 #[test]
-fn messages_come_out_in_arrival_order_however_the_bytes_are_split() {
+fn hostile_messages_come_out_in_arrival_order_however_the_bytes_are_split() {
     let sent: Vec<Vec<u8>> =
         (0u32..5).map(|i| encode(6 + (i % 2) as u8, 0, i, &vec![b'a' + i as u8; i as usize * 3])).collect();
     let stream: Vec<u8> = sent.concat();
@@ -101,7 +101,7 @@ fn messages_come_out_in_arrival_order_however_the_bytes_are_split() {
 }
 
 #[test]
-fn garbage_after_a_valid_message_closes_only_after_that_message_is_taken() {
+fn hostile_garbage_after_a_valid_message_closes_only_after_that_message_is_taken() {
     let mut buf = encode(7, 0, 9, b"ok");
     buf.extend_from_slice(&header(7, u64::MAX));
     let first = take_message(&mut buf).unwrap().expect("the valid message first");
