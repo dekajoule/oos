@@ -129,7 +129,7 @@ pub(super) fn codes_refine<'a>(
 /// `wave::trig_mean` of the trigger source `src` read from its words: every `step`-th sample, as `trig_mean` takes
 /// them of the decoded source. Those are fewer than 8192, of which `trig_mean` takes all: the same samples in the same
 /// order, the same mean (`drawing_from_the_codes_equals_drawing_the_decoded_frame` holds the two together).
-fn trig_mean_codes(m: &Model, src: &crate::fastdraw::Codes) -> f32 {
+pub(super) fn trig_mean_codes(m: &Model, src: &crate::fastdraw::Codes) -> f32 {
     use crate::fastdraw::whole::Samples;
     let step = (src.n / 4096).max(1);
     TRIG.with(|t| {

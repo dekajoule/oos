@@ -228,11 +228,76 @@ fn the_first_batch_after_a_reset_counts() {
     b.batch(true);
     b.step();
     assert_eq!(b.cnt("VPP"), 11);
-    // a batch drawn, the reset before its merge: the merge and the next copy come with the same step
+    // a batch drawn, the reset before its merge: the merge and the next copy come with the same step. The batch was
+    // fed before the reset: none of it counts after it (step 8b), the next copy does
     b.batch(true);
     assert_eq!(b.q(":MEASure:STATistic:RESet"), "");
     b.batch(true);
-    assert_eq!(b.cnt("VPP"), 11, "the batch merged after the reset (ten) and the next copy");
+    assert_eq!(b.cnt("VPP"), 1, "the next copy, not the batch of before the reset");
     b.step();
-    assert_eq!(b.cnt("VPP"), 20, "and that batch's other nine");
+    assert_eq!(b.cnt("VPP"), 10, "and that batch's other nine: each frame of it once");
+}
+
+// Break it catches (draw-pipeline plan, step 8b: results of an older statistics epoch are never folded into a newer
+// one): a batch fed before a reset and merged after it counted in the statistics that start at the reset. The reset
+// forgets which rows the batch's newest counted in from its copy (`Tally`), so its stale newest counted again with the
+// other nine. And a batch fed after the reset counts each frame once.
+#[test]
+fn a_batch_fed_before_a_reset_counts_nothing_after_it() {
+    let mut b = Bench::new(1e-6, &["VPP"]);
+    b.own();
+    b.batch(true);
+    b.step();
+    assert_eq!(b.cnt("VPP"), 11);
+    // drawn, its copy counted, the reset before its merge
+    b.batch(true);
+    assert_eq!(b.cnt("VPP"), 12);
+    assert_eq!(b.q(":MEASure:STATistic:RESet"), "");
+    b.step();
+    b.step();
+    // the record shown is measured again after the reset (the record path's own count); of the batch nothing
+    assert_eq!(b.cnt("VPP"), 1, "the batch of before the reset left out, its newest too");
+    assert_eq!(b.ui.counts.used, 21, "it is still in the picture");
+    b.batch(true);
+    assert_eq!(b.cnt("VPP"), 2, "the copy of the newest of the next batch");
+    b.step();
+    assert_eq!(b.cnt("VPP"), 11, "and the other nine: each frame once");
+}
+
+// Break it catches: the pipe learning the new statistics epoch only at the next merge, so a batch fed after a reset
+// but before that merge (SCPI and input run between steps while the acquisition keeps feeding) was dropped from the
+// statistics while counted as used: ten frames counted nowhere.
+#[test]
+fn a_batch_fed_after_a_reset_before_the_next_merge_counts() {
+    let mut b = Bench::new(1e-6, &["VPP"]);
+    b.own();
+    b.batch(true);
+    b.step();
+    assert_eq!(b.cnt("VPP"), 11);
+    assert_eq!(b.q(":MEASure:STATistic:RESet"), "");
+    b.batch(false);
+    b.step();
+    b.step();
+    assert_eq!(b.cnt("VPP"), 11, "the batch's ten and the record path's one");
+}
+
+// Break it catches (review of #964): a change of the scale clears the statistics and the pipe learns the new epoch at
+// once, but the hardware's settings stamp and the view move only at the next step's hold. A batch fed in that gap was
+// recorded and measured under the old settings yet carried the new epoch, and its statistics were kept across the new
+// view generation while its maps were left out: ten old-setting frames in the fresh statistics, none of them used.
+#[test]
+fn a_batch_of_the_old_settings_fed_after_a_scale_change_counts_nothing() {
+    let mut b = Bench::new(1e-6, &["VPP"]);
+    b.own();
+    b.batch(true);
+    b.step();
+    assert_eq!((b.cnt("VPP"), b.ui.counts.used), (11, 11));
+    assert_eq!(b.q(":CHANnel1:SCALe 0.5"), "");
+    b.batch(false);
+    b.step();
+    b.step();
+    assert_eq!((b.cnt("VPP"), b.ui.counts.used), (0, 11), "the batch of the old settings left out");
+    // the newest record, of the new settings: it alone counts
+    b.own();
+    assert_eq!((b.cnt("VPP"), b.ui.counts.used), (1, 12), "the record of the new settings alone");
 }

@@ -59,7 +59,27 @@ pub fn volt(x: u16, s: Scale) -> f32 {
 /// batch is any range of samples; `out` keeps its room from one call to the next.
 pub fn lane_volts_into(bytes: &[u8], lane: Lane, r: Range<usize>, s: Scale, out: &mut Vec<f32>) {
     out.clear();
-    out.extend(r.map(|i| volt(lane.code(bytes, i), s)));
+    out.reserve(r.len());
+    // the group size as a constant keeps the loop over whole groups vectorised
+    match (lane.stride, lane.word < lane.stride) {
+        (1, true) => lane_groups::<2>(bytes, lane, r, s, out),
+        (2, true) => lane_groups::<4>(bytes, lane, r, s, out),
+        (4, true) => lane_groups::<8>(bytes, lane, r, s, out),
+        _ => out.extend(r.map(|i| volt(lane.code(bytes, i), s))),
+    }
+}
+
+/// `lane_volts_into` with groups of `G` bytes (`lane.stride` words): the samples in whole groups in one pass, then the
+/// one a short last group holds.
+fn lane_groups<const G: usize>(bytes: &[u8], lane: Lane, r: Range<usize>, s: Scale, out: &mut Vec<f32>) {
+    let j = 2 * lane.word;
+    let (groups, _) = bytes.get(r.start * G..).unwrap_or_default().as_chunks::<G>();
+    let whole = groups.len().min(r.len());
+    out.resize(whole, 0.0);
+    for (d, g) in out.iter_mut().zip(&groups[..whole]) {
+        *d = volt(u16::from_le_bytes([g[j], g[j + 1]]), s);
+    }
+    out.extend((r.start + whole..r.end).map(|i| volt(lane.code(bytes, i), s)));
 }
 
 /// The answer of `refine_lane`.

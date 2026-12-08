@@ -4,6 +4,7 @@
 //! A frame of the hardware made into a screen record: software trigger near the hardware trigger point, then the
 //! screen window. Board-neutral: it works on frames in volts.
 
+use super::samples::Samples;
 use crate::board::Frame;
 use crate::model::*;
 use crate::platform::Platform;
@@ -62,9 +63,22 @@ const NEAR_COLUMNS: f64 = 1024.0;
 /// The software trigger of `to_record`: the event nearest the hardware trigger point as a fractional sample index
 /// of `f`, None without one (or in roll and scan).
 pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
+    trigger_point_in(f, f, m, n, window, t_first)
+}
+
+/// `trigger_point` of the frame `f` (its fields) with the samples `s` of its channels: the decoded frame, or its
+/// read-out words decoded only where the search reads them (`drawpipe`). The same samples give the same answer.
+pub fn trigger_point_in(
+    f: &Frame,
+    s: &(impl Samples + ?Sized),
+    m: &Model,
+    n: usize,
+    window: f64,
+    t_first: f64,
+) -> Option<f64> {
     // the software trigger looks only around the hardware trigger point: searching whole 100 k-point frames for
     // every record cost most of the frame time; the video trigger counts fields and keeps the whole frame
-    let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
+    let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
     let screen = (window / f.dt).ceil() as usize;
     // the hardware trigger already put the event near `pre`: look a tenth of a screen around it, plus the time the
     // trigger condition needs before its decision (pulse widths, timeouts, Nth-edge idle time)
@@ -75,28 +89,21 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
     } else {
         (f.pre.saturating_sub(near + span), (f.pre + near).min(len))
     };
-    let e: [f32; 0] = [];
-    let refs: [&[f32]; NCH] =
-        std::array::from_fn(|c| if f.ch[c].len() < hi || lo >= hi { &e[..] } else { &f.ch[c][lo..hi] });
+    // samples lo..hi of each channel that holds them, read only where a search needs them
+    let windows = |lo: usize, hi: usize| -> [std::borrow::Cow<'_, [f32]>; NCH] {
+        std::array::from_fn(|c| if s.len(c) < hi || lo >= hi { Default::default() } else { s.window(c, lo..hi) })
+    };
     // the hysteresis of the hardware comparators (0.3 div, trigger.md 2.3): with less, noise on an edge of the other
     // direction counts as an edge, and a slow noisy sine is drawn now on one, now on the other edge
     let hyst: [f32; NCH] = std::array::from_fn(|c| m.trig_hyst_div() * m.ch[c].volts_per_div());
-    // the protocol trigger decodes the frame: samples in turn (Peak detect) are read by the means of neighbours, as the
-    // decoder reads the record (`Record::alternates`)
-    let means: [Option<Vec<f32>>; NCH] = std::array::from_fn(|c| {
-        (m.trig_type == TrigType::Bus && frame_peak(f, m)).then(|| crate::trig::pair_means(refs[c]))
-    });
-    let refs: [&[f32]; NCH] = std::array::from_fn(|c| means[c].as_deref().unwrap_or(refs[c]));
-    let inp = oos_dsp::trigger::Input { ch: refs, dt: f.dt, hyst };
-    let usable = m.trig_channels().iter().enumerate().all(|(c, &u)| !u || !refs[c].is_empty());
     // plain edge trigger on a channel
     let smooth = (m.trig_type == TrigType::Edge
         && m.trig_line().is_none()
         && !f.roll
         && !f.scan
         && f.fixed_ti.is_none()
-        && f.ch[m.trig_src].len() > 1)
-        .then(|| edge_near(f, m, n, window, t_first))
+        && s.len(m.trig_src) > 1)
+        .then(|| edge_near_in(f, s, m, n, window, t_first))
         .flatten();
     let found = if let Some(t) = f.fixed_ti {
         // read again in STOP: the trigger of the record as it was shown
@@ -122,7 +129,19 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
     } else if m.pat_on_la() {
         // a pattern over D lines: as above; the frame counts as triggered when the pattern occurs in it
         f.la.as_ref().filter(|l| crate::logic::pattern_at(&l.words, &m.pat_la, 0).is_some()).map(|_| f.pre as f64)
-    } else if usable {
+    } else {
+        let wins = windows(lo, hi);
+        // the protocol trigger decodes the frame: samples in turn (Peak detect) are read by the means of neighbours,
+        // as the decoder reads the record (`Record::alternates`)
+        let means: [Option<Vec<f32>>; NCH] = std::array::from_fn(|c| {
+            (m.trig_type == TrigType::Bus && frame_peak(f, m)).then(|| crate::trig::pair_means(&wins[c]))
+        });
+        let refs: [&[f32]; NCH] = std::array::from_fn(|c| means[c].as_deref().unwrap_or(&wins[c]));
+        let inp = oos_dsp::trigger::Input { ch: refs, dt: f.dt, hyst };
+        let usable = m.trig_channels().iter().enumerate().all(|(c, &u)| !u || !refs[c].is_empty());
+        if !usable {
+            return None;
+        }
         // nearest the hardware trigger among the events that leave the screen window inside the frame: the frame holds
         // little more than the window, and a noisy slow edge can cross the level far from `pre`
         let (first, last) = (-t_first / f.dt, len as f64 - 1.0 - (t_first + window) / f.dt);
@@ -136,9 +155,8 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
                 return all.first().map(|_| f.pre as f64);
             }
             let (lo2, hi2) = (f.pre.saturating_sub(screen / 2), (f.pre + screen / 2).min(len));
-            let refs2: [&[f32]; NCH] =
-                std::array::from_fn(|c| if f.ch[c].len() < hi2 || lo2 >= hi2 { &e[..] } else { &f.ch[c][lo2..hi2] });
-            let inp2 = oos_dsp::trigger::Input { ch: refs2, dt: f.dt, hyst };
+            let wins2 = windows(lo2, hi2);
+            let inp2 = oos_dsp::trigger::Input { ch: std::array::from_fn(|c| &wins2[c][..]), dt: f.dt, hyst };
             let wide: Vec<f64> = crate::trig::find_all(m, &inp2).into_iter().map(|t| t + lo2 as f64).collect();
             wide.iter()
                 .copied()
@@ -146,8 +164,6 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
                 .min_by(nearest)
                 .or_else(|| (!all.is_empty() || !wide.is_empty()).then_some(f.pre as f64))
         })
-    } else {
-        None
     };
     found
 }
@@ -159,7 +175,12 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
 /// `near_col`, the window of the fast path's `drawpipe::refine_edge`), and without an edge there the hardware point
 /// stands (trigger.md 7).
 pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
-    let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
+    edge_near_in(f, f, m, n, window, t_first)
+}
+
+/// `edge_near` of the frame `f` with the samples `s` of its channels (`trigger_point_in`).
+fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
+    let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
     let screen = (window / f.dt).ceil() as usize;
     let hyst = m.trig_hyst_div() * m.ch[m.trig_src].volts_per_div();
     let col = (window / n as f64 / f.dt).floor().clamp(1.0, 256.0) as usize;
@@ -167,13 +188,15 @@ pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> O
     // the screen window stays inside the frame where it can
     let (first, last) = (-t_first / f.dt, len as f64 - 1.0 - (t_first + window) / f.dt);
     let fits = |t: f64| first > last || (first..=last).contains(&t);
-    let seek = oos_dsp::edges::near::EdgeSeek::new(sw_trig_level(m, f), hyst, rising, either, screen / 2, col);
+    // `sw_trig_level` of the samples
+    let level = m.trig_level + s.trig_mean(m, m.trig_src.min(NCH - 1));
+    let seek = oos_dsp::edges::near::EdgeSeek::new(level, hyst, rising, either, screen / 2, col);
     // a crossing of the software level far from the hardware point is not the one a filtered path fired on (moving
     // there made the trace jump, and STOP kept that origin); a deep raw window holds millions of samples, of which the
     // wide search read up to half a screen when no edge was near
     let near_only = trig_filtered(m) || crate::deepmeas::deep_raw_frame(f);
     let seek = if near_only { seek.near(near_col(window / f.dt)) } else { seek };
-    let found = oos_dsp::edges::near::edge_smooth_near(&f.ch[m.trig_src], f.pre, seek, fits).0;
+    let found = s.edge_smooth_near(m.trig_src, f.pre, seek, &fits);
     // a filtered trigger path (coupling) can fire where the samples show no crossing of that level: the hardware
     // point stands
     found.or((near_only || m.trig_coupling() != TrigCoup::Dc).then_some(f.pre as f64))

@@ -115,8 +115,8 @@ with the others.
 The statistics begin again when a measurement is added or removed, the gate changes, a setting changes what is
 measured (time base, scale, trigger, the Acquire, Channel, Horizontal, Math, DVM and counter, Mask and LA menus, and
 the settings of the eye and power pages that the jitter and power measurements read: BER, Pn low and high, NPJ,
-Notch, Highpass, Line f and Switch f), or the display is cleared with **Clear**. So set up first, then let the
-statistics run.
+Notch, Highpass, Line f and Switch f), or the display is cleared with **Clear**; a record still measured beside the
+screen at that moment is not counted in them. So set up first, then let the statistics run.
 
 A change of how the screen shows it keeps them: the settings of the **Display** menu (persistence, intensity, grid,
 grid brightness and frame, colour grade, dots, bottom bar, text size, HDMI, the histogram) and of its **Windows** page
