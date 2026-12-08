@@ -64,7 +64,8 @@ impl Owner {
 /// reservations cancelled before their batch was read; the records of the reservations not fed or given back yet
 /// (`reserved`, work admitted ahead of the next admission); the records numbered; the merges after their batches'
 /// target step, the steps they slipped in all, and the late merges by the first stage late (`presented`); the steps
-/// whose merge held whole batches while every scan-out buffer was in use (`wait_for_output`).
+/// whose merge held whole batches while every scan-out buffer was in use (`wait_for_output`); the records of the
+/// batches merged into the picture no output has taken yet (`to_show`, `shown`).
 #[derive(Default)]
 pub struct Ledger {
     bound: [AtomicUsize; Owner::ALL.len()],
@@ -80,6 +81,7 @@ pub struct Ledger {
     slip: AtomicU64,
     late_by: [AtomicU64; Stage::ALL.len()],
     output_waits: AtomicU64,
+    showing: Mutex<Vec<Arc<Record>>>,
 }
 
 impl Ledger {
@@ -194,7 +196,9 @@ impl Ledger {
             if n.is_power_of_two() {
                 let (id, admitted, gen) = (r.id, r.step, r.gen);
                 let what = format!("batch {} (admitted in step {}, view {})", id, admitted, gen);
-                eprintln!("oos-ui: {} merged {} step(s) late, first {:?}: {} late so far", what, slip, first, n);
+                let waits = self.output_waits.load(Ordering::Relaxed);
+                let so_far = format!("{} late so far, {} step(s) held for the output", n, waits);
+                eprintln!("oos-ui: {} merged {} step(s) late, first {:?}: {}", what, slip, first, so_far);
             }
         }
     }
@@ -202,8 +206,35 @@ impl Ledger {
     /// A step's merge held its whole batches for the output (`output_full`): they wait in the mailbox, and one merged
     /// after its target counts late (the maintainer's decision for step 3c: a due batch waiting for output capacity is
     /// Late), its first stage late the merge; this count is the sub-reason.
+    /// Logged, with the late merges so far, at the 1st, 2nd, 4th, 8th, ... held step, so a unit's log tells a wait for
+    /// the output apart from late drawing.
     pub fn wait_for_output(&self) {
-        self.output_waits.fetch_add(1, Ordering::Relaxed);
+        let n = self.output_waits.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            let late = self.late.load(Ordering::Relaxed);
+            eprintln!("oos-ui: merge held for the output: {} step(s) so far, {} late merge(s)", n, late);
+        }
+    }
+
+    /// The batches of a merge, in the picture the outputs take next: an output taking it (`shown`) stamps their
+    /// `Output` stage. Only while an output declared scan-out buffers (none on a host without a display, and in tests
+    /// without one); at most `SHOWING` records wait, the oldest beyond go unstamped (no output took a picture for that
+    /// many batches).
+    pub fn to_show(&self, records: &[Arc<Record>]) {
+        if self.bound(Owner::Presentation) == 0 || records.is_empty() {
+            return;
+        }
+        let mut s = self.showing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.extend(records.iter().cloned());
+        let over = s.len().saturating_sub(SHOWING);
+        s.drain(..over);
+    }
+
+    /// An output took the picture (its scan-out buffer charged for it, `Presentation`): the batches merged into it are
+    /// shown, their `Output` stage complete (draw-pipeline plan, step 3c), each once.
+    pub fn shown(&self) {
+        let records = std::mem::take(&mut *self.showing.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        records.iter().for_each(|r| r.done(Stage::Output));
     }
 
     /// Steps whose merge held its batches for the output.
@@ -302,6 +333,10 @@ pub fn ceiling(
     }
     Some(ceiling.max(floor))
 }
+
+/// Records of merged batches waiting for an output to take their picture (`Ledger::to_show`): more than the batches of
+/// a few steps.
+const SHOWING: usize = 64;
 
 /// Whether every scan-out buffer the outputs declared is in use (`Owner::Presentation` at its bound, scanout.rs): no
 /// output can take a new picture now, and the picture held is what it shows. False while no output declared any.
@@ -514,8 +549,11 @@ impl crate::scanout::Charges for Presentation {
     fn narrow(&self, n: usize) {
         self.0.narrow(Owner::Presentation, n);
     }
+    /// A buffer charged for the picture an output makes now: the batches merged into it are shown (`Ledger::shown`).
     fn charge(&self) -> Option<Box<dyn crate::scanout::Held>> {
-        self.0.charge(Owner::Presentation).map(|c| Box::new(c) as Box<dyn crate::scanout::Held>)
+        let c = self.0.charge(Owner::Presentation)?;
+        self.0.shown();
+        Some(Box::new(c))
     }
     fn refuse(&self) {
         self.0.refuse(Owner::Presentation);

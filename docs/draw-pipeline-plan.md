@@ -214,7 +214,7 @@ time and events. Unit acceptance measures the complete path; a worker-only gain 
 
 The producer asks the workers once per batch, after its frame filters and before it feeds them, whether their view
 admits the newest record: channel 1 alone in view and record, not the software Average, the codes route
-(`Pipe::admits_newest`). The answer is the view's generation. It marks the queued copy `Frame::drawn`, puts the record
+(`Pipe::admits_newest`; step 3c admits it in every view the workers draw). The answer is the view's generation. It marks the queued copy `Frame::drawn`, puts the record
 in the workers' range, and goes with the batch (`Feed::newest`). A drawer draws that frame under that generation only
 and otherwise leaves it out once as an obsolete view, so a view change between admission and drawing never leaves a
 mark without its contribution. The screen keeps the marked copy as the record for measurements, history and
@@ -740,10 +740,36 @@ shows a batch whole or holds its picture; STOP commits the whole batch and leave
 `two_read_off_the_trigger_point_give_their_reservation_back_unfed`) and `ui/src/board/dho/hw/recovery_tests.rs` (`a_batch_without_a_buffer_to_swap_leaves_the_workers_share_out`,
 `a_batch_with_nothing_for_the_workers_is_not_fed`). Not verified on hardware.
 
-Left for 3c, one pull request: the newest record drawn inside its batch in every view the workers take (the
-early-newest route, still for views other than channel 1 dense, removed); Single and stopped records through the same
-publication; a `tools/compare-base.sh` case with workers; the planned fill wait in place of the fixed 25 ms
-(`plan::fill_wait_ms`); the fresh arm's backlog rule under live compression.
+**3c PR 2: the newest inside its batch, the output's stamp and a bounded output wait.** The workers draw a batch's
+newest record with the batch in every view they draw maps in (`Pipe::admits_newest`: a view under the record's
+settings, not the software Average, whose newest record the screen blends into the average it draws): several
+channels, Dots, sparse views, Peak and High res and the zoom alike, and under live compression or the deep window,
+where the newest frame's raw read is queued as the record for the screen's other readers and marked drawn by the
+workers, who draw the newest as the batch read it. The early-newest route of step 2a (the screen drawing a batch's
+newest record ahead of the others, outside channel 1 dense) is gone: a batch shows in one picture with its newest. The
+statistics count that record once (the record path's part, the copy's measurement, is fixed on its own). A batch
+merged into the picture is in the picture an output takes next: the next `Presentation` charge (a scan-out buffer
+taken for a picture, scanout.rs) stamps the `Output` stage of the batches merged since the charge before
+(`Ledger::to_show`, `Ledger::shown`; at most 64 wait, only while an output declared buffers). The publication is still
+accounted at the merge; the output's service joins the target with a later step. The merge waits for a free scan-out
+buffer for at most eight steps in a row (`OUTPUT_HOLD`): an output whose buffer stays in use (a helper frame whose
+collect failed keeps its buffer until the helper is reaped) stopped the used counts, the statistics and the accounting
+with the picture for good; past the bound the merge goes on while the output holds what it shows, until a buffer is
+free again, which starts the bound over. The held steps are logged at the 1st, 2nd, 4th, ... with the late merges so
+far, and each logged late merge names the held steps, so a unit's log tells a wait for the output from late drawing.
+Changed: in views other than channel 1 dense, and under live compression, a batch's newest record is drawn by the
+workers as read (pairs under compression) instead of by the screen ahead of its batch; after eight held steps the merge
+no longer waits for the output. Proof: host tests `ui/src/drawpipe/tests.rs`
+(`the_newest_is_admitted_in_every_view_the_workers_draw`;
+`the_newest_record_is_drawn_only_under_the_view_that_admitted_it`, two channels with Dots and a sparse view: the
+picture with the newest that of each frame drawn), `ui/src/drawpipe/grant_tests.rs`
+(`the_output_holds_the_merge_a_bounded_number_of_steps_and_stamps_what_it_shows`) and
+`ui/src/board/dho/hw/recovery_tests.rs` (`a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record`,
+`a_batch_fed_through_the_loop_balances_at_each_cut`). Not verified on hardware.
+
+Left for 3c: Single and stopped records through the same publication; a `tools/compare-base.sh` case with workers;
+the planned fill wait in place of the fixed 25 ms (`plan::fill_wait_ms`); the fresh arm's backlog rule under live
+compression.
 
 ## Open questions
 

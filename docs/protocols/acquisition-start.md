@@ -387,7 +387,11 @@ changed by it. When a batch has been read, OOS marks its source complete in the 
 register access, and seals the records the read delivered: the places armed that no record filled are given back to the
 workers' admission at once and counted nowhere, before the next batch is armed ahead, so its admission does not count
 them. A batch the workers take goes to them whole: none of its records goes to the screen's queue but its newest, so
-the screen never draws part of a batch on its own. Every such batch is funded before its read and so has a read-out
+the screen never draws part of a batch on its own. The workers draw that newest record with its batch in every view
+they draw (not the software Average, whose newest record the screen blends into the average); the copy in the queue,
+or the newest frame's raw read where live compression or the deep window reads one, is the record for the screen's
+measurements and other readers, and is not drawn again. Verified on the host against the simulated unit (a batch of
+compression 4: its newest in the workers' range, the raw read queued and marked); not yet verified on hardware. Every such batch is funded before its read and so has a read-out
 buffer free to read the next one into; one read without (workers without a ledger of their own) leaves the records it
 would have lent to them out, counted once under `NoBuffer`, and its newest goes to the screen. Verified on the host
 against the simulated unit (ten armed, one read; a short batch of two funded; a batch of twenty without a buffer); not

@@ -14,8 +14,9 @@
 //! maps in for minimum persistence, else adds those of the channels on. A picture holds whole batches (ADR 0088
 //! decision 3). It never iterates the frames, and never waits for the workers.
 //!
-//! The picture is the one of `draw_frame` on every frame, one by one: the workers run it on the frames of a batch but
-//! the newest, which takes the UI's path. A batch whose workers are still busy, frames of older settings and maps of
+//! The picture is the one of `draw_frame` on every frame, one by one: the workers run it on the frames of a batch, its
+//! newest included (`Pipe::admits_newest`; the UI keeps a copy of the newest as the record for its other readers). A
+//! batch whose workers are still busy, frames of older settings and maps of
 //! an older mapping are dropped and counted (`board::pipe::Counters`). So that the first of these stays rare, the
 //! workers measure what a frame costs them and admit a batch before the acquisition thread arms it (`admit`, ADR
 //! 0088): as many frames as they draw in one screen step less those they have yet to claim, funded by the charge its
@@ -398,6 +399,10 @@ impl Drop for Batch {
 /// Frames a worker claims at a time.
 const CLAIM: usize = 4;
 
+/// Steps in a row a merge waits for a free scan-out buffer (`Pipe::merge`): a flip retires a buffer within a panel
+/// period or two, so eight steps (a quarter of a second at 32 steps a second) mean a buffer that stays in use.
+const OUTPUT_HOLD: u32 = 8;
+
 /// Frames a worker claims at a time in the software Average: one run each (`average::Run`, the points of every
 /// channel in f64), which the frame loop applies to the average.
 const AVG_CLAIM: usize = 16;
@@ -676,6 +681,8 @@ pub struct Pipe {
     live: Arc<AtomicUsize>,
     /// what a frame costs the workers (`admit`)
     cost: Arc<Mutex<Cost>>,
+    /// steps in a row whose merge found every scan-out buffer in use (`merge`, at most `OUTPUT_HOLD` held)
+    output_held: std::sync::atomic::AtomicU32,
     /// the frame loop's step clock (`pacing::steps`; a test's own): the admission's target step, the merge's step
     steps: &'static crate::pacing::Steps,
     /// the read-out buffers back for the next read, in the ledger that charges them while they are fed and not back
@@ -732,6 +739,7 @@ impl Pipe {
             open: Default::default(),
             live: Default::default(),
             cost,
+            output_held: Default::default(),
             steps: crate::pacing::steps(),
             pool: Home::new(ledger),
         }
@@ -771,20 +779,15 @@ impl Pipe {
     }
 
     /// The generation of the current view when it admits the newest record `f` of a batch to be drawn inside that
-    /// batch (ADR 0098; draw-pipeline plan, step 2a), None when it does not: a view under `f`'s settings stamp or an
-    /// older one, as the workers take a batch; not the software Average; channel 1 alone, in the view and in the record
-    /// (several channels wait for the sparse service to be proven); drawn from its codes (`codes_route`). The workers
-    /// draw the record under that generation only (`Batch::newest`). Cost: the view's lock and a few comparisons,
-    /// nothing per sample.
+    /// batch (ADR 0098; draw-pipeline plan, steps 2a and 3c), None when it does not: every view the workers draw maps
+    /// in, under `f`'s settings stamp or an older one, as the workers take a batch; not the software Average, whose
+    /// newest record the screen blends into the average it draws (the workers fold runs, no maps). The workers draw the
+    /// record under that generation only (`Batch::newest`), as they draw the other frames of its batch, so a batch is
+    /// in one picture with its newest (the early-newest route of step 2a, the screen drawing the newest of a batch
+    /// ahead of the others, is gone). Cost: the view's lock and two comparisons, nothing per sample.
     pub fn admits_newest(&self, f: &Frame) -> Option<u64> {
         let (v, stamp) = self.view_now();
-        v.filter(|v| {
-            f.stamp >= stamp
-                && v.m.acq != AcqMode::Average
-                && (0..NCH).all(|c| v.m.ch[c].on == (c == 0) && f.ch[c].is_empty() == (c != 0))
-                && codes_route(&v.m, f, v.w).is_some()
-        })
-        .map(|v| v.gen)
+        v.filter(|v| f.stamp >= stamp && v.m.acq != AcqMode::Average).map(|v| v.gen)
     }
 
     /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
@@ -1087,8 +1090,12 @@ impl Pipe {
     /// in and adds nothing (issue #186). Each batch is accounted against its own target (`Ledger::presented`).
     /// While every scan-out buffer of the outputs is in use the batches wait in the mailbox and the picture holds: the
     /// output could not show it this step (draw-pipeline plan, step 3b, presentation owner), and a batch merged after its
-    /// target for it counts late (`Ledger::wait_for_output`). `phz`: the zoom picture while the zoom is on (the view of
-    /// `set_view_zoom`), renewed as `ph`, with the zoom maps.
+    /// target for it counts late (`Ledger::wait_for_output`). Held for `OUTPUT_HOLD` steps in a row at most: a buffer
+    /// that stays in use (a helper frame whose collect failed keeps its buffer until the helper is reaped) would
+    /// otherwise stop the used counts, the statistics and the accounting with the picture for good; past the bound the
+    /// merge goes on while the output holds what it shows, until a buffer is free again. The batches merged are in the
+    /// picture an output takes next, which stamps their `Output` stage (`Ledger::to_show`). `phz`: the zoom picture
+    /// while the zoom is on (the view of `set_view_zoom`), renewed as `ph`, with the zoom maps.
     pub fn merge(
         &self,
         ph: &mut Phosphor,
@@ -1100,12 +1107,16 @@ impl Pipe {
         let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
         let mut got = Merged::default();
         let ledger = self.pool.ledger();
+        let out_full = ledger::output_full(ledger);
+        let held = if out_full { self.output_held.load(Ordering::Relaxed) } else { 0 };
         let full = {
             let mut mb = Mail::lock(&self.mail);
-            if mb.full.is_some() && ledger::output_full(ledger) {
+            if mb.full.is_some() && out_full && held < OUTPUT_HOLD {
+                self.output_held.store(held + 1, Ordering::Relaxed);
                 ledger.wait_for_output();
                 return got;
             }
+            self.output_held.store(held, Ordering::Relaxed);
             mb.full.take()
         };
         let Some(mut a) = full else { return got };
@@ -1133,6 +1144,7 @@ impl Pipe {
             }
             *renew = Renew::Keep;
             self.commit(&a, &mut got, edges, off);
+            ledger.to_show(&a.records);
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }

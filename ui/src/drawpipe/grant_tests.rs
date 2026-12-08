@@ -578,6 +578,58 @@ fn a_whole_batch_waits_for_the_output_and_counts_late() {
     held.into_iter().for_each(Charge::release);
 }
 
+// Break it catches (review of the barrier, step 3c): an output whose buffer stays in use (a helper frame whose collect
+// failed) stopping the merges, and with them the used counts, the statistics and the accounting, for good; the hold
+// not starting over once a buffer is free again; a batch's `Output` stage stamped before an output took the picture
+// it was merged into, not at all, or by a charge made before its merge.
+#[test]
+fn the_output_holds_the_merge_a_bounded_number_of_steps_and_stamps_what_it_shows() {
+    let (pipe, c, steps) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let out = ledger::Presentation(ledger.clone());
+    use crate::scanout::Charges;
+    out.widen(3);
+    let mut held: Vec<_> = (0..3).map(|_| out.charge().expect("a free buffer")).collect();
+    let mut helper = Helper::default();
+    let mut batch = |n: u32| {
+        let (rec, fed) = admit_and_feed(&pipe, c, n);
+        while pipe.help(&mut helper) {}
+        pipe.help_done(&mut helper);
+        drop(fed);
+        rec
+    };
+    let rec = batch(10);
+    steps.set_now(140 * MS);
+    for k in 1..=OUTPUT_HOLD as u64 {
+        assert_eq!((merge_once(&pipe).frames, ledger.output_waits()), (0, k), "held, step {}", k);
+    }
+    // the bound: merged while the output still holds what it shows; not shown yet
+    assert_eq!((merge_once(&pipe).frames, ledger.output_waits()), (10, OUTPUT_HOLD as u64));
+    assert_eq!((rec.completed(Stage::Merge).is_some(), rec.completed(Stage::Output)), (true, None));
+    let next = batch(5);
+    assert_eq!((merge_once(&pipe).frames, ledger.output_waits()), (5, OUTPUT_HOLD as u64), "past the bound");
+    // a buffer retired, an output takes the picture: both batches shown, once
+    held.pop().expect("a buffer").release();
+    steps.set_now(150 * MS);
+    held.push(out.charge().expect("the retired one"));
+    assert_eq!((rec.completed(Stage::Output), next.completed(Stage::Output)), (Some(150 * MS), Some(150 * MS)));
+    // a buffer free again starts the hold over: a step with nothing to merge looks, the next batch waits again
+    held.pop().expect("a buffer").release();
+    assert_eq!(merge_once(&pipe), Merged::default());
+    held.push(out.charge().expect("free"));
+    let last = batch(5);
+    assert_eq!((merge_once(&pipe).frames, ledger.output_waits()), (0, OUTPUT_HOLD as u64 + 1), "held again");
+    // a charge before its merge does not show it; the one after does
+    held.pop().expect("a buffer").release();
+    steps.set_now(160 * MS);
+    assert_eq!(merge_once(&pipe).frames, 5);
+    assert_eq!(last.completed(Stage::Output), None, "merged, not taken by an output yet");
+    steps.set_now(170 * MS);
+    held.push(out.charge().expect("free"));
+    assert_eq!(last.completed(Stage::Output), Some(170 * MS));
+    held.into_iter().for_each(|h| h.release());
+}
+
 // Break it catches: the first batch of a run (its first record number 0) or a settings stamp of 0 reported as 1, a
 // zero identity taken for one not delivered yet, or a later delivery overwriting the first.
 #[test]
