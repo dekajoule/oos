@@ -683,9 +683,9 @@ impl MeasSrc {
 }
 
 /// One record's measurements: (channel, samples, dt, the smallest swing that counts as a signal, min/max pairs).
-type MeasJob = (u64, Vec<(usize, MeasSrc, f64, f64, bool)>);
+type MeasJob = (records::MeasTag, Vec<(usize, MeasSrc, f64, f64, bool)>);
 type MeasWork<'a> = (usize, &'a [f32], f64, f64, bool);
-type MeasDone = (u64, Vec<(usize, Stats, oos_dsp::measure::Analysis)>);
+type MeasDone = (records::MeasTag, Vec<(usize, Stats, oos_dsp::measure::Analysis)>);
 
 /// The measurements of a record, each channel on its own thread (the four channels of 100 kpts took 27 ms in a row
 /// on the unit); min/max pairs in time on the mean of neighbours (#118).
@@ -721,10 +721,10 @@ impl MeasWorker {
             .spawn(move || {
                 let _running = running;
                 crate::placement::to_little_cores();
-                while let Ok((n, work)) = jobs.recv() {
+                while let Ok((tag, work)) = jobs.recv() {
                     let w: Vec<MeasWork> =
                         work.iter().map(|(c, v, dt, min, p)| (*c, v.samples(), *dt, *min, *p)).collect();
-                    if done.send((n, measure_channels(&w))).is_err() {
+                    if done.send((tag, measure_channels(&w))).is_err() {
                         break;
                     }
                 }
