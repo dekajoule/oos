@@ -204,6 +204,22 @@ Not yet verified on hardware, so not the default. **Seen on the unit** (skluehsp
 positions at 4 GSa/s were as far apart as without it (4 to 11 crossings of a step's middle against 5 to 11 in the
 default and without the alignment). So it stays off.
 
+**The stock start's alignment, traced.** **Seen on the unit** (hernan2800's MHO934 under the stock system,
+`tools/mho-check.py --capture-all --fpga-words`, issue #248): after the data lines' tap walk (0x1018) the start puts
+the ADCs back to normal data, reads the preamble codes at the four steps of 0x1014 bits 9:8 and writes 0x1020 of both
+ADCs; then it runs the cores' calibration (above), and after it reads the codes and writes 0x1020 a second time, first
+the fields, then with the enable bits. The codes were 0x65 upward on ADC 1 and 0x66 upward on ADC 0. Under OOS an
+MHO934 and an MHO954 read 0xa1 to 0xa4 and 0xa2 to 0xa5 at every start: modulo 4 the same, so the words written agree
+(ADC 0 one code ahead of ADC 1, 0x1414 and 0x1111). Some words read back other values than written: with 0x1014 bits
+23:20 = 6, 0x1010 returns a preamble code in bits 7:0 and 23:16 (0x20650065), with 8 a value the stock program reads
+about every 3 s (0x21800a76 to 0x21820a7c), with 0 it reads 0x20000000; 0x1000 bits 23:16 follow the step as the codes
+do. 0x100c, 0x101c and 0x102c stayed 0 all through the start; 0x1034 bit 26 was pulsed once, about 12 s after the
+alignment. **Assumed:** the codes count the link's latency, and OOS's start brings the link up about 60 codes later
+than the stock start; what sets that is not known. The second alignment after the cores' calibration is the one step
+of this part that OOS's start did not do: from mho-dev-86 on `/oos/mho-adc-core-cal` measures and writes the
+alignment again after the calibration (`tools/mho-test.py --skew` runs it as the variant `core-cal`). Not yet verified
+on hardware, so not the default.
+
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
 ADCs' test pattern in place of the signal; without the file the next plan writes the recording's mode back.

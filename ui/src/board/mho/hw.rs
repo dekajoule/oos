@@ -65,7 +65,8 @@ const ADC_SYNC_DELAY: &str = "/oos/mho-adc-sync-delay";
 /// hardware.
 const ADC_CAPTURE: &str = "/oos/mho-adc-capture";
 /// With this file there the start runs each ADC core's own calibration after the alignment (`datalines::core_cal`,
-/// mho-dev-79): not yet verified on hardware, so not the default (ADR 0010).
+/// mho-dev-79) and from mho-dev-86 on measures the alignment again after it, as the stock start was seen to do: not yet
+/// verified on hardware, so not the default (ADR 0010).
 const ADC_CORE_CAL: &str = "/oos/mho-adc-core-cal";
 /// With this file there (it holds the ADC mode's pattern field in hex, 0 to f: 5 or 9 for the two test patterns) every
 /// plan puts both ADCs' mode register to it, so the records hold the ADCs' test pattern; read again with every plan,
@@ -447,22 +448,25 @@ fn adc_lines(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
 }
 
 /// Each ADC core's own calibration when `ADC_CORE_CAL` is there (`datalines::core_cal`); the polls go to the log.
-fn adc_core_cal(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
+/// True when it ran.
+fn adc_core_cal(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) -> bool {
     if !std::path::Path::new(ADC_CORE_CAL).exists() {
-        return;
+        return false;
     }
     let start = [0, 1].map(|n| {
         let r: [Option<u16>; 8] = std::array::from_fn(|k| s.adc[n].get(&(0x13 + 8 * k as u8)).copied());
         r
     });
     if start.iter().flatten().any(|v| v.is_none()) {
-        return status("MHO900: ADC core calibration: registers 0x13 + 8k not in the snapshot".into());
+        status("MHO900: ADC core calibration: registers 0x13 + 8k not in the snapshot".into());
+        return false;
     }
     let start = start.map(|r| r.map(|v| v.unwrap_or(0)));
     let c = datalines::core_cal(bar, start, &mut |us| std::thread::sleep(Duration::from_micros(us)));
     eprintln!("oos-ui mho: {}", c.line());
     let done = c.polls.iter().flatten().filter(|p| p.is_some()).count();
     status(format!("MHO900: ADC core calibration: {} of 16 cores done", done));
+    true
 }
 
 /// The capture of both ADCs' parallel samples into the log when `ADC_CAPTURE` is there (`datalines::capture`).
@@ -546,8 +550,11 @@ fn run(out: &HwShared) {
     }
     let sync = sync_delay(&mut bar, &s, sh.s1000, &status);
     adc_lines(&mut bar, &s, &status);
-    let core = core_align(&mut bar, &s, &status);
-    adc_core_cal(&mut bar, &s, &status);
+    let mut core = core_align(&mut bar, &s, &status);
+    if adc_core_cal(&mut bar, &s, &status) {
+        // The stock start measures the alignment again after the cores' calibration (protocols/mho-acquisition.md).
+        core = core_align(&mut bar, &s, &status).or(core);
+    }
     adc_capture(&mut bar, &s, &status);
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
