@@ -280,6 +280,11 @@ pub trait Reserved: Send {
     fn seal(&mut self, delivered: u32) {
         let _ = delivered;
     }
+    /// the time left (ns) until its batch's source is due for the screen step it is meant for (recorded and read,
+    /// `Ask::source`); None without a target
+    fn source_left_ns(&self) -> Option<u64> {
+        None
+    }
     /// the charge in their ledger of the batch's newest record, taken when it was funded, for the queue to the screen
     fn retained(&mut self) -> Option<Box<dyn Held>> {
         None
@@ -309,6 +314,11 @@ impl Reservation {
         if let Some(r) = self.0.as_mut() {
             r.seal(delivered);
         }
+    }
+    /// The time left (ns) until its batch's source is due (`Reserved::source_left_ns`): the board plans its fill
+    /// against it (ADR 0088 decision 1). None without a reservation or a target.
+    pub fn source_left_ns(&self) -> Option<u64> {
+        self.0.as_ref().and_then(|r| r.source_left_ns())
     }
     /// The charge of its batch's newest record, funded with it, for the queue to the screen (`board::Kept`); None
     /// without one (the queue charges the record itself).

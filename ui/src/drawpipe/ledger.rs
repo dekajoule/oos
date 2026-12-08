@@ -524,6 +524,9 @@ impl crate::board::pipe::Reserved for Reservation {
     fn seal(&mut self, delivered: u32) {
         Reservation::seal(self, delivered)
     }
+    fn source_left_ns(&self) -> Option<u64> {
+        self.record.as_ref().and_then(|r| r.left_ns(Stage::Source))
+    }
     fn retained(&mut self) -> Option<Box<dyn crate::board::pipe::Held>> {
         self.take_retained().map(|c| Box::new(c) as Box<dyn crate::board::pipe::Held>)
     }

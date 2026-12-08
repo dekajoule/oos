@@ -139,6 +139,12 @@ impl Record {
         let _ = self.done[stage as usize].compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
     }
 
+    /// The time left until `stage` is due (ns, 0 once its deadline has passed); None without a deadline (no target).
+    pub fn left_ns(&self, stage: Stage) -> Option<u64> {
+        let due = self.deadline[stage as usize];
+        (due > 0).then(|| due.saturating_sub(self.clock.now_ns()))
+    }
+
     /// When `stage` completed (None: not yet).
     pub fn completed(&self, stage: Stage) -> Option<u64> {
         Some(self.done[stage as usize].load(Ordering::Acquire)).filter(|&t| t > 0)

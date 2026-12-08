@@ -80,6 +80,12 @@ impl Armed {
         r
     }
 
+    /// The time left until the source of the armed batch is due (`Reservation::source_left_ns`), for its fill
+    /// (`planned_fill_ms`).
+    pub(super) fn source_left_ns(&self) -> Option<u64> {
+        self.reserved.source_left_ns()
+    }
+
     /// The workers' admission of the batch being armed (`track`).
     pub(super) fn fund(&mut self, r: crate::board::pipe::Reservation) {
         self.reserved = r;
@@ -219,6 +225,19 @@ pub(super) fn fill_wait_ms(p: &hz::Params) -> u64 {
     } else {
         FILL_MS
     }
+}
+
+/// The fill wait planned for a batch of the record `p` (ADR 0088 decision 1; draw-pipeline plan, step 3c): the board's
+/// rule (`fill_wait_ms`), ended earlier where the screen step the batch is meant for needs its source sooner. `left_ns`
+/// is the time left until the batch's source is due (`Reservation::source_left_ns`: the workers froze it at the
+/// admission from the board's own plan of the source, `source`); the fill then lasts what is left of it after the
+/// first record, at the fastest trigger, so the read starts when the plan said the source would be complete. As in
+/// that plan the read itself and a slower trigger are not planned yet. Never longer than the rule; the rule where the
+/// batch has no target (no reservation, no published step clock).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn planned_fill_ms(p: &hz::Params, left_ns: Option<u64>) -> u64 {
+    let rule = fill_wait_ms(p);
+    left_ns.map_or(rule, |left| rule.min(left.saturating_sub(record_ns(p)) / 1_000_000))
 }
 
 /// How long one record of `p` lasts (ns): all its points at its sample rate, not only the screen's (a fixed depth can

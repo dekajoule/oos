@@ -409,6 +409,15 @@ admission goes back unused, and its records are counted as they were. Verified o
 (two of ten read, both off the trigger point); not yet verified on hardware. This is a plan, not a measurement: the
 arm, the read and a slower trigger come on top. Not yet verified on hardware.
 
+The wait for further records after the first is planned against the screen step a batch is meant for: where its
+admission froze a target, the wait ends when what is left until the batch's source is due, after the first record, is
+over, if that is sooner than 25 ms (`plan::planned_fill_ms`). It is never longer than before, and without a target (no
+admission, no published step clock) it is 25 ms as before, none when one record lasts that long. A batch whose source
+is already due is read with what the ring holds after its first record. As in the source plan, the read itself and a
+slower trigger are not planned yet. Verified on the host against the simulated unit (ten granted, a trigger every 5
+ms: six read without a target, three with the source due 10 ms after the first record, one when it is due at once);
+not yet verified on hardware.
+
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the
 read-out range, no write while a batch is unfunded, a prearm on every pass while the workers draw the batch before,

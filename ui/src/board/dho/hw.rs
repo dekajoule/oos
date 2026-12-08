@@ -801,8 +801,8 @@ impl<P: port::Port> Loop<P> {
         let admitting = plan::admitting(&b, self.config.avg.is_some());
         let kept =
             self.armed.as_ref().filter(|(a, st)| *st == stamp && Settings { frames: a.frames, ..b.clone() } == *a);
-        // one batch: arm, let the ring fill for up to 25 ms after the first frame (none when a record is that long,
-        // `plan::fill_wait_ms`), one play, one read
+        // one batch: arm, let the ring fill for up to 25 ms after the first frame (none when a record is that long;
+        // sooner where its step needs it, `plan::planned_fill_ms`), one play, one read
         // armed ahead with these settings and since the last SINGLE press: only the wait is left
         let ahead = kept.map(|(a, _)| a.frames);
         if let Some(frames) = ahead {
@@ -848,7 +848,7 @@ impl<P: port::Port> Loop<P> {
             &mut self.batch.dma,
             &mut self.clock,
             ahead,
-            plan::fill_wait_ms(p),
+            plan::planned_fill_ms(p, self.armed.source_left_ns()),
             |_| {},
             changed,
             idle,
