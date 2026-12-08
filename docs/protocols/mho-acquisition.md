@@ -242,7 +242,15 @@ verified on hardware in OOS, so not the default. **Seen on the unit** (hernan280
 the search ended with the measured words, 6 to 8 phases matching for every word tried: it split the pattern at the
 middle of its smallest and largest code, where the tool splits it at the screen's centre (the byte 0x80, the read-out
 code 32768); the pattern has more than two codes, so the edges fell elsewhere. From mho-dev-89 on it splits at the
-screen's centre too, and the log gives each phase's rising edge.
+screen's centre too, and the log gives each phase's rising edge. **Seen on the unit** (the same MHO934, mho-dev-89, two
+starts): in one, ADC 1's pattern lay half its period (64 samples) away from ADC 0's at every word while its samples did
+not, so no word matched more than 8 phases; in the other, words that matched all 16 phases left ADC 1's samples out
+of step. **Assumed:** the pattern's counters start anew whenever the pattern is switched on (pattern 9's moves at a mode
+write, above), not always as with the clean words; the tool's searches happened to meet the usual start. The search
+also wrote the words with their enable bits at once, where the tool and the start's measurement write the fields first.
+From mho-dev-90 on the search writes them as the tool did, takes ADC 1's pattern half a period away as matching too,
+and once it ends switches the pattern off and on again and requires all 16 phases again with the words found; else it
+searches anew from them (three rounds at most). The log says whether the words were checked so.
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the

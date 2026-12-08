@@ -687,11 +687,18 @@ pub fn pattern9_times(codes: &[u16], centre: u16) -> Option<[u32; PHASES]> {
 }
 
 /// How many phases of `times` (`pattern9_times`) lie as in `PATTERN9_LANES`, whatever phase the record starts on.
+/// ADC 1's phases (the odd ones) may lie half the pattern's period away as a whole: its pattern did so in one start
+/// while its samples did not (an MHO934, mho-dev-89, issue #248).
 pub fn lanes_match(times: &[u32; PHASES]) -> usize {
+    let half = PATTERN9_PERIOD / 2;
     (0..PATTERN9_PERIOD)
-        .map(|d| {
+        .flat_map(|d| [0, half].map(move |e| (d, e)))
+        .map(|(d, e)| {
             (0..PHASES)
-                .filter(|&p| (times[p] + d) % PATTERN9_PERIOD == PATTERN9_LANES[(p + d as usize) % PHASES])
+                .filter(|&p| {
+                    let t = times[p] + d + if p % 2 == 1 { e } else { 0 };
+                    t % PATTERN9_PERIOD == PATTERN9_LANES[(p + d as usize) % PHASES]
+                })
                 .count()
         })
         .max()
@@ -1253,6 +1260,11 @@ mod tests {
         }
         assert_eq!(pattern9_times(&pattern9(late, 1024), 0x2000).map(|t| lanes_match(&t)), Some(12));
         assert_eq!(pattern9_times(&[0x2000; 1024], 0x2000), None);
+        let mut half = PATTERN9_LANES;
+        for p in (1..PHASES).step_by(2) {
+            half[p] = (half[p] + 64) % PATTERN9_PERIOD;
+        }
+        assert_eq!(pattern9_times(&pattern9(half, 1024), 0x2000).map(|t| lanes_match(&t)), Some(PHASES));
     }
 
     #[test]

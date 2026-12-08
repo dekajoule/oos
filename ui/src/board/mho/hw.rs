@@ -74,8 +74,11 @@ const ADC_CORE_CAL: &str = "/oos/mho-adc-core-cal";
 /// an MHO98 and an MHO934 (`tools/mho-test.py --autoalign`, issues #491 and #248); in OOS not yet verified on hardware,
 /// so not the default (ADR 0010).
 const ALIGN_SEARCH: &str = "/oos/mho-adc-align-search";
-/// The frames the search may take at most, and its time base (4 GSa/s with one channel).
-const SEARCH_FRAMES: u32 = 60;
+/// The frames the search may take at most, the rounds (a search, then a check with the pattern started anew), the
+/// frames left out after each write, and its time base (4 GSa/s with one channel).
+const SEARCH_FRAMES: u32 = 90;
+const SEARCH_ROUNDS: u32 = 3;
+const SEARCH_SETTLE: u32 = 4;
 const SEARCH_TDIV: f64 = 5e-9;
 /// With this file there (it holds the ADC mode's pattern field in hex, 0 to f: 5 or 9 for the two test patterns) every
 /// plan puts both ADCs' mode register to it, so the records hold the ADCs' test pattern; read again with every plan,
@@ -566,11 +569,7 @@ fn run(out: &HwShared) {
     }
     adc_capture(&mut bar, &s, &status);
     // the alignment words searched from test pattern 9 before the first frame is shown, from the measured ones
-    let mut search = core.filter(|_| std::path::Path::new(ALIGN_SEARCH).exists()).map(|c| {
-        let mut a = datalines::AlignSearch::new(c);
-        let first = a.next(None).unwrap_or(c);
-        (a, 0u32, first)
-    });
+    let mut search = core.filter(|_| std::path::Path::new(ALIGN_SEARCH).exists()).map(Search::new);
     let mut keep_1014: Option<u32> = None;
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
@@ -722,35 +721,44 @@ fn run(out: &HwShared) {
             settle -= 1;
             continue;
         }
-        if let Some((a, n, tried)) = search.as_mut() {
+        if let Some(sr) = search.as_mut() {
             // one frame of test pattern 9 per word tried; the frames are not shown
             let words = split(bytes, now.mask, now.shown[0].scale, false);
             let ch = now.shown[0].ch.saturating_sub(1).min(3);
             let times = datalines::pattern9_times(&words[ch], acq::CODE_CENTRE);
             let hit = times.map(|t| datalines::lanes_match(&t));
             eprintln!(
-                "oos-ui mho: ADC alignment search: {:#06x} {:#06x}: {:?} of 16 phases; rising edges {:?}, {} words",
-                tried[0],
-                tried[1],
+                "oos-ui mho: ADC alignment search{}: {:#06x} {:#06x}: {:?} of 16 phases; rising edges {:?}",
+                if sr.verify { " (check after the pattern anew)" } else { "" },
+                sr.tried[0],
+                sr.tried[1],
                 hit,
                 times.map(|t| t.map(|x| (x + 128 - t[0]) % 128)),
-                words[ch].len()
             );
-            *n += 1;
-            let next = a.next(hit).filter(|_| *n < SEARCH_FRAMES);
-            match (next, keep_1014) {
-                (Some(t), Some(w1014)) => {
-                    bar.apply(&settings::align_each(w1014, t));
-                    *tried = t;
-                    settle = SETTLE;
+            sr.frames += 1;
+            let step = if sr.frames >= SEARCH_FRAMES { None } else { sr.step(hit) };
+            match (step, keep_1014) {
+                (Some(SearchStep::Try(t)), Some(w1014)) => {
+                    bar.apply(&settings::align_each_latched(w1014, t));
+                    settle = SEARCH_SETTLE;
+                }
+                (Some(SearchStep::Anew), _) => {
+                    // the pattern off and on again: its counters start anew, the samples stay (the check of a match)
+                    write_pattern(&mut bar, &s, None);
+                    pattern = write_pattern(&mut bar, &s, Some(datalines::PATTERN9));
+                    settle = SEARCH_SETTLE;
                 }
                 _ => {
                     status(format!(
                         "MHO900: ADC core alignment from test pattern 9: 0x1020 = {:#06x} {:#06x}, {} of 16 phases \
-                         as the clean ones, {} frames",
-                        a.words[0], a.words[1], a.best, n
+                         as the clean ones{}, {} frames",
+                        sr.a.words[0],
+                        sr.a.words[1],
+                        sr.a.best,
+                        if sr.checked { " (checked)" } else { "" },
+                        sr.frames
                     ));
-                    core = Some(a.words);
+                    core = Some(sr.a.words);
                     search = None;
                     // the screen's setting again, with the words found, the pattern off and the sweep as set
                     (applied, sweep_set) = (None, None);
@@ -1148,6 +1156,60 @@ fn apply(
                 eprintln!("oos-ui mho: {}: {}", name, e);
             }
         }
+    }
+}
+
+/// What the alignment search does next: write and try words, or switch the pattern off and on again.
+enum SearchStep {
+    Try([u32; 2]),
+    Anew,
+}
+
+/// The alignment search's state (`ALIGN_SEARCH`): a search of the words field by field (`datalines::AlignSearch`);
+/// once it ends, the pattern is switched off and on again, which starts its counters anew (it once lay half a period
+/// off in ADC 1 while the samples did not, an MHO934, mho-dev-89, issue #248), and the words found must match all
+/// phases again; else the next round searches from them. The words go in as the start's measurement writes them
+/// (`settings::align_each_latched`).
+struct Search {
+    a: datalines::AlignSearch,
+    tried: [u32; 2],
+    frames: u32,
+    round: u32,
+    verify: bool,
+    checked: bool,
+}
+
+impl Search {
+    fn new(words: [u32; 2]) -> Search {
+        let mut a = datalines::AlignSearch::new(words);
+        let tried = a.next(None).unwrap_or(words);
+        Search { a, tried, frames: 0, round: 0, verify: false, checked: false }
+    }
+
+    /// The next step after a frame whose pattern matched `hit` phases; None when the search is over.
+    fn step(&mut self, hit: Option<usize>) -> Option<SearchStep> {
+        if self.verify {
+            self.verify = false;
+            if hit == Some(datalines::PHASES) {
+                self.checked = true;
+                return None;
+            }
+            self.round += 1;
+            if self.round >= SEARCH_ROUNDS {
+                return None;
+            }
+            let words = self.a.words;
+            self.a = datalines::AlignSearch::new(words);
+            self.tried = self.a.next(None).unwrap_or(words);
+            return self.step(hit);
+        }
+        if let Some(t) = self.a.next(hit) {
+            self.tried = t;
+            return Some(SearchStep::Try(t));
+        }
+        self.verify = true;
+        self.tried = self.a.words;
+        Some(SearchStep::Anew)
     }
 }
 
@@ -1560,6 +1622,27 @@ mod tests {
 
     // Break it catches: a frame the board triggered on the other slope's edge shown as if it were the set one (below
     // 1 GSa/s on an MHO98, issue #491), or a frame without any edge at the trigger point (the auto trigger's) dropped.
+    #[test]
+    fn the_alignment_search_checks_a_match_with_the_pattern_started_anew() {
+        let mut sr = Search::new([0x1414, 0x1111]);
+        // the measured words match 12 phases, ADC 0's low field at 0 all 16: the rest of the fields is not tried
+        assert!(matches!(sr.step(Some(12)), Some(SearchStep::Try([0x1410, 0x1111]))));
+        assert!(matches!(sr.step(Some(16)), Some(SearchStep::Anew)));
+        // the check fails (the pattern's counters started otherwise): a second round from the words found
+        assert!(matches!(sr.step(Some(12)), Some(SearchStep::Try([0x1411, 0x1111]))));
+        let mut last = None;
+        for _ in 0..30 {
+            last = sr.step(Some(16));
+            if !matches!(last, Some(SearchStep::Try(_))) {
+                break;
+            }
+        }
+        assert!(matches!(last, Some(SearchStep::Anew)));
+        assert!(sr.step(Some(16)).is_none());
+        assert!(sr.checked);
+        assert_eq!(sr.a.best, 16);
+    }
+
     #[test]
     fn a_frame_with_the_other_slopes_edge_at_the_trigger_point_is_dropped() {
         let t = super::super::Trig { ch: 1, level: 0.0, slope: tpu::Slope::Rising };

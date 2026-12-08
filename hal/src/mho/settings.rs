@@ -112,6 +112,15 @@ pub fn align_each(w1014: u32, v: [u32; 2]) -> Vec<(u32, u32)> {
     vec![sel(1), (ALIGN, v[0]), sel(2), (ALIGN, v[1]), (ALIGN_SELECT, w1014)]
 }
 
+/// The writes of `align_each`, each ADC's word first with its fields alone and then with the enable bits (0x1010), as
+/// the start's measurement writes it (`datalines::core_align`) and as `tools/mho-test.py --autoalign` wrote the words
+/// that gave a clean edge (MHO98 and MHO934, mho-dev-87, issues #491 and #248).
+pub fn align_each_latched(w1014: u32, v: [u32; 2]) -> Vec<(u32, u32)> {
+    let sel = |n: u32| (ALIGN_SELECT, (w1014 & !SELECT_FIELD) | n << 12);
+    let en = 0x1010;
+    vec![sel(1), (ALIGN, v[0] & !en), (ALIGN, v[0]), sel(2), (ALIGN, v[1] & !en), (ALIGN, v[1]), (ALIGN_SELECT, w1014)]
+}
+
 /// The read-out delays 0x1120 to 0x112c (coarse and fine, horizontal-config.md step 48) and their lane field, bits
 /// 19:16, one bit per SPU lane. A recording holds the last lane's word: 1 with CH1 alone, 2 with two channels, 8 with
 /// four (an MHO934's recording, issue #248), as one write per lane in use, lowest first, would leave it. A plan replays
