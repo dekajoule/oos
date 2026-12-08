@@ -244,21 +244,20 @@ pub struct Ask {
     pub bytes: u64,
 }
 
-/// The board's plan of a batch's source (`Ask::source`): how long one record lasts, and how long after the first the
-/// fill may go on for more (0: none, the read follows the first), in ns.
+/// The board's plan of a batch's source (`Ask::source`), in ns: how long one record lasts, and the read of the batch
+/// as the board measured it (its play and DMA read after the fill). The fill between them is not planned in: the board
+/// ends it at the source's deadline (#998, the locked cadence), so a batch is meant for the earliest step its first
+/// record and its read can make, and the workers' ledger at no step before the one after the last batch's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Source {
     pub record_ns: u64,
-    pub fill_ns: u64,
+    pub read_ns: u64,
 }
 
 impl Source {
-    /// The planned source time of `frames` records (ns): the first, then the others back to back, the trigger at its
-    /// fastest, up to the end of the fill. For the records the workers grant, not the ones planned: a short grant is
-    /// read early. A slower trigger, the arm and the read come on top.
-    pub fn ns(&self, frames: u32) -> u64 {
-        let more = (frames.saturating_sub(1) as u64).saturating_mul(self.record_ns);
-        self.record_ns.saturating_add(more.min(self.fill_ns))
+    /// The least source time of a batch (ns): its first record, then its read.
+    pub fn ns(&self) -> u64 {
+        self.record_ns.saturating_add(self.read_ns)
     }
 }
 

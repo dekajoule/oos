@@ -384,9 +384,10 @@ armed (fresh) or not read (armed ahead), as for a buffer. Verified on the host a
 verified on hardware.
 
 With each admission OOS also gives the workers the plan of the batch's source: how long one record lasts, all its points
-at its sample rate (a fixed depth can last far longer than the screen), and how long the fill may go on after the first
-record (25 ms, `FILL_MS`; none when one record lasts that long, as for the fill wait itself), and the bytes of one
-record as read; a fresh arm and an arm ahead alike take them from the configured record (with the LA and an analog
+at its sample rate (a fixed depth can last far longer than the screen), and how long the read of the batch takes as
+measured on the batches before it under the same settings (the play and DMA read after the fill; 2 ms until one is
+measured), and the bytes of one record as read; the fill itself is not planned in, as it ends at the batch's slot (see
+below); a fresh arm and an arm ahead alike take them from the configured record (with the LA and an analog
 channel shown at half the nominal rate, `la::prep`). The first batch of a view whose drawing is of another kind
 than the last measured (other channels, dots or lines, another acquisition mode, another picture size, the zoom switched
 or its channels, time base or size changed) arms the minimum of five frames; a view of the same kind is granted from the
@@ -415,18 +416,25 @@ admission goes back unused, and its records are counted as they were. Verified o
 (two of ten read, both off the trigger point); not yet verified on hardware. This is a plan, not a measurement: the
 arm, the read and a slower trigger come on top. Not yet verified on hardware.
 
-The wait for further records after the first is planned against the screen step a batch is meant for: where its
-admission froze a target, the wait is the time left until the batch's source is due, less one record at the fastest
-trigger, if that is shorter than 25 ms (`plan::planned_fill_ms`). It is never longer than before, and without a target
-(no admission, no published step clock) it is 25 ms as before, none when one record lasts that long. A batch whose
-source is already due is read with what the ring holds after its first record. The time left is measured when the
-acquisition is called, before the wait for the first record; the wait starts only after the first record. A first
-record that comes late therefore moves the read past the source deadline by that delay (never more than 25 ms after
-the first record), and a first record already complete when armed ahead loses up to one record period of fill.
-Starting the deadline at the first record is a follow-up (#998). As in the source plan, the read itself and a slower
-trigger are not planned yet. Verified on the host against the simulated unit with a fixed clock (ten granted, a
-trigger every 5 ms: six read without a target, three with the source due 10 ms after the first record, one when it is
-due at once); not yet verified on hardware.
+The wait for further records after the first is planned against the screen step a batch is meant for (the locked
+cadence, #998): its admission froze a target step, at least the step after the one the batch before was meant for, so
+every step is meant for one batch, and the deadline of its source, the step's start less the drawing's lead (smoothed
+from batch to batch). OOS takes that deadline once, on the acquisition thread's own clock, when the acquisition is
+called, and plans the fill when the first record is there (`seq::acquire_batch_planned`, `plan::planned_fill`): the
+time left to the deadline less the read as measured (`plan::ReadCost`: the mean and twice the mean deviation of the
+reads of the same settings, from the end of the fill to the end of the read-out), at least 4 ms and at most 50 ms. The
+fill is held to that time also when the ring holds every frame armed sooner, so the read-out starts at the same place
+in every step (the batch's slot) and the batch holds the records of one step's time, fewer than armed where the ring
+is full. A first record that comes late shortens the fill; the read keeps its slot. Without a target (no admission, no
+published step clock) or where one record lasts 25 ms or more, the rule as before: 25 ms after the first record, none
+for such a record, not held. The acquisition thread no longer draws frames for the workers while the ring fills, and
+hands on what it drew while it waited for their funding before the read, so the batch before is not held open through
+this one's fill and read. Verified on the host against the simulated unit on its own clock (ten granted, a trigger
+every 5 ms, the first 4.3 ms after the call: the read-out the planned read before a deadline 40 ms after the call,
+beyond the rule's 25 ms; five granted at a trigger every millisecond, held to a deadline 20 ms after the call; a
+deadline already past: 4 ms of records), and in a model of the unit's view (`cadence_tests.rs`: one read a step,
+records a picture with a relative SD of 1.6 %, against 1.6 reads a step and 10 % with the fill before); not yet
+verified on hardware.
 
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the

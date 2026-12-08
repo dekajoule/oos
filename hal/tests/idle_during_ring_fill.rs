@@ -6,7 +6,7 @@ use oos_hal::dho::boot::Clock;
 use oos_hal::dho::bus::DmaBuf;
 use oos_hal::dho::hz;
 use oos_hal::dho::scu::PLAYINFO_DONE;
-use oos_hal::dho::seq::{acquire_batch_on, frames, Settings, State};
+use oos_hal::dho::seq::{acquire_batch_on, acquire_batch_planned, frames, Fill, Settings, State};
 use oos_hal::dho::sim::{unit, Event, Scene, Time, View};
 
 const FIRST_TRIGGER_US: i128 = 50_000;
@@ -110,6 +110,43 @@ fn check_idle_fill(period_us: i128, expected_count: u32) {
     // Readout starts within one 200 us fill poll plus the simulated register accesses.
     let fill_us = readout_us - ready_us;
     assert!((budget_us..=budget_us + 250).contains(&fill_us), "fill took {fill_us} us after first ready");
+}
+
+// Break it catches (#998): a planned fill asked before the wait for the first trigger (it would see the arm's time, not
+// the first record's), or a held fill that ends when the ring is full instead of at its planned time.
+#[test]
+fn a_planned_fill_is_asked_at_the_first_record_and_a_held_one_reads_at_its_time() {
+    let s = Settings { tdiv: 1e-6, frames: 3, window: None, ..Settings::default() };
+    let mut st = State::handover(1, None);
+    let p = st.configure(&s, None, None).unwrap().1;
+    // a trigger every millisecond: three frames are in the ring two milliseconds after the first
+    let (u, mut bar, mut c2h, mut clock) = unit(scene(&p, 1_000));
+    let mut dma = DmaBuf::new();
+    let mut asked = None;
+    let fill = |now_us| {
+        asked = Some(now_us);
+        Fill { wait_us: 12_000, hold: true }
+    };
+    let r = acquire_batch_planned(
+        &mut st,
+        &s,
+        &p,
+        &mut bar,
+        &mut c2h,
+        &mut dma,
+        &mut clock,
+        false,
+        fill,
+        |_| {},
+        || false,
+        || false,
+    );
+    assert_eq!(r, Ok(3), "the ring's three frames");
+    let (ready_us, readout_us) = ready_and_readout_us(&u.borrow().trace);
+    let asked = i128::from(asked.expect("fill asked"));
+    assert!(asked >= ready_us && asked - ready_us < 250, "asked at {asked} us, first ready at {ready_us} us");
+    let fill_us = readout_us - ready_us;
+    assert!((12_000..=12_250).contains(&fill_us), "held to its time: read {fill_us} us after the first");
 }
 
 fn ready_and_readout_us(events: &[Event]) -> (i128, i128) {

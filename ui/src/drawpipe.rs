@@ -1063,9 +1063,11 @@ impl Pipe {
         let r = r.map(|r| {
             let n = r.granted();
             let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
-            let pre = draw.zip(ask.source).map(|(d, s)| s.ns(n).saturating_add(d));
-            let target = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre));
-            let deadline = at.zip(target).zip(draw).map(|((at, t), d)| record::Record::deadlines(at, t, d));
+            let pre = draw.zip(ask.source).map(|(d, s)| s.ns().saturating_add(d));
+            let aim = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre)).zip(draw);
+            let aim = aim.map(|(t, d)| ledger.step_for(t, d));
+            let deadline = at.zip(aim).map(|(at, (t, lead))| record::Record::deadlines(at, t, lead));
+            let target = aim.map(|(t, _)| t);
             let id = (ledger.next_id(), at.map_or(0, |at| at.step), gen);
             r.aim(record::Record::new(id, target, deadline.unwrap_or_default(), self.steps))
         });

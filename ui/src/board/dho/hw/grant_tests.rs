@@ -530,23 +530,20 @@ fn an_unfunded_pass_keeps_the_last_batch_for_the_stop_replay() {
     assert!(g.frame.reread && g.queue.iter().any(|f| f.reread), "STOP kept the compressed pairs");
 }
 
-// Break it catches (review of #921): the board's source plan taking a record as long as the screen (a fixed depth holds
-// far more: 1 M points at 1 us/div are some 80 screens), a fill planned after records as long as the fill cut, or a
-// source time for the records planned instead of the ones granted (500 planned at 5 us/div are 25 ms with the fill,
-// a grant of five a few records).
+// Break it catches (review of #921; #998): the board's source plan taking a record as long as the screen (a fixed
+// depth holds far more: 1 M points at 1 us/div are some 80 screens), a fill planned into the source time (the fill
+// ends at the source's deadline now, so a planned 25 ms put every batch a step later than its slot), or the read
+// left out of it.
 #[test]
-fn the_source_plan_follows_the_record_and_the_grant() {
+fn the_source_plan_follows_the_record_and_the_read() {
     let prep = |tdiv: f64, depth| oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(tdiv), depth, 0);
-    let (deep, slow, auto) = (prep(1e-6, 1_000_000), prep(5e-3, 0), prep(5e-6, 0));
+    let (deep, auto) = (prep(1e-6, 1_000_000), prep(5e-6, 0));
     let ns = plan::record_ns(&deep);
     assert_eq!(ns, (deep.memsel as f64 * 1e9 / deep.rate as f64) as u64);
     assert!(ns >= 50 * 10_000, "1 M points at 1 us/div: {} ns, not the screen's 10 us", ns);
-    assert_eq!(plan::source(&deep), pipe::Source { record_ns: ns, fill_ns: 25_000_000 });
-    let long = plan::source(&slow);
-    assert!(long.record_ns >= 25_000_000 && long.fill_ns == 0 && long.ns(10) == long.record_ns, "{:?}", long);
-    let short = plan::source(&auto);
-    assert_eq!(short.fill_ns, 25_000_000);
-    assert!(short.ns(500) >= 25_000_000 && short.ns(5) == 5 * short.record_ns, "{:?}", short);
+    assert_eq!(plan::source(&deep, 3_000), pipe::Source { record_ns: ns, read_ns: 3_000_000 });
+    let short = plan::source(&auto, 2_000);
+    assert_eq!(short.ns(), short.record_ns + 2_000_000, "{:?}", short);
 }
 
 // Break it catches: an admission without the board's source plan or the bytes of its records (armed ahead or fresh,
@@ -562,7 +559,7 @@ fn every_admission_brings_the_plan_of_its_record() {
     let p = r.l.config.current.as_ref().map(|(_, p)| *p).expect("configured");
     let sources = r.workers.sources.lock().unwrap().clone();
     let (b, ..) = r.l.batch.fresh.clone().expect("read");
-    let known = (Some(plan::source(&p)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
+    let known = (Some(plan::source(&p, plan::ReadCost::COLD_US)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
     assert!(known.1 > 0);
     let ahead: Vec<_> = sources.iter().map(|&(ahead, s, bytes)| (ahead, (s, bytes))).collect();
     assert_eq!(ahead, [(false, known), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
@@ -604,9 +601,10 @@ fn a_fresh_admission_with_the_la_plans_the_configured_record() {
     assert!(s.la.as_ref().is_some_and(|l| l.analog_shown), "the LA with CH1 shown");
     let nominal = oos_hal::dho::seq::record_geometry(&s).unwrap();
     assert_eq!((p.memsel, p.rate * 2), (nominal.memsel, nominal.rate), "the configured record at half the rate");
-    assert_eq!(plan::source(&p).record_ns, 2 * plan::source(&nominal).record_ns);
+    let cold = plan::ReadCost::COLD_US;
+    assert_eq!(plan::source(&p, cold).record_ns, 2 * plan::source(&nominal, cold).record_ns);
     let (b, ..) = r.l.batch.fresh.clone().expect("read");
-    let known = (false, Some(plan::source(&p)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
+    let known = (false, Some(plan::source(&p, cold)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
     assert_eq!(*r.workers.sources.lock().unwrap(), [known, known], "two fresh admissions of the configured record");
 }
 
@@ -712,39 +710,88 @@ fn a_short_batch_the_workers_take_is_funded_and_keeps_its_count() {
     assert_eq!((ledger.reserved(), ledger.charged(Owner::Samples)), (0, 0), "every admission back");
 }
 
-// Break it catches (ADR 0088 decision 1; draw-pipeline plan, step 3c, the planned fill): the fill wait of a batch
-// whose step needs its source soon kept the fixed 25 ms (`plan::FILL_MS`) after the first record, so a batch with a
-// trigger every 5 ms was read with six records, its source past its deadline; or a batch without a target waited less
-// than the rule. Ten granted, arming ahead off: the rule reads six, a source due 10 ms after the first record reads
-// three, one already due reads the first alone.
+// Break it catches (ADR 0088 decision 1; #998, the locked cadence), through the workers' record of each batch
+// (`Record` on a frozen step clock: its source due a fixed time after the admission) and the simulated unit's own
+// clock: a fill planned before the wait for the first record (a late first record then moved the read past the
+// deadline), a fill that ended when the ring was full instead of at the batch's slot, a fill capped at the rule's 25 ms
+// although the slot is later, a read not planned before the deadline, or a batch without a target that waited other
+// than the rule. Ten granted, arming ahead off, the first batch after the settings left out by the board's own rule.
 #[test]
-fn the_fill_ends_when_the_batch_s_source_is_due() {
-    let read = |left_after_first: Option<u64>| {
-        let mut r = Run::with_period(10, 5_000_000_000_000);
+fn the_fill_ends_at_the_batch_s_slot_on_the_unit_s_clock() {
+    // (records read, sim time from the pass's start to the read-out, planned read before it); the call that takes the
+    // deadline comes some 0.5 ms of simulated register access after the pass's start
+    let read = |grant: u32, trigger_ms: i128, due_ms: Option<u64>| {
+        let mut r = Run::with_period(grant, trigger_ms * 1_000_000_000_000);
         plan::force_prearm(Some(false));
         r.workers.fund.store(true, Relaxed);
         r.workers.ledger.declare(Owner::Samples, 2);
-        // the first batch after the settings, left out by the board's own rule; the second is planned
         r.l.pass();
-        let p = r.l.config.current.clone().expect("configured").1;
-        r.workers.source_left.store(left_after_first.map_or(0, |l| plan::record_ns(&p) + l), Relaxed);
+        // (the stub's 0 is no target: already due is 1 ns)
+        r.workers.source_left.store(due_ms.map_or(0, |d| (d * 1_000_000).max(1)), Relaxed);
+        let stamp = r.l.armed.as_ref().map_or(0, |a| a.1);
+        let planned = r.l.armed.read.planned_us(stamp);
+        r.u.borrow_mut().trace.clear();
+        let t0 = r.u.borrow().now_us();
         r.l.pass();
-        r.l.batch.fresh.as_ref().map(|f| (f.0.frames, f.2)).expect("read")
+        let u = r.u.borrow();
+        let played = u.trace.iter().find_map(|e| match e {
+            Event::Played { us, .. } => Some(*us),
+            _ => None,
+        });
+        let count = r.l.batch.fresh.as_ref().map(|f| f.2).expect("read");
+        (count, played.expect("read out") - t0, planned as i128)
     };
-    assert_eq!(read(None), (10, 6), "the rule: 25 ms after the first record");
-    assert_eq!(read(Some(10_000_000)), (10, 3), "due 10 ms after the first record");
-    assert_eq!(read(Some(0)), (10, 1), "due with the first record");
+    // no target: the rule, 25 ms after the first record (a trigger every 5 ms: the first and five more)
+    assert_eq!(read(10, 5, None).0, 6, "the rule");
+    // due 40 ms after the call: the read-out starts the planned read before it, beyond the rule's 25 ms. The first
+    // record comes 4.3 ms after the call: a fill counted from it to the deadline read 4.3 ms late
+    let (n, at, planned) = read(10, 5, Some(40));
+    assert_eq!(planned, plan::ReadCost::COLD_US as i128, "nothing measured yet");
+    assert!((40_000 - planned..40_000 - planned + 1_000).contains(&at), "read out at {} us", at);
+    assert!((7..=8).contains(&n), "the records of 38 ms at one every 5 ms: {}", n);
+    // a full ring holds to the slot: five granted, a trigger every millisecond, due 20 ms after the call
+    let (n, at, planned) = read(5, 1, Some(20));
+    assert!((20_000 - planned..20_000 - planned + 1_000).contains(&at), "held to the slot, read out at {} us", at);
+    assert_eq!(n, 5, "the ring's five");
+    // already due: the shortest fill after the first record
+    let (n, at, _) = read(10, 1, Some(0));
+    let min = plan::FILL_MIN_US as i128;
+    assert!((min..min + 1_300).contains(&at), "read out at {} us", at);
+    assert!((4..=6).contains(&n), "four milliseconds of records: {}", n);
 }
 
+// Break it catches (#998): the first record's wait taken out of the fill twice or not at all, a fill below the least
+// or above the most, a slot planned for a record as long as the rule's wait, or a held fill without a target.
 #[test]
-fn the_planned_fill_is_never_longer_than_the_rule() {
+fn the_planned_fill_is_what_is_left_to_the_slot() {
+    use oos_hal::dho::seq::Fill;
     let p = |tdiv_s: f64| oos_hal::dho::hz::prep(3, (tdiv_s * 1e15) as i128, 100_000, 0);
     let fast = p(1e-6);
-    let rec = plan::record_ns(&fast);
-    assert_eq!(plan::planned_fill_ms(&fast, None), plan::FILL_MS, "no target: the rule");
-    assert_eq!(plan::planned_fill_ms(&fast, Some(rec + 1_000_000_000)), plan::FILL_MS, "far due: the rule");
-    assert_eq!(plan::planned_fill_ms(&fast, Some(rec + 7_500_000)), 7, "what is left after the first record");
-    assert_eq!(plan::planned_fill_ms(&fast, Some(rec / 2)), 0, "due before the first record is complete");
-    // a record as long as the fill has none, whatever is left
-    assert_eq!(plan::planned_fill_ms(&p(5e-3), Some(1_000_000_000)), 0);
+    let rule = plan::FILL_MS * 1000;
+    assert_eq!(plan::planned_fill(&fast, None, 7, 2_000), Fill { wait_us: rule, hold: false }, "no target: the rule");
+    // due at 31 ms, the first record at 3 ms, a read of 2 ms: 26 ms, held
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 3_000, 2_000), Fill { wait_us: 26_000, hold: true });
+    // the same slot with the first record 9 ms late: the fill is shorter by that, the read stays at the slot
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 12_000, 2_000), Fill { wait_us: 17_000, hold: true });
+    let least = Fill { wait_us: plan::FILL_MIN_US, hold: true };
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 40_000, 2_000), least, "past due: the least");
+    let most = Fill { wait_us: plan::SLOT_MAX_US, hold: true };
+    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, 2_000), most, "far due: the most");
+    // a record as long as the rule's wait has no slot and no fill
+    assert_eq!(plan::planned_fill(&p(5e-3), Some(31_000), 0, 0), Fill { wait_us: 0, hold: false });
+}
+
+// Break it catches (#998): a read cost that keeps another settings' reads, plans the mean alone (half the reads late)
+// or does not follow a dearer read.
+#[test]
+fn the_read_cost_follows_the_reads_of_its_settings() {
+    let mut c = plan::ReadCost::default();
+    assert_eq!(c.planned_us(1), plan::ReadCost::COLD_US, "cold");
+    c.took(1, 6_000);
+    assert_eq!(c.planned_us(1), 6_000);
+    c.took(1, 10_000);
+    assert_eq!(c.planned_us(1), 7_000 + 2 * 1_000, "the mean and twice the deviation");
+    assert_eq!(c.planned_us(2), plan::ReadCost::COLD_US, "other settings: cold");
+    c.took(2, 1_000);
+    assert_eq!(c.planned_us(2), 1_000, "measured anew");
 }

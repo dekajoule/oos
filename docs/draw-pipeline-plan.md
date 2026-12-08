@@ -872,7 +872,7 @@ without a target (no admission, no published step clock, as in the live run). Th
 acquisition is called, before the wait for the first record, while the fill wait starts only after the first record:
 a first record that comes late moves the read past the source deadline by that delay (still never more than 25 ms
 after the first record), and a first record already complete when armed ahead loses up to one record period of fill.
-Starting the deadline at the first record is a follow-up (#998). The read and a slower trigger are not planned yet,
+Starting the deadline at the first record: step 3d (#998). The read and a slower trigger are not planned yet,
 as in the source plan; the source then counts late, named. The live run has cases with the real
 pipe (`board::dho::hw::liverun::workers`): the loop feeds the pipe itself, which the test holds without a worker thread
 so that the loop draws every frame while it waits, on one thread and the same at every run; a step before each batch
@@ -880,13 +880,51 @@ merges what the barrier published. Each case checks that every frame fed is merg
 each frame drawn alone (`draw_frame`, the reference adapter), and writes its steps and the sums of its picture to its
 file, so `tools/compare-base.sh` compares the pictures the real workers publish against the base's (dense lines at
 two channels, Dots, a sparse view). Changed: the fill of a batch with a target ends sooner where its step needs it.
-Proof: host tests `ui/src/board/dho/hw/grant_tests.rs` (`the_fill_ends_when_the_batch_s_source_is_due`, on a fixed
-clock: ten granted, a trigger every 5 ms, six read by the rule, three with the source due 10 ms after the first record,
-one when due at once;
-`the_planned_fill_is_never_longer_than_the_rule`) and
+Proof: host tests in `ui/src/board/dho/hw/grant_tests.rs` (replaced in step 3d) and
 `ui/src/board/dho/hw/liverun/workers.rs::the_real_workers_publish_the_loop_s_batches_whole`. Not verified on hardware.
 
 Left for 3c: Single and stopped records through the same publication.
+
+### Step 3d: the locked cadence
+
+On main after 3c the records of a picture changed from step to step (unit, CH1 100 kHz, 5 µs/div, Auto, 70k, minimum
+persistence: on a DHO804 39.3 batch reads a second against 32.2 steps and a trace-pixel SD of 19.4 % with Dots On; on
+a DHO924S with the counters of #1016 records a picture with a relative SD of 24.6 %, the least half the median; issue
+#998). A batch's records are what the ring caught between its arm and
+the end of its fill; the fill was 25 ms or less, planned when the acquisition was called, ended by the source's
+deadline only when that was sooner, and never held, so a batch some 26 ms long ran free against the 31 ms step and the
+3c merge showed 0, 1 or 2 batches of uneven size. Changed: timing.
+
+- **One step a batch.** The admission aims each batch at no step before the one after the batch before
+  (`Ledger::step_for`), and works its source's deadline back from the step's start by the drawing's lead smoothed by
+  an eighth a batch, so the place of the read in the step does not follow the backlog's scatter. ADR 0088 decision 3
+  still allows several batches a step; the admission no longer produces them while it aims.
+- **The source plan without the fill.** `pipe::Source` is one record and the measured read (`plan::ReadCost`); the
+  25 ms fill is no longer planned in, as the fill ends at the deadline: with it every batch was aimed a step late.
+- **The fill to the slot, planned at the first record.** The board takes the deadline once on its own clock when it
+  calls the acquisition, and plans the fill when the first record is there (`seq::acquire_batch_planned`,
+  `plan::planned_fill`): the time left less the measured read, 4 to 50 ms, held when the ring is full sooner. Without
+  a target, and for records of 25 ms or more, the rule as before.
+- **The acquisition thread draws only while it waits for the funding,** and hands that on before the read; it no
+  longer draws while the ring fills, so its read keeps its slot and the batch before is published without waiting for
+  the next read (the reference's thread never draws).
+
+Proof: host tests `hal/tests/idle_during_ring_fill.rs`
+(`a_planned_fill_is_asked_at_the_first_record_and_a_held_one_reads_at_its_time`), `ui/src/board/dho/hw/grant_tests.rs`
+(`the_fill_ends_at_the_batch_s_slot_on_the_unit_s_clock`: the workers' `Record` on a frozen step clock, the simulated
+unit's own clock, a late first record, a full ring held, a deadline past; `the_planned_fill_is_what_is_left_to_the_slot`,
+`the_read_cost_follows_the_reads_of_its_settings`), `ui/src/drawpipe/grant_tests.rs`
+(`each_step_is_meant_for_one_batch_and_the_lead_is_smoothed`, `the_source_time_is_the_first_record_and_the_read`), and
+the cadence model `ui/src/board/dho/hw/cadence_tests.rs` (the unit's view with the board's fill plan and the
+ledger's aim on one virtual clock, twelve trigger phases: one read a step, 28.7 records a picture, relative SD 1.6 %,
+least 97 % of the median, none late, doubled or kept; the fill before: 1.6 reads a step, every other picture of two
+batches, SD 10 %). Expected on the unit (assumed, not measured): reads a second equal to steps a second, records a
+picture with a relative SD of a few percent (the trigger's quantization: one record in 28) and no picture below 90 % of
+the median, late below 1 % in Dots On and Auto. Not verified on hardware.
+
+Left for 3d: a reservation cancelled after its aim keeps its step (the next batch is meant for the step after it: one
+picture kept after a change of settings); one batch in flight at the feed (the reference's bound) if the unit still
+shows late merges; `STEP_SHARE` revisited with unit data.
 
 ### Step 4: shared column pass over codes
 

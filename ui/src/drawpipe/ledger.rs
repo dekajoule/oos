@@ -84,6 +84,9 @@ pub struct Ledger {
     output_waits: AtomicU64,
     merge_waits: [AtomicU64; 3],
     showing: Mutex<Vec<Arc<Record>>>,
+    /// the last target step aimed at, and the lead of the source before a target's start, smoothed (`step_for`)
+    aimed: AtomicU64,
+    lead: AtomicU64,
 }
 
 impl Ledger {
@@ -176,6 +179,25 @@ impl Ledger {
     /// The records of the reservations not fed or given back yet: admitted, not with the readers.
     pub fn reserved(&self) -> u64 {
         self.reserved.load(Ordering::Relaxed)
+    }
+
+    /// The screen step a batch admitted now is meant for, and how long before that step's start its source is due
+    /// (#998, the locked cadence): its own `target` (`ledger::target`), but at least the step after the last one aimed
+    /// at, so that each step is meant for one batch and the board's fill (planned to end at the source's deadline)
+    /// reads once a step, at the same place in it; and the lead of the drawing before the step, `draw_ns`, smoothed by
+    /// an eighth a batch, so that the place of the read in its step, and with it the records the ring holds by then,
+    /// does not follow the scatter of the backlog. The first aim takes `draw_ns` as it is. A batch cancelled after its
+    /// aim keeps its step: the next one is meant for the step after it. One caller: the admission, on the acquisition
+    /// thread.
+    pub fn step_for(&self, target: u64, draw_ns: u64) -> (u64, u64) {
+        let step = target.max(self.aimed.load(Ordering::Relaxed) + 1);
+        self.aimed.store(step, Ordering::Relaxed);
+        let lead = match self.lead.load(Ordering::Relaxed) {
+            0 => draw_ns,
+            l => l - l / 8 + draw_ns / 8,
+        };
+        self.lead.store(lead.max(1), Ordering::Relaxed);
+        (step, lead)
     }
 
     /// The number of the next batch's record (from 1).

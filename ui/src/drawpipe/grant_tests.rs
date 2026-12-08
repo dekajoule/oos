@@ -42,7 +42,7 @@ fn pipe() -> (Pipe, &'static Counters) {
 
 /// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, a source of no time.
 fn ask(cap: u32, pool: usize, ahead: bool) -> crate::board::pipe::Ask {
-    let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
+    let source = Some(crate::board::pipe::Source { record_ns: 0, read_ns: 0 });
     crate::board::pipe::Ask { cap, floor: 5, pool, ahead, in_place: false, source, bytes: 0 }
 }
 
@@ -369,23 +369,31 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     let (pipe, c, steps) = timed_pipe();
     let ledger = pipe.pool.ledger().clone();
     let admit = |cap, record_ns, ahead| {
-        let source = Some(crate::board::pipe::Source { record_ns, fill_ns: 0 });
+        let source = Some(crate::board::pipe::Source { record_ns, read_ns: 0 });
         let ask = crate::board::pipe::Ask { source, ..ask(cap, 3, ahead) };
         Pipe::admit(&pipe, ask).expect("admitted").1
     };
     // 50 records at 10 us: 0.5 ms before the merge, the next start 1 ms away
     let mut a = admit(50, 0, false);
     assert_eq!((a.steps(), ledger.reserved()), ((10, Some(11)), 50));
-    // a record of 1.5 ms on top: past the start of step 11 (that admission dropped at once: one cancellation)
-    assert_eq!(admit(50, 1_500_000, false).steps(), (10, Some(12)));
-    // the records reserved before (a's 50) and the backlog fed (16) come first: 50 + 16 + 50 records, 1.16 ms
+    // a record of 1.5 ms on top: past the start of step 11 (on a pipe of its own: here the step after a's comes
+    // first, `Ledger::step_for`)
+    let (other, ..) = timed_pipe();
+    let source = Some(crate::board::pipe::Source { record_ns: 1_500_000, read_ns: 0 });
+    let long = Pipe::admit(&other, crate::board::pipe::Ask { source, ..ask(50, 3, false) }).expect("admitted").1;
+    assert_eq!(long.steps(), (10, Some(12)));
+    // the records reserved before (a's 50) and the backlog fed (16) come first: 50 + 16 + 50 records, at 300 us a
+    // record 34.8 ms, past the start of step 12 too
     let fed = feed(&pipe, c, 16, None).expect("room");
+    let gen = lock(&pipe.view).gen;
+    *lock(&pipe.cost) = Cost::default();
+    lock(&pipe.cost).note((gen, None, 0), 1, 300_000);
     let b = admit(50, 0, true);
-    assert_eq!((b.steps(), ledger.reserved()), ((10, Some(12)), 100));
+    assert_eq!((b.steps(), ledger.reserved()), ((10, Some(13)), 100));
     // later steps, a late read: the targets stay
     steps.set_now(140 * MS);
     steps.publish(Snapshot { step: 12, next_ns: 168 * MS, period_ns: 33_333_333 });
-    assert_eq!((a.steps(), b.steps()), ((10, Some(11)), (10, Some(12))));
+    assert_eq!((a.steps(), b.steps()), ((10, Some(11)), (10, Some(13))));
     drop(fed);
     // a read (late), fed with its reservation and drawn; merged in step 13: two steps late, the read named
     crate::board::pipe::Reserved::read(&mut a);
@@ -404,7 +412,7 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     assert_eq!(ledger.late_by(), [1, 0, 0, 0, 0]);
     // b cut before its read: cancelled, its records no longer reserved
     drop(b);
-    assert_eq!((ledger.reserved(), ledger.admissions().1), (0, 2));
+    assert_eq!((ledger.reserved(), ledger.admissions().1), (0, 1));
     // a merge in its step, or without a target, is not late
     ledger.presented(Some(&Record::new((99, 12, 0), Some(13), [0; 5], steps)), 13);
     ledger.presented(None, 13);
@@ -495,7 +503,7 @@ fn admit_and_feed(pipe: &Pipe, c: &Counters, cap: u32) -> (Arc<Record>, Arc<Batc
 
 /// `admit_and_feed` with a planned source time of `record_ns` for the batch's first record.
 fn admit_and_feed_after(pipe: &Pipe, c: &Counters, cap: u32, record_ns: u64) -> (Arc<Record>, Arc<Batch>) {
-    let source = Some(crate::board::pipe::Source { record_ns, fill_ns: 0 });
+    let source = Some(crate::board::pipe::Source { record_ns, read_ns: 0 });
     let (_, r) = Pipe::admit(pipe, crate::board::pipe::Ask { source, ..ask(cap, 3, false) }).expect("admitted");
     let rec = r.record().cloned().expect("a record");
     let mut board = crate::board::pipe::Reservation::new(Box::new(r));
@@ -881,7 +889,7 @@ fn a_record_keeps_a_zero_identity() {
 fn late_batch_keeps_target() {
     let (pipe, c, steps) = timed_pipe();
     let ledger = pipe.pool.ledger().clone();
-    let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
+    let source = Some(crate::board::pipe::Source { record_ns: 0, read_ns: 0 });
     let ask = crate::board::pipe::Ask { source, ..ask(50, 3, false) };
     let (_, r) = Pipe::admit(&pipe, ask).expect("admitted");
     let rec = r.record().cloned().expect("a record");
@@ -942,14 +950,14 @@ fn a_write_of_the_step_clock_in_the_way_keeps_the_grant_without_a_target() {
     steps.stall(true);
     assert_eq!(admit(), Some((2916, (0, None))), "the same grant, from the period published last; no target");
     steps.stall(false);
-    assert_eq!(admit(), free);
+    assert_eq!(admit(), Some((2916, (10, Some(13)))), "the same grant; the step after the last aimed at (#998)");
 }
 
-// Break it catches (review of #921): the board's source time taken for the records it planned, not the ones granted:
-// 500 records of 50 us planned (25 ms, the fill) put a grant of five (0.25 ms) two steps on instead of one; and
-// the ceiling and the target from two reads of the period.
+// Break it catches (review of #921; #998): the board's source time with a fill planned in (the fill ends at the
+// source's deadline now: a planned 25 ms aimed every batch a step past its slot), or without the read; and the
+// ceiling and the target from two reads of the period.
 #[test]
-fn the_source_time_is_for_the_records_granted() {
+fn the_source_time_is_the_first_record_and_the_read() {
     let (pipe, c, steps) = timed_pipe();
     let gen = lock(&pipe.view).gen;
     let cost = |ns| {
@@ -957,18 +965,36 @@ fn the_source_time_is_for_the_records_granted() {
         lock(&pipe.cost).note((gen, None, 0), 1, ns);
     };
     cost(1);
-    let source = crate::board::pipe::Source { record_ns: 50_000, fill_ns: 25 * MS };
-    assert_eq!((source.ns(500), source.ns(5), source.ns(1)), (25_000_000, 250_000, 50_000));
+    let source = crate::board::pipe::Source { record_ns: 50_000, read_ns: 600_000 };
+    assert_eq!(source.ns(), 650_000);
     // 495 records still to draw: a fresh batch is granted the legal minimum, five
     let held = feed(&pipe, c, 495, None).expect("room");
     let ask = crate::board::pipe::Ask { source: Some(source), ..ask(500, 3, false) };
     let (n, r) = Pipe::admit(&pipe, ask).expect("admitted");
-    assert_eq!((n, r.steps()), (5, (10, Some(11))), "0.25 ms of source and 500 ns of drawing: S+1");
+    assert_eq!((n, r.steps()), (5, (10, Some(11))), "0.65 ms of source and 500 ns of drawing: S+1");
+    // a read of 1 ms more does not make the next start, 1 ms away: S+2 (also the step after the last aimed at)
+    drop(r);
+    let later = crate::board::pipe::Source { read_ns: 1_000_000, ..source };
+    let ask2 = crate::board::pipe::Ask { source: Some(later), ..ask };
+    assert_eq!(Pipe::admit(&pipe, ask2).map(|(_, r)| r.steps()), Some((10, Some(12))));
     // the period of the snapshot, not another read: seven eighths of a step of 4 us at 10 ns a record grant 350
-    drop((r, held));
+    drop(held);
     cost(10);
     steps.publish(Snapshot { step: 10, next_ns: 101 * MS, period_ns: 4000 });
     assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(350));
+}
+
+// Break it catches (#998, the locked cadence): two batches admitted in one step aimed at the same step (the 3c merge
+// then shows both in one picture and none in the next), a step skipped where the next one is free, or a source lead
+// that follows the scatter of each batch's drawing instead of its smoothed level.
+#[test]
+fn each_step_is_meant_for_one_batch_and_the_lead_is_smoothed() {
+    let ledger = Ledger::new();
+    assert_eq!(ledger.step_for(11, 8_000), (11, 8_000), "the first: as asked");
+    assert_eq!(ledger.step_for(11, 16_000), (12, 9_000), "the same step asked again: the next; an eighth closer");
+    assert_eq!(ledger.step_for(11, 9_000).0, 13);
+    assert_eq!(ledger.step_for(20, 9_000).0, 20, "a later step as asked: none skipped beyond it");
+    assert_eq!(ledger.step_for(21, 9_000).0, 21);
 }
 
 /// `pipe()` showing the software Average.

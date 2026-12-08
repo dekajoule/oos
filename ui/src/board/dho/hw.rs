@@ -10,6 +10,8 @@ mod afg;
 #[cfg(any(target_os = "linux", test))]
 mod batch;
 #[cfg(test)]
+mod cadence_tests;
+#[cfg(test)]
 mod cal_tests;
 #[cfg(any(target_os = "linux", test))]
 mod config;
@@ -801,8 +803,8 @@ impl<P: port::Port> Loop<P> {
         let admitting = plan::admitting(&b, self.config.avg.is_some());
         let kept =
             self.armed.as_ref().filter(|(a, st)| *st == stamp && Settings { frames: a.frames, ..b.clone() } == *a);
-        // one batch: arm, let the ring fill for up to 25 ms after the first frame (none when a record is that long;
-        // sooner where its step needs it, measured from this call: `plan::planned_fill_ms`), one play, one read
+        // one batch: arm, let the ring fill after the first frame until the batch's slot in the step it is meant for
+        // (`plan::planned_fill`; without one up to 25 ms, none when a record is that long), one play, one read
         // armed ahead with these settings and since the last SINGLE press: only the wait is left
         let ahead = kept.map(|(a, _)| a.frames);
         if let Some(frames) = ahead {
@@ -824,22 +826,21 @@ impl<P: port::Port> Loop<P> {
         // the read waits until the workers fund it: a fresh arm before it is armed, one armed ahead before its read
         if let Some(x) = admitting {
             let (clock, helper) = (&mut self.clock, &mut self.batch.helper);
-            if !plan::fund(clock, helper, &mut self.armed, (x, &mut b, p, ahead), &workers_changed) {
+            if !plan::fund(clock, helper, &mut self.armed, (x, &mut b, p, ahead, stamp), &workers_changed) {
                 self.batch.fresh = last_read;
                 return;
             }
         }
         self.armed.track(b.clone(), stamp);
-        // while the FPGA's ring fills this thread draws frames of the last batch (drawpipe.rs), one per look at
-        // the frame count, so the read waits at most one frame longer
-        let idle = || pipe.is_some_and(|x| x.help(&mut self.batch.helper));
+        // the fill against the batch's slot; no drawing while the ring fills, so the read keeps the slot (#998)
+        let slot = plan::Slot::new(&self.armed, stamp, self.clock.now_us());
         if self.dma.stall_due() {
             self.batch.dma.stall_next_read();
         }
         let t_batch = self.clock.now_us();
         // the stage clocks of the batch (ADR 0088 decision 7): its read, then its intake, one mark each per batch read
         let mut mark = crate::stages::Mark::now();
-        let got = seq::acquire_batch_on(
+        let got = seq::acquire_batch_planned(
             &mut self.state,
             &b,
             p,
@@ -848,13 +849,14 @@ impl<P: port::Port> Loop<P> {
             &mut self.batch.dma,
             &mut self.clock,
             ahead,
-            plan::planned_fill_ms(p, self.armed.source_left_ns()),
+            |now| slot.fill(p, now),
             |_| {},
             changed,
-            idle,
+            || false,
         );
         if got.is_ok() {
             mark.lap_in(crate::stages::Stage::Read, self.batch.clocks);
+            slot.read_done(&mut self.armed.read, stamp, self.clock.now_us());
         }
         let batch_ms = since(self.clock.now_us(), t_batch).as_secs_f32() * 1e3;
         if let Some(x) = pipe {

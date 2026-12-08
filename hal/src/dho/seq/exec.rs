@@ -86,6 +86,36 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     clock: &mut C,
     armed: bool,
     wait_ms: u64,
+    log: impl FnMut(String),
+    stop: impl Fn() -> bool,
+    idle: impl FnMut() -> bool,
+) -> Result<u32, Error> {
+    let fill = |_| Fill { wait_us: wait_ms * 1000, hold: false };
+    acquire_batch_planned(st, s, p, bar, c2h, dma, clock, armed, fill, log, stop, idle)
+}
+
+/// The wait for further frames after the first one of a batch (`acquire_batch_planned`): `wait_us` from the first,
+/// and with `hold` the whole of it, also once the ring holds every frame armed, so that the read starts at a planned
+/// time (a slot) and not when the ring is full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fill {
+    pub wait_us: u64,
+    pub hold: bool,
+}
+
+/// `acquire_batch_on` whose fill is planned when the first frame is there: `fill` is called once, with `clock`'s time
+/// then (us), after the wait for the first trigger and before the wait for more frames. A caller whose read is due at
+/// a time of its own plans the fill from that time, whatever the first trigger took.
+pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
+    st: &mut State,
+    s: &Settings,
+    p: &hz::Params,
+    bar: &mut B,
+    c2h: &mut R,
+    dma: &mut crate::dho::bus::DmaBuf,
+    clock: &mut C,
+    armed: bool,
+    fill: impl FnOnce(u64) -> Fill,
     mut log: impl FnMut(String),
     stop: impl Fn() -> bool,
     mut idle: impl FnMut() -> bool,
@@ -104,8 +134,9 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
         }
     }
     let t = clock.now_us();
+    let Fill { wait_us, hold } = fill(t);
     let mut count = bar.rd(0x4010).wrapping_add(1).min(nf);
-    while count < nf && clock.now_us() - t < wait_ms * 1000 {
+    while (count < nf || hold) && clock.now_us() - t < wait_us {
         if !idle() {
             clock.sleep_us(200);
         }
