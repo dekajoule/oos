@@ -33,4 +33,6 @@ jobs:
       - name: waited, owner, unit, review of every open pull request (tools/pr-gate.sh --all)
         env:
           GH_TOKEN: ${{ github.token }}
+          # the co-maintainers (ADR 0112): their own pull requests and their approvals pass `owner`; empty: none
+          OOS_CO_MAINTAINERS: ${{ vars.OOS_CO_MAINTAINERS }}
         run: tools/pr-gate.sh --all

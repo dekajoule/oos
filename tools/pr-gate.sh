@@ -12,7 +12,11 @@
 #            label `no-wait` (a fix for a red main, a security fix) takes the wait away too.
 #   owner    pending for every pull request with the label `hold`, which the maintainer sets to stop one. Else: it
 #            is the maintainer's own or the development agent's, or Dependabot's and changes nothing but the
-#            commits of actions, or the maintainer has approved its newest commit.
+#            commits of actions, or the maintainer or a co-maintainer has approved its newest commit. A co-maintainer
+#            (a login in OOS_CO_MAINTAINERS, ADR 0112) passes it for their own pull requests from a branch of this
+#            repository too. A request for changes of that commit by the maintainer or a co-maintainer, as their last
+#            review of it that decides something, keeps it pending for every pull request but the maintainer's own,
+#            the agent's and Dependabot's.
 #   unit     it touches nothing that is only proven on a scope, or it carries the label `unit-tested` (after a run on a
 #            unit), or the programs for the scope built from it are byte-identical to its base's: CI's job `scope`
 #            passed and kept no artifact `scope-binaries-differ`; not when it touches the image (ADR 0041); or it is
@@ -41,11 +45,14 @@
 #
 # Reads the pull request through GitHub's API and never its code. Needs gh (GH_TOKEN) and jq. OOS_REPO,
 # OOS_MAINTAINER and OOS_AGENT name another repository, maintainer and agent (defaults: $GITHUB_REPOSITORY, its owner
-# and the App dekajoule-oos-agent of tools/as-agent.sh).
+# and the App dekajoule-oos-agent of tools/as-agent.sh). OOS_CO_MAINTAINERS lists the co-maintainers' logins,
+# separated by commas or spaces (the repository variable of the same name; default none); logins are compared as
+# GitHub does, without regard to case.
 set -eu
 repo=${OOS_REPO:-${GITHUB_REPOSITORY:-dekajoule/oos}}
 maintainer=${OOS_MAINTAINER:-${repo%%/*}}
 agent_login=${OOS_AGENT:-dekajoule-oos-agent[bot]}
+co_maintainers=$(printf '%s' "${OOS_CO_MAINTAINERS:-}" | tr ',\t\n' '   ' | tr '[:upper:]' '[:lower:]')
 # paths whose effect is only seen on a unit: register sequences and the board, updates, how the scope starts
 # (and the compiler: rust-toolchain.toml builds every program for the scope, ADR 0045)
 hardware='^(hal/src/dho/|hal/src/update/|ui/src/board/|ui/system/src/|fpgad/|boot/|kernel/|rootfs/|rust-toolchain\.toml$)'
@@ -199,24 +206,47 @@ one() {
 		status "$sha" waited pending "open for $age h of $hours h"
 	fi
 
-	# owner: the maintainer's last review of this commit that decides something. A reply to a thread is a review in
-	# the state COMMENTED too, and one written after the approval must not hide it (#333); a dismissed approval counts
-	approved=$(api --paginate "repos/$repo/pulls/$n/reviews" |
-		jq -s --arg m "$maintainer" --arg s "$sha" \
-			'add | [.[] | select(.user.login == $m and .commit_id == $s and .state != "COMMENTED" and .state != "PENDING")]
-			| last | .state == "APPROVED"')
+	# owner: the last review of this commit that decides something, of the maintainer and of each co-maintainer. A reply
+	# to a thread is a review in the state COMMENTED too, and one written after the approval must not hide it (#333); a
+	# dismissed approval counts. One of them asking for changes blocks; else the maintainer's approval, then a
+	# co-maintainer's
+	verdict=$(api --paginate "repos/$repo/pulls/$n/reviews" |
+		jq -rs --arg m "$maintainer" --arg co "$co_maintainers" --arg s "$sha" \
+			'($m | ascii_downcase) as $m | ($co | split(" ") | map(select(. != ""))) as $co
+			| reduce (add // [] | .[] | select(.commit_id == $s and .state != "COMMENTED" and .state != "PENDING"))
+				as $r ({}; .[$r.user.login | ascii_downcase] = $r.state)
+			| with_entries(select(.key == $m or (.key as $k | any($co[]; . == $k))))
+			| if any(.[]; . == "CHANGES_REQUESTED") then "blocked"
+			elif .[$m] == "APPROVED" then "maintainer"
+			elif any(.[]; . == "APPROVED") then "co-maintainer"
+			else "none" end')
 	held=false
 	case " $labels " in *" hold "*) held=true ;; esac
+	# a co-maintainer's own, from a branch of this repository
+	co_own=false
+	if [ "$here" = true ]; then
+		case " $co_maintainers " in
+		*" $(printf '%s' "$author" | tr '[:upper:]' '[:lower:]') "*) co_own=true ;;
+		esac
+	fi
 	if [ $held = true ]; then
 		status "$sha" owner pending "held by the maintainer (label hold)"
 	elif [ -n "$own" ]; then
 		status "$sha" owner success "$own"
-	elif [ "$approved" = true ]; then
+	elif [ $co_own = true ] && [ "$verdict" != blocked ]; then
+		status "$sha" owner success "pull request of a co-maintainer (OOS_CO_MAINTAINERS)"
+	elif [ "$verdict" = maintainer ]; then
 		status "$sha" owner success "approved by the maintainer"
+	elif [ "$verdict" = co-maintainer ]; then
+		status "$sha" owner success "approved by a co-maintainer (OOS_CO_MAINTAINERS)"
 	elif [ $bump = true ]; then
 		status "$sha" owner success "Dependabot: only the commits of actions"
 	elif [ "$here" = true ] && [ "$author" = 'dependabot[bot]' ]; then
 		status "$sha" owner pending "Dependabot changed more than the commits of actions: needs the maintainer's approval"
+	elif [ "$verdict" = blocked ]; then
+		status "$sha" owner pending "changes requested on this commit by the maintainer or a co-maintainer"
+	elif [ -n "$co_maintainers" ]; then
+		status "$sha" owner pending "needs an approving review of this commit by the maintainer or a co-maintainer"
 	else
 		status "$sha" owner pending "needs the maintainer's approving review of this commit"
 	fi
