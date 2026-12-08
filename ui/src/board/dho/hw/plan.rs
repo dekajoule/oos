@@ -388,11 +388,18 @@ pub(super) const FRAME0_KEEP: crate::sysconf::Flag = crate::sysconf::Flag { key:
 pub(super) const FRAME0_CHECK_MAX_FRAMES: usize = 4;
 
 /// Whether frame 0 of a batch of `avail` frames is worth the edge check (one more decode): the rule of #5 is on
-/// (`drop`), the batch holds several frames and at most `FRAME0_CHECK_MAX_FRAMES`, and the record is short enough for
-/// the decode (`FRAME1_CHECK_MAX` points).
+/// (`drop`), the batch holds several frames and at most `FRAME0_CHECK_MAX_FRAMES`, and the frame read is short enough
+/// for the decode (`points` per channel at most `FRAME1_CHECK_MAX`, `read_points`).
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn frame0_check_wanted(avail: usize, drop: bool, memsel: u32) -> bool {
-    drop && (2..=FRAME0_CHECK_MAX_FRAMES).contains(&avail) && memsel <= FRAME1_CHECK_MAX
+pub(super) fn frame0_check_wanted(avail: usize, drop: bool, points: u32) -> bool {
+    drop && (2..=FRAME0_CHECK_MAX_FRAMES).contains(&avail) && points <= FRAME1_CHECK_MAX
+}
+
+/// The points per channel a frame of batch `b` holds as read, the decode's cost: the record's, divided by the factor
+/// of the FPGA compression (a 1 M record of the live compression at 1 ms/div, k 156, is 6.4 k points).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn read_points(b: &Settings, p: &hz::Params) -> u32 {
+    p.memsel / seq::compress_k(b, p)
 }
 
 /// Whether frame 0 of a batch of `avail` frames is left out: never with the rule of #5 off (`drop` false) or in a
@@ -465,13 +472,19 @@ pub(super) fn frame1_off_trigger(f: &Frame, s: &Settings) -> bool {
 
 #[cfg(any(target_os = "linux", test))]
 /// The check of `frame1_off_trigger`: whether `f` has a crossing of the level in the trigger's direction within
-/// `FRAME1_SPAN` samples of `pre`, for an edge trigger on a channel with DC or HF reject coupling.
+/// `FRAME1_SPAN` samples of `pre`, for an edge trigger on a channel with DC or HF reject coupling. A frame of min/max
+/// pairs (`Frame::envelope`, the live compression) is checked on its points: a crossing in the trigger's direction
+/// between two samples always shows as one between two points (the point before stays on the old side, the pair that
+/// holds the edge reaches over the level), so a record at the trigger point is never left out; a pair that holds an
+/// edge of the other direction can show one too, so the check passes a little more than on raw samples. The window is
+/// `FRAME1_SPAN` samples wide for pairs too (`FRAME1_SPAN / k + 2` points, k samples a point). Left
+/// unchecked, frame 0 of every batch of two at 1 ms/div was left out (unit 2026-12-08, 1 ch 100 kpts k 15: 23 of 45
+/// records a second against 46 of 46 raw).
 pub(super) fn edge_check(f: &Frame, s: &Settings) -> Edge {
     use oos_hal::dho::tpu::{Coupling, Slope};
     if !matches!(s.trigger, oos_hal::dho::seq::Trig::Edge)
         || !(1..=4).contains(&s.trig_src)
         || !matches!(s.trig_couple, Coupling::Dc | Coupling::HfReject)
-        || f.envelope
     {
         return Edge::Unchecked;
     }
@@ -483,10 +496,15 @@ pub(super) fn edge_check(f: &Frame, s: &Settings) -> Edge {
     // a fifth of a division: an edge the trigger took crosses it, noise on a flat level near the level does not
     let hyst = (0.2 * s.ch[tc].scale) as f32;
     let level = s.level as f32;
+    // pairs count in points, k samples each (`dt` is k sample periods of the acquisition): the window stays 32 samples
+    // wide, as on raw samples. For pairs `SLOW_EDGE_SPAN` is in points too, so it covers the whole record and
+    // `slow_slope` never applies to them; the slow cases still come out `At` through the in-band crossing.
+    let k = if f.envelope { (f.dt * f.acq.0).round().max(1.0) as usize } else { 1 };
+    let span1 = if f.envelope { FRAME1_SPAN.div_ceil(k) + 2 } else { FRAME1_SPAN };
     let near = |span| {
         oos_dsp::edges::edge_near(v, f.pre, level, hyst, s.slope != Slope::Falling, s.slope == Slope::Either, span)
     };
-    if near(FRAME1_SPAN).is_some() {
+    if near(span1).is_some() {
         return Edge::At;
     }
     // a slow edge: the comparator does not fire exactly at the level, and a slow slope takes many samples between the

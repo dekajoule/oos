@@ -49,6 +49,8 @@ pub(crate) struct FastPath {
     /// of the drawing: adding the collected frames to the maps (ms), frames a call (smoothed)
     pub t_fold: f32,
     pub n: f32,
+    /// the merge's wait for a batch due in the step (ms, smoothed; `Pipe::await_due`), a part of `FrameTimes::step`
+    pub wait: f32,
     /// the collected differences per channel (`fastdraw::diff_span`), zero between screens
     acc: [Vec<u16>; NCH],
 }
@@ -63,6 +65,7 @@ impl Default for FastPath {
             t_ab: (0.0, 0.0),
             t_fold: 0.0,
             n: 0.0,
+            wait: 0.0,
             acc: Default::default(),
         }
     }
@@ -245,7 +248,7 @@ type Poll = fn(&mut Ui);
 /// What the frame loop takes on each frame from the services and the hardware probes, after the clock has moved, in
 /// this order (the order of the calls the list replaced). A new `*_poll` goes here, or into `POLLED_ELSEWHERE` with
 /// the place it is called from; `every_poll_is_in_polls` names one that is in neither.
-const POLLS: [(&str, Poll); 15] = [
+const POLLS: [(&str, Poll); 16] = [
     ("update_poll", Ui::update_poll),
     ("close_poll", Ui::close_poll),
     ("wlan_poll", Ui::wlan_poll),
@@ -261,6 +264,7 @@ const POLLS: [(&str, Poll); 15] = [
     ("zone_hw_poll", Ui::zone_hw_poll),
     ("la_probe_poll", Ui::la_probe_poll),
     ("analysis_poll", Ui::analysis_poll),
+    ("bw_poll", Ui::bw_poll),
 ];
 
 /// The polls that are called from elsewhere on purpose, and why. The list only gets shorter (ADR 0061).
@@ -306,7 +310,8 @@ struct StepTake {
     /// their merge brings them (`Frame::drawn`)
     tapped: usize,
     /// of `tapped`, the records the screen drew as the stand-in for their batch (`Ui::step_commit`): the step's merge
-    /// brought no batch while the workers still drew theirs, under minimum persistence. Counted by the batch, not here
+    /// brought no batch while the workers still drew theirs, under minimum persistence, on a picture of one map
+    /// (`StepTake::stands_in`). Counted by the batch, not here
     stood_in: usize,
     /// nanoseconds from feeding the oldest batch the step merged to the merge (`Merged::oldest`)
     latency: Option<u64>,
@@ -326,7 +331,23 @@ impl StepTake {
     fn took(&self) -> bool {
         self.got + self.tapped > 0
     }
+
+    /// Whether a record the workers draw stands in for its batch (`Ui::step_commit`): the step's merge brought no batch
+    /// while the workers still draw theirs (`late`; nor in its wait for a batch due, `Pipe::await_due`), nothing
+    /// renewed the picture yet this step, the picture is replaced by the next record (`minimum` persistence), the screen draws
+    /// records from their frames (`frames`: the fast path, not the Average), and the picture has at most
+    /// `STAND_IN_MAPS` maps (`maps`: the channels shown, twice with the zoom).
+    fn stands_in(&self, minimum: bool, frames: bool, maps: usize) -> bool {
+        self.late && self.renew == Renew::Clear && minimum && frames && maps <= STAND_IN_MAPS
+    }
 }
+
+/// The maps a stand-in may redraw (`StepTake::stands_in`): one, a channel alone without the zoom. A stand-in clears and
+/// redraws every map of the picture on the frame loop at the start of the step, and the merge a step later replaces
+/// them all again; per channel shown. With four channels at 1 us/div that cost a quarter of the records a second on
+/// the unit (DHO924S, 2026-12-08: 3,413 Dots / 2,891 Auto against 4,525 / 3,598 without the stand-in), with one channel
+/// it brought the late steps of the gate views and of 1 ch 1 us below 1 % (from up to 17 %).
+const STAND_IN_MAPS: usize = 1;
 
 impl Ui {
     /// RSS containment also holds an empty source: it must not request its initial record while stopped.
@@ -746,6 +767,14 @@ impl Ui {
         }
         // batch mode: the other frames of the batches, drawn by the deposit workers (drawpipe.rs)
         if let Some(p) = crate::drawpipe::pipe() {
+            // nothing new drawn yet while a batch due in this step is still drawn: the merge waits for it, asleep,
+            // within the step's room (the rest of the step, drawing and showing the picture), and shows it now
+            let t1 = std::time::Instant::now();
+            if take.late && n == 0 {
+                let own = (self.times.step - self.fast.wait).max(0.0) + self.times.render + self.times.present;
+                p.await_due((own * 1e6) as u64);
+            }
+            self.fast.wait += 0.05 * (t1.elapsed().as_secs_f32() * 1000.0 - self.fast.wait);
             let t1 = std::time::Instant::now();
             let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
             p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
@@ -758,7 +787,7 @@ impl Ui {
             }
             take.got += d.frames as usize;
             take.latency = d.oldest.map(|t| t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-            self.mstat_fold(&d.folds);
+            self.fold_merged(&d);
             take.td += t1.elapsed().as_secs_f32() * 1000.0;
         }
     }
@@ -769,7 +798,7 @@ impl Ui {
     /// not whole yet is left out by a later stopped step, as one of another view.
     fn commit_stopped(&mut self, p: &crate::drawpipe::Pipe) {
         let d = p.commit_stopped(&mut self.fast.edges, &mut self.fast.off);
-        self.mstat_fold(&d.folds);
+        self.fold_merged(&d);
         self.counts.used += d.frames;
         self.counts.wfm_total += d.frames;
         crate::board::pipe::Counters::add(&crate::board::pipe::counters().used, d.frames);
@@ -953,20 +982,18 @@ impl Ui {
         self.condition_record(&mut rec);
         // the deposit workers draw this record with its batch (`Frame::drawn`): here it is the record for the other
         // readers, and their merge brings it into the picture
-        let tapped = rec.raw.as_ref().is_some_and(|r| r.frame.drawn);
+        let tapped = super::records::drawn_by_workers(Some(&rec)).is_some();
         // ... unless the step's merge brought no batch while the workers still draw theirs (`StepTake::late`) and the
         // picture is replaced by the next record (minimum persistence, nothing drawn yet this step): the screen draws
         // this copy as the stand-in for its batch, as the early-newest route did. The barrier shows a batch only
         // whole, so a step whose batch is a little late kept the last picture (unit 2026-12-08: up to 15 % late steps
         // once every view drew the newest inside its batch). The merge that brings the batch replaces the stand-in
         // (`Pipe::merge` swaps its maps in): the record is drawn into the picture of that step once, and counted by
-        // the batch only (`StepTake::stood_in`).
-        let stand_in = tapped
-            && take.late
-            && take.renew == Renew::Clear
-            && PERSIST[self.m.persist].1 == 0.0
-            && self.fast_ok()
-            && self.m.acq != AcqMode::Average;
+        // the batch only (`StepTake::stood_in`). Not with several maps (`STAND_IN_MAPS`): there it cost more records
+        // than the late steps it saved were worth, and the step keeps the last picture until the merge.
+        let maps = self.m.ch.iter().filter(|c| c.on).count() * if self.m.zoom { 2 } else { 1 };
+        let minimum = PERSIST[self.m.persist].1 == 0.0;
+        let stand_in = tapped && take.stands_in(minimum, self.fast_ok() && self.m.acq != AcqMode::Average, maps);
         // the picture of this step is every frame of it (the fast path's and this record), cleared or aged once
         // before the first of them. Not for a record the workers draw: the merge that brings it renews the picture
         // (`Pipe::merge`), and until then the picture held stays, as on a step without a record
@@ -1154,7 +1181,7 @@ impl Ui {
                         self.meas_bg.pending = Some(r);
                     } else {
                         self.measure_rec(&r);
-                        self.meas_bg.new = true;
+                        (self.meas_bg.new, self.meas_bg.drawn) = (true, super::records::drawn_by_workers(Some(&r)));
                     }
                 }
             } else if self.meas_bg.worker.is_some() {
@@ -1174,7 +1201,8 @@ impl Ui {
                 }
             } else {
                 self.measure_last();
-                self.meas_bg.new = true;
+                let drawn = super::records::drawn_by_workers(self.last[0].as_ref());
+                (self.meas_bg.new, self.meas_bg.drawn) = (true, drawn);
             }
             let p1 = std::time::Instant::now();
             self.analyzer_update_live();
@@ -1202,7 +1230,28 @@ impl Ui {
         }
     }
 
-    /// The rows of the newest measurement into the trends, the counter and the statistics.
+    /// The workers' statistics of a merge (`drawpipe::Merged`) into the Measure page's (`mstat_fold`): of a batch's
+    /// newest record the rows its copy has not counted yet (`Tally`). Kept while the rows do not exist (after a
+    /// reset), until the first measured record makes them (`step_meas_rows`).
+    fn fold_merged(&mut self, d: &crate::drawpipe::Merged) {
+        let tally = &mut self.meas_bg.tally;
+        let mut folds = std::mem::take(&mut tally.waiting);
+        crate::framestats::add_folds(&mut folds, &d.folds);
+        for (seq, f) in &d.newest {
+            let rows: crate::framestats::Folds =
+                f.iter().filter(|x| x.1.n > 0 && tally.first(*seq, x.0)).cloned().collect();
+            crate::framestats::add_folds(&mut folds, &rows);
+        }
+        if self.results.rows.len() < self.m.meas.len() {
+            self.meas_bg.tally.waiting = folds;
+        } else {
+            self.mstat_fold(&folds);
+        }
+    }
+
+    /// The rows of the newest measurement into the trends, the counter and the statistics. A record the deposit
+    /// workers drew with its batch they measure too: each of its rows counts once, from its copy here or from their
+    /// statistics, whichever comes first (`Tally`; ADR 0098: the screen's copy is the tap, no second contribution).
     fn step_meas_rows(&mut self) {
         // the measurements of the newest record (in the background: when they are done, also after a stop)
         self.meas_poll();
@@ -1211,8 +1260,15 @@ impl Ui {
             self.trend_update(self.results.rows.is_empty(), &rows);
             self.results.rows.resize(rows.len(), MStat::default());
             self.counter_update();
+            // the workers' statistics merged before the rows were there
+            let waiting = std::mem::take(&mut self.meas_bg.tally.waiting);
+            self.mstat_fold(&waiting);
+            let drawn = self.meas_bg.drawn;
             for (i, row) in rows.iter().take(self.m.meas.len() + self.m.meas2.len()).enumerate() {
-                if row.v.is_finite() {
+                let key = self.m.meas.get(i).and_then(|&(k, s)| s.ch().map(|c| (k, c)));
+                // a row without a value claims nothing: the workers may have one
+                let once = |t: &mut Tally| drawn.zip(key).is_none_or(|(seq, key)| t.first(seq, key));
+                if row.v.is_finite() && once(&mut self.meas_bg.tally) {
                     self.results.rows[i].add(row.v);
                 }
             }
@@ -1683,6 +1739,50 @@ pub fn fast_deposit_t(
     }
 }
 
+/// Records a row of a record the deposit workers drew is remembered for (`Tally`): more than the steps between the
+/// copy of a record and the merge of its batch, or the background measurement of it.
+const TALLY: usize = 32;
+
+/// Of the newest records the deposit workers draw with their batches (ADR 0098), the rows each counted in: the screen
+/// measures the copy, the workers the record in its batch, and a row counts the record once, from whichever comes
+/// first (the copy, inline; the workers, when the measurement comes in the background); a row the workers do not
+/// measure (too few samples in the window, a row added after the view) counts from the copy. And the workers'
+/// statistics merged while the rows do not exist yet (`Ui::fold_merged`). Both start over with the statistics.
+#[derive(Default)]
+pub(super) struct Tally {
+    /// per record (`Frame::seq`), the rows (measurement, channel) it counted in; the last `TALLY` records
+    counted: std::collections::VecDeque<(u64, Vec<(Meas, usize)>)>,
+    pub waiting: crate::framestats::Folds,
+}
+
+impl Tally {
+    /// Whether row `key` of record `seq` is not in the statistics yet; from now on it is.
+    fn first(&mut self, seq: u64, key: (Meas, usize)) -> bool {
+        let i = match self.counted.iter().position(|e| e.0 == seq) {
+            Some(i) => i,
+            None => {
+                if self.counted.len() == TALLY {
+                    self.counted.pop_front();
+                }
+                self.counted.push_back((seq, Vec::new()));
+                self.counted.len() - 1
+            }
+        };
+        let keys = &mut self.counted[i].1;
+        let new = !keys.contains(&key);
+        if new {
+            keys.push(key);
+        }
+        new
+    }
+
+    /// The statistics start over (`Ui::clear_measurement_statistics`).
+    pub(super) fn clear(&mut self) {
+        self.counted.clear();
+        self.waiting.clear();
+    }
+}
+
 /// Channel `c` of a placed frame into that channel's whole map `map` (`w` x `h`): one frame after the other straight
 /// into the row-major map, the tests' reference for the fast path's drawing.
 #[cfg(test)]
@@ -1823,6 +1923,39 @@ mod rate_tests {
         assert_eq!(take(3, 1, 1, 1, false).picture(), (true, false));
         // a record that stood in for its batch, still drawn by the workers: new, and their batch still late
         assert_eq!(StepTake { tapped: 1, stood_in: 1, ..take(0, 0, 0, 0, true) }.picture(), (true, true));
+    }
+
+    // Break it catches (unit 2026-12-08): the stand-in drawn with several maps (four channels at 1 us/div lost a quarter
+    // of their records a second to it), or left out with one channel (late steps of up to 17 % in the gate views), or
+    // drawn on a step that merged or drew already, without workers still drawing, under a longer persistence or
+    // without frames to draw.
+    #[test]
+    fn a_record_stands_in_for_its_batch_only_on_a_picture_of_one_map() {
+        let take = |late, renew| StepTake {
+            got: 0,
+            reread: 0,
+            folded: 0,
+            folded_reread: 0,
+            ta: 0.0,
+            td: 0.0,
+            renew,
+            deep_raw: false,
+            raw_rec: None,
+            late,
+            latency: None,
+            tapped: 0,
+            stood_in: 0,
+        };
+        let late = take(true, Renew::Clear);
+        assert!(late.stands_in(true, true, 1), "one channel: the stand-in");
+        for maps in [2, 3, 4, 8] {
+            assert!(!late.stands_in(true, true, maps), "{} maps: the picture held", maps);
+        }
+        assert!(!take(false, Renew::Clear).stands_in(true, true, 1), "the workers hold no batch");
+        assert!(!take(true, Renew::Keep).stands_in(true, true, 1), "the step merged or drew already");
+        assert!(!take(true, Renew::Decay(0.5)).stands_in(true, true, 1), "a timed persistence");
+        assert!(!late.stands_in(false, true, 1), "not the minimum persistence");
+        assert!(!late.stands_in(true, false, 1), "no frame to draw (the Average, off the fast path)");
     }
 
     #[test]
