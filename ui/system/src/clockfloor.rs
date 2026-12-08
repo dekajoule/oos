@@ -89,45 +89,7 @@ fn step(steps: &[u64], floor: u64) -> Option<u64> {
 }
 
 impl Floors {
-    /// The writes (minimum file, value, the value before any raise) that bring the clocks under `root` to the floors
-    /// of `want`: a raised minimum without a floor goes back to its value before; nothing for a clock already where it
-    /// should be. A clock whose minimum cannot be read, or that has no table while a floor is wanted, gets no write;
-    /// `apply` reports it as an error, so the controller tries again a second later. Reads only.
-    pub fn plan(&self, root: &Path, want: Want) -> Vec<(PathBuf, u64, u64)> {
-        self.targets(root, want, &mut Vec::new())
-            .into_iter()
-            .filter(|(_, now, target, _)| now != target)
-            .map(|(p, _, target, base)| (p, target, base))
-            .collect()
-    }
-
-    fn targets(&self, root: &Path, want: Want, errors: &mut Vec<String>) -> Vec<(PathBuf, u64, u64, u64)> {
-        let mut out = Vec::new();
-        for c in clocks(root, want) {
-            let saved = self.saved.iter().find(|s| s.0 == c.min).map(|s| s.1);
-            let Some(now) = number(&c.min) else {
-                if saved.is_some() || c.floor.is_some() {
-                    errors.push(format!("{}: cannot read minimum", c.min.display()));
-                }
-                continue;
-            };
-            let base = saved.unwrap_or(now);
-            let target = match c.floor {
-                Some(f) => match step(&c.steps, f) {
-                    Some(s) => base.max(s),
-                    None => {
-                        errors.push(format!("{}: missing clock steps", c.min.display()));
-                        continue;
-                    }
-                },
-                None => base,
-            };
-            out.push((c.min, now, target, base));
-        }
-        out
-    }
-
-    /// Writes `plan`, keeping the value each minimum had before its first raise; the errors, one line each.
+    /// Applies the floors, keeping the value each minimum had before its first raise; the errors, one line each.
     pub fn apply(&mut self, root: &Path, want: Want) -> Vec<String> {
         self.apply_with(root, want, |path, v| std::fs::write(path, v.to_string()))
     }
@@ -148,7 +110,30 @@ impl Floors {
             Ok(saved) => saved,
             Err(e) => return vec![format!("{}: {e}", file.display())],
         };
-        let targets = self.targets(root, want, &mut errors);
+        let mut targets = Vec::new();
+        for c in clocks(root, want) {
+            let saved = self.saved.iter().find(|s| s.0 == c.min).map(|s| s.1);
+            let Some(now) = number(&c.min) else {
+                if saved.is_some() || c.floor.is_some() {
+                    errors.push(format!("{}: cannot read minimum", c.min.display()));
+                }
+                continue;
+            };
+            let base = saved.unwrap_or(now);
+            let target = match c.floor {
+                Some(f) => match step(&c.steps, f) {
+                    // RUN never lowers a current minimum. STOP with the helper may lower
+                    // our RUN floor to its helper floor; the receipt still owns the restore.
+                    Some(s) => base.max(s).max(if want.running { now } else { base }),
+                    None => {
+                        errors.push(format!("{}: missing clock steps", c.min.display()));
+                        continue;
+                    }
+                },
+                None => base,
+            };
+            targets.push((c.min, now, target, base));
+        }
         let mut pending = self.saved.clone();
         for (path, now, target, base) in &targets {
             if now != target && !pending.iter().any(|s| &s.0 == path) {
@@ -211,7 +196,7 @@ const OFF: crate::sysconf::Flag = crate::sysconf::Flag { key: "perf.clocks", env
 #[cfg(target_os = "linux")]
 static STATE: std::sync::Mutex<Controller> = std::sync::Mutex::new(Controller {
     want: Want { running: false, gpu_helper: false },
-    applied: None,
+    applied: false,
     retry: None,
     floors: Floors { saved: Vec::new() },
 });
@@ -219,7 +204,7 @@ static STATE: std::sync::Mutex<Controller> = std::sync::Mutex::new(Controller {
 #[cfg(any(test, target_os = "linux"))]
 struct Controller {
     want: Want,
-    applied: Option<Want>,
+    applied: bool,
     retry: Option<std::time::Instant>,
     floors: Floors,
 }
@@ -229,15 +214,15 @@ impl Controller {
     fn update(&mut self, root: &Path, now: std::time::Instant, change: impl FnOnce(&mut Want)) -> Vec<String> {
         let previous = self.want;
         change(&mut self.want);
-        if self.applied == Some(self.want) || (previous == self.want && self.retry.is_some_and(|due| now < due)) {
+        if previous == self.want && (self.applied || self.retry.is_some_and(|due| now < due)) {
             return Vec::new();
         }
         let errors = self.floors.apply(root, self.want);
         if errors.is_empty() {
-            self.applied = Some(self.want);
+            self.applied = true;
             self.retry = None;
         } else {
-            self.applied = None;
+            self.applied = false;
             if self.retry.replace(now + std::time::Duration::from_secs(1)).is_some() {
                 return Vec::new();
             }
@@ -328,7 +313,7 @@ mod tests {
         let mut f = Floors::default();
         assert!(f.apply(&root, RUN).is_empty());
         assert_eq!(mins(&root), (1416000, 600000000, 200000000));
-        assert!(f.plan(&root, RUN).is_empty(), "nothing to write while it stays");
+        assert!(f.apply_with(&root, RUN, |_, _| panic!("unchanged RUN wrote a minimum")).is_empty());
         assert!(f.apply(&root, Want::default()).is_empty());
         assert_eq!(mins(&root), (816000, 200000000, 200000000));
         assert!(f.saved.is_empty());
@@ -345,8 +330,7 @@ mod tests {
         // a minimum already above the floor stays
         let root = rk3399(1800000, 800000000);
         let mut f = Floors::default();
-        assert!(f.plan(&root, BOTH).is_empty());
-        f.apply(&root, BOTH);
+        assert!(f.apply_with(&root, BOTH, |_, _| panic!("higher minimum was written")).is_empty());
         f.apply(&root, Want::default());
         assert_eq!(mins(&root), (1800000, 800000000, 200000000));
         std::fs::remove_dir_all(&root).unwrap();
@@ -356,6 +340,26 @@ mod tests {
         Floors::default().apply(&root, Want::default());
         assert_eq!(mins(&root), (816000, 400000000, 200000000));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restart_run_does_not_lower_a_higher_current_minimum() {
+        let root = rk3399(816000, 200000000);
+        assert!(Floors::default().apply(&root, RUN).is_empty());
+        std::fs::write(root.join("devices/system/cpu/cpu4/cpufreq/scaling_min_freq"), "1800000").unwrap();
+        std::fs::write(root.join("class/devfreq/ff9a0000.gpu/min_freq"), "800000000").unwrap();
+        assert!(Floors::default().apply(&root, RUN).is_empty());
+        assert_eq!(mins(&root), (1800000, 800000000, 200000000));
+        assert!(Floors::default().apply(&root, Want::default()).is_empty());
+        assert_eq!(mins(&root), (816000, 200000000, 200000000));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn storing_an_empty_receipt_is_idempotent() {
+        let root = rk3399(816000, 200000000);
+        assert!(receipt::store(&receipt::path(&root), &root, &[]).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -394,7 +398,7 @@ mod tests {
         let root = rk3399(CPU_RUN_KHZ, GPU_HELPER_HZ);
         let file = receipt::path(&root);
         let mut controller =
-            Controller { want: Want::default(), applied: None, retry: None, floors: Floors::default() };
+            Controller { want: Want::default(), applied: false, retry: None, floors: Floors::default() };
         let now = std::time::Instant::now();
         std::fs::write(&file, "class/devfreq/ff9a0000.gpu/min_freq\t1\n../other\t1\n").unwrap();
         assert_eq!(controller.update(&root, now, |w| *w = RUN).len(), 1);
@@ -423,16 +427,20 @@ mod tests {
         std::fs::write(root.join("devices/system/cpu/cpu4/cpufreq/scaling_available_frequencies"), "408000 1200000")
             .unwrap();
         std::fs::write(root.join("class/devfreq/ff9a0000.gpu/available_frequencies"), "200000000 700000000").unwrap();
-        let p = Floors::default().plan(&root, RUN);
-        assert_eq!(p.iter().map(|w| w.1).collect::<Vec<_>>(), [1200000, 700000000]);
+        let mut f = Floors::default();
+        assert!(f.apply(&root, RUN).is_empty());
+        assert_eq!(mins(&root), (1200000, 700000000, 200000000));
+        assert!(f.apply(&root, Want::default()).is_empty());
         for c in 4..6 {
             std::fs::write(root.join(format!("devices/system/cpu/cpu{}/cpu_capacity", c)), "485").unwrap();
         }
-        assert_eq!(Floors::default().plan(&root, RUN).len(), 1, "all cores alike: the GPU only");
+        assert!(f.apply(&root, RUN).is_empty());
+        assert_eq!(mins(&root), (408000, 700000000, 200000000), "all cores alike: the GPU only");
+        assert!(f.apply(&root, Want::default()).is_empty());
         std::fs::remove_dir_all(root.join("class")).unwrap();
-        assert!(Floors::default().plan(&root, RUN).is_empty());
+        assert!(f.apply_with(&root, RUN, |_, _| panic!("missing clock written")).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
-        assert!(Floors::default().plan(&root, RUN).is_empty());
+        assert!(f.apply_with(&root, RUN, |_, _| panic!("missing clock written")).is_empty());
     }
 
     // Break it catches: a floor the kernel capped counted as set (no error, so no second try), its raise forgotten so

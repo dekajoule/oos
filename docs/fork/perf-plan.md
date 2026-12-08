@@ -264,9 +264,11 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   1416000 kHz and the `*.gpu` devfreq `min_freq` to the step at or above 600 MHz, never lowering a higher minimum; STOP
   and the end of oos-ui write back the values from before (`perf.clocks = off` or OOS_CLOCKS=0 turns it off).
   Before raising a minimum, oos-ui saves its prior value in a tmpfs receipt. A restart uses the receipt to recover
-  the exact value. Failed restores keep their entries for retry. Crash recovery has been tested with fake sysfs only.
+  the exact value. Failed restores keep their entries for retry. The earlier unit test covered ordinary RUN/STOP,
+  not crash recovery. Receipt publication, restart recovery and failed restores have been tested with fake sysfs
+  only, not on hardware.
   The GPU helper's 400 MHz floor goes through the same module. Thermal limits still win (the kernel caps a minimum at
-  the cooling's maximum). Guard: plan and apply against a fake sysfs tree. Unit check: `chrt -p` of the hw thread (or
+  the cooling's maximum). Guard: apply against a fake sysfs tree. Unit check: `chrt -p` of the hw thread (or
   `policy` in `/proc/<pid>/task/<tid>/sched`), `scaling_min_freq` of `cpu4` and `min_freq` of the GPU in RUN and after
   STOP, wfm/s and UI frame time with and without the switches.
 - 4 done, default on, bit-identical: `sparse::draw` replaces `Frame::clone` + `to_record` + `draw_ex` for sparse

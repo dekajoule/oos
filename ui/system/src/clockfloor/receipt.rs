@@ -48,7 +48,10 @@ pub(super) fn load(file: &Path, root: &Path) -> io::Result<Entries> {
 
 pub(super) fn store(file: &Path, root: &Path, entries: &[(PathBuf, u64)]) -> io::Result<()> {
     if entries.is_empty() {
-        return std::fs::remove_file(file);
+        return match std::fs::remove_file(file) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
     }
     let mut text = Vec::new();
     for (path, value) in entries {
