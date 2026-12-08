@@ -163,7 +163,7 @@ read_card() {
     printf 'read %s\n' "$*" >> trace
     case "$*" in
         'if=card bs=512 skip=2 count=1') cat superblock ;;
-        'if=card bs=65536 count=256') printf 'unexpected media' ;;
+        'if=card bs=65536 count=256') printf 'unexpected media'; head -c 16777200 /dev/zero ;;
         *) return 99 ;;
     esac
 }

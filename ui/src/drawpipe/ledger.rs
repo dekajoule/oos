@@ -64,10 +64,9 @@ impl Owner {
 /// reservations cancelled before their batch was read; the records of the reservations not fed or given back yet
 /// (`reserved`, work admitted ahead of the next admission); the records numbered; the merges after their batches'
 /// target step, the steps they slipped in all, and the late merges by the first stage late (`presented`); the steps
-/// whose merge held whole batches while every scan-out buffer was in use, and the records of the batches held then
-/// (`wait_for_output`); the steps whose merge waited for a batch due in them, those whose batch came in the wait, and
-/// the time waited (`merge_waited`); the records of the batches merged into the picture no output has taken yet
-/// (`to_show`, `shown`).
+/// whose merge held whole batches while every scan-out buffer was in use (`wait_for_output`); the steps whose merge
+/// waited for a batch due in them, those whose batch came in the wait, and the time waited (`merge_waited`); the
+/// records of the batches merged into the picture no output has taken yet (`to_show`, `shown`).
 #[derive(Default)]
 pub struct Ledger {
     bound: [AtomicUsize; Owner::ALL.len()],
@@ -85,7 +84,6 @@ pub struct Ledger {
     output_waits: AtomicU64,
     merge_waits: [AtomicU64; 3],
     showing: Mutex<Vec<Arc<Record>>>,
-    output_records: AtomicUsize,
 }
 
 impl Ledger {
@@ -210,23 +208,17 @@ impl Ledger {
     /// A step's merge held its whole batches for the output (`output_full`): they wait in the mailbox, and one merged
     /// after its target counts late (the maintainer's decision for step 3c: a due batch waiting for output capacity is
     /// Late), its first stage late the merge; this count is the sub-reason. `records`: the records of the batches held
-    /// (`Acc::records`), retained in the set for the screen until a merge takes it (`wait_for_output_ends`; at most
-    /// `drawpipe::OUTPUT_HOLD` steps). Logged, with the records waiting and the late merges so far, at the 1st, 2nd,
+    /// (`Acc::records`), retained in the set for the screen until a merge takes it (at most `drawpipe::OUTPUT_HOLD`
+    /// steps, and `drawpipe::HELD_BATCHES` batches whatever the caller). Logged, with the records waiting and the late merges so far, at the 1st, 2nd,
     /// 4th, 8th, ... held step, so a unit's log tells a wait for the output apart from late drawing (a late merge's
     /// line names the steps held for the output so far).
     pub fn wait_for_output(&self, records: usize) {
-        self.output_records.store(records, Ordering::Relaxed);
         let n = self.output_waits.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             let late = self.late.load(Ordering::Relaxed);
             let what = format!("{} step(s) so far, {} record(s) waiting, {} late merge(s)", n, records, late);
             eprintln!("oos-ui: merge held for the output: {}", what);
         }
-    }
-
-    /// A merge held nothing for the output: no record waits for it.
-    pub fn wait_for_output_ends(&self) {
-        self.output_records.store(0, Ordering::Relaxed);
     }
 
     /// A step's merge waited `ns` for a batch due in it (`Pipe::await_due`); `whole`: a batch came in the wait. Logged
@@ -278,12 +270,6 @@ impl Ledger {
     #[cfg(test)]
     pub fn output_waits(&self) -> u64 {
         self.output_waits.load(Ordering::Relaxed)
-    }
-
-    /// The records of the batches the last merge held for the output (0: it held none).
-    #[cfg(test)]
-    pub fn held_for_output(&self) -> usize {
-        self.output_records.load(Ordering::Relaxed)
     }
 
     /// Merges after their target step, and the steps they slipped in all.

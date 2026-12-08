@@ -115,9 +115,14 @@ impl Ui {
         self.meas_at(WaveId::Ch(c), k)
     }
 
-    /// Eye figures from the last refresh, in the order the page stores them. Empty until the eye has run.
+    /// Current Eye figures, in page order. Empty before analysis or while a required input is missing.
+    /// The page may still display the last result during that gap.
     pub fn eye_readings(&self) -> &[(&'static str, f64)] {
-        &self.azr.page.readings
+        if self.eye_current_missing().is_some() {
+            &[]
+        } else {
+            &self.azr.page.readings
+        }
     }
 
     /// UI readers beyond what the model shows the board (`Shared::needs_raw`): protocol watch, XY and a spectrum

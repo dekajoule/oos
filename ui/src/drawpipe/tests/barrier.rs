@@ -105,3 +105,47 @@ fn a_step_shows_a_batch_whole_or_holds_its_picture() {
     assert!(ui.ph.map[0] == want.map[0], "the picture is the whole batch's");
     assert_eq!(ui.counts.used, 10);
 }
+
+// Break it catches (review of #952, round two: a record session neither merged nor discarded): while a record session
+// runs with RUN on, the hardware's view stayed published, the drawers kept publishing whole batches, and no step took
+// them, so the set for the screen grew with each one. A session's step takes the view back (the acquisition thread
+// queues its frames, no batch is admitted to the drawers) and leaves out what they still hand on, each step.
+#[test]
+fn a_record_session_leaves_out_what_the_drawers_publish() {
+    use crate::wave::Source;
+    let c = fresh();
+    let pipe: &'static Pipe = Box::leak(Box::new(Pipe::start(0, false, c)));
+    let _own = own(pipe);
+    let (bytes, fb, s, p) = batch(10, 12_512, false);
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = crate::ui::Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let m = model(1e-6, false, false);
+    (ui.m.tscale, ui.m.ch, ui.m.trig_level, ui.m.run) = (m.tscale, m.ch.clone(), 0.0, RunState::Run);
+    let mut newest = Frame::default();
+    dec(&s, &p)(&bytes[9 * fb..], &mut newest);
+    shared.lock().unwrap().queue.push_back(Frame { stamp: ui.m.hw_stamp, ..newest });
+    ui.step(1.0 / 30.0);
+    assert!(pipe.accepting(), "the view published");
+    let obsolete = || c.by_cause().0[Cause::ObsoleteView as usize];
+    let held = || Mail::lock(&pipe.mail).full.as_ref().map_or(0, |a| a.batches);
+    let mut hp = Helper::default();
+    let publish = |hp: &mut Helper, stamp| {
+        let b = pipe.feed_codes(Box::new(Bytes(bytes[..9 * fb].to_vec())), fb, 0, 9, stamp, dec(&s, &p), None);
+        while pipe.help(hp) {}
+        drop(b);
+    };
+    // the session starts with RUN on: a batch the drawers published meanwhile is left out by its first step
+    ui.sim_session_for_tests();
+    assert!(ui.record_mode());
+    publish(&mut hp, ui.m.hw_stamp);
+    assert_eq!(held(), 1);
+    ui.step(1.0 / 30.0);
+    assert_eq!((held(), obsolete()), (0, 9), "left out by the session's step");
+    assert!(!pipe.accepting(), "no view for the drawers while the session runs");
+    // a batch handed on later (fed before the view went) is left out by the next step: nothing accumulates
+    for k in 1..=3 {
+        publish(&mut hp, ui.m.hw_stamp);
+        ui.step(1.0 / 30.0);
+        assert_eq!((held(), obsolete()), (0, 9 + 9 * k), "step {}", k);
+    }
+}
