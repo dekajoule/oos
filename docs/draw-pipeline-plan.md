@@ -898,7 +898,8 @@ lights only the pixels its samples hit, so the trace's width follows the records
 average (`drawpipe/floor.rs`): a merge that would replace the picture with fewer keeps the last picture and the set,
 which the next batch folds into, one step at most (then the step's deadline shows it whatever it holds); the merge's
 wait for a batch due in the step goes on while the set is short; and the newest stands in only where one record meets
-the floor. Where the steps bring about a record or less nothing changes. `:SYSTem:PIPeline:PICTures?` counts the
+the floor. Where the steps bring about a record or less nothing changes. A new view (time base, depth, scale)
+learns the floor anew from nothing, so a change from many records a step to few holds no step meanwhile. `:SYSTem:PIPeline:PICTures?` counts the
 records of the new pictures (sums since the start, the median and extremes of the last 256) and the steps held short.
 Changed: such a step keeps its picture and counts late; more late steps where the stand-in covered them (one channel,
 up to the 8-15 % of the steps measured before the stand-in, assumed), no picture short of the floor. Proof: host tests

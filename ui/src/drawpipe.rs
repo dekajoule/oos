@@ -1366,8 +1366,8 @@ impl Pipe {
         let held = if out_full { self.output_held.load(Ordering::Relaxed) } else { 0 };
         let full = {
             let mut mb = Mail::lock(&self.mail);
-            let frames = mb.full.as_ref().map_or(0, |a| a.frames);
-            mb.floor.came(frames);
+            let (frames, of) = mb.full.as_ref().map_or((0, None), |a| (a.frames, Some(a.gen)));
+            mb.floor.came(frames, of, gen);
             if let Some(a) = mb.full.as_ref().filter(|_| out_full && held < OUTPUT_HOLD) {
                 self.output_held.store(held + 1, Ordering::Relaxed);
                 ledger.wait_for_output(a.records.len());

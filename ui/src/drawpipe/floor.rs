@@ -14,7 +14,9 @@
 //! set, which the next batches fold into (`Pipe::merge`); its wait for a batch due in the step goes on while the set
 //! is short (`Pipe::await_due`). The step's deadline forces the picture out: a set is held `HOLD` steps in a row at
 //! most, then shown whatever it holds. Where the steps bring about one record (slow time bases) the floor is at most
-//! one and nothing is held. Cost: a few integer operations a step under the mailbox's lock.
+//! one and nothing is held. A new view (`Pipe::set_view`: a time base, depth or scale changed) learns the floor anew
+//! from nothing: the records a step brings may differ by orders of magnitude, and the old floor held every other step
+//! for about a second while it fell. Cost: a few integer operations a step under the mailbox's lock.
 
 /// The share of the records a step brings on average that a picture holds at least: nine tenths (the gate of the
 /// parity release: no picture below 90 % of the median).
@@ -36,6 +38,8 @@ pub struct Floor {
     carried: u64,
     /// steps in a row the set was held below the floor
     held: u32,
+    /// the view the floor was learnt under (`View::gen`)
+    view: Option<u64>,
 }
 
 impl Floor {
@@ -44,9 +48,14 @@ impl Floor {
         (self.per_step * SHARE.0 / SHARE.1) >> Q
     }
 
-    /// A step's merge finds a set of `frames` records for the screen (0: none, or a drawer folding it): what came since
-    /// the last step joins the average.
-    pub fn came(&mut self, frames: u64) {
+    /// A step's merge under the view `view` finds a set of `frames` records for the screen drawn under the view `of`
+    /// (None, 0: none, or a drawer folding it): what came since the last step joins the average. Under a new view the
+    /// floor starts from nothing; a set of another view counts none.
+    pub fn came(&mut self, frames: u64, of: Option<u64>, view: Option<u64>) {
+        if view != self.view {
+            (self.per_step, self.carried, self.view) = (0, 0, view);
+        }
+        let frames = if of == view { frames } else { 0 };
         let new = frames.saturating_sub(self.carried) << Q;
         self.per_step = self.per_step - self.per_step / 8 + new / 8;
         self.carried = self.carried.max(frames);
@@ -70,6 +79,11 @@ impl Floor {
 mod tests {
     use super::*;
 
+    /// One step's records under the view 1.
+    fn came(f: &mut Floor, frames: u64) {
+        f.came(frames, Some(1), Some(1));
+    }
+
     // Break it catches: a floor of the last step alone (one short step would hold the next), records held counted
     // again when the set is finally taken, a hold longer than one step, or a floor above one where the steps bring a
     // record or less.
@@ -77,30 +91,47 @@ mod tests {
     fn the_floor_is_nine_tenths_of_the_records_a_step_brings() {
         let mut f = Floor::default();
         for _ in 0..64 {
-            f.came(100);
+            came(&mut f, 100);
             assert!(!f.holds(100));
             f.taken();
         }
         assert_eq!(f.records(), 90, "nine tenths of 100");
         // a short set: held once, then shown with what came; the 40 held count once
-        f.came(40);
+        came(&mut f, 40);
         assert!(f.holds(40), "40 of 90: held");
-        f.came(140);
+        came(&mut f, 140);
         assert!(!f.holds(140));
         f.taken();
         assert_eq!(f.records(), 84, "40 and 100 in two steps, each counted once (twice: 88)");
         // held one step at most, whatever came
-        f.came(10);
+        came(&mut f, 10);
         assert!(f.holds(10));
-        f.came(10);
+        came(&mut f, 10);
         assert!(!f.holds(10), "the step's deadline: shown");
         f.taken();
         // one record a step or less: nothing held
         let mut f = Floor::default();
         for _ in 0..64 {
-            f.came(1);
+            came(&mut f, 1);
             f.taken();
         }
         assert!(f.records() <= 1 && !f.holds(1));
+    }
+
+    // Break it catches: a floor kept across a new view (a time base from 100 records a step to 1 held every other step
+    // for about a second while the floor fell), or the records of a set of the old view counted under the new one.
+    #[test]
+    fn a_new_view_learns_the_floor_anew() {
+        let mut f = Floor::default();
+        for _ in 0..64 {
+            came(&mut f, 100);
+            f.taken();
+        }
+        assert_eq!(f.records(), 90);
+        f.came(300, Some(1), Some(2));
+        assert_eq!(f.records(), 0, "the old view's set counts none under the new one");
+        f.taken();
+        f.came(1, Some(2), Some(2));
+        assert!(f.records() <= 1 && !f.holds(1), "one record a step under the new view: nothing held");
     }
 }

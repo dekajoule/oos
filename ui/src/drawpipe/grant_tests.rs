@@ -1330,9 +1330,10 @@ fn a_picture_short_of_the_floor_waits_a_step_for_the_next_batch() {
 #[test]
 fn the_merge_waits_for_a_due_batch_while_the_set_is_short_of_the_floor() {
     let (pipe, c, steps) = slow_pipe();
+    let gen = lock(&pipe.view).view.as_ref().map(|v| v.gen);
     for _ in 0..64 {
         let mut mb = Mail::lock(&pipe.mail);
-        mb.floor.came(10);
+        mb.floor.came(10, gen, gen);
         mb.floor.taken();
     }
     assert_eq!(pipe.floor(), 9);
