@@ -638,11 +638,12 @@ fn frame1_without_its_edge_is_found() {
     let mut flat = frame(2000);
     flat.ch[0] = (0..1000).map(|i| if i % 2 == 0 { 0.05 } else { -0.05 }).collect();
     assert!(frame1_off_trigger(&flat, &s));
-    // what cannot be checked stays: another trigger type, AC coupling, min/max pairs, an LA line as source
+    // min/max pairs are checked on their points (unit 2026-12-08: unchecked, frame 0 of every batch of two went)
+    assert!(frame1_off_trigger(&Frame { envelope: true, ..frame(410) }, &s));
+    // what cannot be checked stays: another trigger type, AC coupling, an LA line as source
     let timeout = Settings { trigger: oos_hal::dho::seq::Trig::Timeout { time: 1e-6 }, ..s.clone() };
     assert!(!frame1_off_trigger(&frame(410), &timeout));
     assert!(!frame1_off_trigger(&frame(410), &Settings { trig_couple: oos_hal::dho::tpu::Coupling::Ac, ..s.clone() }));
-    assert!(!frame1_off_trigger(&Frame { envelope: true, ..frame(410) }, &s));
     assert!(!frame1_off_trigger(&frame(410), &Settings { trig_src: 9, ..s.clone() }));
 }
 

@@ -1760,11 +1760,11 @@ fn the_edge_check_judges_min_max_pairs() {
 // enough for the check, where every sample is not).
 #[test]
 fn compressed_slow_batches_keep_every_record_at_the_trigger_point() {
-    let views: [(&str, fn(&mut Model)); 2] = [
-        ("normal-ch1-1ms-100k", |m| (ch(m, &[0]), tdiv(m, 1e-3), depth(m, "100k"), m.trig_mode = TrigMode::Normal).0),
-        ("normal-ch1-1ms-1m", |m| (ch(m, &[0]), tdiv(m, 1e-3), depth(m, "1M"), m.trig_mode = TrigMode::Normal).0),
+    let models: [fn(&mut Model); 2] = [
+        |m| (ch(m, &[0]), tdiv(m, 1e-3), depth(m, "100k"), m.trig_mode = TrigMode::Normal).0,
+        |m| (ch(m, &[0]), tdiv(m, 1e-3), depth(m, "1M"), m.trig_mode = TrigMode::Normal).0,
     ];
-    for (name, model) in views {
+    for (name, model) in ["normal-ch1-1ms-100k", "normal-ch1-1ms-1m"].into_iter().zip(models) {
         // frames read, frames left out, the numbers of those delivered, and how many of them are min/max pairs
         let run = |compress: bool| {
             let case =
