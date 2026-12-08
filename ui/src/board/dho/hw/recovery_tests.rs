@@ -18,6 +18,8 @@ struct Fault {
     fail_la: bool,
     /// while set: the play never reports done, and each look at it runs this (a settings change during the wait)
     no_trigger: Option<Box<dyn Fn()>>,
+    /// run once at the next C2H transfer (the screen acting while the thread reads)
+    during_read: Option<Box<dyn FnOnce()>>,
 }
 struct Bar(sim::Bar, Rc<RefCell<Fault>>);
 impl Bus for Bar {
@@ -57,7 +59,11 @@ impl Read for Stream {
         if f.reads == f.stall {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
+        let during = f.during_read.take();
         drop(f);
+        if let Some(during) = during {
+            during();
+        }
         self.0.read(buf)
     }
 }
@@ -674,14 +680,21 @@ impl crate::board::pipe::Workers for Tally {
 #[test]
 fn a_batch_publishes_its_readings_with_its_stamp() {
     let _workers = crate::drawpipe::keep_out();
-    let (mut l, _) = fixture();
+    let (mut l, f) = fixture();
     lock(&l.out).stamp = 7;
+    // the UI moves to stamp 8 while the batch of stamp 7 is read: its readings still carry 7
+    let out = l.out.clone();
+    f.borrow_mut().during_read = Some(Box::new(move || lock(&out).stamp = 8));
     for _ in 0..3 {
+        if lock(&l.out).trig_fired.is_some() {
+            break;
+        }
         l.pass();
     }
     let read = l.batch.fresh.as_ref().map(|f| f.4);
     let g = lock(&l.out);
-    assert_eq!((read, g.readings_stamp), (Some(7), 7), "the readings carry the batch's stamp");
+    assert!(f.borrow().during_read.is_none(), "the batch was read");
+    assert_eq!((read, g.readings_stamp, g.stamp), (Some(7), 7, 8), "the readings carry the batch's stamp");
     assert!(g.trig_fired.is_some(), "the trigger status read");
 }
 

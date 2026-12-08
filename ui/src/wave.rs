@@ -539,16 +539,16 @@ impl Source {
     }
 
     /// Hardware source: hands the mask test the UI wants to the acquisition thread (None: off) and returns the latest
-    /// counter reading; None off the hardware, and while the latest reading is of settings the UI has left
-    /// (`Shared::readings_stamp`): the UI keeps the one it has, and a failure counted under the old settings stops
-    /// nothing.
-    pub fn hw_mask(&self, want: Option<crate::board::MaskWant>) -> Option<Option<crate::board::MaskRead>> {
+    /// counter reading, and whether it is of the current settings (`Shared::readings_stamp`); None off the hardware.
+    /// A reading of settings the UI has left is still returned: the unit's counters are cumulative across a settings
+    /// change, so it is the baseline the first current reading is compared with (`Ui::mask_hw_poll`).
+    pub fn hw_mask(&self, want: Option<crate::board::MaskWant>) -> Option<(Option<crate::board::MaskRead>, bool)> {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             if g.mask_want != want {
                 g.mask_want = want;
             }
-            return (g.readings_stamp == g.stamp).then_some(g.mask);
+            return Some((g.mask, g.readings_stamp == g.stamp));
         }
         None
     }
@@ -1755,18 +1755,20 @@ mod request_tests {
         };
         readings(&mut shared.lock().unwrap(), old);
         assert_eq!(source.hw_trig_fired(), Some((1, Some(true))));
-        assert_eq!(source.hw_mask(None).flatten().map(|r| r.fails), Some(3));
+        assert_eq!(source.hw_mask(None).map(|(r, current)| (r.map(|r| r.fails), current)), Some((Some(3), true)));
         assert_eq!(source.hw_zone(None).flatten().map(|r| r.frames), Some(5));
         // a settings change: the readings of a batch still read under the old ones are not taken
         m.trig_level += 1.0;
         source.hw_hold(&mut m, false, 1, false, false, |_| {});
         assert_ne!(m.hw_stamp, old);
         readings(&mut shared.lock().unwrap(), old);
-        assert_eq!((source.hw_trig_fired(), source.hw_mask(None), source.hw_zone(None)), (None, None, None));
+        assert_eq!((source.hw_trig_fired(), source.hw_zone(None)), (None, None));
+        // the mask reading is handed on as the baseline for the next one, marked as not current
+        assert_eq!(source.hw_mask(None).map(|(_, current)| current), Some(false));
         // the next batch's, of the new settings, are
         readings(&mut shared.lock().unwrap(), m.hw_stamp);
         assert_eq!(source.hw_trig_fired(), Some((3, Some(true))));
-        assert_eq!(source.hw_mask(None).flatten().map(|r| r.fails), Some(3));
+        assert_eq!(source.hw_mask(None).map(|(r, current)| (r.map(|r| r.fails), current)), Some((Some(3), true)));
         assert_eq!(source.hw_zone(None).flatten().map(|r| r.frames), Some(5));
     }
 }
