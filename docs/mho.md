@@ -185,6 +185,10 @@ moved. `--skewreg` (mho-dev-84 or later, generator 1 on CH1) writes groups of `S
 square's step after each: whether the samples' own shifts moved, and how often the stream crosses the step's middle. `--eyes`
 (mho-dev-85 or later, generator 1 on CH1) takes `--skew`'s records in the default and in `lines-ref`
 (`/oos/mho-adc-lines-ref`: every data line's tap at one reference line's window), three starts each.
+`--restarts` (mho-dev-87 or later, generator 1 on CH1) takes `--skew`'s records after three kinds of restart in turns:
+`full` (`oos-mho-live`), `warm` (`oos-mho-live --no-bringup`: the ADCs, the link and the FPGA's configuration again,
+clock chip and FPGA image kept) and `ui` (only oos-ui again: the data lines and the alignment), and tells whether the
+samples' own shifts are those of the start before and of the last full start, so which part of the start sets them.
 
 ## Working on the MHO900
 

@@ -8,6 +8,9 @@
 #   oos-mho-live [FILE]   runs `oos-fpgad mho-start --snapshot FILE --yes` (FILE: /oos/mho-snapshot.txt if not given;
 #                         its report goes to /oos/mho-start.txt), then restarts oos-ui on the board (--hw) instead
 #                         of the demo signal, when a frame could be read: switch the snapshot's channel on there
+#   oos-mho-live --no-bringup [FILE]
+#                         the same without the bring-up (supplies, clock chip, FPGA image): the ADCs, the link and the
+#                         FPGA's configuration are set again on the running board (mho-dev-87; mho-test.py --restarts)
 #   oos-mho-live off      oos-ui with the demo signal again (the board stays set until power-off)
 #
 # mho-start also takes, when they are in /oos, the capture of the stock system's cold start (mho-capture.txt), the
@@ -30,6 +33,11 @@ if [ "${1:-}" = off ]; then
 	ui_with "$(/bin/oos-board ui-args)"
 	exit 0
 fi
+NOBRINGUP=
+if [ "${1:-}" = --no-bringup ]; then
+	NOBRINGUP=--no-bringup
+	shift
+fi
 SNAP=${1:-/oos/mho-snapshot.txt}
 [ -r "$SNAP" ] || { echo "oos-mho-live: no snapshot $SNAP (tools/mho-check.py --snapshot, then scp it here)" >&2; exit 2; }
 echo "oos-mho-live: $FPGAD; in /oos: $(cd /oos && ls mho-*.txt 2>/dev/null | tr '\n' ' ')"
@@ -39,7 +47,7 @@ if grep -q -- '--hw' /tmp/oos-ui.args 2>/dev/null; then
 	ui_with "$(/bin/oos-board ui-args)"
 	sleep 4
 fi
-"$FPGAD" mho-start --snapshot "$SNAP" --yes 2>&1 | tee "$REPORT"
+"$FPGAD" mho-start --snapshot "$SNAP" --yes $NOBRINGUP 2>&1 | tee "$REPORT"
 echo "oos-mho-live: the report is in $REPORT"
 grep -q '^RESULT: IT MEASURES\|^RESULT: a frame was read' "$REPORT" || {
 	echo "oos-mho-live: no frame was read, oos-ui stays on the demo signal"

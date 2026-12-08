@@ -4,7 +4,7 @@
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
   mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty | --skew | --pattern | --slip | --lanes
-              | --adcreg | --calib | --skewreg | --eyes]
+              | --adcreg | --calib | --skewreg | --eyes | --restarts]
               [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
@@ -26,7 +26,11 @@ and `adc-always` (others with --variants: `skip-*`, `no-adc-sync`), and tells fo
 step and the same as at the first. With --adcreg it keeps one setting and writes one group of `ADC_GROUPS` (ADC
 registers and 0x1000's pulses) at each trigger change, and tells whether the lanes moved. With --eyes it takes
 --skew's records in the default and in `lines-ref` (the data lines' taps at one reference line's window, mho-dev-85 or
-later), three starts each unless --starts says otherwise. For each
+later), three starts each unless --starts says otherwise. With --restarts it takes --skew's records after three kinds
+of restart in turns (`RESTARTS`): `full` (oos-mho-live: clock chip, FPGA image, ADCs, link, then oos-ui), `warm`
+(oos-mho-live --no-bringup, mho-dev-87 or later: the ADCs, the link and the FPGA's configuration again on the running
+board) and `ui` (only oos-ui again: the data lines and the alignment), and tells whether the phases' shifts are those
+of the start before and of the last full start: which part of the start sets them. For each
 step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
@@ -97,6 +101,9 @@ ALIGNED = re.compile(r"ADC core alignment measured: 0x1020 = (\S+ \S+)")
 # the time bases (s/div) with CH1 alone
 TIMEBASES = [5e-9, 2e-8, 1e-7, 1e-6, 2e-6, 5e-6, 1e-5, 1e-4, 2e-3, 1e-2]
 FREQ = 1000.0
+# --restarts: the kinds of restart in the order run, and the command each runs over ssh (None: only oos-ui again)
+RESTARTS = ["full", "ui", "ui", "warm", "warm", "full", "ui", "warm"]
+RESTART_CMD = {"full": "oos-mho-live", "warm": "oos-mho-live --no-bringup", "ui": None}
 
 
 def ssh(host, cmd, timeout=60):
@@ -152,16 +159,25 @@ def set_variant(host, name):
     ssh(host, "; ".join(cmds))
 
 
-def start(host, scope, variant, raw):
-    """Starts the acquisition in `variant`; returns the alignment words it measured, or an error."""
-    set_variant(host, variant)
+def start(host, scope, variant, raw, cmd="oos-mho-live"):
+    """Starts the acquisition in `variant` with `cmd` (None: only oos-ui again, which keeps the board as set); returns
+    the alignment words it measured, or an error."""
+    set_variant(host, variant if variant in VARIANTS else "default")
     since = log_length(host)
-    print(f"mho-test: starting the acquisition, variant {variant} (about a minute)", flush=True)
-    rc, out = ssh(host, "oos-mho-live", timeout=600)
-    raw.write(f"\n==== oos-mho-live, variant {variant}\n{out}\n")
-    if "RESULT: IT MEASURES" not in out and "RESULT: a frame was read" not in out:
-        return None, "oos-mho-live read no frame"
-    time.sleep(8)
+    print(f"mho-test: starting the acquisition, {variant} (about a minute)", flush=True)
+    if cmd is None:
+        # rcS starts oos-ui again 2 s after it ended, with the board's arguments it had (--hw)
+        rc, out = ssh(host, "grep -q -- --hw /tmp/oos-ui.args && killall oos-ui")
+        raw.write(f"\n==== oos-ui again, {variant}\n{out}\n")
+        if rc != 0:
+            return None, "oos-ui was not on the board (--hw)"
+        time.sleep(15)
+    else:
+        rc, out = ssh(host, cmd, timeout=600)
+        raw.write(f"\n==== {cmd}, variant {variant}\n{out}\n")
+        if "RESULT: IT MEASURES" not in out and "RESULT: a frame was read" not in out:
+            return None, f"{cmd} read no frame"
+        time.sleep(8)
     scope.connect()
     log = log_since(host, since)
     raw.write("".join(f"{line}\n" for line in log.splitlines() if "ADC capture" in line or "ADC sync delay" in line or "ADC core cal" in line))
@@ -336,9 +352,10 @@ def skew_of(x, rising):
     return [a - med for a in at], both
 
 
-def skew(scope, raw, rising, samples, label, records=10):
+def skew(scope, raw, rising, samples, label, records=10, keys=None):
     """Rows of --skew: `records` single records at 5 ns/div on the rising or falling edge, each phase's place; each
-    record's samples go to `samples` (one line `label k`, one line of hex bytes)."""
+    record's samples go to `samples` (one line `label k`, one line of hex bytes); each record's `skew_key` to
+    `keys` when given."""
     rows = []
     scope.w(f":TRIGger:EDGE:SLOPe {'POSitive' if rising else 'NEGative'}")
     for _ in range(records):
@@ -360,6 +377,8 @@ def skew(scope, raw, rising, samples, label, records=10):
             rows.append(f"no step in {len(data)} samples")
             continue
         at, both = r
+        if keys is not None:
+            keys.append(skew_key(at))
         rows.append(" ".join(f"{a:+6.1f}" for a in at) + f"   crossings {both}{other}")
     scope.w(":RUN")
     return rows
@@ -656,17 +675,23 @@ def main():
     p.add_argument("--eyes", action="store_true",
                    help="--skew's records in the default and with the data lines' taps at one reference line's window "
                    "(lines-ref), three starts each (mho-dev-85 or later; generator 1 to CH1)")
+    p.add_argument("--restarts", action="store_true",
+                   help="--skew's records after full, warm (no bring-up) and oos-ui-only restarts in turns: which part "
+                   "of the start sets the phases' shifts (mho-dev-87 or later; generator 1 to CH1)")
     p.add_argument("--slip", action="store_true",
                    help="the lanes' lags in the ADCs' test pattern 9 under slip words in 0x101c, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
     if a.duty and (a.pokes or a.source != "gen"):
         p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
-    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib, a.skewreg, a.eyes))) > 1:
-        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg, --calib, --skewreg and --eyes go one at "
-                "a time")
+    modes = (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib, a.skewreg, a.eyes, a.restarts)
+    if sum(map(bool, modes)) > 1:
+        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg, --calib, --skewreg, --eyes and "
+                "--restarts go one at a time")
+    if a.restarts and (a.variants or a.no_restart or a.starts):
+        p.error("--restarts goes without --variants, --starts and --no-restart")
     calib, skewreg_only = a.calib, a.skewreg
-    if a.calib or a.skewreg or a.eyes:
+    if a.calib or a.skewreg or a.eyes or a.restarts:
         a.skew = True
     nocable = a.pattern or a.slip or a.lanes or a.adcreg
     extra = [v for v in a.variants.split(",") if v]
@@ -686,7 +711,7 @@ def main():
              else ["default"] if a.calib or a.skewreg else ["default", "align-off"] + (["core-cal"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
     starts = a.starts or (3 if a.eyes else 2)
-    runs = [None] if a.no_restart else [k for _ in range(starts) for k in kinds]
+    runs = [None] if a.no_restart else RESTARTS if a.restarts else [k for _ in range(starts) for k in kinds]
     if nocable:
         print("Nothing needs to be connected for --pattern, --slip, --lanes and --adcreg.")
     else:
@@ -699,13 +724,15 @@ def main():
     lines.append(f"{'start':<6}{'variant':<14}{'align':<16}{'step':<22}{'rate':<10}{'frames':>7}{'right':>7}"
                  f"{'wrong':>7}{'none':>6}{'drop':>6}  {'freq':<10}{'top':<8}{'base':<8}verdict")
     tally = {}
+    shifts_before = shifts_full = None
     for n, variant in enumerate(runs, 1):
         name = variant or "running"
         if variant is None:
             scope.connect(tries=3)
             words = "-"
         else:
-            words, err = start(a.host, scope, variant, raw)
+            words, err = (start(a.host, scope, variant, raw, RESTART_CMD[variant]) if a.restarts else
+                          start(a.host, scope, variant, raw))
             if err:
                 lines.append(f"{n:<6}{name:<14}{err}")
                 tally.setdefault(name, []).append(False)
@@ -764,9 +791,23 @@ def main():
             if skewreg_only:
                 for r in skewreg(scope, a.host, raw, samples, f"{n} {name}", mid):
                     lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
+            keys = []
             for rising in (() if skewreg_only else (True, False)):
-                for r in skew(scope, raw, rising, samples, f"{n} {name} {'rise' if rising else 'fall'}"):
+                for r in skew(scope, raw, rising, samples, f"{n} {name} {'rise' if rising else 'fall'}", keys=keys):
                     lines.append(f"{n:<6}{name:<14}{words:<16}{'rise' if rising else 'fall':<6}{r}")
+            if a.restarts and keys:
+                key = keys[0]
+                alike = all(same_shifts(k, key) for k in keys)
+                verdicts = [f"records alike {'yes' if alike else 'no'}"]
+                if shifts_before is not None:
+                    verdicts.append(f"as the start before {'yes' if same_shifts(key, shifts_before) else 'no'}")
+                if shifts_full is not None:
+                    verdicts.append(f"as the last full start {'yes' if same_shifts(key, shifts_full) else 'no'}")
+                lines.append(f"{n:<6}{name:<14}{words:<16}shifts " + " ".join(f"{v:+d}" for v in key) + "   "
+                             + ", ".join(verdicts))
+                shifts_before = key
+                if name == "full":
+                    shifts_full = key
             if calib:
                 lanes("pattern 9 after")
             scope.w(":CHANnel1:SCALe 1")
