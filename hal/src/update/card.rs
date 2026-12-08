@@ -338,3 +338,41 @@ impl Card {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rejected raw writes at the edges of the data partition leave it and both guard sectors as they were.
+    /// The card is a sparse regular file in the temp directory; no device is touched.
+    #[test]
+    fn rejected_writes_keep_the_data_partition_and_its_guard_sectors() {
+        let path = std::env::temp_dir().join(format!("oos-card-data-boundary-{}", std::process::id()));
+        let mut image = OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+        let mut card = Card::open(&path, true).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let sector = SECTOR as usize;
+        let data_len = (ACTIVE.layout.oosdata_sectors * SECTOR) as usize;
+        let start = OOSDATA_LBA * SECTOR;
+        let mut original = vec![0x5a; data_len + 2 * sector];
+        original[..sector].fill(0xc3);
+        original[sector + data_len..].fill(0x3c);
+        image.seek(SeekFrom::Start(start - SECTOR)).unwrap();
+        image.write_all(&original).unwrap();
+        image.seek(SeekFrom::Start(PARM_LBA * SECTOR)).unwrap();
+        write!(image, "PARM {}", ACTIVE.parm_marks.join(" ")).unwrap();
+        card.check_layout().unwrap();
+
+        let payload = [0xa5; SECTOR as usize];
+        for area in ["boot", "recovery", "rollback", "fallback", "data", "oosdata", "backup"] {
+            assert!(card.write_checked(area, start, &payload).is_err(), "{area} at the start of the data partition");
+        }
+        assert!(card.write_checked("rollback", start - SECTOR, &[0; SECTOR as usize + 1]).is_err());
+        assert!(card.write_checked("fallback", start - SECTOR, &[0; SECTOR as usize + 1]).is_err());
+        assert!(card.write_checked("data", start + data_len as u64 - SECTOR, &payload).is_err());
+        let after = card.read(OOSDATA_LBA - 1, original.len()).unwrap();
+        let changed = after.iter().zip(&original).position(|(a, b)| a != b);
+        assert_eq!(changed, None, "first changed byte, counted from the lower guard sector");
+    }
+}
