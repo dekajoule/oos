@@ -49,6 +49,8 @@ pub(crate) struct FastPath {
     /// of the drawing: adding the collected frames to the maps (ms), frames a call (smoothed)
     pub t_fold: f32,
     pub n: f32,
+    /// the merge's wait for a batch due in the step (ms, smoothed; `Pipe::await_due`), a part of `FrameTimes::step`
+    pub wait: f32,
     /// the collected differences per channel (`fastdraw::diff_span`), zero between screens
     acc: [Vec<u16>; NCH],
 }
@@ -63,6 +65,7 @@ impl Default for FastPath {
             t_ab: (0.0, 0.0),
             t_fold: 0.0,
             n: 0.0,
+            wait: 0.0,
             acc: Default::default(),
         }
     }
@@ -329,10 +332,10 @@ impl StepTake {
     }
 
     /// Whether a record the workers draw stands in for its batch (`Ui::step_commit`): the step's merge brought no batch
-    /// while the workers still draw theirs (`late`), nothing renewed the picture yet this step, the picture is replaced
-    /// by the next record (`minimum` persistence), the screen draws records from their frames (`frames`: the fast path,
-    /// not the Average), and the picture has at most `STAND_IN_MAPS` maps (`maps`: the channels shown, twice with the
-    /// zoom).
+    /// while the workers still draw theirs (`late`; nor in its wait for a batch due, `Pipe::await_due`), nothing
+    /// renewed the picture yet this step, the picture is replaced by the next record (`minimum` persistence), the screen draws
+    /// records from their frames (`frames`: the fast path, not the Average), and the picture has at most
+    /// `STAND_IN_MAPS` maps (`maps`: the channels shown, twice with the zoom).
     fn stands_in(&self, minimum: bool, frames: bool, maps: usize) -> bool {
         self.late && self.renew == Renew::Clear && minimum && frames && maps <= STAND_IN_MAPS
     }
@@ -763,6 +766,14 @@ impl Ui {
         }
         // batch mode: the other frames of the batches, drawn by the deposit workers (drawpipe.rs)
         if let Some(p) = crate::drawpipe::pipe() {
+            // nothing new drawn yet while a batch due in this step is still drawn: the merge waits for it, asleep,
+            // within the step's room (the rest of the step, drawing and showing the picture), and shows it now
+            let t1 = std::time::Instant::now();
+            if take.late && n == 0 {
+                let own = (self.times.step - self.fast.wait).max(0.0) + self.times.render + self.times.present;
+                p.await_due((own * 1e6) as u64);
+            }
+            self.fast.wait += 0.05 * (t1.elapsed().as_secs_f32() * 1000.0 - self.fast.wait);
             let t1 = std::time::Instant::now();
             let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
             p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
