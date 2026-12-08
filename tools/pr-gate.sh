@@ -28,8 +28,14 @@
 #            Dependabot's pull requests that only move the commits of actions get no review and need none.
 #
 #   tools/pr-gate.sh NUMBER        one pull request
-#   tools/pr-gate.sh --all         every open one (the waits run out without an event)
+#   tools/pr-gate.sh --all         every open one (the waits run out without an event), each in a run of its own
 #   tools/pr-gate.sh --dry NUMBER  print the four answers, write nothing
+#
+# A status is written only when its commit does not already show that state and text for the context: GitHub keeps at
+# most 1000 statuses per commit and context and takes no more after that, and a run of --all every few minutes would
+# use them up on a pull request that stays open for days. A status GitHub does not take is an error (an `::error::`
+# line naming the pull request, the context and what the commit still shows) and the exit code is 1, but the other
+# answers and, with --all, the other pull requests are still written.
 #
 # Reads the pull request through GitHub's API and never its code. Needs gh (GH_TOKEN) and jq. OOS_REPO,
 # OOS_MAINTAINER and OOS_AGENT name another repository, maintainer and agent (defaults: $GITHUB_REPOSITORY, its owner
@@ -70,8 +76,7 @@ dry=0
 # and a run that ends on that leaves the four answers as they were
 tries=${OOS_API_TRIES:-3}
 
-# gh api, tried again after a failure, 3 s apart (OOS_API_WAIT); the output of the call that succeeded. A status
-# written twice is harmless: GitHub shows the newest of a context, and both say the same.
+# gh api, tried again after a failure, 3 s apart (OOS_API_WAIT); the output of the call that succeeded
 api() {
 	k=1
 	while ! out=$(gh api "$@"); do
@@ -101,11 +106,21 @@ ci_kept() {
 		--jq "[.artifacts[] | select(.name == \"$1\")] | length" 2>/dev/null || echo "${2:-1}"
 }
 
+# the newest status of each context on the commit, one `context<TAB>state<TAB>description` per line; set by one()
+posted=
+tab=$(printf '\t')
+# 1 when GitHub did not take a status
+failed=0
 status() { # status SHA CONTEXT STATE TEXT
 	if [ $dry = 1 ]; then
 		printf '%-7s %-8s %s\n' "$2" "$3" "$4"
-	else
-		api --method POST "repos/$repo/statuses/$1" -f context="$2" -f state="$3" -f description="$4" >/dev/null
+	elif printf '%s\n' "$posted" | grep -Fxq "$2$tab$3$tab$4"; then
+		: # the commit says so already
+	elif ! api --method POST "repos/$repo/statuses/$1" -f context="$2" -f state="$3" -f description="$4" >/dev/null; then
+		# a success that no longer holds must not pass unseen: the run fails and says what the commit still shows
+		was=$(printf '%s\n' "$posted" | awk -F "$tab" -v c="$2" '$1 == c { print $2 ": " $3 }')
+		echo "::error::#$n: GitHub took no status $2 = $3 ($4) for $1; it still shows ${was:-nothing}" >&2
+		failed=1
 	fi
 }
 
@@ -114,6 +129,10 @@ one() {
 	run=
 	pr=$(api "repos/$repo/pulls/$n")
 	sha=$(printf '%s' "$pr" | jq -r .head.sha)
+	# what the commit shows now (not read: every status is written)
+	posted=
+	[ $dry = 1 ] || posted=$(api "repos/$repo/commits/$sha/status?per_page=100" \
+		--jq '.statuses[] | [.context, .state, (.description // "")] | @tsv' 2>/dev/null || true)
 	author=$(printf '%s' "$pr" | jq -r .user.login)
 	here=$(printf '%s' "$pr" | jq -r '.head.repo.full_name == .base.repo.full_name')
 	labels=$(printf '%s' "$pr" | jq -r '[.labels[].name] | join(" ")')
@@ -248,10 +267,18 @@ one() {
 	else
 		status "$sha" unit success "nothing that needs a scope"
 	fi
+	return $failed
 }
 
 case ${1:-} in
---all) for n in $(api --paginate "repos/$repo/pulls?state=open" --jq '.[].number'); do one "$n"; done ;;
+--all)
+	# each pull request in a run of its own: one that fails leaves the others answered
+	missed=
+	for n in $(api --paginate "repos/$repo/pulls?state=open" --jq '.[].number'); do
+		sh "$0" "$n" || missed="$missed #$n"
+	done
+	[ -z "$missed" ] || { echo "::error::the gate is not up to date for$missed" >&2; exit 1; }
+	;;
 --dry) dry=1; one "${2:?number}" ;;
 '' | -*) echo "usage: $0 NUMBER | --all | --dry NUMBER" >&2; exit 2 ;;
 *) one "$1" ;;
