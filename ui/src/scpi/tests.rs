@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::ui::testkit::{q as line, scpi_session as session};
 
+mod bandwidth;
 mod budget;
 mod decode;
 mod measure;

@@ -183,8 +183,8 @@ If the source of an analyser is switched off, choose another one in its Settings
 The bandwidth test measures the whole record of its source in the background, at most twice a second, so a deep record
 does not slow the screen down. While the result of a newer record is computed or waits, the page shows the last one
 with `updating` beside its title; after STOP or a Single the last record is measured too. Changing a setting of the
-test stops that computation. Over SCPI, `:BANDwidth:ITEM?` answers a record of
-more than 65536 points from this page's result of the same record, so keep the page open on that source.
+test stops that computation. Over SCPI, `:BANDwidth:ITEM?` measures a record of more than 65536 points in the same
+background, page open or not, and answers within 3 s (set your client's timeout above that).
 
 The Bode plot shows the gain above and the phase below over the frequency. **Sweep** (Lin or Log) spaces the
 frequencies of the sweep in equal steps or at an equal ratio, and the frequency axis follows it: linear with lines at
