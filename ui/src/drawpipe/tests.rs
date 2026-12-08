@@ -1910,24 +1910,23 @@ fn the_newest_record_is_drawn_only_under_the_view_that_admitted_it() {
     }
 }
 
-// The frame-loop tests of the newest record inside its batch (step 2a).
-mod newest;
-
-// The frame-loop tests of the whole-batch barrier (step 3c).
+// The frame-loop tests of the newest record inside its batch (step 2a) and of the whole-batch barrier (step 3c).
 mod barrier;
+mod newest;
 
 // The workers' trigger and the record path's on one frame (step 4: one refinement provenance). Test-only for
 // `board::boundary`: it reads frames through the board's decode, as the tests of this file do.
 #[cfg(test)]
 mod near;
 
-// A batch's picture in bands (step 6); marked for the board boundary check, which reads the codes view it takes.
+// On the workers' codes route: a batch's picture in bands (step 6), Dots (step 7) and the zoom (step 9) from the codes;
+// marked for the board boundary check, which reads the codes view they take (and the board's decode).
 #[cfg(test)]
 mod bands;
-
-// Dots from the codes on the workers (step 7); test-only for the board boundary check (it decodes as the board does).
 #[cfg(test)]
 mod dots;
+#[cfg(test)]
+mod zoom;
 
 // The software Average folded from the read-out words (step 10); test-only for the board boundary check.
 #[cfg(test)]

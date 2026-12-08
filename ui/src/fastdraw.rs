@@ -946,8 +946,9 @@ pub mod whole {
     /// A code off the map in a row table (`row_table`).
     const OFF: u16 = u16::MAX;
 
-    /// Row tables a thread keeps (`row_table`): one per channel of a view, 128 KiB each.
-    const ROW_TABLES: usize = 4;
+    /// Row tables a thread keeps (`row_table`): one per channel and picture of a view (the main picture and the zoom,
+    /// which has its own height), 128 KiB each: 1 MiB a thread for four channels with the zoom on.
+    const ROW_TABLES: usize = 2 * crate::model::NCH;
 
     /// The rows of every code under one scale and vertical mapping (`key`: the board's `volt`, `Codes::affine`,
     /// `Map::y_per_volt`, `Map::y0`, the map's height).

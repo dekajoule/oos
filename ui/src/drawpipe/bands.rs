@@ -8,9 +8,10 @@
 //! are the whole picture's (`fastdraw::deposit_lanes_band`: boundaries in global columns), so the bands put together
 //! are the picture `draw_frame` draws, pixel for pixel. At the barrier the bands go into one set for the screen
 //! (`Bands::gather`) and to the mailbox's spares for the next batch. The memory a batch draws into is one picture
-//! however many drawers draw it.
+//! however many drawers draw it. With the zoom on, the zoom picture is a second set of bands of the same batch
+//! (step 9), drawn from the same codes under the zoom's mapping and put together into the set's zoom maps.
 
-use super::{add_map, clear_map, ledger::Charge, Acc, Mail};
+use super::{add_map, clear_map, ledger::Charge, Acc, Dims, Mail};
 use crate::board::lock;
 use crate::fastdraw::Lane;
 use crate::model::NCH;
@@ -29,6 +30,67 @@ pub(super) fn columns(w: usize) -> impl Iterator<Item = Range<usize>> {
 
 /// A band: its columns of the picture and the maps of its channels.
 type Band = (Range<usize>, Mutex<[Vec<u16>; NCH]>);
+
+/// A `w` x `h` picture in bands: per band its columns and the maps of the channels on, `columns.len()` x `h` each,
+/// row-major.
+struct Picture {
+    w: usize,
+    h: usize,
+    bands: Vec<Band>,
+}
+
+impl Picture {
+    fn new((w, h): (usize, usize)) -> Picture {
+        let bands = columns(w).map(|c| (c, Mutex::new(std::array::from_fn(|_| Vec::new())))).collect();
+        Picture { w, h, bands }
+    }
+
+    /// The maps of the channels `used` there (cleared: a gather leaves them so).
+    fn fill(&mut self, used: &[bool; NCH]) {
+        for (cols, maps) in &mut self.bands {
+            let maps = maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (map, &on) in maps.iter_mut().zip(used) {
+                if on && map.is_empty() {
+                    *map = vec![0; cols.len() * self.h];
+                }
+            }
+        }
+    }
+
+    /// One frame's `lanes` into every band, from band `start` on: a band another drawer holds is taken after the
+    /// others.
+    fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize) {
+        let n = self.bands.len();
+        let draw = |i: usize, maps: &mut [Vec<u16>; NCH]| {
+            crate::fastdraw::deposit_lanes_band(maps, self.bands[i].0.clone(), self.h, lanes, 24)
+        };
+        // the bands held by another drawer, by index (a picture is at most 64 bands wide; any further band waits)
+        let mut later = 0u64;
+        for i in (0..n).map(|k| (start + k) % n) {
+            match self.bands[i].1.try_lock() {
+                Ok(mut m) => draw(i, &mut m),
+                Err(TryLockError::WouldBlock) if i < 64 => later |= 1 << i,
+                Err(TryLockError::WouldBlock) => draw(i, &mut lock(&self.bands[i].1)),
+                Err(TryLockError::Poisoned(e)) => panic!("a band's drawer panicked: {}", e),
+            }
+        }
+        while later != 0 {
+            let i = later.trailing_zeros() as usize;
+            later &= later - 1;
+            draw(i, &mut lock(&self.bands[i].1));
+        }
+    }
+
+    /// The bands added into the maps `into` of the whole picture (the channels `used`), and cleared.
+    fn gather(&mut self, into: &mut [Vec<u16>; NCH], used: &[bool; NCH]) {
+        for (cols, maps) in &mut self.bands {
+            let maps = maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for c in (0..NCH).filter(|&c| used[c]) {
+                add_band(&mut into[c], self.w, cols.clone(), &mut maps[c]);
+            }
+        }
+    }
+}
 
 /// What the frames drawn into bands counted: frames, the ones that found their trigger, the trigger statistics.
 #[derive(Default)]
@@ -49,70 +111,55 @@ impl Counts {
     }
 }
 
-/// One picture of a batch in bands of columns, drawn under view generation `gen` on a `w` x `h` picture: per band its
-/// columns and the maps of the channels on (`used`), `columns.len()` x `h` each, row-major; what its frames counted;
-/// its charge to `Owner::Contribution` (a set drawn into, `ledger`).
+/// One picture of a batch in bands of columns, drawn under view generation `gen`: the main picture and, with the zoom
+/// on, the zoom picture, each with the maps of the channels on (`used`); what its frames counted; its charge to
+/// `Owner::Contribution` (a set drawn into, `ledger`; one for both pictures, as a drawer's own set).
 pub(super) struct Bands {
     pub gen: u64,
-    w: usize,
-    h: usize,
     used: [bool; NCH],
-    bands: Vec<Band>,
+    main: Picture,
+    zoom: Option<Picture>,
     counts: Mutex<Counts>,
     charge: Option<Charge>,
 }
 
 impl Bands {
-    /// Bands for view `gen` of a `w` x `h` picture with the channels `used` on, from `spare` when it has the size,
-    /// cleared, charged with `charge`.
-    pub fn new(spare: Option<Bands>, gen: u64, (w, h): (usize, usize), used: [bool; NCH], charge: Charge) -> Bands {
+    /// Bands for view `gen` of the main and zoom pictures `dims` (the zoom (1, 1) when off: no zoom bands) with the
+    /// channels `used` on, from `spare` when it has the sizes, cleared, charged with `charge`.
+    pub fn new(spare: Option<Bands>, gen: u64, dims: Dims, used: [bool; NCH], charge: Charge) -> Bands {
         let mut b = match spare {
-            Some(b) if (b.w, b.h) == (w, h) => b,
+            Some(b) if b.dims() == dims => b,
             _ => {
-                let bands = columns(w).map(|c| (c, Mutex::new(std::array::from_fn(|_| Vec::new())))).collect();
-                Bands { gen, w, h, used: [false; NCH], bands, counts: Default::default(), charge: None }
+                let zoom = (dims.1 != (1, 1)).then(|| Picture::new(dims.1));
+                let (counts, charge) = (Default::default(), None);
+                Bands { gen, used: [false; NCH], main: Picture::new(dims.0), zoom, counts, charge }
             }
         };
-        for (cols, maps) in &mut b.bands {
-            let maps = maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (map, &on) in maps.iter_mut().zip(&used) {
-                if on && map.is_empty() {
-                    *map = vec![0; cols.len() * h];
-                }
-            }
+        b.main.fill(&used);
+        if let Some(z) = &mut b.zoom {
+            z.fill(&used);
         }
         (b.gen, b.used, b.charge) = (gen, used, Some(charge));
         *b.counts.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Counts::default();
         b
     }
 
-    /// The picture's size.
-    pub fn dims(&self) -> (usize, usize) {
-        (self.w, self.h)
+    /// The sizes of the main and the zoom pictures ((1, 1) for the zoom without its bands), as `View::dims`.
+    pub fn dims(&self) -> Dims {
+        ((self.main.w, self.main.h), self.zoom.as_ref().map_or((1, 1), |z| (z.w, z.h)))
     }
 
-    /// One frame's `lanes` (the channels on, mapped on the whole picture) into every band, from band `start` on:
+    /// One frame's `lanes` (the channels on, mapped on the whole main picture) into every band, from band `start` on:
     /// a band another drawer holds is taken after the others. Cost: the column pass of the frame, split over the
     /// bands, and a lock per band.
     pub fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize) {
-        let n = self.bands.len();
-        let draw = |i: usize, maps: &mut [Vec<u16>; NCH]| {
-            crate::fastdraw::deposit_lanes_band(maps, self.bands[i].0.clone(), self.h, lanes, 24)
-        };
-        // the bands held by another drawer, by index (a picture is at most 64 bands wide; any further band waits)
-        let mut later = 0u64;
-        for i in (0..n).map(|k| (start + k) % n) {
-            match self.bands[i].1.try_lock() {
-                Ok(mut m) => draw(i, &mut m),
-                Err(TryLockError::WouldBlock) if i < 64 => later |= 1 << i,
-                Err(TryLockError::WouldBlock) => draw(i, &mut lock(&self.bands[i].1)),
-                Err(TryLockError::Poisoned(e)) => panic!("a band's drawer panicked: {}", e),
-            }
-        }
-        while later != 0 {
-            let i = later.trailing_zeros() as usize;
-            later &= later - 1;
-            draw(i, &mut lock(&self.bands[i].1));
+        self.main.draw(lanes, start);
+    }
+
+    /// `draw` into the zoom picture's bands, the `lanes` mapped on the whole zoom picture; nothing without them.
+    pub fn draw_zoom(&self, lanes: &[Option<Lane>; NCH], start: usize) {
+        if let Some(z) = &self.zoom {
+            z.draw(lanes, start);
         }
     }
 
@@ -137,7 +184,7 @@ impl Bands {
             }
             return None;
         }
-        let dims = ((self.w, self.h), (1, 1));
+        let dims = self.dims();
         let mut a = match spare {
             Some(mut a) if a.dims() == dims => {
                 a.reset(self.gen);
@@ -146,11 +193,9 @@ impl Bands {
             _ => Acc::new(self.gen, dims),
         };
         a.used = self.used;
-        for (cols, maps) in &mut self.bands {
-            let maps = maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for c in (0..NCH).filter(|&c| self.used[c]) {
-                add_band(&mut a.ph.map[c], self.w, cols.clone(), &mut maps[c]);
-            }
+        self.main.gather(&mut a.ph.map, &self.used);
+        if let Some(z) = &mut self.zoom {
+            z.gather(&mut a.phz.map, &self.used);
         }
         a.clean = false;
         (a.frames, a.triggered, a.edges, a.off) = (counts.frames, counts.triggered, counts.edges, counts.off);
@@ -178,9 +223,9 @@ impl Mail {
     /// Band sets kept for reuse at most: a few batches in flight.
     pub(super) const BAND_SPARES: usize = 4;
 
-    /// Bands for view `gen` of a `w` x `h` picture with the channels `used` on, charged as a contribution first (one
-    /// picture for the batch, whoever draws it); None when the ledger refuses that charge.
-    pub(super) fn take_bands(&mut self, gen: u64, dims: (usize, usize), used: [bool; NCH]) -> Option<Bands> {
+    /// Bands for view `gen` of the main and zoom pictures `dims` with the channels `used` on, charged as a
+    /// contribution first (one picture for the batch, whoever draws it); None when the ledger refuses that charge.
+    pub(super) fn take_bands(&mut self, gen: u64, dims: Dims, used: [bool; NCH]) -> Option<Bands> {
         let charge = self.ledger.charge(crate::drawpipe::ledger::Owner::Contribution)?;
         let i = self.bands.iter().position(|b| b.dims() == dims);
         let spare = i.map(|i| self.bands.swap_remove(i));
@@ -191,8 +236,11 @@ impl Mail {
         Some(Bands::new(spare, gen, dims, used, charge))
     }
 
-    /// Bands put together into their set (`Bands::gather`, the batch whole) and kept for the next batch.
+    /// Bands put together into their set (`Bands::gather`, the batch whole) and kept for the next batch. Spares of other
+    /// sizes (the view before the zoom went on, off or changed size) are let go: `take_bands` would never reuse them.
     pub(super) fn keep_bands(&mut self, b: Bands) {
+        let dims = b.dims();
+        self.bands.retain(|s| s.dims() == dims);
         if self.bands.len() < Self::BAND_SPARES {
             self.bands.push(b);
         }

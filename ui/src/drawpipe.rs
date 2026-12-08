@@ -411,12 +411,13 @@ impl Batch {
         share.map(|s| (i..end, s))
     }
 
-    /// The batch's picture in bands for view `v` (step 6), made the first time, charged as a contribution; None when
-    /// the ledger refuses that charge or another view made it (then the frame takes a drawer's own set).
+    /// The batch's picture in bands for view `v` (step 6; with the zoom on its zoom picture too, step 9), made the
+    /// first time, charged as a contribution; None when the ledger refuses that charge or another view made it (then
+    /// the frame takes a drawer's own set).
     fn bands(&self, v: &View) -> Option<&bands::Bands> {
         let used = std::array::from_fn(|c| v.m.ch[c].on);
-        let b = self.bands.get_or_init(|| Mail::lock(&self.mail).take_bands(v.gen, (v.w, v.h), used));
-        b.as_ref().filter(|b| b.gen == v.gen && b.dims() == (v.w, v.h))
+        let b = self.bands.get_or_init(|| Mail::lock(&self.mail).take_bands(v.gen, v.dims(), used));
+        b.as_ref().filter(|b| b.gen == v.gen && b.dims() == v.dims())
     }
 
     /// Of the claimed frames `r`, those to draw under view generation `gen`: the newest record leaves when another
@@ -1562,7 +1563,8 @@ type TakeSet<'a> = &'a mut dyn FnMut() -> Option<Acc>;
 /// Frames `r` of batch `b` (in `lease`) decoded into `f` and drawn, their per-frame measurements folded; returns how
 /// many (the others are left out under `NoBuffer`). On the codes route a frame without per-frame measurements goes into
 /// the batch's picture in bands (`Batch::bands`, from band `start` on: step 6), else into the drawer's own set `a`,
-/// taken with `take` the first time one is needed.
+/// taken with `take` the first time one is needed. With the zoom on, the codes route draws the zoom picture from the
+/// same words where it is dense too (step 9), else the frame is decoded for both pictures.
 fn draw_range(
     b: &Batch,
     lease: &Lease,
@@ -1574,22 +1576,26 @@ fn draw_range(
 ) -> usize {
     let (bytes, counters) = (lease.get().bytes(), b.counters);
     // a large frame, and every frame of a Dots view without per-frame measurements, is drawn from its read-out words
-    // where the board has a view of them, and measured from them (not with the zoom, which draws the decoded frame a
-    // second time); into the batch's bands only lines without per-frame measurements, the rest into a drawer's own set
-    let codes = v.zoom.is_none();
+    // where the board has a view of them, and measured from them; into the batch's bands only lines without per-frame
+    // measurements, the rest into a drawer's own set
     let banding = crate::framestats::folds_for(&v.m).is_empty();
     let (mut banded, mut drawn) = (bands::Counts::default(), 0);
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
-        let lay = (codes && (chunk.len() >= CODES_MIN_BYTES || (banding && v.m.dots.yt())))
+        let lay = (chunk.len() >= CODES_MIN_BYTES || (banding && v.m.dots.yt()))
             .then(|| b.codes.as_ref().and_then(|c| c(chunk, f)))
-            .flatten();
+            .flatten()
+            // the zoom picture from the same words where it is dense (step 9); a sparse zoom decodes the frame
+            .filter(|_| v.zoom.as_ref().is_none_or(|(zm, zw, _)| codes_route(zm, f, *zw).is_some()));
         if let Some(l) = &lay {
             // Dots keep the drawer's own set: they join the bands later (step 7 left it)
             let set = (banding && !v.m.dots.yt()).then(|| codes_route(&v.m, f, v.w)).flatten().and_then(|_| b.bands(v));
             if let Some(set) = set {
                 let st = Some(Stats { edges: &mut banded.edges, off: &mut banded.off });
                 if let Some(t) = codes_frame((v.w, v.h), &v.m, f, (chunk, l), st, |lanes| set.draw(lanes, start)) {
+                    if let Some((zm, zw, zh)) = &v.zoom {
+                        codes_frame((*zw, *zh), zm, f, (chunk, l), None, |lanes| set.draw_zoom(lanes, start));
+                    }
                     (banded.frames, banded.triggered, drawn) =
                         (banded.frames + 1, banded.triggered + t as u64, drawn + 1);
                     continue;
@@ -1604,6 +1610,9 @@ fn draw_range(
         if let Some(l) = &lay {
             let st = Stats { edges: &mut a.edges, off: &mut a.off };
             if let Some(t) = draw_frame_codes(&mut a.ph, &v.m, f, chunk, l, Some(st)) {
+                if let Some((zm, ..)) = &v.zoom {
+                    draw_frame_codes(&mut a.phz, zm, f, chunk, l, None);
+                }
                 a.triggered += t as u64;
                 measure::fold(a, b, i, f, &measure::CodeSamples { bytes: chunk, lay: l }, &v.m, counters);
                 a.frames += 1;
