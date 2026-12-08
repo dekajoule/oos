@@ -163,7 +163,9 @@ the phases' median, and how often the whole stream crosses it near the step (1 w
 between the ADC cores, per start and variant (about 2 minutes per start, default and `align-off`). From mho-dev-76 on it
 also writes every record's samples to `samples.txt` (attach it too), and a record on the other slope's step is
 measured on that step. From mho-dev-79 on `--skew` also runs the variant `core-cal`, whose start runs each ADC core's
-own calibration (`/oos/mho-adc-core-cal`); `raw.txt` holds its log line. `--pattern` (from mho-dev-80 on, no cable
+own calibration (`/oos/mho-adc-core-cal`); `raw.txt` holds its log line. The script of the `oos-mho` branch puts the
+square's middle at the screen's centre for those records (CH1's offset), and every run with the generator first writes
+CH1's mean with generator 1 off. `--pattern` (from mho-dev-80 on, no cable
 needed) stops four records at 4 GSa/s of each of four sources: the normal data, the FPGA's ramp in place of the samples
 (0x1004 bit 12 through `/oos/mho-poke`) and the ADCs' two test patterns (`/oos/mho-adc-pattern` with 5 or 9). For the
 ramp it gives each of the sixteen phases' distance from a straight line in samples (0 when the phases are in step), for

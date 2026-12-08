@@ -166,8 +166,9 @@ def start(host, scope, variant, raw):
     return (words.group(1) if words else "-"), None
 
 
-def setup(scope, gen, probe):
-    """CH1 alone at 1 V/div, the edge trigger in Normal at the middle of the square; returns the square's levels."""
+def setup(scope, gen, probe, notes=None):
+    """CH1 alone at 1 V/div, the edge trigger in Normal at the middle of the square; returns the square's levels. With
+    generator 1, CH1's mean with the output off goes to `notes` first: about 0 V unless CH1 itself sits off."""
     for c in (2, 3, 4):
         scope.w(f":CHANnel{c}:DISPlay OFF")
     for cmd in [":CHANnel1:DISPlay ON", f":CHANnel1:PROBe {probe}", ":CHANnel1:COUPling DC", ":CHANnel1:SCALe 1",
@@ -176,6 +177,10 @@ def setup(scope, gen, probe):
                 ":TRIGger:SWEep AUTO", ":TIMebase:MAIN:SCALe 0.0001", ":RUN"]:
         scope.w(cmd)
     if gen:
+        if notes is not None:
+            scope.w(":SOURce1:OUTPut OFF")
+            time.sleep(3)
+            notes.append(f"CH1 with generator 1 off: mean {scope.num(':MEASure:ITEM? VAVG,CHAN1')} V")
         for cmd in [":SOURce1:FUNCtion SQUare", f":SOURce1:FREQuency {FREQ}", ":SOURce1:VOLTage 1",
                     ":SOURce1:VOLTage:OFFSet 0", ":SOURce1:OUTPut ON"]:
             scope.w(cmd)
@@ -621,7 +626,9 @@ def main():
         if a.source == "gen" and not gen:
             print("mho-test: this unit has no generator; use --source comp", file=sys.stderr)
             return 2
-        levels = setup(scope, gen, probe)
+        notes = []
+        levels = setup(scope, gen, probe, notes)
+        lines.extend(f"{n:<6}{name:<14}{words:<16}{t}" for t in notes)
         if levels is None:
             lines.append(f"{n:<6}{name:<14}{words:<16}no square wave on CH1 (check the cable)")
             tally.setdefault(name, []).append(False)
@@ -630,8 +637,13 @@ def main():
         ok = True
         # every step of --pokes changes the time base from the one before, so the plan reads the poke file again
         if a.skew:
-            for c in [":CHANnel1:SCALe 0.2", ":TIMebase:MAIN:SCALe 5e-9", ":WAVeform:SOURce CHAN1",
-                      ":WAVeform:MODE RAW", ":WAVeform:FORMat BYTE"]:
+            # the square's middle at the screen's centre: at 0.2 V/div the screen spans 1.6 V, and a square that sits
+            # off 0 V (2.1 V below it on an MHO954, mho-dev-83, issue #4) would leave every sample at the screen's edge
+            mid = (levels[0] + levels[1]) / 2
+            lines.append(f"{n:<6}{name:<14}{words:<16}the square from {levels[1]:.3f} to {levels[0]:.3f} V; CH1 "
+                         f"offset {-mid:.3f} V for the records")
+            for c in [":CHANnel1:SCALe 0.2", f":CHANnel1:OFFSet {-mid:.3f}", ":TIMebase:MAIN:SCALe 5e-9",
+                      ":WAVeform:SOURce CHAN1", ":WAVeform:MODE RAW", ":WAVeform:FORMat BYTE"]:
                 scope.w(c)
             time.sleep(2)
             xinc = scope.q(":WAVeform:PREamble?").split(",")[4:5]
@@ -641,6 +653,7 @@ def main():
                 for r in skew(scope, raw, rising, samples, f"{n} {name} {'rise' if rising else 'fall'}"):
                     lines.append(f"{n:<6}{name:<14}{words:<16}{'rise' if rising else 'fall':<6}{r}")
             scope.w(":CHANnel1:SCALe 1")
+            scope.w(":CHANnel1:OFFSet 0")
             plan = []
         elif a.pokes:
             plan = pokes() + level_sweep(*levels)
