@@ -64,8 +64,9 @@ impl Owner {
 /// reservations cancelled before their batch was read; the records of the reservations not fed or given back yet
 /// (`reserved`, work admitted ahead of the next admission); the records numbered; the merges after their batches'
 /// target step, the steps they slipped in all, and the late merges by the first stage late (`presented`); the steps
-/// whose merge held whole batches while every scan-out buffer was in use (`wait_for_output`); the records of the
-/// batches merged into the picture no output has taken yet (`to_show`, `shown`).
+/// whose merge held whole batches while every scan-out buffer was in use (`wait_for_output`); the steps whose merge
+/// waited for a batch due in them, those whose batch came in the wait, and the time waited (`merge_waited`); the
+/// records of the batches merged into the picture no output has taken yet (`to_show`, `shown`).
 #[derive(Default)]
 pub struct Ledger {
     bound: [AtomicUsize; Owner::ALL.len()],
@@ -81,6 +82,7 @@ pub struct Ledger {
     slip: AtomicU64,
     late_by: [AtomicU64; Stage::ALL.len()],
     output_waits: AtomicU64,
+    merge_waits: [AtomicU64; 3],
     showing: Mutex<Vec<Arc<Record>>>,
 }
 
@@ -214,6 +216,30 @@ impl Ledger {
             let late = self.late.load(Ordering::Relaxed);
             eprintln!("oos-ui: merge held for the output: {} step(s) so far, {} late merge(s)", n, late);
         }
+    }
+
+    /// A step's merge waited `ns` for a batch due in it (`Pipe::await_due`); `whole`: a batch came in the wait. Logged
+    /// at the 1st, 2nd, 4th, ... with the share that came and the mean wait, so a unit's log tells the waits that pay
+    /// from those that only delay the picture.
+    pub fn merge_waited(&self, whole: bool, ns: u64) {
+        let [n, came, total] = &self.merge_waits;
+        let n = n.fetch_add(1, Ordering::Relaxed) + 1;
+        let came = came.fetch_add(whole as u64, Ordering::Relaxed) + whole as u64;
+        let total = total.fetch_add(ns, Ordering::Relaxed) + ns;
+        if n.is_power_of_two() {
+            let ms = total as f64 / n as f64 / 1e6;
+            eprintln!(
+                "oos-ui: merge waited for a due batch: {} step(s), {} came in the wait, {:.2} ms a wait",
+                n, came, ms
+            );
+        }
+    }
+
+    /// The steps whose merge waited for a batch due in them, and those whose batch came in the wait.
+    #[cfg(test)]
+    pub fn merge_waits(&self) -> (u64, u64) {
+        let [n, came, _] = &self.merge_waits;
+        (n.load(Ordering::Relaxed), came.load(Ordering::Relaxed))
     }
 
     /// The batches of a merge, in the picture the outputs take next: an output taking it (`shown`) stamps their
