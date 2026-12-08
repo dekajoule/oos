@@ -8,13 +8,15 @@
 #                                file whose content counts (the build script, a source of the tree), any other INPUT
 #                                is the name of a deps.lock line. The caller builds ARTIFACT again then
 #   dep_stamp ARTIFACT INPUT...  record what ARTIFACT was built from (ARTIFACT.stamp), at the end of a build
-# Functions keep variables to the dep_ prefix. dep_fetch runs in a subshell to keep its cleanup traps local.
+# Functions keep variables to the dep_ prefix. dep_fetch runs in a subshell to keep its cleanup traps local. The
+# caller sources tools/lib/portable.sh first.
+command -v oos_hash >/dev/null 2>&1 || { echo "rootfs/deps.sh: source tools/lib/portable.sh first" >&2; exit 1; }
 DEPS_LOCK="${DEPS_LOCK:-$here/deps.lock}"
 dep_line() {
 	awk -v n="$1" '!/^#/ && $1 == n { print; f = 1 } END { exit !f }' "$DEPS_LOCK" || { echo "deps.lock: no $1" >&2; return 1; }
 }
 dep_ver() { dep_line "$1" | awk '{ print $2 }'; }
-dep_sha256() { { shasum -a 256 "$1" 2>/dev/null || sha256sum "$1"; } | cut -d' ' -f1; }
+dep_sha256() { oos_hash sha256 "$1"; }
 dep_fetch() (
 	dep_l=$(dep_line "$1") || return 1
 	dep_sum=$(echo "$dep_l" | awk '{ print $3 }'); dep_url=$(echo "$dep_l" | awk '{ print $4 }')

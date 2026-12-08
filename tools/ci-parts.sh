@@ -64,7 +64,7 @@ if [ $all = 0 ]; then
 		# the helper, what oos-ui sends it and the scripts it draws; the kernels of the arm64 family (ADR 0083), whose
 		# test against the reference compares something only on an arm64 host
 		gpu/* | ui/src/gpu.rs | ui/tests/* | ui/src/board/*/kernels.rs | dsp/src/kernels.rs | \
-			.github/workflows/ci.yml | tools/ci-parts.sh | tools/lib/docker.sh) gpu=1 ;;
+			.github/workflows/ci.yml | tools/ci-parts.sh | tools/lib/docker.sh | tools/lib/portable.sh) gpu=1 ;;
 		esac
 		case $f in
 		'') ;;
