@@ -20,7 +20,8 @@
 //! under minimum persistence and with one channel draws it as the stand-in for its batch in a step whose merge brings
 //! none). A batch whose workers are still busy, frames of older settings and maps of an older mapping are dropped and counted (`board::pipe::Counters`). So that the first of these stays rare, the
 //! workers measure what a frame costs them and admit a batch before the acquisition thread arms it (`admit`, ADR
-//! 0088): as many frames as they draw in one screen step less those they have yet to claim, funded by the charge its
+//! 0088): as many frames as they draw in seven eighths of a screen step (`ledger::STEP_SHARE`: a whole batch takes time
+//! besides its drawing) less those they have yet to claim, funded by the charge its
 //! buffer takes when it is lent; the thread arms no more, and waits while they decline (ADR 0081). The buffers are
 //! charged in the one ledger (`ledger`, ADR 0098) while the workers read them and until the board takes
 //! them back, and a START waits until it proves none is still with a reader (`teardown`). The same ledger charges the
@@ -843,7 +844,8 @@ impl Pipe {
     }
 
     /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
-    /// ceiling (`ledger::ceiling`) for the workers, one screen step, what a frame cost them under the current mapping
+    /// ceiling (`ledger::ceiling`) for the workers, seven eighths of a screen step (`ledger::STEP_SHARE`), what a frame
+    /// cost them under the current mapping
     /// (`Cost::per_frame`: under a new one of the same kind the last cost scaled by the bytes of a record, else none and
     /// the legal minimum) and the frames they have not claimed yet, funded by a `Samples` charge among the board's
     /// pool. A batch armed

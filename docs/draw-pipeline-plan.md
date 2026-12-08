@@ -454,8 +454,10 @@ These changes are a plan only. Whole-path capacity and timing have not been veri
 Step 3b can split at the admission interface: first grant and pre-arm charge, then step targets and output ownership.
 
 **3b-1, landed: grant and pre-read charge.** The board asks `Workers::admit(cap, floor, pool, ahead)` for a fresh
-arm and again before prearm (`hw/plan.rs`). The ledger's `ceiling` is `min(cap, floor(W * P / c)) saturating_sub U`,
-with `P` from `pacing::period_ns`, `c` the view's measured cost (the plan while unmeasured; since 3b-2 the last
+arm and again before prearm (`hw/plan.rs`). The ledger's `ceiling` is `min(cap, floor(W * 7/8 P / c)) saturating_sub
+U`, with `P` from `pacing::period_ns` (seven eighths of it, `STEP_SHARE`, since 3c: a whole batch takes time besides
+its drawing, and batches further apart than the steps leave steps without a batch; at 4 ch 1 us on the unit about
+5.5 % of a step), `c` the view's measured cost (the plan while unmeasured; since 3b-2 the last
 comparable view's, else the legal minimum, below) and `U` the live
 `unclaimed` count. A zero cap, a ceiling below the board's legal minimum while records are still unclaimed, or a
 refused `Samples` charge declines. An idle pipe admits the legal minimum even above one step's capacity: indivisible
