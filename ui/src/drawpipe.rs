@@ -54,9 +54,13 @@ use std::time::{Duration, Instant};
 
 mod bands;
 pub mod ledger;
+mod maps;
 pub mod record;
 mod refine;
 use ledger::{Charge, Home, Ledger, Owner};
+#[cfg(test)]
+use maps::BLOCK;
+use maps::{add_map, clear_map, move_map};
 pub use refine::refine_edge;
 #[cfg(test)]
 use refine::WIDE;
@@ -1776,54 +1780,6 @@ fn work(rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mutex<Mail>, c
             lock(cost).note((v.gen, Some(Kind::of(&v)), b.fb as u64), drawn, ns.saturating_sub(took));
         }
     }
-}
-
-/// `dst` += `src`, saturating: one channel's map. A trace covers a small part of it: the blocks of `src` without
-/// counts are only read, `dst` there not at all (a fold or a clear on a small core is memory-bound: the reads and
-/// writes it leaves out are its time).
-/// Returns the pixels of the blocks it added.
-fn add_map(dst: &mut [u16], src: &[u16]) -> u64 {
-    let mut px = 0;
-    for (d, s) in dst.chunks_mut(BLOCK).zip(src.chunks(BLOCK)) {
-        if any_count(s) {
-            for (x, y) in d.iter_mut().zip(s) {
-                *x = x.saturating_add(*y);
-            }
-            px += d.len() as u64;
-        }
-    }
-    px
-}
-
-/// `dst` += `src` as `add_map`, and the blocks of `src` with counts zeroed while they are in the cache: `src` is
-/// clean afterwards.
-fn move_map(dst: &mut [u16], src: &mut [u16]) -> u64 {
-    let mut px = 0;
-    for (d, s) in dst.chunks_mut(BLOCK).zip(src.chunks_mut(BLOCK)) {
-        if any_count(s) {
-            for (x, y) in d.iter_mut().zip(s.iter_mut()) {
-                *x = x.saturating_add(std::mem::take(y));
-            }
-            px += d.len() as u64;
-        }
-    }
-    px
-}
-
-/// `m` cleared: only its blocks with counts are written.
-fn clear_map(m: &mut [u16]) {
-    for b in m.chunks_mut(BLOCK) {
-        if any_count(b) {
-            b.fill(0);
-        }
-    }
-}
-
-/// Pixels of a block of `add_map` and `clear_map`: two cache lines.
-const BLOCK: usize = 64;
-
-fn any_count(b: &[u16]) -> bool {
-    b.iter().fold(0, |a, &x| a | x) != 0
 }
 
 /// Workers where the cores are all alike (the host): two.
