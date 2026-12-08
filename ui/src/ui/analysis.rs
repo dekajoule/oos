@@ -104,8 +104,9 @@ pub struct State {
     pub watch: bool,
     pub watch_seen: Vec<String>,
     pub watch_t: f64,
-    /// bandwidth test (bwtest.rs): result, info line, time of the last update
+    /// bandwidth test (bwtest.rs): result, info line, time of the last update, the fold in the background
     pub bw: Option<oos_dsp::bandwidth::StepResponse>,
     pub bw_info: String,
     pub bw_t: f64,
+    pub bw_bg: super::bwtest::Background,
 }
