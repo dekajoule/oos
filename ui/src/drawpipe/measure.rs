@@ -64,7 +64,7 @@ impl crate::wave::Samples for CodeSamples<'_> {
         let n = self.lay.channel(self.bytes, c).n;
         NEAR.with(|v| {
             let v = &mut *v.borrow_mut();
-            let (a, b) = near_window(pre, n, seek.l);
+            let (a, b) = near_window(pre, n, seek);
             self.decode(c, a..b, v);
             if let Some((edge, _)) = edge_near_window(v, a, n, pre, seek, fits) {
                 return edge;
