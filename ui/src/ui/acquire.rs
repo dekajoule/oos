@@ -566,10 +566,14 @@ impl Ui {
         let zoom = self.m.zoom.then(|| self.zoom_draw_model());
         let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());
         let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
+        let epoch = self.statistics_epoch();
         let mut candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
         let request = candidate.as_mut().unwrap_or(&mut self.m);
         let final_done = self.src.hw_hold(request, hold, self.stop.final_req, needs_raw, self.stop.memory_hold, |m| {
             if let Some(p) = crate::drawpipe::pipe() {
+                // a pipe started after a clear of the statistics (the source was not hardware) knows the epoch before
+                // the view admits a batch
+                p.set_statistics(epoch);
                 p.set_view_zoom(fast.then_some(m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             }
         });
@@ -783,6 +787,9 @@ impl Ui {
             self.fast.wait += 0.05 * (t1.elapsed().as_secs_f32() * 1000.0 - self.fast.wait);
             let t1 = std::time::Instant::now();
             let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
+            // the statistics of batches fed before a clear of the statistics are left out (`drawpipe::stats_epoch`); the
+            // epoch is set before the view, so a batch the new view admits never carries the old one
+            p.set_statistics(self.statistics_epoch());
             p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             let phz = zoom.is_some().then_some(&mut self.phz);
             let d = p.merge(&mut self.ph, phz, &mut take.renew, &mut self.fast.edges, &mut self.fast.off);
@@ -803,6 +810,7 @@ impl Ui {
     /// accounted, without drawing them, as the stopped picture is the newest record's (`step_stopped_redraw`). A batch
     /// not whole yet is left out by a later stopped step, as one of another view.
     fn commit_stopped(&mut self, p: &crate::drawpipe::Pipe) {
+        p.set_statistics(self.statistics_epoch());
         let d = p.commit_stopped(&mut self.fast.edges, &mut self.fast.off);
         self.fold_merged(&d);
         self.counts.used += d.frames;
@@ -1184,7 +1192,8 @@ impl Ui {
                 if let Some(r) = take.raw_rec.take() {
                     if self.meas_bg.worker.is_some() {
                         self.meas_bg.want = true;
-                        self.meas_bg.pending = Some(r);
+                        self.meas_bg.want_epoch = self.statistics_epoch();
+                        self.meas_bg.pending = Some((r, self.statistics_epoch()));
                     } else {
                         self.measure_rec(&r);
                         (self.meas_bg.new, self.meas_bg.drawn) = (true, super::records::drawn_by_workers(Some(&r)));
@@ -1192,8 +1201,10 @@ impl Ui {
                 }
             } else if self.meas_bg.worker.is_some() {
                 // the result for the last record is still good when it comes after this one: `meas_bg.n` only
-                // changes where a result out becomes wrong (a clear, measuring here at once)
+                // changes where a result out becomes wrong (a clear, measuring here at once); one from before a
+                // statistics clear is shown but not counted (`Ui::statistics_epoch`)
                 self.meas_bg.want = true;
+                self.meas_bg.want_epoch = self.statistics_epoch();
                 // raw deep reads: this raw record is the one to measure, even when pair records (held) follow
                 // before the worker is free; measuring the newest then measured a pair record (Mean NaN live)
                 // (only a raw deep record: a clone of every record cost the screen rate, 26 instead of 27 frames a
@@ -1203,7 +1214,7 @@ impl Ui {
                     .and_then(|r| r.raw.as_ref())
                     .is_some_and(|r| crate::deepmeas::deep_raw_frame(&r.frame));
                 if raw_deep && crate::deepmeas::want(&self.m).is_some() {
-                    self.meas_bg.pending = self.last[0].clone();
+                    self.meas_bg.pending = self.last[0].clone().map(|r| (r, self.statistics_epoch()));
                 }
             } else {
                 self.measure_last();

@@ -115,7 +115,7 @@ impl BatchRun {
         guard.batch(false, false, unit_key(b, mask_map()));
         crate::board::policy::compress::note_batch_k(if raw_newest(b, &p) { b.compress } else { 1 });
         let (la_words, raw_frame, deep_want) = self.reads((state, bar, c2h), clock, out, (b, &p, count), cores);
-        unit_readings(state, bar, out, (b, &p), count, batch_ms);
+        unit_readings(state, bar, out, (b, &p, stamp), count, batch_ms);
         // hardware average: one frame, shown or not, the average cleared after a complete hold average
         let after = average(avg, (b, &p, count), self.dma.data(), bar);
         armed.took(b, &p, count);
@@ -500,86 +500,86 @@ fn optional_failed(out: &crate::board::HwShared, context: String, error: seq::Er
 }
 
 /// After a batch: the trigger status from the SCU's sticky bits, the mask unit's counters and the zone unit's status, for
-/// the UI (`Shared::trig_fired`, `mask`, `zone`).
+/// the UI (`Shared::trig_fired`, `mask`, `zone`), published together with the stamp of the batch's settings
+/// (`Shared::readings_stamp`): a batch read under settings the UI has left gives readings it does not take.
 fn unit_readings<B: Bus>(
     state: &mut seq::State,
     bar: &mut B,
     out: &crate::board::HwShared,
-    (b, p): (&Settings, &hz::Params),
+    (b, p, stamp): (&Settings, &hz::Params, u64),
     count: u32,
     batch_ms: f32,
 ) {
     // trigger status of this batch from the SCU's sticky bits, then the stock status clear, before the next
     // arm (prearm below) can record anything
-    if hw_status_on() {
+    let fired = hw_status_on().then(|| {
         let v = bar.rd(0x4034);
         bar.apply(&oos_hal::dho::scu::clear_status(v));
-        let f = match oos_hal::dho::scu::fired(v) {
+        match oos_hal::dho::scu::fired(v) {
             oos_hal::dho::scu::Fired::Trigger => Some(true),
             oos_hal::dho::scu::Fired::Forced => Some(false),
             oos_hal::dho::scu::Fired::None => None,
-        };
-        let mut g = lock(out);
-        g.trig_fired = Some((g.trig_fired.map_or(1, |x| x.0 + 1), f));
-    }
+        }
+    });
     // the mask unit's counters after every batch (docs/fork/hwmask.md)
     let mr = state.mask_ctrl().zip(b.hwmask.as_ref()).zip(state.mask_run).map(|((ctrl, m), run)| {
         let raw = oos_hal::dho::mask::read(bar, ctrl);
         (m.ch, run.0, ctrl, raw)
     });
-    {
-        let mut g = lock(out);
-        let n = g.mask.map_or(0, |r| r.n) + 1;
-        g.mask = mr.map(|(ch, slot, ctrl, raw)| crate::board::MaskRead {
-            ch,
-            slot,
-            ctrl,
-            raw: [raw.frames_lo, raw.frames_hi, raw.fails_lo, raw.fails_hi],
-            frames: raw.frames(),
-            fails: raw.fails(),
-            n,
-            scale: b.ch[ch].scale,
-            offset: b.ch[ch].offset,
-            gain: state.gain[ch],
-            points: p.memsel,
-            chans: b.mask,
-        });
-        // the table as loaded, for the column debug (`:SYSTem:DEBug:MASK:COLumns?`), when it changed
-        let table: Option<Vec<[u8; 4]>> = state
-            .mask_cols
-            .as_ref()
-            .filter(|_| mr.is_some())
-            .map(|t| t.iter().map(|k| [k.lo, k.hi, k.lo_en as u8, k.hi_en as u8]).collect());
-        if table.as_deref() != g.mask_table.as_deref().map(|t| &t[..]) {
-            g.mask_table = table.map(std::sync::Arc::new);
-        }
-    }
     // the zone unit's status and qualified-frame counter (docs/fork/hwzone.md)
     let zr = state
         .zone_ctrl()
         .zip(b.hwzone.as_ref())
         .zip(state.zone_run)
         .map(|((ctrl, z), run)| (z.ch, run.0, ctrl, oos_hal::dho::zone::read(bar, ctrl)));
-    {
-        let mut g = lock(out);
-        let n = g.zone.map_or(0, |r| r.n) + 1;
-        g.zone = zr.map(|(ch, slot, ctrl, r)| {
-            let c = r.counters;
-            crate::board::ZoneRead {
-                ch,
-                slot,
-                ctrl,
-                raw: [r.s4030, r.s4038, c.frames_lo, c.frames_hi, c.fails_lo, c.fails_hi],
-                frames: c.frames(),
-                armed: r.armed(),
-                pass: r.pass(),
-                in_cycle: r.in_cycle(),
-                state: r.state(),
-                n,
-                batch: (count, b.frames, batch_ms),
-            }
-        });
+    // the readings of one batch under one lock, with its stamp: the UI never takes one batch's lamp with another's
+    // counts
+    let mut g = lock(out);
+    g.readings_stamp = stamp;
+    if let Some(f) = fired {
+        g.trig_fired = Some((g.trig_fired.map_or(1, |x| x.0 + 1), f));
     }
+    let n = g.mask.map_or(0, |r| r.n) + 1;
+    g.mask = mr.map(|(ch, slot, ctrl, raw)| crate::board::MaskRead {
+        ch,
+        slot,
+        ctrl,
+        raw: [raw.frames_lo, raw.frames_hi, raw.fails_lo, raw.fails_hi],
+        frames: raw.frames(),
+        fails: raw.fails(),
+        n,
+        scale: b.ch[ch].scale,
+        offset: b.ch[ch].offset,
+        gain: state.gain[ch],
+        points: p.memsel,
+        chans: b.mask,
+    });
+    // the table as loaded, for the column debug (`:SYSTem:DEBug:MASK:COLumns?`), when it changed
+    let table: Option<Vec<[u8; 4]>> = state
+        .mask_cols
+        .as_ref()
+        .filter(|_| mr.is_some())
+        .map(|t| t.iter().map(|k| [k.lo, k.hi, k.lo_en as u8, k.hi_en as u8]).collect());
+    if table.as_deref() != g.mask_table.as_deref().map(|t| &t[..]) {
+        g.mask_table = table.map(std::sync::Arc::new);
+    }
+    let n = g.zone.map_or(0, |r| r.n) + 1;
+    g.zone = zr.map(|(ch, slot, ctrl, r)| {
+        let c = r.counters;
+        crate::board::ZoneRead {
+            ch,
+            slot,
+            ctrl,
+            raw: [r.s4030, r.s4038, c.frames_lo, c.frames_hi, c.fails_lo, c.fails_hi],
+            frames: c.frames(),
+            armed: r.armed(),
+            pass: r.pass(),
+            in_cycle: r.in_cycle(),
+            state: r.state(),
+            n,
+            batch: (count, b.frames, batch_ms),
+        }
+    });
 }
 
 /// The deposit workers' share of a batch (`BatchRun::share`), decided before a buffer is swapped in for them: its
