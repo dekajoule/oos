@@ -79,7 +79,8 @@ mod waveform;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 
-/// One bounded SCPI message, retained by its transport while *OPC? is pending.
+/// One bounded SCPI message, retained by its transport while *OPC? is pending or a query waits for a result of its
+/// record (`QueryFence`).
 #[derive(Default)]
 pub struct Program {
     commands: std::collections::VecDeque<(String, bool)>,
@@ -92,6 +93,10 @@ pub struct Program {
     invalid: bool,
     /// the room of the answer in the reply budget, which the transport gave it (`oos_remote::Room`)
     room: Option<oos_remote::Room>,
+    /// what its query waits for (`ui::QueryFence`): that query is at the front of `commands` and runs again
+    parked: Option<crate::ui::QueryFence>,
+    /// its queries answer at once, they cannot wait (the MCP tool)
+    at_once: bool,
 }
 impl Program {
     pub fn new(text: &str) -> Self {
@@ -130,6 +135,11 @@ impl Program {
             }
         }
         std::mem::take(&mut self.out)
+    }
+
+    /// Its query waits for a result of its record (`ui::QueryFence`).
+    pub(crate) fn parked(&self) -> bool {
+        self.parked.is_some()
     }
 }
 
@@ -483,8 +493,10 @@ impl Scpi {
                 (eof, closed) = (end.eof, end.closed);
             }
             // a program waiting for an operation (`*OPC?`) or for the room of its answer when the client went is not
-            // resumed: no later command of it runs, and the room of its answers so far is given back
-            if eof && self.clients[i].program.is_some() {
+            // resumed: no later command of it runs, and the room of its answers so far is given back. One whose query
+            // waits for a result of its record answers within its time (`QueryFence`), as a query is answered after
+            // the client closed its side
+            if eof && self.clients[i].program.as_ref().is_some_and(|p| !p.parked()) {
                 closed = true;
             }
             // a client still taking a reply gets its next one after it, so its replies keep their order and do not pile up
@@ -505,8 +517,9 @@ impl Scpi {
                 // there is one: kept from before, or made from the line just taken
                 let Some(mut program) = self.clients[i].program.take() else { break };
                 let Some(mut response) = self.poll_program(ui, cv, &mut program) else {
-                    // after the end of the input a program that would have to wait is dropped, and no later line runs
-                    if eof {
+                    // after the end of the input a program that would have to wait is dropped, and no later line runs;
+                    // one whose query waits for a result of its record stays for its time
+                    if eof && !program.parked() {
                         self.clients[i].buf.clear();
                     } else {
                         self.clients[i].program = Some(program);
@@ -524,7 +537,7 @@ impl Scpi {
             }
             let c = &mut self.clients[i];
             // at the end of its input a client leaves once every line it sent is answered and the replies are out
-            let ended = eof && (!c.out.is_empty() || c.buf.contains(&b'\n'));
+            let ended = eof && (!c.out.is_empty() || c.buf.contains(&b'\n') || c.program.is_some());
             if closed || c.buf.len() > MAX_LINE || (eof && !ended) {
                 self.clients.remove(i);
             } else {
@@ -553,7 +566,7 @@ impl Scpi {
         cv: &Canvas,
         line: &str,
     ) -> Result<(Vec<u8>, bool), &'static str> {
-        let mut program = Program::new(line);
+        let mut program = Program { at_once: true, ..Program::new(line) };
         match self.poll_program(ui, cv, &mut program) {
             Some(response) => Ok((response, program.has_reply)),
             None => {
@@ -660,6 +673,11 @@ impl Scpi {
                 }
             }
         }
+        // a query that waits for a result of its record (`QueryFence`) runs again once it is there or its time is up;
+        // until then nothing of the program runs, and it holds no reply room
+        if program.parked.as_ref().is_some_and(|fence| fence.waiting(ui)) {
+            return None;
+        }
         while let Some((command, new_line)) = program.commands.pop_front() {
             if new_line && program.has_reply {
                 program.separator = b'\n';
@@ -680,7 +698,13 @@ impl Scpi {
                     Appended::Overrun => break,
                     Appended::Wait { .. } => return None,
                 }
-            } else if let Some(response) = self.exec(ui, cv, &command) {
+            } else {
+                // a query that waits for a result of its record goes back to the front and runs again (`QueryFence`)
+                let Some(reply) = self.exec_or_wait(ui, cv, program, &command) else {
+                    program.commands.push_front((command, new_line));
+                    return None;
+                };
+                let Some(response) = reply else { continue };
                 match self.append_program_reply(program, response) {
                     Appended::Yes => {}
                     Appended::Overrun => break,
@@ -694,6 +718,25 @@ impl Scpi {
             }
         }
         Some(std::mem::take(&mut program.out))
+    }
+
+    /// `exec`, for a query that may read a result the background computes for its record (`ui::QueryFence`): None
+    /// when it waits for it, as `*OPC?` waits. It waits only while its program holds no reply room (nothing answered
+    /// before it), may wait (not the MCP tool), its time is not up and it queued no error; otherwise it answers what
+    /// there is, 9.9E37 for a result still to come.
+    fn exec_or_wait(&mut self, ui: &mut Ui, cv: &Canvas, program: &mut Program, cmd: &str) -> Option<Option<Vec<u8>>> {
+        let parked = program.parked.take();
+        let before = self.error_serial;
+        let (reply, fence) = ui.query_scope(parked, |ui| self.exec(ui, cv, cmd));
+        match fence {
+            Some(fence)
+                if !program.at_once && !program.has_reply && !fence.expired(ui) && self.error_serial == before =>
+            {
+                program.parked = Some(fence);
+                None
+            }
+            _ => Some(reply),
+        }
     }
 
     fn exec(&mut self, ui: &mut Ui, cv: &Canvas, cmd: &str) -> Option<Vec<u8>> {

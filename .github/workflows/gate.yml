@@ -5,6 +5,10 @@
 #
 # This workflow runs the scripts as they are on main, never code of the pull request: `pull_request_target` checks
 # out the base. Its token reads the repository and writes labels and statuses, nothing else.
+#
+# Since 2026-12-02 GitHub blocks `pull_request_target` in a public repository unless an Actions event policy of the
+# repository allows it (Settings, Actions, Policies); without one, the runs of this event end in `startup_failure`
+# and only the runs on a schedule, after CI and after a review keep the statuses up to date.
 name: Gate
 on:
   pull_request_target:

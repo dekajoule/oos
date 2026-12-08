@@ -1,15 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# oos-irq-place: with `perf.place = on` in the system settings, the xdma interrupts go to the little cores (cpu0-3,
+# oos-irq-place: unless `perf.place = off` in the system settings, the xdma interrupts go to the little cores (cpu0-3,
 # the A53 of the RK3399), so the transfer completions leave the A72 to the frame loop and the acquisition thread
 # (oos-ui placement.rs, docs/fork/perf-plan.md item 6). Run by `oos-board bring-up` once xdma is loaded; a no-op
-# without the setting, and it never fails the bring-up.
+# with `perf.place = off`, and it never fails the bring-up.
 # With poll_mode=1 (the default) the completions are polled by xdma's own per-CPU kernel threads, not by an
 # interrupt: then there is nothing to move and the script says so.
 # OOS_PROC, OOS_SYS: other roots for a test on the host.
 P=${OOS_PROC:-/proc}
 S=${OOS_SYS:-/sys}
-[ "$(/bin/oos-conf perf.place off 2>/dev/null)" = on ] || exit 0
+[ "$(/bin/oos-conf perf.place on 2>/dev/null)" = off ] && exit 0
 # the cores with less than the largest cpu_capacity, as a hex mask (shell arithmetic: the unit's busybox awk has no
 # math support, so `2 ^ c` fails there)
 max=0

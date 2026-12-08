@@ -10,6 +10,9 @@
 # `compare`, `waited`, `owner`, `unit` and `review` decide when the merge happens.
 #
 # No code of the pull request runs here; the job reads its title and commit messages.
+#
+# Since 2026-12-02 GitHub blocks `pull_request_target` in a public repository unless an Actions event policy of the
+# repository allows it (Settings, Actions, Policies); without one, nothing asks for the merge.
 name: Auto-merge
 on:
   pull_request_target:
