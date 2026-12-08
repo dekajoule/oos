@@ -16,9 +16,10 @@ pub const SCREEN_COLUMNS: f64 = 1000.0;
 /// `RAW_PERIOD`, and the FPGA still plays every sample of the record (assumed). Only the payload shrinks, by k. On the
 /// DHO924S (2026-12-07, Dots Auto, records/s compression on against off) k 3 lost 20 % (1 ch, 1 us/div, 14 k points)
 /// and k 15 gained 56 % (2 ch, 10 us/div, 70 k points). 12 keeps every view of k 15 and more (k 12, 8 % of the raw
-/// payload, k 15 7 %); it leaves raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5
-/// and 10 us/div) until a sweep shows that they gain. Every factor of 12 and more comes with at least 48 k samples on
-/// the screen (12 x 4 points x 1000 columns). A factor above 1 also needs `gains`.
+/// payload, k 15 7 %); it leaves raw the short records of k 3 to 6 (1 ch 1 and 2 us/div, 2 ch 2 us/div, 4 ch
+/// 5 us/div) until a sweep shows that they gain. A large raw frame has its own floor (`K_MIN_LARGE`, `k_min`). Every
+/// factor of 12 and more comes with at least 48 k samples on the screen (12 x 4 points x 1000 columns). A factor above
+/// 1 also needs `gains`.
 pub const K_MIN: u32 = 12;
 /// Smallest factor for a record whose raw frames are large (`LARGE_FRAME_BYTES`): there a raw batch holds few frames,
 /// each with the batch's fixed costs, and the factor buys frames per read. The fork's release v0.2.2 compressed 4 ch

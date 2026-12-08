@@ -77,8 +77,9 @@ the record (assumed); only the payload shrinks, by k. On the DHO924S (2026-12-07
 with compression on against `acq.compress = off`) k 3 lost 20 % (1 ch, 1 us/div, 14 k points: 5,698 against 7,091)
 and k 15 gained 56 % (2 ch, 10 us/div, 70 k points: 760 against 486). With `K_MIN` = 2 every k from 3 up compressed.
 12 keeps every view of k 15 and more and the 2 and 10 ms/div steps (k 12, 100 k points: 8 % of the raw payload against
-k 15's 7 %); it reads raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5 and
-10 us/div) until a sweep shows them gaining. A factor of 12 or more comes with at least 48 k samples on the screen.
+k 15's 7 %); it reads raw the short records of k 3 to 6 (1 ch 1 and 2 us/div, 2 ch 2 us/div, 4 ch 5 us/div) until a
+sweep shows them gaining. A factor of 12 or more comes with at least 48 k samples on the screen. 2 ch 5 us/div and
+4 ch 10 us/div (k 7) have large raw frames and compress from `K_MIN_LARGE` (below).
 
 Why `K_MIN_LARGE` is 7 for large raw frames: what a compressed batch costs is paid per batch, what it buys is frames
 per batch read. A short record already fills a batch read with many raw frames (1 ch 1 us/div: 28 kB, 142 a batch),
@@ -87,6 +88,13 @@ with the batch's fixed costs. The fork's release v0.2.2 (`K_MIN` 2) compressed 4
 records/s on the DHO924S (2026-12-08, parity gate, Dots Auto, compression and prearm on), where this tree read it raw
 and used 478 in the same run. This tree's k 7 there: not yet verified on hardware. 4 ch
 5 us/div (k 3) stays raw.
+
+Where k 7 to 11 now compresses (host plan, `settings`, every view `gains` admits): on the steps, 2 ch 5 us/div and
+3 or 4 ch 10 us/div (k 7), and CH2, CH3 or CH4 alone at 5 us/div (they play as a pair, 141 kB a frame); with a
+manual depth of 100 k or 1 M the same steps; with the fine time base every screen of k 7 to 11 on the 5 us to
+200 us steps (for instance 1 ch 2.25-3.8 us/div on the 5 us step, 45-76 us/div on the 100 us step with two played
+channels or more, 90-152 us/div on the 200 us step with three or four). No view of the runs that lost (1 ch 1 us/div,
+1 ch 100 and 200 us/div, 1 ms/div) changes.
 
 ### Where it gains
 
