@@ -702,10 +702,10 @@ fn a_flip_completed_before_the_step_frees_its_buffer_for_the_merge() {
 
 // Break it catches (review of #952: the set held for the output without a bound): while every scan-out buffer stays in
 // use (a helper frame whose collect failed keeps its buffer until the helper is reaped) the merge held whole batches
-// for ever, the set for the screen collecting each one's record without a bound and without the ledger knowing, the
-// used counts, the statistics and the accounting stopped with the picture.
+// for ever, the set for the screen collecting each one's record without a bound, the used counts, the statistics and
+// the accounting stopped with the picture.
 #[test]
-fn a_set_held_for_the_output_is_bounded_and_its_records_are_in_the_ledger() {
+fn a_set_held_for_the_output_is_bounded() {
     let (pipe, c, steps) = timed_pipe();
     let ledger = pipe.pool.ledger().clone();
     ledger.widen(Owner::Presentation, 3);
@@ -724,13 +724,15 @@ fn a_set_held_for_the_output_is_bounded_and_its_records_are_in_the_ledger() {
         batch(step);
         step += 1;
         assert_eq!((merge_once(&pipe).frames, ledger.output_waits()), (0, k), "held, step {}", k);
-        assert_eq!(ledger.held_for_output(), k as usize, "the records waiting for the output, step {}", k);
+        let waiting = Mail::lock(&pipe.mail).full.as_ref().map(|a| (a.batches, a.records.len()));
+        assert_eq!(waiting, Some((k as usize, k as usize)), "the batches waiting for the output, step {}", k);
     }
     // past the bound the merge goes on while the output still holds what it shows: every batch once, each accounted
     batch(step);
     let got = merge_once(&pipe);
     assert_eq!((got.frames, ledger.output_waits()), (5 * (OUTPUT_HOLD as u64 + 1), OUTPUT_HOLD as u64));
-    assert_eq!((ledger.held_for_output(), ledger.lateness().0), (0, OUTPUT_HOLD as u64), "all but the last late");
+    assert!(Mail::lock(&pipe.mail).full.is_none(), "none waiting");
+    assert_eq!(ledger.lateness().0, OUTPUT_HOLD as u64, "all but the last late");
     // the output still full: no hold again until a buffer was free
     batch(step + 1);
     assert_eq!((merge_once(&pipe).frames, ledger.output_waits()), (5, OUTPUT_HOLD as u64));
@@ -770,10 +772,14 @@ fn a_publication_moves_the_records_of_the_set_it_folds_into() {
 
 // Break it catches (review of #952, non-blocking: STOP may miss a set during publication): a whole batch whose maps a
 // drawer is folding into the set for the screen when STOP comes (the set out of the mailbox meanwhile) not committed
-// by the stopped step but left out by the next one, although it was whole at the STOP.
+// by the stopped step but left out by the next one, although it was whole at the STOP. The wait's bound is the test's
+// own (long: a descheduled drawer does not fail it), and the drawer gives up after `GUARD` (a stopped step that no
+// longer waits does not hang it).
 #[test]
 fn stop_commits_a_set_that_is_being_published() {
-    let (pipe, c, _) = timed_pipe();
+    const GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+    let (mut pipe, c, _) = timed_pipe();
+    pipe.publish_wait = 3 * GUARD;
     let (_, fed) = admit_and_feed(&pipe, c, 10);
     let mut helper = Helper::default();
     while pipe.help(&mut helper) {}
@@ -784,13 +790,15 @@ fn stop_commits_a_set_that_is_being_published() {
         mb.publishing += 1;
         mb.full.take().expect("the batch published")
     };
-    let pipe = Arc::new(pipe);
+    let (pipe, returned) = (Arc::new(pipe), Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let drawer = {
-        let pipe = pipe.clone();
+        let (pipe, returned) = (pipe.clone(), returned.clone());
         std::thread::spawn(move || {
-            // the drawer puts the set back once the stopped step waits for it
-            while pipe.stop_waits.load(Ordering::Relaxed) == 0 {
-                std::thread::yield_now();
+            // the drawer puts the set back once the stopped step waits for it, or gives up
+            let end = Instant::now() + GUARD;
+            while pipe.stop_waits.load(Ordering::Relaxed) == 0 && !returned.load(Ordering::Relaxed) {
+                assert!(Instant::now() < end, "the stopped step never waited");
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let mut mb = Mail::lock(&pipe.mail);
             mb.full = Some(set);
@@ -798,9 +806,59 @@ fn stop_commits_a_set_that_is_being_published() {
         })
     };
     let got = pipe.commit_stopped(&mut [0; 4], &mut (0.0, 0.0));
+    returned.store(true, Ordering::Relaxed);
     drawer.join().expect("the drawer");
     assert_eq!(got.frames, 10, "committed by the stopped step");
+    assert!(pipe.stop_waits.load(Ordering::Relaxed) > 0, "it waited for the publication");
     assert!(Mail::lock(&pipe.mail).full.is_none());
+}
+
+// Break it catches (`PUBLISH_WAIT`: a drawer that panicked in a publication never ends it): a stopped step that waits
+// for a publication without a bound, so the screen stops for good.
+#[test]
+fn a_publication_that_never_ends_stops_the_stopped_step_only_for_its_bound() {
+    let (mut pipe, c, _) = timed_pipe();
+    pipe.publish_wait = std::time::Duration::ZERO;
+    let (_, fed) = admit_and_feed(&pipe, c, 10);
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    drop(fed);
+    let set = {
+        let mut mb = Mail::lock(&pipe.mail);
+        mb.publishing += 1;
+        mb.full.take().expect("the batch published")
+    };
+    assert_eq!(pipe.commit_stopped(&mut [0; 4], &mut (0.0, 0.0)), Merged::default(), "nothing to commit");
+    assert_eq!(Mail::lock(&pipe.mail).publishing, 1, "the publication still in progress");
+    Mail::lock(&pipe.mail).keep(set);
+}
+
+// Break it catches (review of #952, round two: the bound on the set for the screen depended on its caller merging): a
+// caller that neither merges nor discards (a record session while RUN still publishes) let each whole batch add its
+// record and newest statistics to the set without end. The set holds `HELD_BATCHES` at most; a batch beyond it is
+// refused, its frames left out under `NoBuffer`, the set as it was.
+#[test]
+fn the_set_for_the_screen_holds_a_bounded_number_of_batches_whatever_its_caller() {
+    let (pipe, c, _) = timed_pipe();
+    let mut helper = Helper::default();
+    let mut publish = || {
+        let (_, fed) = admit_and_feed(&pipe, c, 5);
+        while pipe.help(&mut helper) {}
+        drop(fed);
+        assert!(pipe.take_buffer().is_some());
+    };
+    for _ in 0..HELD_BATCHES {
+        publish();
+    }
+    let held = |pipe: &Pipe| Mail::lock(&pipe.mail).full.as_ref().map(|a| (a.batches, a.records.len(), a.frames));
+    let no_buffer = || c.by_cause().0[Cause::NoBuffer as usize];
+    assert_eq!((held(&pipe), no_buffer()), (Some((HELD_BATCHES, HELD_BATCHES, 5 * HELD_BATCHES as u64)), 0));
+    publish();
+    assert_eq!(held(&pipe), Some((HELD_BATCHES, HELD_BATCHES, 5 * HELD_BATCHES as u64)), "refused, the set as it was");
+    assert_eq!(no_buffer(), 5, "its frames left out, counted");
+    assert_eq!(merge_once(&pipe).frames, 5 * HELD_BATCHES as u64);
+    publish();
+    assert_eq!(held(&pipe), Some((1, 1, 5)), "room again once merged");
 }
 
 // Break it catches: the first batch of a run (its first record number 0) or a settings stamp of 0 reported as 1, a

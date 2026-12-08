@@ -49,12 +49,17 @@ esac
 cp "$FETCH_ARCHIVE" "$stage"
 """
 
-PAUSING_SHASUM = r"""#!/bin/sh
+# tools/lib/portable.sh hands the tool the file on stdin, so the stand-in knows the file by its content; fd 4 is the
+# test's stdin, which releases the pause
+PAUSING_SHA256SUM = r"""#!/bin/sh
 set -eu
-sum=$(command -p shasum "$@" 2>/dev/null || command -p sha256sum "$3")
-if [ "$3" = "$FETCH_PAUSE_CHECKSUM" ]; then
+data=$(mktemp)
+trap 'rm -f "$data"' 0
+cat > "$data"
+sum=$(command -p sha256sum < "$data" 2>/dev/null || command -p shasum -a 256 < "$data")
+if [ "$(cat "$data")" = "$FETCH_PAUSE_CONTENT" ]; then
     printf '%s\n' 'checksum paused' >&3
-    read -r release
+    read -r release <&4
 fi
 printf '%s\n' "$sum"
 """
@@ -81,8 +86,8 @@ class DepFetch(unittest.TestCase):
         curl.chmod(0o755)
         self.env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", DEPS_LOCK=str(lock),
                         FETCH_URL=URL, FETCH_ARCHIVE=str(archive))
-        self.command = ["sh", "-eu", "-c", 'exec 3>&2; . "$1"; dep_fetch source "$2"', "sh",
-                        str(ROOT / "rootfs/deps.sh"), str(self.cache)]
+        self.command = ["sh", "-eu", "-c", 'exec 3>&2 4<&0; . "$1"; . "$2"; dep_fetch source "$3"', "sh",
+                        str(ROOT / "tools/lib/portable.sh"), str(ROOT / "rootfs/deps.sh"), str(self.cache)]
 
     def fetch_env(self, mode, calls):
         return dict(self.env, FETCH_MODE=mode, FETCH_CALLS=str(self.work / calls))
@@ -171,10 +176,10 @@ class DepFetch(unittest.TestCase):
     def test_stale_checksum_cannot_remove_a_verified_replacement(self):
         self.cache.mkdir()
         self.published.write_bytes(b"bad cache")
-        shasum = self.work / "shasum"
-        shasum.write_text(PAUSING_SHASUM)
-        shasum.chmod(0o755)
-        env = dict(self.fetch_env("fail", "calls"), FETCH_PAUSE_CHECKSUM=str(self.published))
+        sha256sum = self.work / "sha256sum"
+        sha256sum.write_text(PAUSING_SHA256SUM)
+        sha256sum.chmod(0o755)
+        env = dict(self.fetch_env("fail", "calls"), FETCH_PAUSE_CONTENT="bad cache")
         process = self.start_paused(env, "checksum paused")
         replacement = self.work / "verified.tar"
         replacement.write_bytes(self.archive)

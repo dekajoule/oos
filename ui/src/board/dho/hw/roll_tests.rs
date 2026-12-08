@@ -50,15 +50,19 @@ fn tick(l: &mut Loop<SimPort>, u: &Rc<RefCell<Unit>>) {
 #[test]
 fn roll_replaces_full_snapshots_with_one_four_channel_screen() {
     let (mut l, u) = fixture(Slow::Roll, false);
+    let mut previous = 0;
     for _ in 0..140 {
         tick(&mut l, &u);
+        let g = lock(&l.out);
+        assert!(g.queue.len() <= 1, "roll queue grew at sequence {}", g.frame.seq);
+        if g.frame.seq != previous {
+            assert_eq!(g.queue.front().expect("new roll snapshot").seq, g.frame.seq);
+            previous = g.frame.seq;
+        }
     }
     let g = lock(&l.out);
     assert!(!g.frame.partial && g.frame.ch.iter().all(|c| !c.is_empty()));
-    let bytes = |f: &crate::board::Frame| f.ch.iter().map(|c| c.len() * 4).sum::<usize>();
-    let queued: usize = g.queue.iter().map(bytes).sum();
-    assert_eq!(queued, bytes(&g.frame));
-    assert_eq!(g.queue.len(), 1);
+    assert!(previous > 1, "roll published several snapshots");
 }
 
 // SINGLE's UI raises hold when the first full screen arrives. An idle consumer must stop the producer too.
@@ -70,9 +74,11 @@ fn roll_single_stop_stops_the_stream_and_rearm_discards_old_analog_and_la() {
     }
     assert!(!lock(&l.out).frame.partial);
     let seq = l.n;
+    let produces_chunks = |e: &Event| matches!(e, Event::Chunks { .. });
+    assert!(u.borrow().trace.iter().any(produces_chunks), "roll produced chunks before STOP");
+    let trace_at = u.borrow().trace.len();
     lock(&l.out).hold = true;
     l.pass();
-    let trace_at = u.borrow().trace.len();
     for _ in 0..400 {
         tick(&mut l, &u);
     }
@@ -80,7 +86,8 @@ fn roll_single_stop_stops_the_stream_and_rearm_discards_old_analog_and_la() {
     assert_eq!(lock(&l.out).frame.seq, seq, "STOP retains the displayed record");
     assert_eq!(lock(&l.out).queue.len(), 1);
     assert_eq!(lock(&l.out).queue.back().unwrap().seq, seq, "STOP retains the latest queued snapshot");
-    assert!(!u.borrow().trace[trace_at..].iter().any(|e| matches!(e, Event::Chunks { .. } | Event::Stream { .. })));
+    assert!(!u.borrow().trace[trace_at..].iter().any(produces_chunks), "producer stopped on hold");
+    assert!(!u.borrow().trace[trace_at..].iter().any(|e| matches!(e, Event::Stream { .. })), "no DMA while held");
     {
         let mut g = lock(&l.out);
         (g.hold, g.rearm) = (false, true);

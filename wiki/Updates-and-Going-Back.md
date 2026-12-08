@@ -17,7 +17,9 @@ curl --data-binary @oos-<version>.oosupd http://<scope>:8080/update
 The scope first restarts into the new build by itself (kexec), and the new build installs itself from there;
 a capable candidate is first verified, written to the rollback slot and read back while recovery stays intact.
 Legacy whole-package handoffs write no image before the kexec restart. After a successful install, power-cycle
-into the trial start. Acquisition stays off in the install kernel. Automatic warm restart is host-tested, not yet
+into the trial start. Acquisition stays off in the install kernel. A kernel command line with a malformed
+[install word](https://github.com/dekajoule/oos/blob/main/docs/update.md#install-word)
+starts normally instead, without installing. Automatic warm restart is host-tested, not yet
 verified on hardware, and off by default.
 Set `update.warm_restart = on` in `/oos/system.conf` to opt in. If the screen stays dark or shows a kernel
 panic during the kexec start, switch off at the mains, wait 30 seconds and switch on: the previous OOS build starts
@@ -46,6 +48,12 @@ system ([[Installation]]). From 0.1.14 on, updates over the web page carry packa
 The new build runs on trial. If it crashes in a loop or never becomes stable, the previous image is written back.
 **System > Update** shows the state, **System > Roll back update** (or `oos-update rollback --execute` in a shell)
 returns to the previous image.
+
+**A saved WPA3-only WLAN network and an older build:** builds before the one that brought WPA3-only networks cannot read
+such an entry and then start WLAN with no saved networks at all, WPA2 ones included; the first join there replaces the
+list on the card. Before you go back to such a build, forget the WPA3-only network (System > Network > Forget WLAN
+network). The automatic return after a failed trial does the same, so on a scope reached only over WLAN keep Ethernet or
+a WPA2 network at hand while a new build is on trial. Details: [docs/wlan.md](https://github.com/dekajoule/oos/blob/main/docs/wlan.md).
 
 **Back to an older build with the USB stick:** the stick install keeps a build in `recovery` that is as new as its
 own or newer, writes only the selection and still reports "Upgrade complete". The newer build then starts again. To

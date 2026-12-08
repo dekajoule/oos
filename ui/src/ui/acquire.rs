@@ -411,8 +411,14 @@ impl Ui {
             drew = self.step_live(dt_wall, persist, hw_seg);
             self.seen.live = true;
         } else if session {
-            // a record session: no live step before it counts for a later stopped one
+            // a record session: no live step before it counts for a later stopped one. Nothing merges while it runs,
+            // also with RUN on: the drawers get no view (no batch is admitted to them), and what they still hand on is
+            // left out each step, so nothing waits in the set for the screen (review of #952)
             self.seen.live = false;
+            if let Some(p) = crate::drawpipe::pipe() {
+                p.set_view(None, 0, 0);
+                p.discard(true, true);
+            }
         } else {
             // stopped: what the thread queues or the drawers hand on after the STOP is never shown (RUN starts from new
             // frames): left out at once, so nothing stays in flight at rest (ADR 0088 decision 7); the whole batches of
@@ -560,10 +566,14 @@ impl Ui {
         let zoom = self.m.zoom.then(|| self.zoom_draw_model());
         let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());
         let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
+        let epoch = self.statistics_epoch();
         let mut candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
         let request = candidate.as_mut().unwrap_or(&mut self.m);
         let final_done = self.src.hw_hold(request, hold, self.stop.final_req, needs_raw, self.stop.memory_hold, |m| {
             if let Some(p) = crate::drawpipe::pipe() {
+                // a pipe started after a clear of the statistics (the source was not hardware) knows the epoch before
+                // the view admits a batch
+                p.set_statistics(epoch);
                 p.set_view_zoom(fast.then_some(m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             }
         });
@@ -777,9 +787,10 @@ impl Ui {
             self.fast.wait += 0.05 * (t1.elapsed().as_secs_f32() * 1000.0 - self.fast.wait);
             let t1 = std::time::Instant::now();
             let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
-            p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
-            // the statistics of batches fed before a clear of the statistics are left out (`drawpipe::stats_epoch`)
+            // the statistics of batches fed before a clear of the statistics are left out (`drawpipe::stats_epoch`); the
+            // epoch is set before the view, so a batch the new view admits never carries the old one
             p.set_statistics(self.statistics_epoch());
+            p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             let phz = zoom.is_some().then_some(&mut self.phz);
             let d = p.merge(&mut self.ph, phz, &mut take.renew, &mut self.fast.edges, &mut self.fast.off);
             // the Average's runs of before are folded by no step of this mode

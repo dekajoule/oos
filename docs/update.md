@@ -97,7 +97,8 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    judges nothing in it. After a successful write with `OOSK` verified, `boot` exits with status 10. Only with
    `update.warm_restart = on` does rcS close the data partition and request a warm restart. By default it ends rcS
    and waits for a power cycle. Both paths end before starting the board, UI or watcher. The DHO board also skips
-   FPGA boot and acquisition whenever the kernel command line names the install start, including a failed install.
+   FPGA boot and acquisition whenever the kernel command line carries an accepted [install word](#install-word),
+   including a failed install.
    The next ordinary start is the first trial start, confirmed or rolled back as for any trial. If
    the install fails after it began writing, the previous build is written back at once. A package that fails its
    check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed installs and
@@ -141,6 +142,20 @@ What it does not cover:
 - A start whose device tree is unknown (`/tmp/oos-booted.dt` missing: started before a build with this, or
   recovery unreadable at start-up) takes the tree from `recovery` only while the state names the running build
   there; otherwise power-cycle once or use `--new-dt`.
+
+### Install word
+
+The kernel command line names an install start only when it has exactly one word that begins with `oos.kexec=`, and
+that word is `oos.kexec=install`, optionally followed by comma-separated flags. The known flags are `downgrade`,
+`force` and `staged`. Each may appear once, in any order. `oos-update boot` (`kexec::receive`), rcS and the DHO board
+script (both through `/bin/oos-kexec-install`) apply this rule.
+
+Any other command line is rejected as a whole: a second `oos.kexec=` word, another value, an unknown or repeated
+flag, or an empty flag (a trailing or doubled comma). It is then an ordinary start. `oos-update boot` runs no install
+from it, rcS goes on to the board and UI start-up, and the DHO board runs FPGA boot and acquisition where it would
+on any ordinary start. The FPGA driver load still treats any `oos.kexec=` word as a start by kexec and polls for
+completions ([DMA completion](protocols/fpga-boot.md#dma-completion-polling-msi-never-intx)). The rejection
+and the fallback are host-tested, not yet verified on hardware.
 
 ### Another device tree
 
