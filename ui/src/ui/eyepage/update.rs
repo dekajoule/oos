@@ -14,7 +14,7 @@ type EyePair<'a> = (Cow<'a, [f32]>, Cow<'a, [f32]>, f64, f64);
 impl Ui {
     /// Generated and imported references are immutable records. Eye analysis reads
     /// the whole record even when ordinary measurements follow the zoom window.
-    fn eye_reference(&self, i: usize) -> Option<&RefWave> {
+    pub(super) fn eye_reference(&self, i: usize) -> Option<&RefWave> {
         let r = self.refs.get(i)?.as_ref()?;
         (r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0).then_some(r)
     }
@@ -84,10 +84,28 @@ impl Ui {
         None
     }
 
-    fn eye_source_ready(&self, rec: &Record, id: WaveId) -> bool {
+    /// Required inputs share one availability check, for analysis and current readings.
+    fn eye_missing_id(&self, rec: Option<&Record>) -> Option<(WaveId, &'static str)> {
+        [(Some(self.m.eye_src), "source"), (self.m.eye_b, "clock")]
+            .into_iter()
+            .filter_map(|(id, role)| id.map(|id| (id, role)))
+            .find(|(id, _)| match *id {
+                WaveId::Ref(i) => self.eye_reference(i).is_none(),
+                WaveId::Ch(i) => rec.and_then(|rec| self.eye_channel_samples(rec, i)).is_none(),
+            })
+    }
+
+    /// Channel visibility can change in STOP without a new record or an analyser update.
+    pub(in crate::ui) fn eye_current_missing(&self) -> Option<(WaveId, &'static str)> {
+        self.eye_missing_id(self.last[0].as_ref())
+    }
+
+    pub(super) fn eye_missing_notice(&self, (id, role): (WaveId, &str)) -> [String; 2] {
         match id {
-            WaveId::Ref(i) => self.eye_reference(i).is_some(),
-            WaveId::Ch(i) => self.eye_channel_samples(rec, i).is_some(),
+            WaveId::Ch(c) if c < n_ch() && self.m.ch[c].on => {
+                [format!("CH{} has no samples", c + 1), format!("Wait for a record on the {role}")]
+            }
+            _ => [missing_wave(id), format!("Switch the {role} on")],
         }
     }
 
@@ -140,7 +158,7 @@ impl Ui {
                 let ch = &self.m.ch[c.min(NCH - 1)];
                 (ch.volts_per_div(), ch.offset)
             }
-            // an empty slot does not reach the page (`eye_source_ready`); any scale for one
+            // an empty slot does not reach the page (`eye_missing_id`); any scale for one
             WaveId::Ref(i) => self.refs[i].as_ref().map_or((1.0, 0.0), |r| (r.vpd, r.offset)),
         }
     }
@@ -150,20 +168,15 @@ impl Ui {
         if self.eye_input_blocked(rec) {
             return;
         }
-        if self.eye_auto_update(rec) {
-            return;
-        }
         let id = self.m.eye_src;
         let clk_id = self.m.eye_b;
-        if !self.eye_source_ready(rec, id) {
-            self.azr.page.status = [missing_wave(id), "Switch the source on".into()];
+        self.azr.page.missing = self.eye_missing_id(Some(rec)).map(|missing| self.eye_missing_notice(missing));
+        if self.azr.page.missing.is_some() {
+            self.azr.eye_auto.input_gap();
             return;
         }
-        if let Some(b) = clk_id {
-            if !self.eye_source_ready(rec, b) {
-                self.azr.page.status = [missing_wave(b), "Switch the clock on".into()];
-                return;
-            }
+        if self.eye_auto_update(rec) {
+            return;
         }
         let (vpd, offset) = self.eye_scale(id);
         let lay = layout(self.eye_page_rect(), self.full_on());

@@ -12,6 +12,8 @@ use crate::model::*;
 /// while it held the lock.
 pub(crate) use crate::board::lock as hw;
 
+#[cfg(test)]
+mod identity_tests;
 mod levels;
 mod record;
 
@@ -405,7 +407,7 @@ impl Source {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             m.hw_stamp = m.hw_stamp.wrapping_add(1);
-            g.stamp = m.hw_stamp;
+            publish_hw(&mut g, m, Publish::Stamp);
             g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             g.stop_view = None;
             g.replay = None;
@@ -444,7 +446,7 @@ impl Source {
             if (g.hold && !hold) || (!hold && g.stamp != m.hw_stamp) {
                 g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             }
-            publish_hw(&mut g, m);
+            publish_hw(&mut g, m, Publish::Request);
             if !hold {
                 (g.stop_view, g.replay) = (None, None);
                 publish(m);
@@ -803,12 +805,27 @@ struct ScreenGrid {
     level: f64,
 }
 
-/// The settings and identity that the hardware consumes as one request. The caller owns the shared lock.
-fn publish_hw(g: &mut crate::board::Shared, m: &Model) {
+/// What `publish_hw` hands to the acquisition thread.
+#[derive(Clone, Copy)]
+enum Publish {
+    /// The whole request of `m`: its settings with the stamp `Source::hw_hold` decided on.
+    Request,
+    /// Only the stamp CLEAR moved: the settings stay those `hw_hold` published last (a mixed-bus candidate is not `m`).
+    Stamp,
+}
+
+/// The settings and identity that the hardware consumes as one request; the caller owns the shared lock. The one writer
+/// of `Shared::want` and `Shared::stamp` (`identity_tests` holds the rest of `ui/src` to reading them):
+/// `Source::hw_hold` decides whether a changed request moves the stamp and publishes it, the step's `acquire_hw`
+/// publishes the request of `m` again, CLEAR only the stamp it moved.
+fn publish_hw(g: &mut crate::board::Shared, m: &Model, what: Publish) {
+    g.stamp = m.hw_stamp;
+    if let Publish::Stamp = what {
+        return;
+    }
     g.want = Some(board().want(m));
     g.deep_raw = crate::deepmeas::want(m);
     g.slow = board().slow_mode(m);
-    g.stamp = m.hw_stamp;
     g.cores = m.cores;
     g.avg_clear = m.hw_avg_clear;
     publish_afg(g, m);
@@ -823,7 +840,7 @@ fn publish_afg(g: &mut crate::board::Shared, m: &Model) {
 /// A hardware acquisition: the newest frame of the board thread, or None.
 fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Option<Record> {
     let mut g = hw(shared);
-    publish_hw(&mut g, m);
+    publish_hw(&mut g, m, Publish::Request);
     (g.stop_view, g.replay) = (None, None);
     // Only records of this accepted request can become a capture.
     // SINGLE takes nothing from before the key press

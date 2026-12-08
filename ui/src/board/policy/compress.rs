@@ -223,4 +223,63 @@ mod tests {
             assert!(!allowed(&x));
         }
     }
+
+    fn eligible() -> Model {
+        let mut m = Model::default();
+        m.ch[0].on = true;
+        m.dots = Dots::Auto;
+        assert!(allowed(&m));
+        m
+    }
+
+    #[test]
+    fn dots_on_keeps_raw_frames_whatever_else_allows_compression() {
+        let mut m = eligible();
+        m.dots = Dots::On;
+        assert!(!allowed(&m));
+        // The refusal does not depend on the channel set, the coupling or the other conditions.
+        for f in [
+            |m: &mut Model| m.ch[1].on = true,
+            |m: &mut Model| m.ch[0].coupling = Coupling::Dc50,
+            |m: &mut Model| m.ch[0].on = false,
+        ] {
+            let mut x = m.clone();
+            f(&mut x);
+            assert!(!allowed(&x));
+        }
+        // Only the Dots choice decides between the two states.
+        for dots in [Dots::Off, Dots::Auto] {
+            m.dots = dots;
+            assert!(allowed(&m), "{dots:?}");
+        }
+    }
+
+    #[test]
+    fn a_channel_that_is_off_does_not_block_compression() {
+        let mut m = eligible();
+        m.ch[1].on = false;
+        m.ch[1].coupling = Coupling::Ac;
+        m.ch[1].bw = BW_20M;
+        assert!(allowed(&m));
+        m.ch[0].coupling = Coupling::Dc50;
+        assert!(allowed(&m));
+        m.ch[1].on = true;
+        assert!(!allowed(&m));
+    }
+
+    #[test]
+    fn a_second_reader_of_the_record_blocks_compression() {
+        for f in [
+            |m: &mut Model| m.trig_coup = TrigCoup::Ac,
+            |m: &mut Model| m.trig_coup = TrigCoup::LfReject,
+            |m: &mut Model| m.trig_coup = TrigCoup::HfReject,
+            |m: &mut Model| m.z_src = Some(0),
+            |m: &mut Model| m.math = crate::math::MathOp::Add,
+            |m: &mut Model| m.view = AView::Spectrum,
+        ] {
+            let mut x = eligible();
+            f(&mut x);
+            assert!(!allowed(&x));
+        }
+    }
 }
