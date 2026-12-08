@@ -886,6 +886,27 @@ one when due at once;
 `the_planned_fill_is_never_longer_than_the_rule`) and
 `ui/src/board/dho/hw/liverun/workers.rs::the_real_workers_publish_the_loop_s_batches_whole`. Not verified on hardware.
 
+**The records a picture holds at least.** Screenshots at minimum persistence (DHO804, CH1 100 kHz square, 1 V/div,
+5 µs/div, Auto sweep, 70k, 300 pictures a view at main `25b4705b0`) found 15.7 % of the pictures with Dots On and
+5.7 % with Dots Auto thinner than the others across the whole width, down to about half the trace pixels, with the
+vertical extent unchanged (verified on a unit; an independent reimplementation of an admission cycle that grades
+pictures by their records showed none at that view). A picture under minimum persistence holds the whole batches its step merged and
+nothing else, so its records are those batches': one record alone where the newest stood in for a late batch (one
+channel), or a short batch (a fill ended at its source deadline, a grant less the backlog). With Dots On a record
+lights only the pixels its samples hit, so the trace's width follows the records; brightness is graded per record
+(`picture_ref`) and does not hide it. Now a picture holds at least nine tenths of the records the steps bring on
+average (`drawpipe/floor.rs`): a merge that would replace the picture with fewer keeps the last picture and the set,
+which the next batch folds into, one step at most (then the step's deadline shows it whatever it holds); the merge's
+wait for a batch due in the step goes on while the set is short; and the newest stands in only where one record meets
+the floor. Where the steps bring about a record or less nothing changes. `:SYSTem:PIPeline:PICTures?` counts the
+records of the new pictures (sums since the start, the median and extremes of the last 256) and the steps held short.
+Changed: such a step keeps its picture and counts late; more late steps where the stand-in covered them (one channel,
+up to the 8-15 % of the steps measured before the stand-in, assumed), no picture short of the floor. Proof: host tests
+`ui/src/drawpipe/grant_tests.rs` (`a_picture_short_of_the_floor_waits_a_step_for_the_next_batch`,
+`the_merge_waits_for_a_due_batch_while_the_set_is_short_of_the_floor`), `ui/src/drawpipe/floor.rs`,
+`ui/src/ui/acquire.rs` (`a_record_stands_in_for_its_batch_only_on_a_picture_of_one_map`) and `ui/src/stages/tests.rs`.
+Not verified on hardware.
+
 Left for 3c: Single and stopped records through the same publication.
 
 ### Step 4: shared column pass over codes

@@ -1275,3 +1275,84 @@ fn batches_that_take_longer_than_their_drawing_still_bring_one_to_every_step() {
     assert_eq!(empty, 0, "every step brings a batch");
     assert!(merged >= 64 * 269, "{} records merged", merged);
 }
+
+/// Whole batches of `n` records each, fed and drawn by the helper alone, their buffers back with the board.
+fn whole(pipe: &Pipe, c: &Counters, n: &[usize]) {
+    for &n in n {
+        c.acquire(n as u64);
+        let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
+        let fed = pipe.feed_reserved(Box::new(Raw(n)), (1, 0, n, 0, 0), None, decode, None, None).expect("a buffer");
+        let mut h = Helper::default();
+        while pipe.help(&mut h) {}
+        pipe.help_done(&mut h);
+        drop(fed);
+        assert!(pipe.pool.take().is_some());
+    }
+}
+
+/// The merge of a step under minimum persistence: its picture replaces the last one.
+fn merge_clear(pipe: &Pipe) -> Merged {
+    let mut ph = crate::wave::Phosphor::new(970, 448);
+    pipe.merge(&mut ph, None, &mut crate::wave::Renew::Clear, &mut [0; 4], &mut (0.0, 0.0))
+}
+
+// Break it catches (DHO804, 5 us/div, Dots On, 2026-12-08: up to 16 % of the pictures with about half the trace pixels
+// of the others): a set short of the floor shown as a picture, held longer than one step, its records lost or counted
+// twice, or a picture under a longer persistence held.
+#[test]
+fn a_picture_short_of_the_floor_waits_a_step_for_the_next_batch() {
+    let (pipe, c) = pipe();
+    for _ in 0..64 {
+        whole(&pipe, c, &[100]);
+        assert_eq!(merge_clear(&pipe).frames, 100);
+    }
+    assert_eq!(pipe.floor(), 90, "nine tenths of the records a step brings");
+    whole(&pipe, c, &[20]);
+    let m = merge_clear(&pipe);
+    assert_eq!((m.frames, m.short), (0, true), "20 records: the last picture kept, the set waits");
+    whole(&pipe, c, &[100]);
+    assert_eq!(merge_clear(&pipe).frames, 120, "shown with the next batch, each record once");
+    // held one step at most: the step after shows it whatever it holds
+    whole(&pipe, c, &[20]);
+    assert!(merge_clear(&pipe).short);
+    let m = merge_clear(&pipe);
+    assert_eq!((m.frames, m.short), (20, false), "the step's deadline");
+    // a longer persistence adds to the picture: nothing held
+    whole(&pipe, c, &[20]);
+    let m = merge_once(&pipe);
+    assert_eq!((m.frames, m.short), (20, false));
+    assert_eq!(c.by_cause().0.iter().sum::<u64>(), 0, "no record left out");
+}
+
+// Break it catches: the merge's wait for a batch due in the step ending at once because a set short of the floor is
+// already there (the step then holds it, and the due batch shows a step late), or a wait that ends with a short set
+// counted as one to show.
+#[test]
+fn the_merge_waits_for_a_due_batch_while_the_set_is_short_of_the_floor() {
+    let (pipe, c, steps) = slow_pipe();
+    for _ in 0..64 {
+        let mut mb = Mail::lock(&pipe.mail);
+        mb.floor.came(10);
+        mb.floor.taken();
+    }
+    assert_eq!(pipe.floor(), 9);
+    whole(&pipe, c, &[2]);
+    let (_, fed) = admit_and_feed(&pipe, c, 10);
+    step_11(steps);
+    let got = std::thread::scope(|s| {
+        // the due batch is drawn once the merge waits (bounded, should the merge not wait)
+        s.spawn(|| {
+            let t = Instant::now();
+            while pipe.waits.load(Ordering::Relaxed) == 0 && t.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            let mut h = Helper::default();
+            while pipe.help(&mut h) {}
+            pipe.help_done(&mut h);
+            drop(fed);
+        });
+        assert!(pipe.await_due(0), "the batch came in the wait");
+        merge_clear(&pipe)
+    });
+    assert_eq!((got.frames, got.short), (12, false), "the short set and the due batch in this step's picture");
+}

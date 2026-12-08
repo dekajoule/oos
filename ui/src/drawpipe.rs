@@ -50,6 +50,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod floor;
 pub mod ledger;
 mod measure;
 pub mod record;
@@ -698,6 +699,8 @@ struct Mail {
     avg: Vec<(average::Run, Charge)>,
     /// the pipe's ledger, which charges the sets and the runs
     ledger: Arc<Ledger>,
+    /// the records a picture holds at least (`floor`), learnt and applied by the merge
+    floor: floor::Floor,
     /// sets folded into another (`publish`)
     #[cfg(test)]
     folds: u64,
@@ -852,6 +855,8 @@ pub struct Merged {
     pub px: u64,
     pub oldest: Option<Instant>,
     pub target: Option<u64>,
+    /// the set was held below the records a picture holds at least (`floor`): the picture kept, the set waits
+    pub short: bool,
 }
 
 impl Pipe {
@@ -921,6 +926,11 @@ impl Pipe {
             v.key = Some(key);
         }
         v.stamp = m.hw_stamp;
+    }
+
+    /// The records a picture under minimum persistence holds at least (`floor`).
+    pub fn floor(&self) -> u64 {
+        Mail::lock(&self.mail).floor.records()
     }
 
     /// The workers have batches to draw (fed and not done).
@@ -1251,6 +1261,7 @@ impl Pipe {
         let mut gone: Vec<Acc> = Vec::new();
         if sets {
             gone.extend(mb.full.take());
+            mb.floor.taken();
         }
         let folded: u64 = if runs { mb.take_runs().iter().map(|r| r.frames as u64).sum() } else { 0 };
         let n = folded + gone.iter().map(|a| a.frames).sum::<u64>();
@@ -1270,8 +1281,9 @@ impl Pipe {
     /// latest completion of its drawing at the next step's start or before (`record::Stage::Draw`; a batch without a
     /// record too). A batch meant for a later step is not waited for, and none while every scan-out buffer is in use
     /// (the merge holds then anyway). `own_ns`: what the step's work after the wait, drawing and showing its picture
-    /// take. Draws nothing and takes no core from the drawers; a step that waits is counted with the wait and whether
-    /// its batch came (`Ledger::merge_waited`). Returns whether a batch became whole during the wait.
+    /// take. A set short of the records a picture holds at least (`floor`) is waited on as none. Draws nothing and
+    /// takes no core from the drawers; a step that waits is counted with the wait and whether its batch came
+    /// (`Ledger::merge_waited`). Returns whether the wait ended with a set to show.
     pub fn await_due(&self, own_ns: u64) -> bool {
         let Some(at) = self.steps.read() else { return false };
         let now = self.steps.now_ns();
@@ -1287,7 +1299,9 @@ impl Pipe {
         loop {
             let due = mb.flight.iter().any(|&(_, d)| d == 0 || d <= at.next_ns);
             let left = end.saturating_duration_since(Instant::now());
-            if mb.full.is_some() || !due || left.is_zero() {
+            // a set short of the floor waits for the due batch too (`floor`)
+            let enough = mb.full.as_ref().is_some_and(|a| a.frames >= mb.floor.records());
+            if enough || !due || left.is_zero() {
                 break;
             }
             waited = true;
@@ -1295,7 +1309,7 @@ impl Pipe {
             self.waits.fetch_add(1, Ordering::Relaxed);
             mb = self.whole.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
-        let whole = waited && mb.full.is_some();
+        let whole = waited && mb.full.as_ref().is_some_and(|a| a.frames >= mb.floor.records());
         drop(mb);
         if waited {
             ledger.merge_waited(whole, t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
@@ -1321,8 +1335,9 @@ impl Pipe {
     /// caller does (`fold`); the records waiting are logged (`Ledger::wait_for_output`). The output's capacity is read
     /// as the outputs left it: they retire the flips that completed before the step (`drm::Display::retire`). The
     /// batches merged are in the picture an output takes next, which stamps their `Output` stage (`Ledger::to_show`).
-    /// `phz`: the zoom picture while the zoom is on (the view of
-    /// `set_view_zoom`), renewed as `ph`, with the zoom maps.
+    /// A set that would replace the picture (`Clear`) with fewer records than the floor (`floor`) is held one step, the
+    /// picture kept (`Merged::short`). `phz`: the zoom picture while the zoom is on (the view of `set_view_zoom`),
+    /// renewed as `ph`, with the zoom maps.
     pub fn merge(
         &self,
         ph: &mut Phosphor,
@@ -1341,12 +1356,21 @@ impl Pipe {
         let held = if out_full { self.output_held.load(Ordering::Relaxed) } else { 0 };
         let full = {
             let mut mb = Mail::lock(&self.mail);
+            let frames = mb.full.as_ref().map_or(0, |a| a.frames);
+            mb.floor.came(frames);
             if let Some(a) = mb.full.as_ref().filter(|_| out_full && held < OUTPUT_HOLD) {
                 self.output_held.store(held + 1, Ordering::Relaxed);
                 ledger.wait_for_output(a.records.len());
                 return got;
             }
             self.output_held.store(held, Ordering::Relaxed);
+            // a picture that replaces the last one holds the floor's records, unless held a step already (`floor`)
+            let shows = mb.full.as_ref().is_some_and(|a| Some(a.gen) == gen && a.frames > 0) && *renew == Renew::Clear;
+            if shows && mb.floor.holds(frames) {
+                got.short = true;
+                return got;
+            }
+            mb.floor.taken();
             mb.full.take()
         };
         let Some(mut a) = full else { return got };
@@ -1412,6 +1436,7 @@ impl Pipe {
                 let cv = mb.publication.clone();
                 mb = cv.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
             }
+            mb.floor.taken();
             mb.full.take()
         };
         let Some(mut a) = full else { return got };

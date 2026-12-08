@@ -335,10 +335,12 @@ impl StepTake {
     /// Whether a record the workers draw stands in for its batch (`Ui::step_commit`): the step's merge brought no batch
     /// while the workers still draw theirs (`late`; nor in its wait for a batch due, `Pipe::await_due`), nothing
     /// renewed the picture yet this step, the picture is replaced by the next record (`minimum` persistence), the screen draws
-    /// records from their frames (`frames`: the fast path, not the Average), and the picture has at most
-    /// `STAND_IN_MAPS` maps (`maps`: the channels shown, twice with the zoom).
-    fn stands_in(&self, minimum: bool, frames: bool, maps: usize) -> bool {
-        self.late && self.renew == Renew::Clear && minimum && frames && maps <= STAND_IN_MAPS
+    /// records from their frames (`frames`: the fast path, not the Average), the picture has at most
+    /// `STAND_IN_MAPS` maps (`maps`: the channels shown, twice with the zoom), and one record is as many as a picture
+    /// holds at least (`floor`, `drawpipe::Pipe::floor`): else the stand-in is a thin picture, and the step keeps the
+    /// last one.
+    fn stands_in(&self, minimum: bool, frames: bool, maps: usize, floor: u64) -> bool {
+        self.late && self.renew == Renew::Clear && minimum && frames && maps <= STAND_IN_MAPS && floor <= 1
     }
 }
 
@@ -701,6 +703,10 @@ impl Ui {
         self.step_rates(&take, dt_wall, persist);
         self.step_measure(&mut take);
         let (fresh, late) = take.picture();
+        // the records of a new picture under minimum persistence (`:SYSTem:PIPeline:PICTures?`): those it grades with
+        if fresh && persist == 0.0 {
+            crate::stages::pictures().records(self.grade.frames);
+        }
         (fresh, late, take.latency)
     }
 
@@ -799,6 +805,11 @@ impl Ui {
                 self.m.status = TrigStatus::Triggered;
             }
             take.got += d.frames as usize;
+            // a set short of the floor waits for the next step: this one keeps its picture, late
+            if d.short {
+                take.late = true;
+                crate::stages::pictures().held_short();
+            }
             take.latency = d.oldest.map(|t| t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             self.fold_merged(&d);
             take.td += t1.elapsed().as_secs_f32() * 1000.0;
@@ -1007,7 +1018,8 @@ impl Ui {
         // than the late steps it saved were worth, and the step keeps the last picture until the merge.
         let maps = self.m.ch.iter().filter(|c| c.on).count() * if self.m.zoom { 2 } else { 1 };
         let minimum = PERSIST[self.m.persist].1 == 0.0;
-        let stand_in = tapped && take.stands_in(minimum, self.fast_ok() && self.m.acq != AcqMode::Average, maps);
+        let floor = crate::drawpipe::pipe().map_or(0, |p| p.floor());
+        let stand_in = tapped && take.stands_in(minimum, self.fast_ok() && self.m.acq != AcqMode::Average, maps, floor);
         // the picture of this step is every frame of it (the fast path's and this record), cleared or aged once
         // before the first of them. Not for a record the workers draw: the merge that brings it renews the picture
         // (`Pipe::merge`), and until then the picture held stays, as on a step without a record
@@ -1964,15 +1976,17 @@ mod rate_tests {
             stood_in: 0,
         };
         let late = take(true, Renew::Clear);
-        assert!(late.stands_in(true, true, 1), "one channel: the stand-in");
+        assert!(late.stands_in(true, true, 1, 1), "one channel: the stand-in");
         for maps in [2, 3, 4, 8] {
-            assert!(!late.stands_in(true, true, maps), "{} maps: the picture held", maps);
+            assert!(!late.stands_in(true, true, maps, 1), "{} maps: the picture held", maps);
         }
-        assert!(!take(false, Renew::Clear).stands_in(true, true, 1), "the workers hold no batch");
-        assert!(!take(true, Renew::Keep).stands_in(true, true, 1), "the step merged or drew already");
-        assert!(!take(true, Renew::Decay(0.5)).stands_in(true, true, 1), "a timed persistence");
-        assert!(!late.stands_in(false, true, 1), "not the minimum persistence");
-        assert!(!late.stands_in(true, false, 1), "no frame to draw (the Average, off the fast path)");
+        assert!(!take(false, Renew::Clear).stands_in(true, true, 1, 1), "the workers hold no batch");
+        assert!(!take(true, Renew::Keep).stands_in(true, true, 1, 1), "the step merged or drew already");
+        assert!(!take(true, Renew::Decay(0.5)).stands_in(true, true, 1, 1), "a timed persistence");
+        assert!(!late.stands_in(false, true, 1, 1), "not the minimum persistence");
+        assert!(!late.stands_in(true, false, 1, 1), "no frame to draw (the Average, off the fast path)");
+        assert!(!late.stands_in(true, true, 1, 2), "one record short of the floor: a thin picture, the last one kept");
+        assert!(late.stands_in(true, true, 1, 0), "no floor learnt yet");
     }
 
     #[test]
