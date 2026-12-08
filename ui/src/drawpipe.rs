@@ -543,6 +543,9 @@ struct Acc {
     gen: u64,
     /// the screen's statistics epoch of its statistics (`folds`, `newest`; `stats_epoch`)
     epoch: u64,
+    /// the settings stamp of the view its statistics were folded under (`View`'s `hw_stamp`): those of an older one
+    /// than the screen's are left out (`stats_epoch`)
+    stamp: u64,
     ph: Phosphor,
     /// the zoom picture's maps ((1, 1) while the zoom is off), the same channels as `ph`
     phz: Phosphor,
@@ -577,10 +580,11 @@ impl Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
         let (used, folds, newest, edges, off) = ([false; NCH], Vec::new(), Vec::new(), [0; 4], (0.0, 0.0));
         let (frames, triggered, oldest, records, batches, charge) = (0, 0, None, Vec::new(), 0, None);
-        let epoch = 0;
+        let (epoch, stamp) = (0, 0);
         Acc {
             gen,
             epoch,
+            stamp,
             ph,
             phz,
             used,
@@ -1327,9 +1331,9 @@ impl Pipe {
         edges: &mut [u64; 4],
         off: &mut (f64, f64),
     ) -> Merged {
-        let (gen, epoch) = {
+        let (gen, epoch, stamp) = {
             let s = lock(&self.view);
-            (s.view.as_ref().map(|v| v.gen), s.stats)
+            (s.view.as_ref().map(|v| v.gen), s.stats, s.stamp)
         };
         let mut got = Merged::default();
         let ledger = self.pool.ledger();
@@ -1375,8 +1379,8 @@ impl Pipe {
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
-        // the statistics of the screen's epoch, of any view (ADR 0108: a change of the picture keeps them)
-        a.deliver(epoch, &mut got);
+        // the statistics of the screen's epoch and settings, of any view (ADR 0108: a change of the picture keeps them)
+        a.deliver((epoch, stamp), &mut got);
         // back to the drawers, which clear it
         Mail::lock(&self.mail).keep(a);
         got
@@ -1390,9 +1394,9 @@ impl Pipe {
     /// for the screen, which it has taken out meanwhile) is waited for, `PUBLISH_WAIT` at most, so it is committed too
     /// (the completed-view contract across a publication, review of #952).
     pub fn commit_stopped(&self, edges: &mut [u64; 4], off: &mut (f64, f64)) -> Merged {
-        let (gen, epoch) = {
+        let (gen, epoch, stamp) = {
             let s = lock(&self.view);
-            (s.view.as_ref().map(|v| v.gen), s.stats)
+            (s.view.as_ref().map(|v| v.gen), s.stats, s.stamp)
         };
         let mut got = Merged::default();
         let full = {
@@ -1416,7 +1420,7 @@ impl Pipe {
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
-        a.deliver(epoch, &mut got);
+        a.deliver((epoch, stamp), &mut got);
         Mail::lock(&self.mail).keep(a);
         got
     }
@@ -1453,7 +1457,7 @@ fn fresh_acc(spare: Option<Acc>, v: &View, epoch: u64) -> Acc {
     };
     a.used = std::array::from_fn(|c| v.m.ch[c].on);
     a.folds = crate::framestats::folds_for(&v.m);
-    a.epoch = epoch;
+    (a.epoch, a.stamp) = (epoch, v.m.hw_stamp);
     a
 }
 
@@ -1548,7 +1552,13 @@ fn average_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, f: &mut Fr
     let bytes = lease.get().bytes();
     let mut run = average::Run::new(b.seq0 + r.start as u64, v.m.avg_count, v.gen);
     for i in r {
-        (b.decode)(&bytes[i * b.fb..(i + 1) * b.fb], f);
+        let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
+        // from the read-out words where the board has a view of them (`average_codes`): the same run
+        let lay = b.codes.as_ref().and_then(|c| c(chunk, f));
+        if lay.is_some_and(|l| average_codes::fold(&mut run, f, &v.m, chunk, &l)) {
+            continue;
+        }
+        (b.decode)(chunk, f);
         average_frame(&mut run, f, &v.m);
     }
     (run.frames > 0).then_some(run)
@@ -1592,7 +1602,7 @@ fn publish(mail: &Mutex<Mail>, a: Acc, counters: &Counters) -> Option<Acc> {
 /// takes next), and returns maps to draw the next ones into. The set there is taken out and added to outside the
 /// lock, on the drawer's core; meanwhile the UI finds the mailbox without it (those frames come with the next merge),
 /// and a set another drawer puts in is folded too. Of two sets of different mappings the older one's maps are dropped
-/// (the UI drops them anyway), its statistics kept by their epoch (`stats_epoch`).
+/// (the UI drops them anyway), its statistics kept by their epoch and settings (`stats_epoch`).
 fn fold(mail: &Mutex<Mail>, id: Option<u64>, mut a: Acc, counters: &Counters) -> Option<Acc> {
     // the maps of the last set folded in (returned for the next drawing), and one more kept at the next look
     let (mut free, mut extra): (Option<Acc>, Option<Acc>) = (None, None);
@@ -1623,7 +1633,7 @@ fn fold(mail: &Mutex<Mail>, id: Option<u64>, mut a: Acc, counters: &Counters) ->
                         o => (a, o),
                     };
                     if let Some(mut old) = old {
-                        // its maps are left out, its statistics stay by their epoch (`stats_epoch`)
+                        // its maps are left out, its statistics stay by their epoch and settings (`stats_epoch`)
                         keep.add_stats(&mut old);
                         counters.exclude_from(&counters.drawing, Cause::ObsoleteView, old.frames);
                         mb.keep(old);
@@ -1945,6 +1955,7 @@ pub fn status() -> &'static str {
 }
 
 pub mod average;
+mod average_codes;
 
 #[cfg(test)]
 mod tests;
