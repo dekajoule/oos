@@ -7,7 +7,9 @@
 //! the acquisition thread claims single frames too (`help`, from `seq::acquire_batch_idle`). Each frame is
 //! decoded into kept vectors and drawn with the fast path (`draw_frame`, one frame at a time; the frame loop draws
 //! the same picture of the frames in its queue with `Ui::fast_draw_all`) into the claimer's own maps, with the screen mapping the UI published
-//! (`View`); the trigger statistics and the cheap measurements (framestats.rs) are counted with it. Each claimer
+//! (`View`); the trigger statistics and the cheap measurements (framestats.rs) are counted with it. A frame drawn from
+//! its read-out words goes instead into the batch's one picture in bands of columns, whoever claimed it (`bands`,
+//! draw-pipeline plan, step 6), which the barrier puts together into one set. Each claimer
 //! stages its maps of a batch in a shared mailbox when it is done with the batch, folded on its own core into what the
 //! others staged of it (`stage`); when the batch is whole, its maps are folded into the set for the screen (`publish`,
 //! the barrier, draw-pipeline plan, step 3c); once per screen refresh the UI takes that set (`merge`), unless every
@@ -50,13 +52,18 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod bands;
 mod floor;
 pub mod ledger;
+mod maps;
 mod measure;
 pub mod record;
 mod refine;
 mod stats_epoch;
 use ledger::{Charge, Home, Ledger, Owner};
+use maps::{add_map, clear_map, move_map};
+#[cfg(test)]
+use maps::{any_count, BLOCK};
 pub use refine::refine_edge;
 #[cfg(test)]
 use refine::WIDE;
@@ -92,7 +99,8 @@ pub fn draw_frame(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>)
     let src = &f.ch[m.trig_src];
     let present: [bool; NCH] = std::array::from_fn(|c| !f.ch[c].is_empty());
     let refine = |s: EdgeSeek| oos_dsp::edges::near::edge_smooth_near(src, f.pre, s, |_| true);
-    let deposit = |maps: &mut [Vec<u16>; NCH], xm: [Option<crate::fastdraw::Map>; NCH]| {
+    let maps = &mut ph.map;
+    let deposit = |xm: [Option<crate::fastdraw::Map>; NCH]| {
         for ((map, xm), v) in maps.iter_mut().zip(&xm).zip(&f.ch) {
             let Some(xm) = xm else { continue };
             if pairs {
@@ -104,7 +112,7 @@ pub fn draw_frame(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>)
             }
         }
     };
-    dense(ph, m, f, Dense { x_per_sample, pairs, present }, stats, refine, deposit)
+    dense((w, h), m, f, Dense { x_per_sample, pairs, present }, stats, refine, deposit)
 }
 
 /// How `dense` lays out a frame: `x_per_sample` columns a sample, min/max `pairs` (live compression), the channels
@@ -115,20 +123,19 @@ struct Dense {
     present: [bool; NCH],
 }
 
-/// The dense fast path of `draw_frame` for the frame `f` (its samples reached only through `refine`, the trigger
-/// refinement on the source channel, and `deposit`, the channels into their maps, each where its mapping is given):
-/// trigger statistics, mapping, channels.
+/// The dense fast path of `draw_frame` for the frame `f` on a `w` x `h` picture (its samples reached only through
+/// `refine`, the trigger refinement on the source channel, and `deposit`, the channels into the picture's maps, each
+/// where its mapping is given): trigger statistics, mapping, channels.
 fn dense(
-    ph: &mut Phosphor,
+    (w, h): (usize, usize),
     m: &Model,
     f: &Frame,
     lay: Dense,
     stats: Option<Stats>,
     refine: impl FnMut(EdgeSeek) -> (Option<f64>, Option<oos_dsp::edges::Edge>),
-    deposit: impl FnOnce(&mut [Vec<u16>; NCH], [Option<crate::fastdraw::Map>; NCH]),
+    deposit: impl FnOnce([Option<crate::fastdraw::Map>; NCH]),
 ) -> bool {
     let Dense { x_per_sample, pairs, present } = lay;
-    let (w, h) = (ph.w, ph.h);
     let col = if pairs {
         crate::compress::smooth_len(x_per_sample)
     } else {
@@ -145,7 +152,7 @@ fn dense(
         return false;
     }
     let maps = std::array::from_fn(|c| (m.ch[c].on && present[c]).then(|| screen_map(m, w, h, c, x_per_sample, t.ti)));
-    deposit(&mut ph.map, maps);
+    deposit(maps);
     t.triggered
 }
 
@@ -201,24 +208,40 @@ pub fn draw_frame_codes(
     stats: Option<Stats>,
 ) -> Option<bool> {
     let (w, h) = (ph.w, ph.h);
-    let x_per_sample = codes_route(m, f, w)?;
-    let present: [bool; NCH] = std::array::from_fn(|c| lay.channel(bytes, c).n > 0);
-    let refine = refine::codes_refine(m, f, bytes, lay);
-    // every channel in one walk over the read-out's groups (step 4 of the draw pipeline plan)
-    let deposit = |maps: &mut [Vec<u16>; NCH], xm: [Option<crate::fastdraw::Map>; NCH]| {
+    let deposit = |lanes: &[Option<crate::fastdraw::Lane>; NCH]| {
         if m.dots.yt() {
-            for ((map, xm), c) in maps.iter_mut().zip(&xm).zip(0..) {
-                if let Some(xm) = xm {
-                    crate::fastdraw::deposit_dots_codes(map, w, h, &lay.channel(bytes, c), xm, 24);
+            for (map, lane) in ph.map.iter_mut().zip(lanes) {
+                if let Some(l) = lane {
+                    crate::fastdraw::deposit_dots_codes(map, w, h, &l.codes, &l.map, 24);
                 }
             }
             return;
         }
-        let lanes: [Option<crate::fastdraw::Lane>; NCH] =
-            std::array::from_fn(|c| xm[c].map(|map| crate::fastdraw::Lane { codes: lay.channel(bytes, c), map }));
-        crate::fastdraw::deposit_lanes(maps, w, h, &lanes, 24)
+        // every channel in one walk over the read-out's groups (step 4 of the draw pipeline plan)
+        crate::fastdraw::deposit_lanes(&mut ph.map, w, h, lanes, 24)
     };
-    Some(dense(ph, m, f, Dense { x_per_sample, pairs: false, present }, stats, refine, deposit))
+    codes_frame((w, h), m, f, (bytes, lay), stats, deposit)
+}
+
+/// `draw_frame_codes` on a `w` x `h` picture whose maps `deposit` draws the frame's lanes into (the channels on,
+/// each with its mapping on the whole picture): one picture, or its bands (`bands::Bands::draw`, step 6).
+fn codes_frame(
+    (w, h): (usize, usize),
+    m: &Model,
+    f: &Frame,
+    (bytes, lay): (&[u8], &CodeLayout),
+    stats: Option<Stats>,
+    deposit: impl FnOnce(&[Option<crate::fastdraw::Lane>; NCH]),
+) -> Option<bool> {
+    let x_per_sample = codes_route(m, f, w)?;
+    let present: [bool; NCH] = std::array::from_fn(|c| lay.channel(bytes, c).n > 0);
+    let refine = refine::codes_refine(m, f, bytes, lay);
+    let deposit = |xm: [Option<crate::fastdraw::Map>; NCH]| {
+        let lanes =
+            std::array::from_fn(|c| xm[c].map(|map| crate::fastdraw::Lane { codes: lay.channel(bytes, c), map }));
+        deposit(&lanes)
+    };
+    Some(dense((w, h), m, f, Dense { x_per_sample, pairs: false, present }, stats, refine, deposit))
 }
 
 /// Columns a sample of `f` on a picture `w` wide, where `draw_frame_codes` draws it from its codes: dense, no envelope,
@@ -359,6 +382,9 @@ pub(crate) struct Batch {
     id: u64,
     /// the mailbox its drawers stage their maps in, which publishes them when the batch is whole (`Drop`)
     mail: Arc<Mutex<Mail>>,
+    /// the one picture its frames on the codes route are drawn into, in bands (step 6), made by the first drawer to
+    /// draw one (`Batch::bands`); None inside when the ledger refused its charge
+    bands: OnceLock<Option<bands::Bands>>,
     /// the screen's statistics epoch it was fed in: its statistics count in that one only (`stats_epoch`)
     epoch: u64,
     /// rung when it is whole and published (`Drop`): a merge waiting for it (`Pipe::await_due`) wakes
@@ -384,6 +410,14 @@ impl Batch {
         Counters::hand(&c.unclaimed, &c.drawing, (end - i) as u64);
         let share = if end == self.frames { lease.take() } else { lease.clone() };
         share.map(|s| (i..end, s))
+    }
+
+    /// The batch's picture in bands for view `v` (step 6), made the first time, charged as a contribution; None when
+    /// the ledger refuses that charge or another view made it (then the frame takes a drawer's own set).
+    fn bands(&self, v: &View) -> Option<&bands::Bands> {
+        let used = std::array::from_fn(|c| v.m.ch[c].on);
+        let b = self.bands.get_or_init(|| Mail::lock(&self.mail).take_bands(v.gen, (v.w, v.h), used));
+        b.as_ref().filter(|b| b.gen == v.gen && b.dims() == (v.w, v.h))
     }
 
     /// Of the claimed frames `r`, those to draw under view generation `gen`: the newest record leaves when another
@@ -417,28 +451,43 @@ impl Drop for Batch {
         // read: one pass over the blocks with counts of the maps of the channels on (970 x 448 counts a map, the zoom's
         // too while it is on), added to the set for the screen, which stays as large whatever it holds (its records
         // and newest statistics are moved, not copied: `Acc::add`); estimated at a few ms at four channels on a little
-        // core, not measured on a unit. A STOP waits for it (`Pipe::commit_stopped`)
+        // core, not measured on a unit. A STOP waits for it, and for its bands' set below (`Pipe::commit_stopped`)
+        let bands = self.bands.take().flatten();
         let staged = {
             let mut mb = Mail::lock(&self.mail);
             let staged = mb.unstage(self.id);
-            mb.publishing += staged.is_some() as usize;
+            mb.publishing += staged.is_some() as usize + bands.is_some() as usize;
             staged
         };
-        let spare = staged.map(|mut a| {
+        // the batch counts once in the set for the screen (`Acc::batches`, `HELD_BATCHES`): with its staged maps, else
+        // with its bands' set
+        let counted = staged.is_some();
+        if let Some(mut a) = staged {
             a.batches = 1;
-            publish(&self.mail, a, self.counters)
-        });
-        {
-            // out of flight only once published: a merge waiting for it finds its maps in the set for the screen
+            let spare = publish(&self.mail, a, self.counters);
             let mut mb = Mail::lock(&self.mail);
-            if let Some(spare) = spare {
-                if let Some(s) = spare {
-                    mb.keep(s);
-                }
-                mb.published();
+            if let Some(s) = spare {
+                mb.keep(s);
             }
-            mb.flight.retain(|f| f.0 != self.id);
+            mb.published();
         }
+        // its picture in bands put together into one set for the screen, the bands kept for the next batch
+        if let Some(mut b) = bands {
+            let spare = Mail::lock(&self.mail).spare.pop();
+            let set = b.gather(spare, self.record.as_ref(), self.fed);
+            Mail::lock(&self.mail).keep_bands(b);
+            let spare = set.and_then(|mut a| {
+                a.batches = usize::from(!counted);
+                publish(&self.mail, a, self.counters)
+            });
+            let mut mb = Mail::lock(&self.mail);
+            if let Some(s) = spare {
+                mb.keep(s);
+            }
+            mb.published();
+        }
+        // out of flight only once published, its bands too: a merge waiting for it finds it in the set for the screen
+        Mail::lock(&self.mail).flight.retain(|f| f.0 != self.id);
         self.live.fetch_sub(1, Ordering::Release);
         self.whole.notify_all();
     }
@@ -710,11 +759,18 @@ struct Mail {
     avg: Vec<(average::Run, Charge)>,
     /// the pipe's ledger, which charges the sets and the runs
     ledger: Arc<Ledger>,
+    /// the batches' pictures in bands kept for reuse (`bands::Bands`)
+    bands: Vec<bands::Bands>,
     /// the records a picture holds at least (`floor`), learnt and applied by the merge
     floor: floor::Floor,
     /// sets folded into another (`publish`)
     #[cfg(test)]
     folds: u64,
+    /// sets a drawer took to draw into (`take_set`) and pictures in bands made for a batch (`Mail::take_bands`)
+    #[cfg(test)]
+    sets: u64,
+    #[cfg(test)]
+    band_sets: u64,
 }
 
 impl Mail {
@@ -739,8 +795,9 @@ impl Mail {
 
     /// Contributions at most (`Owner::Contribution`) with `slots` drawers: each drawer's own set and one it folds into
     /// it (`publish`), the staged sets of the batches not whole yet (one a batch; at most one a drawer while the drawers
-    /// keep up with each other, as each draws its batches in order), the set for the screen and the one the screen
-    /// merges, and `RUNS` runs. The sets and the runs share it: no view has both drawn (`work`, `help`), and the
+    /// keep up with each other, as each draws its batches in order; on the codes route a batch's picture in bands, one
+    /// a batch, takes the room of the drawers' own sets, which it leaves undrawn), the set for the screen and the one
+    /// the screen merges, and `RUNS` runs. The sets and the runs share it: no view has both drawn (`work`, `help`), and the
     /// screen's step leaves out what its mode does not take (`Pipe::discard`), so in the Average the runs may also take
     /// the sets' room. A drawer far behind the others can hold more batches open; a set refused then leaves its frames
     /// out under `NoBuffer`, counted.
@@ -889,7 +946,7 @@ impl Pipe {
                 if little {
                     crate::placement::to_little_cores();
                 }
-                work(rx, &v, &m, &c)
+                work(rx, &v, &m, &c, k)
             }) {
                 Ok(_) => workers.push(tx),
                 Err(e) => eprintln!("oos-ui: deposit worker: {}", e),
@@ -937,11 +994,6 @@ impl Pipe {
             v.key = Some(key);
         }
         v.stamp = m.hw_stamp;
-    }
-
-    /// The records a picture under minimum persistence holds at least (`floor`).
-    pub fn floor(&self) -> u64 {
-        Mail::lock(&self.mail).floor.records()
     }
 
     /// The workers have batches to draw (fed and not done).
@@ -1149,6 +1201,7 @@ impl Pipe {
             record,
             id,
             mail: self.mail.clone(),
+            bands: OnceLock::new(),
             epoch,
             whole: self.whole.clone(),
             next,
@@ -1221,15 +1274,14 @@ impl Pipe {
                 if other || h.acc.as_ref().is_some_and(|a| a.gen != v.gen) {
                     self.help_done(h);
                 }
-                if h.acc.is_none() {
-                    h.acc = take_set(&self.mail, &mut h.spare, &v, b.epoch);
-                }
-                match h.acc.as_mut() {
-                    Some(a) => {
-                        draw_range(&b, &lease, r, &v, a, &mut h.f, self.counters);
-                        h.batch = Some(b);
-                    }
-                    None => self.counters.exclude_from(&self.counters.drawing, Cause::NoBuffer, r.len() as u64),
+                let spare = &mut h.spare;
+                let take: TakeSet = &mut || take_set(&self.mail, spare, &v, b.epoch);
+                // after the workers' bands, so it meets them last
+                let start = self.workers.len();
+                draw_range(&b, &lease, r, &v, (&mut h.acc, take), &mut h.f, start);
+                // its maps hold frames of the batch: it holds the batch until it stages them
+                if h.acc.is_some() {
+                    h.batch = Some(b);
                 }
             }
         }
@@ -1271,8 +1323,7 @@ impl Pipe {
         let mut mb = Mail::lock(&self.mail);
         let mut gone: Vec<Acc> = Vec::new();
         if sets {
-            gone.extend(mb.full.take());
-            mb.floor.taken();
+            gone.extend(mb.take_full());
         }
         let folded: u64 = if runs { mb.take_runs().iter().map(|r| r.frames as u64).sum() } else { 0 };
         let n = folded + gone.iter().map(|a| a.frames).sum::<u64>();
@@ -1292,9 +1343,9 @@ impl Pipe {
     /// latest completion of its drawing at the next step's start or before (`record::Stage::Draw`; a batch without a
     /// record too). A batch meant for a later step is not waited for, and none while every scan-out buffer is in use
     /// (the merge holds then anyway). `own_ns`: what the step's work after the wait, drawing and showing its picture
-    /// take. A set short of the records a picture holds at least (`floor`) is waited on as none. Draws nothing and
-    /// takes no core from the drawers; a step that waits is counted with the wait and whether its batch came
-    /// (`Ledger::merge_waited`). Returns whether the wait ended with a set to show.
+    /// take. A set short of the floor (`floor`) is waited on as none. Draws nothing and takes no core from the drawers;
+    /// a step that waits is counted with the wait and whether a set to show came (`Ledger::merge_waited`). Returns
+    /// whether the wait ended with a set to show.
     pub fn await_due(&self, own_ns: u64) -> bool {
         let Some(at) = self.steps.read() else { return false };
         let now = self.steps.now_ns();
@@ -1310,8 +1361,7 @@ impl Pipe {
         loop {
             let due = mb.flight.iter().any(|&(_, d)| d == 0 || d <= at.next_ns);
             let left = end.saturating_duration_since(Instant::now());
-            let enough = mb.full.as_ref().is_some_and(|a| a.frames >= mb.floor.records());
-            if enough || !due || left.is_zero() {
+            if mb.floor.enough(mb.full.as_ref().map(|a| a.frames)) || !due || left.is_zero() {
                 break;
             }
             waited = true;
@@ -1319,7 +1369,7 @@ impl Pipe {
             self.waits.fetch_add(1, Ordering::Relaxed);
             mb = self.whole.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
-        let whole = waited && mb.full.as_ref().is_some_and(|a| a.frames >= mb.floor.records());
+        let whole = waited && mb.floor.enough(mb.full.as_ref().map(|a| a.frames));
         drop(mb);
         if waited {
             ledger.merge_waited(whole, t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
@@ -1375,13 +1425,10 @@ impl Pipe {
             }
             self.output_held.store(held, Ordering::Relaxed);
             // a picture that replaces the last one holds the floor's records, unless held a step already (`floor`)
-            let shows = mb.full.as_ref().is_some_and(|a| Some(a.gen) == gen && a.frames > 0) && *renew == Renew::Clear;
-            if shows && mb.floor.holds(frames) {
-                got.short = true;
-                return got;
+            if mb.floor.holds_set(frames, of, gen, *renew == Renew::Clear) {
+                return Merged { short: true, ..got };
             }
-            mb.floor.taken();
-            mb.full.take()
+            mb.take_full()
         };
         let Some(mut a) = full else { return got };
         // the zoom maps go where they fit: drawn with the zoom on, the same size (a set without them has (1, 1))
@@ -1446,8 +1493,7 @@ impl Pipe {
                 let cv = mb.publication.clone();
                 mb = cv.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
             }
-            mb.floor.taken();
-            mb.full.take()
+            mb.take_full()
         };
         let Some(mut a) = full else { return got };
         if Some(a.gen) == gen {
@@ -1503,6 +1549,10 @@ fn take_set(mail: &Mutex<Mail>, spare: &mut Option<Acc>, v: &View, epoch: u64) -
     let mut mb = Mail::lock(mail);
     let charge = mb.ledger.charge(Owner::Contribution)?;
     let s = spare.take().or_else(|| mb.spare.pop());
+    #[cfg(test)]
+    {
+        mb.sets += 1;
+    }
     drop(mb);
     Some(Acc { charge: Some(charge), ..fresh_acc(s, v, epoch) })
 }
@@ -1519,25 +1569,56 @@ fn stage(mail: &Mutex<Mail>, id: u64, mut a: Acc, counters: &Counters) -> Option
     fold(mail, Some(id), a, counters)
 }
 
-/// Frames `r` of batch `b` (in `lease`) decoded into `f` and drawn into `a`, their per-frame measurements folded.
-fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, f: &mut Frame, counters: &Counters) {
-    let bytes = lease.get().bytes();
-    a.oldest = oldest(a.oldest, Some(b.fed));
-    a.clean = false;
-    a.note(b.record.as_ref());
+/// A drawer's set of its own (`take_set`).
+type TakeSet<'a> = &'a mut dyn FnMut() -> Option<Acc>;
+
+/// Frames `r` of batch `b` (in `lease`) decoded into `f` and drawn, their per-frame measurements folded; returns how
+/// many (the others are left out under `NoBuffer`). On the codes route a frame without per-frame measurements goes into
+/// the batch's picture in bands (`Batch::bands`, from band `start` on: step 6), else into the drawer's own set `a`,
+/// taken with `take` the first time one is needed.
+fn draw_range(
+    b: &Batch,
+    lease: &Lease,
+    r: Range<usize>,
+    v: &View,
+    (a, take): (&mut Option<Acc>, TakeSet),
+    f: &mut Frame,
+    start: usize,
+) -> usize {
+    let (bytes, counters) = (lease.get().bytes(), b.counters);
+    // a large frame, and every frame of a Dots view without per-frame measurements, is drawn from its read-out words
+    // where the board has a view of them, and measured from them (not with the zoom, which draws the decoded frame a
+    // second time); into the batch's bands only lines without per-frame measurements, the rest into a drawer's own set
+    let codes = v.zoom.is_none();
+    let banding = crate::framestats::folds_for(&v.m).is_empty();
+    let (mut banded, mut drawn) = (bands::Counts::default(), 0);
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
-        // a large frame, and every frame of a Dots view without per-frame measurements, is drawn from its read-out
-        // words where the board has a view of them, and measured from them (not with the zoom, which draws the decoded
-        // frame a second time)
-        if v.zoom.is_none() && (chunk.len() >= CODES_MIN_BYTES || (a.folds.is_empty() && v.m.dots.yt())) {
-            let lay = b.codes.as_ref().and_then(|c| c(chunk, f));
+        let lay = (codes && (chunk.len() >= CODES_MIN_BYTES || (banding && v.m.dots.yt())))
+            .then(|| b.codes.as_ref().and_then(|c| c(chunk, f)))
+            .flatten();
+        if let Some(l) = &lay {
+            // Dots keep the drawer's own set: they join the bands later (step 7 left it)
+            let set = (banding && !v.m.dots.yt()).then(|| codes_route(&v.m, f, v.w)).flatten().and_then(|_| b.bands(v));
+            if let Some(set) = set {
+                let st = Some(Stats { edges: &mut banded.edges, off: &mut banded.off });
+                if let Some(t) = codes_frame((v.w, v.h), &v.m, f, (chunk, l), st, |lanes| set.draw(lanes, start)) {
+                    (banded.frames, banded.triggered, drawn) =
+                        (banded.frames + 1, banded.triggered + t as u64, drawn + 1);
+                    continue;
+                }
+            }
+        }
+        let Some(a) = own_set(a, take, b) else {
+            counters.exclude_from(&counters.drawing, Cause::NoBuffer, 1);
+            continue;
+        };
+        drawn += 1;
+        if let Some(l) = &lay {
             let st = Stats { edges: &mut a.edges, off: &mut a.off };
-            if let Some((t, l)) =
-                lay.and_then(|l| Some((draw_frame_codes(&mut a.ph, &v.m, f, chunk, &l, Some(st))?, l)))
-            {
+            if let Some(t) = draw_frame_codes(&mut a.ph, &v.m, f, chunk, l, Some(st)) {
                 a.triggered += t as u64;
-                measure(a, b, i, f, &measure::CodeSamples { bytes: chunk, lay: &l }, &v.m, counters);
+                measure::fold(a, b, i, f, &measure::CodeSamples { bytes: chunk, lay: l }, &v.m, counters);
                 a.frames += 1;
                 continue;
             }
@@ -1548,36 +1629,26 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
         if let Some((zm, ..)) = &v.zoom {
             draw_frame(&mut a.phz, zm, f, None);
         }
-        measure(a, b, i, f, &*f, &v.m, counters);
+        measure::fold(a, b, i, f, &*f, &v.m, counters);
         a.frames += 1;
     }
+    if banded.frames > 0 {
+        b.bands(v).expect("the frames were drawn into them").count(&banded);
+    }
+    drawn
 }
 
-/// The per-frame measurements of frame `i` of batch `b` (its fields `f`, its samples `s`: decoded or read-out words)
-/// folded into `a`'s statistics; the batch's newest record into statistics of its own (its copy is the screen's record,
-/// measured there too).
-fn measure(
-    a: &mut Acc,
-    b: &Batch,
-    i: usize,
-    f: &Frame,
-    s: &(impl crate::wave::Samples + ?Sized),
-    m: &Model,
-    counters: &Counters,
-) {
-    let folded = if b.newest.is_some_and(|n| n.0 == i) {
-        let mut one: crate::framestats::Folds = a.folds.iter().map(|x| (x.0, Default::default())).collect();
-        let counted = crate::framestats::fold_frame_in(f, s, m, &mut one);
-        if counted {
-            a.newest.push((b.seq0 + i as u64, one));
-        }
-        counted
-    } else {
-        crate::framestats::fold_frame_in(f, s, m, &mut a.folds)
-    };
-    if folded {
-        Counters::add(&counters.measured, 1);
+/// The drawer's own set `a` to draw frames of batch `b` into, taken with `take` the first time (None: the ledger
+/// refused it).
+fn own_set<'a>(a: &'a mut Option<Acc>, take: TakeSet, b: &Batch) -> Option<&'a mut Acc> {
+    if a.is_none() {
+        *a = take();
     }
+    let a = a.as_mut()?;
+    a.oldest = oldest(a.oldest, Some(b.fed));
+    a.clean = false;
+    a.note(b.record.as_ref());
+    Some(a)
 }
 
 /// Frames `r` of batch `b` (in `lease`) decoded into `f`, their screen records as `wave::hw_record` makes them folded
@@ -1598,34 +1669,6 @@ fn average_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, f: &mut Fr
         average_frame(&mut run, f, &v.m);
     }
     (run.frames > 0).then_some(run)
-}
-
-/// Frame `f`'s screen record (`wave::hw_record` under model `m`) folded into `run`; `f` comes back as it was.
-fn average_frame(run: &mut average::Run, f: &mut Frame, m: &Model) {
-    let n = 3600;
-    let window = m.time_per_div() as f64 * HDIV as f64;
-    let (t_first, dt) = (m.delay as f64 - window / 2.0, window / n as f64);
-    {
-        // Average point-samples a frame of samples at any density (`wave::resample`, `wave::avg_points`)
-        let dense = !crate::wave::avg_points(f, m) && dt / f.dt >= 2.0;
-        let linear = !f.roll && !f.scan && !f.envelope && !dense && f.dt <= 2.0 * dt;
-        if linear && m.acq != AcqMode::HiRes {
-            let found = crate::wave::trigger_point(f, m, n, window, t_first);
-            let ti = found.unwrap_or(f.pre as f64);
-            let len = std::array::from_fn(|c| if f.ch[c].len() < 2 { 0 } else { n });
-            crate::wave::places(t_first, dt, f.dt, n, |u| {
-                let x = |c: usize, k: usize| oos_dsp::interp::linear(&f.ch[c], ti + u[k]).unwrap_or(f32::NAN);
-                run.push_with(len, x, found.is_some());
-            });
-            return;
-        }
-        // the record holds the frame (its raw window): the frame's vectors come back once it is gone
-        let fr = Arc::new(std::mem::take(f));
-        let rec = crate::wave::to_record(&fr, m, n, window, t_first);
-        run.push(&rec.ch, rec.triggered);
-        drop(rec);
-        *f = Arc::try_unwrap(fr).unwrap_or_default();
-    }
 }
 
 /// The maps of a whole batch to `mail`, folded into what the UI has not taken yet (`fold`); returns maps to draw the
@@ -1686,9 +1729,10 @@ fn fold(mail: &Mutex<Mail>, id: Option<u64>, mut a: Acc, counters: &Counters) ->
     }
 }
 
-/// A worker: claims frames of each batch until none are left, draws them into maps of its own, then stages them under
-/// the batch (`stage`), and notes what its frames cost (`Cost`).
-fn work(rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mutex<Mail>, cost: &Mutex<Cost>) {
+/// A worker (number `k`): claims frames of each batch until none are left, draws them into the batch's picture in
+/// bands (from band `k` on) or into maps of its own, which it then stages under the batch (`stage`), and notes what
+/// its frames cost (`Cost`).
+fn work(rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mutex<Mail>, cost: &Mutex<Cost>, k: usize) {
     let mut f = Frame::default();
     let mut spare: Option<Acc> = None;
     while let Ok(b) = rx.recv() {
@@ -1730,24 +1774,22 @@ fn work(rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mutex<Mail>, c
             }
             continue;
         }
-        // the maps only when there is something to draw: the others took every frame already
-        let (mut a, mut ns, mut drawn) = (None, 0u64, 0);
+        // the maps only when a frame is drawn outside the batch's bands (`draw_range`); the cost counts the drawing,
+        // not the time `take_set` took
+        let (mut a, mut ns, mut took, mut drawn) = (None, 0u64, 0u64, 0);
         while let Some((r, lease)) = b.claim(CLAIM) {
             let r = b.admitted(r, v.gen);
             if r.is_empty() {
                 continue;
             }
-            if a.is_none() {
-                a = take_set(mail, &mut spare, &v, b.epoch);
-            }
-            let Some(a) = a.as_mut() else {
-                // no set the ledger admits: the frames are left out for want of one
-                b.counters.exclude_from(&b.counters.drawing, Cause::NoBuffer, r.len() as u64);
-                continue;
+            let take: TakeSet = &mut || {
+                let t = std::time::Instant::now();
+                let s = take_set(mail, &mut spare, &v, b.epoch);
+                took += t.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                s
             };
-            drawn += r.len();
             let t = std::time::Instant::now();
-            draw_range(&b, &lease, r, &v, a, &mut f, b.counters);
+            drawn += draw_range(&b, &lease, r, &v, (&mut a, take), &mut f, k);
             ns += t.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         }
         // staged before the batch goes: once its last holder lets it go, its frames go to the screen whole
@@ -1755,57 +1797,9 @@ fn work(rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mutex<Mail>, c
             spare = Some(s);
         }
         if drawn > 0 {
-            lock(cost).note((v.gen, Some(Kind::of(&v)), b.fb as u64), drawn, ns);
+            lock(cost).note((v.gen, Some(Kind::of(&v)), b.fb as u64), drawn, ns.saturating_sub(took));
         }
     }
-}
-
-/// `dst` += `src`, saturating: one channel's map. A trace covers a small part of it: the blocks of `src` without
-/// counts are only read, `dst` there not at all (a fold or a clear on a small core is memory-bound: the reads and
-/// writes it leaves out are its time).
-/// Returns the pixels of the blocks it added.
-fn add_map(dst: &mut [u16], src: &[u16]) -> u64 {
-    let mut px = 0;
-    for (d, s) in dst.chunks_mut(BLOCK).zip(src.chunks(BLOCK)) {
-        if any_count(s) {
-            for (x, y) in d.iter_mut().zip(s) {
-                *x = x.saturating_add(*y);
-            }
-            px += d.len() as u64;
-        }
-    }
-    px
-}
-
-/// `dst` += `src` as `add_map`, and the blocks of `src` with counts zeroed while they are in the cache: `src` is
-/// clean afterwards.
-fn move_map(dst: &mut [u16], src: &mut [u16]) -> u64 {
-    let mut px = 0;
-    for (d, s) in dst.chunks_mut(BLOCK).zip(src.chunks_mut(BLOCK)) {
-        if any_count(s) {
-            for (x, y) in d.iter_mut().zip(s.iter_mut()) {
-                *x = x.saturating_add(std::mem::take(y));
-            }
-            px += d.len() as u64;
-        }
-    }
-    px
-}
-
-/// `m` cleared: only its blocks with counts are written.
-fn clear_map(m: &mut [u16]) {
-    for b in m.chunks_mut(BLOCK) {
-        if any_count(b) {
-            b.fill(0);
-        }
-    }
-}
-
-/// Pixels of a block of `add_map` and `clear_map`: two cache lines.
-const BLOCK: usize = 64;
-
-fn any_count(b: &[u16]) -> bool {
-    b.iter().fold(0, |a, &x| a | x) != 0
 }
 
 /// Workers where the cores are all alike (the host): two.
@@ -1991,6 +1985,7 @@ pub fn status() -> &'static str {
 }
 
 pub mod average;
+use average::average_frame;
 mod average_codes;
 
 #[cfg(test)]

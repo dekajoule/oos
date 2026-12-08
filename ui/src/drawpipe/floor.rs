@@ -61,6 +61,13 @@ impl Floor {
         self.carried = self.carried.max(frames);
     }
 
+    /// Whether a step's merge under the view `view` holds the set of `frames` records drawn under the view `of`: the
+    /// picture would be replaced (`clear`: minimum persistence) by a set of this view with fewer records than the
+    /// floor, not held `HOLD` steps yet (`holds`).
+    pub fn holds_set(&mut self, frames: u64, of: Option<u64>, view: Option<u64>, clear: bool) -> bool {
+        clear && frames > 0 && of.is_some() && of == view && self.holds(frames)
+    }
+
     /// Whether a set of `frames` records is held: it is short of the floor and has not been held `HOLD` steps yet.
     /// Counts the hold.
     pub fn holds(&mut self, frames: u64) -> bool {
@@ -69,9 +76,34 @@ impl Floor {
         hold
     }
 
+    /// Whether a set of `frames` records (None: no set) holds the floor's records: a merge's wait for a due batch ends
+    /// with it (`Pipe::await_due`).
+    pub fn enough(&self, frames: Option<u64>) -> bool {
+        frames.is_some_and(|n| n >= self.records())
+    }
+
     /// The set is taken (merged, committed at the STOP) or left out: nothing carried.
     pub fn taken(&mut self) {
         (self.carried, self.held) = (0, 0);
+    }
+}
+
+impl super::Mail {
+    /// The set for the screen taken (merged, committed at the STOP, left out), the floor's count of it with it. None
+    /// while a drawer folds into it: its records stay counted.
+    pub(super) fn take_full(&mut self) -> Option<super::Acc> {
+        let a = self.full.take();
+        if a.is_some() {
+            self.floor.taken();
+        }
+        a
+    }
+}
+
+impl super::Pipe {
+    /// The records a picture under minimum persistence holds at least (`floor`).
+    pub fn floor(&self) -> u64 {
+        super::Mail::lock(&self.mail).floor.records()
     }
 }
 
@@ -133,5 +165,21 @@ mod tests {
         f.taken();
         f.came(1, Some(2), Some(2));
         assert!(f.records() <= 1 && !f.holds(1), "one record a step under the new view: nothing held");
+    }
+
+    // Break it catches: a set held under a persistence that adds to the picture, a set of another view held (the merge
+    // leaves it out), or an empty set held.
+    #[test]
+    fn only_a_set_of_the_view_that_replaces_the_picture_is_held() {
+        let mut f = Floor::default();
+        for _ in 0..64 {
+            came(&mut f, 100);
+            f.taken();
+        }
+        assert!(!f.holds_set(20, Some(1), Some(1), false), "a longer persistence");
+        assert!(!f.holds_set(20, Some(0), Some(1), true), "another view");
+        assert!(!f.holds_set(0, Some(1), Some(1), true), "nothing to show");
+        assert!(f.holds_set(20, Some(1), Some(1), true));
+        assert!(f.enough(Some(90)) && !f.enough(Some(89)) && !f.enough(None));
     }
 }
