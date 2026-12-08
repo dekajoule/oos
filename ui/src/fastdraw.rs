@@ -510,29 +510,179 @@ pub mod whole {
     fn deposit_from<S: Samples + ?Sized>(map: &mut [u16], w: usize, h: usize, v: &S, m: &Map, wgt: u16) {
         SPANS.with(|sp| {
             let sp = &mut *sp.borrow_mut();
-            let Some((c0, c1, rmin, rmax, pixels)) = spans(v, m, w, h, sp) else { return };
-            let (lo, hi) = (&sp.lo[..], &sp.hi[..]);
-            if pixels > sweep_cost(rmax - rmin + 1, c1 - c0) {
-                for r in rmin..=rmax {
-                    let row = &mut map[r * w + c0..r * w + c1];
-                    let r = r as i16;
-                    for ((px, &a), &b) in row.iter_mut().zip(&lo[c0..c1]).zip(&hi[c0..c1]) {
-                        // wgt where a <= r <= b, else 0: no branch per pixel
-                        let inside = ((a <= r) & (r <= b)) as u16;
-                        *px = px.saturating_add(wgt & 0u16.wrapping_sub(inside));
-                    }
+            if let Some(used) = spans(v, m, w, h, sp) {
+                add_spans(map, w, sp, used, wgt);
+            }
+        });
+    }
+
+    /// One channel of a read-out for `deposit_lanes`: its words (`codes`) and where it lands (`map`).
+    pub struct Lane<'a> {
+        pub codes: Codes<'a>,
+        pub map: Map,
+    }
+
+    /// Most words per group `deposit_lanes` reads in one pass.
+    const LANES_MAX: usize = 8;
+
+    /// What `spans` drew: columns `c0..c1`, rows `rmin..=rmax`, and the pixels.
+    type Used = (usize, usize, usize, usize, usize);
+
+    /// `deposit_codes` of every channel `lanes` holds (by index, into `maps` of the same index) in one walk over the
+    /// read-out: per column the extremes of every word of its groups at once (the kernel `lane_extremes`), so the groups
+    /// are read once for all channels instead of once per channel. The same pictures as `deposit_codes` of each channel
+    /// (and so as `deposit` of the decoded channel). The channels of one walk share the words, the stride, their count
+    /// of samples and the horizontal mapping (`ti`, `x_per_sample`, `x0`: one frame on one screen); where they do not,
+    /// the words are not aligned (`Codes::words`), a lane's word lies outside its group or one channel is drawn alone,
+    /// each channel takes its own `deposit_codes`.
+    pub fn deposit_lanes(maps: &mut [Vec<u16>], w: usize, h: usize, lanes: &[Option<Lane>], wgt: u16) {
+        let mut on = lanes.iter().flatten();
+        let first = on.next();
+        let shared = first.and_then(|f| {
+            let (c, m) = (&f.codes, &f.map);
+            let words = c.words?;
+            let same = |l: &Lane| {
+                let (d, n) = (&l.codes, &l.map);
+                d.words.is_some_and(|x| std::ptr::eq(x, words))
+                    && d.word < c.stride
+                    && (d.stride, d.n, n.ti, n.x_per_sample, n.x0) == (c.stride, c.n, m.ti, m.x_per_sample, m.x0)
+            };
+            // every lane's word inside its group: the walk reads `lo[word]` of the group's extremes
+            let whole =
+                lanes.len() <= LANES_MAX && c.stride <= LANES_MAX && c.word < c.stride && words.len() == c.n * c.stride;
+            // one channel alone reads its own words as fast without the other lanes
+            let two = on.clone().next().is_some();
+            (whole && two && on.all(same)).then_some(words)
+        });
+        let Some(words) = shared else {
+            for (map, l) in maps.iter_mut().zip(lanes) {
+                if let Some(l) = l {
+                    deposit_codes(map, w, h, &l.codes, &l.map, wgt);
                 }
-            } else {
-                for c in c0..c1 {
-                    let (a, b) = (lo[c], hi[c]);
-                    let mut i = a.max(0) as usize * w + c;
-                    for _ in a..=b {
-                        map[i] = map[i].saturating_add(wgt);
-                        i += w;
-                    }
+            }
+            return;
+        };
+        LANES.with(|sp| {
+            let sp = &mut *sp.borrow_mut();
+            sp.resize_with(lanes.len(), Spans::default);
+            let mut used = [None; LANES_MAX];
+            lane_spans(words, lanes, w, h, sp, &mut used);
+            for (((map, l), sp), used) in maps.iter_mut().zip(lanes).zip(sp.iter()).zip(used) {
+                if let (Some(_), Some(used)) = (l, used) {
+                    add_spans(map, w, sp, used, wgt);
                 }
             }
         });
+    }
+
+    /// The spans of `deposit_lanes` (each lane's as `spans` works them out of its `Codes`) into `sp`, by lane index, and
+    /// for each lane drawn its columns, rows and pixels in `used`.
+    fn lane_spans(
+        words: &[u16],
+        lanes: &[Option<Lane>],
+        w: usize,
+        h: usize,
+        sp: &mut [Spans],
+        used: &mut [Option<Used>; LANES_MAX],
+    ) {
+        let Some(f) = lanes.iter().flatten().next() else { return };
+        let (n, stride, m) = (f.codes.n, f.codes.stride, &f.map);
+        if n == 0 || m.x_per_sample <= 0.0 || w == 0 || h == 0 {
+            return;
+        }
+        // the column walk of `spans`, once for all lanes
+        let k_of = |x: f64| m.ti + (x - m.x0) / m.x_per_sample;
+        let first = |c: i64| (k_of(c as f64).ceil().max(0.0) as usize).min(n);
+        let c0 = (((-m.ti) * m.x_per_sample + m.x0).floor() as i64).max(0);
+        let c1 = ((((n as f64 - m.ti) * m.x_per_sample + m.x0).ceil()) as i64).min(w as i64);
+        if c1 <= c0 {
+            return;
+        }
+        for (s, l) in sp.iter_mut().zip(lanes) {
+            if l.is_some() && s.lo.len() < w {
+                s.lo.resize(w, i16::MAX);
+                s.hi.resize(w, i16::MIN);
+            }
+        }
+        let hh = h as i32;
+        let mut acc = [(usize::MAX, 0usize, 0usize); LANES_MAX];
+        let (mut lo, mut hi) = ([0u16; LANES_MAX], [0u16; LANES_MAX]);
+        let extremes = kernels().lane_extremes;
+        let mut ka = first(c0);
+        for c in c0..c1 {
+            let cu = c as usize;
+            for (s, l) in sp.iter_mut().zip(lanes) {
+                if l.is_some() {
+                    (s.lo[cu], s.hi[cu]) = (i16::MAX, i16::MIN);
+                }
+            }
+            let kb = first(c + 1);
+            if kb <= ka {
+                continue;
+            }
+            extremes(words, stride, ka, kb, &mut lo, &mut hi);
+            for ((s, l), a) in sp.iter_mut().zip(lanes).zip(acc.iter_mut()) {
+                let Some(l) = l else { continue };
+                let v = &l.codes;
+                let (x, y) = ((v.volt)(lo[v.word], v.affine), (v.volt)(hi[v.word], v.affine));
+                // a negative scale turns the order around (`Codes::extremes`)
+                let (mut mn, mut mx) = if x <= y { (x, y) } else { (y, x) };
+                if ka > 0 {
+                    let j = v.at(ka - 1);
+                    if j.is_finite() {
+                        mn = mn.min(j);
+                        mx = mx.max(j);
+                    }
+                }
+                if let Some((r0, r1)) = span_rows(mn, mx, &l.map, hh) {
+                    (s.lo[cu], s.hi[cu]) = (r0 as i16, r1 as i16);
+                    *a = (a.0.min(r0 as usize), a.1.max(r1 as usize), a.2 + (r1 - r0 + 1) as usize);
+                }
+            }
+            ka = kb;
+        }
+        for ((u, l), &(rmin, rmax, pixels)) in used.iter_mut().zip(lanes).zip(&acc) {
+            *u = (l.is_some() && pixels > 0).then_some((c0 as usize, c1 as usize, rmin, rmax, pixels));
+        }
+    }
+
+    /// The rows `deposit` covers in a column whose samples (with the join) lie in `mn..=mx` volts, under the vertical
+    /// mapping of `m` on a map `hh` rows high; None when none.
+    #[inline]
+    fn span_rows(mn: f32, mx: f32, m: &Map, hh: i32) -> Option<(i32, i32)> {
+        if !(mn <= mx) {
+            return None;
+        }
+        let (ya, yb) = (mn * m.y_per_volt + m.y0, mx * m.y_per_volt + m.y0);
+        let r0 = (ya.min(yb).round() as i32).max(0);
+        let r1 = (ya.max(yb).round() as i32).min(hh - 1);
+        (r0 <= r1).then_some((r0, r1))
+    }
+
+    /// The spans `sp` (`spans`: columns `c0..c1`, rows `rmin..=rmax`, `pixels` of them) added to `map` at `wgt`.
+    fn add_spans(map: &mut [u16], w: usize, sp: &Spans, used: Used, wgt: u16) {
+        let (c0, c1, rmin, rmax, pixels) = used;
+        let (lo, hi) = (&sp.lo[..], &sp.hi[..]);
+        if pixels > sweep_cost(rmax - rmin + 1, c1 - c0) {
+            for r in rmin..=rmax {
+                let row = &mut map[r * w + c0..r * w + c1];
+                let r = r as i16;
+                for ((px, &a), &b) in row.iter_mut().zip(&lo[c0..c1]).zip(&hi[c0..c1]) {
+                    // wgt where a <= r <= b, else 0: no branch per pixel
+                    let inside = ((a <= r) & (r <= b)) as u16;
+                    *px = px.saturating_add(wgt & 0u16.wrapping_sub(inside));
+                }
+            }
+        } else {
+            for c in c0..c1 {
+                let (a, b) = (lo[c], hi[c]);
+                let mut i = a.max(0) as usize * w + c;
+                for _ in a..=b {
+                    map[i] = map[i].saturating_add(wgt);
+                    i += w;
+                }
+            }
+        }
     }
 
     /// Per column the rows of `deposit` (`lo`..=`hi`, empty when lo > hi), kept per thread so a frame allocates nothing.
@@ -544,6 +694,8 @@ pub mod whole {
 
     thread_local! {
         static SPANS: std::cell::RefCell<Spans> = std::cell::RefCell::new(Spans::default());
+        /// the spans of `deposit_lanes`, one set per lane
+        static LANES: std::cell::RefCell<Vec<Spans>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Scattered pixel writes the row sweep of `rows` x `cols` pixels is worth: about one scattered read-modify-write per
@@ -554,13 +706,7 @@ pub mod whole {
 
     /// The spans of `deposit` into `sp`: columns `c0..c1`, the rows used (`rmin..=rmax`) and the pixel count; None when
     /// nothing is drawn.
-    fn spans<S: Samples + ?Sized>(
-        v: &S,
-        m: &Map,
-        w: usize,
-        h: usize,
-        sp: &mut Spans,
-    ) -> Option<(usize, usize, usize, usize, usize)> {
+    fn spans<S: Samples + ?Sized>(v: &S, m: &Map, w: usize, h: usize, sp: &mut Spans) -> Option<Used> {
         if v.len() == 0 || m.x_per_sample <= 0.0 || w == 0 || h == 0 {
             return None;
         }
@@ -596,15 +742,7 @@ pub mod whole {
                 }
             }
             ka = kb;
-            if !(mn <= mx) {
-                continue;
-            }
-            let (ya, yb) = (mn * m.y_per_volt + m.y0, mx * m.y_per_volt + m.y0);
-            let r0 = (ya.min(yb).round() as i32).max(0);
-            let r1 = (ya.max(yb).round() as i32).min(hh - 1);
-            if r0 > r1 {
-                continue;
-            }
+            let Some((r0, r1)) = span_rows(mn, mx, m, hh) else { continue };
             (*lo, *hi) = (r0 as i16, r1 as i16);
             rmin = rmin.min(r0 as usize);
             rmax = rmax.max(r1 as usize);
@@ -797,6 +935,93 @@ pub mod whole {
                     }
                 }
             }
+        }
+
+        // Break it catches (`deposit_lanes`, step 4): a channel of the one walk over the groups drawn otherwise than
+        // `deposit_codes` draws it alone: another word of the group, the join or a negative scale lost, a column of one
+        // channel's projection taken for another's, a channel not asked for drawn, or the walk taken where the channels
+        // do not share their words, count or horizontal mapping (unaligned words, a short last group, two frames).
+        #[test]
+        fn one_walk_draws_every_channel_as_it_draws_alone() {
+            fn volts(code: u16, (scale, offset): (f32, f32)) -> f32 {
+                (f32::from(code) - 32768.0) * scale - offset
+            }
+            let (w, h) = (97usize, 60usize);
+            let mut cases = 0;
+            for stride in 1..=4 {
+                for groups in [0, 1, 7, 8, 9, 17, 65, 1000, 12_345] {
+                    let words: Vec<u16> = (0..groups * stride)
+                        .map(|i| {
+                            let (g, k) = (i / stride, i % stride);
+                            let s = ((g as f32 / (40.0 + 30.0 * k as f32)).sin() * 9000.0) as i32;
+                            match (i * 7919) % 211 {
+                                0 => 0,
+                                1 => u16::MAX,
+                                r => (32768 + s + (r as i32 - 105) * 20) as u16,
+                            }
+                        })
+                        .collect();
+                    let bytes: Vec<u8> = words.iter().flat_map(|code| code.to_le_bytes()).collect();
+                    for (ti, xps, x0) in [
+                        (groups as f64 / 2.0, 0.8 * w as f64 / groups.max(1) as f64, 48.0),
+                        (3.3, 0.37, 2.0),
+                        (0.0, 0.05, -5.0),
+                    ] {
+                        for (aligned, short, skew) in
+                            [(true, false, false), (false, false, false), (true, true, false), (true, false, true)]
+                        {
+                            // the byte adapter has no 6-byte groups (`code_spans_match_the_portable_reference`)
+                            if !aligned && stride == 3 {
+                                continue;
+                            }
+                            let len = if short { words.len().saturating_sub(1) } else { words.len() };
+                            let lane = |k: usize| {
+                                let n = len.saturating_sub(k).div_ceil(stride);
+                                let codes = Codes {
+                                    bytes: &bytes[..2 * len],
+                                    words: aligned.then_some(&words[..len]),
+                                    stride,
+                                    word: k,
+                                    n,
+                                    affine: (
+                                        [1.0 / 8192.0, -1.0 / 6000.0, 1.0 / 30_000.0, -1.0 / 8192.0][k],
+                                        0.1 * k as f32,
+                                    ),
+                                    volt: volts,
+                                };
+                                let ti = if skew && k == 1 { ti + 0.5 } else { ti };
+                                let map = Map {
+                                    ti,
+                                    x_per_sample: xps,
+                                    x0,
+                                    y_per_volt: [-8.0, 6.0, -30.0, 9.0][k],
+                                    y0: 30.0 + k as f32,
+                                };
+                                Lane { codes, map }
+                            };
+                            // every channel, and every other one
+                            for ask in [[true; 4], [true, false, true, false], [false, true, false, true]] {
+                                let lanes: [Option<Lane>; 4] =
+                                    std::array::from_fn(|k| (k < stride && ask[k]).then(|| lane(k)));
+                                let pre = |k: usize| vec![(k as u16 + 1) * 1000; w * h];
+                                let mut got: [Vec<u16>; 4] = std::array::from_fn(pre);
+                                let mut want: [Vec<u16>; 4] = std::array::from_fn(pre);
+                                deposit_lanes(&mut got, w, h, &lanes, 24);
+                                for (map, l) in want.iter_mut().zip(&lanes) {
+                                    if let Some(l) = l {
+                                        deposit_codes(map, w, h, &l.codes, &l.map, 24);
+                                    }
+                                }
+                                for k in 0..4 {
+                                    assert!(got[k] == want[k], "stride {stride} groups {groups} ti {ti} lane {k} aligned {aligned} short {short} skew {skew}");
+                                }
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(cases > 400, "{cases} cases");
         }
 
         fn compare_code_spans(mut codes: Codes<'_>, words: &[u16]) {
@@ -1010,7 +1235,7 @@ pub mod whole {
     }
 }
 
-pub use whole::{deposit, deposit_codes, deposit_dots, min_max, Codes};
+pub use whole::{deposit, deposit_dots, deposit_lanes, min_max, Codes, Lane};
 
 #[cfg(test)]
 mod validation;
