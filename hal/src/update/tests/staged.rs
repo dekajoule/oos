@@ -180,6 +180,7 @@ fn cut_rollback_copy_retries_but_cut_recovery_reconciles_to_previous() {
             assert_eq!(&f.magic(), b"KRNL");
             assert!(reconciled(&f).written);
             assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+            assert_eq!(&f.magic(), b"OOSK", "rollback arms the restored image");
             assert!(f.st().trial.is_none() && f.st().kexec.is_none());
         }
     }
@@ -201,6 +202,65 @@ fn completed_recovery_with_pending_mark_remains_an_unstarted_trial() {
     assert!(kexec_missed(&f.state(), false).unwrap().is_none());
     assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
     assert!(reconciled(&f).lines.is_empty());
+}
+
+/// A kexec install cut after the recovery write and read-back but before its state save and `arm_oos`: recovery holds
+/// the candidate whole, the state still carries the pending mark, the selector is `KRNL`. Then the start the user makes
+/// by hand runs rcS in its ordinary order: `oos-oneshot` disarms, the update state is reconciled, the start is counted.
+fn cut_before_arm_then_started_by_hand(name: &str, persist: bool) -> Fake {
+    let f = ready(name);
+    let package = candidate();
+    set_mode(&f.state(), persist).unwrap();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    receive(&f, &package).unwrap();
+    let mut st = f.st();
+    st.kexec = Some(KX_BUILD.into());
+    st.save(&f.state()).unwrap();
+    f.card().disarm_oos().unwrap();
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7));
+    // rcS: `oos-oneshot`, then `oos-update boot`
+    f.card().disarm_oos().unwrap();
+    let r = reconciled(&f);
+    assert!(!r.written);
+    assert_eq!(&f.magic(), b"KRNL", "reconciling on an ordinary start never writes the selector");
+    assert!(f.st().kexec.is_none());
+    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
+    f
+}
+
+#[test]
+fn a_reconciled_install_that_hangs_before_confirmation_leaves_stock_selected() {
+    for persist in [false, true] {
+        let f = cut_before_arm_then_started_by_hand(
+            if persist { "slot-cut-arm-hang-p" } else { "slot-cut-arm-hang" },
+            persist,
+        );
+        // the start hangs: no confirmation, no arming; the next power-on starts stock
+        assert_eq!(&f.magic(), b"KRNL");
+        assert_eq!(f.st().trial, Some(1));
+        // a second start by hand without a confirmation rolls the candidate back
+        f.card().disarm_oos().unwrap();
+        assert!(reconciled(&f).lines.is_empty());
+        assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Rollback);
+        rollback(&mut f.card(), &f.state(), "host test", true, None).unwrap();
+        assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+    }
+}
+
+#[test]
+fn a_reconciled_install_confirmed_reaches_the_selection_of_the_boot_mode() {
+    for (persist, magic) in [(false, b"KRNL"), (true, b"OOSK")] {
+        let f =
+            cut_before_arm_then_started_by_hand(if persist { "slot-cut-arm-ok-p" } else { "slot-cut-arm-ok" }, persist);
+        // the watcher's good verdict: confirm the trial, then persist mode arms OOS (`oos-update watch`)
+        assert!(confirm_running(&f.state(), None, Some(KX_BUILD)).unwrap());
+        if f.st().persist {
+            assert!(arm_checked(&mut f.card(), &f.state()).unwrap());
+        }
+        assert_eq!(&f.magic(), magic, "persist {}", persist);
+        assert!(f.st().trial.is_none() && f.st().kexec.is_none());
+        assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7));
+    }
 }
 
 #[test]
