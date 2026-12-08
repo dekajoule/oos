@@ -16,9 +16,8 @@
 //!
 //! The picture is the one of `draw_frame` on every frame, one by one: the workers run it on the frames of a batch, its
 //! newest included (`Pipe::admits_newest`; the UI keeps a copy of the newest as the record for its other readers, and
-//! under minimum persistence draws it as the stand-in for its batch in a step whose merge brings none). A
-//! batch whose workers are still busy, frames of older settings and maps of
-//! an older mapping are dropped and counted (`board::pipe::Counters`). So that the first of these stays rare, the
+//! under minimum persistence and with one channel draws it as the stand-in for its batch in a step whose merge brings
+//! none). A batch whose workers are still busy, frames of older settings and maps of an older mapping are dropped and counted (`board::pipe::Counters`). So that the first of these stays rare, the
 //! workers measure what a frame costs them and admit a batch before the acquisition thread arms it (`admit`, ADR
 //! 0088): as many frames as they draw in one screen step less those they have yet to claim, funded by the charge its
 //! buffer takes when it is lent; the thread arms no more, and waits while they decline (ADR 0081). The buffers are
