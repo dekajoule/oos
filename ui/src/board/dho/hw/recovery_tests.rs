@@ -86,6 +86,7 @@ fn fixture() -> (Loop<Port>, Rc<RefCell<Fault>>) {
 /// `fixture` with a trigger every `period_fs`.
 fn fixture_every(period_fs: i128) -> (Loop<Port>, Rc<RefCell<Fault>>) {
     plan::force_prearm(Some(false));
+    crate::board::policy::compress::force(Some(false)); // raw batches: the intake these tests count, not the pairs
     let want = settings(&crate::model::Model::default(), false);
     let p = seq::State::handover(want.mask, None).configure(&want, None, None).unwrap().1;
     let scene = sim::Scene {
@@ -521,7 +522,8 @@ fn a_batch_fed_through_the_loop_balances_at_each_cut() {
     let (mut l, _) = fixture();
     let c = own_counters(&mut l);
     let pipe: &'static crate::drawpipe::Pipe = Box::leak(Box::new(crate::drawpipe::Pipe::start(0, false, c)));
-    pipe.set_view(Some(&crate::model::Model::default()), 970, 448);
+    // Dots On: the pipe leaves the newest record to the screen's queue, the cut the second half counts (Auto admits it)
+    pipe.set_view(Some(&crate::model::Model { dots: crate::model::Dots::On, ..Default::default() }), 970, 448);
     let _workers = crate::board::pipe::stand_in(pipe);
     l.pass();
     let [acquired, used, dropped, in_flight, _] = counts(c, &l);

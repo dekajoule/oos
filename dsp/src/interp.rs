@@ -6,6 +6,7 @@
 //! reconstructed by the sinc sum; the Lanczos window (a lobes) keeps it local and fast.
 
 use crate::codes::{volt, Lane, Scale};
+use crate::kernels::{self, Kernels};
 use std::ops::Range;
 
 /// Linear interpolation at fractional index `x` (None outside the samples or on a non-finite neighbour).
@@ -186,28 +187,8 @@ fn table_fixed() -> &'static [[i16; 2 * A]] {
     })
 }
 
-/// The 16-term dot product of `lanczos8_fixed`: 16-bit products summed in 32 bits, the halves side by side (the
-/// compiler makes widening multiply-adds of it).
-#[inline(never)]
-fn dot16_fixed(s: &[i16; 2 * A], w: &[i16; 2 * A]) -> i32 {
-    let mut acc = [0i32; A];
-    for j in 0..A {
-        acc[j] = s[j] as i32 * w[j] as i32 + s[j + A] as i32 * w[j + A] as i32;
-    }
-    acc.iter().sum()
-}
-
-/// `dot16_fixed` of two pairs side by side (their multiply-add chains overlap on an in-order core).
-#[inline(never)]
-fn dot16_fixed2(s: [&[i16; 2 * A]; 2], w: [&[i16; 2 * A]; 2]) -> [i32; 2] {
-    let mut acc = [[0i32; A]; 2];
-    for j in 0..A {
-        for q in 0..2 {
-            acc[q][j] = s[q][j] as i32 * w[q][j] as i32 + s[q][j + A] as i32 * w[q][j + A] as i32;
-        }
-    }
-    acc.map(|a| a.iter().sum())
-}
+// The dot products of `lanczos8_fixed` are the kernels `dot16_fixed`/`dot16_fixed2` (ADR 0083), over 2A taps.
+const _: () = assert!(kernels::TAPS == 2 * A);
 
 /// Fraction bits of the positions of `lanczos8_fixed` (in samples).
 const POS_BITS: u32 = 36;
@@ -224,7 +205,15 @@ thread_local! {
 /// cost on the scope's small cores, where the sparse frames are drawn. Points near the ends of the record, where
 /// neighbours are missing, are `lanczos8`'s own, and so are all points when a sample they read is not finite.
 pub fn lanczos8_fixed(v: &[f32], x0: f64, step: f64, n: usize, out: &mut Vec<f32>) {
-    lanczos8_fixed_from(v.len(), |range| v[range].iter().copied(), |x| lanczos8(v, x), x0, step, n, out);
+    let dots = (kernels::dot16_fixed, kernels::dot16_fixed2);
+    lanczos8_fixed_from(v.len(), |range| v[range].iter().copied(), |x| lanczos8(v, x), dots, (x0, step, n), out);
+}
+
+/// `lanczos8_fixed` with the dot products of a kernel table (`Kernels::dot16_fixed`, `dot16_fixed2`; ADR 0083). The
+/// same points bit for bit, since a table's dot products give their references' bits for every input.
+pub fn lanczos8_fixed_with(k: &Kernels, v: &[f32], x0: f64, step: f64, n: usize, out: &mut Vec<f32>) {
+    let dots = (k.dot16_fixed, k.dot16_fixed2);
+    lanczos8_fixed_from(v.len(), |range| v[range].iter().copied(), |x| lanczos8(v, x), dots, (x0, step, n), out);
 }
 
 /// Append the same grid as `lanczos8_fixed` on the decoded volts of a borrowed interleaved LE16 lane.
@@ -257,17 +246,22 @@ pub fn lanczos8_fixed_codes(
             dot16(&s, w)
         })
     };
-    lanczos8_fixed_from(len, |range: Range<usize>| range.map(sample), exact, x0, step, n, out);
+    let dots = (kernels::dot16_fixed, kernels::dot16_fixed2);
+    lanczos8_fixed_from(len, |range: Range<usize>| range.map(sample), exact, dots, (x0, step, n), out);
     Ok(())
 }
 
+// The fixed-point grid; `dots` are `dot16_fixed` and `dot16_fixed2` (the references as function items, so the default
+// path calls them directly; a table's as pointers).
 fn lanczos8_fixed_from<I: Iterator<Item = f32>>(
     len: usize,
     samples: impl Fn(Range<usize>) -> I,
     exact: impl Fn(f64) -> Option<f32>,
-    x0: f64,
-    step: f64,
-    n: usize,
+    (dot16_fixed, dot16_fixed2): (
+        impl Fn(&[i16; 2 * A], &[i16; 2 * A]) -> i32,
+        impl Fn([&[i16; 2 * A]; 2], [&[i16; 2 * A]; 2]) -> [i32; 2],
+    ),
+    (x0, step, n): (f64, f64, usize),
     out: &mut Vec<f32>,
 ) {
     out.reserve(n);
@@ -464,6 +458,41 @@ mod tests {
         g.clear();
         lanczos8_fixed(&flat, 7.0, 0.0173, 2000, &mut g);
         assert!(g.iter().all(|&y| y == 0.731 || y.is_nan()), "{:?}", g.iter().find(|&&y| y != 0.731));
+    }
+
+    // Break it catches: a tap table whose dot products could wrap at 32 bits on the grid's samples (then a faster
+    // `dot16_fixed` that is equal only modulo 2^32 would not be the same picture as the plain sum would have been).
+    #[test]
+    fn the_grid_never_wraps_its_32_bit_sums() {
+        for (p, t) in table_fixed().iter().enumerate() {
+            let abs: i64 = t.iter().map(|&w| (w as i64).abs()).sum();
+            assert!(abs < 1 << 16, "phase {p}: taps add up to {abs}");
+            assert!(abs * 32768 < i32::MAX as i64, "phase {p}");
+        }
+    }
+
+    // Break it catches: `lanczos8_fixed_with` that leaves the table's dot products unused, or that differs from
+    // `lanczos8_fixed` with the references.
+    #[test]
+    fn the_grid_with_a_table_uses_its_dot_products() {
+        let v: Vec<f32> = (0..200).map(|k| (k as f32 * 0.29).sin()).collect();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        lanczos8_fixed(&v, -3.0, 0.071, 3000, &mut a);
+        lanczos8_fixed_with(&kernels::REFERENCE, &v, -3.0, 0.071, 3000, &mut b);
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()) && a.len() == b.len());
+        // dot products of zero: every inner point is the middle of the range, the ends stay `lanczos8`'s
+        let zero = Kernels { dot16_fixed: |_, _| 0, dot16_fixed2: |_, _| [0, 0], ..kernels::REFERENCE };
+        b.clear();
+        lanczos8_fixed_with(&zero, &v, -3.0, 0.071, 3000, &mut b);
+        let x = |k: usize| -3.0 + k as f64 * 0.071;
+        for (k, (&y, &want)) in b.iter().zip(&a).enumerate() {
+            if (8.0..190.0).contains(&x(k)) {
+                assert_eq!(y.to_bits(), b[200].to_bits(), "inner k {k}");
+            } else if !(5.0..193.0).contains(&x(k)) {
+                assert_eq!(y.to_bits(), want.to_bits(), "end k {k}");
+            }
+        }
+        assert_ne!(a[200], b[200]);
     }
 
     #[test]

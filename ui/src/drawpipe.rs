@@ -434,6 +434,9 @@ struct Key {
     /// the software Average's count: the workers fold their runs with it (`average::Run`)
     avg_count: Option<u32>,
     dots: bool,
+    /// the measurements the workers make on every frame (`framestats::folds_for`): a row added or removed takes their
+    /// statistics of before out with the old view
+    folds: Vec<(oos_dsp::measure::Meas, usize)>,
     size: (usize, usize),
     /// the zoom picture's own key
     zoom: Option<Box<Key>>,
@@ -458,6 +461,7 @@ impl Key {
             acq: m.acq,
             avg_count: (m.acq == AcqMode::Average).then_some(m.avg_count),
             dots: m.dots.yt(),
+            folds: crate::framestats::folds_for(m).into_iter().map(|x| x.0).collect(),
             size: (w, h),
             zoom: None,
         }
@@ -473,8 +477,10 @@ struct Acc {
     /// the maps that may hold counts: the channels on in the view drawn with (drawing writes no other map), all of
     /// them for maps that were the UI's picture (`Pipe::merge`); only these are cleared and added
     used: [bool; NCH],
-    /// statistics of the cheap measurements over the frames (framestats.rs)
+    /// statistics of the cheap measurements over the frames (framestats.rs), but of a batch's newest record
     folds: crate::framestats::Folds,
+    /// those of the newest records of the batches (`Batch::newest`), each its own
+    newest: NewestFolds,
     frames: u64,
     triggered: u64,
     edges: [u64; 4],
@@ -491,9 +497,9 @@ struct Acc {
 impl Acc {
     fn new(gen: u64, ((w, h), (zw, zh)): Dims) -> Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
-        let (used, folds, edges, off) = ([false; NCH], Vec::new(), [0; 4], (0.0, 0.0));
-        let records = Vec::new();
-        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, records, charge: None }
+        let (used, folds, newest, edges, off) = ([false; NCH], Vec::new(), Vec::new(), [0; 4], (0.0, 0.0));
+        let (frames, triggered, oldest, records, charge) = (0, 0, None, Vec::new(), None);
+        Acc { gen, ph, phz, used, folds, newest, frames, triggered, edges, off, oldest, records, charge }
     }
     /// Its frames have left it (merged, folded into another set, left out): its charge goes back.
     fn release(&mut self) {
@@ -513,6 +519,7 @@ impl Acc {
             }
         }
         self.folds.clear();
+        self.newest.clear();
         (self.gen, self.frames, self.triggered, self.edges, self.off) = (gen, 0, 0, [0; 4], (0.0, 0.0));
         self.oldest = None;
         self.records.clear();
@@ -531,6 +538,7 @@ impl Acc {
             self.used[c] = true;
         }
         crate::framestats::add_folds(&mut self.folds, &o.folds);
+        self.newest.extend(o.newest.iter().cloned());
         self.frames += o.frames;
         self.triggered += o.triggered;
         for (a, b) in self.edges.iter_mut().zip(o.edges) {
@@ -684,6 +692,9 @@ pub struct Pipe {
     pool: Arc<Home<Box<dyn RawBatch>>>,
 }
 
+/// Per newest record of a batch the workers drew (its `Frame::seq`), the statistics of its cheap measurements.
+pub type NewestFolds = Vec<(u64, crate::framestats::Folds)>;
+
 /// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
 /// pixels the merge added on the caller's thread (none when the maps were swapped in; else the blocks of the maps
 /// of the channels on that hold counts, `add_map`), when the oldest batch of them was fed (`Batch::fed`), and the
@@ -693,6 +704,9 @@ pub struct Merged {
     pub frames: u64,
     pub triggered: u64,
     pub folds: crate::framestats::Folds,
+    /// the statistics of the newest records drawn with their batches, by record (`Frame::seq`): the screen measures
+    /// their copies too, and each counts once (`Ui::fold_merged`)
+    pub newest: NewestFolds,
     pub px: u64,
     pub oldest: Option<Instant>,
     pub target: Option<u64>,
@@ -1132,7 +1146,7 @@ impl Pipe {
                 }
             }
             *renew = Renew::Keep;
-            self.commit(&a, &mut got, edges, off);
+            self.commit(&mut a, &mut got, edges, off);
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
@@ -1149,9 +1163,9 @@ impl Pipe {
     pub fn commit_stopped(&self, edges: &mut [u64; 4], off: &mut (f64, f64)) -> Merged {
         let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
         let mut got = Merged::default();
-        let Some(a) = Mail::lock(&self.mail).full.take() else { return got };
+        let Some(mut a) = Mail::lock(&self.mail).full.take() else { return got };
         if Some(a.gen) == gen {
-            self.commit(&a, &mut got, edges, off);
+            self.commit(&mut a, &mut got, edges, off);
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
@@ -1162,7 +1176,7 @@ impl Pipe {
     /// The whole batches of `a` published: their frames, statistics and latency into `got`, each batch accounted once
     /// against its own target (`Ledger::presented`), the frames counted used by the step, the trigger statistics added
     /// to `edges` and `off`.
-    fn commit(&self, a: &Acc, got: &mut Merged, edges: &mut [u64; 4], off: &mut (f64, f64)) {
+    fn commit(&self, a: &mut Acc, got: &mut Merged, edges: &mut [u64; 4], off: &mut (f64, f64)) {
         for (x, y) in edges.iter_mut().zip(a.edges) {
             *x += y;
         }
@@ -1176,6 +1190,7 @@ impl Pipe {
             a.records.iter().for_each(|r| self.pool.ledger().presented(Some(r), at.step));
         }
         crate::framestats::add_folds(&mut got.folds, &a.folds);
+        got.newest.append(&mut a.newest);
         // the step counts them used
         Counters::leave(&self.counters.drawing, a.frames);
     }
@@ -1241,7 +1256,18 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
         if let Some((zm, ..)) = &v.zoom {
             draw_frame(&mut a.phz, zm, f, None);
         }
-        if crate::framestats::fold_frame(f, &v.m, &mut a.folds) {
+        // the batch's newest record into statistics of its own: its copy is the screen's record, measured there too
+        let folded = if b.newest.is_some_and(|n| n.0 == i) {
+            let mut one: crate::framestats::Folds = a.folds.iter().map(|x| (x.0, Default::default())).collect();
+            let counted = crate::framestats::fold_frame(f, &v.m, &mut one);
+            if counted {
+                a.newest.push((b.seq0 + i as u64, one));
+            }
+            counted
+        } else {
+            crate::framestats::fold_frame(f, &v.m, &mut a.folds)
+        };
+        if folded {
             Counters::add(&counters.measured, 1);
         }
         a.frames += 1;
