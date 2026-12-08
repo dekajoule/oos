@@ -302,6 +302,15 @@ the start. Every group with the mode register moved them. **Assumed:** writing t
 pattern counters, which would also explain why the pattern tells the lanes apart but not the samples' shifts.
 `tools/mho-test.py --skewreg` writes the same groups with the square's step in place of the pattern.
 
+**Seen on the unit** (the same MHO954, mho-dev-84, `--skewreg`, generator 1 into CH1, two starts): none of the groups,
+the mode register, the sync pulse and "as a setting" included, moved the samples' own shifts; every record of a start
+showed the same shifts and 13 crossings of the step's middle. So the shifts are set at the start of the board and stay
+until the next start, and pattern 9's moves at a mode write are the pattern counters', not the samples'. The stock
+start's ADC traffic on the same unit (its capture) steps register 0x06 bits 10:8 through 0 to 7 for each ADC reading
+0x07 after each and keeps 3 and 6, then runs the cores' calibration with pattern 5; OOS's search of that delay
+(`/oos/mho-adc-sync-delay`, above) chose the same values on an MHO98 without setting the lanes right. The FPGA's side
+of the stock start is not in the capture.
+
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
 14 to 27 (both bits and mask 0xffff: every line). A write with bit 28 or 29 loads the tap into the masked lines of the
