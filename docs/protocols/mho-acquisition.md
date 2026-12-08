@@ -275,7 +275,11 @@ after the full start a match of all 16 phases (with ADC 1 taken half a period of
 lay 16 to 112 samples off ADC 0's in the scope's searches, never in the tool's: the tool switches the pattern on with a
 setting, and the next setting's ADC sync pulse (0x1000 bit 1, above) follows, which the scope's search never gave.
 **Assumed:** the sync starts both ADCs' pattern counters together. From mho-dev-94 on the search pulses the ADC sync
-right after it switches the pattern on, and takes only ADC 1's pattern in step with ADC 0's as matching again.
+right after it switches the pattern on, and takes only ADC 1's pattern in step with ADC 0's as matching again. **Verified
+on the unit** (the same MHO934, mho-dev-94, `--skew`, two starts each): with the search at the start the step was one
+clean edge in all 40 records (1 crossing each, words 0x1010 0x1010 and 0x1011 0x1011 found from 0x1414 0x1111), without
+it 7 and 11 crossings, without the alignment measured 5 and 11. From mho-dev-95 on the search is the default; a file
+`/oos/mho-adc-align-search-off` keeps the measured words.
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the

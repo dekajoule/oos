@@ -75,8 +75,10 @@ VARIANTS = {
     "sync-delay": {"mho-adc-sync-delay": ""},
     "capture": {"mho-adc-capture": ""},
     "core-cal": {"mho-adc-core-cal": ""},
-    # the alignment words searched from test pattern 9 at the start (mho-dev-88 or later)
+    # the alignment words searched from test pattern 9 at the start: opt-in in mho-dev-88 to -94, the default from
+    # mho-dev-95 on, where `search-off` keeps the measured words
     "align-search": {"mho-adc-align-search": ""},
+    "search-off": {"mho-adc-align-search-off": ""},
     # parts of applying a setting left out (mho-dev-81 or later, /oos/mho-apply-skip)
     "skip-all": {"mho-apply-skip": "pre-reset align delays adc", "mho-no-adc-sync": ""},
     "skip-pre-reset": {"mho-apply-skip": "pre-reset"},
@@ -889,7 +891,7 @@ def main():
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
     first = (["default", "lines-ref"] if a.eyes else ["default", "adc-always"] if a.lanes else ["default"] if a.adcreg else ["default"] if a.pokes or a.duty or nocable
-             else ["default"] if a.calib or a.skewreg else ["default", "align-off"] + (["align-search"] if a.skew else []))
+             else ["default"] if a.calib or a.skewreg else ["default", "align-off"] + (["search-off"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
     starts = a.starts or (3 if a.eyes else 2)
     by_kind = a.alignsweep or a.autoalign or a.searchnow

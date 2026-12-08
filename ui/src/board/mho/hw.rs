@@ -68,12 +68,12 @@ const ADC_CAPTURE: &str = "/oos/mho-adc-capture";
 /// mho-dev-79) and from mho-dev-86 on measures the alignment again after it, as the stock start was seen to do: not yet
 /// verified on hardware, so not the default (ADR 0010).
 const ADC_CORE_CAL: &str = "/oos/mho-adc-core-cal";
-/// With this file there the start searches both ADCs' alignment words from the ADCs' test pattern 9 before the first
-/// frame is shown (`datalines::AlignSearch`, mho-dev-88; the pattern split at the screen's centre from mho-dev-89): the
-/// measured words are the search's start. The method put the step into one clean edge after every kind of restart on
-/// an MHO98 and an MHO934 (`tools/mho-test.py --autoalign`, issues #491 and #248); in OOS not yet verified on hardware,
-/// so not the default (ADR 0010).
-const ALIGN_SEARCH: &str = "/oos/mho-adc-align-search";
+/// The start searches both ADCs' alignment words from the ADCs' test pattern 9 before the first frame is shown
+/// (`datalines::AlignSearch`, from the measured words); with this file there it does not and keeps the measured words.
+/// Verified on the unit (an MHO934, mho-dev-94, issue #248): one clean edge of generator 1's square in every record of
+/// two starts with the search, 7 and 11 crossings without; the method on an MHO98 too (`tools/mho-test.py
+/// --autoalign`, issue #491). Opt-in from mho-dev-88, the default from mho-dev-95.
+const ALIGN_SEARCH_OFF: &str = "/oos/mho-adc-align-search-off";
 /// The frames the search may take at most, the wait after its setting is applied (the setting writes the ADCs' core
 /// registers that differ from the snapshot's) and after each word written, and its time base (4 GSa/s with one
 /// channel). `tools/mho-test.py --autoalign`, which found the clean words in every start, waited minutes and 1.5 s.
@@ -574,7 +574,7 @@ fn run(out: &HwShared) {
     }
     adc_capture(&mut bar, &s, &status);
     // the alignment words searched from test pattern 9 before the first frame is shown, from the measured ones
-    let mut search = core.filter(|_| std::path::Path::new(ALIGN_SEARCH).exists()).map(Search::new);
+    let mut search = core.filter(|_| !std::path::Path::new(ALIGN_SEARCH_OFF).exists()).map(Search::new);
     let mut keep_1014: Option<u32> = None;
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
@@ -1174,7 +1174,7 @@ fn apply(
     }
 }
 
-/// The alignment search's state (`ALIGN_SEARCH`): the search of the words field by field (`datalines::AlignSearch`),
+/// The alignment search's state (`ALIGN_SEARCH_OFF`): the search of the words field by field (`datalines::AlignSearch`),
 /// the words written last, the frames read and the time before which a frame is not taken. The words go in as the
 /// start's measurement writes them (`settings::align_each_latched`), with the pattern switched on once, 2 s after the
 /// setting wrote the ADCs' registers (switched on right after them, ADC 1's pattern lay half a period off in nearly
@@ -1197,7 +1197,7 @@ impl Search {
     }
 }
 
-/// The setting the alignment search records in (`ALIGN_SEARCH`): the first channel of `w` alone at `SEARCH_TDIV`,
+/// The setting the alignment search records in (`ALIGN_SEARCH_OFF`): the first channel of `w` alone at `SEARCH_TDIV`,
 /// no peak detect, no LA, the trigger free running, the trigger point in the middle.
 fn search_want(w: &super::Want) -> super::Want {
     super::Want {
