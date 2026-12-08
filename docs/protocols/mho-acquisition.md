@@ -369,6 +369,12 @@ the middle of its run of the passing value nearest to the reference's middle (th
 names the group. Without a reference run the window is tap 0, clear. Every line thus stays near the same taps, whichever of its
 two places a group's runs take. `tools/mho-test.py --eyes` compares the two rules over three starts each.
 
+**Seen on the unit** (WilltoBe2's MHO954, mho-dev-85, `--eyes`, issue #4): the reference rule did not end the shift.
+The records' step crossed its middle 5, 7 and 9 times in the three starts with the default and 7, 11 and 13 times
+with `lines-ref`. In the start with 5 the default had already put every group of an ADC in one window (taps 10, 10,
+17 and 16), and the phases were still shifted by whole samples of their own. So the taps' window is not the cause of
+the shift, or not the only one; the default stays.
+
 ## 5. Read-out and sample format
 
 A read-out is requested and read as on the DHO800/DHO900 (record-play.md): set the window, request, then one `read()`
