@@ -325,7 +325,8 @@ The same way for everyone, the maintainer included
 - Nobody pushes to main. Every change is a pull request, merged squashed once CI is green. The rules that hold this
   are files: `.github/rulesets/` and `.github/CODEOWNERS`
   ([ADR 0036](docs/adr/process/0036-the-rules-of-the-repository-are-files-a-change-by-others-needs-the-maintainers-review.md)).
-  A pull request that is not the maintainer's needs the maintainer's approving review.
+  A pull request that is not the maintainer's needs the maintainer's approving review, or a co-maintainer's
+  ([ADR 0112](docs/adr/process/0112-a-co-maintainer-passes-owner-like-the-maintainer.md)).
 - A pull request that changes behaviour, a rule or many files stays open at least 24 hours, so others see it coming.
   Fixes for a red main, security fixes and documentation corrections can go in as soon as CI is green.
 - A decision record comes in as `proposed` and stays open at least 72 hours for discussion before it is merged as
@@ -333,12 +334,13 @@ The same way for everyone, the maintainer included
 - A pull request can be merged when six checks have passed
   ([ADR 0038](docs/adr/process/0038-auto-merge-for-the-maintainer-and-the-bots.md),
   [ADR 0039](docs/adr/process/0039-one-development-agent-with-its-own-identity-merges-under-the-checks.md)): `test` and
-  `compare` from CI, and four statuses: `waited` (the waiting time is over), `owner` (it is the maintainer's or the
-  development agent's, or the maintainer approved its newest commit), `unit` (it changes nothing that is only proven
-  on a scope, it was tried on one, the programs for the scope are byte-identical to the base's, or it is a
-  refactoring of register-sequence code the comparison found equal) and `review` (GitHub Copilot reviewed it and
-  its comments are answered). A pull request from a fork needs the maintainer's approval and is merged by the
-  maintainer.
+  `compare` from CI, and four statuses: `waited` (the waiting time is over), `owner` (it is the maintainer's, the
+  development agent's or a co-maintainer's, or the maintainer or a co-maintainer approved its newest commit and neither
+  asked for changes of it), `unit` (it changes nothing that is only proven on a scope, it was tried on one, the programs
+  for the scope are byte-identical to the base's, or it is a refactoring of register-sequence code the comparison found
+  equal) and `review` (GitHub Copilot reviewed it and its comments are answered). A pull request from a fork needs the
+  approval of the maintainer or a co-maintainer and is merged by one of them. The co-maintainers are the logins in the
+  repository variable `OOS_CO_MAINTAINERS`; the maintainer revokes the role by clearing it.
 - No waiting time for a pull request that only corrects documents, or that says `Behaviour: unchanged` and whose
   comparison with the base found nothing, outside the hardware paths, the pipeline, the tools and the rules. The
   label `hold` stops any pull request.
