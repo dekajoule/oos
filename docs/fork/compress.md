@@ -178,6 +178,22 @@ reread restores only that record. In a synthetic CH1 batch at 10 us/div and 625 
 deposited spans at factor 15 before the admission fix. All three raw records now match their reference pixel positions
 and weights exactly. The separate deep-memory read still applies above 1 M points.
 
+## Played window (opt-in)
+
+With `acq.play_window = on` in system.conf (or `OOS_PLAY_WINDOW=1`) a compressed batch plays a crop of its record
+instead of the whole one (`hw::settings::play_window`, `policy::compress::crop`; registers and rules in
+[record-play.md](../protocols/record-play.md) 3.4): the screen of the record's time base with an eighth of a screen
+on each side (at least 4096 samples), widened to 4096 samples around the trigger point, the first point on the 8 x k
+grid so the pairs are those of the whole record. At 1 ch 10 us/div (100 k points, 625 MSa/s, k 15) that is about
+78 k of the 100 k samples a frame, so a batch read is smaller by about a fifth. The margins hold the software trigger's
+edge next to the hardware point; an edge farther than the margin from it, which the whole record could have moved the
+picture to, is not taken there and the hardware point stands.
+
+The whole record stays for everything else: STOP (the raw read of the newest frame and the views after it), the
+periodic raw read for the measurements (`seq::raw_settings`), Single, segments, average, LA, zoom and records above
+1 M points, which never compress live. A crop `seq::crop_ok` refuses is read as the whole record and counted in
+`:SYSTem:STATe?` (`play ... refused`). Off by default: **not yet verified on hardware** (ADR 0010).
+
 ## Named constants (correct them from the unit test)
 
 | constant | where | value | meaning |

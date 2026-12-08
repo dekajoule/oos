@@ -15,6 +15,8 @@ mod cal_tests;
 mod compress_tests;
 #[cfg(any(target_os = "linux", test))]
 mod config;
+#[cfg(test)]
+mod crop_tests;
 mod decode;
 #[cfg(any(target_os = "linux", test))]
 mod dmafault;
