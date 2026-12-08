@@ -639,6 +639,12 @@ impl Ui {
         self.offline.on || self.session_is_sim || self.sim_play
     }
 
+    /// Tests outside the screen's modules: a SIM record session on (`record_mode`), without its player.
+    #[cfg(test)]
+    pub(crate) fn sim_session_for_tests(&mut self) {
+        self.session_is_sim = true;
+    }
+
     pub(super) fn active_reference(&self) -> usize {
         if self.session_is_sim {
             self.m.sim_slot

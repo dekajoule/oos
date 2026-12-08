@@ -748,18 +748,24 @@ On the timer clock (a monitor on HDMI, or `pacing.clock = timer`) nothing read t
 route's frame and the next step, so the shown buffer, the flipped one and the one the helper fills read as every
 buffer in use and the merge held every step. The hold for the output is bounded: `OUTPUT_HOLD` (8) steps in a row,
 then the merge goes on while the output holds what it shows, so the set for the screen holds the whole batches of nine
-steps at most; the records waiting in it are in the ledger while it is held (`Ledger::wait_for_output`, logged
+steps at most; the records waiting in it are logged while it is held (`Ledger::wait_for_output`, logged
 `merge held for the output: <steps>, <records> waiting, <late merges>` at the 1st, 2nd, 4th, ... held step, and a
 late merge's log line names the steps held for the output so far, so a unit's log tells output waits from late
 drawing). A publication moves the records and the newest records' statistics of the set it folds into instead of
 copying them (`Acc::add`), and a set finds a record in a binary search (`Acc::note`), so its cost does not grow with
 the set held. A STOP waits for a publication in progress (`PUBLISH_WAIT`, 50 ms at most), so a batch whole at the
-STOP is committed. Where the acquisition thread is the batch's last holder its publication runs on that thread: one
+STOP is committed. Round two: the bound does not depend on the caller. A record session's step (a SIM or offline
+session while RUN is on) takes the view back, so no batch is admitted to the drawers, and leaves out what they still
+hand on, each step; and the set for the screen holds `HELD_BATCHES` (144, sixteen a step over the hold) whole batches
+at most whatever the steps do: a batch beyond it is refused at its publication, its frames left out under `NoBuffer`. Where the acquisition thread is the batch's last holder its publication runs on that thread: one
 pass over the blocks with counts of the maps of the channels on, before its next read (estimated a few ms at four
 channels, not measured). Proof: `ui/src/drawpipe/grant_tests.rs`
 (`a_flip_completed_before_the_step_frees_its_buffer_for_the_merge`, the GPU route's frame order;
-`a_set_held_for_the_output_is_bounded_and_its_records_are_in_the_ledger`;
-`a_publication_moves_the_records_of_the_set_it_folds_into`; `stop_commits_a_set_that_is_being_published`) and
+`a_set_held_for_the_output_is_bounded`;
+`the_set_for_the_screen_holds_a_bounded_number_of_batches_whatever_its_caller`;
+`a_publication_moves_the_records_of_the_set_it_folds_into`; `stop_commits_a_set_that_is_being_published`, its wait
+bound injected and its drawer guarded; `a_publication_that_never_ends_stops_the_stopped_step_only_for_its_bound`),
+`ui/src/drawpipe/tests/barrier.rs::a_record_session_leaves_out_what_the_drawers_publish` (through `Ui::step`) and
 `ui/src/drm.rs::retire_before_the_step_reads_the_flips_that_completed` (Linux only). Not verified on hardware.
 
 **3c PR 2: the newest inside its batch, the output's stamp and a bounded output wait.** The workers draw a batch's
@@ -859,20 +865,24 @@ hardware.
 
 **3c PR 3: the planned fill and a live run with the real workers.** The board plans its fill against the screen's
 steps (ADR 0088 decision 1): the admission froze the step a batch is meant for and the deadline of its source, worked
-back from the board's own plan of the source (`plan::source`); the fill after the first record now ends when what is
-left until that deadline, less the first record at the fastest trigger, is over, if that is sooner than the rule's 25
-ms (`plan::planned_fill_ms`, `Reservation::source_left_ns`, `Record::left_ns`). So the read starts when the plan said
-the source would be complete, instead of up to 25 ms later behind a slow trigger. Never longer than the rule; the
-rule without a target (no admission, no published step clock, as in the live run). The read and a slower trigger are
-not planned yet, as in the source plan; the source then counts late, named. The live run has cases with the real
+back from the board's own plan of the source (`plan::source`); the fill wait after the first record is now the time
+left until that deadline, less one record at the fastest trigger, if that is shorter than the rule's 25 ms
+(`plan::planned_fill_ms`, `Reservation::source_left_ns`, `Record::left_ns`). Never longer than the rule; the rule
+without a target (no admission, no published step clock, as in the live run). The time left is measured when the
+acquisition is called, before the wait for the first record, while the fill wait starts only after the first record:
+a first record that comes late moves the read past the source deadline by that delay (still never more than 25 ms
+after the first record), and a first record already complete when armed ahead loses up to one record period of fill.
+Starting the deadline at the first record is a follow-up (#998). The read and a slower trigger are not planned yet,
+as in the source plan; the source then counts late, named. The live run has cases with the real
 pipe (`board::dho::hw::liverun::workers`): the loop feeds the pipe itself, which the test holds without a worker thread
 so that the loop draws every frame while it waits, on one thread and the same at every run; a step before each batch
 merges what the barrier published. Each case checks that every frame fed is merged once and that the picture equals
 each frame drawn alone (`draw_frame`, the reference adapter), and writes its steps and the sums of its picture to its
 file, so `tools/compare-base.sh` compares the pictures the real workers publish against the base's (dense lines at
 two channels, Dots, a sparse view). Changed: the fill of a batch with a target ends sooner where its step needs it.
-Proof: host tests `ui/src/board/dho/hw/grant_tests.rs` (`the_fill_ends_when_the_batch_s_source_is_due`: ten granted, a
-trigger every 5 ms, six read by the rule, three with the source due 10 ms after the first record, one when due at once;
+Proof: host tests `ui/src/board/dho/hw/grant_tests.rs` (`the_fill_ends_when_the_batch_s_source_is_due`, on a fixed
+clock: ten granted, a trigger every 5 ms, six read by the rule, three with the source due 10 ms after the first record,
+one when due at once;
 `the_planned_fill_is_never_longer_than_the_rule`) and
 `ui/src/board/dho/hw/liverun/workers.rs::the_real_workers_publish_the_loop_s_batches_whole`. Not verified on hardware.
 
