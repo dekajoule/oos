@@ -4,7 +4,7 @@
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
   mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty | --skew | --pattern | --slip | --lanes
-              | --adcreg | --calib | --skewreg | --eyes | --restarts | --alignsweep | --autoalign]
+              | --adcreg | --calib | --skewreg | --eyes | --restarts | --alignsweep | --autoalign | --searchnow]
               [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
@@ -36,7 +36,9 @@ field changed at a time (`ALIGN_FIELDS`, `ALIGN_VALUES`, the best by `align_scor
 the phases' spread, score and places for every word, takes --skew's records with the words found, and records the
 ADCs' test patterns 5 and 9 with the words found and with the measured ones. With --autoalign it restarts the same
 way and finds the words from the ADCs' test pattern 9 alone (`PATTERN9_LANES`, field by field as --alignsweep), then
-takes --skew's records with them: whether the start could find them without a signal on an input. For each
+takes --skew's records with them: whether the start could find them without a signal on an input. With --searchnow
+(mho-dev-93 or later) it restarts the same way and, in --skew's view with the square on CH1, has the scope run its
+own search of the words (/oos/mho-adc-align-search-now), then takes --skew's records. For each
 step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
@@ -852,6 +854,9 @@ def main():
     p.add_argument("--autoalign", action="store_true",
                    help="after a full, a ui and a warm restart: the alignment words found from the ADCs' test pattern "
                    "9 alone, then --skew's records with them (mho-dev-87 or later; generator 1 to CH1)")
+    p.add_argument("--searchnow", action="store_true",
+                   help="after a full, a ui and a warm restart: the scope's own search of the alignment words, run in "
+                   "--skew's view, then --skew's records (mho-dev-93 or later; generator 1 to CH1)")
     p.add_argument("--slip", action="store_true",
                    help="the lanes' lags in the ADCs' test pattern 9 under slip words in 0x101c, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
@@ -859,14 +864,15 @@ def main():
     if a.duty and (a.pokes or a.source != "gen"):
         p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
     modes = (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib, a.skewreg, a.eyes, a.restarts,
-             a.alignsweep, a.autoalign)
+             a.alignsweep, a.autoalign, a.searchnow)
     if sum(map(bool, modes)) > 1:
         p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg, --calib, --skewreg, --eyes, "
-                "--restarts, --alignsweep and --autoalign go one at a time")
-    if (a.restarts or a.alignsweep or a.autoalign) and (a.variants or a.no_restart or a.starts):
-        p.error("--restarts, --alignsweep and --autoalign go without --variants, --starts and --no-restart")
+                "--restarts, --alignsweep, --autoalign and --searchnow go one at a time")
+    if (a.restarts or a.alignsweep or a.autoalign or a.searchnow) and (a.variants or a.no_restart or a.starts):
+        p.error("--restarts, --alignsweep, --autoalign and --searchnow go without --variants, --starts and "
+                "--no-restart")
     calib, skewreg_only, sweep_only = a.calib, a.skewreg, a.alignsweep or a.autoalign
-    if a.calib or a.skewreg or a.eyes or a.restarts or a.alignsweep or a.autoalign:
+    if a.calib or a.skewreg or a.eyes or a.restarts or a.alignsweep or a.autoalign or a.searchnow:
         a.skew = True
     nocable = a.pattern or a.slip or a.lanes or a.adcreg
     extra = [v for v in a.variants.split(",") if v]
@@ -886,14 +892,15 @@ def main():
              else ["default"] if a.calib or a.skewreg else ["default", "align-off"] + (["align-search"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
     starts = a.starts or (3 if a.eyes else 2)
-    runs = ([None] if a.no_restart else RESTARTS if a.restarts else ALIGN_SWEEP if a.alignsweep or a.autoalign else
+    by_kind = a.alignsweep or a.autoalign or a.searchnow
+    runs = ([None] if a.no_restart else RESTARTS if a.restarts else ALIGN_SWEEP if by_kind else
             [k for _ in range(starts) for k in kinds])
     if nocable:
         print("Nothing needs to be connected for --pattern, --slip, --lanes and --adcreg.")
     else:
         print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else
                             "a probe from CH1 to the probe compensation output") + ", nothing else.")
-    input(f"Then press Enter ({len(runs)} starts, about {(4 if a.autoalign else 6 if a.alignsweep else 25 if a.pokes else 10 if a.duty else 2 if a.skew or a.pattern or a.lanes else 3 if a.slip or a.adcreg else 6) * len(runs)} minutes) ")
+    input(f"Then press Enter ({len(runs)} starts, about {(3 if a.searchnow else 4 if a.autoalign else 6 if a.alignsweep else 25 if a.pokes else 10 if a.duty else 2 if a.skew or a.pattern or a.lanes else 3 if a.slip or a.adcreg else 6) * len(runs)} minutes) ")
     scope = Scope(a.host, raw)
     lines = [f"mho-test {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%MZ}", build.strip(),
              f"source {a.source}, probe {probe}x, {FREQ:.0f} Hz square on CH1", ""]
@@ -907,7 +914,7 @@ def main():
             scope.connect(tries=3)
             words = "-"
         else:
-            restart = a.restarts or a.alignsweep or a.autoalign
+            restart = a.restarts or a.alignsweep or a.autoalign or a.searchnow
             words, err = (start(a.host, scope, variant, raw, RESTART_CMD[variant]) if restart else
                           start(a.host, scope, variant, raw))
             if err:
@@ -989,6 +996,20 @@ def main():
                     for r in rows:
                         lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
                     poke(a.host, "")
+            if a.searchnow:
+                # the scope's own search at the next trigger change, in this view; its frames are not shown meanwhile
+                since = log_length(a.host)
+                ssh(a.host, "touch /oos/mho-adc-align-search-now")
+                scope.w(":RUN")
+                scope.w(f":TRIGger:EDGE:LEVel {mid + 0.003:.4f}")
+                time.sleep(20)
+                log = log_since(a.host, since)
+                raw.write("".join(f"{line}\n" for line in log.splitlines() if "alignment search" in line))
+                found = [line for line in log.splitlines() if "test pattern 9:" in line]
+                lines.append(f"{n:<6}{name:<14}{words:<16}search: " + (found[-1].split("MHO900: ")[-1] if found
+                                                                       else "no result in the log"))
+                scope.w(f":TRIGger:EDGE:LEVel {mid:.4f}")
+                time.sleep(2)
             keys = []
             for rising in (() if skewreg_only or sweep_only else (True, False)):
                 for r in skew(scope, raw, rising, samples, f"{n} {name} {'rise' if rising else 'fall'}", keys=keys):

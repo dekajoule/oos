@@ -78,6 +78,10 @@ const ALIGN_SEARCH: &str = "/oos/mho-adc-align-search";
 /// registers that differ from the snapshot's) and after each word written, and its time base (4 GSa/s with one
 /// channel). `tools/mho-test.py --autoalign`, which found the clean words in every start, waited minutes and 1.5 s.
 const SEARCH_FRAMES: u32 = 60;
+/// A file whose appearance starts the search at the next trigger change, from the words in use, in whatever setting
+/// the screen is (removed when taken; `tools/mho-test.py --searchnow`): the search at the start failed where the
+/// tool's found the words minutes later (an MHO934, mho-dev-88 to -92, issue #248).
+const ALIGN_SEARCH_NOW: &str = "/oos/mho-adc-align-search-now";
 const SEARCH_WAIT: Duration = Duration::from_millis(2000);
 const SEARCH_WORD_WAIT: Duration = Duration::from_millis(300);
 const SEARCH_TDIV: f64 = 5e-9;
@@ -681,6 +685,10 @@ fn run(out: &HwShared) {
                         pattern = adc_pokes(&mut bar, &s, sh.s1000, &adc_list, pattern);
                     }
                     trig_set = Some((w.trig, c));
+                    if let (None, Some(c), Ok(())) = (&search, core, std::fs::remove_file(ALIGN_SEARCH_NOW)) {
+                        eprintln!("oos-ui mho: ADC alignment search asked for ({})", ALIGN_SEARCH_NOW);
+                        search = Some(Search::new(c));
+                    }
                 }
             }
         }

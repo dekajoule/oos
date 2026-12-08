@@ -197,7 +197,9 @@ spread), gives for every word the phases' spread, the score and each phase's pla
 with the words found, and records the ADCs' test patterns 5 and 9 with the words found and with the measured ones.
 `--autoalign` restarts the same way and finds the words from test pattern 9 alone (the lanes that the clean words gave
 on an MHO98, the same after every kind of restart), then takes `--skew`'s records with them: whether the start can
-find the words without a signal on an input.
+find the words without a signal on an input. `--searchnow` (mho-dev-93 or later) restarts the same way and has the
+scope run its own search in `--skew`'s view (`/oos/mho-adc-align-search-now`, read at the next trigger change), then
+takes `--skew`'s records.
 
 ## Working on the MHO900
 

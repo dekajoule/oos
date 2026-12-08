@@ -263,7 +263,12 @@ setting and 300 ms after each word, and switches the pattern on once, as the too
 so not the default. **Seen on the unit** (the same MHO934, mho-dev-91, two starts): no word matched more than 14
 phases, and ADC 1's pattern lay half a period off in nearly every record, which it never did in the tool's records;
 the search had switched the pattern on right after its setting's ADC register writes and waited only after that. From
-mho-dev-92 on it waits 2 s first and switches the pattern on then, and the log gives the setting's 0x1014.
+mho-dev-92 on it waits 2 s first and switches the pattern on then, and the log gives the setting's 0x1014. **Seen on
+the unit** (the same MHO934, mho-dev-92, two starts): 14 and 9 phases at best, and one field changed the pattern's
+edges in many phases at once, where in the tool's records it moved one class. The records are the same (10 000
+samples at 4 GSa/s either way); what differs is when and in which state the search runs. From mho-dev-93 on a file
+`/oos/mho-adc-align-search-now` starts the search at the next trigger change in whatever setting the screen is, from
+the words in use (`tools/mho-test.py --searchnow` runs it in the tool's view, then takes the step's records).
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
