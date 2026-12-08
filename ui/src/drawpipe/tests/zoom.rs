@@ -11,7 +11,7 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 
 /// The zoom picture's model of `m` (`Ui::zoom_draw_model`): time base `zdiv`, the delay `zdelay`, no fine time base.
-fn zoom_of(m: &Model, zdiv: f64, zdelay: f64) -> Model {
+pub(super) fn zoom_of(m: &Model, zdiv: f64, zdelay: f64) -> Model {
     let mut z = m.clone();
     z.tscale = tscales().iter().position(|&t| (t as f64 - zdiv).abs() < zdiv * 1e-3).unwrap();
     (z.tfine, z.delay, z.zoom) = (1.0, zdelay as f32, false);
@@ -33,7 +33,7 @@ fn signals() -> [(&'static str, Signal); 2] {
 }
 
 /// The main view: 1 us/div or 10 us/div, channels `mask`, lines or `dots`, no measurements (the codes route).
-fn view(tdiv: f64, mask: u32, dots: bool) -> Model {
+pub(super) fn view(tdiv: f64, mask: u32, dots: bool) -> Model {
     let mut m = model(tdiv, false, dots);
     for c in 0..NCH {
         m.ch[c].on = mask & (1 << c) != 0;
