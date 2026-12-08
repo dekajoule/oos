@@ -8,6 +8,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out="$here/out"
+. "$here/../tools/lib/portable.sh"
 . "$here/deps.sh"
 . "$here/../tools/lib/docker.sh"
 for d in libmnl libnftnl nftables; do dep_fetch $d "$out" >/dev/null; done

@@ -37,12 +37,12 @@ else
 fi
 # the initramfs is built in Docker: fail now, not after the Rust builds (a failed late step kept the OLD image). The
 # image's busybox, wpa_supplicant and e2fsck are built in arm64 containers.
+. "$root/tools/lib/portable.sh"
 . "$root/tools/lib/docker.sh"
 need_docker_arm64
 # the sources the image builds from: rootfs/deps.lock, and the stamps that say when a part is built again
 DEPS_LOCK="$root/rootfs/deps.lock"
 . "$root/rootfs/deps.sh"
-sha256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi; }
 owner="$(id -u):$(id -g)"
 ui="$root/ui/target/aarch64-unknown-linux-musl/release"
 # always rebuild (incremental), so the image never carries a stale binary
@@ -164,7 +164,8 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
 '
 python3 -I "$here/oos-bootimg.py" build --kernel "$k/Image" --dtb "$out/$OOS_IMAGE_NAME.dtb" \
 	--ramdisk "$out/initramfs.cpio.gz" --name "$OOS_IMAGE_NAME" --out "$out/oos-dev.img"
-(cd "$out" && sha256 oos-dev.img > oos-dev.img.sha256 && cat oos-dev.img.sha256)
+img_sum=$(oos_hash sha256 "$out/oos-dev.img")
+printf '%s  oos-dev.img\n' "$img_sum" | tee "$out/oos-dev.img.sha256"
 # signed update package (docs/update.md): install on a running OOS through http://<scope>:8080/update
 # your own key if you have one, else the community key every OOS build trusts
 key="${OOS_UPDATE_KEY:-$HOME/.config/oos/update-signing.key}"

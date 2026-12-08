@@ -134,6 +134,58 @@ fn a_remote_eye_view_analyzes_a_stopped_reference_without_another_capture() {
     assert!(edges > 1000.0, "Eye needs the full reference, got {edges} edges");
     assert_eq!(captures(&ui), acquired, "opening Eye must not acquire another window");
     assert_eq!(ui.m.run, RunState::Stop);
+
+    let source = ui.m.eye_src;
+    let before = line(&mut s, &mut ui, &cv, ":EYE:ITEM? UI");
+    for (src, clock) in [(WaveId::Ref(3), None), (source, Some(WaveId::Ref(3)))] {
+        ui.m.eye_src = src;
+        ui.m.eye_b = clock;
+        line(&mut s, &mut ui, &cv, ":VIEW EYE");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":EYE:ITEM? UI"), "9.9E37");
+        let readout = line(&mut s, &mut ui, &cv, ":MEAS:READOUT?");
+        for name in crate::ui::EYE_ITEMS {
+            assert!(readout.split(';').any(|part| part == format!("{},9.9E37", name.to_ascii_uppercase())));
+        }
+        ui.m.eye_src = source;
+        ui.m.eye_b = None;
+        line(&mut s, &mut ui, &cv, ":VIEW EYE");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":EYE:ITEM? UI"), before);
+        let readout = line(&mut s, &mut ui, &cv, ":MEAS:READOUT?");
+        assert!(readout.split(';').any(|part| part == format!("UI,{before}")));
+    }
+}
+
+#[test]
+fn stopped_eye_readings_follow_channel_display_without_reopening_eye() {
+    for (channel, clock) in [(1, None), (2, Some(WaveId::Ch(1)))] {
+        let (mut s, mut ui, cv) = session();
+        line(&mut s, &mut ui, &cv, ":CHAN2:DISP ON");
+        for _ in 0..20 {
+            ui.step(0.02);
+        }
+        ui.m.eye_src = WaveId::Ch(0);
+        ui.m.eye_b = clock;
+        line(&mut s, &mut ui, &cv, ":VIEW EYE;:STOP");
+        for _ in 0..20 {
+            ui.step(0.02);
+        }
+        let before = line(&mut s, &mut ui, &cv, ":EYE:ITEM? UI");
+        assert_ne!(before, "9.9E37");
+        let acquired = captures(&ui);
+        line(&mut s, &mut ui, &cv, &format!(":CHAN{channel}:DISP OFF"));
+        assert_eq!(line(&mut s, &mut ui, &cv, ":EYE:ITEM? UI"), "9.9E37");
+        ui.step(0.02);
+        let readout = line(&mut s, &mut ui, &cv, ":MEAS:READOUT?");
+        for name in crate::ui::EYE_ITEMS {
+            assert!(readout.split(';').any(|part| part == format!("{},9.9E37", name.to_ascii_uppercase())));
+        }
+        line(&mut s, &mut ui, &cv, &format!(":CHAN{channel}:DISP ON"));
+        assert_eq!(line(&mut s, &mut ui, &cv, ":EYE:ITEM? UI"), before);
+        ui.step(0.02);
+        let readout = line(&mut s, &mut ui, &cv, ":MEAS:READOUT?");
+        assert!(readout.split(';').any(|part| part == format!("UI,{before}")));
+        assert_eq!(captures(&ui), acquired);
+    }
 }
 
 #[test]
