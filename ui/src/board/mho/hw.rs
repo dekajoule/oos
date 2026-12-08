@@ -738,6 +738,13 @@ fn run(out: &HwShared) {
             }
             if !sr.pattern_on {
                 pattern = write_pattern(&mut bar, &s, Some(datalines::PATTERN9));
+                // the ADC sync (0x1000 bit 1) starts both ADCs' pattern counters together: without it ADC 1's pattern
+                // lay 16 to 112 samples off ADC 0's from start to start; mho-test --autoalign, which found the words
+                // every time, switched the pattern on with a setting, and the next setting's pulse followed
+                for v in [sh.s1000 & !2, sh.s1000 | 2, sh.s1000 & !2] {
+                    bar.wr(0x1000, v);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
                 (sr.pattern_on, sr.until) = (true, Instant::now() + SEARCH_WORD_WAIT);
                 eprintln!("oos-ui mho: ADC alignment search: 0x1014 of the setting {:x?}", keep_1014);
                 continue;

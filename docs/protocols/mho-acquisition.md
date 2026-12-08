@@ -268,7 +268,14 @@ the unit** (the same MHO934, mho-dev-92, two starts): 14 and 9 phases at best, a
 edges in many phases at once, where in the tool's records it moved one class. The records are the same (10 000
 samples at 4 GSa/s either way); what differs is when and in which state the search runs. From mho-dev-93 on a file
 `/oos/mho-adc-align-search-now` starts the search at the next trigger change in whatever setting the screen is, from
-the words in use (`tools/mho-test.py --searchnow` runs it in the tool's view, then takes the step's records).
+the words in use (`tools/mho-test.py --searchnow` runs it in the tool's view, then takes the step's records). **Seen on
+the unit** (the same MHO934, mho-dev-93, `--searchnow`, three starts): in the tool's view the scope's own search found
+words that gave one clean edge after the ui restart, the measured words were already right after the warm one, and
+after the full start a match of all 16 phases (with ADC 1 taken half a period off) left 5 crossings. ADC 1's pattern
+lay 16 to 112 samples off ADC 0's in the scope's searches, never in the tool's: the tool switches the pattern on with a
+setting, and the next setting's ADC sync pulse (0x1000 bit 1, above) follows, which the scope's search never gave.
+**Assumed:** the sync starts both ADCs' pattern counters together. From mho-dev-94 on the search pulses the ADC sync
+right after it switches the pattern on, and takes only ADC 1's pattern in step with ADC 0's as matching again.
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
