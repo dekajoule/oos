@@ -19,20 +19,27 @@ AGENT = "dekajoule-oos-agent[bot]"
 FAKE_GH = r'''#!/bin/sh
 [ "$1" = api ] || exit 9
 shift
-path= ; expr= ; method=GET
+path= ; expr= ; method=GET ; context=
 while [ $# -gt 0 ]; do
 	case $1 in
 	--paginate) ;;
 	--jq) expr=$2; shift ;;
 	--method) method=$2; shift ;;
 	--input) shift ;;
-	-f) shift ;;
+	-f) case $2 in context=*) context=${2#context=} ;; esac; shift ;;
 	*) path=$1 ;;
 	esac
 	shift
 done
-# a call that changes something: written to $FAKE_GH/calls, answered with nothing
-[ "$method" = GET ] || { echo "$method $path" >> "$FAKE_GH/calls"; echo '{}'; exit 0; }
+# a status GitHub does not take: the marker $FAKE_GH/refuse_CONTEXT
+[ -n "$context" ] && [ -f "$FAKE_GH/refuse_$context" ] && {
+	echo "gh: Validation failed: This SHA and context has reached the maximum number of statuses." >&2; exit 1; }
+# a call that changes something: written to $FAKE_GH/calls (a status: its context to $FAKE_GH/contexts too), answered
+# with nothing
+[ "$method" = GET ] || {
+	echo "$method $path" >> "$FAKE_GH/calls"
+	[ -z "$context" ] || echo "$context" >> "$FAKE_GH/contexts"
+	echo '{}'; exit 0; }
 case $path in graphql) path="graphql_$(printf '%s' "$expr" | tr -dc 'a-z' | cut -c1-12)" ;; esac
 file="$FAKE_GH/$(printf '%s' "$path" | tr '/?=' '___').json"
 # a call that fails once: the marker goes with the first call
@@ -141,12 +148,13 @@ class PullRequests(unittest.TestCase):
                                                          ("compare-calibrated", calibrated),
                                                          ("compare-live", live)) if keep]}))
 
-    def run_tool(self, tool, tries="1", ok=True, dry=True):
+    def run_tool(self, tool, tries="1", ok=True, dry=True, args=None):
         env = dict(os.environ, PATH=f"{self.dir / 'bin'}:{os.environ['PATH']}", FAKE_GH=str(self.dir),
                    OOS_REPO="owner/oos", OOS_API_TRIES=tries, OOS_API_WAIT="0")
-        args = ["--dry", "7"] if dry else ["7"]
+        args = args or (["--dry", "7"] if dry else ["7"])
         out = subprocess.run(["sh", str(ROOT / "tools" / tool), *args], env=env, capture_output=True, text=True)
         self.assertEqual(out.returncode == 0, ok, out.stderr)
+        self.stderr = out.stderr
         return out.stdout
 
     def gate(self):
@@ -212,6 +220,67 @@ class PullRequests(unittest.TestCase):
         fail()
         gate = {l.split()[0]: l.split()[1] for l in self.run_tool("pr-gate.sh", tries="2").splitlines()}
         self.assertEqual(gate["review"], "success", "the second try reads the pull request")
+
+    def written(self):
+        """The contexts of the statuses written since the last call, in order."""
+        contexts = self.dir / "contexts"
+        out = contexts.read_text().split() if contexts.exists() else []
+        contexts.unlink(missing_ok=True)
+        return out
+
+    def shown(self, change=None, text=None):
+        """The commit abc shows the four answers of --dry as its statuses, with `change` {context: state} and `text`
+        {context: description} on top."""
+        statuses = []
+        for line in self.run_tool("pr-gate.sh").splitlines():
+            context, state, desc = line.split(None, 2)
+            statuses.append({"context": context, "state": (change or {}).get(context, state),
+                             "description": (text or {}).get(context, desc)})
+        path = "repos_owner_oos_commits_abc_status_per_page_100.json"
+        (self.dir / path).write_text(json.dumps({"state": "pending", "statuses": statuses}))
+
+    def test_a_status_is_written_only_when_it_changes(self):
+        # GitHub takes at most 1000 statuses per commit and context: the runs of --all must not use them up
+        self.pull(["ui/src/ui.rs"])
+        self.copilot("### Looks good\n\n**No open issues** 🎉\n")
+        self.run_tool("pr-gate.sh", dry=False)
+        self.assertEqual(self.written(), ["waited", "owner", "review", "unit"], "the commit shows nothing yet")
+        self.shown()
+        self.run_tool("pr-gate.sh", dry=False)
+        self.assertEqual(self.written(), [], "the commit shows the four answers already")
+        self.shown({"review": "pending"})
+        self.run_tool("pr-gate.sh", dry=False)
+        self.assertEqual(self.written(), ["review"], "only the answer that changed")
+        self.shown(text={"owner": "an older text"})
+        self.run_tool("pr-gate.sh", dry=False)
+        self.assertEqual(self.written(), ["owner"], "the same state with another text is written too")
+
+    def test_a_text_does_not_change_while_its_answer_does_not(self):
+        # a text that changed on every run would write a status on every run, up to GitHub's 1000
+        self.pull(["ui/src/ui.rs"], author="someone", hours=25)
+        first = self.run_tool("pr-gate.sh")
+        self.pull(["ui/src/ui.rs"], author="someone", hours=60)
+        self.assertEqual(self.run_tool("pr-gate.sh"), first, "the wait is over: no clock in the text")
+
+    def test_a_status_github_does_not_take(self):
+        self.pull(["ui/src/ui.rs"], labels=["hold"])
+        self.shown({"owner": "success"})
+        (self.dir / "refuse_owner").write_text("")
+        self.run_tool("pr-gate.sh", dry=False, ok=False)
+        self.assertEqual(self.written(), [], "the other three are shown already")
+        self.assertIn("::error::#7: GitHub took no status owner = pending", self.stderr)
+        self.assertIn("it still shows success", self.stderr, "a success that no longer holds is named")
+        # --all: neither that nor a pull request that cannot be read keeps the others from being answered
+        (self.dir / "repos_owner_oos_pulls_state_open.json").write_text(json.dumps([{"number": 8}, {"number": 7}]))
+        (self.dir / "repos_owner_oos_commits_abc_status_per_page_100.json").unlink()
+        self.run_tool("pr-gate.sh", ok=False, args=["--all"])
+        self.assertEqual(self.written(), ["waited", "review", "unit"], "pull request 7 after 8 failed")
+        self.assertIn("the gate is not up to date for #8 #7", self.stderr)
+        self.assertIn("it still shows unknown", self.stderr, "statuses that could not be read are not nothing")
+        (self.dir / "refuse_owner").unlink()
+        self.run_tool("pr-gate.sh", ok=False, args=["--all"])
+        self.assertEqual(self.written(), ["waited", "owner", "review", "unit"])
+        self.assertIn("the gate is not up to date for #8\n", self.stderr)
 
     def test_the_review(self):
         self.pull(["ui/src/ui.rs"], draft=True)
