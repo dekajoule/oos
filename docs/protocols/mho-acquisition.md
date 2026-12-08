@@ -217,8 +217,11 @@ do. 0x100c, 0x101c and 0x102c stayed 0 all through the start; 0x1034 bit 26 was 
 alignment. **Assumed:** the codes count the link's latency, and OOS's start brings the link up about 60 codes later
 than the stock start; what sets that is not known. The second alignment after the cores' calibration is the one step
 of this part that OOS's start did not do: from mho-dev-86 on `/oos/mho-adc-core-cal` measures and writes the
-alignment again after the calibration (`tools/mho-test.py --skew` runs it as the variant `core-cal`). Not yet verified
-on hardware, so not the default.
+alignment again after the calibration (`tools/mho-test.py --skew` runs it as the variant `core-cal`). **Seen on the
+unit** (skluehspies' MHO98, mho-dev-86, two starts each, issue #491): every core finished at the first poll, the second
+alignment read the same codes and wrote the same words as the first, and the sixteen sample positions stayed in blocks
+about 36 samples apart (4 and 5 crossings of a step's middle against 11 to 17 in the default, only because the blocks
+lay side by side). So it stays off.
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
