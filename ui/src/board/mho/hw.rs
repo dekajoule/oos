@@ -69,9 +69,10 @@ const ADC_CAPTURE: &str = "/oos/mho-adc-capture";
 /// verified on hardware, so not the default (ADR 0010).
 const ADC_CORE_CAL: &str = "/oos/mho-adc-core-cal";
 /// With this file there the start searches both ADCs' alignment words from the ADCs' test pattern 9 before the first
-/// frame is shown (`datalines::AlignSearch`, mho-dev-88): the measured words are the search's start. The method put the
-/// step into one clean edge after every kind of restart on an MHO98 (`tools/mho-test.py --autoalign`, issue #491); in
-/// OOS not yet verified on hardware, so not the default (ADR 0010).
+/// frame is shown (`datalines::AlignSearch`, mho-dev-88; the pattern split at the screen's centre from mho-dev-89): the
+/// measured words are the search's start. The method put the step into one clean edge after every kind of restart on
+/// an MHO98 and an MHO934 (`tools/mho-test.py --autoalign`, issues #491 and #248); in OOS not yet verified on hardware,
+/// so not the default (ADR 0010).
 const ALIGN_SEARCH: &str = "/oos/mho-adc-align-search";
 /// The frames the search may take at most, and its time base (4 GSa/s with one channel).
 const SEARCH_FRAMES: u32 = 60;
@@ -725,8 +726,16 @@ fn run(out: &HwShared) {
             // one frame of test pattern 9 per word tried; the frames are not shown
             let words = split(bytes, now.mask, now.shown[0].scale, false);
             let ch = now.shown[0].ch.saturating_sub(1).min(3);
-            let hit = datalines::pattern9_times(&words[ch]).map(|t| datalines::lanes_match(&t));
-            eprintln!("oos-ui mho: ADC alignment search: {:#06x} {:#06x}: {:?} of 16 phases", tried[0], tried[1], hit);
+            let times = datalines::pattern9_times(&words[ch], acq::CODE_CENTRE);
+            let hit = times.map(|t| datalines::lanes_match(&t));
+            eprintln!(
+                "oos-ui mho: ADC alignment search: {:#06x} {:#06x}: {:?} of 16 phases; rising edges {:?}, {} words",
+                tried[0],
+                tried[1],
+                hit,
+                times.map(|t| t.map(|x| (x + 128 - t[0]) % 128)),
+                words[ch].len()
+            );
             *n += 1;
             let next = a.next(hit).filter(|_| *n < SEARCH_FRAMES);
             match (next, keep_1014) {

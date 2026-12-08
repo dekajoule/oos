@@ -238,7 +238,11 @@ MHO98, `--autoalign`). From mho-dev-88 on a file `/oos/mho-adc-align-search` mak
 (`datalines::AlignSearch`): before the first frame is shown it records the first channel at 5 ns/div with pattern 9
 and the trigger free running, writes the words field by field from the measured ones, keeps the best, and then turns
 the pattern off and applies the screen's setting with the words found. The log shows every word tried. Not yet
-verified on hardware in OOS, so not the default.
+verified on hardware in OOS, so not the default. **Seen on the unit** (hernan2800's MHO934, mho-dev-88, two starts):
+the search ended with the measured words, 6 to 8 phases matching for every word tried: it split the pattern at the
+middle of its smallest and largest code, where the tool splits it at the screen's centre (the byte 0x80, the read-out
+code 32768); the pattern has more than two codes, so the edges fell elsewhere. From mho-dev-89 on it splits at the
+screen's centre too, and the log gives each phase's rising edge.
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the

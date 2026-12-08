@@ -672,14 +672,14 @@ const PATTERN9_PERIOD: u32 = 8 * PHASES as u32;
 pub const PATTERN9_LANES: [u32; PHASES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 26, 27, 28, 29, 126, 127];
 
 /// Each phase's first rising edge of test pattern 9 in the record `codes` (one sample per entry at 4 GSa/s), as the
-/// sample's index modulo the pattern's period; None when a phase holds no rising edge. High is above the middle of the
-/// record's smallest and largest code.
-pub fn pattern9_times(codes: &[u16]) -> Option<[u32; PHASES]> {
-    let (lo, hi) = (*codes.iter().min()?, *codes.iter().max()?);
-    let mid = (lo as u32 + hi as u32) / 2;
+/// sample's index modulo the pattern's period; None when a phase holds no rising edge. High is above `centre`, the
+/// read-out code of the screen's centre, where the records of `tools/mho-test.py` (bytes) split it too: the pattern
+/// has more than two codes, so the middle of its smallest and largest one puts the edges elsewhere (an MHO934,
+/// mho-dev-88, issue #248).
+pub fn pattern9_times(codes: &[u16], centre: u16) -> Option<[u32; PHASES]> {
     let mut out = [0; PHASES];
     for (p, t) in out.iter_mut().enumerate() {
-        let high: Vec<bool> = codes.iter().skip(p).step_by(PHASES).map(|&c| c as u32 > mid).collect();
+        let high: Vec<bool> = codes.iter().skip(p).step_by(PHASES).map(|&c| c > centre).collect();
         let i = (1..high.len()).find(|&i| !high[i - 1] && high[i])?;
         *t = (PHASES * i + p) as u32 % PATTERN9_PERIOD;
     }
@@ -1245,14 +1245,14 @@ mod tests {
     #[test]
     fn the_clean_lanes_match_in_every_phase_whatever_phase_a_record_starts_on() {
         let rec = pattern9(PATTERN9_LANES, 1024);
-        assert_eq!(pattern9_times(&rec).map(|t| lanes_match(&t)), Some(PHASES));
-        assert_eq!(pattern9_times(&rec[5..]).map(|t| lanes_match(&t)), Some(PHASES));
+        assert_eq!(pattern9_times(&rec, 0x2000).map(|t| lanes_match(&t)), Some(PHASES));
+        assert_eq!(pattern9_times(&rec[5..], 0x2000).map(|t| lanes_match(&t)), Some(PHASES));
         let mut late = PATTERN9_LANES;
         for p in [2, 6, 10, 14] {
             late[p] = (late[p] + 16) % PATTERN9_PERIOD;
         }
-        assert_eq!(pattern9_times(&pattern9(late, 1024)).map(|t| lanes_match(&t)), Some(12));
-        assert_eq!(pattern9_times(&[0x2000; 1024]), None);
+        assert_eq!(pattern9_times(&pattern9(late, 1024), 0x2000).map(|t| lanes_match(&t)), Some(12));
+        assert_eq!(pattern9_times(&[0x2000; 1024], 0x2000), None);
     }
 
     #[test]
