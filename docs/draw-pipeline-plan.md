@@ -794,6 +794,21 @@ picture before, as the early-newest route did. Proof: host tests `ui/src/drawpip
 (`a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows`, minimum and infinite persistence) and
 `ui/src/ui/acquire.rs` (`only_a_drawn_new_frame_makes_a_step_new`). Not verified on hardware.
 
+**The stand-in with one channel only.** The unit run of the stand-in (2026-12-08, DHO924S) brought the late steps down
+everywhere (1 ch 1 µs 0.05-0.15 %, gate views 0.19/0.45 % with 97.9/99.0 % new pictures, 4 ch 1 µs 0.3-0.45 %), but
+4 ch 1 µs fell to 3,413 Dots / 2,891 Auto records/s, against 4,525 / 3,598 without the stand-in and 3,812 / 3,349 on
+main (verified on the unit; 1 ch 1 µs −4 %, 2 ch 1 µs −7 %). The stand-in clears and redraws every channel's map on the
+frame loop at the start of a late step, and the merge a step later replaces them all again; that work grows with the
+channels shown, the late steps it saves do not (why it costs the workers that many records is assumed, not measured:
+the frame loop holds a fast core the acquisition thread also draws on while it waits for the workers, and the screen's
+maps are copied to the GPU once more). Now the stand-in is drawn only on a picture of one map (`STAND_IN_MAPS`: one
+channel, no zoom); with more, the step keeps the last picture until the merge, as before the stand-in. Changed: with
+two or more channels (or the zoom) a step whose batch is late is Late again (up to 15 % of the steps at 4 ch 1 µs on
+the unit before the stand-in), and the records a second are the ones without it. Proof: host tests
+`ui/src/ui/acquire.rs` (`a_record_stands_in_for_its_batch_only_on_a_picture_of_one_map`) and
+`ui/src/drawpipe/tests/newest.rs` (`a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows`, two
+channels). Not verified on hardware.
+
 **3c PR 3: the planned fill and a live run with the real workers.** The board plans its fill against the screen's
 steps (ADR 0088 decision 1): the admission froze the step a batch is meant for and the deadline of its source, worked
 back from the board's own plan of the source (`plan::source`); the fill after the first record now ends when what is
