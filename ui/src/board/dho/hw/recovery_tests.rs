@@ -591,11 +591,12 @@ impl crate::board::pipe::Workers for Hoard {
     fn help_done(&self, _: &mut crate::board::pipe::Helper) {}
 }
 
-// Break it catches: a batch of two whose newest frame is off the trigger point while the workers hold every buffer
-// counted twice or not at all on its way through `BatchRun::take` (frame 0 for want of a buffer, frame 1 filtered):
-// the intake does not return to zero, or the balance fails.
+// Break it catches (draw-pipeline plan, step 3b: delivery replaces the post-read NoBuffer debit): a batch read while
+// the workers hold every buffer left out for want of a buffer (all but its newest), or counted twice or not at all on
+// its way through `BatchRun::take`. Without a buffer to swap in it takes the queue route: its records are kept or
+// filtered once, the intake returns to zero and the balance holds.
 #[test]
-fn no_buffer_and_a_filtered_newest_frame_leave_the_intake_once() {
+fn a_batch_without_a_buffer_to_swap_takes_the_queue_route() {
     use crate::board::pipe::Cause;
     let (mut l, _) = fixture();
     // 1 M points of one channel: two frames fill a read (`plan::batch_plan`)
@@ -606,22 +607,18 @@ fn no_buffer_and_a_filtered_newest_frame_leave_the_intake_once() {
     lock(&l.out).want = Some(settings(&m, false));
     let c = own_counters(&mut l);
     let _workers = crate::board::pipe::stand_in(Box::leak(Box::new(Hoard(c))));
-    let mut causes = c.by_cause().0;
     for _ in 0..12 {
-        let (before, queued) = (counts(c, &l)[0], lock(&l.out).queued());
+        let (before, fed) = (counts(c, &l)[0], c.by_cause().0[Cause::Unclaimed as usize]);
         l.pass();
         let [acquired, used, dropped, in_flight, _] = counts(c, &l);
         assert_eq!((c.intake.load(std::sync::atomic::Ordering::Relaxed), used), (0, 0));
         assert_eq!(acquired, dropped + in_flight, "{:?}", c.by_cause());
-        let now = c.by_cause().0;
-        if now[Cause::NoBuffer as usize] > causes[Cause::NoBuffer as usize] {
-            let d = |k: Cause| now[k as usize] - causes[k as usize];
-            let read = acquired - before;
-            assert_eq!((read, d(Cause::NoBuffer), d(Cause::Filtered)), (2, 1, 1), "{:?} -> {:?}", causes, now);
-            assert_eq!(lock(&l.out).queued(), queued, "the newest frame is not queued");
+        assert_eq!(c.by_cause().0[Cause::NoBuffer as usize], 0, "no record left out for want of a buffer");
+        if acquired > before && c.by_cause().0[Cause::Unclaimed as usize] == fed {
+            // read and not fed: both records through the queue route, each kept or filtered once
+            assert_eq!(acquired - before, 2);
             return;
         }
-        causes = now;
     }
     panic!("the workers' buffers never ran out: {:?}", c.by_cause());
 }

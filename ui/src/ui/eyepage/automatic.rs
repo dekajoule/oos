@@ -767,6 +767,7 @@ mod performance_and_timing_tests {
             }),
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         };
         ui.last[0] = Some(record);

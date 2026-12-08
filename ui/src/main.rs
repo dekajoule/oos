@@ -39,6 +39,7 @@ mod pacing;
 mod perfguard;
 mod platform;
 mod protocols;
+mod scanout;
 mod scpi;
 mod shots;
 mod site;
@@ -1102,6 +1103,8 @@ impl Device {
     /// asked for first.
     fn frame_due(&mut self) -> bool {
         let now = std::time::Instant::now();
+        // the panel's flip events: read by its charges on the timer, here and in the wait on the flip clock
+        self.disp.read_in_step(!self.flip_clock());
         if !self.flip_clock() {
             return pacing::look(pacing::steps(), None, now, self.last, false);
         }
@@ -1387,16 +1390,19 @@ impl Device {
                 if let (Some(h), None) = (self.hdmi.as_ref(), self.hdmi_gpu) {
                     self.hdmi_gpu = Some(hdmi_targets(g, h, self.hdmi_base)?);
                 }
-                // 3. this frame to the GPU (into the buffer neither shown nor waiting to be); a screenshot waits for
-                // it, so it is of this frame
-                let b = self.disp.free();
+                // 3. this frame to the GPU, into a buffer charged for it; a shot waits for it. With every buffer in use
+                // the panel's picture holds, the monitor's too when the GPU makes it (not the CPU's copy of an older
+                // `cv`), and a shot waits for a step whose frame was sent (`chores`)
+                let Some(b) = self.disp.free() else {
+                    hdmi_done = self.hdmi_gpu == Some(true) && hdmi_frame;
+                    return Ok(());
+                };
                 let full = gfx::Rect::new(0, 0, self.cv.w, self.cv.h);
                 let tp = g.submit(b, None, &[self.gl.quad(&self.ui, full, full, false, false)], read)?;
                 let copy = g.times.copy;
-                let th = match (self.hdmi.as_ref(), self.hdmi_gpu, hdmi_frame) {
-                    (Some(h), Some(true), true) => {
-                        let b2 = h.free();
-                        Some((
+                let th = match (self.hdmi.as_mut(), self.hdmi_gpu, hdmi_frame) {
+                    (Some(h), Some(true), true) => match h.free() {
+                        Some(b2) => Some((
                             hdmi_gpu_frame(
                                 &mut self.ui,
                                 g,
@@ -1407,8 +1413,9 @@ impl Device {
                                 (self.hdmi_base + b2, false),
                             )?,
                             b2,
-                        ))
-                    }
+                        )),
+                        None => None,
+                    },
                     _ => None,
                 };
                 hdmi_done = th.is_some() || (self.hdmi_gpu == Some(true) && hdmi_frame);
@@ -1479,11 +1486,14 @@ impl Device {
         if self.hdmi_on && self.hdmi_t.is_none_or(|t| t.elapsed().as_secs() >= 3) {
             self.hdmi_t = Some(Instant::now());
             match self.hdmi.take() {
+                // a frame the helper still makes in it: closed once that is collected or the helper reaped, looked at
+                // again next frame
+                Some(h) if !h.connected() && h.in_gpu_work() => (self.hdmi, self.hdmi_t) = (Some(h), None),
                 Some(h) if !h.connected() => {
                     eprintln!("oos-ui: HDMI disconnected");
                     h.close();
                     self.hdmi_cv = None;
-                    // a frame of it still in work is collected, not shown
+                    // its buffers are no GPU targets any more
                     self.hdmi_gpu = None;
                 }
                 Some(h) => self.hdmi = Some(h),
@@ -1515,7 +1525,8 @@ impl Device {
             self.led_mask = lm;
             self.led_t = Instant::now();
         }
-        if let Some(p) = self.ui.asks.shot.take() {
+        // of a step whose picture went to the panel: a held one waits (its `cv` may be older, from the GPU)
+        if let Some(p) = self.ui.asks.shot.take_if(|_| !self.disp.holding()) {
             save_shot(&mut self.ui, &self.cv, p, &mut self.shot_n);
         }
         for c in self.ui.asks.panel.drain(..) {

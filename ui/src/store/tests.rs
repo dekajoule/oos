@@ -527,6 +527,7 @@ fn csv_of_a_record() {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     };
     rec.ch[0] = vec![0.5, 1.25, f32::NAN];
@@ -636,6 +637,7 @@ fn oos_bin_and_wfm_round_trip() {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     };
     let bin = wave_bin(&rec, &m);
@@ -752,6 +754,7 @@ fn wave_and_fast_frame_round_trip() {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     };
     rec.ch[0] = vec![0.5, 1.25];
@@ -823,6 +826,7 @@ fn waveform_file_time_base_is_finite() {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     };
     rec.ch[1] = vec![0.25, -0.5, 1.0];

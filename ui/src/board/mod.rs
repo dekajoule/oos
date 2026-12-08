@@ -662,6 +662,15 @@ impl Queue {
         self.items.drain(r).map(Kept::into_frame)
     }
 
+    /// `f` queued under `held`, the charge funded for it with its batch (`pipe::Reservation::retained`); without one,
+    /// charged now (`push_back`).
+    pub fn push_back_held(&mut self, f: Frame, held: Option<Box<dyn pipe::Held>>) {
+        match held {
+            Some(held) => self.items.push_back(Kept { frame: f, held: Some(held) }),
+            None => self.push_back(f),
+        }
+    }
+
     /// `f` queued, charged first. Refused, the oldest frame makes room (counted under `QueueFull` but a re-read one)
     /// and the charge is asked again; with none left, `f` itself is left out.
     pub fn push_back(&mut self, f: Frame) {

@@ -171,7 +171,7 @@ impl Ui {
             let window = self.m.time_per_div() as f64 * HDIV as f64;
             // Preserve the hardware's original time zero. Refining an Edge on
             // CH alone here would shift it relative to the fixed R roles.
-            let pre = frame.pre as f64;
+            let (pre, taken) = (frame.pre as f64, crate::wave::Taken::now(&frame, &self.m, false));
             return Some(crate::wave::resample_record(
                 &std::sync::Arc::new(frame),
                 &self.m,
@@ -179,7 +179,7 @@ impl Ui {
                 window,
                 self.m.delay as f64 - window * 0.5,
                 pre,
-                false,
+                taken,
             ));
         }
         let previous =

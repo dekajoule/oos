@@ -742,7 +742,7 @@ impl Ui {
             }
             take.got += d.frames as usize;
             take.latency = d.oldest.map(|t| t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-            self.mstat_fold(&d.folds);
+            self.fold_merged(&d);
             take.td += t1.elapsed().as_secs_f32() * 1000.0;
         }
     }
@@ -871,8 +871,13 @@ impl Ui {
             }
             // a hardware record the zone or protocol trigger refuses below is not yet counted, neither used nor left
             // out (ADR 0088 decision 7): a gap in the balance of `:SYSTem:PIPeline:COUNt?` (docs/scpi.md)
+            // the zone trigger reads the extremes of each record, before the Average folds it (`wave::extremes`)
+            let (m, zones) = (&self.m, self.m.zones.iter().any(|z| z.usable()));
+            let refused = |rec: &Record| {
+                zones && !crate::zone::pass(&m.zones, &crate::wave::extremes(rec, m)[..], rec.t0, rec.dt)
+            };
             match r {
-                Some(mut rec) if !crate::zone::pass(&self.m.zones, &rec.ch, rec.t0, rec.dt) => {
+                Some(mut rec) if refused(&rec) => {
                     // zone trigger: not a qualifying record
                     let _ = &mut rec;
                     self.zone_trig.drops += 1;
@@ -920,7 +925,7 @@ impl Ui {
         self.condition_record(&mut rec);
         // the deposit workers draw this record with its batch (`Frame::drawn`): here it is the record for the other
         // readers, and their merge brings it into the picture
-        let tapped = rec.raw.as_ref().is_some_and(|r| r.frame.drawn);
+        let tapped = super::records::drawn_by_workers(Some(&rec)).is_some();
         // the picture of this step is every frame of it (the fast path's and this record), cleared or aged once
         // before the first of them. Not for a record the workers draw: the merge that brings it renews the picture
         // (`Pipe::merge`), and until then the picture held stays, as on a step without a record
@@ -1105,7 +1110,7 @@ impl Ui {
                         self.meas_bg.pending = Some(r);
                     } else {
                         self.measure_rec(&r);
-                        self.meas_bg.new = true;
+                        (self.meas_bg.new, self.meas_bg.drawn) = (true, super::records::drawn_by_workers(Some(&r)));
                     }
                 }
             } else if self.meas_bg.worker.is_some() {
@@ -1125,7 +1130,8 @@ impl Ui {
                 }
             } else {
                 self.measure_last();
-                self.meas_bg.new = true;
+                let drawn = super::records::drawn_by_workers(self.last[0].as_ref());
+                (self.meas_bg.new, self.meas_bg.drawn) = (true, drawn);
             }
             let p1 = std::time::Instant::now();
             self.analyzer_update_live();
@@ -1153,7 +1159,28 @@ impl Ui {
         }
     }
 
-    /// The rows of the newest measurement into the trends, the counter and the statistics.
+    /// The workers' statistics of a merge (`drawpipe::Merged`) into the Measure page's (`mstat_fold`): of a batch's
+    /// newest record the rows its copy has not counted yet (`Tally`). Kept while the rows do not exist (after a
+    /// reset), until the first measured record makes them (`step_meas_rows`).
+    fn fold_merged(&mut self, d: &crate::drawpipe::Merged) {
+        let tally = &mut self.meas_bg.tally;
+        let mut folds = std::mem::take(&mut tally.waiting);
+        crate::framestats::add_folds(&mut folds, &d.folds);
+        for (seq, f) in &d.newest {
+            let rows: crate::framestats::Folds =
+                f.iter().filter(|x| x.1.n > 0 && tally.first(*seq, x.0)).cloned().collect();
+            crate::framestats::add_folds(&mut folds, &rows);
+        }
+        if self.results.rows.len() < self.m.meas.len() {
+            self.meas_bg.tally.waiting = folds;
+        } else {
+            self.mstat_fold(&folds);
+        }
+    }
+
+    /// The rows of the newest measurement into the trends, the counter and the statistics. A record the deposit
+    /// workers drew with its batch they measure too: each of its rows counts once, from its copy here or from their
+    /// statistics, whichever comes first (`Tally`; ADR 0098: the screen's copy is the tap, no second contribution).
     fn step_meas_rows(&mut self) {
         // the measurements of the newest record (in the background: when they are done, also after a stop)
         self.meas_poll();
@@ -1162,8 +1189,15 @@ impl Ui {
             self.trend_update(self.results.rows.is_empty(), &rows);
             self.results.rows.resize(rows.len(), MStat::default());
             self.counter_update();
+            // the workers' statistics merged before the rows were there
+            let waiting = std::mem::take(&mut self.meas_bg.tally.waiting);
+            self.mstat_fold(&waiting);
+            let drawn = self.meas_bg.drawn;
             for (i, row) in rows.iter().take(self.m.meas.len() + self.m.meas2.len()).enumerate() {
-                if row.v.is_finite() {
+                let key = self.m.meas.get(i).and_then(|&(k, s)| s.ch().map(|c| (k, c)));
+                // a row without a value claims nothing: the workers may have one
+                let once = |t: &mut Tally| drawn.zip(key).is_none_or(|(seq, key)| t.first(seq, key));
+                if row.v.is_finite() && once(&mut self.meas_bg.tally) {
                     self.results.rows[i].add(row.v);
                 }
             }
@@ -1631,6 +1665,50 @@ pub fn fast_deposit_t(
             }
             None => {}
         },
+    }
+}
+
+/// Records a row of a record the deposit workers drew is remembered for (`Tally`): more than the steps between the
+/// copy of a record and the merge of its batch, or the background measurement of it.
+const TALLY: usize = 32;
+
+/// Of the newest records the deposit workers draw with their batches (ADR 0098), the rows each counted in: the screen
+/// measures the copy, the workers the record in its batch, and a row counts the record once, from whichever comes
+/// first (the copy, inline; the workers, when the measurement comes in the background); a row the workers do not
+/// measure (too few samples in the window, a row added after the view) counts from the copy. And the workers'
+/// statistics merged while the rows do not exist yet (`Ui::fold_merged`). Both start over with the statistics.
+#[derive(Default)]
+pub(super) struct Tally {
+    /// per record (`Frame::seq`), the rows (measurement, channel) it counted in; the last `TALLY` records
+    counted: std::collections::VecDeque<(u64, Vec<(Meas, usize)>)>,
+    pub waiting: crate::framestats::Folds,
+}
+
+impl Tally {
+    /// Whether row `key` of record `seq` is not in the statistics yet; from now on it is.
+    fn first(&mut self, seq: u64, key: (Meas, usize)) -> bool {
+        let i = match self.counted.iter().position(|e| e.0 == seq) {
+            Some(i) => i,
+            None => {
+                if self.counted.len() == TALLY {
+                    self.counted.pop_front();
+                }
+                self.counted.push_back((seq, Vec::new()));
+                self.counted.len() - 1
+            }
+        };
+        let keys = &mut self.counted[i].1;
+        let new = !keys.contains(&key);
+        if new {
+            keys.push(key);
+        }
+        new
+    }
+
+    /// The statistics start over (`Ui::clear_measurement_statistics`).
+    pub(super) fn clear(&mut self) {
+        self.counted.clear();
+        self.waiting.clear();
     }
 }
 

@@ -8,8 +8,9 @@
 //! injected (`Steps::set_now`).
 
 use super::ledger::{ceiling, target, Ledger, Owner};
+use super::record::{Record, Stage};
 use super::*;
-use crate::board::pipe::Workers;
+use crate::board::pipe::{Ask, Workers};
 use crate::pacing::{Snapshot, Steps};
 
 /// A read-out buffer of `frames` empty frames of one byte.
@@ -36,7 +37,7 @@ fn pipe() -> (Pipe, &'static Counters) {
 /// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, a source of no time.
 fn ask(cap: u32, pool: usize, ahead: bool) -> crate::board::pipe::Ask {
     let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
-    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, source }
+    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, source, bytes: 0 }
 }
 
 /// `frames` acquired records fed as one batch, with `reserved` (None: charged as it is lent); the batch while the
@@ -57,15 +58,16 @@ fn the_ceiling_is_a_steps_work_less_the_backlog() {
     assert_eq!([at(timer, Some(625_000), 0), at(flip, Some(625_000), 0)], [Some(213), Some(197)]);
     assert_eq!([at(timer, Some(625_000), 100), at(timer, Some(1_250_000), 6)], [Some(113), Some(100)]);
     assert_eq!(ceiling(100, 5, 4, timer, Some(625_000), 0), Some(100), "never beyond the plan");
-    assert_eq!(at(timer, None, 0), Some(1000), "nothing measured: the plan");
-    assert_eq!(at(timer, None, 300), Some(700), "nothing measured: the plan less the backlog");
+    assert_eq!(at(timer, None, 0), Some(5), "nothing comparable measured: the legal minimum");
+    assert_eq!(at(timer, None, 300), Some(5), "nothing comparable measured: the legal minimum, whatever the backlog");
+    assert_eq!((ceiling(3, 5, 4, timer, None, 0), ceiling(0, 5, 4, timer, None, 0)), (Some(3), None));
     // what a record costs follows the view's batches by a quarter each, a new mapping starts over
     let mut cost = Cost::default();
-    cost.note(1, 8, 8 * 625_000);
-    cost.note(1, 4, 4 * 1_250_000);
-    assert_eq!((cost.per_frame(1), cost.per_frame(2)), (Some(781_250), None));
-    cost.note(2, 2, 2 * 33_000_000);
-    assert_eq!((cost.per_frame(1), cost.per_frame(2)), (None, Some(33_000_000)));
+    cost.note((1, None, 0), 8, 8 * 625_000);
+    cost.note((1, None, 0), 4, 4 * 1_250_000);
+    assert_eq!((cost.per_frame(1, None, 0), cost.per_frame(2, None, 0)), (Some(781_250), None));
+    cost.note((2, None, 0), 2, 2 * 33_000_000);
+    assert_eq!((cost.per_frame(1, None, 0), cost.per_frame(2, None, 0)), (None, Some(33_000_000)));
 }
 
 // Break it catches (draw-pipeline plan, step 3b): a batch admitted with a zero cap, with the workers' service exhausted
@@ -101,7 +103,7 @@ fn a_withheld_charge_funds_no_batch() {
     // one reader done: the next batch is funded, its charge taken before the arm
     drop(held);
     let (n, r) = w.admit(ask(300, 3, false)).expect("a buffer is back");
-    assert_eq!((n, ledger.decision(), ledger.charged(Owner::Samples)), (300, (300, 300), 1));
+    assert_eq!((n, ledger.decision(), ledger.charged(Owner::Samples)), (5, (300, 5), 1), "nothing measured: five");
     // a cut before the read (STOP, new settings, a disarm): cancelled once, the charge back
     drop(r);
     assert_eq!((ledger.admissions(), ledger.charged(Owner::Samples), ledger.failed()), ((1, 1), 0, 0));
@@ -128,44 +130,137 @@ fn a_reserved_batch_lends_its_buffer_with_the_charge_reserved_before_its_arm() {
     assert_eq!((ledger.charged(Owner::Samples), ledger.charged(Owner::Transport)), (0, 1));
 }
 
-// Break it catches: the host case of ten armed and one read (hal/tests/idle_during_ring_fill.rs,
-// `without_work_the_wait_is_unchanged`) cancelling its admission or leaving records out for the nine places no
-// record filled: a batch of one is not fed, its admission goes back unused, nothing is excluded.
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`, reservation and delivery): the host case of ten
+// armed and one read (hal/tests/idle_during_ring_fill.rs, `without_work_the_wait_is_unchanged`) cancelling its
+// admission, keeping the nine places no record filled reserved until the batch is handed on, or leaving records out
+// for them: sealed at delivery with one member, nine places given back at once, the batch of one not fed, its
+// admission given back unused, nothing excluded. An empty delivery seals two empty sets.
 #[test]
 fn ten_armed_and_one_read_return_nine_places_unused() {
-    let (pipe, c) = pipe();
+    let (pipe, c, _) = timed_pipe();
     let ledger = pipe.pool.ledger().clone();
     let (n, r) = Workers::admit(&pipe, ask(10, 3, false)).expect("room");
-    assert_eq!((n, ledger.charged(Owner::Samples)), (10, 1));
-    // the read delivers one record: the board queues it as the newest and gives the admission back
+    let mut board = r;
+    assert_eq!((n, ledger.charged(Owner::Samples), ledger.reserved()), (10, 1, 10));
+    // the read delivers one record: sealed with one member, the nine places back at once, before the batch moves on
     c.acquire(1);
-    r.unused();
+    board.seal(1);
+    board.seal(5);
+    assert_eq!(ledger.reserved(), 1, "nine places back, once");
+    let record = pipe_record(&mut board);
+    assert_eq!(record.members(), Some((0..1, 10)));
+    // the board queues it as the newest and gives the admission back
+    board.unused();
     Counters::leave(&c.intake, 1);
     assert_eq!((ledger.charged(Owner::Samples), ledger.admissions(), ledger.failed()), (0, (0, 0), 0));
-    assert_eq!((c.by_cause().1, c.in_flight(|| 0, 0).total()), (0, 0));
+    assert_eq!((c.by_cause().1, c.in_flight(|| 0, 0).total(), ledger.reserved()), (0, 0, 0));
+    // nothing delivered: no member, every place back, nothing acquired or left out
+    let (_, mut empty) = Workers::admit(&pipe, ask(10, 3, false)).expect("room");
+    empty.seal(0);
+    assert_eq!((pipe_record(&mut empty).members(), ledger.reserved()), (Some((0..0, 10)), 0));
+    empty.unused();
+    assert_eq!((c.by_cause().1, ledger.admissions()), (0, (0, 0)));
+}
+
+/// The workers' record of the board's reservation `r`.
+fn pipe_record(r: &mut crate::board::pipe::Reservation) -> Arc<Record> {
+    let inner = std::mem::take(r).into_any().and_then(|x| x.downcast::<ledger::Reservation>().ok()).expect("ours");
+    let record = inner.record().cloned().expect("a record");
+    *r = crate::board::pipe::Reservation::new(inner);
+    record
 }
 
 // Break it catches: an admission that does not follow what a record costs, the records the workers have not claimed,
-// or a change of view (a new mapping has no cost yet: its plan, less what is still to claim).
+// or a change of view (a view of another kind has no comparable cost: the legal minimum).
 #[test]
 fn the_admission_follows_cost_backlog_and_view() {
     let (pipe, c) = pipe();
     let ledger = pipe.pool.ledger().clone();
     let admit = |cap| Workers::admit(&pipe, ask(cap, 3, false)).map(|(n, _)| n);
-    assert_eq!(admit(1000), Some(1000), "nothing measured: the plan");
+    assert_eq!(admit(1000), Some(5), "nothing measured: the legal minimum");
     let gen = lock(&pipe.view).gen;
     // workers = 0 counts as one: one record of 33.333 ms / 100 a step's hundredth
-    lock(&pipe.cost).note(gen, 1, crate::pacing::period_ns() / 100);
+    lock(&pipe.cost).note((gen, None, 0), 1, crate::pacing::period_ns() / 100);
     assert_eq!(admit(1000), Some(100));
     let b = feed(&pipe, c, 16, None).expect("room");
     assert_eq!((admit(1000), ledger.decision()), (Some(84), (1000, 84)));
     let mut m = Model::default();
     m.ch[1].on = true;
     pipe.set_view(Some(&m), 970, 448);
-    assert_eq!(admit(1000), Some(984), "another view: the plan less the backlog");
+    assert_eq!(admit(1000), Some(5), "another view, nothing comparable: the legal minimum");
     drop(b);
-    assert_eq!(admit(1000), Some(1000));
+    assert_eq!(admit(1000), Some(5));
     assert_eq!((ledger.charged(Owner::Samples), ledger.admissions().1), (0, 5));
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: record bytes across view changes): a new view's
+// first grant taken from the plan instead of the last view's cost, that cost not scaled by the bytes of a record, or
+// scaled across views of another kind (other channels, dots instead of lines, another acquisition mode, the zoom),
+// where no sample is comparable and the smallest legal batch is tried.
+#[test]
+fn a_new_views_first_grant_scales_the_last_views_cost() {
+    let (pipe, _) = pipe();
+    let admit = |bytes| Workers::admit(&pipe, Ask { bytes, ..ask(1000, 3, false) }).map(|(n, _)| n);
+    let kind = || lock(&pipe.view).view.as_deref().map(Kind::of);
+    // the view measured: 100 records a step with records of 4000 bytes
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, kind(), 4000), 1, crate::pacing::period_ns() / 100);
+    assert_eq!(admit(4000), Some(100));
+    // a new mapping of the same kind (another delay): its records twice as long cost twice as much, half as long half
+    let m = Model { delay: 1e-6, ..Default::default() };
+    pipe.set_view(Some(&m), 970, 448);
+    assert_ne!(lock(&pipe.view).gen, gen);
+    assert_eq!((admit(8000), admit(2000), admit(4000)), (Some(50), Some(200), Some(100)));
+    assert_eq!(admit(0), Some(5), "the record's bytes not known: the legal minimum");
+    // another kind: nothing comparable, the legal minimum
+    let kinds: [fn(&mut Model); 3] =
+        [|m| m.ch[1].on = true, |m| m.acq = AcqMode::Average, |m| m.dots = crate::model::Dots::Off];
+    for change in kinds {
+        let mut other = m.clone();
+        change(&mut other);
+        pipe.set_view(Some(&other), 970, 448);
+        assert_eq!(admit(4000), Some(5), "{:?}", kind());
+    }
+    pipe.set_view_zoom(Some(&m), 970, 448, Some((&m, 970, 200)));
+    assert_eq!(admit(4000), Some(5), "the zoom draws every record a second time");
+    // measured under the new view: its own cost from then on
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, kind(), 4000), 1, crate::pacing::period_ns() / 10);
+    assert_eq!(admit(4000), Some(10));
+}
+
+// Break it catches: a view whose picture or zoom draws at another cost taken as comparable to the last one measured,
+// its first grant scaled from a cost that does not fit: the picture resized, or with the zoom on its channels, its time
+// base or its size changed while the main view stays the same.
+#[test]
+fn a_view_with_another_picture_or_zoom_is_not_comparable() {
+    let (pipe, _) = pipe();
+    let admit = |bytes| Workers::admit(&pipe, Ask { bytes, ..ask(1000, 3, false) }).map(|(n, _)| n);
+    let kind = || lock(&pipe.view).view.as_deref().map(Kind::of);
+    let m = Model::default();
+    let z = Model { tscale: m.tscale.saturating_sub(1), ..m.clone() };
+    pipe.set_view_zoom(Some(&m), 970, 448, Some((&z, 970, 200)));
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, kind(), 4000), 1, crate::pacing::period_ns() / 10);
+    // the same picture and zoom under a new mapping (another delay): comparable, scaled by the bytes
+    let moved = Model { delay: 1e-6, ..m.clone() };
+    pipe.set_view_zoom(Some(&moved), 970, 448, Some((&z, 970, 200)));
+    assert_ne!(lock(&pipe.view).gen, gen);
+    assert_eq!(admit(2000), Some(20));
+    let mut z_ch = z.clone();
+    z_ch.ch[1].on = true;
+    let z_wide = Model { tscale: z.tscale + 1, ..z.clone() };
+    let others: [(usize, usize, &Model, usize, usize); 5] = [
+        (800, 448, &z, 970, 200),
+        (970, 300, &z, 970, 200),
+        (970, 448, &z_ch, 970, 200),
+        (970, 448, &z_wide, 970, 200),
+        (970, 448, &z, 970, 120),
+    ];
+    for (w, h, zm, zw, zh) in others {
+        pipe.set_view_zoom(Some(&moved), w, h, Some((zm, zw, zh)));
+        assert_eq!(admit(4000), Some(5), "{:?}", kind());
+    }
 }
 
 // Break it catches: a ledger whose admissions do not reach the board's view of them (`board::pipe::Reservation`):
@@ -174,6 +269,7 @@ fn the_admission_follows_cost_backlog_and_view() {
 fn the_boards_reservation_goes_back_unused_or_cancelled() {
     let l = Ledger::new();
     l.declare(Owner::Samples, 2);
+    l.declare(Owner::Retained, 2);
     let mut board = (0..2).map(|_| crate::board::pipe::Reservation::new(Box::new(l.reserve(7).expect("room"))));
     board.next().expect("one").unused();
     drop(board.next());
@@ -188,7 +284,7 @@ fn a_batch_armed_ahead_counts_no_backlog_and_is_funded_before_its_read() {
     let (pipe, c) = pipe();
     let ledger = pipe.pool.ledger().clone();
     let gen = lock(&pipe.view).gen;
-    lock(&pipe.cost).note(gen, 1, crate::pacing::period_ns() / 100);
+    lock(&pipe.cost).note((gen, None, 0), 1, crate::pacing::period_ns() / 100);
     let held = feed(&pipe, c, 16, None).expect("room");
     let admit = |ahead| Workers::admit(&pipe, ask(1000, 3, ahead));
     assert_eq!(admit(false).map(|(n, _)| n), Some(84), "fresh: the backlog counts");
@@ -234,13 +330,14 @@ fn timed_pipe() -> (Pipe, &'static Counters, &'static Steps) {
     steps.publish(Snapshot { step: 10, next_ns: 101 * MS, period_ns: 33_333_333 });
     pipe.steps = steps;
     let gen = lock(&pipe.view).gen;
-    lock(&pipe.cost).note(gen, 1, 10_000);
+    lock(&pipe.cost).note((gen, None, 0), 1, 10_000);
     (pipe, c, steps)
 }
 
 // Break it catches (draw-pipeline plan, step 3b, `late_batch_keeps_target`, its first part): a target that ignores the
 // board's source time, the workers' backlog or the records reserved before it; a target renumbered by later steps or
-// reads; a merge after its target not counted late, or counted with the wrong slip, or a merge in time counted.
+// reads; a merge after its target not counted late, or counted with the wrong slip, or a merge in time counted; a late
+// read not named.
 #[test]
 fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     let (pipe, c, steps) = timed_pipe();
@@ -251,7 +348,7 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
         Pipe::admit(&pipe, ask).expect("admitted").1
     };
     // 50 records at 10 us: 0.5 ms before the merge, the next start 1 ms away
-    let a = admit(50, 0, false);
+    let mut a = admit(50, 0, false);
     assert_eq!((a.steps(), ledger.reserved()), ((10, Some(11)), 50));
     // a record of 1.5 ms on top: past the start of step 11 (that admission dropped at once: one cancellation)
     assert_eq!(admit(50, 1_500_000, false).steps(), (10, Some(12)));
@@ -264,12 +361,13 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     steps.publish(Snapshot { step: 12, next_ns: 168 * MS, period_ns: 33_333_333 });
     assert_eq!((a.steps(), b.steps()), ((10, Some(11)), (10, Some(12))));
     drop(fed);
-    // a fed with its reservation and drawn; merged in step 13: two steps late
+    // a read (late), fed with its reservation and drawn; merged in step 13: two steps late, the read named
+    crate::board::pipe::Reserved::read(&mut a);
     // records without samples, one a second apart: drawn as sparse records, nothing in the picture
     let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
     c.acquire(10);
     let fed = pipe.feed_reserved(Box::new(Raw(10)), (1, 0, 10, 0, 0), None, decode, None, Some(a)).expect("funded");
-    assert_eq!((fed.target, ledger.reserved()), (Some(11), 50));
+    assert_eq!((fed.record.as_ref().and_then(|r| r.target), ledger.reserved()), (Some(11), 50));
     let mut helper = Helper::default();
     while pipe.help(&mut helper) {}
     drop(fed);
@@ -277,13 +375,218 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
     let mut ph = crate::wave::Phosphor::new(970, 448);
     let got = pipe.merge(&mut ph, None, &mut crate::wave::Renew::Keep, &mut [0; 4], &mut (0.0, 0.0));
     assert_eq!((got.frames, got.target, ledger.lateness()), (10, Some(11), (1, 2)));
+    assert_eq!(ledger.late_by(), [1, 0, 0, 0, 0]);
     // b cut before its read: cancelled, its records no longer reserved
     drop(b);
     assert_eq!((ledger.reserved(), ledger.admissions().1), (0, 2));
     // a merge in its step, or without a target, is not late
-    ledger.presented(Some(13), 13);
+    ledger.presented(Some(&Record::new((99, 12, 0), Some(13), [0; 5], steps)), 13);
     ledger.presented(None, 13);
-    assert_eq!(ledger.lateness(), (1, 2));
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 2), [1, 0, 0, 0, 0]));
+}
+
+// Break it catches (draw-pipeline plan, step 3b, proposed readings): deadlines not worked back from the target (the
+// draw's at the target's start, the source's and the intake's the batch's drawing earlier, the merge's and the
+// output's at its end), a late stage found out of dependency order, or a late publication named after a stage that
+// was in time.
+#[test]
+fn the_stage_deadlines_work_back_from_the_target_and_the_first_late_stage_names_the_delay() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Record>(), 160, "the layout the plan states");
+    let at = Snapshot { step: 10, next_ns: 101 * MS, period_ns: 30 * MS };
+    assert_eq!(Record::deadlines(at, 11, 2 * MS), [99 * MS, 99 * MS, 101 * MS, 131 * MS, 131 * MS]);
+    assert_eq!(Record::deadlines(at, 13, 2 * MS)[2], 161 * MS, "two steps on: two periods later");
+    let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+    let r = Record::new((1, 10, 3), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    for (stage, t) in [(Stage::Source, 98), (Stage::Intake, 100), (Stage::Draw, 102)] {
+        steps.set_now(t * MS);
+        r.done(stage);
+    }
+    steps.set_now(103 * MS);
+    r.done(Stage::Source);
+    assert_eq!(r.completed(Stage::Source), Some(98 * MS), "the first completion stays");
+    assert_eq!(r.published(11), None, "published in its step: not late");
+    // the source in time, the intake and the drawing both late: the earlier of the two
+    let late = Record::new((2, 10, 3), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    steps.set_now(98 * MS);
+    late.done(Stage::Source);
+    steps.set_now(103 * MS);
+    late.done(Stage::Intake);
+    late.done(Stage::Draw);
+    assert_eq!(
+        (late.published(12), late.first_late()),
+        (Some((1, Stage::Intake)), Some(Stage::Intake)),
+        "ties: the earlier"
+    );
+    let in_time = Record::new((3, 10, 3), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    steps.set_now(99 * MS);
+    for stage in [Stage::Source, Stage::Intake, Stage::Draw] {
+        in_time.done(stage);
+    }
+    assert_eq!(in_time.published(13), Some((2, Stage::Merge)), "nothing before it late: the merge");
+}
+
+// Break it catches: a batch split across drawers, which reaches more than one merge before the barrier, counted late,
+// with its slip and first stage, at each merge; a later merge counting it late after an on-time first publication; or
+// its first stage late renamed by a later merge.
+#[test]
+fn a_batch_is_accounted_at_its_first_publication_only() {
+    let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+    let at = Snapshot { step: 10, next_ns: 101 * MS, period_ns: 30 * MS };
+    let ledger = Ledger::new();
+    // late: its source and intake in time, its drawing late; published in step 12 and again in 13, counted once with
+    // the first slip, under the first stage late
+    let late = Record::new((1, 10, 0), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    steps.set_now(98 * MS);
+    late.done(Stage::Source);
+    late.done(Stage::Intake);
+    steps.set_now(103 * MS);
+    late.done(Stage::Draw);
+    ledger.presented(Some(&late), 12);
+    ledger.presented(Some(&late), 13);
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 1), [0, 0, 1, 0, 0]));
+    assert_eq!((late.first_late(), late.published(14)), (Some(Stage::Draw), None), "the first publication's stage");
+    // published while its drawing is not due yet (the merge named), its drawing late after: the first stays
+    let early = Record::new((3, 10, 0), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    steps.set_now(98 * MS);
+    early.done(Stage::Source);
+    early.done(Stage::Intake);
+    assert_eq!(early.published(12), Some((1, Stage::Merge)));
+    steps.set_now(103 * MS);
+    early.done(Stage::Draw);
+    assert_eq!((early.published(13), early.first_late()), (None, Some(Stage::Merge)));
+    // on time: published in its step, then again after it, never counted late
+    let on_time = Record::new((2, 10, 0), Some(11), Record::deadlines(at, 11, 2 * MS), steps);
+    ledger.presented(Some(&on_time), 11);
+    ledger.presented(Some(&on_time), 12);
+    assert_eq!((ledger.lateness(), on_time.first_late()), ((1, 1), None));
+}
+
+/// Admits `cap` records on `pipe` now, and reads (source) and feeds (intake) them at once: their record and batch.
+fn admit_and_feed(pipe: &Pipe, c: &Counters, cap: u32) -> (Arc<Record>, Arc<Batch>) {
+    let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
+    let (_, r) = Pipe::admit(pipe, crate::board::pipe::Ask { source, ..ask(cap, 3, false) }).expect("admitted");
+    let rec = r.record().cloned().expect("a record");
+    let mut board = crate::board::pipe::Reservation::new(Box::new(r));
+    board.read();
+    let r = board.into_any().and_then(|r| r.downcast::<ledger::Reservation>().ok()).map(|r| *r);
+    let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
+    let n = cap as usize;
+    c.acquire(n as u64);
+    let fed = pipe.feed_reserved(Box::new(Raw(n)), (1, 0, n, 0, 0), None, decode, None, r).expect("funded");
+    (rec, fed)
+}
+
+/// The frame loop's merge into a picture of its own.
+fn merge_once(pipe: &Pipe) -> Merged {
+    let mut ph = crate::wave::Phosphor::new(970, 448);
+    pipe.merge(&mut ph, None, &mut crate::wave::Renew::Keep, &mut [0; 4], &mut (0.0, 0.0))
+}
+
+// Break it catches: a batch half drawn and handed on while a drawer still holds its last share, merged after its
+// target, blamed on the merge because nobody has stamped its drawing yet (the first publication is final: the later
+// stamp cannot correct it).
+#[test]
+fn a_batch_handed_on_before_its_last_share_is_drawn_is_late_under_the_drawing() {
+    let (pipe, c, steps) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let (rec, fed) = admit_and_feed(&pipe, c, 10);
+    assert_eq!((rec.target, rec.deadline[2]), (Some(11), 101 * MS), "the draw due at step 11's start");
+    // five drawn and handed on, the other five claimed by a drawer that is still at them
+    let mut helper = Helper::default();
+    for _ in 0..5 {
+        assert!(pipe.help(&mut helper));
+    }
+    pipe.help_done(&mut helper);
+    let share = fed.claim(5).expect("the last five");
+    steps.set_now(168 * MS);
+    steps.publish(Snapshot { step: 12, next_ns: 201 * MS, period_ns: 33_333_333 });
+    assert_eq!(merge_once(&pipe).frames, 5);
+    assert_eq!((rec.completed(Stage::Draw), rec.first_late()), (None, Some(Stage::Draw)));
+    drop(share);
+    assert_eq!((rec.completed(Stage::Draw), rec.first_late()), (Some(168 * MS), Some(Stage::Draw)));
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 1), [0, 0, 1, 0, 0]));
+}
+
+// Break it catches: a set holding the rest of a batch published by an earlier merge keeping that batch's record, so
+// the first publication of another batch drawn into the same set is never accounted.
+#[test]
+fn a_batch_merged_in_two_parts_does_not_hide_another_batchs_first_publication() {
+    let (pipe, c, steps) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let (a, fed_a) = admit_and_feed(&pipe, c, 10);
+    // a's first five merged in step 12: a published, one step late
+    let mut helper = Helper::default();
+    for _ in 0..5 {
+        assert!(pipe.help(&mut helper));
+    }
+    pipe.help_done(&mut helper);
+    steps.set_now(168 * MS);
+    steps.publish(Snapshot { step: 12, next_ns: 201 * MS, period_ns: 33_333_333 });
+    assert_eq!((merge_once(&pipe).frames, a.first_late()), (5, Some(Stage::Draw)));
+    // b admitted in step 12 for step 13, drawn into one set with the rest of a, merged in step 16
+    let (b, fed_b) = admit_and_feed(&pipe, c, 10);
+    assert_eq!(b.target, Some(13));
+    while pipe.help(&mut helper) {}
+    drop((fed_a, fed_b));
+    steps.set_now(300 * MS);
+    steps.publish(Snapshot { step: 16, next_ns: 301 * MS, period_ns: 33_333_333 });
+    let got = merge_once(&pipe);
+    assert_eq!((got.frames, got.target, b.first_late()), (15, Some(13), Some(Stage::Merge)));
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((2, 4), [0, 0, 1, 1, 0]), "a once, b three steps late");
+}
+
+// Break it catches: the first batch of a run (its first record number 0) or a settings stamp of 0 reported as 1, a
+// zero identity taken for one not delivered yet, or a later delivery overwriting the first.
+#[test]
+fn a_record_keeps_a_zero_identity() {
+    let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+    let r = Record::new((1, 10, 0), Some(11), [0; 5], steps);
+    assert_eq!(r.identity(), None, "not delivered yet");
+    r.delivered(0, 0);
+    assert_eq!(r.identity(), Some((0, 0)));
+    r.delivered(5, 6);
+    assert_eq!(r.identity(), Some((0, 0)), "delivered once");
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `late_batch_keeps_target`, the part before the barrier): a batch whose
+// drawing is withheld across steps losing its identity or its target, its successor admitted as if it were drawn, its
+// late publication not named after the stage that was late, or published or counted twice.
+#[test]
+fn late_batch_keeps_target() {
+    let (pipe, c, steps) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
+    let ask = crate::board::pipe::Ask { source, ..ask(50, 3, false) };
+    let (_, r) = Pipe::admit(&pipe, ask).expect("admitted");
+    let rec = r.record().cloned().expect("a record");
+    let frozen = (rec.id, rec.step, rec.gen, rec.target, rec.deadline);
+    assert_eq!((rec.step, rec.target, rec.deadline[2]), (10, Some(11), 101 * MS), "the draw due at step 11's start");
+    // the board reads it (source) and feeds it (intake), both in time; nobody draws it yet
+    let mut board = crate::board::pipe::Reservation::new(Box::new(r));
+    steps.set_now(100_200_000);
+    board.read();
+    let r = board.into_any().and_then(|r| r.downcast::<ledger::Reservation>().ok()).map(|r| *r);
+    let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
+    c.acquire(10);
+    steps.set_now(100_400_000);
+    let fed = pipe.feed_reserved(Box::new(Raw(10)), (1, 0, 10, 7, 41), None, decode, None, r).expect("funded");
+    assert_eq!((rec.identity(), rec.completed(Stage::Draw)), (Some((41, 7)), None));
+    // two steps pass with its drawing withheld: the successor is admitted less what is still to draw, the record stays
+    steps.set_now(168 * MS);
+    steps.publish(Snapshot { step: 12, next_ns: 201 * MS, period_ns: 33_333_333 });
+    assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(40), "50 less the 10 not drawn");
+    assert_eq!((rec.id, rec.step, rec.gen, rec.target, rec.deadline), frozen);
+    // drawn now, merged in step 12: one step late, the drawing named
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    drop(fed);
+    assert_eq!(rec.completed(Stage::Draw), Some(168 * MS));
+    let mut ph = crate::wave::Phosphor::new(970, 448);
+    let mut merge = || pipe.merge(&mut ph, None, &mut crate::wave::Renew::Keep, &mut [0; 4], &mut (0.0, 0.0));
+    assert_eq!((merge().frames, rec.first_late()), (10, Some(Stage::Draw)));
+    assert_eq!(merge(), Merged::default(), "published once");
+    assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 1), [0, 0, 1, 0, 0]));
 }
 
 // Break it catches: a target guessed while the view's cost is not measured (the draw time unknown), or none taken from
@@ -292,7 +595,7 @@ fn an_admission_freezes_its_target_and_a_late_merge_counts_its_slip() {
 fn without_a_cost_or_a_step_clock_the_admission_has_no_target() {
     let (pipe, _) = pipe();
     let (n, r) = Pipe::admit(&pipe, ask(1000, 3, false)).expect("admitted");
-    assert_eq!((n, r.steps()), (1000, (0, None)), "the global clock in a test is not published, no cost either");
+    assert_eq!((n, r.steps()), (5, (0, None)), "the global clock in a test is not published, no cost either");
     let (pipe, _, steps) = timed_pipe();
     steps.publish(Snapshot { step: 4, next_ns: 0, period_ns: 33_333_333 });
     assert_eq!(Pipe::admit(&pipe, ask(10, 3, false)).map(|(n, r)| (n, r.steps())), Some((10, (4, None))));
@@ -326,7 +629,7 @@ fn the_source_time_is_for_the_records_granted() {
     let gen = lock(&pipe.view).gen;
     let cost = |ns| {
         *lock(&pipe.cost) = Cost::default();
-        lock(&pipe.cost).note(gen, 1, ns);
+        lock(&pipe.cost).note((gen, None, 0), 1, ns);
     };
     cost(1);
     let source = crate::board::pipe::Source { record_ns: 50_000, fill_ns: 25 * MS };
@@ -341,4 +644,145 @@ fn the_source_time_is_for_the_records_granted() {
     cost(10);
     steps.publish(Snapshot { step: 10, next_ns: 101 * MS, period_ns: 1000 });
     assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(100));
+}
+
+/// `pipe()` showing the software Average.
+fn average_pipe() -> (Pipe, &'static Counters) {
+    let (pipe, c) = pipe();
+    pipe.set_view(Some(&Model { acq: AcqMode::Average, ..Default::default() }), 970, 448);
+    (pipe, c)
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: withhold a charge, zero arms): an admission funded
+// while the readers hold every buffer, the queue to the screen every retained place, or the screen every Contribution
+// place the software Average's runs need; one that keeps a charge of another owner when it is refused; or one refused
+// for a full output (the output holds its picture, ADR 0098: the presentation does not hold the source).
+#[test]
+fn a_withheld_charge_of_each_owner_admits_nothing() {
+    for owner in [Owner::Samples, Owner::Retained, Owner::Contribution] {
+        let (pipe, _) = if owner == Owner::Contribution { average_pipe() } else { pipe() };
+        let ledger = pipe.pool.ledger().clone();
+        let full: Vec<Charge> = (0..ledger.bound(owner)).map(|_| ledger.charge(owner).expect("room")).collect();
+        let before = Owner::ALL.map(|o| ledger.charged(o));
+        let refused = ledger.refused(owner);
+        assert!(Workers::admit(&pipe, ask(300, 3, false)).is_none(), "{:?} at its bound", owner);
+        // counted for the owner that is full, also when the admission declines before it tries a charge
+        assert_eq!(ledger.refused(owner), refused + 1, "{:?}: the refusal counted for it", owner);
+        assert_eq!(Owner::ALL.map(|o| ledger.charged(o)), before, "{:?}: nothing kept when refused", owner);
+        assert_eq!((ledger.decision(), ledger.admissions()), ((300, 0), (0, 0)));
+        // one place back: admitted, and funded with each owner's charge
+        let mut full = full;
+        full.pop().expect("one").release();
+        let (n, r) = Workers::admit(&pipe, ask(300, 3, false)).expect("a place is back");
+        let held = |o| 1 + (owner == o) as usize * full.len();
+        let charged = Owner::ALL.map(|o| ledger.charged(o));
+        assert_eq!(charged[..3], [0, held(Owner::Samples), held(Owner::Retained)], "{:?}", owner);
+        if owner == Owner::Contribution {
+            assert_eq!((n, charged[3]), (5, ledger.bound(owner)), "the Average: one run, the room the screen left");
+        }
+        drop(r);
+        full.into_iter().for_each(Charge::release);
+        assert_eq!(Owner::ALL.map(|o| ledger.charged(o)), [0; 5], "{:?}: every charge back", owner);
+    }
+    // a full output refuses nothing: the screen holds its picture, the source goes on within its own bounds
+    let (pipe, _) = pipe();
+    let ledger = pipe.pool.ledger().clone();
+    ledger.declare(Owner::Presentation, 1);
+    let shown = ledger.charge(Owner::Presentation).expect("room");
+    assert!(Workers::admit(&pipe, ask(300, 3, false)).is_some());
+    shown.release();
+}
+
+// Break it catches (draw-pipeline plan, step 3b, `whole_path_fits`: each owner's live slots within the fixture,
+// including the largest map/run mix): the Average's admissions funding more runs than the screen has room for, a batch
+// longer than its runs cover, the runs not handed to its drawers (charged twice) or not given back, or the drawers'
+// sets and the runs together beyond the Contribution bound across a change from the Average to maps.
+#[test]
+fn each_owner_stays_within_its_bound_with_the_largest_map_and_run_mix() {
+    let (pipe, c) = average_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let bound = |o| ledger.bound(o);
+    // admissions until the Contribution room is spent: every one funded with its runs, never beyond the bound
+    let mut held = Vec::new();
+    while let Some((n, mut r)) = Pipe::admit(&pipe, Ask { pool: 100, ..ask(1000, 3, false) }) {
+        assert!(r.fund() && n as usize <= 1000);
+        assert!(ledger.charged(Owner::Contribution) <= bound(Owner::Contribution));
+        held.push((n, r));
+    }
+    let runs: usize = held.iter().map(|(n, _)| (*n as usize).div_ceil(AVG_CLAIM)).sum();
+    assert_eq!((ledger.charged(Owner::Contribution), runs), (bound(Owner::Contribution), bound(Owner::Contribution)));
+    assert!(ledger.charged(Owner::Retained) <= bound(Owner::Retained) && ledger.charged(Owner::Samples) <= 99);
+    // a batch fed hands its runs to its drawers: the same charges, not new ones; unused they go back with it
+    let (n, r) = held.pop().expect("one");
+    c.acquire(n.min(1024) as u64);
+    let b = feed(&pipe, c, (n as usize).min(1024), Some(r)).expect("funded");
+    assert_eq!(lock(&b.runs).len(), (n as usize).div_ceil(AVG_CLAIM));
+    assert_eq!(ledger.charged(Owner::Contribution), bound(Owner::Contribution));
+    drop(b);
+    // its unused runs went back with it: admitted again until the room is spent, as the screen takes none
+    while let Some(admitted) = Pipe::admit(&pipe, Ask { pool: 100, ..ask(1000, 3, false) }) {
+        held.push(admitted);
+    }
+    assert_eq!(ledger.charged(Owner::Contribution), bound(Owner::Contribution));
+    // the view changes to maps while the runs funded still hold the room: the drawers' sets meet the one bound, their
+    // records are left out for want of a set (counted), never drawn beyond it
+    pipe.set_view(Some(&Model::default()), 970, 448);
+    let mut helper = Helper::default();
+    // records without samples, one a second apart: drawn as sparse records, nothing in the picture
+    let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
+    let mut maps = |what| {
+        c.acquire(64);
+        let b = pipe.feed_reserved(Box::new(Raw(64)), (1, 0, 64, 0, 0), None, decode.clone(), None, None);
+        while pipe.help(&mut helper) {
+            assert!(ledger.charged(Owner::Contribution) <= bound(Owner::Contribution), "{}", what);
+        }
+        drop(b);
+    };
+    let excluded = c.by_cause().0[Cause::NoBuffer as usize];
+    maps("runs and sets");
+    assert_eq!(c.by_cause().0[Cause::NoBuffer as usize] - excluded, 64, "no set beyond the bound");
+    // the runs given back: the sets have their room
+    held.clear();
+    maps("sets");
+    assert_eq!(c.by_cause().0[Cause::NoBuffer as usize] - excluded, 64);
+    assert!(
+        ledger.charged(Owner::Contribution) > 0 && ledger.charged(Owner::Contribution) <= bound(Owner::Contribution)
+    );
+    pipe.discard(true, true);
+    assert_eq!((ledger.charged(Owner::Samples), ledger.charged(Owner::Retained), ledger.failed()), (0, 0, 0));
+}
+
+// Break it catches (review of #927, the production path of a funded software Average): the drawers (`work`) not taking
+// the `Contribution` charges the batch's admission funded (`Batch::runs`) and charging each run again: at a bound equal
+// to the runs funded every run is refused and its records left out for want of a place (NoBuffer), where each should
+// fold on a funded charge; or the runs a short delivery leaves unused kept charged after the batch goes, or the runs'
+// charges kept once the screen takes them (`take_average`).
+#[test]
+fn a_funded_average_batch_folds_every_run_on_the_charges_its_admission_funded() {
+    let n = 3 * AVG_CLAIM;
+    for (delivered, what) in [(n, "full delivery"), (AVG_CLAIM + 1, "short delivery")] {
+        let (pipe, c) = average_pipe();
+        let ledger = pipe.pool.ledger().clone();
+        // the screen's room: exactly the three runs the admission funds
+        ledger.declare(Owner::Contribution, 3);
+        let (granted, r) = Pipe::admit(&pipe, Ask { floor: n as u32, ..ask(n as u32, 3, false) }).expect("room");
+        assert_eq!((granted as usize, ledger.charged(Owner::Contribution)), (n, 3), "{}: three runs funded", what);
+        let refused = ledger.refused(Owner::Contribution);
+        c.acquire(delivered as u64);
+        let decode: DecodeInto = Arc::new(|_: &[u8], f: &mut Frame| f.dt = 1.0);
+        let b = pipe.feed_reserved(Box::new(Raw(delivered)), (1, 0, delivered, 0, 0), None, decode, None, Some(r));
+        // a worker (`work`, on this thread) folds the batch; the batch goes with it
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(b.expect("funded")).expect("the worker's queue");
+        drop(tx);
+        work(0, rx, &pipe.view, &pipe.mail, &pipe.cost);
+        let runs = delivered.div_ceil(AVG_CLAIM);
+        assert_eq!(Mail::lock(&pipe.mail).avg.len(), runs, "{}: every run folded", what);
+        assert_eq!(ledger.charged(Owner::Contribution), runs, "{}: one funded charge a run, the unused back", what);
+        let no_buffer = c.by_cause().0[Cause::NoBuffer as usize];
+        assert_eq!((ledger.refused(Owner::Contribution), no_buffer), (refused, 0), "{}: nothing refused", what);
+        // the screen takes the runs: every record folded, every charge back
+        assert_eq!(pipe.take_average().iter().map(|r| r.frames).sum::<usize>(), delivered, "{}", what);
+        assert_eq!((ledger.charged(Owner::Contribution), ledger.failed()), (0, 0), "{}: released", what);
+    }
 }
