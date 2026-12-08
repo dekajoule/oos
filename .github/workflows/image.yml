@@ -89,7 +89,7 @@ jobs:
             rootfs/out/*.patch
             rootfs/out/mesa
             rootfs/out/mesa.stamp
-          key: rootfs-out-${{ runner.arch }}-${{ hashFiles('rootfs/deps.lock', 'rootfs/deps.sh', 'rootfs/build-*.sh', 'gpu/build.sh', 'tools/lib/docker.sh') }}
+          key: rootfs-out-${{ runner.arch }}-${{ hashFiles('rootfs/deps.lock', 'rootfs/deps.sh', 'rootfs/build-*.sh', 'gpu/build.sh', 'tools/lib/docker.sh', 'tools/lib/portable.sh') }}
           restore-keys: rootfs-out-${{ runner.arch }}-
       - name: Image
         run: boot/build-dev-image.sh
