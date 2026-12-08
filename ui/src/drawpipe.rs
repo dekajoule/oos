@@ -1591,7 +1591,7 @@ fn draw_range(
             let st = Stats { edges: &mut a.edges, off: &mut a.off };
             if let Some(t) = draw_frame_codes(&mut a.ph, &v.m, f, chunk, l, Some(st)) {
                 a.triggered += t as u64;
-                measure(a, b, i, f, &measure::CodeSamples { bytes: chunk, lay: l }, &v.m, counters);
+                measure::fold(a, b, i, f, &measure::CodeSamples { bytes: chunk, lay: l }, &v.m, counters);
                 a.frames += 1;
                 continue;
             }
@@ -1602,7 +1602,7 @@ fn draw_range(
         if let Some((zm, ..)) = &v.zoom {
             draw_frame(&mut a.phz, zm, f, None);
         }
-        measure(a, b, i, f, &*f, &v.m, counters);
+        measure::fold(a, b, i, f, &*f, &v.m, counters);
         a.frames += 1;
     }
     if banded.frames > 0 {
@@ -1622,33 +1622,6 @@ fn own_set<'a>(a: &'a mut Option<Acc>, take: TakeSet, b: &Batch) -> Option<&'a m
     a.clean = false;
     a.note(b.record.as_ref());
     Some(a)
-}
-
-/// The per-frame measurements of frame `i` of batch `b` (its fields `f`, its samples `s`: decoded or read-out words)
-/// folded into `a`'s statistics; the batch's newest record into statistics of its own (its copy is the screen's record,
-/// measured there too).
-fn measure(
-    a: &mut Acc,
-    b: &Batch,
-    i: usize,
-    f: &Frame,
-    s: &(impl crate::wave::Samples + ?Sized),
-    m: &Model,
-    counters: &Counters,
-) {
-    let folded = if b.newest.is_some_and(|n| n.0 == i) {
-        let mut one: crate::framestats::Folds = a.folds.iter().map(|x| (x.0, Default::default())).collect();
-        let counted = crate::framestats::fold_frame_in(f, s, m, &mut one);
-        if counted {
-            a.newest.push((b.seq0 + i as u64, one));
-        }
-        counted
-    } else {
-        crate::framestats::fold_frame_in(f, s, m, &mut a.folds)
-    };
-    if folded {
-        Counters::add(&counters.measured, 1);
-    }
 }
 
 /// Frames `r` of batch `b` (in `lease`) decoded into `f`, their screen records as `wave::hw_record` makes them folded

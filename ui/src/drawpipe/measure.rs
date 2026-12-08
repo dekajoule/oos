@@ -24,6 +24,33 @@ thread_local! {
     static NEAR: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The per-frame measurements of frame `i` of batch `b` (its fields `f`, its samples `s`: decoded or read-out words)
+/// folded into `a`'s statistics; the batch's newest record into statistics of its own (its copy is the screen's record,
+/// measured there too).
+pub(super) fn fold(
+    a: &mut super::Acc,
+    b: &super::Batch,
+    i: usize,
+    f: &crate::board::Frame,
+    s: &(impl crate::wave::Samples + ?Sized),
+    m: &Model,
+    counters: &super::Counters,
+) {
+    let folded = if b.newest.is_some_and(|n| n.0 == i) {
+        let mut one: crate::framestats::Folds = a.folds.iter().map(|x| (x.0, Default::default())).collect();
+        let counted = crate::framestats::fold_frame_in(f, s, m, &mut one);
+        if counted {
+            a.newest.push((b.seq0 + i as u64, one));
+        }
+        counted
+    } else {
+        crate::framestats::fold_frame_in(f, s, m, &mut a.folds)
+    };
+    if folded {
+        super::Counters::add(&counters.measured, 1);
+    }
+}
+
 /// A frame's channels in its read-out `bytes` (`lay`), as `wave::Samples`.
 pub(super) struct CodeSamples<'a> {
     pub bytes: &'a [u8],
