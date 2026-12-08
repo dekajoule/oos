@@ -1281,6 +1281,12 @@ impl Device {
         let t0 = Instant::now();
         // the stage clocks with their tails (`:SYSTem:PIPeline:STAGes?`, ADR 0088)
         let mut mark = stages::Mark::now();
+        // the flips that completed retire their buffers before the step's merge reads the outputs' capacity (on the
+        // timer clock nothing else has read their events since the last frame; on the flip clock `frame_due` did)
+        self.disp.retire();
+        if let Some(h) = self.hdmi.as_mut() {
+            h.retire();
+        }
         self.ui.step(dt);
         mark.lap(stages::Stage::Step);
         let t1 = Instant::now();

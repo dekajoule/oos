@@ -85,7 +85,7 @@ mod wlan;
 mod worker;
 mod workflow;
 mod workspace;
-pub(crate) use scpi_operations::{OperationState, OperationToken, Operations};
+pub(crate) use scpi_operations::{OperationState, OperationToken, Operations, QueryFence};
 mod backlight;
 mod bus_candidate;
 mod capture_memory;
@@ -1294,6 +1294,8 @@ mod acquisition_tests;
 mod average_native_tests;
 #[cfg(test)]
 mod menu_tests;
+#[cfg(test)]
+mod newest_counted_once_tests;
 #[cfg(test)]
 mod stop_tests;
 #[cfg(test)]

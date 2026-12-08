@@ -266,10 +266,12 @@ pub fn settings(m: &Model, program_afe: bool) -> Settings {
 /// The live compression for the model (compress.rs): the factor of `policy::compress::k_for` for the record of `s` where the
 /// model allows it (not in roll or scan), else none. The factor is for the time/div on screen: with the fine time base
 /// the record is that of the step above (`s.tdiv`), the screen shows less of it, and a factor for the step left fewer
-/// points per column than the pairs path of the drawing needs (`drawpipe::draw_frame`).
+/// points per column than the pairs path of the drawing needs (`drawpipe::draw_frame`). Only where it gains
+/// (`policy::compress::gains`): a raw read slower than the recording, or a raw record too long for the frame checks.
 pub(super) fn live_compress(m: &Model, s: &mut Settings) {
+    use crate::board::policy::compress;
     if slow_mode(m) != Slow::Off
-        || !crate::board::policy::compress::allowed(m)
+        || !compress::allowed(m)
         || s.la.is_some()
         || s.segments.is_some()
         || !matches!(s.mode, oos_hal::dho::acq::Mode::Normal)
@@ -277,7 +279,10 @@ pub(super) fn live_compress(m: &Model, s: &mut Settings) {
         return;
     }
     let p = record(s);
-    s.compress = crate::board::policy::compress::k_for(p.rate, m.time_per_div() as f64, p.memsel);
+    // the raw read's bytes per sample of each played channel (`seq::frame_bytes`: 2 x ratio a sample time)
+    if compress::gains(2 * u64::from(p.ratio) * p.rate, p.memsel) {
+        s.compress = compress::k_for(p.rate, m.time_per_div() as f64, p.memsel);
+    }
 }
 
 /// A reader of every frame in the UI that the model does not show (protocol watch, XY: `Shared::needs_raw`) switches
