@@ -250,7 +250,11 @@ write, above), not always as with the clean words; the tool's searches happened 
 also wrote the words with their enable bits at once, where the tool and the start's measurement write the fields first.
 From mho-dev-90 on the search writes them as the tool did, takes ADC 1's pattern half a period away as matching too,
 and once it ends switches the pattern off and on again and requires all 16 phases again with the words found; else it
-searches anew from them (three rounds at most). The log says whether the words were checked so.
+searches anew from them (three rounds at most). The log says whether the words were checked so. **Seen on the unit** (the same MHO934,
+mho-dev-90, two starts): the same words matched 16 of 16 phases before the pattern was switched off and on and 8 to 13
+after it, and the search ended with 15 of 16 or a failed check; the step stayed out of step (7 and 19 crossings). So
+the pattern's counters start anew at every switch, and inside the scope the pattern alone does not tell the words. It
+stays off.
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
