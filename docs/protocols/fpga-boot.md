@@ -79,10 +79,16 @@ Without `xdma.params` the driver polls for the completion of a transfer (`poll_m
 busy with it while the acquisition runs. The xdma driver's own default is `poll_mode=0`, so a setting that names only
 timeouts (`xdma.params = c2h_timeout=10`) already selects interrupts.
 
+MSI completion is opt-in until its unit check on a DHO924S (below) has passed (ADR 0010): `xdma.msi = on` in
+`/oos/system.conf` makes a cold start of `oos-fpgad` load xdma with `poll_mode=0 interrupt_mode=1`, as the stock system
+does (`interrupt_mode=1` names MSI, so the driver's automatic choice, MSI-X first, never comes into play). A set
+`xdma.params` names the completion itself and wins over the switch. The shell's loader by hand (`oos-fpga-up`) does not
+read the switch and polls without a setting.
+
 | Completion | Parameters | State |
 |---|---|---|
-| polling | `poll_mode=1` | the default; verified on the unit (DHO924S) |
-| MSI | `poll_mode=0` (`interrupt_mode` unset or `1`) | verified on a DHO804 in a contributor's fork (release v0.2.2): MSI enabled on the endpoint, the interrupt counts rise, polling thread gone, record rates equal to polling within 2 %, one A53 5 to 20 points less busy, a 20-minute soak without a C2H time-out. **Not yet verified on a DHO924S**, so not the default (ADR 0010) |
+| polling | `poll_mode=1` | the default; also a start by kexec and an endpoint without MSI (below). Verified on the unit (DHO924S) |
+| MSI | `poll_mode=0 interrupt_mode=1` (`xdma.msi = on`; `interrupt_mode` unset takes MSI too where the endpoint has no MSI-X) | opt-in. Verified on a DHO804 in a contributor's fork (release v0.2.2): MSI enabled on the endpoint, the interrupt counts rise, polling thread gone, record rates equal to polling within 2 %, one A53 5 to 20 points less busy, a 20-minute soak without a C2H time-out. **Not yet verified on a DHO924S**: the unit check below is pending, so polling stays the default |
 | legacy INTx | `poll_mode=0 interrupt_mode=2` | failed on a DHO804 in the same fork: about 230,000 interrupts/s on one core, C2H time-outs; the warm restart after it ended in a kernel panic, a power cycle recovered. Do not use it |
 | MSI after kexec | `poll_mode=0` in a kernel started by kexec | failed on a DHO804 in the same fork: every C2H read timed out, nothing acquired: the completion interrupts did not arrive. Suspected, not verified: the interrupt translation tables the GICv3 keeps from the previous kernel across kexec ([update.md](../update.md)) |
 
@@ -92,6 +98,37 @@ said in the log (`oos-fpgad`, `bringup::xdma_params_for_start`; `oos-fpga-up` th
 update does not bring the FPGA up at all ([update.md](../update.md), step 4); the guard holds for a bring-up by hand
 in such a start, and for any later kexec start that acquires. Host-tested (`fpgad` and
 `tools/tests/test_xdma_kexec_guard.py`); not yet verified on hardware in OOS.
+
+The driver falls back to legacy INTx without a word when the endpoint cannot have what its mode asks for
+(`enable_msi_msix` and `msi_msix_capable` in `kernel/modules/xdma/xdma/libxdma.c`): no capability in the
+configuration space, MSI switched off for the device (`no_msi`) or for a bus above it (`PCI_BUS_FLAGS_NO_MSI`), or
+refused by the architecture. So `oos-fpgad` reads, after the PCIe host found the endpoint and before it loads xdma, the
+endpoint's configuration space (`/sys/bus/pci/devices/0000:01:00.0/config`) and the `msi_bus` attribute of the endpoint
+and of each PCI bridge above it in sysfs (the kernel's `no_msi` of the endpoint, the `PCI_BUS_FLAGS_NO_MSI` of the bus
+behind a bridge: `0` = MSI off). It loads with `poll_mode=1` (the setting's timeouts kept, said in the log) when the
+parameters would end in INTx, when the space cannot be read, or when any `msi_bus` reads `0`, is absent or cannot be
+read. Only `interrupt_mode=2` named in `xdma.params` still selects INTx (`bringup::xdma_params_for_endpoint`,
+`msi_bus_values`, `msi_allowed`, host-tested). The kexec guard comes first; this check never turns polling into
+interrupts. When the kernel still refuses MSI at the driver's `pci_enable_msi`, the probe fails and the `/dev/xdma0_*`
+nodes do not appear: `oos-fpgad` then unloads xdma and loads it once more with `poll_mode=1` (said in the log;
+`bringup::pcie_up`). Not yet verified on hardware.
+
+PCI configuration space of the endpoint (`10ee:7022`), the fields the check and the unit check read (PCI Local Bus
+Specification; capability offsets differ between FPGA images, so the list is walked):
+
+| Offset | Field | Bits | Use |
+|---|---|---|---|
+| 0x06 | Status | bit 4 Capabilities List | 1: the list at 0x34 is valid |
+| 0x34 | Capabilities Pointer | bits 7:2 | offset of the first capability (0x40 or above) |
+| cap + 0 | Capability ID | 7:0 | 0x05 MSI, 0x11 MSI-X |
+| cap + 1 | Next Capability Pointer | 7:2 | 0 ends the list |
+| MSI cap + 2 | Message Control | bit 0 MSI Enable | set by the driver once MSI is in use (`lspci -vv`: `MSI: Enable+`) |
+
+Unit check of MSI, before it becomes the default (ADR 0010): with `xdma.msi = on` in `/oos/system.conf`, after a cold
+start (power off and on, not a warm restart) the oos-fpgad line in the log says
+`insmod xdma.ko poll_mode=0 interrupt_mode=1 c2h_timeout=1`, MSI Enable is set, the xdma lines of `/proc/interrupts`
+count up while the acquisition runs and stand still when it stops, no `cmpl_status_th` polling thread shows in `top -H`, the
+record rates match polling, and a warm restart (kexec) still loads with `poll_mode=1` and acquires.
 
 ## Matched PCIe cold boots
 

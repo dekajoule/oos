@@ -76,7 +76,8 @@ pub struct Refined {
 /// The trigger refinement of a dense record from the codes of its trigger source: the answer of
 /// `edges::near::edge_smooth_near` (every time accepted) on the `n` decoded samples, bit for bit, while only the near
 /// window around `pre` (`edges::near::near_window`) is decoded. All `n` samples are decoded and searched only where the
-/// near search cannot decide; a `span` within the near window (AC and LF-reject coupling) is always answered from it.
+/// near search cannot decide; a `span` within the near window and a bounded one (`EdgeSeek::near`: AC and LF-reject
+/// coupling, whatever the smoothing) are always answered from it.
 ///
 /// `decode(r, v)` puts the volts of samples `r` into `v` (cleared first): `lane_volts_into` is the reference, a
 /// board's own decode gives the same volts. `v` is the scratch the samples are decoded into.
@@ -87,7 +88,7 @@ pub fn refine_lane(
     seek: EdgeSeek,
     v: &mut Vec<f32>,
 ) -> Refined {
-    let (a, b) = near_window(pre, n, seek.l);
+    let (a, b) = near_window(pre, n, seek);
     decode(a..b, v);
     if let Some((edge, any)) = edge_near_window(v, a, n, pre, seek, |_| true) {
         return Refined { edge, any, wide: false };
