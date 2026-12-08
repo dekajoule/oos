@@ -777,9 +777,10 @@ impl Ui {
             self.fast.wait += 0.05 * (t1.elapsed().as_secs_f32() * 1000.0 - self.fast.wait);
             let t1 = std::time::Instant::now();
             let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
-            p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
-            // the statistics of batches fed before a clear of the statistics are left out (`drawpipe::stats_epoch`)
+            // the statistics of batches fed before a clear of the statistics are left out (`drawpipe::stats_epoch`); the
+            // epoch is set before the view, so a batch the new view admits never carries the old one
             p.set_statistics(self.statistics_epoch());
+            p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             let phz = zoom.is_some().then_some(&mut self.phz);
             let d = p.merge(&mut self.ph, phz, &mut take.renew, &mut self.fast.edges, &mut self.fast.off);
             // the Average's runs of before are folded by no step of this mode
