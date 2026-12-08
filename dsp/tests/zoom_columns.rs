@@ -4,7 +4,11 @@
 //! Dense column composition and sparse source geometry with fractional horizontal projections.
 //! Interpolated sparse drawing is not covered.
 
-use oos_dsp::columns::{column_spans, Codes, ColumnSource, Projection, Spans};
+use oos_dsp::columns::{column_spans, Codes, Projection, Spans};
+
+#[path = "support/column_spans.rs"]
+mod column_spans_reference;
+use column_spans_reference::scalar_spans;
 
 const HEIGHT: usize = 8;
 const MAP: Projection = Projection { ti: 0.0, x_per_sample: 0.0625, x0: 0.0, y_per_volt: 1.0, y0: 0.0 };
@@ -129,39 +133,19 @@ fn reached_empty_column_contributes_no_join_or_rows() {
 /// Walk sample positions forward, independently of the inverse column boundaries and code extrema.
 fn check_sample_reference(codes: Codes<'_>, map: Projection, width: usize, gain: f32) -> Spans {
     let context = (codes, map, width, gain);
-    let samples: Vec<_> = codes.words.chunks(codes.stride).filter_map(|group| group.get(codes.lane)).collect();
-    let x = |i: usize| (i as f64 - map.ti) * map.x_per_sample + map.x0;
     let volts = |code| (f32::from(code) - 16.0) * gain + 3.0;
-    let row = |i: usize| (volts(*samples[i]) * map.y_per_volt + map.y0).round() as i32;
-    let first = x(0).floor().max(0.0) as usize;
-    // The footprint extends one sample interval past the last sample, even in sparse views.
-    let end = (x(samples.len()).ceil() as usize).min(width);
+    let (first, rows, sources) = scalar_spans(codes, map, width, HEIGHT, volts);
     let mut actual = Spans::default();
     assert!(column_spans(codes, map, width, HEIGHT, volts, &mut actual), "{context:?}");
     assert_eq!(actual.first_column(), first, "{context:?}");
-    assert_eq!(actual.rows().len(), end - first, "{context:?}");
-    assert_eq!(actual.sources().len(), end - first, "{context:?}");
-
-    let mut cursor = 0;
-    while cursor < samples.len() && x(cursor) < first as f64 {
-        cursor += 1;
-    }
-    for (column, (source, &rows)) in (first..end).zip(actual.sources().zip(actual.rows())) {
-        let start = cursor;
-        while cursor < samples.len() && x(cursor) < (column + 1) as f64 {
-            cursor += 1;
-        }
-        let join = if start < cursor { start.checked_sub(1) } else { None };
-        assert_eq!(source, ColumnSource { samples: start..cursor, join }, "{context:?}, column {column}");
-        let (mut top, mut bottom) = (i32::MAX, i32::MIN);
-        for i in join.into_iter().chain(start..cursor) {
-            top = top.min(row(i));
-            bottom = bottom.max(row(i));
-        }
-        top = top.max(0);
-        bottom = bottom.min(HEIGHT as i32 - 1);
-        let expected = if top <= bottom { (top as i16, bottom as i16) } else { (i16::MAX, i16::MIN) };
-        assert_eq!(rows, expected, "{context:?}, column {column}");
+    assert_eq!(actual.rows().len(), rows.len(), "{context:?}");
+    assert_eq!(actual.sources().len(), sources.len(), "{context:?}");
+    for (offset, ((source, &row), (expected_source, &expected_row))) in
+        actual.sources().zip(actual.rows()).zip(sources.iter().zip(&rows)).enumerate()
+    {
+        let column = first + offset;
+        assert_eq!(&source, expected_source, "{context:?}, column {column}");
+        assert_eq!(row, expected_row, "{context:?}, column {column}");
     }
     actual
 }
