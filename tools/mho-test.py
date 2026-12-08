@@ -32,8 +32,8 @@ of restart in turns (`RESTARTS`): `full` (oos-mho-live: clock chip, FPGA image, 
 board) and `ui` (only oos-ui again: the data lines and the alignment), and tells whether the phases' shifts are those
 of the start before and of the last full start: which part of the start sets them. With --alignsweep it restarts
 `full`, `ui` and `warm` once each and after each writes the ADCs' alignment word 0x1020 through /oos/mho-poke with one
-field changed at a time (`ALIGN_FIELDS`, values 0 to 7, the best kept before the next field), and gives the spread of
-the sixteen phases' crossings and each phase's place for every word. For each
+field changed at a time (`ALIGN_FIELDS`, `ALIGN_VALUES`, the best by `align_score` kept before the next field), gives
+the phases' spread, score and places for every word, and takes --skew's records with the words found. For each
 step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
@@ -110,11 +110,15 @@ RESTART_CMD = {"full": "oos-mho-live", "warm": "oos-mho-live --no-bringup", "ui"
 # --alignsweep: the restarts, and the fields of 0x1020 tried, as (ADC, lowest bit); 0x1010 are the enable bits
 ALIGN_SWEEP = ["full", "ui", "warm"]
 ALIGN_FIELDS = [(0, 0), (0, 8), (1, 0), (1, 8)]
+# the values tried per field: 5 to 7 moved the phases as 4 did (skluehspies' MHO98, issue #491)
+ALIGN_VALUES = range(5)
 ALIGN_EN = 0x1010
 
 
-def ssh(host, cmd, timeout=60):
-    r = subprocess.run(["ssh"] + SSH + [f"root@{host}", cmd], capture_output=True, text=True, timeout=timeout)
+def ssh(host, cmd, timeout=60, stdin=None):
+    """Runs `cmd` on the scope as root, with `stdin` as its input (none: an empty one)."""
+    r = subprocess.run(["ssh"] + SSH + [f"root@{host}", cmd], input=stdin or "", capture_output=True, text=True,
+                       timeout=timeout)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -415,11 +419,22 @@ def align_poke(words):
     return "\n".join(lines)
 
 
+def align_score(at):
+    """How far a record's sixteen phases (`skew_of`) are from lying together, in samples: each field of 0x1020 moves
+    one class of phases modulo 4 (skluehspies' MHO98, issue #491), so the sum of each class's spread plus the spread of
+    the classes' medians. It does not depend on the phase a record starts on, and a field set right lowers it even
+    while other fields are still wrong."""
+    cls = [sorted(at[c::4]) for c in range(4)]
+    meds = [c[len(c) // 2] for c in cls]
+    return sum(c[-1] - c[0] for c in cls) + max(meds) - min(meds)
+
+
 def alignsweep(scope, host, raw, samples, label, mid, words, records=2):
-    """Rows of --alignsweep: from the alignment words `words` the start measured, each field of `ALIGN_FIELDS` set to
-    0 to 7 in turn (the others as they stand) through /oos/mho-poke, written by moving the trigger level by a few mV
-    around `mid`; per word the spread of the phases' crossings (largest minus smallest, in samples) of the first
-    record of the rising step and each phase's place. The value with the smallest spread stays for the next field."""
+    """Rows of --alignsweep, and the words found: from the alignment words `words` the start measured, each field of
+    `ALIGN_FIELDS` set to each of `ALIGN_VALUES` in turn (the others as they stand) through /oos/mho-poke, written by
+    moving the trigger level by a few mV around `mid`; per word the spread of the phases' crossings (largest minus
+    smallest, in samples), `align_score` and each phase's place in the first record of the rising step. The value
+    with the lowest score stays for the next field. The poke file keeps the words found."""
     rows, k = [], [0]
     scope.w(":TRIGger:EDGE:SLOPe POSitive")
 
@@ -451,14 +466,15 @@ def alignsweep(scope, host, raw, samples, label, mid, words, records=2):
             rows.append(f"{name:<24}no step")
             return None
         spread = max(max(a) - min(a) for a in ats)
-        rows.append(f"{name:<24}spread {spread:6.1f}   " + " ".join(f"{v:+6.1f}" for v in ats[0]))
-        return spread
+        score = max(align_score(a) for a in ats)
+        rows.append(f"{name:<24}spread {spread:6.1f}  score {score:6.1f}   " + " ".join(f"{v:+6.1f}" for v in ats[0]))
+        return score
 
     ws = list(words)
     measure(ws, "measured " + " ".join(f"{w:#06x}" for w in ws))
     for n, bit in ALIGN_FIELDS:
         best = None
-        for v in range(8):
+        for v in ALIGN_VALUES:
             t = list(ws)
             t[n] = (t[n] & ~(0xf << bit)) | v << bit | ALIGN_EN
             sp = measure(t, f"ADC {n} bits {bit + 3}:{bit} = {v}")
@@ -467,9 +483,8 @@ def alignsweep(scope, host, raw, samples, label, mid, words, records=2):
         if best:
             ws = best[1]
     measure(ws, "best " + " ".join(f"{w:#06x}" for w in ws))
-    poke(host, "")
     scope.w(":RUN")
-    return rows
+    return rows, ws
 
 
 def skewreg(scope, host, raw, samples, label, mid, records=4):
@@ -657,7 +672,8 @@ def pattern(scope, host, raw, samples, label, records=4, steps=None):
 def poke(host, text):
     """Writes the poke file (removes it for none); the next plan reads it."""
     if text:
-        ssh(host, f"printf '%s\\n' '{text}' > /oos/mho-poke")
+        # through stdin: a command line with line breaks does not get through every ssh client (Windows)
+        ssh(host, "cat > /oos/mho-poke", stdin=text + "\n")
     else:
         ssh(host, "rm -f /oos/mho-poke")
 
@@ -876,8 +892,14 @@ def main():
                 if measured is None:
                     lines.append(f"{n:<6}{name:<14}{words:<16}no alignment words measured at this start")
                 else:
-                    for r in alignsweep(scope, a.host, raw, samples, f"{n} {name}", mid, measured):
+                    rows, best = alignsweep(scope, a.host, raw, samples, f"{n} {name}", mid, measured)
+                    for r in rows:
                         lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
+                    # --skew's records with the words found (the poke file keeps them), then the measured words back
+                    for rising in (True, False):
+                        for r in skew(scope, raw, rising, samples, f"{n} {name} best {'rise' if rising else 'fall'}"):
+                            lines.append(f"{n:<6}{name:<14}{words:<16}best {'rise' if rising else 'fall':<6}{r}")
+                    poke(a.host, "")
             keys = []
             for rising in (() if skewreg_only or sweep_only else (True, False)):
                 for r in skew(scope, raw, rising, samples, f"{n} {name} {'rise' if rising else 'fall'}", keys=keys):
