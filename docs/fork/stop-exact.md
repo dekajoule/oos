@@ -71,6 +71,11 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   shown is read again (`a_stop_view_read_while_the_screen_moved_on_is_not_kept`). One of the current stamp for another
   view stays until the thread replaces it, so a view left and come back to before the thread's next pass is still
   shown (`a_view_left_and_come_back_to_before_the_next_pass_is_shown`; host only, not yet verified on the unit).
+  Until the record of the view shown comes, the screen draws the record it holds (`Ui::step_stopped_redraw`): the
+  stopped capture itself, at its own sample times on the new time base, never a record of another acquisition (Clear
+  empties it, `Ui::clear_display`; settings changed in STOP wait for RUN, so a view read under a new stamp is of the
+  same record). Drawing nothing there would flash the screen empty for a pass, and a view already read under the
+  stamp is not read again, so a view left and come back to would stay empty.
 
 ## Host tests
 
