@@ -166,8 +166,10 @@ pub fn screen_map(m: &Model, w: usize, h: usize, c: usize, x_per_sample: f64, ti
     }
 }
 
-/// Smallest read-out the workers draw from its words (`draw_frame_codes`): 64 kB. Below it the f32 copy stays in the
-/// caches and decoding first was as fast or faster on the host (12.5 k points, 1 channel: 1.08x the time from the words).
+/// Smallest read-out the workers draw lines from its words (`draw_frame_codes`): 64 kB. Below it the f32 copy stays in
+/// the caches and decoding first was as fast or faster on the host (12.5 k points, 1 channel: 1.08x the time from the
+/// words). Dots are drawn from the words at any size: a sample costs one row-table load instead of its decode and
+/// projection (`fastdraw::deposit_dots_codes`; `drawpipe::tests::dots::perf_guard_dots_codes_per_frame`).
 pub const CODES_MIN_BYTES: usize = 64 << 10;
 
 impl CodeLayout {
@@ -187,8 +189,9 @@ impl CodeLayout {
 
 /// `draw_frame` straight from the read-out `bytes` of a frame (`lay`, meta data in `f`, whose channel vectors stay
 /// empty): the same picture and statistics without the f32 copy of every channel. The trigger source is decoded only
-/// where the refinement searches (`refine::codes_refine`). None where this path does not apply (sparse, pairs, roll or
-/// scan, dots, a frame drawn as its record): then decode and call `draw_frame`.
+/// where the refinement searches (`refine::codes_refine`). Dots from the codes of each channel
+/// (`fastdraw::deposit_dots_codes`, step 7 of the draw pipeline plan). None where this path does not apply (sparse,
+/// pairs, roll or scan, a frame drawn as its record): then decode and call `draw_frame`.
 pub fn draw_frame_codes(
     ph: &mut Phosphor,
     m: &Model,
@@ -203,6 +206,14 @@ pub fn draw_frame_codes(
     let refine = refine::codes_refine(m, f, bytes, lay);
     // every channel in one walk over the read-out's groups (step 4 of the draw pipeline plan)
     let deposit = |maps: &mut [Vec<u16>; NCH], xm: [Option<crate::fastdraw::Map>; NCH]| {
+        if m.dots.yt() {
+            for ((map, xm), c) in maps.iter_mut().zip(&xm).zip(0..) {
+                if let Some(xm) = xm {
+                    crate::fastdraw::deposit_dots_codes(map, w, h, &lay.channel(bytes, c), xm, 24);
+                }
+            }
+            return;
+        }
         let lanes: [Option<crate::fastdraw::Lane>; NCH] =
             std::array::from_fn(|c| xm[c].map(|map| crate::fastdraw::Lane { codes: lay.channel(bytes, c), map }));
         crate::fastdraw::deposit_lanes(maps, w, h, &lanes, 24)
@@ -211,10 +222,10 @@ pub fn draw_frame_codes(
 }
 
 /// Columns a sample of `f` on a picture `w` wide, where `draw_frame_codes` draws it from its codes: dense, no envelope,
-/// roll, scan or Dots, not drawn as its record. None where that path does not apply.
+/// roll or scan, not drawn as its record. None where that path does not apply.
 fn codes_route(m: &Model, f: &Frame, w: usize) -> Option<f64> {
     let x_per_sample = f.dt / m.time_per_div() as f64 * w as f64 / HDIV as f64;
-    let off = x_per_sample > 0.5 || f.envelope || f.roll || f.scan || m.dots.yt() || crate::wave::drawn_as_record(f, m);
+    let off = x_per_sample > 0.5 || f.envelope || f.roll || f.scan || crate::wave::drawn_as_record(f, m);
     (!off).then_some(x_per_sample)
 }
 
@@ -1517,9 +1528,10 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
     a.note(b.record.as_ref());
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
-        // a large frame is drawn from its read-out words where the board has a view of them, and measured from them
-        // (not with the zoom, which draws the decoded frame a second time)
-        if v.zoom.is_none() && chunk.len() >= CODES_MIN_BYTES {
+        // a large frame, and every frame of a Dots view without per-frame measurements, is drawn from its read-out
+        // words where the board has a view of them, and measured from them (not with the zoom, which draws the decoded
+        // frame a second time)
+        if v.zoom.is_none() && (chunk.len() >= CODES_MIN_BYTES || (a.folds.is_empty() && v.m.dots.yt())) {
             let lay = b.codes.as_ref().and_then(|c| c(chunk, f));
             let st = Stats { edges: &mut a.edges, off: &mut a.off };
             if let Some((t, l)) =

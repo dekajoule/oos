@@ -139,18 +139,22 @@ impl Values {
         pieces(&mut |v: &[f32]| {
             let (lo, hi) = crate::fastdraw::min_max(v);
             ext = Some(ext.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+            // the lanes in locals for the piece: summed through the closure's captures, every add went through memory
+            // (the two captured arrays may alias for the compiler): the statistics took 1.7x as long on the host
+            let (mut s, mut q) = (sum, sumsq);
             let (chunks, rest) = v.as_chunks::<L>();
             for c in chunks {
                 for j in 0..L {
                     let y = c[j] as f64;
-                    sum[j] += y;
-                    sumsq[j] += y * y;
+                    s[j] += y;
+                    q[j] += y * y;
                 }
             }
             for (j, &x) in rest.iter().enumerate() {
-                sum[j] += x as f64;
-                sumsq[j] += x as f64 * x as f64;
+                s[j] += x as f64;
+                q[j] += x as f64 * x as f64;
             }
+            (sum, sumsq) = (s, q);
         });
         let (vmin, vmax) = ext?;
         let n = n as f64;
@@ -185,16 +189,19 @@ impl Values {
     fn std_two_pass_pieces(pieces: Pieces<'_>, n: f64, avg: f64) -> f64 {
         let mut d = [0.0f64; L];
         pieces(&mut |v: &[f32]| {
+            // the lanes in locals, as in `of_pieces`
+            let mut e2 = d;
             let (chunks, rest) = v.as_chunks::<L>();
             for c in chunks {
                 for j in 0..L {
                     let e = c[j] as f64 - avg;
-                    d[j] += e * e;
+                    e2[j] += e * e;
                 }
             }
             for (j, &x) in rest.iter().enumerate() {
-                d[j] += (x as f64 - avg) * (x as f64 - avg);
+                e2[j] += (x as f64 - avg) * (x as f64 - avg);
             }
+            d = e2;
         });
         (d.iter().sum::<f64>() / n).sqrt()
     }
@@ -334,7 +341,9 @@ mod tests {
     }
 
     // Timing guard (tools/perf-guard.sh): the per-frame statistics of a 125 k-point screen window with every cheap
-    // measurement on, against the old one-pass-plus-second-pass computation; the values must agree.
+    // measurement on, against the old one-pass-plus-second-pass computation; the values must agree. Host (M3): 0.25;
+    // the lane sums kept in the closure's captures gave 0.39 (the 1 us/div live view with the default measurements
+    // took 15 % fewer records on the unit), hence 0.33.
     #[test]
     #[ignore]
     fn perf_guard_framestats() {
@@ -360,7 +369,7 @@ mod tests {
         assert!((a.2 - b.std).abs() <= 1e-12 * a.2);
         let r = new.as_secs_f64() / old.as_secs_f64();
         println!("framestats 125 k pt, all cheap measurements: old {:?}, new {:?} (ratio {:.2})", old, new, r);
-        assert!(r <= 0.7, "the per-frame statistics must stay faster: ratio {:.2}", r);
+        assert!(r <= 0.33, "the per-frame statistics must stay faster: ratio {:.2}", r);
     }
     use std::sync::Arc;
 
