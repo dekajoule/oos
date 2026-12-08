@@ -152,6 +152,7 @@ impl Bands {
                 add_band(&mut a.ph.map[c], self.w, cols.clone(), &mut maps[c]);
             }
         }
+        a.clean = false;
         (a.frames, a.triggered, a.edges, a.off) = (counts.frames, counts.triggered, counts.edges, counts.off);
         a.oldest = Some(fed);
         a.note(record);
