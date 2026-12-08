@@ -6,7 +6,8 @@
 //! (`QueryFence`, scpi_operations.rs). A fold is keyed by its source, the record's samples by identity and the
 //! settings (and the sample interval, which equality compares too); the last `KEPT` results are kept and read only for
 //! the same key, so no value of other settings or of another record ever answers. A fold whose settings are no longer
-//! the model's stops at its next checkpoint, as does a page-only fold of a source the page no longer shows. The
+//! the model's stops at its next checkpoint, except for the exact raw capture retained in STOP. So does a
+//! page-only fold of a source the page no longer shows. The
 //! page's newest record waits with its samples and goes out when the thread is free, also when no record follows
 //! (STOP, end of Single). A fold a query waits for goes first: the page's fold of another record stops (unless a query
 //! waits for it too), and its record goes out again after the query's, so a query waits for one fold, not for the
@@ -40,8 +41,8 @@ enum Held {
     Ref(Weak<Vec<f32>>),
 }
 
-/// What a fold is of: the source, the hardware's settings stamp (0 for a ref slot, which no setting of the hardware
-/// changes), the samples (None: the screen record, which has no identity), their interval and the test's settings.
+/// What a fold is of: the source, the requested acquisition settings stamp (0 for a ref slot), not the captured
+/// frame's stamp, the samples (None: the screen record, which has no identity), their interval and the test's settings.
 /// Two keys are equal only with the same samples: a key without them equals none.
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct Key {
@@ -55,9 +56,23 @@ pub(in crate::ui) struct Key {
 
 impl Key {
     /// Its settings are the model's: a result of it can still answer.
-    fn current(&self, m: &Model) -> bool {
-        (matches!(self.src, WaveId::Ref(_)) || self.stamp == m.hw_stamp)
+    fn current(&self, m: &Model, retained: Option<&Record>) -> bool {
+        (matches!(self.src, WaveId::Ref(_)) || self.stamp == m.hw_stamp || self.retained(m, retained))
             && (self.bins, self.hint) == (m.bw_bins, m.bw_hint)
+    }
+
+    /// The stopped record still owns exactly these captured samples. A new acquisition request does not
+    /// change their identity or interval. The exception is only for a whole raw channel, not a screen copy.
+    fn retained(&self, m: &Model, rec: Option<&Record>) -> bool {
+        if m.run != RunState::Stop {
+            return false;
+        }
+        match (&self.held, self.src, rec.and_then(|r| r.raw.as_ref())) {
+            (Some(Held::Frame(f, 0, i1)), WaveId::Ch(c), Some(r)) => {
+                f.as_ptr() == Arc::as_ptr(&r.frame) && *i1 == r.frame.ch[c].len() && self.dt == r.frame.dt
+            }
+            _ => false,
+        }
     }
 
     /// Its samples, while a record or a ref slot still holds them: a job can be made of them (again).
@@ -81,19 +96,24 @@ impl Key {
     }
 
     /// The page's fold of the moment (its source and the model's settings).
-    fn page(&self, m: &Model) -> bool {
-        self.src == WaveId::Ch(m.bw_src.min(NCH - 1)) && self.current(m)
+    fn page(&self, m: &Model, retained: Option<&Record>) -> bool {
+        self.src == WaveId::Ch(m.bw_src.min(NCH - 1)) && self.current(m, retained)
     }
-}
 
-impl PartialEq for Key {
-    fn eq(&self, o: &Key) -> bool {
+    /// The immutable sample identity and fold parameters, independent of the request epoch.
+    fn same_capture(&self, o: &Key) -> bool {
         let held = match (&self.held, &o.held) {
             (Some(Held::Frame(a, i0, i1)), Some(Held::Frame(b, j0, j1))) => Weak::ptr_eq(a, b) && (i0, i1) == (j0, j1),
             (Some(Held::Ref(a)), Some(Held::Ref(b))) => Weak::ptr_eq(a, b),
             _ => false,
         };
-        held && (self.src, self.stamp, self.bins, self.hint, self.dt) == (o.src, o.stamp, o.bins, o.hint, o.dt)
+        held && (self.src, self.bins, self.hint, self.dt) == (o.src, o.bins, o.hint, o.dt)
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, o: &Key) -> bool {
+        self.stamp == o.stamp && self.same_capture(o)
     }
 }
 
@@ -287,7 +307,26 @@ impl Ui {
             (Some((i0, i1)), Some(r)) => (Some(Held::Frame(Arc::downgrade(&r.frame), i0, i1)), r.frame.dt),
             _ => (None, rec.dt),
         };
-        Key { src: WaveId::Ch(c), stamp: self.m.hw_stamp, held, dt, bins: self.m.bw_bins, hint: self.m.bw_hint }
+        let key =
+            Key { src: WaveId::Ch(c), stamp: self.m.hw_stamp, held, dt, bins: self.m.bw_bins, hint: self.m.bw_hint };
+        // Reuse the request epoch of a fold of these exact retained samples, rather than naming the same
+        // capture after a knob change as a different fold. The bounded lists hold keys, not sample copies.
+        if key.retained(&self.m, self.last[0].as_ref()) {
+            let bg = &self.azr.bw_bg;
+            for old in bg
+                .out
+                .iter()
+                .map(|(k, _)| k)
+                .chain(bg.newest.iter().map(|j| &j.key))
+                .chain(bg.asked.iter())
+                .chain(bg.done.iter().map(|f| &f.key))
+            {
+                if key.same_capture(old) {
+                    return old.clone();
+                }
+            }
+        }
+        key
     }
 
     /// The key of a fold of `id` as it is now: of the newest record's channel, or of a ref slot.
@@ -310,7 +349,7 @@ impl Ui {
         // a query that waited keeps the record it asked about first, while its settings are the model's: in RUN newer
         // captures do not move it on. Only when its samples are gone before they were folded does it take the newest
         if let Some(super::super::scpi_operations::Awaited::Bandwidth(key)) = self.query_asked() {
-            if key.src == id && key.current(&self.m) {
+            if key.src == id && key.current(&self.m, self.last[0].as_ref()) {
                 if let Some(f) = done(&key) {
                     return Ok(f.out.as_ref().map(|m| Cow::Borrowed(&m.response)));
                 }
@@ -373,11 +412,12 @@ impl Ui {
     pub(super) fn bw_settings_changed(&mut self) {
         self.azr.bw = None;
         let m = &self.m;
+        let retained = self.last[0].as_ref();
         let bg = &mut self.azr.bw_bg;
-        bg.cancel_if(|k| !k.current(m));
-        bg.release_page(|k| !k.page(m));
-        bg.asked.retain(|k| k.current(m));
-        bg.newest = bg.newest.take().filter(|j| j.key.page(m));
+        bg.cancel_if(|k| !k.current(m, retained));
+        bg.release_page(|k| !k.page(m, retained));
+        bg.asked.retain(|k| k.current(m, retained));
+        bg.newest = bg.newest.take().filter(|j| j.key.page(m, retained));
         (bg.shown, bg.yielded) = (false, false);
     }
 
@@ -411,8 +451,9 @@ impl Ui {
     /// page's is dropped.
     fn bw_send_page(&mut self) {
         let m = &self.m;
+        let retained = self.last[0].as_ref();
         let bg = &mut self.azr.bw_bg;
-        bg.newest = bg.newest.take().filter(|j| j.key.page(m));
+        bg.newest = bg.newest.take().filter(|j| j.key.page(m, retained));
         let Some(key) = bg.newest.as_ref().map(|j| j.key.clone()) else { return };
         if let Some(i) = bg.done.iter().position(|f| f.key == key) {
             bg.newest = None;
@@ -440,9 +481,10 @@ impl Ui {
     /// then the page's newest.
     pub(in crate::ui) fn bw_poll(&mut self) {
         let m = &self.m;
+        let retained = self.last[0].as_ref();
         let bg = &mut self.azr.bw_bg;
-        bg.cancel_if(|k| !k.current(m));
-        bg.asked.retain(|k| k.current(m));
+        bg.cancel_if(|k| !k.current(m, retained));
+        bg.asked.retain(|k| k.current(m, retained));
         if let Some(worker) = bg.worker.as_mut() {
             match worker.poll() {
                 Ok(done) => {
@@ -466,7 +508,7 @@ impl Ui {
     /// came meanwhile: so a polling client cannot keep the page from showing a result in RUN.
     fn bw_take(&mut self, done: Done, page: bool) {
         let Ok(out) = done.out else { return };
-        if !done.key.current(&self.m) {
+        if !done.key.current(&self.m, self.last[0].as_ref()) {
             return;
         }
         let bg = &mut self.azr.bw_bg;
@@ -475,7 +517,7 @@ impl Ui {
         if newest {
             bg.newest = None;
         }
-        let shown = (page || newest || bg.yielded) && done.key.page(&self.m);
+        let shown = (page || newest || bg.yielded) && done.key.page(&self.m, self.last[0].as_ref());
         let done_list = &mut bg.done;
         done_list.retain(|f| f.key != done.key);
         if done_list.len() >= KEPT {
@@ -656,6 +698,52 @@ mod tests {
 
     fn shown_rise(ui: &Ui) -> Option<f64> {
         ui.azr.bw.as_ref().map(|r| r.rise)
+    }
+
+    /// A horizontal change while stopped must not cancel the fold of the retained capture.
+    #[test]
+    fn stopped_bandwidth_fold_survives_horizontal_scale() {
+        for earlier in [false, true] {
+            let shared: crate::board::HwShared = Default::default();
+            let mut ui = Ui::new(Source::Hw { shared, seen: 0 });
+            ui.m.view = AView::Step;
+            ui.m.run = RunState::Run;
+            (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
+            ui.step(0.05);
+            let (jobs, results) = manual(&mut ui);
+            if earlier {
+                let a = square(8192, 37.3);
+                let rec = record(square(2000, 50.7), 1e-9, Some((a.clone(), 1e-9)));
+                ui.bw_update(&rec);
+                results.send(run(jobs.try_recv().unwrap())).unwrap();
+                ui.bw_poll();
+                assert_eq!(shown_rise(&ui), Some(rise_of(&a)));
+                ui.now += 1.0;
+            }
+            let b = square(2 * FACTS_SAMPLES, 61.1);
+            let rec = record(square(2000, 50.7), 1e-9, Some((b.clone(), 1e-9)));
+            let frame = rec.raw.as_ref().unwrap().frame.clone();
+            ui.last[0] = Some(rec.clone());
+            ui.bw_update(&rec);
+            let job = jobs.try_recv().expect("B in flight");
+            ui.m.run = RunState::Stop;
+            ui.step(0.05);
+            let stamp = ui.m.hw_stamp;
+            ui.adjust(Item::HScale, 1);
+            ui.step(0.05);
+            assert_ne!(ui.m.hw_stamp, stamp, "new requested settings");
+            assert!(Arc::ptr_eq(&ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame, &frame));
+            results.send(run(job)).unwrap();
+            ui.step(0.05);
+            assert_eq!(shown_rise(&ui), Some(rise_of(&b)), "B is still measurable");
+            let fact = ui.bw_fact(WaveId::Ch(0)).expect("the same retained fold");
+            assert_eq!(fact.map(|r| r.rise), Some(rise_of(&b)));
+            for _ in 0..20 {
+                ui.step(0.05);
+            }
+            assert!(jobs.try_recv().is_err());
+            assert_eq!(ui.bw_folds_sent(), if earlier { 2 } else { 1 });
+        }
     }
 
     /// Record A is out, B comes meanwhile, A finishes and no record follows (STOP, end of Single): B goes out once the
