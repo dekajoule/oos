@@ -778,9 +778,26 @@ those views. Proof: host tests `ui/src/drawpipe/grant_tests.rs::a_fresh_arm_in_t
 and `ui/src/board/dho/hw/grant_tests.rs::a_fresh_arm_without_arming_ahead_asks_in_the_place_of_one`. Not verified on
 hardware.
 
-Left for 3c: Single and stopped records through the same publication; a `tools/compare-base.sh` case with workers;
-the planned fill wait in place of the fixed 25 ms (`plan::fill_wait_ms`; its call in the board's batch pass,
-`hw.rs`, is outside this step's files so far).
+**3c PR 3: the planned fill and a live run with the real workers.** The board plans its fill against the screen's
+steps (ADR 0088 decision 1): the admission froze the step a batch is meant for and the deadline of its source, worked
+back from the board's own plan of the source (`plan::source`); the fill after the first record now ends when what is
+left until that deadline, less the first record at the fastest trigger, is over, if that is sooner than the rule's 25
+ms (`plan::planned_fill_ms`, `Reservation::source_left_ns`, `Record::left_ns`). So the read starts when the plan said
+the source would be complete, instead of up to 25 ms later behind a slow trigger. Never longer than the rule; the
+rule without a target (no admission, no published step clock, as in the live run). The read and a slower trigger are
+not planned yet, as in the source plan; the source then counts late, named. The live run has cases with the real
+pipe (`board::dho::hw::liverun::workers`): the loop feeds the pipe itself, which the test holds without a worker thread
+so that the loop draws every frame while it waits, on one thread and the same at every run; a step before each batch
+merges what the barrier published. Each case checks that every frame fed is merged once and that the picture equals
+each frame drawn alone (`draw_frame`, the reference adapter), and writes its steps and the sums of its picture to its
+file, so `tools/compare-base.sh` compares the pictures the real workers publish against the base's (dense lines at
+two channels, Dots, a sparse view). Changed: the fill of a batch with a target ends sooner where its step needs it.
+Proof: host tests `ui/src/board/dho/hw/grant_tests.rs` (`the_fill_ends_when_the_batch_s_source_is_due`: ten granted, a
+trigger every 5 ms, six read by the rule, three with the source due 10 ms after the first record, one when due at once;
+`the_planned_fill_is_never_longer_than_the_rule`) and
+`ui/src/board/dho/hw/liverun/workers.rs::the_real_workers_publish_the_loop_s_batches_whole`. Not verified on hardware.
+
+Left for 3c: Single and stopped records through the same publication.
 
 ## Open questions
 

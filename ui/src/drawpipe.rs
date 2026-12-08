@@ -986,6 +986,23 @@ impl Pipe {
         Some(b)
     }
 
+    /// A batch the board feeds (`Workers::feed`), with its reservation and the pool it declares; the batch, as
+    /// `feed_reserved` returns it.
+    fn feed_board(&self, b: crate::board::pipe::Feed) -> Option<Arc<Batch>> {
+        self.declare_pool(b.pool);
+        let reserved = b.reservation.into_any().and_then(|r| r.downcast::<ledger::Reservation>().ok()).map(|r| *r);
+        let batch = (b.fb, b.first, b.frames, b.stamp, b.seq0);
+        self.feed_reserved(b.raw, batch, b.newest, b.decode, b.codes, reserved)
+    }
+
+    /// Tests (the live run with these workers, `board::dho::hw::liverun::pipe`): `Workers::feed`, the batch held by the
+    /// caller as a worker holds it until it let it go (`release`): with no worker thread, the acquisition thread
+    /// draws it alone while it waits (`help`), in the order of one thread, so the pictures are the same at every run.
+    #[cfg(test)]
+    pub fn feed_held(&self, b: crate::board::pipe::Feed) -> Option<Held> {
+        self.feed_board(b).map(Held)
+    }
+
     /// From the acquisition thread while the ring fills (`seq::acquire_batch_idle`): draws one frame of the oldest open batch into the
     /// helper's maps. False when there is none (the helper's maps then go to the UI).
     pub fn help(&self, h: &mut Helper) -> bool {
@@ -1591,10 +1608,7 @@ impl crate::board::pipe::Workers for Pipe {
         Pipe::take_buffer(self)
     }
     fn feed(&self, b: crate::board::pipe::Feed) {
-        self.declare_pool(b.pool);
-        let reserved = b.reservation.into_any().and_then(|r| r.downcast::<ledger::Reservation>().ok()).map(|r| *r);
-        let batch = (b.fb, b.first, b.frames, b.stamp, b.seq0);
-        self.feed_reserved(b.raw, batch, b.newest, b.decode, b.codes, reserved);
+        self.feed_board(b);
     }
     fn help(&self, h: &mut crate::board::pipe::Helper) -> bool {
         own_helper(h).is_some_and(|h| Pipe::help(self, h))
@@ -1609,6 +1623,27 @@ impl crate::board::pipe::Workers for Pipe {
 /// The helper state in the acquisition thread's keeping, made the first time.
 fn own_helper(h: &mut crate::board::pipe::Helper) -> Option<&mut Helper> {
     h.0.get_or_insert_with(|| Box::new(Helper::default())).downcast_mut::<Helper>()
+}
+
+/// A batch a test holds as a worker would (`Pipe::feed_held`).
+#[cfg(test)]
+pub struct Held(Arc<Batch>);
+
+#[cfg(test)]
+impl Held {
+    /// Every frame of it claimed: the holder may let it go, and its last drawer completes it (the barrier).
+    pub fn claimed(&self) -> bool {
+        self.0.next.load(Ordering::Relaxed) >= self.0.frames
+    }
+}
+
+/// Tests (the live run, `Pipe::feed_held`): a pipe without worker threads counting into `counters`, on a step clock of
+/// its own that is never published, so no batch has a target and the board's fill follows its rule.
+#[cfg(test)]
+pub fn start_held(counters: &'static Counters) -> &'static Pipe {
+    let mut p = Pipe::start(0, false, counters);
+    p.steps = Box::leak(Box::new(crate::pacing::Steps::new()));
+    Box::leak(Box::new(p))
 }
 
 /// The pipe with `n` workers for the tests of the frame loop in batch mode (the first call decides).
