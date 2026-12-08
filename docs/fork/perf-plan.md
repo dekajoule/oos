@@ -23,8 +23,9 @@ at its fastest setting. The host software is the bottleneck, as `fpga.md` alread
 
 All threads of oos-ui inherit the A72 affinity (`pin_to_big_cores` in `main.rs` before the source starts): UI loop
 and hw thread share cpu4/cpu5. The GPU helper is moved to every core when it starts (`placement::to_all_cores`,
-since 2026-11-26, unless `perf.place = on`: on the A72 only it waited behind both). Web encoder and `MeasWorker` sit on the A53s. The xdma completion thread
-(`poll_mode=1`) is unpinned and busy-polls for the whole DMA time.
+since 2026-11-26: on the A72 only it waited behind both). Web encoder and `MeasWorker` sit on the A53s. The xdma
+completion thread (`poll_mode=1`) is unpinned and busy-polls for the whole DMA time. This was the placement before
+item 6; since item 6 is on by default it is what `perf.place = off` goes back to.
 
 ## Host measurements
 
@@ -87,8 +88,10 @@ register writes (posted writes, microseconds per configure; do it only as cleanu
    screenshots match `to_record` at 5, 20, 100, 200 ns/div.
 5. Code exists (B10). Unit checks: `/proc/interrupts` counts on IRQ 241 with `poll_mode=0`; ten minutes without
    time-outs; prearm with a settings change mid-wait; long read with data check at MPS 256.
-6. With `perf.place = on`: cpu4: UI loop + GPU helper. cpu5: hw thread (without it the helper goes to every core). Deposit workers, `MeasWorker`, web: A53. `oos-fpga-up` writes the
-   xdma IRQ to an A53 (`/proc/irq/241/smp_affinity`). No SCHED_FIFO until the hw thread is shown never to spin.
+6. On by default (ADR 0111): cpu4: UI loop + GPU helper. cpu5: hw thread (with `perf.place = off` the old
+   shared-big-core placement, and the helper goes to every core). Deposit workers, `MeasWorker`, web: A53.
+   `oos-fpga-up` writes the xdma IRQ to an A53 (`/proc/irq/241/smp_affinity`). No SCHED_FIFO until the hw thread is
+   shown never to spin.
 7. 0x1170 compression to 2-4 points per screen column when frames exceed the screen width. Needs envelope support in
    the fast path (today `f.envelope` falls back to `to_record`) and a raw newest frame for measurements. Open
    hardware question: can the last frame of a batch be played a second time uncompressed? If not, take a raw batch
@@ -232,15 +235,20 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   the comparator state proves it equals the wide search (module comment), else the wide search runs. Guards: equality
   over a synthetic corpus (42 k cases, half answered near), two adversarial fallback frames; ignored timing test, host
   ratio 0.04-0.05 (30 -> 1.4 us at 12.5 k points, 231 -> 8.5 us at 100 k).
-- 6 done, opt-in `perf.place = on` in system.conf (or OOS_PLACE=1 for oos-ui alone): `placement::place` puts the
-  frame loop and GPU helper on cpu4, the hw thread on cpu5; workers run on the A53s. Guard: plan from a fake sysfs
-  tree. xdma interrupts: `rootfs/board/dho/bin/oos-irq-place`, run by `oos-board bring-up` after the cold boot (one
-  fork line in `oos-board`), writes the little-core mask (0xf on the RK3399, from `cpu_capacity`) to
-  `/proc/irq/<n>/smp_affinity` of every `xdma` line in `/proc/interrupts`; a no-op without `perf.place = on`, never
-  fails the bring-up. Checked on the host with a fake /proc and /sys under busybox sh. With poll_mode=1 (the default)
-  there is no xdma interrupt: the completions run in xdma's own per-CPU kernel threads, which the script cannot move
-  (they are bound per CPU); the IRQ step matters with `xdma.params = poll_mode=0` (item 5). Unit check: `top -H -d 1`
-  per core, `/proc/interrupts`, UI frame time with and without the setting.
+- 6 done, on by default since it was verified on the unit (DHO924S, 2026-12-08; ADR 0111): `placement::place` puts
+  the frame loop and GPU helper on cpu4, the hw thread on cpu5; workers run on the A53s. Measured with the same build
+  with and without `perf.place = off`: each thread only on its core, step times and gap p95 lower with placement on
+  (1 ch 1 us/div: step p95 3.9 against 4.8 ms, gap p95 45 against 59 ms), records/s within ±7 %. `perf.place = off`
+  in system.conf (or OOS_PLACE=0 for oos-ui alone) is the way back to the old shared-big-core placement, not to
+  unrestricted affinity: `main.rs` and `start_gpu` still call `pin_to_big_cores`, so the frame loop and the hw
+  thread share cpu4/cpu5 and the GPU helper goes to every core (`to_all_cores`). Guard: plan from a fake sysfs tree.
+  xdma interrupts: `rootfs/board/dho/bin/oos-irq-place`, run by `oos-board bring-up` after the cold boot (one fork
+  line in `oos-board`), writes the little-core mask (0xf on the RK3399, from `cpu_capacity`) to
+  `/proc/irq/<n>/smp_affinity` of every `xdma` line in `/proc/interrupts`; a no-op with `perf.place = off`, never
+  fails the bring-up. Checked on the host with a fake /proc and /sys under busybox sh, and on the unit (2026-12-08:
+  irq 78 to 0xf, nothing with `perf.place = off`). With poll_mode=1 (the default) there is no xdma interrupt: the
+  completions run in xdma's own per-CPU kernel threads, which the script cannot move (they are bound per CPU); the IRQ
+  step matters with `xdma.params = poll_mode=0` (item 5).
 - Acquisition priority and clock floors (idea from fumingcaps' fork, release v0.2.1), default on, verified on the unit
   (DHO924S, 2026-11-25: 62 device tests pass, one thread at FIFO, 1416 MHz and 600 MHz in RUN, back at STOP, 39 °C;
   shown waveforms a second +2 to +7 % at 5 to 200 ns/div):

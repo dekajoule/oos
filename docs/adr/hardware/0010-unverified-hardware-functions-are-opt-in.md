@@ -28,7 +28,7 @@ The keys on 2026-11-15, as read by the code (`crate::sysconf::flag` and `setting
 | `acq.prearm = off` | no arming of the next batch before the current one is decoded | arming ahead on by default since it was verified on the unit 2026-11-27 (the whole device test with it on, no failed disarm; until then `acq.prearm = on`, off by default) |
 | `acq.compress = on` | min/max pairs from the FPGA instead of every sample, 1 us/div and slower | off by default |
 | `acq.interp = fast` | the fast interpolation of sparse frames | off by default |
-| `perf.place = off` | no fixed cores for the threads and the DMA interrupts (frame loop on cpu4, acquisition on cpu5, interrupts on the little cores) | on by default since 2026-12-07, unit checks (`top -H` per core, step and render times, flicker meter) still to run; `off` is the way back (until then `perf.place = on`, off by default) |
+| `perf.place = on` | the threads and the DMA interrupts on fixed cores | off by default |
 | `analysis.background = on` | the live spectrum measured on a background thread | off by default |
 | `perf.fifo = off` | the acquisition thread at normal priority instead of `SCHED_FIFO` 1 | on by default since it was verified on the unit 2026-11-25 (one thread at FIFO, the hw thread) |
 | `perf.clocks = off` | no A72 and GPU clock floors while the acquisition runs | on by default since it was verified on the unit 2026-11-25 (1416 MHz and 600 MHz in RUN, back at STOP, 39 °C) |
