@@ -578,6 +578,148 @@ fn a_whole_batch_waits_for_the_output_and_counts_late() {
     held.into_iter().for_each(Charge::release);
 }
 
+// Break it catches (review of #952: the output's capacity read before the flips are retired): on the timer clock
+// nothing read the panel's flip events between the GPU route's frame and the next step's merge, so the shown buffer,
+// the one whose flip had completed (its event unread) and the one the helper fills read as every buffer in use, and
+// the merge held whole batches every step for an output that had a free buffer. The normal order of the GPU route
+// (`Device::gpu_frame`): frame N's layers to the helper into a charged buffer; frame N+1 collects it, flips it and
+// charges the next one. The output's own read of the events is `drm::Display::retire`, before the step.
+#[test]
+fn a_flip_completed_before_the_step_frees_its_buffer_for_the_merge() {
+    use crate::scanout::{Filler, Scanout};
+    let (pipe, c, steps) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let mut panel = Scanout::new(3);
+    panel.attach(Arc::new(ledger::Presentation(ledger.clone())));
+    // the mode set shows the first picture; frame 1 to the helper; frame 2: frame 1 flipped, frame 2 to the helper
+    let first = panel.charge(Filler::Cpu).expect("a free buffer");
+    assert!(panel.show(first));
+    let b1 = panel.charge(Filler::Helper(u64::MAX)).expect("frame 1");
+    assert!(panel.queue(b1), "frame 1 flipped, its event to come");
+    let b2 = panel.charge(Filler::Helper(u64::MAX)).expect("frame 2");
+    let (rec, fed) = admit_and_feed(&pipe, c, 10);
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    drop(fed);
+    steps.set_now(101 * MS);
+    steps.publish(Snapshot { step: 11, next_ns: 134 * MS, period_ns: 33_333_333 });
+    // frame 1's flip completed at the vblank after it, long before this step; its event not read yet
+    assert!(ledger::output_full(&ledger), "the shown, the flipped and the filled buffer");
+    // the step's start reads it (`Display::retire`): frame 1 shown, the buffer shown before it free
+    panel.flipped();
+    assert!(!ledger::output_full(&ledger));
+    let got = merge_once(&pipe);
+    assert_eq!((got.frames, got.target, ledger.output_waits()), (10, Some(11), 0), "merged in its target step");
+    assert_eq!((rec.first_late(), ledger.lateness()), (None, (0, 0)));
+    // frame 3 as usual: frame 2 flipped, a free buffer for frame 3
+    assert!(panel.queue(b2));
+    assert!(panel.charge(Filler::Helper(u64::MAX)).is_some());
+    panel.close();
+}
+
+// Break it catches (review of #952: the set held for the output without a bound): while every scan-out buffer stays in
+// use (a helper frame whose collect failed keeps its buffer until the helper is reaped) the merge held whole batches
+// for ever, the set for the screen collecting each one's record without a bound and without the ledger knowing, the
+// used counts, the statistics and the accounting stopped with the picture.
+#[test]
+fn a_set_held_for_the_output_is_bounded_and_its_records_are_in_the_ledger() {
+    let (pipe, c, steps) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    ledger.widen(Owner::Presentation, 3);
+    let held: Vec<_> = (0..3).map(|_| ledger.charge(Owner::Presentation).expect("a free buffer")).collect();
+    let mut helper = Helper::default();
+    let mut step = 11;
+    let mut batch = |step: u64| {
+        let (_, fed) = admit_and_feed(&pipe, c, 5);
+        while pipe.help(&mut helper) {}
+        drop(fed);
+        // its buffer back with the board for the next read
+        assert!(pipe.take_buffer().is_some());
+        steps.publish(Snapshot { step, next_ns: (101 + 33 * (step - 10)) * MS, period_ns: 33_333_333 });
+    };
+    for k in 1..=OUTPUT_HOLD as u64 {
+        batch(step);
+        step += 1;
+        assert_eq!((merge_once(&pipe).frames, ledger.output_waits()), (0, k), "held, step {}", k);
+        assert_eq!(ledger.held_for_output(), k as usize, "the records waiting for the output, step {}", k);
+    }
+    // past the bound the merge goes on while the output still holds what it shows: every batch once, each accounted
+    batch(step);
+    let got = merge_once(&pipe);
+    assert_eq!((got.frames, ledger.output_waits()), (5 * (OUTPUT_HOLD as u64 + 1), OUTPUT_HOLD as u64));
+    assert_eq!((ledger.held_for_output(), ledger.lateness().0), (0, OUTPUT_HOLD as u64), "all but the last late");
+    // the output still full: no hold again until a buffer was free
+    batch(step + 1);
+    assert_eq!((merge_once(&pipe).frames, ledger.output_waits()), (5, OUTPUT_HOLD as u64));
+    held.into_iter().for_each(Charge::release);
+    batch(step + 2);
+    assert_eq!((merge_once(&pipe).frames, ledger.output_waits()), (5, OUTPUT_HOLD as u64), "a buffer free");
+}
+
+// Break it catches (review of #952: the publication's fold cost grew with the set it folds into): a set for the screen
+// that collected many batches copied its records and the statistics of their newest records into each publication's
+// own set, so each batch published while the screen held cost more than the one before.
+#[test]
+fn a_publication_moves_the_records_of_the_set_it_folds_into() {
+    let (pipe, c, _) = timed_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    ledger.widen(Owner::Presentation, 1);
+    let out = ledger.charge(Owner::Presentation).expect("a buffer");
+    let mut helper = Helper::default();
+    let mut recs = Vec::new();
+    for _ in 0..6 {
+        let (rec, fed) = admit_and_feed(&pipe, c, 5);
+        while pipe.help(&mut helper) {}
+        drop(fed);
+        assert!(pipe.take_buffer().is_some());
+        recs.push(rec);
+    }
+    // each record once in the set for the screen (one in the test's hand): moved, not copied, at every publication
+    assert!(
+        recs.iter().all(|r| Arc::strong_count(r) == 2),
+        "{:?}",
+        recs.iter().map(Arc::strong_count).collect::<Vec<_>>()
+    );
+    assert_eq!(Mail::lock(&pipe.mail).full.as_ref().map(|a| a.records.len()), Some(6));
+    out.release();
+    assert_eq!(merge_once(&pipe).frames, 30);
+}
+
+// Break it catches (review of #952, non-blocking: STOP may miss a set during publication): a whole batch whose maps a
+// drawer is folding into the set for the screen when STOP comes (the set out of the mailbox meanwhile) not committed
+// by the stopped step but left out by the next one, although it was whole at the STOP.
+#[test]
+fn stop_commits_a_set_that_is_being_published() {
+    let (pipe, c, _) = timed_pipe();
+    let (_, fed) = admit_and_feed(&pipe, c, 10);
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    drop(fed);
+    // a publication in progress: a drawer took the set for the screen out to fold a batch into it
+    let set = {
+        let mut mb = Mail::lock(&pipe.mail);
+        mb.publishing += 1;
+        mb.full.take().expect("the batch published")
+    };
+    let pipe = Arc::new(pipe);
+    let drawer = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || {
+            // the drawer puts the set back once the stopped step waits for it
+            while pipe.stop_waits.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            let mut mb = Mail::lock(&pipe.mail);
+            mb.full = Some(set);
+            mb.published();
+        })
+    };
+    let got = pipe.commit_stopped(&mut [0; 4], &mut (0.0, 0.0));
+    drawer.join().expect("the drawer");
+    assert_eq!(got.frames, 10, "committed by the stopped step");
+    assert!(Mail::lock(&pipe.mail).full.is_none());
+}
+
 // Break it catches: the first batch of a run (its first record number 0) or a settings stamp of 0 reported as 1, a
 // zero identity taken for one not delivered yet, or a later delivery overwriting the first.
 #[test]

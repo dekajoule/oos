@@ -740,6 +740,26 @@ shows a batch whole or holds its picture; STOP commits the whole batch and leave
 `two_read_off_the_trigger_point_give_their_reservation_back_unfed`) and `ui/src/board/dho/hw/recovery_tests.rs` (`a_batch_without_a_buffer_to_swap_leaves_the_workers_share_out`,
 `a_batch_with_nothing_for_the_workers_is_not_fed`). Not verified on hardware.
 
+Review of 3c PR 1 (ichnograph). The output's capacity the merge reads is the outputs' own: before each step the
+outputs retire the flips whose events came and the buffers of reaped helpers (`drm::Display::retire`, `Device::frame`).
+On the timer clock (a monitor on HDMI, or `pacing.clock = timer`) nothing read the panel's flip events between the GPU
+route's frame and the next step, so the shown buffer, the flipped one and the one the helper fills read as every
+buffer in use and the merge held every step. The hold for the output is bounded: `OUTPUT_HOLD` (8) steps in a row,
+then the merge goes on while the output holds what it shows, so the set for the screen holds the whole batches of nine
+steps at most; the records waiting in it are in the ledger while it is held (`Ledger::wait_for_output`, logged
+`merge held for the output: <steps>, <records> waiting, <late merges>` at the 1st, 2nd, 4th, ... held step, and a
+late merge's log line names the steps held for the output so far, so a unit's log tells output waits from late
+drawing). A publication moves the records and the newest records' statistics of the set it folds into instead of
+copying them (`Acc::add`), and a set finds a record in a binary search (`Acc::note`), so its cost does not grow with
+the set held. A STOP waits for a publication in progress (`PUBLISH_WAIT`, 50 ms at most), so a batch whole at the
+STOP is committed. Where the acquisition thread is the batch's last holder its publication runs on that thread: one
+pass over the blocks with counts of the maps of the channels on, before its next read (estimated a few ms at four
+channels, not measured). Proof: `ui/src/drawpipe/grant_tests.rs`
+(`a_flip_completed_before_the_step_frees_its_buffer_for_the_merge`, the GPU route's frame order;
+`a_set_held_for_the_output_is_bounded_and_its_records_are_in_the_ledger`;
+`a_publication_moves_the_records_of_the_set_it_folds_into`; `stop_commits_a_set_that_is_being_published`) and
+`ui/src/drm.rs::retire_before_the_step_reads_the_flips_that_completed` (Linux only). Not verified on hardware.
+
 Left for 3c, one pull request: the newest record drawn inside its batch in every view the workers take (the
 early-newest route, still for views other than channel 1 dense, removed); Single and stopped records through the same
 publication; a `tools/compare-base.sh` case with workers; the planned fill wait in place of the fixed 25 ms
