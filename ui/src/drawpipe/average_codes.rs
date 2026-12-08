@@ -114,18 +114,18 @@ fn edge(
     let filtered = crate::wave::trig_filtered(m);
     let mean = if filtered { super::refine::trig_mean_codes(m, src) } else { 0.0 };
     let seek = EdgeSeek::new(m.trig_level + mean, hyst, rising, either, screen / 2, col);
-    // `edge_near`'s near window: a filtered path and the raw window of a deep record search near the hardware point only
-    let near_only = filtered || crate::deepmeas::deep_raw_frame(f);
+    // `edge_near`'s near window (`wave::trig_near_only`): a filtered path, the raw window of a deep record and an edge
+    // trigger read at the full rate search near the hardware point only
+    let near_only = crate::wave::trig_near_only(m, f);
     let seek = if near_only { seek.near(crate::wave::near_col(window / f.dt)) } else { seek };
     // `edge_smooth_near` on the decoded source: its near search on the near window
     let (a, b) = near_window(f.pre, src.n, seek);
     NEAR.with(|v| {
         let v = &mut *v.borrow_mut();
         (lay.volts)(bytes, lay.stride, src.word, a, b, src.affine, v);
-        // decided with no edge: `edge_near` takes the hardware point where only the near window counts; elsewhere
-        // (a span within the near window, which a frame of `MIN_PER_POINT` samples a point does not have)
-        // `trigger_point` looks further, and the frame is left to the decode
-        let found = edge_near_window(v, a, src.n, f.pre, seek, fits)?.0;
-        found.or(near_only.then_some(f.pre as f64))
+        // decided with no edge: `edge_near` then takes the hardware point (`wave::trig_point_stands`) or rejects a
+        // frame of the other slope (`wave::other_slope`, which reads half a screen), and elsewhere `trigger_point` looks
+        // further: the frame is left to the decode
+        edge_near_window(v, a, src.n, f.pre, seek, fits)?.0
     })
 }

@@ -24,6 +24,33 @@ thread_local! {
     static NEAR: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The per-frame measurements of frame `i` of batch `b` (its fields `f`, its samples `s`: decoded or read-out words)
+/// folded into `a`'s statistics; the batch's newest record into statistics of its own (its copy is the screen's record,
+/// measured there too).
+pub(super) fn fold(
+    a: &mut super::Acc,
+    b: &super::Batch,
+    i: usize,
+    f: &crate::board::Frame,
+    s: &(impl crate::wave::Samples + ?Sized),
+    m: &Model,
+    counters: &super::Counters,
+) {
+    let folded = if b.newest.is_some_and(|n| n.0 == i) {
+        let mut one: crate::framestats::Folds = a.folds.iter().map(|x| (x.0, Default::default())).collect();
+        let counted = crate::framestats::fold_frame_in(f, s, m, &mut one);
+        if counted {
+            a.newest.push((b.seq0 + i as u64, one));
+        }
+        counted
+    } else {
+        crate::framestats::fold_frame_in(f, s, m, &mut a.folds)
+    };
+    if folded {
+        super::Counters::add(&counters.measured, 1);
+    }
+}
+
 /// A frame's channels in its read-out `bytes` (`lay`), as `wave::Samples`.
 pub(super) struct CodeSamples<'a> {
     pub bytes: &'a [u8],
@@ -59,18 +86,18 @@ impl crate::wave::Samples for CodeSamples<'_> {
 
     /// As `oos_dsp::codes::refine_lane` for the drawing: the near window decoded first, all samples only where the
     /// near search cannot decide (`edge_near_window` is `edge_smooth_near`'s first step, on the same samples).
-    fn edge_smooth_near(&self, c: usize, pre: usize, seek: EdgeSeek, fits: &dyn Fn(f64) -> bool) -> Option<f64> {
+    fn edge_smooth_near(&self, c: usize, pre: usize, seek: EdgeSeek, fits: &dyn Fn(f64) -> bool) -> crate::wave::Near {
         use oos_dsp::edges::near::{edge_near_window, near_window};
         let n = self.lay.channel(self.bytes, c).n;
         NEAR.with(|v| {
             let v = &mut *v.borrow_mut();
             let (a, b) = near_window(pre, n, seek);
             self.decode(c, a..b, v);
-            if let Some((edge, _)) = edge_near_window(v, a, n, pre, seek, fits) {
-                return edge;
+            if let Some(near) = edge_near_window(v, a, n, pre, seek, fits) {
+                return near;
             }
             self.decode(c, 0..n, v);
-            crate::fastdraw::edge_smooth(v, pre, seek, fits).0
+            crate::fastdraw::edge_smooth(v, pre, seek, fits)
         })
     }
 

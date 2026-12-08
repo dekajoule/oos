@@ -64,7 +64,7 @@ fn batch(frames: usize, memsel: u32, two: bool) -> (Vec<u8>, usize, Settings, hz
     (bytes, fb, s, p)
 }
 
-fn model(tdiv: f64, two: bool, dots: bool) -> Model {
+pub(super) fn model(tdiv: f64, two: bool, dots: bool) -> Model {
     let mut m = Model {
         tscale: tscales().iter().position(|&t| (t as f64 - tdiv).abs() < tdiv * 1e-3).unwrap(),
         ..Default::default()
@@ -78,7 +78,7 @@ fn model(tdiv: f64, two: bool, dots: bool) -> Model {
 
 /// Frames of channels `mask` (ratio from the mask), `n` points each: per channel a signal from `sig(frame, channel,
 /// point)` in volts at 1 V/div (7500 codes per volt).
-fn frames_of(
+pub(super) fn frames_of(
     mask: u32,
     n: u32,
     frames: usize,
