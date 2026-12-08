@@ -55,3 +55,139 @@ fn the_decode_gives_the_volts_of_the_reference() {
     }
     assert_eq!(cases, 2 * 13 * 32);
 }
+
+fn stock_record(mask: u32) -> (Settings, hz::Params) {
+    let ratio = hz::ratio(mask);
+    let mut s = Settings { mask, window: Some((4, -2)), compress: 1, header: false, ..Settings::default() };
+    for (i, ch) in s.ch.iter_mut().enumerate() {
+        ch.scale = 0.5 * (i + 1) as f64;
+        ch.offset = (i + 1) as f64 / 8.0;
+    }
+    let p = hz::Params {
+        ratio,
+        rate: 1_250_000_000 / u64::from(ratio),
+        memsel: 32,
+        dot_fs: 800_000 * u64::from(ratio),
+        seg: 0,
+        max_frames: 1,
+        pre: 12,
+        post: 20,
+    };
+    (s, p)
+}
+
+fn previous_frame() -> Frame {
+    Frame {
+        seq: 1,
+        dt: 1.0,
+        pre: 99,
+        ch: std::array::from_fn(|_| vec![99.0; 8]),
+        roll: true,
+        envelope: true,
+        scan: true,
+        partial: true,
+        acq: (1.0, 99),
+        stamp: 99,
+        basic: [crate::board::BasicStats { valid: true, values: [99.0; 6] }; NCH],
+        range: [Some((-99.0, 99.0)); NCH],
+        la: Some(crate::logic::LaRec { words: Arc::new(vec![99]), t0: 1.0, dt: 1.0 }),
+        fixed_ti: Some(99.0),
+        hw_avg: true,
+        reread: true,
+        origin: Some(99),
+        drawn: true,
+    }
+}
+
+fn assert_stock_metadata(f: &Frame, s: &Settings, p: &hz::Params, seq: u64) {
+    use oos_hal::dho::seq::volt;
+    // Keep this exhaustive so a new frame field must be accounted for here.
+    let Frame {
+        seq: got_seq,
+        dt,
+        pre,
+        ch: _,
+        roll,
+        envelope,
+        scan,
+        partial,
+        acq,
+        stamp,
+        basic,
+        range,
+        la,
+        fixed_ti,
+        hw_avg,
+        reread,
+        origin,
+        drawn,
+    } = f;
+    assert_eq!(*got_seq, seq);
+    assert_eq!(*dt, 1.0 / p.rate as f64);
+    assert_eq!(*pre, 2, "trigger position relative to the window start");
+    assert_eq!(*acq, (p.rate as f64, 32));
+    assert_eq!(*stamp, 0);
+    assert_eq!([*roll, *envelope, *scan, *partial, *hw_avg, *reread, *drawn], [false; 7]);
+    assert!(la.is_none());
+    assert_eq!(*fixed_ti, None);
+    assert_eq!(*origin, None);
+    for c in 0..NCH {
+        assert!(!basic[c].valid);
+        assert_eq!(basic[c].values, [0.0; 6]);
+        let ch = &s.ch[c];
+        let expected =
+            (s.mask & (1 << c) != 0).then(|| (volt(0, ch.scale, ch.offset), volt(u16::MAX, ch.scale, ch.offset)));
+        assert_eq!(range[c], expected, "CH{} range", c + 1);
+    }
+}
+
+#[test]
+fn codes_and_decoded_stock_frames_replace_all_previous_fields() {
+    for mask in [0b1000, 0b0101, 0b1111] {
+        let (s, p) = stock_record(mask);
+        // Four groups minus the final byte. With one lane this leaves a trailing half word.
+        let mut bytes = 32_768u16.to_le_bytes().repeat(4 * p.ratio as usize);
+        bytes.pop();
+        let mut decoded = previous_frame();
+        let mut codes = previous_frame();
+
+        decode_into(&bytes, &s, &p, 42, &mut decoded);
+        let layout = codes_into(&bytes, &s, &p, 42, &mut codes).expect("plain stock read-out");
+        assert_stock_metadata(&decoded, &s, &p, 42);
+        assert_stock_metadata(&codes, &s, &p, 42);
+        assert!(codes.ch.iter().all(Vec::is_empty));
+        assert_eq!(decoded.ch.iter().map(Vec::len).sum::<usize>(), bytes.len() / 2);
+        for c in 0..NCH {
+            if let Some(word) = layout.word[c] {
+                assert_ne!(mask & (1 << c), 0);
+                let lane = Lane { stride: layout.stride, word };
+                assert_eq!(decoded.ch[c], vec![-s.ch[c].offset as f32; lane.len(&bytes)]);
+            } else {
+                assert_eq!(mask & (1 << c), 0);
+                assert!(decoded.ch[c].is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn compressed_and_header_readouts_require_decode() {
+    let (s, p) = stock_record(1);
+    let payload = 32_768u16.to_le_bytes().repeat(4);
+    let mut with_header = vec![0; 16];
+    with_header.extend_from_slice(&payload);
+    for (s, bytes, factor) in [
+        (Settings { compress: 2, ..s.clone() }, payload.as_slice(), 2),
+        (Settings { header: true, ..s }, with_header.as_slice(), 1),
+    ] {
+        let mut f = previous_frame();
+        assert!(codes_into(bytes, &s, &p, 42, &mut f).is_none());
+        decode_into(bytes, &s, &p, 42, &mut f);
+        assert_eq!(f.seq, 42);
+        assert_eq!(f.pre, 2 / factor);
+        assert_eq!(f.dt, factor as f64 / p.rate as f64);
+        assert_eq!(f.envelope, factor > 1);
+        assert_eq!(f.ch[0], vec![-0.125; 4]);
+        assert!(f.ch[1..].iter().all(Vec::is_empty));
+    }
+}
