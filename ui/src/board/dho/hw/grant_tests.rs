@@ -41,7 +41,13 @@ struct Grants {
     /// the places reserved in `ledger` when each admission was asked: the work before it its target is worked back
     /// from (`Pipe::admit`)
     before: Mutex<Vec<u64>>,
+    /// each funded admission's source due this many ns after its admission (0: no target), on a frozen step clock
+    /// (`FROZEN`)
+    source_left: std::sync::atomic::AtomicU64,
 }
+
+/// A step clock that stands still at 1 ns: a record aimed on it has the same time left to its deadlines at every look.
+static FROZEN: crate::pacing::Steps = crate::pacing::Steps::new();
 
 impl pipe::Workers for Grants {
     fn accepting(&self) -> bool {
@@ -57,7 +63,14 @@ impl pipe::Workers for Grants {
             return Some((n, Default::default()));
         }
         let r = if ask.ahead { Some(self.ledger.pending(n)) } else { self.ledger.reserve(n) };
-        let r = r.map(|r| r.aim(Record::new((0, 0, 0), None, [0; 5], crate::pacing::steps())));
+        let left = self.source_left.load(Relaxed);
+        let r = r.map(|r| match left {
+            0 => r.aim(Record::new((0, 0, 0), None, [0; 5], crate::pacing::steps())),
+            _ => {
+                FROZEN.set_now(1);
+                r.aim(Record::new((0, 0, 0), Some(1), [1 + left, 1 + left, 0, 0, 0], &FROZEN))
+            }
+        });
         self.records.lock().unwrap().extend(r.as_ref().and_then(|r| r.record().cloned()));
         r.map(|r| (n, pipe::Reservation::new(Box::new(r))))
     }
@@ -697,4 +710,41 @@ fn a_short_batch_the_workers_take_is_funded_and_keeps_its_count() {
     assert!(records.len() == 3 && records.iter().all(|r| r.members() == Some((0..2, 2))), "funded, sealed");
     let ledger = &r.workers.ledger;
     assert_eq!((ledger.reserved(), ledger.charged(Owner::Samples)), (0, 0), "every admission back");
+}
+
+// Break it catches (ADR 0088 decision 1; draw-pipeline plan, step 3c, the planned fill): the fill wait of a batch
+// whose step needs its source soon kept the fixed 25 ms (`plan::FILL_MS`) after the first record, so a batch with a
+// trigger every 5 ms was read with six records, its source past its deadline; or a batch without a target waited less
+// than the rule. Ten granted, arming ahead off: the rule reads six, a source due 10 ms after the first record reads
+// three, one already due reads the first alone.
+#[test]
+fn the_fill_ends_when_the_batch_s_source_is_due() {
+    let read = |left_after_first: Option<u64>| {
+        let mut r = Run::with_period(10, 5_000_000_000_000);
+        plan::force_prearm(Some(false));
+        r.workers.fund.store(true, Relaxed);
+        r.workers.ledger.declare(Owner::Samples, 2);
+        // the first batch after the settings, left out by the board's own rule; the second is planned
+        r.l.pass();
+        let p = r.l.config.current.clone().expect("configured").1;
+        r.workers.source_left.store(left_after_first.map_or(0, |l| plan::record_ns(&p) + l), Relaxed);
+        r.l.pass();
+        r.l.batch.fresh.as_ref().map(|f| (f.0.frames, f.2)).expect("read")
+    };
+    assert_eq!(read(None), (10, 6), "the rule: 25 ms after the first record");
+    assert_eq!(read(Some(10_000_000)), (10, 3), "due 10 ms after the first record");
+    assert_eq!(read(Some(0)), (10, 1), "due with the first record");
+}
+
+#[test]
+fn the_planned_fill_is_never_longer_than_the_rule() {
+    let p = |tdiv_s: f64| oos_hal::dho::hz::prep(3, (tdiv_s * 1e15) as i128, 100_000, 0);
+    let fast = p(1e-6);
+    let rec = plan::record_ns(&fast);
+    assert_eq!(plan::planned_fill_ms(&fast, None), plan::FILL_MS, "no target: the rule");
+    assert_eq!(plan::planned_fill_ms(&fast, Some(rec + 1_000_000_000)), plan::FILL_MS, "far due: the rule");
+    assert_eq!(plan::planned_fill_ms(&fast, Some(rec + 7_500_000)), 7, "what is left after the first record");
+    assert_eq!(plan::planned_fill_ms(&fast, Some(rec / 2)), 0, "due before the first record is complete");
+    // a record as long as the fill has none, whatever is left
+    assert_eq!(plan::planned_fill_ms(&p(5e-3), Some(1_000_000_000)), 0);
 }

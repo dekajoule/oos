@@ -1786,3 +1786,5 @@ fn compressed_slow_batches_keep_every_record_at_the_trigger_point() {
         assert!(on.1 <= off.1, "{}: compression on left out {}, off {}", name, on.1, off.1);
     }
 }
+
+mod workers;
