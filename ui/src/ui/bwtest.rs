@@ -102,6 +102,17 @@ impl Ui {
         })
     }
 
+    /// The record whose frame a fold may still be of: the retained capture, else the one shown. Takes the fields apart,
+    /// so its callers can change the folds while they hold it.
+    fn bw_held<'a>(
+        m: &Model,
+        history: &records::History,
+        stop: &'a acquire::Stop,
+        shown: &'a Option<Record>,
+    ) -> Option<&'a Record> {
+        Self::bw_capture(m, history, stop).or(shown.as_ref())
+    }
+
     fn bw_record<'a>(&'a self, rec: &'a Record) -> &'a Record {
         Self::bw_capture(&self.m, &self.history, &self.stop).unwrap_or(rec)
     }
