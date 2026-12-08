@@ -1925,6 +1925,10 @@ mod near;
 #[cfg(test)]
 mod bands;
 
+// Dots from the codes on the workers (step 7); test-only for the board boundary check (it decodes as the board does).
+#[cfg(test)]
+mod dots;
+
 // The software Average folded from the read-out words (step 10); test-only for the board boundary check.
 #[cfg(test)]
 mod average_codes;

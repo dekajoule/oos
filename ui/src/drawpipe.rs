@@ -60,9 +60,9 @@ pub mod record;
 mod refine;
 mod stats_epoch;
 use ledger::{Charge, Home, Ledger, Owner};
-#[cfg(test)]
-use maps::BLOCK;
 use maps::{add_map, clear_map, move_map};
+#[cfg(test)]
+use maps::{any_count, BLOCK};
 pub use refine::refine_edge;
 #[cfg(test)]
 use refine::WIDE;
@@ -172,8 +172,10 @@ pub fn screen_map(m: &Model, w: usize, h: usize, c: usize, x_per_sample: f64, ti
     }
 }
 
-/// Smallest read-out the workers draw from its words (`draw_frame_codes`): 64 kB. Below it the f32 copy stays in the
-/// caches and decoding first was as fast or faster on the host (12.5 k points, 1 channel: 1.08x the time from the words).
+/// Smallest read-out the workers draw lines from its words (`draw_frame_codes`): 64 kB. Below it the f32 copy stays in
+/// the caches and decoding first was as fast or faster on the host (12.5 k points, 1 channel: 1.08x the time from the
+/// words). Dots are drawn from the words at any size: a sample costs one row-table load instead of its decode and
+/// projection (`fastdraw::deposit_dots_codes`; `drawpipe::tests::dots::perf_guard_dots_codes_per_frame`).
 pub const CODES_MIN_BYTES: usize = 64 << 10;
 
 impl CodeLayout {
@@ -193,8 +195,9 @@ impl CodeLayout {
 
 /// `draw_frame` straight from the read-out `bytes` of a frame (`lay`, meta data in `f`, whose channel vectors stay
 /// empty): the same picture and statistics without the f32 copy of every channel. The trigger source is decoded only
-/// where the refinement searches (`refine::codes_refine`). None where this path does not apply (sparse, pairs, roll or
-/// scan, dots, a frame drawn as its record): then decode and call `draw_frame`.
+/// where the refinement searches (`refine::codes_refine`). Dots from the codes of each channel
+/// (`fastdraw::deposit_dots_codes`, step 7 of the draw pipeline plan). None where this path does not apply (sparse,
+/// pairs, roll or scan, a frame drawn as its record): then decode and call `draw_frame`.
 pub fn draw_frame_codes(
     ph: &mut Phosphor,
     m: &Model,
@@ -204,9 +207,18 @@ pub fn draw_frame_codes(
     stats: Option<Stats>,
 ) -> Option<bool> {
     let (w, h) = (ph.w, ph.h);
-    // every channel in one walk over the read-out's groups (step 4 of the draw pipeline plan)
-    let deposit =
-        |lanes: &[Option<crate::fastdraw::Lane>; NCH]| crate::fastdraw::deposit_lanes(&mut ph.map, w, h, lanes, 24);
+    let deposit = |lanes: &[Option<crate::fastdraw::Lane>; NCH]| {
+        if m.dots.yt() {
+            for (map, lane) in ph.map.iter_mut().zip(lanes) {
+                if let Some(l) = lane {
+                    crate::fastdraw::deposit_dots_codes(map, w, h, &l.codes, &l.map, 24);
+                }
+            }
+            return;
+        }
+        // every channel in one walk over the read-out's groups (step 4 of the draw pipeline plan)
+        crate::fastdraw::deposit_lanes(&mut ph.map, w, h, lanes, 24)
+    };
     codes_frame((w, h), m, f, (bytes, lay), stats, deposit)
 }
 
@@ -232,10 +244,10 @@ fn codes_frame(
 }
 
 /// Columns a sample of `f` on a picture `w` wide, where `draw_frame_codes` draws it from its codes: dense, no envelope,
-/// roll, scan or Dots, not drawn as its record. None where that path does not apply.
+/// roll or scan, not drawn as its record. None where that path does not apply.
 fn codes_route(m: &Model, f: &Frame, w: usize) -> Option<f64> {
     let x_per_sample = f.dt / m.time_per_div() as f64 * w as f64 / HDIV as f64;
-    let off = x_per_sample > 0.5 || f.envelope || f.roll || f.scan || m.dots.yt() || crate::wave::drawn_as_record(f, m);
+    let off = x_per_sample > 0.5 || f.envelope || f.roll || f.scan || crate::wave::drawn_as_record(f, m);
     (!off).then_some(x_per_sample)
 }
 
@@ -1561,18 +1573,20 @@ fn draw_range(
     start: usize,
 ) -> usize {
     let (bytes, counters) = (lease.get().bytes(), b.counters);
-    // a large frame is drawn from its read-out words where the board has a view of them, and measured from them (not
-    // with the zoom, which draws the decoded frame a second time); into the batch's bands only without per-frame
-    // measurements, which fold into a drawer's own set
+    // a large frame, and every frame of a Dots view without per-frame measurements, is drawn from its read-out words
+    // where the board has a view of them, and measured from them (not with the zoom, which draws the decoded frame a
+    // second time); into the batch's bands only lines without per-frame measurements, the rest into a drawer's own set
     let codes = v.zoom.is_none();
     let banding = crate::framestats::folds_for(&v.m).is_empty();
     let (mut banded, mut drawn) = (bands::Counts::default(), 0);
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
-        let lay =
-            (codes && chunk.len() >= CODES_MIN_BYTES).then(|| b.codes.as_ref().and_then(|c| c(chunk, f))).flatten();
+        let lay = (codes && (chunk.len() >= CODES_MIN_BYTES || (banding && v.m.dots.yt())))
+            .then(|| b.codes.as_ref().and_then(|c| c(chunk, f)))
+            .flatten();
         if let Some(l) = &lay {
-            let set = codes_route(&v.m, f, v.w).filter(|_| banding).and_then(|_| b.bands(v));
+            // Dots keep the drawer's own set: they join the bands later (step 7 left it)
+            let set = (banding && !v.m.dots.yt()).then(|| codes_route(&v.m, f, v.w)).flatten().and_then(|_| b.bands(v));
             if let Some(set) = set {
                 let st = Some(Stats { edges: &mut banded.edges, off: &mut banded.off });
                 if let Some(t) = codes_frame((v.w, v.h), &v.m, f, (chunk, l), st, |lanes| set.draw(lanes, start)) {

@@ -817,6 +817,214 @@ pub mod whole {
         dots_walk(w, v.len(), m, |c, a, b| dots_column(map, (w, h), c, &v[a..b], m, wgt, &mut runs));
     }
 
+    /// The row of a sample of `deposit_dots` on a map `h` high, None off the map (NaN fails both comparisons).
+    #[inline]
+    fn sample_row(m: &Map, h: usize) -> impl Fn(f32) -> Option<usize> + '_ {
+        let hf = h as f32;
+        move |x: f32| {
+            let r = (x * m.y_per_volt + m.y0).round();
+            (r >= 0.0 && r < hf).then_some(r as usize)
+        }
+    }
+
+    /// `deposit_dots` straight from a frame's read-out words (`Codes`, step 7 of the draw pipeline plan): the row of each
+    /// code is looked up in a table of the rows of all 65,536 codes under the channel's scale and vertical mapping
+    /// (`row_table`), so a sample costs one load instead of its decode, a store and a load of the f32 copy and the
+    /// projection. The same picture as `deposit_dots` of the decoded channel, and as the portable reference
+    /// `oos_dsp::columns::deposit_dots` (ADR 0083). The columns, the runs and the single adds are those of
+    /// `deposit_dots`. A map higher than a row of the table holds takes the rows sample by sample.
+    pub fn deposit_dots_codes(map: &mut [u16], w: usize, h: usize, v: &Codes, m: &Map, wgt: u16) {
+        if h >= OFF as usize {
+            let row = sample_row(m, h);
+            dots_walk(w, v.n, m, |c, a, b| single_dots(map, w, c, (a..b).map(|i| row(v.at(i))), wgt));
+            return;
+        }
+        ROWS.with(|t| {
+            let mut t = t.borrow_mut();
+            let rows = row_table(&mut t, v, m, h);
+            let mut runs = false;
+            let lane = |a: usize, b: usize| v.words.map(|x| &x[a * v.stride + v.word..=(b - 1) * v.stride + v.word]);
+            match (v.words.is_some(), v.stride) {
+                (true, 1) => {
+                    dots_walk(w, v.n, m, |c, a, b| lane_dots::<1>(map, w, c, lane(a, b), rows, wgt, &mut runs))
+                }
+                (true, 2) => {
+                    dots_walk(w, v.n, m, |c, a, b| lane_dots::<2>(map, w, c, lane(a, b), rows, wgt, &mut runs))
+                }
+                (true, 3) => {
+                    dots_walk(w, v.n, m, |c, a, b| lane_dots::<3>(map, w, c, lane(a, b), rows, wgt, &mut runs))
+                }
+                (true, 4) => {
+                    dots_walk(w, v.n, m, |c, a, b| lane_dots::<4>(map, w, c, lane(a, b), rows, wgt, &mut runs))
+                }
+                _ => {
+                    let row = |k: u16| (rows[k as usize] != OFF).then_some(rows[k as usize] as usize);
+                    dots_walk(w, v.n, m, |c, a, b| single_dots(map, w, c, (a..b).map(|i| row(v.code(i))), wgt))
+                }
+            }
+        });
+    }
+
+    /// The dots of one column of `deposit_dots_codes`: the lane's words `s` of the column (from its first sample's word
+    /// to its last's, `S` words a group), their rows in `rows` (`row_table`), in runs or one add per sample as
+    /// `dots_column` adds them (`runs`: in this column, out the next).
+    #[inline]
+    fn lane_dots<const S: usize>(
+        map: &mut [u16],
+        w: usize,
+        c: usize,
+        s: Option<&[u16]>,
+        rows: &[u16; 1 << 16],
+        wgt: u16,
+        runs: &mut bool,
+    ) {
+        let Some(s) = s else { return };
+        // every group starts with the lane's word; the last sample stands alone
+        let (groups, last) = s.as_chunks::<S>();
+        let len = groups.len() + last.len().min(1);
+        let mut repeats = 0usize;
+        if *runs {
+            let (mut r0, mut n) = (OFF, 0u32);
+            let mut step = |r: u16| {
+                if r == r0 {
+                    n += 1;
+                    repeats += 1;
+                    return;
+                }
+                if r0 != OFF {
+                    let i = r0 as usize * w + c;
+                    map[i] = (map[i] as u32 + n * wgt as u32).min(u16::MAX as u32) as u16;
+                }
+                (r0, n) = (r, 1);
+            };
+            for g in groups {
+                step(rows[g[0] as usize]);
+            }
+            if let Some(&k) = last.first() {
+                step(rows[k as usize]);
+            }
+            if r0 != OFF {
+                let i = r0 as usize * w + c;
+                map[i] = (map[i] as u32 + n * wgt as u32).min(u16::MAX as u32) as u16;
+            }
+            *runs = 2 * repeats > len;
+        } else {
+            let mut add = |r: u16| {
+                if r != OFF {
+                    let i = r as usize * w + c;
+                    map[i] = map[i].saturating_add(wgt);
+                }
+            };
+            // the repeats of the first `PROBE` samples decide the next column (as in `dots_column`)
+            let (head, tail) = groups.split_at(groups.len().min(PROBE));
+            let mut prev = OFF;
+            for g in head {
+                let r = rows[g[0] as usize];
+                repeats += (r == prev) as usize;
+                prev = r;
+                add(r);
+            }
+            for g in tail {
+                add(rows[g[0] as usize]);
+            }
+            if let Some(&k) = last.first() {
+                add(rows[k as usize]);
+            }
+            *runs = 2 * repeats > head.len();
+        }
+    }
+
+    /// One add per sample of the rows `rows` of column `c` (None off the map): `deposit_dots_codes` where its words are
+    /// not aligned, the stride is not one of a read-out's or the map is higher than a row of the table holds.
+    fn single_dots(map: &mut [u16], w: usize, c: usize, rows: impl Iterator<Item = Option<usize>>, wgt: u16) {
+        for r in rows.flatten() {
+            let i = r * w + c;
+            map[i] = map[i].saturating_add(wgt);
+        }
+    }
+
+    /// A code off the map in a row table (`row_table`).
+    const OFF: u16 = u16::MAX;
+
+    /// Row tables a thread keeps (`row_table`): one per channel of a view, 128 KiB each.
+    const ROW_TABLES: usize = 4;
+
+    /// The rows of every code under one scale and vertical mapping (`key`: the board's `volt`, `Codes::affine`,
+    /// `Map::y_per_volt`, `Map::y0`, the map's height).
+    struct RowTable {
+        key: (usize, [u32; 4], usize),
+        rows: Box<[u16; 1 << 16]>,
+    }
+
+    thread_local! {
+        /// the row tables of `deposit_dots_codes`, the one used last first
+        static ROWS: std::cell::RefCell<Vec<RowTable>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The row of every code of channel `v` on a map `h` high under `m` (`OFF`: off the map), as `deposit_dots` puts
+    /// the decoded sample: `round(volt(code) * y_per_volt + y0)`. Kept per thread for the last `ROW_TABLES` channels
+    /// and views; a new one is built once. The board's mapping is monotone (`Codes`), and so is the row of a code:
+    /// where two codes take one row (or both fall off the map on one side), so do the codes between them, and the
+    /// table is filled by halving the code range (about 2 x 17 evaluations a row instead of 65,536). Without a finite
+    /// scale or mapping every code is evaluated.
+    fn row_table<'a>(tables: &'a mut Vec<RowTable>, v: &Codes, m: &Map, h: usize) -> &'a [u16; 1 << 16] {
+        let key = (v.volt as usize, [v.affine.0, v.affine.1, m.y_per_volt, m.y0].map(f32::to_bits), h);
+        if let Some(i) = tables.iter().position(|t| t.key == key) {
+            tables[..=i].rotate_right(1);
+        } else {
+            let mut rows = if tables.len() >= ROW_TABLES { tables.pop().map(|t| t.rows) } else { None }
+                .unwrap_or_else(|| vec![0; 1 << 16].into_boxed_slice().try_into().expect("65,536 rows"));
+            // the side of the map a row falls off: -1 above row 0, h below the last (and NaN)
+            let class = |k: u16| -> i32 {
+                let r = ((v.volt)(k, v.affine) * m.y_per_volt + m.y0).round();
+                if r >= 0.0 && r < h as f32 {
+                    r as i32
+                } else if r < 0.0 {
+                    -1
+                } else {
+                    h as i32
+                }
+            };
+            let finite = [v.affine.0, v.affine.1, m.y_per_volt, m.y0].iter().all(|x| x.is_finite());
+            if finite {
+                let (a, b) = (class(0), class(u16::MAX));
+                fill_rows(&mut rows[..], (0, u16::MAX), (a, b), &class, h);
+            } else {
+                for (k, r) in rows.iter_mut().enumerate() {
+                    *r = row_of(class(k as u16), h);
+                }
+            }
+            tables.insert(0, RowTable { key, rows });
+        }
+        &tables[0].rows
+    }
+
+    /// The table entry of a row class (`row_table`).
+    #[inline]
+    fn row_of(class: i32, h: usize) -> u16 {
+        if (0..h as i32).contains(&class) {
+            class as u16
+        } else {
+            OFF
+        }
+    }
+
+    /// The rows of codes `lo..=hi` (their classes `ca` and `cb`) into `rows`, halving the range until both ends take
+    /// one row.
+    fn fill_rows(rows: &mut [u16], (lo, hi): (u16, u16), (ca, cb): (i32, i32), class: &impl Fn(u16) -> i32, h: usize) {
+        if ca == cb {
+            rows[lo as usize..=hi as usize].fill(row_of(ca, h));
+        } else if hi - lo <= 1 {
+            rows[lo as usize] = row_of(ca, h);
+            rows[hi as usize] = row_of(cb, h);
+        } else {
+            let mid = lo + (hi - lo) / 2;
+            let cm = class(mid);
+            fill_rows(rows, (lo, mid), (ca, cm), class, h);
+            fill_rows(rows, (mid, hi), (cm, cb), class, h);
+        }
+    }
+
     /// The column walk of `deposit_dots` over `n` samples: `col(c, a, b)` for each column c with samples a..b.
     fn dots_walk(w: usize, n: usize, m: &Map, mut col: impl FnMut(usize, usize, usize)) {
         if n == 0 || m.x_per_sample <= 0.0 {
@@ -1274,6 +1482,135 @@ pub mod whole {
             }
         }
 
+        // Break it catches (step 7, Dots from the codes): Dots drawn from the read-out words otherwise than the portable
+        // reference (`oos_dsp::columns::deposit_dots`) and the decoded channel (`deposit_dots`) draw them: another word
+        // of the group, a short last group, a sample of the column before or after, a negative scale, a half-row edge,
+        // samples off the map (clipped codes 0 and 65535), saturation over a filled map, the runs of flat parts or the
+        // single adds of noise, a column longer than the converted chunk.
+        #[test]
+        fn dots_from_the_codes_equal_the_portable_reference_and_the_decoded_channel() {
+            fn volt(code: u16, (scale, offset): (f32, f32)) -> f32 {
+                (f32::from(code) - 32768.0) * scale - offset
+            }
+            let (w, h) = (97usize, 60usize);
+            let mut cases = 0;
+            for stride in 1..=4 {
+                for groups in [0usize, 1, 7, 9, 65, 1000, 12_345] {
+                    let mut x = 77u32;
+                    let words: Vec<u16> = (0..groups * stride)
+                        .map(|i| {
+                            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                            let (g, k) = (i / stride, i % stride);
+                            let noise = ((x >> 8) & 0x7ff) as i32 - 1024;
+                            match k {
+                                // a sine with noise, clipped to the rails now and then
+                                0 => (32768 + ((g as f32 / 60.0).sin() * 9000.0) as i32 + noise).clamp(0, 65535) as u16,
+                                // flat with a step: runs
+                                1 => 32768 + if (g / 500) % 2 == 0 { 3000 } else { 0 },
+                                // the rails
+                                2 => [0, u16::MAX, 32768][g % 3],
+                                // noise over the whole range
+                                _ => (x >> 12) as u16,
+                            }
+                        })
+                        .collect();
+                    let bytes: Vec<u8> = words.iter().flat_map(|code| code.to_le_bytes()).collect();
+                    for short in [false, true] {
+                        let len = if short { words.len().saturating_sub(1) } else { words.len() };
+                        for lane in 0..stride {
+                            let n = len.saturating_sub(lane).div_ceil(stride);
+                            for (affine, aligned) in [((1.0 / 8192.0, 0.125), true), ((-1.0 / 6000.0, -0.25), false)] {
+                                let codes = Codes {
+                                    bytes: &bytes[..2 * len],
+                                    words: aligned.then_some(&words[..len]),
+                                    stride,
+                                    word: lane,
+                                    n,
+                                    affine,
+                                    volt,
+                                };
+                                let decoded: Vec<f32> = (0..n).map(|i| codes.at(i)).collect();
+                                let reference = oos_dsp::columns::Codes { words: &words[..len], stride, lane };
+                                let scale = oos_dsp::codes::Scale { zero: 32768, per_code: affine.0, offset: affine.1 };
+                                for (ti, xps, x0) in [
+                                    (n as f64 / 2.0, 0.8 * w as f64 / n.max(1) as f64, 48.0),
+                                    (3.3, 0.37, 2.0),
+                                    (0.0, 0.05, -5.0),
+                                    (0.0, 0.5, 0.0),
+                                    // every sample in one column
+                                    (0.0, 1.0 / 50_000.0, 0.0),
+                                ] {
+                                    for (ypv, y0) in [(-8.0f32, 30.0f32), (6.0, 29.5), (-30.0, 0.0)] {
+                                        let map = Map { ti, x_per_sample: xps, x0, y_per_volt: ypv, y0 };
+                                        let p = oos_dsp::columns::Projection {
+                                            ti,
+                                            x_per_sample: xps,
+                                            x0,
+                                            y_per_volt: ypv,
+                                            y0,
+                                        };
+                                        for (wgt, pre) in [(24u16, 0u16), (60_000, 30_000), (1, 65_534)] {
+                                            let fill = |i: usize| if i.is_multiple_of(3) { pre } else { pre / 2 };
+                                            let mut want: Vec<u16> = (0..w * h).map(fill).collect();
+                                            let (mut got, mut dec) = (want.clone(), want.clone());
+                                            assert!(oos_dsp::columns::deposit_dots(
+                                                reference, p, scale, w, h, wgt, &mut want
+                                            ));
+                                            deposit_dots_codes(&mut got, w, h, &codes, &map, wgt);
+                                            deposit_dots(&mut dec, w, h, &decoded, &map, wgt);
+                                            let what = format!("stride {stride} groups {groups} short {short} lane {lane} {affine:?} {map:?} {wgt}");
+                                            assert!(got == want, "{what}: not the portable reference");
+                                            assert!(dec == want, "{what}: the decoded channel");
+                                            cases += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(cases > 4000, "{cases} cases");
+        }
+
+        // Break it catches (step 7): a row table (`row_table`) that puts any of the 65,536 codes on another row than
+        // `deposit_dots` puts its decoded volts, or on the map where they fall off it: rows halved past a change of row,
+        // a half-row edge, both scale signs, a flat mapping, rows beyond the rails, a mapping that overflows to infinity,
+        // a non-finite scale (every code evaluated), and a table of another channel or view taken for this one.
+        #[test]
+        fn a_row_table_puts_every_code_on_the_row_of_its_volts() {
+            fn volt(code: u16, (scale, offset): (f32, f32)) -> f32 {
+                (f32::from(code) - 32768.0) * scale - offset
+            }
+            let mut tables = Vec::new();
+            let mut cases = 0;
+            for _round in 0..2 {
+                for affine in [(1.0 / 8192.0, 0.125), (-1.0 / 6000.0, -0.25), (1e-5, 0.0), (f32::NAN, 0.0)] {
+                    for (ypv, y0, h) in [
+                        (-56.0f32, 224.0f32, 448usize),
+                        (6.0, 29.5, 60),
+                        (-0.5, 0.5, 2),
+                        (0.0, 10.5, 20),
+                        (0.0, -0.5, 20),
+                        (-3e38, 224.0, 448),
+                        (-1e6, 1.0, 1080),
+                    ] {
+                        let codes = Codes { bytes: &[], words: None, stride: 1, word: 0, n: 0, affine, volt };
+                        let m = Map { ti: 0.0, x_per_sample: 1.0, x0: 0.0, y_per_volt: ypv, y0 };
+                        let row = sample_row(&m, h);
+                        let rows = row_table(&mut tables, &codes, &m, h);
+                        for k in 0..=u16::MAX {
+                            let want = row(volt(k, affine)).map_or(OFF, |r| r as u16);
+                            assert_eq!(rows[k as usize], want, "code {k} {affine:?} {m:?} h {h}");
+                        }
+                        assert!(tables.len() <= ROW_TABLES);
+                        cases += 1;
+                    }
+                }
+            }
+            assert_eq!(cases, 56);
+        }
+
         // Timing guard (tools/perf-guard.sh): dots in runs against one add per sample, per signal at 100 k points.
         #[test]
         #[ignore]
@@ -1306,7 +1643,7 @@ pub mod whole {
     }
 }
 
-pub use whole::{deposit, deposit_dots, deposit_lanes, deposit_lanes_band, min_max, Codes, Lane};
+pub use whole::{deposit, deposit_dots, deposit_dots_codes, deposit_lanes, deposit_lanes_band, min_max, Codes, Lane};
 
 #[cfg(test)]
 mod validation;
