@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # docker.sh - sourced by the scripts that build or test in Docker: the base images, the arm64 check, and the images
 # OOS builds on top of them. The functions keep their variables to the oos_ prefix: they run in the caller's shell.
+# The caller sources tools/lib/portable.sh first.
 #
 #   $OOS_ALPINE, $OOS_UBUNTU     the base images, named here only, each with the digest of its index for all
 #                                platforms: the tag says which release, the digest which build of it Docker takes
@@ -11,6 +12,7 @@
 #                                images), built unless it is there, as NAME:<hash of the Dockerfile and PLATFORM>;
 #                                prints that tag. An edit of the Dockerfile is a new tag, so it is built again
 #   initramfs_image              oos_image of the arm64 image the initramfs is put together in
+command -v oos_hash >/dev/null 2>&1 || { echo "tools/lib/docker.sh: source tools/lib/portable.sh first" >&2; exit 1; }
 OOS_ALPINE=alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 OOS_UBUNTU=ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 
@@ -29,7 +31,8 @@ need_docker_arm64() {
 
 oos_image() {
 	oos_df=$(sed -e "s|@ALPINE@|$OOS_ALPINE|g" -e "s|@UBUNTU@|$OOS_UBUNTU|g")
-	oos_h=$(printf '%s\n%s\n' "${2:-}" "$oos_df" | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-12)
+	oos_h=$(printf '%s\n%s\n' "${2:-}" "$oos_df" | oos_hash sha256 | cut -c1-12)
+	[ -n "$oos_h" ] || { echo "oos_image: no hash of the Dockerfile of $1" >&2; return 1; }
 	oos_tag="$1:$oos_h"
 	if ! docker image inspect "$oos_tag" >/dev/null 2>&1; then
 		printf '%s\n' "$oos_df" | docker build ${2:+--platform "$2"} -t "$oos_tag" - >&2 || return 1

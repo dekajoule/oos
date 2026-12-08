@@ -6,7 +6,7 @@
 //! (`QueryFence`, scpi_operations.rs). A fold is keyed by its source, the record's samples by identity and the
 //! settings (and the sample interval, which equality compares too); the last `KEPT` results are kept and read only for
 //! the same key, so no value of other settings or of another record ever answers. A fold whose settings are no longer
-//! the model's stops at its next checkpoint, and so does the page's fold of a source the page no longer shows. The
+//! the model's stops at its next checkpoint, as does a page-only fold of a source the page no longer shows. The
 //! page's newest record waits with its samples and goes out when the thread is free, also when no record follows
 //! (STOP, end of Single). A fold a query waits for goes first: the page's fold of another record stops (unless a query
 //! waits for it too), and its record goes out again after the query's, so a query waits for one fold, not for the
@@ -171,6 +171,18 @@ impl Background {
         }
     }
 
+    fn page_only(&self) -> bool {
+        self.page && !self.queried
+    }
+
+    /// The page stops waiting. Only its unshared fold can be stopped by this change.
+    fn release_page(&mut self, stale: impl Fn(&Key) -> bool) {
+        if self.page_only() {
+            self.cancel_if(stale);
+        }
+        self.page = false;
+    }
+
     /// The fold of `key` is out and not told to stop.
     fn out_is(&self, key: &Key) -> bool {
         self.out.as_ref().is_some_and(|(k, stop)| k == key && !stop.load(Ordering::Relaxed))
@@ -182,7 +194,7 @@ impl Background {
     /// samples to fold again, at most a screen long) ends instead, and so does a fold a query waits for (one the page
     /// took over, or of the record a query asked while it was out): it never gives way to another query's.
     fn page_yields(&mut self) {
-        let Some((key, stop)) = self.out.clone().filter(|_| self.page && !self.queried) else { return };
+        let Some((key, stop)) = self.out.clone().filter(|_| self.page_only()) else { return };
         let Some(src) = key.samples() else { return };
         stop.store(true, Ordering::Relaxed);
         (self.page, self.yielded) = (false, true);
@@ -362,12 +374,11 @@ impl Ui {
         self.azr.bw = None;
         let m = &self.m;
         let bg = &mut self.azr.bw_bg;
-        // the page's fold of another source stops too; a query's fold of the same settings goes on
-        let page = bg.page;
-        bg.cancel_if(|k| !k.current(m) || (page && !k.page(m)));
+        bg.cancel_if(|k| !k.current(m));
+        bg.release_page(|k| !k.page(m));
         bg.asked.retain(|k| k.current(m));
         bg.newest = bg.newest.take().filter(|j| j.key.page(m));
-        (bg.page, bg.shown, bg.yielded) = (false, false, false);
+        (bg.shown, bg.yielded) = (false, false);
     }
 
     /// Per record (analyzer_update): the page's fold of the whole record of the source becomes the newest it wants, and
@@ -380,8 +391,7 @@ impl Ui {
             self.azr.bw_t = self.now;
             self.azr.bw = None;
             let bg = &mut self.azr.bw_bg;
-            let page = bg.page;
-            bg.cancel_if(|_| page);
+            bg.release_page(|_| true);
             (bg.newest, bg.shown) = (None, false);
             self.azr.bw_info = format!("CH{}: record too short ({} points)", c + 1, n);
             return;
@@ -736,6 +746,56 @@ mod tests {
         ui.now += 0.5;
         ui.bw_poll();
         assert!(jobs.try_recv().is_ok());
+    }
+
+    #[test]
+    fn switching_the_page_source_keeps_the_fold_a_query_waits_for() {
+        for through_settings in [true, false] {
+            let (mut scpi, mut ui, canvas) = crate::ui::testkit::scpi_session();
+            (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
+            let (jobs, results) = manual(&mut ui);
+            let want = ui.bw_load_square(1 << 17, 37.3);
+            let rec = ui.last[0].take().unwrap();
+            ui.bw_update(&rec);
+            let job = jobs.try_recv().expect("the page's CH1 fold");
+            ui.last[0] = Some(rec);
+            let mut query = crate::scpi::Program::new(":BANDwidth:ITEM? RISE,CHANnel1");
+            assert!(scpi.poll_program(&mut ui, &canvas, &mut query).is_none());
+            assert!(query.parked());
+
+            let short = record(Vec::new(), 1e-9, None);
+            if through_settings {
+                ui.adjust(Item::BwSrc, 1);
+            } else {
+                ui.m.bw_src = 1;
+                ui.bw_update(&short);
+            }
+            assert_eq!(ui.m.bw_src, 1);
+            assert!(!job.stop.load(Ordering::Relaxed), "through settings: {through_settings}");
+            assert!(ui.bw_pending(&job.key));
+            assert!(!ui.azr.bw_bg.busy(), "CH2 has no fold to show");
+
+            results.send(run(job)).unwrap();
+            ui.bw_poll();
+            let answer = scpi.poll_program(&mut ui, &canvas, &mut query).expect("the original CH1 fold answers");
+            let rise: f64 = std::str::from_utf8(&answer).unwrap().trim().parse().unwrap();
+            assert!((rise / want - 1.0).abs() < 1e-5, "{rise} vs {want}");
+            assert!(ui.azr.bw.is_none());
+            assert_eq!(ui.bw_folds_sent(), 1);
+        }
+    }
+
+    #[test]
+    fn switching_the_page_source_cancels_a_page_only_fold() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.m.bw_src = 0;
+        let (jobs, _results) = manual(&mut ui);
+        let rec = record(square(2000, 50.7), 1e-9, Some((square(8192, 37.3), 1e-9)));
+        ui.bw_update(&rec);
+        let job = jobs.try_recv().expect("the page's CH1 fold");
+        ui.adjust(Item::BwSrc, 1);
+        assert!(job.stop.load(Ordering::Relaxed));
+        assert!(!ui.bw_pending(&job.key));
     }
 
     /// Break it catches: a query that waits for the page's fold of another record and then for its own (on the unit

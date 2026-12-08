@@ -399,7 +399,10 @@ fn c2h() -> Result<std::fs::File, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::bringup::{kexec_start, xdma_params, xdma_params_for_start, xdma_params_or_default};
+    use super::bringup::{
+        caps, completion, kexec_start, msi_allowed, msi_bus_values, polls, xdma_params, xdma_params_for_endpoint,
+        xdma_params_for_start, xdma_params_or_default, xdma_setting, Caps, Completion,
+    };
     use super::tool::{pll_dry, slot_lines, status_lines};
     use super::*;
 
@@ -455,8 +458,8 @@ mod tests {
         assert!(pll_dry(&args(&["--freq", "5e9", "--dry"])).is_err());
     }
 
-    // Break it catches: a default that changes without a hardware check, a lost C2H timeout (a stalled read then holds
-    // the acquisition 10 s), or a value that puts more than the known parameters on the insmod shell line.
+    // Break it catches: a default that changes without a hardware check (ADR 0010), a lost C2H timeout (a stalled read then holds the acquisition 10 s), or a value that puts more than the known
+    // parameters on the insmod shell line.
     #[test]
     fn xdma_parameters_from_the_system_settings() {
         assert_eq!(xdma_params(None).unwrap(), "poll_mode=1 c2h_timeout=1");
@@ -508,6 +511,164 @@ mod tests {
         ] {
             assert_eq!(xdma_params_for_start(setting, false), ordinary, "{:?}", setting);
             assert_eq!(xdma_params_for_start(setting, true), kexec, "{:?}", setting);
+        }
+    }
+
+    /// A type 0 configuration space of 256 bytes whose capability list holds `ids` from 0x40 on, 0x10 apart.
+    fn config_space(ids: &[u8]) -> Vec<u8> {
+        let mut c = vec![0u8; 256];
+        if let Some(&first) = ids.first() {
+            c[0x06] = 0x10;
+            c[0x34] = 0x40;
+            for (i, &id) in ids.iter().enumerate() {
+                let at = 0x40 + 0x10 * i;
+                c[at] = id;
+                c[at + 1] = if i + 1 < ids.len() { (at + 0x10) as u8 } else { 0 };
+            }
+            assert_eq!(c[0x40], first);
+        }
+        c
+    }
+
+    // Break it catches: a capability walk that misses MSI behind another entry, that takes a space without a list (status
+    // bit 4 clear) or a short read for one with MSI, or that does not end on a list pointing at itself.
+    #[test]
+    fn interrupt_capabilities_from_the_configuration_space() {
+        let both = Caps { msi: true, msix: true };
+        let msi = Caps { msi: true, msix: false };
+        assert_eq!(caps(&config_space(&[0x01, 0x05, 0x10])), msi);
+        assert_eq!(caps(&config_space(&[0x11, 0x01, 0x05])), both);
+        assert_eq!(caps(&config_space(&[0x01, 0x10])), Caps::default());
+        assert_eq!(caps(&config_space(&[])), Caps::default());
+        let mut no_list = config_space(&[0x05]);
+        no_list[0x06] = 0;
+        assert_eq!(caps(&no_list), Caps::default());
+        assert_eq!(caps(&config_space(&[0x05])[..0x3f]), Caps::default());
+        // the first 64 bytes only (what an unprivileged read gives): the list lies past them
+        assert_eq!(caps(&config_space(&[0x05])[..0x40]), Caps::default());
+        let mut looped = config_space(&[0x01, 0x05]);
+        looped[0x51] = 0x40;
+        assert_eq!(caps(&looped), msi);
+    }
+
+    // Break it catches: a completion model that differs from the driver's `enable_msi_msix` (auto takes MSI-X first;
+    // a mode whose capability is missing falls to legacy INTx), or poll_mode=1 that is not polling whatever the mode.
+    #[test]
+    fn the_completion_the_driver_chooses() {
+        let none = Caps::default();
+        let msi = Caps { msi: true, msix: false };
+        let msix = Caps { msi: false, msix: true };
+        let both = Caps { msi: true, msix: true };
+        for (p, c, want) in [
+            ("poll_mode=1", none, Completion::Poll),
+            ("poll_mode=1 interrupt_mode=2", both, Completion::Poll),
+            ("poll_mode=0 interrupt_mode=1", msi, Completion::Msi),
+            ("poll_mode=0 interrupt_mode=1", both, Completion::Msi),
+            ("poll_mode=0 interrupt_mode=1", msix, Completion::Intx),
+            ("poll_mode=0 interrupt_mode=1", none, Completion::Intx),
+            ("c2h_timeout=1", both, Completion::MsiX),
+            ("c2h_timeout=1", msi, Completion::Msi),
+            ("poll_mode=0", none, Completion::Intx),
+            ("interrupt_mode=3", msi, Completion::Intx),
+            ("interrupt_mode=3", msix, Completion::MsiX),
+            ("interrupt_mode=2", both, Completion::Intx),
+        ] {
+            assert_eq!(completion(p, c), want, "{} {:?}", p, c);
+        }
+    }
+
+    // Break it catches: MSI on without the switch (ADR 0010: verified on a DHO804 only), a switch that overrides a set
+    // `xdma.params`, or one that takes another word than `on`.
+    #[test]
+    fn msi_only_with_the_switch() {
+        assert_eq!(xdma_setting(None, None), None);
+        assert_eq!(xdma_setting(Some(" \n"), Some("off\n")), None);
+        assert_eq!(xdma_setting(None, Some("yes")), None);
+        assert_eq!(xdma_setting(None, Some("on\n")), Some("poll_mode=0 interrupt_mode=1"));
+        assert_eq!(xdma_setting(Some(""), Some("on")), Some("poll_mode=0 interrupt_mode=1"));
+        assert_eq!(xdma_setting(Some("poll_mode=1\n"), Some("on")), Some("poll_mode=1"));
+        assert_eq!(xdma_setting(Some("c2h_timeout=4"), None), Some("c2h_timeout=4"));
+        assert!(polls("poll_mode=1 c2h_timeout=1"));
+        assert!(!polls("poll_mode=0 interrupt_mode=1 c2h_timeout=1"));
+        assert!(!polls("c2h_timeout=1"));
+    }
+
+    /// A sysfs tree under a new temporary directory: `pci0000:00/<bridge>/<endpoint>`, each with its `msi_bus` value
+    /// (None: no file), and the link `bus/pci/devices/<endpoint>` to the endpoint as the kernel makes it.
+    fn sysfs(name: &str, bridge: Option<&str>, endpoint: Option<&str>) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("oos-fpgad-msi-bus-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&root);
+        let br = root.join("devices/platform/pcie/pci0000:00/0000:00:00.0");
+        let ep = br.join("0000:01:00.0");
+        std::fs::create_dir_all(&ep).unwrap();
+        for (d, v) in [(&br, bridge), (&ep, endpoint)] {
+            if let Some(v) = v {
+                std::fs::write(d.join("msi_bus"), v).unwrap();
+            }
+        }
+        let devices = root.join("bus/pci/devices");
+        std::fs::create_dir_all(&devices).unwrap();
+        let link = devices.join("0000:01:00.0");
+        std::os::unix::fs::symlink(&ep, &link).unwrap();
+        (root, link)
+    }
+
+    // Break it catches: MSI taken as allowed when the kernel switched it off for the endpoint (`no_msi`) or for a bus
+    // above it (`PCI_BUS_FLAGS_NO_MSI` on the bridge), when an `msi_bus` is absent or the device is not there, or a walk
+    // that misses the bridge or runs past the host's `pci0000:00`.
+    #[test]
+    fn msi_bus_of_the_endpoint_and_its_bridges() {
+        for (name, bridge, endpoint, want) in [
+            ("both", Some("1\n"), Some("1\n"), true),
+            ("endpoint-off", Some("1\n"), Some("0\n"), false),
+            ("bridge-off", Some("0\n"), Some("1\n"), false),
+            ("endpoint-absent", Some("1\n"), None, false),
+            ("bridge-absent", None, Some("1\n"), false),
+        ] {
+            let (root, ep) = sysfs(name, bridge, endpoint);
+            let values = msi_bus_values(&ep);
+            assert_eq!(values.len(), 2, "{} {:?}", name, values);
+            assert_eq!(msi_allowed(&values), want, "{} {:?}", name, values);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        assert_eq!(msi_bus_values(std::path::Path::new("/nonexistent/0000:01:00.0")), vec![None]);
+        assert!(!msi_allowed(&[None]));
+        assert!(!msi_allowed(&[]));
+    }
+
+    // Break it catches: a cold start that loads interrupt completion on an endpoint that could only give legacy INTx
+    // (one core flooded, C2H time-outs, a panicking warm restart) or whose MSI the kernel switched off (`msi_bus` 0 or
+    // unreadable), an unreadable configuration space taken as one with MSI, a guard that undoes the kexec start's
+    // polling or drops the setting's timeouts, or one that overrides a named `interrupt_mode=2`. The order is the one of
+    // `pcie_up`: the settings, the start's parameters, then the endpoint.
+    #[test]
+    fn a_cold_start_polls_unless_msi_is_switched_on_and_available() {
+        let with_msi = config_space(&[0x01, 0x05, 0x10]);
+        let without = config_space(&[0x01, 0x10]);
+        let on = Some("on");
+        for (setting, switch, kexec, config, msi_bus, want) in [
+            // the default: polling, whatever the endpoint offers
+            (None, None, false, Some(&with_msi), true, "poll_mode=1 c2h_timeout=1"),
+            (None, None, false, Some(&without), false, "poll_mode=1 c2h_timeout=1"),
+            // switched on: MSI where the capability is there and msi_bus allows it
+            (None, on, false, Some(&with_msi), true, "poll_mode=0 interrupt_mode=1 c2h_timeout=1"),
+            (None, on, false, Some(&with_msi), false, "poll_mode=1 c2h_timeout=1"),
+            (None, on, false, Some(&without), true, "poll_mode=1 c2h_timeout=1"),
+            (None, on, false, None, true, "poll_mode=1 c2h_timeout=1"),
+            // a start by kexec polls with and without the switch
+            (None, on, true, Some(&with_msi), true, "poll_mode=1 c2h_timeout=1"),
+            (None, None, true, Some(&with_msi), true, "poll_mode=1 c2h_timeout=1"),
+            // xdma.params names the completion itself
+            (Some("poll_mode=0 h2c_timeout=3"), None, false, Some(&without), true, "poll_mode=1 h2c_timeout=3 c2h_timeout=1"),
+            (Some("poll_mode=0 h2c_timeout=3"), None, false, Some(&with_msi), true, "poll_mode=0 h2c_timeout=3 c2h_timeout=1"),
+            (Some("poll_mode=0 h2c_timeout=3"), None, false, Some(&with_msi), false, "poll_mode=1 h2c_timeout=3 c2h_timeout=1"),
+            (Some("poll_mode=1 c2h_timeout=4"), on, false, None, false, "poll_mode=1 c2h_timeout=4"),
+            (Some("poll_mode=0 interrupt_mode=2"), None, false, Some(&with_msi), true, "poll_mode=0 interrupt_mode=2 c2h_timeout=1"),
+            (Some("poll_mode=0 interrupt_mode=2"), None, true, Some(&with_msi), true, "poll_mode=1 c2h_timeout=1"),
+        ] {
+            let start = xdma_params_for_start(xdma_setting(setting, switch), kexec);
+            let p = xdma_params_for_endpoint(start, config.map(|c| c.as_slice()), msi_bus);
+            assert_eq!(p, want, "{:?} {:?} kexec {} msi_bus {}", setting, switch, kexec, msi_bus);
         }
     }
 
