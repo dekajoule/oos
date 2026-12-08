@@ -1917,5 +1917,7 @@ mod newest;
 // The frame-loop tests of the whole-batch barrier (step 3c).
 mod barrier;
 
-// The workers' trigger and the record path's on one frame (step 4: one refinement provenance).
+// The workers' trigger and the record path's on one frame (step 4: one refinement provenance). Test-only for
+// `board::boundary`: it reads frames through the board's decode, as the tests of this file do.
+#[cfg(test)]
 mod near;
