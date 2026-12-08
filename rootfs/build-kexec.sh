@@ -9,6 +9,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out="$here/out"
 # the checksum in rootfs/deps.lock is the one of kernel.org's pub/linux/utils/kernel/kexec/sha256sums.asc
+. "$here/../tools/lib/portable.sh"
 . "$here/deps.sh"
 . "$here/../tools/lib/docker.sh"
 ver=$(dep_ver kexec-tools)

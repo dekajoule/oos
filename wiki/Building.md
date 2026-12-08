@@ -18,6 +18,8 @@ names for Windows; the image builds there once Docker has buildx and the arm64 e
 `tonistiigi/binfmt` ([#717](https://github.com/dekajoule/oos/issues/717)).
 
 Everything that needs a Linux tool chain runs in Docker. You need on the computer itself: Docker, [Rust from rustup](https://rustup.rs), Python 3, git and curl.
+No particular hash tool: the scripts take `sha256sum`, `shasum`, `sha256`, `cksum -a` or `openssl`, whichever the
+system has, so the host tools need neither `sha256sum` nor `shasum` on FreeBSD, OpenBSD or NetBSD.
 
 ## On Linux, also on x86-64
 

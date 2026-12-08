@@ -17,8 +17,9 @@
 //! last bits (the running sum starts at another sample, the window offset is added in another order), far below 1e-6
 //! sample.
 //!
-//! A search whose span lies within the near window (the AC and LF-reject trigger coupling, `drawpipe::refine_edge` of
-//! oos-ui) is answered from the window alone, in the arithmetic of the wide search.
+//! A search whose span lies within the near window, or one kept to a near window by `EdgeSeek::near` (the AC and
+//! LF-reject trigger coupling, `drawpipe::refine_edge` of oos-ui), is answered from the window alone, in the arithmetic
+//! of the wide search.
 
 use crate::edges::{trigger_edges, Edge};
 
@@ -32,22 +33,35 @@ pub struct EdgeSeek {
     pub either: bool,
     pub span: usize,
     pub l: usize,
+    /// the span is a near window (`EdgeSeek::near`): the search is answered from +-(`span` + `l`) samples around the
+    /// point alone (`near_window`), never from all of them, whatever `near_span(l)` is
+    pub bounded: bool,
 }
 
 impl EdgeSeek {
     /// The fields in the order `edge_smooth` took them as arguments.
     pub const fn new(level: f32, hyst: f32, rising: bool, either: bool, span: usize, l: usize) -> Self {
-        EdgeSeek { level, hyst, rising, either, span, l }
+        EdgeSeek { level, hyst, rising, either, span, l, bounded: false }
     }
 
     /// The same search kept to the near window of a screen column of `col` samples: the span is at most
     /// `near_span(col)`, the smoothing `l` stays. The edge found then lies at most the span plus half a smoothing from
     /// the point (the smoothed samples reach that far, `smoothed`). `col` is the caller's screen column, not its
     /// smoothing, so that consumers smoothing differently search one window (oos-ui: the AC and LF-reject trigger
-    /// coupling and the raw window of a deep record, `wave::near_col`). A span within `near_span(l)` is answered from
-    /// the near window alone (`edge_near_window`).
+    /// coupling and the raw window of a deep record, `wave::near_col`). The search is answered from the samples of
+    /// that span alone (`near_window`, `edge_near_window`), also where `col` is wider than `l` (a map wider than the
+    /// screen's columns smooths to fewer samples than `near_span(col)` counts).
     pub fn near(self, col: usize) -> Self {
-        EdgeSeek { span: self.span.min(near_span(col)), ..self }
+        EdgeSeek { span: self.span.min(near_span(col)), bounded: true, ..self }
+    }
+
+    /// Half width of the near search in samples: the span of a bounded search, else `near_span(l)`.
+    pub fn reach(&self) -> usize {
+        if self.bounded {
+            self.span
+        } else {
+            near_span(self.l)
+        }
     }
 }
 
@@ -71,7 +85,7 @@ pub(crate) fn edge_smooth_in(
     seek: EdgeSeek,
     fits: impl Fn(f64) -> bool,
 ) -> (Option<f64>, Option<Edge>) {
-    let EdgeSeek { level, hyst, rising, either, span, l } = seek;
+    let EdgeSeek { level, hyst, rising, either, span, l, .. } = seek;
     let l = l.max(1);
     let Some((a, s)) = smoothed(v, base, len, pre, span, l, level) else {
         return (None, None);
@@ -152,17 +166,17 @@ pub fn near_span(l: usize) -> usize {
     NEAR_COLS * l.max(1) + NEAR_PAD
 }
 
-/// Samples `edge_near_window` needs of a frame of `len` samples: `near_window(pre, len, l)` = start..end.
-pub fn near_window(pre: usize, len: usize, l: usize) -> (usize, usize) {
-    let l = l.max(1);
-    let near = near_span(l);
+/// Samples `edge_near_window` needs of a frame of `len` samples for `seek`: `near_window(pre, len, seek)` = start..end.
+pub fn near_window(pre: usize, len: usize, seek: EdgeSeek) -> (usize, usize) {
+    let l = seek.l.max(1);
+    let near = seek.reach();
     (pre.saturating_sub(near + l), (pre + near + l).min(len))
 }
 
 /// The near search of `edge_smooth_near` alone, on a window of the samples: `v` holds samples `base..` of a frame of
 /// `len` samples and covers `near_window`. Some where `edge_smooth_near` answers from the near search (the same
 /// answer, the same arithmetic), None where it runs the wide search (then call it on all samples). A `span` within the
-/// near window is always answered: by `edge_smooth_in` on the window.
+/// near window (`EdgeSeek::reach`, a bounded search always) is always answered: by `edge_smooth_in` on the window.
 pub fn edge_near_window(
     v: &[f32],
     base: usize,
@@ -171,9 +185,9 @@ pub fn edge_near_window(
     seek: EdgeSeek,
     fits: impl Fn(f64) -> bool,
 ) -> Option<(Option<f64>, Option<Edge>)> {
-    let EdgeSeek { level, hyst, rising, either, span, l } = seek;
+    let EdgeSeek { level, hyst, rising, either, span, l, .. } = seek;
     let l = l.max(1);
-    let near = near_span(l);
+    let near = seek.reach();
     if near >= span {
         return Some(edge_smooth_in(v, base, len, pre, seek, fits));
     }
@@ -401,10 +415,10 @@ mod tests {
         for (name, v) in corpus() {
             for pre in (300..v.len() - 300).step_by(1733) {
                 for l in [1, 4, 16, 62] {
-                    let (a, b) = near_window(pre, v.len(), l);
                     for (span, level) in [(near_span(l), 0.0f32), (near_span(l) / 3, 0.3), (near_span(l), -0.97)] {
                         for (rising, either) in [(true, false), (false, false), (true, true)] {
                             let seek = EdgeSeek::new(level, 0.06, rising, either, span, l);
+                            let (a, b) = near_window(pre, v.len(), seek);
                             let wide = edge_smooth(&v, pre, seek, |_| true);
                             let near = edge_near_window(&v[a..b], a, v.len(), pre, seek, |_| true);
                             assert!(

@@ -7,6 +7,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out="$here/out"
+. "$here/../tools/lib/portable.sh"
 . "$here/deps.sh"
 . "$here/../tools/lib/docker.sh"
 ver=$(dep_ver e2fsprogs)

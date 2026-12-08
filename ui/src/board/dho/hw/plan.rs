@@ -230,10 +230,12 @@ pub(super) fn fill_wait_ms(p: &hz::Params) -> u64 {
 /// The fill wait planned for a batch of the record `p` (ADR 0088 decision 1; draw-pipeline plan, step 3c): the board's
 /// rule (`fill_wait_ms`), ended earlier where the screen step the batch is meant for needs its source sooner. `left_ns`
 /// is the time left until the batch's source is due (`Reservation::source_left_ns`: the workers froze it at the
-/// admission from the board's own plan of the source, `source`); the fill then lasts what is left of it after the
-/// first record, at the fastest trigger, so the read starts when the plan said the source would be complete. As in
-/// that plan the read itself and a slower trigger are not planned yet. Never longer than the rule; the rule where the
-/// batch has no target (no reservation, no published step clock).
+/// admission from the board's own plan of the source, `source`); the fill then lasts what is left of it less one
+/// record at the fastest trigger. As in that plan the read itself and a slower trigger are not planned yet. Never
+/// longer than the rule; the rule where the batch has no target (no reservation, no published step clock).
+/// `left_ns` is taken when the acquisition is called, before the wait for the first record, and the fill starts
+/// after it: a late first record moves the read past the deadline by that delay, and a first record already
+/// complete (armed ahead) loses up to one record period of fill. Starting the deadline at the first record: #998.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn planned_fill_ms(p: &hz::Params, left_ns: Option<u64>) -> u64 {
     let rule = fill_wait_ms(p);

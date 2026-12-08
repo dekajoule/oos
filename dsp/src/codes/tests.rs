@@ -110,10 +110,13 @@ fn volts_are_the_affine_map_of_the_code() {
 
 // Break it catches: a refinement from the codes that differs in any bit from the search on the decoded lane (another
 // edge, another time, another nearest edge), a near window that misses samples at either end of the record, a
-// search within the near window (AC and LF reject) that decodes beyond it
+// search within the near window (AC and LF reject) that decodes beyond it, also one kept to the near window of a column
+// wider than its smoothing (a map wider than the screen's columns)
 #[test]
 fn refine_lane_equals_the_search_on_the_decoded_lane() {
     let (mut cases, mut wide, mut found) = (0, 0, 0);
+    // the bounded searches: cases and those that found an edge
+    let mut bounded = (0, 0);
     for (name, sig) in signals() {
         for (stride, n, cut) in [(1, 6001, 0), (2, 4003, 1), (4, 3001, 3)] {
             let word = stride - 1;
@@ -126,11 +129,13 @@ fn refine_lane_equals_the_search_on_the_decoded_lane() {
                 lane_volts_into(bytes, lane, 0..len, s, &mut v);
                 for pre in [0, 1, 40, len / 2, len / 2 + 13, 2 * len / 3, len - 41, len - 1] {
                     for l in [1, 4, 16] {
-                        for span in [len / 2, near_span(l).min(len / 2), len] {
+                        // the last: AC and LF reject on a map whose columns are narrower than the screen's
+                        for (span, col) in [(len / 2, 0), (near_span(l).min(len / 2), 0), (len, 0), (len / 2, 4 * l)] {
                             for level in [0.9f32, -4.2, volt(u16::MAX, s)] {
                                 for hyst in [0.0f32, 0.3] {
                                     for (rising, either) in [(true, false), (false, false), (true, true)] {
                                         let seek = EdgeSeek::new(level, hyst, rising, either, span, l);
+                                        let seek = if col > 0 { seek.near(col) } else { seek };
                                         let mut decoded = Vec::new();
                                         let mut scratch = Vec::new();
                                         let got = refine_lane(
@@ -146,14 +151,19 @@ fn refine_lane_equals_the_search_on_the_decoded_lane() {
                                         let want = edge_smooth_near(&v, pre, seek, |_| true);
                                         let what = format!("{} stride {} pre {} {:?}", name, stride, pre, seek);
                                         assert_eq!((got.edge, got.any), want, "{}", what);
-                                        let (a, b) = near_window(pre, len, l);
+                                        let (a, b) = near_window(pre, len, seek);
                                         assert_eq!(decoded[0], a..b, "{}", what);
-                                        if span <= near_span(l) {
+                                        if seek.span <= near_span(l) || seek.bounded {
                                             assert!(!got.wide && decoded.len() == 1, "{}: beyond the window", what);
                                         }
                                         assert_eq!(decoded.len(), 1 + got.wide as usize, "{}", what);
                                         if got.wide {
                                             assert_eq!(decoded[1], 0..len, "{}", what);
+                                        }
+                                        if seek.bounded {
+                                            bounded.0 += 1;
+                                            bounded.1 += got.edge.is_some() as usize;
+                                            continue;
                                         }
                                         wide += got.wide as usize;
                                         found += got.edge.is_some() as usize;
@@ -170,4 +180,5 @@ fn refine_lane_equals_the_search_on_the_decoded_lane() {
     // both ways of answering and both outcomes are covered
     assert!(cases > 30_000 && wide * 4 > cases && found * 4 > cases, "{} cases, {} wide, {} found", cases, wide, found);
     assert!((cases - wide) * 4 > cases, "{} cases, {} wide", cases, wide);
+    assert!(bounded.0 > 10_000 && bounded.1 * 10 > bounded.0, "{:?} bounded cases, found", bounded);
 }
