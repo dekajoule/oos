@@ -1,0 +1,196 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! The per-frame measurements of a frame the workers draw from its read-out words (draw-pipeline plan, step 8;
+//! `measure::CodeSamples`): the software trigger and the statistics read from the codes equal those of the decoded
+//! frame bit for bit, and a measurement view keeps the codes path.
+
+use super::*;
+use crate::drawpipe::measure::CodeSamples;
+use crate::framestats::{fold_frame, fold_frame_in, folds_for, Folds, CHEAP};
+use crate::model::WaveId;
+
+/// Every cheap measurement on every channel of `mask`.
+fn measured(tdiv: f64, mask: u32) -> Model {
+    let mut m = model(tdiv, false, false);
+    for c in 0..NCH {
+        m.ch[c].on = mask & (1 << c) != 0;
+    }
+    m.meas = (0..NCH).filter(|c| mask & (1 << c) != 0).flat_map(|c| CHEAP.map(|k| (k, WaveId::Ch(c)))).collect();
+    m
+}
+
+/// The statistics as bits, so a -0 or a last bit counts.
+fn bits(folds: &Folds) -> Vec<((Meas, usize), [u64; 5])> {
+    folds
+        .iter()
+        .map(|(k, f)| (*k, [f.n, f.sum.to_bits(), f.sumsq.to_bits(), f.min.to_bits(), f.max.to_bits()]))
+        .collect()
+}
+
+// Break it catches (step 8): statistics or a software trigger point from the read-out words that differ from those of
+// the decoded frame in any bit: the trigger's near window against the whole source (a fitting edge only in the wide
+// search), the level of AC and LF-reject coupling from the words, the nearest-event fallback without a smoothed edge,
+// the screen window moved by the delay and cut by the frame's end, interleaved channels, the sums of a window decoded
+// in pieces (lanes, rest, extremes across pieces), the two-pass standard deviation of a DC level with little noise.
+#[test]
+fn measuring_from_the_codes_equals_measuring_the_decoded_frame() {
+    let sine = |k: usize, c: usize, i: usize| {
+        0.9 * (((i as f64 - 50_000.0 + (k % 7) as f64 * 0.13) / 400.0) * (1.0 + c as f64 * 0.5) * std::f64::consts::TAU)
+            .sin()
+    };
+    let square = |k: usize, c: usize, i: usize| {
+        let x = i as f64 + 37.0 * k as f64 + 101.0 * c as f64;
+        (if (x / 9_000.0).fract() < 0.5 { 1.2 } else { -1.2 }) + 0.03 * ((i * 7919 + k * 31) % 101) as f64 / 101.0
+    };
+    let flat = |_k: usize, c: usize, i: usize| 0.2 + 0.001 * (i % 3) as f64 + c as f64 * 0.1;
+    let dc = |k: usize, c: usize, i: usize| -1.5 + c as f64 * 0.5 + 0.0004 * ((i * 7919 + k * 31) % 13) as f64;
+    let (mut counted, mut frames, mut pieces) = (0, 0, 0);
+    for (mask, n, tdiv) in
+        [(1u32, 100_000u32, 1e-5), (1, 12_512, 1e-6), (3, 70_312, 1e-5), (15, 30_000, 1e-5), (5, 25_000, 1e-5)]
+    {
+        for (name, sig) in
+            [("sine", &sine as &dyn Fn(usize, usize, usize) -> f64), ("square", &square), ("flat", &flat), ("dc", &dc)]
+        {
+            let (bytes, fb, s, p) = frames_of(mask, n, 4, sig);
+            for (src, coup, slope, delay) in [
+                (0usize, TrigCoup::Dc, Slope::Rise, 0.0),
+                (1, TrigCoup::Dc, Slope::Fall, 0.0),
+                (0, TrigCoup::Ac, Slope::Rise, 0.0),
+                (0, TrigCoup::LfReject, Slope::Either, 0.0),
+                (0, TrigCoup::Dc, Slope::Rise, 3.0),
+                (0, TrigCoup::Dc, Slope::Fall, -2.5),
+            ] {
+                let mut m = measured(tdiv, mask);
+                (m.trig_src, m.trig_coup, m.slope, m.delay) = (src, coup, slope, (delay * tdiv) as f32);
+                let what = format!("{} mask {} n {} src {} {:?} {:?} delay {}", name, mask, n, src, coup, slope, delay);
+                for chunk in bytes.chunks_exact(fb) {
+                    let f = crate::board::dho::hw::decode(chunk, &s, &p, 0);
+                    let mut g = Frame::default();
+                    let lay = crate::board::dho::hw::codes_into(chunk, &s, &p, 0, &mut g).expect("raw frame");
+                    let cs = CodeSamples { bytes: chunk, lay: &lay };
+                    let window = m.time_per_div() as f64 * HDIV as f64;
+                    let t_first = m.delay as f64 - window / 2.0;
+                    let (a, b) = (
+                        crate::wave::trigger_point(&f, &m, 3600, window, t_first),
+                        crate::wave::trigger_point_in(&g, &cs, &m, 3600, window, t_first),
+                    );
+                    assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "{}: trigger point", what);
+                    let (mut fa, mut fc) = (folds_for(&m), folds_for(&m));
+                    let (ca, cc) = (fold_frame(&f, &m, &mut fa), fold_frame_in(&g, &cs, &m, &mut fc));
+                    assert_eq!((ca, bits(&fa)), (cc, bits(&fc)), "{}", what);
+                    counted += ca as usize;
+                    frames += 1;
+                    pieces += (n as f64 >= 2.0 * 4096.0 && ca) as usize;
+                }
+            }
+        }
+    }
+    assert!(
+        counted * 10 > frames * 8 && pieces > 100,
+        "{} of {} frames counted, {} in pieces",
+        counted,
+        frames,
+        pieces
+    );
+}
+
+// Break it catches (step 8): a measurement view turning the workers' codes path off again (every frame decoded), or
+// statistics of a frame drawn from its codes that differ from the decoded frame's, leave frames out or count them
+// twice. The decode given to the pipe adds 1 V to every sample: a frame measured from it would show.
+#[test]
+fn a_measurement_view_keeps_the_codes_path() {
+    let (w, h) = (970, 448);
+    let sig = |k: usize, c: usize, i: usize| {
+        0.9 * (((i as f64 + (k % 7) as f64 * 0.13 - 35_000.0) / 400.0) * (1.0 + c as f64 * 0.5) * std::f64::consts::TAU)
+            .sin()
+            + if k.is_multiple_of(5) { 0.05 } else { 0.0 }
+    };
+    for (mask, n) in [(1u32, 100_000u32), (3, 70_312)] {
+        let m = measured(1e-5, mask);
+        let (bytes, fb, s, p) = frames_of(mask, n, 9, &sig);
+        assert!(fb >= CODES_MIN_BYTES);
+        let c = fresh();
+        let pipe = Pipe::start(0, false, c);
+        pipe.set_view(Some(&m), w, h);
+        let (cs, cp) = (s.clone(), p);
+        let codes: CodesInto =
+            Arc::new(move |c: &[u8], f: &mut Frame| crate::board::dho::hw::codes_into(c, &cs, &cp, 0, f));
+        let (ds, dp) = (s.clone(), p);
+        let off_by_a_volt: DecodeInto = Arc::new(move |c: &[u8], f: &mut Frame| {
+            crate::board::dho::hw::decode_into(c, &ds, &dp, 0, f);
+            f.ch.iter_mut().flatten().for_each(|x| *x += 1.0);
+        });
+        let b = pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 0, 9, 0, off_by_a_volt, Some(codes));
+        let mut hp = Helper::default();
+        while pipe.help(&mut hp) {}
+        pipe.help_done(&mut hp);
+        drop(b);
+        let mut got = Phosphor::new(w, h);
+        let (mut clear, mut edges, mut off) = (Renew::Keep, [0u64; 4], (0.0, 0.0));
+        let (d, _) = merge_all(&pipe, &mut got, &mut clear, &mut edges, &mut off);
+        let (want, trig, wedges, _, folds) = reference(&bytes, fb, &s, &p, &m, w, h);
+        assert_eq!((d.frames, d.triggered, edges), (9, trig, wedges), "mask {}", mask);
+        // one drawer, the frames in order: the same sums as the reference's
+        assert_eq!(bits(&d.folds), bits(&folds), "mask {}", mask);
+        assert!(folds.iter().all(|x| x.1.n == 9), "mask {}: {:?}", mask, folds);
+        assert_eq!(c.measured.load(Ordering::Relaxed), 9);
+        for ch in 0..NCH {
+            assert!(got.map[ch] == want.map[ch], "mask {}: CH{} differs", mask, ch + 1);
+        }
+    }
+}
+
+// Timing guard (tools/perf-guard.sh): a worker frame with measurements drawn and measured from its read-out words
+// against decode + draw + measure (the path a measurement view took before step 8), the measurements on CH1 only and on
+// every channel. Host (M3): 0.95 to 1.10 of the decoded frame; the statistics' f64 sums take most of the time on both
+// paths. Guarded at 1.25, as the other per-frame guards.
+#[test]
+#[ignore]
+fn perf_guard_measured_codes_per_frame() {
+    let (w, h) = (970, 448);
+    let sig = |k: usize, c: usize, i: usize| {
+        0.9 * (((i as f64 + (k % 7) as f64 * 0.13) / 400.0) * (1.0 + c as f64 * 0.5) * std::f64::consts::TAU).sin()
+    };
+    let mut worst: f64 = 0.0;
+    for (mask, n) in [(1u32, 100_000u32), (3, 70_312), (5, 50_000)] {
+        for every in [false, true] {
+            let mut m = measured(1e-5, mask);
+            if !every {
+                m.meas.retain(|x| x.1 == WaveId::Ch(0) && matches!(x.0, Meas::Vpp | Meas::Vavg | Meas::Vrms));
+            }
+            let (bytes, fb, s, p) = frames_of(mask, n, 8, &sig);
+            let time = |codes: bool| {
+                let mut best = f64::MAX;
+                let mut ph = Phosphor::new(w, h);
+                let mut f = Frame::default();
+                for _ in 0..7 {
+                    let mut folds = folds_for(&m);
+                    let t0 = std::time::Instant::now();
+                    for chunk in bytes.chunks_exact(fb) {
+                        if codes {
+                            let lay = crate::board::dho::hw::codes_into(chunk, &s, &p, 0, &mut f).unwrap();
+                            draw_frame_codes(&mut ph, &m, &f, chunk, &lay, None).unwrap();
+                            fold_frame_in(&f, &CodeSamples { bytes: chunk, lay: &lay }, &m, &mut folds);
+                        } else {
+                            crate::board::dho::hw::decode_into(chunk, &s, &p, 0, &mut f);
+                            draw_frame(&mut ph, &m, &f, None);
+                            fold_frame(&f, &m, &mut folds);
+                        }
+                    }
+                    best = best.min(t0.elapsed().as_secs_f64() / 8.0);
+                    assert!(folds.iter().all(|x| x.1.n == 8));
+                }
+                best
+            };
+            let (dec_us, codes_us) = (time(false) * 1e6, time(true) * 1e6);
+            let r = codes_us / dec_us;
+            println!(
+                "mask {} n {} every channel {}: decoded {:.1} us, codes {:.1} us ({:.2})",
+                mask, n, every, dec_us, codes_us, r
+            );
+            worst = worst.max(r);
+        }
+    }
+    assert!(worst <= 1.25, "measuring from the words costs {:.2}x the decoded frame", worst);
+}
