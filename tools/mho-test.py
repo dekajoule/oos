@@ -282,6 +282,20 @@ ADC_GROUPS = [
     ("reset regs mode reset", "reset\n" + _REGS + "\nboth 0x0d\nreset"),
     ("as a setting", "reset\n" + _REGS + "\nboth 0x0d\nreset\nsync"),
 ]
+# what --skewreg writes at a trigger change, with the square's step in place of a pattern (mho-dev-84 or later): on the
+# MHO954 the mode register alone moved pattern 9's lanes and the sync pulse brought them back (issue #4); whether the
+# samples' own shifts follow is what this tells
+SKEW_GROUPS = [
+    ("none", ""),
+    ("regs", _REGS),
+    ("mode", "both 0x0d"),
+    ("sync", "sync"),
+    ("sync again", "sync"),
+    ("reset", "reset"),
+    ("regs mode", _REGS + "\nboth 0x0d"),
+    ("as a setting", "reset\n" + _REGS + "\nboth 0x0d\nreset\nsync"),
+    ("sync after", "sync"),
+]
 
 
 def crossings(x, mid, rising):
@@ -344,6 +358,66 @@ def skew(scope, raw, rising, samples, label, records=10):
             continue
         at, both = r
         rows.append(" ".join(f"{a:+6.1f}" for a in at) + f"   crossings {both}{other}")
+    scope.w(":RUN")
+    return rows
+
+
+def skew_key(at):
+    """The phases' shifts of `skew_of` in a form that two records of the same lanes share whatever phase each starts on:
+    rounded to quarters of a phase's own sample, in the rotation that sorts first."""
+    r = [round(v / 4) for v in at]
+    return min(tuple(r[d:] + r[:d]) for d in range(len(r)))
+
+
+def same_shifts(a, b):
+    """Whether two `skew_key`s are the same lanes: in some rotation and up to one offset for all, each within a
+    quarter (the rounding and the median move by a little with the phase a record starts on)."""
+    n = len(a)
+    return any(all(abs(a[(p + d) % n] - b[p] - c) <= 1 for p in range(n)) for d in range(n) for c in range(-2, 3))
+
+
+def skewreg(scope, host, raw, samples, label, mid, records=4):
+    """Rows of --skewreg: for each of `SKEW_GROUPS`, the ADC poke file written and the trigger level moved by a few mV
+    around `mid` (so the pokes are written without a new setting), then `records` records of the rising step; whether
+    their shifts are those of the first group and of the group before, and the stream's crossings of the middle."""
+    rows, first, before = [], None, None
+    scope.w(":TRIGger:EDGE:SLOPe POSitive")
+    for k, (name, text) in enumerate(SKEW_GROUPS):
+        ssh(host, f"printf '%s\\n' '{text}' > /oos/mho-adc-poke" if text else "rm -f /oos/mho-adc-poke")
+        since = log_length(host)
+        scope.w(":RUN")
+        scope.w(f":TRIGger:EDGE:LEVel {mid + 0.002 * (k % 2 * 2 - 1) * (k + 1):.4f}")
+        time.sleep(1.5)
+        raw.write(f"\n==== skewreg {name}\n" + "".join(f"{line}\n" for line in log_since(host, since).splitlines()
+                                                      if "poke" in line))
+        keys = []
+        for j in range(records):
+            scope.w(":RUN")
+            time.sleep(0.6)
+            scope.w(":STOP")
+            time.sleep(0.4)
+            try:
+                data = list(scope.link.block(":WAVeform:DATA?", timeout=20))
+            except Exception as e:  # noqa: BLE001 -- the reason goes to the summary
+                rows.append(f"{name:<22}no data: {e}")
+                continue
+            samples.write(f"{label} {name} {j}\n{bytes(data).hex()}\n")
+            r = skew_of(data, True) or skew_of(data, False)
+            if r is None:
+                rows.append(f"{name:<22}no step in {len(data)} samples")
+                continue
+            keys.append((skew_key(r[0]), r[1]))
+        if not keys:
+            continue
+        key = keys[0][0]
+        first = first or key
+        rows.append(f"{name:<22}shifts " + " ".join(f"{v:+d}" for v in key)
+                    + f"   crossings {'/'.join(str(c) for _, c in keys)}"
+                    + f"   records alike {'yes' if all(same_shifts(k2, key) for k2, _ in keys) else 'no'}"
+                    + f"   same as the first {'yes' if same_shifts(key, first) else 'no'}"
+                    + (f", as before {'yes' if same_shifts(key, before) else 'no'}" if before else ""))
+        before = key
+    ssh(host, "rm -f /oos/mho-adc-poke")
     scope.w(":RUN")
     return rows
 
@@ -573,15 +647,19 @@ def main():
     p.add_argument("--calib", action="store_true",
                    help="in one start: records of the ADCs' test pattern 9, then --skew's records of the square, then "
                    "pattern 9 again (mho-dev-83 or later; generator 1 to CH1)")
+    p.add_argument("--skewreg", action="store_true",
+                   help="which ADC writes and pulses move the samples' own shifts: one group per trigger change, the "
+                   "square's step in 4 GSa/s records (mho-dev-84 or later; generator 1 to CH1)")
     p.add_argument("--slip", action="store_true",
                    help="the lanes' lags in the ADCs' test pattern 9 under slip words in 0x101c, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
     if a.duty and (a.pokes or a.source != "gen"):
         p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
-    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib))) > 1:
-        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg and --calib go one at a time")
-    if a.calib:
+    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib, a.skewreg))) > 1:
+        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg, --calib and --skewreg go one at a time")
+    calib, skewreg_only = a.calib, a.skewreg
+    if a.calib or a.skewreg:
         a.skew = True
     nocable = a.pattern or a.slip or a.lanes or a.adcreg
     extra = [v for v in a.variants.split(",") if v]
@@ -598,7 +676,7 @@ def main():
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
     first = (["default", "adc-always"] if a.lanes else ["default"] if a.adcreg else ["default"] if a.pokes or a.duty or nocable
-             else ["default"] if a.calib else ["default", "align-off"] + (["core-cal"] if a.skew else []))
+             else ["default"] if a.calib or a.skewreg else ["default", "align-off"] + (["core-cal"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
     starts = a.starts or 2
     runs = [None] if a.no_restart else [k for _ in range(starts) for k in kinds]
@@ -674,12 +752,15 @@ def main():
                 for r in pattern(scope, a.host, raw, samples, f"{n} {name}", records=4, steps=[(step, "", "9")]):
                     lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
                 scope.w(":TRIGger:SWEep NORMal")
-            if a.calib:
+            if calib:
                 lanes("pattern 9 before")
-            for rising in (True, False):
+            if skewreg_only:
+                for r in skewreg(scope, a.host, raw, samples, f"{n} {name}", mid):
+                    lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
+            for rising in (() if skewreg_only else (True, False)):
                 for r in skew(scope, raw, rising, samples, f"{n} {name} {'rise' if rising else 'fall'}"):
                     lines.append(f"{n:<6}{name:<14}{words:<16}{'rise' if rising else 'fall':<6}{r}")
-            if a.calib:
+            if calib:
                 lanes("pattern 9 after")
             scope.w(":CHANnel1:SCALe 1")
             scope.w(":CHANnel1:OFFSet 0")

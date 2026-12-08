@@ -181,7 +181,8 @@ stayed those of the first setting; from mho-dev-83 on it runs the default (ADC r
 changes) and `adc-always` (written with every setting, as up to mho-dev-82, `/oos/mho-adc-always`). `--adcreg`
 (mho-dev-84 or later, no cable) keeps one setting with pattern 9, writes one group of ADC registers and pulses at each
 trigger change (`/oos/mho-adc-poke`, with the lines `reset` and `sync` from mho-dev-84 on) and tells whether the lanes
-moved.
+moved. `--skewreg` (mho-dev-84 or later, generator 1 on CH1) writes groups of `SKEW_GROUPS` the same way and reads the
+square's step after each: whether the samples' own shifts moved, and how often the stream crosses the step's middle.
 
 ## Working on the MHO900
 

@@ -293,7 +293,14 @@ from pattern 9 directly did not: the pattern tells the lanes apart, but not by h
 (`/oos/mho-adc-always`) writes 0x68 to 0x77 that read back otherwise and, with a test pattern on, the mode register
 0x0d, between the two reset pulses, then the sync pulse (its log, the same unit). From mho-dev-84 on the ADC poke file
 takes the lines `reset` and `sync` for those pulses, and the pattern is set again after the pokes; `--adcreg` writes
-groups of them (`ADC_GROUPS` in `tools/mho-test.py`). Not yet verified on hardware.
+groups of them (`ADC_GROUPS` in `tools/mho-test.py`).
+
+**Seen on the unit** (the same MHO954, mho-dev-84, `--adcreg`, two starts): the registers 0x68 to 0x77 alone, the
+reset pulse alone and the sync pulse alone left pattern 9's lanes as they were; writing the mode register 0x0d (the
+pattern taken off and set again at once) moved them in both starts, and a sync pulse after it brought back the lanes of
+the start. Every group with the mode register moved them. **Assumed:** writing the mode register restarts the ADCs'
+pattern counters, which would also explain why the pattern tells the lanes apart but not the samples' shifts.
+`tools/mho-test.py --skewreg` writes the same groups with the square's step in place of the pattern.
 
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
