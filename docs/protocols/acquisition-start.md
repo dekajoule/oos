@@ -361,6 +361,13 @@ batch read before it, and with its own at most two grants are in flight. Both a 
 therefore reach the next arm, without
 changing the count or decoding settings of the batch just read, and the arm overlaps the drawing of the batch
 before as it did. STOP disarms the successor and gives its reservation back; RUN and changed settings plan anew.
+Where no batch is armed ahead for a record (live compression and a screen window of a deep record keep the ring for
+the read again at STOP, or arming ahead is off), every batch is armed fresh after the one before was fed, in the
+place of a successor armed ahead: its grant does not subtract the frames still to claim either, as its funding
+before the arm takes a reader place under the same bound. Subtracting the batch fed just before it, still being
+drawn, made every other batch short under live compression. Verified on the host against the simulated unit
+(compression 4 and arming ahead off ask in place, a first fresh arm before a prearm does not); not yet verified on
+hardware.
 
 The read waits for the funding, drawing frames for the workers meanwhile, at most 200 ms (`ADMIT_WAIT_US`), as the
 wait for a free buffer did before. When none comes, that pass reads nothing: a fresh batch is not armed, a batch

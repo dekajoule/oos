@@ -232,6 +232,11 @@ pub struct Ask {
     pub pool: usize,
     /// armed ahead, while the batch before is read: funded before its own read
     pub ahead: bool,
+    /// a fresh arm in the place of a batch armed ahead: the board arms none ahead for its record (live compression and
+    /// a screen window keep the ring for the read again at STOP, or arming ahead is off), so every batch is armed fresh
+    /// after the one before was fed. Its funding bounds its backlog as the readers' places bound that of a batch armed
+    /// ahead: its grant subtracts no records still unclaimed
+    pub in_place: bool,
     /// the board's plan of its source, from which with the workers' own projection follows the screen step the batch
     /// is meant for; None where the board has none
     pub source: Option<Source>,

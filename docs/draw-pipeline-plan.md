@@ -767,9 +767,20 @@ picture with the newest that of each frame drawn), `ui/src/drawpipe/grant_tests.
 `ui/src/board/dho/hw/recovery_tests.rs` (`a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record`,
 `a_batch_fed_through_the_loop_balances_at_each_cut`). Not verified on hardware.
 
+The fresh arm's backlog rule under live compression (the residual risk of 3b-1): where the board arms no batch ahead
+for a record (live compression's raw newest and a screen window keep the ring for the read again at STOP,
+`plan::prearm_keeps_replay`, or arming ahead is off), every batch is armed fresh after the one before was fed, and its
+grant subtracted that batch, still drawn, from its step's work: every other batch came short. Such a fresh arm now
+asks in the place of one armed ahead (`Ask::in_place`, `plan::in_place`): no backlog in its grant, as the readers'
+places bound it (its funding before the arm takes one), at most two grants in flight. A fresh arm where a batch is
+armed ahead after it (the first of a run, one after a declined prearm) keeps the backlog. Changed: batch sizes of
+those views. Proof: host tests `ui/src/drawpipe/grant_tests.rs::a_fresh_arm_in_the_place_of_one_armed_ahead_counts_no_backlog`
+and `ui/src/board/dho/hw/grant_tests.rs::a_fresh_arm_without_arming_ahead_asks_in_the_place_of_one`. Not verified on
+hardware.
+
 Left for 3c: Single and stopped records through the same publication; a `tools/compare-base.sh` case with workers;
-the planned fill wait in place of the fixed 25 ms (`plan::fill_wait_ms`); the fresh arm's backlog rule under live
-compression.
+the planned fill wait in place of the fixed 25 ms (`plan::fill_wait_ms`; its call in the board's batch pass,
+`hw.rs`, is outside this step's files so far).
 
 ## Open questions
 

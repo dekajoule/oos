@@ -797,7 +797,9 @@ impl Pipe {
     /// pool. A batch armed
     /// ahead is funded before its read and subtracts no unclaimed frames: the readers' places bound its backlog instead
     /// (`Workers::admit`: when its read is funded, at most `pool - 2` other batches are with the readers, each at most
-    /// one grant). The reservation is frozen for the step its batch is meant for (`ledger::target`): the board's
+    /// one grant). So does a fresh arm in the place of one armed ahead (`Ask::in_place`: the board arms none ahead for
+    /// its record), funded before its arm under the same bound: subtracting the batch fed just before it, still drawn,
+    /// made every other batch short under live compression. The reservation is frozen for the step its batch is meant for (`ledger::target`): the board's
     /// source time for the records granted, then the workers draw what they have not claimed, what is reserved before
     /// it and its own records, at the measured cost spread over them. The step clock is read once, for the step's
     /// period and the target; without a whole snapshot (a write in the way), a measured cost or the board's source plan
@@ -814,7 +816,8 @@ impl Pipe {
         let workers = self.workers.len();
         let (at, now) = (self.steps.read(), self.steps.now_ns());
         let period = at.map_or_else(|| self.steps.period_ns(), |at| at.period_ns);
-        let backlog = if ask.ahead { 0 } else { unclaimed };
+        // the readers' places bound the backlog of a batch armed ahead, and of a fresh arm in the place of one
+        let backlog = if ask.ahead || ask.in_place { 0 } else { unclaimed };
         let ledger = self.pool.ledger();
         // the software Average folds a run per `AVG_CLAIM` records, each charged before it is folded: the batch no
         // longer than the runs the screen has room for (`Owner::Contribution`), else declined below the legal minimum

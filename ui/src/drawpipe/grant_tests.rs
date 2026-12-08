@@ -37,7 +37,7 @@ fn pipe() -> (Pipe, &'static Counters) {
 /// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, a source of no time.
 fn ask(cap: u32, pool: usize, ahead: bool) -> crate::board::pipe::Ask {
     let source = Some(crate::board::pipe::Source { record_ns: 0, fill_ns: 0 });
-    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, source, bytes: 0 }
+    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, in_place: false, source, bytes: 0 }
 }
 
 /// `frames` acquired records fed as one batch, with `reserved` (None: charged as it is lent); the batch while the
@@ -298,6 +298,25 @@ fn a_batch_armed_ahead_counts_no_backlog_and_is_funded_before_its_read() {
     assert_eq!((ledger.charged(Owner::Samples), ledger.admissions()), (2, (0, 2)));
     drop((ahead, held));
     assert_eq!((ledger.charged(Owner::Samples), ledger.admissions(), ledger.failed()), (0, (0, 3), 0));
+}
+
+// Break it catches (the residual risk of #912, draw-pipeline plan, step 3c: the fresh arm's backlog rule under live
+// compression): a fresh arm in the place of a batch armed ahead (the board arms none ahead for its record) shortened by
+// the batch fed just before it, still drawn, so every other batch is short; or one funded only at its read, or beyond
+// the readers' places.
+#[test]
+fn a_fresh_arm_in_the_place_of_one_armed_ahead_counts_no_backlog() {
+    let (pipe, c) = pipe();
+    let ledger = pipe.pool.ledger().clone();
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, None, 0), 1, crate::pacing::period_ns() / 100);
+    let held = feed(&pipe, c, 16, None).expect("room");
+    let in_place = Ask { in_place: true, ..ask(1000, 3, false) };
+    let (n, r) = Workers::admit(&pipe, in_place).expect("funded");
+    assert_eq!((n, ledger.charged(Owner::Samples)), (100, 2), "the full step, funded before its arm");
+    assert!(Workers::admit(&pipe, in_place).is_none(), "no third place with the readers");
+    drop((r, held));
+    assert_eq!(Workers::admit(&pipe, ask(1000, 3, false)).map(|(n, _)| n), Some(100), "nothing unclaimed left");
 }
 
 /// One millisecond (ns).
