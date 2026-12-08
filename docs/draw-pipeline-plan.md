@@ -817,18 +817,23 @@ Left for 3c: Single and stopped records through the same publication.
 
 ### Step 4: shared column pass over codes
 
-Two pull requests. **4 PR 1: one near rule for every consumer of a capture.** With AC or LF-reject trigger coupling
-the comparators decide on the filtered signal, so a crossing of the software level far from the hardware point is not
-the one the hardware fired on. The workers' refinement (`refine::refine_edge`) already searched only the near window
-then; the record path (`wave::edge_near`, used by `to_record`, the sparse path and the record read again at STOP)
-still searched half a screen, so one capture could be drawn at the hardware point and recorded, measured and kept at
-STOP at a crossing up to half a screen away. Both now take the same rule (`EdgeSeek::near`, `wave::trig_filtered`):
-the near window alone, and the hardware point without an edge there. The raw screen window of a deep record searches
-the near window alone as well, whatever the coupling. DC and HF reject keep the search over half a screen. The rule was
-prepared by ichnograph on `prep/r51a-near-edge`. Changed: with AC or LF-reject coupling a record without a crossing
-near the hardware point keeps that point, as its picture does. Proof: host tests
-`ui/src/drawpipe/tests/near.rs::the_workers_and_the_record_path_take_one_origin_for_a_dense_frame` (the workers and
-the record path within one column of each other on a dense frame, the far crossing taken by neither),
+Two pull requests. **4 PR 1: one near rule for every consumer of a capture.** With AC or LF-reject trigger coupling the
+comparators decide on the filtered signal, so a crossing of the software level far from the hardware point is not the
+one the hardware fired on. The workers' refinement (`refine::refine_edge`) already searched only the near window then;
+the record path (`wave::edge_near`, used by `to_record`, the sparse path and the record read again at STOP) still
+searched half a screen, so one capture could be drawn at the hardware point and recorded, measured and kept at STOP at a
+crossing up to half a screen away. Both now take the same rule (`EdgeSeek::near`, `wave::trig_filtered`): the near
+window alone, and the hardware point without an edge there. The window is one too (`wave::near_col`): 16 screen columns
+plus 64 samples, the columns counted over the panel's width whatever each consumer smooths to and whatever the size of
+the workers' map; counted in the record's 3600 points it was about a third as wide, and a crossing between the two was
+drawn but not recorded, so STOP moved the trace. The raw screen window of a deep record searches the near window alone
+as well, whatever the coupling. DC and HF reject keep the search over half a screen. The rule was prepared by ichnograph
+on `prep/r51a-near-edge`. Changed: with AC or LF-reject coupling a record without a crossing near the hardware point
+keeps that point, as its picture does; the workers' near window no longer follows the size of their map (zoom, split
+windows). Proof: host tests
+`ui/src/drawpipe/tests/near.rs::the_workers_and_the_record_path_take_one_origin_for_a_dense_frame` (the workers and the
+record path within one column of each other on a dense frame drawn 1024 and 970 columns wide, crossings 270, 810 and
+1100 samples out taken by both, the latter two beyond the record's old window; the far crossing taken by neither),
 `ui/src/sparse.rs::tests::filtered_coupling_takes_the_edge_near_the_hardware_point`,
 `ui/src/wave/record.rs::tests::a_deep_raw_window_searches_near_the_hardware_point_only` and
 `ui/src/ui/stop_tests.rs::stop_keeps_the_hardware_point_of_an_ac_record_without_a_near_edge`. Not verified on hardware.

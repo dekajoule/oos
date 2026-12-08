@@ -40,10 +40,14 @@ impl EdgeSeek {
         EdgeSeek { level, hyst, rising, either, span, l }
     }
 
-    /// The same search kept to the near window (`near_span`): a crossing further from the point is not taken. For the
-    /// AC and LF-reject trigger coupling and the raw window of a deep record (oos-ui).
-    pub fn near(self) -> Self {
-        EdgeSeek { span: self.span.min(near_span(self.l)), ..self }
+    /// The same search kept to the near window of a screen column of `col` samples: the span is at most
+    /// `near_span(col)`, the smoothing `l` stays. The edge found then lies at most the span plus half a smoothing from
+    /// the point (the smoothed samples reach that far, `smoothed`). `col` is the caller's screen column, not its
+    /// smoothing, so that consumers smoothing differently search one window (oos-ui: the AC and LF-reject trigger
+    /// coupling and the raw window of a deep record, `wave::near_col`). A span within `near_span(l)` is answered from
+    /// the near window alone (`edge_near_window`).
+    pub fn near(self, col: usize) -> Self {
+        EdgeSeek { span: self.span.min(near_span(col)), ..self }
     }
 }
 
