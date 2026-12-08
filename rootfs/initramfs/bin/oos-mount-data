@@ -14,12 +14,20 @@ grep -q ' /oos ' /proc/mounts && exit 0
 for i in $(seq 1 50); do [ -b $P ] && break; sleep 0.2; done
 [ -b $P ] || { echo "oos-mount-data: no $P (blkdevparts missing from the command line?)"; exit 1; }
 [ "$(cat $S/start)" = "$OOS_OOSDATA_LBA" ] && [ "$(cat $S/size)" = "$OOS_OOSDATA_SECTORS" ] || { echo "oos-mount-data: $P is not LBA $OOS_OOSDATA_LBA + $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
+# dd also succeeds on a short read: a read of the area decides nothing unless it succeeded with every byte asked for
+R=$(mktemp) || { echo "oos-mount-data: no scratch file, not touching $P"; exit 1; }
+trap 'rm -f "$R"' EXIT
+refuse_read() { echo "oos-mount-data: $1 on $P, not touching it"; exit 1; }
+whole() { [ "$(($(wc -c < "$R")))" -eq "$1" ] || refuse_read "short read"; }
 # ext2/3/4 superblock at +1024, magic 0xef53 at +56 of it
-magic=$(dd if=$P bs=512 skip=2 count=1 2>/dev/null | od -An -tx1 -j56 -N2 | tr -d ' ')
+dd if=$P bs=512 skip=2 count=1 > "$R" 2>/dev/null || refuse_read "read error"
+whole 512
+magic=$(od -An -tx1 -j56 -N2 "$R" | tr -d ' ')
 if [ "$magic" != 53ef ]; then
-	# a failed read must not look like an empty area: it adds non-zero bytes to the count
-	nonzero=$( { dd if=$P bs=65536 count=256 2>/dev/null || echo read-error; } | tr -d '\000' | wc -c)
-	[ "$nonzero" = 0 ] || { echo "oos-mount-data: $P is neither ext2 nor empty ($nonzero non-zero bytes, or a read error), not touching it"; exit 1; }
+	dd if=$P bs=65536 count=256 > "$R" 2>/dev/null || refuse_read "read error"
+	whole $((65536 * 256))
+	nonzero=$(($(tr -d '\000' < "$R" | wc -c)))
+	[ "$nonzero" = 0 ] || { echo "oos-mount-data: $P is neither ext2 nor empty ($nonzero non-zero bytes), not touching it"; exit 1; }
 	echo "oos-mount-data: formatting the empty $P (16 MiB, ext2 'oosdata')"
 	mke2fs -L oosdata $P > /dev/null || exit 1
 fi
