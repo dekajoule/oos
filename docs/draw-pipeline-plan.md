@@ -864,6 +864,23 @@ Left for later steps: the Dots, per-frame measurements and zoom gates (steps 7 t
 (`CODES_MIN_BYTES`, decoding first was as fast on the host), and one trigger refinement for every consumer (open
 question below).
 
+### Step 6: bands of one picture
+
+**6 PR 1: band geometry in global columns.** A band of columns drawn on its own must give the whole picture's columns
+bit for bit, so that bands put side by side are the picture. The column pass (`oos_dsp::columns::band_spans`, the
+reference, and the renderer's `fastdraw::whole::deposit_lanes_band`) takes the band as a range of global columns: the
+sample boundaries come from one function, `Projection::column_edge`, evaluated at the global column, and the reached
+columns from `Projection::reached`; only the store is band-local. A band drawn with the projection shifted by its first
+column rounds its boundaries on its own and moves a sample to the next column (ichnograph's case: two samples, 2.03
+columns a sample, `x0` -0.03, bands `[0, 1)` and `[1, 3)`; (2 + 0.03) / 2.03 is 1, (1 + 1.03) / 2.03 is
+1.0000000000000002). The renderer's `Map` is the reference's `Projection`, so both share the boundary. Behaviour:
+unchanged (the whole picture is the band `0..width`). Proof: host tests
+`dsp/tests/dots_bands.rs` (ichnograph's regression on the Dots, and band composition of the Dots against
+`columns::deposit_dots`), `columns::tests::bands_put_together_give_the_whole_picture` (every cut into two bands and
+quarters: rows and sample ranges equal `column_spans`),
+`fastdraw::whole::tests::bands_put_together_are_the_whole_picture` (the one walk and the per-channel fallback, strides 1, 2 and 4) and `tools/compare-base.sh` equal. The Dots kernels keep
+their own walk until step 7 moves them onto `column_edge`.
+
 ## Open questions
 
 - How a record covering only part of the screen balances across bands.

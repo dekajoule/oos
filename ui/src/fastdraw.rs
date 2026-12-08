@@ -120,15 +120,9 @@ pub fn par_each<T: Send>(helpers: usize, items: Vec<T>, f: impl Fn(T) + Sync) {
     });
 }
 
-/// Screen mapping of one channel: x = (k - ti) * x_per_sample + x0 (columns), y = val * y_per_volt + y0 (rows).
-#[derive(Clone, Copy, Debug)]
-pub struct Map {
-    pub ti: f64,
-    pub x_per_sample: f64,
-    pub x0: f64,
-    pub y_per_volt: f32,
-    pub y0: f32,
-}
+/// Screen mapping of one channel: x = (k - ti) * x_per_sample + x0 (columns), y = val * y_per_volt + y0 (rows). The
+/// portable column pass's projection, so both take their sample boundaries from `Projection::column_edge`.
+pub type Map = oos_dsp::columns::Projection;
 
 /// One channel of a frame as `deposit` puts it on the screen: for each column from `c0` on, the first and last row its
 /// samples cover (first > last: nothing in that column). Worked out once per frame; the rows are then added band by
@@ -395,6 +389,7 @@ impl Fold {
 /// compression, the frame statistics and the tests, and are the reference for both.
 pub mod whole {
     use super::Map;
+    use std::ops::Range;
 
     /// Adds `w` to every pixel of `map` (w x h, row-major) the trace covers: per column the span of its samples, joined
     /// to the last sample of the column before (so steep edges stay connected). Needs at least one sample per column
@@ -406,12 +401,14 @@ pub mod whole {
     /// a noisy or fast signal at 100 samples per column covers tens of rows in every column, and the scattered writes
     /// were three quarters of the time.
     pub fn deposit(map: &mut [u16], w: usize, h: usize, v: &[f32], m: &Map, wgt: u16) {
-        deposit_from(map, w, h, v, m, wgt);
+        deposit_from(map, 0..w, h, v, m, wgt);
     }
 
     /// `deposit` straight from a frame's read-out words (`Codes`): the same picture, without the f32 copy of the channel.
+    /// The reference of `deposit_lanes`' one walk (the drawing goes through `deposit_lanes_band`).
+    #[cfg(test)]
     pub fn deposit_codes(map: &mut [u16], w: usize, h: usize, v: &Codes, m: &Map, wgt: u16) {
-        deposit_from(map, w, h, v, m, wgt);
+        deposit_from(map, 0..w, h, v, m, wgt);
     }
 
     /// The samples of one channel as `deposit` needs them: their number, the extremes of a range and one sample.
@@ -507,11 +504,12 @@ pub mod whole {
         (lo, hi)
     }
 
-    fn deposit_from<S: Samples + ?Sized>(map: &mut [u16], w: usize, h: usize, v: &S, m: &Map, wgt: u16) {
+    /// `deposit` of the global columns `cols` into `map`, a band of them (`cols.len()` wide, `h` high).
+    fn deposit_from<S: Samples + ?Sized>(map: &mut [u16], cols: Range<usize>, h: usize, v: &S, m: &Map, wgt: u16) {
         SPANS.with(|sp| {
             let sp = &mut *sp.borrow_mut();
-            if let Some(used) = spans(v, m, w, h, sp) {
-                add_spans(map, w, sp, used, wgt);
+            if let Some(used) = spans(v, m, cols.clone(), h, sp) {
+                add_spans(map, cols.start, cols.len(), sp, used, wgt);
             }
         });
     }
@@ -536,6 +534,14 @@ pub mod whole {
     /// the words are not aligned (`Codes::words`), a lane's word lies outside its group or one channel is drawn alone,
     /// each channel takes its own `deposit_codes`.
     pub fn deposit_lanes(maps: &mut [Vec<u16>], w: usize, h: usize, lanes: &[Option<Lane>], wgt: u16) {
+        deposit_lanes_band(maps, 0..w, h, lanes, wgt);
+    }
+
+    /// `deposit_lanes` of the global columns `cols` only, into `maps` that hold that band (`cols.len()` wide, `h`
+    /// high; draw-pipeline plan, step 6): the sample boundaries, joins and rows of the whole picture in those columns,
+    /// so bands that partition the width put together are `deposit_lanes` over it, pixel for pixel. A lane's mapping
+    /// stays the whole picture's (`x0` not shifted by the band: a shifted projection rounds its boundaries on its own).
+    pub fn deposit_lanes_band(maps: &mut [Vec<u16>], cols: Range<usize>, h: usize, lanes: &[Option<Lane>], wgt: u16) {
         let mut on = lanes.iter().flatten();
         let first = on.next();
         let shared = first.and_then(|f| {
@@ -557,7 +563,7 @@ pub mod whole {
         let Some(words) = shared else {
             for (map, l) in maps.iter_mut().zip(lanes) {
                 if let Some(l) = l {
-                    deposit_codes(map, w, h, &l.codes, &l.map, wgt);
+                    deposit_from(map, cols.clone(), h, &l.codes, &l.map, wgt);
                 }
             }
             return;
@@ -566,42 +572,39 @@ pub mod whole {
             let sp = &mut *sp.borrow_mut();
             sp.resize_with(lanes.len(), Spans::default);
             let mut used = [None; LANES_MAX];
-            lane_spans(words, lanes, w, h, sp, &mut used);
+            lane_spans(words, lanes, cols.clone(), h, sp, &mut used);
             for (((map, l), sp), used) in maps.iter_mut().zip(lanes).zip(sp.iter()).zip(used) {
                 if let (Some(_), Some(used)) = (l, used) {
-                    add_spans(map, w, sp, used, wgt);
+                    add_spans(map, cols.start, cols.len(), sp, used, wgt);
                 }
             }
         });
     }
 
-    /// The spans of `deposit_lanes` (each lane's as `spans` works them out of its `Codes`) into `sp`, by lane index, and
-    /// for each lane drawn its columns, rows and pixels in `used`.
+    /// The spans of `deposit_lanes_band` (each lane's as `spans` works them out of its `Codes`) into `sp`, by lane
+    /// index and global column, and for each lane drawn its columns, rows and pixels in `used`.
     fn lane_spans(
         words: &[u16],
         lanes: &[Option<Lane>],
-        w: usize,
+        cols: Range<usize>,
         h: usize,
         sp: &mut [Spans],
         used: &mut [Option<Used>; LANES_MAX],
     ) {
         let Some(f) = lanes.iter().flatten().next() else { return };
         let (n, stride, m) = (f.codes.n, f.codes.stride, &f.map);
-        if n == 0 || m.x_per_sample <= 0.0 || w == 0 || h == 0 {
+        if n == 0 || m.x_per_sample <= 0.0 || cols.is_empty() || h == 0 {
             return;
         }
         // the column walk of `spans`, once for all lanes
-        let k_of = |x: f64| m.ti + (x - m.x0) / m.x_per_sample;
-        let first = |c: i64| (k_of(c as f64).ceil().max(0.0) as usize).min(n);
-        let c0 = (((-m.ti) * m.x_per_sample + m.x0).floor() as i64).max(0);
-        let c1 = ((((n as f64 - m.ti) * m.x_per_sample + m.x0).ceil()) as i64).min(w as i64);
-        if c1 <= c0 {
+        let first = |c: usize| m.column_edge(c, n);
+        let Some(Range { start: c0, end: c1 }) = m.reached(n, cols.clone()).filter(|r| !r.is_empty()) else {
             return;
-        }
+        };
         for (s, l) in sp.iter_mut().zip(lanes) {
-            if l.is_some() && s.lo.len() < w {
-                s.lo.resize(w, i16::MAX);
-                s.hi.resize(w, i16::MIN);
+            if l.is_some() && s.lo.len() < cols.end {
+                s.lo.resize(cols.end, i16::MAX);
+                s.hi.resize(cols.end, i16::MIN);
             }
         }
         let hh = h as i32;
@@ -609,14 +612,13 @@ pub mod whole {
         let (mut lo, mut hi) = ([0u16; LANES_MAX], [0u16; LANES_MAX]);
         let extremes = kernels().lane_extremes;
         let mut ka = first(c0);
-        for c in c0..c1 {
-            let cu = c as usize;
+        for cu in c0..c1 {
             for (s, l) in sp.iter_mut().zip(lanes) {
                 if l.is_some() {
                     (s.lo[cu], s.hi[cu]) = (i16::MAX, i16::MIN);
                 }
             }
-            let kb = first(c + 1);
+            let kb = first(cu + 1);
             if kb <= ka {
                 continue;
             }
@@ -642,7 +644,7 @@ pub mod whole {
             ka = kb;
         }
         for ((u, l), &(rmin, rmax, pixels)) in used.iter_mut().zip(lanes).zip(&acc) {
-            *u = (l.is_some() && pixels > 0).then_some((c0 as usize, c1 as usize, rmin, rmax, pixels));
+            *u = (l.is_some() && pixels > 0).then_some((c0, c1, rmin, rmax, pixels));
         }
     }
 
@@ -659,13 +661,15 @@ pub mod whole {
         (r0 <= r1).then_some((r0, r1))
     }
 
-    /// The spans `sp` (`spans`: columns `c0..c1`, rows `rmin..=rmax`, `pixels` of them) added to `map` at `wgt`.
-    fn add_spans(map: &mut [u16], w: usize, sp: &Spans, used: Used, wgt: u16) {
+    /// The spans `sp` (`spans`: global columns `c0..c1`, rows `rmin..=rmax`, `pixels` of them) added at `wgt` to `map`,
+    /// the band of `w` columns from global column `lo_col` on.
+    fn add_spans(map: &mut [u16], lo_col: usize, w: usize, sp: &Spans, used: Used, wgt: u16) {
         let (c0, c1, rmin, rmax, pixels) = used;
         let (lo, hi) = (&sp.lo[..], &sp.hi[..]);
+        let (b0, b1) = (c0 - lo_col, c1 - lo_col);
         if pixels > sweep_cost(rmax - rmin + 1, c1 - c0) {
             for r in rmin..=rmax {
-                let row = &mut map[r * w + c0..r * w + c1];
+                let row = &mut map[r * w + b0..r * w + b1];
                 let r = r as i16;
                 for ((px, &a), &b) in row.iter_mut().zip(&lo[c0..c1]).zip(&hi[c0..c1]) {
                     // wgt where a <= r <= b, else 0: no branch per pixel
@@ -676,7 +680,7 @@ pub mod whole {
         } else {
             for c in c0..c1 {
                 let (a, b) = (lo[c], hi[c]);
-                let mut i = a.max(0) as usize * w + c;
+                let mut i = a.max(0) as usize * w + c - lo_col;
                 for _ in a..=b {
                     map[i] = map[i].saturating_add(wgt);
                     i += w;
@@ -685,7 +689,8 @@ pub mod whole {
         }
     }
 
-    /// Per column the rows of `deposit` (`lo`..=`hi`, empty when lo > hi), kept per thread so a frame allocates nothing.
+    /// Per global column the rows of `deposit` (`lo`..=`hi`, empty when lo > hi), kept per thread so a frame allocates
+    /// nothing.
     #[derive(Default)]
     pub struct Spans {
         lo: Vec<i16>,
@@ -704,29 +709,25 @@ pub mod whole {
         rows * cols / 8
     }
 
-    /// The spans of `deposit` into `sp`: columns `c0..c1`, the rows used (`rmin..=rmax`) and the pixel count; None when
-    /// nothing is drawn.
-    fn spans<S: Samples + ?Sized>(v: &S, m: &Map, w: usize, h: usize, sp: &mut Spans) -> Option<Used> {
-        if v.len() == 0 || m.x_per_sample <= 0.0 || w == 0 || h == 0 {
+    /// The spans of `deposit` in the global columns `cols` into `sp`: columns `c0..c1`, the rows used (`rmin..=rmax`)
+    /// and the pixel count; None when nothing is drawn.
+    fn spans<S: Samples + ?Sized>(v: &S, m: &Map, cols: Range<usize>, h: usize, sp: &mut Spans) -> Option<Used> {
+        if v.len() == 0 || m.x_per_sample <= 0.0 || cols.is_empty() || h == 0 {
             return None;
         }
-        // first sample of column c: ceil(k_of(c)); per column one min/max over a slice (no per-sample screen math)
-        let k_of = |x: f64| m.ti + (x - m.x0) / m.x_per_sample;
-        let first = |c: i64| (k_of(c as f64).ceil().max(0.0) as usize).min(v.len());
-        let c0 = (((-m.ti) * m.x_per_sample + m.x0).floor() as i64).max(0);
-        let c1 = ((((v.len() as f64 - m.ti) * m.x_per_sample + m.x0).ceil()) as i64).min(w as i64);
-        if c1 <= c0 {
-            return None;
-        }
-        if sp.lo.len() < w {
-            sp.lo.resize(w, i16::MAX);
-            sp.hi.resize(w, i16::MIN);
+        // first sample of column c in global columns (`column_edge`); per column one min/max over a slice (no
+        // per-sample screen math)
+        let first = |c: usize| m.column_edge(c, v.len());
+        let Range { start: c0, end: c1 } = m.reached(v.len(), cols.clone()).filter(|r| !r.is_empty())?;
+        if sp.lo.len() < cols.end {
+            sp.lo.resize(cols.end, i16::MAX);
+            sp.hi.resize(cols.end, i16::MIN);
         }
         let hh = h as i32;
         let (mut rmin, mut rmax, mut pixels) = (usize::MAX, 0usize, 0usize);
         let mut ka = first(c0);
         for c in c0..c1 {
-            let (lo, hi) = (&mut sp.lo[c as usize], &mut sp.hi[c as usize]);
+            let (lo, hi) = (&mut sp.lo[c], &mut sp.hi[c]);
             (*lo, *hi) = (i16::MAX, i16::MIN);
             let kb = first(c + 1);
             if kb <= ka {
@@ -748,7 +749,7 @@ pub mod whole {
             rmax = rmax.max(r1 as usize);
             pixels += (r1 - r0 + 1) as usize;
         }
-        (pixels > 0).then_some((c0 as usize, c1 as usize, rmin, rmax, pixels))
+        (pixels > 0).then_some((c0, c1, rmin, rmax, pixels))
     }
 
     /// `deposit` as it was before the span pass (one scattered write per pixel, one compare chain per sample): the
@@ -1024,6 +1025,76 @@ pub mod whole {
             assert!(cases > 400, "{cases} cases");
         }
 
+        // Break it catches (step 6 of the draw pipeline plan): a band of the picture drawn otherwise than its columns
+        // of the whole picture: boundaries rounded in band-local columns (ichnograph's case: x0 -0.03, 2.03 columns a
+        // sample, a band from column 1), the join of a band's first column lost, or a span written off its band.
+        #[test]
+        fn bands_put_together_are_the_whole_picture() {
+            fn volts(code: u16, (scale, offset): (f32, f32)) -> f32 {
+                (f32::from(code) - 32768.0) * scale - offset
+            }
+            let h = 41usize;
+            let mut cases = 0;
+            for stride in [1, 2, 4] {
+                for groups in [0, 2, 9, 700, 5000] {
+                    let words: Vec<u16> = (0..groups * stride)
+                        .map(|i| {
+                            let g = i / stride;
+                            match (i * 7919) % 97 {
+                                0 => 0,
+                                1 => u16::MAX,
+                                r => (32768 + ((g as f32 / 30.0).sin() * 9000.0) as i32 + r as i32 * 40) as u16,
+                            }
+                        })
+                        .collect();
+                    let bytes: Vec<u8> = words.iter().flat_map(|code| code.to_le_bytes()).collect();
+                    for (ti, xps, x0, w) in [(0.0, 2.03, -0.03, 3), (350.3, 0.37, 48.5, 97), (0.0, 0.1, -0.03, 61)] {
+                        for aligned in [true, false] {
+                            let lane = |k: usize| Lane {
+                                codes: Codes {
+                                    bytes: &bytes,
+                                    words: aligned.then_some(&words[..]),
+                                    stride,
+                                    word: k,
+                                    n: groups,
+                                    affine: ([1.0 / 8192.0, -1.0 / 6000.0, 1.0 / 30_000.0, -1.0 / 8192.0][k], 0.0),
+                                    volt: volts,
+                                },
+                                map: Map { ti, x_per_sample: xps, x0, y_per_volt: [-2.0, 3.0, -5.0, 2.0][k], y0: 20.5 },
+                            };
+                            let lanes: [Option<Lane>; 4] = std::array::from_fn(|k| (k < stride).then(|| lane(k)));
+                            let pre = |k: usize, c: usize, r: usize| (k * 1000 + r * w + c) as u16;
+                            let mut whole: [Vec<u16>; 4] =
+                                std::array::from_fn(|k| (0..w * h).map(|i| pre(k, i % w, i / w)).collect());
+                            deposit_lanes(&mut whole, w, h, &lanes, 24);
+                            let quarter = w.div_ceil(4);
+                            let mut cuts: Vec<Vec<usize>> = (0..=w).map(|c| vec![0, c, w]).collect();
+                            cuts.push((0..4).map(|k| (k * quarter).min(w)).chain([w]).collect());
+                            for cut in cuts {
+                                let mut got: [Vec<u16>; 4] = std::array::from_fn(|_| vec![0; w * h]);
+                                for band in cut.windows(2).map(|b| b[0]..b[1]) {
+                                    let bw = band.len();
+                                    let mut maps: [Vec<u16>; 4] = std::array::from_fn(|k| {
+                                        (0..bw * h).map(|i| pre(k, band.start + i % bw.max(1), i / bw.max(1))).collect()
+                                    });
+                                    deposit_lanes_band(&mut maps, band.clone(), h, &lanes, 24);
+                                    for (g, m) in got.iter_mut().zip(&maps) {
+                                        for r in 0..h {
+                                            g[r * w + band.start..r * w + band.end]
+                                                .copy_from_slice(&m[r * bw..(r + 1) * bw]);
+                                        }
+                                    }
+                                }
+                                assert!(got == whole, "stride {stride} groups {groups} ti {ti} x0 {x0} cut {cut:?}");
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(cases > 1000, "{cases} cases");
+        }
+
         fn compare_code_spans(mut codes: Codes<'_>, words: &[u16]) {
             use oos_dsp::columns;
 
@@ -1057,7 +1128,7 @@ pub mod whole {
                     // Pre-fill with a distinct marker to see which columns were written even when spans returns None.
                     let untouched = (0, -1);
                     let mut rendered = Spans { lo: vec![untouched.0; w], hi: vec![untouched.1; w] };
-                    let result = spans(&codes, &map, w, h, &mut rendered);
+                    let result = spans(&codes, &map, 0..w, h, &mut rendered);
                     let first = portable.first_column();
                     let end = first + portable.rows().len();
                     let mut expected = vec![untouched; w];
@@ -1128,7 +1199,7 @@ pub mod whole {
                                 deposit(&mut b, w, h, &v, &m, wgt);
                                 assert!(a == b, "n {} xps {} ti {} y {} {} wgt {}", n, xps, ti, ypv, y0, wgt);
                                 let mut sp = Spans::default();
-                                if let Some((c0, c1, r0, r1, px)) = spans(&v[..], &m, w, h, &mut sp) {
+                                if let Some((c0, c1, r0, r1, px)) = spans(&v[..], &m, 0..w, h, &mut sp) {
                                     sweeps += (px > sweep_cost(r1 - r0 + 1, c1 - c0)) as usize;
                                 }
                                 cases += 1;
