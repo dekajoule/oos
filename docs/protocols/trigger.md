@@ -430,7 +430,8 @@ window, and `pre` without an edge there. Before, they searched up to half a scre
 the software level lay far from `pre` moved there (on the host from sample 704 to 903.4 of a frame of 1408), and STOP
 kept that origin for every view of the record. The near window is one for all of them: its columns are the screen's over
 the panel's width of 1024 columns (`wave::near_col`), whatever each smooths to (the workers to a column of the map they
-draw into, the record path to one of its 3600 points) and whatever the size of that map (zoom, split windows). Counted
+draw into, the record path to one of its 3600 points) and whatever the size of that map (zoom, split windows, a map
+wider than 1024 columns, whose workers decode the near window alone as on the panel). Counted
 in the record's points it was narrower (608 samples instead of about 2000 on a frame at 10 us/div), so a crossing
 between the two was drawn and not recorded, and STOP moved the trace to the record's origin. The raw screen window of a
 deep record (`deepmeas::deep_raw_frame`, the samples read for the measurements, millions of them) takes the near window

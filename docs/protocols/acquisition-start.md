@@ -416,13 +416,17 @@ admission goes back unused, and its records are counted as they were. Verified o
 arm, the read and a slower trigger come on top. Not yet verified on hardware.
 
 The wait for further records after the first is planned against the screen step a batch is meant for: where its
-admission froze a target, the wait ends when what is left until the batch's source is due, after the first record, is
-over, if that is sooner than 25 ms (`plan::planned_fill_ms`). It is never longer than before, and without a target (no
-admission, no published step clock) it is 25 ms as before, none when one record lasts that long. A batch whose source
-is already due is read with what the ring holds after its first record. As in the source plan, the read itself and a
-slower trigger are not planned yet. Verified on the host against the simulated unit (ten granted, a trigger every 5
-ms: six read without a target, three with the source due 10 ms after the first record, one when it is due at once);
-not yet verified on hardware.
+admission froze a target, the wait is the time left until the batch's source is due, less one record at the fastest
+trigger, if that is shorter than 25 ms (`plan::planned_fill_ms`). It is never longer than before, and without a target
+(no admission, no published step clock) it is 25 ms as before, none when one record lasts that long. A batch whose
+source is already due is read with what the ring holds after its first record. The time left is measured when the
+acquisition is called, before the wait for the first record; the wait starts only after the first record. A first
+record that comes late therefore moves the read past the source deadline by that delay (never more than 25 ms after
+the first record), and a first record already complete when armed ahead loses up to one record period of fill.
+Starting the deadline at the first record is a follow-up (#998). As in the source plan, the read itself and a slower
+trigger are not planned yet. Verified on the host against the simulated unit with a fixed clock (ten granted, a
+trigger every 5 ms: six read without a target, three with the source due 10 ms after the first record, one when it is
+due at once); not yet verified on hardware.
 
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the

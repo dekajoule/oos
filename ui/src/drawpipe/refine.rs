@@ -57,7 +57,8 @@ pub fn refine_edge(
         (None, None, false)
     } else {
         let seek = EdgeSeek::new(crate::wave::sw_trig_level(m, f), hyst, rising, either, half, col);
-        // the near window of a screen column (`wave::near_col`), not of `col`: the record path takes the same one
+        // the near window of a screen column (`wave::near_col`), not of `col`: the record path takes the same one; the
+        // codes path decodes that window only, also on a map wider than the screen's columns (`EdgeSeek::near`)
         let narrow = seek.near(crate::wave::near_col(tdiv * HDIV as f64 / f.dt));
         let (e, any) = refine(if near_only { narrow } else { seek });
         let class = match (e, any) {
