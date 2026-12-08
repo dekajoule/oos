@@ -32,18 +32,22 @@ pub(crate) fn sine_fit_checked<E>(
     }
     let n = (periods * per).floor() as usize;
     let w = 2.0 * std::f64::consts::PI * f * dt;
+    let (sw, cw) = w.sin_cos();
     // normal equations of [sin, cos, 1]
     let (mut ss, mut sc, mut s1, mut cc, mut c1, mut nn) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     let (mut ys, mut yc, mut y1) = (0.0, 0.0, 0.0);
     for (batch, samples) in v[..n].chunks(SAMPLE_BATCH).enumerate() {
         checkpoint()?;
-        let start = batch * SAMPLE_BATCH;
-        for (i, &y) in samples.iter().enumerate() {
-            let k = start + i;
+        // sin and cos of w k: exact at the start of each batch, then turned by w per sample. A sin_cos per sample was
+        // most of the Bandwidth measurement of a deep record (its frequency refinement fits about 5 times the record);
+        // the turn drifts by about 1e-13 over a batch.
+        let (mut s_k, mut c_k) = (w * (batch * SAMPLE_BATCH) as f64).sin_cos();
+        for &y in samples {
+            let (s, c) = (s_k, c_k);
+            (s_k, c_k) = (s * cw + c * sw, c * cw - s * sw);
             if !y.is_finite() {
                 continue;
             }
-            let (s, c) = (w * k as f64).sin_cos();
             let y = y as f64;
             ss += s * s;
             sc += s * c;
@@ -522,6 +526,46 @@ mod tests {
         let (a, _, _) = sine_fit(&noisy, dt, 5000.0).unwrap();
         assert!((a - 0.01).abs() < 5e-4, "{}", a);
         assert!(sine_fit(&v[..100], dt, 1234.0).is_none());
+    }
+
+    /// The fit turns sin and cos by w per sample instead of a `sin_cos` per sample. Over a record of 2^22 samples
+    /// (a bandwidth refinement's longest half at 8M), a frequency not on a bin, a phase far from 0 and gaps of
+    /// non-finite samples, it agrees with the per-sample fit to well under any shown digit.
+    #[test]
+    fn the_turned_fit_matches_a_sin_cos_per_sample() {
+        fn per_sample(v: &[f32], dt: f64, f: f64) -> Option<SineFit> {
+            let n = ((v.len() as f64 * f * dt).floor() / (f * dt)).floor() as usize;
+            let w = 2.0 * PI * f * dt;
+            let mut m = [[0.0; 3]; 3];
+            let mut r = [0.0; 3];
+            for (k, &y) in v[..n].iter().enumerate().filter(|(_, y)| y.is_finite()) {
+                let (s, c) = (w * k as f64).sin_cos();
+                let row = [s, c, 1.0];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        m[i][j] += row[i] * row[j];
+                    }
+                    r[i] += y as f64 * row[i];
+                }
+            }
+            solve3(m, r).map(|[a, b, c]| ((a * a + b * b).sqrt(), b.atan2(a), c))
+        }
+        let dt = 1.6e-9;
+        let f = 100_012.3;
+        let mut v = sine(f, 0.4, 2.9, 0.05, dt, 1 << 22);
+        for (k, x) in v.iter_mut().enumerate() {
+            *x += 0.002 * (((k * 7919) % 101) as f32 / 50.0 - 1.0);
+            if k % 100_003 < 3 {
+                *x = f32::NAN;
+            }
+        }
+        let (a, p, c) = sine_fit(&v, dt, f).unwrap();
+        let (a0, p0, c0) = per_sample(&v, dt, f).unwrap();
+        assert!(
+            (a - a0).abs() < 1e-12 && (p - p0).abs() < 1e-12 && (c - c0).abs() < 1e-12,
+            "{a} {p} {c} / {a0} {p0} {c0}"
+        );
+        assert!((a - 0.4).abs() < 1e-3 && (p - 2.9).abs() < 1e-3, "{a} {p}");
     }
 
     #[test]

@@ -16,13 +16,23 @@ pub struct Kernels {
     pub word_extremes: WordExtremes,
     /// `average`
     pub average: fn(&mut [f32], &[f32], f32),
+    /// `dot16_fixed`
+    pub dot16_fixed: Dot16Fixed,
+    /// `dot16_fixed2`
+    pub dot16_fixed2: Dot16Fixed2,
 }
 
 /// The kernel `word_extremes`: (words, stride, word, a, b) to (smallest, largest).
 pub type WordExtremes = fn(&[u16], usize, usize, usize, usize) -> (u16, u16);
 
+/// The kernel `dot16_fixed`: (samples, taps) to their dot product.
+pub type Dot16Fixed = fn(&[i16; TAPS], &[i16; TAPS]) -> i32;
+
+/// The kernel `dot16_fixed2`: two (samples, taps) pairs to their two dot products.
+pub type Dot16Fixed2 = fn([&[i16; TAPS]; 2], [&[i16; TAPS]; 2]) -> [i32; 2];
+
 /// Every kernel as its reference.
-pub const REFERENCE: Kernels = Kernels { min_max, word_extremes, average };
+pub const REFERENCE: Kernels = Kernels { min_max, word_extremes, average, dot16_fixed, dot16_fixed2 };
 
 /// Minimum and maximum of `s`, NaN skipped (`f32::min`/`max`); (inf, -inf) when empty or all NaN.
 ///
@@ -63,6 +73,40 @@ pub fn average(x: &mut [f32], p: &[f32], a: f32) {
             *x = p + (*x - p) * a;
         }
     }
+}
+
+/// Taps of the fixed-point dot products (`dot16_fixed`): the 2 * 8 neighbours of a `interp::lanczos8_fixed` point.
+pub const TAPS: usize = 16;
+
+/// The dot product of 16 samples and 16 taps of `interp::lanczos8_fixed`: 16-bit products summed in 32 bits, the
+/// halves side by side (the compiler makes widening multiply-adds of it). The sum wraps at 32 bits, so every order of
+/// adding gives the same bits; the grid's inputs never come near it (samples within +-32767, the taps of a phase add
+/// up to less than 2^16 in absolute value).
+///
+/// A faster version gives identical output for every input.
+#[inline(never)]
+pub fn dot16_fixed(s: &[i16; TAPS], w: &[i16; TAPS]) -> i32 {
+    const H: usize = TAPS / 2;
+    let mut acc = [0i32; H];
+    for j in 0..H {
+        acc[j] = (s[j] as i32 * w[j] as i32).wrapping_add(s[j + H] as i32 * w[j + H] as i32);
+    }
+    acc.iter().fold(0i32, |a, &x| a.wrapping_add(x))
+}
+
+/// `dot16_fixed` of two pairs side by side (their multiply-add chains overlap on an in-order core).
+///
+/// A faster version gives identical output for every input.
+#[inline(never)]
+pub fn dot16_fixed2(s: [&[i16; TAPS]; 2], w: [&[i16; TAPS]; 2]) -> [i32; 2] {
+    const H: usize = TAPS / 2;
+    let mut acc = [[0i32; H]; 2];
+    for j in 0..H {
+        for q in 0..2 {
+            acc[q][j] = (s[q][j] as i32 * w[q][j] as i32).wrapping_add(s[q][j + H] as i32 * w[q][j + H] as i32);
+        }
+    }
+    acc.map(|a| a.iter().fold(0i32, |a, &x| a.wrapping_add(x)))
 }
 
 #[cfg(test)]
@@ -110,9 +154,30 @@ mod tests {
         average(&mut [], &[1.0], 0.5);
     }
 
+    // Break it catches: a tap left out or paired with the wrong sample, a pair that is not two single products, a sum
+    // that panics or saturates instead of wrapping at 32 bits.
+    #[test]
+    fn dot16_fixed_sums_every_product_and_wraps() {
+        let s: [i16; TAPS] = std::array::from_fn(|j| j as i16 - 7);
+        let w: [i16; TAPS] = std::array::from_fn(|j| 100 * j as i16 + 3);
+        let want: i32 = (0..TAPS).map(|j| (j as i32 - 7) * (100 * j as i32 + 3)).sum();
+        assert_eq!(dot16_fixed(&s, &w), want);
+        assert_eq!(dot16_fixed(&[0; TAPS], &w), 0);
+        let one: [i16; TAPS] = std::array::from_fn(|j| (j == 11) as i16);
+        assert_eq!(dot16_fixed(&one, &w), 1103);
+        assert_eq!(dot16_fixed2([&s, &one], [&w, &w]), [want, 1103]);
+        // 16 products of 2^30 are 2^34, which wraps to 0; 16 of -(2^30 - 2^15) wrap as i32 does
+        assert_eq!(dot16_fixed(&[i16::MIN; TAPS], &[i16::MIN; TAPS]), 0);
+        let p = i16::MIN as i32 * i16::MAX as i32;
+        assert_eq!(dot16_fixed(&[i16::MIN; TAPS], &[i16::MAX; TAPS]), (0..TAPS).fold(0i32, |a, _| a.wrapping_add(p)));
+    }
+
     #[test]
     fn the_reference_table_holds_the_references() {
         assert_eq!((REFERENCE.min_max)(&[2.0, -1.0]), (-1.0, 2.0));
         assert_eq!((REFERENCE.word_extremes)(&[4, 9, 2], 1, 0, 0, 3), (2, 9));
+        let (s, w) = ([3; TAPS], [-2; TAPS]);
+        assert_eq!((REFERENCE.dot16_fixed)(&s, &w), -96);
+        assert_eq!((REFERENCE.dot16_fixed2)([&s, &w], [&w, &w]), [-96, 64]);
     }
 }
