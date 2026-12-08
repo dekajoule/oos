@@ -411,6 +411,11 @@ impl Ui {
             state.stats.push(Job { row, capture, key, inputs, model, stats_epoch, cached: None });
         }
     }
+    /// The epoch of the measurement statistics: one on at each clear of them (`clear_measurement_statistics` resets
+    /// the catalog's with the others), for the deposit workers' statistics too (`drawpipe::Pipe::set_statistics`).
+    pub(in crate::ui) fn statistics_epoch(&self) -> u64 {
+        self.azr.catalog_measurements.borrow().stats_epoch
+    }
     pub(in crate::ui) fn reset_catalog_statistics(&self) {
         let mut state = self.azr.catalog_measurements.borrow_mut();
         state.stats.clear();

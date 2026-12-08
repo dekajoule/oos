@@ -228,11 +228,38 @@ fn the_first_batch_after_a_reset_counts() {
     b.batch(true);
     b.step();
     assert_eq!(b.cnt("VPP"), 11);
-    // a batch drawn, the reset before its merge: the merge and the next copy come with the same step
+    // a batch drawn, the reset before its merge: the merge and the next copy come with the same step. The batch was
+    // fed before the reset: none of it counts after it (step 8b), the next copy does
     b.batch(true);
     assert_eq!(b.q(":MEASure:STATistic:RESet"), "");
     b.batch(true);
-    assert_eq!(b.cnt("VPP"), 11, "the batch merged after the reset (ten) and the next copy");
+    assert_eq!(b.cnt("VPP"), 1, "the next copy, not the batch of before the reset");
     b.step();
-    assert_eq!(b.cnt("VPP"), 20, "and that batch's other nine");
+    assert_eq!(b.cnt("VPP"), 10, "and that batch's other nine: each frame of it once");
+}
+
+// Break it catches (draw-pipeline plan, step 8b: results of an older statistics epoch are never folded into a newer
+// one): a batch fed before a reset and merged after it counted in the statistics that start at the reset. The reset
+// forgets which rows the batch's newest counted in from its copy (`Tally`), so its stale newest counted again with the
+// other nine. And a batch fed after the reset counts each frame once.
+#[test]
+fn a_batch_fed_before_a_reset_counts_nothing_after_it() {
+    let mut b = Bench::new(1e-6, &["VPP"]);
+    b.own();
+    b.batch(true);
+    b.step();
+    assert_eq!(b.cnt("VPP"), 11);
+    // drawn, its copy counted, the reset before its merge
+    b.batch(true);
+    assert_eq!(b.cnt("VPP"), 12);
+    assert_eq!(b.q(":MEASure:STATistic:RESet"), "");
+    b.step();
+    b.step();
+    // the record shown is measured again after the reset (the record path's own count); of the batch nothing
+    assert_eq!(b.cnt("VPP"), 1, "the batch of before the reset left out, its newest too");
+    assert_eq!(b.ui.counts.used, 21, "it is still in the picture");
+    b.batch(true);
+    assert_eq!(b.cnt("VPP"), 2, "the copy of the newest of the next batch");
+    b.step();
+    assert_eq!(b.cnt("VPP"), 11, "and the other nine: each frame once");
 }

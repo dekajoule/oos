@@ -529,7 +529,7 @@ fn a_batch_is_published_whole_once_its_last_share_is_drawn() {
     assert_eq!((rec.accounted(), ledger.lateness()), (false, (0, 0)));
     // the last share drawn and staged, the batch let go by its last holder: whole, published at once in one piece
     let v = pipe.view_now().0.expect("a view");
-    let mut a = take_set(&pipe.mail, &mut None, &v).expect("a set");
+    let mut a = take_set(&pipe.mail, &mut None, &v, 0).expect("a set");
     draw_range(&fed, &lease, r, &v, &mut a, &mut Frame::default(), c);
     drop(lease);
     drop(stage(&pipe.mail, fed.id, a, c));

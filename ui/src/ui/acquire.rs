@@ -745,6 +745,8 @@ impl Ui {
             let t1 = std::time::Instant::now();
             let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
             p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
+            // the statistics of batches fed before a clear of the statistics are left out (`drawpipe::stats_epoch`)
+            p.set_statistics(self.statistics_epoch());
             let phz = zoom.is_some().then_some(&mut self.phz);
             let d = p.merge(&mut self.ph, phz, &mut take.renew, &mut self.fast.edges, &mut self.fast.off);
             // the Average's runs of before are folded by no step of this mode
@@ -764,6 +766,7 @@ impl Ui {
     /// accounted, without drawing them, as the stopped picture is the newest record's (`step_stopped_redraw`). A batch
     /// not whole yet is left out by a later stopped step, as one of another view.
     fn commit_stopped(&mut self, p: &crate::drawpipe::Pipe) {
+        p.set_statistics(self.statistics_epoch());
         let d = p.commit_stopped(&mut self.fast.edges, &mut self.fast.off);
         self.fold_merged(&d);
         self.counts.used += d.frames;

@@ -1977,3 +1977,6 @@ mod newest;
 
 // The frame-loop tests of the whole-batch barrier (step 3c).
 mod barrier;
+
+// The statistics epoch of the drawers' statistics (step 8b).
+mod epoch;
