@@ -778,6 +778,22 @@ those views. Proof: host tests `ui/src/drawpipe/grant_tests.rs::a_fresh_arm_in_t
 and `ui/src/board/dho/hw/grant_tests.rs::a_fresh_arm_without_arming_ahead_asks_in_the_place_of_one`. Not verified on
 hardware.
 
+**The newest as stand-in for a late batch.** The unit run of the newest inside its batch (2026-12-08, DHO924S) raised
+records/s (4 ch 1 µs +24-30 %) but also the late steps: 8 % at 1 ch 1 µs Dots On, 15 % at 4 ch 1 µs, 12-17 % in the
+200/500 µs gate views, against 0.1-0.7 % with the early-newest route (verified on the unit). The cause is the barrier,
+not the newest's own cost: a merge shows a batch only whole, and a batch whose last share is drawn after the step's
+merge shows a step later; with the barrier alone the one view admitted then (1 ch 1 µs Auto) already went from 0.2 % to
+5.1 % late steps. The early-newest route covered those steps in the other views, as the screen drew each batch's newest
+in the step it came. Now the screen draws the copy of a newest the workers draw as the stand-in for its batch when the
+step's merge brought no batch while the workers still draw theirs and the picture is replaced by the next record
+(minimum persistence, nothing drawn yet that step). The merge that brings the batch swaps its maps in and replaces the
+stand-in, so the record is in that picture once; the stand-in is counted by its batch only, its trigger statistics too,
+and the batch's merge is still accounted late (`Ledger::presented`). Under a longer persistence the copy is not drawn:
+it would be in the picture twice. Changed: a step whose batch is late shows the newest record alone instead of the
+picture before, as the early-newest route did. Proof: host tests `ui/src/drawpipe/tests/newest.rs`
+(`a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows`, minimum and infinite persistence) and
+`ui/src/ui/acquire.rs` (`only_a_drawn_new_frame_makes_a_step_new`). Not verified on hardware.
+
 Left for 3c: Single and stopped records through the same publication; a `tools/compare-base.sh` case with workers;
 the planned fill wait in place of the fixed 25 ms (`plan::fill_wait_ms`; its call in the board's batch pass,
 `hw.rs`, is outside this step's files so far).
