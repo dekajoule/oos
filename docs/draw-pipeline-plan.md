@@ -899,12 +899,16 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   (`Ledger::step_for`), and works its source's deadline back from the step's start by the drawing's lead smoothed by
   an eighth a batch, so the place of the read in the step does not follow the backlog's scatter. ADR 0088 decision 3
   still allows several batches a step; the admission no longer produces them while it aims.
-- **The source plan without the fill.** `pipe::Source` is one record and the measured read (`plan::ReadCost`); the
-  25 ms fill is no longer planned in, as the fill ends at the deadline: with it every batch was aimed a step late.
+- **The source plan without the fill.** `pipe::Source` is one record and its measured read (`plan::ReadCost`, a
+  record's share); the 25 ms fill is no longer planned in, as the fill ends at the deadline: with it every batch was
+  aimed a step late. The read of the last batch in its place aimed a compressed batch, whose read (the play of every
+  sample) is longer than a step, two steps ahead (Dots Auto on the unit: 13.8 pictures a second of 66 to 264 records).
 - **The fill to the slot, planned at the first record.** The board takes the deadline once on its own clock when it
   calls the acquisition, and plans the fill when the first record is there (`seq::acquire_batch_planned`,
-  `plan::planned_fill`): the time left less the measured read, 4 to 50 ms, held when the ring is full sooner. Without
-  a target, and for records of 25 ms or more, the rule as before.
+  `plan::planned_fill`): the time left less the measured read of the records in the ring, taken off as they come
+  (`seq::Fill::end_us`), at least 4 ms, held when the ring is full sooner. Without a target, and for records of 25 ms
+  or more, the rule as before. Where the grant bounds the batch the lock reads one grant a step (Dots On at the
+  reference view: 844 records a second against 1,194 before).
 - **The acquisition thread draws only while it waits for the funding,** and hands that on before the read; it no
   longer draws while the ring fills, so its read keeps its slot and the batch before is published without waiting for
   the next read (the reference's thread never draws).

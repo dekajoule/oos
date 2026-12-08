@@ -90,17 +90,30 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     stop: impl Fn() -> bool,
     idle: impl FnMut() -> bool,
 ) -> Result<u32, Error> {
-    let fill = |_| Fill { wait_us: wait_ms * 1000, hold: false };
+    let fill = |_| Fill { wait_us: wait_ms * 1000, hold: false, frame_ns: 0, least_us: 0 };
     acquire_batch_planned(st, s, p, bar, c2h, dma, clock, armed, fill, log, stop, idle)
 }
 
 /// The wait for further frames after the first one of a batch (`acquire_batch_planned`): `wait_us` from the first,
-/// and with `hold` the whole of it, also once the ring holds every frame armed, so that the read starts at a planned
-/// time (a slot) and not when the ring is full.
+/// less `frame_ns` for each frame in the ring but not below `least_us` (`end_us`), and with `hold` the whole of it,
+/// also once the ring holds every frame armed, so that the read starts at a planned time (a slot) and not when the
+/// ring is full. `frame_ns` is the read of one frame: where the read takes as long as the frames it reads (the FPGA
+/// plays every sample of a compressed record), a ring that holds more ends its fill sooner, and the read still ends
+/// `wait_us` after the first frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fill {
     pub wait_us: u64,
     pub hold: bool,
+    pub frame_ns: u64,
+    pub least_us: u64,
+}
+
+impl Fill {
+    /// How long after the first frame the fill ends while the ring holds `count` frames.
+    pub fn end_us(&self, count: u32) -> u64 {
+        let read_us = (count as u64).saturating_mul(self.frame_ns) / 1000;
+        self.wait_us.saturating_sub(read_us).max(self.least_us)
+    }
 }
 
 /// `acquire_batch_on` whose fill is planned when the first frame is there: `fill` is called once, with `clock`'s time
@@ -134,9 +147,9 @@ pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock
         }
     }
     let t = clock.now_us();
-    let Fill { wait_us, hold } = fill(t);
+    let fill = fill(t);
     let mut count = bar.rd(0x4010).wrapping_add(1).min(nf);
-    while (count < nf || hold) && clock.now_us() - t < wait_us {
+    while (count < nf || fill.hold) && clock.now_us() - t < fill.end_us(count) {
         if !idle() {
             clock.sleep_us(200);
         }

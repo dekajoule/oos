@@ -854,9 +854,9 @@ impl<P: port::Port> Loop<P> {
             changed,
             || false,
         );
-        if got.is_ok() {
+        if let Ok(count) = got {
             mark.lap_in(crate::stages::Stage::Read, self.batch.clocks);
-            slot.read_done(&mut self.armed.read, stamp, self.clock.now_us());
+            slot.read_done(&mut self.armed.read, stamp, self.clock.now_us(), count);
         }
         let batch_ms = since(self.clock.now_us(), t_batch).as_secs_f32() * 1e3;
         if let Some(x) = pipe {

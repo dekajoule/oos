@@ -157,7 +157,7 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
 ) {
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
-    let read_us = armed.read.planned_us(stamp);
+    let read_us = armed.read.planned_us(stamp, 1);
     let reserved = match admitting(&next, false) {
         Some(x) => match admit(&next, p, x, (true, read_us)) {
             Some((frames, r)) => {
@@ -243,31 +243,35 @@ pub(super) const SLOT_MAX_US: u64 = 2 * FILL_MS * 1000;
 /// The fill of a batch of the record `p`, planned when its first record is there, `now_us` (ADR 0088 decision 1;
 /// draw-pipeline plan, step 3d, the locked cadence; #998). Where its admission froze a target, `due_us` is the time
 /// its source is due, on the same clock: taken from the workers' deadline once, when the acquisition is called, so
-/// that a late first record shortens the fill instead of moving the read. The fill then ends the measured read
-/// (`read_us`) before that, at the batch's slot, and holds to it when the ring is full sooner, so the batch reads at
-/// the same place in every step and holds the records of one step's time (at least `FILL_MIN_US`, at most
-/// `SLOT_MAX_US`). Without a target (no admission, no published step clock), or where one record lasts as long as the
-/// rule's wait (`fill_wait_ms` is 0), the rule as before: 25 ms, or none, not held.
+/// that a late first record shortens the fill instead of moving the read. The fill then ends the planned read
+/// (`read`: `ReadCost::plan`, a fixed time and one a record) before that, at the batch's slot, and holds to it when the
+/// ring is full sooner, so the batch reads at the same place in every step and holds the records of one step's time
+/// (at least `FILL_MIN_US`; the slot at most `SLOT_MAX_US` after the first record). The read of the records in the
+/// ring is taken off as they come (`seq::Fill::end_us`): a read as long as its records (live compression, where the
+/// FPGA plays every sample) does not take a fill planned with the read of a smaller batch past the slot. Without a
+/// target (no admission, no published step clock), or where one record lasts as long as the rule's wait
+/// (`fill_wait_ms` is 0), the rule as before: 25 ms, or none, not held.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn planned_fill(p: &hz::Params, due_us: Option<u64>, now_us: u64, read_us: u64) -> seq::Fill {
+pub(super) fn planned_fill(p: &hz::Params, due_us: Option<u64>, now_us: u64, read: (u64, u64)) -> seq::Fill {
     let rule = fill_wait_ms(p) * 1000;
+    let (fixed_us, frame_ns) = read;
     match due_us {
         Some(due) if rule > 0 => {
-            let left = due.saturating_sub(now_us).saturating_sub(read_us);
-            seq::Fill { wait_us: left.clamp(FILL_MIN_US, SLOT_MAX_US), hold: true }
+            let left = due.saturating_sub(now_us).saturating_sub(fixed_us);
+            seq::Fill { wait_us: left.clamp(FILL_MIN_US, SLOT_MAX_US), hold: true, frame_ns, least_us: FILL_MIN_US }
         }
-        _ => seq::Fill { wait_us: rule, hold: false },
+        _ => seq::Fill { wait_us: rule, hold: false, frame_ns: 0, least_us: 0 },
     }
 }
 
 /// One batch's fill against its slot (`planned_fill`): the source's deadline on the acquisition thread's clock, taken
-/// once when the acquisition is called, the read planned then, and the end of a held fill, after which the rest of the
-/// call is the read (`read_done`).
+/// once when the acquisition is called, the read planned then, and a held fill with its first record's time, after
+/// whose end the rest of the call is the read (`read_done`).
 #[cfg(any(target_os = "linux", test))]
 pub(super) struct Slot {
     due_us: Option<u64>,
-    read_us: u64,
-    end_us: std::cell::Cell<Option<u64>>,
+    read: (u64, u64),
+    held: std::cell::Cell<Option<(u64, seq::Fill)>>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -275,57 +279,67 @@ impl Slot {
     /// The slot of the batch `armed` with the settings `stamp`, its acquisition called at `now_us`.
     pub(super) fn new(armed: &Armed, stamp: u64, now_us: u64) -> Slot {
         let due_us = armed.source_left_ns().map(|left| now_us + left / 1000);
-        Slot { due_us, read_us: armed.read.planned_us(stamp), end_us: Default::default() }
+        Slot { due_us, read: armed.read.plan(stamp), held: Default::default() }
     }
 
     /// The fill of a batch of the record `p`, its first record there at `now_us`.
     pub(super) fn fill(&self, p: &hz::Params, now_us: u64) -> seq::Fill {
-        let f = planned_fill(p, self.due_us, now_us, self.read_us);
-        self.end_us.set(f.hold.then_some(now_us + f.wait_us));
+        let f = planned_fill(p, self.due_us, now_us, self.read);
+        self.held.set(f.hold.then_some((now_us, f)));
         f
     }
 
-    /// The batch was read by `now_us`: after a held fill, its read is measured into `read`.
-    pub(super) fn read_done(&self, read: &mut ReadCost, stamp: u64, now_us: u64) {
-        if let Some(end) = self.end_us.get() {
-            read.took(stamp, now_us.saturating_sub(end));
+    /// The batch of `count` records was read by `now_us`: after a held fill, its read is measured into `read`.
+    pub(super) fn read_done(&self, read: &mut ReadCost, stamp: u64, now_us: u64, count: u32) {
+        if let Some((first, f)) = self.held.get() {
+            read.took(stamp, now_us.saturating_sub(first + f.end_us(count)), count);
         }
     }
 }
 
-/// The read of a batch, from the end of its fill to the end of its read-out (us), as measured on batches of the same
-/// settings: smoothed by a quarter a batch with the mean deviation, planned as the mean and twice the deviation.
-/// Cold (none measured yet under these settings) `COLD_US`. Measured on held fills only (`planned_fill`), whose end the
-/// board knows.
+/// The read of a batch, from the end of its fill to the end of its read-out, as measured on batches of the same
+/// settings, a record's share of it (ns): smoothed by a quarter a batch with the mean deviation, planned as the mean
+/// and twice the deviation for each record read. A read is as long as its records: raw, their bytes over the C2H
+/// stream; compressed, the FPGA's play of every sample (docs/fork/compress.md), which a 70 k record at 5 us/div makes
+/// longer than a step from some hundred records on (#998, the unit's Dots Auto). Cold (none measured yet under these
+/// settings) `COLD_US` a batch. Measured on held fills only (`planned_fill`), whose end the board knows.
 #[derive(Default)]
 pub(super) struct ReadCost {
     stamp: u64,
-    mean_us: u64,
-    dev_us: u64,
+    mean_ns: u64,
+    dev_ns: u64,
 }
 
 impl ReadCost {
-    /// The planned read before anything is measured under new settings. A batch of a few MB reads for longer (775 kB
-    /// took 8.6 ms, docs/protocols/acquisition-start.md): its source is late by the difference until it is measured,
-    /// after the first held fill.
+    /// The planned read of a batch before anything is measured under new settings. A batch of a few MB reads for
+    /// longer (775 kB took 8.6 ms, docs/protocols/acquisition-start.md): its source is late by the difference until
+    /// it is measured, after the first held fill.
     pub(super) const COLD_US: u64 = 2_000;
 
-    pub(super) fn planned_us(&self, stamp: u64) -> u64 {
-        match (self.stamp == stamp, self.mean_us) {
-            (true, m @ 1..) => m + 2 * self.dev_us,
-            _ => Self::COLD_US,
+    /// The read planned under the settings `stamp` (`planned_fill`): a fixed time (us) and one a record (ns).
+    pub(super) fn plan(&self, stamp: u64) -> (u64, u64) {
+        match (self.stamp == stamp, self.mean_ns) {
+            (true, m @ 1..) => (0, m + 2 * self.dev_ns),
+            _ => (Self::COLD_US, 0),
         }
     }
 
-    /// A read of a batch of the settings `stamp` took `us`.
-    pub(super) fn took(&mut self, stamp: u64, us: u64) {
-        if self.stamp != stamp || self.mean_us == 0 {
-            *self = ReadCost { stamp, mean_us: us.max(1), dev_us: 0 };
+    /// The read planned for `frames` records under the settings `stamp` (us).
+    pub(super) fn planned_us(&self, stamp: u64, frames: u32) -> u64 {
+        let (fixed_us, frame_ns) = self.plan(stamp);
+        fixed_us + (frames as u64 * frame_ns).div_ceil(1000)
+    }
+
+    /// A read of `frames` records of the settings `stamp` took `us`.
+    pub(super) fn took(&mut self, stamp: u64, us: u64, frames: u32) {
+        let ns = (us * 1000 / frames.max(1) as u64).max(1);
+        if self.stamp != stamp || self.mean_ns == 0 {
+            *self = ReadCost { stamp, mean_ns: ns, dev_ns: 0 };
             return;
         }
-        let d = us.abs_diff(self.mean_us);
-        self.mean_us = ((3 * self.mean_us + us) / 4).max(1);
-        self.dev_us = (3 * self.dev_us + d) / 4;
+        let d = ns.abs_diff(self.mean_ns);
+        self.mean_ns = ((3 * self.mean_ns + ns) / 4).max(1);
+        self.dev_ns = (3 * self.dev_ns + d) / 4;
     }
 }
 
@@ -337,7 +351,10 @@ pub(super) fn record_ns(p: &hz::Params) -> u64 {
 }
 
 /// The board's plan of the source of a batch of the record `p` (`pipe::Source`): one record's duration and the read
-/// planned (`ReadCost::planned_us`, in us).
+/// planned for it (`ReadCost::planned_us` of one record, in us): the least batch, so that the step a batch is meant
+/// for is the earliest its first record and read can make, and its fill takes what the slot leaves (`planned_fill`).
+/// A read of the last batch's records would aim a read longer than a step two steps ahead, and the batch, filled to
+/// that slot, would read longer again (#998, Dots Auto on the unit: 13.8 batches a second).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn source(p: &hz::Params, read_us: u64) -> crate::board::pipe::Source {
     crate::board::pipe::Source { record_ns: record_ns(p), read_ns: read_us * 1000 }
@@ -408,7 +425,7 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     changed: impl Fn() -> bool,
 ) -> bool {
     let mut funded = None;
-    let read_us = armed.read.planned_us(stamp);
+    let read_us = armed.read.planned_us(stamp, 1);
     let free = || match ahead {
         true => armed.reserved.fund(),
         false => {

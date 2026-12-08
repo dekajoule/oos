@@ -125,7 +125,7 @@ fn a_planned_fill_is_asked_at_the_first_record_and_a_held_one_reads_at_its_time(
     let mut asked = None;
     let fill = |now_us| {
         asked = Some(now_us);
-        Fill { wait_us: 12_000, hold: true }
+        Fill { wait_us: 12_000, hold: true, frame_ns: 0, least_us: 0 }
     };
     let r = acquire_batch_planned(
         &mut st,
@@ -147,6 +147,42 @@ fn a_planned_fill_is_asked_at_the_first_record_and_a_held_one_reads_at_its_time(
     assert!(asked >= ready_us && asked - ready_us < 250, "asked at {asked} us, first ready at {ready_us} us");
     let fill_us = readout_us - ready_us;
     assert!((12_000..=12_250).contains(&fill_us), "held to its time: read {fill_us} us after the first");
+}
+
+// Break it catches (#998, a read as long as its frames): a held fill whose end does not move earlier with the frames in
+// the ring (its read then ends late by their read), or one that ends below its least.
+#[test]
+fn a_held_fill_ends_sooner_by_the_read_of_the_frames_in_the_ring() {
+    let s = Settings { tdiv: 1e-6, frames: 10, window: None, ..Settings::default() };
+    let read = |least_us: u64| {
+        let mut st = State::handover(1, None);
+        let p = st.configure(&s, None, None).unwrap().1;
+        // a trigger every millisecond, a read of a millisecond a frame: due 12 ms after the first, the fill ends when
+        // the frames it holds then are read by that time, at 6 ms with 7 frames
+        let (u, mut bar, mut c2h, mut clock) = unit(scene(&p, 1_000));
+        let mut dma = DmaBuf::new();
+        let fill = |_| Fill { wait_us: 12_000, hold: true, frame_ns: 1_000_000, least_us };
+        let r = acquire_batch_planned(
+            &mut st,
+            &s,
+            &p,
+            &mut bar,
+            &mut c2h,
+            &mut dma,
+            &mut clock,
+            false,
+            fill,
+            |_| {},
+            || false,
+            || false,
+        );
+        let (ready_us, readout_us) = ready_and_readout_us(&u.borrow().trace);
+        (r.expect("read"), readout_us - ready_us)
+    };
+    let (count, fill_us) = read(0);
+    assert!((6..=7).contains(&count) && (5_500..=6_500).contains(&fill_us), "{} frames after {} us", count, fill_us);
+    let (count, fill_us) = read(9_000);
+    assert!(count == 10 && (9_000..=9_250).contains(&fill_us), "the least: {} frames after {} us", count, fill_us);
 }
 
 fn ready_and_readout_us(events: &[Event]) -> (i128, i128) {

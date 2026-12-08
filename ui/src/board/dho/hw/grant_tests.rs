@@ -729,7 +729,7 @@ fn the_fill_ends_at_the_batch_s_slot_on_the_unit_s_clock() {
         // (the stub's 0 is no target: already due is 1 ns)
         r.workers.source_left.store(due_ms.map_or(0, |d| (d * 1_000_000).max(1)), Relaxed);
         let stamp = r.l.armed.as_ref().map_or(0, |a| a.1);
-        let planned = r.l.armed.read.planned_us(stamp);
+        let planned = r.l.armed.read.planned_us(stamp, 1);
         r.u.borrow_mut().trace.clear();
         let t0 = r.u.borrow().now_us();
         r.l.pass();
@@ -761,37 +761,49 @@ fn the_fill_ends_at_the_batch_s_slot_on_the_unit_s_clock() {
 }
 
 // Break it catches (#998): the first record's wait taken out of the fill twice or not at all, a fill below the least
-// or above the most, a slot planned for a record as long as the rule's wait, or a held fill without a target.
+// or above the most, a slot planned for a record as long as the rule's wait, a held fill without a target, or a read
+// a record not handed to the fill (a ring that holds more would read past the slot).
 #[test]
 fn the_planned_fill_is_what_is_left_to_the_slot() {
     use oos_hal::dho::seq::Fill;
     let p = |tdiv_s: f64| oos_hal::dho::hz::prep(3, (tdiv_s * 1e15) as i128, 100_000, 0);
     let fast = p(1e-6);
     let rule = plan::FILL_MS * 1000;
-    assert_eq!(plan::planned_fill(&fast, None, 7, 2_000), Fill { wait_us: rule, hold: false }, "no target: the rule");
+    let held = |wait_us, frame_ns| Fill { wait_us, hold: true, frame_ns, least_us: plan::FILL_MIN_US };
+    let cold = (2_000, 0);
+    let no_target = Fill { wait_us: rule, hold: false, frame_ns: 0, least_us: 0 };
+    assert_eq!(plan::planned_fill(&fast, None, 7, cold), no_target, "no target: the rule");
     // due at 31 ms, the first record at 3 ms, a read of 2 ms: 26 ms, held
-    assert_eq!(plan::planned_fill(&fast, Some(31_000), 3_000, 2_000), Fill { wait_us: 26_000, hold: true });
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 3_000, cold), held(26_000, 0));
     // the same slot with the first record 9 ms late: the fill is shorter by that, the read stays at the slot
-    assert_eq!(plan::planned_fill(&fast, Some(31_000), 12_000, 2_000), Fill { wait_us: 17_000, hold: true });
-    let least = Fill { wait_us: plan::FILL_MIN_US, hold: true };
-    assert_eq!(plan::planned_fill(&fast, Some(31_000), 40_000, 2_000), least, "past due: the least");
-    let most = Fill { wait_us: plan::SLOT_MAX_US, hold: true };
-    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, 2_000), most, "far due: the most");
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 12_000, cold), held(17_000, 0));
+    let least = held(plan::FILL_MIN_US, 0);
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 40_000, cold), least, "past due: the least");
+    let most = held(plan::SLOT_MAX_US, 0);
+    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, cold), most, "far due: the most");
+    // a read of 0.3 ms a record: the slot 28 ms after the first record, less 0.3 ms for each record in the ring, so
+    // that with 40 the fill ends at 16 ms and their read at the slot; not below the least
+    let f = plan::planned_fill(&fast, Some(31_000), 3_000, (0, 300_000));
+    assert_eq!(f, held(28_000, 300_000));
+    assert_eq!((f.end_us(1), f.end_us(40), f.end_us(100)), (27_700, 16_000, plan::FILL_MIN_US));
     // a record as long as the rule's wait has no slot and no fill
-    assert_eq!(plan::planned_fill(&p(5e-3), Some(31_000), 0, 0), Fill { wait_us: 0, hold: false });
+    let none = Fill { wait_us: 0, hold: false, frame_ns: 0, least_us: 0 };
+    assert_eq!(plan::planned_fill(&p(5e-3), Some(31_000), 0, (0, 0)), none);
 }
 
-// Break it catches (#998): a read cost that keeps another settings' reads, plans the mean alone (half the reads late)
-// or does not follow a dearer read.
+// Break it catches (#998): a read cost that keeps another settings' reads, plans the mean alone (half the reads late),
+// does not follow a dearer read, or plans a batch's read whatever its records (a read as long as its records: the
+// FPGA plays every sample of a compressed one).
 #[test]
 fn the_read_cost_follows_the_reads_of_its_settings() {
     let mut c = plan::ReadCost::default();
-    assert_eq!(c.planned_us(1), plan::ReadCost::COLD_US, "cold");
-    c.took(1, 6_000);
-    assert_eq!(c.planned_us(1), 6_000);
-    c.took(1, 10_000);
-    assert_eq!(c.planned_us(1), 7_000 + 2 * 1_000, "the mean and twice the deviation");
-    assert_eq!(c.planned_us(2), plan::ReadCost::COLD_US, "other settings: cold");
-    c.took(2, 1_000);
-    assert_eq!(c.planned_us(2), 1_000, "measured anew");
+    assert_eq!((c.plan(1), c.planned_us(1, 50)), ((plan::ReadCost::COLD_US, 0), plan::ReadCost::COLD_US), "cold");
+    c.took(1, 6_000, 20);
+    assert_eq!((c.plan(1), c.planned_us(1, 20), c.planned_us(1, 40)), ((0, 300_000), 6_000, 12_000), "a record's");
+    c.took(1, 10_000, 20);
+    assert_eq!(c.planned_us(1, 20), 7_000 + 2 * 1_000, "the mean and twice the deviation");
+    assert_eq!(c.plan(2), (plan::ReadCost::COLD_US, 0), "other settings: cold");
+    c.took(2, 1_000, 4);
+    assert_eq!(c.planned_us(2, 4), 1_000, "measured anew");
+    assert_eq!(c.planned_us(2, 1), 250, "the least batch, one record");
 }

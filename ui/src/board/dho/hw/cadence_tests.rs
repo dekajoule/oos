@@ -13,20 +13,46 @@
 //! A merge at each step's start shows the batches published since the merge before (minimum persistence, the 3c
 //! barrier); a step with none keeps its picture. Scatter from a fixed sequence: the read +-0.1 ms, the intake +-0.2
 //! ms, the drawing +-1 ms, the backlog the workers' lead is worked back from 0 to 9 records.
+//! Two views more as the unit showed them (`AUTO`, `ON`): Dots Auto under live compression, whose read the FPGA's play
+//! of every sample makes as long as its records, and Dots On, whose batch its grant bounds.
 
 use super::plan;
 use crate::drawpipe::ledger::{self, Ledger};
 use crate::pacing::Snapshot;
 
 const PERIOD_US: u64 = 30_770;
-const TRIGGER_US: u64 = 1_020;
-const GRANT: u64 = 57;
-const COST_US: u64 = 300;
 const WORKERS: u64 = 3;
-const INTAKE_US: u64 = 500;
-const ARM_US: u64 = 100;
 const STEPS: u64 = 340;
 const WARM: u64 = 20;
+
+/// A view of the model: a record in the ring every `trigger_us` from the arm on, `grant` records admitted, drawn at
+/// `cost_us` each (one worker), read in `read_us` and `frame_us` more a record, taken in `intake_us`, and armed
+/// `arm_us` before the call after the intake of the batch before.
+struct View {
+    trigger_us: u64,
+    grant: u64,
+    cost_us: u64,
+    read_us: u64,
+    frame_us: u64,
+    intake_us: u64,
+    arm_us: u64,
+}
+
+/// The view of the author's model (the module's head).
+const MODEL: View =
+    View { trigger_us: 1_020, grant: 57, cost_us: 300, read_us: 300, frame_us: 20, intake_us: 500, arm_us: 100 };
+
+/// Dots Auto at the reference view as the unit showed it with #1016 (some 110 records a batch, 16.5 batches a second,
+/// the 25 ms fill): live compression (k 15, 9.4 kB a record), armed fresh each batch, the ring filling every 0.22 ms,
+/// and a read the FPGA's play of every sample bounds (70 k samples at some 250 MSa/s: 0.28 ms a record), longer than a
+/// step from some 105 records on.
+const AUTO: View =
+    View { trigger_us: 220, grant: 250, cost_us: 100, read_us: 1_000, frame_us: 280, intake_us: 2_000, arm_us: 600 };
+
+/// Dots On at the reference view as the unit showed it: raw records (141 kB) read at some 170 MB/s (0.83 ms a record),
+/// 26 granted, armed ahead.
+const ON: View =
+    View { trigger_us: 220, grant: 26, cost_us: 2_400, read_us: 300, frame_us: 830, intake_us: 500, arm_us: 100 };
 
 /// What a run gave: records of each new picture, reads, steps, batches published after their target, merges of two
 /// batches or more, steps that kept their picture.
@@ -70,10 +96,23 @@ impl Scatter {
     }
 }
 
-/// One run from the trigger phase `phase_us`, `locked` with this change's fill and aim, else as main was before it:
-/// the fill planned when the acquisition is called, up to 25 ms after the first record, ended early where the source's
-/// deadline is sooner, never held; the target from the source plan with the 25 ms fill, several batches a step.
-fn run(phase_us: u64, locked: bool) -> Model {
+/// The end of the fill `fill` from the first record at `first`, records every `trigger_us`, `grant` armed: the HAL's
+/// loop (`seq::acquire_batch_planned`), a look at the ring every 200 us, and the records in it then.
+fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, grant: u64) -> (u64, u64) {
+    let mut now = first;
+    loop {
+        let count = ((now - first) / trigger_us + 1).min(grant);
+        if !((count < grant || fill.hold) && now - first < fill.end_us(count as u32)) {
+            return (now, count);
+        }
+        now += 200;
+    }
+}
+
+/// One run of `v` from the trigger phase `phase_us`, `locked` with this change's fill and aim, else as main was before
+/// it: the fill planned when the acquisition is called, up to 25 ms after the first record, ended early where the
+/// source's deadline is sooner, never held; the target from the source plan with the 25 ms fill, several batches a step.
+fn run(v: &View, phase_us: u64, locked: bool) -> Model {
     let p = oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(5e-6), 0, 0);
     let record_us = plan::record_ns(&p) / 1000;
     let (ledger, mut read_cost, mut s) = (Ledger::new(), plan::ReadCost::default(), Scatter(phase_us + 1));
@@ -88,34 +127,31 @@ fn run(phase_us: u64, locked: bool) -> Model {
     let mut armed_at = PERIOD_US;
     while armed_at < start(STEPS + 2) {
         // the admission, at the arm: the workers' lead over the grant and a scattered backlog, their target
-        let lead_us = (GRANT + s.us(5, 4)) * COST_US / WORKERS;
-        let read_planned = read_cost.planned_us(1);
+        let lead_us = (v.grant + s.us(5, 4)) * v.cost_us / WORKERS;
         let (target, lead_us) = if locked {
-            let pre = (record_us + read_planned + lead_us) * 1000;
+            let pre = (record_us + read_cost.planned_us(1, 1) + lead_us) * 1000;
             let t = ledger::target(snap(armed_at), armed_at * 1000, pre).expect("a step clock");
             let (t, lead) = ledger.step_for(t, lead_us * 1000);
             (t, lead / 1000)
         } else {
-            let pre = (record_us + (GRANT - 1) * record_us).min(record_us + 25_000) + lead_us;
+            let pre = (record_us + (v.grant - 1) * record_us).min(record_us + 25_000) + lead_us;
             (ledger::target(snap(armed_at), armed_at * 1000, pre * 1000).expect("a step clock"), lead_us)
         };
         let due = start(target).saturating_sub(lead_us);
-        let call = armed_at + ARM_US;
+        let call = armed_at + v.arm_us;
         // the first record after the arm
-        let first = (call.saturating_sub(phase_us)).div_ceil(TRIGGER_US) * TRIGGER_US + phase_us + record_us;
+        let first = (call.saturating_sub(phase_us)).div_ceil(v.trigger_us) * v.trigger_us + phase_us + record_us;
         let fill = if locked {
-            plan::planned_fill(&p, Some(due), first, read_planned)
+            plan::planned_fill(&p, Some(due), first, read_cost.plan(1))
         } else {
             let wait = (25_000u64).min(due.saturating_sub(call).saturating_sub(record_us));
-            oos_hal::dho::seq::Fill { wait_us: wait, hold: false }
+            oos_hal::dho::seq::Fill { wait_us: wait, hold: false, frame_ns: 0, least_us: 0 }
         };
-        let full = first + (GRANT - 1) * TRIGGER_US;
-        let end = if fill.hold { first + fill.wait_us } else { (first + fill.wait_us).min(full) };
-        let records = ((end.min(full) - first) / TRIGGER_US + 1).min(GRANT);
-        let read = s.us(300 + 20 * records, 100);
-        read_cost.took(1, read);
-        let intake = s.us(INTAKE_US, 200);
-        let published = end + read + intake + s.us(records * COST_US / WORKERS, 1_000);
+        let (end, records) = fill_end(fill, first, v.trigger_us, v.grant);
+        let read = s.us(v.read_us + v.frame_us * records, 100);
+        read_cost.took(1, read, records as u32);
+        let intake = s.us(v.intake_us, 200);
+        let published = end + read + intake + s.us(records * v.cost_us / WORKERS, 1_000);
         batches.push((published, records, target));
         armed_at = end + read + intake;
     }
@@ -148,16 +184,57 @@ fn run(phase_us: u64, locked: bool) -> Model {
 #[test]
 fn the_locked_cadence_gives_each_step_one_batch_of_even_records() {
     let steps = (STEPS - WARM) as f64;
-    for phase_us in (0..TRIGGER_US).step_by(85) {
-        let m = run(phase_us, true);
+    for phase_us in (0..MODEL.trigger_us).step_by(85) {
+        let m = run(&MODEL, phase_us, true);
         let what = format!("phase {} us: {:?}", phase_us, (m.mean(), m.spread(), m.least(), m.reads, m.late));
         assert!((m.reads as f64 / steps - 1.0).abs() <= 0.01, "one read a step, {}", what);
         assert!(m.spread() <= 0.03 && m.least() >= 0.9, "even records a picture, {}", what);
         assert!(m.late as f64 <= 0.01 * steps && m.doubled == 0 && m.kept == 0, "late, doubled or kept, {}", what);
         assert!(m.mean() >= 20.0, "most of a step's records, {}", what);
         // main before: some 1.6 reads a step, every other picture of two batches, the records' spread above 10 %
-        let before = run(phase_us, false);
+        let before = run(&MODEL, phase_us, false);
         let beat = before.reads as f64 / steps > 1.3 && before.doubled as f64 > 0.4 * steps;
         assert!(beat && before.spread() > 3.0 * m.spread(), "the beat before, phase {}: {:?}", phase_us, before);
+    }
+}
+
+/// Records a second of a run of `v` (the pictures after the warm-up).
+fn records_s(m: &Model) -> f64 {
+    m.pictures.iter().sum::<u64>() as f64 / ((STEPS - WARM) as f64 * PERIOD_US as f64 * 1e-6)
+}
+
+// Break it catches (#998, Dots Auto on the unit: 13.8 pictures a second of 66 to 264 records, 28 % late): a read
+// planned as the last batch's, whatever the records the fill then gathers. Under live compression the read is as long
+// as its records (the FPGA plays every sample) and longer than a step from some hundred: the source's plan aimed each
+// batch two steps ahead, its fill, planned with the read of the batch before, gathered a different number of records,
+// and their read moved the next one (in this model before the fix: 281 reads in 320 steps, 24 steps of two batches,
+// 63 kept, records a picture with an SD of 40 %, the least a third of the median). With the read taken off the fill
+// for each record in the ring and the source planned with one record's read: 320 reads, 54 records a picture with an
+// SD under 1 %, none late, doubled or kept, 1,760 records a second against 1,850 with the fill before the lock.
+#[test]
+fn a_read_longer_than_a_step_keeps_one_batch_a_step() {
+    let steps = (STEPS - WARM) as f64;
+    for phase_us in (0..AUTO.trigger_us).step_by(40) {
+        let m = run(&AUTO, phase_us, true);
+        let what = format!("phase {} us: {:?}", phase_us, (m.mean(), m.spread(), m.least(), m.reads, m.late, m.kept));
+        assert!((m.reads as f64 / steps - 1.0).abs() <= 0.01, "one read a step, {}", what);
+        assert!(m.spread() <= 0.015 && m.least() >= 0.95, "even records a picture, {}", what);
+        assert!(m.late == 0 && m.doubled == 0 && m.kept == 0, "late, doubled or kept, {}", what);
+        let before = records_s(&run(&AUTO, phase_us, false));
+        assert!(records_s(&m) >= 0.9 * before, "records a second {} against {}, {}", records_s(&m), before, what);
+    }
+}
+
+// What the lock costs where the batch is bounded by its grant (Dots On at the reference view: 26 records, read in
+// some 22 ms, the ring full long before the slot): one batch a step, 26 x 32.5 = 845 records a second, as the unit
+// showed (844), where the beat read some 1.4 batches a step (the unit: 1,194 a second, pictures of 26 to 104). The
+// slot is held with a full ring: only a larger grant gives more records a step.
+#[test]
+fn a_batch_bounded_by_its_grant_reads_it_once_a_step() {
+    for phase_us in (0..ON.trigger_us).step_by(40) {
+        let m = run(&ON, phase_us, true);
+        let what = format!("phase {} us: {:?}", phase_us, (m.mean(), m.spread(), m.reads, m.late, m.kept));
+        assert!(m.pictures.len() as u64 == STEPS - WARM && m.spread() == 0.0, "26 a step, {}", what);
+        assert!((records_s(&m) - 845.0).abs() < 2.0, "records a second {}, {}", records_s(&m), what);
     }
 }

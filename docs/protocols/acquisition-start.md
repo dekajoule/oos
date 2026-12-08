@@ -384,9 +384,9 @@ armed (fresh) or not read (armed ahead), as for a buffer. Verified on the host a
 verified on hardware.
 
 With each admission OOS also gives the workers the plan of the batch's source: how long one record lasts, all its points
-at its sample rate (a fixed depth can last far longer than the screen), and how long the read of the batch takes as
-measured on the batches before it under the same settings (the play and DMA read after the fill; 2 ms until one is
-measured), and the bytes of one record as read; the fill itself is not planned in, as it ends at the batch's slot (see
+at its sample rate (a fixed depth can last far longer than the screen), and how long the read of one record takes as
+measured on the batches before it under the same settings (the play and DMA read after the fill, a record's share; 2 ms
+a batch until one is measured), and the bytes of one record as read; the fill itself is not planned in, as it ends at the batch's slot (see
 below); a fresh arm and an arm ahead alike take them from the configured record (with the LA and an analog
 channel shown at half the nominal rate, `la::prep`). The first batch of a view whose drawing is of another kind
 than the last measured (other channels, dots or lines, another acquisition mode, another picture size, the zoom switched
@@ -421,9 +421,15 @@ cadence, #998): its admission froze a target step, at least the step after the o
 every step is meant for one batch, and the deadline of its source, the step's start less the drawing's lead (smoothed
 from batch to batch). OOS takes that deadline once, on the acquisition thread's own clock, when the acquisition is
 called, and plans the fill when the first record is there (`seq::acquire_batch_planned`, `plan::planned_fill`): the
-time left to the deadline less the read as measured (`plan::ReadCost`: the mean and twice the mean deviation of the
-reads of the same settings, from the end of the fill to the end of the read-out), at least 4 ms and at most 50 ms. The
-fill is held to that time also when the ring holds every frame armed sooner, so the read-out starts at the same place
+time left to the deadline less the read of the records in the ring as measured (`plan::ReadCost`: a record's share of
+the reads of the same settings, from the end of the fill to the end of the read-out, the mean and twice the mean
+deviation), taken off as the records come (`seq::Fill::end_us`), at least 4 ms, the deadline at most 50 ms after the
+first record. A read is as long as its records: raw, their bytes over the C2H stream; compressed, the play of every
+sample, so that a batch of some hundred compressed 70 k records at 5 us/div reads for longer than a 30.8 ms step
+(assumed from the unit's Dots Auto: 110 records a batch at 16.5 batches a second with the 25 ms fill, not measured
+alone). A read planned as the last batch's, whatever the records the fill then gathers, aimed such batches two steps
+ahead and gave pictures of 66 to 264 records at 13.8 a second (DHO924S, 2026-12-08). The fill
+is held to that time also when the ring holds every frame armed sooner, so the read-out starts at the same place
 in every step (the batch's slot) and the batch holds the records of one step's time, fewer than armed where the ring
 is full. A first record that comes late shortens the fill; the read keeps its slot. Without a target (no admission, no
 published step clock) or where one record lasts 25 ms or more, the rule as before: 25 ms after the first record, none
@@ -433,8 +439,11 @@ this one's fill and read. Verified on the host against the simulated unit on its
 every 5 ms, the first 4.3 ms after the call: the read-out the planned read before a deadline 40 ms after the call,
 beyond the rule's 25 ms; five granted at a trigger every millisecond, held to a deadline 20 ms after the call; a
 deadline already past: 4 ms of records), and in a model of the unit's view (`cadence_tests.rs`: one read a step,
-records a picture with a relative SD of 1.6 %, against 1.6 reads a step and 10 % with the fill before); not yet
-verified on hardware.
+records a picture with a relative SD of 1.6 %, against 1.6 reads a step and 10 % with the fill before; Dots Auto with a
+read of 1 ms and 0.28 ms a record: one read a step, 54 records a picture with an SD under 1 %); not yet verified on
+hardware with the read a record. Where the grant bounds the batch (the ring full long before the slot) the lock reads
+one grant a step: Dots On at the reference view 26 records, 844 a second on the DHO924S against 1,194 with the fill
+before (2026-12-08).
 
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the

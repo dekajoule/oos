@@ -244,8 +244,8 @@ pub struct Ask {
     pub bytes: u64,
 }
 
-/// The board's plan of a batch's source (`Ask::source`), in ns: how long one record lasts, and the read of the batch
-/// as the board measured it (its play and DMA read after the fill). The fill between them is not planned in: the board
+/// The board's plan of a batch's source (`Ask::source`), in ns: how long one record lasts, and the read of one record
+/// as the board measured it (a record's share of the play and DMA read after the fill). The fill between them is not planned in: the board
 /// ends it at the source's deadline (#998, the locked cadence), so a batch is meant for the earliest step its first
 /// record and its read can make, and the workers' ledger at no step before the one after the last batch's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
