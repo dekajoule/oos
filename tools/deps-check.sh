@@ -10,6 +10,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 lock="$here/../rootfs/deps.lock"
+. "$here/lib/portable.sh"
 status=0
 esc() { printf '%s' "$1" | sed 's/[.[\*^$+?(){}|]/\\&/g'; }
 printf '%-16s %-10s %-10s %s\n' name pinned latest note
@@ -23,7 +24,7 @@ grep -v '^#' "$lock" | while read -r name ver sum url index; do
 	pre=${file%%"$ver"*}; suf=${file#*"$ver"}
 	listing=$(curl -fsSL -m 20 "${index:-$dir/}" 2>/dev/null)
 	latest=$(printf '%s' "$listing" | grep -oE "$(esc "$pre")[0-9][0-9A-Za-z.]*$(esc "$suf")" | sed "s|^$(esc "$pre")||" |
-		while read -r v; do printf '%s\n' "${v%"$suf"}"; done | sort -uV | tail -1)
+		while read -r v; do printf '%s\n' "${v%"$suf"}"; done | oos_version_sort | tail -1)
 	note=
 	if [ -z "$latest" ]; then
 		note="no listing"; latest=-
