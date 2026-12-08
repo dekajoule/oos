@@ -280,3 +280,24 @@ fn a_batch_fed_after_a_reset_before_the_next_merge_counts() {
     b.step();
     assert_eq!(b.cnt("VPP"), 11, "the batch's ten and the record path's one");
 }
+
+// Break it catches (review of #964): a change of the scale clears the statistics and the pipe learns the new epoch at
+// once, but the hardware's settings stamp and the view move only at the next step's hold. A batch fed in that gap was
+// recorded and measured under the old settings yet carried the new epoch, and its statistics were kept across the new
+// view generation while its maps were left out: ten old-setting frames in the fresh statistics, none of them used.
+#[test]
+fn a_batch_of_the_old_settings_fed_after_a_scale_change_counts_nothing() {
+    let mut b = Bench::new(1e-6, &["VPP"]);
+    b.own();
+    b.batch(true);
+    b.step();
+    assert_eq!((b.cnt("VPP"), b.ui.counts.used), (11, 11));
+    assert_eq!(b.q(":CHANnel1:SCALe 0.5"), "");
+    b.batch(false);
+    b.step();
+    b.step();
+    assert_eq!((b.cnt("VPP"), b.ui.counts.used), (0, 11), "the batch of the old settings left out");
+    // the newest record, of the new settings: it alone counts
+    b.own();
+    assert_eq!((b.cnt("VPP"), b.ui.counts.used), (1, 12), "the record of the new settings alone");
+}

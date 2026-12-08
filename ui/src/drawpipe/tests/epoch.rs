@@ -139,6 +139,51 @@ fn a_picture_change_keeps_the_statistics() {
     }
 }
 
+// Break it catches (review of #964): a change of the settings (CH1's scale) clears the statistics at once (a new
+// epoch), the view and the settings stamp move only at the next step's hold. A batch fed in between carries the new
+// epoch and was drawn and measured under the old view: its statistics were kept across the new view generation, at
+// the merge and where it is folded into a set of the new view, while its maps were left out. A change of the picture
+// alone keeps the stamp and the statistics (`a_picture_change_keeps_the_statistics`).
+#[test]
+fn a_batch_of_older_settings_counts_nothing_in_the_new_epoch() {
+    let (bytes, fb, s, p) = batch(10, 12_512, false);
+    let c = fresh();
+    let pipe = Pipe::start(0, false, c);
+    let mut m = measured();
+    pipe.set_view(Some(&m), W, H);
+    pipe.set_statistics(5);
+    let at = |stamp: u64| {
+        let b = pipe.feed_codes(Box::new(Bytes(bytes.to_vec())), fb, 0, 10, stamp, dec(&s, &p), None);
+        let mut h = Helper::default();
+        while pipe.help(&mut h) {}
+        pipe.help_done(&mut h);
+        b
+    };
+    // the clear: the new epoch at once; one batch of the old settings published, one whole only after the hold
+    pipe.set_statistics(6);
+    drop(at(0));
+    let late = at(0);
+    // the hold: the new settings' stamp and view
+    m.hw_stamp = 1;
+    pipe.set_view(Some(&m), W, H);
+    let d = merge(&pipe);
+    assert_eq!((d.frames, counted(&d.folds)), (0, vec![]), "the batch of the old settings, at the merge");
+    // a batch of the new settings published, the late one of the old settings folded into it
+    drop(at(1));
+    drop(late);
+    let d = merge(&pipe);
+    assert_eq!((d.frames, counted(&d.folds)), (10, vec![(Meas::Vpp, 10), (Meas::Vavg, 10)]), "the new settings' only");
+    assert_eq!(c.by_cause().0[Cause::ObsoleteView as usize], 20);
+    // and at a STOP
+    pipe.set_statistics(7);
+    drop(at(1));
+    m.hw_stamp = 2;
+    pipe.set_view(Some(&m), W, H);
+    let d = pipe.commit_stopped(&mut [0; 4], &mut (0.0, 0.0));
+    assert_eq!((d.frames, counted(&d.folds)), (0, vec![]), "the batch of the old settings, at the STOP");
+    assert!(!pending(&pipe));
+}
+
 // Break it catches: a STOP's commit (`Pipe::commit_stopped`) folding the statistics of a whole batch fed before a
 // clear of the statistics, or dropping those of a batch of the epoch.
 #[test]

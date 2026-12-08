@@ -427,7 +427,7 @@ pub struct Shared {
     /// STOP: the view the UI shows (time per div, delay); the thread acquires nothing and reads the last record again
     /// for it when it changes, into `replay` (`hw::stop_window`), charged until the screen takes it or RUN drops it
     pub stop_view: Option<(f64, f64)>,
-    pub replay: Option<Kept>,
+    pub replay: Option<Replay>,
     /// frames decoded, and those dropped from the queue unseen because the screen fell behind (`:SYSTem:STATe?`)
     pub decoded: u64,
     pub dropped: u64,
@@ -604,6 +604,31 @@ impl Drop for Kept {
     }
 }
 
+/// A record read again from the stored record for the view of a STOP (`Shared::replay`), kept charged, with the view
+/// (time per div, delay) and the settings stamp it was read for: the screen takes it only for the view and stamp it
+/// holds (`Source::hw_stop`).
+pub struct Replay {
+    pub view: (f64, f64),
+    pub stamp: u64,
+    kept: Kept,
+}
+
+impl Replay {
+    pub fn new(view: (f64, f64), stamp: u64, kept: Kept) -> Replay {
+        Replay { view, stamp, kept }
+    }
+
+    #[cfg(test)]
+    pub fn frame(&self) -> &Frame {
+        self.kept.frame()
+    }
+
+    /// The record, its charge given back.
+    pub fn into_frame(self) -> Frame {
+        self.kept.into_frame()
+    }
+}
+
 /// A retained record's charge taken before the record is read (`Kept::reserve`): `keep` hands it to the record; dropped
 /// without it (the read failed), the charge goes back.
 pub struct Reserved(Option<Box<dyn pipe::Held>>);
@@ -712,13 +737,14 @@ impl Shared {
     }
 
     /// `f`, read again from the stored record for the view of a STOP, becomes the record for the screen (`replay`),
-    /// charged first (`Kept`). False when the ledger refuses it: the record before it stays, and `f` is counted only
-    /// as a refused charge (`Ledger::refused`), never as a frame left out: a view read again is no acquisition of its
-    /// own (ADR 0088 decision 7). The thread charges a view before it reads it (`Kept::reserve`, `hw::stop`).
+    /// charged first (`Kept`), read for the view and stamp the screen holds now. False when the ledger refuses it: the
+    /// record before it stays, and `f` is counted only as a refused charge (`Ledger::refused`), never as a frame left
+    /// out: a view read again is no acquisition of its own (ADR 0088 decision 7). The thread charges a view before it
+    /// reads it (`Kept::reserve`, `hw::stop`).
     #[cfg(test)]
     pub fn keep_replay(&mut self, f: Frame) -> bool {
         let Some(k) = Kept::new(f) else { return false };
-        self.replay = Some(k);
+        self.replay = Some(Replay::new(self.stop_view.unwrap_or_default(), self.stamp, k));
         true
     }
 
