@@ -9,7 +9,7 @@
 //! verified on the unit (DHO924S, 2026-11-25; ADR 0010). While the GPU helper runs the GPU's floor is `GPU_HELPER_HZ`
 //! (`gpu.rs`), with or without the switch. Each floor is the lowest step of the device's table at or above it (the
 //! highest step where the table has none), never below the minimum already set. A tmpfs receipt keeps the prior
-//! minimum across a process restart.
+//! minimum across a process restart; restart recovery is not yet verified on hardware.
 //! Thermal limits still win: the kernel caps a minimum above the maximum the cooling leaves. A floor counts as set
 //! only when its minimum reads back as written; a capped one is said once and written again a second later.
 
