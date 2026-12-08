@@ -651,8 +651,8 @@ fn run(out: &HwShared) {
                                 adc_pattern(&mut bar, &s, pattern, (skip.adc || on_change) && adc_list.is_empty());
                             keep_1014 = p.fpga.iter().find(|w| w.0 == 0x1014).map(|w| w.1);
                             if let Some(sr) = search.as_mut() {
-                                pattern = write_pattern(&mut bar, &s, Some(datalines::PATTERN9));
-                                sr.until = Instant::now() + SEARCH_WAIT;
+                                // the pattern goes on once the ADCs settled after the setting's register writes
+                                (sr.pattern_on, sr.until) = (false, Instant::now() + SEARCH_WAIT);
                             }
                             // the plan wrote the recorded sweep and LA words too (the LA's rate block 0x12a4 = 0x8001 of
                             // the stock recording: words other than the probes' on an MHO98, mho-dev-60, issue #491)
@@ -726,6 +726,12 @@ fn run(out: &HwShared) {
         if let Some(sr) = search.as_mut() {
             // one frame of test pattern 9 per word tried, taken once the words had time to settle; none is shown
             if Instant::now() < sr.until {
+                continue;
+            }
+            if !sr.pattern_on {
+                pattern = write_pattern(&mut bar, &s, Some(datalines::PATTERN9));
+                (sr.pattern_on, sr.until) = (true, Instant::now() + SEARCH_WORD_WAIT);
+                eprintln!("oos-ui mho: ADC alignment search: 0x1014 of the setting {:x?}", keep_1014);
                 continue;
             }
             let words = split(bytes, now.mask, now.shown[0].scale, false);
@@ -1155,7 +1161,9 @@ fn apply(
 
 /// The alignment search's state (`ALIGN_SEARCH`): the search of the words field by field (`datalines::AlignSearch`),
 /// the words written last, the frames read and the time before which a frame is not taken. The words go in as the
-/// start's measurement writes them (`settings::align_each_latched`), with the pattern switched on once, as
+/// start's measurement writes them (`settings::align_each_latched`), with the pattern switched on once, 2 s after the
+/// setting wrote the ADCs' registers (switched on right after them, ADC 1's pattern lay half a period off in nearly
+/// every record, an MHO934, mho-dev-91, issue #248; never in the tool's records), as
 /// `tools/mho-test.py --autoalign` did: switching it off and on starts its counters anew, and the same words then
 /// matched 16 and 8 phases (an MHO934, mho-dev-90, issue #248).
 struct Search {
@@ -1163,13 +1171,14 @@ struct Search {
     tried: [u32; 2],
     frames: u32,
     until: Instant,
+    pattern_on: bool,
 }
 
 impl Search {
     fn new(words: [u32; 2]) -> Search {
         let mut a = datalines::AlignSearch::new(words);
         let tried = a.next(None).unwrap_or(words);
-        Search { a, tried, frames: 0, until: Instant::now() + SEARCH_WAIT }
+        Search { a, tried, frames: 0, until: Instant::now() + SEARCH_WAIT, pattern_on: false }
     }
 }
 

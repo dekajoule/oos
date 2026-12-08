@@ -260,7 +260,10 @@ read that way. Inside the scope the search began a few frames after its setting 
 that differ from the snapshot's (the first setting after the start writes 0x14, 0x15, 0x1c and more of each core).
 **Assumed:** the cores settle for some time after those writes. From mho-dev-91 on the search waits 2 s after its
 setting and 300 ms after each word, and switches the pattern on once, as the tool does. Not yet verified on hardware,
-so not the default.
+so not the default. **Seen on the unit** (the same MHO934, mho-dev-91, two starts): no word matched more than 14
+phases, and ADC 1's pattern lay half a period off in nearly every record, which it never did in the tool's records;
+the search had switched the pattern on right after its setting's ADC register writes and waited only after that. From
+mho-dev-92 on it waits 2 s first and switches the pattern on then, and the log gives the setting's 0x1014.
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
