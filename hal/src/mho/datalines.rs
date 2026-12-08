@@ -660,6 +660,96 @@ pub fn core_cal(bus: &mut dyn Bus, start: [[u16; CORES]; 2], sleep_us: &mut dyn 
     CoreCal { polls }
 }
 
+/// The sample phases at 4 GSa/s (two ADCs of eight cores) and the period of the ADCs' test pattern 9 in samples at
+/// 4 GSa/s (eight of each phase's own: four high, four low).
+pub const PHASES: usize = 16;
+/// The ADC mode register's pattern field for test pattern 9 (`mode_pattern`).
+pub const PATTERN9: u16 = 0x9;
+const PATTERN9_PERIOD: u32 = 8 * PHASES as u32;
+/// Test pattern 9's rising edges per phase, in samples at 4 GSa/s from phase 0's (modulo the pattern's period), with
+/// alignment words that put a square's step into one clean edge: the same after a full start, an oos-ui restart and a
+/// start without the bring-up (protocols/mho-acquisition.md, "Alignment words from test pattern 9").
+pub const PATTERN9_LANES: [u32; PHASES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 26, 27, 28, 29, 126, 127];
+
+/// Each phase's first rising edge of test pattern 9 in the record `codes` (one sample per entry at 4 GSa/s), as the
+/// sample's index modulo the pattern's period; None when a phase holds no rising edge. High is above the middle of the
+/// record's smallest and largest code.
+pub fn pattern9_times(codes: &[u16]) -> Option<[u32; PHASES]> {
+    let (lo, hi) = (*codes.iter().min()?, *codes.iter().max()?);
+    let mid = (lo as u32 + hi as u32) / 2;
+    let mut out = [0; PHASES];
+    for (p, t) in out.iter_mut().enumerate() {
+        let high: Vec<bool> = codes.iter().skip(p).step_by(PHASES).map(|&c| c as u32 > mid).collect();
+        let i = (1..high.len()).find(|&i| !high[i - 1] && high[i])?;
+        *t = (PHASES * i + p) as u32 % PATTERN9_PERIOD;
+    }
+    Some(out)
+}
+
+/// How many phases of `times` (`pattern9_times`) lie as in `PATTERN9_LANES`, whatever phase the record starts on.
+pub fn lanes_match(times: &[u32; PHASES]) -> usize {
+    (0..PATTERN9_PERIOD)
+        .map(|d| {
+            (0..PHASES)
+                .filter(|&p| (times[p] + d) % PATTERN9_PERIOD == PATTERN9_LANES[(p + d as usize) % PHASES])
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The fields of the alignment word 0x1020 (per ADC, the lowest bit of each), each of which moves one class of the
+/// phases modulo 4, and the values tried for each (5 to 7 act as 4).
+const FIELDS: [(usize, u32); 4] = [(0, 0), (0, 8), (1, 0), (1, 8)];
+const VALUES: u32 = 5;
+
+/// The search for both ADCs' alignment words from test pattern 9: from the measured words, each field set to each
+/// value in turn, the value whose record matches `PATTERN9_LANES` best kept for the next field; it ends when all
+/// phases match or every field was tried.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlignSearch {
+    /// The words found so far, and how many phases they match.
+    pub words: [u32; 2],
+    pub best: usize,
+    field: usize,
+    value: u32,
+    trying: Option<[u32; 2]>,
+    started: bool,
+}
+
+impl AlignSearch {
+    pub fn new(words: [u32; 2]) -> AlignSearch {
+        AlignSearch { words, best: 0, field: 0, value: 0, trying: None, started: false }
+    }
+
+    /// The words to write and try next, given how many phases the last words tried matched (None when they gave no
+    /// pattern); the first call tries the measured words. None when the search is over: `words` holds the result.
+    pub fn next(&mut self, hit: Option<usize>) -> Option<[u32; 2]> {
+        if let Some(t) = self.trying.take() {
+            let h = hit.unwrap_or(0);
+            if h > self.best {
+                (self.best, self.words) = (h, t);
+            }
+        } else if !self.started {
+            self.started = true;
+            self.trying = Some(self.words);
+            return self.trying;
+        }
+        while self.best < PHASES && self.field < FIELDS.len() {
+            let (n, bit) = FIELDS[self.field];
+            let v = self.value;
+            (self.field, self.value) = if v + 1 == VALUES { (self.field + 1, 0) } else { (self.field, v + 1) };
+            let mut t = self.words;
+            t[n] = (t[n] & !(0xf << bit)) | v << bit | ALIGN_EN;
+            if t != self.words {
+                self.trying = Some(t);
+                return self.trying;
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,5 +1226,55 @@ mod tests {
         let mut v = Unit { sel: 0x1400_1301, tap: 0, loaded: [[None; LINES]; 2], writes: vec![] };
         assert!(calibrate(&mut v, 0x1400_2301, [0x550f, 0x520f], Rule::Own, &mut |_| {}).is_err());
         assert!(v.writes.is_empty());
+    }
+    /// A record of test pattern 9 at 4 GSa/s whose phases' rising edges lie at `edges` (samples modulo 128).
+    fn pattern9(edges: [u32; PHASES], len: usize) -> Vec<u16> {
+        (0..len)
+            .map(|i| {
+                let p = i % PHASES;
+                let k = ((i as u32 + PATTERN9_PERIOD - edges[p]) % PATTERN9_PERIOD) / PHASES as u32;
+                if k < 4 {
+                    0x3000
+                } else {
+                    0x1000
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_clean_lanes_match_in_every_phase_whatever_phase_a_record_starts_on() {
+        let rec = pattern9(PATTERN9_LANES, 1024);
+        assert_eq!(pattern9_times(&rec).map(|t| lanes_match(&t)), Some(PHASES));
+        assert_eq!(pattern9_times(&rec[5..]).map(|t| lanes_match(&t)), Some(PHASES));
+        let mut late = PATTERN9_LANES;
+        for p in [2, 6, 10, 14] {
+            late[p] = (late[p] + 16) % PATTERN9_PERIOD;
+        }
+        assert_eq!(pattern9_times(&pattern9(late, 1024)).map(|t| lanes_match(&t)), Some(12));
+        assert_eq!(pattern9_times(&[0x2000; 1024]), None);
+    }
+
+    #[test]
+    fn the_search_keeps_the_value_that_matches_best_field_by_field() {
+        let mut s = AlignSearch::new([0x1414, 0x1111]);
+        assert_eq!(s.next(None), Some([0x1414, 0x1111]));
+        // ADC 0's low field: 0 (12 phases), 1 (14), 2, 3, 4 (12)
+        assert_eq!(s.next(Some(12)), Some([0x1410, 0x1111]));
+        assert_eq!(s.next(Some(12)), Some([0x1411, 0x1111]));
+        assert_eq!(s.next(Some(14)), Some([0x1412, 0x1111]));
+        assert_eq!(s.next(Some(12)), Some([0x1413, 0x1111]));
+        assert_eq!(s.next(Some(12)), Some([0x1414, 0x1111]));
+        // its high field from the word kept
+        assert_eq!(s.next(Some(12)), Some([0x1011, 0x1111]));
+        assert_eq!(s.next(Some(16)), None);
+        assert_eq!((s.words, s.best), ([0x1011, 0x1111], 16));
+        let mut none = AlignSearch::new([0x1010, 0x1010]);
+        let mut tried = 0;
+        let mut hit = None;
+        while none.next(hit).is_some() {
+            (tried, hit) = (tried + 1, Some(3));
+        }
+        assert_eq!((tried, none.words, none.best), (1 + 4 * 4, [0x1010, 0x1010], 3));
     }
 }

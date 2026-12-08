@@ -138,7 +138,7 @@ python3 mho-test.py <scope> [--starts N] [--variants fast,arm-no-reset,...]
 ```
 
 It starts the acquisition N times (default 2) in each variant, in turns: the default, without the ADCs' alignment
-measured (`align-off`), and each variant named (`fast`, `arm-no-reset`, `arm-pause`, `s1000-stock`, `no-adc-sync`, `sync-delay`, `capture`, `core-cal`:
+measured (`align-off`), and each variant named (`fast`, `arm-no-reset`, `arm-pause`, `s1000-stock`, `no-adc-sync`, `sync-delay`, `capture`, `core-cal`, `align-search`:
 the files in `/oos` the acquisition reads at its start, `VARIANTS` in the tool). After each start it steps through ten
 time bases from 5 ns to 10 ms/div, two and four channels at 1 us/div, the falling slope at three time bases and the
 trigger level at a quarter and three quarters of the square. For each step it counts from the screen's log the frames
@@ -162,8 +162,9 @@ writes for each of the sixteen sample phases (sample index modulo 16, from mho-d
 the phases' median, and how often the whole stream crosses it near the step (1 when the cores agree): the skew
 between the ADC cores, per start and variant (about 2 minutes per start, default and `align-off`). From mho-dev-76 on it
 also writes every record's samples to `samples.txt` (attach it too), and a record on the other slope's step is
-measured on that step. From mho-dev-79 on `--skew` also runs the variant `core-cal`, whose start runs each ADC core's
-own calibration (`/oos/mho-adc-core-cal`); `raw.txt` holds its log line. The script of the `oos-mho` branch puts the
+measured on that step. From mho-dev-88 on `--skew` also runs the variant `align-search`, whose start searches the ADCs'
+alignment words from test pattern 9 (`/oos/mho-adc-align-search`; mho-dev-79 to -87 ran `core-cal` there, each ADC
+core's own calibration); `raw.txt` holds its log line. The script of the `oos-mho` branch puts the
 square's middle at the screen's centre for those records (CH1's offset), and every run with the generator first writes
 CH1's mean with generator 1 off. `--calib` (the same script, generator 1 on CH1) runs the default only and records
 in each start pattern 9's lanes, then `--skew`'s records, then pattern 9 again, so the lanes and the square's steps

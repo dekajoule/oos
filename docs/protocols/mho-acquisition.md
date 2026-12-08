@@ -223,6 +223,23 @@ alignment read the same codes and wrote the same words as the first, and the six
 about 36 samples apart (4 and 5 crossings of a step's middle against 11 to 17 in the default, only because the blocks
 lay side by side). So it stays off.
 
+**Alignment words from test pattern 9.** **Seen on the unit** (hernan2800's MHO934 and skluehspies' MHO98,
+mho-dev-87, `tools/mho-test.py --restarts`, `--alignsweep` and `--autoalign`, issues #248 and #491): each of the four
+fields of 0x1020 (bits 3:0 and 11:8 of each ADC's word) moves one class of the sixteen sample phases modulo 4, and for
+each field one value from 0 to 4 puts its class in step (5 to 7 act as 4). With all four right, generator 1's square
+made one clean edge in every record (0 or 1 crossing of the step's middle in 60 records each) after a full start, an
+oos-ui restart and a start without the bring-up, on both units. The right values change from start to start (the MHO98:
+0x1010 0x1110, 0x1110 0x1010, 0x1411 0x1010), and the preamble codes do not tell them: after a full start both units
+read 0xa1 and 0xa2 at every start, after the other restarts 0x64 to 0x66 as under the stock system, and the right words
+differed from the codes' either way. With the right words the ADCs' test pattern 9 rose at the same places in every
+start (`datalines::PATTERN9_LANES`), with every other word fewer phases did (12 to 15 of 16); searching the fields one
+after the other for the most phases there found words that gave the clean edge after all three kinds of restart (the
+MHO98, `--autoalign`). From mho-dev-88 on a file `/oos/mho-adc-align-search` makes the start do that search
+(`datalines::AlignSearch`): before the first frame is shown it records the first channel at 5 ns/div with pattern 9
+and the trigger free running, writes the words field by field from the measured ones, keeps the best, and then turns
+the pattern off and applies the screen's setting with the words found. The log shows every word tried. Not yet
+verified on hardware in OOS, so not the default.
+
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
 ADCs' test pattern in place of the signal; without the file the next plan writes the recording's mode back.

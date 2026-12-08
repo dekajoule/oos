@@ -68,6 +68,14 @@ const ADC_CAPTURE: &str = "/oos/mho-adc-capture";
 /// mho-dev-79) and from mho-dev-86 on measures the alignment again after it, as the stock start was seen to do: not yet
 /// verified on hardware, so not the default (ADR 0010).
 const ADC_CORE_CAL: &str = "/oos/mho-adc-core-cal";
+/// With this file there the start searches both ADCs' alignment words from the ADCs' test pattern 9 before the first
+/// frame is shown (`datalines::AlignSearch`, mho-dev-88): the measured words are the search's start. The method put the
+/// step into one clean edge after every kind of restart on an MHO98 (`tools/mho-test.py --autoalign`, issue #491); in
+/// OOS not yet verified on hardware, so not the default (ADR 0010).
+const ALIGN_SEARCH: &str = "/oos/mho-adc-align-search";
+/// The frames the search may take at most, and its time base (4 GSa/s with one channel).
+const SEARCH_FRAMES: u32 = 60;
+const SEARCH_TDIV: f64 = 5e-9;
 /// With this file there (it holds the ADC mode's pattern field in hex, 0 to f: 5 or 9 for the two test patterns) every
 /// plan puts both ADCs' mode register to it, so the records hold the ADCs' test pattern; read again with every plan,
 /// and without it the recording's mode comes back (mho-dev-80): a diagnostic, not yet verified on hardware.
@@ -556,6 +564,13 @@ fn run(out: &HwShared) {
         core = core_align(&mut bar, &s, &status).or(core);
     }
     adc_capture(&mut bar, &s, &status);
+    // the alignment words searched from test pattern 9 before the first frame is shown, from the measured ones
+    let mut search = core.filter(|_| std::path::Path::new(ALIGN_SEARCH).exists()).map(|c| {
+        let mut a = datalines::AlignSearch::new(c);
+        let first = a.next(None).unwrap_or(c);
+        (a, 0u32, first)
+    });
+    let mut keep_1014: Option<u32> = None;
     let fast = std::path::Path::new(FAST).exists();
     let depth = s.fpga.get(&snapshot::DEPTH).copied().unwrap_or(4000);
     let (mut now, mut front) = (Now::recorded(&s, depth), Front::default());
@@ -597,6 +612,7 @@ fn run(out: &HwShared) {
             let g = lock(out);
             (g.hold, g.want.clone(), g.slow == crate::board::Slow::Roll)
         };
+        let (want, roll) = if search.is_some() { (want.map(|w| search_want(&w)), false) } else { (want, roll) };
         units.tick(&mut bar, out);
         if hold {
             std::thread::sleep(Duration::from_millis(PERIOD_MS));
@@ -632,6 +648,10 @@ fn run(out: &HwShared) {
                             adc_pokes(&mut bar, &s, sh.s1000, &adc_list, None);
                             pattern =
                                 adc_pattern(&mut bar, &s, pattern, (skip.adc || on_change) && adc_list.is_empty());
+                            keep_1014 = p.fpga.iter().find(|w| w.0 == 0x1014).map(|w| w.1);
+                            if search.is_some() {
+                                pattern = write_pattern(&mut bar, &s, Some(datalines::PATTERN9));
+                            }
                             // the plan wrote the recorded sweep and LA words too (the LA's rate block 0x12a4 = 0x8001 of
                             // the stock recording: words other than the probes' on an MHO98, mho-dev-60, issue #491)
                             (sweep_set, la_was) = (None, None);
@@ -663,7 +683,8 @@ fn run(out: &HwShared) {
             }
         }
         roll_sweep(&mut bar, ring.is_some(), &mut tpu_before);
-        set_sweep(&mut bar, want_sweep(out), ring.is_some(), &mut sweep_set, keep_4020);
+        let sweep_want = if search.is_some() { Some((true, SEARCH_TDIV, 0.0)) } else { want_sweep(out) };
+        set_sweep(&mut bar, sweep_want, ring.is_some(), &mut sweep_set, keep_4020);
         let la = la_enable(&mut bar, &mut sh, want_la(out), now.k as f64 / now.dt, &mut la_was) && ring.is_none();
         sh.s4008 = snapshot::mode_word(sh.s4008, now.mask);
         let win = now.window(&s);
@@ -698,6 +719,34 @@ fn run(out: &HwShared) {
         seq += 1;
         if settle > 0 {
             settle -= 1;
+            continue;
+        }
+        if let Some((a, n, tried)) = search.as_mut() {
+            // one frame of test pattern 9 per word tried; the frames are not shown
+            let words = split(bytes, now.mask, now.shown[0].scale, false);
+            let ch = now.shown[0].ch.saturating_sub(1).min(3);
+            let hit = datalines::pattern9_times(&words[ch]).map(|t| datalines::lanes_match(&t));
+            eprintln!("oos-ui mho: ADC alignment search: {:#06x} {:#06x}: {:?} of 16 phases", tried[0], tried[1], hit);
+            *n += 1;
+            let next = a.next(hit).filter(|_| *n < SEARCH_FRAMES);
+            match (next, keep_1014) {
+                (Some(t), Some(w1014)) => {
+                    bar.apply(&settings::align_each(w1014, t));
+                    *tried = t;
+                    settle = SETTLE;
+                }
+                _ => {
+                    status(format!(
+                        "MHO900: ADC core alignment from test pattern 9: 0x1020 = {:#06x} {:#06x}, {} of 16 phases \
+                         as the clean ones, {} frames",
+                        a.words[0], a.words[1], a.best, n
+                    ));
+                    core = Some(a.words);
+                    search = None;
+                    // the screen's setting again, with the words found, the pattern off and the sweep as set
+                    (applied, sweep_set) = (None, None);
+                }
+            }
             continue;
         }
         let words = split(bytes, now.mask, now.shown[0].scale, std::mem::take(&mut show));
@@ -790,6 +839,11 @@ fn adc_pattern(bar: &mut Bar1, s: &snapshot::Snapshot, was: Option<u16>, keep: b
     if want.is_none() && was.is_none() || keep && want == was {
         return want;
     }
+    write_pattern(bar, s, want)
+}
+
+/// Both ADCs' mode register with the test pattern `want` (`datalines::mode_pattern`), or the recording's for none.
+fn write_pattern(bar: &mut Bar1, s: &snapshot::Snapshot, want: Option<u16>) -> Option<u16> {
     let reg = datalines::ADC_MODE as u8;
     for n in 0..2 {
         let Some(&v) = s.adc[n].get(&reg) else {
@@ -1085,6 +1139,22 @@ fn apply(
                 eprintln!("oos-ui mho: {}: {}", name, e);
             }
         }
+    }
+}
+
+/// The setting the alignment search records in (`ALIGN_SEARCH`): the first channel of `w` alone at `SEARCH_TDIV`,
+/// no peak detect, no LA, the trigger free running, the trigger point in the middle.
+fn search_want(w: &super::Want) -> super::Want {
+    super::Want {
+        chans: w.chans.iter().take(1).cloned().collect(),
+        tdiv: SEARCH_TDIV,
+        peak: false,
+        depth: None,
+        la: None,
+        auto: true,
+        holdoff: 0.0,
+        delay: 0.0,
+        ..w.clone()
     }
 }
 

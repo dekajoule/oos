@@ -73,6 +73,8 @@ VARIANTS = {
     "sync-delay": {"mho-adc-sync-delay": ""},
     "capture": {"mho-adc-capture": ""},
     "core-cal": {"mho-adc-core-cal": ""},
+    # the alignment words searched from test pattern 9 at the start (mho-dev-88 or later)
+    "align-search": {"mho-adc-align-search": ""},
     # parts of applying a setting left out (mho-dev-81 or later, /oos/mho-apply-skip)
     "skip-all": {"mho-apply-skip": "pre-reset align delays adc", "mho-no-adc-sync": ""},
     "skip-pre-reset": {"mho-apply-skip": "pre-reset"},
@@ -197,7 +199,8 @@ def start(host, scope, variant, raw, cmd="oos-mho-live"):
         time.sleep(8)
     scope.connect()
     log = log_since(host, since)
-    raw.write("".join(f"{line}\n" for line in log.splitlines() if "ADC capture" in line or "ADC sync delay" in line or "ADC core cal" in line))
+    raw.write("".join(f"{line}\n" for line in log.splitlines() if "ADC capture" in line or "ADC sync delay" in line or "ADC core cal" in line
+                             or "alignment search" in line or "test pattern 9" in line))
     words = ALIGNED.search(log)
     return (words.group(1) if words else "-"), None
 
@@ -880,7 +883,7 @@ def main():
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
     first = (["default", "lines-ref"] if a.eyes else ["default", "adc-always"] if a.lanes else ["default"] if a.adcreg else ["default"] if a.pokes or a.duty or nocable
-             else ["default"] if a.calib or a.skewreg else ["default", "align-off"] + (["core-cal"] if a.skew else []))
+             else ["default"] if a.calib or a.skewreg else ["default", "align-off"] + (["align-search"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
     starts = a.starts or (3 if a.eyes else 2)
     runs = ([None] if a.no_restart else RESTARTS if a.restarts else ALIGN_SWEEP if a.alignsweep or a.autoalign else
