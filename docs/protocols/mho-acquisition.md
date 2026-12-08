@@ -281,7 +281,8 @@ clean edge in all 40 records (1 crossing each, words 0x1010 0x1010 and 0x1011 0x
 it 7 and 11 crossings, without the alignment measured 5 and 11. From mho-dev-95 on the search is the default; a file
 `/oos/mho-adc-align-search-off` keeps the measured words. **Verified on the unit** (WilltoBe2's MHO954,
 mho-dev-95, `--skew`, two starts each, issue #4): with the search one clean edge in all 40 records, with
-`/oos/mho-adc-align-search-off` 7 and 9 crossings, without the alignment measured 13 and 11.
+`/oos/mho-adc-align-search-off` 7 and 9 crossings, without the alignment measured 13 and 11. The same on JimmyPedersen's
+MHO934 (mho-dev-95, issue #248): 40 records clean, 11 and 7 crossings with the search off.
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
