@@ -669,6 +669,22 @@ impl crate::board::pipe::Workers for Tally {
     fn help_done(&self, _: &mut crate::board::pipe::Helper) {}
 }
 
+// Break it catches: the unit readings of a batch (trigger lamp, mask and zone units) published without the stamp of
+// the settings it was read under, so the UI cannot tell them from the readings of its current settings.
+#[test]
+fn a_batch_publishes_its_readings_with_its_stamp() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, _) = fixture();
+    lock(&l.out).stamp = 7;
+    for _ in 0..3 {
+        l.pass();
+    }
+    let read = l.batch.fresh.as_ref().map(|f| f.4);
+    let g = lock(&l.out);
+    assert_eq!((read, g.readings_stamp), (Some(7), 7), "the readings carry the batch's stamp");
+    assert!(g.trig_fired.is_some(), "the trigger status read");
+}
+
 // Break it catches: a batch of two whose frame 0 and frame 1 are both off the trigger point (the flat signal of the
 // fixture never crosses the level) still fed to the workers with an empty range: its buffer swapped for one of theirs,
 // its reservation lent and every worker woken for nothing; its frames counted otherwise than as filtered, or the
