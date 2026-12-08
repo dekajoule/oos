@@ -7,6 +7,7 @@
 use crate::board::Frame;
 use crate::model::*;
 use crate::platform::Platform;
+use oos_dsp::edges::near::EdgeSeek;
 use std::sync::Arc;
 
 /// The level the software trigger looks for on the samples of the source: the set level, and with AC or LF-reject
@@ -191,9 +192,48 @@ pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> O
     // a crossing of the software level far from the hardware point is not the one a filtered path or a full-rate read
     // fired on (moving there made the trace jump, and STOP kept that origin); a deep raw window holds millions of
     // samples, of which the wide search read up to half a screen when no edge was near
-    let seek = if trig_near_only(m, f) { seek.near(near_col(window / f.dt)) } else { seek };
-    let found = oos_dsp::edges::near::edge_smooth_near(&f.ch[m.trig_src], f.pre, seek, fits).0;
+    let near_only = trig_near_only(m, f);
+    let narrow = seek.near(near_col(window / f.dt));
+    let mut refine = |s| oos_dsp::edges::near::edge_smooth_near(&f.ch[m.trig_src], f.pre, s, fits);
+    let (found, any) = refine(if near_only { narrow } else { seek });
+    // the only crossing nearby is of the other slope: the hardware fired on it, the trace would draw mirrored; the fast
+    // path rejects the frame the same way (`drawpipe::refine_edge`)
+    let near = |t: f64| (t - f.pre as f64).abs() <= (col + 16) as f64;
+    if other_slope(m, (rising, either), near_only, (seek, narrow), (found, any), near, &mut refine) {
+        return None;
+    }
     found.or(trig_point_stands(m, f).then_some(f.pre as f64))
+}
+
+/// Whether the hardware fired on the other slope: no edge of the set direction (`e` None) where the search looked, but
+/// one of the other direction. In Normal and Single every frame was triggered, so one within half a screen is the one
+/// it fired on (on a slow slope the comparator fires hundreds of samples from the level crossing, #580); in Auto only
+/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own. `seek` is the wide search,
+/// `narrow` its near window, `(e, any)` the result of the one `near_only` chose; `refine` runs a search. Shared by
+/// `edge_near` and `drawpipe::refine_edge`.
+pub fn other_slope(
+    m: &Model,
+    (rising, either): (bool, bool),
+    near_only: bool,
+    (seek, narrow): (EdgeSeek, EdgeSeek),
+    (e, any): (Option<f64>, Option<oos_dsp::edges::Edge>),
+    near: impl Fn(f64) -> bool,
+    refine: &mut impl FnMut(EdgeSeek) -> (Option<f64>, Option<oos_dsp::edges::Edge>),
+) -> bool {
+    let triggered_frame = m.trig_mode != TrigMode::Auto;
+    let other = |(e, any): (Option<f64>, Option<oos_dsp::edges::Edge>)| {
+        e.is_none() && !either && any.is_some_and(|n| n.rising != rising && (triggered_frame || near(n.t)))
+    };
+    // the near search saw the near window only, where the comparators of a slow slope need not arm: a crossing of the
+    // other direction there (without hysteresis) is decided as on the wide search, over half a screen
+    if near_only {
+        e.is_none()
+            && !either
+            && refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some()
+            && other(refine(seek))
+    } else {
+        other((e, any))
+    }
 }
 
 /// Whether the samples of frame `f` are minimum and maximum in turn: taken in Peak detect below the full rate (at the

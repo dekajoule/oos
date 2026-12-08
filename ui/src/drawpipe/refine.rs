@@ -70,20 +70,8 @@ pub fn refine_edge(
         // edge of the other direction there is the one it fired on (on a slow slope the comparator fires hundreds of
         // samples from the level crossing, #580); Auto: only one at the trigger point, as a frame of the timeout has
         // no edge of its own
-        let triggered_frame = m.trig_mode != TrigMode::Auto;
-        let other = |(e, any): (Option<f64>, Option<oos_dsp::edges::Edge>)| {
-            e.is_none() && !either && any.is_some_and(|n| n.rising != rising && (triggered_frame || near(n.t)))
-        };
-        // the near search saw the near window only, where the comparators of a slow slope need not arm: a crossing
-        // of the other direction there (without hysteresis) is decided as on the wide search, over half a screen
-        let wrong = if near_only {
-            e.is_none()
-                && !either
-                && refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some()
-                && other(refine(seek))
-        } else {
-            other((e, any))
-        };
+        let wrong =
+            crate::wave::other_slope(m, (rising, either), near_only, (seek, narrow), (e, any), near, &mut refine);
         (e, Some(class), wrong)
     };
     // the hardware point stands where the samples show no crossing (`wave::trig_point_stands`, as `wave::edge_near`)
