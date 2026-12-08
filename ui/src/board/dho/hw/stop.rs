@@ -21,7 +21,8 @@ pub(super) const WAITS: &str = "RUN waits for the stopped run";
 /// belongs to `Armed`, so every disarm can invalidate it.
 #[derive(Default)]
 pub(super) struct StopRun {
-    replayed: Option<(f64, f64)>,
+    /// the view (time per div, delay) last read for, and the stamp it was read under
+    replayed: Option<((f64, f64), u64)>,
     pub(super) paused: bool,
     /// a RUN or SINGLE after this STOP had to wait (`gate`), and said so
     reported: bool,
@@ -175,8 +176,10 @@ impl StopRun {
     }
 
     /// STOP (normal acquisitions only): nothing is armed, the record in the ring stays; for the view `v` (time per
-    /// division, delay) the newest frame of the last batch is read again (`stop_plan`), once per view; settings changed
-    /// meanwhile wait for RUN.
+    /// division, delay) the newest frame of the last batch is read again (`stop_plan`), once per view and stamp;
+    /// settings changed meanwhile wait for RUN. The record read goes to the screen with the view and stamp it was read
+    /// for (`Replay`), and only while the screen still holds both and the STOP: else it is dropped, its charge given
+    /// back, and the view the screen holds then is read on a later pass.
     pub(super) fn view<P: port::Port>(
         &mut self,
         v: (f64, f64),
@@ -193,14 +196,14 @@ impl StopRun {
             g.final_ack = g.final_req;
         }
         match &armed.retained {
-            Some((lb, lp, idx)) if self.replayed != Some(v) => {
+            Some((lb, lp, idx)) if self.replayed != Some((v, stamp)) => {
                 // charged before the read: refused at the bound, nothing is read or decoded, the record before it
                 // stays and this view is not read yet: it is asked for again on a later pass, paced as an idle one
                 let Some(charge) = Kept::reserve() else {
                     clock.sleep_us(20000);
                     return Ok(());
                 };
-                self.replayed = Some(v);
+                self.replayed = Some((v, stamp));
                 let (rb, ti) = stop_plan(lb, lp, v.0, v.1);
                 let steps = state.reread_steps(&rb, lp, *idx);
                 let bytes = execute::<P>(&steps, bar, None, c2h, lines, clock)?;
@@ -209,8 +212,14 @@ impl StopRun {
                 let m = lock(out).cores.then_some(cores);
                 let f =
                     Frame { stamp, fixed_ti: Some(ti), ..decode_with(&bytes[..fb.min(bytes.len())], &rb, lp, *n, m) };
-                // kept under the charge until the screen takes it; a failed read above gave the charge back
-                lock(out).replay = Some(charge.keep(f));
+                // kept under the charge until the screen takes it; a failed read above gave the charge back. The view,
+                // the stamp or the STOP may have moved during the read: then nothing is kept
+                let mut g = lock(out);
+                if g.hold && g.stop_view == Some(v) && g.stamp == stamp {
+                    g.replay = Some(crate::board::Replay::new(v, stamp, charge.keep(f)));
+                } else {
+                    self.replayed = None;
+                }
             }
             _ => clock.sleep_us(20000),
         }
