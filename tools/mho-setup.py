@@ -35,6 +35,13 @@ FILES = [
     ("mho-fifty-", "mho-fifty.txt", False),
 ]
 SSH = ["-o", "ConnectTimeout=10"]
+# printed when ssh or scp fails: SSH is off until the owner switches it on, and the stock system's offers only ssh-rsa
+SSH_HINT = """mho-setup: no SSH to the scope. install and report need OOS running, with SSH switched on:
+  1. System > Network > Remote services > Allowed: pick the network the scope is on.
+  2. SSH on (same page).
+  3. SSH settings > Show password: the login and the password; `ssh-copy-id root@<scope-ip>` once saves typing it.
+  Connection refused: SSH is off. Timed out or no route: check the address (System > Network; DHCP may give a new
+  one). "no matching host key type ... ssh-rsa": the stock system is running (the first OOS start is one-shot)."""
 
 
 def newest(folder, prefix):
@@ -90,6 +97,7 @@ def install(a):
         return 2
     for local, name in files:
         if run(["scp"] + SSH + [local, f"root@{a.host}:/oos/{name}"]) != 0:
+            print(SSH_HINT, file=sys.stderr)
             return 1
     return run(["ssh"] + SSH + [f"root@{a.host}", "oos-mho-live"])
 
@@ -99,6 +107,8 @@ def report(a):
     path = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
     if r.returncode != 0 or not path.startswith("/oos/"):
         print(f"mho-setup: oos-mho-report failed: {r.stderr.strip() or r.stdout.strip()}", file=sys.stderr)
+        if r.returncode == 255:
+            print(SSH_HINT, file=sys.stderr)
         return 1
     rc = run(["scp"] + SSH + [f"root@{a.host}:{path}", "."])
     if rc == 0:

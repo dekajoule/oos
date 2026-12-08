@@ -293,8 +293,10 @@ release's `mho-check.py`, `mho-settings.py`, `mho-setup.py` and `mho-poll` in on
 1. Under the stock system: `python3 mho-setup.py <scope-ip> record`. It records the board's cold start and one
    setting whole (the probe compensation signal on the channel it names, about 5 minutes), then every setting OOS
    needs (nothing connected, about 40 minutes), into a folder `mho-setup-<date>`. It sets every setting back.
-2. Install OOS and start it ("Trying it on a unit" above), then `python3 mho-setup.py <scope-ip> install`: the
-   recordings go to `/oos`, and the acquisition starts, from then on at every boot.
+2. Install OOS and start it ("Trying it on a unit" above). SSH is off at first: on the scope, System > Network >
+   Remote services > Allowed (the network the scope is on), then SSH on; SSH settings > Show password gives the login
+   and the password (`ssh-copy-id root@<scope-ip>` once saves typing it). Then `python3 mho-setup.py <scope-ip>
+   install`: the recordings go to `/oos`, and the acquisition starts, from then on at every boot.
 3. After testing: `python3 mho-setup.py <scope-ip> report` fetches `oos-mho-report`'s file ("Reporting back").
 
 The preview is reached when:
