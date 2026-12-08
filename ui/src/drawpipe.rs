@@ -1310,7 +1310,6 @@ impl Pipe {
         loop {
             let due = mb.flight.iter().any(|&(_, d)| d == 0 || d <= at.next_ns);
             let left = end.saturating_duration_since(Instant::now());
-            // a set short of the floor waits for the due batch too (`floor`)
             let enough = mb.full.as_ref().is_some_and(|a| a.frames >= mb.floor.records());
             if enough || !due || left.is_zero() {
                 break;
