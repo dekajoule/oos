@@ -1980,3 +1980,7 @@ mod barrier;
 
 // The statistics epoch of the drawers' statistics (step 8b).
 mod epoch;
+
+// The per-frame measurements of frames drawn from their codes (step 8); it reads frames as the board does.
+#[cfg(test)]
+mod codes_measure;
