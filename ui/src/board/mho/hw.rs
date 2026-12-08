@@ -67,11 +67,12 @@ const ADC_CORE_CAL: &str = "/oos/mho-adc-core-cal";
 /// plan puts both ADCs' mode register to it, so the records hold the ADCs' test pattern; read again with every plan,
 /// and without it the recording's mode comes back (mho-dev-80): a diagnostic, not yet verified on hardware.
 const ADC_PATTERN: &str = "/oos/mho-adc-pattern";
-/// With this file there a plan writes an ADC register only when its value differs from the one OOS wrote last (the
-/// snapshot's at first), not whenever the register reads back otherwise: every setting rewrote the registers that read
-/// back otherwise, and each such setting drew the ADCs' lanes anew (an MHO934, mho-dev-81, `skip-adc`, issue #248).
-/// mho-dev-82; not yet verified on hardware, so not the default (ADR 0010).
-const ADC_ON_CHANGE: &str = "/oos/mho-adc-on-change";
+/// A plan writes an ADC register only when its value differs from the one OOS wrote last (the snapshot's at first),
+/// not whenever the register reads back otherwise: every setting rewrote the registers that read back otherwise, and
+/// each such setting drew the ADCs' lanes anew (an MHO934, mho-dev-81, `skip-adc`, issue #248). Verified on an MHO954
+/// (mho-dev-82, `--lanes`, issue #4): the lanes stayed over six settings. The default from mho-dev-83; with this file
+/// there a plan writes them as up to mho-dev-82, to compare on a unit.
+const ADC_ALWAYS: &str = "/oos/mho-adc-always";
 /// The ADCs' alignment words are measured once at the start, after the data lines, as the stock start does
 /// (`datalines::core_align`), and go to both ADCs after every plan in place of the recording's (verified on an MHO98
 /// and an MHO934, mho-dev-70, issues #491 and #4), unless this file is there.
@@ -565,7 +566,7 @@ fn run(out: &HwShared) {
     let mut keep_1154 = s.fpga.get(&0x1154).copied().unwrap_or(0);
     // the plan's 0x1004, whose bit 14 the trigger sets with its slope
     let mut keep_1004 = None;
-    // the ADC registers as OOS wrote them last (`ADC_ON_CHANGE`), the snapshot's at first
+    // the ADC registers as OOS wrote them last (`ADC_ALWAYS`), the snapshot's at first
     let mut adc_shadow = s.adc.clone();
     // the ADC test pattern `ADC_PATTERN` set by the last plan
     let mut pattern: Option<u16> = None;
@@ -596,7 +597,7 @@ fn run(out: &HwShared) {
                     match plan_for(st, &w, fast, roll) {
                         Ok((p, k)) => {
                             let skip = poke::Skip::read();
-                            let on_change = std::path::Path::new(ADC_ON_CHANGE).exists();
+                            let on_change = !std::path::Path::new(ADC_ALWAYS).exists();
                             let shadow = on_change.then_some(&mut adc_shadow);
                             apply(
                                 &mut bar,
@@ -958,7 +959,7 @@ fn apply(
                 Some(w) if r as u32 == datalines::SYNC_DELAY => w[n],
                 _ => v,
             };
-            // `ADC_ON_CHANGE`: only a value other than the one written last
+            // without `ADC_ALWAYS`: only a value other than the one written last
             if let Some(sh) = shadow.as_deref_mut() {
                 if sh[n].insert(r, v) != Some(v) {
                     for (off, w) in acq::adc_write(n as u32, r as u32, v).into_iter().flatten() {

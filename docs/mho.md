@@ -173,10 +173,10 @@ writes a list of slip words into 0x101c through `/oos/mho-poke`, two records eac
 `--lanes` (no cable, one start per variant) applies six settings with pattern 9 on in the default and with each part
 of applying a setting left out (`skip-all`, `no-adc-sync`, `skip-pre-reset`, `skip-align`, `skip-delays`, `skip-adc`;
 `/oos/mho-apply-skip`, from mho-dev-81 on), and gives for each setting the lanes, how many phases of each ADC are out of step (0 + 0: in step) and whether the lanes
-stayed those of the first setting; from mho-dev-82 on it runs the default and `adc-on-change` (ADC registers written
-only when their value changes, `/oos/mho-adc-on-change`). `--adcreg` (mho-dev-82 or later, no cable) keeps one setting
-with `adc-on-change` and pattern 9, writes one ADC register again at each trigger change (`/oos/mho-adc-poke`) and tells
-whether the lanes moved.
+stayed those of the first setting; from mho-dev-83 on it runs the default (ADC registers written only when their value
+changes) and `adc-always` (written with every setting, as up to mho-dev-82, `/oos/mho-adc-always`). `--adcreg`
+(mho-dev-83 or later, no cable) keeps one setting with pattern 9, writes one ADC register again at each trigger change
+(`/oos/mho-adc-poke`) and tells whether the lanes moved.
 
 ## Working on the MHO900
 

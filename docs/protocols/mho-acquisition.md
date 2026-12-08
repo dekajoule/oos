@@ -260,6 +260,13 @@ file `/oos/mho-adc-poke` writes ADC registers (`both 0x07`: the snapshot's value
 and at each trigger change; `tools/mho-test.py --adcreg` writes the registers above one per trigger change, with
 `/oos/mho-adc-on-change` and pattern 9, and tells after each whether the lanes moved. Not yet verified on hardware.
 
+**Seen on the unit** (WilltoBe2's MHO954, mho-dev-82, `--lanes`, issue #4): with `/oos/mho-adc-on-change`
+(one start) the lanes stayed those of the first setting over all six settings; in the default (two starts) they changed
+with every setting. The lanes kept were not in step: both ADCs showed the same places, four of each ADC's
+eight phases out of step, so the two ADCs agree with each other and their cores do not. From mho-dev-83 on writing an
+ADC register only when its value changes is the default; `/oos/mho-adc-always` writes them with every setting where
+they read back otherwise, as before, to compare.
+
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
 14 to 27 (both bits and mask 0xffff: every line). A write with bit 28 or 29 loads the tap into the masked lines of the

@@ -22,7 +22,7 @@ FPGA's ramp (0x1004 bit 12 through /oos/mho-poke) and the ADCs' two test pattern
 samples and tells for each of the sixteen phases how far the ramp's samples sit from a straight line and how far
 pattern 9's sits from phase 0's. With --slip it keeps pattern 9 on and writes the slip words of `SLIPS` into 0x101c,
 and gives the phases' shifts after each. With --lanes it applies six settings with pattern 9 on, in the default
-and `adc-on-change` (others with --variants: `skip-*`, `no-adc-sync`), and tells for each whether the lanes are in
+and `adc-always` (others with --variants: `skip-*`, `no-adc-sync`), and tells for each whether the lanes are in
 step and the same as at the first. With --adcreg it keeps one setting and writes one ADC register of `ADC_REGS` again
 at each trigger change, and tells whether the lanes moved. For each
 step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
@@ -67,7 +67,9 @@ VARIANTS = {
     "skip-align": {"mho-apply-skip": "align"},
     "skip-delays": {"mho-apply-skip": "delays"},
     "skip-adc": {"mho-apply-skip": "adc"},
-    # ADC registers written only when their value changes (mho-dev-82 or later)
+    # ADC registers written with every setting where they read back otherwise, as up to mho-dev-82 (mho-dev-83 or
+    # later; mho-dev-82 wrote them only when their value changed with /oos/mho-adc-on-change, the default from dev-83)
+    "adc-always": {"mho-adc-always": ""},
     "adc-on-change": {"mho-adc-on-change": ""},
 }
 VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v} | {"mho-poke", "mho-adc-pattern", "mho-adc-poke"})
@@ -548,7 +550,7 @@ def main():
                    "part of applying a setting left out (mho-dev-81 or later); no cable needed")
     p.add_argument("--adcreg", action="store_true",
                    help="which ADC register written again moves the lanes: one per trigger change, with pattern 9 "
-                   "and adc-on-change (mho-dev-82 or later); no cable needed")
+                   "(mho-dev-83 or later); no cable needed")
     p.add_argument("--slip", action="store_true",
                    help="the lanes' lags in the ADCs' test pattern 9 under slip words in 0x101c, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
@@ -571,7 +573,7 @@ def main():
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
-    first = (["default", "adc-on-change"] if a.lanes else ["adc-on-change"] if a.adcreg else ["default"] if a.pokes or a.duty or nocable
+    first = (["default", "adc-always"] if a.lanes else ["default"] if a.adcreg else ["default"] if a.pokes or a.duty or nocable
              else ["default", "align-off"] + (["core-cal"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
     starts = a.starts or 2
