@@ -1643,7 +1643,7 @@ pub mod whole {
     }
 }
 
-pub use whole::{deposit, deposit_dots, deposit_dots_codes, deposit_lanes, min_max, Codes, Lane};
+pub use whole::{deposit, deposit_dots, deposit_dots_codes, deposit_lanes, deposit_lanes_band, min_max, Codes, Lane};
 
 #[cfg(test)]
 mod validation;

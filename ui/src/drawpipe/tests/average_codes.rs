@@ -183,7 +183,7 @@ fn the_workers_fold_the_same_average_runs_from_the_words() {
             tx.send(pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 1, frames, 0, dec(&s, &p), codes)).unwrap();
             drop(tx);
             ROUTE.with(|r| r.set([0; 2]));
-            work(rx, &pipe.view, &pipe.mail, &pipe.cost);
+            work(rx, &pipe.view, &pipe.mail, &pipe.cost, 0);
             (pipe.take_average(), ROUTE.with(|r| r.get()))
         };
         let (cs, cp) = (s.clone(), p);
