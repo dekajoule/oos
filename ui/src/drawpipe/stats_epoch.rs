@@ -30,15 +30,19 @@ impl Pipe {
 
 impl Acc {
     /// `o`'s statistics added when they are of the same epoch; of a newer one, they replace these; of an older one,
-    /// they are left out.
-    pub(super) fn add_stats(&mut self, o: &Acc) {
+    /// they are left out. The statistics of `o`'s newest records are moved, not copied (`Acc::add`).
+    pub(super) fn add_stats(&mut self, o: &mut Acc) {
         if o.epoch > self.epoch {
             self.epoch = o.epoch;
             self.folds.clone_from(&o.folds);
-            self.newest.clone_from(&o.newest);
+            self.newest.clear();
+            std::mem::swap(&mut self.newest, &mut o.newest);
         } else if o.epoch == self.epoch {
             add_folds(&mut self.folds, &o.folds);
-            self.newest.extend(o.newest.iter().cloned());
+            if self.newest.len() < o.newest.len() {
+                std::mem::swap(&mut self.newest, &mut o.newest);
+            }
+            self.newest.append(&mut o.newest);
         }
     }
 

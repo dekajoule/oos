@@ -110,3 +110,64 @@ fn merged_a_step_after_its_newest(persist: usize, two: bool) {
         + c.drawing.load(Ordering::Relaxed);
     assert_eq!((ui.counts.used, g.dropped + g.queued() + workers), (11, 0));
 }
+
+// Break it catches (unit 2026-12-08: 13.6 % late steps at 4 ch 1 us, two to four channels have no stand-in): the step
+// in which a batch due becomes whole after the step began keeping its picture (Late, the batch shown a step later)
+// instead of its merge waiting for it; or the batch drawn into the picture by the frame loop instead of swapped in.
+#[test]
+fn a_batch_whole_after_its_step_began_shows_in_that_step() {
+    use crate::pacing::{Snapshot, Steps};
+    use crate::wave::Source;
+    const MS: u64 = 1_000_000;
+    let c = fresh();
+    // the step clock: step 11 began at 100 ms, steps of 3 s (flips of 1 s: room for the wait however loaded)
+    let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+    steps.set_now(100 * MS);
+    steps.publish(Snapshot { step: 11, next_ns: 3_100 * MS, period_ns: 3_000 * MS });
+    let mut pipe = Pipe::start(0, false, c);
+    pipe.steps = steps;
+    let pipe: &'static Pipe = Box::leak(Box::new(pipe));
+    let _own = own(pipe);
+    let (bytes, fb, s, p) = batch(10, 12_512, true);
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = crate::ui::Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let m = model(1e-6, true, false);
+    (ui.m.tscale, ui.m.ch, ui.m.dots, ui.m.trig_level, ui.m.run) = (m.tscale, m.ch.clone(), m.dots, 0.0, RunState::Run);
+    ui.m.persist = 0;
+    let decode = dec(&s, &p);
+    let frame = |k: usize, seq| {
+        let mut f = Frame::default();
+        decode(&bytes[k * fb..(k + 1) * fb], &mut f);
+        Frame { seq, ..f }
+    };
+    let queue = |f: Frame| shared.lock().unwrap().queue.push_back(f);
+    // a record of the screen's own, then a batch of ten with its newest, drawn and staged but held by its last holder
+    ui.step(1.0 / 30.0);
+    queue(Frame { stamp: ui.m.hw_stamp, ..frame(0, 1) });
+    ui.step(1.0 / 30.0);
+    let stamp = ui.m.hw_stamp;
+    let gen = pipe.admits_newest(&Frame { stamp, ..frame(9, 11) }).expect("the view admits the newest");
+    pipe.declare_pool(TEST_POOL);
+    Counters::add(&c.intake, 10);
+    let raw = Box::new(Bytes(bytes.clone()));
+    let b = pipe.feed_batch(raw, (fb, 0, 10, stamp, 2), Some((9, gen)), dec(&s, &p), None).expect("room");
+    queue(Frame { stamp, drawn: true, ..frame(9, 11) });
+    let mut hp = Helper::default();
+    while pipe.help(&mut hp) {}
+    pipe.help_done(&mut hp);
+    // the step: its holder lets the batch go once the merge waits for it (bounded, should the merge not wait)
+    std::thread::scope(|sc| {
+        sc.spawn(move || {
+            let t = std::time::Instant::now();
+            while pipe.waits.load(Ordering::Relaxed) == 0 && t.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            drop(b);
+        });
+        ui.step(1.0 / 30.0);
+    });
+    let (want, ..) = reference(&bytes, fb, &s, &p, &ui.m, ui.ph.w, ui.ph.h);
+    assert!(ui.ph.map[..2] == want.map[..2], "the picture is the batch's, in the step it became whole");
+    assert_eq!((ui.counts.used, ui.counts.picture), (11, Some(Picture::New)));
+    assert_eq!(pipe.pool.ledger().merge_waits(), (1, 1));
+}

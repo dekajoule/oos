@@ -159,8 +159,8 @@ pub const DRAW: [Setting; 4] = [
         ty: Ty::Custom(&DOTS_IO),
         label: "Dots",
         #[cfg(test)]
-        doc: "Off joins the samples with lines, On draws every sample as a dot, Auto draws lines with the samples \
-              marked once they lie 8 pixels apart, and dots in XY.",
+        doc: "Off joins the samples with lines, On draws every sample as a dot, Auto (the default) draws lines with \
+              the samples marked once they lie 8 pixels apart, and dots in XY.",
         resets: RESETS,
         accept: None,
         step: None,
