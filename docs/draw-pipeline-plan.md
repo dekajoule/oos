@@ -954,6 +954,41 @@ quarters: rows and sample ranges equal `column_spans`),
 `fastdraw::whole::tests::bands_put_together_are_the_whole_picture` (the one walk and the per-channel fallback, strides 1, 2 and 4) and `tools/compare-base.sh` equal. The Dots kernels keep
 their own walk until step 7 moves them onto `column_edge`.
 
+### Step 7: Dots from the codes
+
+The stock-first item 7, ahead of steps 5 and 6 (order 4, 7, 5, 6): Dots are drawn on the workers from the read-out
+words, apart from the bands of step 6, into the whole-picture maps of today.
+
+**7 PR 1: the Dots gate.** A Dots view decoded every frame to f32 before its workers drew it (`codes_route` refused
+Dots). Now `draw_frame_codes` draws Dots from the words too (`fastdraw::deposit_dots_codes`), at any frame size (lines
+keep `CODES_MIN_BYTES`). The row of a sample comes from a table of the rows of all 65,536 codes under the channel's
+scale and vertical mapping (`row_table`), so a sample costs one load instead of its conversion, a store and a load of
+the f32 copy and its projection. The table is the expression `deposit_dots` evaluates, `round(volt(code) * y_per_volt +
+y0)`, and is filled by halving the code range: the board's mapping is monotone (`fastdraw::Codes`), so where two codes
+take one row (or fall off the map on one side) the codes between them do too; without a finite scale or mapping every
+code is evaluated. Each worker thread keeps the tables of its last four channels and views (128 KiB each); a new view
+builds its own once per thread. The columns, the runs of repeated rows and the single adds are those of `deposit_dots`,
+with the read-out's strides 1 to 4 as constants; unaligned words, other strides and maps higher than a table row holds
+take one add per sample. A per-column conversion through the board's decode loop instead was 1.3 to 2.1 times decode
+and draw on the host. Behaviour: unchanged (pictures and trigger statistics equal to decoding first). Proof: host tests
+`fastdraw::whole::tests::dots_from_the_codes_equal_the_portable_reference_and_the_decoded_channel` (strides 1 to 4,
+short last groups, both scale signs, aligned and unaligned words, half-row edges, clipped codes, saturating weights,
+against `oos_dsp::columns::deposit_dots` and `deposit_dots` of the decoded channel),
+`fastdraw::whole::tests::a_row_table_puts_every_code_on_the_row_of_its_volts` (all 65,536 codes under 28 scales and
+mappings, a flat and an overflowing one, a NaN scale, tables reused across views),
+`drawpipe::tests::dots::dots_from_the_codes_equal_dots_of_the_decoded_frame` (1, 2 and 4 channels, the bench's 200 ns
+and 1 us views and deep frames, noisy, flat, square and clipped signals, three trigger set-ups; the codes path must
+take every frame) and `drawpipe::tests::dots::the_workers_draw_dots_from_the_codes_without_decoding` (no frame of a
+Dots view decoded, the batch picture equal to each frame drawn); `tools/compare-base.sh` equal. Host timing
+(`perf_guard_dots_codes_per_frame`, per frame against decode and draw): a noisy signal 0.61 to 0.89 (1 channel 2,512
+points 0.89, 12,512 points 0.71, 100,000 points 0.67; four channels 3,128 points 0.76, 30,000 points 0.61); flat,
+square and clipped signals, whose rows repeat, 0.57 to 1.12. Not verified on hardware.
+
+Left for step 7: Dots in the zoom picture (step 9 lifts the zoom gate) and with per-frame measurements (step 8), the
+bands of step 6 (a Dots plane per band), the worst-case bound of a noisy band (ADR 0088 rules 10 and 11), and removing
+the decoded Dots maps (`deposit_dots`, `dots_column`, the frame loop's `deposit_dots_t`) once the unit run has shown
+the bound.
+
 ### Step 8: per-frame measurements from the codes
 
 **8, PR 1: a measurement view keeps the codes path.** The quick measurements made on every frame the workers draw

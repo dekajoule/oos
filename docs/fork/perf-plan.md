@@ -207,7 +207,9 @@ Not changed, for the next step:
   sample. Bit-identical (`dots_are_bit_identical_to_one_add_per_sample`: 9 signals, 3 lengths, 4 mappings, 4 scales,
   saturation). Host per channel at 100 k (`perf_guard_dots`, limit 1.25): flat, square 0.27, ramp 0.32, sine 0.77,
   noisy square 0.89, noise and clipped 1.00. Drawing dots from the read-out words was slower (1.3x: the per-column
-  volt conversion through the board's loop), so dots keep the decode.
+  volt conversion through the board's loop), so dots kept the decode. Since step 7 of the draw pipeline
+  ([plan](../draw-pipeline-plan.md#step-7-dots-from-the-codes)) a table of the row of every code replaces the
+  conversion, and the workers draw Dots from the words.
 - Four channels from the words in one pass per column (one ld4 for all channels) instead of one pass per channel.
 - Per-frame statistics (`framestats`, measurements on), branch perf/stats: `Values::of` took a finite-check pass, a
   pass with compare-select extremes and f64 sums, and a second pass for the standard deviation. Now the extremes come
