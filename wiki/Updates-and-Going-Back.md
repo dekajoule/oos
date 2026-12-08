@@ -17,7 +17,9 @@ curl --data-binary @oos-<version>.oosupd http://<scope>:8080/update
 The scope first restarts into the new build by itself (kexec), and the new build installs itself from there;
 a capable candidate is first verified, written to the rollback slot and read back while recovery stays intact.
 Legacy whole-package handoffs write no image before the kexec restart. After a successful install, power-cycle
-into the trial start. Acquisition stays off in the install kernel. Automatic warm restart is host-tested, not yet
+into the trial start. Acquisition stays off in the install kernel. A kernel command line with a malformed
+[install word](https://github.com/dekajoule/oos/blob/main/docs/update.md#install-word)
+starts normally instead, without installing. Automatic warm restart is host-tested, not yet
 verified on hardware, and off by default.
 Set `update.warm_restart = on` in `/oos/system.conf` to opt in. If the screen stays dark or shows a kernel
 panic during the kexec start, switch off at the mains, wait 30 seconds and switch on: the previous OOS build starts
