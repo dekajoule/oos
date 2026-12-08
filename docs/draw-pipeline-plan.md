@@ -951,6 +951,33 @@ bands of step 6 (a Dots plane per band), the worst-case bound of a noisy band (A
 the decoded Dots maps (`deposit_dots`, `dots_column`, the frame loop's `deposit_dots_t`) once the unit run has shown
 the bound.
 
+### Step 9: the zoom from the codes
+
+**9 PR 1: the dense zoom on the codes route.** With the zoom on, the workers decoded every frame and drew it twice
+(`draw_frame` under the main and the zoom model): `draw_range` shut the codes route for the whole view. Now a frame
+on the codes route draws its zoom picture from the same read-out words (`codes_frame` under the zoom's model, its own
+trigger refinement at the zoom's column width, as `draw_frame` does on the decoded frame) where the zoom is dense
+(`codes_route` of the zoom model: at most half a column a sample). Lines go into a second set of bands of the batch's
+one picture (`bands::Bands` holds the main and the zoom picture, `columns(zoom width)`, boundaries in the zoom's global
+columns, one charge for both, put together at the barrier into the set's zoom maps); Dots go into the drawer's own
+set (`draw_frame_codes` into `phz`), as the main Dots of step 7. A sparse zoom (the bench's `4ch-1us-zoom`, about 1.5
+columns a sample) still decodes the frame for both pictures, as do frames off the codes route. Behaviour: unchanged
+(both pictures equal to decoding first). Proof: host tests
+`drawpipe::tests::zoom::the_zoom_from_the_codes_equals_the_zoom_of_the_decoded_frame` (1, 2 and 4 channels, lines and
+Dots, integer and fractional zoom factors, the window at both ends of the record and at a delay of no whole sample,
+noisy and clipped signals; a dense zoom must take the codes path, a sparse one must not),
+`drawpipe::tests::zoom::the_workers_draw_the_zoom_from_the_codes_in_the_batchs_bands` (the helper alone and 1, 2 and
+4 workers: no frame decoded for a dense zoom, both pictures equal to `draw_frame` on every frame, one band set a
+batch for main and zoom, no drawer's own set for lines, every charge back; a sparse zoom decodes and draws the same
+pictures), `drawpipe::tests::zoom::bands_follow_the_zoom_on_and_off`, the existing
+`the_workers_draw_the_zoom_picture_of_every_frame`, `tools/compare-base.sh` equal. ichnograph's zoom geometry and
+picture tests on native codes (`dsp/tests/zoom_columns.rs`, and #947 and #956 while open) pin the portable side; this
+step leaves `dsp/` untouched. Not verified on hardware.
+
+Left for step 9: the sparse zoom from the codes (9 PR 2, the sparse kernel over codes through the sparse adapter,
+after 2b), then removing the decoded zoom draw (`draw_frame(phz)` in `draw_range`) and the frame loop's zoom draw of
+its own frames, and the Dots of the zoom in bands with the main Dots (step 7's bands).
+
 ## Open questions
 
 - How a record covering only part of the screen balances across bands.
