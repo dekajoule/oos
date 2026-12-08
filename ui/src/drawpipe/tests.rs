@@ -1068,10 +1068,17 @@ fn a_frame_triggered_on_the_other_slope_is_not_drawn() {
 
 // Break it catches (AC and LF-reject trigger coupling): a frame moved to a level crossing far from the hardware
 // trigger point (the trace jumps), the codes path refused or another picture from it, a crossing in the near window
-// not taken; a frame of the other slope (#581) drawn; DC and HF reject no longer searching up to half a screen.
+// not taken; a frame of the other slope (#581) drawn; DC and HF reject no longer searching up to half a screen; a map
+// wider than the near window's 1024 columns (HDMI, 1920) decoding the whole frame for a frame without a near edge.
 #[test]
 fn a_filtered_trigger_path_stays_near_the_hardware_point() {
-    let (w, h) = (970, 448);
+    for w in [970, 1024, 1440, 1920] {
+        filtered_trigger_path_at(w);
+    }
+}
+
+fn filtered_trigger_path_at(w: usize) {
+    let h = 448;
     // a ripple of 2000 samples a period, rising through its middle at the hardware point (sample 50,000), on -0.5 V,
     // and a step to +1 V at sample 70,000: the frame mean puts the software level at about -0.05 V, which the ripple of
     // 0.3 V does not reach and the step crosses 20,000 samples (2 div) from the hardware point; at 0.6 V it crosses
@@ -1097,7 +1104,11 @@ fn a_filtered_trigger_path_stays_near_the_hardware_point() {
         let lay = crate::board::dho::hw::codes_into(&bytes[..fb], &s, &p, 0, &mut g).expect("raw frame");
         let tb = draw_frame_codes(&mut b, m, &g, &bytes[..fb], &lay, Some(Stats { edges: &mut sb.0, off: &mut sb.1 }));
         let coup = m.trig_coupling();
-        assert!(tb == Some(ta) && a.map[0] == b.map[0] && sa == sb, "{:?}: the codes path differs or refused", coup);
+        assert!(
+            tb == Some(ta) && a.map[0] == b.map[0] && sa == sb,
+            "{w} {:?}: the codes path differs or refused",
+            coup
+        );
         (ta, a, sa)
     };
     // a falling step at the hardware point (1.2 V to -1 V), rising to +1 V at sample 70,000 (software level about
@@ -1119,22 +1130,34 @@ fn a_filtered_trigger_path_stays_near_the_hardware_point() {
         m.trig_coup = coup;
         let wide = WIDE.with(|n| n.get());
         let (t, ph, (edges, off)) = draw(&m, &ripple(0.3));
-        assert!(t && edges == [0, 0, 0, 1] && ph.map[0] == ripple_at_pre.map[0], "{:?}: {:?} {:?}", coup, edges, off);
-        // nothing near the hardware point: the codes path decoded the near window only
-        assert_eq!(WIDE.with(|n| n.get()), wide, "{:?}: wide search", coup);
+        assert!(
+            t && edges == [0, 0, 0, 1] && ph.map[0] == ripple_at_pre.map[0],
+            "{w} {:?}: {:?} {:?}",
+            coup,
+            edges,
+            off
+        );
+        // nothing near the hardware point: the codes path decoded the near window only, on any width of the map
+        assert_eq!(WIDE.with(|n| n.get()), wide, "{w} columns, {:?}: wide search", coup);
         let (t, ph, (edges, off)) = draw(&m, &fall);
-        assert!(t && edges == [0, 0, 0, 1] && ph.map[0] == fall_at_pre.map[0], "{:?}: {:?} {:?}", coup, edges, off);
+        assert!(t && edges == [0, 0, 0, 1] && ph.map[0] == fall_at_pre.map[0], "{w} {:?}: {:?} {:?}", coup, edges, off);
         let (t, ph, (edges, off)) = draw(&m, &ripple(0.6));
-        assert!(t && edges == [0, 0, 1, 0] && (off.1 - 270.0).abs() < 40.0, "{:?}: {:?} off {:?}", coup, edges, off);
+        assert!(
+            t && edges == [0, 0, 1, 0] && (off.1 - 270.0).abs() < 40.0,
+            "{w} {:?}: {:?} off {:?}",
+            coup,
+            edges,
+            off
+        );
         assert!(ph.map[0] != ripple_at_pre.map[0]);
         let (t, ph, _) = draw(&m, &other);
-        assert!(!t && ph.map[0].iter().all(|&x| x == 0), "{:?}: the other slope drawn", coup);
+        assert!(!t && ph.map[0].iter().all(|&x| x == 0), "{w} {:?}: the other slope drawn", coup);
     }
     // DC and HF reject: the step, 20,000 samples away, is the edge
     for coup in [TrigCoup::Dc, TrigCoup::HfReject] {
         m.trig_coup = coup;
         let (_, _, (edges, off)) = draw(&m, &ripple(0.3));
-        assert!(edges == [0, 0, 1, 0] && (off.1 - 20_000.0).abs() < 100.0, "{:?}: {:?} off {:?}", coup, edges, off);
+        assert!(edges == [0, 0, 1, 0] && (off.1 - 20_000.0).abs() < 100.0, "{w} {:?}: {:?} off {:?}", coup, edges, off);
     }
 }
 

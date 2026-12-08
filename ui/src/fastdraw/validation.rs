@@ -56,7 +56,7 @@ fn smooth_oracle(
     seek: EdgeSeek,
     fits: impl Fn(f64) -> bool,
 ) -> (Option<f64>, Option<(f64, bool)>) {
-    let EdgeSeek { level, hyst, rising, either, span, l: length } = seek;
+    let EdgeSeek { level, hyst, rising, either, span, l: length, .. } = seek;
     let length = length.max(1);
     let a = pre.saturating_sub(span + length);
     let b = pre.saturating_add(span + length).min(v.len());

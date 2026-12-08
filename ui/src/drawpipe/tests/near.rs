@@ -14,7 +14,7 @@ use super::*;
 // their map's columns, the record path's in its 3600 points: a crossing between the two drawn there and recorded at
 // the hardware point, so STOP moved the trace), or the two taking different crossings within the near window; DC
 // searching less than half a screen in either. A 100,000-point frame at 10 us/div, the hardware point at sample 50,000,
-// drawn 1024 and 970 columns wide (the near window does not follow the map's width).
+// drawn 1024, 970 and 1920 columns wide (the near window does not follow the map's width).
 #[test]
 fn the_workers_and_the_record_path_take_one_origin_for_a_dense_frame() {
     // a ripple of `period` samples on -0.5 V rising through its middle at the hardware point, and a step to +1 V at
@@ -35,7 +35,7 @@ fn the_workers_and_the_record_path_take_one_origin_for_a_dense_frame() {
     m.trig_mode = TrigMode::Normal;
     // the record path's near window before it took the screen column's: 16 of its points of 34 samples, and the pad
     let points = oos_dsp::edges::near::near_span(34) as f64;
-    for w in [1024, 970] {
+    for w in [1024, 970, 1920] {
         for (coup, a, period, want, beyond) in [
             (TrigCoup::Ac, 0.3, 2000.0, Some(50_000.0), 0.0),
             (TrigCoup::LfReject, 0.3, 2000.0, Some(50_000.0), 0.0),
