@@ -370,6 +370,8 @@ mod tests {
         }
         assert!(card.write_checked("rollback", start - SECTOR, &[0; SECTOR as usize + 1]).is_err());
         assert!(card.write_checked("fallback", start - SECTOR, &[0; SECTOR as usize + 1]).is_err());
+        let fallback_end = SLOT_LBA * SECTOR;
+        assert!(card.write_checked("fallback", fallback_end - SECTOR, &[0; SECTOR as usize + 1]).is_err());
         assert!(card.write_checked("data", start + data_len as u64 - SECTOR, &payload).is_err());
         let after = card.read(OOSDATA_LBA - 1, original.len()).unwrap();
         let changed = after.iter().zip(&original).position(|(a, b)| a != b);
