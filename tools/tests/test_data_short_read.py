@@ -30,6 +30,10 @@ FAKES = {
 	exit "$AREA_STATUS" ;;
 *) echo "unexpected dd $*" >> trace; exit 99 ;;
 esac""",
+    # wc and tr are the system's, without the padding of the host's wc (BusyBox and GNU print a bare number); TR_FAIL=1
+    # makes the zero scan fail before it emits anything
+    "wc": '/usr/bin/wc "$@" | /usr/bin/tr -d " "',
+    "tr": '[ "$TR_FAIL" = 1 ] && exit 1\nexec /usr/bin/tr "$@"',
     "mke2fs": 'echo format >> trace',
     "e2fsck": 'echo check >> trace',
     "mount": 'echo mount >> trace',
@@ -58,7 +62,7 @@ class DataAreaReads(unittest.TestCase):
         source = source.replace("[ -b $P ]", "[ -f $P ]").replace("/proc/mounts", "mounts")
         (root / "script").write_text(source)
         env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", OOS_BOARD_FILE="./board",
-                   TMPDIR=str(root / "tmp"), MAGIC="0", FOREIGN="0", SECTOR_BYTES=str(SECTOR), SECTOR_STATUS="0",
+                   TMPDIR=str(root / "tmp"), MAGIC="0", FOREIGN="0", TR_FAIL="0", SECTOR_BYTES=str(SECTOR), SECTOR_STATUS="0",
                    AREA_BYTES=str(AREA), AREA_STATUS="0")
         env.update({key: str(value) for key, value in fake.items()})
         result = subprocess.run(["sh", "script"], cwd=root, env=env, capture_output=True, text=True, timeout=60)
@@ -102,6 +106,10 @@ class DataAreaReads(unittest.TestCase):
 
     def test_foreign_data_is_left_alone(self):
         self.refused(["read sector", "read area"], "neither ext2 nor empty (1 non-zero bytes)", FOREIGN=1)
+
+    # Break it catches: a failed scan counts no foreign byte, and the zero count of nothing is taken for an empty area
+    def test_a_failed_scan_of_foreign_data_is_not_formatted(self):
+        self.refused(["read sector", "read area"], "scan error", FOREIGN=1, TR_FAIL=1)
 
 
 if __name__ == "__main__":
