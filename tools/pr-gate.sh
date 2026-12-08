@@ -32,10 +32,12 @@
 #   tools/pr-gate.sh --dry NUMBER  print the four answers, write nothing
 #
 # A status is written only when its commit does not already show that state and text for the context: GitHub keeps at
-# most 1000 statuses per commit and context and takes no more after that, and a run of --all every few minutes would
-# use them up on a pull request that stays open for days. A status GitHub does not take is an error (an `::error::`
-# line naming the pull request, the context and what the commit still shows) and the exit code is 1, but the other
-# answers and, with --all, the other pull requests are still written.
+# most 1000 statuses per commit and context and takes no more after that, and a run of --all every few minutes would use
+# them up on a pull request that stays open for days. So every text stays the same while its answer does not change: no
+# clock in it once the wait is over (the pending wait counts its hours, at most 72 texts), and the other parts
+# (Copilot's effort, the number of its open comments) change only with a new review or a resolved thread. A status
+# GitHub does not take is an error (an `::error::` line naming the pull request, the context and what the commit still
+# shows) and the exit code is 1, but the other answers and, with --all, the other pull requests are still written.
 #
 # Reads the pull request through GitHub's API and never its code. Needs gh (GH_TOKEN) and jq. OOS_REPO,
 # OOS_MAINTAINER and OOS_AGENT name another repository, maintainer and agent (defaults: $GITHUB_REPOSITORY, its owner
@@ -106,8 +108,10 @@ ci_kept() {
 		--jq "[.artifacts[] | select(.name == \"$1\")] | length" 2>/dev/null || echo "${2:-1}"
 }
 
-# the newest status of each context on the commit, one `context<TAB>state<TAB>description` per line; set by one()
+# the newest status of each context on the commit, one `context<TAB>state<TAB>description` per line, and whether it
+# could be read; set by one()
 posted=
+readable=
 tab=$(printf '\t')
 # 1 when GitHub did not take a status
 failed=0
@@ -119,6 +123,7 @@ status() { # status SHA CONTEXT STATE TEXT
 	elif ! api --method POST "repos/$repo/statuses/$1" -f context="$2" -f state="$3" -f description="$4" >/dev/null; then
 		# a success that no longer holds must not pass unseen: the run fails and says what the commit still shows
 		was=$(printf '%s\n' "$posted" | awk -F "$tab" -v c="$2" '$1 == c { print $2 ": " $3 }')
+		[ -n "$readable" ] || was="unknown (could not read the commit's statuses)"
 		echo "::error::#$n: GitHub took no status $2 = $3 ($4) for $1; it still shows ${was:-nothing}" >&2
 		failed=1
 	fi
@@ -131,8 +136,11 @@ one() {
 	sha=$(printf '%s' "$pr" | jq -r .head.sha)
 	# what the commit shows now (not read: every status is written)
 	posted=
-	[ $dry = 1 ] || posted=$(api "repos/$repo/commits/$sha/status?per_page=100" \
-		--jq '.statuses[] | [.context, .state, (.description // "")] | @tsv' 2>/dev/null || true)
+	readable=
+	if [ $dry = 0 ] && posted=$(api "repos/$repo/commits/$sha/status?per_page=100" \
+		--jq '.statuses[] | [.context, .state, (.description // "")] | @tsv' 2>/dev/null); then
+		readable=yes
+	fi
 	author=$(printf '%s' "$pr" | jq -r .user.login)
 	here=$(printf '%s' "$pr" | jq -r '.head.repo.full_name == .base.repo.full_name')
 	labels=$(printf '%s' "$pr" | jq -r '[.labels[].name] | join(" ")')
@@ -183,8 +191,10 @@ one() {
 	age=$(printf '%s' "$pr" | jq -r '((now - (.created_at | fromdateiso8601)) / 3600) | floor')
 	if [ -n "$quick" ]; then
 		status "$sha" waited success "no wait: $quick"
+	elif [ "$hours" = 0 ]; then
+		status "$sha" waited success "no wait: label no-wait"
 	elif [ "$age" -ge "$hours" ]; then
-		status "$sha" waited success "open for $age h, $hours h asked"
+		status "$sha" waited success "open for at least $hours h"
 	else
 		status "$sha" waited pending "open for $age h of $hours h"
 	fi

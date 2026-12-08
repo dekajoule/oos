@@ -228,12 +228,14 @@ class PullRequests(unittest.TestCase):
         contexts.unlink(missing_ok=True)
         return out
 
-    def shown(self, change=None):
-        """The commit abc shows the four answers of --dry as its statuses, with `change` {context: state} on top."""
+    def shown(self, change=None, text=None):
+        """The commit abc shows the four answers of --dry as its statuses, with `change` {context: state} and `text`
+        {context: description} on top."""
         statuses = []
         for line in self.run_tool("pr-gate.sh").splitlines():
-            context, state, text = line.split(None, 2)
-            statuses.append({"context": context, "state": (change or {}).get(context, state), "description": text})
+            context, state, desc = line.split(None, 2)
+            statuses.append({"context": context, "state": (change or {}).get(context, state),
+                             "description": (text or {}).get(context, desc)})
         path = "repos_owner_oos_commits_abc_status_per_page_100.json"
         (self.dir / path).write_text(json.dumps({"state": "pending", "statuses": statuses}))
 
@@ -249,6 +251,16 @@ class PullRequests(unittest.TestCase):
         self.shown({"review": "pending"})
         self.run_tool("pr-gate.sh", dry=False)
         self.assertEqual(self.written(), ["review"], "only the answer that changed")
+        self.shown(text={"owner": "an older text"})
+        self.run_tool("pr-gate.sh", dry=False)
+        self.assertEqual(self.written(), ["owner"], "the same state with another text is written too")
+
+    def test_a_text_does_not_change_while_its_answer_does_not(self):
+        # a text that changed on every run would write a status on every run, up to GitHub's 1000
+        self.pull(["ui/src/ui.rs"], author="someone", hours=25)
+        first = self.run_tool("pr-gate.sh")
+        self.pull(["ui/src/ui.rs"], author="someone", hours=60)
+        self.assertEqual(self.run_tool("pr-gate.sh"), first, "the wait is over: no clock in the text")
 
     def test_a_status_github_does_not_take(self):
         self.pull(["ui/src/ui.rs"], labels=["hold"])
@@ -264,6 +276,7 @@ class PullRequests(unittest.TestCase):
         self.run_tool("pr-gate.sh", ok=False, args=["--all"])
         self.assertEqual(self.written(), ["waited", "review", "unit"], "pull request 7 after 8 failed")
         self.assertIn("the gate is not up to date for #8 #7", self.stderr)
+        self.assertIn("it still shows unknown", self.stderr, "statuses that could not be read are not nothing")
         (self.dir / "refuse_owner").unlink()
         self.run_tool("pr-gate.sh", ok=False, args=["--all"])
         self.assertEqual(self.written(), ["waited", "owner", "review", "unit"])
