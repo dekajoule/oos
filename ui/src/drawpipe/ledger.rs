@@ -334,8 +334,18 @@ impl Charge {
     pub fn fail(self) {}
 }
 
-/// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in one screen step of
-/// `period_ns` at `cost_ns` a record, less the `unclaimed` records already fed to them, within the board's `cap`. None,
+/// The share of a screen step one batch's drawing may fill (`ceiling`, numerator and denominator). A batch takes time
+/// besides the drawing its records' cost measures (its fill and read, the barrier's tail), and while batches come
+/// further apart than the steps, every step the batches fall behind keeps its picture (Late) however long the merge
+/// waits: a step can show only the batches there are. On the unit (DHO924S, 2026-12-08, 4 ch 1 us, the merge waiting
+/// for a due batch) 5.3 % of the steps kept their picture and a wait took 1.5 to 1.9 ms: batches about 1.7 ms (5.5 %)
+/// further apart than the 30.8 ms steps. An eighth of the step holds that time with its scatter. Where the workers
+/// limit the records a second they draw as many as before, in a seventh more batches a second.
+pub const STEP_SHARE: (u64, u64) = (7, 8);
+
+/// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in seven eighths of a screen step
+/// (`STEP_SHARE`) of `period_ns` at `cost_ns` a record, less the `unclaimed` records already fed to them, within the
+/// board's `cap`. None,
 /// the worker route declined, when `cap` is zero or the ceiling is below the board's legal minimum `floor` (at most
 /// `cap`). An idle pipe (nothing unclaimed) admits that minimum even when one step's capacity is less: indivisible work
 /// that finishes in a later step (ADR 0088 decision 3), else a view whose cost is above it would never be armed and
@@ -351,7 +361,8 @@ pub fn ceiling(
     unclaimed: u64,
 ) -> Option<u32> {
     let Some(c) = cost_ns else { return (cap > 0).then_some(floor.min(cap)) };
-    let capacity = workers.max(1) as u64 * period_ns / c.max(1);
+    let share = period_ns.saturating_mul(STEP_SHARE.0) / STEP_SHARE.1;
+    let capacity = workers.max(1) as u64 * share / c.max(1);
     let ceiling = capacity.min(cap as u64).saturating_sub(unclaimed) as u32;
     let floor = floor.min(cap);
     if cap == 0 || (ceiling < floor && unclaimed > 0) {
