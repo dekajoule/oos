@@ -232,6 +232,53 @@ fn a_running_record_larger_than_the_worker_is_fast_shows_the_value_of_the_record
     assert!(freq(&u).is_nan(), "a stopped record is not given the value of another");
 }
 
+/// A setting change moves the stamp while the record of the settings before is still shown: measured under the new
+/// settings, that capture's value does not stand in for the first capture of the new ones (`RefMeasureKey::stamp`).
+#[test]
+fn a_running_capture_of_settings_left_does_not_stand_in_for_the_new_ones() {
+    let mut u = native(600_000);
+    u.m.meas = vec![(Meas::Freq, WaveId::Ch(0))];
+    u.m.meas2.clear();
+    u.m.run = RunState::Run;
+    let freq = |u: &Ui| u.meas_at(WaveId::Ch(0), Meas::Freq);
+    next_record(&mut u, 0);
+    next_record(&mut u, 0);
+    answer(&mut u);
+    assert!((freq(&u) - 25e6).abs() < 1e3, "{}", freq(&u));
+    // the change: the stamp moves, the old capture is measured again under it
+    u.m.hw_stamp += 1;
+    next_record(&mut u, 0);
+    answer(&mut u);
+    // the first capture of the new settings
+    let mut frame = u.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.as_ref().clone();
+    frame.stamp = u.m.hw_stamp;
+    u.last[0] = Some(crate::wave::to_record(&Arc::new(frame), &u.m, 3600, 600e-6, -300e-6));
+    next_record(&mut u, 0);
+    // the answer for the capture before the change comes now, a record late
+    answer(&mut u);
+    assert!(freq(&u).is_nan() && u.meas_rows()[0].computing, "a value of the capture before the change stands in");
+    next_record(&mut u, 0);
+    answer(&mut u);
+    assert!((freq(&u) - 25e6).abs() < 1e3, "a capture of the new settings stands in: {}", freq(&u));
+}
+
+/// A SINGLE pressed again: until the step arms it, the record shown is the capture of the SINGLE before, under the
+/// same settings stamp; a remote query does not take it for the capture the new SINGLE brings (ADR 0109).
+#[test]
+fn a_single_pressed_again_is_not_measured_on_the_capture_before() {
+    let mut u = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+    u.m.run = RunState::Run;
+    u.m.trig_mode = TrigMode::Single;
+    u.m.meas.clear();
+    u.m.meas2.clear();
+    u.meas_publish_request();
+    u.meas_load_capture(2000, 0.25, u.m.hw_stamp);
+    u.single_armed = false;
+    assert!(!u.measured_capture_current(), "the capture of the SINGLE before stands in");
+    u.single_armed = true;
+    assert!(u.measured_capture_current());
+}
+
 /// The trigger of a running acquisition falls at another sample from record to record, so each record starts at
 /// another time: still the same settings, the value of the record before stands in. A 250 kHz square, slow enough for
 /// the trigger to find its edge (a faster one is smoothed away and the hardware point stands).

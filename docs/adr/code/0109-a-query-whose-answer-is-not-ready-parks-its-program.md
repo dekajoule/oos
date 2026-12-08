@@ -49,8 +49,14 @@ transports keep it and poll it again), and the reply budget (ADR 0107) accounts 
   Over VXI-11 and HiSLIP the parked program waits on the link or session as `*OPC?` does there, and goes with it when
   the link or session is closed or cleared. The MCP tool does not wait: it answers at once, and the result is still
   asked for, so a repeat can read it.
-- A new kind of such result is a new arm of `Awaited` (scpi_operations.rs); the fence of `:MEASure` queries will be
-  the next one.
+- A new kind of such result is a new arm of `Awaited` (scpi_operations.rs). The second is `:MEASure:ITEM?`
+  (`Awaited::Measure`): a channel's value is only of a capture of the settings asked of the hardware now. In RUN on
+  the hardware, a record whose frame was captured under another settings stamp, settings the next step has yet to
+  publish, or a `:SINGle` not yet armed make the query wait for a newer capture; in STOP the record shown is measured.
+  A capture's stamp is part of the measurement key, so a value of a capture of settings left never stands in for the
+  new ones. A value still on the measurement worker is then waited for, unless the last value of the same settings
+  stands in (RUN), or the record is replaced faster than the worker answers and keeps no earlier value (a running roll
+  or scan, a row with its own levels in RUN): those answer at once, as before.
 
 ## Alternatives
 
@@ -76,5 +82,7 @@ transports keep it and poll it again), and the reply budget (ADR 0107) accounts 
 ## References
 
 - `ui/src/ui/scpi_operations.rs` (`QueryFence`, `Awaited`, `Ui::query_scope`), `ui/src/scpi.rs`
-  (`Program::parked`, `Scpi::exec_or_wait`), `ui/src/ui/bwtest_fold.rs` (the Bandwidth fold and its key).
-- ADR 0107 (the reply budget), `docs/scpi.md` (Bandwidth), `ui/src/scpi/tests/bandwidth.rs`.
+  (`Program::parked`, `Scpi::exec_or_wait`), `ui/src/ui/bwtest_fold.rs` (the Bandwidth fold and its key),
+  `ui/src/ui/facts.rs` (`Ui::fact_meas`), `ui/src/ui/analysis/measure.rs` (`Ui::measured_capture_current`).
+- ADR 0107 (the reply budget), `docs/scpi.md` (Bandwidth, `:MEASure:ITEM?`), `ui/src/scpi/tests/bandwidth.rs`,
+  `ui/src/scpi/tests/measure.rs` (`fence`).
