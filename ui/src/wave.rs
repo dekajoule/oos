@@ -688,18 +688,23 @@ impl Source {
 
     /// Hardware source in STOP: the view shown (time per div, delay; None: none to read for), and the frame the
     /// thread has read again from the stored record for it, if a new one came (`board::Shared::stop_view`). A frame
-    /// read for another view, or under another stamp (a settings change or a Clear meanwhile), is dropped, its charge
-    /// given back: the thread reads the view shown again.
+    /// read under another stamp (a settings change or a Clear meanwhile), or with no view shown, is dropped, its charge
+    /// given back. One of the current stamp read for another view is left in `replay`: the screen may come back to
+    /// that view before the thread's next pass (the thread has it as read), and the thread replaces it once it reads
+    /// the view shown.
     pub fn hw_stop(&mut self, view: Option<(f64, f64)>) -> Option<crate::board::Frame> {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             g.stop_view = view;
             let stamp = g.stamp;
-            return g
-                .replay
-                .take()
-                .filter(|r| view == Some(r.view) && r.stamp == stamp)
-                .map(crate::board::Replay::into_frame);
+            return match g.replay.take() {
+                Some(r) if r.stamp == stamp && view == Some(r.view) => Some(r.into_frame()),
+                Some(r) if r.stamp == stamp && view.is_some() => {
+                    g.replay = Some(r);
+                    None
+                }
+                _ => None,
+            };
         }
         None
     }
@@ -1722,7 +1727,8 @@ mod request_tests {
         shared.lock().unwrap().stamp = 4;
         replay(before, 4, 1);
         assert!(source.hw_stop(Some(now)).is_none(), "read for the view before");
-        assert!(shared.lock().unwrap().replay.is_none(), "dropped, its charge given back");
+        let left = shared.lock().unwrap().replay.as_ref().map(|r| (r.view, r.stamp));
+        assert_eq!(left, Some((before, 4)), "left for the thread to replace");
         replay(now, 3, 2);
         assert!(source.hw_stop(Some(now)).is_none(), "read under the stamp before");
         replay(now, 4, 3);

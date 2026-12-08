@@ -67,8 +67,10 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   clears them, as every setting does. RUN restores the accepted capture before releasing the STOP pair. Clear
   discards it; history uses its own record. A view read again goes to the screen with the view and the settings stamp
   it was read for: the thread keeps it only while the STOP, the view and the stamp are still the screen's after the
-  read, and the screen takes it only for the view and stamp it holds; else it is dropped and the view shown is read
-  again (`a_stop_view_read_while_the_screen_moved_on_is_not_kept`; host only, not yet verified on the unit).
+  read, and the screen takes it only for the view and stamp it holds; one of an older stamp is dropped and the view
+  shown is read again (`a_stop_view_read_while_the_screen_moved_on_is_not_kept`). One of the current stamp for another
+  view stays until the thread replaces it, so a view left and come back to before the thread's next pass is still
+  shown (`a_view_left_and_come_back_to_before_the_next_pass_is_shown`; host only, not yet verified on the unit).
 
 ## Host tests
 
