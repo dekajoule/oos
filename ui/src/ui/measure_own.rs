@@ -252,6 +252,25 @@ impl Ui {
         self.azr.own_measure.borrow().pending.iter().any(|request| request.key == key && self.request_current(*request))
     }
 
+    /// A remote query of measurement `kind` of `source` waits for the worker (ADR 0109, `Awaited::Measure`): the value
+    /// of the record measured now is asked of it, and no value of a record of the same settings stands in
+    /// (`computing_like_last`). A running roll or scan, and a row with its own levels while the acquisition runs, are
+    /// replaced faster than the worker answers and keep no earlier value: their query answers at once, as before.
+    pub(in crate::ui) fn meas_number_waits(&self, source: WaveId, kind: Meas) -> bool {
+        if !self.meas_number_computing(source, kind) {
+            return false;
+        }
+        let running = self.m.run == RunState::Run;
+        match source {
+            WaveId::Ref(_) => true,
+            WaveId::Ch(_) if self.own_params(kind, source).is_some() => !running,
+            WaveId::Ch(c) => {
+                let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
+                !(running && frame.is_some_and(|f| f.roll || f.scan)) && !self.computing_like_last(c)
+            }
+        }
+    }
+
     /// Labels only use the matching row analysis; an evicted large analysis may
     /// omit annotations while its numeric value remains cached and available.
     pub(in crate::ui) fn meas_number_analysis(

@@ -607,7 +607,7 @@ impl Scpi {
                 return t("9.9E37");
             };
             let Some(b) = self.named_source(word) else { return t("9.9E37") };
-            return t(&e(ui.pair_at(k, src, b)));
+            return t(&e(ui.fact_pair(k, src, b)));
         }
         self.push_err("-224,\"Illegal parameter value\"".into());
         t("9.9E37")

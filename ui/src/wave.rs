@@ -436,13 +436,7 @@ impl Source {
                 (g.hold, g.final_req, g.needs_raw) = (true, req, needs_raw);
                 return g.final_ack >= req && g.queue.is_empty();
             }
-            let want = board().want(m);
-            let changed = g.want.is_some()
-                && (g.want.as_ref() != Some(&want)
-                    || g.slow != board().slow_mode(m)
-                    || g.cores != m.cores
-                    || g.needs_raw != needs_raw
-                    || (0..gen_count()).any(|i| g.afg[i] != Some(board().gen(&m.gen_ch(i)))));
+            let changed = request_moved(&g, m) || (g.want.is_some() && g.needs_raw != needs_raw);
             if changed && g.stamp == m.hw_stamp {
                 m.hw_stamp = m.hw_stamp.wrapping_add(1);
             }
@@ -459,6 +453,15 @@ impl Source {
             return g.final_ack >= req && g.queue.is_empty();
         }
         true
+    }
+
+    /// The settings of `m` are not those the hardware was last asked for: the next step's `hw_hold` moves the stamp
+    /// for them (a request of the raw read aside). False off the hardware and before the first request.
+    pub fn hw_request_moved(&self, m: &Model) -> bool {
+        match self {
+            Source::Hw { shared, .. } => request_moved(&hw(shared), m),
+            _ => false,
+        }
     }
 
     pub fn name(&self) -> &'static str {
@@ -806,6 +809,16 @@ struct ScreenGrid {
     dt: f64,
     t_first: f64,
     level: f64,
+}
+
+/// The request of `m` differs from the one published last (`publish_hw`), the raw read aside: `Source::hw_hold` moves
+/// the stamp for it, and `Source::hw_request_moved` tells a reader before that step.
+fn request_moved(g: &crate::board::Shared, m: &Model) -> bool {
+    g.want.is_some()
+        && (g.want.as_ref() != Some(&board().want(m))
+            || g.slow != board().slow_mode(m)
+            || g.cores != m.cores
+            || (0..gen_count()).any(|i| g.afg[i] != Some(board().gen(&m.gen_ch(i)))))
 }
 
 /// What `publish_hw` hands to the acquisition thread.

@@ -4,6 +4,7 @@
 //! Numbers a controller can ask for: one measurement, and the figures on the power, spectrum, magnetic, inverter,
 //! double-pulse and bandwidth pages. A source is a channel or a ref slot. A missing wave is an empty number.
 
+use super::scpi_operations::Awaited;
 use super::*;
 use oos_dsp::dpt::{self, Fourth};
 use oos_dsp::magnetic::{self, Geom};
@@ -33,13 +34,36 @@ impl Ui {
         (self.sources.a, self.sources.b)
     }
 
+    /// Measurement `k` of `id` for a remote query: only of a capture of the current settings (`measured_capture_current`;
+    /// the query waits for a newer one, 9.9E37 meanwhile), and a value still on the worker is waited for
+    /// (`meas_number_waits`), both through the query's fence (ADR 0109).
     pub(crate) fn fact_meas(&self, k: Meas, id: WaveId) -> f64 {
-        self.meas_number(id, k)
+        let capture = matches!(id, WaveId::Ch(_));
+        let wait = || self.query_awaits(Awaited::Measure { capture, value: Some((id, k)) });
+        if capture && !self.measured_capture_current() {
+            wait();
+            return f64::NAN;
+        }
+        let value = self.meas_number(id, k);
+        if !value.is_finite() && self.meas_number_waits(id, k) {
+            wait();
+        }
+        value
+    }
+
+    /// Pair measurement `k` (an entry of `PAIRS`) of `a` and `b` for a remote query: a channel's only of a capture of
+    /// the current settings, as `fact_meas`; a value still on the pair worker is answered as 9.9E37 at once.
+    pub(crate) fn fact_pair(&self, k: usize, a: WaveId, b: WaveId) -> f64 {
+        if [a, b].iter().any(|id| matches!(id, WaveId::Ch(_))) && !self.measured_capture_current() {
+            self.query_awaits(Awaited::Measure { capture: true, value: None });
+            return f64::NAN;
+        }
+        self.pair_at(k, a, b)
     }
 
     /// Rising-clock edges that miss the configured setup or hold limit; the data is source A, the clock source B.
     pub(crate) fn fact_setup_hold(&self, data: WaveId, clk: WaveId) -> f64 {
-        self.pair_at(14, data, clk)
+        self.fact_pair(14, data, clk)
     }
 
     fn grid(&self, req: &[WaveId], opt: &[Option<WaveId>]) -> Option<Grid> {

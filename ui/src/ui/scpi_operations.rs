@@ -102,13 +102,18 @@ pub(crate) const QUERY_WAIT: f64 = 3.0;
 pub(in crate::ui) enum Awaited {
     /// the Bandwidth fold of a record longer than the frame loop measures (bwtest_fold.rs)
     Bandwidth(super::bwtest::Key),
+    /// a `:MEASure:ITEM?` value (facts.rs, `fact_meas`): with `capture`, a capture of the current settings first
+    /// (`measured_capture_current`), then the worker's `value` of `(source, kind)` (`meas_number_waits`); the value is
+    /// asked of the worker by the reading itself
+    Measure { capture: bool, value: Option<(WaveId, oos_dsp::measure::Meas)> },
 }
 
 /// What a remote query's program waits for (`scpi::Program`, parked as for `*OPC?`): the result of the record it asked
 /// about first, at most until `until` (`Ui::now`). The frame loop never waits for it: each pass of the transport asks
 /// `waiting`, and the query runs again once the result is there, or answers 9.9E37 when its time is up. It keeps that
 /// record while newer captures come (in RUN); only a change of the settings, or its samples gone before they were
-/// folded, moves it to the newest record, in the time left. It never answers a value of other settings.
+/// folded, moves it to the newest record, in the time left. It never answers a value of other settings: a
+/// `:MEASure:ITEM?` of a channel first waits for a capture of the current settings.
 #[derive(Clone, Debug)]
 pub(crate) struct QueryFence {
     on: Awaited,
@@ -121,6 +126,10 @@ impl QueryFence {
         !self.expired(ui)
             && match &self.on {
                 Awaited::Bandwidth(key) => ui.bw_pending(key),
+                Awaited::Measure { capture, value } => {
+                    (*capture && !ui.measured_capture_current())
+                        || value.is_some_and(|(source, kind)| ui.meas_number_waits(source, kind))
+                }
             }
     }
 
@@ -147,6 +156,7 @@ impl Ui {
         let fence = self.ops.awaited.take().map(|on| {
             match &on {
                 Awaited::Bandwidth(key) => self.bw_ask(key.clone()),
+                Awaited::Measure { .. } => {}
             }
             QueryFence { on, until }
         });

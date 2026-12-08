@@ -439,3 +439,116 @@ fn measurement_clear_all_accepts_empty_and_case_insensitive_all() {
         assert_eq!(line(&mut s, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
     }
 }
+
+/// `:MEASure:ITEM?` of a record whose measurement is still on the worker, and of a capture of settings left since,
+/// waits through the query's fence (ADR 0109); the tests set the screen's clock (`Ui::now`) themselves.
+mod fence {
+    use super::*;
+
+    const FREQ: &str = ":MEASure:ITEM? FREQuency,CHANnel1";
+    const VPP: &str = ":MEASure:ITEM? VPP,CHANnel1";
+    /// Longer than the frame loop measures (`BACKGROUND_MEASUREMENT_POINTS`).
+    const DEEP: usize = 600_000;
+
+    fn text(answer: Option<Vec<u8>>) -> String {
+        String::from_utf8(answer.expect("an answer")).unwrap()
+    }
+
+    fn value(answer: &str) -> f64 {
+        answer.trim().parse().unwrap()
+    }
+
+    /// A stopped demo session whose record is a deep capture of CH1 measured in full.
+    fn deep() -> (Scpi, Ui, Canvas) {
+        let (s, mut ui, cv) = session();
+        ui.m.run = RunState::Stop;
+        ui.m.meas_full_record = true;
+        ui.m.meas = vec![(Meas::Freq, WaveId::Ch(0))];
+        ui.m.meas2.clear();
+        ui.meas_load_capture(DEEP, 0.25, 0);
+        (s, ui, cv)
+    }
+
+    /// A running session on the hardware (no acquisition thread: the test brings the captures and publishes the
+    /// requests) whose record is a capture of the published settings, a square of 0.5 V peak to peak.
+    fn running() -> (Scpi, Ui, Canvas) {
+        let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+        ui.m.run = RunState::Run;
+        ui.m.meas_full_record = true;
+        ui.m.meas.clear();
+        ui.m.meas2.clear();
+        ui.meas_publish_request();
+        ui.meas_load_capture(2000, 0.25, ui.m.hw_stamp);
+        (Scpi::open(0), ui, Canvas::new(crate::ui::W, crate::ui::H))
+    }
+
+    /// Break it catches: 9.9E37 at once for a value the worker has a moment later. The query parks, and once the
+    /// frame loop took the worker's result it answers it and the command after it runs.
+    #[test]
+    fn a_value_still_on_the_worker_is_waited_for() {
+        let (mut s, mut ui, cv) = deep();
+        let mut query = Program::new(&format!("{FREQ};*IDN?"));
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "its value is not there yet");
+        assert!(query.parked());
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "nothing taken from the worker yet");
+        ui.meas_settle();
+        let answer = text(s.poll_program(&mut ui, &cv, &mut query));
+        let (freq, idn) = answer.split_once(';').expect("both answers");
+        assert!((value(freq) - 25e6).abs() < 1.0 && idn.starts_with("OOS,"), "{answer}");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), "0,\"No error\"");
+    }
+
+    /// Break it catches: a wait without end, an error for a value that was only late, and a wait where the program
+    /// holds an answer already or the MCP tool asks (both answer at once).
+    #[test]
+    fn a_value_that_does_not_come_in_time_answers_unavailable() {
+        let (mut s, mut ui, cv) = deep();
+        assert_eq!(line(&mut s, &mut ui, &cv, FREQ), "9.9E37", "the MCP path does not wait");
+        let idn = line(&mut s, &mut ui, &cv, &format!("*IDN?;{FREQ}"));
+        assert!(idn.starts_with("OOS,") && idn.ends_with(";9.9E37"), "{idn}");
+        let mut query = Program::new(FREQ);
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none());
+        ui.now += 2.9;
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "its time is not up");
+        ui.now += 0.1;
+        assert_eq!(text(s.poll_program(&mut ui, &cv, &mut query)), "9.9E37");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), "0,\"No error\"");
+    }
+
+    /// Break it catches: the value of a capture taken before a setting change, in RUN, answered as the new settings'
+    /// one; first while the step has not published the change yet (the command in the same message), then while the
+    /// hardware still shows the record of the settings before. The capture of the new settings answers.
+    #[test]
+    fn a_query_after_a_setting_change_waits_for_a_capture_of_the_new_settings() {
+        let (mut s, mut ui, cv) = running();
+        assert!((value(&line(&mut s, &mut ui, &cv, VPP)) - 0.5).abs() < 1e-6, "a capture of the settings shown");
+        let old = ui.m.hw_stamp;
+        let mut query = Program::new(&format!(":CHANnel1:SCALe 0.5;{VPP}"));
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "the change is not published yet");
+        assert!(query.parked());
+        ui.meas_publish_request();
+        assert_ne!(ui.m.hw_stamp, old, "the step moved the stamp");
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "the record is of the settings before");
+        assert!(ui.fact_pair(0, WaveId::Ch(0), WaveId::Ch(0)).is_nan(), "nor is a pair of it answered");
+        ui.meas_load_capture(2000, 0.4, ui.m.hw_stamp);
+        assert!((value(&text(s.poll_program(&mut ui, &cv, &mut query))) - 0.8).abs() < 1e-6);
+        // no capture of the new settings within 3 s (Normal without a trigger): unavailable, no error
+        let mut query = Program::new(&format!(":CHANnel1:SCALe 0.2;{VPP}"));
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none());
+        ui.meas_publish_request();
+        ui.now += 3.0;
+        assert_eq!(text(s.poll_program(&mut ui, &cv, &mut query)), "9.9E37");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), "0,\"No error\"");
+    }
+
+    /// Break it catches: a STOPped record waited for after a setting change, which no capture follows (ADR 0109: in
+    /// STOP the record shown is the one measured).
+    #[test]
+    fn in_stop_a_setting_change_measures_the_record_shown() {
+        let (mut s, mut ui, cv) = running();
+        ui.m.run = RunState::Stop;
+        let mut query = Program::new(&format!(":CHANnel1:SCALe 0.5;{VPP}"));
+        let answer = text(s.poll_program(&mut ui, &cv, &mut query));
+        assert!((value(&answer) - 0.5).abs() < 1e-6, "{answer}");
+    }
+}

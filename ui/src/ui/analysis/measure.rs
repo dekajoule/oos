@@ -54,6 +54,9 @@ pub(in crate::ui) struct RefMeasureKey {
     pub(super) data: bool,
     conditioning: (u8, bool, usize),
     capture: u64,
+    /// the settings stamp the samples were captured under (`Frame::stamp`), 0 without a frame: a record of settings
+    /// left since is measured under the new ones, and its value never stands in for theirs (`same_settings`)
+    stamp: u64,
     /// the samples are min/max pairs (`Ui::measurement_on_pairs`): part of the key, so a cached analysis is not taken
     /// across a change of it (high res switched while stopped)
     pub(super) pairs: bool,
@@ -348,6 +351,7 @@ impl Ui {
             data: self.m.meas_data,
             conditioning: (0, false, 0),
             capture: 0,
+            stamp: 0,
             pairs: false,
         };
         Some((key, t0 + lo as f64 * r.dt))
@@ -436,6 +440,7 @@ impl Ui {
                 data: self.m.meas_data,
                 conditioning: (self.m.ch[channel].coupling as u8, self.m.ch[channel].invert, self.m.ch[channel].bw),
                 capture: self.counts.wfm_total,
+                stamp: record.raw.as_ref().map_or(0, |raw| raw.frame.stamp),
                 pairs: self.measurement_on_pairs(record, channel),
             },
             t0,
@@ -665,6 +670,24 @@ impl Ui {
         cache.as_ref().is_some_and(|c| c.key.same_settings(pending))
     }
 
+    /// The record the channels are measured on is a capture of the settings asked of the hardware now (ADR 0109): not
+    /// while the hardware runs and that record is of settings left since (its frame's stamp is not `hw_stamp`), or of
+    /// settings the next step only publishes (`Source::hw_request_moved`, a SINGLE not yet armed). Off the hardware, in
+    /// STOP (the record shown is the one measured), in a record session, on a history record and for a record without
+    /// a frame always.
+    pub(in crate::ui) fn measured_capture_current(&self) -> bool {
+        if !self.src.is_hw() || self.m.run != RunState::Run || self.record_mode() || self.history.pos.is_some() {
+            return true;
+        }
+        let Some(record) = self.last[0].as_ref() else { return true };
+        let Some(raw) = self.measurement_record(record).raw.as_ref() else { return true };
+        if raw.frame.stamp != self.m.hw_stamp || (self.m.trig_mode == TrigMode::Single && !self.single_armed) {
+            return false;
+        }
+        let candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
+        !self.src.hw_request_moved(candidate.as_ref().unwrap_or(&self.m))
+    }
+
     pub(in crate::ui) fn measurement_computing(&self, id: WaveId) -> bool {
         if let WaveId::Ch(channel) = id {
             return channel < NCH
@@ -797,5 +820,45 @@ impl Ui {
         }
         self.azr.measure_view = Some(key);
         self.measure_last();
+    }
+}
+
+#[cfg(test)]
+impl Ui {
+    /// Tests outside the screen: the newest record is a capture of CH1 alone, a square of `amplitude` volts peak with a
+    /// period of 40 samples at 1 ns, taken under the settings stamp `stamp`; its measurements are asked for.
+    pub(crate) fn meas_load_capture(&mut self, count: usize, amplitude: f32, stamp: u64) {
+        self.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c == 0);
+        let values: Vec<f32> = (0..count).map(|k| if k % 40 < 20 { -amplitude } else { amplitude }).collect();
+        let basic = crate::board::BasicStats::of(&values);
+        let frame = Arc::new(crate::board::Frame {
+            seq: self.counts.wfm_total + 1,
+            dt: 1e-9,
+            pre: count / 2,
+            ch: [values, Vec::new(), Vec::new(), Vec::new()],
+            basic: [basic, Default::default(), Default::default(), Default::default()],
+            stamp,
+            ..Default::default()
+        });
+        let span = count as f64 * 1e-9;
+        self.last[0] = Some(crate::wave::to_record(&frame, &self.m, 3600, span, -span / 2.0));
+        self.counts.wfm_total += 1;
+        self.measure_last();
+    }
+
+    /// Tests outside the screen: the step publishes the request of the model to the hardware (`Source::hw_hold`), and
+    /// moves the stamp when it changed.
+    pub(crate) fn meas_publish_request(&mut self) {
+        let mut m = self.m.clone();
+        self.src.hw_hold(&mut m, false, 0, false, false, |_| {});
+        self.m.hw_stamp = m.hw_stamp;
+    }
+
+    /// Tests outside the screen: the frame loop's poll of the measurement worker once its job ended.
+    pub(crate) fn meas_settle(&mut self) {
+        if let Some(worker) = self.azr.ref_measure_worker.borrow_mut().as_mut().filter(|w| w.busy()) {
+            worker.wait_ready();
+        }
+        self.poll_reference_measurements();
     }
 }
