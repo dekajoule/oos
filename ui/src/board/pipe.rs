@@ -355,7 +355,8 @@ pub trait Workers: Sync {
         None
     }
     /// The admission of a batch before it is armed (ADR 0088 decision 2; draw-pipeline plan, step 3b, `Ask`): the
-    /// frames they draw in one screen step less what they still have to claim, up to `cap` (the batch's planned frames)
+    /// frames they draw in seven eighths of a screen step less what they still have to claim, up to `cap` (the batch's
+    /// planned frames)
     /// and not below the board's legal `floor` for it, with the reservation that funds the batch's buffer among the
     /// board's `pool` of read-out buffers and names the screen step the batch is meant for. A batch armed `ahead` comes
     /// with an unfunded reservation, funded before its read (`Reservation::fund`), and its ceiling subtracts no backlog:

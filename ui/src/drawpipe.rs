@@ -22,7 +22,8 @@
 //! under minimum persistence and with one channel draws it as the stand-in for its batch in a step whose merge brings
 //! none). A batch whose workers are still busy, frames of older settings and maps of an older mapping are dropped and counted (`board::pipe::Counters`). So that the first of these stays rare, the
 //! workers measure what a frame costs them and admit a batch before the acquisition thread arms it (`admit`, ADR
-//! 0088): as many frames as they draw in one screen step less those they have yet to claim, funded by the charge its
+//! 0088): as many frames as they draw in seven eighths of a screen step (`ledger::STEP_SHARE`: a whole batch takes time
+//! besides its drawing) less those they have yet to claim, funded by the charge its
 //! buffer takes when it is lent; the thread arms no more, and waits while they decline (ADR 0081). The buffers are
 //! charged in the one ledger (`ledger`, ADR 0098) while the workers read them and until the board takes
 //! them back, and a START waits until it proves none is still with a reader (`teardown`). The same ledger charges the
@@ -433,18 +434,38 @@ impl Drop for Batch {
         drop(lease);
         let left = self.frames.saturating_sub(self.next.load(Ordering::Relaxed));
         self.counters.exclude_from(&self.counters.unclaimed, Cause::Unclaimed, left as u64);
-        let staged = Mail::lock(&self.mail).unstage(self.id);
-        if let Some(s) = staged.and_then(|a| publish(&self.mail, a, self.counters)) {
-            Mail::lock(&self.mail).keep(s);
+        // whole: its maps to the set for the screen. When the acquisition thread lets it go last (the helper's
+        // `help_done`, or the board's own handle after the drawers), this fold runs on that thread, before its next
+        // read: one pass over the blocks with counts of the maps of the channels on (970 x 448 counts a map, the zoom's
+        // too while it is on), added to the set for the screen, which stays as large whatever it holds (its records
+        // and newest statistics are moved, not copied: `Acc::add`); estimated at a few ms at four channels on a little
+        // core, not measured on a unit. A STOP waits for it, and for its bands' set below (`Pipe::commit_stopped`)
+        let bands = self.bands.take().flatten();
+        let staged = {
+            let mut mb = Mail::lock(&self.mail);
+            let staged = mb.unstage(self.id);
+            mb.publishing += staged.is_some() as usize + bands.is_some() as usize;
+            staged
+        };
+        if let Some(a) = staged {
+            let spare = publish(&self.mail, a, self.counters);
+            let mut mb = Mail::lock(&self.mail);
+            if let Some(s) = spare {
+                mb.keep(s);
+            }
+            mb.published();
         }
         // its picture in bands put together into one set for the screen, the bands kept for the next batch
-        if let Some(mut b) = self.bands.take().flatten() {
+        if let Some(mut b) = bands {
             let spare = Mail::lock(&self.mail).spare.pop();
             let set = b.gather(spare, self.record.as_ref(), self.fed);
             Mail::lock(&self.mail).keep_bands(b);
-            if let Some(s) = set.and_then(|a| publish(&self.mail, a, self.counters)) {
-                Mail::lock(&self.mail).keep(s);
+            let spare = set.and_then(|a| publish(&self.mail, a, self.counters));
+            let mut mb = Mail::lock(&self.mail);
+            if let Some(s) = spare {
+                mb.keep(s);
             }
+            mb.published();
         }
         // out of flight only once published, its bands too: a merge waiting for it finds it in the set for the screen
         Mail::lock(&self.mail).flight.retain(|f| f.0 != self.id);
@@ -478,6 +499,9 @@ pub fn grace_until(at: crate::pacing::Snapshot, now_ns: u64, own_ns: u64) -> Opt
     let until = at.next_ns.checked_sub(flip + own_ns + GRACE_MARGIN)?.min(now_ns + flip);
     (until > now_ns).then_some(until)
 }
+/// How long a stopped step waits at most for a publication in progress (`Pipe::commit_stopped`): a fold of one set
+/// takes a few ms; a drawer that panicked in one never ends it.
+const PUBLISH_WAIT: Duration = Duration::from_millis(50);
 
 /// Frames a worker claims at a time in the software Average: one run each (`average::Run`, the points of every
 /// channel in f64), which the frame loop applies to the average.
@@ -515,6 +539,9 @@ struct Key {
     /// the software Average's count: the workers fold their runs with it (`average::Run`)
     avg_count: Option<u32>,
     dots: bool,
+    /// the measurements the workers make on every frame (`framestats::folds_for`): a row added or removed takes their
+    /// statistics of before out with the old view
+    folds: Vec<(oos_dsp::measure::Meas, usize)>,
     size: (usize, usize),
     /// the zoom picture's own key
     zoom: Option<Box<Key>>,
@@ -539,6 +566,7 @@ impl Key {
             acq: m.acq,
             avg_count: (m.acq == AcqMode::Average).then_some(m.avg_count),
             dots: m.dots.yt(),
+            folds: crate::framestats::folds_for(m).into_iter().map(|x| x.0).collect(),
             size: (w, h),
             zoom: None,
         }
@@ -554,15 +582,18 @@ struct Acc {
     /// the maps that may hold counts: the channels on in the view drawn with (drawing writes no other map), all of
     /// them for maps that were the UI's picture (`Pipe::merge`); only these are cleared and added
     used: [bool; NCH],
-    /// statistics of the cheap measurements over the frames (framestats.rs)
+    /// statistics of the cheap measurements over the frames (framestats.rs), but of a batch's newest record
     folds: crate::framestats::Folds,
+    /// those of the newest records of the batches (`Batch::newest`), each its own
+    newest: NewestFolds,
     frames: u64,
     triggered: u64,
     edges: [u64; 4],
     off: (f64, f64),
     /// when the oldest batch of the frames was fed (`Batch::fed`)
     oldest: Option<Instant>,
-    /// the records of their batches (`Batch::record`), each once: a merge publishes each against its own target
+    /// the records of their batches (`Batch::record`), each once, by address (`note`): a merge publishes each
+    /// against its own target
     records: Vec<Arc<record::Record>>,
     /// its charge to `Owner::Contribution` while it is a set drawn into (`take_set`) and not merged, folded or left
     /// out yet; None for maps kept for reuse
@@ -572,9 +603,9 @@ struct Acc {
 impl Acc {
     fn new(gen: u64, ((w, h), (zw, zh)): Dims) -> Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
-        let (used, folds, edges, off) = ([false; NCH], Vec::new(), [0; 4], (0.0, 0.0));
-        let records = Vec::new();
-        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, records, charge: None }
+        let (used, folds, newest, edges, off) = ([false; NCH], Vec::new(), Vec::new(), [0; 4], (0.0, 0.0));
+        let (frames, triggered, oldest, records, charge) = (0, 0, None, Vec::new(), None);
+        Acc { gen, ph, phz, used, folds, newest, frames, triggered, edges, off, oldest, records, charge }
     }
     /// Its frames have left it (merged, folded into another set, left out): its charge goes back.
     fn release(&mut self) {
@@ -594,24 +625,33 @@ impl Acc {
             }
         }
         self.folds.clear();
+        self.newest.clear();
         (self.gen, self.frames, self.triggered, self.edges, self.off) = (gen, 0, 0, [0; 4], (0.0, 0.0));
         self.oldest = None;
         self.records.clear();
     }
-    /// The record `r` of a batch drawn into it, once.
+    /// The record `r` of a batch drawn into it, once: the records are kept in the order of their addresses, so a set
+    /// that holds many batches (the set for the screen) finds one in a binary search.
     fn note(&mut self, r: Option<&Arc<record::Record>>) {
-        if let Some(r) = r.filter(|r| !self.records.iter().any(|x| Arc::ptr_eq(x, r))) {
-            self.records.push(r.clone());
+        let Some(r) = r else { return };
+        if let Err(i) = self.records.binary_search_by_key(&Arc::as_ptr(r), Arc::as_ptr) {
+            self.records.insert(i, r.clone());
         }
     }
-    /// `o` added: its maps (the ones it uses), statistics and counts.
-    fn add(&mut self, o: &Acc) {
+    /// `o` added: its maps (the ones it uses), statistics and counts. Its records and the statistics of its newest
+    /// records are moved, the longer list kept: a publication into a set for the screen that holds many batches costs
+    /// its own batch's, not the held set's (`fold` adds the set taken out to the batch's maps).
+    fn add(&mut self, o: &mut Acc) {
         for c in (0..NCH).filter(|&c| o.used[c]) {
             add_map(&mut self.ph.map[c], &o.ph.map[c]);
             add_map(&mut self.phz.map[c], &o.phz.map[c]);
             self.used[c] = true;
         }
         crate::framestats::add_folds(&mut self.folds, &o.folds);
+        if self.newest.len() < o.newest.len() {
+            std::mem::swap(&mut self.newest, &mut o.newest);
+        }
+        self.newest.append(&mut o.newest);
         self.frames += o.frames;
         self.triggered += o.triggered;
         for (a, b) in self.edges.iter_mut().zip(o.edges) {
@@ -619,7 +659,10 @@ impl Acc {
         }
         self.off = (self.off.0 + o.off.0, self.off.1.max(o.off.1));
         self.oldest = oldest(self.oldest, o.oldest);
-        o.records.iter().for_each(|r| self.note(Some(r)));
+        if self.records.len() < o.records.len() {
+            std::mem::swap(&mut self.records, &mut o.records);
+        }
+        std::mem::take(&mut o.records).iter().for_each(|r| self.note(Some(r)));
     }
 }
 
@@ -648,6 +691,11 @@ struct Mail {
     /// record froze (`record::Stage::Draw`, ns on the step clock; 0: none): what a merge may wait for
     /// (`Pipe::await_due`)
     flight: Vec<(u64, u64)>,
+    /// the whole batches being folded into the set for the screen (`Batch`'s `Drop`): taken out of `staged`, not in
+    /// `full` yet, which a drawer may have taken out meanwhile; a STOP waits for them (`Pipe::commit_stopped`)
+    publishing: usize,
+    /// rung when a publication ends (`published`)
+    publication: Arc<std::sync::Condvar>,
     spare: Vec<Acc>,
     /// the software Average's runs of frames, folded by the drawers (`average::Run`), for the UI, each with its charge
     avg: Vec<(average::Run, Charge)>,
@@ -716,6 +764,12 @@ impl Mail {
         self.staged.swap_remove(i).1
     }
 
+    /// A publication ended (`Batch`'s `Drop`): its batch is in `full`, or left out with an older view.
+    fn published(&mut self) {
+        self.publishing = self.publishing.saturating_sub(1);
+        self.publication.notify_all();
+    }
+
     /// `a`'s frames have left it: its charge goes back, its maps are kept for reuse.
     fn keep(&mut self, mut a: Acc) {
         a.release();
@@ -776,6 +830,9 @@ pub struct Pipe {
     cost: Arc<Mutex<Cost>>,
     /// steps in a row whose merge found every scan-out buffer in use (`merge`, at most `OUTPUT_HOLD` held)
     output_held: std::sync::atomic::AtomicU32,
+    /// tests: the waits of a stopped step for a publication in progress (`commit_stopped`)
+    #[cfg(test)]
+    stop_waits: AtomicUsize,
     /// the frame loop's step clock (`pacing::steps`; a test's own): the admission's target step, the merge's step
     steps: &'static crate::pacing::Steps,
     /// the read-out buffers back for the next read, in the ledger that charges them while they are fed and not back
@@ -783,6 +840,9 @@ pub struct Pipe {
     /// (`declare_pool`)
     pool: Arc<Home<Box<dyn RawBatch>>>,
 }
+
+/// Per newest record of a batch the workers drew (its `Frame::seq`), the statistics of its cheap measurements.
+pub type NewestFolds = Vec<(u64, crate::framestats::Folds)>;
 
 /// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
 /// pixels the merge added on the caller's thread (none when the maps were swapped in; else the blocks of the maps
@@ -793,6 +853,9 @@ pub struct Merged {
     pub frames: u64,
     pub triggered: u64,
     pub folds: crate::framestats::Folds,
+    /// the statistics of the newest records drawn with their batches, by record (`Frame::seq`): the screen measures
+    /// their copies too, and each counts once (`Ui::fold_merged`)
+    pub newest: NewestFolds,
     pub px: u64,
     pub oldest: Option<Instant>,
     pub target: Option<u64>,
@@ -836,6 +899,8 @@ impl Pipe {
             live: Default::default(),
             cost,
             output_held: Default::default(),
+            #[cfg(test)]
+            stop_waits: Default::default(),
             steps: crate::pacing::steps(),
             pool: Home::new(ledger),
         }
@@ -887,7 +952,8 @@ impl Pipe {
     }
 
     /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
-    /// ceiling (`ledger::ceiling`) for the workers, one screen step, what a frame cost them under the current mapping
+    /// ceiling (`ledger::ceiling`) for the workers, seven eighths of a screen step (`ledger::STEP_SHARE`), what a frame
+    /// cost them under the current mapping
     /// (`Cost::per_frame`: under a new one of the same kind the last cost scaled by the bytes of a record, else none and
     /// the legal minimum) and the frames they have not claimed yet, funded by a `Samples` charge among the board's
     /// pool. A batch armed
@@ -1254,9 +1320,12 @@ impl Pipe {
     /// target for it counts late (`Ledger::wait_for_output`). Held for `OUTPUT_HOLD` steps in a row at most: a buffer
     /// that stays in use (a helper frame whose collect failed keeps its buffer until the helper is reaped) would
     /// otherwise stop the used counts, the statistics and the accounting with the picture for good; past the bound the
-    /// merge goes on while the output holds what it shows, until a buffer is free again. The batches merged are in the
-    /// picture an output takes next, which stamps their `Output` stage (`Ledger::to_show`). `phz`: the zoom picture
-    /// while the zoom is on (the view of `set_view_zoom`), renewed as `ph`, with the zoom maps.
+    /// merge goes on while the output holds what it shows, until a buffer is free again. So the set held is bounded
+    /// too: the whole batches of `OUTPUT_HOLD` + 1 steps at most, their records in the ledger while they wait
+    /// (`Ledger::wait_for_output`). The output's capacity is read as the outputs left it: they retire the flips that
+    /// completed before the step (`drm::Display::retire`). The batches merged are in the picture an output takes next,
+    /// which stamps their `Output` stage (`Ledger::to_show`). `phz`: the zoom picture while the zoom is on (the view of
+    /// `set_view_zoom`), renewed as `ph`, with the zoom maps.
     pub fn merge(
         &self,
         ph: &mut Phosphor,
@@ -1272,12 +1341,13 @@ impl Pipe {
         let held = if out_full { self.output_held.load(Ordering::Relaxed) } else { 0 };
         let full = {
             let mut mb = Mail::lock(&self.mail);
-            if mb.full.is_some() && out_full && held < OUTPUT_HOLD {
+            if let Some(a) = mb.full.as_ref().filter(|_| out_full && held < OUTPUT_HOLD) {
                 self.output_held.store(held + 1, Ordering::Relaxed);
-                ledger.wait_for_output();
+                ledger.wait_for_output(a.records.len());
                 return got;
             }
             self.output_held.store(held, Ordering::Relaxed);
+            ledger.wait_for_output_ends();
             mb.full.take()
         };
         let Some(mut a) = full else { return got };
@@ -1304,7 +1374,7 @@ impl Pipe {
                 }
             }
             *renew = Renew::Keep;
-            self.commit(&a, &mut got, edges, off);
+            self.commit(&mut a, &mut got, edges, off);
             ledger.to_show(&a.records);
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
@@ -1318,13 +1388,30 @@ impl Pipe {
     /// screen has not taken yet are committed, counted and accounted as a merge would, without drawing them: the
     /// stopped screen draws the newest record itself (`Ui::step_stopped_redraw`), the newest complete data. Those of
     /// another mapping are left out as an obsolete view. A batch not whole yet is not: a later stopped step leaves it out
-    /// (`discard`).
+    /// (`discard`). A batch whole at the STOP whose publication is still in progress (a drawer folding it into the set
+    /// for the screen, which it has taken out meanwhile) is waited for, `PUBLISH_WAIT` at most, so it is committed too
+    /// (the completed-view contract across a publication, review of #952).
     pub fn commit_stopped(&self, edges: &mut [u64; 4], off: &mut (f64, f64)) -> Merged {
         let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
         let mut got = Merged::default();
-        let Some(a) = Mail::lock(&self.mail).full.take() else { return got };
+        let full = {
+            let mut mb = Mail::lock(&self.mail);
+            let end = Instant::now() + PUBLISH_WAIT;
+            while mb.publishing > 0 {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                #[cfg(test)]
+                self.stop_waits.fetch_add(1, Ordering::Relaxed);
+                let cv = mb.publication.clone();
+                mb = cv.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+            mb.full.take()
+        };
+        let Some(mut a) = full else { return got };
         if Some(a.gen) == gen {
-            self.commit(&a, &mut got, edges, off);
+            self.commit(&mut a, &mut got, edges, off);
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
@@ -1335,7 +1422,7 @@ impl Pipe {
     /// The whole batches of `a` published: their frames, statistics and latency into `got`, each batch accounted once
     /// against its own target (`Ledger::presented`), the frames counted used by the step, the trigger statistics added
     /// to `edges` and `off`.
-    fn commit(&self, a: &Acc, got: &mut Merged, edges: &mut [u64; 4], off: &mut (f64, f64)) {
+    fn commit(&self, a: &mut Acc, got: &mut Merged, edges: &mut [u64; 4], off: &mut (f64, f64)) {
         for (x, y) in edges.iter_mut().zip(a.edges) {
             *x += y;
         }
@@ -1349,6 +1436,7 @@ impl Pipe {
             a.records.iter().for_each(|r| self.pool.ledger().presented(Some(r), at.step));
         }
         crate::framestats::add_folds(&mut got.folds, &a.folds);
+        got.newest.append(&mut a.newest);
         // the step counts them used
         Counters::leave(&self.counters.drawing, a.frames);
     }
@@ -1460,7 +1548,18 @@ fn draw_range(
         if let Some((zm, ..)) = &v.zoom {
             draw_frame(&mut a.phz, zm, f, None);
         }
-        if crate::framestats::fold_frame(f, &v.m, &mut a.folds) {
+        // the batch's newest record into statistics of its own: its copy is the screen's record, measured there too
+        let folded = if b.newest.is_some_and(|n| n.0 == i) {
+            let mut one: crate::framestats::Folds = a.folds.iter().map(|x| (x.0, Default::default())).collect();
+            let counted = crate::framestats::fold_frame(f, &v.m, &mut one);
+            if counted {
+                a.newest.push((b.seq0 + i as u64, one));
+            }
+            counted
+        } else {
+            crate::framestats::fold_frame(f, &v.m, &mut a.folds)
+        };
+        if folded {
             Counters::add(&counters.measured, 1);
         }
         a.frames += 1;
@@ -1567,7 +1666,7 @@ fn fold(mail: &Mutex<Mail>, id: Option<u64>, mut a: Acc, counters: &Counters) ->
                 }
             }
         };
-        a.add(&other);
+        a.add(&mut other);
         // its frames are in `a` now: one contribution less
         other.release();
         extra = free.replace(other);

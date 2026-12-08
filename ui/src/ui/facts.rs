@@ -415,11 +415,19 @@ impl Ui {
             [a] => *a,
             _ => return Err(()),
         };
-        let Some((v, dt)) = self.bw_samples(id) else { return Ok(f64::NAN) };
-        if v.len() < 1000 || !(dt > 0.0) {
-            return Ok(f64::NAN);
-        }
-        let Some((_, _, r)) = self.bw_response(v, dt) else { return Ok(f64::NAN) };
+        // bounded on the frame loop (bwtest_fold.rs, `bw_fact`)
+        let r = match self.bw_fact(id) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(f64::NAN),
+            // a record over the frame loop's bound: the query waits for its fold on the worker (`QueryFence`)
+            Err(key) => {
+                if !matches!(item, "RISE" | "BW" | "OVER") {
+                    return Err(());
+                }
+                self.bw_wait(key);
+                return Ok(f64::NAN);
+            }
+        };
         Ok(match item {
             "RISE" => r.rise,
             "BW" => r.bw_from_rise,

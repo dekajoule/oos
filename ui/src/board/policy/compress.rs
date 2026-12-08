@@ -11,8 +11,15 @@ use crate::model::*;
 pub const POINTS_PER_COLUMN: f64 = 4.0;
 /// Screen columns the factor is computed for (the stock 1000; the trace map is at most this wide).
 pub const SCREEN_COLUMNS: f64 = 1000.0;
-/// Smallest factor worth a compressed read; below it every sample is read.
-pub const K_MIN: u32 = 2;
+/// Smallest factor worth a compressed read; below it every sample is read. A compressed batch has fixed costs a raw one
+/// has not: it is not armed ahead (`hw::prearm_keeps_replay`), its newest frame is read a second time raw every
+/// `RAW_PERIOD`, and the FPGA still plays every sample of the record (assumed). Only the payload shrinks, by k. On the
+/// DHO924S (2026-12-07, Dots Auto, records/s compression on against off) k 3 lost 20 % (1 ch, 1 us/div, 14 k points)
+/// and k 15 gained 56 % (2 ch, 10 us/div, 70 k points). 12 keeps every view of k 15 and more (k 12, 8 % of the raw
+/// payload, k 15 7 %); it leaves raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5
+/// and 10 us/div) until a sweep shows that they gain. Every factor of 12 and more comes with at least 48 k samples on
+/// the screen (12 x 4 points x 1000 columns). A factor above 1 also needs `gains`.
+pub const K_MIN: u32 = 12;
 /// Largest factor: 0x1170 holds k in bits 13:0 (`seq::COMPRESS_K_MAX`; larger values wrap, assumed).
 pub const K_MAX: u32 = 16383;
 /// Least time between two raw reads of a compressed batch's newest frame (`seq::read_raw_again`). A read after every
@@ -23,6 +30,30 @@ pub const RAW_PERIOD: std::time::Duration = std::time::Duration::from_millis(200
 /// Deepest record compressed this way. Deeper records keep the deep-memory read of `hw::batch_plan` (a screen window
 /// raw, or the whole record compressed to ~625 k points).
 pub const MAX_DEPTH: u32 = 1_000_000;
+/// Raw bytes a second of recording above which the raw read cannot keep up and a compressed read gains (`gains`). The
+/// raw read carried 156 to 181 MB/s on the DHO924S (2026-12-08, compression off, records acquired x frame bytes: 1 ch
+/// 5 and 10 us/div, 2 ch 10 us/div); a view below that is bound by its record length, not by its read. Measured on
+/// either side (1 ch, records used/s on against off): 50 us/div, 312.5 MB/s, +35 %; 100 us/div, 125 MB/s, -2.3 %;
+/// 200 us/div, 62.5 MB/s, -11.5 %. 200 MB/s lies between them, above the read's throughput.
+pub const READ_BOUND_BYTES_PER_S: u64 = 200_000_000;
+/// Longest raw record (points per channel) whose frames 0 and 1 the batch path checks at the trigger point
+/// (`hw::plan::FRAME1_CHECK_MAX`, `read_points`). A longer raw record leaves them out unchecked in a small batch; read
+/// as pairs it is short enough for the check (`gains`).
+pub const CHECKED_POINTS_MAX: u32 = 100_000;
+
+/// Whether the live compression gains for a record of `memsel` points per channel that a raw read carries at
+/// `raw_bytes_per_s` (2 bytes a sample of each played channel, `seq::frame_bytes`, times the sample rate), measured in
+/// records used per second against `acq.compress = off`:
+/// - the record comes in faster than the raw read carries it (`READ_BOUND_BYTES_PER_S`): only then does the smaller
+///   payload buy records. Below it the view is bound by its record length, and a compressed batch keeps its costs (not
+///   armed ahead, `hw::prearm_keeps_replay`; the raw read of the newest frame every `RAW_PERIOD`): on the DHO924S
+///   (2026-12-08) 1 ch 200 us/div acquired 226 records/s with it against 247 without, 100 us/div lost 2.3 %;
+/// - or the raw record is too long for the frame checks (`CHECKED_POINTS_MAX`): its pairs are checked, every sample
+///   is not, so a small batch keeps frames 0 and 1 at the trigger point (1 ch 1 ms/div 1 M: 29 used of 29 against 19
+///   of 37, +53 %, though it acquired fewer).
+pub fn gains(raw_bytes_per_s: u64, memsel: u32) -> bool {
+    raw_bytes_per_s > READ_BOUND_BYTES_PER_S || memsel > CHECKED_POINTS_MAX
+}
 
 /// Sets `enabled` for the calling thread (tests).
 #[cfg(test)]
@@ -30,15 +61,16 @@ pub fn force(on: Option<bool>) {
     ON.force(on);
 }
 
-/// `acq.compress = on` in system.conf, or OOS_COMPRESS set (any value but empty or 0). Off by default until the unit
-/// has passed the procedure in docs/fork/compress.md.
+/// On unless `acq.compress = off` in system.conf, or OOS_COMPRESS set to empty or 0: on by default since 2026-12-07
+/// (docs/fork/compress.md says what ran on which unit). `allowed` still decides for each view.
 pub fn enabled() -> bool {
     ON.get()
 }
 
-static ON: super::Switch = super::Switch::new(|| FLAG.get());
+static ON: super::Switch = super::Switch::new(|| !OFF.get());
 
-const FLAG: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.compress", env: Some("OOS_COMPRESS"), on: "on" };
+/// Off: the switch of `enabled` reads `off`.
+const OFF: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.compress", env: Some("OOS_COMPRESS"), on: "off" };
 
 /// The live-compression factor of the last batch read: 1 for raw frames (`:SYSTem:STATe?` `compress k`).
 static LAST_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -100,24 +132,75 @@ pub fn k_for(rate: u64, tdiv: f64, memsel: u32) -> u32 {
 mod tests {
     use super::*;
 
+    // Break it catches: compression of short records at a small factor (k 3 at 1 us/div lost 20 % of the records/s on
+    // the unit), or a threshold so high that the measured gain of k 15 is lost.
     #[test]
     fn factor_by_time_base() {
         // 1 GSa/s at 10 us/div: 100 samples per column, 4 points per column: k = 25
         assert_eq!(k_for(1_000_000_000, 10e-6, 100_000), 25);
-        // 1.25 GSa/s at 1 us/div: 12.5 samples per column: k = 3
-        assert_eq!(k_for(1_250_000_000, 1e-6, 12_512), 3);
-        // fewer than 8 samples per column: every sample
+        // 1.25 GSa/s at 5 us/div: 62.5 samples per column: k = 15; at 4 us/div (fine): 50, k = 12, the smallest
+        assert_eq!(k_for(1_250_000_000, 5e-6, 70_312), 15);
+        assert_eq!(k_for(1_250_000_000, 4e-6, 70_312), K_MIN);
+        // 1.25 GSa/s at 1 us/div: 12.5 samples per column, k 3 cost 20 % of the records/s on the unit: every sample.
+        // The same below K_MIN (2 us/div: k 6, 3.8 us/div: k 11), and with fewer than 8 samples per column.
+        assert_eq!(k_for(1_250_000_000, 1e-6, 14_064), 1);
+        assert_eq!(k_for(1_250_000_000, 2e-6, 28_128), 1);
+        assert_eq!(k_for(1_250_000_000, 3.8e-6, 70_312), 1);
         assert_eq!(k_for(1_250_000_000, 500e-9, 6_256), 1);
         // deep records keep the deep-memory read
         assert_eq!(k_for(1_250_000_000, 1e-3, 10_000_000), 1);
         assert_eq!(k_for(u64::MAX, 1.0, 1000), K_MAX);
     }
 
+    // Break it catches: compression where the raw read keeps pace with the recording (1 ch 100 and 200 us/div, Auto
+    // depth: -2.3 and -11.5 % records used/s on the DHO924S), or a lost measured gain (1 ch 5, 10, 50 us/div, 2 ch
+    // 10 us/div, 1 ch 1 ms/div at 1 M points).
     #[test]
-    fn opt_in_and_the_model_conditions() {
-        FLAG.check_both_files();
+    fn gains_only_where_the_read_or_the_frame_check_is_the_bound() {
+        // raw bytes a second: 2 x channels of the play x sample rate per channel; memsel per channel
+        let views = [
+            ("1 ch 5 us/div", 2 * 1_250_000_000, 70_312, true),
+            ("1 ch 10 us/div", 2 * 625_000_000, 100_000, true),
+            ("2 ch 10 us/div", 2 * 2 * 625_000_000, 70_312, true),
+            ("1 ch 50 us/div", 2 * 156_250_000, 100_000, true),
+            ("1 ch 100 us/div", 2 * 62_500_000, 100_000, false),
+            ("1 ch 200 us/div", 2 * 31_250_000, 100_000, false),
+            ("1 ch 1 ms/div 100 k", 2 * 6_250_000, 100_000, false),
+            ("1 ch 1 ms/div 1 M", 2 * 62_500_000, 1_000_000, true),
+        ];
+        for (name, bytes, memsel, on) in views {
+            assert_eq!(gains(bytes, memsel), on, "{name}");
+        }
+    }
+
+    // Break it catches: compression back to opt-in (no line reads off), or a way back that no longer works
+    // (`acq.compress = off` or OOS_COMPRESS=0 still compressing).
+    #[test]
+    fn on_by_default_off_by_the_key_or_the_variable() {
+        OFF.check_both_files();
+        let on = |env: Option<&str>, conf: &str| !OFF.of(env, conf);
+        assert!(on(None, ""), "no line: on");
+        assert!(on(None, "# unit image\nacq.prearm = off\n"), "other keys only: on");
+        assert!(!on(None, "acq.compress = off\n"), "acq.compress = off: off");
+        assert!(!on(None, "acq.compress = off  # by hand\n"), "with a comment: off");
+        assert!(on(None, "acq.compress = on\n"), "an old opt-in line: on");
+        assert!(!on(None, "acq.compress = on\nacq.compress = off\n"), "the last line wins");
+        assert!(
+            !on(None, &crate::sysconf::fork_text_of("acq.compress = off\n", "acq.compress = on\n")),
+            "settings over image"
+        );
+        assert!(!on(Some("0"), "acq.compress = on\n"), "OOS_COMPRESS=0: off");
+        assert!(!on(Some(""), ""), "OOS_COMPRESS empty: off");
+        assert!(on(Some("1"), "acq.compress = off\n"), "OOS_COMPRESS=1 over the file: on");
+    }
+
+    #[test]
+    fn the_model_conditions() {
         let mut m = Model::default();
         m.ch[0].on = true;
+        // the default view (Dots Auto) is allowed; Dots On never is
+        assert!(allowed(&m));
+        m.dots = Dots::On;
         assert!(!allowed(&m));
         m.dots = Dots::Auto;
         assert!(allowed(&m));
