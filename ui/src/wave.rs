@@ -14,12 +14,15 @@ pub(crate) use crate::board::lock as hw;
 
 mod levels;
 mod record;
+mod samples;
 
 pub use levels::*;
 pub use record::resample as resample_record;
 pub use record::{
-    avg_points, drawn_as_record, edge_near, extremes, places, sw_trig_level, to_record, trig_mean, trigger_point, Taken,
+    avg_points, drawn_as_record, edge_near, extremes, places, sw_trig_level, to_record, trig_mean, trigger_point,
+    trigger_point_in, Taken,
 };
+pub use samples::Samples;
 
 pub use oos_hal::Rng;
 
