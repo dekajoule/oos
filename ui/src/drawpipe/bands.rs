@@ -197,6 +197,7 @@ impl Bands {
         if let Some(z) = &mut self.zoom {
             z.gather(&mut a.phz.map, &self.used);
         }
+        a.clean = false;
         (a.frames, a.triggered, a.edges, a.off) = (counts.frames, counts.triggered, counts.edges, counts.off);
         a.oldest = Some(fed);
         a.note(record);
