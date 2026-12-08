@@ -8,12 +8,20 @@
 use super::*;
 use crate::stages::Picture;
 
-// Break it catches (review of step 2a): the screen's copy of a record the workers draw renewing the picture before
-// their merge brings it (with minimum persistence a blank step, or an aged one), the merge one step later not shown or
-// not counted, and STOP's read again of that record counted once more. One event order: the copy is taken one screen
-// step before the batch is drawn and handed on.
+// Break it catches (review of step 2a; unit 2026-12-08): the screen's copy of a record the workers draw renewing the
+// picture before their merge brings it without drawing it (with minimum persistence a blank step, or an aged one); under
+// minimum persistence the copy not standing in for its batch while the workers still draw it (a kept, late step), or
+// counted, or its trigger statistics counted besides the batch's; under a longer persistence the copy drawn besides its
+// batch (twice in the picture); the merge one step later not shown or not counted, and STOP's read again of that record
+// counted once more. One event order: the copy is taken one screen step before the batch is drawn and handed on.
 #[test]
 fn a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows() {
+    for persist in [0, PERSIST.len() - 1] {
+        merged_a_step_after_its_newest(persist);
+    }
+}
+
+fn merged_a_step_after_its_newest(persist: usize) {
     use crate::wave::Source;
     let c = fresh();
     let pipe: &'static Pipe = Box::leak(Box::new(Pipe::start(0, false, c)));
@@ -23,6 +31,8 @@ fn a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows() {
     let mut ui = crate::ui::Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
     let m = model(1e-6, false, false);
     (ui.m.tscale, ui.m.ch, ui.m.dots, ui.m.trig_level, ui.m.run) = (m.tscale, m.ch.clone(), m.dots, 0.0, RunState::Run);
+    ui.m.persist = persist;
+    let minimum = PERSIST[persist].1 == 0.0;
     let decode = dec(&s, &p);
     let frame = |k: usize, seq| {
         let mut f = Frame::default();
@@ -45,19 +55,33 @@ fn a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows() {
     let raw = Box::new(Bytes(bytes.clone()));
     let b = pipe.feed_batch(raw, (fb, 0, 10, stamp, 2), Some((9, gen)), dec(&s, &p), None).expect("room");
     queue(Frame { stamp, drawn: true, ..frame(9, 11) });
-    let records = ui.counts.records;
+    let (records, edges) = (ui.counts.records, ui.fast.edges);
     step(&mut ui);
     assert_eq!(ui.counts.records, records + 1, "the copy is the record for its readers");
-    assert!(ui.ph.map[0] == held, "the picture held stays until the merge");
-    assert_eq!((ui.counts.used, ui.counts.picture), (1, Some(Picture::Late)));
+    assert_eq!(ui.fast.edges, edges, "{}: counted with the batch", persist);
+    if minimum {
+        let mut alone = crate::wave::Phosphor::new(ui.ph.w, ui.ph.h);
+        draw_frame(&mut alone, &ui.m, &frame(9, 11), None);
+        assert!(ui.ph.map[0] == alone.map[0], "the copy stands in for its batch, on a picture replaced");
+        assert_eq!((ui.counts.used, ui.counts.picture), (1, Some(Picture::New)));
+    } else {
+        assert!(ui.ph.map[0] == held, "the picture held stays until the merge");
+        assert_eq!((ui.counts.used, ui.counts.picture), (1, Some(Picture::Late)));
+    }
     // one screen step later: the batch drawn and handed on, the merge shows it, its newest included
     let mut hp = Helper::default();
     while pipe.help(&mut hp) {}
     pipe.help_done(&mut hp);
     drop(b);
     step(&mut ui);
-    let (want, ..) = reference(&bytes, fb, &s, &p, &ui.m, ui.ph.w, ui.ph.h);
-    assert!(ui.ph.map[0] == want.map[0], "the picture is the batch's");
+    let (mut want, ..) = reference(&bytes, fb, &s, &p, &ui.m, ui.ph.w, ui.ph.h);
+    if !minimum {
+        // the batch added to the picture held, its newest once
+        for (x, &h) in want.map[0].iter_mut().zip(&held) {
+            *x = x.saturating_add(h);
+        }
+    }
+    assert!(ui.ph.map[0] == want.map[0], "{}: the picture is the batch's", persist);
     assert_eq!((ui.counts.used, ui.counts.picture), (11, Some(Picture::New)));
     // STOP's read again of the newest (its own number 12, the batch's 11): no use, a picture kept
     ui.m.run = RunState::Stop;
