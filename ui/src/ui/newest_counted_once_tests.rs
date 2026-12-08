@@ -263,3 +263,20 @@ fn a_batch_fed_before_a_reset_counts_nothing_after_it() {
     b.step();
     assert_eq!(b.cnt("VPP"), 11, "and the other nine: each frame once");
 }
+
+// Break it catches: the pipe learning the new statistics epoch only at the next merge, so a batch fed after a reset
+// but before that merge (SCPI and input run between steps while the acquisition keeps feeding) was dropped from the
+// statistics while counted as used: ten frames counted nowhere.
+#[test]
+fn a_batch_fed_after_a_reset_before_the_next_merge_counts() {
+    let mut b = Bench::new(1e-6, &["VPP"]);
+    b.own();
+    b.batch(true);
+    b.step();
+    assert_eq!(b.cnt("VPP"), 11);
+    assert_eq!(b.q(":MEASure:STATistic:RESet"), "");
+    b.batch(false);
+    b.step();
+    b.step();
+    assert_eq!(b.cnt("VPP"), 11, "the batch's ten and the record path's one");
+}

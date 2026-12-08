@@ -421,6 +421,10 @@ impl Ui {
         state.stats.clear();
         state.sampled_capture = 0;
         state.stats_epoch = state.stats_epoch.checked_add(1).expect("catalog statistics generation exhausted");
+        // the workers learn the new epoch at the clear itself: batches fed before the next merge belong to it
+        if let Some(p) = crate::drawpipe::pipe() {
+            p.set_statistics(state.stats_epoch);
+        }
     }
     pub(in crate::ui) fn poll_catalog_measurements(&mut self) {
         let finished = {
