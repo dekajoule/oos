@@ -928,11 +928,12 @@ scale and vertical mapping (`row_table`), so a sample costs one load instead of 
 the f32 copy and its projection. The table is the expression `deposit_dots` evaluates, `round(volt(code) * y_per_volt +
 y0)`, and is filled by halving the code range: the board's mapping is monotone (`fastdraw::Codes`), so where two codes
 take one row (or fall off the map on one side) the codes between them do too; without a finite scale or mapping every
-code is evaluated. Each worker thread keeps the tables of its last four channels and views (128 KiB each); a new view
-builds its own once per thread. The columns, the runs of repeated rows and the single adds are those of `deposit_dots`,
-with the read-out's strides 1 to 4 as constants; unaligned words, other strides and maps higher than a table row holds
-take one add per sample. A per-column conversion through the board's decode loop instead was 1.3 to 2.1 times decode
-and draw on the host. Behaviour: unchanged (pictures and trigger statistics equal to decoding first). Proof: host tests
+code is evaluated. Each worker thread keeps the tables of its last eight channels and views (128 KiB each, 1 MiB in all:
+four channels with the zoom on, whose picture has its own height, step 9); a new view builds its own once per thread.
+The columns, the runs of repeated rows and the single adds are those of `deposit_dots`, with the read-out's strides 1
+to 4 as constants; unaligned words, other strides and maps higher than a table row holds take one add per sample. A
+per-column conversion through the board's decode loop instead was 1.3 to 2.1 times decode and draw on the host.
+Behaviour: unchanged (pictures and trigger statistics equal to decoding first). Proof: host tests
 `fastdraw::whole::tests::dots_from_the_codes_equal_the_portable_reference_and_the_decoded_channel` (strides 1 to 4,
 short last groups, both scale signs, aligned and unaligned words, half-row edges, clipped codes, saturating weights,
 against `oos_dsp::columns::deposit_dots` and `deposit_dots` of the decoded channel),
@@ -961,15 +962,20 @@ trigger refinement at the zoom's column width, as `draw_frame` does on the decod
 one picture (`bands::Bands` holds the main and the zoom picture, `columns(zoom width)`, boundaries in the zoom's global
 columns, one charge for both, put together at the barrier into the set's zoom maps); Dots go into the drawer's own
 set (`draw_frame_codes` into `phz`), as the main Dots of step 7. A sparse zoom (the bench's `4ch-1us-zoom`, about 1.5
-columns a sample) still decodes the frame for both pictures, as do frames off the codes route. Behaviour: unchanged
-(both pictures equal to decoding first). Proof: host tests
+columns a sample) still decodes the frame for both pictures, as do frames off the codes route. The mailbox keeps
+spare bands only of the current sizes (the zoom on, off or resized changes them), and a worker thread keeps eight row
+tables (two pictures of four channels with Dots). Behaviour: unchanged (both pictures equal to decoding first). Proof:
+host tests
 `drawpipe::tests::zoom::the_zoom_from_the_codes_equals_the_zoom_of_the_decoded_frame` (1, 2 and 4 channels, lines and
 Dots, integer and fractional zoom factors, the window at both ends of the record and at a delay of no whole sample,
 noisy and clipped signals; a dense zoom must take the codes path, a sparse one must not),
 `drawpipe::tests::zoom::the_workers_draw_the_zoom_from_the_codes_in_the_batchs_bands` (the helper alone and 1, 2 and
 4 workers: no frame decoded for a dense zoom, both pictures equal to `draw_frame` on every frame, one band set a
 batch for main and zoom, no drawer's own set for lines, every charge back; a sparse zoom decodes and draws the same
-pictures), `drawpipe::tests::zoom::bands_follow_the_zoom_on_and_off`, the existing
+pictures), `drawpipe::tests::zoom::the_zoom_at_its_own_width_equals_the_decoded_zoom` (zoom pictures 640, 1001 and
+243 columns wide beside a main picture of 970, the window at both ends of the record and at a fractional delay, the
+helper alone and 1, 3 and 4 workers), `drawpipe::tests::zoom::bands_follow_the_zoom_on_and_off` (spares only of the
+current sizes), the existing
 `the_workers_draw_the_zoom_picture_of_every_frame`, `tools/compare-base.sh` equal. ichnograph's zoom geometry and
 picture tests on native codes (`dsp/tests/zoom_columns.rs`, and #947 and #956 while open) pin the portable side; this
 step leaves `dsp/` untouched. Not verified on hardware.

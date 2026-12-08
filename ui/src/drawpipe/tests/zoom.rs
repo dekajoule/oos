@@ -179,7 +179,8 @@ fn the_workers_draw_the_zoom_from_the_codes_in_the_batchs_bands() {
 }
 
 // Break it catches: bands kept for a view without the zoom reused for one with it (no zoom bands: the zoom picture
-// left empty), or the other way round (the zoom bands drawn and put together with the zoom off).
+// left empty), or the other way round (the zoom bands drawn and put together with the zoom off); spares of the sizes
+// before the switch kept beside the current ones (held for nothing, `take_bands` reuses only the current sizes).
 #[test]
 fn bands_follow_the_zoom_on_and_off() {
     let dims = ((970, 448), (970, 200));
@@ -206,10 +207,55 @@ fn bands_follow_the_zoom_on_and_off() {
             frames += pipe.merge(&mut got, Some(&mut gotz), &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0)).frames;
         }
         assert_eq!(frames, 5, "zoom {zoom}");
+        let now = if zoom { dims } else { (dims.0, (1, 1)) };
+        let mb = pipe.mail.lock().unwrap();
+        assert!(!mb.bands.is_empty(), "zoom {zoom}: no bands kept");
+        assert!(mb.bands.iter().all(|b| b.dims() == now), "zoom {zoom}: spares of other sizes kept");
+        drop(mb);
         if zoom {
             assert!(gotz.map[0] == wantz.map[0], "the zoom picture differs");
         } else {
             assert!(gotz.map.iter().all(|map| !any_count(map)), "zoom maps merged with the zoom off");
         }
     }
+}
+
+// Break it catches (step 9): the zoom's bands, columns or column width taken from the main picture (every other test's
+// zoom is as wide as the main picture), a band boundary of the zoom outside its own width, and the zoom's sample range
+// or join wrong at the record's ends or at a delay of no whole sample, whoever draws the frames.
+#[test]
+fn the_zoom_at_its_own_width_equals_the_decoded_zoom() {
+    let main = (970, 448);
+    let batches = 1;
+    let (_, sig) = signals()[0];
+    let mut cases = 0;
+    for (mask, n) in [(1u32, 100_000u32), (3, 70_312), (15, 30_000)] {
+        let dt = hz::ratio(mask) as f64 / 1.25e9;
+        let half = n as f64 / 2.0 * dt;
+        let (bytes, fb, s, p) = frames_of(mask, n, 4, &sig);
+        let m = view(1e-5, mask, false);
+        let want = reference(&bytes, fb, &s, &p, &m, main.0, main.1).0;
+        for (zw, zh) in [(640, 300), (1001, 137), (243, 90)] {
+            for (zdiv, zdelay) in [(1e-6, -0.95 * half), (2e-6, 0.9 * half), (5e-7, 0.3123 * half)] {
+                let zm = zoom_of(&m, zdiv, zdelay);
+                let dense = dt / zdiv * zw as f64 / HDIV as f64 <= 0.5;
+                let wantz = reference(&bytes, fb, &s, &p, &zm, zw, zh).0;
+                for workers in [0, 1, 3, 4] {
+                    let at = format!("mask {mask} zoom {zw}x{zh} {zdiv} at {zdelay} workers {workers}");
+                    let (pipe, got, gotz, frames, decoded) =
+                        workers_draw((&bytes, fb, &s, &p), (&m, &zm), (main, (zw, zh)), workers, batches);
+                    assert_eq!(frames, 4, "{at}");
+                    assert_eq!(decoded == 0, dense, "{at}: {decoded} frames decoded");
+                    assert!(wantz.map.iter().any(|map| any_count(map)), "{at}: nothing in the zoom window");
+                    for c in 0..NCH {
+                        assert!(got.map[c] == want.map[c], "{at}: CH{} of the main picture differs", c + 1);
+                        assert!(gotz.map[c] == wantz.map[c], "{at}: CH{} of the zoom picture differs", c + 1);
+                    }
+                    assert_eq!(pipe.pool.ledger().charged(Owner::Contribution), 0, "{at}: every charge back");
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 3 * 3 * 3 * 4);
 }

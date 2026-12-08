@@ -235,8 +235,11 @@ impl Mail {
         Some(Bands::new(spare, gen, dims, used, charge))
     }
 
-    /// Bands put together into their set (`Bands::gather`, the batch whole) and kept for the next batch.
+    /// Bands put together into their set (`Bands::gather`, the batch whole) and kept for the next batch. Spares of other
+    /// sizes (the view before the zoom went on, off or changed size) are let go: `take_bands` would never reuse them.
     pub(super) fn keep_bands(&mut self, b: Bands) {
+        let dims = b.dims();
+        self.bands.retain(|s| s.dims() == dims);
         if self.bands.len() < Self::BAND_SPARES {
             self.bands.push(b);
         }
