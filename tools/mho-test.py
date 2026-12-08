@@ -4,7 +4,7 @@
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
   mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty | --skew | --pattern | --slip | --lanes
-              | --adcreg | --calib | --skewreg | --eyes | --restarts]
+              | --adcreg | --calib | --skewreg | --eyes | --restarts | --alignsweep]
               [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
@@ -30,7 +30,10 @@ later), three starts each unless --starts says otherwise. With --restarts it tak
 of restart in turns (`RESTARTS`): `full` (oos-mho-live: clock chip, FPGA image, ADCs, link, then oos-ui), `warm`
 (oos-mho-live --no-bringup, mho-dev-87 or later: the ADCs, the link and the FPGA's configuration again on the running
 board) and `ui` (only oos-ui again: the data lines and the alignment), and tells whether the phases' shifts are those
-of the start before and of the last full start: which part of the start sets them. For each
+of the start before and of the last full start: which part of the start sets them. With --alignsweep it restarts
+`full`, `ui` and `warm` once each and after each writes the ADCs' alignment word 0x1020 through /oos/mho-poke with one
+field changed at a time (`ALIGN_FIELDS`, values 0 to 7, the best kept before the next field), and gives the spread of
+the sixteen phases' crossings and each phase's place for every word. For each
 step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
@@ -104,6 +107,10 @@ FREQ = 1000.0
 # --restarts: the kinds of restart in the order run, and the command each runs over ssh (None: only oos-ui again)
 RESTARTS = ["full", "ui", "ui", "warm", "warm", "full", "ui", "warm"]
 RESTART_CMD = {"full": "oos-mho-live", "warm": "oos-mho-live --no-bringup", "ui": None}
+# --alignsweep: the restarts, and the fields of 0x1020 tried, as (ADC, lowest bit); 0x1010 are the enable bits
+ALIGN_SWEEP = ["full", "ui", "warm"]
+ALIGN_FIELDS = [(0, 0), (0, 8), (1, 0), (1, 8)]
+ALIGN_EN = 0x1010
 
 
 def ssh(host, cmd, timeout=60):
@@ -398,6 +405,73 @@ def same_shifts(a, b):
     return any(all(abs(a[(p + d) % n] - b[p] - c) <= 1 for p in range(n)) for d in range(n) for c in range(-2, 3))
 
 
+def align_poke(words):
+    """The lines of /oos/mho-poke that write both ADCs' alignment words `words` as the start does (each ADC selected
+    in 0x1014 bits 19:12, the fields first, then with the enable bits); ADC 1 stays selected, as after a plan."""
+    lines = []
+    for n, w in enumerate(words):
+        lines += ["0x1014 & 0xfff00fff", f"0x1014 | {(n + 1) << 12:#x}", f"0x1020 = {w & ~ALIGN_EN & 0xffff:#x}",
+                  f"0x1020 = {w:#x}"]
+    return "\n".join(lines)
+
+
+def alignsweep(scope, host, raw, samples, label, mid, words, records=2):
+    """Rows of --alignsweep: from the alignment words `words` the start measured, each field of `ALIGN_FIELDS` set to
+    0 to 7 in turn (the others as they stand) through /oos/mho-poke, written by moving the trigger level by a few mV
+    around `mid`; per word the spread of the phases' crossings (largest minus smallest, in samples) of the first
+    record of the rising step and each phase's place. The value with the smallest spread stays for the next field."""
+    rows, k = [], [0]
+    scope.w(":TRIGger:EDGE:SLOPe POSitive")
+
+    def measure(ws, name):
+        poke(host, align_poke(ws))
+        since = log_length(host)
+        scope.w(":RUN")
+        k[0] += 1
+        scope.w(f":TRIGger:EDGE:LEVel {mid + 0.002 * (k[0] % 2 * 2 - 1) * (k[0] % 5 + 1):.4f}")
+        time.sleep(1.5)
+        raw.write(f"\n==== alignsweep {name}\n" + "".join(f"{line}\n" for line in log_since(host, since).splitlines()
+                                                       if "poke" in line))
+        ats = []
+        for j in range(records):
+            scope.w(":RUN")
+            time.sleep(0.6)
+            scope.w(":STOP")
+            time.sleep(0.4)
+            try:
+                data = list(scope.link.block(":WAVeform:DATA?", timeout=20))
+            except Exception as e:  # noqa: BLE001 -- the reason goes to the summary
+                rows.append(f"{name:<24}no data: {e}")
+                continue
+            samples.write(f"{label} {name} {j}\n{bytes(data).hex()}\n")
+            r = skew_of(data, True) or skew_of(data, False)
+            if r is not None:
+                ats.append(r[0])
+        if not ats:
+            rows.append(f"{name:<24}no step")
+            return None
+        spread = max(max(a) - min(a) for a in ats)
+        rows.append(f"{name:<24}spread {spread:6.1f}   " + " ".join(f"{v:+6.1f}" for v in ats[0]))
+        return spread
+
+    ws = list(words)
+    measure(ws, "measured " + " ".join(f"{w:#06x}" for w in ws))
+    for n, bit in ALIGN_FIELDS:
+        best = None
+        for v in range(8):
+            t = list(ws)
+            t[n] = (t[n] & ~(0xf << bit)) | v << bit | ALIGN_EN
+            sp = measure(t, f"ADC {n} bits {bit + 3}:{bit} = {v}")
+            if sp is not None and (best is None or sp < best[0]):
+                best = (sp, t)
+        if best:
+            ws = best[1]
+    measure(ws, "best " + " ".join(f"{w:#06x}" for w in ws))
+    poke(host, "")
+    scope.w(":RUN")
+    return rows
+
+
 def skewreg(scope, host, raw, samples, label, mid, records=4):
     """Rows of --skewreg: for each of `SKEW_GROUPS`, the ADC poke file written and the trigger level moved by a few mV
     around `mid` (so the pokes are written without a new setting), then `records` records of the rising step; whether
@@ -678,20 +752,25 @@ def main():
     p.add_argument("--restarts", action="store_true",
                    help="--skew's records after full, warm (no bring-up) and oos-ui-only restarts in turns: which part "
                    "of the start sets the phases' shifts (mho-dev-87 or later; generator 1 to CH1)")
+    p.add_argument("--alignsweep", action="store_true",
+                   help="after a full, a ui and a warm restart: the ADCs' alignment word written with each field at 0 "
+                   "to 7 through /oos/mho-poke, and the phases' spread for each (mho-dev-87 or later; generator 1 to "
+                   "CH1)")
     p.add_argument("--slip", action="store_true",
                    help="the lanes' lags in the ADCs' test pattern 9 under slip words in 0x101c, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
     if a.duty and (a.pokes or a.source != "gen"):
         p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
-    modes = (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib, a.skewreg, a.eyes, a.restarts)
+    modes = (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib, a.skewreg, a.eyes, a.restarts,
+             a.alignsweep)
     if sum(map(bool, modes)) > 1:
-        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg, --calib, --skewreg, --eyes and "
-                "--restarts go one at a time")
-    if a.restarts and (a.variants or a.no_restart or a.starts):
-        p.error("--restarts goes without --variants, --starts and --no-restart")
-    calib, skewreg_only = a.calib, a.skewreg
-    if a.calib or a.skewreg or a.eyes or a.restarts:
+        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg, --calib, --skewreg, --eyes, "
+                "--restarts and --alignsweep go one at a time")
+    if (a.restarts or a.alignsweep) and (a.variants or a.no_restart or a.starts):
+        p.error("--restarts and --alignsweep go without --variants, --starts and --no-restart")
+    calib, skewreg_only, sweep_only = a.calib, a.skewreg, a.alignsweep
+    if a.calib or a.skewreg or a.eyes or a.restarts or a.alignsweep:
         a.skew = True
     nocable = a.pattern or a.slip or a.lanes or a.adcreg
     extra = [v for v in a.variants.split(",") if v]
@@ -711,13 +790,14 @@ def main():
              else ["default"] if a.calib or a.skewreg else ["default", "align-off"] + (["core-cal"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
     starts = a.starts or (3 if a.eyes else 2)
-    runs = [None] if a.no_restart else RESTARTS if a.restarts else [k for _ in range(starts) for k in kinds]
+    runs = ([None] if a.no_restart else RESTARTS if a.restarts else ALIGN_SWEEP if a.alignsweep else
+            [k for _ in range(starts) for k in kinds])
     if nocable:
         print("Nothing needs to be connected for --pattern, --slip, --lanes and --adcreg.")
     else:
         print("Connect " + ("generator 1's output to CH1 with a BNC cable" if a.source == "gen" else
                             "a probe from CH1 to the probe compensation output") + ", nothing else.")
-    input(f"Then press Enter ({len(runs)} starts, about {(25 if a.pokes else 10 if a.duty else 2 if a.skew or a.pattern or a.lanes else 3 if a.slip or a.adcreg else 6) * len(runs)} minutes) ")
+    input(f"Then press Enter ({len(runs)} starts, about {(6 if a.alignsweep else 25 if a.pokes else 10 if a.duty else 2 if a.skew or a.pattern or a.lanes else 3 if a.slip or a.adcreg else 6) * len(runs)} minutes) ")
     scope = Scope(a.host, raw)
     lines = [f"mho-test {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%MZ}", build.strip(),
              f"source {a.source}, probe {probe}x, {FREQ:.0f} Hz square on CH1", ""]
@@ -731,8 +811,8 @@ def main():
             scope.connect(tries=3)
             words = "-"
         else:
-            words, err = (start(a.host, scope, variant, raw, RESTART_CMD[variant]) if a.restarts else
-                          start(a.host, scope, variant, raw))
+            words, err = (start(a.host, scope, variant, raw, RESTART_CMD[variant]) if a.restarts or a.alignsweep
+                          else start(a.host, scope, variant, raw))
             if err:
                 lines.append(f"{n:<6}{name:<14}{err}")
                 tally.setdefault(name, []).append(False)
@@ -791,8 +871,15 @@ def main():
             if skewreg_only:
                 for r in skewreg(scope, a.host, raw, samples, f"{n} {name}", mid):
                     lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
+            if sweep_only:
+                measured = [int(w, 16) for w in words.split()] if re.fullmatch(r"0x\S+ 0x\S+", words) else None
+                if measured is None:
+                    lines.append(f"{n:<6}{name:<14}{words:<16}no alignment words measured at this start")
+                else:
+                    for r in alignsweep(scope, a.host, raw, samples, f"{n} {name}", mid, measured):
+                        lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
             keys = []
-            for rising in (() if skewreg_only else (True, False)):
+            for rising in (() if skewreg_only or sweep_only else (True, False)):
                 for r in skew(scope, raw, rising, samples, f"{n} {name} {'rise' if rising else 'fall'}", keys=keys):
                     lines.append(f"{n:<6}{name:<14}{words:<16}{'rise' if rising else 'fall':<6}{r}")
             if a.restarts and keys:

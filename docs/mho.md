@@ -189,6 +189,9 @@ square's step after each: whether the samples' own shifts moved, and how often t
 `full` (`oos-mho-live`), `warm` (`oos-mho-live --no-bringup`: the ADCs, the link and the FPGA's configuration again,
 clock chip and FPGA image kept) and `ui` (only oos-ui again: the data lines and the alignment), and tells whether the
 samples' own shifts are those of the start before and of the last full start, so which part of the start sets them.
+`--alignsweep` (mho-dev-87 or later, generator 1 on CH1) restarts `full`, `ui` and `warm` once each and after each
+writes the ADCs' alignment word 0x1020 through `/oos/mho-poke` with one field at a time set to 0 to 7 (the best kept
+for the next field), and gives for every word the spread of the sixteen phases' crossings and each phase's place.
 
 ## Working on the MHO900
 
