@@ -493,7 +493,12 @@ starts the program again, as at power-on. Meanwhile the trace event of `--afe` r
 0x10120 from a read-only mapping. Each ADC transfer leaves its word in 0x3000 for at least 100 us (section 4); the
 watcher reads it about once a microsecond, and its file says how fast it read (`loop_us`). It opens the device only
 after `load_pcie.sh`, so it never holds it while the drivers are unloaded. At its start it writes a mark into the
-kernel's trace buffer, which puts both records on one time line. The report `mho-capture-<model>-<date>.txt` ends,
+kernel's trace buffer, which puts both records on one time line. With `--fpga-words` (mho-check 12) it also reads the acquisition block's set-up
+words 0x1000 to 0x1020, 0x102c, 0x1034 and 0x105c on every pass (one pass then takes about 14 reads), and the report
+lists their changes in time order with the ADC transfers, outside the part for OOS: which of these words the start
+writes, in which order, around which ADC steps. A word written and written back between two reads does not show, and
+a word whose read-back differs from what was written shows the read-back. The status words 0x1024, 0x1028 and 0x1030
+are left out, because a read might clear what the start is about to read. The report `mho-capture-<model>-<date>.txt` ends,
 after the line `---- oos capture ----`, with `format 1`, the steps in the order the stock program made them in the
 recipe form of section 10 (`adc`, `adcread`, `afe`, `select`, `wr`, and `wait` for pauses over 2 ms), then `end`.
 The ADC words are the ones the stock program wrote, its masks applied.

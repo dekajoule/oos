@@ -4,7 +4,7 @@
 """Check on an MHO900 under its stock system what OOS assumes about its acquisition board.
 
   mho-check.py <scope-ip> [--adb-port 55555] [--scpi-port 5555] [--no-scpi] [--yes]
-               [--map | --afe | --panel | --snapshot | --afe-init | --capture-all [--poll PATH]] [--fifty]
+               [--map | --afe | --panel | --snapshot | --afe-init | --capture-all [--poll PATH] [--fpga-words]] [--fifty]
 
 Every assumption of docs/protocols/mho-acquisition.md that can be seen without writing to the hardware is checked, and
 the result is written to mho-check-<model>-<date>.txt in the current directory, to attach to the GitHub issue.
@@ -62,7 +62,8 @@ board at power-on. Meanwhile the trace event of --afe records the board's GPIO l
 read only, from the release) watches the ADC bridge word 0x3000 and the link words; a mark in the trace buffer puts
 both on one time line. It writes mho-capture-<model>-<date>.txt, whose last part is what OOS reads on the scope
 (/oos/mho-capture.txt): the front ends' frames, the select lines and the ADC transfers in the order the stock program
-made them.
+made them. With --fpga-words mho-poll also reads the acquisition block's set-up words (`FPGA_WORDS`) on
+every pass, and the file lists their changes in time order with the ADC transfers (not in the part for OOS).
 
 What it does not collect: the serial number (left out of *IDN?), the FPGA DNA, MAC addresses, calibration or licence
 files, the content of the clock tables (only their line count and format).
@@ -76,7 +77,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "11"
+VERSION = "12"
 PCIE2DEV = "/rigol/tools/pcie2dev"
 
 # Registers read once: (address, name). Only addresses the stock MHO900 system reads or writes itself.
@@ -1634,6 +1635,13 @@ MARKER_RE = re.compile(r"\s(\d+\.\d+):\s+tracing_mark_write:\s+mho-poll t0")
 WAIT_MIN_MS, WAIT_MAX_MS = 2, 200
 
 
+# the acquisition block's set-up words mho-poll also watches with --fpga-words: written by the start's calibrations and
+# read back here only, so that their sequence shows next to the ADC transfers (the status words 0x1024, 0x1028 and
+# 0x1030 are left out: a read might clear what the start is about to read)
+FPGA_WORDS = [0x1000, 0x1004, 0x1008, 0x100c, 0x1010, 0x1014, 0x1018, 0x101c, 0x1020, 0x102c, 0x1034, 0x105c]
+LINK_WORDS = [0x2003c, 0x10120]
+
+
 def parse_poll(text):
     """([(microseconds, offset, value)], {"polls", "loop_us", "marker"}) of mho-poll's file; the dict empty when the
     file is cut off before `end`."""
@@ -1740,7 +1748,8 @@ def capture_main(a, adb):
         pcie = adb.sh("/rigol/shell/load_pcie.sh 2>&1 | tail -2", timeout=120)
         out.append("PCIe: " + pcie.strip().replace("\n", " | "))
         # the watcher only now, when xdma is back: it must not hold the device while the drivers are unloaded
-        adb.sh(f"nohup {POLL_REMOTE} --seconds 45 --wait 10 {POLL_LOG} > /dev/null 2>&1 &")
+        watch = f"--words {','.join(f'{w:x}' for w in LINK_WORDS + FPGA_WORDS)} " if a.fpga_words else ""
+        adb.sh(f"nohup {POLL_REMOTE} --seconds 45 --wait 10 {watch}{POLL_LOG} > /dev/null 2>&1 &")
         time.sleep(1)
         adb.sh(f"monkey -p {app} -c android.intent.category.LAUNCHER 1")
         t = time.time()
@@ -1766,15 +1775,16 @@ def capture_main(a, adb):
         if reg:
             frames.append((t, *reg))
     selects = select_changes(ev, levels)
-    # the first three lines are the words at the watcher's start, no change
-    transfers = bridge_transfers(events[3:])
+    # the first lines are the words at the watcher's start (the bridge and each watched word), no change
+    first = 1 + len(LINK_WORDS) + (len(FPGA_WORDS) if a.fpga_words else 0)
+    transfers = bridge_transfers(events[first:])
     t0 = float(m.group(1)) if m else None
     steps = [(t, f"afe {ch[2:]} 0x{r:02x} 0x{d:04x}") for t, ch, r, d in frames]
     steps += [(t, f"select {name.replace(' ', '')} {new}") for t, name, old, new in selects]
     if t0 is not None:
         steps += [(t0 + us / 1e6, f"{kind} {n} 0x{r:02x}" + (f" 0x{d:04x}" if kind == "adc" else ""))
                   for us, kind, n, r, d in transfers]
-        steps += [(t0 + us / 1e6, f"wr 0x{off:x} 0x{v:08x}") for us, off, v in events[3:] if off != 0x3000]
+        steps += [(t0 + us / 1e6, f"wr 0x{off:x} 0x{v:08x}") for us, off, v in events[first:] if off in LINK_WORDS]
     per = {ch: sum(1 for f in frames if f[1] == ch) for ch in ("CH1", "CH2", "CH3", "CH4")}
     writes = sum(1 for x in transfers if x[1] == "adc")
     summary = (f"front-end frames: {', '.join(f'{k} {v}' for k, v in per.items())}; ADC writes {writes}, reads "
@@ -1786,6 +1796,13 @@ def capture_main(a, adb):
     out += [f"{us:10d} {kind} ADC {n} reg 0x{r:02x}" + (f" = 0x{d:04x}" if kind == "adc" else "")
             for us, kind, n, r, d in transfers]
     out += ["", "## front-end frames"] + [f"{t:.6f} {ch} reg 0x{r:02x} = 0x{d:04x}" for t, ch, r, d in frames]
+    if a.fpga_words:
+        # in time order with the ADC transfers, so that each word's change shows between the ADC steps around it
+        rows = [(us, f"fpga 0x{off:x} = 0x{v:08x}") for us, off, v in events if off in FPGA_WORDS]
+        rows += [(us, f"adc {'write' if kind == 'adc' else 'read'} ADC {n} reg 0x{r:02x}"
+                  + (f" = 0x{d:04x}" if kind == "adc" else "")) for us, kind, n, r, d in transfers]
+        out += ["", "## acquisition words and ADC transfers (microseconds after mho-poll's start; not for OOS)"]
+        out += [f"{us:10d} {text}" for us, text in sorted(rows)]
     out += ["", "The part below is for OOS (copy the file to the scope as /oos/mho-capture.txt); please leave it as it "
             "is.", *capture_lines(steps)]
     name = f"mho-capture-{model}-{datetime.datetime.now():%Y%m%d-%H%M%S}.txt"
@@ -1822,6 +1839,9 @@ def main():
                          "mho-poll), "
                          "then take the snapshot (about 5 minutes)")
     ap.add_argument("--poll", help="with --capture-all: the mho-poll program (default: next to this script)")
+    ap.add_argument("--fpga-words", action="store_true",
+                    help="with --capture-all: mho-poll also reads the acquisition block's set-up words (0x1000 to "
+                         "0x105c, read only) and the file lists their changes between the ADC transfers")
     ap.add_argument("--afe-init", action="store_true",
                     help="instead of the checks: record the front ends' set-up while the stock scope program "
                          "restarts (kernel trace event; the screen goes dark for about half a minute)")
