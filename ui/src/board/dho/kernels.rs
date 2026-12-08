@@ -2,16 +2,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The kernels of the DHO800/DHO900 (ADR 0083): NEON versions for the RK3399 of the kernels whose references are in
-//! `oos_dsp::kernels`, and the table `Board::kernels` hands out. On another target the table is the references. The
-//! tests hold each version to its reference; they compare the real thing only on an aarch64 host.
+//! `oos_dsp::kernels`, portable versions laid out as NEON lanes, and the table `Board::kernels` hands out. On another
+//! target the NEON versions are the references. The tests hold each version to its reference; they compare the NEON
+//! versions only on an aarch64 host, the portable ones on every host.
 
-use oos_dsp::kernels::Kernels;
+use oos_dsp::kernels::{Kernels, TAPS};
 
 /// The table of this board.
 #[cfg(target_arch = "aarch64")]
-pub static KERNELS: Kernels = Kernels { min_max, word_extremes, lane_extremes, ..oos_dsp::kernels::REFERENCE };
+pub static KERNELS: Kernels =
+    Kernels { min_max, word_extremes, lane_extremes, dot16_fixed, dot16_fixed2, ..oos_dsp::kernels::REFERENCE };
 #[cfg(not(target_arch = "aarch64"))]
-pub static KERNELS: Kernels = oos_dsp::kernels::REFERENCE;
+pub static KERNELS: Kernels = Kernels { dot16_fixed, dot16_fixed2, ..oos_dsp::kernels::REFERENCE };
 
 /// `oos_dsp::kernels::min_max` with four NEON accumulators of four lanes each (16 samples per step) instead of one
 /// compare chain per sample, which bound the loop by the compare latency (fminnm/fmaxnm skip NaN as `f32::min`/`max`
@@ -166,10 +168,43 @@ fn lane_extremes(w: &[u16], stride: usize, a: usize, b: usize, lo: &mut [u16], h
     }
 }
 
+/// The four 32-bit lanes of a 16-tap dot product as NEON holds them: the 16 samples and taps are two vectors of eight
+/// 16-bit lanes, and each half of a vector is multiplied into four 32-bit sums (smull/smlal on the low half,
+/// smlal2 on the high one), so lane l sums the taps l, l + 4, l + 8 and l + 12. Portable code without a condition on
+/// the target: the compiler is free to map it onto the vector unit, and every host runs and tests the same code.
+#[inline(always)]
+fn dot_lanes(s: &[i16; TAPS], w: &[i16; TAPS]) -> [i32; 4] {
+    let mut acc = [0i32; 4];
+    for q in 0..TAPS / 4 {
+        for l in 0..4 {
+            acc[l] = acc[l].wrapping_add(i32::from(s[4 * q + l]) * i32::from(w[4 * q + l]));
+        }
+    }
+    acc
+}
+
+/// The sum of the four lanes (addv).
+#[inline(always)]
+fn add_lanes(acc: [i32; 4]) -> i32 {
+    acc[0].wrapping_add(acc[1]).wrapping_add(acc[2].wrapping_add(acc[3]))
+}
+
+/// `oos_dsp::kernels::dot16_fixed` in four lanes (`dot_lanes`). The sum wraps at 32 bits as the reference's does, so
+/// another order of adding gives the same bits: identical output for every input.
+fn dot16_fixed(s: &[i16; TAPS], w: &[i16; TAPS]) -> i32 {
+    add_lanes(dot_lanes(s, w))
+}
+
+/// `oos_dsp::kernels::dot16_fixed2` in four lanes per pair, the two chains side by side. Identical output.
+fn dot16_fixed2(s: [&[i16; TAPS]; 2], w: [&[i16; TAPS]; 2]) -> [i32; 2] {
+    let (a, b) = (dot_lanes(s[0], w[0]), dot_lanes(s[1], w[1]));
+    [add_lanes(a), add_lanes(b)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::KERNELS;
-    use oos_dsp::kernels::REFERENCE;
+    use oos_dsp::kernels::{REFERENCE, TAPS};
 
     /// Values from a small generator, the same on every host.
     fn noise(n: usize, seed: u32) -> impl Iterator<Item = u32> {
@@ -276,5 +311,116 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 16 values of `pick` for each of `n` cases.
+    fn arrays(n: usize, seed: u32, pick: impl Fn(u32) -> i16) -> Vec<[i16; TAPS]> {
+        let v: Vec<i16> = noise(n * TAPS, seed).map(pick).collect();
+        v.as_chunks().0.to_vec()
+    }
+
+    // Break it catches: a lane that drops, doubles or shifts a tap, a horizontal sum that misses a lane, a pair whose
+    // halves are crossed, a sum that saturates or panics instead of wrapping at 32 bits as the reference does.
+    #[test]
+    fn dot16_fixed_equals_its_reference_bit_for_bit() {
+        let full = |x: u32| x as u16 as i16;
+        // samples: the full range, the grid's range (+-32767) and small values; taps: the full range and tap sized
+        let mut s = arrays(20_000, 3, full);
+        s.extend(arrays(20_000, 11, |x| ((x % 65535) as i32 - 32767) as i16));
+        s.extend(arrays(2_000, 17, |x| (x % 9) as i16 - 4));
+        let mut w = arrays(s.len() / 2, 5, full);
+        w.extend(arrays(s.len() - w.len(), 23, |x| (x % 24577) as i16 - 4096));
+        // edge cases: the limits of the range everywhere, alternating, one tap alone at each place
+        let edges: Vec<[i16; TAPS]> = [0, i16::MIN, i16::MAX, 1, -1]
+            .into_iter()
+            .map(|x| [x; TAPS])
+            .chain([std::array::from_fn(|j| if j % 2 == 0 { i16::MIN } else { i16::MAX })])
+            .chain((0..TAPS).map(|k| std::array::from_fn(|j| if j == k { i16::MIN } else { 0 })))
+            .chain((0..TAPS).map(|k| std::array::from_fn(|j| if j == k { 0 } else { i16::MAX })))
+            .collect();
+        for a in &edges {
+            for b in &edges {
+                s.push(*a);
+                w.push(*b);
+            }
+        }
+        for (k, (a, b)) in s.iter().zip(&w).enumerate() {
+            let want = (REFERENCE.dot16_fixed)(a, b);
+            assert_eq!((KERNELS.dot16_fixed)(a, b), want, "case {k}: {a:?} . {b:?}");
+            let (c, d) = (&s[(k * 7 + 1) % s.len()], &w[(k * 13 + 5) % w.len()]);
+            let pair = (KERNELS.dot16_fixed2)([a, c], [b, d]);
+            assert_eq!(pair, (REFERENCE.dot16_fixed2)([a, c], [b, d]), "pair case {k}");
+            assert_eq!(pair[0], want, "pair case {k}");
+        }
+    }
+
+    /// Records for the grid: sines, noise, steps, a flat one, the limits of f32's range, and one with a hole.
+    fn records() -> Vec<Vec<f32>> {
+        let n = 1500;
+        let mut v: Vec<Vec<f32>> = vec![
+            (0..n).map(|k| (k as f32 * 0.37).sin() + 0.1 * (k as f32 * 2.9).cos()).collect(),
+            (0..n).map(|k| 0.8 * (k as f32 * 1.21).sin()).collect(),
+            noise(n, 77).map(|x| (x & 0xffff) as f32 / 65536.0 - 0.5).collect(),
+            (0..n).map(|k| if k % 40 < 20 { -1.5 } else { 2.5 }).collect(),
+            vec![0.731; n],
+            (0..n).map(|k| [f32::MAX / 2.0, f32::MIN / 2.0, 0.0][k % 3]).collect(),
+            (0..20).map(|k| k as f32).collect(),
+        ];
+        let mut holed = v[0].clone();
+        holed[700] = f32::NAN;
+        v.push(holed);
+        v
+    }
+
+    // Break it catches: a board table whose dot products give other bits than the references somewhere on the grid
+    // (phases, sample windows, the pairs and the odd point at the end of a run, the ends, a hole, backwards grids).
+    #[test]
+    fn the_fixed_grid_with_this_table_is_the_reference_grid_bit_for_bit() {
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for v in records() {
+            for (x0, step, n) in [
+                (-5.3, 0.0917, 4000),
+                (3.1, 0.013, 3001),
+                (100.0, 0.0371, 2000),
+                (7.0 + 1.0 / 2048.0, 1.0, 1499),
+                (1490.5, 0.002, 900),
+                (-40.0, 0.25, 6001),
+                (600.0, -0.3, 999),
+                (0.0, 0.5, 1),
+            ] {
+                a.clear();
+                b.clear();
+                oos_dsp::interp::lanczos8_fixed(&v, x0, step, n, &mut a);
+                oos_dsp::interp::lanczos8_fixed_with(&KERNELS, &v, x0, step, n, &mut b);
+                assert_eq!(a.len(), b.len());
+                let bad = a.iter().zip(&b).position(|(x, y)| x.to_bits() != y.to_bits());
+                assert!(bad.is_none(), "len {} grid {x0} + k * {step}: {bad:?}", v.len());
+            }
+        }
+    }
+
+    // Timing guard (tools/perf-guard.sh): the board's dot products on the sparse grid against the references, one dense
+    // screen's worth of points (12 500) on a 1 500-sample record. Never slower.
+    #[test]
+    #[ignore]
+    fn perf_guard_lanczos8_fixed_dot_lanes() {
+        let v = &records()[0];
+        let n = 12_500;
+        let (mut a, mut b) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let (old, new) = crate::perfguard::best_pair(
+            crate::perfguard::ROUNDS,
+            50,
+            || {
+                a.clear();
+                oos_dsp::interp::lanczos8_fixed(v, 10.0, 0.1, n, &mut a);
+            },
+            || {
+                b.clear();
+                oos_dsp::interp::lanczos8_fixed_with(&KERNELS, v, 10.0, 0.1, n, &mut b);
+            },
+        );
+        let r = new.as_secs_f64() / old.as_secs_f64();
+        println!("lanczos8_fixed {n} points: references {old:?}, board table {new:?} (ratio {r:.2})");
+        assert!(r <= 1.25, "the board's dot products must not be slower: ratio {r:.2}");
     }
 }
