@@ -267,6 +267,12 @@ eight phases out of step, so the two ADCs agree with each other and their cores 
 ADC register only when its value changes is the default; `/oos/mho-adc-always` writes them with every setting where
 they read back otherwise, as before, to compare.
 
+**Seen on the unit** (the same MHO954, mho-dev-83, `--lanes`, two starts each): in the default the lanes stayed those
+of the first setting over all six settings in both starts, with `/oos/mho-adc-always` they changed with every setting in
+both. The default's lanes were nearly the same at each start, also in the start with mho-dev-82: places 3 or 4, 3, 4,
+4, 4, 4, 2, 2, 2, 2, 3, 3, 3, 2 or 3, 2 or 3, 2 for phases 0 to 15, the two ADCs' phases of one core mostly equal.
+**Assumed:** the start draws the lanes the same way each time, so one correction could hold for every start.
+
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
 14 to 27 (both bits and mask 0xffff: every line). A write with bit 28 or 29 loads the tap into the masked lines of the
