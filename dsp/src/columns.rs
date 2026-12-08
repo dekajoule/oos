@@ -16,6 +16,11 @@
 //! columns writes `4 * n` row bytes and, when nonempty, `(n + 1) * size_of::<usize>()` edge bytes. These
 //! formulas with `n = width` bound used storage. Both vectors retain their capacities across records,
 //! sized for the widest reached result so far. Additional scratch is constant.
+//!
+//! Step 6 of the draw pipeline plan: a band of columns is drawn on its own (`band_spans`). Its sample boundaries are
+//! evaluated in global column coordinates (`Projection::column_edge`) and only then stored band-local, so bands put
+//! together give the whole picture bit for bit. A band drawn with a projection shifted by its first column rounds its
+//! boundaries on its own and can move a sample to the next column (ichnograph's case, `dsp/tests/dots_bands.rs`).
 
 use std::ops::Range;
 
@@ -44,6 +49,30 @@ pub struct Projection {
     pub x0: f64,
     pub y_per_volt: f32,
     pub y0: f32,
+}
+
+impl Projection {
+    /// The first sample of global column `column` of a record of `count` samples: the ceiling of the inverse
+    /// horizontal projection, clamped to `0..=count`. Column `c` holds the samples from `column_edge(c)` up to
+    /// `column_edge(c + 1)`.
+    /// Every band and every kernel takes its boundaries from here, in global columns, so a band's samples are the
+    /// whole picture's.
+    #[inline]
+    pub fn column_edge(&self, column: usize, count: usize) -> usize {
+        ((self.ti + (column as f64 - self.x0) / self.x_per_sample).ceil() as usize).min(count)
+    }
+
+    /// The columns of `band` (global) a record of `count` samples reaches: from the floor of its first sample's
+    /// projection to the ceiling of the end of its last, within the band. None when an end is not finite.
+    #[inline]
+    pub fn reached(&self, count: usize, band: Range<usize>) -> Option<Range<usize>> {
+        let left = (-self.ti) * self.x_per_sample + self.x0;
+        let right = (count as f64 - self.ti) * self.x_per_sample + self.x0;
+        if !left.is_finite() || !right.is_finite() {
+            return None;
+        }
+        Some((left.floor() as usize).max(band.start)..(right.ceil() as usize).min(band.end))
+    }
 }
 
 /// Source geometry for one reached column, in sample indices within the selected lane.
@@ -108,6 +137,20 @@ pub fn column_spans(
     volts: impl Fn(u16) -> f32,
     out: &mut Spans,
 ) -> bool {
+    band_spans(codes, m, 0..width, height, volts, out)
+}
+
+/// `column_spans` for the global columns `band` of the picture only (draw-pipeline plan, step 6): the same sample
+/// boundaries, joins and rows as the whole picture's in those columns, with `first_column()` global. Bands that
+/// partition `0..width` together give `column_spans` over the width, row pair for row pair.
+pub fn band_spans(
+    codes: Codes<'_>,
+    m: Projection,
+    band: Range<usize>,
+    height: usize,
+    volts: impl Fn(u16) -> f32,
+    out: &mut Spans,
+) -> bool {
     out.clear();
     let Codes { words, stride, lane } = codes;
     if lane >= stride
@@ -123,16 +166,12 @@ pub fn column_spans(
     }
 
     let count = words.len().saturating_sub(lane).div_ceil(stride);
-    if count == 0 || width == 0 {
+    if count == 0 || band.is_empty() {
         return true;
     }
-    let left = (-m.ti) * m.x_per_sample + m.x0;
-    let right = (count as f64 - m.ti) * m.x_per_sample + m.x0;
-    if !left.is_finite() || !right.is_finite() {
+    let Some(Range { start: c0, end: c1 }) = m.reached(count, band) else {
         return false;
-    }
-    let c0 = left.floor() as usize;
-    let c1 = (right.ceil() as usize).min(width);
+    };
     if c1 <= c0 {
         return true;
     }
@@ -144,7 +183,7 @@ pub fn column_spans(
         return false;
     }
 
-    let first = |c: usize| ((m.ti + (c as f64 - m.x0) / m.x_per_sample).ceil() as usize).min(count);
+    let first = |c: usize| m.column_edge(c, count);
     let mut a = first(c0);
     out.sample_edges.push(a);
     let mut previous = None;

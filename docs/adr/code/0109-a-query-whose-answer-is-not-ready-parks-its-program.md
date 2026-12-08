@@ -25,9 +25,12 @@ transports keep it and poll it again), and the reply budget (ADR 0107) accounts 
 - Each pass of the transport only asks whether that result is still to come. When it is there the query runs again
   and answers the value of exactly that key: the record it asked about first, also when newer captures came meanwhile
   (in RUN a fold of a deep record takes longer than a frame, so a query that followed the newest record would never
-  answer). It moves to the newest record, in the time left, only when the settings changed (the result of the old
-  ones would be of other settings) or when the samples it asked about are gone before their fold went out. A value of
-  other settings is never answered.
+  answer). It moves to the newest record, in the time left, when the relevant settings change or the samples it asked
+  about disappear before their fold goes out. In STOP, a whole retained raw channel capture keeps its sample identity
+  and interval across acquisition setting changes. An existing fold keeps its original key, including its hardware
+  stamp. Changing the test's bins or hint requires a new fold. Retention ends on RUN, clearing the capture, an
+  ineligible replay (roll or scan time base, logic analyser on or segmented recording), or showing a history record.
+  Bandwidth then measures the record shown.
 - It is bounded: at most 3 s of the screen's clock (`QUERY_WAIT`, `Ui::now`, which the tests set), then the query
   answers what there is, 9.9E37 for the missing value. At most 8 results wait to be computed and 8 finished ones are
   kept, keys and values only; the oldest gives way.
