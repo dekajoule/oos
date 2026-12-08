@@ -63,7 +63,8 @@ impl Owner {
 /// one word, the grant 0 when declined), the arm opportunities the board gave up unfunded (`block`) and the
 /// reservations cancelled before their batch was read; the records of the reservations not fed or given back yet
 /// (`reserved`, work admitted ahead of the next admission); the records numbered; the merges after their batches'
-/// target step, the steps they slipped in all, and the late merges by the first stage late (`presented`).
+/// target step, the steps they slipped in all, and the late merges by the first stage late (`presented`); the steps
+/// whose merge held whole batches while every scan-out buffer was in use (`wait_for_output`).
 #[derive(Default)]
 pub struct Ledger {
     bound: [AtomicUsize; Owner::ALL.len()],
@@ -78,6 +79,7 @@ pub struct Ledger {
     late: AtomicU64,
     slip: AtomicU64,
     late_by: [AtomicU64; Stage::ALL.len()],
+    output_waits: AtomicU64,
 }
 
 impl Ledger {
@@ -180,9 +182,9 @@ impl Ledger {
     /// Drawn maps merged in screen step `step`, `record` the batch they publish (None: none had one;
     /// `Record::published`): one not published yet before one published, then the earliest target step. At the
     /// batch's first publication only, counted late when the step is past it, with the steps it slipped and under the
-    /// first stage late; logged with the batch's identity at the 1st, 2nd, 4th, 8th, ... late merge. A batch split
-    /// across drawers reaches more than one merge before the barrier: the later ones count nothing. The other batches
-    /// merged with it stay unaccounted until the barrier.
+    /// first stage late; logged with the batch's identity at the 1st, 2nd, 4th, 8th, ... late merge. Behind the
+    /// barrier a batch reaches one merge, whole, and each batch of a merge is presented on its own (`Pipe::merge`); a
+    /// second publication of the same batch would count nothing.
     pub fn presented(&self, record: Option<&Record>, step: u64) {
         let Some(r) = record else { return };
         if let Some((slip, first)) = r.published(step) {
@@ -192,9 +194,33 @@ impl Ledger {
             if n.is_power_of_two() {
                 let (id, admitted, gen) = (r.id, r.step, r.gen);
                 let what = format!("batch {} (admitted in step {}, view {})", id, admitted, gen);
-                eprintln!("oos-ui: {} merged {} step(s) late, first {:?}: {} late so far", what, slip, first, n);
+                let waits = self.output_waits.load(Ordering::Relaxed);
+                let so_far = format!("{} late so far, {} step(s) held for the output", n, waits);
+                eprintln!("oos-ui: {} merged {} step(s) late, first {:?}: {}", what, slip, first, so_far);
             }
         }
+    }
+
+    /// A step's merge held its whole batches for the output (`output_full`): they wait in the mailbox, and one merged
+    /// after its target counts late (the maintainer's decision for step 3c: a due batch waiting for output capacity is
+    /// Late), its first stage late the merge; this count is the sub-reason. `records`: the records of the batches held
+    /// (`Acc::records`), retained in the set for the screen until a merge takes it (at most `drawpipe::OUTPUT_HOLD`
+    /// steps, and `drawpipe::HELD_BATCHES` batches whatever the caller). Logged, with the records waiting and the late merges so far, at the 1st, 2nd,
+    /// 4th, 8th, ... held step, so a unit's log tells a wait for the output apart from late drawing (a late merge's
+    /// line names the steps held for the output so far).
+    pub fn wait_for_output(&self, records: usize) {
+        let n = self.output_waits.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            let late = self.late.load(Ordering::Relaxed);
+            let what = format!("{} step(s) so far, {} record(s) waiting, {} late merge(s)", n, records, late);
+            eprintln!("oos-ui: merge held for the output: {}", what);
+        }
+    }
+
+    /// Steps whose merge held its batches for the output.
+    #[cfg(test)]
+    pub fn output_waits(&self) -> u64 {
+        self.output_waits.load(Ordering::Relaxed)
     }
 
     /// Merges after their target step, and the steps they slipped in all.
@@ -286,6 +312,13 @@ pub fn ceiling(
         return None;
     }
     Some(ceiling.max(floor))
+}
+
+/// Whether every scan-out buffer the outputs declared is in use (`Owner::Presentation` at its bound, scanout.rs): no
+/// output can take a new picture now, and the picture held is what it shows. False while no output declared any.
+pub fn output_full(ledger: &Ledger) -> bool {
+    let bound = ledger.bound(Owner::Presentation);
+    bound > 0 && ledger.charged(Owner::Presentation) >= bound
 }
 
 /// The screen step a batch is meant for (draw-pipeline plan, step 3b, original target): of the steps after the current

@@ -458,23 +458,34 @@ impl Display {
                 self.scan.attach(l);
             }
         }
-        // on the timer clock the flips whose events have come retire their buffers first, without waiting: nothing
-        // else reads them before the GPU route's next charge, and a late event read only by `wait_flip` would leave
-        // the shown buffer and two queued ones charged for ever. Not on the flip clock: the vblank event read here
-        // would no longer wake the frame loop's wait nor be timed by `frame_due`, which reads the flips' events too.
-        // Only an output with flip events asked for reads the file: the monitor's flips ask for none, and the events
-        // on its copy of the file are the panel's
-        while self.read_in_step && self.flips_out > 0 && self.read_events(0) {}
-        let abandoned = self.scan.abandoned;
-        self.scan.reaped(HELPERS.reaped());
+        self.retire();
         let (i, held) = (self.scan.charge(filler), self.scan.held);
         if i.is_none() && held.is_power_of_two() {
             eprintln!("oos-ui: every scan-out buffer in use, the picture held ({} times)", held);
         }
+        i
+    }
+
+    /// The buffers the output no longer uses given back, without waiting: those of the flips whose events came and
+    /// those of reaped GPU helpers. Before each charge, and before each step (`Device::frame`): the step's merge reads
+    /// the output's capacity from the ledger (`drawpipe::ledger::output_full`), and on the timer clock nothing else
+    /// reads the flip events between the GPU route's frame and the next step, so the flip of the frame before, long
+    /// completed, still held its buffer: with the shown one and the one the helper fills, every buffer read as in use
+    /// and the merge held whole batches for an output that had a free one (review of #952).
+    ///
+    /// On the timer clock the flips whose events have come retire their buffers: nothing else reads them before the
+    /// GPU route's next charge, and a late event read only by `wait_flip` would leave the shown buffer and two queued
+    /// ones charged for ever. Not on the flip clock: the vblank event read here would no longer wake the frame loop's
+    /// wait nor be timed by `frame_due`, which reads the flips' events itself before the step. Only an output with flip
+    /// events asked for reads the file: the monitor's flips ask for none (a later flip settles them), and the events
+    /// on its copy of the file are the panel's.
+    pub fn retire(&mut self) {
+        while self.read_in_step && self.flips_out > 0 && self.read_events(0) {}
+        let abandoned = self.scan.abandoned;
+        self.scan.reaped(HELPERS.reaped());
         if self.scan.abandoned != abandoned && self.scan.abandoned.is_power_of_two() {
             eprintln!("oos-ui: scan-out buffers of a reaped GPU helper released ({} so far)", self.scan.abandoned);
         }
-        i
     }
 
     fn set_crtc(&mut self, i: usize) -> io::Result<()> {
@@ -809,6 +820,59 @@ mod tests {
         e
     }
 
+    /// A DRM_EVENT_FLIP_COMPLETE as the kernel writes it (`drm_event_vblank`, 32 bytes).
+    fn flip_event() -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[..4].copy_from_slice(&2u32.to_ne_bytes());
+        e[4..8].copy_from_slice(&32u32.to_ne_bytes());
+        e
+    }
+
+    /// The GPU route's frame as `Device::gpu_frame` makes it, without DRM: the helper's last frame (`pending`)
+    /// collected and flipped (`flip`: once the flip before it completed; its own event to come), then a buffer charged
+    /// for this frame of a helper that is never reaped (`free`). None: every buffer in use.
+    fn gpu_frame(out: &mut Display, pending: Option<usize>) -> Option<usize> {
+        if let Some(b) = pending {
+            out.wait_flip();
+            assert!(out.scan.queue(b), "a buffer filled by the helper");
+            out.flips_out += 1;
+        }
+        out.charge(Filler::Helper(u64::MAX))
+    }
+
+    // Break it catches (review of #952: the output's capacity read before the flips are retired): on the timer clock
+    // nothing read the panel's flip events between the GPU route's frame and the next step, so the step's merge found
+    // the shown buffer, the one whose flip had completed (its event unread) and the one the helper fills charged, every
+    // buffer in use, and held whole batches every step for an output that had a free buffer. This pins what `retire`
+    // does, not where it is called: that `Device::frame` calls it for each output before `Ui::step` needs a DRM device
+    // and is not exercised on the host.
+    #[test]
+    fn retire_before_the_step_reads_the_flips_that_completed() {
+        use crate::drawpipe::ledger::{output_full, Ledger, Presentation};
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let ledger = Ledger::new();
+        let mut panel = output(File::from(std::os::fd::OwnedFd::from(rx)));
+        panel.scan.attach(std::sync::Arc::new(Presentation(ledger.clone())));
+        // the mode set shows the first picture; frame 1 to the helper; frame 2: frame 1 flipped, frame 2 to the helper
+        let first = panel.charge(Filler::Cpu).unwrap();
+        panel.scan.show(first);
+        let b1 = gpu_frame(&mut panel, None).expect("frame 1");
+        let b2 = gpu_frame(&mut panel, Some(b1)).expect("frame 2");
+        // frame 1's flip completes at the next vblank, long before the next step
+        tx.write_all(&flip_event()).unwrap();
+        assert!(output_full(&ledger), "its event not read yet: every buffer charged");
+        // the step's start (`Device::frame`)
+        panel.retire();
+        assert!(!output_full(&ledger), "the buffer shown before frame 1 is free for the step's merge");
+        assert_eq!((panel.flips_out, panel.scan.shown()), (0, Some(b1)));
+        // on the flip clock `frame_due` reads the events itself: retire leaves them
+        assert!(gpu_frame(&mut panel, Some(b2)).is_some(), "frame 3");
+        panel.read_in_step(false);
+        tx.write_all(&flip_event()).unwrap();
+        panel.retire();
+        assert_eq!(panel.flips_out, 1, "left to the frame loop on the flip clock");
+    }
+
     /// The panel: the first picture shown, then `flips` flips asked for with their events, every buffer in use.
     fn full_panel(fd: File, flips: u32) -> Display {
         let mut panel = output(fd);
@@ -820,14 +884,6 @@ mod tests {
             panel.flips_out += 1;
         }
         panel
-    }
-
-    /// A DRM_EVENT_FLIP_COMPLETE as the kernel writes it (`drm_event_vblank`, 32 bytes).
-    fn flip_event() -> [u8; 32] {
-        let mut e = [0u8; 32];
-        e[..4].copy_from_slice(&2u32.to_ne_bytes());
-        e[4..8].copy_from_slice(&32u32.to_ne_bytes());
-        e
     }
 
     // Break it catches (review of #932): on the timer clock nothing reads the panel's flip events between steps; a

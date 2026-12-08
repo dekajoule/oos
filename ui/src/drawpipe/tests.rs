@@ -303,14 +303,14 @@ fn settle(p: &Pipe) {
     }
 }
 
-/// Sets wait in the mailbox: the full one or parked ones.
+/// Sets wait in the mailbox: the one for the screen, or the staged maps of a batch not whole yet.
 fn pending(p: &Pipe) -> bool {
     let mb = p.mail.lock().unwrap();
-    mb.full.is_some() || mb.parked.iter().any(Option::is_some)
+    mb.full.is_some() || mb.staged.iter().any(|s| s.1.is_some())
 }
 
-/// Merges until the mailbox is empty, as the screens after a run do: the full set, then the parked ones, one a
-/// merge. Returns the sums and the pixels each merge added.
+/// Merges until the mailbox is empty, as the screens after a run do, one set a merge. Returns the sums and the pixels
+/// each merge added.
 fn merge_all(
     p: &Pipe,
     ph: &mut Phosphor,
@@ -391,10 +391,8 @@ fn batch_picture_equals_each_frame_drawn() {
         let what = format!("{} s/div, {} workers, helper {}", tdiv, workers, helper);
         assert_eq!((n.frames, n.triggered), (41, trig), "{}", what);
         assert!(clear == Renew::Keep && trig > 30 && trig < 41, "{}: {} triggered", what, trig);
-        // minimum persistence: the first set swapped in, nothing added on the UI's thread; a parked set after it
-        // is added (the blocks with counts of one map a channel on)
-        assert_eq!(px[0], 0, "{}", what);
-        assert!(px[1..].iter().all(|&x| x > 0 && x <= (w * h * (1 + two as usize)) as u64), "{}: {:?}", what, px);
+        // minimum persistence: both batches whole, published together and swapped in, nothing added on the UI's thread
+        assert_eq!(px, [0], "{}", what);
         assert_eq!(edges, wedges, "{}", what);
         assert!((off.0 - woff.0).abs() <= 1e-9 * woff.0.abs().max(1.0) && off.1 == woff.1);
         for c in 0..NCH {
@@ -803,11 +801,12 @@ fn the_buffer_comes_back_with_the_last_frame_drawn() {
     drop(b);
 }
 
-// Break it catches (unit 2026-11-18, more frames dropped at 4 channels): the drawers folding their maps into the
-// mailbox after every batch (folds a screen that grow with the batches: worker time and memory traffic on the
-// small cores taken from drawing), or frames lost while they park their maps between screens.
+// Break it catches (unit 2026-11-18, more frames dropped at 4 channels; draw-pipeline plan, step 3c): a drawer folding
+// its maps into the mailbox after every claim instead of once a batch (worker time and memory traffic on the small
+// cores taken from drawing), a batch folded into the screen's set more than once, or frames lost while the batches are
+// staged. Each batch: at most one fold a drawer that drew it (into what the others staged, then into the screen's set).
 #[test]
-fn the_drawers_fold_once_a_screen() {
+fn the_drawers_fold_a_batch_once_each() {
     let (w, h) = (970, 448);
     let m = model(1e-6, false, false);
     let (bytes, fb, s, p) = batch(40, 12_512, false);
@@ -831,8 +830,8 @@ fn the_drawers_fold_once_a_screen() {
     let folds = pipe.mail.lock().unwrap().folds;
     frames += merge_all(&pipe, &mut ph, &mut Renew::Clear, &mut [0; 4], &mut (0.0, 0.0)).0.frames;
     assert_eq!((frames, c.read()), (40 * per * screens, (0, 0, 0)));
-    // each of the 5 drawers hands its maps on once a screen at most, the first into the empty mailbox
-    assert!(folds <= 4 * screens, "{} folds in {} screens of {} batches", folds, screens, per);
+    // 40 frames are ten claims: the 5 drawers fold once each at most, the first into an empty slot
+    assert!(folds <= 4 * per * screens + per * screens, "{} folds of {} batches", folds, per * screens);
 }
 
 // Break it catches (unit 2026-11-18, 9-14 % fewer frames at 4 channels): a fold or a clear that goes over the whole
@@ -1276,13 +1275,11 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
     let (c, mut g, mut ph) = (fresh(), crate::board::Shared::default(), Phosphor::new(w, h));
     let pipe = Pipe::start(0, false, c);
     pipe.declare_pool(super::TEST_POOL);
-    // a worker run on this thread: the helper has the mailbox's slot 0, the worker slot 1
-    Mail::lock(&pipe.mail).parked.push(None);
     let worker = |b: &Arc<Batch>| {
         let (tx, rx) = sync_channel(1);
         tx.send(b.clone()).unwrap();
         drop(tx);
-        work(1, rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
     };
     let mut hp = Helper::default();
     // the acquisition thread's batch of `n` frames: all but the newest fed, the newest queued
@@ -1434,8 +1431,6 @@ fn the_screens_mode_switches_leave_no_deposit_in_flight() {
     let c = fresh();
     let pipe: &'static Pipe = Box::leak(Box::new(Pipe::start(0, false, c)));
     let _own = own(pipe);
-    // a worker run on this thread: the helper has the mailbox's slot 0, the worker slot 1
-    Mail::lock(&pipe.mail).parked.push(None);
     let (bytes, fb, s, p) = batch(10, 1408, false);
     let shared: crate::board::HwShared = Default::default();
     let mut ui = crate::ui::Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
@@ -1458,7 +1453,7 @@ fn the_screens_mode_switches_leave_no_deposit_in_flight() {
         tx.send(b.clone()).unwrap();
         drop(tx);
         while pipe.help(hp) {}
-        work(1, rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
     };
     let mut hp = Helper::default();
     step(&mut ui);
@@ -1519,6 +1514,8 @@ fn nothing_stays_in_flight_at_rest_after_stop() {
         let mut g = shared.lock().unwrap();
         (g.hold, g.final_ack) = (true, g.final_req);
     }
+    ui.step(1.0 / 30.0);
+    // the first stopped step: nothing whole to commit (`Ui::commit_stopped`, the batches tested in `barrier`)
     ui.step(1.0 / 30.0);
     // then the batch armed before the STOP ends: its frames drawn and handed on, its newest queued
     let b = pipe.feed_codes(Box::new(Bytes(bytes[..9 * fb].to_vec())), fb, 0, 9, ui.m.hw_stamp, dec(&s, &p), None);
@@ -1779,7 +1776,7 @@ fn contributions_are_charged_until_merged_taken_or_left_out() {
     let c = fresh();
     let pipe = Pipe::start(0, false, c);
     let l = pipe.pool.ledger().clone();
-    assert_eq!(l.bound(Owner::Contribution), 2 + 2 + Mail::RUNS, "the helper's slot");
+    assert_eq!(l.bound(Owner::Contribution), 3 + 2 + Mail::RUNS, "the helper alone");
     let charged = || l.charged(Owner::Contribution);
     let mut m = model(1e-7, false, false);
     let feed = || pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 0, 6, 0, dec(&s, &p), None);
@@ -1803,15 +1800,14 @@ fn contributions_are_charged_until_merged_taken_or_left_out() {
     // the screen leaves the fast path (`Ui::step_live`): the set left out, its charge back
     pipe.discard(true, true);
     assert_eq!((charged(), c.by_cause().0[Cause::ObsoleteView as usize]), (0, 6));
-    // the Average: a worker (`work`, slot 1, on this thread) folds runs, one charge each
-    Mail::lock(&pipe.mail).parked.push(None);
+    // the Average: a worker (`work`, on this thread) folds runs, one charge each
     m.acq = AcqMode::Average;
     pipe.set_view(Some(&m), 970, 448);
     let work_on = || {
         let (tx, rx) = sync_channel(1);
         tx.send(feed()).unwrap();
         drop(tx);
-        work(1, rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
     };
     work_on();
     work_on();
@@ -1852,7 +1848,7 @@ fn the_average_runs_stay_bounded_over_batches_the_screen_does_not_take() {
         let (tx, rx) = sync_channel(1);
         tx.send(pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 0, AVG_CLAIM, 0, dec(&s, &p), None)).unwrap();
         drop(tx);
-        work(0, rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
     };
     let no_buffer = || c.by_cause().0[Cause::NoBuffer as usize];
     let over = 3;
@@ -1974,3 +1970,6 @@ fn the_newest_record_is_drawn_only_under_the_view_that_admitted_it() {
 
 // The frame-loop tests of the newest record inside its batch (step 2a).
 mod newest;
+
+// The frame-loop tests of the whole-batch barrier (step 3c).
+mod barrier;

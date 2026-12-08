@@ -243,11 +243,13 @@ pub(super) fn admitted(planned: u32, grant: u32) -> u32 {
     planned.min(grant.max(FRAME0_CHECK_MAX_FRAMES as u32 + 1))
 }
 
-/// The workers that admit batch `b` before it is armed: a long batch, not in hardware average, while they take
-/// batches. Asked for a fresh arm and again just before prearm (ADR 0081).
+/// The workers that admit batch `b` before it is armed: every batch they take (more than one frame, not in hardware
+/// average, while they take batches), a short one too: a batch they take goes to them whole, never to the screen's
+/// queue (draw-pipeline plan, step 3c), and its funding keeps the buffer to swap in for it. A short batch keeps its
+/// planned count (`admitted`). Asked for a fresh arm and again just before prearm (ADR 0081).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn admitting(b: &Settings, average: bool) -> Option<&'static dyn crate::board::pipe::Workers> {
-    crate::board::pipe::workers().filter(|x| b.frames as usize > FRAME0_CHECK_MAX_FRAMES && !average && x.accepting())
+    crate::board::pipe::workers().filter(|x| b.frames > 1 && !average && x.accepting())
 }
 
 /// One admission by `x` of a long batch `b` (its planned frames uncapped) of the configured record `p`, armed

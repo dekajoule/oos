@@ -167,6 +167,9 @@ pub(super) struct Seen {
     pub avg: (HeldView, u32),
     /// the native records in the software average's native record since it started (`fold_native`)
     pub avg_native: u32,
+    /// the last step took live records (`step_live`): the first stopped step after it commits the whole batches of
+    /// the view it stopped at (`commit_stopped`)
+    pub live: bool,
 }
 
 /// The view a running picture was drawn at: time per division, delay, zoom on, zoom scale and zoom delay, and for each
@@ -211,6 +214,7 @@ impl Default for Seen {
             drawn: HeldView::none(),
             avg: (HeldView::none(), 0),
             avg_native: 0,
+            live: false,
         }
     }
 }
@@ -382,11 +386,25 @@ impl Ui {
                 || (self.last[0].is_none() && !self.cleared))
         {
             drew = self.step_live(dt_wall, persist, hw_seg);
-        } else if !session {
+            self.seen.live = true;
+        } else if session {
+            // a record session: no live step before it counts for a later stopped one. Nothing merges while it runs,
+            // also with RUN on: the drawers get no view (no batch is admitted to them), and what they still hand on is
+            // left out each step, so nothing waits in the set for the screen (review of #952)
+            self.seen.live = false;
+            if let Some(p) = crate::drawpipe::pipe() {
+                p.set_view(None, 0, 0);
+                p.discard(true, true);
+            }
+        } else {
             // stopped: what the thread queues or the drawers hand on after the STOP is never shown (RUN starts from new
-            // frames): left out at once, so nothing stays in flight at rest (ADR 0088 decision 7)
+            // frames): left out at once, so nothing stays in flight at rest (ADR 0088 decision 7); the whole batches of
+            // the view stopped at are committed first
             self.src.hw_stopped();
             if let Some(p) = crate::drawpipe::pipe() {
+                if std::mem::take(&mut self.seen.live) {
+                    self.commit_stopped(p);
+                }
                 p.discard(true, true);
             }
             // the whole stored record for the view shown (read again by the thread, `stop_replay`), then redraw the
@@ -746,6 +764,18 @@ impl Ui {
             self.fold_merged(&d);
             take.td += t1.elapsed().as_secs_f32() * 1000.0;
         }
+    }
+
+    /// The first stopped step (the maintainer's decision for step 3c): the whole batches of the view stopped at that the
+    /// screen has not merged yet are committed (`Pipe::commit_stopped`): used, their statistics folded, each batch
+    /// accounted, without drawing them, as the stopped picture is the newest record's (`step_stopped_redraw`). A batch
+    /// not whole yet is left out by a later stopped step, as one of another view.
+    fn commit_stopped(&mut self, p: &crate::drawpipe::Pipe) {
+        let d = p.commit_stopped(&mut self.fast.edges, &mut self.fast.off);
+        self.fold_merged(&d);
+        self.counts.used += d.frames;
+        self.counts.wfm_total += d.frames;
+        crate::board::pipe::Counters::add(&crate::board::pipe::counters().used, d.frames);
     }
 
     /// The software Average on the fast path (#582): the queued frames are not drawn but folded into the running
