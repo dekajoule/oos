@@ -560,10 +560,14 @@ impl Ui {
         let zoom = self.m.zoom.then(|| self.zoom_draw_model());
         let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());
         let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
+        let epoch = self.statistics_epoch();
         let mut candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
         let request = candidate.as_mut().unwrap_or(&mut self.m);
         let final_done = self.src.hw_hold(request, hold, self.stop.final_req, needs_raw, self.stop.memory_hold, |m| {
             if let Some(p) = crate::drawpipe::pipe() {
+                // a pipe started after a clear of the statistics (the source was not hardware) knows the epoch before
+                // the view admits a batch
+                p.set_statistics(epoch);
                 p.set_view_zoom(fast.then_some(m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             }
         });
