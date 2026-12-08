@@ -794,6 +794,51 @@ picture before, as the early-newest route did. Proof: host tests `ui/src/drawpip
 (`a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows`, minimum and infinite persistence) and
 `ui/src/ui/acquire.rs` (`only_a_drawn_new_frame_makes_a_step_new`). Not verified on hardware.
 
+**The stand-in with one channel only.** The unit run of the stand-in (2026-12-08, DHO924S) brought the late steps down
+everywhere (1 ch 1 µs 0.05-0.15 %, gate views 0.19/0.45 % with 97.9/99.0 % new pictures, 4 ch 1 µs 0.3-0.45 %), but
+4 ch 1 µs fell to 3,413 Dots / 2,891 Auto records/s, against 4,525 / 3,598 without the stand-in and 3,812 / 3,349 on
+main (verified on the unit; 1 ch 1 µs −4 %, 2 ch 1 µs −7 %). The stand-in clears and redraws every channel's map on the
+frame loop at the start of a late step, and the merge a step later replaces them all again; that work grows with the
+channels shown, the late steps it saves do not (why it costs the workers that many records is assumed, not measured:
+the frame loop holds a fast core the acquisition thread also draws on while it waits for the workers, and the screen's
+maps are copied to the GPU once more). Now the stand-in is drawn only on a picture of one map (`STAND_IN_MAPS`: one
+channel, no zoom); with more, the step keeps the last picture until the merge, as before the stand-in. Changed: with
+two or more channels (or the zoom) a step whose batch is late is Late again (up to 15 % of the steps at 4 ch 1 µs on
+the unit before the stand-in), and the records a second are the ones without it. Proof: host tests
+`ui/src/ui/acquire.rs` (`a_record_stands_in_for_its_batch_only_on_a_picture_of_one_map`) and
+`ui/src/drawpipe/tests/newest.rs` (`a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows`, two
+channels). Not verified on hardware.
+
+**The merge waits for a batch due in its step.** The short unit run of the stand-in with one channel (2026-12-08,
+DHO924S) kept the records a second (4 ch 1 µs 4,445 Dots / 3,888 Auto, main 3,812 / 3,349) and the one-channel and
+gate views (1 ch 1 µs 0.00 % late, 500 µs gate 98.8 % new), but 4 ch 1 µs Auto was late in 13.6 % of the steps (86.4 %
+new pictures; verified on the unit). The batch is meant for a step (`ledger::target`) and its drawing is due by that
+step's start (`record::Stage::Draw`, frozen at admission); the merge, at the start of the step, found it a few
+milliseconds short of whole, and the step kept its picture while the batch showed one step later. The frame loop's
+own work in a step is a few milliseconds of a 30.8 ms period (step 3.7 ms at 4 ch 1 µs), so there is room to wait.
+Now, when the step's merge would bring nothing and the frame loop drew nothing new itself, while a batch due in the
+step (its drawing due by the next step's start, or without a record) is still drawn, the frame loop waits for it on a
+condition the batch rings once it is whole and published (`Pipe::await_due`), until it comes or the step's room ends
+(`grace_until`): one flip (a vblank, a third of the step) at most, and early enough that the rest of the step, drawing
+and showing the picture (their smoothed times without the wait) and 1 ms end one flip before the next step begins,
+so the pacer never holds the next step for the picture's flip. It waits asleep: no drawing on the frame loop, no core
+taken from the drawers or the acquisition thread, and the merge swaps the maps in as before. A batch meant for a later
+step is not waited for, nor anything while every scan-out buffer is in use. The stand-in stays for one map when the
+wait ends without the batch. Each wait is counted, with whether its batch came and the time waited, and logged at the
+1st, 2nd, 4th, ... (`Ledger::merge_waited`). Rejected: a cheaper stand-in (the previous batch's maps or the newest
+drawn without clearing), as it still draws on the frame loop per channel, shows a picture of one record between two
+of a batch (the flicker the review named), and needs the rule that the record counts once kept across two
+pictures; the stand-in only above a late share with CPU headroom, as it moves the cost rather than removing it;
+drawing the last share first, as the barrier still waits for the slowest drawer. Changed: a step whose batch is due
+shows it in that step when it comes within the step's room; the picture of such a step goes out up to one flip later.
+Expected on the unit (assumed, not measured): 4 ch 1 µs late steps from 13.6 % to the share of batches whole later
+than the room (one flip), records a second as with the stand-in on one map only. Proof: host tests
+`ui/src/drawpipe/grant_tests.rs` (`the_merge_waits_one_flip_at_most_and_leaves_the_step_its_room`,
+`a_batch_due_whose_last_share_is_drawn_after_the_step_began_shows_in_that_step`,
+`the_merge_waits_for_a_due_batch_only_and_within_the_steps_room`) and `ui/src/drawpipe/tests/newest.rs`
+(`a_batch_whole_after_its_step_began_shows_in_that_step`, two channels through the screen's step). Not verified on
+hardware.
+
 **3c PR 3: the planned fill and a live run with the real workers.** The board plans its fill against the screen's
 steps (ADR 0088 decision 1): the admission froze the step a batch is meant for and the deadline of its source, worked
 back from the board's own plan of the source (`plan::source`); the fill after the first record now ends when what is
