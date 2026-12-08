@@ -7,7 +7,7 @@ use std::{cell::Cell, io};
 use oos_hal::dho::boot::Clock;
 use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::scu;
-use oos_hal::dho::seq::{acquire_batch_on, Settings, State};
+use oos_hal::dho::seq::{acquire_batch_on, prearm, Settings, State};
 
 struct VirtualClock<'a>(&'a Cell<u64>);
 
@@ -70,17 +70,25 @@ impl io::Read for RecordingDma {
 fn stock_batch_link_budget() {
     // At 100 ns/div each 2,500-byte record needs four bytes of wire padding.
     // The largest batch at 1 us/div crosses the 4 MiB DMA read limit.
-    for (tdiv, payload, stride) in [(100e-9, 2_500, 2_504), (1e-6, 25_000, 25_000)] {
-        for records in [1, 3, 200] {
-            check_batch(tdiv, payload, stride, records, 0, 0);
+    for armed in [false, true] {
+        for (tdiv, payload, stride) in [(100e-9, 2_500, 2_504), (1e-6, 25_000, 25_000)] {
+            for records in [1, 3, 200] {
+                check_batch(tdiv, payload, stride, records, armed, (0, 0, 0));
+            }
+            // One ring read per 200 us sleep or per idle callback within the fill wait.
+            // Without idle work, the live 25 ms wait permits 125 additional reads.
+            // With work, the number is bounded by callback count, not the record count.
+            for fill in [(25, 400, 0), (25, 25_200, 0), (25, 25_200, 1_000)] {
+                check_batch(tdiv, payload, stride, 200, armed, fill);
+            }
         }
-        check_batch(tdiv, payload, stride, 200, 400, 2);
-        // A 1 ms fill budget allows five more ring index reads at 200 us intervals.
-        check_batch(tdiv, payload, stride, 200, 1_200, 5);
     }
 }
 
-fn check_batch(tdiv: f64, payload: usize, stride: usize, records: u32, fill_us: u64, fill_polls: usize) {
+fn check_batch(tdiv: f64, payload: usize, stride: usize, records: u32, armed: bool, fill: (u64, u64, u64)) {
+    let (wait_ms, fill_us, idle_us) = fill;
+    let interval = if idle_us == 0 { 200 } else { idle_us };
+    let fill_polls = fill_us.min(wait_ms * 1000).div_ceil(interval) as usize;
     let settings = Settings { tdiv, frames: records, window: None, ..Settings::default() };
     let mut state = State::handover(1, None);
     let params = state.configure(&settings, None, None).unwrap().1;
@@ -89,6 +97,11 @@ fn check_batch(tdiv: f64, payload: usize, stride: usize, records: u32, fill_us: 
         RecordingBus { time: &time, first_ring_read: None, fill_us, last: records - 1, reads: vec![], writes: 0 };
     let mut stream = RecordingDma::default();
     let mut dma = DmaBuf::new();
+    let mut clock = VirtualClock(&time);
+    if armed {
+        prearm(&mut state, &settings, &params, &mut bar, &mut stream, &mut clock, |_| {}).unwrap();
+    }
+    let calls = Cell::new(0);
     let count = acquire_batch_on(
         &mut state,
         &settings,
@@ -96,16 +109,21 @@ fn check_batch(tdiv: f64, payload: usize, stride: usize, records: u32, fill_us: 
         &mut bar,
         &mut stream,
         &mut dma,
-        &mut VirtualClock(&time),
-        false,
-        1,
+        &mut clock,
+        armed,
+        wait_ms,
         |_| {},
         || false,
-        || false,
+        || {
+            calls.set(calls.get() + 1);
+            time.set(time.get() + idle_us);
+            idle_us != 0
+        },
     );
-    let case = format!("{records} armed, {tdiv} s/div, ring fills after {fill_us} us");
-    let captured = if fill_us > 1_000 { 1 } else { records };
+    let case = format!("{records} records, prearmed={armed}, {tdiv} s/div, fill={fill:?}");
+    let captured = if fill_us > wait_ms * 1000 { 1 } else { records };
     assert_eq!(count, Ok(captured), "{case}");
+    assert_eq!(calls.get(), fill_polls, "{case}");
 
     // One arm and one play. Only the ring-fill polls vary here. The first-trigger poll is immediately ready.
     assert_eq!(bar.writes, 75, "{case}");
