@@ -1910,3 +1910,7 @@ mod barrier;
 // `board::boundary`: it reads frames through the board's decode, as the tests of this file do.
 #[cfg(test)]
 mod near;
+
+// The software Average folded from the read-out words (step 10); test-only for the board boundary check.
+#[cfg(test)]
+mod average_codes;
