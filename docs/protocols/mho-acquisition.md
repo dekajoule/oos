@@ -280,6 +280,14 @@ phases' records are shifted by whole samples of their own, 16 or 32 samples at 4
 start draws the shifts. With generator 1 off CH1 read 0 V within 30 mV; generator 1's square at 0 V offset sat 2.1 V
 below it (section 12.5).
 
+**Seen on the unit** (the same MHO954, mho-dev-83, `--calib`, three starts): pattern 9's lanes were the same before
+and after the square's records, so switching the pattern off and on again does not draw the lanes anew. Starts 1 and 3
+showed the same lanes and the same shifts of the step, start 2 other lanes and other shifts: the pattern tells which
+lanes a start drew. Worked out from the records (not yet in OOS): moving each phase's samples by a whole number of its
+own samples (0 to 2) made the step cross its middle once, as one clean edge, in every record of eight of the nine
+starts of `--skew` and `--calib` (rotated by the phase a record starts on, one of two in each start). The shifts read
+from pattern 9 directly did not: the pattern tells the lanes apart, but not by how much each one is late.
+
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
 14 to 27 (both bits and mask 0xffff: every line). A write with bit 28 or 29 loads the tap into the masked lines of the
