@@ -16,13 +16,15 @@ pub(crate) use crate::board::lock as hw;
 mod identity_tests;
 mod levels;
 mod record;
+mod samples;
 
 pub use levels::*;
 pub use record::resample as resample_record;
 pub use record::{
     avg_points, drawn_as_record, edge_near, extremes, near_col, places, sw_trig_level, to_record, trig_filtered,
-    trig_mean, trigger_point, Taken,
+    trig_mean, trigger_point, trigger_point_in, Taken,
 };
+pub use samples::Samples;
 
 pub use oos_hal::Rng;
 
@@ -528,27 +530,30 @@ impl Source {
     }
 
     /// Hardware source: hands the zone trigger the UI wants to the acquisition thread (None: off) and returns the latest
-    /// reading; None off the hardware.
+    /// reading; None off the hardware, and while the latest reading is of settings the UI has left
+    /// (`Shared::readings_stamp`): the UI keeps the one it has.
     pub fn hw_zone(&self, want: Option<crate::board::ZoneWant>) -> Option<Option<crate::board::ZoneRead>> {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             if g.zone_want != want {
                 g.zone_want = want;
             }
-            return Some(g.zone);
+            return (g.readings_stamp == g.stamp).then_some(g.zone);
         }
         None
     }
 
     /// Hardware source: hands the mask test the UI wants to the acquisition thread (None: off) and returns the latest
-    /// counter reading; None off the hardware.
-    pub fn hw_mask(&self, want: Option<crate::board::MaskWant>) -> Option<Option<crate::board::MaskRead>> {
+    /// counter reading, and whether it is of the current settings (`Shared::readings_stamp`); None off the hardware.
+    /// A reading of settings the UI has left is still returned: the unit's counters are cumulative across a settings
+    /// change, so it is the baseline the first current reading is compared with (`Ui::mask_hw_poll`).
+    pub fn hw_mask(&self, want: Option<crate::board::MaskWant>) -> Option<(Option<crate::board::MaskRead>, bool)> {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             if g.mask_want != want {
                 g.mask_want = want;
             }
-            return Some(g.mask);
+            return Some((g.mask, g.readings_stamp == g.stamp));
         }
         None
     }
@@ -589,10 +594,12 @@ impl Source {
         None
     }
 
-    /// Hardware source with `trig.hw_status = on`: the latest trigger status of a batch (`Shared::trig_fired`).
+    /// Hardware source with `trig.hw_status = on`: the latest trigger status of a batch (`Shared::trig_fired`); None
+    /// while it is of settings the UI has left (`Shared::readings_stamp`).
     pub fn hw_trig_fired(&self) -> Option<(u64, Option<bool>)> {
         if let Source::Hw { shared, .. } = self {
-            return hw(shared).trig_fired;
+            let g = hw(shared);
+            return g.trig_fired.filter(|_| g.readings_stamp == g.stamp);
         }
         None
     }
@@ -1748,5 +1755,40 @@ mod request_tests {
         assert!(source.hw_stop(None).is_none(), "no view: nothing shown");
         replay(now, 4, 4);
         assert_eq!(source.hw_stop(Some(now)).map(|f| f.seq), Some(4), "the view and stamp shown");
+    }
+
+    // Break it catches: the trigger lamp, the mask counters or the zone reading of a batch read under settings the UI
+    // has left taken as the current one after a settings change (a failure counted under the old mask stopping the
+    // acquisition, the lamp of the old trigger); or a current reading withheld.
+    #[test]
+    fn readings_of_an_older_stamp_are_ignored() {
+        let shared: crate::board::HwShared = Default::default();
+        let source = Source::Hw { shared: shared.clone(), seen: 0 };
+        let mut m = Model::default();
+        source.hw_hold(&mut m, false, 1, false, false, |_| {});
+        let old = m.hw_stamp;
+        let readings = |g: &mut crate::board::Shared, stamp| {
+            g.readings_stamp = stamp;
+            g.trig_fired = Some((g.trig_fired.map_or(1, |x| x.0 + 1), Some(true)));
+            g.mask = Some(crate::board::MaskRead { frames: 10, fails: 3, ..Default::default() });
+            g.zone = Some(crate::board::ZoneRead { frames: 5, ..Default::default() });
+        };
+        readings(&mut shared.lock().unwrap(), old);
+        assert_eq!(source.hw_trig_fired(), Some((1, Some(true))));
+        assert_eq!(source.hw_mask(None).map(|(r, current)| (r.map(|r| r.fails), current)), Some((Some(3), true)));
+        assert_eq!(source.hw_zone(None).flatten().map(|r| r.frames), Some(5));
+        // a settings change: the readings of a batch still read under the old ones are not taken
+        m.trig_level += 1.0;
+        source.hw_hold(&mut m, false, 1, false, false, |_| {});
+        assert_ne!(m.hw_stamp, old);
+        readings(&mut shared.lock().unwrap(), old);
+        assert_eq!((source.hw_trig_fired(), source.hw_zone(None)), (None, None));
+        // the mask reading is handed on as the baseline for the next one, marked as not current
+        assert_eq!(source.hw_mask(None).map(|(_, current)| current), Some(false));
+        // the next batch's, of the new settings, are
+        readings(&mut shared.lock().unwrap(), m.hw_stamp);
+        assert_eq!(source.hw_trig_fired(), Some((3, Some(true))));
+        assert_eq!(source.hw_mask(None).map(|(r, current)| (r.map(|r| r.fails), current)), Some((Some(3), true)));
+        assert_eq!(source.hw_zone(None).flatten().map(|r| r.frames), Some(5));
     }
 }

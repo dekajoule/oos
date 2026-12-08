@@ -51,6 +51,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub mod ledger;
+mod measure;
 pub mod record;
 mod refine;
 mod stats_epoch;
@@ -1035,8 +1036,8 @@ impl Pipe {
 
     /// From the acquisition thread: frames `first..frames` of `fb` bytes in `raw` (the ones before `first` are left
     /// out: frame 0 of a batch, issue #5), recorded under settings stamp `stamp`, for the workers (and the helper) to
-    /// claim, decoded with `decode` or, without per-frame measurements, drawn from their words with `codes`
-    /// (`draw_frame_codes`). The buffer comes back through `take_buffer` when the batch is done. Frames nobody claims
+    /// claim, decoded with `decode` or drawn and measured from their words with `codes` (`draw_frame_codes`,
+    /// `measure::CodeSamples`). The buffer comes back through `take_buffer` when the batch is done. Frames nobody claims
     /// are counted as dropped. Returns the batch (tests hold it to let the helper alone draw it). No acquisition thread
     /// counted these frames: they enter its intake here, which `feed_batch` takes them from.
     #[cfg(test)]
@@ -1483,7 +1484,7 @@ fn stage(mail: &Mutex<Mail>, id: u64, mut a: Acc, counters: &Counters) -> Option
     fold(mail, Some(id), a, counters)
 }
 
-/// Frames `r` of batch `b` (in `lease`) decoded into `f` and drawn into `a`.
+/// Frames `r` of batch `b` (in `lease`) decoded into `f` and drawn into `a`, their per-frame measurements folded.
 fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, f: &mut Frame, counters: &Counters) {
     let bytes = lease.get().bytes();
     a.oldest = oldest(a.oldest, Some(b.fed));
@@ -1491,13 +1492,16 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
     a.note(b.record.as_ref());
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
-        // without per-frame measurements a large frame is drawn from its read-out words where the board has a view of them
+        // a large frame is drawn from its read-out words where the board has a view of them, and measured from them
         // (not with the zoom, which draws the decoded frame a second time)
-        if a.folds.is_empty() && v.zoom.is_none() && chunk.len() >= CODES_MIN_BYTES {
+        if v.zoom.is_none() && chunk.len() >= CODES_MIN_BYTES {
             let lay = b.codes.as_ref().and_then(|c| c(chunk, f));
             let st = Stats { edges: &mut a.edges, off: &mut a.off };
-            if let Some(t) = lay.and_then(|l| draw_frame_codes(&mut a.ph, &v.m, f, chunk, &l, Some(st))) {
+            if let Some((t, l)) =
+                lay.and_then(|l| Some((draw_frame_codes(&mut a.ph, &v.m, f, chunk, &l, Some(st))?, l)))
+            {
                 a.triggered += t as u64;
+                measure(a, b, i, f, &measure::CodeSamples { bytes: chunk, lay: &l }, &v.m, counters);
                 a.frames += 1;
                 continue;
             }
@@ -1508,21 +1512,35 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
         if let Some((zm, ..)) = &v.zoom {
             draw_frame(&mut a.phz, zm, f, None);
         }
-        // the batch's newest record into statistics of its own: its copy is the screen's record, measured there too
-        let folded = if b.newest.is_some_and(|n| n.0 == i) {
-            let mut one: crate::framestats::Folds = a.folds.iter().map(|x| (x.0, Default::default())).collect();
-            let counted = crate::framestats::fold_frame(f, &v.m, &mut one);
-            if counted {
-                a.newest.push((b.seq0 + i as u64, one));
-            }
-            counted
-        } else {
-            crate::framestats::fold_frame(f, &v.m, &mut a.folds)
-        };
-        if folded {
-            Counters::add(&counters.measured, 1);
-        }
+        measure(a, b, i, f, &*f, &v.m, counters);
         a.frames += 1;
+    }
+}
+
+/// The per-frame measurements of frame `i` of batch `b` (its fields `f`, its samples `s`: decoded or read-out words)
+/// folded into `a`'s statistics; the batch's newest record into statistics of its own (its copy is the screen's record,
+/// measured there too).
+fn measure(
+    a: &mut Acc,
+    b: &Batch,
+    i: usize,
+    f: &Frame,
+    s: &(impl crate::wave::Samples + ?Sized),
+    m: &Model,
+    counters: &Counters,
+) {
+    let folded = if b.newest.is_some_and(|n| n.0 == i) {
+        let mut one: crate::framestats::Folds = a.folds.iter().map(|x| (x.0, Default::default())).collect();
+        let counted = crate::framestats::fold_frame_in(f, s, m, &mut one);
+        if counted {
+            a.newest.push((b.seq0 + i as u64, one));
+        }
+        counted
+    } else {
+        crate::framestats::fold_frame_in(f, s, m, &mut a.folds)
+    };
+    if folded {
+        Counters::add(&counters.measured, 1);
     }
 }
 
