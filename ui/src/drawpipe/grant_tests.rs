@@ -529,10 +529,10 @@ fn a_batch_is_published_whole_once_its_last_share_is_drawn() {
     assert_eq!((rec.accounted(), ledger.lateness()), (false, (0, 0)));
     // the last share drawn and staged, the batch let go by its last holder: whole, published at once in one piece
     let v = pipe.view_now().0.expect("a view");
-    let mut a = take_set(&pipe.mail, &mut None, &v).expect("a set");
-    draw_range(&fed, &lease, r, &v, &mut a, &mut Frame::default(), c);
+    let mut a = take_set(&pipe.mail, &mut None, &v);
+    draw_range(&fed, &lease, r, &v, (&mut a, &mut || None), &mut Frame::default(), 0);
     drop(lease);
-    drop(stage(&pipe.mail, fed.id, a, c));
+    drop(stage(&pipe.mail, fed.id, a.expect("a set"), c));
     assert_eq!((rec.completed(Stage::Draw), merge_once(&pipe).frames), (Some(168 * MS), 0), "still held by the board");
     drop(fed);
     let got = merge_once(&pipe);
@@ -888,7 +888,7 @@ fn a_funded_average_batch_folds_every_run_on_the_charges_its_admission_funded() 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         tx.send(b.expect("funded")).expect("the worker's queue");
         drop(tx);
-        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost, 0);
         let runs = delivered.div_ceil(AVG_CLAIM);
         assert_eq!(Mail::lock(&pipe.mail).avg.len(), runs, "{}: every run folded", what);
         assert_eq!(ledger.charged(Owner::Contribution), runs, "{}: one funded charge a run, the unused back", what);

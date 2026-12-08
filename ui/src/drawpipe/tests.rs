@@ -1290,7 +1290,7 @@ fn acquired_frames_are_used_left_out_or_in_flight_at_every_cut() {
         let (tx, rx) = sync_channel(1);
         tx.send(b.clone()).unwrap();
         drop(tx);
-        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost, 0);
     };
     let mut hp = Helper::default();
     // the acquisition thread's batch of `n` frames: all but the newest fed, the newest queued
@@ -1464,7 +1464,7 @@ fn the_screens_mode_switches_leave_no_deposit_in_flight() {
         tx.send(b.clone()).unwrap();
         drop(tx);
         while pipe.help(hp) {}
-        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost, 0);
     };
     let mut hp = Helper::default();
     step(&mut ui);
@@ -1818,7 +1818,7 @@ fn contributions_are_charged_until_merged_taken_or_left_out() {
         let (tx, rx) = sync_channel(1);
         tx.send(feed()).unwrap();
         drop(tx);
-        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost, 0);
     };
     work_on();
     work_on();
@@ -1859,7 +1859,7 @@ fn the_average_runs_stay_bounded_over_batches_the_screen_does_not_take() {
         let (tx, rx) = sync_channel(1);
         tx.send(pipe.feed_codes(Box::new(Bytes(bytes.clone())), fb, 0, AVG_CLAIM, 0, dec(&s, &p), None)).unwrap();
         drop(tx);
-        work(rx, &pipe.view, &pipe.mail, &pipe.cost);
+        work(rx, &pipe.view, &pipe.mail, &pipe.cost, 0);
     };
     let no_buffer = || c.by_cause().0[Cause::NoBuffer as usize];
     let over = 3;
@@ -1991,3 +1991,7 @@ mod barrier;
 
 // The workers' trigger and the record path's on one frame (step 4: one refinement provenance).
 mod near;
+
+// A batch's picture in bands (step 6); marked for the board boundary check, which reads the codes view it takes.
+#[cfg(test)]
+mod bands;

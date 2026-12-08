@@ -881,6 +881,26 @@ quarters: rows and sample ranges equal `column_spans`),
 `fastdraw::whole::tests::bands_put_together_are_the_whole_picture` (the one walk and the per-channel fallback, strides 1, 2 and 4) and `tools/compare-base.sh` equal. The Dots kernels keep
 their own walk until step 7 moves them onto `column_edge`.
 
+**6 PR 2: the workers draw a batch into one picture in bands.** On the codes route (`draw_frame_codes`: large frames,
+lines, no per-frame measurements, no zoom) a drawer no longer draws the frames it claims into a full picture of its
+own. A batch has one picture in bands of at most 243 columns (`drawpipe::bands`; four across 970 columns), made by
+the first drawer that draws one of its frames and charged once as a contribution. A drawer refines a frame once (the
+trigger, its statistics), then draws its lanes into every band in turn (`deposit_lanes_band`), each band under its own
+lock, from a band of its own on (worker `k` from band `k`, the acquisition thread's helper after the workers), taking
+a band another drawer holds after the others. At the barrier the bands are put together into one set for the screen
+and kept for the next batch. The other routes (decoding first: Dots, measurements, zoom, sparse frames, small frames)
+still draw into the drawer's own set, taken only when a frame needs it. So the memory a batch is drawn into on the
+codes route is one picture whatever the number of drawers. Behaviour: unchanged (pictures and trigger statistics; the
+trigger offset sums in another order, as with several workers before). Proof: host tests
+`drawpipe::tests::bands::a_batch_in_bands_is_one_picture_whoever_draws_it` (the helper alone and 1, 2 and 4 workers,
+one, two and four channels: pictures and statistics equal `draw_frame` on every frame, one picture a batch and no
+drawer's own set, every charge back; Dots take no bands), `the_bands_cover_the_picture`, the existing codes-route
+and barrier tests, `tools/compare-base.sh` equal. Not verified on hardware: the gain on the little cores, the
+lock contention between drawers and the tails of a band pass are for the unit run. Open: how a record covering only
+part of the screen balances across bands (the bands it does not reach cost a lock and a check each); the Dots join
+the bands in step 7, the measurements and the zoom in steps 8 and 9, and the difference planes of step 5 would make a
+band's writes two entries a column.
+
 ## Open questions
 
 - How a record covering only part of the screen balances across bands.
