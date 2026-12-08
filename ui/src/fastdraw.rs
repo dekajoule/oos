@@ -533,8 +533,8 @@ pub mod whole {
     /// are read once for all channels instead of once per channel. The same pictures as `deposit_codes` of each channel
     /// (and so as `deposit` of the decoded channel). The channels of one walk share the words, the stride, their count
     /// of samples and the horizontal mapping (`ti`, `x_per_sample`, `x0`: one frame on one screen); where they do not,
-    /// the words are not aligned (`Codes::words`) or one channel is drawn alone, each channel takes its own
-    /// `deposit_codes`.
+    /// the words are not aligned (`Codes::words`), a lane's word lies outside its group or one channel is drawn alone,
+    /// each channel takes its own `deposit_codes`.
     pub fn deposit_lanes(maps: &mut [Vec<u16>], w: usize, h: usize, lanes: &[Option<Lane>], wgt: u16) {
         let mut on = lanes.iter().flatten();
         let first = on.next();
@@ -544,9 +544,12 @@ pub mod whole {
             let same = |l: &Lane| {
                 let (d, n) = (&l.codes, &l.map);
                 d.words.is_some_and(|x| std::ptr::eq(x, words))
+                    && d.word < c.stride
                     && (d.stride, d.n, n.ti, n.x_per_sample, n.x0) == (c.stride, c.n, m.ti, m.x_per_sample, m.x0)
             };
-            let whole = lanes.len() <= LANES_MAX && c.stride <= LANES_MAX && words.len() == c.n * c.stride;
+            // every lane's word inside its group: the walk reads `lo[word]` of the group's extremes
+            let whole =
+                lanes.len() <= LANES_MAX && c.stride <= LANES_MAX && c.word < c.stride && words.len() == c.n * c.stride;
             // one channel alone reads its own words as fast without the other lanes
             let two = on.clone().next().is_some();
             (whole && two && on.all(same)).then_some(words)

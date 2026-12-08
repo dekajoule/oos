@@ -428,12 +428,17 @@ The record path (`wave::to_record`, also the record read again in STOP) and the 
 (`sparse::draw`) take the same rule (`wave::edge_near`, `EdgeSeek::near`): with AC or LF-reject coupling only the near
 window, and `pre` without an edge there. Before, they searched up to half a screen, so a frame whose only crossing of
 the software level lay far from `pre` moved there (on the host from sample 704 to 903.4 of a frame of 1408), and STOP
-kept that origin for every view of the record. The raw screen window of a deep record (`deepmeas::deep_raw_frame`, the
-samples read for the measurements, millions of them) takes the near window alone as well and keeps `pre` without an edge
-there, whatever the coupling: its picture comes from the record's pair frames, and the wide search over the window
-without an edge near `pre` (a flat source in Auto) cost about 160 ms of the UI thread per read on a DHO804 in the fork.
-Such a window counts as triggered. Tested on the host only (`sparse::tests`, `wave::record::tests`, `ui::stop_tests`);
-not yet verified on a unit with this code.
+kept that origin for every view of the record. The near window is one for all of them: its columns are the screen's over
+the panel's width of 1024 columns (`wave::near_col`), whatever each smooths to (the workers to a column of the map they
+draw into, the record path to one of its 3600 points) and whatever the size of that map (zoom, split windows). Counted
+in the record's points it was narrower (608 samples instead of about 2000 on a frame at 10 us/div), so a crossing
+between the two was drawn and not recorded, and STOP moved the trace to the record's origin. The raw screen window of a
+deep record (`deepmeas::deep_raw_frame`, the samples read for the measurements, millions of them) takes the near window
+alone as well and keeps `pre` without an edge there, whatever the coupling: its picture comes from the record's pair
+frames, and the wide search over the window without an edge near `pre` (a flat source in Auto) cost about 160 ms of the
+UI thread per read on a DHO804 in the fork. Such a window counts as triggered, with DC coupling too. Tested on the host
+only (`sparse::tests`, `wave::record::tests`, `ui::stop_tests`, `drawpipe::tests::near`); not yet verified on a unit
+with this code.
 
 `OOS_FRAME_HEADER=1` makes oos-ui read the header and
 log it per frame with the edge offsets to `/tmp/oos-hdr.log`; `:SYSTem:STATe?` ends with the fast-path counts

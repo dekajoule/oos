@@ -116,7 +116,9 @@ fn word_extremes(w: &[u16], stride: usize, word: usize, a: usize, b: usize) -> (
 /// `oos_dsp::kernels::lane_extremes` with NEON: whole runs of 8 groups through the de-interleaving loads (ld1/ld2/ld4)
 /// for a stride of 1, 2 or 4 words, every word of the group in its own pair of accumulators, so the groups are read
 /// once for all words; the rest by the reference. Identical output. Not through `word_extremes` once per word: that
-/// was 0.90 of decoding first at two channels on the host, against 0.74 for this one pass.
+/// was 0.90 of decoding first at two channels on the host, against 0.74 for this one pass. Nor a safe loop left to the
+/// compiler's autovectoriser (`chunks_exact` over 8 groups, two layouts of the accumulators): 1.5 to 8 times slower
+/// on the host at strides 1 and 2 and on short columns, as fast only at stride 4 with 400 groups a column.
 #[cfg(target_arch = "aarch64")]
 fn lane_extremes(w: &[u16], stride: usize, a: usize, b: usize, lo: &mut [u16], hi: &mut [u16]) {
     use core::arch::aarch64::*;

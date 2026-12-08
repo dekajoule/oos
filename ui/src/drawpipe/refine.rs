@@ -28,8 +28,8 @@ pub struct Trigger {
 /// The trigger of the dense frame `f`, smoothed to `col` samples. `refine` (level, hysteresis, rising, either, half a
 /// screen in samples as the span, `col` as the smoothing) finds the edge on the source channel: the workers and the
 /// frame loop's fast path each keep their own choice of search. With AC or LF-reject trigger coupling the span is the
-/// near window (`oos_dsp::edges::near::near_span`), and half a screen only to confirm a frame of the other slope
-/// (`wrong`).
+/// near window of a screen column (`EdgeSeek::near` with `wave::near_col`, the one of the record path), and half a
+/// screen only to confirm a frame of the other slope (`wrong`).
 pub fn refine_edge(
     m: &Model,
     f: &Frame,
@@ -54,7 +54,8 @@ pub fn refine_edge(
         (None, None, false)
     } else {
         let seek = EdgeSeek::new(crate::wave::sw_trig_level(m, f), hyst, rising, either, half, col);
-        let narrow = seek.near();
+        // the near window of a screen column (`wave::near_col`), not of `col`: the record path takes the same one
+        let narrow = seek.near(crate::wave::near_col(tdiv * HDIV as f64 / f.dt));
         let (e, any) = refine(if filtered { narrow } else { seek });
         let class = match (e, any) {
             (None, _) => (3, 0.0),
