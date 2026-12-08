@@ -194,6 +194,9 @@ writes the ADCs' alignment word 0x1020 through `/oos/mho-poke` with one field at
 for the next field: each field moves one class of the sixteen phases modulo 4, so the score adds up each class's
 spread), gives for every word the phases' spread, the score and each phase's place, then takes `--skew`'s records
 with the words found, and records the ADCs' test patterns 5 and 9 with the words found and with the measured ones.
+`--autoalign` restarts the same way and finds the words from test pattern 9 alone (the lanes that the clean words gave
+on an MHO98, the same after every kind of restart), then takes `--skew`'s records with them: whether the start can
+find the words without a signal on an input.
 
 ## Working on the MHO900
 
