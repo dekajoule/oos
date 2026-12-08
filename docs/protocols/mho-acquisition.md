@@ -253,8 +253,14 @@ and once it ends switches the pattern off and on again and requires all 16 phase
 searches anew from them (three rounds at most). The log says whether the words were checked so. **Seen on the unit** (the same MHO934,
 mho-dev-90, two starts): the same words matched 16 of 16 phases before the pattern was switched off and on and 8 to 13
 after it, and the search ended with 15 of 16 or a failed check; the step stayed out of step (7 and 19 crossings). So
-the pattern's counters start anew at every switch, and inside the scope the pattern alone does not tell the words. It
-stays off.
+the pattern's counters start anew at every switch. `tools/mho-test.py --autoalign` switches the pattern on once per
+start and waits 1.5 s after each word, minutes after the start; on the same unit it found words that gave one clean
+edge in six more starts (two runs, 120 records with one crossing each), so the pattern does tell the words when it is
+read that way. Inside the scope the search began a few frames after its setting had written the ADCs' core registers
+that differ from the snapshot's (the first setting after the start writes 0x14, 0x15, 0x1c and more of each core).
+**Assumed:** the cores settle for some time after those writes. From mho-dev-91 on the search waits 2 s after its
+setting and 300 ms after each word, and switches the pattern on once, as the tool does. Not yet verified on hardware,
+so not the default.
 
 **ADC test pattern in the records.** From mho-dev-80 on a file `/oos/mho-adc-pattern` holding one hex digit puts it
 into both ADCs' mode register 0x0d bits 11:8 with every plan (5 and 9: the two test patterns), so the records hold the
