@@ -277,6 +277,31 @@ fn a_stop_view_read_while_the_screen_moved_on_is_not_kept() {
     }
 }
 
+// Break it catches: the view went to another and back with no pass of the thread between: the screen dropped the record
+// of the first view at the second, while the thread still had the first marked as read, so back at the first view it
+// was never read again and the screen kept the record from before.
+#[test]
+fn a_view_left_and_come_back_to_before_the_next_pass_is_shown() {
+    let _out = crate::drawpipe::keep_out();
+    let mut l = stopped();
+    let mut source = crate::wave::Source::Hw { shared: l.out.clone(), seen: 0 };
+    let (a, b) = ((1e-6, 0.0), (2e-6, 0.0));
+    lock(&l.out).stop_view = Some(a);
+    l.pass();
+    assert!(lock(&l.out).replay.is_some(), "A read");
+    assert!(source.hw_stop(Some(b)).is_none(), "A's record not shown at B");
+    let mut back = source.hw_stop(Some(a));
+    for _ in 0..2 {
+        l.pass();
+        back = back.or_else(|| source.hw_stop(Some(a)));
+    }
+    assert!(back.is_some(), "A shown again back at A");
+    // the screen stays at B: B is read and shown
+    assert!(source.hw_stop(Some(b)).is_none());
+    l.pass();
+    assert!(source.hw_stop(Some(b)).is_some(), "B read and shown");
+}
+
 /// A loop stopped on a record in the ring, its views not asked for yet.
 fn stopped() -> Loop<FaultPort> {
     let mut l = fixture();
