@@ -1686,7 +1686,6 @@ fn retaining(c: &'static Counters) -> (&'static Pipe, crate::board::pipe::StandI
 // it leaves: across a settings change, until the screen takes it, leaves it out or the state goes.
 #[test]
 fn retained_frames_stay_charged_across_a_settings_change_until_taken_or_left_out() {
-    use crate::board::Kept;
     let c = fresh();
     let (pipe, _w) = retaining(c);
     let l = pipe.pool.ledger();
@@ -1696,7 +1695,7 @@ fn retained_frames_stay_charged_across_a_settings_change_until_taken_or_left_out
     // a settings change (`Source::hw_hold`): the frames queued before it are stale, still held and still charged
     g.stamp = 2;
     g.queue.push_back(frame(5, 2));
-    g.replay = Kept::new(frame(6, 2));
+    assert!(g.keep_replay(frame(6, 2)));
     assert_eq!(l.charged(Owner::Retained), 6);
     // the screen takes the current frame, the stale ones before it left out: each charge back as its frame leaves
     let f = g.pop_current(2, c).expect("the current frame");
@@ -1705,7 +1704,7 @@ fn retained_frames_stay_charged_across_a_settings_change_until_taken_or_left_out
     assert_eq!(l.charged(Owner::Retained), 0);
     // taken by the screen's step (`drain_queue`), left out at RUN (`discard_queue`), dropped with the state
     g.queue.extend((7..=10).map(|k| frame(k, 2)));
-    g.replay = Kept::new(frame(11, 2));
+    assert!(g.keep_replay(frame(11, 2)));
     assert_eq!((g.queue.drain(..2).count(), l.charged(Owner::Retained)), (2, 3));
     g.queue.retain(|f| f.seq != 9);
     assert_eq!(l.charged(Owner::Retained), 2);
