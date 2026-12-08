@@ -9,7 +9,7 @@ use oos_dsp::kernels::Kernels;
 
 /// The table of this board.
 #[cfg(target_arch = "aarch64")]
-pub static KERNELS: Kernels = Kernels { min_max, word_extremes, ..oos_dsp::kernels::REFERENCE };
+pub static KERNELS: Kernels = Kernels { min_max, word_extremes, lane_extremes, ..oos_dsp::kernels::REFERENCE };
 #[cfg(not(target_arch = "aarch64"))]
 pub static KERNELS: Kernels = oos_dsp::kernels::REFERENCE;
 
@@ -113,6 +113,57 @@ fn word_extremes(w: &[u16], stride: usize, word: usize, a: usize, b: usize) -> (
     (lo, hi)
 }
 
+/// `oos_dsp::kernels::lane_extremes` with NEON: whole runs of 8 groups through the de-interleaving loads (ld1/ld2/ld4)
+/// for a stride of 1, 2 or 4 words, every word of the group in its own pair of accumulators, so the groups are read
+/// once for all words; the rest by the reference. Identical output. Not through `word_extremes` once per word: that
+/// was 0.90 of decoding first at two channels on the host, against 0.74 for this one pass.
+#[cfg(target_arch = "aarch64")]
+fn lane_extremes(w: &[u16], stride: usize, a: usize, b: usize, lo: &mut [u16], hi: &mut [u16]) {
+    use core::arch::aarch64::*;
+    if !matches!(stride, 1 | 2 | 4) || b < a + 8 {
+        return oos_dsp::kernels::lane_extremes(w, stride, a, b, lo, hi);
+    }
+    let (lo, hi) = (&mut lo[..stride], &mut hi[..stride]);
+    // whole groups of the range, as the reference slices them (panics the same way)
+    let g = &w[a * stride..b * stride];
+    let whole = (b - a) / 8 * 8;
+    // SAFETY: NEON is aarch64 baseline; every load reads 8 groups of `stride` words inside `g[..whole * stride]`
+    unsafe {
+        let p = g.as_ptr();
+        let (mut l, mut h) = ([vdupq_n_u16(u16::MAX); 4], [vdupq_n_u16(0); 4]);
+        let mut i = 0;
+        while i < whole {
+            match stride {
+                1 => {
+                    let x = vld1q_u16(p.add(i));
+                    (l[0], h[0]) = (vminq_u16(l[0], x), vmaxq_u16(h[0], x));
+                }
+                2 => {
+                    let x = vld2q_u16(p.add(2 * i));
+                    (l[0], h[0]) = (vminq_u16(l[0], x.0), vmaxq_u16(h[0], x.0));
+                    (l[1], h[1]) = (vminq_u16(l[1], x.1), vmaxq_u16(h[1], x.1));
+                }
+                _ => {
+                    let x = vld4q_u16(p.add(4 * i));
+                    (l[0], h[0]) = (vminq_u16(l[0], x.0), vmaxq_u16(h[0], x.0));
+                    (l[1], h[1]) = (vminq_u16(l[1], x.1), vmaxq_u16(h[1], x.1));
+                    (l[2], h[2]) = (vminq_u16(l[2], x.2), vmaxq_u16(h[2], x.2));
+                    (l[3], h[3]) = (vminq_u16(l[3], x.3), vmaxq_u16(h[3], x.3));
+                }
+            }
+            i += 8;
+        }
+        for k in 0..stride {
+            (lo[k], hi[k]) = (vminvq_u16(l[k]), vmaxvq_u16(h[k]));
+        }
+    }
+    for x in g[whole * stride..].chunks_exact(stride) {
+        for k in 0..stride {
+            (lo[k], hi[k]) = (lo[k].min(x[k]), hi[k].max(x[k]));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::KERNELS;
@@ -191,6 +242,35 @@ mod tests {
                         );
                         assert_eq!(x, y, "stride {stride} word {word} {a}..{b} of {}", w.len());
                     }
+                }
+            }
+        }
+    }
+
+    // Break it catches: the vector loop of `lane_extremes` reading another word of a group, losing a group at a vector
+    // step's edge or the rest after it, or leaving a lane at its start value
+    #[test]
+    fn lane_extremes_equals_its_reference_bit_for_bit() {
+        let n = 300;
+        for stride in [1, 2, 3, 4, 8] {
+            let mut records: Vec<Vec<u16>> = vec![
+                noise(n * stride, 7).map(|x| x as u16).collect(),
+                noise(n * stride, 99).map(|x| (x & 0xff) as u16 * 257).collect(),
+                vec![0; n * stride],
+                vec![u16::MAX; n * stride],
+                (0..n * stride).map(|i| if i % 2 == 0 { 0 } else { u16::MAX }).collect(),
+            ];
+            for at in [0, 7, 8, 15, 16, 250, n - 1] {
+                let mut w = vec![1000u16; n * stride];
+                w[at * stride..(at + 1) * stride].iter_mut().enumerate().for_each(|(k, x)| *x = 3 + k as u16);
+                records.push(w);
+            }
+            for w in &records {
+                for (a, b) in ranges(n) {
+                    let (mut x, mut y) = (([7u16; 8], [7u16; 8]), ([7u16; 8], [7u16; 8]));
+                    (KERNELS.lane_extremes)(w, stride, a, b, &mut x.0, &mut x.1);
+                    (REFERENCE.lane_extremes)(w, stride, a, b, &mut y.0, &mut y.1);
+                    assert_eq!(x, y, "stride {stride} {a}..{b}");
                 }
             }
         }

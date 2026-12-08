@@ -819,10 +819,29 @@ the record path within one column of each other on a dense frame, the far crossi
 The smoothing of the two searches stays as it is (the workers smooth to a column, the record path to one of its 3600
 points); one refinement for every consumer is the open question below.
 
-**4 PR 2 (next): one pass over the codes for all channels.** The workers draw every channel of a frame from one walk
-over its read-out groups (per column the extremes of every lane at once, `kernels::lane_extremes`, ADR 0083), instead
-of one walk per channel, and the stride gate (`CODES_MAX_STRIDE`: three or four channels decoded first) goes. Pictures
-unchanged; the gates of the Dots, the per-frame measurements and the zoom stay for steps 7 to 9.
+**4 PR 2: one walk over the codes for all channels.** The workers drew a frame from its read-out words one channel at a
+time (`deposit_codes`), each walk reading every group of the read-out; so frames of three or four channels (four words a
+group) were decoded to f32 first (`CODES_MAX_STRIDE`, 0.95x the decode path on the host). Now one walk over the columns
+reads each column's groups once and takes the extremes of every word of a group at once (the kernel `lane_extremes`: the
+portable reference in `oos_dsp::kernels`, NEON ld1/ld2/ld4 on the board, ADR 0083); each channel then projects its two
+extremes and its join with its own vertical mapping (`fastdraw::deposit_lanes`). The column geometry is the one of
+`spans`, shared because the channels of a frame have one horizontal mapping; where they do not share it, their words, or
+their count of samples, and where one channel is drawn alone, each channel takes its own walk as before. The stride gate
+is gone: three and four channels are drawn from the codes too. Behaviour: unchanged (pictures and trigger statistics
+equal to decoding first). Proof: host tests `fastdraw::whole::tests::one_walk_draws_every_channel_as_it_draws_alone`
+(strides 1 to 4, every and every other channel, negative scales, the fallbacks),
+`board::dho::kernels::tests::lane_extremes_equals_its_reference_bit_for_bit`,
+`drawpipe::tests::batch_picture_from_the_codes_equals_each_frame_drawn` (now with four channels through the workers) and
+`drawpipe::tests::drawing_from_the_codes_equals_drawing_the_decoded_frame`; `tools/compare-base.sh` equal. Host timing
+(`perf_guard_codes_per_frame`, per frame against decode and draw): four channels 0.68 of decode and draw (30,000 points,
+70 against 103 us), three channels 0.74; one and two channels as on the base (0.70 and 0.78; 0.75 and 0.77). The NEON
+kernel is one more `unsafe` block in `ui` (`tools/ratchet.txt` 63 to 64, for the maintainer to accept): going through
+`word_extremes` once per word instead was 0.90 at two channels, and sharing one vector loop with `word_extremes` cost
+one channel about 7 %. Not verified on hardware.
+
+Left for later steps: the Dots, per-frame measurements and zoom gates (steps 7 to 9), frames under 64 kB
+(`CODES_MIN_BYTES`, decoding first was as fast on the host), and one trigger refinement for every consumer (open
+question below).
 
 ## Open questions
 

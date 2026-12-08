@@ -14,6 +14,8 @@ pub struct Kernels {
     pub min_max: fn(&[f32]) -> (f32, f32),
     /// `word_extremes`
     pub word_extremes: WordExtremes,
+    /// `lane_extremes`
+    pub lane_extremes: LaneExtremes,
     /// `average`
     pub average: fn(&mut [f32], &[f32], f32),
 }
@@ -21,8 +23,11 @@ pub struct Kernels {
 /// The kernel `word_extremes`: (words, stride, word, a, b) to (smallest, largest).
 pub type WordExtremes = fn(&[u16], usize, usize, usize, usize) -> (u16, u16);
 
+/// The kernel `lane_extremes`: (words, stride, a, b, lo, hi).
+pub type LaneExtremes = fn(&[u16], usize, usize, usize, &mut [u16], &mut [u16]);
+
 /// Every kernel as its reference.
-pub const REFERENCE: Kernels = Kernels { min_max, word_extremes, average };
+pub const REFERENCE: Kernels = Kernels { min_max, word_extremes, lane_extremes, average };
 
 /// Minimum and maximum of `s`, NaN skipped (`f32::min`/`max`); (inf, -inf) when empty or all NaN.
 ///
@@ -49,6 +54,27 @@ pub fn word_extremes(w: &[u16], stride: usize, word: usize, a: usize, b: usize) 
         hi = hi.max(x);
     }
     (lo, hi)
+}
+
+/// `word_extremes` of every word of the groups `a..b` at once (one pass over the groups for all channels of an
+/// interleaved record): `lo[k]` and `hi[k]` the smallest and largest word `k` of the groups `a..b` of `stride` words in
+/// `w`, for each `k` below `stride`; (u16::MAX, 0) when the range is empty. Panics when `lo` or `hi` is shorter than
+/// `stride` or a group of the range is not whole inside `w`.
+///
+/// A faster version gives identical output.
+pub fn lane_extremes(w: &[u16], stride: usize, a: usize, b: usize, lo: &mut [u16], hi: &mut [u16]) {
+    let (lo, hi) = (&mut lo[..stride], &mut hi[..stride]);
+    lo.fill(u16::MAX);
+    hi.fill(u16::MIN);
+    if a >= b {
+        return;
+    }
+    for g in w[a * stride..b * stride].chunks_exact(stride) {
+        for ((l, h), &x) in lo.iter_mut().zip(hi.iter_mut()).zip(g) {
+            *l = (*l).min(x);
+            *h = (*h).max(x);
+        }
+    }
 }
 
 /// The next record `x` blended into the running average `p` of the records before it, in place in `x`, at the weight
@@ -90,6 +116,29 @@ mod tests {
         assert_eq!(word_extremes(&w, 4, 0, 5, 5), (u16::MAX, 0));
     }
 
+    // Break it catches: a lane read from another word of the group, a group left out at either end of the range, the
+    // empty range not named, or a lane beyond the stride written
+    #[test]
+    fn lane_extremes_reads_every_word_of_every_group_once() {
+        let w: Vec<u16> = (0..40).map(|i| [7, 100, 0, 65535][i % 4] + [0, 3, 0, 0][i % 4] * (i as u16 / 4)).collect();
+        let (mut lo, mut hi) = ([1u16; 5], [1u16; 5]);
+        lane_extremes(&w, 4, 0, 10, &mut lo, &mut hi);
+        assert_eq!((lo, hi), ([7, 100, 0, 65535, 1], [7, 127, 0, 65535, 1]));
+        lane_extremes(&w, 4, 9, 10, &mut lo, &mut hi);
+        assert_eq!((lo, hi), ([7, 127, 0, 65535, 1], [7, 127, 0, 65535, 1]));
+        lane_extremes(&w, 4, 5, 5, &mut lo, &mut hi);
+        assert_eq!((lo, hi), ([u16::MAX, u16::MAX, u16::MAX, u16::MAX, 1], [0, 0, 0, 0, 1]));
+        // each lane as `word_extremes` reads it, at every stride
+        for stride in [1, 2, 3, 4] {
+            for (a, b) in [(0, 10), (1, 9), (3, 4), (0, 40 / stride)] {
+                lane_extremes(&w, stride, a, b, &mut lo, &mut hi);
+                for k in 0..stride {
+                    assert_eq!((lo[k], hi[k]), word_extremes(&w, stride, k, a, b), "stride {stride} lane {k} {a}..{b}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn average_blends_where_the_average_is_finite() {
         let mut x = [1.0, 2.0, 3.0, 4.0, 5.0];
@@ -114,5 +163,8 @@ mod tests {
     fn the_reference_table_holds_the_references() {
         assert_eq!((REFERENCE.min_max)(&[2.0, -1.0]), (-1.0, 2.0));
         assert_eq!((REFERENCE.word_extremes)(&[4, 9, 2], 1, 0, 0, 3), (2, 9));
+        let (mut lo, mut hi) = ([0; 2], [0; 2]);
+        (REFERENCE.lane_extremes)(&[4, 9, 2, 1], 2, 0, 2, &mut lo, &mut hi);
+        assert_eq!((lo, hi), ([2, 1], [4, 9]));
     }
 }
