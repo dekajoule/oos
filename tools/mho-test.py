@@ -556,14 +556,19 @@ def main():
     p.add_argument("--adcreg", action="store_true",
                    help="which ADC register written again moves the lanes: one per trigger change, with pattern 9 "
                    "(mho-dev-83 or later); no cable needed")
+    p.add_argument("--calib", action="store_true",
+                   help="in one start: records of the ADCs' test pattern 9, then --skew's records of the square, then "
+                   "pattern 9 again (mho-dev-83 or later; generator 1 to CH1)")
     p.add_argument("--slip", action="store_true",
                    help="the lanes' lags in the ADCs' test pattern 9 under slip words in 0x101c, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
     if a.duty and (a.pokes or a.source != "gen"):
         p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
-    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg))) > 1:
-        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes and --adcreg go one at a time")
+    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib))) > 1:
+        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg and --calib go one at a time")
+    if a.calib:
+        a.skew = True
     nocable = a.pattern or a.slip or a.lanes or a.adcreg
     extra = [v for v in a.variants.split(",") if v]
     unknown = [v for v in extra if v not in VARIANTS]
@@ -579,7 +584,7 @@ def main():
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
     first = (["default", "adc-always"] if a.lanes else ["default"] if a.adcreg else ["default"] if a.pokes or a.duty or nocable
-             else ["default", "align-off"] + (["core-cal"] if a.skew else []))
+             else ["default"] if a.calib else ["default", "align-off"] + (["core-cal"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
     starts = a.starts or 2
     runs = [None] if a.no_restart else [k for _ in range(starts) for k in kinds]
@@ -649,9 +654,19 @@ def main():
             xinc = scope.q(":WAVeform:PREamble?").split(",")[4:5]
             lines.append(f"{n:<6}{name:<14}{words:<16}phases 0..{SKEW_PHASES - 1}: crossing of the step's middle "
                          f"against their median, in samples of {xinc[0] if xinc else '?'} s")
+            def lanes(step):
+                # pattern 9 in place of the samples, with the trigger free running; pattern() takes it off again
+                scope.w(":TRIGger:SWEep AUTO")
+                for r in pattern(scope, a.host, raw, samples, f"{n} {name}", records=4, steps=[(step, "", "9")]):
+                    lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
+                scope.w(":TRIGger:SWEep NORMal")
+            if a.calib:
+                lanes("pattern 9 before")
             for rising in (True, False):
                 for r in skew(scope, raw, rising, samples, f"{n} {name} {'rise' if rising else 'fall'}"):
                     lines.append(f"{n:<6}{name:<14}{words:<16}{'rise' if rising else 'fall':<6}{r}")
+            if a.calib:
+                lanes("pattern 9 after")
             scope.w(":CHANnel1:SCALe 1")
             scope.w(":CHANnel1:OFFSet 0")
             plan = []

@@ -273,6 +273,13 @@ both. The default's lanes were nearly the same at each start, also in the start 
 4, 4, 4, 2, 2, 2, 2, 3, 3, 3, 2 or 3, 2 or 3, 2 for phases 0 to 15, the two ADCs' phases of one core mostly equal.
 **Assumed:** the start draws the lanes the same way each time, so one correction could hold for every start.
 
+**Seen on the unit** (the same MHO954, mho-dev-83, `--skew`, generator 1 into CH1, four starts): the square's step
+reached the sixteen phases in two or three different groups of sixteen samples (each phase's own samples), the same in
+every record of a start and different between starts; the whole stream crossed the step's middle 9 to 13 times. So the
+phases' records are shifted by whole samples of their own, 16 or 32 samples at 4 GSa/s, as pattern 9 showed, and the
+start draws the shifts. With generator 1 off CH1 read 0 V within 30 mV; generator 1's square at 0 V offset sat 2.1 V
+below it (section 12.5).
+
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
 14 to 27 (both bits and mask 0xffff: every line). A write with bit 28 or 29 loads the tap into the masked lines of the
@@ -1358,7 +1365,9 @@ off left generator 1 unchanged (1.036 Vpp).
 
 - Output: 0x40004 bit 0. Amplitude: 0x2001c, 16 bits of the full scale, linear within a relay gear (1 Vpp 0x7b0a,
   2 Vpp 0xf60d in the gear with every relay off). Offset: 0x10100 bits 31:16, a PWM code (0 V 0x0481, +0.5 V 0x0550,
-  -0.5 V 0x03b3), bits 15:0 kept.
+  -0.5 V 0x03b3), bits 15:0 kept. **Seen on an MHO954** (issue #4): the stock system's recording holds 0x10100 =
+  0x3fff3fff (an MHO98's: 0x047e1000), and OOS's 0x0481 put the output 2.1 V low; its offset's zero and slope there
+  are not known yet.
 - Frequency: a phase step through the waveform memory, f / 250 MHz x (2^51 - 1), low 32 bits in 0x130028, the rest
   in 0x13002c (1 kHz: 0x2_18def416). Noise: 0x13006c = 1 and the step fixed at 0x20_00000000 (one sample per clock).
   0x13007c = 1 with square, 0 with every other shape; the square's duty cycle changed none of the words of 0x130000.
