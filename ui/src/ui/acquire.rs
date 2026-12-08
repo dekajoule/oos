@@ -306,7 +306,8 @@ struct StepTake {
     /// their merge brings them (`Frame::drawn`)
     tapped: usize,
     /// of `tapped`, the records the screen drew as the stand-in for their batch (`Ui::step_commit`): the step's merge
-    /// brought no batch while the workers still drew theirs, under minimum persistence. Counted by the batch, not here
+    /// brought no batch while the workers still drew theirs, under minimum persistence, on a picture of one map
+    /// (`StepTake::stands_in`). Counted by the batch, not here
     stood_in: usize,
     /// nanoseconds from feeding the oldest batch the step merged to the merge (`Merged::oldest`)
     latency: Option<u64>,
@@ -326,7 +327,23 @@ impl StepTake {
     fn took(&self) -> bool {
         self.got + self.tapped > 0
     }
+
+    /// Whether a record the workers draw stands in for its batch (`Ui::step_commit`): the step's merge brought no batch
+    /// while the workers still draw theirs (`late`), nothing renewed the picture yet this step, the picture is replaced
+    /// by the next record (`minimum` persistence), the screen draws records from their frames (`frames`: the fast path,
+    /// not the Average), and the picture has at most `STAND_IN_MAPS` maps (`maps`: the channels shown, twice with the
+    /// zoom).
+    fn stands_in(&self, minimum: bool, frames: bool, maps: usize) -> bool {
+        self.late && self.renew == Renew::Clear && minimum && frames && maps <= STAND_IN_MAPS
+    }
 }
+
+/// The maps a stand-in may redraw (`StepTake::stands_in`): one, a channel alone without the zoom. A stand-in clears and
+/// redraws every map of the picture on the frame loop at the start of the step, and the merge a step later replaces
+/// them all again; per channel shown. With four channels at 1 us/div that cost a quarter of the records a second on
+/// the unit (DHO924S, 2026-12-08: 3,413 Dots / 2,891 Auto against 4,525 / 3,598 without the stand-in), with one channel
+/// it brought the late steps of the gate views and of 1 ch 1 us below 1 % (from up to 17 %).
+const STAND_IN_MAPS: usize = 1;
 
 impl Ui {
     /// RSS containment also holds an empty source: it must not request its initial record while stopped.
@@ -960,13 +977,11 @@ impl Ui {
         // whole, so a step whose batch is a little late kept the last picture (unit 2026-12-08: up to 15 % late steps
         // once every view drew the newest inside its batch). The merge that brings the batch replaces the stand-in
         // (`Pipe::merge` swaps its maps in): the record is drawn into the picture of that step once, and counted by
-        // the batch only (`StepTake::stood_in`).
-        let stand_in = tapped
-            && take.late
-            && take.renew == Renew::Clear
-            && PERSIST[self.m.persist].1 == 0.0
-            && self.fast_ok()
-            && self.m.acq != AcqMode::Average;
+        // the batch only (`StepTake::stood_in`). Not with several maps (`STAND_IN_MAPS`): there it cost more records
+        // than the late steps it saved were worth, and the step keeps the last picture until the merge.
+        let maps = self.m.ch.iter().filter(|c| c.on).count() * if self.m.zoom { 2 } else { 1 };
+        let minimum = PERSIST[self.m.persist].1 == 0.0;
+        let stand_in = tapped && take.stands_in(minimum, self.fast_ok() && self.m.acq != AcqMode::Average, maps);
         // the picture of this step is every frame of it (the fast path's and this record), cleared or aged once
         // before the first of them. Not for a record the workers draw: the merge that brings it renews the picture
         // (`Pipe::merge`), and until then the picture held stays, as on a step without a record
@@ -1823,6 +1838,39 @@ mod rate_tests {
         assert_eq!(take(3, 1, 1, 1, false).picture(), (true, false));
         // a record that stood in for its batch, still drawn by the workers: new, and their batch still late
         assert_eq!(StepTake { tapped: 1, stood_in: 1, ..take(0, 0, 0, 0, true) }.picture(), (true, true));
+    }
+
+    // Break it catches (unit 2026-12-08): the stand-in drawn with several maps (four channels at 1 us/div lost a quarter
+    // of their records a second to it), or left out with one channel (late steps of up to 17 % in the gate views), or
+    // drawn on a step that merged or drew already, without workers still drawing, under a longer persistence or
+    // without frames to draw.
+    #[test]
+    fn a_record_stands_in_for_its_batch_only_on_a_picture_of_one_map() {
+        let take = |late, renew| StepTake {
+            got: 0,
+            reread: 0,
+            folded: 0,
+            folded_reread: 0,
+            ta: 0.0,
+            td: 0.0,
+            renew,
+            deep_raw: false,
+            raw_rec: None,
+            late,
+            latency: None,
+            tapped: 0,
+            stood_in: 0,
+        };
+        let late = take(true, Renew::Clear);
+        assert!(late.stands_in(true, true, 1), "one channel: the stand-in");
+        for maps in [2, 3, 4, 8] {
+            assert!(!late.stands_in(true, true, maps), "{} maps: the picture held", maps);
+        }
+        assert!(!take(false, Renew::Clear).stands_in(true, true, 1), "the workers hold no batch");
+        assert!(!take(true, Renew::Keep).stands_in(true, true, 1), "the step merged or drew already");
+        assert!(!take(true, Renew::Decay(0.5)).stands_in(true, true, 1), "a timed persistence");
+        assert!(!late.stands_in(false, true, 1), "not the minimum persistence");
+        assert!(!late.stands_in(true, false, 1), "no frame to draw (the Average, off the fast path)");
     }
 
     #[test]
