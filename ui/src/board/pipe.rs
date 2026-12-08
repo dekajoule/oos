@@ -314,8 +314,9 @@ impl Reservation {
             r.seal(delivered);
         }
     }
-    /// The time left (ns) until its batch's source is due (`Reserved::source_left_ns`): the board plans its fill
-    /// against it (ADR 0088 decision 1). None without a reservation or a target.
+    /// The time left (ns) until its batch's read is due (`Reserved::source_left_ns`: the workers' deadline of its
+    /// source less the way besides the drawing, `ledger::way_ns`): the board plans its fill against it (ADR 0088
+    /// decision 1). None without a reservation or a target.
     pub fn source_left_ns(&self) -> Option<u64> {
         self.0.as_ref().and_then(|r| r.source_left_ns())
     }
@@ -354,7 +355,7 @@ pub trait Workers: Sync {
         None
     }
     /// The admission of a batch before it is armed (ADR 0088 decision 2; draw-pipeline plan, step 3b, `Ask`): the
-    /// frames they draw in seven eighths of a screen step less what they still have to claim, up to `cap` (the batch's
+    /// frames they draw in seven eighths of a screen step (a whole one for a batch aimed at a step of its own) less what they still have to claim, up to `cap` (the batch's
     /// planned frames)
     /// and not below the board's legal `floor` for it, with the reservation that funds the batch's buffer among the
     /// board's `pool` of read-out buffers and names the screen step the batch is meant for. A batch armed `ahead` comes

@@ -368,8 +368,25 @@ impl Charge {
 /// limit the records a second they draw as many as before, in a seventh more batches a second.
 pub const STEP_SHARE: (u64, u64) = (7, 8);
 
-/// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in seven eighths of a screen step
-/// (`STEP_SHARE`) of `period_ns` at `cost_ns` a record, less the `unclaimed` records already fed to them, within the
+/// The share of a screen step a locked batch's drawing may fill (`ceiling`): one aimed at a step of its own
+/// (`Ledger::step_for`, the source's deadline worked back by its drawing; #998). Its fill and read do not come between
+/// its drawing and the next batch's: the board reads the next one at its slot while the workers draw this one, so the
+/// way besides the drawing that `STEP_SHARE` leaves room for is not in the workers' step. With seven eighths, one
+/// batch a step drew seven eighths of what the workers can: Dots On at the reference view 26 records a step (844 a
+/// second on the DHO924S, 2026-12-08), where the read allows 28.
+pub const LOCKED_SHARE: (u64, u64) = (1, 1);
+
+/// The way besides the drawing in a step of `period_ns` (ns): what `STEP_SHARE` leaves of it, which a locked batch's
+/// grant no longer holds (`LOCKED_SHARE`). The board's read of a batch is due that much before its source's deadline
+/// (`Reserved::source_left_ns`): the deadline is the step's start less the drawing (`Record::deadlines`), and the
+/// intake it does not plan, with the drawing's scatter, comes between. Without it a batch drawn in a whole step reached
+/// its step late every other time (`board::dho::hw::cadence_tests`).
+pub fn way_ns(period_ns: u64) -> u64 {
+    period_ns - period_ns * STEP_SHARE.0 / STEP_SHARE.1
+}
+
+/// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in the share `step_share` of a
+/// screen step (`STEP_SHARE`, seven eighths; `LOCKED_SHARE` for a batch aimed at a step of its own) of `period_ns` at `cost_ns` a record, less the `unclaimed` records already fed to them, within the
 /// board's `cap`. None,
 /// the worker route declined, when `cap` is zero or the ceiling is below the board's legal minimum `floor` (at most
 /// `cap`). An idle pipe (nothing unclaimed) admits that minimum even when one step's capacity is less: indivisible work
@@ -378,6 +395,7 @@ pub const STEP_SHARE: (u64, u64) = (7, 8);
 /// legal minimum, whatever the backlog: the first grant of a view is conservative (ADR 0088 decision 4), and its
 /// drawing measures the view.
 pub fn ceiling(
+    step_share: (u64, u64),
     cap: u32,
     floor: u32,
     workers: usize,
@@ -386,7 +404,7 @@ pub fn ceiling(
     unclaimed: u64,
 ) -> Option<u32> {
     let Some(c) = cost_ns else { return (cap > 0).then_some(floor.min(cap)) };
-    let share = period_ns.saturating_mul(STEP_SHARE.0) / STEP_SHARE.1;
+    let share = period_ns.saturating_mul(step_share.0) / step_share.1.max(1);
     let capacity = workers.max(1) as u64 * share / c.max(1);
     let ceiling = capacity.min(cap as u64).saturating_sub(unclaimed) as u32;
     let floor = floor.min(cap);
@@ -587,7 +605,8 @@ impl crate::board::pipe::Reserved for Reservation {
         Reservation::seal(self, delivered)
     }
     fn source_left_ns(&self) -> Option<u64> {
-        self.record.as_ref().and_then(|r| r.left_ns(Stage::Source))
+        let way = way_ns(crate::pacing::period_ns());
+        self.record.as_ref().and_then(|r| r.left_ns(Stage::Source)).map(|left| left.saturating_sub(way))
     }
     fn retained(&mut self) -> Option<Box<dyn crate::board::pipe::Held>> {
         self.take_retained().map(|c| Box::new(c) as Box<dyn crate::board::pipe::Held>)

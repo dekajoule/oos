@@ -25,8 +25,8 @@ const WORKERS: u64 = 3;
 const STEPS: u64 = 340;
 const WARM: u64 = 20;
 
-/// A view of the model: a record in the ring every `trigger_us` from the arm on, `grant` records admitted, drawn at
-/// `cost_us` each (one worker), read in `read_us` and `frame_us` more a record, taken in `intake_us`, and armed
+/// A view of the model: a record in the ring every `trigger_us` from the arm on, at most `grant` records (the board's
+/// plan) and what the workers admit of them drawing at `cost_us` each (one worker), read in `read_us` and `frame_us` more a record, taken in `intake_us`, and armed
 /// `arm_us` before the call after the intake of the batch before.
 struct View {
     trigger_us: u64,
@@ -50,9 +50,14 @@ const AUTO: View =
     View { trigger_us: 220, grant: 250, cost_us: 100, read_us: 1_000, frame_us: 280, intake_us: 2_000, arm_us: 600 };
 
 /// Dots On at the reference view as the unit showed it: raw records (141 kB) read at some 170 MB/s (0.83 ms a record),
-/// 26 granted, armed ahead.
+/// at most 28 a batch (the 4 MB read), drawn at a cost the workers admit 26 of in seven eighths of a step, armed ahead.
 const ON: View =
-    View { trigger_us: 220, grant: 26, cost_us: 2_400, read_us: 300, frame_us: 830, intake_us: 500, arm_us: 100 };
+    View { trigger_us: 220, grant: 28, cost_us: 3_050, read_us: 300, frame_us: 830, intake_us: 500, arm_us: 100 };
+
+/// A view the workers bound (1 ch 1 us/div Dots as the unit showed it under the lock with seven eighths: some 140
+/// records a step, 4,548 a second): short raw records (25 kB) coming fast, read at 0.15 ms each, at most 500 a batch.
+const DRAWN: View =
+    View { trigger_us: 20, grant: 500, cost_us: 577, read_us: 300, frame_us: 150, intake_us: 1_000, arm_us: 100 };
 
 /// What a run gave: records of each new picture, reads, steps, batches published after their target, merges of two
 /// batches or more, steps that kept their picture.
@@ -113,6 +118,14 @@ fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, grant: u
 /// it: the fill planned when the acquisition is called, up to 25 ms after the first record, ended early where the
 /// source's deadline is sooner, never held; the target from the source plan with the 25 ms fill, several batches a step.
 fn run(v: &View, phase_us: u64, locked: bool) -> Model {
+    run_with(v, phase_us, locked, if locked { ledger::LOCKED_SHARE } else { ledger::STEP_SHARE })
+}
+
+/// `run` with the workers' grant (`ledger::ceiling`, nothing unclaimed: armed ahead) at the step share `share`.
+fn run_with(v: &View, phase_us: u64, locked: bool, share: (u64, u64)) -> Model {
+    let cap = v.grant as u32;
+    let grant = ledger::ceiling(share, cap, 5, WORKERS as usize, PERIOD_US * 1000, Some(v.cost_us * 1000), 0);
+    let grant = grant.expect("a grant") as u64;
     let p = oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(5e-6), 0, 0);
     let record_us = plan::record_ns(&p) / 1000;
     let (ledger, mut read_cost, mut s) = (Ledger::new(), plan::ReadCost::default(), Scatter(phase_us + 1));
@@ -127,17 +140,19 @@ fn run(v: &View, phase_us: u64, locked: bool) -> Model {
     let mut armed_at = PERIOD_US;
     while armed_at < start(STEPS + 2) {
         // the admission, at the arm: the workers' lead over the grant and a scattered backlog, their target
-        let lead_us = (v.grant + s.us(5, 4)) * v.cost_us / WORKERS;
+        let lead_us = (grant + s.us(5, 4)) * v.cost_us / WORKERS;
         let (target, lead_us) = if locked {
             let pre = (record_us + read_cost.planned_us(1, 1) + lead_us) * 1000;
             let t = ledger::target(snap(armed_at), armed_at * 1000, pre).expect("a step clock");
             let (t, lead) = ledger.step_for(t, lead_us * 1000);
             (t, lead / 1000)
         } else {
-            let pre = (record_us + (v.grant - 1) * record_us).min(record_us + 25_000) + lead_us;
+            let pre = (record_us + (grant - 1) * record_us).min(record_us + 25_000) + lead_us;
             (ledger::target(snap(armed_at), armed_at * 1000, pre * 1000).expect("a step clock"), lead_us)
         };
-        let due = start(target).saturating_sub(lead_us);
+        // the board's slot: the way besides the drawing before the workers' deadline (`Reserved::source_left_ns`)
+        let way_us = if locked { ledger::way_ns(PERIOD_US * 1000) / 1000 } else { 0 };
+        let due = start(target).saturating_sub(lead_us + way_us);
         let call = armed_at + v.arm_us;
         // the first record after the arm
         let first = (call.saturating_sub(phase_us)).div_ceil(v.trigger_us) * v.trigger_us + phase_us + record_us;
@@ -147,7 +162,7 @@ fn run(v: &View, phase_us: u64, locked: bool) -> Model {
             let wait = (25_000u64).min(due.saturating_sub(call).saturating_sub(record_us));
             oos_hal::dho::seq::Fill { wait_us: wait, hold: false, frame_ns: 0, least_us: 0 }
         };
-        let (end, records) = fill_end(fill, first, v.trigger_us, v.grant);
+        let (end, records) = fill_end(fill, first, v.trigger_us, grant);
         let read = s.us(v.read_us + v.frame_us * records, 100);
         read_cost.took(1, read, records as u32);
         let intake = s.us(v.intake_us, 200);
@@ -225,16 +240,24 @@ fn a_read_longer_than_a_step_keeps_one_batch_a_step() {
     }
 }
 
-// What the lock costs where the batch is bounded by its grant (Dots On at the reference view: 26 records, read in
-// some 22 ms, the ring full long before the slot): one batch a step, 26 x 32.5 = 845 records a second, as the unit
-// showed (844), where the beat read some 1.4 batches a step (the unit: 1,194 a second, pictures of 26 to 104). The
-// slot is held with a full ring: only a larger grant gives more records a step.
+// Break it catches (#998, the locked grant): a batch aimed at a step of its own granted seven eighths of the workers'
+// step (`STEP_SHARE`, room for a way besides the drawing that a locked batch does not take in the workers' step). One
+// batch a step then reads seven eighths of what the workers draw: Dots On at the reference view 26 records a step, 845
+// a second as on the unit (844), where its read allows 28; a view the workers bound 139 records a step. With the whole
+// step (`LOCKED_SHARE`): 28 a step, 910 a second, and 159 a step (+14 %); each step one batch of even records, none
+// late: the board reads the way besides the drawing before the workers' deadline (`ledger::way_ns`; without it, in this model half the
+// steps of the view the workers bound were late, the intake left out of the lead).
 #[test]
-fn a_batch_bounded_by_its_grant_reads_it_once_a_step() {
-    for phase_us in (0..ON.trigger_us).step_by(40) {
-        let m = run(&ON, phase_us, true);
-        let what = format!("phase {} us: {:?}", phase_us, (m.mean(), m.spread(), m.reads, m.late, m.kept));
-        assert!(m.pictures.len() as u64 == STEPS - WARM && m.spread() == 0.0, "26 a step, {}", what);
-        assert!((records_s(&m) - 845.0).abs() < 2.0, "records a second {}, {}", records_s(&m), what);
+fn a_locked_batch_carries_a_whole_step_of_the_workers_drawing() {
+    for (v, at_7_8, whole) in [(&ON, 26.0, 28.0), (&DRAWN, 139.0, 159.0)] {
+        for phase_us in (0..v.trigger_us).step_by(10) {
+            let m = run(v, phase_us, true);
+            let what = format!("phase {} us: {:?}", phase_us, (m.mean(), m.spread(), m.reads, m.late, m.kept));
+            assert!(m.pictures.len() as u64 == STEPS - WARM && m.spread() <= 0.01, "one even batch a step, {}", what);
+            assert!(m.late == 0 && m.doubled == 0, "late or doubled, {}", what);
+            assert!((m.mean() - whole).abs() < 1.0, "the whole step's {} records, {}", whole, what);
+            let before = run_with(v, phase_us, true, ledger::STEP_SHARE);
+            assert!((before.mean() - at_7_8).abs() < 1.0, "seven eighths: {}, {}", before.mean(), what);
+        }
     }
 }

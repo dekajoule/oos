@@ -444,8 +444,12 @@ deadline already past: 4 ms of records), and in a model of the unit's view (`cad
 records a picture with a relative SD of 1.6 %, against 1.6 reads a step and 10 % with the fill before; Dots Auto with a
 read of 1 ms and 0.28 ms a record: one read a step, 54 records a picture with an SD under 1 %); not yet verified on
 hardware with the read a record. Where the grant bounds the batch (the ring full long before the slot) the lock reads
-one grant a step: Dots On at the reference view 26 records, 844 a second on the DHO924S against 1,194 with the fill
-before (2026-12-08).
+one grant a step: with seven eighths of the workers' step granted, Dots On at the reference view 26 records, 844 a
+second on the DHO924S against 1,194 with the fill before (2026-12-08). A batch aimed at a step of its own is therefore
+granted the workers' whole step (`ledger::LOCKED_SHARE`; its fill and read run while the batch before is drawn), and its
+read ends an eighth of a step before the workers' deadline (`ledger::way_ns`: the intake, which that deadline does not
+plan, and the drawing's scatter). In the cadence model: Dots On 28 a step (the 4 MB read), a view the workers bound
+14 % more records, none late; not yet verified on hardware.
 
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the

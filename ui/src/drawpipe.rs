@@ -1015,7 +1015,8 @@ impl Pipe {
     }
 
     /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
-    /// ceiling (`ledger::ceiling`) for the workers, seven eighths of a screen step (`ledger::STEP_SHARE`), what a frame
+    /// ceiling (`ledger::ceiling`) for the workers, seven eighths of a screen step (`ledger::STEP_SHARE`; a whole
+    /// one, `ledger::LOCKED_SHARE`, for a batch it aims at a step of its own), what a frame
     /// cost them under the current mapping
     /// (`Cost::per_frame`: under a new one of the same kind the last cost scaled by the bytes of a record, else none and
     /// the legal minimum) and the frames they have not claimed yet, funded by a `Samples` charge among the board's
@@ -1053,8 +1054,14 @@ impl Pipe {
             // declined before any charge is tried: counted for the owner that is full, as a refused charge would be
             ledger.refuse(Owner::Contribution);
         }
-        let granted =
-            ledger::ceiling(cap, ask.floor, workers, period, cost, backlog).filter(|&n| n >= ask.floor.min(ask.cap));
+        // a batch the admission aims at a step of its own (a step clock, the board's source plan and a measured cost,
+        // below) is read at its slot while the workers draw the one before: a whole step's drawing
+        let share = match (at, ask.source, cost) {
+            (Some(_), Some(_), Some(_)) => ledger::LOCKED_SHARE,
+            _ => ledger::STEP_SHARE,
+        };
+        let granted = ledger::ceiling(share, cap, ask.floor, workers, period, cost, backlog)
+            .filter(|&n| n >= ask.floor.min(ask.cap));
         let before = unclaimed + ledger.reserved();
         let runs = |n: u32| if average { n.div_ceil(AVG_CLAIM as u32) } else { 0 };
         let r = granted.map(|n| ledger.pending(n).needs(runs(n)));

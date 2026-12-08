@@ -718,8 +718,9 @@ fn a_short_batch_the_workers_take_is_funded_and_keeps_its_count() {
 // than the rule. Ten granted, arming ahead off, the first batch after the settings left out by the board's own rule.
 #[test]
 fn the_fill_ends_at_the_batch_s_slot_on_the_unit_s_clock() {
-    // (records read, sim time from the pass's start to the read-out, planned read before it); the call that takes the
-    // deadline comes some 0.5 ms of simulated register access after the pass's start
+    // (records read, sim time from the pass's start to the read-out, planned read and the way besides the drawing
+    // before the source's deadline, `ledger::way_ns`); the call that takes the deadline comes some 0.5 ms of simulated
+    // register access after the pass's start
     let read = |grant: u32, trigger_ms: i128, due_ms: Option<u64>| {
         let mut r = Run::with_period(grant, trigger_ms * 1_000_000_000_000);
         plan::force_prearm(Some(false));
@@ -729,7 +730,8 @@ fn the_fill_ends_at_the_batch_s_slot_on_the_unit_s_clock() {
         // (the stub's 0 is no target: already due is 1 ns)
         r.workers.source_left.store(due_ms.map_or(0, |d| (d * 1_000_000).max(1)), Relaxed);
         let stamp = r.l.armed.as_ref().map_or(0, |a| a.1);
-        let planned = r.l.armed.read.planned_us(stamp, 1);
+        let way = crate::drawpipe::ledger::way_ns(crate::pacing::period_ns()) / 1000;
+        let planned = r.l.armed.read.planned_us(stamp, 1) + way;
         r.u.borrow_mut().trace.clear();
         let t0 = r.u.borrow().now_us();
         r.l.pass();
@@ -746,9 +748,10 @@ fn the_fill_ends_at_the_batch_s_slot_on_the_unit_s_clock() {
     // due 40 ms after the call: the read-out starts the planned read before it, beyond the rule's 25 ms. The first
     // record comes 4.3 ms after the call: a fill counted from it to the deadline read 4.3 ms late
     let (n, at, planned) = read(10, 5, Some(40));
-    assert_eq!(planned, plan::ReadCost::COLD_US as i128, "nothing measured yet");
+    let way = crate::drawpipe::ledger::way_ns(crate::pacing::period_ns()) as i128 / 1000;
+    assert_eq!(planned, plan::ReadCost::COLD_US as i128 + way, "nothing measured yet");
     assert!((40_000 - planned..40_000 - planned + 1_000).contains(&at), "read out at {} us", at);
-    assert!((7..=8).contains(&n), "the records of 38 ms at one every 5 ms: {}", n);
+    assert!((6..=7).contains(&n), "the records of 33.8 ms at one every 5 ms: {}", n);
     // a full ring holds to the slot: five granted, a trigger every millisecond, due 20 ms after the call
     let (n, at, planned) = read(5, 1, Some(20));
     assert!((20_000 - planned..20_000 - planned + 1_000).contains(&at), "held to the slot, read out at {} us", at);

@@ -7,16 +7,16 @@
 //! and the deliveries are explicit steps; no worker thread and no wall clock. The step clock is a test's own, its time
 //! injected (`Steps::set_now`).
 
-use super::ledger::{ceiling, target, Ledger, Owner};
+use super::ledger::{ceiling, target, Ledger, Owner, STEP_SHARE};
 use super::record::{Record, Stage};
 use super::*;
 use crate::board::pipe::{Ask, Workers};
 use crate::pacing::{Snapshot, Steps};
 
-/// What a record costs when the workers (one) draw `n` in the share of the step `ledger::ceiling` grants
-/// (`STEP_SHARE` of `pacing::period_ns`).
+/// What a record costs when the workers (one) draw `n` in the share of the step the admission grants a batch it aims
+/// at a step of its own (`LOCKED_SHARE` of `pacing::period_ns`; the asks of `ask` come with the board's source plan).
 fn share_cost(n: u64) -> u64 {
-    crate::pacing::period_ns() * ledger::STEP_SHARE.0 / ledger::STEP_SHARE.1 / n
+    crate::pacing::period_ns() * ledger::LOCKED_SHARE.0 / ledger::LOCKED_SHARE.1 / n
 }
 
 /// A read-out buffer of `frames` empty frames of one byte.
@@ -61,13 +61,16 @@ fn feed(pipe: &Pipe, c: &Counters, frames: usize, reserved: Option<ledger::Reser
 #[test]
 fn the_ceiling_is_a_steps_work_less_the_backlog() {
     let (timer, flip) = (33_333_000, 30_800_000);
-    let at = |period, cost, backlog| ceiling(1000, 5, 4, period, cost, backlog);
+    let at = |period, cost, backlog| ceiling(STEP_SHARE, 1000, 5, 4, period, cost, backlog);
     assert_eq!([at(timer, Some(625_000), 0), at(flip, Some(625_000), 0)], [Some(186), Some(172)]);
     assert_eq!([at(timer, Some(625_000), 100), at(timer, Some(1_250_000), 6)], [Some(86), Some(87)]);
-    assert_eq!(ceiling(100, 5, 4, timer, Some(625_000), 0), Some(100), "never beyond the plan");
+    assert_eq!(ceiling(STEP_SHARE, 100, 5, 4, timer, Some(625_000), 0), Some(100), "never beyond the plan");
     assert_eq!(at(timer, None, 0), Some(5), "nothing comparable measured: the legal minimum");
     assert_eq!(at(timer, None, 300), Some(5), "nothing comparable measured: the legal minimum, whatever the backlog");
-    assert_eq!((ceiling(3, 5, 4, timer, None, 0), ceiling(0, 5, 4, timer, None, 0)), (Some(3), None));
+    assert_eq!(
+        (ceiling(STEP_SHARE, 3, 5, 4, timer, None, 0), ceiling(STEP_SHARE, 0, 5, 4, timer, None, 0)),
+        (Some(3), None)
+    );
     // what a record costs follows the view's batches by a quarter each, a new mapping starts over
     let mut cost = Cost::default();
     cost.note((1, None, 0), 8, 8 * 625_000);
@@ -83,15 +86,15 @@ fn the_ceiling_is_a_steps_work_less_the_backlog() {
 #[test]
 fn a_zero_cap_an_exhausted_service_and_a_floor_above_the_ceiling_decline() {
     let p = 33_333_000;
-    assert_eq!(ceiling(0, 5, 4, p, None, 0), None, "zero cap");
-    assert_eq!(ceiling(1000, 5, 4, p, Some(625_000), 186), None, "the backlog takes the whole share");
-    assert_eq!(ceiling(1000, 5, 4, p, Some(625_000), 500), None, "more than a step behind");
-    assert_eq!(ceiling(1000, 5, 4, p, Some(625_000), 182), None, "four records left, the floor is five");
-    assert_eq!(ceiling(1000, 5, 4, p, Some(625_000), 181), Some(5));
+    assert_eq!(ceiling(STEP_SHARE, 0, 5, 4, p, None, 0), None, "zero cap");
+    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(625_000), 186), None, "the backlog takes the whole share");
+    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(625_000), 500), None, "more than a step behind");
+    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(625_000), 182), None, "four records left, the floor is five");
+    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(625_000), 181), Some(5));
     // idle: the legal minimum, indivisible, finishes in a later step
-    assert_eq!(ceiling(1000, 5, 4, p, Some(40_000_000), 0), Some(5));
+    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(40_000_000), 0), Some(5));
     // a plan shorter than the floor arms as planned
-    assert_eq!(ceiling(3, 5, 4, p, Some(625_000), 0), Some(3));
+    assert_eq!(ceiling(STEP_SHARE, 3, 5, 4, p, Some(625_000), 0), Some(3));
 }
 
 // Break it catches: an admission funded while the readers hold every buffer the board's pool allows (the batch would
@@ -324,6 +327,23 @@ fn a_fresh_arm_in_the_place_of_one_armed_ahead_counts_no_backlog() {
     assert!(Workers::admit(&pipe, in_place).is_none(), "no third place with the readers");
     drop((r, held));
     assert_eq!(Workers::admit(&pipe, ask(1000, 3, false)).map(|(n, _)| n), Some(100), "nothing unclaimed left");
+}
+
+// Break it catches (#998, the locked grant): a batch the admission aims at a step of its own granted only the share
+// left for a batch whose fill and read come between its drawing and the next one's (`STEP_SHARE`): one batch a step
+// then reads seven eighths of what the workers draw (Dots On at the reference view: 26 records a step where the read
+// allows 28). Or the whole step granted to a batch without an aim (no source plan: the board's rule, batches free).
+#[test]
+fn a_batch_aimed_at_a_step_of_its_own_is_granted_the_whole_step() {
+    let (pipe, _) = pipe();
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, None, 0), 1, share_cost(100));
+    let admit = |a: crate::board::pipe::Ask| Workers::admit(&pipe, a).map(|(n, _)| n);
+    assert!(pipe.steps.read().is_some(), "a published step clock");
+    assert_eq!(admit(ask(1000, 3, true)), Some(100), "aimed: the whole step");
+    let free = crate::board::pipe::Ask { source: None, ..ask(1000, 3, true) };
+    let share = 100 * ledger::STEP_SHARE.0 / ledger::STEP_SHARE.1;
+    assert_eq!(admit(free), Some(share as u32), "no source plan, no aim: seven eighths");
 }
 
 /// One millisecond (ns).
@@ -946,11 +966,12 @@ fn a_write_of_the_step_clock_in_the_way_keeps_the_grant_without_a_target() {
     let (pipe, _, steps) = timed_pipe();
     let admit = || Pipe::admit(&pipe, ask(5000, 3, false)).map(|(n, r)| (n, r.steps()));
     let free = admit();
-    assert_eq!(free, Some((2916, (10, Some(12)))), "a step's share at 10 us a record: past the next start, S+2");
+    assert_eq!(free, Some((3333, (10, Some(12)))), "a whole step at 10 us a record: past the next start, S+2");
     steps.stall(true);
-    assert_eq!(admit(), Some((2916, (0, None))), "the same grant, from the period published last; no target");
+    let share = "seven eighths of the period published last, no target: the step share of a batch not aimed";
+    assert_eq!(admit(), Some((2916, (0, None))), "{}", share);
     steps.stall(false);
-    assert_eq!(admit(), Some((2916, (10, Some(13)))), "the same grant; the step after the last aimed at (#998)");
+    assert_eq!(admit(), Some((3333, (10, Some(13)))), "aimed again; the step after the last aimed at (#998)");
 }
 
 // Break it catches (review of #921; #998): the board's source time with a fill planned in (the fill ends at the
@@ -977,11 +998,11 @@ fn the_source_time_is_the_first_record_and_the_read() {
     let later = crate::board::pipe::Source { read_ns: 1_000_000, ..source };
     let ask2 = crate::board::pipe::Ask { source: Some(later), ..ask };
     assert_eq!(Pipe::admit(&pipe, ask2).map(|(_, r)| r.steps()), Some((10, Some(12))));
-    // the period of the snapshot, not another read: seven eighths of a step of 4 us at 10 ns a record grant 350
+    // the period of the snapshot, not another read: a step of 4 us at 10 ns a record grants 400 to a batch aimed at it
     drop(held);
     cost(10);
     steps.publish(Snapshot { step: 10, next_ns: 101 * MS, period_ns: 4000 });
-    assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(350));
+    assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(400));
 }
 
 // Break it catches (#998, the locked cadence): two batches admitted in one step aimed at the same step (the 3c merge
@@ -1250,7 +1271,8 @@ fn the_merge_waits_for_a_due_batch_only_and_within_the_steps_room() {
 // besides its drawing takes 1.7 ms (5.5 % of the 30.8 ms step) then comes further apart than the steps, and a step
 // merges nothing each time the batches fall a step behind (4 of 64 here). On the test's step clock: one drawer at the
 // measured 100 us a record, each batch admitted as the one before is whole, whole 1.7 ms after its last record is
-// drawn; every step merges at its start.
+// drawn; every step merges at its start. Batches without the board's source plan, not aimed: a locked batch is read at
+// its slot while the one before is drawn, and has its whole step (`LOCKED_SHARE`, `hw/cadence_tests.rs`).
 #[test]
 fn batches_that_take_longer_than_their_drawing_still_bring_one_to_every_step() {
     const P: u64 = 30_800_000;
@@ -1268,7 +1290,8 @@ fn batches_that_take_longer_than_their_drawing_still_bring_one_to_every_step() {
     // admitted and fed at `t` (workers = 0 counts as one drawer); whole the batch's drawing and 1.7 ms later
     let admit = |t: u64| {
         clock(t);
-        let (n, r) = Pipe::admit(&pipe, ask(1000, 3, false)).expect("admitted");
+        let free = crate::board::pipe::Ask { source: None, ..ask(1000, 3, false) };
+        let (n, r) = Pipe::admit(&pipe, free).expect("admitted");
         let mut board = crate::board::pipe::Reservation::new(Box::new(r));
         board.read();
         let r = board.into_any().and_then(|r| r.downcast::<ledger::Reservation>().ok()).map(|r| *r);

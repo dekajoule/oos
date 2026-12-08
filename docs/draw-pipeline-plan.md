@@ -908,7 +908,11 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   `plan::planned_fill`): the time left less the measured read of the records in the ring, taken off as they come
   (`seq::Fill::end_us`), at least 4 ms, held when the ring is full sooner. Without a target, and for records of 25 ms
   or more, the rule as before. Where the grant bounds the batch the lock reads one grant a step (Dots On at the
-  reference view: 844 records a second against 1,194 before).
+  reference view with seven eighths of the workers' step: 844 records a second against 1,194 before).
+- **The whole step for a locked batch.** A batch aimed at a step of its own is granted the workers' whole step
+  (`ledger::LOCKED_SHARE`, against `STEP_SHARE`'s seven eighths for a batch not aimed): its fill and read run while
+  the one before is drawn. The eighth moves to the board's slot, which ends the read that much before the workers'
+  deadline (`ledger::way_ns`: the intake and the drawing's scatter).
 - **The acquisition thread draws only while it waits for the funding,** and hands that on before the read; it no
   longer draws while the ring fills, so its read keeps its slot and the batch before is published without waiting for
   the next read (the reference's thread never draws).
