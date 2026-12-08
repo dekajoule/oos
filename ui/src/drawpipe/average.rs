@@ -119,6 +119,34 @@ impl Run {
     }
 }
 
+/// Frame `f`'s screen record (`wave::hw_record` under model `m`) folded into `run`; `f` comes back as it was.
+pub(super) fn average_frame(run: &mut Run, f: &mut crate::board::Frame, m: &crate::model::Model) {
+    let n = 3600;
+    let window = m.time_per_div() as f64 * crate::model::HDIV as f64;
+    let (t_first, dt) = (m.delay as f64 - window / 2.0, window / n as f64);
+    {
+        // Average point-samples a frame of samples at any density (`wave::resample`, `wave::avg_points`)
+        let dense = !crate::wave::avg_points(f, m) && dt / f.dt >= 2.0;
+        let linear = !f.roll && !f.scan && !f.envelope && !dense && f.dt <= 2.0 * dt;
+        if linear && m.acq != crate::model::AcqMode::HiRes {
+            let found = crate::wave::trigger_point(f, m, n, window, t_first);
+            let ti = found.unwrap_or(f.pre as f64);
+            let len = std::array::from_fn(|c| if f.ch[c].len() < 2 { 0 } else { n });
+            crate::wave::places(t_first, dt, f.dt, n, |u| {
+                let x = |c: usize, k: usize| oos_dsp::interp::linear(&f.ch[c], ti + u[k]).unwrap_or(f32::NAN);
+                run.push_with(len, x, found.is_some());
+            });
+            return;
+        }
+        // the record holds the frame (its raw window): the frame's vectors come back once it is gone
+        let fr = std::sync::Arc::new(std::mem::take(f));
+        let rec = crate::wave::to_record(&fr, m, n, window, t_first);
+        run.push(&rec.ch, rec.triggered);
+        drop(rec);
+        *f = std::sync::Arc::try_unwrap(fr).unwrap_or_default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,7 +238,7 @@ mod tests {
                 let rec = crate::wave::to_record(&std::sync::Arc::new(f.clone()), &m, 3600, window, -window / 2.0);
                 assert!(!rec.pairs, "{per} samples a point: min/max pairs");
                 recs.push(&rec.ch, rec.triggered);
-                super::super::average_frame(&mut fused, &mut f, &m);
+                super::average_frame(&mut fused, &mut f, &m);
             }
             assert_eq!((fused.frames, fused.triggered), (recs.frames, recs.triggered));
             let (mut a, mut b): ([Vec<f32>; NCH], [Vec<f32>; NCH]) = Default::default();
