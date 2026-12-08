@@ -567,6 +567,8 @@ struct Acc {
     /// its charge to `Owner::Contribution` while it is a set drawn into (`take_set`) and not merged, folded or left
     /// out yet; None for maps kept for reuse
     charge: Option<Charge>,
+    /// every map zero (folded out by `move_map`, or new): `reset` skips the clearing scan
+    clean: bool,
 }
 
 impl Acc {
@@ -591,6 +593,7 @@ impl Acc {
             records,
             batches,
             charge,
+            clean: true,
         }
     }
     /// Its frames have left it (merged, folded into another set, left out): its charge goes back.
@@ -605,7 +608,7 @@ impl Acc {
     /// Empty again, keeping the maps' memory.
     fn reset(&mut self, gen: u64) {
         for c in 0..NCH {
-            if std::mem::take(&mut self.used[c]) {
+            if std::mem::take(&mut self.used[c]) && !self.clean {
                 clear_map(&mut self.ph.map[c]);
                 clear_map(&mut self.phz.map[c]);
             }
@@ -616,6 +619,7 @@ impl Acc {
         self.oldest = None;
         self.records.clear();
         self.batches = 0;
+        self.clean = true;
     }
     /// The record `r` of a batch drawn into it, once: the records are kept in the order of their addresses, so a set
     /// that holds many batches (the set for the screen) finds one in a binary search.
@@ -631,10 +635,12 @@ impl Acc {
     /// maps).
     fn add(&mut self, o: &mut Acc) {
         for c in (0..NCH).filter(|&c| o.used[c]) {
-            add_map(&mut self.ph.map[c], &o.ph.map[c]);
-            add_map(&mut self.phz.map[c], &o.phz.map[c]);
+            move_map(&mut self.ph.map[c], &mut o.ph.map[c]);
+            move_map(&mut self.phz.map[c], &mut o.phz.map[c]);
             self.used[c] = true;
         }
+        o.clean = true;
+        self.clean = false;
         self.add_stats(o);
         self.frames += o.frames;
         self.triggered += o.triggered;
@@ -1349,6 +1355,7 @@ impl Pipe {
                     std::mem::swap(&mut z.map, &mut a.phz.map);
                 }
                 a.used = [true; NCH];
+                a.clean = false;
             } else {
                 ph.renew(*renew);
                 if let Some(z) = phz.as_deref_mut() {
@@ -1476,6 +1483,7 @@ fn stage(mail: &Mutex<Mail>, id: u64, mut a: Acc, counters: &Counters) -> Option
 fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, f: &mut Frame, counters: &Counters) {
     let bytes = lease.get().bytes();
     a.oldest = oldest(a.oldest, Some(b.fed));
+    a.clean = false;
     a.note(b.record.as_ref());
     for i in r {
         let chunk = &bytes[i * b.fb..(i + 1) * b.fb];
@@ -1659,7 +1667,7 @@ fn work(rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mutex<Mail>, c
             continue;
         }
         // the maps only when there is something to draw: the others took every frame already
-        let (mut a, t, mut drawn) = (None, std::time::Instant::now(), 0);
+        let (mut a, mut ns, mut drawn) = (None, 0u64, 0);
         while let Some((r, lease)) = b.claim(CLAIM) {
             let r = b.admitted(r, v.gen);
             if r.is_empty() {
@@ -1674,18 +1682,16 @@ fn work(rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mutex<Mail>, c
                 continue;
             };
             drawn += r.len();
+            let t = std::time::Instant::now();
             draw_range(&b, &lease, r, &v, a, &mut f, b.counters);
+            ns += t.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         }
         // staged before the batch goes: once its last holder lets it go, its frames go to the screen whole
         if let Some(s) = a.and_then(|a| stage(mail, b.id, a, b.counters)) {
             spare = Some(s);
         }
         if drawn > 0 {
-            lock(cost).note(
-                (v.gen, Some(Kind::of(&v)), b.fb as u64),
-                drawn,
-                t.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            );
+            lock(cost).note((v.gen, Some(Kind::of(&v)), b.fb as u64), drawn, ns);
         }
     }
 }
@@ -1700,6 +1706,21 @@ fn add_map(dst: &mut [u16], src: &[u16]) -> u64 {
         if any_count(s) {
             for (x, y) in d.iter_mut().zip(s) {
                 *x = x.saturating_add(*y);
+            }
+            px += d.len() as u64;
+        }
+    }
+    px
+}
+
+/// `dst` += `src` as `add_map`, and the blocks of `src` with counts zeroed while they are in the cache: `src` is
+/// clean afterwards.
+fn move_map(dst: &mut [u16], src: &mut [u16]) -> u64 {
+    let mut px = 0;
+    for (d, s) in dst.chunks_mut(BLOCK).zip(src.chunks_mut(BLOCK)) {
+        if any_count(s) {
+            for (x, y) in d.iter_mut().zip(s.iter_mut()) {
+                *x = x.saturating_add(std::mem::take(y));
             }
             px += d.len() as u64;
         }
