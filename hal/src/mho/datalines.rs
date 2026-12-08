@@ -169,18 +169,130 @@ pub fn choose(grid: &Grid, pass: bool) -> [Option<u32>; LINES] {
     })
 }
 
-/// What a calibration found: each ADC's scan, the passing value, each ADC's taps.
+/// The line of ADC 0 whose window all lines follow with `Rule::Reference`.
+pub const REF_LINE: usize = 2;
+
+/// How the taps are chosen: `Own` the common window of each ADC by `choose`, with the passing value of most windows;
+/// `Reference` every line of both ADCs at the window of one reference line (`reference`, `follow`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rule {
+    Own,
+    Reference,
+}
+
+/// The reference line's window: the first run of equal check bits, either value, of at least `MIN_RUN` taps with a
+/// change on both sides, counted from tap 1. `centre` is its middle (the upper of two), `value` its bit, `first` its
+/// second tap, `last` its last tap, `width` its length. All zero (value clear) when the line has no such run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RefWindow {
+    pub centre: usize,
+    pub value: bool,
+    pub first: usize,
+    pub last: usize,
+    pub width: usize,
+}
+
+/// The window of `line` in `grid` as `Rule::Reference` takes it; `None` when the line has none.
+pub fn reference(grid: &Grid, line: usize) -> Option<RefWindow> {
+    let bits = line_bits(grid, line);
+    let (mut set, mut clear, mut state, mut found) = (0usize, 0usize, 0u8, None);
+    for t in 1..TAPS {
+        let (cur, prev) = (bits[t], bits[t - 1]);
+        if cur && !prev {
+            if found.is_none() && clear >= MIN_RUN && state == 2 {
+                found = Some((clear, t));
+            }
+            state = 1;
+        }
+        if !cur && prev {
+            if found.is_none() && set >= MIN_RUN && state == 1 {
+                found = Some((set, t));
+            }
+            state = 2;
+        }
+        if cur {
+            set += 1;
+            clear = 0;
+        } else {
+            clear += 1;
+            set = 0;
+        }
+    }
+    let (width, end) = found?;
+    let centre = end - width.div_ceil(2);
+    Some(RefWindow { centre, value: bits[centre], first: end - width + 1, last: end - 1, width })
+}
+
+/// Each line's tap in `grid` at the reference window `r`, per group of 14 lines (all of a group or none): a line whose
+/// bit at the window's middle is the window's takes the middle of its run there; else one whose bit at the window's
+/// `first` tap is takes its run from there on, ending half the reference's width before the run's end; else one whose
+/// bit at the `last` tap is takes the run that starts right after the middle (the middle itself when none does). A
+/// line with none of the three fails its whole group.
+pub fn follow(grid: &Grid, r: &RefWindow) -> [Option<u32>; LINES] {
+    let mut out = [None; LINES];
+    for g in 0..LINES / GROUP {
+        let mut taps = [0u32; GROUP];
+        let ok = (0..GROUP).all(|i| {
+            let bits = line_bits(grid, g * GROUP + i);
+            let hit = |t: usize| bits[t] == r.value;
+            let (centre, first) = (hit(r.centre), hit(r.first));
+            if !centre && !first && !hit(r.last) {
+                return false;
+            }
+            let v = if !centre && first {
+                let end = (r.first..TAPS).take_while(|&t| hit(t)).last().unwrap_or(r.first);
+                end as i64 - (r.width / 2) as i64
+            } else {
+                let left = (0..=r.centre).rev().take_while(|&t| hit(t)).count();
+                let right = (r.centre + 1..TAPS).take_while(|&t| hit(t)).count();
+                let end = if right > 0 { r.centre + right } else { r.centre };
+                end as i64 - ((left + right) / 2) as i64
+            };
+            taps[i] = v.max(0) as u32;
+            true
+        });
+        if ok {
+            for (i, t) in taps.iter().enumerate() {
+                out[g * GROUP + i] = Some(*t);
+            }
+        }
+    }
+    out
+}
+
+/// For a group of 14 lines (`group` 0 or 1) that `follow` failed: each line's tap in its run of the reference's value
+/// nearest to the reference's middle (the lower of two as near), the middle of what the scan shows of that run; the
+/// reference's middle when the line has no such run.
+pub fn nearest(grid: &Grid, r: &RefWindow, group: usize) -> [u32; GROUP] {
+    std::array::from_fn(|i| {
+        let near = runs(&line_bits(grid, group * GROUP + i))
+            .into_iter()
+            .filter(|&(_, _, b)| b == r.value)
+            .min_by_key(|&(s, n, _)| (s.saturating_sub(r.centre) + r.centre.saturating_sub(s + n - 1), s));
+        near.map_or(r.centre, |(s, n, _)| s + n / 2) as u32
+    })
+}
+
+/// What a calibration found: each ADC's scan, the passing value, each ADC's taps, and with `Rule::Reference` the
+/// reference window (`None` there when the reference line had none) and the groups `(adc, group)` that `follow`
+/// failed and `nearest` chose.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub grids: [Grid; 2],
     pub pass: Option<bool>,
     pub taps: [[Option<u32>; LINES]; 2],
+    pub reference: Option<Option<RefWindow>>,
+    pub nearest: Vec<(usize, usize)>,
 }
 
 impl Outcome {
     /// The scan and the taps as text for the log: per ADC and line the 32 check bits (tap 0 first) and the tap loaded.
     pub fn lines(&self) -> Vec<String> {
         let mut out = vec![format!("ADC data lines: passing bit {:?}", self.pass)];
+        if let Some(r) = self.reference {
+            out.push(format!("ADC data lines: reference window of ADC 0 line {}: {:?}", REF_LINE, r));
+            out.push(format!("ADC data lines: groups (ADC, group) at the nearest run: {:?}", self.nearest));
+        }
         for (a, g) in self.grids.iter().enumerate() {
             for l in 0..LINES {
                 let bits: String = line_bits(g, l).iter().map(|&b| if b { '1' } else { '.' }).collect();
@@ -194,11 +306,13 @@ impl Outcome {
 
 /// Scans both ADCs and loads the chosen taps. `base_1014` is the recording's 0x1014, written back at the end;
 /// `adc_mode` the recording's ADC mode register of each ADC (its bits 11:8 must be the normal data, else nothing is
-/// done); `sleep_us` waits. The acquisition must be stopped.
+/// done); `rule` how the taps are chosen; `sleep_us` waits. The acquisition must be stopped. With `Rule::Reference` a
+/// reference line without a window gives the all-zero window, and a group of lines that fails keeps the common tap.
 pub fn calibrate(
     bus: &mut dyn Bus,
     base_1014: u32,
     adc_mode: [u16; 2],
+    rule: Rule,
     sleep_us: &mut dyn FnMut(u64),
 ) -> Result<Outcome, String> {
     if adc_mode.iter().any(|&v| v & MODE_FIELD != MODE_NORMAL) {
@@ -224,11 +338,30 @@ pub fn calibrate(
             *row = (bus.rd(CHECK[0]) & 0x3fff) | (bus.rd(CHECK[1]) & 0x3fff) << GROUP;
         }
     }
-    let pass = passing(&grids);
-    let taps = [choose(&grids[0], pass.unwrap_or(false)), choose(&grids[1], pass.unwrap_or(false))];
+    let own = passing(&grids);
+    let found = reference(&grids[0], REF_LINE);
+    let mut fell = Vec::new();
+    let (pass, taps, reference) = match rule {
+        Rule::Own => (own, [choose(&grids[0], own.unwrap_or(false)), choose(&grids[1], own.unwrap_or(false))], None),
+        Rule::Reference => {
+            let r = found.unwrap_or_default();
+            let mut taps = [follow(&grids[0], &r), follow(&grids[1], &r)];
+            for (n, lines) in taps.iter_mut().enumerate() {
+                for g in 0..LINES / GROUP {
+                    if lines[g * GROUP].is_none() {
+                        fell.push((n, g));
+                        for (i, t) in nearest(&grids[n], &r, g).into_iter().enumerate() {
+                            lines[g * GROUP + i] = Some(t);
+                        }
+                    }
+                }
+            }
+            (Some(r.value), taps, Some(found))
+        }
+    };
     for (n, lines) in taps.iter().enumerate().filter(|_| pass.is_some()) {
         bus.wr(SELECT, select(base_1014, n));
-        if let Some((mid, _)) = window(&grids[n], pass.unwrap_or(false)) {
+        if let Some((mid, _)) = window(&grids[n], own.unwrap_or(false)) {
             bus.apply(&load_all(mid as u32));
         }
         for (l, tap) in lines.iter().enumerate() {
@@ -242,7 +375,7 @@ pub fn calibrate(
     }
     bus.wr(SELECT, base_1014);
     let taps = if pass.is_some() { taps } else { [[None; LINES]; 2] };
-    Ok(Outcome { grids, pass, taps })
+    Ok(Outcome { grids, pass, taps, reference, nearest: fell })
 }
 
 /// The ADC's preamble code (protocols/mho-acquisition.md, "ADC core alignment"): one code in bits 7:0, the other in
@@ -865,6 +998,71 @@ mod tests {
         assert!(b.iter().all(|t| matches!(t, Some(16..=19))), "{b:?}");
     }
 
+    // Break it catches: the reference taken as the widest run or only a clear one, a run at the scan's ends taken, the
+    // middle of an even run rounded down, the second tap of the run off by one.
+    #[test]
+    fn the_reference_is_the_first_closed_run_of_either_value() {
+        let mut g: Grid = [0; TAPS];
+        // line 2: set from 0 to 3 (open at the start), clear 4 to 15 (12, closed: the reference), set 16 to 31
+        for (t, row) in g.iter_mut().enumerate() {
+            *row = if !(4..16).contains(&t) { 1 << REF_LINE } else { 0 };
+        }
+        let r = reference(&g, REF_LINE).unwrap();
+        assert_eq!(r, RefWindow { centre: 10, value: false, first: 5, last: 15, width: 12 });
+        // set from 2 to 12 (11) comes first and wins although the clear run after it is wider
+        for (t, row) in g.iter_mut().enumerate() {
+            *row = if (2..13).contains(&t) { 1 << REF_LINE } else { 0 };
+        }
+        assert_eq!(
+            reference(&g, REF_LINE).unwrap(),
+            RefWindow { centre: 7, value: true, first: 3, last: 12, width: 11 }
+        );
+        // only runs touching an end: none
+        for (t, row) in g.iter_mut().enumerate() {
+            *row = if t < 20 { 1 << REF_LINE } else { 0 };
+        }
+        assert_eq!(reference(&g, REF_LINE), None);
+    }
+
+    // Break it catches: a group whose window lies a bit period away from the reference's moved there (the break of the
+    // own rule on the MHO954: groups 12 to 25 taps apart), one failing line not failing its group, the run from the
+    // reference's first tap centred on its own width.
+    #[test]
+    fn every_line_follows_the_reference_window() {
+        let g = [grid(&MHO934[..LINES]), grid(&MHO934[LINES..])];
+        let r = reference(&g[0], REF_LINE).unwrap();
+        let a = follow(&g[0], &r);
+        let b = follow(&g[1], &r);
+        let lo = r.first.saturating_sub(r.width) as u32;
+        let hi = (r.last + r.width) as u32;
+        for t in a.iter().chain(b.iter()).flatten() {
+            assert!((lo..=hi).contains(t), "{r:?} {a:?} {b:?}");
+        }
+        // a line with the reference's value at none of the three taps fails its group only
+        let mut bad = g[0];
+        for row in bad.iter_mut() {
+            *row ^= 1 << 20;
+        }
+        let c = follow(&bad, &r);
+        assert!(c[..GROUP].iter().all(|t| t.is_some()) && c[GROUP..].iter().all(|t| t.is_none()), "{c:?}");
+        // a run over the first tap but not the middle (taps 0 to 9): its end, 9, less half the reference's width (6),
+        // not the middle of its own 10 taps
+        let mut f: Grid = [0; TAPS];
+        let w = RefWindow { centre: 10, value: false, first: 5, last: 15, width: 12 };
+        for (t, row) in f.iter_mut().enumerate() {
+            *row = if t <= 9 { 0 } else { (1 << LINES) - 1 };
+        }
+        assert_eq!(follow(&f, &w)[0], Some(3));
+        // a group half a period off (runs of the value at taps 0 to 3 and 16 to 28, none at 5, 10 or 15) fails, and
+        // takes the nearer run: 16 to 28 is 6 taps from the middle, 0 to 3 is 7
+        let mut h: Grid = [0; TAPS];
+        for (t, row) in h.iter_mut().enumerate() {
+            *row = if t <= 3 || (16..=28).contains(&t) { 0 } else { (1 << LINES) - 1 };
+        }
+        assert!(follow(&h, &w).iter().all(|t| t.is_none()));
+        assert_eq!(nearest(&h, &w, 1), [22; GROUP]);
+    }
+
     // Break it catches: the group bit or the one-hot mask of a line wrong, the load not ended, the ADC select field or
     // the gray bit left as recorded.
     #[test]
@@ -927,7 +1125,7 @@ mod tests {
     #[test]
     fn a_calibration_loads_each_adcs_middle_and_sets_everything_back() {
         let mut u = Unit { sel: 0x1400_1301, tap: 0, loaded: [[None; LINES]; 2], writes: vec![] };
-        let o = calibrate(&mut u, 0x1400_2301, [0x520f, 0x520f], &mut |_| {}).unwrap();
+        let o = calibrate(&mut u, 0x1400_2301, [0x520f, 0x520f], Rule::Own, &mut |_| {}).unwrap();
         assert_eq!(o.pass, Some(false));
         assert!(u.loaded[0].iter().all(|&t| t == Some(15)), "{:?}", u.loaded[0]);
         assert!(u.loaded[1].iter().all(|&t| t == Some(18)), "{:?}", u.loaded[1]);
@@ -936,7 +1134,7 @@ mod tests {
         assert_eq!(&last_adc[last_adc.len() - 4..], [0x520f, 0x520f, 0x520f, 0x520f]);
         assert_eq!(o.lines().len(), 1 + 2 * LINES);
         let mut v = Unit { sel: 0x1400_1301, tap: 0, loaded: [[None; LINES]; 2], writes: vec![] };
-        assert!(calibrate(&mut v, 0x1400_2301, [0x550f, 0x520f], &mut |_| {}).is_err());
+        assert!(calibrate(&mut v, 0x1400_2301, [0x550f, 0x520f], Rule::Own, &mut |_| {}).is_err());
         assert!(v.writes.is_empty());
     }
 }

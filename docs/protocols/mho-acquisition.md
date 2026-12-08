@@ -350,6 +350,25 @@ starts, which half of ADC 0's lines shows the opposite bits changes, and so does
 (clear at some starts, set at others); the window is found either way. From mho-dev-58 on OOS calibrates at every
 start; a file `/oos/mho-adc-lines-off` leaves it out.
 
+**Seen on the unit** (an MHO954 and an MHO98, mho-dev-75 to 84, issues #4 and #491): each group of 14 lines shows
+runs of about 13 clear and 12 set bits, so a run repeats every 25 taps; from start to start each group's runs sit at
+one of two places half of that apart, and the groups of one ADC independently. So the window that holds an ADC's
+median middle is not in every group the same distance from the data: in single starts the groups' taps lay 12 to 25
+taps apart (3 against 22 on the same ADC). **Assumed:** a group 12 or 25 taps off takes its samples one or two
+samples of its own earlier or later, and that is the per-start shift of the sample phases (`--skew` and `--skewreg`
+above).
+
+From mho-dev-85 on a file `/oos/mho-adc-lines-ref` chooses the taps another way (`Rule::Reference`, not yet verified on
+hardware). The reference is line 2 of ADC 0: its first run of either value, at least 9 taps long, with a change on both
+sides, counted from tap 1. Its value is the passing one for all 56 lines; its middle (the upper of two), its second tap
+and its last tap are the three taps every line is tried at. A line with the passing value at the middle takes the
+middle of its run there. A line with it only at the second tap takes the end of its run from there on, less half the
+reference's width. A line with it only at the last tap takes the middle of the run that starts right after the
+reference's middle. A line with it at none of the three fails its group of 14; every line of that group then takes
+the middle of its run of the passing value nearest to the reference's middle (the lower of two as near), and the log
+names the group. Without a reference run the window is tap 0, clear. Every line thus stays near the same taps, whichever of its
+two places a group's runs take. `tools/mho-test.py --eyes` compares the two rules over three starts each.
+
 ## 5. Read-out and sample format
 
 A read-out is requested and read as on the DHO800/DHO900 (record-play.md): set the window, request, then one `read()`

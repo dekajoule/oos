@@ -4,7 +4,7 @@
 """Tests an MHO900 test build in one run from a computer (docs/mho.md, "Testing a build").
 
   mho-test.py HOST [--source gen|comp] [--starts N] [--variants NAME,...] [--pokes | --duty | --skew | --pattern | --slip | --lanes
-              | --adcreg]
+              | --adcreg | --calib | --skewreg | --eyes]
               [--no-restart]
 
 With a square wave on CH1 (generator 1 through a BNC cable, or the probe compensation signal), it starts the
@@ -24,7 +24,9 @@ pattern 9's sits from phase 0's. With --slip it keeps pattern 9 on and writes th
 and gives the phases' shifts after each. With --lanes it applies six settings with pattern 9 on, in the default
 and `adc-always` (others with --variants: `skip-*`, `no-adc-sync`), and tells for each whether the lanes are in
 step and the same as at the first. With --adcreg it keeps one setting and writes one group of `ADC_GROUPS` (ADC
-registers and 0x1000's pulses) at each trigger change, and tells whether the lanes moved. For each
+registers and 0x1000's pulses) at each trigger change, and tells whether the lanes moved. With --eyes it takes
+--skew's records in the default and in `lines-ref` (the data lines' taps at one reference line's window, mho-dev-85 or
+later), three starts each unless --starts says otherwise. For each
 step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
@@ -70,6 +72,7 @@ VARIANTS = {
     # ADC registers written with every setting where they read back otherwise, as up to mho-dev-82 (mho-dev-83 or
     # later; mho-dev-82 wrote them only when their value changed with /oos/mho-adc-on-change, the default from dev-83)
     "adc-always": {"mho-adc-always": ""},
+    "lines-ref": {"mho-adc-lines-ref": ""},
     "adc-on-change": {"mho-adc-on-change": ""},
 }
 VARIANT_FILES = sorted({f for v in VARIANTS.values() for f in v} | {"mho-poke", "mho-adc-pattern", "mho-adc-poke"})
@@ -626,7 +629,7 @@ def main():
     p.add_argument("--source", choices=["gen", "comp"], default="gen",
                    help="gen: generator 1 into CH1 through a BNC cable (default); comp: the probe compensation signal")
     p.add_argument("--probe", type=float, help="CH1's probe factor (default 1 with gen, 10 with comp)")
-    p.add_argument("--starts", type=int, help="starts of each variant (default 2, with --lanes 1)")
+    p.add_argument("--starts", type=int, help="starts of each variant (default 2, with --eyes 3)")
     p.add_argument("--variants", default="",
                    help="more variants after default and align-off, comma-separated: " +
                    ", ".join(v for v in VARIANTS if v not in ("default", "align-off")))
@@ -650,16 +653,20 @@ def main():
     p.add_argument("--skewreg", action="store_true",
                    help="which ADC writes and pulses move the samples' own shifts: one group per trigger change, the "
                    "square's step in 4 GSa/s records (mho-dev-84 or later; generator 1 to CH1)")
+    p.add_argument("--eyes", action="store_true",
+                   help="--skew's records in the default and with the data lines' taps at one reference line's window "
+                   "(lines-ref), three starts each (mho-dev-85 or later; generator 1 to CH1)")
     p.add_argument("--slip", action="store_true",
                    help="the lanes' lags in the ADCs' test pattern 9 under slip words in 0x101c, no cable needed")
     p.add_argument("--no-restart", action="store_true", help="test the running acquisition once, without restarts")
     a = p.parse_args()
     if a.duty and (a.pokes or a.source != "gen"):
         p.error("--duty needs generator 1 (--source gen) and goes without --pokes")
-    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib, a.skewreg))) > 1:
-        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg, --calib and --skewreg go one at a time")
+    if sum(map(bool, (a.pokes, a.duty, a.skew, a.pattern, a.slip, a.lanes, a.adcreg, a.calib, a.skewreg, a.eyes))) > 1:
+        p.error("--pokes, --duty, --skew, --pattern, --slip, --lanes, --adcreg, --calib, --skewreg and --eyes go one at "
+                "a time")
     calib, skewreg_only = a.calib, a.skewreg
-    if a.calib or a.skewreg:
+    if a.calib or a.skewreg or a.eyes:
         a.skew = True
     nocable = a.pattern or a.slip or a.lanes or a.adcreg
     extra = [v for v in a.variants.split(",") if v]
@@ -675,10 +682,10 @@ def main():
     if rc != 0:
         print(f"mho-test: no ssh to root@{a.host}: {build.strip()}", file=sys.stderr)
         return 2
-    first = (["default", "adc-always"] if a.lanes else ["default"] if a.adcreg else ["default"] if a.pokes or a.duty or nocable
+    first = (["default", "lines-ref"] if a.eyes else ["default", "adc-always"] if a.lanes else ["default"] if a.adcreg else ["default"] if a.pokes or a.duty or nocable
              else ["default"] if a.calib or a.skewreg else ["default", "align-off"] + (["core-cal"] if a.skew else []))
     kinds = first + [v for v in extra if v not in first]
-    starts = a.starts or 2
+    starts = a.starts or (3 if a.eyes else 2)
     runs = [None] if a.no_restart else [k for _ in range(starts) for k in kinds]
     if nocable:
         print("Nothing needs to be connected for --pattern, --slip, --lanes and --adcreg.")

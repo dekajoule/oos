@@ -52,6 +52,10 @@ const DELAY_ONE_LANE: &str = "/oos/mho-delay-one-lane";
 /// The ADCs' data lines are calibrated once at the start (`datalines::calibrate`; verified on an MHO934, mho-dev-57,
 /// issue #248), unless this file is there.
 const ADC_LINES_OFF: &str = "/oos/mho-adc-lines-off";
+/// With this file there every line of both ADCs takes its tap at the window of one reference line
+/// (`datalines::Rule::Reference`), in place of each ADC's own common window (mho-dev-85): not yet verified on hardware,
+/// so not the default (ADR 0010).
+const ADC_LINES_REF: &str = "/oos/mho-adc-lines-ref";
 /// With this file there the start searches each ADC's sync delay before the data lines' calibration
 /// (`datalines::sync_delay`) and every setting keeps it; without it the recording's delay stays (mho-dev-77; not yet
 /// verified on hardware, so not the default, ADR 0010).
@@ -427,13 +431,16 @@ fn adc_lines(bar: &mut Bar1, s: &snapshot::Snapshot, status: &dyn Fn(String)) {
         status("MHO900: ADC data lines: 0x1014 or the ADC mode register not in the snapshot; not calibrated".into());
         return;
     };
-    match datalines::calibrate(bar, base, [m0, m1], &mut |us| std::thread::sleep(Duration::from_micros(us))) {
+    let rule =
+        if std::path::Path::new(ADC_LINES_REF).exists() { datalines::Rule::Reference } else { datalines::Rule::Own };
+    let sleep = &mut |us| std::thread::sleep(Duration::from_micros(us));
+    match datalines::calibrate(bar, base, [m0, m1], rule, sleep) {
         Ok(o) => {
             for l in o.lines() {
                 eprintln!("oos-ui mho: {}", l);
             }
             let set = o.taps.iter().flatten().filter(|t| t.is_some()).count();
-            status(format!("MHO900: ADC data lines calibrated, {} of 56 lines set", set));
+            status(format!("MHO900: ADC data lines calibrated ({:?}), {} of 56 lines set", rule, set));
         }
         Err(e) => status(format!("MHO900: ADC data lines: {}", e)),
     }

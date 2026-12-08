@@ -182,7 +182,9 @@ changes) and `adc-always` (written with every setting, as up to mho-dev-82, `/oo
 (mho-dev-84 or later, no cable) keeps one setting with pattern 9, writes one group of ADC registers and pulses at each
 trigger change (`/oos/mho-adc-poke`, with the lines `reset` and `sync` from mho-dev-84 on) and tells whether the lanes
 moved. `--skewreg` (mho-dev-84 or later, generator 1 on CH1) writes groups of `SKEW_GROUPS` the same way and reads the
-square's step after each: whether the samples' own shifts moved, and how often the stream crosses the step's middle.
+square's step after each: whether the samples' own shifts moved, and how often the stream crosses the step's middle. `--eyes`
+(mho-dev-85 or later, generator 1 on CH1) takes `--skew`'s records in the default and in `lines-ref`
+(`/oos/mho-adc-lines-ref`: every data line's tap at one reference line's window), three starts each.
 
 ## Working on the MHO900
 
