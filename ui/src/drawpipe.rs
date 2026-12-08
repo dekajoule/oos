@@ -328,6 +328,9 @@ pub(crate) struct Batch {
     /// when it was handed to the workers, right after the acquisition thread counted it acquired: the start of its
     /// latency (`stages::Pictures`)
     fed: Instant,
+    /// the `Contribution` charges its admission funded for the software Average's runs (`run_charge`); those not
+    /// used go back when the batch goes
+    runs: Mutex<Vec<Charge>>,
     /// its record from its admission (`ledger::Reservation::record`), None without one
     record: Option<Arc<record::Record>>,
     /// the first frame nobody has claimed; written under `lease`
@@ -370,6 +373,7 @@ impl Batch {
 
 impl Drop for Batch {
     fn drop(&mut self) {
+        lock(&self.runs).drain(..).for_each(Charge::release);
         let left = self.frames.saturating_sub(self.next.load(Ordering::Relaxed));
         self.counters.exclude_from(&self.counters.unclaimed, Cause::Unclaimed, left as u64);
         self.live.fetch_sub(1, Ordering::Release);
@@ -415,6 +419,9 @@ struct Key {
     /// the software Average's count: the workers fold their runs with it (`average::Run`)
     avg_count: Option<u32>,
     dots: bool,
+    /// the measurements the workers make on every frame (`framestats::folds_for`): a row added or removed takes their
+    /// statistics of before out with the old view
+    folds: Vec<(oos_dsp::measure::Meas, usize)>,
     size: (usize, usize),
     /// the zoom picture's own key
     zoom: Option<Box<Key>>,
@@ -439,6 +446,7 @@ impl Key {
             acq: m.acq,
             avg_count: (m.acq == AcqMode::Average).then_some(m.avg_count),
             dots: m.dots.yt(),
+            folds: crate::framestats::folds_for(m).into_iter().map(|x| x.0).collect(),
             size: (w, h),
             zoom: None,
         }
@@ -454,8 +462,10 @@ struct Acc {
     /// the maps that may hold counts: the channels on in the view drawn with (drawing writes no other map), all of
     /// them for maps that were the UI's picture (`Pipe::merge`); only these are cleared and added
     used: [bool; NCH],
-    /// statistics of the cheap measurements over the frames (framestats.rs)
+    /// statistics of the cheap measurements over the frames (framestats.rs), but of a batch's newest record
     folds: crate::framestats::Folds,
+    /// those of the newest records of the batches (`Batch::newest`), each its own
+    newest: NewestFolds,
     frames: u64,
     triggered: u64,
     edges: [u64; 4],
@@ -473,8 +483,9 @@ struct Acc {
 impl Acc {
     fn new(gen: u64, ((w, h), (zw, zh)): Dims) -> Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
-        let (used, folds, edges, off) = ([false; NCH], Vec::new(), [0; 4], (0.0, 0.0));
-        Acc { gen, ph, phz, used, folds, frames: 0, triggered: 0, edges, off, oldest: None, record: None, charge: None }
+        let (used, folds, newest, edges, off) = ([false; NCH], Vec::new(), Vec::new(), [0; 4], (0.0, 0.0));
+        let (frames, triggered, oldest, record, charge) = (0, 0, None, None, None);
+        Acc { gen, ph, phz, used, folds, newest, frames, triggered, edges, off, oldest, record, charge }
     }
     /// Its frames have left it (merged, folded into another set, left out): its charge goes back.
     fn release(&mut self) {
@@ -494,6 +505,7 @@ impl Acc {
             }
         }
         self.folds.clear();
+        self.newest.clear();
         (self.gen, self.frames, self.triggered, self.edges, self.off) = (gen, 0, 0, [0; 4], (0.0, 0.0));
         (self.oldest, self.record) = (None, None);
     }
@@ -505,6 +517,7 @@ impl Acc {
             self.used[c] = true;
         }
         crate::framestats::add_folds(&mut self.folds, &o.folds);
+        self.newest.extend(o.newest.iter().cloned());
         self.frames += o.frames;
         self.triggered += o.triggered;
         for (a, b) in self.edges.iter_mut().zip(o.edges) {
@@ -648,6 +661,9 @@ pub struct Pipe {
     pool: Arc<Home<Box<dyn RawBatch>>>,
 }
 
+/// Per newest record of a batch the workers drew (its `Frame::seq`), the statistics of its cheap measurements.
+pub type NewestFolds = Vec<(u64, crate::framestats::Folds)>;
+
 /// Merged frames: how many, how many found their trigger, the statistics of the cheap measurements over them, the
 /// pixels the merge added on the caller's thread (none when the maps were swapped in; else the blocks of the maps
 /// of the channels on that hold counts, `add_map`), when the oldest batch of them was fed (`Batch::fed`), and the step
@@ -658,6 +674,9 @@ pub struct Merged {
     pub frames: u64,
     pub triggered: u64,
     pub folds: crate::framestats::Folds,
+    /// the statistics of the newest records drawn with their batches, by record (`Frame::seq`): the screen measures
+    /// their copies too, and each counts once (`Ui::fold_merged`)
+    pub newest: NewestFolds,
     pub px: u64,
     pub oldest: Option<Instant>,
     pub target: Option<u64>,
@@ -779,10 +798,22 @@ impl Pipe {
         let (at, now) = (self.steps.read(), self.steps.now_ns());
         let period = at.map_or_else(|| self.steps.period_ns(), |at| at.period_ns);
         let backlog = if ask.ahead { 0 } else { unclaimed };
-        let granted = ledger::ceiling(ask.cap, ask.floor, workers, period, cost, backlog);
         let ledger = self.pool.ledger();
+        // the software Average folds a run per `AVG_CLAIM` records, each charged before it is folded: the batch no
+        // longer than the runs the screen has room for (`Owner::Contribution`), else declined below the legal minimum
+        let average = kind.is_some_and(|k| k.acq == AcqMode::Average);
+        let room = ledger.bound(Owner::Contribution).saturating_sub(ledger.charged(Owner::Contribution));
+        let cap = if average { ask.cap.min((room * AVG_CLAIM).min(u32::MAX as usize) as u32) } else { ask.cap };
+        if average && room == 0 {
+            // declined before any charge is tried: counted for the owner that is full, as a refused charge would be
+            ledger.refuse(Owner::Contribution);
+        }
+        let granted =
+            ledger::ceiling(cap, ask.floor, workers, period, cost, backlog).filter(|&n| n >= ask.floor.min(ask.cap));
         let before = unclaimed + ledger.reserved();
-        let r = granted.and_then(|n| if ask.ahead { Some(ledger.pending(n)) } else { ledger.reserve(n) });
+        let runs = |n: u32| if average { n.div_ceil(AVG_CLAIM as u32) } else { 0 };
+        let r = granted.map(|n| ledger.pending(n).needs(runs(n)));
+        let r = r.and_then(|r| if ask.ahead { Some(r) } else { r.funded() });
         ledger.decide(ask.cap, r.as_ref().map_or(0, ledger::Reservation::granted));
         let r = r.map(|r| {
             let n = r.granted();
@@ -884,6 +915,8 @@ impl Pipe {
         let next = AtomicUsize::new(first.min(frames));
         let c = self.counters;
         let record = reserved.as_ref().and_then(|r| r.record().cloned());
+        let mut reserved = reserved;
+        let runs = reserved.as_mut().map(ledger::Reservation::take_runs).unwrap_or_default();
         // charged to the readers before they can read it: the charge reserved before the arm, else one now
         let lease = match self.pool.lend_reserved(raw, reserved) {
             Ok(lease) => lease,
@@ -910,6 +943,7 @@ impl Pipe {
             seq0,
             newest,
             fed: Instant::now(),
+            runs: Mutex::new(runs),
             record,
             next,
             counters: self.counters,
@@ -1079,6 +1113,7 @@ impl Pipe {
                 self.pool.ledger().presented(a.record.as_deref(), at.step);
             }
             crate::framestats::add_folds(&mut got.folds, &a.folds);
+            got.newest.append(&mut a.newest);
             // the step counts them used
             Counters::leave(&self.counters.drawing, a.frames);
         } else {
@@ -1178,7 +1213,18 @@ fn draw_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, a: &mut Acc, 
         if let Some((zm, ..)) = &v.zoom {
             draw_frame(&mut a.phz, zm, f, None);
         }
-        if crate::framestats::fold_frame(f, &v.m, &mut a.folds) {
+        // the batch's newest record into statistics of its own: its copy is the screen's record, measured there too
+        let folded = if b.newest.is_some_and(|n| n.0 == i) {
+            let mut one: crate::framestats::Folds = a.folds.iter().map(|x| (x.0, Default::default())).collect();
+            let counted = crate::framestats::fold_frame(f, &v.m, &mut one);
+            if counted {
+                a.newest.push((b.seq0 + i as u64, one));
+            }
+            counted
+        } else {
+            crate::framestats::fold_frame(f, &v.m, &mut a.folds)
+        };
+        if folded {
             Counters::add(&counters.measured, 1);
         }
         a.frames += 1;
@@ -1292,8 +1338,9 @@ fn work(id: usize, rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mut
             let ledger = Mail::lock(mail).ledger.clone();
             while let Some((r, lease)) = b.claim(AVG_CLAIM) {
                 let r = b.admitted(r, v.gen);
-                // charged before it is folded; refused (the screen took none for a while), its frames are left out
-                let Some(charge) = ledger.charge(Owner::Contribution) else {
+                // charged before it is folded: funded with the batch, else now; refused (the screen took none for a
+                // while), its frames are left out
+                let Some(charge) = lock(&b.runs).pop().or_else(|| ledger.charge(Owner::Contribution)) else {
                     b.counters.exclude_from(&b.counters.drawing, Cause::NoBuffer, r.len() as u64);
                     continue;
                 };
@@ -1391,6 +1438,7 @@ static PIPE: OnceLock<Pipe> = OnceLock::new();
 /// that stays in flight while another source runs, until the first step with the hardware drops it (another view).
 pub fn set_enabled(on: bool) {
     crate::board::pipe::register(workers);
+    crate::scanout::register(presentation);
     let was = ENABLED.swap(on, std::sync::atomic::Ordering::Relaxed);
     if was && !on {
         if let Some(p) = PIPE.get() {
@@ -1459,6 +1507,12 @@ pub fn pipe() -> Option<&'static Pipe> {
         return None;
     }
     Some(PIPE.get_or_init(|| Pipe::start(crate::placement::little_count().unwrap_or(WORKERS), true, counters())))
+}
+
+/// The ledger of the pipe once it was started, without starting it: the outputs charge their scan-out buffers in it
+/// (scanout.rs, `scanout::register`).
+fn presentation() -> Option<Arc<dyn crate::scanout::Charges>> {
+    PIPE.get().map(|p| Arc::new(ledger::Presentation(p.pool.ledger().clone())) as Arc<dyn crate::scanout::Charges>)
 }
 
 /// `pipe` as the acquisition thread sees it (`board::pipe::workers`).

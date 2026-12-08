@@ -248,8 +248,8 @@ loop (see the pull requests); unit run pending.
 - In `drawpipe/ledger.rs`, each of Transport, Samples, Retained, Contribution and Presentation has a bound and a
   live allocation count (two atomic `usize` fields per owner for the life of the ledger). A producer charges before
   production, and the returning owner releases after last use. Refusals per owner and failed releases are cumulative
-  atomic `u64` diagnostics. Presentation has zero declared slots. The frame loop and GPU helper own output outside
-  the ledger today. Allocation counts alone say nothing about the bytes held by a deep retained record.
+  atomic `u64` diagnostics. Presentation had zero declared slots until 3b-2, which charges the outputs' scan-out
+  buffers there (below). Allocation counts alone say nothing about the bytes held by a deep retained record.
 
 **Proposed grant.** Open one reservation per batch and view before arm. Through the injected board interface, the
 shared scheduler on the acquisition thread receives the planned record count, bytes per record, planned source time
@@ -609,14 +609,92 @@ ceiling and admission tests, and `ui/src/board/dho/hw/grant_tests.rs::every_admi
 `ui/src/board/dho/hw/grant_tests.rs::a_fresh_admission_with_the_la_plans_the_configured_record` (with the LA and CH1
 shown, a fresh admission's plan is that of the configured record, at half the rate). Not verified on hardware.
 
+**3b-2, landed: the admission funds the path's storage.** A reservation is funded (`Reservation::fund`) with every
+charge its batch needs before it is read, or with none of them: the `Samples` charge of its buffer as before, the
+`Retained` charge of its newest record, which the queue to the screen takes for it
+(`board::pipe::Reservation::retained`, `Queue::push_back_held`), and in the software Average the `Contribution` charges
+of its runs, one per `AVG_CLAIM` records, which go with the batch to its drawers (`Batch::runs`) and back with it when
+unused. The Average's batch is no longer than the runs the screen has room for, and is declined below the legal minimum.
+A refusal of any owner leaves the batch unarmed (a fresh arm) or unread (one armed ahead) and is counted per owner; what
+the call would have taken goes back. The drawers' sets need no charge per batch: one per drawer, one it folds and the
+screen's two are bounded by the drawers, not by the batches (`Mail::bound`); the runs may take their room, and a set
+refused there leaves its records out under NoBuffer, counted. `Presentation` is not funded by an admission: a full
+output holds its picture (overload policy), and its owner comes with the output's ownership. The reader-place bound of
+3b-1 stays: a batch armed ahead is funded only before its read. Changed: in the Average, a batch waits for the screen's
+room for its runs instead of being read and left out under NoBuffer; a record queued as the newest of its batch is
+charged before the read. Proof: host tests `ui/src/drawpipe/grant_tests.rs` (`whole_path_fits`: a withheld charge of
+`Samples`, `Retained` or `Contribution` admits nothing and keeps no other charge, a full output refuses nothing; each
+owner within its bound with the largest map and run mix, runs and sets across a change from the Average to maps) and
+`ui/src/board/dho/hw/grant_tests.rs::a_withheld_charge_gives_zero_arms` (zero arms with the readers' buffer or the
+queue's last place withheld). Not verified on hardware.
+
+**3b-2, landed: a scan-out buffer stays charged until its flip retires it.** Each output (`drm::Display`: the panel, and
+a monitor on HDMI) keeps who uses each of its buffers (`scanout::Scanout`) and declares the buffers it allocated, three
+each, as the `Presentation` bound of the ledger once the pipe has started (`Ledger::widen`; `narrow` when a monitor is
+unplugged), through `scanout::Charges`, which the draw path registers: the display is below it (ADR 0049). A free buffer
+is charged before the CPU copies a picture into it (`Display::present`, `present_scaled`) or the helper is sent a frame
+for it (`Display::free`, now `Option`); the one after the shown buffer first. It stays charged while it is filled, while
+its flip is asked for and while it is on the screen. The panel's flip event retires the buffer shown before it; flips
+complete in the order asked for, and an event that comes after a mode set showed a later picture (a late event, then
+EBUSY and SETCRTC) retires only its own buffer, which stays charged until then. A mode set that returns retires the
+buffer shown before it. The monitor asks for no flip events (they come on the panel's file): the kernel accepting its
+next flip or mode set proves the one before completed, as it refuses a flip while one is in work (EBUSY; assumed from
+the kernel's atomic helpers, not verified on hardware); a refused flip releases its unshown picture. The monitor's black
+bars are written into a buffer when it is charged, no longer into every buffer, the shown one included. A buffer nobody
+charged is never flipped. With every buffer in use the output takes no new picture: the screen holds the one it shows,
+the step is counted at the output and as a refused `Presentation` charge, and the GPU route sends no frame that step.
+Acquisition is not held: `Presentation` does not block START and refuses no admission.
+
+A held step: on the timer clock the panel reads the flip events already in its DRM file before each charge, without
+waiting, so a late event retires its buffers, as nothing else reads them between steps (`Display::charge`). On the flip
+clock it does not: the frame loop's wait wakes on the file and `frame_due` reads it, flips and vblank alike, and a read
+inside the step would take the vblank event from both, delaying the next step and moving the pacer's anchor (`Device`
+says which clock runs, `Display::read_in_step`). Only the panel reads, as the monitor asks for no flip events and its
+copy of the file carries the panel's. When the panel still finds no free buffer on the GPU route, a monitor whose
+picture the GPU makes holds too that step, as no frame is sent; one the CPU draws (its own layout, the workspace, or
+the panel's picture read back every frame) goes on as in any step. A screenshot asked for is kept until a step whose
+picture went to the panel (`Display::holding`; `Device::chores`), so it never saves an older `cv`. A monitor unplugged
+while the helper still makes a frame in one of its buffers (its ticket pending, or a collect failed and the helper not
+reaped) is closed only once that frame is collected or the helper reaped (`Display::in_gpu_work`; `Device::hdmi_watch`
+looks again the next frame), so its buffers are neither unmapped nor their charges given back while the helper may
+write them. The two guards in `Device` (the screenshot's and the close's) are one condition each on these `Display`
+answers, which the tests below drive; `Device` itself needs the DRM device and the helper, and no host test reaches it.
+
+The helper's input lifetime, read before wiring retirement (`gpu/oos-gpu.c`): its layers and trace maps are copied
+into its half of the arena at `Gpu::submit`, so oos-ui's own maps are free when `submit` returns; the arena half is not
+written again before the frame is collected; the helper answers after `glFinish`, so a collected frame is done writing
+its target and reading the arena. The flip follows the collect. A collect that fails releases nothing: its buffer
+stays charged while the helper lives. The helpers are numbered as they start and counted when reaped
+(`scanout::HELPERS`, gpu.rs); a buffer charged for helper `n` and never shown is released once `n` are reaped (the
+GPU route ends on a failure, dropping and reaping the helper; its GPU work is assumed done then, not verified on
+hardware).
+
+Not in this step: the output's service joining the target and the `Output` stage's completion stamp, which need the
+batch shown in a picture tied to its flip; they come with the barrier. No remote query for the held steps yet.
+Before, the buffer to fill was chosen by index (the one after the front, or neither front nor the one before it),
+which the strict rotation of three buffers kept apart from the ones in use without checking it. Changed: the
+monitor's bars no longer blacken the buffer on the screen when the picture's size changes; a mode set that fails
+leaves the picture before it as the one shown; when every buffer is in use (a helper frame given up while a flip
+event is late) the picture holds instead of a buffer in use being filled. Proof: host tests
+`ui/src/scanout.rs` (`scanout_retires_after_flip`: the first picture by a mode set, a helper frame collected and its
+flip delayed, the next helper frame held uncollected; every buffer in use, so eight further charges are refused and
+counted at the output, the shown picture holds, the source is funded up to its own `Samples` bound and refused there,
+START's teardown passes with three `Presentation` charges; the delayed flip retires the first picture, which the CPU
+takes next, never the buffer whose collect failed; that one stays charged until its helper is reaped; the late event
+after a mode set, the monitor's proof by a later accepted flip, a buffer not filled never shown, a ledger found
+later, `a_buffer_in_helper_work_keeps_its_output`) and `ui/src/drm.rs` on a pipe in place of the DRM file, run in
+CI's Linux build (`free_reads_the_flip_events_that_came`: on the timer clock, two flip events waiting and no buffer
+free, `free` takes the retired one, the monitor leaves the events to the panel;
+`on_the_flip_clock_free_leaves_the_events_to_the_frame_loop`: the flips' and the vblank's events stay in the file for
+the wait and `frame_due`; `an_output_with_a_frame_in_helper_work_is_not_closable`).
+Not verified on hardware.
+
 Left for 3b-2, in this order, one pull request each:
 
-1. The Retained, Contribution and Presentation charges inside the admission (`whole_path_fits`: a withheld charge
-   arms nothing; each owner's live slots within the fixture).
-2. Output ownership: a scan-out buffer stays charged until flip completion proves its last device user retired, and
-   the output's service joins the target (`scanout_retires_after_flip`).
-3. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
-4. Progress under full pools (`full_pools_make_progress`).
+1. The newest-only fallback after the bounded wait (`whole_path_fits`: the timeout cut).
+2. Progress under full pools (`full_pools_make_progress`).
+
+The output's service in the target and the `Output` stage stamp follow with the barrier (3c).
 
 ## Open questions
 

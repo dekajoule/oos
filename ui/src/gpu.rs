@@ -420,6 +420,8 @@ mod imp {
                 .map_err(|e| format!("{}: {}", helper, e))?;
             // it inherits the frame loop's two fast cores: onto all of them
             crate::placement::to_all_cores(child.id() as libc::pid_t);
+            // its number: the scan-out buffers charged for its frames are released once it is reaped (scanout.rs)
+            crate::scanout::HELPERS.start();
             let mut g = Gpu {
                 child,
                 sock: ours,
@@ -826,6 +828,7 @@ mod imp {
             let _ = self.child.kill();
             if self.reap {
                 let _ = self.child.wait();
+                crate::scanout::HELPERS.reap();
             }
             unsafe { libc::munmap(self.arena as *mut libc::c_void, ARENA) };
         }

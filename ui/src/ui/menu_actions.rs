@@ -357,6 +357,8 @@ impl Ui {
                 let pos = sources.iter().position(|&id| id == selected).unwrap_or(0);
                 let id = sources[(pos as i32 + d).rem_euclid(sources.len() as i32) as usize];
                 self.set_trigger_source(id, secondary);
+                // a new source changes what is captured: as `:TRIGger:...:SOURce`, the statistics start over
+                self.settings_changed();
             }
             return;
         }
@@ -440,9 +442,6 @@ impl Ui {
                 m.keep_expand_point(old);
             }
             Item::HDelay => m.delay += d as f32 * m.time_per_div() / 25.0,
-            Item::TrigSrc => {
-                m.trig_src = src_step(m.trig_src, NCH, d);
-            }
             Item::TrigLevel => {
                 m.trig_level += d as f32 * m.ch[m.trig_src].volts_per_div() / 25.0;
                 // the upper level of a two-level type stops at the lower one, as Bode's start stops at its stop
@@ -463,7 +462,6 @@ impl Ui {
                     m.trig_level2 = m.trig_level2.min(m.trig_level);
                 }
             }
-            Item::TrigSrc2 => m.trig_src2 = src_step(m.trig_src2, NCH, d),
             Item::TrigWhen => {
                 let all: &[WhenKind] = if m.trig_type == TrigType::Runt {
                     &[WhenKind::Off, WhenKind::Gt, WhenKind::Lt, WhenKind::In, WhenKind::Out]
@@ -749,6 +747,7 @@ impl Ui {
 
     pub(super) fn clear_measurement_statistics(&mut self) {
         self.results.rows.clear();
+        self.meas_bg.tally.clear();
         self.replay.clear_deferred_statistics();
         self.reset_catalog_statistics();
     }
