@@ -21,8 +21,8 @@ pub use exec::{
 #[cfg(target_os = "linux")]
 pub use exec::{execute, execute_into_until, execute_until};
 pub use frame::{
-    compress_k, compress_word, compressed_len, frame_bytes, frame_stride, frames, read_len, record_frames, unpad,
-    unpad_in, window, COMPRESS_K_MAX, STAMP_BYTES, STAMP_WORDS,
+    compress_k, compress_word, compressed_len, crop_ok, frame_bytes, frame_stride, frames, read_len, record_frames,
+    unpad, unpad_in, window, CropRefused, COMPRESS_K_MAX, STAMP_BYTES, STAMP_WORDS,
 };
 pub use samples::{code_map, decode_volts, decode_volts_into, deinterleave, volt, volts, CodeMap};
 pub use settings::{Chan, Couple, HwMask, HwZone, Segments, Settings, Trig, HOLDOFF_MIN};

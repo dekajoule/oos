@@ -41,6 +41,8 @@ run --normal
 run --play-last
 run --frames 8
 run --compress 4
+run --compress 4 --all
+run --compress 4 --at -1996
 run --afe --bw OFF
 run --afe --bw 20M
 run --afe --bw AUTO

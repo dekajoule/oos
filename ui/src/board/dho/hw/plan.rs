@@ -718,5 +718,5 @@ pub(super) fn deep_raw_settings(b: &Settings, p: &hz::Params) -> Option<Settings
     }
     let (lo, n) = crate::board::policy::deep::raw_window(deep_geometry(b, p, oos_hal::dho::seq::compress_k(b, p)))?;
     let w = (n as u32, lo - p.pre as i64);
-    Some(oos_hal::dho::seq::raw_settings(&Settings { window: Some(w), ..b.clone() }))
+    Some(Settings { window: Some(w), ..oos_hal::dho::seq::raw_settings(b) })
 }

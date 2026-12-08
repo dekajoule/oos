@@ -29,7 +29,7 @@ fn compression_word_and_length_stay_inside_the_hardware() {
                 pre: memsel / 2,
                 post: memsel / 2,
             };
-            let s = Settings { compress: k, ..Settings::default() };
+            let s = Settings { compress: k, window: None, ..Settings::default() };
             let (kk, n) = (compress_k(&s, &p), compressed_len(&s, &p));
             assert!((1..=COMPRESS_K_MAX).contains(&kk) && n % 8 == 0 && n >= 8, "{} {}: k {} n {}", memsel, k, kk, n);
             assert!(n as u64 * kk as u64 <= memsel as u64, "{} at k {}: {} points x {}", memsel, k, n, kk);
@@ -40,7 +40,7 @@ fn compression_word_and_length_stay_inside_the_hardware() {
     // the unit's cases: k 256 at 1 M asked 3912 points, now 3904; k 128 7816 -> 7808, k 4 250 000 unchanged
     let at = |k: u32| {
         compressed_len(
-            &Settings { compress: k, ..Settings::default() },
+            &Settings { compress: k, window: None, ..Settings::default() },
             &hz::Params {
                 ratio: 1,
                 rate: 1_250_000_000,
@@ -1005,4 +1005,76 @@ fn a_timed_out_c2h_read_is_told_apart_and_leaves_no_data() {
     assert!(dma.data().is_empty());
     let other = read_raw_again(&mut st, &s, &p, &mut bar, &mut std::io::empty(), &mut dma, 2, |_| {}).unwrap_err();
     assert!(matches!(other, Error::Dma { kind: std::io::ErrorKind::UnexpectedEof, .. }), "{}", other);
+}
+
+// Break it catches: a crop under the compression that asks for the whole record's TX length (more points than the
+// window holds: the read stalls), a frame size other than the crop's points, a crop the read-out cannot play
+// (misaligned, outside the record, fewer than 8 points, Peak, average, LA, segments) written instead of the whole
+// record, a raw read again that keeps the crop, or a window without compression that the crop rules change
+#[test]
+fn a_crop_under_the_compression_plays_its_own_points() {
+    for (mask, k, header) in [(1u32, 15u32, false), (1, 3, true), (3, 7, false), (0xf, 31, false)] {
+        let base = Settings { mask, tdiv: 10e-6, frames: 4, compress: k, window: None, header, ..Settings::default() };
+        let p = record_geometry(&base).unwrap();
+        let step = 8 * k as i64;
+        let lo = (p.pre as i64 - 20_000).max(0) / step * step;
+        let n = 30_000u32.min(p.memsel - lo as u32);
+        let crop = Settings { window: Some((n, lo - p.pre as i64)), ..base.clone() };
+        let what = format!("mask {:#x} k {} memsel {}", mask, k, p.memsel);
+        assert_eq!(crop_ok(&crop, &p), Ok(()), "{}", what);
+        assert_eq!(window(&crop, &p), (n, lo as u32), "{}", what);
+        let len = compressed_len(&crop, &p);
+        assert_eq!(len, n / k / 8 * 8, "{}", what);
+        assert!(len * k <= n && len >= 8, "{}: {} points x {} from a crop of {}", what, len, k, n);
+        let head = if header { 16 } else { 0 };
+        assert_eq!(frame_bytes(&crop, &p), head + 2 * (p.ratio * len) as usize, "{}", what);
+        let (st, pp) = plan(&mut State::handover(mask, None), &crop, None, None).unwrap();
+        assert_eq!(pp, p, "{}", what);
+        let w = writes(&st);
+        let last = |reg: u32| w.iter().rev().find(|x| x.0 == reg).map(|x| x.1);
+        // 0x1100 counts words of all channels / ratio, plus the 0x48 | ratio << 9 the window reads beyond
+        assert_eq!(last(0x1100), Some(n + (0x48 | p.ratio << 9)), "{}", what);
+        assert_eq!(last(0x1108), Some(lo as u32), "{}", what);
+        assert_eq!(last(0x11f0), Some(len), "{}", what);
+        assert_eq!(last(0x1170), Some(compress_word(k)), "{}", what);
+        let frame = frame_bytes(&crop, &p);
+        assert!(matches!(st.last(), Some(&Step::Read { frames: 4, frame: f }) if f == frame), "{}", what);
+        // the same k as the whole record: the crop's pairs are the whole record's from point lo
+        assert_eq!(compress_k(&crop, &p), compress_k(&base, &p), "{}", what);
+        // the raw read again takes the whole record
+        let raw = raw_settings(&crop);
+        assert_eq!((raw.window, raw.compress), (None, 1), "{}", what);
+        assert_eq!(frame_bytes(&raw, &p), head + 2 * (p.ratio * p.memsel) as usize, "{}", what);
+
+        // refused crops play the whole record, as without the window
+        let whole = (window(&base, &p), compressed_len(&base, &p), frame_bytes(&base, &p));
+        let at = |lo: i64, n: u32| Settings { window: Some((n, lo - p.pre as i64)), ..crop.clone() };
+        let refused = [
+            (at(lo + 8, n), "misaligned"),
+            (at(lo + 4 * k as i64, n), "half a group"),
+            (at(-step, n), "before the record"),
+            (at(lo, p.memsel - lo as u32 + 8), "past its end"),
+            (at(lo, 8 * k - 1), "fewer than 8 points"),
+            (Settings { mode: acq::Mode::Peak, ..crop.clone() }, "Peak"),
+            (Settings { mode: acq::Mode::Average { count: 16 }, ..crop.clone() }, "average"),
+            (Settings { segments: Some(Segments { n: 4, interval: 0.0 }), ..crop.clone() }, "segments"),
+            (Settings { la: Some(la::Set::default()), ..crop.clone() }, "LA"),
+        ];
+        for (s, why) in refused {
+            assert!(crop_ok(&s, &p).is_err(), "{}: {}", what, why);
+            assert_eq!(window(&s, &p), whole.0, "{}: {}", what, why);
+            if s.la.is_none() && s.segments.is_none() && matches!(s.mode, acq::Mode::Normal) {
+                assert_eq!((compressed_len(&s, &p), frame_bytes(&s, &p)), (whole.1, whole.2), "{}: {}", what, why);
+                let (st, _) = plan(&mut State::handover(mask, None), &s, None, None).unwrap();
+                let w = writes(&st);
+                let last = |reg: u32| w.iter().rev().find(|x| x.0 == reg).map(|x| x.1);
+                assert_eq!((last(0x1108), last(0x11f0)), (Some(0), Some(whole.1)), "{}: {}", what, why);
+            }
+        }
+        // without the compression a window is read as asked, aligned or not
+        let plain = Settings { compress: 1, ..at(lo + 8, n) };
+        assert_eq!(crop_ok(&plain, &p), Ok(()), "{}", what);
+        assert_eq!(window(&plain, &p), (n, lo as u32 + 8), "{}", what);
+        assert_eq!(raw_settings(&plain).window, plain.window, "{}", what);
+    }
 }
