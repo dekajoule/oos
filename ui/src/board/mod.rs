@@ -495,6 +495,9 @@ pub struct Shared {
     /// `trig.hw_status = on`: what triggered the last batch, from the SCU status (number of the reading; Some(true)
     /// the TPU fired, Some(false) only forced acquisitions (auto timeout), None nothing accepted)
     pub trig_fired: Option<(u64, Option<bool>)>,
+    /// the settings stamp (`stamp`) of the batch the unit readings `trig_fired`, `mask` and `zone` are of: the UI takes
+    /// them only while it is its own (`Source::hw_trig_fired`, `hw_mask`, `hw_zone`)
+    pub readings_stamp: u64,
     /// signal levels from the FPGA's measure unit, for the auto set-up: wanted (request number, the settings stamp
     /// they need, runs of 1.7 ms) and the answer (request number, per channel; None where the unit gave nothing usable)
     pub levels_want: Option<(u64, u64, u32)>,

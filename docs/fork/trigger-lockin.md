@@ -181,6 +181,15 @@ Implementation: `trig.hw_status = on` in system.conf (or OOS_TRIG_HW_STATUS=1). 
 acquisition thread reads 0x4034, writes the stock clear (`scu::clear_status`: the read value with bits 31:30
 set, then clear) before the next arm, and reports TPU fired / forced only / nothing. The UI shows Trig'd or
 Auto from it whenever frames came. Off by default: the status then comes from the software refinement (fix 4).
+The status is published with the mask and zone units' readings of the same batch and the stamp of the settings the
+batch was read under. While that stamp is not the UI's current one, the UI takes neither the lamp (it falls back to
+the software refinement's status) nor the zone reading. The mask unit's counters are cumulative across a settings
+change (they clear only on a new start, slot or clear request, `hwmask.md`), so the UI takes such a mask reading as the
+baseline for the next one but lets it stop nothing, so a failure counted in a batch of the old settings is already in
+the baseline and is not new against it. This holds only if the UI sees a reading of the old stamp: it polls once per
+screen step (about 37 ms) and a batch waits up to 25 ms for frames, so at fast time bases the old-stamp reading and the
+first new-stamp reading often both land in one step. The UI then never sees the old one, and the old failure can still
+stop the acquisition one batch late (reproduced by a probe; host only, not yet verified on hardware).
 
 Verification on the unit, before turning it on by default:
 1. Add `trig.hw_status = on` to /oos/system.conf, restart oos-ui. CH1 on the probe-comp output, edge rising,

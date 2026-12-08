@@ -50,7 +50,9 @@ impl Ui {
     }
 
     /// Hands the mask test to the acquisition thread and takes its latest counters; a new failure stops the
-    /// acquisition when "stop on fail" is set.
+    /// acquisition when "stop on fail" is set. A reading of settings the UI has left becomes the baseline but stops
+    /// nothing: the counters are cumulative across a settings change, so a failure of a batch of the old settings is
+    /// still in the first reading of the new ones and is not new against it.
     pub(super) fn mask_hw_poll(&mut self) {
         self.unit_blocked_poll();
         let want = if self.mask_hw_active() {
@@ -64,8 +66,12 @@ impl Ui {
         } else {
             None
         };
-        let Some(r) = self.src.hw_mask(want) else { return };
-        if mask_stops(self.mask_unit.read, r, self.m.mask_src) && self.m.mask_stop && self.m.run == RunState::Run {
+        let Some((r, current)) = self.src.hw_mask(want) else { return };
+        if current
+            && mask_stops(self.mask_unit.read, r, self.m.mask_src)
+            && self.m.mask_stop
+            && self.m.run == RunState::Run
+        {
             self.m.run = RunState::Stop;
             self.toast("Mask failed: stopped");
         }
@@ -217,6 +223,35 @@ mod tests {
         for (b, n, src, want) in cases {
             assert_eq!(mask_stops(b, n, src), want, "{:?} {:?}", b, n);
         }
+    }
+
+    // Break it catches: the mask unit's counters are cumulative across a trigger level or time base change, so a
+    // failure counted in a batch of the old settings was still in the first reading of the new ones and stopped the
+    // acquisition one batch later; or a new failure under the current settings no longer stopping it.
+    #[test]
+    fn a_failure_counted_under_settings_left_stops_nothing() {
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = crate::ui::testkit::demo_ui();
+        ui.src = Source::Hw { shared: shared.clone(), seen: 0 };
+        (ui.m.mask_src, ui.m.mask_stop, ui.m.run) = (0, true, RunState::Run);
+        let publish = |stamp: u64, read: Option<MaskRead>| {
+            let mut g = shared.lock().unwrap();
+            (g.stamp, g.readings_stamp, g.mask) = (1, stamp, read);
+        };
+        // the last reading under the old settings (stamp 0): 2 failures
+        ui.mask_unit.read = rd(0, 2, 1);
+        // the settings change (stamp 1); a batch still of the old ones counted a third failure
+        publish(0, rd(0, 3, 2));
+        ui.mask_hw_poll();
+        assert_eq!(ui.m.run, RunState::Run, "a failure of the old settings stopped");
+        // the first reading of the new settings still carries it
+        publish(1, rd(0, 3, 3));
+        ui.mask_hw_poll();
+        assert_eq!(ui.m.run, RunState::Run, "the old failure in the first new reading stopped");
+        // a new failure under the new settings stops
+        publish(1, rd(0, 4, 4));
+        ui.mask_hw_poll();
+        assert_eq!(ui.m.run, RunState::Stop, "a new failure did not stop");
     }
 
     #[test]
