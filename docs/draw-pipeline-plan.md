@@ -974,6 +974,33 @@ part of the screen balances across bands (the bands it does not reach cost a loc
 the bands in step 7, the measurements and the zoom in steps 8 and 9, and the difference planes of step 5 would make a
 band's writes two entries a column.
 
+With step 8 PR 1 a frame of a view with per-frame measurements takes the codes route too, but into the drawer's own
+set, where its measurements fold; the bands keep the frames without them.
+
+### Step 8: per-frame measurements from the codes
+
+**8, PR 1: a measurement view keeps the codes path.** The quick measurements made on every frame the workers draw
+(`framestats::CHEAP`: maximum, minimum, peak-peak, mean, RMS, standard deviation, AC RMS) turned the codes path of a
+frame off (`draw_range`: `a.folds.is_empty()`), so every frame of a view with such a measurement was decoded to f32 on
+every channel. Now a frame drawn from its read-out words is measured from them too: the software trigger of the record
+(`wave::trigger_point_in`) and the statistics (`framestats::fold_frame_in`) read the samples through `wave::Samples`,
+which the decoded frame and the read-out words (`drawpipe/measure.rs`, `CodeSamples`) both give. From the words, the
+trigger source is decoded in the near window of the smoothed edge search (all of it only where the near search cannot
+decide, as `refine_lane` does for the drawing), the nearest-event fallback decodes its windows, and a measured
+channel's screen window is decoded in pieces of 4096 samples (16 KiB, in the first-level cache) whose sums continue in
+the same 8 lanes; the channels without a measurement are not decoded at all. The record's trigger point and its
+`[floor, ceil)` window stay (open questions 3 and 4 of the sizing), and the sums stay the f64 sums of the decoded volts
+(open question 5): the values are those of the decoded frame bit for bit, so `Behaviour: unchanged`. Integer sums over
+the codes in the band pass ("changed: rounding") are left for a later PR, once the column pass and the bands are in.
+Proof: host tests `ui/src/drawpipe/tests/codes_measure.rs`
+(`measuring_from_the_codes_equals_measuring_the_decoded_frame`: trigger point and statistics as bits, five layouts,
+four signals, six trigger and delay set-ups; `a_measurement_view_keeps_the_codes_path`: through the pipe with a decode
+that is off by a volt, so a decoded frame would show). Not verified on hardware.
+
+Left for step 8: the statistics from the shared column pass (step 4) and its bands (step 6) instead of a second walk
+over the measured window; the frame loop's own statistics of the queue route (`fastdraw::Fold`, `fast_plan`) go with
+that route.
+
 ## Open questions
 
 - How a record covering only part of the screen balances across bands.

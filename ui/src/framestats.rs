@@ -99,6 +99,12 @@ pub fn add_folds(a: &mut Folds, b: &Folds) {
     }
 }
 
+/// Lanes of the sums of `Values`.
+const L: usize = 8;
+
+/// Samples handed on in pieces (`Values::of_pieces`): calls its argument with each piece in order.
+type Pieces<'a> = &'a dyn Fn(&mut dyn FnMut(&[f32]));
+
 /// What `analyze_min` gives for the cheap measurements of `v`; None where it gives nothing (too few samples) or the
 /// record path would measure a filtered copy (a gap).
 struct Values {
@@ -110,29 +116,44 @@ struct Values {
 }
 
 impl Values {
+    /// `of_pieces` on the samples `v` at once (the tests' reference).
+    #[cfg(test)]
     fn of(v: &[f32], std: bool) -> Option<Values> {
-        if v.len() < 4 {
+        Values::of_pieces(&|each: &mut dyn FnMut(&[f32])| each(v), v.len(), std)
+    }
+
+    /// `of` on the `n` samples that `pieces` hands on in order, in pieces whose lengths are multiples of `L` but the
+    /// last's (`wave::Samples::pieces`), as often as it is called: each lane sums the same samples in the same order
+    /// as `of` on all of them at once, so the values are the same bit for bit. The extremes of the pieces combine
+    /// exactly: no NaN reaches a result (the sums are then not finite), and the samples of one channel cannot hold
+    /// both zeros (`oos_dsp::codes::volt` gives -0 only for the code at `zero` with no offset).
+    fn of_pieces(pieces: Pieces<'_>, n: usize, std: bool) -> Option<Values> {
+        if n < 4 {
             return None;
         }
         // the extremes (`fastdraw::min_max`, NEON), then the sums split over `L` lanes (vectorised): the same values as
         // `analyze_min` to about 1e-15 relative, the extremes exact. A NaN or infinity anywhere makes the sums not
         // finite (f32 samples cannot overflow an f64 sum): then None.
-        let (vmin, vmax) = crate::fastdraw::min_max(v);
-        const L: usize = 8;
         let (mut sum, mut sumsq) = ([0.0f64; L], [0.0f64; L]);
-        let (chunks, rest) = v.as_chunks::<L>();
-        for c in chunks {
-            for j in 0..L {
-                let y = c[j] as f64;
-                sum[j] += y;
-                sumsq[j] += y * y;
+        let mut ext: Option<(f32, f32)> = None;
+        pieces(&mut |v: &[f32]| {
+            let (lo, hi) = crate::fastdraw::min_max(v);
+            ext = Some(ext.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+            let (chunks, rest) = v.as_chunks::<L>();
+            for c in chunks {
+                for j in 0..L {
+                    let y = c[j] as f64;
+                    sum[j] += y;
+                    sumsq[j] += y * y;
+                }
             }
-        }
-        for (j, &x) in rest.iter().enumerate() {
-            sum[j] += x as f64;
-            sumsq[j] += x as f64 * x as f64;
-        }
-        let n = v.len() as f64;
+            for (j, &x) in rest.iter().enumerate() {
+                sum[j] += x as f64;
+                sumsq[j] += x as f64 * x as f64;
+            }
+        });
+        let (vmin, vmax) = ext?;
+        let n = n as f64;
         let avg = sum.iter().sum::<f64>() / n;
         let ms = sumsq.iter().sum::<f64>() / n;
         if !(avg.is_finite() && ms.is_finite()) {
@@ -148,27 +169,34 @@ impl Values {
             if var > 0.0 && avg * avg <= ONE_PASS * var {
                 var.sqrt()
             } else {
-                Self::std_two_pass(v, avg)
+                Self::std_two_pass_pieces(pieces, n, avg)
             }
         };
         Some(Values { vmax: vmax as f64, vmin: vmin as f64, avg, rms, std })
     }
 
     /// The standard deviation around `avg` in a second pass (`analyze_min`'s way).
+    #[cfg(test)]
     fn std_two_pass(v: &[f32], avg: f64) -> f64 {
-        const L: usize = 8;
+        Self::std_two_pass_pieces(&|each: &mut dyn FnMut(&[f32])| each(v), v.len() as f64, avg)
+    }
+
+    /// `std_two_pass` over the `n` samples of `pieces` (`of_pieces`).
+    fn std_two_pass_pieces(pieces: Pieces<'_>, n: f64, avg: f64) -> f64 {
         let mut d = [0.0f64; L];
-        let (chunks, rest) = v.as_chunks::<L>();
-        for c in chunks {
-            for j in 0..L {
-                let e = c[j] as f64 - avg;
-                d[j] += e * e;
+        pieces(&mut |v: &[f32]| {
+            let (chunks, rest) = v.as_chunks::<L>();
+            for c in chunks {
+                for j in 0..L {
+                    let e = c[j] as f64 - avg;
+                    d[j] += e * e;
+                }
             }
-        }
-        for (j, &x) in rest.iter().enumerate() {
-            d[j] += (x as f64 - avg) * (x as f64 - avg);
-        }
-        (d.iter().sum::<f64>() / v.len() as f64).sqrt()
+            for (j, &x) in rest.iter().enumerate() {
+                d[j] += (x as f64 - avg) * (x as f64 - avg);
+            }
+        });
+        (d.iter().sum::<f64>() / n).sqrt()
     }
 
     fn get(&self, k: Meas) -> f64 {
@@ -186,7 +214,15 @@ impl Values {
 
 /// Folds the cheap measurements of frame `f` into `folds`, on the samples the record path would measure. Returns
 /// whether the frame counted.
+#[cfg(test)]
 pub fn fold_frame(f: &Frame, m: &Model, folds: &mut Folds) -> bool {
+    fold_frame_in(f, f, m, folds)
+}
+
+/// `fold_frame` of the frame `f` (its fields) with the samples `s` of its channels: the decoded frame, or (on the
+/// deposit workers) its read-out words, decoded in pieces where they are measured (`wave::Samples`). The same samples
+/// give the same statistics, bit for bit.
+pub fn fold_frame_in(f: &Frame, s: &(impl crate::wave::Samples + ?Sized), m: &Model, folds: &mut Folds) -> bool {
     if folds.is_empty() {
         return false;
     }
@@ -199,8 +235,8 @@ pub fn fold_frame(f: &Frame, m: &Model, folds: &mut Folds) -> bool {
     if f.roll || f.scan || crate::compress::live(f) || crate::wave::drawn_as_record(f, m) {
         return false;
     }
-    let ti = crate::wave::trigger_point(f, m, n, window, t_first).unwrap_or(f.pre as f64);
-    let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
+    let ti = crate::wave::trigger_point_in(f, s, m, n, window, t_first).unwrap_or(f.pre as f64);
+    let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
     let i0 = (ti + t_first / f.dt).floor().max(0.0) as usize;
     let i1 = ((ti + (t_first + window) / f.dt).ceil().max(0.0) as usize).min(len);
     if i1 <= i0 + 1 || i1 - i0 <= n {
@@ -212,13 +248,15 @@ pub fn fold_frame(f: &Frame, m: &Model, folds: &mut Folds) -> bool {
         if f.envelope && needs_samples(*k) {
             continue;
         }
-        let v = &f.ch[*c];
-        if v.len() < 2 || i1 > v.len() {
+        let l = s.len(*c);
+        if l < 2 || i1 > l {
             continue;
         }
         let std =
             m.meas.iter().any(|(x, y)| *y == crate::model::WaveId::Ch(*c) && matches!(x, Meas::StdDev | Meas::VrmsAc));
-        let vals = cache[*c].get_or_insert_with(|| Values::of(&v[i0..i1], std));
+        let vals = cache[*c].get_or_insert_with(|| {
+            Values::of_pieces(&|each: &mut dyn FnMut(&[f32])| s.pieces(*c, i0..i1, each), i1 - i0, std)
+        });
         if let Some(x) = vals.as_ref().map(|s| s.get(*k)).filter(|x| x.is_finite()) {
             fold.push(x);
             counted = true;
