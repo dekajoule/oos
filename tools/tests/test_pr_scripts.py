@@ -377,6 +377,17 @@ class PullRequests(unittest.TestCase):
         self.pull(["ui/src/board/dho/tests_of_mine.rs"])
         self.assertEqual(self.gate()["unit"], "pending", "a name that only begins like a test file")
 
+    def test_system_sources_need_a_scope_and_hardware_label(self):
+        for path in ("ui/system/src/clock.rs", "ui/system/src/mdns/net.rs"):
+            self.pull([path], title="Refactor: system", body="Behaviour: unchanged")
+            self.ci(calibrated=True, live=True)
+            self.assertEqual(self.gate()["unit"], "pending", path)
+            self.assertIn("risk/hardware", self.labels(), path)
+        for path in ("ui/system/tests/memory.rs", "ui/system/src/net/tests.rs", "ui/system/src/net_tests.rs"):
+            self.pull([path])
+            self.assertEqual(self.gate()["unit"], "success", path)
+            self.assertNotIn("risk/hardware", self.labels(), path)
+
     def test_equal_programs_for_the_scope(self):
         self.pull(["hal/src/dho/seq.rs", "fpgad/Cargo.toml"])
         self.ci(scope="success")
