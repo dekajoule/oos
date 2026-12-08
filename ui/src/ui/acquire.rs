@@ -305,17 +305,20 @@ struct StepTake {
     /// records the screen took for its readers only, not in `got`: the deposit workers draw them with their batch and
     /// their merge brings them (`Frame::drawn`)
     tapped: usize,
+    /// of `tapped`, the records the screen drew as the stand-in for their batch (`Ui::step_commit`): the step's merge
+    /// brought no batch while the workers still drew theirs, under minimum persistence. Counted by the batch, not here
+    stood_in: usize,
     /// nanoseconds from feeding the oldest batch the step merged to the merge (`Merged::oldest`)
     latency: Option<u64>,
 }
 
 impl StepTake {
     /// What the step's picture shows (`stages::Picture::of`): `fresh` when a newly acquired frame was drawn, not only
-    /// folded into the Average or read again; `late` when the workers still held a batch, or when newly acquired
-    /// frames were only folded and wait for the next record to show in the picture.
+    /// folded into the Average or read again, or a record stood in for its batch; `late` when the workers still held
+    /// a batch, or when newly acquired frames were only folded and wait for the next record to show in the picture.
     fn picture(&self) -> (bool, bool) {
         let drawn = self.got - self.folded;
-        let fresh = drawn > self.reread - self.folded_reread;
+        let fresh = drawn > self.reread - self.folded_reread || self.stood_in > 0;
         (fresh, self.late || (!fresh && self.folded > self.folded_reread))
     }
 
@@ -639,6 +642,7 @@ impl Ui {
             late: false,
             latency: None,
             tapped: 0,
+            stood_in: 0,
         };
         if !fast {
             if let Some(p) = crate::drawpipe::pipe() {
@@ -654,7 +658,7 @@ impl Ui {
         self.step_records(&mut take, k, dt_wall, hw_seg);
         // a record the workers draw drew nothing here: under a new view the held picture is drawn again, as when no
         // record came
-        self.redraw_held(take.got);
+        self.redraw_held(take.got + take.stood_in);
         if take.renew == Renew::Keep {
             self.seen.unaged = 0.0;
         }
@@ -950,10 +954,23 @@ impl Ui {
         // the deposit workers draw this record with its batch (`Frame::drawn`): here it is the record for the other
         // readers, and their merge brings it into the picture
         let tapped = rec.raw.as_ref().is_some_and(|r| r.frame.drawn);
+        // ... unless the step's merge brought no batch while the workers still draw theirs (`StepTake::late`) and the
+        // picture is replaced by the next record (minimum persistence, nothing drawn yet this step): the screen draws
+        // this copy as the stand-in for its batch, as the early-newest route did. The barrier shows a batch only
+        // whole, so a step whose batch is a little late kept the last picture (unit 2026-12-08: up to 15 % late steps
+        // once every view drew the newest inside its batch). The merge that brings the batch replaces the stand-in
+        // (`Pipe::merge` swaps its maps in): the record is drawn into the picture of that step once, and counted by
+        // the batch only (`StepTake::stood_in`).
+        let stand_in = tapped
+            && take.late
+            && take.renew == Renew::Clear
+            && PERSIST[self.m.persist].1 == 0.0
+            && self.fast_ok()
+            && self.m.acq != AcqMode::Average;
         // the picture of this step is every frame of it (the fast path's and this record), cleared or aged once
         // before the first of them. Not for a record the workers draw: the merge that brings it renews the picture
         // (`Pipe::merge`), and until then the picture held stays, as on a step without a record
-        if !tapped {
+        if !tapped || stand_in {
             let renew = std::mem::replace(&mut take.renew, Renew::Keep);
             self.ph.renew(renew);
             self.phz.renew(renew);
@@ -969,11 +986,13 @@ impl Ui {
         // (in Average the record is the blended average, drawn as the record path draws it)
         let from_frame = self.fast_ok() && self.m.acq != AcqMode::Average;
         let frame = rec.raw.as_ref().filter(|_| from_frame).map(|r| r.frame.clone());
-        if tapped {
+        if tapped && !stand_in {
             // their merge brings it (above)
         } else if let Some(f) = frame {
-            let stats = crate::drawpipe::Stats { edges: &mut self.fast.edges, off: &mut self.fast.off };
-            crate::drawpipe::draw_frame(&mut self.ph, &self.m, &f, Some(stats));
+            // a stand-in's trigger statistics are counted with its batch
+            let stats =
+                (!stand_in).then_some(crate::drawpipe::Stats { edges: &mut self.fast.edges, off: &mut self.fast.off });
+            crate::drawpipe::draw_frame(&mut self.ph, &self.m, &f, stats);
             if self.m.zoom {
                 let zm = self.zoom_draw_model();
                 crate::drawpipe::draw_frame(&mut self.phz, &zm, &f, None);
@@ -997,6 +1016,7 @@ impl Ui {
         self.cleared = false;
         if tapped {
             take.tapped += 1;
+            take.stood_in += stand_in as usize;
         } else {
             take.got += 1;
         }
@@ -1094,8 +1114,8 @@ impl Ui {
         // minimum persistence shows the frames of this step alone: their number grades the picture (`picture_ref`)
         if persist != 0.0 {
             self.grade.frames = 0;
-        } else if take.got > take.folded {
-            self.grade.frames = (take.got - take.folded) as u32;
+        } else if take.got + take.stood_in > take.folded {
+            self.grade.frames = (take.got + take.stood_in - take.folded) as u32;
         }
         if take.took() {
             if !std::mem::take(&mut self.seen.forced) {
@@ -1766,6 +1786,7 @@ mod rate_tests {
                 late: false,
                 latency: None,
                 tapped: 0,
+                stood_in: 0,
             };
             ui.step_rates(&take, 0.02, 1.0);
             assert!((ui.seen.rec_iv - 0.37).abs() < 1e-12);
@@ -1787,6 +1808,7 @@ mod rate_tests {
             late,
             latency: None,
             tapped: 0,
+            stood_in: 0,
         };
         // a drawn new frame; one read again only; nothing
         assert_eq!(take(1, 0, 0, 0, false).picture(), (true, false));
@@ -1799,6 +1821,8 @@ mod rate_tests {
         assert_eq!(take(1, 1, 1, 1, false).picture(), (false, false));
         assert_eq!(take(2, 2, 1, 1, false).picture(), (false, false));
         assert_eq!(take(3, 1, 1, 1, false).picture(), (true, false));
+        // a record that stood in for its batch, still drawn by the workers: new, and their batch still late
+        assert_eq!(StepTake { tapped: 1, stood_in: 1, ..take(0, 0, 0, 0, true) }.picture(), (true, true));
     }
 
     #[test]
@@ -1823,6 +1847,7 @@ mod rate_tests {
             late: false,
             latency: None,
             tapped: 0,
+            stood_in: 0,
         };
         // Empty polls between the request and the capture must retain the exclusion.
         ui.step_rates(&take, 0.02, 1.0);

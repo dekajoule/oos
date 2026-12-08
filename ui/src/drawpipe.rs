@@ -15,7 +15,8 @@
 //! decision 3). It never iterates the frames, and never waits for the workers.
 //!
 //! The picture is the one of `draw_frame` on every frame, one by one: the workers run it on the frames of a batch, its
-//! newest included (`Pipe::admits_newest`; the UI keeps a copy of the newest as the record for its other readers). A
+//! newest included (`Pipe::admits_newest`; the UI keeps a copy of the newest as the record for its other readers, and
+//! under minimum persistence draws it as the stand-in for its batch in a step whose merge brings none). A
 //! batch whose workers are still busy, frames of older settings and maps of
 //! an older mapping are dropped and counted (`board::pipe::Counters`). So that the first of these stays rare, the
 //! workers measure what a frame costs them and admit a batch before the acquisition thread arms it (`admit`, ADR
