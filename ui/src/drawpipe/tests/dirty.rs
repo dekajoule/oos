@@ -194,6 +194,38 @@ fn a_view_change_a_stop_and_the_average_leave_no_counts_behind() {
     }
 }
 
+// Break it catches: a fold that moves a set's counts but not the rows they are in (`Acc::add`: the batch published
+// into the set for the screen, a drawer's set staged into another's), so a merge adds only part of what is held: two
+// batches at different rows held for one merge, lines in bands and Dots in the drawers' own sets, with the zoom, under
+// minimum persistence (the picture swapped in whole) and infinite persistence (added over the rows of the set).
+#[test]
+fn batches_held_for_one_merge_keep_their_rows() {
+    let ((w, h), (zw, zh)) = ((970, 448), (970, 200));
+    let (mask, n, frames) = (3u32, 70_312u32, 6);
+    let batches: Vec<_> = [0.6, -0.9].iter().map(|&o| frames_of(mask, n, frames, &around(o, 0.15, true))).collect();
+    let views = [(0, false), (2, false), (0, true), (4, true)];
+    for ((workers, dots), persist) in views.into_iter().flat_map(|v| [(v, Renew::Clear), (v, Renew::Keep)]) {
+        let at = format!("workers {workers} dots {dots} {persist:?}");
+        let m = view(1e-5, mask, dots);
+        let zm = zoom_of(&m, 2e-6, 1e-6);
+        let pipe = Pipe::start(workers, false, fresh());
+        pipe.set_view_zoom(Some(&m), w, h, Some((&zm, zw, zh)));
+        let (mut want, mut wantz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
+        for (bytes, fb, s, p) in &batches {
+            feed_whole(&pipe, (bytes, *fb, s, p), frames);
+            add_into(&mut want, &reference(bytes, *fb, s, p, &m, w, h).0);
+            add_into(&mut wantz, &reference(bytes, *fb, s, p, &zm, zw, zh).0);
+        }
+        let (mut ph, mut phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
+        let got = pipe.merge(&mut ph, Some(&mut phz), &mut { persist }, &mut [0; 4], &mut (0.0, 0.0));
+        assert_eq!(got.frames, 2 * frames as u64, "{at}: both batches in one merge");
+        for c in 0..NCH {
+            assert!(ph.map[c] == want.map[c], "{at}: CH{}", c + 1);
+            assert!(phz.map[c] == wantz.map[c], "{at}: zoom CH{}", c + 1);
+        }
+    }
+}
+
 /// The fold cost per batch on the host: a batch's maps added into another set and that set cleared for reuse, over
 /// every block (`add_map`, `clear_map`, the passes before step 5) against over the rows the batch drew (`add_rows`,
 /// `clear_rows`), four channels 970 x 448. A sparse trace (a sine of 0.2 V, 1 V/div) covers about 6 % of the rows, a
