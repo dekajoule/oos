@@ -142,7 +142,7 @@ fn run(v: &View, phase_us: u64, locked: bool) -> Model {
         // the first record after the arm
         let first = (call.saturating_sub(phase_us)).div_ceil(v.trigger_us) * v.trigger_us + phase_us + record_us;
         let fill = if locked {
-            plan::planned_fill(&p, Some(due), first, read_cost.plan(1))
+            plan::planned_fill(&p, Some(due), first, read_cost.plan(1), PERIOD_US)
         } else {
             let wait = (25_000u64).min(due.saturating_sub(call).saturating_sub(record_us));
             oos_hal::dho::seq::Fill { wait_us: wait, hold: false, frame_ns: 0, least_us: 0 }

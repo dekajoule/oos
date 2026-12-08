@@ -424,8 +424,10 @@ called, and plans the fill when the first record is there (`seq::acquire_batch_p
 time left to the deadline less the read of the records in the ring as measured (`plan::ReadCost`: a record's share of
 the reads of the same settings, from the end of the fill to the end of the read-out, the mean and twice the mean
 deviation), taken off as the records come (`seq::Fill::end_us`), at least 4 ms, the deadline at most 50 ms after the
-first record. A read is as long as its records: raw, their bytes over the C2H stream; compressed, the play of every
-sample, so that a batch of some hundred compressed 70 k records at 5 us/div reads for longer than a 30.8 ms step
+first record, or one screen step where a step is longer (a panel below some 60 Hz), so that a batch aimed a step
+ahead takes at least that step and the aim of one step a batch does not run ahead of the steps. A read is as long
+as its records: raw, their bytes over the C2H stream; compressed, the play of every sample, so that a batch of some
+hundred compressed 70 k records at 5 us/div reads for longer than a 30.8 ms step
 (assumed from the unit's Dots Auto: 110 records a batch at 16.5 batches a second with the 25 ms fill, not measured
 alone). A read planned as the last batch's, whatever the records the fill then gathers, aimed such batches two steps
 ahead and gave pictures of 66 to 264 records at 13.8 a second (DHO924S, 2026-12-08). The fill

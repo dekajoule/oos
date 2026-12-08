@@ -768,27 +768,31 @@ fn the_planned_fill_is_what_is_left_to_the_slot() {
     use oos_hal::dho::seq::Fill;
     let p = |tdiv_s: f64| oos_hal::dho::hz::prep(3, (tdiv_s * 1e15) as i128, 100_000, 0);
     let fast = p(1e-6);
+    const STEP_US: u64 = 31_000;
     let rule = plan::FILL_MS * 1000;
     let held = |wait_us, frame_ns| Fill { wait_us, hold: true, frame_ns, least_us: plan::FILL_MIN_US };
     let cold = (2_000, 0);
     let no_target = Fill { wait_us: rule, hold: false, frame_ns: 0, least_us: 0 };
-    assert_eq!(plan::planned_fill(&fast, None, 7, cold), no_target, "no target: the rule");
+    assert_eq!(plan::planned_fill(&fast, None, 7, cold, STEP_US), no_target, "no target: the rule");
     // due at 31 ms, the first record at 3 ms, a read of 2 ms: 26 ms, held
-    assert_eq!(plan::planned_fill(&fast, Some(31_000), 3_000, cold), held(26_000, 0));
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 3_000, cold, STEP_US), held(26_000, 0));
     // the same slot with the first record 9 ms late: the fill is shorter by that, the read stays at the slot
-    assert_eq!(plan::planned_fill(&fast, Some(31_000), 12_000, cold), held(17_000, 0));
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 12_000, cold, STEP_US), held(17_000, 0));
     let least = held(plan::FILL_MIN_US, 0);
-    assert_eq!(plan::planned_fill(&fast, Some(31_000), 40_000, cold), least, "past due: the least");
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 40_000, cold, STEP_US), least, "past due: the least");
     let most = held(plan::SLOT_MAX_US, 0);
-    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, cold), most, "far due: the most");
+    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, cold, STEP_US), most, "far due: the most");
+    // a step longer than the most (a 20 Hz panel: 150 ms) is the most: a batch aimed a step ahead takes its step, so
+    // one aim a batch does not run ahead of the steps
+    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, cold, 150_000), held(150_000, 0), "a long step");
     // a read of 0.3 ms a record: the slot 28 ms after the first record, less 0.3 ms for each record in the ring, so
     // that with 40 the fill ends at 16 ms and their read at the slot; not below the least
-    let f = plan::planned_fill(&fast, Some(31_000), 3_000, (0, 300_000));
+    let f = plan::planned_fill(&fast, Some(31_000), 3_000, (0, 300_000), STEP_US);
     assert_eq!(f, held(28_000, 300_000));
     assert_eq!((f.end_us(1), f.end_us(40), f.end_us(100)), (27_700, 16_000, plan::FILL_MIN_US));
     // a record as long as the rule's wait has no slot and no fill
     let none = Fill { wait_us: 0, hold: false, frame_ns: 0, least_us: 0 };
-    assert_eq!(plan::planned_fill(&p(5e-3), Some(31_000), 0, (0, 0)), none);
+    assert_eq!(plan::planned_fill(&p(5e-3), Some(31_000), 0, (0, 0), STEP_US), none);
 }
 
 // Break it catches (#998): a read cost that keeps another settings' reads, plans the mean alone (half the reads late),

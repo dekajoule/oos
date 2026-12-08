@@ -235,8 +235,10 @@ pub(super) fn fill_wait_ms(p: &hz::Params) -> u64 {
 #[cfg(any(target_os = "linux", test))]
 pub(super) const FILL_MIN_US: u64 = 4_000;
 
-/// Longest fill planned against a slot (`planned_fill`): two of the rule's waits, more than a screen step at 25 Hz
-/// and up, so a batch armed early waits for its step's slot instead of reading early.
+/// Longest fill planned against a slot (`planned_fill`), unless a screen step is longer: two of the rule's waits,
+/// more than a step at 25 Hz and up, so a batch armed early waits for its step's slot instead of reading early. A
+/// longer step (a panel below some 60 Hz) raises it to the step, so a batch aimed a step ahead takes at least that
+/// step, and the aim (`Ledger::step_for`, one step a batch) does not run ahead of the steps.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const SLOT_MAX_US: u64 = 2 * FILL_MS * 1000;
 
@@ -246,19 +248,26 @@ pub(super) const SLOT_MAX_US: u64 = 2 * FILL_MS * 1000;
 /// that a late first record shortens the fill instead of moving the read. The fill then ends the planned read
 /// (`read`: `ReadCost::plan`, a fixed time and one a record) before that, at the batch's slot, and holds to it when the
 /// ring is full sooner, so the batch reads at the same place in every step and holds the records of one step's time
-/// (at least `FILL_MIN_US`; the slot at most `SLOT_MAX_US` after the first record). The read of the records in the
-/// ring is taken off as they come (`seq::Fill::end_us`): a read as long as its records (live compression, where the
-/// FPGA plays every sample) does not take a fill planned with the read of a smaller batch past the slot. Without a
-/// target (no admission, no published step clock), or where one record lasts as long as the rule's wait
-/// (`fill_wait_ms` is 0), the rule as before: 25 ms, or none, not held.
+/// (at least `FILL_MIN_US`; the slot at most `SLOT_MAX_US`, or the step `step_us` where that is longer, after the
+/// first record). The read of the records in the ring is taken off as they come (`seq::Fill::end_us`): a read as long
+/// as its records (live compression, where the FPGA plays every sample) does not take a fill planned with the read of a
+/// smaller batch past the slot. Without a target (no admission, no published step clock), or where one record lasts as
+/// long as the rule's wait (`fill_wait_ms` is 0), the rule as before: 25 ms, or none, not held.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn planned_fill(p: &hz::Params, due_us: Option<u64>, now_us: u64, read: (u64, u64)) -> seq::Fill {
+pub(super) fn planned_fill(
+    p: &hz::Params,
+    due_us: Option<u64>,
+    now_us: u64,
+    read: (u64, u64),
+    step_us: u64,
+) -> seq::Fill {
     let rule = fill_wait_ms(p) * 1000;
     let (fixed_us, frame_ns) = read;
     match due_us {
         Some(due) if rule > 0 => {
+            let most = SLOT_MAX_US.max(step_us);
             let left = due.saturating_sub(now_us).saturating_sub(fixed_us);
-            seq::Fill { wait_us: left.clamp(FILL_MIN_US, SLOT_MAX_US), hold: true, frame_ns, least_us: FILL_MIN_US }
+            seq::Fill { wait_us: left.clamp(FILL_MIN_US, most), hold: true, frame_ns, least_us: FILL_MIN_US }
         }
         _ => seq::Fill { wait_us: rule, hold: false, frame_ns: 0, least_us: 0 },
     }
@@ -271,6 +280,7 @@ pub(super) fn planned_fill(p: &hz::Params, due_us: Option<u64>, now_us: u64, rea
 pub(super) struct Slot {
     due_us: Option<u64>,
     read: (u64, u64),
+    step_us: u64,
     held: std::cell::Cell<Option<(u64, seq::Fill)>>,
 }
 
@@ -279,12 +289,13 @@ impl Slot {
     /// The slot of the batch `armed` with the settings `stamp`, its acquisition called at `now_us`.
     pub(super) fn new(armed: &Armed, stamp: u64, now_us: u64) -> Slot {
         let due_us = armed.source_left_ns().map(|left| now_us + left / 1000);
-        Slot { due_us, read: armed.read.plan(stamp), held: Default::default() }
+        let step_us = crate::pacing::period_ns() / 1000;
+        Slot { due_us, read: armed.read.plan(stamp), step_us, held: Default::default() }
     }
 
     /// The fill of a batch of the record `p`, its first record there at `now_us`.
     pub(super) fn fill(&self, p: &hz::Params, now_us: u64) -> seq::Fill {
-        let f = planned_fill(p, self.due_us, now_us, self.read);
+        let f = planned_fill(p, self.due_us, now_us, self.read, self.step_us);
         self.held.set(f.hold.then_some((now_us, f)));
         f
     }
