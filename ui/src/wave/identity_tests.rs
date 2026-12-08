@@ -130,3 +130,73 @@ fn only_publish_hw_writes_the_acquisition_identity() {
                   let mut v = lock(&self.view);\nv.stamp = 4;";
     assert_eq!(writes(&production(sample)), [2, 3, 4, 5, 6, 8]);
 }
+
+fn frame(stamp: u64, seq: u64) -> crate::board::Frame {
+    let (n, dt) = (12_500, 0.8e-9);
+    crate::board::Frame {
+        stamp,
+        seq,
+        dt,
+        pre: n / 2,
+        ch: [vec![0.5; n], Vec::new(), Vec::new(), Vec::new()],
+        acq: (1.0 / dt, n),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn earlier_settings_cannot_refill_the_view_published_on_run_release() {
+    use super::{Model, Rng, Source};
+
+    let shared: crate::board::HwShared = Default::default();
+    let mut source = Source::Hw { shared: shared.clone(), seen: 0 };
+    let counters = Box::leak(Box::new(crate::board::pipe::Counters::default()));
+    let pipe = crate::drawpipe::Pipe::start(0, false, counters);
+    let mut m = Model::default();
+    for (i, ch) in m.ch.iter_mut().enumerate() {
+        ch.on = i == 0;
+    }
+    m.dots = false.into();
+    source.hw_hold(&mut m, false, 1, false, false, |m| pipe.set_view(Some(m), 970, 448));
+    let old = frame(m.hw_stamp, 1);
+    let previous_view = pipe.admits_newest(&old).expect("the old view accepts its own record");
+
+    source.hw_hold(&mut m, true, 1, false, false, |_| panic!("STOP must keep the previous view"));
+    m.trig_level += 1.0;
+    source.hw_hold(&mut m, false, 1, false, false, |m| pipe.set_view(Some(m), 970, 448));
+    let current = frame(m.hw_stamp, 2);
+    let released_view = pipe.admits_newest(&current).expect("the released view accepts its own record");
+    assert_ne!(released_view, previous_view);
+    assert_eq!(pipe.admits_newest(&old), None, "a late old record can refill the released view");
+
+    shared.lock().unwrap().queue.push_back(old);
+    let mut rng = Rng::new(1);
+    assert!(source.acquire(&m, 0.01, &mut rng).is_none(), "the screen accepted the late old record");
+    shared.lock().unwrap().queue.push_back(current);
+    assert!(source.acquire(&m, 0.01, &mut rng).is_some(), "the screen rejected the current record");
+}
+
+#[test]
+fn an_old_single_completion_cannot_stop_a_newer_request() {
+    use super::{RunState, Source};
+    use crate::ui::{key, Ui};
+
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.key(key::SINGLE);
+    ui.step(0.05);
+    let old = ui.m.hw_stamp;
+    ui.key(key::SINGLE);
+    ui.step(0.05);
+    let current = ui.m.hw_stamp;
+    assert_ne!(current, old, "SINGLE must publish a new identity on rearm");
+    assert_eq!(ui.m.run, RunState::Run);
+
+    shared.lock().unwrap().queue.push_back(frame(old, 1));
+    ui.step(0.05);
+    assert_eq!(ui.m.run, RunState::Run, "the older completion stopped the current SINGLE");
+
+    shared.lock().unwrap().queue.push_back(frame(current, 2));
+    ui.step(0.05);
+    assert_eq!(ui.m.run, RunState::Stop, "the current completion must stop its SINGLE");
+}
