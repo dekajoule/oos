@@ -302,6 +302,7 @@ fn run(job: Job) -> Done {
 impl Ui {
     /// The key of a fold of channel `c` of `rec` with the test's settings.
     pub(super) fn bw_key(&self, rec: &Record, c: usize) -> Key {
+        let rec = self.bw_record(rec);
         let range = self.bw_range(rec, c);
         let (held, dt) = match (range, &rec.raw) {
             (Some((i0, i1)), Some(r)) => (Some(Held::Frame(Arc::downgrade(&r.frame), i0, i1)), r.frame.dt),
@@ -311,7 +312,7 @@ impl Ui {
             Key { src: WaveId::Ch(c), stamp: self.m.hw_stamp, held, dt, bins: self.m.bw_bins, hint: self.m.bw_hint };
         // Reuse the request epoch of a fold of these exact retained samples, rather than naming the same
         // capture after a knob change as a different fold. The bounded lists hold keys, not sample copies.
-        if key.retained(&self.m, self.last[0].as_ref()) {
+        if key.retained(&self.m, Self::bw_capture(&self.m, &self.history, &self.stop).or(self.last[0].as_ref())) {
             let bg = &self.azr.bw_bg;
             for old in bg
                 .out
@@ -349,7 +350,9 @@ impl Ui {
         // a query that waited keeps the record it asked about first, while its settings are the model's: in RUN newer
         // captures do not move it on. Only when its samples are gone before they were folded does it take the newest
         if let Some(super::super::scpi_operations::Awaited::Bandwidth(key)) = self.query_asked() {
-            if key.src == id && key.current(&self.m, self.last[0].as_ref()) {
+            if key.src == id
+                && key.current(&self.m, Self::bw_capture(&self.m, &self.history, &self.stop).or(self.last[0].as_ref()))
+            {
                 if let Some(f) = done(&key) {
                     return Ok(f.out.as_ref().map(|m| Cow::Borrowed(&m.response)));
                 }
@@ -412,7 +415,7 @@ impl Ui {
     pub(super) fn bw_settings_changed(&mut self) {
         self.azr.bw = None;
         let m = &self.m;
-        let retained = self.last[0].as_ref();
+        let retained = Self::bw_capture(&self.m, &self.history, &self.stop).or(self.last[0].as_ref());
         let bg = &mut self.azr.bw_bg;
         bg.cancel_if(|k| !k.current(m, retained));
         bg.release_page(|k| !k.page(m, retained));
@@ -425,6 +428,7 @@ impl Ui {
     /// goes out when it can (`bw_send_page`). A record too short is said at once.
     pub(super) fn bw_update(&mut self, rec: &Record) {
         let c = self.m.bw_src.min(NCH - 1);
+        let rec = self.bw_record(rec);
         let range = self.bw_range(rec, c);
         let n = range.map_or(rec.ch[c].len(), |(i0, i1)| i1 - i0);
         if n < 1000 {
@@ -451,7 +455,7 @@ impl Ui {
     /// page's is dropped.
     fn bw_send_page(&mut self) {
         let m = &self.m;
-        let retained = self.last[0].as_ref();
+        let retained = Self::bw_capture(&self.m, &self.history, &self.stop).or(self.last[0].as_ref());
         let bg = &mut self.azr.bw_bg;
         bg.newest = bg.newest.take().filter(|j| j.key.page(m, retained));
         let Some(key) = bg.newest.as_ref().map(|j| j.key.clone()) else { return };
@@ -481,7 +485,7 @@ impl Ui {
     /// then the page's newest.
     pub(in crate::ui) fn bw_poll(&mut self) {
         let m = &self.m;
-        let retained = self.last[0].as_ref();
+        let retained = Self::bw_capture(&self.m, &self.history, &self.stop).or(self.last[0].as_ref());
         let bg = &mut self.azr.bw_bg;
         bg.cancel_if(|k| !k.current(m, retained));
         bg.asked.retain(|k| k.current(m, retained));
@@ -508,7 +512,8 @@ impl Ui {
     /// came meanwhile: so a polling client cannot keep the page from showing a result in RUN.
     fn bw_take(&mut self, done: Done, page: bool) {
         let Ok(out) = done.out else { return };
-        if !done.key.current(&self.m, self.last[0].as_ref()) {
+        let retained = Self::bw_capture(&self.m, &self.history, &self.stop).or(self.last[0].as_ref());
+        if !done.key.current(&self.m, retained) {
             return;
         }
         let bg = &mut self.azr.bw_bg;
@@ -517,7 +522,7 @@ impl Ui {
         if newest {
             bg.newest = None;
         }
-        let shown = (page || newest || bg.yielded) && done.key.page(&self.m, self.last[0].as_ref());
+        let shown = (page || newest || bg.yielded) && done.key.page(&self.m, retained);
         let done_list = &mut bg.done;
         done_list.retain(|f| f.key != done.key);
         if done_list.len() >= KEPT {
@@ -705,7 +710,7 @@ mod tests {
     fn stopped_bandwidth_fold_survives_horizontal_scale() {
         for earlier in [false, true] {
             let shared: crate::board::HwShared = Default::default();
-            let mut ui = Ui::new(Source::Hw { shared, seen: 0 });
+            let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
             ui.m.view = AView::Step;
             ui.m.run = RunState::Run;
             (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
@@ -721,23 +726,62 @@ mod tests {
                 ui.now += 1.0;
             }
             let b = square(2 * FACTS_SAMPLES, 61.1);
-            let rec = record(square(2000, 50.7), 1e-9, Some((b.clone(), 1e-9)));
+            let mut rec = record(square(2000, 50.7), 1e-9, Some((b.clone(), 1e-9)));
+            Arc::get_mut(&mut rec.raw.as_mut().unwrap().frame).unwrap().acq = (1e9, 10_000_000);
             let frame = rec.raw.as_ref().unwrap().frame.clone();
             ui.last[0] = Some(rec.clone());
             ui.bw_update(&rec);
             let job = jobs.try_recv().expect("B in flight");
             ui.m.run = RunState::Stop;
             ui.step(0.05);
+            shared.lock().unwrap().final_ack = 1;
+            ui.step(0.05);
+            ui.step(0.05);
+            assert!(ui.stop.final_until.is_none());
+            assert!(ui.stop.ti_off.is_some());
             let stamp = ui.m.hw_stamp;
-            ui.adjust(Item::HScale, 1);
+            let retained = |ui: &Ui| {
+                assert!(Arc::ptr_eq(&ui.stop.raw.as_ref().unwrap().raw.as_ref().unwrap().frame, &frame));
+            };
+            retained(&ui);
+            ui.adjust(Item::HScale, -1);
             ui.step(0.05);
             assert_ne!(ui.m.hw_stamp, stamp, "new requested settings");
-            assert!(Arc::ptr_eq(&ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame, &frame));
+            let replay = |envelope, seq| crate::board::Frame {
+                seq,
+                dt: 2e-9,
+                fixed_ti: Some(1000.0),
+                envelope,
+                acq: (1e9, 10_000_000),
+                ch: [square(2000, 23.7), Vec::new(), Vec::new(), Vec::new()],
+                ..Default::default()
+            };
+            assert!(shared.lock().unwrap().keep_replay(replay(false, 2)));
+            ui.step(0.05);
+            retained(&ui);
+            assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, 2);
+            assert!(!job.stop.load(Ordering::Relaxed), "the raw view must not cancel B");
+            assert!(ui.azr.bw_bg.busy());
+            let (samples, dt) = ui.bw_samples(WaveId::Ch(0)).unwrap();
+            assert_eq!(samples, b.as_slice());
+            assert_eq!(dt, 1e-9);
             results.send(run(job)).unwrap();
             ui.step(0.05);
-            assert_eq!(shown_rise(&ui), Some(rise_of(&b)), "B is still measurable");
+            assert_eq!(shown_rise(&ui), Some(rise_of(&b)), "B is still measurable in the raw view");
             let fact = ui.bw_fact(WaveId::Ch(0)).expect("the same retained fold");
             assert_eq!(fact.map(|r| r.rise), Some(rise_of(&b)));
+            assert_eq!(ui.fact_bandwidth("RISE", &[WaveId::Ch(0)]), Ok(rise_of(&b)));
+            assert!(ui.azr.bw_info.contains(&si_short(1e9, "Sa/s")));
+            assert!(ui.azr.bw_info.contains(&fmt_count(b.len() as f64)));
+            ui.adjust(Item::HScale, 1);
+            ui.step(0.05);
+            assert!(shared.lock().unwrap().keep_replay(replay(true, 3)));
+            ui.step(0.05);
+            retained(&ui);
+            assert!(Arc::ptr_eq(&ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame, &frame));
+            assert_eq!(shown_rise(&ui), Some(rise_of(&b)));
+            assert_eq!(ui.fact_bandwidth("RISE", &[WaveId::Ch(0)]), Ok(rise_of(&b)));
+            assert!(!ui.azr.bw_bg.busy());
             for _ in 0..20 {
                 ui.step(0.05);
             }

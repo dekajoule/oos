@@ -95,6 +95,17 @@ impl Ui {
         true
     }
 
+    /// Bandwidth folds the captured raw samples, not a window read later for drawing in STOP.
+    fn bw_capture<'a>(m: &Model, history: &records::History, stop: &'a acquire::Stop) -> Option<&'a Record> {
+        stop.raw.as_ref().filter(|r| {
+            m.run == RunState::Stop && history.pos.is_none() && r.raw.as_ref().is_some_and(|raw| !raw.frame.envelope)
+        })
+    }
+
+    fn bw_record<'a>(&'a self, rec: &'a Record) -> &'a Record {
+        Self::bw_capture(&self.m, &self.history, &self.stop).unwrap_or(rec)
+    }
+
     /// Where the samples the test folds for channel `c` lie in the record's hardware frame (first, end): the whole frame
     /// when there is one (the longer, the finer the folding), else the window the measurements take; None for the
     /// screen record.
@@ -107,7 +118,8 @@ impl Ui {
     }
 
     /// The samples the test folds for channel `c`, borrowed from the record (`bw_range`).
-    pub(super) fn bw_wave<'a>(&self, rec: &'a Record, c: usize) -> (&'a [f32], f64) {
+    pub(super) fn bw_wave<'a>(&'a self, rec: &'a Record, c: usize) -> (&'a [f32], f64) {
+        let rec = self.bw_record(rec);
         match (self.bw_range(rec, c), &rec.raw) {
             (Some((i0, i1)), Some(r)) => (&r.frame.ch[c][i0..i1], r.frame.dt),
             _ => (&rec.ch[c], rec.dt),
