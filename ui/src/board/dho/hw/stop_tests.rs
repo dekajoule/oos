@@ -36,16 +36,21 @@ impl oos_hal::dho::bus::Bus for FaultBar {
     }
 }
 
-/// The simulated C2H stream, its transfers counted, and failing while `fail` is set.
+/// The simulated C2H stream, its transfers counted, and failing while `fail` is set; `during` runs at each transfer
+/// (the screen acting while the thread reads).
 struct FaultStream {
     inner: oos_hal::dho::sim::Stream,
     fail: bool,
     reads: usize,
+    during: Option<Box<dyn FnMut()>>,
 }
 
 impl std::io::Read for FaultStream {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         self.reads += 1;
+        if let Some(f) = self.during.as_mut() {
+            f();
+        }
         match self.fail {
             true => Err(std::io::ErrorKind::TimedOut.into()),
             false => self.inner.read(b),
@@ -94,7 +99,7 @@ fn fixture_with_period(period: Option<i128>) -> Loop<FaultPort> {
     let out = Arc::new(std::sync::Mutex::new(Shared { want: Some(want.clone()), ..Shared::default() }));
     let hw = port::Hw {
         bar: FaultBar { inner: bar, hide_stopped: false, stops: 0 },
-        c2h: FaultStream { inner: c2h, fail: false, reads: 0 },
+        c2h: FaultStream { inner: c2h, fail: false, reads: 0, during: None },
         clock,
         afe: None,
         lines: Default::default(),
@@ -245,6 +250,56 @@ fn a_refused_stop_view_is_read_again_once_the_retained_bound_has_room() {
     w.full.store(false, Relaxed);
     l.pass();
     assert!(lock(&l.out).replay.is_some(), "the same view read again once there is room");
+}
+
+// Break it catches: a STOP view's record kept for the screen although the screen moved during its read to another view,
+// or to another stamp (a held settings change, a Clear), so the next step showed the record of the view before; or the
+// view the screen holds then never read, as if it had been.
+#[test]
+fn a_stop_view_read_while_the_screen_moved_on_is_not_kept() {
+    type Move = fn(&mut Shared);
+    let moves: [(&str, Move); 2] = [("view", |g| g.stop_view = Some((2e-6, 0.0))), ("stamp", |g| g.stamp += 1)];
+    for (what, moved) in moves {
+        let _out = crate::drawpipe::keep_out();
+        let mut l = stopped();
+        lock(&l.out).stop_view = Some((1e-6, 0.0));
+        let out = l.out.clone();
+        l.c2h.during = Some(Box::new(move || moved(&mut lock(&out))));
+        let reads = l.c2h.reads;
+        l.pass();
+        l.c2h.during = None;
+        assert!(l.c2h.reads > reads, "{what}: the view was read");
+        assert!(lock(&l.out).replay.is_none(), "{what}: read for what the screen left, not kept");
+        l.pass();
+        let g = lock(&l.out);
+        let now = (g.stop_view, g.stamp);
+        assert_eq!(g.replay.as_ref().map(|r| (Some(r.view), r.stamp)), Some(now), "{what}: what the screen holds read");
+    }
+}
+
+// Break it catches: the view went to another and back with no pass of the thread between: the screen dropped the record
+// of the first view at the second, while the thread still had the first marked as read, so back at the first view it
+// was never read again and the screen kept the record from before.
+#[test]
+fn a_view_left_and_come_back_to_before_the_next_pass_is_shown() {
+    let _out = crate::drawpipe::keep_out();
+    let mut l = stopped();
+    let mut source = crate::wave::Source::Hw { shared: l.out.clone(), seen: 0 };
+    let (a, b) = ((1e-6, 0.0), (2e-6, 0.0));
+    lock(&l.out).stop_view = Some(a);
+    l.pass();
+    assert!(lock(&l.out).replay.is_some(), "A read");
+    assert!(source.hw_stop(Some(b)).is_none(), "A's record not shown at B");
+    let mut back = source.hw_stop(Some(a));
+    for _ in 0..2 {
+        l.pass();
+        back = back.or_else(|| source.hw_stop(Some(a)));
+    }
+    assert!(back.is_some(), "A shown again back at A");
+    // the screen stays at B: B is read and shown
+    assert!(source.hw_stop(Some(b)).is_none());
+    l.pass();
+    assert!(source.hw_stop(Some(b)).is_some(), "B read and shown");
 }
 
 /// A loop stopped on a record in the ring, its views not asked for yet.

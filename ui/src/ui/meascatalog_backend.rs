@@ -411,11 +411,20 @@ impl Ui {
             state.stats.push(Job { row, capture, key, inputs, model, stats_epoch, cached: None });
         }
     }
+    /// The epoch of the measurement statistics: one on at each clear of them (`clear_measurement_statistics` resets
+    /// the catalog's with the others), for the deposit workers' statistics too (`drawpipe::Pipe::set_statistics`).
+    pub(in crate::ui) fn statistics_epoch(&self) -> u64 {
+        self.azr.catalog_measurements.borrow().stats_epoch
+    }
     pub(in crate::ui) fn reset_catalog_statistics(&self) {
         let mut state = self.azr.catalog_measurements.borrow_mut();
         state.stats.clear();
         state.sampled_capture = 0;
         state.stats_epoch = state.stats_epoch.checked_add(1).expect("catalog statistics generation exhausted");
+        // the workers learn the new epoch at the clear itself: batches fed before the next merge belong to it
+        if let Some(p) = crate::drawpipe::pipe() {
+            p.set_statistics(state.stats_epoch);
+        }
     }
     pub(in crate::ui) fn poll_catalog_measurements(&mut self) {
         let finished = {
