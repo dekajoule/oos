@@ -614,8 +614,10 @@ fn run(out: &HwShared) {
                             keep_1004 = p.fpga.iter().find(|w| w.0 == 0x1004).map(|w| w.1);
                             keep_4020 = p.fpga.iter().find(|w| w.0 == sweep::MODE_4020).map_or(keep_4020, |w| w.1);
                             log_pokes(poke::apply(&mut bar, &poke::read()));
-                            adc_pokes(&mut bar, &s, &poke::read_adc());
-                            pattern = adc_pattern(&mut bar, &s, pattern, skip.adc || on_change);
+                            let adc_list = poke::read_adc();
+                            adc_pokes(&mut bar, &s, sh.s1000, &adc_list, None);
+                            pattern =
+                                adc_pattern(&mut bar, &s, pattern, (skip.adc || on_change) && adc_list.is_empty());
                             // the plan wrote the recorded sweep and LA words too (the LA's rate block 0x12a4 = 0x8001 of
                             // the stock recording: words other than the probes' on an MHO98, mho-dev-60, issue #491)
                             (sweep_set, la_was) = (None, None);
@@ -638,7 +640,10 @@ fn run(out: &HwShared) {
                     trigger(&mut bar, &mut tsh, c, w.trig, keep_1004);
                     // read again, so a test can write a word at a trigger change without a new plan
                     log_pokes(poke::apply(&mut bar, &poke::read()));
-                    adc_pokes(&mut bar, &s, &poke::read_adc());
+                    let adc_list = poke::read_adc();
+                    if !adc_list.is_empty() {
+                        pattern = adc_pokes(&mut bar, &s, sh.s1000, &adc_list, pattern);
+                    }
                     trig_set = Some((w.trig, c));
                 }
             }
@@ -791,10 +796,33 @@ fn adc_pattern(bar: &mut Bar1, s: &snapshot::Snapshot, was: Option<u16>, keep: b
 }
 
 /// Writes the ADC registers of `poke::ADC_FILE` (the snapshot's value where a line names none) and logs each with what
-/// reads back.
-fn adc_pokes(bar: &mut Bar1, s: &snapshot::Snapshot, list: &[(usize, u8, Option<u16>)]) {
+/// reads back; `reset` and `sync` give 0x1000's pulses as `apply` does (`s1000`: the start's 0x1000). Then the ADC
+/// test pattern again (`was`), as a poke of the mode register would have taken it off.
+fn adc_pokes(
+    bar: &mut Bar1,
+    s: &snapshot::Snapshot,
+    s1000: u32,
+    list: &[poke::AdcStep],
+    was: Option<u16>,
+) -> Option<u16> {
     let wait = || std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
-    for &(n, r, v) in list {
+    for step in list {
+        let (n, r, v) = match *step {
+            poke::AdcStep::Reset => {
+                bar.wr(0x1000, s1000 | 0x20);
+                bar.wr(0x1000, s1000 & !0x20);
+                eprintln!("oos-ui mho: ADC poke: reset pulse");
+                continue;
+            }
+            poke::AdcStep::Sync => {
+                for v in [s1000 & !2, s1000 | 2, s1000 & !2] {
+                    bar.wr(0x1000, v);
+                }
+                eprintln!("oos-ui mho: ADC poke: sync pulse");
+                continue;
+            }
+            poke::AdcStep::Reg(n, r, v) => (n, r, v),
+        };
         let Some(v) = v.or_else(|| s.adc[n].get(&r).copied()) else {
             eprintln!("oos-ui mho: ADC poke {}:{:02x}: not in the snapshot; not written", n, r);
             continue;
@@ -808,6 +836,11 @@ fn adc_pokes(bar: &mut Bar1, s: &snapshot::Snapshot, list: &[(usize, u8, Option<
             wait();
         }
         eprintln!("oos-ui mho: ADC poke {}:{:02x} = {:04x} (reads {:08x})", n, r, v, bar.rd(acq::ADC_SPI_READ));
+    }
+    if was.is_some() {
+        adc_pattern(bar, s, was, false)
+    } else {
+        was
     }
 }
 

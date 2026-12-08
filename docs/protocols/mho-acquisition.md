@@ -288,6 +288,13 @@ own samples (0 to 2) made the step cross its middle once, as one clean edge, in 
 starts of `--skew` and `--calib` (rotated by the phase a record starts on, one of two in each start). The shifts read
 from pattern 9 directly did not: the pattern tells the lanes apart, but not by how much each one is late.
 
+**Seen on the unit** (the same MHO954, mho-dev-83, `--adcreg`, two starts): none of the registers 0x07, 0x68 to 0x7f,
+0x06, 0x01, 0x04 and 0x05, written alone into both ADCs after a setting, moved the lanes. A setting in the old way
+(`/oos/mho-adc-always`) writes 0x68 to 0x77 that read back otherwise and, with a test pattern on, the mode register
+0x0d, between the two reset pulses, then the sync pulse (its log, the same unit). From mho-dev-84 on the ADC poke file
+takes the lines `reset` and `sync` for those pulses, and the pattern is set again after the pokes; `--adcreg` writes
+groups of them (`ADC_GROUPS` in `tools/mho-test.py`). Not yet verified on hardware.
+
 **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
 taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
 14 to 27 (both bits and mask 0xffff: every line). A write with bit 28 or 29 loads the tap into the masked lines of the

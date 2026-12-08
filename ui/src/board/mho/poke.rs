@@ -83,12 +83,23 @@ pub(super) fn read() -> Vec<(u32, Op)> {
 /// ADC registers to write on a unit without another build (mho-dev-82): the file `ADC_FILE`, read and written like
 /// `FILE`, one register per line: `0`, `1` or `both` for the ADC, the register in hex, and the value in hex or nothing
 /// for the snapshot's (`both 0x07`, `1 0x68 0x1000`): a diagnostic, to find which write puts the ADCs' lanes out of
-/// step.
+/// step. From mho-dev-84 a line `reset` gives the pre-processing reset pulse (0x1000 bit 5) and a line `sync` the ADC
+/// sync pulse (0x1000 bit 1) at that place, as applying a setting does around its writes.
 pub(super) const ADC_FILE: &str = "/oos/mho-adc-poke";
 
-/// The ADC writes of `text` (ADC, register, value or None for the snapshot's), in order; Err names the first line
-/// that is not one.
-pub(super) fn parse_adc(text: &str) -> Result<Vec<(usize, u8, Option<u16>)>, String> {
+/// One step of `ADC_FILE`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum AdcStep {
+    /// ADC, register, value or None for the snapshot's
+    Reg(usize, u8, Option<u16>),
+    /// 0x1000 bit 5 set and cleared
+    Reset,
+    /// 0x1000 bit 1 cleared, set and cleared
+    Sync,
+}
+
+/// The steps of `text`, in order; Err names the first line that is not one.
+pub(super) fn parse_adc(text: &str) -> Result<Vec<AdcStep>, String> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let l = line.split('#').next().unwrap_or("").trim();
@@ -97,10 +108,21 @@ pub(super) fn parse_adc(text: &str) -> Result<Vec<(usize, u8, Option<u16>)>, Str
         }
         let bad = |why: &str| format!("{} line {}: {}: {:?}", ADC_FILE, n + 1, why, line);
         let f: Vec<&str> = l.split_whitespace().collect();
+        match f[..] {
+            ["reset"] => {
+                out.push(AdcStep::Reset);
+                continue;
+            }
+            ["sync"] => {
+                out.push(AdcStep::Sync);
+                continue;
+            }
+            _ => {}
+        }
         let (adcs, reg, val) = match f[..] {
             [a, r] => (a, r, None),
             [a, r, v] => (a, r, Some(v)),
-            _ => return Err(bad("not `adc register [value]`")),
+            _ => return Err(bad("not `adc register [value]`, `reset` or `sync`")),
         };
         let adcs: &[usize] = match adcs {
             "0" => &[0],
@@ -116,13 +138,13 @@ pub(super) fn parse_adc(text: &str) -> Result<Vec<(usize, u8, Option<u16>)>, Str
             Some(v) if v > 0xffff => return Err(bad("an ADC register holds 16 bits")),
             v => v.map(|v| v as u16),
         };
-        out.extend(adcs.iter().map(|&a| (a, reg as u8, val)));
+        out.extend(adcs.iter().map(|&a| AdcStep::Reg(a, reg as u8, val)));
     }
     Ok(out)
 }
 
 /// The ADC writes of `ADC_FILE`: none without it; none, and the reason in the log, when a line is wrong.
-pub(super) fn read_adc() -> Vec<(usize, u8, Option<u16>)> {
+pub(super) fn read_adc() -> Vec<AdcStep> {
     let Ok(t) = std::fs::read_to_string(ADC_FILE) else {
         return Vec::new();
     };
@@ -249,9 +271,13 @@ mod tests {
     // Break it catches: an ADC write to another ADC or register than the line names, or a line out of range taken.
     #[test]
     fn adc_pokes_name_the_adc_the_register_and_the_value() {
-        let p = parse_adc("both 0x07  # sync\n1 0x68 0x1000\n\n0 0x0d\n").unwrap();
-        assert_eq!(p, vec![(0, 0x07, None), (1, 0x07, None), (1, 0x68, Some(0x1000)), (0, 0x0d, None)]);
-        for bad in ["2 0x07", "both 0x80", "0 0x07 0x10000", "0", "0 0x07 1 2", "both x"] {
+        use AdcStep::*;
+        let p = parse_adc("both 0x07  # sync\n1 0x68 0x1000\nreset\n\n0 0x0d\nsync\n").unwrap();
+        assert_eq!(
+            p,
+            vec![Reg(0, 0x07, None), Reg(1, 0x07, None), Reg(1, 0x68, Some(0x1000)), Reset, Reg(0, 0x0d, None), Sync]
+        );
+        for bad in ["2 0x07", "both 0x80", "0 0x07 0x10000", "0", "0 0x07 1 2", "both x", "sync 1", "resets"] {
             assert!(parse_adc(bad).is_err(), "{}", bad);
         }
     }

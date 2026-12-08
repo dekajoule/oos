@@ -23,8 +23,8 @@ samples and tells for each of the sixteen phases how far the ramp's samples sit 
 pattern 9's sits from phase 0's. With --slip it keeps pattern 9 on and writes the slip words of `SLIPS` into 0x101c,
 and gives the phases' shifts after each. With --lanes it applies six settings with pattern 9 on, in the default
 and `adc-always` (others with --variants: `skip-*`, `no-adc-sync`), and tells for each whether the lanes are in
-step and the same as at the first. With --adcreg it keeps one setting and writes one ADC register of `ADC_REGS` again
-at each trigger change, and tells whether the lanes moved. For each
+step and the same as at the first. With --adcreg it keeps one setting and writes one group of `ADC_GROUPS` (ADC
+registers and 0x1000's pulses) at each trigger change, and tells whether the lanes moved. For each
 step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
@@ -265,9 +265,23 @@ SLIPS = [
     ("adc1 all 1 b21 pulse", SEL.format("0x2000") + "0x101c = 0x20ffff1\n0x101c = 0"),
     ("none again", ""),
 ]
-# the ADC registers --adcreg writes again, one per trigger change (the snapshot's value into both ADCs): those a setting
-# wrote again because they read back otherwise (mho-start's diagnostics on an MHO934, issue #248), and a few others
-ADC_REGS = [0x07, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6e, 0x72, 0x73, 0x77, 0x7b, 0x7f, 0x06, 0x01, 0x04, 0x05]
+# the ADC registers a setting wrote again because they read back otherwise (the log of an MHO954, mho-dev-83, issue #4),
+# the snapshot's value into both ADCs
+ADC_REGS = [0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6e, 0x72, 0x73, 0x77]
+# what --adcreg writes at a trigger change, one group per step (mho-dev-84 or later): mho-dev-83's single registers did
+# not move the lanes on an MHO954 (issue #4); a setting with the old way writes these registers and the mode register
+# 0x0d between the reset pulses, then gives the sync pulse
+_REGS = "\n".join(f"both 0x{r:02x}" for r in ADC_REGS)
+ADC_GROUPS = [
+    ("regs", _REGS),
+    ("mode", "both 0x0d"),
+    ("regs mode", _REGS + "\nboth 0x0d"),
+    ("sync", "sync"),
+    ("reset", "reset"),
+    ("regs mode sync", _REGS + "\nboth 0x0d\nsync"),
+    ("reset regs mode reset", "reset\n" + _REGS + "\nboth 0x0d\nreset"),
+    ("as a setting", "reset\n" + _REGS + "\nboth 0x0d\nreset\nsync"),
+]
 
 
 def crossings(x, mid, rising):
@@ -554,8 +568,8 @@ def main():
                    help="the lanes of the ADCs' test pattern 9 after six new settings, in the default and with each "
                    "part of applying a setting left out (mho-dev-81 or later); no cable needed")
     p.add_argument("--adcreg", action="store_true",
-                   help="which ADC register written again moves the lanes: one per trigger change, with pattern 9 "
-                   "(mho-dev-83 or later); no cable needed")
+                   help="which ADC writes and pulses move the lanes: one group per trigger change, with pattern 9 "
+                   "(mho-dev-84 or later); no cable needed")
     p.add_argument("--calib", action="store_true",
                    help="in one start: records of the ADCs' test pattern 9, then --skew's records of the square, then "
                    "pattern 9 again (mho-dev-83 or later; generator 1 to CH1)")
@@ -621,7 +635,7 @@ def main():
             steps = ([(s, text, "9") for s, text in SLIPS] if a.slip else
                      [(f"setting {k}", "", "9") for k in range(1, 7)] if a.lanes else
                      [("setting", "", "9"), ("none", "", "9", ""), ("none again", "", "9", "")]
-                     + [(f"ADC 0x{r:02x}", "", "9", f"both 0x{r:02x}") for r in ADC_REGS] if a.adcreg else None)
+                     + [(name, "", "9", text) for name, text in ADC_GROUPS] if a.adcreg else None)
             for r in pattern(scope, a.host, raw, samples, f"{n} {name}", records=4 if a.pattern else 2, steps=steps):
                 lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
             tally.setdefault(name, []).append(True)

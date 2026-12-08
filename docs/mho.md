@@ -179,8 +179,9 @@ of applying a setting left out (`skip-all`, `no-adc-sync`, `skip-pre-reset`, `sk
 `/oos/mho-apply-skip`, from mho-dev-81 on), and gives for each setting the lanes, how many phases of each ADC are out of step (0 + 0: in step) and whether the lanes
 stayed those of the first setting; from mho-dev-83 on it runs the default (ADC registers written only when their value
 changes) and `adc-always` (written with every setting, as up to mho-dev-82, `/oos/mho-adc-always`). `--adcreg`
-(mho-dev-83 or later, no cable) keeps one setting with pattern 9, writes one ADC register again at each trigger change
-(`/oos/mho-adc-poke`) and tells whether the lanes moved.
+(mho-dev-84 or later, no cable) keeps one setting with pattern 9, writes one group of ADC registers and pulses at each
+trigger change (`/oos/mho-adc-poke`, with the lines `reset` and `sync` from mho-dev-84 on) and tells whether the lanes
+moved.
 
 ## Working on the MHO900
 
