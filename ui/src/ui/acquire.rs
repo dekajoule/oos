@@ -388,8 +388,14 @@ impl Ui {
             drew = self.step_live(dt_wall, persist, hw_seg);
             self.seen.live = true;
         } else if session {
-            // a record session: no live step before it counts for a later stopped one
+            // a record session: no live step before it counts for a later stopped one. Nothing merges while it runs,
+            // also with RUN on: the drawers get no view (no batch is admitted to them), and what they still hand on is
+            // left out each step, so nothing waits in the set for the screen (review of #952)
             self.seen.live = false;
+            if let Some(p) = crate::drawpipe::pipe() {
+                p.set_view(None, 0, 0);
+                p.discard(true, true);
+            }
         } else {
             // stopped: what the thread queues or the drawers hand on after the STOP is never shown (RUN starts from new
             // frames): left out at once, so nothing stays in flight at rest (ADR 0088 decision 7); the whole batches of

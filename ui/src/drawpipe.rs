@@ -10,9 +10,12 @@
 //! (`View`); the trigger statistics and the cheap measurements (framestats.rs) are counted with it. Each claimer
 //! stages its maps of a batch in a shared mailbox when it is done with the batch, folded on its own core into what the
 //! others staged of it (`stage`); when the batch is whole, its maps are folded into the set for the screen (`publish`,
-//! the barrier, draw-pipeline plan, step 3c); once per screen refresh the UI takes that set (`merge`): it swaps the
-//! maps in for minimum persistence, else adds those of the channels on. A picture holds whole batches (ADR 0088
-//! decision 3). It never iterates the frames, and never waits for the workers.
+//! the barrier, draw-pipeline plan, step 3c); once per screen refresh the UI takes that set (`merge`), unless every
+//! scan-out buffer is in use (held `OUTPUT_HOLD` steps at most): it swaps the maps in for minimum persistence, else
+//! adds those of the channels on. A step that does not merge (another mode, a record session, STOP) leaves the set
+//! out (`discard`), or commits it at the STOP (`commit_stopped`); the set holds `HELD_BATCHES` whole batches at most
+//! whatever the step does. A picture holds whole batches (ADR 0088 decision 3). It never iterates the frames, and
+//! never waits for the workers, but for a publication in progress at the STOP (`PUBLISH_WAIT` at most).
 //!
 //! The picture is the one of `draw_frame` on every frame, one by one: the workers run it on the frames of a batch but
 //! the newest, which takes the UI's path. A batch whose workers are still busy, frames of older settings and maps of
@@ -399,7 +402,8 @@ impl Drop for Batch {
             mb.publishing += staged.is_some() as usize;
             staged
         };
-        if let Some(a) = staged {
+        if let Some(mut a) = staged {
+            a.batches = 1;
             let spare = publish(&self.mail, a, self.counters);
             let mut mb = Mail::lock(&self.mail);
             if let Some(s) = spare {
@@ -417,6 +421,13 @@ const CLAIM: usize = 4;
 /// Steps in a row a merge waits for a free scan-out buffer (`Pipe::merge`): a flip retires a buffer within a panel
 /// period or two, so eight steps (a quarter of a second at 32 steps a second) mean a buffer that stays in use.
 const OUTPUT_HOLD: u32 = 8;
+
+/// Whole batches the set for the screen holds at most (`Acc::batches`), whatever its caller does: the merge takes them
+/// every step, or holds them for the output for `OUTPUT_HOLD` steps at most; a step that does not merge leaves them out
+/// (`discard`). Sixteen batches a step over the hold, far more than are admitted (one step's work a batch, within the
+/// board's few read-out buffers; assumed, not measured on a unit), about 23 kB of records (`record::Record`). A batch
+/// beyond it is refused at its publication and its frames are left out under `NoBuffer` (`fold`), counted.
+const HELD_BATCHES: usize = 16 * (OUTPUT_HOLD as usize + 1);
 
 /// How long a stopped step waits at most for a publication in progress (`Pipe::commit_stopped`): a fold of one set
 /// takes a few ms; a drawer that panicked in one never ends it.
@@ -514,6 +525,9 @@ struct Acc {
     /// the records of their batches (`Batch::record`), each once, by address (`note`): a merge publishes each
     /// against its own target
     records: Vec<Arc<record::Record>>,
+    /// the whole batches it holds: 1 for a batch's maps at its barrier (`Batch`'s `Drop`), the sum for the set for the
+    /// screen, which holds `HELD_BATCHES` at most (`fold`); 0 for a drawer's maps of a batch not whole yet
+    batches: usize,
     /// its charge to `Owner::Contribution` while it is a set drawn into (`take_set`) and not merged, folded or left
     /// out yet; None for maps kept for reuse
     charge: Option<Charge>,
@@ -523,8 +537,8 @@ impl Acc {
     fn new(gen: u64, ((w, h), (zw, zh)): Dims) -> Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
         let (used, folds, newest, edges, off) = ([false; NCH], Vec::new(), Vec::new(), [0; 4], (0.0, 0.0));
-        let (frames, triggered, oldest, records, charge) = (0, 0, None, Vec::new(), None);
-        Acc { gen, ph, phz, used, folds, newest, frames, triggered, edges, off, oldest, records, charge }
+        let (frames, triggered, oldest, records, batches, charge) = (0, 0, None, Vec::new(), 0, None);
+        Acc { gen, ph, phz, used, folds, newest, frames, triggered, edges, off, oldest, records, batches, charge }
     }
     /// Its frames have left it (merged, folded into another set, left out): its charge goes back.
     fn release(&mut self) {
@@ -548,6 +562,7 @@ impl Acc {
         (self.gen, self.frames, self.triggered, self.edges, self.off) = (gen, 0, 0, [0; 4], (0.0, 0.0));
         self.oldest = None;
         self.records.clear();
+        self.batches = 0;
     }
     /// The record `r` of a batch drawn into it, once: the records are kept in the order of their addresses, so a set
     /// that holds many batches (the set for the screen) finds one in a binary search.
@@ -582,6 +597,7 @@ impl Acc {
             std::mem::swap(&mut self.records, &mut o.records);
         }
         std::mem::take(&mut o.records).iter().for_each(|r| self.note(Some(r)));
+        self.batches += std::mem::take(&mut o.batches);
     }
 }
 
@@ -598,7 +614,8 @@ fn oldest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 /// batch into a set of its own and stages it under the batch when it is done with it (`stage`: folded into the maps
 /// of the batch the other drawers staged); when the batch is whole, its maps are folded into `full` (`publish`, at the
 /// barrier: `Batch`'s `Drop`). So `full` holds whole batches only, and the screen takes them whole or not at all (ADR
-/// 0088 decision 3). Held only to move a set in or out, never while maps are added: the UI never waits for the drawers.
+/// 0088 decision 3), `HELD_BATCHES` at most. Held only to move a set in or out, never while maps are added: the UI
+/// waits for the drawers only at the STOP, for a publication in progress (`publishing`, `PUBLISH_WAIT` at most).
 /// Each set with frames the screen has not taken is charged in the ledger (`Owner::Contribution`, `ledger`), and so is
 /// each of the Average's runs, before it is folded (`work`).
 #[derive(Default)]
@@ -732,6 +749,8 @@ pub struct Pipe {
     cost: Arc<Mutex<Cost>>,
     /// steps in a row whose merge found every scan-out buffer in use (`merge`, at most `OUTPUT_HOLD` held)
     output_held: std::sync::atomic::AtomicU32,
+    /// how long a stopped step waits at most for a publication in progress (`PUBLISH_WAIT`; a test's own)
+    publish_wait: std::time::Duration,
     /// tests: the waits of a stopped step for a publication in progress (`commit_stopped`)
     #[cfg(test)]
     stop_waits: AtomicUsize,
@@ -798,6 +817,7 @@ impl Pipe {
             live: Default::default(),
             cost,
             output_held: Default::default(),
+            publish_wait: PUBLISH_WAIT,
             #[cfg(test)]
             stop_waits: Default::default(),
             steps: crate::pacing::steps(),
@@ -1159,8 +1179,8 @@ impl Pipe {
     /// that stays in use (a helper frame whose collect failed keeps its buffer until the helper is reaped) would
     /// otherwise stop the used counts, the statistics and the accounting with the picture for good; past the bound the
     /// merge goes on while the output holds what it shows, until a buffer is free again. So the set held is bounded
-    /// too: the whole batches of `OUTPUT_HOLD` + 1 steps at most, their records in the ledger while they wait
-    /// (`Ledger::wait_for_output`). The output's capacity is read as the outputs left it: they retire the flips that
+    /// by its steps too, the whole batches of `OUTPUT_HOLD` + 1 steps at most, and by `HELD_BATCHES` whatever the
+    /// caller does (`fold`); the records waiting are logged (`Ledger::wait_for_output`). The output's capacity is read as the outputs left it: they retire the flips that
     /// completed before the step (`drm::Display::retire`). `phz`: the zoom picture while the zoom is on (the view of
     /// `set_view_zoom`), renewed as `ph`, with the zoom maps.
     pub fn merge(
@@ -1184,7 +1204,6 @@ impl Pipe {
                 return got;
             }
             self.output_held.store(held, Ordering::Relaxed);
-            ledger.wait_for_output_ends();
             mb.full.take()
         };
         let Some(mut a) = full else { return got };
@@ -1232,7 +1251,7 @@ impl Pipe {
         let mut got = Merged::default();
         let full = {
             let mut mb = Mail::lock(&self.mail);
-            let end = Instant::now() + PUBLISH_WAIT;
+            let end = Instant::now() + self.publish_wait;
             while mb.publishing > 0 {
                 let left = end.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -1419,6 +1438,13 @@ fn fold(mail: &Mutex<Mail>, id: Option<u64>, mut a: Acc, counters: &Counters) ->
                 mb.keep(x);
             }
             match mb.slot(id).take() {
+                // the set for the screen full: the batch is refused, the set stays as it is
+                Some(o) if id.is_none() && o.gen == a.gen && o.batches + a.batches > HELD_BATCHES => {
+                    *mb.slot(id) = Some(o);
+                    counters.exclude_from(&counters.drawing, Cause::NoBuffer, a.frames);
+                    mb.keep(a);
+                    return free.or_else(|| mb.spare.pop());
+                }
                 Some(o) if o.gen == a.gen && o.dims() == a.dims() => {
                     #[cfg(test)]
                     {
