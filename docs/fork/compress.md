@@ -71,6 +71,19 @@ and k 15 gained 56 % (2 ch, 10 us/div, 70 k points: 760 against 486). With `K_MI
 k 15's 7 %); it reads raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5 and
 10 us/div) until a sweep shows them gaining. A factor of 12 or more comes with at least 48 k samples on the screen.
 
+Frame 0 of a small batch (issue #220, `plan::frame0_left_out`) is kept when its edge is at the trigger point. The
+edge check (`plan::edge_check`) judges frames of pairs on their points: an edge in the trigger's direction between two
+samples always shows as one between two points, so a record at the trigger point is kept; a pair that holds an edge
+of the other direction can show one too, so the check passes a little more than on raw samples (assumed harmless:
+issue #5's frames have no crossing near the trigger point at all). The check decodes the frame as read, so its size
+limit (`FRAME1_CHECK_MAX`, 100 k points) counts the points read (`plan::read_points`): a 1 M record at k 156 is 6.4 k
+points and is checked, where every sample is not. Until 2026-12-08 the check left frames of pairs unchecked, and
+unchecked means left out: on the DHO924S (2026-12-08, 1 ch, 100 kHz square, Normal, used/s on against off) 1 ms/div
+100 k lost every second record under `filtered` (23 of 45 against 46 of 46, -50 %), 1 ms/div 1 M -26 % (14 of 29
+against 19 of 37), 200 us/div -12 %, 100 us/div -3 %, while 50 us/div gained 23 % and 1 ch 5 and 10 us/div 34 and
+29 %, 2 ch 10 us/div 51 %. The simulated unit gives the same halving at 1 ms/div 100 k (20 of 40 records) and none
+after the fix (`hw::liverun::compressed_slow_batches_keep_every_record_at_the_trigger_point`).
+
 The live compression factor is 1 when admission fails. `hw::tests::modes_that_need_raw_frames_never_compress`
 checks Single, zoom, FFT, math, decode, analyzer views, mask, zones, Peak, Average, High res, AC channel, 20 MHz,
 trigger AC/LF/HF reject, non-edge trigger, segments, roll, scan, Z input, LA, protocol watch and XY. STOP keeps a raw
@@ -164,6 +177,10 @@ off.
     differ by more than one row (host 0, 2, 4; the record path drew 8 to 13 differently), dots and lines;
   - k by time base, smoothing length, opt-in parsing, model conditions;
   - `perf_guard_compressed_frame` (ignored, `tools/perf-guard.sh`): compressed frame <= 0.25 x raw frame.
+- `ui/src/board/dho/hw/liverun.rs` `the_edge_check_judges_min_max_pairs` and
+  `compressed_slow_batches_keep_every_record_at_the_trigger_point`: frame 0 of a batch of pairs is checked at the
+  trigger point; at 1 ms/div, 100 k and 1 M points, the loop on the simulated unit leaves no record out with
+  compression on (it left out every second one before) and never more than with it off.
 - `ui/src/board/dho/hw/tests.rs` `live_compression_plan_by_time_base`: k, frame bytes and frames per batch from 1 us/div to
   1 ms/div, 1 and 2 channels; off at 100 ns/div, in Single, above 1 M.
 - `live_compression_dots_match_raw_in_every_batch_record`: plans and draws three synthetic records, with a raw
@@ -237,6 +254,11 @@ on CH1 (and CH2), Normal edge trigger, Auto depth:
 3. The flicker meter (`flicker-meter.py`, pull request #938 until it is merged) in the gate view, compression on
    and off: no more flicker with it on.
 4. Step 8 above (fall-backs to `compress k 1`) and no `raw read of the newest frame` errors in /tmp/oos-ui.log.
+5. The slow time bases (after the 2026-12-08 run, see "Why `K_MIN` is 12"): 1 ch, Normal edge trigger, 50, 100 and
+   200 us/div with Auto depth and 1 ms/div with 100 k and 1 M points, on against off: used/s and `filtered` of
+   `:SYSTem:PIPeline:COUNt?`. Passes when no view uses fewer records with it on and `filtered` is no higher; a view
+   that still loses (no arming ahead and the raw read every `RAW_PERIOD` are the costs left) gets compression capped
+   in the policy, with these numbers.
 
 ## Risks and open points
 

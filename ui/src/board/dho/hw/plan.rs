@@ -356,11 +356,18 @@ pub(super) const FRAME0_KEEP: crate::sysconf::Flag = crate::sysconf::Flag { key:
 pub(super) const FRAME0_CHECK_MAX_FRAMES: usize = 4;
 
 /// Whether frame 0 of a batch of `avail` frames is worth the edge check (one more decode): the rule of #5 is on
-/// (`drop`), the batch holds several frames and at most `FRAME0_CHECK_MAX_FRAMES`, and the record is short enough for
-/// the decode (`FRAME1_CHECK_MAX` points).
+/// (`drop`), the batch holds several frames and at most `FRAME0_CHECK_MAX_FRAMES`, and the frame read is short enough
+/// for the decode (`points` per channel at most `FRAME1_CHECK_MAX`, `read_points`).
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn frame0_check_wanted(avail: usize, drop: bool, memsel: u32) -> bool {
-    drop && (2..=FRAME0_CHECK_MAX_FRAMES).contains(&avail) && memsel <= FRAME1_CHECK_MAX
+pub(super) fn frame0_check_wanted(avail: usize, drop: bool, points: u32) -> bool {
+    drop && (2..=FRAME0_CHECK_MAX_FRAMES).contains(&avail) && points <= FRAME1_CHECK_MAX
+}
+
+/// The points per channel a frame of batch `b` holds as read, the decode's cost: the record's, divided by the factor
+/// of the FPGA compression (a 1 M record of the live compression at 1 ms/div, k 156, is 6.4 k points).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn read_points(b: &Settings, p: &hz::Params) -> u32 {
+    p.memsel / seq::compress_k(b, p)
 }
 
 /// Whether frame 0 of a batch of `avail` frames is left out: never with the rule of #5 off (`drop` false) or in a
@@ -433,13 +440,18 @@ pub(super) fn frame1_off_trigger(f: &Frame, s: &Settings) -> bool {
 
 #[cfg(any(target_os = "linux", test))]
 /// The check of `frame1_off_trigger`: whether `f` has a crossing of the level in the trigger's direction within
-/// `FRAME1_SPAN` samples of `pre`, for an edge trigger on a channel with DC or HF reject coupling.
+/// `FRAME1_SPAN` samples of `pre`, for an edge trigger on a channel with DC or HF reject coupling. A frame of min/max
+/// pairs (`Frame::envelope`, the live compression) is checked on its points: a crossing in the trigger's direction
+/// between two samples always shows as one between two points (the point before stays on the old side, the pair that
+/// holds the edge reaches over the level), so a record at the trigger point is never left out; a pair that holds an
+/// edge of the other direction can show one too, so the check passes a little more than on raw samples. Left
+/// unchecked, frame 0 of every batch of two at 1 ms/div was left out (unit 2026-12-08, 1 ch 100 kpts k 15: 23 of 45
+/// records a second against 46 of 46 raw).
 pub(super) fn edge_check(f: &Frame, s: &Settings) -> Edge {
     use oos_hal::dho::tpu::{Coupling, Slope};
     if !matches!(s.trigger, oos_hal::dho::seq::Trig::Edge)
         || !(1..=4).contains(&s.trig_src)
         || !matches!(s.trig_couple, Coupling::Dc | Coupling::HfReject)
-        || f.envelope
     {
         return Edge::Unchecked;
     }

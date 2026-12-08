@@ -217,7 +217,9 @@ Done, on by default since 2026-12-07 (`acq.compress = off` switches it off, `doc
 compression at k = floor(samples per column / 4), from k = 12 (`K_MIN`), for records up to 1 M points where the dense fast path applies; the
 newest frame of each batch is read again raw (`seq::read_raw_again`) for the record; pairs drawn by
 `compress::deposit_pairs`. Host: 10 us/div 1 ch 20 -> 299 frames per batch, decode + draw 117 -> 12.9 us per frame.
-Unit procedure in compress.md: passed on a DHO804 2026-11-13 (fork rounds 5 and 8); the DHO924S run is pending.
+Unit procedure in compress.md: passed on a DHO804 2026-11-13 (fork rounds 5 and 8). DHO924S 2026-12-08: +23 to +51 %
+at 5 to 50 us/div; the slow time bases lost records (1 ms/div 100 k -50 %) because frame 0's edge check left frames of
+pairs out, fixed since (compress.md, "Why `K_MIN` is 12"); their rerun is pending.
 
 ## Status of the UI items (branch perf/ui)
 

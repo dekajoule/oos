@@ -9,7 +9,8 @@
 use super::decode::{codes_into, decode, decode_into, decode_with, la_record, POOL};
 use super::plan::{
     deep_raw_settings, edge_check, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out,
-    frame1_left_out_unseen, frame1_off_trigger, prearm_keeps_replay, prearm_on, FIRST_LEFT_MAX_S, FRAME1_CHECK_MAX,
+    frame1_left_out_unseen, frame1_off_trigger, prearm_keeps_replay, prearm_on, read_points, FIRST_LEFT_MAX_S,
+    FRAME1_CHECK_MAX,
 };
 use super::settings::raw_newest;
 use super::slow::Io;
@@ -146,7 +147,7 @@ impl BatchRun {
         // frame 0 of a small batch: kept when its edge is at the trigger point (issue #220), so a batch
         // of two at 1 ms/div does not lose every other record
         let f0_drop = after.is_none() && frame0_drop();
-        let f0_edge = frame0_check_wanted(avail, f0_drop, p.memsel)
+        let f0_edge = frame0_check_wanted(avail, f0_drop, read_points(b, &p))
             .then(|| edge_check(&decode(&self.dma.data()[..fb], b, &p, 0), b));
         let f0_left = frame0_left_out(avail, f0_drop, f0_edge);
         let mut frames: Vec<Frame> = if let Some(pipe) = pipe {
@@ -169,7 +170,7 @@ impl BatchRun {
                     a => {
                         frame1_left_out_unseen(a, true)
                             || (a > 2
-                                && p.memsel <= FRAME1_CHECK_MAX
+                                && read_points(b, &p) <= FRAME1_CHECK_MAX
                                 && frame1_off_trigger(&decode(&self.dma.data()[fb..2 * fb], b, &p, 0), b))
                     }
                 };
