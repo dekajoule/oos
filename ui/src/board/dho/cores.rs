@@ -76,7 +76,7 @@ impl Cores {
     /// of phase (k + turn) % 8 of the learnt pattern), None when the frame was left as it is.
     pub fn apply(&mut self, key: Key, w: &mut [u16]) -> Option<usize> {
         let correction = self.learn(key, w)?;
-        correction.apply(w);
+        correction.apply::<1>(w, 0);
         Some(correction.turn)
     }
 
@@ -134,17 +134,11 @@ impl Correction {
         Self { offsets: std::array::from_fn(|k| pattern[(k + turn) % P].round() as i32), turn }
     }
 
-    /// Apply to the original frame in place, without access to the learner.
-    pub(super) fn apply(self, w: &mut [u16]) {
-        let (blocks, rest) = w.as_chunks_mut::<P>();
-        for x in blocks {
-            for p in 0..P {
-                x[p] = (x[p] as i32 - self.offsets[p]).clamp(0, 65535) as u16;
-            }
-        }
-        for (p, x) in rest.iter_mut().enumerate() {
-            *x = (*x as i32 - self.offsets[p]).clamp(0, 65535) as u16;
-        }
+    /// Apply in place to words `lane`, `lane + S`, ... of the original frame, without access to the learner: word k
+    /// of that lane loses the offset of phase k % 8. `S` is the words of an interleave group (1 for one channel's own
+    /// words); the other lanes are not written. Panics unless `lane < S`.
+    pub(super) fn apply<const S: usize>(self, w: &mut [u16], lane: usize) {
+        (super::kernels::KERNELS.correct_lane)(w, S, lane, &self.offsets);
     }
 }
 
@@ -315,10 +309,49 @@ mod tests {
         for i in (1..jobs.len()).step_by(2).rev().chain((0..jobs.len()).step_by(2)) {
             let (raw, expected, correction) = &mut jobs[i];
             if let Some(c) = correction {
-                c.apply(raw);
+                c.apply::<1>(raw, 0);
             }
             assert_eq!(raw, expected, "frame {i}");
         }
+    }
+
+    /// A lane of an interleaved record is corrected as that channel's own words are, and nothing else is written.
+    #[test]
+    fn a_lane_of_interleaved_words() {
+        fn check<const S: usize>() {
+            let edges = [0, 1, 40, 32768, 65500, 65534, 65535];
+            let (mut low, mut high) = (false, false);
+            // every length up to two blocks of groups and a cut group, and a long one
+            for n in (0..=2 * P * S + S).chain([1003]) {
+                let raw: Vec<u16> = (0..n).map(|i| edges[(i + i / edges.len()) % edges.len()]).collect();
+                for (lane, turn) in (0..S).flat_map(|l| (0..P).map(move |t| (l, t))) {
+                    let c = Correction::new(&UNIT, turn);
+                    let mut own: Vec<u16> = raw.iter().copied().skip(lane).step_by(S).collect();
+                    for (k, &x) in own.iter().enumerate() {
+                        let v = x as i32 - UNIT[(k + turn) % P] as i32;
+                        (low, high) = (low || v < 0, high || v > 65535);
+                    }
+                    let want: Vec<u16> = own
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &x)| (x as i32 - UNIT[(k + turn) % P] as i32).clamp(0, 65535) as u16)
+                        .collect();
+                    c.apply::<1>(&mut own, 0);
+                    assert_eq!(own, want, "own words: {n} words, stride {S}, lane {lane}, turn {turn}");
+                    let mut expected = raw.clone();
+                    for (x, &y) in expected.iter_mut().skip(lane).step_by(S).zip(&own) {
+                        *x = y;
+                    }
+                    let mut w = raw.clone();
+                    c.apply::<S>(&mut w, lane);
+                    assert_eq!(w, expected, "{n} words, stride {S}, lane {lane}, turn {turn}");
+                }
+            }
+            assert!(low && high, "stride {S}: both limits");
+        }
+        check::<1>();
+        check::<2>();
+        check::<4>();
     }
 
     /// Without a pattern (cores that match), the correction stays at the noise: it adds next to nothing.
