@@ -947,6 +947,7 @@ fn mcp_panel_renderer_reset_cancels_both_groups_and_cpu_can_answer() {
     let queued = mcp_panel_request(&mut cx, 2);
     drop(lost_ticket);
     live.panel.cancel_queued();
+    assert!(live.panel.take().is_none(), "renderer reset cancels the live queued request");
 
     for (response, id) in [(submitted, 1), (queued, 2)] {
         assert_panel_error(response, id, "panel capture unavailable");
