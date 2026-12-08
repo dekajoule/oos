@@ -38,8 +38,9 @@ pub trait Site {
     /// later.
     fn picture(&mut self, s: &TcpStream, have: Option<String>, jpeg: bool);
     /// A request the program answers on the connection itself, with a head of its own or as a connection that stays
-    /// (a WebSocket): `head` is the request's head, `rest` what came after it. True when it took the connection.
-    fn take(&mut self, _route: &str, _head: &str, _rest: &[u8], _s: &TcpStream) -> bool {
+    /// (a WebSocket): `head` is the request's head, `rest` what came after it, `head_only` a HEAD (the head without
+    /// the body, and never a WebSocket). True when it took the connection.
+    fn take(&mut self, _route: &str, _head: &str, _rest: &[u8], _s: &TcpStream, _head_only: bool) -> bool {
         false
     }
     /// Text commands from connections the program keeps (the pointer of a VNC viewer), run like those of `/cmd`.
@@ -639,7 +640,7 @@ impl<U: Send + 'static> Http<U> {
             // routes the program answers on the connection itself (`Site::take`): the VNC page, noVNC's script and its
             // WebSocket
             "/vnc" | "/novnc.js" | "/websockify" if !post => {
-                if site.take(route, &text, req_body, s) {
+                if site.take(route, &text, req_body, s, head_only) {
                     self.pending.remove(i);
                     return false;
                 }

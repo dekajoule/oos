@@ -64,7 +64,7 @@ impl oos_remote::http::Site for Ctx<'_> {
     /// there on a viewer's thread has the connection (`vnc.rs`). None of them while Remote services > VNC is off (404).
     /// The page may not be shown in a frame of another site, which would drive the scope through it; the WebSocket
     /// takes only an address `net.allow` permits (403).
-    fn take(&mut self, route: &str, head: &str, rest: &[u8], s: &TcpStream) -> bool {
+    fn take(&mut self, route: &str, head: &str, rest: &[u8], s: &TcpStream, head_only: bool) -> bool {
         let header = |name: &str| {
             head.lines().skip(1).find_map(|l| {
                 let (k, v) = l.split_once(':')?;
@@ -81,6 +81,8 @@ impl oos_remote::http::Site for Ctx<'_> {
                      Cache-Control: no-store\r\nConnection: close\r\n\r\n",
                     page.len()
                 );
+                // a HEAD gets the head a GET would have, without the page
+                let page: &[u8] = if head_only { &[] } else { page };
                 if !crate::net::send_in_background(s, head, page) {
                     crate::net::busy_answer(s);
                 }
@@ -89,8 +91,8 @@ impl oos_remote::http::Site for Ctx<'_> {
             "/novnc.js" => {
                 let gz = crate::vnc::NOVNC_GZ;
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\
-                     Cache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Encoding: gzip\r\n\
+                     Content-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
                     gz.len()
                 );
                 if !crate::net::send_in_background(s, head, gz) {
@@ -98,7 +100,7 @@ impl oos_remote::http::Site for Ctx<'_> {
                 }
                 true
             }
-            "/websockify" if header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket")) => {
+            "/websockify" if !head_only && header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket")) => {
                 let binary =
                     header("sec-websocket-protocol").is_some_and(|p| p.split(',').any(|p| p.trim() == "binary"));
                 if !live.vnc.permits(s) {

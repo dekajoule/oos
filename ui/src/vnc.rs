@@ -149,6 +149,36 @@ impl Shared {
     }
 }
 
+/// A screen newer than `seen` for a viewer to send (`Session::run`): it counts as taken, and the viewer as busy with it
+/// until `Busy` is let go.
+fn newer(st: &mut State, seen: u64) -> Option<Arc<Frame>> {
+    let f = st.frame.clone().filter(|f| f.seq > seen);
+    st.taken |= f.is_some();
+    st.busy += f.is_some() as usize;
+    f
+}
+
+/// A viewer busy with the screen `newer` gave it: let go once it is encoded (`release`), or when the update ends
+/// another way (dropped), so the count cannot stay up after an error.
+struct Busy(Option<Arc<Shared>>);
+
+impl Busy {
+    fn release(mut self, st: &mut State) {
+        if self.0.take().is_some() {
+            st.busy = st.busy.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if let Some(sh) = self.0.take() {
+            let mut st = sh.lock();
+            st.busy = st.busy.saturating_sub(1);
+        }
+    }
+}
+
 /// The frame loop's side: hands screens over and takes the viewers' touch commands.
 pub struct Vnc {
     sh: Arc<Shared>,
@@ -313,8 +343,8 @@ impl Vnc {
         self.start_or_back(s, head, early, size).is_ok()
     }
 
-    /// `start`, giving the connection back when there are `MAX_VIEWERS` already (`Err(Some)`, to be refused); `Err(None)`
-    /// when no thread could be started (the connection went with it).
+    /// `start`, giving the connection back when there are `MAX_VIEWERS` already (`Err(Some)`, to be refused);
+    /// `Err(None)` when no thread could be started (the connection went with it).
     fn start_or_back(
         &self,
         s: TcpStream,
@@ -1313,16 +1343,15 @@ impl Session {
         true
     }
 
-    /// A screen newer than the viewer's, taken in `run`: what changed goes out, and the viewer is no longer busy with
-    /// it. `Err`: the viewer is gone.
+    /// A screen newer than the viewer's, taken in `run` (`newer`): what changed goes out. The viewer is no longer busy
+    /// with it once it is encoded, before the send: a viewer whose send blocks (gone without a FIN, up to
+    /// `SEND_TIMEOUT`) holds up no other viewer. `Err`: the viewer is gone.
     fn update(&mut self, f: Arc<Frame>) -> Result<(), ()> {
-        let r = self.send_update(f);
-        let mut st = self.sh.lock();
-        st.busy = st.busy.saturating_sub(1);
-        r
+        let busy = Busy(Some(self.sh.clone()));
+        self.send_update(f, busy)
     }
 
-    fn send_update(&mut self, f: Arc<Frame>) -> Result<(), ()> {
+    fn send_update(&mut self, f: Arc<Frame>, busy: Busy) -> Result<(), ()> {
         let t0 = Instant::now();
         self.seen = f.seq;
         let resized = (f.w, f.h) != self.rfb.size;
@@ -1342,20 +1371,27 @@ impl Session {
         }
         let msg = encode_update(&f, &rects, &self.rfb.pf, self.rfb.enc(), resized, &mut self.scratch, &mut self.zlib);
         let took = t0.elapsed();
+        let size = (f.w, f.h);
+        // `msg` holds its own bytes: the screen is the viewer's shadow now (a failed send ends the viewer either way),
+        // the one before is the spare, and the next screen may be made while this one is on its way
+        let old = self.shadow.replace(f);
+        {
+            let mut st = self.sh.lock();
+            if let Some(Ok(o)) = old.map(Arc::try_unwrap) {
+                if st.spare.capacity() == 0 {
+                    st.spare = o.px;
+                }
+            }
+            busy.release(&mut st);
+        }
         self.send(&msg).map_err(|_| ())?;
         self.updates += 1;
         self.work += took;
-        (self.rfb.requested, self.rfb.full, self.rfb.size) = (self.rfb.continuous, false, (f.w, f.h));
-        let old = self.shadow.replace(f);
+        (self.rfb.requested, self.rfb.full, self.rfb.size) = (self.rfb.continuous, false, size);
         let mut st = self.sh.lock();
         // the viewer's next request is due: the next screen is made while it is on its way
         st.active = Some(Instant::now() + ACTIVE);
         st.still = 0;
-        if let Some(Ok(o)) = old.map(Arc::try_unwrap) {
-            if st.spare.capacity() == 0 {
-                st.spare = o.px;
-            }
-        }
         Ok(())
     }
 
@@ -1387,12 +1423,6 @@ impl Session {
             if st.epoch[self.ws as usize] != self.epoch {
                 return;
             }
-            let newer = |st: &mut State, seen: u64| {
-                let f = st.frame.clone().filter(|f| f.seq > seen);
-                st.taken |= f.is_some();
-                st.busy += f.is_some() as usize;
-                f
-            };
             if self.rfb.requested {
                 st.active = Some(Instant::now() + ACTIVE);
             }

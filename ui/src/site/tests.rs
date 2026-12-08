@@ -1142,6 +1142,14 @@ fn vnc_page_script_and_socket() {
     assert!(r.contains("X-Frame-Options: DENY\r\n") && r.contains("frame-ancestors 'none'"), "{}", &r[..300]);
     assert!(r.contains("'/websockify'"));
     assert!(PAGE.contains(r#"<a href="/vnc">VNC</a>"#));
+    // a HEAD gets the head of the page and no page; on the WebSocket it is refused, never a viewer
+    let head = |path: &str, extra: &str| format!("HEAD {} HTTP/1.1\r\nHost: x\r\n{}\r\n", path, extra).into_bytes();
+    let r = String::from_utf8_lossy(&ask(&mut ui, head("/vnc", ""), b"").1).into_owned();
+    let len = format!("Content-Length: {}\r\n", crate::vnc::PAGE.len());
+    assert!(r.starts_with("HTTP/1.1 200") && r.contains(&len) && r.ends_with("\r\n\r\n"), "{r}");
+    let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    assert!(ask(&mut ui, head("/websockify", upgrade), b"").1.starts_with(b"HTTP/1.1 405"));
+    assert_eq!(live.vnc.viewers(), 0);
     let r = ask(&mut ui, get("/novnc.js"), b"").1;
     let at = r.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     let head = String::from_utf8_lossy(&r[..at]).into_owned();

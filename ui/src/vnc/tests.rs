@@ -822,6 +822,86 @@ fn a_screen_waits_for_the_viewer_to_finish() {
     assert_eq!(cv.px.as_ptr(), buf, "the canvas got the screen's buffer back, nothing new was allocated");
 }
 
+/// A viewer in the Run stage with an update asked for, as `run` has it before it takes a screen.
+fn asking(ws: bool) -> (Session, TcpStream) {
+    let (mut s, c) = pair(ws, true);
+    s.rfb.stage = Stage::Run;
+    s.rfb.requested = true;
+    (s, c)
+}
+
+/// A screen handed to the session's server, as the frame loop gives it.
+fn give_screen(s: &Session, w: usize, h: usize, px: Vec<u32>) {
+    let mut st = s.sh.lock();
+    st.viewers += 1;
+    Vnc::give(&mut st, w, h, px, Instant::now());
+}
+
+/// The count `newer` raises (in `run`) comes down after `update`: after one sent, after one with nothing changed, and
+/// after one whose send failed.
+#[test]
+fn busy_comes_down_after_every_update() {
+    let (mut s, mut c) = asking(false);
+    give_screen(&s, 96, 64, vec![0x00ff_0000; 96 * 64]);
+    let f = newer(&mut s.sh.lock(), s.seen).expect("a newer screen");
+    assert_eq!(s.sh.lock().busy, 1);
+    assert!(s.update(f).is_ok());
+    assert_eq!(s.sh.lock().busy, 0, "sent");
+    let mut b = [0u8; 4];
+    c.read_exact(&mut b).unwrap();
+    assert_eq!(b[0], 0, "a FramebufferUpdate went out");
+    // the same picture again: nothing to send
+    give_screen(&s, 96, 64, vec![0x00ff_0000; 96 * 64]);
+    s.rfb.requested = true;
+    let f = newer(&mut s.sh.lock(), s.seen).unwrap();
+    assert!(s.update(f).is_ok());
+    assert_eq!(s.sh.lock().busy, 0, "nothing changed");
+    // the send fails
+    give_screen(&s, 96, 64, vec![0x0000_ff00; 96 * 64]);
+    let f = newer(&mut s.sh.lock(), s.seen).unwrap();
+    s.s.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(s.update(f).is_err(), "the viewer is gone");
+    assert_eq!(s.sh.lock().busy, 0, "a failed send");
+}
+
+/// A viewer whose send blocks (gone without a FIN: nothing reads its socket) is no longer busy once its update is
+/// encoded, so screens go on being made for the other viewers while it waits for `SEND_TIMEOUT`.
+#[test]
+fn a_stalled_viewer_holds_up_no_other() {
+    let (mut s, c) = asking(false);
+    let (w, h) = (2048, 1536);
+    s.rfb.size = (w, h);
+    // noise, so the update is as large as the screen (12 MB) and fills what the sockets hold
+    let mut x = 0x2545_f491u32;
+    let px = (0..w * h)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        })
+        .collect();
+    give_screen(&s, w, h, px);
+    let sh = s.sh.clone();
+    let f = newer(&mut sh.lock(), s.seen).unwrap();
+    s.s.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    let t = std::thread::spawn(move || {
+        let r = s.update(f);
+        (s, r)
+    });
+    let t0 = Instant::now();
+    while sh.lock().busy > 0 {
+        assert!(t0.elapsed() < Duration::from_secs(15), "still busy while the send blocks");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let blocked = !t.is_finished();
+    assert!(Vnc::free(&sh.lock()), "another viewer can be handed a screen");
+    drop(c); // the viewer goes: the send ends
+    let (s, _) = t.join().unwrap();
+    drop(s);
+    assert!(blocked, "the send had not finished when the count came down");
+}
+
 #[test]
 fn keep_alive_is_set_where_the_system_has_probes() {
     let (s, _c) = pair(false, false);
