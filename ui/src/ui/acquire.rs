@@ -1154,6 +1154,7 @@ impl Ui {
                 if let Some(r) = take.raw_rec.take() {
                     if self.meas_bg.worker.is_some() {
                         self.meas_bg.want = true;
+                        self.meas_bg.want_epoch = self.statistics_epoch();
                         self.meas_bg.pending = Some((r, self.statistics_epoch()));
                     } else {
                         self.measure_rec(&r);
@@ -1165,6 +1166,7 @@ impl Ui {
                 // changes where a result out becomes wrong (a clear, measuring here at once); one from before a
                 // statistics clear is shown but not counted (`Ui::statistics_epoch`)
                 self.meas_bg.want = true;
+                self.meas_bg.want_epoch = self.statistics_epoch();
                 // raw deep reads: this raw record is the one to measure, even when pair records (held) follow
                 // before the worker is free; measuring the newest then measured a pair record (Mean NaN live)
                 // (only a raw deep record: a clone of every record cost the screen rate, 26 instead of 27 frames a

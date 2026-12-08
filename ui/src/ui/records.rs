@@ -27,6 +27,9 @@ pub(super) struct MeasBackground {
     /// worker is free: with raw deep reads (deepmeas.rs) the newest is then often a pair record, held; with the
     /// statistics epoch it came in
     pub pending: Option<(Record, u64)>,
+    /// the statistics epoch the record shown was in when it was wanted (`want`): a result for it is counted only in
+    /// that epoch, also when it is sent after a clear
+    pub want_epoch: u64,
     /// counts what makes a background result still out wrong (a clear, a measurement made here at once), a result
     /// sent before is dropped; a new record does not count (in Run one comes nearly every frame, and every result
     /// would be dropped). The setup files and SCPI count it too
@@ -496,7 +499,7 @@ impl Ui {
         }
         self.meas_bg.want = false;
         let pending = self.meas_bg.pending.take();
-        let stats = pending.as_ref().map_or_else(|| self.statistics_epoch(), |p| p.1);
+        let stats = pending.as_ref().map_or(self.meas_bg.want_epoch, |p| p.1);
         let Some(rec) = pending.as_ref().map(|p| &p.0).or(self.last[0].as_ref()) else { return };
         // a held pair record (deepmeas.rs) is never measured: the measurement stays that of the last raw one
         if crate::deepmeas::hold(&self.m, rec.raw.as_ref().map(|r| &*r.frame)) {
@@ -661,5 +664,37 @@ mod tests {
         finish(jobs.try_recv().expect("a job for the record of the new setup"));
         ui.step(0.02);
         assert_eq!(counted(&ui), 1);
+    }
+
+    // Break it catches: with the worker busy, a record of the old setup was only marked as wanted; the mark outlived
+    // the settings change, and that record was sent after it with the new statistics epoch and counted.
+    #[test]
+    fn a_record_wanted_before_a_statistics_clear_is_not_counted() {
+        let mut ui = Ui::new(Source::Demo { t: 0.0 });
+        ui.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c == 0);
+        ui.m.meas = vec![(Meas::Vpp, WaveId::Ch(0))];
+        ui.m.meas2.clear();
+        let (tx, jobs) = std::sync::mpsc::channel::<MeasJob>();
+        let (done, rx) = std::sync::mpsc::channel();
+        ui.meas_bg.worker = Some(MeasWorker { tx, rx, busy: false });
+        let finish = |(tag, work): MeasJob| {
+            let inputs: Vec<MeasWork> =
+                work.iter().map(|(c, v, dt, min, p)| (*c, v.samples(), *dt, *min, *p)).collect();
+            done.send((tag, measure_channels(&inputs))).unwrap();
+        };
+        let counted = |ui: &Ui| ui.results.rows.first().map_or(0, |r| r.n);
+        // the first record of the old setup is out at the worker, the second one waits for it (`want`)
+        ui.m.run = RunState::Run;
+        ui.step(0.02);
+        let first = jobs.try_recv().expect("a job for the first record of the old setup");
+        ui.step(0.02);
+        assert!(ui.meas_bg.want, "the second record waits for the worker");
+        ui.m.run = RunState::Stop;
+        ui.mark_changed();
+        finish(first);
+        ui.step(0.02);
+        finish(jobs.try_recv().expect("a job for the second record of the old setup"));
+        ui.step(0.02);
+        assert_eq!(counted(&ui), 0, "a record wanted before the clear was counted");
     }
 }
