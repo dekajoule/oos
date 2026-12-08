@@ -1992,6 +1992,9 @@ mod barrier;
 // The workers' trigger and the record path's on one frame (step 4: one refinement provenance).
 mod near;
 
-// A batch's picture in bands (step 6); marked for the board boundary check, which reads the codes view it takes.
+// A batch's picture in bands (step 6) and Dots from the codes on the workers (step 7); marked for the board boundary
+// check, which reads the codes view they take (and the board's decode).
 #[cfg(test)]
 mod bands;
+#[cfg(test)]
+mod dots;

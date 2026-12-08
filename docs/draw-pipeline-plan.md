@@ -794,6 +794,21 @@ picture before, as the early-newest route did. Proof: host tests `ui/src/drawpip
 (`a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows`, minimum and infinite persistence) and
 `ui/src/ui/acquire.rs` (`only_a_drawn_new_frame_makes_a_step_new`). Not verified on hardware.
 
+**The stand-in with one channel only.** The unit run of the stand-in (2026-12-08, DHO924S) brought the late steps down
+everywhere (1 ch 1 µs 0.05-0.15 %, gate views 0.19/0.45 % with 97.9/99.0 % new pictures, 4 ch 1 µs 0.3-0.45 %), but
+4 ch 1 µs fell to 3,413 Dots / 2,891 Auto records/s, against 4,525 / 3,598 without the stand-in and 3,812 / 3,349 on
+main (verified on the unit; 1 ch 1 µs −4 %, 2 ch 1 µs −7 %). The stand-in clears and redraws every channel's map on the
+frame loop at the start of a late step, and the merge a step later replaces them all again; that work grows with the
+channels shown, the late steps it saves do not (why it costs the workers that many records is assumed, not measured:
+the frame loop holds a fast core the acquisition thread also draws on while it waits for the workers, and the screen's
+maps are copied to the GPU once more). Now the stand-in is drawn only on a picture of one map (`STAND_IN_MAPS`: one
+channel, no zoom); with more, the step keeps the last picture until the merge, as before the stand-in. Changed: with
+two or more channels (or the zoom) a step whose batch is late is Late again (up to 15 % of the steps at 4 ch 1 µs on
+the unit before the stand-in), and the records a second are the ones without it. Proof: host tests
+`ui/src/ui/acquire.rs` (`a_record_stands_in_for_its_batch_only_on_a_picture_of_one_map`) and
+`ui/src/drawpipe/tests/newest.rs` (`a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows`, two
+channels). Not verified on hardware.
+
 **3c PR 3: the planned fill and a live run with the real workers.** The board plans its fill against the screen's
 steps (ADR 0088 decision 1): the admission froze the step a batch is meant for and the deadline of its source, worked
 back from the board's own plan of the source (`plan::source`); the fill after the first record now ends when what is
@@ -900,6 +915,41 @@ lock contention between drawers and the tails of a band pass are for the unit ru
 part of the screen balances across bands (the bands it does not reach cost a lock and a check each); the Dots join
 the bands in step 7, the measurements and the zoom in steps 8 and 9, and the difference planes of step 5 would make a
 band's writes two entries a column.
+
+### Step 7: Dots from the codes
+
+The stock-first item 7, ahead of steps 5 and 6 (order 4, 7, 5, 6): Dots are drawn on the workers from the read-out
+words, apart from the bands of step 6, into the whole-picture maps of today.
+
+**7 PR 1: the Dots gate.** A Dots view decoded every frame to f32 before its workers drew it (`codes_route` refused
+Dots). Now `draw_frame_codes` draws Dots from the words too (`fastdraw::deposit_dots_codes`), at any frame size (lines
+keep `CODES_MIN_BYTES`). The row of a sample comes from a table of the rows of all 65,536 codes under the channel's
+scale and vertical mapping (`row_table`), so a sample costs one load instead of its conversion, a store and a load of
+the f32 copy and its projection. The table is the expression `deposit_dots` evaluates, `round(volt(code) * y_per_volt +
+y0)`, and is filled by halving the code range: the board's mapping is monotone (`fastdraw::Codes`), so where two codes
+take one row (or fall off the map on one side) the codes between them do too; without a finite scale or mapping every
+code is evaluated. Each worker thread keeps the tables of its last four channels and views (128 KiB each); a new view
+builds its own once per thread. The columns, the runs of repeated rows and the single adds are those of `deposit_dots`,
+with the read-out's strides 1 to 4 as constants; unaligned words, other strides and maps higher than a table row holds
+take one add per sample. A per-column conversion through the board's decode loop instead was 1.3 to 2.1 times decode
+and draw on the host. Behaviour: unchanged (pictures and trigger statistics equal to decoding first). Proof: host tests
+`fastdraw::whole::tests::dots_from_the_codes_equal_the_portable_reference_and_the_decoded_channel` (strides 1 to 4,
+short last groups, both scale signs, aligned and unaligned words, half-row edges, clipped codes, saturating weights,
+against `oos_dsp::columns::deposit_dots` and `deposit_dots` of the decoded channel),
+`fastdraw::whole::tests::a_row_table_puts_every_code_on_the_row_of_its_volts` (all 65,536 codes under 28 scales and
+mappings, a flat and an overflowing one, a NaN scale, tables reused across views),
+`drawpipe::tests::dots::dots_from_the_codes_equal_dots_of_the_decoded_frame` (1, 2 and 4 channels, the bench's 200 ns
+and 1 us views and deep frames, noisy, flat, square and clipped signals, three trigger set-ups; the codes path must
+take every frame) and `drawpipe::tests::dots::the_workers_draw_dots_from_the_codes_without_decoding` (no frame of a
+Dots view decoded, the batch picture equal to each frame drawn); `tools/compare-base.sh` equal. Host timing
+(`perf_guard_dots_codes_per_frame`, per frame against decode and draw): a noisy signal 0.61 to 0.89 (1 channel 2,512
+points 0.89, 12,512 points 0.71, 100,000 points 0.67; four channels 3,128 points 0.76, 30,000 points 0.61); flat,
+square and clipped signals, whose rows repeat, 0.57 to 1.12. Not verified on hardware.
+
+Left for step 7: Dots in the zoom picture (step 9 lifts the zoom gate) and with per-frame measurements (step 8), the
+bands of step 6 (a Dots plane per band), the worst-case bound of a noisy band (ADR 0088 rules 10 and 11), and removing
+the decoded Dots maps (`deposit_dots`, `dots_column`, the frame loop's `deposit_dots_t`) once the unit run has shown
+the bound.
 
 ## Open questions
 
