@@ -570,3 +570,51 @@ fn a_stop_read_again_earns_no_use_whatever_its_origin() {
         assert_eq!(got, want, "origin {}", ["seen", "left out", "absent"][origin as usize]);
     }
 }
+
+// Break it catches: an AC trigger that moved the record to a crossing of the software level far from the hardware
+// point (trigger.md 7), which STOP then kept as the origin of the record shown and of every view after it
+#[test]
+fn stop_keeps_the_hardware_point_of_an_ac_record_without_a_near_edge() {
+    use super::*;
+    crate::deepmeas::force(Some(false));
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x - 1e-6).abs() < 1e-9).unwrap();
+    (ui.m.trig_level, ui.m.trig_coup, ui.m.ch[0].offset) = (0.0, TrigCoup::Ac, 0.0);
+    for c in 1..NCH {
+        ui.m.ch[c].on = false;
+    }
+    // the only rising crossing of the frame's mean 2000 samples after the hardware point, beyond the near window
+    let (n, dt) = (12_500usize, 0.8e-9);
+    let v: Vec<f32> = (0..n).map(|k| if k >= n / 2 + 2000 { 1.0 } else { -1.0 }).collect();
+    let ch = [v, Vec::new(), Vec::new(), Vec::new()];
+    let f = crate::board::Frame { seq: 1, dt, pre: n / 2, ch, acq: (1.0 / dt, n), ..Default::default() };
+    shared.lock().unwrap().queue.push_back(f);
+    ui.step(0.05);
+    // the record's origin as a sample of its frame, and the frame's number
+    let origin = |ui: &Ui| {
+        let r = ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).expect("a record of samples");
+        (r.frame.seq, r.i0 as f64 - r.t0 / r.frame.dt)
+    };
+    let at_pre = |ui: &Ui, what: &str| {
+        let (seq, ti) = origin(ui);
+        assert!(seq == 1 && (ti - (n / 2) as f64).abs() < 1e-6, "{what}: origin {ti} of record {seq}");
+    };
+    at_pre(&ui, "RUN");
+    ui.m.run = RunState::Stop;
+    ui.step(0.05);
+    {
+        let mut g = shared.lock().unwrap();
+        g.final_ack = g.final_req;
+    }
+    ui.step(0.05);
+    ui.step(0.05);
+    at_pre(&ui, "STOP");
+    assert_eq!(ui.stop.ti_off, Some(0.0));
+    // a new view of the record of the STOP keeps it
+    ui.adjust(Item::HScale, -1);
+    ui.step(0.05);
+    ui.step(0.05);
+    at_pre(&ui, "a new view");
+    crate::deepmeas::force(None);
+}

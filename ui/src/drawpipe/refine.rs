@@ -28,8 +28,8 @@ pub struct Trigger {
 /// The trigger of the dense frame `f`, smoothed to `col` samples. `refine` (level, hysteresis, rising, either, half a
 /// screen in samples as the span, `col` as the smoothing) finds the edge on the source channel: the workers and the
 /// frame loop's fast path each keep their own choice of search. With AC or LF-reject trigger coupling the span is the
-/// near window (`oos_dsp::edges::near::near_span`), and half a screen only to confirm a frame of the other slope
-/// (`wrong`).
+/// near window of a screen column (`EdgeSeek::near` with `wave::near_col`, the one of the record path), and half a
+/// screen only to confirm a frame of the other slope (`wrong`).
 pub fn refine_edge(
     m: &Model,
     f: &Frame,
@@ -49,12 +49,14 @@ pub fn refine_edge(
     // level (the set one around the frame mean) only comes close to it. A crossing of that level far from the hardware
     // point is not the one the hardware fired on, and moving the frame there made the trace jump. Within the near window
     // lies the error of the decimation the refinement is for (section 7 of trigger.md).
-    let filtered = matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject);
+    let filtered = crate::wave::trig_filtered(m);
     let (edge, class, wrong) = if on_la {
         (None, None, false)
     } else {
         let seek = EdgeSeek::new(crate::wave::sw_trig_level(m, f), hyst, rising, either, half, col);
-        let narrow = EdgeSeek { span: half.min(oos_dsp::edges::near::near_span(col)), ..seek };
+        // the near window of a screen column (`wave::near_col`), not of `col`: the record path takes the same one; the
+        // codes path decodes that window only, also on a map wider than the screen's columns (`EdgeSeek::near`)
+        let narrow = seek.near(crate::wave::near_col(tdiv * HDIV as f64 / f.dt));
         let (e, any) = refine(if filtered { narrow } else { seek });
         let class = match (e, any) {
             (None, _) => (3, 0.0),
@@ -109,7 +111,7 @@ pub(super) fn codes_refine<'a>(
     lay: &'a CodeLayout,
 ) -> impl Fn(EdgeSeek) -> (Option<f64>, Option<oos_dsp::edges::Edge>) + 'a {
     // the frame's channel vectors are empty: `refine_edge` saw no frame mean
-    let filtered = matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject);
+    let filtered = crate::wave::trig_filtered(m);
     let level = filtered.then(|| m.trig_level + trig_mean_codes(m, &lay.channel(bytes, m.trig_src)));
     move |s: EdgeSeek| {
         let src = lay.channel(bytes, m.trig_src);
