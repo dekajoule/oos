@@ -115,7 +115,7 @@ struct Case {
     la: bool,
     /// the loop starts with the made-up calibration set in its folder (else with none)
     cal: bool,
-    /// the live compression on (`policy::compress::enabled`, a switch of the unit that is off by default)
+    /// the live compression on (`policy::compress::enabled`, on by default on the unit; a case sets it either way)
     compress: bool,
     /// the switches of system.conf on for this case (all others off, as by default)
     switches: &'static [Switch],
@@ -421,9 +421,10 @@ const CASES: &[Case] = &[
     },
     Case { name: "auto-ch1-1us-calibrated", model: |m| (ch(m, &[0]), tdiv(m, 1e-6)).0, cal: true, ..BASE },
     Case {
-        name: "auto-ch1-200us-compressed-then-stop-raw",
+        // 50 us/div: the slowest step of 1 ch, Auto depth, that compresses (`policy::compress::gains`)
+        name: "auto-ch1-50us-compressed-then-stop-raw",
         compress: true,
-        model: |m| (ch(m, &[0]), tdiv(m, 2e-4), m.dots = Dots::Off).0,
+        model: |m| (ch(m, &[0]), tdiv(m, 5e-5), m.dots = Dots::Off).0,
         freq_hz: 1e3,
         square: true,
         period_us: Some(1_000),
@@ -1731,5 +1732,57 @@ fn the_acquisition_loop_runs_the_matrix_on_the_simulated_unit() {
                 streamed
             );
         }
+    }
+}
+
+// Break it catches: frames of min/max pairs left unchecked again (`Edge::Unchecked` leaves frame 0 of a small batch
+// out), or a pair frame whose edge is far from the trigger point (issue #5) passing the check.
+#[test]
+fn the_edge_check_judges_min_max_pairs() {
+    use super::plan::{edge_check, frame0_left_out, Edge};
+    let s = oos_hal::dho::seq::Settings { level: 0.0, ..Default::default() };
+    // a step through 0 V as pairs: low before the pair that holds it, high after
+    let pairs = |edge: usize| {
+        // k 15: 15 samples a point
+        let mut f = Frame { pre: 500, envelope: true, dt: 15e-9, acq: (1e9, 0), ..Frame::default() };
+        f.ch[0] = (0..1000).map(|i| if i > edge || i == edge && i % 2 == 1 { 1.0 } else { -1.0 }).collect();
+        f
+    };
+    assert_eq!(edge_check(&pairs(500), &s), Edge::At);
+    assert_eq!(edge_check(&pairs(503), &s), Edge::At);
+    assert!(!frame0_left_out(2, true, Some(edge_check(&pairs(500), &s))), "a batch of two keeps frame 0");
+    assert_eq!(edge_check(&pairs(400), &s), Edge::Off);
+    // the frame of issue #5: its edge about 90 samples (6 to 7 points at k 15) before the trigger point is not at it
+    assert_eq!(edge_check(&pairs(493), &s), Edge::Off);
+}
+
+// PR #950's unit run (2026-12-08, 1 ch, 100 kHz square, Normal): with the live compression at 1 ms/div every second
+// record was left out under `filtered` (23 of 45 a second at 100 kpts, k 15; 46 of 46 raw). A batch of two there holds
+// the frame the FPGA kept across the arm and one more, and frame 0's edge check could not judge min/max pairs, so frame
+// 0 went every time. Break it catches: a compressed batch that leaves out a record at the trigger point which the same
+// view without compression keeps, at 100 kpts (frame 0 checked on the pairs) and 1 M (6.4 k points read, k 156: short
+// enough for the check, where every sample is not). Since 2026-12-08 the 100 kpts view reads every sample (6.25 MSa/s,
+// 12.5 MB/s: the raw read keeps pace, `policy::compress::gains`), so there it must leave none out raw.
+#[test]
+fn compressed_slow_batches_keep_every_record_at_the_trigger_point() {
+    let models: [fn(&mut Model); 2] = [
+        |m| (ch(m, &[0]), tdiv(m, 1e-3), depth(m, "100k"), m.trig_mode = TrigMode::Normal).0,
+        |m| (ch(m, &[0]), tdiv(m, 1e-3), depth(m, "1M"), m.trig_mode = TrigMode::Normal).0,
+    ];
+    for (name, model) in ["normal-ch1-1ms-100k", "normal-ch1-1ms-1m"].into_iter().zip(models) {
+        // frames read, frames left out, the numbers of those delivered, and how many of them are min/max pairs
+        let run = |compress: bool| {
+            let case =
+                Case { name, compress, model, freq_hz: 1e5, square: true, period_us: Some(1_000), passes: 20, ..BASE };
+            let ran = run_case(&case);
+            let g = lock(&ran.out);
+            let seqs: Vec<u64> = ran.frames.iter().map(|f| f.seq).collect();
+            (g.decoded, g.dropped, seqs, ran.frames.iter().filter(|f| f.envelope).count())
+        };
+        let (on, off) = (run(true), run(false));
+        let pairs = name.ends_with("1m");
+        assert!((on.3 > 0) == pairs && on.0 >= 20, "{}: {} frames read, {} of pairs", name, on.0, on.3);
+        assert_eq!(on.1, 0, "{}: {} of {} records left out with compression on: {:?}", name, on.1, on.0, on.2);
+        assert!(on.1 <= off.1, "{}: compression on left out {}, off {}", name, on.1, off.1);
     }
 }

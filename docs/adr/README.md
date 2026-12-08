@@ -123,6 +123,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0107](code/0107-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md) | code | The remote transports share one reply budget, per link and in all | proposed |
 | [0108](code/0108-a-setting-states-what-its-change-starts-over.md) | code | A setting states in its row what its change starts over, and the menu and SCPI follow it | proposed |
 | [0109](code/0109-a-query-whose-answer-is-not-ready-parks-its-program.md) | code | A remote query whose answer is not ready yet parks its program, bounded, with no reply room | proposed |
+| [0110](hardware/0110-live-compression-is-on-by-default-where-the-policy-gains-from-it.md) | hardware | live compression is on by default where the policy says it gains | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents

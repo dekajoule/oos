@@ -212,9 +212,9 @@ fn a_new_views_first_grant_scales_the_last_views_cost() {
     assert_ne!(lock(&pipe.view).gen, gen);
     assert_eq!((admit(8000), admit(2000), admit(4000)), (Some(50), Some(200), Some(100)));
     assert_eq!(admit(0), Some(5), "the record's bytes not known: the legal minimum");
-    // another kind: nothing comparable, the legal minimum
+    // another kind: nothing comparable, the legal minimum (Dots On draws dots; the default Auto draws lines, as Off)
     let kinds: [fn(&mut Model); 3] =
-        [|m| m.ch[1].on = true, |m| m.acq = AcqMode::Average, |m| m.dots = crate::model::Dots::Off];
+        [|m| m.ch[1].on = true, |m| m.acq = AcqMode::Average, |m| m.dots = crate::model::Dots::On];
     for change in kinds {
         let mut other = m.clone();
         change(&mut other);
