@@ -33,7 +33,8 @@ board) and `ui` (only oos-ui again: the data lines and the alignment), and tells
 of the start before and of the last full start: which part of the start sets them. With --alignsweep it restarts
 `full`, `ui` and `warm` once each and after each writes the ADCs' alignment word 0x1020 through /oos/mho-poke with one
 field changed at a time (`ALIGN_FIELDS`, `ALIGN_VALUES`, the best by `align_score` kept before the next field), gives
-the phases' spread, score and places for every word, and takes --skew's records with the words found. For each
+the phases' spread, score and places for every word, takes --skew's records with the words found, and records the
+ADCs' test patterns 5 and 9 with the words found and with the measured ones. For each
 step it reads the screen's log (the frames on the wrong slope's edge, those dropped) and five
 measurements over SCPI, and judges the step. The scope stays in the default at the end (no variant file, the
 generator off).
@@ -899,6 +900,12 @@ def main():
                     for rising in (True, False):
                         for r in skew(scope, raw, rising, samples, f"{n} {name} best {'rise' if rising else 'fall'}"):
                             lines.append(f"{n:<6}{name:<14}{words:<16}best {'rise' if rising else 'fall':<6}{r}")
+                    # the ADCs' test patterns with the words found and with the measured ones: whether a pattern tells
+                    # the right words apart, so that the start could find them without a signal on an input
+                    steps = [(f"adc{d} {k}", align_poke(w), d) for k, w in (("best", best), ("measured", measured))
+                             for d in ("5", "9")]
+                    for r in pattern(scope, a.host, raw, samples, f"{n} {name}", records=2, steps=steps):
+                        lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
                     poke(a.host, "")
             keys = []
             for rising in (() if skewreg_only or sweep_only else (True, False)):

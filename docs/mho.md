@@ -192,8 +192,8 @@ samples' own shifts are those of the start before and of the last full start, so
 `--alignsweep` (mho-dev-87 or later, generator 1 on CH1) restarts `full`, `ui` and `warm` once each and after each
 writes the ADCs' alignment word 0x1020 through `/oos/mho-poke` with one field at a time set to 0 to 4 (the best kept
 for the next field: each field moves one class of the sixteen phases modulo 4, so the score adds up each class's
-spread), gives for every word the phases' spread, the score and each phase's place, and then takes `--skew`'s records
-with the words found.
+spread), gives for every word the phases' spread, the score and each phase's place, then takes `--skew`'s records
+with the words found, and records the ADCs' test patterns 5 and 9 with the words found and with the measured ones.
 
 ## Working on the MHO900
 
