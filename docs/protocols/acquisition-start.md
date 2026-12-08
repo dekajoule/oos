@@ -349,7 +349,9 @@ A-D only use 0x1000, 0x4004, 0x4008, 0x400c, 0x4010-0x4018, 0x4068, 0x406c, 0x40
 ## Frame grants when arming ahead
 
 A long batch arms at most what the deposit workers admit (ADR 0088 decision 2), with the existing minimum of five
-frames for the validity checks: what they draw in one screen step less the frames they have yet to claim. A short
+frames for the validity checks: what they draw in seven eighths of a screen step less the frames they have yet to
+claim (a whole batch takes time besides its drawing: its fill, its read and the wait for its slowest drawer; a batch
+that took longer than a step would leave steps without a new picture). A short
 batch the workers take (two to four frames, at slow time bases or deep records) is admitted too and keeps its planned
 count: it is funded as a long one, so the read-out buffer the workers take it in is there when it has been read. The
 admission is a reservation of the read-out buffer the batch is lent in, funded before the batch is read: a fresh
