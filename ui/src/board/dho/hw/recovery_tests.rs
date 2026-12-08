@@ -515,7 +515,8 @@ fn a_batch_read_laps_read_and_intake_and_adds_its_payload() {
 
 // Break it catches: frames the loop hands the deposit pipe (`BatchRun::take`, `Pipe::feed`) or its queue counted in
 // no place or in two, read with the production answer. With no worker thread holding it, the fed batch ends at once,
-// its frames unclaimed.
+// its frames unclaimed. The view admits the newest record (draw-pipeline plan, step 3c): it goes with its batch, and its
+// copy queued for the screen's readers counts nothing.
 #[test]
 fn a_batch_fed_through_the_loop_balances_at_each_cut() {
     use crate::board::pipe::Cause;
@@ -529,14 +530,14 @@ fn a_batch_fed_through_the_loop_balances_at_each_cut() {
     let [acquired, used, dropped, in_flight, _] = counts(c, &l);
     let causes = c.by_cause().0;
     assert!(causes[Cause::Unclaimed as usize] > 0, "the loop fed the pipe: {:?}", causes);
-    assert_eq!((acquired, used, in_flight), (dropped + 1, 0, 1), "the newest frame queued");
-    // the screen's step takes the queued frame
-    let queued = {
+    assert_eq!((acquired, used, in_flight), (dropped, 0, 0), "the newest frame went with its batch");
+    // the screen's step takes the queued copy, for its readers only
+    let copy = {
         let mut g = lock(&l.out);
         let stamp = g.stamp;
-        g.pop_current(stamp, c).is_some() as u64
+        g.pop_current(stamp, c)
     };
-    crate::board::pipe::Counters::add(&c.used, queued);
+    assert!(copy.is_some_and(|f| f.drawn), "the copy of a record the workers draw");
     let [acquired, used, dropped, in_flight, _] = counts(c, &l);
     assert_eq!((in_flight, acquired), (0, used + dropped));
 }
@@ -791,6 +792,32 @@ fn the_admitted_newest_of_a_fed_batch_is_marked_and_its_number_kept() {
     let g = lock(&l.out);
     assert!(!g.queue.is_empty() && g.queue.iter().all(|f| !f.drawn));
     assert_eq!(l.batch.fresh.as_ref().and_then(|f| f.5), g.queue.back().map(|f| f.seq));
+}
+
+// Break it catches (draw-pipeline plan, step 3c): the newest record of a live-compressed batch, whose raw read stands
+// for it as the screen's record, left out of its batch for the screen to draw ahead of the others (the early-newest
+// route), or its raw read no longer the record queued for the screen's readers.
+#[test]
+fn a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record() {
+    let (mut l, f) = fixture();
+    let c = own_counters(&mut l);
+    lock(&l.out).want.as_mut().unwrap().compress = 4;
+    let w: &'static Admit = Box::leak(Box::new(Admit {
+        c,
+        admit: true,
+        gen: 3.into(),
+        asked: Default::default(),
+        fed: Default::default(),
+    }));
+    let _workers = crate::board::pipe::stand_in(w);
+    l.pass();
+    assert_eq!(f.borrow().reads, 2, "the batch, then its newest frame raw");
+    let frames = l.batch.fresh.as_ref().map_or(0, |f| f.2 as usize);
+    assert!(frames > 1, "a batch for the workers");
+    assert_eq!(w.fed.lock().unwrap().clone(), vec![Some((frames - 1, 3))], "the newest in the workers' range");
+    let g = lock(&l.out);
+    let newest = g.queue.back().expect("the newest frame queued");
+    assert!(newest.drawn && !newest.envelope, "the raw read, not the pairs, marked as drawn by the workers");
 }
 
 // Break it catches (draw-pipeline plan, step 2a): the workers' range leaving out the newest record they admitted, or

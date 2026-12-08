@@ -795,8 +795,8 @@ impl<P: port::Port> Loop<P> {
             (*seen, *logged) = (avg_clear, 0);
         }
         // the deposit workers' admission (ADR 0088 decision 2, ADR 0081): a long batch arms no more frames than they
-        // draw in a screen step less what they have yet to claim; a batch armed ahead with these settings keeps the
-        // count and the admission it was armed with
+        // draw in seven eighths of a screen step less what they have yet to claim; a batch armed ahead with these
+        // settings keeps the count and the admission it was armed with
         let pipe = crate::board::pipe::workers();
         let admitting = plan::admitting(&b, self.config.avg.is_some());
         let kept =

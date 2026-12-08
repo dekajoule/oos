@@ -34,6 +34,8 @@ struct Grants {
     lag: AtomicBool,
     /// the board's source plan of each admission, armed ahead or not, and the bytes of its records
     sources: Mutex<Vec<(bool, Option<pipe::Source>, u64)>>,
+    /// of each admission: armed ahead, and in the place of one armed ahead (`Ask::in_place`)
+    places: Mutex<Vec<(bool, bool)>>,
     /// the record of each funded admission (`fund`)
     records: Mutex<Vec<Arc<Record>>>,
     /// the places reserved in `ledger` when each admission was asked: the work before it its target is worked back
@@ -48,6 +50,7 @@ impl pipe::Workers for Grants {
     fn admit(&self, ask: pipe::Ask) -> Option<(u32, pipe::Reservation)> {
         self.caps.lock().unwrap().push(ask.cap);
         self.sources.lock().unwrap().push((ask.ahead, ask.source, ask.bytes));
+        self.places.lock().unwrap().push((ask.ahead, ask.in_place));
         self.before.lock().unwrap().push(self.ledger.reserved());
         let n = self.grant.load(Relaxed).min(ask.cap);
         if !self.fund.load(Relaxed) {
@@ -550,6 +553,28 @@ fn every_admission_brings_the_plan_of_its_record() {
     assert!(known.1 > 0);
     let ahead: Vec<_> = sources.iter().map(|&(ahead, s, bytes)| (ahead, (s, bytes))).collect();
     assert_eq!(ahead, [(false, known), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
+}
+
+// Break it catches (draw-pipeline plan, step 3c: the fresh arm's backlog rule under live compression): a fresh arm of a
+// record the board arms none ahead for (live compression, arming ahead off) asked as an ordinary fresh arm, whose grant
+// subtracts the batch fed just before it; or a fresh arm where a prearm follows (the first of a run) asked in place.
+#[test]
+fn a_fresh_arm_without_arming_ahead_asks_in_the_place_of_one() {
+    for (compress, prearm) in [(4, true), (1, false), (1, true)] {
+        let mut r = Run::new(5);
+        lock(&r.l.out).want.as_mut().unwrap().compress = compress;
+        plan::force_prearm(Some(prearm));
+        for _ in 0..3 {
+            r.l.pass();
+        }
+        let places = r.workers.places.lock().unwrap().clone();
+        let fresh = places.iter().filter(|p| !p.0).map(|p| p.1).collect::<Vec<_>>();
+        let want = compress > 1 || !prearm;
+        assert!(!fresh.is_empty() && fresh.iter().all(|&p| p == want), "{} {}: {:?}", compress, prearm, places);
+        assert!(places.iter().all(|p| !(p.0 && p.1)), "a prearm is never in place");
+        assert_eq!(places.iter().any(|p| p.0), !want, "{} {}: armed ahead only where it can be", compress, prearm);
+    }
+    plan::force_prearm(None);
 }
 
 // Break it catches (review of #926): a fresh arm's admission planned with the nominal record of its settings

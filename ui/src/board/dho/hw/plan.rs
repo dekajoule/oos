@@ -255,7 +255,8 @@ pub(super) fn admitting(b: &Settings, average: bool) -> Option<&'static dyn crat
 /// One admission by `x` of a long batch `b` (its planned frames uncapped) of the configured record `p`, armed
 /// `ahead` or fresh (`Workers::admit`), with the plan of its source (`source`) and the bytes of one of its records: the
 /// frames it arms (`admitted`) and the reservation it keeps through its read; None when they decline it, and it is
-/// not armed on their account (ADR 0088 decision 2).
+/// not armed on their account (ADR 0088 decision 2). A fresh arm of a record the board arms none ahead for (`in_place`)
+/// asks in the place of one armed ahead (`Ask::in_place`).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn admit(
     b: &Settings,
@@ -265,9 +266,21 @@ pub(super) fn admit(
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
     let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
     let (source, bytes) = (Some(source(p)), seq::frame_bytes(b, p) as u64);
-    let ask = crate::board::pipe::Ask { cap: b.frames, floor, pool: super::decode::POOL, ahead, source, bytes };
+    let in_place = !ahead && in_place(b, p);
+    let pool = super::decode::POOL;
+    let ask = crate::board::pipe::Ask { cap: b.frames, floor, pool, ahead, in_place, source, bytes };
     let (granted, r) = x.admit(ask)?;
     Some((admitted(b.frames, granted), r))
+}
+
+/// Whether a fresh arm of batch `b` of the record `p` stands in the place of one armed ahead: arming ahead is off, or
+/// the batch's record is not kept for a read again at STOP once a batch is armed ahead (live compression's raw newest,
+/// a screen window of a deep record, `prearm_keeps_replay`), so every batch of it is armed fresh after the one before
+/// was fed (draw-pipeline plan, step 3c: the fresh arm's backlog rule under live compression). The deep measurements'
+/// raw window, which keeps a prearm off only while it is wanted, is not counted here.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn in_place(b: &Settings, p: &hz::Params) -> bool {
+    !prearm_on() || !prearm_keeps_replay(b, p, None)
 }
 
 /// The wait before the read of `b` until the workers `x` fund it: a batch armed `ahead` its reservation from the

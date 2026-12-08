@@ -264,7 +264,8 @@ impl BatchRun {
     /// The deposit workers' share of a batch of `avail` frames for `pipe` (`Share`), before a buffer is swapped in for
     /// them: the newest record numbered `seq` (the raw read where one stands for it, else decoded with the ADC-core
     /// correction as the record of measurements), frame 1 checked at the trigger point, and the newest offered for
-    /// admission where no filter left it out and no raw read stands for it.
+    /// admission where no filter left it out. Where a raw read stands for it (live compression, the deep window) the
+    /// workers draw the newest as read with the batch, and the raw read is the record for the screen's other readers.
     fn share(
         &self,
         pipe: &dyn crate::board::pipe::Workers,
@@ -273,7 +274,6 @@ impl BatchRun {
         raw_frame: Option<Frame>,
         (out, cores): (&crate::board::HwShared, &mut crate::board::dho::cores::Cores),
     ) -> Share {
-        let newest_raw = raw_frame.is_some();
         let mut newest = match raw_frame {
             Some(f) => Frame { stamp, seq, ..f },
             None => {
@@ -296,7 +296,7 @@ impl BatchRun {
                 }
             };
         let first = (f0_left || f1_off) as usize + (f1_off && avail > 2) as usize;
-        let admitted = admit_newest(pipe, &mut newest, !newest_raw && !(avail == 2 && f1_off));
+        let admitted = admit_newest(pipe, &mut newest, !(avail == 2 && f1_off));
         let end = if admitted.is_some() { avail } else { avail - 1 };
         Share { newest, f1_off, first, end, admitted }
     }
@@ -623,8 +623,9 @@ impl Left {
 }
 
 /// The newest record `f` of a batch for `pipe`, drawn inside that batch (ADR 0098) where `offered` (no filter left it
-/// out, no raw read stands for it) and their view admits it: asked once, before they have the batch, and that one answer marks it (`Frame::drawn`) and goes with the
-/// batch (`Feed::newest`), so the mark names the view generation the workers draw it under.
+/// out) and their view admits it: asked once, before they have the batch, and that one answer marks it
+/// (`Frame::drawn`) and goes with the batch (`Feed::newest`), so the mark names the view generation the workers draw
+/// it under.
 fn admit_newest(pipe: &dyn crate::board::pipe::Workers, f: &mut Frame, offered: bool) -> Option<u64> {
     let gen = offered.then(|| pipe.admits_newest(f)).flatten();
     f.drawn = gen.is_some();

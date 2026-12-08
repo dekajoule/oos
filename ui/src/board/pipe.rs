@@ -232,6 +232,11 @@ pub struct Ask {
     pub pool: usize,
     /// armed ahead, while the batch before is read: funded before its own read
     pub ahead: bool,
+    /// a fresh arm in the place of a batch armed ahead: the board arms none ahead for its record (live compression and
+    /// a screen window keep the ring for the read again at STOP, or arming ahead is off), so every batch is armed fresh
+    /// after the one before was fed. Its funding bounds its backlog as the readers' places bound that of a batch armed
+    /// ahead: its grant subtracts no records still unclaimed
+    pub in_place: bool,
     /// the board's plan of its source, from which with the workers' own projection follows the screen step the batch
     /// is meant for; None where the board has none
     pub source: Option<Source>,
@@ -340,7 +345,8 @@ pub trait Workers: Sync {
         None
     }
     /// The admission of a batch before it is armed (ADR 0088 decision 2; draw-pipeline plan, step 3b, `Ask`): the
-    /// frames they draw in one screen step less what they still have to claim, up to `cap` (the batch's planned frames)
+    /// frames they draw in seven eighths of a screen step less what they still have to claim, up to `cap` (the batch's
+    /// planned frames)
     /// and not below the board's legal `floor` for it, with the reservation that funds the batch's buffer among the
     /// board's `pool` of read-out buffers and names the screen step the batch is meant for. A batch armed `ahead` comes
     /// with an unfunded reservation, funded before its read (`Reservation::fund`), and its ceiling subtracts no backlog:

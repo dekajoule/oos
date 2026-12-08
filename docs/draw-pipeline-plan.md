@@ -214,7 +214,7 @@ time and events. Unit acceptance measures the complete path; a worker-only gain 
 
 The producer asks the workers once per batch, after its frame filters and before it feeds them, whether their view
 admits the newest record: channel 1 alone in view and record, not the software Average, the codes route
-(`Pipe::admits_newest`). The answer is the view's generation. It marks the queued copy `Frame::drawn`, puts the record
+(`Pipe::admits_newest`; step 3c admits it in every view the workers draw). The answer is the view's generation. It marks the queued copy `Frame::drawn`, puts the record
 in the workers' range, and goes with the batch (`Feed::newest`). A drawer draws that frame under that generation only
 and otherwise leaves it out once as an obsolete view, so a view change between admission and drawing never leaves a
 mark without its contribution. The screen keeps the marked copy as the record for measurements, history and
@@ -454,8 +454,10 @@ These changes are a plan only. Whole-path capacity and timing have not been veri
 Step 3b can split at the admission interface: first grant and pre-arm charge, then step targets and output ownership.
 
 **3b-1, landed: grant and pre-read charge.** The board asks `Workers::admit(cap, floor, pool, ahead)` for a fresh
-arm and again before prearm (`hw/plan.rs`). The ledger's `ceiling` is `min(cap, floor(W * P / c)) saturating_sub U`,
-with `P` from `pacing::period_ns`, `c` the view's measured cost (the plan while unmeasured; since 3b-2 the last
+arm and again before prearm (`hw/plan.rs`). The ledger's `ceiling` is `min(cap, floor(W * 7/8 P / c)) saturating_sub
+U`, with `P` from `pacing::period_ns` (seven eighths of it, `STEP_SHARE`, since 3c: a whole batch takes time besides
+its drawing, and batches further apart than the steps leave steps without a batch; at 4 ch 1 us on the unit about
+5.5 % of a step), `c` the view's measured cost (the plan while unmeasured; since 3b-2 the last
 comparable view's, else the legal minimum, below) and `U` the live
 `unclaimed` count. A zero cap, a ceiling below the board's legal minimum while records are still unclaimed, or a
 refused `Samples` charge declines. An idle pipe admits the legal minimum even above one step's capacity: indivisible
@@ -766,10 +768,104 @@ bound injected and its drawer guarded; `a_publication_that_never_ends_stops_the_
 `ui/src/drawpipe/tests/barrier.rs::a_record_session_leaves_out_what_the_drawers_publish` (through `Ui::step`) and
 `ui/src/drm.rs::retire_before_the_step_reads_the_flips_that_completed` (Linux only). Not verified on hardware.
 
-Left for 3c, one pull request: the newest record drawn inside its batch in every view the workers take (the
-early-newest route, still for views other than channel 1 dense, removed); Single and stopped records through the same
-publication; a `tools/compare-base.sh` case with workers; the planned fill wait in place of the fixed 25 ms
-(`plan::fill_wait_ms`); the fresh arm's backlog rule under live compression.
+**3c PR 2: the newest inside its batch, the output's stamp and a bounded output wait.** The workers draw a batch's
+newest record with the batch in every view they draw maps in (`Pipe::admits_newest`: a view under the record's
+settings, not the software Average, whose newest record the screen blends into the average it draws): several
+channels, Dots, sparse views, Peak and High res and the zoom alike, and under live compression or the deep window,
+where the newest frame's raw read is queued as the record for the screen's other readers and marked drawn by the
+workers, who draw the newest as the batch read it. The early-newest route of step 2a (the screen drawing a batch's
+newest record ahead of the others, outside channel 1 dense) is gone: a batch shows in one picture with its newest. The
+statistics count that record once (the record path's part, the copy's measurement, is fixed on its own). A batch
+merged into the picture is in the picture an output takes next: the next `Presentation` charge (a scan-out buffer
+taken for a picture, scanout.rs) stamps the `Output` stage of the batches merged since the charge before
+(`Ledger::to_show`, `Ledger::shown`; at most 64 wait, only while an output declared buffers). The publication is still
+accounted at the merge; the output's service joins the target with a later step. The merge's wait for a free
+scan-out buffer is the bounded one of the review of PR 1 above (`OUTPUT_HOLD`, eight steps in a row, the records held
+in the ledger); a buffer free again starts the bound over. Changed: in views other than channel 1 dense, and under live
+compression, a batch's newest record is drawn by the workers as read (pairs under compression) instead of by the
+screen ahead of its batch. Proof: host tests `ui/src/drawpipe/tests.rs`
+(`the_newest_is_admitted_in_every_view_the_workers_draw`;
+`the_newest_record_is_drawn_only_under_the_view_that_admitted_it`, two channels with Dots and a sparse view: the
+picture with the newest that of each frame drawn), `ui/src/drawpipe/grant_tests.rs`
+(`the_output_holds_the_merge_a_bounded_number_of_steps_and_stamps_what_it_shows`) and
+`ui/src/board/dho/hw/recovery_tests.rs` (`a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record`,
+`a_batch_fed_through_the_loop_balances_at_each_cut`). Not verified on hardware.
+
+The fresh arm's backlog rule under live compression (the residual risk of 3b-1): where the board arms no batch ahead
+for a record (live compression's raw newest and a screen window keep the ring for the read again at STOP,
+`plan::prearm_keeps_replay`, or arming ahead is off), every batch is armed fresh after the one before was fed, and its
+grant subtracted that batch, still drawn, from its step's work: every other batch came short. Such a fresh arm now
+asks in the place of one armed ahead (`Ask::in_place`, `plan::in_place`): no backlog in its grant, as the readers'
+places bound it (its funding before the arm takes one), at most two grants in flight. A fresh arm where a batch is
+armed ahead after it (the first of a run, one after a declined prearm) keeps the backlog. Changed: batch sizes of
+those views. Proof: host tests `ui/src/drawpipe/grant_tests.rs::a_fresh_arm_in_the_place_of_one_armed_ahead_counts_no_backlog`
+and `ui/src/board/dho/hw/grant_tests.rs::a_fresh_arm_without_arming_ahead_asks_in_the_place_of_one`. Not verified on
+hardware.
+
+**The newest as stand-in for a late batch.** The unit run of the newest inside its batch (2026-12-08, DHO924S) raised
+records/s (4 ch 1 µs +24-30 %) but also the late steps: 8 % at 1 ch 1 µs Dots On, 15 % at 4 ch 1 µs, 12-17 % in the
+200/500 µs gate views, against 0.1-0.7 % with the early-newest route (verified on the unit). The cause is the barrier,
+not the newest's own cost: a merge shows a batch only whole, and a batch whose last share is drawn after the step's
+merge shows a step later; with the barrier alone the one view admitted then (1 ch 1 µs Auto) already went from 0.2 % to
+5.1 % late steps. The early-newest route covered those steps in the other views, as the screen drew each batch's newest
+in the step it came. Now the screen draws the copy of a newest the workers draw as the stand-in for its batch when the
+step's merge brought no batch while the workers still draw theirs and the picture is replaced by the next record
+(minimum persistence, nothing drawn yet that step). The merge that brings the batch swaps its maps in and replaces the
+stand-in, so the record is in that picture once; the stand-in is counted by its batch only, its trigger statistics too,
+and the batch's merge is still accounted late (`Ledger::presented`). Under a longer persistence the copy is not drawn:
+it would be in the picture twice. Changed: a step whose batch is late shows the newest record alone instead of the
+picture before, as the early-newest route did. Proof: host tests `ui/src/drawpipe/tests/newest.rs`
+(`a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows`, minimum and infinite persistence) and
+`ui/src/ui/acquire.rs` (`only_a_drawn_new_frame_makes_a_step_new`). Not verified on hardware.
+
+**The stand-in with one channel only.** The unit run of the stand-in (2026-12-08, DHO924S) brought the late steps down
+everywhere (1 ch 1 µs 0.05-0.15 %, gate views 0.19/0.45 % with 97.9/99.0 % new pictures, 4 ch 1 µs 0.3-0.45 %), but
+4 ch 1 µs fell to 3,413 Dots / 2,891 Auto records/s, against 4,525 / 3,598 without the stand-in and 3,812 / 3,349 on
+main (verified on the unit; 1 ch 1 µs −4 %, 2 ch 1 µs −7 %). The stand-in clears and redraws every channel's map on the
+frame loop at the start of a late step, and the merge a step later replaces them all again; that work grows with the
+channels shown, the late steps it saves do not (why it costs the workers that many records is assumed, not measured:
+the frame loop holds a fast core the acquisition thread also draws on while it waits for the workers, and the screen's
+maps are copied to the GPU once more). Now the stand-in is drawn only on a picture of one map (`STAND_IN_MAPS`: one
+channel, no zoom); with more, the step keeps the last picture until the merge, as before the stand-in. Changed: with
+two or more channels (or the zoom) a step whose batch is late is Late again (up to 15 % of the steps at 4 ch 1 µs on
+the unit before the stand-in), and the records a second are the ones without it. Proof: host tests
+`ui/src/ui/acquire.rs` (`a_record_stands_in_for_its_batch_only_on_a_picture_of_one_map`) and
+`ui/src/drawpipe/tests/newest.rs` (`a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows`, two
+channels). Not verified on hardware.
+
+**The merge waits for a batch due in its step.** The short unit run of the stand-in with one channel (2026-12-08,
+DHO924S) kept the records a second (4 ch 1 µs 4,445 Dots / 3,888 Auto, main 3,812 / 3,349) and the one-channel and
+gate views (1 ch 1 µs 0.00 % late, 500 µs gate 98.8 % new), but 4 ch 1 µs Auto was late in 13.6 % of the steps (86.4 %
+new pictures; verified on the unit). The batch is meant for a step (`ledger::target`) and its drawing is due by that
+step's start (`record::Stage::Draw`, frozen at admission); the merge, at the start of the step, found it a few
+milliseconds short of whole, and the step kept its picture while the batch showed one step later. The frame loop's
+own work in a step is a few milliseconds of a 30.8 ms period (step 3.7 ms at 4 ch 1 µs), so there is room to wait.
+Now, when the step's merge would bring nothing and the frame loop drew nothing new itself, while a batch due in the
+step (its drawing due by the next step's start, or without a record) is still drawn, the frame loop waits for it on a
+condition the batch rings once it is whole and published (`Pipe::await_due`), until it comes or the step's room ends
+(`grace_until`): one flip (a vblank, a third of the step) at most, and early enough that the rest of the step, drawing
+and showing the picture (their smoothed times without the wait) and 1 ms end one flip before the next step begins,
+so the pacer never holds the next step for the picture's flip. It waits asleep: no drawing on the frame loop, no core
+taken from the drawers or the acquisition thread, and the merge swaps the maps in as before. A batch meant for a later
+step is not waited for, nor anything while every scan-out buffer is in use. The stand-in stays for one map when the
+wait ends without the batch. Each wait is counted, with whether its batch came and the time waited, and logged at the
+1st, 2nd, 4th, ... (`Ledger::merge_waited`). Rejected: a cheaper stand-in (the previous batch's maps or the newest
+drawn without clearing), as it still draws on the frame loop per channel, shows a picture of one record between two
+of a batch (the flicker the review named), and needs the rule that the record counts once kept across two
+pictures; the stand-in only above a late share with CPU headroom, as it moves the cost rather than removing it;
+drawing the last share first, as the barrier still waits for the slowest drawer. Changed: a step whose batch is due
+shows it in that step when it comes within the step's room; the picture of such a step goes out up to one flip later.
+Expected on the unit (assumed, not measured): 4 ch 1 µs late steps from 13.6 % to the share of batches whole later
+than the room (one flip), records a second as with the stand-in on one map only. Proof: host tests
+`ui/src/drawpipe/grant_tests.rs` (`the_merge_waits_one_flip_at_most_and_leaves_the_step_its_room`,
+`a_batch_due_whose_last_share_is_drawn_after_the_step_began_shows_in_that_step`,
+`the_merge_waits_for_a_due_batch_only_and_within_the_steps_room`) and `ui/src/drawpipe/tests/newest.rs`
+(`a_batch_whole_after_its_step_began_shows_in_that_step`, two channels through the screen's step). Not verified on
+hardware.
+
+Left for 3c: Single and stopped records through the same publication; a `tools/compare-base.sh` case with workers;
+the planned fill wait in place of the fixed 25 ms (`plan::fill_wait_ms`; its call in the board's batch pass,
+`hw.rs`, is outside this step's files so far).
 
 ## Open questions
 
