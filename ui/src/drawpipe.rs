@@ -1576,8 +1576,8 @@ fn draw_range(
 ) -> usize {
     let (bytes, counters) = (lease.get().bytes(), b.counters);
     // a large frame, and every frame of a Dots view without per-frame measurements, is drawn from its read-out words
-    // where the board has a view of them, and measured from them; into the batch's bands only without per-frame
-    // measurements, which fold into a drawer's own set
+    // where the board has a view of them, and measured from them; into the batch's bands only lines without per-frame
+    // measurements, the rest into a drawer's own set
     let banding = crate::framestats::folds_for(&v.m).is_empty();
     let (mut banded, mut drawn) = (bands::Counts::default(), 0);
     for i in r {

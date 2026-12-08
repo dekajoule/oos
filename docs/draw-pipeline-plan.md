@@ -974,8 +974,9 @@ part of the screen balances across bands (the bands it does not reach cost a loc
 the bands in step 7, the measurements and the zoom in steps 8 and 9, and the difference planes of step 5 would make a
 band's writes two entries a column.
 
-With step 8 PR 1 a frame of a view with per-frame measurements takes the codes route too, but into the drawer's own
-set, where its measurements fold; the bands keep the frames without them.
+With step 7 PR 1 and step 8 PR 1, Dots and the frames of a view with per-frame measurements take the codes route too,
+but into the drawer's own set (Dots join the bands later, the measurements fold there); the bands keep the lines
+without measurements.
 
 ### Step 7: Dots from the codes
 
