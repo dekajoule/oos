@@ -633,11 +633,11 @@ def require_matching_sweeps(a, b):
 
 def drew_with(r, view):
     """The waveform types and compression factors the runs of `view` noted, each as a sorted tuple; None for a result
-    written before the tool noted them."""
+    written before the tool noted them or whose state line did not report the factor."""
     runs = r["views"].get(view, {}).get("runs") or []
-    if not runs or "display" not in runs[0]:
+    if not runs or any(x.get(k) is None for x in runs for k in ("display", "compress_k")):
         return None
-    return tuple(tuple(sorted({str(x.get(k)) for x in runs})) for k in ("display", "compress_k"))
+    return tuple(tuple(sorted({str(x[k]) for x in runs})) for k in ("display", "compress_k"))
 
 
 def unlike(a, b):

@@ -785,6 +785,9 @@ class Bench(unittest.TestCase):
         self.assertIn("Not the same work (fork vs main):", table)
         self.assertIn("- v: display AUTO vs DOTS, compress k 4 vs 1", table)
         self.assertNotIn("- w:", table, "a view that drew alike is not named")
+        unknown = drew("unknown", "DOTS", None, v={"used_s": 3000})
+        self.assertNotIn("Not the same work", bench.compare(fork, unknown, fields=("used_s",)),
+                         "an unknown compression factor is not judged")
         older = run("older", v={"used_s": 3000})
         self.assertNotIn("Not the same work", bench.compare(fork, older, fields=("used_s",)),
                          "a result written before the tool noted it is not judged")

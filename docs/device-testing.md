@@ -213,7 +213,7 @@ minutes; `--runs 3` shows the spread.
 
 Each run also notes the waveform type the view drew with (`:DISPlay:TYPE?`, `display`) and the live-compression factor
 of the last state line (`compress k`, `compress_k`; 1 for raw reads). Two builds whose `*RST` defaults differ draw other
-work in the same view: Dots On from raw reads costs more than lines from compressed reads. `--compare` lists such views
+work in the same view: Dots On from raw reads costs more than lines from compressed reads (measured on a unit, see [compress](fork/compress.md)). `--compare` lists such views
 under the table ("Not the same work"), so their ratios are not read as a speed-up or a step back. `--display DOTS`,
 `VECT` or `AUTO` sets the type after each view's `*RST`, for a like-for-like run against a build with another default;
 the result names it (`"display"`), and the restore sets the user's type back with the rest.
