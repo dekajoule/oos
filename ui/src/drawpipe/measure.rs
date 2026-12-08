@@ -59,18 +59,18 @@ impl crate::wave::Samples for CodeSamples<'_> {
 
     /// As `oos_dsp::codes::refine_lane` for the drawing: the near window decoded first, all samples only where the
     /// near search cannot decide (`edge_near_window` is `edge_smooth_near`'s first step, on the same samples).
-    fn edge_smooth_near(&self, c: usize, pre: usize, seek: EdgeSeek, fits: &dyn Fn(f64) -> bool) -> Option<f64> {
+    fn edge_smooth_near(&self, c: usize, pre: usize, seek: EdgeSeek, fits: &dyn Fn(f64) -> bool) -> crate::wave::Near {
         use oos_dsp::edges::near::{edge_near_window, near_window};
         let n = self.lay.channel(self.bytes, c).n;
         NEAR.with(|v| {
             let v = &mut *v.borrow_mut();
             let (a, b) = near_window(pre, n, seek);
             self.decode(c, a..b, v);
-            if let Some((edge, _)) = edge_near_window(v, a, n, pre, seek, fits) {
-                return edge;
+            if let Some(near) = edge_near_window(v, a, n, pre, seek, fits) {
+                return near;
             }
             self.decode(c, 0..n, v);
-            crate::fastdraw::edge_smooth(v, pre, seek, fits).0
+            crate::fastdraw::edge_smooth(v, pre, seek, fits)
         })
     }
 

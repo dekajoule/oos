@@ -135,6 +135,11 @@ fn set_meta(s: &Settings, p: &hz::Params, seq: u64, f: &mut Frame) {
     let (_, start) = oos_hal::dho::seq::window(s, p);
     let pre = p.pre.saturating_sub(start) as usize / k;
     let ch = std::mem::take(&mut f.ch);
+    // no decimation: the rate per channel is `maxrate(ratio)`, the ADC clock over the interleave factor (divider 1,
+    // horizontal-config.md), in the model's nominal domain so that an experimental clock (`clock`) counts too; also
+    // with the compression (k > 1)
+    let full_rate = oos_hal::dho::clock::to_nominal_rate(p.rate as i128) * p.ratio.max(1) as i128
+        == oos_hal::dho::clock::NOMINAL_HZ;
     *f = Frame {
         reread: false,
         origin: None,
@@ -154,6 +159,7 @@ fn set_meta(s: &Settings, p: &hz::Params, seq: u64, f: &mut Frame) {
         fixed_ti: None,
         basic: Default::default(),
         range: ranges(s),
+        full_rate,
     };
 }
 

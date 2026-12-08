@@ -292,6 +292,26 @@ mod tests {
         }
     }
 
+    // Break it catches: a full-rate DC frame in Normal whose only crossing near the hardware point has the opposite
+    // slope drawn mirrored on the record path while the fast path rejects it (`drawpipe::refine_edge`, `wrong`).
+    #[test]
+    fn a_full_rate_frame_with_only_the_other_slope_near_has_no_trigger() {
+        let mut m = model(5e-8, 1);
+        (m.trig_coup, m.trig_level, m.trig_mode, m.slope) = (TrigCoup::Dc, 0.0, TrigMode::Normal, Slope::Rise);
+        let (len, pre) = (1408usize, 704usize);
+        // a fall 3 samples after the hardware point, no rise anywhere
+        let v = (0..len).map(|i| if i < pre + 3 { 1.0 } else { -1.0 }).collect();
+        let mut f = Frame { ch: [v, Vec::new(), Vec::new(), Vec::new()], ..frame(len, 1, 1e7, 1) };
+        f.full_rate = true;
+        let window = m.time_per_div() as f64 * HDIV as f64;
+        let t_first = m.delay as f64 - window / 2.0;
+        assert_eq!(crate::wave::edge_near(&f, &m, POINTS, window, t_first), None);
+        // the set slope found there is taken
+        m.slope = Slope::Fall;
+        let t = crate::wave::edge_near(&f, &m, POINTS, window, t_first).expect("fall");
+        assert!((t - (pre + 3) as f64).abs() <= 1.5, "{t}");
+    }
+
     /// From the review of #598: a Peak detect frame below the full rate holds minimum and maximum in turn; drawn here
     /// they would be interpolated as plain samples. It goes to the record path (None), a Peak frame at the full rate
     /// (plain samples) stays here.
