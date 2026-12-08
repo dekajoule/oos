@@ -566,10 +566,14 @@ impl Ui {
         let zoom = self.m.zoom.then(|| self.zoom_draw_model());
         let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());
         let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
+        let epoch = self.statistics_epoch();
         let mut candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
         let request = candidate.as_mut().unwrap_or(&mut self.m);
         let final_done = self.src.hw_hold(request, hold, self.stop.final_req, needs_raw, self.stop.memory_hold, |m| {
             if let Some(p) = crate::drawpipe::pipe() {
+                // a pipe started after a clear of the statistics (the source was not hardware) knows the epoch before
+                // the view admits a batch
+                p.set_statistics(epoch);
                 p.set_view_zoom(fast.then_some(m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             }
         });
@@ -783,6 +787,9 @@ impl Ui {
             self.fast.wait += 0.05 * (t1.elapsed().as_secs_f32() * 1000.0 - self.fast.wait);
             let t1 = std::time::Instant::now();
             let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
+            // the statistics of batches fed before a clear of the statistics are left out (`drawpipe::stats_epoch`); the
+            // epoch is set before the view, so a batch the new view admits never carries the old one
+            p.set_statistics(self.statistics_epoch());
             p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             let phz = zoom.is_some().then_some(&mut self.phz);
             let d = p.merge(&mut self.ph, phz, &mut take.renew, &mut self.fast.edges, &mut self.fast.off);
@@ -803,6 +810,7 @@ impl Ui {
     /// accounted, without drawing them, as the stopped picture is the newest record's (`step_stopped_redraw`). A batch
     /// not whole yet is left out by a later stopped step, as one of another view.
     fn commit_stopped(&mut self, p: &crate::drawpipe::Pipe) {
+        p.set_statistics(self.statistics_epoch());
         let d = p.commit_stopped(&mut self.fast.edges, &mut self.fast.off);
         self.fold_merged(&d);
         self.counts.used += d.frames;

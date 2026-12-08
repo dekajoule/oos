@@ -1980,3 +1980,6 @@ mod barrier;
 // The software Average folded from the read-out words (step 10); test-only for the board boundary check.
 #[cfg(test)]
 mod average_codes;
+
+// The statistics epoch of the drawers' statistics (step 8b).
+mod epoch;

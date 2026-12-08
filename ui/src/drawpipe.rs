@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 pub mod ledger;
 pub mod record;
 mod refine;
+mod stats_epoch;
 use ledger::{Charge, Home, Ledger, Owner};
 pub use refine::refine_edge;
 #[cfg(test)]
@@ -345,6 +346,8 @@ pub(crate) struct Batch {
     id: u64,
     /// the mailbox its drawers stage their maps in, which publishes them when the batch is whole (`Drop`)
     mail: Arc<Mutex<Mail>>,
+    /// the screen's statistics epoch it was fed in: its statistics count in that one only (`stats_epoch`)
+    epoch: u64,
     /// rung when it is whole and published (`Drop`): a merge waiting for it (`Pipe::await_due`) wakes
     whole: Arc<Condvar>,
     /// the first frame nobody has claimed; written under `lease`
@@ -537,6 +540,11 @@ impl Key {
 /// What a worker drew and the UI has not merged yet.
 struct Acc {
     gen: u64,
+    /// the screen's statistics epoch of its statistics (`folds`, `newest`; `stats_epoch`)
+    epoch: u64,
+    /// the settings stamp of the view its statistics were folded under (`View`'s `hw_stamp`): those of an older one
+    /// than the screen's are left out (`stats_epoch`)
+    stamp: u64,
     ph: Phosphor,
     /// the zoom picture's maps ((1, 1) while the zoom is off), the same channels as `ph`
     phz: Phosphor,
@@ -571,8 +579,11 @@ impl Acc {
         let (ph, phz) = (Phosphor::new(w, h), Phosphor::new(zw, zh));
         let (used, folds, newest, edges, off) = ([false; NCH], Vec::new(), Vec::new(), [0; 4], (0.0, 0.0));
         let (frames, triggered, oldest, records, batches, charge) = (0, 0, None, Vec::new(), 0, None);
+        let (epoch, stamp) = (0, 0);
         Acc {
             gen,
+            epoch,
+            stamp,
             ph,
             phz,
             used,
@@ -622,9 +633,10 @@ impl Acc {
             self.records.insert(i, r.clone());
         }
     }
-    /// `o` added: its maps (the ones it uses), statistics and counts. Its records and the statistics of its newest
-    /// records are moved, the longer list kept: a publication into a set for the screen that holds many batches costs
-    /// its own batch's, not the held set's (`fold` adds the set taken out to the batch's maps).
+    /// `o` added: its maps (the ones it uses), statistics (of the newer epoch, `add_stats`) and counts. Its records and
+    /// the statistics of its newest records are moved, the longer list kept: a publication into a set for the screen
+    /// that holds many batches costs its own batch's, not the held set's (`fold` adds the set taken out to the batch's
+    /// maps).
     fn add(&mut self, o: &mut Acc) {
         for c in (0..NCH).filter(|&c| o.used[c]) {
             move_map(&mut self.ph.map[c], &mut o.ph.map[c]);
@@ -633,11 +645,7 @@ impl Acc {
         }
         o.clean = true;
         self.clean = false;
-        crate::framestats::add_folds(&mut self.folds, &o.folds);
-        if self.newest.len() < o.newest.len() {
-            std::mem::swap(&mut self.newest, &mut o.newest);
-        }
-        self.newest.append(&mut o.newest);
+        self.add_stats(o);
         self.frames += o.frames;
         self.triggered += o.triggered;
         for (a, b) in self.edges.iter_mut().zip(o.edges) {
@@ -787,6 +795,8 @@ struct ViewState {
     stamp: u64,
     key: Option<Key>,
     gen: u64,
+    /// the screen's statistics epoch (`set_statistics`)
+    stats: u64,
 }
 
 pub struct Pipe {
@@ -1098,6 +1108,7 @@ impl Pipe {
             r.delivered(seq0, stamp);
             r.done(record::Stage::Intake);
         }
+        let epoch = lock(&self.view).stats;
         let id = self.fed.fetch_add(1, Ordering::Relaxed);
         // in flight before a drawer can take it (and let it go)
         let due = record.as_ref().map_or(0, |r| r.deadline[record::Stage::Draw as usize]);
@@ -1116,6 +1127,7 @@ impl Pipe {
             record,
             id,
             mail: self.mail.clone(),
+            epoch,
             whole: self.whole.clone(),
             next,
             counters: self.counters,
@@ -1188,7 +1200,7 @@ impl Pipe {
                     self.help_done(h);
                 }
                 if h.acc.is_none() {
-                    h.acc = take_set(&self.mail, &mut h.spare, &v);
+                    h.acc = take_set(&self.mail, &mut h.spare, &v, b.epoch);
                 }
                 match h.acc.as_mut() {
                     Some(a) => {
@@ -1318,7 +1330,10 @@ impl Pipe {
         edges: &mut [u64; 4],
         off: &mut (f64, f64),
     ) -> Merged {
-        let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
+        let (gen, epoch, stamp) = {
+            let s = lock(&self.view);
+            (s.view.as_ref().map(|v| v.gen), s.stats, s.stamp)
+        };
         let mut got = Merged::default();
         let ledger = self.pool.ledger();
         let out_full = ledger::output_full(ledger);
@@ -1358,11 +1373,13 @@ impl Pipe {
                 }
             }
             *renew = Renew::Keep;
-            self.commit(&mut a, &mut got, edges, off);
+            self.commit(&a, &mut got, edges, off);
             ledger.to_show(&a.records);
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
+        // the statistics of the screen's epoch and settings, of any view (ADR 0108: a change of the picture keeps them)
+        a.deliver((epoch, stamp), &mut got);
         // back to the drawers, which clear it
         Mail::lock(&self.mail).keep(a);
         got
@@ -1376,7 +1393,10 @@ impl Pipe {
     /// for the screen, which it has taken out meanwhile) is waited for, `PUBLISH_WAIT` at most, so it is committed too
     /// (the completed-view contract across a publication, review of #952).
     pub fn commit_stopped(&self, edges: &mut [u64; 4], off: &mut (f64, f64)) -> Merged {
-        let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
+        let (gen, epoch, stamp) = {
+            let s = lock(&self.view);
+            (s.view.as_ref().map(|v| v.gen), s.stats, s.stamp)
+        };
         let mut got = Merged::default();
         let full = {
             let mut mb = Mail::lock(&self.mail);
@@ -1395,18 +1415,19 @@ impl Pipe {
         };
         let Some(mut a) = full else { return got };
         if Some(a.gen) == gen {
-            self.commit(&mut a, &mut got, edges, off);
+            self.commit(&a, &mut got, edges, off);
         } else {
             self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, a.frames);
         }
+        a.deliver((epoch, stamp), &mut got);
         Mail::lock(&self.mail).keep(a);
         got
     }
 
-    /// The whole batches of `a` published: their frames, statistics and latency into `got`, each batch accounted once
-    /// against its own target (`Ledger::presented`), the frames counted used by the step, the trigger statistics added
-    /// to `edges` and `off`.
-    fn commit(&self, a: &mut Acc, got: &mut Merged, edges: &mut [u64; 4], off: &mut (f64, f64)) {
+    /// The whole batches of `a` published: their frames and latency into `got` (their statistics by their epoch,
+    /// `Acc::deliver`), each batch accounted once against its own target (`Ledger::presented`), the frames counted used
+    /// by the step, the trigger statistics added to `edges` and `off`.
+    fn commit(&self, a: &Acc, got: &mut Merged, edges: &mut [u64; 4], off: &mut (f64, f64)) {
         for (x, y) in edges.iter_mut().zip(a.edges) {
             *x += y;
         }
@@ -1419,15 +1440,13 @@ impl Pipe {
         if let Some(at) = self.steps.read() {
             a.records.iter().for_each(|r| self.pool.ledger().presented(Some(r), at.step));
         }
-        crate::framestats::add_folds(&mut got.folds, &a.folds);
-        got.newest.append(&mut a.newest);
         // the step counts them used
         Counters::leave(&self.counters.drawing, a.frames);
     }
 }
 
-/// Empty maps for view `v`, reusing `spare` when it has the size.
-fn fresh_acc(spare: Option<Acc>, v: &View) -> Acc {
+/// Empty maps for view `v` and statistics of epoch `epoch`, reusing `spare` when it has the size.
+fn fresh_acc(spare: Option<Acc>, v: &View, epoch: u64) -> Acc {
     let mut a = match spare {
         Some(mut a) if a.dims() == v.dims() => {
             a.reset(v.gen);
@@ -1437,17 +1456,19 @@ fn fresh_acc(spare: Option<Acc>, v: &View) -> Acc {
     };
     a.used = std::array::from_fn(|c| v.m.ch[c].on);
     a.folds = crate::framestats::folds_for(&v.m);
+    (a.epoch, a.stamp) = (epoch, v.m.hw_stamp);
     a
 }
 
 /// Empty maps to draw into with view `v` (from `spare` or the mailbox's), charged as a contribution first; None when
-/// the ledger refuses that charge. A drawer's maps hold the frames of one batch (`stage`).
-fn take_set(mail: &Mutex<Mail>, spare: &mut Option<Acc>, v: &View) -> Option<Acc> {
+/// the ledger refuses that charge. A drawer's maps hold the frames of one batch (`stage`), their statistics count in
+/// the batch's epoch `epoch` (`Batch::epoch`).
+fn take_set(mail: &Mutex<Mail>, spare: &mut Option<Acc>, v: &View, epoch: u64) -> Option<Acc> {
     let mut mb = Mail::lock(mail);
     let charge = mb.ledger.charge(Owner::Contribution)?;
     let s = spare.take().or_else(|| mb.spare.pop());
     drop(mb);
-    Some(Acc { charge: Some(charge), ..fresh_acc(s, v) })
+    Some(Acc { charge: Some(charge), ..fresh_acc(s, v, epoch) })
 }
 
 /// A drawer done with batch `id`, with the maps it drew its frames into (`a`): staged under the batch, folded into
@@ -1562,8 +1583,8 @@ fn publish(mail: &Mutex<Mail>, a: Acc, counters: &Counters) -> Option<Acc> {
 /// Drawn maps folded into a slot of `mail` (`Mail::slot`: those staged for batch `id`, or with None the set the UI
 /// takes next), and returns maps to draw the next ones into. The set there is taken out and added to outside the
 /// lock, on the drawer's core; meanwhile the UI finds the mailbox without it (those frames come with the next merge),
-/// and a set another drawer puts in is folded too. Of two sets of different mappings the older one is dropped (the UI
-/// drops it anyway).
+/// and a set another drawer puts in is folded too. Of two sets of different mappings the older one's maps are dropped
+/// (the UI drops them anyway), its statistics kept by their epoch and settings (`stats_epoch`).
 fn fold(mail: &Mutex<Mail>, id: Option<u64>, mut a: Acc, counters: &Counters) -> Option<Acc> {
     // the maps of the last set folded in (returned for the next drawing), and one more kept at the next look
     let (mut free, mut extra): (Option<Acc>, Option<Acc>) = (None, None);
@@ -1589,11 +1610,13 @@ fn fold(mail: &Mutex<Mail>, id: Option<u64>, mut a: Acc, counters: &Counters) ->
                     o
                 }
                 o => {
-                    let (keep, old) = match o {
+                    let (mut keep, old) = match o {
                         Some(o) if o.gen > a.gen => (o, Some(a)),
                         o => (a, o),
                     };
-                    if let Some(old) = old {
+                    if let Some(mut old) = old {
+                        // its maps are left out, its statistics stay by their epoch and settings (`stats_epoch`)
+                        keep.add_stats(&mut old);
                         counters.exclude_from(&counters.drawing, Cause::ObsoleteView, old.frames);
                         mb.keep(old);
                     }
@@ -1661,7 +1684,7 @@ fn work(rx: Receiver<Arc<Batch>>, view: &Mutex<ViewState>, mail: &Mutex<Mail>, c
                 continue;
             }
             if a.is_none() {
-                a = take_set(mail, &mut spare, &v);
+                a = take_set(mail, &mut spare, &v, b.epoch);
             }
             let Some(a) = a.as_mut() else {
                 // no set the ledger admits: the frames are left out for want of one
