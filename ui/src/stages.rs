@@ -8,7 +8,8 @@
 //! in (`Loop::batch_pass`), with the batch's payload (`Payload`), into one set of `Clocks`; the workers and the helper
 //! join with the later steps of the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them.
 //! Per step, what its picture shows (new, kept late, kept without a batch, blank) and the latency of the drawn
-//! batches: `Pictures`, read by `:SYSTem:PIPeline:PICTures?`.
+//! batches, and the records of the new pictures under minimum persistence: `Pictures`, read by
+//! `:SYSTem:PIPeline:PICTures?`.
 //!
 //! Next to the wall time each stage gets its CPU time: the thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`), read at
 //! the same marks. The kernel brings that clock up to date when it is read, so a difference of two readings holds only
@@ -316,11 +317,35 @@ impl Picture {
 pub struct Pictures {
     n: [AtomicU64; Picture::ALL.len()],
     latency: Tail,
+    records: Mutex<Records>,
+}
+
+/// New pictures whose records the median and the extremes are of: the last 256, about eight seconds of steps.
+const RECENT: usize = 256;
+
+/// The records of the new pictures under minimum persistence: their number, sum and sum of squares since the start
+/// (two answers some time apart give the mean and the spread of the pictures between them), and the last `RECENT`.
+struct Records {
+    n: u64,
+    sum: u64,
+    squares: u64,
+    recent: [u32; RECENT],
 }
 
 impl Pictures {
     pub const fn new() -> Pictures {
-        Pictures { n: [const { AtomicU64::new(0) }; Picture::ALL.len()], latency: Tail::new() }
+        let records = Mutex::new(Records { n: 0, sum: 0, squares: 0, recent: [0; RECENT] });
+        Pictures { n: [const { AtomicU64::new(0) }; Picture::ALL.len()], latency: Tail::new(), records }
+    }
+
+    /// A new picture under minimum persistence held `n` records.
+    pub fn records(&self, n: u32) {
+        let mut r = self.records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let i = (r.n % RECENT as u64) as usize;
+        r.recent[i] = n;
+        r.n += 1;
+        r.sum = r.sum.saturating_add(n as u64);
+        r.squares = r.squares.saturating_add(n as u64 * n as u64);
     }
 
     /// One step's picture `p`, with the latency of its oldest merged batch in nanoseconds where it has one.
@@ -331,11 +356,27 @@ impl Pictures {
         }
     }
 
-    /// `<new>,<late>,<no batch>,<blank>,<unknown>,<latency count>,<latency p50>,<latency p99>`, times in seconds.
+    /// `<new>,<late>,<no batch>,<blank>,<unknown>,<latency count>,<latency p50>,<latency p99>`, times in seconds, then
+    /// `<pictures>,<records>,<records squared>,<min>,<median>,<max>,<held short>`: the new pictures under minimum
+    /// persistence, the sums of their records, the extremes and the median of the last `RECENT` (0 without one), and
+    /// the steps that held a set short of a floor of records, always 0: no step holds one.
     pub fn answer(&self) -> String {
         let n: Vec<String> = self.n.iter().map(|c| c.load(Ordering::Relaxed).to_string()).collect();
         let l = &self.latency;
-        format!("{},{},{},{}", n.join(","), l.count(), secs(l, 0.5), secs(l, 0.99))
+        let (pictures, sum, squares, mut recent) = {
+            let r = self.records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (r.n, r.sum, r.squares, r.recent[..(r.n as usize).min(RECENT)].to_vec())
+        };
+        recent.sort_unstable();
+        let at = |i: usize| recent.get(i).copied().unwrap_or(0);
+        let (min, median, max) = (at(0), at(recent.len() / 2), at(recent.len().saturating_sub(1)));
+        format!(
+            "{},{},{},{},{pictures},{sum},{squares},{min},{median},{max},0",
+            n.join(","),
+            l.count(),
+            secs(l, 0.5),
+            secs(l, 0.99)
+        )
     }
 }
 

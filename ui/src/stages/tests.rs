@@ -192,7 +192,7 @@ fn every_step_is_one_picture_and_the_kept_causes_are_disjoint() {
     }
     let a = p.answer();
     let f: Vec<&str> = a.split(',').collect();
-    assert_eq!(f, ["2", "1", "1", "2", "2", "0", "9.9E37", "9.9E37"], "{}", a);
+    assert_eq!(f, ["2", "1", "1", "2", "2", "0", "9.9E37", "9.9E37", "0", "0", "0", "0", "0", "0", "0"], "{}", a);
 }
 
 #[test]
@@ -211,4 +211,22 @@ fn the_latency_is_a_tail_of_the_merged_batches() {
     assert_eq!(f[..6], ["100", "1", "1", "0", "0", "100"], "{}", a);
     let at = |i: usize| f[i].parse::<f64>().unwrap();
     assert!((20e-3..=25e-3).contains(&at(6)) && (200e-3..=250e-3).contains(&at(7)), "{}", a);
+}
+
+// Break it catches: records per picture lost past the recent ones (the sums), a median or extremes of more than the
+// recent pictures or of empty places, or the fields out of the order a reader of fields 9-15 expects.
+#[test]
+fn the_records_of_the_pictures_give_their_spread_and_their_recent_extremes() {
+    let p = Pictures::new();
+    p.records(100);
+    p.records(50);
+    p.records(110);
+    let a = p.answer();
+    assert_eq!(a.split(',').skip(8).collect::<Vec<_>>(), ["3", "260", "24600", "50", "100", "110", "0"], "{}", a);
+    // past the recent ones: the sums keep every picture, the extremes and the median the last 256
+    for _ in 0..RECENT {
+        p.records(90);
+    }
+    let a = p.answer();
+    assert_eq!(a.split(',').skip(8).collect::<Vec<_>>(), ["259", "23300", "2098200", "90", "90", "90", "0"], "{}", a);
 }

@@ -701,6 +701,11 @@ impl Ui {
         self.step_rates(&take, dt_wall, persist);
         self.step_measure(&mut take);
         let (fresh, late) = take.picture();
+        // the records of a new picture under minimum persistence (`:SYSTem:PIPeline:PICTures?`): those it grades with,
+        // the records of the set the step's merge took (`Merged::frames`) and those the screen drew itself
+        if fresh && persist == 0.0 {
+            crate::stages::pictures().records(self.grade.frames);
+        }
         (fresh, late, take.latency)
     }
 
