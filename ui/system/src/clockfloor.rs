@@ -9,7 +9,10 @@
 //! verified on the unit (DHO924S, 2026-11-25; ADR 0010). While the GPU helper runs the GPU's floor is `GPU_HELPER_HZ`
 //! (`gpu.rs`), with or without the switch. Each floor is the lowest step of the device's table at or above it (the
 //! highest step where the table has none), never below the minimum already set. A tmpfs receipt keeps the prior
-//! minimum across a process restart; restart recovery is not yet verified on hardware.
+//! minimum across a process restart. RUN reports when it retains a live minimum above its floor and a receipt
+//! still holds the value to restore (the `oos-ui: clock floor:` line on stderr, CPU values in kHz and GPU in Hz).
+//! The notice can repeat when reconciling a changed request or retrying after an error.
+//! Restart recovery is not yet verified on hardware.
 //! Thermal limits still win: the kernel caps a minimum above the maximum the cooling leaves. A floor counts as set
 //! only when its minimum reads back as written; a capped one is said once and written again a second later.
 
@@ -102,7 +105,17 @@ impl Floors {
         &mut self,
         root: &Path,
         want: Want,
+        write: impl FnMut(&Path, u64) -> std::io::Result<()>,
+    ) -> Vec<String> {
+        self.reconcile(root, want, write, &mut Vec::new())
+    }
+
+    fn reconcile(
+        &mut self,
+        root: &Path,
+        want: Want,
         mut write: impl FnMut(&Path, u64) -> std::io::Result<()>,
+        notices: &mut Vec<String>,
     ) -> Vec<String> {
         let mut errors = Vec::new();
         let file = receipt::path(root);
@@ -124,7 +137,20 @@ impl Floors {
                 Some(f) => match step(&c.steps, f) {
                     // RUN never lowers a current minimum. STOP with the helper may lower
                     // our RUN floor to its helper floor; the receipt still owns the restore.
-                    Some(s) => base.max(s).max(if want.running { now } else { base }),
+                    Some(s) => {
+                        let floor = base.max(s);
+                        if want.running && now > floor {
+                            if let Some(prior) = saved {
+                                notices.push(format!(
+                                    "{}: keeping higher minimum {now}, receipt restores {prior}",
+                                    c.min.display()
+                                ));
+                            }
+                            now
+                        } else {
+                            floor
+                        }
+                    }
                     None => {
                         errors.push(format!("{}: missing clock steps", c.min.display()));
                         continue;
@@ -217,7 +243,9 @@ impl Controller {
         if previous == self.want && (self.applied || self.retry.is_some_and(|due| now < due)) {
             return Vec::new();
         }
-        let errors = self.floors.apply(root, self.want);
+        let mut notices = Vec::new();
+        let errors =
+            self.floors.reconcile(root, self.want, |path, v| std::fs::write(path, v.to_string()), &mut notices);
         if errors.is_empty() {
             self.applied = true;
             self.retry = None;
@@ -227,20 +255,21 @@ impl Controller {
                 return Vec::new();
             }
         }
-        errors
+        notices.extend(errors);
+        notices
     }
 }
 
 fn update(change: impl FnOnce(&mut Want)) {
     #[cfg(target_os = "linux")]
     if !cfg!(any(test, feature = "testkit")) {
-        let errors = STATE.lock().unwrap_or_else(|e| e.into_inner()).update(
+        let messages = STATE.lock().unwrap_or_else(|e| e.into_inner()).update(
             Path::new("/sys"),
             std::time::Instant::now(),
             change,
         );
-        if !errors.is_empty() {
-            eprintln!("oos-ui: clock floor: {}", errors.join(", "));
+        if !messages.is_empty() {
+            eprintln!("oos-ui: clock floor: {}", messages.join(", "));
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -352,6 +381,49 @@ mod tests {
         assert_eq!(mins(&root), (1800000, 800000000, 200000000));
         assert!(Floors::default().apply(&root, Want::default()).is_empty());
         assert_eq!(mins(&root), (816000, 200000000, 200000000));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_reports_higher_minima_with_their_original_receipt_values() {
+        let root = rk3399(816000, 200000000);
+        assert!(Floors::default().apply(&root, RUN).is_empty());
+        let file = receipt::path(&root);
+        let original = std::fs::read(&file).unwrap();
+        let cpu = root.join("devices/system/cpu/cpu4/cpufreq/scaling_min_freq");
+        let gpu = root.join("class/devfreq/ff9a0000.gpu/min_freq");
+        let now = std::time::Instant::now();
+        let mut restart = Controller { want: Want::default(), applied: false, retry: None, floors: Floors::default() };
+        assert!(restart.update(&root, now, |w| *w = RUN).is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(mins(&root), (1416000, 600000000, 200000000));
+
+        std::fs::write(&cpu, "1800000").unwrap();
+        std::fs::write(&gpu, "800000000").unwrap();
+
+        let mut controller =
+            Controller { want: Want::default(), applied: false, retry: None, floors: Floors::default() };
+        assert_eq!(
+            controller.update(&root, now, |w| *w = RUN),
+            [
+                format!("{}: keeping higher minimum 1800000, receipt restores 816000", cpu.display()),
+                format!("{}: keeping higher minimum 800000000, receipt restores 200000000", gpu.display()),
+            ]
+        );
+        assert!(controller.applied);
+        assert!(controller.retry.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(mins(&root), (1800000, 800000000, 200000000));
+        assert!(controller.update(&root, now, |_| {}).is_empty());
+        assert!(controller.update(&root, now, |w| *w = Want::default()).is_empty());
+        assert_eq!(mins(&root), (816000, 200000000, 200000000));
+        assert!(!file.exists());
+
+        std::fs::write(&cpu, "1800000").unwrap();
+        std::fs::write(&gpu, "800000000").unwrap();
+        assert!(controller.update(&root, now, |w| *w = RUN).is_empty());
+        assert_eq!(mins(&root), (1800000, 800000000, 200000000));
+        assert!(!file.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
