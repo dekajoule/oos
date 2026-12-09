@@ -260,7 +260,7 @@ fn the_pictures_on_time_have_sums_of_their_own() {
 fn a_picture_is_on_time_unless_its_merge_took_a_batch_meant_for_an_earlier_step() {
     use crate::pacing::{Snapshot, Steps};
     let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
-    own_clock(steps);
+    let _clock = own_clock(steps);
     steps.publish(Snapshot { step: 12, next_ns: 0, period_ns: 33_333_333 });
     assert!(on_time(None), "nothing merged with a target");
     assert!(on_time(Some(12)) && on_time(Some(13)), "merged in its step, or meant for a later one");
@@ -270,4 +270,36 @@ fn a_picture_is_on_time_unless_its_merge_took_a_batch_meant_for_an_earlier_step(
     assert!(on_time(Some(11)));
     steps.stall(false);
     assert!(!on_time(Some(11)));
+}
+
+// Break it catches (review of #1052): a test's step clock left on its thread after the test (the test harness may run
+// the next test on the same thread, whose `on_time` would then read it instead of the frame loop's clock), or the
+// clock before it not put back when a guard inside another ends, or not put back when the test panics.
+#[test]
+fn a_tests_own_clock_ends_with_its_guard() {
+    use crate::pacing::{Snapshot, Steps};
+    let clock = |n: u64| -> &'static Steps {
+        let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+        steps.publish(Snapshot { step: n, next_ns: 0, period_ns: 33_333_333 });
+        steps
+    };
+    let ours = |steps: &'static Steps| std::ptr::eq(super::clock(), steps);
+    let (outer, inner) = (clock(20), clock(30));
+    assert!(std::ptr::eq(super::clock(), crate::pacing::steps()), "the frame loop's clock without a guard");
+    {
+        let _outer = own_clock(outer);
+        assert!(ours(outer) && !on_time(Some(19)));
+        {
+            let _inner = own_clock(inner);
+            assert!(ours(inner) && !on_time(Some(29)));
+        }
+        assert!(ours(outer) && on_time(Some(20)), "the clock before the inner guard is back");
+    }
+    assert!(std::ptr::eq(super::clock(), crate::pacing::steps()), "the guard dropped: the frame loop's clock");
+    // a panic while the guard lives: the clock is put back as the guard unwinds
+    let caught = std::panic::catch_unwind(|| {
+        let _g = own_clock(clock(40));
+        panic!("a failing test");
+    });
+    assert!(caught.is_err() && std::ptr::eq(super::clock(), crate::pacing::steps()), "put back after a panic");
 }

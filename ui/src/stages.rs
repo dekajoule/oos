@@ -430,10 +430,23 @@ fn clock() -> &'static crate::pacing::Steps {
     crate::pacing::steps()
 }
 
-/// Tests: `on_time` reads `steps` on the calling thread from now on, the step clock of the pipe it owns.
+/// Tests: `on_time` reads `steps` on the calling thread, the step clock of the pipe it owns, while the guard lives; the
+/// guard puts back the clock before it when it is dropped, a panic included.
 #[cfg(test)]
-pub fn own_clock(steps: &'static crate::pacing::Steps) {
-    CLOCK.with(|c| c.set(Some(steps)));
+pub fn own_clock(steps: &'static crate::pacing::Steps) -> OwnClock {
+    OwnClock(CLOCK.with(|c| c.replace(Some(steps))))
+}
+
+/// The guard of `own_clock`: the thread's clock before it.
+#[cfg(test)]
+#[must_use = "the clock is the thread's only while the guard lives"]
+pub struct OwnClock(Option<&'static crate::pacing::Steps>);
+
+#[cfg(test)]
+impl Drop for OwnClock {
+    fn drop(&mut self) {
+        CLOCK.with(|c| c.set(self.0));
+    }
 }
 
 #[cfg(test)]

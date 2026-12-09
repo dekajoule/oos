@@ -192,7 +192,7 @@ fn a_picture_merged_after_its_batch_step_counts_its_records_but_not_on_time() {
     // the step clock of the pipe and of `stages::on_time` on this thread: step 11
     let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
     steps.publish(Snapshot { step: 11, next_ns: 0, period_ns: 33_333_333 });
-    crate::stages::own_clock(steps);
+    let _clock = crate::stages::own_clock(steps);
     let mut pipe = Pipe::start(0, false, c);
     pipe.steps = steps;
     let pipe: &'static Pipe = Box::leak(Box::new(pipe));
