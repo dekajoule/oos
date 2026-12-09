@@ -998,36 +998,43 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   (`the locked cadence is off for these settings`). In the model the views it leaves unlocked read as main within 3 %.
   The 5 ns/div criterion is empirical: the model does not show that view's loss. A separate commit, which the owner can
   drop.
-- **The lock off where it costs more than the owner's rule** (`ReadCost::costly`, `KEPT_100`, `DENSE`). The owner's
-  rule (2026-12-09): even pictures are worth up to some 7 % fewer records a second than main, not more. A cut of 64
-  records a step or more (a dense picture: the bench's rate views, 1 ch and 4 ch at 1 us/div, 1 ch 5 ns/div) that
-  reads less than 93 % of an unlocked cadence's records a step leaves the lock off for its settings, when cut or when
-  lowered after (once; no held read measures them again, so it does not flap). The unlocked cadence is estimated from
-  the same measures (`ReadCost::unlocked`): batches of the 4 MB plan (`plan::one_read`) one after the other, each the
-  way from the read before to the ring's start, the ring's fill and the read, at most what the workers were measured to
-  grant a step. The cut's least fill, spare and slot are the lock's and not in it; where the workers bound the
-  unlocked cadence and no grant measured them, the estimate is high and the view is left off, running as main. With
-  the cadence model's 1 ch 1 us/div Auto (the way 1.1 ms, the ring 20 and the read 118 us a record) it is 208 a step,
-  main's 6,763 a second. A cut of fewer records (the reference view: 30 and 47 a step on the DHO924S, -20 % against
-  main) keeps the lock whatever it costs: one record more or less shows in such a picture, and its gate is evenness
-  (SD at most 1 % or half a record, the least picture 0.9 of the median, late below 1 %).
+- **The fill's time sets the records, one batch a step** (the fork's time-bounded fill, v0.2.2 `pacing/fill.rs`,
+  `read_plan.rs`; the owner's choice of 2026-12-09: parity of rates with the fork and main first). This replaces the
+  count fixed for the settings (K batches of R records, cut once after `SETTLE` reads and only lowered, with the
+  economic fallback `KEPT_100`/`DENSE` on top) of `6071f7813` to `2cd768705`. That cut kept every picture of the
+  reference view the same (SD 0 on the DHO924S) but read 1 ch 1 us/div Dots at 4,833 records a second against main's
+  5,923 (-18.4 %), Auto 5,173 against 6,763 (-23.5 %), 4 ch 1 us/div -4.6 and -7.5 %: the cut was 149 and 159 records a
+  step where main reads 182 and 208, and the fallback, weighing it against the workers' grant measured under the lock,
+  never turned it off. Now (`ReadCost::split`, `ReadCost::frames`, `plan::lifted`): one batch a step (K 1; the
+  drawing side's K-join stays, inert); its fill ends at its slot (`planned_fill`, `seq::Fill::end_us`, the read of
+  the records in the ring taken off as they come), whatever the ring holds then, so the records follow the trigger
+  rate; an aimed batch arms up to the frame ring, 1000 per ratio and `LOCKED_BYTES` (three reads of `bus::MAX_READ`),
+  not the 4 MB of one read, within a ceiling of what the step fits after the way to the ring (the ring's fill and the
+  read at their means a record, less the last read's lateness) and within the workers' grant (`LOCKED_SHARE` kept at
+  the whole step: the fork's 36 %, or three quarters, with our measured costs cut 1 ch 1 us/div below main in the
+  cadence model). A short batch (deep records, at most four a read) keeps its plan. The lock-off rule for few records
+  a batch and for a short read the workers bound (1 ch 5 ns/div, 1 ch 1 ms/div, the gate view) stays, per settings.
+  In the cadence model (`cadence_tests.rs`, `the_time_bounded_fill_reads_main_s_records_a_second`): 1 ch 1 us/div
+  Auto some 212 a step (+2 % against main's model), Dots 182 (the workers'), 4 ch 1 us/div 145 (+7 %), the reference
+  view 37 (+1 %), one read a step, none late or kept; pictures within 1 % (SD) at 1 us/div, at the reference view
+  within some 3 % (one record of 37), so its counter gate (SD < 1 %) may fail there, which the owner no longer requires.
 
-  Expected per view (assumed from the unit's measures of `4871476fb` and `6071f7813`, not yet measured with this rule):
+  Expected per view (the model, not yet measured on the unit with this change):
 
   | View | Records a step | Lock | Why |
   |---|---|---|---|
-  | reference view, 5 us/div 70 k, Dots On and Auto | 30, 47 | on | fewer than 64: evenness |
-  | 1 ch 5 ns/div | some 450 | off | the workers bound it, its read short (or the rule) |
-  | 1 ch 1 us/div Auto | 177 locked, some 208 unlocked | off | the rule: 177 on the unit (-16 %) |
-  | 1 ch 1 us/div Dots | the workers' grant | on at 93 % of it, else off | the rule |
-  | 4 ch 1 us/div Dots and Auto | some 110 to 125 | as the rule finds | the rule |
+  | reference view, 5 us/div 70 k, Dots On and Auto | some 37 and 50, following the trigger | on | the fill's time |
+  | 1 ch 5 ns/div | some 450 | off | the workers bound it, its read short |
+  | 1 ch 1 us/div Auto | some 210 (main 208) | on | the fill's time, the lift past 4 MB |
+  | 1 ch 1 us/div Dots | the workers' grant, some 180 (main 182) | on | the grant |
+  | 4 ch 1 us/div Dots and Auto | the workers' grant (main 124 and 112) | on | the grant |
   | 1 ch 1 ms/div 100 k, the gate view | 1 to 3 | off | under four records a batch |
 
-  Off, a view runs as main (`e90140c37` to `4871476fb`, lock off: 1 ch 1 us/div +2 % and more against main). Host
-  tests: `ui/src/board/dho/hw/grant_tests.rs`
-  (`the_cut_is_bound_by_the_workers_measured_not_by_the_batches_asked_before_it`,
-  `only_an_aimed_grant_armed_ahead_or_in_place_bounds_the_cut`,
-  `a_dense_cut_that_costs_more_than_the_rule_leaves_the_lock_off_for_its_settings`).
+  Host tests: `ui/src/board/dho/hw/grant_tests.rs` (`a_locked_batch_reads_at_its_slot_what_the_ring_holds`,
+  `a_batch_arms_no_more_records_than_its_way_ring_and_read_fit_in_the_step`,
+  `one_batch_a_step_whose_ceiling_follows_the_measures`, `an_aimed_batch_arms_past_the_4_mb_plan`,
+  `a_locked_batch_is_bound_by_the_frame_ring_not_by_one_read`), `cadence_tests.rs`
+  (`the_time_bounded_fill_reads_main_s_records_a_second`).
 - **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL
   telling the time left at each look at the ring), and hands that on as soon as none fits, so its read keeps its slot
   and the batch before is published without waiting for the next read (the reference's thread never draws). A locked

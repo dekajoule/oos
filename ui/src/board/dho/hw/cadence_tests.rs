@@ -26,9 +26,9 @@ use crate::pacing::Snapshot;
 
 const PERIOD_US: u64 = 30_770;
 const WORKERS: u64 = 3;
-/// Steps of a run, and those before its pictures count: past the cut (`plan::SETTLE` reads) and the reads in which it
-/// may still move down (`plan::CUT_WINDOW`), as the unit's measurements start seconds after the settings.
-const WARM: u64 = (plan::SETTLE + plan::CUT_WINDOW) as u64 + 8;
+/// Steps of a run, and those before its pictures count: past the board's choice (`plan::SETTLE` reads) and a second
+/// more for the smoothed measures, as the unit's measurements start seconds after the settings.
+const WARM: u64 = plan::SETTLE as u64 + 40;
 const STEPS: u64 = WARM + 320;
 
 /// A view of the model: a record in the ring every `trigger_us` from the arm on, at most `grant` records (the board's
@@ -226,8 +226,9 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         // the lock kept on unless the board's choice is modelled (new settings measured anew reset it)
         read_cost.off = if choose { read_cost.off } else { Some(false) };
         let lifted = if v.lifted > 0 { v.lifted as u32 } else { cap };
-        let (_, help_us, most, k) = read_cost.ask(1, PERIOD_US, (lifted, cap));
-        let cut = read_cost.cut_of(1).is_some() && locked && k > 0 && split;
+        let (_, help_us, most, k) = read_cost.ask(1, PERIOD_US);
+        // an aimed batch asks for what a locked batch may arm (`plan::lift`), its fill's time setting its records
+        let lift = locked && k > 0 && split;
         // K 0: the board left the lock off, this batch as main's
         let locked = locked && k > 0;
         most_k = most_k.max(k);
@@ -240,10 +241,10 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         };
         let read_ns = read_cost.planned_us(1, 1) * 1000;
         let at = ((share.0, share.1 * k as u64), help_us * 1000, read_ns);
-        let asked = if cut { lifted } else { cap }.min(most.max(5));
+        let asked = if lift { lifted } else { cap }.min(most.max(5));
         let grant = ledger::ceiling(at, asked, 5, WORKERS as usize, PERIOD_US * 1000, cost(v), 0);
         let grant = grant.expect("a grant");
-        read_cost.granted(grant, (asked, k));
+        read_cost.grant(grant, (asked, k));
         let grant = grant as u64;
         let lead_us = (grant + s.us(5, 4)) * v.cost_us / WORKERS;
         let (target, lead_us) = if locked {
@@ -263,10 +264,7 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         // the first record after the arm
         let first = (call.saturating_sub(phase_us)).div_ceil(v.trigger_us) * v.trigger_us + phase_us + record_us;
         let fill = if locked {
-            let mut f = plan::planned_fill(&p, Some(due), first, read_cost.plan(1), (PERIOD_US, k));
-            // a batch of the cut keeps its count (`Slot::fill`)
-            f.full_us = if cut { plan::SLOT_MAX_US.max(PERIOD_US) } else { 0 };
-            f
+            plan::planned_fill(&p, Some(due), first, read_cost.plan(1), (PERIOD_US, k))
         } else {
             let wait = (25_000u64).min(due.saturating_sub(call).saturating_sub(record_us));
             oos_hal::dho::seq::Fill { wait_us: wait, hold: false, frame_ns: 0, least_us: 0, full_us: 0 }
@@ -285,9 +283,6 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
             // the ring from the call: full with its grant, or to the fill's end
             let full = if records == grant { (first + (grant - 1) * v.trigger_us).min(end) } else { end };
             read_cost.ring(read_end.map(|e: u64| call.saturating_sub(e)), (full - call) * 1000 / records.max(1));
-        }
-        if locked {
-            read_cost.kept_slot(1, ((end + read).saturating_sub(due), records as u32), PERIOD_US);
         }
         read_end = Some(end + read);
         let intake = s.us(v.intake_us, 200);
@@ -385,7 +380,7 @@ fn a_read_longer_than_a_step_keeps_one_batch_a_step() {
 // workers bound were late, the intake left out of the lead).
 #[test]
 fn a_locked_batch_carries_a_whole_step_of_the_workers_drawing() {
-    for (v, at_7_8, whole) in [(&ON, 26.0, 27.0), (&DRAWN, 139.0, 159.0)] {
+    for (v, at_7_8, whole) in [(&ON, 26.0, 28.0), (&DRAWN, 139.0, 159.0)] {
         for phase_us in (0..v.trigger_us).step_by(10) {
             let m = run(v, phase_us, true);
             let what = format!("phase {} us: {:?}", phase_us, (m.mean(), m.spread(), m.reads, m.late, m.kept));
@@ -425,7 +420,7 @@ const SHORT: View = View {
 // fewer (their reads bound them, cut with a thirty-second to spare); none late.
 #[test]
 fn the_thread_s_drawing_in_its_fills_counts_in_a_locked_grant() {
-    for (v, without, with) in [(&SHORT, 403.0, 487.0), (&DRAWN, 159.0, 159.0), (&ON, 28.0, 27.0), (&AUTO, 54.0, 52.0)] {
+    for (v, without, with) in [(&SHORT, 403.0, 490.0), (&DRAWN, 159.0, 159.0), (&ON, 28.0, 27.0), (&AUTO, 54.0, 54.0)] {
         for phase_us in (0..v.trigger_us).step_by((v.trigger_us as usize / 5).max(1)) {
             let m = run(v, phase_us, true);
             let what = format!("phase {} us: {:?}", phase_us, (m.mean(), m.spread(), m.reads, m.late, m.kept));
@@ -551,34 +546,36 @@ const MS1: View = View {
     jitter_us: 100,
 };
 
-// Break it catches (#998, the DHO924S on `f6d54bbd3`: pictures of 17 to 53 records at the reference view, SD 8.2 % on
-// time; 1 ch 1 us/div 4,541 records a second against main's 5,923 to 6,763): a count chosen anew for every batch (K
-// flipping on a near tie, R following each read), a fill that reads short of its count at the slot, or a locked batch
-// bound by the 4 MB of one read where the step fits more. In the model, at every phase of the trigger and with the read
-// scattered by 0.1 or 2 ms: one batch a step, every picture the same records (the reference view some 34 to 37, 1 ch
-// 1 us/div Auto some 200, Dots the workers' grant less a sixteenth, some 171), none late or kept, within 7 % of main's
-// records a second, and a fifth more than one batch of the 4 MB plan a step.
+// Break it catches (#998, the fork's time-bounded fill; the DHO924S on `2cd768705`: 1 ch 1 us/div Dots 4,833 records
+// a second against main's 5,923, Auto 5,173 against 6,763, with a count fixed for the settings; on `f6d54bbd3` 4,541
+// with one batch of the 4 MB plan a step): a locked batch bounded by the 4 MB of one read where the step fits more, a
+// fill that waits past its slot for a count, or a ceiling below what the step's way, ring and read fit. In the model,
+// at every phase of the trigger and with the read scattered by 0.1 or 2 ms: one batch a step, none late or kept, the
+// records of a picture within 1 % of each other (SD), at least main's records a second less 3 % (1 ch 1 us/div Auto
+// some 212 a step, Dots the workers' 182, 4 ch 1 us/div 145, the reference view 37), and a fifth more than one batch of
+// the 4 MB plan a step where that plan bounds it.
 #[test]
-fn a_cut_gives_every_picture_the_same_records_near_main_s_rate() {
+fn the_time_bounded_fill_reads_main_s_records_a_second() {
     let steps = STEPS - WARM;
-    for v in [&REF_ON, &US1_AUTO, &US1_DOTS] {
+    for (v, plan_bound) in [(&REF_ON, true), (&US1_AUTO, true), (&US1_DOTS, true), (&CH4_US1, false)] {
         for jitter_us in [100, 2_000] {
             let v = View { jitter_us, ..*v };
             for phase_us in (0..v.trigger_us).step_by((v.trigger_us as usize / 8).max(1)) {
                 let m = run(&v, phase_us, true);
                 let what = format!("phase {} us: {:?}", phase_us, (m.mean(), m.spread(), m.reads, m.late, m.kept));
                 assert!(m.reads == steps && m.pictures.len() as u64 == steps, "one batch a step, {}", what);
-                assert!(m.spread() == 0.0 && m.least() == 1.0, "the same records each picture, {}", what);
+                // the records follow the trigger and the read's scatter: within 1 % (SD) at 1 us/div, the least 0.9 of
+                // the median; 4 % and 0.8 at the reference view (some 37 a picture: one record is 2.7 %) or where the
+                // read scatters by 2 ms
+                let (even, least) = if jitter_us > 100 || v.trigger_us >= 100 { (0.04, 0.8) } else { (0.01, 0.9) };
+                let what = format!("{} least {}", what, m.least());
+                assert!(m.spread() <= even && m.least() >= least, "even records each picture, {}", what);
                 assert!(m.late == 0 && m.kept == 0 && m.doubled == 0, "late, kept or mixed, {}", what);
                 let (main, one) =
                     (run(&v, phase_us, false), run_with(&v, phase_us, true, ledger::LOCKED_SHARE, (true, true, false)));
-                assert!(records_s(&m) >= 0.93 * records_s(&main), "0.93 of main's {}, {}", records_s(&main), what);
-                assert!(
-                    records_s(&m) >= 1.2 * records_s(&one),
-                    "one of the plan a step: {}, {}",
-                    records_s(&one),
-                    what
-                );
+                assert!(records_s(&m) >= 0.97 * records_s(&main), "0.97 of main's {}, {}", records_s(&main), what);
+                let more = records_s(&m) >= 1.2 * records_s(&one);
+                assert!(more || !plan_bound, "one of the plan a step: {}, {}", records_s(&one), what);
             }
         }
     }

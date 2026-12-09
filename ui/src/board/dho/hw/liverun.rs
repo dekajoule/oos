@@ -446,9 +446,9 @@ const CASES: &[Case] = &[
         // the loop busy before the new settings and the STOP, so the batch armed ahead is complete when the disarm
         // polls: its poll waits on the wall clock (`seq::disarm`), and then its count of reads depends on the machine
         script: &[
-            (8, Act::Busy(10_000)),
+            (8, Act::Busy(40_000)),
             (8, Act::SetView(|m| tdiv(m, 2e-6))),
-            (16, Act::Busy(10_000)),
+            (16, Act::Busy(40_000)),
             (16, Act::Hold),
             (18, Act::StopView(1e-6, 0.0)),
         ],
