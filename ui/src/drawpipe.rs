@@ -1054,7 +1054,7 @@ impl Pipe {
             ledger.refuse(Owner::Contribution);
         }
         let share = match (at, ask.source, cost) {
-            (Some(_), Some(s), Some(_)) => (ledger::LOCKED_SHARE, ask.help_ns.min(period), s.read_ns),
+            (Some(_), Some(s), Some(_)) => (ledger::locked_share(ask.per_step), ask.help_ns.min(period), s.read_ns),
             _ => (ledger::STEP_SHARE, 0, 0),
         };
         let granted = ledger::ceiling(share, cap, ask.floor, workers, period, cost, backlog)
@@ -1069,7 +1069,7 @@ impl Pipe {
             let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
             let pre = draw.zip(ask.source).map(|(d, s)| s.ns().saturating_add(d));
             let aim = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre)).zip(draw);
-            let aim = aim.map(|(t, d)| ledger.step_for(t, d));
+            let aim = aim.map(|(t, d)| ledger.step_for(t, d, (ask.per_step as u64, period)));
             let deadline = at.zip(aim).map(|(at, (t, lead))| record::Record::deadlines(at, t, lead));
             let target = aim.map(|(t, _)| t);
             let id = (ledger.next_id(), at.map_or(0, |at| at.step), gen);

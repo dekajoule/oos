@@ -833,7 +833,7 @@ impl<P: port::Port> Loop<P> {
         }
         self.armed.track(b.clone(), stamp);
         // the fill against the batch's slot (#998), this thread drawing for the workers where a frame fits
-        let slot = plan::Slot::new(&self.armed, stamp, self.clock.now_us());
+        let slot = plan::Slot::new(&self.armed, stamp, self.clock.now_us(), self.state.armed_at_us.filter(|_| ahead));
         if self.dma.stall_due() {
             self.batch.dma.stall_next_read();
         }
@@ -852,7 +852,7 @@ impl<P: port::Port> Loop<P> {
             |now| slot.fill(p, now),
             |_| {},
             changed,
-            plan::help_in_fill(pipe, &mut self.batch.helper),
+            plan::help_in_fill(pipe, &mut self.batch.helper, (&slot, b.frames)),
         );
         if let Ok(count) = got {
             mark.lap_in(crate::stages::Stage::Read, self.batch.clocks);

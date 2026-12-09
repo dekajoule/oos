@@ -139,7 +139,7 @@ fn a_planned_fill_is_asked_at_the_first_record_and_a_held_one_reads_at_its_time(
         fill,
         |_| {},
         || false,
-        |_| false,
+        |_, _| false,
     );
     assert_eq!(r, Ok(3), "the ring's three frames");
     let (ready_us, readout_us) = ready_and_readout_us(&u.borrow().trace);
@@ -174,7 +174,7 @@ fn a_held_fill_ends_sooner_by_the_read_of_the_frames_in_the_ring() {
             fill,
             |_| {},
             || false,
-            |_| false,
+            |_, _| false,
         );
         let (ready_us, readout_us) = ready_and_readout_us(&u.borrow().trace);
         (r.expect("read"), readout_us - ready_us)
@@ -211,7 +211,7 @@ fn idle_work_that_fits_the_time_left_keeps_a_held_fill_at_its_slot() {
         fill,
         |_| {},
         || false,
-        |left| {
+        |left, _| {
             lefts.push(left);
             // a frame drawn takes 0.7 ms: drawn only while it fits
             let fits = left >= 700;

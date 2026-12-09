@@ -913,6 +913,9 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   (`ledger::LOCKED_SHARE`, against `STEP_SHARE`'s seven eighths for a batch not aimed): its fill and read run while
   the one before is drawn. The eighth moves to the board's slot, which ends the read that much before the workers'
   deadline (`ledger::way_ns`: the intake and the drawing's scatter).
+- **Two equal batches a step where the read bounds one** (`ReadCost::split`, `Ask::per_step`): both aimed at the
+  step, the first half a step earlier (`Ledger::step_for`), each of the records whose measured way fits half the step;
+  Dots On at the reference view 2 x 17 in the model, 1,105 records a second against 845 with one.
 - **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL
   telling the time left at each look at the ring), and hands that on as soon as none fits, so its read keeps its slot
   and the batch before is published without waiting for the next read (the reference's thread never draws). A locked

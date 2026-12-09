@@ -822,15 +822,47 @@ fn the_read_cost_follows_the_reads_of_its_settings() {
 #[test]
 fn the_thread_draws_in_its_fill_where_a_frame_fits_and_tells_its_time() {
     let mut c = plan::ReadCost::default();
-    assert_eq!(c.ask(1, 30_000), (plan::ReadCost::COLD_US, 0), "cold");
+    assert_eq!(c.ask(1, 30_000, 99), (plan::ReadCost::COLD_US, 0, 1, 99), "cold");
     // a fill of 10 ms and a read of 15 ms: 25 ms, less twice the least fill
     c.took(1, 15_000, 30, 10_000);
-    assert_eq!(c.ask(1, 30_000), (500, 25_000 - 2 * plan::FILL_MIN_US));
-    assert_eq!(c.ask(2, 30_000).1, 0, "other settings");
+    assert_eq!(c.ask(1, 30_000, 99), (500, 25_000 - 2 * plan::FILL_MIN_US, 1, 99));
+    assert_eq!(c.ask(2, 30_000, 99).1, 0, "other settings");
     let mut long = plan::ReadCost::default();
     long.took(1, 15_000, 30, 40_000);
-    assert_eq!(long.ask(1, 30_000).1, 30_000 - 2 * plan::FILL_MIN_US, "at most the step");
+    assert_eq!(long.ask(1, 30_000, 99).1, 30_000 - 2 * plan::FILL_MIN_US, "at most the step");
     // a frame of 0.7 ms: drawn with 0.9 ms left, not with less
     assert!(plan::helps(900, Some(700_000)) && !plan::helps(899, Some(700_000)));
     assert!(!plan::helps(1_000_000, None), "no cost measured: no drawing");
+}
+
+// Break it catches (#998, batches a step): one batch a step where its records are bound by `cap` and two half a step
+// apart carry more (Dots On at the reference view: 26 a batch, 845 a second against some 1,200 unlocked), two where
+// one carries as many, records beyond what fits the share of the step, a flip back and forth on a near tie, or a
+// split guessed before the way is measured.
+#[test]
+fn a_step_takes_two_batches_where_they_carry_more_records() {
+    let mut c = plan::ReadCost::default();
+    assert_eq!(c.split(1, 30_800, 26), (1, 26), "nothing measured: one batch of the plan");
+    // a read of 0.6 ms a record, a ring of 0.2 ms a record, 0.6 ms from the read before to the ring's start
+    c.took(1, 15_600, 26, 5_000);
+    c.paced(1, 600, 200_000);
+    assert_eq!(c.split(1, 30_800, 26), (1, 26), "nothing granted yet: one batch of the plan");
+    c.granted(26, (26, 1));
+    // one: (29.84 - 0.6) / 0.8 = 36, capped at 26; two: (14.92 - 0.6) / 0.8 = 17, 34 a step
+    assert_eq!(c.split(1, 30_800, 26), (2, 17), "two of 17 against one of 26");
+    // a near tie (one of 33 against two of 17) keeps two once two
+    assert_eq!(c.split(1, 30_800, 33), (2, 17), "two kept while they carry more");
+    assert_eq!(c.split(1, 30_800, 26), (2, 17));
+    assert_eq!(c.split(2, 30_800, 26), (1, 26), "other settings: cold");
+    // the workers grant 30 of 40 a step: two of at most 15
+    c.granted(30, (40, 1));
+    assert_eq!(c.split(1, 30_800, 26), (2, 15), "half the workers' grant a batch");
+    c.granted(26, (40, 1));
+    assert_eq!(c.split(1, 30_800, 26), (1, 26), "two of 13 carry no more than one of 26");
+    // not bound by the plan: one of 36 against two of 17 is no gain by a sixteenth: one, of the plan, to its slot
+    let mut free = plan::ReadCost::default();
+    free.took(1, 15_600, 26, 5_000);
+    free.paced(1, 600, 200_000);
+    free.granted(40, (40, 1));
+    assert_eq!(free.split(1, 30_800, 40), (1, 40));
 }

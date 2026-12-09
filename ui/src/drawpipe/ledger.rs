@@ -86,6 +86,8 @@ pub struct Ledger {
     showing: Mutex<Vec<Arc<Record>>>,
     /// the last target step aimed at, and the lead of the source before a target's start, smoothed (`step_for`)
     aimed: AtomicU64,
+    in_aimed: AtomicU64,
+    per_step: AtomicU64,
     lead: AtomicU64,
 }
 
@@ -183,21 +185,26 @@ impl Ledger {
 
     /// The screen step a batch admitted now is meant for, and how long before that step's start its source is due
     /// (#998, the locked cadence): its own `target` (`ledger::target`), but at least the step after the last one aimed
-    /// at, so that each step is meant for one batch and the board's fill (planned to end at the source's deadline)
-    /// reads once a step, at the same place in it; and the lead of the drawing before the step, `draw_ns`, smoothed by
-    /// an eighth a batch, so that the place of the read in its step, and with it the records the ring holds by then,
-    /// does not follow the scatter of the backlog. The first aim takes `draw_ns` as it is. A batch cancelled after its
-    /// aim keeps its step: the next one is meant for the step after it. One caller: the admission, on the acquisition
-    /// thread.
-    pub fn step_for(&self, target: u64, draw_ns: u64) -> (u64, u64) {
-        let step = target.max(self.aimed.load(Ordering::Relaxed) + 1);
+    /// at once that has the board's `per_step` batches (1 or 2), so that each step is meant for as many and the board's
+    /// fill (planned to end at the source's deadline) reads them at the same places in it; and the lead of the drawing
+    /// before the step, `draw_ns`, smoothed by an eighth a batch, so that the place of the read in its step, and with
+    /// it the records the ring holds by then, does not follow the scatter of the backlog, for the first of two a step
+    /// half the step of `period_ns` more. The first aim takes `draw_ns` as it is; the first after a change of
+    /// `per_step` starts a step. A batch cancelled after its aim keeps its step: the next one is meant for the step
+    /// after it once the step has its batches. One caller: the admission, on the acquisition thread.
+    pub fn step_for(&self, target: u64, draw_ns: u64, (per_step, period_ns): (u64, u64)) -> (u64, u64) {
+        let per_step = per_step.clamp(1, 2);
+        let (aimed, n) = (self.aimed.load(Ordering::Relaxed), self.in_aimed.load(Ordering::Relaxed));
+        let same = self.per_step.swap(per_step, Ordering::Relaxed) == per_step;
+        let (step, i) = if same && target <= aimed && n < per_step { (aimed, n) } else { (target.max(aimed + 1), 0) };
         self.aimed.store(step, Ordering::Relaxed);
+        self.in_aimed.store(i + 1, Ordering::Relaxed);
         let lead = match self.lead.load(Ordering::Relaxed) {
             0 => draw_ns,
             l => l - l / 8 + draw_ns / 8,
         };
         self.lead.store(lead.max(1), Ordering::Relaxed);
-        (step, lead)
+        (step, lead + (per_step - 1 - i.min(per_step - 1)) * period_ns / per_step)
     }
 
     /// The number of the next batch's record (from 1).
@@ -376,6 +383,11 @@ pub const STEP_SHARE: (u64, u64) = (7, 8);
 /// second on the DHO924S, 2026-12-08), where the read allows 28.
 pub const LOCKED_SHARE: (u64, u64) = (1, 1);
 
+/// The share of a step for each of a locked step's `per_step` batches (1 or 2; `Ask::per_step`): `LOCKED_SHARE` split.
+pub fn locked_share(per_step: u32) -> (u64, u64) {
+    (LOCKED_SHARE.0, LOCKED_SHARE.1 * per_step.clamp(1, 2) as u64)
+}
+
 /// The way besides the drawing in a step of `period_ns` (ns): what `STEP_SHARE` leaves of it, which a locked batch's
 /// grant no longer holds (`LOCKED_SHARE`). The board's read of a batch is due that much before its source's deadline
 /// (`Reserved::source_left_ns`): the deadline is the step's start less the drawing (`Record::deadlines`), and the
@@ -386,16 +398,15 @@ pub fn way_ns(period_ns: u64) -> u64 {
 }
 
 /// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in the share `step_share` of a
-/// screen step (`STEP_SHARE`, seven eighths; `LOCKED_SHARE` for a batch aimed at a step of its own) of `period_ns`,
-/// and the acquisition thread in what of its `help_ns` in the step the read of the records granted leaves, at
-/// `read_ns` a record (a locked batch's: `Ask::help_ns`, the board's read of one record), at `cost_ns` a record, less the `unclaimed` records already fed to them, within the
-/// board's `cap`. None,
-/// the worker route declined, when `cap` is zero or the ceiling is below the board's legal minimum `floor` (at most
-/// `cap`). An idle pipe (nothing unclaimed) admits that minimum even when one step's capacity is less: indivisible work
-/// that finishes in a later step (ADR 0088 decision 3), else a view whose cost is above it would never be armed and
-/// never measured again. Without a cost (no comparable sample: a new view of another kind, nothing measured yet) the
-/// legal minimum, whatever the backlog: the first grant of a view is conservative (ADR 0088 decision 4), and its
-/// drawing measures the view.
+/// screen step (`STEP_SHARE`, seven eighths; `LOCKED_SHARE` for a batch aimed at a step of its own) of `period_ns`, and
+/// the acquisition thread in what of its `help_ns` in the step the read of the records granted leaves, at `read_ns` a
+/// record (a locked batch's: `Ask::help_ns`, the board's read of one record), at `cost_ns` a record, less the
+/// `unclaimed` records already fed to them, within the board's `cap`. None, the worker route declined, when `cap` is
+/// zero or the ceiling is below the board's legal minimum `floor` (at most `cap`). An idle pipe (nothing unclaimed)
+/// admits that minimum even when one step's capacity is less: indivisible work that finishes in a later step (ADR 0088
+/// decision 3), else a view whose cost is above it would never be armed and never measured again. Without a cost (no
+/// comparable sample: a new view of another kind, nothing measured yet) the legal minimum, whatever the backlog: the
+/// first grant of a view is conservative (ADR 0088 decision 4), and its drawing measures the view.
 pub fn ceiling(
     (step_share, help_ns, read_ns): ((u64, u64), u64, u64),
     cap: u32,
