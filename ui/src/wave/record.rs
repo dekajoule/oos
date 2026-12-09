@@ -5,7 +5,7 @@
 //! screen window. Board-neutral: it works on frames in volts.
 
 use super::samples::Samples;
-use crate::board::Frame;
+use crate::board::{Board, Frame};
 use crate::model::*;
 use crate::platform::Platform;
 use oos_dsp::edges::near::EdgeSeek;
@@ -452,7 +452,8 @@ pub fn resample(
         // "Auto" interpolation; otherwise linear
         if sparse {
             let mut out = Vec::with_capacity(n);
-            oos_dsp::interp::lanczos8_fixed(v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
+            let kernels = crate::board::board().kernels();
+            oos_dsp::interp::lanczos8_fixed_with(kernels, v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
             ch[c] = out;
             continue;
         }
