@@ -67,19 +67,20 @@ A record adds two difference entries per nonempty column (`add_spans_t`, `diff_s
 | Difference plane cleared (written) | 871,060 B |
 | Map read and written, `w * h * 2` each | 869,120 B each |
 | Transfers beyond L1, total | 3,480,360 B (3.3 MiB) |
-| Logical accesses of the running row (L1 hits) | |
-| Nonzero scan, 1 read of `w * 2` per row, 448 rows | 869,120 B |
+| Logical accesses of the running row (L1 hits), upper bound | |
+| Nonzero scan, at most 1 read of `w * 2` per row, 448 rows | 869,120 B |
 | Map add, reads the running row, 448 rows | 869,120 B |
 | Running update, reads and writes the running row, 448 rows | 1,738,240 B |
-| Logical accesses of the running row, total | 3,476,480 B |
-| Vector steps, 8 pixels each: scan, map add, running update | about 54,000 each |
+| Logical accesses of the running row, at most | 3,476,480 B |
+| Model, not an instruction count: 8-pixel steps over the screen for each of scan, map add, running update | about 54,000 |
 
 The first group counts bytes that cross the L1 boundary and holds only if the running row of a band (`2 * 243 = 486 B`)
 stays resident, which is **assumed**, not measured. The second group counts logical loads and stores of that row, which
-hit L1. All logical accesses, plane and map included, come to 6,954,900 B: 8 accesses of `w * 2` per row over 448 rows
-(6,952,960 B) and the write that clears the running rows at the end (1,940 B). The running row is the plane's first
-dirty row (`fold_packed_bands`). The work is three vector sweeps over the screen. A step that fills the screen
-therefore costs about 2 times the transfer figure in load and store instructions.
+hit L1. The scan (`any` in `fold_packed_bands`) stops at the first nonzero entry, and a row without one skips the map.
+The logical byte counts are therefore upper bounds, not a fixed cost of a full screen. With plane and map included
+they are at most 6,952,960 B for 8 accesses of `w * 2` per row over 448 rows with a full scan, and at most 6,954,900 B
+with the write that clears the running rows at the end (1,940 B). The latter is about 2 times the transfer figure, in
+bytes. The running row is the plane's first dirty row.
 
 The fold is independent of N. Its share of a record is the step total divided by c, the records of the step. Rows with
 nothing running pass the map by, so a sparse picture costs less. The cost of the replaced interim accumulator is not
@@ -93,8 +94,19 @@ does not cover weight 24.
 
 ## Step 6: bands
 
-Each worker owns 243 columns of one picture and draws those columns of every refined record. The codes of a record
-are split at band edges, so the total read stays 2 N and each worker reads about N / 4 codes.
+The tree has two banded paths. Neither is the model that the table below counts.
+
+- The codes route (`ui/src/drawpipe/bands.rs`) draws a batch into one picture of maps in bands of 243 columns, `h` rows
+  each, with no difference plane. Any drawer draws a frame into every band, each under its lock. Its walk
+  (`deposit_lanes_band`) loads the join again in every nonempty column with `a > 0`: at most 1,940 B per record and
+  channel (step 4).
+- The packed fold (`ui/src/ui/acquire.rs`) keeps a difference plane of `w * (h + 1)` entries per active channel,
+  871,060 B, and splits it into jobs whose width depends on the helpers and the channels on.
+
+The table and the next paragraph count the portable span model of the plan, which is not what either path does: each
+worker owns 243 columns of one picture of differences and draws those columns of every refined record from
+`band_spans`. The codes of a record are split at band edges, so the total read stays 2 N and each worker reads
+about N / 4 codes.
 
 | Per record and worker | 1 Mpt | 10 Mpt |
 |---|---:|---:|
@@ -110,11 +122,14 @@ streaming through L1, the spans and edges (2,924 B) and the stack and other stat
 not fit and no whole-pass L1 residence is claimed. Whether the entry lines survive the code stream is not verified and
 needs a measurement on a unit (cache-miss counters). A second channel in the same band doubles the entry lines.
 
-The 970 columns make bands of 243, 243, 243 and 241 columns. Per channel their planes are one picture,
-`970 * 449 * 2 = 871,060 B`, so the memory does not grow with the workers. Four buffers of the largest band would hold
-`4 * 218,214 = 872,856 B`, 1,796 B of it padding. Today's full picture per worker is 3.3 MiB for four channels, four
-copies. Bands move no more codes than step 4, apart from a join load at a band's start, and add one hand-over of spans
-and edges per record (11,672 B in all bands), which is 0.6 % of the codes at 1 Mpt.
+The 970 columns make bands of 243, 243, 243 and 241 columns. In the model their difference planes are, per channel,
+one picture, `970 * 449 * 2 = 871,060 B`, so the memory does not grow with the workers. Four buffers of the largest
+band would hold `4 * 218,214 = 872,856 B`, 1,796 B of it padding. The model's bands move no more codes than the
+portable pass of step 4, apart from one join load at a band's start, and add one hand-over of spans and edges per
+record (11,672 B in all bands), which is 0.6 % of the codes at 1 Mpt.
+
+Before step 6 each drawer on the codes route had a full picture of its own. The plan counts 3.3 MiB for four channels
+per worker, four copies. That is the replaced baseline, not the current code.
 
 How a record covering only part of the screen balances across bands is open in the plan.
 
