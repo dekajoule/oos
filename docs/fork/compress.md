@@ -89,8 +89,9 @@ compression on against `acq.compress = off`) k 3 lost 20 % (1 ch, 1 us/div, 14 k
 k 15 gained 56 % (2 ch, 10 us/div, 70 k points: 760 against 486); hence the floor of 12, which read the short records
 of k 3 to 11 raw. On 2026-12-09 the DHO924S ran main with #1022 (the locked cadence, merged since) and the floor
 key, with `acq.play_window = on` (the default since, ADR 0113), Display Auto, 1 ch 1 us/div: with
-`acq.compress.k_min = 3` it used 7,957 records/s at k 3, without the key (floor 12, k 1) 5,739, main 5,923; the
-fork's floor of 2 used 8,503 there. 1 ch 100 us/div was unchanged at k 1 (322 records/s, not `gains`). Dots On stays
+`acq.compress.k_min = 3` it used 7,957 records/s at k 3, without the key (floor 12, k 1) 6,706 (+19 %), main
+6,763 (+18 %); the fork's floor of 2 used 8,503 there. Dots On (`1ch-1us-dots`, display DOTS) stays raw: 5,739 records/s
+without the key, main 5,923, unchanged by the floor. 1 ch 100 us/div was unchanged at k 1 (322 records/s, not `gains`). Dots On stays
 raw at every floor (`allowed`), as in the fork, whose compression never runs in Dots.
 
 How far that is known: **verified on the unit** only for 1 ch 1 us/div, one DHO924S, one run, with the played window
@@ -205,7 +206,7 @@ and weights exactly. The separate deep-memory read still applies above 1 M point
 
 The floors `K_MIN` = 3 and `K_MIN_LARGE` = 7 are what this tree decided from the DHO924S runs above, not final
 numbers: the fork's release v0.2.2 compressed from k 2, and the measurements of k 3 disagreed (-20 % on 2026-12-07,
-without a crop and free-running; +39 % against the floor of 12 on 2026-12-09, with the played window and #1022's
+without a crop and free-running; +19 % against the floor of 12 in Display Auto on 2026-12-09, with the played window and #1022's
 cadence, at 1 ch 1 us/div only). The floors can be set, to measure other views and the second unit, or to go back:
 
 | key in /oos/system.conf | environment variable (oos-ui alone) | meaning |
@@ -271,7 +272,7 @@ models (other depths, a delay far from the trigger), and the flicker of live pic
 | `LAYOUT.shift` | `hal/src/dho/pairs.rs` | 0 | points aligned with the record |
 | `POINTS_PER_COLUMN` | `ui/src/compress.rs` | 4 | sets k = floor(samples per column / 4) |
 | `SCREEN_COLUMNS` | `ui/src/compress.rs` | 1000 | columns k is computed for |
-| `K_MIN`, `K_MAX` | `ui/src/board/policy/compress.rs` | 3, 16383 | smallest k of a short record (DHO924S 1 ch 1 us/div, played window: k 3 7,957 records/s against 5,739 raw); 0x1170 bits 13:0 (`seq::COMPRESS_K_MAX`) |
+| `K_MIN`, `K_MAX` | `ui/src/board/policy/compress.rs` | 3, 16383 | smallest k of a short record (DHO924S 1 ch 1 us/div, Display Auto, played window: k 3 7,957 records/s against 6,706 raw); 0x1170 bits 13:0 (`seq::COMPRESS_K_MAX`) |
 | `K_SET_MIN` | `ui/src/board/policy/compress.rs` | 2 | smallest floor `acq.compress.k_min` can set (the largest is `K_MAX`) |
 | `K_MIN_LARGE`, `LARGE_FRAME_BYTES` | `ui/src/board/policy/compress.rs` | 7, 125 kB | smallest k where a raw frame is that large (at most 32 a 4 MB batch read) |
 | `RAW_PERIOD` | `ui/src/compress.rs` | 200 ms | least time between two raw reads of a compressed batch's newest frame |
@@ -306,7 +307,7 @@ off.
 | fall-backs (step 8) | unit, a DHO804, 2026-11-13 (fork round 8): `compress k 1` in Peak, Average, HiRes, AC, 20 MHz, trigger AC/LF reject, zoom, FFT, decoder, spectrum, mask, zone, segments, XY, Single |
 | played window (`acq.play_window`) | unit, the DHO924S, 2026-12-09, RAM build at the head of #1022, off against on: 1 ch 10 us/div 973 -> 1,236 records used/s (x1.27), no crop refused, STOP and Single as with the switch off, 4 ch 10 us/div level (585 -> 584); a DHO804 (co-maintainer): 1 ch 10 us/div +20 %, no view slower; 1 ch 100 us/div and 1 ms/div, long runs, other depths and delays: not measured |
 | default on with this tree's code (DHO924S) | unit 2026-12-08 at head 05b4662ca: gains from 5 to 50 us/div and at 1 ms/div 1 M, losses at 100 and 200 us/div ("Where it gains"); the `gains` rule that leaves those raw: not yet verified on hardware |
-| floor 3 for short records (`K_MIN`) | unit, DHO924S 2026-12-09, main 900ebbe48 with #1022 and this change's key, `acq.play_window = on`, Display Auto: 1 ch 1 us/div k 3 7,957 records/s, k 1 5,739 (main 5,923, the fork 8,503); 1 ch 100 us/div k 1, 322. Not measured: 2 and 4 ch, other time bases, the played window off, a second unit (DHO804) |
+| floor 3 for short records (`K_MIN`) | unit, DHO924S 2026-12-09, main 900ebbe48 with #1022 and this change's key, `acq.play_window = on`, Display Auto: 1 ch 1 us/div k 3 7,957 records/s, k 1 6,706 (main 6,763, the fork 8,503), Dots On raw 5,739 (main 5,923); 1 ch 100 us/div k 1, 322. Not measured: 2 and 4 ch, other time bases, the played window off, a second unit (DHO804) |
 
 ## Host tests
 

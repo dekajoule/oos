@@ -14,8 +14,9 @@ pub const SCREEN_COLUMNS: f64 = 1000.0;
 /// Smallest factor worth a compressed read; below it every sample is read. A compressed batch has fixed costs a raw one
 /// has not: it is not armed ahead (`hw::prearm_keeps_replay`), its newest frame is read a second time raw every
 /// `RAW_PERIOD`, and the FPGA still plays every sample of the record (assumed). Only the payload shrinks, by k. On the
-/// DHO924S, 1 ch 1 us/div (14 k points, k 3, Dots Auto) used 7,957 records/s with a floor of 3 against 5,739 raw
-/// (2026-12-09, the locked cadence of #1022, the played window on); the fork's floor 2 used 8,503 there. The run of
+/// DHO924S, 1 ch 1 us/div (14 k points, Display Auto) used 7,957 records/s with a floor of 3 against 6,706 raw at
+/// k 1, +19 % (main 6,763; 2026-12-09, the locked cadence of #1022, the played window on, one unit, this view only);
+/// Dots On stays raw at every floor (`allowed`: 5,739, main 5,923). The fork's floor 2 used 8,503 there. The run of
 /// 2026-12-07 (free-running, the whole record played) had lost 20 % at k 3, hence the floor of 12 until then. Not yet
 /// measured with this floor: the other short records of k 3 to 11 (1 ch 2 us/div, 2 ch 2 us/div, the fine time base),
 /// 4 channels, and k 3 with `acq.play_window = off`. A large raw frame has its own floor (`K_MIN_LARGE`, `k_min`). A
@@ -277,8 +278,8 @@ pub fn k_for(rate: u64, tdiv: f64, memsel: u32, floor: u32) -> u32 {
 mod tests {
     use super::*;
 
-    // Break it catches: the short record of 1 ch 1 us/div left raw (k 3 used 7,957 records/s against 5,739 raw on the
-    // DHO924S with the played window), a factor under 12 samples per column, or the measured gain of k 15 lost.
+    // Break it catches: the short record of 1 ch 1 us/div left raw (k 3 used 7,957 records/s against 6,706 raw in Display
+    // Auto on the DHO924S with the played window), a factor under 12 samples per column, or the measured gain of k 15 lost.
     #[test]
     fn factor_by_time_base() {
         // 1 GSa/s at 10 us/div: 100 samples per column, 4 points per column: k = 25

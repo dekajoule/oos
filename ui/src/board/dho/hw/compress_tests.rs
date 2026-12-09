@@ -11,7 +11,7 @@ use oos_hal::dho::hz;
 // Break it catches: a record whose raw frames are large left raw from `K_MIN_LARGE` (4 channels at 10 us/div: the
 // fork's release compressed it at k 7 and used 887 records/s on the DHO924S, this tree read it raw and used 478), one
 // compressed below it (4 ch 5 us/div, k 3: not measured on a large frame), or a short record left raw from `K_MIN`
-// (1 ch 1 us/div, k 3: 7,957 records/s against 5,739 raw on the DHO924S with the played window).
+// (1 ch 1 us/div, Display Auto, k 3: 7,957 records/s against 6,706 raw on the DHO924S with the played window).
 #[test]
 fn a_large_raw_frame_compresses_from_k_min_large() {
     use crate::board::policy::compress::{K_MIN, K_MIN_LARGE, LARGE_FRAME_BYTES};
