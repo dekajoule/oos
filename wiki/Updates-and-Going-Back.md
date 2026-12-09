@@ -133,6 +133,11 @@ Updates to a capable new image stage its signed candidate in the rollback slot b
 stays intact until that image starts. This replaces any older rollback image; the installed, confirmed image
 becomes rollback after the test succeeds. With a trial pending, the update carries the whole package instead.
 A staged kexec payload above 90 MiB is refused; a whole package above it is installed with a warning.
+If power is lost after the new image was fully written but before OOS was selected, the next power-on starts stock.
+Starting OOS by hand then counts as a trial. The trial leaves stock selected if it hangs, unless you selected OOS
+by hand during the trial (`oos-boot-oos-again`). After a successful trial, persist mode selects OOS; one-shot mode
+does not, so stock stays selected unless you selected OOS by hand. When recovery has to be rewritten during rollback,
+stock is selected before writing and the previous OOS image can be selected after it is read back and verified.
 Staged installs are host-tested only and still need unit validation.
 The transaction and interruption rules are in
 [the update reference](https://github.com/dekajoule/oos/blob/main/docs/update.md#staged-handoff).
