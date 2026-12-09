@@ -224,6 +224,31 @@ Verified on a DHO924S (2026-12-07) with the standard device tree and debugfs not
 the UHS variant: `SDR104` from the kernel log; with debugfs mounted, `ios` adds the clock (50 MHz, up to 150 MHz). Not
 yet verified on hardware.
 
+### The SDR104 trial receipt
+
+Not yet verified on hardware, and not wired yet: `hal/src/cardmode.rs` holds the host logic and nothing in the start
+calls it; the wiring comes in a later change. High speed stays the installed default. SDR104 is only a fresh trial of
+one start, never a latched mode, and only when the owner chose it, the device tree offers it (`Card bus max`) and no
+update trial is open.
+
+- **The receipt**: `/oos/update/cardmode`, next to the update state, in its line format (`key value`, `#` lines
+  ignored): `build` (the running build), `sha256` (64 hex digits), `attempt` (1 for the first trial of a build, counting
+  on while the receipt stays), `phase` (`pending` while the trial runs, `failed` once judged bad) and, when set,
+  `event` (why). A receipt missing one of the four keys or with a malformed value is unusable and is not guessed at.
+- **A start**: a pending or failed receipt of the running build counts the next attempt (`Miss::Fresh`, the default) or
+  keeps the start at high speed (`Miss::Latch`, until the receipt is cleared); the miss policy is a parameter the
+  caller names. A receipt of another build, or none, starts at attempt 1. An unusable receipt, or an open update trial,
+  means high speed. The trial is judged like the update's (`update::judge`) and counts only if the card negotiated
+  SDR104; a good verdict removes the receipt, a bad one marks it `failed`.
+- **At a start that stays at high speed**: a pending receipt means the previous trial did not finish (hang, or power
+  cut), and the log says so once. `Miss::Fresh` then removes the receipt (an unusable one too), `Miss::Latch` marks it
+  failed and keeps it.
+- **Locking and order**: the caller holds the update state's lock around `begin`, `finish` and `on_next_hs_start`; the
+  functions do not lock themselves. The receipt is written first: it is replaced atomically and its directory synced
+  before the switch to SDR104. A failed write or a failed directory sync means NO switch (the start stays at high
+  speed). A receipt that stays after a failed directory sync reads at the next start as an unfinished trial, which is
+  the safe side.
+
 ## OOS start-up after the kernel (rcS)
 
 After a process memory (RSS) exit, the durable RUN latch keeps acquisition stopped after settings restore. See
@@ -282,6 +307,30 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 
 One-shot disarm and data mounting each wait up to ten seconds for their card node. A missing node stops that step
 with an error. The bounded waits are host-tested, not yet verified on hardware.
+
+**First format.** `oos-mount-data` formats the data partition only when all of its 16 MiB read back as zero, and it
+finishes a first format that a power loss interrupted. Any other content is left alone, unmounted. e2fsprogs' `mke2fs`
+(`/bin/mke2fs-e2fsprogs`, built with `e2fsck` by `rootfs/build-fsck.sh`) makes the filesystem in RAM from a random UUID,
+a random hash seed and the current time. Given the same three values and the same `mke2fs`, it makes the same bytes
+again; BusyBox's `mke2fs` takes none of them. The card then gets, each step written with `dd conv=fsync` before the
+next (an fsync of the block device also asks the card to flush its write cache, which `sync` does not):
+
+1. Sector 0 of the partition, which ext2 with 1 KiB blocks never uses: the intent. This is the text
+   `OOSDATA:first-format:v1`, the three values and the SHA-256 of the whole new filesystem, padded with zeros.
+2. The filesystem from sector 4 to the end, including the backup superblock.
+3. Sectors 1 to 3, the primary superblock.
+4. A zero sector over the intent.
+
+A start that finds exactly such an intent (text, values and padding as this script writes them) reads the whole
+partition and makes the filesystem again from the values. It finishes steps 2 to 4 only when the SHA-256 matches and
+every byte from sector 1 on is either zero or already the new filesystem's byte. If another build of `mke2fs` makes
+different bytes, or any other byte is there, it refuses and leaves the partition unmounted. A cut while step 4 is
+written can leave part of the intent beside a complete filesystem. That part is not an exact intent, and the superblock
+leads to the ordinary check. A cut while step 1 itself is written leaves part of an intent without a filesystem, which
+is refused as foreign data on every start until the area is cleared by hand. Every read must return every byte asked
+for. After step 4, the whole partition must read back as the new filesystem before it is checked and mounted.
+Host-tested with cuts at every write (`tools/tests/test_data_first_format.py`, with a stand-in for `mke2fs`); not yet
+verified on hardware.
 
 Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. This checks for inconsistencies
 even if preen marked the filesystem clean before read-only verification failed on an earlier boot. Status 0 permits
