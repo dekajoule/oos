@@ -11,6 +11,10 @@ What ran on which unit (details under Evidence):
   below passed (fork rounds 5 and 8, release v0.2.2), and the fall-backs of step 8 read `compress k 1`.
 - **Not yet verified on hardware**: this tree's code on the DHO924S with compression on by default (the factor for
   the time/div on screen, Dots On kept raw, `RAW_PERIOD`). Its checks are in "Unit run with the default on" below.
+- The played window (`acq.play_window`, "Played window" below) is on by default since 2026-12-09, the maintainer's
+  decision, after a unit run on the DHO924S: 1 ch 10 us/div 1,149 -> 1,386 records used a second, STOP and Single
+  pictures whole, no crop refused. The way back: `acq.play_window = off` in /oos/system.conf, or `OOS_PLAY_WINDOW=0`
+  (or empty) for oos-ui alone.
 
 ## What it does
 
@@ -178,21 +182,29 @@ reread restores only that record. In a synthetic CH1 batch at 10 us/div and 625 
 deposited spans at factor 15 before the admission fix. All three raw records now match their reference pixel positions
 and weights exactly. The separate deep-memory read still applies above 1 M points.
 
-## Played window (opt-in)
+## Played window
 
-With `acq.play_window = on` in system.conf (or `OOS_PLAY_WINDOW=1`) a compressed batch plays a crop of its record
-instead of the whole one (`hw::settings::play_window`, `policy::compress::crop`; registers and rules in
+Unless `acq.play_window = off` in system.conf (or `OOS_PLAY_WINDOW=0`, or empty; `OOS_PLAY_WINDOW=1` switches it on
+over a file that says off) a compressed batch plays a crop of its record instead of the whole one
+(`hw::settings::play_window`, `policy::compress::crop`; registers and rules in
 [record-play.md](../protocols/record-play.md) 3.4): the screen of the record's time base with an eighth of a screen
 on each side (at least 4096 samples), widened to 4096 samples around the trigger point, the first point on the 8 x k
 grid so the pairs are those of the whole record. At 1 ch 10 us/div (100 k points, 625 MSa/s, k 15) that is about
 78 k of the 100 k samples a frame, so a batch read is smaller by about a fifth. The margins hold the software trigger's
 edge next to the hardware point; an edge farther than the margin from it, which the whole record could have moved the
-picture to, is not taken there and the hardware point stands.
+picture to, is not taken there and the hardware point stands. What is outside the crop is not read for that batch.
 
 The whole record stays for everything else: STOP (the raw read of the newest frame and the views after it), the
 periodic raw read for the measurements (`seq::raw_settings`), Single, segments, average, LA, zoom and records above
 1 M points, which never compress live. A crop `seq::crop_ok` refuses is read as the whole record and counted in
-`:SYSTem:STATe?` (`play ... refused`). Off by default: **not yet verified on hardware** (ADR 0010).
+`:SYSTem:STATe?` (`play ... refused`).
+
+On by default since 2026-12-09 (ADR 0113). **Verified on the unit**, the DHO924S, 2026-12-09, build of #1030 with
+`acq.play_window = on` against the same without it (three runs each): 1 ch 10 us/div (k 15) 1,149 -> 1,386 records
+used a second (+20.6 %), the crop `lo 10920 n 78142 k 15`, no crop refused, no read time-out (`dma timeouts` 0);
+4 ch 10 us/div (k 7) 759 -> 761; the pictures of a STOP (10 us/div, an offset of 20 us, 5 us/div and 20 us/div) and
+of a Single have the same columns as without the crop, read whole. Not yet verified on hardware: other views and
+models (a DHO804, other depths, a delay far from the trigger), and the flicker of live pictures with the crop.
 
 ## Named constants (correct them from the unit test)
 
@@ -235,6 +247,7 @@ off.
 | wfm/s and CPU | unit round 2, raw read every batch: 2 ch 10 us/div 341 -> 409 frames/s, drops 18 -> 0, A53 92 % -> 23 %; 1 ch 1 and 100 us/div -7 to -9 %. With `RAW_PERIOD`: not measured in this tree |
 | procedure steps 2, 6, 7 | unit, a DHO804, 2026-11-13 (fork rounds 5 and 8, release v0.2.2): `compress-check` PASS at k 4, 16, 64, 256 and with 2 ch, k = 256 at 1 M without time-out; 1 ch 10 us/div 451 -> 502-510 frames/s, 2 ch 10 us/div 354 -> 436 (0 drops), 1 us/div level, A53 ~85 % -> ~16 % |
 | fall-backs (step 8) | unit, a DHO804, 2026-11-13 (fork round 8): `compress k 1` in Peak, Average, HiRes, AC, 20 MHz, trigger AC/LF reject, zoom, FFT, decoder, spectrum, mask, zone, segments, XY, Single |
+| played window (`acq.play_window`) | unit, the DHO924S, 2026-12-09, #1030 on against off: 1 ch 10 us/div 1,149 -> 1,386 records used/s, no crop refused, STOP and Single whole, 4 ch 10 us/div level; other views and models: not yet verified on hardware |
 | default on with this tree's code (DHO924S) | unit 2026-12-08 at head 05b4662ca: gains from 5 to 50 us/div and at 1 ms/div 1 M, losses at 100 and 200 us/div ("Where it gains"); the `gains` rule that leaves those raw: not yet verified on hardware |
 
 ## Host tests
@@ -336,6 +349,10 @@ on CH1 (and CH2), Normal edge trigger, Auto depth:
    Auto depth and 1 ms/div with 100 k and 1 M points, 2 ch 10 and 100 us/div, on against off: used/s, `compress k`
    and `filtered` of `:SYSTem:PIPeline:COUNt?`. Passes when every view uses at least as many records with it on
    (within the 2 % spread) and `filtered` is no higher; 100 us/div and slower at 100 k read `compress k 1`.
+6. The played window (default on, "Played window" above), with no `acq.play_window` line, against `acq.play_window =
+   off`: `:SYSTem:STATe?` shows `play lo L n N k K refused R` with R = 0 and K = `compress k` in a view that crops
+   (1 ch 10 us/div), the records a second within 3 % at 4 ch 10 us/div, a STOP, a pan and zoom of the stopped
+   record and a Single draw the whole record, and `dma timeouts` stays 0.
 
 ## Risks and open points
 

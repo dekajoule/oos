@@ -190,7 +190,7 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
             None => b.compress = p.memsel.div_ceil(LIVE_READ),
         }
     }
-    // the live compression's crop (`acq.play_window`, off by default): the screen and its margins, not the record
+    // the live compression's crop (`acq.play_window`, on by default): the screen and its margins, not the record
     b.window = b.window.or_else(|| super::settings::play_window(&b, p));
     let fb = oos_hal::dho::seq::frame_bytes(&b, p).max(1);
     // hardware average: one frame is read whatever the batch holds, so the read size does not limit it

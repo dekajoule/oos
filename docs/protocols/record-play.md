@@ -206,7 +206,10 @@ Rules OOS keeps (`seq::crop_ok`; a crop that breaks one is not written, the whol
 How it is known: the register words and the rules are derived from the compressed play of the whole record, which is
 verified on the unit, and from the window of the raw play (`scu::readout_window`); the host model of the FPGA
 (`hal/tests/compress_crop.rs`) gives the same pairs for a crop and for the whole record. A cropped compressed play
-itself is **not yet verified on hardware**.
+itself is **verified on the unit** for 1 channel at 10 us/div (k 15, 100 k points; a DHO924S, 2026-12-09: a crop of
+78,142 of 100,000 points from point 10,920, no time-out, the same STOP and Single pictures as without it); other
+factors, depths and models are **not yet verified on hardware**. The live caller plays a crop by default
+(`acq.play_window`, [compress.md](../fork/compress.md)).
 
 ## 4. 0x4034 bits
 

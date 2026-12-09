@@ -83,18 +83,19 @@ static ON: super::Switch = super::Switch::new(|| !OFF.get());
 /// Off: the switch of `enabled` reads `off`.
 const OFF: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.compress", env: Some("OOS_COMPRESS"), on: "off" };
 
-/// `acq.play_window = on` in system.conf, or OOS_PLAY_WINDOW=1: a compressed batch plays only the part of its record
-/// around the screen and the trigger point (`crop`), not the whole record. Off by default: the cropped compressed play
-/// is not yet verified on the unit (docs/protocols/record-play.md 3.4, ADR 0010).
+/// On unless `acq.play_window = off` in system.conf, or OOS_PLAY_WINDOW set to empty or 0: a compressed batch plays
+/// only the part of its record around the screen and the trigger point (`crop`), not the whole record. On by default
+/// since 2026-12-09 (docs/fork/compress.md says what ran on which unit); an old `acq.play_window = on` line still
+/// means on.
 pub fn play_window_on() -> bool {
     PLAY_WINDOW_ON.get()
 }
 
-static PLAY_WINDOW_ON: super::Switch = super::Switch::new(|| PLAY_WINDOW.get());
+static PLAY_WINDOW_ON: super::Switch = super::Switch::new(|| !PLAY_WINDOW_OFF.get());
 
-/// The switch of `play_window_on`.
-const PLAY_WINDOW: crate::sysconf::Flag =
-    crate::sysconf::Flag { key: "acq.play_window", env: Some("OOS_PLAY_WINDOW"), on: "on" };
+/// Off: the switch of `play_window_on` reads `off`.
+const PLAY_WINDOW_OFF: crate::sysconf::Flag =
+    crate::sysconf::Flag { key: "acq.play_window", env: Some("OOS_PLAY_WINDOW"), on: "off" };
 
 /// Sets `play_window_on` for the calling thread (tests).
 #[cfg(test)]
@@ -135,7 +136,7 @@ pub fn note_crop(c: Option<Crop>) {
     }
 }
 
-/// ` play lo L n N k K refused R` for `:SYSTem:STATe?` while `play_window_on`; empty while it is off.
+/// ` play lo L n N k K refused R` for `:SYSTem:STATe?` unless `acq.play_window = off`; empty while it is off.
 pub fn play_text() -> String {
     if !play_window_on() {
         return String::new();
@@ -297,14 +298,29 @@ mod tests {
         assert!(on(Some("1"), "acq.compress = off\n"), "OOS_COMPRESS=1 over the file: on");
     }
 
-    // Break it catches: the crop switch on without a line (the cropped play is not verified on the unit), read from
-    // the settings file alone, or deaf to OOS_PLAY_WINDOW.
+    // Break it catches: the crop switch back to opt-in (no line reads off), read from the settings file alone, deaf to
+    // OOS_PLAY_WINDOW, or a way back that no longer works (`acq.play_window = off` or OOS_PLAY_WINDOW=0 still cropping).
     #[test]
-    fn the_play_window_is_off_without_its_line() {
-        PLAY_WINDOW.check_both_files();
-        assert!(!PLAY_WINDOW.of(None, ""), "no line: off");
-        assert!(PLAY_WINDOW.of(None, "acq.play_window = on\n"));
-        assert!(!PLAY_WINDOW.of(Some("0"), "acq.play_window = on\n"), "OOS_PLAY_WINDOW=0: off");
+    fn the_play_window_is_on_by_default_off_by_the_key_or_the_variable() {
+        PLAY_WINDOW_OFF.check_both_files();
+        let on = |env: Option<&str>, conf: &str| !PLAY_WINDOW_OFF.of(env, conf);
+        assert!(on(None, ""), "no line: on");
+        assert!(on(None, "# unit image\nacq.compress = off\n"), "other keys only: on");
+        assert!(!on(None, "acq.play_window = off\n"), "acq.play_window = off: off");
+        assert!(!on(None, "acq.play_window = off  # by hand\n"), "with a comment: off");
+        assert!(on(None, "acq.play_window = on\n"), "an old opt-in line: on");
+        assert!(!on(None, "acq.play_window = on\nacq.play_window = off\n"), "the last line wins");
+        assert!(
+            !on(None, &crate::sysconf::fork_text_of("acq.play_window = off\n", "acq.play_window = on\n")),
+            "settings over image"
+        );
+        assert!(
+            on(None, &crate::sysconf::fork_text_of("acq.play_window = on\n", "acq.play_window = off\n")),
+            "and back"
+        );
+        assert!(!on(Some("0"), "acq.play_window = on\n"), "OOS_PLAY_WINDOW=0: off");
+        assert!(!on(Some(""), ""), "OOS_PLAY_WINDOW empty: off");
+        assert!(on(Some("1"), "acq.play_window = off\n"), "OOS_PLAY_WINDOW=1 over the file: on");
     }
 
     // Break it catches: a crop whose first point is off the 8 x k grid, that leaves out the screen, its margins or the
