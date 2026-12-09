@@ -440,7 +440,7 @@ it drew as soon as none fits, so the read keeps its slot and the batch before is
 (`plan::helps`); it hands on what it drew while it waited for their funding before the read. The admission counts that
 drawing in a locked grant: the thread's time for a batch's fill and read in a step, as the batches before took it (at
 most the step, less twice the least fill), less the read of the records granted (`Ask::help_ns`, `ledger::ceiling`). In
-the cadence model 1 ch 5 ns/div reads 491 records a step against 403 without it; views bound by their read keep the
+the cadence model 1 ch 5 ns/div reads 487 records a step against 403 without it; views bound by their read keep the
 workers' grant; not yet verified on hardware. Verified on the host against the simulated unit on its own clock (ten
 granted, a trigger every 5 ms, the first 4.3 ms after the call: the read-out the planned read before a deadline 40 ms
 after the call, beyond the rule's 25 ms; five granted at a trigger every millisecond, held to a deadline 20 ms after the
@@ -453,16 +453,25 @@ second on the DHO924S against 1,194 with the fill before (2026-12-08). A batch a
 granted the workers' whole step (`ledger::LOCKED_SHARE`; its fill and read run while the batch before is drawn), and its
 read ends an eighth of a step before the workers' deadline (`ledger::way_ns`: the intake, which that deadline does not
 plan, and the drawing's scatter). In the cadence model: Dots On 28 a step (the 4 MB read), a view the workers bound 14 %
-more records, none late; not yet verified on hardware. Where one batch's records are bound by the read (Dots On at the
-reference view: 26 a batch, the 4 MB read; 844 a second locked on the DHO924S against 1,194 unlocked; 1 ch 1 us/div 140
-a batch, 4,548 against 5,923 to 6,763), a step takes K equal batches a K-th of a step apart (`ReadCost::split`,
-`Ask::per_step`, `Ledger::step_for`), shown together or not at all (`drawpipe/later.rs`): each of the records whose way
-after the read before (to the ring's start, its fill and the read, as measured on the batches before; the HAL tells the
-frames in the ring at each look of a held fill) fits its K-th of the step, with a K-th of the least fill, and at most a
-K-th of what the workers grant a step, where K carries more records a step than the count before by a sixteenth. In the
-cadence model Dots On 2 x 17 records a picture, 1,105 a second; 1 ch 1 us/div 2 x 91 to 98; one batch elsewhere; not yet
-verified on hardware. Records of 25 ms or more are not aimed at a step: their fill is the rule's, never held, so their
-read is never measured for a slot.
+more records, none late; not yet verified on hardware. Where one batch's records are bound by the 4 MB read (Dots On at the reference view: 26 a batch, 844 a second locked on
+the DHO924S against 1,194 unlocked; 1 ch 1 us/div 140 a batch, 4,541 against 5,923 to 6,763), one batch a step reads
+fewer than main. The settings are therefore cut once, after eight clean held reads (`ReadCost::split`): K batches a
+step a K-th of a step apart (`Ask::per_step`, `Ledger::step_for`), shown together or not at all (`drawpipe/later.rs`),
+each of R records: those whose read at the mean read, and whose way after the read before (to the ring's start, its
+fill and the read; the HAL tells the frames in the ring at each look of a held fill), fit a K-th of the step with a
+thirty-second to spare, at most a K-th of what the workers grant a step; K above one only where it carries an eighth
+more. Once cut, a locked batch may arm up to the frame ring and 1000 per ratio (`plan::lifted`), read in parts of
+`bus::MAX_READ` as one large frame. R only moves down: by a short grant, or by four reads a quarter of a step past their
+slot within the first 32 reads after the cut; later the cut stands, so the pictures of a settled view keep their count.
+A cut batch keeps its count: its fill waits past its slot until the ring holds R (`seq::Fill::full_us`, at most the
+longest fill after the first record), and such a read is measured like every other, its fill's end from the looks at
+the ring past the slot (`seq::Fill::LOOK_US`). Its picture is shown one step after the step its read is aimed at
+(`plan::HELD_STEPS`: the source planned a step longer, the read a step before the workers' deadline): 30.8 ms more
+latency, and a read or a drawing late by less than a step still makes its picture. In a model of the unit with the read
+and drawing scatter fitted to `f6d54bbd3`, cad8 and main: every picture the same records, late at most 0.3 %; the
+reference view Dots On 33 a picture (12 % below main), Dots Auto 53 (7 % below), 1 ch 1 us/div Auto 196 (5.8 % below)
+and Dots 171 (6.2 % below); without the held step 13 to 17 % of the steps late. Not yet verified on hardware. Records of 25 ms or more are not aimed at a step:
+their fill is the rule's, never held, so their read is never measured for a slot.
 
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the
