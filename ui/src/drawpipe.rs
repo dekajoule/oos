@@ -53,6 +53,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod bands;
+mod later;
 pub mod ledger;
 mod maps;
 mod measure;
@@ -461,10 +462,10 @@ impl Drop for Batch {
         };
         // the batch counts once in the set for the screen (`Acc::batches`, `HELD_BATCHES`): with its staged maps, else
         // with its bands' set
-        let counted = staged.is_some();
+        let (counted, later) = (staged.is_some(), self.record.as_ref().and_then(|r| r.later()));
         if let Some(mut a) = staged {
             a.batches = 1;
-            let spare = publish(&self.mail, a, self.counters);
+            let spare = later::publish(&self.mail, a, self.counters, later);
             let mut mb = Mail::lock(&self.mail);
             if let Some(s) = spare {
                 mb.keep(s);
@@ -478,7 +479,7 @@ impl Drop for Batch {
             Mail::lock(&self.mail).keep_bands(b);
             let spare = set.and_then(|mut a| {
                 a.batches = usize::from(!counted);
-                publish(&self.mail, a, self.counters)
+                later::publish(&self.mail, a, self.counters, later)
             });
             let mut mb = Mail::lock(&self.mail);
             if let Some(s) = spare {
@@ -743,6 +744,8 @@ fn oldest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 #[derive(Default)]
 struct Mail {
     full: Option<Acc>,
+    /// whole batches' maps held for the later step each is meant for (`later`)
+    later: Vec<(u64, Acc)>,
     /// the maps of each batch not whole yet, under its number (`Batch::id`); None while a drawer folds into them
     staged: Vec<(u64, Option<Acc>)>,
     /// the batches fed and not published yet, under their number, with the latest completion of their drawing their
@@ -1410,8 +1413,8 @@ impl Pipe {
             let s = lock(&self.view);
             (s.view.as_ref().map(|v| v.gen), s.stats, s.stamp)
         };
-        let mut got = Merged::default();
-        let ledger = self.pool.ledger();
+        let (mut got, ledger) = (Merged::default(), self.pool.ledger());
+        self.release_later(self.steps.read().map(|at| at.step));
         let out_full = ledger::output_full(ledger);
         let held = if out_full { self.output_held.load(Ordering::Relaxed) } else { 0 };
         let full = {
@@ -1473,6 +1476,7 @@ impl Pipe {
             let s = lock(&self.view);
             (s.view.as_ref().map(|v| v.gen), s.stats, s.stamp)
         };
+        self.release_later(None);
         let mut got = Merged::default();
         let full = {
             let mut mb = Mail::lock(&self.mail);
@@ -1671,12 +1675,6 @@ fn average_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, f: &mut Fr
         average_frame(&mut run, f, &v.m);
     }
     (run.frames > 0).then_some(run)
-}
-
-/// The maps of a whole batch to `mail`, folded into what the UI has not taken yet (`fold`); returns maps to draw the
-/// next ones into.
-fn publish(mail: &Mutex<Mail>, a: Acc, counters: &Counters) -> Option<Acc> {
-    fold(mail, None, a, counters)
 }
 
 /// Drawn maps folded into a slot of `mail` (`Mail::slot`: those staged for batch `id`, or with None the set the UI

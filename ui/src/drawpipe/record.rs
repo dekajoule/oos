@@ -139,6 +139,12 @@ impl Record {
         let _ = self.done[stage as usize].compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
     }
 
+    /// The step it is meant for where that comes after the next merge's (the step clock's next): whole now, it waits
+    /// for its step's merge (`later`).
+    pub fn later(&self) -> Option<u64> {
+        self.target.filter(|&t| self.clock.read().is_some_and(|at| t > at.step + 1))
+    }
+
     /// The time left until `stage` is due (ns, 0 once its deadline has passed); None without a deadline (no target).
     pub fn left_ns(&self, stage: Stage) -> Option<u64> {
         let due = self.deadline[stage as usize];

@@ -546,7 +546,20 @@ fn admit_and_feed(pipe: &Pipe, c: &Counters, cap: u32) -> (Arc<Record>, Arc<Batc
 
 /// `admit_and_feed` with a planned source time of `record_ns` for the batch's first record.
 fn admit_and_feed_after(pipe: &Pipe, c: &Counters, cap: u32, record_ns: u64) -> (Arc<Record>, Arc<Batch>) {
-    let source = Some(crate::board::pipe::Source { record_ns, read_ns: 0 });
+    admit_and_feed_with(pipe, c, cap, Some(crate::board::pipe::Source { record_ns, read_ns: 0 }))
+}
+
+/// `admit_and_feed` without the board's source plan: not aimed at a step, published whole at once (`later`).
+fn admit_and_feed_free(pipe: &Pipe, c: &Counters, cap: u32) -> (Arc<Record>, Arc<Batch>) {
+    admit_and_feed_with(pipe, c, cap, None)
+}
+
+fn admit_and_feed_with(
+    pipe: &Pipe,
+    c: &Counters,
+    cap: u32,
+    source: Option<crate::board::pipe::Source>,
+) -> (Arc<Record>, Arc<Batch>) {
     let (_, r) = Pipe::admit(pipe, crate::board::pipe::Ask { source, ..ask(cap, 3, false) }).expect("admitted");
     let rec = r.record().cloned().expect("a record");
     let mut board = crate::board::pipe::Reservation::new(Box::new(r));
@@ -674,7 +687,7 @@ fn the_output_holds_the_merge_a_bounded_number_of_steps_and_stamps_what_it_shows
     let mut held: Vec<_> = (0..3).map(|_| out.charge().expect("a free buffer")).collect();
     let mut helper = Helper::default();
     let mut batch = |n: u32| {
-        let (rec, fed) = admit_and_feed(&pipe, c, n);
+        let (rec, fed) = admit_and_feed_free(&pipe, c, n);
         while pipe.help(&mut helper) {}
         pipe.help_done(&mut helper);
         drop(fed);
@@ -804,7 +817,7 @@ fn a_publication_moves_the_records_of_the_set_it_folds_into() {
     let mut helper = Helper::default();
     let mut recs = Vec::new();
     for _ in 0..6 {
-        let (rec, fed) = admit_and_feed(&pipe, c, 5);
+        let (rec, fed) = admit_and_feed_free(&pipe, c, 5);
         while pipe.help(&mut helper) {}
         drop(fed);
         assert!(pipe.take_buffer().is_some());
@@ -893,7 +906,7 @@ fn the_set_for_the_screen_holds_a_bounded_number_of_batches_whatever_its_caller(
     let (pipe, c, _) = timed_pipe();
     let mut helper = Helper::default();
     let mut publish = || {
-        let (_, fed) = admit_and_feed(&pipe, c, 5);
+        let (_, fed) = admit_and_feed_free(&pipe, c, 5);
         while pipe.help(&mut helper) {}
         drop(fed);
         assert!(pipe.take_buffer().is_some());
@@ -1270,7 +1283,8 @@ fn a_batch_due_whose_last_share_is_drawn_after_the_step_began_shows_in_that_step
 
 // Break it catches: the merge waiting for a batch meant for a later step (planned whole after the next step begins),
 // past the step's room, or while every scan-out buffer is in use; or a wait that ends without its batch hiding that
-// the step kept its picture.
+// the step kept its picture. And (#998, the locked cadence) a batch whole before the step it is meant for merged early,
+// with the step before (two batches a step on the DHO924S: pictures of 1 to 102 records), or held past its step.
 #[test]
 fn the_merge_waits_for_a_due_batch_only_and_within_the_steps_room() {
     let (pipe, c, steps) = slow_pipe();
@@ -1278,6 +1292,7 @@ fn the_merge_waits_for_a_due_batch_only_and_within_the_steps_room() {
     // a first record of 3.1 s: whole after step 12 begins, meant for step 13
     let (later, fed) = admit_and_feed_after(&pipe, c, 10, 3_100 * MS);
     assert_eq!(later.target, Some(13));
+    assert!(pipe.aimed(), "an aimed batch in flight: no stand-in for it (`Ui::step_commit`)");
     step_11(steps);
     assert!(!pipe.await_due(0));
     assert_eq!(ledger.merge_waits(), (0, 0), "not due in step 11: no wait");
@@ -1285,7 +1300,18 @@ fn the_merge_waits_for_a_due_batch_only_and_within_the_steps_room() {
     while pipe.help(&mut helper) {}
     pipe.help_done(&mut helper);
     drop(fed);
-    assert_eq!(merge_once(&pipe).frames, 10);
+    assert_eq!(merge_once(&pipe).frames, 0, "whole in step 11, meant for 13: held");
+    steps.set_now(3_101 * MS);
+    steps.publish(Snapshot { step: 12, next_ns: 6_101 * MS, period_ns: 3_000 * MS });
+    assert_eq!(merge_once(&pipe).frames, 0, "held in step 12");
+    steps.set_now(6_101 * MS);
+    steps.publish(Snapshot { step: 13, next_ns: 9_101 * MS, period_ns: 3_000 * MS });
+    let got = merge_once(&pipe);
+    assert_eq!((got.frames, got.target), (10, Some(13)), "shown in its step");
+    assert_eq!(ledger.lateness(), (0, 0), "not late");
+    let (_, free) = admit_and_feed_free(&pipe, c, 5);
+    assert!(!pipe.aimed(), "none aimed in flight: the stand-in as before");
+    drop(free);
     // due in step 11 (planned whole by its start), never drawn: no room (the step's own 2.2 s), the output full,
     // then a wait of 20 ms (the step's own 1,979 ms) that ends without it
     let (pipe, c, steps) = slow_pipe();

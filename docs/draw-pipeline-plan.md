@@ -916,6 +916,12 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
 - **Two equal batches a step where the read bounds one** (`ReadCost::split`, `Ask::per_step`): both aimed at the
   step, the first half a step earlier (`Ledger::step_for`), each of the records whose measured way fits half the step;
   Dots On at the reference view 2 x 17 in the model, 1,105 records a second against 845 with one.
+- **A step shows the batches aimed at it.** A batch whole before the step it is meant for is held (`drawpipe/later.rs`,
+  `Record::later`) and folded into the set for the screen by its step's merge; at the STOP, and without a step clock,
+  at once. Where the batches are aimed, a late one is not stood in for by its newest record alone
+  (`StepTake::stands_in`): the step keeps its picture. On the DHO924S two batches a step without either showed Dots On
+  pictures of 1 to 102 records (2026-12-09): batches whole a step early, aimed with a lead larger than their
+  drawing, merged with the step before, and the step they left empty stood in with one record.
 - **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL
   telling the time left at each look at the ring), and hands that on as soon as none fits, so its read keeps its slot
   and the batch before is published without waiting for the next read (the reference's thread never draws). A locked
