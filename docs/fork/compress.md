@@ -5,8 +5,9 @@ set `acq.compress = on`. The way back: `acq.compress = off` in /oos/system.conf,
 oos-ui alone; `OOS_COMPRESS=1` switches it on over a file that says off. Each view still has to qualify (`When it is
 on` below); Dots On never compresses.
 
-The floor `k_min` below which a view stays raw is settable (`acq.compress.k_min`, "Setting the floor" below); without
-the key it is as decided here.
+The floor `k_min` below which a view stays raw is 3 for short records since 2026-12-09 (12 before; verified on the
+unit at 1 ch 1 us/div only, "Why `K_MIN` is 3") and 7 for large ones; both can be set (`acq.compress.k_min`, "Setting
+the floor" below).
 
 What ran on which unit (details under Evidence):
 
@@ -14,6 +15,10 @@ What ran on which unit (details under Evidence):
   below passed (fork rounds 5 and 8, release v0.2.2), and the fall-backs of step 8 read `compress k 1`.
 - **Not yet verified on hardware**: this tree's code on the DHO924S with compression on by default (the factor for
   the time/div on screen, Dots On kept raw, `RAW_PERIOD`). Its checks are in "Unit run with the default on" below.
+- The played window (`acq.play_window`, "Played window" below) is on by default since 2026-12-09, the maintainer's
+  decision, after a unit run on the DHO924S: 1 ch 10 us/div 973 -> 1,236 records used a second, STOP and Single
+  pictures as without the crop, no crop refused. The way back: `acq.play_window = off` in /oos/system.conf, or `OOS_PLAY_WINDOW=0`
+  (or empty) for oos-ui alone.
 
 ## What it does
 
@@ -82,19 +87,18 @@ time raw every `RAW_PERIOD`, and the FPGA still plays every sample of the record
 by k. On the DHO924S (2026-12-07, Dots Auto, free-running, the whole record played, records used per second with
 compression on against `acq.compress = off`) k 3 lost 20 % (1 ch, 1 us/div, 14 k points: 5,698 against 7,091) and
 k 15 gained 56 % (2 ch, 10 us/div, 70 k points: 760 against 486); hence the floor of 12, which read the short records
-of k 3 to 11 raw. On 2026-12-09 the DHO924S ran this branch on top of pull request #1022 (the locked cadence) with
-`acq.play_window = on`, Display Auto, 1 ch 1 us/div: with `acq.compress.k_min = 3` it used 7,957 records/s at k 3,
-without the key (floor 12, k 1) 5,739, main 5,923; the fork's floor of 2 used 8,503 there. 1 ch 100 us/div was
-unchanged at k 1 (322 records/s, not `gains`). Dots On stays raw at every floor (`allowed`), as in the fork, whose
-compression never runs in Dots.
+of k 3 to 11 raw. On 2026-12-09 the DHO924S ran main with #1022 (the locked cadence, merged since) and the floor
+key, with `acq.play_window = on` (the default since, ADR 0113), Display Auto, 1 ch 1 us/div: with
+`acq.compress.k_min = 3` it used 7,957 records/s at k 3, without the key (floor 12, k 1) 5,739, main 5,923; the
+fork's floor of 2 used 8,503 there. 1 ch 100 us/div was unchanged at k 1 (322 records/s, not `gains`). Dots On stays
+raw at every floor (`allowed`), as in the fork, whose compression never runs in Dots.
 
 How far that is known: **verified on the unit** only for 1 ch 1 us/div, one DHO924S, one run, with the played window
 on and #1022's cadence (raw numbers in the run logs of that day). **Not yet measured** with the floor of 3: 2 and
 4 channels, the other short records it now compresses (1 ch 2 us/div at k 6, 2 ch 2 us/div at k 3, short records on
-the fine time base), k 3 with the played window off (its default) or without #1022, and a second unit (the A/B on the
-DHO804 is still due). `acq.compress.k_min = 12` with `acq.compress.k_min_large = 7` gives back the old floors
-("Setting the floor"). 2 ch 5 us/div and 4 ch 10 us/div (k 7)
-have large raw frames and compress from `K_MIN_LARGE` (below).
+the fine time base), k 3 with the played window off, and a second unit (the A/B on the DHO804 is still due).
+`acq.compress.k_min = 12` with `acq.compress.k_min_large = 7` gives back the old floors ("Setting the floor").
+2 ch 5 us/div and 4 ch 10 us/div (k 7) have large raw frames and compress from `K_MIN_LARGE` (below).
 
 Why `K_MIN_LARGE` is 7 for large raw frames: what a compressed batch costs is paid per batch, what it buys is frames
 per batch read. A large record leaves few raw frames to a batch read (4 ch 10 us/div: 281 kB, 14 a batch; 2 ch
@@ -167,12 +171,14 @@ final frame (docs/fork/stop-exact.md).
 
 ## What stays raw
 
-Every record the UI measures is raw. For compressed batches, at most once per
-`board::policy::compress::RAW_PERIOD` (200 ms) the acquisition thread plays the newest frame once more without
-compression (`seq::read_raw_again`, before the next arm and before prearm). That frame takes the newest frame's place
-in the queue. `acquire` makes the record from it for measurements, cursors, FFT, decode, history and autoset. If the
-second read fails, the compressed frame is used and the status line says so. A raw read after every batch cost 7-9 %
-of the frames at 1 channel, 1 and 100 us/div (unitlab round 2). A raw read once per 200 ms adds a few reads a second.
+Every record the UI measures is raw. For compressed batches, at most once per `board::policy::compress::RAW_PERIOD` (200
+ms) the acquisition thread plays the newest frame once more without compression (`seq::read_raw_again`, before the next
+arm and before prearm; with the deposit workers after the batch went to them, as nothing arms a compressed batch ahead:
+the read and its decode, some 2 ms on the DHO924S, made a step's batch late every fifth of a second, 16 % of Dots Auto's
+steps under the locked cadence, 2026-12-09). That frame takes the newest frame's place in the queue. `acquire` makes the
+record from it for measurements, cursors, FFT, decode, history and autoset. If the second read fails, the compressed
+frame is used and the status line says so. A raw read after every batch cost 7-9 % of the frames at 1 channel, 1 and 100
+us/div (unitlab round 2). A raw read once per 200 ms adds a few reads a second.
 
 Between two raw records the newest record is of pairs. While running the UI does not measure those
 (`compress::hold`): the measurement shown stays that of the last raw record, so every value belongs to one record and
@@ -219,21 +225,42 @@ cadence, at 1 ch 1 us/div only). The floors can be set, to measure other views a
   which an eligible view compresses (`policy::compress::floors_from`, `k_min`, `k_for`). The reading of the key is
   verified on the host; on the unit `acq.compress.k_min = 3` gave k 3 at 1 ch 1 us/div (DHO924S, 2026-12-09).
 
-## Played window (opt-in)
+## Played window
 
-With `acq.play_window = on` in system.conf (or `OOS_PLAY_WINDOW=1`) a compressed batch plays a crop of its record
-instead of the whole one (`hw::settings::play_window`, `policy::compress::crop`; registers and rules in
+Unless `acq.play_window = off` in system.conf (or `OOS_PLAY_WINDOW=0`, or empty; `OOS_PLAY_WINDOW=1` switches it on
+over a file that says off) a compressed batch plays a crop of its record instead of the whole one
+(`hw::settings::play_window`, `policy::compress::crop`; registers and rules in
 [record-play.md](../protocols/record-play.md) 3.4): the screen of the record's time base with an eighth of a screen
 on each side (at least 4096 samples), widened to 4096 samples around the trigger point, the first point on the 8 x k
 grid so the pairs are those of the whole record. At 1 ch 10 us/div (100 k points, 625 MSa/s, k 15) that is about
 78 k of the 100 k samples a frame, so a batch read is smaller by about a fifth. The margins hold the software trigger's
 edge next to the hardware point; an edge farther than the margin from it, which the whole record could have moved the
-picture to, is not taken there and the hardware point stands.
+picture to, is not taken there and the hardware point stands. What is outside the crop is not read for that batch.
 
 The whole record stays for everything else: STOP (the raw read of the newest frame and the views after it), the
 periodic raw read for the measurements (`seq::raw_settings`), Single, segments, average, LA, zoom and records above
 1 M points, which never compress live. A crop `seq::crop_ok` refuses is read as the whole record and counted in
-`:SYSTem:STATe?` (`play ... refused`). Off by default: **not yet verified on hardware** (ADR 0010).
+`:SYSTem:STATe?` (`play ... refused`).
+
+On by default since 2026-12-09 (ADR 0113). **Verified on the unit**, the DHO924S, 2026-12-09: a RAM build of main at
+the head of #1022 (4871476fb), the perf configuration (`acq.compress`, `acq.prearm` and `perf.place` on), with
+`acq.play_window` off against on, three runs of 12 s per view:
+
+| View | switch off | switch on |
+|---|---|---|
+| 1 ch, 10 us/div (k 15) | 973 records used/s | 1,236 (x1.27), crop `lo 10920 n 78142 k 15`, `refused 0` |
+| 4 ch, 10 us/div (k 7) | 585 | 584 (x0.998), no crop |
+
+(medians of the three runs). The pictures of a STOP (10 us/div, an offset of 20 us, 5 us/div) and of a Single are the
+same as in the off phase: 949 of 949 columns (821 of 949 at 20 us/div, in the off phase as well, where the record does
+not cover the screen). No read time-out (`dma timeouts` 0) through STOP and Single. The bench check
+`playwindow.py` passed 26 of 26 checks. A second scope, a DHO804, measured by the co-maintainer (stock FPGA image, MSI
+on, two runs per view, switch off against on): 1 ch 10 us/div 1,131 -> 1,357 (+20 %), and no view slower (1 ch 1 us/div
+and 100 us/div, 4 ch 10 us/div and 1 us/div level within 1 %).
+
+**Not measured:** 1 ch 100 us/div and 1 ms/div on the DHO924S with this switch (an earlier measurement for another change
+showed +4 % and -4 %, not a measurement of the switch), and long runs. **Not yet verified on hardware:** other views and
+models (other depths, a delay far from the trigger), and the flicker of live pictures with the crop.
 
 ## Named constants (correct them from the unit test)
 
@@ -277,6 +304,7 @@ off.
 | wfm/s and CPU | unit round 2, raw read every batch: 2 ch 10 us/div 341 -> 409 frames/s, drops 18 -> 0, A53 92 % -> 23 %; 1 ch 1 and 100 us/div -7 to -9 %. With `RAW_PERIOD`: not measured in this tree |
 | procedure steps 2, 6, 7 | unit, a DHO804, 2026-11-13 (fork rounds 5 and 8, release v0.2.2): `compress-check` PASS at k 4, 16, 64, 256 and with 2 ch, k = 256 at 1 M without time-out; 1 ch 10 us/div 451 -> 502-510 frames/s, 2 ch 10 us/div 354 -> 436 (0 drops), 1 us/div level, A53 ~85 % -> ~16 % |
 | fall-backs (step 8) | unit, a DHO804, 2026-11-13 (fork round 8): `compress k 1` in Peak, Average, HiRes, AC, 20 MHz, trigger AC/LF reject, zoom, FFT, decoder, spectrum, mask, zone, segments, XY, Single |
+| played window (`acq.play_window`) | unit, the DHO924S, 2026-12-09, RAM build at the head of #1022, off against on: 1 ch 10 us/div 973 -> 1,236 records used/s (x1.27), no crop refused, STOP and Single as with the switch off, 4 ch 10 us/div level (585 -> 584); a DHO804 (co-maintainer): 1 ch 10 us/div +20 %, no view slower; 1 ch 100 us/div and 1 ms/div, long runs, other depths and delays: not measured |
 | default on with this tree's code (DHO924S) | unit 2026-12-08 at head 05b4662ca: gains from 5 to 50 us/div and at 1 ms/div 1 M, losses at 100 and 200 us/div ("Where it gains"); the `gains` rule that leaves those raw: not yet verified on hardware |
 | floor 3 for short records (`K_MIN`) | unit, DHO924S 2026-12-09, main 900ebbe48 with #1022 and this change's key, `acq.play_window = on`, Display Auto: 1 ch 1 us/div k 3 7,957 records/s, k 1 5,739 (main 5,923, the fork 8,503); 1 ch 100 us/div k 1, 322. Not measured: 2 and 4 ch, other time bases, the played window off, a second unit (DHO804) |
 
@@ -380,6 +408,10 @@ on CH1 (and CH2), Normal edge trigger, Auto depth:
    Auto depth and 1 ms/div with 100 k and 1 M points, 2 ch 10 and 100 us/div, on against off: used/s, `compress k`
    and `filtered` of `:SYSTem:PIPeline:COUNt?`. Passes when every view uses at least as many records with it on
    (within the 2 % spread) and `filtered` is no higher; 100 us/div and slower at 100 k read `compress k 1`.
+6. The played window (default on, "Played window" above), with no `acq.play_window` line, against `acq.play_window =
+   off`: `:SYSTem:STATe?` shows `play lo L n N k K refused R` with R = 0 and K = `compress k` in a view that crops
+   (1 ch 10 us/div), the records a second within 3 % at 4 ch 10 us/div, a STOP, a pan and zoom of the stopped
+   record and a Single draw the whole record, and `dma timeouts` stays 0.
 
 ## Risks and open points
 

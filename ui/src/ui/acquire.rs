@@ -1009,10 +1009,10 @@ impl Ui {
         // whole, so a step whose batch is a little late kept the last picture (unit 2026-12-08: up to 15 % late steps
         // once every view drew the newest inside its batch). The merge that brings the batch replaces the stand-in
         // (`Pipe::merge` swaps its maps in): the record is drawn into the picture of that step once, and counted by
-        // the batch only (`StepTake::stood_in`). Not with several maps (`STAND_IN_MAPS`): there it cost more records
-        // than the late steps it saved were worth, and the step keeps the last picture until the merge.
+        // the batch only (`StepTake::stood_in`). Not with several maps (`STAND_IN_MAPS`: it cost more records than the
+        // late steps it saved), nor under the lock (`Pipe::locked`, #998: one record among a step's is the flicker).
         let maps = self.m.ch.iter().filter(|c| c.on).count() * if self.m.zoom { 2 } else { 1 };
-        let minimum = PERSIST[self.m.persist].1 == 0.0;
+        let minimum = PERSIST[self.m.persist].1 == 0.0 && !crate::drawpipe::pipe().is_some_and(|p| p.locked());
         let stand_in = tapped && take.stands_in(minimum, self.fast_ok() && self.m.acq != AcqMode::Average, maps);
         // the picture of this step is every frame of it (the fast path's and this record), cleared or aged once
         // before the first of them. Not for a record the workers draw: the merge that brings it renews the picture

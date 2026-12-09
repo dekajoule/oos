@@ -1087,7 +1087,10 @@ fn live_compression_plan_by_time_base() {
         let raw = s.clone();
         live_compress(&m, &mut s);
         let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
+        // the whole record: the played window (on by default) has its tests in `crop_tests`
+        crate::board::policy::compress::force_play_window(Some(false));
         let (b, r) = (batch_plan(&s, &p), batch_plan(&raw, &p));
+        crate::board::policy::compress::force_play_window(None);
         (b.compress, oos_hal::dho::seq::frame_bytes(&b, &p), b.frames, r.frames, p)
     };
     // every sample at 100 ns/div (below K_MIN), and where the raw read keeps pace with the recording
