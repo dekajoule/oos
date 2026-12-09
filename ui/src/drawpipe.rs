@@ -886,6 +886,8 @@ pub struct Pipe {
     cost: Arc<Mutex<Cost>>,
     /// steps in a row whose merge found every scan-out buffer in use (`merge`, at most `OUTPUT_HOLD` held)
     output_held: std::sync::atomic::AtomicU32,
+    /// the last admission aimed its batch at a step (the locked cadence, `locked`)
+    locked: std::sync::atomic::AtomicBool,
     /// how long a stopped step waits at most for a publication in progress (`PUBLISH_WAIT`; a test's own)
     publish_wait: std::time::Duration,
     /// tests: the waits of a stopped step for a publication in progress (`commit_stopped`)
@@ -957,6 +959,7 @@ impl Pipe {
             live: Default::default(),
             cost,
             output_held: Default::default(),
+            locked: Default::default(),
             publish_wait: PUBLISH_WAIT,
             #[cfg(test)]
             stop_waits: Default::default(),
@@ -1050,7 +1053,7 @@ impl Pipe {
             ledger.refuse(Owner::Contribution);
         }
         let share = match (at, ask.source, cost) {
-            (Some(_), Some(s), Some(_)) => (ledger::locked_share(ask.per_step), ask.help_ns.min(period), s.read_ns),
+            (Some(_), Some(s), Some(_)) => (ledger::LOCKED_SHARE, ask.help_ns.min(period), s.read_ns),
             _ => (ledger::STEP_SHARE, 0, 0),
         };
         let granted = ledger::ceiling(share, cap, ask.floor, workers, period, cost, backlog)
@@ -1065,9 +1068,10 @@ impl Pipe {
             let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
             let pre = draw.zip(ask.source).map(|(d, s)| s.ns().saturating_add(d));
             let aim = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre)).zip(draw);
-            let aim = aim.map(|(t, d)| ledger.step_for(t, d, (ask.per_step as u64, period)));
+            let aim = aim.map(|(t, d)| ledger.step_for(t, d));
             let deadline = at.zip(aim).map(|(at, (t, lead))| record::Record::deadlines(at, t, lead));
             let target = aim.map(|(t, _)| t);
+            self.locked.store(target.is_some(), Ordering::Relaxed);
             let id = (ledger.next_id(), at.map_or(0, |at| at.step), gen);
             r.aim(record::Record::new(id, target, deadline.unwrap_or_default(), self.steps))
         });

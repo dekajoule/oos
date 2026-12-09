@@ -43,7 +43,7 @@ fn pipe() -> (Pipe, &'static Counters) {
 /// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, a source of no time.
 fn ask(cap: u32, pool: usize, ahead: bool) -> crate::board::pipe::Ask {
     let source = Some(crate::board::pipe::Source { record_ns: 0, read_ns: 0 });
-    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, in_place: false, source, bytes: 0, help_ns: 0, per_step: 1 }
+    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, in_place: false, source, bytes: 0, help_ns: 0 }
 }
 
 /// `frames` acquired records fed as one batch, with `reserved` (None: charged as it is lent); the batch while the
@@ -1047,28 +1047,11 @@ fn the_source_time_is_the_first_record_and_the_read() {
 #[test]
 fn each_step_is_meant_for_one_batch_and_the_lead_is_smoothed() {
     let ledger = Ledger::new();
-    let one = (1, 30_000);
-    assert_eq!(ledger.step_for(11, 8_000, one), (11, 8_000), "the first: as asked");
-    assert_eq!(ledger.step_for(11, 16_000, one), (12, 9_000), "the same step asked again: the next; an eighth closer");
-    assert_eq!(ledger.step_for(11, 9_000, one).0, 13);
-    assert_eq!(ledger.step_for(20, 9_000, one).0, 20, "a later step as asked: none skipped beyond it");
-    assert_eq!(ledger.step_for(21, 9_000, one).0, 21);
-}
-
-// Break it catches (#998, two batches a step): a third batch aimed at a step that has its two, or the second of a step
-// not aimed at it; the first of two not half a step earlier than the second (their reads at one slot, so that the
-// second reads late or not in its step), or a later step not as asked.
-#[test]
-fn two_batches_a_step_are_meant_for_it_half_a_step_apart() {
-    let ledger = Ledger::new();
-    let two = (2, 30_000);
-    assert_eq!(ledger.step_for(11, 8_000, two), (11, 8_000 + 15_000), "the first of step 11: half a step earlier");
-    assert_eq!(ledger.step_for(11, 8_000, two), (11, 8_000), "the second of step 11");
-    assert_eq!(ledger.step_for(11, 8_000, two), (12, 8_000 + 15_000), "step 11 has its two: the first of 12");
-    assert_eq!(ledger.step_for(12, 8_000, two), (12, 8_000), "the second of 12");
-    assert_eq!(ledger.step_for(20, 8_000, two), (20, 8_000 + 15_000), "a later step as asked, its first");
-    assert_eq!(ledger.step_for(20, 8_000, (1, 30_000)), (21, 8_000), "one a step from now: the next step");
-    assert_eq!(ledger.step_for(21, 8_000, two), (22, 8_000 + 15_000), "two again: a step of its own, its first");
+    assert_eq!(ledger.step_for(11, 8_000), (11, 8_000), "the first: as asked");
+    assert_eq!(ledger.step_for(11, 16_000), (12, 9_000), "the same step asked again: the next; an eighth closer");
+    assert_eq!(ledger.step_for(11, 9_000).0, 13);
+    assert_eq!(ledger.step_for(20, 9_000).0, 20, "a later step as asked: none skipped beyond it");
+    assert_eq!(ledger.step_for(21, 9_000).0, 21);
 }
 
 /// `pipe()` showing the software Average.
@@ -1292,7 +1275,7 @@ fn the_merge_waits_for_a_due_batch_only_and_within_the_steps_room() {
     // a first record of 3.1 s: whole after step 12 begins, meant for step 13
     let (later, fed) = admit_and_feed_after(&pipe, c, 10, 3_100 * MS);
     assert_eq!(later.target, Some(13));
-    assert!(pipe.aimed(), "an aimed batch in flight: no stand-in for it (`Ui::step_commit`)");
+    assert!(pipe.locked(), "an aimed batch admitted: no stand-in (`Ui::step_commit`)");
     step_11(steps);
     assert!(!pipe.await_due(0));
     assert_eq!(ledger.merge_waits(), (0, 0), "not due in step 11: no wait");
@@ -1310,7 +1293,7 @@ fn the_merge_waits_for_a_due_batch_only_and_within_the_steps_room() {
     assert_eq!((got.frames, got.target), (10, Some(13)), "shown in its step");
     assert_eq!(ledger.lateness(), (0, 0), "not late");
     let (_, free) = admit_and_feed_free(&pipe, c, 5);
-    assert!(!pipe.aimed(), "none aimed in flight: the stand-in as before");
+    assert!(!pipe.locked(), "the last admission not aimed: the stand-in as before");
     drop(free);
     // due in step 11 (planned whole by its start), never drawn: no room (the step's own 2.2 s), the output full,
     // then a wait of 20 ms (the step's own 1,979 ms) that ends without it

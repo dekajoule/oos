@@ -46,8 +46,10 @@ impl Pipe {
         }
     }
 
-    /// A batch in flight was aimed at a step (its record froze a deadline: the locked cadence).
-    pub fn aimed(&self) -> bool {
-        Mail::lock(&self.mail).flight.iter().any(|f| f.1 > 0)
+    /// The last batch admitted was aimed at a step (the locked cadence): a step whose batch is late keeps its picture
+    /// (`Ui::step_commit`). Not the batches in flight: a late one, or one fed without a target (the step clock being
+    /// written at its admission), let the newest record stand in alone on the DHO924S (2026-12-09).
+    pub fn locked(&self) -> bool {
+        self.locked.load(std::sync::atomic::Ordering::Relaxed)
     }
 }

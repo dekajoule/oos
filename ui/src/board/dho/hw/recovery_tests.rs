@@ -48,10 +48,18 @@ impl Bus for Bar {
     }
 }
 struct Stream(sim::Stream, Rc<RefCell<Fault>>);
+
+thread_local! {
+    /// the C2H transfers so far on this test's thread, and how many there were when a batch was fed (`Admit::feed`)
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FED_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut f = self.1.borrow_mut();
         f.reads += 1;
+        READS.with(|r| r.set(f.reads));
         if f.fail_la && f.la {
             f.la_errors += 1;
             return Err(std::io::ErrorKind::TimedOut.into());
@@ -777,6 +785,7 @@ impl crate::board::pipe::Workers for Admit {
         None
     }
     fn feed(&self, f: crate::board::pipe::Feed) {
+        FED_AT.with(|a| a.set(Some(READS.with(|r| r.get()))));
         self.fed.lock().unwrap().push(f.newest);
         self.gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Hoard(self.c).feed(f)
@@ -825,7 +834,9 @@ fn the_admitted_newest_of_a_fed_batch_is_marked_and_its_number_kept() {
 
 // Break it catches (draw-pipeline plan, step 3c): the newest record of a live-compressed batch, whose raw read stands
 // for it as the screen's record, left out of its batch for the screen to draw ahead of the others (the early-newest
-// route), or its raw read no longer the record queued for the screen's readers.
+// route), or its raw read no longer the record queued for the screen's readers. And (#998) the raw read and its decode
+// before the batch goes to the workers: some 2 ms every fifth of a second that made a step's batch late (Dots Auto on
+// the DHO924S: 16 % of the steps late).
 #[test]
 fn a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record() {
     let (mut l, f) = fixture();
@@ -841,6 +852,8 @@ fn a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record() {
     let _workers = crate::board::pipe::stand_in(w);
     l.pass();
     assert_eq!(f.borrow().reads, 2, "the batch, then its newest frame raw");
+    assert_eq!(FED_AT.with(|a| a.get()), Some(1), "fed after the batch's read, before the raw read");
+    assert!(l.batch.fresh.as_ref().is_some_and(|f| f.3), "the batch as read: its newest read raw");
     let frames = l.batch.fresh.as_ref().map_or(0, |f| f.2 as usize);
     assert!(frames > 1, "a batch for the workers");
     assert_eq!(w.fed.lock().unwrap().clone(), vec![Some((frames - 1, 3))], "the newest in the workers' range");

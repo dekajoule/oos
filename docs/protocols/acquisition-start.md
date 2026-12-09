@@ -454,13 +454,7 @@ second on the DHO924S against 1,194 with the fill before (2026-12-08). A batch a
 granted the workers' whole step (`ledger::LOCKED_SHARE`; its fill and read run while the batch before is drawn), and its
 read ends an eighth of a step before the workers' deadline (`ledger::way_ns`: the intake, which that deadline does not
 plan, and the drawing's scatter). In the cadence model: Dots On 28 a step (the 4 MB read), a view the workers bound
-14 % more records, none late; not yet verified on hardware. Where one batch's records are bound by the read (Dots On at
-the reference view: 26 a batch, the 4 MB read; 843 a second locked on the DHO924S, 2026-12-09, against some 1,200
-unlocked), a step takes two equal batches half a step apart (`ReadCost::split`, `Ask::per_step`,
-`Ledger::step_for`): each of the records whose way after the read before (to the ring's start, its fill and the
-read, as measured on the batches before) fits half the step with a thirty-second to spare, and at most half what the
-workers grant a step, where two carry more records a step than one by a sixteenth. In the cadence model Dots On 2 x 17
-records a picture, 1,105 a second, none late; one batch elsewhere; not yet verified on hardware.
+14 % more records, none late; not yet verified on hardware.
 
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the
