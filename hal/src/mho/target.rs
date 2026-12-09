@@ -64,9 +64,12 @@ fn limits() -> Limits {
         max_srate: [4e9, 2e9, 1e9],
         max_mem: [100_000_000, 50_000_000, 25_000_000],
         max_mem_la: [25_000_000, 12_500_000, 10_000_000],
-        // generator 1 (afg.rs); 10 MHz **assumed** for every shape. DC keeps a frequency too: the
-        // generator page clamps its frequency to this (0 crashed oos-ui on an MHO98, mho-dev-35, issue #4)
-        afg_max_hz: AfgMax { sine: 10e6, square: 10e6, ramp: 10e6, pulse: 10e6, noise: 10e6, dc: 10e6, arb: 10e6 },
+        // both generators (afg.rs). **Verified on the unit** (an MHO954, issue #4, 50 ohm inline, 1 Vpp): sine to
+        // 100 MHz on both generators and square, ramp and pulse to 25 MHz on generator 1, each at the frequency set;
+        // the amplitude falls by about 20 % at 100 MHz. **Assumed**: 10 MHz for noise and arbitrary waves. DC keeps a
+        // frequency too: the generator page clamps its frequency to this (0 crashed oos-ui on an MHO98, mho-dev-35,
+        // issue #4)
+        afg_max_hz: AfgMax { sine: 100e6, square: 25e6, ramp: 25e6, pulse: 25e6, noise: 10e6, dc: 10e6, arb: 10e6 },
         adc_clock_hz: 2e9,
         afg_clock_hz: super::afg::CLOCK_HZ,
     }

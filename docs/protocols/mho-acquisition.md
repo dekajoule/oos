@@ -1512,6 +1512,14 @@ off left generator 1 unchanged (1.036 Vpp).
 - Frequency: a phase step through the waveform memory, f / 250 MHz x (2^51 - 1), low 32 bits in 0x130028, the rest
   in 0x13002c (1 kHz: 0x2_18def416). Noise: 0x13006c = 1 and the step fixed at 0x20_00000000 (one sample per clock).
   0x13007c = 1 with square, 0 with every other shape; the square's duty cycle changed none of the words of 0x130000.
+- Highest frequency per shape. **Verified on the unit** (an MHO954, issue #4, mho-dev-95 with the caps raised in
+  `/oos/limits.conf`, 1 Vpp, an inline 50 ohm terminator, CH1 at 100 mV/div): a sine on both generators at 10, 50 and
+  100 MHz, each at the frequency set and clean, with 488 to 490 mV peak to peak at 10 MHz, 441 to 448 mV at 50 MHz and
+  391 to 399 mV at 100 MHz (the terminator halves the amplitude; the fall is about 20 % at 100 MHz); generator 1's
+  sine at 25 MHz 470 mV; its square at 10 and 25 MHz 600 and 581 mV with ringing on the flat parts (rise 3.5 and 4.9
+  ns), its ramp 470 and 467 mV and its pulse 597 and 576 mV at the same frequencies, all at the frequency set. Not
+  measured: any shape above 25 MHz except the sine, noise and the arbitrary wave above 10 MHz. From mho-dev-96 the
+  caps are 100 MHz for the sine, 25 MHz for square, ramp and pulse, 10 MHz for the rest, for both generators.
 - Waveform memory: 0x100000 to 0x107ffc (generator 2: 0x200000), 16384 signed 16-bit samples, two per word (the
   earlier one in bits 15:0), one period at full scale; the amplitude word and the scale words 0x130048 and 0x13004c
   scale it. It reads back 0. **Verified on the unit** (hp197's MHO98, mho-dev-37, generator 1 into CH1 at 1 MOhm): with

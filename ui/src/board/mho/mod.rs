@@ -241,6 +241,11 @@ impl Board for Mho {
         match g.wave {
             crate::model::AFG_DC => m.dc,
             crate::model::AFG_NOISE => m.noise,
+            // the order of AFG_WAVES: Sine, Square, Ramp, Pulse, Noise, DC, Arb
+            0 => m.sine,
+            2 => m.ramp,
+            3 => m.pulse,
+            6 => m.arb,
             _ => m.square,
         }
     }
@@ -356,5 +361,23 @@ fn log_panel(pieces: &[panel::Piece]) {
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(PANEL_LOG) {
         let _ = f.write_all(text.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Break it catches: every shape taking the square's limit again, or a limit in the wrong place of AFG_WAVES.
+    #[test]
+    fn the_generator_limit_follows_the_shape() {
+        let m = oos_hal::model::platform().limits.afg_max_hz;
+        for (wave, hz) in [(0, m.sine), (1, m.square), (2, m.ramp), (3, m.pulse), (4, m.noise), (5, m.dc), (6, m.arb)] {
+            let g = GenCh { wave, ..GenCh::STANDARD };
+            assert_eq!(Mho.gen_max_hz(&g), hz, "{}", crate::model::AFG_WAVES[wave]);
+        }
+        // the limits measured on a unit (issue #4): a sine to 100 MHz, the other shapes to 25 MHz
+        assert!(m.sine >= 100e6 && m.square >= 25e6 && m.ramp >= 25e6 && m.pulse >= 25e6);
+        assert!(m.sine > m.square);
     }
 }
