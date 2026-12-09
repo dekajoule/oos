@@ -164,15 +164,15 @@ fn random_planes_merge_to_the_whole_fold() {
 
 #[test]
 fn a_record_over_part_of_the_screen() {
-    check(0x51, 800, &[300..520]);
+    check(0x51, 800, std::slice::from_ref(&(300..520)));
     check(0x52, 800, &[10..20, 240..250]);
 }
 
 #[test]
 fn a_band_edge_on_the_last_column() {
     // 730 = 3 * 243 + 1: the last band is the last column alone.
-    check(0x61, 730, &[0..730]);
-    check(0x62, 730, &[729..730]);
+    check(0x61, 730, std::slice::from_ref(&(0..730)));
+    check(0x62, 730, std::slice::from_ref(&(729..730)));
     check(0x63, 730, &[700..730, 0..1]);
 }
 
