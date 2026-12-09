@@ -183,15 +183,20 @@ pub fn begin(
     report: &Report,
     miss: Miss,
 ) -> Start {
-    begin_with(path, setting, build, sha256, update_trial_open, report, miss, &write_durable)
+    begin_with(path, setting, Running { build, sha256 }, update_trial_open, report, miss, &write_durable)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The running build as the receipt names it: its id and the SHA-256 of its image.
+#[derive(Clone, Copy)]
+struct Running<'a> {
+    build: &'a str,
+    sha256: [u8; 32],
+}
+
 fn begin_with(
     path: &Path,
     setting: Setting,
-    build: &str,
-    sha256: [u8; 32],
+    Running { build, sha256 }: Running<'_>,
     update_trial_open: bool,
     report: &Report,
     miss: Miss,
@@ -280,6 +285,7 @@ mod tests {
     use crate::bootcard::Source;
 
     const SHA: [u8; 32] = [7; 32];
+    const RUNNING: Running<'static> = Running { build: "b2", sha256: SHA };
 
     fn report(timing: Option<Timing>, max: Timing) -> Report {
         Report { timing, clock: Some(50_000_000), max: Some(max), source: Source::Ios }
@@ -384,7 +390,7 @@ mod tests {
         let p = d.join("cardmode");
         let sdr = report(Some(Timing::Hs), Timing::Sdr104);
         let begin = |p: &Path, w: &dyn Fn(&Path, &[u8]) -> io::Result<()>| {
-            begin_with(p, Setting::Sdr104, "b2", SHA, false, &sdr, Miss::Fresh, &w)
+            begin_with(p, Setting::Sdr104, RUNNING, false, &sdr, Miss::Fresh, &w)
         };
         // the write fails (torn: nothing published), or publishes and fails the directory sync: no switch
         let eio = || io::Error::from_raw_os_error(libc::EIO);
@@ -406,8 +412,7 @@ mod tests {
         assert_eq!(begin(&p, &write_durable), Start::Trial { attempt: 2 });
         // a start that stays at high speed writes nothing
         std::fs::remove_file(&p).unwrap();
-        let hs =
-            begin_with(&p, Setting::Hs, "b2", SHA, false, &sdr, Miss::Fresh, &|_: &Path, _: &[u8]| panic!("write"));
+        let hs = begin_with(&p, Setting::Hs, RUNNING, false, &sdr, Miss::Fresh, &|_: &Path, _: &[u8]| panic!("write"));
         assert_eq!(hs, Start::StayHs);
         std::fs::write(&p, "build b2\n").unwrap();
         assert_eq!(begin(&p, &write_durable), Start::StayHs);
