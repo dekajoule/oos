@@ -117,6 +117,10 @@ impl Fill {
     /// (`full_us`), the time a fill went on is some this many a look.
     pub const LOOK_US: u64 = 200;
 
+    /// The time between two looks at the stop request in a fill (`acquire_batch_planned`), as in the wait for the
+    /// first trigger (every 20 polls of 500 us).
+    pub const STOP_LOOK_US: u64 = 10_000;
+
     /// How long after the first frame the fill ends while the ring holds `count` frames.
     pub fn end_us(&self, count: u32) -> u64 {
         let read_us = (count as u64).saturating_mul(self.frame_ns) / 1000;
@@ -134,7 +138,9 @@ impl Fill {
 /// then (us), after the wait for the first trigger and before the wait for more frames. A caller whose read is due at
 /// a time of its own plans the fill from that time, whatever the first trigger took. `idle` is called at each look at
 /// the ring with the time left of the fill then (us, `Fill::end_us` of the frames in it) and the frames in it: work it
-/// does that takes longer moves the read.
+/// does that takes longer moves the read. `stop()` is looked at every `Fill::STOP_LOOK_US` of the fill as well: a yes
+/// ends the fill there and the frames in the ring are read (the wait for the first trigger ends with
+/// `Err(NEW_SETTINGS)` instead).
 pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     st: &mut State,
     s: &Settings,
@@ -165,7 +171,18 @@ pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock
     let t = clock.now_us();
     let fill = fill(t);
     let mut count = bar.rd(0x4010).wrapping_add(1).min(nf);
+    let mut look = t + Fill::STOP_LOOK_US;
     while fill.goes_on(clock.now_us() - t, count, nf) {
+        // a stop request ends the fill, not the batch: the frames in the ring are read, the first one is complete
+        // (as the fork's fill does, its `fill_count`), and a held fill no longer runs out its step
+        let now = clock.now_us();
+        if now >= look {
+            if stop() {
+                log(format!("fill cut by a stop request after {:.1} ms", (now - t) as f64 * 1e-3));
+                break;
+            }
+            look = now + Fill::STOP_LOOK_US;
+        }
         if !idle(fill.end_us(count).saturating_sub(clock.now_us() - t), count) {
             clock.sleep_us(Fill::LOOK_US);
         }

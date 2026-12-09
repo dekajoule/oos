@@ -267,6 +267,40 @@ fn idle_work_that_fits_the_time_left_keeps_a_held_fill_at_its_slot() {
     assert!((end..=end + 250).contains(&fill_us), "{} frames, read {} us after the first, due {}", count, fill_us, end);
 }
 
+// Break it catches (PR #1022 review): a held fill that does not look at the stop request and runs out its whole step
+// before the read after a STOP or new settings.
+#[test]
+fn a_stop_request_ends_a_held_fill_and_reads_the_ring() {
+    let s = Settings { tdiv: 1e-6, frames: 10, window: None, ..Settings::default() };
+    let mut st = State::handover(1, None);
+    let p = st.configure(&s, None, None).unwrap().1;
+    // a trigger every 20 ms; the fill is held for 150 ms, the stop request comes 30 ms after the first trigger
+    let (u, mut bar, mut c2h, mut clock) = unit(scene(&p, 20_000));
+    let mut dma = DmaBuf::new();
+    let fill = |_| Fill { wait_us: 150_000, hold: true, frame_ns: 0, least_us: 0, full_us: 0 };
+    let stop_at = FIRST_TRIGGER_US + 30_000;
+    let r = acquire_batch_planned(
+        &mut st,
+        &s,
+        &p,
+        &mut bar,
+        &mut c2h,
+        &mut dma,
+        &mut clock,
+        false,
+        fill,
+        |_| {},
+        || u.borrow().now_us() >= stop_at,
+        |_, _| false,
+    );
+    let count = r.expect("the frames in the ring are read");
+    assert!((1..10).contains(&count), "{} frames", count);
+    let (ready_us, readout_us) = ready_and_readout_us(&u.borrow().trace);
+    let fill_us = readout_us - ready_us;
+    let cut_us = stop_at - ready_us;
+    assert!((cut_us..=cut_us + 10_500).contains(&fill_us), "read {} us after the first, stop at {}", fill_us, cut_us);
+}
+
 fn ready_and_readout_us(events: &[Event]) -> (i128, i128) {
     let mut trace = events.iter();
     let ready_us = trace
