@@ -1100,18 +1100,8 @@ fn live_compression_plan_by_time_base() {
     {
         assert_eq!(plan(tdiv, two).0, 1, "{tdiv} s/div, two channels {two}");
     }
-    // 1 channel at 1 us/div: k 3, `K_MIN` (7,957 records/s against 5,739 raw on the DHO924S with the played window),
-    // 2 us/div k 6; 2 channels at 5 us/div: k 7, a large raw frame (`compress::k_min`)
-    for (tdiv, two) in [
-        (1e-6, false),
-        (2e-6, false),
-        (5e-6, false),
-        (10e-6, false),
-        (50e-6, false),
-        (5e-6, true),
-        (10e-6, true),
-        (100e-6, true),
-    ] {
+    // 1 ch 1 and 2 us/div: k 3 (`K_MIN`) and 6 (`hw::compress_tests`); 2 ch 5 us/div: k 7, a large raw frame
+    for (tdiv, two) in [(5e-6, false), (10e-6, false), (50e-6, false), (5e-6, true), (10e-6, true), (100e-6, true)] {
         let (k, fb, frames, raw_frames, p) = plan(tdiv, two);
         let per_column = p.rate as f64 * tdiv * 10.0 / crate::board::policy::compress::SCREEN_COLUMNS;
         assert!(k >= crate::board::policy::compress::K_MIN, "{} s/div: k {}", tdiv, k);

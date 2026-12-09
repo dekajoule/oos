@@ -330,8 +330,9 @@ off.
   `compressed_slow_batches_keep_every_record_at_the_trigger_point`: frame 0 of a batch of pairs is checked at the
   trigger point; at 1 ms/div, 100 k and 1 M points, the loop on the simulated unit leaves no record out with
   compression on (it left out every second one before) and never more than with it off.
-- `ui/src/board/dho/hw/tests.rs` `live_compression_plan_by_time_base`: k, frame bytes and frames per batch from 1 us/div to
-  1 ms/div, 1 and 2 channels; off at 100 ns/div, in Single, above 1 M.
+- `ui/src/board/dho/hw/tests.rs` `live_compression_plan_by_time_base`: k, frame bytes and frames per batch from 5 us/div to
+  1 ms/div, 1 and 2 channels; off at 100 ns/div, in Single, above 1 M. `hw::compress_tests`: the floors by frame size,
+  k 3 at 1 ch 1 us/div and 2 ch 2 us/div, k 6 at 1 ch 2 us/div, 4 ch 5 us/div raw.
 - `live_compression_dots_match_raw_in_every_batch_record`: plans and draws three synthetic records, with a raw
   reference for each Dots On record and compressed Auto and Vectors controls.
 - `live_compression_auto_marks_require_raw_at_every_supported_view`: checks every timebase and depth for one through
