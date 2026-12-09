@@ -92,7 +92,7 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
 ) -> Result<u32, Error> {
     let fill = |_| Fill { wait_us: wait_ms * 1000, hold: false, frame_ns: 0, least_us: 0 };
     let mut idle = idle;
-    acquire_batch_planned(st, s, p, bar, c2h, dma, clock, armed, fill, log, stop, |_| idle())
+    acquire_batch_planned(st, s, p, bar, c2h, dma, clock, armed, fill, log, stop, |_, _| idle())
 }
 
 /// The wait for further frames after the first one of a batch (`acquire_batch_planned`): `wait_us` from the first,
@@ -120,8 +120,8 @@ impl Fill {
 /// `acquire_batch_on` whose fill is planned when the first frame is there: `fill` is called once, with `clock`'s time
 /// then (us), after the wait for the first trigger and before the wait for more frames. A caller whose read is due at
 /// a time of its own plans the fill from that time, whatever the first trigger took. `idle` is called at each look at
-/// the ring with the time left of the fill then (us, `Fill::end_us` of the frames in it): work it does that takes
-/// longer moves the read.
+/// the ring with the time left of the fill then (us, `Fill::end_us` of the frames in it) and the frames in it: work it
+/// does that takes longer moves the read.
 pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     st: &mut State,
     s: &Settings,
@@ -134,7 +134,7 @@ pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock
     fill: impl FnOnce(u64) -> Fill,
     mut log: impl FnMut(String),
     stop: impl Fn() -> bool,
-    mut idle: impl FnMut(u64) -> bool,
+    mut idle: impl FnMut(u64, u32) -> bool,
 ) -> Result<u32, Error> {
     let bar = &mut Grouped(bar);
     let nf = frames(s, p);
@@ -153,7 +153,7 @@ pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock
     let fill = fill(t);
     let mut count = bar.rd(0x4010).wrapping_add(1).min(nf);
     while (count < nf || fill.hold) && clock.now_us() - t < fill.end_us(count) {
-        if !idle(fill.end_us(count).saturating_sub(clock.now_us() - t)) {
+        if !idle(fill.end_us(count).saturating_sub(clock.now_us() - t), count) {
             clock.sleep_us(200);
         }
         count = bar.rd(0x4010).wrapping_add(1).clamp(1, nf);

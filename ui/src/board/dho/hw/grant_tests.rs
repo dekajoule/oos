@@ -776,26 +776,26 @@ fn the_planned_fill_is_what_is_left_to_the_slot() {
     let held = |wait_us, frame_ns| Fill { wait_us, hold: true, frame_ns, least_us: plan::FILL_MIN_US };
     let cold = (2_000, 0);
     let no_target = Fill { wait_us: rule, hold: false, frame_ns: 0, least_us: 0 };
-    assert_eq!(plan::planned_fill(&fast, None, 7, cold, STEP_US), no_target, "no target: the rule");
+    assert_eq!(plan::planned_fill(&fast, None, 7, cold, (STEP_US, 1)), no_target, "no target: the rule");
     // due at 31 ms, the first record at 3 ms, a read of 2 ms: 26 ms, held
-    assert_eq!(plan::planned_fill(&fast, Some(31_000), 3_000, cold, STEP_US), held(26_000, 0));
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 3_000, cold, (STEP_US, 1)), held(26_000, 0));
     // the same slot with the first record 9 ms late: the fill is shorter by that, the read stays at the slot
-    assert_eq!(plan::planned_fill(&fast, Some(31_000), 12_000, cold, STEP_US), held(17_000, 0));
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 12_000, cold, (STEP_US, 1)), held(17_000, 0));
     let least = held(plan::FILL_MIN_US, 0);
-    assert_eq!(plan::planned_fill(&fast, Some(31_000), 40_000, cold, STEP_US), least, "past due: the least");
+    assert_eq!(plan::planned_fill(&fast, Some(31_000), 40_000, cold, (STEP_US, 1)), least, "past due: the least");
     let most = held(plan::SLOT_MAX_US, 0);
-    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, cold, STEP_US), most, "far due: the most");
+    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, cold, (STEP_US, 1)), most, "far due: the most");
     // a step longer than the most (a 20 Hz panel: 150 ms) is the most: a batch aimed a step ahead takes its step, so
     // one aim a batch does not run ahead of the steps
-    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, cold, 150_000), held(150_000, 0), "a long step");
+    assert_eq!(plan::planned_fill(&fast, Some(1_000_000), 0, cold, (150_000, 1)), held(150_000, 0), "a long step");
     // a read of 0.3 ms a record: the slot 28 ms after the first record, less 0.3 ms for each record in the ring, so
     // that with 40 the fill ends at 16 ms and their read at the slot; not below the least
-    let f = plan::planned_fill(&fast, Some(31_000), 3_000, (0, 300_000), STEP_US);
+    let f = plan::planned_fill(&fast, Some(31_000), 3_000, (0, 300_000), (STEP_US, 1));
     assert_eq!(f, held(28_000, 300_000));
     assert_eq!((f.end_us(1), f.end_us(40), f.end_us(100)), (27_700, 16_000, plan::FILL_MIN_US));
     // a record as long as the rule's wait has no slot and no fill
     let none = Fill { wait_us: 0, hold: false, frame_ns: 0, least_us: 0 };
-    assert_eq!(plan::planned_fill(&p(5e-3), Some(31_000), 0, (0, 0), STEP_US), none);
+    assert_eq!(plan::planned_fill(&p(5e-3), Some(31_000), 0, (0, 0), (STEP_US, 1)), none);
 }
 
 // Break it catches (#998): a read cost that keeps another settings' reads, plans the mean alone (half the reads late),
@@ -822,14 +822,14 @@ fn the_read_cost_follows_the_reads_of_its_settings() {
 #[test]
 fn the_thread_draws_in_its_fill_where_a_frame_fits_and_tells_its_time() {
     let mut c = plan::ReadCost::default();
-    assert_eq!(c.ask(1, 30_000), (plan::ReadCost::COLD_US, 0, u32::MAX), "cold");
+    assert_eq!(c.ask(1, 30_000, 99), (plan::ReadCost::COLD_US, 0, u32::MAX, 1), "cold");
     // a fill of 10 ms and a read of 15 ms: 25 ms, less twice the least fill
     c.took(1, 15_000, 30, 10_000);
-    assert_eq!(c.ask(1, 30_000), (500, 25_000 - 2 * plan::FILL_MIN_US, u32::MAX), "no way measured yet");
-    assert_eq!(c.ask(2, 30_000).1, 0, "other settings");
+    assert_eq!(c.ask(1, 30_000, 99), (500, 25_000 - 2 * plan::FILL_MIN_US, u32::MAX, 1), "no way measured yet");
+    assert_eq!(c.ask(2, 30_000, 99).1, 0, "other settings");
     let mut long = plan::ReadCost::default();
     long.took(1, 15_000, 30, 40_000);
-    assert_eq!(long.ask(1, 30_000).1, 30_000 - 2 * plan::FILL_MIN_US, "at most the step");
+    assert_eq!(long.ask(1, 30_000, 99).1, 30_000 - 2 * plan::FILL_MIN_US, "at most the step");
     // a frame of 0.7 ms: drawn with 0.9 ms left, not with less
     assert!(plan::helps(900, Some(700_000)) && !plan::helps(899, Some(700_000)));
     assert!(!plan::helps(1_000_000, None), "no cost measured: no drawing");
@@ -857,4 +857,44 @@ fn a_batch_arms_no_more_records_than_its_read_fits_in_the_step() {
     c.prep(Some(4_000), 10_000);
     assert_eq!(c.frames(1, 30_800), 26);
     assert_eq!(c.frames(2, 30_800), u32::MAX, "other settings");
+}
+
+// Break it catches (#998, the owner's choice of 2026-12-09: K equal batches a step): one batch a step where its records
+// are bound by the plan (the 4 MB read) and two a step apart carry more (Dots On at the reference view: 26 a batch, 845
+// a second against some 1,200 unlocked); K where one carries as many; records beyond what the read, the ring's way or
+// the workers' grant fit in a K-th of the step; a flip back and forth on a near tie; or K guessed before the read, the
+// way and a grant are measured.
+#[test]
+fn a_step_takes_k_batches_where_they_carry_more_records() {
+    let mut c = plan::ReadCost::default();
+    assert_eq!(c.split(1, 30_800, 26), (1, u32::MAX), "nothing measured: one batch, unbounded");
+    // a read of 0.6 ms a record, 1 ms from the read before to the fill, the ring from 0.6 ms after it at 0.2 ms a record
+    c.took(1, 15_600, 26, 5_000);
+    c.prep(Some(1_000), 0);
+    c.ring(Some(600), 200_000);
+    assert_eq!(c.split(1, 30_800, 26), (1, 43), "nothing granted yet: one batch as `frames`");
+    c.granted(26, (26, 1));
+    // one: 26 (the plan); two: the way (14.92 - 0.6) / 0.8 = 17 each, the read (15.4 - 1 - 2) / 0.6 = 20; three: 11
+    assert_eq!(c.split(1, 30_800, 26), (2, 17), "two of 17 against one of 26");
+    assert_eq!((c.per_step, c.split(1, 30_800, 33)), (2, (2, 17)), "a near tie (one of 33) keeps two");
+    assert_eq!(c.split(2, 30_800, 26), (1, u32::MAX), "other settings: cold");
+    c.took(1, 15_600, 26, 5_000);
+    c.prep(Some(1_000), 0);
+    c.ring(Some(600), 200_000);
+    c.granted(26, (26, 1));
+    // the workers grant 30 of 40 a step: two of at most 15
+    c.granted(30, (40, 1));
+    assert_eq!(c.split(1, 30_800, 26), (2, 15), "half the workers' grant a batch");
+    c.granted(26, (40, 1));
+    assert_eq!(c.split(1, 30_800, 26), (1, 43), "two of 13 carry no more than one of 26: one, as `frames`");
+    // a grant of all that was asked does not lower what the workers draw a step
+    c.granted(10, (10, 2));
+    assert_eq!(c.split(1, 30_800, 26), (1, 43));
+    // bound by the ring (a record every 16 ms): one
+    let mut slow = plan::ReadCost::default();
+    slow.took(1, 2_400, 2, 25_000);
+    slow.prep(Some(17_000), 0);
+    slow.ring(Some(500), 16_000_000);
+    slow.granted(2, (50, 1));
+    assert_eq!(slow.split(1, 30_800, 50).0, 1, "the ring bounds: one batch");
 }

@@ -157,10 +157,11 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
 ) {
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
-    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000);
+    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000, next.frames);
     let reserved = match admitting(&next, false) {
         Some(x) => match admit(&next, p, x, (true, read)) {
             Some((frames, r)) => {
+                armed.read.granted(frames, (asked(&next, read.2), read.3));
                 next.frames = frames;
                 r
             }
@@ -237,6 +238,15 @@ pub(super) fn fill_wait_ms(p: &hz::Params) -> u64 {
 #[cfg(any(target_os = "linux", test))]
 pub(super) const FILL_MIN_US: u64 = 4_000;
 
+/// The share of each of K batches' K-th of a step kept free of their way (`ReadCost::split`): the read in it is planned
+/// with twice its deviation already, and a read late by more makes the next batches smaller (`ReadCost::late_us`).
+#[cfg(any(target_os = "linux", test))]
+const SPARE: u64 = 64;
+
+/// Most batches a step takes (`ReadCost::split`): three, each a third of a step of 30.8 ms (10 ms) apart.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const PER_STEP_MAX: u32 = 3;
+
 /// Longest fill planned against a slot (`planned_fill`), unless a screen step is longer: two of the rule's waits,
 /// more than a step at 25 Hz and up, so a batch armed early waits for its step's slot instead of reading early. A
 /// longer step (a panel below some 60 Hz) raises it to the step, so a batch aimed a step ahead takes at least that
@@ -250,8 +260,8 @@ pub(super) const SLOT_MAX_US: u64 = 2 * FILL_MS * 1000;
 /// that a late first record shortens the fill instead of moving the read. The fill then ends the planned read
 /// (`read`: `ReadCost::plan`, a fixed time and one a record) before that, at the batch's slot, and holds to it when the
 /// ring is full sooner, so the batch reads at the same place in every step and holds the records of one step's time
-/// (at least `FILL_MIN_US`; the slot at most `SLOT_MAX_US`, or the step `step_us` where that is longer, after the
-/// first record). The read of the records in the ring is taken off as they come (`seq::Fill::end_us`): a read as long
+/// (at least `FILL_MIN_US`, a `per_step`-th of it where a step takes that many batches (`ReadCost::split`); the slot at
+/// most `SLOT_MAX_US`, or the step `step_us` where that is longer, after the first record). The read of the records in the ring is taken off as they come (`seq::Fill::end_us`): a read as long
 /// as its records (live compression, where the FPGA plays every sample) does not take a fill planned with the read of a
 /// smaller batch past the slot. Without a target (no admission, no published step clock), or where one record lasts as
 /// long as the rule's wait (`fill_wait_ms` is 0), the rule as before: 25 ms, or none, not held.
@@ -261,69 +271,88 @@ pub(super) fn planned_fill(
     due_us: Option<u64>,
     now_us: u64,
     read: (u64, u64),
-    step_us: u64,
+    (step_us, per_step): (u64, u32),
 ) -> seq::Fill {
     let rule = fill_wait_ms(p) * 1000;
     let (fixed_us, frame_ns) = read;
     match due_us {
         Some(due) if rule > 0 => {
-            let most = SLOT_MAX_US.max(step_us);
+            let (least, most) = (FILL_MIN_US / per_step.max(1) as u64, SLOT_MAX_US.max(step_us));
             let left = due.saturating_sub(now_us).saturating_sub(fixed_us);
-            seq::Fill { wait_us: left.clamp(FILL_MIN_US, most), hold: true, frame_ns, least_us: FILL_MIN_US }
+            seq::Fill { wait_us: left.clamp(least, most), hold: true, frame_ns, least_us: least }
         }
         _ => seq::Fill { wait_us: rule, hold: false, frame_ns: 0, least_us: 0 },
     }
 }
 
 /// One batch's fill against its slot (`planned_fill`): the source's deadline on the acquisition thread's clock, taken
-/// once when the acquisition is called, the read planned then, and a held fill with its first record's time, after
-/// whose end the rest of the call is the read (`read_done`).
+/// once when the acquisition is called, the read planned then, the batches its step takes, and a held fill with its
+/// first record's time, after whose end the rest of the call is the read (`read_done`); when the ring began to fill
+/// (the prearm, else the call) and when it held every frame armed (`seen`).
 #[cfg(any(target_os = "linux", test))]
 pub(super) struct Slot {
     due_us: Option<u64>,
     read: (u64, u64),
-    step_us: u64,
+    step: (u64, u32),
     held: std::cell::Cell<Option<(u64, seq::Fill)>>,
+    ring_from: u64,
+    full_us: std::cell::Cell<Option<u64>>,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl Slot {
-    /// The slot of the batch `armed` with the settings `stamp`, its acquisition called at `now_us`.
-    pub(super) fn new(armed: &Armed, stamp: u64, now_us: u64) -> Slot {
+    /// The slot of the batch `armed` with the settings `stamp`, its acquisition called at `now_us`, armed at
+    /// `armed_at` (ahead; None: armed by this call).
+    pub(super) fn new(armed: &Armed, stamp: u64, now_us: u64, armed_at: Option<u64>) -> Slot {
         let due_us = armed.source_left_ns().map(|left| now_us + left / 1000);
-        let step_us = crate::pacing::period_ns() / 1000;
-        Slot { due_us, read: armed.read.plan(stamp), step_us, held: Default::default() }
+        let step = (crate::pacing::period_ns() / 1000, armed.read.per_step);
+        let (read, ring_from) = (armed.read.plan(stamp), armed_at.unwrap_or(now_us));
+        Slot { due_us, read, step, held: Default::default(), ring_from, full_us: Default::default() }
     }
 
     /// The fill of a batch of the record `p`, its first record there at `now_us`.
     pub(super) fn fill(&self, p: &hz::Params, now_us: u64) -> seq::Fill {
-        let f = planned_fill(p, self.due_us, now_us, self.read, self.step_us);
+        let f = planned_fill(p, self.due_us, now_us, self.read, self.step);
         self.held.set(f.hold.then_some((now_us, f)));
         f
     }
 
-    /// The batch of `count` records was read by `now_us`: after a held fill, its read is measured into `read`, and the
-    /// time from the read before to this fill's start (`ReadCost::frames`).
+    /// A look at the ring in a held fill, `left_us` of it left: once it holds `count` of the `armed` frames, the time.
+    fn seen(&self, left_us: u64, count: u32, armed: u32) {
+        if let (Some((first, f)), None, true) = (self.held.get(), self.full_us.get(), count >= armed) {
+            self.full_us.set(Some((first + f.end_us(count)).saturating_sub(left_us)));
+        }
+    }
+
+    /// The batch of `count` records was read by `now_us`: after a held fill, its read is measured into `read`, the
+    /// time from the read before to this fill's start (`ReadCost::frames`), and the way of its records
+    /// (`ReadCost::ring`): from the read before to the ring's start, and the ring's fill to full (or to the fill's end).
     pub(super) fn read_done(&self, read: &mut ReadCost, stamp: u64, now_us: u64, count: u32) {
         if let Some((first, f)) = self.held.get() {
-            let prep_us = (read.done_us > 0).then(|| first.saturating_sub(read.done_us));
-            read.took(stamp, now_us.saturating_sub(first + f.end_us(count)), count, f.end_us(count));
+            let (prep_us, end) =
+                ((read.done_us > 0).then(|| first.saturating_sub(read.done_us)), first + f.end_us(count));
+            let arm_us = (read.done_us > 0).then(|| self.ring_from.saturating_sub(read.done_us));
+            read.took(stamp, now_us.saturating_sub(end), count, f.end_us(count));
             read.prep(prep_us, self.due_us.map_or(0, |due| now_us.saturating_sub(due)));
+            let ring_ns = self.full_us.get().unwrap_or(end).saturating_sub(self.ring_from) * 1000 / count.max(1) as u64;
+            read.ring(arm_us, ring_ns);
         }
         read.done_us = now_us;
     }
 }
 
-/// The idle work of a held fill (`seq::acquire_batch_planned`, given the time left of the fill): this thread draws
-/// frames of the batch before for the workers `pipe` where one fits the time left (`helps`), and hands them on as soon
-/// as none fits, so the read keeps its slot and the batch before is not held open through it (#998).
+/// The idle work of a held fill (`seq::acquire_batch_planned`, given the time left of the fill and the frames in the
+/// ring, whose fill to the `armed` frames `slot` notes): this thread draws frames of the batch before for the workers
+/// `pipe` where one fits the time left (`helps`), and hands them on as soon as none fits, so the read keeps its slot
+/// and the batch before is not held open through it (#998).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn help_in_fill<'a>(
     pipe: Option<&'a dyn crate::board::pipe::Workers>,
     helper: &'a mut crate::board::pipe::Helper,
-) -> impl FnMut(u64) -> bool + 'a {
+    (slot, armed): (&'a Slot, u32),
+) -> impl FnMut(u64, u32) -> bool + 'a {
     let frame_ns = pipe.and_then(|x| x.frame_ns());
-    move |left_us| match pipe {
+    move |left_us, count| match (slot.seen(left_us, count, armed), pipe).1 {
         Some(x) if helps(left_us, frame_ns) => x.help(helper),
         Some(x) => {
             x.help_done(helper);
@@ -361,6 +390,14 @@ pub(super) struct ReadCost {
     prep_us: u64,
     /// how far the last read ended past its slot (us), which the next batch makes up (`frames`)
     late_us: u64,
+    /// from the last read to the next ring's start (us: the prearm, or the intake and the funding before a fresh
+    /// arm) and the ring's fill a record (ns), smoothed by a quarter a batch (`ring`, `split`)
+    arm_us: u64,
+    ring_ns: u64,
+    /// the batches a step (`split`; 0 and 1: one), and the records the workers grant a step as far as known
+    /// (`granted`; 0: nothing granted yet, `u32::MAX`: every record asked)
+    pub(super) per_step: u32,
+    drawn: u32,
 }
 
 impl ReadCost {
@@ -406,6 +443,15 @@ impl ReadCost {
         }
     }
 
+    /// The time from a read to the next ring's start (`arm_us`, None: no read before) and the ring's fill a record
+    /// (`ring_ns`) under the settings measured last (`Slot::read_done`, after `took`).
+    pub(super) fn ring(&mut self, arm_us: Option<u64>, ring_ns: u64) {
+        if let Some(us) = arm_us {
+            self.arm_us = if self.ring_ns == 0 { us } else { (3 * self.arm_us + us) / 4 };
+            self.ring_ns = if self.ring_ns == 0 { ring_ns.max(1) } else { ((3 * self.ring_ns + ring_ns) / 4).max(1) };
+        }
+    }
+
     /// The most records a batch of the settings `stamp` may arm in a step of `step_us` (#998, the locked cadence):
     /// those whose read, planned (`plan`: the mean and twice the deviation), fits what is left of the step after the
     /// time from the read before to the fill's start (`prep`), the least fill (`FILL_MIN_US`) and as much as the last read
@@ -415,26 +461,85 @@ impl ReadCost {
     /// late on the DHO924S (2026-12-09).
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn frames(&self, stamp: u64, step_us: u64) -> u32 {
+        self.frames_of(stamp, step_us, 1)
+    }
+
+    /// `frames` for one of `k` batches a step, in a `k`-th of it with a `k`-th of the least fill (`planned_fill`).
+    #[cfg(any(target_os = "linux", test))]
+    fn frames_of(&self, stamp: u64, step_us: u64, k: u64) -> u32 {
         let read_ns = self.plan(stamp).1;
         if self.stamp != stamp || read_ns == 0 || self.prep_us == 0 || step_us == 0 {
             return u32::MAX;
         }
-        let room_us = step_us.saturating_sub(self.prep_us + FILL_MIN_US + self.late_us);
+        let room_us = (step_us / k).saturating_sub(self.prep_us + FILL_MIN_US / k + self.late_us);
         (room_us * 1000 / read_ns).clamp(1, u32::MAX as u64) as u32
     }
 
-    /// What an admission under the settings `stamp` is told (`admit`): the read of one record (us, `planned_us`); how
-    /// long the thread has for a batch's fill and read in a step of `step_us` (us, as the held fills and their reads
-    /// took, at most the step; 0 cold), less twice the least fill (`FILL_MIN_US`): a grant the workers raise by the
-    /// thread's drawing reads for so long that the fill keeps its least with as much to spare, or a fill at its least
-    /// would move the read past the slot; and the most records the batch may arm (`frames`).
+    /// The batches a step of `step_us` under the settings `stamp` and the most records each may arm, of the `cap`
+    /// planned (#998, the locked cadence; the owner's choice of 2026-12-09: K equal batches a step, shown together or
+    /// not at all, `drawpipe::later`). For K batches, each a K-th of the step apart: the records whose read fits a
+    /// K-th of the step as `frames` plans it, whose way (`ring`: from the read before to the ring's start, its fill and
+    /// the read) fits it with a sixty-fourth to spare (`SPARE`), and at most a K-th of what the workers grant a step
+    /// (`granted`). The K that carries the most records a step, where it carries more than the K before by a sixteenth
+    /// (the K before kept otherwise while it carries more than one batch, so a near tie does not flip); one batch is
+    /// `frames`' as before. More than one pays
+    /// where one batch's records are bound by `cap` (the 4 MB read: Dots On at the reference view 26 a batch, 1 ch
+    /// 1 us/div some 140) while the read and the ring leave room in the step; where the read, the ring or the workers
+    /// bound one batch, K batches carry fewer. Cold (the read, the way or a grant not measured yet), without a step: one.
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn ask(&self, stamp: u64, step_us: u64) -> (u64, u64, u32) {
+    pub(super) fn split(&mut self, stamp: u64, step_us: u64, cap: u32) -> (u32, u32) {
+        let read_ns = self.plan(stamp).1;
+        if self.stamp != stamp || read_ns == 0 || self.prep_us == 0 || self.ring_ns == 0 || self.drawn == 0 {
+            self.per_step = 1;
+            return (1, self.frames(stamp, step_us));
+        }
+        let n = |k: u64| {
+            let share = step_us / k;
+            let way =
+                share.saturating_sub(share / SPARE + self.arm_us + self.late_us) * 1000 / (read_ns + self.ring_ns);
+            let read = self.frames_of(stamp, step_us, k) as u64;
+            k * way.min(read).min(self.drawn as u64 / k).min(cap as u64)
+        };
+        let carried: Vec<u64> = (1..=PER_STEP_MAX as u64).map(n).collect();
+        let now = self.per_step.clamp(1, PER_STEP_MAX) as usize - 1;
+        let best = (0..carried.len()).max_by_key(|&i| (carried[i], std::cmp::Reverse(i))).unwrap_or(0);
+        let k = match () {
+            _ if carried[best] * 16 > carried[now] * 17 || carried[now] == 0 => best,
+            _ if carried[now] <= carried[0] => 0,
+            _ => now,
+        };
+        self.per_step = k as u32 + 1;
+        match k {
+            0 => (1, self.frames(stamp, step_us)),
+            k => (k as u32 + 1, (carried[k] / (k as u64 + 1)).max(1) as u32),
+        }
+    }
+
+    /// The workers granted `frames` of `asked` to one of `per_step` batches a step (`ask`): what they draw a step as far
+    /// as known (`split`), a grant of every record asked not lowering it.
+    pub(super) fn granted(&mut self, frames: u32, (asked, per_step): (u32, u32)) {
+        let a_step = frames.saturating_mul(per_step.max(1));
+        self.drawn = match (frames >= asked, self.drawn) {
+            (false, _) => a_step,
+            (true, 0) => u32::MAX,
+            (true, d) => d.max(a_step),
+        };
+    }
+
+    /// What an admission under the settings `stamp`, `cap` records planned, is told (`admit`): the read of one record
+    /// (us, `planned_us`); how long the thread has for a batch's fill and read in a step of `step_us` (us, as the held
+    /// fills and their reads took, at most the step; 0 cold), less twice the least fill (`FILL_MIN_US`): a grant the
+    /// workers raise by the thread's drawing reads for so long that the fill keeps its least with as much to spare, or
+    /// a fill at its least would move the read past the slot; the most records the batch may arm and the batches a
+    /// step (`split`; one: `frames`).
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn ask(&mut self, stamp: u64, step_us: u64, cap: u32) -> (u64, u64, u32, u32) {
         let fill_us = match self.stamp == stamp {
             true => self.fill_us.min(step_us).saturating_sub(2 * FILL_MIN_US),
             false => 0,
         };
-        (self.planned_us(stamp, 1), fill_us, self.frames(stamp, step_us))
+        let (per_step, most) = self.split(stamp, step_us, cap);
+        (self.planned_us(stamp, 1), fill_us, most, per_step)
     }
 }
 
@@ -483,15 +588,22 @@ pub(super) fn admit(
     b: &Settings,
     p: &hz::Params,
     x: &dyn crate::board::pipe::Workers,
-    (ahead, (read_us, help_us, most)): (bool, (u64, u64, u32)),
+    (ahead, (read_us, help_us, most, per_step)): (bool, (u64, u64, u32, u32)),
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
     let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
     let (source, bytes) = (Some(source(p, read_us)), seq::frame_bytes(b, p) as u64);
     let in_place = !ahead && in_place(b, p);
-    let (pool, help_ns, cap) = (super::decode::POOL, help_us * 1000, b.frames.min(most.max(floor)));
-    let ask = crate::board::pipe::Ask { cap, floor, pool, ahead, in_place, source, bytes, help_ns };
+    let (pool, help_ns, cap) = (super::decode::POOL, help_us * 1000, asked(b, most));
+    let ask = crate::board::pipe::Ask { cap, floor, pool, ahead, in_place, source, bytes, help_ns, per_step };
     let (granted, r) = x.admit(ask)?;
     Some((admitted(cap, granted), r))
+}
+
+/// The records an admission of batch `b` asks for (`admit`), at most `most` (`ReadCost::ask`) but not below the legal
+/// minimum.
+#[cfg(any(target_os = "linux", test))]
+fn asked(b: &Settings, most: u32) -> u32 {
+    b.frames.min(most.max(FRAME0_CHECK_MAX_FRAMES as u32 + 1))
 }
 
 /// Whether a fresh arm of batch `b` of the record `p` stands in the place of one armed ahead: arming ahead is off, or
@@ -520,7 +632,7 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     changed: impl Fn() -> bool,
 ) -> bool {
     let mut funded = None;
-    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000);
+    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000, b.frames);
     let free = || match ahead {
         true => armed.reserved.fund(),
         false => {
@@ -539,6 +651,7 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     // this one's fill and read (#998)
     x.help_done(helper);
     if let Some((frames, reserved)) = funded {
+        armed.read.granted(frames, (asked(b, read.2), read.3));
         b.frames = frames;
         armed.fund(reserved);
     }

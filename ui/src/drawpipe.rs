@@ -494,30 +494,22 @@ impl Drop for Batch {
         };
         // the batch counts once in the set for the screen (`Acc::batches`, `HELD_BATCHES`): with its staged maps, else
         // with its bands' set
-        let (counted, later) = (staged.is_some(), self.record.as_ref().and_then(|r| r.later()));
-        if let Some(mut a) = staged {
-            a.batches = 1;
-            let spare = later::publish(&self.mail, a, self.counters, later);
-            let mut mb = Mail::lock(&self.mail);
-            if let Some(s) = spare {
-                mb.keep(s);
-            }
-            mb.published();
-        }
+        let (counted, aim) = (staged.is_some(), self.record.as_ref().and_then(|r| r.later()));
+        let publishing = counted as usize + bands.is_some() as usize;
+        let mut sets: Vec<Acc> = staged.into_iter().map(|a| Acc { batches: 1, ..a }).collect();
         // its picture in bands put together into one set for the screen, the bands kept for the next batch
         if let Some(mut b) = bands {
             let spare = Mail::lock(&self.mail).spare.pop();
             let set = b.gather(spare, self.record.as_ref(), self.fed);
             Mail::lock(&self.mail).keep_bands(b);
-            let spare = set.and_then(|mut a| {
-                a.batches = usize::from(!counted);
-                later::publish(&self.mail, a, self.counters, later)
-            });
+            sets.extend(set.map(|a| Acc { batches: usize::from(!counted), ..a }));
+        }
+        // the batch's sets in one piece: held for its step (with the others of it), or for the screen (`later`)
+        let spares = later::publish(&self.mail, sets, self.counters, aim);
+        {
             let mut mb = Mail::lock(&self.mail);
-            if let Some(s) = spare {
-                mb.keep(s);
-            }
-            mb.published();
+            spares.into_iter().for_each(|s| mb.keep(s));
+            (0..publishing).for_each(|_| mb.published());
         }
         // out of flight only once published, its bands too: a merge waiting for it finds it in the set for the screen
         Mail::lock(&self.mail).flight.retain(|f| f.0 != self.id);
@@ -737,8 +729,8 @@ fn oldest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 #[derive(Default)]
 struct Mail {
     full: Option<Acc>,
-    /// whole batches' maps held for the later step each is meant for (`later`)
-    later: Vec<(u64, Acc)>,
+    /// whole batches' maps held for the later step each is meant for, and for the others meant for it (`later`)
+    later: Vec<later::Held>,
     /// the maps of each batch not whole yet, under its number (`Batch::id`); None while a drawer folds into them
     staged: Vec<(u64, Option<Acc>)>,
     /// the batches fed and not published yet, under their number, with the latest completion of their drawing their
@@ -1053,7 +1045,7 @@ impl Pipe {
             ledger.refuse(Owner::Contribution);
         }
         let share = match (at, ask.source, cost) {
-            (Some(_), Some(s), Some(_)) => (ledger::LOCKED_SHARE, ask.help_ns.min(period), s.read_ns),
+            (Some(_), Some(s), Some(_)) => (ledger::locked_share(ask.per_step), ask.help_ns.min(period), s.read_ns),
             _ => (ledger::STEP_SHARE, 0, 0),
         };
         let granted = ledger::ceiling(share, cap, ask.floor, workers, period, cost, backlog)
@@ -1068,12 +1060,12 @@ impl Pipe {
             let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
             let pre = draw.zip(ask.source).map(|(d, s)| s.ns().saturating_add(d));
             let aim = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre)).zip(draw);
-            let aim = aim.map(|(t, d)| ledger.step_for(t, d));
+            let aim = aim.map(|(t, d)| ledger.step_for(t, d, (ask.per_step as u64, period)));
             let deadline = at.zip(aim).map(|(at, (t, lead))| record::Record::deadlines(at, t, lead));
             let target = aim.map(|(t, _)| t);
             self.locked.store(target.is_some(), Ordering::Relaxed);
             let id = (ledger.next_id(), at.map_or(0, |at| at.step), gen);
-            r.aim(record::Record::new(id, target, deadline.unwrap_or_default(), self.steps))
+            r.aim(record::Record::new(id, target, deadline.unwrap_or_default(), self.steps).of_step(ask.per_step))
         });
         r.map(|r| (r.granted(), r))
     }

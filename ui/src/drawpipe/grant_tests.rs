@@ -43,7 +43,7 @@ fn pipe() -> (Pipe, &'static Counters) {
 /// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, a source of no time.
 fn ask(cap: u32, pool: usize, ahead: bool) -> crate::board::pipe::Ask {
     let source = Some(crate::board::pipe::Source { record_ns: 0, read_ns: 0 });
-    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, in_place: false, source, bytes: 0, help_ns: 0 }
+    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, in_place: false, source, bytes: 0, help_ns: 0, per_step: 1 }
 }
 
 /// `frames` acquired records fed as one batch, with `reserved` (None: charged as it is lent); the batch while the
@@ -560,7 +560,17 @@ fn admit_and_feed_with(
     cap: u32,
     source: Option<crate::board::pipe::Source>,
 ) -> (Arc<Record>, Arc<Batch>) {
-    let (_, r) = Pipe::admit(pipe, crate::board::pipe::Ask { source, ..ask(cap, 3, false) }).expect("admitted");
+    feed_admitted(pipe, c, cap, Pipe::admit(pipe, crate::board::pipe::Ask { source, ..ask(cap, 3, false) }))
+}
+
+/// The batch of `cap` records `admitted`, read and fed at once: its record and batch.
+fn feed_admitted(
+    pipe: &Pipe,
+    c: &Counters,
+    cap: u32,
+    admitted: Option<(u32, ledger::Reservation)>,
+) -> (Arc<Record>, Arc<Batch>) {
+    let (_, r) = admitted.expect("admitted");
     let rec = r.record().cloned().expect("a record");
     let mut board = crate::board::pipe::Reservation::new(Box::new(r));
     board.read();
@@ -615,6 +625,46 @@ fn a_batch_is_published_whole_once_its_last_share_is_drawn() {
     assert_eq!((got.frames, got.target, rec.first_late()), (10, Some(11), Some(Stage::Draw)));
     assert_eq!((ledger.lateness(), ledger.late_by()), ((1, 1), [0, 0, 1, 0, 0]));
     assert_eq!(merge_once(&pipe), Merged::default(), "published once");
+}
+
+// Break it catches (#998, the owner's choice of 2026-12-09: K equal batches a step, shown together or not at all): one
+// of a step's two batches shown alone when it is whole and the other is not (Dots On on the DHO924S: pictures of 17 or
+// 34 records), the step's picture renewed by it, or the two not shown together once both are whole.
+#[test]
+fn a_step_of_two_batches_shows_both_or_keeps_its_picture() {
+    let (pipe, c, steps) = timed_pipe();
+    let source = Some(crate::board::pipe::Source { record_ns: 0, read_ns: 0 });
+    let two = crate::board::pipe::Ask { source, per_step: 2, ..ask(10, 3, false) };
+    let (a_ask, b_ask) = (Pipe::admit(&pipe, two), Pipe::admit(&pipe, two));
+    let (a, fed_a) = feed_admitted(&pipe, c, 10, a_ask);
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    drop(fed_a);
+    let (b, fed_b) = feed_admitted(&pipe, c, 10, b_ask);
+    assert_eq!((a.target, b.target, a.per_step, b.per_step), (Some(11), Some(11), 2, 2), "both meant for step 11");
+    // the step's merge with a whole and b not: the picture held, nothing of a in it
+    steps.set_now(102 * MS);
+    steps.publish(Snapshot { step: 11, next_ns: 134 * MS, period_ns: 33_333_333 });
+    let mut ph = crate::wave::Phosphor::new(970, 448);
+    ph.map[0][7] = 3;
+    let mut renew = crate::wave::Renew::Clear;
+    let held = pipe.merge(&mut ph, None, &mut renew, &mut [0; 4], &mut (0.0, 0.0));
+    assert_eq!((held.frames, renew, ph.map[0][7]), (0, crate::wave::Renew::Clear, 3), "one of two: the picture held");
+    // b whole: both together, 2 x 10 records in one merge
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    drop(fed_b);
+    assert_eq!(merge_once(&pipe).frames, 20, "both batches of the step in one picture");
+    assert_eq!(merge_once(&pipe), Merged::default(), "published once");
+    // one a step as before: whole, shown at once
+    let one = crate::board::pipe::Ask { source, ..ask(10, 3, false) };
+    let (_, fed) = feed_admitted(&pipe, c, 10, Pipe::admit(&pipe, one));
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    drop(fed);
+    steps.publish(Snapshot { step: 13, next_ns: 168 * MS, period_ns: 33_333_333 });
+    assert_eq!(merge_once(&pipe).frames, 10, "one batch a step: alone");
 }
 
 // Break it catches (draw-pipeline plan, step 3c: commit each batch once against its own target): two batches published
@@ -1047,11 +1097,31 @@ fn the_source_time_is_the_first_record_and_the_read() {
 #[test]
 fn each_step_is_meant_for_one_batch_and_the_lead_is_smoothed() {
     let ledger = Ledger::new();
-    assert_eq!(ledger.step_for(11, 8_000), (11, 8_000), "the first: as asked");
-    assert_eq!(ledger.step_for(11, 16_000), (12, 9_000), "the same step asked again: the next; an eighth closer");
-    assert_eq!(ledger.step_for(11, 9_000).0, 13);
-    assert_eq!(ledger.step_for(20, 9_000).0, 20, "a later step as asked: none skipped beyond it");
-    assert_eq!(ledger.step_for(21, 9_000).0, 21);
+    let one = (1, 30_000);
+    assert_eq!(ledger.step_for(11, 8_000, one), (11, 8_000), "the first: as asked");
+    assert_eq!(ledger.step_for(11, 16_000, one), (12, 9_000), "the same step asked again: the next; an eighth closer");
+    assert_eq!(ledger.step_for(11, 9_000, one).0, 13);
+    assert_eq!(ledger.step_for(20, 9_000, one).0, 20, "a later step as asked: none skipped beyond it");
+    assert_eq!(ledger.step_for(21, 9_000, one).0, 21);
+}
+
+// Break it catches (#998, K batches a step): a third batch aimed at a step that has its two, or the second of a step
+// not aimed at it; the first of two not half a step earlier than the second (their reads at one slot, so that the
+// second reads late or not in its step), or a later step not as asked.
+#[test]
+fn two_batches_a_step_are_meant_for_it_half_a_step_apart() {
+    let ledger = Ledger::new();
+    let two = (2, 30_000);
+    assert_eq!(ledger.step_for(11, 8_000, two), (11, 8_000 + 15_000), "the first of step 11: half a step earlier");
+    assert_eq!(ledger.step_for(11, 8_000, two), (11, 8_000), "the second of step 11");
+    assert_eq!(ledger.step_for(11, 8_000, two), (12, 8_000 + 15_000), "step 11 has its two: the first of 12");
+    assert_eq!(ledger.step_for(12, 8_000, two), (12, 8_000), "the second of 12");
+    assert_eq!(ledger.step_for(20, 8_000, two), (20, 8_000 + 15_000), "a later step as asked, its first");
+    assert_eq!(ledger.step_for(20, 8_000, (1, 30_000)), (21, 8_000), "one a step from now: the next step");
+    assert_eq!(ledger.step_for(21, 8_000, two), (22, 8_000 + 15_000), "two again: a step of its own, its first");
+    let three = Ledger::new();
+    let k3: Vec<_> = (0..4).map(|_| three.step_for(5, 9_000, (3, 30_000))).collect();
+    assert_eq!(k3, [(5, 29_000), (5, 19_000), (5, 9_000), (6, 29_000)], "three a step, a third apart");
 }
 
 /// `pipe()` showing the software Average.

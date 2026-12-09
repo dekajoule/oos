@@ -84,8 +84,11 @@ pub struct Ledger {
     output_waits: AtomicU64,
     merge_waits: [AtomicU64; 3],
     showing: Mutex<Vec<Arc<Record>>>,
-    /// the last target step aimed at, and the lead of the source before a target's start, smoothed (`step_for`)
+    /// the last target step aimed at, the batches aimed at it and a step's batches then, and the lead of the source
+    /// before a target's start, smoothed (`step_for`)
     aimed: AtomicU64,
+    in_aimed: AtomicU64,
+    per_step: AtomicU64,
     lead: AtomicU64,
 }
 
@@ -183,21 +186,27 @@ impl Ledger {
 
     /// The screen step a batch admitted now is meant for, and how long before that step's start its source is due
     /// (#998, the locked cadence): its own `target` (`ledger::target`), but at least the step after the last one aimed
-    /// at, so that each step is meant for one batch and the board's fill (planned to end at the source's deadline)
-    /// reads once a step, at the same place in it; and the lead of the drawing before the step, `draw_ns`, smoothed by
-    /// an eighth a batch, so that the place of the read in its step, and with it the records the ring holds by then,
-    /// does not follow the scatter of the backlog. The first aim takes `draw_ns` as it is. A batch cancelled after its
-    /// aim keeps its step: the next one is meant for the step after it. One caller: the admission, on the acquisition
-    /// thread.
-    pub fn step_for(&self, target: u64, draw_ns: u64) -> (u64, u64) {
-        let step = target.max(self.aimed.load(Ordering::Relaxed) + 1);
+    /// at once that has the board's `per_step` batches (K, `Ask::per_step`; 1 to `PER_STEP_MAX`), so that each step
+    /// is meant for K and the board's fill (planned to end at the source's deadline) reads them at the same places in
+    /// it; and the lead of the drawing before the step, `draw_ns`, smoothed by an eighth a batch, so that the place of
+    /// the read in its step, and with it the records the ring holds by then, does not follow the scatter of the
+    /// backlog; the i-th of K (from 0) (K - 1 - i) K-ths of the step of `period_ns` more, so the K are a K-th of a step
+    /// apart and the last ends where one batch a step would. The first aim takes `draw_ns` as it is; the first after a
+    /// change of K starts a step. A batch cancelled after its aim keeps its place: the next one is meant for the step
+    /// after it once the step has its K. One caller: the admission, on the acquisition thread.
+    pub fn step_for(&self, target: u64, draw_ns: u64, (per_step, period_ns): (u64, u64)) -> (u64, u64) {
+        let k = per_step.clamp(1, PER_STEP_MAX);
+        let (aimed, n) = (self.aimed.load(Ordering::Relaxed), self.in_aimed.load(Ordering::Relaxed));
+        let same = self.per_step.swap(k, Ordering::Relaxed) == k;
+        let (step, i) = if same && target <= aimed && n < k { (aimed, n) } else { (target.max(aimed + 1), 0) };
         self.aimed.store(step, Ordering::Relaxed);
+        self.in_aimed.store(i + 1, Ordering::Relaxed);
         let lead = match self.lead.load(Ordering::Relaxed) {
             0 => draw_ns,
             l => l - l / 8 + draw_ns / 8,
         };
         self.lead.store(lead.max(1), Ordering::Relaxed);
-        (step, lead)
+        (step, lead + (k - 1 - i) * period_ns / k)
     }
 
     /// The number of the next batch's record (from 1).
@@ -375,6 +384,14 @@ pub const STEP_SHARE: (u64, u64) = (7, 8);
 /// batch a step drew seven eighths of what the workers can: Dots On at the reference view 26 records a step (844 a
 /// second on the DHO924S, 2026-12-08), where the read allows 28.
 pub const LOCKED_SHARE: (u64, u64) = (1, 1);
+
+/// Most batches a locked step takes (`Ask::per_step`; the board's `ReadCost::split` asks for at most as many).
+pub const PER_STEP_MAX: u64 = 3;
+
+/// The share of a step for each of a locked step's `per_step` batches (`Ask::per_step`): `LOCKED_SHARE` split K ways.
+pub fn locked_share(per_step: u32) -> (u64, u64) {
+    (LOCKED_SHARE.0, LOCKED_SHARE.1 * (per_step as u64).clamp(1, PER_STEP_MAX))
+}
 
 /// The way besides the drawing in a step of `period_ns` (ns): what `STEP_SHARE` leaves of it, which a locked batch's
 /// grant no longer holds (`LOCKED_SHARE`). The board's read of a batch is due that much before its source's deadline

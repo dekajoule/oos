@@ -246,6 +246,9 @@ pub struct Ask {
     /// it took): it draws for the workers in what the read of the records leaves, the held fill (`Workers::help`,
     /// `Workers::frame_ns`); 0 where it does not
     pub help_ns: u64,
+    /// the batches the board reads a step, of equal records, a step's share apart (0 and 1: one; #998, the locked
+    /// cadence, `ReadCost::split`): the workers aim that many at a step and grant each its share of it
+    pub per_step: u32,
 }
 
 /// The board's plan of a batch's source (`Ask::source`), in ns: how long one record lasts, and the read of one record
