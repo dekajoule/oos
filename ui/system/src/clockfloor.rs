@@ -10,7 +10,9 @@
 //! (`gpu.rs`), with or without the switch. Each floor is the lowest step of the device's table at or above it (the
 //! highest step where the table has none), never below the minimum already set. A tmpfs receipt keeps the prior
 //! minimum across a process restart. RUN reports when it retains a live minimum above its floor and a receipt
-//! still holds the value to restore. Restart recovery is not yet verified on hardware.
+//! still holds the value to restore (the `oos-ui: clock floor:` line on stderr, CPU values in kHz and GPU in Hz).
+//! The notice can repeat when reconciling a changed request or retrying after an error.
+//! Restart recovery is not yet verified on hardware.
 //! Thermal limits still win: the kernel caps a minimum above the maximum the cooling leaves. A floor counts as set
 //! only when its minimum reads back as written; a capped one is said once and written again a second later.
 
@@ -390,12 +392,17 @@ mod tests {
         let original = std::fs::read(&file).unwrap();
         let cpu = root.join("devices/system/cpu/cpu4/cpufreq/scaling_min_freq");
         let gpu = root.join("class/devfreq/ff9a0000.gpu/min_freq");
+        let now = std::time::Instant::now();
+        let mut restart = Controller { want: Want::default(), applied: false, retry: None, floors: Floors::default() };
+        assert!(restart.update(&root, now, |w| *w = RUN).is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(mins(&root), (1416000, 600000000, 200000000));
+
         std::fs::write(&cpu, "1800000").unwrap();
         std::fs::write(&gpu, "800000000").unwrap();
 
         let mut controller =
             Controller { want: Want::default(), applied: false, retry: None, floors: Floors::default() };
-        let now = std::time::Instant::now();
         assert_eq!(
             controller.update(&root, now, |w| *w = RUN),
             [
@@ -410,6 +417,12 @@ mod tests {
         assert!(controller.update(&root, now, |_| {}).is_empty());
         assert!(controller.update(&root, now, |w| *w = Want::default()).is_empty());
         assert_eq!(mins(&root), (816000, 200000000, 200000000));
+        assert!(!file.exists());
+
+        std::fs::write(&cpu, "1800000").unwrap();
+        std::fs::write(&gpu, "800000000").unwrap();
+        assert!(controller.update(&root, now, |w| *w = RUN).is_empty());
+        assert_eq!(mins(&root), (1800000, 800000000, 200000000));
         assert!(!file.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
