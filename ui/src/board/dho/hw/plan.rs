@@ -186,6 +186,9 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     }
 }
 
+/// Peak records per batch, matching the UI's limit of 48 records per screen step.
+const PEAK_BATCH_MAX: u32 = 48;
+
 /// Batch settings for a configured acquisition: frames per batch (at most ~4 MB per read, the frame ring, 1000 /
 /// ratio) and, for records above 1 M points, what of the record is read for the screen:
 /// - the screen holds most of the record: the whole record through the FPGA compression to ~`LIVE_READ` points;
@@ -206,6 +209,9 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
     let by_size =
         if matches!(s.mode, oos_hal::dho::acq::Mode::Average { .. }) { u32::MAX } else { (4_000_000 / fb) as u32 };
     b.frames = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
+    if s.mode == oos_hal::dho::acq::Mode::Peak {
+        b.frames = b.frames.min(PEAK_BATCH_MAX);
+    }
     // SINGLE shows the first frame after the press: one frame per batch. A full batch recorded up to 248 more triggers
     // at 1 us/div (`acquired`, unit 2026-11-13) and waited up to 25 ms longer for the ring before the read
     if s.single {
@@ -217,6 +223,52 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
         b.frames = b.frames.min(zone_batch());
     }
     b
+}
+
+#[cfg(test)]
+mod batch_plan_tests {
+    use super::*;
+    use oos_hal::dho::acq::Mode;
+
+    #[test]
+    fn peak_batches_are_bounded_before_admission() {
+        for mask in [1, 3, 15] {
+            for tdiv in crate::model::tscales() {
+                for &(_, depth) in crate::model::mdepths() {
+                    let mut s =
+                        Settings { mask, tdiv: tdiv as f64, depth: depth as i128, window: None, ..Default::default() };
+                    let p = hz::prep(mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
+                    for mode in [Mode::Normal, Mode::Average { count: 16 }, Mode::Peak] {
+                        s.mode = mode;
+                        let b = batch_plan(&s, &p);
+                        // The original sizing rule, including the hardware average's single-frame read size.
+                        let by_size = if matches!(mode, Mode::Average { .. }) {
+                            u32::MAX
+                        } else {
+                            (4_000_000 / seq::frame_bytes(&b, &p).max(1)) as u32
+                        };
+                        let uncapped = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
+                        let expected = if mode == Mode::Peak { uncapped.min(48) } else { uncapped };
+                        assert_eq!(b.frames, expected, "{mode:?}, mask {mask}, {tdiv} s/div, depth {depth}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn peak_run_single_and_zone() {
+        let mut s = Settings { mask: 15, tdiv: 1e-6, window: None, ..Default::default() };
+        let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
+        assert!(batch_plan(&s, &p).frames > 48);
+        s.mode = Mode::Peak;
+        assert_eq!(batch_plan(&s, &p).frames, 48);
+        s.single = true;
+        assert_eq!(batch_plan(&s, &p).frames, 1);
+        s.single = false;
+        s.hwzone = Some(seq::HwZone { ch: 0, zones: vec![], clear: 0, map: Default::default() });
+        assert_eq!(batch_plan(&s, &p).frames, 48.min(zone_batch()));
+    }
 }
 
 /// Longest wait for further frames of a batch after its first one (`seq::acquire_batch_on`): the ring fills while
