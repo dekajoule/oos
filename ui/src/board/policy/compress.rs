@@ -192,13 +192,71 @@ pub fn raw_consumers_off(m: &Model) -> bool {
 }
 
 /// The smallest factor worth a compressed read of a record whose raw frame is `raw_frame_bytes` long: `K_MIN_LARGE`
-/// from `LARGE_FRAME_BYTES`, else `K_MIN`.
+/// from `LARGE_FRAME_BYTES`, else `K_MIN`, unless system.conf sets the floors (`Floors`, `acq.compress.k_min`).
 pub fn k_min(raw_frame_bytes: usize) -> u32 {
-    if raw_frame_bytes >= LARGE_FRAME_BYTES {
-        K_MIN_LARGE
-    } else {
-        K_MIN
+    floors().of(raw_frame_bytes)
+}
+
+/// The two floors of `k_min`: for a short raw frame and for a large one (`LARGE_FRAME_BYTES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Floors {
+    pub short: u32,
+    pub large: u32,
+}
+
+impl Floors {
+    /// What the code measured and decided: `K_MIN` and `K_MIN_LARGE`.
+    pub const DEFAULT: Floors = Floors { short: K_MIN, large: K_MIN_LARGE };
+
+    /// The floor for a record whose raw frame is `raw_frame_bytes` long.
+    pub fn of(&self, raw_frame_bytes: usize) -> u32 {
+        if raw_frame_bytes >= LARGE_FRAME_BYTES {
+            self.large
+        } else {
+            self.short
+        }
     }
+}
+
+/// Smallest factor a setting can ask for: a point stands for at least 2 samples (`k_for` never goes below it).
+pub const K_SET_MIN: u32 = 2;
+
+/// The floors in force (`floors_from`), read once. A setting that is no whole number is named on stderr and ignored.
+pub fn floors() -> Floors {
+    static F: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let (f, bad) = floors_from(
+            var("OOS_COMPRESS_K_MIN").as_deref(),
+            var("OOS_COMPRESS_K_MIN_LARGE").as_deref(),
+            &crate::sysconf::fork_text(),
+        );
+        for b in bad {
+            eprintln!("oos-ui: {}", b);
+        }
+        f
+    })
+}
+
+/// The floors for the values of the environment variables OOS_COMPRESS_K_MIN and OOS_COMPRESS_K_MIN_LARGE and the text
+/// of system.conf, with a line for each setting left out. Without a setting the floors are `K_MIN` and
+/// `K_MIN_LARGE`. `acq.compress.k_min = N` sets both floors to N; `acq.compress.k_min_large = M` then sets the floor of
+/// large frames to M. A whole number is held to `K_SET_MIN..=K_MAX`; anything else is left out and named.
+pub fn floors_from(env_k_min: Option<&str>, env_k_min_large: Option<&str>, conf: &str) -> (Floors, Vec<String>) {
+    let mut bad = Vec::new();
+    let mut get = |env: Option<&str>, key: &str| -> Option<u32> {
+        let v = crate::sysconf::setting_of(env, conf, key)?.trim();
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            bad.push(format!("{} = {:?} ignored, not a whole number", key, v));
+            return None;
+        }
+        // too many digits for a u64 is far above K_MAX
+        Some(v.parse::<u64>().unwrap_or(u64::MAX).clamp(K_SET_MIN as u64, K_MAX as u64) as u32)
+    };
+    let k_min = get(env_k_min, "acq.compress.k_min");
+    let large = get(env_k_min_large, "acq.compress.k_min_large");
+    let d = Floors::DEFAULT;
+    (Floors { short: k_min.unwrap_or(d.short), large: large.or(k_min).unwrap_or(d.large) }, bad)
 }
 
 /// The compression factor for a record of `memsel` points at `rate` samples/s per channel and `tdiv` s/div:
@@ -253,6 +311,62 @@ mod tests {
         assert_eq!(k_min(LARGE_FRAME_BYTES), K_MIN_LARGE);
         assert_eq!(k_min(140_624), K_MIN_LARGE, "1 ch 5 us/div");
         const { assert!(4_000_000 / LARGE_FRAME_BYTES <= 32 && K_MIN_LARGE < K_MIN) };
+    }
+
+    // Break it catches: a floor key nobody reads, one that moves only one of the two floors, one that is not held to
+    // K_SET_MIN..=K_MAX (0 and 1 would only rely on `k_for`, a huge one would wrap in the register), a text that
+    // panics or changes the defaults, or the environment variable losing to the file.
+    #[test]
+    fn the_floors_are_the_measured_ones_unless_system_conf_sets_them() {
+        let f = floors_from;
+        assert_eq!(f(None, None, ""), (Floors::DEFAULT, vec![]), "no line: K_MIN and K_MIN_LARGE");
+        assert_eq!(Floors::DEFAULT, Floors { short: 12, large: 7 });
+        assert_eq!(f(None, None, "acq.compress = off\nacq.prearm = off\n").0, Floors::DEFAULT, "other keys");
+        // k_min moves both floors
+        assert_eq!(f(None, None, "acq.compress.k_min = 2\n"), (Floors { short: 2, large: 2 }, vec![]));
+        // k_min_large alone moves the large floor only, and wins over k_min
+        assert_eq!(f(None, None, "acq.compress.k_min_large = 3\n").0, Floors { short: 12, large: 3 });
+        let both = "acq.compress.k_min = 9\nacq.compress.k_min_large = 4\n";
+        assert_eq!(f(None, None, both).0, Floors { short: 9, large: 4 });
+        // the last line wins; a comment and spaces are no part of the value
+        assert_eq!(f(None, None, "acq.compress.k_min = 9\nacq.compress.k_min = 5  # try\n").0.short, 5);
+        // settings over image, as for every key
+        let over = crate::sysconf::fork_text_of("acq.compress.k_min = 4\n", "acq.compress.k_min = 20\n");
+        assert_eq!(f(None, None, &over).0.short, 4);
+        // the environment variables over the file
+        assert_eq!(f(Some("6"), Some("5"), "acq.compress.k_min = 2\n").0, Floors { short: 6, large: 5 });
+        assert_eq!(f(Some("6"), None, "").0, Floors { short: 6, large: 6 });
+        // the range: below 2 and above K_MAX are held to it
+        assert_eq!(f(None, None, "acq.compress.k_min = 0\n").0.short, K_SET_MIN);
+        assert_eq!(f(None, None, "acq.compress.k_min = 1\n").0.large, K_SET_MIN);
+        assert_eq!(f(None, None, "acq.compress.k_min = 16383\n").0.short, K_MAX);
+        assert_eq!(f(None, None, "acq.compress.k_min = 16384\n").0.short, K_MAX);
+        assert_eq!(f(None, None, "acq.compress.k_min = 99999999999999999999999\n").0.short, K_MAX);
+        // no whole number (a minus sign, a fraction, hex, a unit, nothing): left out and named once, the other
+        // setting still read, no panic
+        for text in ["abc", "-3", "2.5", "", "0x10", "12k", "+4"] {
+            let conf = format!("acq.compress.k_min = {}\nacq.compress.k_min_large = 4\n", text);
+            let (g, bad) = f(None, None, &conf);
+            assert!(bad.len() == 1 && bad[0].starts_with("acq.compress.k_min = "), "{text:?}: {bad:?}");
+            assert_eq!(g, Floors { short: K_MIN, large: 4 }, "{text:?}");
+        }
+        assert_eq!(f(Some("x"), None, "").1.len(), 1, "a bad variable is named too");
+    }
+
+    // Break it catches: `Floors::of` blind to the frame size (a record of 28 kB or 281 kB read with the other floor),
+    // the large-frame edge moved, or `k_min` not reading the floors.
+    #[test]
+    fn a_floor_is_chosen_by_the_raw_frame_size() {
+        let f = Floors { short: 3, large: 5 };
+        assert_eq!(f.of(28_128), 3, "1 ch 1 us/div");
+        assert_eq!(f.of(LARGE_FRAME_BYTES - 1), 3);
+        assert_eq!(f.of(LARGE_FRAME_BYTES), 5);
+        // 1 ch 1 us/div at k 3 compresses with a floor of 2 and stays raw with the default
+        assert_eq!(k_for(1_250_000_000, 1e-6, 14_064, Floors { short: 2, large: 2 }.of(28_128)), 3);
+        assert_eq!(k_for(1_250_000_000, 1e-6, 14_064, Floors::DEFAULT.of(28_128)), 1);
+        // no setting in the test environment: `k_min` answers with the defaults
+        assert_eq!(k_min(28_128), K_MIN);
+        assert_eq!(k_min(281_000), K_MIN_LARGE);
     }
 
     // Break it catches: compression where the raw read keeps pace with the recording (1 ch 100 and 200 us/div, Auto

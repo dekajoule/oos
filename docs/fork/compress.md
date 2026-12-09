@@ -5,6 +5,9 @@ set `acq.compress = on`. The way back: `acq.compress = off` in /oos/system.conf,
 oos-ui alone; `OOS_COMPRESS=1` switches it on over a file that says off. Each view still has to qualify (`When it is
 on` below); Dots On never compresses.
 
+The floor `k_min` below which a view stays raw is settable (`acq.compress.k_min`, "Setting the floor" below); without
+the key it is as decided here.
+
 What ran on which unit (details under Evidence):
 
 - **Verified on the unit**, a DHO804, 2026-11-13, with the fork's code of that day: steps 2, 6 and 7 of the procedure
@@ -178,6 +181,29 @@ reread restores only that record. In a synthetic CH1 batch at 10 us/div and 625 
 deposited spans at factor 15 before the admission fix. All three raw records now match their reference pixel positions
 and weights exactly. The separate deep-memory read still applies above 1 M points.
 
+## Setting the floor
+
+The floors `K_MIN` = 12 and `K_MIN_LARGE` = 7 are what this tree decided from the DHO924S runs above, not final
+numbers: the fork's release v0.2.2 compressed 1 ch at 1 us/div with k 3 (its floor was 2) where this tree reads that
+view raw, and the two units disagreed on k 3 (this tree measured -20 % on 2026-12-07, without a crop and free-running).
+The floor can be set to measure k 3 under the locked cadence and the played window, and the default chosen from that:
+
+| key in /oos/system.conf | environment variable (oos-ui alone) | meaning |
+|---|---|---|
+| `acq.compress.k_min = N` | `OOS_COMPRESS_K_MIN` | N is the floor of both short and large raw frames |
+| `acq.compress.k_min_large = M` | `OOS_COMPRESS_K_MIN_LARGE` | M is the floor of large raw frames (`LARGE_FRAME_BYTES`), over `acq.compress.k_min` |
+
+- Without a line the floors are `K_MIN` and `K_MIN_LARGE`: nothing changes. The variable wins over the file, the
+  settings file over the image defaults, the last line over earlier ones.
+- A whole number is held to 2 to 16383 (`K_SET_MIN`, `K_MAX`): a point stands for at least two samples, and the
+  register holds 14 bits of k. `acq.compress.k_min = 2` is the fork's v0.2.2 behaviour.
+- Anything else (empty, a sign, a fraction, text) is left out with one line on stderr at the start
+  (`oos-ui: acq.compress.k_min = "abc" ignored, not a whole number`); the default stays. It never stops the scope.
+- Read once at the start, like the other switches. `acq.compress = off` still switches the whole compression off, and a
+  view still has to be eligible (`When it is on`: `allowed`, `gains`, `MAX_DEPTH`); the floor only moves the factor from
+  which an eligible view compresses (`policy::compress::floors_from`, `k_min`, `k_for`). The reading of the key is
+  verified on the host; what a lower floor does on a unit is not yet measured.
+
 ## Played window (opt-in)
 
 With `acq.play_window = on` in system.conf (or `OOS_PLAY_WINDOW=1`) a compressed batch plays a crop of its record
@@ -204,6 +230,7 @@ periodic raw read for the measurements (`seq::raw_settings`), Single, segments, 
 | `POINTS_PER_COLUMN` | `ui/src/compress.rs` | 4 | sets k = floor(samples per column / 4) |
 | `SCREEN_COLUMNS` | `ui/src/compress.rs` | 1000 | columns k is computed for |
 | `K_MIN`, `K_MAX` | `ui/src/compress.rs` | 12, 16383 | smallest k that gains (DHO924S: k 3 -20 %, k 15 +56 %); 0x1170 bits 13:0 (`seq::COMPRESS_K_MAX`) |
+| `K_SET_MIN` | `ui/src/board/policy/compress.rs` | 2 | smallest floor `acq.compress.k_min` can set (the largest is `K_MAX`) |
 | `K_MIN_LARGE`, `LARGE_FRAME_BYTES` | `ui/src/board/policy/compress.rs` | 7, 125 kB | smallest k where a raw frame is that large (at most 32 a 4 MB batch read) |
 | `RAW_PERIOD` | `ui/src/compress.rs` | 200 ms | least time between two raw reads of a compressed batch's newest frame |
 | `MAX_DEPTH` | `ui/src/compress.rs` | 1 M | deepest record of the live compression |
