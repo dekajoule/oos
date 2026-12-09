@@ -1546,12 +1546,27 @@ off left generator 1 unchanged (1.036 Vpp).
   - The modulating shape (sine, square, triangle) changed no word of the block: it lies in memory outside it, which
     reads back 0, so where it goes is not known. The stock system refused `RAMP` and `NRAMp` as modulating shapes
     (-222) and `PULSe` as a carrier. A noise carrier switched the modulation off.
-  - The carrier's frequency changed the amplitude word at the same amplitude setting (generator 1: 10 kHz 0xb324,
-    100 kHz 0xb271, 1 MHz not read), and the offset word 0x10100 moved by 11 codes for 0.3 V (0x047c1000 -> 0x04871000;
-    generator 2 0x04781000 -> 0x04831000), against 207 codes for 0.5 V on the MHO98 (the offset bullet above): the offset's scale differs
-    between units.
-  - `:SOURce1:MOD:TYPe FM` and `PM` were taken without an error and the unit went on answering AM, so FM and PM were
-    not recorded in that run.
+  - The carrier's frequency changed the amplitude word at the same amplitude setting.
+  - `:SOURce1:MOD:TYPe FM` and `PM` were taken without an error and the unit went on answering AM when the modulation
+    was off; with the modulation on first the type switched (second recording, tool v2). FM and PM, **seen on the
+    same MHO934** (generator 1; generator 2 the same at 0x230000):
+  - FM: 0x130070 = 0x11. The deviation is the 64-bit word {0x130054, 0x130050} = trunc(dev x 2^47 / 62.5 MHz): 1 Hz
+    0x225c17, 10 Hz 0x15798ee, 100 Hz 0xd6bf94d, 1 kHz 0x8637bd05, 5 kHz 0x2_9f16b11c, 10 kHz 0x5_3e2d6238. The rate
+    words are AM's. On generator 2 the unit kept a deviation of 5 kHz and 10 kHz at 2 kHz with a 10 kHz carrier.
+  - PM: 0x130070 = 0x21. The deviation is a 48-bit phase {0x130054 bits 15:0, 0x130050} = trunc(deg / 360 x 2^48), so
+    360 degrees wraps to 0: 1 degree 0xb6_0b60b60b, 15 degrees 0xaaa_aaaaaaaa, 45 degrees 0x2000_00000000, 90 degrees
+    0x4000_00000000, 180 degrees 0x8000_00000000. The rate words are AM's.
+  - Modulating shapes (sine, square, triangle) changed no word in FM and PM either; some words of the block (0x13008c,
+    0x1300a0, 0x1300a4, 0x1300b0 and the same for generator 2) change by themselves at random steps (status).
+  - Amplitude word of generator 1 for 1 Vpp at 1 kHz to 100 MHz (a sine, 10 kHz 0x7c29): 100 kHz 0x7ba5, 1 MHz 0x7ce5,
+    5 MHz 0x7d32, 10 MHz 0x7ea4, 20 MHz 0x804c, 30 MHz 0x8193, 50 MHz 0x8652, 70 MHz 0x8d54, 100 MHz 0x8ab2: the stock
+    system raises the word with the frequency (by 12 % at 100 MHz) where OOS keeps it.
+  - Amplitude and offset: the amplitude word at 10 mVpp to 20 Vpp (0x7dcf, 0x5010, 0xc871, 0x7d96, 0x4f4a, 0xc635,
+    0x7c2a, 0xf850, 0xb32b, 0x706f, 0xe172 at 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20 Vpp) steps in each
+    gear of the relays (not seen here: they are set over the board's controller). The offset code (0x10100, bits
+    31:16) at 1 Vpp: 0 V 0x047a, +0.3 V 0x04f5 (123 codes, as on the MHO98), -10 V 0x0319, -5 V 0x03c2, -1 V 0x02df,
+    +1 V 0x0615, +5 V 0x0537, +10 V 0x05df: not monotonic, so the offset also changes gear (the first recording's 11
+    codes for 0.3 V were taken with the amplitude gear the unit happened to have).
 - At a restart of the stock program the board's microcontroller is asked for its identity (it answers as AFG,
   version 00.01.06) and for the DAC's registers 0x64, 0x6c and 0x6d (1, 0xc007, 0x90); no DAC set-up is sent, only one
   DAC value (0x02, 0x2082). So with the board powered the DAC keeps its set-up; its state right after a cold power-on

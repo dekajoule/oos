@@ -204,7 +204,7 @@ def select_type(scpi, n, t):
         answer = scpi.query(f"{p}:MOD:TYPe?")
         if answer.upper().startswith(t):
             return "; ".join(sent), notes
-        notes.append(f"{way[-1] if len(way) == 1 else '; '.join(way)}: still answered {answer or 'nothing'}")
+        notes.append(f"tried, not switched: {'; '.join(way)}: still answered {answer or 'nothing'}")
     return "; ".join(sent), notes + ["type NOT SWITCHED"]
 
 
@@ -313,15 +313,21 @@ def record_generator(adb, scpi, n, quick, extra, out, part):
             prev = regs
     finally:
         back = restore_commands(n, keep, nodes)
-        refused = []
-        for c in back:
-            refused += run_command(scpi, c)[1]
-        time.sleep(0.5)
-        differ = []
-        for k in nodes:
-            now = scpi.query(f":SOURce{n}:{nodes[k]}?")
-            if not MC.same_setting(now, keep[k]):
-                differ.append(f"{k} {now} (was {keep[k]})")
+        refused, differ = [], []
+        # a second pass: a parameter written while another type was selected is not always taken (a unit under its
+        # stock system kept an AM depth of 50 % after the first pass), the type and the state are right by then
+        for _ in range(2):
+            refused = []
+            for c in back:
+                refused += [r for r in run_command(scpi, c)[1] if "tried, not switched" not in r]
+            time.sleep(0.5)
+            differ = []
+            for k in nodes:
+                now = scpi.query(f":SOURce{n}:{nodes[k]}?")
+                if not MC.same_setting(now, keep[k]):
+                    differ.append(f"{k} {now} (was {keep[k]})")
+            if not differ:
+                break
         ok = not refused and not differ
         out.append(f"generator {n} set back: " + ("all as before" if ok else "; ".join(refused + differ)
                                                    + " - please set these back by hand"))
