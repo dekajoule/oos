@@ -12,8 +12,8 @@ What ran on which unit (details under Evidence):
 - **Not yet verified on hardware**: this tree's code on the DHO924S with compression on by default (the factor for
   the time/div on screen, Dots On kept raw, `RAW_PERIOD`). Its checks are in "Unit run with the default on" below.
 - The played window (`acq.play_window`, "Played window" below) is on by default since 2026-12-09, the maintainer's
-  decision, after a unit run on the DHO924S: 1 ch 10 us/div 1,149 -> 1,386 records used a second, STOP and Single
-  pictures whole, no crop refused. The way back: `acq.play_window = off` in /oos/system.conf, or `OOS_PLAY_WINDOW=0`
+  decision, after a unit run on the DHO924S: 1 ch 10 us/div 973 -> 1,236 records used a second, STOP and Single
+  pictures as without the crop, no crop refused. The way back: `acq.play_window = off` in /oos/system.conf, or `OOS_PLAY_WINDOW=0`
   (or empty) for oos-ui alone.
 
 ## What it does
@@ -199,12 +199,25 @@ periodic raw read for the measurements (`seq::raw_settings`), Single, segments, 
 1 M points, which never compress live. A crop `seq::crop_ok` refuses is read as the whole record and counted in
 `:SYSTem:STATe?` (`play ... refused`).
 
-On by default since 2026-12-09 (ADR 0113). **Verified on the unit**, the DHO924S, 2026-12-09, build of #1030 with
-`acq.play_window = on` against the same without it (three runs each): 1 ch 10 us/div (k 15) 1,149 -> 1,386 records
-used a second (+20.6 %), the crop `lo 10920 n 78142 k 15`, no crop refused, no read time-out (`dma timeouts` 0);
-4 ch 10 us/div (k 7) 759 -> 761; the pictures of a STOP (10 us/div, an offset of 20 us, 5 us/div and 20 us/div) and
-of a Single have the same columns as without the crop, read whole. Not yet verified on hardware: other views and
-models (a DHO804, other depths, a delay far from the trigger), and the flicker of live pictures with the crop.
+On by default since 2026-12-09 (ADR 0113). **Verified on the unit**, the DHO924S, 2026-12-09: a RAM build of main at
+the head of #1022 (4871476fb), the perf configuration (`acq.compress`, `acq.prearm` and `perf.place` on), with
+`acq.play_window` off against on, three runs of 12 s per view:
+
+| View | switch off | switch on |
+|---|---|---|
+| 1 ch, 10 us/div (k 15) | 973 records used/s | 1,236 (x1.27), crop `lo 10920 n 78142 k 15`, `refused 0` |
+| 4 ch, 10 us/div (k 7) | 585 | 584 (x0.998), no crop |
+
+(medians of the three runs). The pictures of a STOP (10 us/div, an offset of 20 us, 5 us/div) and of a Single are the
+same as in the off phase: 949 of 949 columns (821 of 949 at 20 us/div, in the off phase as well, where the record does
+not cover the screen). No read time-out (`dma timeouts` 0) through STOP and Single. The bench check
+`playwindow.py` passed 26 of 26 checks. A second scope, a DHO804, measured by the co-maintainer (stock FPGA image, MSI
+on, two runs per view, switch off against on): 1 ch 10 us/div 1,131 -> 1,357 (+20 %), and no view slower (1 ch 1 us/div
+and 100 us/div, 4 ch 10 us/div and 1 us/div level within 1 %).
+
+**Not measured:** 1 ch 100 us/div and 1 ms/div on the DHO924S with this switch (an earlier measurement for another change
+showed +4 % and -4 %, not a measurement of the switch), and long runs. **Not yet verified on hardware:** other views and
+models (other depths, a delay far from the trigger), and the flicker of live pictures with the crop.
 
 ## Named constants (correct them from the unit test)
 
@@ -247,7 +260,7 @@ off.
 | wfm/s and CPU | unit round 2, raw read every batch: 2 ch 10 us/div 341 -> 409 frames/s, drops 18 -> 0, A53 92 % -> 23 %; 1 ch 1 and 100 us/div -7 to -9 %. With `RAW_PERIOD`: not measured in this tree |
 | procedure steps 2, 6, 7 | unit, a DHO804, 2026-11-13 (fork rounds 5 and 8, release v0.2.2): `compress-check` PASS at k 4, 16, 64, 256 and with 2 ch, k = 256 at 1 M without time-out; 1 ch 10 us/div 451 -> 502-510 frames/s, 2 ch 10 us/div 354 -> 436 (0 drops), 1 us/div level, A53 ~85 % -> ~16 % |
 | fall-backs (step 8) | unit, a DHO804, 2026-11-13 (fork round 8): `compress k 1` in Peak, Average, HiRes, AC, 20 MHz, trigger AC/LF reject, zoom, FFT, decoder, spectrum, mask, zone, segments, XY, Single |
-| played window (`acq.play_window`) | unit, the DHO924S, 2026-12-09, #1030 on against off: 1 ch 10 us/div 1,149 -> 1,386 records used/s, no crop refused, STOP and Single whole, 4 ch 10 us/div level; other views and models: not yet verified on hardware |
+| played window (`acq.play_window`) | unit, the DHO924S, 2026-12-09, RAM build at the head of #1022, off against on: 1 ch 10 us/div 973 -> 1,236 records used/s (x1.27), no crop refused, STOP and Single as with the switch off, 4 ch 10 us/div level (585 -> 584); a DHO804 (co-maintainer): 1 ch 10 us/div +20 %, no view slower; 1 ch 100 us/div and 1 ms/div, long runs, other depths and delays: not measured |
 | default on with this tree's code (DHO924S) | unit 2026-12-08 at head 05b4662ca: gains from 5 to 50 us/div and at 1 ms/div 1 M, losses at 100 and 200 us/div ("Where it gains"); the `gains` rule that leaves those raw: not yet verified on hardware |
 
 ## Host tests
