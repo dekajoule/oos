@@ -317,10 +317,18 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 
 - Mark: **stable**
 - Request: no arguments.
-- Answer: one `image` content item, `mimeType` `image/png`, `data` the screen as PNG in base64 (`gfx::png::png_of`,
-  made at the call): the screen is copied in the frame loop, and the PNG and the answer are made and sent on one of
-  the two sender threads of the large answers, 503 while both are busy (before 0.1.15 the PNG was encoded in the
-  frame loop, which stood still meanwhile).
+- Answer: one `image` content item with `mimeType` `image/png` and the base64-encoded PNG in `data`. On a scope,
+  a request is eligible for the next panel frame submitted after the frame loop accepts it, including a frame drawn
+  on the CPU. Earlier submissions and independent HDMI frames cannot satisfy the request. Requests taken by the
+  same submission share its pixel snapshot. In desktop mode the screenshot uses the canvas at the call.
+- The PNG is encoded and sent on a background HTTP sender. On a scope, two screenshot requests can hold panel
+  capture slots, including requests encoding a completed snapshot. When both slots are occupied, the call returns
+  HTTP 200 with JSON-RPC error `-32000` and message `panel capture busy`. If both shared HTTP senders are busy when
+  a response needs one, the server returns HTTP 503 with `busy, try again`.
+- A cancelled capture, such as a renderer change or a lost submission, returns HTTP 200 with JSON-RPC error
+  `-32000` and message `panel capture unavailable`. The same error is returned if the sender waits five seconds
+  without receiving pixels. A new call can request a fresh capture.
+- Scope capture behaviour is not yet verified on hardware.
 
 ### `GET /update`
 

@@ -875,6 +875,107 @@ fn mcp_empty_query_is_empty_text_while_an_empty_write_is_ok() {
     assert!(compound.contains("\"text\":\";1\""), "{compound}");
 }
 
+fn mcp_panel_request(cx: &mut Ctx<'_>, id: i32) -> Body {
+    use oos_remote::http::Site;
+    let request = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"screenshot"}}}}"#);
+    let (content_type, body, failed) = cx.answer("/mcp", true, request.as_bytes()).unwrap();
+    assert_eq!(content_type, "application/json");
+    assert!(!failed);
+    body
+}
+
+fn assert_panel_pixels(body: Body, id: i32, cv: &Canvas) {
+    use crate::json::{parse, J};
+    let json = parse(&body.text()).unwrap();
+    assert_eq!(json.get("id"), Some(&J::Num(f64::from(id))));
+    let Some(J::Arr(content)) = json.get("result").and_then(|r| r.get("content")) else {
+        panic!("missing image: {json}");
+    };
+    assert_eq!(content[0].get("mimeType").and_then(J::str), Some("image/png"));
+    let expected = crate::base64::encode(&crate::gfx::png::png_of(cv));
+    assert_eq!(content[0].get("data").and_then(J::str), Some(expected.as_str()));
+}
+
+fn assert_panel_error(body: Body, id: i32, message: &str) {
+    use crate::json::{parse, J};
+    let json = parse(&body.text()).unwrap();
+    assert_eq!(json.get("id"), Some(&J::Num(f64::from(id))));
+    let error = json.get("error").unwrap();
+    assert_eq!(error.get("code"), Some(&J::Num(-32000.0)));
+    assert_eq!(error.get("message").and_then(J::str), Some(message));
+}
+
+#[test]
+fn mcp_panel_screenshot_uses_the_next_panel_pixels() {
+    let (mut scpi, mut ui, _) = crate::ui::testkit::scpi_session();
+    let live = Live::default();
+    let mut cv = Canvas::new(1, 1);
+    cv.clear(0x102030);
+    let mut cx = Ctx::new(&mut ui, &cv, &mut scpi).with_panel(&live);
+    let first = mcp_panel_request(&mut cx, 1);
+    let second = mcp_panel_request(&mut cx, 2);
+    assert_eq!(live.panel.outstanding(), crate::shots::panel::MAX_READERS);
+    let busy = mcp_panel_request(&mut cx, 3);
+    assert!(matches!(busy, Body::Now(_)));
+    assert_panel_error(busy, 3, "panel capture busy");
+
+    // An older readback updates the legacy picture path without taking any of these requests.
+    live.picture_read_back(&cv);
+    let submitted = live.panel.take().unwrap();
+    cv.clear(0x405060);
+    submitted.complete(&cv);
+    let mut expected = Canvas::new(1, 1);
+    expected.clear(0x405060);
+    cv.clear(0x706080);
+    assert_panel_pixels(first, 1, &expected);
+    assert_eq!(live.panel.outstanding(), 1);
+    let next = mcp_panel_request(&mut Ctx::new(&mut ui, &cv, &mut scpi).with_panel(&live), 4);
+    live.panel.take().unwrap().complete(&cv);
+    assert_panel_pixels(second, 2, &expected);
+    assert_panel_pixels(next, 4, &cv);
+    assert_eq!(live.panel.outstanding(), 0);
+}
+
+#[test]
+fn mcp_panel_renderer_reset_cancels_both_groups_and_cpu_can_answer() {
+    let (mut scpi, mut ui, _) = crate::ui::testkit::scpi_session();
+    let live = Live::default();
+    let mut cv = Canvas::new(1, 1);
+    let mut cx = Ctx::new(&mut ui, &cv, &mut scpi).with_panel(&live);
+    let submitted = mcp_panel_request(&mut cx, 1);
+    let lost_ticket = live.panel.take().unwrap();
+    let queued = mcp_panel_request(&mut cx, 2);
+    drop(lost_ticket);
+    live.panel.cancel_queued();
+    assert!(live.panel.take().is_none(), "renderer reset cancels the live queued request");
+
+    for (response, id) in [(submitted, 1), (queued, 2)] {
+        assert_panel_error(response, id, "panel capture unavailable");
+    }
+    assert_eq!(live.panel.outstanding(), 0);
+    drop(mcp_panel_request(&mut cx, 3));
+    assert!(live.panel.take().is_none(), "a sender refused by the transport leaves no capture");
+    let cpu = mcp_panel_request(&mut cx, 4);
+    cv.clear(0x345678);
+    live.panel.presented(&cv, false);
+    assert_panel_pixels(cpu, 4, &cv);
+    assert_eq!(live.panel.outstanding(), 0);
+}
+
+#[test]
+fn mcp_panel_screenshot_waits_past_a_held_picture() {
+    let (mut scpi, mut ui, _) = crate::ui::testkit::scpi_session();
+    let live = Live::default();
+    let mut cv = Canvas::new(1, 1);
+    let waiting = mcp_panel_request(&mut Ctx::new(&mut ui, &cv, &mut scpi).with_panel(&live), 1);
+    cv.clear(0x102030);
+    live.panel.presented(&cv, true);
+    cv.clear(0x405060);
+    live.panel.presented(&cv, false);
+    assert_panel_pixels(waiting, 1, &cv);
+    assert_eq!(live.panel.outstanding(), 0);
+}
+
 #[test]
 fn mcp_session() {
     // over HTTP: a notification gets 202 with no body and no type

@@ -58,9 +58,15 @@ wherever its prefix is routed. To let in every address that can reach the scope,
 
 In the Allowed picker, the fill shows the saved list and the border follows focus. An empty list leaves no row filled.
 
-**From 0.1.15** the BMP picture, the screenshot of the MCP tool `screenshot` and the update page are made off the
-frame loop as well. While two large answers are being sent at once, the next one gets "busy, try again" (503); the
-page asks again by itself, a script of your own should too.
+**From 0.1.15** the BMP picture, the MCP screenshot and the update page use background senders. When both senders are
+busy, the next answer that needs one gets `busy, try again` (HTTP 503). The web page retries on its own.
+
+On a scope, the MCP tool `screenshot` takes its PNG from the next panel frame submitted after the request is
+accepted. It works with GPU and CPU drawing. Earlier submissions and separate HDMI pictures cannot answer it.
+The scope accepts up to two screenshot requests at once. If both capture slots are occupied, the tool returns
+`panel capture busy`. If the renderer changes, the capture is lost, or the sender waits five seconds without pixels,
+the tool returns `panel capture unavailable`. Both are JSON-RPC errors (`-32000`) carried in HTTP 200. A script can
+make a fresh call after either error or after HTTP 503. This scope behaviour is not yet verified on hardware.
 
 **From 0.2.4** the web remote answers every request it does not take: a request head over 16 KiB gets 431, more than
 eight requests at once (six from one client address) get 503, and an answer the scope has no memory for just now gets
