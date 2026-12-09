@@ -25,7 +25,7 @@ fn reconciled(f: &Fake) -> Report {
     slot::reconcile(&f.state(), || Ok(f.card())).unwrap()
 }
 
-fn receive(f: &Fake, package: &[u8]) -> Result<Report, InstallError> {
+fn receive(f: &Fake, package: &[u8]) -> Result<Report, String> {
     slot::install(&mut f.card(), &f.state(), header(package), KX_BUILD, &[pk()], &RUN)
 }
 
@@ -114,7 +114,7 @@ fn cut_staging_and_failed_load_leave_recovery_bootable_and_allow_retry() {
         .unwrap_err()
         .contains("power cut"));
     assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
-    assert!(receive(&f, &package).unwrap_err().why.contains("SHA-256"));
+    assert!(receive(&f, &package).unwrap_err().contains("SHA-256"));
     assert!(f.st().previous.is_none() && f.st().slot_owned);
     assert!(kexec_missed(&f.state(), false).unwrap().is_some());
     assert!(f.st().staged.is_none() && f.st().slot_owned);
@@ -131,7 +131,7 @@ fn receiver_checks_its_own_key_target_build_header_and_card_hash() {
     let package = candidate();
     stage(&f, &package, Some(&tree(7)), None).unwrap();
     let run = |hdr: &[u8], build: &str, keys: &[[u8; 32]]| {
-        slot::install(&mut f.card(), &f.state(), hdr, build, keys, &RUN).unwrap_err().why
+        slot::install(&mut f.card(), &f.state(), hdr, build, keys, &RUN).unwrap_err()
     };
     assert!(run(header(&package), KX_BUILD, &[]).contains("unknown key"));
     assert!(run(header(&package), "other", &[pk()]).contains("running build"));
@@ -153,7 +153,7 @@ fn receiver_checks_its_own_key_target_build_header_and_card_hash() {
         assert!(slot::install(&mut f.card(), &f.state(), hdr.as_bytes(), KX_BUILD, &[pk()], &RUN).is_err());
     }
     f.poke(SLOT_LBA + 5, b"corrupt");
-    assert!(receive(&f, &package).unwrap_err().why.contains("SHA-256"));
+    assert!(receive(&f, &package).unwrap_err().contains("SHA-256"));
     assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
     assert_eq!(&f.magic(), b"KRNL");
 }
@@ -166,9 +166,9 @@ fn cut_rollback_copy_retries_but_cut_recovery_reconciles_to_previous() {
         stage(&f, &package, Some(&tree(7)), None).unwrap();
         let mut card = f.card();
         card.cut = Some(region);
-        let e = slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
-        let left = if region == Region::Slot { Recovery::Untouched } else { Recovery::Incomplete };
-        assert_eq!(e.recovery, left, "{e}");
+        assert!(slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN)
+            .unwrap_err()
+            .contains("power cut"));
         if region == Region::Slot {
             assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
             assert!(f.st().slot_owned && f.st().previous.is_none());
@@ -204,52 +204,43 @@ fn completed_recovery_with_pending_mark_remains_an_unstarted_trial() {
     assert!(reconciled(&f).lines.is_empty());
 }
 
-/// The receiver's decision on an injected failure: a recovery write cut half way is rolled back to the previous build
-/// and the handoff is over; a candidate written and read back whole whose state save fails keeps its pending mark, and
-/// the next ordinary start reconciles it as installed. Neither decision reads the error text.
+/// The receiver of a kexec start (`finish_kexec`) settles a failed install with `reconcile`. A candidate written and
+/// read back whole whose state save fails keeps its image, the rollback slot and the pending mark; `reconcile` then
+/// counts it as installed instead of writing the previous build back.
 #[test]
-fn the_receiver_rolls_back_only_an_incomplete_recovery_write() {
-    let f = ready("slot-receiver-cut");
+fn a_failed_state_save_after_the_read_back_keeps_the_image_for_reconcile() {
+    let f = ready("slot-receiver-late-save");
     let package = candidate();
     stage(&f, &package, Some(&tree(7)), None).unwrap();
-    let mut card = f.card();
-    card.cut = Some(Region::Recovery);
-    let e = slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
-    assert_eq!(e.recovery, Recovery::Incomplete);
-    let after = kexec_install_failed(&mut f.card(), &f.state(), KX_BUILD, &e);
-    assert_eq!(after, AfterFailed::RolledBack);
-    assert!(after.settled());
-    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
-
-    let f = ready("slot-receiver-late-save");
-    stage(&f, &package, Some(&tree(7)), None).unwrap();
     FAIL_INSTALLED_SAVE.with(|x| x.set(true));
-    let e = receive(&f, &package).unwrap_err();
-    assert_eq!(e.recovery, Recovery::Complete);
-    let after = kexec_install_failed(&mut f.card(), &f.state(), KX_BUILD, &e);
-    assert_eq!(after, AfterFailed::Kept);
-    assert!(!after.settled());
-    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7), "the read-back candidate stays");
-    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the pending mark stays for reconcile");
+    let e = slot::install(&mut f.card(), &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
+    assert!(e.contains("injected failure"), "{e}");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7), "the read-back candidate is in recovery");
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the pending mark stays");
     let r = reconciled(&f);
     assert!(!r.written && !r.lines.is_empty());
-    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7));
-    assert_eq!(f.st().trial, Some(0));
-    assert!(f.st().kexec.is_none());
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7), "nothing is written back");
+    assert_eq!((f.st().trial, f.st().kexec), (Some(0), None));
+    assert_eq!(f.st().previous.map(|p| p.len), Some(bootimg_dt(1, 7).len() as u64), "the rollback slot stays");
 }
 
-/// An error before recovery is written rolls nothing back, unless the state names the build on trial already.
+/// An error before recovery is written: `reconcile` finds nothing pending and leaves recovery and the state alone;
+/// `finish_kexec` then clears the mark.
 #[test]
-fn the_receiver_leaves_recovery_alone_after_an_error_before_the_write() {
+fn an_error_before_the_recovery_write_leaves_nothing_for_reconcile() {
     let f = ready("slot-receiver-early");
     let package = candidate();
     stage(&f, &package, Some(&tree(7)), None).unwrap();
-    let e = slot::install(&mut f.card(), &f.state(), header(&package), "other", &[pk()], &RUN).unwrap_err();
-    assert_eq!(e.recovery, Recovery::Untouched);
-    let after = kexec_install_failed(&mut f.card(), &f.state(), KX_BUILD, &e);
-    assert_eq!(after, AfterFailed::Unwritten);
-    assert!(after.settled());
+    let mut st = f.st();
+    st.current = Some(Entry { build: "older".into(), sha256: [1; 32], len: 1000, release: None });
+    st.save(&f.state()).unwrap();
+    assert!(slot::install(&mut f.card(), &f.state(), header(&package), "other", &[pk()], &RUN).is_err());
+    assert!(reconciled(&f).lines.is_empty());
     assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
+    kexec_clear(&f.state(), "install failed").unwrap();
+    assert!(f.st().kexec.is_none() && f.st().trial.is_none());
+    assert_eq!(f.st().current.map(|c| c.build).as_deref(), Some("older"));
 }
 
 /// A kexec install cut after the recovery write and read-back but before its state save and `arm_oos`: recovery holds

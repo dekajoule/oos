@@ -945,7 +945,7 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
     let result = if from_slot {
         kexec::staged::install(&mut c, p, &pk, &build, &keys, &opt)
     } else {
-        update::install_checked(&mut c, p, &pk, &keys, &opt)
+        update::install(&mut c, p, &pk, &keys, &opt)
     };
     let done = match result {
         Ok(r) => {
@@ -956,27 +956,18 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
             r.written
         }
         Err(e) => {
-            // only a recovery write that did not finish goes back to the previous image, so the watcher of this start
-            // cannot confirm a damaged recovery; one written and read back whole stays for the next start to reconcile
-            let after = update::kexec_install_failed(&mut c, p, &build, &e);
-            let back = match &after {
-                update::AfterFailed::Kept => concat!(
-                    "recovery holds it whole and read back; stock stays selected, ",
-                    "and an OOS start counts it as installed"
-                )
-                .to_string(),
-                update::AfterFailed::RolledBack => {
-                    "the previous build was written back, it starts at the next power-on".to_string()
+            // `reconcile` decides from the card, not from the error text: recovery written and read back whole stays
+            // (a failed state save after it kept the pending mark), a write that did not finish goes back to the
+            // previous build, so the watcher of this start cannot confirm a damaged recovery
+            let (back, settled) = match kexec::staged::reconcile(p, || Ok(c)) {
+                Ok(r) if r.lines.is_empty() => {
+                    ("the next power-on starts the previous build (or stock in one-shot mode)".to_string(), true)
                 }
-                update::AfterFailed::RollbackFailed(r) => {
-                    format!("writing the previous build back FAILED too ({}): the next power-on starts stock", r)
-                }
-                update::AfterFailed::NoPrevious | update::AfterFailed::Unwritten => {
-                    "the next power-on starts the previous build (or stock in one-shot mode)".to_string()
-                }
+                Ok(r) => (r.lines.join("; "), true),
+                Err(f) => (format!("settling it FAILED ({}): the next OOS start tries again", f.why), false),
             };
             let m = format!("Update {} ran when started by kexec, but its install failed: {}; {}", short, e, back);
-            if after.settled() {
+            if settled {
                 let _ = update::kexec_clear(p, &m);
             }
             notice(&m);

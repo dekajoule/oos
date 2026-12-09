@@ -258,54 +258,6 @@ impl Report {
     }
 }
 
-/// How far a failed install got with `recovery`. The caller decides about a rollback from this, never from the text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Recovery {
-    /// Not written by this install.
-    Untouched,
-    /// The write began and did not finish with a read-back: recovery may hold a part of the image.
-    Incomplete,
-    /// The new image was written and read back whole; a later step (the state save) failed.
-    Complete,
-}
-
-/// Why `install` failed, and what it left in `recovery`.
-#[derive(Debug)]
-pub struct InstallError {
-    pub recovery: Recovery,
-    pub why: String,
-}
-
-impl InstallError {
-    fn at(recovery: Recovery) -> impl Fn(String) -> InstallError {
-        move |why| InstallError { recovery, why }
-    }
-}
-
-impl From<String> for InstallError {
-    fn from(why: String) -> Self {
-        InstallError { recovery: Recovery::Untouched, why }
-    }
-}
-
-impl From<&str> for InstallError {
-    fn from(why: &str) -> Self {
-        why.to_string().into()
-    }
-}
-
-impl From<InstallError> for String {
-    fn from(e: InstallError) -> Self {
-        e.why
-    }
-}
-
-impl std::fmt::Display for InstallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.why)
-    }
-}
-
 fn io(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
     move |e| format!("{}: {}", what, e)
 }
@@ -377,18 +329,6 @@ pub fn install(
     keys: &[[u8; 32]],
     opt: &InstallOpt,
 ) -> Result<Report, String> {
-    install_checked(card, state_path, package, keys, opt).map_err(String::from)
-}
-
-/// `install`, with the error saying how far `recovery` got: for the receiver of a kexec start, which decides about a
-/// rollback from it (`kexec_install_failed`).
-pub fn install_checked(
-    card: &mut Card,
-    state_path: &Path,
-    package: &[u8],
-    keys: &[[u8; 32]],
-    opt: &InstallOpt,
-) -> Result<Report, InstallError> {
     let _l = if opt.execute { Some(lock(state_path)?) } else { None };
     install_locked(card, state_path, package, keys, opt)
 }
@@ -399,7 +339,7 @@ fn install_locked(
     package: &[u8],
     keys: &[[u8; 32]],
     opt: &InstallOpt,
-) -> Result<Report, InstallError> {
+) -> Result<Report, String> {
     let mut r = Report::default();
     let (h, img) = pkg::verify(package, keys)?;
     let m = &h.manifest;
@@ -412,7 +352,7 @@ fn install_locked(
     ));
     let info = check_image(img)?;
     if info.len != img.len() {
-        return Err(format!("image is {} bytes, its sections end at {}", img.len(), info.len).into());
+        return Err(format!("image is {} bytes, its sections end at {}", img.len(), info.len));
     }
     r.say(format!("image: '{}', loader id {} ok", info.name, &hex(&info.id)[..16]));
     card.check_layout()?;
@@ -425,8 +365,7 @@ fn install_locked(
                 "build {} is older than the installed {} (give --downgrade to install it anyway)",
                 short(&new.build),
                 short(&cur.build)
-            )
-            .into());
+            ));
         }
     }
     // what recovery holds now
@@ -517,10 +456,26 @@ fn install_locked(
         st.save(state_path).map_err(io("writing the update state"))?;
         r.say("rollback slot written and read back");
     }
+    let old = st.current.clone();
     // stock for the next power-on while recovery is not a valid image (`Card::disarm_oos`); armed again below
     card.disarm_oos()?;
-    write_recovery(card, &mut st, state_path, &new, img)?;
+    // recorded before the write: a failed or cut write leaves a state that names the new image on trial (a rollback or a
+    // new install repairs it)
+    st.current = Some(new.clone());
+    st.trial = Some(0);
+    st.event = format!("writing build {}", short(&new.build));
+    st.save(state_path).map_err(io("writing the update state"))?;
+    card.write_image(Region::Recovery, img)?;
     r.written = true;
+    // this was the install a kexec start was for (or one that replaces it); a cut one keeps the mark, which the next
+    // ordinary start reports
+    st.kexec = None;
+    st.event = format!(
+        "installed {} over {}",
+        short(&new.build),
+        old.as_ref().map_or("an untracked image".into(), |o| short(&o.build).to_string())
+    );
+    save_installed(&st, state_path).map_err(io("writing the update state"))?;
     r.say("recovery written and read back");
     match card.arm_oos() {
         Ok(_) => r.say(format!("power-cycle the scope to start build {} (on trial)", short(&new.build))),
@@ -529,37 +484,19 @@ fn install_locked(
     Ok(r)
 }
 
-/// Writes `img` to recovery with the state around it. Its errors say how far the write got: `Recovery::Incomplete`
-/// when recovery may hold a damaged image, `Recovery::Complete` when it was read back whole and only the last state
-/// save failed.
-fn write_recovery(
-    card: &mut Card,
-    st: &mut State,
-    state_path: &Path,
-    new: &Entry,
-    img: &[u8],
-) -> Result<(), InstallError> {
-    let old = st.current.clone();
-    // recorded before the write: a failed or cut write leaves a state that names the new image on trial (a rollback
-    // or a new install repairs it)
-    st.current = Some(new.clone());
-    st.trial = Some(0);
-    st.event = format!("writing build {}", short(&new.build));
-    st.save(state_path).map_err(io("writing the update state"))?;
-    card.write_image(Region::Recovery, img).map_err(InstallError::at(Recovery::Incomplete))?;
-    // this was the install a kexec start was for (or one that replaces it); a cut one keeps the mark, which the next
-    // ordinary start reports. A failed save keeps it as well: the next ordinary start finds recovery whole
-    // (`kexec::staged::reconcile`), so the image is not written back.
-    st.kexec = None;
-    st.event = format!(
-        "installed {} over {}",
-        short(&new.build),
-        old.as_ref().map_or("an untracked image".into(), |o| short(&o.build).to_string())
-    );
-    save_installed(st, state_path)
-        .map_err(io("writing the update state"))
-        .map_err(InstallError::at(Recovery::Complete))?;
-    Ok(())
+/// The state save after recovery was written and read back. Tests make it fail (`FAIL_INSTALLED_SAVE`).
+fn save_installed(st: &State, state_path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_INSTALLED_SAVE.with(|f| f.replace(false)) {
+        return Err(std::io::Error::other("injected failure"));
+    }
+    st.save(state_path)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The next `save_installed` of this thread fails.
+    static FAIL_INSTALLED_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What a kexec start needs: kernel, initramfs (with the package or its signed header, key and device tree section
@@ -598,8 +535,7 @@ pub fn kexec_stage(
     running_tree: Option<&[u8]>,
 ) -> Result<(Report, Option<Staged>), String> {
     let _l = if opt.execute { Some(lock(state_path)?) } else { None };
-    let mut r = install_locked(card, state_path, package, keys, &InstallOpt { execute: false, ..*opt })
-        .map_err(String::from)?;
+    let mut r = install_locked(card, state_path, package, keys, &InstallOpt { execute: false, ..*opt })?;
     if r.unchanged {
         return Ok((r, None));
     }
@@ -738,65 +674,6 @@ pub fn kexec_refused(_held: &Lock, state_path: &Path, event: &str) -> Result<(),
     st.staged = None;
     st.event = event.into();
     st.save(state_path).map_err(io("writing the update state"))
-}
-
-/// The state save after recovery was written and read back. Tests make it fail (`FAIL_INSTALLED_SAVE`).
-fn save_installed(st: &State, state_path: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if FAIL_INSTALLED_SAVE.with(|f| f.replace(false)) {
-        return Err(std::io::Error::other("injected failure"));
-    }
-    st.save(state_path)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The next `save_installed` of this thread fails.
-    static FAIL_INSTALLED_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// What the receiver of a kexec start did after its install failed (`kexec_install_failed`).
-#[derive(Debug, PartialEq, Eq)]
-pub enum AfterFailed {
-    /// Recovery holds the new image whole: the pending kexec mark stays, the next ordinary start reconciles it.
-    Kept,
-    /// The previous build was written back to recovery.
-    RolledBack,
-    /// Writing the previous build back failed as well.
-    RollbackFailed(String),
-    /// Recovery needs the previous build but the state has none: the mark stays.
-    NoPrevious,
-    /// Nothing of this install reached recovery.
-    Unwritten,
-}
-
-impl AfterFailed {
-    /// Whether the kexec handoff is over and its mark can be cleared.
-    pub fn settled(&self) -> bool {
-        matches!(self, AfterFailed::RolledBack | AfterFailed::Unwritten)
-    }
-}
-
-/// The receiver's decision after the install of a kexec start (`build`) failed with `e`. Only an incomplete recovery
-/// write is rolled back. A complete, read-back image is never replaced here: a failed state save after it leaves the
-/// pending mark, and `kexec::staged::reconcile` keeps the image. An error before the write rolls back only when the
-/// state already names `build` on trial (an earlier write of it that did not finish).
-pub fn kexec_install_failed(card: &mut Card, state_path: &Path, build: &str, e: &InstallError) -> AfterFailed {
-    if e.recovery == Recovery::Complete {
-        return AfterFailed::Kept;
-    }
-    let st = State::load(state_path).unwrap_or_default();
-    let began = st.trial.is_some() && st.current.as_ref().is_some_and(|c| c.build.trim() == build.trim());
-    if e.recovery == Recovery::Untouched && !began {
-        return AfterFailed::Unwritten;
-    }
-    if st.previous.is_none() {
-        return AfterFailed::NoPrevious;
-    }
-    match rollback(card, state_path, "its install after the kexec start failed", true, None) {
-        Ok(_) => AfterFailed::RolledBack,
-        Err(why) => AfterFailed::RollbackFailed(why),
-    }
 }
 
 /// Clear a handoff when the caller does not already hold the update lock.
