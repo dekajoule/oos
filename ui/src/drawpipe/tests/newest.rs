@@ -71,6 +71,7 @@ fn merged_a_step_after_its_newest(persist: usize, two: bool) {
         assert!(ui.ph.map[0] == alone.map[0], "the copy stands in for its batch, on a picture replaced");
         assert_eq!((ui.counts.used, ui.counts.picture), (1, Some(Picture::New)));
         assert_eq!(ui.counts.picture_records, Some(1), "the stand-in alone is the picture's record");
+        assert!(ui.counts.picture_on_time, "a stand-in's merge took no batch late");
     } else {
         assert!(ui.ph.map[..chs] == held[..], "{:?}: the picture held stays until the merge", persist);
         assert_eq!((ui.counts.used, ui.counts.picture), (1, Some(Picture::Late)), "{:?}", persist);
@@ -96,6 +97,7 @@ fn merged_a_step_after_its_newest(persist: usize, two: bool) {
     // the records of the picture: the batch's ten, the stand-in replaced and not counted again; none under a longer
     // persistence
     assert_eq!(ui.counts.picture_records, minimum.then_some(10), "{:?}", persist);
+    assert_eq!(ui.counts.picture_on_time, minimum, "{:?}: a batch without a target is on time", persist);
     // STOP's read again of the newest (its own number 12, the batch's 11): no use, a picture kept
     ui.m.run = RunState::Stop;
     step(&mut ui);
@@ -176,4 +178,67 @@ fn a_batch_whole_after_its_step_began_shows_in_that_step() {
     assert!(ui.ph.map[..2] == want.map[..2], "the picture is the batch's, in the step it became whole");
     assert_eq!((ui.counts.used, ui.counts.picture, ui.counts.picture_records), (11, Some(Picture::New), Some(10)));
     assert_eq!(pipe.pool.ledger().merge_waits(), (1, 1));
+}
+
+// Break it catches (the owner's flicker gate of 2026-12-09: the spread over the pictures on time, from `:SYSTem:
+// PIPeline:PICTures?` fields 16-18): through the screen's steps (`Ui::step`), a picture whose merge took a batch after
+// the step it was meant for counted on time, or one merged in its step not; a record of the screen's own (no target)
+// counted late; the records of a late picture left out of fields 9-15 (they count every new picture).
+#[test]
+fn a_picture_merged_after_its_batchs_step_counts_its_records_but_not_on_time() {
+    use crate::pacing::{Snapshot, Steps};
+    use crate::wave::Source;
+    let c = fresh();
+    // the step clock of the pipe and of `stages::on_time` on this thread: step 11
+    let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+    steps.publish(Snapshot { step: 11, next_ns: 0, period_ns: 33_333_333 });
+    crate::stages::own_clock(steps);
+    let mut pipe = Pipe::start(0, false, c);
+    pipe.steps = steps;
+    let pipe: &'static Pipe = Box::leak(Box::new(pipe));
+    let _own = own(pipe);
+    pipe.declare_pool(TEST_POOL);
+    let (bytes, fb, s, p) = batch(10, 12_512, false);
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = crate::ui::Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let m = model(1e-6, false, false);
+    (ui.m.tscale, ui.m.ch, ui.m.dots, ui.m.trig_level, ui.m.run) = (m.tscale, m.ch.clone(), m.dots, 0.0, RunState::Run);
+    ui.m.persist = 0;
+    let decode = dec(&s, &p);
+    let frame = |k: usize, seq| {
+        let mut f = Frame::default();
+        decode(&bytes[k * fb..(k + 1) * fb], &mut f);
+        Frame { seq, ..f }
+    };
+    // a record of the screen's own: a new picture of one record, on time (its step merged nothing)
+    ui.step(1.0 / 30.0);
+    shared.lock().unwrap().queue.push_back(Frame { stamp: ui.m.hw_stamp, ..frame(0, 1) });
+    ui.step(1.0 / 30.0);
+    assert_eq!(
+        (ui.counts.picture, ui.counts.picture_records, ui.counts.picture_on_time),
+        (Some(Picture::New), Some(1), true)
+    );
+    // a batch of ten meant for step 11 merged in step 11, then one meant for step 11 merged in step 12
+    for (k, (target, now, on_time)) in [(11, 11, true), (11, 12, false)].into_iter().enumerate() {
+        steps.publish(Snapshot { step: now, next_ns: 0, period_ns: 33_333_333 });
+        let id = k as u64 + 1;
+        let aimed = pipe.pool.ledger().reserve(10).expect("funded").aim(record::Record::new(
+            (id, 10, 0),
+            Some(target),
+            [0; 5],
+            steps,
+        ));
+        Counters::add(&c.intake, 10);
+        let raw = Box::new(Bytes(bytes.clone()));
+        let seq0 = 2 + 10 * k as u64;
+        let b = pipe.feed_reserved(raw, (fb, 0, 10, ui.m.hw_stamp, seq0), None, dec(&s, &p), None, Some(aimed));
+        let mut hp = Helper::default();
+        while pipe.help(&mut hp) {}
+        pipe.help_done(&mut hp);
+        drop(b.expect("room"));
+        ui.step(1.0 / 30.0);
+        let got = (ui.counts.picture, ui.counts.picture_records, ui.counts.picture_on_time);
+        assert_eq!(got, (Some(Picture::New), Some(10), on_time), "meant for step {}, merged in step {}", target, now);
+    }
+    assert_eq!(pipe.pool.ledger().lateness(), (1, 1), "the merge in step 12 is the ledger's late one too");
 }

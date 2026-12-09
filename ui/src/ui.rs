@@ -98,6 +98,7 @@ mod graphics;
 mod interplay_tests;
 mod mathwave;
 mod monitor;
+mod picture;
 mod reference_decode;
 mod reference_search;
 mod remote;

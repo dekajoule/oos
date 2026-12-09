@@ -192,7 +192,8 @@ fn every_step_is_one_picture_and_the_kept_causes_are_disjoint() {
     }
     let a = p.answer();
     let f: Vec<&str> = a.split(',').collect();
-    assert_eq!(f, ["2", "1", "1", "2", "2", "0", "9.9E37", "9.9E37", "0", "0", "0", "0", "0", "0", "0"], "{}", a);
+    let want = ["2", "1", "1", "2", "2", "0", "9.9E37", "9.9E37", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"];
+    assert_eq!(f, want, "{}", a);
 }
 
 #[test]
@@ -218,19 +219,55 @@ fn the_latency_is_a_tail_of_the_merged_batches() {
 #[test]
 fn the_records_of_the_pictures_give_their_spread_and_their_recent_extremes() {
     let p = Pictures::new();
-    p.records(100);
-    p.records(50);
-    p.records(110);
+    let fields = |a: &str| a.split(',').skip(8).take(7).map(str::to_string).collect::<Vec<_>>();
+    p.records(Some(100), true);
+    p.records(Some(50), true);
+    p.records(Some(110), true);
     let a = p.answer();
-    assert_eq!(a.split(',').skip(8).collect::<Vec<_>>(), ["3", "260", "24600", "50", "100", "110", "0"], "{}", a);
+    assert_eq!(fields(&a), ["3", "260", "24600", "50", "100", "110", "0"], "{}", a);
     // an even number: the median is the upper of the two middle ones
-    p.records(120);
+    p.records(Some(120), true);
     let a = p.answer();
-    assert_eq!(a.split(',').skip(8).collect::<Vec<_>>(), ["4", "380", "39000", "50", "110", "120", "0"], "{}", a);
+    assert_eq!(fields(&a), ["4", "380", "39000", "50", "110", "120", "0"], "{}", a);
     // past the recent ones: the sums keep every picture, the extremes and the median the last 256
     for _ in 0..RECENT {
-        p.records(90);
+        p.records(Some(90), true);
     }
     let a = p.answer();
-    assert_eq!(a.split(',').skip(8).collect::<Vec<_>>(), ["260", "23420", "2112600", "90", "90", "90", "0"], "{}", a);
+    assert_eq!(fields(&a), ["260", "23420", "2112600", "90", "90", "90", "0"], "{}", a);
+}
+
+// Break it catches (the owner's flicker gate of 2026-12-09: the spread over the pictures on time): a late picture
+// counted on time, one on time left out, a step without a new picture counted, the on-time sums other than those of
+// fields 9-11 for the same pictures, or fields 16-18 out of their order after the fifteen before them.
+#[test]
+fn the_pictures_on_time_have_sums_of_their_own() {
+    let p = Pictures::new();
+    p.records(Some(10), true);
+    p.records(Some(20), false);
+    p.records(None, true);
+    p.records(Some(12), true);
+    let a = p.answer();
+    let f: Vec<&str> = a.split(',').collect();
+    assert_eq!(f.len(), 18, "{}", a);
+    // every new picture in fields 9-15, the late one too; those on time alone in 16-18
+    assert_eq!(f[8..], ["3", "42", "644", "10", "12", "20", "0", "2", "22", "244"], "{}", a);
+}
+
+// Break it catches: a picture whose merge took a batch after the step it was meant for counted on time, one merged in
+// its own step or a later one (meant ahead) counted late, or a picture without a target or without a step clock late.
+#[test]
+fn a_picture_is_on_time_unless_its_merge_took_a_batch_meant_for_an_earlier_step() {
+    use crate::pacing::{Snapshot, Steps};
+    let steps: &'static Steps = Box::leak(Box::new(Steps::new()));
+    own_clock(steps);
+    steps.publish(Snapshot { step: 12, next_ns: 0, period_ns: 33_333_333 });
+    assert!(on_time(None), "nothing merged with a target");
+    assert!(on_time(Some(12)) && on_time(Some(13)), "merged in its step, or meant for a later one");
+    assert!(!on_time(Some(11)) && !on_time(Some(0)), "merged a step or more after its own");
+    // a write in the way of every look: no step to compare with
+    steps.stall(true);
+    assert!(on_time(Some(11)));
+    steps.stall(false);
+    assert!(!on_time(Some(11)));
 }
