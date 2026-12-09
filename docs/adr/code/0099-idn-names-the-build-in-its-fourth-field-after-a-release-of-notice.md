@@ -1,6 +1,6 @@
 # ADR 0099: `*IDN?` names the build in its fourth field, after a release of notice
 
-- Status: proposed
+- Status: accepted (the maintainer waived the notice period on 2026-12-09)
 - Date: 2026-12-02
 - Category: code
 
@@ -23,6 +23,13 @@ the first word of `/etc/oos-build`, kept to letters, digits and `-._`, so the an
 build file (a computer, a test) the field stays `oos-ui <version>`. The release that announces it says so in the
 reference and in `CHANGELOG.md`; the change itself raises the interface's MAJOR version once the version of ADR 0055
 exists, and is the only change of `*IDN?` this record allows.
+
+## Note, 2026-12-09
+
+The maintainer waived the release of notice and put the change in as the default on 2026-12-09, in the same pull
+request that accepts this record. No release since the plan came out except v0.2.3, whose `*IDN?` is unchanged, so no
+release has announced it. The interface version of ADR 0055 does not exist yet, so there is nothing to raise: its
+first version, 1.0, takes the answer as it is now. The line in `changelog.d` says what changed.
 
 ## Alternatives
 

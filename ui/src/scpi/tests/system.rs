@@ -3,20 +3,59 @@
 
 use super::*;
 
-// Keep the four fields and the released version format stable for SCPI clients.
+// Keep the four fields and the released version format stable for SCPI clients (ADR 0099: the build follows the
+// version in the fourth field when the image has one; a computer and a test have none).
 #[test]
 fn idn_reports_the_current_four_fields() {
     let (mut s, mut ui, cv) = session();
     let reply = line(&mut s, &mut ui, &cv, "*IDN?");
     let fields: Vec<_> = reply.trim_end().split(',').collect();
     let platform = oos_hal::model::platform();
+    let version = env!("CARGO_PKG_VERSION");
+    let software = match oos_system::system::running_build() {
+        Some(b) => format!("oos-ui {version} build {b}"),
+        None => format!("oos-ui {version}"),
+    };
     assert_eq!(
         fields,
-        [
-            "OOS",
-            platform.caps.name.as_str(),
-            platform.serial.as_deref().unwrap_or("0"),
-            concat!("oos-ui ", env!("CARGO_PKG_VERSION"))
-        ]
+        ["OOS", platform.caps.name.as_str(), platform.serial.as_deref().unwrap_or("0"), software.as_str()]
     );
+}
+
+// Break it catches: the build left out of the fourth field, put in another field, or a second field separator in
+// it; the old form lost without a build. The build is the first word of the file, as `build_of` reads it.
+#[test]
+fn idn_software_names_the_build_after_the_version() {
+    assert_eq!(super::super::dispatch::idn_software("0.2.5", None), "oos-ui 0.2.5");
+    assert_eq!(
+        super::super::dispatch::idn_software("0.2.5", Some("20261201-100152")),
+        "oos-ui 0.2.5 build 20261201-100152"
+    );
+    // two builds of one release are told apart; the version is the second word, the build the fourth
+    let a = super::super::dispatch::idn_software("0.2.5", Some("20261201-100152"));
+    let b = super::super::dispatch::idn_software("0.2.5", Some("20261202-090000"));
+    assert_ne!(a, b);
+    assert_eq!(a.split(' ').nth(1), Some("0.2.5"));
+    assert_eq!(a.split(' ').nth(3), Some("20261201-100152"));
+}
+
+// Break it catches: a build from the file that carries a field separator, a space or a line into a remote answer,
+// so the answer would no longer have four comma-separated fields.
+#[test]
+fn idn_with_a_build_file_keeps_four_fields() {
+    use oos_system::system::build_of;
+    for (file, build) in [
+        ("20261201-100152 abc123 dirty\n", "20261201-100152"),
+        ("2026,12;01\n", "20261201"),
+        ("a b,c\n", "a"),
+        ("v1.2_3-rc\r\n", "v1.2_3-rc"),
+    ] {
+        let b = build_of(file);
+        assert_eq!(b.as_deref(), Some(build), "{file:?}");
+        let idn = format!("OOS,DHO924S,0,{}", super::super::dispatch::idn_software("0.2.5", b.as_deref()));
+        assert_eq!(idn.split(',').count(), 4, "{idn}");
+        assert!(idn.chars().all(|c| c.is_ascii_alphanumeric() || " ,-._".contains(c)), "{idn}");
+    }
+    assert_eq!(build_of(" \n"), None);
+    assert_eq!(build_of(",;\n"), None);
 }

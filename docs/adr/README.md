@@ -113,7 +113,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0094](system/0094-stage-kexec-candidates-in-the-rollback-slot.md) | system | Stage a signed kexec candidate in the rollback slot | proposed |
 | [0095](system/0095-memory-pressure-stops-acquisition-before-exit.md) | system | High process memory (RSS) stops acquisition before a leak exit | proposed |
 | [0098](code/0098-every-draw-adapter-shares-one-batch-contract.md) | code | Every draw adapter shares one batch and ownership contract | accepted |
-| [0099](code/0099-idn-names-the-build-in-its-fourth-field-after-a-release-of-notice.md) | code | `*IDN?` names the build in its fourth field, after a release of notice | proposed |
+| [0099](code/0099-idn-names-the-build-in-its-fourth-field-after-a-release-of-notice.md) | code | `*IDN?` names the build in its fourth field, after a release of notice | accepted |
 | [0101](hardware/0101-self-calibration-results-are-one-selected-set.md) | hardware | The self-calibration's results are one set, selected by a record that is written last | proposed |
 | [0102](system/0102-hislip-on-the-scope-is-a-switch-of-its-own-off-by-default.md) | system | HiSLIP on the scope is a switch of its own under Remote services, off by default | proposed |
 | [0103](system/0103-releases-carry-github-build-provenance-pinned-to-the-release-workflow.md) | system | Releases carry GitHub build provenance, and only the release workflow of dekajoule/oos counts as signer | proposed |
