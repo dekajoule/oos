@@ -39,13 +39,15 @@ with open(args[-1], "r+b") as image:
         image.write(b"x")
 """ % (BACKUP_SUPERBLOCK, BACKUP_SUPERBLOCK, BACKUP_SUPERBLOCK)
 
-# dd with the operands the script uses. A write to the area is traced as "write FIRST COUNT" (sectors); CUT=N:K stops
-# the N-th such write after K bytes and kills the script, as a power loss would. Without conv=notrunc it truncates
-# its output, as GNU dd does.
+# dd with the operands the script uses. A write to the area must flush the card (conv=notrunc,fsync) and is traced as
+# "write FIRST COUNT" (sectors); CUT=N:K stops the N-th such write after K bytes and kills the script, as a power loss
+# would. Without conv=notrunc it truncates its output, as GNU dd does.
 DD = r"""#!/usr/bin/env python3
 import os, signal, sys
 ops = dict(arg.split("=", 1) for arg in sys.argv[1:])
-assert set(ops) <= {"if", "of", "bs", "skip", "seek", "count", "conv"} and ops.get("conv", "notrunc") == "notrunc", ops
+assert set(ops) <= {"if", "of", "bs", "skip", "seek", "count", "conv"}, ops
+assert ops.get("conv", "notrunc") in ("notrunc", "notrunc,fsync"), ops
+assert ops.get("of") != "card" or ops.get("conv") == "notrunc,fsync", ops
 bs, skip, seek = int(ops.get("bs", 512)), int(ops.get("skip", 0)), int(ops.get("seek", 0))
 count = int(ops["count"]) if "count" in ops else None
 if ops.get("if") == "/dev/zero":
@@ -70,7 +72,7 @@ if ops["of"] == "card":
             card.write(data)
         os.kill(os.getppid(), signal.SIGKILL)
         sys.exit(1)
-mode = "r+b" if ops.get("conv") == "notrunc" and os.path.exists(ops["of"]) else "wb"
+mode = "r+b" if "notrunc" in ops.get("conv", "") and os.path.exists(ops["of"]) else "wb"
 with open(ops["of"], mode) as out:
     out.seek(seek * bs)
     out.write(data)
@@ -79,7 +81,6 @@ with open(ops["of"], mode) as out:
 FAKES = {
     "mke2fs-e2fsprogs": MKE2FS,
     "dd": DD,
-    "sync": "#!/bin/sh\necho sync >> trace",
     "date": f"#!/bin/sh\necho {NOW}",
     "wc": '#!/bin/sh\n/usr/bin/wc "$@" | /usr/bin/tr -d " "',
     "e2fsck": "#!/bin/sh\necho check >> trace",
@@ -88,8 +89,8 @@ FAKES = {
     "df": "#!/bin/sh\nexit 0",
 }
 UUID = "0b9f8a52-3c1e-4d7a-9a51-6a2e4c0f7d11"
-FORMAT = ["write 0 1", "sync", "write 4 32764", "sync", "write 1 3", "sync", "write 0 1", "sync"]
-FINISH = FORMAT[2:]
+FORMAT = ["write 0 1", "write 4 32764", "write 1 3", "write 0 1"]
+FINISH = FORMAT[1:]
 ADMITTED = ["check", "mount"]
 
 
@@ -219,10 +220,11 @@ class FirstFormat(unittest.TestCase):
         (self.root / "card").write_bytes(bytes(card))
         return bytes(card)
 
-    # Break it catches: the intent alone taken as permission to write over what else is in the area
+    # Break it catches: the intent alone taken as permission to write over what else is in the area, and a byte check
+    # that starts after sector 1 (512: its first byte, 1023: its last, 1024: the first of the superblock)
     def test_foreign_bytes_under_an_intent_are_left_alone(self):
         image = self.image()
-        for at in (4 << 20, 1080, BACKUP_SUPERBLOCK + 56, AREA - 1):
+        for at in (SECTOR, 2 * SECTOR - 1, 2 * SECTOR, 4 << 20, 1080, BACKUP_SUPERBLOCK + 56, AREA - 1):
             with self.subTest(at=at):
                 (self.root / "card").write_bytes(bytes(AREA))
                 card = self.started()
