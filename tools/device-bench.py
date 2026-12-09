@@ -18,7 +18,11 @@ The wiring: the generator's output on CH1 (`--gen-ch`), the other inputs open. E
 dropped a second, the median step and render time; then the median and p90 of `*OPC?` and of a query
 (`:TIMebase:SCALe?`), timed on this computer. With each run it notes the waveform type the view drew with
 (`:DISPlay:TYPE?`) and the live-compression factor (`compress k`); `--compare` names the views where the two results
-differ in either, since their rates do not measure the same work. The 18 views of the set `fork` are those of the
+differ in either, since their rates do not measure the same work. Around the interval it reads
+`:SYSTem:PIPeline:COUNt?`, `STAGes?` and `PICTures?` and stores both readings; from the payload of the batch reads it
+gives bytes, reads and records a second and their share of the link (PCIe Gen1 x4, 1000 MB/s nominal), and from the
+sample count and rate both blind-time estimates of docs/draw-pipeline-plan.md, "Benchmark plan". A value it cannot
+give is absent, with its reason under `pipeline_errors` and on stderr. The 18 views of the set `fork` are those of the
 comparison with the fork yottabytesolutions/oos (issue #432); the set `extra` adds Peak below the full rate and Average
 with its count.
 Before the first view it queries every setting a run changes (`setup_items`, the generator's output, Run or Stop); at
@@ -75,7 +79,8 @@ VIEWS = {
 
 # the measured fields, and how a step back is judged against a baseline: (field, worse when, tolerance as a factor,
 # tolerance added in the field's unit)
-FIELDS = ["pics_s", "used_s", "acq_s", "dropped_s", "step_ms", "render_ms", "opc_ms", "opc_p90_ms", "query_ms"]
+FIELDS = ["pics_s", "used_s", "acq_s", "dropped_s", "step_ms", "render_ms", "opc_ms", "opc_p90_ms", "query_ms",
+          "payload_bytes_s", "reads_s", "records_s", "link_share", "acq_blind", "shown_blind"]
 LIMITS = [("pics_s", "lower", 0.95, 0.0), ("used_s", "lower", 0.85, 0.0), ("step_ms", "higher", 1.3, 1.0),
           ("opc_ms", "higher", 1.5, 2.0)]
 TRIGGER_COUNTERS = (("acq", "acquired"), ("used", "used"))
@@ -125,6 +130,153 @@ def rates(a, b, steps, renders):
     return {"pics_s": (b["frames"] - a["frames"]) / dt, "used_s": (b["used"] - a["used"]) / dt,
             "acq_s": (b["acq"] - a["acq"]) / dt, "dropped_s": (b["dropped"] - a["dropped"]) / dt,
             "step_ms": med(steps), "render_ms": med(renders)}
+
+
+# the PCIe link between the FPGA and the SoC: Gen1, four lanes, 2.5 GT/s a lane with 8b/10b coding, so 250 MB/s a lane
+# and 1000 MB/s in all, nominal: the denominator of `link_share`, before the protocol's own overhead
+LINK_BYTES_S = 1_000_000_000
+# `:SYSTem:PIPeline:COUNt?` (docs/scpi.md): every field counts since the start, but `in_flight`, a level
+COUNT_FIELDS = ("acquired", "used", "dropped", "no_buffer", "not_taken", "filtered", "queue_full", "obsolete_view",
+                "unclaimed", "in_flight", "unknown")
+# `:SYSTem:PIPeline:PICTures?` (docs/scpi.md): the latency's percentiles and the last pictures' records are levels
+PICTURE_FIELDS = ("new", "late", "no_batch", "blank", "unknown", "latency_count", "latency_p50", "latency_p99",
+                  "pictures", "records", "records_squared", "min", "median", "max", "held_short", "on_time_pictures",
+                  "on_time_records", "on_time_records_squared")
+PICTURE_SECONDS = ("latency_p50", "latency_p99")
+LEVELS = {"in_flight", "latency_p50", "latency_p99", "min", "median", "max"}
+# `:SYSTem:PIPeline:STAGes?`: per stage its count and four times, then the payload of the batch reads
+STAGE_TIMES = ("p50", "p99", "cpu_p50", "cpu_p99")
+PAYLOAD_FIELDS = ("reads", "frames", "bytes")
+# the answer of a time nothing measured
+NOTHING_TIMED = 9.9e37
+PIPELINE = ((":SYST:PIP:COUN?", "count"), (":SYST:PIP:STAG?", "stages"), (":SYST:PIP:PICT?", "pictures"))
+
+
+def counter(text):
+    if not re.fullmatch(r"\d+", text):
+        raise ValueError(f"not a counter: {text!r}")
+    return int(text)
+
+
+def seconds(text):
+    """A time of the pipeline's answers in seconds; None for `9.9E37`, nothing timed."""
+    try:
+        v = float(text)
+    except ValueError:
+        raise ValueError(f"not a time: {text!r}") from None
+    if not math.isfinite(v) or v < 0:
+        raise ValueError(f"not a time: {text!r}")
+    return None if v >= NOTHING_TIMED else v
+
+
+def parse_count(text):
+    """The counters of a `:SYSTem:PIPeline:COUNt?` answer, by name; ValueError for any other text."""
+    parts = text.split(",")
+    if len(parts) != len(COUNT_FIELDS):
+        raise ValueError(f"{len(parts)} fields, not {len(COUNT_FIELDS)}")
+    return {k: counter(v) for k, v in zip(COUNT_FIELDS, parts)}
+
+
+def parse_pictures(text):
+    """The fields of a `:SYSTem:PIPeline:PICTures?` answer, by name; ValueError for any other text."""
+    parts = text.split(",")
+    if len(parts) != len(PICTURE_FIELDS):
+        raise ValueError(f"{len(parts)} fields, not {len(PICTURE_FIELDS)}")
+    return {k: seconds(v) if k in PICTURE_SECONDS else counter(v) for k, v in zip(PICTURE_FIELDS, parts)}
+
+
+def parse_stages(text):
+    """The stage clocks and the payload of a `:SYSTem:PIPeline:STAGes?` answer: {stage: {count, p50, ...},
+    "PAYL": {reads, frames, bytes}}; ValueError for any other text, or without the payload last."""
+    out = {}
+    *stages, payload = text.split(";")
+    for stage in stages:
+        name, *parts = stage.split(",")
+        if not re.fullmatch(r"[A-Z]{4}", name) or name in out or len(parts) != 1 + len(STAGE_TIMES):
+            raise ValueError(f"not a stage: {stage!r}")
+        out[name] = {"count": counter(parts[0]), **{k: seconds(v) for k, v in zip(STAGE_TIMES, parts[1:])}}
+    name, *parts = payload.split(",")
+    if name != "PAYL" or len(parts) != len(PAYLOAD_FIELDS):
+        raise ValueError(f"not the payload: {payload!r}")
+    out["PAYL"] = {k: counter(v) for k, v in zip(PAYLOAD_FIELDS, parts)}
+    return out
+
+
+PARSERS = {"count": parse_count, "stages": parse_stages, "pictures": parse_pictures}
+
+
+def read_pipeline(link):
+    """One reading of the three pipeline queries, timed on this computer: {"t", "count", "stages", "pictures",
+    "errors"}. A query the scope refuses or whose answer does not parse is None, with its reason in `errors`."""
+    out = {"t": time.monotonic(), "errors": []}
+    for query, key in PIPELINE:
+        answer = ask(link, query)
+        out[key] = None
+        if answer is None:
+            out["errors"].append(f"{query} refused")
+            continue
+        try:
+            out[key] = PARSERS[key](answer)
+        except ValueError as error:
+            out["errors"].append(f"{query} unparsable ({error}): {answer!r}")
+    return out
+
+
+def monotonic_counters(reading):
+    """The counters of a pipeline reading that only grow, as {name: value}; the levels are left out."""
+    out = {}
+    if reading["count"] is not None:
+        out.update({f"count.{k}": v for k, v in reading["count"].items() if k not in LEVELS})
+    if reading["pictures"] is not None:
+        out.update({f"pictures.{k}": v for k, v in reading["pictures"].items() if k not in LEVELS})
+    if reading["stages"] is not None:
+        for name, fields in reading["stages"].items():
+            out.update({f"stages.{name}.{k}": v for k, v in fields.items() if k in ("count", *PAYLOAD_FIELDS)})
+    return out
+
+
+def went_back(before, after):
+    """One line for each counter that is smaller after than before: a restart of the program or a broken counter."""
+    a, b = monotonic_counters(before), monotonic_counters(after)
+    return [f"{k} went back from {a[k]} to {b[k]}" for k in a if k in b and b[k] < a[k]]
+
+
+def link_rates(before, after):
+    """The payload of the batch reads between two readings: bytes, reads and records (frames) a second, and the
+    bytes' share of the link (`LINK_BYTES_S`). None for each when a reading lacks the payload or a counter went back."""
+    absent = {"payload_bytes_s": None, "reads_s": None, "records_s": None, "link_share": None}
+    if before["stages"] is None or after["stages"] is None:
+        return absent
+    a, b = before["stages"]["PAYL"], after["stages"]["PAYL"]
+    if any(b[k] < a[k] for k in PAYLOAD_FIELDS):
+        return absent
+    dt = after["t"] - before["t"]
+    if dt <= 0:
+        return absent
+    payload = (b["bytes"] - a["bytes"]) / dt
+    return {"payload_bytes_s": payload, "reads_s": (b["reads"] - a["reads"]) / dt,
+            "records_s": (b["frames"] - a["frames"]) / dt, "link_share": payload / LINK_BYTES_S}
+
+
+def number(text):
+    """A number the scope answered, or None when it is not one."""
+    try:
+        v = float(text)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def blind_time(acq_s, used_s, samples, rate):
+    """The two blind-time estimates of docs/draw-pipeline-plan.md, "Benchmark plan": the record span is the applied
+    sample count over the sample rate, and each estimate is 1 - records a second x span, from the acquired records
+    (`acq_blind`) and from the records shown (`shown_blind`). None where an input is missing; not clamped, so an
+    estimate below 0 shows records that overlap, where the plan's assumption does not hold."""
+    n, r = number(samples), number(rate)
+    span = n / r if n is not None and r is not None and n > 0 and r > 0 else None
+    def estimate(per_s):
+        return None if span is None or per_s is None or math.isnan(per_s) else 1 - per_s * span
+    return {"span_s": span, "acq_blind": estimate(acq_s), "shown_blind": estimate(used_s)}
 
 
 def p90(v):
@@ -186,6 +338,11 @@ def measure(link, view, gen_ch, settle, length, triggered=False, display=None):
     time.sleep(settle)
     if triggered:
         require_normal(link, "start")
+    # an error left in the queue would read as a refused pipeline query (`ask`): those of the setup (a channel or a
+    # generator the model lacks) are read away, as the setup has always left them
+    drain_errors(link)
+    applied = (link.query(":ACQ:MDEP?"), link.query(":ACQ:SRAT?"))
+    before = read_pipeline(link)
     a = parse_state(link.query(":SYST:STAT?"))
     if triggered:
         check_counters(a, None)
@@ -201,6 +358,8 @@ def measure(link, view, gen_ch, settle, length, triggered=False, display=None):
         steps.append(s["step"])
         renders.append(s["render"])
     b = parse_state(link.query(":SYST:STAT?"))
+    after = read_pipeline(link)
+    applied_after = (link.query(":ACQ:MDEP?"), link.query(":ACQ:SRAT?"))
     if triggered:
         require_normal(link, "end")
         check_counters(b, previous)
@@ -209,20 +368,50 @@ def measure(link, view, gen_ch, settle, length, triggered=False, display=None):
                 raise ValueError(f"{name} counter did not advance during "
                                  "measurement (check generator wiring and trigger settings)")
     r = rates(a, b, steps, renders)
+    r.update(pipeline(r, a, b, before, after, applied, applied_after))
     opc = timed(link, "*OPC?", 40)
     query = timed(link, ":TIM:SCAL?", 20)
     r.update(opc_ms=statistics.median(opc), opc_p90_ms=p90(opc), query_ms=statistics.median(query))
-    r.update(srate=link.query(":ACQ:SRAT?"), mdep=link.query(":ACQ:MDEP?"))
+    r.update(srate=applied_after[1], mdep=applied_after[0])
     # what the view drew with: a waveform type or a compression that differs between two builds is other work
     r.update(display=link.query(":DISP:TYPE?"), compress_k=None if math.isnan(b["k"]) else b["k"])
     return r
 
 
+def pipeline(r, a, b, before, after, applied, applied_after):
+    """What a run adds to its rates `r` from the state lines `a` and `b` and the pipeline readings around them: the
+    readings, the link's rates between them (`link_rates`), the interval and counts of the state lines with both
+    blind-time estimates (`blind_time`), and every reason a value is absent, under `pipeline_errors`. The estimates
+    need the sample count and rate applied at the start and the end of the interval to agree, and the state line's
+    acquired and used counters not to go back."""
+    errors = before.pop("errors") + after.pop("errors") + went_back(before, after)
+    acquired, used = b["acq"] - a["acq"], b["used"] - a["used"]
+    out = {"pipeline": {"before": before, "after": after}, **link_rates(before, after),
+           "interval_s": b["t"] - a["t"], "acquired": None if math.isnan(acquired) else acquired,
+           "used": None if math.isnan(used) else used}
+    for name, n in (("acquired", acquired), ("used", used)):
+        if math.isnan(n):
+            errors.append(f"no {name} counter in :SYST:STAT?")
+        elif n < 0:
+            errors.append(f"{name} counter of :SYST:STAT? went back by {-n}")
+            out[name] = None
+    if applied != applied_after:
+        errors.append(f"sample count and rate changed in the interval: {applied} to {applied_after}")
+        out.update(blind_time(None, None, None, None))
+    else:
+        out.update(blind_time(r["acq_s"] if out["acquired"] is not None else None,
+                              r["used_s"] if out["used"] is not None else None, *applied))
+        if out["span_s"] is None:
+            errors.append(f"no record span from sample count {applied[0]!r} and rate {applied[1]!r}")
+    out["pipeline_errors"] = errors
+    return out
+
+
 def summary(runs):
-    """Median, low and high of each field over the runs of a view."""
+    """Median, low and high of each field over the runs of a view; None for a field no run has a value of."""
     out = {}
     for k in FIELDS:
-        v = [r[k] for r in runs if not math.isnan(r[k])]
+        v = [r[k] for r in runs if r.get(k) is not None and not math.isnan(r[k])]
         out[k] = {"median": statistics.median(v), "low": min(v), "high": max(v)} if v else None
     return out
 
@@ -234,8 +423,8 @@ def build_of(link):
 
 
 def print_view(name, s):
-    print(f"{name:22} " + "  ".join(f"{k} {fmt(s[k])}" for k in ("pics_s", "used_s", "step_ms", "opc_ms")),
-          flush=True)
+    print(f"{name:22} " + "  ".join(f"{k} {fmt(s.get(k))}" for k in (
+        "pics_s", "used_s", "step_ms", "opc_ms", "records_s", "link_share", "acq_blind", "shown_blind")), flush=True)
 
 
 # the exit status of a run whose setup could not be restored in full, whatever the measurement did (1 is a failed
@@ -570,6 +759,8 @@ def bench(o):
                 break
             s = summary(runs)
             result["views"][view[0]] = {"runs": runs, "summary": s}
+            for error in (e for r in runs for e in r["pipeline_errors"]):
+                print(f"device-bench: {view[0]}: {error}", file=sys.stderr)
             if not o.triggered:
                 print_view(view[0], s)
     except LinkError as error:
@@ -607,7 +798,7 @@ def fmt(s):
     if s is None:
         return "-"
     m = s["median"]
-    text = f"{m:,.0f}" if abs(m) >= 100 else f"{m:.1f}"
+    text = f"{m:,.0f}" if abs(m) >= 100 else f"{m:.1f}" if abs(m) >= 1 else f"{m:.3f}"
     return text + (f" ({s['low']:.3g}-{s['high']:.3g})" if s["high"] != s["low"] else "")
 
 
