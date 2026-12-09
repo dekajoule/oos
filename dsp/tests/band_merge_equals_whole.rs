@@ -103,6 +103,20 @@ fn fold_bands_and_merge(initial: &[u16], width: usize, records: &[Record]) -> (V
     (merged, plane_of)
 }
 
+/// Per pixel, without differences: the weights of every span over it, added with saturation to the initial value.
+/// Independent of `fold_packed_bands`, so a fault in its arithmetic cannot hide on both sides.
+fn fold_reference(initial: &[u16], width: usize, records: &[Record]) -> Vec<u16> {
+    let mut sums = vec![0u16; width * HEIGHT];
+    for r in records {
+        for (column, &(first, last, weight)) in r.columns.clone().zip(&r.spans) {
+            for row in first..=last {
+                sums[row * width + column] += weight;
+            }
+        }
+    }
+    initial.iter().zip(&sums).map(|(&pixel, &sum)| pixel.saturating_add(sum)).collect()
+}
+
 /// The packed layout the renderer keeps: all band planes in one buffer, folded in one call.
 fn fold_packed(initial: &[u16], width: usize, records: &[Record]) -> Vec<u16> {
     let mut map = initial.to_vec();
@@ -141,7 +155,11 @@ fn check(seed: u64, width: usize, record_columns: &[Range<usize>]) {
         (0..width * HEIGHT).map(|_| if rng.below(4) == 0 { u16::MAX - rng.below(300) as u16 } else { 0 }).collect();
     let records: Vec<Record> = record_columns.iter().map(|c| record(&mut rng, c.clone())).collect();
     let whole = fold_whole(&initial, width, &records);
-    let (merged, plane_of) = fold_bands_and_merge(&initial, width, &records);
+    let reference = fold_reference(&initial, width, &records);
+    let plane_of: Vec<usize> = (0..width).map(|c| c / BAND_COLS).collect();
+    assert_same(&format!("seed {seed:#x}, per-pixel reference"), width, &reference, &whole, &plane_of);
+    let (merged, merged_plane_of) = fold_bands_and_merge(&initial, width, &records);
+    assert_eq!(merged_plane_of, plane_of, "seed {seed:#x}: band plane of each column");
     assert_same(&format!("seed {seed:#x}, separate bands"), width, &whole, &merged, &plane_of);
     let packed = fold_packed(&initial, width, &records);
     assert_same(&format!("seed {seed:#x}, packed bands"), width, &whole, &packed, &plane_of);
