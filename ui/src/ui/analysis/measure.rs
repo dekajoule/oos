@@ -570,6 +570,10 @@ impl Ui {
     }
 
     pub(in crate::ui) fn measure_channel_sources(&mut self) {
+        let stamp = super::super::records::frame_stamp(self.last[0].as_ref().map(|r| self.measurement_record(r)));
+        // a value kept while the record's own is computing may be of a capture before: the stamp of the values then
+        // stays that of the last writer (`MeasBackground::stamp`), so a held pair record waits for a new raw one
+        let mut kept = false;
         for channel in 0..NCH {
             let full = self.channel_needs_full_analysis(channel);
             let mut analysis = self.channel_measurement(channel, full).map(|(analysis, _)| analysis);
@@ -583,6 +587,7 @@ impl Ui {
                     .filter(|cache| !cache.key.basic && cache.analysis.valid)
                     .map(|cache| Arc::clone(&cache.analysis));
                 if analysis.is_none() && self.measured.ch[channel].valid {
+                    kept = true;
                     continue;
                 }
             }
@@ -613,6 +618,9 @@ impl Ui {
                 *self.azr.ch_measure[channel].borrow_mut() = None;
                 self.azr.ch_measure_pending[channel].set(None);
             }
+        }
+        if !kept {
+            self.meas_bg.stamp = stamp;
         }
     }
 
@@ -672,9 +680,10 @@ impl Ui {
 
     /// The record the channels are measured on is a capture of the settings asked of the hardware now (ADR 0109): not
     /// while the hardware runs and that record is of settings left since (its frame's stamp is not `hw_stamp`), or of
-    /// settings the next step only publishes (`Source::hw_request_moved`, a SINGLE not yet armed). Off the hardware, in
-    /// STOP (the record shown is the one measured), in a record session, on a history record and for a record without
-    /// a frame always.
+    /// settings the next step only publishes (`Source::hw_request_moved`, a SINGLE not yet armed). A pair record held
+    /// between raw ones (live compression, deep memory) shows the value of the last raw record: that record's stamp
+    /// (`MeasBackground::stamp`) must be `hw_stamp`. Off the hardware, in STOP (the record shown is the one measured),
+    /// in a record session, on a history record and for a record without a frame always.
     pub(in crate::ui) fn measured_capture_current(&self) -> bool {
         if !self.src.is_hw() || self.m.run != RunState::Run || self.record_mode() || self.history.pos.is_some() {
             return true;
@@ -682,6 +691,14 @@ impl Ui {
         let Some(record) = self.last[0].as_ref() else { return true };
         let Some(raw) = self.measurement_record(record).raw.as_ref() else { return true };
         if raw.frame.stamp != self.m.hw_stamp || (self.m.trig_mode == TrigMode::Single && !self.single_armed) {
+            return false;
+        }
+        // a pair record between raw ones keeps the value of the last raw record (`meas_unclipped`, `step_measure`):
+        // that record, not the pair record shown, must be of these settings
+        let shown = record.raw.as_ref().map(|r| &*r.frame);
+        if (crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown))
+            && self.meas_bg.stamp != Some(self.m.hw_stamp)
+        {
             return false;
         }
         let candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
@@ -852,6 +869,22 @@ impl Ui {
         let mut m = self.m.clone();
         self.src.hw_hold(&mut m, false, 0, false, false, |_| {});
         self.m.hw_stamp = m.hw_stamp;
+    }
+
+    /// Tests outside the screen: the frame loop's polls of the background measurement (`measure_in_background`) until
+    /// no record waits for it and no job is out.
+    pub(crate) fn meas_settle_background(&mut self) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while self.meas_bg.want || self.meas_bg.worker.as_ref().is_some_and(|w| w.busy) {
+            assert!(std::time::Instant::now() < end, "the background measurement never answered");
+            self.meas_poll();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Tests outside the screen: the sequence number of the frame shown and whether it is min/max pairs.
+    pub(crate) fn meas_shown_frame(&self) -> Option<(u64, bool)> {
+        self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| (r.frame.seq, r.frame.envelope))
     }
 
     /// Tests outside the screen: the frame loop's poll of the measurement worker once its job ended.

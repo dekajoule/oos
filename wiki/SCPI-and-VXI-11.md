@@ -281,7 +281,7 @@ Without SCPI: `http://<scope>:8080/screen.png` (or `.bmp`) gives the same pictur
 
 | Command | What it does |
 |---|---|
-| `:MEASure:ITEM? <item>[,<source>]` | one value; without a source the one selected in Measure. Right after a setting change in RUN it waits for a capture of the new settings, and for a deep record's value still being computed, up to 3 s (`9.9E37` if none by then): set your client's timeout above 3 s, and put the query first in its line |
+| `:MEASure:ITEM? <item>[,<source>]` | one value; without a source the one selected in Measure. Right after a setting change in RUN it waits for a capture of the new settings, and for a deep record's value still being computed, up to 3 s (`9.9E37` if none by then): set your client's timeout above 3 s, and ask no other query before it in its line (a setting before it is fine) |
 | `:MEASure:ITEM? <pair>,<A>,<B>` | a value between two sources (delay, phase, skew, setup/hold) |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | adds the measurement to the strip on screen |
 | `:MEASure:SOURce[?] <A>[,<B>]` | default sources |
