@@ -150,12 +150,14 @@ final frame (docs/fork/stop-exact.md).
 
 ## What stays raw
 
-Every record the UI measures is raw. For compressed batches, at most once per
-`board::policy::compress::RAW_PERIOD` (200 ms) the acquisition thread plays the newest frame once more without
-compression (`seq::read_raw_again`, before the next arm and before prearm). That frame takes the newest frame's place
-in the queue. `acquire` makes the record from it for measurements, cursors, FFT, decode, history and autoset. If the
-second read fails, the compressed frame is used and the status line says so. A raw read after every batch cost 7-9 %
-of the frames at 1 channel, 1 and 100 us/div (unitlab round 2). A raw read once per 200 ms adds a few reads a second.
+Every record the UI measures is raw. For compressed batches, at most once per `board::policy::compress::RAW_PERIOD` (200
+ms) the acquisition thread plays the newest frame once more without compression (`seq::read_raw_again`, before the next
+arm and before prearm; with the deposit workers after the batch went to them, as nothing arms a compressed batch ahead:
+the read and its decode, some 2 ms on the DHO924S, made a step's batch late every fifth of a second, 16 % of Dots Auto's
+steps under the locked cadence, 2026-12-09). That frame takes the newest frame's place in the queue. `acquire` makes the
+record from it for measurements, cursors, FFT, decode, history and autoset. If the second read fails, the compressed
+frame is used and the status line says so. A raw read after every batch cost 7-9 % of the frames at 1 channel, 1 and 100
+us/div (unitlab round 2). A raw read once per 200 ms adds a few reads a second.
 
 Between two raw records the newest record is of pairs. While running the UI does not measure those
 (`compress::hold`): the measurement shown stays that of the last raw record, so every value belongs to one record and

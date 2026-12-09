@@ -32,14 +32,15 @@ pub type VoltsFn = fn(&[u8], usize, usize, usize, usize, (f32, f32), &mut Vec<f3
 /// with a header).
 pub type CodesInto = Arc<dyn Fn(&[u8], &mut Frame) -> Option<CodeLayout> + Send + Sync>;
 
-/// Why a frame that was read was not drawn (ADR 0088 decision 7): each frame `dropped` counts is counted under one cause
-/// too, by the place that leaves it out (`Counters::exclude`).
+/// Why a frame that was read was not drawn (ADR 0088 decision 7): each frame `dropped` counts is counted under one
+/// cause too, by the place that leaves it out (`Counters::exclude`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// the deposit workers still held every read-out buffer: the batch's frames before the newest were not drawn; or
     /// the drawers' sets of maps (or the Average's runs) were at their bound in the ledger (drawpipe.rs: `Mail`)
     NoBuffer,
-    /// the screen takes fewer of a batch's frames (`Shared::take`): the older ones are left out unseen
+    /// the screen takes fewer of a batch's frames (`Shared::take`): the older ones are left out unseen; or a step meant
+    /// for K batches whose others never came, left out whole (`drawpipe/later.rs`), its trigger statistics with it
     NotTaken,
     /// left out by the acquisition's own checks: frame 0 held across the arm, a frame whose edge is not at the trigger
     /// point, the first frame after a change of settings
@@ -242,23 +243,30 @@ pub struct Ask {
     pub source: Option<Source>,
     /// the bytes of one of its records as read (0: not known): a new view's cost follows the last one's by them
     pub bytes: u64,
+    /// how long the acquisition thread has in a step for the fill and the read of a batch (ns, as the batches before
+    /// it took): it draws for the workers in what the read of the records leaves, the held fill (`Workers::help`,
+    /// `Workers::frame_ns`); 0 where it does not
+    pub help_ns: u64,
+    /// the batches the board reads a step, of equal records, a step's share apart (0 and 1: one; #998, the locked
+    /// cadence, `ReadCost::split`): the workers aim that many at a step and grant each its share of it
+    pub per_step: u32,
 }
 
-/// The board's plan of a batch's source (`Ask::source`): how long one record lasts, and how long after the first the
-/// fill may go on for more (0: none, the read follows the first), in ns.
+/// The board's plan of a batch's source (`Ask::source`), in ns: how long one record lasts, and the read of one record
+/// as the board measured it (a record's share of the play and DMA read after the fill). The fill between them is not
+/// planned in: the board ends it at the source's deadline (#998, the locked cadence), so a batch is meant for the
+/// earliest step its first record and its read can make, and the workers' ledger at no step before the one after the
+/// last batch's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Source {
     pub record_ns: u64,
-    pub fill_ns: u64,
+    pub read_ns: u64,
 }
 
 impl Source {
-    /// The planned source time of `frames` records (ns): the first, then the others back to back, the trigger at its
-    /// fastest, up to the end of the fill. For the records the workers grant, not the ones planned: a short grant is
-    /// read early. A slower trigger, the arm and the read come on top.
-    pub fn ns(&self, frames: u32) -> u64 {
-        let more = (frames.saturating_sub(1) as u64).saturating_mul(self.record_ns);
-        self.record_ns.saturating_add(more.min(self.fill_ns))
+    /// The least source time of a batch (ns): its first record, then its read.
+    pub fn ns(&self) -> u64 {
+        self.record_ns.saturating_add(self.read_ns)
     }
 }
 
@@ -315,8 +323,9 @@ impl Reservation {
             r.seal(delivered);
         }
     }
-    /// The time left (ns) until its batch's source is due (`Reserved::source_left_ns`): the board plans its fill
-    /// against it (ADR 0088 decision 1). None without a reservation or a target.
+    /// The time left (ns) until its batch's read is due (`Reserved::source_left_ns`: the workers' deadline of its
+    /// source less the way besides the drawing, `ledger::way_ns`): the board plans its fill against it (ADR 0088
+    /// decision 1). None without a reservation or a target.
     pub fn source_left_ns(&self) -> Option<u64> {
         self.0.as_ref().and_then(|r| r.source_left_ns())
     }
@@ -355,16 +364,16 @@ pub trait Workers: Sync {
         None
     }
     /// The admission of a batch before it is armed (ADR 0088 decision 2; draw-pipeline plan, step 3b, `Ask`): the
-    /// frames they draw in seven eighths of a screen step less what they still have to claim, up to `cap` (the batch's
-    /// planned frames)
-    /// and not below the board's legal `floor` for it, with the reservation that funds the batch's buffer among the
-    /// board's `pool` of read-out buffers and names the screen step the batch is meant for. A batch armed `ahead` comes
-    /// with an unfunded reservation, funded before its read (`Reservation::fund`), and its ceiling subtracts no backlog:
-    /// the readers' places (`pool - 1`) bound it instead. Its read is funded only when one is free, so the readers then
-    /// hold at most `pool - 2` other batches (the one fed just before it, with the board's pool of three), each at most
-    /// one grant: with its own records at most `pool - 1` grants are in flight. What is unclaimed at its prearm belongs
-    /// to the batch whose place it takes. None declines the batch: the board does not arm it on their account. Without
-    /// a measure and a ledger of their own, `cap` and an empty reservation.
+    /// frames they draw in seven eighths of a screen step (a whole one for a batch aimed at a step of its own) less
+    /// what they still have to claim, up to `cap` (the batch's planned frames) and not below the board's legal `floor`
+    /// for it, with the reservation that funds the batch's buffer among the board's `pool` of read-out buffers and
+    /// names the screen step the batch is meant for. A batch armed `ahead` comes with an unfunded reservation, funded
+    /// before its read (`Reservation::fund`), and its ceiling subtracts no backlog: the readers' places (`pool - 1`)
+    /// bound it instead. Its read is funded only when one is free, so the readers then hold at most `pool - 2` other
+    /// batches (the one fed just before it, with the board's pool of three), each at most one grant: with its own
+    /// records at most `pool - 1` grants are in flight. What is unclaimed at its prearm belongs to the batch whose
+    /// place it takes. None declines the batch: the board does not arm it on their account. Without a measure and a
+    /// ledger of their own, `cap` and an empty reservation.
     fn admit(&self, ask: Ask) -> Option<(u32, Reservation)> {
         Some((ask.cap, Reservation::default()))
     }
@@ -395,6 +404,17 @@ pub trait Workers: Sync {
     fn feed(&self, feed: Feed);
     /// The thread draws a few frames while it waits for the next batch; false when there was nothing to draw.
     fn help(&self, h: &mut Helper) -> bool;
+    /// What a frame of the current view costs them (ns), as measured: the longest one `help` may take. None where
+    /// nothing is measured, or without a measure of their own.
+    fn frame_ns(&self) -> Option<u64> {
+        None
+    }
+    /// The generation of their current view, which a change of the picture's mapping, its measurements or its zoom
+    /// moves on also where the settings stay (the board's locked cadence cuts anew on it, `ReadCost::view`). None
+    /// without a view of their own.
+    fn view_gen(&self) -> Option<u64> {
+        None
+    }
     /// The wait is over: the thread hands on what it drew.
     fn help_done(&self, h: &mut Helper);
 }

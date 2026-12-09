@@ -55,6 +55,8 @@ pub struct Record {
     pub step: u64,
     pub gen: u64,
     pub target: Option<u64>,
+    /// the batches meant for its target (K, `Ask::per_step`): its step shows them together or none (`later`)
+    pub per_step: u32,
     pub deadline: [u64; Stage::ALL.len()],
     seq0: AtomicU64,
     stamp: AtomicU64,
@@ -81,6 +83,7 @@ impl Record {
             step,
             gen,
             target,
+            per_step: 1,
             deadline,
             seq0: AtomicU64::new(0),
             stamp: AtomicU64::new(0),
@@ -137,6 +140,17 @@ impl Record {
     pub fn done(&self, stage: Stage) {
         let now = self.clock.now_ns().max(1);
         let _ = self.done[stage as usize].compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    /// One of `per_step` batches meant for its target (`Ask::per_step`).
+    pub fn of_step(self, per_step: u32) -> Record {
+        Record { per_step: per_step.max(1), ..self }
+    }
+
+    /// The step it is meant for and the batches meant for it (`per_step`): whole before its step's merge, it waits for
+    /// it, and for the others of its step (`later`). None without a target.
+    pub fn later(&self) -> Option<super::later::Aim> {
+        Some(super::later::Aim { target: self.target?, per_step: self.per_step })
     }
 
     /// The time left until `stage` is due (ns, 0 once its deadline has passed); None without a deadline (no target).

@@ -446,9 +446,9 @@ const CASES: &[Case] = &[
         // the loop busy before the new settings and the STOP, so the batch armed ahead is complete when the disarm
         // polls: its poll waits on the wall clock (`seq::disarm`), and then its count of reads depends on the machine
         script: &[
-            (8, Act::Busy(10_000)),
+            (8, Act::Busy(40_000)),
             (8, Act::SetView(|m| tdiv(m, 2e-6))),
-            (16, Act::Busy(10_000)),
+            (16, Act::Busy(40_000)),
             (16, Act::Hold),
             (18, Act::StopView(1e-6, 0.0)),
         ],
@@ -1189,8 +1189,9 @@ fn view_of(m: &Model) -> View {
 /// The deposit workers of the draw pipeline (drawpipe.rs) as the live run stands them in for the loop's thread
 /// (`pipe::stand_in`), on that thread and in the order the loop calls them: they accept batches once the screen
 /// published a view (`Act::Deposit`), keep the batches fed, and draw one frame of the oldest each time the loop helps
-/// while it waits (`Workers::help`): decoded with the batch's `decode`, and its `codes` checked to give the same frame.
-/// A batch drawn to its end gives its buffer back.
+/// while it waits (`Workers::help`), and the oldest batch to its end when the loop wants a buffer and none is back:
+/// decoded with the batch's `decode`, and its `codes` checked to give the same frame. A batch drawn to its end gives its
+/// buffer back.
 struct Deposit(std::sync::Mutex<Option<Drawn>>);
 
 /// What the stand-in holds and has done in a case.
@@ -1223,6 +1224,10 @@ impl crate::board::pipe::Workers for Deposit {
         self.with(|d| d.accepting)
     }
     fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        // the loop's thread no longer draws while the ring fills (#998): the workers, on threads of their own in the
+        // real pipe, have drawn the oldest batch by the time the loop wants a buffer for the next
+        let mut helper = crate::board::pipe::Helper::default();
+        while self.with(|d| d.back.is_empty() && !d.open.is_empty()) && self.help(&mut helper) {}
         self.with(|d| {
             let b = d.back.pop();
             d.returned += b.is_some() as usize;
