@@ -113,7 +113,8 @@ pub(in crate::ui) enum Awaited {
 /// `waiting`, and the query runs again once the result is there, or answers 9.9E37 when its time is up. It keeps that
 /// record while newer captures come (in RUN); only a change of the settings, or its samples gone before they were
 /// folded, moves it to the newest record, in the time left. It never answers a value of other settings: a
-/// `:MEASure:ITEM?` of a channel first waits for a capture of the current settings.
+/// `:MEASure:ITEM?` of a channel in RUN first waits for a capture of the current settings (in STOP the record shown is
+/// measured).
 #[derive(Clone, Debug)]
 pub(crate) struct QueryFence {
     on: Awaited,

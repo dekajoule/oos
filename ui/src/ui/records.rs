@@ -23,6 +23,11 @@ pub(super) struct MeasBackground {
     pub new: bool,
     pub env_sent: [bool; NCH],
     pub env: [bool; NCH],
+    /// the settings stamp (`Frame::stamp`) of the record of the measurement sent and of the one shown (`Measured::ch`),
+    /// None without a frame: between raw records the shown pair record's stamp is not that of the value held
+    /// (`Ui::measured_capture_current`)
+    pub stamp_sent: Option<u64>,
+    pub stamp: Option<u64>,
     /// the record a background measurement is wanted of (`want`), when it must not be the newest at the time the
     /// worker is free: with raw deep reads (deepmeas.rs) the newest is then often a pair record, held; with the
     /// statistics epoch it came in
@@ -40,6 +45,11 @@ pub(super) struct MeasBackground {
     pub drawn: Option<u64>,
     /// the rows those records counted in, and the workers' statistics waiting for the rows (`step_meas_rows`)
     pub tally: super::acquire::Tally,
+}
+
+/// The settings stamp of the frame of `rec` (`Frame::stamp`), None without one.
+pub(super) fn frame_stamp(rec: Option<&Record>) -> Option<u64> {
+    rec.and_then(|r| r.raw.as_ref()).map(|r| r.frame.stamp)
 }
 
 /// The number of `rec` (`Frame::seq`) when the deposit workers drew it with its batch (`Frame::drawn`, ADR 0098: the
@@ -421,6 +431,7 @@ impl Ui {
             .collect();
         let done = measure_channels(&work);
         self.meas_bg.env_sent = std::array::from_fn(|c| self.meas_on_pairs(rec, c));
+        self.meas_bg.stamp_sent = frame_stamp(Some(rec));
         self.meas_set(done);
         self.meas_bg.n += 1;
         self.meas_bg.want = false;
@@ -470,7 +481,7 @@ impl Ui {
     }
 
     fn meas_set(&mut self, done: Vec<(usize, Stats, oos_dsp::measure::Analysis)>) {
-        self.meas_bg.env = self.meas_bg.env_sent;
+        (self.meas_bg.env, self.meas_bg.stamp) = (self.meas_bg.env_sent, self.meas_bg.stamp_sent);
         for c in 0..NCH {
             (self.measured.stats[c], self.measured.ch[c]) = (Stats::default(), Default::default());
         }
@@ -529,6 +540,7 @@ impl Ui {
         if w.tx.send(((self.meas_bg.n, stats), job)).is_ok() {
             w.busy = true;
             (self.meas_bg.env_sent, self.meas_bg.drawn_sent) = (env, drawn);
+            self.meas_bg.stamp_sent = frame_stamp(Some(rec));
         } else {
             // the thread is gone: measure here again
             self.meas_bg.worker = None;

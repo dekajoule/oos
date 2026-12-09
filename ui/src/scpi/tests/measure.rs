@@ -559,6 +559,129 @@ mod fence {
         }
     }
 
+    /// A running session on the hardware whose captures come through the step's queue (`Ui::step`), CH1 alone at
+    /// 1 us/div (no acquisition thread: the test queues the frames).
+    fn stepped() -> (Scpi, Ui, Canvas, crate::board::HwShared) {
+        crate::deepmeas::force(Some(false));
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.run = RunState::Run;
+        ui.m.tscale = crate::model::tscales().iter().position(|&x| (x - 1e-6).abs() < 1e-9).unwrap();
+        ui.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c == 0);
+        ui.m.meas.clear();
+        ui.m.meas2.clear();
+        (Scpi::open(0), ui, Canvas::new(crate::ui::W, crate::ui::H), shared)
+    }
+
+    /// A capture of CH1 taken under the settings stamp `stamp`: a square of `amplitude` volts peak, raw, or as the
+    /// min/max pairs of the live compression (`compress::live`).
+    fn capture(seq: u64, pairs: bool, amplitude: f32, stamp: u64) -> crate::board::Frame {
+        let (n, dt) = (12_500usize, 0.8e-9);
+        let high = |k: usize| if pairs { k % 2 == 1 } else { k % 40 >= 20 };
+        let v: Vec<f32> = (0..n).map(|k| if high(k) { amplitude } else { -amplitude }).collect();
+        let basic = crate::board::BasicStats::of(&v);
+        crate::board::Frame {
+            seq,
+            dt,
+            pre: n / 2,
+            ch: [v, Vec::new(), Vec::new(), Vec::new()],
+            basic: [basic, Default::default(), Default::default(), Default::default()],
+            envelope: pairs,
+            acq: (1.0 / dt, n),
+            stamp,
+            ..Default::default()
+        }
+    }
+
+    /// Break it catches (review of #1026, point 1): with the live compression a pair frame of the new settings keeps
+    /// the measurement of the last raw record (`compress::hold`), which is of the settings before; the query released
+    /// on the pair frame's stamp answered that value. Raw, change, pair, then raw: only the raw record of the new
+    /// settings answers, measured on the frame loop and in the background; a pair frame after it answers its value.
+    #[test]
+    fn a_pair_frame_of_new_settings_does_not_release_the_value_of_the_raw_record_before() {
+        for background in [false, true] {
+            let (mut s, mut ui, cv, shared) = stepped();
+            if background {
+                ui.measure_in_background();
+            }
+            let step = |ui: &mut Ui| {
+                ui.step(0.05);
+                ui.meas_settle_background();
+            };
+            step(&mut ui);
+            shared.lock().unwrap().queue.push_back(capture(1, false, 0.25, ui.m.hw_stamp));
+            step(&mut ui);
+            let answer = value(&line(&mut s, &mut ui, &cv, VPP));
+            assert!((answer - 0.5).abs() < 1e-3, "the raw capture of the settings shown: {answer}");
+            let old = ui.m.hw_stamp;
+            let mut query = Program::new(&format!(":CHANnel1:SCALe 0.5;{VPP}"));
+            assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "the change is not published yet");
+            step(&mut ui);
+            assert_ne!(ui.m.hw_stamp, old, "the step moved the stamp");
+            shared.lock().unwrap().queue.push_back(capture(2, true, 0.4, ui.m.hw_stamp));
+            step(&mut ui);
+            assert_eq!(ui.meas_shown_frame(), Some((2, true)), "the pair frame of the new settings is shown");
+            let early = s.poll_program(&mut ui, &cv, &mut query).map(|a| text(Some(a)));
+            assert!(early.is_none(), "answered on the pair frame with the raw record before: {early:?} ({background})");
+            shared.lock().unwrap().queue.push_back(capture(3, false, 0.4, ui.m.hw_stamp));
+            step(&mut ui);
+            let answer = value(&text(s.poll_program(&mut ui, &cv, &mut query)));
+            assert!((answer - 0.8).abs() < 1e-3, "the raw record of the new settings: {answer} ({background})");
+            // the next pair frame holds that value: answered at once
+            shared.lock().unwrap().queue.push_back(capture(4, true, 0.4, ui.m.hw_stamp));
+            step(&mut ui);
+            let mut query = Program::new(VPP);
+            let held = s.poll_program(&mut ui, &cv, &mut query).map(|a| value(&text(Some(a))));
+            assert!(held.is_some_and(|v| (v - 0.8).abs() < 1e-3), "the value held of these settings: {held:?}");
+            crate::deepmeas::force(None);
+        }
+    }
+
+    /// Break it catches (review of #1026, point 2): a view read again in STOP after a setting change carries the stamp
+    /// of the new settings (`Replay`), not that of its samples; RUN with the query in the same message released it on
+    /// that stamp and answered the samples of the settings before. Ignored until the RUN after STOP checks the samples'
+    /// own identity (acquisition, STOP-final).
+    #[test]
+    #[ignore = "open defect, review of #1026 point 2: a STOP re-read releases the query on RUN"]
+    fn run_after_a_view_read_again_under_new_settings_does_not_answer_the_samples_before() {
+        let (mut s, mut ui, cv, shared) = stepped();
+        // a part of a deeper record (not the whole acquisition): STOP reads its views again
+        let partial = |seq, amplitude, stamp| {
+            let f = capture(seq, false, amplitude, stamp);
+            crate::board::Frame { acq: (f.acq.0, 4 * f.acq.1), ..f }
+        };
+        ui.step(0.05);
+        shared.lock().unwrap().queue.push_back(partial(1, 0.25, ui.m.hw_stamp));
+        ui.step(0.05);
+        assert!((value(&line(&mut s, &mut ui, &cv, VPP)) - 0.5).abs() < 1e-3);
+        ui.m.run = RunState::Stop;
+        ui.step(0.05);
+        {
+            let mut g = shared.lock().unwrap();
+            g.final_ack = g.final_req;
+        }
+        ui.step(0.05);
+        let old = ui.m.hw_stamp;
+        assert_eq!(line(&mut s, &mut ui, &cv, ":CHANnel1:SCALe 0.5;*OPC?"), "1");
+        ui.step(0.05);
+        assert_ne!(ui.m.hw_stamp, old, "the step moved the stamp");
+        // as the thread reads it (`hw/stop.rs`): the samples of the STOP under the stamp of the view asked for
+        let view = crate::board::Frame { fixed_ti: Some(6250.0), ..partial(2, 0.25, ui.m.hw_stamp) };
+        assert!(shared.lock().unwrap().keep_replay(view), "the thread read the view again");
+        ui.step(0.05);
+        ui.step(0.05);
+        assert_eq!(ui.meas_shown_frame(), Some((2, false)), "the view read again is the record shown");
+        let mut query = Program::new(&format!(":RUN;{VPP}"));
+        let early = s.poll_program(&mut ui, &cv, &mut query).map(|a| text(Some(a)));
+        assert!(early.is_none(), "answered on RUN with the samples of the settings before: {early:?}");
+        ui.step(0.05);
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "no capture of the new settings yet");
+        shared.lock().unwrap().queue.push_back(partial(3, 0.4, ui.m.hw_stamp));
+        ui.step(0.05);
+        assert!((value(&text(s.poll_program(&mut ui, &cv, &mut query))) - 0.8).abs() < 1e-3);
+        crate::deepmeas::force(None);
+    }
+
     /// Break it catches: a STOPped record waited for after a setting change, which no capture follows (ADR 0109: in
     /// STOP the record shown is the one measured).
     #[test]
