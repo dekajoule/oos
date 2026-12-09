@@ -25,14 +25,46 @@ fn view(tdiv: f64, channels: usize) -> Model {
     m
 }
 
-/// The settings, record and batch plan of `m` with the play window `on` or off.
+/// The settings of `m` with the switch on (its factor: a cropped play also compresses where the raw read keeps pace,
+/// `live_compress`), its record, and the batch plan with the play window `on` or off.
 fn plan(m: &Model, on: bool) -> (Settings, hz::Params, Settings) {
-    let s = settings(m, false);
+    let s = with_switch(true, || settings(m, false));
     let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
-    compress::force_play_window(Some(on));
-    let b = batch_plan(&s, &p);
-    compress::force_play_window(None);
+    let b = with_switch(on, || batch_plan(&s, &p));
     (s, p, b)
+}
+
+/// `f` with the play window switch `on` for this thread.
+fn with_switch<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    compress::force_play_window(Some(on));
+    let r = f();
+    compress::force_play_window(None);
+    r
+}
+
+// Break it catches: the slow views read raw with the switch off (there the whole record's play lost: 1 ch 100 and
+// 200 us/div -2.3 and -11.5 % records used on the DHO924S), or left raw with it on although the batch plays only its
+// crop (the fork's v0.2.2 compresses them cropped at k 15: 455 against 416 records/s at 100 us/div, 58 against 47 at
+// 1 ms/div). A view whose crop the switch does not play stays raw.
+#[test]
+fn a_cropped_play_compresses_the_slow_views() {
+    for (name, tdiv, channels) in [("1ch-100us", 100e-6, 1), ("1ch-200us", 200e-6, 1), ("1ch-1ms", 1e-3, 1)] {
+        let m = view(tdiv, channels);
+        let off = with_switch(false, || settings(&m, false));
+        assert_eq!(off.compress, 1, "{name}: the switch off");
+        let (s, p, b) = plan(&m, true);
+        assert_eq!((p.memsel, s.compress), (100_000, 15), "{name}");
+        assert_eq!(Settings { compress: 1, ..s.clone() }, off, "{name}: only the factor");
+        let (n, _) = b.window.unwrap_or_else(|| panic!("{name}: compressed without its crop"));
+        assert!(n < p.memsel && seq::crop_ok(&b, &p).is_ok(), "{name}: {n} of {} points", p.memsel);
+    }
+    // the screen fills the record (Auto depth Screen): no crop saves anything, so every sample
+    let mut m = view(100e-6, 1);
+    m.auto_depth = AutoDepth::Screen;
+    let s = with_switch(true, || settings(&m, false));
+    let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
+    assert!(with_switch(true, || batch_plan(&Settings { compress: 15, ..s.clone() }, &p)).window.is_none());
+    assert_eq!(s.compress, 1, "a screen record");
 }
 
 // Break it catches: a crop with the switch off (the plan must stay as it was), a crop where nothing is compressed, a

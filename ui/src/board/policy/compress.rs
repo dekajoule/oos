@@ -61,9 +61,16 @@ pub const CHECKED_POINTS_MAX: u32 = 100_000;
 ///   (2026-12-08) 1 ch 200 us/div acquired 226 records/s with it against 247 without, 100 us/div lost 2.3 %;
 /// - or the raw record is too long for the frame checks (`CHECKED_POINTS_MAX`): its pairs are checked, every sample
 ///   is not, so a small batch keeps frames 0 and 1 at the trigger point (1 ch 1 ms/div 1 M: 29 used of 29 against 19
-///   of 37, +53 %, though it acquired fewer).
-pub fn gains(raw_bytes_per_s: u64, memsel: u32) -> bool {
-    raw_bytes_per_s > READ_BOUND_BYTES_PER_S || memsel > CHECKED_POINTS_MAX
+///   of 37, +53 %, though it acquired fewer);
+/// - or the batch plays only the crop of its record around the screen (`cropped`: `acq.play_window = on` and a crop
+///   `seq::crop_ok` plays, `hw::settings::play_window`). The FPGA plays every sample of what it reads, pairs or not:
+///   the crop cut a record of 1 ch 10 us/div from 100 k to 78 k samples and raised the records used a second from
+///   1,149 to 1,386 (DHO924S, 2026-12-09), about 0.15 ms less a record. The losses above were of the whole record.
+///   The fork's release v0.2.2 plays the crop and compresses 1 ch 100 us/div and 1 ms/div at k 15: 455 and 58
+///   records acquired a second on the DHO924S (2026-12-08, parity gate) where this tree read them raw at 416 and 47.
+///   This tree's crop at those time bases: not yet verified on hardware.
+pub fn gains(raw_bytes_per_s: u64, memsel: u32, cropped: bool) -> bool {
+    raw_bytes_per_s > READ_BOUND_BYTES_PER_S || memsel > CHECKED_POINTS_MAX || cropped
 }
 
 /// Sets `enabled` for the calling thread (tests).
@@ -272,7 +279,9 @@ mod tests {
             ("1 ch 1 ms/div 1 M", 2 * 62_500_000, 1_000_000, true),
         ];
         for (name, bytes, memsel, on) in views {
-            assert_eq!(gains(bytes, memsel), on, "{name}");
+            assert_eq!(gains(bytes, memsel, false), on, "{name}");
+            // a cropped play gains at every rate
+            assert!(gains(bytes, memsel, true), "{name}, cropped");
         }
     }
 

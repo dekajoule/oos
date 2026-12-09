@@ -37,7 +37,7 @@ carries roughly k times the payload of a compressed record. For CH1 at 10 us/div
 | 10 us/div, 2 ch | 70 k at 625 MSa/s | 15 | 281 k -> 18.8 k | 14 -> 213 |
 | 10 us/div, 4 ch | 35 k at 312.5 MSa/s | 7, large frame | 281 k -> 40 k | 14 -> 99 |
 | 50 us/div, 1 ch | 100 k at 156 MSa/s | 19 | 200 k -> 10.5 k | 20 -> 380 |
-| 100 us/div and slower, 1 ch | 100 k at 62.5 MSa/s or less | not `gains`: 1 | 200 k (raw) | 20 |
+| 100 us/div and slower, 1 ch | 100 k at 62.5 MSa/s or less | not `gains`: 1; 15 with `acq.play_window = on` | 200 k (raw) | 20 |
 | 1 ms/div, 1 ch, 1 M | 1 M at 62.5 MSa/s | 156 | 2 M -> 12.8 k | 2 -> the frame ring |
 
 From `live_compression_plan_by_time_base`. The frame ring (`max_frames`, 448 at 100 k points) and the trigger rate
@@ -68,8 +68,9 @@ All of these (`board::policy::compress::allowed`, `hw::live_compress`):
   most `MAX_DEPTH` = 1 M points. Deeper records keep the deep-memory read of `hw::batch_plan` (screen window raw, or
   the whole record compressed to ~625 k points);
 - it gains (`board::policy::compress::gains`, "Where it gains" below): the record comes in faster than the raw read
-  carries it (2 bytes a sample of each played channel x the sample rate above `READ_BOUND_BYTES_PER_S`, 200 MB/s), or
-  the raw record is longer than the frame checks decode (`CHECKED_POINTS_MAX`, 100 k points per channel).
+  carries it (2 bytes a sample of each played channel x the sample rate above `READ_BOUND_BYTES_PER_S`, 200 MB/s),
+  the raw record is longer than the frame checks decode (`CHECKED_POINTS_MAX`, 100 k points per channel), or the
+  batch plays only its crop (`acq.play_window = on`, "Played window" below).
 
 Why `K_MIN` is 12: a compressed batch has costs a raw one has not. It is not armed ahead (`acq.prearm`, see "What
 stays raw"), its newest frame is read a second time raw every `RAW_PERIOD`, and the FPGA still plays every sample of
@@ -193,6 +194,15 @@ The whole record stays for everything else: STOP (the raw read of the newest fra
 periodic raw read for the measurements (`seq::raw_settings`), Single, segments, average, LA, zoom and records above
 1 M points, which never compress live. A crop `seq::crop_ok` refuses is read as the whole record and counted in
 `:SYSTem:STATe?` (`play ... refused`). Off by default: **not yet verified on hardware** (ADR 0010).
+
+With the switch on, a view whose batch plays a crop also compresses where the raw read keeps pace with the recording
+(`gains`, `hw::settings::live_compress`): 1 ch 100 us/div, 200 us/div and 1 ms/div at Auto depth (100 k points) read
+k 15 instead of every sample. The FPGA plays every sample it reads, pairs or not, so the losses of "Where it gains"
+were of the whole record: on the DHO924S (2026-12-09) the crop raised 1 ch 10 us/div from 1,149 to 1,386 records
+used a second, about 0.15 ms less play a record. The fork's release v0.2.2 plays the crop and compresses these views
+at k 15: 455 and 58 records acquired a second at 100 us/div and 1 ms/div (DHO924S, 2026-12-08, parity gate), where
+this tree read them raw at 416 and 47. This tree's crop at these time bases: **not yet verified on hardware**. A view
+whose crop saves nothing (Auto depth Screen) stays raw.
 
 ## Named constants (correct them from the unit test)
 
