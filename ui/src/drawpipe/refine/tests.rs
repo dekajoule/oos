@@ -115,15 +115,19 @@ fn compressed(k: u32, sig: &dyn Fn(usize, usize, usize) -> f64) -> Frame {
 }
 
 // Break it catches (#1015): a frame read at the full rate with the FPGA compression whose only crossing of the level
-// lies outside the near window moved there in Normal, on the fast path or the record path, or counted as triggered in
-// Auto; its hardware point not taken at the timing of the pairs (`pre` over k).
+// lies outside the near window moved there in Normal or Single, on the fast path or the record path, or counted as
+// triggered in Auto; its hardware point not taken at the timing of the pairs (`pre` over k).
 #[test]
 fn a_compressed_full_rate_frame_with_only_a_far_crossing_keeps_the_hardware_point() {
-    let mut m = model(1e-5, false, false);
-    m.trig_mode = TrigMode::Normal;
+    let m = model(1e-5, false, false);
     let auto = Model { trig_mode: TrigMode::Auto, ..m.clone() };
     let window = m.time_per_div() as f64 * HDIV as f64;
     let (w, h) = (970, 448);
+    let draw = |m: &Model, f: &Frame| {
+        let (mut a, mut st) = (Phosphor::new(w, h), ([0u64; 4], (0.0, 0.0)));
+        let t = draw_frame(&mut a, m, f, Some(Stats { edges: &mut st.0, off: &mut st.1 }));
+        (t, a, st.0, st.1)
+    };
     for k in [4u32, 16] {
         let mut f = compressed(k, &far_step);
         let pre = 50_000 / k as usize;
@@ -132,21 +136,22 @@ fn a_compressed_full_rate_frame_with_only_a_far_crossing_keeps_the_hardware_poin
         let near = oos_dsp::edges::near::near_span(crate::wave::near_col(window / f.dt));
         let far = 20_000 / k as usize;
         assert!(near < far && far < (window / f.dt) as usize / 2, "k {k}: near {near}, far {far}");
-        let draw = |m: &Model, f: &Frame| {
-            let (mut a, mut st) = (Phosphor::new(w, h), ([0u64; 4], (0.0, 0.0)));
-            let t = draw_frame(&mut a, m, f, Some(Stats { edges: &mut st.0, off: &mut st.1 }));
-            (t, a, st.0, st.1)
-        };
         let at_pre = draw(&Model { trig_level: 5.0, ..m.clone() }, &f).1;
-        // workers: Normal triggered at the hardware point, Auto not (a frame of the timeout), the same picture
-        let (t, ph, edges, _) = draw(&m, &f);
-        assert!(t && edges == [0, 0, 0, 1] && ph.map[0] == at_pre.map[0], "k {k}, Normal: {edges:?}");
+        // Normal and Single: every frame was triggered, at the hardware point, on the workers and the record path
+        // (`to_record`, the sparse path)
+        for mode in [TrigMode::Normal, TrigMode::Single] {
+            let m = Model { trig_mode: mode, ..m.clone() };
+            let (t, ph, edges, _) = draw(&m, &f);
+            assert!(t && edges == [0, 0, 0, 1] && ph.map[0] == at_pre.map[0], "k {k}, {mode:?}: {edges:?}");
+            let rec = crate::wave::trigger_point(&f, &m, 3600, window, -window / 2.0);
+            assert_eq!(rec, Some(pre as f64), "k {k}, {mode:?}, record path");
+        }
+        // Auto: not triggered (a frame of the timeout), the same picture; the record path has no trigger
         let (t, ph, edges, _) = draw(&auto, &f);
         assert!(!t && edges == [0, 0, 0, 1] && ph.map[0] == at_pre.map[0], "k {k}, Auto: {edges:?}");
-        // the record path (`to_record`, the sparse path): the same origin
-        assert_eq!(crate::wave::trigger_point(&f, &m, 3600, window, -window / 2.0), Some(pre as f64), "k {k}");
         assert_eq!(crate::wave::trigger_point(&f, &auto, 3600, window, -window / 2.0), None, "k {k}, Auto");
         // the same pairs without the flag (a decimated read): both paths find the step where its pairs put it
+        let m = Model { trig_mode: TrigMode::Normal, ..m.clone() };
         f.full_rate = false;
         let (t, _, edges, off) = draw(&m, &f);
         assert!(t && edges == [0, 0, 1, 0] && (off.1 - far as f64).abs() < 8.0, "k {k}: {edges:?} {off:?}");
