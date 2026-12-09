@@ -224,6 +224,31 @@ Verified on a DHO924S (2026-12-07) with the standard device tree and debugfs not
 the UHS variant: `SDR104` from the kernel log; with debugfs mounted, `ios` adds the clock (50 MHz, up to 150 MHz). Not
 yet verified on hardware.
 
+### The SDR104 trial receipt
+
+Not yet verified on hardware, and not wired yet: `hal/src/cardmode.rs` holds the host logic and nothing in the start
+calls it; the wiring comes in a later change. High speed stays the installed default. SDR104 is only a fresh trial of
+one start, never a latched mode, and only when the owner chose it, the device tree offers it (`Card bus max`) and no
+update trial is open.
+
+- **The receipt**: `/oos/update/cardmode`, next to the update state, in its line format (`key value`, `#` lines
+  ignored): `build` (the running build), `sha256` (64 hex digits), `attempt` (1 for the first trial of a build, counting
+  on while the receipt stays), `phase` (`pending` while the trial runs, `failed` once judged bad) and, when set,
+  `event` (why). A receipt missing one of the four keys or with a malformed value is unusable and is not guessed at.
+- **A start**: a pending or failed receipt of the running build counts the next attempt (`Miss::Fresh`, the default) or
+  keeps the start at high speed (`Miss::Latch`, until the receipt is cleared); the miss policy is a parameter the
+  caller names. A receipt of another build, or none, starts at attempt 1. An unusable receipt, or an open update trial,
+  means high speed. The trial is judged like the update's (`update::judge`) and counts only if the card negotiated
+  SDR104; a good verdict removes the receipt, a bad one marks it `failed`.
+- **At a start that stays at high speed**: a pending receipt means the previous trial did not finish (hang, or power
+  cut), and the log says so once. `Miss::Fresh` then removes the receipt (an unusable one too), `Miss::Latch` marks it
+  failed and keeps it.
+- **Locking and order**: the caller holds the update state's lock around `begin`, `finish` and `on_next_hs_start`; the
+  functions do not lock themselves. The receipt is written first: it is replaced atomically and its directory synced
+  before the switch to SDR104. A failed write or a failed directory sync means NO switch (the start stays at high
+  speed). A receipt that stays after a failed directory sync reads at the next start as an unfinished trial, which is
+  the safe side.
+
 ## OOS start-up after the kernel (rcS)
 
 After a process memory (RSS) exit, the durable RUN latch keeps acquisition stopped after settings restore. See
