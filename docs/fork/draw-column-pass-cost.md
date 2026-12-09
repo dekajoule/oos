@@ -20,8 +20,14 @@ claim follows from it.
 
 ## Step 4: shared column pass over codes
 
-`column_spans` reads each code once, reduces each column's codes to two extrema with `word_extremes` and projects two
-rows. Per column it converts at most two extrema and one join, and rounds two rows.
+`column_spans`, the portable reference, reduces each column's codes but the last with `word_extremes` (`[a, b - 1)`)
+and loads the last one separately, so it loads each of the column's codes once. It keeps that last code as the next
+join. Only the first nonempty column of a call that starts past sample 0 loads its join from the record, 2 B more.
+Per column it converts at most two extrema and one join, and rounds two rows.
+
+The drawing's walk over codes (`deposit_lanes_band` in `ui/src/fastdraw.rs`) differs. It reduces all of `[a, b)` and
+loads the join at `a - 1` again for every nonempty column with `a > 0`: at most `w` extra loads, 1,940 B, per record
+and channel on top of the `2 * N` bytes scanned.
 
 | Per record | 1 Mpt | 10 Mpt |
 |---|---:|---:|
@@ -62,26 +68,28 @@ A record adds two difference entries per nonempty column (`add_spans_t`, `diff_s
 | Map read and written, `w * h * 2` each | 869,120 B each |
 | Transfers beyond L1, total | 3,480,360 B (3.3 MiB) |
 | Logical accesses of the running row (L1 hits) | |
-| Nonzero scan, 1 read of `w * 2` per row, 448 rows | 868,000 B |
-| Map add, reads the running row, 448 rows | 868,000 B |
-| Running update, reads and writes the running row, 448 rows | 1,736,000 B |
-| Logical accesses of the running row, total | 3,472,000 B |
+| Nonzero scan, 1 read of `w * 2` per row, 448 rows | 869,120 B |
+| Map add, reads the running row, 448 rows | 869,120 B |
+| Running update, reads and writes the running row, 448 rows | 1,738,240 B |
+| Logical accesses of the running row, total | 3,476,480 B |
 | Vector steps, 8 pixels each: scan, map add, running update | about 54,000 each |
 
 The first group counts bytes that cross the L1 boundary and holds only if the running row of a band (`2 * 243 = 486 B`)
 stays resident, which is **assumed**, not measured. The second group counts logical loads and stores of that row, which
-hit L1. All logical accesses, plane and map included, come to 6,952,960 B (8 accesses of `w * 2` per row, 448 rows),
-and the work is three vector sweeps over the screen. A step that fills the screen therefore costs about 2 times the
-transfer figure in load and store instructions.
+hit L1. All logical accesses, plane and map included, come to 6,954,900 B: 8 accesses of `w * 2` per row over 448 rows
+(6,952,960 B) and the write that clears the running rows at the end (1,940 B). The running row is the plane's first
+dirty row (`fold_packed_bands`). The work is three vector sweeps over the screen. A step that fills the screen
+therefore costs about 2 times the transfer figure in load and store instructions.
 
 The fold is independent of N. Its share of a record is the step total divided by c, the records of the step. Rows with
 nothing running pass the map by, so a sparse picture costs less. The cost of the replaced interim accumulator is not
 restated here.
 
-The fold is exact only while the running sum of one pixel stays below 65,536: `fold_t` wraps the differences and
-saturates only when it adds to the map. With weight 24 that holds up to 2,730 records over one pixel in a step. The
-plan's grant bound of 32,767 records (`i16` entries) does not cover weight 24. Step 5 must state the bound it proves,
-and a test with a step at the bound.
+The fold is exact only while the running sum of one pixel stays below 65,536. The difference entries and the running
+row are `u16` (`diff_span`, `fold_t`): they wrap, and only the add to the map saturates. With weight 24 the sum holds up
+to 2,730 records over one pixel in a step, and `fold_packed_bands` leaves that to its caller. The plan's grant limit of
+32,767 records a step is a planning figure, not this bound. The entry type does not give it, no code enforces it, and it
+does not cover weight 24.
 
 ## Step 6: bands
 
@@ -95,14 +103,18 @@ are split at band edges, so the total read stays 2 N and each worker reads about
 | Row spans and edges of the band, `243 * 4 + 244 * 8` | 2,924 B | 2,924 B |
 | Difference entries written, `2 * 243` | 486 u16 | 486 u16 |
 | Difference-entry lines touched, at most (`486 * 64`) | 486 (31,104 B) | 486 (31,104 B) |
-| Difference plane kept, `243 * 449 * 2` | 218,214 B (213 KiB) | same |
+| Difference plane kept, at most `243 * 449 * 2` | 218,214 B (213 KiB) | same |
 
 The 486 lines count only the difference entries a record touches, 31,104 B, which is below 32,768 B. The codes
 streaming through L1, the spans and edges (2,924 B) and the stack and other state also use L1, so the whole pass does
 not fit and no whole-pass L1 residence is claimed. Whether the entry lines survive the code stream is not verified and
-needs a measurement on a unit (cache-miss counters). A second channel in the same band doubles the entry lines. Four bands hold 872,856 B, one picture, so the memory does not grow with the workers. Today's full
-picture per worker is 3.3 MiB for four channels, four copies. Bands move no more codes than step 4 and add one
-hand-over of spans per record (11,648 B in all bands), which is 0.6 % of the codes at 1 Mpt.
+needs a measurement on a unit (cache-miss counters). A second channel in the same band doubles the entry lines.
+
+The 970 columns make bands of 243, 243, 243 and 241 columns. Per channel their planes are one picture,
+`970 * 449 * 2 = 871,060 B`, so the memory does not grow with the workers. Four buffers of the largest band would hold
+`4 * 218,214 = 872,856 B`, 1,796 B of it padding. Today's full picture per worker is 3.3 MiB for four channels, four
+copies. Bands move no more codes than step 4, apart from a join load at a band's start, and add one hand-over of spans
+and edges per record (11,672 B in all bands), which is 0.6 % of the codes at 1 Mpt.
 
 How a record covering only part of the screen balances across bands is open in the plan.
 
@@ -110,7 +122,7 @@ How a record covering only part of the screen balances across bands is open in t
 
 | Step | Faster path | Portable reference that decides equality | Where it is |
 |---|---|---|---|
-| 4 | `column_spans` and its kernel (`word_extremes`) | The scalar renderer oracle `renderer_rows`: decode every sample, reduce in volts. It also checks the source ranges (#792, #819) | `dsp/src/columns/tests.rs` |
+| 4 | `column_spans` and its kernel (`word_extremes`) | Rows: the scalar renderer oracle `renderer_rows` (decode every sample, reduce in volts). Source ranges: the test `source_ranges_match_forward_sample_placement`, which builds its own expected ranges (#792, #819) | `dsp/src/columns/tests.rs` |
 | 4, picture | codes straight into the map | Complete deposit maps through `draw_frame_codes`, pictures through `tools/compare-base.sh` | `ui/src/drawpipe.rs`, `tools/compare-base.sh` |
 | 5 | `add_spans_t` into differences, `fold_t` once a step | c saturating adds of the same spans: `add_spans` into a map. `fold_t_cols` is the reference for the vectorised fold | `ui/src/fastdraw.rs` |
 | 6 | Bands of 243 columns | The same record set drawn as one band of w columns (`add_spans_t`, `fold_t` with `band_cols = w`), and `add_spans` for the picture; live run through `tools/compare-base.sh` | `ui/src/fastdraw.rs`, `ui/src/board/dho/hw/liverun.rs` |
