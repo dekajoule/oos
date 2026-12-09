@@ -874,9 +874,9 @@ fn a_step_takes_k_batches_where_they_carry_more_records() {
     c.ring(Some(600), 200_000);
     assert_eq!(c.split(1, 30_800, 26), (1, 43), "nothing granted yet: one batch as `frames`");
     c.granted(26, (26, 1));
-    // one: 26 (the plan); two: the way (14.92 - 0.6) / 0.8 = 17 each, the read (15.4 - 1 - 2) / 0.6 = 20; three: 11
-    assert_eq!(c.split(1, 30_800, 26), (2, 17), "two of 17 against one of 26");
-    assert_eq!((c.per_step, c.split(1, 30_800, 33)), (2, (2, 17)), "a near tie (one of 33) keeps two");
+    // one: 26 (the plan); two: the way (15.16 - 0.6) / 0.8 = 18 each, the read (15.4 - 1 - 2) / 0.6 = 20; three: 11
+    assert_eq!(c.split(1, 30_800, 26), (2, 18), "two of 18 against one of 26");
+    assert_eq!((c.per_step, c.split(1, 30_800, 33)), (2, (2, 18)), "a near tie (one of 33) keeps two");
     assert_eq!(c.split(2, 30_800, 26), (1, u32::MAX), "other settings: cold");
     c.took(1, 15_600, 26, 5_000);
     c.prep(Some(1_000), 0);
