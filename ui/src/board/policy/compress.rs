@@ -83,6 +83,70 @@ static ON: super::Switch = super::Switch::new(|| !OFF.get());
 /// Off: the switch of `enabled` reads `off`.
 const OFF: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.compress", env: Some("OOS_COMPRESS"), on: "off" };
 
+/// `acq.play_window = on` in system.conf, or OOS_PLAY_WINDOW=1: a compressed batch plays only the part of its record
+/// around the screen and the trigger point (`crop`), not the whole record. Off by default: the cropped compressed play
+/// is not yet verified on the unit (docs/protocols/record-play.md 3.4, ADR 0010).
+pub fn play_window_on() -> bool {
+    PLAY_WINDOW_ON.get()
+}
+
+static PLAY_WINDOW_ON: super::Switch = super::Switch::new(|| PLAY_WINDOW.get());
+
+/// The switch of `play_window_on`.
+const PLAY_WINDOW: crate::sysconf::Flag =
+    crate::sysconf::Flag { key: "acq.play_window", env: Some("OOS_PLAY_WINDOW"), on: "on" };
+
+/// Sets `play_window_on` for the calling thread (tests).
+#[cfg(test)]
+pub fn force_play_window(on: Option<bool>) {
+    PLAY_WINDOW_ON.force(on);
+}
+
+/// The crop of a compressed record of `memsel` points with the trigger at point `pre`, a screen of `screen` points
+/// centred on point `centre` and factor `k`, as (first point, points): the screen with `screen / 8` points each side
+/// (at least `deep::MIN_MARGIN`), widened to `deep::MIN_MARGIN` points around the trigger point, the first point
+/// floored to a multiple of 8 x k (`seq::crop_ok`), inside the record. The margins hold the trigger search and the
+/// line into the screen's first and last columns: the software trigger takes an edge of the screen's set direction
+/// next to the hardware point, which the comparator puts within a few hundred samples of it (#580). None where the
+/// crop would not leave out at least one group of 8 x k samples.
+pub fn crop(screen: i64, memsel: i64, pre: i64, centre: i64, k: i64) -> Option<(i64, i64)> {
+    use super::deep::MIN_MARGIN;
+    let step = 8 * k.max(1);
+    let margin = (screen / 8).max(MIN_MARGIN);
+    let lo = (centre - screen / 2 - margin).min(pre - MIN_MARGIN).max(0) / step * step;
+    let hi = (centre + screen / 2 + margin).max(pre + MIN_MARGIN).min(memsel);
+    let n = hi - lo;
+    (n >= step && n <= memsel - step).then_some((lo, n))
+}
+
+/// A crop played: (first point, points, k).
+type Crop = (i64, i64, u32);
+
+/// The crop of the last compressed batch, and the crops `seq::crop_ok` refused since the start (`:SYSTem:STATe?`
+/// `play`).
+static LAST_CROP: std::sync::Mutex<(Option<Crop>, u64)> = std::sync::Mutex::new((None, 0));
+
+/// Notes the crop of a batch plan: `Some` when played, `None` for one `seq::crop_ok` refused.
+pub fn note_crop(c: Option<Crop>) {
+    let mut l = LAST_CROP.lock().unwrap_or_else(|e| e.into_inner());
+    match c {
+        Some(c) => l.0 = Some(c),
+        None => l.1 += 1,
+    }
+}
+
+/// ` play lo L n N k K refused R` for `:SYSTem:STATe?` while `play_window_on`; empty while it is off.
+pub fn play_text() -> String {
+    if !play_window_on() {
+        return String::new();
+    }
+    let l = *LAST_CROP.lock().unwrap_or_else(|e| e.into_inner());
+    match l.0 {
+        Some((lo, n, k)) => format!(" play lo {} n {} k {} refused {}", lo, n, k, l.1),
+        None => format!(" play whole refused {}", l.1),
+    }
+}
+
 /// The live-compression factor of the last batch read: 1 for raw frames (`:SYSTem:STATe?` `compress k`).
 static LAST_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -231,6 +295,37 @@ mod tests {
         assert!(!on(Some("0"), "acq.compress = on\n"), "OOS_COMPRESS=0: off");
         assert!(!on(Some(""), ""), "OOS_COMPRESS empty: off");
         assert!(on(Some("1"), "acq.compress = off\n"), "OOS_COMPRESS=1 over the file: on");
+    }
+
+    // Break it catches: the crop switch on without a line (the cropped play is not verified on the unit), read from
+    // the settings file alone, or deaf to OOS_PLAY_WINDOW.
+    #[test]
+    fn the_play_window_is_off_without_its_line() {
+        PLAY_WINDOW.check_both_files();
+        assert!(!PLAY_WINDOW.of(None, ""), "no line: off");
+        assert!(PLAY_WINDOW.of(None, "acq.play_window = on\n"));
+        assert!(!PLAY_WINDOW.of(Some("0"), "acq.play_window = on\n"), "OOS_PLAY_WINDOW=0: off");
+    }
+
+    // Break it catches: a crop whose first point is off the 8 x k grid, that leaves out the screen, its margins or the
+    // trigger point, reaches past the record, or one that saves nothing.
+    #[test]
+    fn the_crop_holds_the_screen_its_margins_and_the_trigger() {
+        use super::super::deep::MIN_MARGIN;
+        // 1 ch 10 us/div: 100 k points at 625 MSa/s, a screen of 62 500, k 15
+        let (lo, n) = crop(62_500, 100_000, 50_000, 50_000, 15).unwrap();
+        assert_eq!(lo % 120, 0);
+        assert!(lo <= 50_000 - 31_250 - 7_812 && lo + n >= 50_000 + 31_250 + 7_812, "{lo} {n}");
+        assert!(lo + n <= 100_000 && n < 82_000, "{lo} {n}");
+        // a delay: the screen moves, the trigger point stays inside
+        let (lo, n) = crop(20_000, 100_000, 50_000, 70_000, 15).unwrap();
+        assert!(lo <= 50_000 - MIN_MARGIN && lo + n >= 70_000 + 10_000 + MIN_MARGIN && lo % 120 == 0, "{lo} {n}");
+        // at the end of the record
+        let (lo, n) = crop(20_000, 100_000, 50_000, 95_000, 15).unwrap();
+        assert_eq!(lo + n, 100_000);
+        // the screen fills the record: no crop
+        assert_eq!(crop(100_000, 100_000, 50_000, 50_000, 15), None);
+        assert_eq!(crop(62_500, 70_000, 35_000, 35_000, 15), None);
     }
 
     #[test]

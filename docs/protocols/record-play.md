@@ -180,6 +180,34 @@ All rows are verified on the unit, after a hand-over from the stock OS.
 | live, compression 4 (2.5 M points at 200 us/div) | stall, 0x4034 = 0x1187, read timeout |
 | live, compression 4, pass-through writes before the play | every own acquisition delivers its data |
 
+### 3.4 Cropped compressed play
+
+A live read through the compression (0x1170 = 0xc0000000 | k) may play a part of the record instead of the whole one:
+a crop. The writes are those of the compressed play of the whole record with the window of the crop:
+
+| register | whole record | crop of `n` points from record point `lo` |
+|---|---|---|
+| 0x1100 | memsel + (0x48 \| ratio << 9) | n + (0x48 \| ratio << 9) |
+| 0x1108 | 0 | lo |
+| 0x11f0 | floor(memsel / k / 8) x 8 | floor(n / k / 8) x 8 |
+| 0x1170 | 0xc0000000 \| k | unchanged: the k of the whole record |
+
+Rules OOS keeps (`seq::crop_ok`; a crop that breaks one is not written, the whole record is played instead):
+
+- `lo` is a multiple of 8 x k. A min/max pair holds the extremes of 2k samples counted from the first sample of the
+  read window (`hal/src/dho/pairs.rs`, verified on the unit for the whole record), so a start on that grid gives the
+  same pairs as the whole record from point lo / k on, in whole groups of 8 points; any other start gives other pairs.
+- The crop lies inside the record (lo >= 0, lo + n <= memsel) and holds at least 8 compressed points (n / k >= 8).
+- The TX length counts the crop's points, never the whole record's: the FPGA sends exactly 0x11f0 points and waits for
+  samples until it has them (3.2), so the whole record's length under a crop's window stalls the read.
+- Only the plain live read crops: Normal acquisition, type-4 play, no LA, no hardware segments, no hardware average.
+- The raw read again of the newest frame after a cropped batch (`seq::read_raw_again`) reads the whole record.
+
+How it is known: the register words and the rules are derived from the compressed play of the whole record, which is
+verified on the unit, and from the window of the raw play (`scu::readout_window`); the host model of the FPGA
+(`hal/tests/compress_crop.rs`) gives the same pairs for a crop and for the whole record. A cropped compressed play
+itself is **not yet verified on hardware**.
+
 ## 4. 0x4034 bits
 
 Meanings are assumed, inferred from observed values. Bits 6/7 and bit 13 are confirmed by the bisect in 6.3.

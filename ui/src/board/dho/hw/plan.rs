@@ -190,6 +190,8 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
             None => b.compress = p.memsel.div_ceil(LIVE_READ),
         }
     }
+    // the live compression's crop (`acq.play_window`, off by default): the screen and its margins, not the record
+    b.window = b.window.or_else(|| super::settings::play_window(&b, p));
     let fb = oos_hal::dho::seq::frame_bytes(&b, p).max(1);
     // hardware average: one frame is read whatever the batch holds, so the read size does not limit it
     let by_size =
@@ -718,5 +720,5 @@ pub(super) fn deep_raw_settings(b: &Settings, p: &hz::Params) -> Option<Settings
     }
     let (lo, n) = crate::board::policy::deep::raw_window(deep_geometry(b, p, oos_hal::dho::seq::compress_k(b, p)))?;
     let w = (n as u32, lo - p.pre as i64);
-    Some(oos_hal::dho::seq::raw_settings(&Settings { window: Some(w), ..b.clone() }))
+    Some(Settings { window: Some(w), ..oos_hal::dho::seq::raw_settings(b) })
 }

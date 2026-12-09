@@ -156,7 +156,7 @@ pub fn stat_text(ui: &Ui) -> String {
     // the acquisition thread's STOP and SINGLE takeover, apart from the screen's run state above
     let capture = crate::board::policy::capture::line(crate::board::policy::capture::last());
     let gpu = format!(
-        "{} pipeline {} interp {:?} acquired {} used {} dropped {} measured {} compress k {} dma timeouts {}{}",
+        "{} pipeline {} interp {:?} acquired {} used {} dropped {} measured {} compress k {}{} dma timeouts {}{}",
         gpu,
         crate::drawpipe::status(),
         crate::sparse::interp(),
@@ -165,6 +165,7 @@ pub fn stat_text(ui: &Ui) -> String {
         dropped,
         measured,
         crate::board::policy::compress::last_k(),
+        crate::board::policy::compress::play_text(),
         dma_timeouts,
         capture
     );
