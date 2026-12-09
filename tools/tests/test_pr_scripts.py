@@ -359,6 +359,18 @@ class PullRequests(unittest.TestCase):
             self.assertIn("owner   pending  needs the maintainer's approving review of this commit\n",
                           self.run_tool("pr-gate.sh", co=value), repr(value))
 
+    def test_the_blocked_text_names_who_can_have_asked(self):
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("owner", "CHANGES_REQUESTED", "abc")])
+        for value in (None, "", " , ", ",\t,\n"):  # no co-maintainer listed: the maintainer alone, still pending
+            out = self.run_tool("pr-gate.sh", co=value)
+            self.assertIn("owner   pending  changes requested on this commit by the maintainer\n", out, repr(value))
+            self.assertEqual(self.gate(value)["owner"], "pending", repr(value))
+        for value in ("mate", "helper, Mate"):
+            out = self.run_tool("pr-gate.sh", co=value)
+            self.assertIn("owner   pending  changes requested on this commit by the maintainer or a co-maintainer\n",
+                          out, repr(value))
+            self.assertEqual(self.gate(value)["owner"], "pending", repr(value))
+
     def test_a_co_maintainers_approval(self):
         co = "mate"
         self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("Mate", "APPROVED", "abc")])

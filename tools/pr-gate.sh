@@ -244,7 +244,12 @@ one() {
 	elif [ "$here" = true ] && [ "$author" = 'dependabot[bot]' ]; then
 		status "$sha" owner pending "Dependabot changed more than the commits of actions: needs the maintainer's approval"
 	elif [ "$verdict" = blocked ]; then
-		status "$sha" owner pending "changes requested on this commit by the maintainer or a co-maintainer"
+		# only the wording differs: with no co-maintainer listed, the maintainer is the only one who can have asked
+		if [ -n "$co_maintainers" ]; then
+			status "$sha" owner pending "changes requested on this commit by the maintainer or a co-maintainer"
+		else
+			status "$sha" owner pending "changes requested on this commit by the maintainer"
+		fi
 	elif [ -n "$co_maintainers" ]; then
 		status "$sha" owner pending "needs an approving review of this commit by the maintainer or a co-maintainer"
 	else
