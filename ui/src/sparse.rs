@@ -12,7 +12,7 @@
 //! cheaper (short time bases), within half a pixel of the exact points and one pixel on the screen (guarded); `exact`
 //! stays the default until a screenshot comparison on the unit.
 
-use crate::board::Frame;
+use crate::board::{Board, Frame};
 use crate::model::*;
 use crate::wave::edge_near;
 use crate::wave::Phosphor;
@@ -78,6 +78,8 @@ fn draw_points(
     (ti, t_first, dt, n, sparse): (f64, f64, f64, usize, bool),
     u: &[f64],
 ) {
+    // the board's kernels (ADR 0083): the sparse grid with its NEON inner points on the scope
+    let kernels = crate::board::board().kernels();
     BUF.with(|b| {
         let mut out = b.borrow_mut();
         for c in 0..NCH {
@@ -91,7 +93,7 @@ fn draw_points(
                 fast_many(v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
             } else if sparse {
                 // the record path's points (`wave::to_record`), the same grid
-                oos_dsp::interp::lanczos8_fixed(v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
+                oos_dsp::interp::lanczos8_fixed_with(kernels, v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
             } else {
                 out.extend(xs.map(|x| oos_dsp::interp::linear(v, x).unwrap_or(f32::NAN)));
             }
