@@ -105,7 +105,7 @@ print(scope.query('*IDN?'))
 
 | Command | What it does |
 |---|---|
-| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version>`; from the release after the next one the last field also names the build (`oos-ui <version> build <build>`) |
+| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version> build <build>`: the last field names the version and the image's build (`oos-ui 0.2.5 build 20261201-100152`), so two builds of one release can be told apart. A script that reads the version takes the second word of that field. On a computer, without an image, the field is `oos-ui <version>` |
 | `*RST` | the default settings (as the Default key), and the waveform transfer from the start: CH1, NORMal, BYTE, the whole record |
 | `*CLS` | clears the error queue, the event register and pending `*OPC` registrations |
 | `*OPC?` / `*OPC` / `*ESR?` | see [Synchronisation](#synchronisation-opc-esr) |
