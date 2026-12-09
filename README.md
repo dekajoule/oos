@@ -255,8 +255,8 @@ OOS is free software under the GNU General Public License, version 2 or (at your
 Third-party parts keep their own licences. [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) lists every one of
 them with its version, its licence, where its licence text is and which source files go with a release: the Linux
 kernel and the XDMA driver, BusyBox, glibc and GCC's runtime, Mesa, libdrm and zlib (the GPU helper,
-[gpu/README.md](gpu/README.md)), e2fsck, kexec, wpa_supplicant with libnl, nftables with libmnl and libnftnl, Dropbear,
-OpenSSH's `sftp-server`, musl, the Rust standard library, the Roboto font, the wireless regulatory database and the
+[gpu/README.md](gpu/README.md)), e2fsck and mke2fs, kexec, wpa_supplicant with libnl, nftables with libmnl and
+libnftnl, Dropbear, OpenSSH's `sftp-server`, musl, the Rust standard library, the Roboto font, the wireless regulatory database and the
 RTL8188EU firmware. An image built from this tree carries the licence texts and that list under `/etc/licenses`.
 
 Every release carries the source archives of the binaries in its image next to the image. If you pass on an OOS

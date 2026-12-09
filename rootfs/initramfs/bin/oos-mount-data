@@ -6,34 +6,111 @@
 # `backup`; U-Boot's fallback only reads the image header at its start, where a stock fallback image may live. The
 # PARM table stays untouched: only the OOS kernel sees the area, as mmcblk0p1 from `blkdevparts=` in the DTB bootargs,
 # so the kernel keeps every write inside these 16 MiB.
-# First use: formatted (ext2, label "oosdata") only when the whole area is still zero; anything else is left alone.
+# First use: formatted (ext2, label "oosdata") only when the whole area is still zero, or to finish a first format a
+# power loss cut off (docs/boot.md, "First format"); anything else is left alone.
 . "${OOS_BOARD_FILE:-/etc/oos-board}"
 P=/dev/mmcblk0p1
 S=/sys/class/block/mmcblk0p1
+RANDOM_UUID=/proc/sys/kernel/random/uuid
 grep -q ' /oos ' /proc/mounts && exit 0
 for i in $(seq 1 50); do [ -b $P ] && break; sleep 0.2; done
 [ -b $P ] || { echo "oos-mount-data: no $P (blkdevparts missing from the command line?)"; exit 1; }
 [ "$(cat $S/start)" = "$OOS_OOSDATA_LBA" ] && [ "$(cat $S/size)" = "$OOS_OOSDATA_SECTORS" ] || { echo "oos-mount-data: $P is not LBA $OOS_OOSDATA_LBA + $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
+AREA=$((65536 * 256))
 # dd also succeeds on a short read: a read of the area decides nothing unless it succeeded with every byte asked for
-R=$(mktemp) && N=$(mktemp) || { echo "oos-mount-data: no scratch file, not touching $P"; exit 1; }
-trap 'rm -f "$R" "$N"' EXIT
+R=$(mktemp) && N=$(mktemp) && I=$(mktemp) && F=$(mktemp) ||
+	{ echo "oos-mount-data: no scratch file, not touching $P"; exit 1; }
+trap 'rm -f "$R" "$N" "$I" "$F"' EXIT
 refuse_read() { echo "oos-mount-data: $1 on $P, not touching it"; exit 1; }
 # the size of a file, or a refusal: an empty or failed count is never read as zero
 size() { count=$(wc -c < "$1") && [ -n "$count" ] || refuse_read "count error"; count=$((count)); }
 whole() { size "$R"; [ "$count" -eq "$1" ] || refuse_read "short read"; }
-# ext2/3/4 superblock at +1024, magic 0xef53 at +56 of it
-dd if=$P bs=512 skip=2 count=1 > "$R" 2>/dev/null || refuse_read "read error"
-whole 512
-magic=$(od -An -tx1 -j56 -N2 "$R" | tr -d ' ')
-if [ "$magic" != 53ef ]; then
-	dd if=$P bs=65536 count=256 > "$R" 2>/dev/null || refuse_read "read error"
-	whole $((65536 * 256))
+read_area() { dd if=$P bs=65536 count=256 > "$R" 2>/dev/null || refuse_read "read error"; whole $AREA; }
+unmounted() { echo "oos-mount-data: $1, leaving $P unmounted"; exit 1; }
+
+# First format. The filesystem is made in RAM ($F) by e2fsprogs' mke2fs with a UUID, hash seed and time fixed
+# beforehand, so the same three values make it again byte for byte (BusyBox's mke2fs cannot). Sector 0, which ext2
+# leaves zero, first takes the intent: a marker, the three values and the SHA-256 of $F. Then everything but the primary
+# superblock, the primary superblock, and last a zero sector over the intent, each flushed before the next. A boot
+# that finds the exact intent makes $F again and finishes it only when its SHA-256 is the recorded one and every other
+# byte of the area is zero or already the byte of $F; anything else stays untouched.
+INTENT_ID=OOSDATA:first-format:v1
+H='[0-9a-f]'
+H4=$H$H$H$H
+H16=$H4$H4$H4$H4
+valid() {
+	case $1 in $H4$H4-$H4-$H4-$H4-$H4$H4$H4) ;; *) return 1 ;; esac
+	case $2 in $H4$H4-$H4-$H4-$H4-$H4$H4$H4) ;; *) return 1 ;; esac
+	case $3 in '' | 0* | *[!0-9]* | ???????????*) return 1 ;; esac
+	case $4 in $H16$H16$H16$H16) ;; *) return 1 ;; esac
+}
+# the intent sector for UUID SEED TIME SHA256, into $I
+intent() {
+	printf '%s\nuuid=%s\nseed=%s\ntime=%s\nsha256=%s\n' "$INTENT_ID" "$1" "$2" "$3" "$4" > "$I" || return 1
+	size "$I"
+	head -c $((512 - count)) /dev/zero >> "$I" || return 1
+	size "$I"
+	[ "$count" -eq 512 ]
+}
+# the filesystem for UUID SEED TIME, into $F, and its SHA-256 into $sum; its sector 0 must be zero
+image() {
+	dd if=/dev/zero of="$F" bs=65536 count=256 2>/dev/null || return 1
+	E2FSPROGS_FAKE_TIME=$3 MKE2FS_CONFIG=/nonexistent mke2fs-e2fsprogs -q -F -t ext2 -L oosdata -U "$1" \
+		-E "hash_seed=$2,nodiscard" "$F" > /dev/null || return 1
+	size "$F"
+	[ "$count" -eq $AREA ] || return 1
+	head -c 512 "$F" | tr -d '\000' > "$N" || return 1
+	size "$N"
+	[ "$count" -eq 0 ] || return 1
+	sum=$(sha256sum "$F") || return 1
+	sum=${sum%% *}
+}
+# put sectors FIRST..FIRST+COUNT-1 of FILE at the same place of the area, flushed
+put() { dd if="$1" of=$P bs=512 skip="$2" seek="$2" count="$3" conv=notrunc 2>/dev/null && sync; }
+finish() {
+	put "$F" 4 $((AREA / 512 - 4)) || unmounted "write error"
+	put "$F" 1 3 || unmounted "write error"
+	put /dev/zero 0 1 || unmounted "write error"
+	read_area
+	cmp -s "$R" "$F" || unmounted "the new filesystem does not read back"
+}
+
+# sectors 0-3: the intent, and the ext2/3/4 superblock at +1024 with its magic 0xef53 at +56
+dd if=$P bs=512 count=4 > "$R" 2>/dev/null || refuse_read "read error"
+whole 2048
+magic=$(od -An -tx1 -j1080 -N2 "$R" | tr -d ' ')
+started=
+if [ "$(head -c ${#INTENT_ID} "$R" | tr -d '\000')" = "$INTENT_ID" ]; then
+	fields=$(head -c 512 "$R" | tr -d '\000')
+	field() { printf '%s\n' "$fields" | sed -n "s/^$1=//p"; }
+	uuid=$(field uuid) seed=$(field seed) time=$(field time) want=$(field sha256)
+	# an intent that is not exactly one this script writes is foreign data (or a cut while it was cleared, below)
+	valid "$uuid" "$seed" "$time" "$want" && intent "$uuid" "$seed" "$time" "$want" &&
+		head -c 512 "$R" | cmp -s - "$I" && started=1
+fi
+if [ -n "$started" ]; then
+	read_area
+	image "$uuid" "$seed" "$time" || unmounted "the interrupted first format cannot be made again"
+	[ "$sum" = "$want" ] || unmounted "this build makes another filesystem than the interrupted first format"
+	# cmp -l: offset (from 1), byte of the area, byte of $F; its status comes last, as a line of its own
+	{ cmp -l "$R" "$F"; echo "cmp $?"; } | awk '$1 == "cmp" { st = $2; next } $1 > 512 && $2 != 0 { bad = 1; exit }
+		END { exit bad || (st != "0" && st != "1") }' || refuse_read "a first format with bytes it does not write"
+	echo "oos-mount-data: finishing the interrupted first format of $P"
+	finish
+elif [ "$magic" != 53ef ]; then
+	# A cut while the intent was cleared can leave part of it with a complete filesystem: that has the magic, and the
+	# check below takes it as it is. Without the magic, every byte of the area must be zero.
+	read_area
 	tr -d '\000' < "$R" > "$N" || refuse_read "scan error"
 	size "$N"
 	nonzero=$count
 	[ "$nonzero" = 0 ] || { echo "oos-mount-data: $P is neither ext2 nor empty ($nonzero non-zero bytes), not touching it"; exit 1; }
 	echo "oos-mount-data: formatting the empty $P (16 MiB, ext2 'oosdata')"
-	mke2fs -L oosdata $P > /dev/null || exit 1
+	uuid=$(cat $RANDOM_UUID) && seed=$(cat $RANDOM_UUID) && time=$(date +%s) && image "$uuid" "$seed" "$time" &&
+		valid "$uuid" "$seed" "$time" "$sum" && intent "$uuid" "$seed" "$time" "$sum" ||
+		{ echo "oos-mount-data: making the filesystem failed, nothing written"; exit 1; }
+	put "$I" 0 1 || unmounted "write error"
+	finish
 fi
 # Force preen even with a clean flag. A previous preen may have set it before read-only verification failed.
 e2fsck -fp "$P"

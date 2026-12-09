@@ -162,12 +162,11 @@ class DataMount(unittest.TestCase):
 read_card() {
     printf 'read %s\n' "$*" >> trace
     case "$*" in
-        'if=card bs=512 skip=2 count=1') cat superblock ;;
+        'if=card bs=512 count=4') cat superblock ;;
         'if=card bs=65536 count=256') printf 'unexpected media'; head -c 16777200 /dev/zero ;;
         *) return 99 ;;
     esac
 }
-mke2fs() { printf 'format %s\n' "$*" >> trace; return 99; }
 e2fsck() {
     printf 'check %s\n' "$*" >> trace
     case "$*" in
@@ -202,7 +201,7 @@ sleep() { :; }
         (root / "sys-block/start").write_text("123456\n")
         (root / "sys-block/size").write_text("32768\n")
         magic = b"\x00\x00" if unexpected_media else b"\x53\xef"
-        (root / "superblock").write_bytes(bytes(56) + magic + bytes(454))
+        (root / "superblock").write_bytes(bytes(1080) + magic + bytes(966))
         script = root / "script"
         shebang, body = source.split("\n", 1)
         script.write_text(shebang + "\n" + fakes + body)
@@ -211,7 +210,7 @@ sleep() { :; }
         env = dict(os.environ, OOS_BOARD_FILE="./board", PREEN=str(preen), VERIFY=str(verify))
         result = subprocess.run(["sh", str(script)], cwd=root, env=env, capture_output=True, text=True, timeout=60)
         calls = trace.read_text().splitlines()
-        self.assertEqual(calls[0], "read if=card bs=512 skip=2 count=1")
+        self.assertEqual(calls[0], "read if=card bs=512 count=4")
         return result, calls[1:]
 
     def test_clean_or_verified_repair_permits_writable_mount(self):
