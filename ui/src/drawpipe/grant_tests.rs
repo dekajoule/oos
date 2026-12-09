@@ -719,8 +719,36 @@ fn a_step_short_of_its_batches_past_the_bound_is_left_out() {
     }
     assert_eq!(merge_once(&pipe).frames, 0, "no step's lone batch on the screen");
     let held = Mail::lock(&pipe.mail).held_sets();
-    assert!(held <= 4 * 2, "bounded: {}", held);
+    assert!(held <= later::HELD * 2, "bounded: {}", held);
     assert_eq!(not_taken() - before, (10 - held as u64) * 5, "the steps past the bound left out, counted");
+}
+
+// Break it catches (#998, the locked cadence's held step; the DHO924S at 850a67c8e, Dots Auto at the reference view:
+// 1.5 % of the pictures held two steps' batches, 100 records against 50, and as many steps had none): one batch a step
+// held for its step only up to two steps ahead. The board reads a locked batch a step before its picture's step, so a
+// batch is whole a step and more ahead, and at times the next one too: the third went to the screen at once, in the
+// picture of a step before its own.
+#[test]
+fn one_batch_a_step_is_held_for_its_step_three_steps_ahead() {
+    let (pipe, c, _) = timed_pipe();
+    let mut helper = Helper::default();
+    let mut feed = || {
+        let far = Some(crate::board::pipe::Source { record_ns: 1_000 * MS, read_ns: 0 });
+        let ask = crate::board::pipe::Ask { source: far, per_step: 1, pool: 100, ..ask(5, 3, false) };
+        let (_, fed) = feed_admitted(&pipe, c, 5, Pipe::admit(&pipe, ask));
+        while pipe.help(&mut helper) {}
+        pipe.help_done(&mut helper);
+        drop(fed);
+    };
+    // three steps of a batch's maps and its bands' set: as many batches as their sets make six
+    feed();
+    let sets = Mail::lock(&pipe.mail).held_sets();
+    assert!(sets > 0, "the first held");
+    for _ in 1..6 / sets {
+        feed();
+    }
+    assert_eq!(merge_once(&pipe).frames, 0, "none on the screen before its step");
+    assert_eq!(Mail::lock(&pipe.mail).later.len(), 6 / sets, "every step held");
 }
 
 // Break it catches (#998, option C, review of #1022): sets held for steps far ahead without a bound (the oldest step
@@ -739,7 +767,7 @@ fn sets_held_ahead_are_bounded_and_a_stop_commits_them() {
         drop(fed);
     }
     let held: usize = Mail::lock(&pipe.mail).held_sets();
-    assert!(held <= 4 * 2, "at most four sets a batch a step held: {}", held);
+    assert!(held <= later::HELD * 2, "at most `HELD` sets a batch a step held: {}", held);
     steps.publish(Snapshot { step: 11, next_ns: 134 * MS, period_ns: 33_333_333 });
     // a STOP commits what is held, whole steps for later ones too
     let got = pipe.commit_stopped(&mut [0; 4], &mut (0.0, 0.0));

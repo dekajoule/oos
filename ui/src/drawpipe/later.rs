@@ -16,10 +16,13 @@ use super::{fold, Acc, Mail, Pipe};
 use crate::board::pipe::{Cause, Counters};
 use std::sync::Mutex;
 
-/// Sets held for later steps at most, for each batch a step (K): two steps of a batch's maps and its bands' set.
+/// Sets held for later steps at most, for each batch a step (K): three steps of a batch's maps and its bands' set.
 /// Beyond, with one batch a step the batch goes to the set for the screen at once (all its sets, or none held); with K
-/// the oldest step held goes, whole, to the set for the screen, or, not whole, is left out (`lose`).
-const HELD: usize = 4;
+/// the oldest step held goes, whole, to the set for the screen, or, not whole, is left out (`lose`). Three: the board
+/// reads a locked batch a step before its picture's step (the DHO board's `HELD_STEPS`), so a batch is whole a step and
+/// more ahead, and at times the next one too. With two, the DHO924S showed Dots Auto at the reference view with 1.5 % of
+/// its pictures of two steps' batches (100 records against 50) and as many steps without a new one (2026-12-09).
+pub(super) const HELD: usize = 6;
 
 /// Steps after its own that a step whose batches are not all whole is left out (`Pipe::release_later`, `lose`): the
 /// others were cancelled after their aim, aimed at a later step (`Ledger::step_for`), or none of their records reached

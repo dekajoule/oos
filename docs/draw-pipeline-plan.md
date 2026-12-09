@@ -949,7 +949,9 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
 - **One held step** (`plan::HELD_STEPS`, `plan::held_source`). The source of an aimed batch is planned a step longer and
   the board reads it a step before the workers' deadline: its slot is where it was, its picture one step (30.8 ms)
   later, and a read or drawing late by less than a step still makes its picture. A switch of one constant; without it
-  the cut needs some 6 to 8 % more spare for late below 1 %.
+  the cut needs some 6 to 8 % more spare for late below 1 %. The pipe holds a batch's sets up to three steps ahead
+  (`later::HELD`): with two, the DHO924S (`850a67c8e`) showed Dots Auto at the reference view with 1.5 % of its
+  pictures of two steps' batches (100 records against 50), a batch whole two steps early sent to the screen at once.
 - **What the model of the unit gives.** An offline model (one acquisition thread against 32.5 Hz steps, the board's
   cost and aim ported, the read's and drawing's scatter fitted to `f6d54bbd3`, cad8 and main; 24 runs of 20 s a view):
   every picture the same count, late at most 0.3 %; the reference view Dots On 33 a picture (-12 % against main), Dots
