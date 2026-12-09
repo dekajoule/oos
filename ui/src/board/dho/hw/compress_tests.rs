@@ -8,9 +8,10 @@ use super::settings::settings;
 use crate::model::*;
 use oos_hal::dho::hz;
 
-// Break it catches: a record whose raw frames are large left raw below `K_MIN` (4 channels at 10 us/div: the fork's
-// release compressed it at k 7 and used 887 records/s on the DHO924S, this tree read it raw and used 478), or a short
-// record compressed again at a small factor (1 ch 1 us/div, k 3: 20 % fewer records/s on the unit).
+// Break it catches: a record whose raw frames are large left raw from `K_MIN_LARGE` (4 channels at 10 us/div: the
+// fork's release compressed it at k 7 and used 887 records/s on the DHO924S, this tree read it raw and used 478), one
+// compressed below it (4 ch 5 us/div, k 3: not measured on a large frame), or a short record left raw from `K_MIN`
+// (1 ch 1 us/div, k 3: 7,957 records/s against 5,739 raw on the DHO924S with the played window).
 #[test]
 fn a_large_raw_frame_compresses_from_k_min_large() {
     use crate::board::policy::compress::{K_MIN, K_MIN_LARGE, LARGE_FRAME_BYTES};
@@ -34,14 +35,15 @@ fn a_large_raw_frame_compresses_from_k_min_large() {
     };
     let (k, raw_bytes, frames, raw_frames) = plan(10e-6, 4);
     // 281 kB a raw frame, 14 a batch read; 99 at k 7
-    assert!(raw_bytes >= LARGE_FRAME_BYTES && (K_MIN_LARGE..K_MIN).contains(&k), "4 ch 10 us/div: k {k}");
+    assert!(raw_bytes >= LARGE_FRAME_BYTES && k == K_MIN_LARGE, "4 ch 10 us/div: k {k}");
     assert!(frames > 4 * raw_frames, "4 ch 10 us/div: {frames} frames a batch against {raw_frames} raw");
     // 2 ch 5 us/div: 141 kB, 28 a batch raw, 199 at k 7; 4 ch 5 us/div (k 3) stays raw
     assert_eq!(plan(5e-6, 2).0, K_MIN_LARGE);
     assert_eq!(plan(5e-6, 4).0, 1);
-    // short records stay raw below K_MIN
-    for (t, c) in [(1e-6, 1), (2e-6, 1), (1e-6, 2), (2e-6, 2)] {
+    // short records from K_MIN: 1 ch 1 us/div k 3, 2 us/div k 6, 2 ch 2 us/div k 3; 2 ch 1 us/div (6.25 samples per
+    // column) stays raw
+    for (t, c, want) in [(1e-6, 1, K_MIN), (2e-6, 1, 6), (2e-6, 2, K_MIN), (1e-6, 2, 1)] {
         let (k, raw_bytes, _, _) = plan(t, c);
-        assert!(raw_bytes < LARGE_FRAME_BYTES && k == 1, "{c} ch {t} s/div: k {k}, {raw_bytes} bytes");
+        assert!(raw_bytes < LARGE_FRAME_BYTES && k == want, "{c} ch {t} s/div: k {k}, {raw_bytes} bytes");
     }
 }

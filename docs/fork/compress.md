@@ -20,20 +20,21 @@ What ran on which unit (details under Evidence):
 At 1 us/div and slower a frame holds more samples than the screen has columns. Without compression every sample is
 read, decoded and deposited. In an eligible view the FPGA's play chain (0x1170, `seq::Settings::compress` = k) sends
 min/max pairs at one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column,
-from k = `K_MIN` = 12, or from `K_MIN_LARGE` = 7 where a raw frame is large (below it every sample is read, see
+from k = `K_MIN` = 3, or from `K_MIN_LARGE` = 7 where a raw frame is large (below it every sample is read, see
 "When it is on").
 The samples per column are those of the time/div on screen: with the fine time base the record is that of the step
 above, and k follows the screen (4 us/div, 1 ch, 1.25 GSa/s: k = 12, 4.2 points per column; at 2.1 us/div the
-screen's k = 6 is below `K_MIN`, where the 5 us step's k = 15 gave 1.75 points per column and the frames left the
-pairs path of the drawing).
+screen's k = 6 is below `K_MIN_LARGE`, as the 5 us step's record is large, where the 5 us step's k = 15 gave 1.75
+points per column and the frames left the pairs path of the drawing).
 The compressed point count rounds down to a multiple of eight. At the same channel packing, an eligible raw record
 carries roughly k times the payload of a compressed record. For CH1 at 10 us/div and 100,000 samples, the plan carries
 200,000 bytes raw or 13,328 bytes at k = 15. The table gives planned payloads and batch caps.
 
 | time base, Auto depth | record | k | bytes per frame | frames per batch (4 MB read) |
 |---|---|---|---|---|
-| 1 us/div, 1 ch | 14 k at 1.25 GSa/s | 3, below `K_MIN`: 1 | 28 k (raw) | 142 |
-| 2 us/div, 1 ch | 28 k at 1.25 GSa/s | 6, below `K_MIN`: 1 | 56 k (raw) | 71 |
+| 1 us/div, 1 ch | 14 k at 1.25 GSa/s | 3 | 28 k -> 9.4 k | 142 -> 426 |
+| 2 us/div, 1 ch | 28 k at 1.25 GSa/s | 6 | 56 k -> 9.4 k | 71 -> 426 |
+| 2 us/div, 2 ch | 14 k at 625 MSa/s | 3 | 56 k -> 18.8 k | 71 -> 213 |
 | 5 us/div, 1 ch | 70 k at 1.25 GSa/s | 15 | 141 k -> 9.4 k | 28 -> 427 |
 | 10 us/div, 1 ch | 100 k at 625 MSa/s | 15 | 200 k -> 13.3 k | 20 -> 300 |
 | 5 us/div, 2 ch | 70 k at 625 MSa/s | 7, large frame | 141 k -> 20 k | 28 -> 199 |
@@ -43,8 +44,9 @@ carries roughly k times the payload of a compressed record. For CH1 at 10 us/div
 | 100 us/div and slower, 1 ch | 100 k at 62.5 MSa/s or less | not `gains`: 1 | 200 k (raw) | 20 |
 | 1 ms/div, 1 ch, 1 M | 1 M at 62.5 MSa/s | 156 | 2 M -> 12.8 k | 2 -> the frame ring |
 
-From `live_compression_plan_by_time_base`. The frame ring (`max_frames`, 448 at 100 k points) and the trigger rate
-bound the batch too: a 1 kHz signal at 10 us/div gives 1 frame per ms whatever the read size.
+From `live_compression_plan_by_time_base` and `hw::compress_tests`. The frame ring (`max_frames`, 448 at 100 k
+points) and the trigger rate bound the batch too: a 1 kHz signal at 10 us/div gives 1 frame per ms whatever the read
+size.
 
 Host, release, one core: decode + draw of one 10 us/div frame 117 us raw, 12.9 us compressed (ratio 0.11,
 `perf_guard_compressed_frame`). Not measured on the unit.
@@ -66,7 +68,7 @@ All of these (`board::policy::compress::allowed`, `hw::live_compress`):
   take the software trigger level from the frame's samples);
 - the UI's own readers are off: protocol watch and XY publish `Shared::needs_raw`, which the acquisition thread
   honours (`hw::raw_for_ui`);
-- at least `K_MIN` = 12 (48 samples per column), or `K_MIN_LARGE` = 7 (28 samples per column) where a raw frame is
+- at least `K_MIN` = 3 (12 samples per column), or `K_MIN_LARGE` = 7 (28 samples per column) where a raw frame is
   at least `LARGE_FRAME_BYTES` = 125 kB (`compress::k_min`: a 4 MB batch read holds at most 32 of them); record at
   most `MAX_DEPTH` = 1 M points. Deeper records keep the deep-memory read of `hw::batch_plan` (screen window raw, or
   the whole record compressed to ~625 k points);
@@ -74,30 +76,42 @@ All of these (`board::policy::compress::allowed`, `hw::live_compress`):
   carries it (2 bytes a sample of each played channel x the sample rate above `READ_BOUND_BYTES_PER_S`, 200 MB/s), or
   the raw record is longer than the frame checks decode (`CHECKED_POINTS_MAX`, 100 k points per channel).
 
-Why `K_MIN` is 12: a compressed batch has costs a raw one has not. It is not armed ahead (`acq.prearm`, see "What
-stays raw"), its newest frame is read a second time raw every `RAW_PERIOD`, and the FPGA still plays every sample of
-the record (assumed); only the payload shrinks, by k. On the DHO924S (2026-12-07, Dots Auto, records used per second
-with compression on against `acq.compress = off`) k 3 lost 20 % (1 ch, 1 us/div, 14 k points: 5,698 against 7,091)
-and k 15 gained 56 % (2 ch, 10 us/div, 70 k points: 760 against 486). With `K_MIN` = 2 every k from 3 up compressed.
-12 keeps every view of k 15 and more and the 2 and 10 ms/div steps (k 12, 100 k points: 8 % of the raw payload against
-k 15's 7 %); it reads raw the short records of k 3 to 6 (1 ch 1 and 2 us/div, 2 ch 2 us/div, 4 ch 5 us/div) until a
-sweep shows them gaining. A factor of 12 or more comes with at least 48 k samples on the screen. 2 ch 5 us/div and
-4 ch 10 us/div (k 7) have large raw frames and compress from `K_MIN_LARGE` (below).
+Why `K_MIN` is 3 (since 2026-12-09, the maintainer's decision from the run below; 12 before): a compressed batch has
+costs a raw one has not. It is not armed ahead (`acq.prearm`, see "What stays raw"), its newest frame is read a second
+time raw every `RAW_PERIOD`, and the FPGA still plays every sample of the record (assumed); only the payload shrinks,
+by k. On the DHO924S (2026-12-07, Dots Auto, free-running, the whole record played, records used per second with
+compression on against `acq.compress = off`) k 3 lost 20 % (1 ch, 1 us/div, 14 k points: 5,698 against 7,091) and
+k 15 gained 56 % (2 ch, 10 us/div, 70 k points: 760 against 486); hence the floor of 12, which read the short records
+of k 3 to 11 raw. On 2026-12-09 the DHO924S ran this branch on top of pull request #1022 (the locked cadence) with
+`acq.play_window = on`, Display Auto, 1 ch 1 us/div: with `acq.compress.k_min = 3` it used 7,957 records/s at k 3,
+without the key (floor 12, k 1) 5,739, main 5,923; the fork's floor of 2 used 8,503 there. 1 ch 100 us/div was
+unchanged at k 1 (322 records/s, not `gains`). Dots On stays raw at every floor (`allowed`), as in the fork, whose
+compression never runs in Dots.
+
+How far that is known: **verified on the unit** only for 1 ch 1 us/div, one DHO924S, one run, with the played window
+on and #1022's cadence (raw numbers in the run logs of that day). **Not yet measured** with the floor of 3: 2 and
+4 channels, the other short records it now compresses (1 ch 2 us/div at k 6, 2 ch 2 us/div at k 3, short records on
+the fine time base), k 3 with the played window off (its default) or without #1022, and a second unit (the A/B on the
+DHO804 is still due). `acq.compress.k_min = 12` with `acq.compress.k_min_large = 7` gives back the old floors
+("Setting the floor"). 2 ch 5 us/div and 4 ch 10 us/div (k 7)
+have large raw frames and compress from `K_MIN_LARGE` (below).
 
 Why `K_MIN_LARGE` is 7 for large raw frames: what a compressed batch costs is paid per batch, what it buys is frames
-per batch read. A short record already fills a batch read with many raw frames (1 ch 1 us/div: 28 kB, 142 a batch),
-and k 3 lost there. A large one leaves few (4 ch 10 us/div: 281 kB, 14 a batch; 2 ch 5 us/div: 141 kB, 28), each
-with the batch's fixed costs. The fork's release v0.2.2 (`K_MIN` 2) compressed 4 ch 10 us/div at k 7 and used 887
-records/s on the DHO924S (2026-12-08, parity gate, Dots Auto, compression and prearm on), where this tree read it raw
-and used 478 in the same run. This tree's k 7 there: not yet verified on hardware. 4 ch
-5 us/div (k 3) stays raw.
+per batch read. A large record leaves few raw frames to a batch read (4 ch 10 us/div: 281 kB, 14 a batch; 2 ch
+5 us/div: 141 kB, 28), each with the batch's fixed costs. The fork's release v0.2.2 (`K_MIN` 2) compressed 4 ch
+10 us/div at k 7 and used 887 records/s on the DHO924S (2026-12-08, parity gate, Dots Auto, compression and prearm
+on), where this tree read it raw (the floor was 12) and used 478 in the same run. This tree's k 7 there: not yet
+verified on hardware. Since `K_MIN` is 3 the large floor is the higher one; it stays 7 (the maintainer's decision of
+2026-12-09), so a large record of k 3 to 6 (4 ch 5 us/div at k 3, the 5 us step at 2.1 us/div) stays raw as before:
+k 3 on a large frame is not measured.
 
-Where k 7 to 11 now compresses (host plan, `settings`, every view `gains` admits): on the steps, 2 ch 5 us/div and
-3 or 4 ch 10 us/div (k 7), and CH2, CH3 or CH4 alone at 5 us/div (they play as a pair, 141 kB a frame); with a
-manual depth of 100 k or 1 M the same steps; with the fine time base every screen of k 7 to 11 on the 5 us to
+Where k 7 to 11 compresses on a large record (host plan, `settings`, every view `gains` admits): on the steps, 2 ch
+5 us/div and 3 or 4 ch 10 us/div (k 7), and CH2, CH3 or CH4 alone at 5 us/div (they play as a pair, 141 kB a frame);
+with a manual depth of 100 k or 1 M the same steps; with the fine time base every screen of k 7 to 11 on the 5 us to
 200 us steps (for instance 1 ch 2.25-3.8 us/div on the 5 us step, 45-76 us/div on the 100 us step with two played
-channels or more, 90-152 us/div on the 200 us step with three or four). No view of the runs that lost (1 ch 1 us/div,
-1 ch 100 and 200 us/div, 1 ms/div) changes.
+channels or more, 90-152 us/div on the 200 us step with three or four). With `K_MIN` = 3 a short record compresses
+from k 3: 1 ch 1 us/div (k 3) and 2 us/div (k 6), 2 ch 2 us/div (k 3). The slow views that lost (1 ch 100 and
+200 us/div, 1 ms/div at 100 k) stay raw by `gains`.
 
 ### Where it gains
 
@@ -183,26 +197,27 @@ and weights exactly. The separate deep-memory read still applies above 1 M point
 
 ## Setting the floor
 
-The floors `K_MIN` = 12 and `K_MIN_LARGE` = 7 are what this tree decided from the DHO924S runs above, not final
-numbers: the fork's release v0.2.2 compressed 1 ch at 1 us/div with k 3 (its floor was 2) where this tree reads that
-view raw, and the two units disagreed on k 3 (this tree measured -20 % on 2026-12-07, without a crop and free-running).
-The floor can be set to measure k 3 under the locked cadence and the played window, and the default chosen from that:
+The floors `K_MIN` = 3 and `K_MIN_LARGE` = 7 are what this tree decided from the DHO924S runs above, not final
+numbers: the fork's release v0.2.2 compressed from k 2, and the measurements of k 3 disagreed (-20 % on 2026-12-07,
+without a crop and free-running; +39 % against the floor of 12 on 2026-12-09, with the played window and #1022's
+cadence, at 1 ch 1 us/div only). The floors can be set, to measure other views and the second unit, or to go back:
 
 | key in /oos/system.conf | environment variable (oos-ui alone) | meaning |
 |---|---|---|
 | `acq.compress.k_min = N` | `OOS_COMPRESS_K_MIN` | N is the floor of both short and large raw frames |
 | `acq.compress.k_min_large = M` | `OOS_COMPRESS_K_MIN_LARGE` | M is the floor of large raw frames (`LARGE_FRAME_BYTES`), over `acq.compress.k_min` |
 
-- Without a line the floors are `K_MIN` and `K_MIN_LARGE`: nothing changes. The variable wins over the file, the
+- Without a line the floors are `K_MIN` and `K_MIN_LARGE` (3 and 7). The variable wins over the file, the
   settings file over the image defaults, the last line over earlier ones.
 - A whole number is held to 2 to 16383 (`K_SET_MIN`, `K_MAX`): a point stands for at least two samples, and the
-  register holds 14 bits of k. `acq.compress.k_min = 2` is the fork's v0.2.2 behaviour.
+  register holds 14 bits of k. `acq.compress.k_min = 2` is the fork's v0.2.2 behaviour; `acq.compress.k_min = 12`
+  with `acq.compress.k_min_large = 7` the floors of this tree before 2026-12-09.
 - Anything else (empty, a sign, a fraction, text) is left out with one line on stderr at the start
   (`oos-ui: acq.compress.k_min = "abc" ignored, not a whole number`); the default stays. It never stops the scope.
 - Read once at the start, like the other switches. `acq.compress = off` still switches the whole compression off, and a
   view still has to be eligible (`When it is on`: `allowed`, `gains`, `MAX_DEPTH`); the floor only moves the factor from
   which an eligible view compresses (`policy::compress::floors_from`, `k_min`, `k_for`). The reading of the key is
-  verified on the host; what a lower floor does on a unit is not yet measured.
+  verified on the host; on the unit `acq.compress.k_min = 3` gave k 3 at 1 ch 1 us/div (DHO924S, 2026-12-09).
 
 ## Played window (opt-in)
 
@@ -229,7 +244,7 @@ periodic raw read for the measurements (`seq::raw_settings`), Single, segments, 
 | `LAYOUT.shift` | `hal/src/dho/pairs.rs` | 0 | points aligned with the record |
 | `POINTS_PER_COLUMN` | `ui/src/compress.rs` | 4 | sets k = floor(samples per column / 4) |
 | `SCREEN_COLUMNS` | `ui/src/compress.rs` | 1000 | columns k is computed for |
-| `K_MIN`, `K_MAX` | `ui/src/compress.rs` | 12, 16383 | smallest k that gains (DHO924S: k 3 -20 %, k 15 +56 %); 0x1170 bits 13:0 (`seq::COMPRESS_K_MAX`) |
+| `K_MIN`, `K_MAX` | `ui/src/board/policy/compress.rs` | 3, 16383 | smallest k of a short record (DHO924S 1 ch 1 us/div, played window: k 3 7,957 records/s against 5,739 raw); 0x1170 bits 13:0 (`seq::COMPRESS_K_MAX`) |
 | `K_SET_MIN` | `ui/src/board/policy/compress.rs` | 2 | smallest floor `acq.compress.k_min` can set (the largest is `K_MAX`) |
 | `K_MIN_LARGE`, `LARGE_FRAME_BYTES` | `ui/src/board/policy/compress.rs` | 7, 125 kB | smallest k where a raw frame is that large (at most 32 a 4 MB batch read) |
 | `RAW_PERIOD` | `ui/src/compress.rs` | 200 ms | least time between two raw reads of a compressed batch's newest frame |
@@ -263,6 +278,7 @@ off.
 | procedure steps 2, 6, 7 | unit, a DHO804, 2026-11-13 (fork rounds 5 and 8, release v0.2.2): `compress-check` PASS at k 4, 16, 64, 256 and with 2 ch, k = 256 at 1 M without time-out; 1 ch 10 us/div 451 -> 502-510 frames/s, 2 ch 10 us/div 354 -> 436 (0 drops), 1 us/div level, A53 ~85 % -> ~16 % |
 | fall-backs (step 8) | unit, a DHO804, 2026-11-13 (fork round 8): `compress k 1` in Peak, Average, HiRes, AC, 20 MHz, trigger AC/LF reject, zoom, FFT, decoder, spectrum, mask, zone, segments, XY, Single |
 | default on with this tree's code (DHO924S) | unit 2026-12-08 at head 05b4662ca: gains from 5 to 50 us/div and at 1 ms/div 1 M, losses at 100 and 200 us/div ("Where it gains"); the `gains` rule that leaves those raw: not yet verified on hardware |
+| floor 3 for short records (`K_MIN`) | unit, DHO924S 2026-12-09, main 900ebbe48 with #1022 and this change's key, `acq.play_window = on`, Display Auto: 1 ch 1 us/div k 3 7,957 records/s, k 1 5,739 (main 5,923, the fork 8,503); 1 ch 100 us/div k 1, 322. Not measured: 2 and 4 ch, other time bases, the played window off, a second unit (DHO804) |
 
 ## Host tests
 
@@ -350,10 +366,11 @@ For the next combined run on the DHO924S, with no `acq.compress` line in /oos/sy
 on CH1 (and CH2), Normal edge trigger, Auto depth:
 
 1. Display Auto and Vectors, each at 2 ch 10 us/div, 1 us/div and 200 ns/div: `:SYSTem:STATe?` twice 10 s apart,
-   records acquired and used per second and the drop counters, and `compress k` (above 1 at 10 us/div; 1 wherever
-   k would be below `K_MIN`, as at 1 us/div and 200 ns/div). Ran 2026-12-07 with `K_MIN` = 2: 1 ch 1 us/div (k 3)
-   lost 20 %, hence `K_MIN` = 12; the rerun sweeps 1 ch at 200 ns, 500 ns, 1, 2, 5 and 10 us/div and 2 ch at 1 and
-   10 us/div. The same with `acq.compress = off` and a
+   records acquired and used per second and the drop counters, and `compress k` (above 1 at 10 us/div and, with
+   `K_MIN` = 3, at 1 ch 1 us/div; 1 wherever k would be below `K_MIN`, as at 200 ns/div). Ran 2026-12-07 with
+   `K_MIN` = 2: 1 ch 1 us/div (k 3) lost 20 %, hence `K_MIN` = 12; on 2026-12-09 k 3 gained there with the played
+   window (`K_MIN` = 3 since). The rerun sweeps 1 ch at 200 ns, 500 ns, 1, 2, 5 and 10 us/div and 2 ch at 1 and
+   10 us/div, with the played window on and off. The same with `acq.compress = off` and a
    restart, for the comparison with the DHO804 figures under Evidence.
 2. Dots On at the same settings: `compress k 1`, the same records/s as with `acq.compress = off` (nothing changes).
 3. The flicker meter (`flicker-meter.py`, pull request #938 until it is merged) in the gate view, compression on
