@@ -223,10 +223,14 @@ fn the_records_of_the_pictures_give_their_spread_and_their_recent_extremes() {
     p.records(110);
     let a = p.answer();
     assert_eq!(a.split(',').skip(8).collect::<Vec<_>>(), ["3", "260", "24600", "50", "100", "110", "0"], "{}", a);
+    // an even number: the median is the upper of the two middle ones
+    p.records(120);
+    let a = p.answer();
+    assert_eq!(a.split(',').skip(8).collect::<Vec<_>>(), ["4", "380", "39000", "50", "110", "120", "0"], "{}", a);
     // past the recent ones: the sums keep every picture, the extremes and the median the last 256
     for _ in 0..RECENT {
         p.records(90);
     }
     let a = p.answer();
-    assert_eq!(a.split(',').skip(8).collect::<Vec<_>>(), ["259", "23300", "2098200", "90", "90", "90", "0"], "{}", a);
+    assert_eq!(a.split(',').skip(8).collect::<Vec<_>>(), ["260", "23420", "2112600", "90", "90", "90", "0"], "{}", a);
 }

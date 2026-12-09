@@ -14,7 +14,8 @@ use crate::stages::Picture;
 // late step), or counted, or its trigger statistics counted besides the batch's; with two channels the copy drawn as
 // the stand-in (it costs records a second per channel, unit 2026-12-08); under a longer persistence the copy drawn
 // besides its batch (twice in the picture); the merge one step later not shown or not counted, and STOP's read again of
-// that record counted once more. One event order: the copy is taken one screen step before the batch is drawn and
+// that record counted once more; the records of a picture (`:SYSTem:PIPeline:PICTures?`) counted for a kept step, under
+// a longer persistence, twice for the stand-in and its batch, or for STOP's read again. One event order: the copy is taken one screen step before the batch is drawn and
 // handed on.
 #[test]
 fn a_batch_merged_a_step_after_its_newest_keeps_the_picture_until_it_shows() {
@@ -69,9 +70,11 @@ fn merged_a_step_after_its_newest(persist: usize, two: bool) {
         draw_frame(&mut alone, &ui.m, &frame(9, 11), None);
         assert!(ui.ph.map[0] == alone.map[0], "the copy stands in for its batch, on a picture replaced");
         assert_eq!((ui.counts.used, ui.counts.picture), (1, Some(Picture::New)));
+        assert_eq!(ui.counts.picture_records, Some(1), "the stand-in alone is the picture's record");
     } else {
         assert!(ui.ph.map[..chs] == held[..], "{:?}: the picture held stays until the merge", persist);
         assert_eq!((ui.counts.used, ui.counts.picture), (1, Some(Picture::Late)), "{:?}", persist);
+        assert_eq!(ui.counts.picture_records, None, "{:?}: a kept picture adds no records", persist);
     }
     // one screen step later: the batch drawn and handed on, the merge shows it, its newest included
     let mut hp = Helper::default();
@@ -90,6 +93,9 @@ fn merged_a_step_after_its_newest(persist: usize, two: bool) {
     }
     assert!(ui.ph.map[..chs] == want.map[..chs], "{:?}: the picture is the batch's", persist);
     assert_eq!((ui.counts.used, ui.counts.picture), (11, Some(Picture::New)));
+    // the records of the picture: the batch's ten, the stand-in replaced and not counted again; none under a longer
+    // persistence
+    assert_eq!(ui.counts.picture_records, minimum.then_some(10), "{:?}", persist);
     // STOP's read again of the newest (its own number 12, the batch's 11): no use, a picture kept
     ui.m.run = RunState::Stop;
     step(&mut ui);
@@ -101,7 +107,7 @@ fn merged_a_step_after_its_newest(persist: usize, two: bool) {
     let records = ui.counts.records;
     step(&mut ui);
     assert_eq!(ui.counts.records, records + 1, "the read again is the record");
-    assert_eq!((ui.counts.used, ui.counts.picture), (11, Some(Picture::NoBatch)));
+    assert_eq!((ui.counts.used, ui.counts.picture, ui.counts.picture_records), (11, Some(Picture::NoBatch), None));
     // eleven acquired: used, or left out or held by the queue or the workers
     let g = shared.lock().unwrap();
     let workers = c.by_cause().1
@@ -168,6 +174,6 @@ fn a_batch_whole_after_its_step_began_shows_in_that_step() {
     });
     let (want, ..) = reference(&bytes, fb, &s, &p, &ui.m, ui.ph.w, ui.ph.h);
     assert!(ui.ph.map[..2] == want.map[..2], "the picture is the batch's, in the step it became whole");
-    assert_eq!((ui.counts.used, ui.counts.picture), (11, Some(Picture::New)));
+    assert_eq!((ui.counts.used, ui.counts.picture, ui.counts.picture_records), (11, Some(Picture::New), Some(10)));
     assert_eq!(pipe.pool.ledger().merge_waits(), (1, 1));
 }

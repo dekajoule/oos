@@ -358,8 +358,9 @@ impl Pictures {
 
     /// `<new>,<late>,<no batch>,<blank>,<unknown>,<latency count>,<latency p50>,<latency p99>`, times in seconds, then
     /// `<pictures>,<records>,<records squared>,<min>,<median>,<max>,<held short>`: the new pictures under minimum
-    /// persistence, the sums of their records, the extremes and the median of the last `RECENT` (0 without one), and
-    /// the steps that held a set short of a floor of records, always 0: no step holds one.
+    /// persistence, the sums of their records, the extremes and the median of the last `RECENT` (0 without one; of an
+    /// even number the upper of the two middle ones), and the steps that held a set short of a floor of records,
+    /// always 0: no step holds one.
     pub fn answer(&self) -> String {
         let n: Vec<String> = self.n.iter().map(|c| c.load(Ordering::Relaxed).to_string()).collect();
         let l = &self.latency;
