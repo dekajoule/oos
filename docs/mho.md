@@ -211,7 +211,7 @@ the modulating shape need a recording of what the stock system sets over their r
 `mho-check.py` and `mho-modulation.py` in one folder, on the computer, under the **stock system** (not under OOS):
 
 ```sh
-python3 mho-modulation.py <scope-ip> [--gen 1|2|both] [--quick]
+python3 mho-modulation.py <scope-ip> [--gen 1|2|both] [--quick] [--extra]
 ```
 
 It needs network adb as root and SCPI on port 5555, as `mho-settings.py` does. It steps each generator through AM, FM and
@@ -220,7 +220,10 @@ largest; the modulating frequency from 2 mHz to 1 MHz; each modulating shape; fo
 AM on a square, a ramp, a pulse and noise as the carrier, at 0.5 and 2 Vpp and with an offset), reads the generator's
 block of FPGA words after each step (reading only) and sets the generator back; about four minutes for each generator
 (`--quick`: two). The output may stay unconnected. `--dry-run` prints the steps without touching the scope. A command
-the scope refuses is tried in its next spelling, and every refusal is in the file. Attach
+the scope refuses is tried in its next spelling, and every refusal is in the file. The modulation type is checked with
+the query after it is set, and tried with the modulation on if the plain command does not switch it (an MHO934 under
+its stock system took `:MOD:TYPe FM` and went on answering AM). `--extra` also steps the carrier's frequency up to
+100 MHz, the amplitude from 10 mVpp to 20 Vpp and the offset from -10 V to +10 V (nothing connected to the output). Attach
 `mho-modulation-<model>-<date>.txt` to issue #1019; the first part of it lists, for each step, the words that changed.
 
 ## Working on the MHO900

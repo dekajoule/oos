@@ -50,7 +50,7 @@ class Recording(unittest.TestCase):
         scope.known = None
         scope.write = lambda cmd: scope.sent.append(cmd)
         with mock.patch.object(mm.time, "sleep"):
-            self.assertTrue(mm.record_generator(adb, scope, 1, True, out, part))
+            self.assertTrue(mm.record_generator(adb, scope, 1, True, False, out, part))
         steps = mm.plan(1, quick=True)
         # the words of each step are read in chunks of one shell line each, in order
         self.assertEqual(sum(adb.reads, []), mm.block_regs(1) * len(steps))
@@ -58,7 +58,8 @@ class Recording(unittest.TestCase):
         self.assertEqual(part.count("endsetting"), len(steps))
         self.assertEqual(part[0], "gen 1")
         writes = [c for c in scope.sent if not c.endswith("?")]
-        self.assertEqual(writes[-3:], [":SOURce1:MOD:TYPe AM", ":SOURce1:MOD:STATe 1", ":SOURce1:OUTPut 1"])
+        self.assertEqual(writes[-2:], [":SOURce1:MOD:STATe 1", ":SOURce1:OUTPut 1"])
+        self.assertIn(":SOURce1:MOD:TYPe AM", writes[-6:])
         self.assertTrue(any("set back" in line for line in out))
 
     def test_a_scope_without_the_command_records_nothing(self):
@@ -67,9 +68,48 @@ class Recording(unittest.TestCase):
                 return ""
 
         adb, out, part = FakeAdb(), [], []
-        self.assertFalse(mm.record_generator(adb, Silent(set()), 2, True, out, part))
+        self.assertFalse(mm.record_generator(adb, Silent(set()), 2, True, False, out, part))
         self.assertEqual((adb.reads, part), ([], []))
         self.assertIn("nothing recorded", out[0])
+
+
+class TypeScope(FakeScpi):
+    """A scope that takes `:MOD:TYPe` only while the modulation is on, without an error, as the MHO934 did."""
+
+    def __init__(self, needs_on=True, never=False):
+        super().__init__(None)
+        self.on, self.type, self.needs_on, self.never = False, "AM", needs_on, never
+
+    def write(self, cmd):
+        self.sent.append(cmd)
+        if cmd.endswith("MOD:STATe ON"):
+            self.on = True
+        elif cmd.endswith("MOD:STATe OFF"):
+            self.on = False
+        elif ":MOD:TYPe " in cmd and (self.on or not self.needs_on) and not self.never:
+            self.type = cmd.split()[-1]
+
+    def query(self, cmd):
+        return self.type
+
+
+class TypeSelection(unittest.TestCase):
+    def test_the_type_is_tried_with_the_modulation_on_when_the_plain_command_does_not_switch(self):
+        scope = TypeScope()
+        sent, notes = mm.select_type(scope, 1, "FM")
+        self.assertEqual(scope.type, "FM")
+        self.assertEqual(sent, ":SOURce1:MOD:TYPe FM; :SOURce1:MOD:STATe ON; :SOURce1:MOD:TYPe FM")
+        self.assertEqual(len(notes), 1)
+        self.assertIn("still answered AM", notes[0])
+
+    def test_the_plain_command_is_enough_when_it_switches(self):
+        sent, notes = mm.select_type(TypeScope(needs_on=False), 2, "PM")
+        self.assertEqual((sent, notes), (":SOURce2:MOD:TYPe PM", []))
+
+    def test_a_type_that_never_switches_is_said_so(self):
+        sent, notes = mm.select_type(TypeScope(never=True), 1, "PM")
+        self.assertEqual(notes[-1], "type NOT SWITCHED")
+        self.assertEqual(mm.run_command(TypeScope(never=True), "@type 1 PM")[1][-1], "type NOT SWITCHED")
 
 
 class Reads(unittest.TestCase):
@@ -95,13 +135,18 @@ class Steps(unittest.TestCase):
         names = [n for n, _ in steps]
         self.assertEqual(len(names), len(set(names)))
         self.assertLess(len(mm.plan(1, quick=True)), len(steps))
+        extra = mm.plan(1, extra=True)
+        self.assertEqual(extra[:len(steps)], steps)
+        self.assertIn("level offset=-10", [n for n, _ in extra])
+        self.assertIn("flatness freq=100000000", [n for n, _ in extra])
+        self.assertEqual(len([n for n, _ in extra]), len({n for n, _ in extra}))
 
     def test_each_type_is_switched_on_before_its_own_settings_and_one_setting_changes_per_step(self):
         steps = mm.plan(2)
         for t, node in (("AM", "DEPTh"), ("FM", "DEViation"), ("PM", "DEViation")):
             names = [n for n, _ in steps]
             on = names.index(f"{t} on")
-            self.assertEqual(steps[on][1][0], f":SOURce2:MOD:TYPe {t}")
+            self.assertEqual(steps[on][1][0], f"@type 2 {t}")
             later = [c for n, cs in steps[on + 1:names.index(f"{t} off")] for c in cs]
             self.assertTrue(all(len(cs) == 1 for n, cs in steps[on + 1:names.index(f"{t} off")]))
             self.assertIn(f":SOURce2:MOD:{t}:{node} 0" if t != "FM" else ":SOURce2:MOD:FM:DEViation 1", later)
@@ -147,12 +192,16 @@ class Part(unittest.TestCase):
     def test_the_generator_is_set_back_type_by_type_and_the_output_last(self):
         keep = {"func": "SIN", "freq": "1.0E3", "volt": "2.0E0", "offs": "0", "mod": "0", "type": "FM", "out": "1",
                 "am_depth": "50", "fm_dev": "100"}
-        cmds = mm.restore_commands(1, keep)
+        nodes = {"func": "FUNCtion", "freq": "FREQuency", "volt": "VOLTage:AMPLitude", "offs": "VOLTage:OFFSet",
+                 "mod": "MOD:STATe", "type": "MOD:TYPe", "out": "OUTPut", "am_depth": "MOD:AM:DEPTh",
+                 "fm_dev": "MOD:FM:DEViation"}
+        cmds = mm.restore_commands(1, keep, nodes)
         self.assertEqual(cmds[0], ":SOURce1:MOD:STATe OFF")
-        self.assertLess(cmds.index(":SOURce1:MOD:TYPe AM"), cmds.index(":SOURce1:MOD:AM:DEPTh 50"))
-        self.assertLess(cmds.index(":SOURce1:MOD:AM:DEPTh 50"), cmds.index(":SOURce1:MOD:TYPe FM"))
-        self.assertNotIn(":SOURce1:MOD:TYPe PM", cmds)
-        self.assertEqual(cmds[-3:], [":SOURce1:MOD:TYPe FM", ":SOURce1:MOD:STATe 0", ":SOURce1:OUTPut 1"])
+        self.assertIn(":SOURce1:VOLTage:AMPLitude 2.0E0", cmds)
+        self.assertLess(cmds.index("@type 1 AM"), cmds.index(":SOURce1:MOD:AM:DEPTh 50"))
+        self.assertLess(cmds.index(":SOURce1:MOD:AM:DEPTh 50"), cmds.index("@type 1 FM"))
+        self.assertNotIn("@type 1 PM", cmds)
+        self.assertEqual(cmds[-3:], ["@type 1 FM", ":SOURce1:MOD:STATe 0", ":SOURce1:OUTPut 1"])
 
 
 if __name__ == "__main__":

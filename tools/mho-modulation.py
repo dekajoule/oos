@@ -4,7 +4,8 @@
 """Record what the stock MHO900 system sets in each generator's FPGA words for each modulation setting, for OOS to set
 the same (docs/protocols/mho-acquisition.md, section 12.5; issue #1019).
 
-  mho-modulation.py <scope-ip> [--adb-port 55555] [--scpi-port 5555] [--gen 1|2|both] [--yes] [--quick] [--dry-run]
+  mho-modulation.py <scope-ip> [--adb-port 55555] [--scpi-port 5555] [--gen 1|2|both] [--yes] [--quick] [--extra]
+                       [--dry-run]
 
 Needs tools/mho-check.py next to it (its adb and SCPI helpers) and the same set-up: network adb as root, SCPI on port
 5555, the stock system running. The generator's output may stay unconnected.
@@ -21,10 +22,15 @@ changes at a time, so that the words can be told apart:
   carrier at 100 kHz and 1 MHz;
 - AM at 50 % on a square, a ramp, a pulse and noise as the carrier, at 0.5 and 2 Vpp, and with an offset of 0.3 V.
 
-The names of the SCPI commands are the stock system's as far as they are known (the Rigol generator style, `:SOURce1:MOD:...`);
-where a spelling is refused the next one is tried, and every refusal is in the file. The generator is set back to what it
-was. Generator 2 only if the unit has one. About 4 minutes for each generator (--quick: about 2). It writes
-mho-modulation-<model>-<date>.txt; its last part, after `---- oos modulation ----`, is what OOS reads.
+The modulation type is switched with `:MOD:TYPe` and checked with the query: an MHO934 took the command without an
+error and went on answering AM (issue #1019), so the tool tries the type with the modulation on first, and says in the
+file when none of its ways switched it. The names of the other SCPI commands are the stock system's as far as they are
+known (the Rigol generator style, `:SOURce1:MOD:...`); where a spelling is refused the next one is tried, and every
+refusal is in the file. The generator is set back to what it was. Generator 2 only if the unit has one. About 4 minutes
+for each generator (--quick: about 2). --extra adds the carrier's frequency up to 100 MHz with the amplitude word read at
+each, and the amplitude from 10 mVpp to 20 Vpp and the offset from -10 V to +10 V (about 2 minutes more; nothing may be
+connected to the generator's output then). It writes mho-modulation-<model>-<date>.txt; its last part, after
+`---- oos modulation ----`, is what OOS reads.
 --dry-run only prints the steps.
 """
 import argparse
@@ -57,18 +63,24 @@ SHAPE_NAMES = {"SIN": ("SINusoid", "SIN", "SINE"), "SQU": ("SQUare", "SQU"), "TR
 CARRIER_NAMES = {"SIN": ("SINusoid", "SIN", "SINE"), "SQU": ("SQUare", "SQU"), "RAMP": ("RAMP",),
                  "PULS": ("PULSe", "PULS"), "NOIS": ("NOISe", "NOIS")}
 TYPES = ("AM", "FM", "PM")
-# what is read back after each step: (SCPI node, key); the type's own parameters are in the list for every type
-STATE_QUERIES = (("OUTPut", "out"), ("FUNCtion", "func"), ("FREQuency", "freq"), ("VOLTage", "volt"),
-                 ("VOLTage:OFFSet", "offs"), ("MOD:STATe", "mod"), ("MOD:TYPe", "type"),
-                 ("MOD:AM:DEPTh", "am_depth"), ("MOD:AM:INTernal:FREQuency", "am_rate"),
-                 ("MOD:AM:INTernal:FUNCtion", "am_func"), ("MOD:FM:DEViation", "fm_dev"),
-                 ("MOD:FM:INTernal:FREQuency", "fm_rate"), ("MOD:FM:INTernal:FUNCtion", "fm_func"),
-                 ("MOD:PM:DEViation", "pm_dev"), ("MOD:PM:INTernal:FREQuency", "pm_rate"),
-                 ("MOD:PM:INTernal:FUNCtion", "pm_func"))
-# the keys of each type's parameters, and the node a key's value is written to
+# what is read back after each step: (the SCPI nodes to try in order, key); the type's own parameters are in the list for
+# every type. The first node a unit answers stays (an MHO934 answered neither `OUTPut` nor `VOLTage`, issue #1019)
+STATE_QUERIES = ((("OUTPut", "OUTPut:STATe"), "out"), (("FUNCtion",), "func"), (("FREQuency",), "freq"),
+                 (("VOLTage:AMPLitude", "VOLTage", "VOLTage:LEVel:IMMediate:AMPLitude"), "volt"),
+                 (("VOLTage:OFFSet",), "offs"), (("MOD:STATe",), "mod"), (("MOD:TYPe",), "type"),
+                 (("MOD:AM:DEPTh",), "am_depth"), (("MOD:AM:INTernal:FREQuency",), "am_rate"),
+                 (("MOD:AM:INTernal:FUNCtion",), "am_func"), (("MOD:FM:DEViation",), "fm_dev"),
+                 (("MOD:FM:INTernal:FREQuency",), "fm_rate"), (("MOD:FM:INTernal:FUNCtion",), "fm_func"),
+                 (("MOD:PM:DEViation",), "pm_dev"), (("MOD:PM:INTernal:FREQuency",), "pm_rate"),
+                 (("MOD:PM:INTernal:FUNCtion",), "pm_func"))
+# the keys of each type's parameters
 TYPE_KEYS = {"AM": ("am_depth", "am_rate", "am_func"), "FM": ("fm_dev", "fm_rate", "fm_func"),
              "PM": ("pm_dev", "pm_rate", "pm_func")}
-NODE = dict((k, n) for n, k in STATE_QUERIES)
+# --extra: the carrier's frequency (Hz) with the amplitude word read at each, the amplitude (Vpp) and the offset (V)
+FLATNESS_HZ = ("1000", "10000", "100000", "1000000", "5000000", "10000000", "20000000", "30000000", "50000000",
+               "70000000", "100000000")
+LEVELS_VPP = ("0.01", "0.02", "0.05", "0.1", "0.2", "0.5", "1", "2", "5", "10", "20")
+LEVELS_OFFSET = ("-10", "-5", "-1", "1", "5", "10")
 
 
 def load_check():
@@ -93,15 +105,25 @@ def alternatives(p, node, values):
     return tuple(f"{p}:{node} {v}" for v in values)
 
 
-def plan(n, quick=False):
+def volt(p, node, v):
+    """The spellings of the amplitude (`node` VOLTage) or the offset command, tried in order."""
+    if node == "VOLTage:OFFSet":
+        return f"{p}:VOLTage:OFFSet {v}"
+    return tuple(f"{p}:{n} {v}" for n in STATE_QUERIES[3][0])
+
+
+def plan(n, quick=False, extra=False):
     """[(name, [command])] in order for generator `n`; a command is a string, or a tuple of spellings of it tried in
-    order (the first the scope takes stays). One setting changes at a time. Starts with the carrier (`base`, then
-    `base again`, which sets nothing: a word that differs between the two reads is a status word)."""
+    order (the first the scope takes stays), or `@type N TYPE` (the modulation type, switched and checked, see
+    `select_type`). One setting changes at a time. Starts with the carrier (`base`, then `base again`, which sets
+    nothing: a word that differs between the two reads is a status word). `extra` adds the carrier's frequency up to
+    100 MHz and the amplitude and the offset over their ranges."""
     p = f":SOURce{n}"
     rates = RATES_QUICK if quick else RATES
     mod = lambda on: (f"{p}:MOD:STATe {on}", f"{p}:MOD {on}")
-    steps = [("base", [f"{p}:OUTPut ON", alternatives(p, "FUNCtion", CARRIER_NAMES["SIN"]),
-                       f"{p}:FREQuency {CARRIER_HZ}", f"{p}:VOLTage {CARRIER_VPP}", f"{p}:VOLTage:OFFSet 0",
+    out = lambda on: (f"{p}:OUTPut {on}", f"{p}:OUTPut:STATe {on}")
+    steps = [("base", [out("ON"), alternatives(p, "FUNCtion", CARRIER_NAMES["SIN"]),
+                       f"{p}:FREQuency {CARRIER_HZ}", volt(p, "VOLTage", CARRIER_VPP), volt(p, "VOLTage:OFFSet", 0),
                        mod("OFF")]),
              ("base again", [])]
     for t in TYPES:
@@ -111,7 +133,7 @@ def plan(n, quick=False):
             values = tuple(v for v in values if v in {"AM": ("0", "50", "120", "100"), "FM": ("1", "1000", "10000"),
                                                       "PM": ("0", "45", "360", "90")}[t])
         start = {"AM": "100", "FM": "1000", "PM": "90"}[t]
-        steps.append((f"{t} on", [f"{p}:MOD:TYPe {t}", f"{param} {start}", f"{p}:MOD:{t}:INTernal:FREQuency 100",
+        steps.append((f"{t} on", [f"@type {n} {t}", f"{param} {start}", f"{p}:MOD:{t}:INTernal:FREQuency 100",
                                   alternatives(p, f"MOD:{t}:INTernal:FUNCtion", SHAPE_NAMES["SIN"]), mod("ON")]))
         steps += [(f"{t} {'depth' if t == 'AM' else 'dev'}={v}", [f"{param} {v}"]) for v in values]
         steps += [(f"{t} rate={r}", [f"{p}:MOD:{t}:INTernal:FREQuency {r}"]) for r in rates]
@@ -120,13 +142,22 @@ def plan(n, quick=False):
         if t == "FM":
             steps += [(f"FM carrier={c}", [f"{p}:FREQuency {c}"]) for c in FM_CARRIERS]
         steps.append((f"{t} off", [mod("OFF")]))
-    steps.append(("AM for the carriers", [f"{p}:MOD:TYPe AM", f"{p}:MOD:AM:DEPTh 50",
+    steps.append(("AM for the carriers", [f"@type {n} AM", f"{p}:MOD:AM:DEPTh 50",
                                            f"{p}:MOD:AM:INTernal:FREQuency 100", mod("ON")]))
     steps += [(f"AM carrier={s}", [alternatives(p, "FUNCtion", CARRIER_NAMES[s])])
               for s in (("SQU", "RAMP", "SIN") if quick else CARRIER_SHAPES)]
-    steps += [(f"AM vpp={v}", [f"{p}:VOLTage {v}"]) for v in CARRIER_VPPS]
-    steps += [("AM offset=0.3", [f"{p}:VOLTage:OFFSet 0.3"]), ("AM offset=0", [f"{p}:VOLTage:OFFSet 0"]),
+    steps += [(f"AM vpp={v}", [volt(p, "VOLTage", v)]) for v in CARRIER_VPPS]
+    steps += [("AM offset=0.3", [volt(p, "VOLTage:OFFSet", "0.3")]), ("AM offset=0", [volt(p, "VOLTage:OFFSet", "0")]),
               ("modulation off", [mod("OFF")])]
+    if extra:
+        steps.append(("levels", [alternatives(p, "FUNCtion", CARRIER_NAMES["SIN"]), f"{p}:FREQuency 1000",
+                                 volt(p, "VOLTage", "1"), volt(p, "VOLTage:OFFSet", "0")]))
+        steps += [(f"flatness freq={f}", [f"{p}:FREQuency {f}"]) for f in FLATNESS_HZ]
+        steps.append(("flatness back", [f"{p}:FREQuency 1000"]))
+        steps += [(f"level vpp={v}", [volt(p, "VOLTage", v)]) for v in LEVELS_VPP]
+        steps.append(("level vpp=1 again", [volt(p, "VOLTage", "1")]))
+        steps += [(f"level offset={o}", [volt(p, "VOLTage:OFFSet", o)]) for o in LEVELS_OFFSET]
+        steps.append(("level offset=0", [volt(p, "VOLTage:OFFSet", "0")]))
     seen, unique = set(), []
     for name, commands in steps:
         # a value the setting returns to (the last of each list) is a step of its own
@@ -139,7 +170,10 @@ def plan(n, quick=False):
 
 def run_command(scpi, cmd):
     """Send `cmd` (a string, or a tuple of spellings): the first the scope takes without an error stays. Returns
-    (the command sent last, [the refusals])."""
+    (the command sent last, [the refusals]). `@type N TYPE` is `select_type`."""
+    if isinstance(cmd, str) and cmd.startswith("@type "):
+        _, n, t = cmd.split()
+        return select_type(scpi, int(n), t)
     refused = []
     spellings = cmd if isinstance(cmd, tuple) else (cmd,)
     sent = spellings[0]
@@ -150,6 +184,28 @@ def run_command(scpi, cmd):
             return sent, refused
         refused.append(f"{sent}: {'; '.join(err)}")
     return sent, refused
+
+
+def select_type(scpi, n, t):
+    """Switch generator `n`'s modulation to `t` (AM, FM or PM) and check it with `:MOD:TYPe?`. An MHO934 under its
+    stock system took `:MOD:TYPe FM` without an error and went on answering AM (issue #1019), so the ways are tried in
+    turn until the answer is `t`: the type alone; with the modulation on first; with the modulation switched off and on
+    again after it. Returns (what was sent, in order, joined by `; `, [the refusals and the tries that did not
+    switch]); the last of them is `type NOT SWITCHED` when no way worked."""
+    p = f":SOURce{n}"
+    ways = ([f"{p}:MOD:TYPe {t}"], [f"{p}:MOD:STATe ON", f"{p}:MOD:TYPe {t}"],
+            [f"{p}:MOD:STATe ON", f"{p}:MOD:TYPe {t}", f"{p}:MOD:STATe OFF", f"{p}:MOD:STATe ON"])
+    sent, notes = [], []
+    for way in ways:
+        for c in way:
+            scpi.write(c)
+            sent.append(c)
+            notes += [f"{c}: {e}" for e in scpi.errors()]
+        answer = scpi.query(f"{p}:MOD:TYPe?")
+        if answer.upper().startswith(t):
+            return "; ".join(sent), notes
+        notes.append(f"{way[-1] if len(way) == 1 else '; '.join(way)}: still answered {answer or 'nothing'}")
+    return "; ".join(sent), notes + ["type NOT SWITCHED"]
 
 
 def state_line(values):
@@ -190,37 +246,43 @@ def read_regs(adb, addrs):
 
 
 def probe(scpi, n):
-    """{key: answer} of the queries the scope answers for generator `n`; the others are left out (and listed), so
-    that none costs a timeout at every step."""
-    got, missing = {}, []
+    """({key: answer}, {key: the node that answered}, [the nodes not answered]) for generator `n`: the first node of
+    each entry of STATE_QUERIES the scope answers; the others are left out (and listed), so that none costs a timeout
+    at every step."""
+    got, nodes, missing = {}, {}, []
     scpi.errors()
-    for node, key in STATE_QUERIES:
-        v = scpi.query(f":SOURce{n}:{node}?")
-        if v:
-            got[key] = v
+    for tries, key in STATE_QUERIES:
+        for node in tries:
+            v = scpi.query(f":SOURce{n}:{node}?")
+            scpi.errors()
+            if v:
+                got[key], nodes[key] = v, node
+                break
         else:
-            missing.append(node)
-        scpi.errors()
-    return got, missing
+            missing.append(tries[0])
+    return got, nodes, missing
 
 
-def restore_commands(n, keep):
-    """The commands that set generator `n` back to `keep` ({key: answer}): the modulation off, the carrier, each
-    type's parameters (the type switched to first), then the type, the modulation and the output as they were."""
+def restore_commands(n, keep, nodes):
+    """The commands that set generator `n` back to `keep` ({key: answer}, `nodes` {key: node} from `probe`): the
+    modulation off, the carrier, each type's parameters (the type switched to first), then the type, the modulation
+    and the output as they were."""
     p = f":SOURce{n}"
     cmds = [f"{p}:MOD:STATe OFF"]
-    cmds += [f"{p}:{NODE[k]} {keep[k]}" for k in ("func", "freq", "volt", "offs") if k in keep]
+    cmds += [f"{p}:{nodes[k]} {keep[k]}" for k in ("func", "freq", "volt", "offs") if k in keep]
     for t in TYPES:
         own = [k for k in TYPE_KEYS[t] if k in keep]
         if own:
-            cmds += [f"{p}:MOD:TYPe {t}"] + [f"{p}:{NODE[k]} {keep[k]}" for k in own]
-    cmds += [f"{p}:{NODE[k]} {keep[k]}" for k in ("type", "mod", "out") if k in keep]
+            cmds += [f"@type {n} {t}"] + [f"{p}:{nodes[k]} {keep[k]}" for k in own]
+    if "type" in keep:
+        cmds.append(f"@type {n} {keep['type'][:2].upper()}")
+    cmds += [f"{p}:{nodes[k]} {keep[k]}" for k in ("mod", "out") if k in keep]
     return cmds
 
 
-def record_generator(adb, scpi, n, quick, out, part):
+def record_generator(adb, scpi, n, quick, extra, out, part):
     """Step generator `n` through the plan, then set it back; appends to the human part `out` and the part for OOS."""
-    keep, missing = probe(scpi, n)
+    keep, nodes, missing = probe(scpi, n)
     if "type" not in keep:
         out.append(f"generator {n}: :SOURce{n}:MOD:TYPe? is not answered (no generator, or another command name); "
                    "nothing recorded")
@@ -230,7 +292,7 @@ def record_generator(adb, scpi, n, quick, out, part):
         out.append(f"generator {n}: not answered, left out: {', '.join(missing)}")
     addrs = block_regs(n)
     part += [f"gen {n}", f"keep {state_line(keep)[6:]}"]
-    steps = plan(n, quick)
+    steps = plan(n, quick, extra)
     prev, volatile = None, set()
     try:
         for i, (name, commands) in enumerate(steps):
@@ -241,7 +303,7 @@ def record_generator(adb, scpi, n, quick, out, part):
                 sent.append(s)
                 refused += r
             time.sleep(0.3)
-            state = {k: scpi.query(f":SOURce{n}:{node}?") for node, k in STATE_QUERIES if k in keep}
+            state = {k: scpi.query(f":SOURce{n}:{nodes[k]}?") for k in nodes}
             regs = read_regs(adb, addrs)
             if name == "base again" and prev is not None:
                 volatile = {a for a, _, _ in changed(prev, regs)}
@@ -250,17 +312,16 @@ def record_generator(adb, scpi, n, quick, out, part):
             part += setting_lines(name, sent, refused, state_line(state), regs)
             prev = regs
     finally:
-        back = restore_commands(n, keep)
+        back = restore_commands(n, keep, nodes)
         refused = []
         for c in back:
             refused += run_command(scpi, c)[1]
         time.sleep(0.5)
         differ = []
-        for _, k in STATE_QUERIES:
-            if k in keep:
-                now = scpi.query(f":SOURce{n}:{NODE[k]}?")
-                if not MC.same_setting(now, keep[k]):
-                    differ.append(f"{k} {now} (was {keep[k]})")
+        for k in nodes:
+            now = scpi.query(f":SOURce{n}:{nodes[k]}?")
+            if not MC.same_setting(now, keep[k]):
+                differ.append(f"{k} {now} (was {keep[k]})")
         ok = not refused and not differ
         out.append(f"generator {n} set back: " + ("all as before" if ok else "; ".join(refused + differ)
                                                    + " - please set these back by hand"))
@@ -279,12 +340,15 @@ def main():
     ap.add_argument("--gen", choices=("1", "2", "both"), default="both")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--quick", action="store_true", help="fewer values (about 2 minutes per generator)")
+    ap.add_argument("--extra", action="store_true",
+                    help="also the carrier's frequency up to 100 MHz and the amplitude and offset over their ranges "
+                    "(about 2 minutes more per generator)")
     ap.add_argument("--dry-run", action="store_true", help="only print the steps")
     a = ap.parse_args()
     gens = (1, 2) if a.gen == "both" else (int(a.gen),)
     if a.dry_run:
         for n in gens:
-            for name, commands in plan(n, a.quick):
+            for name, commands in plan(n, a.quick, a.extra):
                 print(f"G{n} {name}: " + "; ".join(c[0] + " ..." if isinstance(c, tuple) else c for c in commands))
         return
     adb = MC.Adb(f"{a.host}:{a.adb_port}")
@@ -299,7 +363,7 @@ def main():
     if not a.yes:
         ans = input("mho-modulation.py steps the stock system's generator through its modulation settings over SCPI "
                     "and reads the generator's FPGA words (reading only), then sets the generator back "
-                    f"(about {len(gens) * (2 if a.quick else 4)} minutes). Go on? [y/N] ")
+                    f"(about {len(gens) * ((2 if a.quick else 4) + (2 if a.extra else 0))} minutes). Go on? [y/N] ")
         if ans.strip().lower() not in ("y", "yes", "j", "ja"):
             sys.exit("declined; nothing done")
     scpi = MC.Scpi(a.host, a.scpi_port)
@@ -311,7 +375,7 @@ def main():
            f"hardware code: {code}"]
     part = [MODULATION_MARK, "format 1", f"model {model}", f"hwcode {code}"]
     t_start = time.time()
-    done = [record_generator(adb, scpi, n, a.quick, out, part) for n in gens]
+    done = [record_generator(adb, scpi, n, a.quick, a.extra, out, part) for n in gens]
     out.append(f"took {time.time() - t_start:.0f} s")
     if not any(done):
         sys.exit("\n".join(out))
