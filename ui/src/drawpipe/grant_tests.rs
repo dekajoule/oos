@@ -801,6 +801,114 @@ fn sets_held_ahead_are_bounded_and_a_stop_commits_them() {
     assert_eq!(Mail::lock(&pipe.mail).later.len(), 0, "none held after the STOP");
 }
 
+// Break it catches (ADR 0088 decision 7, RUN starts from new frames; review of #1022 at e90140c37): a batch aimed at a
+// step, in flight at the STOP and whole after it, held for its step by `later` and not left out by the stopped steps
+// (`discard`), so that RUN with the same view (the run state is not in its key) showed its pre-STOP records 29 steps
+// late in the first picture.
+#[test]
+fn a_batch_whole_after_the_stop_is_left_out_not_shown_after_run() {
+    let (pipe, c, steps) = timed_pipe();
+    let (rec, fed) = admit_and_feed(&pipe, c, 10);
+    assert_eq!((rec.target, rec.per_step), (Some(11), 1), "aimed at step 11");
+    // STOP while it is drawn: nothing whole to commit; the stopped step leaves out what is handed on
+    assert_eq!(pipe.commit_stopped(&mut [0; 4], &mut (0.0, 0.0)).frames, 0);
+    pipe.discard(true, true);
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    drop(fed);
+    let obsolete = || c.by_cause().0[Cause::ObsoleteView as usize];
+    let before = obsolete();
+    // a later stopped step: the batch whole meanwhile is left out, held for its step or not
+    pipe.discard(true, true);
+    assert_eq!((obsolete() - before, Mail::lock(&pipe.mail).later.len()), (10, 0), "left out, none held");
+    // RUN with the same view, many steps on: the first merge shows no record of before the STOP
+    steps.publish(Snapshot { step: 40, next_ns: 1_368 * MS, period_ns: 33_333_333 });
+    assert_eq!(merge_once(&pipe).frames, 0, "no pre-STOP record after RUN");
+}
+
+// Break it catches (review of #952, the completed-view contract across a publication; review of #1022 at e90140c37): a
+// batch aimed at a later step whose publication the STOP waits for, held for that step by `later` after the stopped
+// step had released what was held, so it was neither committed at the STOP nor left out.
+#[test]
+fn stop_commits_a_batch_held_for_its_step_by_the_publication_it_waits_for() {
+    const GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+    let (mut pipe, c, _) = timed_pipe();
+    pipe.publish_wait = 3 * GUARD;
+    let (rec, fed) = admit_and_feed(&pipe, c, 10);
+    assert_eq!(rec.target, Some(11), "meant for a step whose merge has not come");
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    // a publication in progress when the STOP comes; the batch is let go by its last holder once the STOP waits
+    Mail::lock(&pipe.mail).publishing += 1;
+    let (pipe, returned) = (Arc::new(pipe), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let drawer = {
+        let (pipe, returned) = (pipe.clone(), returned.clone());
+        std::thread::spawn(move || {
+            let end = Instant::now() + GUARD;
+            while pipe.stop_waits.load(Ordering::Relaxed) == 0 && !returned.load(Ordering::Relaxed) {
+                assert!(Instant::now() < end, "the stopped step never waited");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // whole: its sets held for step 11 (`later`), then the publication ends
+            drop(fed);
+            Mail::lock(&pipe.mail).published();
+        })
+    };
+    let got = pipe.commit_stopped(&mut [0; 4], &mut (0.0, 0.0));
+    returned.store(true, Ordering::Relaxed);
+    drawer.join().expect("the drawer");
+    assert!(pipe.stop_waits.load(Ordering::Relaxed) > 0, "it waited for the publication");
+    assert_eq!(got.frames, 10, "committed by the stopped step");
+    assert_eq!(Mail::lock(&pipe.mail).later.len(), 0, "none held after the STOP");
+}
+
+// Break it catches (#998, the locked cadence; review of #1022 at e90140c37, a mutant that survived): one batch a step
+// held only for a step after the one after the step released last (`later::publish` against `released + 1`), so a batch
+// meant for the next step, whole after the current step's merge, went to the screen at once and into a second merge of
+// the current step. The step released is past 0 here: the test merges first.
+#[test]
+fn a_batch_for_the_next_step_whole_after_this_step_s_merge_waits_for_its_own() {
+    let (pipe, c, steps) = timed_pipe();
+    steps.set_now(102 * MS);
+    steps.publish(Snapshot { step: 11, next_ns: 134 * MS, period_ns: 33_333_333 });
+    assert_eq!(merge_once(&pipe).frames, 0, "step 11 merged, nothing to show");
+    assert_eq!(Mail::lock(&pipe.mail).released, 11);
+    let one = crate::board::pipe::Ask { per_step: 1, ..ask(10, 3, false) };
+    let (rec, fed) = feed_admitted(&pipe, c, 10, Pipe::admit(&pipe, one));
+    assert_eq!(rec.target, Some(12), "meant for the next step");
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    drop(fed);
+    assert_eq!(merge_once(&pipe).frames, 0, "another merge of step 11: held for step 12");
+    steps.set_now(135 * MS);
+    steps.publish(Snapshot { step: 12, next_ns: 168 * MS, period_ns: 33_333_333 });
+    assert_eq!(merge_once(&pipe).frames, 10, "step 12 shows it");
+}
+
+// Break it catches (#998, option C; review of #1022 at e90140c37, a mutant that survived): a step of two batches, both
+// whole before the merge of the step before their own (the held step reads a batch a step ahead), sent to the screen at
+// once, so the current step's picture showed the next step's records.
+#[test]
+fn a_step_of_two_batches_whole_early_waits_for_its_step() {
+    let (pipe, c, steps) = timed_pipe();
+    let two = crate::board::pipe::Ask { per_step: 2, ..ask(10, 3, false) };
+    let (a_ask, b_ask) = (Pipe::admit(&pipe, two), Pipe::admit(&pipe, two));
+    let (a, fed_a) = feed_admitted(&pipe, c, 10, a_ask);
+    let (b, fed_b) = feed_admitted(&pipe, c, 10, b_ask);
+    assert_eq!((a.target, b.target, a.per_step), (Some(11), Some(11), 2), "both meant for step 11");
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    drop((fed_a, fed_b));
+    assert_eq!(merge_once(&pipe).frames, 0, "a merge of step 10: both whole, held for step 11");
+    steps.set_now(102 * MS);
+    steps.publish(Snapshot { step: 11, next_ns: 134 * MS, period_ns: 33_333_333 });
+    assert_eq!(merge_once(&pipe).frames, 20, "step 11 shows both");
+}
+
 // Break it catches (draw-pipeline plan, step 3c: commit each batch once against its own target): two batches published
 // by one merge accounted as one, against the earlier target only, or a batch admitted later not accounted at all.
 #[test]

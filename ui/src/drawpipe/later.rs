@@ -119,6 +119,11 @@ impl Mail {
     pub(super) fn held_sets(&self) -> usize {
         self.later.iter().map(|h| h.sets.len()).sum()
     }
+
+    /// The sets held for later steps taken out, whole steps or not (`Pipe::discard`).
+    pub(super) fn take_later(&mut self) -> Vec<Acc> {
+        std::mem::take(&mut self.later).into_iter().flat_map(|h| h.sets).collect()
+    }
 }
 
 impl Pipe {

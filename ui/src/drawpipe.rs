@@ -1314,8 +1314,8 @@ impl Pipe {
     }
 
     /// What the screen's mode does not take, left out as an obsolete view: the whole batches drawn (`sets`: a step
-    /// that does not merge, off the fast path or in the software Average) and the Average's runs (`runs`: a step that
-    /// is not the software Average). They stayed in flight until the mode came back, and were left out then. The maps of
+    /// that does not merge, off the fast path or in the software Average; with those held for a later step, `later`)
+    /// and the Average's runs (`runs`: a step that is not the software Average). They stayed in flight until the mode came back, and were left out then. The maps of
     /// a batch not whole yet stay staged: they reach the set for the screen with the batch, and a later step leaves
     /// them out.
     pub fn discard(&self, sets: bool, runs: bool) {
@@ -1323,6 +1323,7 @@ impl Pipe {
         let mut gone: Vec<Acc> = Vec::new();
         if sets {
             gone.extend(mb.full.take());
+            gone.extend(mb.take_later());
         }
         let folded: u64 = if runs { mb.take_runs().iter().map(|r| r.frames as u64).sum() } else { 0 };
         let n = folded + gone.iter().map(|a| a.frames).sum::<u64>();
@@ -1466,15 +1467,16 @@ impl Pipe {
     /// another mapping are left out as an obsolete view. A batch not whole yet is not: a later stopped step leaves it out
     /// (`discard`). A batch whole at the STOP whose publication is still in progress (a drawer folding it into the set
     /// for the screen, which it has taken out meanwhile) is waited for, `PUBLISH_WAIT` at most, so it is committed too
-    /// (the completed-view contract across a publication, review of #952).
+    /// (the completed-view contract across a publication, review of #952), and with it the sets held for a later step
+    /// (`later`), whose publication may be the one waited for. What is held after that is left out by the stopped
+    /// steps (`discard`): RUN starts from new frames (ADR 0088 decision 7).
     pub fn commit_stopped(&self, edges: &mut [u64; 4], off: &mut (f64, f64)) -> Merged {
         let (gen, epoch, stamp) = {
             let s = lock(&self.view);
             (s.view.as_ref().map(|v| v.gen), s.stats, s.stamp)
         };
-        self.release_later(None);
         let mut got = Merged::default();
-        let full = {
+        {
             let mut mb = Mail::lock(&self.mail);
             let end = Instant::now() + self.publish_wait;
             while mb.publishing > 0 {
@@ -1487,8 +1489,10 @@ impl Pipe {
                 let cv = mb.publication.clone();
                 mb = cv.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
             }
-            mb.full.take()
-        };
+        }
+        // what is held for a later step, a batch the publication waited for held too, goes with the rest (`later`)
+        self.release_later(None);
+        let full = Mail::lock(&self.mail).full.take();
         let Some(mut a) = full else { return got };
         if Some(a.gen) == gen {
             self.commit(&a, &mut got, edges, off);
