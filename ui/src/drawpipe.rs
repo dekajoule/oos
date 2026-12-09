@@ -75,13 +75,14 @@ pub struct Stats<'a> {
 }
 
 /// One frame of the fast path into `ph`; false if its trigger edge was not found near the hardware trigger point.
-/// Sparse frames (fewer than 2 samples per column) take the record path (`sparse::draw`, else `wave::to_record`).
+/// Sparse frames (fewer than 2 samples per column) take the record path (`sparse::draw_rows`, else `wave::to_record`).
 pub fn draw_frame(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>) -> bool {
     draw_rows(ph, m, f, stats, &mut Default::default())
 }
 
 /// `draw_frame`, widening `rows` by the rows of each channel's map it added to (the dirty fold, step 5): those the
-/// dense lines report, every row where the frame is drawn another way.
+/// dense lines, the sparse and the record path report (`wave::draw_trace`), every row where the frame is drawn another
+/// way.
 fn draw_rows(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>, rows: &mut [Rows; NCH]) -> bool {
     let (w, h) = (ph.w, ph.h);
     let tdiv = m.time_per_div() as f64;
@@ -89,20 +90,21 @@ fn draw_rows(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>, rows
     // min/max pairs of the live compression (compress.rs) take the dense path with a pair deposit
     let pairs = crate::compress::live(f) && x_per_sample <= 0.5;
     if !pairs && (x_per_sample > 0.5 || f.envelope || f.roll || f.scan || crate::wave::drawn_as_record(f, m)) {
-        // every row of the channels on: the record and sparse paths draw no other
-        rows.iter_mut().zip(&m.ch).filter(|(_, ch)| ch.on).for_each(|(r, _)| *r = Rows::all(h));
-        if let Some(t) = crate::sparse::draw(ph, m, f, 24) {
-            return t;
-        }
-        let fr = std::sync::Arc::new(f.clone());
-        let window = tdiv * HDIV as f64;
-        let rec = crate::wave::to_record(&fr, m, 3600, window, m.delay as f64 - window / 2.0);
-        for c in 0..NCH {
-            if m.ch[c].on && !rec.ch[c].is_empty() {
-                ph.draw_ex(c, m, (m.time_per_div(), m.delay), rec.t0, rec.dt, &rec.ch[c], 24, None, rec.pairs);
+        let mut drew: [Range<usize>; NCH] = Default::default();
+        let t = crate::sparse::draw_rows(ph, m, f, 24, &mut drew).unwrap_or_else(|| {
+            let fr = std::sync::Arc::new(f.clone());
+            let window = tdiv * HDIV as f64;
+            let rec = crate::wave::to_record(&fr, m, 3600, window, m.delay as f64 - window / 2.0);
+            for c in 0..NCH {
+                if m.ch[c].on && !rec.ch[c].is_empty() {
+                    let view = (m.time_per_div(), m.delay);
+                    drew[c] = ph.draw_ex(c, m, view, rec.t0, rec.dt, &rec.ch[c], 24, None, rec.pairs);
+                }
             }
-        }
-        return rec.triggered;
+            rec.triggered
+        });
+        rows.iter_mut().zip(drew).for_each(|(r, d)| r.add(d));
+        return t;
     }
     let src = &f.ch[m.trig_src];
     let present: [bool; NCH] = std::array::from_fn(|c| !f.ch[c].is_empty());

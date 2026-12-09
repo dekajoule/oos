@@ -25,9 +25,9 @@ fn around(off: f64, amp: f64, noisy: bool) -> impl Fn(usize, usize, usize) -> f6
 
 // Break it catches: a kernel that adds to a row it does not report (a set reused would carry its counts into the
 // next picture), or reports every row where it knows its own (the fold would cost what it did before): the lines from
-// the codes and decoded report exactly the rows they drew; the Dots from the codes the rows of their extremes, which
-// hold the rows drawn and are those of a trace inside the picture; the other ways (decoded Dots, sparse frames) every
-// row.
+// the codes and decoded report exactly the rows they drew, and so do sparse frames, lines and Dots (`draw_trace`); the
+// Dots from the codes the rows of their extremes, which hold the rows drawn and are those of a trace inside the
+// picture; the decoded Dots every row.
 #[test]
 fn the_drawing_reports_the_rows_it_adds_to() {
     for (w, h) in [(970, 448), (640, 200)] {
@@ -52,8 +52,8 @@ fn the_drawing_reports_the_rows_it_adds_to() {
                         let (cd, cc) = (held(&pd.map[c], w), held(&pc.map[c], w));
                         assert!(!cd.is_empty(), "{at}: CH{} drew nothing", c + 1);
                         if sparse {
-                            // the record path: every row
-                            assert_eq!((rd[c], rc[c]), (Rows::all(h), Rows::default()), "{at}: CH{}", c + 1);
+                            // the sparse path (not from the codes): the rows it drew
+                            assert_eq!((rd[c].range(), rc[c]), (cd, Rows::default()), "{at}: CH{}", c + 1);
                         } else {
                             let r = rc[c].range();
                             assert!(r.start <= cc.start && cc.end <= r.end, "{at}: CH{} {r:?} misses {cc:?}", c + 1);
@@ -141,6 +141,42 @@ fn a_reused_set_carries_no_counts_of_the_batches_before() {
                 }
             }
             assert_eq!(pipe.pool.ledger().charged(Owner::Contribution), 0, "{at}: every charge back");
+        }
+    }
+}
+
+// Break it catches: a sparse frame (the sparse path, lines and Dots) or one drawn as its record (High res, pairs) that
+// adds to rows it does not report, so a set reused carries its counts into the next picture: four channels at 5 ns/div
+// whose traces move between batches, the helper alone and 2 and 4 workers.
+#[test]
+fn sparse_and_record_frames_fold_only_the_rows_they_drew() {
+    let (w, h) = (970, 448);
+    let (mask, n, frames) = (15u32, 1_000u32, 6);
+    let offsets = [0.6, -0.5, 0.1, -0.9, 0.6];
+    let batches: Vec<_> = offsets.iter().map(|&o| frames_of(mask, n, frames, &around(o, 0.15, true))).collect();
+    for (workers, dots, hires) in [(0, false, false), (2, false, true), (4, false, false), (2, true, false)] {
+        let at = format!("workers {workers} dots {dots} hires {hires}");
+        let mut m = view(5e-9, mask, dots);
+        if hires {
+            m.acq = AcqMode::HiRes;
+        }
+        let pipe = Pipe::start(workers, false, fresh());
+        pipe.set_view(Some(&m), w, h);
+        let mut ph = Phosphor::new(w, h);
+        for (j, (bytes, fb, s, p)) in batches.iter().enumerate() {
+            // the rows reported are those drawn (the first frame on a picture of its own)
+            let (mut one, mut rows) = (Phosphor::new(w, h), [Rows::default(); NCH]);
+            draw_rows(&mut one, &m, &crate::board::dho::hw::decode(&bytes[..*fb], s, p, 0), None, &mut rows);
+            for c in 0..NCH {
+                assert_eq!(rows[c].range(), held(&one.map[c], w), "{at}: batch {j} CH{} rows", c + 1);
+            }
+            feed_whole(&pipe, (bytes, *fb, s, p), frames);
+            let got = pipe.merge(&mut ph, None, &mut Renew::Clear, &mut [0; 4], &mut (0.0, 0.0));
+            assert_eq!(got.frames, frames as u64, "{at}: batch {j}");
+            let want = reference(bytes, *fb, s, p, &m, w, h).0;
+            for c in 0..NCH {
+                assert!(ph.map[c] == want.map[c], "{at}: batch {j} CH{}", c + 1);
+            }
         }
     }
 }

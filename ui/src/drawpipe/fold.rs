@@ -3,13 +3,14 @@
 
 //! The dirty fold (draw-pipeline plan, step 5): each map of a drawers' set keeps the rows that may hold counts
 //! (`Rows`), widened by every drawing that adds to it (the line kernels return the rows they added to, the Dots take
-//! the rows of their extremes: `dots_rows`). The folds that move a set into another (`Acc::add`: a drawer's set into
+//! the rows of their extremes: `dots_rows`, the sparse and record paths the rows of their spans: `wave::draw_trace`).
+//! The folds that move a set into another (`Acc::add`: a drawer's set into
 //! its batch's, a whole batch into the set for the screen), the merge into the screen's picture, the bands put together
 //! at the barrier and the clear of a set for reuse (`Acc::reset`) go over those rows only, instead of every block of
 //! every map. A trace covers a few rows of a picture 448 high: the rows it leaves out are neither read nor written.
 //! Within the rows, the blocks without counts are only read, as before (`maps`). A map whose rows are not known (drawn
-//! by the record path, the sparse path, the decoded Dots or pairs, or the screen's picture given back by a merge)
-//! counts as dirty in every row.
+//! by the decoded Dots or the dense pairs, or the screen's picture given back by a merge) counts as dirty in every
+//! row.
 
 use super::maps::{add_map, clear_map, move_map, BLOCK};
 use super::{Acc, Mail, HELD_BATCHES};
