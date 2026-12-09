@@ -418,10 +418,11 @@ confirmed start the watcher sets `OOSK` again, checked and under the lock. An un
 next power-on boots stock: a boot counter with one try, without an own U-Boot.
 
 On an ordinary start, `oos-oneshot` selects stock first. If a kexec install wrote the complete recovery image and
-stopped before it selected OOS, the next power-on selects stock. Starting OOS by hand reconciles the complete image
-and counts its trial with stock still selected. A hang leaves stock selected, and the next unconfirmed OOS start
-rolls back. For the trial image itself, only a successful watcher verdict in persist mode selects OOS through
-`arm_checked`. One-shot mode leaves stock selected after confirmation. Host-tested only, not yet verified on hardware.
+stopped before it selected OOS, the next power-on starts stock. Starting OOS by hand reconciles the complete image
+and counts its trial with stock still selected. The next unconfirmed OOS start rolls back. On the automatic path, a
+hang leaves stock selected, one-shot mode leaves it selected after confirmation, and only a successful watcher verdict
+in persist mode selects OOS for the trial image, through `arm_checked`. `oos-update arm` (`oos-boot-oos-again`) still
+selects a trial image by hand. Host-tested only, not yet verified on hardware.
 
 ## Not covered
 
