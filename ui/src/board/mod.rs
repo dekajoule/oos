@@ -253,6 +253,11 @@ pub struct Frame {
     pub acq: (f64, usize),
     /// `Shared::stamp` in force when the generator and the settings behind this frame were applied
     pub stamp: u64,
+    /// a view read again in STOP (`fixed_ti`): the `stamp` of the batch whose record its samples are, where the thread
+    /// knows it. Its `stamp` is that of the view asked for (`Replay`), which a held settings change moves while the
+    /// samples stay those of the settings before. None on every other frame: its samples are of `stamp`
+    /// (`capture_stamp`)
+    pub captured: Option<u64>,
     /// Full-frame summaries computed before publication; callers must still
     /// apply the physical measurement gate before using them for a screen read.
     pub basic: [BasicStats; NCH],
@@ -295,6 +300,12 @@ impl Frame {
     /// read once more (`reread`), and not a record the deposit workers count with their batch (`drawn`).
     pub fn queue_counts(&self) -> bool {
         !self.reread && !self.drawn
+    }
+
+    /// The stamp of the settings this frame's samples were captured under: `captured` where a view read again in
+    /// STOP has it, else `stamp`.
+    pub fn capture_stamp(&self) -> u64 {
+        self.captured.unwrap_or(self.stamp)
     }
 }
 

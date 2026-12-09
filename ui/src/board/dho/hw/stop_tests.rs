@@ -313,6 +313,39 @@ fn stopped() -> Loop<FaultPort> {
     l
 }
 
+// Break it catches (#1038): a view read again in STOP after a held settings change carried only the stamp of the view
+// asked for (`Replay`), so the screen took its samples, of the settings before, for a capture of the new ones on RUN.
+// Read under the stamp of its batch it keeps that stamp alone.
+#[test]
+fn a_stop_view_keeps_the_stamp_of_the_batch_its_samples_are() {
+    let _out = crate::drawpipe::keep_out();
+    // nothing armed ahead over the record (as for a record read in part, `prearm_keeps_replay`): the STOP keeps it
+    super::plan::force_prearm(Some(false));
+    let mut l = fixture();
+    lock(&l.out).stamp = 7;
+    l.pass();
+    lock(&l.out).hold = true;
+    l.pass();
+    assert!(l.armed.retained.is_some(), "the record of the batch read under stamp 7 kept for the views");
+    let read = |l: &mut Loop<FaultPort>, stamp: u64, view: (f64, f64)| {
+        {
+            let mut g = lock(&l.out);
+            (g.stamp, g.stop_view) = (stamp, Some(view));
+        }
+        l.pass();
+        let g = lock(&l.out);
+        let r = g.replay.as_ref().expect("the view read again");
+        (r.stamp, r.frame().stamp, r.frame().captured, r.frame().capture_stamp())
+    };
+    assert_eq!(read(&mut l, 7, (1e-6, 0.0)), (7, 7, Some(7), 7), "under the stamp of its batch");
+    assert_eq!(
+        read(&mut l, 8, (2e-6, 0.0)),
+        (8, 8, Some(7), 7),
+        "a held change: the view's stamp, the samples' before"
+    );
+    super::plan::force_prearm(None);
+}
+
 // Break it catches (#812, "Not in this PR"): the view was read over C2H and decoded before its charge was asked for,
 // so every retry at a full bound repeated the transfer and the decode.
 #[test]

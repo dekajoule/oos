@@ -679,7 +679,8 @@ impl Ui {
     }
 
     /// The record the channels are measured on is a capture of the settings asked of the hardware now (ADR 0109): not
-    /// while the hardware runs and that record is of settings left since (its frame's stamp is not `hw_stamp`), or of
+    /// while the hardware runs and that record is of settings left since (the stamp of its frame's samples is not
+    /// `hw_stamp`, `Frame::capture_stamp`: a view read again in STOP has the stamp of the view, #1038), or of
     /// settings the next step only publishes (`Source::hw_request_moved`, a SINGLE not yet armed). A pair record held
     /// between raw ones (live compression, deep memory) shows the value of the last raw record: that record's stamp
     /// (`MeasBackground::stamp`) must be `hw_stamp`. Off the hardware, in STOP (the record shown is the one measured),
@@ -690,7 +691,8 @@ impl Ui {
         }
         let Some(record) = self.last[0].as_ref() else { return true };
         let Some(raw) = self.measurement_record(record).raw.as_ref() else { return true };
-        if raw.frame.stamp != self.m.hw_stamp || (self.m.trig_mode == TrigMode::Single && !self.single_armed) {
+        if raw.frame.capture_stamp() != self.m.hw_stamp || (self.m.trig_mode == TrigMode::Single && !self.single_armed)
+        {
             return false;
         }
         // a pair record between raw ones keeps the value of the last raw record (`meas_unclipped`, `step_measure`):

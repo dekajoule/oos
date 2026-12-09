@@ -1074,6 +1074,7 @@ fn acquire_replay(
         partial: false,
         acq: (1.0 / xinc, native_len),
         stamp: 0,
+        captured: None,
         basic,
         la: None,
         fixed_ti: None,
