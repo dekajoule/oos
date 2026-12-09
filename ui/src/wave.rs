@@ -1209,7 +1209,8 @@ impl Phosphor {
     /// how often the trace passes like on an analog/digital-phosphor screen. Display
     /// options: dots (`Model::dots`, one pixel per sample) and per-sample brightness weights 0..1 (Z input).
     /// `pairs` (`Record::pairs`): with dots, each min/max pair is one vertical span, since it stands for every sample
-    /// between its extremes; two dots would drop the edges of a slow time base.
+    /// between its extremes; two dots would drop the edges of a slow time base. Returns the rows it added to
+    /// (`draw_trace`).
     #[allow(clippy::too_many_arguments)] // a record's parts as each caller holds them, not always a `Record`
     pub fn draw_ex(
         &mut self,
@@ -1222,9 +1223,9 @@ impl Phosphor {
         w: u16,
         z: Option<&[f32]>,
         pairs: bool,
-    ) {
+    ) -> std::ops::Range<usize> {
         let (pw, ph) = (self.w, self.h);
-        draw_trace(&mut self.map[c], pw, ph, 0, &Trace { c, m, view, rec_t0, dt, v, w, z, pairs });
+        draw_trace(&mut self.map[c], pw, ph, 0, &Trace { c, m, view, rec_t0, dt, v, w, z, pairs })
     }
 }
 
@@ -1251,24 +1252,34 @@ impl<'a> Trace<'a> {
 }
 
 /// `Phosphor::draw_ex` on one band of one channel's map (`pw` x `ph`, row-major): `band` holds the rows `r_lo` ..
-/// `r_lo + band.len() / pw` (the whole map: `r_lo` 0).
-pub fn draw_trace(band: &mut [u16], pw: usize, ph: usize, r_lo: usize, t: &Trace) {
+/// `r_lo + band.len() / pw` (the whole map: `r_lo` 0). Returns the rows of the map it added to, from the first to the
+/// last (empty when none): the map is unchanged outside them (the drawers' dirty fold, `drawpipe::fold`).
+pub fn draw_trace(band: &mut [u16], pw: usize, ph: usize, r_lo: usize, t: &Trace) -> std::ops::Range<usize> {
     let (b0, b1) = (r_lo as i32, (r_lo + band.len() / pw.max(1)).min(ph) as i32);
     let wi = pw as i32;
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
     trace_columns(pw, ph, t, (0, wi), |cx, r0, r1, w| {
-        if r0 == r1 {
-            // a dot, or a flat piece of a line: one pixel
-            if (b0..b1).contains(&r0) {
-                let idx = ((r0 - b0) * wi + cx) as usize;
-                band[idx] = band[idx].saturating_add(w);
-            }
+        let (a, b) = (r0.max(b0), r1.min(b1 - 1));
+        if a > b {
             return;
         }
-        for r in r0.max(b0)..=r1.min(b1 - 1) {
+        (lo, hi) = (lo.min(a), hi.max(b));
+        if a == b {
+            // a dot, or a flat piece of a line: one pixel
+            let idx = ((a - b0) * wi + cx) as usize;
+            band[idx] = band[idx].saturating_add(w);
+            return;
+        }
+        for r in a..=b {
             let idx = ((r - b0) * wi + cx) as usize;
             band[idx] = band[idx].saturating_add(w);
         }
     });
+    if lo > hi {
+        0..0
+    } else {
+        lo as usize..hi as usize + 1
+    }
 }
 
 /// What the point columns of `trace_columns` depend on: the record's time grid, the view and the width.
