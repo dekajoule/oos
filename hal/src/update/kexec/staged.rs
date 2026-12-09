@@ -3,7 +3,7 @@
 
 //! A signed candidate in the existing rollback region. The ordinary install remains the only recovery writer.
 
-use crate::update::{card::Region, check_image, hash, install_locked, io, lock, pkg, rollback_locked};
+use crate::update::{card::Region, check_image, hash, install_locked, io, lock, pkg, rollback_locked, InstallError};
 use crate::update::{Card, Entry, InstallOpt, Report, State};
 use std::path::Path;
 
@@ -129,7 +129,7 @@ pub fn install(
     running: &str,
     keys: &[[u8; 32]],
     opt: &InstallOpt,
-) -> Result<Report, String> {
+) -> Result<Report, InstallError> {
     let _lock = if opt.execute { Some(lock(path)?) } else { None };
     let package = package(card, header, running, keys)?;
     let (h, _) = pkg::verify(&package, keys)?;
