@@ -39,7 +39,8 @@ pub enum Cause {
     /// the deposit workers still held every read-out buffer: the batch's frames before the newest were not drawn; or
     /// the drawers' sets of maps (or the Average's runs) were at their bound in the ledger (drawpipe.rs: `Mail`)
     NoBuffer,
-    /// the screen takes fewer of a batch's frames (`Shared::take`): the older ones are left out unseen
+    /// the screen takes fewer of a batch's frames (`Shared::take`): the older ones are left out unseen; or a step meant
+    /// for K batches whose others never came, left out whole (`drawpipe/later.rs`), its trigger statistics with it
     NotTaken,
     /// left out by the acquisition's own checks: frame 0 held across the arm, a frame whose edge is not at the trigger
     /// point, the first frame after a change of settings

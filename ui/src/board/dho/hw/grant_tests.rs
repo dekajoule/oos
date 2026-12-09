@@ -929,6 +929,7 @@ fn a_gap_between_two_reads_is_no_sample_of_the_way() {
     let t = steady(&mut c, 1, t + 10_000_000, 1);
     assert_eq!(c.frames(1, 30_800), settled, "after the STOP");
     assert_eq!(c.since_read(1, t + 10_000_000, 30_800), None, "a gap is no sample");
+    assert_eq!(c.since_read(2, t + 5_000, 30_800), None, "new settings within a step: no sample either");
     // new settings after a 300 ms reconfiguration: cold for their first read, then as measured, never 1
     c.took(2, 22_000, 26, 5_000);
     c.prep(c.since_read(2, t + 300_000, 30_800), 0);
@@ -968,4 +969,14 @@ fn the_lock_s_choice_counts_only_clean_reads() {
 #[test]
 fn the_board_and_the_workers_bound_k_alike() {
     assert_eq!(plan::PER_STEP_MAX as u64, crate::drawpipe::ledger::PER_STEP_MAX);
+}
+
+// Break it catches (#998, review of #1022): records of 25 ms or more aimed at a step, whose fill is never held and whose
+// read is never measured for a slot (the cold 2 ms read for good), or a view aimed with the lock off (K 0).
+#[test]
+fn records_of_the_rule_s_wait_or_more_are_not_aimed() {
+    let p = |tdiv: f64| oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(tdiv), 100_000, 0);
+    assert!(plan::aims(1, &p(5e-6)) && plan::aims(2, &p(1e-3)), "short records: aimed");
+    assert!(!plan::aims(0, &p(5e-6)), "the lock off: not aimed");
+    assert!(!plan::aims(1, &p(5e-3)), "records of 50 ms: not aimed");
 }

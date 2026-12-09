@@ -658,9 +658,7 @@ pub(super) fn admit(
     (ahead, (read_us, help_us, most, per_step)): (bool, (u64, u64, u32, u32)),
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
     let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
-    // K 0: the lock off for these settings (`ReadCost::split`): no source, so no step aimed at. Nor for records of
-    // `FILL_MS` or more: their fill is the rule's, never held, so their read is never measured for a slot
-    let aimed = per_step > 0 && fill_wait_ms(p) > 0;
+    let aimed = aims(per_step, p);
     let (source, bytes) = (aimed.then(|| source(p, read_us)), seq::frame_bytes(b, p) as u64);
     let in_place = !ahead && in_place(b, p);
     let (pool, help_ns, cap) = (super::decode::POOL, help_us * 1000, asked(b, most));
@@ -668,6 +666,14 @@ pub(super) fn admit(
     let ask = crate::board::pipe::Ask { cap, floor, pool, ahead, in_place, source, bytes, help_ns, per_step };
     let (granted, r) = x.admit(ask)?;
     Some((admitted(cap, granted), r))
+}
+
+/// Whether a batch of the record `p` is aimed at a step (its admission given a source, `admit`): not with K 0, the lock
+/// off for these settings (`ReadCost::split`), nor for records of `FILL_MS` or more, whose fill is the rule's, never
+/// held, so their read is never measured for a slot.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn aims(per_step: u32, p: &hz::Params) -> bool {
+    per_step > 0 && fill_wait_ms(p) > 0
 }
 
 /// The records an admission of batch `b` asks for (`admit`), at most `most` (`ReadCost::ask`) but not below the legal

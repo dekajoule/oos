@@ -698,6 +698,31 @@ fn a_step_short_of_its_batches_is_left_out_never_mixed_into_a_newer_picture() {
     assert_eq!((not_taken() - before, Mail::lock(&pipe.mail).later.len()), (10, 0), "left out, counted, none held");
 }
 
+// Break it catches (#998, option C, review of #1022): a step short of its batches sent to the screen when the sets held
+// pass their bound (one batch of a step shown alone, before its step); its records not counted as left out.
+#[test]
+fn a_step_short_of_its_batches_past_the_bound_is_left_out() {
+    let (pipe, c, _) = timed_pipe();
+    let mut helper = Helper::default();
+    let not_taken = || c.by_cause().0[Cause::NotTaken as usize];
+    let before = not_taken();
+    // ten steps far ahead, two batches aimed at each, the second of each cancelled before its read
+    for _ in 0..10 {
+        let far = Some(crate::board::pipe::Source { record_ns: 1_000 * MS, read_ns: 0 });
+        let ask = crate::board::pipe::Ask { source: far, per_step: 2, pool: 100, ..ask(5, 3, false) };
+        let first = Pipe::admit(&pipe, ask);
+        drop(Pipe::admit(&pipe, ask));
+        let (_, fed) = feed_admitted(&pipe, c, 5, first);
+        while pipe.help(&mut helper) {}
+        pipe.help_done(&mut helper);
+        drop(fed);
+    }
+    assert_eq!(merge_once(&pipe).frames, 0, "no step's lone batch on the screen");
+    let held = Mail::lock(&pipe.mail).held_sets();
+    assert!(held <= 4 * 2, "bounded: {}", held);
+    assert_eq!(not_taken() - before, (10 - held as u64) * 5, "the steps past the bound left out, counted");
+}
+
 // Break it catches (#998, option C, review of #1022): sets held for steps far ahead without a bound (the oldest step
 // held not let go past `HELD` sets a batch a step), or a STOP that leaves sets held for a later step uncommitted.
 #[test]
