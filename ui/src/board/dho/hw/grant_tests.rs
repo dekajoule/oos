@@ -544,6 +544,10 @@ fn the_source_plan_follows_the_record_and_the_read() {
     assert_eq!(plan::source(&deep, 3_000), pipe::Source { record_ns: ns, read_ns: 3_000_000 });
     let short = plan::source(&auto, 2_000);
     assert_eq!(short.ns(), short.record_ns + 2_000_000, "{:?}", short);
+    // an aimed batch's admission is told the step held for its picture as well
+    let held = plan::held_source(&auto, 2_000);
+    assert_eq!(held, pipe::Source { read_ns: 2_000_000 + plan::held_ns(), ..short });
+    assert!(plan::held_ns() >= crate::pacing::period_ns(), "a whole step");
 }
 
 // Break it catches: an admission without the board's source plan or the bytes of its records (armed ahead or fresh,
@@ -559,7 +563,7 @@ fn every_admission_brings_the_plan_of_its_record() {
     let p = r.l.config.current.as_ref().map(|(_, p)| *p).expect("configured");
     let sources = r.workers.sources.lock().unwrap().clone();
     let (b, ..) = r.l.batch.fresh.clone().expect("read");
-    let known = (Some(plan::source(&p, plan::ReadCost::COLD_US)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
+    let known = (Some(plan::held_source(&p, plan::ReadCost::COLD_US)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
     assert!(known.1 > 0);
     let ahead: Vec<_> = sources.iter().map(|&(ahead, s, bytes)| (ahead, (s, bytes))).collect();
     assert_eq!(ahead, [(false, known), (true, known), (false, known), (true, known)], "first, prearm, RUN, prearm");
@@ -604,7 +608,7 @@ fn a_fresh_admission_with_the_la_plans_the_configured_record() {
     let cold = plan::ReadCost::COLD_US;
     assert_eq!(plan::source(&p, cold).record_ns, 2 * plan::source(&nominal, cold).record_ns);
     let (b, ..) = r.l.batch.fresh.clone().expect("read");
-    let known = (false, Some(plan::source(&p, cold)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
+    let known = (false, Some(plan::held_source(&p, cold)), oos_hal::dho::seq::frame_bytes(&b, &p) as u64);
     assert_eq!(*r.workers.sources.lock().unwrap(), [known, known], "two fresh admissions of the configured record");
 }
 
@@ -727,8 +731,9 @@ fn the_fill_ends_at_the_batch_s_slot_on_the_unit_s_clock() {
         r.workers.fund.store(true, Relaxed);
         r.workers.ledger.declare(Owner::Samples, 2);
         r.l.pass();
-        // (the stub's 0 is no target: already due is 1 ns)
-        r.workers.source_left.store(due_ms.map_or(0, |d| (d * 1_000_000).max(1)), Relaxed);
+        // (the stub's 0 is no target.) The workers' deadline is that of a source planned the held step longer
+        // (`plan::held_source`): the batch's slot is `due_ms` after the call, a held step before the deadline
+        r.workers.source_left.store(due_ms.map_or(0, |d| d * 1_000_000 + plan::held_ns()), Relaxed);
         let stamp = r.l.armed.as_ref().map_or(0, |a| a.1);
         let way = crate::drawpipe::ledger::way_ns(crate::pacing::period_ns()) / 1000;
         let planned = r.l.armed.read.planned_us(stamp, 1) + way;
@@ -763,6 +768,41 @@ fn the_fill_ends_at_the_batch_s_slot_on_the_unit_s_clock() {
     assert!((4..=6).contains(&n), "four milliseconds of records: {}", n);
 }
 
+// Break it catches (#998, the locked cadence's cut; a model of the unit, 2026-12-09: the measures of a view whose
+// batches mostly wait never settled without them): a batch of the cut whose fill waits past its slot for its count
+// read short of it, left out of the read's measure, or measured with its wait past the slot as part of its read. Ten
+// granted, a trigger every 5 ms, the slot 40 ms after the call: the ring holds some seven at the slot, the fill waits
+// for the ten, and the read measured is that of a batch of the same settings that kept its slot.
+#[test]
+fn a_cut_batch_waits_past_its_slot_for_its_count_and_its_read_is_measured() {
+    let read = |cut: bool| {
+        let mut r = Run::with_period(10, 5_000_000_000_000);
+        plan::force_prearm(Some(false));
+        r.workers.fund.store(true, Relaxed);
+        r.workers.ledger.declare(Owner::Samples, 2);
+        r.l.pass();
+        r.workers.source_left.store(40_000_000 + plan::held_ns(), Relaxed);
+        let stamp = r.l.armed.read.last_stamp();
+        if cut {
+            measured(&mut r.l.armed.read, stamp, 8);
+            let k = r.l.armed.read.split(stamp, crate::pacing::period_ns() / 1000, 55).0;
+            assert_eq!((k, r.l.armed.read.cut_of(stamp).map(|c| c.0)), (1, Some(1)), "cut, one batch a step");
+        }
+        let planned = r.l.armed.read.plan(stamp).1;
+        r.l.pass();
+        let count = r.l.batch.fresh.as_ref().map(|f| f.2).expect("read");
+        (count, planned, r.l.armed.read.plan(stamp).1)
+    };
+    // not cut: read at the slot with what the ring holds; its read a record, the first measure of these settings
+    let (n, _, alone) = read(false);
+    assert!((6..=8).contains(&n), "the records at the slot: {}", n);
+    let (n, before, after) = read(true);
+    assert_eq!(n, 10, "the cut's count, past the slot");
+    // the measure moves a quarter of the way to the read, its deviation with it: twice a quarter of the difference
+    let want = (3 * before + alone) / 4 + 2 * before.abs_diff(alone) / 4;
+    assert!(after.abs_diff(want) < 60_000, "measured {} ns a record, a read of {} ns: {}", after, alone, want);
+}
+
 // Break it catches (#998): the first record's wait taken out of the fill twice or not at all, a fill below the least
 // or above the most, a slot planned for a record as long as the rule's wait, a held fill without a target, or a read
 // a record not handed to the fill (a ring that holds more would read past the slot).
@@ -773,9 +813,9 @@ fn the_planned_fill_is_what_is_left_to_the_slot() {
     let fast = p(1e-6);
     const STEP_US: u64 = 31_000;
     let rule = plan::FILL_MS * 1000;
-    let held = |wait_us, frame_ns| Fill { wait_us, hold: true, frame_ns, least_us: plan::FILL_MIN_US };
+    let held = |wait_us, frame_ns| Fill { wait_us, hold: true, frame_ns, least_us: plan::FILL_MIN_US, full_us: 0 };
     let cold = (2_000, 0);
-    let no_target = Fill { wait_us: rule, hold: false, frame_ns: 0, least_us: 0 };
+    let no_target = Fill { wait_us: rule, hold: false, frame_ns: 0, least_us: 0, full_us: 0 };
     assert_eq!(plan::planned_fill(&fast, None, 7, cold, (STEP_US, 1)), no_target, "no target: the rule");
     // due at 31 ms, the first record at 3 ms, a read of 2 ms: 26 ms, held
     assert_eq!(plan::planned_fill(&fast, Some(31_000), 3_000, cold, (STEP_US, 1)), held(26_000, 0));
@@ -794,7 +834,7 @@ fn the_planned_fill_is_what_is_left_to_the_slot() {
     assert_eq!(f, held(28_000, 300_000));
     assert_eq!((f.end_us(1), f.end_us(40), f.end_us(100)), (27_700, 16_000, plan::FILL_MIN_US));
     // a record as long as the rule's wait has no slot and no fill
-    let none = Fill { wait_us: 0, hold: false, frame_ns: 0, least_us: 0 };
+    let none = Fill { wait_us: 0, hold: false, frame_ns: 0, least_us: 0, full_us: 0 };
     assert_eq!(plan::planned_fill(&p(5e-3), Some(31_000), 0, (0, 0), (STEP_US, 1)), none);
 }
 
@@ -859,45 +899,113 @@ fn a_batch_arms_no_more_records_than_its_read_fits_in_the_step() {
     assert_eq!(c.frames(2, 30_800), u32::MAX, "other settings");
 }
 
-// Break it catches (#998, the owner's choice of 2026-12-09: K equal batches a step): one batch a step where its records
-// are bound by the plan (the 4 MB read) and two a step apart carry more (Dots On at the reference view: 26 a batch, 845
-// a second against some 1,200 unlocked); K where one carries as many; records beyond what the read, the ring's way or
-// the workers' grant fit in a K-th of the step; a flip back and forth on a near tie; or K guessed before the read, the
-// way and a grant are measured.
+/// `ReadCost` after `n` clean held reads of a view like Dots On at the reference view as the cadence model has it
+/// (stamp `stamp`): 26 records read in 15.6 ms (0.6 ms each), 1 ms from the read before to the fill, the ring from 0.6
+/// ms after it at 0.2 ms a record, every record asked granted.
+fn measured(c: &mut plan::ReadCost, stamp: u64, n: u32) {
+    for _ in 0..n {
+        c.took(stamp, 15_600, 26, 5_000);
+        c.prep(Some(1_000), 0);
+        c.ring(Some(600), 200_000);
+        c.granted(26, (26, 1));
+    }
+}
+
+// Break it catches (#998, the DHO924S on `f6d54bbd3`: pictures of 17 to 53 records at the reference view, SD 8.2 % on
+// time, 64 and more steps short of their second batch): K and R chosen anew for every batch, from the last read's
+// lateness, so that K flips on a near tie and R follows each read; a cut taken before `SETTLE` clean reads; K batches
+// for a gain of a sixteenth; a cut bounded by the 4 MB plan where the step fits more; a cut that moves up, or not down
+// on a short grant or reads past their slot in its first second, or down later (a settled view's pictures then
+// change their count).
 #[test]
-fn a_step_takes_k_batches_where_they_carry_more_records() {
+fn the_settings_are_cut_once_and_the_cut_only_moves_down() {
     let mut c = plan::ReadCost::default();
-    assert_eq!(c.split(1, 30_800, 26), (1, u32::MAX), "nothing measured: one batch, unbounded");
-    // a read of 0.6 ms a record, 1 ms from the read before to the fill, the ring from 0.6 ms after it at 0.2 ms a
-    // record
-    c.took(1, 15_600, 26, 5_000);
-    c.prep(Some(1_000), 0);
-    c.ring(Some(600), 200_000);
-    assert_eq!(c.split(1, 30_800, 26), (1, 43), "nothing granted yet: one batch as `frames`");
-    c.granted(26, (26, 1));
-    // one: 26 (the plan); two: the way (15.16 - 0.6) / 0.8 = 18 each, the read (15.4 - 1 - 2) / 0.6 = 20; three: 11
-    assert_eq!(c.split(1, 30_800, 26), (2, 18), "two of 18 against one of 26");
-    assert_eq!((c.per_step, c.split(1, 30_800, 33)), (2, (2, 18)), "a near tie (one of 33) keeps two");
-    assert_eq!(c.split(2, 30_800, 26), (1, u32::MAX), "other settings: cold");
-    c.took(1, 15_600, 26, 5_000);
-    c.prep(Some(1_000), 0);
-    c.ring(Some(600), 200_000);
-    c.granted(26, (26, 1));
-    // the workers grant 30 of 40 a step: two of at most 15
-    c.granted(30, (40, 1));
-    assert_eq!(c.split(1, 30_800, 26), (2, 15), "half the workers' grant a batch");
-    c.granted(26, (40, 1));
-    assert_eq!(c.split(1, 30_800, 26), (1, 43), "two of 13 carry no more than one of 26: one, as `frames`");
-    // a grant of all that was asked does not lower what the workers draw a step
-    c.granted(10, (10, 2));
-    assert_eq!(c.split(1, 30_800, 26), (1, 43));
-    // bound by the ring (a record every 16 ms): one
-    let mut slow = plan::ReadCost::default();
-    slow.took(1, 2_400, 2, 25_000);
-    slow.prep(Some(17_000), 0);
-    slow.ring(Some(500), 16_000_000);
-    slow.granted(2, (50, 1));
-    assert_eq!(slow.split(1, 30_800, 50).0, 1, "the ring bounds: one batch");
+    assert_eq!(c.split(1, 30_800, 55), (1, u32::MAX), "nothing measured: one batch, unbounded");
+    measured(&mut c, 1, 7);
+    // before the cut one batch a step as `frames`: (30.8 - 1 - 4) / 0.6 = 43
+    assert_eq!((c.split(1, 30_800, 55), c.cut), ((1, 43), None), "seven clean reads: not cut yet");
+    measured(&mut c, 1, 1);
+    // a thirty-second to spare: one: the way (30.8 - 0.96 - 0.6) / 0.8 = 36, the read (30.8 - 0.96 - 1 - 4) / 0.6 = 41;
+    // two: the way (15.4 - 0.48 - 0.6) / 0.8 = 17 each
+    assert_eq!(c.split(1, 30_800, 55), (1, 36), "the eighth: one batch of 36");
+    // the cut holds whatever the reads after it: a read 10 ms past its slot, a dearer one
+    c.took(1, 20_000, 26, 5_000);
+    c.prep(Some(3_000), 10_000);
+    assert!(c.frames(1, 30_800) < 36, "`frames` follows the last read");
+    assert_eq!(c.split(1, 30_800, 55), (1, 36), "the cut does not");
+    // in the first 32 reads after the cut, each fourth read past its slot by more than a quarter of the step lowers
+    // the cut by a sixteenth; three are scatter, and one at a quarter is not past it by more
+    for _ in 0..3 {
+        c.kept_slot(1, 7_800, 30_800);
+    }
+    c.kept_slot(1, 7_700, 30_800);
+    assert_eq!(c.split(1, 30_800, 55), (1, 36), "three late reads and one at a quarter");
+    c.kept_slot(1, 7_800, 30_800);
+    assert_eq!(c.split(1, 30_800, 55), (1, 34), "the fourth: 36 - 2");
+    // the count goes on from the cut, not from its lowering: after read 32 the held step takes what is late
+    for _ in 0..26 {
+        c.kept_slot(1, 0, 30_800);
+    }
+    for _ in 0..10 {
+        c.kept_slot(1, 30_000, 30_800);
+    }
+    assert_eq!(c.split(1, 30_800, 55), (1, 34), "one late read in the first 32, ten after them");
+    // a grant short of the cut: a sixteenth below it, one short picture and then the same records again
+    c.granted(32, (34, 1));
+    assert_eq!(c.split(1, 30_800, 55), (1, 30), "32 granted: 30");
+    c.granted(34, (34, 1));
+    assert_eq!(c.split(1, 30_800, 55), (1, 30), "a full grant does not raise it");
+    // other settings: cold, cut anew
+    assert_eq!(c.split(2, 30_800, 55), (1, u32::MAX));
+    c.took(2, 15_600, 26, 5_000);
+    assert_eq!(c.cut_of(2), None, "new settings: not cut");
+    // bound by the 4 MB plan (26): two of 17 carry 34, more than 26 by more than an eighth
+    let mut planned = plan::ReadCost::default();
+    measured(&mut planned, 1, 8);
+    assert_eq!(planned.split(1, 30_800, 26), (2, 17), "two of 17 against one of 26");
+    // a near tie (one of 33 against two of 17, 34: less than an eighth) is one batch
+    let mut tie = plan::ReadCost::default();
+    measured(&mut tie, 1, 8);
+    assert_eq!(tie.split(1, 30_800, 33), (1, 33), "a near tie: one");
+    // the workers grant 30 a step: one of 30
+    let mut drawn = plan::ReadCost::default();
+    measured(&mut drawn, 1, 8);
+    drawn.granted(30, (40, 1));
+    assert_eq!(drawn.split(1, 30_800, 55), (1, 30), "the workers' grant");
+}
+
+// Break it catches (#998, the lock per view; the DHO924S on `f6d54bbd3`: 1 ch 1 ms/div at 100 k locked, 9 % fewer
+// records a second, as its fill to the slot is longer than a step and its ring never measured): the choice for a view
+// of a few records a batch waiting for a measure of the ring it never gets, or taken at one and a half records (the
+// gate view, some three a step: 7.8 % of its steps late locked against main's 0.2 %).
+#[test]
+fn a_view_of_under_four_records_a_batch_is_unlocked_without_its_ring_measured() {
+    for (records, off) in [(1, true), (3, true), (4, false)] {
+        let mut c = plan::ReadCost::default();
+        for _ in 0..8 {
+            c.took(1, 2_400, records, 25_000);
+            c.prep(Some(17_000), 0);
+        }
+        let k = c.split(1, 30_800, 50).0;
+        assert_eq!(k == 0, off, "{} records a batch: {:?}", records, (k, c.off));
+    }
+}
+
+// Break it catches (#998, the locked cadence's records a step): a cut bounded by the 4 MB of one read where the frame
+// ring holds more (1 ch 1 us/div: 140 a step locked, 4,541 a second on the DHO924S against main's 6,763), or a lift of
+// a plan another bound sets (SINGLE, the frame ring itself).
+#[test]
+fn a_locked_batch_is_bound_by_the_frame_ring_not_by_one_read() {
+    let s = oos_hal::dho::seq::Settings { tdiv: 1e-6, ..Default::default() };
+    let p = oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(s.tdiv), 0, 0);
+    let b = plan::batch_plan(&s, &p);
+    let fb = oos_hal::dho::seq::frame_bytes(&b, &p);
+    assert!(b.frames as usize * fb <= 4_000_000 && b.frames < p.max_frames, "the plan: one read, {}", b.frames);
+    assert_eq!(plan::lifted(&b, &p), p.max_frames.min(1000), "the lift: the frame ring");
+    let single = plan::batch_plan(&oos_hal::dho::seq::Settings { single: true, ..s.clone() }, &p);
+    assert_eq!(plan::lifted(&single, &p), 1, "SINGLE: one");
+    let fewer = oos_hal::dho::seq::Settings { frames: b.frames - 1, ..b.clone() };
+    assert_eq!(plan::lifted(&fewer, &p), b.frames - 1, "another bound: as planned");
 }
 
 /// `ReadCost` after `n` batches of a view like Dots On at the reference view, one a step from `t_us` on (stamp
@@ -971,8 +1079,8 @@ fn the_board_and_the_workers_bound_k_alike() {
     assert_eq!(plan::PER_STEP_MAX as u64, crate::drawpipe::ledger::PER_STEP_MAX);
 }
 
-// Break it catches (#998, review of #1022): records of 25 ms or more aimed at a step, whose fill is never held and whose
-// read is never measured for a slot (the cold 2 ms read for good), or a view aimed with the lock off (K 0).
+// Break it catches (#998, review of #1022): records of 25 ms or more aimed at a step, whose fill is never held and
+// whose read is never measured for a slot (the cold 2 ms read for good), or a view aimed with the lock off (K 0).
 #[test]
 fn records_of_the_rule_s_wait_or_more_are_not_aimed() {
     let p = |tdiv: f64| oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(tdiv), 100_000, 0);

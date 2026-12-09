@@ -90,7 +90,7 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     stop: impl Fn() -> bool,
     idle: impl FnMut() -> bool,
 ) -> Result<u32, Error> {
-    let fill = |_| Fill { wait_us: wait_ms * 1000, hold: false, frame_ns: 0, least_us: 0 };
+    let fill = |_| Fill { wait_us: wait_ms * 1000, hold: false, frame_ns: 0, least_us: 0, full_us: 0 };
     let mut idle = idle;
     acquire_batch_planned(st, s, p, bar, c2h, dma, clock, armed, fill, log, stop, |_, _| idle())
 }
@@ -100,20 +100,33 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
 /// also once the ring holds every frame armed, so that the read starts at a planned time (a slot) and not when the
 /// ring is full. `frame_ns` is the read of one frame: where the read takes as long as the frames it reads (the FPGA
 /// plays every sample of a compressed record), a ring that holds more ends its fill sooner, and the read still ends
-/// `wait_us` after the first frame.
+/// `wait_us` after the first frame. `full_us` (0: none) goes on past that end while the ring holds fewer frames than
+/// armed, until it holds all of them or `full_us` after the first frame: a batch of a fixed count keeps its count when
+/// its first frame came late, and its read moves instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fill {
     pub wait_us: u64,
     pub hold: bool,
     pub frame_ns: u64,
     pub least_us: u64,
+    pub full_us: u64,
 }
 
 impl Fill {
+    /// The time between two looks at the ring in a fill that has no idle work (`acquire_batch_planned`): past its end
+    /// (`full_us`), the time a fill went on is some this many a look.
+    pub const LOOK_US: u64 = 200;
+
     /// How long after the first frame the fill ends while the ring holds `count` frames.
     pub fn end_us(&self, count: u32) -> u64 {
         let read_us = (count as u64).saturating_mul(self.frame_ns) / 1000;
         self.wait_us.saturating_sub(read_us).max(self.least_us)
+    }
+
+    /// Whether the fill goes on `elapsed_us` after the first frame with `count` of `armed` frames in the ring.
+    pub fn goes_on(&self, elapsed_us: u64, count: u32, armed: u32) -> bool {
+        let short = count < armed;
+        (short || self.hold) && elapsed_us < self.end_us(count) || short && elapsed_us < self.full_us
     }
 }
 
@@ -152,9 +165,9 @@ pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock
     let t = clock.now_us();
     let fill = fill(t);
     let mut count = bar.rd(0x4010).wrapping_add(1).min(nf);
-    while (count < nf || fill.hold) && clock.now_us() - t < fill.end_us(count) {
+    while fill.goes_on(clock.now_us() - t, count, nf) {
         if !idle(fill.end_us(count).saturating_sub(clock.now_us() - t), count) {
-            clock.sleep_us(200);
+            clock.sleep_us(Fill::LOOK_US);
         }
         count = bar.rd(0x4010).wrapping_add(1).clamp(1, nf);
     }
