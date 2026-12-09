@@ -517,17 +517,36 @@ fn install_locked(
         st.save(state_path).map_err(io("writing the update state"))?;
         r.say("rollback slot written and read back");
     }
-    let old = st.current.clone();
     // stock for the next power-on while recovery is not a valid image (`Card::disarm_oos`); armed again below
     card.disarm_oos()?;
-    // recorded before the write: a failed or cut write leaves a state that names the new image on trial (a rollback or a
-    // new install repairs it)
+    write_recovery(card, &mut st, state_path, &new, img)?;
+    r.written = true;
+    r.say("recovery written and read back");
+    match card.arm_oos() {
+        Ok(_) => r.say(format!("power-cycle the scope to start build {} (on trial)", short(&new.build))),
+        Err(e) => r.say(format!("WARNING: {}; start OOS with oos-boot-oos-again", e)),
+    }
+    Ok(r)
+}
+
+/// Writes `img` to recovery with the state around it. Its errors say how far the write got: `Recovery::Incomplete`
+/// when recovery may hold a damaged image, `Recovery::Complete` when it was read back whole and only the last state
+/// save failed.
+fn write_recovery(
+    card: &mut Card,
+    st: &mut State,
+    state_path: &Path,
+    new: &Entry,
+    img: &[u8],
+) -> Result<(), InstallError> {
+    let old = st.current.clone();
+    // recorded before the write: a failed or cut write leaves a state that names the new image on trial (a rollback
+    // or a new install repairs it)
     st.current = Some(new.clone());
     st.trial = Some(0);
     st.event = format!("writing build {}", short(&new.build));
     st.save(state_path).map_err(io("writing the update state"))?;
     card.write_image(Region::Recovery, img).map_err(InstallError::at(Recovery::Incomplete))?;
-    r.written = true;
     // this was the install a kexec start was for (or one that replaces it); a cut one keeps the mark, which the next
     // ordinary start reports. A failed save keeps it as well: the next ordinary start finds recovery whole
     // (`kexec::staged::reconcile`), so the image is not written back.
@@ -537,15 +556,10 @@ fn install_locked(
         short(&new.build),
         old.as_ref().map_or("an untracked image".into(), |o| short(&o.build).to_string())
     );
-    save_installed(&st, state_path)
+    save_installed(st, state_path)
         .map_err(io("writing the update state"))
         .map_err(InstallError::at(Recovery::Complete))?;
-    r.say("recovery written and read back");
-    match card.arm_oos() {
-        Ok(_) => r.say(format!("power-cycle the scope to start build {} (on trial)", short(&new.build))),
-        Err(e) => r.say(format!("WARNING: {}; start OOS with oos-boot-oos-again", e)),
-    }
-    Ok(r)
+    Ok(())
 }
 
 /// What a kexec start needs: kernel, initramfs (with the package or its signed header, key and device tree section
