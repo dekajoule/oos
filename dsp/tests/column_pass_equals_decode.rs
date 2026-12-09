@@ -34,7 +34,7 @@ fn record(samples: usize, stride: usize, seed: u32) -> Vec<u8> {
 }
 
 fn words(bytes: &[u8]) -> Vec<u16> {
-    bytes.chunks_exact(2).map(|w| u16::from_le_bytes([w[0], w[1]])).collect()
+    bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect()
 }
 
 /// Lines from decoded volts: per column the extremes of its samples and of the sample before it, projected and
