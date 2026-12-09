@@ -158,12 +158,12 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
     armed.read.view(crate::board::pipe::workers().and_then(|x| x.view_gen()));
-    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000, lifted(&next, p));
+    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000, (lifted(&next, p), one_read(&next, p)));
     lift(&mut next, p, armed, (stamp, read.3));
     let reserved = match admitting(&next, false) {
         Some(x) => match admit(&next, p, x, (true, read)) {
             Some((frames, r)) => {
-                armed.read.granted(frames, (asked(&next, read.2), read.3));
+                armed.read.grant(frames, (asked(&next, read.2), read.3), r.source_left_ns().is_some());
                 next.frames = frames;
                 r
             }
@@ -265,6 +265,19 @@ const FEW_16: u64 = 64;
 /// second batch at the reference view.
 #[cfg(any(target_os = "linux", test))]
 const K_GAIN_8: u64 = 9;
+
+/// The least share, in hundredths, of an unlocked cadence's records a step (`ReadCost::unlocked`) that a cut of
+/// `DENSE` records a step or more keeps (`ReadCost::split`); below it the lock is off for the settings. The owner's
+/// rule (2026-12-09): even pictures are worth up to some 7 % fewer records a second, not more. 1 ch 1 us/div Auto
+/// locked at 1 x 177 on the DHO924S (`4871476fb`) read 5,639 records a second against main's 6,763.
+const KEPT_100: u64 = 93;
+
+/// Records a step from which a cut is weighed against an unlocked cadence (`KEPT_100`): a dense picture, whose records
+/// a second are the measure (the bench's rate views: 1 ch and 4 ch at 1 us/div, 1 ch 5 ns/div, some 100 to 450 a
+/// step). Below it a picture's records are few enough that one more or less shows (the reference view, 5 us/div, 30
+/// and 47 a step on the DHO924S, held to even pictures: SD 0 locked, 6 to 8 % unlocked), and the lock stays at what it
+/// costs.
+const DENSE: u64 = 64;
 
 /// Reads after the cut over which its reads past their slot are counted (`ReadCost::kept_slot`), about a second, and
 /// how many of them (by more than a quarter of the step) lower its records by a sixteenth.
@@ -459,9 +472,16 @@ pub(super) struct ReadCost {
     arm_us: u64,
     ring_ns: u64,
     /// the batches a step (`split`; 0 and 1: one), and the records the workers grant a step as far as known
-    /// (`granted`; 0: nothing granted yet, `u32::MAX`: every record asked)
+    /// (`grant`; 0: nothing granted yet, `u32::MAX`: every record asked)
     pub(super) per_step: u32,
     drawn: u32,
+    /// the records a step the workers granted last where they granted fewer than asked and the grant measured them
+    /// (`grant`), the cut's bound; 0: none since a grant of as many or more
+    bound: u32,
+    /// the records a batch arms unlocked (`one_read`, `ask`) and an unlocked cadence's records a step as estimated
+    /// when the settings were cut (`unlocked`; 0: not yet)
+    plan: u32,
+    free: u64,
     /// the held reads measured under these settings and their records, smoothed by a quarter a read (sixteenths), and
     /// whether the lock is off for them (`split`; None: not decided yet)
     reads: u32,
@@ -577,12 +597,12 @@ impl ReadCost {
     /// the way, the ring and a grant measured, the cut, once for the settings (`cut`): for K batches, each a K-th of
     /// the step apart, the records whose read at its mean fits a K-th of the step after the way to the fill and its
     /// least (without the last read's lateness), whose way (`ring`: from the read before to the ring's start, its fill
-    /// and the read) fits it, each with a thirty-second to spare (`SPARE`), at most a K-th of what the workers grant a
-    /// step (`granted`) and of `cap` (the records a locked batch may arm, `lifted`: not the 4 MB of one read); one
-    /// batch, or K where it carries more by an eighth (`K_GAIN_8`). Every picture of the settings then holds K x R
-    /// records: R moves only down, by a short grant or by reads past their slot in the first second (`granted`,
-    /// `kept_slot`), until a new view of the workers cuts anew (`view`). A count chosen anew for every batch from the last read's lateness and the smoothed measures, and K
-    /// with it, gave the DHO924S (2026-12-09, `f6d54bbd3`) pictures of 17 to 53 records at the reference view (SD 8.2 %
+    /// and the read) fits it, each with a thirty-second to spare (`SPARE`), at most a K-th of what the workers were
+    /// measured to grant a step (`grant`: `bound`) and of `cap` (the records a locked batch may arm, `lifted`: not the
+    /// 4 MB of one read); one batch, or K where it carries more by an eighth (`K_GAIN_8`). Every picture of the
+    /// settings then holds K x R records: R moves only down, by a short grant or by reads past their slot in the first
+    /// second (`grant`, `kept_slot`), until a new view of the workers cuts anew (`view`). A count chosen anew for every
+    /// batch from the last read's lateness and the smoothed measures, and K with it, gave the DHO924S (2026-12-09, `f6d54bbd3`) pictures of 17 to 53 records at the reference view (SD 8.2 %
     /// on time, Dots Auto 7.1 %), and 64 and more steps left short of their second batch.
     ///
     /// The lock off (K 0, the batch not aimed at a step: `admit` gives no source, the fill the rule's, no hold),
@@ -593,7 +613,9 @@ impl ReadCost {
     /// locked; the lock holds the read idle most of the step; 4 ch 1 us/div, whose read takes some half of it, showed
     /// 9 % more locked). Once off, no held read measures the settings again, so the decision does not flap; new
     /// settings decide anew: the decision holds for its settings only (`off_for`), and theirs are cold until a held read
-    /// measures them.
+    /// measures them. The lock is off too where its cut of `DENSE` records a step or more, as cut or lowered, keeps
+    /// less than `KEPT_100` of what an unlocked cadence reads (`unlocked`, `costly`; `set_cut`): those settings run
+    /// as main.
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn split(&mut self, stamp: u64, step_us: u64, cap: u32) -> (u32, u32) {
         let read_ns = self.plan(stamp).1;
@@ -601,13 +623,12 @@ impl ReadCost {
         let measured = ours && self.ring_ns > 0 && self.drawn > 0;
         let few = self.records_16 < FEW_16;
         let settled = ours && self.reads >= SETTLE;
-        let carried = self.carried(self.mean_ns, step_us, cap);
-        let k = self.cut_k(&carried);
         if settled && self.off.is_none() && (few || measured) {
+            let carried = self.carried(self.mean_ns, step_us, cap, self.drawn);
             let drawn = self.drawn as u64;
             let workers = measured && self.drawn != u32::MAX && drawn <= carried[0];
             let short = drawn.saturating_mul(read_ns) / 1000 < step_us / 4;
-            self.off = Some(few || k == 0 && workers && short);
+            self.off = Some(few || self.cut_k(&carried) == 0 && workers && short);
             if self.off == Some(true) {
                 let why =
                     if few { "its batches hold under four records" } else { "the workers bound it, its read is short" };
@@ -615,7 +636,10 @@ impl ReadCost {
             }
         }
         if settled && measured && self.off == Some(false) && self.cut.is_none() {
+            let carried = self.carried(self.mean_ns, step_us, cap, self.bound_step());
+            let k = self.cut_k(&carried);
             let r = (carried[k] / (k as u64 + 1)).clamp(1, u32::MAX as u64) as u32;
+            self.free = self.unlocked(step_us, cap);
             self.set_cut((k as u32 + 1, r), "cut");
         }
         if self.off_for(stamp) {
@@ -630,15 +654,47 @@ impl ReadCost {
         (1, self.frames(stamp, step_us))
     }
 
-    /// The records K batches a step carry, K from 1 to `PER_STEP_MAX` (`split`), at a read of `read_ns` a record.
+    /// The records a step an unlocked cadence of the settings measured reaches (`split`, what the lock costs): batches
+    /// of the unlocked plan (`plan`: one 4 MB read; `cap` where not known) one after the other, each its way from the
+    /// read before to the ring's start (`arm_us`), the ring's fill and its read (`ring_ns`, `mean_ns` a record); the
+    /// records a step the workers were measured to grant bound it where they are known (`bound`, `costly`). The least fill, the spare and the slot are
+    /// the lock's, not in it. Where the workers bound the unlocked cadence and no grant measured them, the estimate is
+    /// high: such a view is left off, and runs as main. With the measures of the cadence model's 1 ch 1 us/div Auto
+    /// (the way 1.1 ms, 20 and 118 us a record, 140 a read) 208 a step, main's 6,763 a second.
     #[cfg(any(target_os = "linux", test))]
-    fn carried(&self, read_ns: u64, step_us: u64, cap: u32) -> Vec<u64> {
+    fn unlocked(&self, step_us: u64, cap: u32) -> u64 {
+        let b = if self.plan > 0 { self.plan.min(cap) } else { cap }.max(1) as u64;
+        let batch_ns = self.arm_us * 1000 + b * (self.ring_ns + self.mean_ns);
+        (step_us * 1000).saturating_mul(b).checked_div(batch_ns).unwrap_or(u64::MAX)
+    }
+
+    /// The workers' bound on a step's records as measured (`bound`), `u32::MAX` where none is.
+    fn bound_step(&self) -> u32 {
+        if self.bound == 0 {
+            u32::MAX
+        } else {
+            self.bound
+        }
+    }
+
+    /// Whether the cut of the settings keeps less than `KEPT_100` of an unlocked cadence's records a step: of the
+    /// estimate when they were cut (`unlocked`), at most what the workers were measured to grant a step since (`bound`:
+    /// they bound the unlocked cadence as much), a cut of `DENSE` records a step or more.
+    fn costly(&self) -> bool {
+        let n = self.cut.map_or(0, |(k, r)| k as u64 * r as u64);
+        n >= DENSE && n * 100 < KEPT_100 * self.free.min(self.bound_step() as u64)
+    }
+
+    /// The records K batches a step carry, K from 1 to `PER_STEP_MAX` (`split`), at a read of `read_ns` a record, the
+    /// workers granting `drawn` a step.
+    #[cfg(any(target_os = "linux", test))]
+    fn carried(&self, read_ns: u64, step_us: u64, cap: u32, drawn: u32) -> Vec<u64> {
         let n = |k: u64| {
             let share = step_us / k;
             let way = share.saturating_sub(share / SPARE + self.arm_us) * 1000 / (read_ns + self.ring_ns).max(1);
             let room = (share - share / SPARE).saturating_sub(self.prep_us + FILL_MIN_US / k);
             let read = room * 1000 / read_ns.max(1);
-            k * way.min(read).min(self.drawn as u64 / k).min(cap as u64)
+            k * way.min(read).min(drawn as u64 / k).min(cap as u64)
         };
         (1..=PER_STEP_MAX as u64).map(n).collect()
     }
@@ -676,10 +732,21 @@ impl ReadCost {
         self.stamp == stamp && self.off == Some(true)
     }
 
-    /// Sets the cut to K batches of R records, and says so in the unit's log (`why`).
+    /// Sets the cut to K batches of R records, and says so in the unit's log (`why`). A cut that costs more than the
+    /// owner's rule allows (`costly`), when first set or lowered, leaves the lock off for the settings: once, as for
+    /// `split`'s other reasons, so it does not flap.
     fn set_cut(&mut self, (k, r): (u32, u32), why: &str) {
         (self.cut, self.cut_late) = (Some((k, r.max(1))), 0);
         eprintln!("oos-ui hw: the locked cadence {}: {} batch(es) of {} records a step (#998)", why, k, r.max(1));
+        if self.costly() {
+            self.off = Some(true);
+            eprintln!(
+                "oos-ui hw: the locked cadence is off for these settings ({} records a step against some {} unlocked; \
+                 #998)",
+                k as u64 * r.max(1) as u64,
+                self.free.min(self.bound_step() as u64)
+            );
+        }
     }
 
     /// A held read of `count` records of the settings `stamp` ended `late_us` past its slot in a step of `step_us`
@@ -706,20 +773,43 @@ impl ReadCost {
         }
     }
 
-    /// The workers granted `frames` of `asked` to one of `per_step` batches a step (`ask`): what they draw a step as
-    /// far as known (`split`), a grant of every record asked not lowering it. A grant short of the cut lowers it to a
-    /// sixteenth below the grant: one picture short, then the same records again. A full grant does not raise it (the
-    /// pictures' count would follow the workers' scatter); a new view does (`view`).
-    pub(super) fn granted(&mut self, frames: u32, (asked, per_step): (u32, u32)) {
+    /// The workers granted `frames` of `asked` to one of `per_step` batches a step (`ask`), a grant that `measures`
+    /// them (aimed, their whole share of the step, no backlog taken off: `admit` armed ahead or in the place of one):
+    /// what they draw a step as far as known (`split`'s choice; `drawn`, a grant of every record asked not lowering
+    /// it), and the cut's bound (`bound`): a measured grant short of the ask, until a grant of as many or more. A
+    /// grant short of the cut that measures them lowers it to a sixteenth below the grant: one picture short, then the
+    /// same records again. A full grant does not raise it (the pictures' count would follow the workers' scatter); a
+    /// new view does (`view`). A grant that does not measure them (a new view's first, at their legal minimum before
+    /// any cost; a fresh arm's, less what they still have to claim) bounds and lowers nothing: as the most granted
+    /// since, a bound from such a grant stayed at the 4 MB plan the batches before the cut ask for, and 1 ch 1 us/div
+    /// was cut to 128 records a step after 1 ch 5 ns/div on the DHO924S (`6071f7813`), to 177 after a SINGLE.
+    pub(super) fn grant(&mut self, frames: u32, (asked, per_step): (u32, u32), measures: bool) {
         let a_step = frames.saturating_mul(per_step.max(1));
         self.drawn = match (frames >= asked, self.drawn) {
             (false, _) => a_step,
             (true, 0) => u32::MAX,
             (true, d) => d.max(a_step),
         };
-        if let Some((k, _)) = self.cut.filter(|&(_, r)| frames < asked && frames < r) {
+        self.bound = match (frames >= asked, measures) {
+            (false, true) => a_step.max(1),
+            (true, _) if a_step >= self.bound => 0,
+            _ => self.bound,
+        };
+        if let Some((k, _)) = self.cut.filter(|&(_, r)| measures && frames < asked && frames < r) {
             self.set_cut((k, frames - frames / 16), "lowered, its grant short");
         }
+    }
+
+    /// `grant` of a grant that measures the workers.
+    #[cfg(test)]
+    pub(super) fn granted(&mut self, frames: u32, asked: (u32, u32)) {
+        self.grant(frames, asked, true);
+    }
+
+    /// The cut's bound from the workers' grants (`grant`; 0: none), for a test.
+    #[cfg(test)]
+    pub(super) fn bound(&self) -> u32 {
+        self.bound
     }
 
     /// The generation of the workers' view (`Workers::view_gen`) before an admission: where it moved on since the cut,
@@ -731,18 +821,20 @@ impl ReadCost {
     pub(super) fn view(&mut self, gen: Option<u64>) {
         if gen != self.gen {
             self.gen = gen;
-            (self.drawn, self.cut, self.cut_reads, self.cut_late) = (0, None, 0, 0);
+            (self.drawn, self.bound, self.cut, self.cut_reads, self.cut_late) = (0, 0, None, 0, 0);
         }
     }
 
-    /// What an admission under the settings `stamp`, `cap` records planned, is told (`admit`): the read of one record
+    /// What an admission under the settings `stamp`, `cap` records planned (`lifted`; `plan` unlocked, `one_read`), is
+    /// told (`admit`): the read of one record
     /// (us, `planned_us`); how long the thread has for a batch's fill and read in a step of `step_us` (us, as the held
     /// fills and their reads took, at most the step; 0 cold), less twice the least fill (`FILL_MIN_US`): a grant the
     /// workers raise by the thread's drawing reads for so long that the fill keeps its least with as much to spare, or
     /// a fill at its least would move the read past the slot; the most records the batch may arm and the batches a
     /// step (`split`; one: `frames`).
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn ask(&mut self, stamp: u64, step_us: u64, cap: u32) -> (u64, u64, u32, u32) {
+    pub(super) fn ask(&mut self, stamp: u64, step_us: u64, (cap, plan): (u32, u32)) -> (u64, u64, u32, u32) {
+        self.plan = plan;
         let fill_us = match self.stamp == stamp {
             true => self.fill_us.min(step_us).saturating_sub(2 * FILL_MIN_US),
             false => 0,
@@ -857,16 +949,30 @@ fn asked(b: &Settings, most: u32) -> u32 {
 /// SINGLE, the zone trigger and the hardware average, and wherever another bound is the plan's.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn lifted(b: &Settings, p: &hz::Params) -> u32 {
+    match read_bounds(b, p) {
+        Some((by_size, most)) if by_size < most && b.frames == by_size.max(1) => most,
+        _ => b.frames,
+    }
+}
+
+/// The records a batch of `b` arms unlocked, whatever it was granted or cut to: the 4 MB of one read within the frame
+/// ring and 1000 per ratio (`batch_plan`); `b`'s own count where another bound is the plan's (`lifted`). What the
+/// lock's cost is weighed against (`ReadCost::unlocked`).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn one_read(b: &Settings, p: &hz::Params) -> u32 {
+    read_bounds(b, p).map_or(b.frames, |(by_size, most)| by_size.min(most).max(1))
+}
+
+/// The records of one 4 MB read of `b` and the most a batch may arm (the frame ring, 1000 per ratio); None for SINGLE,
+/// the zone trigger and the hardware average, whose plan another bound sets (`lifted`, `one_read`).
+#[cfg(any(target_os = "linux", test))]
+fn read_bounds(b: &Settings, p: &hz::Params) -> Option<(u32, u32)> {
     let average = matches!(b.mode, oos_hal::dho::acq::Mode::Average { .. });
     if b.single || b.hwzone.is_some() || average {
-        return b.frames;
+        return None;
     }
     let by_size = (4_000_000 / oos_hal::dho::seq::frame_bytes(b, p).max(1)) as u32;
-    let most = p.max_frames.min(1000 / p.ratio.max(1)).max(1);
-    match by_size < most && b.frames == by_size.max(1) {
-        true => most,
-        false => b.frames,
-    }
+    Some((by_size, p.max_frames.min(1000 / p.ratio.max(1)).max(1)))
 }
 
 /// A batch `b` of settings cut for the lock (`ReadCost::cut_of`) whose admission aims it (`aims`, of the batches a
@@ -905,7 +1011,7 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
 ) -> bool {
     let mut funded = None;
     armed.read.view(x.view_gen());
-    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000, lifted(b, p));
+    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000, (lifted(b, p), one_read(b, p)));
     if !ahead {
         lift(b, p, armed, (stamp, read.3));
     }
@@ -927,7 +1033,9 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     // this one's fill and read (#998)
     x.help_done(helper);
     if let Some((frames, reserved)) = funded {
-        armed.read.granted(frames, (asked(b, read.2), read.3));
+        // a fresh arm's grant less the records still unclaimed measures the backlog, not the workers
+        let measures = reserved.source_left_ns().is_some() && in_place(b, p);
+        armed.read.grant(frames, (asked(b, read.2), read.3), measures);
         b.frames = frames;
         armed.fund(reserved);
     }

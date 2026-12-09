@@ -226,7 +226,7 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         // the lock kept on unless the board's choice is modelled (new settings measured anew reset it)
         read_cost.off = if choose { read_cost.off } else { Some(false) };
         let lifted = if v.lifted > 0 { v.lifted as u32 } else { cap };
-        let (_, help_us, most, k) = read_cost.ask(1, PERIOD_US, lifted);
+        let (_, help_us, most, k) = read_cost.ask(1, PERIOD_US, (lifted, cap));
         let cut = read_cost.cut_of(1).is_some() && locked && k > 0 && split;
         // K 0: the board left the lock off, this batch as main's
         let locked = locked && k > 0;

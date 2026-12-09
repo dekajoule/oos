@@ -862,14 +862,14 @@ fn the_read_cost_follows_the_reads_of_its_settings() {
 #[test]
 fn the_thread_draws_in_its_fill_where_a_frame_fits_and_tells_its_time() {
     let mut c = plan::ReadCost::default();
-    assert_eq!(c.ask(1, 30_000, 99), (plan::ReadCost::COLD_US, 0, u32::MAX, 1), "cold");
+    assert_eq!(c.ask(1, 30_000, (99, 99)), (plan::ReadCost::COLD_US, 0, u32::MAX, 1), "cold");
     // a fill of 10 ms and a read of 15 ms: 25 ms, less twice the least fill
     c.took(1, 15_000, 30, 10_000);
-    assert_eq!(c.ask(1, 30_000, 99), (500, 25_000 - 2 * plan::FILL_MIN_US, u32::MAX, 1), "no way measured yet");
-    assert_eq!(c.ask(2, 30_000, 99).1, 0, "other settings");
+    assert_eq!(c.ask(1, 30_000, (99, 99)), (500, 25_000 - 2 * plan::FILL_MIN_US, u32::MAX, 1), "no way measured yet");
+    assert_eq!(c.ask(2, 30_000, (99, 99)).1, 0, "other settings");
     let mut long = plan::ReadCost::default();
     long.took(1, 15_000, 30, 40_000);
-    assert_eq!(long.ask(1, 30_000, 99).1, 30_000 - 2 * plan::FILL_MIN_US, "at most the step");
+    assert_eq!(long.ask(1, 30_000, (99, 99)).1, 30_000 - 2 * plan::FILL_MIN_US, "at most the step");
     // a frame of 0.7 ms: drawn with 0.9 ms left, not with less
     assert!(plan::helps(900, Some(700_000)) && !plan::helps(899, Some(700_000)));
     assert!(!plan::helps(1_000_000, None), "no cost measured: no drawing");
@@ -1053,11 +1053,131 @@ fn a_view_left_unlocked_leaves_the_next_settings_to_decide_anew() {
         assert_eq!(c.split(1, 30_800, 55), (0, u32::MAX), "off for its settings, every admission");
     }
     // new settings: one batch a step, cold, aimed (its admission gets a source, its fill is held and measured)
-    let (_, _, most, per_step) = c.ask(2, 30_800, 55);
+    let (_, _, most, per_step) = c.ask(2, 30_800, (55, 55));
     assert_eq!((per_step, most), (1, u32::MAX), "new settings: cold, not off");
     measured(&mut c, 2, 8);
     assert_eq!(c.split(2, 30_800, 55), (1, 36), "and cut once measured");
     assert_eq!(c.off, Some(false));
+}
+
+/// `ReadCost` after `n` clean held reads of 140 records of a view like 1 ch 1 us/div Auto on the DHO924S (stamp
+/// `stamp`): 125 us a record read, `prep_us` from the read before to the fill, the ring from 0.1 ms after it at 20 us a
+/// record, every record asked granted; the unlocked plan 140 (one 4 MB read), the lift 448.
+fn us1(c: &mut plan::ReadCost, stamp: u64, prep_us: u64, n: u32) -> (u32, u32) {
+    let mut kr = (0, 0);
+    for _ in 0..n {
+        c.took(stamp, 17_500, 140, 5_000);
+        c.prep(Some(prep_us), 0);
+        c.ring(Some(100), 20_000);
+        c.granted(140, (140, 1));
+        let (_, _, most, k) = c.ask(stamp, 30_770, (448, 140));
+        kr = (k, most);
+    }
+    kr
+}
+
+// Break it catches (#998, the DHO924S on `6071f7813`: 1 ch 1 us/div cut to 128 records a step after 1 ch 5 ns/div in
+// one run of oos-ui, 177 after a SINGLE): the cut bounded by the most the workers granted before it, which the
+// batches before the cut ask for at most the 4 MB plan (140), once a grant had been short; a grant that does not
+// measure the workers (a new view's first, before any cost: their legal minimum; a fresh arm's, less the backlog)
+// taken as their bound, or lowering the cut; a bound that a grant of as many or more does not clear.
+#[test]
+fn the_cut_is_bound_by_the_workers_measured_not_by_the_batches_asked_before_it() {
+    // after the first read, a grant that does not measure the workers (a new view's legal minimum, a fresh arm's less
+    // the backlog), then every record of the plan's 140
+    let mut c = plan::ReadCost::default();
+    us1(&mut c, 1, 800, 1);
+    c.grant(5, (140, 1), false);
+    us1(&mut c, 1, 800, 7);
+    // the read (30.77 - 0.96 - 0.8 - 4) / 0.125 = 200, the way (30.77 - 0.96 - 0.1) / 0.145 = 204
+    assert_eq!(c.cut, Some((1, 200)), "the read's bound, not the plan's 140");
+    assert_eq!(c.off, Some(false), "200 of some 211 unlocked: kept");
+    // the same with the first grant measuring them: a grant of 140 after it clears it
+    let mut m = plan::ReadCost::default();
+    us1(&mut m, 1, 800, 1);
+    m.grant(5, (140, 1), true);
+    assert_eq!(m.bound(), 5);
+    us1(&mut m, 1, 800, 7);
+    assert_eq!((m.bound(), m.cut), (0, Some((1, 200))), "cleared by a full grant of more");
+    // a fresh arm's grant less the backlog neither bounds nor lowers the cut
+    c.grant(100, (200, 1), false);
+    assert_eq!((c.bound(), c.cut_of(1)), (0, Some((1, 200))), "the backlog's grant");
+    // one that measures them lowers it to a sixteenth below, and bounds it until a full grant of as many
+    c.grant(190, (200, 1), true);
+    assert_eq!((c.bound(), c.cut_of(1)), (190, Some((1, 179))), "190 granted: 179");
+    c.grant(179, (179, 1), true);
+    assert_eq!(c.bound(), 190, "a full grant of fewer keeps the bound");
+    c.grant(190, (190, 1), true);
+    assert_eq!(c.bound(), 0, "one of as many clears it");
+    // measured short before the cut: the cut is the workers'
+    let mut w = plan::ReadCost::default();
+    us1(&mut w, 1, 800, 7);
+    w.grant(190, (200, 1), true);
+    assert_eq!(us1(&mut w, 1, 800, 1), (1, 190), "the workers' 190, kept: all an unlocked cadence draws");
+}
+
+// Break it catches (#998, the DHO924S on `6071f7813`): a grant without a target (a new view's first, before any cost)
+// taken as the workers' bound on the cut, or a grant aimed at a step and armed ahead, their whole share, not taken.
+// Ten granted of the plan's more, a trigger every millisecond.
+#[test]
+fn only_an_aimed_grant_armed_ahead_or_in_place_bounds_the_cut() {
+    let bound = |aimed: bool, prearm: bool| {
+        let mut r = Run::with_period(10, 1_000_000_000_000);
+        plan::force_prearm(Some(prearm));
+        r.workers.fund.store(true, Relaxed);
+        r.workers.ledger.declare(Owner::Samples, 2);
+        r.workers.source_left.store(if aimed { 40_000_000 + plan::held_ns() } else { 0 }, Relaxed);
+        for _ in 0..3 {
+            r.l.pass();
+        }
+        r.l.armed.read.bound()
+    };
+    assert_eq!(bound(false, true), 0, "no target, armed ahead: no measure");
+    assert_eq!(bound(false, false), 0, "no target, fresh in the place of one armed ahead: no measure");
+    assert_eq!(bound(true, true), 10, "aimed, armed ahead: the workers' 10");
+    assert_eq!(bound(true, false), 10, "aimed, fresh in the place of one armed ahead: the workers' 10");
+}
+
+// Break it catches (#998, the owner's rule of 2026-12-09: the lock costs up to some 7 % of the records a second,
+// not more; the DHO924S on `6071f7813`: 1 ch 1 us/div Auto 39 % and Dots 30 % below main locked): a dense cut kept
+// where it reads under 93 % of an unlocked cadence; a cut left off where it reads more, or where the workers, measured,
+// bound the unlocked cadence as much; the reference view's few records a picture (30 and 47) left off for what they
+// cost; a cut lowered below the rule kept; the decision taken again at every admission (flapping) or kept for the next
+// settings.
+#[test]
+fn a_dense_cut_that_costs_more_than_the_rule_leaves_the_lock_off_for_its_settings() {
+    // 1 x 176 (prep 3.7 ms) against some 211 unlocked (140 in 0.1 + 140 x 0.145 ms): 83 %, off
+    let mut c = plan::ReadCost::default();
+    assert_eq!(us1(&mut c, 1, 3_700, 8), (0, u32::MAX), "off at the cut");
+    assert_eq!((c.cut, c.off), (Some((1, 176)), Some(true)));
+    for _ in 0..100 {
+        c.granted(140, (140, 1));
+        assert_eq!(c.ask(1, 30_770, (448, 140)).3, 0, "off for its settings, every admission");
+    }
+    // new settings decide anew: cold, aimed, one batch a step
+    assert_eq!(c.ask(2, 30_770, (448, 140)).3, 1, "new settings: not off");
+    // 1 x 200 (prep 0.8 ms): 95 %, kept
+    let mut on = plan::ReadCost::default();
+    assert_eq!(us1(&mut on, 1, 800, 8), (1, 200), "kept at 95 %");
+    // lowered by its reads past their slot to 1 x 188, 89 %: off, once
+    for _ in 0..3 {
+        on.kept_slot(1, (30_000, 200), 30_770);
+    }
+    assert_eq!(on.ask(1, 30_770, (448, 140)).3, 1, "three late reads: kept");
+    on.kept_slot(1, (30_000, 200), 30_770);
+    assert_eq!((on.cut_of(1), on.off), (None, Some(true)), "lowered to 188 of some 211: off");
+    assert_eq!(on.ask(1, 30_770, (448, 140)).3, 0);
+    // the workers bound the unlocked cadence as much (measured: 190 a step): 1 x 178 (prep 3.5 ms) is 94 % of it,
+    // kept, where it is 84 % of the 211 the read allows; a grant less the backlog after it lowers nothing
+    let mut drawn = plan::ReadCost::default();
+    us1(&mut drawn, 1, 3_500, 7);
+    drawn.grant(190, (200, 1), true);
+    assert_eq!(us1(&mut drawn, 1, 3_500, 1), (1, 178), "178 of the workers' 190");
+    drawn.grant(150, (178, 1), false);
+    assert_eq!(drawn.split(1, 30_770, 448), (1, 178), "the backlog's grant");
+    // a picture of fewer than `DENSE` records (prep 18 ms: 1 x 62, 29 % of the unlocked): kept for its evenness
+    let mut few = plan::ReadCost::default();
+    assert_eq!(us1(&mut few, 1, 18_000, 8), (1, 62), "the reference view's kind: kept whatever it costs");
 }
 
 // Break it catches (#998, the locked cadence's records a step): a cut bounded by the 4 MB of one read where the frame
