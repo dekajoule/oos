@@ -755,8 +755,9 @@ mod fence {
         assert!((value(&answer) - 0.5).abs() < 1e-6, "{answer}");
     }
 
-    /// A running session on the hardware in the FPGA's Average (16 records), CH1 alone at 1 us/div, whose frames
-    /// come through the step's queue; `capture` made as the unit's average, `hw_avg` set.
+    /// Host-side model of a running session whose board reports the FPGA's Average (16 records), CH1 alone at 1 us/div:
+    /// the frames come through the step's simulated queue, `capture` made as an average frame with `hw_avg` set. Nothing
+    /// here ran on a unit; that the FPGA's average behaves this way is not yet verified on hardware.
     fn averaged() -> (Scpi, Ui, Canvas, crate::board::HwShared) {
         let (s, mut ui, cv, shared) = stepped();
         (ui.m.acq, ui.m.avg_hw, ui.m.avg_count) = (AcqMode::Average, true, 16);
@@ -769,11 +770,12 @@ mod fence {
         crate::board::Frame { hw_avg: true, ..capture(seq, false, amplitude, stamp) }
     }
 
-    /// Break it catches (stale Average): the value of a hardware average read before a setting change answered as the
-    /// new settings' one. The average the FPGA built under the settings before (its frame carries their stamp) is
-    /// the record shown until the change is published and for as long as the new settings' first average has not
-    /// come; a late frame of the old stamp, which the thread read before it saw the change, does not release the
-    /// query either. Only an average of the new settings answers.
+    /// Break it catches (stale Average), as a host test of the logic: the value of an average frame read before a
+    /// setting change answered as the new settings' one. A frame built under the settings before (it carries their
+    /// stamp) is the record shown until the change is published and for as long as the new settings' first average
+    /// has not come; a late frame of the old stamp, which the thread read before it saw the change, does not release
+    /// the query either. Only an average of the new settings answers. The frames are simulated; how the FPGA's average
+    /// delivers them is not yet verified on hardware.
     #[test]
     fn a_hardware_average_before_a_setting_change_is_not_answered_after_it() {
         let (mut s, mut ui, cv, shared) = averaged();
