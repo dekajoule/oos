@@ -185,7 +185,7 @@ fn a_batch_whole_after_its_step_began_shows_in_that_step() {
 // the step it was meant for counted on time, or one merged in its step not; a record of the screen's own (no target)
 // counted late; the records of a late picture left out of fields 9-15 (they count every new picture).
 #[test]
-fn a_picture_merged_after_its_batchs_step_counts_its_records_but_not_on_time() {
+fn a_picture_merged_after_its_batch_step_counts_its_records_but_not_on_time() {
     use crate::pacing::{Snapshot, Steps};
     use crate::wave::Source;
     let c = fresh();
