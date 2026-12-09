@@ -52,6 +52,8 @@ struct State {
     off: (f64, f64),
     /// a line per screen step that merged something
     steps: Vec<String>,
+    /// per batch fed, in order: the number (`Frame::seq`) of its newest record where the workers take it with the batch
+    newest: Vec<Option<u64>>,
     fed: u64,
     merged: u64,
 }
@@ -122,7 +124,9 @@ impl Workers for Real {
         let end = b.raw.bytes().len().checked_div(b.fb).map_or(0, |n| b.frames.min(n));
         let mut f = crate::board::Frame::default();
         let mut s = self.state();
-        for i in b.first.min(end)..end {
+        let taken = b.first.min(end)..end;
+        s.newest.push(b.newest.filter(|(i, _)| taken.contains(i)).map(|(i, _)| b.seq0 + i as u64));
+        for i in taken {
             (b.decode)(&b.raw.bytes()[i * b.fb..(i + 1) * b.fb], &mut f);
             crate::drawpipe::draw_frame(&mut s.reference, &self.m, &f, None);
             s.fed += 1;
@@ -169,6 +173,7 @@ fn the_real_workers_publish_the_loop_s_batches_whole() {
             edges: [0; 4],
             off: (0.0, 0.0),
             steps: Vec::new(),
+            newest: Vec::new(),
             fed: 0,
             merged: 0,
         };
@@ -203,7 +208,8 @@ fn the_real_workers_publish_the_loop_s_batches_whole() {
             assert!(s.ph.map[c] == s.reference.map[c], "{}: CH{} is not the picture of each frame drawn", name, c + 1);
             assert!(s.ph.map[c].iter().any(|&x| x > 0), "{}: CH{} drew nothing", name, c + 1);
         }
-        // the newest record of each batch went with it: its copy for the screen's readers is marked drawn
-        assert!(frames.iter().any(|f| f.drawn), "{}: no newest record drawn inside its batch", name);
+        // each batch's newest record went with it, and its copy for the screen's readers, no other, is marked drawn
+        let drawn: Vec<Option<u64>> = frames.iter().filter(|f| f.drawn).map(|f| Some(f.seq)).collect();
+        assert_eq!(s.newest, drawn, "{}: not one drawn newest record per batch", name);
     }
 }
