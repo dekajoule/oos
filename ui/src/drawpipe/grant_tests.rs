@@ -337,36 +337,37 @@ fn a_fresh_arm_in_the_place_of_one_armed_ahead_counts_no_backlog() {
     assert_eq!(Workers::admit(&pipe, ask(1000, 3, false)).map(|(n, _)| n), Some(100), "nothing unclaimed left");
 }
 
-// Break it catches (#998, the locked grant): a batch the admission aims at a step of its own granted only the share
-// left for a batch whose fill and read come between its drawing and the next one's (`STEP_SHARE`): one batch a step
-// then reads seven eighths of what the workers draw (Dots On at the reference view: 26 records a step where the read
-// allows 28). Or the whole step granted to a batch without an aim (no source plan: the board's rule, batches free).
+// Break it catches (#998, the locked grant; the fork yottabytesolutions/oos, v0.2.2, `WindowCycle::limit`): a batch
+// the admission aims at a step of its own granted another share than `LOCKED_SHARE`, three quarters of the step (the
+// whole step left no room for a batch's stage, fold and publish besides its records' drawing: review of #1022), or
+// a batch without an aim (no source plan: the board's rule, batches free) granted another than `STEP_SHARE`.
 #[test]
-fn a_batch_aimed_at_a_step_of_its_own_is_granted_the_whole_step() {
+fn a_batch_aimed_at_a_step_of_its_own_is_granted_the_locked_share() {
     let (pipe, _) = pipe();
     let gen = lock(&pipe.view).gen;
     lock(&pipe.cost).note((gen, None, 0), 1, share_cost(100));
     let admit = |a: crate::board::pipe::Ask| Workers::admit(&pipe, a).map(|(n, _)| n);
     assert!(pipe.steps.read().is_some(), "a published step clock");
-    assert_eq!(admit(ask(1000, 3, true)), Some(100), "aimed: the whole step");
+    assert_eq!(ledger::LOCKED_SHARE, (3, 4));
+    assert_eq!(admit(ask(1000, 3, true)), Some(100), "aimed: three quarters of the step");
     let free = crate::board::pipe::Ask { source: None, ..ask(1000, 3, true) };
-    let share = 100 * ledger::STEP_SHARE.0 / ledger::STEP_SHARE.1;
-    assert_eq!(admit(free), Some(share as u32), "no source plan, no aim: seven eighths");
+    // 100 records in three quarters of the step: 116 in seven eighths
+    assert_eq!(admit(free), Some(116), "no source plan, no aim: seven eighths");
 }
 
 // Break it catches (#998, the thread's drawing in its fills): a locked grant that leaves out the acquisition thread's
 // time for the workers, or counts it whole although the read of the records granted takes from it, or one smaller
-// with it than without. Four workers at 0.625 ms a record over a 30.8 ms step: 197 alone; with 20 ms of the thread's
-// time and no read, 229; with a read of 0.1 ms a record, (123.2 + 20) / 0.725 = 197.5; with a read of 1 ms, the
-// workers' 197 (the thread then has no time left to draw).
+// with it than without. Four workers at 0.625 ms a record over three quarters of a 30.8 ms step: 147 alone; with 20
+// ms of the thread's time and no read, 179; with a read of 0.1 ms a record, (92.4 + 20) / 0.725 = 155; with a read of
+// 1 ms, the workers' 147 (the thread then has no time left to draw).
 #[test]
 fn the_thread_s_time_counts_in_a_locked_grant_less_the_read_of_the_records() {
     let at =
         |help_ns, read_ns| ceiling((ledger::LOCKED_SHARE, help_ns, read_ns), 1000, 5, 4, 30_800_000, Some(625_000), 0);
-    assert_eq!(at(0, 0), Some(197), "the workers alone");
-    assert_eq!(at(20 * MS, 0), Some(229), "the thread's 20 ms, no read");
-    assert_eq!(at(20 * MS, 100_000), Some(197), "less the read of the records");
-    assert_eq!(at(20 * MS, MS), Some(197), "a read that leaves no time: the workers'");
+    assert_eq!(at(0, 0), Some(147), "the workers alone");
+    assert_eq!(at(20 * MS, 0), Some(179), "the thread's 20 ms, no read");
+    assert_eq!(at(20 * MS, 100_000), Some(155), "less the read of the records");
+    assert_eq!(at(20 * MS, MS), Some(147), "a read that leaves no time: the workers'");
 }
 
 /// One millisecond (ns).
@@ -627,46 +628,6 @@ fn a_batch_is_published_whole_once_its_last_share_is_drawn() {
     assert_eq!(merge_once(&pipe), Merged::default(), "published once");
 }
 
-// Break it catches (#998, the owner's choice of 2026-12-09: K equal batches a step, shown together or not at all): one
-// of a step's two batches shown alone when it is whole and the other is not (Dots On on the DHO924S: pictures of 17 or
-// 34 records), the step's picture renewed by it, or the two not shown together once both are whole.
-#[test]
-fn a_step_of_two_batches_shows_both_or_keeps_its_picture() {
-    let (pipe, c, steps) = timed_pipe();
-    let source = Some(crate::board::pipe::Source { record_ns: 0, read_ns: 0 });
-    let two = crate::board::pipe::Ask { source, per_step: 2, ..ask(10, 3, false) };
-    let (a_ask, b_ask) = (Pipe::admit(&pipe, two), Pipe::admit(&pipe, two));
-    let (a, fed_a) = feed_admitted(&pipe, c, 10, a_ask);
-    let mut helper = Helper::default();
-    while pipe.help(&mut helper) {}
-    pipe.help_done(&mut helper);
-    drop(fed_a);
-    let (b, fed_b) = feed_admitted(&pipe, c, 10, b_ask);
-    assert_eq!((a.target, b.target, a.per_step, b.per_step), (Some(11), Some(11), 2, 2), "both meant for step 11");
-    // the step's merge with a whole and b not: the picture held, nothing of a in it
-    steps.set_now(102 * MS);
-    steps.publish(Snapshot { step: 11, next_ns: 134 * MS, period_ns: 33_333_333 });
-    let mut ph = crate::wave::Phosphor::new(970, 448);
-    ph.map[0][7] = 3;
-    let mut renew = crate::wave::Renew::Clear;
-    let held = pipe.merge(&mut ph, None, &mut renew, &mut [0; 4], &mut (0.0, 0.0));
-    assert_eq!((held.frames, renew, ph.map[0][7]), (0, crate::wave::Renew::Clear, 3), "one of two: the picture held");
-    // b whole: both together, 2 x 10 records in one merge
-    while pipe.help(&mut helper) {}
-    pipe.help_done(&mut helper);
-    drop(fed_b);
-    assert_eq!(merge_once(&pipe).frames, 20, "both batches of the step in one picture");
-    assert_eq!(merge_once(&pipe), Merged::default(), "published once");
-    // one a step as before: whole, shown at once
-    let one = crate::board::pipe::Ask { source, ..ask(10, 3, false) };
-    let (_, fed) = feed_admitted(&pipe, c, 10, Pipe::admit(&pipe, one));
-    while pipe.help(&mut helper) {}
-    pipe.help_done(&mut helper);
-    drop(fed);
-    steps.publish(Snapshot { step: 13, next_ns: 168 * MS, period_ns: 33_333_333 });
-    assert_eq!(merge_once(&pipe).frames, 10, "one batch a step: alone");
-}
-
 // Break it catches (#998, option C, review of #1022): a step whose second batch never comes (cancelled, aimed at a
 // later step) shown with its first batch alone, or that batch folded into a newer step's picture (a stale part, some
 // 1.5 times the records), or held for good (`LOST_AFTER` never reached); its records not counted as left out.
@@ -886,27 +847,6 @@ fn a_batch_for_the_next_step_whole_after_this_step_s_merge_waits_for_its_own() {
     steps.set_now(135 * MS);
     steps.publish(Snapshot { step: 12, next_ns: 168 * MS, period_ns: 33_333_333 });
     assert_eq!(merge_once(&pipe).frames, 10, "step 12 shows it");
-}
-
-// Break it catches (#998, option C; review of #1022 at e90140c37, a mutant that survived): a step of two batches, both
-// whole before the merge of the step before their own (the held step reads a batch a step ahead), sent to the screen at
-// once, so the current step's picture showed the next step's records.
-#[test]
-fn a_step_of_two_batches_whole_early_waits_for_its_step() {
-    let (pipe, c, steps) = timed_pipe();
-    let two = crate::board::pipe::Ask { per_step: 2, ..ask(10, 3, false) };
-    let (a_ask, b_ask) = (Pipe::admit(&pipe, two), Pipe::admit(&pipe, two));
-    let (a, fed_a) = feed_admitted(&pipe, c, 10, a_ask);
-    let (b, fed_b) = feed_admitted(&pipe, c, 10, b_ask);
-    assert_eq!((a.target, b.target, a.per_step), (Some(11), Some(11), 2), "both meant for step 11");
-    let mut helper = Helper::default();
-    while pipe.help(&mut helper) {}
-    pipe.help_done(&mut helper);
-    drop((fed_a, fed_b));
-    assert_eq!(merge_once(&pipe).frames, 0, "a merge of step 10: both whole, held for step 11");
-    steps.set_now(102 * MS);
-    steps.publish(Snapshot { step: 11, next_ns: 134 * MS, period_ns: 33_333_333 });
-    assert_eq!(merge_once(&pipe).frames, 20, "step 11 shows both");
 }
 
 // Break it catches (draw-pipeline plan, step 3c: commit each batch once against its own target): two batches published
@@ -1298,12 +1238,12 @@ fn a_write_of_the_step_clock_in_the_way_keeps_the_grant_without_a_target() {
     let (pipe, _, steps) = timed_pipe();
     let admit = || Pipe::admit(&pipe, ask(5000, 3, false)).map(|(n, r)| (n, r.steps()));
     let free = admit();
-    assert_eq!(free, Some((3333, (10, Some(12)))), "a whole step at 10 us a record: past the next start, S+2");
+    assert_eq!(free, Some((2499, (10, Some(12)))), "three quarters of a step at 10 us a record: S+2");
     steps.stall(true);
     let share = "seven eighths of the period published last, no target: the step share of a batch not aimed";
     assert_eq!(admit(), Some((2916, (0, None))), "{}", share);
     steps.stall(false);
-    assert_eq!(admit(), Some((3333, (10, Some(13)))), "aimed again; the step after the last aimed at (#998)");
+    assert_eq!(admit(), Some((2499, (10, Some(13)))), "aimed again; the step after the last aimed at (#998)");
 }
 
 // Break it catches (review of #921; #998): the board's source time with a fill planned in (the fill ends at the
@@ -1330,11 +1270,12 @@ fn the_source_time_is_the_first_record_and_the_read() {
     let later = crate::board::pipe::Source { read_ns: 1_000_000, ..source };
     let ask2 = crate::board::pipe::Ask { source: Some(later), ..ask };
     assert_eq!(Pipe::admit(&pipe, ask2).map(|(_, r)| r.steps()), Some((10, Some(12))));
-    // the period of the snapshot, not another read: a step of 4 us at 10 ns a record grants 400 to a batch aimed at it
+    // the period of the snapshot, not another read: three quarters of a step of 4 us at 10 ns a record grants 300 to a
+    // batch aimed at it
     drop(held);
     cost(10);
     steps.publish(Snapshot { step: 10, next_ns: 101 * MS, period_ns: 4000 });
-    assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(400));
+    assert_eq!(Pipe::admit(&pipe, ask).map(|(n, _)| n), Some(300));
 }
 
 // Break it catches (#998, the locked cadence): two batches admitted in one step aimed at the same step (the 3c merge
@@ -1349,30 +1290,6 @@ fn each_step_is_meant_for_one_batch_and_the_lead_is_smoothed() {
     assert_eq!(ledger.step_for(11, 9_000, one).0, 13);
     assert_eq!(ledger.step_for(20, 9_000, one).0, 20, "a later step as asked: none skipped beyond it");
     assert_eq!(ledger.step_for(21, 9_000, one).0, 21);
-}
-
-// Break it catches (#998, K batches a step): a third batch aimed at a step that has its two, or the second of a step
-// not aimed at it; the first of two not half a step earlier than the second (their reads at one slot, so that the
-// second reads late or not in its step), or a later step not as asked.
-#[test]
-fn two_batches_a_step_are_meant_for_it_half_a_step_apart() {
-    let ledger = Ledger::new();
-    let two = (2, 30_000);
-    assert_eq!(ledger.step_for(11, 8_000, two), (11, 8_000 + 15_000), "the first of step 11: half a step earlier");
-    assert_eq!(ledger.step_for(11, 8_000, two), (11, 8_000), "the second of step 11");
-    assert_eq!(ledger.step_for(11, 8_000, two), (12, 8_000 + 15_000), "step 11 has its two: the first of 12");
-    assert_eq!(ledger.step_for(12, 8_000, two), (12, 8_000), "the second of 12");
-    assert_eq!(ledger.step_for(20, 8_000, two), (20, 8_000 + 15_000), "a later step as asked, its first");
-    assert_eq!(ledger.step_for(20, 8_000, (1, 30_000)), (21, 8_000), "one a step from now: the next step");
-    assert_eq!(ledger.step_for(21, 8_000, two), (22, 8_000 + 15_000), "two again: a step of its own, its first");
-    // the second of a step whose own target is the step after joins it (the step's two together, late), one later
-    // still starts a step
-    assert_eq!(ledger.step_for(23, 8_000, two), (22, 8_000), "the second joins step 22, a step late");
-    assert_eq!(ledger.step_for(24, 8_000, two), (24, 8_000 + 15_000));
-    assert_eq!(ledger.step_for(26, 8_000, two), (26, 8_000 + 15_000), "two steps past: a step of its own");
-    let three = Ledger::new();
-    let k3: Vec<_> = (0..4).map(|_| three.step_for(5, 9_000, (3, 30_000))).collect();
-    assert_eq!(k3, [(5, 29_000), (5, 19_000), (5, 9_000), (6, 29_000)], "three a step, a third apart");
 }
 
 /// `pipe()` showing the software Average.

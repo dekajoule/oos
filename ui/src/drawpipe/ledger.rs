@@ -385,14 +385,15 @@ pub const STEP_SHARE: (u64, u64) = (7, 8);
 
 /// The share of a screen step a locked batch's drawing may fill (`ceiling`): one aimed at a step of its own
 /// (`Ledger::step_for`, the source's deadline worked back by its drawing; #998). Its fill and read do not come between
-/// its drawing and the next batch's: the board reads the next one at its slot while the workers draw this one, so the
-/// way besides the drawing that `STEP_SHARE` leaves room for is not in the workers' step. With seven eighths, one
-/// batch a step drew seven eighths of what the workers can: Dots On at the reference view 26 records a step (844 a
-/// second on the DHO924S, 2026-12-08), where the read allows 28.
-pub const LOCKED_SHARE: (u64, u64) = (1, 1);
+/// its drawing and the next batch's: the board reads the next one at its slot while the workers draw this one. Three
+/// quarters, as the fork yottabytesolutions/oos budgets a batch (fumingcaps, release v0.2.2, `WindowCycle::limit`):
+/// the grant left out the work of a batch besides its records' drawing (its stage, fold and publish), and a whole step
+/// granted left no room for it nor for the drawing's scatter (review of #1022).
+pub const LOCKED_SHARE: (u64, u64) = (3, 4);
 
-/// Most batches a locked step takes (`Ask::per_step`; the board's `ReadCost::split` asks for at most as many).
-pub const PER_STEP_MAX: u64 = 3;
+/// Most batches a locked step takes (`Ask::per_step`; the board's `ReadCost::split` asks for at most as many): one,
+/// whose fill the board ends at its slot by the time.
+pub const PER_STEP_MAX: u64 = 1;
 
 /// The share of a step for each of a locked step's `per_step` batches (`Ask::per_step`): `LOCKED_SHARE` split K ways.
 pub fn locked_share(per_step: u32) -> (u64, u64) {
