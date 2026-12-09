@@ -3,10 +3,10 @@
 """Closing the card (docs/boot.md, "Closing the card"): oos-data-close and oos-usb's answer, with fake mount, umount,
 sync and sleep, a mount table of their own and a fake USB disk. No card, no stick, no scope."""
 import os
+import select
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -16,7 +16,8 @@ SLEEP = shutil.which("sleep")
 
 # The mount table is $OOS_PROC/mounts; each fake edits it as the real one would change. UMOUNT_STATUS=1 makes the
 # stick busy (a lazy unmount still detaches it), REMOUNT_STATUS=1 the card. UMOUNT_HANGS=1 makes the stick's unmount
-# hang until the test ends ($DIR/release); a lazy one still detaches it.
+# hang until the test releases it ($DIR/release); a lazy one still detaches it. Left alone it ends after 120 s at the
+# earliest, later than the test gives up on oos-usb, so oos-usb cannot pass by waiting for it.
 FAKES = {
     "timeout": 'shift\nexec "$@"',
     "sync": "exit 0",
@@ -25,7 +26,7 @@ FAKES = {
 echo "umount $lazy $1" >> "$DIR/trace"
 if [ -z "$lazy" ] && [ -n "${UMOUNT_HANGS:-}" ]; then
 	n=0
-	while [ ! -e "$DIR/release" ] && [ $n -lt 600 ]; do "$REAL_SLEEP" 0.05; n=$((n + 1)); done
+	while [ ! -e "$DIR/release" ] && [ $n -lt 2400 ]; do "$REAL_SLEEP" 0.05; n=$((n + 1)); done
 	exit 1
 fi
 [ -z "$lazy" ] && [ "${UMOUNT_STATUS:-0}" != 0 ] && exit 1
@@ -39,8 +40,8 @@ remount,ro|remount,rw)
 *) echo "$5 $6 $2 rw 0 0" >> "$OOS_PROC/mounts" ;;
 esac""",
     # oos-usb's rounds: the second one asks for the close, the third (ROUNDS) ends the loop. Its waits for an unmount
-    # (0.1 s) are real ones, bounded by OOS_USB_WAIT
-    "sleep": r"""[ "$1" = 0.1 ] && exec "$REAL_SLEEP" "$1"
+    # (0.1 s) are real ones, counted in $DIR/waits and bounded by OOS_USB_WAIT
+    "sleep": r"""[ "$1" = 0.1 ] && { echo >> "$DIR/waits"; exec "$REAL_SLEEP" "$1"; }
 n=$(( $(cat "$DIR/rounds" 2>/dev/null || echo 0) + 1 )); echo $n > "$DIR/rounds"
 [ $n = 2 ] && : > "$OOS_TMP/oos-closing"
 [ $n -ge "${ROUNDS:-3}" ] && kill $PPID
@@ -59,8 +60,6 @@ class Fixture(unittest.TestCase):
             path = d / "bin" / name
             path.write_text("#!/bin/sh\n" + body + "\n")
             path.chmod(0o755)
-        # a hanging fake umount ends before the directory goes
-        self.addCleanup((d / "release").write_text, "")
         # a generous bound for an unmount that ends: the fakes are slow only on a loaded host
         self.env = dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", DIR=str(d), OOS_TMP=str(d / "tmp"),
                         OOS_DATA=str(d / "oos"), OOS_USB=str(d / "usb"), OOS_PROC=str(d / "proc"),
@@ -142,8 +141,20 @@ class Close(Fixture):
 
 class UsbAnswer(Fixture):
     def usb(self, **env):
-        r = subprocess.run(["sh", str(BIN / "oos-usb")], env=dict(self.env, **env), capture_output=True, text=True,
-                           timeout=30)
+        """Runs oos-usb and returns once every process it started has ended: they all inherit the write end of a pipe,
+        so its end of file comes after their last change to the mount table and the trace."""
+        ended, held = os.pipe()
+        try:
+            try:
+                r = subprocess.run(["sh", str(BIN / "oos-usb")], env=dict(self.env, **env), capture_output=True,
+                                   text=True, timeout=60, pass_fds=(held,))
+            finally:
+                # oos-usb has returned (or was given up): only now does a hanging unmount end
+                os.close(held)
+                (self.d / "release").write_text("")
+                self.assertTrue(select.select([ended], [], [], 60)[0], "a process started by oos-usb does not end")
+        finally:
+            os.close(ended)
         trace = (self.d / "trace").read_text().splitlines() if (self.d / "trace").exists() else []
         answer = self.d / "tmp/oos-usb.closed"
         return r.stdout, trace, answer.read_text().strip() if answer.exists() else None
@@ -166,16 +177,11 @@ class UsbAnswer(Fixture):
     # the stick mounted), or a later round turning the answer into `idle`
     def test_an_unmount_that_hangs_is_given_up_within_the_bound_and_answered_as_detached(self):
         self.mounts(False)
-        started = time.monotonic()
-        out, _, answer = self.usb(UMOUNT_HANGS="1", OOS_USB_WAIT="2", ROUNDS="4")
-        self.assertLess(time.monotonic() - started, 20, "the hanging unmount is not waited for")
+        out, trace, answer = self.usb(UMOUNT_HANGS="1", OOS_USB_WAIT="2", ROUNDS="4")
         self.assertIn("oos-usb: closing: sda1 not unmounted within 0.2 s, detached", out)
+        self.assertEqual(len((self.d / "waits").read_text().splitlines()), 2, "given up after OOS_USB_WAIT waits")
         self.assertEqual(answer, "detached")
-        # the lazy unmount runs in the background as well
-        for _ in range(200):
-            if f"umount 1 {self.d}/usb" in (self.d / "trace").read_text().splitlines():
-                break
-            time.sleep(0.05)
+        self.assertIn(f"umount 1 {self.d}/usb", trace)
         self.assertNotIn(f" {self.d}/usb ", (self.d / "proc/mounts").read_text(), "the stick is detached")
 
 
