@@ -1036,6 +1036,8 @@ fn average_folds_the_queued_frames_and_draws_one_trace() {
     assert!(ui.ph.map[0] == one.map[0], "the picture holds more than the averaged trace");
     // and it is graded as one trace: the folded frames count as acquired, not in the grading (`picture_ref`)
     assert_eq!(ui.grade.frames, 1);
+    // and the picture adds that one record, not the folded frames (`:SYSTem:PIPeline:PICTures?`)
+    assert_eq!(ui.counts.picture_records, Some(1));
 }
 
 /// The software Average starts over at a new view (time base, delay, vertical scale, offset), as a plain mean of its

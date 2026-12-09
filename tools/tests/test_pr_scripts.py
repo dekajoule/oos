@@ -148,17 +148,20 @@ class PullRequests(unittest.TestCase):
                                                          ("compare-calibrated", calibrated),
                                                          ("compare-live", live)) if keep]}))
 
-    def run_tool(self, tool, tries="1", ok=True, dry=True, args=None):
+    def run_tool(self, tool, tries="1", ok=True, dry=True, args=None, co=None):
         env = dict(os.environ, PATH=f"{self.dir / 'bin'}:{os.environ['PATH']}", FAKE_GH=str(self.dir),
                    OOS_REPO="owner/oos", OOS_API_TRIES=tries, OOS_API_WAIT="0")
+        env.pop("OOS_CO_MAINTAINERS", None)
+        if co is not None:
+            env["OOS_CO_MAINTAINERS"] = co
         args = args or (["--dry", "7"] if dry else ["7"])
         out = subprocess.run(["sh", str(ROOT / "tools" / tool), *args], env=env, capture_output=True, text=True)
         self.assertEqual(out.returncode == 0, ok, out.stderr)
         self.stderr = out.stderr
         return out.stdout
 
-    def gate(self):
-        return {l.split()[0]: l.split()[1] for l in self.run_tool("pr-gate.sh").splitlines()}
+    def gate(self, co=None):
+        return {l.split()[0]: l.split()[1] for l in self.run_tool("pr-gate.sh", co=co).splitlines()}
 
     def labels(self):
         return set(self.run_tool("pr-labels.sh").split(":", 1)[1].split())
@@ -329,6 +332,81 @@ class PullRequests(unittest.TestCase):
         self.assertEqual(self.gate()["owner"], "pending", "a dismissed approval")
         self.pull(["ui/src/ui.rs"], author="Copilot", bot=True)
         self.assertEqual(self.gate()["owner"], "pending", "a bot that is not Dependabot")
+
+    def test_a_co_maintainers_own_pull_request(self):
+        co = "helper, Mate"
+        self.pull(["hal/src/dho/seq.rs", ".github/workflows/ci.yml"], author="mate")
+        gate = self.gate(co)
+        self.assertEqual(gate["owner"], "success", "a co-maintainer's own")
+        self.assertIn("pull request of a co-maintainer (OOS_CO_MAINTAINERS)", self.run_tool("pr-gate.sh", co=co))
+        self.assertEqual((gate["waited"], gate["unit"], gate["review"]), ("pending", "pending", "pending"),
+                         "the wait, the unit and Copilot's review stay as for anybody")
+        self.assertEqual(self.gate("helper,MATE")["owner"], "success", "logins without regard to case")
+        self.assertEqual(self.gate(" helper\tmate ")["owner"], "success", "separated by spaces")
+        self.pull(["ui/src/ui.rs"], author="Mate", labels=["hold"])
+        self.assertEqual(self.gate(co)["owner"], "pending", "held")
+        self.pull(["ui/src/ui.rs"], author="mate", fork=True)
+        self.assertEqual(self.gate(co)["owner"], "pending", "from a fork, whatever the name")
+        self.pull(["ui/src/ui.rs"], author="mate", reviews=[("owner", "CHANGES_REQUESTED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "the maintainer asked for changes of this commit")
+        self.pull(["ui/src/ui.rs"], author="someone")
+        self.assertEqual(self.gate(co)["owner"], "pending", "somebody not listed")
+        for name in ("mat", "mate2", "matey", "helper-mate"):
+            self.pull(["ui/src/ui.rs"], author=name)
+            self.assertEqual(self.gate(co)["owner"], "pending", f"{name}: the whole login, not a part")
+        self.pull(["ui/src/ui.rs"], author="mate")
+        for value in (None, "", " , ", ",\t,\n"):  # no login: the answer and its text are those without the variable
+            self.assertIn("owner   pending  needs the maintainer's approving review of this commit\n",
+                          self.run_tool("pr-gate.sh", co=value), repr(value))
+
+    def test_the_blocked_text_names_who_can_have_asked(self):
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("owner", "CHANGES_REQUESTED", "abc")])
+        for value in (None, "", " , ", ",\t,\n"):  # no co-maintainer listed: the maintainer alone, still pending
+            out = self.run_tool("pr-gate.sh", co=value)
+            self.assertIn("owner   pending  changes requested on this commit by the maintainer\n", out, repr(value))
+            self.assertEqual(self.gate(value)["owner"], "pending", repr(value))
+        for value in ("mate", "helper, Mate"):
+            out = self.run_tool("pr-gate.sh", co=value)
+            self.assertIn("owner   pending  changes requested on this commit by the maintainer or a co-maintainer\n",
+                          out, repr(value))
+            self.assertEqual(self.gate(value)["owner"], "pending", repr(value))
+
+    def test_a_co_maintainers_approval(self):
+        co = "mate"
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("Mate", "APPROVED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "success", "a co-maintainer approved this commit")
+        self.assertIn("approved by a co-maintainer (OOS_CO_MAINTAINERS)", self.run_tool("pr-gate.sh", co=co))
+        self.assertEqual(self.gate()["owner"], "pending", "not without the variable")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("mate", "APPROVED", "older")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "an approval of an older commit")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("helper", "APPROVED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "an approval by somebody not listed")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("mate", "APPROVED", "abc"), ("owner", "CHANGES_REQUESTED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "the maintainer asked for changes of this commit")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("owner", "APPROVED", "abc"), ("mate", "CHANGES_REQUESTED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "a co-maintainer asked for changes of this commit")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("mate", "CHANGES_REQUESTED", "abc"), ("mate", "APPROVED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "success", "the last review counts")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("mate", "APPROVED", "abc"), ("mate", "COMMENTED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "success", "a reply to a thread after the approval (#333)")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("mate", "APPROVED", "abc"), ("mate", "DISMISSED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "a dismissed approval")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, labels=["hold"], reviews=[("mate", "APPROVED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "held")
+
+    def test_the_gate_workflows_pass_the_co_maintainers(self):
+        # a run without them would set `owner` back to pending
+        for name in ("gate.yml", "gate-review.yml"):
+            steps = (ROOT / ".github" / "workflows" / name).read_text().split("\n      - ")
+            runs = [step for step in steps if re.search(r"^\s+(run: |)tools/pr-gate\.sh ", step, re.M)]
+            self.assertTrue(runs, f"{name} runs the gate")
+            for step in runs:
+                self.assertIn("OOS_CO_MAINTAINERS: ${{ vars.OOS_CO_MAINTAINERS }}", step, f"{name}: {step[:60]}")
 
     def test_the_development_agents_pull_request(self):
         self.pull(["ui/src/ui.rs"], author=AGENT, bot=True, title="Lints: x in ui")

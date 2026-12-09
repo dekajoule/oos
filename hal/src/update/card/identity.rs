@@ -60,6 +60,23 @@ mod tests {
     }
 
     #[test]
+    fn controller_resolves_aliased_sysfs_device() {
+        let root = std::env::temp_dir().join(format!("oos-card-controller-alias-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let expected = crate::target::ACTIVE.card_controller;
+        let device = root.join(format!("{expected}.mmc/mmc_host/mmc1/mmc1:0001"));
+        let block = device.join("block/mmcblk1");
+        fs::create_dir_all(&block).unwrap();
+        symlink("../..", block.join("device")).unwrap();
+        let sys = root.join("179:8");
+        symlink(&block, &sys).unwrap();
+
+        let verdict = controller(&sys, expected);
+        fs::remove_dir_all(root).unwrap();
+        verdict.unwrap();
+    }
+
+    #[test]
     fn controller_identity_ignores_names_and_refuses_partitions_and_lookalikes() {
         let root = std::env::temp_dir().join(format!("oos-card-identity-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();

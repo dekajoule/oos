@@ -264,7 +264,9 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    in between; while an install, a rollback or the watcher holds it, the card's copy stays as well.
    `touch /tmp/oos-ui.off` before stopping oos-ui keeps it off.
 4c. `oos-update boot` ([update.md](update.md)), early in rcS: finishes a staged kexec install from the rollback
-   region or reconciles an interrupted completion before counting a trial; staged candidates are never rollback images.
+   region or reconciles an interrupted completion before counting a trial. A complete image keeps the stock selection
+   from the early disarm. If recovery needs rewriting, rollback selects stock before writing and can select OOS after
+   verified read-back of the previous image. Staged candidates are never rollback images.
    Otherwise counts the start of an image on trial; one that already started once
    without confirmation is rolled back here. After oos-ui: `oos-update watch` in the background confirms the trial
    (oos-ui 20 s stable + start-up finished) or writes the previous image back.

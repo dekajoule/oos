@@ -16,6 +16,8 @@ pub struct Kernels {
     pub word_extremes: WordExtremes,
     /// `lane_extremes`
     pub lane_extremes: LaneExtremes,
+    /// `correct_lane`
+    pub correct_lane: CorrectLane,
     /// `average`
     pub average: fn(&mut [f32], &[f32], f32),
     /// `dot16_fixed`
@@ -30,6 +32,9 @@ pub type WordExtremes = fn(&[u16], usize, usize, usize, usize) -> (u16, u16);
 /// The kernel `lane_extremes`: (words, stride, a, b, lo, hi).
 pub type LaneExtremes = fn(&[u16], usize, usize, usize, &mut [u16], &mut [u16]);
 
+/// The kernel `correct_lane`: (words, stride, lane, offsets in sample order).
+pub type CorrectLane = fn(&mut [u16], usize, usize, &[i32; 8]);
+
 /// The kernel `dot16_fixed`: (samples, taps) to their dot product.
 pub type Dot16Fixed = fn(&[i16; TAPS], &[i16; TAPS]) -> i32;
 
@@ -37,7 +42,8 @@ pub type Dot16Fixed = fn(&[i16; TAPS], &[i16; TAPS]) -> i32;
 pub type Dot16Fixed2 = fn([&[i16; TAPS]; 2], [&[i16; TAPS]; 2]) -> [i32; 2];
 
 /// Every kernel as its reference.
-pub const REFERENCE: Kernels = Kernels { min_max, word_extremes, lane_extremes, average, dot16_fixed, dot16_fixed2 };
+pub const REFERENCE: Kernels =
+    Kernels { min_max, word_extremes, lane_extremes, correct_lane, average, dot16_fixed, dot16_fixed2 };
 
 /// Minimum and maximum of `s`, NaN skipped (`f32::min`/`max`); (inf, -inf) when empty or all NaN.
 ///
@@ -84,6 +90,16 @@ pub fn lane_extremes(w: &[u16], stride: usize, a: usize, b: usize, lo: &mut [u16
             *l = (*l).min(x);
             *h = (*h).max(x);
         }
+    }
+}
+
+/// Subtract the repeating eight offsets from one lane of interleaved unsigned codes, clamping to the code range.
+/// Group k uses offsets[k % 8], including a final cut group if it contains the lane. Other lanes are untouched.
+/// Panics unless lane < stride. A family version gives identical output.
+pub fn correct_lane(w: &mut [u16], stride: usize, lane: usize, offsets: &[i32; 8]) {
+    assert!(lane < stride);
+    for (k, x) in w.iter_mut().skip(lane).step_by(stride).enumerate() {
+        *x = (*x as i32).saturating_sub(offsets[k % 8]).clamp(0, 65535) as u16;
     }
 }
 
@@ -138,6 +154,31 @@ pub fn dot16_fixed2(s: [&[i16; TAPS]; 2], w: [&[i16; TAPS]; 2]) -> [i32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correction_clamps_only_the_selected_lane() {
+        let offsets = [i32::MIN, i32::MAX, -1, 1, 0, 7, -7, 2];
+        for stride in 1..=4 {
+            for lane in 0..stride {
+                for n in 0..=17 * stride {
+                    let mut w: Vec<u16> = (0..n).map(|i| [0, 65535, 100][i % 3]).collect();
+                    let expected: Vec<u16> = w
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &x)| {
+                            if i % stride == lane {
+                                (x as i64 - offsets[(i / stride) % 8] as i64).clamp(0, 65535) as u16
+                            } else {
+                                x
+                            }
+                        })
+                        .collect();
+                    correct_lane(&mut w, stride, lane, &offsets);
+                    assert_eq!(w, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn min_max_skips_nan_and_names_the_empty_case() {

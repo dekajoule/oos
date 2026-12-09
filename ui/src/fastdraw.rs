@@ -399,9 +399,9 @@ pub mod whole {
     /// (one scattered read-modify-write per pixel, a row apart in memory) when the spans are short, or row by row over the
     /// rows the frame touches (a vectorised pass that adds `wgt` where the row lies in a column's span) when they are long:
     /// a noisy or fast signal at 100 samples per column covers tens of rows in every column, and the scattered writes
-    /// were three quarters of the time.
-    pub fn deposit(map: &mut [u16], w: usize, h: usize, v: &[f32], m: &Map, wgt: u16) {
-        deposit_from(map, 0..w, h, v, m, wgt);
+    /// were three quarters of the time. Returns the rows it added to (empty: none), for the drawers' dirty fold.
+    pub fn deposit(map: &mut [u16], w: usize, h: usize, v: &[f32], m: &Map, wgt: u16) -> Range<usize> {
+        deposit_from(map, 0..w, h, v, m, wgt)
     }
 
     /// `deposit` straight from a frame's read-out words (`Codes`): the same picture, without the f32 copy of the channel.
@@ -409,6 +409,11 @@ pub mod whole {
     #[cfg(test)]
     pub fn deposit_codes(map: &mut [u16], w: usize, h: usize, v: &Codes, m: &Map, wgt: u16) {
         deposit_from(map, 0..w, h, v, m, wgt);
+    }
+
+    /// The rows `rmin..=rmax` of what `spans` drew (`Used`), as a range; empty without it.
+    fn rows_of(used: Option<Used>) -> Range<usize> {
+        used.map_or(0..0, |(_, _, rmin, rmax, _)| rmin..rmax + 1)
     }
 
     /// The samples of one channel as `deposit` needs them: their number, the extremes of a range and one sample.
@@ -504,14 +509,24 @@ pub mod whole {
         (lo, hi)
     }
 
-    /// `deposit` of the global columns `cols` into `map`, a band of them (`cols.len()` wide, `h` high).
-    fn deposit_from<S: Samples + ?Sized>(map: &mut [u16], cols: Range<usize>, h: usize, v: &S, m: &Map, wgt: u16) {
+    /// `deposit` of the global columns `cols` into `map`, a band of them (`cols.len()` wide, `h` high); the rows it
+    /// added to.
+    fn deposit_from<S: Samples + ?Sized>(
+        map: &mut [u16],
+        cols: Range<usize>,
+        h: usize,
+        v: &S,
+        m: &Map,
+        wgt: u16,
+    ) -> Range<usize> {
         SPANS.with(|sp| {
             let sp = &mut *sp.borrow_mut();
-            if let Some(used) = spans(v, m, cols.clone(), h, sp) {
+            let used = spans(v, m, cols.clone(), h, sp);
+            if let Some(used) = used {
                 add_spans(map, cols.start, cols.len(), sp, used, wgt);
             }
-        });
+            rows_of(used)
+        })
     }
 
     /// One channel of a read-out for `deposit_lanes`: its words (`codes`) and where it lands (`map`).
@@ -533,15 +548,26 @@ pub mod whole {
     /// of samples and the horizontal mapping (`ti`, `x_per_sample`, `x0`: one frame on one screen); where they do not,
     /// the words are not aligned (`Codes::words`), a lane's word lies outside its group or one channel is drawn alone,
     /// each channel takes its own `deposit_codes`.
-    pub fn deposit_lanes(maps: &mut [Vec<u16>], w: usize, h: usize, lanes: &[Option<Lane>], wgt: u16) {
-        deposit_lanes_band(maps, 0..w, h, lanes, wgt);
+    pub fn deposit_lanes(maps: &mut [Vec<u16>], w: usize, h: usize, lanes: &[Option<Lane>], wgt: u16) -> LaneRows {
+        deposit_lanes_band(maps, 0..w, h, lanes, wgt)
     }
+
+    /// The rows `deposit_lanes` added to in each map, by index (empty: none): at most `NCH` maps.
+    pub type LaneRows = [Range<usize>; crate::model::NCH];
 
     /// `deposit_lanes` of the global columns `cols` only, into `maps` that hold that band (`cols.len()` wide, `h`
     /// high; draw-pipeline plan, step 6): the sample boundaries, joins and rows of the whole picture in those columns,
     /// so bands that partition the width put together are `deposit_lanes` over it, pixel for pixel. A lane's mapping
     /// stays the whole picture's (`x0` not shifted by the band: a shifted projection rounds its boundaries on its own).
-    pub fn deposit_lanes_band(maps: &mut [Vec<u16>], cols: Range<usize>, h: usize, lanes: &[Option<Lane>], wgt: u16) {
+    pub fn deposit_lanes_band(
+        maps: &mut [Vec<u16>],
+        cols: Range<usize>,
+        h: usize,
+        lanes: &[Option<Lane>],
+        wgt: u16,
+    ) -> LaneRows {
+        debug_assert!(lanes.len() <= crate::model::NCH, "the rows of at most NCH maps are returned");
+        let mut rows: LaneRows = Default::default();
         let mut on = lanes.iter().flatten();
         let first = on.next();
         let shared = first.and_then(|f| {
@@ -561,24 +587,27 @@ pub mod whole {
             (whole && two && on.all(same)).then_some(words)
         });
         let Some(words) = shared else {
-            for (map, l) in maps.iter_mut().zip(lanes) {
+            for ((map, l), r) in maps.iter_mut().zip(lanes).zip(rows.iter_mut()) {
                 if let Some(l) = l {
-                    deposit_from(map, cols.clone(), h, &l.codes, &l.map, wgt);
+                    *r = deposit_from(map, cols.clone(), h, &l.codes, &l.map, wgt);
                 }
             }
-            return;
+            return rows;
         };
         LANES.with(|sp| {
             let sp = &mut *sp.borrow_mut();
             sp.resize_with(lanes.len(), Spans::default);
             let mut used = [None; LANES_MAX];
             lane_spans(words, lanes, cols.clone(), h, sp, &mut used);
-            for (((map, l), sp), used) in maps.iter_mut().zip(lanes).zip(sp.iter()).zip(used) {
+            for ((((map, l), sp), used), r) in maps.iter_mut().zip(lanes).zip(sp.iter()).zip(used).zip(rows.iter_mut())
+            {
                 if let (Some(_), Some(used)) = (l, used) {
                     add_spans(map, cols.start, cols.len(), sp, used, wgt);
+                    *r = rows_of(Some(used));
                 }
             }
         });
+        rows
     }
 
     /// The spans of `deposit_lanes_band` (each lane's as `spans` works them out of its `Codes`) into `sp`, by lane
@@ -1443,7 +1472,9 @@ pub mod whole {
                         crate::perfguard::ROUNDS,
                         33,
                         || deposit_reference(&mut ma, w, h, &v, &m, 1),
-                        || deposit(&mut mb, w, h, &v, &m, 1),
+                        || {
+                            deposit(&mut mb, w, h, &v, &m, 1);
+                        },
                     );
                     let r = new.as_secs_f64() / old.as_secs_f64();
                     worst = worst.max(r);

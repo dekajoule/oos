@@ -1116,7 +1116,7 @@ mod tests {
     /// A message type a peer may not send in its role is answered with an error, or a fatal error before
     /// initialisation, and never reaches the interpreter or changes the role.
     #[test]
-    fn a_message_of_the_wrong_type_is_rejected() {
+    fn hostile_a_message_of_the_wrong_type_is_rejected() {
         for typ in [0xFEu8, ERROR, FATAL_ERROR, INITIALIZE_RESPONSE] {
             let (out, p) = feed(Role::Sync, typ, 0, b"*IDN?");
             assert_eq!(sent(&out), vec![encode(ERROR, ERR_TYPE, 0, b"")], "type {typ}");
@@ -1132,7 +1132,7 @@ mod tests {
 
     /// Anything but an initialisation before the connection has a role is fatal and closes it.
     #[test]
-    fn a_message_before_initialisation_is_fatal() {
+    fn hostile_a_message_before_initialisation_is_fatal() {
         for typ in [DATA, DATA_END, DEVICE_CLEAR_COMPLETE, ASYNC_LOCK, ASYNC_STATUS_QUERY, 0xFE] {
             let (out, p) = feed(Role::New, typ, 0, b"*IDN?\n");
             assert_eq!(sent(&out), vec![encode(FATAL_ERROR, FATAL_BAD_INIT, 0, b"")], "type {typ}");
@@ -1143,7 +1143,7 @@ mod tests {
     /// A second initialisation, an asynchronous one for a session that is not open, and an initialisation that
     /// asks for another sub-address or an older version are refused without a state change.
     #[test]
-    fn out_of_order_initialisation_is_refused() {
+    fn hostile_out_of_order_initialisation_is_refused() {
         let (out, p) = feed(Role::Sync, INITIALIZE, 0x0100_0000, b"hislip0");
         assert_eq!(sent(&out), vec![encode(ERROR, ERR_TYPE, 0, b"")]);
         assert!(p.role == Role::Sync);
@@ -1162,7 +1162,7 @@ mod tests {
     /// Program data that adds up past the limit is refused with an error, and what was collected is dropped, so
     /// a peer cannot make the server hold more than MAX_PAYLOAD.
     #[test]
-    fn pending_data_over_the_limit_is_dropped() {
+    fn hostile_pending_data_over_the_limit_is_dropped() {
         let mut p = peer(Role::Sync);
         let mut live = vec![Live { id: 1, max_payload: MAX_PAYLOAD }];
         let mut next = 2u16;

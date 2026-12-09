@@ -17,7 +17,8 @@ What ran on which unit (details under Evidence):
 At 1 us/div and slower a frame holds more samples than the screen has columns. Without compression every sample is
 read, decoded and deposited. In an eligible view the FPGA's play chain (0x1170, `seq::Settings::compress` = k) sends
 min/max pairs at one point per k samples, targeting `POINTS_PER_COLUMN` = 4 points (two pairs) per screen column,
-from k = `K_MIN` = 12 (below it every sample is read, see "When it is on").
+from k = `K_MIN` = 12, or from `K_MIN_LARGE` = 7 where a raw frame is large (below it every sample is read, see
+"When it is on").
 The samples per column are those of the time/div on screen: with the fine time base the record is that of the step
 above, and k follows the screen (4 us/div, 1 ch, 1.25 GSa/s: k = 12, 4.2 points per column; at 2.1 us/div the
 screen's k = 6 is below `K_MIN`, where the 5 us step's k = 15 gave 1.75 points per column and the frames left the
@@ -32,7 +33,9 @@ carries roughly k times the payload of a compressed record. For CH1 at 10 us/div
 | 2 us/div, 1 ch | 28 k at 1.25 GSa/s | 6, below `K_MIN`: 1 | 56 k (raw) | 71 |
 | 5 us/div, 1 ch | 70 k at 1.25 GSa/s | 15 | 141 k -> 9.4 k | 28 -> 427 |
 | 10 us/div, 1 ch | 100 k at 625 MSa/s | 15 | 200 k -> 13.3 k | 20 -> 300 |
+| 5 us/div, 2 ch | 70 k at 625 MSa/s | 7, large frame | 141 k -> 20 k | 28 -> 199 |
 | 10 us/div, 2 ch | 70 k at 625 MSa/s | 15 | 281 k -> 18.8 k | 14 -> 213 |
+| 10 us/div, 4 ch | 35 k at 312.5 MSa/s | 7, large frame | 281 k -> 40 k | 14 -> 99 |
 | 50 us/div, 1 ch | 100 k at 156 MSa/s | 19 | 200 k -> 10.5 k | 20 -> 380 |
 | 100 us/div and slower, 1 ch | 100 k at 62.5 MSa/s or less | not `gains`: 1 | 200 k (raw) | 20 |
 | 1 ms/div, 1 ch, 1 M | 1 M at 62.5 MSa/s | 156 | 2 M -> 12.8 k | 2 -> the frame ring |
@@ -60,8 +63,10 @@ All of these (`board::policy::compress::allowed`, `hw::live_compress`):
   take the software trigger level from the frame's samples);
 - the UI's own readers are off: protocol watch and XY publish `Shared::needs_raw`, which the acquisition thread
   honours (`hw::raw_for_ui`);
-- at least `K_MIN` = 12 (48 samples per column), record at most `MAX_DEPTH` = 1 M points. Deeper records keep the
-  deep-memory read of `hw::batch_plan` (screen window raw, or the whole record compressed to ~625 k points);
+- at least `K_MIN` = 12 (48 samples per column), or `K_MIN_LARGE` = 7 (28 samples per column) where a raw frame is
+  at least `LARGE_FRAME_BYTES` = 125 kB (`compress::k_min`: a 4 MB batch read holds at most 32 of them); record at
+  most `MAX_DEPTH` = 1 M points. Deeper records keep the deep-memory read of `hw::batch_plan` (screen window raw, or
+  the whole record compressed to ~625 k points);
 - it gains (`board::policy::compress::gains`, "Where it gains" below): the record comes in faster than the raw read
   carries it (2 bytes a sample of each played channel x the sample rate above `READ_BOUND_BYTES_PER_S`, 200 MB/s), or
   the raw record is longer than the frame checks decode (`CHECKED_POINTS_MAX`, 100 k points per channel).
@@ -72,8 +77,24 @@ the record (assumed); only the payload shrinks, by k. On the DHO924S (2026-12-07
 with compression on against `acq.compress = off`) k 3 lost 20 % (1 ch, 1 us/div, 14 k points: 5,698 against 7,091)
 and k 15 gained 56 % (2 ch, 10 us/div, 70 k points: 760 against 486). With `K_MIN` = 2 every k from 3 up compressed.
 12 keeps every view of k 15 and more and the 2 and 10 ms/div steps (k 12, 100 k points: 8 % of the raw payload against
-k 15's 7 %); it reads raw the short records of k 3 to 7 (1 ch 1 and 2 us/div, 2 ch 2 and 5 us/div, 4 ch 5 and
-10 us/div) until a sweep shows them gaining. A factor of 12 or more comes with at least 48 k samples on the screen.
+k 15's 7 %); it reads raw the short records of k 3 to 6 (1 ch 1 and 2 us/div, 2 ch 2 us/div, 4 ch 5 us/div) until a
+sweep shows them gaining. A factor of 12 or more comes with at least 48 k samples on the screen. 2 ch 5 us/div and
+4 ch 10 us/div (k 7) have large raw frames and compress from `K_MIN_LARGE` (below).
+
+Why `K_MIN_LARGE` is 7 for large raw frames: what a compressed batch costs is paid per batch, what it buys is frames
+per batch read. A short record already fills a batch read with many raw frames (1 ch 1 us/div: 28 kB, 142 a batch),
+and k 3 lost there. A large one leaves few (4 ch 10 us/div: 281 kB, 14 a batch; 2 ch 5 us/div: 141 kB, 28), each
+with the batch's fixed costs. The fork's release v0.2.2 (`K_MIN` 2) compressed 4 ch 10 us/div at k 7 and used 887
+records/s on the DHO924S (2026-12-08, parity gate, Dots Auto, compression and prearm on), where this tree read it raw
+and used 478 in the same run. This tree's k 7 there: not yet verified on hardware. 4 ch
+5 us/div (k 3) stays raw.
+
+Where k 7 to 11 now compresses (host plan, `settings`, every view `gains` admits): on the steps, 2 ch 5 us/div and
+3 or 4 ch 10 us/div (k 7), and CH2, CH3 or CH4 alone at 5 us/div (they play as a pair, 141 kB a frame); with a
+manual depth of 100 k or 1 M the same steps; with the fine time base every screen of k 7 to 11 on the 5 us to
+200 us steps (for instance 1 ch 2.25-3.8 us/div on the 5 us step, 45-76 us/div on the 100 us step with two played
+channels or more, 90-152 us/div on the 200 us step with three or four). No view of the runs that lost (1 ch 1 us/div,
+1 ch 100 and 200 us/div, 1 ms/div) changes.
 
 ### Where it gains
 
@@ -157,6 +178,22 @@ reread restores only that record. In a synthetic CH1 batch at 10 us/div and 625 
 deposited spans at factor 15 before the admission fix. All three raw records now match their reference pixel positions
 and weights exactly. The separate deep-memory read still applies above 1 M points.
 
+## Played window (opt-in)
+
+With `acq.play_window = on` in system.conf (or `OOS_PLAY_WINDOW=1`) a compressed batch plays a crop of its record
+instead of the whole one (`hw::settings::play_window`, `policy::compress::crop`; registers and rules in
+[record-play.md](../protocols/record-play.md) 3.4): the screen of the record's time base with an eighth of a screen
+on each side (at least 4096 samples), widened to 4096 samples around the trigger point, the first point on the 8 x k
+grid so the pairs are those of the whole record. At 1 ch 10 us/div (100 k points, 625 MSa/s, k 15) that is about
+78 k of the 100 k samples a frame, so a batch read is smaller by about a fifth. The margins hold the software trigger's
+edge next to the hardware point; an edge farther than the margin from it, which the whole record could have moved the
+picture to, is not taken there and the hardware point stands.
+
+The whole record stays for everything else: STOP (the raw read of the newest frame and the views after it), the
+periodic raw read for the measurements (`seq::raw_settings`), Single, segments, average, LA, zoom and records above
+1 M points, which never compress live. A crop `seq::crop_ok` refuses is read as the whole record and counted in
+`:SYSTem:STATe?` (`play ... refused`). Off by default: **not yet verified on hardware** (ADR 0010).
+
 ## Named constants (correct them from the unit test)
 
 | constant | where | value | meaning |
@@ -167,6 +204,7 @@ and weights exactly. The separate deep-memory read still applies above 1 M point
 | `POINTS_PER_COLUMN` | `ui/src/compress.rs` | 4 | sets k = floor(samples per column / 4) |
 | `SCREEN_COLUMNS` | `ui/src/compress.rs` | 1000 | columns k is computed for |
 | `K_MIN`, `K_MAX` | `ui/src/compress.rs` | 12, 16383 | smallest k that gains (DHO924S: k 3 -20 %, k 15 +56 %); 0x1170 bits 13:0 (`seq::COMPRESS_K_MAX`) |
+| `K_MIN_LARGE`, `LARGE_FRAME_BYTES` | `ui/src/board/policy/compress.rs` | 7, 125 kB | smallest k where a raw frame is that large (at most 32 a 4 MB batch read) |
 | `RAW_PERIOD` | `ui/src/compress.rs` | 200 ms | least time between two raw reads of a compressed batch's newest frame |
 | `MAX_DEPTH` | `ui/src/compress.rs` | 1 M | deepest record of the live compression |
 | `READ_BOUND_BYTES_PER_S` | `ui/src/board/policy/compress.rs` | 200 MB/s | raw bytes a second of recording above which compression gains (read 156-181 MB/s) |

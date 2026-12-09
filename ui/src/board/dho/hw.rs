@@ -13,8 +13,12 @@ mod batch;
 mod cadence_tests;
 #[cfg(test)]
 mod cal_tests;
+#[cfg(test)]
+mod compress_tests;
 #[cfg(any(target_os = "linux", test))]
 mod config;
+#[cfg(test)]
+mod crop_tests;
 mod decode;
 #[cfg(any(target_os = "linux", test))]
 mod dmafault;

@@ -9,9 +9,12 @@
 //! are the picture `draw_frame` draws, pixel for pixel. At the barrier the bands go into one set for the screen
 //! (`Bands::gather`) and to the mailbox's spares for the next batch. The memory a batch draws into is one picture
 //! however many drawers draw it. With the zoom on, the zoom picture is a second set of bands of the same batch
-//! (step 9), drawn from the same codes under the zoom's mapping and put together into the set's zoom maps.
+//! (step 9), drawn from the same codes under the zoom's mapping and put together into the set's zoom maps. Each band
+//! keeps the rows its maps were drawn into (the dirty fold, step 5: `fold::Rows`), and only those are put together.
 
-use super::{add_map, clear_map, ledger::Charge, Acc, Dims, Mail};
+use super::fold::Rows;
+use super::maps::move_map;
+use super::{ledger::Charge, Acc, Dims, Mail};
 use crate::board::lock;
 use crate::fastdraw::Lane;
 use crate::model::NCH;
@@ -28,8 +31,8 @@ pub(super) fn columns(w: usize) -> impl Iterator<Item = Range<usize>> {
     (0..w).step_by(BAND_COLS).map(move |c| c..(c + BAND_COLS).min(w))
 }
 
-/// A band: its columns of the picture and the maps of its channels.
-type Band = (Range<usize>, Mutex<[Vec<u16>; NCH]>);
+/// A band: its columns of the picture, the maps of its channels and the rows of each that may hold counts.
+type Band = (Range<usize>, Mutex<([Vec<u16>; NCH], [Rows; NCH])>);
 
 /// A `w` x `h` picture in bands: per band its columns and the maps of the channels on, `columns.len()` x `h` each,
 /// row-major.
@@ -41,14 +44,15 @@ struct Picture {
 
 impl Picture {
     fn new((w, h): (usize, usize)) -> Picture {
-        let bands = columns(w).map(|c| (c, Mutex::new(std::array::from_fn(|_| Vec::new())))).collect();
+        let bands =
+            columns(w).map(|c| (c, Mutex::new((std::array::from_fn(|_| Vec::new()), Default::default())))).collect();
         Picture { w, h, bands }
     }
 
     /// The maps of the channels `used` there (cleared: a gather leaves them so).
     fn fill(&mut self, used: &[bool; NCH]) {
         for (cols, maps) in &mut self.bands {
-            let maps = maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let maps = &mut maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).0;
             for (map, &on) in maps.iter_mut().zip(used) {
                 if on && map.is_empty() {
                     *map = vec![0; cols.len() * self.h];
@@ -61,8 +65,11 @@ impl Picture {
     /// others.
     fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize) {
         let n = self.bands.len();
-        let draw = |i: usize, maps: &mut [Vec<u16>; NCH]| {
-            crate::fastdraw::deposit_lanes_band(maps, self.bands[i].0.clone(), self.h, lanes, 24)
+        let draw = |i: usize, (maps, rows): &mut ([Vec<u16>; NCH], [Rows; NCH])| {
+            let added = crate::fastdraw::deposit_lanes_band(maps, self.bands[i].0.clone(), self.h, lanes, 24);
+            for (rows, r) in rows.iter_mut().zip(added) {
+                rows.add(r);
+            }
         };
         // the bands held by another drawer, by index (a picture is at most 64 bands wide; any further band waits)
         let mut later = 0u64;
@@ -81,12 +88,15 @@ impl Picture {
         }
     }
 
-    /// The bands added into the maps `into` of the whole picture (the channels `used`), and cleared.
-    fn gather(&mut self, into: &mut [Vec<u16>; NCH], used: &[bool; NCH]) {
+    /// The bands added into the maps `into` of the whole picture (the channels `used`), and cleared, over the rows
+    /// they were drawn into, which widen `rows`.
+    fn gather(&mut self, into: &mut [Vec<u16>; NCH], rows: &mut [Rows; NCH], used: &[bool; NCH]) {
         for (cols, maps) in &mut self.bands {
-            let maps = maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (maps, drawn) = maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             for c in (0..NCH).filter(|&c| used[c]) {
-                add_band(&mut into[c], self.w, cols.clone(), &mut maps[c]);
+                let r = std::mem::take(&mut drawn[c]);
+                add_band(&mut into[c], self.w, cols.clone(), &mut maps[c], r);
+                rows[c].join(r);
             }
         }
     }
@@ -193,11 +203,10 @@ impl Bands {
             _ => Acc::new(self.gen, dims),
         };
         a.used = self.used;
-        self.main.gather(&mut a.ph.map, &self.used);
+        self.main.gather(&mut a.ph.map, &mut a.rows, &self.used);
         if let Some(z) = &mut self.zoom {
-            z.gather(&mut a.phz.map, &self.used);
+            z.gather(&mut a.phz.map, &mut a.zrows, &self.used);
         }
-        a.clean = false;
         (a.frames, a.triggered, a.edges, a.off) = (counts.frames, counts.triggered, counts.edges, counts.off);
         a.oldest = Some(fed);
         a.note(record);
@@ -206,16 +215,16 @@ impl Bands {
     }
 }
 
-/// The band `band` (its `cols` of a picture `w` wide) added into the row-major `map`, and cleared: only its blocks
-/// with counts are read twice and written (`add_map`, `clear_map`).
-fn add_band(map: &mut [u16], w: usize, cols: Range<usize>, band: &mut [u16]) {
+/// The band `band` (its `cols` of a picture `w` wide) added into the row-major `map`, and cleared, over its rows
+/// `rows` only: there its blocks with counts are read and written once (`move_map`), the other rows not at all.
+fn add_band(map: &mut [u16], w: usize, cols: Range<usize>, band: &mut [u16], rows: Rows) {
     let bw = cols.len();
     if bw == 0 {
         return;
     }
-    for (r, row) in band.chunks_mut(bw).enumerate() {
-        add_map(&mut map[r * w + cols.start..r * w + cols.end], row);
-        clear_map(row);
+    for r in rows.range() {
+        let row = &mut band[r * bw..(r + 1) * bw];
+        move_map(&mut map[r * w + cols.start..r * w + cols.end], row);
     }
 }
 

@@ -90,6 +90,9 @@ pub struct Counts {
     pub used: u64,
     /// what the picture of the last step showed (`:SYSTem:PIPeline:PICTures?`); None before the first step
     pub picture: Option<crate::stages::Picture>,
+    /// the records the last step's picture added to `:SYSTem:PIPeline:PICTures?`: a new picture under minimum
+    /// persistence, the records it grades with (`Grade::frames`); None for every other step
+    pub picture_records: Option<u32>,
     /// the waveform rate under the run state in the top bar (capture_rate.rs)
     pub capture: super::capture_rate::CaptureRate,
 }
@@ -439,6 +442,13 @@ impl Ui {
         let picture = crate::stages::Picture::of(session, drew.0, shows, drew.1);
         crate::stages::pictures().add(picture, drew.2);
         self.counts.picture = Some(picture);
+        // the records of a new picture under minimum persistence: those it grades with, the records of the set the
+        // step's merge took (`Merged::frames`) and those the screen drew itself (`step_rates`)
+        let minimum = persist == 0.0 && picture == crate::stages::Picture::New;
+        self.counts.picture_records = minimum.then_some(self.grade.frames);
+        if let Some(n) = self.counts.picture_records {
+            crate::stages::pictures().records(n);
+        }
         if self.seen.view != self.m.view {
             self.seen.view = self.m.view;
             if self.m.view != AView::Scope {
@@ -2032,6 +2042,7 @@ mod rate_tests {
         (ui.m.run, ui.m.trig_level, ui.m.ch[0].offset) = (RunState::Run, 0.0, 0.0);
         ui.step(0.02);
         assert!(ui.fast_ok() && PERSIST[ui.m.persist].1 == 0.0);
+        assert_eq!(ui.counts.picture_records, None, "a step without a record adds no records");
         let frame = |ui: &Ui, seq, drawn| crate::board::Frame {
             seq,
             drawn,
@@ -2045,6 +2056,7 @@ mod rate_tests {
         ui.step(0.02);
         let held = ui.ph.map[0].clone();
         assert!(held.iter().any(|&x| x > 0), "a record of its own drawn");
+        assert_eq!(ui.counts.picture_records, Some(1), "a new picture under minimum persistence: its one record");
         let records = ui.counts.records;
         let more = [frame(&ui, 2, true), frame(&ui, 3, true)];
         crate::board::lock(&shared).queue.extend(more);
@@ -2053,10 +2065,11 @@ mod rate_tests {
         assert_eq!((rec, ui.counts.records - records), (Some((3, true)), 1), "the record for its readers");
         assert_eq!((ui.counts.used, ui.counts.wfm_total), (1, 1), "neither drawn nor counted");
         assert!(ui.ph.map[0] == held, "the picture held stays until the workers' merge");
-        assert_eq!(ui.counts.picture, Some(crate::stages::Picture::NoBatch));
+        assert_eq!((ui.counts.picture, ui.counts.picture_records), (Some(crate::stages::Picture::NoBatch), None));
         assert_eq!(ui.m.status, TrigStatus::Triggered);
         crate::board::lock(&shared).queue.push_back(frame(&ui, 4, false));
         ui.step(0.02);
         assert_eq!((ui.counts.used, ui.counts.wfm_total, ui.counts.picture), (2, 2, Some(crate::stages::Picture::New)));
+        assert_eq!(ui.counts.picture_records, Some(1));
     }
 }

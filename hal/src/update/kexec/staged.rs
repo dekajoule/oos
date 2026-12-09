@@ -151,7 +151,10 @@ pub struct Failed {
 /// which leaves recovery alone when it already holds the previous image. The card is opened (`open`) only when an
 /// install by kexec is pending. The caller reports a failure and counts the start all the same: the running OOS
 /// started from recovery, and a trial not counted is never rolled back by itself. A failed check is retried even
-/// after that count or confirmation: neither settles the pending kexec mark.
+/// after that count or confirmation: neither settles the pending kexec mark. A complete image keeps the boot selection
+/// from `oos-oneshot`. While the image is on trial, only the watcher's successful verdict in persist mode can arm that
+/// image through `arm_checked`. If rollback rewrites recovery, it selects stock before the write and can arm the
+/// previous image after verified read-back.
 pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, Failed> {
     let before = |why: String| Failed { pending: false, why };
     let _lock = lock(path).map_err(before)?;

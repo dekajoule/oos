@@ -417,6 +417,13 @@ Default stays **one-shot**: every OOS start puts `KRNL` back. `persist` makes OO
 confirmed start the watcher sets `OOSK` again, checked and under the lock. An unconfirmed start leaves `KRNL`, so the
 next power-on boots stock: a boot counter with one try, without an own U-Boot.
 
+On an ordinary start, `oos-oneshot` selects stock first. If a kexec install wrote the complete recovery image and
+stopped before it selected OOS, the next power-on starts stock. Starting OOS by hand reconciles the complete image
+and counts its trial with stock still selected. The next unconfirmed OOS start rolls back. On the automatic path, a
+hang leaves stock selected, one-shot mode leaves it selected after confirmation, and only a successful watcher verdict
+in persist mode selects OOS for the trial image, through `arm_checked`. `oos-update arm` (`oos-boot-oos-again`) still
+selects a trial image by hand. Host-tested only, not yet verified on hardware.
+
 ## Not covered
 
 - Rolling forward after a rollback: the failed image is not kept; install the package again.
@@ -572,8 +579,11 @@ by default, or a warm restart only with `update.warm_restart = on`.
 The state retains `kexec-payload` for diagnosis and records `staged` separately from `previous`. Slot ownership is
 saved before the first stage write; a cut write can be retried even if its image header is torn. A failed stage or
 load never promotes the candidate to rollback. After an interrupted completion, an ordinary start checks actual
-recovery bytes before counting the trial: a complete image keeps its trial or confirmation; an incomplete write is
-restored from the verified previous image. A failed reconciliation is retried on the next ordinary start, even if the
+recovery bytes before counting the trial: a complete image keeps its trial or confirmation and the selection as
+`oos-oneshot` left it ([boot mode](#boot-mode)). For an incomplete write, if an ordinary OOS start reaches
+reconciliation, rollback verifies the previous image, selects stock before rewriting recovery, and can select OOS
+after verified read-back. If recovery already holds the previous image, rollback leaves the selection alone.
+A failed reconciliation is retried on the next ordinary start, even if the
 trial was counted or confirmed in between; an installed build is not reported as a missed install. Host-tested only,
 not yet verified on hardware. A recovery cut in the middle of its write cannot start OOS, so the loader starts stock
 (`KRNL` was set before the write) and nothing here runs. A cut while saving rollback leaves recovery untouched. Stock

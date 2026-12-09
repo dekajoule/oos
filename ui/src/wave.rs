@@ -15,6 +15,7 @@ pub(crate) use crate::board::lock as hw;
 #[cfg(test)]
 mod identity_tests;
 mod levels;
+mod lines;
 mod record;
 mod samples;
 
@@ -436,13 +437,7 @@ impl Source {
                 (g.hold, g.final_req, g.needs_raw) = (true, req, needs_raw);
                 return g.final_ack >= req && g.queue.is_empty();
             }
-            let want = board().want(m);
-            let changed = g.want.is_some()
-                && (g.want.as_ref() != Some(&want)
-                    || g.slow != board().slow_mode(m)
-                    || g.cores != m.cores
-                    || g.needs_raw != needs_raw
-                    || (0..gen_count()).any(|i| g.afg[i] != Some(board().gen(&m.gen_ch(i)))));
+            let changed = request_moved(&g, m) || (g.want.is_some() && g.needs_raw != needs_raw);
             if changed && g.stamp == m.hw_stamp {
                 m.hw_stamp = m.hw_stamp.wrapping_add(1);
             }
@@ -459,6 +454,15 @@ impl Source {
             return g.final_ack >= req && g.queue.is_empty();
         }
         true
+    }
+
+    /// The settings of `m` are not those the hardware was last asked for: the next step's `hw_hold` moves the stamp
+    /// for them (a request of the raw read aside). False off the hardware and before the first request.
+    pub fn hw_request_moved(&self, m: &Model) -> bool {
+        match self {
+            Source::Hw { shared, .. } => request_moved(&hw(shared), m),
+            _ => false,
+        }
     }
 
     pub fn name(&self) -> &'static str {
@@ -806,6 +810,16 @@ struct ScreenGrid {
     dt: f64,
     t_first: f64,
     level: f64,
+}
+
+/// The request of `m` differs from the one published last (`publish_hw`), the raw read aside: `Source::hw_hold` moves
+/// the stamp for it, and `Source::hw_request_moved` tells a reader before that step.
+fn request_moved(g: &crate::board::Shared, m: &Model) -> bool {
+    g.want.is_some()
+        && (g.want.as_ref() != Some(&board().want(m))
+            || g.slow != board().slow_mode(m)
+            || g.cores != m.cores
+            || (0..gen_count()).any(|i| g.afg[i] != Some(board().gen(&m.gen_ch(i)))))
 }
 
 /// What `publish_hw` hands to the acquisition thread.
@@ -1267,8 +1281,11 @@ struct XKey {
     n: usize,
 }
 
+/// The point columns of `trace_columns` for one key: the columns, their floors, and whether they never decrease.
+type Columns = (Option<XKey>, Vec<f32>, Vec<i32>, bool);
+
 thread_local! {
-    static XS: std::cell::RefCell<(Option<XKey>, Vec<f32>)> = const { std::cell::RefCell::new((None, Vec::new())) };
+    static XS: std::cell::RefCell<Columns> = const { std::cell::RefCell::new((None, Vec::new(), Vec::new(), false)) };
 }
 
 /// The pixels of a trace on a `pw` x `ph` map, column by column: `put(column, first row, last row, weight)` for every
@@ -1326,12 +1343,21 @@ pub fn trace_columns(pw: usize, ph: usize, t: &Trace, cols: (i32, i32), mut put:
         XKey { t0: rec_t0.to_bits(), dt: dt.to_bits(), view: (view.0.to_bits(), view.1.to_bits()), pw, n: v.len() };
     XS.with(|xs| {
         let mut xs = xs.borrow_mut();
-        if xs.0 != Some(key) {
-            xs.1.clear();
-            xs.1.extend((0..v.len()).map(x_of));
-            xs.0 = Some(key);
+        let (k, xs, floors, rising) = &mut *xs;
+        if *k != Some(key) {
+            xs.clear();
+            xs.extend((0..v.len()).map(x_of));
+            floors.clear();
+            floors.extend(xs.iter().map(|x| x.floor() as i32));
+            *rising = xs.windows(2).all(|p| p[0] <= p[1]);
+            *k = Some(key);
         }
-        trace_points(&xs.1, t, (c_lo, c_hi), hi, y_of, wt, &mut put);
+        // lines without the Z input: one rounding a column (`lines`), the same spans
+        if !m.dots.yt() && z.is_none() && *rising && lines::plain_rows(cy, ch.offset, k_y) {
+            lines::trace_lines((xs, floors), v, (c_lo, c_hi), hi, y_of, w0, &mut put);
+        } else {
+            trace_points(xs, t, (c_lo, c_hi), hi, y_of, wt, &mut put);
+        }
     });
 }
 

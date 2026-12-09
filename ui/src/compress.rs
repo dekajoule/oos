@@ -423,7 +423,7 @@ mod tests {
             pre: 50_000,
             post: 50_000,
         };
-        let k = k_for(p.rate, 10e-6, p.memsel) as usize;
+        let k = k_for(p.rate, 10e-6, p.memsel, K_MIN) as usize;
         assert_eq!(k, 15);
         let mut m = Model {
             tscale: tscales().iter().position(|&t| (t as f64 - 10e-6).abs() < 1e-11).unwrap(),

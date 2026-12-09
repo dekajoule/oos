@@ -166,7 +166,7 @@ pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock
 /// A second read of frame `index` of the batch just read with FPGA compression (`s.compress` > 1), this time raw: the
 /// same record, every sample (fork, docs/fork/compress.md). The ring is played again as for the LA read and the stamp
 /// plays of hardware segments; nothing may arm or write the FPGA in between. The frame lands in `dma`
-/// (`frame_bytes` of `raw_settings(s)`).
+/// (`frame_bytes` of `raw_settings(s)`): the whole record, also after a cropped compressed play.
 pub fn read_raw_again<B: crate::dho::bus::Bus, R: std::io::Read>(
     st: &mut State,
     s: &Settings,
@@ -180,9 +180,11 @@ pub fn read_raw_again<B: crate::dho::bus::Bus, R: std::io::Read>(
     execute_bus(&st.read_steps_at(&raw_settings(s), p, index, 1), &mut Grouped(bar), c2h, dma, log)
 }
 
-/// `s` without the FPGA compression: what `read_raw_again` reads with.
+/// `s` without the FPGA compression: what `read_raw_again` reads with. The window of a compressed play (a crop,
+/// `crop_ok`) is dropped: the raw read is for the measurements, which take the whole record.
 pub fn raw_settings(s: &Settings) -> Settings {
-    Settings { compress: 1, frames: 1, ..s.clone() }
+    let window = if s.compress > 1 && s.play4 { None } else { s.window };
+    Settings { compress: 1, frames: 1, window, ..s.clone() }
 }
 
 /// Arms the next batch right after a read (and the LA read of the same record), so the FPGA records while the host

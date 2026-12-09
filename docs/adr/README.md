@@ -125,6 +125,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0109](code/0109-a-query-whose-answer-is-not-ready-parks-its-program.md) | code | A remote query whose answer is not ready yet parks its program, bounded, with no reply room | proposed |
 | [0110](hardware/0110-live-compression-is-on-by-default-where-the-policy-gains-from-it.md) | hardware | live compression is on by default where the policy says it gains | proposed |
 | [0111](hardware/0111-thread-placement-and-the-xdma-interrupt-routing-are-on-by-default.md) | hardware | thread placement and the xdma interrupt routing are on by default | proposed |
+| [0112](process/0112-a-co-maintainer-passes-owner-like-the-maintainer.md) | process | A co-maintainer named in a repository variable passes `owner` like the maintainer | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents

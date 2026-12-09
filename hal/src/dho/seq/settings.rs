@@ -163,8 +163,8 @@ pub struct Settings {
     /// frames per batch: one arm records this many triggered frames, one type-4 play and one read return them all
     /// (limited to `Params::max_frames`; needs `play4`)
     pub frames: u32,
-    /// FPGA compression between memory and TX (0x1170, the stock live display path): k > 1 reads
-    /// the whole record as ceil(memsel / k) points per channel; 1 = pass-through
+    /// FPGA compression between memory and TX (0x1170, the stock live display path): k > 1 reads the whole record, or a
+    /// `window` that `crop_ok` accepts, as about points / k points per channel (`compressed_len`); 1 = pass-through
     pub compress: u32,
     /// logic analyser on (la.md, UNTESTED on the unit): LA set-up after the acquisition configuration (halved analog rate with a channel
     /// shown, LA doubling, rate block, thresholds), and after the analog read a second, raw LA read (`la_read_steps`).

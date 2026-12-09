@@ -216,15 +216,17 @@ fn compressed_and_header_readouts_require_decode() {
     let payload = 32_768u16.to_le_bytes().repeat(4);
     let mut with_header = vec![0; 16];
     with_header.extend_from_slice(&payload);
-    for (s, bytes, factor) in [
-        (Settings { compress: 2, ..s.clone() }, payload.as_slice(), 2),
-        (Settings { header: true, ..s }, with_header.as_slice(), 1),
+    // compressed, a crop of 16 points from the record's first point (`seq::crop_ok`: on the 8 x k grid); the window of
+    // 4 points from 2 before the trigger is off that grid and would play the whole record
+    for (s, bytes, factor, pre) in [
+        (Settings { compress: 2, window: Some((16, -12)), ..s.clone() }, payload.as_slice(), 2, 6),
+        (Settings { header: true, ..s }, with_header.as_slice(), 1, 2),
     ] {
         let mut f = previous_frame();
         assert!(codes_into(bytes, &s, &p, 42, &mut f).is_none());
         decode_into(bytes, &s, &p, 42, &mut f);
         assert_eq!(f.seq, 42);
-        assert_eq!(f.pre, 2 / factor);
+        assert_eq!(f.pre, pre);
         assert_eq!(f.dt, factor as f64 / p.rate as f64);
         assert_eq!(f.envelope, factor > 1);
         assert_eq!(f.ch[0], vec![-0.125; 4]);
