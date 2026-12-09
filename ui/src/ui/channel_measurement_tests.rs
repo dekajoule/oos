@@ -484,3 +484,39 @@ fn full_record_background_job_uses_the_retained_capture_after_a_far_view() {
     assert!((t0 - 0.01).abs() < 1e-12);
     assert_eq!(ui.channel_basic_reading(0, Meas::Vpp), Some(0.5));
 }
+
+/// Break it catches (review of #1037): a value of a capture before a setting change, kept while the record of the
+/// new settings is computing (`measure_channel_sources`), written down under the new stamp. A held pair record then
+/// released `:MEASure:ITEM?` with that value (`measured_capture_current`).
+#[test]
+fn a_value_kept_while_computing_keeps_the_stamp_of_its_capture() {
+    let mut u = native(600_000);
+    u.m.meas = vec![(Meas::Freq, WaveId::Ch(0))];
+    u.m.meas2.clear();
+    u.m.run = RunState::Run;
+    next_record(&mut u, 0);
+    next_record(&mut u, 0);
+    answer(&mut u);
+    let before = u.last[0].clone().unwrap();
+    // the change: captures of the new settings that hold no samples to analyse (the worker's analysis is no valid one)
+    u.m.hw_stamp += 1;
+    let mut frame = before.raw.as_ref().unwrap().frame.as_ref().clone();
+    frame.stamp = u.m.hw_stamp;
+    frame.ch[0].fill(f32::NAN);
+    u.last[0] = Some(crate::wave::to_record(&Arc::new(frame), &u.m, 3600, 600e-6, -300e-6));
+    u.measure_last();
+    let start = Instant::now();
+    while u.azr.ch_measure_pending[0].get().is_some() {
+        assert!(start.elapsed() < HANG, "the record of the new settings is never measured");
+        u.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
+        u.poll_reference_measurements();
+    }
+    // a measurement of the capture before comes in late (`measure_rec`: a raw record waiting for the worker)
+    u.measure_rec(&before);
+    let old = u.meas_bg.stamp;
+    assert!(u.measured.ch[0].valid && old != Some(u.m.hw_stamp), "the capture before is measured");
+    // the next record of the new settings is computing: the value before is kept, and so is its stamp
+    next_record(&mut u, 0);
+    assert!(u.measured.ch[0].valid, "the value before is kept while the new record is computing");
+    assert_eq!(u.meas_bg.stamp, old, "the value kept is recorded under the stamp of the new settings");
+}

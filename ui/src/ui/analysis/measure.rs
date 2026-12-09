@@ -570,8 +570,10 @@ impl Ui {
     }
 
     pub(in crate::ui) fn measure_channel_sources(&mut self) {
-        self.meas_bg.stamp =
-            super::super::records::frame_stamp(self.last[0].as_ref().map(|r| self.measurement_record(r)));
+        let stamp = super::super::records::frame_stamp(self.last[0].as_ref().map(|r| self.measurement_record(r)));
+        // a value kept while the record's own is computing may be of a capture before: the stamp of the values then
+        // stays that of the last writer (`MeasBackground::stamp`), so a held pair record waits for a new raw one
+        let mut kept = false;
         for channel in 0..NCH {
             let full = self.channel_needs_full_analysis(channel);
             let mut analysis = self.channel_measurement(channel, full).map(|(analysis, _)| analysis);
@@ -585,6 +587,7 @@ impl Ui {
                     .filter(|cache| !cache.key.basic && cache.analysis.valid)
                     .map(|cache| Arc::clone(&cache.analysis));
                 if analysis.is_none() && self.measured.ch[channel].valid {
+                    kept = true;
                     continue;
                 }
             }
@@ -615,6 +618,9 @@ impl Ui {
                 *self.azr.ch_measure[channel].borrow_mut() = None;
                 self.azr.ch_measure_pending[channel].set(None);
             }
+        }
+        if !kept {
+            self.meas_bg.stamp = stamp;
         }
     }
 
