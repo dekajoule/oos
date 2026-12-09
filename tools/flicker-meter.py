@@ -15,7 +15,8 @@ present times), `*IDN?` and the queries of `view_queries` at the start and the e
 `:DISPlay:DATA?`. It sets nothing: the view is set by hand before the run, and a run whose view or run state changed
 meanwhile is marked invalid. One summary line per run, the run as JSON with `--out` (docs/device-testing.md, "Picture
 steadiness"). Exit 0: a valid run; 1: the view or the run state changed; 2: --compare found runs that cannot be
-compared; 3: the run failed (link lost, the program started again), the part measured is written as invalid.
+compared; 3: the run failed (link lost, the program started again), the part measured is written as invalid; 4: with
+--gate, a valid run that does not pass the steadiness gate (GATE).
 """
 import argparse
 import importlib.util
@@ -68,6 +69,12 @@ LEFT_STRIP, RIGHT_STRIP = GROUND_TIP + 1, MARK_W + 24
 AREA = (LEFT_STRIP, TOP_H, PANEL_W - LEFT_STRIP - RIGHT_STRIP, PLOT_H)
 ONE = bytes([0] + [1] * 255)  # bytes.translate: a pixel's value to 0 or 1
 SHOT_JITTER = 0.04  # a random delay up to this before each screenshot: shots a second apart never lock to the steps
+GATE_FAILED = 4
+# the steadiness gate of --gate: (figure, label, limit, passes). The trace pixels of the screenshots vary less than 1 %,
+# the weakest shot has at least 0.9 of the median trace pixels, and fewer than 1 % of the steps are late.
+GATE = (("shot_px_cv", "trace px cv", 0.01, lambda v: v < 0.01),
+        ("shot_px_min_ratio", "weakest picture / median", 0.9, lambda v: v >= 0.9),
+        ("late_share", "late", 0.01, lambda v: v < 0.01))
 # the figures of a run, as the summary line and --compare show them: (key, label, format)
 FIGURES = [("flip_share", "flips", "{:.1%}"), ("new_share", "new", "{:.1%}"), ("late_share", "late", "{:.2%}"),
            ("blank_per_min", "blank/min", "{:.1f}"), ("new_per_s", "new/s", "{:.2f}"),
@@ -185,7 +192,7 @@ class Shots:
         brightness a pixel), trace px cv, the share of shots with less than half the median pixels, the mean share of
         the trace pixels that differ between two shots in a row, and the longest screenshot query."""
         f = dict.fromkeys(("shot_light_cv", "shot_light_dev_max", "shot_bright_cv", "shot_px_cv", "shot_drop_share",
-                           "shot_diff_mean"), math.nan)
+                           "shot_diff_mean", "shot_px_min_ratio"), math.nan)
         f["shot_ms_max"] = max(self.ms) if self.ms else math.nan
         px, light = self.px, self.light
         if len(px) < 2 or statistics.median(light) <= 0:
@@ -198,6 +205,7 @@ class Shots:
                   else math.nan,
                   "shot_px_cv": statistics.pstdev(px) / statistics.fmean(px),
                   "shot_drop_share": sum(p < statistics.median(px) / 2 for p in px) / len(px),
+                  "shot_px_min_ratio": min(px) / statistics.median(px) if statistics.median(px) else math.nan,
                   "shot_diff_mean": statistics.fmean(self.diffs) if self.diffs else math.nan})
         return f
 
@@ -356,6 +364,31 @@ def summary(r):
     return head + ": " + " ".join(f"{label} {fmt(k, f.get(k))}" for k, label in shown) + note
 
 
+def gate(r):
+    """Why the run `r` fails the steadiness gate (GATE): an empty list when it passes. A run that failed or is invalid,
+    a run without screenshots and a figure the run does not have fail it, each named."""
+    why = []
+    if "failure" in r:
+        why.append(f"the run failed ({r['failure']})")
+    if not r.get("valid"):
+        why.append("the run is invalid" + (": " + "; ".join(r["view_changed"]) if r.get("view_changed") else ""))
+    if not r.get("shots"):
+        why.append("a run without screenshots (--shots)")
+    f = r.get("figures", {})
+    for key, label, limit, passes in GATE:
+        v = f.get(key)
+        if v is None:
+            why.append(f"{label}: no figure")
+        elif not passes(v):
+            why.append(f"{label} {v:.4f}, limit {limit}")
+    return why
+
+
+def verdict(why):
+    """The gate's line: PASS, or FAIL with every reason."""
+    return "flicker gate PASS" if not why else "flicker gate FAIL: " + "; ".join(why)
+
+
 def spread(runs, key):
     """The median, lowest and highest of a figure over runs, None where no run has it."""
     v = [r["figures"].get(key) for r in runs]
@@ -406,6 +439,8 @@ def main(argv=None):
     ap.add_argument("--area", type=area_arg, default=AREA,
                     help="where the trace is counted: x,y,width,height (default: the plot without its marker strips)")
     ap.add_argument("--label", default="run")
+    ap.add_argument("--gate", action="store_true",
+                    help="judge the run against the steadiness gate (needs --shots); exit 4 when a valid run fails it")
     ap.add_argument("--out")
     ap.add_argument("--compare", nargs="+", metavar="A", help="runs of side A (two files without --against: A B)")
     ap.add_argument("--against", nargs="+", metavar="B", help="runs of side B")
@@ -444,10 +479,15 @@ def main(argv=None):
     print(summary(r))
     if o.out:
         Path(o.out).write_text(json.dumps(r, indent=1) + "\n")
+    why = gate(r) if o.gate else []
+    if o.gate:
+        print(verdict(why))
     if "failure" in r:
         print(f"flicker-meter: the run failed ({r['failure']}); the part measured is marked invalid", file=sys.stderr)
         return FAILED
-    return 0 if r["valid"] else 1
+    if not r["valid"]:
+        return 1
+    return GATE_FAILED if why else 0
 
 
 if __name__ == "__main__":

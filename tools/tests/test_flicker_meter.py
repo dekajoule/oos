@@ -354,5 +354,72 @@ class FlickerMeterTest(unittest.TestCase):
                 self.assertEqual(fm.main(["--compare", paths[0], paths[3]]), 0, "one run a side")
 
 
+def gated(**figures):
+    """A valid run with screenshots whose gate figures pass, `figures` changed."""
+    f = {"shot_px_cv": 0.0, "shot_px_min_ratio": 1.0, "late_share": 0.0}
+    f.update(figures)
+    return {"valid": True, "shots": 1.0, "figures": f}
+
+
+class GateTest(unittest.TestCase):
+    def test_each_threshold_at_its_boundary(self):
+        for key, ok, bad in (("shot_px_cv", 0.0099, 0.01), ("shot_px_min_ratio", 0.9, 0.8999),
+                             ("late_share", 0.0099, 0.01)):
+            self.assertEqual(fm.gate(gated(**{key: ok})), [], f"{key} {ok} passes")
+            why = fm.gate(gated(**{key: bad}))
+            self.assertEqual(len(why), 1, key)
+            self.assertIn(next(label for k, label, _, _ in fm.GATE if k == key), why[0])
+
+    def test_a_run_without_screenshots_fails_and_says_why(self):
+        r, _ = run(seconds=3)
+        why = fm.gate(r)
+        self.assertIn("a run without screenshots (--shots)", why)
+        self.assertIn("trace px cv: no figure", why)
+        self.assertIn("weakest picture / median: no figure", why)
+
+    def test_an_invalid_or_failed_run_fails_and_says_why(self):
+        r, _ = run(seconds=3, shots=1, stop_at=1.5)
+        self.assertEqual(fm.gate(r), ["the run is invalid: run state Run -> Stop at 2 s"])
+        why = fm.gate(dict(gated(), valid=False, failure="LinkError: closed"))
+        self.assertEqual(why, ["the run failed (LinkError: closed)", "the run is invalid"])
+
+    def test_a_steady_run_with_screenshots_passes(self):
+        r, _ = run(seconds=4, shots=1)
+        self.assertEqual(fm.gate(r), [])
+        self.assertEqual(r["figures"]["shot_px_min_ratio"], 1.0)
+        self.assertEqual(fm.verdict([]), "flicker gate PASS")
+
+    def test_the_weakest_picture_is_measured_against_the_median(self):
+        f = shots([picture()] * 9 + [picture(trace=range(2, 9))])
+        self.assertAlmostEqual(f["shot_px_min_ratio"], 7 / 8)
+        self.assertGreater(f["shot_px_cv"], 0.01)
+
+    def main(self, *args, **kw):
+        clock = Clock()
+        scope = Scope(clock, **kw)
+        scope.close = lambda: None
+        out = StringIO()
+        with patch.object(fm, "Link", lambda *a, **k: scope), patch.object(fm.time, "monotonic", clock.read), \
+                patch.object(fm.time, "sleep", clock.sleep), redirect_stdout(out), redirect_stderr(StringIO()):
+            status = fm.main(["--host", "scope", "--seconds", "3", "--area", "0,0,12,6", *args])
+        return status, out.getvalue()
+
+    def test_the_flag_adds_a_verdict_and_its_exit_code(self):
+        status, out = self.main()
+        self.assertEqual((status, out.count("\n")), (0, 1), "without --gate: the summary line only, exit 0")
+        self.assertNotIn("gate", out)
+        status, out = self.main("--gate")
+        self.assertEqual(status, fm.GATE_FAILED, "a valid run without screenshots fails the gate")
+        self.assertIn("flicker gate FAIL: a run without screenshots", out)
+        status, out = self.main("--gate", "--shots", "1")
+        self.assertEqual((status, out.splitlines()[-1]), (0, "flicker gate PASS"))
+        status, out = self.main("--gate", "--shots", "1", kind=lambda n: "late" if n % 50 == 0 else "new")
+        self.assertEqual(status, fm.GATE_FAILED)
+        self.assertIn("late 0.0", out.splitlines()[-1])
+        status, out = self.main("--gate", "--shots", "1", stop_at=1.5)
+        self.assertEqual(status, 1, "an invalid run keeps its exit code")
+        self.assertIn("flicker gate FAIL: the run is invalid", out)
+
+
 if __name__ == "__main__":
     unittest.main()

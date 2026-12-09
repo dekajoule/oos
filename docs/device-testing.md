@@ -327,6 +327,14 @@ tools/flicker-meter.py --compare main-1.json fix-1.json                         
 tools/flicker-meter.py --compare main-*.json --against fix-*.json               # medians, lowest and highest
 ```
 
+`--gate` adds a verdict line to a run, `flicker gate PASS` or `flicker gate FAIL:` with every reason, and exit 4 when a
+valid run fails it; without it the output and the exit codes are as above. The gate needs a valid run with screenshots
+(`--shots`) and holds when the trace pixels of the shots vary by less than 1 % (`trace px cv` below 0.01), the shot
+with the fewest trace pixels has at least 0.9 of their median (`shot_px_min_ratio` in the JSON file), and fewer than
+1 % of the steps are late (`late` below 1 %). A failed or invalid run, a run without screenshots and a figure the run
+does not have (no usable shot) fail it, each named; an invalid or failed run keeps its exit code 1 or 3. The
+thresholds are those set for the steadiness gate by the maintainer; whether a unit meets them is not part of the tool.
+
 Each step of the screen is counted once by `PICTures?` ([scpi.md](scpi.md)): new, kept (late or no batch), blank or
 unknown. Polled faster than the steps come (32.5 a second measured on a DHO924S with the GPU drawing, 2026-12-07;
 other units and views not measured), most polls see one step or none, which gives the sequence of picture kinds. The
