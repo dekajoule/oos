@@ -914,9 +914,9 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   (`ledger::LOCKED_SHARE`, against `STEP_SHARE`'s seven eighths for a batch not aimed): its fill and read run while
   the one before is drawn. The eighth moves to the board's slot, which ends the read that much before the workers'
   deadline (`ledger::way_ns`: the intake and the drawing's scatter).
-- **A batch arms no more records than its read fits in the step** (`ReadCost::frames`): the read a record as measured,
-  after the time from the read before to the fill's start and the least fill, less what the last read ended past its
-  slot. Dots Auto at the reference view armed every frame its plan allowed, some 70 records read for 31 ms: each read
+- **A batch arms no more records than its read fits in the step** (`ReadCost::frames`, a ceiling only since the
+  time-bounded fill below: the fill ends at its slot, so the records follow the trigger rate): the read a record as
+  measured, after the way to the ring's start and the least fill, less what the last read ended past its slot. Dots Auto at the reference view armed every frame its plan allowed, some 70 records read for 31 ms: each read
   some 7 ms later than the one before until a step lost its batch, 13 % of the steps late (DHO924S, 2026-12-09).
 - **A step shows the batches aimed at it.** A batch whole before the step it is meant for is held (`drawpipe/later.rs`,
   `Record::later`) and folded into the set for the screen by its step's merge; at the STOP, and without a step clock, at
@@ -942,7 +942,8 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   to the ring's start) are taken only between two reads of the same settings at most a step apart
   (`ReadCost::since_read`): one across a STOP, a pause of the trigger or a change of settings set the batches to their
   legal minimum for up to a second in a host probe.
-- **K and R cut once per settings** (`ReadCost::split`, `ReadCost::cut`). A count chosen anew for every batch from the
+- **K and R cut once per settings** (`b00b5d6d9` to `2cd768705`; replaced by the time-bounded fill below, which
+  removed `ReadCost::cut`: what follows is that design's record). A count chosen anew for every batch from the
   last read's lateness and twice the deviation of the read (`f6d54bbd3`) gave the DHO924S pictures of 17 to 53 records
   at the reference view (SD 8.2 % on time, late 4.6 %; Dots Auto SD 7.1 %): K flipped on near ties, leaving steps short
   of their second batch, and R followed each read. After eight clean held reads, with the way, the ring and a grant
@@ -959,10 +960,12 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   32 reads after the cut (a read short of R waited for a trigger that paused, and is not counted). A new view of the
   workers (`Workers::view_gen`: measurements, the zoom, another mapping, with the settings the same) cuts anew from the
   measures and the next grant, so a cut lowered by a short grant under one view does not stay low under the next; the
-  view of a steady run keeps its generation and its cut. Before the cut a batch keeps the 4 MB plan; once cut it may arm up to the frame ring (`plan::lifted`,
-  the read split into reads of `bus::MAX_READ`), so 1 ch 1 us/div is no longer bound to some 140 records a step. A cut
-  batch keeps its count: its fill waits past its slot until the ring holds R (`seq::Fill::full_us`), and every held
-  read, past the slot too, is a sample of the read's cost.
+  view of a steady run kept its generation and its cut. Before the cut a batch kept the 4 MB plan; once cut it could
+  arm up to the frame ring (`plan::lifted`, the read split into reads of `bus::MAX_READ`), so 1 ch 1 us/div was no
+  longer bound to some 140 records a step. A cut batch kept its count: its fill waited past its slot until the ring
+  held R (`seq::Fill::full_us`, which the board no longer sets), and every held read, past the slot too, was a sample
+  of the read's cost. Now an aimed batch arms up to the frame ring from its first read, and its fill ends at its slot
+  whatever the ring holds (below).
 - **One held step** (`plan::HELD_STEPS`, `plan::held_source`). The source of an aimed batch is planned a step longer and
   the board reads it a step before the workers' deadline: its slot is where it was, its picture one step (30.8 ms)
   later, and a read or drawing late by less than a step still makes its picture. A switch of one constant; without it
@@ -1054,9 +1057,8 @@ step, 28.7 records a picture, relative SD 1.6 %, least 97 % of the median, none 
 second equal to steps a second, records a picture with a relative SD of a few percent (the trigger's quantization: one
 record in 28) and no picture below 90 % of the median, late below 1 % in Dots On and Auto. Not verified on hardware.
 
-Left for 3d: where the cut still costs more than 3 % of main's records a second (the model: the reference view -7 to
--12 %, 1 ch 1 us/div -6 %, from the held fill's spare and the way paid once a step against main's 1.4 to 1.5 batches);
-a reservation cancelled after its aim keeps its step (the next batch is meant for the step after it: one picture kept
+Left for 3d: the time-bounded fill's records a second and its pictures measured on the unit against main's (the
+cadence model gives -0 to +7 %, the table above; not yet measured); a reservation cancelled after its aim keeps its step (the next batch is meant for the step after it: one picture kept
 after a change of settings); `STEP_SHARE` revisited with unit data.
 
 ### Step 4: shared column pass over codes

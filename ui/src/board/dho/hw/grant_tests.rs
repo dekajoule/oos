@@ -953,6 +953,9 @@ fn a_view_of_under_four_records_a_batch_is_unlocked_without_its_ring_measured() 
         }
         let k = c.split(1, 30_800).0;
         assert_eq!(k == 0, off, "{} records a batch: {:?}", records, (k, c.off));
+        // a new view of the workers under the same settings keeps the decision (`ReadCost::view`)
+        c.view(Some(7));
+        assert_eq!(c.split(1, 30_800).0 == 0, off, "{} records a batch, a new view", records);
     }
 }
 

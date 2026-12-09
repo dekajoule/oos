@@ -550,7 +550,8 @@ impl ReadCost {
     /// takes less than a quarter of the step (1 ch 5 ns/div: 9 % fewer locked; the lock holds the read idle most of
     /// the step; 4 ch 1 us/div, whose read takes some half of it, showed 9 % more locked). Once off, no held read
     /// measures the settings again, so the decision does not flap; new settings decide anew: the decision holds for
-    /// its settings only (`off_for`), and theirs are cold until a held read measures them.
+    /// its settings only (`off_for`), and theirs are cold until a held read measures them. A new view of the workers
+    /// (zoom, mapping, measurements; `view`) under the same settings keeps it, either way.
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn split(&mut self, stamp: u64, step_us: u64) -> (u32, u32) {
         let ours = self.stamp == stamp && self.mean_ns > 0 && self.prep_us > 0 && step_us > 0;
@@ -603,7 +604,9 @@ impl ReadCost {
 
     /// The generation of the workers' view (`Workers::view_gen`) before an admission: where it moved on, what they
     /// were granted is measured anew (`grant`), as measurements, the zoom or another mapping change their cost
-    /// without new settings.
+    /// without new settings. Whether the lock is off (`split`, `off_for`) is not decided anew: that decision holds
+    /// for the settings (their stamp), whatever the workers' view; with the lock off no held read measures the
+    /// settings again (`took`), so a decision anew for a view would rest on the measures that made it.
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn view(&mut self, gen: Option<u64>) {
         if gen != self.gen {
