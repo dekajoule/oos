@@ -15,6 +15,7 @@
 pub mod bluez;
 pub mod bootcard;
 pub mod bootstatus;
+pub mod cardmode;
 pub mod dbus;
 pub mod fsutil;
 #[cfg(test)]
