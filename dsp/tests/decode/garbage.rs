@@ -175,3 +175,29 @@ fn garbage_never_panics_on_avionics_usb_and_dcc() {
         }
     }
 }
+
+#[test]
+fn serial_can_and_i3c_hostile_captures_have_bounded_output() {
+    let mut random = rng(0x91ce_2026);
+    // Include empty and truncated captures as well as a capture larger than a normal frame.
+    for n in [0, 1, 2, 7, 31, 255, 4096, 65_536] {
+        let a: Vec<f32> = (0..n).map(|_| if random() & 1 == 0 { 0.0 } else { 3.3 }).collect();
+        let b: Vec<f32> = (0..n).map(|_| if random() & 1 == 0 { 0.0 } else { 3.3 }).collect();
+        for cut in [0, n / 2, n] {
+            let x = &a[..cut];
+            // Deliberately unequal channel lengths exercise truncated captures.
+            let y = &b[..n - cut];
+            let outputs = [
+                uart(x, 1e-6, 100_000.0, 8, Parity::None, 1.65, 0.2, false),
+                i2c(x, y, 1.65, 0.2),
+                spi(x, y, None, None, 0, 8, true, 1.65, 0.2, 10.0),
+                can(x, 1e-6, 100_000.0, 1.65, 0.2, false),
+                can_fd(x, 1e-6, 100_000.0, 200_000.0, 1.65, 0.2, false),
+                i3c(x, y, &[0x08, 0x7e], 1.65, 0.2),
+            ];
+            for packets in outputs {
+                assert!(packets.len() <= 2 * n, "capture length {n}, cut {cut}: {} packets", packets.len());
+            }
+        }
+    }
+}
