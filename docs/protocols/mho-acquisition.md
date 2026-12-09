@@ -1530,9 +1530,28 @@ off left generator 1 unchanged (1.036 Vpp).
   read 1.08 Vpp and 1.000001 kHz. With the memory cleared first and oos-ui loading it: square 1 Vpp at 1 kHz 1.034
   Vpp and 1.000000 kHz, 2 Vpp 2.094 Vpp, 0.5 Vpp at 10 kHz 0.528 Vpp and 9.99999 kHz, 1 Vpp at +0.5 V offset -0.04
   to 1.05 V; noise (a pseudo-random table) 0.99 Vpp, rms 0.15 V, mean 4 mV; DC (a table of zeros) at 0.3 V 0.304 V.
-- Modulation: AM 100 %, 100 Hz: 0x130070 = 0x9, 0x130048 = 0x13004c = 0x3fff, the rate 0x13000c = 0xd6bf94d5
-  (f / 62.5 MHz x (2^51 - 1)); FM 100 Hz: 0x130070 = 0x11, 0x130050 = 0x0d6bf94d; PM 90 degrees: 0x130070 = 0x21,
-  0x130054 = 0x4000.
+- Modulation. **Seen under the stock system** in an earlier recording (one setting each): AM 100 %, 100 Hz: 0x130070 = 0x9, 0x130048 = 0x13004c = 0x3fff,
+  the rate 0x13000c = 0xd6bf94d5; FM 100 Hz: 0x130070 = 0x11, 0x130050 = 0x0d6bf94d; PM 90 degrees: 0x130070 = 0x21,
+  0x130054 = 0x4000. **Seen on an MHO934 under the stock system** (`tools/mho-modulation.py`, issue #1019, generator 1;
+  generator 2 the same at 0x230000), AM over its range:
+  - 0x130070: bit 0 modulation on, bit 3 AM (9); bit 4 FM (0x11) and bit 5 PM (0x21) as above. Modulation off:
+    0x130070 = 0, 0x130048 = 0x7fff, 0x13004c = 0.
+  - Depth m (1 = 100 %): up to 100 % 0x130048 = 0x3fff and 0x13004c = trunc(0x3fff x m) (1 %: 0xa3, 10 %: 0x666, 25 %:
+    0xfff, 50 %: 0x1fff, 75 %: 0x2fff, 100 %: 0x3fff). At 120 %: 0x130048 = 0x3a2e (0x7ffe / (1 + m), rounded) and
+    0x13004c = 0x45d0 (0x7ffe less 0x130048), and the amplitude word (generator 1: 0x2001c, 0xb324 -> 0xc50e) is
+    larger by (1 + m) / 2.
+  - Rate: the 64-bit word {0x130010, 0x13000c} = f / 62.5 MHz x (2^51 - 1), seen at 2 mHz (0x11979), 1 Hz, 10 Hz, 100 Hz
+    (0xd6bf94d5), 1 kHz (0x8_637bd05a), 10 kHz, 100 kHz and 1 MHz (0x20c4_9ba5e353). Modulating noise: 0x13000c = 0 and
+    0x130010 = 0x80, whatever the rate set.
+  - The modulating shape (sine, square, triangle) changed no word of the block: it lies in memory outside it, which
+    reads back 0, so where it goes is not known. The stock system refused `RAMP` and `NRAMp` as modulating shapes
+    (-222) and `PULSe` as a carrier. A noise carrier switched the modulation off.
+  - The carrier's frequency changed the amplitude word at the same amplitude setting (generator 1: 10 kHz 0xb324,
+    100 kHz 0xb271, 1 MHz not read), and the offset word 0x10100 moved by 11 codes for 0.3 V (0x047c1000 -> 0x04871000;
+    generator 2 0x04781000 -> 0x04831000), against 207 codes for 0.5 V on the MHO98 (the offset bullet above): the offset's scale differs
+    between units.
+  - `:SOURce1:MOD:TYPe FM` and `PM` were taken without an error and the unit went on answering AM, so FM and PM were
+    not recorded in that run.
 - At a restart of the stock program the board's microcontroller is asked for its identity (it answers as AFG,
   version 00.01.06) and for the DAC's registers 0x64, 0x6c and 0x6d (1, 0xc007, 0x90); no DAC set-up is sent, only one
   DAC value (0x02, 0x2082). So with the board powered the DAC keeps its set-up; its state right after a cold power-on
