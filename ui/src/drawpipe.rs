@@ -1015,8 +1015,7 @@ impl Pipe {
     }
 
     /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
-    /// ceiling (`ledger::ceiling`) for the workers, seven eighths of a screen step (`ledger::STEP_SHARE`; a whole
-    /// one, `ledger::LOCKED_SHARE`, for a batch it aims at a step of its own), what a frame
+    /// ceiling (`ledger::ceiling`; aimed, below: `ledger::LOCKED_SHARE`, `Ask::help_ns`) for the workers, what a frame
     /// cost them under the current mapping
     /// (`Cost::per_frame`: under a new one of the same kind the last cost scaled by the bytes of a record, else none and
     /// the legal minimum) and the frames they have not claimed yet, funded by a `Samples` charge among the board's
@@ -1054,11 +1053,9 @@ impl Pipe {
             // declined before any charge is tried: counted for the owner that is full, as a refused charge would be
             ledger.refuse(Owner::Contribution);
         }
-        // a batch the admission aims at a step of its own (a step clock, the board's source plan and a measured cost,
-        // below) is read at its slot while the workers draw the one before: a whole step's drawing
         let share = match (at, ask.source, cost) {
-            (Some(_), Some(_), Some(_)) => ledger::LOCKED_SHARE,
-            _ => ledger::STEP_SHARE,
+            (Some(_), Some(s), Some(_)) => (ledger::LOCKED_SHARE, ask.help_ns.min(period), s.read_ns),
+            _ => (ledger::STEP_SHARE, 0, 0),
         };
         let granted = ledger::ceiling(share, cap, ask.floor, workers, period, cost, backlog)
             .filter(|&n| n >= ask.floor.min(ask.cap));
@@ -1939,6 +1936,9 @@ impl crate::board::pipe::Workers for Pipe {
     }
     fn help(&self, h: &mut crate::board::pipe::Helper) -> bool {
         own_helper(h).is_some_and(|h| Pipe::help(self, h))
+    }
+    fn frame_ns(&self) -> Option<u64> {
+        lock(&self.cost).per_frame(lock(&self.view).gen, None, 0)
     }
     fn help_done(&self, h: &mut crate::board::pipe::Helper) {
         if let Some(h) = own_helper(h) {

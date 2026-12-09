@@ -242,6 +242,10 @@ pub struct Ask {
     pub source: Option<Source>,
     /// the bytes of one of its records as read (0: not known): a new view's cost follows the last one's by them
     pub bytes: u64,
+    /// how long the acquisition thread has in a step for the fill and the read of a batch (ns, as the batches before
+    /// it took): it draws for the workers in what the read of the records leaves, the held fill (`Workers::help`,
+    /// `Workers::frame_ns`); 0 where it does not
+    pub help_ns: u64,
 }
 
 /// The board's plan of a batch's source (`Ask::source`), in ns: how long one record lasts, and the read of one record
@@ -395,6 +399,11 @@ pub trait Workers: Sync {
     fn feed(&self, feed: Feed);
     /// The thread draws a few frames while it waits for the next batch; false when there was nothing to draw.
     fn help(&self, h: &mut Helper) -> bool;
+    /// What a frame of the current view costs them (ns), as measured: the longest one `help` may take. None where
+    /// nothing is measured, or without a measure of their own.
+    fn frame_ns(&self) -> Option<u64> {
+        None
+    }
     /// The wait is over: the thread hands on what it drew.
     fn help_done(&self, h: &mut Helper);
 }

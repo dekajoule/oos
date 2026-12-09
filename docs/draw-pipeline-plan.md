@@ -913,9 +913,11 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   (`ledger::LOCKED_SHARE`, against `STEP_SHARE`'s seven eighths for a batch not aimed): its fill and read run while
   the one before is drawn. The eighth moves to the board's slot, which ends the read that much before the workers'
   deadline (`ledger::way_ns`: the intake and the drawing's scatter).
-- **The acquisition thread draws only while it waits for the funding,** and hands that on before the read; it no
-  longer draws while the ring fills, so its read keeps its slot and the batch before is published without waiting for
-  the next read (the reference's thread never draws).
+- **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL
+  telling the time left at each look at the ring), and hands that on as soon as none fits, so its read keeps its slot
+  and the batch before is published without waiting for the next read (the reference's thread never draws). A locked
+  grant counts that drawing: the thread's time for a batch in a step less the read of the records granted
+  (`Ask::help_ns`).
 
 Proof: host tests `hal/tests/idle_during_ring_fill.rs`
 (`a_planned_fill_is_asked_at_the_first_record_and_a_held_one_reads_at_its_time`), `ui/src/board/dho/hw/grant_tests.rs`

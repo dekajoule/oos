@@ -805,12 +805,32 @@ fn the_planned_fill_is_what_is_left_to_the_slot() {
 fn the_read_cost_follows_the_reads_of_its_settings() {
     let mut c = plan::ReadCost::default();
     assert_eq!((c.plan(1), c.planned_us(1, 50)), ((plan::ReadCost::COLD_US, 0), plan::ReadCost::COLD_US), "cold");
-    c.took(1, 6_000, 20);
+    c.took(1, 6_000, 20, 0);
     assert_eq!((c.plan(1), c.planned_us(1, 20), c.planned_us(1, 40)), ((0, 300_000), 6_000, 12_000), "a record's");
-    c.took(1, 10_000, 20);
+    c.took(1, 10_000, 20, 0);
     assert_eq!(c.planned_us(1, 20), 7_000 + 2 * 1_000, "the mean and twice the deviation");
     assert_eq!(c.plan(2), (plan::ReadCost::COLD_US, 0), "other settings: cold");
-    c.took(2, 1_000, 4);
+    c.took(2, 1_000, 4, 0);
     assert_eq!(c.planned_us(2, 4), 1_000, "measured anew");
     assert_eq!(c.planned_us(2, 1), 250, "the least batch, one record");
+}
+
+// Break it catches (#998, the thread's drawing in its fills): the thread's time for the workers told an admission cold
+// or of other settings, beyond the step (the first fill of a view runs long), without the read of the batch, or
+// without twice the least fill to spare; or the thread drawing a frame that does not fit the time left of its fill
+// (the read then misses its slot), or drawing without a cost.
+#[test]
+fn the_thread_draws_in_its_fill_where_a_frame_fits_and_tells_its_time() {
+    let mut c = plan::ReadCost::default();
+    assert_eq!(c.ask(1, 30_000), (plan::ReadCost::COLD_US, 0), "cold");
+    // a fill of 10 ms and a read of 15 ms: 25 ms, less twice the least fill
+    c.took(1, 15_000, 30, 10_000);
+    assert_eq!(c.ask(1, 30_000), (500, 25_000 - 2 * plan::FILL_MIN_US));
+    assert_eq!(c.ask(2, 30_000).1, 0, "other settings");
+    let mut long = plan::ReadCost::default();
+    long.took(1, 15_000, 30, 40_000);
+    assert_eq!(long.ask(1, 30_000).1, 30_000 - 2 * plan::FILL_MIN_US, "at most the step");
+    // a frame of 0.7 ms: drawn with 0.9 ms left, not with less
+    assert!(plan::helps(900, Some(700_000)) && !plan::helps(899, Some(700_000)));
+    assert!(!plan::helps(1_000_000, None), "no cost measured: no drawing");
 }

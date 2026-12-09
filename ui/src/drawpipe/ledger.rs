@@ -386,7 +386,9 @@ pub fn way_ns(period_ns: u64) -> u64 {
 }
 
 /// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in the share `step_share` of a
-/// screen step (`STEP_SHARE`, seven eighths; `LOCKED_SHARE` for a batch aimed at a step of its own) of `period_ns` at `cost_ns` a record, less the `unclaimed` records already fed to them, within the
+/// screen step (`STEP_SHARE`, seven eighths; `LOCKED_SHARE` for a batch aimed at a step of its own) of `period_ns`,
+/// and the acquisition thread in what of its `help_ns` in the step the read of the records granted leaves, at
+/// `read_ns` a record (a locked batch's: `Ask::help_ns`, the board's read of one record), at `cost_ns` a record, less the `unclaimed` records already fed to them, within the
 /// board's `cap`. None,
 /// the worker route declined, when `cap` is zero or the ceiling is below the board's legal minimum `floor` (at most
 /// `cap`). An idle pipe (nothing unclaimed) admits that minimum even when one step's capacity is less: indivisible work
@@ -395,7 +397,7 @@ pub fn way_ns(period_ns: u64) -> u64 {
 /// legal minimum, whatever the backlog: the first grant of a view is conservative (ADR 0088 decision 4), and its
 /// drawing measures the view.
 pub fn ceiling(
-    step_share: (u64, u64),
+    (step_share, help_ns, read_ns): ((u64, u64), u64, u64),
     cap: u32,
     floor: u32,
     workers: usize,
@@ -405,7 +407,9 @@ pub fn ceiling(
 ) -> Option<u32> {
     let Some(c) = cost_ns else { return (cap > 0).then_some(floor.min(cap)) };
     let share = period_ns.saturating_mul(step_share.0) / step_share.1.max(1);
-    let capacity = workers.max(1) as u64 * share / c.max(1);
+    let drawn = workers.max(1) as u64 * share;
+    // the thread draws in what the read of the records leaves of its time: n c = drawn + help - n read
+    let capacity = (drawn / c.max(1)).max(drawn.saturating_add(help_ns) / c.saturating_add(read_ns).max(1));
     let ceiling = capacity.min(cap as u64).saturating_sub(unclaimed) as u32;
     let floor = floor.min(cap);
     if cap == 0 || (ceiling < floor && unclaimed > 0) {

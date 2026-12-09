@@ -43,7 +43,7 @@ fn pipe() -> (Pipe, &'static Counters) {
 /// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, a source of no time.
 fn ask(cap: u32, pool: usize, ahead: bool) -> crate::board::pipe::Ask {
     let source = Some(crate::board::pipe::Source { record_ns: 0, read_ns: 0 });
-    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, in_place: false, source, bytes: 0 }
+    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, in_place: false, source, bytes: 0, help_ns: 0 }
 }
 
 /// `frames` acquired records fed as one batch, with `reserved` (None: charged as it is lent); the batch while the
@@ -61,14 +61,14 @@ fn feed(pipe: &Pipe, c: &Counters, frames: usize, reserved: Option<ledger::Reser
 #[test]
 fn the_ceiling_is_a_steps_work_less_the_backlog() {
     let (timer, flip) = (33_333_000, 30_800_000);
-    let at = |period, cost, backlog| ceiling(STEP_SHARE, 1000, 5, 4, period, cost, backlog);
+    let at = |period, cost, backlog| ceiling((STEP_SHARE, 0, 0), 1000, 5, 4, period, cost, backlog);
     assert_eq!([at(timer, Some(625_000), 0), at(flip, Some(625_000), 0)], [Some(186), Some(172)]);
     assert_eq!([at(timer, Some(625_000), 100), at(timer, Some(1_250_000), 6)], [Some(86), Some(87)]);
-    assert_eq!(ceiling(STEP_SHARE, 100, 5, 4, timer, Some(625_000), 0), Some(100), "never beyond the plan");
+    assert_eq!(ceiling((STEP_SHARE, 0, 0), 100, 5, 4, timer, Some(625_000), 0), Some(100), "never beyond the plan");
     assert_eq!(at(timer, None, 0), Some(5), "nothing comparable measured: the legal minimum");
     assert_eq!(at(timer, None, 300), Some(5), "nothing comparable measured: the legal minimum, whatever the backlog");
     assert_eq!(
-        (ceiling(STEP_SHARE, 3, 5, 4, timer, None, 0), ceiling(STEP_SHARE, 0, 5, 4, timer, None, 0)),
+        (ceiling((STEP_SHARE, 0, 0), 3, 5, 4, timer, None, 0), ceiling((STEP_SHARE, 0, 0), 0, 5, 4, timer, None, 0)),
         (Some(3), None)
     );
     // what a record costs follows the view's batches by a quarter each, a new mapping starts over
@@ -86,15 +86,23 @@ fn the_ceiling_is_a_steps_work_less_the_backlog() {
 #[test]
 fn a_zero_cap_an_exhausted_service_and_a_floor_above_the_ceiling_decline() {
     let p = 33_333_000;
-    assert_eq!(ceiling(STEP_SHARE, 0, 5, 4, p, None, 0), None, "zero cap");
-    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(625_000), 186), None, "the backlog takes the whole share");
-    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(625_000), 500), None, "more than a step behind");
-    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(625_000), 182), None, "four records left, the floor is five");
-    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(625_000), 181), Some(5));
+    assert_eq!(ceiling((STEP_SHARE, 0, 0), 0, 5, 4, p, None, 0), None, "zero cap");
+    assert_eq!(
+        ceiling((STEP_SHARE, 0, 0), 1000, 5, 4, p, Some(625_000), 186),
+        None,
+        "the backlog takes the whole share"
+    );
+    assert_eq!(ceiling((STEP_SHARE, 0, 0), 1000, 5, 4, p, Some(625_000), 500), None, "more than a step behind");
+    assert_eq!(
+        ceiling((STEP_SHARE, 0, 0), 1000, 5, 4, p, Some(625_000), 182),
+        None,
+        "four records left, the floor is five"
+    );
+    assert_eq!(ceiling((STEP_SHARE, 0, 0), 1000, 5, 4, p, Some(625_000), 181), Some(5));
     // idle: the legal minimum, indivisible, finishes in a later step
-    assert_eq!(ceiling(STEP_SHARE, 1000, 5, 4, p, Some(40_000_000), 0), Some(5));
+    assert_eq!(ceiling((STEP_SHARE, 0, 0), 1000, 5, 4, p, Some(40_000_000), 0), Some(5));
     // a plan shorter than the floor arms as planned
-    assert_eq!(ceiling(STEP_SHARE, 3, 5, 4, p, Some(625_000), 0), Some(3));
+    assert_eq!(ceiling((STEP_SHARE, 0, 0), 3, 5, 4, p, Some(625_000), 0), Some(3));
 }
 
 // Break it catches: an admission funded while the readers hold every buffer the board's pool allows (the batch would
@@ -344,6 +352,21 @@ fn a_batch_aimed_at_a_step_of_its_own_is_granted_the_whole_step() {
     let free = crate::board::pipe::Ask { source: None, ..ask(1000, 3, true) };
     let share = 100 * ledger::STEP_SHARE.0 / ledger::STEP_SHARE.1;
     assert_eq!(admit(free), Some(share as u32), "no source plan, no aim: seven eighths");
+}
+
+// Break it catches (#998, the thread's drawing in its fills): a locked grant that leaves out the acquisition thread's
+// time for the workers, or counts it whole although the read of the records granted takes from it, or one smaller
+// with it than without. Four workers at 0.625 ms a record over a 30.8 ms step: 197 alone; with 20 ms of the thread's
+// time and no read, 229; with a read of 0.1 ms a record, (123.2 + 20) / 0.725 = 197.5; with a read of 1 ms, the
+// workers' 197 (the thread then has no time left to draw).
+#[test]
+fn the_thread_s_time_counts_in_a_locked_grant_less_the_read_of_the_records() {
+    let at =
+        |help_ns, read_ns| ceiling((ledger::LOCKED_SHARE, help_ns, read_ns), 1000, 5, 4, 30_800_000, Some(625_000), 0);
+    assert_eq!(at(0, 0), Some(197), "the workers alone");
+    assert_eq!(at(20 * MS, 0), Some(229), "the thread's 20 ms, no read");
+    assert_eq!(at(20 * MS, 100_000), Some(197), "less the read of the records");
+    assert_eq!(at(20 * MS, MS), Some(197), "a read that leaves no time: the workers'");
 }
 
 /// One millisecond (ns).

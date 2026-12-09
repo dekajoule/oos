@@ -435,9 +435,14 @@ is held to that time also when the ring holds every frame armed sooner, so the r
 in every step (the batch's slot) and the batch holds the records of one step's time, fewer than armed where the ring
 is full. A first record that comes late shortens the fill; the read keeps its slot. Without a target (no admission, no
 published step clock) or where one record lasts 25 ms or more, the rule as before: 25 ms after the first record, none
-for such a record, not held. The acquisition thread no longer draws frames for the workers while the ring fills, and
-hands on what it drew while it waited for their funding before the read, so the batch before is not held open through
-this one's fill and read. Verified on the host against the simulated unit on its own clock (ten granted, a trigger
+for such a record, not held. While a held fill runs the acquisition thread draws frames of the batch before for the
+workers, one at a look at the ring and only while one (at the workers' measured cost) fits the time left of the fill,
+and hands on what it drew as soon as none fits, so the read keeps its slot and the batch before is not held open
+through this one's read (`plan::helps`); it hands on what it drew while it waited for their funding before the read.
+The admission counts that drawing in a locked grant: the thread's time for a batch's fill and read in a step, as the
+batches before took it (at most the step, less twice the least fill), less the read of the records granted
+(`Ask::help_ns`, `ledger::ceiling`). In the cadence model 1 ch 5 ns/div reads 491 records a step against 403 without
+it; views bound by their read keep the workers' grant; not yet verified on hardware. Verified on the host against the simulated unit on its own clock (ten granted, a trigger
 every 5 ms, the first 4.3 ms after the call: the read-out the planned read before a deadline 40 ms after the call,
 beyond the rule's 25 ms; five granted at a trigger every millisecond, held to a deadline 20 ms after the call; a
 deadline already past: 4 ms of records), and in a model of the unit's view (`cadence_tests.rs`: one read a step,

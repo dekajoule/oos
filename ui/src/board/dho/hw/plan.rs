@@ -157,9 +157,9 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
 ) {
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
-    let read_us = armed.read.planned_us(stamp, 1);
+    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000);
     let reserved = match admitting(&next, false) {
-        Some(x) => match admit(&next, p, x, (true, read_us)) {
+        Some(x) => match admit(&next, p, x, (true, read)) {
             Some((frames, r)) => {
                 next.frames = frames;
                 r
@@ -303,9 +303,36 @@ impl Slot {
     /// The batch of `count` records was read by `now_us`: after a held fill, its read is measured into `read`.
     pub(super) fn read_done(&self, read: &mut ReadCost, stamp: u64, now_us: u64, count: u32) {
         if let Some((first, f)) = self.held.get() {
-            read.took(stamp, now_us.saturating_sub(first + f.end_us(count)), count);
+            read.took(stamp, now_us.saturating_sub(first + f.end_us(count)), count, f.end_us(count));
         }
     }
+}
+
+/// The idle work of a held fill (`seq::acquire_batch_planned`, given the time left of the fill): this thread draws
+/// frames of the batch before for the workers `pipe` where one fits the time left (`helps`), and hands them on as soon
+/// as none fits, so the read keeps its slot and the batch before is not held open through it (#998).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn help_in_fill<'a>(
+    pipe: Option<&'a dyn crate::board::pipe::Workers>,
+    helper: &'a mut crate::board::pipe::Helper,
+) -> impl FnMut(u64) -> bool + 'a {
+    let frame_ns = pipe.and_then(|x| x.frame_ns());
+    move |left_us| match pipe {
+        Some(x) if helps(left_us, frame_ns) => x.help(helper),
+        Some(x) => {
+            x.help_done(helper);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Whether the acquisition thread draws a frame for the workers (`Workers::help`) with `left_us` of a held fill left,
+/// a frame costing them `frame_ns` (on their cores; this thread's is not slower): only where it ends before the fill
+/// does, with a look at the ring (200 us) to spare, so that the read keeps its slot (#998). Never without a cost.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn helps(left_us: u64, frame_ns: Option<u64>) -> bool {
+    frame_ns.is_some_and(|f| left_us >= f / 1000 + 200)
 }
 
 /// The read of a batch, from the end of its fill to the end of its read-out, as measured on batches of the same
@@ -319,6 +346,9 @@ pub(super) struct ReadCost {
     stamp: u64,
     mean_ns: u64,
     dev_ns: u64,
+    /// the held fills and their reads, smoothed by a quarter a batch (us): the time the thread has in a step for a
+    /// batch, in which it draws for the workers what the read leaves (`ask`)
+    fill_us: u64,
 }
 
 impl ReadCost {
@@ -341,16 +371,31 @@ impl ReadCost {
         fixed_us + (frames as u64 * frame_ns).div_ceil(1000)
     }
 
-    /// A read of `frames` records of the settings `stamp` took `us`.
-    pub(super) fn took(&mut self, stamp: u64, us: u64, frames: u32) {
+    /// A read of `frames` records of the settings `stamp` took `us`, after a held fill of `fill_us`.
+    pub(super) fn took(&mut self, stamp: u64, us: u64, frames: u32, fill_us: u64) {
         let ns = (us * 1000 / frames.max(1) as u64).max(1);
         if self.stamp != stamp || self.mean_ns == 0 {
-            *self = ReadCost { stamp, mean_ns: ns, dev_ns: 0 };
+            *self = ReadCost { stamp, mean_ns: ns, dev_ns: 0, fill_us: fill_us + us };
             return;
         }
         let d = ns.abs_diff(self.mean_ns);
         self.mean_ns = ((3 * self.mean_ns + ns) / 4).max(1);
         self.dev_ns = (3 * self.dev_ns + d) / 4;
+        self.fill_us = (3 * self.fill_us + fill_us + us) / 4;
+    }
+
+    /// What an admission under the settings `stamp` is told (`admit`): the read of one record (us, `planned_us`) and
+    /// how long the thread has for a batch's fill and read in a step of `step_us` (us, as the held fills and their
+    /// reads took, at most the step; 0 cold), less twice the least fill (`FILL_MIN_US`): a grant the workers raise by
+    /// the thread's drawing reads for so long that the fill keeps its least with as much to spare, or a fill at its
+    /// least would move the read past the slot.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn ask(&self, stamp: u64, step_us: u64) -> (u64, u64) {
+        let fill_us = match self.stamp == stamp {
+            true => self.fill_us.min(step_us).saturating_sub(2 * FILL_MIN_US),
+            false => 0,
+        };
+        (self.planned_us(stamp, 1), fill_us)
     }
 }
 
@@ -399,13 +444,14 @@ pub(super) fn admit(
     b: &Settings,
     p: &hz::Params,
     x: &dyn crate::board::pipe::Workers,
-    (ahead, read_us): (bool, u64),
+    (ahead, (read_us, help_us)): (bool, (u64, u64)),
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
     let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
     let (source, bytes) = (Some(source(p, read_us)), seq::frame_bytes(b, p) as u64);
     let in_place = !ahead && in_place(b, p);
     let pool = super::decode::POOL;
-    let ask = crate::board::pipe::Ask { cap: b.frames, floor, pool, ahead, in_place, source, bytes };
+    let help_ns = help_us * 1000;
+    let ask = crate::board::pipe::Ask { cap: b.frames, floor, pool, ahead, in_place, source, bytes, help_ns };
     let (granted, r) = x.admit(ask)?;
     Some((admitted(b.frames, granted), r))
 }
@@ -436,11 +482,11 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     changed: impl Fn() -> bool,
 ) -> bool {
     let mut funded = None;
-    let read_us = armed.read.planned_us(stamp, 1);
+    let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000);
     let free = || match ahead {
         true => armed.reserved.fund(),
         false => {
-            funded = admit(b, p, x, (false, read_us));
+            funded = admit(b, p, x, (false, read));
             funded.is_some()
         }
     };
