@@ -383,14 +383,154 @@ fn hang_up(s: &TcpStream) -> bool {
     false
 }
 
+/// A copy of the screen's pixels, to be encoded off the frame loop.
+pub(crate) fn snapshot(cv: &Canvas) -> Canvas {
+    let mut shot = Canvas::new(cv.w, cv.h);
+    shot.px.copy_from_slice(&cv.px);
+    shot
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod panel {
+    //! Demand for fresh panel pixels. The frame loop takes the queued group at submission. Dropping that
+    //! group's capture cancels its readers, and completing it gives them one shared immutable snapshot.
+
+    use crate::gfx::Canvas;
+    use std::cell::RefCell;
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::sync::{Arc, Weak};
+    use std::time::Duration;
+
+    // Use at most the HTTP sender budget, including readers that are already encoding a snapshot.
+    pub(crate) const MAX_READERS: usize = crate::net::MAX_SENDERS;
+
+    #[derive(Default)]
+    pub(crate) struct Panel {
+        slots: RefCell<[Weak<()>; MAX_READERS]>,
+        queued: RefCell<Capture>,
+    }
+
+    pub(crate) struct Request {
+        // Own the slot until the sender is done with its snapshot or abandons its response.
+        _slot: Arc<()>,
+        pixels: Receiver<Arc<Canvas>>,
+    }
+
+    struct Reader {
+        slot: Weak<()>,
+        pixels: SyncSender<Arc<Canvas>>,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Capture(Vec<Reader>);
+
+    impl Panel {
+        pub(crate) fn request(&self) -> Option<Request> {
+            let mut slots = self.slots.borrow_mut();
+            let free = slots.iter_mut().find(|slot| slot.strong_count() == 0)?;
+            let slot = Arc::new(());
+            *free = Arc::downgrade(&slot);
+            let (send, pixels) = mpsc::sync_channel(1);
+            let mut queued = self.queued.borrow_mut();
+            queued.remove_abandoned();
+            queued.0.push(Reader { slot: Arc::downgrade(&slot), pixels: send });
+            Some(Request { _slot: slot, pixels })
+        }
+
+        pub(crate) fn take(&self) -> Option<Capture> {
+            let mut capture = self.queued.take();
+            capture.remove_abandoned();
+            (!capture.0.is_empty()).then_some(capture)
+        }
+
+        /// After the CPU's copy to the panel. A held picture was not submitted: the group waits for a later one.
+        pub(crate) fn presented(&self, cv: &Canvas, held: bool) {
+            if held {
+                return;
+            }
+            if let Some(capture) = self.take() {
+                capture.complete(cv);
+            }
+        }
+
+        pub(crate) fn cancel_queued(&self) {
+            self.queued.take();
+        }
+
+        #[cfg(test)]
+        pub(crate) fn outstanding(&self) -> usize {
+            self.slots.borrow().iter().filter(|slot| slot.strong_count() != 0).count()
+        }
+    }
+
+    impl Request {
+        pub(crate) fn wait(&self) -> Option<Arc<Canvas>> {
+            // Only a background HTTP sender waits. Bound its wait even if the frame loop stops making progress.
+            self.pixels.recv_timeout(Duration::from_secs(5)).ok()
+        }
+    }
+
+    impl Capture {
+        fn remove_abandoned(&mut self) {
+            self.0.retain(|reader| reader.slot.strong_count() != 0);
+        }
+
+        pub(crate) fn complete(mut self, cv: &Canvas) {
+            self.remove_abandoned();
+            if self.0.is_empty() {
+                return;
+            }
+            let pixels = Arc::new(super::snapshot(cv));
+            for reader in self.0 {
+                // Each reader has one empty slot. A departed reader needs no response.
+                let _ = reader.pixels.try_send(Arc::clone(&pixels));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::mpsc::TryRecvError;
+
+        #[test]
+        fn only_the_owning_panel_capture_answers_and_its_readers_share_storage() {
+            let panel = Panel::default();
+            let cv = Canvas::new(1, 1);
+            let earlier = panel.request().unwrap();
+            let earlier_frame = panel.take().unwrap();
+            let later = panel.request().unwrap();
+            earlier_frame.complete(&cv);
+            assert!(matches!(later.pixels.try_recv(), Err(TryRecvError::Empty)));
+            drop(earlier);
+
+            let same_frame = panel.request().unwrap();
+            let submitted_frame = panel.take().unwrap();
+            submitted_frame.complete(&cv);
+            let first = later.pixels.try_recv().unwrap();
+            let second = same_frame.pixels.try_recv().unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            drop((later, same_frame));
+            assert_eq!(panel.outstanding(), 0);
+            assert!(panel.take().is_none());
+        }
+    }
+}
+
 /// The live picture as the frame loop owns it; the encoder thread ends with it.
 pub struct Live {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) panel: panel::Panel,
     pub(crate) shots: Arc<Shots>,
 }
 
 impl Default for Live {
     fn default() -> Live {
-        Live { shots: Shots::new() }
+        Live {
+            #[cfg(any(target_os = "linux", test))]
+            panel: Default::default(),
+            shots: Shots::new(),
+        }
     }
 }
 
