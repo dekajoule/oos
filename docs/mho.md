@@ -202,6 +202,27 @@ find the words without a signal on an input. `--searchnow` (mho-dev-93 or later)
 scope run its own search in `--skew`'s view (`/oos/mho-adc-align-search-now`, read at the next trigger change), then
 takes `--skew`'s records.
 
+## Recording the generator's modulation
+
+The generator's modulation (AM, FM, PM) is not driven by OOS yet: the screen's settings are not passed on to the
+generator board (issue #1019). Three modulation words of generator 1 are known from one stock setting each (section 12.5
+of [protocols/mho-acquisition.md](protocols/mho-acquisition.md)); the depth, the deviation, the modulating frequency and
+the modulating shape need a recording of what the stock system sets over their ranges. With the release's
+`mho-check.py` and `mho-modulation.py` in one folder, on the computer, under the **stock system** (not under OOS):
+
+```sh
+python3 mho-modulation.py <scope-ip> [--gen 1|2|both] [--quick]
+```
+
+It needs network adb as root and SCPI on port 5555, as `mho-settings.py` does. It steps each generator through AM, FM and
+PM over SCPI, one setting at a time (a sine of 10 kHz at 1 Vpp as the carrier; the depth or deviation from 0 to its
+largest; the modulating frequency from 2 mHz to 1 MHz; each modulating shape; for FM the carrier at 100 kHz and 1 MHz;
+AM on a square, a ramp, a pulse and noise as the carrier, at 0.5 and 2 Vpp and with an offset), reads the generator's
+block of FPGA words after each step (reading only) and sets the generator back; about four minutes for each generator
+(`--quick`: two). The output may stay unconnected. `--dry-run` prints the steps without touching the scope. A command
+the scope refuses is tried in its next spelling, and every refusal is in the file. Attach
+`mho-modulation-<model>-<date>.txt` to issue #1019; the first part of it lists, for each step, the words that changed.
+
 ## Working on the MHO900
 
 The MHO900 is not part of main and not part of the release builds yet: its code lives on the branch `oos-mho`, which
