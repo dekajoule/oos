@@ -667,6 +667,61 @@ fn a_step_of_two_batches_shows_both_or_keeps_its_picture() {
     assert_eq!(merge_once(&pipe).frames, 10, "one batch a step: alone");
 }
 
+// Break it catches (#998, option C, review of #1022): a step whose second batch never comes (cancelled, aimed at a
+// later step) shown with its first batch alone, or that batch folded into a newer step's picture (a stale part, some
+// 1.5 times the records), or held for good (`LOST_AFTER` never reached); its records not counted as left out.
+#[test]
+fn a_step_short_of_its_batches_is_left_out_never_mixed_into_a_newer_picture() {
+    let (pipe, c, steps) = timed_pipe();
+    let source = Some(crate::board::pipe::Source { record_ns: 0, read_ns: 0 });
+    let two = crate::board::pipe::Ask { source, per_step: 2, ..ask(10, 3, false) };
+    let (a, fed_a) = feed_admitted(&pipe, c, 10, Pipe::admit(&pipe, two));
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    drop(fed_a);
+    assert_eq!((a.target, a.per_step), (Some(11), 2));
+    let not_taken = || c.by_cause().0[Cause::NotTaken as usize];
+    let before = not_taken();
+    for (step, next) in [(11, 134), (12, 168)] {
+        steps.publish(Snapshot { step, next_ns: next * MS, period_ns: 33_333_333 });
+        assert_eq!(merge_once(&pipe).frames, 0, "step {}: its first batch alone is not shown", step);
+    }
+    // one batch a step from step 13 on: its picture holds its own records only
+    let one = crate::board::pipe::Ask { source, ..ask(7, 3, false) };
+    let (_, fed) = feed_admitted(&pipe, c, 7, Pipe::admit(&pipe, one));
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    drop(fed);
+    steps.publish(Snapshot { step: 13, next_ns: 201 * MS, period_ns: 33_333_333 });
+    assert_eq!(merge_once(&pipe).frames, 7, "the newer picture without the old step's batch");
+    assert_eq!((not_taken() - before, Mail::lock(&pipe.mail).later.len()), (10, 0), "left out, counted, none held");
+}
+
+// Break it catches (#998, option C, review of #1022): sets held for steps far ahead without a bound (the oldest step
+// held not let go past `HELD` sets a batch a step), or a STOP that leaves sets held for a later step uncommitted.
+#[test]
+fn sets_held_ahead_are_bounded_and_a_stop_commits_them() {
+    let (pipe, c, steps) = timed_pipe();
+    let mut helper = Helper::default();
+    // two a step, aimed far ahead: steps 40 to 45, each whole
+    for _ in 0..12 {
+        let far = Some(crate::board::pipe::Source { record_ns: 1_000 * MS, read_ns: 0 });
+        let ask = crate::board::pipe::Ask { source: far, per_step: 2, pool: 100, ..ask(5, 3, false) };
+        let (_, fed) = feed_admitted(&pipe, c, 5, Pipe::admit(&pipe, ask));
+        while pipe.help(&mut helper) {}
+        pipe.help_done(&mut helper);
+        drop(fed);
+    }
+    let held: usize = Mail::lock(&pipe.mail).held_sets();
+    assert!(held <= 4 * 2, "at most four sets a batch a step held: {}", held);
+    steps.publish(Snapshot { step: 11, next_ns: 134 * MS, period_ns: 33_333_333 });
+    // a STOP commits what is held, whole steps for later ones too
+    let got = pipe.commit_stopped(&mut [0; 4], &mut (0.0, 0.0));
+    assert_eq!(got.frames, 12 * 5, "every batch committed at the STOP, those held too ({} sets held)", held);
+    assert_eq!(Mail::lock(&pipe.mail).later.len(), 0, "none held after the STOP");
+}
+
 // Break it catches (draw-pipeline plan, step 3c: commit each batch once against its own target): two batches published
 // by one merge accounted as one, against the earlier target only, or a batch admitted later not accounted at all.
 #[test]
@@ -1119,6 +1174,11 @@ fn two_batches_a_step_are_meant_for_it_half_a_step_apart() {
     assert_eq!(ledger.step_for(20, 8_000, two), (20, 8_000 + 15_000), "a later step as asked, its first");
     assert_eq!(ledger.step_for(20, 8_000, (1, 30_000)), (21, 8_000), "one a step from now: the next step");
     assert_eq!(ledger.step_for(21, 8_000, two), (22, 8_000 + 15_000), "two again: a step of its own, its first");
+    // the second of a step whose own target is the step after joins it (the step's two together, late), one later
+    // still starts a step
+    assert_eq!(ledger.step_for(23, 8_000, two), (22, 8_000), "the second joins step 22, a step late");
+    assert_eq!(ledger.step_for(24, 8_000, two), (24, 8_000 + 15_000));
+    assert_eq!(ledger.step_for(26, 8_000, two), (26, 8_000 + 15_000), "two steps past: a step of its own");
     let three = Ledger::new();
     let k3: Vec<_> = (0..4).map(|_| three.step_for(5, 9_000, (3, 30_000))).collect();
     assert_eq!(k3, [(5, 29_000), (5, 19_000), (5, 9_000), (6, 29_000)], "three a step, a third apart");

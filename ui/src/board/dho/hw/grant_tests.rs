@@ -868,7 +868,8 @@ fn a_batch_arms_no_more_records_than_its_read_fits_in_the_step() {
 fn a_step_takes_k_batches_where_they_carry_more_records() {
     let mut c = plan::ReadCost::default();
     assert_eq!(c.split(1, 30_800, 26), (1, u32::MAX), "nothing measured: one batch, unbounded");
-    // a read of 0.6 ms a record, 1 ms from the read before to the fill, the ring from 0.6 ms after it at 0.2 ms a record
+    // a read of 0.6 ms a record, 1 ms from the read before to the fill, the ring from 0.6 ms after it at 0.2 ms a
+    // record
     c.took(1, 15_600, 26, 5_000);
     c.prep(Some(1_000), 0);
     c.ring(Some(600), 200_000);
@@ -897,4 +898,74 @@ fn a_step_takes_k_batches_where_they_carry_more_records() {
     slow.ring(Some(500), 16_000_000);
     slow.granted(2, (50, 1));
     assert_eq!(slow.split(1, 30_800, 50).0, 1, "the ring bounds: one batch");
+}
+
+/// `ReadCost` after `n` batches of a view like Dots On at the reference view, one a step from `t_us` on (stamp
+/// `stamp`): 26 records read in 22 ms after a fill of 5 ms, 1.5 ms from the read before to the fill, 0.6 ms to the
+/// ring's start, 0.2 ms a record in it; the time after the last read.
+fn steady(c: &mut plan::ReadCost, stamp: u64, mut t_us: u64, n: u32) -> u64 {
+    for _ in 0..n {
+        let first = t_us + 1_500;
+        c.took(stamp, 22_000, 26, 5_000);
+        c.prep(c.since_read(stamp, first, 30_800), 0);
+        c.ring(c.since_read(stamp, t_us + 600, 30_800), 200_000);
+        t_us = first + 5_000 + 22_000;
+        c.read_end(stamp, t_us);
+    }
+    t_us
+}
+
+// Break it catches (#998, review of #1022): a sample of the way taken across a STOP, a pause of the trigger or a
+// change of settings (the time since the last read, whatever came between): after a 10 s STOP `frames` was 1 for 17
+// batches, after a 300 ms reconfiguration for 9, the batches at their legal minimum, and the lock's choice for the
+// settings taken inside that window.
+#[test]
+fn a_gap_between_two_reads_is_no_sample_of_the_way() {
+    let mut c = plan::ReadCost::default();
+    let t = steady(&mut c, 1, 1_000_000, 40);
+    let settled = c.frames(1, 30_800);
+    assert!((24..=30).contains(&settled), "settled: {}", settled);
+    // RUN after a 10 s STOP, the same settings: the first batches as before
+    let t = steady(&mut c, 1, t + 10_000_000, 1);
+    assert_eq!(c.frames(1, 30_800), settled, "after the STOP");
+    assert_eq!(c.since_read(1, t + 10_000_000, 30_800), None, "a gap is no sample");
+    // new settings after a 300 ms reconfiguration: cold for their first read, then as measured, never 1
+    c.took(2, 22_000, 26, 5_000);
+    c.prep(c.since_read(2, t + 300_000, 30_800), 0);
+    c.read_end(2, t + 330_000);
+    assert_eq!(c.frames(2, 30_800), u32::MAX, "the first read of new settings: no way measured yet");
+    steady(&mut c, 2, t + 330_000, 1);
+    assert_eq!(c.frames(2, 30_800), settled, "the second: as measured");
+}
+
+// Break it catches (#998, the lock per view, review of #1022): the choice for the settings taken from reads whose way
+// spans a gap, or before eight clean reads: workers bound with a short read (1 ch 5 ns/div) right after a change of
+// settings must still turn the lock off, and a view that the read bounds must keep it.
+#[test]
+fn the_lock_s_choice_counts_only_clean_reads() {
+    let mut c = plan::ReadCost::default();
+    // the workers grant 400 of 1,000 records a step, read at 2 us each, after a 300 ms change of settings
+    let mut t = 5_000_000;
+    for i in 0..12 {
+        let first = t + 1_000;
+        c.took(3, 300 + 800, 400, 5_000);
+        c.prep(c.since_read(3, first, 30_800), 0);
+        c.ring(c.since_read(3, t + 100, 30_800), 10_000);
+        c.granted(400, (1_000, 1));
+        let (k, _) = c.split(3, 30_800, 1_000);
+        assert_eq!(k == 0, i >= 8, "read {}: the lock off from the eighth clean read on", i);
+        t = first + 5_000 + 1_100;
+        c.read_end(3, t);
+    }
+    // Dots On, bound by the 4 MB read: kept
+    let mut on = plan::ReadCost::default();
+    steady(&mut on, 1, 1_000_000, 20);
+    on.granted(26, (26, 1));
+    assert_ne!(on.split(1, 30_800, 26).0, 0, "the reference view stays locked");
+}
+
+// Break it catches: the board asking for more batches a step than the workers aim at one (`Ledger::step_for` clamps K).
+#[test]
+fn the_board_and_the_workers_bound_k_alike() {
+    assert_eq!(plan::PER_STEP_MAX as u64, crate::drawpipe::ledger::PER_STEP_MAX);
 }

@@ -191,14 +191,20 @@ impl Ledger {
     /// it; and the lead of the drawing before the step, `draw_ns`, smoothed by an eighth a batch, so that the place of
     /// the read in its step, and with it the records the ring holds by then, does not follow the scatter of the
     /// backlog; the i-th of K (from 0) (K - 1 - i) K-ths of the step of `period_ns` more, so the K are a K-th of a step
-    /// apart and the last ends where one batch a step would. The first aim takes `draw_ns` as it is; the first after a
-    /// change of K starts a step. A batch cancelled after its aim keeps its place: the next one is meant for the step
-    /// after it once the step has its K. One caller: the admission, on the acquisition thread.
+    /// apart and the last ends where one batch a step would. A later one of K joins its step even where its own target
+    /// is the step after (late by a step: the step's K shown together a step late, not the first alone); one whose
+    /// target is later still starts a step, and the step it leaves short is not shown (`drawpipe::later`). The first
+    /// aim takes `draw_ns` as it is; the first after a change of K starts a step. A batch cancelled after its aim keeps
+    /// its place: the next one is meant for the step after it once the step has its K. One caller: the admission, on
+    /// the acquisition thread.
     pub fn step_for(&self, target: u64, draw_ns: u64, (per_step, period_ns): (u64, u64)) -> (u64, u64) {
         let k = per_step.clamp(1, PER_STEP_MAX);
         let (aimed, n) = (self.aimed.load(Ordering::Relaxed), self.in_aimed.load(Ordering::Relaxed));
         let same = self.per_step.swap(k, Ordering::Relaxed) == k;
-        let (step, i) = if same && target <= aimed && n < k { (aimed, n) } else { (target.max(aimed + 1), 0) };
+        // a step's K stay together: a later one joins a step still short of them when its own target is that step or
+        // the next (it is then late by a step, and the step shows its K a step late, not one of them alone)
+        let joins = same && n < k && target <= aimed + 1;
+        let (step, i) = if joins { (aimed, n) } else { (target.max(aimed + 1), 0) };
         self.aimed.store(step, Ordering::Relaxed);
         self.in_aimed.store(i + 1, Ordering::Relaxed);
         let lead = match self.lead.load(Ordering::Relaxed) {
@@ -240,9 +246,9 @@ impl Ledger {
     /// after its target counts late (the maintainer's decision for step 3c: a due batch waiting for output capacity is
     /// Late), its first stage late the merge; this count is the sub-reason. `records`: the records of the batches held
     /// (`Acc::records`), retained in the set for the screen until a merge takes it (at most `drawpipe::OUTPUT_HOLD`
-    /// steps, and `drawpipe::HELD_BATCHES` batches whatever the caller). Logged, with the records waiting and the late merges so far, at the 1st, 2nd,
-    /// 4th, 8th, ... held step, so a unit's log tells a wait for the output apart from late drawing (a late merge's
-    /// line names the steps held for the output so far).
+    /// steps, and `drawpipe::HELD_BATCHES` batches whatever the caller). Logged, with the records waiting and the late
+    /// merges so far, at the 1st, 2nd, 4th, 8th, ... held step, so a unit's log tells a wait for the output apart from
+    /// late drawing (a late merge's line names the steps held for the output so far).
     pub fn wait_for_output(&self, records: usize) {
         let n = self.output_waits.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
@@ -403,16 +409,15 @@ pub fn way_ns(period_ns: u64) -> u64 {
 }
 
 /// The records one batch may arm (draw-pipeline plan, step 3b): what `workers` draw in the share `step_share` of a
-/// screen step (`STEP_SHARE`, seven eighths; `LOCKED_SHARE` for a batch aimed at a step of its own) of `period_ns`,
-/// and the acquisition thread in what of its `help_ns` in the step the read of the records granted leaves, at
-/// `read_ns` a record (a locked batch's: `Ask::help_ns`, the board's read of one record), at `cost_ns` a record, less the `unclaimed` records already fed to them, within the
-/// board's `cap`. None,
-/// the worker route declined, when `cap` is zero or the ceiling is below the board's legal minimum `floor` (at most
-/// `cap`). An idle pipe (nothing unclaimed) admits that minimum even when one step's capacity is less: indivisible work
-/// that finishes in a later step (ADR 0088 decision 3), else a view whose cost is above it would never be armed and
-/// never measured again. Without a cost (no comparable sample: a new view of another kind, nothing measured yet) the
-/// legal minimum, whatever the backlog: the first grant of a view is conservative (ADR 0088 decision 4), and its
-/// drawing measures the view.
+/// screen step (`STEP_SHARE`, seven eighths; `LOCKED_SHARE` for a batch aimed at a step of its own) of `period_ns`, and
+/// the acquisition thread in what of its `help_ns` in the step the read of the records granted leaves, at `read_ns` a
+/// record (a locked batch's: `Ask::help_ns`, the board's read of one record), at `cost_ns` a record, less the
+/// `unclaimed` records already fed to them, within the board's `cap`. None, the worker route declined, when `cap` is
+/// zero or the ceiling is below the board's legal minimum `floor` (at most `cap`). An idle pipe (nothing unclaimed)
+/// admits that minimum even when one step's capacity is less: indivisible work that finishes in a later step (ADR 0088
+/// decision 3), else a view whose cost is above it would never be armed and never measured again. Without a cost (no
+/// comparable sample: a new view of another kind, nothing measured yet) the legal minimum, whatever the backlog: the
+/// first grant of a view is conservative (ADR 0088 decision 4), and its drawing measures the view.
 pub fn ceiling(
     (step_share, help_ns, read_ns): ((u64, u64), u64, u64),
     cap: u32,

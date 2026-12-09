@@ -32,8 +32,8 @@ pub type VoltsFn = fn(&[u8], usize, usize, usize, usize, (f32, f32), &mut Vec<f3
 /// with a header).
 pub type CodesInto = Arc<dyn Fn(&[u8], &mut Frame) -> Option<CodeLayout> + Send + Sync>;
 
-/// Why a frame that was read was not drawn (ADR 0088 decision 7): each frame `dropped` counts is counted under one cause
-/// too, by the place that leaves it out (`Counters::exclude`).
+/// Why a frame that was read was not drawn (ADR 0088 decision 7): each frame `dropped` counts is counted under one
+/// cause too, by the place that leaves it out (`Counters::exclude`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// the deposit workers still held every read-out buffer: the batch's frames before the newest were not drawn; or
@@ -252,9 +252,10 @@ pub struct Ask {
 }
 
 /// The board's plan of a batch's source (`Ask::source`), in ns: how long one record lasts, and the read of one record
-/// as the board measured it (a record's share of the play and DMA read after the fill). The fill between them is not planned in: the board
-/// ends it at the source's deadline (#998, the locked cadence), so a batch is meant for the earliest step its first
-/// record and its read can make, and the workers' ledger at no step before the one after the last batch's.
+/// as the board measured it (a record's share of the play and DMA read after the fill). The fill between them is not
+/// planned in: the board ends it at the source's deadline (#998, the locked cadence), so a batch is meant for the
+/// earliest step its first record and its read can make, and the workers' ledger at no step before the one after the
+/// last batch's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Source {
     pub record_ns: u64,
@@ -362,16 +363,16 @@ pub trait Workers: Sync {
         None
     }
     /// The admission of a batch before it is armed (ADR 0088 decision 2; draw-pipeline plan, step 3b, `Ask`): the
-    /// frames they draw in seven eighths of a screen step (a whole one for a batch aimed at a step of its own) less what they still have to claim, up to `cap` (the batch's
-    /// planned frames)
-    /// and not below the board's legal `floor` for it, with the reservation that funds the batch's buffer among the
-    /// board's `pool` of read-out buffers and names the screen step the batch is meant for. A batch armed `ahead` comes
-    /// with an unfunded reservation, funded before its read (`Reservation::fund`), and its ceiling subtracts no backlog:
-    /// the readers' places (`pool - 1`) bound it instead. Its read is funded only when one is free, so the readers then
-    /// hold at most `pool - 2` other batches (the one fed just before it, with the board's pool of three), each at most
-    /// one grant: with its own records at most `pool - 1` grants are in flight. What is unclaimed at its prearm belongs
-    /// to the batch whose place it takes. None declines the batch: the board does not arm it on their account. Without
-    /// a measure and a ledger of their own, `cap` and an empty reservation.
+    /// frames they draw in seven eighths of a screen step (a whole one for a batch aimed at a step of its own) less
+    /// what they still have to claim, up to `cap` (the batch's planned frames) and not below the board's legal `floor`
+    /// for it, with the reservation that funds the batch's buffer among the board's `pool` of read-out buffers and
+    /// names the screen step the batch is meant for. A batch armed `ahead` comes with an unfunded reservation, funded
+    /// before its read (`Reservation::fund`), and its ceiling subtracts no backlog: the readers' places (`pool - 1`)
+    /// bound it instead. Its read is funded only when one is free, so the readers then hold at most `pool - 2` other
+    /// batches (the one fed just before it, with the board's pool of three), each at most one grant: with its own
+    /// records at most `pool - 1` grants are in flight. What is unclaimed at its prearm belongs to the batch whose
+    /// place it takes. None declines the batch: the board does not arm it on their account. Without a measure and a
+    /// ledger of their own, `cap` and an empty reservation.
     fn admit(&self, ask: Ask) -> Option<(u32, Reservation)> {
         Some((ask.cap, Reservation::default()))
     }

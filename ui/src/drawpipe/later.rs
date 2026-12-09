@@ -3,25 +3,27 @@
 
 //! Whole batches meant for a later step than the next merge's (#998, the locked cadence): their maps are held and
 //! folded into the set for the screen by the merge of their step, so a step shows the batches aimed at it and no
-//! others. Aimed with a lead larger than their drawing (the workers' estimate of what is before them), the batches of
-//! a step at two a step were whole a step early and merged with the step before: the DHO924S showed Dots On pictures
-//! of 1 to 102 records (2026-12-09, a step whose batches went early stood in with one record).
+//! others. Aimed with a lead larger than their drawing (the workers' estimate of what is before them), the batches of a
+//! step at two a step were whole a step early and merged with the step before: the DHO924S showed Dots On pictures of 1
+//! to 102 records (2026-12-09, a step whose batches went early stood in with one record).
 //!
 //! Where a step is meant for K batches (`Ask::per_step`, the owner's choice of 2026-12-09), their sets are held until
-//! all K are whole and go to the set for the screen together: a step shows K batches or keeps its picture, never one
-//! of them alone (shown as they came, Dots On at the reference view showed pictures of 17 or 34 records on the
-//! DHO924S, 2026-12-09). One batch a step is held as before.
+//! all K are whole and go to the set for the screen together: a step shows K batches or keeps its picture, never one of
+//! them alone, and a step whose others never come is left out, counted (`lose`) (shown as they came, Dots On at the
+//! reference view showed pictures of 17 or 34 records on the DHO924S, 2026-12-09). One batch a step is held as before.
 
 use super::{fold, Acc, Mail, Pipe};
-use crate::board::pipe::Counters;
+use crate::board::pipe::{Cause, Counters};
 use std::sync::Mutex;
 
-/// Sets held for later steps at most, a step's batches each: two steps of two sets. Beyond, the oldest step held goes
-/// to the set for the screen at once (with one batch a step: the batch itself).
+/// Sets held for later steps at most, for each batch a step (K): two steps of a batch's maps and its bands' set.
+/// Beyond, with one batch a step the batch goes to the set for the screen at once (all its sets, or none held); with K
+/// the oldest step held goes, whole, to the set for the screen, or, not whole, is left out (`lose`).
 const HELD: usize = 4;
 
-/// Steps after its own that a step whose batches are not all whole is folded anyway (`Pipe::release_later`): the
-/// others were cancelled after their aim, or none of their records reached a picture, and do not come.
+/// Steps after its own that a step whose batches are not all whole is left out (`Pipe::release_later`, `lose`): the
+/// others were cancelled after their aim, aimed at a later step (`Ledger::step_for`), or none of their records reached
+/// a picture. Shown, its batches would be one step's part in a newer step's picture.
 const LOST_AFTER: u64 = 2;
 
 /// What a whole batch is meant for (`record::Record::later`): its target step, the batches meant for it (K), and
@@ -42,30 +44,25 @@ pub(super) struct Held {
 }
 
 impl Held {
-    fn due(&self, step: Option<u64>) -> bool {
-        step.is_none_or(|s| self.target <= s && (self.whole >= self.per_step || self.target + LOST_AFTER <= s))
+    fn whole(&self) -> bool {
+        self.whole >= self.per_step
     }
 }
 
 /// The sets of a whole batch (its maps and its picture in bands, either may be missing; `Batch`'s `Drop`) to `mail`:
-/// with `aim` held for its step, or folded into what the UI has not taken yet (`fold`). One batch a step: a set
+/// with `aim` held for its step, or folded into what the UI has not taken yet (`fold`). One batch a step: a batch
 /// meant for a step after the next merge's is held, any other folded, as before. K a step: the sets of each are held
 /// until the K-th is whole, then all go together, at once when their step is the next merge's, else at its merge.
 /// Returns maps to draw the next ones into.
 pub(super) fn publish(mail: &Mutex<Mail>, sets: Vec<Acc>, counters: &Counters, aim: Option<Aim>) -> Vec<Acc> {
-    let mut go = Vec::new();
-    let mut spares = Vec::new();
+    let (mut go, mut lost) = (Vec::new(), Vec::new());
     match aim {
         Some(a) if a.per_step <= 1 => {
-            for set in sets {
-                let mut mb = Mail::lock(mail);
-                if a.early && mb.held_sets() < HELD {
-                    mb.later.push(Held { target: a.target, per_step: 1, whole: 1, sets: vec![set] });
-                    spares.extend(mb.spare.pop());
-                } else {
-                    drop(mb);
-                    go.push(set);
-                }
+            let mut mb = Mail::lock(mail);
+            if a.early && mb.held_sets() + sets.len() <= HELD {
+                mb.later.push(Held { target: a.target, per_step: 1, whole: 1, sets });
+            } else {
+                go = sets;
             }
         }
         Some(a) => {
@@ -80,38 +77,63 @@ pub(super) fn publish(mail: &Mutex<Mail>, sets: Vec<Acc>, counters: &Counters, a
             let h = &mut mb.later[i];
             (h.whole, h.per_step) = (h.whole + 1, h.per_step.max(a.per_step));
             h.sets.extend(sets);
-            if h.whole >= h.per_step && !a.early {
+            if h.whole() && !a.early {
                 go.extend(mb.later.remove(i).sets);
             } else if mb.held_sets() > HELD * a.per_step as usize {
                 let oldest = (0..mb.later.len()).min_by_key(|&j| mb.later[j].target).unwrap_or(0);
-                go.extend(mb.later.remove(oldest).sets);
+                let h = mb.later.remove(oldest);
+                (if h.whole() { &mut go } else { &mut lost }).extend(h.sets);
             }
         }
         None => go = sets,
     }
-    spares.extend(go.into_iter().filter_map(|a| fold(mail, None, a, counters)));
-    spares
+    lose(mail, lost, counters);
+    go.into_iter().filter_map(|a| fold(mail, None, a, counters)).collect()
+}
+
+/// The sets of a step whose batches did not all come, left out: their records not taken by the screen, counted
+/// (`Cause::NotTaken`) and logged at the 1st, 2nd, 4th, ... step left out.
+fn lose(mail: &Mutex<Mail>, sets: Vec<Acc>, counters: &Counters) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    if sets.is_empty() {
+        return;
+    }
+    let frames: u64 = sets.iter().map(|a| a.frames).sum();
+    counters.exclude_from(&counters.drawing, Cause::NotTaken, frames);
+    let mut mb = Mail::lock(mail);
+    sets.into_iter().for_each(|a| mb.keep(a));
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        eprintln!("oos-ui: a step without all its batches left out ({} records, {} so far; #998)", frames, n);
+    }
 }
 
 impl Mail {
     /// The sets held for later steps.
-    fn held_sets(&self) -> usize {
+    pub(super) fn held_sets(&self) -> usize {
         self.later.iter().map(|h| h.sets.len()).sum()
     }
 }
 
 impl Pipe {
     /// The sets held for steps up to `step` (None: all of them, unlocked or at the STOP) folded into the set for the
-    /// screen, before the merge takes it: of a step meant for K batches only once all K are whole, or `LOST_AFTER`
-    /// steps after it.
+    /// screen, before the merge takes it: of a step meant for K batches only once all K are whole; one still short of
+    /// them `LOST_AFTER` steps after it is left out (`lose`), never shown in a newer step's picture.
     pub(super) fn release_later(&self, step: Option<u64>) {
-        let due: Vec<Acc> = {
+        let (mut due, mut lost) = (Vec::new(), Vec::new());
+        {
             let mut mb = Mail::lock(&self.mail);
-            let held = std::mem::take(&mut mb.later);
-            let (due, keep): (Vec<Held>, Vec<Held>) = held.into_iter().partition(|h| h.due(step));
-            mb.later = keep;
-            due.into_iter().flat_map(|h| h.sets).collect()
-        };
+            for h in std::mem::take(&mut mb.later) {
+                match step {
+                    None => due.extend(h.sets),
+                    Some(s) if h.target <= s && h.whole() => due.extend(h.sets),
+                    Some(s) if h.target + LOST_AFTER <= s => lost.extend(h.sets),
+                    Some(_) => mb.later.push(h),
+                }
+            }
+        }
+        lose(&self.mail, lost, self.counters);
         for a in due {
             if let Some(s) = fold(&self.mail, None, a, self.counters) {
                 Mail::lock(&self.mail).keep(s);

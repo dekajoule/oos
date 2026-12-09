@@ -166,7 +166,8 @@ fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, grant: u
 
 /// One run of `v` from the trigger phase `phase_us`, `locked` with this change's fill and aim, else as main was before
 /// it: the fill planned when the acquisition is called, up to 25 ms after the first record, ended early where the
-/// source's deadline is sooner, never held; the target from the source plan with the 25 ms fill, several batches a step.
+/// source's deadline is sooner, never held; the target from the source plan with the 25 ms fill, several batches a
+/// step.
 fn run(v: &View, phase_us: u64, locked: bool) -> Model {
     let share = if locked { ledger::LOCKED_SHARE } else { ledger::STEP_SHARE };
     run_with(v, phase_us, locked, share, (locked, locked, locked))
@@ -188,7 +189,8 @@ fn run_with(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
     run_lock(v, phase_us, locked, share, with, false)
 }
 
-/// `run_with`, with `choose` the board's choice to leave the lock off (else kept on): its batches from then on as main's.
+/// `run_with`, with `choose` the board's choice to leave the lock off (else kept on): its batches from then on as
+/// main's.
 fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (bool, bool, bool), choose: bool) -> Model {
     let ((help, bound, split), cap) = (with, v.grant as u32);
     let p = oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(v.tdiv), v.depth, 0);
@@ -352,8 +354,8 @@ fn a_read_longer_than_a_step_keeps_one_batch_a_step() {
 // batch a step then reads seven eighths of what the workers draw: Dots On at the reference view 26 records a step, 845
 // a second as on the unit (844), where its read allows 28; a view the workers bound 139 records a step. With the whole
 // step (`LOCKED_SHARE`): 28 a step, 910 a second, and 159 a step (+14 %); each step one batch of even records, none
-// late: the board reads the way besides the drawing before the workers' deadline (`ledger::way_ns`; without it, in this model half the
-// steps of the view the workers bound were late, the intake left out of the lead).
+// late: the board reads the way besides the drawing before the workers' deadline (`ledger::way_ns`; without it, in this
+// model half the steps of the view the workers bound were late, the intake left out of the lead).
 #[test]
 fn a_locked_batch_carries_a_whole_step_of_the_workers_drawing() {
     for (v, at_7_8, whole) in [(&ON, 26.0, 28.0), (&DRAWN, 139.0, 159.0)] {
@@ -369,9 +371,9 @@ fn a_locked_batch_carries_a_whole_step_of_the_workers_drawing() {
     }
 }
 
-/// 1 ch 5 ns/div Dots as the unit showed it under the lock with seven eighths (some 352 records a step, 11,451 a second;
-/// main 15.8 k with the thread drawing in its fills): records of 64 points, read in a few us each, a trigger every 10 us,
-/// at most 1,000 a batch, the workers bound.
+/// 1 ch 5 ns/div Dots as the unit showed it under the lock with seven eighths (some 352 records a step, 11,451 a
+/// second; main 15.8 k with the thread drawing in its fills): records of 64 points, read in a few us each, a trigger
+/// every 10 us, at most 1,000 a batch, the workers bound.
 const SHORT: View = View {
     trigger_us: 10,
     grant: 1_000,
@@ -385,12 +387,12 @@ const SHORT: View = View {
     pool: 0,
 };
 
-// Break it catches (#998, the thread's drawing in its fills): a locked grant that leaves out what the acquisition thread
-// draws for the workers while the next batch's ring fills (main drew the frames of the last batch there, on a big core,
-// and showed 15.8 k records a second at 1 ch 5 ns/div where the lock with seven eighths showed 11.5 k), or one that
-// counts the whole fill whatever the read of the records it grants takes from it (a view bound by its read then reads
-// past its slot). In the model: the whole step alone 403 records a step at 1 ch 5 ns/div, with the thread's drawing
-// 491 (15,900 a second); Dots On, the view the workers bound and Dots Auto as without it, none late.
+// Break it catches (#998, the thread's drawing in its fills): a locked grant that leaves out what the acquisition
+// thread draws for the workers while the next batch's ring fills (main drew the frames of the last batch there, on a
+// big core, and showed 15.8 k records a second at 1 ch 5 ns/div where the lock with seven eighths showed 11.5 k), or
+// one that counts the whole fill whatever the read of the records it grants takes from it (a view bound by its read
+// then reads past its slot). In the model: the whole step alone 403 records a step at 1 ch 5 ns/div, with the thread's
+// drawing 491 (15,900 a second); Dots On, the view the workers bound and Dots Auto as without it, none late.
 #[test]
 fn the_thread_s_drawing_in_its_fills_counts_in_a_locked_grant() {
     for (v, without, with) in [(&SHORT, 403.0, 491.0), (&DRAWN, 159.0, 159.0), (&ON, 28.0, 28.0), (&AUTO, 54.0, 54.0)] {
@@ -439,10 +441,10 @@ fn a_batch_bounded_by_its_read_keeps_its_step() {
     }
 }
 
-/// 1 ch 1 us/div Auto (the standard views of the bench, DHO924S, 2026-12-08/09): records of some 28 kB, at most some 140
-/// a batch (the 4 MB read), a trigger every 20 us, the read 0.12 ms a record; main 6,763 records a second (208 a step,
-/// some 1.5 batches), one batch a step 4,541 (140, the read's bound). Three read-out buffers, the workers drawing one
-/// batch after the other.
+/// 1 ch 1 us/div Auto (the standard views of the bench, DHO924S, 2026-12-08/09): records of some 28 kB, at most some
+/// 140 a batch (the 4 MB read), a trigger every 20 us, the read 0.12 ms a record; main 6,763 records a second (208 a
+/// step, some 1.5 batches), one batch a step 4,541 (140, the read's bound). Three read-out buffers, the workers drawing
+/// one batch after the other.
 const US1_AUTO: View = View {
     trigger_us: 20,
     grant: 140,
@@ -461,7 +463,8 @@ const US1_AUTO: View = View {
 const US1_DOTS: View = View { cost_us: 507, ..US1_AUTO };
 
 /// Dots On at the reference view as the DHO924S showed it (2026-12-08/09): at most 26 records a batch (the 4 MB read),
-/// main some 1,200 a second (a batch every 21.7 ms: the ring 0.2 ms and the read 0.6 ms a record), one batch a step 844.
+/// main some 1,200 a second (a batch every 21.7 ms: the ring 0.2 ms and the read 0.6 ms a record), one batch a step
+/// 844.
 const REF_ON: View = View {
     trigger_us: 200,
     grant: 26,
@@ -552,12 +555,12 @@ fn one_batch_a_step_stays_where_more_carry_no_more() {
 /// records a second on the DHO924S against main's 83 (2026-12-09).
 const GATE: View = View { trigger_us: 8_000, tdiv: 5e-4, ..MS1 };
 
-// Break it catches (#998, the lock per view): the lock kept where it costs records without evening the pictures (1 ch
-// 5 ns/div, the workers bound and the read short: 9 % fewer records a second locked on the DHO924S; 1 ch 1 ms/div at
-// 100 k, a record every 16 ms: 1 or 2 records a picture locked, 11 % fewer and 16 % late), or left off where it pays:
-// the reference view (Dots On two batches a step, Dots Auto bound by its read), 1 ch 1 us/div (two a step), 4 ch
-// 1 us/div (its read half the step), the gate view (some three records a step), the author's view. Off, a view runs as main: its records a second within 3 % of
-// main's in the model; on, as `run` locked.
+// Break it catches (#998, the lock per view): the lock kept where it costs records without evening the pictures (1 ch 5
+// ns/div, the workers bound and the read short: 9 % fewer records a second locked on the DHO924S; 1 ch 1 ms/div at 100
+// k, a record every 16 ms: 1 or 2 records a picture locked, 11 % fewer and 16 % late), or left off where it pays: the
+// reference view (Dots On two batches a step, Dots Auto bound by its read), 1 ch 1 us/div (two a step), 4 ch 1 us/div
+// (its read half the step), the gate view (some three records a step), the author's view. Off, a view runs as main: its
+// records a second within 3 % of main's in the model; on, as `run` locked.
 #[test]
 fn the_lock_is_off_only_where_it_costs_records_without_evening_the_pictures() {
     for v in [&NS5, &MS1] {
