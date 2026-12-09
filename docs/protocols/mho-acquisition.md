@@ -1517,13 +1517,11 @@ off left generator 1 unchanged (1.036 Vpp).
   100 MHz, each at the frequency set and clean, with 488 to 490 mV peak to peak at 10 MHz, 441 to 448 mV at 50 MHz and
   391 to 399 mV at 100 MHz (the terminator halves the amplitude; the fall is about 20 % at 100 MHz); generator 1's
   sine at 25 MHz 470 mV; its square at 10 and 25 MHz 600 and 581 mV with ringing on the flat parts (rise 3.5 and 4.9
-  ns), its ramp 470 and 467 mV and its pulse 597 and 576 mV at the same frequencies, all at the frequency set. Not
-  above 25 MHz
+  ns), its ramp 470 and 467 mV and its pulse 597 and 576 mV at the same frequencies, all at the frequency set. Above 25 MHz
   (mho-dev-96 with the caps raised by hand): a square at 50 MHz at the frequency set but with a duty of 34.8 % and no
   flat parts (5 table points per period), a ramp at 100 MHz without a ramp (2.5 points) and a pulse at 100 MHz
   measured as 50.0 MHz with a duty of 22 % (the pattern repeats every second period). Not measured: noise and the
-  arbitrary wave above 10 MHz. From mho-dev-96 the
-  caps are 100 MHz for the sine, 25 MHz for square, ramp and pulse, 10 MHz for the rest, for both generators.
+  arbitrary wave above 10 MHz. From mho-dev-96 the caps are 100 MHz for the sine, 25 MHz for square, ramp and pulse, 10 MHz for the rest, for both generators.
 - Waveform memory: 0x100000 to 0x107ffc (generator 2: 0x200000), 16384 signed 16-bit samples, two per word (the
   earlier one in bits 15:0), one period at full scale; the amplitude word and the scale words 0x130048 and 0x13004c
   scale it. It reads back 0. **Verified on the unit** (hp197's MHO98, mho-dev-37, generator 1 into CH1 at 1 MOhm): with
