@@ -1,8 +1,9 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The played window of the live compression (`acq.play_window`, `settings::play_window`, docs/fork/compress.md): the
-//! batch plan with the switch on and off, and the picture of a cropped frame against the whole one.
+//! The played window of the live compression (`acq.play_window`, on by default, `settings::play_window`,
+//! docs/fork/compress.md): the batch plan with the switch on and off, and the picture of a cropped frame against the
+//! whole one.
 
 use super::decode::decode;
 use super::plan::batch_plan;
@@ -35,9 +36,10 @@ fn plan(m: &Model, on: bool) -> (Settings, hz::Params, Settings) {
     (s, p, b)
 }
 
-// Break it catches: a crop with the switch off (the plan must stay as it was), a crop where nothing is compressed, a
-// crop the HAL refuses (it would be read whole while the plan counts the crop's bytes), or one that does not leave
-// out a part of the record and so buys no frames.
+// Break it catches: a crop with the switch off (the plan must stay as it was, the way back), a switch that does not
+// decide the plan (`acq.play_window = off` or its default), a crop where nothing is compressed, a crop the HAL refuses
+// (it would be read whole while the plan counts the crop's bytes), or one that does not leave out a part of the record
+// and so buys no frames.
 #[test]
 fn the_switch_crops_only_compressed_batches() {
     for (name, tdiv, channels) in
@@ -46,8 +48,10 @@ fn the_switch_crops_only_compressed_batches() {
         let m = view(tdiv, channels);
         let (s, p, off) = plan(&m, false);
         let (_, _, on) = plan(&m, true);
-        assert_eq!(off, batch_plan(&s, &p), "{name}: the switch off changes nothing");
-        assert_eq!(off.window, None, "{name}");
+        // without a forced switch the plan is that of the switch as the process reads it: on by default
+        let unforced = batch_plan(&s, &p);
+        assert_eq!(unforced, if compress::play_window_on() { on.clone() } else { off.clone() }, "{name}: the switch");
+        assert_eq!(off.window, None, "{name}: the switch off plays the whole record");
         match on.window {
             Some((n, at)) => {
                 assert!(on.compress > 1, "{name}: a crop without compression");

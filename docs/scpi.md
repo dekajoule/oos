@@ -506,10 +506,10 @@ raw replays, STOP views and final reads, roll/scan chunks, segment stamps and wa
 live-compression and deep-window raw re-reads. Optional-read timeouts retain the analog batch; mandatory-read
 timeouts enter recovery. Other I/O errors do not increment this counter.
 
-`:SYSTem:STATe?`'s `play` is there only with `acq.play_window = on` (ADR 0010): `play lo <first point> n <points> k
-<factor> refused <count>` is the crop of the last compressed batch (record-play.md 3.4), `play whole refused <count>`
-before the first one; `refused` counts the crops `seq::crop_ok` turned down since the start, each read as the whole
-record.
+`:SYSTem:STATe?`'s `play` is there unless `acq.play_window = off` (on by default since 2026-12-09, ADR 0113): `play lo
+<first point> n <points> k <factor> refused <count>` is the crop of the last compressed batch (record-play.md 3.4),
+`play whole refused <count>` before the first one; `refused` counts the crops `seq::crop_ok` turned down since the
+start, each read as the whole record.
 
 `:SYSTem:STATe?`'s `acq stop` is what the hardware confirmed of a STOP the screen holds: `running` (no STOP held),
 `observed` (the stop pulse went out and the FSM's STOPPED status was seen), `unarmed` (nothing was armed, so nothing

@@ -301,9 +301,9 @@ pub(super) fn raw_newest(b: &Settings, p: &hz::Params) -> bool {
     b.compress > 1 && p.memsel <= crate::board::policy::compress::MAX_DEPTH
 }
 
-/// The crop of a batch of the live compression (`raw_newest`) while `acq.play_window = on`: the window of
+/// The crop of a batch of the live compression (`raw_newest`) unless `acq.play_window = off`: the window of
 /// `policy::compress::crop` for the screen of `b.tdiv` (the record's step; a fine time base shows less of it) around
-/// the trigger point moved by `b.delay`, when `seq::crop_ok` plays it. None without the switch, for a batch that is
+/// the trigger point moved by `b.delay`, when `seq::crop_ok` plays it. None with the switch off, for a batch that is
 /// not compressed, already has a window (a deep record), is Single, or whose crop would save nothing; a refused crop is
 /// counted (`:SYSTem:STATe?`) and the whole record is read. STOP, the raw read again and the views after a STOP read
 /// the whole record (`seq::raw_settings`, `stop_plan`).
