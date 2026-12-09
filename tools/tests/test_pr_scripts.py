@@ -355,9 +355,9 @@ class PullRequests(unittest.TestCase):
             self.pull(["ui/src/ui.rs"], author=name)
             self.assertEqual(self.gate(co)["owner"], "pending", f"{name}: the whole login, not a part")
         self.pull(["ui/src/ui.rs"], author="mate")
-        self.assertEqual(self.gate()["owner"], "pending", "no variable")
-        self.assertEqual(self.gate("")["owner"], "pending", "an empty variable")
-        self.assertEqual(self.gate(" , ")["owner"], "pending", "only separators")
+        for value in (None, "", " , ", ",\t,\n"):  # no login: the answer and its text are those without the variable
+            self.assertIn("owner   pending  needs the maintainer's approving review of this commit\n",
+                          self.run_tool("pr-gate.sh", co=value), repr(value))
 
     def test_a_co_maintainers_approval(self):
         co = "mate"
