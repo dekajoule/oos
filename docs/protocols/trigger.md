@@ -457,8 +457,10 @@ is 16 screen columns plus 64 samples on each side: about 80 samples (64 ns) wher
 in Normal and Single, where every frame was triggered, and not in Auto, where it may be a frame of the timeout. A frame
 of the other slope is told apart as with the coupling. A slow edge whose comparators arm and fire within the near window
 is still found where it crosses the level (host test: crossing 300 samples after `pre`); one slower than that is drawn
-at `pre` instead of at its crossing. Whether slow, noisy edges at the full rate are kept that way on a unit is not yet
-verified on hardware.
+at `pre` instead of at its crossing. With the compression the same holds on its min/max pairs, at their timing (`pre`
+over k): a compressed full-rate frame whose only crossing lies outside the near window keeps `pre` on both paths
+in Normal and Single, and counts as not triggered in Auto (host test, k 4 and 16). Whether slow, noisy edges at the
+full rate are kept that way on a unit is not yet verified on hardware.
 
 `OOS_FRAME_HEADER=1` makes oos-ui read the header and
 log it per frame with the edge offsets to `/tmp/oos-hdr.log`; `:SYSTem:STATe?` ends with the fast-path counts
