@@ -970,6 +970,20 @@ milliseconds a batch where the traces cover part of the picture, most at four ch
 the band gather at the barrier (1 ch 1 us, 1 ch 10 us); with Dots on one channel the bound's pass may cost about what
 the folds save. Not verified on hardware.
 
+The sparse and record paths report their rows too: `wave::draw_trace` (under `Phosphor::draw_ex`, which the sparse
+path `sparse::draw_rows` and the record path of `drawpipe::draw_rows` draw each channel with) returns the rows of the
+spans it added to, two compares a span. Before, a sparse frame made every row of its channels' maps dirty, so at 5 ns
+to 200 ns/div, at High res and in Peak below the full rate every fold of a batch went over whole maps again: four at
+four channels, once for each drawer that staged a set and once more for the publication, on the drawers' cores and
+outside the cost a record is granted by (`Cost`). The bench's channels 2 to 4 carry no signal, so their traces cover a
+few rows. Behaviour: unchanged (the same pixels; a map is still zero outside its rows). Proof: host tests
+`the_drawing_reports_the_rows_it_adds_to` (a sparse view now reports exactly the rows with counts) and
+`sparse_and_record_frames_fold_only_the_rows_they_drew` (four channels at 5 ns/div, lines, Dots and High res, traces
+moving between batches, the helper alone and 2 and 4 workers: the rows reported are those drawn and every picture is
+that of `draw_frame` on its frames), and `tools/compare-base.sh` equal. Expected on the unit (assumed, not measured):
+more records a second and fewer late steps at 4 ch 5 ns and 4 ch 200 ns, less at one channel. Not verified on
+hardware.
+
 Left for step 5: the clear of the screen's picture given back by a merge under minimum persistence (the frame loop's
 own drawing into it is not tracked), and the difference planes (`oos_dsp::columns::fold`, #856) on the drawers'
 bands, which would make a band's writes two entries a column: a later PR, its overflow bound counted across every

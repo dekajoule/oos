@@ -753,6 +753,45 @@ fn hardware_average_publishes_a_batch_of_two_frames_off_the_trigger_point() {
     assert_eq!((w.fed.load(Relaxed), w.asked.load(Relaxed)), (0, 0), "an average is not for the workers");
 }
 
+/// What `passes` passes of the loop leave on the same simulated unit, with accepting workers (`Tally`) or with none
+/// (`keep_out`): the pipeline counts, the losses by cause, the batch's number for its newest record, and each queued
+/// record's number and whether it is a hardware average. The workers' fed and asked counts are returned apart.
+fn route_snapshot(m: &crate::model::Model, period_fs: i128, passes: usize, workers: bool) -> (String, (usize, usize)) {
+    let (mut l, _) = fixture_every(period_fs);
+    lock(&l.out).want = Some(settings(m, false));
+    let c = own_counters(&mut l);
+    let w: &'static Tally = Box::leak(Box::default());
+    let (_in, _out) =
+        if workers { (Some(crate::board::pipe::stand_in(w)), None) } else { (None, Some(crate::drawpipe::keep_out())) };
+    for _ in 0..passes {
+        l.pass();
+    }
+    assert_eq!(c.intake.load(Relaxed), 0, "every batch left the thread's intake");
+    let queue: Vec<(u64, bool)> = lock(&l.out).queue.iter().map(|f| (f.seq, f.hw_avg)).collect();
+    let newest = l.batch.fresh.as_ref().map(|f| (f.2, f.5));
+    let seen =
+        format!("counts {:?}, causes {:?}, batch {:?}, queue {:?}", counts(c, &l), c.by_cause().0, newest, queue);
+    (seen, (w.fed.load(Relaxed), w.asked.load(Relaxed)))
+}
+
+// Break it catches: the two routes of a batch disagreeing on the same bytes. A batch of two
+// whose frame 1 is off the trigger point leaves the workers nothing; with accepting workers it must end exactly as
+// without them: the same frames filtered, the same newest record number, nothing fed and no buffer asked for. A
+// hardware average of two frames off the trigger point is published whole on both routes, never to the workers.
+#[test]
+fn a_batch_with_nothing_for_the_workers_ends_as_without_workers() {
+    let mdepth = crate::model::mdepths().iter().position(|d| d.1 == 1_000_000).unwrap();
+    let off_edge = crate::model::Model { mdepth, ..Default::default() };
+    let average = crate::model::Model { acq: crate::model::AcqMode::Average, avg_hw: true, ..Default::default() };
+    // 1 M points: two frames fill a read (`plan::batch_plan`); a trigger every 20 ms: the average's fill ends with two
+    for (name, m, period_fs) in [("off the edge", off_edge, 50_000_000_000), ("average", average, 20_000_000_000_000)] {
+        let (with, (fed, asked)) = route_snapshot(&m, period_fs, 4, true);
+        let (without, _) = route_snapshot(&m, period_fs, 4, false);
+        assert_eq!(with, without, "{}: the same batches with workers and without", name);
+        assert_eq!((fed, asked), (0, 0), "{}: never fed, no buffer asked for", name);
+    }
+}
+
 /// Workers that take every batch and give no buffer back (what they take ends unclaimed), and admit its newest record
 /// or not (`admits_newest`) under the generation of their view, which changes with every batch they take: the screen's
 /// view moved between the admission and the queueing. They keep every answer and the batches' `Feed::newest`.

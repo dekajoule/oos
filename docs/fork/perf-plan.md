@@ -286,6 +286,12 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   most one pixel from its picture over 53 set-ups (sines to 0.45 of the sample rate at full scale, a noisy square;
   most pictures differ in a pixel somewhere). One A53 of the unit, 1 channel at 5 ns/div: 347 -> 148 us for the
   3600 points of a frame. Record ends and frames with a sample that is not finite keep `lanczos8`.
+  Since 2026-12-09 the inner points are the kernel `kernels::grid16_fixed` of the board's table (ADR 0083), and
+  both callers (`sparse::draw_points`, `wave::record::resample`) take the board's: on the DHO800/DHO900 NEON, four
+  points a step, their sums turned to f32 together, one load of the window where four points lie before the same
+  sample. The same bits as the reference (`grid16_fixed_equals_its_reference_bit_for_bit`). Host (M1, 3600 points):
+  5.1 -> 2.9 us at 5 ns/div, 6.0 -> 3.4 us at 50 ns/div, 10.9 -> 5.0 us at 0.69 samples a point; not yet measured on
+  the unit.
 - 1, batch pipeline (`drawpipe.rs`), the only draw path of the hardware since 2026-11-18 (ADR 0059; the default since
   2026-11-16, ADR 0029). Until then `acq.pipeline` in system.conf, `OOS_PIPELINE`, Acquire > Draw path and
   `:SYSTem:PIPeline` chose between it and the frames path (every frame through the UI queue, the workers off), which the

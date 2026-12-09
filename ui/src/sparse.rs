@@ -3,7 +3,7 @@
 //! Sparse frames on the fast display path (fork, docs/fork/perf-plan.md item 4): fewer than two samples per screen
 //! column, the short time bases where the waveform rate peaks. The fast path made a full screen record of each such
 //! frame (`wave::to_record`: a copy of the frame, every channel, the raw window and the LA record) only to draw its
-//! points. `draw` computes the same points of the channels that are on, with the same expressions, into reused
+//! points. `draw_rows` computes the same points of the channels that are on, with the same expressions, into reused
 //! buffers and draws them. It answers only in the plain case (edge trigger found on a channel, interpolated points);
 //! everything else returns None and takes `to_record` as before. The interpolated points come from the fixed-point
 //! kernel of the screen record (`oos_dsp::interp::lanczos8_fixed`), so both draw the same picture.
@@ -12,11 +12,12 @@
 //! cheaper (short time bases), within half a pixel of the exact points and one pixel on the screen (guarded); `exact`
 //! stays the default until a screenshot comparison on the unit.
 
-use crate::board::Frame;
+use crate::board::{Board, Frame};
 use crate::model::*;
 use crate::wave::edge_near;
 use crate::wave::Phosphor;
 use std::cell::RefCell;
+use std::ops::Range;
 
 /// Points of the screen record, as in `Source::acquire` and the fast path (`drawpipe::draw_frame`).
 pub const POINTS: usize = 3600;
@@ -26,13 +27,27 @@ thread_local! {
 }
 
 /// Draws a sparse frame into `ph` like `to_record` + `draw_ex` with weight `wgt`: Some(triggered), or None when the
-/// frame needs `to_record`.
-pub fn draw(ph: &mut Phosphor, m: &Model, f: &Frame, wgt: u16) -> Option<bool> {
-    draw_with(ph, m, f, wgt, interp())
+/// frame needs `to_record` (then nothing is drawn). The rows of each channel's map it added to go to `rows`
+/// (`wave::draw_trace`; a channel it does not draw keeps its entry): the drawers fold only those (`drawpipe::fold`).
+pub fn draw_rows(ph: &mut Phosphor, m: &Model, f: &Frame, wgt: u16, rows: &mut [Range<usize>; NCH]) -> Option<bool> {
+    draw_in(ph, m, f, wgt, interp(), rows)
 }
 
-/// `draw` with interpolation `mode`.
+/// `draw_rows` with interpolation `mode`, without the rows.
+#[cfg(test)]
 pub fn draw_with(ph: &mut Phosphor, m: &Model, f: &Frame, wgt: u16, mode: Interp) -> Option<bool> {
+    draw_in(ph, m, f, wgt, mode, &mut Default::default())
+}
+
+/// `draw_rows` with interpolation `mode`.
+fn draw_in(
+    ph: &mut Phosphor,
+    m: &Model,
+    f: &Frame,
+    wgt: u16,
+    mode: Interp,
+    rows: &mut [Range<usize>; NCH],
+) -> Option<bool> {
     let tdiv = m.time_per_div() as f64;
     let window = tdiv * HDIV as f64;
     let t_first = m.delay as f64 - window / 2.0;
@@ -48,22 +63,23 @@ pub fn draw_with(ph: &mut Phosphor, m: &Model, f: &Frame, wgt: u16, mode: Interp
     let ti = trigger(f, m, n, window, t_first)?;
     let sparse = f.dt > 2.0 * dt;
     crate::wave::places(t_first, dt, f.dt, n, |u| {
-        draw_points(ph, m, f, wgt, mode, (ti, t_first, dt, n, sparse), u);
+        draw_points(ph, m, f, (wgt, mode, rows), (ti, t_first, dt, n, sparse), u);
     });
     Some(true)
 }
 
 /// The points of `draw_with` from their places `u` in samples (`wave::places`): the point k at `ti + u[k]`, the same value as
-/// `ti + (t_first + k * dt) / f.dt` worked out for each frame.
+/// `ti + (t_first + k * dt) / f.dt` worked out for each frame. `rows[c]`: the rows channel `c` drew (`draw_trace`).
 fn draw_points(
     ph: &mut Phosphor,
     m: &Model,
     f: &Frame,
-    wgt: u16,
-    mode: Interp,
+    (wgt, mode, rows): (u16, Interp, &mut [Range<usize>; NCH]),
     (ti, t_first, dt, n, sparse): (f64, f64, f64, usize, bool),
     u: &[f64],
 ) {
+    // the board's kernels (ADR 0083): the sparse grid with its NEON inner points on the scope
+    let kernels = crate::board::board().kernels();
     BUF.with(|b| {
         let mut out = b.borrow_mut();
         for c in 0..NCH {
@@ -77,11 +93,11 @@ fn draw_points(
                 fast_many(v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
             } else if sparse {
                 // the record path's points (`wave::to_record`), the same grid
-                oos_dsp::interp::lanczos8_fixed(v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
+                oos_dsp::interp::lanczos8_fixed_with(kernels, v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
             } else {
                 out.extend(xs.map(|x| oos_dsp::interp::linear(v, x).unwrap_or(f32::NAN)));
             }
-            ph.draw_ex(c, m, (m.time_per_div(), m.delay), t_first, dt, &out, wgt, None, false);
+            rows[c] = ph.draw_ex(c, m, (m.time_per_div(), m.delay), t_first, dt, &out, wgt, None, false);
         }
     });
 }

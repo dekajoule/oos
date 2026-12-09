@@ -20,10 +20,8 @@ pub struct Kernels {
     pub correct_lane: CorrectLane,
     /// `average`
     pub average: fn(&mut [f32], &[f32], f32),
-    /// `dot16_fixed`
-    pub dot16_fixed: Dot16Fixed,
-    /// `dot16_fixed2`
-    pub dot16_fixed2: Dot16Fixed2,
+    /// `grid16_fixed`
+    pub grid16_fixed: Grid16Fixed,
 }
 
 /// The kernel `word_extremes`: (words, stride, word, a, b) to (smallest, largest).
@@ -35,15 +33,11 @@ pub type LaneExtremes = fn(&[u16], usize, usize, usize, &mut [u16], &mut [u16]);
 /// The kernel `correct_lane`: (words, stride, lane, offsets in sample order).
 pub type CorrectLane = fn(&mut [u16], usize, usize, &[i32; 8]);
 
-/// The kernel `dot16_fixed`: (samples, taps) to their dot product.
-pub type Dot16Fixed = fn(&[i16; TAPS], &[i16; TAPS]) -> i32;
-
-/// The kernel `dot16_fixed2`: two (samples, taps) pairs to their two dot products.
-pub type Dot16Fixed2 = fn([&[i16; TAPS]; 2], [&[i16; TAPS]; 2]) -> [i32; 2];
+/// The kernel `grid16_fixed`: (samples, tap rows, first position, step, (mid, back), points).
+pub type Grid16Fixed = fn(&[i16], &[[i16; TAPS]], i64, i64, (f32, f32), &mut [f32]);
 
 /// Every kernel as its reference.
-pub const REFERENCE: Kernels =
-    Kernels { min_max, word_extremes, lane_extremes, correct_lane, average, dot16_fixed, dot16_fixed2 };
+pub const REFERENCE: Kernels = Kernels { min_max, word_extremes, lane_extremes, correct_lane, average, grid16_fixed };
 
 /// Minimum and maximum of `s`, NaN skipped (`f32::min`/`max`); (inf, -inf) when empty or all NaN.
 ///
@@ -120,13 +114,11 @@ pub fn average(x: &mut [f32], p: &[f32], a: f32) {
 /// Taps of the fixed-point dot products (`dot16_fixed`): the 2 * 8 neighbours of a `interp::lanczos8_fixed` point.
 pub const TAPS: usize = 16;
 
-/// The dot product of 16 samples and 16 taps of `interp::lanczos8_fixed`: 16-bit products summed in 32 bits, the
-/// halves side by side (the compiler makes widening multiply-adds of it). The sum wraps at 32 bits, so every order of
-/// adding gives the same bits; the grid's inputs never come near it (samples within +-32767, the taps of a phase add
-/// up to less than 2^16 in absolute value).
-///
-/// A faster version gives identical output for every input.
-#[inline(never)]
+/// The dot product of 16 samples and 16 taps of `grid16_fixed`: 16-bit products summed in 32 bits, the halves side by
+/// side (the compiler makes widening multiply-adds of it). The sum wraps at 32 bits, so every order of adding gives
+/// the same bits; the grid's inputs never come near it (samples within +-32767, the taps of a phase add up to less
+/// than 2^16 in absolute value).
+#[inline]
 pub fn dot16_fixed(s: &[i16; TAPS], w: &[i16; TAPS]) -> i32 {
     const H: usize = TAPS / 2;
     let mut acc = [0i32; H];
@@ -136,19 +128,37 @@ pub fn dot16_fixed(s: &[i16; TAPS], w: &[i16; TAPS]) -> i32 {
     acc.iter().fold(0i32, |a, &x| a.wrapping_add(x))
 }
 
-/// `dot16_fixed` of two pairs side by side (their multiply-add chains overlap on an in-order core).
+/// Fraction bits of the positions of `grid16_fixed` (in samples).
+pub const POS_BITS: u32 = 36;
+
+/// Tap rows of `grid16_fixed` after the first: a row for each 1/`PHASES` of a sample, from 0 to 1.
+pub const PHASES: usize = 1024;
+
+/// The place of the point at position `p` (in units of 2^-`POS_BITS` samples) of `grid16_fixed`: the first of its
+/// `TAPS` samples, floor(p) - 7, and its tap row, the fraction of p rounded to 1/`PHASES` (halves up).
+#[inline(always)]
+pub fn grid_place(p: i64) -> (usize, usize) {
+    const SHIFT: u32 = POS_BITS - PHASES.trailing_zeros();
+    let row = (((p & ((1i64 << POS_BITS) - 1)) + (1i64 << (SHIFT - 1))) >> SHIFT) as usize;
+    (((p >> POS_BITS) - (TAPS as i64 / 2 - 1)) as usize, row.min(PHASES))
+}
+
+/// The points of the fixed-point grid of `interp::lanczos8_fixed`: the point k at the position p + k * dp (in units
+/// of 2^-`POS_BITS` samples, `grid_place`) is `mid + dot16_fixed(window, row) as f32 * back`, its dot product of the
+/// `TAPS` samples of `s` from its first and the tap row `taps[row]`, then an f32 multiply and an f32 add (two
+/// roundings, not a fused multiply-add). The positions stay within i64. Panics when a point's samples or row lie
+/// outside `s` or `taps`.
 ///
-/// A faster version gives identical output for every input.
-#[inline(never)]
-pub fn dot16_fixed2(s: [&[i16; TAPS]; 2], w: [&[i16; TAPS]; 2]) -> [i32; 2] {
-    const H: usize = TAPS / 2;
-    let mut acc = [[0i32; H]; 2];
-    for j in 0..H {
-        for q in 0..2 {
-            acc[q][j] = (s[q][j] as i32 * w[q][j] as i32).wrapping_add(s[q][j + H] as i32 * w[q][j + H] as i32);
-        }
+/// A faster version gives identical output for every input (it may compute the points in any order, and read a
+/// window once for the points that share it).
+pub fn grid16_fixed(s: &[i16], taps: &[[i16; TAPS]], p: i64, dp: i64, (mid, back): (f32, f32), out: &mut [f32]) {
+    let mut p = p;
+    for y in out {
+        let (first, row) = grid_place(p);
+        let w = s[first..].first_chunk().expect("a point's samples lie inside the record");
+        *y = mid + dot16_fixed(w, &taps[row]) as f32 * back;
+        p += dp;
     }
-    acc.map(|a| a.iter().fold(0i32, |a, &x| a.wrapping_add(x)))
 }
 
 #[cfg(test)]
@@ -244,8 +254,8 @@ mod tests {
         average(&mut [], &[1.0], 0.5);
     }
 
-    // Break it catches: a tap left out or paired with the wrong sample, a pair that is not two single products, a sum
-    // that panics or saturates instead of wrapping at 32 bits.
+    // Break it catches: a tap left out or paired with the wrong sample, a sum that panics or saturates instead of
+    // wrapping at 32 bits.
     #[test]
     fn dot16_fixed_sums_every_product_and_wraps() {
         let s: [i16; TAPS] = std::array::from_fn(|j| j as i16 - 7);
@@ -255,7 +265,6 @@ mod tests {
         assert_eq!(dot16_fixed(&[0; TAPS], &w), 0);
         let one: [i16; TAPS] = std::array::from_fn(|j| (j == 11) as i16);
         assert_eq!(dot16_fixed(&one, &w), 1103);
-        assert_eq!(dot16_fixed2([&s, &one], [&w, &w]), [want, 1103]);
         // 16 products of 2^30 are 2^34, which wraps to 0; 16 of -(2^30 - 2^15) wrap as i32 does
         assert_eq!(dot16_fixed(&[i16::MIN; TAPS], &[i16::MIN; TAPS]), 0);
         let p = i16::MIN as i32 * i16::MAX as i32;
@@ -269,8 +278,41 @@ mod tests {
         let (mut lo, mut hi) = ([0; 2], [0; 2]);
         (REFERENCE.lane_extremes)(&[4, 9, 2, 1], 2, 0, 2, &mut lo, &mut hi);
         assert_eq!((lo, hi), ([2, 1], [4, 9]));
-        let (s, w) = ([3; TAPS], [-2; TAPS]);
-        assert_eq!((REFERENCE.dot16_fixed)(&s, &w), -96);
-        assert_eq!((REFERENCE.dot16_fixed2)([&s, &w], [&w, &w]), [-96, 64]);
+        let mut out = [0.0; 2];
+        (REFERENCE.grid16_fixed)(&[3; 20], &[[-2; TAPS]], 7 << POS_BITS, 1, (1.0, 0.5), &mut out);
+        assert_eq!(out, [-47.0, -47.0]);
+    }
+
+    // Break it catches: a window that starts at another sample than floor(p) - 7, a row rounded down or not clamped to
+    // the last, a fraction taken from the wrong bits.
+    #[test]
+    fn grid_place_takes_the_window_and_the_rounded_phase() {
+        let one = 1i64 << POS_BITS;
+        let half_row = one / PHASES as i64 / 2;
+        assert_eq!(grid_place(7 * one), (0, 0));
+        assert_eq!(grid_place(7 * one + half_row - 1), (0, 0));
+        assert_eq!(grid_place(7 * one + half_row), (0, 1));
+        assert_eq!(grid_place(10 * one + one / 2), (3, PHASES / 2));
+        // just below the next sample: the last row, in the window of this sample
+        assert_eq!(grid_place(8 * one - 1), (0, PHASES));
+        assert_eq!(grid_place(8 * one), (1, 0));
+    }
+
+    // Break it catches: a point that reads another window or row than its position's, a step added twice or not at
+    // all, the scale applied in another order.
+    #[test]
+    fn grid16_fixed_is_the_dot_product_of_each_points_window_and_row() {
+        let s: Vec<i16> = (0..40).map(|k| (k * k) as i16 - 300).collect();
+        let taps: Vec<[i16; TAPS]> =
+            (0..=PHASES).map(|r| std::array::from_fn(|j| (r as i16 % 97) - j as i16 * 3)).collect();
+        let one = 1i64 << POS_BITS;
+        let (p, dp, mid, back) = (9 * one + one / 3, one / 7 + 12345, 0.3f32, 1.0f32 / 3.0);
+        let mut out = vec![0.0; 60];
+        grid16_fixed(&s, &taps, p, dp, (mid, back), &mut out);
+        for (k, &y) in out.iter().enumerate() {
+            let (first, row) = grid_place(p + k as i64 * dp);
+            let d: i64 = (0..TAPS).map(|j| s[first + j] as i64 * taps[row][j] as i64).sum();
+            assert_eq!(y.to_bits(), (mid + (d as f32) * back).to_bits(), "point {k}");
+        }
     }
 }
