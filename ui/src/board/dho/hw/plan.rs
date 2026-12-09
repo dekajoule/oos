@@ -243,6 +243,18 @@ pub(super) const FILL_MIN_US: u64 = 4_000;
 #[cfg(any(target_os = "linux", test))]
 const SPARE: u64 = 64;
 
+/// Held reads under new settings after which `ReadCost::split` decides once whether the lock stays on for them: some
+/// quarter of a second, the smoothed measures settled.
+#[cfg(any(target_os = "linux", test))]
+const SETTLE: u32 = 8;
+
+/// Records a held read takes on the mean, in sixteenths, below which one batch a step is too few for even pictures
+/// (`ReadCost::split`): under one and a half, most pictures hold one record whatever the lock. The gate view (1 kHz,
+/// 500 us/div, 100 k: some three a step) stays locked, 16 % more records a second than main on the DHO924S
+/// (2026-12-09).
+#[cfg(any(target_os = "linux", test))]
+const FEW_16: u64 = 24;
+
 /// Most batches a step takes (`ReadCost::split`): three, each a third of a step of 30.8 ms (10 ms) apart.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const PER_STEP_MAX: u32 = 3;
@@ -398,6 +410,11 @@ pub(super) struct ReadCost {
     /// (`granted`; 0: nothing granted yet, `u32::MAX`: every record asked)
     pub(super) per_step: u32,
     drawn: u32,
+    /// the held reads measured under these settings and their records, smoothed by a quarter a read (sixteenths), and
+    /// whether the lock is off for them (`split`; None: not decided yet)
+    reads: u32,
+    records_16: u64,
+    pub(super) off: Option<bool>,
 }
 
 impl ReadCost {
@@ -424,11 +441,13 @@ impl ReadCost {
     pub(super) fn took(&mut self, stamp: u64, us: u64, frames: u32, fill_us: u64) {
         let ns = (us * 1000 / frames.max(1) as u64).max(1);
         if self.stamp != stamp || self.mean_ns == 0 {
-            let done_us = self.done_us;
-            *self = ReadCost { stamp, mean_ns: ns, fill_us: fill_us + us, done_us, ..Default::default() };
+            let (done_us, records_16) = (self.done_us, frames as u64 * 16);
+            *self = ReadCost { stamp, mean_ns: ns, fill_us: fill_us + us, done_us, records_16, ..Default::default() };
             return;
         }
+        self.records_16 = (3 * self.records_16 + frames as u64 * 16) / 4;
         let d = ns.abs_diff(self.mean_ns);
+        self.reads = self.reads.saturating_add(1);
         self.mean_ns = ((3 * self.mean_ns + ns) / 4).max(1);
         self.dev_ns = (3 * self.dev_ns + d) / 4;
         self.fill_us = (3 * self.fill_us + fill_us + us) / 4;
@@ -486,6 +505,16 @@ impl ReadCost {
     /// where one batch's records are bound by `cap` (the 4 MB read: Dots On at the reference view 26 a batch, 1 ch
     /// 1 us/div some 140) while the read and the ring leave room in the step; where the read, the ring or the workers
     /// bound one batch, K batches carry fewer. Cold (the read, the way or a grant not measured yet), without a step: one.
+    ///
+    /// The lock off (K 0, the batch not aimed at a step: `admit` gives no source, the fill the rule's, no hold), decided
+    /// once for the settings after `SETTLE` held reads, where one batch a step stays the choice and the lock costs
+    /// records without evening the pictures out: its batches hold fewer than one and a half records on the mean
+    /// (`FEW_16`; 1 ch 1 ms/div at 100 k, a record every 16 ms: 1 or 2 a picture locked, 11 % fewer records a second
+    /// and 16 % of the steps late on the DHO924S, 2026-12-09), or the workers' grant bounds the batch and its read takes
+    /// less than a quarter of the step (1 ch 5 ns/div: 9 % fewer locked; the lock holds the read idle most of the
+    /// step; 4 ch 1 us/div, whose read takes some half of it, showed 9 % more locked). The reference view (Dots On two
+    /// batches a step, Dots Auto bound by its read) and the gate view stay locked. Once off, no held read measures the settings again, so the decision does not flap;
+    /// new settings decide anew.
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn split(&mut self, stamp: u64, step_us: u64, cap: u32) -> (u32, u32) {
         let read_ns = self.plan(stamp).1;
@@ -508,6 +537,22 @@ impl ReadCost {
             _ if carried[now] <= carried[0] => 0,
             _ => now,
         };
+        if self.off.is_none() && self.reads >= SETTLE {
+            let few = self.records_16 < FEW_16;
+            let drawn = self.drawn as u64;
+            let workers = self.drawn != u32::MAX && drawn <= carried[0];
+            let short = drawn * read_ns / 1000 < step_us / 4;
+            self.off = Some(k == 0 && (few || workers && short));
+            if self.off == Some(true) {
+                let why =
+                    if few { "its batches hold some one record" } else { "the workers bound it, its read is short" };
+                eprintln!("oos-ui hw: the locked cadence is off for these settings ({}; #998)", why);
+            }
+        }
+        if self.off == Some(true) {
+            self.per_step = 0;
+            return (0, u32::MAX);
+        }
         self.per_step = k as u32 + 1;
         match k {
             0 => (1, self.frames(stamp, step_us)),
@@ -591,9 +636,11 @@ pub(super) fn admit(
     (ahead, (read_us, help_us, most, per_step)): (bool, (u64, u64, u32, u32)),
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
     let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
-    let (source, bytes) = (Some(source(p, read_us)), seq::frame_bytes(b, p) as u64);
+    // K 0: the lock off for these settings (`ReadCost::split`): no source, so no step aimed at
+    let (source, bytes) = ((per_step > 0).then(|| source(p, read_us)), seq::frame_bytes(b, p) as u64);
     let in_place = !ahead && in_place(b, p);
     let (pool, help_ns, cap) = (super::decode::POOL, help_us * 1000, asked(b, most));
+    let per_step = per_step.max(1);
     let ask = crate::board::pipe::Ask { cap, floor, pool, ahead, in_place, source, bytes, help_ns, per_step };
     let (granted, r) = x.admit(ask)?;
     Some((admitted(cap, granted), r))

@@ -172,6 +172,11 @@ fn run(v: &View, phase_us: u64, locked: bool) -> Model {
     run_with(v, phase_us, locked, share, (locked, locked, locked))
 }
 
+/// `run` locked, with the board's choice to leave the lock off for a view (`ReadCost::split`, K 0).
+fn run_chosen(v: &View, phase_us: u64) -> Model {
+    run_lock(v, phase_us, true, ledger::LOCKED_SHARE, (true, true, true), true)
+}
+
 /// `run` with the workers' grant (`ledger::ceiling`, nothing unclaimed: armed ahead) at the step share `share` (a K-th
 /// of it for one of K batches a step), and with `help` the acquisition thread drawing for the workers in its held
 /// fills, counted in the grant (`Ask::help_ns`: the fills before) and in the drawing of the batch the fill after it
@@ -179,14 +184,13 @@ fn run(v: &View, phase_us: u64, locked: bool) -> Model {
 /// `split` K batches a step where they carry more (`ReadCost::split`, from the ring and the grant measured as the
 /// board does, `Slot::read_done`). Locked, a step's merge shows the batches aimed at it once all of them are published
 /// (`drawpipe::later`: held for their step, and for the others of it), and those due before it that came late.
-fn run_with(
-    v: &View,
-    phase_us: u64,
-    locked: bool,
-    share: (u64, u64),
-    (help, bound, split): (bool, bool, bool),
-) -> Model {
-    let cap = v.grant as u32;
+fn run_with(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (bool, bool, bool)) -> Model {
+    run_lock(v, phase_us, locked, share, with, false)
+}
+
+/// `run_with`, with `choose` the board's choice to leave the lock off (else kept on): its batches from then on as main's.
+fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (bool, bool, bool), choose: bool) -> Model {
+    let ((help, bound, split), cap) = (with, v.grant as u32);
     let p = oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(v.tdiv), v.depth, 0);
     let record_us = plan::record_ns(&p) / 1000;
     let (ledger, mut read_cost, mut s) = (Ledger::new(), plan::ReadCost::default(), Scatter(phase_us + 1));
@@ -196,15 +200,20 @@ fn run_with(
         next_ns: start(now / PERIOD_US + 1) * 1000,
         period_ns: PERIOD_US * 1000,
     };
-    // (publication, records, target) of every batch; when the workers are free, and the publications (`pool`)
-    let mut batches: Vec<(u64, u64, u64)> = Vec::new();
+    // (publication, records, target, locked) of every batch; when the workers are free (`pool`)
+    let mut batches: Vec<(u64, u64, u64, bool)> = Vec::new();
     let (mut armed_at, mut read_end, mut free_at) = (PERIOD_US, None, 0);
     while armed_at < start(STEPS + 2) {
         // the admission, at the arm: the grant, the workers' lead over it and a scattered backlog, their target
+        // the lock kept on unless the board's choice is modelled (new settings measured anew reset it)
+        read_cost.off = if choose { read_cost.off } else { Some(false) };
         let (_, help_us, most, k) = read_cost.ask(1, PERIOD_US, cap);
+        // K 0: the board left the lock off, this batch as main's
+        let locked = locked && k > 0;
+        let (help, share) = if locked || !choose { (help, share) } else { (false, ledger::STEP_SHARE) };
         let help_us = if help { help_us } else { 0 };
         let (most, k) = match (split, bound) {
-            (true, _) => (most, k),
+            (true, _) => (most, k.max(1)),
             (false, true) => (read_cost.frames(1, PERIOD_US), 1),
             (false, false) => (u32::MAX, 1),
         };
@@ -244,11 +253,14 @@ fn run_with(
             (end, records) = (funded, ((funded - first) / v.trigger_us + 1).min(grant));
         }
         let read = s.us(v.read_us + v.frame_us * records, 100);
-        read_cost.took(1, read, records as u32, end - first);
-        read_cost.prep(read_end.map(|e: u64| first.saturating_sub(e)), (end + read).saturating_sub(due));
-        // the ring from the call (`Slot::read_done`): full with its grant, or to the fill's end
-        let full = if records == grant { (first + (grant - 1) * v.trigger_us).min(end) } else { end };
-        read_cost.ring(read_end.map(|e: u64| call.saturating_sub(e)), (full - call) * 1000 / records.max(1));
+        // the board measures held fills only (`Slot::read_done`)
+        if locked || !choose {
+            read_cost.took(1, read, records as u32, end - first);
+            read_cost.prep(read_end.map(|e: u64| first.saturating_sub(e)), (end + read).saturating_sub(due));
+            // the ring from the call: full with its grant, or to the fill's end
+            let full = if records == grant { (first + (grant - 1) * v.trigger_us).min(end) } else { end };
+            read_cost.ring(read_end.map(|e: u64| call.saturating_sub(e)), (full - call) * 1000 / records.max(1));
+        }
         read_end = Some(end + read);
         let intake = s.us(v.intake_us, 200);
         // drawn by the workers, and by this thread in the next fill
@@ -257,13 +269,13 @@ fn run_with(
         let from = if v.pool > 0 { (end + read + intake).max(free_at) } else { end + read + intake };
         let published = from + s.us(draw_us, 1_000);
         free_at = published;
-        batches.push((published, records, target));
+        batches.push((published, records, target, locked));
         armed_at = end + read + intake;
     }
-    let shown_at = |b: &(u64, u64, u64)| (b.0.div_ceil(PERIOD_US)).max(if locked { b.2 } else { 0 });
+    let shown_at = |b: &(u64, u64, u64, bool)| (b.0.div_ceil(PERIOD_US)).max(if b.3 { b.2 } else { 0 });
     // locked: the batches aimed at a step go together, once the last of them is published (`drawpipe::later`)
-    let group_at = |b: &(u64, u64, u64)| batches.iter().filter(|o| o.2 == b.2).map(shown_at).max().unwrap_or(0);
-    let at: Vec<u64> = batches.iter().map(|b| if locked { group_at(b) } else { shown_at(b) }).collect();
+    let group = |b: &(u64, u64, u64, bool)| batches.iter().filter(|o| o.3 && o.2 == b.2).map(shown_at).max();
+    let at: Vec<u64> = batches.iter().map(|b| if b.3 { group(b).unwrap_or(0) } else { shown_at(b) }).collect();
     let mut m = Model::default();
     for k in WARM..STEPS {
         let new: Vec<_> = batches.iter().zip(&at).filter(|(_, &a)| a == k).map(|(b, _)| *b).collect();
@@ -532,6 +544,34 @@ fn one_batch_a_step_stays_where_more_carry_no_more() {
             let (m, one) =
                 (run(v, phase_us, true), run_with(v, phase_us, true, ledger::LOCKED_SHARE, (true, true, false)));
             assert!(m.reads == one.reads && m.pictures == one.pictures, "one batch a step as before: {}", m.mean());
+        }
+    }
+}
+
+/// The gate view (1 kHz, 500 us/div, 100 k, Dots On): records of 5 ms some 8 ms apart, about three a step; locked 96
+/// records a second on the DHO924S against main's 83 (2026-12-09).
+const GATE: View = View { trigger_us: 8_000, tdiv: 5e-4, ..MS1 };
+
+// Break it catches (#998, the lock per view): the lock kept where it costs records without evening the pictures (1 ch
+// 5 ns/div, the workers bound and the read short: 9 % fewer records a second locked on the DHO924S; 1 ch 1 ms/div at
+// 100 k, a record every 16 ms: 1 or 2 records a picture locked, 11 % fewer and 16 % late), or left off where it pays:
+// the reference view (Dots On two batches a step, Dots Auto bound by its read), 1 ch 1 us/div (two a step), 4 ch
+// 1 us/div (its read half the step), the gate view (some three records a step), the author's view. Off, a view runs as main: its records a second within 3 % of
+// main's in the model; on, as `run` locked.
+#[test]
+fn the_lock_is_off_only_where_it_costs_records_without_evening_the_pictures() {
+    for v in [&NS5, &MS1] {
+        for phase_us in (0..v.trigger_us).step_by((v.trigger_us as usize / 4).max(1)) {
+            let (m, main) = (run_chosen(v, phase_us), run(v, phase_us, false));
+            let (r, rm) = (records_s(&m), records_s(&main));
+            assert!((r / rm - 1.0).abs() <= 0.03, "off: {} against main's {}, phase {}", r, rm, phase_us);
+            assert!(m.pictures != run(v, phase_us, true).pictures, "the lock off, phase {}", phase_us);
+        }
+    }
+    for v in [&REF_ON, &AUTO_UNIT, &US1_AUTO, &US1_DOTS, &CH4_US1, &MODEL, &GATE] {
+        for phase_us in (0..v.trigger_us).step_by((v.trigger_us as usize / 4).max(1)) {
+            let (m, locked) = (run_chosen(v, phase_us), run(v, phase_us, true));
+            assert!(m.pictures == locked.pictures && m.reads == locked.reads, "locked as before: {}", m.mean());
         }
     }
 }

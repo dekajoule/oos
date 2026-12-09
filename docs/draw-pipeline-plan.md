@@ -939,6 +939,16 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   Auto 2 x 98, 6,378 against 6,747 (-5.5 %); Dots 2 x 91, 5,915 against 5,901; none late; 1 ch 5 ns/div, 4 ch
   1 us/div (the workers bound), 1 ch 1 ms/div (the ring bound: a record every 16 ms) and Dots Auto (the read bound)
   keep one batch a step. Not verified on hardware.
+- **The lock off where it costs records without evening the pictures** (`ReadCost::split`, K 0: `admit` gives no
+  source, so the batch is not aimed and its fill is the rule's). Decided once for the settings after eight held
+  reads, where one batch a step stays the choice and either its batches hold fewer than 1.5 records on the mean (1 ch
+  1 ms/div at 100 k, a record every 16 ms: 1 or 2 a picture locked, 11 % fewer records a second and 16 % late on the
+  DHO924S) or the workers' grant bounds the batch and its read takes less than a quarter of the step (1 ch 5 ns/div:
+  9 % fewer locked). 4 ch 1 us/div (its read half the step, 9 % more locked), the gate view (some three records a
+  step, 16 % more locked), 1 ch 1 us/div (two a step) and the reference view stay locked. Once off, no held read measures the settings again, so the choice does not flap; new
+  settings decide anew. Logged once on the unit (`the locked cadence is off for these settings`). In the model the
+  views it leaves unlocked read as main within 3 %. The 5 ns/div criterion is empirical: the model does not show that
+  view's loss. A separate commit, which the owner can drop.
 - **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL
   telling the time left at each look at the ring), and hands that on as soon as none fits, so its read keeps its slot
   and the batch before is published without waiting for the next read (the reference's thread never draws). A locked
@@ -960,8 +970,7 @@ the median, late below 1 % in Dots On and Auto. Not verified on hardware.
 
 Left for 3d: where K batches a step still cost more than 3 % of main's records a second (the model: Dots On at the
 reference view -7 %, 1 ch 1 us/div Auto -5.5 %, from each batch's way and least fill paid K times a step against main's
-1.4; 1 ch 1 ms/div, where one record lasts half a step, -11 % on the DHO924S), a per-view switch that leaves the lock
-off there; a reservation cancelled after its aim keeps its step (the next batch is meant for the step after it: one
+1.4); a reservation cancelled after its aim keeps its step (the next batch is meant for the step after it: one
 picture kept after a change of settings); one batch in flight at the feed (the reference's bound) if the unit still
 shows late merges; `STEP_SHARE` revisited with unit data.
 
