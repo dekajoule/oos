@@ -118,13 +118,14 @@ fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, grant: u
 /// it: the fill planned when the acquisition is called, up to 25 ms after the first record, ended early where the
 /// source's deadline is sooner, never held; the target from the source plan with the 25 ms fill, several batches a step.
 fn run(v: &View, phase_us: u64, locked: bool) -> Model {
-    run_with(v, phase_us, locked, if locked { ledger::LOCKED_SHARE } else { ledger::STEP_SHARE }, locked)
+    run_with(v, phase_us, locked, if locked { ledger::LOCKED_SHARE } else { ledger::STEP_SHARE }, (locked, locked))
 }
 
 /// `run` with the workers' grant (`ledger::ceiling`, nothing unclaimed: armed ahead) at the step share `share`, and
 /// with `help` the acquisition thread drawing for the workers in its held fills, counted in the grant (`Ask::help_ns`:
-/// the fills before) and in the drawing of the batch the fill after it helps with.
-fn run_with(v: &View, phase_us: u64, locked: bool, share: (u64, u64), help: bool) -> Model {
+/// the fills before) and in the drawing of the batch the fill after it helps with; with `bound` the records a batch
+/// arms bounded by its read in the step (`ReadCost::frames`).
+fn run_with(v: &View, phase_us: u64, locked: bool, share: (u64, u64), (help, bound): (bool, bool)) -> Model {
     let cap = v.grant as u32;
     let p = oos_hal::dho::hz::prep(1, oos_hal::dho::seq::tdiv_fs(5e-6), 0, 0);
     let record_us = plan::record_ns(&p) / 1000;
@@ -137,13 +138,14 @@ fn run_with(v: &View, phase_us: u64, locked: bool, share: (u64, u64), help: bool
     };
     // (publication, records, target) of every batch
     let mut batches = Vec::new();
-    let mut armed_at = PERIOD_US;
+    let (mut armed_at, mut read_end) = (PERIOD_US, None);
     while armed_at < start(STEPS + 2) {
         // the admission, at the arm: the grant, the workers' lead over it and a scattered backlog, their target
         let help_us = if help { read_cost.ask(1, PERIOD_US).1 } else { 0 };
         let read_ns = read_cost.planned_us(1, 1) * 1000;
         let at = (share, help_us * 1000, read_ns);
-        let grant = ledger::ceiling(at, cap, 5, WORKERS as usize, PERIOD_US * 1000, cost(v), 0);
+        let most = if bound { read_cost.frames(1, PERIOD_US).max(5) } else { u32::MAX };
+        let grant = ledger::ceiling(at, cap.min(most), 5, WORKERS as usize, PERIOD_US * 1000, cost(v), 0);
         let grant = grant.expect("a grant") as u64;
         let lead_us = (grant + s.us(5, 4)) * v.cost_us / WORKERS;
         let (target, lead_us) = if locked {
@@ -170,6 +172,8 @@ fn run_with(v: &View, phase_us: u64, locked: bool, share: (u64, u64), help: bool
         let (end, records) = fill_end(fill, first, v.trigger_us, grant);
         let read = s.us(v.read_us + v.frame_us * records, 100);
         read_cost.took(1, read, records as u32, end - first);
+        read_cost.prep(read_end.map(|e: u64| first.saturating_sub(e)), (end + read).saturating_sub(due));
+        read_end = Some(end + read);
         let intake = s.us(v.intake_us, 200);
         // drawn by the workers, and by this thread in the next fill
         let helps_us = if help { (end - first).min(PERIOD_US) } else { 0 };
@@ -269,7 +273,7 @@ fn a_locked_batch_carries_a_whole_step_of_the_workers_drawing() {
             assert!(m.pictures.len() as u64 == STEPS - WARM && m.spread() <= 0.01, "one even batch a step, {}", what);
             assert!(m.late == 0 && m.doubled == 0, "late or doubled, {}", what);
             assert!((m.mean() - whole).abs() < 1.0, "the whole step's {} records, {}", whole, what);
-            let before = run_with(v, phase_us, true, ledger::STEP_SHARE, false);
+            let before = run_with(v, phase_us, true, ledger::STEP_SHARE, (false, true));
             assert!((before.mean() - at_7_8).abs() < 1.0, "seven eighths: {}, {}", before.mean(), what);
         }
     }
@@ -296,8 +300,31 @@ fn the_thread_s_drawing_in_its_fills_counts_in_a_locked_grant() {
             assert!(m.pictures.len() as u64 == STEPS - WARM && m.spread() <= 0.01, "one even batch a step, {}", what);
             assert!(m.late == 0 && m.doubled == 0, "late or doubled, {}", what);
             assert!((m.mean() - with).abs() < 1.5, "{} records with the thread's drawing, {}", with, what);
-            let alone = run_with(v, phase_us, true, ledger::LOCKED_SHARE, false);
+            let alone = run_with(v, phase_us, true, ledger::LOCKED_SHARE, (false, true));
             assert!((alone.mean() - without).abs() < 1.5, "{} without, {}", alone.mean(), what);
         }
+    }
+}
+
+/// Dots Auto at the reference view as the DHO924S showed it under the lock (2026-12-09): live compression, armed fresh,
+/// the ring holding some 70 records within the least fill, and a read of some 0.44 ms a record: some 70 records read
+/// for 31 ms, more than a step with the way before the fill.
+const AUTO_UNIT: View =
+    View { trigger_us: 57, grant: 250, cost_us: 100, read_us: 1_000, frame_us: 440, intake_us: 2_000, arm_us: 600 };
+
+// Break it catches (#998, Dots Auto on the DHO924S: each read later than the one before by some 7 ms, a step without
+// its batch every sixth, 13 % of the steps late): a batch armed with every frame its plan allows whatever its read
+// takes. In the model without the bound 13 % of the steps late or kept; with it one read a step of some 50 records,
+// none late or kept.
+#[test]
+fn a_batch_bounded_by_its_read_keeps_its_step() {
+    let steps = (STEPS - WARM) as f64;
+    for phase_us in (0..AUTO_UNIT.trigger_us).step_by(10) {
+        let m = run(&AUTO_UNIT, phase_us, true);
+        let what = format!("phase {} us: {:?}", phase_us, (m.mean(), m.spread(), m.reads, m.late, m.kept));
+        assert!((m.reads as f64 / steps - 1.0).abs() <= 0.01, "one read a step, {}", what);
+        assert!(m.late == 0 && m.kept == 0 && m.spread() <= 0.02, "none late or kept, even, {}", what);
+        let free = run_with(&AUTO_UNIT, phase_us, true, ledger::LOCKED_SHARE, (true, false));
+        assert!(free.late + free.kept > (steps * 0.05) as u64, "without the bound: late {:?}", (free.late, free.kept));
     }
 }

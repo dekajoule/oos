@@ -822,10 +822,10 @@ fn the_read_cost_follows_the_reads_of_its_settings() {
 #[test]
 fn the_thread_draws_in_its_fill_where_a_frame_fits_and_tells_its_time() {
     let mut c = plan::ReadCost::default();
-    assert_eq!(c.ask(1, 30_000), (plan::ReadCost::COLD_US, 0), "cold");
+    assert_eq!(c.ask(1, 30_000), (plan::ReadCost::COLD_US, 0, u32::MAX), "cold");
     // a fill of 10 ms and a read of 15 ms: 25 ms, less twice the least fill
     c.took(1, 15_000, 30, 10_000);
-    assert_eq!(c.ask(1, 30_000), (500, 25_000 - 2 * plan::FILL_MIN_US));
+    assert_eq!(c.ask(1, 30_000), (500, 25_000 - 2 * plan::FILL_MIN_US, u32::MAX), "no way measured yet");
     assert_eq!(c.ask(2, 30_000).1, 0, "other settings");
     let mut long = plan::ReadCost::default();
     long.took(1, 15_000, 30, 40_000);
@@ -833,4 +833,28 @@ fn the_thread_draws_in_its_fill_where_a_frame_fits_and_tells_its_time() {
     // a frame of 0.7 ms: drawn with 0.9 ms left, not with less
     assert!(plan::helps(900, Some(700_000)) && !plan::helps(899, Some(700_000)));
     assert!(!plan::helps(1_000_000, None), "no cost measured: no drawing");
+}
+
+// Break it catches (#998, Dots Auto on the DHO924S: some 70 records a step read for 38 ms, each read later than the one
+// before until a step lost its picture, 13 % of the steps late): a batch armed with every frame its plan allows
+// whatever its read takes, a bound that leaves out the time from the read before to the fill's start or the least
+// fill, or one before anything is measured.
+#[test]
+fn a_batch_arms_no_more_records_than_its_read_fits_in_the_step() {
+    let mut c = plan::ReadCost::default();
+    assert_eq!(c.frames(1, 30_800), u32::MAX, "cold: unbounded");
+    // a read of 0.44 ms a record, 3 ms from the read before to the fill's start: (30.8 - 3 - 4) / 0.44 = 54
+    c.took(1, 30_800, 70, 4_000);
+    assert_eq!(c.frames(1, 30_800), u32::MAX, "the way to the fill not measured yet");
+    c.prep(Some(3_000), 0);
+    assert_eq!(c.frames(1, 30_800), 54);
+    // a dearer read and a longer way bound it further: 0.455 ms a record and twice 15 us deviation, 4 ms to the fill:
+    // (30.8 - 4 - 4) / 0.485 = 47
+    c.took(1, 35_000, 70, 4_000);
+    c.prep(Some(7_000), 0);
+    assert_eq!(c.frames(1, 30_800), 47);
+    // a read 10 ms past its slot: the next batch makes it up, (22.8 - 10) / 0.485 = 26
+    c.prep(Some(4_000), 10_000);
+    assert_eq!(c.frames(1, 30_800), 26);
+    assert_eq!(c.frames(2, 30_800), u32::MAX, "other settings");
 }

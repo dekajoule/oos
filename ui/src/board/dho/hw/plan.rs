@@ -302,11 +302,15 @@ impl Slot {
         f
     }
 
-    /// The batch of `count` records was read by `now_us`: after a held fill, its read is measured into `read`.
+    /// The batch of `count` records was read by `now_us`: after a held fill, its read is measured into `read`, and the
+    /// time from the read before to this fill's start (`ReadCost::frames`).
     pub(super) fn read_done(&self, read: &mut ReadCost, stamp: u64, now_us: u64, count: u32) {
         if let Some((first, f)) = self.held.get() {
+            let prep_us = (read.done_us > 0).then(|| first.saturating_sub(read.done_us));
             read.took(stamp, now_us.saturating_sub(first + f.end_us(count)), count, f.end_us(count));
+            read.prep(prep_us, self.due_us.map_or(0, |due| now_us.saturating_sub(due)));
         }
+        read.done_us = now_us;
     }
 }
 
@@ -351,6 +355,12 @@ pub(super) struct ReadCost {
     /// the held fills and their reads, smoothed by a quarter a batch (us): the time the thread has in a step for a
     /// batch, in which it draws for the workers what the read leaves (`ask`)
     fill_us: u64,
+    /// when the last read ended (us, any settings), and the time from it to the next fill's start, smoothed by a
+    /// quarter a batch (us: the intake, the funding, the arm and the first record; `frames`)
+    done_us: u64,
+    prep_us: u64,
+    /// how far the last read ended past its slot (us), which the next batch makes up (`frames`)
+    late_us: u64,
 }
 
 impl ReadCost {
@@ -377,7 +387,8 @@ impl ReadCost {
     pub(super) fn took(&mut self, stamp: u64, us: u64, frames: u32, fill_us: u64) {
         let ns = (us * 1000 / frames.max(1) as u64).max(1);
         if self.stamp != stamp || self.mean_ns == 0 {
-            *self = ReadCost { stamp, mean_ns: ns, dev_ns: 0, fill_us: fill_us + us };
+            let done_us = self.done_us;
+            *self = ReadCost { stamp, mean_ns: ns, fill_us: fill_us + us, done_us, ..Default::default() };
             return;
         }
         let d = ns.abs_diff(self.mean_ns);
@@ -386,18 +397,44 @@ impl ReadCost {
         self.fill_us = (3 * self.fill_us + fill_us + us) / 4;
     }
 
-    /// What an admission under the settings `stamp` is told (`admit`): the read of one record (us, `planned_us`) and
-    /// how long the thread has for a batch's fill and read in a step of `step_us` (us, as the held fills and their
-    /// reads took, at most the step; 0 cold), less twice the least fill (`FILL_MIN_US`): a grant the workers raise by
-    /// the thread's drawing reads for so long that the fill keeps its least with as much to spare, or a fill at its
-    /// least would move the read past the slot.
+    /// The time from a read to the next fill's start under the settings it was measured for, and how far the read
+    /// after it ended past its slot (`Slot::read_done`).
+    pub(super) fn prep(&mut self, prep_us: Option<u64>, late_us: u64) {
+        self.late_us = late_us;
+        if let Some(us) = prep_us {
+            self.prep_us = if self.prep_us == 0 { us.max(1) } else { ((3 * self.prep_us + us) / 4).max(1) };
+        }
+    }
+
+    /// The most records a batch of the settings `stamp` may arm in a step of `step_us` (#998, the locked cadence):
+    /// those whose read, planned (`plan`: the mean and twice the deviation), fits what is left of the step after the
+    /// time from the read before to the fill's start (`prep`), the least fill (`FILL_MIN_US`) and as much as the last read
+    /// ended past its slot, so that the next one makes it up at once. Unbounded cold. A batch armed with
+    /// more reads past its slot, and each next one later still until a step loses its picture: Dots Auto at the
+    /// reference view armed every frame its plan allows and read some 70 records a step for 38 ms, 13 % of its steps
+    /// late on the DHO924S (2026-12-09).
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn ask(&self, stamp: u64, step_us: u64) -> (u64, u64) {
+    pub(super) fn frames(&self, stamp: u64, step_us: u64) -> u32 {
+        let read_ns = self.plan(stamp).1;
+        if self.stamp != stamp || read_ns == 0 || self.prep_us == 0 || step_us == 0 {
+            return u32::MAX;
+        }
+        let room_us = step_us.saturating_sub(self.prep_us + FILL_MIN_US + self.late_us);
+        (room_us * 1000 / read_ns).clamp(1, u32::MAX as u64) as u32
+    }
+
+    /// What an admission under the settings `stamp` is told (`admit`): the read of one record (us, `planned_us`); how
+    /// long the thread has for a batch's fill and read in a step of `step_us` (us, as the held fills and their reads
+    /// took, at most the step; 0 cold), less twice the least fill (`FILL_MIN_US`): a grant the workers raise by the
+    /// thread's drawing reads for so long that the fill keeps its least with as much to spare, or a fill at its least
+    /// would move the read past the slot; and the most records the batch may arm (`frames`).
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn ask(&self, stamp: u64, step_us: u64) -> (u64, u64, u32) {
         let fill_us = match self.stamp == stamp {
             true => self.fill_us.min(step_us).saturating_sub(2 * FILL_MIN_US),
             false => 0,
         };
-        (self.planned_us(stamp, 1), fill_us)
+        (self.planned_us(stamp, 1), fill_us, self.frames(stamp, step_us))
     }
 }
 
@@ -446,16 +483,15 @@ pub(super) fn admit(
     b: &Settings,
     p: &hz::Params,
     x: &dyn crate::board::pipe::Workers,
-    (ahead, (read_us, help_us)): (bool, (u64, u64)),
+    (ahead, (read_us, help_us, most)): (bool, (u64, u64, u32)),
 ) -> Option<(u32, crate::board::pipe::Reservation)> {
     let floor = FRAME0_CHECK_MAX_FRAMES as u32 + 1;
     let (source, bytes) = (Some(source(p, read_us)), seq::frame_bytes(b, p) as u64);
     let in_place = !ahead && in_place(b, p);
-    let pool = super::decode::POOL;
-    let help_ns = help_us * 1000;
-    let ask = crate::board::pipe::Ask { cap: b.frames, floor, pool, ahead, in_place, source, bytes, help_ns };
+    let (pool, help_ns, cap) = (super::decode::POOL, help_us * 1000, b.frames.min(most.max(floor)));
+    let ask = crate::board::pipe::Ask { cap, floor, pool, ahead, in_place, source, bytes, help_ns };
     let (granted, r) = x.admit(ask)?;
-    Some((admitted(b.frames, granted), r))
+    Some((admitted(cap, granted), r))
 }
 
 /// Whether a fresh arm of batch `b` of the record `p` stands in the place of one armed ahead: arming ahead is off, or

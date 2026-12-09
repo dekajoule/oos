@@ -913,6 +913,10 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   (`ledger::LOCKED_SHARE`, against `STEP_SHARE`'s seven eighths for a batch not aimed): its fill and read run while
   the one before is drawn. The eighth moves to the board's slot, which ends the read that much before the workers'
   deadline (`ledger::way_ns`: the intake and the drawing's scatter).
+- **A batch arms no more records than its read fits in the step** (`ReadCost::frames`): the read a record as measured,
+  after the time from the read before to the fill's start and the least fill, less what the last read ended past its
+  slot. Dots Auto at the reference view armed every frame its plan allowed, some 70 records read for 31 ms: each read
+  some 7 ms later than the one before until a step lost its batch, 13 % of the steps late (DHO924S, 2026-12-09).
 - **A step shows the batches aimed at it.** A batch whole before the step it is meant for is held (`drawpipe/later.rs`,
   `Record::later`) and folded into the set for the screen by its step's merge; at the STOP, and without a step clock,
   at once. Where the batches are aimed, a late one is not stood in for by its newest record alone
