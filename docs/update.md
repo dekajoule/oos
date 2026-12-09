@@ -104,7 +104,8 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    and read back whole and only the state save after it failed, nothing is written back: the pending mark stays, stock
    stays selected, and the next OOS start reconciles the complete image as installed. The receiver decides from what
    the install reports about `recovery`, not from the error text. Host-tested only, not yet verified on hardware. A
-   package that fails its check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed installs and
+   package that fails its check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged
+   it. Failed installs and
    installs without a verified `OOSK` selection do not request the automatic restart. rcS ends every install start
    before the experimental ADC clock check, so neither a successful nor a failed install can leave a clock-trial
    marker. Acquisition stays off. The update log stays in RAM for diagnosis on the console. A restart that fails is

@@ -960,9 +960,11 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
             // cannot confirm a damaged recovery; one written and read back whole stays for the next start to reconcile
             let after = update::kexec_install_failed(&mut c, p, &build, &e);
             let back = match &after {
-                update::AfterFailed::Kept => {
-                    "recovery holds it whole and read back; stock stays selected, and an OOS start counts it as installed".to_string()
-                }
+                update::AfterFailed::Kept => concat!(
+                    "recovery holds it whole and read back; stock stays selected, ",
+                    "and an OOS start counts it as installed"
+                )
+                .to_string(),
                 update::AfterFailed::RolledBack => {
                     "the previous build was written back, it starts at the next power-on".to_string()
                 }
