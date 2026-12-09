@@ -8,8 +8,8 @@
 //! in (`Loop::batch_pass`), with the batch's payload (`Payload`), into one set of `Clocks`; the workers and the helper
 //! join with the later steps of the migration (docs/draw-pipeline-plan.md). `:SYSTem:PIPeline:STAGes?` reads them.
 //! Per step, what its picture shows (new, kept late, kept without a batch, blank) and the latency of the drawn
-//! batches, and the records of the new pictures under minimum persistence: `Pictures`, read by
-//! `:SYSTem:PIPeline:PICTures?`.
+//! batches, and the records of the new pictures under minimum persistence, all of them and those on time (`on_time`):
+//! `Pictures`, read by `:SYSTem:PIPeline:PICTures?`.
 //!
 //! Next to the wall time each stage gets its CPU time: the thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`), read at
 //! the same marks. The kernel brings that clock up to date when it is read, so a difference of two readings holds only
@@ -324,28 +324,38 @@ pub struct Pictures {
 const RECENT: usize = 256;
 
 /// The records of the new pictures under minimum persistence: their number, sum and sum of squares since the start
-/// (two answers some time apart give the mean and the spread of the pictures between them), and the last `RECENT`.
+/// (two answers some time apart give the mean and the spread of the pictures between them), the same of those on time
+/// (`on_time`), and the last `RECENT`.
 struct Records {
     n: u64,
     sum: u64,
     squares: u64,
+    on_time: [u64; 3],
     recent: [u32; RECENT],
 }
 
 impl Pictures {
     pub const fn new() -> Pictures {
-        let records = Mutex::new(Records { n: 0, sum: 0, squares: 0, recent: [0; RECENT] });
+        let records = Mutex::new(Records { n: 0, sum: 0, squares: 0, on_time: [0; 3], recent: [0; RECENT] });
         Pictures { n: [const { AtomicU64::new(0) }; Picture::ALL.len()], latency: Tail::new(), records }
     }
 
-    /// A new picture under minimum persistence held `n` records.
-    pub fn records(&self, n: u32) {
+    /// A new picture under minimum persistence held `n` records (None: the step showed none), `on_time` whether its
+    /// step's merge took no batch after the step the batch was meant for (`on_time`).
+    pub fn records(&self, n: Option<u32>, on_time: bool) {
+        let Some(n) = n else { return };
         let mut r = self.records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let i = (r.n % RECENT as u64) as usize;
         r.recent[i] = n;
         r.n += 1;
-        r.sum = r.sum.saturating_add(n as u64);
-        r.squares = r.squares.saturating_add(n as u64 * n as u64);
+        let (sum, square) = (n as u64, n as u64 * n as u64);
+        r.sum = r.sum.saturating_add(sum);
+        r.squares = r.squares.saturating_add(square);
+        if on_time {
+            for (x, y) in r.on_time.iter_mut().zip([1, sum, square]) {
+                *x = x.saturating_add(y);
+            }
+        }
     }
 
     /// One step's picture `p`, with the latency of its oldest merged batch in nanoseconds where it has one.
@@ -360,19 +370,20 @@ impl Pictures {
     /// `<pictures>,<records>,<records squared>,<min>,<median>,<max>,<held short>`: the new pictures under minimum
     /// persistence, the sums of their records, the extremes and the median of the last `RECENT` (0 without one; of an
     /// even number the upper of the two middle ones), and the steps that held a set short of a floor of records,
-    /// always 0: no step holds one.
+    /// always 0: no step holds one; then `<on-time pictures>,<on-time records>,<on-time records squared>`: the number
+    /// and the sums of those pictures that were on time (`on_time`), since the start.
     pub fn answer(&self) -> String {
         let n: Vec<String> = self.n.iter().map(|c| c.load(Ordering::Relaxed).to_string()).collect();
         let l = &self.latency;
-        let (pictures, sum, squares, mut recent) = {
+        let (pictures, sum, squares, [on, on_sum, on_squares], mut recent) = {
             let r = self.records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (r.n, r.sum, r.squares, r.recent[..(r.n as usize).min(RECENT)].to_vec())
+            (r.n, r.sum, r.squares, r.on_time, r.recent[..(r.n as usize).min(RECENT)].to_vec())
         };
         recent.sort_unstable();
         let at = |i: usize| recent.get(i).copied().unwrap_or(0);
         let (min, median, max) = (at(0), at(recent.len() / 2), at(recent.len().saturating_sub(1)));
         format!(
-            "{},{},{},{},{pictures},{sum},{squares},{min},{median},{max},0",
+            "{},{},{},{},{pictures},{sum},{squares},{min},{median},{max},0,{on},{on_sum},{on_squares}",
             n.join(","),
             l.count(),
             secs(l, 0.5),
@@ -391,6 +402,51 @@ impl Default for Pictures {
 pub fn pictures() -> &'static Pictures {
     static P: Pictures = Pictures::new();
     &P
+}
+
+/// Whether a new picture is on time: the set its step's merge took was meant for this step or a later one (`target`,
+/// `drawpipe::Merged::target`: the earliest step one of its batches was meant for), or had no target. Late when the step
+/// the frame loop is in (`clock`, the one the merge counts a batch late by, `Record::published`) is past it: the batch
+/// was shown a step or more after its own, together with the next one, and the picture holds the records of both. A
+/// picture whose merge took nothing, or no step clock, is on time.
+pub fn on_time(target: Option<u64>) -> bool {
+    let step = clock().read().map(|at| at.step);
+    target.zip(step).is_none_or(|(target, step)| target >= step)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// tests: the step clock `on_time` reads on this thread (`own_clock`), the one of the thread's own pipe
+    static CLOCK: std::cell::Cell<Option<&'static crate::pacing::Steps>> = const { std::cell::Cell::new(None) };
+}
+
+/// The step clock `on_time` reads: the frame loop's (`pacing::steps`), the one its pipe merges by; tests: the thread's
+/// own (`own_clock`).
+fn clock() -> &'static crate::pacing::Steps {
+    #[cfg(test)]
+    if let Some(steps) = CLOCK.with(std::cell::Cell::get) {
+        return steps;
+    }
+    crate::pacing::steps()
+}
+
+/// Tests: `on_time` reads `steps` on the calling thread, the step clock of the pipe it owns, while the guard lives; the
+/// guard puts back the clock before it when it is dropped, a panic included.
+#[cfg(test)]
+pub fn own_clock(steps: &'static crate::pacing::Steps) -> OwnClock {
+    OwnClock(CLOCK.with(|c| c.replace(Some(steps))))
+}
+
+/// The guard of `own_clock`: the thread's clock before it.
+#[cfg(test)]
+#[must_use = "the clock is the thread's only while the guard lives"]
+pub struct OwnClock(Option<&'static crate::pacing::Steps>);
+
+#[cfg(test)]
+impl Drop for OwnClock {
+    fn drop(&mut self) {
+        CLOCK.with(|c| c.set(self.0));
+    }
 }
 
 #[cfg(test)]

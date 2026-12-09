@@ -93,6 +93,8 @@ pub struct Counts {
     /// the records the last step's picture added to `:SYSTem:PIPeline:PICTures?`: a new picture under minimum
     /// persistence, the records it grades with (`Grade::frames`); None for every other step
     pub picture_records: Option<u32>,
+    /// that picture was on time (`stages::on_time`): its step's merge took no batch after the step it was meant for
+    pub picture_on_time: bool,
     /// the waveform rate under the run state in the top bar (capture_rate.rs)
     pub capture: super::capture_rate::CaptureRate,
 }
@@ -318,6 +320,8 @@ struct StepTake {
     stood_in: usize,
     /// nanoseconds from feeding the oldest batch the step merged to the merge (`Merged::oldest`)
     latency: Option<u64>,
+    /// the earliest step a batch the step merged was meant for (`Merged::target`)
+    target: Option<u64>,
 }
 
 impl StepTake {
@@ -404,7 +408,7 @@ impl Ui {
         self.step_refresh(dt_wall);
         let live = self.m.n_on() > 0 || self.m.la_on();
         // a source started in STOP (replay) still shows its first record, unless the screen was cleared
-        let (session, mut drew) = (self.record_mode(), (false, false, None));
+        let (session, mut drew) = (self.record_mode(), (false, false, None, None));
         if !session
             && live
             && (self.m.run == RunState::Run
@@ -437,18 +441,8 @@ impl Ui {
             // stored record with the current scale/offset
             self.step_stopped_redraw();
         }
-        // what this step's picture shows (`:SYSTem:PIPeline:PICTures?`, ADR 0088 decision 7)
-        let shows = live && self.last[0].is_some();
-        let picture = crate::stages::Picture::of(session, drew.0, shows, drew.1);
-        crate::stages::pictures().add(picture, drew.2);
-        self.counts.picture = Some(picture);
-        // the records of a new picture under minimum persistence: those it grades with, the records of the set the
-        // step's merge took (`Merged::frames`) and those the screen drew itself (`step_rates`)
-        let minimum = persist == 0.0 && picture == crate::stages::Picture::New;
-        self.counts.picture_records = minimum.then_some(self.grade.frames);
-        if let Some(n) = self.counts.picture_records {
-            crate::stages::pictures().records(n);
-        }
+        // what this step's picture shows and the records it holds (`:SYSTem:PIPeline:PICTures?`, ADR 0088 decision 7)
+        self.count_picture(session, live && self.last[0].is_some(), persist, drew);
         if self.seen.view != self.m.view {
             self.seen.view = self.m.view;
             if self.m.view != AView::Scope {
@@ -622,8 +616,8 @@ impl Ui {
     }
 
     /// The records of this step: the fast path, the record loop, the rates and the measurement of the newest. Returns
-    /// whether a newly acquired frame was drawn, whether the workers were late, and the latency of the merged batches.
-    fn step_live(&mut self, dt_wall: f64, persist: f32, hw_seg: bool) -> (bool, bool, Option<u64>) {
+    /// a newly acquired frame drawn, the workers late, the merged batches' latency and earliest target (`Drew`).
+    fn step_live(&mut self, dt_wall: f64, persist: f32, hw_seg: bool) -> super::picture::Drew {
         if self.m.run == RunState::Run {
             if let Some(capture) = self.stop.raw.take() {
                 self.last[0] = Some(capture);
@@ -682,6 +676,7 @@ impl Ui {
             raw_rec: None,
             late: false,
             latency: None,
+            target: None,
             tapped: 0,
             stood_in: 0,
         };
@@ -711,7 +706,7 @@ impl Ui {
         self.step_rates(&take, dt_wall, persist);
         self.step_measure(&mut take);
         let (fresh, late) = take.picture();
-        (fresh, late, take.latency)
+        (fresh, late, take.latency, take.target)
     }
 
     /// A new time base, delay, zoom, vertical scale, offset or channel while running and no record came: the held
@@ -810,6 +805,7 @@ impl Ui {
             }
             take.got += d.frames as usize;
             take.latency = d.oldest.map(|t| t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            take.target = d.target;
             self.fold_merged(&d);
             take.td += t1.elapsed().as_secs_f32() * 1000.0;
         }
@@ -1912,6 +1908,7 @@ mod rate_tests {
                 raw_rec: None,
                 late: false,
                 latency: None,
+                target: None,
                 tapped: 0,
                 stood_in: 0,
             };
@@ -1934,6 +1931,7 @@ mod rate_tests {
             raw_rec: None,
             late,
             latency: None,
+            target: None,
             tapped: 0,
             stood_in: 0,
         };
@@ -1970,6 +1968,7 @@ mod rate_tests {
             raw_rec: None,
             late,
             latency: None,
+            target: None,
             tapped: 0,
             stood_in: 0,
         };
@@ -2006,6 +2005,7 @@ mod rate_tests {
             raw_rec: None,
             late: false,
             latency: None,
+            target: None,
             tapped: 0,
             stood_in: 0,
         };
