@@ -920,7 +920,10 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   some 7 ms later than the one before until a step lost its batch, 13 % of the steps late (DHO924S, 2026-12-09).
 - **A step shows the batches aimed at it.** A batch whole before the step it is meant for is held (`drawpipe/later.rs`,
   `Record::later`) and folded into the set for the screen by its step's merge; at the STOP, and without a step clock, at
-  once. Where the batches are aimed, a late one is not stood in for by its newest record alone (`Ui::step_commit`): the
+  once. The STOP commits what is held after it waited for a publication in progress, whose batch may be held too; what
+  is held after that (a batch whole after the STOP) is left out by the stopped steps (`Pipe::discard`), so RUN with
+  the same view starts from new frames (ADR 0088 decision 7; before, such a batch showed in RUN's first picture, some
+  29 steps late in a host probe). Where the batches are aimed, a late one is not stood in for by its newest record alone (`Ui::step_commit`): the
   step keeps its picture. On the DHO924S two batches a step (since dropped) without either showed Dots On pictures of 1
   to 102 records (2026-12-09): batches whole a step early, aimed with a lead larger than their drawing, merged with the
   step before, and the step they left empty stood in with one record. Before its step's merge means before the merge
@@ -946,8 +949,11 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   measured, the board cuts K and R once: each of K batches arms the records whose mean read and whose way (ring, then
   read, measured by `Slot::read_done`, the HAL telling the frames in the ring at each look) fit its K-th of the step
   with a thirty-second to spare, at most a K-th of the workers' grant; K above one only for an eighth more records. R
-  then only moves down: by a short grant, or by four reads a quarter step past their slot within the first 32 reads
-  after the cut. Before the cut a batch keeps the 4 MB plan; once cut it may arm up to the frame ring (`plan::lifted`,
+  then only moves down: by a short grant, or by four reads of R records a quarter step past their slot within the first
+  32 reads after the cut (a read short of R waited for a trigger that paused, and is not counted). A new view of the
+  workers (`Workers::view_gen`: measurements, the zoom, another mapping, with the settings the same) cuts anew from the
+  measures and the next grant, so a cut lowered by a short grant under one view does not stay low under the next; the
+  view of a steady run keeps its generation and its cut. Before the cut a batch keeps the 4 MB plan; once cut it may arm up to the frame ring (`plan::lifted`,
   the read split into reads of `bus::MAX_READ`), so 1 ch 1 us/div is no longer bound to some 140 records a step. A cut
   batch keeps its count: its fill waits past its slot until the ring holds R (`seq::Fill::full_us`), and every held
   read, past the slot too, is a sample of the read's cost.
@@ -965,7 +971,10 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   rule) gave pictures 7 to 10 % apart (SD) at 1 ch 1 us/div Auto and the reference view; with the fork's 75 % budget
   as its ceiling, the same count each picture but 17 to 25 % below main, late 1 to 2 % without the held step. In
   `cadence_tests.rs` (the board's real cost and aim): the reference view 34 to 37 a picture, 1 ch 1 us/div Auto 197 to
-  211, Dots 171, every picture the same, none late. Not verified on hardware.
+  211, Dots 171, every picture the same, none late. Verified on the unit (DHO924S, `e90140c37`): the reference view
+  Dots On 31 and Dots Auto 50 records in every picture (SD 0, late 0), 1 ch 1 us/div Dots +2.0 % and Auto +0.7 %
+  against main. Not verified on hardware: STOP/RUN, Single, a trigger that stops and comes back, view changes that
+  keep the settings.
 - **The lock off where it costs records without evening the pictures** (`ReadCost::split`, K 0: `admit` gives no source,
   so the batch is not aimed and its fill is the rule's). Decided once for the settings after eight held reads, where one
   batch a step stays the choice and either its batches hold fewer than four records on the mean, decided without the

@@ -409,6 +409,12 @@ pub trait Workers: Sync {
     fn frame_ns(&self) -> Option<u64> {
         None
     }
+    /// The generation of their current view, which a change of the picture's mapping, its measurements or its zoom
+    /// moves on also where the settings stay (the board's locked cadence cuts anew on it, `ReadCost::view`). None
+    /// without a view of their own.
+    fn view_gen(&self) -> Option<u64> {
+        None
+    }
     /// The wait is over: the thread hands on what it drew.
     fn help_done(&self, h: &mut Helper);
 }

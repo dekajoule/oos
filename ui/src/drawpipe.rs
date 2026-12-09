@@ -1885,6 +1885,9 @@ impl crate::board::pipe::Workers for Pipe {
     fn frame_ns(&self) -> Option<u64> {
         lock(&self.cost).per_frame(lock(&self.view).gen, None, 0)
     }
+    fn view_gen(&self) -> Option<u64> {
+        Some(lock(&self.view).gen)
+    }
     fn help_done(&self, h: &mut crate::board::pipe::Helper) {
         if let Some(h) = own_helper(h) {
             Pipe::help_done(self, h);

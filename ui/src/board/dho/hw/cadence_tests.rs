@@ -287,7 +287,7 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
             read_cost.ring(read_end.map(|e: u64| call.saturating_sub(e)), (full - call) * 1000 / records.max(1));
         }
         if locked {
-            read_cost.kept_slot(1, (end + read).saturating_sub(due), PERIOD_US);
+            read_cost.kept_slot(1, ((end + read).saturating_sub(due), records as u32), PERIOD_US);
         }
         read_end = Some(end + read);
         let intake = s.us(v.intake_us, 200);

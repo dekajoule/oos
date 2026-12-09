@@ -157,6 +157,7 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
 ) {
     let super::slow::Io { state, bar, c2h, clock, out, stamp, .. } = io;
     let mut next = next.clone();
+    armed.read.view(crate::board::pipe::workers().and_then(|x| x.view_gen()));
     let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000, lifted(&next, p));
     lift(&mut next, p, armed, (stamp, read.3));
     let reserved = match admitting(&next, false) {
@@ -397,7 +398,7 @@ impl Slot {
             read.took(stamp, now_us.saturating_sub(end), count, fill_us);
             read.prep(prep_us, late_us);
             read.ring(arm_us.filter(|_| ring_us <= step_us), ring_us * 1000 / count.max(1) as u64);
-            read.kept_slot(stamp, late_us, step_us);
+            read.kept_slot(stamp, (late_us, count), step_us);
         }
         read.read_end(stamp, now_us);
     }
@@ -467,11 +468,13 @@ pub(super) struct ReadCost {
     records_16: u64,
     pub(super) off: Option<bool>,
     /// the cut for these settings (`split`): K batches a step of R records each, fixed once and only lowered after
-    /// (`granted`, `kept_slot`); None: not cut yet. The reads since the settings were cut (counted to `CUT_WINDOW`),
+    /// (`granted`, `kept_slot`), cut anew for a new view (`view`); None: not cut yet. The reads since the settings were cut (counted to `CUT_WINDOW`),
     /// and those of them past their slot since the cut was last set
     pub(super) cut: Option<(u32, u32)>,
     cut_reads: u32,
     cut_late: u32,
+    /// the generation of the workers' view the cut was made under (`view`)
+    gen: Option<u64>,
 }
 
 impl ReadCost {
@@ -498,9 +501,10 @@ impl ReadCost {
     pub(super) fn took(&mut self, stamp: u64, us: u64, frames: u32, fill_us: u64) {
         let ns = (us * 1000 / frames.max(1) as u64).max(1);
         if self.stamp != stamp || self.mean_ns == 0 {
-            let (done_us, done_stamp, records_16) = (self.done_us, self.done_stamp, frames as u64 * 16);
+            let (done_us, done_stamp, records_16, gen) = (self.done_us, self.done_stamp, frames as u64 * 16, self.gen);
             let fill_us = fill_us + us;
-            *self = ReadCost { stamp, mean_ns: ns, fill_us, done_us, done_stamp, records_16, ..Default::default() };
+            *self =
+                ReadCost { stamp, mean_ns: ns, fill_us, done_us, done_stamp, records_16, gen, ..Default::default() };
             return;
         }
         self.records_16 = (3 * self.records_16 + frames as u64 * 16) / 4;
@@ -577,7 +581,7 @@ impl ReadCost {
     /// step (`granted`) and of `cap` (the records a locked batch may arm, `lifted`: not the 4 MB of one read); one
     /// batch, or K where it carries more by an eighth (`K_GAIN_8`). Every picture of the settings then holds K x R
     /// records: R moves only down, by a short grant or by reads past their slot in the first second (`granted`,
-    /// `kept_slot`). A count chosen anew for every batch from the last read's lateness and the smoothed measures, and K
+    /// `kept_slot`), until a new view of the workers cuts anew (`view`). A count chosen anew for every batch from the last read's lateness and the smoothed measures, and K
     /// with it, gave the DHO924S (2026-12-09, `f6d54bbd3`) pictures of 17 to 53 records at the reference view (SD 8.2 %
     /// on time, Dots Auto 7.1 %), and 64 and more steps left short of their second batch.
     ///
@@ -668,17 +672,23 @@ impl ReadCost {
         eprintln!("oos-ui hw: the locked cadence {}: {} batch(es) of {} records a step (#998)", why, k, r.max(1));
     }
 
-    /// A held read of the settings `stamp` ended `late_us` past its slot in a step of `step_us` (`Slot::read_done`):
-    /// in the first `CUT_WINDOW` reads after the settings were cut, each `CUT_LATE` of them that end past it by more
-    /// than a quarter of the step lower its records by a sixteenth, so that the step's room absorbs the scatter of the
+    /// A held read of `count` records of the settings `stamp` ended `late_us` past its slot in a step of `step_us`
+    /// (`Slot::read_done`): in the first `CUT_WINDOW` reads of the cut's records after the settings were cut, each
+    /// `CUT_LATE` of them that end past it by more than a quarter of the step lower its records by a sixteenth, so that the step's room absorbs the scatter of the
     /// read instead of each batch passing it on to the next. After those, the cut stands but for a short grant: the
     /// step held for the picture (`HELD_STEPS`) takes the scatter, and a cut lowered later changes the pictures' count
     /// within a view that has settled. In a model of the unit's reference view (2026-12-09, 12 runs of 20 s), a cut
     /// that could be lowered at any time was lowered after some seconds in 2 runs, its pictures then 1.2 and 2.6 %
-    /// apart (SD); lowered in its first second only, in none (24 runs of each view, 1 ch 1 us/div too).
+    /// apart (SD); lowered in its first second only, in none (24 runs of each view, 1 ch 1 us/div too). A read short of
+    /// the cut's records is not counted: its fill waited for records that did not come (a trigger that paused or
+    /// stopped, a signal unplugged), not for its way, and four of them in the first second cut R to some 0.6 of itself
+    /// for as long as the settings stayed (review of #1022). Each read of the cut's count waits for all of them, so a
+    /// steady view reads none short.
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn kept_slot(&mut self, stamp: u64, late_us: u64, step_us: u64) {
-        let Some((k, r)) = self.cut_of(stamp).filter(|_| self.cut_reads < CUT_WINDOW) else { return };
+    pub(super) fn kept_slot(&mut self, stamp: u64, (late_us, count): (u64, u32), step_us: u64) {
+        let Some((k, r)) = self.cut_of(stamp).filter(|&(_, r)| self.cut_reads < CUT_WINDOW && count >= r) else {
+            return;
+        };
         self.cut_reads += 1;
         self.cut_late += (late_us > step_us / 4) as u32;
         if self.cut_late >= CUT_LATE {
@@ -688,7 +698,8 @@ impl ReadCost {
 
     /// The workers granted `frames` of `asked` to one of `per_step` batches a step (`ask`): what they draw a step as
     /// far as known (`split`), a grant of every record asked not lowering it. A grant short of the cut lowers it to a
-    /// sixteenth below the grant: one picture short, then the same records again.
+    /// sixteenth below the grant: one picture short, then the same records again. A full grant does not raise it (the
+    /// pictures' count would follow the workers' scatter); a new view does (`view`).
     pub(super) fn granted(&mut self, frames: u32, (asked, per_step): (u32, u32)) {
         let a_step = frames.saturating_mul(per_step.max(1));
         self.drawn = match (frames >= asked, self.drawn) {
@@ -698,6 +709,19 @@ impl ReadCost {
         };
         if let Some((k, _)) = self.cut.filter(|&(_, r)| frames < asked && frames < r) {
             self.set_cut((k, frames - frames / 16), "lowered, its grant short");
+        }
+    }
+
+    /// The generation of the workers' view (`Workers::view_gen`) before an admission: where it moved on since the cut,
+    /// the settings are cut anew from their measures (`split`) and from the next grant, as after their first `SETTLE`
+    /// reads. A grant follows the workers' cost of the view, which measurements, the zoom or another mapping change
+    /// without new settings: before, a cut lowered while 4 measurements were on stayed low after they were off, until
+    /// the settings changed (review of #1022). The view of a steady run keeps its generation, so its cut stands.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn view(&mut self, gen: Option<u64>) {
+        if gen != self.gen {
+            self.gen = gen;
+            (self.drawn, self.cut, self.cut_reads, self.cut_late) = (0, None, 0, 0);
         }
     }
 
@@ -870,6 +894,7 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     changed: impl Fn() -> bool,
 ) -> bool {
     let mut funded = None;
+    armed.read.view(x.view_gen());
     let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000, lifted(b, p));
     if !ahead {
         lift(b, p, armed, (stamp, read.3));

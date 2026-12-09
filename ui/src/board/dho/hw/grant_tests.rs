@@ -936,18 +936,18 @@ fn the_settings_are_cut_once_and_the_cut_only_moves_down() {
     // in the first 32 reads after the cut, each fourth read past its slot by more than a quarter of the step lowers
     // the cut by a sixteenth; three are scatter, and one at a quarter is not past it by more
     for _ in 0..3 {
-        c.kept_slot(1, 7_800, 30_800);
+        c.kept_slot(1, (7_800, 36), 30_800);
     }
-    c.kept_slot(1, 7_700, 30_800);
+    c.kept_slot(1, (7_700, 36), 30_800);
     assert_eq!(c.split(1, 30_800, 55), (1, 36), "three late reads and one at a quarter");
-    c.kept_slot(1, 7_800, 30_800);
+    c.kept_slot(1, (7_800, 36), 30_800);
     assert_eq!(c.split(1, 30_800, 55), (1, 34), "the fourth: 36 - 2");
     // the count goes on from the cut, not from its lowering: after read 32 the held step takes what is late
     for _ in 0..26 {
-        c.kept_slot(1, 0, 30_800);
+        c.kept_slot(1, (0, 34), 30_800);
     }
     for _ in 0..10 {
-        c.kept_slot(1, 30_000, 30_800);
+        c.kept_slot(1, (30_000, 34), 30_800);
     }
     assert_eq!(c.split(1, 30_800, 55), (1, 34), "one late read in the first 32, ten after them");
     // a grant short of the cut: a sixteenth below it, one short picture and then the same records again
@@ -972,6 +972,53 @@ fn the_settings_are_cut_once_and_the_cut_only_moves_down() {
     measured(&mut drawn, 1, 8);
     drawn.granted(30, (40, 1));
     assert_eq!(drawn.split(1, 30_800, 55), (1, 30), "the workers' grant");
+}
+
+// Break it catches (review of #1022 at e90140c37, R stuck low while the settings stay): a cut lowered by a short grant
+// (measurements on, a burst of screenshots) that stays low once the workers' view moves on (measurements off), until
+// the settings change; a cut taken anew while the view stays (a steady run's pictures would change their count); a
+// cut lowered by reads short of its records (a trigger that paused or a signal unplugged in the first second after
+// the cut), which held R at some 0.6 of itself for as long as the settings stayed.
+#[test]
+fn a_cut_lowered_by_a_transient_comes_back_with_a_new_view_and_short_reads_lower_none() {
+    let mut c = plan::ReadCost::default();
+    c.view(Some(1));
+    measured(&mut c, 1, 8);
+    assert_eq!(c.split(1, 30_800, 55), (1, 36), "cut");
+    // the same view: an admission each batch leaves the cut as it is
+    c.view(Some(1));
+    assert_eq!(c.split(1, 30_800, 55), (1, 36), "the same view: the cut stands");
+    // measurements on (a new view): their cost shortens the grant, the cut follows it down
+    c.view(Some(2));
+    c.granted(26, (26, 1));
+    assert_eq!(c.split(1, 30_800, 55), (1, 36), "cut anew under the new view: as before from the same measures");
+    c.granted(24, (36, 1));
+    assert_eq!(c.split(1, 30_800, 55), (1, 23), "short grant: 24 less a sixteenth");
+    c.granted(23, (23, 1));
+    assert_eq!(c.split(1, 30_800, 55), (1, 23), "a full grant does not raise it");
+    // measurements off (the view moves on again): cut anew, from the next grant
+    c.view(Some(3));
+    assert_eq!(c.cut, None, "not cut until the next grant");
+    assert_eq!(c.split(1, 30_800, 55).0, 1);
+    c.granted(36, (36, 1));
+    assert_eq!(c.split(1, 30_800, 55), (1, 36), "back to the cut of the settings");
+    // a trigger that pauses in the first second after the cut: reads short of 36, far past their slot, lower nothing
+    for _ in 0..8 {
+        c.kept_slot(1, (30_000, 12), 30_800);
+    }
+    assert_eq!(c.split(1, 30_800, 55), (1, 36), "reads short of the cut's records are the trigger's");
+    // reads of the cut's count past their slot still lower it in its first second
+    for _ in 0..4 {
+        c.kept_slot(1, (30_000, 36), 30_800);
+    }
+    assert_eq!(c.split(1, 30_800, 55), (1, 34), "four whole reads late: 36 - 2");
+    // new settings keep the view's generation: no cut is dropped by the first admission after them
+    c.took(2, 15_600, 26, 5_000);
+    c.view(Some(3));
+    measured(&mut c, 2, 8);
+    assert_eq!(c.split(2, 30_800, 55), (1, 36), "the new settings cut once");
+    c.view(Some(3));
+    assert_eq!(c.cut_of(2), Some((1, 36)));
 }
 
 // Break it catches (#998, the lock per view; the DHO924S on `f6d54bbd3`: 1 ch 1 ms/div at 100 k locked, 9 % fewer
