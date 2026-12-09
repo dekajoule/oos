@@ -457,6 +457,8 @@ mod tests {
         assert_eq!(run(7 * one, 4 * one, 8), (false, false));
         assert_eq!(run(30 * one, one, 4), (false, false));
         assert_eq!(run(10 * one, -one, 8), (false, false));
+        // a window that leaves the record only at the first point (before sample 0), the last one inside
+        assert_eq!(run(5 * one, one, 8), (false, false));
     }
 
     /// Records for the grid: sines, noise, steps, a flat one, the limits of f32's range, and one with a hole.
