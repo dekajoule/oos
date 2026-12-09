@@ -147,13 +147,10 @@ impl Record {
         Record { per_step: per_step.max(1), ..self }
     }
 
-    /// The step it is meant for and the batches meant for it (`per_step`), and whether that step comes after the next
-    /// merge's (the step clock's next): whole now, it waits for its step's merge, and for the others of its step
-    /// (`later`). None without a target.
+    /// The step it is meant for and the batches meant for it (`per_step`): whole before its step's merge, it waits for
+    /// it, and for the others of its step (`later`). None without a target.
     pub fn later(&self) -> Option<super::later::Aim> {
-        let target = self.target?;
-        let early = self.clock.read().is_some_and(|at| target > at.step + 1);
-        Some(super::later::Aim { target, per_step: self.per_step, early })
+        Some(super::later::Aim { target: self.target?, per_step: self.per_step })
     }
 
     /// The time left until `stage` is due (ns, 0 once its deadline has passed); None without a deadline (no target).

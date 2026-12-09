@@ -733,6 +733,9 @@ struct Mail {
     full: Option<Acc>,
     /// whole batches' maps held for the later step each is meant for, and for the others meant for it (`later`)
     later: Vec<later::Held>,
+    /// the step whose merge released the sets held last (`Pipe::release_later`): a whole batch meant for a later step
+    /// is held (`later::publish`)
+    released: u64,
     /// the maps of each batch not whole yet, under its number (`Batch::id`); None while a drawer folds into them
     staged: Vec<(u64, Option<Acc>)>,
     /// the batches fed and not published yet, under their number, with the latest completion of their drawing their

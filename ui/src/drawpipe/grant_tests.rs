@@ -723,11 +723,10 @@ fn a_step_short_of_its_batches_past_the_bound_is_left_out() {
     assert_eq!(not_taken() - before, (10 - held as u64) * 5, "the steps past the bound left out, counted");
 }
 
-// Break it catches (#998, the locked cadence's held step; the DHO924S at 850a67c8e, Dots Auto at the reference view:
-// 1.5 % of the pictures held two steps' batches, 100 records against 50, and as many steps had none): one batch a step
-// held for its step only up to two steps ahead. The board reads a locked batch a step before its picture's step, so a
-// batch is whole a step and more ahead, and at times the next one too: the third went to the screen at once, in the
-// picture of a step before its own.
+// Break it catches (#998, the locked cadence's held step): one batch a step held for its step only up to two steps
+// ahead. The board reads a locked batch a step before its picture's step, so a batch is whole a step and more ahead and
+// held from then, the next step's batch and at times the one after it too: a third would go to the screen at once, in
+// the picture of a step before its own.
 #[test]
 fn one_batch_a_step_is_held_for_its_step_three_steps_ahead() {
     let (pipe, c, _) = timed_pipe();
@@ -749,6 +748,33 @@ fn one_batch_a_step_is_held_for_its_step_three_steps_ahead() {
     }
     assert_eq!(merge_once(&pipe).frames, 0, "none on the screen before its step");
     assert_eq!(Mail::lock(&pipe.mail).later.len(), 6 / sets, "every step held");
+}
+
+// Break it catches (#998, the locked cadence's held step; the DHO924S at 850a67c8e and d131f0cf3, Dots Auto at the
+// reference view: 1.5 % of the pictures held two steps' batches, 100 records against 50, and as many steps had none): a
+// batch meant for the step after the current one, whole after that step began and before its merge, sent to the screen
+// at once and so shown by the current step's merge with the current step's own batch. With the held step the board
+// reads a batch a step ahead, so it is whole about then; the merge's wait for a due batch (`await_due`) widens the gap.
+#[test]
+fn a_batch_whole_before_the_merge_of_the_step_before_its_own_waits_for_its_step() {
+    let (pipe, c, steps) = timed_pipe();
+    let mut helper = Helper::default();
+    let one = crate::board::pipe::Ask { per_step: 1, ..ask(10, 3, false) };
+    let (a, fed_a) = feed_admitted(&pipe, c, 10, Pipe::admit(&pipe, one));
+    while pipe.help(&mut helper) {}
+    // step 11 begins; before its merge the next batch, meant for step 12, is admitted, and both are whole
+    steps.set_now(102 * MS);
+    steps.publish(Snapshot { step: 11, next_ns: 134 * MS, period_ns: 33_333_333 });
+    let (b, fed_b) = feed_admitted(&pipe, c, 10, Pipe::admit(&pipe, one));
+    assert_eq!((a.target, b.target), (Some(11), Some(12)), "one batch meant for each step");
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    drop((fed_a, fed_b));
+    assert_eq!(merge_once(&pipe).frames, 10, "step 11 shows its own batch only");
+    steps.set_now(135 * MS);
+    steps.publish(Snapshot { step: 12, next_ns: 168 * MS, period_ns: 33_333_333 });
+    assert_eq!(merge_once(&pipe).frames, 10, "step 12 shows its own");
+    assert_eq!(merge_once(&pipe), Merged::default(), "each published once");
 }
 
 // Break it catches (#998, option C, review of #1022): sets held for steps far ahead without a bound (the oldest step
@@ -1003,6 +1029,8 @@ fn stop_commits_a_set_that_is_being_published() {
     let (mut pipe, c, _) = timed_pipe();
     pipe.publish_wait = 3 * GUARD;
     let (_, fed) = admit_and_feed(&pipe, c, 10);
+    // whole once its step's merge has released (`later`): it goes to the set for the screen at once
+    pipe.release_later(Some(11));
     let mut helper = Helper::default();
     while pipe.help(&mut helper) {}
     drop(fed);
@@ -1042,6 +1070,8 @@ fn a_publication_that_never_ends_stops_the_stopped_step_only_for_its_bound() {
     let (mut pipe, c, _) = timed_pipe();
     pipe.publish_wait = std::time::Duration::ZERO;
     let (_, fed) = admit_and_feed(&pipe, c, 10);
+    // whole once its step's merge has released (`later`): it goes to the set for the screen at once
+    pipe.release_later(Some(11));
     let mut helper = Helper::default();
     while pipe.help(&mut helper) {}
     drop(fed);

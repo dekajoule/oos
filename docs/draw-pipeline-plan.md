@@ -923,7 +923,12 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   once. Where the batches are aimed, a late one is not stood in for by its newest record alone (`Ui::step_commit`): the
   step keeps its picture. On the DHO924S two batches a step (since dropped) without either showed Dots On pictures of 1
   to 102 records (2026-12-09): batches whole a step early, aimed with a lead larger than their drawing, merged with the
-  step before, and the step they left empty stood in with one record.
+  step before, and the step they left empty stood in with one record. Before its step's merge means before the merge
+  has released (`Mail::released`), decided under the mail's lock, not against the step clock: a step begins before its
+  merge, so a batch for the next step whole in between went to the screen at once and into this step's picture. With
+  the held step the board reads a batch a step ahead, so it is whole about then; the DHO924S (`850a67c8e`,
+  `d131f0cf3`) showed Dots Auto at the reference view with 1.5 % of its pictures of two steps' batches (100 records
+  against 50) and as many steps without a new one.
 - **K equal batches a step, shown together or not at all** (the owner's choice of 2026-12-09; `ReadCost::split`,
   `Ask::per_step`, `drawpipe/later.rs`). A step takes K batches (1 to 3), each a K-th of a step apart
   (`Ledger::step_for`: the i-th of K is due (K - 1 - i) K-ths of a step earlier) and granted a K-th of the workers'
@@ -950,8 +955,8 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   the board reads it a step before the workers' deadline: its slot is where it was, its picture one step (30.8 ms)
   later, and a read or drawing late by less than a step still makes its picture. A switch of one constant; without it
   the cut needs some 6 to 8 % more spare for late below 1 %. The pipe holds a batch's sets up to three steps ahead
-  (`later::HELD`): with two, the DHO924S (`850a67c8e`) showed Dots Auto at the reference view with 1.5 % of its
-  pictures of two steps' batches (100 records against 50), a batch whole two steps early sent to the screen at once.
+  (`later::HELD`): a batch is whole a step and more ahead and held from then, the next step's and at times the one
+  after it too.
 - **What the model of the unit gives.** An offline model (one acquisition thread against 32.5 Hz steps, the board's
   cost and aim ported, the read's and drawing's scatter fitted to `f6d54bbd3`, cad8 and main; 24 runs of 20 s a view):
   every picture the same count, late at most 0.3 %; the reference view Dots On 33 a picture (-12 % against main), Dots

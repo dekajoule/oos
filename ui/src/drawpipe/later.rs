@@ -1,7 +1,7 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Whole batches meant for a later step than the next merge's (#998, the locked cadence): their maps are held and
+//! Whole batches meant for a step whose merge has not come yet (#998, the locked cadence): their maps are held and
 //! folded into the set for the screen by the merge of their step, so a step shows the batches aimed at it and no
 //! others. Aimed with a lead larger than their drawing (the workers' estimate of what is before them), the batches of a
 //! step at two a step were whole a step early and merged with the step before: the DHO924S showed Dots On pictures of 1
@@ -20,8 +20,7 @@ use std::sync::Mutex;
 /// Beyond, with one batch a step the batch goes to the set for the screen at once (all its sets, or none held); with K
 /// the oldest step held goes, whole, to the set for the screen, or, not whole, is left out (`lose`). Three: the board
 /// reads a locked batch a step before its picture's step (the DHO board's `HELD_STEPS`), so a batch is whole a step and
-/// more ahead, and at times the next one too. With two, the DHO924S showed Dots Auto at the reference view with 1.5 % of
-/// its pictures of two steps' batches (100 records against 50) and as many steps without a new one (2026-12-09).
+/// more ahead and is held from then, the next step's batch and at times the one after it too.
 pub(super) const HELD: usize = 6;
 
 /// Steps after its own that a step whose batches are not all whole is left out (`Pipe::release_later`, `lose`): the
@@ -29,13 +28,11 @@ pub(super) const HELD: usize = 6;
 /// a picture. Shown, its batches would be one step's part in a newer step's picture.
 const LOST_AFTER: u64 = 2;
 
-/// What a whole batch is meant for (`record::Record::later`): its target step, the batches meant for it (K), and
-/// whether the target comes after the next merge's.
+/// What a whole batch is meant for (`record::Record::later`): its target step and the batches meant for it (K).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Aim {
     pub target: u64,
     pub per_step: u32,
-    pub early: bool,
 }
 
 /// The sets held for one step: the batches meant for it whole so far, and their sets.
@@ -54,15 +51,19 @@ impl Held {
 
 /// The sets of a whole batch (its maps and its picture in bands, either may be missing; `Batch`'s `Drop`) to `mail`:
 /// with `aim` held for its step, or folded into what the UI has not taken yet (`fold`). One batch a step: a batch
-/// meant for a step after the next merge's is held, any other folded, as before. K a step: the sets of each are held
-/// until the K-th is whole, then all go together, at once when their step is the next merge's, else at its merge.
-/// Returns maps to draw the next ones into.
+/// meant for a step whose merge has not released yet (`Mail::released`) is held, any other folded. K a step: the sets
+/// of each are held until the K-th is whole, then all go together, at once when their step's merge has released,
+/// else at its merge. Decided under the mail's lock against the last step released, not the step clock: the step
+/// begins before its merge, so a batch for the next step whole in between (the board reads a batch a step ahead, the
+/// merge may wait for a due one) went to the screen at once and into this step's picture with this step's batch, two
+/// steps' records in one picture (Dots Auto on the DHO924S, 1.5 % of its pictures, 2026-12-09); and a step clock read
+/// before the lock may be a step old by then. Returns maps to draw the next ones into.
 pub(super) fn publish(mail: &Mutex<Mail>, sets: Vec<Acc>, counters: &Counters, aim: Option<Aim>) -> Vec<Acc> {
     let (mut go, mut lost) = (Vec::new(), Vec::new());
     match aim {
         Some(a) if a.per_step <= 1 => {
             let mut mb = Mail::lock(mail);
-            if a.early && mb.held_sets() + sets.len() <= HELD {
+            if a.target > mb.released && mb.held_sets() + sets.len() <= HELD {
                 mb.later.push(Held { target: a.target, per_step: 1, whole: 1, sets });
             } else {
                 go = sets;
@@ -70,6 +71,7 @@ pub(super) fn publish(mail: &Mutex<Mail>, sets: Vec<Acc>, counters: &Counters, a
         }
         Some(a) => {
             let mut mb = Mail::lock(mail);
+            let early = a.target > mb.released;
             let i = match mb.later.iter().position(|h| h.target == a.target) {
                 Some(i) => i,
                 None => {
@@ -80,7 +82,7 @@ pub(super) fn publish(mail: &Mutex<Mail>, sets: Vec<Acc>, counters: &Counters, a
             let h = &mut mb.later[i];
             (h.whole, h.per_step) = (h.whole + 1, h.per_step.max(a.per_step));
             h.sets.extend(sets);
-            if h.whole() && !a.early {
+            if h.whole() && !early {
                 go.extend(mb.later.remove(i).sets);
             } else if mb.held_sets() > HELD * a.per_step as usize {
                 let oldest = (0..mb.later.len()).min_by_key(|&j| mb.later[j].target).unwrap_or(0);
@@ -127,6 +129,7 @@ impl Pipe {
         let (mut due, mut lost) = (Vec::new(), Vec::new());
         {
             let mut mb = Mail::lock(&self.mail);
+            mb.released = step.unwrap_or(mb.released);
             for h in std::mem::take(&mut mb.later) {
                 match step {
                     None => due.extend(h.sets),
