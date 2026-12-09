@@ -54,11 +54,13 @@ transports keep it and poll it again), and the reply budget (ADR 0107) accounts 
   the hardware, a record whose frame was captured under another settings stamp, settings the next step has yet to
   publish, or a `:SINGle` not yet armed make the query wait for a newer capture. A pair record held between raw ones
   (the live compression, a deep record) shows the value of the last raw record: that record's stamp is the one
-  checked. In STOP the record shown is measured, also when a setting changed since the STOP: the guarantee is one of
-  RUN, and a view read again in STOP is no capture of the settings it is read under. A capture's stamp is part of the measurement key, so a value of a capture of settings left never stands in for the
-  new ones. A value still on the measurement worker is then waited for, unless the last value of the same settings
-  stands in (RUN), or the record is replaced faster than the worker answers and keeps no earlier value (a running roll
-  or scan, a row with its own levels in RUN): those answer at once, as before.
+  checked, and the query waits for the next raw record (the raw window of a deep record comes once per
+  `deep::period`, longer than the 3 s for a large window: then 9.9E37). In STOP the record shown is measured, also
+  when a setting changed since the STOP: the guarantee is one of RUN, and a view read again in STOP is no capture of
+  the settings it is read under. A capture's stamp is part of the measurement key, so a value of a capture of
+  settings left never stands in for the new ones. A value still on the measurement worker is then waited for, unless
+  the last value of the same settings stands in (RUN), or the record is replaced faster than the worker answers and
+  keeps no earlier value (a running roll or scan, a row with its own levels in RUN): those answer at once, as before.
 
 ## Alternatives
 

@@ -637,6 +637,68 @@ mod fence {
         }
     }
 
+    /// Break it catches (review of #1026, point 1, deep memory): with raw deep reads (`deepmeas::hold`) a pair frame
+    /// of a deep record of the new settings keeps the measurement of the last raw window, of the settings before; the
+    /// query released on the pair frame's stamp answered that value. Raw, change, pair, then raw and pair in one step,
+    /// on the frame loop and in the background.
+    #[test]
+    fn a_deep_pair_frame_of_new_settings_does_not_release_the_value_of_the_raw_window_before() {
+        for background in [false, true] {
+            let (mut s, mut ui, cv, shared) = stepped();
+            crate::deepmeas::force(Some(true));
+            // a measurement that needs samples asks for the raw deep reads (`deepmeas::want`)
+            ui.m.meas = vec![(Meas::Vavg, WaveId::Ch(0))];
+            ui.m.tscale = crate::model::tscales().iter().position(|&x| (x - 1e-3).abs() < 1e-9).unwrap();
+            if background {
+                ui.measure_in_background();
+            }
+            let n = 40_000usize;
+            let dt = ui.m.time_per_div() as f64 * crate::model::HDIV as f64 * 1.2 / n as f64;
+            // a 10 M record at 1.25 GSa/s: its screen window read raw, or the whole record as min/max pairs
+            let deep = |seq: u64, pairs: bool, amplitude: f32, stamp: u64| {
+                let f = capture(seq, pairs, amplitude, stamp);
+                let ch = [(0..n).map(|k| f.ch[0][k % f.ch[0].len()]).collect(), Vec::new(), Vec::new(), Vec::new()];
+                crate::board::Frame { dt, pre: n / 2, ch, acq: (1.25e9, 10_000_000), ..f }
+            };
+            let step = |ui: &mut Ui| {
+                ui.step(0.05);
+                ui.meas_settle_background();
+            };
+            step(&mut ui);
+            shared.lock().unwrap().queue.push_back(deep(1, false, 0.25, ui.m.hw_stamp));
+            step(&mut ui);
+            let answer = value(&line(&mut s, &mut ui, &cv, VPP));
+            assert!((answer - 0.5).abs() < 1e-3, "the raw window of the settings shown: {answer}");
+            let old = ui.m.hw_stamp;
+            let mut query = Program::new(&format!(":CHANnel1:SCALe 0.5;{VPP}"));
+            assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "the change is not published yet");
+            step(&mut ui);
+            assert_ne!(ui.m.hw_stamp, old, "the step moved the stamp");
+            shared.lock().unwrap().queue.push_back(deep(2, true, 0.4, ui.m.hw_stamp));
+            step(&mut ui);
+            assert_eq!(ui.meas_shown_frame(), Some((2, true)), "the deep pair frame of the new settings is shown");
+            let early = s.poll_program(&mut ui, &cv, &mut query).map(|a| text(Some(a)));
+            assert!(early.is_none(), "answered on the pair frame with the raw window before: {early:?} ({background})");
+            // the raw window and a pair frame after it in one step: the pair frame is shown, the raw window measured
+            // (`step_measure`'s hold)
+            shared
+                .lock()
+                .unwrap()
+                .queue
+                .extend([deep(3, false, 0.4, ui.m.hw_stamp), deep(4, true, 0.4, ui.m.hw_stamp)]);
+            step(&mut ui);
+            assert_eq!(ui.meas_shown_frame(), Some((4, true)), "the pair frame after the raw window is shown");
+            let answer = value(&text(s.poll_program(&mut ui, &cv, &mut query)));
+            assert!((answer - 0.8).abs() < 1e-3, "the raw window of the new settings: {answer} ({background})");
+            shared.lock().unwrap().queue.push_back(deep(5, true, 0.4, ui.m.hw_stamp));
+            step(&mut ui);
+            let mut query = Program::new(VPP);
+            let held = s.poll_program(&mut ui, &cv, &mut query).map(|a| value(&text(Some(a))));
+            assert!(held.is_some_and(|v| (v - 0.8).abs() < 1e-3), "the value held of these settings: {held:?}");
+            crate::deepmeas::force(None);
+        }
+    }
+
     /// Break it catches (review of #1026, point 2): a view read again in STOP after a setting change carries the stamp
     /// of the new settings (`Replay`), not that of its samples; RUN with the query in the same message released it on
     /// that stamp and answered the samples of the settings before. Ignored until the RUN after STOP checks the samples'

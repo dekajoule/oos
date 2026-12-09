@@ -676,9 +676,8 @@ impl Ui {
     /// while the hardware runs and that record is of settings left since (its frame's stamp is not `hw_stamp`), or of
     /// settings the next step only publishes (`Source::hw_request_moved`, a SINGLE not yet armed). A pair record held
     /// between raw ones (live compression, deep memory) shows the value of the last raw record: that record's stamp
-    /// (`MeasBackground::stamp`) must be `hw_stamp`. Off the hardware, in
-    /// STOP (the record shown is the one measured), in a record session, on a history record and for a record without
-    /// a frame always.
+    /// (`MeasBackground::stamp`) must be `hw_stamp`. Off the hardware, in STOP (the record shown is the one measured),
+    /// in a record session, on a history record and for a record without a frame always.
     pub(in crate::ui) fn measured_capture_current(&self) -> bool {
         if !self.src.is_hw() || self.m.run != RunState::Run || self.record_mode() || self.history.pos.is_some() {
             return true;
