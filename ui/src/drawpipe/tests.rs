@@ -1928,6 +1928,10 @@ mod dots;
 #[cfg(test)]
 mod zoom;
 
+// The dirty fold (step 5): the rows the drawing reports, and sets reused without counts of the batches before.
+#[cfg(test)]
+mod dirty;
+
 // The software Average folded from the read-out words (step 10); test-only for the board boundary check.
 #[cfg(test)]
 mod average_codes;

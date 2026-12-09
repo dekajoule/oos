@@ -937,6 +937,44 @@ Left for later steps: the Dots, per-frame measurements and zoom gates (steps 7 t
 (`CODES_MIN_BYTES`, decoding first was as fast on the host), and one trigger refinement for every consumer (open
 question below).
 
+### Step 5: the dirty fold
+
+**5 PR 1: the folds go over the rows drawn.** Every fold of the drawers went over every block of a map: a drawer's set
+moved into its batch's (`stage`), a whole batch into the set for the screen (`publish`), the bands put together at the
+barrier (`Bands::gather`: an add and a clear pass a band row), the merge's add under timed or infinite persistence, and
+the clear of a set for reuse (`Acc::reset`). Blocks without counts were only read, but read they were: 970 x 448 counts
+a map, four maps at four channels, the zoom's too, several times a batch. Now each map of a set and of a band keeps the
+rows that may hold counts (`drawpipe::fold::Rows`, eight bytes a map, no further scratch), widened by every drawing: the
+line kernels return the rows they added to (`fastdraw::deposit`, `deposit_lanes`, `deposit_lanes_band`: the rows of
+their spans); the Dots from the codes take the rows of each channel's extremes (`fold::dots_rows`: one vector pass over
+the read-out for all channels, `lane_extremes`; the mapping and the row of a volt are monotone, so every sample's row
+lies between). The folds, the merge's add, the bands put together (one pass a row now, add and clear together) and the
+clear go over those rows only, the blocks within them as before (`maps`), counted from the map's start so a merge adds
+the same pixels (`Merged::px`). Where the rows are not known the map counts as dirty in every row: the record and sparse
+paths, the decoded Dots and pairs, and the screen's picture a merge under minimum persistence gives back (the frame loop
+draws into it too), which is cleared whole as before. Behaviour: unchanged (pictures, statistics and the merge's pixel
+count; a map is zero outside its rows). Proof: host tests `ui/src/drawpipe/tests/dirty.rs`
+(`the_drawing_reports_the_rows_it_adds_to`: the lines from the codes and decoded report exactly the rows with counts,
+the Dots from the codes those of their extremes, the other ways every row, 1, 2 and 4 channels, two picture sizes,
+small, noisy and clipped signals; `a_reused_set_carries_no_counts_of_the_batches_before`: batches whose traces move
+between rows, the helper alone and 2 and 4 workers, lines in bands and Dots in own sets, with and without the zoom,
+minimum and infinite persistence, a count of the frame loop's own in the screen's picture: every picture that of
+`draw_frame` on its frames; `a_view_change_a_stop_and_the_average_leave_no_counts_behind`), the existing picture tests
+and `tools/compare-base.sh` equal. Host timing (`perf_guard_dirty_fold`, a set added into another and cleared, four
+channels 970 x 448): a sparse trace (6 % of the rows) 0.11 of every block, a sine over a quarter of the rows 0.37, a
+clipped noisy trace over every row 0.99 (the worst case costs what it did). The Dots' rows bound costs 4 to 9 % of the
+Dots drawn from the codes (`perf_guard_dots_rows_bound`; `perf_guard_dots_codes_per_frame` noisy 0.71 to 0.87 of decode
+and draw, 0.68 to 0.88 on the base, same host); tracking the rows sample by sample in the Dots loop instead cost noisy
+Dots at four channels a third more. Expected on the unit (assumed, not measured): fewer worker and acquisition-thread
+milliseconds a batch where the traces cover part of the picture, most at four channels (4 ch 1 us, 4 ch 10 us) and in
+the band gather at the barrier (1 ch 1 us, 1 ch 10 us); with Dots on one channel the bound's pass may cost about what
+the folds save. Not verified on hardware.
+
+Left for step 5: the clear of the screen's picture given back by a merge under minimum persistence (the frame loop's
+own drawing into it is not tracked), and the difference planes (`oos_dsp::columns::fold`, #856) on the drawers'
+bands, which would make a band's writes two entries a column: a later PR, its overflow bound counted across every
+batch that shares a plane.
+
 ### Step 6: bands of one picture
 
 **6 PR 1: band geometry in global columns.** A band of columns drawn on its own must give the whole picture's columns
