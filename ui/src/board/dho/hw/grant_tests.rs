@@ -1038,6 +1038,28 @@ fn a_view_of_under_four_records_a_batch_is_unlocked_without_its_ring_measured() 
     }
 }
 
+// Break it catches (#998, the DHO924S on `4871476fb`: 1 ch 1 us/div after 1 ch 5 ns/div in one run of oos-ui read
+// main's one or two batches a step): the lock left off for one view kept off for every view after it, as no batch of
+// theirs was aimed and no held read measured them; or a view left off that decides anew at every admission.
+#[test]
+fn a_view_left_unlocked_leaves_the_next_settings_to_decide_anew() {
+    let mut c = plan::ReadCost::default();
+    for _ in 0..8 {
+        c.took(1, 2_400, 1, 25_000);
+        c.prep(Some(17_000), 0);
+    }
+    assert_eq!(c.split(1, 30_800, 55), (0, u32::MAX), "one record a batch: off");
+    for _ in 0..100 {
+        assert_eq!(c.split(1, 30_800, 55), (0, u32::MAX), "off for its settings, every admission");
+    }
+    // new settings: one batch a step, cold, aimed (its admission gets a source, its fill is held and measured)
+    let (_, _, most, per_step) = c.ask(2, 30_800, 55);
+    assert_eq!((per_step, most), (1, u32::MAX), "new settings: cold, not off");
+    measured(&mut c, 2, 8);
+    assert_eq!(c.split(2, 30_800, 55), (1, 36), "and cut once measured");
+    assert_eq!(c.off, Some(false));
+}
+
 // Break it catches (#998, the locked cadence's records a step): a cut bounded by the 4 MB of one read where the frame
 // ring holds more (1 ch 1 us/div: 140 a step locked, 4,541 a second on the DHO924S against main's 6,763), or a lift of
 // a plan another bound sets (SINGLE, the frame ring itself).

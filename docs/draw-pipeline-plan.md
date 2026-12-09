@@ -982,10 +982,14 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   fewer records a second locked on the DHO924S; the gate view, some three a step: 7.8 % of its steps late against
   main's 0.2 %), or the
   workers' grant bounds the batch and its read takes less than a quarter of the step (1 ch 5 ns/div: 9 % fewer locked).
-  4 ch 1 us/div (its read half the step, 9 % more locked), 1 ch 1 us/div and the reference view stay locked. Once off, no held read measures the settings again, so
-  the choice does not flap; new settings decide anew. Logged once on the unit (`the locked cadence is off for these
-  settings`). In the model the views it leaves unlocked read as main within 3 %. The 5 ns/div criterion is empirical:
-  the model does not show that view's loss. A separate commit, which the owner can drop.
+  4 ch 1 us/div (its read half the step, 9 % more locked), 1 ch 1 us/div and the reference view stay locked. Once
+  off, no held read measures the settings again, so the choice does not flap; new settings decide anew, as the choice
+  holds for its settings only (`ReadCost::off_for`): no held read of theirs would reset it, and on `4871476fb` every
+  view after the first one left off ran unlocked until oos-ui restarted (1 ch 1 us/div after 1 ch 5 ns/div on the
+  DHO924S showed the scatter of main's one or two batches a step). Logged once for each such settings on the unit
+  (`the locked cadence is off for these settings`). In the model the views it leaves unlocked read as main within 3 %.
+  The 5 ns/div criterion is empirical: the model does not show that view's loss. A separate commit, which the owner can
+  drop.
 - **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL
   telling the time left at each look at the ring), and hands that on as soon as none fits, so its read keeps its slot
   and the batch before is published without waiting for the next read (the reference's thread never draws). A locked

@@ -592,7 +592,8 @@ impl ReadCost {
     /// workers' grant bounds the batch and its read takes less than a quarter of the step (1 ch 5 ns/div: 9 % fewer
     /// locked; the lock holds the read idle most of the step; 4 ch 1 us/div, whose read takes some half of it, showed
     /// 9 % more locked). Once off, no held read measures the settings again, so the decision does not flap; new
-    /// settings decide anew.
+    /// settings decide anew: the decision holds for its settings only (`off_for`), and theirs are cold until a held read
+    /// measures them.
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn split(&mut self, stamp: u64, step_us: u64, cap: u32) -> (u32, u32) {
         let read_ns = self.plan(stamp).1;
@@ -617,7 +618,7 @@ impl ReadCost {
             let r = (carried[k] / (k as u64 + 1)).clamp(1, u32::MAX as u64) as u32;
             self.set_cut((k as u32 + 1, r), "cut");
         }
-        if self.off == Some(true) {
+        if self.off_for(stamp) {
             self.per_step = 0;
             return (0, u32::MAX);
         }
@@ -663,7 +664,16 @@ impl ReadCost {
     /// The cut of the settings `stamp`, if they are cut (`split`).
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn cut_of(&self, stamp: u64) -> Option<(u32, u32)> {
-        self.cut.filter(|_| self.stamp == stamp && self.off != Some(true))
+        self.cut.filter(|_| self.stamp == stamp && !self.off_for(stamp))
+    }
+
+    /// Whether the lock is off for the settings `stamp` (`split`): decided for the settings measured last only. Other
+    /// settings decide anew: once off, no batch is aimed, no held read measures them (`took`), and an `off` not tied to
+    /// its settings left every view after the first one off unlocked until oos-ui restarted (1 ch 1 us/div after
+    /// 1 ch 5 ns/div on the DHO924S, 2026-12-09: main's one or two batches a step).
+    #[cfg(any(target_os = "linux", test))]
+    fn off_for(&self, stamp: u64) -> bool {
+        self.stamp == stamp && self.off == Some(true)
     }
 
     /// Sets the cut to K batches of R records, and says so in the unit's log (`why`).
