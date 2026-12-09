@@ -52,7 +52,7 @@ set -eu
 repo=${OOS_REPO:-${GITHUB_REPOSITORY:-dekajoule/oos}}
 maintainer=${OOS_MAINTAINER:-${repo%%/*}}
 agent_login=${OOS_AGENT:-dekajoule-oos-agent[bot]}
-co_maintainers=$(printf '%s' "${OOS_CO_MAINTAINERS:-}" | tr ',\t\n' '   ' | tr '[:upper:]' '[:lower:]')
+co_maintainers=$(printf '%s' "${OOS_CO_MAINTAINERS:-}" | tr ',\n' '  ' | awk '{ $1 = $1; print tolower($0) }')
 # paths whose effect is only seen on a unit: register sequences and the board, updates, how the scope starts
 # (and the compiler: rust-toolchain.toml builds every program for the scope, ADR 0045)
 hardware='^(hal/src/dho/|hal/src/update/|ui/src/board/|ui/system/src/|fpgad/|boot/|kernel/|rootfs/|rust-toolchain\.toml$)'
@@ -212,7 +212,7 @@ one() {
 	# co-maintainer's
 	verdict=$(api --paginate "repos/$repo/pulls/$n/reviews" |
 		jq -rs --arg m "$maintainer" --arg co "$co_maintainers" --arg s "$sha" \
-			'($m | ascii_downcase) as $m | ($co | split(" ") | map(select(. != ""))) as $co
+			'($m | ascii_downcase) as $m | ($co | split(" ")) as $co
 			| reduce (add // [] | .[] | select(.commit_id == $s and .state != "COMMENTED" and .state != "PENDING"))
 				as $r ({}; .[$r.user.login | ascii_downcase] = $r.state)
 			| with_entries(select(.key == $m or (.key as $k | any($co[]; . == $k))))
