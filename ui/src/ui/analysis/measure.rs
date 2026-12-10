@@ -468,13 +468,8 @@ impl Ui {
         if !large || self.channel_needs_full_analysis(channel) {
             key.basic = false;
         }
-        // A scalar reader must not downgrade an outstanding explicit edge query.
-        if let Some(pending) = self.azr.ch_measure_pending[channel].get() {
-            let mut comparable = key;
-            comparable.basic = pending.basic;
-            if comparable == pending && !pending.basic {
-                key.basic = false;
-            }
+        if key.basic && self.keeps_full_analysis(channel, key) {
+            key.basic = false;
         }
         if let Some(cache) = self.azr.ch_measure[channel].borrow().as_ref() {
             let mut comparable = key;
@@ -540,6 +535,22 @@ impl Ui {
         *self.azr.ch_measure[channel].borrow_mut() =
             Some(RefMeasureCache { key, analysis: Arc::clone(&analysis), readings });
         Some((analysis, t0))
+    }
+
+    /// Whether the large record of `channel` is measured in full although its reader asks for the frame's statistics
+    /// alone (`key`). A scalar reader must not downgrade an outstanding explicit edge query; nor, while the acquisition
+    /// runs, one asked for or finished for a record before with the same settings: a full analysis asked for once (a
+    /// query over SCPI of a measurement no row holds) goes on with each record, also one nothing reads yet
+    /// (`poll_reference_measurements`), so that the last finished one stands in (`computing_like_last`) and is one
+    /// worker run old. Measured for the frame's statistics alone, the next record replaced it, and `:MEASure:ITEM?
+    /// FREQuency` read 9.9E37 for as long as the scope ran (an MHO900 at 1 M points, 2026-12-07).
+    fn keeps_full_analysis(&self, channel: usize, key: RefMeasureKey) -> bool {
+        let full = RefMeasureKey { basic: false, ..key };
+        let running = key.len > BACKGROUND_MEASUREMENT_POINTS && self.running_acquisition();
+        let carries =
+            |earlier: RefMeasureKey| !earlier.basic && (earlier == full || (running && earlier.same_settings(full)));
+        self.azr.ch_measure_pending[channel].get().is_some_and(carries)
+            || (running && self.azr.ch_measure[channel].borrow().as_ref().is_some_and(|cache| carries(cache.key)))
     }
 
     /// Whether the worker takes the large record of `channel` now: no other channel waits with its current record
@@ -647,13 +658,34 @@ impl Ui {
         // 2026-11-20). Not in roll and scan: there the last finished value could be from before a change of the
         // signal and stood for seconds (time_axis_at_every_channel_count on the unit, 2026-11-15)
         let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
-        let running = self.m.run == RunState::Run && frame.is_some_and(|f| !f.roll && !f.scan);
-        if !running && !frame.is_some_and(crate::deepmeas::deep_raw_frame) {
+        if !self.running_acquisition() && !frame.is_some_and(crate::deepmeas::deep_raw_frame) {
             return false;
         }
         let Some(pending) = self.azr.ch_measure_pending[channel].get() else { return false };
         let cache = self.azr.ch_measure[channel].borrow();
         cache.as_ref().is_some_and(|c| c.key.same_settings(pending))
+    }
+
+    /// Reading `kind` of the analysis whose settings `computing_like_last` checked: the channel's last finished one.
+    /// Not `measured.ch`, which the frame loop's background measurement (`meas_set`) replaces with its own of each
+    /// record, over its own window and at 10 and 90 %: a query at other reference levels or over another gate read
+    /// that one's value while the settings were checked on this one.
+    pub(in crate::ui) fn last_finished_reading(&self, channel: usize, kind: Meas) -> f64 {
+        let cache = self.azr.ch_measure[channel].borrow();
+        let Some(cache) = cache.as_ref() else { return f64::NAN };
+        if (cache.key.basic && !Self::channel_basic_kind(kind))
+            || (cache.key.pairs && crate::framestats::needs_samples(kind))
+        {
+            return f64::NAN;
+        }
+        let index = ALL_MEAS.iter().position(|&entry| entry == kind);
+        index.and_then(|i| cache.readings.get(i).copied()).unwrap_or_else(|| self.meas_of(&cache.analysis, kind))
+    }
+
+    /// The scope runs and each record of the hardware replaces the one before; not in roll and scan.
+    fn running_acquisition(&self) -> bool {
+        let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
+        self.m.run == RunState::Run && frame.is_some_and(|f| !f.roll && !f.scan)
     }
 
     pub(in crate::ui) fn measurement_computing(&self, id: WaveId) -> bool {
@@ -734,15 +766,8 @@ impl Ui {
         if own_turn {
             self.schedule_own_measurement();
         }
-        for channel in 0..NCH {
-            if let Some(key) = self.azr.ch_measure_pending[channel].get() {
-                if self.channel_measurement_key(channel, key.basic).is_some_and(|(current, _)| current == key) {
-                    let _ = self.channel_measurement(channel, !key.basic);
-                } else {
-                    self.azr.ch_measure_pending[channel].set(None);
-                }
-            }
-        }
+        // a reference waiting for the worker goes first: it is measured once, where a running channel kept in full
+        // (`keeps_full_analysis`) would take the worker again at every answer
         for slot in 0..NREF {
             if let Some(key) = self.azr.ref_measure_pending[slot].get() {
                 if self.reference_measurement_key(slot).is_some_and(|(current, _)| current == key) {
@@ -750,6 +775,28 @@ impl Ui {
                 } else {
                     self.azr.ref_measure_pending[slot].set(None);
                 }
+            }
+        }
+        // what each channel waits for, on its current record, before any of them is given the worker
+        // (`channel_has_turn` counts a channel as waiting with its current record only): a query of a record before
+        // and a full analysis finished for one go on with the current record of a running acquisition
+        for channel in 0..NCH {
+            let pending = &self.azr.ch_measure_pending[channel];
+            let waits = pending.get();
+            let wanted = self.channel_measurement_key(channel, true).and_then(|(current, _)| {
+                let full = RefMeasureKey { basic: false, ..current };
+                if waits == Some(current) || waits == Some(full) {
+                    waits
+                } else {
+                    let done = self.azr.ch_measure[channel].borrow().as_ref().is_some_and(|cache| cache.key == full);
+                    (!done && self.keeps_full_analysis(channel, current)).then_some(full)
+                }
+            });
+            pending.set(wanted);
+        }
+        for channel in 0..NCH {
+            if let Some(key) = self.azr.ch_measure_pending[channel].get() {
+                let _ = self.channel_measurement(channel, !key.basic);
             }
         }
         self.schedule_own_measurement();

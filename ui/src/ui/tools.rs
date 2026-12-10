@@ -184,17 +184,13 @@ impl Ui {
     }
 
     /// While a large record of channel `c` is measured in the background with the settings of the last one: the value
-    /// of that one (`measure_channel_sources` keeps it), so a deep record measured raw once a second does not show "not
-    /// available" for the time the worker takes (unit 2026-11-15). NaN when nothing is computing or the settings
-    /// changed (`computing_like_last`).
+    /// of that one, so a deep record measured raw once a second does not show "not available" for the time the worker
+    /// takes (unit 2026-11-15). NaN when nothing is computing or the settings changed (`computing_like_last`).
     fn meas_while_computing(&self, c: usize, k: Meas) -> f64 {
         if !self.m.ch[c].on || !self.computing_like_last(c) || matches!(k, Meas::TVmax | Meas::TVmin) {
             return f64::NAN;
         }
-        if self.meas_bg.env[c] && crate::framestats::needs_samples(k) {
-            return f64::NAN;
-        }
-        self.meas_of(&self.measured.ch[c], k)
+        self.last_finished_reading(c, k)
     }
 
     /// Measurement `k` of a channel or a reference. A channel that is off, or a ref with no samples, is NaN, and so is
