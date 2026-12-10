@@ -147,8 +147,12 @@ impl StopRun {
         let retained = last_read.filter(|(lb, _, count, ..)| {
             armed.retained.as_ref().is_some_and(|(saved, _, slot)| saved == lb && *count > 0 && *slot == count - 1)
         });
-        // the stamp its frames went to the screen with: the views read again from it keep it (#1038)
-        self.captured = retained.map(|(.., read_stamp, _)| *read_stamp);
+        // the stamp its frames went to the screen with: the views read again from it keep it (#1038), also across a
+        // RUN that has read no batch yet (`last_read` None) while the record of the STOP before is still retained
+        self.captured = match retained {
+            Some((.., read_stamp, _)) => Some(*read_stamp),
+            None => self.captured.filter(|_| last_read.is_none() && armed.retained.is_some()),
+        };
         let replay =
             retained.filter(|(.., read_stamp, _)| *read_stamp == stamp).and_then(|(lb, lp, count, raw, _, origin)| {
                 final_replay(lb, lp, *count, *raw, ahead, deep_want).map(|ds| (ds, *lp, *count, *origin))
