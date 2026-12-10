@@ -53,6 +53,9 @@ pub(super) struct Armed {
     pub(super) retained: Option<(Settings, hz::Params, u32, u64)>,
     /// the read of the batches of the current settings, as measured (`ReadCost`)
     pub(super) read: ReadCost,
+    /// the stops of an armed range or of a failed one (`disarm`): a batch after one is read as after a change
+    /// (`acq.frame0 = steady`, `BatchRun::stands`)
+    pub(super) stops: u64,
 }
 
 impl Armed {
@@ -134,6 +137,7 @@ pub(super) fn disarm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
         return;
     }
     if armed.invalidate() || armed.unconfirmed {
+        armed.stops += 1;
         match seq::disarm(state, bar, c2h, clock, |_| {}) {
             Ok(()) => armed.confirmed(),
             Err(e) => {
@@ -208,8 +212,8 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
     b.frames = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
     // the frames a long batch leaves out unseen (issue #5) are not played and read (`seq::unread_lead`,
     // `acq.read_lead`, off until a unit run verified it); not with the mask or zone unit, whose frames the FPGA judges
-    // as it plays them
-    b.lead_unread = read_lead_on() && frame0_drop() && s.hwmask.is_none() && s.hwzone.is_none();
+    // as it plays them, nor with `acq.frame0 = steady`, which checks those frames instead (`judged_as`)
+    b.lead_unread = read_lead_on() && frame0_drop() && !frame0_steady() && s.hwmask.is_none() && s.hwzone.is_none();
     // SINGLE shows the first frame after the press: one frame per batch. A full batch recorded up to 248 more triggers
     // at 1 us/div (`acquired`, unit 2026-11-13) and waited up to 25 ms longer for the ring before the read
     if s.single {
@@ -1025,13 +1029,47 @@ pub(super) fn force_read_lead(on: Option<bool>) {
 pub(super) const FIRST_LEFT_MAX_S: f64 = 0.05;
 
 /// Whether frame 0 of a batch of several frames is left out (issue #5): on unless `acq.frame0 = keep` in
-/// system.conf. In a small batch it is kept when its edge is at the trigger point (`frame0_left_out`).
+/// system.conf. In a small batch it is kept when its edge is at the trigger point (`frame0_left_out`), and with
+/// `acq.frame0 = steady` in a long one whose settings stand (`judged_as`).
 pub(super) fn frame0_drop() -> bool {
     static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *K.get_or_init(|| !FRAME0_KEEP.get())
 }
 
 pub(super) const FRAME0_KEEP: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.frame0", env: None, on: "keep" };
+
+/// Whether frames 0 and 1 of a long batch get the edge checks of a short one once its settings stand (`judged_as`)
+/// instead of being left out unseen: off unless `acq.frame0 = steady` in system.conf. The fork yottabytesolutions/oos
+/// (release v0.2.2) does so by default; here it is opt-in (ADR 0010) until a unit run shows the rate and no stray
+/// traces (docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch").
+pub(super) fn frame0_steady() -> bool {
+    FRAME0_STEADY_ON.get()
+}
+
+static FRAME0_STEADY_ON: crate::board::policy::Switch = crate::board::policy::Switch::new(|| FRAME0_STEADY.get());
+
+pub(super) const FRAME0_STEADY: crate::sysconf::Flag =
+    crate::sysconf::Flag { key: "acq.frame0", env: None, on: "steady" };
+
+/// Sets `frame0_steady` for the calling thread (tests).
+#[cfg(test)]
+pub(super) fn force_frame0_steady(on: Option<bool>) {
+    FRAME0_STEADY_ON.force(on);
+}
+
+/// The size by which the rules of issue #5 and #220 judge a batch of `avail` frames (`frame0_check_wanted`,
+/// `frame0_left_out`, `frame1_left_out_unseen`): its own, or at most `FRAME0_CHECK_MAX_FRAMES` where its settings
+/// stand under `acq.frame0 = steady` (`steady`: the batch before was read whole with the same settings and stamp, and
+/// its trigger is one the edge check judges), so that frames 0 and 1 are kept when their edges are at the trigger
+/// point and left out when not, as in a short batch.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn judged_as(avail: usize, steady: bool) -> usize {
+    if steady {
+        avail.min(FRAME0_CHECK_MAX_FRAMES)
+    } else {
+        avail
+    }
+}
 
 #[cfg(any(target_os = "linux", test))]
 /// Largest batch whose frame 0 is checked at the trigger point instead of left out unseen (issue #220). Frame 0 is the

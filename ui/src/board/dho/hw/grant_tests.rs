@@ -136,6 +136,16 @@ impl Run {
 
     /// `with_period` with CH1 alone at 5 ns/div, then `f`.
     fn with_model(grant: u32, period_fs: i128, f: impl FnOnce(&mut Model)) -> Self {
+        Self::with_scene(grant, (1_000_000_000, period_fs), f, Box::new(|_, _| 0.0))
+    }
+
+    /// `with_model` with the first trigger at `first_fs` and the signal `volts` (channel, seconds).
+    fn with_scene(
+        grant: u32,
+        (first_fs, period_fs): (i128, i128),
+        f: impl FnOnce(&mut Model),
+        volts: Box<dyn Fn(usize, f64) -> f64>,
+    ) -> Self {
         let mut m = Model { tscale: tscales().iter().position(|&t| t == 5e-9).unwrap(), ..Default::default() };
         for (c, ch) in m.ch.iter_mut().enumerate() {
             ch.on = c == 0;
@@ -144,9 +154,9 @@ impl Run {
         let want = settings(&m, false);
         let p = oos_hal::dho::seq::record_geometry(&want).unwrap();
         let scene = Scene {
-            volts: Box::new(|_, _| 0.0),
+            volts,
             la: want.la.is_some().then(|| Box::new(|_| 0x1234u16) as Box<dyn Fn(f64) -> u16>),
-            first_fs: 1_000_000_000,
+            first_fs,
             period_fs: Some(period_fs),
             auto_fs: None,
             view: View {
@@ -455,6 +465,50 @@ fn a_long_batch_is_played_after_the_frames_left_out_unseen_and_numbered_as_befor
     r.u.borrow_mut().trace.clear();
     r.l.pass();
     assert_eq!(plays(&r.u), vec![(0, 4)], "acq.read_lead is off by default");
+}
+
+// Break it catches (`acq.frame0 = steady`, opt-in): frames 0 and 1 of a long batch still left out unseen once its
+// settings stand (65 of 777 records a second at 4 ch 10 us/div, 56 of 445 at 1 ch 100 us/div on the DHO924S,
+// 2026-12-10, where the fork keeps them); kept in the first batch after a change, which the rule of #5 is for; or the
+// switch changing a batch while it is off.
+#[test]
+fn a_long_batch_whose_settings_stand_gives_frames_0_and_1_to_the_workers_with_acq_frame0_steady() {
+    // a square rising through 0 V at every trigger instant (100 kHz, a trigger every 50 us), the trigger at 0 V
+    let square = || -> Box<dyn Fn(usize, f64) -> f64> {
+        Box::new(|_, t| 0.5 * (2.0 * std::f64::consts::PI * 1e5 * t).sin().signum())
+    };
+    let first_and_left = |steady: bool| {
+        plan::force_frame0_steady(Some(steady));
+        let period = 50_000_000_000;
+        let mut r = Run::with_scene(8, (period, period), |m| m.trig_level = 0.0, square());
+        r.workers.fund.store(true, Relaxed);
+        r.workers.ledger.declare(Owner::Samples, 2);
+        let c: &'static pipe::Counters = Box::leak(Box::default());
+        r.l.batch.counters = c;
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let before = c.by_cause().0[2];
+            r.l.pass();
+            let feed = r.workers.feeds.lock().unwrap().last().cloned().expect("fed");
+            seen.push((feed.0, c.by_cause().0[2] - before));
+        }
+        plan::force_frame0_steady(None);
+        seen
+    };
+    // off (the default): every batch leaves frames 0 and 1 out unseen
+    assert_eq!(first_and_left(false), vec![(2, 2); 3], "acq.frame0 off: frames 0 and 1 of every batch left out");
+    // on: the first batch of the settings as before, then both kept, their edges at the trigger point
+    assert_eq!(first_and_left(true), vec![(2, 2), (0, 0), (0, 0)], "acq.frame0 = steady");
+    // a flat signal: the edge checks find no edge, both left out as before
+    plan::force_frame0_steady(Some(true));
+    let mut r = Run::with_scene(8, (50_000_000_000, 50_000_000_000), |m| m.trig_level = 0.0, Box::new(|_, _| 0.0));
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    for _ in 0..3 {
+        r.l.pass();
+        assert_eq!(r.workers.feeds.lock().unwrap().last().map(|f| f.0), Some(2), "off the trigger: left out");
+    }
+    plan::force_frame0_steady(None);
 }
 
 // Break it catches (ADR 0088 decision 2; draw-pipeline plan, step 3b): a fresh batch armed although the workers'

@@ -29,6 +29,7 @@ The keys on 2026-11-15, as read by the code (`crate::sysconf::flag` and `setting
 | `acq.compress = on` | min/max pairs from the FPGA instead of every sample, 1 us/div and slower | off by default |
 | `acq.play_window = on` | a compressed batch plays only the screen and its margins around the trigger point (`docs/protocols/record-play.md` 3.4) | off by default; not yet verified on hardware (added 2026-12-08) |
 | `acq.read_lead = on` | the read-out of a long batch starts after frames 0 and 1, which are left out unseen anyway (`docs/protocols/acquisition-start.md`, "Frames 0 and 1 of a batch") | off by default; a play of several frames from a frame other than 0 in a live batch is not yet verified on hardware (added 2026-12-10) |
+| `acq.frame0 = steady` | frames 0 and 1 of a long batch whose settings stand are kept where their edge is at the trigger point, as in a short batch, instead of left out unseen (`docs/protocols/acquisition-start.md`, "Frames 0 and 1 of a batch") | off by default; a frame 1 whose pre-trigger part holds older memory passes the edge check (unit 2026-11-19), how often in a long batch is not yet verified on hardware (added 2026-12-10) |
 | `acq.interp = fast` | the fast interpolation of sparse frames | off by default |
 | `perf.place = on` | the threads and the DMA interrupts on fixed cores | off by default |
 | `analysis.background = on` | the live spectrum and the live power rows measured on a background thread | off by default (the power rows added 2026-12-10) |
