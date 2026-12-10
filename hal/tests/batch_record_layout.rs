@@ -3,9 +3,9 @@
 //! Layout and size of one batch of codes at 1 and 4 channels: the record stride in the C2H stream, its alignment,
 //! the bytes moved per record, and that the decoded batch is a view of the receive buffer, not a copy.
 
-use std::{cell::Cell, io};
+use std::io;
 
-use oos_hal::dho::boot::Clock;
+use oos_hal::dho::boot::sim::SimClock;
 use oos_hal::dho::bus::{Bus, DmaBuf};
 use oos_hal::dho::scu;
 use oos_hal::dho::seq::{acquire_batch_on, frame_bytes, frame_stride, frames, read_len, window, Settings, State};
@@ -14,18 +14,6 @@ use oos_hal::dho::seq::{acquire_batch_on, frame_bytes, frame_stride, frames, rea
 const STREAM_ALIGN: usize = 8;
 /// The receive buffer starts on a page (`DmaBuf`).
 const PAGE: usize = 4096;
-
-struct VirtualClock<'a>(&'a Cell<u64>);
-
-impl Clock for VirtualClock<'_> {
-    fn sleep_us(&mut self, us: u64) {
-        self.0.set(self.0.get() + us);
-    }
-
-    fn now_us(&mut self) -> u64 {
-        self.0.get()
-    }
-}
 
 /// A bus whose ring holds `last + 1` records at once.
 struct ReadyBus {
@@ -118,7 +106,6 @@ fn batch_is_a_view_of_the_receive_buffer() {
         let record = frame_bytes(&s, &p);
         let stride = frame_stride(record);
 
-        let time = Cell::new(0);
         let mut bar = ReadyBus { last: c.records - 1 };
         let mut stream = Stream::default();
         let mut dma = DmaBuf::new();
@@ -129,7 +116,7 @@ fn batch_is_a_view_of_the_receive_buffer() {
             &mut bar,
             &mut stream,
             &mut dma,
-            &mut VirtualClock(&time),
+            &mut SimClock::default(),
             false,
             0,
             |_| {},
