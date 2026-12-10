@@ -70,11 +70,11 @@ pub fn segments_from(log: &str) -> u64 {
     SEGMENTS_FROM.max((top + (16 << 20)).div_ceil(1 << 30) << 30)
 }
 
-/// The arguments of kexec-tools for a load with a tree (`load_with_tree`), the files in `dir`, the segments from
-/// `from` (`segments_from`). `-c`: `kexec_load` (kexec-tools 2.0.32 would take kexec_file_load and drop the tree without
-/// a word). `-i`: purgatory starts the kernel without hashing the segments first; with the caches off that hash of a
-/// payload near the ceiling outlasted the watchdog (docs/update.md, "Purgatory digest"). The package
-/// was verified before the load, and the started build verifies it again before it writes anything.
+/// The arguments of kexec-tools for a load with a tree (`load_with_tree`: an update's kexec start and the SDR104
+/// trial), the files in `dir`, the segments from `from` (`segments_from`). `-c`: `kexec_load` (kexec-tools 2.0.32
+/// would take kexec_file_load and drop the tree without a word). `-i`: purgatory starts the kernel without hashing
+/// the segments first; with the caches off that hash of a payload near the ceiling outlasted the watchdog, as a fork
+/// reported (not verified here; docs/update.md, "Purgatory digest"). What is loaded was checked before the load.
 pub fn tool_args(dir: &std::path::Path, from: u64, cmdline: &str) -> Vec<String> {
     let p = |n: &str| dir.join(n).display().to_string();
     vec![
