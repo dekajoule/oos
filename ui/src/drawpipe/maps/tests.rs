@@ -52,3 +52,52 @@ fn saturating_planes_are_associative_and_zero_is_identity() {
         }
     }
 }
+
+/// Four band planes folded into one Dots plane in each of the 24 orders, with `add_map` and with `move_map`: every
+/// order gives the capped sum, across block boundaries, empty blocks and a pixel that saturates on the second merge.
+#[test]
+fn every_band_order_produces_the_same_saturated_plane() {
+    let mut bands = [[0u16; 130]; 4];
+    for (band, values) in bands.iter_mut().zip([
+        [40_000, 10, 0, 65_535, 100],
+        [30_000, 20, 1, 0, 200],
+        [1_000, 30, 65_534, 1, 300],
+        [2_000, 40, 1, 0, 400],
+    ]) {
+        for (index, value) in [0, 1, 63, 64, 129].into_iter().zip(values) {
+            band[index] = value;
+        }
+    }
+    let expected: Vec<u16> = (0..130)
+        .map(|pixel| bands.iter().map(|band| u32::from(band[pixel])).sum::<u32>().min(u32::from(u16::MAX)) as u16)
+        .collect();
+    let mut orders = 0;
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    if a == b || a == c || a == d || b == c || b == d || c == d {
+                        continue;
+                    }
+                    let mut added = vec![0; 130];
+                    let mut moved = vec![0; 130];
+                    for index in [a, b, c, d] {
+                        add_map(&mut added, &bands[index]);
+                        let mut source = bands[index];
+                        move_map(&mut moved, &mut source);
+                        assert!(source.iter().all(|&pixel| pixel == 0));
+                    }
+                    assert_eq!(added, expected, "add order {a},{b},{c},{d}");
+                    assert_eq!(moved, expected, "move order {a},{b},{c},{d}");
+                    clear_map(&mut moved);
+                    assert!(moved.iter().all(|&pixel| pixel == 0));
+                    orders += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(orders, 24);
+    // In order 0,1,2,3 the first pixel reaches saturation on the second merge.
+    assert!(u32::from(bands[0][0]) + u32::from(bands[1][0]) > u32::from(u16::MAX));
+    assert_eq!(expected[0], u16::MAX);
+}
