@@ -116,7 +116,7 @@ fn every_disarm_invalidates_the_whole_programmed_range() {
         b.frames = 3;
         let p = l.state.configure(&b, None, None).unwrap().1;
         // DONE is absent. It cannot prove that only slot zero was touched.
-        l.armed.retained = Some((b.clone(), p, index));
+        l.armed.retained = Some((b.clone(), p, index, 0));
         l.armed.track(b, 1);
         disarm(&mut l.armed, &mut l.state, &mut l.bar, &mut l.c2h, &mut l.clock);
         assert_eq!(l.armed.retained.is_some(), valid, "retained slot {index}");
@@ -169,7 +169,7 @@ fn clear_cancels_a_pending_stop_view_before_the_next_pass() {
     lock(&l.out).hold = true;
     l.pass();
     let (settings, plan) = l.config.current.clone().unwrap();
-    l.armed.retained = Some((settings, plan, 0));
+    l.armed.retained = Some((settings, plan, 0, 0));
     lock(&l.out).stop_view = Some((1e-6, 0.0));
     let source = crate::wave::Source::Hw { shared: l.out.clone(), seen: 0 };
     source.hw_clear(&mut Model::default());
@@ -309,8 +309,179 @@ fn stopped() -> Loop<FaultPort> {
     lock(&l.out).hold = true;
     l.pass();
     let (settings, plan) = l.config.current.clone().unwrap();
-    l.armed.retained = Some((settings, plan, 0));
+    l.armed.retained = Some((settings, plan, 0, 0));
     l
+}
+
+// Break it catches (#1038): a view read again in STOP after a held settings change carried only the stamp of the view
+// asked for (`Replay`), so the screen took its samples, of the settings before, for a capture of the new ones on RUN.
+// Read under the stamp of its batch it keeps that stamp alone.
+#[test]
+fn a_stop_view_keeps_the_stamp_of_the_batch_its_samples_are() {
+    let _out = crate::drawpipe::keep_out();
+    // nothing armed ahead over the record (as for a record read in part, `prearm_keeps_replay`): the STOP keeps it
+    super::plan::force_prearm(Some(false));
+    let mut l = fixture();
+    lock(&l.out).stamp = 7;
+    l.pass();
+    lock(&l.out).hold = true;
+    l.pass();
+    assert!(l.armed.retained.is_some(), "the record of the batch read under stamp 7 kept for the views");
+    let read = |l: &mut Loop<FaultPort>, stamp: u64, view: (f64, f64)| {
+        {
+            let mut g = lock(&l.out);
+            (g.stamp, g.stop_view) = (stamp, Some(view));
+        }
+        l.pass();
+        let g = lock(&l.out);
+        let r = g.replay.as_ref().expect("the view read again");
+        (r.stamp, r.frame().stamp, r.frame().captured, r.frame().capture_stamp())
+    };
+    assert_eq!(read(&mut l, 7, (1e-6, 0.0)), (7, 7, Some(7), 7), "under the stamp of its batch");
+    assert_eq!(
+        read(&mut l, 8, (2e-6, 0.0)),
+        (8, 8, Some(7), 7),
+        "a held change: the view's stamp, the samples' before"
+    );
+    super::plan::force_prearm(None);
+}
+
+// Break it catches (review of #1070): a STOP after a RUN that had read no new batch yet took the identity of the record
+// retained by the STOP before as unknown (`hold` had no batch to name it), so its views read again from the same old
+// samples carried only the stamp of the new view and passed for a capture of the new settings.
+#[test]
+fn a_stop_after_a_run_without_a_new_batch_keeps_the_identity_of_the_retained_record() {
+    let _out = crate::drawpipe::keep_out();
+    super::plan::force_prearm(Some(false));
+    let mut l = fixture();
+    lock(&l.out).stamp = 7;
+    l.pass();
+    lock(&l.out).hold = true;
+    l.pass();
+    assert!(l.armed.retained.is_some(), "the record of the batch read under stamp 7 kept for the views");
+    // RUN after an edit (stamp 8): the thread has read no batch of it when the next STOP comes
+    {
+        let mut g = lock(&l.out);
+        (g.hold, g.stamp) = (false, 8);
+    }
+    l.stop.paused = false;
+    l.batch.fresh = None;
+    lock(&l.out).hold = true;
+    l.pass();
+    assert!(l.armed.retained.is_some(), "the record of stamp 7 is still the one retained");
+    {
+        let mut g = lock(&l.out);
+        g.stop_view = Some((3e-6, 0.0));
+    }
+    l.pass();
+    let g = lock(&l.out);
+    let r = g.replay.as_ref().expect("the view read again");
+    assert_eq!((r.stamp, r.frame().captured, r.frame().capture_stamp()), (8, Some(7), 7), "still the samples of 7");
+    drop(g);
+    super::plan::force_prearm(None);
+}
+
+// Break it catches (review of #1070): a STOP whose first disarm was unconfirmed dropped the batch read by the pass
+// before, so when a retry confirmed it the hold saw no batch, named the retained record unknown, and its views read
+// again from the old samples carried only the stamp of the new view.
+#[test]
+fn an_unconfirmed_stop_keeps_the_identity_of_the_batch_over_the_retry() {
+    let _out = crate::drawpipe::keep_out();
+    super::plan::force_prearm(Some(false));
+    let mut l = fixture();
+    lock(&l.out).stamp = 7;
+    l.pass();
+    // something armed over the record when the STOP comes, and its STOPPED hidden
+    let (applied, _) = l.config.current.clone().unwrap();
+    l.armed.track(applied, 7);
+    l.bar.hide_stopped = true;
+    lock(&l.out).hold = true;
+    l.pass();
+    assert!(l.armed.unconfirmed, "STOPPED not seen: the STOP is unconfirmed");
+    l.bar.hide_stopped = false;
+    l.pass();
+    assert!(!l.armed.unconfirmed, "the retry saw STOPPED");
+    assert!(l.armed.retained.is_some(), "the record of the batch read under stamp 7 kept for the views");
+    {
+        let mut g = lock(&l.out);
+        (g.stamp, g.stop_view) = (8, Some((3e-6, 0.0)));
+    }
+    l.pass();
+    let g = lock(&l.out);
+    let r = g.replay.as_ref().expect("the view read again");
+    assert_eq!((r.stamp, r.frame().captured, r.frame().capture_stamp()), (8, Some(7), 7), "still the samples of 7");
+    drop(g);
+    super::plan::force_prearm(None);
+}
+
+// Break it catches (review of #1070): a pass that read a batch and then returned early (a publication since the
+// request, `req.stamp != stamp`) dropped the batch read, so the next STOP, with no batch to name the record just
+// retained, kept the identity of the record before it: the views carried the stamp of the older batch.
+#[test]
+fn a_batch_read_before_an_early_return_gives_the_retained_record_its_own_identity() {
+    let _out = crate::drawpipe::keep_out();
+    super::plan::force_prearm(Some(false));
+    let mut l = fixture();
+    lock(&l.out).stamp = 7;
+    l.pass();
+    lock(&l.out).hold = true;
+    l.pass();
+    // RUN after an edit (stamp 8): its batch is read, retains its record, and the pass that read it is the last the
+    // thread remembers it from, as after an early return (`Loop::pass` takes `batch.fresh` away at its top)
+    {
+        let mut g = lock(&l.out);
+        (g.hold, g.stamp) = (false, 8);
+    }
+    l.pass();
+    assert!(l.batch.fresh.as_ref().is_some_and(|f| f.4 == 8), "a batch read under stamp 8");
+    l.batch.fresh = None;
+    lock(&l.out).hold = true;
+    l.pass();
+    {
+        let mut g = lock(&l.out);
+        g.stop_view = Some((3e-6, 0.0));
+    }
+    l.pass();
+    let g = lock(&l.out);
+    let r = g.replay.as_ref().expect("the view read again");
+    assert_eq!((r.stamp, r.frame().capture_stamp()), (8, 8), "the samples of the batch read under stamp 8");
+    drop(g);
+    super::plan::force_prearm(None);
+}
+
+// Break it catches (review of #1070): a batch of no frames (`Fresh` with count 0) is a batch read, but it retains no
+// record (`Armed::took`), so the hold took the identity of the record still retained from it and cleared it: the views
+// read again from the old samples carried only the stamp of the new view.
+#[test]
+fn a_batch_of_no_frames_leaves_the_identity_of_the_retained_record() {
+    let _out = crate::drawpipe::keep_out();
+    super::plan::force_prearm(Some(false));
+    let mut l = fixture();
+    lock(&l.out).stamp = 7;
+    l.pass();
+    lock(&l.out).hold = true;
+    l.pass();
+    // RUN after an edit (stamp 8) whose batch holds no frame
+    {
+        let mut g = lock(&l.out);
+        (g.hold, g.stamp) = (false, 8);
+    }
+    l.stop.paused = false;
+    let (applied, p) = l.config.current.clone().expect("configured");
+    l.batch.fresh = Some((applied, p, 0, false, 8, None));
+    lock(&l.out).hold = true;
+    l.pass();
+    assert!(l.armed.retained.is_some(), "the record of stamp 7 is still the one retained");
+    {
+        let mut g = lock(&l.out);
+        g.stop_view = Some((3e-6, 0.0));
+    }
+    l.pass();
+    let g = lock(&l.out);
+    let r = g.replay.as_ref().expect("the view read again");
+    assert_eq!((r.stamp, r.frame().capture_stamp()), (8, 7), "still the samples of 7");
+    drop(g);
+    super::plan::force_prearm(None);
 }
 
 // Break it catches (#812, "Not in this PR"): the view was read over C2H and decoded before its charge was asked for,
@@ -374,7 +545,7 @@ fn calibration_invalidates_the_ring_and_held_configuration_is_applied_once() {
     lock(&l.out).hold = true;
     l.pass();
     let (s, p) = l.config.current.clone().unwrap();
-    l.armed.retained = Some((s, p, 0));
+    l.armed.retained = Some((s, p, 0, 0));
     l.calibrate(&[], false, false);
     assert!(l.armed.retained.is_none());
     assert!(l.config.current.is_none());
@@ -432,7 +603,7 @@ fn failed_disarms_reconfigure_once_then_resume_with_held_edits_still_pending() {
         lock(&l.out).hold = true;
         l.pass();
         let (applied, p) = l.config.current.clone().unwrap();
-        l.armed.retained = Some((applied.clone(), p, 3));
+        l.armed.retained = Some((applied.clone(), p, 3, 0));
         l.armed.track(applied.clone(), 0);
         l.bar.hide_stopped = true;
         disarm(&mut l.armed, &mut l.state, &mut l.bar, &mut l.c2h, &mut l.clock);

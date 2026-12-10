@@ -898,6 +898,7 @@ fn scan_picture_wraps_and_fills_the_screen() {
         partial: true,
         acq: (0.0, 0),
         stamp: 0,
+        captured: None,
         la: None,
         fixed_ti: None,
         hw_avg: false,

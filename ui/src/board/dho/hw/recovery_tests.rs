@@ -141,11 +141,11 @@ fn reader_enters_recovery(route: &str) {
             let mut g = lock(&l.out);
             g.hold = true;
             if route == "stop" {
-                l.armed.retained = Some((s.clone(), p, 0));
+                l.armed.retained = Some((s.clone(), p, 0, 0));
                 g.stop_view = Some((s.tdiv, 0.0));
             } else {
                 let compressed = Settings { compress: 4, ..s };
-                l.armed.retained = Some((compressed.clone(), p, 0));
+                l.armed.retained = Some((compressed.clone(), p, 0, 0));
                 l.batch.fresh = Some((compressed, p, 1, false, g.stamp, None));
                 g.final_req = 1;
             }
@@ -301,7 +301,7 @@ fn a_failed_stop_view_allows_reconfiguration_and_run_after_recovery() {
     let c = own_counters(&mut l);
     l.pass();
     let (s, p) = l.config.current.clone().unwrap();
-    l.armed.retained = Some((s.clone(), p, 0));
+    l.armed.retained = Some((s.clone(), p, 0, 0));
     {
         let mut g = lock(&l.out);
         g.hold = true;
@@ -939,7 +939,7 @@ fn a_stop_read_again_carries_the_number_of_its_record_when_known() {
             let mut g = lock(&l.out);
             g.hold = true;
             let compressed = Settings { compress: 4, ..s };
-            l.armed.retained = Some((compressed.clone(), p, 0));
+            l.armed.retained = Some((compressed.clone(), p, 0, 0));
             l.batch.fresh = Some((compressed, p, 1, false, g.stamp, origin));
             g.final_req = 1;
             g.queue.clear();

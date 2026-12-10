@@ -124,6 +124,7 @@ fn previous_frame() -> Frame {
         partial: true,
         acq: (1.0, 99),
         stamp: 99,
+        captured: Some(99),
         basic: [crate::board::BasicStats { valid: true, values: [99.0; 6] }; NCH],
         range: [Some((-99.0, 99.0)); NCH],
         la: Some(crate::logic::LaRec { words: Arc::new(vec![99]), t0: 1.0, dt: 1.0 }),
@@ -151,6 +152,7 @@ fn assert_stock_metadata(f: &Frame, s: &Settings, p: &hz::Params, seq: u64) {
         partial,
         acq,
         stamp,
+        captured,
         basic,
         range,
         la,
@@ -165,7 +167,7 @@ fn assert_stock_metadata(f: &Frame, s: &Settings, p: &hz::Params, seq: u64) {
     assert_eq!(*dt, 1.0 / p.rate as f64);
     assert_eq!(*pre, 2, "trigger position relative to the window start");
     assert_eq!(*acq, (p.rate as f64, 32));
-    assert_eq!(*stamp, 0);
+    assert_eq!((*stamp, *captured), (0, None));
     assert_eq!([*roll, *envelope, *scan, *partial, *hw_avg, *reread, *drawn], [false; 7]);
     assert!(la.is_none());
     assert_eq!(*fixed_ti, None);
