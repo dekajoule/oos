@@ -69,6 +69,13 @@ fn an_open_trial_or_kexec_install_is_left_to_its_own_check() {
     f.poke(RECOVERY_LBA, &bootimg(3));
     assert_eq!(check(&f), None);
     assert_eq!(f.st(), st);
+    // a staged candidate alone (its kexec mark already gone) is the kexec reconciliation's too
+    let mut st = f.st();
+    st.kexec = None;
+    st.staged = Some(Entry { build: "20261106-090000".into(), sha256: [5; 32], len: 2048, release: None });
+    st.save(&f.state()).unwrap();
+    assert_eq!(check(&f), None);
+    assert_eq!(f.st(), st);
 }
 
 /// A rollback whose state save did not happen: `recovery` already holds the previous image.
@@ -132,14 +139,38 @@ fn leave_clears_the_tracking_only_without_an_open_update() {
     assert!(leave(&f.state()).unwrap_err().contains("on trial"));
     assert!(confirm(&f.state(), None).unwrap());
     set_mode(&f.state(), true).unwrap();
+    // a staging cut earlier left its claim on the slot
+    let mut st = f.st();
+    st.slot_owned = true;
+    st.save(&f.state()).unwrap();
     let (magic, rec, slot) = (f.magic(), f.region(Region::Recovery), f.region(Region::Slot));
     assert!(leave(&f.state()).unwrap(), "returns the boot mode");
     let st = f.st();
     assert_eq!((st.current, st.previous, st.recovery_id), (None, None, None));
     assert!(st.persist);
+    assert!(!st.slot_owned, "what is in the slot then is not OOS's to overwrite");
     assert_eq!((f.magic(), f.region(Region::Recovery), f.region(Region::Slot)), (magic, rec, slot));
     // and the next start has nothing to check
     assert_eq!(check(&f), None);
+}
+
+#[test]
+fn leave_waits_for_a_kexec_install_and_a_cut_write() {
+    let f = confirmed("rc-leave-open");
+    let open = f.st();
+    let staged = Entry { build: "20261106-090000".into(), sha256: [5; 32], len: 2048, release: None };
+    let cases = [
+        (State { kexec: Some("20261106-090000".into()), ..open.clone() }, "kexec"),
+        (State { staged: Some(staged), ..open.clone() }, "kexec"),
+        (State { event: format!("{}20261105-170000 to untracked", ROLLING_BACK), ..open.clone() }, "cut write"),
+        (State { event: SLOT_WRITING.into(), ..open.clone() }, "cut write"),
+    ];
+    for (st, why) in cases {
+        st.save(&f.state()).unwrap();
+        let e = leave(&f.state()).unwrap_err();
+        assert!(e.contains(why), "{}", e);
+        assert_eq!(f.st(), st, "nothing forgotten");
+    }
 }
 
 #[test]
@@ -149,5 +180,22 @@ fn a_rollback_records_the_loader_id_of_what_it_wrote() {
     assert!(rollback(&mut f.card(), &f.state(), "test", true, None).unwrap().written);
     let id = check_image(&bootimg(1)).unwrap().id;
     assert_eq!(f.st().recovery_id, Some((id, hash::sha256(&bootimg(1)))));
+    assert_eq!(check(&f), None);
+}
+
+/// A rollback repeated after a cut between its write and its state save finishes it: the next start reads the header
+/// only and reports nothing.
+#[test]
+fn a_repeated_rollback_finishes_the_cut_one() {
+    let f = Fake::new("rc-rollback-repeat", Some(1));
+    install(&mut f.card(), &f.state(), &package(2, B2), &[pk()], &RUN).unwrap();
+    let mut st = f.st();
+    st.event = format!("{}20261105-170000 to untracked", ROLLING_BACK);
+    st.save(&f.state()).unwrap();
+    f.poke(RECOVERY_LBA, &bootimg(1));
+    assert!(!rollback(&mut f.card(), &f.state(), "by hand", true, None).unwrap().written);
+    let st = f.st();
+    assert!(st.event.starts_with("rolled back to"), "{}", st.event);
+    assert_eq!(st.recovery_id, Some((check_image(&bootimg(1)).unwrap().id, hash::sha256(&bootimg(1)))));
     assert_eq!(check(&f), None);
 }

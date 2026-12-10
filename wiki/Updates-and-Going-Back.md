@@ -62,8 +62,9 @@ makes nor replaces a rollback image: **System > Roll back update** offers the on
 any, and says "No rollback image kept" when there is none. `oos-install.log` on the stick tells what a run did ("kept, only selected" or written).
 The stick install runs in the stock system and cannot update what OOS remembers about its updates. At the next OOS
 start, OOS notices that the card holds another build than the one it installed last: **System > Update** then shows
-the build in recovery as untracked (the same build written again stays known), and the next update takes any build
-without asking for a downgrade. Host-tested, not yet verified on hardware
+`Recovery -` and, as its last line, that recovery no longer holds the build installed before (the same build written
+again stays known), and the next update takes any build without asking for a downgrade. Host-tested, not yet
+verified on hardware
 ([recovery check at start](https://github.com/dekajoule/oos/blob/main/docs/update.md#recovery-check-at-start)).
 Before you hand the card to another system that shares this layout, `oos-update leave` in a shell makes OOS forget
 its installed build and rollback image; nothing on the card changes.

@@ -780,7 +780,12 @@ fn rollback_locked(
         r.say(format!("recovery already holds build {}", short(&prev.build)));
         if execute && (st.trial.is_some() || st.current.as_ref().map(|c| c.sha256) != Some(prev.sha256)) {
             st.current = Some(prev.clone());
+            st.recovery_id = Some((info.id, prev.sha256));
             st.trial = None;
+            // a repeat after a cut between the write and its state save finishes that rollback
+            if st.event.starts_with(ROLLING_BACK) {
+                st.event = format!("rolled back to {}: {}", short(&prev.build), reason);
+            }
             st.save(state_path).map_err(io("writing the update state"))?;
         }
         return Ok(r);

@@ -73,9 +73,11 @@ fn identify(card: &mut Card, st: &State, cur: &Entry, rolling_back: bool) -> Res
     let Some(h) = card.header(Region::Recovery).map_err(io("reading recovery"))? else {
         return Ok(Found::Other("no OOS image".into()));
     };
-    // The loader checked this id against the image at this power-on. It covers the kernel, the initramfs (with the
-    // build stamp in it) and the device tree: an installer that wrote the tracked build again finds it tracked, also
-    // with other bytes outside the id (the rest of the header page, padding). A cut rollback is hashed all the same.
+    // The id covers the kernel, the initramfs (with the build stamp in it) and the device tree: an installer that wrote
+    // the tracked build again finds it tracked, also with other bytes outside the id (the rest of the header page,
+    // padding). A power-on had the loader check the id against the image; a kexec start without an install word (the
+    // SDR104 card trial, a start from RAM) did not, and then the header only says what recovery begins with (a body
+    // damaged since is the loader's to refuse at the next power-on). A cut rollback is hashed all the same.
     if !rolling_back && h.len as u64 == cur.len && st.recovery_id == Some((h.id, cur.sha256)) {
         return Ok(Found::Current(h.id));
     }
@@ -93,8 +95,9 @@ fn identify(card: &mut Card, st: &State, cur: &Entry, rolling_back: bool) -> Res
 }
 
 /// `oos-update leave`: before another system takes over the card, drop what the state tracks (the installed build,
-/// the rollback image), so that neither the downgrade check nor a rollback acts on it afterwards. Nothing on the card
-/// changes. Refused while an update is open. Returns the boot mode (true: persist).
+/// the rollback image, the claim on the rollback slot), so that neither the downgrade check nor a rollback nor an
+/// install acts on it afterwards. Nothing on the card changes. Refused while an update is open. Returns the boot mode
+/// (true: persist).
 pub fn leave(state_path: &Path) -> Result<bool, String> {
     let _l = lock(state_path)?;
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
@@ -111,6 +114,8 @@ pub fn leave(state_path: &Path) -> Result<bool, String> {
     st.current = None;
     st.previous = None;
     st.recovery_id = None;
+    // what a cut staging left in the slot is no longer ours: the next install refuses data there without a header
+    st.slot_owned = false;
     st.event = "tracking cleared by oos-update leave".into();
     st.save(state_path).map_err(io("writing the update state"))?;
     Ok(st.persist)
