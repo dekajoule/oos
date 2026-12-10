@@ -224,7 +224,10 @@ def setup(scope, gen, probe, notes=None):
     generator 1, CH1's mean with the output off goes to `notes` first: about 0 V unless CH1 itself sits off."""
     for c in (2, 3, 4):
         scope.w(f":CHANnel{c}:DISPlay OFF")
-    for cmd in [":CHANnel1:DISPlay ON", f":CHANnel1:PROBe {probe}", ":CHANnel1:COUPling DC", ":CHANnel1:SCALe 1",
+    # the zoom closed: the measurements are made over the zoom's window when it is open, and at 5 ns/div that held no
+    # sample of a 100 us/div record, so every measurement answered 9.9E37 (an MHO954, mho-dev-98, issue #4)
+    for cmd in [":TIMebase:DELay:ENABle OFF", ":CHANnel1:DISPlay ON", f":CHANnel1:PROBe {probe}", ":CHANnel1:COUPling DC",
+                ":CHANnel1:SCALe 1",
                 ":CHANnel1:OFFSet 0", ":ACQuire:TYPE NORMal", ":ACQuire:MDEPth AUTO", ":TIMebase:MAIN:OFFSet 0",
                 ":TRIGger:EDGE:SOURce CHAN1", ":TRIGger:EDGE:SLOPe POSitive", ":TRIGger:EDGE:LEVel 0",
                 ":TRIGger:SWEep AUTO", ":TIMebase:MAIN:SCALe 0.0001", ":RUN"]:

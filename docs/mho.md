@@ -168,7 +168,8 @@ mho-dev-88 to -94 ran the search as the opt-in variant `align-search`, mho-dev-7
 core's own calibration); `raw.txt` holds its log line. The script of the `oos-mho` branch puts the
 square's middle at the screen's centre for those records (CH1's offset), and every run with the generator first writes
 CH1's mean with generator 1 off. In every run a square whose middle lies more than 0.25 V off 0 V is put at the
-screen's centre with CH1's offset for all steps, and the measurements are asked again until the first frames came. `--calib` (the same script, generator 1 on CH1) runs the default only and records
+screen's centre with CH1's offset for all steps, and the measurements are asked again until the first frames came; the zoom is closed first (the measurements are made over
+its window). `--calib` (the same script, generator 1 on CH1) runs the default only and records
 in each start pattern 9's lanes, then `--skew`'s records, then pattern 9 again, so the lanes and the square's steps
 of one start can be compared. `--pattern` (from mho-dev-80 on, no cable
 needed) stops four records at 4 GSa/s of each of four sources: the normal data, the FPGA's ramp in place of the samples
@@ -449,7 +450,9 @@ oos-mho-live --own --scale-mv 500 --timebase-ns 1000000 --depth 100000   # anoth
 echo "" > /oos/mho-own-start             # the own start at every boot instead of the snapshot's (rm to go back)
 ```
 
-Its report goes to `/oos/mho-start.txt` and its RESULT line (and WARNING lines, a data line with little margin) to
+The start checks that the fan follows a thermal zone and that it is below its limit: OOS's kernel has no zone for the
+FPGA, so it takes the CPU's (`cpu-thermal`), which the fan follows in every start of OOS ("Fan" above). Its report goes
+to `/oos/mho-start.txt` and its RESULT line (and WARNING lines, a data line with little margin) to
 System info. A start that fails switches the ADCs' and front ends' supplies off again and leaves the screen on the
 demo signal; power the scope off and on before anything else. What to report back: the RESULT line, the report, a
 screenshot of the probe compensation signal on CH4, and `oos-mho-report` as usual ("Reporting back").
