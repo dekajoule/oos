@@ -206,6 +206,9 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
     let by_size =
         if matches!(s.mode, oos_hal::dho::acq::Mode::Average { .. }) { u32::MAX } else { (4_000_000 / fb) as u32 };
     b.frames = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
+    // the frames a long batch leaves out unseen (issue #5) are not played and read (`seq::unread_lead`); not with the
+    // mask or zone unit, whose frames the FPGA judges as it plays them
+    b.lead_unread = frame0_drop() && s.hwmask.is_none() && s.hwzone.is_none();
     // SINGLE shows the first frame after the press: one frame per batch. A full batch recorded up to 248 more triggers
     // at 1 us/div (`acquired`, unit 2026-11-13) and waited up to 25 ms longer for the ring before the read
     if s.single {

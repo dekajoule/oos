@@ -499,32 +499,36 @@ fn a_batch_read_laps_read_and_intake_and_adds_its_payload() {
     let acquired = counts(c, &l)[0];
     assert!(acquired > 0);
     assert_eq!(laps(), [1; 4], "one read, one intake");
-    assert_eq!(payload(), [1, acquired, acquired * fb], "the frames and bytes of the batch");
+    // the frames of the batch, and the bytes of those read: frames 0 and 1 are left out unseen and not read
+    let read = acquired - seq::UNREAD_LEAD as u64;
+    assert_eq!(payload(), [1, acquired, read * fb], "the frames and bytes of the batch");
     assert_eq!(k.wall(Stage::Step).count(), 0, "the frame loop's stages are not the thread's");
     // a failed read: neither timed nor counted
     let next = f.borrow().reads + 1;
     f.borrow_mut().stall = next;
     l.pass();
     assert_eq!(counts(c, &l)[4], 1, "one failed capture");
-    assert_eq!((laps(), payload()), ([1; 4], vec![1, acquired, acquired * fb]));
+    assert_eq!((laps(), payload()), ([1; 4], vec![1, acquired, read * fb]));
     for _ in 0..12 {
         l.pass();
     }
     // after the recovery every read is timed once and counted with its frames and bytes
     let (reads, frames) = (payload()[0], counts(c, &l)[0]);
-    assert!(reads > 1 && laps() == [reads; 4] && payload() == [reads, frames, frames * fb], "{:?}", payload());
+    let bytes = (frames - reads * seq::UNREAD_LEAD as u64) * fb;
+    assert!(reads > 1 && laps() == [reads; 4] && payload() == [reads, frames, bytes], "{:?}", payload());
     // new settings while the wait for the trigger goes on: the wait is cut, neither timed nor counted
     let (out, stamp) = (l.out.clone(), lock(&l.out).stamp);
     f.borrow_mut().no_trigger = Some(Box::new(move || lock(&out).stamp = stamp + 1));
     l.pass();
     f.borrow_mut().no_trigger = None;
     assert_eq!(lock(&l.out).stamp, stamp + 1, "the wait was cut");
-    assert_eq!((laps(), payload()), ([reads; 4], vec![reads, frames, frames * fb]));
+    assert_eq!((laps(), payload()), ([reads; 4], vec![reads, frames, bytes]));
     assert_eq!((counts(c, &l)[0], counts(c, &l)[4]), (frames, 1), "nothing acquired, nothing lost");
     // and the next read with the new settings is
     l.pass();
     let frames = counts(c, &l)[0];
-    assert_eq!((laps(), payload()), ([reads + 1; 4], vec![reads + 1, frames, frames * fb]));
+    let bytes = (frames - (reads + 1) * seq::UNREAD_LEAD as u64) * fb;
+    assert_eq!((laps(), payload()), ([reads + 1; 4], vec![reads + 1, frames, bytes]));
 }
 
 // Break it catches: frames the loop hands the deposit pipe (`BatchRun::take`, `Pipe::feed`) or its queue counted in
@@ -860,7 +864,8 @@ fn the_admitted_newest_of_a_fed_batch_is_marked_and_its_number_kept() {
         assert_eq!(w.gen.load(std::sync::atomic::Ordering::Relaxed), 8, "the view moved before the queueing");
         // the batch's newest frame: the last of the read, one past the frames the workers take
         let frames = l.batch.fresh.as_ref().map(|f| f.2 as usize);
-        assert_eq!(place, frames.filter(|_| admit).map(|n| n - 1));
+        let lead = l.batch.fresh.as_ref().map_or(0, |f| seq::unread_lead(&f.0, f.2) as usize);
+        assert_eq!(place, frames.filter(|_| admit).map(|n| n - lead - 1));
     }
     // no workers: decoded on the thread, nothing marked, the newest's number kept all the same
     let _workers = crate::drawpipe::keep_out();
@@ -895,7 +900,8 @@ fn a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record() {
     assert!(l.batch.fresh.as_ref().is_some_and(|f| f.3), "the batch as read: its newest read raw");
     let frames = l.batch.fresh.as_ref().map_or(0, |f| f.2 as usize);
     assert!(frames > 1, "a batch for the workers");
-    assert_eq!(w.fed.lock().unwrap().clone(), vec![Some((frames - 1, 3))], "the newest in the workers' range");
+    let lead = l.batch.fresh.as_ref().map_or(0, |f| seq::unread_lead(&f.0, f.2) as usize);
+    assert_eq!(w.fed.lock().unwrap().clone(), vec![Some((frames - lead - 1, 3))], "the newest in the workers' range");
     let g = lock(&l.out);
     let newest = g.queue.back().expect("the newest frame queued");
     assert!(newest.drawn && !newest.envelope, "the raw read, not the pairs, marked as drawn by the workers");
@@ -973,4 +979,27 @@ fn a_stop_that_cuts_a_trigger_wait_is_observed() {
     l.pass();
     assert_eq!(l.stop.stop_seen(), Stop::Observed, "the hold with nothing left to stop keeps it");
     assert_eq!(lock(&l.out).final_ack, 1);
+}
+
+// Break it catches (frames 0 and 1 of a long batch left out unseen and not read, `seq::unread_lead`): on the thread's own
+// decode path (no deposit workers) the frames after them numbered from the first frame of the buffer, so the newest
+// record's number is no longer the count of the frames the batch recorded and a STOP's read again names another; or the
+// two frames not read dropped from the count, or counted left out twice.
+#[test]
+fn a_long_batch_decoded_on_the_thread_counts_and_numbers_the_frames_it_did_not_read() {
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, _) = fixture();
+    let c = own_counters(&mut l);
+    l.pass();
+    let fresh = l.batch.fresh.clone().expect("a batch read");
+    let count = fresh.2 as u64;
+    let lead = seq::UNREAD_LEAD as u64;
+    assert!(count > seq::UNREAD_OVER as u64, "a long batch");
+    let [acquired, _used, dropped, in_flight, unknown] = counts(c, &l);
+    assert_eq!(acquired, count, "every frame recorded is acquired, read or not");
+    assert_eq!((dropped, in_flight, unknown), (lead, count - lead, 0), "frames 0 and 1 left out once");
+    assert_eq!(fresh.5, Some(count), "the newest record's number is the count of the frames recorded");
+    let g = lock(&l.out);
+    let numbers: Vec<u64> = g.queue.iter().map(|f| f.seq).collect();
+    assert_eq!(numbers, (lead + 1..=count).collect::<Vec<_>>(), "the frames after them keep their numbers");
 }

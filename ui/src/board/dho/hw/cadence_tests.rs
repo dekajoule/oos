@@ -278,7 +278,9 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         if funded > end {
             (end, records) = (funded, ((funded - first) / v.trigger_us + 1).min(grant));
         }
-        let read = s.us(v.read_us + v.frame_us * records, v.jitter_us);
+        // frames 0 and 1 of a long batch are left out unseen and not read (`seq::unread_lead`) where `UNREAD` is on
+        let lead = if UNREAD.with(|u| u.get()) { unread(records) } else { 0 };
+        let read = s.us(v.read_us + v.frame_us * (records - lead), v.jitter_us);
         // the board measures held fills only, those that went past their slot to their end too (`Slot::read_done`)
         if locked || !choose {
             read_cost.took(1, read, records as u32, end - first);
@@ -342,6 +344,19 @@ fn the_locked_cadence_gives_each_step_one_batch_of_even_records() {
         let beat = before.reads as f64 / steps > 1.3 && before.doubled as f64 > 0.4 * steps;
         assert!(beat && before.spread() > 3.0 * m.spread(), "the beat before, phase {}: {:?}", phase_us, before);
     }
+}
+
+thread_local! {
+    /// whether the read leaves out the frames of a long batch that are left out unseen, as the board's does. Off for
+    /// the views above, whose records a step were fitted to the unit before it did (the workers' drawing in them is
+    /// counted for every frame of the batch, which the two unread ones never cost); on in the test of what it gains
+    static UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The frames of a batch of `records` that its read-out leaves unread (`seq::unread_lead`, the board's batch plan).
+fn unread(records: u64) -> u64 {
+    let s = oos_hal::dho::seq::Settings { lead_unread: true, ..Default::default() };
+    oos_hal::dho::seq::unread_lead(&s, records as u32) as u64
 }
 
 /// What a record of `v` costs the workers (ns).
@@ -679,4 +694,58 @@ fn the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run() {
             assert!(m.reads == steps && m.late == 0 && m.kept == 0 && m.doubled == 0, "one batch a step, {}", what);
         }
     }
+}
+
+/// 4 ch 10 us/div under the live compression (k 7, a crop of 33 k points) as the DHO924S showed it (2026-12-10, main
+/// `64abcb2bf`, two runs): the FPGA plays every sample, some 0.96 ms a record with the 0.11 ms the ring takes to fill; a
+/// trigger every 110 us; one locked batch a step of 23.6 records on the mean (767 acquired a second, of which 65 the two
+/// frames left out of each batch), so a step has 5.5 ms besides the records: the intake on the thread (here 3 ms), the arm
+/// and the first record.
+const CH4_K7: View = View {
+    trigger_us: 110,
+    grant: 99,
+    cost_us: 2_000,
+    read_us: 300,
+    frame_us: 960,
+    intake_us: 3_000,
+    arm_us: 200,
+    tdiv: 1e-5,
+    depth: 0,
+    pool: 3,
+    lifted: 250,
+    jitter_us: 300,
+};
+
+// Break it catches (records a second at 4 ch 10 us/div, 703 used against the fork's 880): the frames a long batch
+// leaves out unseen (frames 0 and 1, issue #5) played and read although nothing uses them: 1.9 ms of the 30.8 ms step,
+// two of the 23.6 records of its batch. Unread, the batch holds 25.6 on the mean in the model and the records used a
+// second (the batch's less its two) rise by 8 to 10 %; every step still has its one batch of even records.
+#[test]
+fn the_frames_left_out_unseen_are_not_read_and_the_step_holds_more_records() {
+    let used = |m: &Model| (m.pictures.iter().sum::<u64>() - 2 * m.pictures.len() as u64) as f64;
+    let phases: Vec<u64> = (0..CH4_K7.trigger_us).step_by(27).collect();
+    let (mut before, mut after) = (0.0, 0.0);
+    for &phase_us in &phases {
+        UNREAD.with(|u| u.set(false));
+        let b = run(&CH4_K7, phase_us, true);
+        UNREAD.with(|u| u.set(true));
+        let a = run(&CH4_K7, phase_us, true);
+        UNREAD.with(|u| u.set(false));
+        let what = format!("phase {} us: {:.1} records a step before, {:.1} after", phase_us, b.mean(), a.mean());
+        assert!((b.mean() - 23.6).abs() < 1.5, "the unit's 23.6 records a step, {}", what);
+        assert!(a.mean() > b.mean() + 1.4, "the two frames not read make room for as many records, {}", what);
+        assert!(a.reads == b.reads && a.late == 0 && a.kept == 0 && a.doubled == 0, "one batch a step, {}", what);
+        assert!(a.spread() <= 0.03, "even batches, {}", what);
+        let steps = (STEPS - WARM) as f64 * PERIOD_US as f64 * 1e-6;
+        (before, after) = (before + used(&b) / steps, after + used(&a) / steps);
+    }
+    let n = phases.len() as f64;
+    let gain = after / before - 1.0;
+    assert!(
+        (0.07..=0.12).contains(&gain),
+        "records used a second {:.0} against {:.0} ({:+.1} %)",
+        after / n,
+        before / n,
+        gain * 100.0
+    );
 }
