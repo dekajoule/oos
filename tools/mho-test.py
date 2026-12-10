@@ -930,11 +930,11 @@ def main():
                 scope.w(c)
             lines.append(f"{n:<6}{name:<14}{words:<16}ramp: each phase's distance from a straight line, in samples; "
                          "first 32 bytes and distinct values per phase of each pattern")
-            steps = ([(s, text, "9") for s, text in SLIPS] if a.slip else
-                     [(f"setting {k}", "", "9") for k in range(1, 7)] if a.lanes else
-                     [("setting", "", "9"), ("none", "", "9", ""), ("none again", "", "9", "")]
-                     + [(name, "", "9", text) for name, text in ADC_GROUPS] if a.adcreg else None)
-            for r in pattern(scope, a.host, raw, samples, f"{n} {name}", records=4 if a.pattern else 2, steps=steps):
+            pokes_ = ([(s, text, "9") for s, text in SLIPS] if a.slip else
+                      [(f"setting {k}", "", "9") for k in range(1, 7)] if a.lanes else
+                      [("setting", "", "9"), ("none", "", "9", ""), ("none again", "", "9", "")]
+                      + [(name, "", "9", text) for name, text in ADC_GROUPS] if a.adcreg else None)
+            for r in pattern(scope, a.host, raw, samples, f"{n} {name}", records=4 if a.pattern else 2, steps=pokes_):
                 lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
             tally.setdefault(name, []).append(True)
             raw.flush()
@@ -992,9 +992,9 @@ def main():
                             lines.append(f"{n:<6}{name:<14}{words:<16}best {'rise' if rising else 'fall':<6}{r}")
                     # the ADCs' test patterns with the words found and with the measured ones: whether a pattern tells
                     # the right words apart, so that the start could find them without a signal on an input
-                    steps = [] if a.autoalign else [(f"adc{d} {k}", align_poke(w), d) for k, w in
-                                                    (("best", best), ("measured", measured)) for d in ("5", "9")]
-                    rows = pattern(scope, a.host, raw, samples, f"{n} {name}", records=2, steps=steps) if steps else []
+                    pokes_ = [] if a.autoalign else [(f"adc{d} {k}", align_poke(w), d) for k, w in
+                                                     (("best", best), ("measured", measured)) for d in ("5", "9")]
+                    rows = pattern(scope, a.host, raw, samples, f"{n} {name}", records=2, steps=pokes_) if pokes_ else []
                     for r in rows:
                         lines.append(f"{n:<6}{name:<14}{words:<16}{r}")
                     poke(a.host, "")
