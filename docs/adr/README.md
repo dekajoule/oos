@@ -128,6 +128,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0112](process/0112-a-co-maintainer-passes-owner-like-the-maintainer.md) | process | A co-maintainer named in a repository variable passes `owner` like the maintainer | proposed |
 | [0113](hardware/0113-the-played-window-of-the-live-compression-is-on-by-default.md) | hardware | the played window of the live compression is on by default | proposed |
 | [0114](hardware/0114-the-live-compression-floor-is-3-for-short-records.md) | hardware | the live compression starts at factor 3 for short records | proposed |
+| [0115](code/0115-the-locked-cadence-stays-on-for-a-view-only-where-it-reads-as-many-records-as-the-free-run.md) | code | the locked cadence stays on for a view only where it reads as many records as the free run | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents

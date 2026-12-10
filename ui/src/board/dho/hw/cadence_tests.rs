@@ -26,9 +26,10 @@ use crate::pacing::Snapshot;
 
 const PERIOD_US: u64 = 30_770;
 const WORKERS: u64 = 3;
-/// Steps of a run, and those before its pictures count: past the board's choice (`plan::SETTLE` reads) and a second
-/// more for the smoothed measures, as the unit's measurements start seconds after the settings.
-const WARM: u64 = plan::SETTLE as u64 + 40;
+/// Steps of a run, and those before its pictures count: past the board's choice (`plan::SETTLE` reads and the lock's
+/// trial, two windows of `plan::TRIAL_US`) and a second more for the smoothed measures, as the unit's measurements
+/// start seconds after the settings.
+const WARM: u64 = plan::SETTLE as u64 + 2 * plan::TRIAL_US / PERIOD_US + 40;
 const STEPS: u64 = WARM + 320;
 
 /// A view of the model: a record in the ring every `trigger_us` from the arm on, at most `grant` records (the board's
@@ -133,6 +134,8 @@ struct Model {
     late: u64,
     doubled: u64,
     kept: u64,
+    /// the board's choice at the end of the run (`ReadCost::off`; None: not decided)
+    off: Option<bool>,
 }
 
 impl Model {
@@ -285,6 +288,9 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
             read_cost.ring(read_end.map(|e: u64| call.saturating_sub(e)), (full - call) * 1000 / records.max(1));
         }
         read_end = Some(end + read);
+        // every read counts in the lock's trial, the records the model shows (`ReadCost::trial_read`); the screen's
+        // late pictures are not modelled (the trial's own test has them)
+        read_cost.trial_read(1, end + read, (records as u32, (0, 0)));
         let intake = s.us(v.intake_us, 200);
         // drawn by the workers, and by this thread in the next fill
         let helps_us = if help { (end - first).min(PERIOD_US) } else { 0 };
@@ -299,7 +305,7 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
     // locked: the batches aimed at a step go together, once the last of them is published (`drawpipe::later`)
     let group = |b: &(u64, u64, u64, bool)| batches.iter().filter(|o| o.3 && o.2 == b.2).map(shown_at).max();
     let at: Vec<u64> = batches.iter().map(|b| if b.3 { group(b).unwrap_or(0) } else { shown_at(b) }).collect();
-    let mut m = Model { per_step: most_k, ..Default::default() };
+    let mut m = Model { per_step: most_k, off: read_cost.off, ..Default::default() };
     for k in WARM..STEPS {
         let new: Vec<_> = batches.iter().zip(&at).filter(|(_, &a)| a == k).map(|(b, _)| *b).collect();
         m.reads += new.len() as u64;
@@ -605,10 +611,9 @@ const GATE: View = View { trigger_us: 8_000, tdiv: 5e-4, ..MS1 };
 
 // Break it catches (#998, the lock per view): the lock kept where it costs records without evening the pictures (1 ch 5
 // ns/div, the workers bound and the read short: 9 % fewer records a second locked on the DHO924S; 1 ch 1 ms/div at 100
-// k, a record every 16 ms: 1 or 2 records a picture locked, 11 % fewer and 16 % late), or left off where it pays: the
-// reference view (Dots On two batches a step, Dots Auto bound by its read), 1 ch 1 us/div (two a step), 4 ch 1 us/div
-// (its read half the step), the gate view (some three records a step), the author's view. Off, a view runs as main: its
-// records a second within 3 % of main's in the model; on, as `run` locked.
+// k, a record every 16 ms: 1 or 2 records a picture locked, 11 % fewer and 16 % late). Off, a view runs as main: its
+// records a second within 3 % of main's in the model. The views the board leaves to the trial of the lock are
+// `the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run`.
 #[test]
 fn the_lock_is_off_only_where_it_costs_records_without_evening_the_pictures() {
     for v in [&NS5, &MS1, &GATE] {
@@ -619,10 +624,59 @@ fn the_lock_is_off_only_where_it_costs_records_without_evening_the_pictures() {
             assert!(m.pictures != run(v, phase_us, true).pictures, "the lock off, phase {}", phase_us);
         }
     }
-    for v in [&REF_ON, &AUTO_UNIT, &US1_AUTO, &US1_DOTS, &CH4_US1, &MODEL] {
+}
+
+/// 4 ch 10 us/div as a DHO804 showed it (2026-12-10; 719 records a second before the lock, 614 locked): records of
+/// 250 kB read at some 1.2 ms each, at most 16 a batch by the 4 MB read (50 lifted), a trigger every 110 us; the read
+/// bounds it, a step holds some 21.
+const CH4_US10: View = View {
+    trigger_us: 110,
+    grant: 16,
+    cost_us: 2_000,
+    read_us: 300,
+    frame_us: 1_200,
+    intake_us: 1_000,
+    arm_us: 100,
+    tdiv: 1e-5,
+    depth: 0,
+    pool: 3,
+    lifted: 50,
+    jitter_us: 100,
+};
+
+// Break it catches (the lock per view by its rate; 2026-12-10, against main before the lock: 1 ch 200 ns/div -42 %, the
+// 4 ch 1 us/div family -16 to -30 %, 4 ch 10 us/div -15 % on a DHO804; 1 ch 5 ns/div -9 %, 1 ch 1 us/div Dots On -17 %,
+// 4 ch 1 us/div Dots -9 % and Auto -17 % on the DHO924S; only 1 ch 1 us/div Auto, compressed, +15 %): one batch a step
+// held to its slot kept wherever the proxies (`few`, the workers with a short read) do not turn it off, whatever it
+// reads against the free run. With the trial (`plan::Trial`: a window locked, one free, the lock kept where it reads at
+// least 97 % of the free run's records a second): the views whose step the lock leaves short of the free run's records
+// in the model (Dots Auto at the reference view, as #1016 and the DHO924S showed it; the view the workers bound; 4 ch
+// 10 us/div) run free, within 3 % of main's records a second, where locked they read 4 to 13 % fewer; the views the
+// lock reads as many or more (the reference view Dots On, 1 ch 1 us/div Auto and Dots, 4 ch 1 us/div, the author's
+// view) stay locked after their trial: one even batch a step, within 1 % of the lock's records a second, none late.
+// Which views go free on a unit is the unit's measure, not the model's: the model's 4 ch 1 us/div gains locked where
+// both units lost, and the model counts none of the screen's late pictures, which keep a faster free run locked (4 ch
+// 10 us/div on the DHO924S: 33.9 % late free; `grant_tests.rs`,
+// `the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`).
+#[test]
+fn the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run() {
+    let steps = STEPS - WARM;
+    for v in [&AUTO, &AUTO_UNIT, &DRAWN, &CH4_US10] {
+        for phase_us in (0..v.trigger_us).step_by((v.trigger_us as usize / 4).max(1)) {
+            let (m, main, locked) = (run_chosen(v, phase_us), run(v, phase_us, false), run(v, phase_us, true));
+            let (r, rm, rl) = (records_s(&m), records_s(&main), records_s(&locked));
+            let what = format!("phase {}: {} against main's {} and locked {}", phase_us, r, rm, rl);
+            assert!(rl < 0.97 * rm, "the lock costs records here, {}", what);
+            assert!(m.off == Some(true) && (r / rm - 1.0).abs() <= 0.03, "free as main, {:?} {}", m.off, what);
+        }
+    }
+    for v in [&REF_ON, &US1_AUTO, &US1_DOTS, &CH4_US1, &MODEL, &ON] {
         for phase_us in (0..v.trigger_us).step_by((v.trigger_us as usize / 4).max(1)) {
             let (m, locked) = (run_chosen(v, phase_us), run(v, phase_us, true));
-            assert!(m.pictures == locked.pictures && m.reads == locked.reads, "locked as before: {}", m.mean());
+            let (r, rl) = (records_s(&m), records_s(&locked));
+            let what = format!("phase {}: {} against locked {}, {:?}", phase_us, r, rl, (m.reads, m.late, m.kept));
+            assert!(m.off == Some(false) && (r / rl - 1.0).abs() <= 0.01, "kept, {:?} {}", m.off, what);
+            assert!(m.reads == steps && m.late == 0 && m.kept == 0 && m.doubled == 0, "one batch a step, {}", what);
         }
     }
 }
