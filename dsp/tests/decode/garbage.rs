@@ -108,7 +108,9 @@ fn usb_family_and_modbus_hostile_samples_have_bounded_output() {
                 // 96 MS/s: 8 samples per bit at full speed, 64 at low speed
                 for (speed, spb) in [(UsbSpeed::Auto, 8.0), (UsbSpeed::Full, 8.0), (UsbSpeed::Low, 64.0)] {
                     for dm in [None, Some(y)] {
-                        check("usb", end, spb, usb(x, dm, 1.0 / 96e6, speed, 1.65, 0.2).len());
+                        // with D- the decoder reads as many samples as the shorter line holds
+                        let len = dm.map_or(end, |d| d.len().min(end));
+                        check("usb", len, spb, usb(x, dm, 1.0 / 96e6, speed, 1.65, 0.2).len());
                     }
                 }
                 check("usb_pd", end, 40.0, usbpd(x, 1.0 / 12e6, 1.65, 0.2).len());
