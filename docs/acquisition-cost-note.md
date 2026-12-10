@@ -9,7 +9,7 @@ trigger checks, drawing and the newest record's separate volts decode are outsid
 
 | Stage | One channel: bytes read / written, copies and work per record | Four channels: bytes read / written, copies and work per record |
 |---|---|---|
-| FPGA to host read buffer | 2N link bytes / 2N buffer bytes; one transfer; read calls cover the padded stream | 8N link bytes / 8N buffer bytes; one transfer; read calls cover the padded stream |
+| FPGA to host read buffer | `ceil(2N / 8) * 8` link bytes / same buffer bytes; one transfer; read calls cover the padded stream | 8N link bytes / 8N buffer bytes (no padding); one transfer; read calls cover the padded stream |
 | Batch handoff and frame view | 0 sample bytes / 0; no sample copy; swap the buffer and select a frame slice | 0 sample bytes / 0; no sample copy; swap the buffer and select a frame slice |
 | Codes-only frame and layout | 0 sample bytes / 0; no sample copy; clear channel vectors and set fixed-size metadata and one lane mapping | 0 sample bytes / 0; no sample copy; clear channel vectors and set fixed-size metadata and four lane mappings |
 
@@ -30,7 +30,8 @@ The [matched PCIe cold boots](protocols/fpga-boot.md#matched-pcie-cold-boots) ve
 2026-12-02 that the Gen1 link negotiated 2.5 GT/s x2, despite the root port advertising x4. After 8b/10b encoding
 and before PCIe protocol overhead, the negotiated link's theoretical ceiling is **500,000,000 bytes/s** per
 direction (**derived**). Gen1 x4 would theoretically provide 1,000,000,000 bytes/s, but four lanes were not
-negotiated. At R transferred records/s and ordinary stride S bytes, the payload share of the negotiated ceiling
+negotiated. This ceiling applies to the [current device tree](../kernel/dts/rk3399-rigol-dho900.dts), which
+requests Gen1 and four lanes. A Gen2 x2 negotiation would double the ceiling. At R transferred records/s and ordinary stride S bytes, the payload share of the negotiated ceiling
 is `100 * R * S / 500,000,000` percent. Thus, ignoring padding, the one-channel and four-channel shares are
 `100 * R * 2N / 500,000,000` and `100 * R * 8N / 500,000,000` percent. These are payload shares, not measured
 link utilization, and the practical ceiling is lower. Bytes/s, transferred records/s, actual link share and time
