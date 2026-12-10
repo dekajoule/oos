@@ -288,8 +288,9 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
             read_cost.ring(read_end.map(|e: u64| call.saturating_sub(e)), (full - call) * 1000 / records.max(1));
         }
         read_end = Some(end + read);
-        // every read counts in the lock's trial, the records the model shows (`ReadCost::read_end`)
-        read_cost.read_end(1, end + read, records as u32);
+        // every read counts in the lock's trial, the records the model shows (`ReadCost::read_end`); the screen's late
+        // pictures are not modelled (the trial's own test has them)
+        read_cost.read_end(1, end + read, (records as u32, (0, 0)));
         let intake = s.us(v.intake_us, 200);
         // drawn by the workers, and by this thread in the next fill
         let helps_us = if help { (end - first).min(PERIOD_US) } else { 0 };
@@ -654,7 +655,9 @@ const CH4_US10: View = View {
 // lock reads as many or more (the reference view Dots On, 1 ch 1 us/div Auto and Dots, 4 ch 1 us/div, the author's
 // view) stay locked after their trial: one even batch a step, within 1 % of the lock's records a second, none late.
 // Which views go free on a unit is the unit's measure, not the model's: the model's 4 ch 1 us/div gains locked where
-// both units lost.
+// both units lost, and the model counts none of the screen's late pictures, which keep a faster free run locked (4 ch
+// 10 us/div on the DHO924S: 33.9 % late free; `grant_tests.rs`,
+// `the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`).
 #[test]
 fn the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run() {
     let steps = STEPS - WARM;

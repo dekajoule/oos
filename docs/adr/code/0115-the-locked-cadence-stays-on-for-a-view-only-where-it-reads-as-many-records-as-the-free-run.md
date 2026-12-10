@@ -38,7 +38,18 @@ After the settings' first eight held reads, a view the proxies do not turn off r
 locked, then as long with the lock off, each window counting the records its reads give the screen (frame 0 and 1
 of a long batch left out) from its third read on, and starting again after a gap of more than 0.2 s between two reads
 (a STOP, a pause of the trigger). The lock stays on for these settings where it reads at least 97 % of the free run's
-records a second, else it is off; decided once for the settings and logged with both rates.
+records a second, or where the free window's late pictures (the screen's count of `:SYSTem:PIPeline:PICTures?`: a step
+kept while the workers held a batch not yet drawn) are more than 2 % of its steps, and more than one; else it is off.
+Decided once for the settings and logged with both rates.
+
+## Note, 2026-12-10
+
+The first head of this record decided by the rate alone. On the DHO924S it brought 1 ch 5 ns/div (13,659 to 15,036
+records a second), 1 ch 1 us/div Dots (5,141 to 5,817), 4 ch 1 us/div Auto (3,675 to 4,369) and the 4 ch 1 us/div set
+(3,595 to some 4,350) back and kept compressed 1 ch 1 us/div Auto locked (some 8,050), late 0 to 0.5 %; but 4 ch
+10 us/div went free at 752 against 670 locked with 33.9 % of its pictures late (none locked). The late pictures are
+now part of the choice. A window of some seventeen steps cannot tell 2 % from none, so one late picture is allowed in
+any case (main before the lock showed 0.8 to 1 % at 4 ch 1 us/div).
 
 ## Alternatives
 
@@ -54,15 +65,16 @@ records a second, else it is off; decided once for the settings and logged with 
 ## Consequences
 
 A view whose trial keeps the lock reads as before; a view that goes free reads as main did before the lock, with its
-scatter of records a picture and its late steps (within the gate limits measured then: 2 % at 4 ch and 5 ns/div, 1 %
-at 1 ch 1 us/div). Each new setting runs about a second of trial before its rate is steady: a bench measures after
-that (`tools/device-bench.py` settles 6 s). A trigger that changes rate during the trial can tip a near tie; the cost
-is at most the 3 % either way. Worth a second look if a view goes free on a unit where its pictures are needed even
-(the counter gate back) or where the two windows are too short for its trigger.
+scatter of records a picture and its late steps, which its trial held within 2 %. Each new setting runs about a second
+of trial before its rate is steady: a bench measures after that (`tools/device-bench.py` settles 6 s). A trigger that
+changes rate during the trial can tip a near tie; the cost is at most the 3 % either way. Worth a second look if a view
+goes free on a unit where its pictures are needed even (the counter gate back) or where the two windows are too short
+for its trigger.
 
 ## References
 
-`ui/src/board/dho/hw/plan.rs` (`ReadCost::split`, `ReadCost::read_end`, `Trial`, `shown`), the host tests
+`ui/src/board/dho/hw/plan.rs` (`ReadCost::split`, `ReadCost::read_end`, `Trial`, `shown`, `LATE_MOST`),
+`ui/src/stages.rs` (`Pictures::late_of`), the host tests
 `cadence_tests.rs::the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run` and
 `grant_tests.rs::the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`;
 [draw-pipeline-plan.md](../../draw-pipeline-plan.md), step 3d; #1022, #998.

@@ -1054,8 +1054,11 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   the screen (`plan::shown`: frame 0 and 1 of a long batch left out, so the free run's smaller batches are not
   favoured) from its third read on (`TRIAL_LEAD`: the batches admitted before the switch), starting again after a
   gap of more than 0.2 s between two reads (`TRIAL_GAP_US`: a STOP, a pause of the trigger). The lock stays where it
-  reads at least 97 % of the free run's records a second (`LOCK_KEEPS`, the 3 % agreed per view); logged with both
-  rates (`the locked cadence is on/off for these settings`). In the cadence model: Dots Auto at the reference view
+  reads at least 97 % of the free run's records a second (`LOCK_KEEPS`, the 3 % agreed per view), or where the free
+  window shows more late pictures (`stages::Pictures::late_of`, the count of `:SYSTem:PIPeline:PICTures?`) than 2 % of
+  its steps and more than one (`LATE_MOST`: 4 ch 10 us/div on the DHO924S went free on rate alone, 752 records a
+  second against 670, with 33.9 % of its pictures late); logged with both rates (`the locked cadence is on/off for
+  these settings`). In the cadence model: Dots Auto at the reference view
   (#1016's and the DHO924S's), the view the workers bound and 4 ch 10 us/div go free and read as main within 3 % (4 to
   13 % fewer locked); the reference view Dots On, 1 ch 1 us/div Auto and Dots, 4 ch 1 us/div and the author's view
   stay locked after their trial, one even batch a step, none late. Which views go free on a unit is the unit's
