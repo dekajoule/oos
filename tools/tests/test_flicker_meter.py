@@ -82,13 +82,24 @@ class Clock:
 class Scope:
     """A scope on a fake clock that steps 30 times a second, each step of the kind `kind(n)` (n from 0), answers the
     tool's queries, and costs `shot_s` of the clock for a screenshot. `answers` overrides a query: a function of the
-    seconds since the first query, or `stop_at` turns the run state to Stop."""
+    seconds since the first query, or `stop_at` turns the run state to Stop. With `records`, a function of the step
+    that gives (records, on time) for each new picture, the answer has the 18 fields: the sums of all new pictures, the
+    fewest, median and most of the last 256, and the sums of those on time; without it the first 8."""
 
     def __init__(self, clock, kind=lambda n: "new", shot_s=0.2, answers=None, stop_at=None, drop_at=None,
-                 pictures=None):
+                 pictures=None, records=None):
         self.clock, self.kind, self.shot_s, self.answers = clock, kind, shot_s, answers or {}
         self.stop_at, self.drop_at, self.shots = stop_at, drop_at, pictures or [picture()]
         self.sent, self.n, self.steps, self.t0, self.shot_at = [], counts(), 0, clock.now, []
+        self.records, self.held = records, []
+
+    def sums(self):
+        """Fields 9 to 18 of the answer for the new pictures so far."""
+        r = [x for x, _ in self.held]
+        ok = [x for x, on_time in self.held if on_time]
+        last = sorted(r[-256:])
+        return [len(r), sum(r), sum(x * x for x in r), last[0] if last else 0, last[len(last) // 2] if last else 0,
+                last[-1] if last else 0, 0, len(ok), sum(ok), sum(x * x for x in ok)]
 
     def query(self, q):
         self.sent.append(q)
@@ -101,9 +112,13 @@ class Scope:
             return IDN
         if q == fm.PICTURES:
             while self.steps < int(s * 30):
-                self.n[self.kind(self.steps)] += 1
+                kind = self.kind(self.steps)
+                self.n[kind] += 1
+                if kind == "new" and self.records:
+                    self.held.append(self.records(self.steps))
                 self.steps += 1
-            return ",".join(str(self.n[k]) for k in fm.CLASSES) + ",0,9.9E37,9.9E37"
+            tail = ["0", "9.9E37", "9.9E37"] + ([str(x) for x in self.sums()] if self.records else [])
+            return ",".join([str(self.n[k]) for k in fm.CLASSES] + tail)
         if q == ":CHAN1:DISP?":
             return "1"
         if q == fm.STATE:
@@ -352,6 +367,153 @@ class FlickerMeterTest(unittest.TestCase):
             self.assertIn("poll differs", err.getvalue())
             with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 self.assertEqual(fm.main(["--compare", paths[0], paths[3]]), 0, "one run a side")
+
+
+def gated(**figures):
+    """A valid run whose gate figures pass, `figures` changed."""
+    f = {"ontime_pictures": 300, "ontime_records_cv": 0.0, "records_min_ratio": 1.0, "late_share": 0.0}
+    f.update(figures)
+    view = {":DISP:TYPE?": "DOTS", ":DISP:GRAD:TIME?": "MIN", ":TRIG:SWE?": "AUTO"}
+    return {"valid": True, "figures": f, "view": view}
+
+
+def answer(on_time=(), late=(), before=()):
+    """A PICTures answer after the pictures with `before` records, then `on_time` and `late` ones (each a number of
+    records): the fields from the sums, as the scope counts them."""
+    scope = Scope(Clock(), records=lambda n: (0, True))
+    scope.held = [(x, True) for x in before] + [(x, True) for x in on_time] + [(x, False) for x in late]
+    scope.n["new"] = len(scope.held)
+    return ",".join(str(scope.n[k]) for k in fm.CLASSES) + ",0,9.9E37,9.9E37," + ",".join(map(str, scope.sums()))
+
+
+class RecordsTest(unittest.TestCase):
+    def test_the_answer_gives_the_records_by_name(self):
+        p = fm.parse_pictures(answer(on_time=[10, 20], late=[40]))
+        self.assertEqual((p["pictures"], p["records"], p["records_squared"]), (3, 70, 2100))
+        self.assertEqual((p["min"], p["median"], p["max"], p["held_short"]), (10, 20, 40, 0))
+        self.assertEqual((p["on_time_pictures"], p["on_time_records"], p["on_time_records_squared"]), (2, 30, 500))
+        self.assertNotIn("on_time_pictures", fm.parse_pictures(PICTURES), "a build before them: no field, not 0")
+        self.assertNotIn("on_time_pictures", fm.parse_pictures(PICTURES + ",1,2,3,4,5,6,7"))
+
+    def test_the_spread_is_over_the_pictures_on_time_between_the_first_answer_and_the_last(self):
+        m = fm.Meter(0.0, fm.parse_pictures(answer(before=[100, 100])))
+        # 4 pictures on time of 100 +- 1 records, and a late one of 200 that is left out of the spread
+        m.pictures(1.0, fm.parse_pictures(answer(before=[100, 100], on_time=[99, 101, 99, 101], late=[200])))
+        f = m.figures()
+        self.assertEqual((f["ontime_pictures"], f["ontime_records_mean"]), (4, 100.0))
+        self.assertAlmostEqual(f["ontime_records_cv"], 0.01)
+        self.assertEqual((f["records_min"], f["records_median"]), (99, 100), "the last 256, late ones included")
+        self.assertAlmostEqual(f["records_min_ratio"], 0.99)
+
+    def test_without_the_fields_every_figure_is_absent_not_zero(self):
+        m = fm.Meter(0.0, fm.parse_pictures(PICTURES))
+        m.pictures(1.0, fm.parse_pictures(PICTURES))
+        f = m.figures()
+        for k in ("ontime_pictures", "ontime_records_mean", "ontime_records_cv", "records_min_ratio"):
+            self.assertTrue(fm.math.isnan(f[k]), k)
+
+    def test_sums_that_go_back_end_the_run_like_counters_that_do(self):
+        first = fm.parse_pictures(answer(on_time=[10, 10]))
+        m = fm.Meter(0.0, first)
+        for key in fm.SUMS:
+            with self.subTest(key), self.assertRaisesRegex(ValueError, "sums of records went back"):
+                m.pictures(1.0, dict(first, **{key: first[key] - 1}))
+
+    def test_a_run_gives_the_figures_from_the_scope(self):
+        r, _ = run(seconds=12, records=lambda n: (50 + n % 2, n % 100 != 99))
+        f = r["figures"]
+        self.assertGreater(f["ontime_pictures"], 300)
+        self.assertAlmostEqual(f["ontime_records_mean"], 50.5, delta=0.1)
+        self.assertLess(f["ontime_records_cv"], 0.011)
+        self.assertAlmostEqual(f["records_min_ratio"], 50 / 51)
+
+
+class GateTest(unittest.TestCase):
+    def test_each_threshold_at_its_boundary(self):
+        for key, ok, bad in (("ontime_records_cv", 0.0099, 0.01), ("records_min_ratio", 0.9, 0.8999),
+                             ("late_share", 0.0099, 0.01)):
+            self.assertEqual(fm.gate(gated(**{key: ok})), [], f"{key} {ok} passes")
+            why = fm.gate(gated(**{key: bad}))
+            self.assertEqual(len(why), 1, key)
+            self.assertIn(next(label for k, label, _, _ in fm.GATE if k == key), why[0])
+        self.assertEqual(fm.gate(gated(ontime_pictures=256)), [])
+        self.assertEqual(len(fm.gate(gated(ontime_pictures=255))), 1)
+
+    def test_a_build_without_the_on_time_fields_fails_and_says_why(self):
+        r, _ = run(seconds=3)
+        why = fm.gate(r)
+        self.assertEqual(len(why), 1)
+        self.assertIn("no on-time counters", why[0])
+        self.assertIn("fields 16 to 18", why[0])
+
+    def test_a_short_run_does_not_judge_the_spread(self):
+        why = fm.gate(gated(ontime_pictures=40, ontime_records_cv=0.5, records_min_ratio=0.1))
+        self.assertEqual(len(why), 1, "too few pictures: one reason, not a spread over a handful")
+        self.assertIn("only 40 pictures on time, fewer than 256", why[0])
+        why = fm.gate(gated(ontime_pictures=40, late_share=0.5))
+        self.assertEqual(len(why), 2, "the late steps are judged all the same")
+
+    def test_an_invalid_or_failed_run_fails_and_says_why(self):
+        r, _ = run(seconds=3, stop_at=1.5, records=lambda n: (50, True))
+        self.assertIn("the run is invalid: run state Run -> Stop at 2 s", fm.gate(r))
+        why = fm.gate(dict(gated(), valid=False, failure="LinkError: closed"))
+        self.assertEqual(why, ["the run failed (LinkError: closed)", "the run is invalid"])
+
+    def test_the_gate_judges_records_not_screenshot_pixels(self):
+        # pixels that flicker do not fail it (no --shots needed), records that vary do
+        r, _ = run(seconds=12, records=lambda n: (50, True))
+        self.assertEqual(fm.gate(r), [])
+        r, _ = run(seconds=12, records=lambda n: (45 + 10 * (n % 2), True))
+        why = fm.gate(r)
+        self.assertTrue(any("SD of records per on-time picture" in w for w in why), why)
+        self.assertTrue(any("fewest records / median" in w for w in why), why)
+
+    def test_a_late_picture_is_not_in_the_spread_but_in_the_minimum_and_median(self):
+        # one new picture in 100 holds the records of two batches and is late: out of the SD, so the gate passes
+        r, _ = run(seconds=12, records=lambda n: (100, False) if n % 100 == 99 else (50, True))
+        self.assertEqual(r["figures"]["ontime_records_cv"], 0.0)
+        self.assertEqual(fm.gate(r), [])
+        # the same picture counted on time would be a spread of 5 % and fail
+        r, _ = run(seconds=12, records=lambda n: (100 if n % 20 == 19 else 50, True))
+        self.assertGreater(r["figures"]["ontime_records_cv"], 0.01)
+        self.assertNotEqual(fm.gate(r), [])
+
+    def test_the_verdict_names_the_view(self):
+        r = gated()
+        self.assertEqual(fm.verdict(r, []), "flicker gate PASS [display DOTS, persistence MIN, sweep AUTO]")
+        self.assertEqual(fm.verdict(r, ["a", "b"]),
+                         "flicker gate FAIL: a; b [display DOTS, persistence MIN, sweep AUTO]")
+
+    def main(self, *args, **kw):
+        clock = Clock()
+        scope = Scope(clock, **kw)
+        scope.close = lambda: None
+        out = StringIO()
+        with patch.object(fm, "Link", lambda *a, **k: scope), patch.object(fm.time, "monotonic", clock.read), \
+                patch.object(fm.time, "sleep", clock.sleep), redirect_stdout(out), redirect_stderr(StringIO()):
+            status = fm.main(["--host", "scope", "--seconds", "12", "--area", "0,0,12,6", *args])
+        return status, out.getvalue()
+
+    def test_the_flag_adds_a_verdict_and_its_exit_code(self):
+        steady = dict(records=lambda n: (50, True), answers={":DISP:TYPE?": lambda s: "AUTO"})
+        status, out = self.main(**steady)
+        self.assertEqual((status, out.count("\n")), (0, 1), "without --gate: the summary line only, exit 0")
+        self.assertNotIn("gate", out)
+        status, out = self.main("--gate")
+        self.assertEqual(status, fm.GATE_FAILED, "a build without the on-time fields fails the gate")
+        self.assertIn("flicker gate FAIL: no on-time counters", out)
+        status, out = self.main("--gate", **steady)
+        self.assertEqual((status, out.splitlines()[-1]),
+                         (0, "flicker gate PASS [display AUTO, persistence 0, sweep 0]"))
+        status, out = self.main("--gate", records=lambda n: (45 + 10 * (n % 2), True))
+        self.assertEqual(status, fm.GATE_FAILED)
+        self.assertIn("SD of records per on-time picture", out.splitlines()[-1])
+        status, out = self.main("--gate", kind=lambda n: "late" if n % 50 == 0 else "new", records=lambda n: (50, True))
+        self.assertEqual(status, fm.GATE_FAILED)
+        self.assertIn("late steps 0.0", out.splitlines()[-1])
+        status, out = self.main("--gate", stop_at=1.5, **steady)
+        self.assertEqual(status, 1, "an invalid run keeps its exit code")
+        self.assertIn("flicker gate FAIL: the run is invalid", out)
 
 
 if __name__ == "__main__":
