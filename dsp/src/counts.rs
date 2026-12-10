@@ -3,10 +3,11 @@
 
 //! The aging of a picture's hit counts (one `u16` a pixel, a channel's map): the decay of timed persistence and the
 //! halving before the counts saturate (ADR 0083). `decay` and `halve` are the portable references, one pixel at a
-//! time. `decay_lit` and `halve_lit` give the same counts bit for bit: they go over blocks of `BLOCK` counts, read a
-//! block that holds none and leave it alone, and change a block that holds some without a branch per pixel, so the
-//! compiler vectorises both loops. A trace covers a small part of a picture, and the maps of channels that are off
-//! hold nothing: most blocks are only read.
+//! time; they check every count before they write it, and that check keeps them scalar. `decay_lit` and `halve_lit`
+//! give the same counts bit for bit: they go over blocks of `BLOCK` counts, pass a block that holds none after one
+//! check of the whole block, and change a block that holds some without a check per pixel, so the compiler vectorises
+//! both loops. A trace covers a small part of a picture, and the maps of channels that are off hold nothing: most
+//! blocks are only read.
 
 /// Counts of a block of `decay_lit` and `halve_lit`: two cache lines.
 pub const BLOCK: usize = 64;
@@ -109,10 +110,18 @@ mod tests {
             trace[(y + 1) * 970 + x] = 24 * 255;
         }
         out.push(trace);
+        // blocks whose only count has its low byte zero (0x100) or only the top bit (0x8000): a block taken as empty
+        // from part of the bits of its counts leaves them as they were
+        for high in [0x100, 0x8000, 0xff00] {
+            let mut m = vec![0; 3 * BLOCK];
+            m[BLOCK + 5] = high;
+            out.push(m);
+        }
         out
     }
 
-    // Break it catches: a block taken as empty from part of its counts (its first or last count, a narrower OR), a
+    // Break it catches: a block taken as empty from part of its counts (its first or last count, a narrower OR, the
+    // low byte of each count only), a
     // factor rounded or clamped otherwise than the reference's, a count that `halve` takes to 0 or leaves above 1.
     #[test]
     fn decay_over_the_lit_blocks_equals_the_reference_bit_for_bit() {
@@ -141,8 +150,9 @@ mod tests {
         assert_eq!(small, [0, 1, 1, 1, 2, 2, 32767]);
     }
 
-    // Break it catches: every block changed (the cost this module removes: the per-pixel loop writes every count of
-    // every map, also of a channel that is off), or a lit block left out.
+    // Break it catches: a block without counts changed (the reference skips its empty counts with a check per count,
+    // which keeps it scalar; here an empty block is skipped after one check of the whole block, and a lit one changed
+    // without a check per count), a lit block left out, or one whose only count has a zero low byte taken as empty.
     #[test]
     fn only_the_blocks_that_hold_a_count_are_changed() {
         let mut map = vec![0u16; 10 * BLOCK + 5];
@@ -158,5 +168,13 @@ mod tests {
         map[0] = 5;
         assert_eq!(decay_lit(&mut map, 65536), 0, "a factor of 1: nothing to change");
         assert_eq!(map[0], 5);
+        for high in [0x100, 0x8000] {
+            let mut m = vec![0u16; 2 * BLOCK];
+            m[BLOCK + 9] = high;
+            assert_eq!(decay_lit(&mut m, 32768), BLOCK, "a block holding only {high:#x}");
+            assert_eq!(m[BLOCK + 9], high / 2);
+            assert_eq!(halve_lit(&mut m), BLOCK);
+            assert_eq!(m[BLOCK + 9], high / 4);
+        }
     }
 }
