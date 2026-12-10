@@ -437,8 +437,10 @@ time base, depth (1k to 1M points) and position up to 500 MSa/s. Every other set
 line says which). The other channels, peak, average, roll, the generators, the counter and the logic analyser need the
 start from the recordings for now. **Verified on the unit**: an MHO984 (by its developer, 60 minutes) and an MHO934
 (hernan2800, mho-dev-99, issue #248: every step to the hand-over, the probe compensation square on CH4 at 200 us/div
-and 10k points, AC coupling and the 20 MHz limit). **Seen on the unit** (the same MHO934): at 5 ms/div with 1k points
-the samples were not in time order; not yet known why. Not the default (ADR 0010): the start from the unit's own snapshot stays what `oos-mho-live` and
+and 10k points, the scales, the trigger level, AC and GND coupling and the 20 MHz limit; 5 ms/div clean at 2.5k, 10k
+and 100k points). **Seen on the unit** (the same MHO934): at 5 ms/div with 1k points
+and at 2 ms/div with 1.25k points (50 kSa/s and less at the smallest depth) the samples were not in time order; not
+yet known why. Take 10k points or more meanwhile. Not the default (ADR 0010): the start from the unit's own snapshot stays what `oos-mho-live` and
 the boot run.
 
 To try it, over SSH on a scope running this build (the snapshot's start can stay set up beside it). The start
