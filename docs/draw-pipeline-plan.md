@@ -1038,6 +1038,32 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   `one_batch_a_step_whose_ceiling_follows_the_measures`, `an_aimed_batch_arms_past_the_4_mb_plan`,
   `a_locked_batch_is_bound_by_the_frame_ring_not_by_one_read`), `cadence_tests.rs`
   (`the_time_bounded_fill_reads_main_s_records_a_second`).
+- **The lock per view by its rate** ([ADR 0115](adr/code/0115-the-locked-cadence-stays-on-for-a-view-only-where-it-reads-as-many-records-as-the-free-run.md),
+  proposed; `ReadCost::split`, `ReadCost::read_end`, `plan::Trial`). Measured on 2026-12-10 against main before the
+  lock, the time-bounded fill read fewer records a second wherever a step's batch is bound below what the free run
+  reads back to back: on a DHO804 1 ch 200 ns/div -42 %, 4 ch 1 us/div High Res -30 %, plain, Peak, with
+  measurements and again -16 to -17 %, 4 ch 10 us/div -15 %; on the DHO924S 1 ch 5 ns/div -8.8 %, 1 ch 1 us/div Dots
+  On -16.9 %, 4 ch 1 us/div Dots -8.9 % and Auto -17.4 %. Gains: the DHO804's 1 ch 5 ns to 10 us/div (+6 to +14 %),
+  the DHO924S's 1 ch 1 us/div Auto under live compression (+15.5 %). Cause: one batch a step, its fill held to the
+  slot after a ring full sooner (the grant, the frame ring or 1000 per ratio bound the batch), leaves the rest of the
+  step idle; the free run reads the next batch at once. The fork's fill (v0.2.2, `pacing/fill.rs`) is planned to a
+  slot too but never held: a full ring ends it, and a batch that does not fit a frame runs back to back at the least
+  fill. The two proxies above missed most of these views, and 4 ch 1 us/div lost on both units while the cadence model
+  has it gaining. So, after the proxies, every other view runs a trial once for its settings: a window of at least
+  half a second (`TRIAL_US`) and eight reads locked, then one with the lock off, each counting the records a read gives
+  the screen (`plan::shown`: frame 0 and 1 of a long batch left out, so the free run's smaller batches are not
+  favoured) from its third read on (`TRIAL_LEAD`: the batches admitted before the switch), starting again after a
+  gap of more than 0.2 s between two reads (`TRIAL_GAP_US`: a STOP, a pause of the trigger). The lock stays where it
+  reads at least 97 % of the free run's records a second (`LOCK_KEEPS`, the 3 % agreed per view); logged with both
+  rates (`the locked cadence is on/off for these settings`). In the cadence model: Dots Auto at the reference view
+  (#1016's and the DHO924S's), the view the workers bound and 4 ch 10 us/div go free and read as main within 3 % (4 to
+  13 % fewer locked); the reference view Dots On, 1 ch 1 us/div Auto and Dots, 4 ch 1 us/div and the author's view
+  stay locked after their trial, one even batch a step, none late. Which views go free on a unit is the unit's
+  measure. Expected on the units (assumed, not yet measured): the views listed as losing above back to their rate
+  before the lock, their late steps and the scatter of their pictures as then (0.8 to 1 % late at 4 ch 1 us/div), the
+  gaining ones as now. Host tests: `cadence_tests.rs`
+  (`the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run`), `grant_tests.rs`
+  (`the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`). Not verified on hardware.
 - **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL
   telling the time left at each look at the ring), and hands that on as soon as none fits, so its read keeps its slot
   and the batch before is published without waiting for the next read (the reference's thread never draws). A locked

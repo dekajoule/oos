@@ -785,7 +785,8 @@ fn a_locked_batch_reads_at_its_slot_what_the_ring_holds() {
         if measure {
             measured(&mut r.l.armed.read, stamp, 8);
             let (k, most) = r.l.armed.read.split(stamp, crate::pacing::period_ns() / 1000);
-            assert_eq!((k, r.l.armed.read.off), (1, Some(false)), "locked, one batch a step");
+            let (off, trial) = (r.l.armed.read.off, r.l.armed.read.trial);
+            assert_eq!((k, off, matches!(trial, plan::Trial::Locked(_))), (1, None, true), "locked, its trial on");
             assert!(most > 10, "the step's ceiling above the grant: {}", most);
         }
         r.l.pass();
@@ -919,7 +920,7 @@ fn one_batch_a_step_whose_ceiling_follows_the_measures() {
     assert_eq!(c.split(1, 30_800), (1, u32::MAX), "nothing measured: one batch, unbounded");
     measured(&mut c, 1, 8);
     // (30.8 - 0.6) / (0.6 + 0.2) = 37
-    assert_eq!((c.split(1, 30_800), c.per_step, c.off), ((1, 37), 1, Some(false)));
+    assert_eq!((c.split(1, 30_800), c.per_step, c.off), ((1, 37), 1, None), "locked, its trial on");
     // a cheaper read raises it: 0.4 ms a record, (30.2) / (0.55 + 0.2) = 40 after one read
     c.took(1, 10_400, 26, 5_000);
     assert_eq!(c.split(1, 30_800), (1, 40), "up with a cheaper read");
@@ -978,7 +979,7 @@ fn a_view_left_unlocked_leaves_the_next_settings_to_decide_anew() {
     assert_eq!((per_step, most), (1, u32::MAX), "new settings: cold, not off");
     measured(&mut c, 2, 8);
     assert_eq!(c.split(2, 30_800), (1, 37), "and bounded once measured");
-    assert_eq!(c.off, Some(false));
+    assert_eq!((c.off, matches!(c.trial, plan::Trial::Locked(_))), (None, true), "its trial on");
 }
 
 // Break it catches (#998, the locked cadence's records a step): a locked batch bounded by the 4 MB of one read where
@@ -1010,7 +1011,7 @@ fn steady(c: &mut plan::ReadCost, stamp: u64, mut t_us: u64, n: u32) -> u64 {
         c.prep(c.since_read(stamp, first, 30_800), 0);
         c.ring(c.since_read(stamp, t_us + 600, 30_800), 200_000);
         t_us = first + 5_000 + 22_000;
-        c.read_end(stamp, t_us);
+        c.read_end(stamp, t_us, 26);
     }
     t_us
 }
@@ -1033,7 +1034,7 @@ fn a_gap_between_two_reads_is_no_sample_of_the_way() {
     // new settings after a 300 ms reconfiguration: cold for their first read, then as measured, never 1
     c.took(2, 22_000, 26, 5_000);
     c.prep(c.since_read(2, t + 300_000, 30_800), 0);
-    c.read_end(2, t + 330_000);
+    c.read_end(2, t + 330_000, 26);
     assert_eq!(c.frames(2, 30_800), u32::MAX, "the first read of new settings: no way measured yet");
     steady(&mut c, 2, t + 330_000, 1);
     assert_eq!(c.frames(2, 30_800), settled, "the second: as measured");
@@ -1056,7 +1057,7 @@ fn the_lock_s_choice_counts_only_clean_reads() {
         let (k, _) = c.split(3, 30_800);
         assert_eq!(k == 0, i >= 8, "read {}: the lock off from the eighth clean read on", i);
         t = first + 5_000 + 1_100;
-        c.read_end(3, t);
+        c.read_end(3, t, 400);
     }
     // Dots On, bound by the 4 MB read: kept
     let mut on = plan::ReadCost::default();
@@ -1094,4 +1095,56 @@ fn an_aimed_batch_arms_past_the_4_mb_plan() {
     let caps = r.workers.caps.lock().unwrap().clone();
     let asked = *caps.last().expect("admitted");
     assert!(asked > 150, "asked past the 4 MB plan of some 140: {} ({:?}, read {})", asked, caps, planned);
+}
+
+/// The lock's trial under the settings 1 after `measured`: reads of 26 records a step (30.8 ms) while it is locked,
+/// then of `free` records every 20 ms while it runs free, with a STOP of 2 s after the `pause`-th locked read; the
+/// admissions in between as the board asks them (`ReadCost::split`). The choice, and how many reads each window took.
+fn trial(free: u32, pause: u32) -> (Option<bool>, u32, u32) {
+    let mut c = plan::ReadCost::default();
+    measured(&mut c, 1, 8);
+    let (mut t, mut locked, mut unlocked) = (1_000_000, 0, 0);
+    while c.off.is_none() {
+        let (k, _) = c.split(1, 30_800);
+        assert!(k <= 1 && locked + unlocked < 200, "one batch a step or none, a trial that ends");
+        if k == 1 {
+            locked += 1;
+            t += 30_800 + if locked == pause + 1 { 2_000_000 } else { 0 };
+            c.read_end(1, t, 26);
+        } else {
+            unlocked += 1;
+            t += 20_000;
+            c.read_end(1, t, free);
+        }
+    }
+    for _ in 0..100 {
+        assert_eq!(c.split(1, 30_800).0 == 0, c.off == Some(true), "decided once for the settings");
+    }
+    (c.off, locked, unlocked)
+}
+
+// Break it catches (the lock per view by its rate; 2026-12-10, against main before the lock: 1 ch 200 ns/div -42 % on
+// a DHO804, 1 ch 1 us/div Dots On -17 % and 4 ch 1 us/div Auto -17 % on the DHO924S): one batch a step held to its slot
+// kept where the free run reads more records a second, or a trial that counts the reads admitted before its switch,
+// reads of other settings, a STOP within a window, or a window shorter than `plan::TRIAL_US`. Locked 26 records a step, 844 a second: kept
+// against a free run of 850 a second (17 records every 20 ms; the lock reads 99.3 %), off against 900 (18: 93.8 %).
+#[test]
+fn the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run() {
+    // each window: two reads not counted, then at least half a second and eight reads; 17 steps of 30.8 ms, 25 of 20 ms
+    assert_eq!(trial(17, 0), (Some(false), 19, 27), "17 a free read: kept");
+    assert_eq!(trial(18, 0).0, Some(true), "18 a free read: off");
+    assert_eq!(trial(26, 0).0, Some(true), "26: off");
+    assert_eq!(trial(10, 0).0, Some(false), "10: kept");
+    // a STOP in the locked window: the window starts again after it, not counted as a slow lock
+    assert_eq!(trial(17, 5), (Some(false), 24, 27), "a STOP after five reads");
+    // a read of other settings is no part of it
+    let mut c = plan::ReadCost::default();
+    measured(&mut c, 1, 8);
+    c.split(1, 30_800);
+    (1..4).for_each(|i| c.read_end(1, i * 30_800, 26));
+    let before = c.trial;
+    c.read_end(2, 4 * 30_800, 1_000);
+    assert!(matches!(before, plan::Trial::Locked(_)) && c.trial == before, "other settings: {:?}", c.trial);
+    // the records a batch shows: frame 0 and frame 1 left out of a long batch by the rule of #5, none without it
+    assert_eq!((plan::shown(26, true), plan::shown(26, false), plan::shown(1, true)), (24, 26, 1));
 }
