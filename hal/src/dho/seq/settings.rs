@@ -163,6 +163,10 @@ pub struct Settings {
     /// frames per batch: one arm records this many triggered frames, one type-4 play and one read return them all
     /// (limited to `Params::max_frames`; needs `play4`)
     pub frames: u32,
+    /// the caller leaves the first frames of a batch longer than `frame::UNREAD_OVER` out unseen (frames 0 and 1,
+    /// issue #5): the read-out starts after them (`unread_lead`), so the FPGA does not play them and the link does not
+    /// carry them. Needs `play4`; the read of such a batch holds `unread_lead` frames fewer than it recorded.
+    pub lead_unread: bool,
     /// FPGA compression between memory and TX (0x1170, the stock live display path): k > 1 reads the whole record, or a
     /// `window` that `crop_ok` accepts, as about points / k points per channel (`compressed_len`); 1 = pass-through
     pub compress: u32,
@@ -256,6 +260,7 @@ impl Default for Settings {
             noise_reject: false,
             trig_couple: tpu::Coupling::Dc,
             frames: 1,
+            lead_unread: false,
             compress: 1,
             la: None,
             segments: None,

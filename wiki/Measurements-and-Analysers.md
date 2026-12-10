@@ -189,6 +189,11 @@ a roll or scan time base, switching on the logic analyser, segmented recording, 
 Bandwidth then measures the record shown. Over SCPI, `:BANDwidth:ITEM?` measures a record of more than 65536 points
 in the same background, page open or not, and answers within 3 s (set your client's timeout above that).
 
+With the optional `analysis.background = on` in `/oos/system.conf` (off by default, not yet verified on hardware),
+Power analysis of a running acquisition is computed in the background, like the spectrum. After a change of mode,
+source or a setting the page stays empty until the new figures are there. `:POWer` queries over SCPI still measure
+the record at once.
+
 The Bode plot shows the gain above and the phase below over the frequency. **Sweep** (Lin or Log) spaces the
 frequencies of the sweep in equal steps or at an equal ratio, and the frequency axis follows it: linear with lines at
 round steps, or logarithmic with a line per decade. **Gain unit** shows the gain in dB or as the linear ratio V/V,

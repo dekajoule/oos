@@ -470,12 +470,18 @@ fn hdmi_gpu_frame(
 /// Background of the HDMI workspace.
 const HDMI_BG: u32 = 0x0d1117;
 
-/// The GPU helper with the panel's scan-out buffers as targets 0 to 2 (the monitor's follow them, up to the helper's 8).
+/// The GPU helper started; it answers later (`Device::gpu_follow`).
 #[cfg(target_os = "linux")]
-fn start_gpu(disp: &drm::Display) -> Result<gpu::Gpu, String> {
+fn start_gpu() -> Result<gpu::Starting, String> {
     placement::pin_to_big_cores();
     placement::place(placement::Role::Ui);
-    let mut g = gpu::Gpu::start(gpu::HELPER)?;
+    gpu::Gpu::spawn(std::process::Command::new(gpu::HELPER), std::time::Instant::now())
+}
+
+/// The started helper with the panel's scan-out buffers as targets 0 to 2 (the monitor's follow them, up to the
+/// helper's 8).
+#[cfg(target_os = "linux")]
+fn gpu_targets(mut g: gpu::Gpu, disp: &drm::Display) -> Result<gpu::Gpu, String> {
     for i in 0..disp.buffers() {
         let (fd, pitch) = disp.export(i).map_err(|e| format!("export: {}", e))?;
         g.target_dmabuf(i, disp.width, disp.height, pitch, fd)?;
@@ -842,6 +848,8 @@ struct Device {
     gpu_failed: bool,
     gpu_want: bool,
     gpu: Option<gpu::Gpu>,
+    /// the helper between its start and its answer: the CPU draws meanwhile
+    gpu_starting: Option<gpu::Starting>,
     frame_n: u64,
     hdmi_t: Option<std::time::Instant>,
     hdmi_cv: Option<Canvas>,
@@ -942,6 +950,7 @@ impl Device {
         // System > Graphics = GPU: the helper, the layers of the panel and of the monitor's own layout, the monitor's
         // settings line; `gpu_failed`: the GPU did not start or failed, the CPU draws until the setting changes
         let gpu: Option<gpu::Gpu> = None;
+        let gpu_starting: Option<gpu::Starting> = None;
         let (gpu_want, gpu_failed) = (false, false);
         // the GPU's start is told on screen only when the setting was changed, not at every power-on (GPU is the
         // default)
@@ -982,6 +991,7 @@ impl Device {
             gpu_failed,
             gpu_want,
             gpu,
+            gpu_starting,
             frame_n,
             hdmi_t,
             hdmi_cv,
@@ -1354,30 +1364,50 @@ impl Device {
             self.gpu_changed = self.frame_n > 0;
             (self.gpu_want, self.gpu_failed) = (self.ui.sys.gpu, false);
             self.cancel_panel_captures();
-            if self.gpu.take().is_some() {
+            // a helper still starting is killed and reaped as a running one
+            if self.gpu.take().is_some() | self.gpu_starting.take().is_some() {
                 eprintln!("oos-ui: GPU off");
             }
             self.hdmi_gpu = None;
         }
-        if self.gpu_want && self.gpu.is_none() && !self.gpu_failed {
-            match start_gpu(&self.disp) {
-                Ok(g) => {
-                    eprintln!("oos-ui: GPU on");
-                    if self.gpu_changed {
-                        self.ui.toast("Graphics: GPU");
-                    }
-                    self.gpu = Some(g);
+        if !self.gpu_want || self.gpu.is_some() || self.gpu_failed {
+            return;
+        }
+        // the helper opens Mesa and the GPU before it answers: the CPU draws until then. Its socket is not in the
+        // wait of `inputs`: the answer would end every wait at once and the loop would spin until the next frame, so
+        // it is taken here, once a frame, and the take-over comes at most one frame after it
+        let started = match self.gpu_starting.take() {
+            Some(s) => s.poll(std::time::Instant::now()),
+            None => match start_gpu() {
+                Ok(s) => gpu::Started::Waiting(s),
+                Err(e) => gpu::Started::Failed(e),
+            },
+        };
+        let r = match started {
+            gpu::Started::Waiting(s) => {
+                self.gpu_starting = Some(s);
+                return;
+            }
+            gpu::Started::Ready(g) => gpu_targets(g, &self.disp),
+            gpu::Started::Failed(e) => Err(e),
+        };
+        match r {
+            Ok(g) => {
+                eprintln!("oos-ui: GPU on");
+                if self.gpu_changed {
+                    self.ui.toast("Graphics: GPU");
                 }
-                Err(e) => {
-                    self.gpu_failed = true;
-                    eprintln!("oos-ui: GPU: {}", e);
-                    if self.gpu_changed {
-                        self.ui.toast(&format!("No GPU ({}): drawing on the CPU", e));
-                    }
+                self.gpu = Some(g);
+            }
+            Err(e) => {
+                self.gpu_failed = true;
+                eprintln!("oos-ui: GPU: {}", e);
+                if self.gpu_changed {
+                    self.ui.toast(&format!("No GPU ({}): drawing on the CPU", e));
                 }
             }
-            self.hdmi_gpu = None;
         }
+        self.hdmi_gpu = None;
     }
 
     /// The frame on the GPU when it runs: (drawn, the monitor's picture done); a failure hands the drawing back to
@@ -1623,6 +1653,7 @@ impl Device {
             mut inp,
             gpu,
             gpu_pending,
+            gpu_starting,
             hdmi,
             disp,
             ui,
@@ -1649,6 +1680,7 @@ impl Device {
                 drop((ui, live, gpu_pending, web, scpi, vxi, hislip));
                 pending.extend(shutdown::workers());
                 pending.extend(gpu.map(gpu::Gpu::stopping));
+                pending.extend(gpu_starting.map(gpu::Starting::stopping));
                 pending
             },
             disp,

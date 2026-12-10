@@ -23,6 +23,8 @@ mod decode;
 #[cfg(any(target_os = "linux", test))]
 mod dmafault;
 #[cfg(test)]
+mod frame0_tests;
+#[cfg(test)]
 mod grant_tests;
 #[cfg(test)]
 mod liverun;
@@ -689,6 +691,8 @@ impl<P: port::Port> Loop<P> {
         };
         self.stop.no_view();
         self.batch.fresh = None;
+        // the ring is recovered: its next batch is judged as one after a change (`acq.frame0 = steady`)
+        self.batch.stood = None;
         self.armed = plan::Armed::default();
         let failed_run = self.segrun.take().map(|r| r.run);
         // Roll also needs its mode bits and stream length restored before SCU recovery.

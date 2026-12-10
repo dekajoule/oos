@@ -434,7 +434,21 @@ held to that time also when the ring holds every frame armed sooner, so the read
 step (the batch's slot) and the batch holds the records of one step's time, fewer than armed where the ring is full. A
 first record that comes late shortens the fill; the read keeps its slot. Without a target (no admission, no published
 step clock) or where one record lasts 25 ms or more, the rule as before: 25 ms after the first record, none for such a
-record, not held. While a held fill runs the acquisition thread draws frames of the batch before for the workers, one at
+record, not held.
+The rule's fill (not a held one) ends early where no further record can complete in what is left of it
+(`seq::Fill::can_come`). **Assumed, not measured alone:** two frames of a batch are at least one record apart, since
+the FPGA fills the pre-trigger samples of each again whatever the trigger rate (it fits the records a second of this
+tree and of the fork's release v0.2.2 at 100 us/div and 1 ms/div). The frame after the `n` in the ring is then due `n`
+records after the first one was complete. When the first record was waited for, that is the fill's start. A batch armed
+ahead and read late, whose first record was there at once, counts from the earliest it could have been complete (a
+record after the arm), so the records that came meanwhile do not end the fill before the next one that is due in it. A
+frame due within 1 ms of the fill's end is still waited for. At 1 ms/div and 100 k points (a record of 16 ms) the second
+record is in the ring 16 ms after the first and a third is due at 32 ms, so the wait to 25 ms was dead time of every
+batch: some 41 ms and the read for two records, 46 a second, where 32 ms and the read make 58 (arithmetic from the 46 a
+second measured on the unit, with a read and arm of 2.5 ms a batch; **not yet verified on hardware**). Records of 12.5
+to 25 ms gain the wait past their last possible record, records of 8 ms at most 1 ms; short records (1 ch 5 ns/div:
+nanoseconds a record, or any record whose frames fill the ring) are not affected, the bound is never reached.
+While a held fill runs the acquisition thread draws frames of the batch before for the workers, one at
 a look at the ring and only while one (at the workers' measured cost) fits the time left of the fill, and hands on what
 it drew as soon as none fits, so the read keeps its slot and the batch before is not held open through this one's read
 (`plan::helps`); it hands on what it drew while it waited for their funding before the read. The admission counts that
@@ -531,6 +545,33 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     records each) showed no trace off the trigger point; 10 us/div kept its 29 screens a second.
   - The batch path (then chosen with `acq.pipeline = batch`) used to hand it to the deposit workers.
   - With batches on, 1 of 7,075 logged frames was off the trigger, and that one was frame 0.
+  - **Opt-in, `acq.read_lead = on` in system.conf (or `OOS_READ_LEAD=1`), off by default (ADR 0010).** A long batch
+    (more than `FRAME0_CHECK_MAX_FRAMES` = 4 frames, `seq::UNREAD_OVER`) leaves frames 0 and 1 out unseen, so its
+    read-out then does not play them either: the type-4 play starts at frame 2 (`0x4010` and `0x4014` = 2, `0x4018` =
+    count - 1, `seq::unread_lead`, `Settings::lead_unread`), and the read holds count - 2 frames. The same write of
+    those registers reads a stored frame again (STOP, the raw newest frame of the live compression) and the frames of a
+    hardware segmented record, which ran on the unit; a play of several frames from a frame other than 0 in a live batch
+    is **not yet verified on hardware**. Reason: the FPGA plays every sample of every frame and the link carries it,
+    which at 4 ch 10 us/div under the live compression (k 7, some 0.96 ms a frame played, DHO924S 2026-12-10) is 1.9 ms
+    of the 30.8 ms step for two frames nobody uses; 65 of the 767 records a second acquired there were those two, one
+    batch of 23.6 a step. The frames are still acquired and counted left out (`Filtered`), and numbered as before. Not
+    with the hardware average (its average sits on the play side), play-last, a frame header, the LA, or the mask and
+    zone unit; batches of up to four frames are read whole for their edge checks.
+  - **Opt-in, `acq.frame0 = steady` in system.conf, off by default (ADR 0010).** Once the settings stand (the batch
+    before was read whole under the same stamp and settings, the frame count aside), a long batch is judged as a
+    short one (`hw::plan::judged_as`): frames 0 and 1 get the edge checks below and are kept where the edge is at the
+    trigger point, instead of being left out unseen. The first batch after a change of settings, a new stamp (a RUN
+    after a STOP) or a failed read keeps the rule above, and so does every batch whose trigger the check cannot judge
+    (another trigger type, AC or LF reject coupling), whose record is longer than the check decodes (100 k points
+    read), SINGLE, the hardware average and the mask or zone unit. `acq.read_lead` reads the whole batch while it is on.
+    The fork yottabytesolutions/oos (release v0.2.2) keeps frames 0 and 1 this way by default once its settings stand.
+    Reason: the two frames are most of what this tree leaves out a second, while the fork leaves out none (DHO924S,
+    2026-12-10, records left out a second / used a second, Display Auto): 65 / 707 at 4 ch 10 us/div, 56 / 388 at
+    1 ch 100 us/div, 85 / 4,530 at 4 ch 1 us/div with Peak, 110 / 14,400 at 1 ch 5 ns/div. Kept, they would be
+    some +9 %, +14 %, +2 % and +1 % used records (assumed from those counts, **not yet measured** with this code).
+    The risk is the one frame 1 has (below): a pre-trigger part of older memory behind an edge at the trigger point
+    passes the edge check, which is why a long batch leaves frame 1 out unseen without the switch (unit 2026-11-19).
+    How often that happens in a long batch whose settings stand is **not yet verified on hardware**.
 - **Frame 1**, the first trigger after the arm, now and then holds a piece of older memory.
   - Without frame 0, every frame found off the trigger was frame 1: 27 of 330,000 frames (about 12,700 batches). With
     the trigger point 60 us to the right (pre 125 instead of 500), it was 61 of 350,000.

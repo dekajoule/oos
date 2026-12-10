@@ -1298,6 +1298,8 @@ mod menu_tests;
 #[cfg(test)]
 mod newest_counted_once_tests;
 #[cfg(test)]
+mod stop_mode_tests;
+#[cfg(test)]
 mod stop_tests;
 #[cfg(test)]
 mod tests;

@@ -265,3 +265,10 @@ stored references, menu changes and SCPI compute at once and fold into the same 
 the live ones average together. Auto RBW keeps the trace state when trigger jitter changes the record by one sample.
 If the thread disconnects, the next update computes in the frame loop. Without the thread (the default, host tests
 and the demo) every update computes at once.
+
+The live power rows use the same thread, job slot and budget (not yet verified on hardware). The frame loop copies
+the record's columns, the thread computes the rows (`power_rows`, the function the frame loop uses without the
+thread), and the frame loop shows them. A result is shown only while the mode, sources, reference voltage, line and
+switching frequency, channel settings, deskew, reference contents and capture are unchanged and no other rows were
+written since. The next record of a running acquisition is the same capture, so a result one record old is shown.
+A missing source clears the readings at once. `:POWer` queries measure the record itself.

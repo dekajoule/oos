@@ -419,7 +419,9 @@ impl Source {
     }
 
     /// Publish the acquisition identity and settings before releasing RUN, under the same lock as the hold.
-    /// A changed request invalidates records already queued for the preceding settings.
+    /// A changed request invalidates records already queued for the preceding settings. A release (RUN or SINGLE after
+    /// a STOP) is a new acquisition even with the settings unchanged: it moves the stamp too, so a record of the run
+    /// before that reaches the queue after it (the STOP's final read, a batch in flight) is not taken as one of it.
     pub fn hw_hold(
         &self,
         m: &mut Model,
@@ -438,10 +440,11 @@ impl Source {
                 return g.final_ack >= req && g.queue.is_empty();
             }
             let changed = request_moved(&g, m) || (g.want.is_some() && g.needs_raw != needs_raw);
-            if changed && g.stamp == m.hw_stamp {
+            let released = g.hold && !hold;
+            if (changed || released) && g.stamp == m.hw_stamp {
                 m.hw_stamp = m.hw_stamp.wrapping_add(1);
             }
-            if (g.hold && !hold) || (!hold && g.stamp != m.hw_stamp) {
+            if released || (!hold && g.stamp != m.hw_stamp) {
                 g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             }
             publish_hw(&mut g, m, Publish::Request);
@@ -456,11 +459,15 @@ impl Source {
         true
     }
 
-    /// The settings of `m` are not those the hardware was last asked for: the next step's `hw_hold` moves the stamp
-    /// for them (a request of the raw read aside). False off the hardware and before the first request.
+    /// The settings of `m` are not those the hardware was last asked for, or `m` runs while the hardware is still held
+    /// (a RUN the step has yet to take): the next step's `hw_hold` moves the stamp for them (a request of the raw read
+    /// aside). False off the hardware and before the first request.
     pub fn hw_request_moved(&self, m: &Model) -> bool {
         match self {
-            Source::Hw { shared, .. } => request_moved(&hw(shared), m),
+            Source::Hw { shared, .. } => {
+                let g = hw(shared);
+                request_moved(&g, m) || (g.want.is_some() && g.hold && m.run == RunState::Run)
+            }
             _ => false,
         }
     }
@@ -1168,30 +1175,21 @@ impl Phosphor {
         }
     }
 
-    /// Multiplies every count by f (0..1).
+    /// Multiplies every count by f (0..1), rounded down. Only the blocks of a map that hold a count are changed
+    /// (`oos_dsp::counts::decay_lit`, equal to the per-pixel reference): under timed persistence this runs on every
+    /// step with a record, over the maps of every channel.
     pub fn decay(&mut self, f: f32) {
         let k = (f.clamp(0.0, 1.0) * 65536.0) as u32;
-        if k >= 65536 {
-            return;
-        }
         for m in self.map.iter_mut() {
-            for x in m.iter_mut() {
-                if *x != 0 {
-                    *x = ((*x as u32 * k) >> 16) as u16;
-                }
-            }
+            oos_dsp::counts::decay_lit(m, k);
         }
     }
 
     /// Halves every count (non-zero counts stay >= 1, so rare hits survive): keeps the density ratios when the
-    /// counts approach saturation under long persistence.
+    /// counts approach saturation under long persistence. Over the blocks that hold a count, as `decay`.
     pub fn halve(&mut self) {
         for m in self.map.iter_mut() {
-            for x in m.iter_mut() {
-                if *x != 0 {
-                    *x = (*x >> 1).max(1);
-                }
-            }
+            oos_dsp::counts::halve_lit(m);
         }
     }
 
@@ -1293,11 +1291,12 @@ struct XKey {
     n: usize,
 }
 
-/// The point columns of `trace_columns` for one key: the columns, their floors, and whether they never decrease.
-type Columns = (Option<XKey>, Vec<f32>, Vec<i32>, bool);
+/// The point columns of `trace_columns` for one key: the columns, their floors, and where they never decrease the plan
+/// of the lines of the view (`oos_dsp::lines`).
+type Columns = (Option<XKey>, Vec<f32>, Vec<i32>, Option<oos_dsp::lines::Plan>);
 
 thread_local! {
-    static XS: std::cell::RefCell<Columns> = const { std::cell::RefCell::new((None, Vec::new(), Vec::new(), false)) };
+    static XS: std::cell::RefCell<Columns> = const { std::cell::RefCell::new((None, Vec::new(), Vec::new(), None)) };
 }
 
 /// The pixels of a trace on a `pw` x `ph` map, column by column: `put(column, first row, last row, weight)` for every
@@ -1355,18 +1354,20 @@ pub fn trace_columns(pw: usize, ph: usize, t: &Trace, cols: (i32, i32), mut put:
         XKey { t0: rec_t0.to_bits(), dt: dt.to_bits(), view: (view.0.to_bits(), view.1.to_bits()), pw, n: v.len() };
     XS.with(|xs| {
         let mut xs = xs.borrow_mut();
-        let (k, xs, floors, rising) = &mut *xs;
+        let (k, xs, floors, plan) = &mut *xs;
         if *k != Some(key) {
             xs.clear();
             xs.extend((0..v.len()).map(x_of));
             floors.clear();
             floors.extend(xs.iter().map(|x| x.floor() as i32));
-            *rising = xs.windows(2).all(|p| p[0] <= p[1]);
+            let rising = xs.windows(2).all(|p| p[0] <= p[1]);
+            *plan = rising.then(|| oos_dsp::lines::Plan::new(xs, floors));
             *k = Some(key);
         }
         // lines without the Z input: one rounding a column (`lines`), the same spans
-        if !m.dots.yt() && z.is_none() && *rising && lines::plain_rows(cy, ch.offset, k_y) {
-            lines::trace_lines((xs, floors), v, (c_lo, c_hi), hi, y_of, w0, &mut put);
+        let rows = oos_dsp::lines::Rows { cy, offset: ch.offset, k_y };
+        if let (false, true, Some(plan), true) = (m.dots.yt(), z.is_none(), plan.as_ref(), rows.plain()) {
+            lines::trace_lines(plan, v, rows, (c_lo, c_hi), hi, w0, &mut put);
         } else {
             trace_points(xs, t, (c_lo, c_hi), hi, y_of, wt, &mut put);
         }
@@ -1665,6 +1666,31 @@ mod tests {
         assert!(at(&r, 0, -0.9e-3) > 2.0);
         let mid = at(&r, 0, 0.0);
         assert!(mid > 0.8 && mid < 1.4, "{}", mid);
+    }
+
+    // Break it catches: a picture aged otherwise than count by count (a factor rounded or clamped otherwise, a factor
+    // of 1 or more that still changes the counts, a NaN factor not taken as 0, a map of a channel left out), or a
+    // halving that drops a rare hit.
+    #[test]
+    fn the_picture_ages_as_count_by_count() {
+        let m = Model { dots: Dots::Off, ..Model::default() };
+        let mut ph = Phosphor::new(970, 448);
+        let v: Vec<f32> = (0..3600).map(|k| (k as f32 * 0.01).sin() * 2.0).collect();
+        let window = m.time_per_div() as f64 * 10.0;
+        for (c, w) in [(0, 24), (1, 24 * 255), (3, 1)] {
+            ph.draw_ex(c, &m, (m.time_per_div(), m.delay), -window / 2.0, window / 3600.0, &v, w, None, false);
+        }
+        for f in [1.0, 2.0, 0.999, 0.5, 0.3, 1e-3, 0.0, f32::NAN] {
+            let mut want = ph.map.clone();
+            let k = (f.clamp(0.0, 1.0) * 65536.0) as u32;
+            want.iter_mut().for_each(|m| oos_dsp::counts::decay(m, k));
+            ph.decay(f);
+            assert!(ph.map == want, "decay by {f}");
+            // what is left of the traces, halved
+            want.iter_mut().for_each(|m| oos_dsp::counts::halve(m));
+            ph.halve();
+            assert!(ph.map == want, "halving after a decay by {f}");
+        }
     }
 }
 

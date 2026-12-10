@@ -218,6 +218,23 @@ under the table ("Not the same work"), so their ratios are not read as a speed-u
 `VECT` or `AUTO` sets the type after each view's `*RST`, for a like-for-like run against a build with another default;
 the result names it (`"display"`), and the restore sets the user's type back with the rest.
 
+Around the timed interval the tool also reads `:SYSTem:PIPeline:COUNt?`, `:SYSTem:PIPeline:STAGes?` and
+`:SYSTem:PIPeline:PICTures?` ([docs/scpi.md](scpi.md)) and stores both readings under `pipeline` in each run. From the
+payload at the end of the stages' answer it gives, over the interval, `payload_bytes_s`, `reads_s` and `records_s` (the
+frames read a second), and `link_share`, the bytes against 500 MB/s: PCIe Gen1 x2 as the DHO924S negotiates it
+([FPGA boot](protocols/fpga-boot.md)), after 8b/10b coding and before protocol overhead. SCPI does not tell the
+negotiated link, so a build that trains Gen2 x2 has twice the capacity and its share reads twice too high against this
+figure. From `:ACQuire:MDEPth?` over `:ACQuire:SRATe?` (the span of a record) and the acquired and shown records a
+second it gives both blind-time estimates of the [benchmark plan](draw-pipeline-plan.md#benchmark-plan), `acq_blind` and
+`shown_blind`, not clamped: below 0 the records overlap and the plan's assumption does not hold. A value the tool cannot
+give is `null`, never 0, with the reason under `pipeline_errors` (one line each) and on stderr: a query the scope
+refuses or answers in another format, a counter that goes back between the two readings (the levels, such as the
+pictures in flight, the latency percentiles and the minimum, median and maximum of the last pictures, may fall), a
+sample count or rate that changes in the interval, or a state line without its acquired or shown counter. The progress
+line of each view and `--compare` show these fields next to the others, three decimals below 1; a result from before
+them compares with `-` where it lacks one. They are not part of `--check`. Whether the counters answer and the figures
+are plausible against `acq_s` is for a run on a unit; the tool's tests run on the host only.
+
 Use `--triggered` to measure with Normal sweep on the same generator signal. Every repeat checks
 `:TRIGger:SWEep?` at the start and end of the timed interval. Both `acquired` and `used` must advance after
 settling. A missing or decreasing counter in any snapshot, a sweep other than Normal at either boundary, or a
@@ -327,6 +344,28 @@ tools/flicker-meter.py --compare main-1.json fix-1.json                         
 tools/flicker-meter.py --compare main-*.json --against fix-*.json               # medians, lowest and highest
 ```
 
+`--gate` adds a verdict line to a run, `flicker gate PASS` or `flicker gate FAIL:` with every reason, and exit 4 when a
+valid run fails it; without it the exit codes are as above. It judges what the maintainer set for the steadiness gate,
+from the records of the pictures, as `PICTures?` counts them (fields 9 to 18, [scpi.md](scpi.md)), and needs no
+screenshots:
+
+- the spread of the records a picture holds, over the pictures that were on time, below 1 % (standard deviation over the
+  mean, from the sums of fields 16 to 18 between the first answer and the last; `ontime_records_cv` in the JSON file);
+  a late picture holds the records of two batches and is left out;
+- the fewest records of a picture at least 0.9 of the median (`records_min_ratio`), from fields 12 and 13 of the last
+  answer: these are of the last 256 new pictures, the late ones included (a late picture has more records, so it cannot
+  lower the minimum);
+- fewer than 1 % of the steps late (`late` below 1 %).
+
+At least 256 pictures must have been on time in the run, so that the minimum and the median are of pictures of the run
+and the spread is judged over enough of them (at about 30 pictures a second, 10 s; the default 60 s is plenty); the
+counters see only the new pictures under minimum persistence, so another persistence gives none and fails with that
+reason. A failed or invalid run, a build whose answer lacks fields 16 to 18 and a figure the run does not have fail it,
+each named; an invalid or failed run keeps its exit code 1 or 3. The verdict line ends with the view it judged, the
+waveform type, the persistence and the sweep, because the tool sets nothing: the gate is to hold in Dots On and in Auto,
+so it is run once on each, with `--label` telling them apart, and one verdict covers one view. Whether a unit meets the
+thresholds is not part of the tool.
+
 Each step of the screen is counted once by `PICTures?` ([scpi.md](scpi.md)): new, kept (late or no batch), blank or
 unknown. Polled faster than the steps come (32.5 a second measured on a DHO924S with the GPU drawing, 2026-12-07;
 other units and views not measured), most polls see one step or none, which gives the sequence of picture kinds. The
@@ -337,6 +376,8 @@ figures of a run, one summary line and `figures` in the JSON file:
 | `flips` | the share of steps whose kind differs from the step before (new, kept, blank); a poll that saw steps of several kinds counts the fewest changes they need |
 | `ambiguous` | the share of steps seen in such a mixed poll: how far `flips` is a lower bound |
 | `new`, `late` | the shares of steps with a new picture, and of steps that kept the picture while a batch waited |
+| `on-time pictures`, `records/picture`, `records SD` | the new pictures under minimum persistence that were on time between the first answer and the last, the mean records a picture holds, and their spread as the standard deviation over the mean (`ontime_pictures`, `ontime_records_mean`, `ontime_records_cv`); `-` from a build without fields 16 to 18 of `PICTures?` |
+| `records min/median` | the fewest records over the median of the last 256 new pictures at the end of the run, late ones included (`records_min_ratio`; `records_min` and `records_median` in the file) |
 | `blank/min` | blank steps a minute: a picture with no waveform between drawn ones |
 | `new/s`, `new/s var` | new pictures a second, the mean and the variance over the whole seconds of the run |
 | `gap p95 ms`, `gap max ms` | the time between two new pictures, to the poll's resolution: a long gap is a visible stall |

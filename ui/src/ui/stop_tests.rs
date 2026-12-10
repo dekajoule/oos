@@ -367,8 +367,9 @@ fn run_after_stop_takes_no_frame_from_before() {
     ui.m.run = RunState::Run;
     ui.step(0.05);
     assert_eq!(seq(&ui), Some(2), "a frame acquired before the RUN became the first record of the run");
-    // what the thread acquires after the RUN is taken
-    shared.lock().unwrap().queue.push_back(frame(4));
+    // what the thread acquires after the RUN, under the identity the RUN published, is taken
+    let run = ui.m.hw_stamp;
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp: run, ..frame(4) });
     ui.step(0.05);
     assert_eq!(seq(&ui), Some(4));
     crate::deepmeas::force(None);
@@ -690,4 +691,49 @@ fn a_stop_view_read_again_keeps_the_trigger_of_the_last_run_picture() {
         assert!((got - moved).abs() < 1e-6, "after {after}: STOP view {got} samples from the point, RUN {moved}");
     }
     crate::deepmeas::force(None);
+}
+
+// Break it catches: a start edge that leaves the history or a hardware segment selected when segmented recording is
+// off (the next STOP then refuses the final raw frame), that discards the history records then, or that keeps the raw
+// frame of a record shown from playback, so that a STOP before a record of this run asks the hardware for a final
+// frame on behalf of the record played. A history record has no raw frame, a hardware segment's has one.
+#[test]
+fn starting_without_segments_leaves_playback_and_stop_takes_no_final_frame_of_it() {
+    use super::*;
+    // the screen's own frame loop, as on the host: the deposit workers of another test must not take the records
+    let _out = crate::drawpipe::keep_out();
+    let frame = |seq: u64| crate::board::Frame {
+        seq,
+        dt: 1e-9,
+        pre: 500,
+        ch: [vec![0.5; 1000], Vec::new(), Vec::new(), Vec::new()],
+        acq: (1e9, 1000),
+        ..Default::default()
+    };
+    for mode in [TrigMode::Auto, TrigMode::Single] {
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.segments = 0;
+        ui.m.run = RunState::Run;
+        shared.lock().unwrap().queue.push_back(frame(1));
+        ui.step(0.02);
+        ui.history_step(-1);
+        ui.step(0.02);
+        assert!(ui.history.pos.is_some());
+        // a hardware segment shown as an earlier recording left it: selected, with its view, stamps and raw frame
+        (ui.seg.pos, ui.seg.view, ui.seg.times) = (Some(3), Some(Default::default()), vec![Some(0.0)]);
+        let raw = crate::wave::Raw { frame: std::sync::Arc::new(frame(9)), i0: 0, i1: 8, t0: 0.0, conditioned: true };
+        ui.last[0].as_mut().unwrap().raw = Some(raw);
+        let n = ui.history.recs.len();
+        assert!(n > 0);
+        ui.m.trig_mode = mode;
+        ui.m.run = RunState::Run;
+        ui.step(0.02);
+        assert!(ui.history.pos.is_none() && ui.seg.pos.is_none(), "{mode:?}");
+        assert!(ui.seg.view.is_none() && ui.seg.times.is_empty(), "{mode:?}");
+        assert_eq!((ui.history.recs.len(), shared.lock().unwrap().seg.run), (n, 0), "{mode:?}");
+        // the record shown is still the one played, now without a raw frame: STOP has no frame of this run to finish
+        assert!(ui.last[0].as_ref().is_some_and(|r| r.raw.is_none()), "{mode:?}");
+        assert!(!ui.stop_wants_final(), "{mode:?}");
+    }
 }

@@ -1910,6 +1910,59 @@ fn the_newest_record_is_drawn_only_under_the_view_that_admitted_it() {
     }
 }
 
+// A claimed frame lost by a drawer must not contribute either of its Peak detect bounds.
+#[test]
+fn peak_pairs_with_a_dropped_frame_equal_the_surviving_records() {
+    let (w, h) = (970, 448);
+    let mut m = model(1e-6, false, false);
+    m.acq = AcqMode::Peak;
+    let (bytes, fb, mut s, mut p) = frames_of(1, 8000, 6, &|k, _, i| {
+        let centre = (i as f64 / 900.0).sin() * 0.25 + k as f64 * 0.18;
+        centre + if i % 2 == 0 { -0.15 } else { 0.15 }
+    });
+    p.rate = 625_000_000;
+    s.mode = oos_hal::dho::acq::Mode::Peak;
+    let f = Arc::new(crate::board::dho::hw::decode(&bytes[..fb], &s, &p, 0));
+    let window = m.time_per_div() as f64 * HDIV as f64;
+    let record = crate::wave::to_record(&f, &m, 3600, window, -window / 2.0);
+    assert!(record.peak && record.pairs);
+    let (all, ..) = reference(&bytes, fb, &s, &p, &m, w, h);
+    for gap in [0, 3, 5] {
+        let c = fresh();
+        let pipe = Pipe::start(0, false, c);
+        pipe.set_view(Some(&m), w, h);
+        pipe.declare_pool(TEST_POOL);
+        c.acquire(6);
+        let b = pipe.feed_batch(Box::new(Bytes(bytes.clone())), (fb, 0, 6, 0, 0), None, dec(&s, &p), None).unwrap();
+        let mut hp = Helper::default();
+        for i in 0..6 {
+            if i == gap {
+                // A second drawer claims this record but is refused a contribution buffer.
+                let (r, lease) = b.claim(1).unwrap();
+                assert_eq!(r, i..i + 1);
+                let v = pipe.view_now().0.unwrap();
+                let drawn = draw_range(&b, &lease, r, &v, (&mut None, &mut || None), &mut Frame::default(), 0);
+                assert_eq!(drawn, 0);
+            } else {
+                assert!(pipe.help(&mut hp));
+            }
+        }
+        assert!(!pipe.help(&mut hp));
+        pipe.help_done(&mut hp);
+        drop(b);
+        let mut got = Phosphor::new(w, h);
+        let n = pipe.merge(&mut got, None, &mut Renew::Keep, &mut [0; 4], &mut (0.0, 0.0));
+        Counters::add(&c.used, n.frames);
+        let survivors = [&bytes[..gap * fb], &bytes[(gap + 1) * fb..]].concat();
+        let (want, ..) = reference(&survivors, fb, &s, &p, &m, w, h);
+        assert!(want.map != all.map, "gap {gap} must affect the reference");
+        assert!(got.map == want.map, "gap {gap}");
+        assert_eq!(c.read(), (6, 5, 1));
+        assert_eq!((c.by_cause().0[Cause::NoBuffer as usize], c.by_cause().1), (1, 1));
+        assert_eq!(c.in_flight(|| 0, 0).total(), 0);
+    }
+}
+
 // The frame-loop tests of the newest record inside its batch (step 2a) and of the whole-batch barrier (step 3c).
 mod barrier;
 mod newest;

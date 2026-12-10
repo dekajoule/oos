@@ -54,6 +54,22 @@ pub const READ_BOUND_BYTES_PER_S: u64 = 200_000_000;
 /// (`hw::plan::FRAME1_CHECK_MAX`, `read_points`). A longer raw record leaves them out unchecked in a small batch; read
 /// as pairs it is short enough for the check (`gains`).
 pub const CHECKED_POINTS_MAX: u32 = 100_000;
+/// A played crop counts for `gains` when it leaves out at least this part of the record (1 / 8). At Auto depth
+/// Extended the crop is the screen and its margins (`crop`), about 67 % of the record (100 k -> 67 k at 1 ch
+/// 10 us/div, 100 us/div and 1 ms/div; 78 k with the margins of an eighth of a screen before, whose left-out 22 %
+/// raised the records used a second by 27 % at 10 us/div, `gains`). A crop of the screen held at the record's end
+/// leaves out less: at 1 ch 100 us/div, Auto depth Extended, a delay of 8 div puts the trigger point at the record's
+/// start and the crop holds 83,520 of the 100 k points (16 % left out; 89,062 with the wider margins, 11 %, which
+/// played almost the whole record compressed, where the whole record compressed lost, and stayed raw). At Auto depth
+/// Screen the screen and its margins hold 66,960 of 70,312 points (5 % left out), and the record stays raw.
+pub const CROP_LEFT_OUT_DIV: u32 = 8;
+/// Longest record (ns, all its points at its sample rate) whose played crop counts for `gains`. Cropped at k 15 on
+/// the DHO924S (2026-12-10, two runs each, records used a second, Display Auto): 1 ch 100 us/div (1.6 ms) 351-352
+/// against 321-323 raw, +9 %; 1 ch 200 us/div (3.2 ms) 163/161 against 161/161, +-0; 1 ch 1 ms/div (16 ms) 45-46
+/// against 46, +-0, with the pictures that hold a new record down from 96.6 % to 87-88 %. The fewer records a screen
+/// step (30.8 ms) holds, the less the smaller payload buys against a compressed batch's costs. 2 ms keeps the one
+/// record length that gained and leaves 3.2 ms raw.
+pub const CROP_RECORD_MAX_NS: u64 = 2_000_000;
 
 /// Whether the live compression gains for a record of `memsel` points per channel that a raw read carries at
 /// `raw_bytes_per_s` (2 bytes a sample of each played channel, `seq::frame_bytes`, times the sample rate), measured in
@@ -64,9 +80,21 @@ pub const CHECKED_POINTS_MAX: u32 = 100_000;
 ///   (2026-12-08) 1 ch 200 us/div acquired 226 records/s with it against 247 without, 100 us/div lost 2.3 %;
 /// - or the raw record is too long for the frame checks (`CHECKED_POINTS_MAX`): its pairs are checked, every sample
 ///   is not, so a small batch keeps frames 0 and 1 at the trigger point (1 ch 1 ms/div 1 M: 29 used of 29 against 19
-///   of 37, +53 %, though it acquired fewer).
-pub fn gains(raw_bytes_per_s: u64, memsel: u32) -> bool {
-    raw_bytes_per_s > READ_BOUND_BYTES_PER_S || memsel > CHECKED_POINTS_MAX
+///   of 37, +53 %, though it acquired fewer);
+/// - or the batch plays only a crop of its record (`played` points of each channel's `memsel`, `crop`, played window
+///   on), the crop leaves out at least `1 / CROP_LEFT_OUT_DIV` of the record, and the record lasts at most
+///   `CROP_RECORD_MAX_NS` (`record_ns`). The FPGA plays every sample of what it reads, pairs or not, and the losses
+///   above were of the whole record played: the crop cut 1 ch 10 us/div from 100 k to 78 k samples and raised the
+///   records used a second from 973 to 1,236 (DHO924S, 2026-12-09); cropped at k 15, 1 ch 100 us/div rose from 322
+///   to 351-352, 1 ms/div gained nothing (2026-12-10, ADR 0116).
+pub fn gains(raw_bytes_per_s: u64, memsel: u32, played: u32, record_ns: u64) -> bool {
+    let left_out = memsel.saturating_sub(played);
+    raw_bytes_per_s > READ_BOUND_BYTES_PER_S
+        || memsel > CHECKED_POINTS_MAX
+        // an eighth or more, not rounded down: `memsel` need not be a multiple of 8
+        || (left_out > 0
+            && u64::from(left_out) * u64::from(CROP_LEFT_OUT_DIV) >= u64::from(memsel)
+            && record_ns <= CROP_RECORD_MAX_NS)
 }
 
 /// Sets `enabled` for the calling thread (tests).
@@ -107,20 +135,35 @@ pub fn force_play_window(on: Option<bool>) {
 }
 
 /// The crop of a compressed record of `memsel` points with the trigger at point `pre`, a screen of `screen` points
-/// centred on point `centre` and factor `k`, as (first point, points): the screen with `screen / 8` points each side
-/// (at least `deep::MIN_MARGIN`), widened to `deep::MIN_MARGIN` points around the trigger point, the first point
-/// floored to a multiple of 8 x k (`seq::crop_ok`), inside the record. The margins hold the trigger search and the
-/// line into the screen's first and last columns: the software trigger takes an edge of the screen's set direction
-/// next to the hardware point, which the comparator puts within a few hundred samples of it (#580). None where the
-/// crop would not leave out at least one group of 8 x k samples.
+/// centred on point `centre` and factor `k`, as (first point, points): the screen with `crop_margin` pairs' points each
+/// side, widened to as many around the trigger point, the first point floored to a multiple of 8 x k
+/// (`seq::crop_ok`) and the length rounded up to whole groups of 8 x k samples (the FPGA sends whole groups of 8
+/// points, record-play.md 3.4), inside the record. None where the crop would not leave out at least one group of
+/// 8 x k samples. Every compressed record is read back to back with the next (no arming ahead), so its samples played
+/// set the records a second: margins of an eighth of a screen (at least 4096 samples) played 78,142 of the 100,000
+/// samples at 1 ch 10 us/div and none less at 4 ch 10 us/div, where these play about 67 k and 33 k.
 pub fn crop(screen: i64, memsel: i64, pre: i64, centre: i64, k: i64) -> Option<(i64, i64)> {
-    use super::deep::MIN_MARGIN;
-    let step = 8 * k.max(1);
-    let margin = (screen / 8).max(MIN_MARGIN);
-    let lo = (centre - screen / 2 - margin).min(pre - MIN_MARGIN).max(0) / step * step;
-    let hi = (centre + screen / 2 + margin).max(pre + MIN_MARGIN).min(memsel);
-    let n = hi - lo;
+    let k = k.max(1);
+    let step = 8 * k;
+    let margin = k * crop_margin(screen as f64 / k as f64);
+    let lo = (centre - screen / 2 - margin).min(pre - margin).max(0) / step * step;
+    let hi = (centre + screen / 2 + margin).max(pre + margin).min(memsel);
+    let n = ((hi - lo).max(0) + step - 1) / step * step;
+    let n = n.min(memsel - lo);
     (n >= step && n <= memsel - step).then_some((lo, n))
+}
+
+/// Points of a compressed frame that `crop` keeps beyond the screen on each side and around the trigger point, for a
+/// screen of `screen_points` points: what the drawing of a cropped frame reads beyond its screen. Its software trigger
+/// takes the near window alone (`wave::trig_near_only`, `compress::cropped` of the screen's side): `near_span` of the
+/// screen's column (`near_col`) each side of the hardware point, read with the smoothing (`compress::smooth_len`, at
+/// most 4 columns + 2 points on a map of at least a quarter of `NEAR_COLUMNS`), so the edge it takes, and with it the
+/// screen, moves at most that far; and a min/max pair (2 points) for the line into the first and last columns
+/// (`compress::deposit_pairs`). At 4,167 points (1 ch 10 us/div, k 15) that is 148 points, 2,220 samples.
+pub fn crop_margin(screen_points: f64) -> i64 {
+    use oos_dsp::edges::near::{near_col, near_span};
+    let col = near_col(screen_points);
+    (near_span(col) + 4 * col + 2 + 2) as i64
 }
 
 /// A crop played: (first point, points, k).
@@ -383,9 +426,9 @@ mod tests {
         assert_eq!(k_min(281_000), K_MIN_LARGE);
     }
 
-    // Break it catches: compression where the raw read keeps pace with the recording (1 ch 100 and 200 us/div, Auto
-    // depth: -2.3 and -11.5 % records used/s on the DHO924S), or a lost measured gain (1 ch 5, 10, 50 us/div, 2 ch
-    // 10 us/div, 1 ch 1 ms/div at 1 M points).
+    // Break it catches: compression where the raw read keeps pace with the recording and the whole record is played
+    // (1 ch 100 and 200 us/div, Auto depth: -2.3 and -11.5 % records used/s on the DHO924S), or a lost measured gain
+    // (1 ch 5, 10, 50 us/div, 2 ch 10 us/div, 1 ch 1 ms/div at 1 M points).
     #[test]
     fn gains_only_where_the_read_or_the_frame_check_is_the_bound() {
         // raw bytes a second: 2 x channels of the play x sample rate per channel; memsel per channel
@@ -400,8 +443,47 @@ mod tests {
             ("1 ch 1 ms/div 1 M", 2 * 62_500_000, 1_000_000, true),
         ];
         for (name, bytes, memsel, on) in views {
-            assert_eq!(gains(bytes, memsel), on, "{name}");
+            // whatever the record lasts: the first two reasons do not ask for it
+            assert_eq!(gains(bytes, memsel, memsel, 0), on, "{name}: the whole record played");
+            assert_eq!(gains(bytes, memsel, memsel, u64::MAX), on, "{name}: the whole record played");
         }
+    }
+
+    // Break it catches: the short slow records of Auto depth Extended left raw although their batch plays a crop of
+    // 78 % (1 ch 100 us/div: 351-352 records/s at k 15 against 321-323 raw on the DHO924S), a longer one compressed for
+    // its crop (200 us/div, 3.2 ms: +-0; 1 ms/div, 16 ms: no gain, fresh pictures 96.6 % -> 87-88 %), a crop that saves almost nothing
+    // counted as a gain (Auto depth Extended at a delay of 8 div, 89 % of the record: nearly the whole record
+    // compressed, which lost), or the edges of the share or of the record length moved.
+    #[test]
+    fn a_played_crop_gains_for_a_short_record_when_it_leaves_out_an_eighth() {
+        // raw bytes a second, record length: 100 k points at the view's rate
+        // 1 ch 100 us/div
+        let (bytes, ns) = (2 * 62_500_000, 1_600_000);
+        assert!(!gains(bytes, 100_000, 100_000, ns), "the whole record");
+        assert!(gains(bytes, 100_000, 78_125, ns), "the crop of Auto depth Extended");
+        assert!(!gains(bytes, 100_000, 89_062, ns), "Auto depth Extended, delay 8 div");
+        assert!(gains(bytes, 100_000, 87_022, ns), "Auto depth Extended, delay 7 div (13 % left out)");
+        let long = [
+            ("1 ch 200 us/div", 2 * 31_250_000, 3_200_000),
+            ("1 ch 500 us/div", 2 * 12_500_000, 8_000_000),
+            ("1 ch 1 ms/div", 2 * 6_250_000, 16_000_000),
+        ];
+        for (name, bytes, ns) in long {
+            assert!(!gains(bytes, 100_000, 78_125, ns), "{name}: a long record stays raw, cropped or not");
+        }
+        // the edges: an eighth of the record left out, and the record length (1 ch 100 us/div)
+        assert!(gains(bytes, 100_000, 100_000 - 100_000 / CROP_LEFT_OUT_DIV, ns));
+        assert!(!gains(bytes, 100_000, 100_000 - 100_000 / CROP_LEFT_OUT_DIV + 1, ns));
+        // a record that is no multiple of 8 (and not above CHECKED_POINTS_MAX): 12,499 of 99,999 is less than an
+        // eighth (rounded down, 99,999 / 8 is 12,499), 12,500 is not
+        assert!(!gains(bytes, 99_999, 99_999 - 12_499, ns), "12,499 of 99,999 left out");
+        assert!(gains(bytes, 99_999, 99_999 - 12_500, ns), "12,500 of 99,999 left out");
+        assert!(gains(bytes, 100_000, 78_125, CROP_RECORD_MAX_NS));
+        assert!(!gains(bytes, 100_000, 78_125, CROP_RECORD_MAX_NS + 1));
+        // nothing left out of a tiny record is no gain, and a view that gains already keeps its gain at any length
+        assert!(!gains(0, 0, 0, 0) && !gains(0, 7, 7, 0));
+        assert!(gains(2 * 625_000_000, 100_000, 100_000, u64::MAX));
+        assert!(gains(2 * 62_500_000, 1_000_000, 1_000_000, 16_000_000));
     }
 
     // Break it catches: compression back to opt-in (no line reads off), or a way back that no longer works
@@ -450,25 +532,50 @@ mod tests {
         assert!(on(Some("1"), "acq.play_window = off\n"), "OOS_PLAY_WINDOW=1 over the file: on");
     }
 
-    // Break it catches: a crop whose first point is off the 8 x k grid, that leaves out the screen, its margins or the
-    // trigger point, reaches past the record, or one that saves nothing.
+    // Break it catches: a crop whose first point is off the 8 x k grid, whose length ends inside a group of 8 points
+    // (the FPGA would leave out the last ones), that leaves out the screen, its margins or the trigger point, reaches
+    // past the record, or one that saves nothing; margins wider than the trigger search reaches (an eighth of a screen,
+    // at least 4096 samples, played 78,142 samples at 1 ch 10 us/div and no crop at 4 ch 10 us/div or 1 ch 5 us/div,
+    // where the records a second follow the samples played) or narrower (the screen of a frame whose edge the search
+    // found at the end of its near window would run past the crop).
     #[test]
     fn the_crop_holds_the_screen_its_margins_and_the_trigger() {
-        use super::super::deep::MIN_MARGIN;
-        // 1 ch 10 us/div: 100 k points at 625 MSa/s, a screen of 62 500, k 15
-        let (lo, n) = crop(62_500, 100_000, 50_000, 50_000, 15).unwrap();
-        assert_eq!(lo % 120, 0);
-        assert!(lo <= 50_000 - 31_250 - 7_812 && lo + n >= 50_000 + 31_250 + 7_812, "{lo} {n}");
-        assert!(lo + n <= 100_000 && n < 82_000, "{lo} {n}");
-        // a delay: the screen moves, the trigger point stays inside
-        let (lo, n) = crop(20_000, 100_000, 50_000, 70_000, 15).unwrap();
-        assert!(lo <= 50_000 - MIN_MARGIN && lo + n >= 70_000 + 10_000 + MIN_MARGIN && lo % 120 == 0, "{lo} {n}");
+        // the margin in points: the near window of the screen's column, the smoothing, a pair
+        let near = |points: f64| {
+            let col = oos_dsp::edges::near::near_col(points);
+            (oos_dsp::edges::near::near_span(col) + 4 * col + 4) as i64
+        };
+        assert_eq!((crop_margin(62_500.0 / 15.0), near(62_500.0 / 15.0)), (148, 148));
+        assert_eq!((crop_margin(20_000.0 / 15.0), crop_margin(1.0e6)), (88, 16 * 256 + 64 + 4 * 256 + 4));
+        let holds = |(lo, n): (i64, i64), (first, last): (i64, i64), k: i64, memsel: i64| {
+            assert!(lo % (8 * k) == 0 && (n % (8 * k) == 0 || lo + n == memsel), "{lo} {n}: the 8 x k grid");
+            assert!(lo <= first.max(0) && lo + n >= last.min(memsel) && lo + n <= memsel, "{lo} {n}: {first}..{last}");
+        };
+        // 1 ch 10 us/div: 100 k points at 625 MSa/s, a screen of 62 500, k 15: 148 points (2,220 samples) each side
+        let c = crop(62_500, 100_000, 50_000, 50_000, 15).unwrap();
+        assert_eq!(c, (16_440, 67_080));
+        holds(c, (50_000 - 31_250 - 2_220, 50_000 + 31_250 + 2_220), 15, 100_000);
+        // 4 ch 10 us/div: 35,156 points at 312.5 MSa/s, a screen of 31,250, k 7: 1,036 samples each side
+        let c = crop(31_250, 35_156, 17_578, 17_578, 7).unwrap();
+        assert_eq!(c, (896, 33_376));
+        holds(c, (17_578 - 15_625 - 1_036, 17_578 + 15_625 + 1_036), 7, 35_156);
+        // 1 ch 5 us/div: 70,312 points at 1.25 GSa/s, k 15
+        let c = crop(62_500, 70_312, 35_156, 35_156, 15).unwrap();
+        holds(c, (35_156 - 31_250 - 2_220, 35_156 + 31_250 + 2_220), 15, 70_312);
+        assert!(c.1 < 70_312 - 3_000, "{c:?}");
+        // a delay: the screen moves, the trigger point and its near window stay inside
+        let m = 15 * crop_margin(20_000.0 / 15.0);
+        let c = crop(20_000, 100_000, 50_000, 70_000, 15).unwrap();
+        holds(c, (50_000 - m, 70_000 + 10_000 + m), 15, 100_000);
         // at the end of the record
         let (lo, n) = crop(20_000, 100_000, 50_000, 95_000, 15).unwrap();
         assert_eq!(lo + n, 100_000);
+        // there the length is the record's rest, off the grid: the FPGA sends whole groups of 8 points
+        // (`seq::compressed_len`), which end where those of the whole record end, so the crop loses no point of it
+        assert_eq!(lo + n / 120 * 120, 100_000 / 120 * 120, "{lo} {n}");
         // the screen fills the record: no crop
         assert_eq!(crop(100_000, 100_000, 50_000, 50_000, 15), None);
-        assert_eq!(crop(62_500, 70_000, 35_000, 35_000, 15), None);
+        assert_eq!(crop(62_500, 64_000, 32_000, 32_000, 15), None);
     }
 
     #[test]

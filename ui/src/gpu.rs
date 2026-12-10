@@ -281,6 +281,8 @@ impl Ticket {
 
 #[cfg(target_os = "linux")]
 pub use imp::Gpu;
+#[cfg(target_os = "linux")]
+pub use imp::{Started, Starting};
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -289,7 +291,11 @@ mod imp {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// How long the helper has to answer its hello: it opens Mesa and the GPU first (a few hundred ms).
+    pub const START_DEADLINE: Duration = Duration::from_secs(10);
 
     pub struct Gpu {
         child: std::process::Child,
@@ -397,8 +403,18 @@ mod imp {
     }
 
     impl Gpu {
-        /// Starts the helper; it answers once it has a GPU context (a few hundred ms).
+        /// Starts the helper and waits for its answer (script mode: nothing else runs meanwhile).
         pub fn start(helper: &str) -> Result<Gpu, String> {
+            let mut s = Gpu::spawn(Command::new(helper), Instant::now())?;
+            s.g.wait(START_DEADLINE).map_err(|e| format!("start: {}", e))?;
+            Ok(s.g)
+        }
+
+        /// Starts the helper `cmd` and sends its hello at `now`; it answers once it has a GPU context. The frame loop
+        /// does not wait for that: it polls `Starting` once a frame (`Starting::poll`); the helper's socket is not among the
+        /// descriptors that end its wait, or an answer would end every wait at once until the next frame.
+        pub fn spawn(mut cmd: Command, now: Instant) -> Result<Starting, String> {
+            let helper = cmd.get_program().to_string_lossy().into_owned();
             let fd = unsafe { libc::memfd_create(c"oos-gpu".as_ptr(), libc::MFD_CLOEXEC) };
             if fd < 0 {
                 return Err(format!("memfd: {}", std::io::Error::last_os_error()));
@@ -413,7 +429,7 @@ mod imp {
                 return Err(format!("arena map: {}", std::io::Error::last_os_error()));
             }
             let (ours, theirs) = UnixStream::pair().map_err(|e| format!("socket: {}", e))?;
-            let child = std::process::Command::new(helper)
+            let child = cmd
                 .stdin(std::process::Stdio::from(OwnedFd::from(theirs)))
                 .stdout(std::process::Stdio::null())
                 .spawn()
@@ -422,7 +438,7 @@ mod imp {
             crate::placement::to_all_cores(child.id() as libc::pid_t);
             // its number: the scan-out buffers charged for its frames are released once it is reaped (scanout.rs)
             crate::scanout::HELPERS.start();
-            let mut g = Gpu {
+            let g = Gpu {
                 child,
                 sock: ours,
                 arena: arena as *mut u8,
@@ -440,9 +456,7 @@ mod imp {
             let h = Hello { magic: MAGIC, version: VERSION, kind: K_HELLO, pad: 0, arena_size: ARENA as u64 };
             send_fd(&g.sock, bytes(&h), Some(mem.as_raw_fd())).map_err(|e| format!("hello: {}", e))?;
             drop(mem);
-            // the helper opens Mesa and the GPU first
-            g.wait(Duration::from_secs(10)).map_err(|e| format!("start: {}", e))?;
-            Ok(g)
+            Ok(Starting { g, deadline: now + START_DEADLINE })
         }
 
         /// Targets from `n` on are the monitor's (2 unless set: the script's memory targets). The panel has three
@@ -822,6 +836,48 @@ mod imp {
         }
     }
 
+    /// A helper sent its hello and not answered yet. Dropped (the setting turned off, a failed start), the helper is
+    /// killed and reaped before the scan-out buffers charged for it are released, as for a running one.
+    pub struct Starting {
+        g: Gpu,
+        deadline: Instant,
+    }
+
+    /// Where a start is at `Starting::poll`.
+    pub enum Started {
+        Waiting(Starting),
+        Ready(Gpu),
+        Failed(String),
+    }
+
+    impl Starting {
+        /// The answer when it is there, without waiting for it; past the deadline at `now` a silent helper fails.
+        pub fn poll(mut self, now: Instant) -> Started {
+            let mut p = [libc::pollfd { fd: self.g.fd(), events: libc::POLLIN, revents: 0 }];
+            if crate::input::wait(&mut p, 0) > 0 {
+                // the answer is one message of 32 bytes, written at once: a short read is a broken helper
+                return match self.g.wait(Duration::from_millis(100)) {
+                    Ok(_) => Started::Ready(self.g),
+                    Err(e) => Started::Failed(format!("start: {}", e)),
+                };
+            }
+            if now >= self.deadline {
+                return Started::Failed(format!("start: no answer in {} s", START_DEADLINE.as_secs()));
+            }
+            Started::Waiting(self)
+        }
+
+        /// At the end of oos-ui: as `Gpu::stopping`.
+        pub fn stopping(self) -> crate::shutdown::Pending {
+            self.g.stopping()
+        }
+
+        #[cfg(test)]
+        fn pid(&self) -> libc::pid_t {
+            self.g.child.id() as libc::pid_t
+        }
+    }
+
     impl Drop for Gpu {
         fn drop(&mut self) {
             crate::clockfloor::gpu_helper(false);
@@ -831,6 +887,137 @@ mod imp {
                 crate::scanout::HELPERS.reap();
             }
             unsafe { libc::munmap(self.arena as *mut libc::c_void, ARENA) };
+        }
+    }
+
+    /// The start against fake helpers (`sh`): each answers, fails or exits when the test opens its FIFO, so nothing
+    /// depends on how fast the computer is; the time of the deadline is injected.
+    #[cfg(test)]
+    mod start_tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        struct Fake {
+            dir: PathBuf,
+        }
+
+        impl Fake {
+            /// A scratch directory with the FIFO `go` and the helper's reply with `status`.
+            fn new(status: u32) -> Fake {
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!("oos-gpu-start-{}-{}", std::process::id(), n));
+                std::fs::create_dir_all(&dir).unwrap();
+                assert!(Command::new("mkfifo").arg(dir.join("go")).status().unwrap().success());
+                let d = DoneMsg { magic: MAGIC, kind: K_DONE, status, ..DoneMsg::default() };
+                std::fs::write(dir.join("reply"), bytes(&d)).unwrap();
+                Fake { dir }
+            }
+
+            /// The helper: `script` with $1 the FIFO and $2 the reply; its stdin is the socket.
+            fn helper(&self, script: &str) -> Command {
+                let mut c = Command::new("sh");
+                c.args(["-c", script, "fake"]).arg(self.dir.join("go")).arg(self.dir.join("reply"));
+                c
+            }
+
+            /// Lets the helper go on (it waits for the FIFO's end), and waits until its socket is readable.
+            fn go(&self, s: &Starting) {
+                drop(std::fs::OpenOptions::new().write(true).open(self.dir.join("go")).unwrap());
+                let mut p = [libc::pollfd { fd: s.g.fd(), events: libc::POLLIN, revents: 0 }];
+                // a bound against a hang only: the event ends the wait
+                assert!(crate::input::wait(&mut p, 30_000) > 0);
+            }
+        }
+
+        impl Drop for Fake {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        const ANSWERS: &str = r#"cat "$1" >/dev/null; cat "$2" >&0; exec sleep 1000"#;
+        const SILENT: &str = "exec sleep 1000";
+
+        fn gone(pid: libc::pid_t) -> bool {
+            // a reaped child leaves no entry, a zombie still has one
+            !std::path::Path::new(&format!("/proc/{}", pid)).exists()
+        }
+
+        fn failed(s: Started) -> String {
+            match s {
+                Started::Failed(e) => e,
+                Started::Waiting(_) => panic!("still waiting"),
+                Started::Ready(_) => panic!("ready"),
+            }
+        }
+
+        fn waiting(s: Started) -> Starting {
+            match s {
+                Started::Waiting(s) => s,
+                Started::Ready(_) => panic!("ready"),
+                Started::Failed(e) => panic!("failed: {}", e),
+            }
+        }
+
+        #[test]
+        fn a_late_answer_within_the_deadline_starts_the_helper() {
+            let f = Fake::new(0);
+            let t0 = Instant::now();
+            let s = Gpu::spawn(f.helper(ANSWERS), t0).unwrap();
+            let s = waiting(s.poll(t0));
+            let s = waiting(s.poll(t0 + START_DEADLINE - Duration::from_millis(1)));
+            f.go(&s);
+            assert!(matches!(s.poll(t0 + START_DEADLINE - Duration::from_millis(1)), Started::Ready(_)));
+        }
+
+        #[test]
+        fn a_silent_helper_is_killed_and_reaped_at_the_deadline() {
+            let f = Fake::new(0);
+            let t0 = Instant::now();
+            let s = Gpu::spawn(f.helper(SILENT), t0).unwrap();
+            let pid = s.pid();
+            let reaped = crate::scanout::HELPERS.reaped();
+            let s = waiting(s.poll(t0 + START_DEADLINE - Duration::from_millis(1)));
+            assert!(!gone(pid));
+            assert!(failed(s.poll(t0 + START_DEADLINE)).contains("no answer"));
+            // reaped before the count that releases its scan-out charges moves
+            assert!(gone(pid));
+            assert!(crate::scanout::HELPERS.reaped() > reaped);
+        }
+
+        #[test]
+        fn an_error_answer_fails_the_start() {
+            let f = Fake::new(7);
+            let t0 = Instant::now();
+            let s = Gpu::spawn(f.helper(ANSWERS), t0).unwrap();
+            let pid = s.pid();
+            f.go(&s);
+            assert!(failed(s.poll(t0)).contains("helper error 7"));
+            assert!(gone(pid));
+        }
+
+        #[test]
+        fn a_helper_that_exits_before_answering_fails_the_start() {
+            let f = Fake::new(0);
+            let t0 = Instant::now();
+            let s = Gpu::spawn(f.helper(r#"cat "$1" >/dev/null; exit 3"#), t0).unwrap();
+            let pid = s.pid();
+            f.go(&s);
+            assert!(failed(s.poll(t0)).contains("no answer"));
+            assert!(gone(pid));
+        }
+
+        #[test]
+        fn a_start_given_up_kills_and_reaps_the_helper() {
+            // System > Graphics turned off while the helper starts: the frame loop drops its `Starting`
+            let f = Fake::new(0);
+            let t0 = Instant::now();
+            let s = Gpu::spawn(f.helper(SILENT), t0).unwrap();
+            let pid = s.pid();
+            let s = waiting(s.poll(t0));
+            drop(s);
+            assert!(gone(pid));
         }
     }
 }

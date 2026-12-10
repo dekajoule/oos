@@ -2,11 +2,13 @@
 # Copyright (C) 2026 OOS contributors
 # SPDX-License-Identifier: GPL-2.0-or-later
 # oos-conf KEY [DEFAULT]: the value of KEY in the system settings, for the scripts of the image (docs/network.md 6).
-# The image default /etc/oos/system.conf first (an image built for one unit, OOS_UNIT), then /oos/system.conf: the
-# last `key = value` line wins, also one with an empty value. `#` at the start of a line or after a space is a comment.
-# Prints DEFAULT (or nothing) when no file has the key.
+# The image default /etc/oos/system.conf first (an image built for one unit, OOS_UNIT), then the file oos-ui writes
+# (sysconf::default_path): /oos/system.conf with the data partition (/oos/setups is a directory), else the settings in
+# RAM, /tmp/oos-system.conf. The last `key = value` line wins, also one with an empty value. `#` at the start of a line
+# or after a space is a comment. Prints DEFAULT (or nothing) when no file has the key. OOS_CONF_FILES names other files.
+if [ -d /oos/setups ]; then user=/oos/system.conf; else user=/tmp/oos-system.conf; fi
 files=
-for f in ${OOS_CONF_FILES:-/etc/oos/system.conf /oos/system.conf}; do
+for f in ${OOS_CONF_FILES:-/etc/oos/system.conf $user}; do
 	[ -r "$f" ] && files="$files $f"
 done
 v=

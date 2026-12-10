@@ -8,6 +8,7 @@
 //! - `card`: the card layout, the image regions (`recovery` and the rollback slot in `backup`) and the boot magic.
 //! - `first`: the first install from the running stock system, without opening the scope.
 //! - `kexec`: the trial start of a new image by kexec, before recovery is written.
+//! - `reconcile`: at an ordinary start, the state checked against what `recovery` holds; `oos-update leave`.
 //! - here: the state file (/oos/update/state) and the operations `install`, `rollback`, `boot_started`, `judge`,
 //!   `confirm`.
 //!
@@ -32,12 +33,13 @@ pub mod inflate;
 pub mod kexec;
 pub mod output;
 pub mod pkg;
+pub mod reconcile;
 pub mod release;
 
 pub use card::Card;
 use card::{check_image, Region};
 use hash::{hex, unhex};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Default place of the state file (OOS data partition).
 pub const STATE_PATH: &str = "/oos/update/state";
@@ -56,26 +58,44 @@ pub fn release_keys() -> Vec<[u8; 32]> {
     pkg::parse_keys(RELEASE_KEYS)
 }
 
-/// Whether this scope installs only checked releases: `RELEASES_ONLY = on` in the system settings, read as `oos-conf`
-/// reads them: the image's defaults, then /oos/system.conf, the last line of the key wins. `OOS_CONF_FILES` names
-/// other files, as for `oos-conf`. Err when a settings file is there but cannot be read: the switch may be on in it,
-/// so the install is refused rather than taken as off (a missing file is the default, off).
+/// Whether this scope installs only checked releases: `RELEASES_ONLY = on` in the system settings (`conf_files`), the
+/// last line of the key wins. `OOS_CONF_FILES` names other files, as for `oos-conf`. Err when a settings file is there
+/// but cannot be read: the switch may be on in it, so the install is refused rather than taken as off (a missing file
+/// is the default, off).
 pub fn releases_only() -> Result<bool, String> {
-    let files = std::env::var("OOS_CONF_FILES").unwrap_or_else(|_| "/etc/oos/system.conf /oos/system.conf".into());
-    releases_only_in(&files)
+    match std::env::var("OOS_CONF_FILES") {
+        Ok(files) => releases_only_in(&files.split_whitespace().map(PathBuf::from).collect::<Vec<_>>()),
+        Err(_) => releases_only_in(&conf_files(Path::new("/"))),
+    }
 }
 
-/// `releases_only` with the files named in `files`, separated by blanks.
-fn releases_only_in(files: &str) -> Result<bool, String> {
+/// The settings files `releases_only` reads, under `root` (`/` on the scope): the image's defaults, then
+/// /oos/system.conf whenever it is there, then, without the data partition (`SETUPS_DIR` is no directory: oos-ui's
+/// `sysconf::default_path`), the settings in RAM, where oos-ui keeps them then. /oos/system.conf stays in the list
+/// without the data partition so that the switch fails closed: with /oos mounted but /oos/setups missing (its mkdir
+/// failed on a full or read-only file system) a switch set there still counts.
+fn conf_files(root: &Path) -> Vec<PathBuf> {
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    let mut files = vec![at(crate::CONF_IMAGE_PATH), at(crate::CONF_PATH)];
+    if !at(crate::SETUPS_DIR).is_dir() {
+        files.push(at(crate::CONF_TMP_PATH));
+    }
+    files
+}
+
+/// `releases_only` with the files `files`; a missing one is skipped.
+fn releases_only_in(files: &[PathBuf]) -> Result<bool, String> {
     let mut text = Vec::new();
-    for f in files.split_whitespace() {
+    for f in files {
         match std::fs::read_to_string(f) {
             Ok(t) => text.push(t),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(format!(
                     "{}: {}: cannot tell whether this scope installs only releases ({}): refused",
-                    f, e, RELEASES_ONLY
+                    f.display(),
+                    e,
+                    RELEASES_ONLY
                 ))
             }
         }
@@ -132,6 +152,9 @@ pub struct State {
     pub slot_owned: bool,
     /// Last start's counted payload, retained after success or failure for diagnosis.
     pub kexec_payload: Option<usize>,
+    /// The loader id of the image in `recovery` and the SHA-256 it belongs to (`reconcile::recovery`): while that
+    /// SHA-256 is `current`'s, an ordinary start that finds this id in the header reads no more of the image.
+    pub recovery_id: Option<([u8; 20], [u8; 32])>,
     /// Last thing that happened, one line.
     pub event: String,
 }
@@ -160,6 +183,11 @@ impl State {
                 "staged.release" => staged.3 = Some(v.to_string()),
                 "slot-owned" => s.slot_owned = v == "yes",
                 "kexec-payload" => s.kexec_payload = v.parse().ok(),
+                "recovery-id" => {
+                    s.recovery_id = v
+                        .split_once(' ')
+                        .and_then(|(id, sha)| Some((unhex(id)?.try_into().ok()?, unhex(sha.trim())?.try_into().ok()?)))
+                }
                 "trial" => s.trial = v.parse().ok(),
                 "mode" => s.persist = v == "persist",
                 "kexec" if !v.is_empty() => s.kexec = Some(v.into()),
@@ -191,6 +219,9 @@ impl State {
         }
         if let Some(n) = self.kexec_payload {
             t.push_str(&format!("kexec-payload {}\n", n));
+        }
+        if let Some((id, sha)) = &self.recovery_id {
+            t.push_str(&format!("recovery-id {} {}\n", hex(id), hex(sha)));
         }
         if let Some(n) = self.trial {
             t.push_str(&format!("trial {}\n", n));
@@ -280,6 +311,8 @@ impl Drop for Lock {
 
 /// `State::event` while the rollback slot is being written.
 const SLOT_WRITING: &str = "writing the rollback slot";
+/// How `State::event` begins while a rollback writes `recovery` (`reconcile::recovery` completes a cut one).
+const ROLLING_BACK: &str = "rolling back from ";
 
 pub fn lock(state_path: &Path) -> Result<Lock, String> {
     let f = lock_file(state_path)?;
@@ -459,9 +492,9 @@ fn install_locked(
     let old = st.current.clone();
     // stock for the next power-on while recovery is not a valid image (`Card::disarm_oos`); armed again below
     card.disarm_oos()?;
-    // recorded before the write: a failed or cut write leaves a state that names the new image on trial (a rollback or a
-    // new install repairs it)
+    // recorded before the write: a cut write leaves the new image named on trial (a rollback or install repairs it)
     st.current = Some(new.clone());
+    st.recovery_id = Some((info.id, new.sha256));
     st.trial = Some(0);
     st.event = format!("writing build {}", short(&new.build));
     st.save(state_path).map_err(io("writing the update state"))?;
@@ -740,14 +773,19 @@ fn rollback_locked(
             short(&prev.build)
         ));
     }
-    check_image(&b)?;
+    let info = check_image(&b)?;
     // the card decides, not the state: a cut write may have left something else there
     let (_, in_recovery) = card.read_image(Region::Recovery, prev.len as usize).map_err(io("reading recovery"))?;
     if in_recovery == prev.sha256 {
         r.say(format!("recovery already holds build {}", short(&prev.build)));
         if execute && (st.trial.is_some() || st.current.as_ref().map(|c| c.sha256) != Some(prev.sha256)) {
             st.current = Some(prev.clone());
+            st.recovery_id = Some((info.id, prev.sha256));
             st.trial = None;
+            // a repeat after a cut between the write and its state save finishes that rollback
+            if st.event.starts_with(ROLLING_BACK) {
+                st.event = format!("rolled back to {}: {}", short(&prev.build), reason);
+            }
             st.save(state_path).map_err(io("writing the update state"))?;
         }
         return Ok(r);
@@ -759,12 +797,13 @@ fn rollback_locked(
         return Ok(r);
     }
     // the state keeps naming the image and its trial until the write is done: a cut write stays a rollback to repeat
-    st.event = format!("rolling back from {} to {}", from, short(&prev.build));
+    st.event = format!("{}{} to {}", ROLLING_BACK, from, short(&prev.build));
     st.save(state_path).map_err(io("writing the update state (nothing written to the card)"))?;
     card.disarm_oos()?;
     card.write_image(Region::Recovery, &b)?;
     r.written = true;
     st.current = Some(prev.clone());
+    st.recovery_id = Some((info.id, prev.sha256));
     st.trial = None;
     st.event = format!("rolled back from {} to {}: {}", from, short(&prev.build), reason);
     st.save(state_path).map_err(io("writing the update state"))?;

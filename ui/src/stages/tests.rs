@@ -214,6 +214,22 @@ fn the_latency_is_a_tail_of_the_merged_batches() {
     assert!((20e-3..=25e-3).contains(&at(6)) && (200e-3..=250e-3).contains(&at(7)), "{}", a);
 }
 
+// Break it catches (the lock's trial, `board::dho::hw::plan::ReadCost::trial_read`): a late count that takes another
+// kind of picture, or steps that count a blank or a recording session's picture (no waveform to be late), or leave out
+// a step that kept its picture with no batch. New, late and no batch are the steps; blank and unknown are not.
+#[test]
+fn the_late_pictures_are_counted_against_the_steps_with_a_waveform() {
+    let p = Pictures::new();
+    assert_eq!(p.late_of(), (0, 0));
+    for (picture, n) in [(Picture::New, 40), (Picture::Late, 2), (Picture::NoBatch, 8), (Picture::Blank, 5)] {
+        (0..n).for_each(|_| p.add(picture, None));
+    }
+    p.add(Picture::Unknown, None);
+    assert_eq!(p.late_of(), (2, 50), "two late of fifty steps");
+    p.add(Picture::Late, None);
+    assert_eq!(p.late_of(), (3, 51), "a late one is a step too");
+}
+
 // Break it catches: records per picture lost past the recent ones (the sums), a median or extremes of more than the
 // recent pictures or of empty places, or the fields out of the order a reader of fields 9-15 expects.
 #[test]

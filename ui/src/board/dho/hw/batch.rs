@@ -8,9 +8,9 @@
 
 use super::decode::{codes_into, decode, decode_into, decode_with, la_record, POOL};
 use super::plan::{
-    deep_raw_settings, edge_check, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out,
-    frame1_left_out_unseen, frame1_off_trigger, prearm_keeps_replay, prearm_on, read_points, FIRST_LEFT_MAX_S,
-    FRAME1_CHECK_MAX,
+    deep_raw_settings, edge_check, frame0_check_wanted, frame0_drop, frame0_left_out, frame0_steady, frame1_left_out,
+    frame1_left_out_unseen, frame1_off_trigger, judged_as, prearm_keeps_replay, prearm_on, read_points, Edge,
+    FIRST_LEFT_MAX_S, FRAME1_CHECK_MAX,
 };
 use super::settings::raw_newest;
 use super::slow::Io;
@@ -37,8 +37,12 @@ pub(super) struct BatchRun {
     pub(super) la_fails: u32,
     /// the last raw read of a deep record's screen window for the measurements (deepmeas.rs)
     deep_last: Option<u64>,
-    read_with: Option<Settings>,
+    /// the settings of the last batch read, the frame count aside (`first_of_settings`, `stands`)
+    pub(super) read_with: Option<Settings>,
     first_left: bool,
+    /// the stamp of the last batch read whole and the stops of armed ranges (`Armed::stops`) before it (`acq.frame0 =
+    /// steady`, `stands`); None after a failed read or a configuration
+    pub(super) stood: Option<(u64, u64)>,
     /// the last raw read of the newest frame of a live-compressed batch (compress.rs, at most one per RAW_PERIOD), and
     /// one due after the batch went to the deposit workers (`reads`)
     comp_last: Option<u64>,
@@ -77,6 +81,7 @@ impl Default for BatchRun {
             deep_last: None,
             read_with: None,
             first_left: false,
+            stood: None,
             comp_last: None,
             raw_after: false,
             pool_made: 1,
@@ -114,6 +119,8 @@ impl BatchRun {
     ) {
         let Io { state, bar, c2h, clock, out, n: seq_n, stamp } = io;
         let Held { armed, avg, cores, guard } = held;
+        // the stops before this batch's own prearm: one in it makes the next batch one after a change
+        let stops = armed.stops;
         let (b, p, count, batch_ms) = (batch.0, *batch.1, batch.2, batch.3);
         guard.batch(false, false, unit_key(b, mask_map()));
         crate::board::policy::compress::note_batch_k(if raw_newest(b, &p) { b.compress } else { 1 });
@@ -126,12 +133,15 @@ impl BatchRun {
         armed.took(b, &p, count, stamp);
         let fb = seq::frame_bytes(b, &p);
         // decode before taking the lock: the UI must not wait for 100 k-point conversions;
-        // every recorded frame was read; in average mode only the newest goes to the screen
+        // every recorded frame was read but those the caller left out unseen (`lead`: the read-out started after them,
+        // `seq::unread_lead`; they are in no buffer, counted left out below); in average mode only the newest goes to
+        // the screen
         let shown = match after {
             Some(a) if !a.show => 0,
             _ => count,
         };
-        let avail = self.dma.data().len().checked_div(fb).map_or(0, |n| (shown as usize).min(n));
+        let lead = seq::unread_lead(b, count) as usize;
+        let avail = (self.dma.data().len().checked_div(fb).unwrap_or(0) + lead).min(shown as usize);
         let newest = (count > 0 && avail as u32 == count).then_some(*seq_n + avail as u64);
         self.fresh = Some((b.clone(), p, count, raw_frame.is_some(), stamp, newest));
         self.counters.acquire(avail as u64);
@@ -157,16 +167,13 @@ impl BatchRun {
         let raw_frame = raw_frame.filter(|_| avail as u32 == count);
         // frames left out by the acquisition's checks, and those the screen does not take (`queue` counts both)
         let mut left = Left::default();
-        // frame 0 of a small batch: kept when its edge is at the trigger point (issue #220), so a batch
-        // of two at 1 ms/div does not lose every other record
         let f0_drop = after.is_none() && frame0_drop();
-        let f0_edge = frame0_check_wanted(avail, f0_drop, read_points(b, &p))
-            .then(|| edge_check(&decode(&self.dma.data()[..fb], b, &p, 0), b));
-        let f0_left = frame0_left_out(avail, f0_drop, f0_edge);
+        let (judged, f0_left) = self.frame0((b, &p, (stamp, stops)), (avail, fb, lead), f0_drop);
         let (share, raw_frame) = match pipe {
             Some(x) => {
                 let newest = *seq_n + avail as u64;
-                (Some(self.share(x, (b, &p, stamp, newest), (avail, fb, f0_left), raw_frame, (out, cores))), None)
+                let batch = (avail, fb, f0_left, lead, judged);
+                (Some(self.share(x, (b, &p, stamp, newest), batch, raw_frame, (out, cores))), None)
             }
             None => (None, raw_frame),
         };
@@ -178,9 +185,9 @@ impl BatchRun {
                 // one stray frame of 7,075 in batch mode was frame 0 of its batch), unless its edge
                 // check kept it; a frame 1 off the trigger takes frame 0 with it (the workers take a
                 // run of frames); frame 1 itself is counted here only when the workers hold it
-                left.filtered = s.first;
+                left.filtered = s.first + lead;
                 if s.f1_off && avail > 2 {
-                    frame1_left_out(frame1_left_out_unseen(avail, true));
+                    frame1_left_out(frame1_left_out_unseen(judged, true));
                 }
                 if s.lends() && swap.is_none() {
                     // not funded: the share the workers would draw (the newest drawn by the screen instead) left out
@@ -188,24 +195,13 @@ impl BatchRun {
                     s.newest.drawn = false;
                 }
                 if let Some(next) = swap {
-                    let full = std::mem::replace(&mut self.dma, next);
-                    let ((bs, ps), (cs, cp)) = ((b.clone(), p), (b.clone(), p));
-                    let codes: crate::board::pipe::CodesInto =
-                        Arc::new(move |c: &[u8], f: &mut Frame| codes_into(c, &cs, &cp, 0, f));
-                    pipe.feed(crate::board::pipe::Feed {
-                        raw: Box::new(full),
-                        fb,
-                        first: s.first,
-                        frames: s.end,
-                        stamp,
-                        // the newest frame (avail - 1) has the number `seq_n`
-                        seq0: *seq_n + 1 - avail as u64,
-                        newest: s.admitted.map(|g| (avail - 1, g)),
-                        decode: Arc::new(move |c: &[u8], f: &mut Frame| decode_into(c, &bs, &ps, 0, f)),
-                        codes: Some(codes),
-                        pool: POOL,
-                        reservation: std::mem::take(&mut self.reserved),
-                    });
+                    // the newest frame (avail - 1) has the number `seq_n`; the buffer starts after the unread frames
+                    let at = (
+                        s.first..s.end,
+                        *seq_n + 1 - (avail - lead) as u64,
+                        s.admitted.map(|g| ((avail - lead).saturating_sub(1), g)),
+                    );
+                    self.feed(pipe, next, (b, &p, stamp), fb, at);
                 }
                 // two frames: the newest is frame 1
                 if avail == 2 && s.f1_off {
@@ -217,20 +213,23 @@ impl BatchRun {
                 }
             }
             _ => {
+                // the frames the read left out are numbered as the others, and the buffer holds the rest
+                *seq_n += lead as u64;
                 let (all, l) = self.decoded(
                     (b, &p, stamp),
-                    (avail, fb, f0_left, f0_drop),
+                    (avail - lead, fb, f0_left, f0_drop && lead == 0, judged),
                     after.is_some(),
                     raw_frame,
                     seq_n,
                     (out, cores),
                 );
-                left = l;
+                left = Left { filtered: l.filtered + lead, ..l };
                 all
             }
         };
         self.raw_after_feed((state, bar, c2h), clock, out, (b, &p, count), cores, frames.last_mut());
         left.filtered += self.first_of_settings(&mut frames, (b, &p), avail, after.is_some());
+        self.stood = (count > 0 && avail as u32 == count && after.is_none()).then_some((stamp, stops));
         if after.is_some_and(|a| a.clear) {
             if let Err(e) = execute::<P>(&state.avg_clear_steps(), bar, None, c2h, lines, clock) {
                 report(out, format!("average clear: {}", e));
@@ -248,7 +247,40 @@ impl BatchRun {
             self.single_done = Some(stamp);
             self.single_wait = Some((stamp, clock.now_us()));
         }
+        // what the screen was given of the batch, after every check above (the edge checks of frames 0 and 1
+        // included), counted in the lock's trial with the screen's pictures so far
+        let given = (left.given(avail) as u32, crate::stages::pictures().late_of());
+        armed.read.trial_read(stamp, clock.now_us(), given);
         queue(out, (frames, kept), count, left, self.counters);
+    }
+
+    /// The batch just read, in the buffer `next` took the place of, to the workers `pipe`: the frames `range` of it,
+    /// the number of its first frame and its newest frame with the view generation that admitted it.
+    fn feed(
+        &mut self,
+        pipe: &dyn crate::board::pipe::Workers,
+        next: DmaBuf,
+        (b, p, stamp): (&Settings, &hz::Params, u64),
+        fb: usize,
+        (range, seq0, newest): (std::ops::Range<usize>, u64, Option<(usize, u64)>),
+    ) {
+        let full = std::mem::replace(&mut self.dma, next);
+        let ((bs, ps), (cs, cp)) = ((b.clone(), *p), (b.clone(), *p));
+        let codes: crate::board::pipe::CodesInto =
+            Arc::new(move |c: &[u8], f: &mut Frame| codes_into(c, &cs, &cp, 0, f));
+        pipe.feed(crate::board::pipe::Feed {
+            raw: Box::new(full),
+            fb,
+            first: range.start,
+            frames: range.end,
+            stamp,
+            seq0,
+            newest,
+            decode: Arc::new(move |c: &[u8], f: &mut Frame| decode_into(c, &bs, &ps, 0, f)),
+            codes: Some(codes),
+            pool: POOL,
+            reservation: std::mem::take(&mut self.reserved),
+        });
     }
 
     /// A buffer to read the next batch into while `x` have this one: one back from them, else one more while fewer
@@ -276,7 +308,7 @@ impl BatchRun {
         &self,
         pipe: &dyn crate::board::pipe::Workers,
         (b, p, stamp, seq): (&Settings, &hz::Params, u64, u64),
-        (avail, fb, f0_left): (usize, usize, bool),
+        (avail, fb, f0_left, lead, judged): (usize, usize, bool, usize, usize),
         raw_frame: Option<Frame>,
         (out, cores): (&crate::board::HwShared, &mut crate::board::dho::cores::Cores),
     ) -> Share {
@@ -284,7 +316,7 @@ impl BatchRun {
             Some(f) => Frame { stamp, seq, ..f },
             None => {
                 let mc = lock(out).cores;
-                let last = &self.dma.data()[(avail - 1) * fb..avail * fb];
+                let last = &self.dma.data()[(avail - lead).saturating_sub(1) * fb..(avail - lead) * fb];
                 Frame { stamp, ..decode_with(last, b, p, seq, mc.then_some(cores)) }
             }
         };
@@ -295,15 +327,17 @@ impl BatchRun {
             && match avail {
                 2 => frame1_off_trigger(&newest, b),
                 a => {
-                    frame1_left_out_unseen(a, true)
+                    frame1_left_out_unseen(judged, true)
                         || (a > 2
                             && read_points(b, p) <= FRAME1_CHECK_MAX
                             && frame1_off_trigger(&decode(&self.dma.data()[fb..2 * fb], b, p, 0), b))
                 }
             };
-        let first = (f0_left || f1_off) as usize + (f1_off && avail > 2) as usize;
+        // the frames the read left out are not in the buffer: the workers' range starts at its first frame
+        let first = if lead > 0 { 0 } else { (f0_left || f1_off) as usize + (f1_off && avail > 2) as usize };
         let admitted = admit_newest(pipe, &mut newest, !(avail == 2 && f1_off));
-        let end = if admitted.is_some() { avail } else { avail - 1 };
+        let held = avail - lead;
+        let end = if admitted.is_some() { held } else { held.saturating_sub(1) };
         Share { newest, f1_off, first, end, admitted }
     }
 
@@ -438,7 +472,7 @@ impl BatchRun {
     fn decoded(
         &mut self,
         (b, p, stamp): (&Settings, &hz::Params, u64),
-        (avail, fb, f0_left, f0_drop): (usize, usize, bool, bool),
+        (avail, fb, f0_left, f0_drop, judged): (usize, usize, bool, bool, usize),
         averaged: bool,
         raw_frame: Option<Frame>,
         seq_n: &mut u64,
@@ -478,16 +512,48 @@ impl BatchRun {
         // frame 1 without its edge at the trigger point: left out too, whether frame 0 before it was
         // left out or kept by its edge check (`all` starts at frame `skip`)
         let at1 = (f0_drop && avail > 1 && skip <= 1).then(|| 1 - skip);
-        let off = |f: &Frame| frame1_left_out_unseen(avail, f0_drop) || frame1_off_trigger(f, b);
+        let off = |f: &Frame| frame1_left_out_unseen(judged, f0_drop) || frame1_off_trigger(f, b);
         if let Some(i) = at1.filter(|&i| all.get(i).is_some_and(off)) {
             all.remove(i);
-            frame1_left_out(frame1_left_out_unseen(avail, f0_drop));
+            frame1_left_out(frame1_left_out_unseen(judged, f0_drop));
             left.filtered += 1;
         }
         if let (Some(r), Some(last)) = (raw_frame.filter(|_| !all.is_empty()), all.last_mut()) {
             *last = Frame { stamp, seq: last.seq, ..r };
         }
         (all, left)
+    }
+
+    /// Frame 0 of the batch just read (`avail` frames of `fb` bytes, the first `lead` left unread), with the rule of #5
+    /// on (`drop`): the size the rules judge the batch by (`plan::judged_as`), and whether frame 0 is left out. Frame 0
+    /// of a small batch is kept when its edge is at the trigger point (issue #220), so a batch of two at 1 ms/div does
+    /// not lose every other record. With `acq.frame0 = steady` a long batch whose settings stand is judged as a short
+    /// one: frames 0 and 1 get the edge checks instead of being left out unseen; a trigger the check cannot judge keeps
+    /// the rule of #5 for the whole batch. Its frame 0 is out of the buffer already where the read left it unread.
+    fn frame0(
+        &self,
+        (b, p, at): (&Settings, &hz::Params, (u64, u64)),
+        (avail, fb, lead): (usize, usize, usize),
+        drop: bool,
+    ) -> (usize, bool) {
+        let stood = drop && lead == 0 && self.stands(b, at);
+        let edge = frame0_check_wanted(judged_as(avail, stood), drop, read_points(b, p))
+            .then(|| edge_check(&decode(&self.dma.data()[..fb], b, p, 0), b));
+        let judged = judged_as(avail, stood && edge.is_some_and(|e| e != Edge::Unchecked));
+        (judged, lead == 0 && frame0_left_out(judged, drop, edge))
+    }
+
+    /// Whether the settings `b` of the batch just read under the stamp and stops `at` (`stood`) stand for
+    /// `acq.frame0 = steady` (`plan::judged_as`): the switch is on, the batch before was read whole under the same
+    /// stamp and settings (the frame count aside, `first_of_settings`) with no stop of an armed range since, and the batch is no SINGLE and has no mask or zone unit, whose frames the
+    /// FPGA judges as it plays them.
+    fn stands(&self, b: &Settings, at: (u64, u64)) -> bool {
+        frame0_steady()
+            && !b.single
+            && b.hwmask.is_none()
+            && b.hwzone.is_none()
+            && self.stood == Some(at)
+            && self.read_with.as_ref().is_some_and(|w| *w == Settings { frames: 0, ..b.clone() })
     }
 
     /// The first batch with new settings, of one frame (a deep record): that frame is frame 0, which the FPGA
@@ -655,6 +721,16 @@ pub(super) struct Left {
 }
 
 impl Left {
+    /// Every frame left out.
+    fn out(&self) -> usize {
+        self.not_taken + self.filtered + self.no_buffer
+    }
+
+    /// Of `avail` frames, those given to the screen or the workers (the lock's trial, `ReadCost::trial_read`).
+    pub(super) fn given(&self, avail: usize) -> usize {
+        avail.saturating_sub(self.out())
+    }
+
     /// Of `avail` frames the screen takes the newest `take`; `stale` (0 or 1) says frame 0 is left out on its own. A
     /// frame 0 among the ones not taken counts as not taken.
     fn split(avail: usize, take: usize, stale: usize) -> Left {
@@ -686,8 +762,7 @@ fn queue(out: &crate::board::HwShared, batch: Kept, count: u32, left: Left, c: &
     // the ones left out above, the ones the screen does not take, the oldest of a full queue
     use crate::board::pipe::Cause;
     g.decoded += count as u64;
-    let out = left.not_taken + left.filtered + left.no_buffer;
-    g.dropped += out as u64;
+    g.dropped += left.out() as u64;
     c.exclude(Cause::NotTaken, left.not_taken as u64);
     c.exclude(Cause::Filtered, left.filtered as u64);
     c.exclude(Cause::NoBuffer, left.no_buffer as u64);
@@ -725,7 +800,7 @@ fn queue(out: &crate::board::HwShared, batch: Kept, count: u32, left: Left, c: &
     }
     // the batch's frames are queued or counted left out: none of them is the thread's any more (those fed to the
     // workers left its intake when they were fed)
-    crate::board::pipe::Counters::leave(&c.intake, (read - fed + out) as u64);
+    crate::board::pipe::Counters::leave(&c.intake, (read - fed + left.out()) as u64);
     drop(g);
 }
 
