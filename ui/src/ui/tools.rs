@@ -243,13 +243,20 @@ impl Ui {
                 // that of the last raw record (`measure_rec` in the step's hold) between the pair records
                 let shown = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
                 if crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown) {
-                    // before the first raw record Max, Min and Pk-pk still come from the pairs
+                    // before the first raw record Max, Min and Pk-pk still come from the pairs; what the pairs do not
+                    // keep (`framestats::pairs_keep`) never does
                     let held = self.ana_get(channel, k);
-                    if held.is_finite() || crate::framestats::needs_samples(k) {
+                    if held.is_finite() || !crate::framestats::pairs_keep(k) {
                         return held;
                     }
                 }
                 if crate::framestats::needs_samples(k) {
+                    return f64::NAN;
+                }
+                // a deep record's pairs, read without its raw window (`deepmeas::want` asks for that only
+                // for the rows shown): each pair spans many samples, so what the pairs do not keep comes out wrong,
+                // not as no value (a 1 MHz square at 10 Mpts and 1 ms/div, unit 2026-12-09)
+                if !crate::framestats::pairs_keep(k) && shown.is_some_and(crate::deepmeas::deep_pairs) {
                     return f64::NAN;
                 }
             }

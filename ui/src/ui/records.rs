@@ -517,8 +517,12 @@ impl Ui {
         let pending = self.meas_bg.pending.take();
         let stats = pending.as_ref().map_or(self.meas_bg.want_epoch, |p| p.1);
         let Some(rec) = pending.as_ref().map(|p| &p.0).or(self.last[0].as_ref()) else { return };
-        // a held pair record (deepmeas.rs) is never measured: the measurement stays that of the last raw one
-        if crate::deepmeas::hold(&self.m, rec.raw.as_ref().map(|r| &*r.frame)) {
+        // a held pair record (deepmeas.rs, and the live compression's, compress.rs) is never measured: the measurement
+        // stays that of the last raw one. With the live compression's left out, the worker measured the pairs shown
+        // when a raw record's request was still open, and their frequency replaced the raw record's (unit 2026-12-09,
+        // 1 MHz at 1 Mpts and 1 ms/div: 1.02 to 1.07 MHz or 9.9E37 two queries in three)
+        let shown = rec.raw.as_ref().map(|r| &*r.frame);
+        if crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown) {
             return;
         }
         let env: [bool; NCH] = std::array::from_fn(|c| self.meas_on_pairs(rec, c));
