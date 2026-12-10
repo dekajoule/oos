@@ -55,10 +55,10 @@ fn zoom_windows_preserve_line_pixels_and_dot_weights() {
             let mut samples = vec![0.0; layout.len(&bytes)];
             let n = samples.len();
             lane_volts_into(&bytes, layout, 0..n, SCALE, &mut samples);
-            // Relative to a quarter-pixel overview, these are integer and fractional zoom factors (spacings of
+            // Relative to a quarter-pixel overview, these are integer and fractional zoom factors (spacings of 0.25,
             // 0.625 and 1.5 pixels among them), including sparse views. Dyadic coordinates give exact boundary
             // positions in both projections.
-            for zoom in [2.0, 2.5, 3.5, 4.0, 5.5, 6.0, 8.0] {
+            for zoom in [1.0, 2.0, 2.5, 3.5, 4.0, 5.5, 6.0, 8.0] {
                 // Left end (record begins within the window), interior (both edges clipped), right end (including
                 // the partial final interleave group), and an interior window one column wide.
                 for (ti, x0, width) in
