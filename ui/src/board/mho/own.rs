@@ -482,8 +482,8 @@ fn supplies_off() -> String {
     .unwrap_or_else(|e| e)
 }
 
-/// The FPGA's zone looked at once a second at most (`board::check_fpga_zone`): Err when the fan no longer follows the
-/// FPGA or it reaches its hot trip.
+/// The zone the fan follows looked at once a second at most (`board::fan_zone`, `board::check_zone`): Err when the fan
+/// no longer follows it or it reaches its limit.
 fn zone_watch() -> impl FnMut() -> Result<(), String> {
     use oos_hal::mho::board;
     let mut last: Option<std::time::Instant> = None;
@@ -492,7 +492,8 @@ fn zone_watch() -> impl FnMut() -> Result<(), String> {
             return Ok(());
         }
         last = Some(std::time::Instant::now());
-        board::check_fpga_zone(&board::fpga_zone(std::path::Path::new("/sys/class/thermal"))).map(drop)
+        let (name, z) = board::fan_zone(std::path::Path::new("/sys/class/thermal"));
+        board::check_zone(name, &z).map(drop)
     }
 }
 

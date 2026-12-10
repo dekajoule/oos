@@ -407,16 +407,17 @@ fn self_test(scope: &mut ff::Scope, io: &mut bu::FirstIo, v: &ff::View) -> Resul
     Ok((frames, us))
 }
 
-/// The FPGA's thermal zone, looked at every `ZONE_POLL_MS` until it has a reading or `ZONE_LIMIT_MS` passed, then
-/// checked (`board::check_fpga_zone`): the start goes on only when the fan follows the FPGA.
+/// The zone the fan follows (`board::fan_zone`: the FPGA's, or the CPU's in OOS's kernel, which has no FPGA zone),
+/// looked at every `ZONE_POLL_MS` until it has a reading or `ZONE_LIMIT_MS` passed, then checked
+/// (`board::check_zone`): the start goes on only when the fan follows that zone and it is below its limit.
 fn wait_zone() -> Result<String, String> {
     let dir = Path::new("/sys/class/thermal");
     let t = Instant::now();
     loop {
-        let z = board::fpga_zone(dir);
+        let (name, z) = board::fan_zone(dir);
         let reading = matches!(z, board::FpgaZone::Reading { .. });
         if reading || t.elapsed() >= Duration::from_millis(ZONE_LIMIT_MS) {
-            return board::check_fpga_zone(&z).map_err(|e| format!("{} within {} s of PCIe", e, ZONE_LIMIT_MS / 1000));
+            return board::check_zone(name, &z).map_err(|e| format!("{} within {} s of PCIe", e, ZONE_LIMIT_MS / 1000));
         }
         std::thread::sleep(Duration::from_millis(ZONE_POLL_MS));
     }

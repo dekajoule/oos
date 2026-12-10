@@ -61,8 +61,27 @@ pub const FAN_DEVICE: &str = "pwm-fan";
 /// The governor that drives the fan from the zone's active trips.
 pub const GOVERNOR: &str = "step_wise";
 
+/// The CPU's thermal zone: in OOS's own kernel (not the FPGA zone's) the fan follows it, through its active trips with
+/// the `step_wise` governor that `oos-board early` gives it (docs/mho.md, "Fan"); its limit is its `critical` trip.
+pub const CPU_ZONE: &str = "cpu-thermal";
+
 /// The FPGA's zone under `dir` (`FPGA_ZONE`, the first of that type).
 pub fn fpga_zone(dir: &Path) -> FpgaZone {
+    zone_of(dir, FPGA_ZONE, &["hot"])
+}
+
+/// The zone the fan follows and its name: the FPGA's where the kernel registers one, else the CPU's (`CPU_ZONE`, its
+/// `hot` or else `critical` trip as the limit). OOS's kernel has no FPGA zone: there the fan follows the SoC, as in the
+/// start from a snapshot.
+pub fn fan_zone(dir: &Path) -> (&'static str, FpgaZone) {
+    match fpga_zone(dir) {
+        FpgaZone::Absent => (CPU_ZONE, zone_of(dir, CPU_ZONE, &["hot", "critical"])),
+        z => (FPGA_ZONE, z),
+    }
+}
+
+/// The first zone of type `name` under `dir`, its limit the first trip of the first of `limits` types it has.
+fn zone_of(dir: &Path, name: &str, limits: &[&str]) -> FpgaZone {
     let mut zones: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -70,7 +89,7 @@ pub fn fpga_zone(dir: &Path) -> FpgaZone {
         .filter_map(|e| {
             let n: u32 = e.file_name().to_str()?.strip_prefix("thermal_zone")?.parse().ok()?;
             let ty = std::fs::read_to_string(e.path().join("type")).ok()?;
-            (ty.trim() == FPGA_ZONE).then(|| (n, e.path()))
+            (ty.trim() == name).then(|| (n, e.path()))
         })
         .collect();
     zones.sort();
@@ -78,8 +97,12 @@ pub fn fpga_zone(dir: &Path) -> FpgaZone {
     let read = |f: &str| std::fs::read_to_string(z.join(f)).ok().map(|t| t.trim().to_string());
     let milli = |f: &str| read(f).and_then(|t| t.parse::<i64>().ok()).map(|m| m as f32 / 1000.0);
     let Some(celsius) = milli("temp") else { return FpgaZone::NoReading };
-    let hot = (0..16).find_map(|k| {
-        (read(&format!("trip_point_{}_type", k))? == "hot").then(|| milli(&format!("trip_point_{}_temp", k))).flatten()
+    let hot = limits.iter().find_map(|kind| {
+        (0..16).find_map(|k| {
+            (read(&format!("trip_point_{}_type", k))? == *kind)
+                .then(|| milli(&format!("trip_point_{}_temp", k)))
+                .flatten()
+        })
     });
     let fan = (0..64).any(|k| read(&format!("cdev{}/type", k)).as_deref() == Some(FAN_DEVICE));
     FpgaZone::Reading {
@@ -94,23 +117,33 @@ pub fn fpga_zone(dir: &Path) -> FpgaZone {
 /// Whether an acquisition may start, or go on, with the FPGA's zone `z`: a reading, the zone enabled and governed by
 /// `GOVERNOR`, the fan bound to it, a valid `hot` trip and the reading below it. Err says what is missing.
 pub fn check_fpga_zone(z: &FpgaZone) -> Result<String, String> {
+    check_zone(FPGA_ZONE, z)
+}
+
+/// `check_fpga_zone` for the zone `name` (`fan_zone`); for the CPU's the Ok text says that the fan follows the CPU.
+pub fn check_zone(name: &str, z: &FpgaZone) -> Result<String, String> {
     match z {
-        FpgaZone::Absent => Err(format!("no thermal zone {}: the fan would not follow the FPGA", FPGA_ZONE)),
-        FpgaZone::NoReading => Err(format!("the zone {} has no valid reading", FPGA_ZONE)),
-        FpgaZone::Reading { enabled: false, .. } => Err(format!("the zone {} is not enabled", FPGA_ZONE)),
+        FpgaZone::Absent => Err(format!("no thermal zone {}: the fan would not follow it", name)),
+        FpgaZone::NoReading => Err(format!("the zone {} has no valid reading", name)),
+        FpgaZone::Reading { enabled: false, .. } => Err(format!("the zone {} is not enabled", name)),
         FpgaZone::Reading { policy, .. } if policy != GOVERNOR => {
-            Err(format!("the zone {} is not governed by {} (its policy: {:?})", FPGA_ZONE, GOVERNOR, policy))
+            Err(format!("the zone {} is not governed by {} (its policy: {:?})", name, GOVERNOR, policy))
         }
         FpgaZone::Reading { fan: false, .. } => {
-            Err(format!("the fan ({}) is not bound to the zone {}", FAN_DEVICE, FPGA_ZONE))
+            Err(format!("the fan ({}) is not bound to the zone {}", FAN_DEVICE, name))
         }
-        FpgaZone::Reading { hot: None, .. } => Err(format!("the zone {} has no valid hot trip", FPGA_ZONE)),
+        FpgaZone::Reading { hot: None, .. } => Err(format!("the zone {} has no valid hot trip", name)),
         FpgaZone::Reading { celsius, hot: Some(h), .. } if celsius >= h => {
-            Err(format!("the FPGA reads {:.1} degC, at or above the zone's hot trip of {:.1} degC", celsius, h))
+            Err(format!("{} reads {:.1} degC, at or above the zone's hot trip of {:.1} degC", name, celsius, h))
         }
+        FpgaZone::Reading { celsius, hot: Some(h), .. } if name == CPU_ZONE => Ok(format!(
+            "no FPGA zone in this kernel: the fan follows the CPU's zone {} {:.1} degC, enabled, {}, the fan bound, \
+             limit {:.1} degC (as in the start from a snapshot)",
+            name, celsius, GOVERNOR, h
+        )),
         FpgaZone::Reading { celsius, hot: Some(h), .. } => Ok(format!(
             "FPGA zone present: {} {:.1} degC, enabled, {}, the fan bound, hot trip {:.1} degC",
-            FPGA_ZONE, celsius, GOVERNOR, h
+            name, celsius, GOVERNOR, h
         )),
     }
 }
@@ -197,5 +230,36 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(z.iter().map(|z| z.0.as_str()).collect::<Vec<_>>(), ["soc-thermal", "gpu-thermal", "x"]);
         assert!((z[0].1 - 52.222).abs() < 1e-3);
+    }
+
+    // Break it catches: OOS's kernel (no FPGA zone) refused although the fan follows the CPU's zone (hernan2800's
+    // MHO934, mho-dev-98, issue #248), the CPU's critical trip not taken as its limit, an FPGA zone passed over for the
+    // CPU's where both are there.
+    #[test]
+    fn without_an_fpga_zone_the_fan_follows_the_cpu() {
+        let d = std::env::temp_dir().join(format!("oos-mho-cz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let put = |n: &str, f: &str, v: &str| {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+            std::fs::write(d.join(n).join(f), v).unwrap();
+        };
+        for (f, v) in [("type", "cpu-thermal\n"), ("temp", "45000\n"), ("mode", "enabled\n"), ("policy", "step_wise\n")]
+        {
+            put("thermal_zone0", f, v);
+        }
+        put("thermal_zone0", "trip_point_0_type", "active\n");
+        put("thermal_zone0", "trip_point_0_temp", "38000\n");
+        put("thermal_zone0", "trip_point_1_type", "critical\n");
+        put("thermal_zone0", "trip_point_1_temp", "95000\n");
+        put("thermal_zone0/cdev0", "type", "pwm-fan\n");
+        let (name, z) = fan_zone(&d);
+        assert_eq!(name, CPU_ZONE);
+        assert!(check_zone(name, &z).unwrap().contains("the fan follows the CPU's zone"));
+        assert!(matches!(z, FpgaZone::Reading { hot: Some(h), .. } if h == 95.0), "{:?}", z);
+        put("thermal_zone0", "temp", "96000\n");
+        assert!(check_zone(CPU_ZONE, &fan_zone(&d).1).is_err(), "at the limit the start stops");
+        put("thermal_zone4", "type", "fpga-thermal\n");
+        assert_eq!(fan_zone(&d).0, FPGA_ZONE, "an FPGA zone where there is one");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
