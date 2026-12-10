@@ -220,7 +220,8 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
 }
 
 /// Longest wait for further frames of a batch after its first one (`seq::acquire_batch_on`): the ring fills while
-/// the loop draws frames of the last batch.
+/// the loop draws frames of the last batch. An unheld fill ends sooner where no further frame can complete in what is
+/// left of it (`seq::Fill::can_come`: 1 ms/div, 100 kpts, two records of 16 ms).
 #[cfg(any(target_os = "linux", test))]
 pub(super) const FILL_MS: u64 = 25;
 
@@ -377,7 +378,8 @@ pub(super) const SLOT_MAX_US: u64 = 2 * FILL_MS * 1000;
 /// ring is taken off as they come (`seq::Fill::end_us`): a read as long as its records (live compression, where the
 /// FPGA plays every sample) does not take a fill planned with the read of a smaller batch past the slot. Without a
 /// target (no admission, no published step clock), or where one record lasts as long as the rule's wait (`fill_wait_ms`
-/// is 0), the rule as before: 25 ms, or none, not held.
+/// is 0), the rule as before: 25 ms, or none, not held; the rule's fill still ends where no further record can complete
+/// in it (`seq::Fill::can_come`, in the loop of `seq::acquire_batch_planned`).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn planned_fill(
     p: &hz::Params,

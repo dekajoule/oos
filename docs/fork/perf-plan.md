@@ -369,7 +369,7 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   the record of 16 ms allows). The loss is the rule's 25 ms wait after the first record: a batch of two records is
   complete 16 ms after the first, and the wait went on to 25 ms for a third due at 32 ms, about 9 ms of every 43.5 ms
   batch. The fill now ends when no further record can complete in it (`seq::Fill::can_come`,
-  [acquisition-start.md](../protocols/acquisition-start.md)); expected 57 to 58, not yet measured on the unit.
+  [acquisition-start.md](../protocols/acquisition-start.md)); expected 57 to 58, not yet measured on the unit; the bound counts from the arm for a batch armed ahead and read late.
   `perf_guard_deposit_worker_per_frame` (host M3): one worker costs 0.99-1.09 x the frames mode per frame; 2 workers
   40 k frames/s at 100 ns/div (1408 pt, sparse: 3600 interpolated points per frame), 83 k at 1 us/div, 13.5 k at
   10 us/div. A53 estimate (not measured): about 8x the host per frame (A72 about 4x, A53 about 2x an A72), so 2 A53

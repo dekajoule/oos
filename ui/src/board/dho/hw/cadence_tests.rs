@@ -176,7 +176,7 @@ fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, (grant, 
     let mut now = first;
     loop {
         let count = ((now - first) / trigger_us + 1).min(grant);
-        if !fill.goes_on(now - first, count as u32, grant as u32) || !fill.can_come(count as u32, record_us) {
+        if !fill.goes_on(now - first, count as u32, grant as u32) || !fill.can_come(count as u32, record_us, 0) {
             return (now, count);
         }
         now += 200;
@@ -625,6 +625,20 @@ fn the_lock_is_off_only_where_it_costs_records_without_evening_the_pictures() {
             assert!(m.pictures != run(v, phase_us, true).pictures, "the lock off, phase {}", phase_us);
         }
     }
+}
+
+// Break it catches (the fill's wait past the last record that can come): the model's loop without `Fill::can_come`,
+// whose unheld fill of 25 ms for records of 16 ms, one every 16 ms, ran to 25 ms for a third record that is due at 32.
+// Its trigger grid (a record each 16 ms whatever the arm) does not show the gain in records a second.
+#[test]
+fn the_models_fill_ends_with_the_last_record_that_can_come() {
+    let rule = oos_hal::dho::seq::Fill { wait_us: 25_000, hold: false, frame_ns: 0, least_us: 0, full_us: 0 };
+    assert_eq!(fill_end(rule, 0, 16_000, (20, 16_000)), (16_000, 2));
+    // records of 1 ms every 1 ms: all of the wait, and the ring is full sooner than its end
+    assert_eq!(fill_end(rule, 0, 1_000, (20, 1_000)).1, 20);
+    // held, it runs to its end whatever the ring holds
+    let held = oos_hal::dho::seq::Fill { hold: true, ..rule };
+    assert_eq!(fill_end(held, 0, 16_000, (20, 16_000)), (25_000, 2));
 }
 
 /// 4 ch 10 us/div as a DHO804 showed it (2026-12-10; 719 records a second before the lock, 614 locked): records of

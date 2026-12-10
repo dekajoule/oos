@@ -434,13 +434,20 @@ held to that time also when the ring holds every frame armed sooner, so the read
 step (the batch's slot) and the batch holds the records of one step's time, fewer than armed where the ring is full. A
 first record that comes late shortens the fill; the read keeps its slot. Without a target (no admission, no published
 step clock) or where one record lasts 25 ms or more, the rule as before: 25 ms after the first record, none for such a
-record, not held, and ended as soon as no further record can complete in what is left of it (`seq::Fill::can_come`:
-two frames of a batch are at least one record apart, as the FPGA fills the pre-trigger samples of each again, so the
-frame after the `n` in the ring is due `n` records after the first, assumed from the records a second of the fork's
-release v0.2.2 and of this tree, not measured alone). At 1 ms/div and 100 k points (a record of 16 ms) the second
+record, not held.
+The rule's fill (not a held one) ends early where no further record can complete in what is left of it
+(`seq::Fill::can_come`). **Assumed, not measured alone:** two frames of a batch are at least one record apart, since
+the FPGA fills the pre-trigger samples of each again whatever the trigger rate (it fits the records a second of this
+tree and of the fork's release v0.2.2 at 100 us/div and 1 ms/div). The frame after the `n` in the ring is then due `n`
+records after the first one was complete. When the first record was waited for, that is the fill's start. A batch armed
+ahead and read late, whose first record was there at once, counts from the earliest it could have been complete (a
+record after the arm), so the records that came meanwhile do not end the fill before the next one that is due in it. A
+frame due within 1 ms of the fill's end is still waited for. At 1 ms/div and 100 k points (a record of 16 ms) the second
 record is in the ring 16 ms after the first and a third is due at 32 ms, so the wait to 25 ms was dead time of every
-batch: some 41 ms and the read for two records, 46 a second, where 32 ms and the read make 58 (arithmetic from the 46
-a second measured on the unit, with a read and arm of 2.5 ms a batch; not yet verified on hardware).
+batch: some 41 ms and the read for two records, 46 a second, where 32 ms and the read make 58 (arithmetic from the 46 a
+second measured on the unit, with a read and arm of 2.5 ms a batch; **not yet verified on hardware**). Records of 12.5
+to 25 ms gain the wait past their last possible record, records of 8 ms at most 1 ms; short records (1 ch 5 ns/div:
+nanoseconds a record, or any record whose frames fill the ring) are not affected, the bound is never reached.
 While a held fill runs the acquisition thread draws frames of the batch before for the workers, one at
 a look at the ring and only while one (at the workers' measured cost) fits the time left of the fill, and hands on what
 it drew as soon as none fits, so the read keeps its slot and the batch before is not held open through this one's read
