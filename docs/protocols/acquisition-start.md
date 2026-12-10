@@ -531,8 +531,9 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     records each) showed no trace off the trigger point; 10 us/div kept its 29 screens a second.
   - The batch path (then chosen with `acq.pipeline = batch`) used to hand it to the deposit workers.
   - With batches on, 1 of 7,075 logged frames was off the trigger, and that one was frame 0.
-  - A long batch (more than `FRAME0_CHECK_MAX_FRAMES` = 4 frames, `seq::UNREAD_OVER`) leaves frames 0 and 1 out unseen,
-    so its read-out does not play them either: the type-4 play starts at frame 2 (`0x4010` and `0x4014` = 2, `0x4018` =
+  - **Opt-in, `acq.read_lead = on` in system.conf (or `OOS_READ_LEAD=1`), off by default (ADR 0010).** A long batch (more
+    than `FRAME0_CHECK_MAX_FRAMES` = 4 frames, `seq::UNREAD_OVER`) leaves frames 0 and 1 out unseen, so its read-out then
+    does not play them either: the type-4 play starts at frame 2 (`0x4010` and `0x4014` = 2, `0x4018` =
     count - 1, `seq::unread_lead`, `Settings::lead_unread`), and the read holds count - 2 frames. The same write of those
     registers reads a stored frame again (STOP, the raw newest frame of the live compression) and the frames of a
     hardware segmented record, which ran on the unit; a play of several frames from a frame other than 0 in a live batch

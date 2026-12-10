@@ -188,8 +188,7 @@ impl Run {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        // frames 0 and 1 of a long batch are left out unseen: the read-out starts after them (`seq::unread_lead`)
-        assert_eq!(played, vec![current - oos_hal::dho::seq::unread_lead(b, current)], "hardware read-out count");
+        assert_eq!(played, vec![current], "hardware read-out count");
         let last = u.trace.iter().rev().find_map(|e| match e {
             Event::Write { off: 0x4018, v, .. } => Some(*v),
             _ => None,
@@ -392,9 +391,6 @@ fn a_start_clears_the_line_of_a_wait_before_an_earlier_stop() {
     assert!(r.l.n > read && lock(&r.l.out).status.is_empty(), "started, the line of the earlier wait cleared");
 }
 
-/// Frames the read-out plays of a batch of five: frames 0 and 1 are left out unseen and not read (`seq::unread_lead`).
-const FIVE_READ: u32 = 5 - oos_hal::dho::seq::UNREAD_LEAD;
-
 /// The hardware read-out counts of the last pass: (played, registers written).
 fn arms(u: &Rc<RefCell<Unit>>) -> (Vec<u32>, bool) {
     let u = u.borrow();
@@ -425,6 +421,7 @@ fn a_long_batch_is_played_after_the_frames_left_out_unseen_and_numbered_as_befor
     assert_eq!(oos_hal::dho::seq::UNREAD_OVER as usize, plan::FRAME0_CHECK_MAX_FRAMES);
     assert_eq!(oos_hal::dho::seq::UNREAD_LEAD, 2);
     for grant in [5u32, 8, 21] {
+        plan::force_read_lead(Some(true));
         let mut r = Run::new(grant);
         r.workers.fund.store(true, Relaxed);
         r.workers.ledger.declare(Owner::Samples, 2);
@@ -452,6 +449,12 @@ fn a_long_batch_is_played_after_the_frames_left_out_unseen_and_numbered_as_befor
     r.u.borrow_mut().trace.clear();
     r.l.pass();
     assert_eq!(plays(&r.u), vec![(0, 0)], "a batch of one is played whole");
+    // off by default (ADR 0010): the whole batch is played until `acq.read_lead = on`
+    plan::force_read_lead(None);
+    let mut r = Run::new(5);
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(plays(&r.u), vec![(0, 4)], "acq.read_lead is off by default");
 }
 
 // Break it catches (ADR 0088 decision 2; draw-pipeline plan, step 3b): a fresh batch armed although the workers'
@@ -469,7 +472,7 @@ fn a_withheld_charge_gives_zero_arms() {
         r.workers.ledger.declare(Owner::Retained, 2);
         r.u.borrow_mut().trace.clear();
         r.l.pass();
-        assert_eq!(arms(&r.u).0, vec![FIVE_READ]);
+        assert_eq!(arms(&r.u).0, vec![5]);
         let ledger = &r.workers.ledger;
         assert_eq!(
             (ledger.admissions(), ledger.charged(Owner::Samples), ledger.charged(Owner::Retained)),
@@ -490,7 +493,7 @@ fn a_withheld_charge_gives_zero_arms() {
         held.release();
         r.u.borrow_mut().trace.clear();
         r.l.pass();
-        assert_eq!(arms(&r.u).0, vec![FIVE_READ]);
+        assert_eq!(arms(&r.u).0, vec![5]);
         assert_eq!(r.workers.ledger.failed(), 0);
     }
 }
@@ -505,7 +508,7 @@ fn a_batch_armed_ahead_is_funded_before_its_read() {
     r.workers.ledger.declare(Owner::Samples, 1);
     r.u.borrow_mut().trace.clear();
     r.l.pass();
-    assert_eq!(arms(&r.u).0, vec![FIVE_READ]);
+    assert_eq!(arms(&r.u).0, vec![5]);
     assert!(r.l.armed.is_some(), "armed ahead with the batch just read");
     // a reader holds the one buffer: the batch armed ahead is not read and stays armed
     let held = r.workers.ledger.charge(Owner::Samples).expect("room");
