@@ -22,6 +22,8 @@ pub struct Kernels {
     pub average: fn(&mut [f32], &[f32], f32),
     /// `grid16_fixed`
     pub grid16_fixed: Grid16Fixed,
+    /// `lines::reference`
+    pub line_spans: crate::lines::LineSpans,
 }
 
 /// The kernel `word_extremes`: (words, stride, word, a, b) to (smallest, largest).
@@ -37,7 +39,15 @@ pub type CorrectLane = fn(&mut [u16], usize, usize, &[i32; 8]);
 pub type Grid16Fixed = fn(&[i16], &[[i16; TAPS]], i64, i64, (f32, f32), &mut [f32]);
 
 /// Every kernel as its reference.
-pub const REFERENCE: Kernels = Kernels { min_max, word_extremes, lane_extremes, correct_lane, average, grid16_fixed };
+pub const REFERENCE: Kernels = Kernels {
+    min_max,
+    word_extremes,
+    lane_extremes,
+    correct_lane,
+    average,
+    grid16_fixed,
+    line_spans: crate::lines::reference,
+};
 
 /// Minimum and maximum of `s`, NaN skipped (`f32::min`/`max`); (inf, -inf) when empty or all NaN.
 ///

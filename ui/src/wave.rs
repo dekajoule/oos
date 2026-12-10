@@ -1291,11 +1291,12 @@ struct XKey {
     n: usize,
 }
 
-/// The point columns of `trace_columns` for one key: the columns, their floors, and whether they never decrease.
-type Columns = (Option<XKey>, Vec<f32>, Vec<i32>, bool);
+/// The point columns of `trace_columns` for one key: the columns, their floors, and where they never decrease the plan
+/// of the lines of the view (`oos_dsp::lines`).
+type Columns = (Option<XKey>, Vec<f32>, Vec<i32>, Option<oos_dsp::lines::Plan>);
 
 thread_local! {
-    static XS: std::cell::RefCell<Columns> = const { std::cell::RefCell::new((None, Vec::new(), Vec::new(), false)) };
+    static XS: std::cell::RefCell<Columns> = const { std::cell::RefCell::new((None, Vec::new(), Vec::new(), None)) };
 }
 
 /// The pixels of a trace on a `pw` x `ph` map, column by column: `put(column, first row, last row, weight)` for every
@@ -1353,18 +1354,20 @@ pub fn trace_columns(pw: usize, ph: usize, t: &Trace, cols: (i32, i32), mut put:
         XKey { t0: rec_t0.to_bits(), dt: dt.to_bits(), view: (view.0.to_bits(), view.1.to_bits()), pw, n: v.len() };
     XS.with(|xs| {
         let mut xs = xs.borrow_mut();
-        let (k, xs, floors, rising) = &mut *xs;
+        let (k, xs, floors, plan) = &mut *xs;
         if *k != Some(key) {
             xs.clear();
             xs.extend((0..v.len()).map(x_of));
             floors.clear();
             floors.extend(xs.iter().map(|x| x.floor() as i32));
-            *rising = xs.windows(2).all(|p| p[0] <= p[1]);
+            let rising = xs.windows(2).all(|p| p[0] <= p[1]);
+            *plan = rising.then(|| oos_dsp::lines::Plan::new(xs, floors));
             *k = Some(key);
         }
         // lines without the Z input: one rounding a column (`lines`), the same spans
-        if !m.dots.yt() && z.is_none() && *rising && lines::plain_rows(cy, ch.offset, k_y) {
-            lines::trace_lines((xs, floors), v, (c_lo, c_hi), hi, y_of, w0, &mut put);
+        let rows = oos_dsp::lines::Rows { cy, offset: ch.offset, k_y };
+        if let (false, true, Some(plan), true) = (m.dots.yt(), z.is_none(), plan.as_ref(), rows.plain()) {
+            lines::trace_lines(plan, v, rows, (c_lo, c_hi), hi, w0, &mut put);
         } else {
             trace_points(xs, t, (c_lo, c_hi), hi, y_of, wt, &mut put);
         }

@@ -78,6 +78,7 @@ pub mod interp;
 pub mod kernels;
 pub mod levels;
 pub mod linecode;
+pub mod lines;
 pub mod magnetic;
 pub mod mask;
 pub mod math;
