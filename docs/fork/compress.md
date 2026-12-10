@@ -163,14 +163,14 @@ window" below). Since [ADR 0115](../adr/hardware/0115-a-played-crop-lets-a-short
 also admits a batch whose played crop leaves out at least an eighth of its record (`CROP_LEFT_OUT_DIV`) when the record
 lasts at most 4 ms (`CROP_RECORD_MAX_NS`).
 
-The bound comes from the DHO924S (2026-12-10, two runs, Display Auto, perf configuration, records used a second; main
-d8bdf3928 against the rule without a bound):
+The bound comes from the DHO924S (2026-12-10, two runs each, Display Auto, perf configuration, records used a second;
+main d8bdf3928 against the rule without the bound, then with it at dd7999cd1):
 
-| view | main (raw) | cropped pairs | k |
+| view | main (raw) | without the bound | with the bound |
 |---|---|---|---|
-| 1 ch 100 us/div (1.6 ms record) | 322 | 354 / 355 (+10 %) | 1 -> 15 |
-| 1 ch 1 ms/div (16 ms record) | 46 | 46 / 45 (+-0), pictures with a new record 96.6 % -> 87-88 % | 1 -> 15 |
-| 1 ch 10 us/div, 4 ch 10 us/div, 1 ch 1 us/div | 1,263, 670, 8,004 | unchanged | 15, 7, 3 |
+| 1 ch 100 us/div (1.6 ms record) | 322 | 354 / 355 (+10 %), k 15 | 351 / 352 (+9 %), k 15 |
+| 1 ch 1 ms/div (16 ms record) | 46, pictures with a new record 96.6 % | 46 / 45 (+-0), k 15, 87-88 % | 46, k 1, 96.6-96.8 % |
+| 1 ch 10 us/div, 4 ch 10 us/div, 1 ch 1 us/div | 1,263, 670, 8,004 (k 15, 7, 3) | unchanged | unchanged |
 
 Pictures 32.2-32.5 a second, late steps 0-0.26 %. A 16 ms record is one or two to a screen step (30.8 ms), and a
 compressed batch's costs are not paid back there. 4 ms lies between the 3.2 ms of 200 us/div and the 8 ms of
@@ -179,16 +179,18 @@ compressed batch's costs are not paid back there. 4 ms lies between the 3.2 ms o
 - CH1 alone at 100 us/div, 1 or 2 ch at 200 us/div, Auto depth Extended or a fixed 100 k: k 15 (were 1); on the fine
   time base of those steps k 11 and up (k 11 at 75 % of the step). 2 to 4 ch at 100 us/div and 3 or 4 at 200 us/div
   compressed already (more than 200 MB/s raw);
-- Auto depth Screen at the same views only where the delay moves the screen 3 div or more off the centre (the screen
-  partly past the record; at 1 ch 100 us/div the crop is then 58 k of 70,312 points): with no delay the screen fills
-  the record and there is no crop, at +-2 div the crop is 93 % of it (65,152 or 65,039 points), too little left out;
+- with a delay, the crop of the record `configure` places (`seq::placed_geometry`: moved by the delay, held to half the
+  record), the one `batch_plan` plays. At 1 ch 100 us/div, Auto depth Extended, the crop is 78 k up to 5 div, 81 k at
+  6 div, 87 k at 7 div (all compress) and 89 k at 8 div, where the trigger point is the record's first (11 % left out:
+  raw). At Auto depth Screen the screen fills the record and no crop is played, unless a delay of 7 div or more makes
+  the record longer than the screen;
 - not: 500 us/div and slower (records of 8 ms and more), every view with `acq.play_window = off`, Dots On, Single.
-  Every view that compressed before keeps its factor (host sweep of 221,400 settings).
+  Every view that compressed before keeps its factor (host sweep of 398,520 settings).
 
 The fork's release v0.2.2 compresses these views and the slower ones at k 15 without such a rule (and plays the whole
 record): on the DHO924S (2026-12-10, records a second, Display Auto) 1 ch 100 us/div 446-451 against this tree's raw
-322-324, 1 ch 1 ms/div 58 against 46. 200 us/div with the crop: **not yet verified on hardware**, assumed to follow
-100 us/div. The way back is `acq.play_window = off` (these views then read every sample, the crop of every other view
+322-324, 1 ch 1 ms/div 58 against 46. 200 us/div with the crop, the fine time base and a delay: **not yet verified on
+hardware**, 200 us/div assumed to follow 100 us/div. The way back is `acq.play_window = off` (these views then read every sample, the crop of every other view
 goes too) or `acq.compress = off`.
 
 Frame 0 of a small batch (issue #220, `plan::frame0_left_out`) is kept when its edge is at the trigger point. The
@@ -325,8 +327,8 @@ compress (`gains`, "A played crop gains" above), so with `acq.play_window = off`
 | `MAX_DEPTH` | `ui/src/compress.rs` | 1 M | deepest record of the live compression |
 | `READ_BOUND_BYTES_PER_S` | `ui/src/board/policy/compress.rs` | 200 MB/s | raw bytes a second of recording above which compression gains (read 156-181 MB/s) |
 | `CHECKED_POINTS_MAX` | `ui/src/board/policy/compress.rs` | 100 k | longest raw record whose frames 0 and 1 are checked (`FRAME1_CHECK_MAX`); longer ones compress at any rate |
-| `CROP_LEFT_OUT_DIV` | `ui/src/board/policy/compress.rs` | 8 | a played crop gains when it leaves out at least 1/8 of the record (Auto depth Extended: 22 %; Auto depth Screen, delay +-2 div: 7 %) |
-| `CROP_RECORD_MAX_NS` | `ui/src/board/policy/compress.rs` | 4 ms | longest record whose played crop gains (100 us/div, 1.6 ms: +10 %; 1 ms/div, 16 ms: no gain) |
+| `CROP_LEFT_OUT_DIV` | `ui/src/board/policy/compress.rs` | 8 | a played crop gains when it leaves out at least 1/8 of the record (Auto depth Extended: 22 %; at a delay of 8 div at 100 us/div: 11 %) |
+| `CROP_RECORD_MAX_NS` | `ui/src/board/policy/compress.rs` | 4 ms | longest record whose played crop gains (100 us/div, 1.6 ms: +9 %; 1 ms/div, 16 ms: no gain) |
 
 Hardware guards in `hal/src/dho/seq.rs`: `compress_word` never writes the enable bit with k = 0 (the read stalls) and
 clamps k to 16383 (larger values wrap); `compress_k` keeps k <= memsel / 8; `compressed_len` asks for the most
@@ -355,7 +357,7 @@ off.
 | fall-backs (step 8) | unit, a DHO804, 2026-11-13 (fork round 8): `compress k 1` in Peak, Average, HiRes, AC, 20 MHz, trigger AC/LF reject, zoom, FFT, decoder, spectrum, mask, zone, segments, XY, Single |
 | played window (`acq.play_window`) | unit, the DHO924S, 2026-12-09, RAM build at the head of #1022, off against on: 1 ch 10 us/div 973 -> 1,236 records used/s (x1.27), no crop refused, STOP and Single as with the switch off, 4 ch 10 us/div level (585 -> 584); a DHO804 (co-maintainer): 1 ch 10 us/div +20 %, no view slower; 1 ch 100 us/div and 1 ms/div, long runs, other depths and delays: not measured |
 | default on with this tree's code (DHO924S) | unit 2026-12-08 at head 05b4662ca: gains from 5 to 50 us/div and at 1 ms/div 1 M, losses at 100 and 200 us/div ("Where it gains"); the `gains` rule that leaves those raw: not yet verified on hardware |
-| a played crop gains (ADR 0115) | unit, DHO924S 2026-12-10, two runs, the rule without its record bound: 1 ch 100 us/div 322 -> 354/355 records used/s (+10 %), 1 ch 1 ms/div 46 -> 46/45 with fresh pictures 96.6 % -> 87-88 % (hence `CROP_RECORD_MAX_NS`), 1 ch 10 us/div, 4 ch 10 us/div, 1 ch 1 us/div unchanged; 200 us/div and the bound itself: not yet verified on hardware |
+| a played crop gains (ADR 0115) | unit, DHO924S 2026-12-10, two runs each: without the record bound 1 ch 100 us/div 322 -> 354/355 records used/s (+10 %), 1 ch 1 ms/div 46 -> 46/45 with fresh pictures 96.6 % -> 87-88 % (hence `CROP_RECORD_MAX_NS`); with the bound (dd7999cd1) 1 ch 100 us/div 351/352 (+9 %, k 15), 1 ch 1 ms/div 46 at k 1, fresh pictures 96.6-96.8 %; 1 ch 10 us/div, 4 ch 10 us/div, 1 ch 1 us/div unchanged. 200 us/div, the fine time base, a delay: not yet verified on hardware |
 | floor 3 for short records (`K_MIN`) | unit, DHO924S 2026-12-09, main 900ebbe48 with #1022 and this change's key, `acq.play_window = on`, Display Auto: 1 ch 1 us/div k 3 7,957 records/s, k 1 6,706 (main 6,763, the fork 8,503), Dots On raw 5,739 (main 5,923); 1 ch 100 us/div k 1, 322. Not measured: 2 and 4 ch, other time bases, the played window off, a second unit (DHO804) |
 
 ## Host tests

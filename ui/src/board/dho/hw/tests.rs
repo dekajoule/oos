@@ -1095,8 +1095,8 @@ fn live_compression_plan_by_time_base() {
         (b.compress, oos_hal::dho::seq::frame_bytes(&b, &p), b.frames, r.frames, p)
     };
     // every sample at 100 ns/div (below K_MIN), and where the raw read keeps pace with the recording and the whole
-    // record is played (`compress::gains`): 1 channel from 100 us/div (125 MB/s; -2.3 % at 100 us/div, -11.5 % at 200 us/div on the
-    // unit), 2 channels from 200 us/div
+    // record is played (`compress::gains`): 1 channel from 100 us/div (125 MB/s; -2.3 % at 100 us/div, -11.5 % at
+    // 200 us/div on the unit), 2 channels from 200 us/div
     for (tdiv, two) in [(100e-9, false), (100e-6, false), (200e-6, false), (1e-3, false), (2e-3, false), (200e-6, true)]
     {
         assert_eq!(plan(tdiv, two).0, 1, "{tdiv} s/div, two channels {two}");

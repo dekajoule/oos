@@ -57,17 +57,18 @@ pub const CHECKED_POINTS_MAX: u32 = 100_000;
 /// A played crop counts for `gains` when it leaves out at least this part of the record (1 / 8). At Auto depth
 /// Extended the crop is the screen and its margins (`crop`), about 78 % of the record (100 k -> 78 k at 1 ch
 /// 10 us/div, 100 us/div and 1 ms/div), and the left-out 22 % raised the records used a second by 27 % at
-/// 10 us/div (`gains`). At Auto depth Screen the screen fills the record and a delay off the centre leaves a crop of
-/// about 93 % (1 ch 100 us/div, delay +-2 div: 65,152 or 65,039 of 70,312 points): that batch plays almost the whole
-/// record compressed, where the whole record compressed lost, and stays raw.
+/// 10 us/div (`gains`). A crop of the screen held at the record's end leaves out less: at 1 ch 100 us/div, Auto depth
+/// Extended, a delay of 8 div puts the trigger point at the record's start and the crop holds 89,062 of the 100 k
+/// points (11 % left out); that batch plays almost the whole record compressed, where the whole record compressed
+/// lost, and stays raw. At Auto depth Screen the screen fills the record and no crop is played.
 pub const CROP_LEFT_OUT_DIV: u32 = 8;
 /// Longest record (ns, all its points at its sample rate) whose played crop counts for `gains`. A short record is
-/// many to a batch, and the crop's pairs buy records: 1 ch 100 us/div (1.6 ms) used 354-355 records a second at k 15
-/// against 322 raw (+10 %, DHO924S, 2026-12-10, two runs). A long one is few to a screen step (30.8 ms) and the
-/// compressed batch's costs outweigh it: 1 ch 1 ms/div (16 ms) used 45-46 against 46, and the pictures with a new
-/// record fell from 96.6 % to 87-88 % (same runs). 4 ms lies between the 3.2 ms of 200 us/div (assumed to follow
-/// 100 us/div, not measured) and the 8 ms of 500 us/div (left raw, not measured); a fill of 25 ms holds at least six
-/// such records.
+/// many to a batch, and the crop's pairs buy records: 1 ch 100 us/div (1.6 ms) used 351-352 records a second at k 15
+/// against 322 raw (+9 %, DHO924S, 2026-12-10, two runs, with this bound). A long one is few to a screen step
+/// (30.8 ms) and the compressed batch's costs outweigh it: without the bound 1 ch 1 ms/div (16 ms) used 45-46 against
+/// 46, and the pictures with a new record fell from 96.6 % to 87-88 %; with it, k 1, 46 and 96.6-96.8 %. 4 ms lies
+/// between the 3.2 ms of 200 us/div (assumed to follow 100 us/div, not measured) and the 8 ms of 500 us/div (left
+/// raw, not measured); a fill of 25 ms holds at least six such records.
 pub const CROP_RECORD_MAX_NS: u64 = 4_000_000;
 
 /// Whether the live compression gains for a record of `memsel` points per channel that a raw read carries at
@@ -85,7 +86,7 @@ pub const CROP_RECORD_MAX_NS: u64 = 4_000_000;
 ///   `CROP_RECORD_MAX_NS` (`record_ns`). The FPGA plays every sample of what it reads, pairs or not, and the losses
 ///   above were of the whole record played: the crop cut 1 ch 10 us/div from 100 k to 78 k samples and raised the
 ///   records used a second from 973 to 1,236 (DHO924S, 2026-12-09); cropped at k 15, 1 ch 100 us/div rose from 322
-///   to 354-355, 1 ms/div gained nothing (2026-12-10, ADR 0115).
+///   to 351-352, 1 ms/div gained nothing (2026-12-10, ADR 0115).
 pub fn gains(raw_bytes_per_s: u64, memsel: u32, played: u32, record_ns: u64) -> bool {
     let left_out = memsel.saturating_sub(played);
     raw_bytes_per_s > READ_BOUND_BYTES_PER_S
@@ -431,10 +432,10 @@ mod tests {
     }
 
     // Break it catches: the short slow records of Auto depth Extended left raw although their batch plays a crop of
-    // 78 % (1 ch 100 us/div: 354-355 records/s at k 15 against 322 raw on the DHO924S), a long one compressed for its
-    // crop (1 ch 1 ms/div, 16 ms: no gain, fresh pictures 96.6 % -> 87-88 %), a crop that saves almost nothing counted
-    // as a gain (Auto depth Screen with a delay, 93 % of the record: nearly the whole record compressed, which lost), or
-    // the edges of the share or of the record length moved.
+    // 78 % (1 ch 100 us/div: 351-355 records/s at k 15 against 322 raw on the DHO924S), a long one compressed for its
+    // crop (1 ch 1 ms/div, 16 ms: no gain, fresh pictures 96.6 % -> 87-88 %), a crop that saves almost nothing
+    // counted as a gain (Auto depth Extended at a delay of 8 div, 89 % of the record: nearly the whole record
+    // compressed, which lost), or the edges of the share or of the record length moved.
     #[test]
     fn a_played_crop_gains_for_a_short_record_when_it_leaves_out_an_eighth() {
         // raw bytes a second, record length: 100 k points at the view's rate
@@ -442,8 +443,8 @@ mod tests {
         for (name, bytes, ns) in short {
             assert!(!gains(bytes, 100_000, 100_000, ns), "{name}: the whole record");
             assert!(gains(bytes, 100_000, 78_125, ns), "{name}: the crop of Auto depth Extended");
-            assert!(!gains(bytes, 70_312, 65_152, ns), "{name}: Auto depth Screen, delay +2 div");
-            assert!(!gains(bytes, 70_312, 65_039, ns), "{name}: Auto depth Screen, delay -2 div");
+            assert!(!gains(bytes, 100_000, 89_062, ns), "{name}: Auto depth Extended, delay 8 div");
+            assert!(gains(bytes, 100_000, 87_022, ns), "{name}: Auto depth Extended, delay 7 div (13 % left out)");
         }
         let long = [("1 ch 500 us/div", 2 * 12_500_000, 8_000_000), ("1 ch 1 ms/div", 2 * 6_250_000, 16_000_000)];
         for (name, bytes, ns) in long {

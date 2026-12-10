@@ -279,7 +279,8 @@ pub(super) fn live_compress(m: &Model, s: &mut Settings) {
     {
         return;
     }
-    let p = record(s);
+    // the record as `configure` places it: the delay moves its trigger point, and with it the crop (`play_window`)
+    let p = seq::placed_geometry(s).unwrap_or_else(|_| record(s));
     // the raw frame's bytes, whatever factor `s` holds already
     let floor = compress::k_min(seq::frame_bytes(&seq::raw_settings(s), &p));
     let k = compress::k_for(p.rate, m.time_per_div() as f64, p.memsel, floor);

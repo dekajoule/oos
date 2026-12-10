@@ -31,19 +31,19 @@ fn view(tdiv: f64, channels: usize) -> Model {
 fn plan(m: &Model, on: bool) -> (Settings, hz::Params, Settings) {
     compress::force_play_window(Some(on));
     let s = settings(m, false);
-    let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
+    // the record as `configure` places it: a delay moves its trigger point
+    let p = seq::State::handover(s.mask, None).configure(&s, None, None).unwrap().1;
     let b = batch_plan(&s, &p);
     compress::force_play_window(None);
     (s, p, b)
 }
 
 // Break it catches: the short slow records of Auto depth Extended read raw although their batch plays a crop of 78 %
-// of the record (1 ch 100 us/div: 354-355 records/s at k 15 against 322 raw on the DHO924S; 2 to 4 channels at
+// of the record (1 ch 100 us/div: 351-352 records/s at k 15 against 322 raw on the DHO924S; 2 to 4 channels at
 // 200 us/div compress already or by the same rule), compressed with the switch off (then the whole record is played,
 // which lost 2.3 and 11.5 % at 100 and 200 us/div), a long record compressed for its crop (1 ch 1 ms/div, 16 ms: no
-// gain, fresh pictures 96.6 % -> 87-88 %; 500 us/div, 8 ms, left raw with it), a factor other than that of `k_for`, or
-// a crop that saves almost nothing (Auto depth Screen, the screen moved by +-2 div: 93 % of the record) counted as a
-// gain.
+// gain, fresh pictures 96.6 % -> 87-88 %; 500 us/div, 8 ms, left raw with it), or a factor other than that of
+// `k_for`.
 #[test]
 fn a_played_crop_compresses_the_short_slow_records() {
     for (name, tdiv, channels) in [("1ch-100us", 100e-6, 1), ("1ch-200us", 200e-6, 1), ("2ch-200us", 200e-6, 2)] {
@@ -67,24 +67,39 @@ fn a_played_crop_compresses_the_short_slow_records() {
         compress::force_play_window(None);
         assert!(b.window.is_some_and(|w| w.0 <= 78_142), "{name}: {:?}", b.window);
     }
-    // Auto depth Screen: the screen fills the record (70,312 points). Up to +-1 div of delay there is no crop; at +-2 div
-    // the crop is 65,152 or 65,039 points, 7 % left out: played at k 15, but under an eighth, so every sample. From
-    // +-3 div (58 k, the screen partly past the record) the crop leaves out 17 % and compresses.
-    for (delay, crop) in [(0.0, None), (1.0, None), (-1.0, None), (2.0, Some(65_152)), (-2.0, Some(65_039))] {
+}
+
+// Break it catches: a factor decided on the centred record while `configure` moves the record with the delay (the
+// trigger point `pre` with it), so the crop `live_compress` counts is not the one `batch_plan` plays: Auto depth Screen
+// at 3, -3 or 5 div read k 15 although its batch plays no crop (the whole record compressed, which lost), and Auto
+// depth Extended at 8 div read k 15 for a crop of 89 % of the record (under the eighth).
+#[test]
+fn a_delayed_record_compresses_only_for_the_crop_its_batch_plays() {
+    // (depth, delay in div, factor, the points the batch plays at k 15)
+    let cases = [
+        (AutoDepth::Screen, 0.0, 1, None),
+        (AutoDepth::Screen, 3.0, 1, None),
+        (AutoDepth::Screen, -3.0, 1, None),
+        (AutoDepth::Screen, 5.0, 1, None),
+        (AutoDepth::Extended, 3.0, 15, Some(78_142)),
+        (AutoDepth::Extended, 6.0, 15, Some(80_662)),
+        (AutoDepth::Extended, 8.0, 1, Some(89_062)),
+    ];
+    for (depth, delay, k, crop) in cases {
         let mut m = view(100e-6, 1);
-        m.auto_depth = AutoDepth::Screen;
+        m.auto_depth = depth;
         m.delay = (delay * 100e-6) as f32;
-        let (s, p, _) = plan(&m, true);
-        assert_eq!((p.memsel, s.compress), (70_312, 1), "Auto depth Screen, delay {delay} div");
+        let (s, p, b) = plan(&m, true);
+        assert_eq!(s.compress, k, "{depth:?}, delay {delay} div");
         compress::force_play_window(Some(true));
-        let b = batch_plan(&Settings { compress: 15, ..s.clone() }, &p);
+        let at_15 = batch_plan(&Settings { compress: 15, ..s.clone() }, &p);
         compress::force_play_window(None);
-        assert_eq!(b.window.map(|w| w.0), crop, "delay {delay} div");
+        assert_eq!(at_15.window.map(|w| w.0), crop, "{depth:?}, delay {delay} div: the crop at k 15");
+        // what the factor counted is what the batch plays
+        if k > 1 {
+            assert_eq!(b.window, at_15.window, "{depth:?}, delay {delay} div");
+        }
     }
-    let mut m = view(100e-6, 1);
-    m.auto_depth = AutoDepth::Screen;
-    m.delay = 3.0 * 100e-6;
-    assert_eq!(plan(&m, true).0.compress, 15, "delay 3 div: 17 % left out");
 }
 
 // Break it catches: a crop with the switch off (the plan must stay as it was, the way back), a switch that does not
