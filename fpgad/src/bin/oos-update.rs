@@ -622,10 +622,28 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
         std::process::exit(1)
     };
     let cmd = kexec::install_cmdline(&kexec::running_cmdline(), f, s.from_slot);
+    // what the next start can read about this one (`kexec::evidence`): best effort, only on a mounted /oos
+    let evidence = kexec::evidence::Evidence::for_state(sp);
+    let kept = |failure: Option<String>| failure.iter().for_each(|m| tell(m));
+    if let Some(e) = &evidence {
+        kept(e.begin(&kexec::evidence::attempt(
+            &short,
+            s.kernel.len(),
+            s.initrd.len(),
+            s.tree.as_ref().map_or(0, Vec::len),
+        )));
+    }
     let loaded = match &s.tree {
-        Some(t) => kexec::load_with_tree(&s.kernel, &s.initrd, t, &cmd),
+        Some(t) => kexec::load_with_tree_kept(&s.kernel, &s.initrd, t, &cmd, |args, o| {
+            let Some(e) = &evidence else { return };
+            let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            kept(e.mark(&[kexec::evidence::tool_flags(args), format!("exit={}", o.status)], Some(&out)));
+        }),
         None => kexec::load(&s.kernel, &s.initrd, &cmd),
     };
+    if let Some(e) = &evidence {
+        kept(e.mark(&[loaded.as_ref().map_or_else(|m| format!("load=failed: {}", m), |_| "load=ok".into())], None));
+    }
     if let Err(e) = loaded {
         undo(&e, None);
     }
@@ -633,7 +651,7 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
     // the hardware watchdog from its kicker (`boot.watchdog = on`) before anything is stopped, pinged after each step
     // and last right before the jump: a kicker that does not let go, or a failed first ping, refuses the start here
     // with nothing changed; a later failed ping ends it like a failed jump
-    let mut steps = Start { short: short.clone(), stopped: None };
+    let mut steps = Start { short: short.clone(), stopped: None, evidence };
     match kexec::watchdog::run(kexec::watchdog::System { signal }, &mut steps) {
         kexec::watchdog::Back::Refused(e) => undo(&e, None),
         // the FPGA link down before the next kernel reloads the FPGA; a driver that stays loaded refuses the kexec
@@ -670,6 +688,8 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
 struct Start {
     short: String,
     stopped: Option<Quiet>,
+    /// the evidence of this start (`kexec::evidence`), None without a mounted /oos
+    evidence: Option<kexec::evidence::Evidence>,
 }
 
 #[cfg(target_os = "linux")]
@@ -688,6 +708,11 @@ impl kexec::watchdog::Steps for Start {
     }
 
     fn close(&mut self) {
+        // the jump marker, while /oos is still writable; a failure is told and nothing more, it never stops the jump
+        if let Some(e) = &self.evidence {
+            let lines = [format!("jump={}", kexec::evidence::stamp()), kexec::evidence::watchdog_now().to_string()];
+            e.mark(&lines, None).iter().for_each(|m| tell(m));
+        }
         // The read-only lock descriptor keeps the staged slot protected across the remount and kexec start.
         // the kernel does not sync or unmount on kexec: the stick unmounted, everything synced, /oos read only
         match oos_hal::fsutil::data_close("close") {
@@ -943,6 +968,9 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
         format!("\nUpdate {}: started by kexec, installing it. Do not power off.\n", short),
     );
     tell(&format!("build {} started by kexec: kernel, card and /oos work; installing it", short));
+    if let Some(e) = kexec::evidence::Evidence::for_state(p) {
+        e.arrived(&kexec::evidence::stamp()).iter().for_each(|m| tell(m));
+    }
     // where the previous kernel put the initramfs, for a damaged package
     let at = |n: &str| {
         std::fs::read(format!("/proc/device-tree/chosen/linux,{}", n))
@@ -1127,6 +1155,9 @@ fn status(a: &Args) {
     }
     if let Some(n) = st.kexec_payload {
         out!("kexec bytes  {}", n);
+    }
+    if let Some(t) = kexec::evidence::Evidence::for_state(&p).and_then(|e| e.newest()) {
+        out!("last kexec   {}", kexec::evidence::describe(&t, &kexec::evidence::boot()));
     }
     if !st.event.is_empty() {
         out!("last event   {}", st.event);

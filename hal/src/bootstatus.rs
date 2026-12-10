@@ -121,7 +121,7 @@ pub fn parse(text: &str) -> View {
 }
 
 /// Seconds since the kernel started.
-fn uptime() -> f64 {
+pub(crate) fn uptime() -> f64 {
     std::fs::read_to_string("/proc/uptime")
         .ok()
         .and_then(|s| s.split_whitespace().next().and_then(|t| t.parse().ok()))

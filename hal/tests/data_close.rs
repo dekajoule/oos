@@ -64,6 +64,20 @@ fn the_watchdog_is_pinged_after_the_close_and_right_before_the_jump() {
     assert!(s[..close].contains("watchdog::run("), "{}: the device is taken before the close", rel);
 }
 
+// Break it catches: the jump marker of the kexec evidence after the close (/oos is read only then: the marker could
+// never be written), or one whose failure ends the step before the close and so the jump (docs/update.md, "Kexec
+// evidence": best effort, never in the way)
+#[test]
+fn the_jump_marker_comes_before_the_close_and_cannot_stop_it() {
+    let rel = "fpgad/src/bin/oos-update.rs";
+    let s = read(rel);
+    let close = s.find("data_close(\"close\")").unwrap_or_else(|| panic!("{}: no close", rel));
+    let step = s[..close].rfind("fn close(&mut self)").unwrap_or_else(|| panic!("{}: no close step", rel));
+    let mark = s[step..close].find("evidence::stamp()").unwrap_or_else(|| panic!("{}: no jump marker", rel)) + step;
+    let between = &s[mark..close];
+    assert!(!between.contains('?') && !between.contains("return") && !between.contains("unwrap"), "{}", between);
+}
+
 // Break it catches: a close whose time limits together reach the watchdog's timeout, so a kexec start with the
 // watchdog taken over (no keepalive between its checkpoints) could be reset while the card is still closing
 // (docs/update.md, "Kexec payload and watchdog margin": at most 7 s between the last two pings)

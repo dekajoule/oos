@@ -644,6 +644,9 @@ of about 85 MB and with the watchdog running, were reset by the watchdog about 2
 build came back; the same kernel with one harmless tree difference started with `-i`, and the fork has passed `-i` on
 every such load since. Reported by that fork, not verified here; how long the digest takes was not measured.
 
+The loads also pass `-d`, which makes kexec-tools print what it does; that output is kept, see [Kexec
+evidence](#kexec-evidence).
+
 What the digest would add is little: the package's signature and image hash are checked before the load, the kernel
 copies the segments into its own memory, and the started build of an update checks the signature again before it writes
 `recovery` (the whole package, or the header and the image it reads back from the rollback slot). The SDR104 trial has
@@ -655,6 +658,50 @@ are untouched then, so a power-cycle (or the watchdog, when it runs) brings the 
 failed SDR104 trial: its receipt, [boot.md](boot.md#the-sdr104-trial-receipt)). The devices that write to memory on
 their own are stopped before the jump so that nothing damages them (step 3 of [Trial start by
 kexec](#trial-start-by-kexec)). The `kexec_file_load` path of a build without kexec-tools is not changed.
+
+### Kexec evidence
+
+A start that the watchdog resets, or that hangs between the jump and rcS, leaves no console to read. So the kexec start
+of an update keeps a small note on /oos for the next start (`hal/src/update/kexec/evidence.rs`; the idea is from the
+contributor's fork that kept such markers, the code is our own). `oos-update` writes it in four places:
+
+1. `begin`, once the package is checked and before the load: a new file `kexec-evidence.0`, with the build, the payload
+   (kernel, initrd and tree bytes) and the time. The older files move on (`.0` to `.1` to `.2`), the oldest goes.
+2. The load: the flags kexec-tools got (`-c -i -d` and `--mem-min`, not the paths and not the kernel command line), its
+   exit status and the tail of its output (`-d` makes it say what it does), then `load=ok` or `load=failed: ...`.
+3. The jump marker, as the first thing of the step before the data partition is closed, while /oos is still writable
+   (it is read only from the close on): the time, and the state of the watchdog handoff: `handed over` (the kicker
+   paused, `oos-update` pings), `kicker running, not handed over`, or `no kicker running`. The last ping, the close's
+   sync and the jump come after it, so the marker says "the start got this far", not "the jump happened".
+4. The line `arrived`, added by the started build in `oos-update boot` once its kernel reached rcS and found /oos
+   (only a build with this record writes it).
+
+A time is `unix=<s> up=<s since the kernel started> boot=<first 8 characters of the boot id>`; the scope has no battery
+clock, so `unix` can be 1970 and `up` and `boot` are what to read. `oos-update status` prints one line, `last kexec`,
+from the newest file, and System > Update a short form of it:
+
+| The file has | Read in | It says |
+|---|---|---|
+| `load=failed` | any | the load failed, nothing started |
+| no `jump` | any | loaded, the start ended before the jump; this build kept running |
+| `jump` and `arrived` | any | the new kernel reached rcS |
+| `jump`, no `arrived` | the boot that wrote it | the jump did not happen (or returned) |
+| `jump`, no `arrived` | a later boot | nothing was heard after the jump: a reset or hang, or a restart after a failed jump, or a build that does not write `arrived` |
+
+The note is bounded and never in the way. It is three files of at most 16 KiB (the header cut to 24 lines of 160
+characters, the tool's output to what is left, from its end), each replaced in one step (temporary file, fsync, rename),
+so no more than the three and the one being written, 64 KiB, are on the partition, and a cut in power leaves the old file
+or the new one. Nothing is written when the update state is on /oos and /oos is not the mounted data partition (that
+directory is the initramfs' memory), and no directory is made for it. A write that fails is told on the console and
+nothing else: it does not refuse the start, does not stop the jump, and nothing is retried or waited for. It is a few
+small writes before the close, which the watchdog's checkpoints already cover (the close's 7 s limit is unchanged).
+The SDR104 trial's start is not recorded. The file may hold the kernel command line (kexec-tools may print it): read it
+before you post it.
+
+How this is known: the format, the bound, the rotation, the refusal without /oos and the failed write are host-tested
+(`hal/src/update/kexec/evidence.rs`, the order of marker and close in `hal/tests/data_close.rs`). Not verified on
+hardware: that `-d` changes nothing but the output on arm64 (assumed: the fork passed it, and its report names no change), what
+the output contains, and that the marker and the `arrived` line are written in a real kexec start and a real reset.
 
 ## Staged handoff
 

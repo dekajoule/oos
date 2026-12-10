@@ -29,6 +29,7 @@
 use super::card::check_image;
 
 pub mod budget;
+pub mod evidence;
 pub mod staged;
 pub mod undo;
 pub mod watchdog;
@@ -75,11 +76,13 @@ pub fn segments_from(log: &str) -> u64 {
 /// would take kexec_file_load and drop the tree without a word). `-i`: purgatory starts the kernel without hashing
 /// the segments first; with the caches off that hash of a payload near the ceiling outlasted the watchdog, as a fork
 /// reported (not verified here; docs/update.md, "Purgatory digest"). What is loaded was checked before the load.
+/// `-d`: kexec-tools tells what it does (segments, addresses), which `evidence` keeps the tail of.
 pub fn tool_args(dir: &std::path::Path, from: u64, cmdline: &str) -> Vec<String> {
     let p = |n: &str| dir.join(n).display().to_string();
     vec![
         "-c".into(),
         "-i".into(),
+        "-d".into(),
         format!("--mem-min=0x{:x}", from),
         "-l".into(),
         p("Image"),
@@ -307,10 +310,28 @@ mod sys {
     /// Load kernel, initramfs and device tree for the next `start`, through kexec-tools (`kexec_load`, which takes a
     /// tree), with the arguments of `tool_args`.
     pub fn load_with_tree(kernel: &[u8], initrd: &[u8], tree: &[u8], cmdline: &str) -> Result<(), String> {
-        super::budget::load(kernel.len(), initrd.len(), tree.len(), || load_tree(kernel, initrd, tree, cmdline))
+        load_with_tree_kept(kernel, initrd, tree, cmdline, |_, _| {})
     }
 
-    fn load_tree(kernel: &[u8], initrd: &[u8], tree: &[u8], cmdline: &str) -> Result<(), String> {
+    /// `load_with_tree`, with `kept` called once the tool has run, whatever it said: the arguments it got
+    /// (`evidence::tool_flags` picks the flags from them) and its output, for the evidence of the start.
+    pub fn load_with_tree_kept(
+        kernel: &[u8],
+        initrd: &[u8],
+        tree: &[u8],
+        cmdline: &str,
+        kept: impl FnOnce(&[String], &std::process::Output),
+    ) -> Result<(), String> {
+        super::budget::load(kernel.len(), initrd.len(), tree.len(), || load_tree(kernel, initrd, tree, cmdline, kept))
+    }
+
+    fn load_tree(
+        kernel: &[u8],
+        initrd: &[u8],
+        tree: &[u8],
+        cmdline: &str,
+        kept: impl FnOnce(&[String], &std::process::Output),
+    ) -> Result<(), String> {
         let dir = std::path::Path::new("/tmp/oos-kexec");
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
@@ -319,10 +340,12 @@ mod sys {
                 std::fs::write(dir.join(n), d).map_err(|e| format!("{}: {}", n, e))?;
             }
             let from = super::segments_from(&kernel_log());
+            let args = super::tool_args(dir, from, cmdline);
             let o = std::process::Command::new(super::TOOL)
-                .args(super::tool_args(dir, from, cmdline))
+                .args(&args)
                 .output()
                 .map_err(|e| format!("{}: {}", super::TOOL, e))?;
+            kept(&args, &o);
             if !o.status.success() {
                 let err = String::from_utf8_lossy(&o.stderr);
                 return Err(format!("kexec -l: {}", err.lines().last().unwrap_or("failed")));
@@ -364,7 +387,7 @@ mod sys {
 }
 
 #[cfg(target_os = "linux")]
-pub use sys::{load, load_with_tree, loaded, start, unload};
+pub use sys::{load, load_with_tree, load_with_tree_kept, loaded, start, unload};
 
 #[cfg(test)]
 mod tests {
@@ -461,8 +484,8 @@ mod tests {
     }
 
     // Break it catches: a load through kexec-tools without `-i`, whose purgatory hashes the whole payload with the
-    // caches off before the new kernel starts (a watchdog reset at a payload near the ceiling, docs/update.md), or
-    // without `-c`, which drops the tree
+    // caches off before the new kernel starts (a watchdog reset at a payload near the ceiling, docs/update.md), without
+    // `-d`, whose output the evidence keeps, or without `-c`, which drops the tree
     #[test]
     fn kexec_tools_loads_with_the_tree_and_without_the_purgatory_digest() {
         let a = tool_args(std::path::Path::new("/tmp/oos-kexec"), 1 << 30, "console=ttyFIQ0 oos.kexec=install");
@@ -471,6 +494,7 @@ mod tests {
             [
                 "-c",
                 "-i",
+                "-d",
                 "--mem-min=0x40000000",
                 "-l",
                 "/tmp/oos-kexec/Image",
