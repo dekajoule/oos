@@ -1175,30 +1175,21 @@ impl Phosphor {
         }
     }
 
-    /// Multiplies every count by f (0..1).
+    /// Multiplies every count by f (0..1), rounded down. Only the blocks of a map that hold a count are changed
+    /// (`oos_dsp::counts::decay_lit`, equal to the per-pixel reference): under timed persistence this runs on every
+    /// step with a record, over the maps of every channel.
     pub fn decay(&mut self, f: f32) {
         let k = (f.clamp(0.0, 1.0) * 65536.0) as u32;
-        if k >= 65536 {
-            return;
-        }
         for m in self.map.iter_mut() {
-            for x in m.iter_mut() {
-                if *x != 0 {
-                    *x = ((*x as u32 * k) >> 16) as u16;
-                }
-            }
+            oos_dsp::counts::decay_lit(m, k);
         }
     }
 
     /// Halves every count (non-zero counts stay >= 1, so rare hits survive): keeps the density ratios when the
-    /// counts approach saturation under long persistence.
+    /// counts approach saturation under long persistence. Over the blocks that hold a count, as `decay`.
     pub fn halve(&mut self) {
         for m in self.map.iter_mut() {
-            for x in m.iter_mut() {
-                if *x != 0 {
-                    *x = (*x >> 1).max(1);
-                }
-            }
+            oos_dsp::counts::halve_lit(m);
         }
     }
 
@@ -1672,6 +1663,31 @@ mod tests {
         assert!(at(&r, 0, -0.9e-3) > 2.0);
         let mid = at(&r, 0, 0.0);
         assert!(mid > 0.8 && mid < 1.4, "{}", mid);
+    }
+
+    // Break it catches: a picture aged otherwise than count by count (a factor rounded or clamped otherwise, a factor
+    // of 1 or more that still changes the counts, a NaN factor not taken as 0, a map of a channel left out), or a
+    // halving that drops a rare hit.
+    #[test]
+    fn the_picture_ages_as_count_by_count() {
+        let m = Model { dots: Dots::Off, ..Model::default() };
+        let mut ph = Phosphor::new(970, 448);
+        let v: Vec<f32> = (0..3600).map(|k| (k as f32 * 0.01).sin() * 2.0).collect();
+        let window = m.time_per_div() as f64 * 10.0;
+        for (c, w) in [(0, 24), (1, 24 * 255), (3, 1)] {
+            ph.draw_ex(c, &m, (m.time_per_div(), m.delay), -window / 2.0, window / 3600.0, &v, w, None, false);
+        }
+        for f in [1.0, 2.0, 0.999, 0.5, 0.3, 1e-3, 0.0, f32::NAN] {
+            let mut want = ph.map.clone();
+            let k = (f.clamp(0.0, 1.0) * 65536.0) as u32;
+            want.iter_mut().for_each(|m| oos_dsp::counts::decay(m, k));
+            ph.decay(f);
+            assert!(ph.map == want, "decay by {f}");
+            // what is left of the traces, halved
+            want.iter_mut().for_each(|m| oos_dsp::counts::halve(m));
+            ph.halve();
+            assert!(ph.map == want, "halving after a decay by {f}");
+        }
     }
 }
 
