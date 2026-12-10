@@ -199,3 +199,17 @@ fn a_repeated_rollback_finishes_the_cut_one() {
     assert_eq!(st.recovery_id, Some((check_image(&bootimg(1)).unwrap().id, hash::sha256(&bootimg(1)))));
     assert_eq!(check(&f), None);
 }
+
+/// A rollback by hand of a confirmed build, cut before its write: the start reports it, and it stays open for `leave`.
+#[test]
+fn a_reported_cut_rollback_stays_open_for_leave() {
+    let f = confirmed("rc-cut-leave");
+    let mut st = f.st();
+    st.event = format!("{}20261105-170000 to untracked", ROLLING_BACK);
+    st.save(&f.state()).unwrap();
+    assert!(check(&f).unwrap().contains("rollback cut before it replaced build"));
+    assert_eq!(f.st().trial, None);
+    let e = leave(&f.state()).unwrap_err();
+    assert!(e.contains("cut write"), "{}", e);
+    assert!(f.st().current.is_some() && f.st().previous.is_some());
+}

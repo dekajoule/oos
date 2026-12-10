@@ -10,6 +10,10 @@ use super::hash::hex;
 use super::{io, lock, short, Card, Entry, State, ROLLING_BACK, SLOT_WRITING};
 use std::path::Path;
 
+/// How `State::event` begins once a start found a rollback cut before it wrote `recovery` (`recovery`): still open,
+/// like `ROLLING_BACK`, until the rollback is repeated or another update runs.
+const ROLLBACK_CUT: &str = "rollback cut before it replaced build ";
+
 /// What `recovery` holds, measured against the state; with the loader id of its header.
 enum Found {
     /// The tracked build.
@@ -45,7 +49,7 @@ pub fn recovery(card: &mut Card, state_path: &Path) -> Result<Option<String>, St
         Found::Current(id) => {
             // the rollback stopped before it wrote recovery: still to repeat (a trial still rolls back by itself)
             st.recovery_id = Some((id, cur.sha256));
-            st.event = format!("rollback cut before it replaced build {}: run it again", short(&cur.build));
+            st.event = format!("{}{}: run it again", ROLLBACK_CUT, short(&cur.build));
             Some(st.event.clone())
         }
         Found::Previous(id) => {
@@ -108,7 +112,7 @@ pub fn leave(state_path: &Path) -> Result<bool, String> {
     if st.kexec.is_some() || st.staged.is_some() {
         return Err("an install by kexec is under way: let it finish first (power-cycle)".into());
     }
-    if st.event.starts_with(ROLLING_BACK) || st.event == SLOT_WRITING {
+    if st.event.starts_with(ROLLING_BACK) || st.event.starts_with(ROLLBACK_CUT) || st.event == SLOT_WRITING {
         return Err(format!("a cut write is open ({}): repeat it first", st.event));
     }
     st.current = None;

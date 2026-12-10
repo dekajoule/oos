@@ -1045,8 +1045,13 @@ fn image_identity(st: &State, region: card::Region, len: u64, sha: Option<[u8; 3
     if let Some(e) = st.staged.as_ref().filter(|e| region == card::Region::Slot && matches(e)) {
         return format!("{}staged candidate build {}", prefix, e.build);
     }
-    [&st.current, &st.previous]
-        .into_iter()
+    // recovery is the installed build or untracked: the rollback image there is the state's only once a start or a
+    // rollback took it as installed (docs/update.md, "Recovery check at start")
+    let known: &[&Option<update::Entry>] =
+        if region == card::Region::Recovery { &[&st.current] } else { &[&st.current, &st.previous] };
+    known
+        .iter()
+        .copied()
         .filter_map(Option::as_ref)
         .find(matches)
         .map_or("untracked".to_string(), |e| format!("{}build {}", prefix, e.build))
@@ -1619,6 +1624,10 @@ mod compatibility_tests {
         assert_eq!(image_identity(&st, Recovery, 200, None), "same size as build installed");
         let st = State { previous: Some(installed), ..State::default() };
         assert_eq!(image_identity(&st, Slot, 200, Some([2; 32])), "build installed");
+        // a dropped trial whose recovery a stick install set back to the rollback image: untracked until a start or a
+        // rollback takes it as installed
+        assert_eq!(image_identity(&st, Recovery, 200, Some([2; 32])), "untracked");
+        assert_eq!(image_identity(&st, Recovery, 200, None), "untracked");
     }
 
     // The loop waiting before a slower restart (no oos-ui) is stopped and gone before stop_ui returns, so the loop

@@ -466,11 +466,13 @@ the build it saw last. An ordinary start (no kexec word on the command line) che
 - Otherwise it hashes `recovery` once: the installed build records its id for the next starts; the rollback image
   becomes the installed build (a rollback cut between its write and its state save, or a stick install that put the
   rollback image back; with a trial open, a stick install that restored the rollback image is not checked here:
-  `boot_started` drops the trial and `recovery` stays untracked); anything else, or no valid image, drops the
-  installed build: `recovery` is untracked, the last event says what was found (`oos-update status`, the log). The
-  rollback image stays tracked, since a rollback checks the slot's SHA-256 before it writes.
-- A rollback cut before it wrote `recovery` is reported and stays to be repeated; one cut over another image keeps
-  its entries, and then every start hashes `recovery` again until the rollback is repeated or another update runs.
+  `boot_started` drops the trial and `recovery` stays untracked, also in `oos-update status`, which names `recovery`
+  by the installed build only); anything else, or no valid image, drops the installed build: `recovery` is untracked,
+  the last event says what was found (`oos-update status`, the log). The rollback image stays tracked, since a
+  rollback checks the slot's SHA-256 before it writes.
+- A rollback cut before it wrote `recovery` is reported and stays to be repeated (and open: `leave` refuses until
+  then); one cut over another image keeps its entries, and then every start hashes `recovery` again until the rollback
+  is repeated or another update runs.
 - A state from before `recovery-id` existed is hashed at its first start; the same build written again with other
   bytes before that start is untracked.
 
