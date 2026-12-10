@@ -14,8 +14,8 @@ fn batch_reads_publish_all_frames_or_none() {
         let codes: Vec<Vec<u16>> =
             (0..frames).map(|i| (0..frame / 2).map(|j| (100 * (i + 1) + j) as u16).collect()).collect();
         for (slot, words) in wire.chunks_exact_mut(stride).zip(&codes) {
-            for (bytes, word) in slot[..frame].chunks_exact_mut(2).zip(words) {
-                bytes.copy_from_slice(&word.to_le_bytes());
+            for (bytes, word) in slot[..frame].as_chunks_mut::<2>().0.iter_mut().zip(words) {
+                *bytes = word.to_le_bytes();
             }
         }
         let steps = [if stride == frame.div_ceil(8) * 8 {
