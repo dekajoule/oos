@@ -308,6 +308,30 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 One-shot disarm and data mounting each wait up to ten seconds for their card node. A missing node stops that step
 with an error. The bounded waits are host-tested, not yet verified on hardware.
 
+**First format.** `oos-mount-data` formats the data partition only when all of its 16 MiB read back as zero, and it
+finishes a first format that a power loss interrupted. Any other content is left alone, unmounted. e2fsprogs' `mke2fs`
+(`/bin/mke2fs-e2fsprogs`, built with `e2fsck` by `rootfs/build-fsck.sh`) makes the filesystem in RAM from a random UUID,
+a random hash seed and the current time. Given the same three values and the same `mke2fs`, it makes the same bytes
+again; BusyBox's `mke2fs` takes none of them. The card then gets, each step written with `dd conv=fsync` before the
+next (an fsync of the block device also asks the card to flush its write cache, which `sync` does not):
+
+1. Sector 0 of the partition, which ext2 with 1 KiB blocks never uses: the intent. This is the text
+   `OOSDATA:first-format:v1`, the three values and the SHA-256 of the whole new filesystem, padded with zeros.
+2. The filesystem from sector 4 to the end, including the backup superblock.
+3. Sectors 1 to 3, the primary superblock.
+4. A zero sector over the intent.
+
+A start that finds exactly such an intent (text, values and padding as this script writes them) reads the whole
+partition and makes the filesystem again from the values. It finishes steps 2 to 4 only when the SHA-256 matches and
+every byte from sector 1 on is either zero or already the new filesystem's byte. If another build of `mke2fs` makes
+different bytes, or any other byte is there, it refuses and leaves the partition unmounted. A cut while step 4 is
+written can leave part of the intent beside a complete filesystem. That part is not an exact intent, and the superblock
+leads to the ordinary check. A cut while step 1 itself is written leaves part of an intent without a filesystem, which
+is refused as foreign data on every start until the area is cleared by hand. Every read must return every byte asked
+for. After step 4, the whole partition must read back as the new filesystem before it is checked and mounted.
+Host-tested with cuts at every write (`tools/tests/test_data_first_format.py`, with a stand-in for `mke2fs`); not yet
+verified on hardware.
+
 Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. This checks for inconsistencies
 even if preen marked the filesystem clean before read-only verification failed on an earlier boot. Status 0 permits
 a writable mount at `/oos`. Status 1 can mean preen only marked the filesystem clean after an unclean shutdown.

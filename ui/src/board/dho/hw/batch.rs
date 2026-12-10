@@ -39,8 +39,10 @@ pub(super) struct BatchRun {
     deep_last: Option<u64>,
     read_with: Option<Settings>,
     first_left: bool,
-    /// the last raw read of the newest frame of a live-compressed batch (compress.rs, at most one per RAW_PERIOD)
+    /// the last raw read of the newest frame of a live-compressed batch (compress.rs, at most one per RAW_PERIOD), and
+    /// one due after the batch went to the deposit workers (`reads`)
     comp_last: Option<u64>,
+    raw_after: bool,
     /// read-out buffers made so far: this one, and up to `POOL` in all lent to the deposit workers in batch mode
     pool_made: usize,
     /// the SINGLE stamp whose batch brought its frame (`single_wants_more`)
@@ -76,6 +78,7 @@ impl Default for BatchRun {
             read_with: None,
             first_left: false,
             comp_last: None,
+            raw_after: false,
             pool_made: 1,
             single_done: None,
             single_wait: None,
@@ -114,7 +117,9 @@ impl BatchRun {
         let (b, p, count, batch_ms) = (batch.0, *batch.1, batch.2, batch.3);
         guard.batch(false, false, unit_key(b, mask_map()));
         crate::board::policy::compress::note_batch_k(if raw_newest(b, &p) { b.compress } else { 1 });
-        let (la_words, raw_frame, deep_want) = self.reads((state, bar, c2h), clock, out, (b, &p, count), cores);
+        let after_feed = crate::board::pipe::workers().is_some();
+        let (la_words, raw_frame, deep_want) =
+            self.reads((state, bar, c2h), clock, out, (b, &p, count, after_feed), cores);
         unit_readings(state, bar, out, (b, &p, stamp), count, batch_ms);
         // hardware average: one frame, shown or not, the average cleared after a complete hold average
         let after = average(avg, (b, &p, count), self.dma.data(), bar);
@@ -224,6 +229,7 @@ impl BatchRun {
                 all
             }
         };
+        self.raw_after_feed((state, bar, c2h), clock, out, (b, &p, count), cores, frames.last_mut());
         left.filtered += self.first_of_settings(&mut frames, (b, &p), avail, after.is_some());
         if after.is_some_and(|a| a.clear) {
             if let Err(e) = execute::<P>(&state.avg_clear_steps(), bar, None, c2h, lines, clock) {
@@ -324,7 +330,7 @@ impl BatchRun {
         (state, bar, c2h): (&mut seq::State, &mut B, &mut R),
         clock: &mut C,
         out: &crate::board::HwShared,
-        (b, p, count): (&Settings, &hz::Params, u32),
+        (b, p, count, after_feed): (&Settings, &hz::Params, u32, bool),
         cores: &mut crate::board::dho::cores::Cores,
     ) -> Reads {
         let p = *p;
@@ -346,25 +352,16 @@ impl BatchRun {
             _ => None,
         };
         // live compression: the newest frame once more, raw, before anything arms the FPGA again; at most
-        // once per policy::compress::RAW_PERIOD (each read cost 7-9 % of the frames at 1 channel on the unit)
-        let raw_frame = if raw_newest(b, &p)
+        // once per policy::compress::RAW_PERIOD (each read cost 7-9 % of the frames at 1 channel on the unit). With the
+        // deposit workers (`after_feed`) after the batch went to them: the read and its decode (some 2 ms on the
+        // DHO924S, 2026-12-09) delayed the batch past its step every fifth of a second, 16 % of Dots Auto's steps late
+        let due = raw_newest(b, &p)
             && count > 0
-            && self.comp_last.is_none_or(|t| since(clock.now_us(), t) >= crate::board::policy::compress::RAW_PERIOD)
-        {
-            self.comp_last = Some(clock.now_us());
-            // the flag first: a guard taken in the argument would be held for the whole decode
-            let mc = lock(out).cores;
-            match seq::read_raw_again(state, b, &p, bar, c2h, &mut self.raw_dma, count - 1, |_| {}) {
-                Ok(()) => {
-                    Some(decode_with(self.raw_dma.data(), &seq::raw_settings(b), &p, 0, mc.then_some(&mut *cores)))
-                }
-                Err(e) => {
-                    optional_failed(out, "raw read of the newest frame".into(), e);
-                    None
-                }
-            }
-        } else {
-            None
+            && self.comp_last.is_none_or(|t| since(clock.now_us(), t) >= crate::board::policy::compress::RAW_PERIOD);
+        self.raw_after = due && after_feed;
+        let raw_frame = match due && !after_feed {
+            true => self.raw_again((state, bar, c2h), clock, out, (b, &p, count), cores),
+            false => None,
         };
         // deep record and mean-type measurements wanted: the screen window of the newest frame raw, at most
         // once per policy::deep::PERIOD while running (deepmeas.rs)
@@ -375,7 +372,7 @@ impl BatchRun {
                 .filter(|ds| crate::board::policy::deep::due(w, self.deep_last, now_deep, seq::frame_bytes(ds, &p)))
         });
         let raw_frame = match deep {
-            Some(ds) if raw_frame.is_none() => {
+            Some(ds) if raw_frame.is_none() && !self.raw_after => {
                 self.deep_last = Some(clock.now_us());
                 let mc = lock(out).cores;
                 match seq::read_raw_again(state, &ds, &p, bar, c2h, &mut self.raw_dma, count - 1, |_| {}) {
@@ -389,6 +386,50 @@ impl BatchRun {
             _ => raw_frame,
         };
         (la_words, raw_frame, deep_want)
+    }
+
+    /// The live compression's raw read of the newest frame where it was due after the batch went to the workers
+    /// (`reads`): nothing arms the FPGA in between (a compressed batch is not armed ahead), and the record queued for
+    /// the screen's readers, `newest`, takes it, its place in the batch's picture kept.
+    fn raw_after_feed<B: Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
+        &mut self,
+        bus: (&mut seq::State, &mut B, &mut R),
+        clock: &mut C,
+        out: &crate::board::HwShared,
+        batch: (&Settings, &hz::Params, u32),
+        cores: &mut crate::board::dho::cores::Cores,
+        newest: Option<&mut Frame>,
+    ) {
+        if !std::mem::take(&mut self.raw_after) {
+            return;
+        }
+        if let (Some(raw), Some(f)) = (self.raw_again(bus, clock, out, batch, cores), newest) {
+            *f = Frame { stamp: f.stamp, seq: f.seq, drawn: f.drawn, ..raw };
+            if let Some(fresh) = self.fresh.as_mut() {
+                fresh.3 = true;
+            }
+        }
+    }
+
+    /// The newest of the `count` frames of the live-compressed batch `b` read again raw and decoded (`reads`).
+    fn raw_again<B: Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
+        &mut self,
+        (state, bar, c2h): (&mut seq::State, &mut B, &mut R),
+        clock: &mut C,
+        out: &crate::board::HwShared,
+        (b, p, count): (&Settings, &hz::Params, u32),
+        cores: &mut crate::board::dho::cores::Cores,
+    ) -> Option<Frame> {
+        self.comp_last = Some(clock.now_us());
+        // the flag first: a guard taken in the argument would be held for the whole decode
+        let mc = lock(out).cores;
+        match seq::read_raw_again(state, b, p, bar, c2h, &mut self.raw_dma, count - 1, |_| {}) {
+            Ok(()) => Some(decode_with(self.raw_dma.data(), &seq::raw_settings(b), p, 0, mc.then_some(&mut *cores))),
+            Err(e) => {
+                optional_failed(out, "raw read of the newest frame".into(), e);
+                None
+            }
+        }
     }
 
     /// The frames of a batch decoded on this thread (no deposit workers): only the newest ones the screen takes, frame 0

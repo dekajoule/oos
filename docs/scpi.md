@@ -38,7 +38,7 @@ Waveform names are `CHAN1` through `CHAN4` as available on the model, and `R1` t
 
 | Command | Meaning |
 | --- | --- |
-| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version>`. On a computer the serial can be `0`. Announced (ADR 0099, proposed): from the release after the next one the fourth field becomes `oos-ui <version> build <build>`, the image's build in letters, digits and `-._`, so two builds of one release can be told apart; it stays one field, and without a build file it stays `oos-ui <version>`. |
+| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version> build <build>` ([ADR 0099](adr/code/0099-idn-names-the-build-in-its-fourth-field-after-a-release-of-notice.md)). The fourth field names the version and the image's build (the first word of its build file, in letters, digits and `-._`, for example `oos-ui 0.2.5 build 20261201-100152`), so two builds of one release can be told apart; the answer keeps four comma-separated fields. A client that reads the version takes the second word of the fourth field, not the whole field. Without a build file (on a computer, in a test) the fourth field is `oos-ui <version>`. On a computer the serial can be `0`. |
 | `*RST` | Restore the app's default configuration. This changes the acquisition workspace. The waveform transfer starts again too: `:WAV:SOURce CHAN1`, `:MODE NORMal`, `:FORMat BYTE`, `:STARt 1`, `:STOP` through the last point. |
 | `*CLS` | Clear the SCPI error/status state and pending operation-complete event registrations. Does not clear waveform memory. |
 | `*OPC?` | Wait for the defined finite operations below, then return `1`. |
@@ -506,10 +506,10 @@ raw replays, STOP views and final reads, roll/scan chunks, segment stamps and wa
 live-compression and deep-window raw re-reads. Optional-read timeouts retain the analog batch; mandatory-read
 timeouts enter recovery. Other I/O errors do not increment this counter.
 
-`:SYSTem:STATe?`'s `play` is there only with `acq.play_window = on` (ADR 0010): `play lo <first point> n <points> k
-<factor> refused <count>` is the crop of the last compressed batch (record-play.md 3.4), `play whole refused <count>`
-before the first one; `refused` counts the crops `seq::crop_ok` turned down since the start, each read as the whole
-record.
+`:SYSTem:STATe?`'s `play` is there unless `acq.play_window = off` (on by default since 2026-12-09, ADR 0113): `play lo
+<first point> n <points> k <factor> refused <count>` is the crop of the last compressed batch (record-play.md 3.4),
+`play whole refused <count>` before the first one; `refused` counts the crops `seq::crop_ok` turned down since the
+start, each read as the whole record.
 
 `:SYSTem:STATe?`'s `acq stop` is what the hardware confirmed of a STOP the screen holds: `running` (no STOP held),
 `observed` (the stop pulse went out and the FSM's STOPPED status was seen), `unarmed` (nothing was armed, so nothing

@@ -86,9 +86,74 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
     clock: &mut C,
     armed: bool,
     wait_ms: u64,
+    log: impl FnMut(String),
+    stop: impl Fn() -> bool,
+    idle: impl FnMut() -> bool,
+) -> Result<u32, Error> {
+    let fill = |_| Fill { wait_us: wait_ms * 1000, hold: false, frame_ns: 0, least_us: 0, full_us: 0 };
+    let mut idle = idle;
+    acquire_batch_planned(st, s, p, bar, c2h, dma, clock, armed, fill, log, stop, |_, _| idle())
+}
+
+/// The wait for further frames after the first one of a batch (`acquire_batch_planned`): `wait_us` from the first,
+/// less `frame_ns` for each frame in the ring but not below `least_us` (`end_us`), and with `hold` the whole of it,
+/// also once the ring holds every frame armed, so that the read starts at a planned time (a slot) and not when the
+/// ring is full. `frame_ns` is the read of one frame: where the read takes as long as the frames it reads (the FPGA
+/// plays every sample of a compressed record), a ring that holds more ends its fill sooner, and the read still ends
+/// `wait_us` after the first frame. `full_us` (0: none) goes on past that end while the ring holds fewer frames than
+/// armed, until it holds all of them or `full_us` after the first frame: a batch of a fixed count keeps its count when
+/// its first frame came late, and its read moves instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fill {
+    pub wait_us: u64,
+    pub hold: bool,
+    pub frame_ns: u64,
+    pub least_us: u64,
+    pub full_us: u64,
+}
+
+impl Fill {
+    /// The time between two looks at the ring in a fill that has no idle work (`acquire_batch_planned`): past its end
+    /// (`full_us`), the time a fill went on is some this many a look.
+    pub const LOOK_US: u64 = 200;
+
+    /// The time between two looks at the stop request in a fill (`acquire_batch_planned`), as in the wait for the
+    /// first trigger (every 20 polls of 500 us).
+    pub const STOP_LOOK_US: u64 = 10_000;
+
+    /// How long after the first frame the fill ends while the ring holds `count` frames.
+    pub fn end_us(&self, count: u32) -> u64 {
+        let read_us = (count as u64).saturating_mul(self.frame_ns) / 1000;
+        self.wait_us.saturating_sub(read_us).max(self.least_us)
+    }
+
+    /// Whether the fill goes on `elapsed_us` after the first frame with `count` of `armed` frames in the ring.
+    pub fn goes_on(&self, elapsed_us: u64, count: u32, armed: u32) -> bool {
+        let short = count < armed;
+        (short || self.hold) && elapsed_us < self.end_us(count) || short && elapsed_us < self.full_us
+    }
+}
+
+/// `acquire_batch_on` whose fill is planned when the first frame is there: `fill` is called once, with `clock`'s time
+/// then (us), after the wait for the first trigger and before the wait for more frames. A caller whose read is due at
+/// a time of its own plans the fill from that time, whatever the first trigger took. `idle` is called at each look at
+/// the ring with the time left of the fill then (us, `Fill::end_us` of the frames in it) and the frames in it: work it
+/// does that takes longer moves the read. `stop()` is looked at every `Fill::STOP_LOOK_US` of the fill as well: a yes
+/// ends the fill there and the frames in the ring are read (the wait for the first trigger ends with
+/// `Err(NEW_SETTINGS)` instead).
+pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
+    st: &mut State,
+    s: &Settings,
+    p: &hz::Params,
+    bar: &mut B,
+    c2h: &mut R,
+    dma: &mut crate::dho::bus::DmaBuf,
+    clock: &mut C,
+    armed: bool,
+    fill: impl FnOnce(u64) -> Fill,
     mut log: impl FnMut(String),
     stop: impl Fn() -> bool,
-    mut idle: impl FnMut() -> bool,
+    mut idle: impl FnMut(u64, u32) -> bool,
 ) -> Result<u32, Error> {
     let bar = &mut Grouped(bar);
     let nf = frames(s, p);
@@ -104,10 +169,22 @@ pub fn acquire_batch_on<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock>(
         }
     }
     let t = clock.now_us();
+    let fill = fill(t);
     let mut count = bar.rd(0x4010).wrapping_add(1).min(nf);
-    while count < nf && clock.now_us() - t < wait_ms * 1000 {
-        if !idle() {
-            clock.sleep_us(200);
+    let mut look = t + Fill::STOP_LOOK_US;
+    while fill.goes_on(clock.now_us() - t, count, nf) {
+        // a stop request ends the fill, not the batch: the frames in the ring are read, the first one is complete
+        // (as the fork's fill does, its `fill_count`), and a held fill no longer runs out its step
+        let now = clock.now_us();
+        if now >= look {
+            if stop() {
+                log(format!("fill cut by a stop request after {:.1} ms", (now - t) as f64 * 1e-3));
+                break;
+            }
+            look = now + Fill::STOP_LOOK_US;
+        }
+        if !idle(fill.end_us(count).saturating_sub(clock.now_us() - t), count) {
+            clock.sleep_us(Fill::LOOK_US);
         }
         count = bar.rd(0x4010).wrapping_add(1).clamp(1, nf);
     }

@@ -1,9 +1,10 @@
 #!/bin/sh
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
-# build-fsck.sh - a static e2fsck for the image, in Docker, into rootfs/out/. boot/build-dev-image.sh runs it when it is
-# missing or out of date (deps.sh). The scope is switched off at the mains, so /oos is checked before every mount
-# (oos-mount-data).
+# build-fsck.sh - a static e2fsck and mke2fs for the image, in Docker, into rootfs/out/. boot/build-dev-image.sh runs it
+# when either is missing or out of date (deps.sh). The scope is switched off at the mains, so /oos is checked before
+# every mount (oos-mount-data). mke2fs makes the first filesystem of /oos: unlike BusyBox's, it takes a fixed UUID, hash
+# seed and time, so a first format cut by a power loss can be made again byte for byte and finished (docs/boot.md).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out="$here/out"
@@ -19,10 +20,12 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$(id -u):$(id -g)" -e VER="
 	./configure --disable-nls --disable-uuidd --disable-fuse2fs --disable-defrag --disable-imager --disable-resizer CFLAGS=-Os >/tmp/conf.log 2>&1 || { tail -20 /tmp/conf.log; exit 1; }
 	make -j"$(nproc)" libs >/tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 1; }
 	make -C e2fsck -j"$(nproc)" e2fsck.static >>/tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 1; }
-	strip e2fsck/e2fsck.static
+	make -C misc -j"$(nproc)" mke2fs.static >>/tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 1; }
+	strip e2fsck/e2fsck.static misc/mke2fs.static
 	cp e2fsck/e2fsck.static /out/e2fsck
+	cp misc/mke2fs.static /out/mke2fs
 	cp NOTICE /out/e2fsck.COPYING
 	chown "$OUT_OWNER" /out/*
 '
 dep_stamp "$out/e2fsck" "$here/build-fsck.sh" e2fsprogs
-ls -la "$out/e2fsck"
+ls -la "$out/e2fsck" "$out/mke2fs"
