@@ -1,7 +1,7 @@
 // Copyright (C) 2026 OOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Step 7 of the draw pipeline: accumulate a whole step before folding, without changing any Lines pixel.
+//! Accumulating a whole step before the dirty fold preserves every Lines pixel.
 
 use oos_dsp::columns::{column_spans, diff_span, fold_packed_bands, Codes, Projection, Spans};
 
@@ -59,7 +59,7 @@ fn compare(width: usize, height: usize, band_cols: usize, count: usize, weight: 
     }
     if !empty && count > 1 {
         assert!(reference.contains(&u16::MAX), "case must exercise saturation");
-        assert_ne!(folded, reference, "case must exercise a deposit");
+        assert!(differences.iter().any(|&value| value != 0), "case must exercise a deposit");
     }
     fold_packed_bands(&mut folded, &mut differences, width, height, band_cols, dirty).unwrap();
     assert_eq!(folded, reference, "geometry {width}x{height}, band {band_cols}, records {count}");
