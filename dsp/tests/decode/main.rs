@@ -25,6 +25,7 @@ mod dcc;
 mod debug;
 mod dmx;
 mod garbage;
+mod hostile_bus;
 mod i3c;
 mod modbus;
 mod modules;
