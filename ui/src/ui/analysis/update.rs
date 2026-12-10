@@ -3,7 +3,8 @@
 
 //! The per-record update of the analysers: the spectrum with its lines, Identify and the protocol watch, and power
 //! analysis, run from `Ui::analyzer_update` on every captured sample of the window. A new analyser's computation is
-//! called from `analyzer_update` through its page in `analysers.rs`.
+//! called from `analyzer_update` through its page in `analysers.rs`. The live spectrum and the live power rows are
+//! computed on the `analysis` thread (`background.rs`).
 
 use super::*;
 use crate::ui::magnetic::Taken;
@@ -347,36 +348,6 @@ impl Ui {
         }
     }
 
-    /// Why a power-quality page would show only zeros: the lines that say so (no signal, no current probe, no whole
-    /// cycle), or `None` when the numbers mean something.
-    fn power_quality_reason(&self, v: &[f32], i: &[f32], q: &power::Quality) -> Option<Vec<String>> {
-        let flat = |x: &[f32]| {
-            let (lo, hi) = x
-                .iter()
-                .filter(|a| a.is_finite())
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), &a| (l.min(a), h.max(a)));
-            !(hi - lo > 1e-9)
-        };
-        let (v_name, i_name) = (self.wave_name(self.m.pw_v), self.wave_name(self.m.pw_i));
-        let mut why = Vec::new();
-        if flat(v) {
-            why.push(format!("No voltage: {v_name} shows no signal"));
-        }
-        if flat(i) {
-            let probe = matches!(self.m.pw_i, WaveId::Ch(c) if self.m.ch[c].unit == AmpUnit::A);
-            if probe {
-                why.push(format!("No current: {i_name} reads 0 A, check the current probe"));
-            } else {
-                why.push(format!("No current probe set: {i_name} is not in amps"));
-            }
-        }
-        if why.is_empty() && q.cycles == 0 {
-            why.push("No whole cycle of the voltage in the record".into());
-            why.push("Set the line frequency or a slower time base".into());
-        }
-        (!why.is_empty()).then_some(why)
-    }
-
     /// Voltage, current, input voltage and clock on the grid chosen by `take_waves`.
     fn power_inputs(taken: &Taken, mode: PowerMode) -> (&[f32], &[f32], &[f32], &[f32]) {
         let optional = |k: usize| taken.opt.get(k).and_then(Option::as_deref).unwrap_or_default();
@@ -388,11 +359,12 @@ impl Ui {
         (&taken.v[0], i, vin, clk)
     }
 
-    /// Power analysis of the record: the rows of the page for its mode.
+    /// Power analysis of the record: the rows of the page for its mode. The waves are taken here; a live update hands
+    /// them to the thread (`background.rs`), every other one computes the rows at once.
     pub(super) fn power_update(&mut self, rec: &Record) {
         let mode = self.m.pw_mode;
         let (v_id, i_id) = (self.m.pw_v, self.m.pw_i);
-        let (fline, fsw, reference) = (self.m.line_hz(), self.m.switch_hz(), self.m.pw_ref);
+        self.power_begin();
         let taken = match mode {
             PowerMode::Ripple => self.take_waves(rec, &[v_id], &[Some(i_id), self.m.pw_vin]),
             PowerMode::Rail => self.take_waves(rec, &[v_id], &[self.m.pw_vin, self.m.pw_clk]),
@@ -401,94 +373,144 @@ impl Ui {
         let taken = match taken {
             Ok(t) => t,
             Err(id) => {
-                self.azr.power = vec![format!("{}: Switch on source in the menu", missing_wave(id))];
+                self.power_show(vec![format!("{}: Switch on source in the menu", missing_wave(id))]);
                 return;
             }
         };
-        let (v, i, vin, clk) = Self::power_inputs(&taken, mode);
-        let dt = taken.dt;
-        self.azr.power = match mode {
-            PowerMode::Quality => {
-                let q = power::quality(v, i, dt, fline);
-                match self.power_quality_reason(v, i, &q) {
-                    Some(why) => why,
-                    None => vec![
-                        format!("Vrms {}   Irms {}", si(q.vrms, "V"), si(q.irms, "A")),
-                        format!(
-                            "P {}   S {}   Q {}",
-                            si(q.p_real, "W"),
-                            si(q.s_apparent, "VA"),
-                            si(q.q_reactive, "var")
-                        ),
-                        format!("PF {:.3}   phase {:.1}\u{b0}   f {}", q.pf, q.phase_deg, si(q.freq, "Hz")),
-                        format!("crest V {:.2}   crest I {:.2}   {} cycles", q.crest_v, q.crest_i, q.cycles),
-                    ],
-                }
-            }
-            PowerMode::Harmonics => {
-                let h = power::harmonics(i, dt, None, 15);
-                let mut out = vec!["Current harmonics vs. IEC 61000-3-2 class A".to_string()];
-                out.extend(h.iter().map(|(n, a, lim, pass)| {
-                    format!(
-                        "H{:<2} {:>10}  limit {:>10}  {}",
-                        n,
-                        si(*a, "A"),
-                        if lim.is_finite() { si(*lim, "A") } else { "-".into() },
-                        if *pass { "pass" } else { "FAIL" }
-                    )
-                }));
-                out
-            }
-            PowerMode::Switching => {
-                let s = power::switching(v, i, dt, 10.0);
-                vec![
-                    format!("E on {}   E off {}", si(s.e_on, "J"), si(s.e_off, "J")),
-                    format!("E cond {}   P avg {}", si(s.e_cond, "J"), si(s.p_avg, "W")),
-                    format!("dv/dt {} / {}", si(s.dvdt_rise, "V/s"), si(s.dvdt_fall, "V/s")),
-                    format!("di/dt {} / {}", si(s.didt_rise, "A/s"), si(s.didt_fall, "A/s")),
-                    format!("RDS(on) {}", si(s.rds_on, "\u{3a9}")),
-                    format!("{} transitions", s.transitions.len()),
-                ]
-            }
-            PowerMode::Ripple => {
-                let (pp, ac) = power::ripple(v);
-                let (pk, tpk, i2t) = if i.is_empty() { (f64::NAN, f64::NAN, f64::NAN) } else { power::inrush(i, dt) };
-                let fl = fline.unwrap_or_else(|| power::line_hz(v, dt));
-                let fs = fsw.unwrap_or_else(|| power::switch_hz(v, dt));
-                let line = power::tone_ripple(v, dt, fl);
-                let sw = power::switching_ripple(v, dt, fs);
-                let mut rows = vec![
-                    format!("Ripple {} pp   {} rms AC", si(pp, "V"), si(ac, "V")),
-                    format!("Line {}  {} pp  {} rms", si(fl, "Hz"), si(line.pp, "V"), si(line.rms, "V")),
-                    format!("Switch {}  {} pp  {} rms", si(fs, "Hz"), si(sw.pp, "V"), si(sw.rms, "V")),
-                    format!("Inrush peak {} at {}   I\u{b2}t {}", si(pk, "A"), si(tpk, "s"), si(i2t, "A\u{b2}s")),
-                ];
-                if !vin.is_empty() {
-                    rows.push(format!(
-                        "Turn on {}   turn off {}",
-                        si(power::turn_on_time(vin, v, dt), "s"),
-                        si(power::turn_off_time(vin, v, dt), "s")
-                    ));
-                }
-                rows
-            }
-            PowerMode::Capacitance => {
-                vec![
-                    format!("C {}", si(power::input_capacitance(v, i, dt), "F")),
-                    "The record is the turn-on event".into(),
-                ]
-            }
-            PowerMode::Rail => {
-                let r =
-                    power::rail(v, dt, reference, (!vin.is_empty()).then_some(vin), (!clk.is_empty()).then_some(clk));
-                let refn = reference.map(|v| si(v, "V")).unwrap_or_else(|| "top".into());
-                vec![
-                    format!("Overshoot {}   undershoot {}", si(r.overshoot, "V"), si(r.undershoot, "V")),
-                    format!("DC {}   turn-on max {}", si(r.dc, "V"), si(r.turn_on, "V")),
-                    format!("Reference {}", refn),
-                ]
-            }
+        let input = Input {
+            mode,
+            taken,
+            fline: self.m.line_hz(),
+            fsw: self.m.switch_hz(),
+            reference: self.m.pw_ref,
+            v_name: self.wave_name(v_id),
+            i_name: self.wave_name(i_id),
+            i_amps: matches!(i_id, WaveId::Ch(c) if self.m.ch[c].unit == AmpUnit::A),
         };
+        if let Some(input) = self.power_to_background(input) {
+            self.power_show(power_rows(&input));
+        }
+    }
+}
+
+/// Everything the rows of the power page are computed from, owned, so the thread can take it.
+pub(super) struct Input {
+    mode: PowerMode,
+    pub(super) taken: Taken,
+    fline: Option<f64>,
+    fsw: Option<f64>,
+    reference: Option<f64>,
+    v_name: String,
+    i_name: String,
+    /// the current source is a channel in amps
+    i_amps: bool,
+}
+
+/// Why a power-quality page would show only zeros: the lines that say so (no signal, no current probe, no whole
+/// cycle), or `None` when the numbers mean something.
+fn power_quality_reason(input: &Input, v: &[f32], i: &[f32], q: &power::Quality) -> Option<Vec<String>> {
+    let flat = |x: &[f32]| {
+        let (lo, hi) = x
+            .iter()
+            .filter(|a| a.is_finite())
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), &a| (l.min(a), h.max(a)));
+        !(hi - lo > 1e-9)
+    };
+    let Input { v_name, i_name, .. } = input;
+    let mut why = Vec::new();
+    if flat(v) {
+        why.push(format!("No voltage: {v_name} shows no signal"));
+    }
+    if flat(i) {
+        if input.i_amps {
+            why.push(format!("No current: {i_name} reads 0 A, check the current probe"));
+        } else {
+            why.push(format!("No current probe set: {i_name} is not in amps"));
+        }
+    }
+    if why.is_empty() && q.cycles == 0 {
+        why.push("No whole cycle of the voltage in the record".into());
+        why.push("Set the line frequency or a slower time base".into());
+    }
+    (!why.is_empty()).then_some(why)
+}
+
+/// The rows of the power page for its mode.
+pub(super) fn power_rows(input: &Input) -> Vec<String> {
+    let (v, i, vin, clk) = Ui::power_inputs(&input.taken, input.mode);
+    let (dt, fline, fsw, reference) = (input.taken.dt, input.fline, input.fsw, input.reference);
+    match input.mode {
+        PowerMode::Quality => {
+            let q = power::quality(v, i, dt, fline);
+            match power_quality_reason(input, v, i, &q) {
+                Some(why) => why,
+                None => vec![
+                    format!("Vrms {}   Irms {}", si(q.vrms, "V"), si(q.irms, "A")),
+                    format!("P {}   S {}   Q {}", si(q.p_real, "W"), si(q.s_apparent, "VA"), si(q.q_reactive, "var")),
+                    format!("PF {:.3}   phase {:.1}\u{b0}   f {}", q.pf, q.phase_deg, si(q.freq, "Hz")),
+                    format!("crest V {:.2}   crest I {:.2}   {} cycles", q.crest_v, q.crest_i, q.cycles),
+                ],
+            }
+        }
+        PowerMode::Harmonics => {
+            let h = power::harmonics(i, dt, None, 15);
+            let mut out = vec!["Current harmonics vs. IEC 61000-3-2 class A".to_string()];
+            out.extend(h.iter().map(|(n, a, lim, pass)| {
+                format!(
+                    "H{:<2} {:>10}  limit {:>10}  {}",
+                    n,
+                    si(*a, "A"),
+                    if lim.is_finite() { si(*lim, "A") } else { "-".into() },
+                    if *pass { "pass" } else { "FAIL" }
+                )
+            }));
+            out
+        }
+        PowerMode::Switching => {
+            let s = power::switching(v, i, dt, 10.0);
+            vec![
+                format!("E on {}   E off {}", si(s.e_on, "J"), si(s.e_off, "J")),
+                format!("E cond {}   P avg {}", si(s.e_cond, "J"), si(s.p_avg, "W")),
+                format!("dv/dt {} / {}", si(s.dvdt_rise, "V/s"), si(s.dvdt_fall, "V/s")),
+                format!("di/dt {} / {}", si(s.didt_rise, "A/s"), si(s.didt_fall, "A/s")),
+                format!("RDS(on) {}", si(s.rds_on, "\u{3a9}")),
+                format!("{} transitions", s.transitions.len()),
+            ]
+        }
+        PowerMode::Ripple => {
+            let (pp, ac) = power::ripple(v);
+            let (pk, tpk, i2t) = if i.is_empty() { (f64::NAN, f64::NAN, f64::NAN) } else { power::inrush(i, dt) };
+            let fl = fline.unwrap_or_else(|| power::line_hz(v, dt));
+            let fs = fsw.unwrap_or_else(|| power::switch_hz(v, dt));
+            let line = power::tone_ripple(v, dt, fl);
+            let sw = power::switching_ripple(v, dt, fs);
+            let mut rows = vec![
+                format!("Ripple {} pp   {} rms AC", si(pp, "V"), si(ac, "V")),
+                format!("Line {}  {} pp  {} rms", si(fl, "Hz"), si(line.pp, "V"), si(line.rms, "V")),
+                format!("Switch {}  {} pp  {} rms", si(fs, "Hz"), si(sw.pp, "V"), si(sw.rms, "V")),
+                format!("Inrush peak {} at {}   I\u{b2}t {}", si(pk, "A"), si(tpk, "s"), si(i2t, "A\u{b2}s")),
+            ];
+            if !vin.is_empty() {
+                rows.push(format!(
+                    "Turn on {}   turn off {}",
+                    si(power::turn_on_time(vin, v, dt), "s"),
+                    si(power::turn_off_time(vin, v, dt), "s")
+                ));
+            }
+            rows
+        }
+        PowerMode::Capacitance => {
+            vec![format!("C {}", si(power::input_capacitance(v, i, dt), "F")), "The record is the turn-on event".into()]
+        }
+        PowerMode::Rail => {
+            let r = power::rail(v, dt, reference, (!vin.is_empty()).then_some(vin), (!clk.is_empty()).then_some(clk));
+            let refn = reference.map(|v| si(v, "V")).unwrap_or_else(|| "top".into());
+            vec![
+                format!("Overshoot {}   undershoot {}", si(r.overshoot, "V"), si(r.undershoot, "V")),
+                format!("DC {}   turn-on max {}", si(r.dc, "V"), si(r.turn_on, "V")),
+                format!("Reference {}", refn),
+            ]
+        }
     }
 }
 

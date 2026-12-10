@@ -31,7 +31,7 @@ The keys on 2026-11-15, as read by the code (`crate::sysconf::flag` and `setting
 | `acq.read_lead = on` | the read-out of a long batch starts after frames 0 and 1, which are left out unseen anyway (`docs/protocols/acquisition-start.md`, "Frames 0 and 1 of a batch") | off by default; a play of several frames from a frame other than 0 in a live batch is not yet verified on hardware (added 2026-12-10) |
 | `acq.interp = fast` | the fast interpolation of sparse frames | off by default |
 | `perf.place = on` | the threads and the DMA interrupts on fixed cores | off by default |
-| `analysis.background = on` | the live spectrum measured on a background thread | off by default |
+| `analysis.background = on` | the live spectrum and the live power rows measured on a background thread | off by default (the power rows added 2026-12-10) |
 | `perf.fifo = off` | the acquisition thread at normal priority instead of `SCHED_FIFO` 1 | on by default since it was verified on the unit 2026-11-25 (one thread at FIFO, the hw thread) |
 | `perf.clocks = off` | no A72 and GPU clock floors while the acquisition runs | on by default since it was verified on the unit 2026-11-25 (1416 MHz and 600 MHz in RUN, back at STOP, 39 °C) |
 | `trig.serial_hw = on` | the UART protocol trigger in the FPGA's receiver | off by default |
