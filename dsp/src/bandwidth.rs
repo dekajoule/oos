@@ -257,9 +257,15 @@ fn step_response_checked(
         return Ok(None);
     }
     let at = |i: isize| v[i.rem_euclid(n as isize) as usize] as f64;
-    // the rising 50 % crossing (first one, cyclic)
+    // the rising 50 % crossing, of the rising edge found with hysteresis: from a point below 30 % to the first one above
+    // 70 %, then back to the last 50 % crossing before it. The first crossing of the middle alone was now and then noise
+    // on the falling edge stepping back up, with no 90 % crossing after it: no edge (a DHO924S, a 71.3 kHz square folded
+    // on 50000 bins, about one fold in 300)
     let mid = (lo + hi) / 2.0;
-    let Some(e) = (0..n as isize).find(|&i| at(i - 1) < mid && at(i) >= mid) else { return Ok(None) };
+    let (low, high) = (lo + 0.3 * amp, lo + 0.7 * amp);
+    let Some(start) = (0..n as isize).find(|&i| at(i) < low) else { return Ok(None) };
+    let Some(up) = (start + 1..=start + n as isize).find(|&i| at(i) > high) else { return Ok(None) };
+    let Some(e) = (start + 1..=up).rev().find(|&i| at(i - 1) < mid && at(i) >= mid) else { return Ok(None) };
     let q = (n / 4) as isize;
     let seg: Vec<f64> = (e - q..e + q).map(at).collect();
     let c = q as usize; // the crossing in seg
@@ -353,6 +359,27 @@ mod tests {
 
     fn step_response(v: &[f32], dt: f64) -> Option<StepResponse> {
         step_response_checked(v, dt, &mut || Ok(())).unwrap()
+    }
+
+    /// Break it catches (a DHO924S, a 71.3 kHz square folded on 50000 bins, about one fold in 300 with no edge): noise
+    /// on the falling edge stepping back up across the middle was taken for the rising edge, and no 90 % crossing came
+    /// after it. The rising edge is found with hysteresis.
+    #[test]
+    fn noise_on_the_falling_edge_is_not_the_rising_edge() {
+        let n = 1000;
+        // high, a falling edge with a step back up across the middle, low, a rising edge of 20 bins, high
+        let mut v: Vec<f32> = (0..n).map(|i| if (300..700).contains(&i) { 0.0 } else { 1.0 }).collect();
+        v[300..306].copy_from_slice(&[0.8, 0.45, 0.4, 0.56, 0.3, 0.1]);
+        for (j, x) in v[700..720].iter_mut().enumerate() {
+            *x = j as f32 / 20.0;
+        }
+        let r = step_response(&v, 1e-9).expect("the rising edge");
+        // 10 to 90 % of a 20-bin ramp: 16 bins
+        assert!((r.rise - 16e-9).abs() < 0.6e-9, "rise {}", r.rise);
+        // the edge is the ramp's middle, not the step back up on the falling edge
+        let (a, b) = (r.edge[r.edge_at - 1], r.edge[r.edge_at]);
+        assert!(a < b && (0.4..0.65).contains(&b), "edge at {a} -> {b}");
+        assert!(r.edge[r.edge_at + 10] > 0.9 && r.edge[r.edge_at - 12] < 0.1);
     }
 
     #[test]
