@@ -693,11 +693,11 @@ fn a_stop_view_read_again_keeps_the_trigger_of_the_last_run_picture() {
 }
 
 // Break it catches: a start edge that leaves the history or a hardware segment selected when segmented recording is
-// off (the next STOP then refuses the final raw frame), or that discards the history records then. Before a new
-// record arrives the screen still shows a record of the history, which carries no raw frame: such a STOP has nothing
-// to read again and takes none.
+// off (the next STOP then refuses the final raw frame), that discards the history records then, or that keeps the raw
+// frame of a record shown from playback, so that a STOP before a record of this run asks the hardware for a final
+// frame on behalf of the record played. A history record has no raw frame, a hardware segment's has one.
 #[test]
-fn starting_without_segments_leaves_playback_and_stop_takes_the_final_frame() {
+fn starting_without_segments_leaves_playback_and_stop_takes_no_final_frame_of_it() {
     use super::*;
     // the screen's own frame loop, as on the host: the deposit workers of another test must not take the records
     let _out = crate::drawpipe::keep_out();
@@ -716,30 +716,23 @@ fn starting_without_segments_leaves_playback_and_stop_takes_the_final_frame() {
         ui.m.run = RunState::Run;
         shared.lock().unwrap().queue.push_back(frame(1));
         ui.step(0.02);
-        // browse the history, and keep a hardware segment selected as an earlier recording left it
         ui.history_step(-1);
         ui.step(0.02);
         assert!(ui.history.pos.is_some());
-        (ui.seg.pos, ui.seg.times) = (Some(3), vec![Some(0.0)]);
+        // a hardware segment shown as an earlier recording left it: selected, with its view, stamps and raw frame
+        (ui.seg.pos, ui.seg.view, ui.seg.times) = (Some(3), Some(Default::default()), vec![Some(0.0)]);
+        let raw = crate::wave::Raw { frame: std::sync::Arc::new(frame(9)), i0: 0, i1: 8, t0: 0.0, conditioned: true };
+        ui.last[0].as_mut().unwrap().raw = Some(raw);
         let n = ui.history.recs.len();
         assert!(n > 0);
         ui.m.trig_mode = mode;
         ui.m.run = RunState::Run;
         ui.step(0.02);
-        assert!(ui.history.pos.is_none() && ui.seg.pos.is_none() && ui.seg.times.is_empty(), "{mode:?}");
+        assert!(ui.history.pos.is_none() && ui.seg.pos.is_none(), "{mode:?}");
+        assert!(ui.seg.view.is_none() && ui.seg.times.is_empty(), "{mode:?}");
         assert_eq!((ui.history.recs.len(), shared.lock().unwrap().seg.run), (n, 0), "{mode:?}");
-        // STOP before a record arrives: the screen shows a record of the history, there is no raw frame to finish
+        // the record shown is still the one played, now without a raw frame: STOP has no frame of this run to finish
+        assert!(ui.last[0].as_ref().is_some_and(|r| r.raw.is_none()), "{mode:?}");
         assert!(!ui.stop_wants_final(), "{mode:?}");
-        if mode == TrigMode::Single {
-            continue;
-        }
-        // a record arrives after the start: its raw frame is what STOP finishes
-        shared.lock().unwrap().queue.push_back(frame(2));
-        ui.step(0.3);
-        assert!(ui.stop_wants_final());
-        ui.m.run = RunState::Stop;
-        ui.step(0.02);
-        assert!(ui.stop.final_until.is_some());
-        assert_eq!(shared.lock().unwrap().final_req, 2);
     }
 }

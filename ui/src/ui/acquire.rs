@@ -543,7 +543,13 @@ impl Ui {
             // the final-frame request of the next STOP, counted here so that a `*OPC?` taken with the STOP, before
             // this step sees it, waits for it (`OperationToken::Stop`)
             self.stop.final_req += 1;
-            // Starting acquisition leaves playback, even if segmented recording was switched off.
+            // Starting acquisition leaves playback, even if segmented recording was switched off. A record shown from
+            // it keeps no raw frame: STOP before a record of this run has nothing of its own to read again.
+            if self.history.pos.is_some() || self.seg.pos.is_some() {
+                if let Some(shown) = self.last[0].as_mut() {
+                    shown.raw = None;
+                }
+            }
             self.history.pos = None;
             (self.seg.pos, self.seg.view) = (None, None);
             self.seg.times.clear();
