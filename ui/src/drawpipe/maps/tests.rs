@@ -55,8 +55,8 @@ fn saturating_planes_are_associative_and_zero_is_identity() {
 
 /// Four band planes folded into one Dots plane in each of the 24 orders, with `add_map` and with `move_map`: every
 /// order gives the capped sum. The planes cross block boundaries, end in a partial block with counts, hold a block
-/// empty in one band and one empty in every band (so `clear_map` skips it), and one pixel saturates on the second
-/// merge.
+/// empty in some bands and one empty in all of them, and one pixel saturates on the second merge. Whether a block
+/// without counts is skipped only saves work and is not checked here; the results with such blocks are.
 #[test]
 fn every_band_order_produces_the_same_saturated_plane() {
     let mut bands = [[0u16; 194]; 4];
