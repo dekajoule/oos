@@ -128,7 +128,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0112](process/0112-a-co-maintainer-passes-owner-like-the-maintainer.md) | process | A co-maintainer named in a repository variable passes `owner` like the maintainer | proposed |
 | [0113](hardware/0113-the-played-window-of-the-live-compression-is-on-by-default.md) | hardware | the played window of the live compression is on by default | proposed |
 | [0114](hardware/0114-the-live-compression-floor-is-3-for-short-records.md) | hardware | the live compression starts at factor 3 for short records | proposed |
-| [0115](hardware/0115-a-played-crop-lets-a-slow-view-compress.md) | hardware | a played crop lets a slow view compress | proposed |
+| [0115](hardware/0115-a-played-crop-lets-a-short-slow-record-compress.md) | hardware | a played crop lets a short slow record compress | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents

@@ -250,9 +250,6 @@ mod tests {
     #[test]
     fn bus_view_first_pending_keeps_the_decoder_entry() {
         let _workers = crate::drawpipe::keep_out();
-        // raw records with the decoder off too: at 1 ms/div the played crop compresses, and switching the decoder on
-        // would then start a new view and leave the record queued before it out (`policy::compress::gains`)
-        crate::board::policy::compress::force(Some(false));
         let (mut ui, shared) = hw_bus();
         ui.m.dec_on = false;
         ui.step(0.3);

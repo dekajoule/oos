@@ -268,7 +268,7 @@ pub fn settings(m: &Model, program_afe: bool) -> Settings {
 /// the record is that of the step above (`s.tdiv`), the screen shows less of it, and a factor for the step left fewer
 /// points per column than the pairs path of the drawing needs (`drawpipe::draw_frame`). Only where it gains
 /// (`policy::compress::gains`): a raw read slower than the recording, a raw record too long for the frame checks, or a
-/// batch that plays only a crop of its record that leaves out a real part of it (`play_window`, the played window on).
+/// short record whose batch plays only a crop that leaves out a real part of it (`play_window`, the played window on).
 pub(super) fn live_compress(m: &Model, s: &mut Settings) {
     use crate::board::policy::compress;
     if slow_mode(m) != Slow::Off
@@ -288,8 +288,10 @@ pub(super) fn live_compress(m: &Model, s: &mut Settings) {
         Some(((_, n, _), true)) => n as u32,
         _ => p.memsel,
     };
+    // how long the record lasts (`plan::record_ns`, built for the unit and the tests only)
+    let record_ns = (f64::from(p.memsel) * 1e9 / p.rate.max(1) as f64) as u64;
     // the raw read's bytes per sample of each played channel (`seq::frame_bytes`: 2 x ratio a sample time)
-    if compress::gains(2 * u64::from(p.ratio) * p.rate, p.memsel, played) {
+    if compress::gains(2 * u64::from(p.ratio) * p.rate, p.memsel, played, record_ns) {
         s.compress = k;
     }
 }
