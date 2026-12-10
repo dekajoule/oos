@@ -317,12 +317,16 @@ covers these lines too. Its public part is in `keys/release.pub`, apart from the
 page answers with the provenance on its second line, or 409 `REFUSED: <reason>`. From a USB stick, the dry run
 `oos-update install /mnt/usb/FILE` shows both lines before `--execute` writes anything.
 
-`update.releases_only = on` in `/oos/system.conf` takes only releases whose statement checks, from the web page and
+`update.releases_only = on` in the system settings takes only releases whose statement checks, from the web page and
 the shell; `oos-update install FILE --any-build` installs another signed package in spite of it. The switch is off by
 default and set by hand in a root shell (SSH): no menu, SCPI command or web page writes it. A settings file that is
-there but cannot be read refuses the install (it may hold the switch); a missing one counts as off. The files are
-those `oos-conf` reads ([network.md](network.md) 6): without the data partition the settings in RAM,
-`/tmp/oos-system.conf`, instead of `/oos/system.conf`.
+there but cannot be read refuses the install (it may hold the switch); a missing one counts as off. The files, in
+this order, the last line of the key winning: `/etc/oos/system.conf` (the image's defaults), `/oos/system.conf` whenever
+it is there, and, only without the data partition (`/oos/setups` is no directory, [network.md](network.md) 5), the
+settings in RAM, `/tmp/oos-system.conf`. `/oos/system.conf` counts also without `/oos/setups`, so the switch fails
+closed: with `/oos` mounted but `/oos/setups` missing (it could not be made on a full or read-only file system) a
+switch set there is not lost. `oos-conf`, for the scripts, reads `/oos/system.conf` only with the data partition, as
+oos-ui shows the settings.
 
 Host-tested (the statement's tests in `hal/src/update/release.rs`, `pack` and `verify` in
 `fpgad/tests/update_output.rs`); not yet run on a unit. A package built before the release job signs reads as "not a

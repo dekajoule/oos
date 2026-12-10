@@ -342,7 +342,8 @@ Three keys of the system settings that rcS reads before the network comes up (`o
 the file oos-ui writes: `/oos/system.conf` when the data partition is mounted (`/oos/setups` is a directory, the test
 of the scripts and of oos-ui), else the settings in RAM, `/tmp/oos-system.conf` (section 5). The last line wins, also
 one with an empty value. oos-ui keeps these lines when it writes the file. Every script of the image reads the system
-settings through `oos-conf`, and the update reads `update.releases_only` by the same rule.
+settings through `oos-conf`; the update reads `update.releases_only` by the same rule, but keeps `/oos/system.conf`
+without the data partition too, so that the switch fails closed ([update.md](update.md#release-statement)).
 Without `/etc/oos/system.conf` and without the keys everything is as before. The same image default applies to the keys
 of section 5 (oos-ui and rcS read it first), so a unit image can ship `remote.ssh = on`: SSH at power-on without a
 setting on the scope.
@@ -450,10 +451,7 @@ after the firewall, in the background, and oos-ui restarts or stops it when a se
 
 **When it listens.** Only with `remote.ssh = on`, a non-empty `net.allow` (section 6) and the firewall table loaded.
 The keys are read through `oos-conf` (section 6): without the data partition from the settings in RAM, so the switch
-and Allowed set on the screen count there too, until power-off. Before, they were read from `/oos/system.conf`
-only: a scope whose data partition was left unmounted after an `e2fsck` failure showed SSH settings > State `off`
-with the switch on and Allowed set (seen on the DHO924S unit; the fix is verified on the host only, not yet on
-hardware).
+and Allowed set on the screen count there too, until power-off (verified on the host only, not yet on hardware).
 Without `net.allow`, or when `nft` refused the ruleset, port 22 stays closed (state `off: needs net.allow`,
 `off: firewall not loaded`), so SSH never opens to a network that was not named. Remote services > Allowed sets the
 list (section 6) and SSH follows it at once when its switch is on: a list set starts the listener after the firewall

@@ -37,7 +37,7 @@ pub mod release;
 pub use card::Card;
 use card::{check_image, Region};
 use hash::{hex, unhex};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Default place of the state file (OOS data partition).
 pub const STATE_PATH: &str = "/oos/update/state";
@@ -56,37 +56,44 @@ pub fn release_keys() -> Vec<[u8; 32]> {
     pkg::parse_keys(RELEASE_KEYS)
 }
 
-/// Whether this scope installs only checked releases: `RELEASES_ONLY = on` in the system settings, read as `oos-conf`
-/// reads them (`conf_files`), the last line of the key wins. `OOS_CONF_FILES` names other files, as for `oos-conf`.
-/// Err when a settings file is there but cannot be read: the switch may be on in it, so the install is refused rather
-/// than taken as off (a missing file is the default, off).
+/// Whether this scope installs only checked releases: `RELEASES_ONLY = on` in the system settings (`conf_files`), the
+/// last line of the key wins. `OOS_CONF_FILES` names other files, as for `oos-conf`. Err when a settings file is there
+/// but cannot be read: the switch may be on in it, so the install is refused rather than taken as off (a missing file
+/// is the default, off).
 pub fn releases_only() -> Result<bool, String> {
-    let files =
-        std::env::var("OOS_CONF_FILES").unwrap_or_else(|_| conf_files(Path::new("/oos/setups").is_dir()).into());
-    releases_only_in(&files)
-}
-
-/// The settings files of `oos-conf`: the image's defaults, then the file oos-ui writes (`sysconf::default_path`):
-/// /oos/system.conf with the data partition (`/oos/setups` is a directory), else the settings in RAM.
-fn conf_files(data_partition: bool) -> &'static str {
-    if data_partition {
-        "/etc/oos/system.conf /oos/system.conf"
-    } else {
-        "/etc/oos/system.conf /tmp/oos-system.conf"
+    match std::env::var("OOS_CONF_FILES") {
+        Ok(files) => releases_only_in(&files.split_whitespace().map(PathBuf::from).collect::<Vec<_>>()),
+        Err(_) => releases_only_in(&conf_files(Path::new("/"))),
     }
 }
 
-/// `releases_only` with the files named in `files`, separated by blanks.
-fn releases_only_in(files: &str) -> Result<bool, String> {
+/// The settings files `releases_only` reads, under `root` (`/` on the scope): the image's defaults, then
+/// /oos/system.conf whenever it is there, then, without the data partition (`SETUPS_DIR` is no directory: oos-ui's
+/// `sysconf::default_path`), the settings in RAM, where oos-ui keeps them then. /oos/system.conf stays in the list
+/// without the data partition so that the switch fails closed: with /oos mounted but /oos/setups missing (its mkdir
+/// failed on a full or read-only file system) a switch set there still counts.
+fn conf_files(root: &Path) -> Vec<PathBuf> {
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    let mut files = vec![at(crate::CONF_IMAGE_PATH), at(crate::CONF_PATH)];
+    if !at(crate::SETUPS_DIR).is_dir() {
+        files.push(at(crate::CONF_TMP_PATH));
+    }
+    files
+}
+
+/// `releases_only` with the files `files`; a missing one is skipped.
+fn releases_only_in(files: &[PathBuf]) -> Result<bool, String> {
     let mut text = Vec::new();
-    for f in files.split_whitespace() {
+    for f in files {
         match std::fs::read_to_string(f) {
             Ok(t) => text.push(t),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(format!(
                     "{}: {}: cannot tell whether this scope installs only releases ({}): refused",
-                    f, e, RELEASES_ONLY
+                    f.display(),
+                    e,
+                    RELEASES_ONLY
                 ))
             }
         }
