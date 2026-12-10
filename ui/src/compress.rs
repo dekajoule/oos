@@ -33,6 +33,17 @@ pub fn live(f: &Frame) -> bool {
     f.envelope && !f.roll && !f.scan && f.acq.1 <= MAX_DEPTH as usize
 }
 
+/// A frame of the live compression that holds a crop of its record (the played window,
+/// `board::policy::compress::crop`), not all of it: at least one group of 8 points (8 x k samples) fewer than the
+/// record. The FPGA sends whole groups of 8 points (record-play.md 3.4), so the whole record played lacks fewer than
+/// 8 x k samples, and a crop leaves out at least that many. Its margins hold the near window of the trigger search
+/// alone, which is all its software trigger looks at (`wave::trig_near_only`).
+pub fn cropped(f: &Frame) -> bool {
+    let k = (f.dt * f.acq.0).round().max(1.0) as usize;
+    let points = f.ch.iter().map(Vec::len).max().unwrap_or(0);
+    live(f) && points > 0 && (points + 8) * k <= f.acq.1
+}
+
 /// Points of the moving average the trigger refinement runs on (`oos_dsp::edges::near::edge_smooth_near`): about one
 /// column, an even number so that the average always holds whole pairs (an odd one moves the edge by half a point).
 pub fn smooth_len(x_per_point: f64) -> usize {

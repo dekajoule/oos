@@ -15,6 +15,7 @@
 pub mod bluez;
 pub mod bootcard;
 pub mod bootstatus;
+pub mod cardmode;
 pub mod dbus;
 pub mod fsutil;
 #[cfg(test)]
@@ -49,6 +50,16 @@ pub fn key_value_lines<'a>(
     let lines = lines.filter(|(_, l)| l.trim_start().chars().next().is_some_and(|c| c != '#'));
     lines.map(|(n, l)| (n + 1, l, l.split_once('=')))
 }
+
+/// The system settings on OOS's own data partition (docs/network.md 5).
+pub const CONF_PATH: &str = "/oos/system.conf";
+/// The defaults of an image built for one unit (boot/build-dev-image.sh `OOS_UNIT`, docs/network.md 6).
+pub const CONF_IMAGE_PATH: &str = "/etc/oos/system.conf";
+/// The system settings without the data partition: in RAM, lost at power-off.
+pub const CONF_TMP_PATH: &str = "/tmp/oos-system.conf";
+/// The data partition is there when this is a directory (oos-ui's `sysconf::data_partition`; the scripts of the image
+/// ask `[ -d /oos/setups ]`).
+pub const SETUPS_DIR: &str = "/oos/setups";
 
 /// The end of a value of system.conf: a comment starts with `#` after a space or a tab.
 pub fn conf_uncomment(v: &str) -> &str {

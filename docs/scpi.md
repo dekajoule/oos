@@ -38,7 +38,7 @@ Waveform names are `CHAN1` through `CHAN4` as available on the model, and `R1` t
 
 | Command | Meaning |
 | --- | --- |
-| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version>`. On a computer the serial can be `0`. Announced (ADR 0099, proposed): from the release after the next one the fourth field becomes `oos-ui <version> build <build>`, the image's build in letters, digits and `-._`, so two builds of one release can be told apart; it stays one field, and without a build file it stays `oos-ui <version>`. |
+| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version> build <build>` ([ADR 0099](adr/code/0099-idn-names-the-build-in-its-fourth-field-after-a-release-of-notice.md)). The fourth field names the version and the image's build (the first word of its build file, in letters, digits and `-._`, for example `oos-ui 0.2.5 build 20261201-100152`), so two builds of one release can be told apart; the answer keeps four comma-separated fields. A client that reads the version takes the second word of the fourth field, not the whole field. Without a build file (on a computer, in a test) the fourth field is `oos-ui <version>`. On a computer the serial can be `0`. |
 | `*RST` | Restore the app's default configuration. This changes the acquisition workspace. The waveform transfer starts again too: `:WAV:SOURce CHAN1`, `:MODE NORMal`, `:FORMat BYTE`, `:STARt 1`, `:STOP` through the last point. |
 | `*CLS` | Clear the SCPI error/status state and pending operation-complete event registrations. Does not clear waveform memory. |
 | `*OPC?` | Wait for the defined finite operations below, then return `1`. |
@@ -276,7 +276,7 @@ The example deliberately stops acquisition and retains that state. It reads one 
 
 | Command | Reply / parameters |
 | --- | --- |
-| `:MEASure:ITEM? <item>[,<source>]` | Standard scalar; default source is the current Measure selection. Valid items are listed below. A channel's value is only of a capture taken under the current settings: in RUN on the scope, after a setting change (also one earlier in the same message, before the screen applied it) and while a `:SINGle` is armed, the query waits up to 3 s for a capture of the new settings like `*OPC?`, without holding the other clients or the screen, and answers `9.9E37` when none comes in time (Normal or Single without a trigger). In STOP the record shown is measured, as for Bandwidth. A value still computed on the measurement worker (a record of more than 262144 points, a ref slot, a row with its own levels while stopped) is waited for the same way, within the same 3 s; in RUN the value of the last record of the same settings answers as soon as there is one, while a running roll or scan record and a row with its own levels in RUN answer at once as before. Set the client's timeout above 3 s; the query waits only when nothing was answered before it in its message, and the MCP tool does not wait (ADR 0109). |
+| `:MEASure:ITEM? <item>[,<source>]` | Standard scalar; default source is the current Measure selection. Valid items are listed below. A channel's value is only of a capture taken under the current settings: in RUN on the scope, after a setting change (also one earlier in the same message, before the screen applied it), after a `:RUN` from STOP (also with the settings unchanged: a record of the run before is no capture of the new one) and while a `:SINGle` is armed, the query waits up to 3 s for a capture of the new settings like `*OPC?`, without holding the other clients or the screen, and answers `9.9E37` when none comes in time (Normal or Single without a trigger). In STOP the record shown is measured, as for Bandwidth. A value still computed on the measurement worker (a record of more than 262144 points, a ref slot, a row with its own levels while stopped) is waited for the same way, within the same 3 s; in RUN the value of the last record of the same settings answers as soon as there is one, while a running roll or scan record and a row with its own levels in RUN answer at once as before. Set the client's timeout above 3 s; the query waits only when nothing was answered before it in its message, and the MCP tool does not wait (ADR 0109). |
 | `:MEASure:ITEM? <pair>,<A>,<B>` | Pair scalar, with native physical-time alignment; omitted roles use the Measure selections. Of a channel only of a capture of the current settings, waited for as for a standard scalar; a value still on the pair worker answers `9.9E37` at once. |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | Add a standard/pair readout. Duplicates preserve statistics and Single. |
 | `:MEASure:SOURce[?] <A>[,<B>]` | Default Measure source(s); query returns A. Sources are `CHANn|Rn`. |
@@ -506,10 +506,10 @@ raw replays, STOP views and final reads, roll/scan chunks, segment stamps and wa
 live-compression and deep-window raw re-reads. Optional-read timeouts retain the analog batch; mandatory-read
 timeouts enter recovery. Other I/O errors do not increment this counter.
 
-`:SYSTem:STATe?`'s `play` is there only with `acq.play_window = on` (ADR 0010): `play lo <first point> n <points> k
-<factor> refused <count>` is the crop of the last compressed batch (record-play.md 3.4), `play whole refused <count>`
-before the first one; `refused` counts the crops `seq::crop_ok` turned down since the start, each read as the whole
-record.
+`:SYSTem:STATe?`'s `play` is there unless `acq.play_window = off` (on by default since 2026-12-09, ADR 0113): `play lo
+<first point> n <points> k <factor> refused <count>` is the crop of the last compressed batch (record-play.md 3.4),
+`play whole refused <count>` before the first one; `refused` counts the crops `seq::crop_ok` turned down since the
+start, each read as the whole record.
 
 `:SYSTem:STATe?`'s `acq stop` is what the hardware confirmed of a STOP the screen holds: `running` (no STOP held),
 `observed` (the stop pulse went out and the FSM's STOPPED status was seen), `unarmed` (nothing was armed, so nothing

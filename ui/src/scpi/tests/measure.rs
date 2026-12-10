@@ -699,12 +699,11 @@ mod fence {
         }
     }
 
-    /// Break it catches (review of #1026, point 2): a view read again in STOP after a setting change carries the stamp
-    /// of the new settings (`Replay`), not that of its samples; RUN with the query in the same message released it on
-    /// that stamp and answered the samples of the settings before. Ignored until the RUN after STOP checks the samples'
-    /// own identity (acquisition, STOP-final).
+    /// Break it catches (review of #1026, point 2; #1038): a view read again in STOP after a setting change carries
+    /// the stamp of the new settings (`Replay`), not that of its samples; RUN with the query in the same message
+    /// released it on that stamp and answered the samples of the settings before. The samples' own stamp
+    /// (`Frame::captured`, set by the thread: `hw/stop_tests.rs`) is the one compared.
     #[test]
-    #[ignore = "open defect, review of #1026 point 2: a STOP re-read releases the query on RUN"]
     fn run_after_a_view_read_again_under_new_settings_does_not_answer_the_samples_before() {
         let (mut s, mut ui, cv, shared) = stepped();
         // a part of a deeper record (not the whole acquisition): STOP reads its views again
@@ -727,8 +726,10 @@ mod fence {
         assert_eq!(line(&mut s, &mut ui, &cv, ":CHANnel1:SCALe 0.5;*OPC?"), "1");
         ui.step(0.05);
         assert_ne!(ui.m.hw_stamp, old, "the step moved the stamp");
-        // as the thread reads it (`hw/stop.rs`): the samples of the STOP under the stamp of the view asked for
-        let view = crate::board::Frame { fixed_ti: Some(6250.0), ..partial(2, 0.25, ui.m.hw_stamp) };
+        // as the thread reads it (`hw/stop.rs`): the samples of the STOP, of the stamp before, under the stamp of the
+        // view asked for
+        let (captured, fixed_ti) = (Some(old), Some(6250.0));
+        let view = crate::board::Frame { captured, fixed_ti, ..partial(2, 0.25, ui.m.hw_stamp) };
         assert!(shared.lock().unwrap().keep_replay(view), "the thread read the view again");
         ui.step(0.05);
         ui.step(0.05);
@@ -753,5 +754,84 @@ mod fence {
         let mut query = Program::new(&format!(":CHANnel1:SCALe 0.5;{VPP}"));
         let answer = text(s.poll_program(&mut ui, &cv, &mut query));
         assert!((value(&answer) - 0.5).abs() < 1e-6, "{answer}");
+    }
+
+    /// Host-side model of a running session whose board reports the FPGA's Average (16 records), CH1 alone at 1 us/div:
+    /// the frames come through the step's simulated queue, `capture` made as an average frame with `hw_avg` set. Nothing
+    /// here ran on a unit; that the FPGA's average behaves this way is not yet verified on hardware.
+    fn averaged() -> (Scpi, Ui, Canvas, crate::board::HwShared) {
+        let (s, mut ui, cv, shared) = stepped();
+        (ui.m.acq, ui.m.avg_hw, ui.m.avg_count) = (AcqMode::Average, true, 16);
+        use crate::board::Board as _;
+        assert!(crate::board::board().avg_hw(&ui.m), "the FPGA averages these settings");
+        (s, ui, cv, shared)
+    }
+
+    fn averaged_capture(seq: u64, amplitude: f32, stamp: u64) -> crate::board::Frame {
+        crate::board::Frame { hw_avg: true, ..capture(seq, false, amplitude, stamp) }
+    }
+
+    /// Break it catches (stale Average), as a host test of the logic: the value of an average frame read before a
+    /// setting change answered as the new settings' one. A frame built under the settings before (it carries their
+    /// stamp) is the record shown until the change is published and for as long as the new settings' first average
+    /// has not come; a late frame of the old stamp, which the thread read before it saw the change, does not release
+    /// the query either. Only an average of the new settings answers. The frames are simulated; how the FPGA's average
+    /// delivers them is not yet verified on hardware.
+    #[test]
+    fn a_hardware_average_before_a_setting_change_is_not_answered_after_it() {
+        let (mut s, mut ui, cv, shared) = averaged();
+        ui.step(0.05);
+        let old = ui.m.hw_stamp;
+        shared.lock().unwrap().queue.push_back(averaged_capture(1, 0.25, old));
+        ui.step(0.05);
+        assert_eq!(ui.meas_shown_frame(), Some((1, false)), "the average is the record shown");
+        let answer = value(&line(&mut s, &mut ui, &cv, VPP));
+        assert!((answer - 0.5).abs() < 1e-3, "the average of the settings shown answers: {answer}");
+        let mut query = Program::new(&format!(":CHANnel1:SCALe 0.5;{VPP}"));
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "the change is not published yet");
+        ui.step(0.05);
+        assert_ne!(ui.m.hw_stamp, old, "the step moved the stamp");
+        assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "the average is of the settings before");
+        assert!(ui.fact_pair(0, WaveId::Ch(0), WaveId::Ch(0)).is_nan(), "nor is a pair of it answered");
+        // the thread's average read before it saw the change, delivered after it
+        shared.lock().unwrap().queue.push_back(averaged_capture(2, 0.25, old));
+        ui.step(0.05);
+        let early = s.poll_program(&mut ui, &cv, &mut query).map(|a| text(Some(a)));
+        assert!(early.is_none(), "answered with an average of the settings before: {early:?}");
+        shared.lock().unwrap().queue.push_back(averaged_capture(3, 0.4, ui.m.hw_stamp));
+        ui.step(0.05);
+        let answer = value(&text(s.poll_program(&mut ui, &cv, &mut query)));
+        assert!((answer - 0.8).abs() < 1e-3, "the average of the new settings: {answer}");
+        crate::deepmeas::force(None);
+    }
+
+    /// Break it catches (stale Average): a SINGLE pressed again with the same settings, which the hardware average
+    /// starts over for (`hw_avg_restart`), answering the average of the press before. The press moves the stamp and
+    /// asks the thread to clear its average; the query waits for the average of the new press.
+    #[test]
+    fn a_new_single_does_not_answer_the_hardware_average_of_the_press_before() {
+        let (mut s, mut ui, cv, shared) = averaged();
+        ui.m.trig_mode = TrigMode::Single;
+        ui.step(0.05);
+        shared.lock().unwrap().queue.push_back(averaged_capture(1, 0.25, ui.m.hw_stamp));
+        ui.step(0.05);
+        let answer = value(&line(&mut s, &mut ui, &cv, VPP));
+        assert!((answer - 0.5).abs() < 1e-3, "the average of the press shown: {answer}");
+        // the press is over, a new one arms
+        ui.m.run = RunState::Stop;
+        ui.step(0.05);
+        let (stamp, clear) = (ui.m.hw_stamp, shared.lock().unwrap().avg_clear);
+        ui.m.run = RunState::Run;
+        let mut query = Program::new(VPP);
+        ui.step(0.05);
+        assert_ne!(ui.m.hw_stamp, stamp, "the new press moved the stamp");
+        assert!(shared.lock().unwrap().avg_clear > clear, "the thread is asked to clear its average");
+        let early = s.poll_program(&mut ui, &cv, &mut query).map(|a| text(Some(a)));
+        assert!(early.is_none(), "answered with the average of the press before: {early:?}");
+        shared.lock().unwrap().queue.push_back(averaged_capture(2, 0.4, ui.m.hw_stamp));
+        ui.step(0.05);
+        let answer = value(&text(s.poll_program(&mut ui, &cv, &mut query)));
+        assert!((answer - 0.8).abs() < 1e-3, "the average of the new press: {answer}");
+        crate::deepmeas::force(None);
     }
 }

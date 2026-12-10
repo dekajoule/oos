@@ -48,7 +48,7 @@ impl EdgeSeek {
     /// the point (the smoothed samples reach that far, `smoothed`). `col` is the caller's screen column, not its
     /// smoothing, so that consumers smoothing differently search one window (oos-ui's `wave::trig_near_only` says where:
     /// AC and LF-reject coupling, the raw window of a deep record, an edge trigger read at the full rate; the column is
-    /// `wave::near_col`). The search is answered from the samples of that span alone (`near_window`,
+    /// `near_col`). The search is answered from the samples of that span alone (`near_window`,
     /// `edge_near_window`), also where `col` is wider than `l` (a map wider than the screen's columns smooths to fewer
     /// samples than `near_span(col)` counts).
     pub fn near(self, col: usize) -> Self {
@@ -166,6 +166,16 @@ pub fn near_span(l: usize) -> usize {
     NEAR_COLS * l.max(1) + NEAR_PAD
 }
 
+/// Samples of the screen column that the near window of the trigger is counted in (`EdgeSeek::near`), for a screen of
+/// `screen` samples: the screen over `NEAR_COLUMNS`, 1 to 256.
+pub fn near_col(screen: f64) -> usize {
+    (screen / NEAR_COLUMNS).floor().clamp(1.0, 256.0) as usize
+}
+
+/// The columns of the screen that `near_col` counts: the width of the panel's main picture with nothing beside it,
+/// fixed so that the window does not follow the layout.
+pub const NEAR_COLUMNS: f64 = 1024.0;
+
 /// Samples `edge_near_window` needs of a frame of `len` samples for `seek`: `near_window(pre, len, seek)` = start..end.
 pub fn near_window(pre: usize, len: usize, seek: EdgeSeek) -> (usize, usize) {
     let l = seek.l.max(1);
@@ -215,6 +225,16 @@ pub fn edge_near_window(
 mod tests {
     use super::*;
     use crate::sim;
+
+    // Break it catches: a near window whose column follows another width than the panel's 1024 columns (the board's
+    // played window keeps it as its margins), or one below a sample or above 256 samples.
+    #[test]
+    fn the_near_column_is_the_screen_over_1024_columns() {
+        assert_eq!(near_col(62_500.0 / 15.0), 4, "1 ch 10 us/div, k 15");
+        assert_eq!(near_col(31_250.0), 30);
+        assert_eq!((near_col(0.5), near_col(1e9)), (1, 256));
+        assert_eq!(near_span(near_col(62_500.0 / 15.0)), 128);
+    }
 
     /// Frames of the guard corpus: name, samples.
     fn corpus() -> Vec<(String, Vec<f32>)> {

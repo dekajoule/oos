@@ -54,6 +54,7 @@ use std::time::{Duration, Instant};
 
 mod bands;
 mod fold;
+mod later;
 pub mod ledger;
 mod maps;
 mod measure;
@@ -495,30 +496,22 @@ impl Drop for Batch {
         };
         // the batch counts once in the set for the screen (`Acc::batches`, `HELD_BATCHES`): with its staged maps, else
         // with its bands' set
-        let counted = staged.is_some();
-        if let Some(mut a) = staged {
-            a.batches = 1;
-            let spare = publish(&self.mail, a, self.counters);
-            let mut mb = Mail::lock(&self.mail);
-            if let Some(s) = spare {
-                mb.keep(s);
-            }
-            mb.published();
-        }
+        let (counted, aim) = (staged.is_some(), self.record.as_ref().and_then(|r| r.later()));
+        let publishing = counted as usize + bands.is_some() as usize;
+        let mut sets: Vec<Acc> = staged.into_iter().map(|a| Acc { batches: 1, ..a }).collect();
         // its picture in bands put together into one set for the screen, the bands kept for the next batch
         if let Some(mut b) = bands {
             let spare = Mail::lock(&self.mail).spare.pop();
             let set = b.gather(spare, self.record.as_ref(), self.fed);
             Mail::lock(&self.mail).keep_bands(b);
-            let spare = set.and_then(|mut a| {
-                a.batches = usize::from(!counted);
-                publish(&self.mail, a, self.counters)
-            });
+            sets.extend(set.map(|a| Acc { batches: usize::from(!counted), ..a }));
+        }
+        // the batch's sets in one piece: held for its step (with the others of it), or for the screen (`later`)
+        let spares = later::publish(&self.mail, sets, self.counters, aim);
+        {
             let mut mb = Mail::lock(&self.mail);
-            if let Some(s) = spare {
-                mb.keep(s);
-            }
-            mb.published();
+            spares.into_iter().for_each(|s| mb.keep(s));
+            (0..publishing).for_each(|_| mb.published());
         }
         // out of flight only once published, its bands too: a merge waiting for it finds it in the set for the screen
         Mail::lock(&self.mail).flight.retain(|f| f.0 != self.id);
@@ -738,6 +731,11 @@ fn oldest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 #[derive(Default)]
 struct Mail {
     full: Option<Acc>,
+    /// whole batches' maps held for the later step each is meant for, and for the others meant for it (`later`)
+    later: Vec<later::Held>,
+    /// the step whose merge released the sets held last (`Pipe::release_later`): a whole batch meant for a later step
+    /// is held (`later::publish`)
+    released: u64,
     /// the maps of each batch not whole yet, under its number (`Batch::id`); None while a drawer folds into them
     staged: Vec<(u64, Option<Acc>)>,
     /// the batches fed and not published yet, under their number, with the latest completion of their drawing their
@@ -885,6 +883,8 @@ pub struct Pipe {
     cost: Arc<Mutex<Cost>>,
     /// steps in a row whose merge found every scan-out buffer in use (`merge`, at most `OUTPUT_HOLD` held)
     output_held: std::sync::atomic::AtomicU32,
+    /// the last admission aimed its batch at a step (the locked cadence, `locked`)
+    locked: std::sync::atomic::AtomicBool,
     /// how long a stopped step waits at most for a publication in progress (`PUBLISH_WAIT`; a test's own)
     publish_wait: std::time::Duration,
     /// tests: the waits of a stopped step for a publication in progress (`commit_stopped`)
@@ -956,6 +956,7 @@ impl Pipe {
             live: Default::default(),
             cost,
             output_held: Default::default(),
+            locked: Default::default(),
             publish_wait: PUBLISH_WAIT,
             #[cfg(test)]
             stop_waits: Default::default(),
@@ -1010,7 +1011,7 @@ impl Pipe {
     }
 
     /// The admission of a batch the board asks for (`pipe::Ask`) before it arms it (`Workers::admit`): the ledger's
-    /// ceiling (`ledger::ceiling`) for the workers, seven eighths of a screen step (`ledger::STEP_SHARE`), what a frame
+    /// ceiling (`ledger::ceiling`; aimed, below: `ledger::LOCKED_SHARE`, `Ask::help_ns`) for the workers, what a frame
     /// cost them under the current mapping
     /// (`Cost::per_frame`: under a new one of the same kind the last cost scaled by the bytes of a record, else none and
     /// the legal minimum) and the frames they have not claimed yet, funded by a `Samples` charge among the board's
@@ -1048,8 +1049,12 @@ impl Pipe {
             // declined before any charge is tried: counted for the owner that is full, as a refused charge would be
             ledger.refuse(Owner::Contribution);
         }
-        let granted =
-            ledger::ceiling(cap, ask.floor, workers, period, cost, backlog).filter(|&n| n >= ask.floor.min(ask.cap));
+        let share = match (at, ask.source, cost) {
+            (Some(_), Some(s), Some(_)) => (ledger::locked_share(ask.per_step), ask.help_ns.min(period), s.read_ns),
+            _ => (ledger::STEP_SHARE, 0, 0),
+        };
+        let granted = ledger::ceiling(share, cap, ask.floor, workers, period, cost, backlog)
+            .filter(|&n| n >= ask.floor.min(ask.cap));
         let before = unclaimed + ledger.reserved();
         let runs = |n: u32| if average { n.div_ceil(AVG_CLAIM as u32) } else { 0 };
         let r = granted.map(|n| ledger.pending(n).needs(runs(n)));
@@ -1058,11 +1063,14 @@ impl Pipe {
         let r = r.map(|r| {
             let n = r.granted();
             let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
-            let pre = draw.zip(ask.source).map(|(d, s)| s.ns(n).saturating_add(d));
-            let target = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre));
-            let deadline = at.zip(target).zip(draw).map(|((at, t), d)| record::Record::deadlines(at, t, d));
+            let pre = draw.zip(ask.source).map(|(d, s)| s.ns().saturating_add(d));
+            let aim = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre)).zip(draw);
+            let aim = aim.map(|(t, d)| ledger.step_for(t, d, (ask.per_step as u64, period)));
+            let deadline = at.zip(aim).map(|(at, (t, lead))| record::Record::deadlines(at, t, lead));
+            let target = aim.map(|(t, _)| t);
+            self.locked.store(target.is_some(), Ordering::Relaxed);
             let id = (ledger.next_id(), at.map_or(0, |at| at.step), gen);
-            r.aim(record::Record::new(id, target, deadline.unwrap_or_default(), self.steps))
+            r.aim(record::Record::new(id, target, deadline.unwrap_or_default(), self.steps).of_step(ask.per_step))
         });
         r.map(|r| (r.granted(), r))
     }
@@ -1306,8 +1314,8 @@ impl Pipe {
     }
 
     /// What the screen's mode does not take, left out as an obsolete view: the whole batches drawn (`sets`: a step
-    /// that does not merge, off the fast path or in the software Average) and the Average's runs (`runs`: a step that
-    /// is not the software Average). They stayed in flight until the mode came back, and were left out then. The maps of
+    /// that does not merge, off the fast path or in the software Average; with those held for a later step, `later`)
+    /// and the Average's runs (`runs`: a step that is not the software Average). They stayed in flight until the mode came back, and were left out then. The maps of
     /// a batch not whole yet stay staged: they reach the set for the screen with the batch, and a later step leaves
     /// them out.
     pub fn discard(&self, sets: bool, runs: bool) {
@@ -1315,6 +1323,7 @@ impl Pipe {
         let mut gone: Vec<Acc> = Vec::new();
         if sets {
             gone.extend(mb.full.take());
+            gone.extend(mb.take_later());
         }
         let folded: u64 = if runs { mb.take_runs().iter().map(|r| r.frames as u64).sum() } else { 0 };
         let n = folded + gone.iter().map(|a| a.frames).sum::<u64>();
@@ -1399,8 +1408,8 @@ impl Pipe {
             let s = lock(&self.view);
             (s.view.as_ref().map(|v| v.gen), s.stats, s.stamp)
         };
-        let mut got = Merged::default();
-        let ledger = self.pool.ledger();
+        let (mut got, ledger) = (Merged::default(), self.pool.ledger());
+        self.release_later(self.steps.read().map(|at| at.step));
         let out_full = ledger::output_full(ledger);
         let held = if out_full { self.output_held.load(Ordering::Relaxed) } else { 0 };
         let full = {
@@ -1458,14 +1467,16 @@ impl Pipe {
     /// another mapping are left out as an obsolete view. A batch not whole yet is not: a later stopped step leaves it out
     /// (`discard`). A batch whole at the STOP whose publication is still in progress (a drawer folding it into the set
     /// for the screen, which it has taken out meanwhile) is waited for, `PUBLISH_WAIT` at most, so it is committed too
-    /// (the completed-view contract across a publication, review of #952).
+    /// (the completed-view contract across a publication, review of #952), and with it the sets held for a later step
+    /// (`later`), whose publication may be the one waited for. What is held after that is left out by the stopped
+    /// steps (`discard`): RUN starts from new frames (ADR 0088 decision 7).
     pub fn commit_stopped(&self, edges: &mut [u64; 4], off: &mut (f64, f64)) -> Merged {
         let (gen, epoch, stamp) = {
             let s = lock(&self.view);
             (s.view.as_ref().map(|v| v.gen), s.stats, s.stamp)
         };
         let mut got = Merged::default();
-        let full = {
+        {
             let mut mb = Mail::lock(&self.mail);
             let end = Instant::now() + self.publish_wait;
             while mb.publishing > 0 {
@@ -1478,8 +1489,10 @@ impl Pipe {
                 let cv = mb.publication.clone();
                 mb = cv.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
             }
-            mb.full.take()
-        };
+        }
+        // what is held for a later step, a batch the publication waited for held too, goes with the rest (`later`)
+        self.release_later(None);
+        let full = Mail::lock(&self.mail).full.take();
         let Some(mut a) = full else { return got };
         if Some(a.gen) == gen {
             self.commit(&a, &mut got, edges, off);
@@ -1661,12 +1674,6 @@ fn average_range(b: &Batch, lease: &Lease, r: Range<usize>, v: &View, f: &mut Fr
         average_frame(&mut run, f, &v.m);
     }
     (run.frames > 0).then_some(run)
-}
-
-/// The maps of a whole batch to `mail`, folded into what the UI has not taken yet (`fold`); returns maps to draw the
-/// next ones into.
-fn publish(mail: &Mutex<Mail>, a: Acc, counters: &Counters) -> Option<Acc> {
-    fold(mail, None, a, counters)
 }
 
 /// A worker (number `k`): claims frames of each batch until none are left, draws them into the batch's picture in
@@ -1874,6 +1881,12 @@ impl crate::board::pipe::Workers for Pipe {
     }
     fn help(&self, h: &mut crate::board::pipe::Helper) -> bool {
         own_helper(h).is_some_and(|h| Pipe::help(self, h))
+    }
+    fn frame_ns(&self) -> Option<u64> {
+        lock(&self.cost).per_frame(lock(&self.view).gen, None, 0)
+    }
+    fn view_gen(&self) -> Option<u64> {
+        Some(lock(&self.view).gen)
     }
     fn help_done(&self, h: &mut crate::board::pipe::Helper) {
         if let Some(h) = own_helper(h) {

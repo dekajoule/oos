@@ -105,7 +105,7 @@ print(scope.query('*IDN?'))
 
 | Command | What it does |
 |---|---|
-| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version>`; from the release after the next one the last field also names the build (`oos-ui <version> build <build>`) |
+| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version> build <build>`: the last field names the version and the image's build (`oos-ui 0.2.5 build 20261201-100152`), so two builds of one release can be told apart. A script that reads the version takes the second word of that field. On a computer, without an image, the field is `oos-ui <version>` |
 | `*RST` | the default settings (as the Default key), and the waveform transfer from the start: CH1, NORMal, BYTE, the whole record |
 | `*CLS` | clears the error queue, the event register and pending `*OPC` registrations |
 | `*OPC?` / `*OPC` / `*ESR?` | see [Synchronisation](#synchronisation-opc-esr) |
@@ -281,7 +281,7 @@ Without SCPI: `http://<scope>:8080/screen.png` (or `.bmp`) gives the same pictur
 
 | Command | What it does |
 |---|---|
-| `:MEASure:ITEM? <item>[,<source>]` | one value; without a source the one selected in Measure. Right after a setting change in RUN it waits for a capture of the new settings, and for a deep record's value still being computed, up to 3 s (`9.9E37` if none by then): set your client's timeout above 3 s, and ask no other query before it in its line (a setting before it is fine) |
+| `:MEASure:ITEM? <item>[,<source>]` | one value; without a source the one selected in Measure. Right after a setting change in RUN, or a `:RUN` from STOP, it waits for a capture of the new settings or run, and for a deep record's value still being computed, up to 3 s (`9.9E37` if none by then): set your client's timeout above 3 s, and ask no other query before it in its line (a setting before it is fine) |
 | `:MEASure:ITEM? <pair>,<A>,<B>` | a value between two sources (delay, phase, skew, setup/hold) |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | adds the measurement to the strip on screen |
 | `:MEASure:SOURce[?] <A>[,<B>]` | default sources |

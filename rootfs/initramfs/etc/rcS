@@ -10,8 +10,9 @@ st ok Linux "$(uname -r)"
 /bin/oos-oneshot
 oneshot=$?
 # 0b) OOS's own data partition at /oos (own calibration, setups, power-on picture; log in /tmp/oos-data.log) and the
-#     signed updates (oos-update, docs/update.md): count this start of an image on trial right here, so that a hang
-#     in anything below still counts; one that already started once without being confirmed is rolled back (log
+#     signed updates (oos-update, docs/update.md): check the update state against recovery (an image written outside
+#     an update becomes untracked), then count this start of an image on trial right here, so that a hang in anything
+#     below still counts; one that already started once without being confirmed is rolled back (log
 #     /tmp/oos-update.log)
 /bin/oos-mount-data > /tmp/oos-data.log 2>&1 || st warn "Data storage" "Mount failed. See /tmp/oos-data.log"
 if [ -x /bin/oos-update ]; then
@@ -31,7 +32,14 @@ fi
 # Even a failed install is only an install start: no clock trial or board start-up can finish here.
 # Match kexec::receive: exactly one install word, with each known flag at most once.
 if /bin/oos-kexec-install; then exit 0; fi
-# 0b2) hardware watchdog and panic restart (`boot.watchdog = on` in /oos/system.conf, mounted in 0b; off by default;
+# 0b1) the boot card's SDR104 trial (`boot.card_bus = sdr104` in the system settings; high speed by default, not yet
+#      verified on hardware; docs/boot.md): a trial restarts into the running image by kexec with SDR104 offered and
+#      does not come back here. Without the setting and without a receipt of an earlier trial nothing runs
+cb=$(/bin/oos-conf boot.card_bus)
+if [ -x /bin/oos-update ] && { [ "$cb" = sdr104 ] || [ -e /oos/update/cardmode ]; }; then
+	/bin/oos-update card --setting "$cb" >> /tmp/oos-update.log 2>&1
+fi
+# 0b2) hardware watchdog and panic restart (`boot.watchdog = on` in the system settings, oos-conf; off by default;
 #      docs/boot.md): only once 0) verified the stock boot selection (exit 0: read back after a checked flush), so
 #      that a restart starts what the boot selection holds; the shell fallback's unverified restore (exit 2) leaves
 #      it off. A panic restarts after 10 s, a soft lockup panics, and oos-watchdog (log /tmp/oos-watchdog.log) keeps

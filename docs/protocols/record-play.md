@@ -206,7 +206,20 @@ Rules OOS keeps (`seq::crop_ok`; a crop that breaks one is not written, the whol
 How it is known: the register words and the rules are derived from the compressed play of the whole record, which is
 verified on the unit, and from the window of the raw play (`scu::readout_window`); the host model of the FPGA
 (`hal/tests/compress_crop.rs`) gives the same pairs for a crop and for the whole record. A cropped compressed play
-itself is **not yet verified on hardware**.
+itself is **verified on the unit** for 1 channel at 10 us/div (k 15, 100 k points; a DHO924S, 2026-12-09, a RAM build
+of main at the head of #1022, the switch off against on, three runs of 12 s: a crop of 78,142 of 100,000 points from
+point 10,920, `refused 0`, 973 -> 1,236 records used a second; no time-out; STOP and Single pictures the same as with
+the switch off, 949 of 949 columns) and for 4 channels at 10 us/div (585 -> 584, no crop). A second scope, a DHO804,
+measured by the co-maintainer, shows +20 % at 1 channel and 10 us/div and no view slower. **Not measured:** 1 channel at
+100 us/div and 1 ms/div with the switch, and long runs. Other factors, depths, delays and models are **not yet
+verified on hardware**. The live caller plays a crop by default
+(`acq.play_window`, [compress.md](../fork/compress.md)).
+
+Since its margins are the trigger's near window (2026-12-10, compress.md "Played window") the live caller also crops
+where the margins of 4096 samples filled the record: 3 and 4 channels at 10 us/div at k 7 (33,376 of 35,160 points, read
+at the full rate of 312.5 MSa/s) and at 20 us/div, 1 and 2 channels at 1 to 10 us/div (k 3 to 15), and Auto depth
+Screen. These crops, first the k 7 one of 4 channels, are **not yet verified on hardware**; 3 and 4 channel crops at 50
+to 200 us/div (k 15 and 19) were played before, but not measured on their own.
 
 ## 4. 0x4034 bits
 

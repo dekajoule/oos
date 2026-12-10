@@ -367,8 +367,9 @@ fn run_after_stop_takes_no_frame_from_before() {
     ui.m.run = RunState::Run;
     ui.step(0.05);
     assert_eq!(seq(&ui), Some(2), "a frame acquired before the RUN became the first record of the run");
-    // what the thread acquires after the RUN is taken
-    shared.lock().unwrap().queue.push_back(frame(4));
+    // what the thread acquires after the RUN, under the identity the RUN published, is taken
+    let run = ui.m.hw_stamp;
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp: run, ..frame(4) });
     ui.step(0.05);
     assert_eq!(seq(&ui), Some(4));
     crate::deepmeas::force(None);
@@ -616,5 +617,78 @@ fn stop_keeps_the_hardware_point_of_an_ac_record_without_a_near_edge() {
     ui.step(0.05);
     ui.step(0.05);
     at_pre(&ui, "a new view");
+    crate::deepmeas::force(None);
+}
+
+// Break it catches: a view of a deep record the thread reads again in STOP (`hw::stop`, `Frame::fixed_ti` at the
+// hardware point) drawn without the software offset of the record shown at the STOP (`stop.ti_off`), so the edge of the
+// last RUN picture jumps in the zoom of the same event; or a near-only frame (trigger.md 7) whose only crossing lies
+// far from the hardware point moved there in STOP after RUN kept the point.
+#[test]
+fn a_stop_view_read_again_keeps_the_trigger_of_the_last_run_picture() {
+    use super::*;
+    crate::deepmeas::force(Some(false));
+    // the rising step after the hardware point: 40 samples, inside the near window; 2000, outside it
+    for (after, mode) in [(40usize, TrigMode::Auto), (2000, TrigMode::Normal)] {
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.tscale = tscales().iter().position(|&x| (x - 1e-6).abs() < 1e-9).unwrap();
+        (ui.m.trig_level, ui.m.trig_mode, ui.m.ch[0].offset) = (0.0, mode, 0.0);
+        for c in 1..NCH {
+            ui.m.ch[c].on = false;
+        }
+        let step_at = |n: usize, k: usize| -> Vec<f32> { (0..n).map(|i| if i >= k { 1.0 } else { -1.0 }).collect() };
+        // a full-rate frame of a record ten times as deep: STOP reads its views again from the ring
+        let (n, dt) = (12_500usize, 0.8e-9);
+        let deep = (1.0 / dt, 10 * n);
+        let ch = [step_at(n, n / 2 + after), Vec::new(), Vec::new(), Vec::new()];
+        let run = crate::board::Frame { seq: 1, dt, pre: n / 2, ch, acq: deep, full_rate: true, ..Default::default() };
+        shared.lock().unwrap().queue.push_back(run);
+        ui.step(0.05);
+        // the trigger of the record shown as a sample of its frame, and the frame's number
+        let origin = |ui: &Ui| {
+            let r = ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).expect("a record of samples");
+            (r.frame.seq, r.i0 as f64 - r.t0 / r.frame.dt)
+        };
+        let (seq, ti) = origin(&ui);
+        let moved = ti - (n / 2) as f64;
+        assert_eq!(seq, 1, "after {after}: the RUN record");
+        match after {
+            40 => assert!((moved - 40.0).abs() <= 1.0, "a near edge is taken: {moved} samples after the point"),
+            _ => assert!(moved.abs() < 1e-6, "a far crossing leaves the point: moved {moved}"),
+        }
+        ui.m.run = RunState::Stop;
+        ui.step(0.05);
+        {
+            let mut g = shared.lock().unwrap();
+            g.final_ack = g.final_req;
+        }
+        ui.step(0.05);
+        ui.step(0.05);
+        assert_eq!(ui.stop.ti_off.map(|o| (o / dt * 1e6).round() / 1e6), Some((moved * 1e6).round() / 1e6));
+        // zoomed in: the thread reads the part of the record around the event again, its trigger at the hardware point
+        ui.adjust(Item::HScale, -1);
+        ui.step(0.05);
+        assert!(shared.lock().unwrap().stop_view.is_some(), "after {after}: the UI asks for the view read again");
+        let (m, at) = (6000usize, 3000usize);
+        let ch = [step_at(m, at + after), Vec::new(), Vec::new(), Vec::new()];
+        let view = crate::board::Frame {
+            seq: 2,
+            dt,
+            pre: at,
+            fixed_ti: Some(at as f64),
+            ch,
+            acq: deep,
+            full_rate: true,
+            ..Default::default()
+        };
+        assert!(shared.lock().unwrap().keep_replay(view));
+        ui.step(0.05);
+        ui.step(0.05);
+        let (seq, ti) = origin(&ui);
+        assert_eq!(seq, 2, "after {after}: the view read again is shown");
+        let got = ti - at as f64;
+        assert!((got - moved).abs() < 1e-6, "after {after}: STOP view {got} samples from the point, RUN {moved}");
+    }
     crate::deepmeas::force(None);
 }

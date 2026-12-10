@@ -224,6 +224,67 @@ Verified on a DHO924S (2026-12-07) with the standard device tree and debugfs not
 the UHS variant: `SDR104` from the kernel log; with debugfs mounted, `ios` adds the clock (50 MHz, up to 150 MHz). Not
 yet verified on hardware.
 
+### The SDR104 trial receipt
+
+Not yet verified on hardware: the host logic is in `hal/src/cardmode.rs` and its tests, the start calls it, and no
+unit has run it. High speed stays the installed default: the image in `recovery` keeps its device tree, and nothing
+of this runs unless the owner sets `boot.card_bus = sdr104` in `/oos/system.conf` (without that line, and without a
+receipt left from an earlier trial, rcS does not even call it). SDR104 is only ever a trial of one start, never a
+latched mode: the image in `recovery` is the high-speed one, and a trial is a second start of the same image by kexec,
+in RAM only. It runs only when the owner chose it, its device tree offers SDR104 and no
+update is under way (on trial, a kexec start or a staged candidate).
+
+- **The trial start** (`oos-update card`, rcS step 0b1, after `oos-update boot`, before the watchdog and the board
+  start-up): the running build's image is read from `recovery`, only when the update state names it there with the
+  same SHA-256 (an image written by hand is refused), and loaded by kexec with the tree the running kernel got
+  (`/sys/firmware/fdt` with the loader's changes, as an update's kexec start takes it) plus what
+  `kernel/dts/rk3399-rigol-dho900-uhs.dts` changes: `sd-uhs-sdr50`, `sd-uhs-sdr104` and `max-frequency` 150 MHz on the
+  card host, no `regulator-init-microvolt` and a 30 ms `regulator-settling-time-down-us` on its `vqmmc-supply`
+  (`cardmode::trial_tree`). Its command line carries `oos.card=sdr104`. Then the receipt is written, `/oos` closed,
+  and the start jumps; a failed jump opens `/oos` again and marks the trial failed. That start runs rcS like any
+  other but skips this step; an update install is refused in it (power-cycle first). It costs the start a read of
+  the image and a second kernel start.
+- **The receipt**: `/oos/update/cardmode`, next to the update state, in its line format (`key value`, `#` lines
+  ignored): `build` (the running build), `sha256` (64 hex digits, the image's), `attempt` (1 for the first trial of a
+  build, counting on while the receipt stays), `phase` (`pending` while the trial runs, `failed` once judged bad) and,
+  when set, `event` (why). A receipt missing one of the four keys or with a malformed value is unusable and is not
+  guessed at.
+- **After a hung trial** (the card or the start-up hangs, the watchdog restarts or the power is cycled): stock Android
+  starts first, not OOS. Every OOS start, the trial start included, puts `KRNL` back in `oos-oneshot` before the card
+  step runs, and a hung trial never reaches a verdict that could select OOS again (not even in persist mode), so the
+  loader starts stock. OOS runs again, at high speed, only once the owner starts it from stock (`oos-boot-oos-again`,
+  [boot selection](#boot-chain)); that start finds the pending receipt and counts the failed
+  trial. How this is known: assumed, from the one-shot rule of this page and `update.md` (a hang leaves stock
+  selected); the host tests cover the receipt's counting, not what the loader starts; not yet verified on hardware
+  (ADR 0015).
+- **At every start the loader made**, first: a pending receipt means the previous trial did not finish (hang, panic,
+  or power cut), the notice says so once, and the receipt is marked `failed` and kept, so the attempt counts. With
+  `boot.card_bus` at high speed (any value but `sdr104`) the receipt is removed: the owner's change starts the count
+  over. An unusable receipt is removed (`Miss::Fresh`) or kept (`Miss::Latch`).
+- **Whether this start tries**: a receipt of the running build counts the next attempt (`Miss::Fresh`, the default)
+  or keeps the start at high speed (`Miss::Latch`). The default policy caps `Fresh` at 2 attempts of a build
+  (`cardmode::ATTEMPTS`): a card that hangs in SDR104 at every start would otherwise never give the owner a start to
+  change the setting in. After 2 failed trials the build stays at high speed until `boot.card_bus` changes, a trial
+  succeeds or another build runs (which starts at attempt 1). A receipt of another build, or none, starts at attempt
+  1; an unusable receipt means high speed.
+- **The judgement**: `oos-update watch` judges a trial start like an update's (`update::judge`) and by the card's
+  timing (`cardmode::judge_trial`, read as for System info): only SDR104 negotiated with a stable start is good. A
+  good verdict removes the receipt, a bad one marks it `failed` and leaves a notice. The update's own verdict
+  (persist arm) is taken as on any start.
+- **Locking and order**: the update state's lock is held around `on_next_hs_start`, `begin` and `finish`; the
+  functions do not lock themselves. The kexec image is loaded before the receipt is written, and the receipt is
+  replaced atomically and its directory synced before the jump. A failed load, write or directory sync means NO
+  switch (the start stays at high speed). A receipt that stays after a failed directory sync reads at the next start
+  as an unfinished trial, which is the safe side.
+- **Seen in System info**: `Card bus asked` is the owner's choice and what this start made of it (`HS`,
+  `SDR104 trial 1`, `SDR104: HS`, amber `SDR104: HS (2 failed)` once the attempts are used up); `Card bus` is what
+  the card negotiated.
+- **To check on a unit**: that the kexec start with the changed tree brings the card up in SDR104 (kernel log, `ios`
+  with debugfs), a cold power-on after a trial and a warm restart (panic restart with `boot.watchdog = on`) from a card
+  left at 1.8 V both start stock Android first (and the stock start copes with the card), and OOS started again from
+  it runs at high speed, a hanging trial is counted and stops after 2 attempts,
+  and `boot.card_bus` back at high speed clears the receipt.
+
 ## OOS start-up after the kernel (rcS)
 
 After a process memory (RSS) exit, the durable RUN latch keeps acquisition stopped after settings restore. See
@@ -244,7 +305,8 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    closes the data partition and restarts warm (not yet verified on hardware); that warm start is the first trial
    ([updates](update.md)). A failed install also ends rcS before the experimental ADC clock check or board start-up.
    Only an accepted [install word](update.md#install-word) makes an install start; with a rejected one rcS continues
-   as an ordinary start.
+   as an ordinary start. With `boot.card_bus = sdr104` (or a receipt left) `oos-update card` comes next: a card trial
+   restarts by kexec here ([the SDR104 trial](#the-sdr104-trial-receipt)).
    On an ordinary start with `boot.watchdog = on`, the hardware watchdog and panic restart come next
    ([below](#watchdog-and-panic-restart)).
    An ordinary start continues with **`oos-fpgad fpga-boot`**: only the
@@ -267,6 +329,9 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    region or reconciles an interrupted completion before counting a trial. A complete image keeps the stock selection
    from the early disarm. If recovery needs rewriting, rollback selects stock before writing and can select OOS after
    verified read-back of the previous image. Staged candidates are never rollback images.
+   Outside a kexec install it checks the update state against what `recovery` holds (from the header when the state
+   recorded its loader id) and marks an image written outside an update untracked; it writes only the state
+   ([recovery check at start](update.md#recovery-check-at-start)).
    Otherwise counts the start of an image on trial; one that already started once
    without confirmation is rolled back here. After oos-ui: `oos-update watch` in the background confirms the trial
    (oos-ui 20 s stable + start-up finished) or writes the previous image back.
@@ -283,6 +348,30 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 One-shot disarm and data mounting each wait up to ten seconds for their card node. A missing node stops that step
 with an error. The bounded waits are host-tested, not yet verified on hardware.
 
+**First format.** `oos-mount-data` formats the data partition only when all of its 16 MiB read back as zero, and it
+finishes a first format that a power loss interrupted. Any other content is left alone, unmounted. e2fsprogs' `mke2fs`
+(`/bin/mke2fs-e2fsprogs`, built with `e2fsck` by `rootfs/build-fsck.sh`) makes the filesystem in RAM from a random UUID,
+a random hash seed and the current time. Given the same three values and the same `mke2fs`, it makes the same bytes
+again; BusyBox's `mke2fs` takes none of them. The card then gets, each step written with `dd conv=fsync` before the
+next (an fsync of the block device also asks the card to flush its write cache, which `sync` does not):
+
+1. Sector 0 of the partition, which ext2 with 1 KiB blocks never uses: the intent. This is the text
+   `OOSDATA:first-format:v1`, the three values and the SHA-256 of the whole new filesystem, padded with zeros.
+2. The filesystem from sector 4 to the end, including the backup superblock.
+3. Sectors 1 to 3, the primary superblock.
+4. A zero sector over the intent.
+
+A start that finds exactly such an intent (text, values and padding as this script writes them) reads the whole
+partition and makes the filesystem again from the values. It finishes steps 2 to 4 only when the SHA-256 matches and
+every byte from sector 1 on is either zero or already the new filesystem's byte. If another build of `mke2fs` makes
+different bytes, or any other byte is there, it refuses and leaves the partition unmounted. A cut while step 4 is
+written can leave part of the intent beside a complete filesystem. That part is not an exact intent, and the superblock
+leads to the ordinary check. A cut while step 1 itself is written leaves part of an intent without a filesystem, which
+is refused as foreign data on every start until the area is cleared by hand. Every read must return every byte asked
+for. After step 4, the whole partition must read back as the new filesystem before it is checked and mounted.
+Host-tested with cuts at every write (`tools/tests/test_data_first_format.py`, with a stand-in for `mke2fs`); not yet
+verified on hardware.
+
 Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. This checks for inconsistencies
 even if preen marked the filesystem clean before read-only verification failed on an earlier boot. Status 0 permits
 a writable mount at `/oos`. Status 1 can mean preen only marked the filesystem clean after an unclean shutdown.
@@ -298,11 +387,11 @@ One-shot selects stock for the next power-on. On an ordinary boot with the defau
 `oos-update boot` skips trial processing: the start is not counted or confirmed, and persist cannot re-arm OOS.
 Mode changes, arm and confirm with standard state paths are refused.
 
-Before turning the scope off, if the image already configures SSH and `net.allow` independently of the data volume,
-connect over SSH ([network.md](network.md)) and copy `/tmp/oos-data.log` to another computer. The firewall must be
-loaded and the connection allowed. On a standard image, changing Settings in this boot cannot enable SSH: without
-`/oos`, the UI saves settings in `/tmp/oos-system.conf`, but `oos-ssh` reads the image and `/oos` configuration,
-not that temporary file. This is established from the source, not verified on a unit. If SSH is unavailable, record
+Before turning the scope off, connect over SSH ([network.md](network.md) 7) and copy `/tmp/oos-data.log` to another
+computer. SSH needs its switch on, Allowed set and the firewall loaded. Without `/oos` the UI keeps the settings in
+`/tmp/oos-system.conf`, and the scripts of the image read that file then (`oos-conf`, [network.md](network.md) 6), so
+switching SSH on and setting Allowed under Settings in this boot enables it, until power-off; an image that configures
+SSH and `net.allow` itself needs nothing. Verified on the host only, not yet on a unit. If SSH is unavailable, record
 the **Data storage** warning instead. Follow
 [the SD card backup guide](sdcard-backup.md) to image the card before powering the scope on again with that card.
 Each boot runs forced preen, which can modify the filesystem.

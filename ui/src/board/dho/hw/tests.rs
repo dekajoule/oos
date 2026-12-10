@@ -9,7 +9,7 @@ use super::plan::{
     batch_plan, deep_raw_settings, edge_check, final_replay, frame0_check_wanted, frame0_left_out,
     frame1_left_out_unseen, frame1_off_trigger, hold_cuts, hold_grace_looks, partly_read, prearm_keeps_replay,
     prearm_unless, stop_plan, zone_batch, zone_batch_from, Edge, FRAME0_CHECK_MAX_FRAMES, FRAME0_KEEP,
-    FRAME1_CHECK_MAX, PREARM_OFF,
+    FRAME1_CHECK_MAX, PREARM_OFF, READ_LEAD,
 };
 use super::serial::{i2c_of, serial_debug, serial_lines_acquired, spi_of, uart_debug, uart_of, SERIAL_HW};
 use super::settings::{
@@ -34,7 +34,9 @@ use std::sync::Arc;
 fn the_switches_take_the_image_defaults_under_the_settings_file() {
     use super::{plan::zone_batch_from, units::mask_map_from};
     use crate::sysconf::fork_text_of as both;
-    for f in [&CORE_OFFSET, &HW_STATUS_OFF, &DVM_HW, &MASK_HW, &ZONE_HW, &SERIAL_HW, &PREARM_OFF, &FRAME0_KEEP] {
+    for f in
+        [&CORE_OFFSET, &HW_STATUS_OFF, &DVM_HW, &MASK_HW, &ZONE_HW, &SERIAL_HW, &PREARM_OFF, &FRAME0_KEEP, &READ_LEAD]
+    {
         f.check_both_files();
     }
     assert!(!DVM_HW.of(None, "dvm.hw = yes\n") && !CORE_OFFSET.of(None, "cal.core_offset = on\n"));
@@ -898,6 +900,7 @@ fn scan_picture_wraps_and_fills_the_screen() {
         partial: true,
         acq: (0.0, 0),
         stamp: 0,
+        captured: None,
         la: None,
         fixed_ti: None,
         hw_avg: false,
@@ -1085,31 +1088,26 @@ fn live_compression_plan_by_time_base() {
         let mut s = settings(&m, false);
         crate::board::policy::compress::force(None);
         let raw = s.clone();
+        // the whole record: the played window (on by default) and the factor it gains have their tests in `crop_tests`
+        crate::board::policy::compress::force_play_window(Some(false));
         live_compress(&m, &mut s);
         let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
         let (b, r) = (batch_plan(&s, &p), batch_plan(&raw, &p));
+        crate::board::policy::compress::force_play_window(None);
         (b.compress, oos_hal::dho::seq::frame_bytes(&b, &p), b.frames, r.frames, p)
     };
-    // every sample at 100 ns/div, and below K_MIN: 1 us/div (k 3, 20 % fewer records/s on the unit), 2 us/div (k 6);
-    // and where the raw read keeps pace with the recording (`compress::gains`): 1 channel from 100 us/div (125 MB/s;
-    // -2.3 % at 100 us/div, -11.5 % at 200 us/div on the unit), 2 channels from 200 us/div
-    for (tdiv, two) in [
-        (100e-9, false),
-        (1e-6, false),
-        (2e-6, false),
-        (100e-6, false),
-        (200e-6, false),
-        (1e-3, false),
-        (2e-3, false),
-        (200e-6, true),
-    ] {
+    // every sample at 100 ns/div (below K_MIN), and where the raw read keeps pace with the recording and the whole
+    // record is played (`compress::gains`): 1 channel from 100 us/div (125 MB/s; -2.3 % at 100 us/div, -11.5 % at
+    // 200 us/div on the unit), 2 channels from 200 us/div
+    for (tdiv, two) in [(100e-9, false), (100e-6, false), (200e-6, false), (1e-3, false), (2e-3, false), (200e-6, true)]
+    {
         assert_eq!(plan(tdiv, two).0, 1, "{tdiv} s/div, two channels {two}");
     }
-    // 2 channels at 5 us/div: k 7, below K_MIN, for a large raw frame (`compress::k_min`)
+    // 1 ch 1 and 2 us/div: k 3 (`K_MIN`) and 6 (`hw::compress_tests`); 2 ch 5 us/div: k 7, a large raw frame
     for (tdiv, two) in [(5e-6, false), (10e-6, false), (50e-6, false), (5e-6, true), (10e-6, true), (100e-6, true)] {
         let (k, fb, frames, raw_frames, p) = plan(tdiv, two);
         let per_column = p.rate as f64 * tdiv * 10.0 / crate::board::policy::compress::SCREEN_COLUMNS;
-        assert!(k >= crate::board::policy::compress::K_MIN_LARGE, "{} s/div: k {}", tdiv, k);
+        assert!(k >= crate::board::policy::compress::K_MIN, "{} s/div: k {}", tdiv, k);
         // at least POINTS_PER_COLUMN points per column, less than twice that
         let points = per_column / k as f64;
         assert!(
@@ -1162,7 +1160,8 @@ fn live_compression_plan_by_time_base() {
 
 // Break it catches: a factor computed for the step of the fine time base (the record's time/div) instead of the
 // time/div on screen. At 2.1 us/div on the 5 us step that gave k = 15, under two points (one pair) per column, and the
-// frames left the pairs path of the drawing (x per point above 0.5); the screen's k 6 is below `K_MIN`, so every sample.
+// frames left the pairs path of the drawing (x per point above 0.5); the screen's k 6 is below `K_MIN_LARGE` (the 5 us
+// step's record is large), so every sample.
 #[test]
 fn live_compression_follows_the_fine_time_base() {
     use crate::board::policy::compress::{k_for, k_min, K_MIN, POINTS_PER_COLUMN, SCREEN_COLUMNS};
@@ -1192,11 +1191,15 @@ fn live_compression_follows_the_fine_time_base() {
     let (m, s, p) = compressed(step(5e-6), 0.8);
     assert_eq!((p.rate, s.compress), (1_250_000_000, 12), "{} s/div", m.time_per_div());
     // 2.1 us/div: 26.25 samples per column, k 6 is below K_MIN_LARGE (the record of the 5 us step is large, 141 kB):
-    // every sample (the 5 us step alone gave 15); a short record (2 us step) below K_MIN, a slow one not `gains`
-    for (t, tfine) in [(5e-6, 0.42), (2e-6, 0.6), (100e-6, 0.21)] {
+    // every sample (the 5 us step alone gave 15); a short record below K_MIN (900 ns/div on the 1 us step: 11.25
+    // samples per column, k 2), a slow one not `gains`
+    for (t, tfine) in [(5e-6, 0.42), (1e-6, 0.9), (100e-6, 0.21)] {
         let (m, s, _) = compressed(step(t), tfine);
         assert_eq!(s.compress, 1, "{} s/div", m.time_per_div());
     }
+    // 1.2 us/div on the 2 us step: a short record (56 kB), 15 samples per column, k 3 from K_MIN
+    let (m, s, _) = compressed(step(2e-6), 0.6);
+    assert_eq!(s.compress, K_MIN, "{} s/div", m.time_per_div());
     // 2.5 us/div on the 5 us step (k 7), 5.5 us/div on the 10 us step (k 8): large records, from K_MIN_LARGE
     for (t, tfine, k) in [(5e-6, 0.5, 7), (10e-6, 0.55, 8)] {
         let (m, s, _) = compressed(step(t), tfine);

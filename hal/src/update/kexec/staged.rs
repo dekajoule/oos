@@ -164,6 +164,31 @@ pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Re
     settle(path, st, &cur, open).map_err(|why| Failed { pending: true, why })
 }
 
+/// What the receiver of a kexec start (`oos-update`, `finish_kexec`) says about an install that returned an error:
+/// `reconcile` decides from the card, not from the error text. A complete recovery
+/// stays, an incomplete write goes back to the previous build, nothing pending leaves the card alone. The pending mark
+/// is cleared (`kexec_clear`) only when that settled; when `reconcile` failed the mark stays, so the next OOS start
+/// tries again. `open` gives the card, opened only when an install is pending.
+pub fn settle_failed_install(
+    path: &Path,
+    short: &str,
+    error: &str,
+    open: impl FnOnce() -> Result<Card, String>,
+) -> String {
+    let (back, settled) = match reconcile(path, open) {
+        Ok(r) if r.lines.is_empty() => {
+            ("the next power-on starts the previous build (or stock in one-shot mode)".to_string(), true)
+        }
+        Ok(r) => (r.lines.join("; "), true),
+        Err(f) => (format!("settling it FAILED ({}): the next OOS start tries again", f.why), false),
+    };
+    let m = format!("Update {} ran when started by kexec, but its install failed: {}; {}", short, error, back);
+    if settled {
+        let _ = crate::update::kexec_clear(path, &m);
+    }
+    m
+}
+
 /// `reconcile` with the install `cur` pending: the card checked, recovery kept or rolled back, the mark cleared.
 fn settle(
     path: &Path,

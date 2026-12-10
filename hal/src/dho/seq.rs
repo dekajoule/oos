@@ -15,14 +15,16 @@ mod frame;
 mod samples;
 mod settings;
 pub use exec::{
-    acquire_batch, acquire_batch_idle, acquire_batch_on, acquire_batch_until, acquire_la, disarm, execute_bus,
-    execute_bus_on, execute_bus_until, execute_on, prearm, raw_settings, read_raw_again, DMA_TIMEOUT, NEW_SETTINGS,
+    acquire_batch, acquire_batch_idle, acquire_batch_on, acquire_batch_planned, acquire_batch_until, acquire_la,
+    disarm, execute_bus, execute_bus_on, execute_bus_until, execute_on, prearm, raw_settings, read_raw_again, Fill,
+    DMA_TIMEOUT, NEW_SETTINGS,
 };
 #[cfg(target_os = "linux")]
 pub use exec::{execute, execute_into_until, execute_until};
 pub use frame::{
     compress_k, compress_word, compressed_len, crop_ok, frame_bytes, frame_stride, frames, read_len, record_frames,
-    unpad, unpad_in, window, CropRefused, COMPRESS_K_MAX, STAMP_BYTES, STAMP_WORDS,
+    unpad, unpad_in, unread_lead, window, CropRefused, COMPRESS_K_MAX, STAMP_BYTES, STAMP_WORDS, UNREAD_LEAD,
+    UNREAD_OVER,
 };
 pub use samples::{code_map, decode_volts, decode_volts_into, deinterleave, volt, volts, CodeMap};
 pub use settings::{Chan, Couple, HwMask, HwZone, Segments, Settings, Trig, HOLDOFF_MIN};
@@ -102,14 +104,21 @@ fn horizontal(s: &Settings, offset_fs: i128) -> Result<hz::Params, String> {
     }
 }
 
+/// The record of `s` as `State::configure` places it, before LA and hardware average: `record_geometry` moved by the
+/// delay, held to half the record (its trigger point `pre` moves with it). With the LA on the record stays centred: its
+/// rate rule comes after this one and is not worked out for it.
+pub fn placed_geometry(s: &Settings) -> Result<hz::Params, String> {
+    let p = horizontal(s, 0)?;
+    if s.delay == 0.0 || s.la.is_some() {
+        return Ok(p);
+    }
+    let half = p.dot_fs as i128 * p.memsel as i128 / 2;
+    horizontal(s, time_fs(s.delay).clamp(-half, half))
+}
+
 /// The record parameters of `s` (delay, LA, hardware average), with their notes in `st`.
 fn record_params(s: &Settings, st: &mut Vec<Step>) -> Result<hz::Params, String> {
-    let mut p = horizontal(s, 0)?;
-    // with the LA on the record stays centred: its rate rule comes after this one and is not worked out for it
-    if s.delay != 0.0 && s.la.is_none() {
-        let half = p.dot_fs as i128 * p.memsel as i128 / 2;
-        p = horizontal(s, time_fs(s.delay).clamp(-half, half))?;
-    }
+    let mut p = placed_geometry(s)?;
     if let Some(l) = &s.la {
         p = la::prep(p, l.analog_shown);
     }
@@ -627,13 +636,16 @@ impl State {
         st
     }
 
-    /// Read-out of the `count` frames a batch recorded, all of them in every mode: pass-through, window, stop sequence,
-    /// type-4 play, one read. In average mode too, as the stock system does: the FPGA's averaging sits on the play
-    /// side (assumed: the next frame waits for the play-out of the one before), so a frame that is not played does not
-    /// reach the average (B1, unit 2026-11-13: reading the newest frame alone left the noise near 0.5 mV at any
-    /// count). The caller shows the newest.
+    /// Read-out of the `count` frames a batch recorded, all of them in every mode except for the first `unread_lead`
+    /// ones that the caller leaves out unseen (`Settings::lead_unread`): pass-through, window, stop sequence, type-4
+    /// play, one read. In average mode too, as the stock system does: the FPGA's averaging sits on the play side
+    /// (assumed: the next frame waits for the play-out of the one before), so a frame that is not played does not reach
+    /// the average (B1, unit 2026-11-13: reading the newest frame alone left the noise near 0.5 mV at any count). The
+    /// caller shows the newest.
     pub fn read_steps(&mut self, s: &Settings, p: &hz::Params, count: u32) -> Vec<Step> {
-        self.read_steps_at(s, p, 0, count)
+        // the frames the caller leaves out unseen are not played: the read starts after them (`unread_lead`)
+        let lead = unread_lead(s, count);
+        self.read_steps_at(s, p, lead, count - lead)
     }
 
     /// Frame `frame` of the last batch read again, with the window and compression of `s` (STOP: another part of the

@@ -20,6 +20,16 @@ use crate::gfx::Canvas;
 use crate::model::*;
 use crate::ui::Ui;
 
+/// The fourth field of `*IDN?` (ADR 0099): `oos-ui <version> build <build>` with the build of the running image
+/// (`oos_system::system::running_build`: the first word of `/etc/oos-build`, letters, digits and `-._`, read once), so
+/// the answer keeps four fields; `oos-ui <version>` without a build (a computer, a test).
+pub(super) fn idn_software(version: &str, build: Option<&str>) -> String {
+    match build {
+        Some(b) => format!("oos-ui {version} build {b}"),
+        None => format!("oos-ui {version}"),
+    }
+}
+
 impl Scpi {
     pub(super) fn exec_cmd(&mut self, ui: &mut Ui, cv: &Canvas, cmd: &str) -> Option<Vec<u8>> {
         if cmd.is_empty() {
@@ -145,10 +155,10 @@ impl Scpi {
             "*IDN" => {
                 let p = oos_hal::model::platform();
                 return Some(t(&format!(
-                    "OOS,{},{},oos-ui {}",
+                    "OOS,{},{},{}",
                     p.caps.name,
                     p.serial.as_deref().unwrap_or("0"),
-                    env!("CARGO_PKG_VERSION")
+                    idn_software(env!("CARGO_PKG_VERSION"), oos_system::system::running_build())
                 )));
             }
             "*OPC" if !query => {
