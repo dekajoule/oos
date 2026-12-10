@@ -29,13 +29,17 @@
 //!                                          yet (hal target `variants`; docs/install-usb.md 4)
 //!   oos-update confirm                     end the trial by hand (the watcher normally does it); only once the image
 //!                                          on trial runs
+//!   oos-update leave                       before another system takes over: the state forgets the installed build
+//!                                          and the rollback image (no downgrade check, no rollback); nothing on the
+//!                                          card changes; refused while an update is open
 //!   oos-update disarm                      early boot: restore stock selection, without update state
 //!   oos-update arm                         select OOS for the next power-on: only a valid image in recovery, never
 //!                                          while an update job runs (oos-boot-oos-again)
 //!   oos-update mode oneshot|persist        oneshot (default): every power-on after an OOS start boots stock;
 //!                                          persist: OOS arms itself again after every confirmed start
-//!   oos-update boot                        rcS, early: count the start of a trial image; a trial image that starts
-//!                                          a second time without confirmation is rolled back at once
+//!   oos-update boot                        rcS, early: check the state against recovery (an image written outside
+//!                                          an update is untracked); count the start of a trial image; a trial image
+//!                                          that starts a second time without confirmation is rolled back at once
 //!                                          exit 10 after a kexec install: rcS may restart warm when opted in
 //!   oos-update card --setting VALUE        rcS, early: the boot card's SDR104 trial (VALUE: boot.card_bus of
 //!                                          system.conf; sdr104 asks for it); a trial restarts by kexec into the
@@ -259,6 +263,15 @@ fn main() {
                 Ok(false) => out!("no image on trial"),
                 Err(e) => die(&e),
             }
+        }
+        "leave" => {
+            need_data(&a);
+            let persist = update::reconcile::leave(&state_path(&a)).unwrap_or_else(|e| die(&e));
+            out!("update tracking cleared: recovery and the rollback slot are untracked; nothing on the card changed");
+            out!(
+                "mode {}; the next power-on follows the boot selection as it is (oos-update status)",
+                if persist { "persist" } else { "oneshot" }
+            );
         }
         "disarm" => {
             open_card(&a, true).disarm_oos().unwrap_or_else(|e| die(&e));
@@ -1171,6 +1184,13 @@ fn boot(a: &Args, mut report: impl FnMut(&str), keep_tree: impl FnOnce(&Args, bo
                 }
                 Err(f) if f.pending => report(&format!("update reconciliation failed: {}", f.why)),
                 Err(f) => tell(&format!("update reconciliation: {}", f.why)),
+            }
+            // outside a kexec install: what recovery holds against the state (only the state is written; a failure
+            // keeps the state as it was, and the start goes on)
+            match try_open_card(a, false).and_then(|mut c| update::reconcile::recovery(&mut c, &p)) {
+                Ok(Some(m)) => tell(&format!("update state: {}", m)),
+                Ok(None) => {}
+                Err(e) => tell(&format!("checking the update state against recovery: {}", e)),
             }
         }
     }
