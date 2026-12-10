@@ -77,6 +77,55 @@ fn noise_and_garbage_never_panic() {
     assert!(ds2482(&[]).is_empty());
 }
 
+/// The most packets a decoder may return for `n` samples: a few per bit, since a packet has to be a bit long.
+fn per_bit(n: usize, samples_per_bit: f64) -> usize {
+    (n as f64 / samples_per_bit).ceil() as usize + 4
+}
+
+#[test]
+fn usb_family_and_modbus_hostile_samples_have_bounded_output() {
+    let mut random = rng(0x5eed_1234);
+    let check = |name: &str, n: usize, spb: f64, packets: usize| {
+        assert!(packets <= per_bit(n, spb), "{name}: {packets} packets from {n} samples at {spb} samples per bit");
+    };
+    for n in [0, 1, 2, 7, 31, 128, 1024, 4096, 20_000] {
+        let mut inputs: Vec<Vec<f32>> = [0.0, 3.3, f32::MIN, f32::MAX, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]
+            .map(|value| vec![value; n])
+            .into();
+        inputs.push((0..n).map(|_| if random() & 1 == 0 { 0.0 } else { 3.3 }).collect());
+        // random levels held for a few bit times: every start of a frame is a chance for a tag
+        let mut runs = Vec::with_capacity(n);
+        while runs.len() < n {
+            let level = if random() & 1 == 0 { 0.0 } else { 3.3 };
+            runs.extend(std::iter::repeat_n(level, 1 + random() as usize % 40));
+        }
+        runs.truncate(n);
+        inputs.push(runs);
+        for samples in inputs {
+            let other: Vec<f32> = samples.iter().rev().copied().collect();
+            for end in [n, n / 2, n.saturating_sub(1)] {
+                let (x, y) = (&samples[..end], &other[..end / 2]);
+                // 96 MS/s: 8 samples per bit at full speed, 64 at low speed
+                for (speed, spb) in [(UsbSpeed::Auto, 8.0), (UsbSpeed::Full, 8.0), (UsbSpeed::Low, 64.0)] {
+                    for dm in [None, Some(y)] {
+                        check("usb", end, spb, usb(x, dm, 1.0 / 96e6, speed, 1.65, 0.2).len());
+                    }
+                }
+                check("usb_pd", end, 40.0, usbpd(x, 1.0 / 12e6, 1.65, 0.2).len());
+                for invert in [false, true] {
+                    for parity in [Parity::None, Parity::Even, Parity::Odd] {
+                        check("modbus_rtu", end, 10.0, modbus_rtu(x, 1e-5, 9600.0, parity, 1.65, 0.2, invert).len());
+                        for bits in [7, 8] {
+                            let records = modbus_ascii(x, 1e-5, 9600.0, bits, parity, 1.65, 0.2, invert);
+                            check("modbus_ascii", end, 10.0, records.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn garbage_never_panics_on_debug_and_media_buses() {
     let mut s = 0x1234_5678_9abc_def1u64;
@@ -245,6 +294,52 @@ fn captures() -> Vec<Capture> {
     bus.byte_t(0x55, false);
     bus.stop();
     let i3c_w = waves(&[&bus.sda, &bus.scl], 1.0 / 40e6);
+    // full-speed USB at 8 samples per bit, D- 15 ns late
+    let usb_items: Vec<gen::UsbItem> = [
+        gen::usb_sof(0x710),
+        gen::usb_token(0x2D, 0x15, 0xe),
+        gen::usb_data(0xC3, &[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x40, 0x00]),
+        vec![0xD2],
+        gen::usb_token(0x69, 0x3a, 0xa),
+        gen::usb_data(0x4B, &[0xff, 0xff, 0xff, 0x7f, 0x3f, 0xfe, 0x00, 0xff, 0x80]),
+    ]
+    .iter()
+    .flat_map(|p| [gen::UsbItem::Idle(1e-6), gen::UsbItem::packet(p, 12e6)])
+    .collect();
+    let (usb_p, usb_m) = gen::usb(&usb_items, false, 15e-9, 0.0, 3.3);
+    let usb_w = waves(&[&usb_p, &usb_m], 1.0 / 96e6);
+    // USB Power Delivery at 12 MS/s: source capabilities, a GoodCRC, a hard reset and a message with a bad CRC
+    let pd_frames = [
+        PdFrame::Msg {
+            sop: 0,
+            header: 0x2161 | 3 << 12,
+            data: vec![100 << 10 | 300, 180 << 10 | 300, 3 << 30 | 210 << 17 | 33 << 8 | 60],
+            bad_crc: false,
+        },
+        PdFrame::Msg { sop: 1, header: 0x0041, data: vec![], bad_crc: false },
+        PdFrame::HardReset,
+        PdFrame::Msg { sop: 0, header: 0x2441, data: vec![0x1304_b12c], bad_crc: true },
+    ];
+    let pd_w = waves(&[&gen::usbpd(&pd_frames, 300e3, 0.0, 1.1)], 1.0 / 12e6);
+    // Modbus: three RTU frames and three ASCII frames at 9600 bit/s, 10 samples per bit
+    let baud = 9600.0;
+    let mut rtu = Wave::new(0.0, 3.3, 0.02 / baud);
+    let mut ascii = Wave::new(0.0, 3.3, 0.02 / baud);
+    rtu.level(true, 50.0 / baud);
+    ascii.level(true, 20.0 / baud);
+    for pdu in [&[0x03, 0x00, 0x6b, 0x00, 0x03][..], &[0x03, 0x02, 0xab, 0xcd], &[0x06, 0x00, 0x01, 0x00, 0x03]] {
+        for b in gen::modbus_rtu_frame(0x11, pdu) {
+            rtu.uart(b as u32, 8, Parity::Even, 1, baud);
+        }
+        rtu.level(true, 5.0 * 11.0 / baud);
+        for c in gen::modbus_ascii_frame(0x11, pdu) {
+            ascii.uart(c as u32, 7, Parity::Even, 1, baud);
+        }
+        ascii.level(true, 30.0 / baud);
+    }
+    let modbus_dt = 1.0 / baud / 10.0;
+    let rtu_w = rtu.done().sample(modbus_dt, 20.0 / baud);
+    let ascii_w = ascii.done().sample(modbus_dt, 20.0 / baud);
     vec![
         Capture {
             name: "uart",
@@ -272,13 +367,32 @@ fn captures() -> Vec<Capture> {
             decode: |c| can_fd(c[0], 1.0 / 40e6, 500e3, 2e6, 1.65, 0.2, false),
         },
         Capture { name: "i3c", channels: i3c_w, packets: 7, decode: |c| i3c(c[0], c[1], &[0x08, 0x7e], 1.65, 0.2) },
+        Capture {
+            name: "usb",
+            channels: usb_w,
+            packets: 45,
+            decode: |c| usb(c[0], Some(c[1]), 1.0 / 96e6, UsbSpeed::Full, 1.65, 0.3),
+        },
+        Capture { name: "usb_pd", channels: pd_w, packets: 21, decode: |c| usbpd(c[0], 1.0 / 12e6, 0.55, 0.2) },
+        Capture {
+            name: "modbus_rtu",
+            channels: vec![rtu_w],
+            packets: 15,
+            decode: |c| modbus_rtu(c[0], 1.0 / 96_000.0, 9600.0, Parity::Even, 1.65, 0.4, false),
+        },
+        Capture {
+            name: "modbus_ascii",
+            channels: vec![ascii_w],
+            packets: 21,
+            decode: |c| modbus_ascii(c[0], 1.0 / 96_000.0, 9600.0, 7, Parity::Even, 1.65, 0.4, false),
+        },
     ]
 }
 
 /// The decoders reach their framing on the idle prefix and frame content of a real capture, so a cut through the
 /// framing or the payload, a flipped sample and a capture repeated many times are read, not skipped at the first gate.
 #[test]
-fn serial_can_and_i3c_cut_corrupted_and_repeated_captures_have_bounded_output() {
+fn cut_corrupted_and_repeated_captures_have_bounded_output() {
     let mut random = rng(0x5eed_c0de);
     for cap in captures() {
         let n = cap.channels[0].len();
