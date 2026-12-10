@@ -1,16 +1,18 @@
 // Copyright (C) 2026 OOS contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Exercise the same reduction used by the drawing pipeline, including its sparse blocks.
-#[path = "../../ui/src/drawpipe/maps.rs"]
-mod maps;
+//! The sums of a channel's maps merge like one whole sum whatever the order of the merges (a drawer's set, the
+//! frame loop's persistence, a clear): saturated at `u16::MAX`, with the blocks that hold no count only read.
+
+use super::{add_map, clear_map, move_map};
 
 fn merge(a: &[u16], b: &[u16]) -> Vec<u16> {
     let mut result = a.to_vec();
-    maps::add_map(&mut result, b);
+    add_map(&mut result, b);
     result
 }
 
+/// Lengths around the block size, so the last partial block is merged, moved and cleared too.
 #[test]
 fn saturating_planes_are_associative_and_zero_is_identity() {
     let mut state = 0x1234_5678_u32;
@@ -42,10 +44,10 @@ fn saturating_planes_are_associative_and_zero_is_identity() {
             assert_eq!(merge(&zero, &a), a);
             let mut moved = b.clone();
             let mut destination = a.clone();
-            maps::move_map(&mut destination, &mut moved);
+            move_map(&mut destination, &mut moved);
             assert_eq!(destination, merge(&a, &b));
             assert_eq!(moved, zero);
-            maps::clear_map(&mut destination);
+            clear_map(&mut destination);
             assert_eq!(destination, zero);
         }
     }
