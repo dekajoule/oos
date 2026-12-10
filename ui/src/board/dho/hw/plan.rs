@@ -162,7 +162,7 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     let mut next = next.clone();
     armed.read.view(crate::board::pipe::workers().and_then(|x| x.view_gen()));
     let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000);
-    lift(&mut next, p, read.3);
+    lift(&mut next, p, read.3, armed.read.off_for(stamp));
     let reserved = match admitting(&next, false) {
         Some(x) => match admit(&next, p, x, (true, read)) {
             Some((frames, r)) => {
@@ -186,7 +186,8 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     }
 }
 
-/// Peak records per batch, matching the UI's limit of 48 records per screen step.
+/// Free-running Peak records per batch, bounding publication lag to a smaller read.
+#[cfg(any(target_os = "linux", test))]
 const PEAK_BATCH_MAX: u32 = 48;
 
 /// Batch settings for a configured acquisition: frames per batch (at most ~4 MB per read, the frame ring, 1000 /
@@ -209,9 +210,6 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
     let by_size =
         if matches!(s.mode, oos_hal::dho::acq::Mode::Average { .. }) { u32::MAX } else { (4_000_000 / fb) as u32 };
     b.frames = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
-    if s.mode == oos_hal::dho::acq::Mode::Peak {
-        b.frames = b.frames.min(PEAK_BATCH_MAX);
-    }
     // SINGLE shows the first frame after the press: one frame per batch. A full batch recorded up to 248 more triggers
     // at 1 us/div (`acquired`, unit 2026-11-13) and waited up to 25 ms longer for the ring before the read
     if s.single {
@@ -231,7 +229,7 @@ mod batch_plan_tests {
     use oos_hal::dho::acq::Mode;
 
     #[test]
-    fn peak_batches_are_bounded_before_admission() {
+    fn batch_plan_preserves_uncapped_sizing() {
         for mask in [1, 3, 15] {
             for tdiv in crate::model::tscales() {
                 for &(_, depth) in crate::model::mdepths() {
@@ -248,12 +246,140 @@ mod batch_plan_tests {
                             (4_000_000 / seq::frame_bytes(&b, &p).max(1)) as u32
                         };
                         let uncapped = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
-                        let expected = if mode == Mode::Peak { uncapped.min(48) } else { uncapped };
-                        assert_eq!(b.frames, expected, "{mode:?}, mask {mask}, {tdiv} s/div, depth {depth}");
+                        assert_eq!(b.frames, uncapped, "{mode:?}, mask {mask}, {tdiv} s/div, depth {depth}");
+                        let mut locked = b.clone();
+                        lift(&mut locked, &p, 1, false);
+                        assert_eq!(locked.frames, if aims(1, &p) { lifted(&b, &p) } else { uncapped });
+                        let mut free = b.clone();
+                        lift(&mut free, &p, 0, false);
+                        assert_eq!(free, b, "free trial");
+                        lift(&mut free, &p, 0, true);
+                        assert_eq!(free.frames, if mode == Mode::Peak { uncapped.min(48) } else { uncapped });
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn peak_cap_follows_final_lock_decision() {
+        let s = Settings { mode: Mode::Peak, mask: 15, tdiv: 1e-6, ..Default::default() };
+        let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
+        let b = batch_plan(&s, &p);
+        assert!(b.frames > PEAK_BATCH_MAX);
+        let mut c = ReadCost { stamp: 1, ..Default::default() };
+        for (trial, off, capped) in [
+            (Trial::None, None, false),
+            (Trial::Locked(Window::default()), None, false),
+            (Trial::Free(Window::default(), 1), None, false),
+            (Trial::Drain { locked: 1, free: 2, from: (0, 0), until_us: 1 }, None, false),
+            (Trial::None, Some(true), true),
+            (Trial::None, Some(false), false),
+        ] {
+            c.trial = trial;
+            c.off = off;
+            let read = c.ask(1, 30_800);
+            let mut next = b.clone();
+            lift(&mut next, &p, read.3, c.off_for(1));
+            assert_eq!(
+                next.frames,
+                if capped {
+                    PEAK_BATCH_MAX
+                } else if aims(read.3, &p) {
+                    lifted(&b, &p)
+                } else {
+                    b.frames
+                }
+            );
+            let read = c.ask(2, 30_800);
+            let mut next = b.clone();
+            lift(&mut next, &p, read.3, c.off_for(2));
+            assert_eq!(next.frames, if aims(read.3, &p) { lifted(&b, &p) } else { b.frames });
+        }
+    }
+
+    #[test]
+    fn small_batches_still_turn_the_lock_off() {
+        let s = Settings { mode: Mode::Peak, mask: 15, tdiv: 1e-6, ..Default::default() };
+        let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
+        let mut b = batch_plan(&s, &p);
+        let mut c =
+            ReadCost { stamp: 1, mean_ns: 1000, prep_us: 1, reads: SETTLE, records_16: 3 * 16, ..Default::default() };
+        let read = c.ask(1, 30_800);
+        assert_eq!(read.3, 0);
+        assert!(c.off_for(1));
+        lift(&mut b, &p, read.3, c.off_for(1));
+        assert_eq!(b.frames, PEAK_BATCH_MAX);
+    }
+
+    #[test]
+    fn fresh_and_prearmed_peak_batches_use_the_same_cap() {
+        use crate::board::pipe;
+        use oos_hal::dho::sim::{unit, Scene, View};
+
+        struct Workers;
+        impl pipe::Workers for Workers {
+            fn accepting(&self) -> bool {
+                true
+            }
+            fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
+                None
+            }
+            fn feed(&self, _: pipe::Feed) {}
+            fn help(&self, _: &mut pipe::Helper) -> bool {
+                false
+            }
+            fn help_done(&self, _: &mut pipe::Helper) {}
+        }
+        static WORKERS: Workers = Workers;
+        let _stand_in = pipe::stand_in(&WORKERS);
+        let s = Settings { mode: Mode::Peak, mask: 15, tdiv: 1e-6, ..Default::default() };
+        let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
+        let b = batch_plan(&s, &p);
+        assert!(b.frames > PEAK_BATCH_MAX);
+        let scene = Scene {
+            volts: Box::new(|_, _| 0.0),
+            la: None,
+            first_fs: 1_000_000_000,
+            period_fs: Some(1_000_000_000_000),
+            auto_fs: None,
+            view: View {
+                cal: std::array::from_fn(|c| (s.ch[c].scale, s.ch[c].offset)),
+                dot_fs: p.dot_fs as i128,
+                pre: p.pre,
+                post: p.post,
+            },
+        };
+        let (_, mut bar, mut c2h, mut clock) = unit(scene);
+        let mut state = seq::State::handover(s.mask, None);
+        let out = crate::board::HwShared::default();
+        let mut n = 0;
+        let mut armed =
+            Armed { read: ReadCost { stamp: 1, off: Some(true), ..Default::default() }, ..Default::default() };
+        let mut helper = pipe::Helper::default();
+        let mut fresh = b.clone();
+        assert!(fund(&mut clock, &mut helper, &mut armed, (&WORKERS, &mut fresh, &p, false, 1), || false));
+        assert_eq!(fresh.frames, PEAK_BATCH_MAX);
+        prearm(
+            super::super::slow::Io {
+                state: &mut state,
+                bar: &mut bar,
+                c2h: &mut c2h,
+                clock: &mut clock,
+                out: &out,
+                n: &mut n,
+                stamp: 1,
+            },
+            &b,
+            &p,
+            &mut armed,
+        );
+        let mut ahead = armed.as_ref().expect("prearmed").0.clone();
+        assert_eq!(ahead.frames, PEAK_BATCH_MAX);
+        // A later decision must not resize a batch already armed.
+        armed.read.off = Some(false);
+        assert!(fund(&mut clock, &mut helper, &mut armed, (&WORKERS, &mut ahead, &p, true, 1), || false));
+        assert_eq!(ahead.frames, PEAK_BATCH_MAX);
     }
 
     #[test]
@@ -262,12 +388,18 @@ mod batch_plan_tests {
         let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
         assert!(batch_plan(&s, &p).frames > 48);
         s.mode = Mode::Peak;
-        assert_eq!(batch_plan(&s, &p).frames, 48);
+        assert!(batch_plan(&s, &p).frames > 48);
         s.single = true;
         assert_eq!(batch_plan(&s, &p).frames, 1);
         s.single = false;
         s.hwzone = Some(seq::HwZone { ch: 0, zones: vec![], clear: 0, map: Default::default() });
-        assert_eq!(batch_plan(&s, &p).frames, 48.min(zone_batch()));
+        assert_eq!(batch_plan(&s, &p).frames, zone_batch());
+        for single in [false, true] {
+            s.single = single;
+            let mut b = batch_plan(&s, &p);
+            lift(&mut b, &p, 0, true);
+            assert_eq!(b.frames, if single { 1 } else { zone_batch().min(48) });
+        }
     }
 }
 
@@ -957,10 +1089,13 @@ fn read_bounds(b: &Settings, p: &hz::Params) -> Option<(u32, u32)> {
 
 /// A batch `b` whose admission aims it at a step (`aims`, of the batches a step `per_step` the admission was told)
 /// asks for what a locked batch may arm (`lifted`), not the 4 MB plan: its fill's time sets its records.
+/// Only after the lock is decided off, bound Peak publication lag. The free trial retains the original plan.
 #[cfg(any(target_os = "linux", test))]
-fn lift(b: &mut Settings, p: &hz::Params, per_step: u32) {
+fn lift(b: &mut Settings, p: &hz::Params, per_step: u32, lock_off: bool) {
     if aims(per_step, p) {
         b.frames = lifted(b, p);
+    } else if lock_off && b.mode == oos_hal::dho::acq::Mode::Peak {
+        b.frames = b.frames.min(PEAK_BATCH_MAX);
     }
 }
 
@@ -993,7 +1128,7 @@ pub(super) fn fund<C: oos_hal::dho::boot::Clock>(
     armed.read.view(x.view_gen());
     let read = armed.read.ask(stamp, crate::pacing::period_ns() / 1000);
     if !ahead {
-        lift(b, p, read.3);
+        lift(b, p, read.3, armed.read.off_for(stamp));
     }
     let free = || match ahead {
         true => armed.reserved.fund(),
