@@ -29,12 +29,12 @@ pub use oos_hal::conf_value as value;
 use std::path::{Path, PathBuf};
 
 /// On OOS's own data partition.
-pub const PATH: &str = "/oos/system.conf";
+pub const PATH: &str = oos_hal::CONF_PATH;
 /// The defaults of an image built for one unit (boot/build-dev-image.sh `OOS_UNIT`, docs/network.md 6); rcS reads
 /// it too (`oos-conf`).
-pub const IMAGE_PATH: &str = "/etc/oos/system.conf";
+pub const IMAGE_PATH: &str = oos_hal::CONF_IMAGE_PATH;
 /// Without the data partition: in RAM, lost at power-off.
-pub const TMP_PATH: &str = "/tmp/oos-system.conf";
+pub const TMP_PATH: &str = oos_hal::CONF_TMP_PATH;
 /// `ntp.server = dhcp`: the NTP server the DHCP lease names (option 42, RFC 2132), else `FALLBACK_SERVER`.
 pub const DHCP: &str = "dhcp";
 pub const DEFAULT_SERVER: &str = DHCP;
@@ -475,7 +475,7 @@ impl Flag {
 }
 
 /// The setups of the slots on the data partition; `oos-mount-data` makes it when it mounts the partition.
-pub const SETUPS_DIR: &str = "/oos/setups";
+pub const SETUPS_DIR: &str = oos_hal::SETUPS_DIR;
 
 /// OOS's data partition is there: `SETUPS_DIR` is a directory (the scripts of the image ask the same with
 /// `[ -d /oos/setups ]`).

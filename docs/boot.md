@@ -384,11 +384,11 @@ One-shot selects stock for the next power-on. On an ordinary boot with the defau
 `oos-update boot` skips trial processing: the start is not counted or confirmed, and persist cannot re-arm OOS.
 Mode changes, arm and confirm with standard state paths are refused.
 
-Before turning the scope off, if the image already configures SSH and `net.allow` independently of the data volume,
-connect over SSH ([network.md](network.md)) and copy `/tmp/oos-data.log` to another computer. The firewall must be
-loaded and the connection allowed. On a standard image, changing Settings in this boot cannot enable SSH: without
-`/oos`, the UI saves settings in `/tmp/oos-system.conf`, but `oos-ssh` reads the image and `/oos` configuration,
-not that temporary file. This is established from the source, not verified on a unit. If SSH is unavailable, record
+Before turning the scope off, connect over SSH ([network.md](network.md) 7) and copy `/tmp/oos-data.log` to another
+computer. SSH needs its switch on, Allowed set and the firewall loaded. Without `/oos` the UI keeps the settings in
+`/tmp/oos-system.conf`, and the scripts of the image read that file then (`oos-conf`, [network.md](network.md) 6), so
+switching SSH on and setting Allowed under Settings in this boot enables it, until power-off; an image that configures
+SSH and `net.allow` itself needs nothing. Verified on the host only, not yet on a unit. If SSH is unavailable, record
 the **Data storage** warning instead. Follow
 [the SD card backup guide](sdcard-backup.md) to image the card before powering the scope on again with that card.
 Each boot runs forced preen, which can modify the filesystem.
