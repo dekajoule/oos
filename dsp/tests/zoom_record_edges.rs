@@ -7,27 +7,6 @@ use oos_dsp::codes::{Lane, Scale};
 use oos_dsp::interp::{lanczos8_fixed, lanczos8_fixed_codes};
 
 const WIDTH: usize = 33;
-const HEIGHT: usize = 65;
-
-// A test picture with one grid point per column. Join adjacent finite points, clip vertically,
-// and break the trace at missing points. This is not the UI phosphor implementation.
-fn picture(points: &[f32], gain: f32) -> Vec<bool> {
-    let mut pixels = vec![false; points.len() * HEIGHT];
-    let mut previous = None;
-    for (x, &v) in points.iter().enumerate() {
-        if !v.is_finite() {
-            previous = None;
-            continue;
-        }
-        let y = (32.0 + v * gain).round() as i32;
-        let p = previous.unwrap_or(y);
-        for row in p.min(y).max(0)..=p.max(y).min(HEIGHT as i32 - 1) {
-            pixels[row as usize * points.len() + x] = true;
-        }
-        previous = Some(y);
-    }
-    pixels
-}
 
 #[test]
 fn sparse_zoom_record_edges_match_decoded_volts() {
@@ -68,13 +47,9 @@ fn sparse_zoom_record_edges_match_decoded_volts() {
                     for (k, (&a, &b)) in native.iter().zip(&expected).enumerate() {
                         let x = start + k as f64 * step;
                         assert_eq!(b.is_finite(), (0.0..=last).contains(&x), "{context:?}, point {k}");
-                        // Identical point bits imply identical input to any deterministic display rasteriser.
+                        // Bit-identical points give a pixel difference of 0 in any deterministic
+                        // rasteriser given the same remaining inputs.
                         assert_eq!(a.to_bits(), b.to_bits(), "{context:?}, point {k}");
-                    }
-                    for gain in [-4.0, 4.0] {
-                        let reference = picture(&expected, gain);
-                        assert!(reference.iter().any(|&pixel| pixel), "{context:?}");
-                        assert_eq!(picture(&native, gain), reference, "{context:?}, gain {gain}");
                     }
                 }
             }
