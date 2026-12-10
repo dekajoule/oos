@@ -91,7 +91,10 @@ pub fn gains(raw_bytes_per_s: u64, memsel: u32, played: u32, record_ns: u64) -> 
     let left_out = memsel.saturating_sub(played);
     raw_bytes_per_s > READ_BOUND_BYTES_PER_S
         || memsel > CHECKED_POINTS_MAX
-        || (left_out > 0 && left_out >= memsel / CROP_LEFT_OUT_DIV && record_ns <= CROP_RECORD_MAX_NS)
+        // an eighth or more, not rounded down: `memsel` need not be a multiple of 8
+        || (left_out > 0
+            && u64::from(left_out) * u64::from(CROP_LEFT_OUT_DIV) >= u64::from(memsel)
+            && record_ns <= CROP_RECORD_MAX_NS)
 }
 
 /// Sets `enabled` for the calling thread (tests).
@@ -454,6 +457,10 @@ mod tests {
         let (bytes, ns) = (2 * 62_500_000, 1_600_000);
         assert!(gains(bytes, 100_000, 100_000 - 100_000 / CROP_LEFT_OUT_DIV, ns));
         assert!(!gains(bytes, 100_000, 100_000 - 100_000 / CROP_LEFT_OUT_DIV + 1, ns));
+        // a record that is no multiple of 8 (and not above CHECKED_POINTS_MAX): 12,499 of 99,999 is less than an
+        // eighth (rounded down, 99,999 / 8 is 12,499), 12,500 is not
+        assert!(!gains(bytes, 99_999, 99_999 - 12_499, ns), "12,499 of 99,999 left out");
+        assert!(gains(bytes, 99_999, 99_999 - 12_500, ns), "12,500 of 99,999 left out");
         assert!(gains(bytes, 100_000, 78_125, CROP_RECORD_MAX_NS));
         assert!(!gains(bytes, 100_000, 78_125, CROP_RECORD_MAX_NS + 1));
         // nothing left out of a tiny record is no gain, and a view that gains already keeps its gain at any length
