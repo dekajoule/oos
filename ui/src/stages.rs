@@ -367,7 +367,7 @@ impl Pictures {
     }
 
     /// The late pictures so far and those of every step that had a waveform to show (new, late, no batch): their share
-    /// is what the gate counts late (the board's trial of the lock, `board::dho::hw::plan::ReadCost::read_end`).
+    /// is what the gate counts late (the board's trial of the lock, `board::dho::hw::plan::ReadCost::trial_read`).
     pub fn late_of(&self) -> (u64, u64) {
         let n = |p: Picture| self.n[p as usize].load(Ordering::Relaxed);
         (n(Picture::Late), n(Picture::New) + n(Picture::Late) + n(Picture::NoBatch))
