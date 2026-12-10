@@ -641,11 +641,79 @@ fn hardware_segments_record_in_the_thread_and_browse_on_demand() {
     assert_eq!((rows[0].text.as_str(), rows[3].ok), ("", true));
     assert!(rows[3].text.starts_with("\u{394}t 10"));
     assert!(ui.seg_times_text().starts_with("0e0,1e-5,2e-5"));
+    // Turn segmentation off while browsing, then RUN and STOP before another frame arrives.
+    ui.m.segments = 0;
+    ui.m.run = RunState::Run;
+    ui.step(0.02);
+    assert_eq!(shared.lock().unwrap().seg.run, 1);
+    ui.m.run = RunState::Stop;
+    ui.step(0.02);
+    assert!(ui.stop.final_until.is_some());
+    {
+        let mut g = shared.lock().unwrap();
+        assert_eq!(g.final_req, 2);
+        let stamp = g.stamp;
+        g.queue.push_back(crate::board::Frame {
+            seq: 2,
+            stamp,
+            dt: 1e-9,
+            pre: 500,
+            ch: [vec![0.5; 1000], Vec::new(), Vec::new(), Vec::new()],
+            acq: (1e9, 1000),
+            ..Default::default()
+        });
+        g.final_ack = g.final_req;
+    }
+    // The acknowledgement completes after the UI has drained the queued frame.
+    ui.step(0.02);
+    ui.step(0.02);
+    assert!(ui.stop.final_until.is_none());
+    assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, 2);
+    assert!(ui.seg.pos.is_none() && ui.seg.view.is_none() && ui.seg.times.is_empty());
+
+    // Re-enable segmentation: no selection or stamps from the old recording.
+    ui.m.segments = 100;
+    assert!(ui.seg.pos.is_none() && ui.seg_times_text().is_empty());
     // RUN again: a new recording number
     ui.m.run = RunState::Run;
     ui.step(0.02);
     assert_eq!(shared.lock().unwrap().seg.run, 2);
-    assert!(ui.seg.times.is_empty());
+    assert!(ui.seg.pos.is_none() && ui.seg.times.is_empty());
+}
+
+// Break it catches: a start edge leaving the software history selected, or discarding its records when segments
+// are off. The hardware source delivers no new records after the start.
+#[test]
+fn starting_without_segments_leaves_software_history_unselected() {
+    use super::*;
+    for mode in [TrigMode::Auto, TrigMode::Single] {
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.segments = 0;
+        ui.m.run = RunState::Run;
+        shared.lock().unwrap().queue.push_back(crate::board::Frame {
+            seq: 1,
+            dt: 1e-9,
+            pre: 500,
+            ch: [vec![0.5; 1000], Vec::new(), Vec::new(), Vec::new()],
+            acq: (1e9, 1000),
+            ..Default::default()
+        });
+        ui.step(0.02);
+        ui.history_step(-1);
+        ui.step(0.02);
+        assert!(ui.history.pos.is_some());
+        let n = ui.history.recs.len();
+        assert!(n > 0);
+        ui.m.trig_mode = mode;
+        ui.m.run = RunState::Run;
+        ui.step(0.02);
+        ui.m.run = RunState::Stop;
+        ui.step(0.02);
+        assert!(ui.history.pos.is_none());
+        assert_eq!(ui.history.recs.len(), n);
+        assert_eq!(shared.lock().unwrap().seg.run, 0);
+    }
 }
 
 // Break it catches: the software limit applied to hardware segments, or the hardware limit to the software history.
