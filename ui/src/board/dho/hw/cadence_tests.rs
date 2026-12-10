@@ -170,12 +170,13 @@ impl Scatter {
 }
 
 /// The end of the fill `fill` from the first record at `first`, records every `trigger_us`, `grant` armed: the HAL's
-/// loop (`seq::acquire_batch_planned`), a look at the ring every 200 us, and the records in it then.
-fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, grant: u64) -> (u64, u64) {
+/// loop (`seq::acquire_batch_planned`), a look at the ring every 200 us, and the records in it then; with records
+/// `record_us` long, no wait for one that cannot come before the fill ends (`Fill::can_come`).
+fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, (grant, record_us): (u64, u64)) -> (u64, u64) {
     let mut now = first;
     loop {
         let count = ((now - first) / trigger_us + 1).min(grant);
-        if !fill.goes_on(now - first, count as u32, grant as u32) {
+        if !fill.goes_on(now - first, count as u32, grant as u32) || !fill.can_come(count as u32, record_us, 0) {
             return (now, count);
         }
         now += 200;
@@ -272,7 +273,7 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
             let wait = (25_000u64).min(due.saturating_sub(call).saturating_sub(record_us));
             oos_hal::dho::seq::Fill { wait_us: wait, hold: false, frame_ns: 0, least_us: 0, full_us: 0 }
         };
-        let (mut end, mut records) = fill_end(fill, first, v.trigger_us, grant);
+        let (mut end, mut records) = fill_end(fill, first, v.trigger_us, (grant, record_us));
         // the funding: read only once a buffer is back, the batch `pool - 1` before this one published
         let funded = v.pool.checked_sub(1).and_then(|n| batches.len().checked_sub(n)).map_or(0, |i| batches[i].0);
         if funded > end {
@@ -624,6 +625,20 @@ fn the_lock_is_off_only_where_it_costs_records_without_evening_the_pictures() {
             assert!(m.pictures != run(v, phase_us, true).pictures, "the lock off, phase {}", phase_us);
         }
     }
+}
+
+// Break it catches (the fill's wait past the last record that can come): the model's loop without `Fill::can_come`,
+// whose unheld fill of 25 ms for records of 16 ms, one every 16 ms, ran to 25 ms for a third record that is due at 32.
+// Its trigger grid (a record each 16 ms whatever the arm) does not show the gain in records a second.
+#[test]
+fn the_models_fill_ends_with_the_last_record_that_can_come() {
+    let rule = oos_hal::dho::seq::Fill { wait_us: 25_000, hold: false, frame_ns: 0, least_us: 0, full_us: 0 };
+    assert_eq!(fill_end(rule, 0, 16_000, (20, 16_000)), (16_000, 2));
+    // records of 1 ms every 1 ms: all of the wait, and the ring is full sooner than its end
+    assert_eq!(fill_end(rule, 0, 1_000, (20, 1_000)).1, 20);
+    // held, it runs to its end whatever the ring holds
+    let held = oos_hal::dho::seq::Fill { hold: true, ..rule };
+    assert_eq!(fill_end(held, 0, 16_000, (20, 16_000)), (25_000, 2));
 }
 
 /// 4 ch 10 us/div as a DHO804 showed it (2026-12-10; 719 records a second before the lock, 614 locked): records of
