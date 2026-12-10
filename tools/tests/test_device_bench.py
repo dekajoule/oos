@@ -798,6 +798,43 @@ class Bench(unittest.TestCase):
                          (60, 1.6e-2, 14336))
         self.assertIsNone(bench.parse_pictures(answers[":SYST:PIP:PICT?"].replace("1.600E-2", "9.9E37"))["latency_p50"])
 
+    def test_every_field_of_the_pictures_answer_lands_under_its_name(self):
+        # eighteen distinct values, in the order of docs/scpi.md: a field named for its neighbour shows here
+        values = [str(i) for i in range(1, 19)]
+        values[6], values[7] = "0.007", "0.008"
+        got = bench.parse_pictures(",".join(values))
+        self.assertEqual(list(got), list(bench.PICTURE_FIELDS))
+        want = {"new": 1, "late": 2, "no_batch": 3, "blank": 4, "unknown": 5, "latency_count": 6, "latency_p50": 0.007,
+                "latency_p99": 0.008, "pictures": 9, "records": 10, "records_squared": 11, "min": 12, "median": 13,
+                "max": 14, "held_short": 15, "on_time_pictures": 16, "on_time_records": 17,
+                "on_time_records_squared": 18}
+        self.assertEqual(got, want)
+        counts = bench.parse_count(",".join(str(i) for i in range(1, 12)))
+        self.assertEqual(counts, dict(zip(bench.COUNT_FIELDS, range(1, 12))))
+
+    def test_a_level_may_fall_between_two_readings_a_counter_may_not(self):
+        first, later = bench.read_pipeline(FixedLink(pipeline_answers(1))), bench.read_pipeline(
+            FixedLink(pipeline_answers(2)))
+        self.assertEqual(bench.went_back(first, later), [])
+        # the levels of the last pictures and the pictures in flight fall legitimately
+        lower = copy.deepcopy(later)
+        lower["pictures"].update(min=1, median=2, max=3, latency_p50=1e-3, latency_p99=2e-3)
+        lower["count"]["in_flight"] = 0
+        self.assertEqual(bench.went_back(first, lower), [])
+        # a counter that falls is a restart or a broken counter
+        for group, name in (("count", "acquired"), ("pictures", "on_time_records"), ("pictures", "held_short")):
+            broken = copy.deepcopy(later)
+            broken[group][name] = first[group][name] - 1
+            self.assertEqual(len(bench.went_back(first, broken)), 1, name)
+            self.assertIn(f"{group}.{name} went back", bench.went_back(first, broken)[0])
+
+    def test_a_value_below_one_keeps_three_decimals(self):
+        self.assertEqual(bench.fmt({"median": 0.04, "low": 0.04, "high": 0.04}), "0.040")
+        self.assertEqual(bench.fmt({"median": 1.25, "low": 1.25, "high": 1.25}), "1.2")
+        self.assertEqual(bench.fmt({"median": 1234.0, "low": 1234.0, "high": 1234.0}), "1,234")
+        self.assertEqual(bench.short(0.0432), 0.043)
+        self.assertEqual(bench.short(12.34), 12.3)
+
     def test_an_unparsable_pipeline_answer_is_refused(self):
         answers = pipeline_answers(1)
         for parse, text in ((bench.parse_count, "1,2,3"), (bench.parse_count, answers[":SYST:PIP:COUN?"] + ",4"),
@@ -825,8 +862,8 @@ class Bench(unittest.TestCase):
         self.assertAlmostEqual(r["payload_bytes_s"], 4_000_000 / dt)
         self.assertAlmostEqual(r["reads_s"], 100 / dt)
         self.assertAlmostEqual(r["records_s"], 500 / dt)
-        self.assertEqual(bench.LINK_BYTES_S, 1_000_000_000, "PCIe Gen1 x4, nominal 1000 MB/s")
-        self.assertAlmostEqual(r["link_share"], r["payload_bytes_s"] / 1e9)
+        self.assertEqual(bench.LINK_BYTES_S, 500_000_000, "PCIe Gen1 x2 as negotiated, nominal 500 MB/s")
+        self.assertAlmostEqual(r["link_share"], r["payload_bytes_s"] / 5e8)
         self.assertEqual(r["pipeline_errors"], [])
         self.assertAlmostEqual(result["views"]["1ch-1us"]["summary"]["link_share"]["median"], r["link_share"])
         self.assertIn("link_share", output)
@@ -899,6 +936,19 @@ class Bench(unittest.TestCase):
             self.assertIn("(1.00x)", output)
             status, output, _ = self.offline(["--check", "a", "--baseline", "b"], a=a, b=b)
             self.assertEqual((status, output.strip()), (0, "device-bench: 0 steps back against " + output.split()[-1]))
+
+    def test_the_comparison_of_two_new_results_shows_the_new_fields(self):
+        def new(label, **f):
+            return run(label, v=dict({"pics_s": 30.0, "used_s": 3600, "step_ms": 5.0, "opc_ms": 1.0}, **f))
+        # equal in the old fields, different in the new ones
+        a = new("a", records_s=1000.0, link_share=0.04, acq_blind=0.2, shown_blind=0.6)
+        b = new("b", records_s=2000.0, link_share=0.08, acq_blind=0.1, shown_blind=0.3)
+        status, output, _ = self.offline(["--compare", "a", "b"], a=a, b=b)
+        self.assertEqual(status, 0)
+        for cell in ("records_s a / b", "1000.0 / 2000.0 (2.00x)", "0.04 / 0.08 (2.00x)", "0.2 / 0.1 (0.50x)",
+                     "0.6 / 0.3 (0.50x)"):
+            self.assertIn(cell, output)
+        self.assertNotIn("0.0 / 0.1", output, "a share of 0.04 does not round to 0.0")
 
     def test_rates_are_counts_over_the_time_between(self):
         a = {"t": 10.0, "frames": 100, "used": 1000, "acq": 2000, "dropped": 50}

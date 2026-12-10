@@ -218,6 +218,23 @@ under the table ("Not the same work"), so their ratios are not read as a speed-u
 `VECT` or `AUTO` sets the type after each view's `*RST`, for a like-for-like run against a build with another default;
 the result names it (`"display"`), and the restore sets the user's type back with the rest.
 
+Around the timed interval the tool also reads `:SYSTem:PIPeline:COUNt?`, `:SYSTem:PIPeline:STAGes?` and
+`:SYSTem:PIPeline:PICTures?` ([docs/scpi.md](scpi.md)) and stores both readings under `pipeline` in each run. From the
+payload at the end of the stages' answer it gives, over the interval, `payload_bytes_s`, `reads_s` and `records_s` (the
+frames read a second), and `link_share`, the bytes against 500 MB/s: PCIe Gen1 x2 as the DHO924S negotiates it
+([FPGA boot](protocols/fpga-boot.md)), after 8b/10b coding and before protocol overhead. SCPI does not tell the
+negotiated link, so a build that trains Gen2 x2 has twice the capacity and its share reads twice too high against this
+figure. From `:ACQuire:MDEPth?` over `:ACQuire:SRATe?` (the span of a record) and the acquired and shown records a
+second it gives both blind-time estimates of the [benchmark plan](draw-pipeline-plan.md#benchmark-plan), `acq_blind` and
+`shown_blind`, not clamped: below 0 the records overlap and the plan's assumption does not hold. A value the tool cannot
+give is `null`, never 0, with the reason under `pipeline_errors` (one line each) and on stderr: a query the scope
+refuses or answers in another format, a counter that goes back between the two readings (the levels, such as the
+pictures in flight, the latency percentiles and the minimum, median and maximum of the last pictures, may fall), a
+sample count or rate that changes in the interval, or a state line without its acquired or shown counter. `--compare`
+shows these fields next to the others, three decimals below 1; a result from before them compares with `-` where it
+lacks one. They are not part of `--check`. Whether the counters answer and the figures are plausible against `acq_s`
+is for a run on a unit; the tool's tests run on the host only.
+
 Use `--triggered` to measure with Normal sweep on the same generator signal. Every repeat checks
 `:TRIGger:SWEep?` at the start and end of the timed interval. Both `acquired` and `used` must advance after
 settling. A missing or decreasing counter in any snapshot, a sweep other than Normal at either boundary, or a

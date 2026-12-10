@@ -20,11 +20,11 @@ dropped a second, the median step and render time; then the median and p90 of `*
 (`:DISPlay:TYPE?`) and the live-compression factor (`compress k`); `--compare` names the views where the two results
 differ in either, since their rates do not measure the same work. Around the interval it reads
 `:SYSTem:PIPeline:COUNt?`, `STAGes?` and `PICTures?` and stores both readings; from the payload of the batch reads it
-gives bytes, reads and records a second and their share of the link (PCIe Gen1 x4, 1000 MB/s nominal), and from the
-sample count and rate both blind-time estimates of docs/draw-pipeline-plan.md, "Benchmark plan". A value it cannot
-give is absent, with its reason under `pipeline_errors` and on stderr. The 18 views of the set `fork` are those of the
-comparison with the fork yottabytesolutions/oos (issue #432); the set `extra` adds Peak below the full rate and Average
-with its count.
+gives bytes, reads and records a second and their share of the link (PCIe Gen1 x2 as negotiated, 500 MB/s nominal),
+and from the sample count and rate both blind-time estimates of docs/draw-pipeline-plan.md, "Benchmark plan". A value
+it cannot give is absent, with its reason under `pipeline_errors` and on stderr. The 18 views of the set `fork` are
+those of the comparison with the fork yottabytesolutions/oos (issue #432); the set `extra` adds Peak below the full
+rate and Average with its count.
 Before the first view it queries every setting a run changes (`setup_items`, the generator's output, Run or Stop); at
 the end, also after a failure or Ctrl-C, it sets them again on a new connection (the generator's output off first, with
 Ctrl-C held back until it reads back off, its settings only then) and reads them back; an output that was on goes on
@@ -132,9 +132,12 @@ def rates(a, b, steps, renders):
             "step_ms": med(steps), "render_ms": med(renders)}
 
 
-# the PCIe link between the FPGA and the SoC: Gen1, four lanes, 2.5 GT/s a lane with 8b/10b coding, so 250 MB/s a lane
-# and 1000 MB/s in all, nominal: the denominator of `link_share`, before the protocol's own overhead
-LINK_BYTES_S = 1_000_000_000
+# the PCIe link between the FPGA and the SoC as the DHO924S negotiates it on the wire: Gen1, two lanes (the root port
+# advertises four, the endpoint two), 2.5 GT/s a lane with 8b/10b coding, so 250 MB/s a lane and 500 MB/s in all, per
+# direction (docs/protocols/fpga-boot.md): the denominator of `link_share`, before the protocol's own overhead. The
+# scope's SCPI does not tell the negotiated speed and width, so the share is read against this figure; a build that
+# trains Gen2 x2 has twice the capacity, and its share is half of what the field says
+LINK_BYTES_S = 500_000_000
 # `:SYSTem:PIPeline:COUNt?` (docs/scpi.md): every field counts since the start, but `in_flight`, a level
 COUNT_FIELDS = ("acquired", "used", "dropped", "no_buffer", "not_taken", "filtered", "queue_full", "obsolete_view",
                 "unclaimed", "in_flight", "unknown")
@@ -844,9 +847,18 @@ def unlike(a, b):
     return out
 
 
-def compare(a, b, fields=("pics_s", "used_s", "step_ms", "opc_ms")):
+COMPARED = ("pics_s", "used_s", "step_ms", "opc_ms", "records_s", "link_share", "acq_blind", "shown_blind")
+
+
+def short(v):
+    """A value of the table: one decimal, three below 1 (a link share of 0.04 is not 0.0); None stays None."""
+    return v if v is None else round(v, 1 if abs(v) >= 1 else 3)
+
+
+def compare(a, b, fields=COMPARED):
     """A markdown table of `a` against `b`, view by view: both values and the ratio b / a; below it the views whose
-    runs drew with another waveform type or compression factor (`unlike`)."""
+    runs drew with another waveform type or compression factor (`unlike`). A field a result lacks (one from before the
+    pipeline readings) shows as `None` and has no ratio."""
     require_matching_sweeps(a, b)
     la, lb = a["label"], b["label"]
     head = "| View | " + " | ".join(f"{f} {la} / {lb} ({lb} ÷ {la})" for f in fields) + " |"
@@ -856,7 +868,7 @@ def compare(a, b, fields=("pics_s", "used_s", "step_ms", "opc_ms")):
         for f in fields:
             x, y = value(a, view, f), value(b, view, f)
             ratio = f"{y / x:.2f}x" if x and y is not None else "-"
-            cells.append(f"{x if x is None else round(x, 1)} / {y if y is None else round(y, 1)} ({ratio})")
+            cells.append(f"{short(x)} / {short(y)} ({ratio})")
         rows.append(f"| {view} | " + " | ".join(cells) + " |")
     differ = unlike(a, b)
     if differ:

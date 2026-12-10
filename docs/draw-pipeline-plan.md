@@ -54,10 +54,12 @@ in `tools/bench/`, as described in the waveform performance procedure; those may
 ## Benchmark status
 
 The stage CPU figures above are the measured basis, not blind-time baselines. No blind-time results are recorded yet.
-`tools/device-bench.py` already measures `acq_s` and `used_s` and records sample count and rate. Adding the two coverage
-estimates needs arithmetic over those values, not a new hardware measurement. Reporting that arithmetic in the bench
-is a follow-up to this documentation-only change; it must record the required cells and paired baselines here before
-claiming an improvement.
+`tools/device-bench.py` reports both coverage estimates as `acq_blind` and `shown_blind` for each run, from `acq_s` and
+`used_s` and the sample count and rate applied at the start and the end of the interval, together with the interval,
+the acquired and shown counts, the three pipeline readings and the link figures (see the
+[waveform performance procedure](device-testing.md#waveform-performance)). That is the arithmetic, tested on the
+host; it has not run on a unit, so no blind-time baseline is recorded and nothing is claimed. The recording of the
+required cells and paired baselines in this page is still to do before an improvement is claimed.
 
 The dense and sparse `fork` views on the stock image, main against the candidate, remain to be measured with
 `tools/device-bench.py`. Fork parity is to be measured with `tools/device-bench.py`, using the
