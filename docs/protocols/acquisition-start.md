@@ -557,6 +557,21 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     batch of 23.6 a step. The frames are still acquired and counted left out (`Filtered`), and numbered as before. Not
     with the hardware average (its average sits on the play side), play-last, a frame header, the LA, or the mask and
     zone unit; batches of up to four frames are read whole for their edge checks.
+  - **Opt-in, `acq.frame0 = steady` in system.conf, off by default (ADR 0010).** Once the settings stand (the batch
+    before was read whole under the same stamp and settings, the frame count aside), a long batch is judged as a
+    short one (`hw::plan::judged_as`): frames 0 and 1 get the edge checks below and are kept where the edge is at the
+    trigger point, instead of being left out unseen. The first batch after a change of settings, a new stamp (a RUN
+    after a STOP) or a failed read keeps the rule above, and so does every batch whose trigger the check cannot judge
+    (another trigger type, AC or LF reject coupling), whose record is longer than the check decodes (100 k points
+    read), SINGLE, the hardware average and the mask or zone unit. `acq.read_lead` reads the whole batch while it is on.
+    The fork yottabytesolutions/oos (release v0.2.2) keeps frames 0 and 1 this way by default once its settings stand.
+    Reason: the two frames are most of what this tree leaves out a second, while the fork leaves out none (DHO924S,
+    2026-12-10, records left out a second / used a second, Display Auto): 65 / 707 at 4 ch 10 us/div, 56 / 388 at
+    1 ch 100 us/div, 85 / 4,530 at 4 ch 1 us/div with Peak, 110 / 14,400 at 1 ch 5 ns/div. Kept, they would be
+    some +9 %, +14 %, +2 % and +1 % used records (assumed from those counts, **not yet measured** with this code).
+    The risk is the one frame 1 has (below): a pre-trigger part of older memory behind an edge at the trigger point
+    passes the edge check, which is why a long batch leaves frame 1 out unseen without the switch (unit 2026-11-19).
+    How often that happens in a long batch whose settings stand is **not yet verified on hardware**.
 - **Frame 1**, the first trigger after the arm, now and then holds a piece of older memory.
   - Without frame 0, every frame found off the trigger was frame 1: 27 of 330,000 frames (about 12,700 batches). With
     the trigger point 60 us to the right (pre 125 instead of 500), it was 61 of 350,000.

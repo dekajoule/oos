@@ -1,0 +1,177 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! `acq.frame0 = steady` (opt-in): frames 0 and 1 of a long batch whose settings stand get the edge checks of a short
+//! batch instead of being left out unseen (issue #5, #220; docs/protocols/acquisition-start.md, "Frames 0 and 1 of a
+//! batch"). The rules, the switch, and the batch decoded on the acquisition thread of the simulated unit (ADR 0053);
+//! the batch the deposit workers take is in `grant_tests`.
+
+use super::liverun::SimPort;
+use super::plan::{
+    self, batch_plan, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out_unseen, judged_as, Edge,
+    FRAME0_CHECK_MAX_FRAMES, FRAME0_KEEP, FRAME0_STEADY,
+};
+use super::{port::Hw, settings, Loop};
+use crate::board::{lock, HwShared, Shared};
+use crate::model::Model;
+use oos_hal::dho::sim::{unit, Scene, View};
+use std::sync::{Arc, Mutex};
+
+// Break it catches: a long batch judged as a short one without the switch, or with it frames 0 and 1 kept off the
+// trigger point, or a short batch judged otherwise than before.
+#[test]
+fn a_long_batch_whose_settings_stand_is_judged_as_a_short_one() {
+    let long = FRAME0_CHECK_MAX_FRAMES + 1;
+    for avail in [long, 21, 1000] {
+        assert_eq!(judged_as(avail, false), avail, "{} frames: as before", avail);
+        let j = judged_as(avail, true);
+        assert_eq!(j, FRAME0_CHECK_MAX_FRAMES, "{} frames, settings standing", avail);
+        // the edge checks decide, frame 1 is not left out unseen
+        assert!(frame0_check_wanted(j, true, 1000) && !frame1_left_out_unseen(j, true), "{} frames", avail);
+        assert!(!frame0_left_out(j, true, Some(Edge::At)), "{} frames: its edge at the trigger point, kept", avail);
+        assert!(frame0_left_out(j, true, Some(Edge::Off)), "{} frames: off the trigger point, left out", avail);
+        // without the edge check: left out (a trigger the check cannot judge is never judged as a short batch)
+        assert!(frame0_left_out(j, true, Some(Edge::Unchecked)) && frame0_left_out(j, true, None));
+        // as before without the switch
+        assert!(frame0_left_out(avail, true, Some(Edge::At)) && frame1_left_out_unseen(avail, true));
+    }
+    for small in 1..=FRAME0_CHECK_MAX_FRAMES {
+        assert_eq!(judged_as(small, true), small, "{} frames: a short batch is judged as before", small);
+    }
+}
+
+// Break it catches: the switch read from another key or value, taking `acq.frame0 = keep` for it (or the other way
+// round), or `acq.read_lead` leaving unread the frames it checks.
+#[test]
+fn acq_frame0_steady_is_its_own_value_and_reads_the_whole_batch() {
+    FRAME0_STEADY.check_both_files();
+    let conf = |v: &str| format!("acq.frame0 = {}\n", v);
+    assert!(FRAME0_STEADY.of(None, &conf("steady")) && !FRAME0_KEEP.of(None, &conf("steady")));
+    assert!(!FRAME0_STEADY.of(None, &conf("keep")) && !FRAME0_STEADY.of(None, ""));
+    // the rule of #5 stays on with it (`frame0_drop`): `steady` is not `keep`
+    assert!(frame0_drop(), "the rule of #5 is on by default");
+    let s = settings(&Model::default(), false);
+    let p = oos_hal::dho::seq::record_geometry(&s).unwrap();
+    plan::force_read_lead(Some(true));
+    assert!(batch_plan(&s, &p).lead_unread, "acq.read_lead alone leaves frames 0 and 1 unread");
+    plan::force_frame0_steady(Some(true));
+    assert!(!batch_plan(&s, &p).lead_unread, "with acq.frame0 = steady they are read and checked");
+    plan::force_frame0_steady(None);
+    plan::force_read_lead(None);
+}
+
+/// The loop on the simulated unit with CH1 alone at the default time base, the trigger at 0 V on CH1 (`ac`: AC coupled,
+/// which the edge check cannot judge), and a 100 kHz square rising through 0 V at every trigger instant (`flat`: 0 V
+/// throughout), no deposit workers.
+fn fixture(flat: bool, ac: bool) -> Loop<SimPort> {
+    plan::force_prearm(Some(false));
+    // raw batches: the frames these tests count, not the pairs
+    crate::board::policy::compress::force(Some(false));
+    let mut m = Model::default();
+    for (c, ch) in m.ch.iter_mut().enumerate() {
+        ch.on = c == 0;
+    }
+    m.trig_level = 0.0;
+    if ac {
+        m.trig_coup = crate::model::TrigCoup::Ac;
+    }
+    let want = settings(&m, false);
+    let p = oos_hal::dho::seq::record_geometry(&want).unwrap();
+    let period: i128 = 50_000_000_000;
+    let volts: Box<dyn Fn(usize, f64) -> f64> = match flat {
+        true => Box::new(|_, _| 0.0),
+        false => Box::new(|_, t| 0.5 * (2.0 * std::f64::consts::PI * 1e5 * t).sin().signum()),
+    };
+    let scene = Scene {
+        volts,
+        la: None,
+        first_fs: period,
+        period_fs: Some(period),
+        auto_fs: None,
+        view: View {
+            cal: std::array::from_fn(|c| (want.ch[c].scale, want.ch[c].offset)),
+            dot_fs: p.dot_fs as i128,
+            pre: p.pre,
+            post: p.post,
+        },
+    };
+    let (_, bar, c2h, clock) = unit(scene);
+    let hw = Hw { bar, c2h, clock, afe: None, lines: Default::default(), port: SimPort(None) };
+    let out: HwShared = Arc::new(Mutex::new(Shared { want: Some(want.clone()), ..Default::default() }));
+    Loop::new(hw, want.mask, false, "/nonexistent".into(), out)
+}
+
+/// The frames the batch of one pass left out by the acquisition's checks (`Cause::Filtered`), and the numbers of the
+/// frames it queued.
+fn pass(l: &mut Loop<SimPort>, c: &crate::board::pipe::Counters) -> (u64, Vec<u64>) {
+    let before = c.by_cause().0[2];
+    lock(&l.out).queue.clear();
+    l.pass();
+    let seqs = lock(&l.out).queue.iter().map(|f| f.seq).collect();
+    (c.by_cause().0[2] - before, seqs)
+}
+
+// Break it catches: on the thread's own decode path (no deposit workers) frames 0 and 1 of a long batch still left out
+// unseen with the switch on and the settings standing, kept in the first batch after a change, kept off the trigger
+// point, or numbered otherwise than the frames after them.
+#[test]
+fn a_long_batch_decoded_on_the_thread_keeps_frames_0_and_1_at_the_trigger_point_with_acq_frame0_steady() {
+    let _workers = crate::drawpipe::keep_out();
+    let run = |steady: bool, flat: bool, ac: bool| {
+        plan::force_frame0_steady(Some(steady));
+        let mut l = fixture(flat, ac);
+        let c: &'static crate::board::pipe::Counters = Box::leak(Box::default());
+        l.batch.counters = c;
+        let passes: Vec<(u64, Vec<u64>)> = (0..3).map(|_| pass(&mut l, c)).collect();
+        let count = l.batch.fresh.as_ref().expect("a batch read").2 as u64;
+        assert!(count > FRAME0_CHECK_MAX_FRAMES as u64, "a long batch: {}", count);
+        plan::force_frame0_steady(None);
+        plan::force_prearm(None);
+        crate::board::policy::compress::force(None);
+        (passes, count)
+    };
+    let (off, n) = run(false, false, false);
+    assert!(off.iter().all(|(left, _)| *left == 2), "acq.frame0 off: two left out of every batch: {:?}", off);
+    let (on, n_on) = run(true, false, false);
+    assert_eq!(on[0].0, 2, "the first batch of the settings as before");
+    assert!(on[1..].iter().all(|(left, _)| *left == 0), "settings standing: none left out: {:?}", on);
+    // the frames kept are numbered on from the batch before: the third batch's queue holds every number of it
+    let last = &on[2].1;
+    assert_eq!(last.len() as u64, n_on, "every frame of the batch queued");
+    assert!(last.windows(2).all(|w| w[1] == w[0] + 1), "numbered one after the other: {:?}", last);
+    assert_eq!(n, n_on, "the same batch size either way");
+    // without edges the checks leave them out as before
+    let (flat, _) = run(true, true, false);
+    assert!(flat.iter().all(|(left, _)| *left == 2), "off the trigger point: left out: {:?}", flat);
+    // a trigger the check cannot judge (AC coupling): the rule of #5 for the whole batch, frame 1 not kept unchecked
+    let (ac, _) = run(true, false, true);
+    assert!(ac.iter().all(|(left, _)| *left == 2), "a trigger not checked: both left out: {:?}", ac);
+}
+
+// Break it catches: a batch judged as standing after a new stamp (a RUN after a STOP is a new acquisition, #1086, its
+// frame 0 recorded before the STOP) or new settings, or where the batch before was of other settings.
+#[test]
+fn a_new_stamp_or_new_settings_start_acq_frame0_steady_over() {
+    let _workers = crate::drawpipe::keep_out();
+    plan::force_frame0_steady(Some(true));
+    let mut l = fixture(false, false);
+    let c: &'static crate::board::pipe::Counters = Box::leak(Box::default());
+    l.batch.counters = c;
+    let left = |l: &mut Loop<SimPort>| (0..2).map(|_| pass(l, c).0).collect::<Vec<_>>();
+    assert_eq!(left(&mut l), vec![2, 0], "the settings stand from the second batch");
+    lock(&l.out).stamp += 1;
+    assert_eq!(left(&mut l), vec![2, 0], "a new stamp, the same settings");
+    {
+        let mut g = lock(&l.out);
+        let want = g.want.as_mut().expect("settings");
+        want.level += 0.01;
+        g.stamp += 1;
+    }
+    assert_eq!(left(&mut l), vec![2, 0], "new settings");
+    l.batch.stood = Some(lock(&l.out).stamp);
+    l.batch.read_with = None;
+    assert_eq!(left(&mut l), vec![2, 0], "the batch before was not of these settings");
+    plan::force_frame0_steady(None);
+    plan::force_prearm(None);
+    crate::board::policy::compress::force(None);
+}

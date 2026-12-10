@@ -309,8 +309,9 @@ from 1 us/div (k 3) to 5 us/div and 2 channels from 2 us/div (k 3) to 10 us/div;
 us/div wherever it compresses. None of them is **verified on hardware** yet (the fork's release plays a crop at 4 ch 10
 us/div). The other 65 records a second of the gap at the 10 us views are frames 0 and 1 of every batch, left out unseen
 in a long batch (issue #5), which the fork keeps once the settings stand; this tree still leaves them out, but with
-`acq.read_lead = on` (opt-in, not yet verified on a unit) no longer plays and reads them (the batch path:
-[acquisition-start.md](../protocols/acquisition-start.md), "Frames 0 and 1 of a batch"): at 4 ch 10 us/div the two cost
+`acq.read_lead = on` (opt-in, not yet verified on a unit) no longer plays and reads them, and with `acq.frame0 = steady`
+(opt-in, not yet verified on a unit) keeps them where their edge is at the trigger point, as the fork does (the batch
+path: [acquisition-start.md](../protocols/acquisition-start.md), "Frames 0 and 1 of a batch"): at 4 ch 10 us/div the two cost
 1.9 ms of each 30.8 ms step, and the model of the cadence (fitted to the unit's 23.6 records a step) holds 25.6 a step
 without them, some +9 % records used a second (assumed, **not yet measured**).
 

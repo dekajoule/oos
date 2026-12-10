@@ -8,9 +8,9 @@
 
 use super::decode::{codes_into, decode, decode_into, decode_with, la_record, POOL};
 use super::plan::{
-    deep_raw_settings, edge_check, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out,
-    frame1_left_out_unseen, frame1_off_trigger, prearm_keeps_replay, prearm_on, read_points, FIRST_LEFT_MAX_S,
-    FRAME1_CHECK_MAX,
+    deep_raw_settings, edge_check, frame0_check_wanted, frame0_drop, frame0_left_out, frame0_steady, frame1_left_out,
+    frame1_left_out_unseen, frame1_off_trigger, judged_as, prearm_keeps_replay, prearm_on, read_points, Edge,
+    FIRST_LEFT_MAX_S, FRAME1_CHECK_MAX,
 };
 use super::settings::raw_newest;
 use super::slow::Io;
@@ -37,8 +37,11 @@ pub(super) struct BatchRun {
     pub(super) la_fails: u32,
     /// the last raw read of a deep record's screen window for the measurements (deepmeas.rs)
     deep_last: Option<u64>,
-    read_with: Option<Settings>,
+    /// the settings of the last batch read, the frame count aside (`first_of_settings`, `stands`)
+    pub(super) read_with: Option<Settings>,
     first_left: bool,
+    /// the stamp of the last batch read whole (`acq.frame0 = steady`, `stands`); None after a failed read
+    pub(super) stood: Option<u64>,
     /// the last raw read of the newest frame of a live-compressed batch (compress.rs, at most one per RAW_PERIOD), and
     /// one due after the batch went to the deposit workers (`reads`)
     comp_last: Option<u64>,
@@ -77,6 +80,7 @@ impl Default for BatchRun {
             deep_last: None,
             read_with: None,
             first_left: false,
+            stood: None,
             comp_last: None,
             raw_after: false,
             pool_made: 1,
@@ -160,17 +164,12 @@ impl BatchRun {
         let raw_frame = raw_frame.filter(|_| avail as u32 == count);
         // frames left out by the acquisition's checks, and those the screen does not take (`queue` counts both)
         let mut left = Left::default();
-        // frame 0 of a small batch: kept when its edge is at the trigger point (issue #220), so a batch
-        // of two at 1 ms/div does not lose every other record
         let f0_drop = after.is_none() && frame0_drop();
-        let f0_edge = frame0_check_wanted(avail, f0_drop, read_points(b, &p))
-            .then(|| edge_check(&decode(&self.dma.data()[..fb], b, &p, 0), b));
-        // its frame 0 is out of the buffer already where the read left it unread
-        let f0_left = lead == 0 && frame0_left_out(avail, f0_drop, f0_edge);
+        let (judged, f0_left) = self.frame0((b, &p, stamp), (avail, fb, lead), f0_drop);
         let (share, raw_frame) = match pipe {
             Some(x) => {
                 let newest = *seq_n + avail as u64;
-                let batch = (avail, fb, f0_left, lead);
+                let batch = (avail, fb, f0_left, lead, judged);
                 (Some(self.share(x, (b, &p, stamp, newest), batch, raw_frame, (out, cores))), None)
             }
             None => (None, raw_frame),
@@ -185,7 +184,7 @@ impl BatchRun {
                 // run of frames); frame 1 itself is counted here only when the workers hold it
                 left.filtered = s.first + lead;
                 if s.f1_off && avail > 2 {
-                    frame1_left_out(frame1_left_out_unseen(avail, true));
+                    frame1_left_out(frame1_left_out_unseen(judged, true));
                 }
                 if s.lends() && swap.is_none() {
                     // not funded: the share the workers would draw (the newest drawn by the screen instead) left out
@@ -215,7 +214,7 @@ impl BatchRun {
                 *seq_n += lead as u64;
                 let (all, l) = self.decoded(
                     (b, &p, stamp),
-                    (avail - lead, fb, f0_left, f0_drop && lead == 0),
+                    (avail - lead, fb, f0_left, f0_drop && lead == 0, judged),
                     after.is_some(),
                     raw_frame,
                     seq_n,
@@ -227,6 +226,7 @@ impl BatchRun {
         };
         self.raw_after_feed((state, bar, c2h), clock, out, (b, &p, count), cores, frames.last_mut());
         left.filtered += self.first_of_settings(&mut frames, (b, &p), avail, after.is_some());
+        self.stood = (count > 0 && avail as u32 == count && after.is_none()).then_some(stamp);
         if after.is_some_and(|a| a.clear) {
             if let Err(e) = execute::<P>(&state.avg_clear_steps(), bar, None, c2h, lines, clock) {
                 report(out, format!("average clear: {}", e));
@@ -305,7 +305,7 @@ impl BatchRun {
         &self,
         pipe: &dyn crate::board::pipe::Workers,
         (b, p, stamp, seq): (&Settings, &hz::Params, u64, u64),
-        (avail, fb, f0_left, lead): (usize, usize, bool, usize),
+        (avail, fb, f0_left, lead, judged): (usize, usize, bool, usize, usize),
         raw_frame: Option<Frame>,
         (out, cores): (&crate::board::HwShared, &mut crate::board::dho::cores::Cores),
     ) -> Share {
@@ -324,7 +324,7 @@ impl BatchRun {
             && match avail {
                 2 => frame1_off_trigger(&newest, b),
                 a => {
-                    frame1_left_out_unseen(a, true)
+                    frame1_left_out_unseen(judged, true)
                         || (a > 2
                             && read_points(b, p) <= FRAME1_CHECK_MAX
                             && frame1_off_trigger(&decode(&self.dma.data()[fb..2 * fb], b, p, 0), b))
@@ -469,7 +469,7 @@ impl BatchRun {
     fn decoded(
         &mut self,
         (b, p, stamp): (&Settings, &hz::Params, u64),
-        (avail, fb, f0_left, f0_drop): (usize, usize, bool, bool),
+        (avail, fb, f0_left, f0_drop, judged): (usize, usize, bool, bool, usize),
         averaged: bool,
         raw_frame: Option<Frame>,
         seq_n: &mut u64,
@@ -509,16 +509,48 @@ impl BatchRun {
         // frame 1 without its edge at the trigger point: left out too, whether frame 0 before it was
         // left out or kept by its edge check (`all` starts at frame `skip`)
         let at1 = (f0_drop && avail > 1 && skip <= 1).then(|| 1 - skip);
-        let off = |f: &Frame| frame1_left_out_unseen(avail, f0_drop) || frame1_off_trigger(f, b);
+        let off = |f: &Frame| frame1_left_out_unseen(judged, f0_drop) || frame1_off_trigger(f, b);
         if let Some(i) = at1.filter(|&i| all.get(i).is_some_and(off)) {
             all.remove(i);
-            frame1_left_out(frame1_left_out_unseen(avail, f0_drop));
+            frame1_left_out(frame1_left_out_unseen(judged, f0_drop));
             left.filtered += 1;
         }
         if let (Some(r), Some(last)) = (raw_frame.filter(|_| !all.is_empty()), all.last_mut()) {
             *last = Frame { stamp, seq: last.seq, ..r };
         }
         (all, left)
+    }
+
+    /// Frame 0 of the batch just read (`avail` frames of `fb` bytes, the first `lead` left unread), with the rule of #5
+    /// on (`drop`): the size the rules judge the batch by (`plan::judged_as`), and whether frame 0 is left out. Frame 0
+    /// of a small batch is kept when its edge is at the trigger point (issue #220), so a batch of two at 1 ms/div does
+    /// not lose every other record. With `acq.frame0 = steady` a long batch whose settings stand is judged as a short
+    /// one: frames 0 and 1 get the edge checks instead of being left out unseen; a trigger the check cannot judge keeps
+    /// the rule of #5 for the whole batch. Its frame 0 is out of the buffer already where the read left it unread.
+    fn frame0(
+        &self,
+        (b, p, stamp): (&Settings, &hz::Params, u64),
+        (avail, fb, lead): (usize, usize, usize),
+        drop: bool,
+    ) -> (usize, bool) {
+        let stood = drop && lead == 0 && self.stands(b, stamp);
+        let edge = frame0_check_wanted(judged_as(avail, stood), drop, read_points(b, p))
+            .then(|| edge_check(&decode(&self.dma.data()[..fb], b, p, 0), b));
+        let judged = judged_as(avail, stood && edge.is_some_and(|e| e != Edge::Unchecked));
+        (judged, lead == 0 && frame0_left_out(judged, drop, edge))
+    }
+
+    /// Whether the settings `b` of the batch just read under the stamp `stamp` stand for `acq.frame0 = steady`
+    /// (`plan::judged_as`): the switch is on, the batch before was read whole under the same stamp and settings (the
+    /// frame count aside, `first_of_settings`), and the batch is no SINGLE and has no mask or zone unit, whose frames the
+    /// FPGA judges as it plays them.
+    fn stands(&self, b: &Settings, stamp: u64) -> bool {
+        frame0_steady()
+            && !b.single
+            && b.hwmask.is_none()
+            && b.hwzone.is_none()
+            && self.stood == Some(stamp)
+            && self.read_with.as_ref().is_some_and(|w| *w == Settings { frames: 0, ..b.clone() })
     }
 
     /// The first batch with new settings, of one frame (a deep record): that frame is frame 0, which the FPGA
