@@ -277,9 +277,10 @@ const TRIAL_GAP_US: u64 = 200_000;
 const LOCK_KEEPS: (u64, u64) = (97, 100);
 
 /// The most late pictures (`stages::Picture::Late`: a step kept while the workers held a batch not yet drawn) of the
-/// screen's steps the free run may show in its window to win the trial (`ReadCost::read_end`): the gate's limit of 2 %,
-/// and one in any case, as a window of some seventeen steps cannot tell 2 % from none (main before the lock showed 0.8
-/// to 1 % at 4 ch 1 us/div: one in a window now and then, two rarely).
+/// screen's steps the free run may show in its window to win the trial (`ReadCost::read_end`): 2 % of them, the gate's
+/// limit, but at least one. 2 % is less than one below fifty steps, so a window of half a second (some seventeen steps)
+/// allows exactly one late picture; the 2 % applies only to a longer window (slow reads, a faster screen). Main before
+/// the lock showed 0.8 to 1 % at 4 ch 1 us/div: one in a window now and then, two rarely.
 /// 4 ch 10 us/div on the DHO924S (2026-12-10, the first head of this rule) went free at 752 records a second against
 /// 670 locked, with 33.9 % of its pictures late against none locked.
 #[cfg(any(target_os = "linux", test))]

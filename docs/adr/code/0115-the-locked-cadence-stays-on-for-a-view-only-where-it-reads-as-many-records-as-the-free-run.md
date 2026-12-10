@@ -39,7 +39,9 @@ locked, then as long with the lock off, each window counting the records its rea
 of a long batch left out) from its third read on, and starting again after a gap of more than 0.2 s between two reads
 (a STOP, a pause of the trigger). The lock stays on for these settings where it reads at least 97 % of the free run's
 records a second, or where the free window's late pictures (the screen's count of `:SYSTem:PIPeline:PICTures?`: a step
-kept while the workers held a batch not yet drawn) are more than 2 % of its steps, and more than one; else it is off.
+kept while the workers held a batch not yet drawn) are more than one, or more than 2 % of its steps where 2 % is more
+than one (from fifty steps on); else it is off. In a window of half a second, some seventeen steps at 32.5 Hz, that is
+at most one late picture.
 Decided once for the settings and logged with both rates.
 
 ## Note, 2026-12-10
@@ -49,7 +51,7 @@ records a second), 1 ch 1 us/div Dots (5,141 to 5,817), 4 ch 1 us/div Auto (3,67
 (3,595 to some 4,350) back and kept compressed 1 ch 1 us/div Auto locked (some 8,050), late 0 to 0.5 %; but 4 ch
 10 us/div went free at 752 against 670 locked with 33.9 % of its pictures late (none locked). The late pictures are
 now part of the choice. A window of some seventeen steps cannot tell 2 % from none, so one late picture is allowed in
-any case (main before the lock showed 0.8 to 1 % at 4 ch 1 us/div).
+any case and the 2 % applies only from fifty steps on (main before the lock showed 0.8 to 1 % at 4 ch 1 us/div).
 
 ## Alternatives
 
@@ -65,11 +67,15 @@ any case (main before the lock showed 0.8 to 1 % at 4 ch 1 us/div).
 ## Consequences
 
 A view whose trial keeps the lock reads as before; a view that goes free reads as main did before the lock, with its
-scatter of records a picture and its late steps, which its trial held within 2 %. Each new setting runs about a second
-of trial before its rate is steady: a bench measures after that (`tools/device-bench.py` settles 6 s). A trigger that
-changes rate during the trial can tip a near tie; the cost is at most the 3 % either way. Worth a second look if a view
-goes free on a unit where its pictures are needed even (the counter gate back) or where the two windows are too short
-for its trigger.
+scatter of records a picture and its late steps, of which its trial allowed one in its half second. Each new setting
+runs about a second of trial before its rate is steady: a bench measures after that (`tools/device-bench.py` settles 6
+s). A trigger that changes rate during the trial can tip a near tie; the cost is at most the 3 % either way. Worth a
+second look if a view goes free on a unit where its pictures are needed even (the counter gate back) or where the two
+windows are too short for its trigger. The trial runs again whenever the settings' stamp moves on, and since #1086 a RUN
+after a STOP is a new acquisition with a new stamp even with the settings unchanged: every such RUN costs another trial
+of some 1.3 s, half of it on the free path of main before the lock (4 ch 10 us/div: some 0.5 s with about a third of its
+pictures late after each RUN, until the lock is back). A known follow-up: keep the decision across a RUN whose settings
+are unchanged.
 
 ## References
 

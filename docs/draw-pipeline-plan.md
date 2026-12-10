@@ -1055,8 +1055,9 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   favoured) from its third read on (`TRIAL_LEAD`: the batches admitted before the switch), starting again after a
   gap of more than 0.2 s between two reads (`TRIAL_GAP_US`: a STOP, a pause of the trigger). The lock stays where it
   reads at least 97 % of the free run's records a second (`LOCK_KEEPS`, the 3 % agreed per view), or where the free
-  window shows more late pictures (`stages::Pictures::late_of`, the count of `:SYSTem:PIPeline:PICTures?`) than 2 % of
-  its steps and more than one (`LATE_MOST`: 4 ch 10 us/div on the DHO924S went free on rate alone, 752 records a
+  window shows more late pictures (`stages::Pictures::late_of`, the count of `:SYSTem:PIPeline:PICTures?`) than one,
+  or than 2 % of its steps from fifty steps on (`LATE_MOST`; in a half-second window: at most one late picture; 4 ch
+  10 us/div on the DHO924S went free on rate alone, 752 records a
   second against 670, with 33.9 % of its pictures late); logged with both rates (`the locked cadence is on/off for
   these settings`). In the cadence model: Dots Auto at the reference view
   (#1016's and the DHO924S's), the view the workers bound and 4 ch 10 us/div go free and read as main within 3 % (4 to
@@ -1064,7 +1065,9 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   stay locked after their trial, one even batch a step, none late. Which views go free on a unit is the unit's
   measure. Expected on the units (assumed, not yet measured): the views listed as losing above back to their rate
   before the lock, their late steps and the scatter of their pictures as then (0.8 to 1 % late at 4 ch 1 us/div), the
-  gaining ones as now. Host tests: `cadence_tests.rs`
+  gaining ones as now. The trial runs again for every new stamp, so also after each RUN that follows a STOP (#1086),
+  some 1.3 s with its free half on main's old path; keeping the decision across such a RUN is left to a follow-up.
+  Host tests: `cadence_tests.rs`
   (`the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run`), `grant_tests.rs`
   (`the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`). Not verified on hardware.
 - **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL
