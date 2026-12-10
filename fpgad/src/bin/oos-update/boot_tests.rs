@@ -41,19 +41,36 @@ fn image(tag: u8) -> Vec<u8> {
     image
 }
 
+/// A card file the update takes: stock selected, `recovery` and the rollback slot holding these images.
+fn card_file(path: &Path, recovery: &[u8], slot: &[u8]) {
+    let mut file = std::fs::File::create(path).unwrap();
+    file.set_len((card::OOSDATA_LBA + 1) * card::SECTOR).unwrap();
+    for (lba, bytes) in [
+        (card::PARM_LBA, oos_hal::target::ACTIVE.parm_marks.join(" ").as_bytes()),
+        (card::BOOT_LBA, b"KRNL"),
+        (card::RECOVERY_LBA, recovery),
+        (card::SLOT_LBA, slot),
+    ] {
+        file.seek(SeekFrom::Start(lba * card::SECTOR)).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+}
+
+fn args(dir: &Path) -> Args {
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    Args {
+        rest: Vec::new(),
+        flags: Vec::new(),
+        vals: vec![("--state".into(), path("state")), ("--card".into(), path("card"))],
+    }
+}
+
 fn two_starts(confirmed: bool) {
     let f = Fixture(std::env::temp_dir().join(format!("oos-boot-reconcile-{}-{}", confirmed, std::process::id())));
     std::fs::create_dir(&f.0).unwrap();
     let path = f.0.join("state");
     let card_path = f.0.join("card");
-    let args = Args {
-        rest: Vec::new(),
-        flags: Vec::new(),
-        vals: vec![
-            ("--state".into(), path.to_str().unwrap().into()),
-            ("--card".into(), card_path.to_str().unwrap().into()),
-        ],
-    };
+    let args = args(&f.0);
     let candidate = image(2);
     let previous = image(1);
     let entry = |build: String, bytes: &[u8]| Entry {
@@ -85,18 +102,7 @@ fn two_starts(confirmed: bool) {
     }
 
     // The card is readable on the next start, with the completed candidate and its valid rollback image.
-    let mut file = std::fs::File::create(&card_path).unwrap();
-    file.set_len((card::OOSDATA_LBA + 1) * card::SECTOR).unwrap();
-    for (lba, bytes) in [
-        (card::PARM_LBA, oos_hal::target::ACTIVE.parm_marks.join(" ").into_bytes()),
-        (card::BOOT_LBA, b"KRNL".to_vec()),
-        (card::RECOVERY_LBA, candidate),
-        (card::SLOT_LBA, previous.1),
-    ] {
-        file.seek(SeekFrom::Start(lba * card::SECTOR)).unwrap();
-        file.write_all(&bytes).unwrap();
-    }
-    drop(file);
+    card_file(&card_path, &candidate, &previous.1);
     notices.clear();
     boot(&args, |m| notices.push(m.to_string()), |_, _| {});
     assert!(!notices.iter().any(|m| m.contains("not installed")), "{:?}", notices);
@@ -119,4 +125,31 @@ fn failed_reconciliation_is_retried_after_the_first_trial_start() {
 #[test]
 fn failed_reconciliation_is_retried_after_confirmation() {
     two_starts(true);
+}
+
+/// An ordinary start finds in `recovery` another image than the state names (written from the stock system): the
+/// state forgets it before the start is counted, and keeps the rollback image.
+#[test]
+fn an_ordinary_start_untracks_an_image_written_outside_an_update() {
+    let f = Fixture(std::env::temp_dir().join(format!("oos-boot-untracked-{}", std::process::id())));
+    std::fs::create_dir(&f.0).unwrap();
+    let (installed, previous, written) = (image(2), image(1), image(3));
+    let entry = |build: &str, bytes: &[u8]| Entry {
+        build: build.into(),
+        sha256: hash::sha256(bytes),
+        len: bytes.len() as u64,
+        release: None,
+    };
+    let st = State {
+        current: Some(entry("20261130-000000", &installed)),
+        previous: Some(entry("20261129-000000", &previous)),
+        ..Default::default()
+    };
+    st.save(&f.0.join("state")).unwrap();
+    card_file(&f.0.join("card"), &written, &previous);
+    boot(&args(&f.0), |m| panic!("no notice on the panel: {}", m), |_, _| {});
+    let after = State::load(&f.0.join("state")).unwrap();
+    assert_eq!(after.current, None);
+    assert_eq!(after.previous, st.previous);
+    assert!(after.event.contains("no longer holds build 20261130-000000"), "{}", after.event);
 }

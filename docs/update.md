@@ -387,6 +387,7 @@ and `--new-dt` write the image directly: then power-cycle to start it on trial.
 | `oos-update rollback [--execute]` | slot -> recovery (checked against its SHA-256 first), arm OOS |
 | `oos-update disarm` | early boot: restore stock selection without reading or changing update state; used by `oos-oneshot` after waiting up to ten seconds for the card node |
 | `oos-update confirm` | end a trial by hand (after stopping oos-ui for development, `/tmp/oos-ui.off`) |
+| `oos-update leave` | before another system takes over the card: the state forgets the installed build and the rollback image ([recovery check at start](#recovery-check-at-start)); nothing on the card changes, the boot selection and mode stay; refused while an update is on trial, under way by kexec or cut |
 | `oos-update mode persist` / `oneshot` | persist: OOS arms itself again after each confirmed start, and is selected for the next power-on at once; oneshot: stock is selected at once. The GUI has this as System > Boot mode |
 | `oos-update verify FILE` | signature, release statement and image check, anywhere (`--keys` only here and for card-file tests) |
 | `oos-update pack ...`, `keygen` | host side; `pack --release vX.Y.Z --attestation SHA256 --release-key FILE` adds the release statement |
@@ -439,14 +440,67 @@ hang leaves stock selected, one-shot mode leaves it selected after confirmation,
 in persist mode selects OOS for the trial image, through `arm_checked`. `oos-update arm` (`oos-boot-oos-again`) still
 selects a trial image by hand. Host-tested only, not yet verified on hardware.
 
+## Recovery check at start
+
+More than an update writes `recovery`: the install from the stock system (`gel-install`, which runs where /oos is
+not mounted and so cannot write the state), a card in a reader, another system. The state on /oos then still names
+the build it saw last. An ordinary start (no kexec word on the command line) checks it in `oos-update boot`, after the
+[reconciliation of a kexec install](#staged-handoff) and before the start is counted
+(`oos_hal::update::reconcile::recovery`). Only the state is written, never the card or the boot selection.
+
+- It does nothing while a kexec install or a staged candidate is pending (their reconciliation decides), while a
+  trial is open (`boot_started` compares the running build with it and drops a trial whose image was replaced), or
+  when the state tracks nothing.
+- The state records the loader id of the image an install or a rollback wrote, with that image's SHA-256
+  (`recovery-id`). When the header of `recovery` carries that id and the SHA-256 is still the installed build's, the
+  header is all it reads. The id covers the kernel, the initramfs with its build stamp (`/etc/oos-build`) and the
+  device tree: an installer that wrote the tracked build again finds it still tracked. A power-on that started this
+  image also had the loader check the id against the image ([its check](boot.md#image-refusal)); a kexec start
+  without an install word (the SDR104 card trial, a start from RAM) did not pass the loader, and then the header only
+  says what `recovery` begins with: a body damaged since is found by the loader at the next power-on, which then
+  starts stock.
+  Bytes outside the id (the load addresses in the first 32 header bytes, the rest of the header page, the padding) are
+  not compared; the state keeps the SHA-256 of the install, so a full `oos-update status` would then show the image
+  as untracked. OOS's own installers write a build's image unchanged: the `.GEL` carries the same signed package
+  (`boot/build-gel.py`).
+- Otherwise it hashes `recovery` once: the installed build records its id for the next starts; the rollback image
+  becomes the installed build (a rollback cut between its write and its state save, or a stick install that put the
+  rollback image back; with a trial open, a stick install that restored the rollback image is not checked here:
+  `boot_started` drops the trial and `recovery` stays untracked, also in `oos-update status`, which names `recovery`
+  by the installed build only); anything else, or no valid image, drops the installed build: `recovery` is untracked,
+  the last event says what was found (`oos-update status`, the log). The rollback image stays tracked, since a
+  rollback checks the slot's SHA-256 before it writes.
+- A rollback cut before it wrote `recovery` is reported and stays to be repeated (and open: `leave` refuses until
+  then); one cut over another image keeps its entries, and then every start hashes `recovery` again until the rollback
+  is repeated or another update runs.
+- A state from before `recovery-id` existed is hashed at its first start; the same build written again with other
+  bytes before that start is untracked.
+
+With no state at all (a first install from the stock system), `recovery` is untracked and the mode is one-shot until
+the first update over OOS: nothing here changes that. An untracked image has no build for the downgrade check, and an
+install keeps it in the rollback slot as `untracked-<sha>`.
+
+`oos-update leave` is for the way out: before another system that shares this card layout takes over, it drops the
+installed build and the rollback image from the state, so that neither the downgrade check nor a rollback acts on
+them when OOS starts again. It refuses while an update is on trial, under way by kexec or cut, changes nothing on the
+card, and keeps the mode and the boot selection; the next power-on starts what is selected. It also gives up the
+claim on the rollback slot that a cut staging leaves: data there without an image header is then refused by the next
+install, as any data OOS did not write. A rollback repeated after a cut between its write and its state save
+(`oos-update rollback --execute`, finding `recovery` already holding the rollback image) records the id and ends the
+cut event.
+
+Host-tested only, not yet verified on hardware. Learned from the behaviour of the fork's start-up reconciliation
+(yottabytesolutions/oos, v0.2.2); there the same check also follows a device tree its installer changes.
+
 ## Not covered
 
 - Rolling forward after a rollback: the failed image is not kept; install the package again.
 - Updating the stock loader, `trust`, the FPGA flash or the partition table: never part of an update.
 - A power cut during the slot write before `recovery` is written leaves the old image in `recovery`: harmless, run
   the install again.
-- The downgrade check only knows the state's `current`: with no state, an untracked image or after a rollback, any signed
-  build can be installed from the LAN without authentication. It still runs on trial.
+- The downgrade check only knows the state's `current`: with no state, an untracked image (also one the
+  [start found](#recovery-check-at-start) written outside an update) or after a rollback, any signed build can be
+  installed from the LAN without authentication. It still runs on trial.
 - **`--new-dt` has no safety net**, and neither has a direct install (`--no-kexec`, packages without `trial kexec`, the
   USB stick): a kernel that panics, hangs or cannot reach the SD card before rcS starts again with OOS selected on
   every power-on, and the card has to come out. Test such a change on a card you can take out first.
@@ -481,6 +535,12 @@ and put into its slot by the frame loop, which answers then; while one is parsed
    `/tmp/oos-update.log` after ~20 s past the start-up.
 4. Rollback test: `oos-update rollback --execute`, power-cycle, check the build in About.
 5. Time of `install` (two 31 MB writes plus read-back on the SD card) and of the upload over 100 Mbit.
+6. [Recovery check at start](#recovery-check-at-start): after a confirmed update, two more power-cycles add no
+   `update state:` line to `/tmp/oos-update.log` and keep `recovery-id` in `/oos/update/state` (no hashing). From the
+   stock system, `gel-install` another build with `--reinstall`; the next OOS start logs `update state: recovery no
+   longer holds build ...: untracked`, `oos-update status` shows recovery untracked and the rollback image kept. With
+   the same build, nothing is logged and the build stays tracked. `oos-update leave` on a confirmed build, then
+   `oos-update status`: both images untracked, boot magic and mode unchanged.
 
 ## Progress output
 
