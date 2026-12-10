@@ -10,8 +10,9 @@ st ok Linux "$(uname -r)"
 /bin/oos-oneshot
 oneshot=$?
 # 0b) OOS's own data partition at /oos (own calibration, setups, power-on picture; log in /tmp/oos-data.log) and the
-#     signed updates (oos-update, docs/update.md): count this start of an image on trial right here, so that a hang
-#     in anything below still counts; one that already started once without being confirmed is rolled back (log
+#     signed updates (oos-update, docs/update.md): check the update state against recovery (an image written outside
+#     an update becomes untracked), then count this start of an image on trial right here, so that a hang in anything
+#     below still counts; one that already started once without being confirmed is rolled back (log
 #     /tmp/oos-update.log)
 /bin/oos-mount-data > /tmp/oos-data.log 2>&1 || st warn "Data storage" "Mount failed. See /tmp/oos-data.log"
 if [ -x /bin/oos-update ]; then

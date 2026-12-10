@@ -25,6 +25,13 @@ Set `update.warm_restart = on` in `/oos/system.conf` to opt in. If the screen st
 panic during the kexec start, switch off at the mains, wait 30 seconds and switch on: the previous OOS build starts
 (stock in one-shot mode). Coming from 0.1.0, which installs directly: power-cycle after the install too.
 
+A kexec start that was cut by a reset or hung leaves a short note for the next start (host-tested, not yet verified on
+hardware): `oos-update status` has a line `last kexec` and System > Update a short one, saying whether the load
+failed, the start ended before the jump, the new kernel reported, or nothing was heard after the jump. The note
+(`/oos/update/kexec-evidence.0`, the two before it as `.1` and `.2`, 48 KiB at most) holds the sizes, times and the tail of the
+[kexec tool's output](https://github.com/dekajoule/oos/blob/main/docs/update.md#kexec-evidence); the kernel command
+line and file paths are not kept in it.
+
 **From 0.1.6 or older, install 0.1.7 first** (its file is in the [0.1.7 release](https://github.com/dekajoule/oos/releases/tag/v0.1.7)), then the latest. From 0.1.8 on the image brings another device tree (the GPU and the video encoder on). 0.1.7 and later start such an image by kexec with its own tree before they install it; 0.1.6 cannot and refuses it. The USB stick ([[Installation]]) writes a version newer than the card's directly; for an older one see below.
 
 **From 0.1.13 or older to 0.1.14 or later, not over the web page:** the package (47 MB) is larger than the restart into
@@ -60,6 +67,14 @@ own or newer, writes only the selection and still reports "Upgrade complete". Th
 write the older build, put an empty file `oos-reinstall.txt` next to the `.GEL` on the stick. Such an install neither
 makes nor replaces a rollback image: **System > Roll back update** offers the one an update over OOS made before, if
 any, and says "No rollback image kept" when there is none. `oos-install.log` on the stick tells what a run did ("kept, only selected" or written).
+The stick install runs in the stock system and cannot update what OOS remembers about its updates. At the next OOS
+start, OOS notices that the card holds another build than the one it installed last: **System > Update** then shows
+`Recovery -` and, as its last line, that recovery no longer holds the build installed before (the same build written
+again stays known), and the next update takes any build without asking for a downgrade. Host-tested, not yet
+verified on hardware
+([recovery check at start](https://github.com/dekajoule/oos/blob/main/docs/update.md#recovery-check-at-start)).
+Before you hand the card to another system that shares this layout, `oos-update leave` in a shell makes OOS forget
+its installed build and rollback image; nothing on the card changes.
 
 Signatures protect against damaged files, not against an attacker: the community key is public. Details: [docs/update.md](https://github.com/dekajoule/oos/blob/main/docs/update.md).
 The web page's answer and `oos-update install` say on a line of their own whether a package is a release of

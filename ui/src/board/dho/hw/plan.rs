@@ -206,6 +206,10 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
     let by_size =
         if matches!(s.mode, oos_hal::dho::acq::Mode::Average { .. }) { u32::MAX } else { (4_000_000 / fb) as u32 };
     b.frames = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
+    // the frames a long batch leaves out unseen (issue #5) are not played and read (`seq::unread_lead`,
+    // `acq.read_lead`, off until a unit run verified it); not with the mask or zone unit, whose frames the FPGA judges
+    // as it plays them
+    b.lead_unread = read_lead_on() && frame0_drop() && s.hwmask.is_none() && s.hwzone.is_none();
     // SINGLE shows the first frame after the press: one frame per batch. A full batch recorded up to 248 more triggers
     // at 1 us/div (`acquired`, unit 2026-11-13) and waited up to 25 ms longer for the ring before the read
     if s.single {
@@ -220,7 +224,8 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
 }
 
 /// Longest wait for further frames of a batch after its first one (`seq::acquire_batch_on`): the ring fills while
-/// the loop draws frames of the last batch.
+/// the loop draws frames of the last batch. An unheld fill ends sooner where no further frame can complete in what is
+/// left of it (`seq::Fill::can_come`: 1 ms/div, 100 kpts, two records of 16 ms).
 #[cfg(any(target_os = "linux", test))]
 pub(super) const FILL_MS: u64 = 25;
 
@@ -377,7 +382,8 @@ pub(super) const SLOT_MAX_US: u64 = 2 * FILL_MS * 1000;
 /// ring is taken off as they come (`seq::Fill::end_us`): a read as long as its records (live compression, where the
 /// FPGA plays every sample) does not take a fill planned with the read of a smaller batch past the slot. Without a
 /// target (no admission, no published step clock), or where one record lasts as long as the rule's wait (`fill_wait_ms`
-/// is 0), the rule as before: 25 ms, or none, not held.
+/// is 0), the rule as before: 25 ms, or none, not held; the rule's fill still ends where no further record can complete
+/// in it (`seq::Fill::can_come`, in the loop of `seq::acquire_batch_planned`).
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn planned_fill(
     p: &hz::Params,
@@ -993,6 +999,26 @@ pub(super) fn wait_for_workers<C: oos_hal::dho::boot::Clock>(
         }
     }
     true
+}
+
+/// Whether the read-out of a long batch starts after the frames left out unseen (`seq::unread_lead`): off unless
+/// `acq.read_lead = on` in system.conf (or OOS_READ_LEAD=1). A play of several frames of a live batch from a frame
+/// other than 0 is not yet verified on a unit (a stored frame read again and the frames of a segmented record are), so
+/// it is opt-in (ADR 0010) until the unit run it needs; docs/protocols/acquisition-start.md, "Frames 0 and 1 of a
+/// batch".
+pub(super) fn read_lead_on() -> bool {
+    READ_LEAD_ON.get()
+}
+
+static READ_LEAD_ON: crate::board::policy::Switch = crate::board::policy::Switch::new(|| READ_LEAD.get());
+
+pub(super) const READ_LEAD: crate::sysconf::Flag =
+    crate::sysconf::Flag { key: "acq.read_lead", env: Some("OOS_READ_LEAD"), on: "on" };
+
+/// Sets `read_lead_on` for the calling thread (tests).
+#[cfg(test)]
+pub(super) fn force_read_lead(on: Option<bool>) {
+    READ_LEAD_ON.force(on);
 }
 
 /// Longest record whose first batch after a change of settings is left out (`read_with` in `spawn`), in seconds.

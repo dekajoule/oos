@@ -46,7 +46,7 @@ carries roughly k times the payload of a compressed record. For CH1 at 10 us/div
 | 10 us/div, 2 ch | 70 k at 625 MSa/s | 15 | 281 k -> 18.8 k | 14 -> 213 |
 | 10 us/div, 4 ch | 35 k at 312.5 MSa/s | 7, large frame | 281 k -> 40 k | 14 -> 99 |
 | 50 us/div, 1 ch | 100 k at 156 MSa/s | 19 | 200 k -> 10.5 k | 20 -> 380 |
-| 100 us/div, 1 ch | 100 k at 62.5 MSa/s | 15, a played crop of a short record (`gains`) | 200 k -> 10.4 k (78 k played) | 20 -> 384 |
+| 100 us/div, 1 ch | 100 k at 62.5 MSa/s | 15, a played crop of a short record (`gains`) | 200 k -> 8.9 k (67 k played) | 20 -> 384 |
 | the same, `acq.play_window = off`; 200 us/div and slower, 1 ch | 100 k at 62.5 MSa/s or less | not `gains`: 1 | 200 k (raw) | 20 |
 | 1 ms/div, 1 ch, 1 M | 1 M at 62.5 MSa/s | 156 | 2 M -> 12.8 k | 2 -> the frame ring |
 
@@ -155,13 +155,14 @@ its pairs (6.4 k points) are checked. Not measured yet and expected to gain by t
 
 ### A played crop gains
 
-The FPGA plays every sample it reads, pairs or not (assumed from the played window's gain), so the losses above were
-of the whole record played. With the played window on (the default, ADR 0113) a batch of 1 ch 100 us/div or 1 ms/div
-at Auto depth Extended plays the screen and its margins, 78 k of the 100 k samples (`crop`); at 1 ch 10 us/div the same
-share left out raised the records used a second by 27 % (973 -> 1,236, DHO924S, 2026-12-09; +20 % on a DHO804, "Played
-window" below). Since [ADR 0116](../adr/hardware/0116-a-played-crop-lets-a-short-slow-record-compress.md) `gains`
-also admits a batch whose played crop leaves out at least an eighth of its record (`CROP_LEFT_OUT_DIV`) when the record
-lasts at most 2 ms (`CROP_RECORD_MAX_NS`).
+The FPGA plays every sample it reads, pairs or not (assumed from the played window's gain), so the losses above were of
+the whole record played. With the played window on (the default, ADR 0113) a batch of 1 ch 100 us/div or 1 ms/div at
+Auto depth Extended plays the screen and its margins, 67 k of the 100 k samples (`crop`; 78 k with the margins of an
+eighth of a screen, with which the 100 us/div numbers below were measured); at 1 ch 10 us/div the crop of 78 k raised
+the records used a second by 27 % (973 -> 1,236, DHO924S, 2026-12-09; +20 % on a DHO804, "Played window" below). Since
+[ADR 0116](../adr/hardware/0116-a-played-crop-lets-a-short-slow-record-compress.md) `gains` also admits a batch whose
+played crop leaves out at least an eighth of its record (`CROP_LEFT_OUT_DIV`) when the record lasts at most 2 ms
+(`CROP_RECORD_MAX_NS`).
 
 The bound comes from the DHO924S (2026-12-10, two runs each, Display Auto, perf configuration, records used a second
 against main d8bdf3928; cropped at k 15):
@@ -181,9 +182,10 @@ batch's costs; only the 1.6 ms record gained, and 2 ms keeps it and leaves 3.2 m
   to 15 (assumed, not measured). 2 to 4 ch at 100 us/div compressed already (more than 200 MB/s raw);
 - with a delay, the crop of the record `configure` places (`seq::placed_geometry`: moved by the delay, held to half the
   record), the one `batch_plan` plays (assumed, not measured). At 1 ch 100 us/div, Auto depth Extended, the crop is
-  78 k up to 5 div, 81 k at 6 div, 87 k at 7 div (all compress) and 89 k at 8 div, where the trigger point is the
-  record's first (11 % left out: raw). At Auto depth Screen the screen fills the record and no crop is played, unless
-  a delay of 7 div or more makes the record longer than the screen;
+  67 k up to 5 div, 73 k at 6 div, 80 k at 7 div and 84 k at 8 div, where the trigger point is the record's first
+  (16 % left out): all compress (with the margins of an eighth of a screen 8 div played 89 k, 11 % left out, and
+  stayed raw). At Auto depth Screen the screen and its margins hold 67 k of the 70 k points (5 % left out: raw), unless
+  a delay of 6 div or more makes the record longer than the screen (87.5 k at 6 div, 73 k played: k 15);
 - not: 200 us/div and slower (records of 3.2 ms and more), every view with `acq.play_window = off`, Dots On, Single.
   Every view that compressed before keeps its factor (host sweep of 597,780 settings).
 
@@ -275,12 +277,42 @@ cadence, at 1 ch 1 us/div only). The floors can be set, to measure other views a
 Unless `acq.play_window = off` in system.conf (or `OOS_PLAY_WINDOW=0`, or empty; `OOS_PLAY_WINDOW=1` switches it on
 over a file that says off) a compressed batch plays a crop of its record instead of the whole one
 (`hw::settings::play_window`, `policy::compress::crop`; registers and rules in
-[record-play.md](../protocols/record-play.md) 3.4): the screen of the record's time base with an eighth of a screen
-on each side (at least 4096 samples), widened to 4096 samples around the trigger point, the first point on the 8 x k
-grid so the pairs are those of the whole record. At 1 ch 10 us/div (100 k points, 625 MSa/s, k 15) that is about
-78 k of the 100 k samples a frame, so a batch read is smaller by about a fifth. The margins hold the software trigger's
-edge next to the hardware point; an edge farther than the margin from it, which the whole record could have moved the
-picture to, is not taken there and the hardware point stands. What is outside the crop is not read for that batch.
+[record-play.md](../protocols/record-play.md) 3.4): the screen of the record's time base with a margin on each side,
+widened to the same margin around the trigger point, the first point on the 8 x k grid so the pairs are those of the
+whole record, and the length in whole groups of 8 x k samples (the FPGA sends whole groups of 8 points). The margin is
+what the drawing of the crop reads beyond its screen (`policy::compress::crop_margin`): the near window of the
+software trigger (`oos_dsp::edges::near::near_span` of the screen's column, `wave::near_col`: 16 columns and 64 points
+each side of the hardware point), its smoothing (at most four columns and two points, on a map of at least 256
+columns) and a pair for the line into the first and last columns; a cropped frame (`compress::cropped`) takes its edge
+in that window alone (`wave::trig_near_only`), so its screen never moves past the crop, and without an edge there the
+hardware point stands (counted triggered in Normal and Single, not in Auto, as a frame read at the full rate,
+[trigger.md](../protocols/trigger.md) 7). At 1 ch 10 us/div (100 k points, 625 MSa/s, k 15) the margin is 148 points
+(2,220 samples) and the crop 67,080 of the 100 k samples a frame (16,440 to 83,520); at 4 ch 10 us/div (35,160 points
+at 312.5 MSa/s, k 7) 1,036 samples and 33,376 of 35,160 points; at 1 ch 5 us/div 66,960 of 70,312, at 1 ch 1 us/div
+13,392 of 14,064, at 1 ch 50 us/div 83,904 of 100,000. What is outside the crop is not read for that batch.
+
+Why the margin is that window (since 2026-12-10; an eighth of a screen each side, at least 4096 samples, before): every
+compressed batch is armed after the one before was read (not ahead, `hw::prearm_keeps_replay`) and the FPGA plays every
+sample of what it reads, so at equal k the records a second follow the samples a record plays. On the DHO924S
+(2026-12-10, Display Auto, perf configuration, records acquired a second; the fork's batches from its status line) this
+tree read 1 ch 10 us/div at 1,321 a second with crops of 78,142 samples and the fork's release v0.2.2 at 1,587 with
+crops of about 67 k (its margins: about the same near window, smoothing and reach), 4 ch 10 us/div 733-745 with the
+whole record of 35,160 (the margins of 4096 left no crop) against 892 (crops of about 33.3 k, 19 records a batch read in
+18.2 ms, some 0.96 ms a record). A read of about 9 ns a sample played and 0.07 ms a record besides fits both 1 ch rates
+(1,236 used a second at 78 k against 973 at 100 k on 2026-12-09); with it the crop of 67 k reads about 1,500 records a
+second at 1 ch 10 us/div, +13 to +15 % (assumed from that fit, **not yet measured with this code**). 4 ch 10 us/div
+gains some 5 % within its batches, 1 ch 1 us/div some 4 %, 1 ch 5 us/div some 4 % (no crop before, nor at Auto depth
+Screen, where the screen and the old margins filled the record); raw views and deep records are unchanged. New crops
+besides the narrower ones (this tree played 3 and 4 channel crops before only at 50 to 200 us/div, k 15 and 19, Auto
+depth Extended): 3 and 4 channels at 10 us/div at k 7, read at the full rate (312.5 MSa/s), and at 20 us/div; 1 channel
+from 1 us/div (k 3) to 5 us/div and 2 channels from 2 us/div (k 3) to 10 us/div; Auto depth Screen from 1 us/div to 200
+us/div wherever it compresses. None of them is **verified on hardware** yet (the fork's release plays a crop at 4 ch 10
+us/div). The other 65 records a second of the gap at the 10 us views are frames 0 and 1 of every batch, left out unseen
+in a long batch (issue #5), which the fork keeps once the settings stand; this tree still leaves them out, but with
+`acq.read_lead = on` (opt-in, not yet verified on a unit) no longer plays and reads them (the batch path:
+[acquisition-start.md](../protocols/acquisition-start.md), "Frames 0 and 1 of a batch"): at 4 ch 10 us/div the two cost
+1.9 ms of each 30.8 ms step, and the model of the cadence (fitted to the unit's 23.6 records a step) holds 25.6 a step
+without them, some +9 % records used a second (assumed, **not yet measured**).
 
 The whole record stays for everything else: STOP (the raw read of the newest frame and the views after it), the
 periodic raw read for the measurements (`seq::raw_settings`), Single, segments, average, LA, zoom and records above

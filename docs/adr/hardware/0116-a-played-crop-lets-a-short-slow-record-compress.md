@@ -81,6 +81,27 @@ How each fact is known (ADR 0015):
   7 to 15) and a delay at 100 us/div (the same record, the crop moved), both of the register sequences and read-out of
   the measured view; a second unit.
 
+## Addendum (2026-12-10): the narrower played window
+
+The same decision (an eighth of the record left out, a record of at most 2 ms) counts a smaller crop since pull request
+#1107: the played window keeps the trigger's near window as its margins instead of an eighth of a screen, at least 4096
+samples ([compress.md](../../fork/compress.md) "Played window"). At 1 channel 100 us/div, Auto depth Extended, a batch
+plays 67 k of the 100 k samples instead of 78 k, so more of the 1.6 ms record's settings leave out an eighth. In a host
+sweep (1 to 4 channels; 50, 100, 200 and 500 us/div; Auto depth Extended, Screen and a fixed 100 k; the fine time base
+at 1.0 to 0.5 of the step; delays of -12 to 12 div) the factor changes only for CH1 alone on the 100 us/div step, from 1
+to:
+
+- Auto depth Extended or a fixed 100 k at a delay of 8 div either way on the step (k 15), where the trigger point is the
+  record's first or last point: the case 8 div of "Alternatives" now plays 84 k, 16 % left out (it played 89 %); on the
+  fine time base at delays of 720 to 810 us (k 9 to 14);
+- Auto depth Screen from a delay of 6 div either way on the step (k 15; "Consequences" said 7 div: at 6 div the record
+  grows to 87.5 k and its crop is 73 k), and on the fine time base from a delay of about 600 us (k 7 to 14, for instance
+  k 9 at 0.6 of the step and 10 div).
+
+No view loses its factor, and no other channel count or time base changes. At Auto depth Screen without such a delay the
+screen and the new margins hold 67 k of 70 k points (5 % left out): raw, as before. All of these views are **not yet
+verified on hardware**.
+
 ## References
 
 - [ADR 0010](0010-unverified-hardware-functions-are-opt-in.md),

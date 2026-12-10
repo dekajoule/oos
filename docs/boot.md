@@ -329,6 +329,9 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    region or reconciles an interrupted completion before counting a trial. A complete image keeps the stock selection
    from the early disarm. If recovery needs rewriting, rollback selects stock before writing and can select OOS after
    verified read-back of the previous image. Staged candidates are never rollback images.
+   Outside a kexec install it checks the update state against what `recovery` holds (from the header when the state
+   recorded its loader id) and marks an image written outside an update untracked; it writes only the state
+   ([recovery check at start](update.md#recovery-check-at-start)).
    Otherwise counts the start of an image on trial; one that already started once
    without confirmation is rolled back here. After oos-ui: `oos-update watch` in the background confirms the trial
    (oos-ui 20 s stable + start-up finished) or writes the previous image back.

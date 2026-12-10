@@ -230,6 +230,7 @@ pub fn settings(m: &Model, program_afe: bool) -> Settings {
             TrigCoup::HfReject => tpu::Coupling::HfReject,
         },
         frames: 1,
+        lead_unread: false,
         compress: 1,
         trigger: hw_trigger(m),
         window: None,

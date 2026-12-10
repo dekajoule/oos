@@ -88,6 +88,11 @@ impl Ui {
                 }
                 d.push(format!("Rollback image {}", b(&st.previous)));
                 d.push(format!("Boot mode {}", if st.persist { "persist" } else { "one-shot" }));
+                if let Some(t) =
+                    update::kexec::evidence::Evidence::for_state(Path::new(update::STATE_PATH)).and_then(|e| e.newest())
+                {
+                    d.push(update::kexec::evidence::brief(&t, &update::kexec::evidence::boot()));
+                }
                 if !st.event.is_empty() {
                     // the event may quote a build name from a package: any characters
                     let mut e: String = st.event.chars().take(43).collect();

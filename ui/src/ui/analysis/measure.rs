@@ -897,3 +897,83 @@ impl Ui {
         self.poll_reference_measurements();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{Frame, HwShared};
+
+    #[test]
+    fn new_run_rejects_delayed_channel_measurement_with_identical_settings() {
+        let shared = HwShared::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.run = RunState::Run;
+        ui.m.trig_mode = TrigMode::Auto;
+        ui.m.meas_full_record = true;
+        for (c, channel) in ui.m.ch.iter_mut().enumerate() {
+            channel.on = c == 0;
+        }
+        let source = WaveId::Ch(0);
+        ui.m.meas = vec![(Meas::Freq, source)];
+        let points = 300_000;
+        let (worker, release) = RefMeasureWorker::paused();
+        *ui.azr.ref_measure_worker.borrow_mut() = Some(worker);
+        let deliver = |ui: &mut Ui, seq, period| {
+            let samples = (0..points).map(|i| if i % period < period / 2 { -1.0 } else { 1.0 }).collect();
+            let mut board = shared.lock().unwrap();
+            let stamp = board.stamp;
+            board.queue.push_back(Frame {
+                seq,
+                stamp,
+                dt: 1e-9,
+                pre: points / 2,
+                fixed_ti: Some((points / 2) as f64),
+                ch: [samples, Vec::new(), Vec::new(), Vec::new()],
+                ..Default::default()
+            });
+            drop(board);
+            ui.step(0.0);
+            assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, seq);
+            assert!(ui.measurement_computing(source));
+        };
+        let finish = |ui: &mut Ui| {
+            release.send(()).unwrap();
+            ui.azr.ref_measure_worker.borrow_mut().as_mut().unwrap().wait_ready();
+            ui.poll_reference_measurements();
+        };
+
+        ui.step(0.0);
+        deliver(&mut ui, 1, 40);
+        let (want, previous_stamp) = {
+            let board = shared.lock().unwrap();
+            (board.want.clone(), board.stamp)
+        };
+        ui.key(key::RUNSTOP);
+        ui.step(0.0);
+        assert!(shared.lock().unwrap().hold);
+        ui.key(key::RUNSTOP);
+        ui.step(0.0);
+        let current_stamp = {
+            let board = shared.lock().unwrap();
+            assert!(!board.hold);
+            assert_eq!(board.want, want);
+            board.stamp
+        };
+        deliver(&mut ui, 2, 80);
+        let current = ui.azr.ch_measure_pending[0].get().unwrap();
+        assert!(ui.meas_at(source, Meas::Freq).is_nan());
+
+        // First release the previous RUN's 25 MHz result while the new record is waiting for its own analysis.
+        finish(&mut ui);
+        assert_eq!(ui.azr.ch_measure_pending[0].get(), Some(current), "old result cleared the current request");
+        let reading_while_pending = ui.meas_at(source, Meas::Freq);
+        finish(&mut ui);
+        assert!(ui.azr.ch_measure_pending[0].get().is_none());
+        let reading = ui.meas_at(source, Meas::Freq);
+        assert!((reading - 12.5e6).abs() < 1.0, "current result was not published: {reading}");
+        assert!(
+            reading_while_pending.is_nan(),
+            "previous RUN supplied {reading_while_pending} Hz (stamp {previous_stamp} before RUN, {current_stamp} after)"
+        );
+    }
+}

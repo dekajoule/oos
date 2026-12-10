@@ -974,3 +974,28 @@ fn a_stop_that_cuts_a_trigger_wait_is_observed() {
     assert_eq!(l.stop.stop_seen(), Stop::Observed, "the hold with nothing left to stop keeps it");
     assert_eq!(lock(&l.out).final_ack, 1);
 }
+
+// Break it catches (frames 0 and 1 of a long batch left out unseen and not read, `seq::unread_lead`): on the thread's
+// own decode path (no deposit workers) the frames after them numbered from the first frame of the buffer, so the newest
+// record's number is no longer the count of the frames the batch recorded and a STOP's read again names another; or the
+// two frames not read dropped from the count, or counted left out twice.
+#[test]
+fn a_long_batch_decoded_on_the_thread_counts_and_numbers_the_frames_it_did_not_read() {
+    plan::force_read_lead(Some(true));
+    let _workers = crate::drawpipe::keep_out();
+    let (mut l, _) = fixture();
+    let c = own_counters(&mut l);
+    l.pass();
+    let fresh = l.batch.fresh.clone().expect("a batch read");
+    let count = fresh.2 as u64;
+    let lead = seq::UNREAD_LEAD as u64;
+    assert!(count > seq::UNREAD_OVER as u64, "a long batch");
+    let [acquired, _used, dropped, in_flight, unknown] = counts(c, &l);
+    assert_eq!(acquired, count, "every frame recorded is acquired, read or not");
+    assert_eq!((dropped, in_flight, unknown), (lead, count - lead, 0), "frames 0 and 1 left out once");
+    assert_eq!(fresh.5, Some(count), "the newest record's number is the count of the frames recorded");
+    let g = lock(&l.out);
+    let numbers: Vec<u64> = g.queue.iter().map(|f| f.seq).collect();
+    assert_eq!(numbers, (lead + 1..=count).collect::<Vec<_>>(), "the frames after them keep their numbers");
+    plan::force_read_lead(None);
+}

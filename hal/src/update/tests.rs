@@ -306,6 +306,7 @@ fn state_text_round_trip() {
         staged: Some(Entry { build: "candidate".into(), sha256: [3; 32], len: 2048, release: None }),
         slot_owned: true,
         kexec_payload: Some(50_000_000),
+        recovery_id: Some(([4; 20], [1; 32])),
         event: "installed 20261105-170000".into(),
     };
     assert_eq!(State::parse(&s.text()), s);
@@ -1231,4 +1232,5 @@ fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
     other.try_lock().expect("the save finished and the caller released the lock");
 }
 
+mod reconcile;
 mod staged;
