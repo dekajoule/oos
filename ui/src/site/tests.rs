@@ -251,6 +251,12 @@ fn run_page_script(script: &str, preset: &str, storage_throws: bool) -> Option<S
     const HARNESS: &str = r#"
 const fs = require('fs'), vm = require('vm');
 const log = [], inm = [], store = {};
+let notify = () => {}, stopped = false;
+const waitForPictures = n => new Promise(resolve => {
+  notify = () => { if (log.length >= n) resolve(); };
+  notify();
+});
+global.setTimeout = cb => { if (!stopped) setImmediate(cb); };
 if (process.env.PRESET) store.fmt = process.env.PRESET;
 const els = {};
 const el = id => els[id] || (els[id] = { id, textContent: '', className: '', addEventListener() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1024, height: 600 }) });
@@ -265,22 +271,22 @@ global.fetch = (u, o) => {
   // the remote controls' state poll (/ui-state) is not picture traffic: answered, not logged
   if (!u.startsWith('/screen')) return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve({}), text: () => Promise.resolve(''), blob: () => Promise.resolve({}) });
   const have = (o && o.headers && o.headers['If-None-Match']) || '';
-  log.push(u); inm.push(have);
+  log.push(u); inm.push(have); notify();
   const png = u.startsWith('/screen.png'), status = png && have == '"t"' ? 304 : 200;
   return Promise.resolve({ ok: status == 200, status, headers: { get: k => (png && k == 'ETag' ? '"t"' : null) }, blob: () => Promise.resolve({}) });
 };
 global.setInterval = () => 0;
 vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
-setTimeout(() => {
+(async () => {
+  await waitForPictures(3);
   const first = log.slice(), inm0 = inm.slice(), cls0 = [el('fp').className, el('fb').className];
   let err = '';
   try { setfmt('bmp'); } catch (e) { err = String(e); }
   const mark = log.length;
-  setTimeout(() => {
-    console.log(JSON.stringify({ first, inm0, cls0, cls1: [el('fp').className, el('fb').className], after: log.slice(mark), inm1: inm.slice(mark), store, err }));
-    process.exit(0);
-  }, 500);
-}, 400);
+  await waitForPictures(mark + 2);
+  stopped = true;
+  console.log(JSON.stringify({ first, inm0, cls0, cls1: [el('fp').className, el('fb').className], after: log.slice(mark), inm1: inm.slice(mark), store, err }));
+})().catch(e => { console.error(e); process.exitCode = 1; });
 "#;
     let dir = std::env::temp_dir().join(format!(
         "oos-ui-page-{}-{}",
