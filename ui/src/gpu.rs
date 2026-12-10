@@ -411,7 +411,8 @@ mod imp {
         }
 
         /// Starts the helper `cmd` and sends its hello at `now`; it answers once it has a GPU context. The frame loop
-        /// does not wait for that: it polls `Starting` with the helper's socket among its wake descriptors.
+        /// does not wait for that: it polls `Starting` once a frame (`Starting::poll`); the helper's socket is not among the
+        /// descriptors that end its wait, or an answer would end every wait at once until the next frame.
         pub fn spawn(mut cmd: Command, now: Instant) -> Result<Starting, String> {
             let helper = cmd.get_program().to_string_lossy().into_owned();
             let fd = unsafe { libc::memfd_create(c"oos-gpu".as_ptr(), libc::MFD_CLOEXEC) };
