@@ -233,3 +233,90 @@ fn compressed_and_header_readouts_require_decode() {
         assert!(f.ch[1..].iter().all(Vec::is_empty));
     }
 }
+
+// The draw pipeline must borrow the DMA record, including its aligned word view, rather than unpack a channel.
+#[test]
+fn batch_code_view_borrows_native_words() {
+    use crate::board::pipe::RawBatch;
+    use oos_hal::dho::{
+        bus::{DmaBuf, Recorder},
+        seq::{execute_bus, frame_bytes, Step},
+        target::DEPTHS,
+    };
+
+    const RECORDS: usize = 3;
+    for mask in 1u32..16 {
+        let stride = match mask.count_ones() {
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        for (_, depth) in DEPTHS {
+            let p = hz::prep(mask, 200_000_000_000, depth as i128, 0);
+            let points = p.memsel.min(1251) as usize;
+            let s = Settings {
+                mask,
+                depth: depth as i128,
+                window: Some((points as u32, 0)),
+                header: false,
+                compress: 1,
+                ..Settings::default()
+            };
+            let fb = frame_bytes(&s, &p);
+            assert_eq!(fb, 2 * points * stride);
+            let padded = fb.div_ceil(8) * 8;
+            let code = |record: usize, point: usize, lane: usize| (record * 16_384 + point * 4 + lane) as u16;
+            let mut wire = vec![0xff; RECORDS * padded];
+            for (record, slot) in wire.chunks_exact_mut(padded).enumerate() {
+                for (i, word) in slot[..fb].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    word.copy_from_slice(&code(record, i / stride, i % stride).to_le_bytes());
+                }
+            }
+            let mut dma = DmaBuf::new();
+            execute_bus(
+                &[Step::Read { frames: RECORDS, frame: fb }],
+                &mut Recorder::default(),
+                &mut wire.as_slice(),
+                &mut dma,
+                |_| {},
+            )
+            .unwrap();
+            let raw: &dyn RawBatch = &dma;
+            let batch = raw.bytes();
+            assert_eq!(batch.len(), RECORDS * fb);
+            let bounds = batch.as_ptr_range();
+            let mut meta = Frame::default();
+            for (record, bytes) in batch.chunks_exact(fb).enumerate() {
+                let layout = codes_into(bytes, &s, &p, record as u64, &mut meta).expect("native stock codes");
+                assert!(meta.ch.iter().all(Vec::is_empty));
+                for c in 0..NCH {
+                    let view = layout.channel(bytes, c);
+                    assert_eq!(view.bytes.as_ptr_range(), bytes.as_ptr_range(), "borrow the record");
+                    let range = view.bytes.as_ptr_range();
+                    assert!(range.start >= bounds.start && range.end <= bounds.end);
+                    assert_eq!(view.stride, stride);
+                    if cfg!(target_endian = "little") {
+                        let words = view.words.expect("aligned native word view");
+                        assert_eq!(words.as_ptr().cast::<u8>(), bytes.as_ptr());
+                        assert_eq!(words.len(), fb / 2);
+                    } else {
+                        assert!(view.words.is_none());
+                    }
+                    if mask & (1 << c) == 0 {
+                        assert_eq!(view.n, 0);
+                        continue;
+                    }
+                    let lane = if stride == 4 { c } else { (mask & ((1 << c) - 1)).count_ones() as usize };
+                    assert_eq!(view.word, lane, "mask {mask:#x}, depth {depth}, channel {c}");
+                    assert_eq!(view.n, points);
+                    for i in 0..view.n {
+                        assert_eq!(view.code(i), code(record, i, lane));
+                        if let Some(words) = view.words {
+                            assert_eq!(words[i * stride + lane], code(record, i, lane));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
