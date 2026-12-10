@@ -231,6 +231,7 @@ STOP keeps the accepted capture for RAW export and full-record measurements whil
 view. A raw window read for a far zoom does not replace that capture. RUN keeps the accepted capture until a new
 record arrives, including in Normal mode without a trigger. Acquisition setting edits made during STOP apply at RUN;
 DVM and level requests continue with the applied settings. The stopped capture keeps the look of the mode it was taken
-in while you zoom: a Peak capture stays drawn as minimum/maximum pairs after a switch to Normal, an Average capture
-as point samples. A STOP that the acquisition thread cannot confirm shows
-a notice. A completed SINGLE stays unarmed if its screen takeover takes longer than three seconds.
+in while you zoom: a Peak capture below the full sample rate stays drawn as minimum/maximum pairs after a switch to
+Normal, an Average capture as point samples, except a record read through the compression (a deep record in
+Average), where the mode now decides. A STOP that the acquisition thread cannot confirm shows a notice. A completed
+SINGLE stays unarmed if its screen takeover takes longer than three seconds.
