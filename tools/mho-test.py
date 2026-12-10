@@ -245,7 +245,21 @@ def setup(scope, gen, probe, notes=None):
     if top is None or base is None or top - base < 0.2:
         return None
     mid = (top + base) / 2
-    if abs(mid) > 0.25:
+    if top - base < 1.5:
+        # a small square at about three divisions: at 1 V/div half a division (generator 1 into an inline 50 ohm
+        # terminator) is as large as the trigger's hysteresis, and the trigger then missed the edges from 1 us/div on
+        # (an MHO954, mho-dev-98, issue #4)
+        scale = next(v for v in (0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0) if v * 3 >= top - base)
+        scope.w(f":CHANnel1:OFFSet {-mid:.3f}")
+        scope.w(f":CHANnel1:SCALe {scale}")
+        if notes is not None:
+            notes.append(f"the square from {base:.3f} to {top:.3f} V: CH1 at {scale} V/div, offset {-mid:.3f} V")
+        time.sleep(2)
+        top, base = scope.settled(":MEASure:ITEM? VTOP,CHAN1"), scope.settled(":MEASure:ITEM? VBASE,CHAN1")
+        if top is None or base is None or top - base < 0.05:
+            return None
+        mid = (top + base) / 2
+    elif abs(mid) > 0.25:
         # a square that sits off 0 V (generator 1's offset 2.1 V low on an MHO954, issue #4) at the screen's centre:
         # the trigger did not fire on it from 1 us/div on when it sat a division below (mho-dev-98)
         scope.w(f":CHANnel1:OFFSet {-mid:.3f}")
