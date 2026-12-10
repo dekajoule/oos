@@ -435,8 +435,10 @@ lines trained and the cores aligned at every start, then a first acquisition and
 coupling (DC, AC, GND) and the 20 MHz limit, the edge trigger's level on CH4, RUN, STOP, AUTO, NORMAL, SINGLE, and the
 time base, depth (1k to 1M points) and position up to 500 MSa/s. Every other setting is held at the start's (the status
 line says which). The other channels, peak, average, roll, the generators, the counter and the logic analyser need the
-start from the recordings for now. **Verified on one unit** (an MHO984, by its developer, 60 minutes); not yet on any
-unit of the testers. Not the default (ADR 0010): the start from the unit's own snapshot stays what `oos-mho-live` and
+start from the recordings for now. **Verified on the unit**: an MHO984 (by its developer, 60 minutes) and an MHO934
+(hernan2800, mho-dev-99, issue #248: every step to the hand-over, the probe compensation square on CH4 at 200 us/div
+and 10k points, AC coupling and the 20 MHz limit). **Seen on the unit** (the same MHO934): at 5 ms/div with 1k points
+the samples were not in time order; not yet known why. Not the default (ADR 0010): the start from the unit's own snapshot stays what `oos-mho-live` and
 the boot run.
 
 To try it, over SSH on a scope running this build (the snapshot's start can stay set up beside it). The start
