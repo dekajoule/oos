@@ -360,6 +360,9 @@ fn can_come_follows_the_record_and_the_end_of_the_fill() {
     // 12.5 ms records: the third is due at the wait's end, which counts as coming; the fourth does not
     assert!(rule.can_come(2, 12_500));
     assert!(!rule.can_come(3, 12_500));
+    // a fill that goes on past its end for its frames (`full_us`) waits for those as well
+    assert!(Fill { full_us: 40_000, ..rule }.can_come(2, 16_000));
+    assert!(!Fill { full_us: 40_000, ..rule }.can_come(3, 16_000));
     // a held fill reads at its planned time whatever the ring holds
     assert!(Fill { hold: true, ..rule }.can_come(2, 16_000));
 }

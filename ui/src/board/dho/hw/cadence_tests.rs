@@ -170,12 +170,13 @@ impl Scatter {
 }
 
 /// The end of the fill `fill` from the first record at `first`, records every `trigger_us`, `grant` armed: the HAL's
-/// loop (`seq::acquire_batch_planned`), a look at the ring every 200 us, and the records in it then.
-fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, grant: u64) -> (u64, u64) {
+/// loop (`seq::acquire_batch_planned`), a look at the ring every 200 us, and the records in it then; with records
+/// `record_us` long, no wait for one that cannot come before the fill ends (`Fill::can_come`).
+fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, (grant, record_us): (u64, u64)) -> (u64, u64) {
     let mut now = first;
     loop {
         let count = ((now - first) / trigger_us + 1).min(grant);
-        if !fill.goes_on(now - first, count as u32, grant as u32) {
+        if !fill.goes_on(now - first, count as u32, grant as u32) || !fill.can_come(count as u32, record_us) {
             return (now, count);
         }
         now += 200;
@@ -272,7 +273,7 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
             let wait = (25_000u64).min(due.saturating_sub(call).saturating_sub(record_us));
             oos_hal::dho::seq::Fill { wait_us: wait, hold: false, frame_ns: 0, least_us: 0, full_us: 0 }
         };
-        let (mut end, mut records) = fill_end(fill, first, v.trigger_us, grant);
+        let (mut end, mut records) = fill_end(fill, first, v.trigger_us, (grant, record_us));
         // the funding: read only once a buffer is back, the batch `pool - 1` before this one published
         let funded = v.pool.checked_sub(1).and_then(|n| batches.len().checked_sub(n)).map_or(0, |i| batches[i].0);
         if funded > end {
