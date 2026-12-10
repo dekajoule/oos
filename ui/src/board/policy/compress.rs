@@ -54,6 +54,13 @@ pub const READ_BOUND_BYTES_PER_S: u64 = 200_000_000;
 /// (`hw::plan::FRAME1_CHECK_MAX`, `read_points`). A longer raw record leaves them out unchecked in a small batch; read
 /// as pairs it is short enough for the check (`gains`).
 pub const CHECKED_POINTS_MAX: u32 = 100_000;
+/// A played crop counts for `gains` when it leaves out at least this part of the record (1 / 8). At Auto depth
+/// Extended the crop is the screen and its margins (`crop`), about 78 % of the record (100 k -> 78 k at 1 ch
+/// 10 us/div, 100 us/div and 1 ms/div), and the left-out 22 % raised the records used a second by 27 % at
+/// 10 us/div (`gains`). At Auto depth Screen the screen fills the record and a delay off the centre leaves a crop of
+/// about 93 % (1 ch 100 us/div, delay +-2 div: 65,152 or 65,039 of 70,312 points): that batch plays almost the whole
+/// record compressed, where the whole record compressed lost, and stays raw.
+pub const CROP_LEFT_OUT_DIV: u32 = 8;
 
 /// Whether the live compression gains for a record of `memsel` points per channel that a raw read carries at
 /// `raw_bytes_per_s` (2 bytes a sample of each played channel, `seq::frame_bytes`, times the sample rate), measured in
@@ -64,9 +71,19 @@ pub const CHECKED_POINTS_MAX: u32 = 100_000;
 ///   (2026-12-08) 1 ch 200 us/div acquired 226 records/s with it against 247 without, 100 us/div lost 2.3 %;
 /// - or the raw record is too long for the frame checks (`CHECKED_POINTS_MAX`): its pairs are checked, every sample
 ///   is not, so a small batch keeps frames 0 and 1 at the trigger point (1 ch 1 ms/div 1 M: 29 used of 29 against 19
-///   of 37, +53 %, though it acquired fewer).
-pub fn gains(raw_bytes_per_s: u64, memsel: u32) -> bool {
-    raw_bytes_per_s > READ_BOUND_BYTES_PER_S || memsel > CHECKED_POINTS_MAX
+///   of 37, +53 %, though it acquired fewer);
+/// - or the batch plays only a crop of its record (`played` points of each channel's `memsel`, `crop`, played window
+///   on), and the crop leaves out at least `1 / CROP_LEFT_OUT_DIV` of the record. The FPGA plays every sample of what
+///   it reads, pairs or not, and the losses above were of the whole record played: the crop cut 1 ch 10 us/div from
+///   100 k to 78 k samples and raised the records used a second from 973 to 1,236 (DHO924S, 2026-12-09). The
+///   fork's release v0.2.2 compresses 1 ch 100 us/div and 1 ms/div at k 15 (the whole record, without this rule):
+///   446-451 and 58 records a second there against this tree's raw 322-324 and 46 (DHO924S, 2026-12-10, Display
+///   Auto). Cropped at k 15 these views are not yet verified on hardware with the locked cadence (ADR 0115).
+pub fn gains(raw_bytes_per_s: u64, memsel: u32, played: u32) -> bool {
+    let left_out = memsel.saturating_sub(played);
+    raw_bytes_per_s > READ_BOUND_BYTES_PER_S
+        || memsel > CHECKED_POINTS_MAX
+        || (left_out > 0 && left_out >= memsel / CROP_LEFT_OUT_DIV)
 }
 
 /// Sets `enabled` for the calling thread (tests).
@@ -383,9 +400,9 @@ mod tests {
         assert_eq!(k_min(281_000), K_MIN_LARGE);
     }
 
-    // Break it catches: compression where the raw read keeps pace with the recording (1 ch 100 and 200 us/div, Auto
-    // depth: -2.3 and -11.5 % records used/s on the DHO924S), or a lost measured gain (1 ch 5, 10, 50 us/div, 2 ch
-    // 10 us/div, 1 ch 1 ms/div at 1 M points).
+    // Break it catches: compression where the raw read keeps pace with the recording and the whole record is played
+    // (1 ch 100 and 200 us/div, Auto depth: -2.3 and -11.5 % records used/s on the DHO924S), or a lost measured gain
+    // (1 ch 5, 10, 50 us/div, 2 ch 10 us/div, 1 ch 1 ms/div at 1 M points).
     #[test]
     fn gains_only_where_the_read_or_the_frame_check_is_the_bound() {
         // raw bytes a second: 2 x channels of the play x sample rate per channel; memsel per channel
@@ -400,8 +417,33 @@ mod tests {
             ("1 ch 1 ms/div 1 M", 2 * 62_500_000, 1_000_000, true),
         ];
         for (name, bytes, memsel, on) in views {
-            assert_eq!(gains(bytes, memsel), on, "{name}");
+            assert_eq!(gains(bytes, memsel, memsel), on, "{name}: the whole record played");
         }
+    }
+
+    // Break it catches: the slow views of Auto depth Extended left raw although their batch plays a crop of 78 % (the
+    // fork's v0.2.2 compresses them at k 15: 446-451 against 322-324 records/s at 1 ch 100 us/div, 58 against 46 at
+    // 1 ms/div), a crop that saves almost nothing counted as a gain (Auto depth Screen with a delay, 93 % of the record:
+    // that batch plays nearly the whole record compressed, which lost), or the share's edge moved.
+    #[test]
+    fn a_played_crop_gains_when_it_leaves_out_an_eighth() {
+        let slow = [
+            ("1 ch 100 us/div", 2 * 62_500_000),
+            ("1 ch 200 us/div", 2 * 31_250_000),
+            ("1 ch 1 ms/div", 2 * 6_250_000),
+        ];
+        for (name, bytes) in slow {
+            assert!(!gains(bytes, 100_000, 100_000), "{name}: the whole record");
+            assert!(gains(bytes, 100_000, 78_125), "{name}: the crop of Auto depth Extended");
+            assert!(!gains(bytes, 70_312, 65_152), "{name}: Auto depth Screen, delay +2 div");
+            assert!(!gains(bytes, 70_312, 65_039), "{name}: Auto depth Screen, delay -2 div");
+        }
+        // the edge: an eighth of the record left out
+        assert!(gains(2 * 62_500_000, 100_000, 100_000 - 100_000 / CROP_LEFT_OUT_DIV));
+        assert!(!gains(2 * 62_500_000, 100_000, 100_000 - 100_000 / CROP_LEFT_OUT_DIV + 1));
+        // nothing left out of a tiny record is no gain, and a view that gains already keeps its gain
+        assert!(!gains(0, 0, 0) && !gains(0, 7, 7));
+        assert!(gains(2 * 625_000_000, 100_000, 100_000) && gains(2 * 62_500_000, 1_000_000, 1_000_000));
     }
 
     // Break it catches: compression back to opt-in (no line reads off), or a way back that no longer works

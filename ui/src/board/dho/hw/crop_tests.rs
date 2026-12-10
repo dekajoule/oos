@@ -26,14 +26,53 @@ fn view(tdiv: f64, channels: usize) -> Model {
     m
 }
 
-/// The settings, record and batch plan of `m` with the play window `on` or off.
+/// The settings, record and batch plan of `m` with the play window `on` or off (the switch decides the factor too: a
+/// played crop gains, `live_compress`).
 fn plan(m: &Model, on: bool) -> (Settings, hz::Params, Settings) {
+    compress::force_play_window(Some(on));
     let s = settings(m, false);
     let p = hz::prep(s.mask, seq::tdiv_fs(s.tdiv), s.depth, 0);
-    compress::force_play_window(Some(on));
     let b = batch_plan(&s, &p);
     compress::force_play_window(None);
     (s, p, b)
+}
+
+// Break it catches: the slow views of Auto depth Extended read raw although their batch plays a crop of 78 % of the
+// record (the fork's v0.2.2 compresses them at k 15: 446-451 against 322-324 records/s at 1 ch 100 us/div, 58 against
+// 46 at 1 ms/div, DHO924S, Display Auto), compressed with the switch off (then the whole record is played, which lost
+// 2.3 and 11.5 % at 100 and 200 us/div), a factor other than that of `k_for`, or a crop that saves almost nothing
+// (Auto depth Screen, the screen moved by +-2 div: 93 % of the record) counted as a gain.
+#[test]
+fn a_played_crop_compresses_the_slow_views() {
+    for (name, tdiv, channels) in [("1ch-100us", 100e-6, 1), ("1ch-200us", 200e-6, 1), ("1ch-1ms", 1e-3, 1)] {
+        let m = view(tdiv, channels);
+        let (off, _, _) = plan(&m, false);
+        assert_eq!(off.compress, 1, "{name}: the switch off");
+        let (s, p, b) = plan(&m, true);
+        assert_eq!((p.memsel, s.compress), (100_000, 15), "{name}");
+        assert_eq!(Settings { compress: 1, ..s.clone() }, off, "{name}: only the factor");
+        let (n, _) = b.window.unwrap_or_else(|| panic!("{name}: compressed without its crop"));
+        assert!(n <= p.memsel - p.memsel / compress::CROP_LEFT_OUT_DIV, "{name}: {n} of {} points", p.memsel);
+        assert_eq!(seq::crop_ok(&b, &p), Ok(()), "{name}");
+    }
+    // Auto depth Screen: the screen fills the record (70,312 points). Up to +-1 div of delay there is no crop; at +-2 div
+    // the crop is 65,152 or 65,039 points, 7 % left out: played at k 15, but under an eighth, so every sample. From
+    // +-3 div (58 k, the screen partly past the record) the crop leaves out 17 % and compresses.
+    for (delay, crop) in [(0.0, None), (1.0, None), (-1.0, None), (2.0, Some(65_152)), (-2.0, Some(65_039))] {
+        let mut m = view(100e-6, 1);
+        m.auto_depth = AutoDepth::Screen;
+        m.delay = (delay * 100e-6) as f32;
+        let (s, p, _) = plan(&m, true);
+        assert_eq!((p.memsel, s.compress), (70_312, 1), "Auto depth Screen, delay {delay} div");
+        compress::force_play_window(Some(true));
+        let b = batch_plan(&Settings { compress: 15, ..s.clone() }, &p);
+        compress::force_play_window(None);
+        assert_eq!(b.window.map(|w| w.0), crop, "delay {delay} div");
+    }
+    let mut m = view(100e-6, 1);
+    m.auto_depth = AutoDepth::Screen;
+    m.delay = 3.0 * 100e-6;
+    assert_eq!(plan(&m, true).0.compress, 15, "delay 3 div: 17 % left out");
 }
 
 // Break it catches: a crop with the switch off (the plan must stay as it was, the way back), a switch that does not
@@ -46,16 +85,19 @@ fn the_switch_crops_only_compressed_batches() {
         [("1ch-10us", 10e-6, 1), ("4ch-10us", 10e-6, 4), ("1ch-100us", 100e-6, 1), ("1ch-1ms", 1e-3, 1)]
     {
         let m = view(tdiv, channels);
-        let (s, p, off) = plan(&m, false);
+        let (_, p, off) = plan(&m, false);
         let (_, _, on) = plan(&m, true);
         // without a forced switch the plan is that of the switch as the process reads it: on by default
-        let unforced = batch_plan(&s, &p);
+        let unforced = batch_plan(&settings(&m, false), &p);
         assert_eq!(unforced, if compress::play_window_on() { on.clone() } else { off.clone() }, "{name}: the switch");
         assert_eq!(off.window, None, "{name}: the switch off plays the whole record");
         match on.window {
             Some((n, at)) => {
                 assert!(on.compress > 1, "{name}: a crop without compression");
-                assert_eq!(on, Settings { window: Some((n, at)), frames: on.frames, ..off.clone() }, "{name}");
+                // the factor differs only where the crop alone gains (the slow views: raw with the switch off)
+                assert!(off.compress == on.compress || off.compress == 1, "{name}: k {} off", off.compress);
+                let same = Settings { window: Some((n, at)), frames: on.frames, compress: on.compress, ..off.clone() };
+                assert_eq!(on, same, "{name}");
                 assert_eq!(seq::crop_ok(&on, &p), Ok(()), "{name}");
                 assert!(n < p.memsel && on.frames >= off.frames, "{name}: {n} of {} points", p.memsel);
                 assert!(seq::frame_bytes(&on, &p) < seq::frame_bytes(&off, &p), "{name}");
@@ -102,9 +144,10 @@ fn a_cropped_frame_draws_the_screen_of_the_whole_one() {
         [("1ch-10us", 10e-6, 1), ("4ch-10us", 10e-6, 4), ("1ch-100us", 100e-6, 1), ("1ch-1ms", 1e-3, 1)]
     {
         let m = view(tdiv, channels);
-        let (_, p, off) = plan(&m, false);
-        let (_, _, on) = plan(&m, true);
+        let (_, p, on) = plan(&m, true);
         let Some((n, at)) = on.window else { continue };
+        // the whole record at the same factor
+        let off = Settings { window: None, ..on.clone() };
         let k = seq::compress_k(&on, &p) as usize;
         let lo = (p.pre as i64 + at) as usize;
         assert_eq!(lo % (8 * k), 0, "{name}");
@@ -129,5 +172,6 @@ fn a_cropped_frame_draws_the_screen_of_the_whole_one() {
         }
         cropped += 1;
     }
-    assert!(cropped >= 1, "no view was cropped");
+    // 4 ch 10 us/div: the screen and its margins fill the record of 35 k points, no crop
+    assert_eq!(cropped, 3, "1ch-10us, 1ch-100us and 1ch-1ms are cropped");
 }
