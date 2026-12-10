@@ -6,9 +6,9 @@
 # `backup`; U-Boot's fallback only reads the image header at its start, where a stock fallback image may live. The
 # PARM table stays untouched: only the OOS kernel sees the area, as mmcblk0p1 from `blkdevparts=` in the DTB bootargs,
 # so the kernel keeps every write inside these 16 MiB.
-# First use: formatted (ext2 with a journal, label "oosdata") only when the whole area is still zero, or to finish a
-# first format a power loss cut off (docs/boot.md, "First format"); anything else is left alone. An existing ext2 area
-# gets its journal only with `data.journal = on` in the system settings (docs/boot.md, "Journal").
+# First use: formatted (ext2, label "oosdata") only when the whole area is still zero, or to finish a first format a
+# power loss cut off (docs/boot.md, "First format"); anything else is left alone. A journal follows on an area that has
+# not finished a start yet (no /oos/setups), or on any ext2 area with `data.journal = on` (docs/boot.md, "Journal").
 . "${OOS_BOARD_FILE:-/etc/oos-board}"
 P=/dev/mmcblk0p1
 S=/sys/class/block/mmcblk0p1
@@ -26,16 +26,26 @@ refuse_read() { echo "oos-mount-data: $1 on $P, not touching it"; exit 1; }
 # the size of a file, or a refusal: an empty or failed count is never read as zero
 size() { count=$(wc -c < "$1") && [ -n "$count" ] || refuse_read "count error"; count=$((count)); }
 whole() { size "$R"; [ "$count" -eq "$1" ] || refuse_read "short read"; }
-read_area() { dd if=$P bs=65536 count=256 > "$R" 2>/dev/null || refuse_read "read error"; whole $AREA; }
+# the whole area into $R: status 1 when the read fails, 2 when it is short or cannot be counted
+take_area() {
+	dd if=$P bs=65536 count=256 > "$R" 2>/dev/null || return 1
+	count=$(wc -c < "$R") && [ -n "$count" ] && [ $((count)) -eq $AREA ] || return 2
+}
+read_area() { take_area; case $? in 1) refuse_read "read error" ;; 2) refuse_read "short read" ;; esac; }
+# a read after writes must come from the card, not from the kernel's buffers of the block device
+drop_buffers() {
+	blockdev --flushbufs $P || echo "oos-mount-data: cannot drop the buffers of $P, the read-back may be from RAM"
+}
 unmounted() { echo "oos-mount-data: $1, leaving $P unmounted"; exit 1; }
 
-# First format. The filesystem (ext2 with 1 KiB blocks and a 1 MiB journal) is made in RAM ($F) by e2fsprogs' mke2fs
-# with a UUID, hash seed and time fixed beforehand, so the same three values make it again byte for byte (BusyBox's
-# mke2fs cannot). Sector 0, which ext2 with 1 KiB blocks leaves zero, first takes the intent: a marker, the three values
-# and the SHA-256 of $F. Then everything but the primary superblock, the primary superblock, and last a zero sector over
-# the intent, each flushed before the next. A boot that finds the exact intent makes $F again and finishes it only when
-# its SHA-256 is the recorded one and every other byte of the area is zero or already the byte of $F; anything else
-# stays untouched.
+# First format. The filesystem is made in RAM ($F) by e2fsprogs' mke2fs with a UUID, hash seed and time fixed
+# beforehand, so the same three values make it again byte for byte (BusyBox's mke2fs cannot). Sector 0, which ext2
+# leaves zero, first takes the intent: a marker, the three values and the SHA-256 of $F. Then everything but the primary
+# superblock, the primary superblock, and last a zero sector over the intent, each flushed before the next. A boot
+# that finds the exact intent makes $F again and finishes it only when its SHA-256 is the recorded one and every other
+# byte of the area is zero or already the byte of $F; anything else stays untouched. The options of mke2fs are those of
+# the builds before the journal, so an older build finishes a first format of this one and the other way round; the
+# journal comes after it, as on any ext2 area.
 INTENT_ID=OOSDATA:first-format:v1
 H='[0-9a-f]'
 H4=$H$H$H$H
@@ -57,8 +67,8 @@ intent() {
 # the filesystem for UUID SEED TIME, into $F, and its SHA-256 into $sum; its sector 0 must be zero
 image() {
 	dd if=/dev/zero of="$F" bs=65536 count=256 2>/dev/null || return 1
-	E2FSPROGS_FAKE_TIME=$3 MKE2FS_CONFIG=/nonexistent mke2fs-e2fsprogs -q -F -t ext2 -b 1024 -O has_journal \
-		-J size=1 -L oosdata -U "$1" -E "hash_seed=$2,nodiscard" "$F" > /dev/null || return 1
+	E2FSPROGS_FAKE_TIME=$3 MKE2FS_CONFIG=/nonexistent mke2fs-e2fsprogs -q -F -t ext2 -L oosdata -U "$1" \
+		-E "hash_seed=$2,nodiscard" "$F" > /dev/null || return 1
 	size "$F"
 	[ "$count" -eq $AREA ] || return 1
 	head -c 512 "$F" | tr -d '\000' > "$N" || return 1
@@ -74,6 +84,7 @@ finish() {
 	put "$F" 4 $((AREA / 512 - 4)) || unmounted "write error"
 	put "$F" 1 3 || unmounted "write error"
 	put /dev/zero 0 1 || unmounted "write error"
+	drop_buffers
 	read_area
 	cmp -s "$R" "$F" || unmounted "the new filesystem does not read back"
 }
@@ -108,7 +119,7 @@ elif [ "$magic" != 53ef ]; then
 	size "$N"
 	nonzero=$count
 	[ "$nonzero" = 0 ] || { echo "oos-mount-data: $P is neither ext2 nor empty ($nonzero non-zero bytes), not touching it"; exit 1; }
-	echo "oos-mount-data: formatting the empty $P (16 MiB, ext2 with a journal, 'oosdata')"
+	echo "oos-mount-data: formatting the empty $P (16 MiB, ext2 'oosdata')"
 	uuid=$(cat $RANDOM_UUID) && seed=$(cat $RANDOM_UUID) && time=$(date +%s) && image "$uuid" "$seed" "$time" &&
 		valid "$uuid" "$seed" "$time" "$sum" && intent "$uuid" "$seed" "$time" "$sum" ||
 		{ echo "oos-mount-data: making the filesystem failed, nothing written"; exit 1; }
@@ -134,13 +145,13 @@ check_mount() {
 }
 # has_journal: bit 2 of s_feature_compat, byte 92 of the superblock in FILE
 journaled() { f=$(od -An -tu1 -j1116 -N1 "$1") && [ -n "$f" ] && [ $((f & 4)) -ne 0 ]; }
-# The journal of an existing ext2 area, only when the owner asked for it: e2fsprogs' tune2fs adds it (1024 blocks, the
-# least it makes) to a copy in RAM ($F) of the area just checked and unmounted. The card then gets the sectors that
-# differ, the primary superblock (sectors 2 and 3) last, each write flushed. Until that last write the area is still the
-# old ext2, with a journal inode and bitmap bits it does not use, which e2fsck -p clears; the setting, still on, makes
-# the next start try again.
+# The journal of an ext2 area: e2fsprogs' tune2fs adds it (1024 blocks, the least it makes) to a copy in RAM ($F) of
+# the area just checked and unmounted. The card then gets the sectors that differ, the primary superblock (sectors 2
+# and 3) last, each write flushed. Until that last write the area is still the old ext2, with a journal inode and
+# bitmap bits it does not use, which e2fsck -p clears; what asked for the journal asks again at the next start. Any
+# failure returns, and the area is checked and mounted as it is then.
 add_journal() {
-	read_area
+	take_area || { echo "oos-mount-data: $P cannot be read whole, no journal added"; return 1; }
 	cp "$R" "$F" && e2fsck -fn "$F" > /dev/null 2>&1 ||
 		{ echo "oos-mount-data: $P is not clean, no journal added"; return 1; }
 	tune2fs-e2fsprogs -j "$F" > /dev/null 2>&1 && e2fsck -fn "$F" > /dev/null 2>&1 && journaled "$F" ||
@@ -156,14 +167,18 @@ add_journal() {
 		END { if (n) print first, n; exit st != "1" }' > "$N" ||
 		{ echo "oos-mount-data: compare error, nothing written"; return 1; }
 	echo "oos-mount-data: adding a journal to $P"
-	while read -r first count; do put "$F" "$first" "$count" || unmounted "write error"; done < "$N"
-	put "$F" 2 2 || unmounted "write error"
-	read_area
-	cmp -s "$R" "$F" || unmounted "the area with the journal does not read back"
+	while read -r first count; do
+		put "$F" "$first" "$count" || { echo "oos-mount-data: write error, the journal is not complete"; return 1; }
+	done < "$N"
+	put "$F" 2 2 || { echo "oos-mount-data: write error in the superblock"; return 1; }
+	drop_buffers
+	take_area && cmp -s "$R" "$F" ||
+		{ echo "oos-mount-data: the area with the journal does not read back"; return 1; }
 }
 check_mount
-# $R begins with the superblock as this start found it
-if ! journaled "$R" && [ "$(oos-conf data.journal)" = on ]; then
+# $R begins with the superblock as this start found it. An area without /oos/setups has not finished a start: it holds
+# no owner data yet (a first format, or one a cut stopped before its journal), and gets the journal without being asked.
+if ! journaled "$R" && { [ ! -d /oos/setups ] || [ "$(oos-conf data.journal)" = on ]; }; then
 	umount /oos && { add_journal; check_mount; }
 fi
 mkdir -p /oos/cal /oos/setups /oos/shots

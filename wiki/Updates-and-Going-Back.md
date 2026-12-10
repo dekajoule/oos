@@ -107,8 +107,9 @@ on the screen until you switch off
 
 With `data.journal = on` in `/oos/system.conf` (off by default, not yet verified on hardware) the next start adds a
 journal to a data area that an earlier build made, so that switching off while a setting is saved does not leave it
-unmounted until it is repaired by hand; a data area that OOS formats from now on has one already. Your files stay, and
-a power cut during the change is taken up at the next start
+unmounted until it is repaired by hand; a data area that OOS formats from now on has one already. Your files stay, a
+power cut during the change is taken up at the next start, and if the change fails the data area is used as it was;
+remove the line again to stop further tries
 ([the journal](https://github.com/dekajoule/oos/blob/main/docs/boot.md#oos-start-up-after-the-kernel-rcs), "Journal").
 
 With `boot.card_bus = sdr104` in `/oos/system.conf` (off by default, not yet verified on hardware) each start tries

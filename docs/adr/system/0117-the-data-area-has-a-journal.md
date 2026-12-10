@@ -24,12 +24,21 @@ has run on the host only. ADR 0010 keeps such a step off until a unit has shown 
 
 ## Decision
 
-A first format makes ext2 with 1 KiB blocks and `has_journal` (a 1 MiB journal), by e2fsprogs' `mke2fs` as before, so
-it stays restartable byte for byte. An existing ext2 area gets the journal only when the owner sets
-`data.journal = on` in `/oos/system.conf`: after the ordinary check and mount, `oos-mount-data` unmounts it, has
+An ext2 area without a journal gets one after the ordinary check and mount in two cases: it has not finished a start
+yet (no `/oos/setups`: a first format, or one a cut stopped before its journal), which is on by default; or the owner
+set `data.journal = on` in `/oos/system.conf`, which is off by default. `oos-mount-data` then unmounts the area, has
 e2fsprogs' `tune2fs` add the journal to a copy in RAM that passes `e2fsck -fn` before and after and keeps 1 MiB free,
-and writes the sectors that differ, the primary superblock last, each flushed, then reads the whole area back. Nothing
-else changes in the check: `e2fsck -fp`, `e2fsck -fn` after status 1, unmounted after anything worse.
+writes the sectors that differ with the primary superblock last, each flushed, drops the kernel's buffers and reads
+the whole area back. Any failure there leaves the area checked and mounted as it is. The first format itself keeps the
+`mke2fs` options of the builds before the journal, so its intent is finished by an older build and by this one alike.
+Nothing else changes in the check: `e2fsck -fp`, `e2fsck -fn` after status 1, unmounted after anything worse.
+
+**Exception to ADR 0010.** The journal of an area that has not finished a start is on by default before a unit has shown
+it, because such an area holds no owner data: it was all zero a moment before, and the worst a fault can do is leave an
+empty filesystem to be formatted or repaired again, with nothing of the owner's lost. That reason does not hold for an
+area with owner data, so there the key stays off by default. The change merges only after a unit run that includes the
+first format of a cleared area (the area backed up first), power cuts during a save on it, and the replay by the image's
+own static `e2fsck` (e2fsprogs 1.47.2, arm64).
 
 ## Alternatives
 
@@ -38,6 +47,9 @@ else changes in the check: `e2fsck -fp`, `e2fsck -fn` after status 1, unmounted 
 - **`tune2fs -j` on the card itself.** Its writes go through the page cache in no order the script controls, so a cut
   can leave the primary superblock before the rest. The copy in RAM with ordered, flushed writes avoids that; the host
   tests show `e2fsck -p` takes the states a cut of it leaves.
+- **The journal inside the first format (`mke2fs -O has_journal`).** It changes the bytes the intent names, so a first
+  format cut under one build would be refused by the other (an update's trial start and its rollback) and `/oos` stay
+  down until the first build runs again. Adding the journal after an unchanged first format avoids that.
 - **An intent sector, as the first format has.** Not needed: until the primary superblock is written the area is the
   old ext2 plus blocks it does not use, which `e2fsck -p` clears, and the setting, still on, is the restart.
 - **Full ext4 (extents, checksums).** Older builds and other tools would see features beyond ext3, for no gain at 16
@@ -47,14 +59,16 @@ else changes in the check: `e2fsck -fp`, `e2fsck -fn` after status 1, unmounted 
 
 ## Consequences
 
-New installations get the journal with the first format; `rootfs/build-fsck.sh` builds `tune2fs` beside `e2fsck` and
-`mke2fs` (one more static binary in the image). Existing units stay ext2, with the fault above, until their owner sets
-the key. The first format and the conversion are host-tested with e2fsprogs 1.47 on a 16 MiB file
+New installations get the journal on the start that formats them; `rootfs/build-fsck.sh` builds `tune2fs` beside
+`e2fsck` and `mke2fs` (one more static binary in the image). Existing units stay ext2, with the fault above, until their
+owner sets the key. The first format and the conversion are host-tested with e2fsprogs 1.47 on a 16 MiB file
 (`tools/tests/test_data_journal.py`: the cut replace refused on ext2 and replayed with a journal, a cut in every write
-of the conversion, too little space); neither is verified on hardware yet. The unit run that would make the conversion
-the default: an existing ext2 area converted with the key, the files and `e2fsck -fn` checked, power cuts while a
-setting is saved, and a first format of a cleared area. A journal does not keep data a cut caught before its
-transaction was committed (the last few seconds of a save).
+of the conversion, failed reads, checks, writes and read-backs, too little space, and a first format cut under this
+build and finished by the build before and the other way round); neither is verified on hardware yet. A failure that
+repeats on every start costs that start the conversion's time; the owner stops it by taking the key out. The unit run
+that would make the conversion the default: an existing ext2 area converted with the key, the files and `e2fsck -fn`
+checked, power cuts while a setting is saved, and a first format of a cleared area. A journal does not keep data a cut
+caught before its transaction was committed (the last few seconds of a save).
 
 ## References
 
