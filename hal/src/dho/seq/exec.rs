@@ -127,10 +127,26 @@ impl Fill {
         self.wait_us.saturating_sub(read_us).max(self.least_us)
     }
 
+    /// What the first frame's detection and the looks at the ring may be late by, against the time of the frames
+    /// after it (`can_come`): the coarse poll of the first trigger (500 us) and a look (200 us), with room to spare.
+    pub const LATE_US: u64 = 1_000;
+
     /// Whether the fill goes on `elapsed_us` after the first frame with `count` of `armed` frames in the ring.
     pub fn goes_on(&self, elapsed_us: u64, count: u32, armed: u32) -> bool {
         let short = count < armed;
         (short || self.hold) && elapsed_us < self.end_us(count) || short && elapsed_us < self.full_us
+    }
+
+    /// Whether a frame after the `count` in the ring can complete before the fill ends, where two frames of a batch
+    /// are at least one record apart (`record_us`: the FPGA fills the pre-trigger samples of each again, whatever
+    /// the trigger rate): the frame after the first `count` completes no sooner than `count` records after the first
+    /// one, which is there at the fill's start. A fill without it waits out `wait_us` for a frame that cannot come:
+    /// at 1 ms/div, 100 kpts (a record of 16 ms) the second frame is there 16 ms after the first, and the 25 ms
+    /// wait went on to the end of 25 ms for a third due at 32, as dead time of every batch (some 4.5 ms of 21.7 a
+    /// record). A held fill is not asked: it reads at the planned time whatever the ring holds. A fill is not
+    /// shortened by this where the next frame is due within `LATE_US` of its end.
+    pub fn can_come(&self, count: u32, record_us: u64) -> bool {
+        self.hold || (count as u64).saturating_mul(record_us) <= self.end_us(count).saturating_add(Self::LATE_US)
     }
 }
 
@@ -172,7 +188,9 @@ pub fn acquire_batch_planned<B: crate::dho::bus::Bus, R: std::io::Read, C: Clock
     let fill = fill(t);
     let mut count = bar.rd(0x4010).wrapping_add(1).min(nf);
     let mut look = t + Fill::STOP_LOOK_US;
-    while fill.goes_on(clock.now_us() - t, count, nf) {
+    // two frames are at least a record apart: no wait for one that cannot come before the fill ends (`can_come`)
+    let record_us = p.memsel as u64 * 1_000_000 / p.rate.max(1);
+    while fill.goes_on(clock.now_us() - t, count, nf) && fill.can_come(count, record_us) {
         // a stop request ends the fill, not the batch: the frames in the ring are read, the first one is complete
         // (as the fork's fill does, its `fill_count`), and a held fill no longer runs out its step
         let now = clock.now_us();

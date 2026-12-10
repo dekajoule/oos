@@ -434,7 +434,14 @@ held to that time also when the ring holds every frame armed sooner, so the read
 step (the batch's slot) and the batch holds the records of one step's time, fewer than armed where the ring is full. A
 first record that comes late shortens the fill; the read keeps its slot. Without a target (no admission, no published
 step clock) or where one record lasts 25 ms or more, the rule as before: 25 ms after the first record, none for such a
-record, not held. While a held fill runs the acquisition thread draws frames of the batch before for the workers, one at
+record, not held, and ended as soon as no further record can complete in what is left of it (`seq::Fill::can_come`:
+two frames of a batch are at least one record apart, as the FPGA fills the pre-trigger samples of each again, so the
+frame after the `n` in the ring is due `n` records after the first, assumed from the records a second of the fork's
+release v0.2.2 and of this tree, not measured alone). At 1 ms/div and 100 k points (a record of 16 ms) the second
+record is in the ring 16 ms after the first and a third is due at 32 ms, so the wait to 25 ms was dead time of every
+batch: some 41 ms and the read for two records, 46 a second, where 32 ms and the read make 58 (arithmetic from the 46
+a second measured on the unit, with a read and arm of 2.5 ms a batch; not yet verified on hardware).
+While a held fill runs the acquisition thread draws frames of the batch before for the workers, one at
 a look at the ring and only while one (at the workers' measured cost) fits the time left of the fill, and hands on what
 it drew as soon as none fits, so the read keeps its slot and the batch before is not held open through this one's read
 (`plan::helps`); it hands on what it drew while it waited for their funding before the read. The admission counts that
