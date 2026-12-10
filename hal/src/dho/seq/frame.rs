@@ -31,6 +31,29 @@ pub fn frames(s: &Settings, p: &hz::Params) -> u32 {
     s.frames.clamp(1, p.max_frames.max(1))
 }
 
+/// Frames at the start of a batch whose read-out is left out when the caller leaves them out unseen
+/// (`Settings::lead_unread`): frame 0, the one the FPGA held across the arm, and frame 1, the first after it (issue #5,
+/// docs/protocols/acquisition-start.md).
+pub const UNREAD_LEAD: u32 = 2;
+
+/// Longest batch that is read whole: a batch of more frames than this leaves `UNREAD_LEAD` unread (`unread_lead`). A
+/// shorter one keeps the edge checks of frames 0 and 1 (issue #220), which need them read.
+pub const UNREAD_OVER: u32 = 4;
+
+/// Frames at the start of a batch of `count` recorded frames that its read-out leaves unread: `UNREAD_LEAD` where the
+/// caller asked for it (`Settings::lead_unread`) and the batch is long, else 0. The type-4 play then starts at the
+/// first frame after them (`read_steps_at`), and a read holds `count` less this many frames. Hardware average plays
+/// every frame (its average sits on the play side, `read_steps`), play-last reads one, and the LA and a header read as
+/// before.
+pub fn unread_lead(s: &Settings, count: u32) -> u32 {
+    let whole = !s.play4 || s.la.is_some() || s.header || matches!(s.mode, acq::Mode::Average { .. });
+    if s.lead_unread && !whole && count > UNREAD_OVER {
+        UNREAD_LEAD
+    } else {
+        0
+    }
+}
+
 /// Bytes one frame of `frame` bytes takes in the C2H stream: the FPGA pads every frame of a play-out to 8 bytes (4
 /// points at ratio 1). Unit 2026-11-04, 10 MHz sine, batches of 4..6 frames: 1250 points (100 ns/div) come at a
 /// stride of 1252, 625 points at 628 (the phase is the same in every frame at that stride and walks by 2 / 3 samples a

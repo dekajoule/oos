@@ -30,6 +30,8 @@ struct Grants {
     fund: AtomicBool,
     /// the records granted by the reservation each fed batch brought (`fund`)
     fed: Mutex<Vec<u32>>,
+    /// each batch fed: the first frame of its range, its frames and the number of its first frame in the buffer
+    feeds: Mutex<Vec<(usize, usize, u64)>>,
     /// readers that draw each batch while the next one is read: a batch fed is charged until the next comes
     lag: AtomicBool,
     /// the board's source plan of each admission, armed ahead or not, and the bytes of its records
@@ -84,6 +86,7 @@ impl pipe::Workers for Grants {
         self.back.lock().unwrap().pop()
     }
     fn feed(&self, feed: pipe::Feed) {
+        self.feeds.lock().unwrap().push((feed.first, feed.frames, feed.seq0));
         // drawn at once: its buffer goes back with the charge reserved for it
         let reserved = feed.reservation.into_any().and_then(|r| r.downcast::<Reservation>().ok());
         if let Some(r) = reserved {
@@ -396,6 +399,62 @@ fn arms(u: &Rc<RefCell<Unit>>) -> (Vec<u32>, bool) {
         _ => None,
     });
     (played.collect(), u.trace.iter().any(|e| matches!(e, Event::Write { .. })))
+}
+
+/// The frames the hardware read-out of the last pass played, as (first, last).
+fn plays(u: &Rc<RefCell<Unit>>) -> Vec<(u32, u32)> {
+    let u = u.borrow();
+    let played = u.trace.iter().filter_map(|e| match e {
+        Event::Played { first, last, .. } => Some((*first, *last)),
+        _ => None,
+    });
+    played.collect()
+}
+
+// Break it catches (records a second at 4 ch 10 us/div: 703 used against the fork's 880): the frames 0 and 1 of a long
+// batch, which the board leaves out unseen (issue #5), played and carried over the link all the same, 1.9 ms of the
+// step there; or the same for a short batch, whose frames 0 and 1 the edge checks of issue #220 need; or the frames
+// after them mis-numbered, so the workers draw the frames the board left out and leave out those it kept.
+#[test]
+fn a_long_batch_is_played_after_the_frames_left_out_unseen_and_numbered_as_before() {
+    // the read leaves out what the board's rule of issue #5 leaves out unseen: frames 0 and 1 of more than four
+    assert_eq!(oos_hal::dho::seq::UNREAD_OVER as usize, plan::FRAME0_CHECK_MAX_FRAMES);
+    assert_eq!(oos_hal::dho::seq::UNREAD_LEAD, 2);
+    for grant in [5u32, 8, 21] {
+        plan::force_read_lead(Some(true));
+        let mut r = Run::new(grant);
+        r.workers.fund.store(true, Relaxed);
+        r.workers.ledger.declare(Owner::Samples, 2);
+        let c: &'static pipe::Counters = Box::leak(Box::default());
+        r.l.batch.counters = c;
+        r.u.borrow_mut().trace.clear();
+        r.l.pass();
+        let lead = oos_hal::dho::seq::UNREAD_LEAD;
+        assert_eq!(plays(&r.u), vec![(lead, grant - 1)], "{} frames: played from frame {}", grant, lead);
+        let (_, _, count, ..) = r.l.batch.fresh.clone().expect("batch read");
+        assert_eq!(count, grant, "the count is of the frames recorded");
+        // frames 0 and 1 are acquired and left out, as when they were read: the others reach the workers
+        let (acquired, by_cause) = (c.read().0, c.by_cause().1);
+        assert_eq!((acquired, by_cause), (grant as u64, lead as u64), "{} frames: two left out", grant);
+        let feed = r.workers.feeds.lock().unwrap().last().cloned().expect("fed");
+        // the buffer holds the frames after them, the newest of which the screen takes (these workers admit none)
+        let held = (grant - lead) as usize;
+        assert_eq!(feed, (0, held - 1, (grant as usize + 1 - held) as u64), "{} frames: first, end, seq0", grant);
+    }
+    // a batch of one is read whole
+    let mut r = Run::with_period(10, 32_000_000_000_000);
+    r.workers.fund.store(true, Relaxed);
+    r.workers.ledger.declare(Owner::Samples, 2);
+    r.l.pass();
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(plays(&r.u), vec![(0, 0)], "a batch of one is played whole");
+    // off by default (ADR 0010): the whole batch is played until `acq.read_lead = on`
+    plan::force_read_lead(None);
+    let mut r = Run::new(5);
+    r.u.borrow_mut().trace.clear();
+    r.l.pass();
+    assert_eq!(plays(&r.u), vec![(0, 4)], "acq.read_lead is off by default");
 }
 
 // Break it catches (ADR 0088 decision 2; draw-pipeline plan, step 3b): a fresh batch armed although the workers'
