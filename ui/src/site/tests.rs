@@ -256,7 +256,14 @@ const waitForPictures = n => new Promise(resolve => {
   notify = () => { if (log.length >= n) resolve(); };
   notify();
 });
-global.setTimeout = cb => { if (!stopped) setImmediate(cb); };
+// the page's timers run at once; a page that keeps polling without the pictures asked for is cut off after a bound
+// of timers, so the test fails (empty output, exit 1) instead of hanging
+let ticks = 0;
+global.setTimeout = cb => {
+  if (stopped) return;
+  if (++ticks > 100000) { stopped = true; console.error('no picture request after ' + ticks + ' timers'); process.exitCode = 1; return; }
+  setImmediate(cb);
+};
 if (process.env.PRESET) store.fmt = process.env.PRESET;
 const els = {};
 const el = id => els[id] || (els[id] = { id, textContent: '', className: '', addEventListener() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1024, height: 600 }) });
