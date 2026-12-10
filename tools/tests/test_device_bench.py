@@ -866,7 +866,8 @@ class Bench(unittest.TestCase):
         self.assertAlmostEqual(r["link_share"], r["payload_bytes_s"] / 5e8)
         self.assertEqual(r["pipeline_errors"], [])
         self.assertAlmostEqual(result["views"]["1ch-1us"]["summary"]["link_share"]["median"], r["link_share"])
-        self.assertIn("link_share", output)
+        for field in bench.COMPARED:
+            self.assertIn(field, output, "the progress line of the view shows it")
         self.assert_cleanup(commands)
 
     def test_both_blind_time_estimates_come_from_the_applied_sample_count_and_rate(self):
@@ -941,11 +942,13 @@ class Bench(unittest.TestCase):
         def new(label, **f):
             return run(label, v=dict({"pics_s": 30.0, "used_s": 3600, "step_ms": 5.0, "opc_ms": 1.0}, **f))
         # equal in the old fields, different in the new ones
-        a = new("a", records_s=1000.0, link_share=0.04, acq_blind=0.2, shown_blind=0.6)
-        b = new("b", records_s=2000.0, link_share=0.08, acq_blind=0.1, shown_blind=0.3)
+        a = new("a", payload_bytes_s=4e6, reads_s=100.0, records_s=1000.0, link_share=0.04, acq_blind=0.2,
+                shown_blind=0.6)
+        b = new("b", payload_bytes_s=8e6, reads_s=300.0, records_s=2000.0, link_share=0.08, acq_blind=0.1,
+                shown_blind=0.3)
         status, output, _ = self.offline(["--compare", "a", "b"], a=a, b=b)
         self.assertEqual(status, 0)
-        for cell in ("records_s a / b", "1000.0 / 2000.0 (2.00x)", "0.04 / 0.08 (2.00x)", "0.2 / 0.1 (0.50x)",
+        for cell in ("payload_bytes_s a / b", "reads_s a / b", "records_s a / b", "1000.0 / 2000.0 (2.00x)", "4000000.0 / 8000000.0 (2.00x)", "100.0 / 300.0 (3.00x)", "0.04 / 0.08 (2.00x)", "0.2 / 0.1 (0.50x)",
                      "0.6 / 0.3 (0.50x)"):
             self.assertIn(cell, output)
         self.assertNotIn("0.0 / 0.1", output, "a share of 0.04 does not round to 0.0")

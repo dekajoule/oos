@@ -81,6 +81,9 @@ VIEWS = {
 # tolerance added in the field's unit)
 FIELDS = ["pics_s", "used_s", "acq_s", "dropped_s", "step_ms", "render_ms", "opc_ms", "opc_p90_ms", "query_ms",
           "payload_bytes_s", "reads_s", "records_s", "link_share", "acq_blind", "shown_blind"]
+# the fields of the progress line of each view and of the `--compare` table
+COMPARED = ("pics_s", "used_s", "step_ms", "opc_ms", "payload_bytes_s", "reads_s", "records_s", "link_share",
+            "acq_blind", "shown_blind")
 LIMITS = [("pics_s", "lower", 0.95, 0.0), ("used_s", "lower", 0.85, 0.0), ("step_ms", "higher", 1.3, 1.0),
           ("opc_ms", "higher", 1.5, 2.0)]
 TRIGGER_COUNTERS = (("acq", "acquired"), ("used", "used"))
@@ -426,8 +429,7 @@ def build_of(link):
 
 
 def print_view(name, s):
-    print(f"{name:22} " + "  ".join(f"{k} {fmt(s.get(k))}" for k in (
-        "pics_s", "used_s", "step_ms", "opc_ms", "records_s", "link_share", "acq_blind", "shown_blind")), flush=True)
+    print(f"{name:22} " + "  ".join(f"{k} {fmt(s.get(k))}" for k in COMPARED), flush=True)
 
 
 # the exit status of a run whose setup could not be restored in full, whatever the measurement did (1 is a failed
@@ -845,9 +847,6 @@ def unlike(a, b):
                  if p != q]
         out.append(f"{view}: {', '.join(parts)}")
     return out
-
-
-COMPARED = ("pics_s", "used_s", "step_ms", "opc_ms", "records_s", "link_share", "acq_blind", "shown_blind")
 
 
 def short(v):

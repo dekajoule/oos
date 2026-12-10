@@ -230,10 +230,10 @@ second it gives both blind-time estimates of the [benchmark plan](draw-pipeline-
 give is `null`, never 0, with the reason under `pipeline_errors` (one line each) and on stderr: a query the scope
 refuses or answers in another format, a counter that goes back between the two readings (the levels, such as the
 pictures in flight, the latency percentiles and the minimum, median and maximum of the last pictures, may fall), a
-sample count or rate that changes in the interval, or a state line without its acquired or shown counter. `--compare`
-shows these fields next to the others, three decimals below 1; a result from before them compares with `-` where it
-lacks one. They are not part of `--check`. Whether the counters answer and the figures are plausible against `acq_s`
-is for a run on a unit; the tool's tests run on the host only.
+sample count or rate that changes in the interval, or a state line without its acquired or shown counter. The progress
+line of each view and `--compare` show these fields next to the others, three decimals below 1; a result from before
+them compares with `-` where it lacks one. They are not part of `--check`. Whether the counters answer and the figures
+are plausible against `acq_s` is for a run on a unit; the tool's tests run on the host only.
 
 Use `--triggered` to measure with Normal sweep on the same generator signal. Every repeat checks
 `:TRIGger:SWEep?` at the start and end of the timed interval. Both `acquired` and `used` must advance after
