@@ -69,12 +69,25 @@ fn the_checks_hold_for_batches_up_to_128_frames_by_default_all_with_steady_none_
     let p = oos_hal::dho::seq::record_geometry(&s).unwrap();
     plan::force_read_lead(Some(true));
     assert!(batch_plan(&s, &p).lead_unread, "with acq.frame0 = drop acq.read_lead leaves frames 0 and 1 unread");
-    // a batch planned within the bound is read whole for the checks, a longer one keeps acq.read_lead by default
-    let frames = batch_plan(&s, &p).frames as usize;
+    // whatever the frames planned (1 ch 100 us/div plans 447 and records some 13 a batch), by default and with
+    // `steady` every batch is read whole, as its frames 0 and 1 may be checked
+    let mut slow = Model::default();
+    for (c, ch) in slow.ch.iter_mut().enumerate() {
+        ch.on = c == 0;
+    }
+    slow.tscale = crate::model::tscales().iter().position(|&t| (t - 1e-4).abs() < 1e-7).expect("100 us/div");
+    let s2 = settings(&slow, false);
+    let p2 = oos_hal::dho::seq::record_geometry(&s2).unwrap();
+    plan::force_frame0_steady(Some(false));
+    assert!(batch_plan(&s2, &p2).lead_unread, "acq.frame0 = drop: acq.read_lead acts");
+    let planned = [batch_plan(&s, &p).frames, batch_plan(&s2, &p2).frames];
+    assert!(planned.iter().any(|&f| f as usize > STEADY_MOST), "a batch planned over the bound: {:?}", planned);
     for steady in [None, Some(true)] {
         plan::force_frame0_steady(steady);
-        let checked = steady.is_some() || frames <= STEADY_MOST;
-        assert_eq!(batch_plan(&s, &p).lead_unread, !checked, "{:?}, {} frames planned", steady, frames);
+        for (s, p) in [(&s, &p), (&s2, &p2)] {
+            let b = batch_plan(s, p);
+            assert!(!b.lead_unread, "{:?}, {} frames planned: read whole for the checks", steady, b.frames);
+        }
     }
     plan::force_frame0_steady(None);
     plan::force_read_lead(None);

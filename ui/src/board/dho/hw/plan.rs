@@ -212,10 +212,9 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
     b.frames = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
     // the frames a long batch leaves out unseen (issue #5) are not played and read (`seq::unread_lead`,
     // `acq.read_lead`, off until a unit run verified it); not with the mask or zone unit, whose frames the FPGA judges
-    // as it plays them, and not where those frames are checked once the settings stand (a batch planned within
-    // `steady_most`, ADR 0118)
-    b.lead_unread =
-        read_lead_on() && frame0_drop() && !steady_size(b.frames as usize) && s.hwmask.is_none() && s.hwzone.is_none();
+    // as it plays them, and only with `acq.frame0 = drop`: the frames a batch records are known only after its fill, so
+    // a batch planned over the bound of ADR 0118 can still be one whose frames 0 and 1 are checked
+    b.lead_unread = read_lead_on() && frame0_drop() && steady_most() == 0 && s.hwmask.is_none() && s.hwzone.is_none();
     // SINGLE shows the first frame after the press: one frame per batch. A full batch recorded up to 248 more triggers
     // at 1 us/div (`acquired`, unit 2026-11-13) and waited up to 25 ms longer for the ring before the read
     if s.single {
@@ -1056,6 +1055,7 @@ pub(super) fn steady_most() -> usize {
 }
 
 /// Whether a batch of `avail` frames is short enough for the checks once its settings stand (`steady_most`).
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn steady_size(avail: usize) -> bool {
     avail <= steady_most()
 }

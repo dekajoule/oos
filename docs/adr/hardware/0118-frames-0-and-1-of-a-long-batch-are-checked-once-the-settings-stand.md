@@ -42,25 +42,27 @@ Once accepted, this record supersedes the opt-in clause of ADR 0010 for this fun
 - The first batch after any change (settings, stamp, configuration, a stop of an armed range, a failed read) still
   leaves frames 0 and 1 out; so do triggers the check cannot judge, records longer than it decodes, SINGLE, the hardware
   average and the mask or zone unit.
-- `acq.read_lead` acts on a batch planned above 128 frames, and on every batch with `acq.frame0 = drop`.
+- `acq.read_lead` acts only with `acq.frame0 = drop`: the frames a batch records are known only after its fill, and a
+  batch planned over 128 frames (1 ch 100 us/div plans 447) can record some 13.
 - A batch of more than 128 frames reads as before; a view whose batches cross 128 frames with the trigger rate or the
   workers' grant switches between the two rules from batch to batch.
 - A frame 0 joined with older memory, or a frame 1 whose pre-trigger part holds older memory behind an edge at the
   trigger point, passes the check (issue #5; unit 2026-11-19, 1 kpts, 10 us/div, a 1 kHz square: such a frame 1
   within a minute of infinite persistence). A stray trace in persistence on a unit, with any signal, is a reason to
-  revisit the default.
+  revisit the default. On 2026-12-10 that step did not reproduce on the DHO924S, not even with `acq.frame0 = keep`
+  ("Verification").
 
 ## Verification
 
 - **Verified on the unit** (a DHO924S, 2026-12-10, RAM builds, perf configuration, the generator's 100 kHz square on
   CH1, Display Auto, records used a second). The default with its bound (a build of 632a7ede0; the heads after it change
-  the documentation and, with `acq.read_lead = on` only, which batches it leaves unread) against `acq.frame0 = drop` on
-  the same build, three windows of 11 s: 1 ch 100 us/div 442-445 against 388-389, 4 ch 10 us/div 756-759 against
-  701-708, 1 ch 10 us/div 1,561-1,571 against 1,524-1,530, 4 ch 1 us/div 4,519-4,531 against 4,453-4,550; records left
-  out a second 0 against 45 to 84 in these views; late pictures 0 to 0.5 % either way. Views with batches over 128
-  frames leave out frames 0 and 1 as before. The checks on every batch (builds of #1120 and of this record's first head,
-  `acq.frame0 = steady` or the default without its bound): the 18 fork views against `drop`, three runs, with the
-  scatter at 1 ch 5 and 50 ns/div and 2 ch 1 us/div that led to the bound ("Alternatives").
+  documentation, tests and comments only) against `acq.frame0 = drop` on the same build, three windows of 11 s: 1 ch 100
+  us/div 442-445 against 388-389, 4 ch 10 us/div 756-759 against 701-708, 1 ch 10 us/div 1,561-1,571 against
+  1,524-1,530, 4 ch 1 us/div 4,519-4,531 against 4,453-4,550; records left out a second 0 against 45 to 84 in these
+  views; late pictures 0 to 0.5 % either way. Views with batches over 128 frames leave out frames 0 and 1 as before. The
+  checks on every batch (builds of #1120 and of this record's first head, `acq.frame0 = steady` or the default without
+  its bound): the 18 fork views against `drop`, three runs, with the scatter at 1 ch 5 and 50 ns/div and 2 ch 1 us/div
+  that led to the bound ("Alternatives").
 - **Stray frames.** 60 s of infinite persistence each at 4 ch 10 us/div (46,180 and 46,083 records) and 1 ch
   100 us/div (26,736) with the checks (builds e533350d9 and ba27d483a of #1120): none left out by the checks, no trace
   off the edges of the signal's grid; a 100 kHz square cannot show the step of 2026-11-19. That set-up, 1 kpts,

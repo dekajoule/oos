@@ -312,9 +312,8 @@ in a long batch (issue #5), which the fork keeps once the settings stand. Since 
 them too, in batches of up to 128 frames, where their edge is at the trigger point (the batch path:
 [acquisition-start.md](../protocols/acquisition-start.md), "Frames 0 and 1 of a batch"): on the DHO924S 4 ch 10 us/div
 used 756-759 records a second against 701-708, 1 ch 100 us/div 442-445 against 388-389, 1 ch 10 us/div 1,561-1,571
-against 1,524-1,530 (verified on the unit). On batches over 128 frames and with `acq.frame0 = drop`, `acq.read_lead =
-on` (opt-in, not yet verified on a unit) no longer plays and reads them instead: at 4 ch 10 us/div the two cost 1.9 ms
-of each 30.8 ms step.
+against 1,524-1,530 (verified on the unit). With `acq.frame0 = drop`, `acq.read_lead = on` (opt-in, not yet verified on
+a unit) no longer plays and reads them instead: at 4 ch 10 us/div the two cost 1.9 ms of each 30.8 ms step.
 
 The whole record stays for everything else: STOP (the raw read of the newest frame and the views after it), the
 periodic raw read for the measurements (`seq::raw_settings`), Single, segments, average, LA, zoom and records above
