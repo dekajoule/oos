@@ -107,6 +107,12 @@ pub struct State {
     /// bandwidth test (bwtest.rs): result, info line, time of the last update, the fold in the background
     pub bw: Option<oos_dsp::bandwidth::StepResponse>,
     pub bw_info: String,
+    /// The last raw record the step took while a pair record of the live compression or of deep memory is held
+    /// (`compress::hold`, `deepmeas::hold`): what `:BANDwidth:ITEM?` folds for a channel then (`bw_channel_record`)
+    pub bw_raw: Option<Record>,
+    /// The record shown at the last step was a held pair record: a raw record shown after it is kept as `bw_raw` (the
+    /// live compression's raw records are shown, between its pair records)
+    pub bw_pairs_held: bool,
     pub bw_t: f64,
     pub bw_bg: super::bwtest::Background,
 }
