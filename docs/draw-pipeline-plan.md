@@ -1093,6 +1093,22 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   Host tests: `cadence_tests.rs`
   (`the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run`), `grant_tests.rs`
   (`the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`). Not verified on hardware.
+- **A line a second of the held fills and reads, for a unit's measurement** (`acq.cadence_log = on` in system.conf or
+  `OOS_CADENCE_LOG=1`, off by default; `hw/cadence_log.rs`): the held reads of the last second under one setting and
+  their records a read, whether the lock is on, and the means of the fill from the first record, the read after it, the
+  read planned for those records (`ReadCost::plan`), the time left to the slot when the read ended (over the reads that
+  ended by it), how far reads ended past it (over those that did) and how many, and the time from the read before to the
+  fill and to the ring's start (over the reads that had one of the same settings within a step). It is how the slack of
+  a locked step is measured (verified on the unit, 4 ch 10 us/div on the DHO924S, 2026-12-10: one read a step of some 24
+  records, 29 ms of the 30.8 ms step by `:SYSTem:PIPeline:STAGes?`, the lock's free window 816-830 records a second
+  against 742-754 locked, its pictures late). It changes nothing it logs (host tests: `cadence_log::tests`). A line
+  from the unit at 4 ch 10 us/div (verified on the unit, 2026-12-11), on standard error; all times in us, `-` where no
+  read had the value, the lock `deciding` (its trial under new settings runs), `off` or `on`:
+
+  ```
+  oos-ui hw: cadence: 34 held reads in 1015 ms, 23.9 records a read, lock on; means in us: fill 4879 read 23061 planned 23263 left to the slot 207 late 5237 (8 reads), from the read before to the fill 2835 and to the ring 2602
+  ```
+
 - **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL
   telling the time left at each look at the ring), and hands that on as soon as none fits, so its read keeps its slot
   and the batch before is published without waiting for the next read (the reference's thread never draws). A locked
