@@ -430,6 +430,8 @@ fn a_long_batch_is_played_after_the_frames_left_out_unseen_and_numbered_as_befor
     // the read leaves out what the board's rule of issue #5 leaves out unseen: frames 0 and 1 of more than four
     assert_eq!(oos_hal::dho::seq::UNREAD_OVER as usize, plan::FRAME0_CHECK_MAX_FRAMES);
     assert_eq!(oos_hal::dho::seq::UNREAD_LEAD, 2);
+    // with the rule of #5 for every long batch (`acq.frame0 = drop`): the checks of ADR 0118 read frames 0 and 1
+    plan::force_frame0_steady(Some(false));
     for grant in [5u32, 8, 21] {
         plan::force_read_lead(Some(true));
         let mut r = Run::new(grant);
@@ -465,9 +467,10 @@ fn a_long_batch_is_played_after_the_frames_left_out_unseen_and_numbered_as_befor
     r.u.borrow_mut().trace.clear();
     r.l.pass();
     assert_eq!(plays(&r.u), vec![(0, 4)], "acq.read_lead is off by default");
+    plan::force_frame0_steady(None);
 }
 
-// Break it catches (`acq.frame0 = steady`, opt-in): frames 0 and 1 of a long batch still left out unseen once its
+// Break it catches (`acq.frame0 = steady`, ADR 0118): frames 0 and 1 of a long batch still left out unseen once its
 // settings stand (65 of 777 records a second at 4 ch 10 us/div, 56 of 445 at 1 ch 100 us/div on the DHO924S,
 // 2026-12-10, where the fork keeps them); kept in the first batch after a change, which the rule of #5 is for; or the
 // switch changing a batch while it is off.
@@ -509,6 +512,30 @@ fn a_long_batch_whose_settings_stand_gives_frames_0_and_1_to_the_workers_with_ac
         assert_eq!(r.workers.feeds.lock().unwrap().last().map(|f| f.0), Some(2), "off the trigger: left out");
     }
     plan::force_frame0_steady(None);
+}
+
+// Break it catches (ADR 0118): the bound of the default (`plan::STEADY_MOST`, 128 frames) off by one, or not applied,
+// so a batch of 129 frames keeps frames 0 and 1 (the long batches of 1 ch 5 ns/div read as with acq.frame0 = drop).
+#[test]
+fn by_default_a_batch_of_128_frames_keeps_frames_0_and_1_and_one_of_129_leaves_them_out() {
+    plan::force_frame0_steady(None);
+    for (grant, first) in [(128u32, 0usize), (129, 2)] {
+        let period = 50_000_000_000;
+        let square: Box<dyn Fn(usize, f64) -> f64> =
+            Box::new(|_, t| 0.5 * (2.0 * std::f64::consts::PI * 1e5 * t).sin().signum());
+        let mut r = Run::with_scene(grant, (period, period), |m| m.trig_level = 0.0, square);
+        r.workers.fund.store(true, Relaxed);
+        r.workers.ledger.declare(Owner::Samples, 2);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            r.l.pass();
+            let (count, feed) =
+                (r.l.batch.fresh.as_ref().map(|f| f.2), r.workers.feeds.lock().unwrap().last().cloned());
+            seen.push((count, feed.map(|f| f.0)));
+        }
+        let want = vec![(Some(grant), Some(2)), (Some(grant), Some(first)), (Some(grant), Some(first))];
+        assert_eq!(seen, want, "{} frames: the count and the first frame the workers take", grant);
+    }
 }
 
 // Break it catches (ADR 0088 decision 2; draw-pipeline plan, step 3b): a fresh batch armed although the workers'

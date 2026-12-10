@@ -1,19 +1,22 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `acq.frame0 = steady` (opt-in): frames 0 and 1 of a long batch whose settings stand get the edge checks of a short
-//! batch instead of being left out unseen (issue #5, #220; docs/protocols/acquisition-start.md, "Frames 0 and 1 of a
-//! batch"). The rules, the switch, and the batch decoded on the acquisition thread of the simulated unit (ADR 0053);
-//! the batch the deposit workers take is in `grant_tests`.
+//! The checks of ADR 0118 (by default up to 128 frames, `acq.frame0 = steady` for every batch, `acq.frame0 = drop`
+//! the way back): frames 0 and 1 of a long batch whose settings stand get the edge checks of a short batch instead of
+//! being left out unseen (issue #5, #220; docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch"). The
+//! rules, the switch, and the batch decoded on the acquisition thread of the simulated unit (ADR 0053); the batch the
+//! deposit workers take is in `grant_tests`.
 
+use super::batch::{read_whole, BatchRun};
 use super::liverun::SimPort;
 use super::plan::{
-    self, batch_plan, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out_unseen, judged_as, Edge,
-    FRAME0_CHECK_MAX_FRAMES, FRAME0_KEEP, FRAME0_STEADY,
+    self, batch_plan, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out_unseen, judged_as,
+    steady_most, steady_size, Edge, FRAME0_CHECK_MAX_FRAMES, FRAME0_DROP, FRAME0_KEEP, FRAME0_STEADY, STEADY_MOST,
 };
 use super::{port::Hw, settings, Loop};
 use crate::board::{lock, HwShared, Shared};
 use crate::model::Model;
+use oos_hal::dho::seq::Settings;
 use oos_hal::dho::sim::{unit, Scene, View};
 use std::sync::{Arc, Mutex};
 
@@ -40,22 +43,52 @@ fn a_long_batch_whose_settings_stand_is_judged_as_a_short_one() {
     }
 }
 
-// Break it catches: the switch read from another key or value, taking `acq.frame0 = keep` for it (or the other way
-// round), or `acq.read_lead` leaving unread the frames it checks.
+// Break it catches (ADR 0118): the default off again or without its bound, the bound moved off 128 frames, the way back
+// read from another key or value, `acq.frame0 = steady` (all sizes) or `keep` taken for it, or `acq.read_lead` leaving
+// unread the frames a check needs.
 #[test]
-fn acq_frame0_steady_is_its_own_value_and_reads_the_whole_batch() {
-    FRAME0_STEADY.check_both_files();
+fn the_checks_hold_for_batches_up_to_128_frames_by_default_all_with_steady_none_with_drop() {
+    for f in [&FRAME0_DROP, &FRAME0_STEADY] {
+        f.check_both_files();
+    }
     let conf = |v: &str| format!("acq.frame0 = {}\n", v);
-    assert!(FRAME0_STEADY.of(None, &conf("steady")) && !FRAME0_KEEP.of(None, &conf("steady")));
-    assert!(!FRAME0_STEADY.of(None, &conf("keep")) && !FRAME0_STEADY.of(None, ""));
-    // the rule of #5 stays on with it (`frame0_drop`): `steady` is not `keep`
+    assert!(
+        !FRAME0_DROP.of(None, "") && !FRAME0_DROP.of(None, &conf("steady")) && !FRAME0_DROP.of(None, &conf("keep"))
+    );
+    assert!(FRAME0_DROP.of(None, &conf("drop")) && !FRAME0_KEEP.of(None, &conf("drop")));
+    assert!(FRAME0_STEADY.of(None, &conf("steady")) && !FRAME0_STEADY.of(None, ""));
+    // the default: the rule of #5 stays on (`frame0_drop`), the checks for batches of up to 128 frames
     assert!(frame0_drop(), "the rule of #5 is on by default");
+    assert_eq!((steady_most(), STEADY_MOST), (128, 128), "by default up to 128 frames");
+    assert!(steady_size(127) && steady_size(128) && !steady_size(129), "the bound by default");
+    plan::force_frame0_steady(Some(true));
+    assert!(steady_size(129) && steady_size(1000), "acq.frame0 = steady: every batch");
+    plan::force_frame0_steady(Some(false));
+    assert!(!steady_size(5) && steady_most() == 0, "acq.frame0 = drop: none");
     let s = settings(&Model::default(), false);
     let p = oos_hal::dho::seq::record_geometry(&s).unwrap();
     plan::force_read_lead(Some(true));
-    assert!(batch_plan(&s, &p).lead_unread, "acq.read_lead alone leaves frames 0 and 1 unread");
-    plan::force_frame0_steady(Some(true));
-    assert!(!batch_plan(&s, &p).lead_unread, "with acq.frame0 = steady they are read and checked");
+    assert!(batch_plan(&s, &p).lead_unread, "with acq.frame0 = drop acq.read_lead leaves frames 0 and 1 unread");
+    // whatever the frames planned (1 ch 100 us/div plans 447 and records some 13 a batch), by default and with
+    // `steady` every batch is read whole, as its frames 0 and 1 may be checked
+    let mut slow = Model::default();
+    for (c, ch) in slow.ch.iter_mut().enumerate() {
+        ch.on = c == 0;
+    }
+    slow.tscale = crate::model::tscales().iter().position(|&t| (t - 1e-4).abs() < 1e-7).expect("100 us/div");
+    let s2 = settings(&slow, false);
+    let p2 = oos_hal::dho::seq::record_geometry(&s2).unwrap();
+    plan::force_frame0_steady(Some(false));
+    assert!(batch_plan(&s2, &p2).lead_unread, "acq.frame0 = drop: acq.read_lead acts");
+    let planned = [batch_plan(&s, &p).frames, batch_plan(&s2, &p2).frames];
+    assert!(planned.iter().any(|&f| f as usize > STEADY_MOST), "a batch planned over the bound: {:?}", planned);
+    for steady in [None, Some(true)] {
+        plan::force_frame0_steady(steady);
+        for (s, p) in [(&s, &p), (&s2, &p2)] {
+            let b = batch_plan(s, p);
+            assert!(!b.lead_unread, "{:?}, {} frames planned: read whole for the checks", steady, b.frames);
+        }
+    }
     plan::force_frame0_steady(None);
     plan::force_read_lead(None);
 }
@@ -188,4 +221,39 @@ fn a_new_stamp_new_settings_a_configuration_or_a_disarm_start_acq_frame0_steady_
     plan::force_frame0_steady(None);
     plan::force_prearm(None);
     crate::board::policy::compress::force(None);
+}
+
+// Break it catches (review of #1120): a batch not read whole (fewer frames read than it recorded, none, or one frame
+// of a hardware average) taken as one the next batch's settings stand on, or a batch with the mask or zone unit judged
+// as standing.
+#[test]
+fn only_a_batch_read_whole_and_without_the_mask_or_zone_unit_stands() {
+    assert!(read_whole(8, 8, false), "every frame read");
+    assert!(!read_whole(8, 7, false) && !read_whole(0, 0, false), "a short read, or none");
+    assert!(!read_whole(8, 8, true), "the hardware average");
+    plan::force_frame0_steady(Some(true));
+    let s = settings(&Model::default(), false);
+    let mut run = BatchRun::default();
+    (run.stood, run.read_with) = (Some((7, 3)), Some(Settings { frames: 0, ..s.clone() }));
+    assert!(run.stands(&s, (7, 3)), "the same stamp, stops and settings");
+    assert!(!run.stands(&s, (7, 4)) && !run.stands(&s, (8, 3)), "a stop of an armed range, a new stamp");
+    let mask = oos_hal::dho::seq::HwMask {
+        ch: 0,
+        lo: vec![],
+        hi: vec![],
+        stop_on_fail: false,
+        clear: 0,
+        map: oos_hal::dho::mask::Map::default(),
+    };
+    let zone = oos_hal::dho::seq::HwZone { ch: 0, zones: vec![], clear: 0, map: oos_hal::dho::mask::Map::default() };
+    for b in [Settings { hwmask: Some(mask), ..s.clone() }, Settings { hwzone: Some(zone), ..s.clone() }] {
+        run.read_with = Some(Settings { frames: 0, ..b.clone() });
+        assert!(!run.stands(&b, (7, 3)), "the mask or zone unit judges the frames as the FPGA plays them");
+    }
+    run.read_with = Some(Settings { frames: 0, single: true, ..s.clone() });
+    assert!(!run.stands(&Settings { single: true, ..s.clone() }, (7, 3)), "SINGLE");
+    plan::force_frame0_steady(Some(false));
+    run.read_with = Some(Settings { frames: 0, ..s.clone() });
+    assert!(!run.stands(&s, (7, 3)), "acq.frame0 = drop");
+    plan::force_frame0_steady(None);
 }
