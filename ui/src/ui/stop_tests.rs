@@ -699,6 +699,8 @@ fn a_stop_view_read_again_keeps_the_trigger_of_the_last_run_picture() {
 #[test]
 fn starting_without_segments_leaves_playback_and_stop_takes_the_final_frame() {
     use super::*;
+    // the screen's own frame loop, as on the host: the deposit workers of another test must not take the records
+    let _out = crate::drawpipe::keep_out();
     let frame = |seq: u64| crate::board::Frame {
         seq,
         dt: 1e-9,
@@ -733,7 +735,7 @@ fn starting_without_segments_leaves_playback_and_stop_takes_the_final_frame() {
         }
         // a record arrives after the start: its raw frame is what STOP finishes
         shared.lock().unwrap().queue.push_back(frame(2));
-        ui.step(0.02);
+        ui.step(0.3);
         assert!(ui.stop_wants_final());
         ui.m.run = RunState::Stop;
         ui.step(0.02);
