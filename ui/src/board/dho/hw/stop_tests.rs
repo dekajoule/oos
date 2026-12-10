@@ -973,3 +973,52 @@ fn a_held_edit_before_the_first_hold_pass_leaves_no_stale_takeover() {
     }
     assert!(!lock(&l.out).status.contains("takeover"));
 }
+
+// Break it catches: RUN after a STOP with the settings unchanged, taken while the thread still read the STOP's newest
+// frame once more raw, kept the identity of the run before: that frame went into the queue after the release, as the
+// first record of the new run. A Clear during that read moves the identity the same way and discards the frame too;
+// the read still answers the STOP it was made for. The screen acts as its step does (`Source::hw_hold`, `hw_clear`).
+#[test]
+fn a_final_read_ended_after_a_run_with_unchanged_settings_or_a_clear_is_not_queued() {
+    let _workers = crate::drawpipe::keep_out();
+    super::plan::force_prearm(Some(false));
+    for clear in [false, true] {
+        let mut l = fixture();
+        let source = crate::wave::Source::Hw { shared: l.out.clone(), seen: 0 };
+        let mut m = Model::default();
+        source.hw_hold(&mut m, false, 0, false, false, |_| {});
+        l.pass();
+        let (s, p) = l.config.current.clone().unwrap();
+        source.hw_hold(&mut m, true, 1, false, false, |_| {});
+        let old = m.hw_stamp;
+        {
+            // STOP of a compressed batch: the hold reads its newest frame once more raw (`final_replay`)
+            let mut g = lock(&l.out);
+            let compressed = Settings { compress: 4, ..s };
+            l.armed.retained = Some((compressed.clone(), p, 0, old));
+            l.batch.fresh = Some((compressed, p, 1, false, old, None));
+            g.queue.clear();
+        }
+        let acted = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (screen, done) = (l.out.clone(), acted.clone());
+        l.c2h.during = Some(Box::new(move || {
+            if done.get().is_none() {
+                let (mut m, source) = (m.clone(), crate::wave::Source::Hw { shared: screen.clone(), seen: 0 });
+                match clear {
+                    true => source.hw_clear(&mut m),
+                    false => _ = source.hw_hold(&mut m, false, 2, false, false, |_| {}),
+                }
+                done.set(Some(m.hw_stamp));
+            }
+        }));
+        l.pass();
+        l.c2h.during = None;
+        let new = acted.get().expect("the screen acted during the read");
+        let g = lock(&l.out);
+        assert_ne!(new, old, "clear {clear}: a new identity published");
+        assert_eq!((g.hold, g.stamp), (clear, new), "clear {clear}");
+        assert!(g.queue.is_empty(), "clear {clear}: the frame read for the STOP queued after it: {}", g.queue.len());
+        assert_eq!(g.final_ack, 1, "clear {clear}: the read answers the STOP it was made for");
+    }
+    super::plan::force_prearm(None);
+}

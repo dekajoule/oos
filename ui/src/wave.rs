@@ -419,7 +419,9 @@ impl Source {
     }
 
     /// Publish the acquisition identity and settings before releasing RUN, under the same lock as the hold.
-    /// A changed request invalidates records already queued for the preceding settings.
+    /// A changed request invalidates records already queued for the preceding settings. A release (RUN or SINGLE after
+    /// a STOP) is a new acquisition even with the settings unchanged: it moves the stamp too, so a record of the run
+    /// before that reaches the queue after it (the STOP's final read, a batch in flight) is not taken as one of it.
     pub fn hw_hold(
         &self,
         m: &mut Model,
@@ -438,10 +440,11 @@ impl Source {
                 return g.final_ack >= req && g.queue.is_empty();
             }
             let changed = request_moved(&g, m) || (g.want.is_some() && g.needs_raw != needs_raw);
-            if changed && g.stamp == m.hw_stamp {
+            let released = g.hold && !hold;
+            if (changed || released) && g.stamp == m.hw_stamp {
                 m.hw_stamp = m.hw_stamp.wrapping_add(1);
             }
-            if (g.hold && !hold) || (!hold && g.stamp != m.hw_stamp) {
+            if released || (!hold && g.stamp != m.hw_stamp) {
                 g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
             }
             publish_hw(&mut g, m, Publish::Request);
@@ -456,11 +459,15 @@ impl Source {
         true
     }
 
-    /// The settings of `m` are not those the hardware was last asked for: the next step's `hw_hold` moves the stamp
-    /// for them (a request of the raw read aside). False off the hardware and before the first request.
+    /// The settings of `m` are not those the hardware was last asked for, or `m` runs while the hardware is still held
+    /// (a RUN the step has yet to take): the next step's `hw_hold` moves the stamp for them (a request of the raw read
+    /// aside). False off the hardware and before the first request.
     pub fn hw_request_moved(&self, m: &Model) -> bool {
         match self {
-            Source::Hw { shared, .. } => request_moved(&hw(shared), m),
+            Source::Hw { shared, .. } => {
+                let g = hw(shared);
+                request_moved(&g, m) || (g.want.is_some() && g.hold && m.run == RunState::Run)
+            }
             _ => false,
         }
     }
