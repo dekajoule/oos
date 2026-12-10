@@ -61,6 +61,7 @@ pub mod bandwidth;
 pub mod bode;
 pub mod codes;
 pub mod columns;
+pub mod counts;
 pub mod cphy;
 pub mod dcc_yard;
 pub mod decode;
