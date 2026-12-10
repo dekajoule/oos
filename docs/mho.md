@@ -438,9 +438,12 @@ start from the recordings for now. **Verified on one unit** (an MHO984, by its d
 unit of the testers. Not the default (ADR 0010): the start from the unit's own snapshot stays what `oos-mho-live` and
 the boot run.
 
-To try it, over SSH on a scope running this build (the snapshot's start can stay set up beside it):
+To try it, over SSH on a scope running this build (the snapshot's start can stay set up beside it). The start
+picks the calibration records by the model, and this build cannot read the model from the unit yet: give it once in
+`/oos/limits.conf` (the start refuses with "the model is only assumed" otherwise).
 
 ```sh
+echo "model = MHO934" >> /oos/limits.conf     # once: MHO934, MHO954, MHO984 or MHO98
 oos-mho-live --own                       # CH4 at 50 mV/div, 200 us/div, 10k points; the screen follows CH4 then
 oos-mho-live --own --scale-mv 500 --timebase-ns 1000000 --depth 100000   # another first setting
 echo "" > /oos/mho-own-start             # the own start at every boot instead of the snapshot's (rm to go back)
