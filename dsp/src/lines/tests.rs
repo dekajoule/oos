@@ -157,3 +157,18 @@ fn points_that_are_not_those_of_the_plan_take_the_reference() {
         run(reference, &plan, &[0.5; 50], rows, (0, 20), 200)
     );
 }
+
+// Break it catches: a picture without rows (or one row) that gets a span: the bound of the rows is `hi - 1`, which is
+// -1 for no rows, so that nothing lies inside.
+#[test]
+fn a_picture_without_rows_has_no_spans() {
+    let xs: Vec<f32> = (0..40).map(|k| k as f32 * 0.4).collect();
+    let plan = plan_of(&xs);
+    // every point on row 0
+    let rows = Rows { cy: 0.0, offset: 0.0, k_y: 1.0 };
+    let v = [0.0f32; 40];
+    for f in [reference, planned] {
+        assert!(run(f, &plan, &v, rows, (0, 20), 0).is_empty());
+        assert_eq!(run(f, &plan, &v, rows, (0, 2), 1), [(0, 0, 0), (1, 0, 0)]);
+    }
+}

@@ -259,7 +259,7 @@ pub fn planned(plan: &Plan, v: &[f32], rows: Rows, cols: (i32, i32), hi: i32, ou
 
 /// The spans of the runs for the finite rows `y` (see `planned`).
 fn spans(runs: &Runs, y: &[f32], (c_lo, c_hi): (i32, i32), hi: i32, out: &mut Vec<Span>) {
-    let top = hi.saturating_sub(1);
+    let top = hi - 1;
     let none = (i32::MAX, i32::MIN);
     // the piece of the crossing before the run, in the run's column
     let mut enter = none;
