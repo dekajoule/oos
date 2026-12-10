@@ -12,10 +12,18 @@ use oos_dsp::kernels::{grid_place, PHASES, POS_BITS, TAPS};
 
 /// The table of this board.
 #[cfg(target_arch = "aarch64")]
-pub static KERNELS: Kernels =
-    Kernels { min_max, word_extremes, lane_extremes, correct_lane, grid16_fixed, ..oos_dsp::kernels::REFERENCE };
+pub static KERNELS: Kernels = Kernels {
+    min_max,
+    word_extremes,
+    lane_extremes,
+    correct_lane,
+    grid16_fixed,
+    line_spans: oos_dsp::lines::planned,
+    ..oos_dsp::kernels::REFERENCE
+};
 #[cfg(not(target_arch = "aarch64"))]
-pub static KERNELS: Kernels = Kernels { correct_lane, ..oos_dsp::kernels::REFERENCE };
+pub static KERNELS: Kernels =
+    Kernels { correct_lane, line_spans: oos_dsp::lines::planned, ..oos_dsp::kernels::REFERENCE };
 
 /// Specialise the native interleave widths once per record, not once per sample.
 fn correct_lane(w: &mut [u16], stride: usize, lane: usize, offsets: &[i32; 8]) {
@@ -508,6 +516,88 @@ mod tests {
                 assert!(bad.is_none(), "len {} grid {x0} + k * {step}: {bad:?}", v.len());
             }
         }
+    }
+
+    // Break it catches: the board's lines kernel giving other spans than the reference for a view where the plan
+    // applies (small and large steps, the edges of the picture, bands) or where it must hand over (a skipped column, a
+    // gap, a huge row). The cases in `oos_dsp::lines` are the wide ones; these run through the table the pipeline calls.
+    #[test]
+    fn line_spans_equals_its_reference() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut seen = 0;
+        for step in [0.05f32, 0.27, 0.95, 1.5] {
+            for (cols, hi) in [((0, 970), 448), ((243, 486), 448), ((0, 2), 448), ((960, 970), 3)] {
+                for kind in 0..4 {
+                    let n = 3600;
+                    let mut x = -2.5f32;
+                    let xs: Vec<f32> = (0..n)
+                        .map(|_| {
+                            x += step * next();
+                            x
+                        })
+                        .collect();
+                    let floors: Vec<i32> = xs.iter().map(|x| x.floor() as i32).collect();
+                    let plan = oos_dsp::lines::Plan::new(&xs, &floors);
+                    let v: Vec<f32> = (0..n)
+                        .map(|k| match kind {
+                            0 => 1.7 * (k as f32 * 0.05).sin(),
+                            1 => {
+                                if k % 7 < 3 {
+                                    2.0
+                                } else {
+                                    -2.0
+                                }
+                            }
+                            2 if k % 97 == 5 => f32::NAN,
+                            2 => next() * 8.0 - 4.0,
+                            _ if k % 211 == 9 => 5e30,
+                            _ => next() * 8.0 - 4.0,
+                        })
+                        .collect();
+                    let rows = oos_dsp::lines::Rows { cy: hi as f32 / 2.0, offset: -0.37, k_y: 56.0 };
+                    let (mut want, mut got) = (Vec::new(), Vec::new());
+                    (REFERENCE.line_spans)(&plan, &v, rows, cols, hi, &mut want);
+                    (KERNELS.line_spans)(&plan, &v, rows, cols, hi, &mut got);
+                    assert!(want == got, "step {step} cols {cols:?} kind {kind}");
+                    seen += want.len();
+                }
+            }
+        }
+        assert!(seen > 10_000, "{seen} spans compared");
+    }
+
+    // Timing guard (tools/perf-guard.sh): the board's lines kernel against the reference on a sparse screen record
+    // (3600 points over 970 columns, a noisy sine and a square edge now and then).
+    #[test]
+    #[ignore]
+    fn perf_guard_line_spans() {
+        let n = 3600;
+        let xs: Vec<f32> = (0..n).map(|k| k as f32 * 970.0 / n as f32).collect();
+        let floors: Vec<i32> = xs.iter().map(|x| x.floor() as i32).collect();
+        let plan = oos_dsp::lines::Plan::new(&xs, &floors);
+        let v: Vec<f32> = (0..n).map(|k| 1.5 * (k as f32 * 0.02).sin() + 0.02 * (k as f32 * 7.3).cos()).collect();
+        let rows = oos_dsp::lines::Rows { cy: 224.0, offset: 0.0, k_y: 56.0 };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let (old, new) = crate::perfguard::best_pair(
+            crate::perfguard::ROUNDS,
+            300,
+            || {
+                a.clear();
+                (REFERENCE.line_spans)(&plan, &v, rows, (0, 970), 448, &mut a);
+            },
+            || {
+                b.clear();
+                (KERNELS.line_spans)(&plan, &v, rows, (0, 970), 448, &mut b);
+            },
+        );
+        std::hint::black_box((&a, &b));
+        let r = new.as_secs_f64() / old.as_secs_f64();
+        println!("line_spans {n} points: reference {old:?}, board {new:?} (ratio {r:.2})");
+        assert!(r <= 0.8, "the board's lines kernel must keep its gain: ratio {r:.2}");
     }
 
     // Timing guard (tools/perf-guard.sh): the board's grid against the reference on the sparse views' grids, one

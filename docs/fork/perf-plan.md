@@ -293,6 +293,18 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   sample. The same bits as the reference (`grid16_fixed_equals_its_reference_bit_for_bit`). Host (M1, 3600 points):
   5.1 -> 2.9 us at 5 ns/div, 6.0 -> 3.4 us at 50 ns/div, 10.9 -> 5.0 us at 0.69 samples a point; not yet measured on
   the unit.
+  The lines of the 3600 points are the kernel `kernels::line_spans` (`oos_dsp::lines`, ADR 0083) since 2026-12-10: at
+  4 channels and 5 ns/div the drawing of a record was 86 % of the sparse path on the host (M-series, release, per
+  record of four channels: decode 0.26 us, interpolation 12 us, `draw_ex` 79 us, of it 12.7 us a channel in the
+  geometry of `trace_lines`: a branchy walk over all points with a division, four clamps and two roundings at each of
+  the 970 column crossings, all depending on the view and not on the record). The board's version works from a plan
+  of the view kept with the point columns (the runs of points of each column, the fractions of each crossing):
+  the rows in one pass, one min/max a run, the two pieces of a crossing from the planned fractions. The same spans for
+  every input (`the_planned_spans_are_the_reference_spans`, `line_spans_equals_its_reference`; the reference is the
+  per-point walk, moved into `oos-dsp`); it hands over to the reference where a crossing skips a column or a row is
+  not finite or beyond 1e30. Host: the kernel 12.6 -> 7.6 us a channel (`perf_guard_line_spans`), the four channels'
+  `draw_ex` 79 -> 39 us and the record 91 -> 51 us. Not measured on the unit: the division and the branches it
+  removes are not cheaper on an A53, so a gain there is expected, not known.
 - 1, batch pipeline (`drawpipe.rs`), the only draw path of the hardware since 2026-11-18 (ADR 0059; the default since
   2026-11-16, ADR 0029). Until then `acq.pipeline` in system.conf, `OOS_PIPELINE`, Acquire > Draw path and
   `:SYSTem:PIPeline` chose between it and the frames path (every frame through the UI queue, the workers off), which the
