@@ -234,7 +234,7 @@ fn full_eye_owns_plot_input_and_keeps_close_clear_of_the_corner_button() {
 }
 
 #[test]
-fn stop_replay_keeps_capture_mode_and_clear_rejects_old_pairs() {
+fn clear_discards_pending_and_late_pair_replays() {
     let shared: crate::board::HwShared = Default::default();
     let mut u = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
     u.m.acq = AcqMode::Normal;
@@ -259,7 +259,7 @@ fn stop_replay_keeps_capture_mode_and_clear_rejects_old_pairs() {
         g.final_ack = g.final_req;
     }
     u.step(0.05);
-    u.m.acq = AcqMode::Average;
+    u.adjust(Item::HScale, -1);
     u.step(0.05);
     {
         let mut g = shared.lock().unwrap();
@@ -269,16 +269,24 @@ fn stop_replay_keeps_capture_mode_and_clear_rejects_old_pairs() {
     u.step(0.05);
     let pic = u.stop_picture().unwrap();
     assert_eq!(pic.raw.as_ref().unwrap().frame.seq, 2);
-    assert!(pic.pairs && !pic.point_sampled, "the view retains the captured envelope");
+    assert!(pic.pairs && !pic.point_sampled, "the replay supplies an envelope");
     let (view, stamp) = {
-        let g = shared.lock().unwrap();
+        let mut g = shared.lock().unwrap();
+        assert!(g.keep_replay(crate::board::Frame { fixed_ti: Some(6250.0), ..frame(3) }));
+        assert!(g.replay.is_some());
         (g.stop_view.unwrap(), g.stamp)
     };
     u.clear_display();
     {
         let mut g = shared.lock().unwrap();
-        g.replay = Some(crate::board::Replay::new(view, stamp, crate::board::Kept::new(frame(3)).unwrap()));
+        assert_ne!(g.stamp, stamp);
+        assert!(g.replay.is_none());
+        assert!(g.stop_view.is_none());
+        // A read already in flight may complete after CLEAR, even for the same view.
+        g.replay = Some(crate::board::Replay::new(view, stamp, crate::board::Kept::new(frame(4)).unwrap()));
     }
+    assert!(u.src.hw_stop(Some(view)).is_none());
+    assert!(shared.lock().unwrap().replay.is_none());
     u.step(0.05);
     assert!(u.stop_picture().is_none() && u.last[0].is_none());
 }
