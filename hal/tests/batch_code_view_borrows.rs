@@ -50,7 +50,7 @@ fn batch_payload_and_code_map_keep_the_native_words() {
             let stride = frame.div_ceil(8) * 8;
             let mut wire = vec![0xff; RECORDS * stride];
             for (record, slot) in wire.chunks_exact_mut(stride).enumerate() {
-                for (i, word) in slot[..frame].chunks_exact_mut(2).enumerate() {
+                for (i, word) in slot[..frame].as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     word.copy_from_slice(&native_code(record, i / ratio, i % ratio).to_le_bytes());
                 }
             }
@@ -83,7 +83,7 @@ fn batch_payload_and_code_map_keep_the_native_words() {
                 assert_eq!(map.word[channel], lane, "mask {mask:#x}, channel {channel}");
                 if let Some(lane) = lane {
                     for (record, payload) in bytes.chunks_exact(frame).enumerate() {
-                        let words = payload.chunks_exact(2).skip(lane).step_by(map.ratio);
+                        let words = payload.as_chunks::<2>().0.iter().skip(lane).step_by(map.ratio);
                         assert_eq!(words.len(), points);
                         for (point, word) in words.enumerate() {
                             assert_eq!(u16::from_le_bytes([word[0], word[1]]), native_code(record, point, lane));
