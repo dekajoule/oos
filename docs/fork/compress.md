@@ -81,7 +81,7 @@ All of these (`board::policy::compress::allowed`, `hw::live_compress`):
   carries it (2 bytes a sample of each played channel x the sample rate above `READ_BOUND_BYTES_PER_S`, 200 MB/s), or
   the raw record is longer than the frame checks decode (`CHECKED_POINTS_MAX`, 100 k points per channel).
 
-Why `K_MIN` is 3 (since 2026-12-09, the maintainer's decision from the run below; 12 before): a compressed batch has
+Why `K_MIN` is 3 ([ADR 0114](../adr/hardware/0114-the-live-compression-floor-is-3-for-short-records.md); since 2026-12-09, the maintainer's decision from the run below; 12 before): a compressed batch has
 costs a raw one has not. It is not armed ahead (`acq.prearm`, see "What stays raw"), its newest frame is read a second
 time raw every `RAW_PERIOD`, and the FPGA still plays every sample of the record (assumed); only the payload shrinks,
 by k. On the DHO924S (2026-12-07, Dots Auto, free-running, the whole record played, records used per second with

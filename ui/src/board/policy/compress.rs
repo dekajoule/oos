@@ -20,7 +20,8 @@ pub const SCREEN_COLUMNS: f64 = 1000.0;
 /// 2026-12-07 (free-running, the whole record played) had lost 20 % at k 3, hence the floor of 12 until then. Not yet
 /// measured with this floor: the other short records of k 3 to 11 (1 ch 2 us/div, 2 ch 2 us/div, the fine time base),
 /// 4 channels, and k 3 with `acq.play_window = off`. A large raw frame has its own floor (`K_MIN_LARGE`, `k_min`). A
-/// factor above 1 also needs `gains`, and Dots On never compresses (`allowed`).
+/// factor above 1 also needs `gains`, and Dots On never compresses (`allowed`). The floor is the owner's decision of
+/// 2026-12-09 for speed, with those views unmeasured: ADR 0114; `acq.compress.k_min = 12` gives the old floor back.
 pub const K_MIN: u32 = 3;
 /// Smallest factor for a record whose raw frames are large (`LARGE_FRAME_BYTES`): there a raw batch holds few frames,
 /// each with the batch's fixed costs, and the factor buys frames per read. The fork's release v0.2.2 compressed 4 ch
@@ -224,7 +225,8 @@ impl Floors {
 /// Smallest factor a setting can ask for: a point stands for at least 2 samples (`k_for` never goes below it).
 pub const K_SET_MIN: u32 = 2;
 
-/// The floors in force (`floors_from`), read once. A setting that is no whole number is named on stderr and ignored.
+/// The floors in force (`floors_from`), read once. `main` reads them at the start, so a setting that is no whole number
+/// is named on stderr there and ignored.
 pub fn floors() -> Floors {
     static F: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
     *F.get_or_init(|| {
