@@ -273,14 +273,17 @@ const realSetInterval = setInterval;
 global.setInterval = () => 0;
 vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
 // wait for the events, not for a time: the loop has made its requests when the log says so
-const until = (done, then) => { const t = setInterval(() => { if (done()) { clearInterval(t); then(); } }, 5); };
+const until = (step, done, then) => {
+  const guard = setTimeout(() => { console.error(`timed out waiting for ${step}`); process.exit(1); }, 60000);
+  const t = setInterval(() => { if (done()) { clearInterval(t); clearTimeout(guard); then(); } }, 5);
+};
 global.setInterval = realSetInterval;
-until(() => log.length >= 2, () => {
+until('initial picture requests', () => log.length >= 2, () => {
   const first = log.slice(), inm0 = inm.slice(), cls0 = [el('fp').className, el('fb').className];
   let err = '';
   try { setfmt('bmp'); } catch (e) { err = String(e); }
   const mark = log.length;
-  until(() => log.length >= mark + 2, () => {
+  until('picture requests after format change', () => log.length >= mark + 2, () => {
     console.log(JSON.stringify({ first, inm0, cls0, cls1: [el('fp').className, el('fb').className], after: log.slice(mark), inm1: inm.slice(mark), store, err }));
     process.exit(0);
   });

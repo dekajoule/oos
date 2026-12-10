@@ -1315,6 +1315,8 @@ its own frames, and the Dots of the zoom in bands with the main Dots (step 7's b
 
 ## Open questions
 
+- How to present pipeline counters on the web page. Experimental SCPI counter formats already exist; the page
+  currently displays its own received pictures per second.
 - How a record covering only part of the screen balances across bands.
 - Whether lines and Dots share one plane once the Dots bound is measured.
 - Margins of the deadline, and how fast the measured draw time follows a changed signal.
