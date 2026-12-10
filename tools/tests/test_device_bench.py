@@ -23,6 +23,18 @@ STATE = ("fps 29.9 frames 1623 records 270 run Run status Auto t 56.4 step 2.2 m
          "present 0.0 ms pipeline Batch interp Exact acquired 289 used 281 dropped 7 measured 0 compress k 1")
 
 
+
+def pipeline_answers(n):
+    """The answers of `:SYST:PIP:COUN?`, `STAG?` and `PICT?` at the `n`th reading, as public OOS formats them: 500
+    frames acquired between two readings, 100 reads of 5 frames and 4 MB."""
+    count = f"{1000 + 500 * n},{980 + 500 * n},10,0,0,10,0,0,0,10,0"
+    stages = (f"STEP,{30 * n},4.000E-3,8.000E-3,2.000E-3,4.000E-3;REND,{30 * n},9.9E37,9.9E37,9.9E37,9.9E37;"
+              f"READ,{100 * n},1.000E-3,2.000E-3,5.000E-4,1.000E-3;PAYL,{100 * n},{500 * n},{4_000_000 * n}")
+    pictures = (f"{30 * n},2,0,0,0,{30 * n},1.600E-2,3.200E-2,{30 * n},{480 * n},{7680 * n},12,16,20,0,"
+                f"{28 * n},{448 * n},{7168 * n}")
+    return {":SYST:PIP:COUN?": count, ":SYST:PIP:STAG?": stages, ":SYST:PIP:PICT?": pictures}
+
+
 class Clock:
     def __init__(self):
         self.now = 0.0
@@ -86,7 +98,7 @@ class BenchLink:
     (once) brings a Ctrl-C (SIGINT) before the scope takes it."""
 
     def __init__(self, states, sweeps=(), errors=None, setup=None, refuse=(), absent=(), drop=None, interrupt=(),
-                 connections=None):
+                 connections=None, pipelines=None):
         self.states = iter(states)
         self.sweeps = iter(sweeps)
         self.errors = errors or {}
@@ -99,6 +111,9 @@ class BenchLink:
         self.starts = []
         self.commands, self.out, self.queue = [], [], []
         self.measuring = self.dead = False
+        # the answers of the pipeline queries, one dict a reading (`pipeline_answers` by default); a missing key is a
+        # query the scope does not know
+        self.pipelines, self.readings = pipelines, 0
 
     def connect(self, *args, **kwargs):
         if self.connections is not None and self.connected >= self.connections:
@@ -181,6 +196,15 @@ class BenchLink:
             if counts is not None and counts[1] is not None:
                 counters += f" used {counts[1]} dropped 0"
             return STATE.replace("acquired 289 used 281 dropped 7", counters)
+        if command.startswith(":SYST:PIP:"):
+            if command == bench.PIPELINE[0][0]:
+                self.readings += 1
+            answers = (self.pipelines[self.readings - 1] if self.pipelines is not None
+                       else pipeline_answers(self.readings - 1))
+            if command not in answers:
+                self.queue.append('-113,"Undefined header"')
+                return '-113,"Undefined header"'
+            return answers[command]
         if command in self.state:
             return self.state[command]
         return {"*IDN?": "OOS,DHO804,,test", "*OPC?": "1", ":ACQ:SRAT?": "1250000000", ":ACQ:MDEP?": "1000"}[command]
@@ -195,6 +219,19 @@ class BenchLink:
     def query(self, command):
         self.send(command)
         return self.reply(what=repr(command)).decode().strip()
+
+
+class FixedLink:
+    """A scope that answers each query with fixed text and has no errors: for one pipeline reading."""
+
+    def __init__(self, answers):
+        self.answers, self.out = answers, []
+
+    def send(self, command):
+        self.out.append('0,"No error"' if command == ":SYST:ERR?" else self.answers[command])
+
+    def reply(self, what=None):
+        return self.out.pop(0).encode()
 
 
 def restore_part(commands):
@@ -329,7 +366,9 @@ class Bench(unittest.TestCase):
         completed = result["views"]["1ch-1us"]
         self.assertEqual(len(completed["runs"]), 2)
         self.assertEqual(completed["summary"]["used_s"]["median"], 1.5)
-        self.assertEqual(result["failure"]["completed_runs"], completed["runs"][:1])
+        # the views' pipeline readings differ in time and count; their rates are alike
+        without = lambda runs: [{k: v for k, v in r.items() if k != "pipeline"} for r in runs]  # noqa: E731
+        self.assertEqual(without(result["failure"]["completed_runs"]), without(completed["runs"][:1]))
 
     def test_triggered_preserves_results_and_restores_after_a_failed_reply(self):
         counts = [(40, 35), (41, 36), (43, 37), (44, 38)]
@@ -744,6 +783,175 @@ class Bench(unittest.TestCase):
         self.assertEqual(result["display"], "AUTO")
         self.assertIn(":DISP:TYPE VECT", settings(restore_part(commands)), "the user's waveform type comes back")
         self.assert_cleanup(commands)
+
+    def test_the_pipeline_answers_parse_by_their_formats(self):
+        answers = pipeline_answers(2)
+        count = bench.parse_count(answers[":SYST:PIP:COUN?"])
+        self.assertEqual((count["acquired"], count["used"], count["dropped"], count["in_flight"]), (2000, 1980, 10, 10))
+        stages = bench.parse_stages(answers[":SYST:PIP:STAG?"])
+        self.assertEqual(stages["PAYL"], {"reads": 200, "frames": 1000, "bytes": 8_000_000})
+        self.assertEqual(stages["STEP"], {"count": 60, "p50": 4e-3, "p99": 8e-3, "cpu_p50": 2e-3, "cpu_p99": 4e-3})
+        self.assertIsNone(stages["REND"]["p50"], "9.9E37: nothing timed, not a time")
+        pictures = bench.parse_pictures(answers[":SYST:PIP:PICT?"])
+        self.assertEqual(len(pictures), 18)
+        self.assertEqual((pictures["new"], pictures["latency_p50"], pictures["on_time_records_squared"]),
+                         (60, 1.6e-2, 14336))
+        self.assertIsNone(bench.parse_pictures(answers[":SYST:PIP:PICT?"].replace("1.600E-2", "9.9E37"))["latency_p50"])
+
+    def test_every_field_of_the_pictures_answer_lands_under_its_name(self):
+        # eighteen distinct values, in the order of docs/scpi.md: a field named for its neighbour shows here
+        values = [str(i) for i in range(1, 19)]
+        values[6], values[7] = "0.007", "0.008"
+        got = bench.parse_pictures(",".join(values))
+        self.assertEqual(list(got), list(bench.PICTURE_FIELDS))
+        want = {"new": 1, "late": 2, "no_batch": 3, "blank": 4, "unknown": 5, "latency_count": 6, "latency_p50": 0.007,
+                "latency_p99": 0.008, "pictures": 9, "records": 10, "records_squared": 11, "min": 12, "median": 13,
+                "max": 14, "held_short": 15, "on_time_pictures": 16, "on_time_records": 17,
+                "on_time_records_squared": 18}
+        self.assertEqual(got, want)
+        counts = bench.parse_count(",".join(str(i) for i in range(1, 12)))
+        self.assertEqual(counts, dict(zip(bench.COUNT_FIELDS, range(1, 12))))
+
+    def test_a_level_may_fall_between_two_readings_a_counter_may_not(self):
+        first, later = bench.read_pipeline(FixedLink(pipeline_answers(1))), bench.read_pipeline(
+            FixedLink(pipeline_answers(2)))
+        self.assertEqual(bench.went_back(first, later), [])
+        # the levels of the last pictures and the pictures in flight fall legitimately
+        lower = copy.deepcopy(later)
+        lower["pictures"].update(min=1, median=2, max=3, latency_p50=1e-3, latency_p99=2e-3)
+        lower["count"]["in_flight"] = 0
+        self.assertEqual(bench.went_back(first, lower), [])
+        # a counter that falls is a restart or a broken counter
+        for group, name in (("count", "acquired"), ("pictures", "on_time_records"), ("pictures", "held_short")):
+            broken = copy.deepcopy(later)
+            broken[group][name] = first[group][name] - 1
+            self.assertEqual(len(bench.went_back(first, broken)), 1, name)
+            self.assertIn(f"{group}.{name} went back", bench.went_back(first, broken)[0])
+
+    def test_a_value_below_one_keeps_three_decimals(self):
+        self.assertEqual(bench.fmt({"median": 0.04, "low": 0.04, "high": 0.04}), "0.040")
+        self.assertEqual(bench.fmt({"median": 1.25, "low": 1.25, "high": 1.25}), "1.2")
+        self.assertEqual(bench.fmt({"median": 1234.0, "low": 1234.0, "high": 1234.0}), "1,234")
+        self.assertEqual(bench.short(0.0432), 0.043)
+        self.assertEqual(bench.short(12.34), 12.3)
+
+    def test_an_unparsable_pipeline_answer_is_refused(self):
+        answers = pipeline_answers(1)
+        for parse, text in ((bench.parse_count, "1,2,3"), (bench.parse_count, answers[":SYST:PIP:COUN?"] + ",4"),
+                            (bench.parse_count, answers[":SYST:PIP:COUN?"].replace("1500", "-1")),
+                            (bench.parse_count, answers[":SYST:PIP:COUN?"].replace("1500", "1.5e3")),
+                            (bench.parse_stages, "STEP,1,1E-3,1E-3,1E-3,1E-3"),
+                            (bench.parse_stages, answers[":SYST:PIP:STAG?"].replace("PAYL,100,", "PAYL,100,x")),
+                            (bench.parse_stages, answers[":SYST:PIP:STAG?"].replace("4.000E-3", "fast", 1)),
+                            (bench.parse_stages, "PAYL,1,2"),
+                            (bench.parse_pictures, answers[":SYST:PIP:PICT?"].rsplit(",", 3)[0]),
+                            (bench.parse_pictures, answers[":SYST:PIP:PICT?"].replace("1.600E-2", "-1"))):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse(text)
+
+    def test_each_run_stores_the_pipeline_before_and_after_and_the_link_it_used(self):
+        status, result, output, diagnostic, commands = self.fixture([(40, 35), (41, 36), (43, 37), (44, 38)])
+        self.assertEqual((status, diagnostic), (0, ""))
+        r = result["views"]["1ch-1us"]["runs"][0]
+        before, after = r["pipeline"]["before"], r["pipeline"]["after"]
+        self.assertEqual((before["count"]["acquired"], after["count"]["acquired"]), (1000, 1500))
+        self.assertEqual((before["stages"]["PAYL"]["bytes"], after["stages"]["PAYL"]["bytes"]), (0, 4_000_000))
+        self.assertEqual((before["pictures"]["new"], after["pictures"]["new"]), (0, 30))
+        dt = after["t"] - before["t"]
+        self.assertGreater(dt, 0)
+        self.assertAlmostEqual(r["payload_bytes_s"], 4_000_000 / dt)
+        self.assertAlmostEqual(r["reads_s"], 100 / dt)
+        self.assertAlmostEqual(r["records_s"], 500 / dt)
+        self.assertEqual(bench.LINK_BYTES_S, 500_000_000, "PCIe Gen1 x2 as negotiated, nominal 500 MB/s")
+        self.assertAlmostEqual(r["link_share"], r["payload_bytes_s"] / 5e8)
+        self.assertEqual(r["pipeline_errors"], [])
+        self.assertAlmostEqual(result["views"]["1ch-1us"]["summary"]["link_share"]["median"], r["link_share"])
+        for field in bench.COMPARED:
+            self.assertIn(field, output, "the progress line of the view shows it")
+        self.assert_cleanup(commands)
+
+    def test_both_blind_time_estimates_come_from_the_applied_sample_count_and_rate(self):
+        # the plan's example: 100 kpts at 2.5 MSa/s span 40 ms
+        b = bench.blind_time(20.0, 10.0, "100000", "2.5E+06")
+        self.assertAlmostEqual(b["span_s"], 0.04)
+        self.assertAlmostEqual(b["acq_blind"], 0.2)
+        self.assertAlmostEqual(b["shown_blind"], 0.6)
+        self.assertAlmostEqual(bench.blind_time(50.0, 50.0, "100000", "2.5E+06")["acq_blind"], -1.0,
+                               msg="not clamped: overlapping records show")
+        for samples, rate in (("?", "2.5E+06"), ("100000", "0"), (None, None), ("100000", "9.9E37x")):
+            with self.subTest(samples=samples, rate=rate):
+                self.assertEqual(bench.blind_time(20.0, 10.0, samples, rate),
+                                 {"span_s": None, "acq_blind": None, "shown_blind": None})
+        status, result, _, _, _ = self.fixture([(40, 35), (41, 36), (43, 37), (44, 38)])
+        r = result["views"]["1ch-1us"]["runs"][0]
+        self.assertAlmostEqual(r["span_s"], 1000 / 1.25e9, msg="the fake's :ACQ:MDEP? over :ACQ:SRAT?")
+        self.assertEqual((r["acquired"], r["used"]), (4, 3))
+        self.assertAlmostEqual(r["acq_blind"], 1 - r["acq_s"] * r["span_s"])
+        self.assertAlmostEqual(r["shown_blind"], 1 - r["used_s"] * r["span_s"])
+        self.assertAlmostEqual(r["interval_s"], 4 / r["acq_s"])
+
+    def test_a_sample_count_that_changes_in_the_interval_gives_no_estimate(self):
+        a, b = {"t": 0.0, "acq": 0, "used": 0}, {"t": 2.0, "acq": 40, "used": 20}
+        reading = lambda n: dict(bench.read_pipeline(FixedLink(pipeline_answers(n))))  # noqa: E731
+        out = bench.pipeline({"acq_s": 20.0, "used_s": 10.0}, a, b, reading(0), reading(1), ("100000", "2.5E+06"),
+                             ("200000", "2.5E+06"))
+        self.assertEqual((out["acq_blind"], out["shown_blind"]), (None, None))
+        self.assertIn("sample count and rate changed in the interval", out["pipeline_errors"][0])
+        self.assertIsNotNone(out["payload_bytes_s"], "the link's rates do not depend on it")
+
+    def test_a_missing_query_or_a_counter_going_back_is_absent_and_stated_never_zero(self):
+        first, later = pipeline_answers(0), pipeline_answers(1)
+        cases = {
+            "refused": ([first, {k: v for k, v in later.items() if k != ":SYST:PIP:STAG?"}],
+                        ":SYST:PIP:STAG? refused"),
+            "unparsable": ([first, dict(later, **{":SYST:PIP:STAG?": "PAYL,1"})], ":SYST:PIP:STAG? unparsable"),
+            "back": ([later, dict(first, **{":SYST:PIP:STAG?": first[":SYST:PIP:STAG?"]})],
+                     "stages.PAYL.reads went back from 100 to 0"),
+        }
+        for name, (readings, reason) in cases.items():
+            with self.subTest(name):
+                link = BenchLink([(40, 35), (41, 36), (43, 37), (44, 38)], pipelines=readings)
+                status, result, _, diagnostic, commands = self.fixture([], link=link)
+                self.assertEqual(status, 0)
+                r = result["views"]["1ch-1us"]["runs"][0]
+                for key in ("payload_bytes_s", "reads_s", "records_s", "link_share"):
+                    self.assertIsNone(r[key], key)
+                self.assertIsNone(result["views"]["1ch-1us"]["summary"]["link_share"])
+                self.assertTrue(any(reason in e for e in r["pipeline_errors"]), r["pipeline_errors"])
+                self.assertIn(f"device-bench: 1ch-1us: {reason}", diagnostic)
+                self.assertIsNotNone(r["acq_blind"], "the estimates come from the state line, not these queries")
+                self.assert_cleanup(commands)
+        link = BenchLink([(40, 35), (41, 36), (43, 37), (44, 30)])
+        _, result, _, diagnostic, _ = self.fixture([], link=link)
+        r = result["views"]["1ch-1us"]["runs"][0]
+        self.assertEqual((r["used"], r["shown_blind"]), (None, None))
+        self.assertIn("used counter of :SYST:STAT? went back by 5", diagnostic)
+
+    def test_results_without_the_pipeline_fields_still_compare_and_check(self):
+        old = run("old", v={"pics_s": 30.0, "used_s": 3600, "step_ms": 5.0, "opc_ms": 1.0})
+        new = run("new", v={"pics_s": 30.0, "used_s": 3600, "step_ms": 5.0, "opc_ms": 1.0, "link_share": 0.2})
+        new["views"]["v"]["summary"]["acq_blind"] = None
+        for a, b in ((old, new), (new, old)):
+            status, output, _ = self.offline(["--compare", "a", "b"], a=a, b=b)
+            self.assertEqual(status, 0)
+            self.assertIn("(1.00x)", output)
+            status, output, _ = self.offline(["--check", "a", "--baseline", "b"], a=a, b=b)
+            self.assertEqual((status, output.strip()), (0, "device-bench: 0 steps back against " + output.split()[-1]))
+
+    def test_the_comparison_of_two_new_results_shows_the_new_fields(self):
+        def new(label, **f):
+            return run(label, v=dict({"pics_s": 30.0, "used_s": 3600, "step_ms": 5.0, "opc_ms": 1.0}, **f))
+        # equal in the old fields, different in the new ones
+        a = new("a", payload_bytes_s=4e6, reads_s=100.0, records_s=1000.0, link_share=0.04, acq_blind=0.2,
+                shown_blind=0.6)
+        b = new("b", payload_bytes_s=8e6, reads_s=300.0, records_s=2000.0, link_share=0.08, acq_blind=0.1,
+                shown_blind=0.3)
+        status, output, _ = self.offline(["--compare", "a", "b"], a=a, b=b)
+        self.assertEqual(status, 0)
+        for cell in ("payload_bytes_s a / b", "reads_s a / b", "records_s a / b", "1000.0 / 2000.0 (2.00x)", "4000000.0 / 8000000.0 (2.00x)", "100.0 / 300.0 (3.00x)", "0.04 / 0.08 (2.00x)", "0.2 / 0.1 (0.50x)",
+                     "0.6 / 0.3 (0.50x)"):
+            self.assertIn(cell, output)
+        self.assertNotIn("0.0 / 0.1", output, "a share of 0.04 does not round to 0.0")
 
     def test_rates_are_counts_over_the_time_between(self):
         a = {"t": 10.0, "frames": 100, "used": 1000, "acq": 2000, "dropped": 50}
