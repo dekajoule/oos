@@ -18,9 +18,16 @@ fn degenerate_records_match_the_per_record_reference() {
         for column in [0, WIDTH / 2, WIDTH - 1] {
             for stride in [1, 4] {
                 for lane in 0..stride {
-                    for y_per_volt in [-1.5, 1.5] {
-                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        let words = vec![24 + ((seed >> 24) % 17) as u16; len * stride];
+                    // the last group is full, or cut right after the selected lane (a one-sample record of a later lane)
+                    let tails = if lane + 1 == stride { vec![stride] } else { vec![stride, lane + 1] };
+                    for (tail, y_per_volt) in tails.into_iter().flat_map(|t| [-1.5, 1.5].map(|y| (t, y))) {
+                        // every word has its own code, so a read from the wrong lane draws another picture
+                        let words: Vec<u16> = (0..if len == 0 { 0 } else { (len - 1) * stride + tail })
+                            .map(|_| {
+                                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                24 + ((seed >> 24) % 17) as u16
+                            })
+                            .collect();
                         let codes = Codes { words: &words, stride, lane };
                         let map =
                             Projection { ti: 0.0, x0: column as f64 + 0.25, x_per_sample: 2.0, y_per_volt, y0: 6.0 };
@@ -42,7 +49,7 @@ fn degenerate_records_match_the_per_record_reference() {
                         assert_eq!(expected.iter().filter(|&&pixel| pixel).count(), len);
                         assert_eq!(
                             actual, expected,
-                            "len={len}, column={column}, stride={stride}, lane={lane}, map={map:?}"
+                            "len={len}, column={column}, stride={stride}, lane={lane}, tail={tail}, map={map:?}"
                         );
                     }
                 }
