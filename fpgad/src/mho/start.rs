@@ -3,10 +3,12 @@
 
 //! `oos-fpgad mho-start`: the first acquisition of the MHO900 under OOS, run by hand (docs/mho.md, "First
 //! acquisition"; docs/protocols/mho-acquisition.md, section 10). It brings the board up as `bringup` does, sets the
-//! ADCs, the JESD204 receiver, the FPGA's configuration and one front end from the unit's own snapshot of the stock
-//! system (`tools/mho-check.py --snapshot`), reads all of it back, then arms one acquisition with the read-out of the
+//! ADCs, the FPGA's configuration and one front end from the unit's own snapshot of the stock system
+//! (`tools/mho-check.py --snapshot`; not the generators' words, which oos-ui's generator start sets), reads all of it
+//! back, then arms one acquisition with the read-out of the
 //! DHO800/DHO900 and says whether the probe compensation signal came back. Everything it sets is volatile: a
-//! power-off undoes it. It goes on past a step that does not read back as written, so one run shows every step.
+//! power-off undoes it. It goes on past a step that does not read back as written, so one run shows every step, but
+//! it stops before anything is set or armed when the FPGA's clock meter does not read the MHO900's count (`gate`).
 //! Not yet verified on hardware.
 
 use oos_hal::dho::bus::{Bar1, Bus};
@@ -37,17 +39,13 @@ const DONE_MS: u64 = 2000;
 /// How long the read-out may take before the run gives up on it.
 const READ_S: u64 = 10;
 
-fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
-    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
-}
-
 pub(super) fn run(args: &[String]) -> i32 {
     println!(
         "mho-start: {} ({})",
         REVISION,
         std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
     );
-    let file = opt(args, "--snapshot").unwrap_or(DEFAULT_FILE);
+    let file = super::opt(args, "--snapshot").unwrap_or(DEFAULT_FILE);
     let s =
         match std::fs::read_to_string(file).map_err(|e| format!("{}: {}", file, e)).and_then(|t| Snapshot::parse(&t)) {
             Ok(s) => s,
@@ -56,9 +54,9 @@ pub(super) fn run(args: &[String]) -> i32 {
                 return 2;
             }
         };
-    let init_file = opt(args, "--init").unwrap_or(DEFAULT_INIT);
+    let init_file = super::opt(args, "--init").unwrap_or(DEFAULT_INIT);
     let init = match std::fs::read_to_string(init_file) {
-        Err(_) if opt(args, "--init").is_none() => {
+        Err(_) if super::opt(args, "--init").is_none() => {
             println!(
                 "mho-start: no {} (mho-check.py --afe-init): the front ends get the snapshot's words only",
                 init_file
@@ -99,12 +97,12 @@ pub(super) fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let code = opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()).or(s.hwcode);
-    let Some((table, image)) = code.and_then(|c| Some((b::clock_table(c)?, acq::fpga_image(c)?))) else {
+    let code = super::opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()).or(s.hwcode);
+    let Some((hw, table, image)) = code.and_then(|c| Some((c, b::clock_table(c)?, acq::fpga_image(c)?))) else {
         eprintln!("oos-fpgad mho-start: no clock table or FPGA image for hardware code {:?} (--hw-code N)", code);
         return 2;
     };
-    let n = opt(args, "--n").and_then(|v| v.parse().ok()).unwrap_or(4000u32);
+    let n = super::opt(args, "--n").and_then(|v| v.parse().ok()).unwrap_or(4000u32);
     println!(
         "mho-start: snapshot {} of an {}, CH{} at {} V/div, {} s/div; hardware code {}",
         file,
@@ -112,7 +110,7 @@ pub(super) fn run(args: &[String]) -> i32 {
         s.channel,
         s.scale_text,
         s.timebase,
-        code.unwrap_or(0)
+        hw
     );
     for (name, steps) in &plan {
         println!("mho-start: phase {}: {} steps", name, steps.len());
@@ -121,6 +119,13 @@ pub(super) fn run(args: &[String]) -> i32 {
         "mho-start: capture: {} steps; recipe: {}",
         capture.len(),
         items.as_ref().map_or("none".into(), |r| { format!("{} lines", r.len()) })
+    );
+    // the capture is replayed as recorded, the generators' words with it: say so, as the start then sets them up too
+    let gen = capture.iter().filter(|st| matches!(st, Step::Wr(a, _) if snap::generators(*a))).count();
+    println!(
+        "mho-start: capture: {} of its steps write the generators' words (their DAC link block, 0x2003c, 0x10120){}",
+        gen,
+        if gen > 0 { "; a copy of the capture without them (--capture) starts the ADCs without the link" } else { "" }
     );
     if args.iter().any(|a| a == "--dry") {
         for (name, steps) in &plan {
@@ -145,17 +150,17 @@ pub(super) fn run(args: &[String]) -> i32 {
         );
         return 0;
     }
+    let Some(_lock) = super::claim_board("oos-fpgad mho-start", "RESULT: refused") else { return 2 };
     if let Err(code) = bring_up(args, table, image) {
         return code;
     }
-    let mut bar = match Bar1::open_len(acq::WINDOW_USED) {
+    let mut bar = match open_gated(hw) {
         Ok(b) => b,
         Err(e) => {
-            println!("RESULT: /dev/xdma0_bypass: {}", e);
+            println!("{}", e);
             return 1;
         }
     };
-    println!("mho-start: FPGA version {:#010x}", bar.rd(0x4));
     let afe = match Afe::open() {
         Ok(a) => a,
         Err(e) => {
@@ -170,18 +175,35 @@ pub(super) fn run(args: &[String]) -> i32 {
                 run_steps(&mut bar, &afe, name, steps);
             }
             println!("---- read back");
-            read_back(&mut bar, &s);
+            read_back(&mut bar, &s, hw);
             println!("---- acquisition");
             (acquire(&mut bar, &s, n), None)
         }
     };
     if items.is_some() {
         println!("---- read back");
-        read_back(&mut bar, &s);
+        read_back(&mut bar, &s, hw);
     }
     println!("---- diagnostics");
     let found = diagnose(&mut bar, &afe, &s, &plan, n);
     verdict(first, from_recipe.or(found), s.channel)
+}
+
+/// The register window after the bring-up, with the FPGA's version, once `gate` passed; Err the RESULT line.
+fn open_gated(hw: u32) -> Result<Bar1, String> {
+    let mut bar = Bar1::open_len(acq::WINDOW_USED).map_err(|e| format!("RESULT: /dev/xdma0_bypass: {}", e))?;
+    println!("mho-start: FPGA version {:#010x}", bar.rd(0x4));
+    println!("mho-start: {}", gate(&mut bar, hw)?);
+    Ok(bar)
+}
+
+/// The FPGA's clock meter after the bring-up, before the snapshot's steps, the recipe or the diagnostics can set
+/// anything or arm an acquisition: what `bringup::check_clock_meter` says for hardware code `hw`. A meter that never
+/// latched or reads another count ends the run (exit 1) with the RESULT line Err holds, as the stock start would have
+/// gone on; it only reads.
+fn gate(bar: &mut impl Bus, hw: u32) -> Result<String, String> {
+    b::check_clock_meter(hw, bar.rd(b::ADC_CLOCK_COUNT))
+        .map_err(|e| format!("RESULT: the clock meter: {}; nothing set or armed", e))
 }
 
 /// The bring-up of `bringup` (supplies, clock, FPGA, PCIe), or with `--no-bringup` only PCIe; the exit code when it
@@ -190,7 +212,7 @@ fn bring_up(args: &[String], table: &str, image: &str) -> Result<(), i32> {
     if !args.iter().any(|a| a == "--no-bringup") {
         let up: [super::bringup::Stage; 4] = [
             ("power", &|| super::bringup::power(&[b::line::ADC_POWER, b::line::AFE_POWER])),
-            ("clock", &|| super::bringup::clock(table)),
+            ("clock", &|| super::bringup::clock_file(table)),
             ("fpga", &|| super::bringup::power(&[b::line::FPGA_POWER]).and_then(|_| super::bringup::fpga(image))),
             ("pcie", &super::bringup::pcie),
         ];
@@ -240,9 +262,9 @@ fn read_optional<T>(
     default: &str,
     parse: fn(&str) -> Result<T, String>,
 ) -> Result<Option<T>, String> {
-    let file = opt(args, key).unwrap_or(default);
+    let file = super::opt(args, key).unwrap_or(default);
     match std::fs::read_to_string(file) {
-        Err(_) if opt(args, key).is_none() => Ok(None),
+        Err(_) if super::opt(args, key).is_none() => Ok(None),
         r => r
             .map_err(|e| format!("{}: {}", file, e))
             .and_then(|t| parse(&t))
@@ -309,7 +331,7 @@ fn run_recipe(bar: &mut Bar1, afe: &Afe, c: &Ctx, items: &[Item]) -> Option<Stri
             }
             Item::Status => {
                 let st: Vec<String> = (1..=4).map(|ch| format!("CH{} {:#06x}", ch, afe.read(ch, 0))).collect();
-                println!("recipe: front ends' status (stock 0x0440): {}", st.join(", "));
+                println!("recipe: front ends' register 0 (reported only, {}): {}", STATUS_NOTE, st.join(", "));
             }
             Item::AfePowerCycle => {
                 let r = Line::output(b::line::AFE_POWER, false).and_then(|l| {
@@ -329,6 +351,9 @@ fn run_recipe(bar: &mut Bar1, afe: &Afe, c: &Ctx, items: &[Item]) -> Option<Stri
 /// One step of the plan.
 fn apply(bar: &mut Bar1, afe: &Afe, st: &Step) -> Result<(), String> {
     match st {
+        Step::Wr(a, _) if *a == acq::ADC_SPI => {
+            return Err("a raw word of the ADC bridge: ADC registers go through `adc` and `adcread`".into())
+        }
         Step::Wr(a, v) => bar.wr(*a, *v),
         Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms as u64)),
         Step::Adc(n, r, d) => {
@@ -364,9 +389,16 @@ fn adc_read(bar: &mut Bar1, n: u32, r: u8) -> Option<u16> {
 
 /// The FPGA's words and the ADCs' registers against the snapshot: how many read as the stock system had them, and
 /// the first that do not. A word may read otherwise and be right (a write-only register, a status bit): this is for
-/// the report, it decides nothing.
-fn read_back(bar: &mut Bar1, s: &Snapshot) {
-    let skip = |a: &u32| snap::NOT_REPLAYED.iter().any(|(n, _)| n == a) || *a == snap::SYNC;
+/// the report, it decides nothing. The generators' words are left out (this start does not write them), and so are
+/// the zoom words, whose read-back is not what was written (`settings::ZOOM_WORDS`). Then the FPGA's clock meter again
+/// and what it says for hardware code `hw` (`bringup::check_clock_meter`; reported only: `gate` stopped the run before
+/// anything was set if it was wrong then).
+fn read_back(bar: &mut Bar1, s: &Snapshot, hw: u32) {
+    let skip = |a: &u32| {
+        snap::NOT_REPLAYED.iter().any(|(n, _)| n == a)
+            || snap::generators(*a)
+            || oos_hal::mho::settings::ZOOM_WORDS.contains(a)
+    };
     let mut differ = Vec::new();
     let words: Vec<(u32, u32)> = s.fpga.iter().filter(|(a, _)| !skip(a)).map(|(&a, &v)| (a, v)).collect();
     for &(a, v) in &words {
@@ -394,11 +426,12 @@ fn read_back(bar: &mut Bar1, s: &Snapshot) {
             println!("mho-start:   {}", differ.join(" "));
         }
     }
-    let count = bar.rd(oos_hal::mho::bringup::ADC_CLOCK_COUNT);
+    let count = bar.rd(b::ADC_CLOCK_COUNT);
     println!(
-        "mho-start: ADC clock count {} (stock {})",
+        "mho-start: ADC clock count {} (stock {}): {}",
         count,
-        s.fpga.get(&oos_hal::mho::bringup::ADC_CLOCK_COUNT).map_or("-".into(), |v| v.to_string())
+        s.fpga.get(&b::ADC_CLOCK_COUNT).map_or("-".into(), |v| v.to_string()),
+        b::check_clock_meter(hw, count).unwrap_or_else(|e| format!("FAILED: {}", e))
     );
 }
 
@@ -485,7 +518,7 @@ fn diagnose(bar: &mut Bar1, afe: &Afe, s: &Snapshot, plan: &[(&str, Vec<Step>)],
         }
     };
     for ch in 1..=4 {
-        println!("diag: front end CH{} status read: {:#06x} (stock reads 0x0440 at 1 MOhm)", ch, afe.read(ch, 0));
+        println!("diag: front end CH{} register 0: {:#06x} (reported only, {})", ch, afe.read(ch, 0), STATUS_NOTE);
     }
     // the snapshot channel's registers as last written, read back with the status frame's read bit (assumed: the
     // read of register r is 0x80 | r, as the status read is register 0)
@@ -609,11 +642,15 @@ fn judge(s: &Snapshot, words: &[u16]) -> i32 {
     }
 }
 
+/// What a front end's register 0 does not show (`acq::afe::STATUS_BEFORE_SET_UP`), for the report of its reads.
+const STATUS_NOTE: &str = "the stock system reads 0x0440 at 1 MOhm, its bits 6 and 10 set already before a front end is \
+                           set up: no sign of a set-up";
+
 /// The front ends' bus: the bit-banged bus of the DHO800/DHO900 (`dho::afe::GpioAfe`: SPI mode 0, the clock idle
 /// low, a byte at a time, 5 us half period), which is how the stock MHO900 driver drives it too (its raw trace,
 /// mho-acquisition.md section 8: the clock low between bytes, about 7 us per half period). The MHO900 numbers the chip
-/// selects the other way round: CH1 is cs3 (`acq::afe::CS_NAMES`). A read is the address with bit 7, then 16 bits;
-/// the stock system's status read gives 0x0440 (then 0xff) at 1 MOhm.
+/// selects the other way round: CH1 is cs3 (`acq::afe::CS_NAMES`). A read is the address with bit 7, then the
+/// register's 16 bits, high byte first, as the stock system reads them (it clocks a third byte, which is not data).
 struct Afe {
     bus: std::cell::RefCell<oos_hal::dho::afe::GpioAfe>,
 }
@@ -637,5 +674,33 @@ impl Afe {
     fn read(&self, ch: usize, reg: u8) -> u32 {
         use oos_hal::dho::afe::AfeBus;
         self.bus.borrow_mut().read(Self::cs(ch), reg) as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oos_hal::dho::bus::Recorder;
+
+    fn meter(count: u32) -> Recorder {
+        let mut bus = Recorder::default();
+        bus.regs.insert(b::ADC_CLOCK_COUNT, count);
+        bus
+    }
+
+    // Break it catches: an acquisition start that goes on with a meter that never latched or reads another count (the
+    // run must end with a RESULT line before anything is written), a gate that writes, a good count refused.
+    #[test]
+    fn the_start_stops_before_anything_is_armed_unless_the_meter_reads_the_mho900s_count() {
+        for (hw, count) in [(3, 0), (3, 62_500), (3, 0x1_c34f), (1, 0)] {
+            let mut bus = meter(count);
+            let e = gate(&mut bus, hw).unwrap_err();
+            assert!(e.starts_with("RESULT: the clock meter: 0x1210 = ") && e.ends_with("nothing set or armed"), "{}", e);
+            assert!(bus.writes.is_empty(), "the gate only reads");
+        }
+        let mut bus = meter(49_999);
+        assert!(gate(&mut bus, 3).unwrap().contains("the MHO900's count"));
+        assert!(gate(&mut meter(62_500), 1).is_ok(), "codes 1 and 2: any count but 0");
+        assert!(bus.writes.is_empty());
     }
 }

@@ -3,10 +3,13 @@
 
 //! The Rigol MHO900 (MHO934, MHO954, MHO984, MHO98), a port of the platform alone (docs/mho.md): the same RK3399 main
 //! board family as the DHO800/DHO900 with another acquisition board (a Kintex-7 the SoC loads at every start, two ADCs
-//! behind JESD204, other front ends). OOS does not drive that board: `target::MHO` says so (`acquisition: false`),
-//! and nothing here touches it. `acq` describes the board (registers, read-out format) for the bring-up to come.
+//! on 28 data lines each, no JESD204, other front ends). OOS does not drive that board: `target::MHO` says so
+//! (`acquisition: false`), and nothing here touches it. `acq` describes the board (registers, read-out format) for
+//! the bring-up to come.
 
 pub mod acq;
+pub mod adc_start;
+pub mod afe_init;
 pub mod afg;
 /// The register window and the read-out stream: the same XDMA devices and access as on the DHO800/DHO900
 /// (`acq::BAR_DEVICE`, `acq::C2H_DEVICE`), mapped to `acq::WINDOW_USED`.
@@ -40,9 +43,16 @@ pub mod tpu {
 }
 pub mod board;
 pub mod bringup;
+pub mod calfiles;
 pub mod counter;
 pub mod datalines;
+pub mod first_frame;
+pub mod handover;
+pub mod horizontal;
 pub mod la;
+pub mod lmk04826;
+pub mod lock;
+pub mod range;
 pub mod recipe;
 pub mod settings;
 pub mod snapshot;

@@ -16,11 +16,11 @@
 //! | `adcread N REG` | an ADC register read through the bridge, reported |
 //! | `afe CH REG DATA` | a frame on a channel's front end |
 //! | `select NAME LEVEL` | a front-end select line (`afe_sel_c_ch2`, or the snapshot's `c131`) |
-//! | `plan PHASE` | a phase of the snapshot's start: `adc`, `link`, `fpga`, `afe-init`, `afe` |
+//! | `plan PHASE` | a phase of the snapshot's start: `adc`, `fpga`, `afe-init`, `afe` |
 //! | `capture` | the steps of the capture, in its order |
 //! | `adc-sync` | every ADC register that reads otherwise than in the snapshot written with the snapshot's value |
 //! | `acquire [MASK]` | one acquisition, its levels reported (the snapshot's channel mask if none) |
-//! | `status` | the four front ends' status read, reported |
+//! | `status` | the four front ends' register 0 read (16 bits), reported only: it does not show a set-up |
 //! | `afe-power-cycle` | the front ends' supply off for 100 ms and on again |
 //! | `label TEXT` | a heading in the report |
 
@@ -44,7 +44,7 @@ pub enum Item {
 }
 
 /// The phases `plan` may name.
-pub const PHASES: [&str; 5] = ["adc", "link", "fpga", "afe-init", "afe"];
+pub const PHASES: [&str; 4] = ["adc", "fpga", "afe-init", "afe"];
 
 fn num(s: &str) -> Result<u32, String> {
     let r = match s.strip_prefix("0x") {
@@ -95,6 +95,11 @@ pub fn parse(text: &str) -> Result<Vec<Item>, String> {
                 if !a.is_multiple_of(4) || a as usize >= acq::WINDOW_USED {
                     return Err(bad("not a register of the window".into()));
                 }
+                if a == acq::ADC_SPI {
+                    return Err(bad(
+                        "a raw word of the ADC bridge: ADC registers go through `adc` and `adcread`".into()
+                    ));
+                }
                 Item::Step(Step::Wr(a, n(v)?))
             }
             ["wait", ms] => Item::Step(Step::Wait(n(ms)?.min(10_000))),
@@ -103,12 +108,18 @@ pub fn parse(text: &str) -> Result<Vec<Item>, String> {
                 if a > 1 || r > 0x7f || d > 0xffff {
                     return Err(bad("ADC 0 or 1, register below 0x80, 16 bits of data".into()));
                 }
+                if acq::OTP_REGS.contains(&r) {
+                    return Err(bad("a register of the ADCs' OTP control group, never written by a recipe".into()));
+                }
                 Item::Step(Step::Adc(a, r as u8, d as u16))
             }
             ["adcread", a, r] => {
                 let (a, r) = (n(a)?, n(r)?);
                 if a > 1 || r > 0x7f {
                     return Err(bad("ADC 0 or 1, register below 0x80".into()));
+                }
+                if acq::OTP_REGS.contains(&r) {
+                    return Err(bad("a register of the ADCs' OTP control group, never read".into()));
                 }
                 Item::Step(Step::AdcRead(a, r as u8))
             }
@@ -124,6 +135,14 @@ pub fn parse(text: &str) -> Result<Vec<Item>, String> {
                 None => continue,
             },
             ["plan", p] if PHASES.contains(p) => Item::Plan(p.to_string()),
+            ["plan", "link"] => {
+                return Err(bad(
+                    "the phase `link` is gone: the generators' start in oos-ui sets their serial DAC link, \
+                                the ADCs' start does not (afg::link_start); remove the line and try the recipe with \
+                                --dry"
+                        .into(),
+                ))
+            }
             ["capture"] => Item::Capture,
             ["adc-sync"] => Item::AdcSync,
             ["acquire"] => Item::Acquire(None),
@@ -175,14 +194,15 @@ pub fn parse_capture(text: &str) -> Result<Vec<Step>, String> {
 }
 
 /// The recipe `mho-start` runs when the unit's capture is there and no recipe is given: the stock program's cold
-/// start in its order, then the snapshot's link, configuration and channel, the ADC registers brought to the
+/// start in its order, then the snapshot's configuration and channel, the ADC registers brought to the
 /// snapshot's values, two acquisitions while the board settles (the first after the set-up came with spikes on an
 /// MHO98, issue #491), the acquisition and the status read. **Verified on the unit** (hp197's MHO98, mho-dev-15, issue
-/// #4): in this order the probe compensation signal came back; without the ADC registers it did not (the cold start
-/// leaves the ADCs' input selection 0x54/0x55 and the lanes' trims as the program's start had them).
+/// #4): in this order, then with the snapshot's link phase after the capture, the probe compensation signal came
+/// back; without the ADC registers it did not (the cold start leaves the ADCs' input selection 0x54/0x55 and the lanes'
+/// trims as the program's start had them). The link phase is the generators' (`afg::link_start`), and a start without
+/// it measured too (hp197's MHO98, mho-dev-32, issue #4).
 pub const WITH_CAPTURE: &str = "label the stock program's cold start (capture), then the snapshot
 capture
-plan link
 plan fpga
 plan afe
 adc-sync
@@ -228,10 +248,24 @@ mod tests {
                 Item::Label("try two".into()),
             ]
         );
-        for bad in ["wr 0x2003e 1", "wr 0x40000 1", "adc 2 0 0", "afe 5 0 0", "plan other", "frobnicate", "select x 1"]
-        {
+        // the ADCs' OTP control group and the raw bridge word are refused (G-ACQ-11)
+        for bad in [
+            "wr 0x2003e 1",
+            "wr 0x40000 1",
+            "adc 2 0 0",
+            "afe 5 0 0",
+            "plan other",
+            "frobnicate",
+            "select x 1",
+            "adc 0 0x5f 0",
+            "adc 1 0x65 0",
+            "adcread 0 0x61",
+            "wr 0x3000 0x05600000",
+        ] {
             assert!(parse(bad).is_err(), "{}", bad);
         }
+        // a recipe of an earlier build: the link is the generators' start's now, and the error says so
+        assert!(parse("plan link").unwrap_err().contains("generators"));
         assert!(parse(WITH_CAPTURE).is_ok());
     }
 

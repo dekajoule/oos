@@ -42,7 +42,7 @@ From the probe (reported by one unit, not checked on hardware by us):
 |---|---|---|
 | FPGA | a bitstream the SoC loads at every start (`sparrow3_K160T.bit`, `sparrow3_RT688.bit`), over GPIOs (`programb` GPIO1_B5, `initb` GPIO2_C7, `done` GPIO2_C4) | Zynq XC7Z015 from its own flash |
 | PCIe | XDMA `10ee:7024`, PERST# on GPIO1_A3 | `10ee:7022`, PERST# on GPIO2_C2 |
-| sample clock | a 3-wire bus on GPIO1_C1..C3 and a `sysref_reset` line (GPIO1_C6): JESD204 ADCs (assumed from the name) | LMX2582 on GPIO0_A2/A3/A6 |
+| sample clock | a TI LMK04826 on a 3-wire bus on GPIO1_C1..C3, and a `sysref_reset` line (GPIO1_C6) whose destination is not known (the ADCs have no JESD204 link: protocols/mho-acquisition.md, section 4) | LMX2582 on GPIO0_A2/A3/A6 |
 | front ends | the same AFE chip selects, plus four sets of select lines (`a`, `b`, `c` on GPIO3_D2..D7, GPIO4_A1..A3, GPIO4_C5, GPIO4_D0, GPIO4_D1) and four `afe_rms` inputs (GPIO4_D2..D5) | four RT1642 on the AFE bus |
 | generator | an option on its own board with its own MCU firmware (`afg_uart`) | on the main board |
 | fan | PWM1 (GPIO4_C6), 25 kHz, `pwm-fan` | on/off line GPIO4_A5 |
@@ -290,7 +290,8 @@ install still changes the card. What keeps it small:
 `oos-fpgad bringup --hw-code N --yes` over SSH starts the acquisition board the way the stock system does
 (protocols/mho-acquisition.md, section 1) and stops at the first step that fails, saying what it saw. Nothing starts it
 by itself, and nothing of it outlasts a power-off. **Verified on the unit** (hp197's MHO98, hardware code 3, mho-dev-5,
-GitHub issue #4) up to `pcie`: the clock chip reads TI's vendor ID before and after its 136 words, the FPGA takes the
+GitHub issue #4) up to `pcie`: the clock chip reads TI's vendor ID before and after the unit's 136 words (the bring-up
+then wrote the unit's table), the FPGA takes the
 unit's image in 3.0 s and raises DONE, the PCIe link trains at 5.0 GT/s on four lanes (the DHO800/DHO900: two), xdma
 binds the endpoint 10ee:7024 with a 64 KiB and a 16 MiB BAR, and the FPGA version reads 0x20260110, the value
 mho-check.py reads under the stock system. The `adc` step is verified on that MHO98 and on an MHO934 (issue #248),
@@ -300,26 +301,88 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock 
 | step | what it does | what it reads back |
 |---|---|---|
 | `power` | `adc_power`, `afe_power` = 1 (GPIO0_A1, GPIO0_A2) | |
-| `clock` | `sysref_reset` = 0 as stock leaves it; reads the clock chip's ID registers over the 3-wire bus (GPIO1_C1..C3); only when the vendor ID is TI's (0x51 0x04) it writes the unit's own table `/rigol/resource/conf/init_all_clock_V00_0N.txt` (N from the hardware code) | the ID before and after |
+| `clock` | reads the clock chip's five ID registers over the 3-wire bus (GPIO1_C1..C3); only when they are an LMK04826's it pulses `sysref_reset` (GPIO1_C6: 1 for 1 ms, then 0, as the stock start does) and writes OOS's own table (hardware code 3 and up; protocols/mho-acquisition.md, section 1.1) or, on codes 1 and 2 and with `--clock-table FILE`, the unit's table `/rigol/resource/conf/init_all_clock_V00_0N.txt` (N from the hardware code) or FILE, register 0 with its bit 4 (`SPI_3WIRE_DIS`) cleared as the stock start sends it | the five ID registers before and after, then the PLL2 lock read-back (0x15f, 0x16e, 0x183); the step fails unless the ID is the LMK04826's both times and the read-back is valid (a status multiplexer on the PLL2 lock detect, the loss latch not held clear) and reads PLL2 locked with no loss latched |
 | `fpga` | `fpga_power` = 1 (GPIO1_A0); PROGRAM_B (GPIO1_B5) low, then high; the unit's own image from `/rigol/FPGA` (`acq::fpga_image`) over `/dev/spidev5.0` at 25 MHz (slave serial; the name comes from the device tree's `spi5` alias, without which the port is `/dev/spidev2.0`); 5 s | INIT_B (GPIO2_C7) and DONE (GPIO2_C4) |
 | `pcie` | the PCIe host module and `xdma.ko`, with the DHO's retries | the endpoint's device ID, then the registers of `bringup::FIRST_READS` (the same tools/mho-check.py reads under the stock system) |
-| `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210 (62500 on the DHO800/DHO900), then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set |
+| `afe` (only with `--until afe`, after `pcie`, hardware code 3 only) | the four front ends set up as the stock start does (protocols/mho-acquisition.md, section 1.2), CH1 to CH4, each before the next, on the front ends' bus alone (no ADC transaction and no FPGA register in the step; the `pcie` step before it reads its diagnostic registers, among them two of the ADC bridge's, as always): per chip OOS's own image, registers 6 and 7, the offset DAC enabled at midscale, the efuse read through register 0, the image and the read again, then the corrected efuse words to 0x2f to 0x34 | register 0 of each chip before and after (bits 15:1, reported only); per chip `passed` with its counts, the efuse words only with `--values`. The step fails, with no set-up write to the chips after the failing one and the instruction to power the unit off, when a bus access fails (also a read of register 0 before or after), when bits 15:1 of register 0 change during a read, or when the two efuse reads differ (before any corrected word is written) |
+| `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
+| `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started as the stock start starts them (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the stock start's order, raw; the OTP control group 0x5f to 0x65 exactly as stock writes it) and its tail, the processing bootstrap (ten writes to 0x1000, 0x105c, 0x1010, 0x1014 and 0x4004) and the DDR readiness test (0x1008 bit 29, at most 201 reads 50 ms apart, after the DDR-skip codes are read and the memory resets set low), the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`, as the stock system does), the SYNC-delay scan, the data-line scan and its taps, OOS's check of every line at its tap (the scan's test with each line at its own tap), the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the processing bootstrap, the read at which DDR read ready and the time to it (the skip codes only with `--values`), the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, per ADC the narrowest run at the applied taps with the line(s) that have it and every line's run at its tap (lines 0 to 27 as in protocols/mho-acquisition.md, section 1.3), the line check (lines passing per ADC, the failing ones named), each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on DDR not ready after 201 reads (where stock selects block RAM), on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a line that fails at its tap (nothing aligned), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
+| `first-frame` (only with `--until first-frame`, after `adc-start`, hardware code 3 only) | the first acquisition without a recording (protocols/mho-acquisition.md, section 1.4): CH4 at 1 MOhm, DC, 50 mV/div (`--offset-mv`, whole mV, default 0, within ±1000), 200 us/div, 10,000 points, Normal; an edge trigger on CH4 (`--level-mv`, whole mV, default 0, within 4.5 divisions of the screen's centre: -225 - offset to 225 - offset; NORMAL, or AUTO with `--auto-sweep`): CH4's front end and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's `cal_vertical`, `cal_lsb`, `cal_afe_zero`, `cal_afe_bandwidth` and `cal_adc` (read and checked before anything is switched on; the model from vendor.bin, or `--model`), census 4 right after the ADC channel-mode writes (every register of both ADCs but 0x5f to 0x65 read twice, read only, before anything is armed), one Single, then continuous Run for `--frames` frames (default 10); the raw frames to a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (root only: `single.bin`, `run.bin`); the stop sequence after the last read | the counts (the ADC gain code and the calibration-derived words only with `--values`), each capture's frames and time to readable; per frame its length, extremes, mean, two levels, frequency and duty cycle in volts at CH4's input; whether the Single's frequency is within 1 % of 1 kHz; how many Run frames agree with the Single; census 4's lines as in `census` and how many written registers read as written, the others named (also when a later part fails). The step fails, with the instruction to power off, when no frame becomes readable within 2 s of an arm, a read returns another size, the Single holds no two-level signal with edges or its frequency is not within 1 % of 1 kHz, a Run frame disagrees with it, a gate comes with indices outside the armed range, a census 4 read is not valid, the frames cannot be saved, or (before any write) a front-end write would select an efuse read or the 0x1000 word holds bits its owner does not set |
+| `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again as the stock system's low-power mode switches them (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
+| `census` (only with `--until census`, hardware code 3 only) | nothing is written to an ADC: two read transfers back to back for every register 0x00 to 0x7f of both ADCs but the OTP/fuse group 0x5f to 0x65, which is never read (protocols/mho-acquisition.md, section 4): a census before the cycle (pass 0), then `cycle`, then census 1; with `--census-twice` then `cycle` again and census 2. `--until census` runs no separate `cycle` step: the census runs its own | each register's raw word as in `adc`, 16 a line (`census <pass> ADC <n>: ...`), both words (`rr=vvvv/vvvv`) when its two reads differ, the group named as not read; per census the live registers (their two reads differ) by name and how many are left to compare; the status bits by role (bit 1 of 0x07, bit 6 of 0x16 + 8k, which the stock start polls as status) and the registers by role of one ADC (`bringup::ADC_ROLES`: ADC 0's 0x37, which settles at each power-up) named once. The step fails unless every census read comes back valid (pass 0 before anything is switched), and with `--census-twice` unless census 2 reads the same as census 1 (valid bit and data) in every register live in neither, the status bits and registers by role left out (and with none left to compare it fails); the registers that differ are named. Census 1 against census 0 over the registers live in neither: reads that differ are evidence that the cycle reached the ADCs, none is inconclusive |
 
-`--until power|clock|fpga|pcie|adc` ends after that step (`adc`, the last, without it); without `--yes` it only says what it would do and reads the
-hardware-code straps. The hardware code is given by hand (`--hw-code 3`: what mho-check.py reported on every unit so
-far), because how the straps map to it is not known yet. The clock chip's frame is that of its data sheet (24 bits,
-MSB first, a read bit, 13 address bits, 8 data bits); it has not been recorded on a unit. The pure parts are in
+`--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census` ends after that step (`adc` without it: `cycle` and
+`census` go beyond the stock start and run only when named, `afe` runs only as `--until afe`, which leaves `adc` out, or
+with `--until adc-start`, which runs `afe`, `adc` and `adc-start`; `--census-twice` only with `--until census`,
+`--values` only with `--until afe`, `adc-start` or `first-frame`; `--offset-mv`, `--level-mv`, `--auto-sweep` and
+`--frames` only with `--until first-frame`; `--afe-words FILE` only with `--until first-frame`: front-end words
+laid over CH4's range application for a bench A/B, read and checked before anything is switched on (one entry a line,
+`pre|post REG MASK VALUE [CHIP]`, hexadecimal, CHIP 0 to 3 with CH4 the default and a whole word on another chip,
+registers 6, 7 and 0x20 to 0x37, never the efuse read's fields of 0x2a and 0x2b nor those registers of another chip;
+or `gear N`; `pre` is written before the application, `post` in a bracket after it; every override passes the same
+checks as OOS's own writes), printed as counts, CH4's shadows after the
+application with `--values`, and each frame's code extremes, mean and spread; `--repeat N`, 1 to 50, only with `--until adc-start`: after the
+start N restarts, each the `cycle` step's supply cycle, `afe`, `adc` and `adc-start` again, then the starts compared
+(SYNC codes, taps, selections, narrowest runs at the applied taps and each start's narrowest line(s), QADC's time) and the line `S4 criteria: ...` naming
+each criterion of the stage met or unmet, with exit code 1 when one is unmet, and the margin (the narrowest run at
+the applied taps per ADC, OOS's report, no criterion: stock accepts a line by its match at the reference's centre, left
+or right tap and requires a run of at least 9 taps of its reference only), with a WARNING naming the lines whose run is
+under 9 taps; a single start prints the line too, and a start that misses a criterion of its own (alignments that
+disagree, a line failing at its tap, a census not valid) ends the run with exit code 1 before any later step);
+`--line-check-seconds N`, 1 to 600, only with `--until adc-start` or `first-frame`: in each ADC start whose line check
+passed on every line, the check is repeated for N seconds before data mode 4 and the core alignment (the same writes:
+per ADC its selection, the calibration pulse, the two reads of 0x1024/0x1028, in the test pattern of data mode 2), and
+per ADC the judgements, the failed ones (a line's
+low-halfword bit not at the reference's level) with their rate per line and judgement and the lines with a failure,
+and the high-halfword bits set (meaning unknown) are printed. It counts failed judgements of the training pattern
+(not a bit-error rate of samples): the stock system reads these registers only in its training, in the test pattern,
+and nothing establishes what they hold in normal data; a failure is reported, it does not stop the start; a run
+interrupted during the repeated check leaves data mode 2 on: power the unit off; without `--yes` it
+only lists the
+steps, says what it would do and reads the hardware-code straps. The census's raw words are the unit's: like the `adc` step's,
+they stay on the owner's terminal or log. With OOS's own clock table it first compares the unit's table with it, register by register and
+without values (as `oos-fpgad clock-table --compare` does), prints the counts, and stops before anything is switched
+on when the unit's table is missing, unreadable or malformed, or differs beyond the per-field differences documented
+in `lmk04826::DIFFERENCES`; `--clock-table
+/rigol/resource/conf/init_all_clock_V00_03.txt` writes the unit's table instead, for a comparison on the bench. The
+own table is **verified on the unit** (an MHO984, hardware code 3): PLL2 locks and the clock meter reads 49999.
+The hardware code is given by hand (`--hw-code 3`: what mho-check.py reported on every unit so
+far); the straps are printed with the code they give (the stock system takes GPIO12, GPIO11, GPIO8 and GPIO4,
+`hd_code3` to `hd_code0` in OOS's device tree, as bits 0 to 3; an MHO984 of code 3 read `0 0 1 1`), and only the
+`afe`, `adc-start`, `cycle` and `census` steps require them to read the code given. The clock chip's frame is that of its data sheet (TI
+SNAS605AS: 24 bits, MSB first, a read bit, 13 address bits, 8 data bits); it has not been recorded on a unit. The
+five ID registers, the `sysref_reset` pulse, register 0 sent without bit 4 and the lock read-back are those of the
+stock start (protocols/mho-acquisition.md, section 1). **Verified on the unit** (an MHO984, hardware code 3): the
+five ID registers read the LMK04826's values before and after the table, and PLL2 locks. The pure parts are in
 `hal/src/mho/bringup.rs`, the steps in `fpgad/src/mho/bringup.rs`.
 
 What it answers: whether the board's supplies, clock chip and FPGA come up under OOS, and whether the FPGA's registers
-read as under the stock system. The next steps (the JESD204 link, the ADCs, the front ends, a first record) build on
+read as under the stock system. The next steps (the ADCs and their data lines, the front ends, a first record) build on
 its output.
+
+### The clock chip's table (read only)
+
+`oos-fpgad clock-table` prints OOS's own table of the clock chip in the units' file format; `oos-fpgad clock-table
+--compare FILE` compares a unit's table with it: one line per register (equal, differs in the documented fields only
+or beyond them, written another number of times, or written by one only, with the documented reason), then the
+counts, and exit code 0 when no difference goes beyond the documented ones. It never prints a value
+of the unit's table ([protocols/mho-acquisition.md](protocols/mho-acquisition.md), section 1.1).
+
+### The calibration files (read only)
+
+`oos-fpgad calfiles` reads the unit's calibration files in `/rigol/data` (and the stock defaults in
+`/rigol/data/default`) and checks each as the stock start does: size, header, both CRCs, the payload length it
+expects ([protocols/mho-calibration.md](protocols/mho-calibration.md)). It prints per file its size, `CRC ok` and its
+record counts or the check that failed, then the record of `cal_vertical.hex` that CH4 at 1 MΩ, 50 mV/div and full
+bandwidth selects (an MHO984: bank 3, channel 3, record 430) and whether its scale key is the one the stock lookup
+expects. The record's values are the unit's calibration: they are printed only with `--values`. It needs no board
+power and writes nothing. **Verified on the unit** (an MHO984, hardware code 3: 6 of 6 required files pass).
 
 ## Next: the acquisition
 
 [protocols/mho-acquisition.md](protocols/mho-acquisition.md) describes the acquisition board as the stock MHO900 system
 uses it (**not yet verified on hardware**), and `hal/src/mho/acq.rs` keeps it as data: the start-up order (supplies on
-GPIO0_A1, GPIO0_A2 and GPIO1_A0, the LMK04821 clock, the Kintex-7 image per hardware code, PCIe), the register blocks,
+GPIO0_A1, GPIO0_A2 and GPIO1_A0, the LMK04826 clock, the Kintex-7 image per hardware code, PCIe), the register blocks,
 the ADCs' SPI bridge at 0x3000 and the read-out format. The main result for a port: the register window, the
 read-out stream, the run and read-out registers of the SCU and the sample format (7500 codes per division around
 32768, the DHO's interleave) are the DHO800/DHO900's. OOS's decode and its measurements therefore carry over once the
@@ -328,7 +391,7 @@ board delivers frames.
 An owner can check these assumptions under the stock system with `tools/mho-check.py <scope-ip>` (read-only on the
 hardware; over SCPI it changes settings and sets them back) and attach the report to the GitHub issue.
 
-Still to be measured on a unit at the bench: the clock and ADC settings, the JESD204 link, the front ends and their
+Still to be measured on a unit at the bench: the clock and ADC settings, the generators' serial DAC link, the front ends and their
 select lines, the calibration files, the generator board and the front panel. Nothing of it is turned on before it
 has run on a unit (ADR 0010); `Target::acquisition` stays false until then.
 
@@ -355,8 +418,37 @@ The preview is reached when:
 - a decision record describes the acquisition on the MHO900 as a preview (it supersedes the platform-only port of
   ADR 0028 for this board) and the work comes to main by pull requests.
 
-Not in the preview: a generator with sine and arbitrary waves, 50 ohm at every scale, a start of the board without
-the unit's own recordings of the stock system.
+Not in the preview: a generator with sine and arbitrary waves, 50 ohm at every scale. A start of the board without
+the unit's own recordings of the stock system is being tried ("OOS's own start" below), for CH4 alone so far.
+
+## OOS's own start (without a recording, opt-in)
+
+From mho-dev-97 on OOS can also start the acquisition board **without any recording of the stock system**:
+`oos-fpgad mho-start --own` composes every word itself, the clock chip's table from its data sheet, the front ends
+from their own efuse and the unit's calibration files in `/rigol/data` (read only), the ADCs' start with the data
+lines trained and the cores aligned at every start, then a first acquisition and a self-test
+([protocols/mho-acquisition.md](protocols/mho-acquisition.md), sections 1.1 to 1.4; [protocols/mho-calibration.md](protocols/mho-calibration.md)). It is the work of the NixOOS project (github.com/mabl/NixOOS, MIT), taken into OOS.
+
+**What it covers so far:** hardware code 3 only (the start reads the straps and refuses another code; the MHO934, MHO954 and MHO98 seen so far report code 3), **CH4 alone**, 1 MOhm; on the screen CH4's scale (1 mV/div to 10 V/div), offset,
+coupling (DC, AC, GND) and the 20 MHz limit, the edge trigger's level on CH4, RUN, STOP, AUTO, NORMAL, SINGLE, and the
+time base, depth (1k to 1M points) and position up to 500 MSa/s. Every other setting is held at the start's (the status
+line says which). The other channels, peak, average, roll, the generators, the counter and the logic analyser need the
+start from the recordings for now. **Verified on one unit** (an MHO984, by its developer, 60 minutes); not yet on any
+unit of the testers. Not the default (ADR 0010): the start from the unit's own snapshot stays what `oos-mho-live` and
+the boot run.
+
+To try it, over SSH on a scope running this build (the snapshot's start can stay set up beside it):
+
+```sh
+oos-mho-live --own                       # CH4 at 50 mV/div, 200 us/div, 10k points; the screen follows CH4 then
+oos-mho-live --own --scale-mv 500 --timebase-ns 1000000 --depth 100000   # another first setting
+echo "" > /oos/mho-own-start             # the own start at every boot instead of the snapshot's (rm to go back)
+```
+
+Its report goes to `/oos/mho-start.txt` and its RESULT line (and WARNING lines, a data line with little margin) to
+System info. A start that fails switches the ADCs' and front ends' supplies off again and leaves the screen on the
+demo signal; power the scope off and on before anything else. What to report back: the RESULT line, the report, a
+screenshot of the probe compensation signal on CH4, and `oos-mho-report` as usual ("Reporting back").
 
 ## First acquisition (by hand, for owners who test it)
 
@@ -389,6 +481,9 @@ measures at that one setting: the probe compensation signal on the snapshot's ch
    (protocols/mho-acquisition.md, section 11). It runs `oos-fpgad mho-start --snapshot /oos/mho-snapshot.txt --yes` (the report goes
    to `/oos/mho-start.txt`, its last line says `RESULT: IT MEASURES` when the square wave came back), then restarts
    oos-ui on the board's frames. `oos-mho-live off` goes back to the demo signal; a power-off undoes all of it.
+   When the start reads no frame (the bring-up stopped, at the clock chip for example, or no acquisition was read),
+   the screen stays on the demo signal and System info shows the start's `RESULT` line under "Acquisition start"
+   (from `/tmp/oos-mho-start.result`, in RAM) until a later start reads a frame. **Not yet verified on hardware.**
    From mho-dev-31 on the scope runs `oos-mho-live` by itself at every start when `/oos/mho-snapshot.txt` is there
    (its output in `/tmp/oos-mho-live.log`); a file `/oos/mho-manual` leaves it to the owner again. With a recording
    of `mho-settings.py --extended` the screen's channels on (several at once), their offset, AC and GND coupling and

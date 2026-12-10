@@ -24,6 +24,8 @@ pub(super) fn spawn(file: String, n: u32, period_ms: u64) -> LiveShared {
             eprintln!("oos-ui mho-live: {}", s);
             lock(&out).2 = s;
         };
+        // one driver of the board at a time, held for the loop's life (`oos_hal::mho::lock`)
+        let Some(_lock) = super::board_lock(&status) else { return };
         let s =
             match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| snapshot::Snapshot::parse(&t))
             {

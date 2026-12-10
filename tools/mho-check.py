@@ -92,8 +92,8 @@ STATIC_REGS = [
     (0x2438, "WAU mask control"),
     (0x6110, "mask control (moved from 0x1190)"),
     (0x10100, "peripheral PWM"),
-    (0x20004, "JESD204 receiver"),
-    (0x20400, "JESD204 receiver, second bank"),
+    (0x20004, "generators' serial DAC link"),
+    (0x20400, "generators' serial DAC link, second bank"),
     (0x30000, "multi-channel sync"),
     (0x11E8, "TX state"),
     (0x1208, "recorded range"),
@@ -1250,8 +1250,8 @@ def afe_main(a, adb):
 SNAPSHOT_FORMAT = 1
 SNAPSHOT_MARK = "---- oos snapshot ----"
 # The configuration registers read at the snapshot: the offsets the stock system itself writes or reads in the SPU, TPU
-# and SCU blocks, the JESD204 receiver, the PWM outputs and the multi-channel sync (docs/protocols/mho-acquisition.md,
-# section 3). Not the FPGA DNA (0x4044, 0x4048): it would identify the unit.
+# and SCU blocks, the generators' serial DAC link, the PWM outputs and the multi-channel sync
+# (docs/protocols/mho-acquisition.md, section 3). Not the FPGA DNA (0x4044, 0x4048): it would identify the unit.
 SNAPSHOT_REGS = sorted(
     [0x1000, 0x1004, 0x1008, 0x1010, 0x1014, 0x1018, 0x101c, 0x1020, 0x1024, 0x1028, 0x102c, 0x1030, 0x1040, 0x1044,
      0x1048, 0x1058, 0x105c, 0x1080, 0x1084, 0x1098, 0x109c, 0x10a0, 0x10b0, 0x10b4, 0x10d0, 0x10d4, 0x10d8, 0x10dc,
@@ -1271,8 +1271,11 @@ SNAPSHOT_REGS = sorted(
     + [0x10100, 0x10108, 0x10120]
     + list(range(0x20004, 0x2001c, 4)) + list(range(0x20020, 0x20030, 4)) + [0x2003c]
     + list(range(0x20400, 0x20410, 4)) + list(range(0x2080c, 0x2081c, 4)) + [0x30000])
-# The ADC registers read through the bridge: every address its 7-bit field can hold.
-SNAPSHOT_ADC_REGS = range(0x80)
+# The ADC registers of the OTP control group (hal::mho::acq::OTP_REGS): the ADCs' OTP and fuse registers (assumed),
+# never read (a bare read there is not known to be free of side effects; the stock start reads none of them).
+ADC_OTP_REGS = range(0x5f, 0x66)
+# The ADC registers read through the bridge: every address its 7-bit field can hold but the OTP control group.
+SNAPSHOT_ADC_REGS = [r for r in range(0x80) if r not in ADC_OTP_REGS]
 # Switching a channel on sends 25 frames to its front end (MHO934, every channel, three runs); a scale change 28.
 FULL_SET_MIN = 20
 ADC_BRIDGE, ADC_BRIDGE_READ = 0x3000, 0x3004
@@ -1284,6 +1287,8 @@ def adc_read_words(adc, addr):
     hal::mho::acq::adc_read)."""
     if adc not in (0, 1) or not isinstance(addr, int) or not 0 <= addr < 0x80:
         raise ValueError(f"no ADC register: ADC {adc!r} address {addr!r}")
+    if addr in ADC_OTP_REGS:
+        raise ValueError(f"ADC register {addr:#04x} is in the OTP control group: never read")
     w = (1 << 24 if adc == 0 else 1 << 25) | addr << 16 | 1 << 23
     return w | 1 << 26, w
 

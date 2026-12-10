@@ -273,9 +273,13 @@ class Snapshot(unittest.TestCase):
             self.assertTrue(int(word, 16) & 1 << 23, "every word is a read transfer")
         self.assertEqual(writes[2:], [["0x3000", "0x68a0000"], ["0x3000", "0x28a0000"]])
         self.assertEqual(mc.adc_read_words(0, 0x7f), (0x05ff0000, 0x01ff0000))
-        for adc, addr in ((2, 0), (0, 0x80), (0, -1), (0, "1")):
+        for adc, addr in ((2, 0), (0, 0x80), (0, -1), (0, "1"), (0, 0x5f), (1, 0x61), (0, 0x65)):
             with self.assertRaises(ValueError):
                 mc.adc_read_words(adc, addr)
+
+    def test_the_adc_list_leaves_out_the_otp_group(self):
+        self.assertEqual(len(mc.SNAPSHOT_ADC_REGS), 0x80 - 7)
+        self.assertFalse(set(range(0x5f, 0x66)) & set(mc.SNAPSHOT_ADC_REGS))
 
     def test_the_register_list_is_aligned_and_leaves_out_the_dna(self):
         mc.remote_read_command(mc.SNAPSHOT_REGS)

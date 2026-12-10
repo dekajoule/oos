@@ -2,14 +2,15 @@
 # Copyright (C) 2026 dekajoule
 # SPDX-License-Identifier: GPL-2.0-or-later
 # What rcS asks of the board, the MHO900 here (docs/mho.md): a port of the platform. rcS takes the demo signal; touch,
-# screen and network are the board's. The acquisition board starts from the unit's own snapshot when its owner copied
-# one to /oos (oos-mho-live, after oos-ui runs); a file /oos/mho-manual leaves that to the owner.
+# screen and network are the board's. The acquisition board starts at boot (oos-mho-live --boot, after oos-ui runs)
+# from the unit's own snapshot when its owner copied one to /oos, or with OOS's own start when the owner created
+# /oos/mho-own-start (docs/mho.md); a file /oos/mho-manual leaves that to the owner.
 #
 #   oos-board has-hardware       exit 1: rcS starts no acquisition hardware (oos-mho-live does, in the background)
 #   oos-board early STATUS       gives the CPU's thermal zone the step_wise governor, which drives the fan from the
 #                                zone's active trips (the device tree); mounts /rigol read only (oos-mount-rigol), so
-#                                vendor.bin gives the model and the MAC; starts oos-mho-live 8 s later when
-#                                /oos/mho-snapshot.txt is there
+#                                vendor.bin gives the model and the MAC; starts oos-mho-live --boot 8 s later when
+#                                /oos/mho-snapshot.txt or /oos/mho-own-start is there
 #   oos-board ethernet [MAC]     eth0 with MAC: through the driver's module as on the DHO when the kernel has it as a
 #                                module, else (the driver built in, as in the MHO900 builds' kernel) with ip link;
 #                                exit 0 when eth0 is there with that address
@@ -24,8 +25,8 @@ early)
 		[ "$(cat "$z/type" 2>/dev/null)" = cpu-thermal ] && echo step_wise > "$z/policy" 2>/dev/null
 	done
 	/bin/oos-mount-rigol >/dev/null 2>&1
-	if [ -r /oos/mho-snapshot.txt ] && [ ! -e /oos/mho-manual ]; then
-		(setsid sh -c 'sleep 8; /bin/oos-mho-live > /tmp/oos-mho-live.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+	if { [ -r /oos/mho-snapshot.txt ] || [ -e /oos/mho-own-start ]; } && [ ! -e /oos/mho-manual ]; then
+		(setsid sh -c 'sleep 8; /bin/oos-mho-live --boot > /tmp/oos-mho-live.log 2>&1' < /dev/null > /dev/null 2>&1 &)
 	fi
 	exit 0;;
 ethernet)

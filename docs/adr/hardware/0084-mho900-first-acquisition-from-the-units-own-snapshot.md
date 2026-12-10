@@ -9,7 +9,7 @@
 ADR 0028 ported the MHO900's platform without its acquisition. Since then the bring-up has run on two units (an MHO98
 and an MHO934, mho-dev-6, GitHub issues #4 and #248, verified on the unit): the clock chip takes the unit's table, the
 FPGA its image, PCIe comes up and both ADCs answer behind the FPGA's bridge. What is still missing for a first
-acquisition is the start of the two ADCs (JESD204), of the receiver in the FPGA and of the front ends. Their registers
+acquisition is the start of the two ADCs, of their data lines into the FPGA and of the front ends. Their registers
 are known only in part. The front ends' words differ from unit to unit (their calibration, assumed,
 docs/protocols/mho-acquisition.md section 8), and the ADCs' register set and masks are not known.
 
@@ -26,7 +26,7 @@ DHO800/DHO900. The values come from the unit's own file on the unit; OOS ships n
 
 ## Alternatives
 
-- Working out the ADC, JESD204 and front-end settings register by register: needed for a scope that sets every
+- Working out the ADC and front-end settings register by register: needed for a scope that sets every
   range by itself, but many round trips before anything is measured. It follows the first acquisition, which it can
   then check against.
 - A warm hand-over (starting OOS from the running stock system without a power cycle): it worked on the DHO800/DHO900

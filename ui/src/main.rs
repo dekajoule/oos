@@ -166,7 +166,7 @@ fn main() {
             "This is a {}: OOS drives DHO800/DHO900 hardware only. Demo signal shown (docs/porting.md)",
             m
         ));
-    } else if !drives {
+    } else if !drives && !args.iter().any(|a| a == "--hw") {
         ui.toast(&format!(
             "OOS does not acquire on the {} yet: demo signal shown (docs/mho.md)",
             oos_hal::target::ACTIVE.family_name

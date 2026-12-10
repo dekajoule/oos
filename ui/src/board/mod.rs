@@ -180,6 +180,21 @@ pub trait Board: Sync + 'static {
     // ---- board readings
     /// the FPGA version this build expects (System info)
     fn fpga_version(&self) -> u32;
+    /// While the board's acquisition applies only some settings: the model's others put back at what the board
+    /// acquires, and a line naming them for the screen (a refusal the user sees); None when nothing was put back. The
+    /// default holds nothing.
+    fn hold_to(&self, _: &mut Model) -> Option<String> {
+        None
+    }
+    /// why the last start of the acquisition board by hand failed, while the screen stays on the demo signal (System
+    /// info); None when it did not fail, ran in no start, or the board has no such start
+    fn start_failure(&self) -> Option<String> {
+        None
+    }
+    /// the warnings of the last start of the acquisition board (System info), whether or not it failed
+    fn start_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// alarm limits (degC): SoC, FPGA
     fn temp_limits(&self) -> (f32, f32);
     fn thermal_zones(&self) -> Vec<Zone>;

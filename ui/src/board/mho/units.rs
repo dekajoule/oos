@@ -4,7 +4,8 @@
 //! The MHO900's units beside the record, once per pass of the acquisition loop: the frequency counter
 //! (`oos_hal::mho::counter`) and generators 1 and 2 (`oos_hal::mho::afg`: the FPGA's words, their waveform memory and the relays
 //! of the generator board's microcontroller on `/dev/ttyS4`). **Not yet verified on hardware** under OOS; the words are the ones an
-//! MHO98 showed under the stock system (protocols/mho-acquisition.md section 12).
+//! MHO98 showed under the stock system (protocols/mho-acquisition.md section 12). Their start, once before the first
+//! acquisition: the serial DAC link from the unit's snapshot and the DAC sync request (`afg::link_start`).
 
 use crate::board::{lock, CounterRead, CounterWant, HwShared};
 use oos_hal::mho::afg::{self, Out, Shape};
@@ -34,6 +35,10 @@ pub(super) struct Units {
     table: [Option<(usize, f64, f64, u32)>; GENERATORS],
     /// when a generator's request that failed is tried again
     retry: [Option<Instant>; GENERATORS],
+    /// the generators' DAC link: its words while they wait for the window (written before the next generator's
+    /// words), or why it cannot be set up (said again whenever an output goes on)
+    link_pending: Option<Vec<(u32, u32)>>,
+    link_missing: Option<String>,
 }
 
 /// How long a generator's request that failed waits before it is tried again.
@@ -43,6 +48,47 @@ const GEN_RETRY: Duration = Duration::from_secs(5);
 const GENERATORS: usize = 2;
 
 impl Units {
+    /// The generators' start, once when the board's thread starts, before its first acquisition, whether an output is
+    /// ever switched on (as the stock start sets them up): their serial DAC link with the words of the unit's snapshot
+    /// `unit`, then the DAC sync request. Logged; a snapshot without the link's words leaves it as it is.
+    /// When the window cannot be mapped yet, the words wait and go out before the first generator's words.
+    pub(super) fn start(&mut self, unit: &std::collections::BTreeMap<u32, u32>) {
+        match afg::link_start(unit) {
+            Ok(w) => {
+                self.link_pending = Some(w);
+                self.link();
+            }
+            Err(e) => {
+                eprintln!("oos-ui mho: generators: their DAC link is not set up: {}", e);
+                self.link_missing = Some(e);
+            }
+        }
+    }
+
+    /// Writes the link's words when they wait and the window can be mapped.
+    fn link(&mut self) {
+        if self.link_pending.is_none() || self.window().is_none() {
+            return;
+        }
+        let (Some(words), Some(big)) = (self.link_pending.take(), self.big.as_mut()) else { return };
+        big.apply(&words);
+        eprintln!(
+            "oos-ui mho: generators: their DAC link set up from the snapshot ({} words), then the DAC sync request",
+            afg::LINK.len()
+        );
+    }
+
+    /// The window of the generators' blocks, mapped at the first use; None (logged) when it cannot be.
+    fn window(&mut self) -> Option<&mut Bar1> {
+        if self.big.is_none() {
+            match Bar1::open_len(AFG_WINDOW) {
+                Ok(b) => self.big = Some(b),
+                Err(e) => eprintln!("oos-ui mho: generator: {}", e),
+            }
+        }
+        self.big.as_mut()
+    }
+
     pub(super) fn tick(&mut self, bar: &mut Bar1, out: &HwShared) {
         self.counter(bar, out);
         let want = lock(out).afg;
@@ -121,14 +167,12 @@ impl Units {
         };
         let wave_key = (wave, duty, symmetry, arb);
         let o = Out { on, hz, vpp, offset, shape };
-        if self.big.is_none() {
-            match Bar1::open_len(AFG_WINDOW) {
-                Ok(b) => self.big = Some(b),
-                Err(e) => {
-                    eprintln!("oos-ui mho: generator: {}", e);
-                    return false;
-                }
-            }
+        if self.window().is_none() {
+            return false;
+        }
+        self.link();
+        if let (true, Some(e)) = (on, &self.link_missing) {
+            eprintln!("oos-ui mho: generator {} on without its DAC link set up ({}): the output may stay flat", n, e);
         }
         if on && !self.mcu_tried {
             self.mcu_tried = true;

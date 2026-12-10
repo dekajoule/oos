@@ -21,24 +21,122 @@ depend on it. Code 1 is an early board; codes 2 and up are later ones.
 | 3 | ADC supply | GPIO0_A1 (gpio 1) = 1 (not on code 1) |
 | 4 | front-end supply | GPIO0_A2 (gpio 2) = 1 (not on code 1) |
 | 5 | Ethernet PHY | Motorcomm driver, link down and up again |
-| 6 | sample clock | a **LMK04821** on a GPIO 3-wire bus (`/dev/spi_3wires`), one register table per hardware code (codes 1, 2, 3 and up) |
+| 6 | sample clock | a **TI LMK04826** on a GPIO 3-wire bus (`/dev/spi_3wires`), one register table per hardware code (codes 1, 2, 3 and up), written by the stock program `spi2pll` |
 | 7 | FPGA supply | GPIO1_A0 (gpio 32) = 1 |
 | 8 | FPGA image | a Kintex-7 in slave serial mode: PROGRAM_B, INIT_B and DONE on GPIOs (`/dev/spi2k7_ctl`: GPIO1_B5, GPIO2_C7, GPIO2_C4 from the platform probe), the bitstream streamed over SPI (`/dev/spidev1.0` or `/dev/spidev5.0`: on code 3 the stock device tree enables only spi5 with its spidev, and `/dev/spidev1.0` is not there (platform probes of an MHO954 and an MHO98); `/dev/spidev5.0` on code 1); then 5 s |
 | 9 | PCIe | `pcie-rockchip`, then `xdma`; when no `/dev/xdma0_*` appears, both are unloaded and loaded again, up to 10 times |
 | 10 | front-end bus, generator | the AFE bus on GPIOs (`/dev/spi_simulate`, one chip select per channel, 24-bit frames: section 8); the generator board on `ttyS4` (codes 2 and up) |
 | 11 | others | DAC range driver, LA probe detect GPIO3_D0 (gpio 120, input), front-end overload inputs (`afe_rms`) |
-| 12 | application | per channel the front-end init, the SCU init, then the JESD204 link (section 4) |
+| 12 | application | per channel the front-end init, the SCU init, the ADCs and their data lines (section 4), then the generators with their serial DAC link (section 12.5) |
 
 The clock tables are TI register words: 136 lines `R<n> 0x<aaaadd>`, 24 bits = register address (bits 23:8) and data
 (bits 7:0), the fields apart by a tab; the first line, a reset of R0, carries a label: `R0 (INIT)` then `0x000090`
 (verified on a unit: the bring-up's error on an MHO98, GitHub issue #4). They are the unit's own files `/rigol/resource/conf/init_all_clock_V00_01.txt`
-(code 1), `_V00_02.txt` (code 2) and `_V00_03.txt` (codes 3 and up) (platform probe). OOS ships none of them; the
-bring-up of docs/mho.md reads the unit's own at run time, as it reads the FPGA image. The bus: chip select gpio 50
+(code 1), `_V00_02.txt` (code 2) and `_V00_03.txt` (codes 3 and up) (platform probe). OOS ships none of them: for
+codes 3 and up it has a table of its own (section 1.1), and for codes 1 and 2 the bring-up of docs/mho.md reads the
+unit's own at run time, as it reads the FPGA image. The bus: chip select gpio 50
 (active low, idle high), clock gpio 49 (idle low), one data line gpio 51, and `sysref_reset` gpio 54, left at 0 by the
 stock system (platform probe). The stock clock driver takes these four lines and no others. gpio 52 (GPIO1_C4), listed
 as `reset` beside them in the platform probe, is the DSI panel's reset, as on the DHO: under OOS the panel driver holds
 it, and the bring-up's request for it failed with "Resource busy" on an MHO98 (verified on the unit, GitHub issue #4).
-The frame is assumed to be the LMK04821 data sheet's.
+The frame is assumed to be the data sheet's (TI SNAS605AS, the LMK0482x family).
+
+The chip is an LMK04826: its ID registers read the family's product ID (0x004, 0x005: 0xd0 0x5b) and vendor ID
+(0x00c, 0x00d: 0x51 0x04) and the LMK04826's mask revision (0x006: 37; the LMK04821 reads 36, the LMK04828 32), the
+values of the data sheet. Before it writes the table, `spi2pll` reads these five registers and stops, writing
+nothing, unless each holds that value. Then it sets `sysref_reset` to 1 for 1 ms and back to 0 (where the line goes
+on the board is not known), and sends the table's words in file order, about 10 us apart. The tables set bit 4 in
+the words of register 0 (`R0 (INIT)` 0x000090 with the reset bit 7); bit 4 is `SPI_3WIRE_DIS`, which turns off the
+3-wire mode the chip is read back through. `spi2pll` clears it in every word of register 0, so the first goes out as
+0x80, a reset that keeps the 3-wire mode. After the table it reads 0x16e (`PLL2_LD_MUX`, what
+the Status_LD2 pin shows) and 0x183 (bit 1 the PLL2 lock detect, bit 2 a latched loss of that lock, bit 0 the clear
+bit of the latch) and logs them, 0x02 at every start (PLL2 locked, no loss latched); it goes on whatever they read.
+This is known from the stock clock program's behaviour (with its log of the starts) and the data sheet; under OOS
+**Verified on the unit** (an MHO984, hardware code 3).
+The bring-up of [mho.md](../mho.md) does the same, but goes on only with all five ID
+registers as above, before and after the table, and with a PLL2 lock read-back that is valid and good: it reads
+0x15f and 0x16e too, and goes on only when one of the two status multiplexers (`PLL1_LD_MUX`, `PLL2_LD_MUX`, bits 7:3)
+selects the PLL2 lock detect (2; the data sheet makes the read-back valid only then), bit 0 of 0x183 is clear (set,
+it holds the loss latch clear, so a loss could not be seen), bit 1 is set and bit 2 clear. The message tells these
+cases apart.
+
+### 1.1 OOS's own clock table (hardware code 3 and up)
+
+`hal/src/mho/lmk04826.rs` holds the clock chip's table as OOS's own source: each register composed from its named
+fields with the meaning of TI's data sheet (SNAS605AS, revision AS, May 2020; the section and table of each register
+are named in the code), in the data sheet's recommended order (section 9.5.1: register 0 with RESET, 0x000 to 0x165,
+0x171, 0x172, 0x17C, 0x17D, then 0x166 to 0x1FFF; writing 0x168 starts the VCO calibration). It writes 127 words;
+read-only registers are not written. **Verified on the unit** (an MHO984, hardware code 3): PLL2 locks and the FPGA's
+clock meter reads 49999.
+
+What the board needs is the clock plan the units' table for code 3 and up sets, read with the data sheet (assumed
+where marked):
+
+| part | setting |
+|---|---|
+| mode | single loop (data sheet 9.4.3, table 8): PLL1 powered down, the reference on OSCin straight into PLL2 |
+| PLL2 | reference divider 1, the doubler on, prescaler 2, feedback divider 50: the VCO (VCO0) at 200 × OSCin. The stock system's timing fits a 2 GHz VCO and so a 10 MHz OSCin (assumed: neither is measured; 2 GHz is above VCO0's guaranteed 1840 to 1970 MHz) |
+| DCLKout2 | ÷8 (250 MHz at 2 GHz), LVDS, with duty cycle correction |
+| DCLKout4, SDCLKout5 | ÷20 (100 MHz), LVPECL 1600 mV; the same device clock, LVDS (the FPGA's control clock, which its count at 0x1210 needs: section 4) |
+| DCLKout6, SDCLKout7 | the VCO (2 GHz), LVDS; the same device clock, LVDS (consumer not known) |
+| DCLKout8, SDCLKout9 | ÷2 (1 GHz), LCPECL; SYSREF, LCPECL |
+| DCLKout10, SDCLKout11 | ÷16 (125 MHz), LVDS; SYSREF, LVPECL 1600 mV |
+| OSCout | the buffered OSCin, LVCMOS |
+| groups 0/1, 12/13 and SDCLKout3 | powered down (SDCLKout3: format off) |
+| SYSREF | the pulser, with requests from the SYNC/SYSREF_REQ pin enabled (continuous pulses while it is asserted) and SYNC_MODE 3 (a write of SYSREF_PULSE_CNT starts a pulse train), as the stock system sets it; divider 320 (6.25 MHz); the local SYSREF digital delay two VCO cycles in every group, as the stock system sets it; no divider is reset by SYSREF (every SYNC_DIS bit set) |
+| status pins | Status_LD2 the PLL2 lock detect (which makes the lock bit of 0x183 valid), Status_LD1 the PLL1 lock detect (low), both push-pull |
+
+Which device each output feeds is not known (the board's nets are not traced); the code names leads (the ADCs'
+sample clock on DCLKout6, the generator DAC's clock and SYSREF on DCLKout8/SDCLKout9, a transceiver reference and
+SYSREF for its link on DCLKout10/SDCLKout11, the second ADC's sample clock on SDCLKout7), all assumed. A field the
+plan does not set: a value the data sheet requires is written so (the fixed registers 0x145, 0x171, 0x172, the
+LMK04826's OPT_REG values, the PLL2 lock window, SYSREF_CLR cleared); a field without effect in this mode (PLL1, its
+inputs and holdover, the fields of a powered-down output, delays not used) keeps its power-on default or is turned off;
+where the data sheet's own definition calls for a value, that value. Where the data sheet leaves a choice open and
+nothing explains one value over another, the table takes the stock system's value, named with its field: the local
+SYSREF digital delay `SDCLKoutY_DDLY` (two VCO cycles), `SYNC_MODE` 3, DCLKout8's glitchless analog-delay power
+`DCLKout8_ADLYg_PD` 0. The ten registers the stock system writes outside the data sheet's register map (0x102 + 4·X
+of each group, 0x55; 0x189 to 0x18B, 0) are written as it writes them, in its place: their meaning and reset values are
+not known (the build's gap G-ACQ-12).
+
+An SDCLKout is not switched off by `SDCLKoutY_PD`. In the data sheet's figure 12 that bit powers down only the
+output's SYSREF path (digital delay, half step, analog delay); the device clock reaches `SDCLKoutY_MUX` outside it,
+and table 24 puts the output into the `SDCLKoutY_DIS_MODE` state, which for mode 0 is "active in normal operation"
+(section 11.1.1.5 too: `SDCLKoutY_PD` "can be set" where a pair uses no SYSREF). With `SDCLKoutY_MUX` on the device
+clock the output carries its group's device clock; only `SDCLKoutY_FMT` = 0 powers it down. OOS's first table read
+`SDCLKoutY_PD` as the output's power-down and turned SDCLKout5 and 7 off as unused. On an MHO984 (one power-on, PLL2
+locked in every run) the FPGA's count at 0x1210 (section 4) then read 0; with SDCLKout5 on it read 49999, as with the
+units' tables, with SDCLKout7 alone on it read 0, and the units' table with these two outputs off read 0 too.
+SDCLKout5 is therefore a clock that count needs, taken to be the FPGA's control clock (its LVDS format matches the
+FPGA's LVDS input for that clock, **assumed**). The count does not need SDCLKout7;
+it is on as in the units' tables, consumer not known.
+
+`oos-fpgad clock-table --compare FILE` compares a unit's table with OOS's register by register (register 0 as sent,
+bit 4 cleared): equal, differs (in the documented fields only, or beyond them), written another number of times, or
+written by one only, with the documented reason, and the counts; it never prints a value of the unit's table. A
+difference is allowed only as `lmk04826::DIFFERENCES` documents it, per field: for each register the bits that may
+differ (both tables writing it as often), or that only the unit's table writes it. Another bit, a register missing or
+written another number of times is a difference beyond the documented ones. Against the code-3 table of the stock
+update and of two MHO984s (one per unit, the same result): 135 registers, 113 equal, 13 differ, 0 written another
+number of times, 0 only in OOS's table, 9 only in the unit's, none beyond the documented differences:
+
+| registers | fields that may differ, why |
+|---|---|
+| 0x003–0x006, 0x00C, 0x00D, 0x184, 0x185, 0x188 | read-only (ID and read-back registers): a write has no effect |
+| 0x100, 0x107, 0x130, 0x137 | any field of the powered-down groups 0/1 and 12/13: no effect |
+| 0x11B, 0x123 | DCLKoutX_ADLY and _ADLY_MUX, used only with another output mux: no effect |
+| 0x146, 0x14E, 0x156, 0x15A | any PLL1, CLKin or holdover field there: no effect with PLL1 powered down |
+| 0x147 | CLKin_SEL_MODE, CLKin1_OUT_MUX, CLKin0_OUT_MUX: both inputs routed off, as the data sheet's table 8 has it for single-loop mode |
+| 0x162 | OSCin_FREQ only (PLL2_P and the doubler must be equal): OOS sets 0 to 63 MHz, the range of every reference with which PLL2 can lock at 200 × OSCin; the units' table sets another range and locks all the same (why is not known); with OOS's range PLL2 locked and the FPGA's clock count read 49999 on an MHO984 (2026-12-06) |
+| 0x165 | PLL2_N_CAL[7:0], used only in cascaded zero-delay mode: OOS sets it to PLL2_N |
+
+The bring-up (`oos-fpgad bringup`, docs/mho.md) writes OOS's table for codes 3 and up. Before anything is switched
+on it reads the unit's `init_all_clock_V00_03.txt` and compares it with OOS's; it stops when that file is missing,
+unreadable or malformed (a malformed line is named by its number only) or differs beyond the documented differences.
+`--clock-table FILE` writes FILE instead (a file that reads and parses: the unit's table, for a comparison on the
+bench). An option given without its value is refused. Codes 1 and 2 keep
+the unit's tables: their PLL2 and outputs differ from code 3's, and no own table is written for them yet. mho-start
+writes the unit's table as before.
 
 The FPGA image is chosen by the hardware code; the file is the unit's own under `/rigol/FPGA` (OOS may read it at run
 time, it cannot ship it, ADR 0013):
@@ -48,6 +146,386 @@ time, it cannot ship it, ADR 0013):
 | 1 | `sparrow3_K160T.bit` |
 | 2 to 7 | `sparrow3_RT688.bit` |
 | 8 to 11 | `sparrow3_K160T_LR.bit` |
+
+### 1.2 The front ends' set-up: OOS's own image and the chips' efuse (hardware code 3)
+
+The stock start sets the four front ends up in step 12, after the PCIe mapping and before anything of the ADCs, one
+chip after the other, CH1 first, each completely before the next. Per chip (the bus of section 8; in the order the
+stock start writes):
+
+1. the image: 24 whole words to registers 0x20 to 0x37 in ascending order, then register 6, then register 7;
+2. the offset DAC enabled (register 0x27 bits 15 and 7, one write) and set to midscale (0x28 = 0x8000, not the zero of
+   a range);
+3. the fuse type set to 1 (register 0x2b bits 9:8, one write);
+4. six efuse words, by their codes 0x57 and 0x60 to 0x64: per word, 0x2b bit 8 set, bit 9 set, 0x2a bit
+   9 cleared, the word selected in 0x2b [6:4] ((index + 1) & 7, index 15 to 20 from the code); per bit, ascending (16
+   bits, 5 for the last word), the bit selected in 0x2b [3:0] (0x2a [2:0] for the five-bit word), 0x2b bit 12
+   cleared, 0x2a bit 9 cleared, register 0 read: its bit 0 is the word's bit; then 0x2b bits 8 and 9 cleared, one write
+   each. Every write is the register's whole word as the sequence left it. The words written never depend on what is
+   read;
+5. the fuse type cleared (one write);
+6. the words to registers 0x2f to 0x34 (0x20 + index) in ascending order, corrected: 0x2f with bits 3:2 set, 0x30 with
+   bits 6:4 cleared, 0x32 with bits 15:14 set to 01; the other three as read.
+
+That is 327 writes and 85 reads of register 0 per chip. The stock start checks nothing of it and carries on whatever
+the bus does. What the image's fields, the efuse words and the corrections do in the chip is not known: no data sheet
+of the front ends is known.
+
+**OOS's image** (`hal/src/mho/afe_init.rs`, `IMAGE`, `REG6_FIELDS`, `REG7_FIELDS`) is its own source of the words
+the stock start writes, every field with its name and what it does as far as that is known (the range fields, the
+zero and bandwidth corrections the calibration files fill, the filter triplet), in four classes:
+
+| class | fields | what OOS writes |
+|---|---|---|
+| named | the high-impedance path's input bits of 0x23 and VGA code of 0x29 as its path select sets them; the buffer and high-impedance output bits of 0x2b; DC coupling in register 7 | the value the name gives |
+| carried | three fields of 0x2a (SGA code, the bandwidth field `HIZSga2`, the zero comparator's input select) | the stock values: 0x2a and 0x2b select the efuse word and bit, so every word of the efuse read is the stock start's |
+| stock | bits outside every named field (0x20 bit 3, 0x2c bits 3:2, 0x2e bit 8, register 7 bits 10 and 6), and named fields at a value nothing explains (the bandwidth corrections of inputs 1 to 3 in 0x21 and 0x22, which stay on input 0; the zero-correction fields of 0x26, 0x27 and register 6; the bits of 0x26 the zero calibration sets; the zero calibration's VGA output select in 0x29; the ATT code of 0x29; MUX and the filter triplet of 0x2e, whose third code is never 0; the bandwidth field `HFINv` of 0x37) | the stock value, each field naming what is known of it and the gap that records what is not |
+| efuse | the whole words of 0x2f to 0x34 | the stock placeholders, until the chip's corrected words replace them in step 6 |
+
+A bit in no field is 0, as in the stock words; the image's words are the stock start's. The filter triplet's third
+code, 0x2e bits 5:0, is never 0: with 0 there no filter path is selected and the input does not reach the ADC. On an
+MHO984 CH4's first acquisition then read a constant level; each code 1, 2, 8 and 11 passed the probe compensation
+square, the stock triplet (3, 3, 11) passed it in full, and the image's other stock bits made no difference at that
+setting.
+
+**The efuse read and the efuse's safety.** An efuse is permanent where it is programmed. The stock system is
+**assumed** never to write the efuse: its efuse read sets the fuse type, selects word and bit, clears 0x2b bit 12 and
+0x2a bit 9 before each read, and otherwise only reads register 0. The stock system never sets either of those two bits
+in normal use (only a calibration command that writes any word it is given can); its other writes to 0x2a and 0x2b
+(range, buffer, outputs, zero comparator, bandwidth fields) touch neither them nor the selects, and the fuse type is
+set only for this read. As far as the stock system's behaviour shows there is no path that programs the front ends'
+efuse, and the read sends none. That says nothing of the silicon, so OOS sends exactly the stock start's words during
+the read (0x2a and 0x2b carry the stock image's fields), in its order, and never sets 0x2b bit 12 or 0x2a bit 9 (both
+tested in `afe_init`). The registers the efuse words go to hold the stock placeholders during the read, as at every
+stock start.
+
+**What OOS adds** (decision of the build: stop where the stock start carries on): each chip's efuse is read twice, each
+time with the whole sequence of steps 1 to 5 (the image again before the second, so that it sends the same words), and
+the two must give the same six words, else the chip fails before step 6. Bits 15:1 of register 0 must read the same in
+all 85 reads of a pass and in both passes (the stock start saw them unchanged throughout its reads); a change fails the
+chip after its pass ran to the fuse type cleared. A write or read the bus reports as failed stops at once (the bus
+`afe_init::GpioBus` returns every line operation's error; its read is the 32-clock frame the stock system uses on this
+bus). The first chip that fails ends the set-up; the chips after it get no set-up write (their register 0 was read
+before), and the step says to power the unit off, as after any failed front-end access (a failed correction write leaves
+the corrected words before it written). No efuse validity test exists: an all-zero word is no reason to refuse it, and
+plausible words do not show a good transfer. So the second pass and step 6 are the stock start's set-up of the chip; the
+first pass is the same without step 6.
+
+`oos-fpgad bringup --hw-code 3 --until afe` runs it after `pcie` (docs/mho.md): register 0 of each chip before and
+after (bits 15:1; it shows no set-up, section 8), a line per chip with its counts (648 writes, 170 reads), the efuse
+words only with `--values` (they are the unit's). **Verified on the unit** (an MHO984, hardware code 3): 4 of 4
+front ends, each efuse read twice and agreeing.
+
+### 1.3 The ADCs' start: OOS's own bootstrap, the corrections, the training, QADC (hardware code 3)
+
+After the front ends the stock start writes the ADCs (step 12; the order below is the stock start's):
+
+1. **the bootstrap**: 110 words, each written to ADC 0, then ADC 1, before the next, raw (without the per-register XOR
+   mask the stock system applies elsewhere, section 4; `adc_start::invert`): a prologue of eight (0x63, 0x60, 0x5f,
+   0x00, 0x0a, 0x0e, 0x0f, 0x0d), then a sweep up from register 0 to 0x6e that skips 0x5a, 0x5c, 0x5d and 0x68 to 0x6d
+   (102 registers);
+2. **its tail**: register 0 raw per ADC (they differ in bit 3), register 9 with a selector code per ADC in bits 14:12
+   (5 and 4), register 8 with bits 3:0 cleared;
+3. **the processing bootstrap and the DDR test**: ten whole-word writes (0x1000's acquisition reset, bit 0: 1, 0, and
+   transmit reset, bit 4: 0, 1, 0; the coarse ADC gain 0x105c = 0x55555555, code 1 of the sample packer in lane mode 1;
+   0x1010 bit 29, the last-transfer control; 0x1014's bit 0 and lane bit-range flags [23:20]; 0x4004 bit 31 set, then
+   bits 31 and 2 cleared: the SCU's initialization), no read or wait between them; then (the stock start sends its
+   board notification and the generator MCU's reset request here, which OOS does not: nothing establishes that the
+   acquisition needs them) the DDR-skip branch of the series-900 configuration (the five skip codes 0x1498, 0x14a0,
+   0x14a4, 0x14ac, 0x14b4 read and logged, not applied; both memory resets, 0x1000 bits 2 and 3, low in one write) and
+   the readiness test: 0x1008 bit 29 read once and, while clear, at most 200 more times 50 ms apart; stock selects
+   block RAM (0x1008 bit 31) after the last and goes on;
+4. **the mode-0 corrections** from `cal_adc.hex`: the references (register 9), the FPGA's fine gains (0x1058), the
+   core gains by quarters, the offset bypass (0x1574 bit 0) and 20 ms, the core offsets, the sample clocks (registers
+   4 and 5, every intermediate word), the clock delay (register 1) with a read-back each, a synchronization (0x1000 bit
+   1: 0, 1, 0, 200 us apart);
+5. **the SYNC-delay scan**: per ADC the codes 0 to 7 into register 6 bits 10:8, each with 20 ms, a synchronization
+   and a read of register 7 bit 1; ADC 0 takes the code before its first 1-to-0 change, ADC 1 likewise from the code
+   after ADC 0's; both codes written, a synchronization;
+6. **the data-line scan**: both ADCs to data mode 2 (register 0x0d), output code 0 on every core (bit 15 of 0x16 +
+   8k), Gray off (0x1014 bit 3), a synchronization; per ADC its selection in 0x1014 bits 19:12, then per tap 0 to 31
+   the tap into every line (0x1018, three writes), the calibration pulse (0x1014 bit 2: 0, 1, 0) and the feedback
+   (0x1024, 0x1028, combined by adding the low halfwords, the second shifted by 14); both ADCs to data mode 4;
+7. **the taps**: the reference is the first run of ADC 0's feedback bit 2 that has a change at each end and is at
+   least 9 taps wide; for each group of 14 lines (two per ADC) every line must hold the reference's level at its
+   center, left or right tap, and takes the last matching tap less half the window (the stock window search); per ADC
+   its selection, then each line's tap (three writes); OOS then checks every line at its tap (below, "What OOS adds");
+8. **the core alignment** (0x1014's configuration byte 0x14, data mode 4, a synchronization; per ADC the alignment
+   word 0x1020 disabled; per ADC four observations from 0x1030 at 0x1014 bits 9:8 = 0 to 3; selections from bytes 0
+   and 2 of the first, each modulo 4, a 2 that has a larger code than the other ADC's becoming 4 everywhere; per ADC
+   the selections, then the enables; one word of 0x1020 serves both ADCs): the steps and the rule of the core alignment
+   oos-ui measures (section 11, "ADC core alignment"; `datalines::core_align_with`), on the words as the stock start
+   keeps them;
+9. **QADC**: bit 14 of 0x13 + 8k on all 16 cores, then per core bit 6 of 0x16 + 8k polled until it reads 1 and the
+   enable cleared;
+10. data mode 4, the core alignment again, 1 ms.
+
+The stock start checks none of it and carries on whatever happens; failures of the SYNC scan, the training, the
+alignment and QADC are ignored, and the taps of a failed training are written anyway.
+
+**OOS's bootstrap** (`hal/src/mho/adc_start.rs`, `BOOTSTRAP`, `TAIL`) is its own source: every word is composed of
+fields, each with the meaning known for it or with none, in five classes. These are the 110 words the stock start
+writes.
+
+| class | fields | what OOS writes |
+|---|---|---|
+| named | data modes 1 and 4 of 0x0d's prologue and sweep, the QADC enables off, the core delays 0, the output codes 0, the input mux of ADC channel mode 3 (CH4) in 0x54 and 0x55 | the value with that meaning |
+| replaced | core offsets and gains, sample clocks, clock delay, SYNC delay, reference, register 9's selector field | the stock bootstrap's value, a stock value without a meaning of its own, held until a later step of this start writes the field again (the corrections, the SYNC scan, the tail) |
+| stock value | words and fields without a known field or meaning (the per-core registers 0x10 to 0x12 and 0x17 + 8k, 0x02, 0x03, 0x0a to 0x0c, 0x0e, 0x0f, 0x50 to 0x53, 0x56 to 0x59, 0x5b, 0x5e, 0x66, 0x67, 0x6e, the rest of registers 0, 6 to 9, 0x0d and 0x16 + 8k) | the stock value: the owner's decision for ADC words that are needed and unexplained (the build's gap G-ACQ-1) |
+| OTP control | 0x5f to 0x65: 0x5f's commit-strobe candidate (bit 12) clear and its fuse type set; 0x60's access mode, start-strobe candidate (bit 2) and bit 3 at the levels the stock start writes, its read-select candidates (bits 4, 12) clear and an operating code with no known role; 0x61 (the **assumed** read-only OTP result) and 0x62 written 0; 0x63 with two set-up bits and address 0; 0x64's program enable and data load (bits 13, 14) clear; 0x65 clear | exactly the stock words in the stock order, with the **assumed** bit roles of the ADCs' OTP and fuse registers as their meaning (the owner's decision; the build's G-ACQ-11) |
+| code | register 0 bit 3 (set for ADC 0 only), register 9 bits 14:12 (5 and 4), register 8 bits 3:0 cleared | the stock start's values, meaning unknown |
+
+By entries (buckets, not counts of explained values): 29 with named and replaced fields only, 43 with a stock value
+set, 28 stock value 0, 10 OTP control. Every entry is written, as stock writes it; leaving one out waits for a
+necessity test at the bench.
+The sample-clock writes of the corrections keep a byte of starting words of registers 4 and 5 that differ from the
+bootstrap's (`SAMPLE_CLOCK_SEEDS`), as in the stock start. 0x1018 bits 31:30 and 11:9, whose value differs
+between stock writes, are 1 in the scan's taps 1 to 31 and 0 at its tap 0 and in the taps'
+application: each phase as every stock start seen has it, no value of them qualified. The words of
+0x1000 (bit 1 only), 0x1014 (bit 0 and the lane flags [23:20] as the stock start's bit-range programming sets them,
+then the fields above), 0x1010, 0x1020, 0x105c, 0x1574 and 0x4004 are composed whole from the fields named; one
+shadow of 0x1000 serves the resets, the memory resets and every synchronization (one word for all of them, as
+in the stock start).
+
+**The OTP group's rules** (the ADCs' OTP may be permanent where it is programmed): programming, committing and
+reading the ADCs' OTP and fuses takes sequences of its own (**assumed**); the stock start makes none of them. OOS
+implements none of them.
+The identified program, commit and read-select bits stay clear in every word OOS sends; the other words of the group
+are stock's, carried without a known meaning (0x61, 0x62, 0x63's set-up bits, 0x60's operating codes). Every ADC
+transfer of OOS is encoded by `acq::adc_write` and `acq::adc_read`, which refuse 0x5f to 0x65 for every caller (the
+bring-up, `mho-start`'s recipes and replay, oos-ui); the bootstrap's ten words go through an encoder only `adc_start`
+can call, each checked against stock's word at its place (`adc_start::OTP_WIRE`, written apart from the fields), and
+never with 0x64 bit 13 or 14, 0x5f bit 12 or 0x60 bit 4 or 12 set (`check_write`, `check_read`, run before every
+bridge transfer and tested). A recipe refuses `adc` and `adcread` to the group and a raw write of 0x3000, and
+`tools/mho-check.py` reads none of the group. Written first after power-up, 0x60 bit 2 may be an edge: it may be a
+start strobe whose effect is unknown; stock writes it so at every start.
+
+**QADC** is run as stock runs it at every start and every low-power exit: it is **assumed** to be a calibration inside
+the ADC (QITRIM); no irreversible step in it is known (it uses no register of the OTP group; re-sending its 32 writes on
+a running unit left every register read unchanged and changed the interleave pattern, as a restart does). Whether its
+effect is volatile, and what it does inside the ADC, are not known. OOS limits it to 2 s on a monotonic clock from the
+first enable, checked after every poll (the stock start's limit is 2 s too).
+
+**What OOS adds** (decision of the build: stop where the stock start carries on): `cal_adc.hex` must pass its checks
+(`/rigol/data`, then `/rigol/data/default`, as the stock start) and hold every mode-0 field within its field's range
+before anything is switched on; every read of the `adc` step before it must come back valid, else no ADC word is
+written; DDR that does not read ready within the readiness test's 201 reads stops the step (stock selects block RAM),
+with the time to ready reported otherwise; a bridge read without its valid bit stops at once (the stock start takes it as 0); a SYNC scan without an edge
+stops before the codes; a training without a reference, or with a line no window holds, stops after the scan and data
+mode 4 with no tap applied; a QADC core not done within 2 s (monotonic) of the first enable stops with the outstanding
+enables left set, as stock leaves them. After the taps OOS checks every line at its applied tap, which stock does not:
+the scan's own test under the scan's conditions (both ADCs to data mode 2, a synchronization, per ADC its selection,
+the calibration pulse and the feedback reads), but with each line at its own tap, then data mode 4 again; only writes
+the scan makes. A line passes when its feedback bit holds the reference's level, which is what the window search
+requires of every tap it counts; a line that fails stops the step before the core alignment, the lines named. A bridge
+write is the command, 100 us, the command without its strobe, with
+no wait after it, as the stock start writes it; a read waits 100 us after each of its two words. Nothing is written
+to clean up: the step says to
+power the unit off. The scan's writes never depend on its reads, so a training that fails has sent exactly the stock
+scan's words.
+
+The start's report names, per ADC, the narrowest run at the applied taps and the line(s) that have it, and every
+line's run at its tap (lines by index n, 0 to 27: lines 0 to 13 group 0, loaded with 0x1018 bit 28, 14 to 27 group 1,
+bit 29, the one-hot line mask bit 12 + (n mod 14); checked in bit n mod 14 of the low halfword of 0x1024 or 0x1028;
+which output pair of the ADC a line carries is not established).
+
+**The repeated line check** (OOS's addition, on request: `--line-check-seconds N`): after a line check that passed on
+every line, its judgements repeated for N seconds, both ADCs in turn, before data mode 4, with the check's own writes
+only (a check that failed goes to data mode 4 at once and stops the start); each judgement is the calibration pulse and
+the two reads of 0x1024/0x1028 in the test pattern. Per line it counts the judgements whose low-halfword bit does not
+hold the reference's level and those whose high-halfword bit is set. What the high halfwords mean is not known (in the
+stock training's scans they read 0 at every tap inside a window and carry bits only at the windows' edges), nor what
+one judgement covers, so it counts failed judgements of the training pattern; it is not a bit-error rate of samples.
+The stock system reads these registers only in its training, in the test pattern; whether they judge anything in normal data is not established, so OOS reads them nowhere else.
+
+`oos-fpgad bringup --hw-code 3 --until adc-start` runs it after `afe` and `adc` (docs/mho.md), then reads every
+register but the OTP group twice (census 3, as the `census` step reads) and compares it with the last word written to
+each register (without the status bits and the bits that read otherwise on a running unit: register 9 bits 10:8,
+0x0a bits 15 and 7), counts and register names only; the census stops at the first read that is not valid. With
+`--repeat N` the ADCs are then restarted N times as the stock low-power exit restarts them (the supply cycle of section
+4, the front ends' set-up, the reads of `adc`, the start and its census again); the starts are compared (the SYNC
+codes, the taps, the alignments' selections, the narrowest runs and the narrowest line(s) of each start, QADC's time,
+as counts and ranges) and one line
+names each criterion of the stage met or not: every start completed, both alignments agreeing, every line passing at
+its tap, census 3 valid, ten restarts; beside them the margin, OOS's report and no criterion: the narrowest run at the
+applied taps per ADC (each line's own run of taps holding the reference's level that contains its tap, which a
+left-only match can make narrower than the width its tap was chosen from), with a WARNING naming every line whose run
+is under 9 taps. The stock training requires 9 taps of its reference only and accepts every other line by its match
+at the reference's centre, left or right tap, so a narrower line is a thin margin, not a rejection. The comparison of
+census 3 with the stock system's own
+`:CALibration:ADC:REG?` is the owner's, under stock, and named as not checked, so the line ends "S4 passes once the
+owner's stock comparison agrees" at best. A start that misses a criterion of its own stops the run before any later
+hardware step (a restart, the first acquisition). The comparison with the stock system itself uses census 4 (section
+1.4), which reads the ADCs in the first acquisition's channel mode. **Verified on the unit** (an MHO984, hardware code
+3, warm): a start and ten restarts completed, every line passing at its tap, both alignments agreeing, census 3 valid;
+ADC 1's narrowest run 9 taps. `--line-check-seconds` has not run.
+
+### 1.4 The first acquisition without a recording (hardware code 3)
+
+After the ADC start the stock system finishes its start-up and configures the first acquisition; OOS composes the
+first one for one setting from the formulas and the unit's calibration, with no recording of the stock system
+(`hal/src/mho/first_frame.rs`; the formulas give the words the stock system writes for this setting): **CH4
+alone** (mask 0x8, lane mode 1, ADC channel
+mode 3), 1 MOhm, DC, probe 1, **50 mV/div**, full bandwidth (effective selector 14: MHO954, MHO984, MHO98; 12 on the
+MHO934, with its bank 2 and triplet (3, 2, 9), not run on one), **200
+us/div, 10,000 points** (5 MSa/s), Normal, zoom, logic analyzer, mask and band limit off, an **edge trigger on CH4**,
+rising, noise rejection off, holdoff 8 ns, NORMAL sweep (AUTO on request). The vertical offset and the trigger level
+are the bench's choice (0 and 0 by default, the traced case). In order:
+
+1. **the start's tail**: the hardware-version word 0x401c read; the four AFE offsets 0x1418 to 0x1424 at
+   midscale 0x8000; the bit-range programming of 0x1014 again; 0x4008 three times (LA acquisition off, LA processing
+   off, analog processing on);
+2. **CH4's front end** (the range application at 50 mV/div), from CH4's shadows after section 1.2's set-up: the
+   filter triplet of selector 14 at high impedance, (3, 3, 11) in 0x2e bits 7:6, 10:9 and 5:0
+   (`afe_init::filter_triplet` gives every selector's), 0x1000 bit 8 set, the 17 range updates of the record's selectors (low impedance released, high impedance selected,
+   input gain 0, VGA, ATT, SGA, SGAR, MUX, MUXR, buffer), gear code 0 on CH4's three select lines, the seven zero and
+   bandwidth corrections of input 0 (`cal_afe_zero` 0x1fc..., `cal_afe_bandwidth` 0x138, 0x13c), bit 8 cleared; then
+   in a bracket of its own the offset DAC 0x28 (the record's zero with the offset over `cal_lsb`'s coefficient,
+   clamped);
+3. **the edge trigger** (24 writes, as the stock system makes them for CH4): CH4's level pairs (banks A
+   and B from the
+   level plus the offset, the noise width f32(0.3) x 50 mV/div and the saved effective gain), 0x1004 bit 14 (the
+   peak-output selection for a rising edge), the event clears of engines A and B, the processing bypass off, engine A's
+   route (CH4's codes 6 and 7) and pattern (2, 1, 2, 1) with a read of 0x201c that is only diagnostic, mode 0, the IIR
+   word for DC, holdoff type 4 and 8 ns, 0x2264 bit 16 cleared, AUTO's enable and its timers (5 ms, 200 ms);
+4. **the scope configuration**: ADC channel mode 3 (`adc_start::apply_mode3`: the mux words 0x1084 and 0x0002 per ADC,
+   then section 1.3's corrections with `cal_adc`'s mode-3 fields, the offset bypass branch); census 4 (OOS's addition,
+   below); the acquisition (0x1004:
+   ADC ordering, the Average/Sinc rate selection, inversion, filter flags, mode 0; 0x4008 analog processing; the channel
+   delays 0x1080/0x1084 with the preprocessing reset; the rate 0x10d0, 0x10d8 = 50, 0x10d4; the Stray bypass again;
+   0x1328 delay code 13; 0x10b0, 0x1148, 0x404c = 5; 0x10dc; depth 10,000, pre and post 5000 each, allocation 512); the
+   horizontal words (the windows 10721 and 10593, the FIR bypassed for four channels, Sinc factor 1 off for zoom and
+   main, linear interpolation off, Intx2 off, Sinc selector 2 off, early control 8 and 8, 0x10a0 = 64, the main coarse
+   and fine delays with CH4's fine code 7, compression off, the transmit counts 1000, 10000, 10000, the multiplier
+   word); the waveform gain (0x105c and the main and zoom gains and offsets from the record's gain); the mask unit off
+   (0x610c, the reset time 0x4068, 0x4020, 0x611c); zoom off, AUTO again, the fine-trigger enable (0x4080 bit 28,
+   0x1154 bit 10);
+5. **Single**: the status clear, the stop sequence, a capture of one frame from frame 0 (record sequence), the poll
+   of the readable-frame gate every 10 ms, the stop sequence, the playback and **one read of 20,016 bytes** from
+   `/dev/xdma0_c2h_0`;
+6. **Run**: captures of the formula's 9 frames, the banks alternating at the frame cap 30720, each polled, stopped,
+   played back and read, until the frames asked for are read.
+
+A frame is a 16-byte prefix (kept, not decoded) and 10,000 unsigned words; volts at the input are `(code - ground) x
+increment` with the ground `32768 + offset x 7500 / scale` and the binary32 increment of 50 mV/div, 0x36dfb23b
+(the calibration took effect through the front end's and the waveform gain's words; no second gain on the host).
+
+**Another vertical setting of CH4 on the configured board** (`Scope::change`; `set_offset` and `set_level` for the
+offset or level alone). The scale is a key of the 1 MOhm grid (`board::scale_ladder`: the 1-2-5 decades with their
+fine steps, 1 mV/div to 10 V/div at the input, the Programming Guide's range with probe 1; a probe is the screen's
+factor). Its record is the first key at or above it in the bank of the bandwidth class (section 1.1's selection;
+selector 2 and bank 0 for the 20 MHz limit), read from the unit's files once (`first_frame::Book`) and checked before
+it is used: the key the grid's, the selectors within their fields, a pairing of input gain and VGA that the stock system
+writes zero corrections for (input 0 with VGA 0 or 1, inputs 1 to 3 with VGA 2), a usable gain and coefficient, the
+offset DAC's codes at the offset limits inside its range. With another scale or bandwidth, step 2's application with
+that record (the triplet first only for another bandwidth: the stock system writes none for a scale change; the filter
+triplet of selector 2 is (0, 0, 5)):
+
+- the input gain: input 0 as in step 2; inputs 1 to 3 register 7's mode 0, then 0x20 bits 2:0 = 0, 4, 6 (input 1
+  also bits 15:13 = 5), then 0x23 bits 13:11 = 2 (18 range writes, one more than input 0);
+- the gear code of the input gain: 0, 4, 0, 1 for inputs 0 to 3;
+- the zero corrections of the pairing, from CH4's block of `cal_afe_zero` (0x8c bytes a channel): input 0 / VGA 0 at
+  0x3c (the first stage in 0x23, the VGA code in 0x35 bits 8:0, the SGA pair in 0x27, the MUX pair in 0x06), input 0 /
+  VGA 1 at 0x58 (step 2), inputs 1 to 3 / VGA 2 at 0x74 (the first stage in 0x26, the SGA and MUX pairs);
+- the bandwidth corrections of the input gain, from CH4's block of `cal_afe_bandwidth` (0x50 bytes): input 0 at 0x48
+  (0x24, 0x25), inputs 1 to 3 five words of their row of six at `(input - 1) x 0x18 + 4` (the LF trim 0x22 bits 15:8,
+  the MCC trim 0x20 bits 6:4, then 0x21 three times: the MHF high trim bits 11:7, the MHF low trim bits 6:0, the PK
+  trim bits 15:12); the MHF low trim is 0x73, the code the stock start uses in place of the stored word for every
+  channel and input gain 1 to 3 at each start, and the row's first word (a DC trim) is not written, as by the stock
+  system;
+- the offset DAC's code from the record's zero and the coefficient of its input gain (`cal_lsb`).
+
+Then the waveform gain's words when they differ (the record's gain, or GND), 0x1004's lane filter flags 23:20 for
+another bandwidth (all four set for CH4's 20 MHz limit with CH4 alone, as the stock system
+writes them; no FIR is enabled below 1 GSa/s with or without the limit), and CH4's level pairs from the new scale and
+gain. DC and AC are register 7 bit 15 (1, 0), one write, as the stock system writes it; GND writes nothing to
+the front end and makes the waveform gain 0 with the offset word at the ground code `i32(f32(f32(offset) / f32(scale)) x
+7500 + 32768)`, so the frames read 0 V (while that ground lies within the 16-bit codes; beyond them, an offset of more
+than about 4.4 divisions, what the FPGA returns is not established). An offset alone is CH4's 0x28 in a bracket of its own, then the level pairs
+(their codes hold the offset); a level alone the two pairs; a coupling alone writes no level pair (their codes do not
+change). The limits: the offset within the stock limit of the
+record's input gain (±1, ±10, ±20, ±100 V for input gain 0 to 3; ±20 V for input gain 3 above 50 up to 200 mV/div)
+and within the data sheet's range of the scale; with the stock records' input gains the two are the same, the data
+sheet's ranges (±1 V up to 65 mV/div, ±10 V up to 274 mV/div,
+±20 V up to 2.79 V/div, ±100 V above); the level within 4.5 divisions either side of the screen's centre, `-4.5 x
+scale - offset` to `4.5 x scale - offset` (the Programming Guide's range of the edge trigger's level); anything else is
+refused before a write. Every change is made with no capture armed: the bracket's 0x1000 is also the acquisition's word,
+and the stock system's bracket for a vertical change is not serialised with its acquisition's own writes to it. A
+front-end write or gear line that fails closes the bracket again and writes nothing more. The start configures DC; the
+first target's own words (step 2) are this application at 50 mV/div with the triplet.
+
+**Another horizontal setting of CH4** (`hal/src/mho/horizontal.rs`, `Scope::horizontal`; `start` takes one too): a time
+base of the 1-2-5 grid, an explicit depth and a horizontal position T (the time at the screen's centre relative to the
+trigger), composed as the stock system composes it for CH4 alone (lane mode 1, maximum 4 GSa/s), Normal acquisition:
+
+- the rate `min(4 GSa/s, trunc(trunc(D x 10^15 / S) / 10))` with S in fs/div, then the stock substitutions (20 to 10,
+  40 to 25, 100 to 50, 200 to 125, 400 to 250 and 625 to 500 MSa/s, 1.25 to 1 and 2.5 to 2 GSa/s); `0x10d0` bit 15
+  and the high-rate divider above 250 MSa/s, else `0x10d8` = 250 MSa/s over the rate; `0x1004` bit 2 below 500 MSa/s;
+  the acquisition-delay code of the rate (6 at 500 MSa/s, 8 at 250 MSa/s, 13 at the others covered);
+- the screen `T - 5 S` to `T + 5 S` and the record from `T0 = T - trunc(D x dt / 2)`: with a whole number q of 1 to
+  1000 samples per pixel (S / 100 / dt), the selected memory range is `1000 q` points from `(D - 1000 q) / 2`
+  whatever the position, with no fraction; Sinc 1, linear interpolation 1:1 and compression 1, so the transfer is that
+  range (`0x11f0`/`0x11f4` its count rounded up to eight), the windows `0x1100`/`0x1104` its length + 721 and + 593
+  (K = 0), their starts `0x1108`/`0x110c` its start, the Sinc input lengths its length + 56;
+- the post-trigger points `ceil((D x dt + T0) / dt)` (a span of 0 taken as 1), the pre-trigger points the rest of D
+  (at least 0), the post-fine delay `D x dt + T0 - post x dt`, which enters CH4's fine code `(7 dt + post-fine) / dt`
+  (7 at a position of whole samples, 6 between two); the depth `0x10e4`, the allocation and frame cap from D, the
+  frames of a capture from the stock frame-count limits; AUTO's interval and timeout from S.
+
+The application is the scope configuration of a start at that setting from its acquisition words on, with nothing
+armed: the acquisition, the horizontal words, the waveform gain, the mask unit off, the system words, AUTO's enable and
+timers and the fine-trigger enable (the stock system makes a configuration pass for a horizontal change; the ADC
+channel mode is not applied again, the channel mask being unchanged), keeping the lane filter flags of the bandwidth on
+the board and the lane inversion flags the start set. The next capture starts at bank 0 (the frame cap changes with the
+depth). In a frame the trigger point is at the pre-trigger points less the memory range's start.
+
+What is covered, and why the rest is refused before a write: the depths 1k, 10k, 100k and 1M points (the stock depth
+selectors 1 to 4; 10M and up need the transfer's compression, more than 1000 samples per pixel); rates up to
+500 MSa/s (above, the stock configuration replaces the offset bypass with the interleave correction from the unit's
+stray files, and from 1 GSa/s it selects FIR profiles; OOS has neither); a whole number of 1 to 1000 samples per pixel
+(a substituted rate that leaves a fraction, as 125 MSa/s at 5 us/div with 10k, needs linear interpolation; fewer than
+one, Sinc interpolation); the record's span and AUTO's timeout within half the 2 s a capture may wait (so 20 ms/div at
+most; the stock Roll and Scan modes start at 50 and 200 ms/div); one read of the stream (4 MiB) for a capture's frames;
+the position within `5 S - dt` of the centre (the trigger point on the screen, at least a sample from either edge; the
+stock system allows more: pre-trigger beyond the screen and delays after the record). With 10k points that is 2 us/div
+to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us/div, with 100k 20 us/div and 100 us/div to
+20 ms/div, with 1M 200 us/div to 20 ms/div. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
+points, as the stock system writes them for that setting.
+
+**Fields whose meaning is not known** carry the value the stock system writes there (gap G-ACQ-9): 0x1148 = 0xc0
+after the stored average count, 0x131c bits 31:16 = 0x0578 beside the early codes, bit 30 of the main view's delay
+words (the delay option, 1), bit 30 of the compression words 0x1170/0x1174 and of the mask unit's 0x610c (set in every
+write). Only bits whose value differs between stock writes have no stock value (0x10d0 [31:16] and [14:8],
+0x10dc [31:16], the Sinc controls' [30:24], 0x610c [29:28]): no bit of them is set in every stock write, so they are
+written 0 (G-ACQ-4); read residue is never written back (0x226c bit 1, 0x4080's read bits). K = 0 in the processing
+window, as the stock system's starts write it; the disabled zoom view a copy of the main view, the stored average count
+2, channel and probe delays 0 (the stock defaults). **Left out** (the setting does not use them; each an unqualified
+omission): the logic analyzer's writes (0x7034, 0x1280), 0x1428, CH1's start-up scale, the Sinc preload, the
+high-impedance selects of CH1 to CH4, the vertical reset and set-up of CH1 to CH3, the mask reset and configuration,
+the generator, Bode, the DVM, utility and hot-plug, the status-decoder reads before the range.
+
+**What OOS adds**: the inputs are checked before anything is switched on (the model's selector must be 14, the record's
+key the grid's and its path input 0 with VGA 1, its gain finite and positive, the coefficient nonzero, the mode-3 fields
+in range); a capture whose frames do not become readable within 2 s stops the step (the stock Single waits forever);
+a poll whose gate comes with indices outside the armed range stops it; the frames come in one read of the stream, and
+a read that returns another size (no second read completes a short one) stops it; the Single must hold a two-level signal with
+edges at 1 kHz within 1 % (the probe compensation output), and every Run frame must agree with it (frequency within 1
+%, levels within 3 % of its swing). Before the first write the 0x1000 word the ADC start left must hold only the bits
+its owner sets, and no front-end write may select an efuse read or a fuse type (0x2a bit 9, 0x2b bit 12 and bits 9:8).
+Right after the ADC channel-mode writes, before anything is armed, it reads every ADC register of both ADCs but the OTP
+group 0x5f to 0x65 twice back to back (census 4, read only, as census 3 reads; a read not valid stops the step), so
+that the ADCs' state in channel mode 3 can be compared with the stock system's in the same mode (CH4 alone); its
+bridge accesses are not in the step's counts.
+
+`oos-fpgad bringup --hw-code 3 --until first-frame` runs it after `adc-start` (docs/mho.md), saves the raw frames to
+a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (readable by root alone; `single.bin`, `run.bin`), then runs the stop
+sequence after the last read, and prints each frame's length, extremes, mean,
+levels, frequency and duty cycle. `--afe-words FILE` lays front-end words over the application for a bench A/B of
+single fields (docs/mho.md); the overrides pass the same checks before any write, including that 0x2e keeps a filter
+path. **Verified on the unit** (an MHO984, hardware code 3, warm, without overrides): the Single at 1000.00 Hz, 10 of
+10 Run frames consistent, levels 0.0004 V and 0.3113 V at CH4's input with the offset at -150 mV, with 0x4020
+written 0 (its stock word 0x6000 has not run on a unit). `--afe-words` has not run as committed (the A/B that found
+the filter path used a scratch build of it).
 
 ## 2. Register window and read-out stream
 
@@ -74,8 +552,9 @@ into the waveform buffer. That is a copy on the processor's side, not part of th
 | 0x5000 to 0x5040 | Bode analysis | new |
 | 0x6058 to 0x6064 | WAU: Bode source | new |
 | 0x610c to 0x6158 | WAU: mask and pass/fail | the DHO has this block at 0x1184 to 0x11cc |
-| 0x10100, 0x10108 | a PWM output (assumed: an offset or level DAC) | new |
-| 0x20004 to 0x20818 | JESD204 receiver of the two ADCs | new |
+| 0x10100, 0x10108 | generator 1 and 2: offset, a PWM code (section 12.5) | new |
+| 0x10120 | generators: DAC sync request (section 12.5) | new |
+| 0x20004 to 0x20818 | generators: serial DAC link (section 12.5) | new |
 | 0x2001c, 0x20020 | generator 1 and 2: amplitude (section 12.5) | new |
 | 0x40004, 0x50004 | generator 1 and 2: output (section 12.5) | new |
 | 0x100000 to 0x107ffc, 0x200000 to 0x207ffc | generator 1 and 2: waveform memory (section 12.5) | new |
@@ -135,10 +614,14 @@ table above that are new as a whole):
 | 0x4044, 0x4048 | FPGA DNA |
 | 0x4100 | stop reason (read, written to clear); 0x4104 an AUX output control |
 
-## 4. ADCs and their link
+## 4. ADCs and their data lines
 
-Two ADCs, interleaved (data sheet: 4 GSa/s), each behind a JESD204 link into the FPGA. The processor reaches their
-registers through an SPI bridge in the FPGA:
+Two ADCs, interleaved (the scope's data sheet: 4 GSa/s), named RT8847IQ in the EEVblog forum's MHO98 teardown thread
+(forum, not verified here: their markings are not read under OOS). Each sends its samples to the FPGA over 28 data lines, every line
+with an input delay of its own (ADC data lines, below); there is no JESD204 link to the ADCs. The block OOS took for
+a JESD204 receiver is the generators' serial DAC link (section 12.5), and `sysref_reset`, a line of the clock chip's
+(section 1), goes to a place on the board that is not known. The processor reaches the ADCs' registers through an SPI
+bridge in the FPGA:
 
 ```
 0x3000 = strobe | select | addr << 16 | data     ; strobe = bit 26, select = bit 24 (ADC 0) or bit 25 (ADC 1)
@@ -153,17 +636,74 @@ issues #4 and #248, the bring-up's `adc` step of docs/mho.md under OOS, after th
 register is written the raw words differ from ADC to ADC and from unit to unit; 0x09 (0x0700, once 0x0d00), 0x0a
 (0x8080), 0x0b (0) and 0x0e (0x0080) read the same on all four ADCs.
 
-The ADC clock count 0x1210 read **49999** on both units under OOS (the DHO800/DHO900 reads 62500 at its 1.25 GHz, and
-the same count goes as the clock: docs/models.md). Whether the stock system reads the same on the MHO900 is not yet
-known; `tools/mho-check.py` reads it from version 7.
+The ADC clock count 0x1210 read **49999** on both units under OOS with their own clock tables, and the stock system
+reads 49999 as well in its starts: its start compares the count with the DHO's (62494 to 62506), finds it off, and
+goes on. On the MHO900 the register is a meter of two clocks, not a count of the ADC clock (**assumed**): a gate in the
+FPGA's main clock f0 stays high for 125000 f0 cycles, a 16-bit counter counts the
+FPGA's control clock f_A meanwhile, and when the gate falls a load in the f_A domain copies the count less one, so it
+reads 125000 · f_A / f0 − 1, modulo 65536 (the count is 16 bits; what the register's upper 16 bits hold is not known,
+and a ratio from a count assumes the counter did not wrap). 49999 is f0/f_A = 2.5: f_A about 100 MHz (the clock chip's SDCLKout5, section 1.1), f0
+about 250 MHz (its source is not known; the converters' returned data clock is a lead). Until both clocks run nothing
+is loaded, and the register reads 0 (which of the two is missing, the count does not tell): on an MHO984 it read 0
+with SDCLKout5 off (section 1.1). The bring-up's `adc` step (docs/mho.md) fails on a word with any of the upper 16
+bits set (named as such, without a ratio), on 0 ("never latched") and, on hardware code 3 and up, on a count outside
+49999 ± 5 (one part in 10^4, the relative tolerance of the stock start's own check carried over to this count, not a
+measured spread; with the ratio the count gives if the counter did not wrap); codes 1 and 2 have other clock tables,
+and their count is not known. mho-start reads the meter after its bring-up and stops there, before it sets or arms
+anything, with a `RESULT` line naming it (section 10). `tools/mho-check.py` reads the count from version 7.
+
+**The supplies cycled as the stock low-power mode does.** On entering its low-power mode the stock system stops the
+acquisition and waits for the stop, waits 100 ms, switches the front ends' supply (gpio 2) off, then the ADCs' (gpio
+1), and waits 1 s; on leaving it, it switches the ADCs' supply on, then the front ends', waits 100 ms, writes the clock
+table again and waits 100 ms before its driver start runs again (the ADCs' set-up and training included). It touches
+neither the FPGA's supply (gpio 32) nor the FPGA, does not load the FPGA again or restart PCIe, and makes no write
+known to isolate the FPGA's pins towards the unpowered parts. It refuses the mode on hardware code 1. The rail levels, how fast they fall and whether the ADCs or the clock chip reset with them are not
+known. The bring-up's `cycle` step (docs/mho.md) does the same without the driver start, on hardware code 3 only
+(given and read from the straps), writing nothing to an ADC. In place of stock's Stop it checks that the acquisition
+reads stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear; the bring-up loads the image
+anew and writes no FPGA register but the ADC bridge, so nothing armed one). DONE high says the image is loaded, not
+that the FPGA's outputs are idle or that nothing back-powers the ADCs through them; stock rules out neither. While the
+supplies are off nothing is read or sent. Whether the cycle reached the ADCs is judged only from reads with the
+supplies on, before and after: reads that differ are evidence that it did, not proof that the supplies discharged, and
+none differing is inconclusive. A supply that does not switch after another has leaves the board partly powered, a
+state stock never makes: the step stops and says to power the whole unit off. The state the ADCs read in after the
+cycle is **the state after this supply cycle, not their power-on reset state**: the FPGA stays configured, and nothing
+joins the cycle to the ADCs' own reset. **Verified on the unit** (an MHO984, hardware code 3).
+
+**The census of the ADC registers.** The bring-up's `census` step reads every ADC register, 0x00 to 0x7f, of both
+ADCs, before anything is written to an ADC, each with the bridge's valid bit: once before that cycle (census 0, the
+state after the bring-up's own power-on) and once after it (census 1), and fails unless every read is valid. It reads
+each register twice, the second read right after the first: a register whose two reads differ is **live**, it reads
+something that changes on its own (a counter, a measurement, a status) and not only a setting, and it is compared with
+no other census. Two bits are taken as status (**assumed**) and are not compared between censuses either:
+bit 1 of register 0x07, which the stock start's SYNC-delay scan reads as its feedback, and bit 6 of 0x16 + 8k (core k
+of eight), which the stock QADC calibration polls as done. Stock reads register 0x0f whole as a status, but uses only
+settings in it, so 0x0f is compared whole. One register is left out by a role found at the bench: ADC 0's 0x37, which
+on an MHO984 read the same in both reads of each census and another value after each supply cycle (ADC 1's held); it
+**settles at each power-up**, for a reason not known. Such roles are
+per ADC, in a small table later findings add to. Census 1 against census 0, over the registers live in neither, is evidence
+that the cycle reached the ADCs where reads differ, and inconclusive where none does. With `--census-twice` it cycles
+the supplies again and fails unless census 2 reads the same as census 1 in every register live in neither, without
+the status bits and the registers by role, and when no register is left to compare. A register that holds between its two reads but differs between the censuses fails it: reading twice
+finds what changes within a census, not what settles otherwise after each cycle. It leaves out the group 0x5f to 0x65: the ADCs' OTP and fuse registers (**assumed**), where a read needs control
+writes first, stock's start reads none of it, and whether a bare read there has a side effect is
+not known, so OOS never reads it. A census tells what the registers read in the state after the cycle; it does not
+tell their reset values, and it does not tell whether one of the words the stock start writes to the ADCs first (below)
+is needed (a register that already reads that word may still need the write's timing or order). It is the input of a
+comparison with those words made off the scope by the owner; its words stay on the owner's computer.
 
 The stock system XORs the data with a fixed mask per register before it writes it, as it does for the DHO's ADC
-(adc-spu-init.md); the masks are not known yet.
+(adc-spu-init.md). The masks and the words its start writes to the ADCs first are fixed,
+the same on every unit: they hold nothing of the unit's own. What they mean is not known yet.
 
-At a cold start the application pulses 0x2003c (1, 5 ms, 0; assumed: the link reset), sets up the receiver
-(0x20004 to 0x2002c, 0x20400 to 0x2040c, 0x2080c to 0x20818) and enables the DAC sync for 50 ms. Assumed: the JESD204
-link takes the place of the DHO's lane alignment (adc-spu-init.md); the ADC bit slip words 0x101c and 0x102c point to a
-remaining alignment step.
+The ADCs' start writes nothing in the block 0x20000 to 0x20818, nor 0x2003c or 0x10120: in the stock system's
+starts the words of that block and the 1, 0 pairs of 0x10120 come from the generators'
+start after the ADCs', and 0x2003c is written (1, 5 ms, 0, then the link and 0x10120 for 50 ms) only when the stock
+system leaves its low-power mode. The block is the generators' serial DAC link (section 12.5). OOS took it for a
+JESD204 receiver of the ADCs and wrote it with a reset pulse of 0x2003c in its ADC start; `mho-poll` had seen 0x2003c
+and 0x10120 change in a mapping it only read, which does not tell who changed them. The ADC bit slip words 0x101c
+and 0x102c belong to a bit-slip calibration (**assumed**) that the stock system does not run in its start or in an
+ordinary acquisition.
 
 **ADC sync delay.** Each ADC has a sync delay in ADC register 0x06 bits 10:8 (0 to 7). **Assumed** (not traced): the
 stock start steps it from 0 to 7 for each ADC before the data lines' calibration: after each step 20 ms, a pulse of
@@ -556,7 +1096,8 @@ its set is the snapshot's channel: the owner connects the probe compensation out
 to it, and the tool steps it through every scale (28 frames each), then sets it to 1 V/div (0.1 V/div when the signal
 is under 1 V peak to peak, behind a 10:1 probe), 1 MOhm, DC, 200 us/div, edge trigger at the signal's mean, and lets
 the stock system acquire. Then it reads the select lines, the FPGA's configuration registers (the offsets of section
-3 the stock system uses in the SPU, TPU and SCU blocks, the JESD204 receiver, the PWM words and 0x30000; not the DNA),
+3 the stock system uses in the SPU, TPU and SCU blocks, the generators' serial DAC link, the PWM words and 0x30000;
+not the DNA),
 the 128 registers of each ADC through the bridge of section 4, twice (a register counts when both reads are valid and
 equal), and the stock system's measurements and trace of the signal as a reference. Everything is set back. The
 report `mho-snapshot-<model>-<date>.txt` ends with a part for OOS, after the line `---- oos snapshot ----`:
@@ -680,10 +1221,14 @@ nothing of it driven by OOS:
     drove it with the clock resting high and without pauses up to mho-dev-14, and no front end took a word: every
     register and the status read 0x0000ff (two MHO98, mho-dev-13, issues #4 and #491).
   - A read frame is 32 clocks: the driver sends 0x80 (assumed: bit 7 read, register 0) and 24 bits come back on the
-    data-in line. The stock system reads twice, 2 ms apart, every few hundred ms while a channel is at 50 ohm, and once
-    more when it goes back to 1 MOhm; nowhere else. It read 0x0c40ff at 50 ohm and 0x0440ff after (MHO934, every
-    channel; the same on every channel of the third MHO98). Assumed: bit 19 is a state of the 50 ohm path, and the
-    reads watch it for an overload.
+    data-in line. The register's value is the first 16 of them, high byte first; the stock system takes those two
+    bytes and leaves the third, which is not data. It reads twice, 2 ms apart, every few hundred ms while a channel is
+    at 50 ohm, and once more when it goes back to 1 MOhm; nowhere else. The frames read 0x0c40ff at 50 ohm and
+    0x0440ff after (MHO934, every channel; the same on every channel of the third MHO98): register 0 is 0x0c40, then
+    0x0440. Assumed: bit 11 of the value is a state of the 50 ohm path; what the stock system reads it for is not
+    known. Bits 6 and 10 (0x0440) are set already while the stock system reads a front end's efuse through register
+    0 at its start, before the front end is set up: they show no set-up. OOS reads the 16 bits and only reports
+    them.
   - Chip select per channel: CH1 cs3 (gpio 68), CH2 cs2 (gpio 69), CH3 cs1 (gpio 66), CH4 cs0 (gpio 76).
   - A scale change sends 28 frames in a fixed order (some registers two or three times), the offset one frame
     (0x28), AC or DC coupling one (0x07), the bandwidth limit the scale's 28 frames with 0x2e and 0x28 changed. A
@@ -739,8 +1284,9 @@ nothing of it driven by OOS:
 
 ## 9. Open at the bench
 
-- the LMK04821 settings and the ADC register set and masks (sections 1 and 4);
-- the JESD204 link values and how to see that it is up;
+- the LMK04826 settings (what each register of the unit's table sets) and the ADC register set and masks (sections 1
+  and 4);
+- the generators' serial DAC link: what its words set and how to see that it is up;
 - the front ends: what the registers of section 8 mean bit by bit; how the unit's own values follow from its
   calibration files (or, failing that, a table of them per unit taken under the stock system with `--afe`); what the
   50 ohm trim of 0x2c and 0x2d does and what the read of register 0 reports; which bandwidth 0x2e's full-bandwidth value stands for;
@@ -753,14 +1299,18 @@ nothing of it driven by OOS:
 the stock system (section 7) and arms one acquisition. The order is assumed from the stock cold start (sections 1
 and 4); a step that does not read back as written does not stop the run, it is reported.
 
-1. The bring-up of docs/mho.md: supplies, clock table, FPGA image, PCIe.
+1. The bring-up of docs/mho.md: supplies, clock table, FPGA image, PCIe; then the FPGA's clock meter (section 4). A
+   meter that never latched or does not read the MHO900's count ends the run with `RESULT: the clock meter: ...;
+   nothing set or armed` (exit 1): no step below, no recipe and no diagnostic runs.
 2. The ADCs: every register of the snapshot that read valid and the same twice, ADC 0 then ADC 1, in address order,
    written through the bridge (section 4) with the data as read. The stock system's masks are already in that data:
    it is what the ADC holds.
-3. The link: 0x2003c = 1, 5 ms, 0; the JESD204 receiver's words of the snapshot (0x20004 to 0x20818); 0x10120 with
-   bit 0 set for 50 ms (assumed: the sync enable of the stock cold start), then with it cleared.
-4. The FPGA's configuration: the snapshot's words in address order, the SCU's mode word 0x4008 last. Left out: the
-   status and read-back words (0x11e8, 0x1208, 0x120c, 0x1210, 0x1438, 0x401c, 0x4030, 0x4034, 0x40b0, 0x40b4,
+3. Nothing of the generators': their serial DAC link (0x20004 to 0x20818), 0x10120 and 0x2003c are left to their
+   own start (section 12.5). Up to mho-dev-70 this step wrote 0x2003c = 1, 5 ms, 0, the snapshot's words of the
+   block and 0x10120 with bit 0 set for 50 ms (the phase `link`; a recipe naming it is refused now).
+4. The FPGA's configuration: the snapshot's words in address order, the SCU's mode word 0x4008 last; the zoom words
+   0x14f8 to 0x1514 are each slot's main gain and offset, not the snapshot's read-back of them (section 12.3). Left
+   out: the status and read-back words (0x11e8, 0x1208, 0x120c, 0x1210, 0x1438, 0x401c, 0x4030, 0x4034, 0x40b0, 0x40b4,
    0x40c0, 0x40c4, 0x4100) and the words the arm writes itself (0x1000, 0x4004, 0x400c, 0x4010 to 0x4018, 0x4080).
    The control words 0x4004, 0x400c, 0x1000 and 0x4080 read back with state bits: an MHO934 and an MHO98 read
    different values in the same setting, and 0x4080 with its done bit set (verified on the unit, `--snapshot`,
@@ -774,15 +1324,18 @@ and 4); a step that does not read back as written does not stop the run, it is r
    made them when it started. Then the front end of the snapshot's channel: the set of its switch-on, then the words
    of its scale, in the order the stock
    system sent them (section 8); then the twelve select lines at the levels the snapshot read.
-6. A read-back of steps 2 and 4: how many words and registers read as in the snapshot, and the first that do not.
+6. A read-back of steps 2 and 4: how many words and registers read as in the snapshot, and the first that do not
+   (the generators' words and the zoom words left out: this start does not write the first, and the second do not
+   read back what was written).
    A write-only register or a status bit may read otherwise and be right.
 7. One acquisition with the sequences of the DHO800/DHO900 (acquisition-start.md, record-play.md): the status
    cleared, the arm, up to 2 s for 0x4080 bit 30, the play side's pass-through, the play-last read-out of 4000
    points around the record's middle, then one read of the stream. The FSM's channel mask is the snapshot's (bits
    3:0 of 0x4008). Up to three tries.
 
-8. Diagnostics, each variant with one acquisition read and reported: the front ends' status read on all four
-   channels (32 clocks, 0x80 out, 24 bits in; the stock system reads 0x0440ff at 1 MOhm, section 8), and the snapshot
+8. Diagnostics, each variant with one acquisition read and reported: the front ends' register 0 on all four
+   channels (0x80 out, the 16 bits of the value in, section 8; the stock system reads 0x0440 at 1 MOhm, which shows
+   no set-up: the word is reported only), and the snapshot
    channel's registers read the same way with 0x80 | register (assumed: the stock system reads register 0 only); the FSM channel
    masks 0x1, 0x2, 0x4, 0x8 and 0xf (all four split into the words 4i+k); 0x1004 written again; and the ADC registers
    that did not read back written once more and read at once. A variant that holds the square wave ends the run with
@@ -795,26 +1348,27 @@ as in the snapshot; in each eight-register block of the ADCs' lanes bit 6 of the
 read 0x0004), nor bit 15 of 0x0a; 0x1004 read 0x04004084 for 0x04004a84 written.
 
 **Seen on two units** (hp197's and skluehspies' MHO98, mho-dev-12, issues #4 and #491): every channel mask and all
-four lanes held flat lines of real samples, and the front ends' status read 0x0000ff on all four channels, where the
-stock system reads 0x0440ff: the bus answers, but bits 18 and 10 are not set, also on the channel that got its 53
-frames. Assumed: the front ends are not in their working state, because they miss the set-up the stock program gives
-them when it starts (registers 0x22, 0x26 and 0x36 were in none of the recorded steps). `mho-check.py --afe-init`
-records that set-up (section 7).
+four lanes held flat lines of real samples, and the front ends' register 0 read 0x0000 on all four channels (the
+frame 0x0000ff), where the stock system reads 0x0440: the bus answers, but bits 10 and 6 are not set, also on the
+channel that got its 53 frames. This was taken then as a sign that the front ends miss the set-up the stock system
+gives them at its start (registers 0x22, 0x26 and 0x36 were in none of the recorded steps), and `mho-check.py
+--afe-init` records that set-up (section 7). It is no such sign: the stock system reads both bits set already before
+its set-up (section 8). Why OOS read them clear is not known.
 
 **Recipes.** With the capture (`/oos/mho-capture.txt`) or a recipe (`/oos/mho-recipe.txt`) on the unit,
 `mho-start` runs a recipe after the bring-up instead of the steps above: one line per item, the steps in the form
 `wr OFFSET VALUE`, `wait MS`, `adc N REG DATA`, `adcread N REG`, `afe CH REG DATA`, `select NAME LEVEL`, and
 `plan PHASE` (a phase of the snapshot's start), `capture` (the capture's steps), `adc-sync` (every ADC register
 that reads otherwise than in the snapshot written with the snapshot's value), `acquire [MASK]` (one acquisition,
-reported), `status` (the front ends' status reads), `afe-power-cycle` and `label TEXT`
+reported), `status` (the front ends' register 0, reported only), `afe-power-cycle` and `label TEXT`
 (hal/src/mho/recipe.rs lists them). Without a recipe but with a capture it runs the capture, then the snapshot's
-link, configuration and channel, `adc-sync`, and one acquisition.
+configuration and channel, `adc-sync`, and one acquisition.
 
 **Verified on the unit** (hp197's MHO98, mho-dev-15, issue #4, 2026-11-22): with the front ends on the bus of
 section 8, the capture of the stock cold start, the snapshot's link, configuration and CH2 front end, and then the
 ADC registers brought to the snapshot's values, the acquisition held the probe compensation signal: 0.000 V and
-0.312 V, mean 0.156 V, as the stock system measured it (0 to 0.32 V, mean 0.156 V). All four front ends' status read
-0x0440 as under the stock system, and the input relays clicked. Without the ADC step the frame was flat: the cold
+0.312 V, mean 0.156 V, as the stock system measured it (0 to 0.32 V, mean 0.156 V). All four front ends' register 0
+read 0x0440 as under the stock system (which shows no set-up, section 8), and the input relays clicked. Without the ADC step the frame was flat: the cold
 start leaves the ADCs' input selection 0x54/0x55 (0x9460/0x0004 against the snapshot's 0x1803/0x0005) and the lanes'
 trims (0x04, 0x05, 0x14, 0x15 ... of each eight-register block) as the program's start had them. The read-back and the diagnostics follow either way. A recipe
 changes what is tried without a new build.
@@ -1001,7 +1555,7 @@ at the trigger point; with the probe on CH1 the other way round. So the DHO800/D
   10 k points, 2 GSa/s at most); every other set in the four-channel mode (ratio 4, segment 0x800, 1 GSa/s at most).
   ADC 0 keeps CH1's input mode (0x9460) with two channels; with four both ADCs change (0x1860 and 0x0149).
 - The read path's digital gain and offset (afe-settings.md 4.1: 0x14c8 + 12k and 0x14d0 + 12k, the zoom copies
-  0x14f8 + 8k and 0x14fc + 8k) has one slot per k: with one channel all four hold it, with CH1 and another CH1 slots 0
+  0x1508 + 4k and 0x14f8 + 4k, section 12.3) has one slot per k: with one channel all four hold it, with CH1 and another CH1 slots 0
   and 2 and the other 1 and 3, with four channel n slot n - 1. A channel's gain at a scale is the one in its slot
   when it is recorded alone. At 1 V/div the set made from that (CH1+CH2) is word for word the recorded one.
 - The offset is the front end's DAC word 0x28 alone, linear in the offset: `zero - offset / lsb`, with the zero of the
@@ -1062,7 +1616,7 @@ From mho-dev-34 on (**not yet verified on hardware**), from section 12's words a
   From mho-dev-52 on a deeper setting records 1 M points over the same span (up to mho-dev-51 it fell back to the
   recorded depth), and of the recorded rates the nearest one is taken at which the span fits in 1 M points (1 M points
   at 200 us/div, 500 MSa/s asked, took 1 GSa/s on an MHO934 and filled half the screen with a broken record, mho-dev-51,
-  issue #248; whether 1 M points of two channels read whole is not yet verified). Auto keeps the recorded depth (10 k at most time bases). The stock system also sets 0x1118 = depth + 56; OOS leaves
+  issue #248; whether 1 M points of two channels read whole is not yet verified). Auto keeps the recorded depth (10 k at most time bases). The stock system also sets 0x1118 = memory length + 56 (12.3); OOS leaves
   it as recorded.
 - **50 ohm** replays the channel's recorded 50 ohm setting (`CHn_impedance=FIFTy`): its front-end words and the
   channel's gain and offset words in each of its slots (`vertical::fifty`). The stock system records it at one scale
@@ -1457,24 +2011,39 @@ back afterwards. **Verified on the unit** where not marked otherwise; one unit, 
 
 **Verified on the unit** (hp197's MHO98, mho-dev-32, under OOS): `mho-start` with a recipe without its `link` phase
 (no 0x2003c pulse, no 0x200xx words, no 0x10120 pulse) measured the probe compensation signal on CH2 (0 to 0.32 V) in
-all three acquisitions. **Assumed:** the 0x20000 block is not needed for the ADCs' read-out. Only the start was tried
-that way; the live path still writes the recorded 0x200xx words with each setting.
+all three acquisitions. **Assumed:** the 0x20000 block is not needed for the ADCs' read-out. The stock start's ADC
+part does not write it either (section 4): it is the generators' serial DAC link (12.5). So neither `mho-start` nor a
+setting of the acquisition thread writes it any longer (up to mho-dev-70 every setting wrote the recorded 0x200xx
+words again); the generators' start of oos-ui sets it up once, before the first acquisition. **Not yet verified on
+hardware.**
 
 ### 12.3 Acquisition
 
 - Roll: with ROLL on the stock system rolls from 50 ms/div on (1 M points): 0x4008 bit 17 set (0x0880d101 to
   0x0882d101); 0x11fc 1000 to 100 with one channel, 50 with two; 0x1154 0x4c3 to 0xc3 (bit 10 cleared) at 50 ms/div,
-  0x3 at 100 ms/div; 0x1170 0x40000001 to 0xc000000a (bit 31 and a ratio of 10), 0xc0000014 with two channels. How
-  the record is read in roll mode is not yet seen. The scan mode (ROLL off) was refused over the remote commands, so
-  its words are not seen.
-- Peak detect: 0x1004 bit 1 (1 ms/div: 0x04004a84 to 0x04004a86), not set at 4 GSa/s. Average: 0x1004 bit 3, 0x10b0 =
-  the number of averages - 1 (16: 0xf, 256: 0xff). High resolution sets no bit of 0x1004 but runs the digital filter
-  (0x1098 1 to 0).
-- Depth: 0x10e4 = depth, 0x1118 = depth + 56 (1 k, 10 k, 100 k points).
+  0x3 at 100 ms/div; 0x1170 0x40000001 to 0xc000000a (bit 31 and a ratio of 10), 0xc0000014 with two channels. On
+  entering Roll the stock system asks for a record of at least 1 M points (its depth rules may limit it), and it
+  reads the record out in a framing of its own, not that of an ordinary record; how is not yet described here (OOS rolls in software, section 11). The scan mode (ROLL off) was
+  refused over the remote commands, so its words are not seen.
+- Peak detect: 0x1004 bit 1 (1 ms/div: 0x04004a84 to 0x04004a86), not set at 4 GSa/s; the stock system also changes
+  the acquisition delay code in 0x1328 bits 15:4 from 13 (Normal) to 15 (Peak), which a plan does not do yet
+  (`settings::PEAK_1004`). Average: 0x1004 bit 3, 0x10b0 = the number of averages - 1 (16: 0xf, 256: 0xff); the stock
+  system writes max(count - 1, 1) with the subtraction wrapping, so a count of 0 gives 0xffffffff and 1 and 2 give 1.
+  High resolution sets no bit of 0x1004 but runs the digital filter (0x1098 1 to 0).
+- Depth: 0x10e4 = depth, 0x1118 = depth + 56 (1 k, 10 k, 100 k points). 0x1118 is the selected memory length + 56,
+  which is the depth in these settings; where the two differ it is the memory length, not the depth.
 - 50 ohm changes, of the FPGA's words, only the channel's gain and offset (0x14c8 0x41d to 0x42f, 0x14d0 0xfffffc52
   to 0xfffffa1f); no SPU word of its own. The front end's words are section 11's.
-- The zoom slots from 0x14f8 (gain and offset alternating every 8 bytes) read as `settings::slot_words` writes them,
-  with 1 to 4 channels on.
+- Zoom: the stock system writes each lane's zoom offset to 0x14f8 + 4k and its zoom gain to 0x1508 + 4k (k the lane,
+  0 to 3), the same layout as on the DHO800/DHO900 (afe-settings.md 4.1): in every pass of the stock system's
+  address-labelled writes the eight words are the four offsets, then the four gains, never gain and offset
+  alternating, and with zoom off they are the main gain and offset words. With CH1 and CH4 on (run mask 0x9)
+  and zoom off it writes the four gains first, then the four offsets; the order of its other paths is not known. Read back under the stock system they look like gain and offset alternating every 8 bytes, the layout
+  OOS wrote up to mho-dev-70 (`settings::slot_words`); a read of these words does not show what was written to them.
+  A plan now writes the zoom words at the stock system's addresses and sets them to each slot's main words, not to
+  the recording's read-back (`settings::zoom_like_main`), in address order (offsets before gains); so does the
+  snapshot's start (section 10, step 4), and its read-back leaves the zoom words out. OOS shows no zoom
+  view of the board's, so nothing on its screen shows them. **Not yet verified on hardware.**
 
 ### 12.4 Measurement and analysis blocks
 
@@ -1571,3 +2140,19 @@ off left generator 1 unchanged (1.036 Vpp).
   version 00.01.06) and for the DAC's registers 0x64, 0x6c and 0x6d (1, 0xc007, 0x90); no DAC set-up is sent, only one
   DAC value (0x02, 0x2082). So with the board powered the DAC keeps its set-up; its state right after a cold power-on
   is not yet seen.
+- Start: generator 1's and 2's words share a serial DAC link to the DAC, set up in the block 0x20000 to 0x20818
+  (with the amplitude words 0x2001c and 0x20020 in it). In each of the stock system's starts the generators' start
+  writes its 17 words (0x20008 to 0x2002c without the amplitudes, 0x20400 to 0x2040c,
+  0x2080c to 0x20818, then 0x20004 last; with them 0 into generator 2's amplitude 0x20020, which OOS leaves to the
+  generator's own words) four times, each followed by 0x10120 = 1, then 0 with no wait between: the DAC sync request.
+  The ADCs' start writes none of it (section 4). What the words set is not known; their values are
+  the unit's own snapshot's (`afg::LINK`, OOS ships none). OOS's generators' start (`afg::link_start`, run by the
+  acquisition thread of oos-ui once when it starts, before its first acquisition and whether an output is ever on)
+  writes them once in that order, then the sync request; **assumed** that once is enough, as the four passes write the
+  same words. Up to mho-dev-70 `mho-start` wrote them in its ADC start, in address order, after a pulse of 0x2003c
+  and with 0x10120 held at 1 for 50 ms (the stock system does that only when it leaves its low-power mode). The
+  stock starts that show the four passes inherit a configured FPGA; whether one pass is enough after OOS's load of the
+  FPGA is not known. A capture of the stock cold start (section 10, recipes) is replayed as recorded and may itself
+  write the block, 0x2003c and 0x10120; `mho-start` says how many of its steps do, so that a run can tell. When the
+  window cannot be mapped at the start, the words wait and go out before the first generator's words; a snapshot
+  without them is said again whenever an output goes on. **Not yet verified on hardware.**

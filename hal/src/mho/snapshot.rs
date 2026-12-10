@@ -3,13 +3,14 @@
 
 //! Starting the acquisition board from a snapshot of the stock system (docs/protocols/mho-acquisition.md, sections 7
 //! and 10): the machine-readable part of `tools/mho-check.py --snapshot`, read on the unit from the unit's own file,
-//! and the steps that set the ADCs, the JESD204 receiver, the FPGA's configuration and one front end as the stock
-//! system had them. Pure: text in, steps out; `oos-fpgad mho-start` runs them.
+//! and the steps that set the ADCs, the FPGA's configuration and one front end as the stock system had them. Pure:
+//! text in, steps out; `oos-fpgad mho-start` runs them. The generators' words (`afg::LINK_BLOCK`, `afg::DAC_SYNC`) are
+//! not among them: the generators' start sets them (`afg::link_start`).
 //!
 //! **Not yet verified on hardware.** The order of the steps and the registers left out are assumed (section 10).
 //! OOS ships none of the values: they are the unit's own (ADR 0013).
 
-use super::acq;
+use super::{acq, afg};
 use crate::dho::bus::Bus;
 use crate::dho::scu::{self, Shadows, Window};
 use std::collections::BTreeMap;
@@ -18,15 +19,13 @@ use std::collections::BTreeMap;
 pub const MARK: &str = "---- oos snapshot ----";
 pub const FORMAT: u32 = 1;
 
-/// The FPGA's link reset (pulsed 1, 5 ms, 0 at a cold start), the JESD204 receiver's words, and the sync enable the
-/// stock system sets for 50 ms after them (assumed: the PWM block's 0x10120).
-pub const LINK_RESET: u32 = 0x2003c;
-pub const JESD: (u32, u32) = (0x20000, 0x20fff);
-pub const SYNC: u32 = 0x10120;
+/// A pulse the stock system writes (1, 5 ms, 0) only when it leaves its low-power mode, never in a start: no step
+/// writes it.
+pub const LOW_POWER_EXIT: u32 = 0x2003c;
 
 /// Configuration words that are not written back, and why: status, counters and read-back words, and the words the
-/// start writes itself (the run control and the frame window of the arm, the SPU's reset pulses, the link reset and
-/// the sync enable).
+/// start writes itself (the run control and the frame window of the arm, the SPU's reset pulses), and the pulse of the
+/// low-power exit.
 pub const NOT_REPLAYED: [(u32, &str); 23] = [
     (0x1000, "SPU control: reset pulses, written by the arm's stop sequence"),
     (acq::ADC_SPI, "ADC SPI bridge: a write is a transfer to an ADC (the ADC phase sends the snapshot's registers)"),
@@ -50,7 +49,7 @@ pub const NOT_REPLAYED: [(u32, &str); 23] = [
     (0x40c0, "time stamp (read)"),
     (0x40c4, "time stamp (read)"),
     (0x4100, "stop reason (read, written to clear)"),
-    (LINK_RESET, "link reset: pulsed by the start"),
+    (LOW_POWER_EXIT, "the pulse of the low-power exit: not part of a start"),
 ];
 
 /// The stock system's SPU control word 0x1000 between its pulses: bit 7 set. It reads set after the FPGA is loaded
@@ -173,7 +172,10 @@ impl Snapshot {
                     if n > 1 || r > 0x7f || d > 0xffff {
                         return Err(bad("ADC 0 or 1, register below 0x80, 16 bits of data".into()));
                     }
-                    s.adc[n as usize].insert(r as u8, d as u16);
+                    // the OTP control group is never written or read by OOS (`acq::OTP_REGS`): left out of the start
+                    if !acq::OTP_REGS.contains(&r) {
+                        s.adc[n as usize].insert(r as u8, d as u16);
+                    }
                 }
                 _ => {} // a key of a later format: left alone
             }
@@ -206,20 +208,18 @@ impl Snapshot {
         Ok([on, scale].concat())
     }
 
-    /// The start in its phases, in order: the ADCs' registers, the link (reset pulse, the receiver's words, the sync
-    /// enable for 50 ms), the FPGA's configuration (the SCU's mode word last), the front ends' set-up of the stock
-    /// program's start (`init`, from `parse_afe_init`; left out when empty), the snapshot channel's front end and the
+    /// The start in its phases, in order: the ADCs' registers, the FPGA's configuration (the SCU's mode word last; not
+    /// the generators' words, which their own start sets: `afg::link_start`; the zoom words from the main gain and
+    /// offset of each slot, not the snapshot's read-back of them: `settings::zoom_like_main`), the front ends' set-up
+    /// of the stock program's start (`init`, from `parse_afe_init`; left out when empty), the snapshot channel's front end and the
     /// select lines.
     pub fn plan(&self, init: &[Step]) -> Result<Vec<(&'static str, Vec<Step>)>, String> {
         let adc: Vec<Step> =
             (0..2u32).flat_map(|n| self.adc[n as usize].iter().map(move |(&r, &d)| Step::Adc(n, r, d))).collect();
-        let jesd = |a: &u32| (JESD.0..=JESD.1).contains(a) && *a != LINK_RESET;
-        let mut link = vec![Step::Wr(LINK_RESET, 1), Step::Wait(5), Step::Wr(LINK_RESET, 0)];
-        link.extend(self.fpga.iter().filter(|(a, _)| jesd(a)).map(|(&a, &v)| Step::Wr(a, v)));
-        let sync = self.fpga.get(&SYNC).copied().unwrap_or(0);
-        link.extend([Step::Wr(SYNC, sync | 1), Step::Wait(50), Step::Wr(SYNC, sync & !1)]);
-        let skip = |a: &u32| jesd(a) || *a == SYNC || *a == MODE || NOT_REPLAYED.iter().any(|(n, _)| n == a);
-        let mut cfg: Vec<Step> = self.fpga.iter().filter(|(a, _)| !skip(a)).map(|(&a, &v)| Step::Wr(a, v)).collect();
+        let skip = |a: &u32| generators(*a) || *a == MODE || NOT_REPLAYED.iter().any(|(n, _)| n == a);
+        let words = self.fpga.iter().filter(|(a, _)| !skip(a)).map(|(&a, &v)| (a, v)).collect();
+        let mut cfg: Vec<Step> =
+            super::settings::zoom_like_main(words).into_iter().map(|(a, v)| Step::Wr(a, v)).collect();
         if self.fpga.contains_key(&MODE) {
             cfg.push(Step::Wr(MODE, self.shadows().s4008));
         }
@@ -235,7 +235,7 @@ impl Snapshot {
         if adc.is_empty() {
             return Err("the snapshot holds no ADC register".into());
         }
-        let mut plan = vec![("adc", adc), ("link", link), ("fpga", cfg)];
+        let mut plan = vec![("adc", adc), ("fpga", cfg)];
         if !init.is_empty() {
             plan.push(("afe-init", init.to_vec()));
         }
@@ -287,6 +287,12 @@ impl Snapshot {
         let fsm = self.fsm_mask();
         Window { n, start: (depth / 2).saturating_sub(n / 2), ratio: 1, fsm, la: false, avg: false }
     }
+}
+
+/// The generators' words of a snapshot: their block (the serial DAC link, the multipliers, the low-power exit's pulse)
+/// and the DAC sync request. Neither the ADCs' start nor a setting writes them.
+pub fn generators(a: u32) -> bool {
+    afg::LINK_BLOCK.contains(&a) || a == afg::DAC_SYNC
 }
 
 /// The line that starts the machine-readable part of `mho-check.py --afe-init`.
@@ -509,6 +515,8 @@ mod tests {
         assert_eq!(s.select, [(46, false), (52, true), (54, false), (129, false), (131, true)]);
         assert_eq!(s.fpga.get(&0x4008), Some(&0x0880_5182));
         assert_eq!(s.adc[1].get(&0x09), Some(&0x0700));
+        let otp = Snapshot::parse(&TEXT.replace("adc 1 0x09 0x0700", "adc 1 0x61 0x0700")).unwrap();
+        assert_eq!(otp.adc[1].get(&0x61), None, "the OTP control group is left out of the start");
     }
 
     // Break it catches: a file of another tool, a cut-off upload, a newer format read as if it were this one, a
@@ -532,33 +540,56 @@ mod tests {
         assert!(none.afe_frames().is_err());
     }
 
-    // Break it catches: a status, counter or run-control word written back, the JESD words before the link reset,
-    // the mode word before the rest of the configuration, the sync enable left on.
+    // Break it catches: a status, counter or run-control word written back, a word of the generators' (their serial
+    // DAC link, the sync request, the low-power exit's pulse) written by the ADCs' start, the mode word before the rest
+    // of the configuration.
     #[test]
     fn the_plan_writes_the_configuration_but_no_status_and_the_mode_last() {
         let p = Snapshot::parse(TEXT).unwrap().plan(&[]).unwrap();
         let names: Vec<&str> = p.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["adc", "link", "fpga", "afe"]);
+        assert_eq!(names, ["adc", "fpga", "afe"]);
         assert_eq!(p[0].1, [Step::Adc(0, 0x0a, 0x8080), Step::Adc(1, 0x09, 0x0700)]);
-        assert_eq!(
-            p[1].1,
-            [
-                Step::Wr(0x2003c, 1),
-                Step::Wait(5),
-                Step::Wr(0x2003c, 0),
-                Step::Wr(0x20004, 0x11),
-                Step::Wr(0x10120, 1),
-                Step::Wait(50),
-                Step::Wr(0x10120, 0)
-            ]
-        );
         // the mode word: the DHO's with the snapshot's channel mask and bit 27, not its state bits
-        assert_eq!(p[2].1, [Step::Wr(0x1004, 0x0400_4a50), Step::Wr(0x10e4, 0x2710), Step::Wr(0x4008, 0x0880_0102)]);
+        assert_eq!(p[1].1, [Step::Wr(0x1004, 0x0400_4a50), Step::Wr(0x10e4, 0x2710), Step::Wr(0x4008, 0x0880_0102)]);
+        assert!(!p.iter().flat_map(|x| &x.1).any(|w| matches!(w, Step::Wr(a, _) if generators(*a))));
+        assert!(generators(0x20004) && generators(0x2003c) && generators(0x10120) && !generators(0x10100));
         // the PMIC's VSEL lines, the panel's reset and sysref_reset are in the snapshot, never in the plan
         assert_eq!(
-            p[3].1[4..],
+            p[2].1[4..],
             [Step::Select("afe_sel_a_ch2".into(), false), Step::Select("afe_sel_c_ch2".into(), true)]
         );
+    }
+
+    // Break it catches: the snapshot's read-back of the zoom words written at the start (they alias: not what the
+    // stock system wrote), a slot's zoom words left out or taken from another slot, zoom words for a slot without main
+    // words, the mode word no longer last.
+    #[test]
+    fn the_start_writes_the_zoom_words_from_the_main_slots() {
+        let main = "fpga 0x14c8 0x400\nfpga 0x14d0 0xfffff800\nfpga 0x14d4 0x480\nfpga 0x14dc 0xfffff900\n\
+                    fpga 0x14e0 0x500\nfpga 0x14e8 0xfffffa00\n";
+        let wrong: String = (0..8).map(|k| format!("fpga {:#x} 0x{:x}\n", 0x14f8 + 4 * k, 0x7000 + k)).collect();
+        let s = Snapshot::parse(&TEXT.replace("fpga 0x4004", &format!("{}{}fpga 0x4004", main, wrong))).unwrap();
+        let cfg = &s.plan(&[]).unwrap()[1].1;
+        let zoom: Vec<(u32, u32)> = cfg
+            .iter()
+            .filter_map(|w| match w {
+                Step::Wr(a, v) if (0x14f8..=0x1514).contains(a) => Some((*a, *v)),
+                _ => None,
+            })
+            .collect();
+        // offsets 0x14f8 + 4k, gains 0x1508 + 4k of slots 0 to 2; slot 3 has no main words, so none of its zoom words
+        assert_eq!(
+            zoom,
+            [
+                (0x14f8, 0xfffff800),
+                (0x14fc, 0xfffff900),
+                (0x1500, 0xfffffa00),
+                (0x1508, 0x400),
+                (0x150c, 0x480),
+                (0x1510, 0x500)
+            ]
+        );
+        assert_eq!(cfg.last(), Some(&Step::Wr(MODE, s.shadows().s4008)));
     }
 
     // Break it catches: the interleave field of the mode word left 0 (the DHO's word), another field than bits 11:8.
@@ -593,7 +624,7 @@ mod tests {
         let (h, b) = (Shadows::HANDOVER, busy.shadows());
         // only bits 28:26 of 0x4080 come from the read-back (the stock system holds them set), not its done bit 30
         assert_eq!((b.s4004, b.s400c, b.s1000, b.s4080), (0, h.s400c, h.s1000, h.s4080 | S4080_STOCK));
-        assert!(!busy.plan(&[]).unwrap()[2]
+        assert!(!busy.plan(&[]).unwrap()[1]
             .1
             .iter()
             .any(|w| matches!(w, Step::Wr(0x400c | 0x4004 | 0x4080 | 0x1000, _))));
@@ -657,8 +688,8 @@ mod tests {
         );
         let p = Snapshot::parse(TEXT).unwrap().plan(&init).unwrap();
         let names: Vec<&str> = p.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["adc", "link", "fpga", "afe-init", "afe"]);
-        assert_eq!(p[4].1[0], Step::Afe(2, 0x07, 0xc440));
+        assert_eq!(names, ["adc", "fpga", "afe-init", "afe"]);
+        assert_eq!(p[3].1[0], Step::Afe(2, 0x07, 0xc440));
         assert!(parse_afe_init("no mark\n").is_err());
         assert!(parse_afe_init(&text.replace("end\n", "")).is_err());
         assert!(parse_afe_init(&text.replace("afe 4", "afe 5")).is_err());

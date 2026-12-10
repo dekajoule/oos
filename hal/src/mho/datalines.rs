@@ -8,6 +8,12 @@
 //! are the ones the stock start was seen to use (a trace with `mho-poll`); what a set check bit means is **assumed**
 //! (which value forms the windows changes from start to start). OOS runs it at every start unless
 //! `/oos/mho-adc-lines-off` is there.
+//!
+//! **Line numbering** (every log and report of OOS uses it): line n, 0 to 27, of the ADC selected in 0x1014 bits 19:12.
+//! Lines 0 to 13 are group 0 and lines 14 to 27 group 1. A delay word (`DELAY`) loads line n with bit 28 (group 0) or
+//! bit 29 (group 1) and the one-hot line mask bit 12 + (n mod 14). Its check is bit n mod 14 of the low halfword of
+//! `CHECK[0]` (group 0) or `CHECK[1]` (group 1), which is bit n of the combined feedback word the training searches
+//! (`adc_start::feedback`). Which of the ADC's output pairs, and which sample bit, line n carries is not established.
 
 use super::acq;
 use super::bus::Bus;
@@ -15,8 +21,8 @@ use super::bus::Bus;
 /// The ADC select (bits 19:12: 1 = ADC 0, 2 = ADC 1), the gray coding (bit 3) and the check's latch (bit 2).
 pub const SELECT: u32 = 0x1014;
 const SELECT_ADC: u32 = 0xff << 12;
-const GRAY: u32 = 1 << 3;
-const LATCH: u32 = 1 << 2;
+pub const GRAY: u32 = 1 << 3;
+pub const LATCH: u32 = 1 << 2;
 /// The delay word: the tap in bits 8:0, a one-hot line mask in bits 27:12, bit 28 for lines 0 to 13, bit 29 for lines
 /// 14 to 27. A write with bit 28 or 29 loads the tap into the masked lines; a write without them ends the load.
 pub const DELAY: u32 = 0x1018;
@@ -27,10 +33,60 @@ pub const CHECK: [u32; 2] = [0x1024, 0x1028];
 
 /// Lines per ADC, lines per group (one check word, one group bit), taps per line.
 pub const LINES: usize = 28;
-const GROUP: usize = 14;
+pub const GROUP: usize = 14;
 pub const TAPS: usize = 32;
-/// The narrowest run of equal check bits taken as a window.
+/// The narrowest run of equal check bits taken as a window: the stock training's minimum for its reference (ADC 0's
+/// feedback bit 2), which accepts the other lines by their match at the reference's taps (`MARGIN_RUN`);
+/// and the windows of the calibration here.
 pub const MIN_RUN: usize = 9;
+
+/// OOS's margin report on the data lines: a line whose own run at its applied tap (`adc_start::run_at`) is narrower
+/// than this is named in a warning. It is OOS's margin, not a stock limit: the stock training requires a run of at least
+/// `MIN_RUN` taps only of its reference (ADC 0's feedback bit 2) and accepts every line whose feedback holds
+/// the reference's level at the reference's centre, left or right tap, whatever that line's own run; OOS's line check
+/// (every line at its applied tap) is what stops a start.
+pub const MARGIN_RUN: usize = MIN_RUN;
+
+/// The lines (by index) whose run in `runs` is under `MARGIN_RUN`, with their runs.
+pub fn thin_lines(runs: &[usize; LINES]) -> Vec<(usize, usize)> {
+    (0..LINES).filter(|&i| runs[i] < MARGIN_RUN).map(|i| (i, runs[i])).collect()
+}
+
+/// The margin report's warning for unit `u` with the lines under the margin `thin`, None when there are none.
+pub fn margin_warning(u: usize, thin: &[(usize, usize)]) -> Option<String> {
+    (!thin.is_empty()).then(|| {
+        let l: Vec<String> = thin.iter().map(|(i, n)| format!("{} ({} taps)", i, n)).collect();
+        format!(
+            "WARNING: ADC {} data line(s) {} hold the reference's level over fewer than {} taps around their applied \
+             taps (OOS's margin report, not a failure: stock accepts a line by its match at the reference's centre, \
+             left or right tap)",
+            u,
+            l.join(", "),
+            MARGIN_RUN
+        )
+    })
+}
+
+/// The margin report's warning over several starts for unit `u`, `thin` the lines under the margin of each start: the
+/// lines under it in any start and in how many starts; None when none was.
+pub fn spread_warning(u: usize, thin: &[&[(usize, usize)]]) -> Option<String> {
+    let k = thin.iter().filter(|t| !t.is_empty()).count();
+    let mut l: Vec<usize> = thin.iter().flat_map(|t| t.iter().map(|x| x.0)).collect();
+    l.sort();
+    l.dedup();
+    let l: Vec<String> = l.iter().map(usize::to_string).collect();
+    (k > 0).then(|| {
+        format!(
+            "WARNING: ADC {} data line(s) {} under OOS's margin of {} taps in {} of {} starts (OOS's margin report, not \
+             a failure)",
+            u,
+            l.join("+"),
+            MARGIN_RUN,
+            k,
+            thin.len()
+        )
+    })
+}
 
 /// The ADC register whose bits 11:8 choose the output: test pattern while scanning, normal data otherwise.
 pub const ADC_MODE: u32 = 0x0d;
@@ -58,7 +114,12 @@ pub fn load_line(line: usize, tap: u32) -> [(u32, u32); 2] {
 
 /// 0x1014 with ADC `adc` (0 or 1) selected and the gray coding off, from `base` (the recording's).
 pub fn select(base: u32, adc: usize) -> u32 {
-    (base & !(SELECT_ADC | GRAY | LATCH)) | ((adc as u32 + 1) << 12)
+    with_adc(base & !(GRAY | LATCH), adc)
+}
+
+/// 0x1014 `word` with ADC `adc` (0 or 1) selected and every other bit kept.
+pub fn with_adc(word: u32, adc: usize) -> u32 {
+    (word & !SELECT_ADC) | ((adc as u32 + 1) << 12)
 }
 
 /// The ADC mode register's value `v` with the test pattern on (`test`) or the normal data.
@@ -383,13 +444,14 @@ pub fn calibrate(
 pub const PREAMBLE: u32 = 0x1030;
 const STEP: u32 = 0x3 << 8;
 /// 0x1014 bits 31:24 while measuring.
-const ALIGN_MODE: u32 = 0x1400_0000;
+pub const ALIGN_MODE: u32 = 0x1400_0000;
 /// The alignment word's enable bits (4 and 12) above its two fields (3:0 and 11:8).
 const ALIGN_EN: u32 = 0x1010;
+const ALIGN_FIELDS: u32 = 0x0f0f;
 
 /// The alignment words of both ADCs from their preamble codes at step 0 (`codes[adc][step]`): each field the code
-/// modulo 4; a field of 2 becomes 4 when the two ADCs' codes are in the other order. **Assumed**, as the stock start
-/// (its trace agrees: 0x00650065 gave 0x1111).
+/// modulo 4; when a field of 2 has the larger of the two ADCs' codes at its place (the codes in the other order), every
+/// field of 2, of both ADCs, becomes 4. **Assumed**, as the stock start (its trace agrees: 0x00650065 gave 0x1111).
 pub fn align_words(codes: [[u32; 4]; 2]) -> [u32; 2] {
     let ab = |n: usize| [codes[n][0] & 0xff, (codes[n][0] >> 16) & 0xff];
     let (a, b) = (ab(0), ab(1));
@@ -421,26 +483,146 @@ impl CoreAlign {
 /// the preamble codes read at the four steps of 0x1014 bits 9:8, the words written (fields first, then enabled).
 /// `base_1014` is written back at the end. The acquisition must be stopped and the ADCs at normal data.
 pub fn core_align(bus: &mut dyn Bus, base_1014: u32) -> CoreAlign {
-    let base = (base_1014 & 0x00ff_ffff) | ALIGN_MODE;
+    core_align_with(bus, AlignWords::Plan(base_1014))
+}
+
+/// Where the core alignment's words of 0x1014 and 0x1020 come from and what it leaves there.
+pub enum AlignWords<'a> {
+    /// The plan's 0x1014 (oos-ui's replay, `core_align`): every 0x1014 word is made from it, with bits 31:24 at
+    /// `ALIGN_MODE`, the gray coding and the latch off, its step but while the codes are read; each ADC's 0x1020 from 0;
+    /// the plan's word written back at the end.
+    Plan(u32),
+    /// The words as the stock start keeps them (the bring-up's start, `adc_start`): 0x1014 as last written (bits 31:24
+    /// already `ALIGN_MODE`) and one 0x1020 word for both ADCs, each carrying every bit from one write to the next, so
+    /// the step stays where the codes left it and ADC 1's fields go out with the enables ADC 0's set; each ADC selected
+    /// again before its codes are read; 0x1014 left as the alignment leaves it. Both words are updated.
+    Kept { select: &'a mut u32, align: &'a mut u32 },
+}
+
+/// The core alignment of `core_align` with the words of `words`: per ADC 0x1020's enables cleared, per ADC the preamble
+/// codes at the four steps, per ADC the fields of `align_words` written, then the enables. `CoreAlign::words` holds the
+/// last word written to each ADC.
+pub fn core_align_with(bus: &mut dyn Bus, words: AlignWords) -> CoreAlign {
+    let (plan, mut sel, mut align) = match &words {
+        AlignWords::Plan(base) => (Some(*base), ((base & 0x00ff_ffff) | ALIGN_MODE) & !(GRAY | LATCH), [0; 2]),
+        AlignWords::Kept { select, align } => (None, **select, [**align; 2]),
+    };
+    // one 0x1020 word for both ADCs when kept, one each from the plan
+    let slot = |n: usize| if plan.is_some() { n } else { 0 };
+    let put = |bus: &mut dyn Bus, v: u32| {
+        bus.wr(SELECT, v);
+        v
+    };
     for n in 0..2 {
-        bus.wr(SELECT, select(base, n));
-        bus.wr(super::settings::ALIGN, 0);
+        sel = put(bus, with_adc(sel, n));
+        align[slot(n)] &= !ALIGN_EN;
+        bus.wr(super::settings::ALIGN, align[slot(n)]);
     }
     let mut codes = [[0u32; 4]; 2];
     for (n, c) in codes.iter_mut().enumerate() {
+        if plan.is_none() {
+            sel = put(bus, with_adc(sel, n));
+        }
         for (k, code) in c.iter_mut().enumerate() {
-            bus.wr(SELECT, (select(base, n) & !STEP) | (k as u32) << 8);
+            sel = put(bus, (with_adc(sel, n) & !STEP) | (k as u32) << 8);
             *code = bus.rd(PREAMBLE);
         }
     }
-    let words = align_words(codes);
-    for (n, &w) in words.iter().enumerate() {
-        bus.wr(SELECT, select(base, n));
-        bus.wr(super::settings::ALIGN, w & !ALIGN_EN);
-        bus.wr(super::settings::ALIGN, w);
+    if let Some(base) = plan {
+        sel = (sel & !STEP) | (base & STEP);
     }
-    bus.wr(SELECT, base_1014);
-    CoreAlign { codes, words }
+    let fields = align_words(codes).map(|w| w & ALIGN_FIELDS);
+    let mut last = [0u32; 2];
+    for n in 0..2 {
+        sel = put(bus, with_adc(sel, n));
+        let w = &mut align[slot(n)];
+        *w = (*w & !ALIGN_FIELDS) | fields[n];
+        bus.wr(super::settings::ALIGN, *w);
+        *w |= ALIGN_EN;
+        bus.wr(super::settings::ALIGN, *w);
+        last[n] = *w;
+    }
+    match words {
+        AlignWords::Plan(base) => bus.wr(SELECT, base),
+        AlignWords::Kept { select, align: a } => {
+            *select = sel;
+            *a = align[0];
+        }
+    }
+    CoreAlign { codes, words: last }
+}
+
+/// The ADCs, 0 and 1.
+pub const ADCS: usize = 2;
+
+/// The line check repeated over a time (`adc_start::run_with`, OOS's addition, after the check's first reads and
+/// before data mode 4): per ADC the judgements made (one calibration pulse and the two reads of `CHECK` each), per
+/// line the judgements in which its bit of the low halfwords did not hold the reference's level (failed), and those
+/// in which its bit of the high halfwords was set (no meaning known; 0 at every tap inside the stock training's
+/// windows seen).
+/// Each judgement is of the test pattern (data mode 2), not of samples; what one judgement covers (how many bits, over
+/// how long) is not known, so this counts failed judgements of the training pattern; it is not a bit-error rate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineCheckCount {
+    pub us: u64,
+    pub judgements: [usize; ADCS],
+    pub failed: [[usize; LINES]; ADCS],
+    pub high: [[usize; LINES]; ADCS],
+}
+
+impl LineCheckCount {
+    /// The bit of line `line` in the low (`high` false) or high halfword of the check words `r` of its group.
+    pub fn bit(r: (u32, u32), line: usize, high: bool) -> bool {
+        let word = if line < GROUP { r.0 } else { r.1 };
+        word >> (line % GROUP + if high { 16 } else { 0 }) & 1 != 0
+    }
+
+    /// Counts one judgement of unit `unit` (its reads `r`) against the reference's level `polarity`.
+    pub fn add(&mut self, unit: usize, r: (u32, u32), polarity: bool) {
+        self.judgements[unit] += 1;
+        for l in 0..LINES {
+            self.failed[unit][l] += (Self::bit(r, l, false) != polarity) as usize;
+            self.high[unit][l] += Self::bit(r, l, true) as usize;
+        }
+    }
+}
+
+/// The longest the line check may be repeated (`adc_start::run_with`), µs.
+pub const LINE_CHECK_LIMIT_US: u64 = 600_000_000;
+
+/// The repeated line check for the log, per ADC: the judgements, the failed ones over all lines and their rate (failed
+/// over lines times judgements), the lines with a failure (index and count), and the same for the high halfwords' bits.
+pub fn line_check_count_lines(c: &LineCheckCount) -> Vec<String> {
+    let lines = |v: &[usize; LINES]| {
+        let w: Vec<String> = (0..LINES).filter(|&l| v[l] > 0).map(|l| format!("{} ({})", l, v[l])).collect();
+        if w.is_empty() {
+            "none".to_string()
+        } else {
+            w.join(", ")
+        }
+    };
+    (0..ADCS)
+        .map(|u| {
+            let n = c.judgements[u];
+            let f: usize = c.failed[u].iter().sum();
+            let h: usize = c.high[u].iter().sum();
+            let rate = if n == 0 { 0.0 } else { f as f64 / (n * LINES) as f64 };
+            format!(
+                "line check over {} s (judgements of the training pattern, each line at its tap): ADC {} {} judgements \
+                 of {} lines, {} failed (rate {:.3e} per line and judgement), lines with a failure: {}; high-halfword \
+                 bits set {} (lines: {})",
+                c.us / 1_000_000,
+                u,
+                n,
+                LINES,
+                f,
+                rate,
+                lines(&c.failed[u]),
+                h,
+                lines(&c.high[u])
+            )
+        })
+        .collect()
 }
 
 /// The ADC register whose bits 10:8 hold the ADC's sync delay (0 to 7), and the one whose bit 1 tells after a sync
@@ -916,7 +1098,7 @@ mod tests {
     }
 
     // Break it catches: a field taken from another bit than the code's low two, the enable bits missing, the rule for
-    // a field of 2 left out or applied in the wrong order.
+    // a field of 2 left out, applied to that field alone or in the wrong order.
     #[test]
     fn the_alignment_word_is_each_preamble_code_modulo_4() {
         let at = |a: u32, b: u32| [a | b << 16, 0, 0, 0];
@@ -926,26 +1108,46 @@ mod tests {
         // a field of 2 on the ADC whose code is the larger: every 2 becomes 4
         assert_eq!(align_words([at(0x66, 0x65), at(0x64, 0x65)]), [0x1114, 0x1110]);
         assert_eq!(align_words([at(0x62, 0x65), at(0x66, 0x65)]), [0x1114, 0x1114]);
+        // the 2 in bits 11:8 has equal codes on both ADCs, and becomes 4 because the 2 in bits 3:0 of ADC 0 has the
+        // larger code: the rule is for every field, not the one that has the larger code
+        assert_eq!(align_words([at(0x66, 0x62), at(0x62, 0x62)]), [0x1414, 0x1414]);
         assert_eq!(align_words([at(0x66, 0x65); 2]), [0x1112, 0x1112], "equal codes: 2 stays");
     }
 
-    struct Preamble {
+    /// A bus whose ADC n answers `codes[n]` in both bytes at step 0, one more per step.
+    struct Codes {
         sel: u32,
         writes: Vec<(u32, u32)>,
+        codes: [u32; 2],
     }
 
-    impl Bus for Preamble {
+    impl Bus for Codes {
         fn wr(&mut self, off: u32, v: u32) {
             self.writes.push((off, v));
             if off == SELECT {
                 self.sel = v;
             }
         }
-        fn rd(&mut self, _off: u32) -> u32 {
-            // ADC 0: 0x65 at step 0, ADC 1: 0x67; the steps add one
-            let (adc, step) = ((self.sel >> 12) & 0xff, (self.sel >> 8) & 3);
-            let c = if adc == 1 { 0x65 } else { 0x67 } + step;
+        fn rd(&mut self, off: u32) -> u32 {
+            assert_eq!(off, PREAMBLE, "the codes are read from 0x1030 only");
+            let c = self.codes[((self.sel >> 12) & 0xff) as usize - 1] + ((self.sel >> 8) & 3);
             c | c << 16
+        }
+    }
+
+    impl Codes {
+        /// The last alignment word written while ADC `n` was selected.
+        fn last_word(&self, n: usize) -> Option<u32> {
+            let mut sel = 0;
+            let mut last = None;
+            for &(o, v) in &self.writes {
+                match o {
+                    SELECT => sel = v,
+                    super::super::settings::ALIGN if (sel >> 12) & 0xff == n as u32 + 1 => last = Some(v),
+                    _ => {}
+                }
+            }
+            last
         }
     }
 
@@ -953,7 +1155,7 @@ mod tests {
     // enabled before its fields, 0x1014 not set back.
     #[test]
     fn the_core_alignment_reads_each_adc_and_writes_its_word() {
-        let mut u = Preamble { sel: 0, writes: vec![] };
+        let mut u = Codes { sel: 0, writes: vec![], codes: [0x65, 0x67] };
         let c = core_align(&mut u, 0x0400_2301);
         assert_eq!(c.codes[0], [0x0065_0065, 0x0066_0066, 0x0067_0067, 0x0068_0068]);
         assert_eq!(c.words, [0x1111, 0x1313]);
@@ -972,6 +1174,84 @@ mod tests {
         );
         assert_eq!(&u.writes[..2], [(0x1014, 0x1400_1301), (0x1020, 0)]);
         assert!(c.line().contains("0x1313"));
+    }
+
+    // Break it catches: the plan's gray coding or latch left on while measuring, its step not restored for the words,
+    // its bits 31:24 kept while measuring, the plan's word not written back whole.
+    #[test]
+    fn the_plans_word_comes_back_with_its_step() {
+        let mut u = Codes { sel: 0, writes: vec![], codes: [0x65, 0x67] };
+        let c = core_align(&mut u, 0x2b00_210d);
+        assert_eq!(c.words, [0x1111, 0x1313]);
+        let s = |v: u32| (SELECT, v);
+        let a = |v: u32| (0x1020, v);
+        assert_eq!(
+            u.writes,
+            [
+                s(0x1400_1101),
+                a(0),
+                s(0x1400_2101),
+                a(0),
+                s(0x1400_1001),
+                s(0x1400_1101),
+                s(0x1400_1201),
+                s(0x1400_1301),
+                s(0x1400_2001),
+                s(0x1400_2101),
+                s(0x1400_2201),
+                s(0x1400_2301),
+                s(0x1400_1101),
+                a(0x0101),
+                a(0x1111),
+                s(0x1400_2101),
+                a(0x0303),
+                a(0x1313),
+                s(0x2b00_210d)
+            ]
+        );
+    }
+
+    // Break it catches: the stock start's kept words choosing other alignment words than the replay's for the same
+    // codes, a word that does not reach its ADC, the kept 0x1020 made per ADC (ADC 1's fields without the enables ADC
+    // 0's set), the step set back or 0x1014 written back when kept, ADC 1 not selected again before its codes.
+    #[test]
+    fn the_kept_words_align_as_the_replay_does() {
+        for codes in [[0x65, 0x65], [0x66, 0x62], [0x62, 0x66], [0x64, 0x6b], [0x66, 0x66]] {
+            let mut p = Codes { sel: 0, writes: vec![], codes };
+            let plan = core_align(&mut p, 0x0400_2301);
+            let (mut sel, mut align) = (0x14f0_0001, 0x0303);
+            let mut k = Codes { sel: 0, writes: vec![], codes };
+            let kept = core_align_with(&mut k, AlignWords::Kept { select: &mut sel, align: &mut align });
+            assert_eq!((kept.codes, kept.words), (plan.codes, plan.words), "{:x?}", codes);
+            for n in 0..2 {
+                assert_eq!(p.last_word(n), Some(plan.words[n]));
+                assert_eq!(k.last_word(n), Some(plan.words[n]));
+            }
+            assert_eq!((sel, align), (0x14f0_2301, plan.words[1]));
+            assert_eq!(k.writes.len(), 20);
+            assert_eq!(
+                &k.writes[..4],
+                [(SELECT, 0x14f0_1001), (0x1020, 0x0303), (SELECT, 0x14f0_2001), (0x1020, 0x0303)]
+            );
+            assert_eq!(&k.writes[4..6], [(SELECT, 0x14f0_1001), (SELECT, 0x14f0_1001)]);
+            assert_eq!(
+                &k.writes[8..10],
+                [(SELECT, 0x14f0_1301), (SELECT, 0x14f0_2301)],
+                "ADC 0 left at step 3, then ADC 1"
+            );
+            let f = plan.words.map(|w| w & ALIGN_FIELDS);
+            assert_eq!(
+                &k.writes[14..],
+                [
+                    (SELECT, 0x14f0_1301),
+                    (0x1020, f[0]),
+                    (0x1020, f[0] | ALIGN_EN),
+                    (SELECT, 0x14f0_2301),
+                    (0x1020, f[1] | ALIGN_EN),
+                    (0x1020, f[1] | ALIGN_EN)
+                ]
+            );
+        }
     }
 
     // Break it catches: a line's tap off its window's middle, a run cut off by the scan's end centred as it is, a narrow

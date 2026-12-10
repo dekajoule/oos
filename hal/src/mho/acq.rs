@@ -27,7 +27,7 @@ pub const C2H_DEVICE: &str = "/dev/xdma0_c2h_0";
 pub type Block = (u32, u32, &'static str);
 
 /// The register blocks of the MHO900's FPGA, in address order.
-pub const BLOCKS: [Block; 12] = [
+pub const BLOCKS: [Block; 13] = [
     (0x0004, 0x0004, "version"),
     (0x1000, 0x1574, "SPU: ADC lanes, sample rate, memory, filters, interpolation, read-out window, LA, probes"),
     (0x2000, 0x2274, "TPU: trigger, serial triggers, auto trigger"),
@@ -37,8 +37,9 @@ pub const BLOCKS: [Block; 12] = [
     (0x5000, 0x5040, "Bode analysis"),
     (0x6058, 0x6064, "WAU: Bode source"),
     (0x610c, 0x6158, "WAU: mask and pass/fail (DHO800/DHO900: 0x1184..0x11cc)"),
-    (0x10100, 0x10108, "peripheral PWM"),
-    (0x20004, 0x20818, "JESD204 receiver of the two ADCs"),
+    (0x10100, 0x10108, "generators 1 and 2: offset (a PWM code)"),
+    (0x10120, 0x10120, "generators: DAC sync request"),
+    (0x20004, 0x20818, "generators: serial DAC link and digital multipliers (not the ADCs')"),
     (0x30000, 0x30000, "multi-channel sync"),
 ];
 
@@ -74,17 +75,41 @@ pub const ADC_SPI_WAIT_US: u64 = 100;
 const ADC_STROBE: u32 = 1 << 26;
 const ADC_READ: u32 = 1 << 23;
 
+/// The ADC registers of the OTP control group: the registers through which the ADCs' OTP and fuses are **assumed** to
+/// be programmed, committed and read, which may be permanent where it is programmed. The stock start makes none of
+/// those accesses, and it reads none of the group. Every transfer OOS makes to an ADC is encoded here, and `adc_write`
+/// and `adc_read` refuse the group, for every caller; the only words OOS sends there are the stock bootstrap's ten,
+/// through `adc_write_otp`, which only this crate's `adc_start` calls.
+pub const OTP_REGS: std::ops::RangeInclusive<u32> = 0x5f..=0x65;
+
 /// The two words of one ADC register write: data in bits 15:0, register address in bits 22:16, the ADC select in bit
 /// 24 (ADC 0) or 25 (ADC 1), the strobe in bit 26 (first word only). The stock system XORs the data with a fixed mask
-/// per register before it writes it; that mask is the caller's. `None` for an ADC other than 0 or 1, or an address
-/// that does not fit 7 bits.
+/// per register before it writes it; that mask is the caller's. `None` for an ADC other than 0 or 1, an address that
+/// does not fit 7 bits, or one of `OTP_REGS`.
 pub fn adc_write(adc: u32, addr: u32, data: u16) -> Option<[(u32, u32); 2]> {
+    if OTP_REGS.contains(&addr) {
+        return None;
+    }
+    adc_write_any(adc, addr, data)
+}
+
+/// `adc_write` for a register of `OTP_REGS` only: the encoding of the bootstrap's ten words there (`adc_start`, which
+/// checks each against the stock word at its place first).
+pub(crate) fn adc_write_otp(adc: u32, addr: u32, data: u16) -> Option<[(u32, u32); 2]> {
+    OTP_REGS.contains(&addr).then(|| adc_write_any(adc, addr, data))?
+}
+
+fn adc_write_any(adc: u32, addr: u32, data: u16) -> Option<[(u32, u32); 2]> {
     let w = adc_select(adc)? | adc_addr(addr)? << 16 | data as u32;
     Some([(ADC_SPI, w | ADC_STROBE), (ADC_SPI, w)])
 }
 
-/// The two words of one ADC register read (bit 23 set); the data is read from `ADC_SPI_READ` after the second.
+/// The two words of one ADC register read (bit 23 set); the data is read from `ADC_SPI_READ` after the second. `None`
+/// for an ADC other than 0 or 1, an address that does not fit 7 bits, or one of `OTP_REGS` (never read).
 pub fn adc_read(adc: u32, addr: u32) -> Option<[(u32, u32); 2]> {
+    if OTP_REGS.contains(&addr) {
+        return None;
+    }
     let w = adc_select(adc)? | adc_addr(addr)? << 16 | ADC_READ;
     Some([(ADC_SPI, w | ADC_STROBE), (ADC_SPI, w)])
 }
@@ -110,6 +135,26 @@ pub fn fpga_image(hw_code: u32) -> Option<&'static str> {
         8..=11 => Some("sparrow3_K160T_LR.bit"),
         _ => None,
     }
+}
+
+/// Where `oos-mho-live` leaves the `RESULT:` line of its last start of the board, in RAM (a new boot has none), for
+/// System info (`start_failure`): the owner's start fails with a reason, the screen stays on the demo signal, and the
+/// reason shows there until a later start does not fail.
+pub const START_RESULT: &str = "/tmp/oos-mho-start.result";
+
+/// Why the last start failed, from the text of `START_RESULT`: its last `RESULT:` line, unless the start handed the
+/// board over (`acquiring`, OOS's own start, `handover::result_line`) or read a frame (`IT MEASURES`, `a frame was
+/// read`, the start from a snapshot): then oos-ui takes the board; None for a start that did not fail or no line.
+pub fn start_failure(text: &str) -> Option<String> {
+    let last = text.lines().rev().find_map(|l| l.trim().strip_prefix("RESULT:"))?.trim();
+    let taken = ["acquiring ", "IT MEASURES", "a frame was read"].iter().any(|t| last.starts_with(t));
+    (!taken).then(|| last.to_string())
+}
+
+/// The warnings of the last start, from the text of `START_RESULT`: its `WARNING:` lines (the margin report of the
+/// own start's data lines, `adc_start::margin_lines`), whether or not it failed.
+pub fn start_warnings(text: &str) -> Vec<String> {
+    text.lines().map(str::trim).filter(|l| l.starts_with("WARNING:")).map(str::to_string).collect()
 }
 
 /// Power and detect lines of the acquisition board the stock start script drives through sysfs, in its order:
@@ -174,12 +219,17 @@ pub mod afe {
     pub const FILTER_20M: u16 = 0x1905;
     /// The bits of `FILTER` that differed on the MHO934 before and after the licence change.
     pub const FILTER_LICENCE_BITS: u16 = 0x0202;
-    /// A read: 32 clocks, the first byte 0x80 (bit 7 read, register 0), then 24 bits come back on `MISO`. The stock
-    /// system reads it twice, 2 ms apart, every few hundred ms while the channel is at 50 ohm, and once when it goes
-    /// back to 1 MOhm. It read 0x0c40ff at 50 ohm and 0x0440ff after (assumed: bit 19 a state of the 50 ohm path).
+    /// A read: the stock system's frame on this bus is 32 clocks, the register with bit 7 (`READ`; register 0: 0x80),
+    /// then 24 bits back on `MISO`, of which the register's value is the first 16, high byte first; the third byte is
+    /// not data. OOS reads the 16 bits (`dho::afe::AfeBus::read`). The stock system reads register 0 twice, 2 ms apart,
+    /// every few hundred ms while the channel is at 50 ohm, and once when it goes back to 1 MOhm: 0x0c40 at 50 ohm and
+    /// 0x0440 after (the frames 0x0c40ff and 0x0440ff with the third byte; assumed: bit 11 a state of the 50 ohm path).
     pub const READ_FRAME_BITS: u32 = 32;
-    pub const STATUS_READ: u32 = 0x8000_0000;
-    pub const STATUS_FIFTY: u32 = 1 << 19;
+    pub const READ: u8 = 0x80;
+    pub const STATUS_FIFTY: u16 = 1 << 11;
+    /// Bits 6 and 10 of register 0, set in 0x0440: the stock system's reads see them set already while it reads a
+    /// front end's efuse, before its set-up. So the word is reported, never taken to show that a front end is set up.
+    pub const STATUS_BEFORE_SET_UP: u16 = 1 << 10 | 1 << 6;
 
     /// The 24-bit frame of one register write: the address in bits 23:16, the data in bits 15:0.
     pub fn frame(reg: u8, data: u16) -> u32 {
@@ -239,10 +289,60 @@ mod tests {
         assert_eq!(adc_write(0, 0x80, 0), None);
     }
 
+    // Break it catches (G-ACQ-11): a transfer to the OTP control group through the public encoders, by
+    // any caller (the bring-up, mho-start's recipes and replay, oos-ui).
+    #[test]
+    fn no_public_transfer_reaches_the_otp_group() {
+        for r in OTP_REGS {
+            assert_eq!(adc_write(0, r, 0), None);
+            assert_eq!(adc_read(1, r), None);
+            assert!(adc_write_otp(0, r, 0).is_some());
+        }
+        assert!(adc_write(0, 0x5e, 0).is_some() && adc_read(0, 0x66).is_some());
+        assert_eq!(adc_write_otp(0, 0x5e, 0), None, "the OTP encoder only for the group");
+    }
+
     #[test]
     fn an_adc_read_sets_bit_23() {
         assert_eq!(adc_read(0, 0x05), Some([(0x3000, 0x0585_0000), (0x3000, 0x0185_0000)]));
         assert_eq!(adc_read(1, 0x05), Some([(0x3000, 0x0685_0000), (0x3000, 0x0285_0000)]));
+    }
+
+    // Break it catches: a failed start not reported, a start that read a frame reported as failed, an earlier result
+    // taken over the last one (a failure, then a start that measured: nothing to report).
+    #[test]
+    fn the_last_start_result_says_whether_the_start_failed() {
+        let failed = "RESULT: the bring-up stopped at clock: PLL2 not locked (0x183 = 0x00)\n";
+        assert_eq!(
+            start_failure(failed).as_deref(),
+            Some("the bring-up stopped at clock: PLL2 not locked (0x183 = 0x00)")
+        );
+        assert_eq!(start_failure("RESULT: IT MEASURES: the probe compensation signal on CH2\n"), None);
+        assert_eq!(
+            start_failure(&format!(
+                "{}\n{}\n",
+                failed,
+                super::super::handover::result_line(7, 50_000_000, &super::super::first_frame::FIRST_HORIZONTAL)
+            )),
+            None
+        );
+        let stopped = "RESULT: the own start stopped at fpga-zone: no thermal zone fpga-thermal";
+        assert_eq!(start_failure(stopped).as_deref(), Some(&stopped[8..]));
+        let ui = "RESULT: the screen's acquisition stopped: the read returned 2 bytes";
+        assert!(start_failure(&format!(
+            "{}\n{}",
+            super::super::handover::result_line(7, 50_000_000, &super::super::first_frame::FIRST_HORIZONTAL),
+            ui
+        ))
+        .is_some());
+        assert_eq!(start_failure("RESULT: a frame was read, but no variant held the square wave\n"), None);
+        assert_eq!(start_failure(&format!("{}RESULT: IT MEASURES in a diagnostic variant: x\n", failed)), None);
+        assert_eq!(start_failure("no result\n"), None);
+        assert!(start_failure("RESULT: no acquisition was read; the lines above say how far it got").is_some());
+        let warned = "WARNING: ADC 1 data line(s) 7 (8 taps) hold ...\nRESULT: a frame was read\n";
+        assert_eq!(start_warnings(warned), ["WARNING: ADC 1 data line(s) 7 (8 taps) hold ..."]);
+        assert_eq!(start_failure(warned), None);
+        assert!(start_warnings(failed).is_empty());
     }
 
     #[test]
@@ -282,8 +382,12 @@ mod tests {
         assert_eq!(afe::frame(afe::FILTER, afe::FILTER_20M), 0x2e_1905);
         // the coupling word of CH1 at 10 mV/div, DC, 50 ohm (MHO934 --fifty)
         assert_eq!(0x8440 | afe::COUPLING_HIGH_GAIN | afe::COUPLING_FIFTY, 0xe440);
-        assert_eq!(afe::STATUS_READ >> 24, 0x80);
-        assert_eq!((0x0c40ff & afe::STATUS_FIFTY, 0x0440ff & afe::STATUS_FIFTY), (afe::STATUS_FIFTY, 0));
+        // register 0 read as the stock system's frames 0x0c40ff and 0x0440ff: the first 16 bits are the value
+        assert_eq!(afe::READ, 0x80, "bit 7 with register 0");
+        let value = |frame: u32| (frame >> 8) as u16;
+        assert_eq!((value(0x0c40ff), value(0x0440ff)), (0x0c40, 0x0440));
+        assert_eq!((0x0c40 & afe::STATUS_FIFTY, 0x0440 & afe::STATUS_FIFTY), (afe::STATUS_FIFTY, 0));
+        assert_eq!(0x0440 & afe::STATUS_BEFORE_SET_UP, afe::STATUS_BEFORE_SET_UP);
         let mut lines: Vec<u32> =
             afe::CS.iter().chain(&afe::SELECT_A).chain(&afe::SELECT_B).chain(&afe::SELECT_C).copied().collect();
         lines.extend([afe::SCLK, afe::MOSI, afe::MISO]);

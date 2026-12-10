@@ -11,7 +11,7 @@
 //! time base's words. The front end gets the channel's switch-on set and the scale's words, the ADCs the channel's
 //! registers (their input selection follows the channel).
 
-use super::snapshot::{NOT_REPLAYED, SYNC};
+use super::snapshot::{generators, NOT_REPLAYED};
 use std::collections::BTreeMap;
 
 /// The line that starts the machine-readable part of `mho-settings.py`.
@@ -142,7 +142,9 @@ pub fn delays_every_lane(words: &[(u32, u32)]) -> Vec<(u32, u32)> {
 }
 
 /// The SPU's peak-detect bit in 0x1004: an MHO98 under the stock system sets it at 1 ms/div (0x04004a84 to
-/// 0x04004a86) and not at 4 GSa/s (issue #4), as the DHO800/DHO900 do (horizontal-config.md, acquire modes).
+/// 0x04004a86) and not at 4 GSa/s (issue #4), as the DHO800/DHO900 do (horizontal-config.md, acquire modes). The
+/// stock system's Peak also sets the acquisition delay code in 0x1328 bits 15:4 to 15 (13 in Normal); `Plan::peak`
+/// leaves the recorded Normal setting's 0x1328 (mho-acquisition.md 12.3), until the horizontal words are computed.
 pub const PEAK_1004: u32 = 1 << 1;
 
 impl Plan {
@@ -195,11 +197,43 @@ pub fn own_slot(s: &Setting, ch: usize) -> Option<(u32, u32)> {
     Some((*s.fpga.get(&w[0])?, *s.fpga.get(&w[1])?))
 }
 
-/// The read path's digital gain and offset of slot `k` (0 to 3) and of its zoom copy (afe-settings.md 4.1): the
-/// channel of each slot follows the channels recorded (`slots`).
+/// The read path's digital gain and offset of slot `k` (0 to 3) and of its zoom copy: the main gain and offset 12
+/// bytes apart per slot, the zoom offsets of the four slots from 0x14f8 and their gains from 0x1508 (as on the
+/// DHO800/DHO900, afe-settings.md 4.1). The channel of each slot follows the channels recorded (`slots`). The stock
+/// MHO900 system writes the zoom words there, offsets in 0x14f8 + 4k, gains in 0x1508 + 4k, also with zoom off; up to
+/// mho-dev-70 OOS wrote gain and offset alternating in 0x14f8 + 8k and 0x14fc + 8k, from read-backs that showed
+/// pairs (reading these words does not show what was written). The plan writes in address order, so the zoom offsets
+/// go before the zoom gains; the stock system writes the gains first, and no reason is known why the order would
+/// matter.
 fn slot_words(k: usize) -> [u32; 4] {
     let k = k as u32;
-    [0x14c8 + 12 * k, 0x14d0 + 12 * k, 0x14f8 + 8 * k, 0x14fc + 8 * k]
+    [0x14c8 + 12 * k, 0x14d0 + 12 * k, 0x1508 + 4 * k, 0x14f8 + 4 * k]
+}
+
+/// The zoom words of the four slots, 0x14f8 to 0x1514 (`slot_words`): what a recording or a snapshot holds of them is
+/// what they read back, which is not what was written, so no read-back of them is compared with a written value.
+pub const ZOOM_WORDS: std::ops::RangeInclusive<u32> = 0x14f8..=0x1514;
+
+/// The words with each slot's zoom gain and offset set to its main ones, as the stock system writes them with zoom
+/// off (OOS shows no zoom view of the board's), and without zoom words for a slot whose main words are not there. A
+/// recording or a snapshot holds what the zoom words read back, not what was written to them. Used by the settings'
+/// plans and by the snapshot's start (`snapshot::Snapshot::plan`).
+pub fn zoom_like_main(fpga: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let mut m: BTreeMap<u32, u32> = fpga.into_iter().collect();
+    for k in 0..4 {
+        let [g, o, zg, zo] = slot_words(k);
+        match (m.get(&g).copied(), m.get(&o).copied()) {
+            (Some(gv), Some(ov)) => {
+                m.insert(zg, gv);
+                m.insert(zo, ov);
+            }
+            _ => {
+                m.remove(&zg);
+                m.remove(&zo);
+            }
+        }
+    }
+    m.into_iter().collect()
 }
 
 /// The slots channel `ch` has in a record of the channels in `mask`: all four alone, the lower channel's 0 and 2 and
@@ -249,18 +283,19 @@ fn unroll(mut p: Plan, normal: Option<Setting>) -> Result<Plan, String> {
     Ok(p)
 }
 
-/// Generator 1's and 2's offset and amplitude (`afg::regs`): the generator's, set by its own thread. A plan replaying
-/// the recording's (taken with the generators off) put generator 1's offset back to 0 V whenever a channel changed
-/// (an MHO98, mho-dev-45, issue #4).
-const GENERATOR: [u32; 4] = [0x1_0100, 0x1_0108, 0x2_001c, 0x2_0020];
+/// Generator 1's and 2's offset (`afg::regs`): the generator's, set by its own thread. A plan replaying the
+/// recording's (taken with the generators off) put generator 1's offset back to 0 V whenever a channel changed (an
+/// MHO98, mho-dev-45, issue #4). Their amplitudes lie in the block of their serial DAC link (`snapshot::generators`),
+/// which a plan does not write either: up to mho-dev-70 every setting wrote the recording's link words again.
+const GENERATOR_OFFSET: [u32; 2] = [0x1_0100, 0x1_0108];
 
-/// Words a plan never writes: not settings, live values, the sync, the SCU's mode word (the arm's), the generators'.
+/// Words a plan never writes: not settings, live values, the SCU's mode word (the arm's), the generators'.
 fn skipped(a: u32) -> bool {
     NOT_REPLAYED.iter().any(|(n, _)| *n == a)
         || LIVE.contains(&a)
-        || a == SYNC
         || a == super::snapshot::MODE
-        || GENERATOR.contains(&a)
+        || generators(a)
+        || GENERATOR_OFFSET.contains(&a)
 }
 
 /// All settings of a unit's file.
@@ -449,7 +484,7 @@ impl Settings {
             .map(|s| s.adc.clone())
             .ok_or(format!("no ADC registers of CH{} recorded", ch))?;
         // the scale's bits against 1 V/div, laid over the time base's word
-        let fpga = tb
+        let fpga: Vec<(u32, u32)> = tb
             .fpga
             .iter()
             .filter(|(a, _)| !skipped(**a))
@@ -468,7 +503,7 @@ impl Settings {
         let normal = normal_of(self.steps(ch, "tdiv"));
         unroll(
             Plan {
-                fpga,
+                fpga: zoom_like_main(fpga),
                 adc,
                 afe: [own(&switch_on), own(&sc.afe)].concat(),
                 select: sc.select.clone(),
@@ -522,7 +557,8 @@ impl Settings {
             // the channel's gain where it stands alone: slot 0 for CH1, slot 1 for the others (recorded with CH1)
             let own = slot_words(if ch == 1 { 0 } else { 1 });
             for k in slots(ch, mask) {
-                for (dst, src) in slot_words(k).into_iter().zip(own) {
+                // the main words; the zoom words follow them (`zoom_like_main`)
+                for (dst, src) in slot_words(k).into_iter().zip(own).take(2) {
                     if let Some(&w) = sc.fpga.get(&src) {
                         fpga.insert(dst, w);
                     }
@@ -541,7 +577,7 @@ impl Settings {
         let srate = tb.num("srate").filter(|&r| r > 0.0).ok_or("the time base's sample rate is not recorded")?;
         unroll(
             Plan {
-                fpga: fpga.into_iter().collect(),
+                fpga: zoom_like_main(fpga.into_iter().collect()),
                 adc,
                 afe,
                 select,
@@ -679,7 +715,7 @@ mod tests {
             (vec![0, 1, 2, 3], vec![0, 2], vec![1, 3], vec![1, 3])
         );
         assert_eq!((slots(2, 7), slots(3, 0xf), slots(4, 0xb)), (vec![1], vec![2], vec![3]));
-        assert_eq!(slot_words(1), [0x14d4, 0x14dc, 0x1500, 0x1504]);
+        assert_eq!(slot_words(1), [0x14d4, 0x14dc, 0x150c, 0x14fc]);
         let s = Settings::parse(&file()).unwrap();
         assert_eq!(s.plan_many(&[(2, 0.1)], 2e-4), s.plan(2, 2e-4, 0.1));
         assert!(s.plan_many(&[(1, 0.1), (2, 0.1)], 2e-4).unwrap_err().contains("--extended"));
@@ -776,15 +812,40 @@ mod tests {
         assert_eq!(delays_every_lane(&[(0x1128, 0xc001_0007)]), vec![(0x1128, 0xc001_0007)]);
     }
 
-    // Break it catches: a channel's setting putting the generator's offset or amplitude back to the recording's.
+    // Break it catches: the zoom words alternating gain and offset (the old 0x14f8 + 8k), the zoom gains and offsets
+    // swapped, the recording's read-back of the zoom words replayed, a zoom word of a slot without main words written.
+    #[test]
+    fn the_zoom_words_are_the_main_words_at_the_stock_addresses() {
+        let main = "fpga 0x14c8 0x400\nfpga 0x14d0 0xfffff800\nfpga 0x14d4 0x401\nfpga 0x14dc 0xfffff801\n";
+        let read_back = "fpga 0x14f8 0x401\nfpga 0x14fc 0x401\nfpga 0x1500 0x9\nfpga 0x1508 0x7\nfpga 0x1514 0x5\n";
+        let t = file().replace("fpga 0x4008 0x188832a3\n", &format!("fpga 0x4008 0x188832a3\n{}{}", main, read_back));
+        let p = Settings::parse(&t).unwrap().plan(2, 2e-4, 0.1).unwrap();
+        let zoom: Vec<(u32, u32)> = p.fpga.iter().filter(|w| (0x14f8..=0x1514).contains(&w.0)).copied().collect();
+        // slot 0: offset 0x14f8, gain 0x1508; slot 1: 0x14fc, 0x150c, its main gain with the scale's bits (0x1234 at
+        // 0.1 V/div against 0x1000 at 1 V/div); slots 2 and 3 have no main words recorded
+        let g1 = 0x401 ^ 0x1234 ^ 0x1000;
+        assert_eq!(p.fpga.iter().find(|w| w.0 == 0x14d4), Some(&(0x14d4, g1)));
+        assert_eq!(zoom, [(0x14f8, 0xfffff800), (0x14fc, 0xfffff801), (0x1508, 0x400), (0x150c, g1)]);
+        let mut q = p.clone();
+        q.set_slots(2, 0x480, 0xffffe000);
+        let w: BTreeMap<u32, u32> = q.fpga.iter().copied().collect();
+        // CH2 recorded with CH1: slots 1 and 3
+        assert_eq!((w[&0x14d4], w[&0x14dc], w[&0x150c], w[&0x14fc]), (0x480, 0xffffe000, 0x480, 0xffffe000));
+        assert_eq!((w[&0x14ec], w[&0x14f4], w[&0x1514], w[&0x1504]), (0x480, 0xffffe000, 0x480, 0xffffe000));
+        assert_eq!((w[&0x14f8], w[&0x1508]), (0xfffff800, 0x400), "CH1's slot 0 stays");
+    }
+
+    // Break it catches: a channel's setting putting the generator's offset or amplitude back to the recording's, or
+    // writing the generators' serial DAC link or its sync request.
     #[test]
     fn a_plan_leaves_the_generators_alone() {
         let t = file().replace(
             "fpga 0x4008 0x188832a3\n",
-            "fpga 0x4008 0x188832a3\nfpga 0x10100 0x4811000\nfpga 0x2001c 0x7b08\n",
+            "fpga 0x4008 0x188832a3\nfpga 0x10100 0x4811000\nfpga 0x2001c 0x7b08\nfpga 0x20004 0x1\nfpga 0x10120 0\n",
         );
         let p = Settings::parse(&t).unwrap().plan(2, 2e-4, 0.1).unwrap();
-        assert!(!p.fpga.iter().any(|w| super::GENERATOR.contains(&w.0)));
+        assert!(!p.fpga.iter().any(|w| [0x10100, 0x2001c, 0x20004, 0x10120].contains(&w.0)));
+        assert!(p.fpga.iter().any(|w| w.0 == 0x10d8), "the setting's own words stay");
     }
 
     // Break it catches: a fixed depth taken at the screen's time base's own rate, the depth words of the shallow record

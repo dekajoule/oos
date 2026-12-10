@@ -102,7 +102,8 @@ Everything that talks to the acquisition board, which on the DHO800/DHO900 is in
 Reported for the MHO900 (forum, not verified here): two ADCs, interleaved to 4 GSa/s; a 1 GHz front end with a 50 Ω
 path; a two-channel generator on its own board; a logic analyser path apart from the ADC words. The platform probe of
 an MHO954 (GitHub issue #4) adds: a Kintex-7 bitstream the SoC loads at every start over GPIOs, XDMA `10ee:7024`, a
-`sysref_reset` line (JESD204 ADCs), other front-end lines and calibration files ([mho.md](mho.md)). So a port means
+`sysref_reset` line (taken then for a sign of JESD204 ADCs, which they are not: [mho.md](mho.md)), other front-end
+lines and calibration files. So a port means
 working out the whole acquisition part again, measured on a unit at the bench.
 
 The model limits (sample rates, memory depths, channel count, generator) live in `hal/src/model.rs`; the GUI takes

@@ -18,6 +18,7 @@
 //! the board measures at the snapshot's setting (three units, issues #4, #248, #491) and that the keys set the scale
 //! and the time base up to 500 MSa/s (two MHO98, #4 and #491); the trigger and 1 GSa/s and above not yet.
 
+use super::frames::publish;
 use super::{poke, roll, units};
 use crate::board::{lock, BasicStats, Frame, HwShared, Shared};
 use oos_hal::mho::afe_bus::{AfeBus, GpioAfe, Line};
@@ -115,8 +116,6 @@ const LA_DESKEW: u32 = 0x128c;
 const TPU_SOURCE_B: u32 = 0x2034;
 /// The SPU's slope bit in 0x1004.
 const SLOPE_1004: u32 = 1 << 14;
-/// Frames the queue holds at most: the screen takes the newest.
-const QUEUE_MAX: usize = 4;
 /// Points read of a record at most (a deeper record is read from its middle, around the trigger): a recording whose
 /// depth the stock system set to 1 M (an MHO934's, issue #248) is read whole, as the DHO800/DHO900 reads its deep
 /// records.
@@ -559,6 +558,7 @@ fn run(out: &HwShared) {
         eprintln!("oos-ui mho: {}", s);
         lock(out).status = s;
     };
+    let Some(_lock) = super::board_lock(&status) else { return };
     let Some((s, settings, mut bar, mut c2h)) = open(&status) else { return };
     let (settings, mut afe) = with_afe(settings, &status);
     let mut sh = s.shadows();
@@ -607,6 +607,7 @@ fn run(out: &HwShared) {
     // after a setting, the levels of every channel recorded go to the log once (which word holds which channel)
     let mut show = false;
     let mut units = units::Units::default();
+    units.start(&s.fpga);
     // roll (`roll`): the ring, and the TPU's sweep words before roll set its own
     let (mut ring, mut tpu_before): (Option<roll::Ring>, Option<[u32; 3]>) = (None, None);
     let mut la_was = None;
@@ -1257,20 +1258,6 @@ fn tally(statuses: &mut BTreeMap<u32, u32>, status: u32, seq: u64) {
         eprintln!("oos-ui mho: status of the last 50 acquisitions: {}", list.join(", "));
         statuses.clear();
     }
-}
-
-/// Hands a frame to the screen: the newest in the queue, the oldest dropped beyond `QUEUE_MAX`.
-fn publish(out: &HwShared, mut f: Frame, seq: u64) {
-    f.seq = seq;
-    let mut g = lock(out);
-    f.stamp = g.stamp;
-    g.decoded += 1;
-    g.queue.push_back(f.clone());
-    while g.queue.len() > QUEUE_MAX {
-        g.queue.pop_front();
-        g.dropped += 1;
-    }
-    g.frame = f;
 }
 
 /// Where the trigger's edge lies in the frames against the record's trigger point, in the screen's log every 50

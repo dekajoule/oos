@@ -10,7 +10,34 @@
 //! offset's 0.304 V for DC (hp197). The memory reads back 0. From mho-dev-38 on (a start of the FPGA by OOS, not the
 //! stock system's state): the output's scale words (`Regs::scale`) start at 0 and must be set, and noise plays the
 //! memory in random order. Amplitude is set in the relays' gear of 1 Vpp (all relays off), from about
-//! 0.8 to 2 Vpp in the stock system; OOS uses that gear for every amplitude.
+//! 0.8 to 2 Vpp in the stock system; OOS uses that gear for every amplitude. The generators' start, the serial DAC
+//! link and the DAC sync request (`link_start`), moved here from the ADCs' start: **not yet verified on hardware**.
+
+/// The generators' serial DAC link, shared by both (protocols/mho-acquisition.md section 12.5): the words of its set-up
+/// in the stock start's order, 0x20004 last. What each word sets is not known; the values are the unit's own, from its
+/// snapshot (OOS ships none, ADR 0013). The ADCs' start does not write them: the stock start sets the link up for the
+/// generators, each time followed by the DAC sync request (`DAC_SYNC`).
+pub const LINK: [u32; 17] = [
+    0x20008, 0x2000c, 0x20010, 0x20014, 0x20018, 0x20024, 0x20028, 0x2002c, 0x20400, 0x20404, 0x20408, 0x2040c,
+    0x2080c, 0x20810, 0x20814, 0x20818, 0x20004,
+];
+/// The block the link lies in, with the generators' digital multipliers (`Regs::ampl`) and the pulse 0x2003c of the
+/// stock system's exit from its low-power mode: the generators' words, never an acquisition setting's.
+pub const LINK_BLOCK: std::ops::RangeInclusive<u32> = 0x2_0000..=0x2_0fff;
+/// The DAC sync request: the stock start writes 1, then 0, with no wait between, right after the link's words.
+pub const DAC_SYNC: u32 = 0x1_0120;
+
+/// The generators' start: the link's words with the values of the unit's snapshot `unit` (offset to value), then the
+/// DAC sync request. Err naming the words the snapshot lacks; then nothing is to be written.
+pub fn link_start(unit: &std::collections::BTreeMap<u32, u32>) -> Result<Vec<(u32, u32)>, String> {
+    let missing: Vec<String> = LINK.iter().filter(|a| !unit.contains_key(a)).map(|a| format!("{:#x}", a)).collect();
+    if !missing.is_empty() {
+        return Err(format!("the snapshot lacks the generators' link words {}", missing.join(" ")));
+    }
+    let mut w: Vec<(u32, u32)> = LINK.iter().map(|a| (*a, unit[a])).collect();
+    w.extend([(DAC_SYNC, 1), (DAC_SYNC, 0)]);
+    Ok(w)
+}
 
 /// The frequency word's clock: f / 250 MHz x (2^51 - 1) (1 kHz: 0x2_18def416, read under the stock system).
 pub const CLOCK_HZ: f64 = 250e6;
@@ -244,6 +271,26 @@ mod tests {
         let r = relays(1, true);
         assert_eq!((r[0].as_str(), r[4].as_str()), (":AFG:RELAY:CH1:STATE 4,0\n", ":AFG:RELAY:CH1:STATE 0,1\n"));
         assert!(is_generator_board("RIGOL,AFG(01),x,00.01.06"));
+    }
+
+    // Break it catches: the link written in address order (0x20004 not last), a word of another block or a multiplier
+    // taken along, the sync request left at 1 or before the link, a snapshot without a link word taken as a whole one.
+    #[test]
+    fn the_link_is_set_up_in_the_stock_order_then_synced() {
+        let mut unit: std::collections::BTreeMap<u32, u32> = LINK.iter().map(|&a| (a, a & 0xfff)).collect();
+        unit.extend([(0x2001c, 0x1234), (0x20020, 0x5678), (0x2003c, 0), (0x1004, 9)]);
+        let w = link_start(&unit).unwrap();
+        assert_eq!(w.len(), LINK.len() + 2);
+        assert_eq!(w[..2], [(0x20008, 0x008), (0x2000c, 0x00c)]);
+        assert_eq!(w[LINK.len() - 1..], [(0x20004, 0x004), (DAC_SYNC, 1), (DAC_SYNC, 0)]);
+        assert!(w.iter().all(|x| LINK_BLOCK.contains(&x.0) || x.0 == DAC_SYNC));
+        assert!(!w.iter().any(|x| [0x2001c, 0x20020, 0x2003c].contains(&x.0)));
+        assert!(
+            LINK.iter().all(|a| LINK_BLOCK.contains(a))
+                && [regs(1).ampl, regs(2).ampl].iter().all(|a| LINK_BLOCK.contains(a))
+        );
+        unit.remove(&0x20810);
+        assert!(link_start(&unit).unwrap_err().contains("0x20810"));
     }
 
     // Break it catches: the square of the test on the unit not reproduced, a table of the wrong length, a sine that
