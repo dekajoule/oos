@@ -381,6 +381,39 @@ fn a_stop_after_a_run_without_a_new_batch_keeps_the_identity_of_the_retained_rec
     super::plan::force_prearm(None);
 }
 
+// Break it catches (review of #1070): a STOP whose first disarm was unconfirmed dropped the batch read by the pass
+// before, so when a retry confirmed it the hold saw no batch, named the retained record unknown, and its views read
+// again from the old samples carried only the stamp of the new view.
+#[test]
+fn an_unconfirmed_stop_keeps_the_identity_of_the_batch_over_the_retry() {
+    let _out = crate::drawpipe::keep_out();
+    super::plan::force_prearm(Some(false));
+    let mut l = fixture();
+    lock(&l.out).stamp = 7;
+    l.pass();
+    // something armed over the record when the STOP comes, and its STOPPED hidden
+    let (applied, _) = l.config.current.clone().unwrap();
+    l.armed.track(applied, 7);
+    l.bar.hide_stopped = true;
+    lock(&l.out).hold = true;
+    l.pass();
+    assert!(l.armed.unconfirmed, "STOPPED not seen: the STOP is unconfirmed");
+    l.bar.hide_stopped = false;
+    l.pass();
+    assert!(!l.armed.unconfirmed, "the retry saw STOPPED");
+    assert!(l.armed.retained.is_some(), "the record of the batch read under stamp 7 kept for the views");
+    {
+        let mut g = lock(&l.out);
+        (g.stamp, g.stop_view) = (8, Some((3e-6, 0.0)));
+    }
+    l.pass();
+    let g = lock(&l.out);
+    let r = g.replay.as_ref().expect("the view read again");
+    assert_eq!((r.stamp, r.frame().captured, r.frame().capture_stamp()), (8, Some(7), 7), "still the samples of 7");
+    drop(g);
+    super::plan::force_prearm(None);
+}
+
 // Break it catches (#812, "Not in this PR"): the view was read over C2H and decoded before its charge was asked for,
 // so every retry at a full bound repeated the transfer and the decode.
 #[test]
