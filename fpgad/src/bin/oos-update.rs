@@ -1371,8 +1371,8 @@ fn card_finish(p: &Path, v: &update::Verdict) {
 /// rcS, early, before the watchdog and the board start-up (docs/boot.md, "The SDR104 trial receipt"): what a trial
 /// left, then whether this start tries SDR104. A trial loads the running image from recovery (only the one the update
 /// state names) with the UHS settings in its device tree, writes its receipt durably and restarts into it by kexec;
-/// recovery and the boot selection stay, so the next power-on starts at high speed. Returns when the start stays at
-/// high speed.
+/// recovery stays the high-speed image; the boot selection stays at stock (one-shot), so after a hung trial the stock
+/// Android starts first and OOS, started again from it, runs at high speed. Returns when the start stays at high speed.
 #[cfg(target_os = "linux")]
 fn card(a: &Args) {
     use cardmode::{Setting, Start};

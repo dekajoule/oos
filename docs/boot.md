@@ -230,8 +230,8 @@ Not yet verified on hardware: the host logic is in `hal/src/cardmode.rs` and its
 unit has run it. High speed stays the installed default: the image in `recovery` keeps its device tree, and nothing
 of this runs unless the owner sets `boot.card_bus = sdr104` in `/oos/system.conf` (without that line, and without a
 receipt left from an earlier trial, rcS does not even call it). SDR104 is only ever a trial of one start, never a
-latched mode: the loader starts the installed image at high speed at every power-on, and a trial is a second start
-of the same image by kexec, in RAM only. It runs only when the owner chose it, its device tree offers SDR104 and no
+latched mode: the image in `recovery` is the high-speed one, and a trial is a second start of the same image by kexec,
+in RAM only. It runs only when the owner chose it, its device tree offers SDR104 and no
 update is under way (on trial, a kexec start or a staged candidate).
 
 - **The trial start** (`oos-update card`, rcS step 0b1, after `oos-update boot`, before the watchdog and the board
@@ -249,6 +249,14 @@ update is under way (on trial, a kexec start or a staged candidate).
   build, counting on while the receipt stays), `phase` (`pending` while the trial runs, `failed` once judged bad) and,
   when set, `event` (why). A receipt missing one of the four keys or with a malformed value is unusable and is not
   guessed at.
+- **After a hung trial** (the card or the start-up hangs, the watchdog restarts or the power is cycled): stock Android
+  starts first, not OOS. Every OOS start, the trial start included, puts `KRNL` back in `oos-oneshot` before the card
+  step runs, and a hung trial never reaches a verdict that could select OOS again (not even in persist mode), so the
+  loader starts stock. OOS runs again, at high speed, only once the owner starts it from stock (`oos-boot-oos-again`,
+  [boot selection](#boot-chain)); that start finds the pending receipt and counts the failed
+  trial. How this is known: assumed, from the one-shot rule of this page and `update.md` (a hang leaves stock
+  selected); the host tests cover the receipt's counting, not what the loader starts; not yet verified on hardware
+  (ADR 0015).
 - **At every start the loader made**, first: a pending receipt means the previous trial did not finish (hang, panic,
   or power cut), the notice says so once, and the receipt is marked `failed` and kept, so the attempt counts. With
   `boot.card_bus` at high speed (any value but `sdr104`) the receipt is removed: the owner's change starts the count
@@ -273,7 +281,8 @@ update is under way (on trial, a kexec start or a staged candidate).
   the card negotiated.
 - **To check on a unit**: that the kexec start with the changed tree brings the card up in SDR104 (kernel log, `ios`
   with debugfs), a cold power-on after a trial and a warm restart (panic restart with `boot.watchdog = on`) from a card
-  left at 1.8 V both start the installed image at high speed, a hanging trial is counted and stops after 2 attempts,
+  left at 1.8 V both start stock Android first (and the stock start copes with the card), and OOS started again from
+  it runs at high speed, a hanging trial is counted and stops after 2 attempts,
   and `boot.card_bus` back at high speed clears the receipt.
 
 ## OOS start-up after the kernel (rcS)
