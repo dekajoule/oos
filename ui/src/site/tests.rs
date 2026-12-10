@@ -269,18 +269,22 @@ global.fetch = (u, o) => {
   const png = u.startsWith('/screen.png'), status = png && have == '"t"' ? 304 : 200;
   return Promise.resolve({ ok: status == 200, status, headers: { get: k => (png && k == 'ETag' ? '"t"' : null) }, blob: () => Promise.resolve({}) });
 };
+const realSetInterval = setInterval;
 global.setInterval = () => 0;
 vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
-setTimeout(() => {
+// wait for the events, not for a time: the loop has made its requests when the log says so
+const until = (done, then) => { const t = setInterval(() => { if (done()) { clearInterval(t); then(); } }, 5); };
+global.setInterval = realSetInterval;
+until(() => log.length >= 2, () => {
   const first = log.slice(), inm0 = inm.slice(), cls0 = [el('fp').className, el('fb').className];
   let err = '';
   try { setfmt('bmp'); } catch (e) { err = String(e); }
   const mark = log.length;
-  setTimeout(() => {
+  until(() => log.length >= mark + 2, () => {
     console.log(JSON.stringify({ first, inm0, cls0, cls1: [el('fp').className, el('fb').className], after: log.slice(mark), inm1: inm.slice(mark), store, err }));
     process.exit(0);
-  }, 500);
-}, 400);
+  });
+});
 "#;
     let dir = std::env::temp_dir().join(format!(
         "oos-ui-page-{}-{}",
