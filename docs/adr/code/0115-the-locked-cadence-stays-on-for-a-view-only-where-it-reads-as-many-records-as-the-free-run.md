@@ -35,14 +35,15 @@ the goal is parity with the fork by records a second, and 3 % is the cost of the
 ## Decision
 
 After the settings' first eight held reads, a view the proxies do not turn off runs a trial: half a second or more
-locked, then as long with the lock off, each window counting the records its reads give the screen (frame 0 and 1
-of a long batch left out) from its third read on, and starting again after a gap of more than 0.2 s between two reads
-(a STOP, a pause of the trigger). The lock stays on for these settings where it reads at least 97 % of the free run's
-records a second, or where the free window's late pictures (the screen's count of `:SYSTem:PIPeline:PICTures?`: a step
-kept while the workers held a batch not yet drawn) are more than one, or more than 2 % of its steps where 2 % is more
-than one (from fifty steps on); else it is off. In a window of half a second, some seventeen steps at 32.5 Hz, that is
-at most one late picture.
-Decided once for the settings and logged with both rates.
+locked, then as long with the lock off, each window counting the records the intake gives the screen after its checks
+(frames 0 and 1 as the edge checks and the rule of #5 left them out) from its third batch on, and starting again after a
+gap of more than 0.2 s between two reads (a STOP, a pause of the trigger). The lock stays on for these settings where it
+reads at least 97 % of the free run's records a second, or where the free window's late pictures (the screen's count of
+`:SYSTem:PIPeline:PICTures?`: a step kept while the workers held a batch not yet drawn) are more than one, or more than
+2 % of its steps where 2 % is more than one (from fifty steps on); else it is off. The late pictures are counted until
+0.1 s after the free window (some three steps, the free run going on), so that the steps its last batches make late are
+in. In a window of half a second, some seventeen steps at 32.5 Hz, that is at most one late picture. Decided once for
+the settings and logged with both rates.
 
 ## Note, 2026-12-10
 
@@ -79,7 +80,8 @@ are unchanged.
 
 ## References
 
-`ui/src/board/dho/hw/plan.rs` (`ReadCost::split`, `ReadCost::read_end`, `Trial`, `shown`, `LATE_MOST`),
+`ui/src/board/dho/hw/plan.rs` (`ReadCost::split`, `ReadCost::trial_read`, `Trial`, `LATE_MOST`,
+`TRIAL_DRAIN_US`), `ui/src/board/dho/hw/batch.rs` (`Left::given`),
 `ui/src/stages.rs` (`Pictures::late_of`), the host tests
 `cadence_tests.rs::the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run` and
 `grant_tests.rs::the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`;

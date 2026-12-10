@@ -1050,10 +1050,13 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   slot too but never held: a full ring ends it, and a batch that does not fit a frame runs back to back at the least
   fill. The two proxies above missed most of these views, and 4 ch 1 us/div lost on both units while the cadence model
   has it gaining. So, after the proxies, every other view runs a trial once for its settings: a window of at least
-  half a second (`TRIAL_US`) and eight reads locked, then one with the lock off, each counting the records a read gives
-  the screen (`plan::shown`: frame 0 and 1 of a long batch left out, so the free run's smaller batches are not
-  favoured) from its third read on (`TRIAL_LEAD`: the batches admitted before the switch), starting again after a
-  gap of more than 0.2 s between two reads (`TRIAL_GAP_US`: a STOP, a pause of the trigger). The lock stays where it
+  half a second (`TRIAL_US`) and eight reads locked, then one with the lock off, each counting the records the intake
+  gives the screen after its checks (`ReadCost::trial_read` from `batch::Left::given`: frames 0 and 1 as the edge
+  checks and the rule of #5 left them out, so the free run's smaller batches are not favoured) from its third batch
+  on (`TRIAL_LEAD`: the batches admitted before the switch), starting again after a gap of more than 0.2 s between
+  two batches (`TRIAL_GAP_US`: a STOP, a pause of the trigger); the free run's late pictures are counted until 0.1 s
+  after its window (`TRIAL_DRAIN_US`), when the screen has counted the steps its last batches make late.
+  The lock stays where it
   reads at least 97 % of the free run's records a second (`LOCK_KEEPS`, the 3 % agreed per view), or where the free
   window shows more late pictures (`stages::Pictures::late_of`, the count of `:SYSTem:PIPeline:PICTures?`) than one,
   or than 2 % of its steps from fifty steps on (`LATE_MOST`; in a half-second window: at most one late picture; 4 ch

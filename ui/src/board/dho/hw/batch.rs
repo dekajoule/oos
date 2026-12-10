@@ -248,6 +248,10 @@ impl BatchRun {
             self.single_done = Some(stamp);
             self.single_wait = Some((stamp, clock.now_us()));
         }
+        // what the screen was given of the batch, after every check above (the edge checks of frames 0 and 1
+        // included), counted in the lock's trial with the screen's pictures so far
+        let given = (left.given(avail) as u32, crate::stages::pictures().late_of());
+        armed.read.trial_read(stamp, clock.now_us(), given);
         queue(out, (frames, kept), count, left, self.counters);
     }
 
@@ -655,6 +659,16 @@ pub(super) struct Left {
 }
 
 impl Left {
+    /// Every frame left out.
+    fn out(&self) -> usize {
+        self.not_taken + self.filtered + self.no_buffer
+    }
+
+    /// Of `avail` frames, those given to the screen or the workers (the lock's trial, `ReadCost::trial_read`).
+    pub(super) fn given(&self, avail: usize) -> usize {
+        avail.saturating_sub(self.out())
+    }
+
     /// Of `avail` frames the screen takes the newest `take`; `stale` (0 or 1) says frame 0 is left out on its own. A
     /// frame 0 among the ones not taken counts as not taken.
     fn split(avail: usize, take: usize, stale: usize) -> Left {
@@ -686,8 +700,7 @@ fn queue(out: &crate::board::HwShared, batch: Kept, count: u32, left: Left, c: &
     // the ones left out above, the ones the screen does not take, the oldest of a full queue
     use crate::board::pipe::Cause;
     g.decoded += count as u64;
-    let out = left.not_taken + left.filtered + left.no_buffer;
-    g.dropped += out as u64;
+    g.dropped += left.out() as u64;
     c.exclude(Cause::NotTaken, left.not_taken as u64);
     c.exclude(Cause::Filtered, left.filtered as u64);
     c.exclude(Cause::NoBuffer, left.no_buffer as u64);
@@ -725,7 +738,7 @@ fn queue(out: &crate::board::HwShared, batch: Kept, count: u32, left: Left, c: &
     }
     // the batch's frames are queued or counted left out: none of them is the thread's any more (those fed to the
     // workers left its intake when they were fed)
-    crate::board::pipe::Counters::leave(&c.intake, (read - fed + out) as u64);
+    crate::board::pipe::Counters::leave(&c.intake, (read - fed + left.out()) as u64);
     drop(g);
 }
 

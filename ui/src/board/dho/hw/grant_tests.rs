@@ -1011,7 +1011,7 @@ fn steady(c: &mut plan::ReadCost, stamp: u64, mut t_us: u64, n: u32) -> u64 {
         c.prep(c.since_read(stamp, first, 30_800), 0);
         c.ring(c.since_read(stamp, t_us + 600, 30_800), 200_000);
         t_us = first + 5_000 + 22_000;
-        c.read_end(stamp, t_us, (26, (0, 0)));
+        c.read_end(stamp, t_us);
     }
     t_us
 }
@@ -1034,7 +1034,7 @@ fn a_gap_between_two_reads_is_no_sample_of_the_way() {
     // new settings after a 300 ms reconfiguration: cold for their first read, then as measured, never 1
     c.took(2, 22_000, 26, 5_000);
     c.prep(c.since_read(2, t + 300_000, 30_800), 0);
-    c.read_end(2, t + 330_000, (26, (0, 0)));
+    c.read_end(2, t + 330_000);
     assert_eq!(c.frames(2, 30_800), u32::MAX, "the first read of new settings: no way measured yet");
     steady(&mut c, 2, t + 330_000, 1);
     assert_eq!(c.frames(2, 30_800), settled, "the second: as measured");
@@ -1057,7 +1057,7 @@ fn the_lock_s_choice_counts_only_clean_reads() {
         let (k, _) = c.split(3, 30_800);
         assert_eq!(k == 0, i >= 8, "read {}: the lock off from the eighth clean read on", i);
         t = first + 5_000 + 1_100;
-        c.read_end(3, t, (400, (0, 0)));
+        c.read_end(3, t);
     }
     // Dots On, bound by the 4 MB read: kept
     let mut on = plan::ReadCost::default();
@@ -1124,11 +1124,11 @@ fn trial(free: u32, pause: u32, late_every: u64) -> (Option<bool>, u32, u32) {
         if k == 1 {
             locked += 1;
             t += 30_800 + if locked == pause + 1 { 2_000_000 } else { 0 };
-            c.read_end(1, t, (26, steps_late(t, false)));
+            c.trial_read(1, t, (26, steps_late(t, false)));
         } else {
             unlocked += 1;
             t += 20_000;
-            c.read_end(1, t, (free, steps_late(t, true)));
+            c.trial_read(1, t, (free, steps_late(t, true)));
         }
     }
     for _ in 0..100 {
@@ -1138,42 +1138,47 @@ fn trial(free: u32, pause: u32, late_every: u64) -> (Option<bool>, u32, u32) {
 }
 
 /// `trial` with a free run of 26 records every 20 ms on a screen of eight steps a read: `late` late pictures in its
-/// window of 200 steps.
-fn free_late(late: u64) -> Option<bool> {
+/// window of 200 steps, and `after` more that the screen counts only after it, while the free run goes on to its end
+/// (`TRIAL_DRAIN_US`: 40 steps more).
+fn free_late(late: u64, after: u64) -> Option<bool> {
     let mut c = plan::ReadCost::default();
     measured(&mut c, 1, 8);
     let (mut t, mut free) = (1_000_000, 0);
     while c.off.is_none() {
         if c.split(1, 30_800).0 == 1 {
             t += 30_800;
-            c.read_end(1, t, (26, (0, t / 30_800)));
+            c.trial_read(1, t, (26, (0, t / 30_800)));
         } else {
-            // from the end of the window's second read on, its late pictures spread over its 25 reads
+            // from the end of the window's second read on, its late pictures spread over its 25 reads, then those
+            // the screen counts later
             free += 1;
             t += 20_000;
-            c.read_end(1, t, (26, (late * free.max(2) as u64 / 25 - late * 2 / 25, 8 * free as u64)));
+            let counted = late * (free.clamp(2, 27) as u64 - 2) / 25 + if free > 28 { after } else { 0 };
+            c.trial_read(1, t, (26, (counted, 8 * free as u64)));
         }
         assert!(free < 100, "a trial that ends");
     }
     c.off
 }
 
-// Break it catches (the lock per view by its rate; 2026-12-10, against main before the lock: 1 ch 200 ns/div -42 % on
-// a DHO804, 1 ch 1 us/div Dots On -17 % and 4 ch 1 us/div Auto -17 % on the DHO924S): one batch a step held to its slot
+// Break it catches (the lock per view by its rate; 2026-12-10, against main before the lock: 1 ch 200 ns/div -42 % on a
+// DHO804, 1 ch 1 us/div Dots On -17 % and 4 ch 1 us/div Auto -17 % on the DHO924S): one batch a step held to its slot
 // kept where the free run reads more records a second, or a trial that counts the reads admitted before its switch,
-// reads of other settings, a STOP within a window, or a window shorter than `plan::TRIAL_US`. Locked 26 records a
-// step, 844 a second: kept against a free run of 850 a second (17 records every 20 ms; the lock reads 99.3 %), off
-// against 900 (18: 93.8 %). And the free run taken where its pictures are late (4 ch 10 us/div on the DHO924S, the
-// first head of this rule: 752 records a second free against 670 locked, 33.9 % of its pictures late against none):
-// 26 records a free read (1,300 a second) stays locked with a late picture every fourth step or every eighth (two in
-// the window of some seventeen steps), goes free with one every 16th (one in the window: within 2 %, and one is
-// always allowed, as the window cannot tell 2 % from none); over a window of 200 steps four go free and five keep the
-// lock (the 2 % itself). And new settings in the free window run locked (the settings' stamp in `ReadCost::split`;
-// without it the free run of the old settings carried over to the new ones, the lock never back).
+// reads of other settings, a STOP within a window, or a window shorter than `plan::TRIAL_US`. Locked 26 records a step,
+// 844 a second: kept against a free run of 850 a second (17 records every 20 ms; the lock reads 99.3 %), off against
+// 900 (18: 93.8 %). And the free run taken where its pictures are late (4 ch 10 us/div on the DHO924S, the first head
+// of this rule: 752 records a second free against 670 locked, 33.9 % of its pictures late against none): 26 records a
+// free read (1,300 a second) stays locked with a late picture every fourth step or every eighth (two in the window of
+// some seventeen steps), goes free with one every 16th (one in the window: within 2 %, and one is always allowed, as
+// the window cannot tell 2 % from none); over a window of 200 steps four go free and five keep the lock (the 2 %
+// itself), and three the screen counts only after the window keep it too (the free run goes on until they are counted,
+// `TRIAL_DRAIN_US`). And new settings in the free window run locked (the settings' stamp in `ReadCost::split`; without
+// it the free run of the old settings carried over to the new ones, the lock never back).
 #[test]
 fn the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run() {
     // each window: two reads not counted, then at least half a second and eight reads; 17 steps of 30.8 ms, 25 of 20 ms
-    assert_eq!(trial(17, 0, 0), (Some(false), 19, 27), "17 a free read: kept");
+    // and five more free until its late pictures are counted (`TRIAL_DRAIN_US`)
+    assert_eq!(trial(17, 0, 0), (Some(false), 19, 32), "17 a free read: kept");
     assert_eq!(trial(18, 0, 0).0, Some(true), "18 a free read: off");
     assert_eq!(trial(26, 0, 0).0, Some(true), "26: off");
     assert_eq!(trial(10, 0, 0).0, Some(false), "10: kept");
@@ -1182,17 +1187,18 @@ fn the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run
     assert_eq!(trial(26, 0, 8).0, Some(false), "26 a free read, two late in the window: kept");
     assert_eq!(trial(26, 0, 16).0, Some(true), "26 a free read, one late in the window: off");
     // a STOP in the locked window: the window starts again after it, not counted as a slow lock
-    assert_eq!(trial(17, 5, 0), (Some(false), 24, 27), "a STOP after five reads");
+    assert_eq!(trial(17, 5, 0), (Some(false), 24, 32), "a STOP after five reads");
     // the 2 % over a window of more steps (a free read every 20 ms, eight steps of a faster screen each: 200 steps in
     // the window): four late pictures go free, five keep the lock
-    assert_eq!((free_late(4), free_late(5)), (Some(true), Some(false)), "2 % of 200 steps");
+    assert_eq!((free_late(4, 0), free_late(5, 0)), (Some(true), Some(false)), "2 % of 200 steps");
+    assert_eq!(free_late(0, 6), Some(false), "late pictures of the window counted after it");
     // new settings while the free window runs: locked and cold, as any new settings (`off_for`, the trial of its own)
     let mut c = plan::ReadCost::default();
     measured(&mut c, 1, 8);
     let mut t = 1_000_000;
     while c.split(1, 30_800).0 == 1 {
         t += 30_800;
-        c.read_end(1, t, (26, (0, t / 30_800)));
+        c.trial_read(1, t, (26, (0, t / 30_800)));
     }
     assert!(matches!(c.trial, plan::Trial::Free(..)), "the free window: {:?}", c.trial);
     assert_eq!(c.split(2, 30_800), (1, u32::MAX), "new settings in the free window: locked, cold");
@@ -1201,10 +1207,13 @@ fn the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run
     let mut c = plan::ReadCost::default();
     measured(&mut c, 1, 8);
     c.split(1, 30_800);
-    (1..4).for_each(|i| c.read_end(1, i * 30_800, (26, (0, i))));
+    (1..4).for_each(|i| c.trial_read(1, i * 30_800, (26, (0, i))));
     let before = c.trial;
-    c.read_end(2, 4 * 30_800, (1_000, (0, 4)));
+    c.trial_read(2, 4 * 30_800, (1_000, (0, 4)));
     assert!(matches!(before, plan::Trial::Locked(_)) && c.trial == before, "other settings: {:?}", c.trial);
-    // the records a batch shows: frame 0 and frame 1 left out of a long batch by the rule of #5, none without it
-    assert_eq!((plan::shown(26, true), plan::shown(26, false), plan::shown(1, true)), (24, 26, 1));
+    // what the trial counts of a batch: what the intake gave the screen after its checks (a batch of two whose frame 0
+    // the edge check kept: both; left out: one; a long one less frames 0 and 1; what the screen did not take)
+    let given =
+        |not_taken, filtered, no_buffer, avail| super::batch::Left { not_taken, filtered, no_buffer }.given(avail);
+    assert_eq!((given(0, 0, 0, 2), given(0, 1, 0, 2), given(0, 2, 0, 26), given(3, 2, 1, 26)), (2, 1, 24, 20));
 }
