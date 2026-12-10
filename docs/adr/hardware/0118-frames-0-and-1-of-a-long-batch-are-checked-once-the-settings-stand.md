@@ -69,5 +69,5 @@ Once accepted, this record supersedes the opt-in clause of ADR 0010 for this fun
 
 - [ADR 0010](0010-unverified-hardware-functions-are-opt-in.md)
 - [acquisition-start.md](../../protocols/acquisition-start.md), "Frames 0 and 1 of a batch"
-- `ui/src/board/dho/hw/plan.rs` (`frame0_steady`, `judged_as`), `ui/src/board/dho/hw/batch.rs` (`BatchRun::frame0`,
+- `ui/src/board/dho/hw/plan.rs` (`steady_most`, `steady_size`, `STEADY_MOST`, `judged_as`), `ui/src/board/dho/hw/batch.rs` (`BatchRun::frame0`,
   `stands`), pull request #1120
