@@ -473,6 +473,16 @@ reference view Dots On 33 a picture (12 % below main), Dots Auto 53 (7 % below),
 and Dots 171 (6.2 % below); without the held step 13 to 17 % of the steps late. Not yet verified on hardware. Records of 25 ms or more are not aimed at a step:
 their fill is the rule's, never held, so their read is never measured for a slot.
 
+In Peak detect, a batch armed while the cadence lock is decided off for the current settings (`ReadCost::off_for`)
+asks for at most 48 records (`plan::PEAK_BATCH_MAX`), where the plan asked for up to 1000 per ratio, so that
+fewer records wait for the read before they are published. The count is bounded after the sizing rule and before
+the SINGLE (one frame) and zone (`zone_batch`) overrides, and applies alike to a batch armed fresh and one armed
+ahead (`prearm`); a batch already armed keeps its count when the decision changes. The trial, a locked batch (`lifted`)
+and the other modes keep their plan. No new write: only the frame count of 0x4018 and the read-out range are smaller.
+Verified on the host (the plan's tests and the simulated unit); not yet verified on hardware: a unit run on a DHO804
+with the first head of this cap (always applied) lost records a second at four channels, 1 us/div, so the rate with the
+cap after the lock is off, and with the cadence lock, is still to be measured.
+
 No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
 Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the
 read-out range, no write while a batch is unfunded, a prearm on every pass while the workers draw the batch before,
