@@ -94,11 +94,14 @@ class Journal(unittest.TestCase):
     def harnessed(self, source):
         for old, new in (("P=/dev/mmcblk0p1", "P=card"), ("S=/sys/class/block/mmcblk0p1", "S=sys-block"),
                          ("[ -b $P ]", "[ -f $P ]"), ("/proc/mounts", "mounts"),
-                         ("RANDOM_UUID=/proc/sys/kernel/random/uuid", "RANDOM_UUID=uuid"),
-                         ("[ ! -d /oos/setups ]", "[ ! -d oos/setups ]"),
-                         ("PENDING=/oos/journal-pending", "PENDING=oos/journal-pending")):
-            if old not in ("[ ! -d /oos/setups ]", "PENDING=/oos/journal-pending") or "/oos/setups ]" in source:
-                self.assertIn(old, source)
+                         ("RANDOM_UUID=/proc/sys/kernel/random/uuid", "RANDOM_UUID=uuid")):
+            self.assertIn(old, source)
+            source = source.replace(old, new)
+        # the journal's own lines, which the build before it lacks
+        for old, new in (("[ ! -d /oos/setups ]", "[ ! -d oos/setups ]"),
+                         ("find /oos -type f ! -path '/oos/lost+found/*'",
+                          "find oos -type f ! -path 'oos/lost+found/*'")):
+            self.assertTrue(old in source or "no_owner_data" not in source, old)
             source = source.replace(old, new)
         return source
 
@@ -293,20 +296,36 @@ class Journal(unittest.TestCase):
                 result, _ = self.run_mount(DATA_JOURNAL="on")
                 self.assert_whole(result)
 
-    # A first format whose journal failed keeps asking for it after /oos/setups is made, without the key
-    def test_a_failed_journal_of_a_first_format_is_tried_again_after_the_start_finished(self):
+    # Only an area without owner data gets the journal unasked: a first format whose journal failed is left to the key
+    # once a start has finished on it, and an area with a file on it is never taken for an empty one
+    def test_an_area_with_owner_data_gets_the_journal_only_with_the_setting(self):
         self.ext2(self.root / "card")
         (self.root / "oos/setups").rmdir()
         result, _ = self.run_mount(FAIL_WRITE="1")
+        self.assertIn("gets its journal only with data.journal = on", result.stdout)
         self.assert_whole(result, journal=False)
-        self.assertTrue((self.root / "oos/journal-pending").exists())
         (self.root / "oos/setups").mkdir()
         result, calls = self.run_mount()
-        self.assert_whole(result)
-        self.assertIn("tune2fs", calls)
-        self.assertFalse((self.root / "oos/journal-pending").exists())
-        result, calls = self.run_mount()
+        self.assert_whole(result, journal=False)
         self.assertEqual([c for c in calls if not c.startswith("check")], ["mount"], result.stdout)
+        for owner_file in ("cal/ch1.cal", "system.conf"):
+            with self.subTest(owner_file=owner_file):
+                self.ext2(self.root / "card")
+                shutil.rmtree(self.root / "oos")
+                (self.root / "oos" / owner_file).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / "oos" / owner_file).write_text("owner data\n")
+                result, calls = self.run_mount()
+                self.assert_whole(result, journal=False)
+                self.assertEqual([c for c in calls if not c.startswith("check")], ["mount"], result.stdout)
+                result, calls = self.run_mount(DATA_JOURNAL="on")
+                self.assert_whole(result)
+        (self.root / "oos/lost+found").mkdir()
+        (self.root / "oos/lost+found/#12").write_text("found\n")
+        for name in ("cal/ch1.cal", "system.conf"):
+            (self.root / "oos" / name).unlink(missing_ok=True)
+        self.ext2(self.root / "card")
+        result, _ = self.run_mount()
+        self.assert_whole(result)
 
     def test_an_area_with_less_than_1_mib_left_stays_ext2(self):
         self.ext2(self.root / "card", big=13_000_000)

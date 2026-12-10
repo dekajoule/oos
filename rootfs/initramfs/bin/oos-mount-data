@@ -178,18 +178,23 @@ add_journal() {
 		{ echo "oos-mount-data: the area with the journal does not read back"; return 1; }
 }
 check_mount
-# $R begins with the superblock as this start found it. An area without /oos/setups has not finished a start: it holds
-# no owner data yet (a first format, or one a cut stopped before its journal), and gets the journal without being asked.
-# When that fails, /oos/journal-pending keeps asking after /oos/setups is made below, until the journal is there.
-PENDING=/oos/journal-pending
-fresh=
-{ [ ! -d /oos/setups ] || [ -e $PENDING ]; } && fresh=1
-if journaled "$R"; then
-	rm -f $PENDING
-elif [ -n "$fresh" ] || [ "$(oos-conf data.journal)" = on ]; then
-	added=
-	umount /oos && { add_journal && added=1; check_mount; }
-	if [ -n "$added" ]; then rm -f $PENDING; elif [ -n "$fresh" ]; then touch $PENDING; fi
+# $R begins with the superblock as this start found it. Only an area without owner data gets the journal without being
+# asked (ADR 0117): no start has finished on it (/oos/setups is made below) and no file is on it (a first format, or one
+# a cut stopped before its journal). A failed or unread check counts as owner data. Once a start has finished, an area
+# without a journal, also one whose first try failed, gets it only with `data.journal = on`.
+no_owner_data() {
+	[ ! -d /oos/setups ] || return 1
+	files=$(find /oos -type f ! -path '/oos/lost+found/*') || return 1
+	[ -z "$files" ]
+}
+if ! journaled "$R"; then
+	if no_owner_data; then
+		umount /oos && { add_journal ||
+			echo "oos-mount-data: from the next start on, $P gets its journal only with data.journal = on"
+			check_mount; }
+	elif [ "$(oos-conf data.journal)" = on ]; then
+		umount /oos && { add_journal; check_mount; }
+	fi
 fi
 mkdir -p /oos/cal /oos/setups /oos/shots
 echo "oos-mount-data: $P on /oos ($(df -h /oos | tail -1 | awk '{print $4}') free)"

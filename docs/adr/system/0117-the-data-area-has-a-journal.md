@@ -24,21 +24,24 @@ has run on the host only. ADR 0010 keeps such a step off until a unit has shown 
 
 ## Decision
 
-An ext2 area without a journal gets one after the ordinary check and mount in two cases: it has not finished a start
-yet (no `/oos/setups`: a first format, or one a cut stopped before its journal), which is on by default; or the owner
-set `data.journal = on` in `/oos/system.conf`, which is off by default. `oos-mount-data` then unmounts the area, has
-e2fsprogs' `tune2fs` add the journal to a copy in RAM that passes `e2fsck -fn` before and after and keeps 1 MiB free,
-writes the sectors that differ with the primary superblock last, each flushed, drops the kernel's buffers and reads
-the whole area back. Any failure there leaves the area checked and mounted as it is. The first format itself keeps the
-`mke2fs` options of the builds before the journal, so its intent is finished by an older build and by this one alike.
-Nothing else changes in the check: `e2fsck -fp`, `e2fsck -fn` after status 1, unmounted after anything worse.
+An ext2 area without a journal gets one after the ordinary check and mount in two cases: it holds no owner data (no
+start has finished on it, so no `/oos/setups`, and no file on it outside `lost+found`: a first format, or one a cut
+stopped before its journal), which is on by default and ends with the first start that finishes, also when the journal
+failed on it; or the owner set `data.journal = on` in `/oos/system.conf`, which is off by default. `oos-mount-data` then
+unmounts the area, has e2fsprogs' `tune2fs` add the journal to a copy in RAM that passes `e2fsck -fn` before and after
+and keeps 1 MiB free, writes the sectors that differ with the primary superblock last, each flushed, drops the kernel's
+buffers and reads the whole area back. Any failure there leaves the area checked and mounted as it is. The first format
+itself keeps the `mke2fs` options of the builds before the journal, so its intent is finished by an older build and by
+this one alike. Nothing else changes in the check: `e2fsck -fp`, `e2fsck -fn` after status 1, unmounted after anything
+worse.
 
-**Exception to ADR 0010.** The journal of an area that has not finished a start is on by default before a unit has shown
-it, because such an area holds no owner data: it was all zero a moment before, and the worst a fault can do is leave an
+**Exception to ADR 0010.** The journal of an area without owner data is on by default before a unit has shown it,
+because such an area holds no owner data: it was all zero a moment before, and the worst a fault can do is leave an
 empty filesystem to be formatted or repaired again, with nothing of the owner's lost. That reason does not hold for an
-area with owner data, so there the key stays off by default. The change merges only after a unit run that includes the
-first format of a cleared area (the area backed up first), power cuts during a save on it, and the replay by the image's
-own static `e2fsck` (e2fsprogs 1.47.2, arm64).
+area with owner data, so there the key stays off by default; no state is kept that would let a later start take an area
+with owner data for an empty one. The change merges only after a unit run that includes the first format of a cleared
+area (the area backed up first), power cuts during a save on it, and the replay by the image's own static `e2fsck`
+(e2fsprogs 1.47.2, arm64).
 
 ## Alternatives
 
@@ -50,6 +53,9 @@ own static `e2fsck` (e2fsprogs 1.47.2, arm64).
 - **The journal inside the first format (`mke2fs -O has_journal`).** It changes the bytes the intent names, so a first
   format cut under one build would be refused by the other (an update's trial start and its rollback) and `/oos` stay
   down until the first build runs again. Adding the journal after an unchanged first format avoids that.
+- **A retry file for a first format whose journal failed.** It kept asking after the first start had finished, so a
+  later start could take an area with the owner's settings or calibration for an empty one. A failed first try now
+  leaves the area to the key, and the log says so.
 - **An intent sector, as the first format has.** Not needed: until the primary superblock is written the area is the
   old ext2 plus blocks it does not use, which `e2fsck -p` clears, and the setting, still on, is the restart.
 - **Full ext4 (extents, checksums).** Older builds and other tools would see features beyond ext3, for no gain at 16

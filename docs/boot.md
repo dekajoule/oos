@@ -379,25 +379,26 @@ the filesystem has one (the feature `has_journal` only, which every ext3 or ext4
 while oos-ui replaces a file then leaves a transaction that the check below replays, instead of a half-done change.
 Without a journal such a cut can leave a file's inode written but not its directory entry, which `e2fsck -p` refuses to
 repair by itself, so the partition stays unmounted until a person runs `e2fsck -fy` (seen on a DHO924S, 2026-12-10). A
-partition gets its journal after the ordinary check and mount when it has none and either has not finished a start yet
-(no `/oos/setups`: a first format, or one a cut stopped before its journal; it holds no owner data) or the owner asked
-for it with `data.journal = on` in `/oos/system.conf` (ADR 0010: off by default for a partition with owner data; ADR
-0117). `oos-mount-data` then unmounts the partition, reads it whole, and has e2fsprogs' `tune2fs`
-(`/bin/tune2fs-e2fsprogs`) add a journal of 1024 blocks (1 MiB) to the copy in RAM. That copy must pass `e2fsck -fn`
-before and after, and keep at least 1 MiB free beyond the reserved blocks; otherwise nothing is written. The card then
-gets the sectors that differ, each run of them written with `dd conv=fsync`, and the primary superblock (sectors 2 and
-3, the one that names the journal) last; then the kernel's buffers of the partition are dropped and the whole partition
-must read back as the copy. Whatever fails (a read, a check of the copy, a write, dropping the buffers, the read-back),
-the partition is checked and mounted as it is then, so `/oos` stays available, and the next start tries again; for a
-partition that had not finished a start, the file `/oos/journal-pending` keeps asking after `/oos/setups` is made, until
-the journal is there. A cut before the superblock is written leaves the old ext2 with a journal inode and bitmap bits it
-does not use; `e2fsck -p` clears them. A cut in the superblock leaves either state, and `e2fsck -p` takes both.
-`tune2fs` itself never writes to the card. If the journal fails on every start, take the line `data.journal = on` out of
-`/oos/system.conf` (over SSH, [network.md](network.md) 7), and the start leaves the partition as it is. Host-tested with
-e2fsprogs 1.47 on a 16 MiB file: the cut replace refused on ext2 and replayed with a journal, a cut in every write of
-the conversion, a failed read, check, write or read-back, and a first format cut under this build and finished by the
-build before and the other way round (`tools/tests/test_data_journal.py`, skipped by name where e2fsprogs is not
-installed); not yet verified on hardware.
+partition gets its journal after the ordinary check and mount when it has none and either holds no owner data (no start
+has finished on it, so no `/oos/setups`, and no file on it outside `lost+found`: a first format, or one a cut stopped
+before its journal) or the owner asked for it with `data.journal = on` in `/oos/system.conf` (ADR 0010: off by default
+for a partition with owner data; ADR 0117). A check that fails counts as owner data. `oos-mount-data` then unmounts the
+partition, reads it whole, and has e2fsprogs' `tune2fs` (`/bin/tune2fs-e2fsprogs`) add a journal of 1024 blocks (1 MiB)
+to the copy in RAM. That copy must pass `e2fsck -fn` before and after, and keep at least 1 MiB free beyond the reserved
+blocks; otherwise nothing is written. The card then gets the sectors that differ, each run of them written with `dd
+conv=fsync`, and the primary superblock (sectors 2 and 3, the one that names the journal) last; then the kernel's
+buffers of the partition are dropped and the whole partition must read back as the copy. Whatever fails (a read, a check
+of the copy, a write, dropping the buffers, the read-back), the partition is checked and mounted as it is then, so
+`/oos` stays available, and the next start tries again as long as the partition holds no owner data or the key is set.
+The first start that finishes makes `/oos/setups` and so ends the journal without asking: a partition whose first try
+failed then gets it only with the key, which the log says. A cut before the superblock is written leaves the old ext2
+with a journal inode and bitmap bits it does not use; `e2fsck -p` clears them. A cut in the superblock leaves either
+state, and `e2fsck -p` takes both. `tune2fs` itself never writes to the card. If the journal fails on every start, take
+the line `data.journal = on` out of `/oos/system.conf` (over SSH, [network.md](network.md) 7), and the start leaves the
+partition as it is. Host-tested with e2fsprogs 1.47 on a 16 MiB file: the cut replace refused on ext2 and replayed with
+a journal, a cut in every write of the conversion, a failed read, check, write or read-back, and a first format cut
+under this build and finished by the build before and the other way round (`tools/tests/test_data_journal.py`, skipped
+by name where e2fsprogs is not installed); not yet verified on hardware.
 
 Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. This checks for inconsistencies
 even if preen marked the filesystem clean before read-only verification failed on an earlier boot, and replays a
