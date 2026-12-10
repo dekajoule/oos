@@ -691,3 +691,53 @@ fn a_stop_view_read_again_keeps_the_trigger_of_the_last_run_picture() {
     }
     crate::deepmeas::force(None);
 }
+
+// Break it catches: a start edge that leaves the history or a hardware segment selected when segmented recording is
+// off (the next STOP then refuses the final raw frame), or that discards the history records then. Before a new
+// record arrives the screen still shows a record of the history, which carries no raw frame: such a STOP has nothing
+// to read again and takes none.
+#[test]
+fn starting_without_segments_leaves_playback_and_stop_takes_the_final_frame() {
+    use super::*;
+    let frame = |seq: u64| crate::board::Frame {
+        seq,
+        dt: 1e-9,
+        pre: 500,
+        ch: [vec![0.5; 1000], Vec::new(), Vec::new(), Vec::new()],
+        acq: (1e9, 1000),
+        ..Default::default()
+    };
+    for mode in [TrigMode::Auto, TrigMode::Single] {
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.segments = 0;
+        ui.m.run = RunState::Run;
+        shared.lock().unwrap().queue.push_back(frame(1));
+        ui.step(0.02);
+        // browse the history, and keep a hardware segment selected as an earlier recording left it
+        ui.history_step(-1);
+        ui.step(0.02);
+        assert!(ui.history.pos.is_some());
+        (ui.seg.pos, ui.seg.times) = (Some(3), vec![Some(0.0)]);
+        let n = ui.history.recs.len();
+        assert!(n > 0);
+        ui.m.trig_mode = mode;
+        ui.m.run = RunState::Run;
+        ui.step(0.02);
+        assert!(ui.history.pos.is_none() && ui.seg.pos.is_none() && ui.seg.times.is_empty(), "{mode:?}");
+        assert_eq!((ui.history.recs.len(), shared.lock().unwrap().seg.run), (n, 0), "{mode:?}");
+        // STOP before a record arrives: the screen shows a record of the history, there is no raw frame to finish
+        assert!(!ui.stop_wants_final(), "{mode:?}");
+        if mode == TrigMode::Single {
+            continue;
+        }
+        // a record arrives after the start: its raw frame is what STOP finishes
+        shared.lock().unwrap().queue.push_back(frame(2));
+        ui.step(0.02);
+        assert!(ui.stop_wants_final());
+        ui.m.run = RunState::Stop;
+        ui.step(0.02);
+        assert!(ui.stop.final_until.is_some());
+        assert_eq!(shared.lock().unwrap().final_req, 2);
+    }
+}
