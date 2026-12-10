@@ -1187,8 +1187,6 @@ impl Device {
         } else {
             pacing::timer_wait(now, self.last)
         };
-        // the starting helper's answer, or its exit, ends the wait too
-        wake.extend(self.gpu_starting.as_ref().map(|s| s.fd()));
         let wait_ms = wait.as_millis() as i32;
         self.scpi.wake_fds(&mut wake);
         self.vxi.wake_fds(&mut wake);
@@ -1375,8 +1373,9 @@ impl Device {
         if !self.gpu_want || self.gpu.is_some() || self.gpu_failed {
             return;
         }
-        // the helper opens Mesa and the GPU before it answers: the CPU draws until then, and the answer is taken
-        // in the step after the wait it ended (`inputs`)
+        // the helper opens Mesa and the GPU before it answers: the CPU draws until then. Its socket is not in the
+        // wait of `inputs`: the answer would end every wait at once and the loop would spin until the next frame, so
+        // it is taken here, once a frame, and the take-over comes at most one frame after it
         let started = match self.gpu_starting.take() {
             Some(s) => s.poll(std::time::Instant::now()),
             None => match start_gpu() {

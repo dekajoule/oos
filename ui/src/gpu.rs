@@ -850,11 +850,6 @@ mod imp {
     }
 
     impl Starting {
-        /// The helper's socket: readable once it answered or exited.
-        pub fn fd(&self) -> i32 {
-            self.g.fd()
-        }
-
         /// The answer when it is there, without waiting for it; past the deadline at `now` a silent helper fails.
         pub fn poll(mut self, now: Instant) -> Started {
             let mut p = [libc::pollfd { fd: self.g.fd(), events: libc::POLLIN, revents: 0 }];
@@ -928,7 +923,7 @@ mod imp {
             /// Lets the helper go on (it waits for the FIFO's end), and waits until its socket is readable.
             fn go(&self, s: &Starting) {
                 drop(std::fs::OpenOptions::new().write(true).open(self.dir.join("go")).unwrap());
-                let mut p = [libc::pollfd { fd: s.fd(), events: libc::POLLIN, revents: 0 }];
+                let mut p = [libc::pollfd { fd: s.g.fd(), events: libc::POLLIN, revents: 0 }];
                 // a bound against a hang only: the event ends the wait
                 assert!(crate::input::wait(&mut p, 30_000) > 0);
             }
