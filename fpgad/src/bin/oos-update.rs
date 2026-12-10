@@ -954,6 +954,10 @@ fn signal(pid: u32, sig: i32) {
 /// real. The kexec start is no trial start (its device tree and loader path are the old build's, the display comes up
 /// from another state): the next ordinary start is the first one. True only after an install with OOS armed.
 fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
+    // the kernel reached rcS and found /oos: told first, before any read of the package can fail
+    if let Some(e) = kexec::evidence::Evidence::for_state(p) {
+        e.arrived(&kexec::evidence::stamp()).iter().for_each(|m| tell(m));
+    }
     let from_slot = kexec::receive(&kexec::running_cmdline()).is_some_and(|(_, slot)| slot);
     let file = if from_slot { kexec::staged::HEADER_FILE } else { kexec::PACKAGE };
     let pk = if from_slot {
@@ -976,9 +980,6 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
         format!("\nUpdate {}: started by kexec, installing it. Do not power off.\n", short),
     );
     tell(&format!("build {} started by kexec: kernel, card and /oos work; installing it", short));
-    if let Some(e) = kexec::evidence::Evidence::for_state(p) {
-        e.arrived(&kexec::evidence::stamp()).iter().for_each(|m| tell(m));
-    }
     // where the previous kernel put the initramfs, for a damaged package
     let at = |n: &str| {
         std::fs::read(format!("/proc/device-tree/chosen/linux,{}", n))
