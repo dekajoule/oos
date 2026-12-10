@@ -1096,9 +1096,10 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
 - **A line a second of the held fills and reads, for a unit's measurement** (`acq.cadence_log = on` in system.conf or
   `OOS_CADENCE_LOG=1`, off by default; `hw/cadence_log.rs`): the held reads of the last second under one setting and
   their records a read, whether the lock is on, and the means of the fill from the first record, the read after it, the
-  read planned for those records (`ReadCost::plan`), the time left to the slot when the read ended, how far reads ended
-  past it and how many, and the time from the read before to the fill and to the ring's start. It is how the slack of a
-  locked step is measured (verified on the unit, 4 ch 10 us/div on the DHO924S, 2026-12-10: one read a step of some 24
+  read planned for those records (`ReadCost::plan`), the time left to the slot when the read ended (over the reads that
+  ended by it), how far reads ended past it (over those that did) and how many, and the time from the read before to the
+  fill and to the ring's start (over the reads that had one of the same settings within a step). It is how the slack of
+  a locked step is measured (verified on the unit, 4 ch 10 us/div on the DHO924S, 2026-12-10: one read a step of some 24
   records, 29 ms of the 30.8 ms step by `:SYSTem:PIPeline:STAGes?`, the lock's free window 816-830 records a second
   against 742-754 locked, its pictures late). It changes nothing it logs (host tests: `cadence_log::tests`).
 - **The acquisition thread draws in a held fill only where a frame fits the time left** (`plan::helps`, the HAL

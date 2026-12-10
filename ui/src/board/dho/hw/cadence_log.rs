@@ -3,8 +3,9 @@
 
 //! A line a second of how the held fills and reads of the locked cadence spend their step (`acq.cadence_log = on` in
 //! system.conf or `OOS_CADENCE_LOG=1`, off by default): the means of the fill, the read, the read planned for it, the
-//! time left to the slot and the lateness past it, and the time from the read before (docs/draw-pipeline-plan.md, step
-//! 3d). A diagnostic for measuring the slack of a step on a unit; it changes nothing it logs.
+//! time left to the slot (over the reads that ended by it) and the lateness past it (over those that ended past it),
+//! and the time from the read before (docs/draw-pipeline-plan.md, step 3d). A diagnostic for measuring the slack of a
+//! step on a unit; it changes nothing it logs.
 
 use std::cell::RefCell;
 
@@ -53,9 +54,8 @@ pub(super) struct Sums {
     fill_us: u64,
     read_us: u64,
     planned_us: u64,
-    left_us: u64,
-    late: u64,
-    late_us: u64,
+    left: (u64, u64),
+    late: (u64, u64),
     prep: (u64, u64),
     arm: (u64, u64),
     off: Option<bool>,
@@ -79,10 +79,10 @@ impl Sums {
         self.fill_us += h.fill_us;
         self.read_us += h.read_us;
         self.planned_us += h.planned_us;
-        self.left_us += h.left_us;
-        self.late += u64::from(h.late_us > 0);
-        self.late_us += h.late_us;
         let add = |s: &mut (u64, u64), v: Option<u64>| *s = (s.0 + v.unwrap_or(0), s.1 + u64::from(v.is_some()));
+        // what was left over the reads that ended by the slot, how far past it over those that ended past it
+        add(&mut self.left, (h.late_us == 0).then_some(h.left_us));
+        add(&mut self.late, (h.late_us > 0).then_some(h.late_us));
         add(&mut self.prep, h.prep_us);
         add(&mut self.arm, h.arm_us);
         self.off = h.off;
@@ -107,9 +107,9 @@ impl Sums {
             self.fill_us / n,
             self.read_us / n,
             self.planned_us / n,
-            self.left_us / n,
-            self.late_us / n,
-            self.late,
+            mean(self.left),
+            mean(self.late),
+            self.late.1,
             mean(self.prep),
             mean(self.arm),
         );
@@ -138,8 +138,8 @@ pub(super) fn note(now_us: u64, h: impl FnOnce() -> Held) {
 mod tests {
     use super::*;
 
-    // Break it catches: a line before a second has passed, means of the wrong sums, a line mixing two settings, or the
-    // switch read from another key, on by default.
+    // Break it catches: a line before a second has passed, means of the wrong sums (the time left or the lateness
+    // averaged over all reads), a line mixing two settings, or the switch read from another key, on by default.
     #[test]
     fn a_line_a_second_of_the_means_of_one_settings() {
         CADENCE_LOG.check_both_files();
@@ -150,7 +150,7 @@ mod tests {
             fill_us: 3_000,
             read_us: 23_000,
             planned_us: 24_000,
-            left_us: 2_000,
+            left_us: if late_us > 0 { 0 } else { 3_000 },
             late_us,
             prep_us: Some(1_000),
             arm_us: None,
@@ -162,7 +162,7 @@ mod tests {
         let line = s.add(1_000_000, h(1, 26, 0)).expect("a line after a second");
         assert!(line.starts_with("cadence: 3 held reads in 1000 ms, 24.0 records a read, lock on;"), "{}", line);
         assert!(
-            line.contains("fill 3000 read 23000 planned 24000 left to the slot 2000 late 133 (1 reads)"),
+            line.contains("fill 3000 read 23000 planned 24000 left to the slot 3000 late 400 (1 reads)"),
             "{}",
             line
         );
@@ -171,7 +171,8 @@ mod tests {
         assert_eq!(s.add(2_000_000, h(1, 24, 0)), None);
         assert_eq!(s.add(2_900_000, h(2, 24, 0)), None, "new settings");
         assert_eq!(s.add(3_500_000, h(2, 24, 0)), None, "a second from the first of the new settings");
-        assert!(s.add(3_900_000, h(2, 24, 0)).is_some());
+        let line = s.add(3_900_000, h(2, 24, 0)).expect("a line after a second");
+        assert!(line.contains("left to the slot 3000 late - (0 reads)"), "{}", line);
     }
 
     // Break it catches: the batch summed or its values taken although the line is off.

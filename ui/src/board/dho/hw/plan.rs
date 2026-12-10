@@ -479,13 +479,13 @@ impl Slot {
             let (prep_us, arm_us) =
                 (read.since_read(stamp, first, step_us), read.since_read(stamp, self.ring_from, step_us));
             let ring_us = self.full_us.get().unwrap_or(end).saturating_sub(self.ring_from);
-            let planned_us = self.read.0 + (count as u64 * self.read.1).div_ceil(1000);
             super::cadence_log::note(now_us, || super::cadence_log::Held {
                 stamp,
                 records: count,
                 fill_us,
                 read_us: now_us.saturating_sub(end),
-                planned_us,
+                // the slot's own plan, the one its fill was planned with (`ReadCost::plan` may have moved on since)
+                planned_us: ReadCost::read_us(self.read, count),
                 left_us: self.due_us.map_or(0, |due| due.saturating_sub(now_us)),
                 late_us,
                 prep_us,
@@ -586,7 +586,11 @@ impl ReadCost {
 
     /// The read planned for `frames` records under the settings `stamp` (us).
     pub(super) fn planned_us(&self, stamp: u64, frames: u32) -> u64 {
-        let (fixed_us, frame_ns) = self.plan(stamp);
+        Self::read_us(self.plan(stamp), frames)
+    }
+
+    /// The read of `frames` records by the plan `(fixed us, ns a record)` of `plan` (us).
+    pub(super) fn read_us((fixed_us, frame_ns): (u64, u64), frames: u32) -> u64 {
         fixed_us + (frames as u64 * frame_ns).div_ceil(1000)
     }
 
