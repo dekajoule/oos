@@ -49,25 +49,25 @@ pub fn trig_filtered(m: &Model) -> bool {
     matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject)
 }
 
-/// Samples of the screen column that the near window of the trigger is counted in (`EdgeSeek::near`), for a screen of
-/// `screen` samples: the screen over `NEAR_COLUMNS`. The workers (`drawpipe::refine_edge`) and the record path
-/// (`edge_near`: `to_record`, the sparse path, the record read again in STOP) take this one window, whatever each
-/// smooths to (a column of the map drawn into, one of the record's points) and whatever the size of that map.
-pub fn near_col(screen: f64) -> usize {
-    (screen / NEAR_COLUMNS).floor().clamp(1.0, 256.0) as usize
-}
-
-/// The columns of the screen that `near_col` counts: the width of the panel's main picture with nothing beside it,
-/// fixed so that the window does not follow the layout.
-const NEAR_COLUMNS: f64 = 1024.0;
+/// The screen column of the trigger's near window (`oos_dsp::edges::near::near_col`). The workers
+/// (`drawpipe::refine_edge`) and the record path (`edge_near`: `to_record`, the sparse path, the record read again in
+/// STOP) take this one window, whatever each smooths to (a column of the map drawn into, one of the record's points)
+/// and whatever the size of that map; the board's played window keeps it as its margins
+/// (`board::policy::compress::crop_margin`).
+pub use oos_dsp::edges::near::near_col;
 
 /// Whether the software trigger of frame `f` takes an edge only in the near window of the hardware point
 /// (`EdgeSeek::near`) instead of up to half a screen: the one rule of the record path (`edge_near`) and the fast path
 /// (`drawpipe::refine_edge`, trigger.md 7). With AC or LF-reject coupling (`trig_filtered`) a farther crossing of the
 /// software level is not the one the comparators fired on; the raw window of a deep record holds millions of samples;
-/// an edge trigger on a frame read at the full rate (`Frame::full_rate`) fired on the sample at the hardware point.
+/// an edge trigger on a frame read at the full rate (`Frame::full_rate`) fired on the sample at the hardware point; an
+/// edge trigger on a cropped frame of the live compression (`compress::cropped`, which compresses only under an edge
+/// trigger) holds that window and the screen, and no more (`board::policy::compress::crop_margin`): an edge farther
+/// away would move the screen past the crop. Other trigger types keep their search, as they fire at the end of their
+/// condition.
 pub fn trig_near_only(m: &Model, f: &Frame) -> bool {
-    trig_filtered(m) || crate::deepmeas::deep_raw_frame(f) || (f.full_rate && m.trig_type == TrigType::Edge)
+    let edge = m.trig_type == TrigType::Edge;
+    trig_filtered(m) || crate::deepmeas::deep_raw_frame(f) || (edge && (f.full_rate || crate::compress::cropped(f)))
 }
 
 /// Whether the hardware trigger point of frame `f` stands as its trigger where the samples show no edge (trigger.md 7):
@@ -528,6 +528,7 @@ mod tests {
             partial: false,
             acq: (0.0, 0),
             stamp: 0,
+            captured: None,
             la: None,
             fixed_ti: None,
             hw_avg: false,
@@ -610,6 +611,7 @@ mod tests {
             partial: false,
             acq: (0.0, 0),
             stamp: 0,
+            captured: None,
             la: None,
             fixed_ti: None,
             hw_avg: false,
@@ -656,6 +658,7 @@ mod tests {
             partial: false,
             acq: (0.0, 0),
             stamp: 0,
+            captured: None,
             la: None,
             fixed_ti: None,
             hw_avg: false,
@@ -692,6 +695,7 @@ mod peak_detect {
             partial: false,
             acq: (0.0, 0),
             stamp: 0,
+            captured: None,
             la: None,
             fixed_ti: None,
             hw_avg: false,
@@ -899,6 +903,7 @@ mod bench {
                 partial: false,
                 acq: (1.0 / dt, pts),
                 stamp: 0,
+                captured: None,
                 la: None,
                 fixed_ti: None,
                 hw_avg: false,

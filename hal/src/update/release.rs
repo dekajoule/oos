@@ -140,7 +140,7 @@ pub fn admit(m: &Manifest, keys: &[[u8; 32]], releases_only: bool) -> Result<Pro
     let p = provenance(m, keys)?;
     if releases_only && !matches!(p, Provenance::Release { .. }) {
         return Err(format!(
-            "{}. This scope installs only releases ({} = on in /oos/system.conf): refused",
+            "{}. This scope installs only releases ({} = on in the system settings): refused",
             p.line(),
             super::RELEASES_ONLY
         ));

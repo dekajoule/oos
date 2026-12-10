@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The boot card's bus timing: what the SD host and the card agreed on, and the most the device tree lets the host
-//! offer (docs/boot.md, "The boot card's bus timing"). Pure: the caller reads the texts (the host's `ios` file in
-//! debugfs, the kernel log, the host's device tree node); how each is known is on that page.
+//! offer (docs/boot.md, "The boot card's bus timing"). The parsers are pure; `read` finds the host and reads its
+//! `ios` file in debugfs and its device tree node, and the caller brings the kernel log; how each is known is on that
+//! page.
+
+use std::path::{Path, PathBuf};
 
 /// A bus timing of an SD card, in the kernel's terms (`MMC_TIMING_*`, include/linux/mmc/host.h).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +228,35 @@ impl Source {
             Self::Pending => "PENDING",
         }
     }
+}
+
+/// The host whose device is on `controller` (`.../fe320000.mmc/mmc_host/mmc0`): its name and its entry in `hosts`
+/// (`/sys/class/mmc_host`).
+pub fn host(hosts: &Path, controller: &str) -> Option<(String, PathBuf)> {
+    std::fs::read_dir(hosts).ok()?.flatten().find_map(|e| {
+        let on = crate::target::on_card_controller(&std::fs::canonicalize(e.path()).ok()?, controller);
+        on.then(|| (e.file_name().to_string_lossy().into_owned(), e.path()))
+    })
+}
+
+/// The boot card now (docs/boot.md, "The boot card's bus timing"): the host on `controller`, its `ios` in `debugfs`
+/// when that can be read, else `log` with the host's name and the device tree's maximum (the kernel log's answer).
+pub fn read(
+    hosts: &Path,
+    debugfs: &Path,
+    controller: &str,
+    log: impl FnOnce(&str, Option<Timing>) -> Report,
+) -> Report {
+    let Some((name, entry)) = host(hosts, controller) else { return Report::UNKNOWN };
+    let node = entry.join("device/of_node");
+    let max = node.is_dir().then(|| dt_max(|p| node.join(p).exists()));
+    // `ios` is the state now: once it can be read it answers, also with the card off or a timing it does not name,
+    // never the log's older card. Without a mounted debugfs the file is not there and the read fails: the kernel log
+    // answers
+    if let Ok(ios) = std::fs::read_to_string(debugfs.join(&name).join("ios")) {
+        return from_ios(&ios, max);
+    }
+    log(&name, max)
 }
 
 /// What OOS reports of the boot card.

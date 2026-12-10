@@ -5,104 +5,46 @@
 //!
 //! `trace_points` rounds every segment's rows and joins the spans of one column (`pending`). On a sparse screen record
 //! (3600 points, a column holds about four) that was more than twice the cost of the interpolation itself on the host
-//! (1 channel, 5 ns/div: 18 us of 33 us a frame). Here a segment inside one column only widens the column's extremes
-//! in pixels, and the column is rounded once: the segments of a column form a chain (each starts at the point the one
-//! before ended), so their rounded spans overlap or touch, and the hull of those inside the picture is the rounded
-//! hull of their extremes, clipped to the picture (rounding and clipping keep the order). Pieces of a segment that
-//! crosses columns are rounded as `trace_points` rounds them and join the hull of their column. The caller takes this
-//! path only where no row is NaN (`plain_rows`) and the columns of the points never decrease.
+//! (1 channel, 5 ns/div: 18 us of 33 us a frame). The kernel `line_spans` (`oos_dsp::lines`, ADR 0083) gives each
+//! column its span at once: a segment inside one column only widens the column's extremes in pixels, and the column is
+//! rounded once: the segments of a column form a chain (each starts at the point the one before ended), so their rounded
+//! spans overlap or touch, and the hull of those inside the picture is the rounded hull of their extremes, clipped to
+//! the picture (rounding and clipping keep the order). Pieces of a segment that crosses columns are rounded as
+//! `trace_points` rounds them and join the hull of their column. The caller takes this path only where no row is NaN
+//! (`Rows::plain`) and the columns of the points never decrease. The board's version works from a plan of the view
+//! (`oos_dsp::lines::Plan`, kept with the columns of the points): the fractions of the crossings are the same for every
+//! record of a view.
 
-/// The column being collected: its number `c` (`i32::MIN` before the first), the extremes of the points of its
-/// segments (`lo` > `hi` without one), and the rows `a`..=`b` of the crossing pieces put there (`a` > `b` without one).
-/// Kept in locals of the loop: in a struct behind a reference each point waited for the store of the one before.
-#[derive(Clone, Copy)]
-struct Column {
-    c: i32,
-    lo: f32,
-    hi: f32,
-    a: i32,
-    b: i32,
+use crate::board::Board;
+use oos_dsp::lines::{Plan, Rows, Span};
+use std::cell::RefCell;
+
+thread_local! {
+    /// the spans of the record being drawn
+    static SPANS: RefCell<Vec<Span>> = const { RefCell::new(Vec::new()) };
 }
 
-impl Column {
-    const NONE: Column = Column { c: i32::MIN, lo: f32::INFINITY, hi: f32::NEG_INFINITY, a: i32::MAX, b: i32::MIN };
-
-    /// Its span, if it has rows in a picture `hi` rows high.
-    #[inline]
-    fn span(self, hi: i32) -> Option<(i32, i32)> {
-        let (mut a, mut b) = (self.a, self.b);
-        if self.lo <= self.hi {
-            let (r0, r1) = ((self.lo.round() as i32).max(0), (self.hi.round() as i32).min(hi - 1));
-            if r0 <= r1 {
-                (a, b) = (a.min(r0), b.max(r1));
-            }
-        }
-        (a <= b).then_some((a, b))
-    }
-}
-
-/// Whether the rows `cy - (v + offset) * k_y` of finite samples `v` are never NaN, so that `trace_lines` applies: a
-/// finite sum times a finite non-zero factor is finite or infinite, never NaN, and so is a finite centre minus it.
-pub(super) fn plain_rows(cy: f32, offset: f32, k_y: f32) -> bool {
-    cy.is_finite() && offset.is_finite() && k_y.is_finite() && k_y != 0.0
-}
-
-/// The line segments between the points `v` (columns `xs`, their floors `cols`, never decreasing, rows `y_of`), each
-/// column's span put once with weight `w`, for the columns `c_lo..c_hi` (`c_lo` >= 0) of a picture `hi` rows high; a
-/// sample that is not finite ends the line. The spans and their order of `trace_points` without the Z input.
+/// The line segments between the points `v` (the columns and runs of the view in `plan`, rows `rows`), each column's
+/// span put once with weight `w`, for the columns `c_lo..c_hi` (`c_lo` >= 0) of a picture `hi` rows high; a sample that
+/// is not finite ends the line. The spans and their order of `trace_points` without the Z input.
 pub(super) fn trace_lines(
-    (xs, cols): (&[f32], &[i32]),
+    plan: &Plan,
     v: &[f32],
+    rows: Rows,
     (c_lo, c_hi): (i32, i32),
     hi: i32,
-    y_of: impl Fn(f32) -> f32,
     w: u16,
     put: &mut impl FnMut(i32, i32, i32, u16),
 ) {
-    debug_assert!(c_lo >= 0, "i32::MIN marks no column");
-    let mut col = Column::NONE;
-    // the column `c` from here on: the one before is put first
-    let mut start = |col: &mut Column, c: i32| {
-        if col.c != c {
-            if let Some((a, b)) = col.span(hi) {
-                put(col.c, a, b, w);
-            }
-            *col = Column { c, ..Column::NONE };
+    let kernel = crate::board::board().kernels().line_spans;
+    SPANS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.clear();
+        kernel(plan, v, rows, (c_lo, c_hi), hi, &mut s);
+        for &(c, a, b) in s.iter() {
+            put(c, a, b, w);
         }
-    };
-    // the point before: column, row, floor of the column; none after a gap
-    let (mut x0, mut y0, mut cx0, mut joined) = (0.0f32, 0.0f32, 0i32, false);
-    for ((&val, &x1), &cx1) in v.iter().zip(xs).zip(cols) {
-        if !val.is_finite() {
-            joined = false;
-            start(&mut col, i32::MIN);
-            continue;
-        }
-        let y1 = y_of(val);
-        if joined && cx1 >= c_lo && cx0 < c_hi {
-            if cx0 == cx1 {
-                start(&mut col, cx1);
-                (col.lo, col.hi) = (col.lo.min(y0.min(y1)), col.hi.max(y0.max(y1)));
-            } else {
-                // the pieces of `trace_points`, expression for expression
-                let inv = 1.0 / (x1 - x0);
-                for cx in cx0.max(c_lo)..=cx1.min(c_hi - 1) {
-                    let ta = ((cx as f32 - x0) * inv).clamp(0.0, 1.0);
-                    let tb = ((cx as f32 + 1.0 - x0) * inv).clamp(0.0, 1.0);
-                    let (ya, yb) = (y0 + (y1 - y0) * ta, y0 + (y1 - y0) * tb);
-                    let (lo, hi_) = if ya < yb { (ya, yb) } else { (yb, ya) };
-                    let r0 = (lo.round() as i32).max(0);
-                    let r1 = (hi_.round() as i32).min(hi - 1);
-                    if r0 <= r1 {
-                        start(&mut col, cx);
-                        (col.a, col.b) = (col.a.min(r0), col.b.max(r1));
-                    }
-                }
-            }
-        }
-        (x0, y0, cx0, joined) = (x1, y1, cx1, true);
-    }
-    start(&mut col, i32::MIN);
+    });
 }
 
 #[cfg(test)]
@@ -123,17 +65,23 @@ mod tests {
         }
     }
 
-    /// The spans `trace_points` puts for the points `v` at the columns `xs`, and those of `trace_lines`.
-    fn both(xs: &[f32], v: &[f32], cols: (i32, i32), hi: i32, y: (f32, f32, f32)) -> [Vec<(i32, i32, i32, u16)>; 2] {
+    /// The spans `trace_points` puts for the points `v` at the columns `xs`, those of the reference kernel and those
+    /// of `trace_lines` (the board's kernel of the plan).
+    fn all(xs: &[f32], v: &[f32], cols: (i32, i32), hi: i32, y: (f32, f32, f32)) -> [Vec<(i32, i32, i32, u16)>; 3] {
         let m = Model::default();
         let t = Trace { c: 0, m: &m, view: (1.0, 0.0), rec_t0: 0.0, dt: 1.0, v, w: 24, z: None, pairs: false };
         let (cy, off, k_y) = y;
         let y_of = |val: f32| cy - (val + off) * k_y;
-        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let mut a = Vec::new();
         trace_points(xs, &t, cols, hi, y_of, |_| 24, &mut |c, r0, r1, w| a.push((c, r0, r1, w)));
         let floors: Vec<i32> = xs.iter().map(|x| x.floor() as i32).collect();
-        trace_lines((xs, &floors), v, cols, hi, y_of, 24, &mut |c, r0, r1, w| b.push((c, r0, r1, w)));
-        [a, b]
+        let plan = Plan::new(xs, &floors);
+        let rows = Rows { cy, offset: off, k_y };
+        let mut r = Vec::new();
+        oos_dsp::lines::reference(&plan, v, rows, cols, hi, &mut r);
+        let mut b = Vec::new();
+        trace_lines(&plan, v, rows, cols, hi, 24, &mut |c, r0, r1, w| b.push((c, r0, r1, w)));
+        [a, r.into_iter().map(|(c, a, b)| (c, a, b, 24)).collect(), b]
     }
 
     // Break it catches: a column rounded differently from the segments' own spans (a half-row tie, a segment outside
@@ -173,14 +121,16 @@ mod tests {
                         // the columns, never decreasing, some points on the same place
                         let xs: Vec<f32> = (0..n).map(|k| x_start + (k / 2 * 2) as f32 * step * 0.5).collect();
                         let gain = [56.0f32, 1.0 / 3.0, 113.7][kind % 3];
-                        let [a, b] = both(&xs, &v, cols, hi, (hi as f32 / 2.0, 0.13, gain));
-                        assert!(
-                            a == b,
-                            "step {step} start {x_start} cols {cols:?} kind {kind}: {} spans vs {}, first apart at {:?}",
-                            a.len(),
-                            b.len(),
-                            a.iter().zip(&b).position(|(p, q)| p != q)
-                        );
+                        let [a, r, b] = all(&xs, &v, cols, hi, (hi as f32 / 2.0, 0.13, gain));
+                        for (name, got) in [("reference", &r), ("trace_lines", &b)] {
+                            assert!(
+                                a == *got,
+                                "{name}, step {step} start {x_start} cols {cols:?} kind {kind}: {} spans vs {}, first apart at {:?}",
+                                a.len(),
+                                got.len(),
+                                a.iter().zip(got).position(|(p, q)| p != q)
+                            );
+                        }
                         cases += 1;
                     }
                 }
@@ -192,16 +142,18 @@ mod tests {
     // Break it catches: `trace_columns` drawing through `trace_lines` where its rows can be NaN.
     #[test]
     fn rows_that_can_be_nan_keep_trace_points() {
-        assert!(plain_rows(228.0, -1.65, 56.0));
+        let plain = |cy, offset, k_y| Rows { cy, offset, k_y }.plain();
+        assert!(plain(228.0, -1.65, 56.0));
         for (cy, off, k_y) in
             [(228.0, f32::NAN, 56.0), (228.0, 0.0, 0.0), (228.0, 0.0, f32::INFINITY), (f32::NAN, 0.0, 1.0)]
         {
-            assert!(!plain_rows(cy, off, k_y), "{cy} {off} {k_y}");
+            assert!(!plain(cy, off, k_y), "{cy} {off} {k_y}");
         }
     }
 
     /// Host timing (tools/perf-guard.sh): the spans of a sparse screen record (3600 points, 1024 columns, a noisy
-    /// trace with edges) through `trace_lines` against `trace_points`. Never slower.
+    /// trace with edges) through the board's kernel of the plan against the reference kernel, and `trace_points` as
+    /// they were drawn before the lines. Both must be cheaper.
     #[test]
     #[ignore]
     fn perf_guard_trace_lines() {
@@ -211,19 +163,37 @@ mod tests {
             (0..n).map(|k| if (k / 300) % 2 == 0 { 1.0 } else { -1.0 } + (rng.next() - 0.5) * 0.1).collect();
         let xs: Vec<f32> = (0..n).map(|k| k as f32 * 1024.0 / n as f32).collect();
         let floors: Vec<i32> = xs.iter().map(|x| x.floor() as i32).collect();
+        let plan = Plan::new(&xs, &floors);
         let m = Model::default();
         let t = Trace { c: 0, m: &m, view: (1.0, 0.0), rec_t0: 0.0, dt: 1.0, v: &v, w: 24, z: None, pairs: false };
         let y_of = |val: f32| 228.0 - (val + 0.0) * 56.0;
-        let (mut s0, mut s1) = (0i64, 0i64);
-        let (old, new) = crate::perfguard::best_pair(
+        let rows = Rows { cy: 228.0, offset: 0.0, k_y: 56.0 };
+        let (mut s0, mut s1, mut s2) = (0i64, 0i64, 0i64);
+        let mut buf = Vec::new();
+        let (points, lines) = crate::perfguard::best_pair(
             crate::perfguard::ROUNDS,
             300,
             || trace_points(&xs, &t, (0, 1024), 456, y_of, |_| 24, &mut |_, a, b, _| s0 += (b - a) as i64),
-            || trace_lines((&xs, &floors), &v, (0, 1024), 456, y_of, 24, &mut |_, a, b, _| s1 += (b - a) as i64),
+            || {
+                buf.clear();
+                oos_dsp::lines::reference(&plan, &v, rows, (0, 1024), 456, &mut buf);
+                s1 += buf.len() as i64;
+            },
         );
-        std::hint::black_box((s0, s1));
-        let r = new.as_secs_f64() / old.as_secs_f64();
-        println!("spans of 3600 points: trace_points {old:?}, trace_lines {new:?} (ratio {r:.2})");
-        assert!(r <= 0.8, "trace_lines must be cheaper: ratio {r:.2}");
+        let (reference, planned) = crate::perfguard::best_pair(
+            crate::perfguard::ROUNDS,
+            300,
+            || {
+                buf.clear();
+                oos_dsp::lines::reference(&plan, &v, rows, (0, 1024), 456, &mut buf);
+                s1 += buf.len() as i64;
+            },
+            || trace_lines(&plan, &v, rows, (0, 1024), 456, 24, &mut |_, a, b, _| s2 += (b - a) as i64),
+        );
+        std::hint::black_box((s0, s1, s2));
+        let (r, q) = (lines.as_secs_f64() / points.as_secs_f64(), planned.as_secs_f64() / reference.as_secs_f64());
+        println!("spans of 3600 points: trace_points {points:?}, reference {lines:?} (ratio {r:.2}); reference {reference:?}, planned (with puts) {planned:?} (ratio {q:.2})");
+        assert!(r <= 0.8, "the reference must be cheaper than trace_points: ratio {r:.2}");
+        assert!(q <= 0.8, "the planned kernel must be cheaper than the reference: ratio {q:.2}");
     }
 }

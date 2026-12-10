@@ -301,6 +301,107 @@ fn a_stop_request_ends_a_held_fill_and_reads_the_ring() {
     assert!((cut_us..=cut_us + 10_500).contains(&fill_us), "read {} us after the first, stop at {}", fill_us, cut_us);
 }
 
+// Break it catches: a fill that waits out its 25 ms for a frame that cannot come (the same loop without `can_come`).
+// 1 ms/div at 100 kpts is a record of 16 ms: the second frame is there 16 ms after the first, the third would be due
+// at 32 ms, past the wait.
+// The batch of 20 frames armed, records every `period_us`, its fill `hold`ing or not; `late_us`: armed ahead and read
+// that long after the arm (the decode or the funding of the batch before took so long). Returns the frames read, the
+// time from the first record to the read-out, and the record's length.
+fn slow_record_batch(period_us: i128, hold: bool, late_us: Option<u64>) -> (u32, i128, i128) {
+    let s = Settings { tdiv: 1e-3, depth: 100_000, frames: 20, window: None, ..Settings::default() };
+    let mut st = State::handover(1, None);
+    let p = st.configure(&s, None, None).unwrap().1;
+    let record_us = i128::from(p.memsel) * 1_000_000 / i128::from(p.rate);
+    assert!((15_000..=17_000).contains(&record_us), "a record of {record_us} us");
+    assert_eq!(frames(&s, &p), 20);
+    let (u, mut bar, mut c2h, mut clock) = unit(scene(&p, period_us));
+    let mut dma = DmaBuf::new();
+    if let Some(late_us) = late_us {
+        oos_hal::dho::seq::prearm(&mut st, &s, &p, &mut bar, &mut c2h, &mut clock, |_| {}).unwrap();
+        clock.sleep_us(late_us);
+    }
+    let fill = |_| Fill { wait_us: WAIT_MS * 1_000, hold, frame_ns: 0, least_us: 0, full_us: 0 };
+    let r = acquire_batch_planned(
+        &mut st,
+        &s,
+        &p,
+        &mut bar,
+        &mut c2h,
+        &mut dma,
+        &mut clock,
+        late_us.is_some(),
+        fill,
+        |_| {},
+        || false,
+        |_, _| false,
+    );
+    let (ready_us, readout_us) = ready_and_readout_us(&u.borrow().trace);
+    (r.expect("the batch is read"), readout_us - ready_us, record_us)
+}
+
+#[test]
+fn a_fill_ends_when_no_further_record_can_complete_in_its_wait() {
+    // records 16 ms apart: the second is in the ring 16 ms after the first; a third is due at 32 ms, after the wait
+    let (count, fill_us, record_us) = slow_record_batch(16_000, false, None);
+    assert_eq!(count, 2);
+    assert!(fill_us <= record_us + 1_000, "the fill took {fill_us} us for two records of {record_us} us");
+}
+
+#[test]
+fn a_held_fill_runs_to_its_time_whatever_the_ring_holds() {
+    let (count, fill_us, _) = slow_record_batch(16_000, true, None);
+    assert_eq!(count, 2);
+    assert!((25_000..=25_300).contains(&fill_us), "the held fill took {fill_us} us");
+}
+
+#[test]
+fn a_slow_trigger_still_waits_the_whole_fill_for_the_second_record() {
+    // the second record is due at 24 ms, within the wait: it is waited for, and then nothing more can come
+    let (count, fill_us, _) = slow_record_batch(24_000, false, None);
+    assert_eq!(count, 2);
+    assert!((23_000..=25_000).contains(&fill_us), "the fill took {fill_us} us");
+    // due at 30 ms, past the wait: one record, the wait runs out as before
+    let (count, fill_us, _) = slow_record_batch(30_000, false, None);
+    assert_eq!(count, 1);
+    assert!((25_000..=25_300).contains(&fill_us), "the fill took {fill_us} us");
+}
+
+#[test]
+fn a_batch_armed_ahead_and_read_late_keeps_the_records_that_come_in_its_wait() {
+    // armed ahead, read 60 or 90 ms after the arm: records came every 16 ms meanwhile, and the next is due within the
+    // wait (the bound counts from the arm, not from the late read)
+    for late_us in [60_000, 90_000] {
+        let (count, _, record_us) = slow_record_batch(16_000, false, Some(late_us));
+        // the first record is there after the first trigger at 50 ms and a record's play; then one every 16 ms,
+        // and the read waits out its 25 ms for those still to come
+        let first_us = FIRST_TRIGGER_US + record_us / 2;
+        let by_the_read = ((late_us as i128 + 25_000 - first_us).max(0) / 16_000 + 1) as u32;
+        assert!(count + 1 >= by_the_read && count >= 3, "{count} records at {late_us} us, {by_the_read} possible");
+    }
+}
+
+#[test]
+fn can_come_follows_the_record_and_the_end_of_the_fill() {
+    let rule = Fill { wait_us: 25_000, hold: false, frame_ns: 0, least_us: 0, full_us: 0 };
+    // 16 ms records: a second can come after the first, a third not
+    assert!(rule.can_come(1, 16_000, 0));
+    assert!(!rule.can_come(2, 16_000, 0));
+    // the wait is 25 ms and the lateness 1 ms: the third of 12.5 ms records is due at its end and a record due
+    // within 26 ms counts as coming, one due at 26.2 ms does not
+    assert!(rule.can_come(2, 12_500, 0));
+    assert!(rule.can_come(2, 12_900, 0));
+    assert!(!rule.can_come(2, 13_100, 0));
+    assert!(!rule.can_come(3, 12_500, 0));
+    // a first record that was there before the fill's start leaves that time to the records after it
+    assert!(rule.can_come(2, 16_000, 6_100));
+    assert!(!rule.can_come(2, 16_000, 5_900));
+    // a fill that goes on past its end for its frames (`full_us`) waits for those as well
+    assert!(Fill { full_us: 40_000, ..rule }.can_come(2, 16_000, 0));
+    assert!(!Fill { full_us: 40_000, ..rule }.can_come(3, 16_000, 0));
+    // a held fill reads at its planned time whatever the ring holds
+    assert!(Fill { hold: true, ..rule }.can_come(2, 16_000, 0));
+}
+
 fn ready_and_readout_us(events: &[Event]) -> (i128, i128) {
     let mut trace = events.iter();
     let ready_us = trace

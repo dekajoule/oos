@@ -699,12 +699,11 @@ mod fence {
         }
     }
 
-    /// Break it catches (review of #1026, point 2): a view read again in STOP after a setting change carries the stamp
-    /// of the new settings (`Replay`), not that of its samples; RUN with the query in the same message released it on
-    /// that stamp and answered the samples of the settings before. Ignored until the RUN after STOP checks the samples'
-    /// own identity (acquisition, STOP-final).
+    /// Break it catches (review of #1026, point 2; #1038): a view read again in STOP after a setting change carries
+    /// the stamp of the new settings (`Replay`), not that of its samples; RUN with the query in the same message
+    /// released it on that stamp and answered the samples of the settings before. The samples' own stamp
+    /// (`Frame::captured`, set by the thread: `hw/stop_tests.rs`) is the one compared.
     #[test]
-    #[ignore = "open defect, review of #1026 point 2: a STOP re-read releases the query on RUN"]
     fn run_after_a_view_read_again_under_new_settings_does_not_answer_the_samples_before() {
         let (mut s, mut ui, cv, shared) = stepped();
         // a part of a deeper record (not the whole acquisition): STOP reads its views again
@@ -727,8 +726,10 @@ mod fence {
         assert_eq!(line(&mut s, &mut ui, &cv, ":CHANnel1:SCALe 0.5;*OPC?"), "1");
         ui.step(0.05);
         assert_ne!(ui.m.hw_stamp, old, "the step moved the stamp");
-        // as the thread reads it (`hw/stop.rs`): the samples of the STOP under the stamp of the view asked for
-        let view = crate::board::Frame { fixed_ti: Some(6250.0), ..partial(2, 0.25, ui.m.hw_stamp) };
+        // as the thread reads it (`hw/stop.rs`): the samples of the STOP, of the stamp before, under the stamp of the
+        // view asked for
+        let (captured, fixed_ti) = (Some(old), Some(6250.0));
+        let view = crate::board::Frame { captured, fixed_ti, ..partial(2, 0.25, ui.m.hw_stamp) };
         assert!(shared.lock().unwrap().keep_replay(view), "the thread read the view again");
         ui.step(0.05);
         ui.step(0.05);

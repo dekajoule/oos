@@ -63,11 +63,11 @@ executor.
   first, through its selection record (`self-cal.md` 7.3).
   `selfcal::save` publishes a new set in `/oos/cal` (`self-cal.md` 7.3); the core trim (`cal.core_offset = tight`)
   writes its own file there.
-- **Switches of `/oos/system.conf`**, each read once into a `static` (12 `OnceLock` in `hw/`): `acq.prearm`,
-  `acq.frame0`, `zone.batch`, `trig.serial_hw`, `trig.hw_status`, `dvm.hw`, `mask.hw`, `zone.hw`, `mask.map.*`,
-  `cal.core_offset`.
-- **Environment:** `OOS_PREARM`, `OOS_FRAME_HEADER` (which also writes `/tmp/oos-hdr.log`), `OOS_HWAVG`,
-  `OOS_TRIG_HW_STATUS`, `OOS_CAL_DEBUG`.
+- **Switches of `/oos/system.conf`**, each read once into a `static` (13 `OnceLock` in `hw/`): `acq.prearm`,
+  `acq.frame0`, `acq.read_lead`, `zone.batch`, `trig.serial_hw`, `trig.hw_status`, `dvm.hw`, `mask.hw`, `zone.hw`,
+  `mask.map.*`, `cal.core_offset`.
+- **Environment:** `OOS_PREARM`, `OOS_READ_LEAD`, `OOS_FRAME_HEADER` (which also writes `/tmp/oos-hdr.log`),
+  `OOS_HWAVG`, `OOS_TRIG_HW_STATUS`, `OOS_CAL_DEBUG`.
 - **Globals:** `oos_hal::model::platform()` (three uses in `spawn`), `board::pipe::workers()` (the deposit workers of
   `drawpipe`, registered there) and the read-out buffers lent to them, `board::pipe::counters()`,
   `board::policy::compress::note_batch_k`.

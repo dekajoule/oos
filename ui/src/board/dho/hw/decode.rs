@@ -154,6 +154,7 @@ fn set_meta(s: &Settings, p: &hz::Params, seq: u64, f: &mut Frame) {
         partial: false,
         acq: (p.rate as f64, p.memsel as usize),
         stamp: 0,
+        captured: None,
         la: None,
         hw_avg: false,
         fixed_ti: None,

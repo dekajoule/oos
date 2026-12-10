@@ -223,12 +223,13 @@ Not changed, for the next step:
 ## Status of item 7 (branch feat/compress)
 
 Done, on by default since 2026-12-07 (`acq.compress = off` switches it off, `docs/fork/compress.md`): FPGA
-compression at k = floor(samples per column / 4), from k = 12 (`K_MIN`), for records up to 1 M points where the dense fast path applies; the
+compression at k = floor(samples per column / 4), from k = 3 (`K_MIN`, 12 until 2026-12-09; 7 for large frames),
+for records up to 1 M points where the dense fast path applies; the
 newest frame of each batch is read again raw (`seq::read_raw_again`) for the record; pairs drawn by
 `compress::deposit_pairs`. Host: 10 us/div 1 ch 20 -> 299 frames per batch, decode + draw 117 -> 12.9 us per frame.
 Unit procedure in compress.md: passed on a DHO804 2026-11-13 (fork rounds 5 and 8). DHO924S 2026-12-08: +23 to +51 %
 at 5 to 50 us/div; the slow time bases lost records (1 ms/div 100 k -50 %) because frame 0's edge check left frames of
-pairs out, fixed since (compress.md, "Why `K_MIN` is 12"). The rerun: 1 ch 5, 10, 50 us/div +56, +45, +35 %, 2 ch
+pairs out, fixed since (compress.md, "Why `K_MIN` is 3"). The rerun: 1 ch 5, 10, 50 us/div +56, +45, +35 %, 2 ch
 10 us/div +74 %, 1 ms/div 1 M +53 %, 1 ms/div 100 k level, but 100 and 200 us/div -2.3 and -11.5 % (in the
 acquisition, where the raw read keeps pace with the record). Since then compression is engaged only where it gains
 (`policy::compress::gains`: raw bytes a second of recording above 200 MB/s, or a raw record over 100 k points;
@@ -292,6 +293,18 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   sample. The same bits as the reference (`grid16_fixed_equals_its_reference_bit_for_bit`). Host (M1, 3600 points):
   5.1 -> 2.9 us at 5 ns/div, 6.0 -> 3.4 us at 50 ns/div, 10.9 -> 5.0 us at 0.69 samples a point; not yet measured on
   the unit.
+  The lines of the 3600 points are the kernel `kernels::line_spans` (`oos_dsp::lines`, ADR 0083) since 2026-12-10: at
+  4 channels and 5 ns/div the drawing of a record was 86 % of the sparse path on the host (M-series, release, per
+  record of four channels: decode 0.26 us, interpolation 12 us, `draw_ex` 79 us, of it 12.7 us a channel in the
+  geometry of `trace_lines`: a branchy walk over all points with a division, four clamps and two roundings at each of
+  the 970 column crossings, all depending on the view and not on the record). The board's version works from a plan
+  of the view kept with the point columns (the runs of points of each column, the fractions of each crossing):
+  the rows in one pass, one min/max a run, the two pieces of a crossing from the planned fractions. The same spans for
+  every input (`the_planned_spans_are_the_reference_spans`, `line_spans_equals_its_reference`; the reference is the
+  per-point walk, moved into `oos-dsp`); it hands over to the reference where a crossing skips a column or a row is
+  not finite or beyond 1e30. Host: the kernel 12.6 -> 7.6 us a channel (`perf_guard_line_spans`), the four channels'
+  `draw_ex` 79 -> 39 us and the record 91 -> 51 us. Not measured on the unit: the division and the branches it
+  removes are not cheaper on an A53, so a gain there is expected, not known.
 - 1, batch pipeline (`drawpipe.rs`), the only draw path of the hardware since 2026-11-18 (ADR 0059; the default since
   2026-11-16, ADR 0029). Until then `acq.pipeline` in system.conf, `OOS_PIPELINE`, Acquire > Draw path and
   `:SYSTem:PIPeline` chose between it and the frames path (every frame through the UI queue, the workers off), which the
@@ -364,6 +377,11 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   two frames (frame 0, held from before the arm, and one more in the 25 ms wait for a 16 ms record); frame 0 of a batch
   of up to four is now kept when its edge is at the trigger point (acquisition-start.md, "Frames 0 and 1 of a batch").
   Not yet run on the unit.
+  Later (2026-12-10, DHO924S, main): 1 ch 1 ms/div read 46 records a second (the fork's release v0.2.2: 58, of some 62
+  the record of 16 ms allows). The loss is the rule's 25 ms wait after the first record: a batch of two records is
+  complete 16 ms after the first, and the wait went on to 25 ms for a third due at 32 ms, about 9 ms of every 43.5 ms
+  batch. The fill now ends when no further record can complete in it (`seq::Fill::can_come`,
+  [acquisition-start.md](../protocols/acquisition-start.md)); expected 57 to 58, not yet measured on the unit; the bound counts from the arm for a batch armed ahead and read late.
   `perf_guard_deposit_worker_per_frame` (host M3): one worker costs 0.99-1.09 x the frames mode per frame; 2 workers
   40 k frames/s at 100 ns/div (1408 pt, sparse: 3600 interpolated points per frame), 83 k at 1 us/div, 13.5 k at
   10 us/div. A53 estimate (not measured): about 8x the host per frame (A72 about 4x, A53 about 2x an A72), so 2 A53

@@ -39,8 +39,8 @@ fn words(bytes: &[u8]) -> Vec<u16> {
 
 /// Lines from decoded volts: per column the extremes of its samples and of the sample before it, projected and
 /// rounded, filled into the plane.
-fn lines_from_volts(v: &[f32], m: Projection, plane: &mut [u16]) {
-    let Some(reached) = m.reached(v.len(), 0..WIDTH) else { panic!("non-finite projection {m:?}") };
+fn lines_from_volts(v: &[f32], m: Projection, width: usize, plane: &mut [u16]) {
+    let Some(reached) = m.reached(v.len(), 0..width) else { panic!("non-finite projection {m:?}") };
     for c in reached {
         let (a, b) = (m.column_edge(c, v.len()), m.column_edge(c + 1, v.len()));
         if b <= a {
@@ -53,19 +53,19 @@ fn lines_from_volts(v: &[f32], m: Projection, plane: &mut [u16]) {
         let r0 = (ya.min(yb).round() as i32).max(0);
         let r1 = (ya.max(yb).round() as i32).min(HEIGHT as i32 - 1);
         for r in r0..=r1 {
-            plane[r as usize * WIDTH + c] = plane[r as usize * WIDTH + c].saturating_add(WEIGHT);
+            plane[r as usize * width + c] = plane[r as usize * width + c].saturating_add(WEIGHT);
         }
     }
 }
 
 /// Dots from decoded volts: one weighted dot per sample in its column, none outside the rows.
-fn dots_from_volts(v: &[f32], m: Projection, plane: &mut [u16]) {
-    let Some(reached) = m.reached(v.len(), 0..WIDTH) else { panic!("non-finite projection {m:?}") };
+fn dots_from_volts(v: &[f32], m: Projection, width: usize, plane: &mut [u16]) {
+    let Some(reached) = m.reached(v.len(), 0..width) else { panic!("non-finite projection {m:?}") };
     for c in reached {
         for &x in &v[m.column_edge(c, v.len())..m.column_edge(c + 1, v.len())] {
             let row = (x * m.y_per_volt + m.y0).round();
             if row >= 0.0 && row < HEIGHT as f32 {
-                let cell = &mut plane[row as usize * WIDTH + c];
+                let cell = &mut plane[row as usize * width + c];
                 *cell = cell.saturating_add(WEIGHT);
             }
         }
@@ -73,12 +73,12 @@ fn dots_from_volts(v: &[f32], m: Projection, plane: &mut [u16]) {
 }
 
 /// Lines from the column pass over codes, filled into the plane the same way.
-fn lines_from_codes(codes: Codes<'_>, m: Projection, scale: Scale, spans: &mut Spans, plane: &mut [u16]) {
-    assert!(column_spans(codes, m, WIDTH, HEIGHT, |c| volt(c, scale), spans), "{m:?}");
+fn lines_from_codes(codes: Codes<'_>, m: Projection, scale: Scale, spans: &mut Spans, width: usize, plane: &mut [u16]) {
+    assert!(column_spans(codes, m, width, HEIGHT, |c| volt(c, scale), spans), "{m:?}");
     for (k, &(r0, r1)) in spans.rows().iter().enumerate() {
         let c = spans.first_column() + k;
         for r in r0..=r1 {
-            plane[r as usize * WIDTH + c] = plane[r as usize * WIDTH + c].saturating_add(WEIGHT);
+            plane[r as usize * width + c] = plane[r as usize * width + c].saturating_add(WEIGHT);
         }
     }
 }
@@ -155,19 +155,65 @@ fn column_pass_planes_equal_the_decode_path() {
 
                 let mut expected = vec![0u16; WIDTH * HEIGHT];
                 let mut got = vec![0u16; WIDTH * HEIGHT];
-                lines_from_volts(&volts, m, &mut expected);
-                lines_from_codes(codes, m, scale, &mut spans, &mut got);
+                lines_from_volts(&volts, m, WIDTH, &mut expected);
+                lines_from_codes(codes, m, scale, &mut spans, WIDTH, &mut got);
                 assert!(expected == got, "lines differ: {what}");
                 seen_clipped |= spans.rows().iter().any(|&(r0, r1)| r0 == 0 || r1 as usize == HEIGHT - 1);
                 seen_empty_column |= spans.sources().any(|s| s.samples.is_empty());
 
                 let mut expected = vec![0u16; WIDTH * HEIGHT];
                 let mut got = vec![0u16; WIDTH * HEIGHT];
-                dots_from_volts(&volts, m, &mut expected);
+                dots_from_volts(&volts, m, WIDTH, &mut expected);
                 assert!(deposit_dots(codes, m, scale, WIDTH, HEIGHT, WEIGHT, &mut got), "{what}");
                 assert!(expected == got, "Dots differ: {what}");
             }
         }
     }
     assert!(seen_clipped && seen_empty_column, "the cases must reach clipped and empty columns");
+}
+
+/// Exercise full decode equality on small and single-column records, including a dense column
+/// whose decoded dots saturate from a clear plane.
+#[test]
+fn degenerate_shapes_and_saturation_equal_the_decode_path() {
+    let mut spans = Spans::default();
+    let mut volts = Vec::new();
+    for channels in [1, 4] {
+        for (count, width) in [(0, WIDTH), (1, WIDTH), (0, 1), (1, 1), (4096, 1)] {
+            let bytes = record(count, channels, 0x5eed);
+            let w = words(&bytes);
+            let m = Projection {
+                ti: 0.0,
+                x_per_sample: width as f64 / count.max(1) as f64,
+                x0: 0.0,
+                y_per_volt: 0.1,
+                y0: 224.0,
+            };
+            for lane in 0..channels {
+                let scale = scales()[lane];
+                let codes = Codes { words: &w, stride: channels, lane };
+                lane_volts_into(&bytes, Lane { stride: channels, word: lane }, 0..count, scale, &mut volts);
+                assert_eq!(volts.len(), count);
+                let what = format!("{count} samples, width {width}, {channels} channel(s), lane {lane}");
+
+                let initial = vec![0u16; width * HEIGHT];
+                let mut expected = initial.clone();
+                let mut got = initial.clone();
+                lines_from_volts(&volts, m, width, &mut expected);
+                lines_from_codes(codes, m, scale, &mut spans, width, &mut got);
+                assert_eq!(expected != initial, count != 0, "lines reference: {what}");
+                assert!(expected == got, "lines differ: {what}");
+
+                let mut expected = initial.clone();
+                let mut got = initial.clone();
+                dots_from_volts(&volts, m, width, &mut expected);
+                assert_eq!(expected != initial, count != 0, "dots reference: {what}");
+                if count == 4096 {
+                    assert!(expected.contains(&u16::MAX), "reference must saturate: {what}");
+                }
+                assert!(deposit_dots(codes, m, scale, width, HEIGHT, WEIGHT, &mut got), "{what}");
+                assert!(expected == got, "dots differ: {what}");
+            }
+        }
+    }
 }
