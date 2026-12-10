@@ -16,7 +16,8 @@ present times), `*IDN?` and the queries of `view_queries` at the start and the e
 meanwhile is marked invalid. One summary line per run, the run as JSON with `--out` (docs/device-testing.md, "Picture
 steadiness"). Exit 0: a valid run; 1: the view or the run state changed; 2: --compare found runs that cannot be
 compared; 3: the run failed (link lost, the program started again), the part measured is written as invalid; 4: with
---gate, a valid run that does not pass the steadiness gate (GATE).
+--gate, a valid run that does not pass the steadiness gate (GATE): the spread and the fewest of the records a picture
+holds, from the sums at the end of `PICTures?`, and the late steps; the verdict line names the view it judged.
 """
 import argparse
 import importlib.util
@@ -70,13 +71,26 @@ AREA = (LEFT_STRIP, TOP_H, PANEL_W - LEFT_STRIP - RIGHT_STRIP, PLOT_H)
 ONE = bytes([0] + [1] * 255)  # bytes.translate: a pixel's value to 0 or 1
 SHOT_JITTER = 0.04  # a random delay up to this before each screenshot: shots a second apart never lock to the steps
 GATE_FAILED = 4
-# the steadiness gate of --gate: (figure, label, limit, passes). The trace pixels of the screenshots vary less than 1 %,
-# the weakest shot has at least 0.9 of the median trace pixels, and fewer than 1 % of the steps are late.
-GATE = (("shot_px_cv", "trace px cv", 0.01, lambda v: v < 0.01),
-        ("shot_px_min_ratio", "weakest picture / median", 0.9, lambda v: v >= 0.9),
-        ("late_share", "late", 0.01, lambda v: v < 0.01))
+# the sums of a PICTures answer after the latency, in their order from the ninth field (docs/scpi.md): over the new
+# pictures under minimum persistence, since the start (pictures, records, records squared), the records of the last 256
+# of them (min, median, max), a field kept at 0, and the same three sums over those that were on time
+RECORDS = ("pictures", "records", "records_squared", "min", "median", "max", "held_short", "on_time_pictures",
+           "on_time_records", "on_time_records_squared")
+SUMS = ("pictures", "records", "records_squared", "on_time_pictures", "on_time_records", "on_time_records_squared")
+# the steadiness gate of --gate, as the maintainer set it: the spread (standard deviation over the mean) of the records
+# a picture holds, over the pictures that were on time, is below 1 %; the fewest records of a picture are at least 0.9
+# of the median; fewer than 1 % of the steps are late. (figure, label, limit, passes)
+GATE = (("ontime_records_cv", "SD of records per on-time picture", 0.01, lambda v: v < 0.01),
+        ("records_min_ratio", "fewest records / median", 0.9, lambda v: v >= 0.9),
+        ("late_share", "late steps", 0.01, lambda v: v < 0.01))
+# the answer's minimum and median are of the last 256 new pictures, the late ones too (a late picture holds the records
+# of two batches, so it cannot pull the minimum down); a run with fewer new pictures than that has some of them from
+# before it, so the gate wants at least this many on time, which is also what its spread is judged over
+GATE_PICTURES = 256
 # the figures of a run, as the summary line and --compare show them: (key, label, format)
 FIGURES = [("flip_share", "flips", "{:.1%}"), ("new_share", "new", "{:.1%}"), ("late_share", "late", "{:.2%}"),
+           ("ontime_pictures", "on-time pictures", "{:.0f}"), ("ontime_records_mean", "records/picture", "{:.1f}"),
+           ("ontime_records_cv", "records SD", "{:.2%}"), ("records_min_ratio", "records min/median", "{:.3f}"),
            ("blank_per_min", "blank/min", "{:.1f}"), ("new_per_s", "new/s", "{:.2f}"),
            ("new_per_s_var", "new/s var", "{:.3f}"), ("new_gap_p95_ms", "gap p95 ms", "{:.0f}"),
            ("new_gap_max_ms", "gap max ms", "{:.0f}"), ("fps_mean", "fps", "{:.1f}"),
@@ -111,12 +125,15 @@ def view_queries(model):
 
 
 def parse_pictures(text):
-    """The counters of a `:SYSTem:PIPeline:PICTures?` answer: the five classes and the latency's count."""
+    """The counters of a `:SYSTem:PIPeline:PICTures?` answer: the five classes and the latency's count, then the sums
+    and levels of the records (`RECORDS`) as far as the build answers them (a build before the on-time fields has
+    fewer, one before the records none)."""
     p = text.strip().split(",")
     if len(p) < 6:
         raise ValueError(f"not a PICTures answer: {text!r}")
     out = {k: int(v) for k, v in zip(CLASSES, p)}
     out["latency_count"] = int(p[5])
+    out.update({k: int(v) for k, v in zip(RECORDS, p[8:])})
     return out
 
 
@@ -192,7 +209,7 @@ class Shots:
         brightness a pixel), trace px cv, the share of shots with less than half the median pixels, the mean share of
         the trace pixels that differ between two shots in a row, and the longest screenshot query."""
         f = dict.fromkeys(("shot_light_cv", "shot_light_dev_max", "shot_bright_cv", "shot_px_cv", "shot_drop_share",
-                           "shot_diff_mean", "shot_px_min_ratio"), math.nan)
+                           "shot_diff_mean"), math.nan)
         f["shot_ms_max"] = max(self.ms) if self.ms else math.nan
         px, light = self.px, self.light
         if len(px) < 2 or statistics.median(light) <= 0:
@@ -205,7 +222,6 @@ class Shots:
                   else math.nan,
                   "shot_px_cv": statistics.pstdev(px) / statistics.fmean(px),
                   "shot_drop_share": sum(p < statistics.median(px) / 2 for p in px) / len(px),
-                  "shot_px_min_ratio": min(px) / statistics.median(px) if statistics.median(px) else math.nan,
                   "shot_diff_mean": statistics.fmean(self.diffs) if self.diffs else math.nan})
         return f
 
@@ -214,7 +230,7 @@ class Meter:
     """The figures of a run, from the answers fed in the order they came, each with the time it was read."""
 
     def __init__(self, t, pictures):
-        self.t0, self.t_last, self.last = t, t, pictures
+        self.t0, self.t_last, self.first, self.last = t, t, pictures, pictures
         self.seconds = []  # per whole second since the start: the steps of each class
         self.steps = dict.fromkeys(CLASSES, 0)
         self.flips = self.ambiguous = self.excluded = 0
@@ -228,6 +244,8 @@ class Meter:
         d = {k: p[k] - self.last[k] for k in CLASSES}
         if any(v < 0 for v in d.values()):
             raise ValueError("the PICTures counters went back: the program started again")
+        if any(p[k] < self.last[k] for k in SUMS if k in p and k in self.last):
+            raise ValueError("the PICTures sums of records went back: the program started again")
         sec = int(t - self.t0)
         while len(self.seconds) <= sec:
             self.seconds.append(dict.fromkeys(CLASSES, 0))
@@ -258,6 +276,27 @@ class Meter:
     def state(self, s):
         self.states.append(s)
 
+    def records(self):
+        """The records of the new pictures between the first answer and the last: how many were on time, their mean and
+        their spread (standard deviation over the mean, from the sums of records and of their squares), and the fewest
+        and the median records of the last 256 pictures of the last answer, late ones included, with their ratio. A
+        figure is NaN where the answers lack the fields, or no picture was on time."""
+        f = dict.fromkeys(("ontime_pictures", "ontime_records_mean", "ontime_records_cv", "records_min",
+                           "records_median", "records_min_ratio"), math.nan)
+        a, b = self.first, self.last
+        if any(k not in a or k not in b for k in RECORDS):
+            return f
+        n = b["on_time_pictures"] - a["on_time_pictures"]
+        f["ontime_pictures"] = n
+        if n > 0:
+            mean = (b["on_time_records"] - a["on_time_records"]) / n
+            var = max((b["on_time_records_squared"] - a["on_time_records_squared"]) / n - mean * mean, 0.0)
+            f["ontime_records_mean"] = mean
+            f["ontime_records_cv"] = math.sqrt(var) / mean if mean > 0 else math.nan
+        f["records_min"], f["records_median"] = b["min"], b["median"]
+        f["records_min_ratio"] = b["min"] / b["median"] if b["median"] else math.nan
+        return f
+
     def figures(self):
         total = sum(self.steps.values())
         seen = total - self.excluded  # the steps whose order the polls show
@@ -272,6 +311,7 @@ class Meter:
              "new_per_s_var": statistics.pvariance(whole) if len(whole) > 1 else math.nan,
              "new_gap_p95_ms": percentile(self.gaps, 0.95) * 1e3,
              "new_gap_max_ms": max(self.gaps) * 1e3 if self.gaps else math.nan}
+        f.update(self.records())
         fps = [s["fps"] for s in self.states if not math.isnan(s["fps"])]
         f["fps_mean"] = statistics.fmean(fps) if fps else math.nan
         for k in ("step", "render", "present", "panel"):
@@ -366,16 +406,24 @@ def summary(r):
 
 def gate(r):
     """Why the run `r` fails the steadiness gate (GATE): an empty list when it passes. A run that failed or is invalid,
-    a run without screenshots and a figure the run does not have fail it, each named."""
+    a build that does not answer the on-time fields, a run with fewer than GATE_PICTURES pictures on time and a figure
+    the run does not have fail it, each named."""
     why = []
     if "failure" in r:
         why.append(f"the run failed ({r['failure']})")
     if not r.get("valid"):
         why.append("the run is invalid" + (": " + "; ".join(r["view_changed"]) if r.get("view_changed") else ""))
-    if not r.get("shots"):
-        why.append("a run without screenshots (--shots)")
     f = r.get("figures", {})
-    for key, label, limit, passes in GATE:
+    pictures = f.get("ontime_pictures")
+    judged = GATE
+    if pictures is None:
+        why.append("no on-time counters: the build answers :SYSTem:PIPeline:PICTures? without fields 16 to 18")
+        judged = GATE[2:]
+    elif pictures < GATE_PICTURES:
+        why.append(f"only {pictures:.0f} pictures on time, fewer than {GATE_PICTURES}: the run is too short, or the "
+                   "display does not grade with minimum persistence")
+        judged = GATE[2:]
+    for key, label, limit, passes in judged:
         v = f.get(key)
         if v is None:
             why.append(f"{label}: no figure")
@@ -384,9 +432,17 @@ def gate(r):
     return why
 
 
-def verdict(why):
-    """The gate's line: PASS, or FAIL with every reason."""
-    return "flicker gate PASS" if not why else "flicker gate FAIL: " + "; ".join(why)
+def view_of(r):
+    """The view a run judged, as words: the waveform type, the persistence and the sweep it ran in."""
+    v = r.get("view", {})
+    return ", ".join(f"{name} {v.get(q, '?').strip()}" for name, q in (
+        ("display", ":DISP:TYPE?"), ("persistence", ":DISP:GRAD:TIME?"), ("sweep", ":TRIG:SWE?")))
+
+
+def verdict(r, why):
+    """The gate's line: PASS, or FAIL with every reason, and the view it is for (the gate holds in Dots On and in Auto:
+    each is a run of its own)."""
+    return f"flicker gate {'PASS' if not why else 'FAIL: ' + '; '.join(why)} [{view_of(r)}]"
 
 
 def spread(runs, key):
@@ -440,7 +496,8 @@ def main(argv=None):
                     help="where the trace is counted: x,y,width,height (default: the plot without its marker strips)")
     ap.add_argument("--label", default="run")
     ap.add_argument("--gate", action="store_true",
-                    help="judge the run against the steadiness gate (needs --shots); exit 4 when a valid run fails it")
+                    help="judge the run against the steadiness gate (records per picture; run it once for each view, "
+                         "Dots On and Auto); exit 4 when a valid run fails it")
     ap.add_argument("--out")
     ap.add_argument("--compare", nargs="+", metavar="A", help="runs of side A (two files without --against: A B)")
     ap.add_argument("--against", nargs="+", metavar="B", help="runs of side B")
@@ -481,7 +538,7 @@ def main(argv=None):
         Path(o.out).write_text(json.dumps(r, indent=1) + "\n")
     why = gate(r) if o.gate else []
     if o.gate:
-        print(verdict(why))
+        print(verdict(r, why))
     if "failure" in r:
         print(f"flicker-meter: the run failed ({r['failure']}); the part measured is marked invalid", file=sys.stderr)
         return FAILED
