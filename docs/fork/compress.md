@@ -307,13 +307,13 @@ besides the narrower ones (this tree played 3 and 4 channel crops before only at
 depth Extended): 3 and 4 channels at 10 us/div at k 7, read at the full rate (312.5 MSa/s), and at 20 us/div; 1 channel
 from 1 us/div (k 3) to 5 us/div and 2 channels from 2 us/div (k 3) to 10 us/div; Auto depth Screen from 1 us/div to 200
 us/div wherever it compresses. None of them is **verified on hardware** yet (the fork's release plays a crop at 4 ch 10
-us/div). The other 65 records a second of the gap at the 10 us views are frames 0 and 1 of every batch, left out unseen
-in a long batch (issue #5), which the fork keeps once the settings stand; this tree still leaves them out, but with
-`acq.read_lead = on` (opt-in, not yet verified on a unit) no longer plays and reads them, and with `acq.frame0 = steady`
-(opt-in, not yet verified on a unit) keeps them where their edge is at the trigger point, as the fork does (the batch
-path: [acquisition-start.md](../protocols/acquisition-start.md), "Frames 0 and 1 of a batch"): at 4 ch 10 us/div the two cost
-1.9 ms of each 30.8 ms step, and the model of the cadence (fitted to the unit's 23.6 records a step) holds 25.6 a step
-without them, some +9 % records used a second (assumed, **not yet measured**).
+us/div). The other 65 records a second of the gap at the 10 us views were frames 0 and 1 of every batch, left out unseen
+in a long batch (issue #5), which the fork keeps once the settings stand. Since 2026-12-10 (ADR 0117) this tree keeps
+them too where their edge is at the trigger point (the batch path: [acquisition-start.md](../protocols/acquisition-start.md),
+"Frames 0 and 1 of a batch"): on the DHO924S 4 ch 10 us/div used 750-757 records a second against 702-706, 1 ch
+100 us/div 444-446 against 389-390, 1 ch 10 us/div 1,564-1,571 against 1,520-1,524 (verified on the unit). With
+`acq.frame0 = drop`, `acq.read_lead = on` (opt-in, not yet verified on a unit) no longer plays and reads them instead:
+at 4 ch 10 us/div the two cost 1.9 ms of each 30.8 ms step.
 
 The whole record stays for everything else: STOP (the raw read of the newest frame and the views after it), the
 periodic raw read for the measurements (`seq::raw_settings`), Single, segments, average, LA, zoom and records above

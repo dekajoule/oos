@@ -982,6 +982,8 @@ fn a_stop_that_cuts_a_trigger_wait_is_observed() {
 #[test]
 fn a_long_batch_decoded_on_the_thread_counts_and_numbers_the_frames_it_did_not_read() {
     plan::force_read_lead(Some(true));
+    // with the rule of #5 for every long batch (`acq.frame0 = drop`): the checks of ADR 0117 read frames 0 and 1
+    plan::force_frame0_steady(Some(false));
     let _workers = crate::drawpipe::keep_out();
     let (mut l, _) = fixture();
     let c = own_counters(&mut l);
@@ -998,4 +1000,5 @@ fn a_long_batch_decoded_on_the_thread_counts_and_numbers_the_frames_it_did_not_r
     let numbers: Vec<u64> = g.queue.iter().map(|f| f.seq).collect();
     assert_eq!(numbers, (lead + 1..=count).collect::<Vec<_>>(), "the frames after them keep their numbers");
     plan::force_read_lead(None);
+    plan::force_frame0_steady(None);
 }

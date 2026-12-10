@@ -1,15 +1,15 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `acq.frame0 = steady` (opt-in): frames 0 and 1 of a long batch whose settings stand get the edge checks of a short
-//! batch instead of being left out unseen (issue #5, #220; docs/protocols/acquisition-start.md, "Frames 0 and 1 of a
-//! batch"). The rules, the switch, and the batch decoded on the acquisition thread of the simulated unit (ADR 0053);
+//! `acq.frame0 = steady` (the default, ADR 0117; `acq.frame0 = drop` the way back): frames 0 and 1 of a long batch
+//! whose settings stand get the edge checks of a short batch instead of being left out unseen (issue #5, #220;
+//! docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch"). The rules, the switch, and the batch decoded on the acquisition thread of the simulated unit (ADR 0053);
 //! the batch the deposit workers take is in `grant_tests`.
 
 use super::liverun::SimPort;
 use super::plan::{
-    self, batch_plan, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out_unseen, judged_as, Edge,
-    FRAME0_CHECK_MAX_FRAMES, FRAME0_KEEP, FRAME0_STEADY,
+    self, batch_plan, frame0_check_wanted, frame0_drop, frame0_left_out, frame0_steady, frame1_left_out_unseen,
+    judged_as, Edge, FRAME0_CHECK_MAX_FRAMES, FRAME0_DROP, FRAME0_KEEP,
 };
 use super::{port::Hw, settings, Loop};
 use crate::board::{lock, HwShared, Shared};
@@ -40,22 +40,24 @@ fn a_long_batch_whose_settings_stand_is_judged_as_a_short_one() {
     }
 }
 
-// Break it catches: the switch read from another key or value, taking `acq.frame0 = keep` for it (or the other way
-// round), or `acq.read_lead` leaving unread the frames it checks.
+// Break it catches (ADR 0117): the default off again, the way back read from another key or value, `acq.frame0 =
+// steady` (the opt-in before) or `keep` taken for it, or `acq.read_lead` leaving unread the frames it checks.
 #[test]
-fn acq_frame0_steady_is_its_own_value_and_reads_the_whole_batch() {
-    FRAME0_STEADY.check_both_files();
+fn acq_frame0_steady_is_the_default_and_drop_is_the_way_back() {
+    FRAME0_DROP.check_both_files();
     let conf = |v: &str| format!("acq.frame0 = {}\n", v);
-    assert!(FRAME0_STEADY.of(None, &conf("steady")) && !FRAME0_KEEP.of(None, &conf("steady")));
-    assert!(!FRAME0_STEADY.of(None, &conf("keep")) && !FRAME0_STEADY.of(None, ""));
-    // the rule of #5 stays on with it (`frame0_drop`): `steady` is not `keep`
-    assert!(frame0_drop(), "the rule of #5 is on by default");
+    assert!(
+        !FRAME0_DROP.of(None, "") && !FRAME0_DROP.of(None, &conf("steady")) && !FRAME0_DROP.of(None, &conf("keep"))
+    );
+    assert!(FRAME0_DROP.of(None, &conf("drop")) && !FRAME0_KEEP.of(None, &conf("drop")));
+    // the default: the rule of #5 stays on (`frame0_drop`), and frames 0 and 1 are checked once the settings stand
+    assert!(frame0_drop() && frame0_steady(), "on by default");
     let s = settings(&Model::default(), false);
     let p = oos_hal::dho::seq::record_geometry(&s).unwrap();
     plan::force_read_lead(Some(true));
-    assert!(batch_plan(&s, &p).lead_unread, "acq.read_lead alone leaves frames 0 and 1 unread");
-    plan::force_frame0_steady(Some(true));
-    assert!(!batch_plan(&s, &p).lead_unread, "with acq.frame0 = steady they are read and checked");
+    assert!(!batch_plan(&s, &p).lead_unread, "frames 0 and 1 are read and checked: acq.read_lead does not leave them");
+    plan::force_frame0_steady(Some(false));
+    assert!(batch_plan(&s, &p).lead_unread, "with acq.frame0 = drop acq.read_lead leaves them unread");
     plan::force_frame0_steady(None);
     plan::force_read_lead(None);
 }
