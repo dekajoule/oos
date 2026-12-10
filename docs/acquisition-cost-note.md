@@ -26,12 +26,15 @@ falls back to decoding when the codes route does not apply. Its newest record is
 [decoder](../hal/src/dho/seq/samples.rs) writes four-byte floats per enabled sample. Those costs must not be
 mistaken for zero just because the worker's frame is codes-only.
 
-For PCIe Gen1 x4, the nominal encoded line rate is 10 Gbit/s; after 8b/10b encoding the theoretical payload ceiling
-is **1,000,000,000 bytes/s**, before protocol overhead (**derived**). At R records/s and ordinary stride S bytes,
-the payload share of that ceiling is `100 * R * S / 1,000,000,000` percent. Thus, ignoring padding, the one-channel
-and four-channel shares are `100 * R * 2N / 1,000,000,000` and `100 * R * 8N / 1,000,000,000` percent. These are
-payload shares, not measured link utilization, and the practical ceiling is lower. Bytes/s, records/s, actual link
-share and time per stage are **not yet measured for this path**. A matched unit run must measure them with its window,
-channel mask, batch size and mode recorded; a host test cannot establish scope throughput. The layout and the
-padding observations are documented in [horizontal configuration](protocols/horizontal-config.md) and
+The [matched PCIe cold boots](protocols/fpga-boot.md#matched-pcie-cold-boots) verified on a DHO924S on
+2026-12-02 that the Gen1 link negotiated 2.5 GT/s x2, despite the root port advertising x4. After 8b/10b encoding
+and before PCIe protocol overhead, the negotiated link's theoretical ceiling is **500,000,000 bytes/s** per
+direction (**derived**). Gen1 x4 would theoretically provide 1,000,000,000 bytes/s, but four lanes were not
+negotiated. At R transferred records/s and ordinary stride S bytes, the payload share of the negotiated ceiling
+is `100 * R * S / 500,000,000` percent. Thus, ignoring padding, the one-channel and four-channel shares are
+`100 * R * 2N / 500,000,000` and `100 * R * 8N / 500,000,000` percent. These are payload shares, not measured
+link utilization, and the practical ceiling is lower. Bytes/s, transferred records/s, actual link share and time
+per stage are **not yet measured for this path**. A matched unit run must measure them with its window, channel
+mask, batch size and mode recorded; a host test cannot establish scope throughput. The layout and the padding
+observations are documented in [horizontal configuration](protocols/horizontal-config.md) and
 [record play](protocols/record-play.md).
