@@ -40,8 +40,9 @@ pub(super) struct BatchRun {
     /// the settings of the last batch read, the frame count aside (`first_of_settings`, `stands`)
     pub(super) read_with: Option<Settings>,
     first_left: bool,
-    /// the stamp of the last batch read whole (`acq.frame0 = steady`, `stands`); None after a failed read
-    pub(super) stood: Option<u64>,
+    /// the stamp of the last batch read whole and the stops of armed ranges (`Armed::stops`) before it (`acq.frame0 =
+    /// steady`, `stands`); None after a failed read or a configuration
+    pub(super) stood: Option<(u64, u64)>,
     /// the last raw read of the newest frame of a live-compressed batch (compress.rs, at most one per RAW_PERIOD), and
     /// one due after the batch went to the deposit workers (`reads`)
     comp_last: Option<u64>,
@@ -118,6 +119,8 @@ impl BatchRun {
     ) {
         let Io { state, bar, c2h, clock, out, n: seq_n, stamp } = io;
         let Held { armed, avg, cores, guard } = held;
+        // the stops before this batch's own prearm: one in it makes the next batch one after a change
+        let stops = armed.stops;
         let (b, p, count, batch_ms) = (batch.0, *batch.1, batch.2, batch.3);
         guard.batch(false, false, unit_key(b, mask_map()));
         crate::board::policy::compress::note_batch_k(if raw_newest(b, &p) { b.compress } else { 1 });
@@ -165,7 +168,7 @@ impl BatchRun {
         // frames left out by the acquisition's checks, and those the screen does not take (`queue` counts both)
         let mut left = Left::default();
         let f0_drop = after.is_none() && frame0_drop();
-        let (judged, f0_left) = self.frame0((b, &p, stamp), (avail, fb, lead), f0_drop);
+        let (judged, f0_left) = self.frame0((b, &p, (stamp, stops)), (avail, fb, lead), f0_drop);
         let (share, raw_frame) = match pipe {
             Some(x) => {
                 let newest = *seq_n + avail as u64;
@@ -226,7 +229,7 @@ impl BatchRun {
         };
         self.raw_after_feed((state, bar, c2h), clock, out, (b, &p, count), cores, frames.last_mut());
         left.filtered += self.first_of_settings(&mut frames, (b, &p), avail, after.is_some());
-        self.stood = (count > 0 && avail as u32 == count && after.is_none()).then_some(stamp);
+        self.stood = (count > 0 && avail as u32 == count && after.is_none()).then_some((stamp, stops));
         if after.is_some_and(|a| a.clear) {
             if let Err(e) = execute::<P>(&state.avg_clear_steps(), bar, None, c2h, lines, clock) {
                 report(out, format!("average clear: {}", e));
@@ -529,27 +532,27 @@ impl BatchRun {
     /// the rule of #5 for the whole batch. Its frame 0 is out of the buffer already where the read left it unread.
     fn frame0(
         &self,
-        (b, p, stamp): (&Settings, &hz::Params, u64),
+        (b, p, at): (&Settings, &hz::Params, (u64, u64)),
         (avail, fb, lead): (usize, usize, usize),
         drop: bool,
     ) -> (usize, bool) {
-        let stood = drop && lead == 0 && self.stands(b, stamp);
+        let stood = drop && lead == 0 && self.stands(b, at);
         let edge = frame0_check_wanted(judged_as(avail, stood), drop, read_points(b, p))
             .then(|| edge_check(&decode(&self.dma.data()[..fb], b, p, 0), b));
         let judged = judged_as(avail, stood && edge.is_some_and(|e| e != Edge::Unchecked));
         (judged, lead == 0 && frame0_left_out(judged, drop, edge))
     }
 
-    /// Whether the settings `b` of the batch just read under the stamp `stamp` stand for `acq.frame0 = steady`
-    /// (`plan::judged_as`): the switch is on, the batch before was read whole under the same stamp and settings (the
-    /// frame count aside, `first_of_settings`), and the batch is no SINGLE and has no mask or zone unit, whose frames the
+    /// Whether the settings `b` of the batch just read under the stamp and stops `at` (`stood`) stand for
+    /// `acq.frame0 = steady` (`plan::judged_as`): the switch is on, the batch before was read whole under the same
+    /// stamp and settings (the frame count aside, `first_of_settings`) with no stop of an armed range since, and the batch is no SINGLE and has no mask or zone unit, whose frames the
     /// FPGA judges as it plays them.
-    fn stands(&self, b: &Settings, stamp: u64) -> bool {
+    fn stands(&self, b: &Settings, at: (u64, u64)) -> bool {
         frame0_steady()
             && !b.single
             && b.hwmask.is_none()
             && b.hwzone.is_none()
-            && self.stood == Some(stamp)
+            && self.stood == Some(at)
             && self.read_with.as_ref().is_some_and(|w| *w == Settings { frames: 0, ..b.clone() })
     }
 

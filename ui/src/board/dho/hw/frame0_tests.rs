@@ -149,9 +149,11 @@ fn a_long_batch_decoded_on_the_thread_keeps_frames_0_and_1_at_the_trigger_point_
 }
 
 // Break it catches: a batch judged as standing after a new stamp (a RUN after a STOP is a new acquisition, #1086, its
-// frame 0 recorded before the STOP) or new settings, or where the batch before was of other settings.
+// frame 0 recorded before the STOP) or new settings, where the batch before was of other settings, after the same
+// settings configured again (as the self-calibration and a recovery do), or after a stop of an armed range (the
+// generator's or a measurement's job between two batches; review of #1120).
 #[test]
-fn a_new_stamp_or_new_settings_start_acq_frame0_steady_over() {
+fn a_new_stamp_new_settings_a_configuration_or_a_disarm_start_acq_frame0_steady_over() {
     let _workers = crate::drawpipe::keep_out();
     plan::force_frame0_steady(Some(true));
     let mut l = fixture(false, false);
@@ -168,9 +170,21 @@ fn a_new_stamp_or_new_settings_start_acq_frame0_steady_over() {
         g.stamp += 1;
     }
     assert_eq!(left(&mut l), vec![2, 0], "new settings");
-    l.batch.stood = Some(lock(&l.out).stamp);
+    l.batch.stood = Some((lock(&l.out).stamp, l.armed.stops));
     l.batch.read_with = None;
     assert_eq!(left(&mut l), vec![2, 0], "the batch before was not of these settings");
+    let configs = l.config.configs;
+    l.config.current = None;
+    assert_eq!(left(&mut l), vec![2, 0], "the same settings configured again");
+    assert_eq!(l.config.configs, configs + 1, "configured once more");
+    // a batch armed ahead, then stopped before its read
+    plan::force_prearm(Some(true));
+    assert_eq!(left(&mut l), vec![0, 0], "armed ahead, the settings still stand");
+    assert!(l.armed.is_some(), "the next batch is armed ahead");
+    let stops = l.armed.stops;
+    plan::disarm(&mut l.armed, &mut l.state, &mut l.bar, &mut l.c2h, &mut l.clock);
+    assert_eq!(l.armed.stops, stops + 1, "a stop of the armed range");
+    assert_eq!(left(&mut l), vec![2, 0], "after a stop of an armed range");
     plan::force_frame0_steady(None);
     plan::force_prearm(None);
     crate::board::policy::compress::force(None);

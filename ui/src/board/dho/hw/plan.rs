@@ -53,6 +53,9 @@ pub(super) struct Armed {
     pub(super) retained: Option<(Settings, hz::Params, u32, u64)>,
     /// the read of the batches of the current settings, as measured (`ReadCost`)
     pub(super) read: ReadCost,
+    /// the stops of an armed range or of a failed one (`disarm`): a batch after one is read as after a change
+    /// (`acq.frame0 = steady`, `BatchRun::stands`)
+    pub(super) stops: u64,
 }
 
 impl Armed {
@@ -134,6 +137,7 @@ pub(super) fn disarm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
         return;
     }
     if armed.invalidate() || armed.unconfirmed {
+        armed.stops += 1;
         match seq::disarm(state, bar, c2h, clock, |_| {}) {
             Ok(()) => armed.confirmed(),
             Err(e) => {
