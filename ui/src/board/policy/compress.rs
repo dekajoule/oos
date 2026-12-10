@@ -62,14 +62,13 @@ pub const CHECKED_POINTS_MAX: u32 = 100_000;
 /// points (11 % left out); that batch plays almost the whole record compressed, where the whole record compressed
 /// lost, and stays raw. At Auto depth Screen the screen fills the record and no crop is played.
 pub const CROP_LEFT_OUT_DIV: u32 = 8;
-/// Longest record (ns, all its points at its sample rate) whose played crop counts for `gains`. A short record is
-/// many to a batch, and the crop's pairs buy records: 1 ch 100 us/div (1.6 ms) used 351-352 records a second at k 15
-/// against 322 raw (+9 %, DHO924S, 2026-12-10, two runs, with this bound). A long one is few to a screen step
-/// (30.8 ms) and the compressed batch's costs outweigh it: without the bound 1 ch 1 ms/div (16 ms) used 45-46 against
-/// 46, and the pictures with a new record fell from 96.6 % to 87-88 %; with it, k 1, 46 and 96.6-96.8 %. 4 ms lies
-/// between the 3.2 ms of 200 us/div (assumed to follow 100 us/div, not measured) and the 8 ms of 500 us/div (left
-/// raw, not measured); a fill of 25 ms holds at least six such records.
-pub const CROP_RECORD_MAX_NS: u64 = 4_000_000;
+/// Longest record (ns, all its points at its sample rate) whose played crop counts for `gains`. Cropped at k 15 on
+/// the DHO924S (2026-12-10, two runs each, records used a second, Display Auto): 1 ch 100 us/div (1.6 ms) 351-352
+/// against 321-323 raw, +9 %; 1 ch 200 us/div (3.2 ms) 163/161 against 161/161, +-0; 1 ch 1 ms/div (16 ms) 45-46
+/// against 46, +-0, with the pictures that hold a new record down from 96.6 % to 87-88 %. The fewer records a screen
+/// step (30.8 ms) holds, the less the smaller payload buys against a compressed batch's costs. 2 ms keeps the one
+/// record length that gained and leaves 3.2 ms raw.
+pub const CROP_RECORD_MAX_NS: u64 = 2_000_000;
 
 /// Whether the live compression gains for a record of `memsel` points per channel that a raw read carries at
 /// `raw_bytes_per_s` (2 bytes a sample of each played channel, `seq::frame_bytes`, times the sample rate), measured in
@@ -435,26 +434,28 @@ mod tests {
     }
 
     // Break it catches: the short slow records of Auto depth Extended left raw although their batch plays a crop of
-    // 78 % (1 ch 100 us/div: 351-355 records/s at k 15 against 322 raw on the DHO924S), a long one compressed for its
-    // crop (1 ch 1 ms/div, 16 ms: no gain, fresh pictures 96.6 % -> 87-88 %), a crop that saves almost nothing
+    // 78 % (1 ch 100 us/div: 351-352 records/s at k 15 against 321-323 raw on the DHO924S), a longer one compressed for
+    // its crop (200 us/div, 3.2 ms: +-0; 1 ms/div, 16 ms: no gain, fresh pictures 96.6 % -> 87-88 %), a crop that saves almost nothing
     // counted as a gain (Auto depth Extended at a delay of 8 div, 89 % of the record: nearly the whole record
     // compressed, which lost), or the edges of the share or of the record length moved.
     #[test]
     fn a_played_crop_gains_for_a_short_record_when_it_leaves_out_an_eighth() {
         // raw bytes a second, record length: 100 k points at the view's rate
-        let short = [("1 ch 100 us/div", 2 * 62_500_000, 1_600_000), ("1 ch 200 us/div", 2 * 31_250_000, 3_200_000)];
-        for (name, bytes, ns) in short {
-            assert!(!gains(bytes, 100_000, 100_000, ns), "{name}: the whole record");
-            assert!(gains(bytes, 100_000, 78_125, ns), "{name}: the crop of Auto depth Extended");
-            assert!(!gains(bytes, 100_000, 89_062, ns), "{name}: Auto depth Extended, delay 8 div");
-            assert!(gains(bytes, 100_000, 87_022, ns), "{name}: Auto depth Extended, delay 7 div (13 % left out)");
-        }
-        let long = [("1 ch 500 us/div", 2 * 12_500_000, 8_000_000), ("1 ch 1 ms/div", 2 * 6_250_000, 16_000_000)];
+        // 1 ch 100 us/div
+        let (bytes, ns) = (2 * 62_500_000, 1_600_000);
+        assert!(!gains(bytes, 100_000, 100_000, ns), "the whole record");
+        assert!(gains(bytes, 100_000, 78_125, ns), "the crop of Auto depth Extended");
+        assert!(!gains(bytes, 100_000, 89_062, ns), "Auto depth Extended, delay 8 div");
+        assert!(gains(bytes, 100_000, 87_022, ns), "Auto depth Extended, delay 7 div (13 % left out)");
+        let long = [
+            ("1 ch 200 us/div", 2 * 31_250_000, 3_200_000),
+            ("1 ch 500 us/div", 2 * 12_500_000, 8_000_000),
+            ("1 ch 1 ms/div", 2 * 6_250_000, 16_000_000),
+        ];
         for (name, bytes, ns) in long {
             assert!(!gains(bytes, 100_000, 78_125, ns), "{name}: a long record stays raw, cropped or not");
         }
-        // the edges: an eighth of the record left out, and the record length
-        let (bytes, ns) = (2 * 62_500_000, 1_600_000);
+        // the edges: an eighth of the record left out, and the record length (1 ch 100 us/div)
         assert!(gains(bytes, 100_000, 100_000 - 100_000 / CROP_LEFT_OUT_DIV, ns));
         assert!(!gains(bytes, 100_000, 100_000 - 100_000 / CROP_LEFT_OUT_DIV + 1, ns));
         // a record that is no multiple of 8 (and not above CHECKED_POINTS_MAX): 12,499 of 99,999 is less than an

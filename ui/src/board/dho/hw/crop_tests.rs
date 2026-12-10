@@ -38,27 +38,33 @@ fn plan(m: &Model, on: bool) -> (Settings, hz::Params, Settings) {
     (s, p, b)
 }
 
-// Break it catches: the short slow records of Auto depth Extended read raw although their batch plays a crop of 78 %
-// of the record (1 ch 100 us/div: 351-352 records/s at k 15 against 322 raw on the DHO924S; 2 to 4 channels at
-// 200 us/div compress already or by the same rule), compressed with the switch off (then the whole record is played,
-// which lost 2.3 and 11.5 % at 100 and 200 us/div), a long record compressed for its crop (1 ch 1 ms/div, 16 ms: no
-// gain, fresh pictures 96.6 % -> 87-88 %; 500 us/div, 8 ms, left raw with it), or a factor other than that of
+// Break it catches: the short slow record of Auto depth Extended read raw although its batch plays a crop of 78 % of
+// the record (1 ch 100 us/div: 351-352 records/s at k 15 against 321-323 raw on the DHO924S; 2 to 4 channels there
+// compress already), compressed with the switch off (then the whole record is played, which lost 2.3 % at
+// 100 us/div), a longer record compressed for its crop (1 and 2 ch 200 us/div, 3.2 ms: +-0 on the unit; 1 ch
+// 1 ms/div, 16 ms: no gain, fresh pictures 96.6 % -> 87-88 %; 500 us/div, 8 ms), or a factor other than that of
 // `k_for`.
 #[test]
 fn a_played_crop_compresses_the_short_slow_records() {
-    for (name, tdiv, channels) in [("1ch-100us", 100e-6, 1), ("1ch-200us", 200e-6, 1), ("2ch-200us", 200e-6, 2)] {
-        let m = view(tdiv, channels);
-        let (off, _, _) = plan(&m, false);
-        assert_eq!(off.compress, 1, "{name}: the switch off");
-        let (s, p, b) = plan(&m, true);
-        assert_eq!((p.memsel, s.compress), (100_000, 15), "{name}");
-        assert_eq!(Settings { compress: 1, ..s.clone() }, off, "{name}: only the factor");
-        let (n, _) = b.window.unwrap_or_else(|| panic!("{name}: compressed without its crop"));
-        assert!(n <= p.memsel - p.memsel / compress::CROP_LEFT_OUT_DIV, "{name}: {n} of {} points", p.memsel);
-        assert_eq!(seq::crop_ok(&b, &p), Ok(()), "{name}");
-    }
-    // a long record stays raw with the switch on too, although its batch would play a crop of 78 % at k 12 or 15
-    for (name, tdiv, channels) in [("1ch-500us", 500e-6, 1), ("1ch-1ms", 1e-3, 1), ("4ch-1ms", 1e-3, 4)] {
+    // 1 ch 100 us/div
+    let m = view(100e-6, 1);
+    let (off, _, _) = plan(&m, false);
+    assert_eq!(off.compress, 1, "the switch off");
+    let (s, p, b) = plan(&m, true);
+    assert_eq!((p.memsel, s.compress), (100_000, 15));
+    assert_eq!(Settings { compress: 1, ..s.clone() }, off, "only the factor");
+    let (n, _) = b.window.expect("compressed without its crop");
+    assert!(n <= p.memsel - p.memsel / compress::CROP_LEFT_OUT_DIV, "{n} of {} points", p.memsel);
+    assert_eq!(seq::crop_ok(&b, &p), Ok(()));
+    // a longer record stays raw with the switch on too, although its batch would play a crop of 78 % at k 12 or 15
+    let long = [
+        ("1ch-200us", 200e-6, 1),
+        ("2ch-200us", 200e-6, 2),
+        ("1ch-500us", 500e-6, 1),
+        ("1ch-1ms", 1e-3, 1),
+        ("4ch-1ms", 1e-3, 4),
+    ];
+    for (name, tdiv, channels) in long {
         let m = view(tdiv, channels);
         let (s, p, _) = plan(&m, true);
         assert_eq!((p.memsel, s.compress), (100_000, 1), "{name}");
@@ -168,7 +174,7 @@ fn a_cropped_frame_draws_the_screen_of_the_whole_one() {
     use crate::wave::Phosphor;
     let mut cropped = 0;
     for (name, tdiv, channels) in
-        [("1ch-10us", 10e-6, 1), ("4ch-10us", 10e-6, 4), ("1ch-100us", 100e-6, 1), ("2ch-200us", 200e-6, 2)]
+        [("1ch-10us", 10e-6, 1), ("4ch-10us", 10e-6, 4), ("1ch-100us", 100e-6, 1), ("2ch-100us", 100e-6, 2)]
     {
         let m = view(tdiv, channels);
         let (_, p, on) = plan(&m, true);
@@ -200,5 +206,5 @@ fn a_cropped_frame_draws_the_screen_of_the_whole_one() {
         cropped += 1;
     }
     // 4 ch 10 us/div: the screen and its margins fill the record of 35 k points, no crop
-    assert_eq!(cropped, 3, "1ch-10us, 1ch-100us and 2ch-200us are cropped");
+    assert_eq!(cropped, 3, "1ch-10us, 1ch-100us and 2ch-100us are cropped");
 }

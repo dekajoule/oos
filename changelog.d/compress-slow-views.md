@@ -1,8 +1,7 @@
 Changed:
 
-- CH1 alone at 100 us/div and 1 or 2 channels at 200 us/div (Auto memory depth Extended or a fixed 100 k depth) read
-  their records as min/max pairs of the played window (factor 15) instead of every sample: the batch then plays only
-  the screen and its margins, about 78 % of the record. One DHO924S at 1 channel, 100 us/div used 351-352 records/s
-  against 322 (+9 %, two runs); 200 us/div is not measured yet. 500 us/div and slower stay raw (at 1 ms/div the same
-  change gained nothing and showed fewer fresh pictures), and so do Dots On, `acq.play_window = off` and Auto depth
-  Screen, where the screen fills the record ([live compression](docs/fork/compress.md)).
+- CH1 alone at 100 us/div (Auto memory depth Extended or a fixed 100 k depth) reads its records as min/max pairs of
+  the played window (factor 15) instead of every sample: the batch then plays only the screen and its margins, about
+  78 % of the record. One DHO924S used 351-352 records/s there against 321-323 (+9 %, two runs). 200 us/div and
+  slower stay raw (cropped pairs gained nothing there on the same unit), and so do Dots On, `acq.play_window = off`
+  and Auto depth Screen, where the screen fills the record ([live compression](docs/fork/compress.md)).
