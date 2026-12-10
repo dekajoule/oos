@@ -306,6 +306,7 @@ fn state_text_round_trip() {
         staged: Some(Entry { build: "candidate".into(), sha256: [3; 32], len: 2048, release: None }),
         slot_owned: true,
         kexec_payload: Some(50_000_000),
+        recovery_id: Some(([4; 20], [1; 32])),
         event: "installed 20261105-170000".into(),
     };
     assert_eq!(State::parse(&s.text()), s);
@@ -706,7 +707,7 @@ fn releases_only_fails_closed_on_an_unreadable_settings_file() {
     std::fs::create_dir_all(dir.join("a-directory")).unwrap();
     std::fs::write(dir.join("on"), "update.releases_only = on\n").unwrap();
     std::fs::write(dir.join("off"), "# nothing\n").unwrap();
-    let at = |names: &[&str]| names.iter().map(|n| dir.join(n).display().to_string()).collect::<Vec<_>>().join(" ");
+    let at = |names: &[&str]| names.iter().map(|n| dir.join(n)).collect::<Vec<_>>();
     assert_eq!(releases_only_in(&at(&["missing", "off"])), Ok(false));
     assert_eq!(releases_only_in(&at(&["off", "on"])), Ok(true));
     assert_eq!(releases_only_in(&at(&["on", "missing"])), Ok(true));
@@ -714,6 +715,42 @@ fn releases_only_fails_closed_on_an_unreadable_settings_file() {
     assert!(e.contains("a-directory") && e.contains("refused"), "{}", e);
     assert!(releases_only_in(&at(&["on", "a-directory"])).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `update.releases_only` is read from the files oos-ui writes: /oos/system.conf with the data partition, the settings
+/// in RAM without it (no /oos/setups), and /oos/system.conf also then, so the switch fails closed.
+// Break it catches: the switch set on the scope while /oos is not mounted and an install that never sees it (the old
+// list of /etc and /oos only); the data partition asked by /oos instead of /oos/setups (a mount point is always
+// there); a switch in /oos/system.conf dropped when /oos is mounted but /oos/setups could not be made.
+#[test]
+fn releases_only_reads_the_settings_oos_ui_writes() {
+    let base = std::env::temp_dir().join(format!("oos-releases-only-root-{}", std::process::id()));
+    let on = "update.releases_only = on\n";
+    let case = |name: &str, setups: bool, files: &[(&str, &str)]| {
+        let root = base.join(name);
+        std::fs::create_dir_all(root.join("oos")).unwrap();
+        if setups {
+            std::fs::create_dir_all(root.join("oos/setups")).unwrap();
+        }
+        for (path, text) in files {
+            let f = root.join(path.trim_start_matches('/'));
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+        releases_only_in(&conf_files(&root))
+    };
+    let (image, data, ram) = (crate::CONF_IMAGE_PATH, crate::CONF_PATH, crate::CONF_TMP_PATH);
+    // with the data partition: /oos/system.conf, not a file in RAM
+    assert_eq!(case("data", true, &[(data, on)]), Ok(true));
+    assert_eq!(case("data-ram", true, &[(ram, on)]), Ok(false));
+    // without it (/oos there, /oos/setups not): the settings in RAM, and /oos/system.conf still
+    assert_eq!(case("ram", false, &[(ram, on)]), Ok(true));
+    assert_eq!(case("no-setups", false, &[(data, on)]), Ok(true));
+    // the image's default, overridden by the settings in RAM, read last
+    assert_eq!(case("image", false, &[(image, on)]), Ok(true));
+    assert_eq!(case("ram-last", false, &[(data, on), (ram, "update.releases_only = off\n")]), Ok(false));
+    assert_eq!(case("none", false, &[]), Ok(false));
+    std::fs::remove_dir_all(base).unwrap();
 }
 
 /// The first install from the stock system refuses a false release statement before the card is written (ADR 0106).
@@ -1195,4 +1232,5 @@ fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
     other.try_lock().expect("the save finished and the caller released the lock");
 }
 
+mod reconcile;
 mod staged;

@@ -12,7 +12,7 @@
 use oos_hal::bootcard::{self, Report, Source};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ const RETRY: Duration = Duration::from_secs(10);
 /// Starts reading the kernel log's card lines on a helper thread, when the board's card host is there (the scope;
 /// not a computer). `oos-ui` calls it at its start, so the lines are there before the page or the query asks.
 pub fn start() {
-    if host(Path::new(HOSTS), oos_hal::target::ACTIVE.card_controller).is_some() {
+    if bootcard::host(Path::new(HOSTS), oos_hal::target::ACTIVE.card_controller).is_some() {
         let _ = kernel_log();
     }
 }
@@ -157,29 +157,12 @@ fn keep_card_lines(r: impl BufRead) -> std::io::Result<String> {
     Ok(Vec::from(kept).join("\n"))
 }
 
-/// The host whose device is on `controller` (`.../fe320000.mmc/mmc_host/mmc0`): its name and its entry in `hosts`.
-fn host(hosts: &Path, controller: &str) -> Option<(String, PathBuf)> {
-    std::fs::read_dir(hosts).ok()?.flatten().find_map(|e| {
-        let on = oos_hal::target::on_card_controller(&std::fs::canonicalize(e.path()).ok()?, controller);
-        on.then(|| (e.file_name().to_string_lossy().into_owned(), e.path()))
-    })
-}
-
 fn read(hosts: &Path, debugfs: &Path, controller: &str, log: impl FnOnce() -> KernelLog) -> Report {
-    let Some((name, entry)) = host(hosts, controller) else { return Report::UNKNOWN };
-    let node = entry.join("device/of_node");
-    let max = node.is_dir().then(|| bootcard::dt_max(|p| node.join(p).exists()));
-    // `ios` is the state now: once it can be read it answers, also with the card off or a timing it does not name,
-    // never the log's older card. Without a mounted debugfs the file is not there and the read fails: the kernel log
-    // answers
-    if let Ok(ios) = std::fs::read_to_string(debugfs.join(&name).join("ios")) {
-        return bootcard::from_ios(&ios, max);
-    }
-    match log() {
-        KernelLog::Lines(lines) => bootcard::from_log(&lines, &name, max),
+    bootcard::read(hosts, debugfs, controller, |name, max| match log() {
+        KernelLog::Lines(lines) => bootcard::from_log(&lines, name, max),
         KernelLog::Pending => Report { max, source: Source::Pending, ..Report::UNKNOWN },
         KernelLog::Unreadable => Report { max, ..Report::UNKNOWN },
-    }
+    })
 }
 
 #[cfg(test)]

@@ -138,6 +138,9 @@ fn main() {
     let experimental = p.experimental();
     let foreign = p.foreign.clone();
     oos_hal::model::init(p);
+    // the floors of the live compression, read now so that a setting that is not a whole number is named at the
+    // start (ADR 0114), not when a view first compresses
+    let _ = board::policy::compress::floors();
     // another board (docs/porting.md): no hardware source, the demo signal instead
     let args: Vec<String> = match &foreign {
         Some(_) => args.iter().filter(|a| !matches!(a.as_str(), "--hw" | "--fpga-live" | "--afe")).cloned().collect(),

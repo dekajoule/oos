@@ -200,3 +200,91 @@ fn an_old_single_completion_cannot_stop_a_newer_request() {
     ui.step(0.05);
     assert_eq!(ui.m.run, RunState::Stop, "the current completion must stop its SINGLE");
 }
+
+// Break it catches: RUN after a STOP with the settings unchanged kept the identity of the run before, so a record of
+// that run reaching the queue after the release (the STOP's final read, a batch still in flight) passed for the first
+// record of the new run, and the measurements took it as a capture of it.
+#[test]
+fn a_run_with_unchanged_settings_takes_no_record_of_the_run_before() {
+    use super::{RunState, Source};
+    use crate::ui::{key, Ui};
+
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.step(0.05);
+    shared.lock().unwrap().queue.push_back(frame(ui.m.hw_stamp, 1));
+    ui.step(0.05);
+    let shown = |ui: &Ui| ui.meas_shown_frame().map(|(seq, _)| seq);
+    assert_eq!(shown(&ui), Some(1), "the record of the first run is shown");
+    let before = ui.m.hw_stamp;
+
+    ui.key(key::RUNSTOP);
+    ui.step(0.05);
+    assert_eq!(ui.m.run, RunState::Stop);
+    {
+        let mut g = shared.lock().unwrap();
+        g.final_ack = g.final_req;
+    }
+    ui.step(0.05);
+    assert_eq!(ui.m.hw_stamp, before, "STOP with nothing changed keeps the identity of its run");
+
+    ui.key(key::RUNSTOP);
+    ui.step(0.05);
+    assert_eq!(ui.m.run, RunState::Run);
+    assert_ne!(ui.m.hw_stamp, before, "RUN with the same settings must publish an identity of its own");
+    {
+        let g = shared.lock().unwrap();
+        assert!(!g.hold);
+        assert_eq!(g.stamp, ui.m.hw_stamp, "the identity is published with the release");
+    }
+
+    shared.lock().unwrap().queue.push_back(frame(before, 2));
+    ui.step(0.05);
+    assert_eq!(shown(&ui), Some(1), "a record of the run before was taken as one of the new run");
+
+    shared.lock().unwrap().queue.push_back(frame(ui.m.hw_stamp, 3));
+    ui.step(0.05);
+    assert_eq!(shown(&ui), Some(3), "the record of the new run must be taken");
+}
+
+// Break it catches: `:RUN` then `:MEASure:ITEM?` in one message after a STOP with the settings unchanged answered at
+// once from the stopped capture: the step had not taken the RUN yet, and nothing told the query that the next step
+// releases the hold under a new identity (`Source::hw_request_moved`). It waits for a capture of the new run.
+#[test]
+fn a_query_after_a_run_with_unchanged_settings_waits_for_a_capture_of_the_run() {
+    use super::{RunState, Source};
+    use crate::scpi::{Program, Scpi};
+    use crate::ui::{key, Ui};
+
+    crate::deepmeas::force(Some(false));
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = crate::model::tscales().iter().position(|&x| (x - 1e-6).abs() < 1e-9).unwrap();
+    ui.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c == 0);
+    ui.m.meas.clear();
+    ui.m.meas2.clear();
+    let (mut s, cv) = (Scpi::open(0), crate::gfx::Canvas::new(crate::ui::W, crate::ui::H));
+    let level =
+        |stamp, seq, v: f32| crate::board::Frame { ch: [vec![v; 12_500], vec![], vec![], vec![]], ..frame(stamp, seq) };
+    let answer = |a: Option<Vec<u8>>| String::from_utf8(a.expect("an answer")).unwrap().trim().parse::<f64>().unwrap();
+    ui.step(0.05);
+    shared.lock().unwrap().queue.push_back(level(ui.m.hw_stamp, 1, 0.5));
+    ui.step(0.05);
+    ui.key(key::RUNSTOP);
+    ui.step(0.05);
+    {
+        let mut g = shared.lock().unwrap();
+        g.final_ack = g.final_req;
+    }
+    ui.step(0.05);
+    assert_eq!(ui.m.run, RunState::Stop);
+    let mut query = Program::new(":RUN;:MEASure:ITEM? VMAX,CHANnel1");
+    let early = s.poll_program(&mut ui, &cv, &mut query).map(|a| String::from_utf8(a).unwrap());
+    assert!(early.is_none(), "answered on RUN from the capture of the run before: {early:?}");
+    ui.step(0.05);
+    assert!(s.poll_program(&mut ui, &cv, &mut query).is_none(), "no capture of the new run yet");
+    shared.lock().unwrap().queue.push_back(level(ui.m.hw_stamp, 2, 0.8));
+    ui.step(0.05);
+    assert!((answer(s.poll_program(&mut ui, &cv, &mut query)) - 0.8).abs() < 1e-3);
+    crate::deepmeas::force(None);
+}

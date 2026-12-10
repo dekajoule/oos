@@ -62,12 +62,12 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    (`oos-update boot`, before anything writes `recovery`).
 2. The state names the build (`kexec <build>`). The boot selection stays as it is: `recovery` still holds the running
    build.
-3. Its kernel and initramfs are loaded with `kexec_load` through kexec-tools (`/bin/kexec -c --dtb`, see "Another
-   device tree" below), with the new image's tree or, when it is the same, the running one; only a build without
-   kexec-tools uses `kexec_file_load`. That one puts the initramfs right behind the new kernel, low in memory, over
-   the loader's reserved ramdisk area and the GIC's tables: on the unit (2026-11-18) a 68 MB initramfs (a 48 MB
-   package) was dropped there and the started kernel found no root ("unknown-block(0,0)"); through kexec-tools the
-   same package installed. A second, uncompressed
+3. Its kernel and initramfs are loaded with `kexec_load` through kexec-tools (`/bin/kexec -c -i --dtb`, see "Another
+   device tree" below; `-i`: [no purgatory digest](#purgatory-digest)), with the new image's tree or, when it is the
+   same, the running one; only a build without kexec-tools uses `kexec_file_load`. That one puts the initramfs right
+   behind the new kernel, low in memory, over the loader's reserved ramdisk area and the GIC's tables: on the unit
+   (2026-11-18) a 68 MB initramfs (a 48 MB package) was dropped there and the started kernel found no root
+   ("unknown-block(0,0)"); through kexec-tools the same package installed. A second, uncompressed
    archive in the initramfs carries the package (`/oos-kexec.oosupd`), the key that verified it (`/oos-kexec.key`:
    the new build may trust other keys) and the device tree section the start runs with (`/oos-kexec.dt`); the command line gets `oos.kexec=install` and `initramfs_async=0`
    (the archive is unpacked before any driver probes). Under the update lock the start-up watcher and oos-ui are
@@ -100,8 +100,12 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    FPGA boot and acquisition whenever the kernel command line carries an accepted [install word](#install-word),
    including a failed install.
    The next ordinary start is the first trial start, confirmed or rolled back as for any trial. If
-   the install fails after it began writing, the previous build is written back at once. A package that fails its
-   check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed installs and
+   the install fails in its write of `recovery`, the previous build is written back at once. If recovery was written
+   and read back whole and only the state save after it failed, nothing is written back: the receiver settles the
+   install as the next ordinary start does (`kexec::staged::settle_failed_install`, which runs `reconcile`), keeps the complete image and the rollback
+   slot, and stock stays selected until an OOS start. Host-tested only, not yet verified on hardware. A package that
+   fails its check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed
+   installs and
    installs without a verified `OOSK` selection do not request the automatic restart. rcS ends every install start
    before the experimental ADC clock check, so neither a successful nor a failed install can leave a clock-trial
    marker. Acquisition stays off. The update log stays in RAM for diagnosis on the console. A restart that fails is
@@ -313,10 +317,16 @@ covers these lines too. Its public part is in `keys/release.pub`, apart from the
 page answers with the provenance on its second line, or 409 `REFUSED: <reason>`. From a USB stick, the dry run
 `oos-update install /mnt/usb/FILE` shows both lines before `--execute` writes anything.
 
-`update.releases_only = on` in `/oos/system.conf` takes only releases whose statement checks, from the web page and
+`update.releases_only = on` in the system settings takes only releases whose statement checks, from the web page and
 the shell; `oos-update install FILE --any-build` installs another signed package in spite of it. The switch is off by
 default and set by hand in a root shell (SSH): no menu, SCPI command or web page writes it. A settings file that is
-there but cannot be read refuses the install (it may hold the switch); a missing one counts as off.
+there but cannot be read refuses the install (it may hold the switch); a missing one counts as off. The files, in
+this order, the last line of the key winning: `/etc/oos/system.conf` (the image's defaults), `/oos/system.conf` whenever
+it is there, and, only without the data partition (`/oos/setups` is no directory, [network.md](network.md) 5), the
+settings in RAM, `/tmp/oos-system.conf`. `/oos/system.conf` counts also without `/oos/setups`, so the switch fails
+closed: with `/oos` mounted but `/oos/setups` missing (it could not be made on a full or read-only file system) a
+switch set there is not lost. `oos-conf`, for the scripts, reads `/oos/system.conf` only with the data partition, as
+oos-ui shows the settings.
 
 Host-tested (the statement's tests in `hal/src/update/release.rs`, `pack` and `verify` in
 `fpgad/tests/update_output.rs`); not yet run on a unit. A package built before the release job signs reads as "not a
@@ -377,6 +387,7 @@ and `--new-dt` write the image directly: then power-cycle to start it on trial.
 | `oos-update rollback [--execute]` | slot -> recovery (checked against its SHA-256 first), arm OOS |
 | `oos-update disarm` | early boot: restore stock selection without reading or changing update state; used by `oos-oneshot` after waiting up to ten seconds for the card node |
 | `oos-update confirm` | end a trial by hand (after stopping oos-ui for development, `/tmp/oos-ui.off`) |
+| `oos-update leave` | before another system takes over the card: the state forgets the installed build and the rollback image ([recovery check at start](#recovery-check-at-start)); nothing on the card changes, the boot selection and mode stay; refused while an update is on trial, under way by kexec or cut |
 | `oos-update mode persist` / `oneshot` | persist: OOS arms itself again after each confirmed start, and is selected for the next power-on at once; oneshot: stock is selected at once. The GUI has this as System > Boot mode |
 | `oos-update verify FILE` | signature, release statement and image check, anywhere (`--keys` only here and for card-file tests) |
 | `oos-update pack ...`, `keygen` | host side; `pack --release vX.Y.Z --attestation SHA256 --release-key FILE` adds the release statement |
@@ -405,6 +416,11 @@ trial rules. See [process memory containment](memory.md).
   instead.
 - All state changes take a lock (`/oos/update/state.lock`), so rcS, the watcher, the GUI job and a shell call never
   interleave.
+- The boot card's SDR104 trial ([boot.md](boot.md#the-sdr104-trial-receipt), opt-in with `boot.card_bus = sdr104`,
+  not yet verified on hardware) never mixes with an update: it starts only while no update is on trial, under way by
+  kexec or staged, only with the image the state names in `recovery`, and an install is refused in its start
+  (`oos.card=sdr104` on the command line). Its receipt (`/oos/update/cardmode`) is written under the same lock, and the
+  watcher judges its start by the card's timing as well.
 - Power off, restart and a rollback tap are refused while an update job runs. The panel's own power key cannot be refused.
 
 Install keeps the image in `recovery` as the rollback image only when it is confirmed or was put there by hand
@@ -424,14 +440,67 @@ hang leaves stock selected, one-shot mode leaves it selected after confirmation,
 in persist mode selects OOS for the trial image, through `arm_checked`. `oos-update arm` (`oos-boot-oos-again`) still
 selects a trial image by hand. Host-tested only, not yet verified on hardware.
 
+## Recovery check at start
+
+More than an update writes `recovery`: the install from the stock system (`gel-install`, which runs where /oos is
+not mounted and so cannot write the state), a card in a reader, another system. The state on /oos then still names
+the build it saw last. An ordinary start (no kexec word on the command line) checks it in `oos-update boot`, after the
+[reconciliation of a kexec install](#staged-handoff) and before the start is counted
+(`oos_hal::update::reconcile::recovery`). Only the state is written, never the card or the boot selection.
+
+- It does nothing while a kexec install or a staged candidate is pending (their reconciliation decides), while a
+  trial is open (`boot_started` compares the running build with it and drops a trial whose image was replaced), or
+  when the state tracks nothing.
+- The state records the loader id of the image an install or a rollback wrote, with that image's SHA-256
+  (`recovery-id`). When the header of `recovery` carries that id and the SHA-256 is still the installed build's, the
+  header is all it reads. The id covers the kernel, the initramfs with its build stamp (`/etc/oos-build`) and the
+  device tree: an installer that wrote the tracked build again finds it still tracked. A power-on that started this
+  image also had the loader check the id against the image ([its check](boot.md#image-refusal)); a kexec start
+  without an install word (the SDR104 card trial, a start from RAM) did not pass the loader, and then the header only
+  says what `recovery` begins with: a body damaged since is found by the loader at the next power-on, which then
+  starts stock.
+  Bytes outside the id (the load addresses in the first 32 header bytes, the rest of the header page, the padding) are
+  not compared; the state keeps the SHA-256 of the install, so a full `oos-update status` would then show the image
+  as untracked. OOS's own installers write a build's image unchanged: the `.GEL` carries the same signed package
+  (`boot/build-gel.py`).
+- Otherwise it hashes `recovery` once: the installed build records its id for the next starts; the rollback image
+  becomes the installed build (a rollback cut between its write and its state save, or a stick install that put the
+  rollback image back; with a trial open, a stick install that restored the rollback image is not checked here:
+  `boot_started` drops the trial and `recovery` stays untracked, also in `oos-update status`, which names `recovery`
+  by the installed build only); anything else, or no valid image, drops the installed build: `recovery` is untracked,
+  the last event says what was found (`oos-update status`, the log). The rollback image stays tracked, since a
+  rollback checks the slot's SHA-256 before it writes.
+- A rollback cut before it wrote `recovery` is reported and stays to be repeated (and open: `leave` refuses until
+  then); one cut over another image keeps its entries, and then every start hashes `recovery` again until the rollback
+  is repeated or another update runs.
+- A state from before `recovery-id` existed is hashed at its first start; the same build written again with other
+  bytes before that start is untracked.
+
+With no state at all (a first install from the stock system), `recovery` is untracked and the mode is one-shot until
+the first update over OOS: nothing here changes that. An untracked image has no build for the downgrade check, and an
+install keeps it in the rollback slot as `untracked-<sha>`.
+
+`oos-update leave` is for the way out: before another system that shares this card layout takes over, it drops the
+installed build and the rollback image from the state, so that neither the downgrade check nor a rollback acts on
+them when OOS starts again. It refuses while an update is on trial, under way by kexec or cut, changes nothing on the
+card, and keeps the mode and the boot selection; the next power-on starts what is selected. It also gives up the
+claim on the rollback slot that a cut staging leaves: data there without an image header is then refused by the next
+install, as any data OOS did not write. A rollback repeated after a cut between its write and its state save
+(`oos-update rollback --execute`, finding `recovery` already holding the rollback image) records the id and ends the
+cut event.
+
+Host-tested only, not yet verified on hardware. Learned from the behaviour of the fork's start-up reconciliation
+(yottabytesolutions/oos, v0.2.2); there the same check also follows a device tree its installer changes.
+
 ## Not covered
 
 - Rolling forward after a rollback: the failed image is not kept; install the package again.
 - Updating the stock loader, `trust`, the FPGA flash or the partition table: never part of an update.
 - A power cut during the slot write before `recovery` is written leaves the old image in `recovery`: harmless, run
   the install again.
-- The downgrade check only knows the state's `current`: with no state, an untracked image or after a rollback, any signed
-  build can be installed from the LAN without authentication. It still runs on trial.
+- The downgrade check only knows the state's `current`: with no state, an untracked image (also one the
+  [start found](#recovery-check-at-start) written outside an update) or after a rollback, any signed build can be
+  installed from the LAN without authentication. It still runs on trial.
 - **`--new-dt` has no safety net**, and neither has a direct install (`--no-kexec`, packages without `trial kexec`, the
   USB stick): a kernel that panics, hangs or cannot reach the SD card before rcS starts again with OOS selected on
   every power-on, and the card has to come out. Test such a change on a card you can take out first.
@@ -466,6 +535,12 @@ and put into its slot by the frame loop, which answers then; while one is parsed
    `/tmp/oos-update.log` after ~20 s past the start-up.
 4. Rollback test: `oos-update rollback --execute`, power-cycle, check the build in About.
 5. Time of `install` (two 31 MB writes plus read-back on the SD card) and of the upload over 100 Mbit.
+6. [Recovery check at start](#recovery-check-at-start): after a confirmed update, two more power-cycles add no
+   `update state:` line to `/tmp/oos-update.log` and keep `recovery-id` in `/oos/update/state` (no hashing). From the
+   stock system, `gel-install` another build with `--reinstall`; the next OOS start logs `update state: recovery no
+   longer holds build ...: untracked`, `oos-update status` shows recovery untracked and the rollback image kept. With
+   the same build, nothing is logged and the build stays tracked. `oos-update leave` on a confirmed build, then
+   `oos-update status`: both images untracked, boot magic and mode unchanged.
 
 ## Progress output
 
@@ -486,8 +561,10 @@ downgrade to a build before it), and with a signing key the new image does not t
 refuse installs that work. The ceiling bounds relocation work; it does not prove a deadline on every build.
 `hal/src/update/kexec/budget.rs` tests the boundary and the evidence equation.
 
-Measured on a DHO804 (2026-11-24) with a supervised watchdog: payload 89.1 MB, jump to first kernel message at most
-7.7 s, watchdog userspace open another 5.13 s later, hardware period 21.5 s.
+Measured in a contributor's fork on a DHO924S (2026-11-24, reported there, not verified here) with a supervised
+watchdog, without a UART: payload 89.1 MB, jump to first kernel message at most 7.7 s, watchdog userspace open another
+5.13 s later, hardware period 21.5 s. That fork had loaded with purgatory's digest skipped since 2026-11-15
+([below](#purgatory-digest)), so the measurement is inferred to be of such a load: its text does not name the option.
 The invariant is `last ping age + jump to first message + first message to takeover + 5 s <= watchdog period`.
 Allowing a 1 s last-ping age gives `1 + 7.7 + 5.13 + 5 = 18.83 s <= 21.5 s`, leaving 7.67 s before expiry.
 The 90 MiB ceiling is a growth guard just above that 89.1 MB, not a validated maximum.
@@ -509,7 +586,7 @@ The handoff (`hal/src/update/kexec/watchdog.rs`), only while the kicker `oos-wat
    |---|---|---|
    | 1 | the device was opened (step 1) | |
    | 2 | the watcher, oos-ui and its loop, the network links and the display stopped | oos-ui: TERM, then KILL, at most 5 s; the rest has no time limit of its own |
-   | 3 | `oos-board kexec-quiesce` (the FPGA link down) | no time limit of its own |
+   | 3 | `oos-board kexec-quiesce` (the FPGA link down) and the jump marker of the [kexec evidence](#kexec-evidence) (two fsyncs) | no time limit of its own |
    | 4 | `oos-data-close close` and the jump's own sync; right before `reboot(KEXEC)`, nothing in between | at most 7 s (stick 1 s, sync 3 s, remount 3 s), then the jump's sync, which has no limit of its own and after the close finds nothing to write |
 
    The longest gap with a time limit is the 7 s of the close, well below the kicker's 30 s timeout (`-T 30`), which
@@ -551,6 +628,88 @@ Before release, measure both same-tree and changed-tree starts, including shutdo
 Kernel, initramfs, DTB, CPU clock or shutdown changes require checking the 5 s margin again even below the ceiling.
 Do not raise the ceiling without that evidence. A watchdog reset requires recording its payload and lowering the
 ceiling below the failed size. `--no-kexec` skips the protective trial and is not an equivalent fallback.
+
+### Purgatory digest
+
+Every load through kexec-tools passes `-i` (`--no-checks`, `kexec::tool_args` in `hal/src/update/kexec.rs`): the kexec
+start of an update and the start of the boot card's SDR104 trial (`oos-update card`,
+[boot.md](boot.md#the-sdr104-trial-receipt)), which loads the running build from `recovery`. Without it, kexec-tools
+computes a SHA-256 over every segment at load time and its purgatory, the small program that runs between the jump and
+the new kernel, hashes them all again and loops forever on a mismatch; with `-i` it starts the kernel without that check
+(kexec-tools 2.0.32, the version `rootfs/deps.lock` pins: its manual names `-i` "no memory integrity checks", and its
+source skips the digest in purgatory; read from the source, not observed on a unit here). Purgatory runs with the MMU
+and the data cache off, so the hash of a payload near the ceiling is slow. The owner of a contributor's fork (published
+as release v0.2.2 on 2026-11-25) reported from 2026-11-15: four changed-tree kexec starts with the digest, at a payload
+of about 85 MB and with the watchdog running, were reset by the watchdog about 26 s after the jump, and the previous
+build came back; the same kernel with one harmless tree difference started with `-i`, and the fork has passed `-i` on
+every such load since. Reported by that fork, not verified here; how long the digest takes was not measured.
+
+The loads also pass `-d`, which makes kexec-tools print what it does; that output is kept, see [Kexec
+evidence](#kexec-evidence).
+
+What the digest would add is little: the package's signature and image hash are checked before the load, the kernel
+copies the segments into its own memory, and the started build of an update checks the signature again before it writes
+`recovery` (the whole package, or the header and the image it reads back from the rollback slot). The SDR104 trial has
+no such check after the jump: it loads the running build after checking the SHA-256 of `recovery` against the update
+state (`cardmode::running_image`), and that is all. A segment damaged between the load and the jump is no longer caught
+before the new kernel runs: such a start fails or hangs, or the receiver refuses the package; a kernel that does run may
+still mount /oos, and a staged handoff has written the rollback slot before the jump. `recovery` and the boot selection
+are untouched then, so a power-cycle (or the watchdog, when it runs) brings the running build back, as after any hang (a
+failed SDR104 trial: its receipt, [boot.md](boot.md#the-sdr104-trial-receipt)). The devices that write to memory on
+their own are stopped before the jump so that nothing damages them (step 3 of [Trial start by
+kexec](#trial-start-by-kexec)). The `kexec_file_load` path of a build without kexec-tools is not changed.
+
+### Kexec evidence
+
+A start that the watchdog resets, or that hangs between the jump and rcS, leaves no console to read. So the kexec start
+of an update keeps a small note on /oos for the next start (`hal/src/update/kexec/evidence.rs`; the idea is from the
+contributor's fork that kept such markers, the code is our own). `oos-update` writes it in four places:
+
+1. `begin`, once the package is checked and before the load: a new file `kexec-evidence.0`, with the build, the payload
+   (kernel, initrd and tree bytes) and the time. The older files move on (`.0` to `.1` to `.2`), the oldest goes.
+2. The load: the flags kexec-tools got (`-c -i -d` and `--mem-min`, not the paths and not the kernel command line), its
+   exit status and the tail of its output (`-d` makes it say what it does), then `load=ok` or `load=failed: ...`. The
+   lines of the output that carry the kernel command line (`command_line:`) or the paths of the loaded files (`dtb:`,
+   `initrd:`) are not kept: the command line can identify a scope, and people post these files.
+3. The jump marker, at the end of the board step (after the FPGA link is down), while /oos is still writable (it is
+   read only from the close on): the time, and the state of the watchdog handoff: `handed over` (the kicker paused,
+   `oos-update` pings), `kicker running, not handed over`, or `no kicker running`. The checkpoint ping 3, the close,
+   the last ping, the sync and the jump come after it, so the marker says "the start got this far", not "the jump
+   happened", and the close keeps its 7 s between the last two pings. The marker's own two fsyncs have no time limit,
+   like the teardown before them: they count in the time before ping 3, which has no limit of its own either.
+4. The line `arrived`, added by the started build in `oos-update boot` once its kernel reached rcS and found /oos
+   (only a build with this record writes it).
+
+A time is `unix=<s> up=<s since the kernel started> boot=<first 8 characters of the boot id>`; the scope has no battery
+clock, so `unix` can be 1970 and `up` and `boot` are what to read. `oos-update status` prints one line, `last kexec`,
+from the newest file, and System > Update a short form of it:
+
+| The file has | Read in | It says |
+|---|---|---|
+| `load=failed` | any | the load failed, nothing started |
+| no `jump` | any | loaded, the start ended before the jump; this build kept running |
+| `jump` and `arrived` | any | the new kernel reached rcS |
+| `jump`, no `arrived` | the boot that wrote it | the jump did not happen (or returned) |
+| `jump`, no `arrived` | a later boot | nothing was heard after the jump: a reset or hang, or a restart after a failed jump, or a build that does not write `arrived` |
+
+The note is bounded and never in the way. It is three files of at most 16 KiB, 48 KiB of files (the header cut to 24
+lines of 160 characters, the tool's output to what is left, from its end), each replaced in one step (temporary file,
+fsync, rename): with the one temporary file being written, 64 KiB are on the partition at most, and a cut in power
+leaves the old file or the new one. A reader (`oos-update status`, System > Update) takes only a regular file, never a
+link, and no more than twice the size of a file. Nothing is written when the update state is on /oos and /oos is not the mounted data partition (that
+directory is the initramfs' memory), and no directory is made for it. A write that fails is told on the console and
+nothing else: it does not refuse the start, does not stop the jump, and nothing is retried or waited for. It is a few
+small writes before the checkpoint ping 3, so the close keeps its 7 s limit.
+The SDR104 trial's start is not recorded. Known limit: the line `arrived` goes into the newest file that has a jump
+marker and no `arrived` yet; when a build without this record sits between the start that wrote the marker and the next
+build with it, that next build answers the older start's file.
+
+How this is known: the format, the bound, the rotation, the refusal without /oos and the failed write are host-tested
+(`hal/src/update/kexec/evidence.rs`, the order of marker and close in `hal/tests/data_close.rs`). `-d` only
+prints: in kexec-tools 2.0.32 (the version `rootfs/deps.lock` pins) it sets `kexec_debug`, which makes the tool print its
+steps, and `KEXEC_FILE_DEBUG` only for the `kexec_file_load` syscall, which these loads (`-c`, `kexec_load`) do not use;
+read from the source, not observed on a unit. Not verified on hardware: what the output contains, and that the marker and
+the `arrived` line are written in a real kexec start and a real reset.
 
 ## Staged handoff
 
