@@ -543,15 +543,22 @@ impl Ui {
             // the final-frame request of the next STOP, counted here so that a `*OPC?` taken with the STOP, before
             // this step sees it, waits for it (`OperationToken::Stop`)
             self.stop.final_req += 1;
-        }
-        if running && !self.seen.running && self.m.segments > 0 {
-            self.seg.n = 0;
-            self.history.recs.clear();
+            // Starting acquisition leaves playback, even if segmented recording was switched off. A record shown from
+            // it keeps no raw frame: STOP before a record of this run has nothing of its own to read again.
+            if self.history.pos.is_some() || self.seg.pos.is_some() {
+                if let Some(shown) = self.last[0].as_mut() {
+                    shown.raw = None;
+                }
+            }
             self.history.pos = None;
-            if hw_seg {
-                self.seg.run += 1;
-                (self.seg.pos, self.seg.view) = (None, None);
-                self.seg.times.clear();
+            (self.seg.pos, self.seg.view) = (None, None);
+            self.seg.times.clear();
+            if self.m.segments > 0 {
+                self.seg.n = 0;
+                self.history.recs.clear();
+                if hw_seg {
+                    self.seg.run += 1;
+                }
             }
         }
         // STOP of a deep record on pairs with raw deep measurements: the hardware reads the newest frame raw and
