@@ -1093,7 +1093,7 @@ host tests
 `drawpipe::tests::zoom::the_zoom_from_the_codes_equals_the_zoom_of_the_decoded_frame` (1, 2 and 4 channels, lines and
 Dots, integer and fractional zoom factors, the window at both ends of the record and at a delay of no whole sample,
 noisy and clipped signals; a dense zoom must take the codes path, a sparse one must not),
-`drawpipe::tests::zoom::the_workers_draw_the_zoom_from_the_codes_in_the_batchs_bands` (the helper alone and 1, 2 and
+`drawpipe::tests::zoom::the_workers_draw_the_zoom_from_the_codes_in_the_batch_bands` (the helper alone and 1, 2 and
 4 workers: no frame decoded for a dense zoom, both pictures equal to `draw_frame` on every frame, one band set a
 batch for main and zoom, no drawer's own set for lines, every charge back; a sparse zoom decodes and draws the same
 pictures), `drawpipe::tests::zoom::the_zoom_at_its_own_width_equals_the_decoded_zoom` (zoom pictures 640, 1001 and
