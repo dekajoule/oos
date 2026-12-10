@@ -475,13 +475,28 @@ fn install_locked(
         short(&new.build),
         old.as_ref().map_or("an untracked image".into(), |o| short(&o.build).to_string())
     );
-    st.save(state_path).map_err(io("writing the update state"))?;
+    save_installed(&st, state_path).map_err(io("writing the update state"))?;
     r.say("recovery written and read back");
     match card.arm_oos() {
         Ok(_) => r.say(format!("power-cycle the scope to start build {} (on trial)", short(&new.build))),
         Err(e) => r.say(format!("WARNING: {}; start OOS with oos-boot-oos-again", e)),
     }
     Ok(r)
+}
+
+/// The state save after recovery was written and read back. Tests make it fail (`FAIL_INSTALLED_SAVE`).
+fn save_installed(st: &State, state_path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_INSTALLED_SAVE.with(|f| f.replace(false)) {
+        return Err(std::io::Error::other("injected failure"));
+    }
+    st.save(state_path)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The next `save_installed` of this thread fails.
+    static FAIL_INSTALLED_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What a kexec start needs: kernel, initramfs (with the package or its signed header, key and device tree section

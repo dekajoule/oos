@@ -138,6 +138,11 @@ Starting OOS by hand then counts as a trial. The trial leaves stock selected if 
 by hand during the trial (`oos-boot-oos-again`). After a successful trial, persist mode selects OOS; one-shot mode
 does not, so stock stays selected unless you selected OOS by hand. When recovery has to be rewritten during rollback,
 stock is selected before writing and the previous OOS image can be selected after it is read back and verified.
+If the install that follows the kexec start fails, OOS reads the card to decide what to do, not the error text. A
+`recovery` image that was written and read back whole is kept, also when saving the update state failed afterwards:
+the rollback slot stays and the next start counts it as a trial. A write that did not finish is reconciled back: the
+previous build is written to `recovery` again. If the card cannot be read to settle this, nothing is changed and the
+next OOS start tries again. This is covered by host tests only; it has not been verified on a unit.
 Staged installs are host-tested only and still need unit validation.
 The transaction and interruption rules are in
 [the update reference](https://github.com/dekajoule/oos/blob/main/docs/update.md#staged-handoff).

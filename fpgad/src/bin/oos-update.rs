@@ -956,28 +956,8 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
             r.written
         }
         Err(e) => {
-            // a write that began names this build on trial: the previous image goes back, so the watcher of this start
-            // cannot confirm a damaged recovery
-            let st = State::load(p).unwrap_or_default();
-            let began = st.trial.is_some() && st.current.as_ref().is_some_and(|c| c.build.trim() == build.trim());
-            let mut reconciled = !began;
-            let back = if began && st.previous.is_some() {
-                match update::rollback(&mut c, p, "its install after the kexec start failed", true, None) {
-                    Ok(_) => {
-                        reconciled = true;
-                        "the previous build was written back, it starts at the next power-on".to_string()
-                    }
-                    Err(r) => {
-                        format!("writing the previous build back FAILED too ({}): the next power-on starts stock", r)
-                    }
-                }
-            } else {
-                "the next power-on starts the previous build (or stock in one-shot mode)".to_string()
-            };
-            let m = format!("Update {} ran when started by kexec, but its install failed: {}; {}", short, e, back);
-            if reconciled {
-                let _ = update::kexec_clear(p, &m);
-            }
+            // settled from the card, not from the error text (`kexec::staged::settle_failed_install`)
+            let m = kexec::staged::settle_failed_install(p, &short, &e, || Ok(c));
             notice(&m);
             // kept in RAM until the next start: what damaged it shows in the bytes
             tell(&format!("the handoff stays at {} until the next start", file));
