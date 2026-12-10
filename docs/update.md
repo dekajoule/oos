@@ -62,8 +62,8 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    (`oos-update boot`, before anything writes `recovery`).
 2. The state names the build (`kexec <build>`). The boot selection stays as it is: `recovery` still holds the running
    build.
-3. Its kernel and initramfs are loaded with `kexec_load` through kexec-tools (`/bin/kexec -c --dtb`, see "Another
-   device tree" below), with the new image's tree or, when it is the same, the running one; only a build without
+3. Its kernel and initramfs are loaded with `kexec_load` through kexec-tools (`/bin/kexec -c -i --dtb`, see "Another
+   device tree" below; `-i`: [no purgatory digest](#purgatory-digest)), with the new image's tree or, when it is the same, the running one; only a build without
    kexec-tools uses `kexec_file_load`. That one puts the initramfs right behind the new kernel, low in memory, over
    the loader's reserved ramdisk area and the GIC's tables: on the unit (2026-11-18) a 68 MB initramfs (a 48 MB
    package) was dropped there and the started kernel found no root ("unknown-block(0,0)"); through kexec-tools the
@@ -502,7 +502,8 @@ refuse installs that work. The ceiling bounds relocation work; it does not prove
 `hal/src/update/kexec/budget.rs` tests the boundary and the evidence equation.
 
 Measured on a DHO804 (2026-11-24) with a supervised watchdog: payload 89.1 MB, jump to first kernel message at most
-7.7 s, watchdog userspace open another 5.13 s later, hardware period 21.5 s.
+7.7 s, watchdog userspace open another 5.13 s later, hardware period 21.5 s. The start was loaded with purgatory's
+digest skipped (below); the timeline holds only for such a load.
 The invariant is `last ping age + jump to first message + first message to takeover + 5 s <= watchdog period`.
 Allowing a 1 s last-ping age gives `1 + 7.7 + 5.13 + 5 = 18.83 s <= 21.5 s`, leaving 7.67 s before expiry.
 The 90 MiB ceiling is a growth guard just above that 89.1 MB, not a validated maximum.
@@ -566,6 +567,28 @@ Before release, measure both same-tree and changed-tree starts, including shutdo
 Kernel, initramfs, DTB, CPU clock or shutdown changes require checking the 5 s margin again even below the ceiling.
 Do not raise the ceiling without that evidence. A watchdog reset requires recording its payload and lowering the
 ceiling below the failed size. `--no-kexec` skips the protective trial and is not an equivalent fallback.
+
+### Purgatory digest
+
+Every load through kexec-tools passes `-i` (`--no-checks`, `kexec::tool_args` in `hal/src/update/kexec.rs`). Without
+it, kexec-tools computes a SHA-256 over every segment at load time and its purgatory, the small program that runs
+between the jump and the new kernel, hashes them all again and loops forever on a mismatch; with `-i` it starts the
+kernel without that check (kexec-tools 2.0.32, the version `rootfs/deps.lock` pins: its manual names `-i` "no memory
+integrity checks", and its source skips the digest in purgatory; read from the source, not observed on a unit here).
+Purgatory runs with the MMU and the data cache off, so the hash of a payload near the ceiling is slow: in a
+contributor's fork (release v0.2.2, 2026-11-15) four changed-tree kexec starts with the digest, at a payload of
+about 85 MB and with the watchdog running, were reset by the watchdog about 26 s after the jump, and the previous build
+came back; the same kernel with one harmless tree difference started with `-i`, and the timeline above was measured
+that way. Reported from that fork, not yet verified on hardware here; how long the digest takes was not measured.
+
+What the digest would add is little: the package's signature and image hash are checked before the load, the kernel
+copies the segments into its own memory, and the started build checks the signature again before it writes anything
+(the whole package, or the header and the image it reads back from the rollback slot). A segment damaged between the
+load and the jump is no longer caught before the new kernel runs: such a start fails or hangs, or the receiver
+refuses the package. Nothing has been written then: `recovery` still holds the running build, so a power-cycle (or the
+watchdog, when it runs) brings it back, as after any hang. The devices that write to memory on their own are stopped
+before the jump so that nothing damages them (step 3 of [Trial start by kexec](#trial-start-by-kexec)). The
+`kexec_file_load` path of a build without kexec-tools is not changed.
 
 ## Staged handoff
 

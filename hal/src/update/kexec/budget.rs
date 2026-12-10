@@ -3,7 +3,7 @@
 
 //! Payload bound of a kexec start (docs/update.md, "Kexec payload and watchdog margin"). The ceiling is a growth guard
 //! a little above the payload the watchdog margin was measured with, not a measured maximum; the tests pin it to that
-//! documented evidence.
+//! documented evidence. That timeline was measured with purgatory's digest skipped, as `kexec::tool_args` does.
 
 /// Do not raise without a new unit measurement, including purgatory and shutdown.
 pub const MAX_PAYLOAD: usize = 90 << 20;

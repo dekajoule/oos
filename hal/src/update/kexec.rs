@@ -70,6 +70,25 @@ pub fn segments_from(log: &str) -> u64 {
     SEGMENTS_FROM.max((top + (16 << 20)).div_ceil(1 << 30) << 30)
 }
 
+/// The arguments of kexec-tools for a load with a tree (`load_with_tree`), the files in `dir`, the segments from
+/// `from` (`segments_from`). `-c`: `kexec_load` (kexec-tools 2.0.32 would take kexec_file_load and drop the tree without
+/// a word). `-i`: purgatory starts the kernel without hashing the segments first; with the caches off that hash of a
+/// payload near the ceiling outlasted the watchdog (docs/update.md, "Purgatory digest"). The package
+/// was verified before the load, and the started build verifies it again before it writes anything.
+pub fn tool_args(dir: &std::path::Path, from: u64, cmdline: &str) -> Vec<String> {
+    let p = |n: &str| dir.join(n).display().to_string();
+    vec![
+        "-c".into(),
+        "-i".into(),
+        format!("--mem-min=0x{:x}", from),
+        "-l".into(),
+        p("Image"),
+        format!("--initrd={}", p("initrd")),
+        format!("--dtb={}", p("tree.dtb")),
+        format!("--command-line={}", cmdline),
+    ]
+}
+
 /// The tree the running kernel got from the loader (or from the kexec start before).
 pub const RUNNING_TREE: &str = "/sys/firmware/fdt";
 /// Kernel command line word of a kexec start: `oos.kexec=install[,downgrade][,force]`.
@@ -276,8 +295,6 @@ mod sys {
         Ok(())
     }
 
-    /// Load kernel, initramfs and device tree for the next `start`, through kexec-tools (`kexec_load`, which takes a
-    /// tree; `-c`: kexec-tools 2.0.32 would take kexec_file_load and drop the tree without a word).
     /// The running kernel's log (klogctl), for `segments_from`.
     fn kernel_log() -> String {
         let mut b = vec![0u8; 1 << 20];
@@ -287,6 +304,8 @@ mod sys {
         String::from_utf8_lossy(&b).into_owned()
     }
 
+    /// Load kernel, initramfs and device tree for the next `start`, through kexec-tools (`kexec_load`, which takes a
+    /// tree), with the arguments of `tool_args`.
     pub fn load_with_tree(kernel: &[u8], initrd: &[u8], tree: &[u8], cmdline: &str) -> Result<(), String> {
         super::budget::load(kernel.len(), initrd.len(), tree.len(), || load_tree(kernel, initrd, tree, cmdline))
     }
@@ -299,18 +318,9 @@ mod sys {
             for (n, d) in [("Image", kernel), ("initrd", initrd), ("tree.dtb", tree)] {
                 std::fs::write(dir.join(n), d).map_err(|e| format!("{}: {}", n, e))?;
             }
-            let p = |n: &str| dir.join(n).display().to_string();
             let from = super::segments_from(&kernel_log());
             let o = std::process::Command::new(super::TOOL)
-                .args([
-                    "-c",
-                    &format!("--mem-min=0x{:x}", from),
-                    "-l",
-                    &p("Image"),
-                    &format!("--initrd={}", p("initrd")),
-                    &format!("--dtb={}", p("tree.dtb")),
-                    &format!("--command-line={}", cmdline),
-                ])
+                .args(super::tool_args(dir, from, cmdline))
                 .output()
                 .map_err(|e| format!("{}: {}", super::TOOL, e))?;
             if !o.status.success() {
@@ -448,6 +458,27 @@ mod tests {
         log.borrow_mut().clear();
         let e = jump(|| step("sync"), || Err("ping failed".into()), reboot);
         assert_eq!((e.as_str(), &log.borrow()[..]), ("ping failed", &["sync"][..]));
+    }
+
+    // Break it catches: a load through kexec-tools without `-i`, whose purgatory hashes the whole payload with the
+    // caches off before the new kernel starts (a watchdog reset at a payload near the ceiling, docs/update.md), or
+    // without `-c`, which drops the tree
+    #[test]
+    fn kexec_tools_loads_with_the_tree_and_without_the_purgatory_digest() {
+        let a = tool_args(std::path::Path::new("/tmp/oos-kexec"), 1 << 30, "console=ttyFIQ0 oos.kexec=install");
+        assert_eq!(
+            a,
+            [
+                "-c",
+                "-i",
+                "--mem-min=0x40000000",
+                "-l",
+                "/tmp/oos-kexec/Image",
+                "--initrd=/tmp/oos-kexec/initrd",
+                "--dtb=/tmp/oos-kexec/tree.dtb",
+                "--command-line=console=ttyFIQ0 oos.kexec=install",
+            ]
+        );
     }
 
     #[test]
