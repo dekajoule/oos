@@ -135,7 +135,7 @@ fn workers_draw(
 // main bands or the main picture into the zoom's, a second charge or a drawer's own set for the zoom, the bands taken
 // for Dots, a charge not given back; and a sparse zoom, which still decodes, drawing other pictures.
 #[test]
-fn the_workers_draw_the_zoom_from_the_codes_in_the_batchs_bands() {
+fn the_workers_draw_the_zoom_from_the_codes_in_the_batch_bands() {
     let dims = ((970, 448), (970, 200));
     let batches = 2;
     let (_, sig) = signals()[0];
