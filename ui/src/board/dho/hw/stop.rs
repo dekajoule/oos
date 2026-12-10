@@ -23,9 +23,6 @@ pub(super) const WAITS: &str = "RUN waits for the stopped run";
 pub(super) struct StopRun {
     /// the view (time per div, delay) last read for, and the stamp it was read under
     replayed: Option<((f64, f64), u64)>,
-    /// the stamp of the batch whose record the views are read again from (`Frame::captured`), written by the hold
-    /// where the batch read last is that record; None where the thread does not know it
-    captured: Option<u64>,
     pub(super) paused: bool,
     /// a RUN or SINGLE after this STOP had to wait (`gate`), and said so
     reported: bool,
@@ -144,17 +141,15 @@ impl StopRun {
         if armed.unconfirmed {
             return Ok(());
         }
-        let retained = last_read.filter(|(lb, _, count, ..)| {
-            armed.retained.as_ref().is_some_and(|(saved, _, slot)| saved == lb && *count > 0 && *slot == count - 1)
-        });
-        // the stamp its frames went to the screen with: the views read again from it keep it (#1038), also across a
-        // RUN that has read no batch yet (`last_read` None) while the record of the STOP before is still retained
-        self.captured = match retained {
-            Some((.., read_stamp, _)) => Some(*read_stamp),
-            None => self.captured.filter(|_| last_read.is_none() && armed.retained.is_some()),
-        };
-        let replay =
-            retained.filter(|(.., read_stamp, _)| *read_stamp == stamp).and_then(|(lb, lp, count, raw, _, origin)| {
+        let replay = last_read
+            .filter(|(lb, _, count, _, read_stamp, _)| {
+                *read_stamp == stamp
+                    && armed
+                        .retained
+                        .as_ref()
+                        .is_some_and(|(saved, _, slot, _)| saved == lb && *count > 0 && *slot == count - 1)
+            })
+            .and_then(|(lb, lp, count, raw, _, origin)| {
                 final_replay(lb, lp, *count, *raw, ahead, deep_want).map(|ds| (ds, *lp, *count, *origin))
             });
         let match_cores = lock(out).cores;
@@ -202,7 +197,7 @@ impl StopRun {
             g.final_ack = g.final_req;
         }
         match &armed.retained {
-            Some((lb, lp, idx)) if self.replayed != Some((v, stamp)) => {
+            Some((lb, lp, idx, captured)) if self.replayed != Some((v, stamp)) => {
                 // charged before the read: refused at the bound, nothing is read or decoded, the record before it
                 // stays and this view is not read yet: it is asked for again on a later pass, paced as an idle one
                 let Some(charge) = Kept::reserve() else {
@@ -217,9 +212,12 @@ impl StopRun {
                 *n += 1;
                 let m = lock(out).cores.then_some(cores);
                 // the stamp of the view asked for, and that of the record its samples are (`Frame::captured`)
-                let (captured, fixed_ti) = (self.captured, Some(ti));
-                let f =
-                    Frame { stamp, captured, fixed_ti, ..decode_with(&bytes[..fb.min(bytes.len())], &rb, lp, *n, m) };
+                let f = Frame {
+                    stamp,
+                    captured: Some(*captured),
+                    fixed_ti: Some(ti),
+                    ..decode_with(&bytes[..fb.min(bytes.len())], &rb, lp, *n, m)
+                };
                 // kept under the charge until the screen takes it; a failed read above gave the charge back. The view,
                 // the stamp or the STOP may have moved during the read: then nothing is kept
                 let mut g = lock(out);

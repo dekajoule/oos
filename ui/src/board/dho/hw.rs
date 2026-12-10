@@ -405,8 +405,6 @@ impl<P: port::Port> Loop<P> {
         }
         let Some((hold, final_req)) = self.hold_step(last_read.as_ref(), &req.want, stamp) else { return };
         if self.armed.unconfirmed {
-            // the batch read stays the one the STOP names once a retry confirms the disarm (`StopRun::hold`)
-            self.batch.fresh = last_read;
             self.clock.sleep_us(20_000);
             return;
         }

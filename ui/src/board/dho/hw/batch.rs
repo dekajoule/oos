@@ -118,7 +118,7 @@ impl BatchRun {
         unit_readings(state, bar, out, (b, &p, stamp), count, batch_ms);
         // hardware average: one frame, shown or not, the average cleared after a complete hold average
         let after = average(avg, (b, &p, count), self.dma.data(), bar);
-        armed.took(b, &p, count);
+        armed.took(b, &p, count, stamp);
         let fb = seq::frame_bytes(b, &p);
         // decode before taking the lock: the UI must not wait for 100 k-point conversions;
         // every recorded frame was read; in average mode only the newest goes to the screen

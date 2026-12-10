@@ -47,7 +47,10 @@ pub(super) struct Armed {
     pub(super) unconfirmed: bool,
     failed_disarms: u8,
     disarm_error: Option<seq::Error>,
-    pub(super) retained: Option<(Settings, hz::Params, u32)>,
+    /// the record a STOP reads its views again from: the settings and record it was read as, its ring slot, and the
+    /// stamp its batch went to the screen with (`Frame::captured`). The stamp is part of the record: it is set,
+    /// replaced and cleared with it, whatever the pass in between did.
+    pub(super) retained: Option<(Settings, hz::Params, u32, u64)>,
 }
 
 impl Armed {
@@ -63,12 +66,12 @@ impl Armed {
         &self.next.insert((settings, stamp)).0
     }
 
-    /// A batch of `count` frames of the settings `b`, record `p`, was read: its newest record in the ring for a
-    /// STOP's read again (`retained`, when there is one).
+    /// A batch of `count` frames of the settings `b`, record `p`, read under `stamp`: its newest record in the ring
+    /// for a STOP's read again (`retained`, when there is one), with that stamp.
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn took(&mut self, b: &Settings, p: &hz::Params, count: u32) {
+    pub(super) fn took(&mut self, b: &Settings, p: &hz::Params, count: u32, stamp: u64) {
         if count > 0 {
-            self.retained = Some((b.clone(), *p, count - 1));
+            self.retained = Some((b.clone(), *p, count - 1, stamp));
         }
     }
 
