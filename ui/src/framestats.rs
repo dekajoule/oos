@@ -35,6 +35,15 @@ pub fn needs_samples(k: Meas) -> bool {
     )
 }
 
+/// What min/max pairs keep of the signal: its maximum, minimum and peak-peak, and when the two extremes
+/// come. Every other measurement (the timing ones too: frequency, period, duty, widths, edges) reads the samples
+/// between, which a pair of a deep record spans many of: on its pairs it comes out wrong, not only the mean-type
+/// ones (`needs_samples`). Unit 2026-12-09: a 1 MHz square at 10 Mpts and 1 ms/div measured on pairs had no
+/// frequency, at 1 Mpts 1.02 to 1.07 MHz.
+pub fn pairs_keep(k: Meas) -> bool {
+    matches!(k, Meas::Vmax | Meas::Vmin | Meas::Vpp | Meas::TVmax | Meas::TVmin)
+}
+
 /// The measurements made per frame.
 pub const CHEAP: [Meas; 7] = [Meas::Vmax, Meas::Vmin, Meas::Vpp, Meas::Vavg, Meas::Vrms, Meas::StdDev, Meas::VrmsAc];
 

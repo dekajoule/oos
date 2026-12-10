@@ -520,3 +520,87 @@ fn a_value_kept_while_computing_keeps_the_stamp_of_its_capture() {
     assert!(u.measured.ch[0].valid, "the value before is kept while the new record is computing");
     assert_eq!(u.meas_bg.stamp, old, "the value kept is recorded under the stamp of the new settings");
 }
+
+/// A running hardware session, CH1 alone at 10 us/div with `meas` shown and the background measurement worker on,
+/// and a frame of CH1 for it: raw (a square of 40 samples a period) or the min/max pairs of the live compression (a
+/// square of 400 points a period, a frequency the signal does not have), `acq` points deep.
+fn compressed_session(meas: Vec<(Meas, WaveId)>) -> (Ui, crate::board::HwShared, impl Fn(u64, bool, usize) -> crate::board::Frame) {
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.run = RunState::Run;
+    ui.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c == 0);
+    (ui.m.meas, ui.m.meas2) = (meas, Vec::new());
+    ui.m.tscale = tscales().iter().position(|&t| (t as f64 - 10e-6).abs() < 1e-11).unwrap();
+    ui.measure_in_background();
+    let n = 40_000usize;
+    let dt = ui.m.time_per_div() as f64 * HDIV as f64 * 1.2 / n as f64;
+    let frame = move |seq: u64, envelope: bool, acq: usize| {
+        let period = if envelope { 400 } else { 40 };
+        let v: Vec<f32> = (0..n).map(|i| if i % period < period / 2 { -0.5 } else { 0.5 }).collect();
+        let basic = crate::board::BasicStats::of(&v);
+        crate::board::Frame {
+            seq,
+            dt,
+            pre: n / 2,
+            ch: [v, Vec::new(), Vec::new(), Vec::new()],
+            basic: [basic, Default::default(), Default::default(), Default::default()],
+            envelope,
+            acq: (1.0 / dt, acq),
+            ..Default::default()
+        }
+    };
+    (ui, shared, frame)
+}
+
+/// Break it catches (unit 2026-12-09, a 1 MHz square at 1 Mpts and 1 ms/div): the background worker took the record
+/// shown when it was free, and while a raw record's request was still open that was a held pair record of the live
+/// compression (`meas_poll` checked `deepmeas::hold` only). Its pairs' frequency replaced the raw record's:
+/// `:MEASure:ITEM? FREQ` answered 1.02 to 1.07 MHz, or 9.9E37, two queries in three.
+#[test]
+fn the_background_worker_never_measures_a_held_compressed_pair_record() {
+    let (mut ui, shared, frame) = compressed_session(vec![(Meas::Freq, WaveId::Ch(0))]);
+    let settle = |ui: &mut Ui| {
+        for _ in 0..3 {
+            ui.step(0.02);
+            ui.meas_settle_background();
+        }
+    };
+    shared.lock().unwrap().queue.push_back(frame(1, false, 100_000));
+    settle(&mut ui);
+    let raw = ui.meas(0, Meas::Freq);
+    let dt = ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.dt;
+    assert!((raw * 40.0 * dt - 1.0).abs() < 1e-3, "the raw record's frequency: {raw}");
+    for seq in 2..5 {
+        shared.lock().unwrap().queue.push_back(frame(seq, true, 100_000));
+        ui.step(0.02);
+        assert!(crate::compress::hold(&ui.m, ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame)));
+        // a raw record's request still open when the worker comes free (it was busy when that record came)
+        ui.meas_bg.want = true;
+        settle(&mut ui);
+        let held = ui.meas(0, Meas::Freq);
+        assert!((held / raw - 1.0).abs() < 1e-9, "pair record {seq} measured in place of the raw one: {held}");
+    }
+}
+
+/// Break it catches (unit 2026-12-09, a 1 MHz square at 10 Mpts and 1 ms/div, a Frequency row alone): no raw deep
+/// reads were asked for (`deepmeas::want` looked for a mean-type row only), the frequency was measured on the record's
+/// min/max pairs, and it had no value on the screen either. A Frequency row now asks for the raw window; without one
+/// the pairs answer only what they keep (`framestats::pairs_keep`): no frequency rather than a wrong one.
+#[test]
+fn a_frequency_row_asks_for_raw_deep_reads_and_deep_pairs_give_no_frequency() {
+    crate::deepmeas::force(Some(true));
+    let (mut ui, _shared, frame) = compressed_session(vec![(Meas::Freq, WaveId::Ch(0))]);
+    assert!(crate::deepmeas::want(&ui.m).is_some(), "a Frequency row needs samples");
+    ui.m.meas = vec![(Meas::Vpp, WaveId::Ch(0)), (Meas::Vmax, WaveId::Ch(0))];
+    assert!(crate::deepmeas::want(&ui.m).is_none(), "Pk-pk and Max come from the pairs");
+    // a 10 M record's pairs shown, no raw window asked for
+    let f = Arc::new(frame(1, true, 10_000_000));
+    let span = f.ch[0].len() as f64 * f.dt;
+    ui.last[0] = Some(crate::wave::to_record(&f, &ui.m, 3600, span, -span / 2.0));
+    ui.measure_last();
+    ui.meas_settle_background();
+    assert!(ui.meas(0, Meas::Freq).is_nan(), "a frequency of the pairs: {}", ui.meas(0, Meas::Freq));
+    assert!(ui.meas(0, Meas::Period).is_nan() && ui.meas(0, Meas::PDuty).is_nan());
+    assert!((ui.meas(0, Meas::Vpp) - 1.0).abs() < 1e-3, "Pk-pk of the pairs: {}", ui.meas(0, Meas::Vpp));
+    crate::deepmeas::force(None);
+}
