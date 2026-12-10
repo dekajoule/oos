@@ -912,9 +912,7 @@ mod imp {
                 let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let dir = std::env::temp_dir().join(format!("oos-gpu-start-{}-{}", std::process::id(), n));
                 std::fs::create_dir_all(&dir).unwrap();
-                let go = std::ffi::CString::new(dir.join("go").into_os_string().into_encoded_bytes()).unwrap();
-                // SAFETY: a valid C string
-                assert_eq!(unsafe { libc::mkfifo(go.as_ptr(), 0o600) }, 0);
+                assert!(Command::new("mkfifo").arg(dir.join("go")).status().unwrap().success());
                 let d = DoneMsg { magic: MAGIC, kind: K_DONE, status, ..DoneMsg::default() };
                 std::fs::write(dir.join("reply"), bytes(&d)).unwrap();
                 Fake { dir }
@@ -946,9 +944,8 @@ mod imp {
         const SILENT: &str = "exec sleep 1000";
 
         fn gone(pid: libc::pid_t) -> bool {
-            // SAFETY: signal 0 only checks; a reaped child is no process any more
-            let r = unsafe { libc::kill(pid, 0) };
-            r != 0
+            // a reaped child leaves no entry, a zombie still has one
+            !std::path::Path::new(&format!("/proc/{}", pid)).exists()
         }
 
         fn failed(s: Started) -> String {
