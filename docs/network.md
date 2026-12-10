@@ -200,8 +200,8 @@ until it has run on a unit ([ADR 0102](adr/system/0102-hislip-on-the-scope-is-a-
 and USB network is off until it has run on more units (ADR 0010). A service
 switched off closes its port at once, with the connections on it. Switching off the web remote also takes away the
 update page: an update then comes from a USB stick. SSH is the only shell on the network: `rcS` starts it at power-on
-(`/bin/oos-ssh`, which reads `remote.ssh` from `/oos/system.conf`), and oos-ui starts or stops it when its switch
-changes. There is no telnet (ADR 0054): an image of this version starts no `telnetd`, nothing listens on port 23,
+(`/bin/oos-ssh`, which reads `remote.ssh` from the system settings, section 6), and oos-ui starts or stops it when its
+switch changes. There is no telnet (ADR 0054): an image of this version starts no `telnetd`, nothing listens on port 23,
 and the image's busybox has no `telnetd` (ADR 0078); a `remote.telnet` line that an earlier version wrote is read
 without a complaint and left out when the file is written again. The serial console (UART2) keeps its shell without a login.
 
@@ -305,7 +305,10 @@ on the scope, the host name in the DHCP request.
 ## 5. `/oos/system.conf`
 
 `key = value` lines, written by oos-ui when a setting changes (one step, then a sync: the scope is switched off at the
-mains). Without `/oos` the file is `/tmp/oos-system.conf` and is lost at power-off. A value that does not parse keeps
+mains). Without `/oos` (no data partition, or one `oos-mount-data` left unmounted because `e2fsck` failed, e.g. after
+a power cut during a write) the file is `/tmp/oos-system.conf` and is lost at power-off; the scripts of the image read
+that file then (`oos-conf`, section 6), so SSH and the firewall follow what is set on the screen. A start without
+`/oos` begins with the image defaults: `/tmp` is empty at power-on. A value that does not parse keeps
 its default and is named in `/tmp/oos-ui.log`; lines of other keys stay in the file. In the lists `features.off` and
 `decoders.off` a word that starts with `#` is no id: it is left out and named in the log, the other words stand
 (written out after its space it would start a comment).
@@ -336,7 +339,11 @@ usb.net = off                 # the rear USB port as a network link (usb-device.
 
 Three keys of the system settings that rcS reads before the network comes up (`oos-conf`). Each one is looked up in
 `/etc/oos/system.conf` first (the defaults of an image built for one unit: `OOS_UNIT`, docs/models.md 4.2), then in
-`/oos/system.conf`; the last line wins, also one with an empty value. oos-ui keeps these lines when it writes the file.
+the file oos-ui writes: `/oos/system.conf` when the data partition is mounted (`/oos/setups` is a directory, the test
+of the scripts and of oos-ui), else the settings in RAM, `/tmp/oos-system.conf` (section 5). The last line wins, also
+one with an empty value. oos-ui keeps these lines when it writes the file. Every script of the image reads the system
+settings through `oos-conf`; the update reads `update.releases_only` by the same rule, but keeps `/oos/system.conf`
+without the data partition too, so that the switch fails closed ([update.md](update.md#release-statement)).
 Without `/etc/oos/system.conf` and without the keys everything is as before. The same image default applies to the keys
 of section 5 (oos-ui and rcS read it first), so a unit image can ship `remote.ssh = on`: SSH at power-on without a
 setting on the scope.
@@ -423,7 +430,8 @@ network loaded, `onlink4` and `onlink6` holding exactly the unit's networks, on-
 ones not, the web remote and SCPI answering from the LAN, `watch` following a route added and removed, and the
 unit's explicit list giving the ruleset it gave before. Not verified on hardware otherwise. Verified on the host:
 the ruleset loads into a Linux kernel with the
-static `nft` (arm64 container), `oos-conf` and `oos-mac` under busybox, the address lists of oos-ui and its check
+static `nft` (arm64 container), `oos-conf` and `oos-mac` under busybox, the files `oos-conf` reads with and without
+the data partition (`tools/tests/test_oos_conf.py`), the address lists of oos-ui and its check
 without a list against a list of interfaces given by the test (`netacl` tests),
 the Allowed row: shown, refused, written and read back (`ui::remote::tests`, `sysconf::tests`); a change followed by
 the web server and SCPI without a restart, an SCPI connection from outside the new list closed (`http::tests`,
@@ -442,6 +450,8 @@ zlib, installed as `/bin/sftp-server`, the path Dropbear is built with). Version
 after the firewall, in the background, and oos-ui restarts or stops it when a setting changes. Log: `/tmp/oos-ssh.log`.
 
 **When it listens.** Only with `remote.ssh = on`, a non-empty `net.allow` (section 6) and the firewall table loaded.
+The keys are read through `oos-conf` (section 6): without the data partition from the settings in RAM, so the switch
+and Allowed set on the screen count there too, until power-off (verified on the host only, not yet on hardware).
 Without `net.allow`, or when `nft` refused the ruleset, port 22 stays closed (state `off: needs net.allow`,
 `off: firewall not loaded`), so SSH never opens to a network that was not named. Remote services > Allowed sets the
 list (section 6) and SSH follows it at once when its switch is on: a list set starts the listener after the firewall

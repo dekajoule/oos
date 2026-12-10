@@ -1,4 +1,4 @@
-# ADR 0115: a played crop lets a short slow record compress
+# ADR 0116: a played crop lets a short slow record compress
 
 - Status: proposed
 - Date: 2026-12-10

@@ -367,8 +367,9 @@ fn run_after_stop_takes_no_frame_from_before() {
     ui.m.run = RunState::Run;
     ui.step(0.05);
     assert_eq!(seq(&ui), Some(2), "a frame acquired before the RUN became the first record of the run");
-    // what the thread acquires after the RUN is taken
-    shared.lock().unwrap().queue.push_back(frame(4));
+    // what the thread acquires after the RUN, under the identity the RUN published, is taken
+    let run = ui.m.hw_stamp;
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp: run, ..frame(4) });
     ui.step(0.05);
     assert_eq!(seq(&ui), Some(4));
     crate::deepmeas::force(None);

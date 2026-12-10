@@ -64,8 +64,13 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   accepted capture; the raw record of the STOP comes back with the next view read as pairs. Screen measures the part
   of the displayed raw record within the view; Full record measures the accepted capture. A
   view adds nothing to the statistics (`stop_reads_the_record_again_without_counting_it`); a time base or delay change
-  clears them, as every setting does. RUN restores the accepted capture before releasing the STOP pair. Clear
-  discards it; history uses its own record. A view read again goes to the screen with the view and the settings stamp
+  clears them, as every setting does. RUN restores the accepted capture before releasing the STOP pair. The release
+  is a new acquisition also with the settings unchanged: `Source::hw_hold` moves the settings stamp with it, under
+  the same lock, so a record of the run before that reaches the queue after the release (the final read of the STOP,
+  a batch in flight) is dropped by the thread and by the screen, not taken as the first record of the new run; a
+  measurement query in RUN before the step took it (`:RUN;:MEASure:ITEM?`) waits for a capture of the new run
+  (`Source::hw_request_moved`; host only, not yet verified on the unit). Clear discards it; history uses its own
+  record. A view read again goes to the screen with the view and the settings stamp
   it was read for: the thread keeps it only while the STOP, the view and the stamp are still the screen's after the
   read, and the screen takes it only for the view and stamp it holds; one of an older stamp is dropped and the view
   shown is read again (`a_stop_view_read_while_the_screen_moved_on_is_not_kept`). One of the current stamp for another
@@ -94,6 +99,15 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   held after a Clear in STOP; RUN releases it.
 - `ui/src/ui/stop_tests.rs` `run_after_stop_takes_no_frame_from_before`: a frame queued in STOP (the batch in
   progress) is not the first record of the next RUN; the first frame after the RUN is.
+- `ui/src/wave/identity_tests.rs` `a_run_with_unchanged_settings_takes_no_record_of_the_run_before`: STOP and RUN
+  with nothing changed; the RUN publishes a stamp of its own with the release, a record of the run before queued
+  after it is not shown, the first one of the new run is.
+- `ui/src/wave/identity_tests.rs` `a_query_after_a_run_with_unchanged_settings_waits_for_a_capture_of_the_run`:
+  `:RUN;:MEASure:ITEM?` after such a STOP parks until a record of the new run comes, then answers it.
+- `ui/src/board/dho/hw/stop_tests.rs` `a_final_read_ended_after_a_run_with_unchanged_settings_or_a_clear_is_not_queued`:
+  the production loop on the simulated unit; while the thread reads the STOP's newest frame once more raw, the screen
+  releases the hold with the same settings, or clears; that frame is not queued, and the read answers the STOP it was
+  made for.
 - `ui/src/board/dho/hw/tests.rs` `final_replay_at_stop`: replay only for a compressed deep batch whose newest frame is not
   raw, nothing armed ahead, deep measurements on; with prearm on, such a batch is not armed ahead, so the replay
   stays possible; prearm stays for shallow records and without deep measurements.

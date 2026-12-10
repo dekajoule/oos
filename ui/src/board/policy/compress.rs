@@ -85,7 +85,7 @@ pub const CROP_RECORD_MAX_NS: u64 = 2_000_000;
 ///   `CROP_RECORD_MAX_NS` (`record_ns`). The FPGA plays every sample of what it reads, pairs or not, and the losses
 ///   above were of the whole record played: the crop cut 1 ch 10 us/div from 100 k to 78 k samples and raised the
 ///   records used a second from 973 to 1,236 (DHO924S, 2026-12-09); cropped at k 15, 1 ch 100 us/div rose from 322
-///   to 351-352, 1 ms/div gained nothing (2026-12-10, ADR 0115).
+///   to 351-352, 1 ms/div gained nothing (2026-12-10, ADR 0116).
 pub fn gains(raw_bytes_per_s: u64, memsel: u32, played: u32, record_ns: u64) -> bool {
     let left_out = memsel.saturating_sub(played);
     raw_bytes_per_s > READ_BOUND_BYTES_PER_S

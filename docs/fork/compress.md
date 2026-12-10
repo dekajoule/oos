@@ -159,7 +159,7 @@ The FPGA plays every sample it reads, pairs or not (assumed from the played wind
 of the whole record played. With the played window on (the default, ADR 0113) a batch of 1 ch 100 us/div or 1 ms/div
 at Auto depth Extended plays the screen and its margins, 78 k of the 100 k samples (`crop`); at 1 ch 10 us/div the same
 share left out raised the records used a second by 27 % (973 -> 1,236, DHO924S, 2026-12-09; +20 % on a DHO804, "Played
-window" below). Since [ADR 0115](../adr/hardware/0115-a-played-crop-lets-a-short-slow-record-compress.md) `gains`
+window" below). Since [ADR 0116](../adr/hardware/0116-a-played-crop-lets-a-short-slow-record-compress.md) `gains`
 also admits a batch whose played crop leaves out at least an eighth of its record (`CROP_LEFT_OUT_DIV`) when the record
 lasts at most 2 ms (`CROP_RECORD_MAX_NS`).
 
@@ -356,7 +356,7 @@ off.
 | fall-backs (step 8) | unit, a DHO804, 2026-11-13 (fork round 8): `compress k 1` in Peak, Average, HiRes, AC, 20 MHz, trigger AC/LF reject, zoom, FFT, decoder, spectrum, mask, zone, segments, XY, Single |
 | played window (`acq.play_window`) | unit, the DHO924S, 2026-12-09, RAM build at the head of #1022, off against on: 1 ch 10 us/div 973 -> 1,236 records used/s (x1.27), no crop refused, STOP and Single as with the switch off, 4 ch 10 us/div level (585 -> 584); a DHO804 (co-maintainer): 1 ch 10 us/div +20 %, no view slower; 1 ch 100 us/div and 1 ms/div, long runs, other depths and delays: not measured |
 | default on with this tree's code (DHO924S) | unit 2026-12-08 at head 05b4662ca: gains from 5 to 50 us/div and at 1 ms/div 1 M, losses at 100 and 200 us/div ("Where it gains"); the `gains` rule that leaves those raw: not yet verified on hardware |
-| a played crop gains (ADR 0115) | unit, DHO924S 2026-12-10, two runs each, cropped at k 15 against main raw: 1 ch 100 us/div 351/352 against 321-323 (+9 %; 354/355 in the first form), 1 ch 200 us/div 163/161 against 161/161 (+-0), 1 ch 1 ms/div 46/45 against 46 with fresh pictures 96.6 % -> 87-88 % (hence `CROP_RECORD_MAX_NS` = 2 ms; with a bound, 1 ms/div k 1, 46, 96.6-96.8 %); 1 ch 10 us/div, 4 ch 10 us/div, 1 ch 1 us/div unchanged. The fine time base and a delay at 100 us/div: assumed, not yet verified on hardware |
+| a played crop gains (ADR 0116) | unit, DHO924S 2026-12-10, two runs each, cropped at k 15 against main raw: 1 ch 100 us/div 351/352 against 321-323 (+9 %; 354/355 in the first form), 1 ch 200 us/div 163/161 against 161/161 (+-0), 1 ch 1 ms/div 46/45 against 46 with fresh pictures 96.6 % -> 87-88 % (hence `CROP_RECORD_MAX_NS` = 2 ms; with a bound, 1 ms/div k 1, 46, 96.6-96.8 %); 1 ch 10 us/div, 4 ch 10 us/div, 1 ch 1 us/div unchanged. The fine time base and a delay at 100 us/div: assumed, not yet verified on hardware |
 | floor 3 for short records (`K_MIN`) | unit, DHO924S 2026-12-09, main 900ebbe48 with #1022 and this change's key, `acq.play_window = on`, Display Auto: 1 ch 1 us/div k 3 7,957 records/s, k 1 6,706 (main 6,763, the fork 8,503), Dots On raw 5,739 (main 5,923); 1 ch 100 us/div k 1, 322. Not measured: 2 and 4 ch, other time bases, the played window off, a second unit (DHO804) |
 
 ## Host tests

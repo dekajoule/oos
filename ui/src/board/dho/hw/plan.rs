@@ -255,6 +255,101 @@ pub(super) const SETTLE: u32 = 8;
 #[cfg(any(target_os = "linux", test))]
 const FEW_16: u64 = 64;
 
+/// The least time of each window of the lock's trial (`ReadCost::split`, `Trial`), in us: some sixteen steps, as many
+/// reads locked, a few hundred records at the slowest view it is run for.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const TRIAL_US: u64 = 500_000;
+
+/// Reads at the start of each window of the lock's trial that are not counted: batches admitted before the switch
+/// (one armed ahead, one in the workers' hands) still run the way before it.
+#[cfg(any(target_os = "linux", test))]
+const TRIAL_LEAD: u32 = 2;
+
+/// The longest time between two reads of the lock's trial (us) that counts: a STOP, a pause of the trigger or a
+/// reconfiguration in between would count as reads that brought nothing, so the window starts again after it. Some six
+/// steps, above the longest read a view of the trial takes either way.
+#[cfg(any(target_os = "linux", test))]
+const TRIAL_GAP_US: u64 = 200_000;
+
+/// How long the free run goes on after its window's records are counted before its late pictures are (us): a batch read
+/// at the window's end is drawn and merged, or makes its step late, in the steps after its read (the held step, the
+/// drawing), and the screen counts that step only then (`stages::Pictures`, the frame loop). Some three steps.
+#[cfg(any(target_os = "linux", test))]
+const TRIAL_DRAIN_US: u64 = 100_000;
+
+/// The share of the free run's records a second the lock must read to stay on after its trial (`ReadCost::split`):
+/// the 3 % agreed for the lock per view (the release check of 2026-12-10).
+#[cfg(any(target_os = "linux", test))]
+const LOCK_KEEPS: (u64, u64) = (97, 100);
+
+/// The most late pictures (`stages::Picture::Late`: a step kept while the workers held a batch not yet drawn) of the
+/// screen's steps the free run may show in its window to win the trial (`ReadCost::trial_read`): 2 % of them, the
+/// gate's limit, but at least one. 2 % is less than one below fifty steps, so a window of half a second (some seventeen
+/// steps) allows exactly one late picture; the 2 % applies only to a longer window (slow reads, a faster screen). Main
+/// before the lock showed 0.8 to 1 % at 4 ch 1 us/div: one in a window now and then, two rarely. 4 ch 10 us/div on the
+/// DHO924S (2026-12-10, the first head of this rule) went free at 752 records a second against 670 locked, with 33.9 %
+/// of its pictures late against none locked.
+#[cfg(any(target_os = "linux", test))]
+const LATE_MOST: (u64, u64) = (2, 100);
+
+/// One window of the lock's trial: its reads and when the last one was taken, and from the `TRIAL_LEAD`-th on the
+/// time, the records the screen was given and the screen's pictures then.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Window {
+    reads: u32,
+    last_us: u64,
+    from_us: u64,
+    records: u64,
+    pictures: (u64, u64),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Window {
+    /// A batch of `records` given to the screen at `now_us`, the screen's pictures `pictures` then: once the window
+    /// spans `TRIAL_US` and `SETTLE` counted batches, its records a second (thousandths), else None. After a gap of
+    /// more than `TRIAL_GAP_US` since the batch before it starts again.
+    fn add(&mut self, now_us: u64, records: u32, pictures: (u64, u64)) -> Option<u64> {
+        if self.reads > 0 && now_us.saturating_sub(self.last_us) > TRIAL_GAP_US {
+            *self = Window::default();
+        }
+        (self.reads, self.last_us) = (self.reads + 1, now_us);
+        if self.reads <= TRIAL_LEAD {
+            (self.from_us, self.pictures) = (now_us, pictures);
+            return None;
+        }
+        self.records += records as u64;
+        let us = now_us.saturating_sub(self.from_us);
+        (us >= TRIAL_US && self.reads >= TRIAL_LEAD + SETTLE).then(|| self.records * 1_000_000_000 / us)
+    }
+}
+
+/// Whether the screen's late pictures from `from` to `to` (`stages::Pictures::late_of`: late, every step) are within
+/// `LATE_MOST` of its steps: at most the larger of one and 2 % of them.
+#[cfg(any(target_os = "linux", test))]
+fn on_time(from: (u64, u64), to: (u64, u64)) -> bool {
+    let (late, steps) = (to.0.saturating_sub(from.0), to.1.saturating_sub(from.1));
+    late <= (steps * LATE_MOST.0 / LATE_MOST.1).max(1)
+}
+
+/// The lock's trial under the settings measured last (`ReadCost::split`): none, a window locked, then a window with the
+/// lock off (after the locked one's records a second, thousandths), then the free run going on until `TRIAL_DRAIN_US`
+/// after that window (both rates, the screen's pictures at the free window's start, and the time).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Trial {
+    #[default]
+    None,
+    Locked(Window),
+    Free(Window, u64),
+    Drain {
+        locked: u64,
+        free: u64,
+        from: (u64, u64),
+        until_us: u64,
+    },
+}
+
 /// The most bytes a locked batch arms (`lifted`), for each of the board's read-out buffers (`decode::POOL`): three
 /// reads of `bus::MAX_READ`, read one after the other as for one large frame. With the time-bounded fill the records a
 /// batch holds follow the trigger rate up to what the step's time leaves (`ReadCost::frames`), not the 4 MB of one
@@ -446,6 +541,9 @@ pub(super) struct ReadCost {
     pub(super) off: Option<bool>,
     /// the generation of the workers' view the grant was measured under (`view`)
     gen: Option<u64>,
+    /// the lock's trial under these settings (`split`, counted by `trial_read`)
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) trial: Trial,
 }
 
 impl ReadCost {
@@ -509,6 +607,40 @@ impl ReadCost {
         (self.done_us, self.done_stamp) = (now_us, stamp);
     }
 
+    /// A batch of the settings `stamp` gave the screen `records` at `now_us` (`batch::BatchRun::take`, after the
+    /// intake's checks), the screen's late pictures and steps so far `pictures` (`stages::Pictures::late_of`): counted
+    /// in the lock's trial while one runs under these settings (`split`). The free run wins where it reads more than
+    /// `LOCK_KEEPS` allows and its late pictures, counted until `TRIAL_DRAIN_US` after its window, stay within
+    /// `LATE_MOST`.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn trial_read(&mut self, stamp: u64, now_us: u64, (records, pictures): (u32, (u64, u64))) {
+        if self.stamp != stamp {
+            return;
+        }
+        self.trial = match self.trial {
+            Trial::Locked(mut w) => match w.add(now_us, records, pictures) {
+                Some(locked) => Trial::Free(Window::default(), locked),
+                None => Trial::Locked(w),
+            },
+            Trial::Free(mut w, locked) => match w.add(now_us, records, pictures) {
+                Some(free) => Trial::Drain { locked, free, from: w.pictures, until_us: now_us + TRIAL_DRAIN_US },
+                None => Trial::Free(w, locked),
+            },
+            Trial::Drain { locked, free, from, until_us } if now_us >= until_us => {
+                let in_time = on_time(from, pictures);
+                let off = locked * LOCK_KEEPS.1 < free * LOCK_KEEPS.0 && in_time;
+                let (l, f) = (locked / 1000, free / 1000);
+                let what = if off { "off" } else { "on" };
+                let late = if in_time { "" } else { ", its pictures late" };
+                let rates = format!("{} records a second locked, {} free{}", l, f, late);
+                eprintln!("oos-ui hw: the locked cadence is {} for these settings ({}; #998)", what, rates);
+                self.off = Some(off);
+                Trial::None
+            }
+            t => t,
+        };
+    }
+
     /// The time from a read to the next ring's start (`arm_us`, None: no read before) and the ring's fill a record
     /// (`ring_ns`) under the settings measured last (`Slot::read_done`, after `took`).
     pub(super) fn ring(&mut self, arm_us: Option<u64>, ring_ns: u64) {
@@ -551,27 +683,38 @@ impl ReadCost {
     /// pictures out: its batches hold fewer than four records on the mean (`FEW_16`; decided without the way and the
     /// ring, which a slow view rarely measures within a step), or the workers' grant bounds the batch and its read
     /// takes less than a quarter of the step (1 ch 5 ns/div: 9 % fewer locked; the lock holds the read idle most of
-    /// the step; 4 ch 1 us/div, whose read takes some half of it, showed 9 % more locked). Once off, no held read
-    /// measures the settings again, so the decision does not flap; new settings decide anew: the decision holds for
-    /// its settings only (`off_for`), and theirs are cold until a held read measures them. A new view of the workers
-    /// (zoom, mapping, measurements; `view`) under the same settings keeps it, either way.
+    /// the step). Every other view decides by its rate (`Trial`): a window of `TRIAL_US` locked, then one with the
+    /// lock off, each counting the records the intake gives the screen from its `TRIAL_LEAD`-th batch on
+    /// (`trial_read`); the lock
+    /// stays where it reads at least `LOCK_KEEPS` of the free run's records a second, or where the free run shows
+    /// more late pictures than `LATE_MOST` (the screen's count). Where a step's batch is bound
+    /// by the workers' grant, the frame ring or 1000 per ratio below what the free run reads back to back in a step,
+    /// one batch a step held to its slot costs records: on 2026-12-10, against main before the lock, 1 ch 200 ns/div
+    /// -42 % and 4 ch 1 us/div -16 % on a DHO804, 1 ch 1 us/div Dots On -17 % and 4 ch 1 us/div Auto -17 % on the
+    /// DHO924S, while 1 ch 1 us/div Auto, compressed, read 15 % more locked. Once off, no held read measures the
+    /// settings again, so the decision does not flap; new settings decide anew: the decision holds for its settings
+    /// only (`off_for`), and theirs are cold until a held read measures them. A new view of the workers (zoom,
+    /// mapping, measurements; `view`) under the same settings keeps it, either way.
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn split(&mut self, stamp: u64, step_us: u64) -> (u32, u32) {
         let ours = self.stamp == stamp && self.mean_ns > 0 && self.prep_us > 0 && step_us > 0;
         let measured = ours && self.ring_ns > 0 && self.drawn > 0;
         let few = self.records_16 < FEW_16;
-        if ours && self.reads >= SETTLE && self.off.is_none() && (few || measured) {
+        if ours && self.reads >= SETTLE && self.off.is_none() && self.trial == Trial::None {
             let drawn = self.drawn as u64;
             let workers = measured && self.drawn != u32::MAX && drawn <= self.frames(stamp, step_us) as u64;
             let short = drawn.saturating_mul(self.plan(stamp).1) / 1000 < step_us / 4;
-            self.off = Some(few || workers && short);
-            if self.off == Some(true) {
+            if few || workers && short {
+                self.off = Some(true);
                 let why =
                     if few { "its batches hold under four records" } else { "the workers bound it, its read is short" };
                 eprintln!("oos-ui hw: the locked cadence is off for these settings ({}; #998)", why);
+            } else {
+                // the rest is decided by what each way reads (`trial_read`): a window locked, then one free
+                self.trial = Trial::Locked(Window::default());
             }
         }
-        if self.off_for(stamp) {
+        if self.off_for(stamp) || self.stamp == stamp && matches!(self.trial, Trial::Free(..) | Trial::Drain { .. }) {
             self.per_step = 0;
             return (0, u32::MAX);
         }
