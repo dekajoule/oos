@@ -1,0 +1,64 @@
+# ADR 0117: The data area has a journal; an existing one gets it on the owner's request
+
+- Status: proposed
+- Date: 2026-12-10
+- Category: system
+
+## Context
+
+`/oos`, the 16 MiB data area of [boot.md](../../boot.md) ("First format"), was ext2 without a journal. On a DHO924S
+(2026-12-10, verified on the unit) a power-off while oos-ui replaced its settings file left an inode that no directory
+named and bitmap differences. `e2fsck -fp` refused them (status 4), `oos-mount-data` left `/oos` unmounted as it must,
+the start went on without the owner's settings, and only `e2fsck -fy` by hand brought them back. The scope is switched
+off at the mains, so such a cut is a normal event, not a fault.
+
+The kernel already mounts the area with its ext4 driver (`kernel/config`: `CONFIG_EXT4_FS=y`,
+`CONFIG_EXT4_USE_FOR_EXT2=y`, `CONFIG_JBD2=y`, no ext2 driver), which keeps a journal when the filesystem has one, and
+`e2fsck -p` replays a journal before it checks. The feature `has_journal` alone (ext3's) is read by every ext3 or ext4
+driver and every e2fsck, so older OOS builds, the rollback image and a computer with the card still mount and check the
+area. A journal costs 1024 blocks, 1 MiB of the 16 at 1 KiB blocks, the least e2fsprogs makes.
+
+Units in the field have an ext2 area made by earlier builds; a first format only reaches a new installation. Adding the
+journal to an existing area writes metadata of the only copy of the owner's calibration and settings, and that write
+has run on the host only. ADR 0010 keeps such a step off until a unit has shown it.
+
+## Decision
+
+A first format makes ext2 with 1 KiB blocks and `has_journal` (a 1 MiB journal), by e2fsprogs' `mke2fs` as before, so
+it stays restartable byte for byte. An existing ext2 area gets the journal only when the owner sets
+`data.journal = on` in `/oos/system.conf`: after the ordinary check and mount, `oos-mount-data` unmounts it, has
+e2fsprogs' `tune2fs` add the journal to a copy in RAM that passes `e2fsck -fn` before and after and keeps 1 MiB free,
+and writes the sectors that differ, the primary superblock last, each flushed, then reads the whole area back. Nothing
+else changes in the check: `e2fsck -fp`, `e2fsck -fn` after status 1, unmounted after anything worse.
+
+## Alternatives
+
+- **Convert every existing area on the first start of the new build.** It reaches the units that have the problem, but
+  the write has run on the host only; the owner can make it the default after a unit run, in a change of this record.
+- **`tune2fs -j` on the card itself.** Its writes go through the page cache in no order the script controls, so a cut
+  can leave the primary superblock before the rest. The copy in RAM with ordered, flushed writes avoids that; the host
+  tests show `e2fsck -p` takes the states a cut of it leaves.
+- **An intent sector, as the first format has.** Not needed: until the primary superblock is written the area is the
+  old ext2 plus blocks it does not use, which `e2fsck -p` clears, and the setting, still on, is the restart.
+- **Full ext4 (extents, checksums).** Older builds and other tools would see features beyond ext3, for no gain at 16
+  MiB.
+- **Keep ext2 and repair with `e2fsck -y` at start.** A forced repair can drop files without a word; a journal replays
+  whole changes instead.
+
+## Consequences
+
+New installations get the journal with the first format; `rootfs/build-fsck.sh` builds `tune2fs` beside `e2fsck` and
+`mke2fs` (one more static binary in the image). Existing units stay ext2, with the fault above, until their owner sets
+the key. The first format and the conversion are host-tested with e2fsprogs 1.47 on a 16 MiB file
+(`tools/tests/test_data_journal.py`: the cut replace refused on ext2 and replayed with a journal, a cut in every write
+of the conversion, too little space); neither is verified on hardware yet. The unit run that would make the conversion
+the default: an existing ext2 area converted with the key, the files and `e2fsck -fn` checked, power cuts while a
+setting is saved, and a first format of a cleared area. A journal does not keep data a cut caught before its
+transaction was committed (the last few seconds of a save).
+
+## References
+
+- `rootfs/initramfs/bin/oos-mount-data`, `rootfs/build-fsck.sh`, `boot/build-dev-image.sh`
+- `tools/tests/test_data_journal.py`, `tools/tests/test_data_first_format.py`
+- [boot.md](../../boot.md), "First format" and "Journal"; ADR 0009 (the areas OOS never writes; this one is its own),
+  ADR 0010 (off by default until verified on a unit)

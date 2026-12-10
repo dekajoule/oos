@@ -129,6 +129,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0113](hardware/0113-the-played-window-of-the-live-compression-is-on-by-default.md) | hardware | the played window of the live compression is on by default | proposed |
 | [0114](hardware/0114-the-live-compression-floor-is-3-for-short-records.md) | hardware | the live compression starts at factor 3 for short records | proposed |
 | [0115](code/0115-the-locked-cadence-stays-on-for-a-view-only-where-it-reads-as-many-records-as-the-free-run.md) | code | the locked cadence stays on for a view only where it reads as many records as the free run | proposed |
+| [0117](system/0117-the-data-area-has-a-journal.md) | system | The data area has a journal; an existing one gets it on the owner's request | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents

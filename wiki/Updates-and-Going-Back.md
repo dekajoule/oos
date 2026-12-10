@@ -105,6 +105,12 @@ boot selection holds (stock after a one-shot start). After three panic restarts 
 on the screen until you switch off
 ([watchdog and panic restart](https://github.com/dekajoule/oos/blob/main/docs/boot.md#watchdog-and-panic-restart)).
 
+With `data.journal = on` in `/oos/system.conf` (off by default, not yet verified on hardware) the next start adds a
+journal to a data area that an earlier build made, so that switching off while a setting is saved does not leave it
+unmounted until it is repaired by hand; a data area that OOS formats from now on has one already. Your files stay, and
+a power cut during the change is taken up at the next start
+([the journal](https://github.com/dekajoule/oos/blob/main/docs/boot.md#oos-start-up-after-the-kernel-rcs), "Journal").
+
 With `boot.card_bus = sdr104` in `/oos/system.conf` (off by default, not yet verified on hardware) each start tries
 the boot card in SDR104 by restarting the installed build by kexec; the installed image stays at high speed. A
 start that hangs in that trial is followed, after a power cycle or the watchdog, by the stock Android first (OOS puts
