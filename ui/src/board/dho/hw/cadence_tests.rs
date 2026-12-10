@@ -697,10 +697,10 @@ fn the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run() {
 }
 
 /// 4 ch 10 us/div under the live compression (k 7, a crop of 33 k points) as the DHO924S showed it (2026-12-10, main
-/// `64abcb2bf`, two runs): the FPGA plays every sample, some 0.96 ms a record with the 0.11 ms the ring takes to fill; a
-/// trigger every 110 us; one locked batch a step of 23.6 records on the mean (767 acquired a second, of which 65 the two
-/// frames left out of each batch), so a step has 5.5 ms besides the records: the intake on the thread (here 3 ms), the arm
-/// and the first record.
+/// `64abcb2bf`, two runs): the FPGA plays every sample, some 0.96 ms a record with the 0.11 ms the ring takes to fill;
+/// a trigger every 110 us; one locked batch a step of 23.6 records on the mean (767 acquired a second, of which 65 the
+/// two frames left out of each batch), so a step has 5.5 ms besides the records: the intake on the thread (here 3 ms),
+/// the arm and the first record.
 const CH4_K7: View = View {
     trigger_us: 110,
     grant: 99,

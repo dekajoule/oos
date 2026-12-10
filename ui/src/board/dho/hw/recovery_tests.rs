@@ -975,8 +975,8 @@ fn a_stop_that_cuts_a_trigger_wait_is_observed() {
     assert_eq!(lock(&l.out).final_ack, 1);
 }
 
-// Break it catches (frames 0 and 1 of a long batch left out unseen and not read, `seq::unread_lead`): on the thread's own
-// decode path (no deposit workers) the frames after them numbered from the first frame of the buffer, so the newest
+// Break it catches (frames 0 and 1 of a long batch left out unseen and not read, `seq::unread_lead`): on the thread's
+// own decode path (no deposit workers) the frames after them numbered from the first frame of the buffer, so the newest
 // record's number is no longer the count of the frames the batch recorded and a STOP's read again names another; or the
 // two frames not read dropped from the count, or counted left out twice.
 #[test]

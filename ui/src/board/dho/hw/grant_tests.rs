@@ -413,8 +413,8 @@ fn plays(u: &Rc<RefCell<Unit>>) -> Vec<(u32, u32)> {
 
 // Break it catches (records a second at 4 ch 10 us/div: 703 used against the fork's 880): the frames 0 and 1 of a long
 // batch, which the board leaves out unseen (issue #5), played and carried over the link all the same, 1.9 ms of the
-// step there; or the same for a short batch, whose frames 0 and 1 the edge checks of issue #220 need; or the frames after
-// them mis-numbered, so the workers draw the frames the board left out and leave out those it kept.
+// step there; or the same for a short batch, whose frames 0 and 1 the edge checks of issue #220 need; or the frames
+// after them mis-numbered, so the workers draw the frames the board left out and leave out those it kept.
 #[test]
 fn a_long_batch_is_played_after_the_frames_left_out_unseen_and_numbered_as_before() {
     // the read leaves out what the board's rule of issue #5 leaves out unseen: frames 0 and 1 of more than four

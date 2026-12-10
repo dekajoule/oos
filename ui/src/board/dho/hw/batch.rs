@@ -194,8 +194,11 @@ impl BatchRun {
                 }
                 if let Some(next) = swap {
                     // the newest frame (avail - 1) has the number `seq_n`; the buffer starts after the unread frames
-                    let at =
-                        (s.first..s.end, *seq_n + 1 - (avail - lead) as u64, s.admitted.map(|g| (avail - lead - 1, g)));
+                    let at = (
+                        s.first..s.end,
+                        *seq_n + 1 - (avail - lead) as u64,
+                        s.admitted.map(|g| ((avail - lead).saturating_sub(1), g)),
+                    );
                     self.feed(pipe, next, (b, &p, stamp), fb, at);
                 }
                 // two frames: the newest is frame 1
@@ -248,8 +251,8 @@ impl BatchRun {
         queue(out, (frames, kept), count, left, self.counters);
     }
 
-    /// The batch just read, in the buffer `next` took the place of, to the workers `pipe`: the frames `range` of it, the
-    /// number of its first frame and its newest frame with the view generation that admitted it.
+    /// The batch just read, in the buffer `next` took the place of, to the workers `pipe`: the frames `range` of it,
+    /// the number of its first frame and its newest frame with the view generation that admitted it.
     fn feed(
         &mut self,
         pipe: &dyn crate::board::pipe::Workers,
@@ -310,7 +313,7 @@ impl BatchRun {
             Some(f) => Frame { stamp, seq, ..f },
             None => {
                 let mc = lock(out).cores;
-                let last = &self.dma.data()[(avail - lead - 1) * fb..(avail - lead) * fb];
+                let last = &self.dma.data()[(avail - lead).saturating_sub(1) * fb..(avail - lead) * fb];
                 Frame { stamp, ..decode_with(last, b, p, seq, mc.then_some(cores)) }
             }
         };
@@ -331,7 +334,7 @@ impl BatchRun {
         let first = if lead > 0 { 0 } else { (f0_left || f1_off) as usize + (f1_off && avail > 2) as usize };
         let admitted = admit_newest(pipe, &mut newest, !(avail == 2 && f1_off));
         let held = avail - lead;
-        let end = if admitted.is_some() { held } else { held - 1 };
+        let end = if admitted.is_some() { held } else { held.saturating_sub(1) };
         Share { newest, f1_off, first, end, admitted }
     }
 

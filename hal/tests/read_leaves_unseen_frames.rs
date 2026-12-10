@@ -122,7 +122,8 @@ fn a_short_batch_the_average_and_the_play_last_read_are_read_whole() {
         assert_eq!(left.1.len(), frames as usize * left.4, "{} frames carried", frames);
         assert_eq!(unread_lead(&base, frames), 0);
     }
-    // the average plays every frame (its average sits on the play side), play-last reads one, a header and the LA as before
+    // the average plays every frame (its average sits on the play side), play-last reads one, a header and the LA as
+    // before
     let long = UNREAD_OVER + 3;
     let average = Settings { mode: oos_hal::dho::acq::Mode::Average { count: 8 }, ..base.clone() };
     let nothing = [

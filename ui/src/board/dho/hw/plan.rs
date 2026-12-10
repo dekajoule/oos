@@ -206,8 +206,9 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
     let by_size =
         if matches!(s.mode, oos_hal::dho::acq::Mode::Average { .. }) { u32::MAX } else { (4_000_000 / fb) as u32 };
     b.frames = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
-    // the frames a long batch leaves out unseen (issue #5) are not played and read (`seq::unread_lead`, `acq.read_lead`,
-    // off until a unit run verified it); not with the mask or zone unit, whose frames the FPGA judges as it plays them
+    // the frames a long batch leaves out unseen (issue #5) are not played and read (`seq::unread_lead`,
+    // `acq.read_lead`, off until a unit run verified it); not with the mask or zone unit, whose frames the FPGA judges
+    // as it plays them
     b.lead_unread = read_lead_on() && frame0_drop() && s.hwmask.is_none() && s.hwzone.is_none();
     // SINGLE shows the first frame after the press: one frame per batch. A full batch recorded up to 248 more triggers
     // at 1 us/div (`acquired`, unit 2026-11-13) and waited up to 25 ms longer for the ring before the read
@@ -999,9 +1000,10 @@ pub(super) fn wait_for_workers<C: oos_hal::dho::boot::Clock>(
 }
 
 /// Whether the read-out of a long batch starts after the frames left out unseen (`seq::unread_lead`): off unless
-/// `acq.read_lead = on` in system.conf (or OOS_READ_LEAD=1). A play of several frames of a live batch from a frame other
-/// than 0 is not yet verified on a unit (a stored frame read again and the frames of a segmented record are), so it is
-/// opt-in (ADR 0010) until the unit run it needs; docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch".
+/// `acq.read_lead = on` in system.conf (or OOS_READ_LEAD=1). A play of several frames of a live batch from a frame
+/// other than 0 is not yet verified on a unit (a stored frame read again and the frames of a segmented record are), so
+/// it is opt-in (ADR 0010) until the unit run it needs; docs/protocols/acquisition-start.md, "Frames 0 and 1 of a
+/// batch".
 pub(super) fn read_lead_on() -> bool {
     READ_LEAD_ON.get()
 }
