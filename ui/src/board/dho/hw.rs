@@ -691,7 +691,7 @@ impl<P: port::Port> Loop<P> {
         };
         self.stop.no_view();
         self.batch.fresh = None;
-        // the ring is recovered: its next batch is judged as one after a change (`acq.frame0 = steady`)
+        // the ring is recovered: its next batch is judged as one after a change (the checks of ADR 0118)
         self.batch.stood = None;
         self.armed = plan::Armed::default();
         let failed_run = self.segrun.take().map(|r| r.run);

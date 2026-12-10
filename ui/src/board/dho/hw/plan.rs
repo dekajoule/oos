@@ -54,7 +54,7 @@ pub(super) struct Armed {
     /// the read of the batches of the current settings, as measured (`ReadCost`)
     pub(super) read: ReadCost,
     /// the stops of an armed range or of a failed one (`disarm`): a batch after one is read as after a change
-    /// (`acq.frame0 = steady`, `BatchRun::stands`)
+    /// (the checks of ADR 0118, `BatchRun::stands`)
     pub(super) stops: u64,
 }
 
@@ -212,8 +212,10 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
     b.frames = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
     // the frames a long batch leaves out unseen (issue #5) are not played and read (`seq::unread_lead`,
     // `acq.read_lead`, off until a unit run verified it); not with the mask or zone unit, whose frames the FPGA judges
-    // as it plays them, and only with `acq.frame0 = drop`, where no batch has those frames checked (`steady_most`)
-    b.lead_unread = read_lead_on() && frame0_drop() && steady_most() == 0 && s.hwmask.is_none() && s.hwzone.is_none();
+    // as it plays them, and not where those frames are checked once the settings stand (a batch planned within
+    // `steady_most`, ADR 0118)
+    b.lead_unread =
+        read_lead_on() && frame0_drop() && !steady_size(b.frames as usize) && s.hwmask.is_none() && s.hwzone.is_none();
     // SINGLE shows the first frame after the press: one frame per batch. A full batch recorded up to 248 more triggers
     // at 1 us/div (`acquired`, unit 2026-11-13) and waited up to 25 ms longer for the ring before the read
     if s.single {
@@ -1040,9 +1042,9 @@ pub(super) const FRAME0_KEEP: crate::sysconf::Flag = crate::sysconf::Flag { key:
 
 /// The most frames of a batch whose frames 0 and 1 get the edge checks of a short batch once its settings stand
 /// (`judged_as`, `steady_size`) instead of being left out unseen (ADR 0118): `STEADY_MOST` by default, every batch with
-/// `acq.frame0 = steady` (the opt-in of #1120), none with `acq.frame0 = drop`. As the fork yottabytesolutions/oos
-/// (release v0.2.2) does for every batch. Verified on the unit (DHO924S, 2026-12-10): docs/protocols/acquisition-start.md,
-/// "Frames 0 and 1 of a batch".
+/// `acq.frame0 = steady` (the opt-in of #1120), none with `acq.frame0 = drop`. The fork yottabytesolutions/oos
+/// (release v0.2.2) checks them in every batch. Verified on the unit (DHO924S, 2026-12-10):
+/// docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch".
 pub(super) fn steady_most() -> usize {
     if FRAME0_DROP_ON.get() {
         0
@@ -1054,7 +1056,6 @@ pub(super) fn steady_most() -> usize {
 }
 
 /// Whether a batch of `avail` frames is short enough for the checks once its settings stand (`steady_most`).
-#[cfg(any(target_os = "linux", test))]
 pub(super) fn steady_size(avail: usize) -> bool {
     avail <= steady_most()
 }

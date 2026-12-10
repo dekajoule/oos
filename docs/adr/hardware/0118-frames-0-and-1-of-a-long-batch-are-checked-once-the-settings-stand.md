@@ -42,7 +42,7 @@ Once accepted, this record supersedes the opt-in clause of ADR 0010 for this fun
 - The first batch after any change (settings, stamp, configuration, a stop of an armed range, a failed read) still
   leaves frames 0 and 1 out; so do triggers the check cannot judge, records longer than it decodes, SINGLE, the hardware
   average and the mask or zone unit.
-- `acq.read_lead` has no effect unless `acq.frame0 = drop`.
+- `acq.read_lead` acts on a batch planned above 128 frames, and on every batch with `acq.frame0 = drop`.
 - A batch of more than 128 frames reads as before; a view whose batches cross 128 frames with the trigger rate or the
   workers' grant switches between the two rules from batch to batch.
 - A frame 0 joined with older memory, or a frame 1 whose pre-trigger part holds older memory behind an edge at the
@@ -52,16 +52,26 @@ Once accepted, this record supersedes the opt-in clause of ADR 0010 for this fun
 
 ## Verification
 
-- **Verified on the unit** (a DHO924S, 2026-12-10, RAM builds of #1120 at e533350d9 and ba27d483a, perf configuration,
-  the generator's 100 kHz square on CH1, Display Auto, two windows of 11 s, records used a second, the rule of #5 for
-  every long batch against the checks): 1 ch 100 us/div 389-390 against 444-446, 4 ch 10 us/div 702-706 against
-  750-757, 1 ch 10 us/div 1,520-1,524 against 1,564-1,571, 1 ch 1 us/div 8,332-8,334 against 8,380-8,428; 4 ch 1 us/div
-  with Peak and 1 ch 5 ns/div within their scatter; records left out a second 46 to 109 against 0; late pictures 0 to
-  0.5 % either way. 60 s of infinite persistence with the checks, Normal sweep: 4 ch 10 us/div (46,180 and 46,083
-  records) and 1 ch 100 us/div (26,736): none left out by the checks, no trace off the edges of the signal's grid.
-  The set-up of the stray frames of 2026-11-19 (the generator's 1 kHz square, 1 kpts, 10 us/div, Normal) with the
-  checks, 6 minutes of infinite persistence: 351,047 of 351,047 records used, none left out by the checks, screenshots
-  at 0, 3 and 6 minutes with one clean step at the trigger point and nothing at -38 us or elsewhere.
+- **Verified on the unit** (a DHO924S, 2026-12-10, RAM builds, perf configuration, the generator's 100 kHz square on
+  CH1, Display Auto, records used a second). The default with its bound (a build of 632a7ede0; the heads after it change
+  the documentation and, with `acq.read_lead = on` only, which batches it leaves unread) against `acq.frame0 = drop` on
+  the same build, three windows of 11 s: 1 ch 100 us/div 442-445 against 388-389, 4 ch 10 us/div 756-759 against
+  701-708, 1 ch 10 us/div 1,561-1,571 against 1,524-1,530, 4 ch 1 us/div 4,519-4,531 against 4,453-4,550; records left
+  out a second 0 against 45 to 84 in these views; late pictures 0 to 0.5 % either way. Views with batches over 128
+  frames leave out frames 0 and 1 as before. The checks on every batch (builds of #1120 and of this record's first head,
+  `acq.frame0 = steady` or the default without its bound): the 18 fork views against `drop`, three runs, with the
+  scatter at 1 ch 5 and 50 ns/div and 2 ch 1 us/div that led to the bound ("Alternatives").
+- **Stray frames.** 60 s of infinite persistence each at 4 ch 10 us/div (46,180 and 46,083 records) and 1 ch
+  100 us/div (26,736) with the checks (builds e533350d9 and ba27d483a of #1120): none left out by the checks, no trace
+  off the edges of the signal's grid; a 100 kHz square cannot show the step of 2026-11-19. That set-up, 1 kpts,
+  10 us/div, Normal, infinite persistence: (a) the 1 kHz square of 0 to 3.3 V, edge at 1.65 V, the checks on every
+  batch (ba27d483a; armed ahead, a record of 1 kpts is not compressed), 6 minutes, 351,047 records; (b) the 1 kHz
+  square of 2 Vpp around 0 V, edge rising at 0 V as on 2026-11-16 and 11-19, the default with `acq.prearm = off`
+  (armed after the read, as the compressed views are; the build of 632a7ede0), 6 minutes, 350,109 records; (c) the
+  control of (b) with `acq.frame0 = keep`, 3 minutes, 176,646 records. None left out by the checks in any of them;
+  the screen at the start, the middle and the end showed one clean step at the trigger point. The step of 2026-11-19
+  did not reproduce on this build even with `keep`: the runs show no stray trace with the checks, not that the checks
+  would catch one.
 - **Not yet verified on hardware**: other signals and depths, a DHO804, runs longer than a minute, the paths after a
   self-calibration or a disarm between two batches.
 
@@ -69,5 +79,5 @@ Once accepted, this record supersedes the opt-in clause of ADR 0010 for this fun
 
 - [ADR 0010](0010-unverified-hardware-functions-are-opt-in.md)
 - [acquisition-start.md](../../protocols/acquisition-start.md), "Frames 0 and 1 of a batch"
-- `ui/src/board/dho/hw/plan.rs` (`steady_most`, `steady_size`, `STEADY_MOST`, `judged_as`), `ui/src/board/dho/hw/batch.rs` (`BatchRun::frame0`,
-  `stands`), pull request #1120
+- `ui/src/board/dho/hw/plan.rs` (`steady_most`, `steady_size`, `STEADY_MOST`, `judged_as`),
+  `ui/src/board/dho/hw/batch.rs` (`BatchRun::frame0`, `stands`), pull request #1120

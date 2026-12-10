@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! The checks of ADR 0118 (by default up to 128 frames, `acq.frame0 = steady` for every batch, `acq.frame0 = drop`
-//! the way back): frames 0 and 1 of a long batch whose settings stand get the edge checks of a short batch instead of being left out unseen (issue #5, #220;
-//! docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch"). The rules, the switch, and the batch decoded on the acquisition thread of the simulated unit (ADR 0053);
-//! the batch the deposit workers take is in `grant_tests`.
+//! the way back): frames 0 and 1 of a long batch whose settings stand get the edge checks of a short batch instead of
+//! being left out unseen (issue #5, #220; docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch"). The
+//! rules, the switch, and the batch decoded on the acquisition thread of the simulated unit (ADR 0053); the batch the
+//! deposit workers take is in `grant_tests`.
 
 use super::batch::{read_whole, BatchRun};
 use super::liverun::SimPort;
@@ -68,9 +69,12 @@ fn the_checks_hold_for_batches_up_to_128_frames_by_default_all_with_steady_none_
     let p = oos_hal::dho::seq::record_geometry(&s).unwrap();
     plan::force_read_lead(Some(true));
     assert!(batch_plan(&s, &p).lead_unread, "with acq.frame0 = drop acq.read_lead leaves frames 0 and 1 unread");
+    // a batch planned within the bound is read whole for the checks, a longer one keeps acq.read_lead by default
+    let frames = batch_plan(&s, &p).frames as usize;
     for steady in [None, Some(true)] {
         plan::force_frame0_steady(steady);
-        assert!(!batch_plan(&s, &p).lead_unread, "{:?}: frames 0 and 1 are read for the checks", steady);
+        let checked = steady.is_some() || frames <= STEADY_MOST;
+        assert_eq!(batch_plan(&s, &p).lead_unread, !checked, "{:?}, {} frames planned", steady, frames);
     }
     plan::force_frame0_steady(None);
     plan::force_read_lead(None);

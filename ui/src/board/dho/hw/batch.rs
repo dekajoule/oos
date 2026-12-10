@@ -40,8 +40,8 @@ pub(super) struct BatchRun {
     /// the settings of the last batch read, the frame count aside (`first_of_settings`, `stands`)
     pub(super) read_with: Option<Settings>,
     first_left: bool,
-    /// the stamp of the last batch read whole and the stops of armed ranges (`Armed::stops`) before it (`acq.frame0 =
-    /// steady`, `stands`); None after a failed read or a configuration
+    /// the stamp of the last batch read whole and the stops of armed ranges (`Armed::stops`) before it (the checks of
+    /// ADR 0118, `stands`); None after a failed read or a configuration
     pub(super) stood: Option<(u64, u64)>,
     /// the last raw read of the newest frame of a live-compressed batch (compress.rs, at most one per RAW_PERIOD), and
     /// one due after the batch went to the deposit workers (`reads`)
@@ -529,7 +529,8 @@ impl BatchRun {
     /// of a small batch is kept when its edge is at the trigger point (issue #220), so a batch of two at 1 ms/div does
     /// not lose every other record. A long batch of up to `plan::steady_most` frames whose settings stand is judged as
     /// a short one (ADR 0118): frames 0 and 1 get the edge checks instead of being left out unseen; a trigger the check
-    /// cannot judge keeps the rule of #5 for the whole batch. Its frame 0 is out of the buffer already where the read left it unread.
+    /// cannot judge keeps the rule of #5 for the whole batch. Its frame 0 is out of the buffer already where the read
+    /// left it unread.
     fn frame0(
         &self,
         (b, p, at): (&Settings, &hz::Params, (u64, u64)),
@@ -543,11 +544,11 @@ impl BatchRun {
         (judged, lead == 0 && frame0_left_out(judged, drop, edge))
     }
 
-    /// Whether the settings `b` of the batch just read under the stamp and stops `at` (`stood`) stand for
-    /// `acq.frame0 = steady` (`plan::judged_as`): the switch is on, the batch before was read whole (`read_whole`)
-    /// under the same stamp and settings (the frame count aside, `first_of_settings`) with no configuration and no
-    /// stop of an armed range since, and the batch is no SINGLE and has no mask or zone unit, whose frames the FPGA
-    /// judges as it plays them.
+    /// Whether the settings `b` of the batch just read under the stamp and stops `at` (`stood`) stand for the checks of
+    /// ADR 0118 (`plan::judged_as`): they are not off (`acq.frame0 = drop`), the batch before was read whole
+    /// (`read_whole`) under the same stamp and settings (the frame count aside, `first_of_settings`) with no
+    /// configuration and no stop of an armed range since, and the batch is no SINGLE and has no mask or zone unit,
+    /// whose frames the FPGA judges as it plays them.
     pub(super) fn stands(&self, b: &Settings, at: (u64, u64)) -> bool {
         steady_most() > 0
             && !b.single
@@ -599,7 +600,7 @@ impl BatchRun {
     }
 }
 
-/// Whether a batch of `count` frames recorded, of which `avail` were read, was read whole for `acq.frame0 = steady`
+/// Whether a batch of `count` frames recorded, of which `avail` were read, was read whole for the checks of ADR 0118
 /// (`BatchRun::stands`): every frame it recorded, at least one, not in hardware average (`averaged`), where one frame
 /// is shown of many.
 pub(super) fn read_whole(count: u32, avail: usize, averaged: bool) -> bool {
