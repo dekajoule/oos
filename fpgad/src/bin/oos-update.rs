@@ -956,20 +956,8 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
             r.written
         }
         Err(e) => {
-            // `reconcile` decides from the card, not from the error text: recovery written and read back whole stays
-            // (a failed state save after it kept the pending mark), a write that did not finish goes back to the
-            // previous build, so the watcher of this start cannot confirm a damaged recovery
-            let (back, settled) = match kexec::staged::reconcile(p, || Ok(c)) {
-                Ok(r) if r.lines.is_empty() => {
-                    ("the next power-on starts the previous build (or stock in one-shot mode)".to_string(), true)
-                }
-                Ok(r) => (r.lines.join("; "), true),
-                Err(f) => (format!("settling it FAILED ({}): the next OOS start tries again", f.why), false),
-            };
-            let m = format!("Update {} ran when started by kexec, but its install failed: {}; {}", short, e, back);
-            if settled {
-                let _ = update::kexec_clear(p, &m);
-            }
+            // settled from the card, not from the error text (`kexec::staged::settle_failed_install`)
+            let m = kexec::staged::settle_failed_install(p, &short, &e, || Ok(c));
             notice(&m);
             // kept in RAM until the next start: what damaged it shows in the bytes
             tell(&format!("the handoff stays at {} until the next start", file));
