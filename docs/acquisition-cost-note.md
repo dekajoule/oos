@@ -31,8 +31,8 @@ The [matched PCIe cold boots](protocols/fpga-boot.md#matched-pcie-cold-boots) ve
 and before PCIe protocol overhead, the negotiated link's theoretical ceiling is **500,000,000 bytes/s** per
 direction (**derived**). Gen1 x4 would theoretically provide 1,000,000,000 bytes/s, but four lanes were not
 negotiated. This ceiling applies to the [current device tree](../kernel/dts/rk3399-rigol-dho900.dts), which
-requests Gen1 and four lanes. A Gen2 x2 negotiation would double the ceiling. At R transferred records/s and ordinary stride S bytes, the payload share of the negotiated ceiling
-is `100 * R * S / 500,000,000` percent. Thus, ignoring padding, the one-channel and four-channel shares are
+requests Gen1 and four lanes. A Gen2 x2 negotiation would double the ceiling. At R transferred records/s and ordinary
+stride S bytes, the payload share of the negotiated ceiling is `100 * R * S / 500,000,000` percent. Thus, ignoring padding, the one-channel and four-channel shares are
 `100 * R * 2N / 500,000,000` and `100 * R * 8N / 500,000,000` percent. These are payload shares, not measured
 link utilization, and the practical ceiling is lower. Bytes/s, transferred records/s, actual link share and time
 per stage are **not yet measured for this path**. A matched unit run must measure them with its window, channel
