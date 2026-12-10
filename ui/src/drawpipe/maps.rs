@@ -52,3 +52,6 @@ pub(super) const BLOCK: usize = 64;
 pub(super) fn any_count(b: &[u16]) -> bool {
     b.iter().fold(0, |a, &x| a | x) != 0
 }
+
+#[cfg(test)]
+mod tests;
