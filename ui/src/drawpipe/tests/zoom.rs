@@ -3,9 +3,9 @@
 
 //! The zoom picture from the codes (draw-pipeline plan, step 9): with the zoom on, the workers draw a frame's zoom
 //! picture from its read-out words as they draw the main picture (`draw_frame_codes` under the zoom's model), lines
-//! into the batch's zoom bands, Dots into the drawer's own set, without decoding the frame; the pictures stay those
-//! of the decoded frame (`draw_frame` under each model). A sparse zoom (more than half a column a sample) still
-//! decodes the frame for both pictures.
+//! and Dots into the batch's zoom bands, without decoding the frame; the pictures stay those of the decoded frame
+//! (`draw_frame` under each model). A sparse zoom (more than half a column a sample) still decodes the frame for both
+//! pictures.
 
 use super::*;
 use std::sync::atomic::AtomicUsize;
@@ -132,8 +132,8 @@ fn workers_draw(
 
 // Break it catches (step 9): the zoom gate left on the codes route (every frame of a zoomed view decoded), the zoom
 // bands missing frames of a drawer, holding them twice or put together at the wrong columns, the zoom drawn into the
-// main bands or the main picture into the zoom's, a second charge or a drawer's own set for the zoom, the bands taken
-// for Dots, a charge not given back; and a sparse zoom, which still decodes, drawing other pictures.
+// main bands or the main picture into the zoom's, a second charge or a drawer's own set for the zoom, a charge not
+// given back; and a sparse zoom, which still decodes, drawing other pictures.
 #[test]
 fn the_workers_draw_the_zoom_from_the_codes_in_the_batch_bands() {
     let dims = ((970, 448), (970, 200));
@@ -164,7 +164,7 @@ fn the_workers_draw_the_zoom_from_the_codes_in_the_batch_bands() {
                     assert!(gotz.map[c] == times(&wantz.map[c]), "{at}: CH{} of the zoom picture differs", c + 1);
                 }
                 let mb = pipe.mail.lock().unwrap();
-                if dense && !dots {
+                if dense {
                     // one picture a batch, main and zoom, none a drawer
                     assert_eq!((mb.band_sets, mb.sets), (batches as u64, 0), "{at}");
                     assert!(mb.bands.iter().all(|b| b.dims() == dims), "{at}: bands kept without the zoom");

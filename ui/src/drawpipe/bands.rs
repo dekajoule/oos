@@ -11,6 +11,8 @@
 //! however many drawers draw it. With the zoom on, the zoom picture is a second set of bands of the same batch
 //! (step 9), drawn from the same codes under the zoom's mapping and put together into the set's zoom maps. Each band
 //! keeps the rows its maps were drawn into (the dirty fold, step 5: `fold::Rows`), and only those are put together.
+//! Dots go into the bands the same way (step 7), each band taking the samples of its global columns
+//! (`fastdraw::deposit_dots_codes_band`).
 
 use super::fold::Rows;
 use super::maps::move_map;
@@ -61,12 +63,24 @@ impl Picture {
         }
     }
 
-    /// One frame's `lanes` into every band, from band `start` on: a band another drawer holds is taken after the
-    /// others.
-    fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize) {
+    /// One frame's `lanes` into every band, as lines or as `dots`, from band `start` on: a band another drawer holds
+    /// is taken after the others. The rows Dots can take are worked out once for the frame (`fold::dots_rows`).
+    fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize, dots: bool) {
         let n = self.bands.len();
+        let dot_rows = dots.then(|| super::fold::dots_rows(lanes, self.h));
         let draw = |i: usize, (maps, rows): &mut ([Vec<u16>; NCH], [Rows; NCH])| {
-            let added = crate::fastdraw::deposit_lanes_band(maps, self.bands[i].0.clone(), self.h, lanes, 24);
+            let cols = self.bands[i].0.clone();
+            let added = match &dot_rows {
+                Some(added) => {
+                    for (map, lane) in maps.iter_mut().zip(lanes) {
+                        if let Some(l) = lane {
+                            crate::fastdraw::deposit_dots_codes_band(map, cols.clone(), self.h, &l.codes, &l.map, 24);
+                        }
+                    }
+                    added.clone()
+                }
+                None => crate::fastdraw::deposit_lanes_band(maps, cols, self.h, lanes, 24),
+            };
             for (rows, r) in rows.iter_mut().zip(added) {
                 rows.add(r);
             }
@@ -159,17 +173,17 @@ impl Bands {
         ((self.main.w, self.main.h), self.zoom.as_ref().map_or((1, 1), |z| (z.w, z.h)))
     }
 
-    /// One frame's `lanes` (the channels on, mapped on the whole main picture) into every band, from band `start` on:
-    /// a band another drawer holds is taken after the others. Cost: the column pass of the frame, split over the
-    /// bands, and a lock per band.
-    pub fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize) {
-        self.main.draw(lanes, start);
+    /// One frame's `lanes` (the channels on, mapped on the whole main picture) into every band, as lines or as `dots`
+    /// (step 7), from band `start` on: a band another drawer holds is taken after the others. Cost: the column pass of
+    /// the frame (Dots: its samples), split over the bands, and a lock per band.
+    pub fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize, dots: bool) {
+        self.main.draw(lanes, start, dots);
     }
 
     /// `draw` into the zoom picture's bands, the `lanes` mapped on the whole zoom picture; nothing without them.
-    pub fn draw_zoom(&self, lanes: &[Option<Lane>; NCH], start: usize) {
+    pub fn draw_zoom(&self, lanes: &[Option<Lane>; NCH], start: usize, dots: bool) {
         if let Some(z) = &self.zoom {
-            z.draw(lanes, start);
+            z.draw(lanes, start, dots);
         }
     }
 
