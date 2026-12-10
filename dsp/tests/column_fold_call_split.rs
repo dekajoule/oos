@@ -20,7 +20,7 @@ fn fold(records: &[&[u16]], cuts: &[usize]) -> Vec<u16> {
                 projection,
                 WIDTH,
                 HEIGHT,
-                |code| f32::from(code),
+                f32::from,
                 &mut spans
             ));
             for (x, &(first, last)) in (spans.first_column()..).zip(spans.rows()) {
@@ -47,8 +47,15 @@ fn fold(records: &[&[u16]], cuts: &[usize]) -> Vec<u16> {
 
 #[test]
 fn min_max_records_fold_equally_across_call_boundaries() {
-    let records: &[&[u16]] =
-        &[&[3; 10], &[0, u16::MAX, 1, 7, 2, 6, 3, 5, 4, 4], &[7, 0, 7, 0, 7, 0, 7, 0, 7, 0], &[u16::MAX; 10], &[0; 10]];
+    // Full-scale codes lie outside this projection; code 7 is the last visible row.
+    let records: &[&[u16]] = &[
+        &[3; 10],
+        &[7; 10],
+        &[0, u16::MAX, 1, 7, 2, 6, 3, 5, 4, 4],
+        &[7, 0, 7, 0, 7, 0, 7, 0, 7, 0],
+        &[u16::MAX; 10],
+        &[0; 10],
+    ];
     for n in 1..=records.len() {
         let expected = fold(&records[..n], &[0, n]);
         assert!(expected.iter().any(|&pixel| pixel != 0));
