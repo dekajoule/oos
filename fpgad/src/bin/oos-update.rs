@@ -637,7 +637,13 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
         Some(t) => kexec::load_with_tree_kept(&s.kernel, &s.initrd, t, &cmd, |args, o| {
             let Some(e) = &evidence else { return };
             let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-            kept(e.mark(&[kexec::evidence::tool_flags(args), format!("exit={}", o.status)], Some(&out)));
+            kept(e.mark(
+                &[
+                    kexec::evidence::tool_flags(args),
+                    format!("exit={}", o.status.code().map_or("signal".to_string(), |c| c.to_string())),
+                ],
+                Some(&out),
+            ));
         }),
         None => kexec::load(&s.kernel, &s.initrd, &cmd),
     };
@@ -704,15 +710,17 @@ impl kexec::watchdog::Steps for Start {
     }
 
     fn board(&mut self) -> Result<bool, String> {
-        board_quiesce()
-    }
-
-    fn close(&mut self) {
-        // the jump marker, while /oos is still writable; a failure is told and nothing more, it never stops the jump
+        let released = board_quiesce()?;
+        // the jump marker, while /oos is still writable: the checkpoint ping that follows this step comes after it, so
+        // the close keeps its 7 s between the last two pings; a failure is told and nothing more, it never stops the jump
         if let Some(e) = &self.evidence {
             let lines = [format!("jump={}", kexec::evidence::stamp()), kexec::evidence::watchdog_now().to_string()];
             e.mark(&lines, None).iter().for_each(|m| tell(m));
         }
+        Ok(released)
+    }
+
+    fn close(&mut self) {
         // The read-only lock descriptor keeps the staged slot protected across the remount and kexec start.
         // the kernel does not sync or unmount on kexec: the stick unmounted, everything synced, /oos read only
         match oos_hal::fsutil::data_close("close") {

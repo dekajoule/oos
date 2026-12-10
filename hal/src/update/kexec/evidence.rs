@@ -67,7 +67,15 @@ impl Evidence {
 
     /// The text of the newest file, with the boot it is read in (`describe`).
     pub fn newest(&self) -> Option<String> {
-        std::fs::read(self.path(0)).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+        use std::io::Read;
+        let path = self.path(0);
+        // a regular file only (a link could name anything), and no more than twice what a file may hold
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let mut b = Vec::new();
+        std::fs::File::open(&path).ok()?.take(2 * FILE_MAX as u64).read_to_end(&mut b).ok()?;
+        Some(String::from_utf8_lossy(&b).into_owned())
     }
 
     /// A new kexec start: the older files move one place on (the oldest goes), the newest is this one. Err: what failed,
@@ -91,7 +99,7 @@ impl Evidence {
         let mut doc = self.newest().map(|t| Doc::parse(&t)).unwrap_or_default();
         doc.head.extend_from_slice(lines);
         if let Some(o) = output {
-            doc.tail = o.to_string();
+            doc.tail = scrub(o);
         }
         self.write(0, &doc).err().map(|e| format!("kexec evidence: {}", e))
     }
@@ -145,6 +153,17 @@ impl Doc {
         s.push_str(tail(&self.tail, room));
         s
     }
+}
+
+/// The tool's output without the lines that name the kernel command line or the files it loads: `-d` prints
+/// `command_line: <the whole command line>`, and the command line can hold what identifies a scope; the evidence is
+/// clear text that people post.
+fn scrub(out: &str) -> String {
+    let drop = |l: &str| {
+        let t = l.trim_start();
+        l.contains("command_line:") || l.contains("command-line") || t.starts_with("dtb:") || t.starts_with("initrd:")
+    };
+    out.lines().filter(|l| !drop(l)).map(|l| format!("{}\n", l)).collect()
 }
 
 /// The first `n` bytes of `s` or less, at a character boundary.
@@ -320,6 +339,33 @@ mod tests {
         assert!(text.lines().all(|l| l.len() <= LINE_MAX.max(SEPARATOR.len()) || !l.starts_with("line")));
         assert_eq!(text.lines().take_while(|l| *l != SEPARATOR).count(), HEAD_MAX);
         const _: () = assert!(KEEP * FILE_MAX + FILE_MAX <= 64 << 10);
+    }
+
+    // Break it catches: the kernel command line (`-d` prints it, and the loaded files' paths) kept in a file that
+    // people post
+    #[test]
+    fn the_command_line_and_paths_are_not_kept() {
+        let d = dir("scrub");
+        let e = ev(&d);
+        let out = "kernel: 0x1000\ncommand_line: console=ttyFIQ0 androidboot.serialno=SECRET root=/dev/ram\n  dtb: /tmp/oos-kexec/tree.dtb\ninitrd: /tmp/oos-kexec/initrd\nsegment[2] 0x2000\nlast words\n";
+        assert_eq!(e.mark(&["load=ok".into()], Some(out)), None);
+        let t = e.newest().unwrap();
+        assert!(!t.contains("SECRET") && !t.contains("command_line") && !t.contains("/tmp/oos-kexec"), "{}", t);
+        assert!(t.contains("kernel: 0x1000\nsegment[2] 0x2000\nlast words\n"), "{}", t);
+    }
+
+    // Break it catches: a read of a file of any size, or one that follows a link to somewhere else
+    #[test]
+    fn only_a_regular_file_of_bounded_size_is_read() {
+        let d = dir("read");
+        let e = ev(&d);
+        std::fs::write(e.path(0), "x".repeat(10 * FILE_MAX)).unwrap();
+        assert_eq!(e.newest().unwrap().len(), 2 * FILE_MAX);
+        std::fs::remove_file(e.path(0)).unwrap();
+        std::fs::write(d.join("elsewhere"), "build=x\n").unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), e.path(0)).unwrap();
+        assert_eq!(e.newest(), None);
+        assert_eq!(e.arrived("x"), None);
     }
 
     #[test]
