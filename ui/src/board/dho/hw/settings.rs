@@ -267,7 +267,8 @@ pub fn settings(m: &Model, program_afe: bool) -> Settings {
 /// model allows it (not in roll or scan), else none. The factor is for the time/div on screen: with the fine time base
 /// the record is that of the step above (`s.tdiv`), the screen shows less of it, and a factor for the step left fewer
 /// points per column than the pairs path of the drawing needs (`drawpipe::draw_frame`). Only where it gains
-/// (`policy::compress::gains`): a raw read slower than the recording, or a raw record too long for the frame checks.
+/// (`policy::compress::gains`): a raw read slower than the recording, a raw record too long for the frame checks, or a
+/// short record whose batch plays only a crop that leaves out a real part of it (`play_window`, the played window on).
 pub(super) fn live_compress(m: &Model, s: &mut Settings) {
     use crate::board::policy::compress;
     if slow_mode(m) != Slow::Off
@@ -278,12 +279,21 @@ pub(super) fn live_compress(m: &Model, s: &mut Settings) {
     {
         return;
     }
-    let p = record(s);
+    // the record as `configure` places it: the delay moves its trigger point, and with it the crop (`play_window`)
+    let p = seq::placed_geometry(s).unwrap_or_else(|_| record(s));
+    // the raw frame's bytes, whatever factor `s` holds already
+    let floor = compress::k_min(seq::frame_bytes(&seq::raw_settings(s), &p));
+    let k = compress::k_for(p.rate, m.time_per_div() as f64, p.memsel, floor);
+    // the points of each channel a batch at that factor plays: its crop (`play_window`), else the whole record
+    let played = match live_crop(&Settings { compress: k, ..s.clone() }, &p) {
+        Some(((_, n, _), true)) => n as u32,
+        _ => p.memsel,
+    };
+    // how long the record lasts (`plan::record_ns`, built for the unit and the tests only)
+    let record_ns = (f64::from(p.memsel) * 1e9 / p.rate.max(1) as f64) as u64;
     // the raw read's bytes per sample of each played channel (`seq::frame_bytes`: 2 x ratio a sample time)
-    if compress::gains(2 * u64::from(p.ratio) * p.rate, p.memsel) {
-        // the raw frame's bytes, whatever factor `s` holds already
-        let floor = compress::k_min(seq::frame_bytes(&seq::raw_settings(s), &p));
-        s.compress = compress::k_for(p.rate, m.time_per_div() as f64, p.memsel, floor);
+    if compress::gains(2 * u64::from(p.ratio) * p.rate, p.memsel, played, record_ns) {
+        s.compress = k;
     }
 }
 
@@ -308,6 +318,14 @@ pub(super) fn raw_newest(b: &Settings, p: &hz::Params) -> bool {
 /// counted (`:SYSTem:STATe?`) and the whole record is read. STOP, the raw read again and the views after a STOP read
 /// the whole record (`seq::raw_settings`, `stop_plan`).
 pub(super) fn play_window(b: &Settings, p: &hz::Params) -> Option<(u32, i64)> {
+    let ((lo, n, k), ok) = live_crop(b, p)?;
+    crate::board::policy::compress::note_crop(ok.then_some((lo, n, k)));
+    ok.then_some((n as u32, lo - p.pre as i64))
+}
+
+/// The crop `play_window` asks for batch `b`, as (first point, points, k), and whether `seq::crop_ok` plays it; nothing
+/// counted. `live_compress` asks it with the factor it would set.
+fn live_crop(b: &Settings, p: &hz::Params) -> Option<((i64, i64, u32), bool)> {
     use crate::board::policy::{compress, deep};
     if !compress::play_window_on() || !raw_newest(b, p) || b.window.is_some() || b.single || p.rate == 0 {
         return None;
@@ -316,10 +334,8 @@ pub(super) fn play_window(b: &Settings, p: &hz::Params) -> Option<(u32, i64)> {
     let centre = p.pre as i64 + (b.delay * p.rate as f64).round() as i64;
     let screen = deep::screen(b.tdiv, p.rate as f64);
     let (lo, n) = compress::crop(screen, p.memsel as i64, p.pre as i64, centre, k as i64)?;
-    let w = (n as u32, lo - p.pre as i64);
-    let ok = seq::crop_ok(&Settings { window: Some(w), ..b.clone() }, p).is_ok();
-    compress::note_crop(ok.then_some((lo, n, k)));
-    ok.then_some(w)
+    let ok = seq::crop_ok(&Settings { window: Some((n as u32, lo - p.pre as i64)), ..b.clone() }, p).is_ok();
+    Some(((lo, n, k), ok))
 }
 
 /// The AUX OUT set-up of the menu choice. Pass/fail takes the default pulse of `auxout::PassFail` (docs/fork/auxout.md).
