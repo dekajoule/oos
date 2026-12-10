@@ -169,6 +169,16 @@ class Scope:
             return None
         return None if abs(v) >= 9e37 else v
 
+    def settled(self, cmd, tries=10, pause=1.0):
+        """`num` of `cmd`, asked again each `pause` s until it gives a value, at most `tries` times: the first frames
+        after a start come only after the ADCs' alignment search, and a query before them answers 9.9E37."""
+        for i in range(tries):
+            v = self.num(cmd)
+            if v is not None or i == tries - 1:
+                return v
+            time.sleep(pause)
+        return None
+
     def has_generator(self):
         self.w("*CLS")
         self.q(":SOURce1:OUTPut?")
@@ -223,15 +233,23 @@ def setup(scope, gen, probe, notes=None):
         if notes is not None:
             scope.w(":SOURce1:OUTPut OFF")
             time.sleep(3)
-            notes.append(f"CH1 with generator 1 off: mean {scope.num(':MEASure:ITEM? VAVG,CHAN1')} V")
+            notes.append(f"CH1 with generator 1 off: mean {scope.settled(':MEASure:ITEM? VAVG,CHAN1')} V")
         for cmd in [":SOURce1:FUNCtion SQUare", f":SOURce1:FREQuency {FREQ}", ":SOURce1:VOLTage 1",
                     ":SOURce1:VOLTage:OFFSet 0", ":SOURce1:OUTPut ON"]:
             scope.w(cmd)
     time.sleep(4)
-    top, base = scope.num(":MEASure:ITEM? VTOP,CHAN1"), scope.num(":MEASure:ITEM? VBASE,CHAN1")
+    top, base = scope.settled(":MEASure:ITEM? VTOP,CHAN1"), scope.settled(":MEASure:ITEM? VBASE,CHAN1")
     if top is None or base is None or top - base < 0.2:
         return None
-    scope.w(f":TRIGger:EDGE:LEVel {(top + base) / 2:.3f}")
+    mid = (top + base) / 2
+    if abs(mid) > 0.25:
+        # a square that sits off 0 V (generator 1's offset 2.1 V low on an MHO954, issue #4) at the screen's centre:
+        # the trigger did not fire on it from 1 us/div on when it sat a division below (mho-dev-98)
+        scope.w(f":CHANnel1:OFFSet {-mid:.3f}")
+        if notes is not None:
+            notes.append(f"the square from {base:.3f} to {top:.3f} V: CH1 offset {-mid:.3f} V for every step")
+        time.sleep(2)
+    scope.w(f":TRIGger:EDGE:LEVel {mid:.3f}")
     scope.w(":TRIGger:SWEep NORMal")
     return top, base
 

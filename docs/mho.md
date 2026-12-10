@@ -167,7 +167,8 @@ and `--skew` also runs the variant `search-off`, which keeps the measured words 
 mho-dev-88 to -94 ran the search as the opt-in variant `align-search`, mho-dev-79 to -87 ran `core-cal` there, each ADC
 core's own calibration); `raw.txt` holds its log line. The script of the `oos-mho` branch puts the
 square's middle at the screen's centre for those records (CH1's offset), and every run with the generator first writes
-CH1's mean with generator 1 off. `--calib` (the same script, generator 1 on CH1) runs the default only and records
+CH1's mean with generator 1 off. In every run a square whose middle lies more than 0.25 V off 0 V is put at the
+screen's centre with CH1's offset for all steps, and the measurements are asked again until the first frames came. `--calib` (the same script, generator 1 on CH1) runs the default only and records
 in each start pattern 9's lanes, then `--skew`'s records, then pattern 9 again, so the lanes and the square's steps
 of one start can be compared. `--pattern` (from mho-dev-80 on, no cable
 needed) stops four records at 4 GSa/s of each of four sources: the normal data, the FPGA's ramp in place of the samples
