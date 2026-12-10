@@ -6,6 +6,7 @@
 //! docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch"). The rules, the switch, and the batch decoded on the acquisition thread of the simulated unit (ADR 0053);
 //! the batch the deposit workers take is in `grant_tests`.
 
+use super::batch::{read_whole, BatchRun};
 use super::liverun::SimPort;
 use super::plan::{
     self, batch_plan, frame0_check_wanted, frame0_drop, frame0_left_out, frame0_steady, frame1_left_out_unseen,
@@ -14,6 +15,7 @@ use super::plan::{
 use super::{port::Hw, settings, Loop};
 use crate::board::{lock, HwShared, Shared};
 use crate::model::Model;
+use oos_hal::dho::seq::Settings;
 use oos_hal::dho::sim::{unit, Scene, View};
 use std::sync::{Arc, Mutex};
 
@@ -190,4 +192,39 @@ fn a_new_stamp_new_settings_a_configuration_or_a_disarm_start_acq_frame0_steady_
     plan::force_frame0_steady(None);
     plan::force_prearm(None);
     crate::board::policy::compress::force(None);
+}
+
+// Break it catches (review of #1120): a batch not read whole (fewer frames read than it recorded, none, or one frame
+// of a hardware average) taken as one the next batch's settings stand on, or a batch with the mask or zone unit judged
+// as standing.
+#[test]
+fn only_a_batch_read_whole_and_without_the_mask_or_zone_unit_stands() {
+    assert!(read_whole(8, 8, false), "every frame read");
+    assert!(!read_whole(8, 7, false) && !read_whole(0, 0, false), "a short read, or none");
+    assert!(!read_whole(8, 8, true), "the hardware average");
+    plan::force_frame0_steady(Some(true));
+    let s = settings(&Model::default(), false);
+    let mut run = BatchRun::default();
+    (run.stood, run.read_with) = (Some((7, 3)), Some(Settings { frames: 0, ..s.clone() }));
+    assert!(run.stands(&s, (7, 3)), "the same stamp, stops and settings");
+    assert!(!run.stands(&s, (7, 4)) && !run.stands(&s, (8, 3)), "a stop of an armed range, a new stamp");
+    let mask = oos_hal::dho::seq::HwMask {
+        ch: 0,
+        lo: vec![],
+        hi: vec![],
+        stop_on_fail: false,
+        clear: 0,
+        map: oos_hal::dho::mask::Map::default(),
+    };
+    let zone = oos_hal::dho::seq::HwZone { ch: 0, zones: vec![], clear: 0, map: oos_hal::dho::mask::Map::default() };
+    for b in [Settings { hwmask: Some(mask), ..s.clone() }, Settings { hwzone: Some(zone), ..s.clone() }] {
+        run.read_with = Some(Settings { frames: 0, ..b.clone() });
+        assert!(!run.stands(&b, (7, 3)), "the mask or zone unit judges the frames as the FPGA plays them");
+    }
+    run.read_with = Some(Settings { frames: 0, single: true, ..s.clone() });
+    assert!(!run.stands(&Settings { single: true, ..s.clone() }, (7, 3)), "SINGLE");
+    plan::force_frame0_steady(Some(false));
+    run.read_with = Some(Settings { frames: 0, ..s.clone() });
+    assert!(!run.stands(&s, (7, 3)), "acq.frame0 = drop");
+    plan::force_frame0_steady(None);
 }

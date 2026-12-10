@@ -576,9 +576,14 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     8,380-8,428; 4 ch 1 us/div with Peak and 1 ch 5 ns/div within their scatter. Records left out a second fell from
     46 to 109 to 0 in every view, late pictures 0 to 0.5 % either way. 60 s of infinite persistence each at 4 ch
     10 us/div (46,180 and 46,083 records) and 1 ch 100 us/div (26,736), Normal sweep: no frame left out by the
-    checks and no trace off the edges of the signal's grid. The risk stays the one frame 1 has (below): a pre-trigger
-    part of older memory behind an edge at the trigger point passes the edge check (unit 2026-11-19, 1 kpts,
-    10 us/div, a 1 kHz square); with other signals and depths that is **not yet verified on hardware**.
+    checks and no trace off the edges of the signal's grid. The set-up of the stray frames of 2026-11-19 (the
+    generator's 1 kHz square, 1 kpts, 10 us/div, Normal, edge rising at 1.65 V) with the checks, 6 minutes of infinite
+    persistence: 351,047 records used of 351,047 acquired (972 a second), none left out by the checks, the screen at
+    the start, after 3 and after 6 minutes one clean step at the trigger point and no step at -38 us or elsewhere.
+    The risk stays the one frames 0 and 1 have (above and below): frame 0 joined with older memory, and a pre-trigger
+    part of older memory in frame 1 behind an edge at the trigger point, pass the edge check; on 2026-11-19 such a
+    frame 1 showed within a minute of infinite persistence while long batches kept frame 1 unchecked. With other
+    signals, depths and models that is **not yet verified on hardware**.
 - **Frame 1**, the first trigger after the arm, now and then holds a piece of older memory.
   - Without frame 0, every frame found off the trigger was frame 1: 27 of 330,000 frames (about 12,700 batches). With
     the trigger point 60 us to the right (pre 125 instead of 500), it was 61 of 350,000.

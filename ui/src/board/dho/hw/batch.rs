@@ -229,7 +229,7 @@ impl BatchRun {
         };
         self.raw_after_feed((state, bar, c2h), clock, out, (b, &p, count), cores, frames.last_mut());
         left.filtered += self.first_of_settings(&mut frames, (b, &p), avail, after.is_some());
-        self.stood = (count > 0 && avail as u32 == count && after.is_none()).then_some((stamp, stops));
+        self.stood = read_whole(count, avail, after.is_some()).then_some((stamp, stops));
         if after.is_some_and(|a| a.clear) {
             if let Err(e) = execute::<P>(&state.avg_clear_steps(), bar, None, c2h, lines, clock) {
                 report(out, format!("average clear: {}", e));
@@ -544,10 +544,11 @@ impl BatchRun {
     }
 
     /// Whether the settings `b` of the batch just read under the stamp and stops `at` (`stood`) stand for
-    /// `acq.frame0 = steady` (`plan::judged_as`): the switch is on, the batch before was read whole under the same
-    /// stamp and settings (the frame count aside, `first_of_settings`) with no stop of an armed range since, and the batch is no SINGLE and has no mask or zone unit, whose frames the
-    /// FPGA judges as it plays them.
-    fn stands(&self, b: &Settings, at: (u64, u64)) -> bool {
+    /// `acq.frame0 = steady` (`plan::judged_as`): the switch is on, the batch before was read whole (`read_whole`)
+    /// under the same stamp and settings (the frame count aside, `first_of_settings`) with no configuration and no
+    /// stop of an armed range since, and the batch is no SINGLE and has no mask or zone unit, whose frames the FPGA
+    /// judges as it plays them.
+    pub(super) fn stands(&self, b: &Settings, at: (u64, u64)) -> bool {
         frame0_steady()
             && !b.single
             && b.hwmask.is_none()
@@ -596,6 +597,13 @@ impl BatchRun {
             0
         }
     }
+}
+
+/// Whether a batch of `count` frames recorded, of which `avail` were read, was read whole for `acq.frame0 = steady`
+/// (`BatchRun::stands`): every frame it recorded, at least one, not in hardware average (`averaged`), where one frame
+/// is shown of many.
+pub(super) fn read_whole(count: u32, avail: usize, averaged: bool) -> bool {
+    count > 0 && avail as u32 == count && !averaged
 }
 
 /// Optional reads retain the analog batch; count timeouts without entering capture recovery.

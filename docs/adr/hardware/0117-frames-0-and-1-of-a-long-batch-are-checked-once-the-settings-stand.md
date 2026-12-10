@@ -37,9 +37,10 @@ Once accepted, this record supersedes the opt-in clause of ADR 0010 for this fun
   leaves frames 0 and 1 out; so do triggers the check cannot judge, records longer than it decodes, SINGLE, the hardware
   average and the mask or zone unit.
 - `acq.read_lead` has no effect unless `acq.frame0 = drop`.
-- A frame 1 whose pre-trigger part holds older memory behind an edge at the trigger point passes the check (unit
-  2026-11-19, 1 kpts, 10 us/div, a 1 kHz square). A stray trace in persistence on a unit, with any signal, is a reason
-  to revisit the default.
+- A frame 0 joined with older memory, or a frame 1 whose pre-trigger part holds older memory behind an edge at the
+  trigger point, passes the check (issue #5; unit 2026-11-19, 1 kpts, 10 us/div, a 1 kHz square: such a frame 1
+  within a minute of infinite persistence). A stray trace in persistence on a unit, with any signal, is a reason to
+  revisit the default.
 
 ## Verification
 
@@ -50,6 +51,9 @@ Once accepted, this record supersedes the opt-in clause of ADR 0010 for this fun
   with Peak and 1 ch 5 ns/div within their scatter; records left out a second 46 to 109 against 0; late pictures 0 to
   0.5 % either way. 60 s of infinite persistence with the checks, Normal sweep: 4 ch 10 us/div (46,180 and 46,083
   records) and 1 ch 100 us/div (26,736): none left out by the checks, no trace off the edges of the signal's grid.
+  The set-up of the stray frames of 2026-11-19 (the generator's 1 kHz square, 1 kpts, 10 us/div, Normal) with the
+  checks, 6 minutes of infinite persistence: 351,047 of 351,047 records used, none left out by the checks, screenshots
+  at 0, 3 and 6 minutes with one clean step at the trigger point and nothing at -38 us or elsewhere.
 - **Not yet verified on hardware**: other signals and depths, a DHO804, runs longer than a minute, the paths after a
   self-calibration or a disarm between two batches.
 
