@@ -16,9 +16,10 @@ used 451 and 887 there. Pull request #1120 added the fork's rule as the opt-in `
 ## Decision
 
 Once the settings stand (the batch before read whole under the same stamp and settings, with no configuration and no
-stop of an armed range since), a long batch's frames 0 and 1 get the edge checks of a short batch and are kept where
-their edge is at the trigger point, by default. `acq.frame0 = drop` in `/oos/system.conf` is the way back; the line of
-the opt-in, `acq.frame0 = steady`, is the same as no line, and `acq.frame0 = keep` keeps every frame unchecked as before.
+stop of an armed range since), the frames 0 and 1 of a batch of up to 128 frames (`STEADY_MOST`) get the edge checks of
+a short batch and are kept where their edge is at the trigger point, by default; a longer batch keeps the rule of issue
+#5. `acq.frame0 = steady` (the opt-in of #1120) checks them in a batch of any size, `acq.frame0 = drop` in
+`/oos/system.conf` in none (the way back), and `acq.frame0 = keep` keeps every frame unchecked as before.
 Once accepted, this record supersedes the opt-in clause of ADR 0010 for this function only; ADR 0010 stays as it is.
 
 ## Alternatives
@@ -31,12 +32,19 @@ Once accepted, this record supersedes the opt-in clause of ADR 0010 for this fun
 - **Keep every frame unchecked** (`acq.frame0 = keep`): the same rates on the unit (443-444 and 754-762), without the
   checks that leave out a frame off the trigger point.
 
+- **The checks for every batch size** (the fork's rule, `acq.frame0 = steady`): at 1 ch 5 and 50 ns/div and 2 ch
+  1 us/div (some 265 frames a batch) the two frames are under 1 % of a batch, and one pair of sessions read 6 to 9 %
+  lower with the checks while repeated pairs scattered +-10 % either way (DHO924S, 2026-12-10). 128 frames keeps every
+  view that gained (batches of some 13, 24, 69 and 110) and reads the long batches exactly as with `drop`.
+
 ## Consequences
 
 - The first batch after any change (settings, stamp, configuration, a stop of an armed range, a failed read) still
   leaves frames 0 and 1 out; so do triggers the check cannot judge, records longer than it decodes, SINGLE, the hardware
   average and the mask or zone unit.
 - `acq.read_lead` has no effect unless `acq.frame0 = drop`.
+- A batch of more than 128 frames reads as before; a view whose batches cross 128 frames with the trigger rate or the
+  workers' grant switches between the two rules from batch to batch.
 - A frame 0 joined with older memory, or a frame 1 whose pre-trigger part holds older memory behind an edge at the
   trigger point, passes the check (issue #5; unit 2026-11-19, 1 kpts, 10 us/div, a 1 kHz square: such a frame 1
   within a minute of infinite persistence). A stray trace in persistence on a unit, with any signal, is a reason to

@@ -557,9 +557,11 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     batch of 23.6 a step. The frames are still acquired and counted left out (`Filtered`), and numbered as before. Not
     with the hardware average (its average sits on the play side), play-last, a frame header, the LA, or the mask and
     zone unit; batches of up to four frames are read whole for their edge checks.
-  - **Once the settings stand, frames 0 and 1 of a long batch are checked, not left out unseen** (on by default since
-    2026-12-10, ADR 0118; `acq.frame0 = drop` in system.conf is the way back, `acq.frame0 = steady`, the opt-in before,
-    is the same as no line). Once the batch before was read whole under the same stamp and settings (the frame count
+  - **Once the settings stand, frames 0 and 1 of a batch of up to 128 frames are checked, not left out unseen** (on
+    by default since 2026-12-10, ADR 0118, `hw::plan::STEADY_MOST`; `acq.frame0 = steady`, the opt-in of #1120, checks
+    them in a batch of any size, `acq.frame0 = drop` in none, the way back). Above 128 frames the two are under 1.6 % of
+    a batch and a longer batch reads as with `drop` (1 ch 5 and 50 ns/div, 2 ch 1 us/div: some 265 frames a batch on
+    the DHO924S, where repeated sessions scattered +-10 % with nothing to gain). Once the batch before was read whole under the same stamp and settings (the frame count
     aside), with no configuration and no stop of an armed range since, a long batch is judged as a short one
     (`hw::plan::judged_as`): frames 0 and 1 get the edge checks below and are kept where the edge is at the trigger
     point. The first batch after a change of settings, a new stamp (a RUN after a STOP), a configuration (also of the
@@ -567,7 +569,7 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     measurement between two batches, a failed prearm) or a failed read keeps the rule above, and so does every batch
     whose trigger the check cannot judge (another trigger type, AC or LF reject coupling), whose record is longer than
     the check decodes (100 k points read), SINGLE, the hardware average and the mask or zone unit. `acq.read_lead`
-    reads the whole batch unless `acq.frame0 = drop`. The fork yottabytesolutions/oos (release v0.2.2) keeps frames 0
+    acts only with `acq.frame0 = drop`. The fork yottabytesolutions/oos (release v0.2.2) keeps frames 0
     and 1 this way by default once its settings stand.
     **Verified on the unit** (DHO924S, 2026-12-10, RAM build, perf configuration, the generator's 100 kHz square on
     CH1, Display Auto, two windows of 11 s each, records used a second with the rule of #5 for every long batch against

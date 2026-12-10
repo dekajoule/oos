@@ -514,6 +514,30 @@ fn a_long_batch_whose_settings_stand_gives_frames_0_and_1_to_the_workers_with_ac
     plan::force_frame0_steady(None);
 }
 
+// Break it catches (ADR 0118): the bound of the default (`plan::STEADY_MOST`, 128 frames) off by one, or not applied,
+// so a batch of 129 frames keeps frames 0 and 1 (the long batches of 1 ch 5 ns/div read as with acq.frame0 = drop).
+#[test]
+fn by_default_a_batch_of_128_frames_keeps_frames_0_and_1_and_one_of_129_leaves_them_out() {
+    plan::force_frame0_steady(None);
+    for (grant, first) in [(128u32, 0usize), (129, 2)] {
+        let period = 50_000_000_000;
+        let square: Box<dyn Fn(usize, f64) -> f64> =
+            Box::new(|_, t| 0.5 * (2.0 * std::f64::consts::PI * 1e5 * t).sin().signum());
+        let mut r = Run::with_scene(grant, (period, period), |m| m.trig_level = 0.0, square);
+        r.workers.fund.store(true, Relaxed);
+        r.workers.ledger.declare(Owner::Samples, 2);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            r.l.pass();
+            let (count, feed) =
+                (r.l.batch.fresh.as_ref().map(|f| f.2), r.workers.feeds.lock().unwrap().last().cloned());
+            seen.push((count, feed.map(|f| f.0)));
+        }
+        let want = vec![(Some(grant), Some(2)), (Some(grant), Some(first)), (Some(grant), Some(first))];
+        assert_eq!(seen, want, "{} frames: the count and the first frame the workers take", grant);
+    }
+}
+
 // Break it catches (ADR 0088 decision 2; draw-pipeline plan, step 3b): a fresh batch armed although the workers'
 // ledger refused its charge (it would be read and left out for want of a buffer); an opportunity given up uncounted;
 // or a source that stays unarmed once a buffer is back.
