@@ -226,28 +226,64 @@ yet verified on hardware.
 
 ### The SDR104 trial receipt
 
-Not yet verified on hardware, and not wired yet: `hal/src/cardmode.rs` holds the host logic and nothing in the start
-calls it; the wiring comes in a later change. High speed stays the installed default. SDR104 is only a fresh trial of
-one start, never a latched mode, and only when the owner chose it, the device tree offers it (`Card bus max`) and no
-update trial is open.
+Not yet verified on hardware: the host logic is in `hal/src/cardmode.rs` and its tests, the start calls it, and no
+unit has run it. High speed stays the installed default: the image in `recovery` keeps its device tree, and nothing
+of this runs unless the owner sets `boot.card_bus = sdr104` in `/oos/system.conf` (without that line, and without a
+receipt left from an earlier trial, rcS does not even call it). SDR104 is only ever a trial of one start, never a
+latched mode: the image in `recovery` is the high-speed one, and a trial is a second start of the same image by kexec,
+in RAM only. It runs only when the owner chose it, its device tree offers SDR104 and no
+update is under way (on trial, a kexec start or a staged candidate).
 
+- **The trial start** (`oos-update card`, rcS step 0b1, after `oos-update boot`, before the watchdog and the board
+  start-up): the running build's image is read from `recovery`, only when the update state names it there with the
+  same SHA-256 (an image written by hand is refused), and loaded by kexec with the tree the running kernel got
+  (`/sys/firmware/fdt` with the loader's changes, as an update's kexec start takes it) plus what
+  `kernel/dts/rk3399-rigol-dho900-uhs.dts` changes: `sd-uhs-sdr50`, `sd-uhs-sdr104` and `max-frequency` 150 MHz on the
+  card host, no `regulator-init-microvolt` and a 30 ms `regulator-settling-time-down-us` on its `vqmmc-supply`
+  (`cardmode::trial_tree`). Its command line carries `oos.card=sdr104`. Then the receipt is written, `/oos` closed,
+  and the start jumps; a failed jump opens `/oos` again and marks the trial failed. That start runs rcS like any
+  other but skips this step; an update install is refused in it (power-cycle first). It costs the start a read of
+  the image and a second kernel start.
 - **The receipt**: `/oos/update/cardmode`, next to the update state, in its line format (`key value`, `#` lines
-  ignored): `build` (the running build), `sha256` (64 hex digits), `attempt` (1 for the first trial of a build, counting
-  on while the receipt stays), `phase` (`pending` while the trial runs, `failed` once judged bad) and, when set,
-  `event` (why). A receipt missing one of the four keys or with a malformed value is unusable and is not guessed at.
-- **A start**: a pending or failed receipt of the running build counts the next attempt (`Miss::Fresh`, the default) or
-  keeps the start at high speed (`Miss::Latch`, until the receipt is cleared); the miss policy is a parameter the
-  caller names. A receipt of another build, or none, starts at attempt 1. An unusable receipt, or an open update trial,
-  means high speed. The trial is judged like the update's (`update::judge`) and counts only if the card negotiated
-  SDR104; a good verdict removes the receipt, a bad one marks it `failed`.
-- **At a start that stays at high speed**: a pending receipt means the previous trial did not finish (hang, or power
-  cut), and the log says so once. `Miss::Fresh` then removes the receipt (an unusable one too), `Miss::Latch` marks it
-  failed and keeps it.
-- **Locking and order**: the caller holds the update state's lock around `begin`, `finish` and `on_next_hs_start`; the
-  functions do not lock themselves. The receipt is written first: it is replaced atomically and its directory synced
-  before the switch to SDR104. A failed write or a failed directory sync means NO switch (the start stays at high
-  speed). A receipt that stays after a failed directory sync reads at the next start as an unfinished trial, which is
-  the safe side.
+  ignored): `build` (the running build), `sha256` (64 hex digits, the image's), `attempt` (1 for the first trial of a
+  build, counting on while the receipt stays), `phase` (`pending` while the trial runs, `failed` once judged bad) and,
+  when set, `event` (why). A receipt missing one of the four keys or with a malformed value is unusable and is not
+  guessed at.
+- **After a hung trial** (the card or the start-up hangs, the watchdog restarts or the power is cycled): stock Android
+  starts first, not OOS. Every OOS start, the trial start included, puts `KRNL` back in `oos-oneshot` before the card
+  step runs, and a hung trial never reaches a verdict that could select OOS again (not even in persist mode), so the
+  loader starts stock. OOS runs again, at high speed, only once the owner starts it from stock (`oos-boot-oos-again`,
+  [boot selection](#boot-chain)); that start finds the pending receipt and counts the failed
+  trial. How this is known: assumed, from the one-shot rule of this page and `update.md` (a hang leaves stock
+  selected); the host tests cover the receipt's counting, not what the loader starts; not yet verified on hardware
+  (ADR 0015).
+- **At every start the loader made**, first: a pending receipt means the previous trial did not finish (hang, panic,
+  or power cut), the notice says so once, and the receipt is marked `failed` and kept, so the attempt counts. With
+  `boot.card_bus` at high speed (any value but `sdr104`) the receipt is removed: the owner's change starts the count
+  over. An unusable receipt is removed (`Miss::Fresh`) or kept (`Miss::Latch`).
+- **Whether this start tries**: a receipt of the running build counts the next attempt (`Miss::Fresh`, the default)
+  or keeps the start at high speed (`Miss::Latch`). The default policy caps `Fresh` at 2 attempts of a build
+  (`cardmode::ATTEMPTS`): a card that hangs in SDR104 at every start would otherwise never give the owner a start to
+  change the setting in. After 2 failed trials the build stays at high speed until `boot.card_bus` changes, a trial
+  succeeds or another build runs (which starts at attempt 1). A receipt of another build, or none, starts at attempt
+  1; an unusable receipt means high speed.
+- **The judgement**: `oos-update watch` judges a trial start like an update's (`update::judge`) and by the card's
+  timing (`cardmode::judge_trial`, read as for System info): only SDR104 negotiated with a stable start is good. A
+  good verdict removes the receipt, a bad one marks it `failed` and leaves a notice. The update's own verdict
+  (persist arm) is taken as on any start.
+- **Locking and order**: the update state's lock is held around `on_next_hs_start`, `begin` and `finish`; the
+  functions do not lock themselves. The kexec image is loaded before the receipt is written, and the receipt is
+  replaced atomically and its directory synced before the jump. A failed load, write or directory sync means NO
+  switch (the start stays at high speed). A receipt that stays after a failed directory sync reads at the next start
+  as an unfinished trial, which is the safe side.
+- **Seen in System info**: `Card bus asked` is the owner's choice and what this start made of it (`HS`,
+  `SDR104 trial 1`, `SDR104: HS`, amber `SDR104: HS (2 failed)` once the attempts are used up); `Card bus` is what
+  the card negotiated.
+- **To check on a unit**: that the kexec start with the changed tree brings the card up in SDR104 (kernel log, `ios`
+  with debugfs), a cold power-on after a trial and a warm restart (panic restart with `boot.watchdog = on`) from a card
+  left at 1.8 V both start stock Android first (and the stock start copes with the card), and OOS started again from
+  it runs at high speed, a hanging trial is counted and stops after 2 attempts,
+  and `boot.card_bus` back at high speed clears the receipt.
 
 ## OOS start-up after the kernel (rcS)
 
@@ -269,7 +305,8 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    closes the data partition and restarts warm (not yet verified on hardware); that warm start is the first trial
    ([updates](update.md)). A failed install also ends rcS before the experimental ADC clock check or board start-up.
    Only an accepted [install word](update.md#install-word) makes an install start; with a rejected one rcS continues
-   as an ordinary start.
+   as an ordinary start. With `boot.card_bus = sdr104` (or a receipt left) `oos-update card` comes next: a card trial
+   restarts by kexec here ([the SDR104 trial](#the-sdr104-trial-receipt)).
    On an ordinary start with `boot.watchdog = on`, the hardware watchdog and panic restart come next
    ([below](#watchdog-and-panic-restart)).
    An ordinary start continues with **`oos-fpgad fpga-boot`**: only the

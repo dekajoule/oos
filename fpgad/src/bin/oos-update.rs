@@ -37,9 +37,13 @@
 //!   oos-update boot                        rcS, early: count the start of a trial image; a trial image that starts
 //!                                          a second time without confirmation is rolled back at once
 //!                                          exit 10 after a kexec install: rcS may restart warm when opted in
+//!   oos-update card --setting VALUE        rcS, early: the boot card's SDR104 trial (VALUE: boot.card_bus of
+//!                                          system.conf; sdr104 asks for it); a trial restarts by kexec into the
+//!                                          running image with SDR104 in its device tree (docs/boot.md)
 //!   oos-update watch [--status FILE]       rcS, background: judge the start (oos-ui stable 20 s and start-up
 //!                                          finished = good; 3 oos-ui crashes or no end in 180 s = bad), then confirm
-//!                                          (+ arm in persist mode) or roll back; message in /tmp/oos-update.notice
+//!                                          (+ arm in persist mode) or roll back; message in /tmp/oos-update.notice;
+//!                                          a card trial start also by its card timing (SDR104 = good)
 //! Anywhere:
 //!   oos-update verify FILE.oosupd [--keys FILE]   signature, release statement and image check, no card access
 //!   oos-update keygen [--out FILE]         new signing key (default ~/.config/oos/update-signing.key, mode 0600),
@@ -61,6 +65,7 @@ macro_rules! err {
     ($($arg:tt)*) => { output::stderr(format_args!($($arg)*)) };
 }
 
+use oos_hal::cardmode;
 use oos_hal::update::{self, card, hash::hex, kexec, pkg, Card, InstallOpt, State};
 use std::path::{Path, PathBuf};
 
@@ -298,6 +303,7 @@ fn main() {
         }
         "boot" => boot(&a, notice, keep_booted_tree),
         "watch" => watch(&a),
+        "card" => card(&a),
         "keygen" => keygen(&a),
         "pack" => pack(&a),
         "staged-keys" => update::trusted_keys().iter().for_each(|k| out!("{}", hex(k))),
@@ -317,6 +323,9 @@ fn install(a: &Args) {
     let opt = InstallOpt { execute: a.flag("--execute"), downgrade: a.flag("--downgrade"), force: a.flag("--force") };
     let mut c = open_card(a, opt.execute);
     let test_card = c.is_file().unwrap_or_else(|e| die(&e.to_string()));
+    if opt.execute && !test_card && cardmode::trial_start(&kexec::running_cmdline()) {
+        die("this start is the boot card's SDR104 trial: power-cycle into a start at high speed before an update");
+    }
     let keys = keys(a, test_card);
     let sp = state_path(a);
     let header = pkg::verify_header(&p, &keys);
@@ -1232,6 +1241,8 @@ fn watch(a: &Args) {
         .as_ref()
         .filter(|c| st0.trial.is_some() && running.as_deref() == Some(c.build.as_str()))
         .map(|c| c.sha256);
+    let card_trial = cardmode::trial_start(&kexec::running_cmdline());
+    let mut card_verdict = None;
     let t0 = std::time::Instant::now();
     let (mut pid, mut since, mut restarts, mut seen) = (None::<u32>, 0.0f64, 0u32, false);
     let verdict = loop {
@@ -1263,9 +1274,21 @@ fn watch(a: &Args) {
         };
         match update::judge(&h) {
             Verdict::Wait => continue,
-            v => break v,
+            // a card trial waits for the card's timing too (`judge_trial`: unknown at the timeout is bad)
+            v => {
+                if card_trial && card_verdict.is_none() {
+                    match cardmode::judge_trial(&card_report(), &h) {
+                        Verdict::Wait => continue,
+                        c => card_verdict = Some(c),
+                    }
+                }
+                break v;
+            }
         }
     };
+    if let Some(v) = card_verdict {
+        card_finish(&p, &v);
+    }
     let st = st0;
     match verdict {
         Verdict::Good => {
@@ -1315,6 +1338,128 @@ fn watch(a: &Args) {
 #[cfg(not(target_os = "linux"))]
 fn watch(_: &Args) {
     die("watch runs on the unit only");
+}
+
+/// The boot card now, the kernel log read with `dmesg` when `ios` cannot be read.
+#[cfg(target_os = "linux")]
+fn card_report() -> oos_hal::bootcard::Report {
+    use oos_hal::bootcard::{self, Report};
+    let controller = oos_hal::target::ACTIVE.card_controller;
+    bootcard::read(Path::new("/sys/class/mmc_host"), Path::new("/sys/kernel/debug"), controller, |name, max| {
+        match std::process::Command::new("dmesg").output() {
+            Ok(o) if o.status.success() => bootcard::from_log(&String::from_utf8_lossy(&o.stdout), name, max),
+            _ => Report { max, ..Report::UNKNOWN },
+        }
+    })
+}
+
+/// The card trial's verdict into its receipt, under the update lock.
+#[cfg(target_os = "linux")]
+fn card_finish(p: &Path, v: &update::Verdict) {
+    let done = update::lock(p).and_then(|_l| cardmode::finish(&cardmode::receipt_path(p), v));
+    match (done, v) {
+        (Err(e), _) => tell(&format!("card trial: {}", e)),
+        (Ok(()), update::Verdict::Bad(why)) => notice(&format!(
+            "Card trial in SDR104 failed ({}); after {} failed trials of a build its starts stay at high speed",
+            why,
+            cardmode::ATTEMPTS
+        )),
+        (Ok(()), _) => tell("card trial: SDR104 negotiated and the start was stable"),
+    }
+}
+
+/// rcS, early, before the watchdog and the board start-up (docs/boot.md, "The SDR104 trial receipt"): what a trial
+/// left, then whether this start tries SDR104. A trial loads the running image from recovery (only the one the update
+/// state names) with the UHS settings in its device tree, writes its receipt durably and restarts into it by kexec;
+/// recovery stays the high-speed image; the boot selection stays at stock (one-shot), so after a hung trial the stock
+/// Android starts first and OOS, started again from it, runs at high speed. Returns when the start stays at high speed.
+#[cfg(target_os = "linux")]
+fn card(a: &Args) {
+    use cardmode::{Setting, Start};
+    let p = state_path(a);
+    let cmd = kexec::running_cmdline();
+    if !p.parent().is_some_and(|d| d.exists()) || cardmode::trial_start(&cmd) {
+        return;
+    }
+    let setting = Setting::of(a.val("--setting"));
+    let policy = cardmode::Policy::default();
+    let rp = cardmode::receipt_path(&p);
+    let lock = match update::lock(&p) {
+        Ok(l) => l,
+        Err(e) => return tell(&format!("card trial: {}: at high speed", e)),
+    };
+    match cardmode::on_next_hs_start(&rp, setting, policy) {
+        Ok(Some(m)) => notice(&m),
+        Ok(None) => {}
+        Err(e) => tell(&format!("card trial: {}", e)),
+    }
+    if setting == Setting::Hs {
+        return;
+    }
+    let st = match State::load(&p) {
+        Ok(st) if !cardmode::update_trial_open(&st) => st,
+        Ok(_) => return tell("card trial: an update is under way: at high speed"),
+        Err(e) => return tell(&format!("card trial: reading the update state: {}: at high speed", e)),
+    };
+    let Some(running) = update::running_build() else { return tell("card trial: the running build is not known") };
+    // the decision as far as it does not need the trial's tree: a start that stays at high speed reads no image
+    let offered = oos_hal::bootcard::Report {
+        max: Some(oos_hal::bootcard::Timing::Sdr104),
+        ..oos_hal::bootcard::Report::UNKNOWN
+    };
+    match cardmode::decide_start(setting, &cardmode::load(&rp), &running, false, &offered, policy) {
+        Start::Trial { .. } => {}
+        Start::Refuse(m) => return tell(&format!("card trial: {}", m)),
+        Start::StayHs => return,
+    }
+    let (sha, max) = match card_load(a, &st, &running, &cmd) {
+        Ok(x) => x,
+        Err(e) => return tell(&format!("card trial: {}: at high speed", e)),
+    };
+    let report = oos_hal::bootcard::Report { max: Some(max), ..oos_hal::bootcard::Report::UNKNOWN };
+    let attempt = match cardmode::begin(&rp, setting, &running, sha, false, &report, policy) {
+        Start::Trial { attempt } => attempt,
+        other => {
+            if let Start::Refuse(m) = other {
+                tell(&format!("card trial: {}", m));
+            }
+            let _ = kexec::unload();
+            return;
+        }
+    };
+    tell(&format!("card trial {}: restarting into SDR104 by kexec", attempt));
+    // the kernel does not sync or unmount on kexec
+    if let Err(e) = oos_hal::fsutil::data_close("close") {
+        out!("warning: {}; synced", e);
+    }
+    let failed = kexec::start(|| Ok(()));
+    // still here: the jump failed; /oos writable again, and the trial counts as a bad one
+    let reopened = oos_hal::fsutil::data_close("reopen").map(drop);
+    let marked = reopened.and_then(|()| cardmode::finish(&rp, &update::Verdict::Bad(failed.clone())));
+    drop(lock);
+    notice(&format!("Card trial {}: the kexec start failed ({}): at high speed", attempt, failed));
+    if let Err(e) = marked {
+        tell(&format!("card trial: {}", e));
+    }
+}
+
+/// The trial start loaded for kexec: the running image from recovery with the trial's device tree. Loaded before the
+/// receipt: a load that fails leaves nothing to count. Its SHA-256 and the maximum the tree offers.
+#[cfg(target_os = "linux")]
+fn card_load(a: &Args, st: &State, running: &str, cmd: &str) -> Result<([u8; 32], oos_hal::bootcard::Timing), String> {
+    let (img, sha) = cardmode::running_image(&mut try_open_card(a, false)?, st, running)?;
+    let (kernel, ramdisk, dt) = kexec::parts(&img)?;
+    let old = update::fdt::rsce_file(dt, update::fdt::TREE)?;
+    let run = std::fs::read(kexec::RUNNING_TREE).map_err(|e| format!("{}: {}", kexec::RUNNING_TREE, e))?;
+    let (tree, _) = update::fdt::with_loader_changes(old, old, &run)?;
+    let (tree, max) = cardmode::trial_tree(&tree, oos_hal::target::ACTIVE.card_controller)?;
+    kexec::load_with_tree(kernel, ramdisk, &tree, &cardmode::trial_cmdline(cmd))?;
+    Ok((sha, max))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn card(_: &Args) {
+    die("card runs on the unit only");
 }
 
 fn default_key() -> PathBuf {

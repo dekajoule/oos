@@ -108,6 +108,30 @@ fn card_rows(r: &oos_hal::bootcard::Report) -> [Row; 2] {
     [kvc("Card bus", now, colour), kvc("Card bus max", r.max.map_or("-", |t| t.name()), TEXT)]
 }
 
+/// What the owner asked of the boot card (`boot.card_bus`, docs/boot.md, "The SDR104 trial receipt") and what this
+/// start made of it; the `Card bus` row says what the card negotiated. `trial`: this start is a card trial; `found`:
+/// its receipt; `running`: the running build. Amber when the build's attempts are used up.
+fn card_asked_row(
+    setting: oos_hal::cardmode::Setting,
+    trial: bool,
+    found: &oos_hal::cardmode::Found,
+    running: Option<&str>,
+) -> Row {
+    use oos_hal::cardmode::{Found, Setting, ATTEMPTS};
+    const K: &str = "Card bus asked";
+    let ours = match found {
+        Found::Valid(r) if Some(r.build.trim()) == running.map(str::trim) => Some(r.attempt),
+        _ => None,
+    };
+    match (setting, trial, ours) {
+        (Setting::Hs, ..) => kv(K, "HS"),
+        (Setting::Sdr104, true, Some(n)) => kv(K, format!("SDR104 trial {n}")),
+        (Setting::Sdr104, true, None) => kv(K, "SDR104 trial"),
+        (Setting::Sdr104, false, Some(n)) if n >= ATTEMPTS => kvc(K, format!("SDR104: HS ({n} failed)"), AMBER),
+        (Setting::Sdr104, false, _) => kvc(K, "SDR104: HS", DIM),
+    }
+}
+
 /// Colour of a temperature against a warning and a limit.
 fn temp_col(t: f32, warn: f32, limit: f32) -> Rgb {
     if t >= limit {
@@ -184,6 +208,15 @@ impl Ui {
             None => kv("FPGA", "-"),
         });
         a.extend(card_rows(&crate::bootcard::report()));
+        {
+            use oos_hal::cardmode;
+            let asked =
+                crate::sysconf::Flag { key: cardmode::SETTING_KEY, env: None, on: cardmode::SETTING_SDR104 }.get();
+            let setting = if asked { cardmode::Setting::Sdr104 } else { cardmode::Setting::Hs };
+            let trial = cardmode::trial_start(&oos_hal::update::kexec::running_cmdline());
+            let found = cardmode::load(std::path::Path::new(cardmode::RECEIPT_PATH));
+            a.push(card_asked_row(setting, trial, &found, oos_hal::update::running_build().as_deref()));
+        }
         a.push(kv("Uptime", uptime().unwrap_or("-".into())));
         a.push(if self.net.addr.is_empty() {
             kvc("Network", "not connected", DIM)
@@ -695,24 +728,63 @@ mod tests {
             ui.m.text_size = size;
             let f = ui.fonts();
             let (cw, kw) = ui.sysinfo_room(&col);
-            for r in &reports {
-                for row in card_rows(r) {
-                    let Row::Kv(k, v, _) = row else { unreachable!() };
-                    let font = if size == TextSize::Normal {
-                        &f.m
-                    } else {
-                        super::super::fit_font(&[&f.m, &f.s, &crate::font::Fonts::get(0).m], cw - kw, &v)
-                    };
-                    assert!(
-                        font.width(&v) <= cw - kw,
-                        "{size:?}: {k} = {v} is {} px, room {}",
-                        font.width(&v),
-                        cw - kw
-                    );
-                    assert!(f.s.width(&k) <= kw, "{size:?}: the key {k}");
-                }
+            for row in reports.iter().flat_map(card_rows).chain(asked_rows()) {
+                let Row::Kv(k, v, _) = row else { unreachable!() };
+                let font = if size == TextSize::Normal {
+                    &f.m
+                } else {
+                    super::super::fit_font(&[&f.m, &f.s, &crate::font::Fonts::get(0).m], cw - kw, &v)
+                };
+                assert!(font.width(&v) <= cw - kw, "{size:?}: {k} = {v} is {} px, room {}", font.width(&v), cw - kw);
+                assert!(f.s.width(&k) <= kw, "{size:?}: the key {k}");
             }
         }
+    }
+
+    fn asked_rows() -> Vec<Row> {
+        use oos_hal::cardmode::{Found, Phase, Receipt, Setting};
+        let r = |build: &str, attempt| {
+            Found::Valid(Receipt {
+                build: build.into(),
+                sha256: [0; 32],
+                attempt,
+                phase: Phase::Failed,
+                event: "".into(),
+            })
+        };
+        let run = Some("b2");
+        vec![
+            card_asked_row(Setting::Hs, false, &r("b2", 2), run),
+            card_asked_row(Setting::Sdr104, true, &r("b2", 1), run),
+            card_asked_row(Setting::Sdr104, true, &Found::Absent, run),
+            card_asked_row(Setting::Sdr104, false, &r("b2", 2), run),
+            card_asked_row(Setting::Sdr104, false, &r("b1", 2), run),
+            card_asked_row(Setting::Sdr104, false, &r("b2", 1), run),
+            card_asked_row(Setting::Sdr104, false, &Found::Unusable, None),
+        ]
+    }
+
+    // Break it catches: a trial shown for a start at high speed, the used-up attempts of another build shown as this
+    // one's, a cap not marked
+    #[test]
+    fn the_asked_row_says_what_the_start_made_of_the_setting() {
+        let got: Vec<(String, Rgb)> = asked_rows()
+            .into_iter()
+            .map(|row| match row {
+                Row::Kv(_, v, c) => (v, c),
+                _ => unreachable!(),
+            })
+            .collect();
+        let want = [
+            ("HS", TEXT),
+            ("SDR104 trial 1", TEXT),
+            ("SDR104 trial", TEXT),
+            ("SDR104: HS (2 failed)", AMBER),
+            ("SDR104: HS", DIM),
+            ("SDR104: HS", DIM),
+            ("SDR104: HS", DIM),
+        ];
+        assert_eq!(got, want.map(|(v, c)| (v.to_string(), c)));
     }
 
     #[test]

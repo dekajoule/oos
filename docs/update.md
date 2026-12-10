@@ -409,6 +409,11 @@ trial rules. See [process memory containment](memory.md).
   instead.
 - All state changes take a lock (`/oos/update/state.lock`), so rcS, the watcher, the GUI job and a shell call never
   interleave.
+- The boot card's SDR104 trial ([boot.md](boot.md#the-sdr104-trial-receipt), opt-in with `boot.card_bus = sdr104`,
+  not yet verified on hardware) never mixes with an update: it starts only while no update is on trial, under way by
+  kexec or staged, only with the image the state names in `recovery`, and an install is refused in its start
+  (`oos.card=sdr104` on the command line). Its receipt (`/oos/update/cardmode`) is written under the same lock, and the
+  watcher judges its start by the card's timing as well.
 - Power off, restart and a rollback tap are refused while an update job runs. The panel's own power key cannot be refused.
 
 Install keeps the image in `recovery` as the rollback image only when it is confirmed or was put there by hand

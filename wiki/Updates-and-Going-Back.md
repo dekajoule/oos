@@ -105,6 +105,15 @@ boot selection holds (stock after a one-shot start). After three panic restarts 
 on the screen until you switch off
 ([watchdog and panic restart](https://github.com/dekajoule/oos/blob/main/docs/boot.md#watchdog-and-panic-restart)).
 
+With `boot.card_bus = sdr104` in `/oos/system.conf` (off by default, not yet verified on hardware) each start tries
+the boot card in SDR104 by restarting the installed build by kexec; the installed image stays at high speed. A
+start that hangs in that trial is followed, after a power cycle or the watchdog, by the stock Android first (OOS puts
+the stock selection back at every start); you start OOS again from there, and it runs at high speed. That is assumed
+from the one-shot rule, not yet verified on hardware. After 2 failed trials of a build its starts stay at high speed
+(System > System info, `Card bus asked`) until you remove the line. An update is
+refused in a trial start: power-cycle first
+([the SDR104 trial](https://github.com/dekajoule/oos/blob/main/docs/boot.md#the-sdr104-trial-receipt)).
+
 Before you write anything to a card, keep what you have: the `OOS-rescue` folder of a USB stick install (your
 calibration and the stock `recovery`), and on a card route the image of the original card
 ([backing up the card](https://github.com/dekajoule/oos/blob/main/docs/sdcard-backup.md)). In the table, `rdiskM` is
