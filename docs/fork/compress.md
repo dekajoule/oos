@@ -302,10 +302,13 @@ whole record of 35,160 (the margins of 4096 left no crop) against 892 (crops of 
 (1,236 used a second at 78 k against 973 at 100 k on 2026-12-09); with it the crop of 67 k reads about 1,500 records a
 second at 1 ch 10 us/div, +13 to +15 % (assumed from that fit, **not yet measured with this code**). 4 ch 10 us/div
 gains some 5 % within its batches, 1 ch 1 us/div some 4 %, 1 ch 5 us/div some 4 % (no crop before, nor at Auto depth
-Screen, where the screen and the old margins filled the record); raw views and deep records are unchanged. A crop of 4
-channels was not played on a unit by this tree before (the fork's release plays one at 4 ch 10 us/div); **not yet
-verified on hardware** here. The other 65 records a second of the gap at the 10 us views are frames 0 and 1 of every
-batch, left out unseen in a long batch (issue #5), which the fork keeps once the settings stand; not changed here.
+Screen, where the screen and the old margins filled the record); raw views and deep records are unchanged. New crops
+besides the narrower ones (this tree played 3 and 4 channel crops before only at 50 to 200 us/div, k 15 and 19, Auto
+depth Extended): 3 and 4 channels at 10 us/div at k 7, read at the full rate (312.5 MSa/s), and at 20 us/div; 1 channel
+from 1 us/div (k 3) to 5 us/div and 2 channels from 2 us/div (k 3) to 10 us/div; Auto depth Screen from 1 us/div to 200
+us/div wherever it compresses. None of them is **verified on hardware** yet (the fork's release plays a crop at 4 ch 10
+us/div). The other 65 records a second of the gap at the 10 us views are frames 0 and 1 of every batch, left out unseen
+in a long batch (issue #5), which the fork keeps once the settings stand; not changed here.
 
 The whole record stays for everything else: STOP (the raw read of the newest frame and the views after it), the
 periodic raw read for the measurements (`seq::raw_settings`), Single, segments, average, LA, zoom and records above

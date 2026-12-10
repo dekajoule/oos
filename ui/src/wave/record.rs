@@ -60,14 +60,14 @@ pub use oos_dsp::edges::near::near_col;
 /// (`EdgeSeek::near`) instead of up to half a screen: the one rule of the record path (`edge_near`) and the fast path
 /// (`drawpipe::refine_edge`, trigger.md 7). With AC or LF-reject coupling (`trig_filtered`) a farther crossing of the
 /// software level is not the one the comparators fired on; the raw window of a deep record holds millions of samples;
-/// an edge trigger on a frame read at the full rate (`Frame::full_rate`) fired on the sample at the hardware point; a
-/// cropped frame of the live compression (`compress::cropped`) holds that window and the screen, and no more
-/// (`board::policy::compress::crop_margin`): an edge farther away would move the screen past the crop.
+/// an edge trigger on a frame read at the full rate (`Frame::full_rate`) fired on the sample at the hardware point; an
+/// edge trigger on a cropped frame of the live compression (`compress::cropped`, which compresses only under an edge
+/// trigger) holds that window and the screen, and no more (`board::policy::compress::crop_margin`): an edge farther
+/// away would move the screen past the crop. Other trigger types keep their search, as they fire at the end of their
+/// condition.
 pub fn trig_near_only(m: &Model, f: &Frame) -> bool {
-    trig_filtered(m)
-        || crate::deepmeas::deep_raw_frame(f)
-        || (f.full_rate && m.trig_type == TrigType::Edge)
-        || crate::compress::cropped(f)
+    let edge = m.trig_type == TrigType::Edge;
+    trig_filtered(m) || crate::deepmeas::deep_raw_frame(f) || (edge && (f.full_rate || crate::compress::cropped(f)))
 }
 
 /// Whether the hardware trigger point of frame `f` stands as its trigger where the samples show no edge (trigger.md 7):

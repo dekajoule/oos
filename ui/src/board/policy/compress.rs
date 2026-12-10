@@ -570,6 +570,9 @@ mod tests {
         // at the end of the record
         let (lo, n) = crop(20_000, 100_000, 50_000, 95_000, 15).unwrap();
         assert_eq!(lo + n, 100_000);
+        // there the length is the record's rest, off the grid: the FPGA sends whole groups of 8 points
+        // (`seq::compressed_len`), which end where those of the whole record end, so the crop loses no point of it
+        assert_eq!(lo + n / 120 * 120, 100_000 / 120 * 120, "{lo} {n}");
         // the screen fills the record: no crop
         assert_eq!(crop(100_000, 100_000, 50_000, 50_000, 15), None);
         assert_eq!(crop(62_500, 64_000, 32_000, 32_000, 15), None);

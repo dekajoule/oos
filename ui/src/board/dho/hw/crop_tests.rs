@@ -218,8 +218,8 @@ fn a_cropped_frame_draws_the_screen_of_the_whole_one() {
 
 // Break it catches: a cropped frame whose software trigger takes an edge beyond its near window (the wide search of a
 // whole record below the full rate, up to half a screen): its screen then runs past the crop, whose margins hold only
-// that window (`policy::compress::crop_margin`), and the columns beyond it stay dark (1 ch 10 us/div); or a whole
-// record kept to the near window.
+// that window (`policy::compress::crop_margin`), and the columns beyond it stay dark (1 ch 10 us/div); a whole record
+// kept to the near window; or another trigger type than the edge kept to it on a crop.
 #[test]
 fn a_cropped_frame_takes_its_edge_in_the_near_window() {
     use crate::drawpipe::draw_frame;
@@ -245,6 +245,10 @@ fn a_cropped_frame_takes_its_edge_in_the_near_window() {
         let full = whole.full_rate;
         assert_eq!((crate::wave::trig_near_only(&m, &whole), full), (full, name == "4ch-10us"), "{name}");
         assert!(crate::wave::trig_near_only(&m, &crop), "{name}: the crop its near window");
+        // only for an edge trigger (the compression runs under no other): a pulse trigger fires at the end of its
+        // condition and keeps its search, as on a whole record read below the full rate
+        let pulse = Model { trig_type: TrigType::Pulse, ..m.clone() };
+        assert!(!crate::wave::trig_near_only(&pulse, &crop), "{name}: a pulse trigger on the crop");
         let lit = |f: &crate::board::Frame| {
             let mut ph = Phosphor::new(1000, 480);
             draw_frame(&mut ph, &m, f, None);
@@ -252,6 +256,47 @@ fn a_cropped_frame_takes_its_edge_in_the_near_window() {
         };
         assert_eq!(lit(&whole), 1000, "{name}: the whole record covers the moved screen");
         assert_eq!(lit(&crop), 1000, "{name}: the crop's screen stays inside it");
+    }
+}
+
+// Break it catches: margins narrower than the near window reaches (`policy::compress::crop_margin`): a cropped frame
+// whose edge lies at the end of its near window moves its screen that far, past a crop with less, and its picture is
+// no longer that of the whole record (columns dark at the screen's edge).
+#[test]
+fn a_cropped_frame_with_its_edge_at_the_end_of_the_near_window_draws_the_whole_records_screen() {
+    use crate::drawpipe::draw_frame;
+    use crate::wave::Phosphor;
+    for (name, tdiv, channels) in [("1ch-10us", 10e-6, 1), ("4ch-10us", 10e-6, 4)] {
+        let m = view(tdiv, channels);
+        let (_, p, on) = plan(&m, true);
+        let (_, at) = on.window.unwrap();
+        let off = Settings { window: None, ..on.clone() };
+        let k = seq::compress_k(&on, &p) as usize;
+        let lo = (p.pre as i64 + at) as usize;
+        let screen = crate::board::policy::deep::screen(tdiv, p.rate as f64) as f64 / k as f64;
+        // the last points of the near window (a column of smoothing short of its end), in samples
+        let reach = k * (oos_dsp::edges::near::near_span(oos_dsp::edges::near::near_col(screen)) - 8);
+        let edge = p.pre as usize + reach;
+        let recs: Vec<Vec<u16>> = (0..channels).map(|c| sine(p.memsel as usize, edge, 4.0 * reach as f64, c)).collect();
+        let whole = decode(&pairs_bytes(&recs, 0, seq::compressed_len(&off, &p) as usize, k), &off, &p, 1);
+        let crop = decode(&pairs_bytes(&recs, lo, seq::compressed_len(&on, &p) as usize, k), &on, &p, 1);
+        let draw = |f: &crate::board::Frame| {
+            let mut ph = Phosphor::new(1000, 480);
+            draw_frame(&mut ph, &m, f, None);
+            let lit = (0..ph.w).filter(|&x| (0..ph.h).any(|y| ph.map[0][y * ph.w + x] != 0)).count();
+            (lit, ph.map[0].clone())
+        };
+        let (a, b) = (draw(&whole), draw(&crop));
+        assert_eq!((a.0, b.0), (1000, 1000), "{name}: columns lit");
+        assert!(a.1 == b.1, "{name}: the crop draws the whole record's picture");
+        // the premise: the software trigger took that edge, at the end of the near window
+        let x_per_point = crop.dt / tdiv * 1000.0 / HDIV as f64;
+        let src = &crop.ch[m.trig_src];
+        let t = crate::drawpipe::refine_edge(&m, &crop, crate::compress::smooth_len(x_per_point), |e| {
+            oos_dsp::edges::near::edge_smooth_near(src, crop.pre, e, |_| true)
+        });
+        let moved = (t.ti - crop.pre as f64) * k as f64;
+        assert!((moved - reach as f64).abs() < 4.0 * k as f64, "{name}: moved {moved} samples, the edge at {reach}");
     }
 }
 
