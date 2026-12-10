@@ -54,21 +54,23 @@ fn saturating_planes_are_associative_and_zero_is_identity() {
 }
 
 /// Four band planes folded into one Dots plane in each of the 24 orders, with `add_map` and with `move_map`: every
-/// order gives the capped sum, across block boundaries, empty blocks and a pixel that saturates on the second merge.
+/// order gives the capped sum. The planes cross block boundaries, end in a partial block with counts, hold a block
+/// empty in one band and one empty in every band (so `clear_map` skips it), and one pixel saturates on the second
+/// merge.
 #[test]
 fn every_band_order_produces_the_same_saturated_plane() {
-    let mut bands = [[0u16; 130]; 4];
+    let mut bands = [[0u16; 194]; 4];
     for (band, values) in bands.iter_mut().zip([
         [40_000, 10, 0, 65_535, 100],
         [30_000, 20, 1, 0, 200],
         [1_000, 30, 65_534, 1, 300],
         [2_000, 40, 1, 0, 400],
     ]) {
-        for (index, value) in [0, 1, 63, 64, 129].into_iter().zip(values) {
+        for (index, value) in [0, 1, 63, 64, 193].into_iter().zip(values) {
             band[index] = value;
         }
     }
-    let expected: Vec<u16> = (0..130)
+    let expected: Vec<u16> = (0..194)
         .map(|pixel| bands.iter().map(|band| u32::from(band[pixel])).sum::<u32>().min(u32::from(u16::MAX)) as u16)
         .collect();
     let mut orders = 0;
@@ -79,8 +81,8 @@ fn every_band_order_produces_the_same_saturated_plane() {
                     if a == b || a == c || a == d || b == c || b == d || c == d {
                         continue;
                     }
-                    let mut added = vec![0; 130];
-                    let mut moved = vec![0; 130];
+                    let mut added = vec![0; 194];
+                    let mut moved = vec![0; 194];
                     for index in [a, b, c, d] {
                         add_map(&mut added, &bands[index]);
                         let mut source = bands[index];
