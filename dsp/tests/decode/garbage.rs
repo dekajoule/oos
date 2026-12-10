@@ -206,6 +206,8 @@ fn serial_can_and_i3c_hostile_captures_have_bounded_output() {
 struct Capture {
     name: &'static str,
     channels: Vec<Vec<f32>>,
+    /// how many packets the frames of the capture decode to
+    packets: usize,
     decode: fn(&[&[f32]]) -> Vec<Packet>,
 }
 
@@ -247,21 +249,29 @@ fn captures() -> Vec<Capture> {
         Capture {
             name: "uart",
             channels: vec![uart_wave],
+            packets: 12,
             decode: |c| uart(c[0], 1e-6, 115_200.0, 8, Parity::None, 1.65, 0.2, false),
         },
-        Capture { name: "i2c", channels: i2c_w, decode: |c| i2c(c[0], c[1], 1.65, 0.2) },
+        Capture { name: "i2c", channels: i2c_w, packets: 6, decode: |c| i2c(c[0], c[1], 1.65, 0.2) },
         Capture {
             name: "spi",
             channels: spi_w,
+            packets: 2,
             decode: |c| spi(c[1], c[2], Some(c[3]), Some(c[0]), 0, 8, true, 1.65, 0.2, 10.0),
         },
-        Capture { name: "can", channels: vec![can_wave], decode: |c| can(c[0], 1.0 / 25e6, 500e3, 1.65, 0.2, false) },
+        Capture {
+            name: "can",
+            channels: vec![can_wave],
+            packets: 20,
+            decode: |c| can(c[0], 1.0 / 25e6, 500e3, 1.65, 0.2, false),
+        },
         Capture {
             name: "can_fd",
             channels: vec![fd_wave],
+            packets: 35,
             decode: |c| can_fd(c[0], 1.0 / 40e6, 500e3, 2e6, 1.65, 0.2, false),
         },
-        Capture { name: "i3c", channels: i3c_w, decode: |c| i3c(c[0], c[1], &[0x08, 0x7e], 1.65, 0.2) },
+        Capture { name: "i3c", channels: i3c_w, packets: 7, decode: |c| i3c(c[0], c[1], &[0x08, 0x7e], 1.65, 0.2) },
     ]
 }
 
@@ -274,21 +284,29 @@ fn serial_can_and_i3c_cut_corrupted_and_repeated_captures_have_bounded_output() 
         let n = cap.channels[0].len();
         let full: Vec<&[f32]> = cap.channels.iter().map(|c| c.as_slice()).collect();
         let reference = (cap.decode)(&full);
-        // control: the framing path is reached and yields packets
-        assert!(reference.len() >= 2, "{}: control capture decodes to {} packets", cap.name, reference.len());
-        assert!(reference.len() <= n, "{}: {} packets from {n} samples", cap.name, reference.len());
+        // control: the framing path is reached, and the frames decode to as many packets as the capture holds
+        assert_eq!(reference.len(), cap.packets, "{}: control capture", cap.name);
+        // what a damaged capture may add to the control's packets: a few error tags, never a multiple of them
+        let slack = 4;
         // cuts through the idle prefix, the framing, the payload and the tail, and one sample short of the end
         let mut cuts: Vec<usize> = (0..=64).map(|i| n * i / 64).collect();
         cuts.extend([1, 2, 7, n - 1]);
         for cut in cuts {
             let cut_channels: Vec<&[f32]> = cap.channels.iter().map(|c| &c[..cut]).collect();
             let packets = (cap.decode)(&cut_channels);
-            assert!(packets.len() <= cut.max(1), "{}: cut {cut}: {} packets", cap.name, packets.len());
+            let bound = (reference.len() + slack).min(cut.max(1));
+            assert!(packets.len() <= bound, "{}: cut {cut}: {} packets, at most {bound}", cap.name, packets.len());
             // the same cut on one channel only: unequal lengths
             let mut uneven = cut_channels.clone();
             uneven[0] = &cap.channels[0][..cut / 2];
             let packets = (cap.decode)(&uneven);
-            assert!(packets.len() <= n, "{}: uneven cut {cut}: {} packets", cap.name, packets.len());
+            let bound = (reference.len() + slack).min((cut / 2).max(1));
+            assert!(
+                packets.len() <= bound,
+                "{}: uneven cut {cut}: {} packets, at most {bound}",
+                cap.name,
+                packets.len()
+            );
         }
         // seeded flips of samples across all channels
         for round in 0..16 {
@@ -300,13 +318,20 @@ fn serial_can_and_i3c_cut_corrupted_and_repeated_captures_have_bounded_output() 
             }
             let views: Vec<&[f32]> = bad.iter().map(|c| c.as_slice()).collect();
             let packets = (cap.decode)(&views);
-            assert!(packets.len() <= n, "{}: flips round {round}: {} packets", cap.name, packets.len());
+            let bound = 4 * reference.len() + slack;
+            assert!(
+                packets.len() <= bound,
+                "{}: flips round {round}: {} packets, at most {bound}",
+                cap.name,
+                packets.len()
+            );
         }
         // an oversized capture: the same frames back to back, 40 times
         let long: Vec<Vec<f32>> = cap.channels.iter().map(|c| c.repeat(40)).collect();
         let views: Vec<&[f32]> = long.iter().map(|c| c.as_slice()).collect();
         let packets = (cap.decode)(&views);
-        assert!(packets.len() <= n * 40, "{}: repeated: {} packets", cap.name, packets.len());
+        let bound = 40 * reference.len() + slack;
+        assert!(packets.len() <= bound, "{}: repeated: {} packets, at most {bound}", cap.name, packets.len());
         assert!(packets.len() >= reference.len(), "{}: repeated capture decodes to fewer packets", cap.name);
     }
 }
