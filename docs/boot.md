@@ -351,9 +351,12 @@ with an error. The bounded waits are host-tested, not yet verified on hardware.
 **First format.** `oos-mount-data` formats the data partition only when all of its 16 MiB read back as zero, and it
 finishes a first format that a power loss interrupted. Any other content is left alone, unmounted. e2fsprogs' `mke2fs`
 (`/bin/mke2fs-e2fsprogs`, built with `e2fsck` by `rootfs/build-fsck.sh`) makes the filesystem in RAM from a random UUID,
-a random hash seed and the current time. Given the same three values and the same `mke2fs`, it makes the same bytes
-again; BusyBox's `mke2fs` takes none of them. The card then gets, each step written with `dd conv=fsync` before the
-next (an fsync of the block device also asks the card to flush its write cache, which `sync` does not):
+a random hash seed and the current time: ext2, with the options of the builds before the journal, so that an older
+build finishes a first format this one began and the other way round (an update's trial start and its rollback); the
+journal follows right after it ("Journal" below). Given the same three values and the same `mke2fs`, it makes the same
+bytes again; BusyBox's `mke2fs` takes none of them. The card then gets, each step
+written with `dd conv=fsync` before the next (an fsync of the block device also asks the card to flush its write
+cache, which `sync` does not):
 
 1. Sector 0 of the partition, which ext2 with 1 KiB blocks never uses: the intent. This is the text
    `OOSDATA:first-format:v1`, the three values and the SHA-256 of the whole new filesystem, padded with zeros.
@@ -368,13 +371,42 @@ different bytes, or any other byte is there, it refuses and leaves the partition
 written can leave part of the intent beside a complete filesystem. That part is not an exact intent, and the superblock
 leads to the ordinary check. A cut while step 1 itself is written leaves part of an intent without a filesystem, which
 is refused as foreign data on every start until the area is cleared by hand. Every read must return every byte asked
-for. After step 4, the whole partition must read back as the new filesystem before it is checked and mounted.
-Host-tested with cuts at every write (`tools/tests/test_data_first_format.py`, with a stand-in for `mke2fs`); not yet
-verified on hardware.
+for. After step 4, the kernel's buffers of the partition are dropped (`blockdev --flushbufs`; if that fails, a warning
+says the read-back may come from RAM), and the whole partition must then read back as the new filesystem before it is
+checked and mounted.
+Host-tested with cuts at every write (`tools/tests/test_data_first_format.py`, with a stand-in for `mke2fs`;
+`tools/tests/test_data_journal.py` with e2fsprogs itself); not yet verified on hardware.
+
+**Journal.** The kernel mounts `/oos` with its ext4 driver (`CONFIG_EXT4_FS`, `CONFIG_JBD2`), which keeps a journal when
+the filesystem has one (the feature `has_journal` only, which every ext3 or ext4 driver and every e2fsck read): a cut
+while oos-ui replaces a file then leaves a transaction that the check below replays, instead of a half-done change.
+Without a journal such a cut can leave a file's inode written but not its directory entry, which `e2fsck -p` refuses to
+repair by itself, so the partition stays unmounted until a person runs `e2fsck -fy` (seen on a DHO924S, 2026-12-10). A
+partition gets its journal after the ordinary check and mount when it has none and either holds no owner data (no start
+has finished on it, so no `/oos/setups`, and no file on it outside `lost+found`: a first format, or one a cut stopped
+before its journal) or the owner asked for it with `data.journal = on` in `/oos/system.conf` (ADR 0010: off by default
+for a partition with owner data; ADR 0117). A check that fails counts as owner data. `oos-mount-data` then unmounts the
+partition, reads it whole, and has e2fsprogs' `tune2fs` (`/bin/tune2fs-e2fsprogs`) add a journal of 1024 blocks (1 MiB)
+to the copy in RAM. That copy must pass `e2fsck -fn` before and after, and keep at least 1 MiB free beyond the reserved
+blocks; otherwise nothing is written. The card then gets the sectors that differ, each run of them written with `dd
+conv=fsync`, and the primary superblock (sectors 2 and 3, the one that names the journal) last; then the kernel's
+buffers of the partition are dropped and the whole partition must read back as the copy. Whatever fails (a read, a check
+of the copy, a write, dropping the buffers, the read-back), the partition is checked and mounted as it is then, so
+`/oos` stays available, and the next start tries again as long as the partition holds no owner data or the key is set.
+The first start that finishes makes `/oos/setups` and so ends the journal without asking: a partition whose first try
+failed then gets it only with the key, which the log says. A cut before the superblock is written leaves the old ext2
+with a journal inode and bitmap bits it does not use; `e2fsck -p` clears them. A cut in the superblock leaves either
+state, and `e2fsck -p` takes both. `tune2fs` itself never writes to the card. If the journal fails on every start, take
+the line `data.journal = on` out of `/oos/system.conf` (over SSH, [network.md](network.md) 7), and the start leaves the
+partition as it is. Host-tested with e2fsprogs 1.47 on a 16 MiB file: the cut replace refused on ext2 and replayed with
+a journal, a cut in every write of the conversion, a failed read, check, write or read-back, and a first format cut
+under this build and finished by the build before and the other way round (`tools/tests/test_data_journal.py`, skipped
+by name where e2fsprogs is not installed); not yet verified on hardware.
 
 Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. This checks for inconsistencies
-even if preen marked the filesystem clean before read-only verification failed on an earlier boot. Status 0 permits
-a writable mount at `/oos`. Status 1 can mean preen only marked the filesystem clean after an unclean shutdown.
+even if preen marked the filesystem clean before read-only verification failed on an earlier boot, and replays a
+journal the last power-off left. Status 0 permits a writable mount at `/oos`. Status 1 can mean preen only marked the
+filesystem clean after an unclean shutdown.
 After status 1, a separate forced read-only check (`e2fsck -fn`) must return 0 before mounting. Any other preen
 status, including a request to reboot, or any verification failure leaves the partition unmounted. If mounting fails,
 boot continues with persistent OOS storage unavailable and reports a **Data storage** warning on the start-up screen

@@ -308,7 +308,7 @@ depth Extended): 3 and 4 channels at 10 us/div at k 7, read at the full rate (31
 from 1 us/div (k 3) to 5 us/div and 2 channels from 2 us/div (k 3) to 10 us/div; Auto depth Screen from 1 us/div to 200
 us/div wherever it compresses. None of them is **verified on hardware** yet (the fork's release plays a crop at 4 ch 10
 us/div). The other 65 records a second of the gap at the 10 us views were frames 0 and 1 of every batch, left out unseen
-in a long batch (issue #5), which the fork keeps once the settings stand. Since 2026-12-10 (ADR 0117) this tree keeps
+in a long batch (issue #5), which the fork keeps once the settings stand. Since 2026-12-10 (ADR 0118) this tree keeps
 them too where their edge is at the trigger point (the batch path: [acquisition-start.md](../protocols/acquisition-start.md),
 "Frames 0 and 1 of a batch"): on the DHO924S 4 ch 10 us/div used 750-757 records a second against 702-706, 1 ch
 100 us/div 444-446 against 389-390, 1 ch 10 us/div 1,564-1,571 against 1,520-1,524 (verified on the unit). With

@@ -113,7 +113,7 @@ records arrive at 8,000 a second and more. Tails from histograms with four bucke
 ## Migration
 
 The existing migration below stays as the basis for discussion. The proposed stock-first series later on this page
-reorders and splits its steps; it does not mark them implemented or approved.
+reorders and splits its steps. The status table below tracks that series on main.
 
 "Unchanged" means `tools/compare-base.sh` finds pictures, stored files, remote answers, register sequences and the
 live run equal. Sizes are rough production lines.
@@ -169,7 +169,25 @@ measurements above do not establish parity or blind time.
 
 ### PR series and per-step exit evidence
 
-Each item is a proposed PR topic; split further when required to keep review bounded. If the gate is adopted, each
+Status on main at 10 December 2026: **merged** means the named slice landed, **open** means work remains in the
+step, and **not started** means no implementation slice is identified here. PR numbers identify merged slices, not
+proof that the full exit evidence is complete. Step 3d was added to the series after the original proposal.
+
+| Step | Status | Merged PRs and remaining work |
+|---|---|---|
+| 0 | open | #1036 and #1052 landed picture counters; #1058 has `tools/device-bench.py` record them with the link payload and both blind-time estimates (host only, no unit run yet); complete full-path tails and conservation evidence remains open. |
+| 1 | open | #985 pins a link budget, #1022 landed fill cadence and #1108 ends a slow fill when no further record can complete in its wait; #1112 (`acq.read_lead`) and #1120 (`acq.frame0 = steady`) are merged opt-in, off by default and not verified on a unit; full source-service evidence remains open. |
+| 2 | open | #855 landed the CH1 newest-record batch route; #1064 and #1113 moved the sparse grid and the sparse line geometry onto board kernels; sparse service evidence remains open. |
+| 3 | open | #912, #921, #924–#927, #932, #952, #959, #961, #1022 and #1088 landed grant, hold and cadence slices, #1088 the lock per view by its rate; whole-path exit evidence remains open. |
+| 4 | open | #963 and #965 landed the near rule and multichannel code walk; shared refinement and remaining consumers are open. |
+| 5 | open | #1027 and #1045 landed dirty-row folding; screen clear and difference planes remain open. |
+| 6 | open | #970 and #973 landed band geometry and batch drawing; remaining routes and bounds are open. |
+| 7 | open | #971 landed Dots on the codes route; bands and worst-case bounds remain open. |
+| 8 | open | #981 landed per-frame measurements on the codes route; shared-pass statistics remain open. |
+| 9 | open | #980 landed dense zoom on the codes route; sparse zoom and remaining gates are open. |
+| 10 | open | #962 landed software Average from read-out words; remaining semantics and removal of replaced decode need proof. |
+
+Each item below is a PR topic; split further when required to keep review bounded. If the gate is adopted, each
 would require both reports: the checkpoint and full stock-exit evaluation above, with no changed thresholds. No item
 would be a stock-phase exit until all `fork` views pass the full evaluation.
 
@@ -1334,9 +1352,10 @@ its own frames, and the Dots of the zoom in bands with the main Dots (step 7's b
 
 ## Open questions
 
+- How to present pipeline counters on the web page. Experimental SCPI counter formats already exist; the page
+  currently displays its own received pictures per second.
 - How a record covering only part of the screen balances across bands.
 - Whether lines and Dots share one plane once the Dots bound is measured.
 - Margins of the deadline, and how fast the measured draw time follows a changed signal.
-- The counter formats over SCPI and the web page.
-- One trigger refinement for every consumer of a capture: the workers smooth to a column, the record path to one of
-  its 3600 points; which one the others follow is a named change for the rest.
+- One trigger refinement for every consumer of a capture remains open: #963 unified the near rule, while the
+  workers and record path still refine at different resolutions.

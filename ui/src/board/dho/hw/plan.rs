@@ -1039,7 +1039,7 @@ pub(super) fn frame0_drop() -> bool {
 pub(super) const FRAME0_KEEP: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.frame0", env: None, on: "keep" };
 
 /// Whether frames 0 and 1 of a long batch get the edge checks of a short one once its settings stand (`judged_as`)
-/// instead of being left out unseen: on unless `acq.frame0 = drop` in system.conf (ADR 0117; `acq.frame0 = steady`, the
+/// instead of being left out unseen: on unless `acq.frame0 = drop` in system.conf (ADR 0118; `acq.frame0 = steady`, the
 /// opt-in before, is the same). As the fork yottabytesolutions/oos (release v0.2.2) does by default. Verified on the
 /// unit (DHO924S, 2026-12-10): docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch".
 pub(super) fn frame0_steady() -> bool {

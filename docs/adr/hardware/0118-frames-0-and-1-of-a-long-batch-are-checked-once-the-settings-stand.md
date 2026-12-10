@@ -1,4 +1,4 @@
-# ADR 0117: frames 0 and 1 of a long batch are checked once the settings stand, by default
+# ADR 0118: frames 0 and 1 of a long batch are checked once the settings stand, by default
 
 - Status: proposed
 - Date: 2026-12-10

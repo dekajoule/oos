@@ -430,7 +430,7 @@ fn a_long_batch_is_played_after_the_frames_left_out_unseen_and_numbered_as_befor
     // the read leaves out what the board's rule of issue #5 leaves out unseen: frames 0 and 1 of more than four
     assert_eq!(oos_hal::dho::seq::UNREAD_OVER as usize, plan::FRAME0_CHECK_MAX_FRAMES);
     assert_eq!(oos_hal::dho::seq::UNREAD_LEAD, 2);
-    // with the rule of #5 for every long batch (`acq.frame0 = drop`): the checks of ADR 0117 read frames 0 and 1
+    // with the rule of #5 for every long batch (`acq.frame0 = drop`): the checks of ADR 0118 read frames 0 and 1
     plan::force_frame0_steady(Some(false));
     for grant in [5u32, 8, 21] {
         plan::force_read_lead(Some(true));
@@ -470,7 +470,7 @@ fn a_long_batch_is_played_after_the_frames_left_out_unseen_and_numbered_as_befor
     plan::force_frame0_steady(None);
 }
 
-// Break it catches (`acq.frame0 = steady`, ADR 0117): frames 0 and 1 of a long batch still left out unseen once its
+// Break it catches (`acq.frame0 = steady`, ADR 0118): frames 0 and 1 of a long batch still left out unseen once its
 // settings stand (65 of 777 records a second at 4 ch 10 us/div, 56 of 445 at 1 ch 100 us/div on the DHO924S,
 // 2026-12-10, where the fork keeps them); kept in the first batch after a change, which the rule of #5 is for; or the
 // switch changing a batch while it is off.

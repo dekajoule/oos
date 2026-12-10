@@ -558,7 +558,7 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     with the hardware average (its average sits on the play side), play-last, a frame header, the LA, or the mask and
     zone unit; batches of up to four frames are read whole for their edge checks.
   - **Once the settings stand, frames 0 and 1 of a long batch are checked, not left out unseen** (on by default since
-    2026-12-10, ADR 0117; `acq.frame0 = drop` in system.conf is the way back, `acq.frame0 = steady`, the opt-in before,
+    2026-12-10, ADR 0118; `acq.frame0 = drop` in system.conf is the way back, `acq.frame0 = steady`, the opt-in before,
     is the same as no line). Once the batch before was read whole under the same stamp and settings (the frame count
     aside), with no configuration and no stop of an armed range since, a long batch is judged as a short one
     (`hw::plan::judged_as`): frames 0 and 1 get the edge checks below and are kept where the edge is at the trigger

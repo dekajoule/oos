@@ -1,7 +1,7 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `acq.frame0 = steady` (the default, ADR 0117; `acq.frame0 = drop` the way back): frames 0 and 1 of a long batch
+//! `acq.frame0 = steady` (the default, ADR 0118; `acq.frame0 = drop` the way back): frames 0 and 1 of a long batch
 //! whose settings stand get the edge checks of a short batch instead of being left out unseen (issue #5, #220;
 //! docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch"). The rules, the switch, and the batch decoded on the acquisition thread of the simulated unit (ADR 0053);
 //! the batch the deposit workers take is in `grant_tests`.
@@ -42,7 +42,7 @@ fn a_long_batch_whose_settings_stand_is_judged_as_a_short_one() {
     }
 }
 
-// Break it catches (ADR 0117): the default off again, the way back read from another key or value, `acq.frame0 =
+// Break it catches (ADR 0118): the default off again, the way back read from another key or value, `acq.frame0 =
 // steady` (the opt-in before) or `keep` taken for it, or `acq.read_lead` leaving unread the frames it checks.
 #[test]
 fn acq_frame0_steady_is_the_default_and_drop_is_the_way_back() {
