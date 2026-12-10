@@ -9,6 +9,8 @@
 mod afg;
 #[cfg(any(target_os = "linux", test))]
 mod batch;
+#[cfg(any(target_os = "linux", test))]
+mod cadence_log;
 #[cfg(test)]
 mod cadence_tests;
 #[cfg(test)]

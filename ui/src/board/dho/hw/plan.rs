@@ -479,6 +479,19 @@ impl Slot {
             let (prep_us, arm_us) =
                 (read.since_read(stamp, first, step_us), read.since_read(stamp, self.ring_from, step_us));
             let ring_us = self.full_us.get().unwrap_or(end).saturating_sub(self.ring_from);
+            let planned_us = self.read.0 + (count as u64 * self.read.1).div_ceil(1000);
+            super::cadence_log::note(now_us, || super::cadence_log::Held {
+                stamp,
+                records: count,
+                fill_us,
+                read_us: now_us.saturating_sub(end),
+                planned_us,
+                left_us: self.due_us.map_or(0, |due| due.saturating_sub(now_us)),
+                late_us,
+                prep_us,
+                arm_us,
+                off: read.off,
+            });
             read.took(stamp, now_us.saturating_sub(end), count, fill_us);
             read.prep(prep_us, late_us);
             read.ring(arm_us.filter(|_| ring_us <= step_us), ring_us * 1000 / count.max(1) as u64);
